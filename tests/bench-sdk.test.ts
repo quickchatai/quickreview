@@ -17,7 +17,12 @@ import { join } from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { PiHost, type PiHostOptions } from "@quickchatai/pi-quickreview/src/engine/pisdk.js";
-import { benchSdkRuntime, judgeSdkRuntime } from "../src/engine/benchsdk.js";
+import {
+  benchSdkRuntime,
+  judgeSdkRuntime,
+  type BenchSdkOptions,
+} from "../src/engine/benchsdk.js";
+import { lazyEngineRuntime } from "@quickchatai/pi-quickreview/src/engine/reviewruntime.js";
 import { lensAgentsDir } from "@quickchatai/pi-quickreview/src/engine/lens/round-lens.js";
 import {
   lensAgentsOf,
@@ -293,13 +298,24 @@ describe("a bench review round on the SDK with the engine's lens tool", () => {
 });
 
 describe("a bench review round on the SDK with the engine's planned wave", () => {
-  it("starts the planned wave itself, from the case's tasks/ over the bench's agents, and the main session joins it", async () => {
+  // The bench CLI builds its runtime lazily (src/bench/cli.ts benchRuntime), so
+  // the route the round reads must be named before the host exists.
+  // MUTATION: drop `engineLens` from lazyEngineRuntime's runtime
+  // (reviewruntime.ts) — the lazy case starts no wave; this fails.
+  it.each([
+    { how: "built directly", make: (o: BenchSdkOptions) => benchSdkRuntime(o) },
+    {
+      how: "built lazily, as the bench CLI builds it",
+      make: (o: BenchSdkOptions) =>
+        lazyEngineRuntime((wave) => Promise.resolve(benchSdkRuntime({ ...o, wave })), true),
+    },
+  ])("$how: starts the planned wave itself, from the case's tasks/ over the bench's agents, and the main session joins it", async ({ make }) => {
     const agentDir = agentDirWith(["pass-a", "pass-b"]);
     const outDir = join(tmp, `out-${n++}`);
     const seen: unknown[] = [];
     const lensWave = (): ReturnType<typeof fauxAssistantMessage> =>
       fauxAssistantMessage([fauxToolCall("lens_wave", {})], { stopReason: "toolUse" });
-    const runtime = benchSdkRuntime({
+    const runtime = make({
       plannedWave: true,
       makeHost: fauxHost(
         [
@@ -429,6 +445,17 @@ describe("a bench review round on the SDK with the engine's planned wave", () =>
     expect(
       (benchSdkRuntime({ plannedWave: false }) as { engineLens?: unknown }).engineLens,
     ).toBeUndefined();
+  });
+
+  it("a lazy runtime names its route before building anything, and none without the wave", () => {
+    let loads = 0;
+    const load = () => {
+      loads++;
+      return Promise.reject(new Error("not built"));
+    };
+    expect(lazyEngineRuntime(load, true).engineLens).toMatchObject({ plannedWave: true });
+    expect(lazyEngineRuntime(load, undefined).engineLens).toBeUndefined();
+    expect(loads).toBe(0);
   });
 });
 
