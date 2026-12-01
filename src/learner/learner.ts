@@ -1542,12 +1542,14 @@ export class Learner {
         });
       const offered = jsonColumn<number[]>(r.offered, []);
       const fired = Date.parse(r.fired_at ?? "");
+      // The incident starts at the receipt's deadline, whenever the check
+      // that recorded its wake ran.
       if (missingCuration(r, laterReceipt, now, waitMs))
         out.push({
           day: r.day,
           state: "missing",
           count: offered.length,
-          since: r.missing_woken_at ?? new Date(fired + waitMs).toISOString(),
+          since: new Date(fired + waitMs).toISOString(),
         });
       if (r.receipt_at !== null) laterReceipt = true;
     }

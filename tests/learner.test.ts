@@ -1564,6 +1564,14 @@ describe("a missing receipt wakes a person", () => {
     expect(h.wakes.map((w) => w.kind)).toEqual([LEARNER_WAKE.missing]);
     expect(h.wakes[0]!.message).toContain("no `eod-curation-receipt` arrived within 180 minutes");
     expect(h.learner.status()).toMatchObject({ state: "missing", offered: 1 });
+    // The incident started at the receipt's deadline (delivered 10:00 + 180
+    // min), not when the check that recorded the wake happened to run.
+    expect(h.learner.status().incident).toEqual({
+      day: "2026-10-07",
+      state: "missing",
+      count: 1,
+      since: "2026-10-07T13:00:00.000Z",
+    });
     // A late receipt still lands and settles the day.
     expect(
       h.learner.applyReceipt({
