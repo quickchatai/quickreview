@@ -451,6 +451,7 @@ describe("the result file: the harness's payload + the OCR-shaped view", () => {
     expect(renderCodexReport(set, t, [CASE, WITH])).not.toContain("Reviewed WITHOUT");
   });
 
+  // MUTATION: render aacrScoreTable(roundMetrics(…)) instead of aacrScoreTableFor (renderCodexReport) — this fails
   it("a report over some cases never shows the score of an eval over others", () => {
     const set = { name: "s", dataset: { commit: "c".repeat(40) } } as unknown as CaseSet;
     writeFileSync(join(t, "run.json"), JSON.stringify({ reviewer: "codex" }));
@@ -480,13 +481,19 @@ describe("the result file: the harness's payload + the OCR-shaped view", () => {
     expect(other).not.toContain("| 1 | 1/1 |");
     expect(other).toContain("| — | — | — | — | — | — | — | — | — |");
     expect(other).toContain(
-      "The scores on disk are not shown: the eval scored 1 case(s) outside this report (`o__r@7654321`).",
+      "_Scores not shown: the saved evaluation scored 1 case(s), not the 1 selected here.",
     );
     // An eval over exactly this report's case is shown.
     scored([CASE.instance_id]);
     const own = renderCodexReport(set, t, [CASE]);
     expect(own).toContain("| 1 | 1/1 |");
     expect(own).not.toContain("not shown");
+    // …and is not the score of a report over more cases than it scored.
+    const more = renderCodexReport(set, t, [CASE, { ...CASE, instance_id: "o__r@7654321" }]);
+    expect(more).not.toContain("| 1 | 1/2 |");
+    expect(more).toContain(
+      "_Scores not shown: the saved evaluation scored 1 case(s), not the 2 selected here.",
+    );
   });
 
   it("a result that records no token usage has unknown tokens, never zero", () => {

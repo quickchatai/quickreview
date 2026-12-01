@@ -4,9 +4,9 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { BenchCase, CaseSet } from "./aacr.js";
-import { aacrScoreTable, caseWarningsSection } from "./armrun.js";
+import { caseWarningsSection } from "./armrun.js";
 import { readCodexSummary, type CodexCaseSummary } from "./codex.js";
-import { datasetLine, kTokens, reportPreamble, roundMetricsFor } from "./report.js";
+import { aacrScoreTableFor, datasetLine, kTokens, reportPreamble } from "./report.js";
 
 /** A run recorded before run.json carried its endpoint ran on the login. */
 const LEGACY_ENDPOINT = "Codex's native ChatGPT login (the refresh-disabled token copy)";
@@ -45,13 +45,7 @@ export function renderCodexReport(set: CaseSet, outDir: string, cases: BenchCase
   L.push("");
   L.push("## Scores (the AACR harness; Codex reader = OCR reader on this file, checked per case)");
   L.push("");
-  const scores = roundMetricsFor(join(outDir, "results", "all"), cases);
-  L.push(...aacrScoreTable(scores, cases.length));
-  if (scores.foreign.length)
-    L.push(
-      "",
-      `The scores on disk are not shown: the eval scored ${scores.foreign.length} case(s) outside this report (${scores.foreign.map((id) => `\`${id}\``).join(", ")}). Re-run eval over these cases to score them.`,
-    );
+  L.push(...aacrScoreTableFor(join(outDir, "results", "all"), cases));
   L.push("");
   L.push("## Per case");
   L.push("");

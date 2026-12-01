@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { BenchCase, CaseSet } from "../src/bench/aacr.js";
 import { renderClaudeReport } from "../src/bench/claudecode.js";
+import { renderCodexReport } from "../src/bench/codexreport.js";
 import { renderOpencodeReport } from "../src/bench/opencode.js";
 import { renderPireviewReport } from "../src/bench/pireview.js";
 import { renderPragentReport } from "../src/bench/pragent.js";
@@ -65,6 +66,7 @@ afterEach(() => rmSync(out, { recursive: true, force: true }));
 // MUTATION: render aacrScoreTable(roundMetrics(…)) instead of aacrScoreTableFor in any one of these reports — this fails
 describe.each([
   ["open-code-review", renderOcrReport],
+  ["Codex CLI", renderCodexReport],
   ["PR-Agent", renderPragentReport],
   ["OpenCode", renderOpencodeReport],
   ["Claude Code", renderClaudeReport],

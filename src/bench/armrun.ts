@@ -1,7 +1,9 @@
 // What the third-party arms' runs share around their own case runners (the
-// Codex CLI, OCR, OpenCode and pi-review arms): setting a run dir up for a new
-// configuration, the run record's lifecycle fields, the harness's time
-// budget, the prepared tree's merge-base check and the AACR score table.
+// Codex CLI, OCR, OpenCode, PR-Agent, pi-review and Claude Code arms): setting
+// a run dir up for a new configuration (the results outside a selection
+// included, whose lister the QuickReview arm shares), the run record's
+// lifecycle fields, the harness's time budget and the prepared tree's
+// merge-base check. The AACR score table is report.ts's aacrScoreTableFor.
 
 import { CASE_FILES } from "./artifacts.js";
 import { existsSync, readdirSync, rmSync } from "node:fs";
@@ -201,9 +203,6 @@ export async function checkMergeBase(
       : `merge-base(${c.base_commit.slice(0, 7)}, head) = ${mb.stdout.trim() || mb.stderr.trim().slice(0, 200)}, prefetched ${meta.merge_base.slice(0, 7)}`,
   };
 }
-
-/** The AACR score table, report.ts's: the arms render it from there. */
-export { aacrScoreTable } from "./report.js";
 
 /** The report's "Warnings (case errors)" section: every case with an error,
  * a warning or a failed merge-base check; nothing when there is none. */
