@@ -448,6 +448,94 @@ describe("a round that renders nothing: the session's own comments are a scorer 
   });
 });
 
+/** One round whose fake pi writes `files` into its case dir, under `cfg`. */
+async function writtenRound(
+  name: string,
+  files: Record<string, string>,
+  cfg: ReturnType<typeof benchConfig>,
+) {
+  const dir = mkdtempSync(join(tmp, `${name}-`));
+  const c = mkCase(B1);
+  const cstore = join(dir, "store");
+  execFileSync("git", ["clone", "--quiet", "--bare", join(tmp, "work"), storeDir(cstore, c)]);
+  const root = join(dir, "root");
+  mkdirSync(root);
+  for (const entry of readdirSync(ROOT))
+    if (!["wt", ".git", "state"].includes(entry)) symlinkSync(join(ROOT, entry), join(root, entry));
+  const outDir = join(dir, "out");
+  const caseDir = join(outDir, "cases", safeId(c.instance_id));
+  const piBin = join(dir, "fake-pi");
+  writeFileSync(
+    piBin,
+    `#!${process.execPath}\nprocess.stdin.resume(); process.stdin.on('end', () => { const fs = require('node:fs'); for (const [name, text] of Object.entries(${JSON.stringify(files)})) fs.writeFileSync(require('node:path').join(${JSON.stringify(caseDir)}, name), text); console.log('{}'); });\n`,
+  );
+  chmodSync(piBin, 0o755);
+  const summary = await reviewCase(
+    c,
+    metaFor(c),
+    {
+      root,
+      store: cstore,
+      outDir,
+      agentDir: join(dir, "agent"),
+      timeoutMs: 10 * 60_000,
+      runtime: piCliRuntime({ bin: piBin }),
+    },
+    { cfg, ecosystem: ecosystemFor("none"), fingerprint: {} as never },
+  );
+  return { summary, caseDir };
+}
+
+describe("a rendered round under [review] quiet and the default policy", () => {
+  // The render step makes the quiet cut and keeps the session's record beside;
+  // the runner must not police the rendered files a second time.
+  // MUTATION: in round.ts, report renderedPosting only for a non-default
+  // policy (drop the quiet condition) — this fails.
+  it("keeps the session's own record and reports the render's cut", async () => {
+    const entry = (id: string, postedAs: string, severity: string) => ({
+      id,
+      path: "b.ts",
+      line: 1,
+      side: "RIGHT",
+      lens: "pass-baseline",
+      severity,
+      confidence: 0.9,
+      disposition: "posted",
+      posted_as: postedAs,
+      title: `Finding ${id}`,
+      body: `Body of ${id}.`,
+    });
+    const record = {
+      pr: 7,
+      round_no: 1,
+      verdict: "REQUEST_CHANGES",
+      summary: "One blocker.",
+      findings: [entry("f1", "blocker", "P1"), entry("f2", "nit", "nit")],
+    };
+    const cfg = benchConfig("");
+    cfg.review.render_outputs = true;
+    cfg.review.quiet = true;
+    const { summary, caseDir } = await writtenRound(
+      "rendered-quiet",
+      {
+        "outcome.json": JSON.stringify({ verdict: "REQUEST_CHANGES", passes: [] }),
+        "findings-record.json": JSON.stringify(record),
+      },
+      cfg,
+    );
+    expect(summary.status).toBe("ok");
+    const original = JSON.parse(
+      readFileSync(join(caseDir, "findings-record.session.json"), "utf8"),
+    ) as typeof record;
+    expect(original.findings.map((f) => [f.id, f.disposition])).toEqual([
+      ["f1", "posted"],
+      ["f2", "posted"],
+    ]);
+    expect(summary.posting?.withheld.map((w) => w.word)).toEqual(["nits-off"]);
+    expect(summary.posting?.kept).toBe(1);
+  });
+});
+
 describe("the changed files' hunks", () => {
   it("a renamed file with one edited line gets that hunk, not the whole file as added", async () => {
     const repo = join(tmp, "rename");
