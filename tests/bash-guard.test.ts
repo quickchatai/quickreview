@@ -1689,6 +1689,41 @@ describe("checkReadPath and the file-tool veto", () => {
     expect(veto("grep", { pattern: "openai_api_key", path: "wt/pr-5" })).toBeUndefined();
     expect(veto("grep", { pattern: "model-env", path: "wt/pr-5" })).toBeUndefined();
   });
+
+  // `qcr open` runs pi on a private agent dir holding a copy of the login
+  // (src/opencli.ts openEnv: PI_CODING_AGENT_DIR).
+  // MUTATION: drop `loginSourceDirs(process.env)` from the shim's secretDirs
+  // (extensions/cli/bash-guard.ts) — the login copy is readable and this fails.
+  it("the shim fences the agent dir the pi runs on: its login copy is no tool's to read", () => {
+    const root = mkdtempSync(join(tmpdir(), "bash-guard-agentdir-"));
+    const agentDir = join(root, "open-agent");
+    mkdirSync(agentDir);
+    writeFileSync(join(agentDir, "auth.json"), "{}");
+    const before = process.env.PI_CODING_AGENT_DIR;
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    try {
+      let handler: ((event: Record<string, unknown>, ctx?: unknown) => unknown) | undefined;
+      activate({
+        on: (event: string, h: (e: Record<string, unknown>, ctx?: unknown) => unknown) => {
+          if (event === "tool_call") handler = h;
+        },
+      } as never);
+      const call = (toolName: string, input: Record<string, unknown>): unknown =>
+        handler!({ type: "tool_call", toolName, toolCallId: "t", input }, { cwd: root });
+      expect(call("read", { path: join(agentDir, "auth.json") })).toMatchObject({ block: true });
+      expect(call("read", { path: "open-agent/auth.json" })).toMatchObject({ block: true });
+      expect(call("ls", { path: agentDir })).toMatchObject({ block: true });
+      expect(call("grep", { pattern: "refresh", path: agentDir })).toMatchObject({ block: true });
+      expect(call("bash", { command: `cat ${agentDir}/auth.json` })).toMatchObject({
+        block: true,
+      });
+      expect(call("read", { path: join(root, "notes.md") })).toBeUndefined();
+    } finally {
+      if (before === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = before;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("reader arguments received by the program", () => {
