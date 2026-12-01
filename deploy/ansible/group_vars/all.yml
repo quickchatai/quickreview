@@ -173,6 +173,10 @@ memory_container_memory: "3g"
 
 timezone: Europe/Warsaw
 container_uid: 1001                   # the uid the daemon runs as and the host directories belong to
+# The host account provision creates for container_uid (system, no login), so
+# the uid that owns the secrets is never given to a person or another service.
+# The preflight refuses a host where the uid or this name is another account.
+container_user: quickreview
 # The identity the model's tools run as: never the container
 # uid, so they cannot read secrets/ or pi's login, and a gid of its own, which
 # the container user is given too (--group-add) and which owns only the
@@ -204,7 +208,9 @@ cloudflared_enabled: true
 # (~/.config/qcr/<install>/secrets). This default — the default
 # install's home — only serves a playbook run by hand.
 secrets_src: "{{ lookup('env', 'HOME') }}/.config/qcr/default/secrets"
-# Expected files there: app_id, app.pem, webhook_secret; optional, a model
+# Expected files there: app_id, app.pem, webhook_secret (under config.toml
+# `[github] auth = "user"`, which deploy.sh passes as github_auth: github_token
+# instead of the three); optional, a model
 # provider's key for pi as model-env/<ENV_NAME> (one file per environment
 # variable, named as the provider documents; the older openai_api_key is
 # still read); tunnel_token only when cloudflared_enabled;
