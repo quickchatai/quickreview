@@ -779,6 +779,107 @@ describe("replay: cost first, subagents, side by side", () => {
     expect(c!.complete).toEqual({ old: false, new: false });
   });
 
+  // A PR finding may omit its line (pass-common.md: "omit if unanchorable"):
+  // the review body's finding, not a broken answer.
+  // MUTATION: read the lens's answer with the scan's grammar in
+  // ReplayRunner.runCase (drop `pr: true`) — the body-only finding is dropped,
+  // the lens reads as having answered nothing, and this fails.
+  it("a lens whose only finding is body-only answered — the finding is validated and compared like any other", async () => {
+    const calls: Call[] = [];
+    const rr = runner(calls, undefined, (spec, outcome) =>
+      spec.agent.startsWith("pass-baseline--")
+        ? {
+            ...outcome,
+            output: [
+              `FINDINGS pass-baseline PR#7 @${HEAD}`,
+              `- path: ${FILE}`,
+              "  kind: design",
+              "  severity: P2",
+              "  claim: The token check belongs in the middleware, not in each handler.",
+            ].join("\n"),
+          }
+        : outcome,
+    );
+    const p = previewOf(await rr.preview({ prs: [7], old: "none" }));
+    const run = await ran(rr, p.key);
+    const baseline = run.cases.find((c) => c.lens === "pass-baseline")!;
+    expect(baseline.status).toBe("done");
+    expect(baseline.findings).toEqual([
+      expect.objectContaining({ path: FILE, kind: "design", body_only: true }),
+    ]);
+    // The validator is handed it without a line, and keeps it.
+    const asked = calls.filter((c) => c.spec.agent.startsWith(`${VALIDATE_PASS}--`));
+    expect(asked.length).toBeGreaterThan(0);
+    for (const a of asked) {
+      const item = a.spec.prompt.split(`- path: ${FILE}`).find((x) => x.includes("kind: design"))!;
+      expect(item).not.toMatch(/^\s*line:/m);
+    }
+    const [c] = compareRun(run);
+    const both = c!.both.filter((b) => b.new!.kind === "design");
+    expect(both).toHaveLength(1);
+    expect(both[0]!.old!).toMatchObject({
+      body_only: true,
+      validated: true,
+      lens: "pass-baseline",
+    });
+    expect(renderReplayStatus(rr.status())).toContain(`${FILE} (no line: the review body)`);
+  });
+
+  // MUTATION: leave `c.dropped` unset on the failed-answer path in
+  // ReplayRunner.runCase — items the lens wrote and the replay could not
+  // read vanish, and this fails.
+  it("a lens whose every item is unreadable fails its case and records what it dropped", async () => {
+    const rr = runner([], undefined, (spec, outcome) =>
+      spec.agent.startsWith("pass-baseline--")
+        ? {
+            ...outcome,
+            output: `FINDINGS pass-baseline PR#7 @${HEAD}\n- kind: design\n  severity: P2\n  claim: No file named.`,
+          }
+        : outcome,
+    );
+    const p = previewOf(await rr.preview({ prs: [7], old: "none" }));
+    const run = await ran(rr, p.key);
+    const baseline = run.cases.find((c) => c.lens === "pass-baseline")!;
+    expect(baseline.status).toBe("failed");
+    expect(baseline.dropped).toBe(1);
+    expect(baseline.error).toContain("1 item without a path or claim");
+  });
+
+  // pass-common.md: `side: RIGHT|LEFT` — a LEFT line is a removed one, in
+  // the base's numbering.
+  // MUTATION: read the lens's answer with the scan's grammar in
+  // ReplayRunner.runCase (drop `pr: true`) — the side is lost before the
+  // validator reads it, and this fails.
+  it("a finding on a removed line keeps its LEFT side through validation", async () => {
+    const calls: Call[] = [];
+    const rr = runner(calls, undefined, (spec, outcome) =>
+      spec.agent.startsWith("pass-baseline--")
+        ? {
+            ...outcome,
+            output: [
+              `FINDINGS pass-baseline PR#7 @${HEAD}`,
+              `- path: ${FILE}`,
+              "  line: 2",
+              "  side: LEFT",
+              "  kind: correctness",
+              "  severity: P2",
+              "  claim: The removed return let callers rely on an empty token passing.",
+            ].join("\n"),
+          }
+        : outcome,
+    );
+    const p = previewOf(await rr.preview({ prs: [7], old: "none" }));
+    const run = await ran(rr, p.key);
+    const baseline = run.cases.find((c) => c.lens === "pass-baseline")!;
+    expect(baseline.findings).toEqual([expect.objectContaining({ start: 2, side: "LEFT" })]);
+    for (const a of calls.filter((c) => c.spec.agent.startsWith(`${VALIDATE_PASS}--`)))
+      expect(a.spec.prompt).toMatch(/line: 2\n\s*side: LEFT/);
+    const [c] = compareRun(run);
+    const left = c!.findings.new.filter((f) => f.lens === "pass-baseline");
+    expect(left).toEqual([expect.objectContaining({ side: "LEFT", validated: true })]);
+    expect(renderReplayStatus(rr.status())).toContain(`${FILE}:2 (LEFT: a removed line)`);
+  });
+
   it("a case refused only while another's reservation is in flight is run once it settles — and the validators still run", async () => {
     // Cap $0.06; each lens and validator is estimated at ~$0.0056. The first
     // case costs $0.05 while the second is still in flight: the third does not
@@ -1460,6 +1561,19 @@ describe("replay rules", () => {
     expect(r.both[0]!.new!.severity).toBe("P1");
     expect(r.old_only.map((x) => x.path)).toEqual(["b.py"]);
     expect(r.new_only.map((x) => x.path).sort()).toEqual(["a.py", "c.py"]);
+  });
+
+  // MUTATION: drop the side test from sameFinding (src/setup/replay.ts) — a
+  // removed line and the head's line of the same number pair, and this fails.
+  it("pairs a finding only on the same diff side; a body-only one only with a body-only one", () => {
+    const sides = compareFindings([f({ side: "LEFT" })], [f({}), f({ side: "LEFT" })]);
+    expect(sides.both).toHaveLength(1);
+    expect(sides.both[0]!.new!.side).toBe("LEFT");
+    expect(sides.new_only).toEqual([f({})]);
+    const body = f({ start: 0, end: 0, body_only: true });
+    const loose = compareFindings([body], [f({ start: 2, end: 2 }), body]);
+    expect(loose.both).toEqual([{ old: body, new: body }]);
+    expect(loose.new_only).toEqual([f({ start: 2, end: 2 })]);
   });
 
   it("a validator's answer keeps survivors under their lens, marks doubts, and counts the killed", () => {

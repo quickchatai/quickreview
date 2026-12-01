@@ -805,7 +805,10 @@ export function sameReadingLens(a: string, b: string): boolean {
 export function candidateItem(f: ScanCandidate): string {
   return [
     `- path: ${f.path}`,
-    `  line: ${f.start === f.end ? f.end : `${f.start}-${f.end}`}`,
+    // A PR finding's anchor as its lens wrote it: none for a body-only one,
+    // and its side when it is a removed line.
+    ...(f.body_only ? [] : [`  line: ${f.start === f.end ? f.end : `${f.start}-${f.end}`}`]),
+    ...(f.side === "LEFT" ? ["  side: LEFT"] : []),
     `  kind: ${f.kind}`,
     // The severity the LENS wrote, not the capped one: the validator audits
     // reachability, and a corrected `routine` must be able to restore it —
@@ -859,12 +862,15 @@ export function scanValidatorPrompt(
 export const SEVERITIES = ["P0", "P1", "P2", "P3", "nit"] as const;
 export type ScanSeverity = (typeof SEVERITIES)[number];
 
-/** A finding's place: its file, its line range and its kind. */
+/** A finding's place: its file, its line range and its kind — and, for a
+ * PR finding, its diff side and whether it has a line at all. */
 interface Placed {
   path: string;
   start: number;
   end: number;
   kind: string;
+  side?: "LEFT";
+  body_only?: true;
 }
 
 /**
@@ -879,12 +885,15 @@ export function survivorSource<T extends Placed>(
   candidates: readonly T[],
   used: ReadonlySet<T>,
 ): T | undefined {
+  // A PR finding's lines are on its own diff side; a body-only one, with
+  // no line, stands on its file alone.
   const open = candidates.filter(
     (c) =>
       !used.has(c) &&
       c.path === survivor.path &&
-      c.start <= survivor.end &&
-      survivor.start <= c.end,
+      (survivor.body_only === true ||
+        c.body_only === true ||
+        (c.side === survivor.side && c.start <= survivor.end && survivor.start <= c.end)),
   );
   return open.find((c) => c.kind === survivor.kind) ?? open[0];
 }
@@ -909,6 +918,14 @@ export interface ScanCandidate {
   evidence: string | null;
   fix: string | null;
   detail: string | null;
+  /** A PR finding's diff side when it is `LEFT`: a removed line, in the
+   * base's numbering. Absent: the head's side. Read only from a PR answer
+   * (`pr: true`); a scan finding never has one. */
+  side?: "LEFT";
+  /** A PR finding written with no line (unanchorable: the review body's);
+   * its `start` and `end` are 0. Read only from a PR answer (`pr: true`); a
+   * scan finding without lines is dropped. */
+  body_only?: true;
 }
 
 export interface ScanSuggestion {
@@ -1084,15 +1101,19 @@ export function normalizeKind(v: string | undefined): string {
 function readFindings(
   text: string,
   root: string | null,
+  pr = false,
 ): { candidates: ScanCandidate[]; dropped: number } {
-  const { read, dropped } = readFindingItems(text, root);
+  const { read, dropped } = readFindingItems(text, root, pr);
   return { candidates: read.map((r) => r.candidate), dropped };
 }
 
-/** `readFindings`, each candidate beside the raw fields it was read from. */
+/** `readFindings`, each candidate beside the raw fields it was read from.
+ * `pr`: a PR lens's grammar (prompts/pass-common.md) — `side:` is read, and
+ * an item with no line is a body-only finding rather than a drop. */
 function readFindingItems(
   text: string,
   root: string | null,
+  pr = false,
 ): { read: Array<{ candidate: ScanCandidate; fields: Map<string, string> }>; dropped: number } {
   const read: Array<{ candidate: ScanCandidate; fields: Map<string, string> }> = [];
   let dropped = 0;
@@ -1101,10 +1122,12 @@ function readFindingItems(
     const claim = (f.get("claim") ?? "").trim();
     const range =
       lineRange(f.get("line")) ?? lineRange(/:(\d+(?:-\d+)?)`?$/.exec(f.get("path") ?? "")?.[1]);
-    if (path === "" || claim === "" || range === null) {
+    if (path === "" || claim === "" || (range === null && !pr)) {
       dropped++;
       continue;
     }
+    const left =
+      pr && range !== null && /^left\b/i.test((f.get("side") ?? "").trim().replace(/[`*]/g, ""));
     const conf = Number((f.get("confidence") ?? "").trim());
     const opt = (k: string): string | null => {
       const v = f.get(k)?.trim();
@@ -1115,7 +1138,7 @@ function readFindingItems(
     const severity = reachabilityCappedSeverity(said, reachability);
     const candidate: ScanCandidate = {
       path,
-      ...range,
+      ...(range ?? { start: 0, end: 0 }),
       kind: normalizeKind(f.get("kind")),
       severity,
       confidence: (f.get("confidence") ?? "").trim() !== "" && Number.isFinite(conf) ? conf : null,
@@ -1127,6 +1150,8 @@ function readFindingItems(
       // candidate's fix when no `fix:` is written.
       fix: opt("fix") ?? opt("request"),
       detail: opt("detail"),
+      ...(left ? { side: "LEFT" as const } : {}),
+      ...(range === null ? { body_only: true as const } : {}),
     };
     read.push({ candidate, fields: f });
   }
@@ -1161,13 +1186,20 @@ function blockBody(text: string, name: string): string | null {
  */
 export function parseScanAnswer(
   text: string,
-  opts: { root?: string | null; deepLenses?: readonly string[]; maxSuggestions?: number } = {},
+  opts: {
+    root?: string | null;
+    deepLenses?: readonly string[];
+    maxSuggestions?: number;
+    /** A PR lens's answer (the PR replay): its `side:` is kept, and a
+     * finding with no line is body-only, never dropped. */
+    pr?: boolean;
+  } = {},
 ): ParsedScanAnswer {
   const root = opts.root ?? null;
   const lenses = opts.deepLenses ?? SCAN_DEEP_LENSES;
   const cap = opts.maxSuggestions ?? MAX_SUGGESTIONS;
   const head = findingsPart(text);
-  const { candidates, dropped } = readFindings(head, root);
+  const { candidates, dropped } = readFindings(head, root, opts.pr === true);
   const none = candidates.length === 0 && /^\s*NONE\s*$/m.test(head);
   const suggestions: ScanSuggestion[] = [];
   let suggestionsDropped = 0;
@@ -1284,6 +1316,9 @@ function judgementLines(body: string | null, root: string | null): DoubtLine[] {
 export function parseValidatorAnswer(
   text: string,
   root: string | null,
+  /** `pr`: a PR validator's answer (the PR replay), read as `parseScanAnswer`
+   * reads a PR lens's. */
+  opts: { pr?: boolean } = {},
 ): {
   survivors: SkepticSurvivor[];
   dropped: number;
@@ -1292,7 +1327,7 @@ export function parseValidatorAnswer(
   answered: boolean;
 } {
   const head = findingsPart(text);
-  const { read, dropped } = readFindingItems(head, root);
+  const { read, dropped } = readFindingItems(head, root, opts.pr === true);
   const survivors = read.map(({ candidate, fields }): SkepticSurvivor => {
     const said = (fields.get("validity") ?? "").trim().replace(/[`*]/g, "").toLowerCase();
     const scenario = fields.get("scenario")?.trim() || null;

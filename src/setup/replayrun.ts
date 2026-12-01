@@ -882,8 +882,7 @@ export class ReplayRunner {
     // is more: a case past its estimate leaves that much less for the next.
     const committed = (): number =>
       [...live.values()].reduce((t, v) => t + Math.max(v.est, v.spent), 0);
-    const within = (est: number): boolean =>
-      run.spent_usd + committed() + est <= run.cap_usd + EPS;
+    const within = (est: number): boolean => run.spent_usd + committed() + est <= run.cap_usd + EPS;
     const phase = async (list: readonly CaseJob[]): Promise<void> => {
       let next = 0;
       const lane = async (): Promise<void> => {
@@ -1027,13 +1026,24 @@ export class ReplayRunner {
       }
     }
     if (c.kind === "lens") {
-      const answer = parseScanAnswer(outcome.output, { root: job.root, deepLenses: [] });
+      // A PR lens's grammar: its findings' diff sides kept, a finding with
+      // no line the review body's.
+      const answer = parseScanAnswer(outcome.output, {
+        root: job.root,
+        deepLenses: [],
+        pr: true,
+      });
+      c.dropped = answer.dropped;
       if (answer.candidates.length === 0 && !answer.none) {
         // Prose with neither findings nor NONE (a tool error told in
         // words, a broken grammar) is not "nothing found": the side is
         // incomplete, never shown as a clean review.
         c.status = "failed";
-        c.error = "the lens answered with no finding and no NONE line";
+        c.error = `the lens answered with no finding and no NONE line${
+          answer.dropped > 0
+            ? ` (${answer.dropped} item${answer.dropped === 1 ? "" : "s"} without a path or claim, dropped)`
+            : ""
+        }`;
         return spent;
       }
       c.findings = answer.candidates.map((f) => ({
@@ -1042,7 +1052,6 @@ export class ReplayRunner {
         doubt: null,
         validated: false,
       }));
-      c.dropped = answer.dropped;
       c.none = answer.none;
     } else {
       const v = validated(outcome.output, job.root, candidates);
@@ -1119,11 +1128,11 @@ export function validated(
   killed: number;
   answered: boolean;
 } {
-  const answer = parseValidatorAnswer(output, root);
+  const answer = parseValidatorAnswer(output, root, { pr: true });
   const near = (
     a: { path: string; start: number; end: number },
     b: ScanCandidate | ReplayFinding,
-  ): boolean => a.path === b.path && a.start <= b.end && b.start <= a.end;
+  ): boolean => a.path === b.path && b.body_only !== true && a.start <= b.end && b.start <= a.end;
   const used = new Set<ReplayFinding>();
   const findings: ReplayFinding[] = [];
   for (const s of answer.survivors) {
@@ -1139,7 +1148,14 @@ export function validated(
   for (const d of [...answer.doubted, ...vetoes]) {
     const at = { path: d.path, start: d.line ?? 1, end: d.line ?? Number.MAX_SAFE_INTEGER };
     const open = candidates.filter((x) => !used.has(x) && near(at, x));
-    const c = open.find((x) => x.lens === d.lens) ?? open[0];
+    // A body-only candidate has no line to be near: its file is its place,
+    // taken only when no anchored candidate there is meant.
+    const loose = candidates.filter((x) => !used.has(x) && x.path === d.path && x.body_only);
+    const c =
+      open.find((x) => x.lens === d.lens) ??
+      open[0] ??
+      loose.find((x) => x.lens === d.lens) ??
+      loose[0];
     if (!c) continue;
     used.add(c);
     doubted++;

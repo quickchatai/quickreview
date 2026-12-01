@@ -125,8 +125,15 @@ export function renderReplayPreview(p: ReplayPreview): string {
   return out.join("\n\n");
 }
 
+/** Where a finding stands: its line, a removed line marked LEFT, or no line
+ * at all for one the review body carries. */
+function where(f: ReplayFinding): string {
+  if (f.body_only) return `${f.path} (no line: the review body)`;
+  return `${findingLocation(f)}${f.side === "LEFT" ? " (LEFT: a removed line)" : ""}`;
+}
+
 function finding(f: ReplayFinding): string {
-  const at = `${findingLocation(f)}`;
+  const at = where(f);
   const doubt = f.doubt
     ? ` — MAY NOT BE VALID (${f.doubt.word})`
     : f.validated

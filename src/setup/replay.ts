@@ -302,7 +302,7 @@ export function replayValidatorPrompt(
     `The lenses' ${candidates.length} candidate finding(s):`,
     blocks.join("\n\n"),
     "",
-    `Validate every candidate against the worktree. Return the survivors as a findings block headed \`FINDINGS ${validator} PR#${pr.number} @${tree.sha}\` (keep each survivor's path, line, kind and detail), then your DOUBTED and KILLED blocks.`,
+    `Validate every candidate against the worktree. Return the survivors as a findings block headed \`FINDINGS ${validator} PR#${pr.number} @${tree.sha}\` (keep each survivor's path, line, kind and detail — and its side; a candidate with no line stays without one), then your DOUBTED and KILLED blocks.`,
   ].join("\n");
 }
 
@@ -335,14 +335,15 @@ export function bySeverity(a: ReplayFinding, b: ReplayFinding): number {
 export const NEAR_LINES = 3;
 
 /** Two findings the two sides may share: the same file and class of problem
- * (or the same lens), anchored at the same code give or take a few lines. */
+ * (or the same lens), anchored at the same code give or take a few lines —
+ * on the same diff side, a removed line never the head's line of the same
+ * number. A body-only finding has no code to be anchored at: it pairs only
+ * with another body-only one. */
 export function sameFinding(a: ReplayFinding, b: ReplayFinding): boolean {
-  return (
-    a.path === b.path &&
-    (a.kind === b.kind || a.lens === b.lens) &&
-    a.start <= b.end + NEAR_LINES &&
-    b.start <= a.end + NEAR_LINES
-  );
+  if (a.path !== b.path || (a.kind !== b.kind && a.lens !== b.lens)) return false;
+  if (a.body_only === true || b.body_only === true)
+    return a.body_only === true && b.body_only === true;
+  return a.side === b.side && a.start <= b.end + NEAR_LINES && b.start <= a.end + NEAR_LINES;
 }
 
 export interface ComparedPair {
