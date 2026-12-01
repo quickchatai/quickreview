@@ -50,8 +50,14 @@ export const EXTENSION_ENV: Readonly<Record<string, ExtensionEnvEntry>> = {
   },
   QCR_SANDBOX_ROOT: {
     kind: "extension-config",
-    readers: ["bash-guard.ts", "cli/bash-guard-ambient.ts", "inject-bridge.ts", "ledger-pin.ts"],
-    note: "the sandbox the session runs in; also a relocator bash-guard refuses in a command",
+    readers: [
+      "bash-guard.ts",
+      "cli/bash-guard-ambient.ts",
+      "inject-bridge.ts",
+      "ledger-pin.ts",
+      "lens.ts",
+    ],
+    note: "the sandbox the session runs in (its reviewer stub is the lens passes' context file); also a relocator bash-guard refuses in a command",
   },
   QCR_WORKTREE: {
     kind: "extension-config",
