@@ -55,6 +55,12 @@ import {
 } from "../src/bench/aacr.js";
 import { parseReferenceLabels, recallByQuality, renderReport } from "../src/bench/report.js";
 import { caseCostUsd } from "../src/bench/cost.js";
+import {
+  lensSessionsOf,
+  mainSessionOf,
+  readOpenMeta,
+  writeOpenMeta,
+} from "@quickchatai/pi-quickreview/src/engine/openable.js";
 import { renderReviewFromRecord } from "@quickchatai/pi-quickreview/src/reviewrender.js";
 import {
   AuthExpiring,
@@ -2407,6 +2413,26 @@ describe("report and result bookkeeping", () => {
       // This attempt's own stream is all the case cost.
       writeFileSync(join(caseDir, "pi-events.jsonl"), call(2));
       expect(caseCostUsd(caseDir)).toEqual({ usd: 2, source: "pi" });
+    } finally {
+      rmSync(out, { recursive: true, force: true });
+    }
+  });
+
+  it("an unprefetched attempt leaves no earlier attempt's conversation for `qcr open`", () => {
+    const out = mkdtempSync(join(tmpdir(), "bench-unprefetched-sessions-"));
+    try {
+      const caseDir = join(out, "cases", safeId(c.instance_id));
+      mkdirSync(join(caseDir, "session"), { recursive: true });
+      mkdirSync(join(caseDir, "lens-sessions", "r1"), { recursive: true });
+      writeFileSync(join(caseDir, "session", "earlier.jsonl"), '{"type":"session"}\n');
+      writeFileSync(join(caseDir, "lens-sessions", "r1", "earlier.jsonl"), '{"type":"session"}\n');
+      writeOpenMeta(caseDir, { version: 1, sessionName: "s", cwd: out, model: "", env: {} });
+      expect(mainSessionOf(caseDir)).not.toBeNull();
+      // MUTATION: drop MAIN_SESSION_DIR from clearAttemptFiles (runner.ts) — this fails
+      recordUnprefetched(out, c, "no store", { qcr_commit: "x" } as unknown as RunFingerprint);
+      expect(mainSessionOf(caseDir)).toBeNull();
+      expect(lensSessionsOf(caseDir)).toEqual([]);
+      expect(readOpenMeta(caseDir)).toBeNull();
     } finally {
       rmSync(out, { recursive: true, force: true });
     }
