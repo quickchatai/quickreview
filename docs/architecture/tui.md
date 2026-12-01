@@ -550,7 +550,12 @@ and the executed trace lands on the notice line. Idempotency comes from
 a crash mid-execute cannot re-run it (a double-send or a double-arm is worse
 than a lost request, which the companion notices from the missing result and
 re-requests). Results are written as `<name>.result.json`; a malformed or
-unknown request produces a refused result, never a crash.
+unknown request produces a refused result, never a crash. A request that does
+not parse yet and changed in the last few seconds is left for the next sweep,
+since its writer may still be writing it. The sweep follows no link the
+companion could plant in the queue: a queue or `.done/` that is a symlink is
+not swept, a request that is not a regular file is refused unread, and a
+result is written to a fresh temp file and renamed over its name.
 
 **TUI → companion: `/evidence`** (`src/tui/evidence.ts`). The companion cannot
 reach the deployment host, so the TUI — which already holds that access —
