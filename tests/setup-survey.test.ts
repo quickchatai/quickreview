@@ -672,6 +672,36 @@ describe("a survey run", () => {
     });
   });
 
+  it("a note names the commit only when the files its case read are that commit's, before and after — an edited checkout's notes name none", async () => {
+    const repo = fakeRepo({ ...REPO });
+    const edited = new Set(Object.keys(REPO).filter((p) => p.startsWith("web/")));
+    repo.matchesHead = (paths) => !paths.some((p) => edited.has(p));
+    const fake = new FakeCases((spec) => {
+      // backend's files are edited while its case reads them
+      if (spec.unit === "backend") for (const f of spec.files) edited.add(f);
+      return answer(`[convention] ${spec.unit} note`);
+    });
+    const { engine, mem } = await started({ cases: fake, repo });
+    await engine.surveyIdle();
+    const shas = Object.fromEntries(
+      mem.live().map((e) => [parseEventTags(e.text).unit, parseEventTags(e.text).sha ?? null]),
+    );
+    expect(shas).toEqual({
+      [REPO_SCOPE]: "abc123def456",
+      payments: "abc123def456",
+      backend: null,
+      web: null,
+    });
+  });
+
+  it("a reader that cannot tell whether the checkout is the commit names none", async () => {
+    const fake = new FakeCases((spec) => answer(`[convention] ${spec.unit} note`));
+    const { engine, mem } = await started({ cases: fake });
+    await engine.surveyIdle();
+    expect(mem.live()).toHaveLength(4);
+    expect(mem.live().every((e) => parseEventTags(e.text).sha === undefined)).toBe(true);
+  });
+
   it("never runs more cases at once than its concurrency", async () => {
     const fake = new FakeCases((spec) => answer(`[convention] ${spec.unit} note`));
     const { engine } = await started({ cases: fake, concurrency: 2 });

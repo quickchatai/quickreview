@@ -604,6 +604,15 @@ export class SurveyRunner {
     c.status = "running";
     c.started_at = this.ports.clock().toISOString();
     this.store(file);
+    // A note names the run's commit only when every file the case reads was
+    // that commit's, before the case and after it: an edited working tree is
+    // not the commit, and its notes carry no sha.
+    const focus = plan.files.map((f) => f.path);
+    const atHead = (): boolean =>
+      run.head !== null &&
+      this.ports.repo.head() === run.head &&
+      this.ports.repo.matchesHead?.(focus) === true;
+    const headBefore = atHead();
 
     let outcome;
     try {
@@ -637,7 +646,6 @@ export class SurveyRunner {
     // A lens that opened none of its files read nothing, whatever it
     // answered: its notes are not drawn from the code, and it must never
     // authorize retiring the unit's earlier notes.
-    const focus = plan.files.map((f) => f.path);
     const unread = unreadFocus(outcome.reads, focus, this.opts.repoRoot);
     if (unread !== null) {
       c.status = "failed";
@@ -668,9 +676,10 @@ export class SurveyRunner {
       this.store(file);
       return null;
     }
+    const sha = headBefore && atHead() ? run.head : null;
     const written: string[] = [];
     for (const note of parsed.notes) {
-      const r = await this.write(surveyMemoryText(note, plan.unit, run.id, run.head));
+      const r = await this.write(surveyMemoryText(note, plan.unit, run.id, sha));
       if (r.ok) {
         c.notes_written++;
         written.push(`[${note.kind}] ${note.text}`);

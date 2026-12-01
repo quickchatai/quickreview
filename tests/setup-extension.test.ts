@@ -948,6 +948,37 @@ describe("checkoutReader", () => {
     });
   });
 
+  it("says whether files hold their blobs at HEAD — an edit, an untracked file or a link is not the commit", () => {
+    const repo = join(dir, "at-head");
+    tree(repo, { "a.py": "x\n", "sub/b.py": "y\n", "café.ts": "z\n" });
+    symlinkSync("a.py", join(repo, "link.py"));
+    const git = (...args: string[]) =>
+      execFileSync("git", ["-C", repo, ...args], { stdio: "ignore" });
+    git("init", "-q");
+    git("add", "-A");
+    git(
+      "-c",
+      "user.email=t@t",
+      "-c",
+      "user.name=t",
+      "-c",
+      "commit.gpgsign=false",
+      "commit",
+      "-qm",
+      "init",
+    );
+    const r = checkoutReader(repo);
+    expect(r.matchesHead?.(["a.py", "sub/b.py", "café.ts"])).toBe(true);
+    expect(r.matchesHead?.([])).toBe(true);
+    expect(r.matchesHead?.(["link.py"])).toBe(false);
+    tree(repo, { "new.py": "n\n" });
+    expect(r.matchesHead?.(["a.py", "new.py"])).toBe(false);
+    writeFileSync(join(repo, "sub/b.py"), "edited\n");
+    expect(r.matchesHead?.(["a.py"])).toBe(true);
+    expect(r.matchesHead?.(["a.py", "sub/b.py"])).toBe(false);
+    expect(checkoutReader(join(dir, "absent")).matchesHead?.(["a.py"])).toBeNull();
+  });
+
   it("falls back to a walk without git, and never reads outside the root or a binary", () => {
     const repo = join(dir, "plain");
     tree(repo, { "x.ts": "x\n", "node_modules/y.js": "y\n", "stray.ts": "const k = `a\0b`;\n" });
