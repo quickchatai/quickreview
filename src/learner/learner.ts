@@ -382,9 +382,7 @@ async function withTimeout<T>(
 
 /** The ops day a candidate's expiry clock runs from: the day it was
  * re-opened, else the day its first packet was built, else its first offer. */
-function clockDay(
-  c: Pick<CandidateRow, "offered_day" | "reopened_day" | "window_day">,
-): string {
+function clockDay(c: Pick<CandidateRow, "offered_day" | "reopened_day" | "window_day">): string {
   return c.reopened_day ?? c.window_day ?? c.offered_day ?? "";
 }
 

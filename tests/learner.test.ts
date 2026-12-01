@@ -2196,7 +2196,11 @@ describe("post-merge recall reads times, merges and retries as they happened", (
     const h = harness({ git: { postMergeTouches: async () => answer } });
     merged(h, 91);
     // Three good reads while the window is open, a day apart.
-    for (const at of ["2026-10-07T10:05:00.000Z", "2026-10-09T10:00:00.000Z", "2026-10-11T10:00:00.000Z"]) {
+    for (const at of [
+      "2026-10-07T10:05:00.000Z",
+      "2026-10-09T10:00:00.000Z",
+      "2026-10-11T10:00:00.000Z",
+    ]) {
       h.setNow(at);
       await h.learner.mine();
     }
