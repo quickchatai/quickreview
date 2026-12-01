@@ -8,12 +8,49 @@
 // Monitoring only: there is deliberately no RSS watchdog and no auto-restart
 // on a memory budget; do not add one under another name.
 import { readFileSync } from "node:fs";
+import { endianness } from "node:os";
 import type { ProcSample } from "./types.js";
 
 /** Linux USER_HZ. Fixed at 100 on every architecture Docker runs here. */
 const TICKS_PER_SEC = 100;
-/** Page size behind `/proc/<pid>/stat` field 24 (rss, in pages). */
-const PAGE_BYTES = 4096;
+/** `AT_PAGESZ` in the ELF auxiliary vector (getauxval(3)). */
+const AT_PAGESZ = 6n;
+/** The page size taken when the kernel's own answer cannot be read. */
+const FALLBACK_PAGE_BYTES = 4096;
+
+/**
+ * The kernel's page size — the unit of `/proc/<pid>/stat` field 24 (rss, in
+ * pages), which is 16 KiB or 64 KiB on some arm64 and ppc64 kernels. Read
+ * from `AT_PAGESZ` in this process's auxiliary vector (`/proc/self/auxv`:
+ * pairs of native-endian 64-bit words, which is every platform Node runs on
+ * here, up to an `AT_NULL` pair). 4 KiB when the vector cannot be read.
+ * Never throws.
+ */
+export function hostPageBytes(
+  readAuxv: () => Buffer = () => readFileSync("/proc/self/auxv"),
+  littleEndian: boolean = endianness() === "LE",
+): number {
+  try {
+    const auxv = readAuxv();
+    const word = (at: number): bigint =>
+      littleEndian ? auxv.readBigUInt64LE(at) : auxv.readBigUInt64BE(at);
+    for (let at = 0; at + 16 <= auxv.length; at += 16) {
+      const type = word(at);
+      if (type === 0n) break;
+      if (type === AT_PAGESZ) {
+        const bytes = Number(word(at + 8));
+        return Number.isSafeInteger(bytes) && bytes > 0 ? bytes : FALLBACK_PAGE_BYTES;
+      }
+    }
+  } catch {
+    /* unreadable: the fallback below */
+  }
+  return FALLBACK_PAGE_BYTES;
+}
+
+/** This host's page size, read once. */
+let hostPage: number | undefined;
+const defaultPageBytes = (): number => (hostPage ??= hostPageBytes());
 
 export interface ProcStat {
   utimeTicks: number;
@@ -50,6 +87,8 @@ export interface ProcSamplerDeps {
    * pid, a non-Linux dev box) yields undefined, never a throw. */
   readStat?: (pid: number) => string | undefined;
   now?: () => number;
+  /** Bytes per page of the `rss` field. Default: this host's (`hostPageBytes`). */
+  pageBytes?: number;
 }
 
 /**
@@ -60,6 +99,7 @@ export interface ProcSamplerDeps {
 export class ProcSampler {
   private readonly readStat: (pid: number) => string | undefined;
   private readonly now: () => number;
+  private readonly pageBytes: number;
   private prev: { pid: number; ticks: number; at: number } | null = null;
 
   constructor(deps: ProcSamplerDeps = {}) {
@@ -73,6 +113,7 @@ export class ProcSampler {
         }
       });
     this.now = deps.now ?? (() => Date.now());
+    this.pageBytes = deps.pageBytes ?? defaultPageBytes();
   }
 
   /** Never throws; undefined simply means "no numbers this tick". */
@@ -93,7 +134,7 @@ export class ProcSampler {
     const prev = this.prev;
     this.prev = { pid, ticks, at };
 
-    const out: ProcSample = { rss_bytes: stat.rssPages * PAGE_BYTES };
+    const out: ProcSample = { rss_bytes: stat.rssPages * this.pageBytes };
     if (prev && prev.pid === pid && at > prev.at) {
       const coreSeconds = (ticks - prev.ticks) / TICKS_PER_SEC;
       const wallSeconds = (at - prev.at) / 1000;
