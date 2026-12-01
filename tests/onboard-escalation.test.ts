@@ -273,6 +273,58 @@ describe("escalation step: every rule survives exactly once, wherever it sits", 
     expect(cfg.escalation.rules[0]!.paths).toEqual(["db/**"]);
   });
 
+  it("keeps a hand rule written as an inline array in [escalation], and replaces its own", async () => {
+    // MUTATION: return only the [[escalation.rules]] blocks from foreignRuleBlocks — this fails.
+    const cfg = await rerun(
+      [
+        "rules = [",
+        '  { name = "hand", to = "bob", why = "he owns billing", paths = ["billing/**"] },',
+        '  { name = "onboarding:alice", to = "alice", why = "the old answer", paths = ["old/**"] },',
+        "]",
+        "",
+      ].join("\n"),
+    );
+    expect(cfg.escalation.rules.map((r) => r.name).sort()).toEqual(["hand", "onboarding:alice"]);
+    expect(cfg.escalation.rules.find((r) => r.name === "hand")).toMatchObject({
+      to: "bob",
+      paths: ["billing/**"],
+    });
+    expect(cfg.escalation.rules.find((r) => r.name === "onboarding:alice")!.paths).toEqual([
+      "db/**",
+    ]);
+    expect(cfg.escalation.targets).toContain("bob");
+  });
+
+  it("keeps a hand rule whose multi-line string has a line that starts with a bracket", async () => {
+    // MUTATION: treat every `[`-leading line as a header in ruleBlocks again — this fails.
+    const rule = [
+      "[[escalation.rules]]",
+      'name = "hand"',
+      'to = "alice"',
+      'why = """',
+      "[billing] is hers:",
+      "[[ledger]] too",
+      '"""',
+      'paths = ["billing/**"]',
+      "",
+    ].join("\n");
+    expect(foreignRuleBlocks(rule)).toEqual([rule]);
+    // Written after another table, at EOF: the block is moved whole, never cut.
+    const text = `${EXAMPLE.replace(/\n*$/, "\n")}${rule}`;
+    parseConfig(text);
+    writeFileSync(configPath, text);
+    const { cfg } = await runStep({
+      enable: "yes",
+      targets: "alice",
+      why: "owns the schema",
+      paths: "db/**",
+    });
+    const hand = cfg.escalation.rules.find((r) => r.name === "hand")!;
+    expect(hand.why).toContain("[billing] is hers:\n[[ledger]] too");
+    expect(hand.paths).toEqual(["billing/**"]);
+    expect(cfg.escalation.rules.map((r) => r.name).sort()).toEqual(["hand", "onboarding:alice"]);
+  });
+
   it("keeps a hand rule's header comment", async () => {
     await rerun(
       [
@@ -315,6 +367,16 @@ describe("valid operator TOML rule spellings", () => {
     const block = '[["escalation".\'rules\']] # operator rule\nname = "mine"\nto = "bob"\n';
     expect(foreignRuleBlocks(block)).toHaveLength(1);
     expect(foreignRuleBlocks(block)[0]).toContain("# operator rule");
+  });
+  it("reads a rule's end past every multi-line string spelling, and only those", () => {
+    const literal = "[[escalation.rules]]\nname = 'a'\nto = 'bob'\nwhy = '''\n[x]\n'''\n";
+    const escaped = '[[escalation.rules]]\nname = "b"\nto = "bob"\nwhy = """\n\\"""\n[y]\n"""\n';
+    // A `"""` in a one-line string or a comment opens nothing: [z] is a table.
+    const notOpened = '[[escalation.rules]]\nname = "c" # """\nto = "\\"\\"\\""\n[z]\nk = 1\n';
+    expect(foreignRuleBlocks(literal + escaped)).toEqual([literal, escaped]);
+    expect(foreignRuleBlocks(notOpened)).toEqual([
+      '[[escalation.rules]]\nname = "c" # """\nto = "\\"\\"\\""\n',
+    ]);
   });
   it("recognizes an owned rule after the loader trims its name", () => {
     const block = '[[escalation.rules]]\nname = " onboarding:alice "\nto = "alice"\n';

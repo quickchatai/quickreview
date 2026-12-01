@@ -48,3 +48,40 @@ export function tomlValueAt(document: unknown, section: string, key: string): un
     ? (table as Record<string, unknown>)[key]
     : undefined;
 }
+
+/** For each line of a TOML text, whether it begins inside a multi-line
+ * string (`"""…"""` or `'''…'''`). Such a line is string content: a `[` that
+ * leads it opens no table. Comments and one-line strings are skipped, so a
+ * `"""` inside either opens nothing. */
+export function linesInMultilineString(lines: readonly string[]): boolean[] {
+  const out: boolean[] = [];
+  let quote: string | null = null;
+  for (const line of lines) {
+    out.push(quote !== null);
+    let i = 0;
+    while (i < line.length) {
+      if (quote !== null) {
+        if (quote === '"""' && line[i] === "\\") i += 2;
+        else if (line.startsWith(quote, i)) {
+          // Up to two more quote characters still close it (`""""`).
+          i += 3;
+          for (let extra = 0; extra < 2 && line[i] === quote[0]; extra++) i++;
+          quote = null;
+        } else i++;
+        continue;
+      }
+      const ch = line[i]!;
+      if (ch === "#") break;
+      if (ch === '"' || ch === "'") {
+        if (line.startsWith(ch.repeat(3), i)) {
+          quote = ch.repeat(3);
+          i += 3;
+          continue;
+        }
+        for (i++; i < line.length && line[i] !== ch; i++) if (ch === '"' && line[i] === "\\") i++;
+      }
+      i++;
+    }
+  }
+  return out;
+}
