@@ -1538,10 +1538,10 @@ describe("the transcript viewer in the board's pane", () => {
     const frame = renderBoard(liveView(), 100, 40);
     const zones = (frame.zones as Zone<BoardAction>[]).filter((z) => z.action.t === "viewer-lens");
     expect(zones.map((z) => z.action)).toEqual([
-      { t: "viewer-lens", lens: "pass-baseline", nth: 0 },
-      { t: "viewer-lens", lens: "pass-security", nth: 0 },
-      { t: "viewer-lens", lens: "pass-security", nth: 1 },
-      { t: "viewer-lens", lens: "pass-extra", nth: 0 },
+      { t: "viewer-lens", lens: "pass-baseline", nth: 0, round: 3 },
+      { t: "viewer-lens", lens: "pass-security", nth: 0, round: 3 },
+      { t: "viewer-lens", lens: "pass-security", nth: 1, round: 3 },
+      { t: "viewer-lens", lens: "pass-extra", nth: 0, round: 3 },
     ]);
     for (const z of zones) {
       expect(z.y1).toBe(z.y2);
@@ -1551,6 +1551,22 @@ describe("the transcript viewer in the board's pane", () => {
       expect(hitTest(frame.zones as Zone<unknown>[], z.x1, z.y1)).toEqual(z.action);
       expect(z.x1).toBeGreaterThan(frame.meta["listW"] ?? 0);
     }
+  });
+
+  // The panel is round 3; a viewer stepped back to round 2 would open round
+  // 2's run of the lens, so the rows pick nothing until it shows round 3.
+  // MUTATION: drop the `row.round !== viewer.round` check — four zones, red.
+  it("declares no lens zones while the viewer shows another round than the panel", () => {
+    const past = { ...viewerPane.viewer!, round: 2, roundIndex: 2, atLatest: false };
+    const frame = renderBoard(liveView({ pi: { ...viewerPane, viewer: past } }), 100, 40);
+    expect((frame.zones as Zone<BoardAction>[]).some((z) => z.action.t === "viewer-lens")).toBe(
+      false,
+    );
+    const none = { ...viewerPane.viewer!, round: undefined };
+    const unread = renderBoard(liveView({ pi: { ...viewerPane, viewer: none } }), 100, 40);
+    expect((unread.zones as Zone<BoardAction>[]).some((z) => z.action.t === "viewer-lens")).toBe(
+      false,
+    );
   });
 
   it("declares no lens zones while the pane is a mirror, or for another PR's viewer", () => {

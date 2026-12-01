@@ -1285,7 +1285,7 @@ export class App {
         // A lens row of the progress panel, with the transcript viewer in the pane.
         const pr = this.selectedPr;
         if (!this.viewerOn(pr)) return;
-        if (this.viewer.selectLens(pr, action.lens, action.nth)) {
+        if (this.viewer.selectLens(pr, action.round, action.lens, action.nth)) {
           this.syncPiPane();
           this.repaint();
           void this.viewer.refresh(pr);

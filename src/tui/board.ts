@@ -59,7 +59,7 @@ export type BoardAction =
   | { t: "open-github"; pr: number }
   | { t: "event-jump"; pr: number }
   | { t: "pi-focus" } // the live pi pane: clicking it types into the session in place
-  | { t: "viewer-lens"; lens: string; nth: number } // a progress row: its lens in the viewer
+  | { t: "viewer-lens"; lens: string; nth: number; round: number } // a progress row: its lens in the viewer
   | { t: "companion" }; // the alert badge: hand the keyboard to the companion column
 
 export interface BoardView {
@@ -720,11 +720,13 @@ type CurrentRound = Pick<
 };
 
 /** A lens row of the progress panel, by its line in the detail: what a click on
- * it selects in the viewer (the `nth` run of `lens` the round started). */
+ * it selects in the viewer (the `nth` run of `lens` the round started), and
+ * the round the panel describes. */
 export interface ProgressRow {
   line: number;
   lens: string;
   nth: number;
+  round: number;
 }
 
 function currentProgressLines(
@@ -837,7 +839,8 @@ function currentProgressLines(
     for (let i = 0; i < rows; i++) {
       // Only a started execution has a transcript to pick: a pending row is
       // no click target, or a click would open another run of the lens.
-      if (executions[i]) rowsOut?.push({ line: firstLine + lines.length, lens: name, nth: i });
+      if (executions[i])
+        rowsOut?.push({ line: firstLine + lines.length, lens: name, nth: i, round: round.round_no });
       lines.push(truncate(agentLine(name, executions[i]), width));
     }
   }
@@ -850,7 +853,7 @@ function currentProgressLines(
     const lens = lensForAgent(agent.agent);
     const nth = added.get(lens) ?? 0;
     added.set(lens, nth + 1);
-    rowsOut?.push({ line: firstLine + lines.length, lens, nth });
+    rowsOut?.push({ line: firstLine + lines.length, lens, nth, round: round.round_no });
     const rendered = agentLine(agent.agent, agent).replace(`${RESET}`, ` · added${RESET}`);
     lines.push(truncate(rendered, width));
   }
@@ -1480,16 +1483,24 @@ export function renderBoard(view: BoardView, cols: number, rows: number): Frame 
     : unknownDetailLines(view.connection, detailW - 2);
   // With the transcript viewer in the pane, a lens row of the progress panel is
   // a click target: it selects that lens's transcript. A painted row only (an
-  // off-screen one would be a phantom target), and only while the viewer is up.
-  if (view.pi?.viewer && view.pi.pr === selectedPr?.number) {
+  // off-screen one would be a phantom target), only while the viewer is up,
+  // and only while it shows the round the panel describes — on another round
+  // the click would open the same lens of that round.
+  const viewer = view.pi?.pr === selectedPr?.number ? view.pi?.viewer : undefined;
+  if (viewer) {
     for (const row of progressRows) {
-      if (row.line >= bodyRows) continue;
+      if (row.line >= bodyRows || row.round !== viewer.round) continue;
       frame.zones.push({
         x1: listW + 3,
         y1: row.line + 2,
         x2: cols - 1,
         y2: row.line + 2,
-        action: { t: "viewer-lens", lens: row.lens, nth: row.nth } satisfies BoardAction,
+        action: {
+          t: "viewer-lens",
+          lens: row.lens,
+          nth: row.nth,
+          round: row.round,
+        } satisfies BoardAction,
       });
     }
   }

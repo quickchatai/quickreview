@@ -386,20 +386,25 @@ describe("TranscriptViewer — a hand-written round", () => {
   it("a progress row picks its lens: the nth run of that lens the main log named", async () => {
     const { v } = viewerOver(fixture("rows"));
     await v.refresh(7);
-    expect(v.selectLens(7, "pass-security", 1)).toBe(true);
+    expect(v.selectLens(7, 1, "pass-security", 1)).toBe(true);
     await v.refresh(7);
     expect(text(v.view(7)!.lines).join("\n")).toContain("second lens speaking");
-    expect(v.selectLens(7, "pass-security", 0)).toBe(true);
+    expect(v.selectLens(7, 1, "pass-security", 0)).toBe(true);
     await v.refresh(7);
     expect(text(v.view(7)!.lines).join("\n")).toContain("first lens speaking");
     // a lens the round never started has no transcript to show
-    expect(v.selectLens(7, "pass-tests", 0)).toBe(false);
+    expect(v.selectLens(7, 1, "pass-tests", 0)).toBe(false);
     expect(v.view(7)!.viewer?.stream).toBe("pass-security--deep");
     // nor a run of a lens the main log has not named: never another run instead
     // (MUTATION: fall back to `runs.at(-1)` again — the third run opens the
     // second's transcript, red)
-    expect(v.selectLens(7, "pass-security", 2)).toBe(false);
+    expect(v.selectLens(7, 1, "pass-security", 2)).toBe(false);
     await v.refresh(7);
+    expect(text(v.view(7)!.lines).join("\n")).toContain("first lens speaking");
+    // a row of another round picks nothing in the round the viewer shows
+    // (MUTATION: drop the round check from selectLens — r2's second run opens
+    // r1's, red)
+    expect(v.selectLens(7, 2, "pass-security", 1)).toBe(false);
     expect(text(v.view(7)!.lines).join("\n")).toContain("first lens speaking");
   });
 
