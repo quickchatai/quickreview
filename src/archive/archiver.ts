@@ -110,13 +110,7 @@ import {
   restoreTargets,
   type RestoreResult,
 } from "./restore.js";
-import {
-  archiveRow,
-  inFlightRows,
-  markNumber,
-  reopenedRows,
-  type ArchiveRow,
-} from "./rows.js";
+import { archiveRow, inFlightRows, markNumber, reopenedRows, type ArchiveRow } from "./rows.js";
 import { SEAL_PROBLEMS, recoverSeals, sealDue, type SealResult } from "./seal.js";
 import {
   OPERATOR_WAIT_MS,

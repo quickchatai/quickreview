@@ -504,7 +504,8 @@ describe("retention", () => {
       // An archive pass interrupted between its unlinks and its stamp.
       const mpath = join(w.f.root, "archive", `pr-${w.f.pr}`, "manifest.json");
       const removedCount = (): number =>
-        summarizeManifest(parseManifestText(readFileSync(mpath, "utf8"), mpath)).sources_removed;
+        summarizeManifest(parseManifestText(readFileSync(mpath, "utf8"), mpath), () => false)
+          .sources_removed;
       const all = removedCount();
       const m = manifestOf(w.f);
       for (const e of m.entries)
