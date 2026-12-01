@@ -19,11 +19,11 @@
 // The fix: after the App exists, ask the App itself (`GET /app` with the App
 // JWT — the App's own identity, no installation token, no personal credential)
 // and reconcile the answer against config.toml, correcting `[github] app_slug`
-// and `[github] bot_login` when they disagree. On a switch from the person's
-// own account the same write sets `[github] auth = "app"`: the github_account
-// step leaves the config on the account until the App exists. The live answer wins over both
+// and `[github] bot_login` when they disagree. The live answer wins over both
 // the file and the checklist's recorded choice: a rename after creation is
-// exactly the case a record cannot see.
+// exactly the case a record cannot see. On a switch from the person's own
+// account the same write sets `[github] auth = "app"`: the github_account step
+// leaves the config on the account until the App exists.
 //
 // This runs (order 65) before bring-up (order 70) because the daemon reads
 // config.toml once, at boot — and if the stack is somehow already running when a correction
