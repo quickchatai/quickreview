@@ -1034,9 +1034,16 @@ export function githubAppStep(opts: GithubAppStepOptions = {}): OnboardingStep {
     // Config first, like the labels: a repository edited straight into
     // config.toml is the one the daemon watches, so it is the one verified.
     const config = readTextOrNull(ctx.adapters.paths.configPath);
-    const repo =
-      parseRepoSlug(config !== null ? readTomlKey(config, "github", "repo") : null) ??
-      parseRepoSlug(ctx.choices[CHOICE_KEYS.repo]);
+    const configured = (config !== null ? readTomlKey(config, "github", "repo") : null)?.trim();
+    // A value set there that does not parse is refused as itself: the
+    // recorded answer is only for a config that names no repository.
+    if (configured && parseRepoSlug(configured) === null) {
+      return (
+        `config.toml [github] repo is "${configured}", which is not "owner/name" — the daemon reviews exactly that ` +
+        "value, so nothing is checked or created against another repository. Fix it there and run this step again."
+      );
+    }
+    const repo = parseRepoSlug(configured) ?? parseRepoSlug(ctx.choices[CHOICE_KEYS.repo]);
     if (!repo) {
       // Reachable only when the interview genuinely has not run (or its answer
       // is unusable): CONFIG_FILL_STEP_ID is the step that records this key,

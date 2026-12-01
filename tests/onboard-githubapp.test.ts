@@ -783,6 +783,25 @@ describe("labels are idempotent", () => {
     expect(state.calls.some((c) => c.includes("/repos/acme/widgets"))).toBe(false);
   });
 
+  // MUTATION: fall back to the recorded repository when config.toml's does not parse — this fails.
+  it("a configured repository that is not owner/name is refused, never swapped for the recorded one", async () => {
+    landCredentials();
+    const path = join(stateDir, "url-repo.toml");
+    writeFileSync(path, '[github]\nrepo = "https://github.com/acme/moved"\n');
+    const state = ghState();
+    const { report } = await runStep(
+      state,
+      refusingServer,
+      {},
+      {},
+      { paths: { stateDir, configPath: path } },
+    );
+    expect(report.ok).toBe(false);
+    expect(detail(report.checks, "inputs")).toMatch(/https:\/\/github\.com\/acme\/moved/);
+    expect(detail(report.checks, "inputs")).toMatch(/owner\/name/);
+    expect(state.calls).toEqual([]);
+  });
+
   it("keeps an unrecorded existing App target unknown in approval guidance", async () => {
     landCredentials();
     const report = await verifyOnly(ghState({ labels: new Set(Object.values(DEFAULT_LABELS)) }));
