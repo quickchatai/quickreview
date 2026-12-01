@@ -128,6 +128,18 @@ function tune(over: Record<string, Priority>): ApplyResult {
   return r;
 }
 
+/** The live config with every tier unpinned: a built agent names no model,
+ * so its case runs on the route, at the agent's level. */
+function unpinnedTiers(): void {
+  write(
+    join(configHome(env), "config.toml"),
+    fixtureToml
+      .replace(/^"light" = .*$/m, '"light" = ":medium"')
+      .replace(/^"standard" = .*$/m, '"standard" = ":medium"')
+      .replace(/^"deep" = .*$/m, '"deep" = ":high"'),
+  );
+}
+
 // ---- a fake PR, a fake runner ------------------------------------------------
 
 const HEAD = "a".repeat(40);
@@ -998,13 +1010,7 @@ describe("replay: cost first, subagents, side by side", () => {
   // (src/setup/replayrun.ts, drop `caseModelSpec`) - an unpinned tier's case
   // has no key, no rate is ever learned, and this fails.
   it("on unpinned tiers a case is keyed by the route it runs on, and its measured rate prices the next preview", async () => {
-    write(
-      join(configHome(env), "config.toml"),
-      fixtureToml
-        .replace(/^"light" = .*$/m, '"light" = ":medium"')
-        .replace(/^"standard" = .*$/m, '"standard" = ":medium"')
-        .replace(/^"deep" = .*$/m, '"deep" = ":high"'),
-    );
+    unpinnedTiers();
     const over = (route?: () => { spec: string } | undefined): ReplayRunner => {
       const state = stateHomeFs(stateRoot());
       return new ReplayRunner({
@@ -1043,6 +1049,84 @@ describe("replay: cost first, subagents, side by side", () => {
         /^measured on this install's last replay \(\d+ case\(s\) with north\/large-3:/.test(b),
       ).length,
     ).toBeGreaterThan(0);
+  });
+
+  // The companion's model can move while a replay runs in the background.
+  // MUTATION: hand the case runner no planned route in ReplayRunner.runCase
+  // (`this.ports.cases(job.agentsDir, undefined)`) — a case started after the
+  // move runs on another model than the one its rate is keyed by, and this fails.
+  it("every case runs on the route the run was planned on, though the route moves mid-run", async () => {
+    unpinnedTiers();
+    let current = "north/large-3";
+    const handed: Array<string | undefined> = [];
+    const state = stateHomeFs(stateRoot());
+    const rr = new ReplayRunner({
+      state,
+      clock: () => now,
+      source: {
+        pr: async (n) => ({ ok: true, pr: pr(n) }),
+        open: () => ({ ok: true, tree: tree() }),
+      },
+      sides: (req) =>
+        replaySides({ root: sandbox, env, stateRoot: stateRoot(), state, clock: () => now }, req),
+      cases: (agentsDir, route) => {
+        handed.push(route?.spec);
+        current = "south/pro-5"; // the companion's session moved to another model
+        return fakeRunner([])(agentsDir);
+      },
+      route: () => ({ spec: current }),
+      styleGuide: () => [],
+      concurrency: 1,
+    });
+    const run = await ran(rr, previewOf(await rr.preview({ prs: [7], old: "none" })).key);
+    expect(handed.length).toBeGreaterThan(1);
+    expect(handed).toEqual(handed.map(() => "north/large-3"));
+    for (const c of run.cases) expect(c.model, c.agent).toMatch(/^north\/large-3:[a-z]+$/);
+  });
+
+  // pi counts a call of a model it has no list price for at $0.
+  // MUTATION: drop `notePrice(model)` from the planner — the preview promises
+  // a HARD stop over cases no cap can stop, and this fails.
+  it("promises no dollar stop over cases on a model pi has no price for", async () => {
+    unpinnedTiers();
+    const over = (priced: (spec: string) => boolean | undefined): ReplayRunner => {
+      const state = stateHomeFs(stateRoot());
+      return new ReplayRunner({
+        state,
+        clock: () => now,
+        source: {
+          pr: async (n) => ({ ok: true, pr: pr(n) }),
+          open: () => ({ ok: true, tree: tree() }),
+        },
+        sides: (req) =>
+          replaySides({ root: sandbox, env, stateRoot: stateRoot(), state, clock: () => now }, req),
+        cases: fakeRunner([], () => 0),
+        route: () => ({ spec: "north/large-3" }),
+        priced,
+        styleGuide: () => [],
+        concurrency: 2,
+      });
+    };
+    const free = over((spec) => !spec.startsWith("north/"));
+    const p = previewOf(await free.preview({ prs: [7], old: "none" }));
+    expect(p.unpriced_models.length).toBeGreaterThan(0);
+    for (const m of p.unpriced_models) expect(m).toMatch(/^north\/large-3:[a-z]+$/);
+    const shown = renderReplayPreview(p);
+    expect(shown).not.toContain("stops HARD");
+    expect(shown).toContain(`NO DOLLAR STOP for the cases on ${p.unpriced_models.join(", ")}`);
+    const tools = new Map(replayToolDefinitions(free).map((t) => [t.name, t]));
+    const started = await tools.get("setup_replay_start")!.execute("1", { key: p.key });
+    const said = started.content.map((c) => (c.type === "text" ? c.text : "")).join("");
+    expect(said).toContain("no dollar stop for the cases on");
+    expect(said).not.toContain("hard stop");
+    await free.idle();
+    expect(renderReplayStatus(free.status())).toContain("no dollar stop for the cases on");
+    // A model pi prices, or one it cannot say of, keeps the stop.
+    for (const priced of [() => true, () => undefined]) {
+      const paid = previewOf(await over(priced).preview({ prs: [7], old: "none" }));
+      expect(paid.unpriced_models).toEqual([]);
+      expect(renderReplayPreview(paid)).toContain(`It stops HARD at $${paid.cap_usd.toFixed(2)}`);
+    }
   });
 
   it("refuses more than two PRs, a PR GitHub will not give, and a second start while one runs", async () => {
@@ -1144,6 +1228,39 @@ describe("replay rules", () => {
     );
     expect(renderComparison({ ...c, cost: { old: 1, new: 2, shared: 0 } }, sides)).not.toContain(
       "shared",
+    );
+  });
+
+  // MUTATION: head both lists "Only the … profile" whatever `complete` says
+  // in renderComparison — an unfinished side's gaps read as the other
+  // profile's exclusive finds, and this fails.
+  it("an unmatched finding is no side's own while the other side's review is incomplete", () => {
+    const sides = {
+      old: { profile: "", basis: "b", baseline: null },
+      new: { profile: "acme", basis: "b", baseline: null },
+    };
+    const c = {
+      pr: 7,
+      title: "t",
+      findings: { old: [f({})], new: [f({ start: 40, end: 40 })] },
+      both: [],
+      old_only: [f({})],
+      new_only: [f({ start: 40, end: 40 })],
+      cost: { old: 1, new: 2, shared: 0 },
+    };
+    const whole = renderComparison({ ...c, complete: { old: true, new: true } }, sides);
+    expect(whole).toContain("Only the OLD profile (1):");
+    expect(whole).toContain("Only the NEW profile (1):");
+    const newCut = renderComparison({ ...c, complete: { old: true, new: false } }, sides);
+    expect(newCut).not.toContain("Only the OLD profile");
+    expect(newCut).toContain(
+      "Found by the OLD profile, not by the NEW one, whose review is INCOMPLETE (1):",
+    );
+    expect(newCut).toContain("Only the NEW profile (1):");
+    const oldCut = renderComparison({ ...c, complete: { old: false, new: true } }, sides);
+    expect(oldCut).toContain("Only the OLD profile (1):");
+    expect(oldCut).toContain(
+      "Found by the NEW profile, not by the OLD one, whose review is INCOMPLETE (1):",
     );
   });
 
