@@ -13,15 +13,17 @@
 // wizard leaves nothing running behind it. The real adapter assembly
 // (extensions/onboarding.ts) hands this to the steps; a test's adapters never
 // do, so no test binds a port.
-import { MemoryForward } from "../tui/memforward.js";
+import { MemoryForward, type MemForwardDeps } from "../tui/memforward.js";
+import { dockerSocketPath, probeSocketAccess } from "../tui/route.js";
 
 export interface StepForwardRequest {
   /** Where the step reaches memory (the forward's loopback listener). */
   baseUrl: string;
-  /** The checkout holding scripts/. */
+  /** The app root holding scripts/. */
   repoRoot: string;
   /** The memory sidecar's container. */
   container: string;
+  /** `[tui] sudo_docker`: dropped when this user can open the Docker socket. */
   sudoDocker: boolean;
   log?: (line: string) => void;
 }
@@ -33,20 +35,35 @@ export interface StepForward {
   stop(): void;
 }
 
+export interface StepForwardSeams {
+  /** Can this user open the Docker socket without sudo? Default: one
+   * access(2) on it, the TUI's own question (src/tui/route.ts). */
+  socketAccess?: () => boolean | undefined;
+  /** The forward's health probe and script loader (MemForwardDeps). */
+  probe?: MemForwardDeps["probe"];
+  load?: MemForwardDeps["load"];
+}
+
 /** Open (or adopt) the local memory forward; null when none could be made to
  * answer, with nothing left bound. */
 export async function openStepMemoryForward(
   req: StepForwardRequest,
   env: NodeJS.ProcessEnv = process.env,
+  seams: StepForwardSeams = {},
 ): Promise<StepForward | null> {
+  const socketAccess = seams.socketAccess ?? (() => probeSocketAccess(dockerSocketPath(env)));
   const forward = new MemoryForward({
     baseUrl: req.baseUrl,
     repoRoot: req.repoRoot,
     env,
     local: true,
-    sudoDocker: req.sudoDocker,
+    // Sudo is dropped when this user can open the Docker socket without it,
+    // as the TUI does: the relay runs with no terminal for a sudo password.
+    sudoDocker: req.sudoDocker && socketAccess() !== true,
     container: req.container,
     ...(req.log ? { log: req.log } : {}),
+    ...(seams.probe ? { probe: seams.probe } : {}),
+    ...(seams.load ? { load: seams.load } : {}),
   });
   const status = await forward.ensure();
   if (status.state === "owned")
