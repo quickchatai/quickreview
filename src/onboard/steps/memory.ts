@@ -81,7 +81,7 @@ import { tuiMemoryBaseUrl } from "../../tui/memoryurl.js";
 import { shellQuote } from "../../tui/remote.js";
 import { CHOICE_KEYS, MEMORY_CHOICE_IDS, type MemoryChoice } from "../choices.js";
 import { deliverConfigChange } from "./configdelivery.js";
-import { configMountOf } from "./bringup.js";
+import { configMountOf, MEMORY_HOST, memoryEndpointPatch } from "./bringup.js";
 import {
   MEMORY_SERVICE,
   interviewConfigPath,
@@ -534,7 +534,12 @@ function switchMemory(ctx: StepContext, on: boolean): CheckResult | null {
     { section: "openviking", key: "enabled", value: on ? "true" : "false" },
   ];
   assertNoDryRunEdit(edits);
-  const patched = patchToml(text, edits);
+  let patched = patchToml(text, edits);
+  // Switching on, on this computer: bring-up leaves a memory-off config's
+  // endpoint as it was, so the daemon is also pointed at the compose stack's
+  // memory sidecar here (the server route's endpoint is the inventory step's).
+  const pointed = on && topologyOf(ctx.choices) === "local" ? memoryEndpointPatch(patched) : null;
+  if (pointed !== null) patched = pointed;
   try {
     parseConfig(patched);
   } catch (err) {
@@ -549,7 +554,8 @@ function switchMemory(ctx: StepContext, on: boolean): CheckResult | null {
     name: MEMORY_SWITCH_CHECK,
     ok: true,
     detail: on
-      ? `[openviking] enabled = true written to ${path} (it said false from an earlier decline) — ready for the daemon to reload`
+      ? `[openviking] enabled = true written to ${path} (it said false from an earlier decline)` +
+        `${pointed !== null ? `, with endpoint = "remote" and host = "${MEMORY_HOST}" for the memory sidecar` : ""} — ready for the daemon to reload`
       : `[openviking] enabled = false written to ${path} — the daemon's word for "off": memory health reports "not monitored" ` +
         "and raises no memory alert after the daemon reloads it",
   };

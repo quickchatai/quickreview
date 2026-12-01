@@ -789,6 +789,36 @@ describe("degraded modes stay legal and loud", () => {
     expect(detailOf(result, MEMORY_SWITCH_CHECK)).toMatchObject({ ok: true });
   });
 
+  it("configuring over an earlier decline on this computer points the daemon at the compose sidecar", async () => {
+    // Bring-up leaves a memory-off config's endpoint alone, so the stack it
+    // started has a daemon set for its own engine; switching memory on later
+    // must point it at the sidecar the compose stack runs.
+    placeConfig((t) => t.replace(/^(\[openviking\][\s\S]*?^)enabled = true/m, "$1enabled = false"));
+    const result = await runStep(engineWith(fakeServer().fetchFn));
+    expect(result.failures).toEqual([]);
+    const ov = parseConfig(readFileSync(liveConfig(), "utf8")).openviking;
+    expect(ov.enabled).toBe(true);
+    expect(ov.endpoint).toBe("remote");
+    expect(ov.host).toBe("memory");
+  });
+
+  it("on the server route the switch-on leaves the endpoint to the inventory step", async () => {
+    placeConfig((t) => t.replace(/^(\[openviking\][\s\S]*?^)enabled = true/m, "$1enabled = false"));
+    const before = parseConfig(readFileSync(liveConfig(), "utf8")).openviking;
+    const report = await memoryStep(stepOptions()).run({
+      adapters: adapters(fakeServer().fetchFn),
+      input: { choice: "configure" },
+      choices: { topology: "vm", vm_ssh_alias: "review-box" },
+      data: {},
+      recordChoice: () => {},
+    });
+    expect(detailOf(report, MEMORY_SWITCH_CHECK)).toMatchObject({ ok: true });
+    const ov = parseConfig(readFileSync(liveConfig(), "utf8")).openviking;
+    expect(ov.enabled).toBe(true);
+    expect(ov.endpoint).toBe(before.endpoint);
+    expect(ov.host).toBe(before.host);
+  });
+
   it("configuring an install that never said off leaves its config byte-for-byte alone", async () => {
     const text = placeConfig();
     const result = await runStep(engineWith(fakeServer().fetchFn));
