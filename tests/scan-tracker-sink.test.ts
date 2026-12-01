@@ -61,7 +61,8 @@ vi.mock("node:fs", async (original) => {
       if (
         lockFault.active &&
         typeof args[0] === "number" &&
-        String(args[1]).startsWith("companion@")
+        typeof args[1] === "string" &&
+        args[1].startsWith("companion@")
       )
         throw new Error("disk full");
       return fs.writeFileSync(...args);
