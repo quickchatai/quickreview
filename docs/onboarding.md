@@ -220,27 +220,27 @@ topology chose. The GitHub question splits the list a second way: your own
 account (`user`) runs step 33, a GitHub App (`app`) runs steps 40 and 65. Step
 33 stays enabled on both routes, since it is where the route is switched.
 
-| #   | step                                                  | route  |
-| --- | ----------------------------------------------------- | ------ |
-| 10  | preflight                                             | both   |
-| 20  | topology — where the reviewer lives                   | both   |
-| 22  | ssh preflight                                         | server |
-| 30  | model credential                                      | both   |
-| 33  | GitHub: your own account (the default), or an App     | both   |
-| 35  | interview and `config.toml`                           | both   |
-| 36  | escalation (optional, off by default)                 | both   |
-| 38  | memory embeddings: local by default                   | both   |
-| 39  | webhook ingress                                       | both   |
-| 40  | GitHub App: create, install, label                    | App    |
-| 60  | memory keys, phase A                                  | both   |
-| 65  | reconcile the App's real slug                         | App    |
-| 68  | deploy inventory                                      | server |
-| 70  | bring the compose stack up                            | laptop |
-| 71  | deploy to the server                                  | server |
-| 72  | memory keys, phase B                                  | both   |
-| 74  | verify the running system                             | both   |
-| 76  | the proof round: review this one PR now (after setup) | both   |
-| 78  | go live, or stay in dry-run (after setup)             | both   |
+| # | step | route |
+|---|---|---|
+| 10 | preflight | both |
+| 20 | topology — where the reviewer lives | both |
+| 22 | ssh preflight | server |
+| 30 | model credential | both |
+| 33 | GitHub: your own account (the default), or an App | both |
+| 35 | interview and `config.toml` | both |
+| 36 | escalation (optional, off by default) | both |
+| 38 | memory embeddings: local by default | both |
+| 39 | webhook ingress | both |
+| 40 | GitHub App: create, install, label | App |
+| 60 | memory keys, phase A | both |
+| 65 | reconcile the App's real slug | App |
+| 68 | deploy inventory | server |
+| 70 | bring the compose stack up | laptop |
+| 71 | deploy to the server | server |
+| 72 | memory keys, phase B | both |
+| 74 | verify the running system | both |
+| 76 | the proof round: review this one PR now (after setup) | both |
+| 78 | go live, or stay in dry-run (after setup) | both |
 
 Steps 76 and 78 are **after setup**: they run and verify like the others, but
 the checklist completes without them, so setup finishes once the stack
