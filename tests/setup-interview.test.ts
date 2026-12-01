@@ -484,6 +484,68 @@ describe("profile write tools: validate, diff, commit", () => {
       expect(unreadable.check.errors.join("\n")).toMatch(/cannot read .*threat-model\.md/);
   });
 
+  // MUTATION: apply the family overlays over `parseConfig("")` again instead
+  // of the live config — this fails.
+  it("the family overlays run over the LIVE config: a profile that clashes with config.toml's [security] does not validate, nor stage", () => {
+    write(
+      join(home(), "config.toml"),
+      'dry_run = true\n\n[review]\nprofile = "acme"\n\n[security]\nonly = true\n',
+    );
+    write(
+      join(profileDir("acme"), "profile.toml"),
+      'extends = "default"\n[state_machines]\nonly = true\n',
+    );
+    const r = engine().profileValidate();
+    if (!("check" in r)) throw new Error("expected a check");
+    expect(r.check.ok).toBe(false);
+    if (!r.check.ok)
+      expect(r.check.errors.join("\n")).toMatch(
+        /\[security\] only and \[state_machines\] only are both true/,
+      );
+    // A staged write sees the same live config, not the scratch home's none.
+    const staged = engine().profileApply({ priorities: { security: "critical" } });
+    expect(staged.ok).toBe(false);
+    if (!staged.ok)
+      expect(staged.errors.join("\n")).toMatch(/\[security\] only and \[state_machines\] only/);
+    // The same profile under a live config with no [security] only loads.
+    liveConfig("acme");
+    const fine = engine().profileValidate();
+    if (!("check" in fine)) throw new Error("expected a check");
+    expect(fine.check.ok).toBe(true);
+  });
+
+  it("a live config that does not load is the answer, never the shipped defaults in its place", () => {
+    write(
+      join(home(), "config.toml"),
+      '[review]\nprofile = "acme"\n\n[ingress]\nshape = "pigeon"\n',
+    );
+    write(join(profileDir("acme"), "profile.toml"), 'extends = "default"\n');
+    const r = engine().profileValidate();
+    if (!("check" in r)) throw new Error("expected a check");
+    expect(r.check.ok).toBe(false);
+    if (!r.check.ok) expect(r.check.errors.join("\n")).toMatch(/config\.toml does not load/);
+  });
+
+  // MUTATION: list only `heuristics.paths` and `heuristics.addedLines` in
+  // checkProfile's summary — this fails.
+  it("the summary names every lens the heuristics extend, removed-line and config-line probes included", () => {
+    liveConfig("acme");
+    write(join(profileDir("acme"), "profile.toml"), 'extends = "default"\n');
+    write(
+      join(profileDir("acme"), "heuristics.toml"),
+      "[pass-sec-authn-coverage]\nremoved_lines = ['@login_required']\n\n" +
+        "[pass-sec-infra]\nconfig_lines = ['AuthType:\\s*NONE']\n\n" +
+        "[pass-security]\npaths = ['(^|/)settings[^/]*\\.py$']\n",
+    );
+    const r = engine().profileValidate();
+    if (!("check" in r) || !r.check.ok) throw new Error("expected a passing check");
+    expect(r.check.summary.heuristics).toEqual([
+      "pass-sec-authn-coverage",
+      "pass-sec-infra",
+      "pass-security",
+    ]);
+  });
+
   it("status says setup is owed while no profile of the install's own is in use", () => {
     liveConfig("");
     const none = engine().profileStatus();

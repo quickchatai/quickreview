@@ -5,7 +5,7 @@
 // every loader the daemon runs at boot (packages/pi-plugin/src/profiles.ts — the addenda pack,
 // the ecosystem, the per-lens tuning, the heuristics, the `[scan]`,
 // `[posting]`, `[security]` and `[state_machines]` tables, the threat model,
-// the family overlays over the shipped config — and the addenda the tuning
+// the family overlays over the live config — and the addenda the tuning
 // compiles into), so "valid here" means "boots there". The same check serves a DIRECT edit (the operator's editor; the
 // companion's `setup_profile_validate`, `qcr setup validate`) and every write
 // this file makes.
@@ -42,7 +42,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative, sep } from "node:path";
 import { writeAtomic } from "../channelfs.js";
 import { parse as parseToml } from "smol-toml";
-import { parseConfig, type ScanConfig } from "../config.js";
+import { parseConfig, type Config, type ScanConfig } from "../config.js";
 import {
   assertPathSegment,
   configHome,
@@ -156,9 +156,43 @@ export function plainTuning(t: LensTuning): Record<string, string | boolean> {
   return out;
 }
 
-/** Resolve `name` through every loader the daemon boots with. Any throw is
- * the answer — the daemon would refuse to start on the same profile. */
-export function checkProfile(home: ProfileHome, name: string): ProfileCheck {
+/** The config the boot applies a profile's family overlays to: the live
+ * config.toml, or the shipped defaults while there is none yet. A live config
+ * that does not load is the answer itself: the daemon boots on no profile. */
+export function bootConfig(
+  env: InstallEnv,
+): { ok: true; cfg: Config } | { ok: false; error: string } {
+  let path: string;
+  try {
+    path = locateConfig({ env }).path;
+  } catch (err) {
+    return { ok: false, error: `the live config cannot be located: ${String(err)}` };
+  }
+  let text: string;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return { ok: true, cfg: parseConfig("") };
+    return { ok: false, error: `${path} cannot be read: ${String(err)}` };
+  }
+  try {
+    return { ok: true, cfg: parseConfig(text) };
+  } catch (err) {
+    return {
+      ok: false,
+      error: `${path} does not load (${err instanceof Error ? err.message : String(err)}) — the daemon boots on no profile until it does`,
+    };
+  }
+}
+
+/** Resolve `name` through every loader the daemon boots with, and the family
+ * overlays over `base` (the live config, `bootConfig`). Any throw is the
+ * answer — the daemon would refuse to start on the same profile. */
+export function checkProfile(
+  home: ProfileHome,
+  name: string,
+  base: ReturnType<typeof bootConfig> = bootConfig(home.env),
+): ProfileCheck {
   const lookup = homeProfileLookup(home.env);
   try {
     assertPathSegment("profile", name);
@@ -182,11 +216,11 @@ export function checkProfile(home: ProfileHome, name: string): ProfileCheck {
     loadProfileThreatModel(home.root, name, lookup);
     // The family overlays the boot applies to the resolved config refuse what
     // no single loader sees (two one-family reviews at once, a risk pass the
-    // shipped tiers pin): applied here over the shipped config.
-    const shipped = parseConfig("");
+    // config's tiers pin): applied here over the live config, as at boot.
+    if (!base.ok) return { ok: false, errors: [base.error] };
     applyProfileOverlays(
       home.root,
-      { ...shipped, review: { ...shipped.review, profile: name } },
+      { ...base.cfg, review: { ...base.cfg.review, profile: name } },
       lookup,
     );
     lensTuningAddenda(lenses); // compiles at build; a throw here is a boot failure too
@@ -201,7 +235,12 @@ export function checkProfile(home: ProfileHome, name: string): ProfileCheck {
           Object.entries(lenses).map(([lens, t]) => [lens, plainTuning(t)]),
         ),
         heuristics: [
-          ...new Set([...Object.keys(heuristics.paths), ...Object.keys(heuristics.addedLines)]),
+          ...new Set([
+            ...Object.keys(heuristics.paths),
+            ...Object.keys(heuristics.addedLines),
+            ...Object.keys(heuristics.removedLines ?? {}),
+            ...Object.keys(heuristics.configLines ?? {}),
+          ]),
         ].sort(),
         scan,
         posting,
@@ -419,6 +458,8 @@ export type ProfileFiles = Record<string, string>;
  */
 export function checkStaged(home: ProfileHome, name: string, files: ProfileFiles): ProfileCheck {
   const realHome = configHome(home.env);
+  // The live config, read where it lives: the scratch home holds profiles/ alone.
+  const base = bootConfig(home.env);
   const scratch = mkdtempSync(join(tmpdir(), "qcr-profile-check-"));
   try {
     const src = join(realHome, PROFILES_DIR);
@@ -439,6 +480,7 @@ export function checkStaged(home: ProfileHome, name: string, files: ProfileFiles
     const r = checkProfile(
       { root: home.root, env: { ...home.env, QCR_CONFIG_HOME: scratch } },
       name,
+      base,
     );
     if (r.ok) {
       for (const layer of r.summary.chain) layer.dir = layer.dir.split(scratch).join(realHome);
