@@ -3166,6 +3166,28 @@ describe("deploy — the memory sidecar", () => {
       expect(r.stderr).not.toContain("CHECK FAILED");
     });
 
+    // Memory switched off in config.toml: the sidecar idles and serves no
+    // /ready (src/openviking/sidecar-main.ts), and the updater awaits none.
+    // MUTATION: drop the memory-off branch around check_memory_sidecar in
+    // scripts/deploy.sh — the /ready that never comes fails verify and this fails.
+    it("awaits no sidecar /ready when config.toml switches memory off", () => {
+      env = scratch({ ...OV_REMOTE, configLines: ["enabled = false"] }, OV_REMOTE);
+      const bin = join(env.dir, "bin");
+      mkdirSync(bin);
+      writeFileSync(join(bin, "ssh"), "#!/bin/sh\necho stub-ok\n", { mode: 0o755 });
+      const r = run(env, ["verify"], {
+        PATH: `${bin}:${process.env.PATH ?? ""}`,
+        QC_HEARTBEAT_PROBE_CMD: fresh,
+        QC_HEARTBEAT_WAIT_S: "0",
+        QC_MEMORY_WAIT_S: "0",
+        QC_MEMORY_PROBE_CMD: "exit 22",
+        QC_MEMORY_SEARCH_CMD: "exit 1",
+      });
+      expect(r.code, r.stderr).toBe(0);
+      expect(r.stderr).toContain("memory sidecar NOT checked");
+      expect(r.stderr).not.toContain("CHECK FAILED");
+    });
+
     it("runs no sidecar check under endpoint local", () => {
       env = scratch(OV_LOCAL);
       const bin = join(env.dir, "bin");
