@@ -10,7 +10,8 @@
 //              nothing by itself. The run's driver is the app's bin again,
 //              detached, so it outlives the home.
 //   status     the registry's `status`, read in this process.
-//   stop       the registry's `stop`.
+//   stop       the registry's `stop`. A run that is a container of its own
+//              (the host wrapper's) is refused: only the host stops those.
 //   runs       every run the registry holds for the repo: what the home
 //              re-attaches to when it opens.
 //   latest     the person's own reviews of the repo's PRs: the registry's
@@ -37,6 +38,7 @@ import {
   identifyTarget,
   launchDetached,
   listRunViews,
+  runContainer,
   runDetachedVerb,
   runView,
   type DetachDeps,
@@ -409,6 +411,14 @@ export function reviewsPort(d: ReviewsPortDeps): ReviewsPort {
     },
 
     stop: async (runId) => {
+      // A run that is a container of its own is stopped by the host wrapper,
+      // which this process is not: marking it would read stopped while it runs.
+      const container = runContainer(d.registry, runId);
+      if (container !== null)
+        return {
+          ok: false,
+          why: `review ${runId} runs in its own container (${container}): stop it on the host with \`qcr review stop ${runId}\``,
+        };
       const r = await verb("stop", [runId]);
       return r.code === 0 ? { ok: true } : { ok: false, why: errorsOf(r.json, "it did not stop") };
     },

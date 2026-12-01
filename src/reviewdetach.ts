@@ -659,6 +659,14 @@ export function readContainerRun(
   return { dir, key: run.key, argv: run.argv, ...(contract !== undefined ? { contract } : {}) };
 }
 
+/** The container a run is, when it is one (a run the release image's host
+ * wrapper started): `stop` only marks such a run, and the wrapper stops its
+ * container. Null for a run with a process of its own, or no such run. */
+export function runContainer(home: string, runId: string): string | null {
+  if (!/^[A-Za-z0-9._-]+$/.test(runId) || runId.startsWith(".")) return null;
+  return readJson<RunRecord>(join(runsDir(home), runId, "run.json"))?.container ?? null;
+}
+
 function contractOf(run: RunRecord | null): number | undefined {
   return typeof run?.contract === "number" && Number.isInteger(run.contract)
     ? run.contract

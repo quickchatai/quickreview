@@ -103,6 +103,7 @@ function seedRun(
     result?: unknown;
     stoppedAt?: number;
     pid?: number | null;
+    container?: string;
   },
 ): string {
   const dir = join(r.deps.registry, "runs", id);
@@ -117,6 +118,7 @@ function seedRun(
       label: `PR ${repo}#${pr}`,
       argv: [String(pr), "--repo", repo, "--to", "file", "--out", `/reports/pr-${pr}.md`],
       pid: o.pid === undefined ? null : o.pid,
+      ...(o.container !== undefined ? { container: o.container } : {}),
       started_at: o.startedAt ?? NOW - 60_000,
     }),
   );
@@ -476,6 +478,22 @@ describe("start, status and stop over the registry", () => {
     expect(r.killed).toEqual([7001]);
     expect(existsSync(join(r.deps.registry, "runs", "run1", "stopped.json"))).toBe(true);
     expect(await port.stop("run1")).toMatchObject({ ok: false });
+  });
+
+  // MUTATION: drop the container check from the port's stop
+  // (src/home/reviews.ts) - the run is marked stopped and its lock freed
+  // while its container keeps reviewing, and this fails.
+  it("stop refuses a run that is a container of its own, and marks nothing", async () => {
+    const r = rig();
+    const dir = seedRun(r, "c1", { container: "qcr-review-c1" });
+    const port = reviewsPort(r.deps);
+    expect(await port.stop("c1")).toEqual({
+      ok: false,
+      why: "review c1 runs in its own container (qcr-review-c1): stop it on the host with `qcr review stop c1`",
+    });
+    expect(existsSync(join(dir, "stopped.json"))).toBe(false);
+    expect(r.killed).toEqual([]);
+    expect(await port.status("c1")).toMatchObject({ value: { state: "running" } });
   });
 
   it("runs lists the repo's runs oldest first, for re-attaching", async () => {
