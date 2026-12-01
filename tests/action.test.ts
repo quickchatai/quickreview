@@ -106,7 +106,8 @@ function evalIf(
       .replace(/\bfromJSON\(/g, "fns.fromJSON(")
       .replace(/\bformat\(/g, "fns.format(");
   }
-  const low = (x: unknown): string => String(x ?? "").toLowerCase();
+  const low = (x: unknown): string =>
+    (typeof x === "string" ? x : x == null ? "" : JSON.stringify(x)).toLowerCase();
   const fns = {
     startsWith: (s: unknown, p: unknown) => low(s).startsWith(low(p)),
     contains: (hay: unknown, x: unknown) =>
