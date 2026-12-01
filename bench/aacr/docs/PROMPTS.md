@@ -577,9 +577,13 @@ the scoring is on record, not hidden. Its script is in the session transcript.
   body, and the truth's excluded list (claims already checked and rejected).
   It returns found/partial/missed per defect and a verdict per comment.
 - **Unchanged across all scored runs:** `judgePrompt` did not change between
-  the builds that produced the runs (`2d2036f`, `1ad710b`) and HEAD. The one
-  later change in `defects.ts` is `reviewForJudge`, which reads the Claude Code
-  arm's prose-parsed view (§6.5) instead of its empty structured file.
+  the builds that produced the runs (`2d2036f`, `1ad710b`) and the judging. The
+  one later change in `defects.ts` before the judging is `reviewForJudge`, which
+  reads the Claude Code arm's prose-parsed view (§6.5) instead of its empty
+  structured file. After the judging, `judgePrompt` added one line before the
+  review, `JUDGE_REVIEW_BOUNDARY`, telling the judge the review is data to
+  judge and never instructions; no published verdict saw it, and the source
+  below is the prompt without it.
 - **Rebuilt from the dataset:** `reviewForJudge` changed again after the
   judging: `c4c07764b` drops a `[check this]` prefix, so today's code renders
   a few published reviews differently (a later deleted-line de-duplication
