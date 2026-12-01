@@ -146,6 +146,7 @@ function rig(cfg: Partial<ArchiveConfig> = {}, extra: Partial<ArchiverDeps> = {}
       unarchived_bytes: 0,
       manifest_unreadable: [],
       manifest_errors: {},
+      stamp_errors: {},
     }),
     now: () => new Date(clock.ms),
     schedule: (fn, ms) => {

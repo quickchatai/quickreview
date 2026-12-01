@@ -1778,6 +1778,10 @@ export class Archiver {
           `archive: worker logs — ${r.removed_files} file(s), ${r.removed_bytes} bytes past retention and archived removed; ` +
             `${r.bytes_after} bytes left under state/live + state/lens${over ? `, OVER the ${cap} byte cap` : ""}`,
         );
+      for (const [pr, why] of Object.entries(r.stamp_errors))
+        this.log(
+          `archive pr-${pr}: worker logs removed, but the manifest could not be stamped (${why})`,
+        );
       for (const pr of r.manifest_unreadable)
         this.raiseQuiet(
           `live:${pr}`,
