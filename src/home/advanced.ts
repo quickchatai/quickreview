@@ -30,18 +30,23 @@ import {
 } from "@quickchatai/pi-quickreview/src/setupchecklist.js";
 import {
   OnboardingEngine,
+  readTextOrNull,
   sandboxRoot,
   type OnboardAdapters,
   type OnboardingStep,
   type StepContext,
   type StepReport,
 } from "../onboard/engine.js";
-import { userAuthRecorded } from "../onboard/choices.js";
 import { APP_SLUG_STEP_ID, appSlugStep } from "../onboard/steps/appslug.js";
 import { releaseVersion } from "../onboard/steps/compose.js";
 import { GITHUB_ACCOUNT_STEP_ID } from "../onboard/steps/githubaccount.js";
 import { GITHUB_APP_STEP_ID, githubAppStep } from "../onboard/steps/githubapp.js";
-import { INGRESS_OPTIONS, INGRESS_STEP_ID, secretsDirFor } from "../onboard/steps/ingress.js";
+import {
+  INGRESS_OPTIONS,
+  INGRESS_STEP_ID,
+  ownAccountRoute,
+  secretsDirFor,
+} from "../onboard/steps/ingress.js";
 import { VM_INVENTORY_STEP_ID, vmInventoryStep } from "../onboard/steps/inventory.js";
 import { SSH_PREFLIGHT_STEP_ID, sshPreflightStep } from "../onboard/steps/ssh.js";
 import {
@@ -96,6 +101,9 @@ export interface AdvancedPort {
   checklist(log: (line: string) => void): AdvancedChecklist;
   /** The release a server deploys when the person names none: this app's. */
   release(): string;
+  /** The config.toml the steps read, or null when there is none: what it
+   * says of the GitHub route counts as much as the checklist's answer. */
+  configText(): string | null;
 }
 
 /** How Advanced asks: pi's select, and its input for a name or a hostname. */
@@ -235,8 +243,12 @@ export class HomeAdvanced {
         );
         const choice = INGRESS_OPTIONS.find((x) => x.headline === pick);
         if (!choice) return null;
-        // the own-account route polls: GitHub delivers webhooks to an App
-        if (choice.id !== "polling" && userAuthRecorded(port.checklist(() => {}).choices()))
+        // the own-account route polls: GitHub delivers webhooks to an App.
+        // The checklist or config.toml may say so, as the step reads them.
+        if (
+          choice.id !== "polling" &&
+          ownAccountRoute(port.checklist(() => {}).choices(), port.configText())
+        )
           return `webhooks are delivered to a GitHub App, and auto-review runs on your own account. Set up "${ADVANCED.identity}" first`;
         const input: Record<string, unknown> = { choice: choice.id };
         if (choice.id === "named" || choice.id === "ngrok") {
@@ -419,5 +431,6 @@ export function composeAdvanced(o: {
   return {
     checklist: (log) => new OnboardingEngine(advancedRegistry({ env: o.env }), o.stepAdapters(log)),
     release: () => releaseVersion(o.root),
+    configText: () => readTextOrNull(o.stepAdapters(() => {}).paths.configPath),
   };
 }

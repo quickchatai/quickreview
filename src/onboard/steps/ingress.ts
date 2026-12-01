@@ -524,7 +524,7 @@ function credentialPresent(file: string): boolean {
 /** The own-account route, as either record states it: the checklist's answer,
  * or `[github] auth = "user"` in config.toml — the file the daemon loads, and
  * it refuses every ingress shape but polling under that line. */
-function ownAccountRoute(
+export function ownAccountRoute(
   choices: Readonly<Record<string, unknown>>,
   configText: string | null,
 ): boolean {
