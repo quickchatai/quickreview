@@ -46,7 +46,8 @@ export function parseLegacyMemory(md: string): MemoryEntry[] {
     block = [];
     if (!header || text.length === 0) return;
     // `tags` stays a full-text scan: it feeds the import classifier, where
-    // over-inclusion is merely noisy.
+    // over-inclusion is merely noisy. The classifier reads the tags that
+    // decide a thread (`#bug`, the closing tags) off the header itself.
     const tags = tagsOf(text);
     const links = linksOf(text);
     entries.push({
