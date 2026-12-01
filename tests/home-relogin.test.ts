@@ -48,6 +48,8 @@ interface World {
   menu: "opened" | "prefilled" | null;
   /** The clock, which a test moves. */
   now: number;
+  /** What happens while the hold waits for the refresher to pause. */
+  whileHolding?: () => void;
   /** Everything asked of the outside world, in order. */
   log: string[];
 }
@@ -118,6 +120,7 @@ function adaptersOver(w: World): HomeAdapters {
       health: async () => w.health,
       hold: async (): Promise<LoginHold> => {
         w.log.push("hold");
+        w.whileHolding?.();
         if (typeof w.hold === "object") return { ok: false, why: w.hold.why };
         return {
           ok: true,
@@ -289,6 +292,27 @@ describe("signing in again", () => {
     expect(w.log).toEqual(["hold", "login", "release"]);
     expect(h.text()).toMatch(/Signed in to North again\./);
     expect(h.text()).not.toMatch(/no stored login changed/);
+  });
+
+  // The hold waits for the refresher to pause, and a refresh it had in flight
+  // lands first: that rewrites a stored login too, but it is not the person's.
+  // MUTATION: read the stamps before the hold in Relogin.start — this fails.
+  it("a refresh that lands while the refresher pauses is not taken for the new login", async () => {
+    const w = world({
+      whileHolding: () => {
+        w.stamps = stamps({ north: "oauth:150", south: "oauth:200" });
+      },
+    });
+    const h = await home(w);
+    await h.pi.key("alt+l");
+    await drain();
+    await h.poll();
+    // the menu is still open: the pause holds
+    expect(w.log).toEqual(["hold", "login"]);
+    w.stamps = stamps({ north: "oauth:900", south: "oauth:200" });
+    await h.poll();
+    expect(w.log).toEqual(["hold", "login", "release"]);
+    expect(h.text()).toMatch(/Signed in to North again\./);
   });
 
   it("stops before pi is asked when the refresher will not pause", async () => {
