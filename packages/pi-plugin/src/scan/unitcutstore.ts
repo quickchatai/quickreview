@@ -354,8 +354,10 @@ export class UnitCutStore {
    * Store a proposal as the draft, replacing any earlier draft (never the
    * saved cut). `raw` is the companion's proposal — `{units, ignored?}` — or
    * undefined to take the deterministic candidates as they are (vendored
-   * trees ignored). Refused when it is structurally wrong; save-blocking
-   * conditions are allowed in a draft and reported.
+   * trees ignored). `{ignored}` alone is the candidates' units with those
+   * prefixes ignored besides the vendored trees. Refused when it is
+   * structurally wrong; save-blocking conditions are allowed in a draft and
+   * reported.
    */
   propose(raw?: unknown): { ok: true; draft: CutView } | Refusal {
     const files = this.files();
@@ -367,6 +369,12 @@ export class UnitCutStore {
     if (raw === undefined || raw === null || (typeof raw === "object" && !("units" in raw))) {
       cut = candidateCut(unitCandidates(files), files);
       source = "candidates";
+      if (typeof raw === "object" && raw !== null && "ignored" in raw) {
+        const n = normalizeCut({ units: [], ignored: (raw as { ignored?: unknown }).ignored });
+        if (!n.ok) return n;
+        cut = { ...cut, ignored: [...new Set([...cut.ignored, ...n.cut.ignored])] };
+        source = "companion";
+      }
     } else {
       const n = normalizeCut(raw);
       if (!n.ok) return n;

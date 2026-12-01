@@ -140,6 +140,13 @@ describe("the tool belt", () => {
     expect(status).not.toMatch(/Draft/);
   });
 
+  // MUTATION: hand engine.propose `undefined` when `units` is absent — this fails.
+  it("an `ignored`-only proposal keeps the caller's exclusions", async () => {
+    const proposed = await call(belt(), "setup_unit_cut_propose", { ignored: ["web/src"] });
+    expect(proposed).toMatch(/Draft stored/);
+    expect(proposed).toMatch(/ignored: web\/src \(1 files\)/);
+  });
+
   it("drives the portrait: assemble → narrative → read, the narrative in the CONFIG home", async () => {
     const defs = belt();
     expect(await call(defs, "setup_portrait")).toMatch(/No portrait facts yet/);
@@ -351,6 +358,27 @@ describe("the interview's profile tools", () => {
       /Profile "acme" loads/,
     );
   });
+
+  // MUTATION: read the profiles root from QCR_ROOT again in buildEngine — this fails.
+  it("the generic profiles come from the app the belt runs from, never the QCR_ROOT workspace", async () => {
+    const cfgHome = join(dir, "config");
+    tree(cfgHome, {
+      "config.toml": '[review]\nprofile = "acme"\n',
+      "profiles/acme/profile.toml": 'extends = "default"\n',
+    });
+    // The companion's workspace: the owner's checkout, which ships no profiles.
+    const workspace = join(dir, "workspace");
+    tree(workspace, { "README.md": "# not the app\n" });
+    const engine = buildEngine({
+      QCR_ROOT: workspace,
+      QCR_REVIEWED_REPO: join(dir, "repo"),
+      QCR_STATE_HOME: join(dir, "state"),
+      QCR_CONFIG_HOME: cfgHome,
+    } as NodeJS.ProcessEnv);
+    expect(await call(toolDefinitions(engine), "setup_profile_validate")).toMatch(
+      /Profile "acme" loads[\s\S]*chain: default → acme/,
+    );
+  });
 });
 
 describe("the survey tools", () => {
@@ -520,6 +548,28 @@ describe("the survey tools", () => {
       });
       expect(partial).toContain("spent at least $0.25");
     }
+
+    // MUTATION: count a done case's cost of exactly 0 as priced — this fails.
+    // pi stamps every call of a model it has no price for at exactly 0: that
+    // spend is unknown, never $0.00.
+    const zero = renderSurveyStatus({
+      ok: true,
+      problems: [],
+      run: { ...run, cases: [c("a", 0), c("b", 0)] },
+      last_complete: null,
+      active: false,
+    });
+    expect(zero).not.toContain("$0.00");
+    expect(zero).toMatch(/spent unknown — no price for this model/);
+    expect(zero).toMatch(/- a: done, 1 notes, no price/);
+    const mixed = renderSurveyStatus({
+      ok: true,
+      problems: [],
+      run: { ...run, cases: [c("a", 0.25), c("b", 0)] },
+      last_complete: null,
+      active: false,
+    });
+    expect(mixed).toMatch(/spent at least \$0\.25/);
 
     // A note cut at the length cap is counted where the operator reads it.
     const cut = renderSurveyStatus({
