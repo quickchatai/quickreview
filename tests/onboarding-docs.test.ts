@@ -10,7 +10,7 @@
 // Prior art: tests/skill-descriptions.test.ts (prose-content assertions over
 // checked-in files) and tests/release-image.test.ts (image defaults pinned
 // against their mirrors).
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -26,6 +26,20 @@ const readme = read("README.md");
 const appDoc = read("docs/github-app-setup.md");
 const dockerDoc = read("docker/README.md");
 const ansibleDoc = read("deploy/ansible/README.md");
+
+describe("every doc the wizard names exists", () => {
+  // MUTATION: name docs/companion-memory-access.md in memorykeys.ts again — this fails.
+  it("each docs/… path in src/onboard is a file in this checkout", () => {
+    const named = new Set<string>();
+    for (const rel of readdirSync(join(repoRoot, "src/onboard"), { recursive: true })) {
+      if (typeof rel !== "string" || !rel.endsWith(".ts")) continue;
+      for (const m of read(join("src/onboard", rel)).matchAll(/docs\/[A-Za-z0-9_./-]+\.md/g))
+        named.add(m[0]);
+    }
+    expect(named.size).toBeGreaterThan(0);
+    expect([...named].filter((doc) => !existsSync(join(repoRoot, doc)))).toEqual([]);
+  });
+});
 
 describe("docs/onboarding.md tracks the registered steps", () => {
   const steps = defaultSteps();

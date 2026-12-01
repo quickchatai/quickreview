@@ -55,7 +55,7 @@ export function memoryUserKeysStep(opts: MemoryKeysStepOptions = {}): Onboarding
     // is the first thing to check on this topology.
     return topologyOf(ctx.choices) === "vm"
       ? `${base}. Your reviewer runs on a server, so the engine answers on ITS loopback and never on a published port: this ` +
-          "machine reaches it through the memory forward (docs/companion-memory-access.md). If nothing answers below, start " +
+          'machine reaches it through the memory forward (docs/architecture/memory.md, "The memory forward"). If nothing answers below, start ' +
           "the forward and run this step again — the root key is already shipped with the deploy, which is what the daemon needs at boot"
       : base;
   }

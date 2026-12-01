@@ -6,7 +6,7 @@
 // sessions can read it) is a check, not a paragraph of prose.
 //
 // THE THREE KEYS AND WHERE EACH ONE MAY LIVE. This is the whole point of the
-// step, and it is absolute (the companion boundary, docs/companion-memory-access.md):
+// step, and it is absolute (the companion boundary, docs/architecture/memory.md, "Keys and confinement"):
 //
 //   root      the SERVER's own credential. ONLY <secrets>/openviking_root_key,
 //             0600, on the daemon host. Never a client credential, never in the
@@ -128,7 +128,7 @@ export const COMPANION_USER = "companion";
 export const ROOT_KEY_FILE = OPENVIKING_DEFAULTS.root_key_file;
 export const REVIEWER_KEY_FILE = OPENVIKING_DEFAULTS.reviewer_key_file;
 
-/** The operator key file's three variables (docs/companion-memory-access.md).
+/** The operator key file's three variables (docs/architecture/memory.md, "Keys and confinement").
  * `OPENVIKING_API_KEY` is the companion extension's own identity. */
 export const COMPANION_VARS = ["OPENVIKING_API_KEY", "OPENVIKING_COMPANION_KEY"] as const;
 export const REVIEWER_VAR = "OPENVIKING_REVIEWER_KEY";
@@ -1363,8 +1363,8 @@ async function matrixChecks(
         ? `${row.want} — ${row.why}`
         : row.verdict === "INCONCLUSIVE"
           ? `INCONCLUSIVE (${row.detail}): the probe could not tell reach from refusal, which is NEVER a pass. ` +
-            "Usually the request shape does not match this server — see docs/companion-memory-access.md " +
-            "(QCR_OV_READ_PATH / QCR_OV_READ_URI / QCR_OV_WRITE_PATH) — or the memory forward is not up."
+            "Usually the request shape does not match this server — the probe's QCR_OV_READ_PATH / QCR_OV_READ_URI / " +
+            "QCR_OV_WRITE_PATH overrides are read by scripts/companion-memory-forward.mjs — or the memory forward is not up."
           : `FAILED: expected ${row.want}, got ${row.observed} (${row.detail}). ${row.why}`,
   }));
   checks.push({
