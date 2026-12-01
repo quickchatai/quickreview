@@ -1105,6 +1105,32 @@ describe("tokenFileGitHubReader — GET only, API paths only", () => {
     expect((init.headers as Record<string, string>).Authorization).toBe("Bearer ghs_abc");
   });
 
+  it("a repo name with consecutive dots inside it is an API path; a dot segment or an encoded separator is not", async () => {
+    const fetch = vi.fn(async () => new Response(JSON.stringify({ number: 1 }), { status: 200 }));
+    const gh = tokenFileGitHubReader({
+      envFile: envFile("2026-09-29T11:00:00Z"),
+      fetch: fetch as unknown as typeof globalThis.fetch,
+      clock: () => now,
+    });
+    expect(await gh.get("/repos/acme/my..app/pulls/1")).toEqual({ ok: true, data: { number: 1 } });
+    expect((fetch.mock.calls[0] as unknown as [string])[0]).toBe(
+      "https://api.github.com/repos/acme/my..app/pulls/1",
+    );
+    for (const bad of [
+      "/repos/acme/../x",
+      "/repos/acme/..",
+      "/repos/./acme/app",
+      "/repos/acme/app%2f..%2fx",
+      "/repos/acme/app%5C..%5Cx",
+    ]) {
+      expect(await gh.get(bad)).toEqual({
+        ok: false,
+        reason: `not an API path: ${JSON.stringify(bad)}`,
+      });
+    }
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
   it("refuses a path that could aim the token elsewhere, and an expired or missing token", async () => {
     const fetch = vi.fn();
     const f = fetch as unknown as typeof globalThis.fetch;
