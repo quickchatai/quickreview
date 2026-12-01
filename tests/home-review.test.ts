@@ -704,6 +704,25 @@ describe("a reviewed PR's findings in the chat", () => {
     expect(await h.pi.tool("home_show_review", { pr: 2 })).toBe("the review of #2 is in the chat");
     expect(await h.pi.tool("home_show_review", { pr: 1 })).toBe("#1 has no review yet");
   });
+
+  // Auto-review's status counts rounds, not findings, and a dry-run daemon
+  // records its review instead of posting it: nothing says the findings are
+  // on the pull request. MUTATION: say "its findings are on the pull
+  // request" in reviewMessage (src/home/review.ts) — this fails.
+  it("an auto-review round with no findings count never claims they are on the pull request", async () => {
+    const rv = fakeReviewer({ instant: true });
+    rv.port.autoRounds = async () =>
+      known(new Map([[2, { findings: null, high: null, by: "auto" as const, at: NOW }]]));
+    const h = await openHome(rv);
+    await h.pi.tool("home_select", { pr: 2 });
+    expect(details(h.lines())).toMatch(/Reviewed by auto-review · findings not listed here/);
+    expect(await h.pi.tool("home_show_review", { pr: 2 })).toBe("the review of #2 is in the chat");
+    const m = h.pi.sent[0] as { content: string };
+    expect(m.content).toBe(
+      "**#2 Change number 2** — reviewed by auto-review; its findings are not listed here.",
+    );
+    expect(text(h.lines())).not.toMatch(/on the pull request/);
+  });
 });
 
 describe("the posting rule after a review", () => {

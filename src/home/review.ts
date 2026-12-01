@@ -215,8 +215,10 @@ export function reviewMessage(o: { pr: number; title: string; review: PrReview }
   const r = o.review;
   const who = r.by === "auto" ? "auto-review" : "you";
   if (r.list === undefined) {
+    // a count its source does not give (auto-review's rounds) is not listed
+    // here, and nothing here says where it went: a dry-run daemon posts none
     const n =
-      r.findings === null ? "its findings are on the pull request" : plural(r.findings, "finding");
+      r.findings === null ? "its findings are not listed here" : plural(r.findings, "finding");
     return `**#${o.pr} ${o.title}** — reviewed by ${who}; ${n}.`;
   }
   if (r.list.length === 0) return `**#${o.pr} ${o.title}** — reviewed by ${who}, no findings.`;

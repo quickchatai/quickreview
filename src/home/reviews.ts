@@ -495,7 +495,7 @@ export function reviewsPort(d: ReviewsPortDeps): ReviewsPort {
         const verdict = str(x?.["last_verdict"]);
         if (x === undefined || n === undefined || verdict === undefined || verdict === "") continue;
         const at = Date.parse(str(x["updated_at"]) ?? "");
-        // the snapshot counts rounds, not findings: those are on the PR
+        // the snapshot counts rounds, not findings: their count is unknown here
         by.set(n, {
           findings: null,
           high: null,

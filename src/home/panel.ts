@@ -572,8 +572,7 @@ export class HomePanel implements Component {
         ? [`${ago(r.at, this.m.now())} ago`]
         : []),
     ].join(" · ");
-    const count =
-      r.findings === null ? "findings on the pull request" : plural(r.findings, "finding");
+    const count = r.findings === null ? "findings not listed here" : plural(r.findings, "finding");
     const out = [
       this.row(
         w,
