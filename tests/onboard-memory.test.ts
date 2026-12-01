@@ -1411,9 +1411,26 @@ describe("the step-scoped memory forward (compose route)", () => {
     const engine = new OnboardingEngine([memoryStep(stepOptions())], f.a);
     const result = await engine.runStep(MEMORY_STEP_ID);
     expect(result.ok).toBe(true);
-    expect(f.asked).toEqual([{ container: "quickreview-sandbox", baseUrl: "http://memory.test" }]);
+    expect(f.asked).toEqual([{ container: "quickreview-memory-1", baseUrl: "http://memory.test" }]);
     expect(f.stops()).toBe(1);
     expect(detailOf(result, "memory-forward")?.detail).toBe("opened for the test");
+  });
+
+  it("targets the compose memory sidecar, never the VM-default daemon container", async () => {
+    // MUTATION: pass facts.memoryContainer on the compose route — this fails.
+    const asked = async (toml: string | null): Promise<string> => {
+      const path = join(dirname(stateDir), "config.toml");
+      if (toml === null) rmSync(path, { force: true });
+      else writeFileSync(path, toml);
+      const f = forwarded(fakeServer().fetchFn);
+      await new OnboardingEngine([memoryStep(stepOptions())], f.a).runStep(MEMORY_STEP_ID);
+      return f.asked[0]!.container;
+    };
+    // The shipped [tui] settings name the VM's daemon container.
+    expect(await asked('[tui]\ncontainer = "quickreview-sandbox"\n')).toBe("quickreview-memory-1");
+    expect(await asked(null)).toBe("quickreview-memory-1");
+    expect(await asked('[tui]\ncontainer = "proj-daemon-2"\n')).toBe("proj-memory-2");
+    expect(await asked('[tui]\nmemory_container = "my-memory"\n')).toBe("my-memory");
   });
 
   it("adopts a forward that already runs without adding a line, and still releases it", async () => {

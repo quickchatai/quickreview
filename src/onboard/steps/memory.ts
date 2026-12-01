@@ -80,6 +80,7 @@ import { pathToFileURL } from "node:url";
 import { OPENVIKING_DEFAULTS, parseConfig, sandboxRoot as packageRoot } from "../../config.js";
 import { configHome, locateKeysFile, locateSecrets } from "../../install.js";
 import { tuiMemoryBaseUrl } from "../../tui/memoryurl.js";
+import { COMPOSE_MEMORY_CONTAINER, composeMemoryFor } from "../../tui/route.js";
 import { shellQuote } from "../../tui/remote.js";
 import { CHOICE_KEYS, MEMORY_CHOICE_IDS, type MemoryChoice } from "../choices.js";
 import { deliverConfigChange } from "./configdelivery.js";
@@ -783,6 +784,18 @@ export function forwardFlags(ctx: StepContext): string {
   ].join(" ");
 }
 
+/**
+ * The compose route's memory sidecar container: `[tui] memory_container` when
+ * it names one apart from the daemon's, else the `-memory-N` beside a compose
+ * `-daemon-N` container, else the bundled project's sidecar. The same reading
+ * as the TUI's route (src/tui/route.ts): the shipped `[tui] container` is the
+ * server route's daemon, which runs no memory engine on this route.
+ */
+function composeMemoryContainer(facts: { container: string; memoryContainer: string }): string {
+  if (facts.memoryContainer !== facts.container) return facts.memoryContainer;
+  return composeMemoryFor(facts.container) || COMPOSE_MEMORY_CONTAINER;
+}
+
 /** Why nothing answered at `base`, and the one thing that makes it answer: the
  * memory forward, in the mode this topology needs, with this install's own
  * flags. The engine listens on its own container's loopback (the compose
@@ -1367,7 +1380,7 @@ export function memoryStep(opts: MemoryStepOptions = {}): OnboardingStep {
       forward = await open({
         baseUrl: resolvePaths(opts, ctx).base,
         repoRoot: packageRoot(),
-        container: facts.memoryContainer,
+        container: composeMemoryContainer(facts),
         sudoDocker: facts.sudo,
         log: (line) => ctx.adapters.log?.(line),
       });
