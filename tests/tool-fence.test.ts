@@ -22,6 +22,7 @@ import {
   ToolFenceError,
   createToolFence,
   credentialPaths,
+  LOGIN_SOURCE_ENV,
   loginSourceDirs,
   toolPath,
 } from "@quickchatai/pi-quickreview/src/engine/toolfence.js";
@@ -183,6 +184,14 @@ describe("the login's source", () => {
     ).toEqual(["/a", "/b"]);
     expect(loginSourceDirs({ PI_CODING_AGENT_DIR: "relative", QCR_SCAN_AUTH_SRC: "" })).toEqual([]);
     expect(loginSourceDirs({})).toEqual([]);
+  });
+
+  // MUTATION: drop LOGIN_SOURCE_ENV from loginSourceDirs — a `qcr open` pi's
+  // hosts no longer fence the dir its login copy came from, and this fails.
+  it("names the dir a child pi's login copy was taken from", () => {
+    expect(
+      loginSourceDirs({ PI_CODING_AGENT_DIR: "/copy", [LOGIN_SOURCE_ENV]: "/srv/pi-agent" }),
+    ).toEqual(["/copy", "/srv/pi-agent"]);
   });
 
   const refuses = (fence: ReturnType<typeof createToolFence>, p: string): boolean => {

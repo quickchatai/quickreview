@@ -36,6 +36,12 @@ import {
   readOpenMeta,
   writeOpenMeta,
 } from "@quickchatai/pi-quickreview/src/engine/openable.js";
+import {
+  LOGIN_SOURCE_ENV,
+  ToolFenceError,
+  createToolFence,
+  loginSourceDirs,
+} from "@quickchatai/pi-quickreview/src/engine/toolfence.js";
 import { coreExtensionPath, extensionFile } from "../src/coreext.js";
 import { sourcePath } from "./helpers/source-trees.js";
 
@@ -227,6 +233,23 @@ describe("[open] the environment", () => {
     expect(env["QCR_LEDGER_FILE"]).toBe("/old/out/open-cwd/ledger.md");
     expect(env["QCR_SUBAGENT_SCOPE"]).toBe("user");
     expect(env["GIT_CONFIG_GLOBAL"]).toBe("/dev/null");
+  });
+
+  // MUTATION: drop `loginSource` from runOpen's openEnv call — pi's env names
+  // only the private copy, a lens host's file tools can read the operator's
+  // own login dir, and this fails.
+  it("names the operator's login dir the copy came from, so a lens host's file tools are fenced off it", async () => {
+    const source = join(home, "custom-pi-agent");
+    mkdirSync(source, { recursive: true });
+    writeFileSync(join(source, "auth.json"), "{}\n");
+    round(join(home, "runs", "s1", "out"), { main: "M" });
+    const { d, calls } = deps({ loginSource: source });
+    expect(await runOpen(["s1"], false, d)).toBe(0);
+    const env = calls.spawned[0]!.env;
+    expect(env["PI_CODING_AGENT_DIR"]).not.toBe(source);
+    expect(env[LOGIN_SOURCE_ENV]).toBe(source);
+    const fence = createToolFence({ dirs: loginSourceDirs(env) });
+    expect(() => fence.check(join(source, "auth.json"))).toThrow(ToolFenceError);
   });
 
   it("keeps only QCR_* names in the open record, and nothing that looks like a secret", () => {

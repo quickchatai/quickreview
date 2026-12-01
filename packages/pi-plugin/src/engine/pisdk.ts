@@ -508,7 +508,7 @@ export interface PiHostOptions {
   homeDir?: string;
   /** What the file tools may not reach. Omitted: /proc, /run/qcr-in, /qcr-login,
    * the host's agent dir, `homeDir`'s pi dir, the login sources this process's
-   * env names (PI_CODING_AGENT_DIR, QCR_SCAN_AUTH_SRC), the credentials it
+   * env names (PI_CODING_AGENT_DIR, QCR_SCAN_AUTH_SRC, QCR_LOGIN_SOURCE), the credentials it
    * points at (toolfence.ts credentialPaths) and `fenceDirs`.
    * `false` turns the fence off. */
   fence?: ToolFence | false;

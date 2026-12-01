@@ -47,12 +47,17 @@ import { defaultSecretPathContext } from "../../extensions/bash-guard.js";
  * keep. */
 export const FENCED_PATHS: readonly string[] = ["/proc", "/dev/fd", "/run/qcr-in", "/qcr-login"];
 
+/** Names the operator's pi agent dir a child pi's private login copy was
+ * taken from (`qcr open`), so a host in that pi fences it too. */
+export const LOGIN_SOURCE_ENV = "QCR_LOGIN_SOURCE";
+
 /** The directories `env` names as the login's source: the process's own pi
  * agent dir (`PI_CODING_AGENT_DIR`, which a review copies into its private
- * agent dir) and the scan's `QCR_SCAN_AUTH_SRC`. The round's copy is the
- * host's agent dir, fenced separately. */
+ * agent dir), the scan's `QCR_SCAN_AUTH_SRC`, and the dir a child pi's copy
+ * was taken from (`LOGIN_SOURCE_ENV`). The round's copy is the host's agent
+ * dir, fenced separately. */
 export function loginSourceDirs(env: NodeJS.ProcessEnv): string[] {
-  return ["PI_CODING_AGENT_DIR", "QCR_SCAN_AUTH_SRC"]
+  return ["PI_CODING_AGENT_DIR", "QCR_SCAN_AUTH_SRC", LOGIN_SOURCE_ENV]
     .map((k) => env[k]?.trim())
     .filter((v): v is string => v !== undefined && v !== "" && isAbsolute(v));
 }

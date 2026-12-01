@@ -102,7 +102,7 @@ export const CLI_VERBS: ScanVerbs = {
   matches: "qcr scan matches",
   match: (key) => `qcr scan match --key ${key} OLD=NEW… — the pairs`,
   stage2Start: (key) =>
-    `qcr scan stage2 start --key ${key} — only after the operator agreed to the cost; the TUI's start click starts the same proposal. ` +
+    `qcr scan stage2 start --key ${key} — only after the operator agreed to the cost. ` +
     "To run only some rows: add --rows with their ids (e.g. --rows row-1,row-3) — only runnable rows, and the run stops hard at their total.",
   status: "qcr scan status",
   stop: "qcr scan stop",
@@ -835,17 +835,19 @@ export function proposalDetails(p: StoredStage2Proposal): {
 }
 
 /** The line a stage-2 start answers: how many rows run (of how many, when
- * narrowed), and the hard stop. */
+ * narrowed), and the hard stop. A row cut into line ranges runs as several
+ * cases (`<row>#<i>`, stage2.ts `stage2Cases`) and counts once. */
 export function stage2StartedLine(
   run: ScanRun,
   runnable: number | null,
   narrowed: boolean,
   verbs: ScanVerbs = TOOL_VERBS,
 ): string {
+  const rows = [...new Set(run.cases.map((c) => c.id.replace(/#\d+$/, "")))];
   const count =
     narrowed && runnable !== null
-      ? `${run.cases.length} row(s) of ${runnable} (${run.cases.map((c) => c.id).join(", ")})`
-      : `${run.cases.length} row(s)`;
+      ? `${rows.length} row(s) of ${runnable} (${rows.join(", ")})`
+      : `${rows.length} row(s)`;
   return (
     `Stage 2 ${run.id} started at ${run.sha.slice(0, 12)}: ${count}, ${stopWords(run.cap_usd)}. ` +
     `It runs in the background — ${verbs.status} shows progress, ${verbs.stop} stops it.`

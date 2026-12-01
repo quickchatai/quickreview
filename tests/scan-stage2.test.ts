@@ -25,9 +25,11 @@ import { renderProposal } from "../extensions/setup-scan.js";
 import {
   ScanRunner,
   type ScanPorts,
+  type ScanRouted,
   type ScanSource,
   type ScanTree,
 } from "../src/setup/scanrun.js";
+import type { ModelRoute } from "@quickchatai/pi-quickreview/src/modelroute.js";
 import {
   pairTests,
   planStage2,
@@ -193,6 +195,25 @@ function storedProposal() {
   if (!r.ok || r.proposal === null) throw new Error("no stored proposal");
   return r.proposal;
 }
+
+/** The scan's model as a host that names one resolved it. */
+const MODEL_ROUTE: ModelRoute = {
+  provider: "prov",
+  modelId: "model-a",
+  providerName: "Prov",
+  spec: "prov/model-a",
+  thinking: null,
+  source: "only-credential",
+  pick: "newest",
+  piDefaultId: null,
+  custom: false,
+  movedFrom: null,
+  credential: { kind: "api_key", origin: "env-key", label: "PROV_KEY", subscription: false },
+  priced: true,
+  ask: false,
+  alternatives: [],
+  notices: [],
+};
 
 const CROSS: Stage2RowRequest = {
   lens: "pass-security",
@@ -679,6 +700,35 @@ describe("starting stage 2 from the TUI", () => {
     expect(JSON.parse(readFileSync(join(stateDir, STAGE2_RESULT_FILE), "utf8")).request).toBe(
       click.request,
     );
+  });
+
+  // MUTATION: drop the model-less refusal in startStage2Planned — the click
+  // re-plans under no model, its key differs, the answer says the plan moved,
+  // and this fails.
+  it("a proposal made under a model (`qcr scan`) is never read as a moved plan: the click's answer names the model and where it starts", async () => {
+    const s = new ScanRunner(ports(runner()));
+    await calibrate(s);
+    const routed: ScanRouted = { result: { ok: true, route: MODEL_ROUTE }, surface: "app" };
+    const made = await s.proposeStage2({ rows: [CROSS], model: routed });
+    if (!made.ok) throw new Error(made.errors.join("; "));
+    const key = made.proposal.key;
+    expect(storedProposal().model).toBe("prov/model-a");
+
+    const click = clickStartStage2(stateDir, key);
+    expect(click.ok).toBe(true);
+    const result = await s.consumeStage2Request();
+    expect(result).toMatchObject({ ok: false, key });
+    expect(result!.errors).toEqual([
+      expect.stringContaining(`${key} was proposed under prov/model-a`),
+    ]);
+    expect(result!.errors[0]).toContain(`qcr scan stage2 start --key ${key}`);
+    expect(result!.errors[0]).not.toMatch(/plan changed/);
+    expect(s.status().run!.mode).toBe("calibration");
+
+    // Started under the model it was proposed under, the same key holds.
+    expect(await s.startStage2({ key, model: routed })).toMatchObject({ ok: true });
+    await s.idle();
+    expect(s.status().run).toMatchObject({ mode: "stage2", settings: { model: "prov/model-a" } });
   });
 
   it("a click on a proposal that moved is refused at the TUI; one that moved after the click is refused by the companion", async () => {

@@ -68,6 +68,10 @@ export interface StoredStage2Proposal {
    * only files under it, and a start re-plans inside it. Absent = the whole
    * repo. */
   path?: string;
+  /** The scan's model the key covers, when the host that proposed it named
+   * one (`qcr scan`, /qcr-scan). A start that names no model refuses such a
+   * proposal (scanrun.ts). Absent: keyed under no model. */
+  model?: string;
 }
 
 /** The depth a stored proposal was made at. */

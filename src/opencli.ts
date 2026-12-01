@@ -20,13 +20,15 @@
 // cluster_findings; a lens pass is a leaf and gets bash-guard alone. It runs on
 // a private agent dir holding a refresh-blanked copy of the operator's login
 // (src/hostroute.ts prepareHostRun), so the open never rotates the login pi
-// itself holds, and with no GitHub token in its environment.
+// itself holds, and with no GitHub token in its environment. Its env names the
+// dir the copy was taken from, which its lens hosts' file tools are fenced off.
 import { copyFileSync, existsSync, readdirSync, rmSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { FINDING_CLUSTERS_ENTRY, extensionFile } from "./coreext.js";
 import { GIT_ISOLATION_ENV } from "./bench/exec.js";
 import { CONTEXT_PACK_FILE } from "@quickchatai/pi-quickreview/src/contextpack.js";
 import { GITHUB_TOKEN_ENVS } from "@quickchatai/pi-quickreview/src/envstrip.js";
+import { LOGIN_SOURCE_ENV } from "@quickchatai/pi-quickreview/src/engine/toolfence.js";
 import {
   hasSessions,
   lensAgentsOf,
@@ -111,7 +113,8 @@ export function openArgv(o: {
 }
 
 /** The environment pi is started with: the caller's, minus every GitHub token,
- * plus the round's QCR_* names (re-rooted at this checkout) and git isolation. */
+ * plus the round's QCR_* names (re-rooted at this checkout), git isolation and
+ * the dir the private login copy was taken from. */
 export function openEnv(o: {
   base: Readonly<Record<string, string | undefined>>;
   meta: OpenMeta | null;
@@ -121,6 +124,8 @@ export function openEnv(o: {
    * holding a copy of its ledger, so a forked session leaves the round as it was. */
   ledgerDir: string;
   agentDir: string;
+  /** The operator's pi agent dir the private copy was taken from. */
+  loginSource?: string;
 }): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...o.base };
   for (const k of GITHUB_TOKEN_ENVS) delete env[k];
@@ -130,6 +135,7 @@ export function openEnv(o: {
     QCR_SUBAGENT_SCOPE: "user",
   });
   env["QCR_LEDGER_FILE"] = join(o.ledgerDir, "ledger.md");
+  if (o.loginSource !== undefined) env[LOGIN_SOURCE_ENV] = o.loginSource;
   return env;
 }
 
@@ -144,6 +150,9 @@ export interface OpenDeps {
   scanDir: string;
   /** The production tree (extensions/). */
   root: string;
+  /** The operator's pi agent dir the open's login copy is taken from. Named
+   * in pi's env, so the file tools of its lens hosts are fenced off it. */
+  loginSource?: string;
   cwd: string;
   env: Readonly<Record<string, string | undefined>>;
   out: (line: string) => void;
@@ -449,6 +458,7 @@ export async function runOpen(
       root: deps.root,
       ledgerDir: inPlace ? found.roundDir : scratchCwd,
       agentDir,
+      ...(deps.loginSource !== undefined ? { loginSource: deps.loginSource } : {}),
     });
     const shown = Object.fromEntries(
       Object.entries(env).filter(([k]) => k.startsWith("QCR_") || k === "PI_CODING_AGENT_DIR"),
@@ -498,6 +508,7 @@ export async function runOpen(
       root: deps.root,
       ledgerDir: inPlace ? found.roundDir : host.cwd,
       agentDir: host.agentDir,
+      ...(deps.loginSource !== undefined ? { loginSource: deps.loginSource } : {}),
     });
     return await deps.spawn({
       bin,
@@ -531,6 +542,7 @@ export async function cmdOpen(rest: string[], json: boolean): Promise<number> {
     // The scan's own state home (a checkout's, on the host), where it wrote.
     scanDir: scanTranscriptsDir(process.env, DEFAULT_REVIEWED_REPO),
     root,
+    loginSource: srcAgentDir,
     cwd: process.cwd(),
     env: process.env,
     out: (l) => console.log(l),

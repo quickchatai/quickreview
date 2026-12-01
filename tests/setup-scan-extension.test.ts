@@ -11,12 +11,13 @@ import {
   byValidity,
   renderFindings,
   scanToolDefinitions,
+  stage2StartedLine,
   watchTuiRequests,
 } from "../extensions/setup-scan.js";
 import { SCAN_DEFAULTS } from "../src/config.js";
 import { stateHomeFs } from "../src/setup/adapters.js";
 import { FindingsStore } from "../src/setup/findings.js";
-import { ScanRunner } from "../src/setup/scanrun.js";
+import { ScanRunner, type ScanRun } from "../src/setup/scanrun.js";
 
 let dir: string;
 beforeEach(() => {
@@ -186,6 +187,16 @@ describe("the delta and match tools", () => {
     expect(await call(defs, "scan_match", { key: "stale", pairs: [] })).toMatch(
       /^Match refused:\n✗ the question moved/,
     );
+    // MUTATION: default a missing `pairs` to [] in scan_match — the old
+    // finding is settled as fixed, the question is gone, and this fails.
+    expect(
+      (defs.find((d) => d.name === "scan_match")!.parameters as unknown as { required: string[] })
+        .required,
+    ).toEqual(["key", "pairs"]);
+    expect(await call(defs, "scan_match", { key: qkey })).toMatch(
+      /^Match refused:\n✗ `pairs` is required/,
+    );
+    expect(await call(defs, "scan_matches")).toMatch(/^MATCH QUESTION /);
     expect(await call(defs, "scan_match", { key: qkey, pairs: [{ old: oldFp, new: newFp }] })).toBe(
       "Settled: 1 matched (state kept), 0 fixed, 0 new.",
     );
@@ -281,6 +292,45 @@ describe("the stage 2 tools", () => {
     expect(run.mode).toBe("stage2");
     expect(run.cases.map((c) => c.id)).toEqual(["row-2"]);
     expect(run.cap_usd).toBeCloseTo(row2.estimate_usd, 9);
+  });
+
+  // MUTATION: drop `strategy` from scan_stage2_propose's row schema — the
+  // tool offers the chain lens with no way to name what its row requires,
+  // and this fails.
+  it("the proposal tool declares the chain lens's strategy, the one row field it requires", () => {
+    const { defs } = belt();
+    const propose = defs.find((d) => d.name === "scan_stage2_propose")!;
+    const row = (
+      propose.parameters as unknown as {
+        properties: {
+          rows: {
+            items: { properties: Record<string, { enum?: string[]; description?: string }> };
+          };
+        };
+      }
+    ).properties.rows.items;
+    expect(row.properties["strategy"]).toMatchObject({
+      type: "string",
+      enum: ["forward", "backward"],
+    });
+    expect(row.properties["strategy"]!.description).toContain("pass-sec-exploit-chain");
+    expect(propose.description).toContain(
+      "a pass-sec-exploit-chain row also names its strategy (forward or backward)",
+    );
+  });
+
+  // MUTATION: count `run.cases` in stage2StartedLine — a row cut into line
+  // ranges counts once per range, more rows than the proposal ran, and this
+  // fails.
+  it("a stage-2 receipt counts the rows that run, not the cases a row cut into line ranges runs as", () => {
+    const run = {
+      id: "scan-1",
+      sha: SHA,
+      cap_usd: 0.5,
+      cases: [{ id: "row-1#1" }, { id: "row-1#2" }, { id: "row-3" }],
+    } as unknown as ScanRun;
+    expect(stage2StartedLine(run, 2, true)).toMatch(/: 2 row\(s\) of 2 \(row-1, row-3\), /);
+    expect(stage2StartedLine(run, 3, false)).toMatch(/: 2 row\(s\), /);
   });
 
   it("the watcher polls for the TUI's click and stop, and stops when told", async () => {

@@ -140,7 +140,8 @@
 // the run records it (`settings.model`). The runner resolves nothing and
 // hands nothing to a case: the host that resolved the route also builds each
 // case's host, on that one route. A host that names no model (the
-// companion's tools) plans, keys and runs as before.
+// companion's tools) plans, keys and runs as before, and a stage-2 proposal
+// keyed under a model is refused to it in words that say where it starts.
 //
 // Persistence: `<state home>/scan/run.json` (the current run and a short
 // history), `scan/suggestions.json` (stage 1's deep-lens suggestions, the
@@ -2100,6 +2101,7 @@ export class ScanRunner {
       depth,
       floor: plan.floor,
       ...(path !== null ? { path } : {}),
+      ...(model.key.model !== undefined ? { model: model.key.model } : {}),
     };
     return { ok: true, proposal, tree, settings, cut: pre.cut, threatModel, model };
   }
@@ -2238,6 +2240,16 @@ export class ScanRunner {
         ok: false,
         errors: [
           `${key} is not the latest stage 2 proposal (that is ${stored.proposal.key}) — show the operator the latest one`,
+        ],
+      };
+    }
+    // Its key covers a model: a start that names none cannot hold it.
+    if (routed === undefined && stored.proposal.model !== undefined) {
+      return {
+        ok: false,
+        errors: [
+          `${key} was proposed under ${stored.proposal.model}, and this start names no model — start it where it was proposed, ` +
+            `under the same model: qcr scan stage2 start --key ${key} (or /qcr-scan stage2 start --key ${key} in pi)`,
         ],
       };
     }
