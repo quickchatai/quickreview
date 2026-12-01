@@ -621,7 +621,7 @@ describe("the miner — recall: what a human found on lines the bot approved", (
         .prepare("SELECT pr, done, attempts, outcome FROM learner_recall_scans ORDER BY pr")
         .all();
     expect(scansRows()).toEqual([
-      { pr: 40, done: 0, attempts: 1, outcome: "squash" },
+      { pr: 40, done: 0, attempts: 0, outcome: "squash" },
       { pr: 41, done: 1, attempts: 0, outcome: "not bot-approved at merge" },
       { pr: 42, done: 0, attempts: 1, outcome: "unknown" },
     ]);
@@ -634,7 +634,7 @@ describe("the miner — recall: what a human found on lines the bot approved", (
     h.setNow("2026-10-26T10:00:00.000Z");
     await h.learner.mine();
     expect(scansRows()).toEqual([
-      { pr: 40, done: 1, attempts: 2, outcome: "squash" },
+      { pr: 40, done: 1, attempts: 0, outcome: "squash" },
       { pr: 41, done: 1, attempts: 0, outcome: "not bot-approved at merge" },
       { pr: 42, done: 1, attempts: 3, outcome: "unknown: gave up" },
     ]);
@@ -2071,6 +2071,130 @@ describe("the miner — recall bounds", () => {
     h.addMinutes(24 * 60); // a closed PR still owed is re-read a day later
     await h.learner.mine();
     expect(row()).toEqual({ done: 1, outcome: "squash" });
+  });
+});
+
+describe("post-merge recall reads times, merges and retries as they happened", () => {
+  const COMMIT = "f".repeat(40);
+  const scan = (over: Partial<PostMergeScan> = {}): PostMergeScan => ({
+    merge: "m".repeat(40),
+    shape: "squash",
+    checked: 1,
+    truncated: false,
+    tip_at: "2027-01-01T00:00:00Z",
+    touches: [],
+    ...over,
+  });
+  const touch = (
+    path: string,
+    over: Partial<PostMergeScan["touches"][number]> = {},
+  ): PostMergeScan["touches"][number] => ({
+    commit: COMMIT,
+    subject: "Fix the tenant check",
+    committed_at: "2026-10-08T09:00:00Z",
+    path,
+    start: 40,
+    end: 44,
+    ...over,
+  });
+  /** A bot-approved PR whose close the daemon observed a minute later. */
+  const merged = (h: ReturnType<typeof harness>, pr: number, mergedAt?: string) => {
+    h.pr(pr);
+    h.verdict(pr, "APPROVE");
+    h.addMinutes(1);
+    h.store.logEvent("pr_closed", pr, {
+      merged: true,
+      ...(mergedAt ? { merged_at: mergedAt } : {}),
+      source: "reconcile",
+    });
+  };
+  const scanRow = (h: ReturnType<typeof harness>, pr: number) =>
+    h.store.db
+      .prepare("SELECT merged_at, done, attempts, outcome FROM learner_recall_scans WHERE pr = ?")
+      .get(pr);
+
+  it("a later commit's time is stored in UTC, the spelling every window and sort compares", async () => {
+    const answer = scan({
+      touches: [touch("backend/api/orders.py", { committed_at: "2026-10-08T01:30:00+02:00" })],
+    });
+    const h = harness({ git: { postMergeTouches: async () => answer } });
+    merged(h, 90);
+    await h.learner.mine();
+    expect(h.learner.allCandidates()[0]!.occurred_at).toBe("2026-10-07T23:30:00.000Z");
+  });
+
+  it("the PR's merge time is GitHub's, not when the daemon observed the close", async () => {
+    const asked: string[] = [];
+    const h = harness({
+      git: {
+        postMergeTouches: async (q) => {
+          asked.push(q.mergedAt);
+          return scan();
+        },
+      },
+    });
+    // The bot approved on 10-04; the PR merged on 10-05 while the daemon was
+    // down, and the poll observed the close on 10-07.
+    h.setNow("2026-10-04T10:00:00.000Z");
+    h.pr(93);
+    h.verdict(93, "APPROVE");
+    h.setNow("2026-10-07T10:00:00.000Z");
+    h.store.logEvent("pr_closed", 93, {
+      merged: true,
+      merged_at: "2026-10-05T08:00:00Z",
+      source: "reconcile",
+    });
+    await h.learner.mine();
+    expect(asked).toEqual(["2026-10-05T08:00:00.000Z"]);
+    expect(scanRow(h, 93)).toMatchObject({ merged_at: "2026-10-05T08:00:00.000Z" });
+  });
+
+  it("successful reads inside the window never spend the retries the final read is owed", async () => {
+    let answer: PostMergeScan | null = scan();
+    const h = harness({ git: { postMergeTouches: async () => answer } });
+    merged(h, 91);
+    // Three good reads while the window is open, a day apart.
+    for (const at of ["2026-10-07T10:05:00.000Z", "2026-10-09T10:00:00.000Z", "2026-10-11T10:00:00.000Z"]) {
+      h.setNow(at);
+      await h.learner.mine();
+    }
+    expect(scanRow(h, 91)).toMatchObject({ done: 0, attempts: 0, outcome: "squash" });
+    // The window closed on 10-21; the first final read gets no answer.
+    answer = null;
+    h.setNow("2026-10-22T10:00:00.000Z");
+    await h.learner.mine();
+    expect(scanRow(h, 91)).toMatchObject({ done: 0, attempts: 1, outcome: "unknown" });
+  });
+
+  it("a read with no failed read rewrites the open candidate a failed read minted from fewer touches — never the reverse", async () => {
+    let answer = scan({ touches: [touch("backend/api/orders.py")], truncated: true, unread: true });
+    const h = harness({ git: { postMergeTouches: async () => answer } });
+    merged(h, 92);
+    await h.learner.mine();
+    const evidence = () => JSON.parse(h.learner.allCandidates()[0]!.evidence) as string[];
+    expect(evidence()).toEqual(["pr:92", `commit:${COMMIT}`, "path:backend/api/orders.py"]);
+    // A day later the failed read recovers: the same commit touched a second file.
+    answer = scan({
+      touches: [
+        touch("backend/api/orders.py"),
+        touch("backend/api/invoices.py", { start: 7, end: 7 }),
+      ],
+    });
+    h.addMinutes(24 * 60);
+    await h.learner.mine();
+    expect(h.learner.allCandidates()).toHaveLength(1);
+    expect(evidence()).toEqual([
+      "pr:92",
+      `commit:${COMMIT}`,
+      "path:backend/api/orders.py",
+      "path:backend/api/invoices.py",
+    ]);
+    expect(h.learner.allCandidates()[0]!.summary).toContain("`backend/api/invoices.py`:7");
+    // A later read that fails again does not narrow it back.
+    answer = scan({ touches: [touch("backend/api/orders.py")], truncated: true, unread: true });
+    h.addMinutes(24 * 60);
+    await h.learner.mine();
+    expect(evidence()).toContain("path:backend/api/invoices.py");
   });
 });
 

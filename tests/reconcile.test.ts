@@ -477,6 +477,25 @@ describe("reconcileOnce", () => {
     expect(report.errors.some((e) => e.includes("listOpenPrs"))).toBe(true);
   });
 
+  it("a merged close the poll observes records GitHub's merge time, not the poll's", async () => {
+    const { hooks } = recordingHooks();
+    seed(45, "awaiting_author");
+    gh.open = [];
+    gh.closedPrs.set(
+      45,
+      ref(45, { state: "closed", merged: true, merged_at: "2026-08-12T07:30:00Z" }),
+    );
+    await reconcileOnce({ cfg, store, adapter: gh, hooks });
+    const row = store.db
+      .prepare("SELECT payload FROM events WHERE kind = 'pr_closed' AND pr = 45")
+      .get() as { payload: string };
+    expect(JSON.parse(row.payload)).toEqual({
+      merged: true,
+      merged_at: "2026-08-12T07:30:00Z",
+      source: "reconcile",
+    });
+  });
+
   it("a search-only PR still live locally is left to the closed-sync", async () => {
     const { hooks } = recordingHooks();
     seed(44, "awaiting_author");

@@ -484,6 +484,30 @@ export class Learner {
   }
 
   /**
+   * Store one merged PR's post-merge drafts (`minePostMerge`'s persist);
+   * returns how many were new. A read with no failed read holds every touch
+   * of its commits, so it also rewrites the open candidate an earlier, failed
+   * read minted from fewer of them; a read that failed never rewrites one.
+   */
+  private persistRecall(drafts: readonly CandidateDraft[], complete: boolean): number {
+    const added = this.insert(drafts).recall ?? 0;
+    if (!complete) return added;
+    const stmt = this.store.db.prepare(
+      `UPDATE lesson_candidates SET class = ?, path = ?, line = ?, summary = ?, quote = ?, evidence = ?, updated_at = ?
+        WHERE ref = ? AND status = 'open' AND kind = 'post_merge_change'
+          AND (class IS NOT ? OR path IS NOT ? OR line IS NOT ? OR summary IS NOT ? OR quote IS NOT ?
+               OR evidence IS NOT ?)`,
+    );
+    const at = this.ts();
+    for (const d of drafts) {
+      const evidence = JSON.stringify(d.evidence);
+      const fields = [d.class, d.path, d.line, d.summary, d.quote, evidence];
+      stmt.run(...fields, at, d.ref, ...fields);
+    }
+    return added;
+  }
+
+  /**
    * Mine every source once (single-flight: a mine already running is joined,
    * never doubled). A source that throws is reported in `errors`; the others
    * still land.
@@ -535,8 +559,8 @@ export class Learner {
         const r = await minePostMerge(this.store, {
           ...this.recallScope(now, this.deps.git),
           maxPrs: RECALL_SCAN_LIMITS.prsPerMine,
-          persist: (d) => {
-            recallAdded += this.insert(d).recall ?? 0;
+          persist: (d, read) => {
+            recallAdded += this.persistRecall(d, read.complete);
           },
         });
         drafts.push(...r.drafts);
@@ -682,8 +706,8 @@ export class Learner {
         ...this.recallScope(this.now(), git),
         maxPrs: RECALL_SCAN_LIMITS.prsPerTick,
         budgetMs: RECALL_SCAN_LIMITS.budgetMs,
-        persist: (d) => {
-          added += this.insert(d).recall ?? 0;
+        persist: (d, read) => {
+          added += this.persistRecall(d, read.complete);
         },
       });
       if (r.scanned > 0 || added > 0)
