@@ -859,6 +859,21 @@ describe("renderBoard", () => {
     }
   });
 
+  // A resize can leave the board narrower than its own borders (the companion
+  // column keeps its width); the paint must survive it, not throw out of the
+  // render loop.
+  // MUTATION: paint the pane divider with `bar.repeat(detailW)` again — a
+  // RangeError at 0–2 columns, red.
+  it("renders a board narrower than its borders without throwing", () => {
+    for (const over of [{}, { piFocus: true, piPr: 5012 }, { eventsFocus: true }])
+      for (let cols = 0; cols <= 6; cols++)
+        for (const rows of [24, 40, 60])
+          expect(
+            () => renderBoard(view(over), cols, rows),
+            `${cols}×${rows} ${JSON.stringify(over)}`,
+          ).not.toThrow();
+  });
+
   it("shows the tail of the capture and passes SGR colors through", () => {
     const lines = Array.from({ length: 40 }, (_, i) => `line_${i}`);
     lines[39] = "\x1b[31mlast line\x1b[0m";

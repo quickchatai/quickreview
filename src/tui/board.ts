@@ -1501,7 +1501,9 @@ export function renderBoard(view: BoardView, cols: number, rows: number): Frame 
     // Focused, the divider is drawn heavy and accented — the pane visibly
     // becomes its own window rather than a strip of the board.
     const bar = piFocused ? "━" : "─";
-    const inner = `${fit(bar.repeat(listW), listW)}${piFocused ? bar : "┴"}${bar.repeat(detailW)}`;
+    // A board narrower than its borders has no detail column: the divider
+    // paints none rather than asking for a negative repeat.
+    const inner = `${fit(bar.repeat(listW), listW)}${piFocused ? bar : "┴"}${bar.repeat(Math.max(0, detailW))}`;
     frame.set(piTop, `│${piFocused ? `${FG.accent}${inner}${RESET}` : inner}│`);
   }
   if (view.inputBox) {
