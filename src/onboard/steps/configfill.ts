@@ -347,8 +347,9 @@ export const QUESTIONS: readonly Question[] = [
     key: "repo",
     title: "The repository to review",
     teach:
-      "QuickReview watches exactly ONE repository. It never reviews a PR on its own initiative: a round starts when " +
-      "someone puts the trigger label on a pull request (or requests the review team). Everything else — labels, " +
+      "QuickReview watches exactly ONE repository. By default it never reviews a PR on its own initiative: a round " +
+      "starts when someone puts the trigger label on a pull request (or requests the review team); with " +
+      '[github] trigger = "all" it also reviews every open non-draft PR once per head commit. Everything else — labels, ' +
       "clone directory, backfill identity — is derived from this one answer.",
     prompt: 'Which repository should the reviewer watch? ("owner/name")',
     optional: false,
