@@ -40,6 +40,7 @@ import {
   loadProfileAddenda,
   loadProfileLensTuning,
 } from "@quickchatai/pi-quickreview/src/profiles.js";
+import { DIGEST_KIND, DIGEST_VERSION, type ReviewHistoryDigest } from "../src/reviewhistory.js";
 import { notYetTrackerSink, stateHomeFs } from "../src/setup/adapters.js";
 import { processProfileCommits, refusePath, type GitRun } from "../src/setup/configcommit.js";
 import { SetupEngine, type Refusal } from "../src/setup/engine.js";
@@ -51,6 +52,7 @@ import {
   PRIORITY_SETTINGS,
   type Priority,
 } from "../src/setup/interview.js";
+import { HISTORY_DIGEST_FILE } from "../src/setup/history.js";
 import { describeSummary, editLensTables } from "../src/setup/profile.js";
 import { PIN_PROPOSALS_FILE, parsePinProposals } from "../src/setup/pins.js";
 import { INTERVIEW_FILE, type ApplyResult } from "../src/setup/tuning.js";
@@ -319,6 +321,82 @@ describe("a profile the interview wrote, resolved the way the daemon resolves it
     });
     applied(engine().profileApply({ drop_style_guide: true, write: true }));
     expect(tuned("acme").lenses?.["pass-style"]?.guide).toBeUndefined();
+  });
+
+  // MUTATION: drop the history leak check from profileApply — this fails.
+  it("new emphasis or a drafted guide that quotes a raw review comment or names its author is refused — the profile leaves the state home", () => {
+    const raw =
+      "Please always wrap payment writes in a database transaction so a crash never leaves half a charge.";
+    const digest: ReviewHistoryDigest = {
+      kind: DIGEST_KIND,
+      version: DIGEST_VERSION,
+      repo: "example-org/example-app",
+      generated_at: "2026-09-29T09:00:00.000Z",
+      window: { since: "2026-03-29T09:00:00.000Z", until: "2026-09-29T09:00:00.000Z", months: 6 },
+      human: {
+        prs_enumerated: 1,
+        prs_scanned: 1,
+        prs_missing: 0,
+        truncated: false,
+        comments: [
+          {
+            pr: 12,
+            merged_at: null,
+            kind: "inline",
+            state: "CHANGES_REQUESTED",
+            path: "pay/charge.py",
+            author: "rev-alpha",
+            body: raw,
+          },
+        ],
+      },
+      rounds: [],
+      feedback: [],
+      problems: [],
+    };
+    const state = stateHomeFs(join(dir, "state"));
+    state.write(HISTORY_DIGEST_FILE, JSON.stringify(digest));
+    const quoting = engine(null, state).profileApply({
+      priorities: answers(),
+      goals: "g",
+      emphasis: {
+        "pass-data-safety":
+          "Always wrap payment writes in a database transaction so a crash never.",
+      },
+    });
+    expect(quoting.ok).toBe(false);
+    if (!quoting.ok)
+      expect(quoting.errors).toEqual([
+        expect.stringMatching(/^emphasis for pass-data-safety quotes a raw review comment/),
+      ]);
+    const naming = engine(null, state).profileApply({
+      priorities: answers(),
+      goals: "g",
+      style_guide: "# Style\n- As rev-alpha says, one transaction per charge.\n",
+      write: true,
+    });
+    expect(naming.ok).toBe(false);
+    if (!naming.ok)
+      expect(naming.errors).toEqual([
+        expect.stringMatching(/^the style guide names a comment author \(rev-alpha\)/),
+      ]);
+    expect(existsSync(profileDir("acme"))).toBe(false);
+    // The same guide in the companion's own words is written.
+    applied(
+      engine(null, state).profileApply({
+        priorities: answers(),
+        goals: "g",
+        style_guide: "# Style\n- One transaction around every charge.\n",
+        write: true,
+      }),
+    );
+    // A digest that cannot be read leaves the new text unchecked: refused.
+    state.write(HISTORY_DIGEST_FILE, "{ torn");
+    const unknown = engine(null, state).profileApply({
+      emphasis: { "pass-data-safety": "Tenant data never crosses accounts." },
+    });
+    expect(unknown.ok).toBe(false);
+    if (!unknown.ok) expect(unknown.errors.join("\n")).toMatch(/cannot be checked/);
   });
 
   it("re-tuning back to normal clears what the table wrote and keeps every other byte", () => {

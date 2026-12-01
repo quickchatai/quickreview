@@ -259,7 +259,7 @@ export function leakChecker(d: ReviewHistoryDigest): (text: string) => string[] 
     for (const [login, mention] of authors) {
       const distinctive = login.length >= 4 || /[\d-]/.test(login);
       if (mention.test(lower) || (distinctive && tokens.has(login))) {
-        out.push(`names a comment author (${login}) — themes are about the code, not who said it`);
+        out.push(`names a comment author (${login}) — write about the code, not who said it`);
       }
     }
     return out;
