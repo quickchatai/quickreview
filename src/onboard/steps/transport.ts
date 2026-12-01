@@ -16,7 +16,9 @@
 // genuinely are not:
 //
 //   * compose — `docker compose …` here. Health is a plain fetch to the
-//     published loopback port; a restart is `docker compose restart daemon`.
+//     published loopback port; a restart recreates the daemon
+//     (`docker compose up -d --no-deps --force-recreate daemon`), so it mounts
+//     the config home the project `.env` names now.
 //     This transport delegates to the helpers in compose.ts rather than
 //     re-deriving them.
 //   * ssh — `ssh <alias> sudo docker …` there, with BatchMode on every hop (see
@@ -185,7 +187,7 @@ function composeTransport(ctx: StepContext, opts: TransportOptions): StackTransp
     },
 
     async restart(log, running) {
-      return restartDaemon(stream, root, log, running);
+      return restartDaemon(stream, root, log, running, ctx.adapters.paths.configPath);
     },
 
     logsCommand: (tail) => `docker compose logs --tail ${tail} daemon`,

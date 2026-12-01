@@ -454,7 +454,9 @@ when your ingress does not assign one itself.
 Derived, never asked: the bot login (`<app_slug>[bot]`), the clone directory,
 the secrets directory, the end-of-day and Slack timezones (they cascade off
 `[ops] timezone`, so you state your day once), the backfill identity, the defect
-sink, the companion's repo dir, and the escalation-mention fallback.
+sink, the companion's repo dir, and the escalation-mention fallback. A cascade is
+a default: a timezone you set in `[eod]` or `[slack.policy]`, or a `[backfill]`
+key, is yours, and the step neither rewrites nor flags it.
 
 Three properties worth knowing:
 
@@ -866,6 +868,13 @@ later ones are `release <version>` alone, and you pass `provision` by name after
 changing the inventory's host settings or the secrets. A release needs the
 deploy manifest CI emitted for that version.
 
+Before the plan, the step makes step 68's memory correction again: `config.toml`
+names the server's memory sidecar (`[openviking] endpoint = "remote"`, `host` =
+the sidecar's container name, `quickreview-memory` unless the inventory sets
+`memory_container_name`). The script refuses a release without it, and an
+inventory written by hand never ran step 68. Like every config edit in the
+wizard, it never touches `dry_run`.
+
 The wizard passes no skip flag and no environment override — there is nowhere in
 the argv builder to put one — so the guided path gets byte-identically the
 manual path's refusals: a dirty working tree, any version-pin mismatch, a
@@ -882,6 +891,11 @@ part on a small connection.
 
 After the deploy the wizard does not take the script's word for it — it asks
 Docker on that machine what is running.
+
+The script's post-deploy checks include a search with the reviewer's memory
+key. A first deploy has no such key on the server yet: only the running memory
+server can mint it (step 72), and the next `provision` ships it. Until then the
+script says the search was not checked, and the deploy passes.
 
 ### 74 — Verify the running system, in layers
 

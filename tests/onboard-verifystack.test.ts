@@ -19,10 +19,10 @@ import {
   type OnboardAdapters,
   type ProcessResult,
 } from "../src/onboard/engine.js";
-import { healthUrl } from "../src/onboard/steps/compose.js";
+import { healthUrl, restartDaemon, type StreamRunner } from "../src/onboard/steps/compose.js";
 import { SECRET_FILES } from "../src/onboard/steps/githubapp.js";
 import { CHOICE_KEYS } from "../src/onboard/choices.js";
-import { INGRESS_CHOICE_KEY, setTomlKey } from "../src/onboard/steps/ingress.js";
+import { INGRESS_CHOICE_KEY, readEnvKey, setTomlKey } from "../src/onboard/steps/ingress.js";
 import {
   VERIFY_STACK_STEP_ID,
   deliverySucceeded,
@@ -311,6 +311,90 @@ describe("parsing GitHub's delivery log", () => {
     expect(healthUrl(root)).toBe("http://127.0.0.1:8787/health");
     writeFileSync(join(root, ".env"), "QCR_WEBHOOK_PORT=9191\n");
     expect(healthUrl(root)).toBe("http://127.0.0.1:9191/health");
+  });
+
+  it("reads the port as Docker Compose does: an inline comment and quotes are not the value", () => {
+    for (const [line, port] of [
+      ["QCR_WEBHOOK_PORT=9191 # published for the tunnel", 9191],
+      ['QCR_WEBHOOK_PORT="9292"', 9292],
+      ["QCR_WEBHOOK_PORT='9393'  # quoted", 9393],
+    ] as const) {
+      writeFileSync(join(root, ".env"), `${line}\n`);
+      expect(healthUrl(root), line).toBe(`http://127.0.0.1:${port}/health`);
+    }
+    // A # with no space before it is part of an unquoted value.
+    expect(readEnvKey("QCR_NGROK_DOMAIN=a#b\n", "QCR_NGROK_DOMAIN")).toBe("a#b");
+  });
+});
+
+describe("the compose restart delivers the config the daemon mounts", () => {
+  function recordingStream(): { stream: StreamRunner; runs: string[][] } {
+    const runs: string[][] = [];
+    return {
+      runs,
+      stream: {
+        run: async (cmd, args) => {
+          runs.push([cmd, ...args]);
+          return { code: 0, stdout: "", stderr: "" };
+        },
+      },
+    };
+  }
+
+  it("recreates the daemon, so it mounts the config home .env names now", async () => {
+    const home = join(root, "home");
+    writeFileSync(join(root, ".env"), `QCR_CONFIG_HOME=${home}\nQCR_CONFIG_NAME=config.toml\n`);
+    const { stream, runs } = recordingStream();
+    const check = await restartDaemon(stream, root, () => {}, true, join(home, "config.toml"));
+    expect(check.ok).toBe(true);
+    expect(runs).toEqual([
+      [
+        "docker",
+        "compose",
+        "--project-directory",
+        root,
+        "up",
+        "-d",
+        "--no-deps",
+        "--force-recreate",
+        "daemon",
+      ],
+    ]);
+  });
+
+  it("is red, and restarts nothing, when .env mounts another config than the one written", async () => {
+    writeFileSync(
+      join(root, ".env"),
+      `QCR_CONFIG_HOME=${join(root, "old-home")}\nQCR_CONFIG_NAME=config.toml\n`,
+    );
+    for (const running of [true, false]) {
+      const { stream, runs } = recordingStream();
+      const check = await restartDaemon(
+        stream,
+        root,
+        () => {},
+        running,
+        join(root, "new-home", "config.toml"),
+      );
+      expect(check.ok).toBe(false);
+      expect(check.detail).toContain(join(root, "old-home"));
+      expect(check.detail).toMatch(/bringup/);
+      expect(runs).toEqual([]);
+    }
+    // Another file name in the same directory is another config too.
+    writeFileSync(
+      join(root, ".env"),
+      `QCR_CONFIG_HOME=${join(root, "home")}\nQCR_CONFIG_NAME=old.toml\n`,
+    );
+    const { stream } = recordingStream();
+    const named = await restartDaemon(
+      stream,
+      root,
+      () => {},
+      true,
+      join(root, "home", "config.toml"),
+    );
+    expect(named.ok).toBe(false);
   });
 });
 

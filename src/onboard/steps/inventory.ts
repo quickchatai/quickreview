@@ -283,12 +283,17 @@ interface WantedKey {
   want: string;
 }
 
+/** The two groups of config.toml keys the VM route asserts, each one check. */
+export type VmConfigGroup = "tui" | "memory";
+const VM_CONFIG_GROUPS: readonly VmConfigGroup[] = ["tui", "memory"];
+const CHECK_NAME: Record<VmConfigGroup, string> = { tui: "tui", memory: "memory-endpoint" };
+
 /** The `[tui]` keys that point the board at the server's containers, and the
  * `[openviking]` keys deploy.sh's preflight holds to the memory sidecar it
  * deploys (`endpoint = "remote"`, `host` = the sidecar's name): the shipped
  * config and a compose bring-up's both name other values, and a release
  * refuses them. */
-function wantedConfig(alias: string, names: VmDeployNames): Record<"tui" | "memory", WantedKey[]> {
+function wantedConfig(alias: string, names: VmDeployNames): Record<VmConfigGroup, WantedKey[]> {
   return {
     tui: [
       { section: "tui", key: "target", want: "ssh" },
@@ -306,30 +311,35 @@ function wantedConfig(alias: string, names: VmDeployNames): Record<"tui" | "memo
 const keysText = (keys: readonly WantedKey[], read: (k: WantedKey) => string): string =>
   keys.map((k) => `${k.key} = "${read(k)}"`).join(", ");
 
-/** Assert (and, on run, correct) the `[tui]` and `[openviking]` keys this
+/**
+ * Assert (and, on write, correct) the `[tui]` and `[openviking]` keys this
  * topology needs: the TUI's ssh route to the server's own containers, and the
- * memory endpoint a release ships. */
-function vmConfigChecks(
+ * memory endpoint a release ships. One check per group in `groups`. This step
+ * asserts both; the deploy corrects the memory group alone before its plan,
+ * because deploy.sh refuses a release without it and an inventory written by
+ * hand never ran this step.
+ */
+export function vmConfigChecks(
   adapters: OnboardAdapters,
   alias: string,
   names: VmDeployNames,
   write: boolean,
+  groups: readonly VmConfigGroup[] = VM_CONFIG_GROUPS,
 ): CheckResult[] {
   const text = readConfigText(adapters);
   if (text === null) {
     return [
       {
-        name: "tui",
+        name: CHECK_NAME[groups[0] ?? "tui"],
         ok: false,
         detail:
-          "config.toml does not exist yet — Fix: run the config_fill step; this step then points its [tui] block at the server",
+          "config.toml does not exist yet — Fix: run the config_fill step; the VM route then points it at the server",
       },
     ];
   }
   const read = (k: WantedKey): string => (readTomlKey(text, k.section, k.key) ?? "").trim();
   const wanted = wantedConfig(alias, names);
-  const wrong = (keys: readonly WantedKey[]): WantedKey[] => keys.filter((k) => read(k) !== k.want);
-  const okDetail = {
+  const okDetail: Record<VmConfigGroup, string> = {
     tui:
       `[tui] ${keysText(wanted.tui, (k) => k.want)} — your board reads the daemon over ssh, which is this ` +
       "topology's native mode, in the containers the deploy creates",
@@ -337,32 +347,25 @@ function vmConfigChecks(
       `[openviking] ${keysText(wanted.memory, (k) => k.want)} — the daemon uses the memory sidecar the deploy ` +
       "runs, which is what scripts/deploy.sh requires of a release",
   };
-  const badTui = wrong(wanted.tui);
-  const badMemory = wrong(wanted.memory);
+  const badDetail: Record<VmConfigGroup, (bad: readonly WantedKey[]) => string> = {
+    tui: (bad) =>
+      `[tui] ${keysText(bad, read)} does not point at the server's containers on ${alias} ` +
+      `(it wants ${keysText(bad, (k) => k.want)}) — Fix: run the ${VM_INVENTORY_STEP_ID} step, which corrects them`,
+    memory: (bad) =>
+      `[openviking] ${keysText(bad, read)}, but a release on this route needs ` +
+      `${keysText(bad, (k) => k.want)} (scripts/deploy.sh refuses the drift) — Fix: run the ` +
+      `${VM_INVENTORY_STEP_ID} step, which corrects them`,
+  };
+  const bad = new Map(groups.map((g) => [g, wanted[g].filter((k) => read(k) !== k.want)]));
   if (!write) {
-    return [
-      badTui.length === 0
-        ? { name: "tui", ok: true, detail: okDetail.tui }
-        : {
-            name: "tui",
-            ok: false,
-            detail:
-              `[tui] ${keysText(badTui, read)} does not point at the server's containers on ${alias} ` +
-              `(it wants ${keysText(badTui, (k) => k.want)}) — Fix: run the ${VM_INVENTORY_STEP_ID} step, which corrects them`,
-          },
-      badMemory.length === 0
-        ? { name: "memory-endpoint", ok: true, detail: okDetail.memory }
-        : {
-            name: "memory-endpoint",
-            ok: false,
-            detail:
-              `[openviking] ${keysText(badMemory, read)}, but a release on this route needs ` +
-              `${keysText(badMemory, (k) => k.want)} (scripts/deploy.sh refuses the drift) — Fix: run the ` +
-              `${VM_INVENTORY_STEP_ID} step, which corrects them`,
-          },
-    ];
+    return groups.map((g) => {
+      const wrong = bad.get(g)!;
+      return wrong.length === 0
+        ? { name: CHECK_NAME[g], ok: true, detail: okDetail[g] }
+        : { name: CHECK_NAME[g], ok: false, detail: badDetail[g](wrong) };
+    });
   }
-  const fix = [...badTui, ...badMemory];
+  const fix = groups.flatMap((g) => bad.get(g)!);
   if (fix.length > 0) {
     // Rule 1, structurally: the only file in the wizard that may write `dry_run`
     // is golive.ts, on an explicit confirmation after a proven round. Every
@@ -375,10 +378,7 @@ function vmConfigChecks(
     assertNoDryRunEdit(edits);
     writeAtomic(configPath(adapters), patchToml(text, edits));
   }
-  return [
-    { name: "tui", ok: true, detail: okDetail.tui },
-    { name: "memory-endpoint", ok: true, detail: okDetail.memory },
-  ];
+  return groups.map((g) => ({ name: CHECK_NAME[g], ok: true, detail: okDetail[g] }));
 }
 
 export interface VmInventoryOptions {

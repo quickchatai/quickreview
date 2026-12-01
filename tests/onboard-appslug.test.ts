@@ -226,7 +226,10 @@ describe("the step", () => {
       "compose",
       "--project-directory",
       root,
-      "restart",
+      "up",
+      "-d",
+      "--no-deps",
+      "--force-recreate",
       "daemon",
     ]);
     expect(result.checks.find((c) => c.name === "daemon-restart")!.ok).toBe(true);
@@ -257,7 +260,7 @@ describe("the step", () => {
     const retry = harness({ slug: "quick-review-9f2", daemonRunning: true });
     const second = await retry.engine.runStep(APP_SLUG_STEP_ID);
     expect(second.ok).toBe(true);
-    expect(retry.streamed.map((a) => a.slice(-2))).toEqual([["restart", "daemon"]]);
+    expect(retry.streamed.map((a) => a.slice(-2))).toEqual([["--force-recreate", "daemon"]]);
   });
 
   it("a failed restart is red and says the file on disk is already correct", async () => {
@@ -266,7 +269,9 @@ describe("the step", () => {
     const h = harness({ slug: "quick-review-9f2", daemonRunning: true, streamCode: 1 });
     const result = await h.engine.runStep(APP_SLUG_STEP_ID);
     expect(result.ok).toBe(false);
-    expect(result.failures.join(" ")).toMatch(/docker compose restart daemon/);
+    expect(result.failures.join(" ")).toMatch(
+      /docker compose up -d --no-deps --force-recreate daemon/,
+    );
   });
 
   it("a failed restart stays owed: verify is red, and the next run restarts though the file already agrees", async () => {
@@ -286,7 +291,7 @@ describe("the step", () => {
     const retry = harness({ slug: "quick-review-9f2", daemonRunning: true });
     const result = await retry.engine.runStep(APP_SLUG_STEP_ID);
     expect(result.ok).toBe(true);
-    expect(retry.streamed.map((a) => a.slice(-2))).toEqual([["restart", "daemon"]]);
+    expect(retry.streamed.map((a) => a.slice(-2))).toEqual([["--force-recreate", "daemon"]]);
 
     // Paid: a further run neither restarts again nor goes red.
     const settled = harness({ slug: "quick-review-9f2", daemonRunning: true });
