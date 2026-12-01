@@ -333,6 +333,35 @@ describe("the inventory is filled from the interview", () => {
     expect(cfg.tui.ssh_host).toBe(ALIAS);
   });
 
+  it("points the daemon at the memory sidecar the stock deploy runs, as deploy.sh requires", async () => {
+    // A config brought up with Compose first names the compose service.
+    const cfgPath = join(root, "config.toml");
+    let text = readFileSync(cfgPath, "utf8");
+    text = setTomlKey(text, "openviking", "endpoint", "remote")!;
+    text = setTomlKey(text, "openviking", "host", "memory")!;
+    writeFileSync(cfgPath, text);
+    const e = inventoryEngine({ ...VM_CHOICES, [INGRESS_CHOICE_KEY]: "named" });
+    const before = await e.verifyAll();
+    expect(before.results[0]!.failures.join(" ")).toMatch(/\[openviking\]/);
+    expect(readFileSync(cfgPath, "utf8")).toBe(text);
+    const run = await e.runStep(VM_INVENTORY_STEP_ID);
+    expect(run.ok).toBe(true);
+    const cfg = loadConfig(cfgPath);
+    // deploy.sh compares these with group_vars openviking_endpoint and memory_container_name
+    const groupVars = readFileSync(
+      join(repoRoot, "deploy", "ansible", "group_vars", "all.yml"),
+      "utf8",
+    );
+    expect(/^openviking_endpoint:\s*"(\S+)"/m.exec(groupVars)?.[1]).toBe("remote");
+    expect(cfg.openviking.endpoint).toBe("remote");
+    expect(cfg.openviking.host).toBe(/^memory_container_name:\s*(\S+)/m.exec(groupVars)?.[1]);
+    expect(cfg.openviking.port).toBe(
+      Number(/^openviking_port:\s*(\d+)/m.exec(groupVars)?.[1]),
+    );
+    expect(cfg.dry_run).toBe(loadConfig(join(repoRoot, "config.example.toml")).dry_run);
+    expect((await e.verifyAll()).ok).toBe(true);
+  });
+
   it("verify is red before the file exists and green after — and never writes", async () => {
     const e = inventoryEngine({ ...VM_CHOICES, [INGRESS_CHOICE_KEY]: "named" });
     const before = await e.verifyAll();

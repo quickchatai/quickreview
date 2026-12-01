@@ -286,6 +286,59 @@ function tuiChecks(adapters: OnboardAdapters, alias: string, write: boolean): Ch
   ];
 }
 
+/** The memory sidecar the stock deploy runs on the server: group_vars
+ * `memory_container_name`, which is also its name on the sidecar's network. */
+export const VM_MEMORY_HOST = "quickreview-memory";
+
+/**
+ * Assert (and, on run, correct) `[openviking] endpoint = "remote"` and
+ * `host = "quickreview-memory"`: scripts/deploy.sh refuses a config whose pair
+ * differs from group_vars' `openviking_endpoint` and `memory_container_name`.
+ * The server always runs the sidecar, so this holds with memory on or off.
+ */
+function memoryEndpointChecks(adapters: OnboardAdapters, write: boolean): CheckResult[] {
+  const text = readConfigText(adapters);
+  if (text === null) return [];
+  const endpoint = (readTomlKey(text, "openviking", "endpoint") ?? "").trim();
+  const host = (readTomlKey(text, "openviking", "host") ?? "").trim();
+  if (endpoint === "remote" && host === VM_MEMORY_HOST) {
+    return [
+      {
+        name: "memory-endpoint",
+        ok: true,
+        detail: `[openviking] endpoint = "remote", host = "${VM_MEMORY_HOST}" — the daemon probes the memory sidecar the deploy runs`,
+      },
+    ];
+  }
+  if (!write) {
+    return [
+      {
+        name: "memory-endpoint",
+        ok: false,
+        detail:
+          `[openviking] endpoint = "${endpoint || "local"}" / host = "${host}" is not the server's memory sidecar ` +
+          `(endpoint = "remote", host = "${VM_MEMORY_HOST}"), and scripts/deploy.sh refuses the config — Fix: run the ` +
+          `${VM_INVENTORY_STEP_ID} step, which corrects both`,
+      },
+    ];
+  }
+  const edits: TomlEdit[] = [
+    { section: "openviking", key: "endpoint", value: tomlString("remote") },
+    { section: "openviking", key: "host", value: tomlString(VM_MEMORY_HOST) },
+  ];
+  assertNoDryRunEdit(edits);
+  writeAtomic(configPath(adapters), patchToml(text, edits));
+  return [
+    {
+      name: "memory-endpoint",
+      ok: true,
+      detail:
+        `[openviking] endpoint = "remote" and host = "${VM_MEMORY_HOST}" — on the server the memory engine runs in its own ` +
+        "sidecar container, which the deploy checks the config against",
+    },
+  ];
+}
+
 export interface VmInventoryOptions {
   /** Default interpreter path written into the inventory. */
   pythonInterpreter?: string;
@@ -398,6 +451,7 @@ export function vmInventoryStep(opts: VmInventoryOptions = {}): OnboardingStep {
       if (embedder) checks.push(embedder);
     }
     checks.push(...tuiChecks(ctx.adapters, alias, write));
+    checks.push(...memoryEndpointChecks(ctx.adapters, write));
     return {
       ok: checks.every((c) => c.ok),
       checks,

@@ -55,7 +55,7 @@ import {
   recordedReleaseVersion,
 } from "./deploysh.js";
 import { readTomlKey, type IngressOption } from "./ingress.js";
-import { inventoryTargetMismatch } from "./inventory.js";
+import { inventoryTargetMismatch, VM_MEMORY_HOST } from "./inventory.js";
 import { sshArgv, sshCommandLine } from "./ssh.js";
 import { sshAliasOf, topologyOf } from "./topology.js";
 
@@ -240,9 +240,6 @@ function psRows(stdout: string): Array<{ name: string; rest: string }> {
     });
 }
 
-/** deploy.sh's default `memory_container_name` for the VM sidecar. */
-const DEPLOY_MEMORY_CONTAINER = "quickreview-memory";
-
 function sshTransport(ctx: StepContext, opts: TransportOptions): StackTransport {
   const root = rootOf(ctx.adapters);
   const facts = remoteFactsFor(ctx.adapters, ctx.choices);
@@ -264,7 +261,7 @@ function sshTransport(ctx: StepContext, opts: TransportOptions): StackTransport 
   // apart from the daemon's container, else the sidecar scripts/deploy.sh always
   // deploys on the VM (`memory_container_name`), never the daemon's own name.
   const sidecarContainer =
-    memoryContainer !== facts.container ? memoryContainer : DEPLOY_MEMORY_CONTAINER;
+    memoryContainer !== facts.container ? memoryContainer : VM_MEMORY_HOST;
   const remote = (argv: readonly string[]): Promise<ProcessResult> =>
     ctx.adapters.runner.run("ssh", sshArgv(facts.alias, argv));
   const healthEndpoint = `http://127.0.0.1:${facts.port}/health`;

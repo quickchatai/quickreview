@@ -800,7 +800,10 @@ from answers you have already given: the ssh alias, the login user your ssh
 config resolves, and whether the playbook should install the cloudflared service
 (yes for the named tunnel, no for every other ingress shape, in which case you
 front the daemon's port yourself). It also points the operator TUI at that
-machine (`[tui] target = "ssh"`, `[tui] ssh_host`).
+machine (`[tui] target = "ssh"`, `[tui] ssh_host`), and the daemon at the
+memory sidecar the deploy runs there (`[openviking] endpoint = "remote"`,
+`host = "quickreview-memory"`), the pair `scripts/deploy.sh` checks against
+`group_vars`, with memory on or off.
 
 `cloudflared_enabled` is written as a host var in the inventory rather than as
 an override, because inventory host vars outrank the tracked `group_vars`, and a
