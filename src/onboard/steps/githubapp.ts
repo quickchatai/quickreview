@@ -174,6 +174,19 @@ export function loadManifest(
   return parsed;
 }
 
+/** Why a GitHub App cannot be created from the app at `root` (default: this
+ * app's own package root), or null when it can. The manifest flow posts the
+ * pinned manifest, so a tree without it — the release image ships none —
+ * cannot create an App. */
+export function appCreationProblem(root: string = appRoot()): string | null {
+  try {
+    loadManifest(root);
+    return null;
+  } catch (err) {
+    return `this install cannot create a GitHub App: the App is created from its manifest, and ${String(err instanceof Error ? err.message : err)}`;
+  }
+}
+
 /** A uniqueness suffix on the artifact's name; GitHub App names are global. */
 export function suggestAppName(base: string, suffix: string): string {
   const cleanBase = base.trim().replace(/\s+/g, "-");

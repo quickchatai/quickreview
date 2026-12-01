@@ -50,6 +50,7 @@ import {
   LABELS_CHOICE_KEY,
   REPO_CHOICE_KEY,
   SECRET_FILES,
+  appCreationProblem,
   appCreationUrl,
   convertManifestCode,
   findInstallation,
@@ -353,6 +354,13 @@ describe("the pinned manifest is consumed, never copied", () => {
     expect(detail(report.checks, "manifest")).toBe("<no check named manifest>");
     expect(server.pages).toHaveLength(1);
     expect(report.ok).toBe(true);
+  });
+
+  // MUTATION: make appCreationProblem return null without reading the manifest — this fails.
+  it("appCreationProblem: null where the app ships the manifest, the reason where it does not", () => {
+    expect(appCreationProblem(repoRoot)).toBeNull();
+    // the release image's tree: no deploy/github-app-manifest.json
+    expect(appCreationProblem(stateDir)).toMatch(/github-app-manifest\.json/);
   });
 
   it("rendering overrides exactly name/redirect_url/webhook, and drops $comment", () => {
