@@ -23,7 +23,7 @@ import type { StateStore } from "../state.js";
 // escaping implementation (`&` first, or the other two double-escape).
 import { escapeMrkdwn } from "./messages.js";
 import { claimPost, decideReply } from "./policy.js";
-import type { SlackWebApi } from "./types.js";
+import type { SlackPostResult, SlackWebApi } from "./types.js";
 
 /** Slack message ts, always "1712345678.123456". */
 export const SLACK_TS_RE = /^\d{10}\.\d{6}$/;
@@ -171,11 +171,25 @@ export function makeSlackReply(
       return { ok: false, reason: `already replied for this command (idem_key ${idemKey})` };
     }
 
-    let result;
+    let result: SlackPostResult;
     try {
       result = await deps.api.postMessage({ channel, text, thread_ts: thread });
     } catch (err) {
-      result = { ok: false, error: (err as Error).message };
+      // A throw may come after Slack took the post: its delivery is unknown.
+      result = { ok: false, error: (err as Error).message, ambiguous: true };
+    }
+    if (!result.ok && result.ambiguous) {
+      // Slack may hold this reply. The claim stays as it is — unsettled, still
+      // spending its budget, still blocking a second post for this command —
+      // and only the error is noted, as announce.ts does for an unknown create.
+      const error = result.error ?? "unknown";
+      store.noteSlackPostUnknown(idemKey, error);
+      log(`[slack] reply to ${thread}: delivery unknown: ${error}`);
+      return {
+        ok: false,
+        delivery: "unknown",
+        reason: `slack delivery unknown: ${error} — the reply may already be in the thread, so it is not resent`,
+      };
     }
     store.settleSlackPost(idemKey, {
       ts: result.ts ?? null,
