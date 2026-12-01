@@ -116,8 +116,9 @@ describe("messages and the version gate", () => {
       expect.objectContaining({ code: "bad_request" }),
     );
     // A newer minor's known kind is read as ever.
-    expect(decodeMessage(JSON.stringify({ v: "1.7", type: "event", kind: "done", generation: 1 })))
-      .toMatchObject({ type: "event", kind: "done" });
+    expect(
+      decodeMessage(JSON.stringify({ v: "1.7", type: "event", kind: "done", generation: 1 })),
+    ).toMatchObject({ type: "event", kind: "done" });
   });
 
   it("types the malformed", () => {
@@ -594,7 +595,9 @@ describe("the server", () => {
     const r = raw();
     await r.send(hello("c1", cap));
     await r.settle(); // hello_ok
-    await r.send(JSON.stringify({ v: "1.7", type: "event", kind: "thinking", generation: 1 }) + "\n");
+    await r.send(
+      JSON.stringify({ v: "1.7", type: "event", kind: "thinking", generation: 1 }) + "\n",
+    );
     await r.send(
       JSON.stringify({ v: "1.7", type: "request", id: "9", op: "echo", generation: 1 }) + "\n",
     );
