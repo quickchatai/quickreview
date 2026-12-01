@@ -10,7 +10,7 @@
 import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   CRON_MARKER,
@@ -18,8 +18,10 @@ import {
   cmdGithubToken,
   cronEntryState,
   cronLine,
+  defaultCliPath,
   installCronEntry,
   mergeCrontab,
+  parseCheckLine,
   parseGithubTokenArgs,
   readPersonToken,
   renderSync,
@@ -236,13 +238,44 @@ describe("the sync", () => {
   });
 
   it("parses its arguments strictly", () => {
-    expect(parseGithubTokenArgs(["sync"])).toEqual({ gh: null, secretsDir: null });
+    expect(parseGithubTokenArgs(["sync"])).toEqual({ verb: "sync", gh: null, secretsDir: null });
     expect(parseGithubTokenArgs(["sync", "--gh", "/x/gh", "--secrets-dir", "/s"])).toEqual({
+      verb: "sync",
       gh: "/x/gh",
       secretsDir: "/s",
     });
-    for (const bad of [[], ["sync", "--gh"], ["sync", "--token", "x"], ["refresh"]])
+    expect(parseGithubTokenArgs(["check", "--secrets-dir", "/s"])).toEqual({
+      verb: "check",
+      gh: null,
+      secretsDir: "/s",
+    });
+    for (const bad of [
+      [],
+      ["sync", "--gh"],
+      ["sync", "--token", "x"],
+      ["refresh"],
+      ["check", "--gh", "/x/gh"],
+    ])
       expect(() => parseGithubTokenArgs(bad)).toThrow(/usage/);
+  });
+
+  it("check reads the file, proves it with GET /user, and prints one JSON line with no token", async () => {
+    writeTokenFile(dir, TOKEN);
+    const lines: string[] = [];
+    const deps = { secretsDir: () => dir, log: (l: string) => lines.push(l) };
+    expect(await cmdGithubToken(["check"], { ...deps, fetch: github(200, "dana-op") })).toBe(0);
+    expect(parseCheckLine(lines[0]!)).toEqual({ ok: true, login: "dana-op", kind: "gho_" });
+    expect(await cmdGithubToken(["check"], { ...deps, fetch: github(401) })).toBe(1);
+    expect(parseCheckLine(lines[1]!)).toMatchObject({ ok: false });
+    rmSync(join(dir, GITHUB_TOKEN_FILE));
+    expect(await cmdGithubToken(["check"], { ...deps, fetch: github() })).toBe(1);
+    expect(parseCheckLine(lines[2]!)).toMatchObject({
+      ok: false,
+      problem: expect.stringMatching(/ENOENT/),
+    });
+    expect(lines.join("\n")).not.toContain(TOKEN);
+    // It writes nothing and runs no gh.
+    expect(readdirSync(dir)).toEqual([]);
   });
 });
 
@@ -262,6 +295,17 @@ describe("the crontab entry", () => {
     );
   });
 
+  it("runs the built cli.js, also when this module was loaded from source", () => {
+    // pi loads the home's extension as TypeScript, so this module can be
+    // src/githubtoken.ts; src/ ships no cli.js, the build's is dist/src/cli.js.
+    expect(defaultCliPath(pathToFileURL("/opt/qcr/src/githubtoken.ts").href)).toBe(
+      "/opt/qcr/dist/src/cli.js",
+    );
+    expect(defaultCliPath(pathToFileURL("/opt/qcr/dist/src/githubtoken.js").href)).toBe(
+      "/opt/qcr/dist/src/cli.js",
+    );
+  });
+
   it("mergeCrontab replaces the marked line, keeps the rest, and is idempotent", () => {
     const line = cronLine(words);
     const first = mergeCrontab("MAILTO=x\n0 1 * * * backup\n", line);
@@ -271,6 +315,21 @@ describe("the crontab entry", () => {
     const moved = mergeCrontab(first.text, cronLine({ ...words, gh: "/opt/gh" }));
     expect(moved.text.split("\n").filter((l) => l.includes(CRON_MARKER))).toHaveLength(1);
     expect(moved.text).toContain("--gh /opt/gh");
+  });
+
+  it("two installs under one user keep one entry each, and each verifies only its own", async () => {
+    const other = { ...words, secretsDir: "/home/dana/.config/qcr/work/secrets" };
+    const both = mergeCrontab(mergeCrontab("", cronLine(words)).text, cronLine(other));
+    expect(both.text.split("\n").filter((l) => l.includes(CRON_MARKER))).toHaveLength(2);
+    // A re-run of either replaces its own line only.
+    const again = mergeCrontab(both.text, cronLine({ ...other, gh: "/opt/gh" }));
+    expect(again.text).toContain(cronLine(words));
+    expect(again.text).not.toContain(cronLine(other));
+    // Only the other install's entry is there: this one's is absent.
+    const h = host();
+    h.crontab.text = `${cronLine(other)}\n`;
+    expect(await cronEntryState(h.runner, BROKER_GH, words.secretsDir)).toBe("absent");
+    expect(await cronEntryState(h.runner, BROKER_GH, other.secretsDir)).toBe("present");
   });
 
   it("installs through `crontab <file>` (an empty crontab included), then reports unchanged", async () => {
@@ -287,8 +346,8 @@ describe("the crontab entry", () => {
     });
     // The scratch file never outlives the install.
     expect(readdirSync(dir)).toEqual([]);
-    expect(await cronEntryState(h.runner, BROKER_GH)).toBe("present");
-    expect(await cronEntryState(h.runner, "/usr/bin/gh")).toBe("stale");
+    expect(await cronEntryState(h.runner, BROKER_GH, words.secretsDir)).toBe("present");
+    expect(await cronEntryState(h.runner, "/usr/bin/gh", words.secretsDir)).toBe("stale");
   });
 
   it("a machine without crontab is reported as such, never an error", async () => {
@@ -296,7 +355,7 @@ describe("the crontab entry", () => {
     expect((await installCronEntry({ runner: h.runner, line: "x", scratchDir: dir })).kind).toBe(
       "no-crontab",
     );
-    expect(await cronEntryState(h.runner, BROKER_GH)).toBe("no-crontab");
+    expect(await cronEntryState(h.runner, BROKER_GH, words.secretsDir)).toBe("no-crontab");
   });
 });
 
