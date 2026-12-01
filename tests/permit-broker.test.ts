@@ -178,6 +178,19 @@ describe("the broker: ceiling, order, stagger", () => {
     expect(b.status()).toMatchObject({ in_use: 1 });
   });
 
+  // MUTATION: check for a duplicate lens before dropping the older generation in acquire — this fails
+  it("a newer worker may reuse a lens id the older generation held or waited on", async () => {
+    const b = new PermitBroker({ ceiling: 1, staggerMs: 0 });
+    await b.acquire(who("c", 1), "pass-a");
+    const oldWait = b.acquire(who("c", 1), "pass-b").catch((e: IpcError) => e);
+    await b.acquire(who("c", 2), "pass-a"); // the same lens, in the round's next worker
+    const next = b.acquire(who("c", 2), "pass-b");
+    b.release("c", "pass-a");
+    await next;
+    expect(await oldWait).toMatchObject({ code: "cancelled" });
+    expect(b.status()).toMatchObject({ in_use: 1, queued: 0 });
+  });
+
   it("reaps what the daemon no longer stands behind: an inactive command, an old generation", async () => {
     const b = new PermitBroker({ ceiling: 5, staggerMs: 0 });
     await b.acquire(who("gone", 1), "a");
