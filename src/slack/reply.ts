@@ -77,16 +77,18 @@ export function truncateReply(text: string, max: number): string {
  * Has the daemon ever seen this thread? Either it opened the thread for a PR,
  * or a PERSON spoke to it there (the message's own ts, or the parent it
  * replied under). A bot's message or a user-less one (`dropped_echo`) is no
- * person speaking, so it never makes a thread known. `slack_events` has no
- * by-ts accessor on StateStore — this is a read-only probe over the table the
- * router owns.
+ * person speaking, and neither is a subtype event (`dropped_subtype`: a
+ * channel join, an edit, a deletion), even one carrying a person's id — the
+ * router counts only a plain message as a message — so neither makes a
+ * thread known. `slack_events` has no by-ts accessor on StateStore — this is
+ * a read-only probe over the table the router owns.
  */
 export function threadIsKnown(store: StateStore, channel: string, threadTs: string): boolean {
   if (store.slackThreadByRoot(channel, threadTs)) return true;
   const row = store.db
     .prepare(
       "SELECT 1 AS hit FROM slack_events WHERE channel = ? AND (ts = ? OR thread_ts = ?) " +
-        "AND disposition != 'dropped_echo' LIMIT 1",
+        "AND disposition NOT IN ('dropped_echo', 'dropped_subtype') LIMIT 1",
     )
     .get(channel, threadTs, threadTs) as { hit: number } | undefined;
   return row !== undefined;

@@ -150,6 +150,24 @@ describe("slack_reply execution", () => {
     expect(threadIsKnown(store, CHANNEL, THREAD)).toBe(true);
   });
 
+  it("a channel-join notification (or any other subtype) does not make its thread known", async () => {
+    // A person's id is on a join, but joining is not speaking to the bot.
+    store.recordSlackEvent({
+      event_id: "EvJoin",
+      channel: CHANNEL,
+      ts: THREAD,
+      thread_ts: null,
+      slack_user: "U0ALICE",
+      tier: "author",
+      disposition: "dropped_subtype",
+    });
+    expect(threadIsKnown(store, CHANNEL, THREAD)).toBe(false);
+    const out = await reply()({ thread: THREAD, text: "welcome!", file: "cmd-1" });
+    expect(out.ok).toBe(false);
+    expect(out.reason).toContain("unknown thread");
+    expect(posts).toHaveLength(0);
+  });
+
   it("rejects a malformed ts and a thread known only in another channel", async () => {
     seenInbound();
     expect((await reply()({ thread: "nope", text: "x", file: "c" })).ok).toBe(false);
