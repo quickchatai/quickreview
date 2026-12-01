@@ -681,9 +681,31 @@ function sshTransport(ctx: StepContext, opts: TransportOptions): StackTransport 
     async applyIngress(ingress) {
       // Only the named tunnel runs on the server (as cloudflared); a server
       // with no daemon running gets the tunnel with its deploy.
-      if (ingress.id !== "named" || (await daemonState()).state !== "running") return [];
+      if (ingress.id !== "named") return [];
+      // A probe that could not answer is unknown, and nothing is decided on
+      // it: no fix, no owed delivery, no further probe.
+      const unknown = (why: string): CheckResult => ({
+        name: "tunnel-service",
+        ok: true,
+        unknown: true,
+        detail:
+          `unknown: ${why}, so whether the named tunnel fronts the daemon on ${facts.alias} is not known. ` +
+          "Nothing was changed on the server; the verify step reads it once the server answers",
+      });
+      const daemon = await daemonState();
+      if (daemon.state === "unknown")
+        return [
+          unknown(
+            `could not ask Docker on ${facts.alias} whether the daemon runs (${daemon.detail})`,
+          ),
+        ];
+      if (daemon.state !== "running") return [];
       const unit = await cloudflared();
       const status = unit.status || `exit ${unit.code}`;
+      // systemd's own answers for a unit that is not running; anything else
+      // (ssh failing, no systemctl) says nothing about the service.
+      if (!unit.active && !/^(inactive|failed|unknown)\b/.test(unit.status))
+        return [unknown(`could not read the cloudflared service on ${facts.alias} (${status})`)];
       return [
         unit.active
           ? {

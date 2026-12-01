@@ -102,7 +102,8 @@ export function buildEngine(root: string): OnboardingEngine {
 // ---- rendering --------------------------------------------------------------
 
 export function renderChecks(checks: readonly CheckResult[]): string {
-  return checks.map((c) => `${c.ok ? "✓" : "✗"} ${c.name} — ${c.detail}`).join("\n");
+  const mark = (c: CheckResult): string => (c.unknown ? "?" : c.ok ? "✓" : "✗");
+  return checks.map((c) => `${mark(c)} ${c.name} — ${c.detail}`).join("\n");
 }
 
 export function renderStatus(

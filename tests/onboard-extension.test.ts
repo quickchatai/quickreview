@@ -121,6 +121,13 @@ describe("tool belt shape", () => {
     expect(out).toContain("✓ node — Node v22");
     expect(out).toContain("✗ docker — missing");
   });
+
+  it("renderChecks marks an unknown check as neither green nor red", () => {
+    const out = renderChecks([
+      { name: "tunnel", ok: true, unknown: true, detail: "unknown: Docker did not answer" },
+    ]);
+    expect(out).toBe("? tunnel — unknown: Docker did not answer");
+  });
 });
 
 describe("step + status tools", () => {

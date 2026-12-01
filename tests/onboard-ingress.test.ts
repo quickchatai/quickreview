@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse as parseToml } from "smol-toml";
-import { toolDefinitions } from "../extensions/onboarding.js";
+import { renderChecks, toolDefinitions } from "../extensions/onboarding.js";
 import { loadConfig } from "../src/config.js";
 import {
   OnboardingEngine,
@@ -1112,20 +1112,34 @@ describe("the reminder to re-point an existing App", () => {
 });
 
 describe("the named tunnel on a server", () => {
-  /** ssh to a server whose daemon runs, and whose cloudflared is `unit`. */
-  function serverRunner(unit: string, calls: string[][]) {
+  const SSH_DOWN: ProcessResult = {
+    code: 255,
+    stdout: "",
+    stderr: "ssh: connect to host review-box port 22: Connection timed out",
+  };
+
+  /** ssh to a server whose daemon runs (or whose Docker answers `ps`), and
+   * whose cloudflared is `unit` (or answers `systemctl`). */
+  function serverRunner(
+    unit: string,
+    calls: string[][],
+    o: { ps?: ProcessResult; systemctl?: ProcessResult } = {},
+  ) {
     return (cmd: string, args: string[]): ProcessResult => {
       calls.push([cmd, ...args]);
       const line = args.join(" ");
       if (cmd === "ssh" && line.includes("docker ps"))
-        return { code: 0, stdout: "quickreview-sandbox\n", stderr: "" };
+        return o.ps ?? { code: 0, stdout: "quickreview-sandbox\n", stderr: "" };
       if (cmd === "ssh" && line.includes("systemctl is-active"))
-        return { code: unit === "active" ? 0 : 3, stdout: `${unit}\n`, stderr: "" };
+        return o.systemctl ?? { code: unit === "active" ? 0 : 3, stdout: `${unit}\n`, stderr: "" };
       return { code: 0, stdout: "[]", stderr: "" };
     };
   }
 
-  async function namedOnServer(unit: string) {
+  async function namedOnServer(
+    unit: string,
+    o: { ps?: ProcessResult; systemctl?: ProcessResult } = {},
+  ) {
     writeFileSync(join(secretsDir, "tunnel_token"), "connector-token\n");
     // The config is already written: this run has nothing to ship.
     await fake().engine.runStep(INGRESS_STEP_ID, {
@@ -1136,7 +1150,7 @@ describe("the named tunnel on a server", () => {
     const calls: string[][] = [];
     const engine = new OnboardingEngine(
       [ingressStep({ stream: { run: async () => ({ code: 0, stdout: "", stderr: "" }) } })],
-      adapters(serverRunner(unit, calls)),
+      adapters(serverRunner(unit, calls, o)),
     );
     const r = await engine.runStep(INGRESS_STEP_ID, {
       choice: "named",
@@ -1158,5 +1172,27 @@ describe("the named tunnel on a server", () => {
     const { r, calls } = await namedOnServer("active");
     expect(r.ok, r.failures.join("; ")).toBe(true);
     expect(calls.some((c) => c.join(" ").includes("systemctl is-active cloudflared"))).toBe(true);
+  });
+
+  it("a server whose Docker cannot be asked says the tunnel is unknown: not red, not green, and nothing acts on it", async () => {
+    const { r, calls } = await namedOnServer("inactive", { ps: SSH_DOWN });
+    const check = r.checks.find((c) => c.name === "tunnel-service");
+    expect(check).toMatchObject({ ok: true, unknown: true });
+    expect(check!.detail).toMatch(/^unknown: .*Connection timed out/);
+    expect(check!.detail).not.toMatch(/provision|systemctl restart/);
+    expect(renderChecks(r.checks)).toMatch(/^\? tunnel-service — unknown/m);
+    expect(r.failures.join(" ")).not.toMatch(/tunnel-service/);
+    // No action on it: cloudflared is not probed and no delivery is owed.
+    expect(calls.some((c) => c.join(" ").includes("systemctl"))).toBe(false);
+    expect(readChecklist(join(root, "state"))!.steps[INGRESS_STEP_ID]!.data!["restart_owed"]).toBe(
+      false,
+    );
+  });
+
+  it("a cloudflared service that cannot be read is unknown, never the provision fix", async () => {
+    const { r } = await namedOnServer("inactive", { systemctl: SSH_DOWN });
+    const check = r.checks.find((c) => c.name === "tunnel-service");
+    expect(check).toMatchObject({ ok: true, unknown: true });
+    expect(check!.detail).not.toMatch(/provision/);
   });
 });
