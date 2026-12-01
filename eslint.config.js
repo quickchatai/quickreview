@@ -18,7 +18,7 @@ import tseslint from "typescript-eslint";
 // the SDK session builder and the tests construct it without a process env
 // to set. The one place that turns the process's env, cwd or argv into that
 // config is the env shim under extensions/cli/<x>.ts, which is exempt, as is
-// inline-bash.ts (vendored verbatim, and already ignored above). The
+// inline-bash.ts (adapted from a pi example, and already ignored above). The
 // check is on the property, so a default parameter (`env = process.env`) is
 // caught the same as a read in a body.
 // -----------------------------------------------------------------------
@@ -93,8 +93,9 @@ export default tseslint.config(
       // LOCAL MODIFICATION we are forbidden to make, so linting it could only
       // ever produce findings nobody is allowed to act on.
       //
-      // extensions/inline-bash.ts is the same situation one file at a time:
-      // copied unmodified from the pinned pi release's shipped examples, and
+      // extensions/inline-bash.ts is adapted from the pinned pi release's
+      // shipped examples, keeps the example's own style (its header lists the
+      // changes, tests/inline-bash.test.ts holds them), and is
       // excluded from the BUILD because it uses pi API surface our
       // deliberately-minimal ambient pi-api.d.ts does not declare. Type-aware
       // rules cannot run on a file tsc will not type-check.
