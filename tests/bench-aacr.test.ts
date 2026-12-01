@@ -1987,6 +1987,143 @@ describe("report and result bookkeeping", () => {
     }
   });
 
+  it("a variant's saved scores show only for the cases its evaluation scored", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "bench-report-population-"));
+    try {
+      const c2 = set.cases[1]!;
+      const metrics = (ids: string[]): string =>
+        JSON.stringify({
+          summary: {
+            evaluated_instances: ids.length,
+            generated_notes: 4,
+            matched_semantic_notes: 1,
+            expected_notes: 5,
+            semantic_match_rate: 0.25,
+            semantic_recall_rate: 0.2,
+            semantic_f1: 0.222,
+            line_match_rate: 0.5,
+            line_recall_rate: 0.4,
+          },
+          eval_res: ids.map((instance_id) => ({ instance_id, comments: [] })),
+        });
+      for (const [v, ids] of [
+        ["all", [c.instance_id, c2.instance_id]],
+        ["blockers", [c.instance_id]],
+      ] as const) {
+        mkdirSync(join(tmp, "results", v), { recursive: true });
+        writeFileSync(join(tmp, "results", v, "metrics_ocr_20261201.json"), metrics([...ids]));
+      }
+      // `report --only <c>` after an eval of both cases (`all`) and of c alone (`blockers`).
+      const one = renderReport(set, tmp, [c]);
+      expect(one).toContain("| all | — | — | — | — | — | — | — | — |");
+      expect(one).toContain(
+        "- `all`: _Scores not shown: the saved evaluation scored 2 case(s), not the 1 selected here.",
+      );
+      expect(one).toContain("| blockers | 1/1 | 4 | 1/5 | 0.25 | 0.2 | 0.222 | 0.5 | 0.4 |");
+      const both = renderReport(set, tmp, [c, c2]);
+      expect(both).toContain("| all | 2/2 | 4 | 1/5 |");
+      expect(both).toContain("| blockers | — |");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("a variant the last eval left out keeps the judge that scored it", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "bench-report-variant-judge-"));
+    try {
+      const metrics = JSON.stringify({
+        summary: { evaluated_instances: 1 },
+        eval_res: [{ instance_id: c.instance_id, comments: [] }],
+      });
+      const NEW = "`judge-new` through the local pi shim, 1 round(s) averaged";
+      const OLD = "`judge-old` through the local pi shim, 3 round(s) averaged";
+      writeFileSync(join(tmp, "judge.txt"), `${NEW}\n`);
+      const variant = (v: string, judge: string | null): void => {
+        mkdirSync(join(tmp, "results", v), { recursive: true });
+        writeFileSync(join(tmp, "results", v, "metrics_ocr_20261201.json"), metrics);
+        if (judge !== null) writeFileSync(join(tmp, "results", v, "judge.txt"), judge);
+      };
+      // No variant records its judge (an eval before the records): the Judge line stands.
+      for (const v of Object.keys(VARIANTS)) variant(v, null);
+      expect(renderReport(set, tmp, [c])).not.toContain("Scored by an earlier eval");
+      // `--variants all` re-scored `all` under a new judge; `blockers` was scored before, and
+      // `no-nits` before any record.
+      variant("all", `${NEW}\n`);
+      variant(
+        "blockers",
+        `${OLD}\n- WARNING (blockers): 2 judge call(s) FAILED and were scored as non-matches\n`,
+      );
+      const md = renderReport(set, tmp, [c]);
+      expect(md).toContain(`- Judge: ${NEW}`);
+      expect(md).toContain("Scored by an earlier eval, not by the Judge above:");
+      expect(md).toContain(
+        `- \`blockers\`: ${OLD}\n  - WARNING (blockers): 2 judge call(s) FAILED`,
+      );
+      expect(md).toContain("- `no-nits`: judge not recorded");
+      expect(md).not.toContain(`- \`all\`: ${NEW}`);
+      // The eval step writes that record beside each variant's metrics, its warnings too.
+      const ic = readFileSync(join(ROOT, "bench", "aacr", "in-container.sh"), "utf8");
+      const body = ic.slice(ic.indexOf("eval_variant() {"), ic.indexOf("vpids=()"));
+      expect(body).toContain('head -n 1 /bench-out/judge.txt > "$dir/judge.txt"');
+      expect(body.match(/\| tee -a "\$dir\/judge\.txt" >> \/bench-out\/judge\.txt/g)).toHaveLength(
+        2,
+      );
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("the AACR preamble says agents labelled the references, with no human check", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "bench-report-provenance-"));
+    try {
+      const pre = renderReport(set, tmp, [c])
+        .split("\n")
+        .find((l) => l.startsWith("_What this measures:"))!;
+      expect(pre).toContain("253 on 30 PRs");
+      expect(pre).toContain("agents labelled them; no human checked it");
+      expect(pre).not.toContain("hand check");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("names as reviewed without the PR text only a case reviewed on prefetched metadata", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "bench-report-degraded-"));
+    try {
+      const c2 = set.cases[1]!;
+      recordUnprefetched(tmp, c, "not prefetched", {
+        qcr_commit: "x",
+      } as unknown as RunFingerprint);
+      const s: CaseSummary = {
+        instance_id: c2.instance_id,
+        status: "ok",
+        verdict: "APPROVE",
+        duration_seconds: 1,
+        usage: { input: 0, output: 0, cacheRead: 0, children: 0 },
+        planned_lenses: [],
+        executed_passes: [],
+        comments: { total: 0, by_tag: {}, left_side: 0, unparseable: 0, body: 0 },
+        pr_meta: { title: false, body: false, base_ref_source: "github-api" },
+        diff: { files: 1, additions: 1, deletions: 1 },
+        continued: false,
+        warnings: [],
+      };
+      mkdirSync(join(tmp, "cases", safeId(c2.instance_id)), { recursive: true });
+      writeFileSync(
+        join(tmp, "cases", safeId(c2.instance_id), "case-summary.json"),
+        JSON.stringify(s),
+      );
+      const line = renderReport(set, tmp, [c, c2])
+        .split("\n")
+        .find((l) => l.startsWith("- Reviewed WITHOUT"));
+      expect(line).toBe(
+        `- Reviewed WITHOUT the PR title/description (API unavailable at prefetch — no pass-intent, unlike production): \`${c2.instance_id}\``,
+      );
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   it("the latest metrics are the average's, else the highest round's — round 10 after round 9", () => {
     const tmp = mkdtempSync(join(tmpdir(), "bench-report-rounds-"));
     try {
