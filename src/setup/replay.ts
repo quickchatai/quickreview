@@ -33,7 +33,13 @@ import {
   RISK_TIER,
   type PassTier,
 } from "@quickchatai/pi-quickreview/src/types.js";
-import { candidateItem, SEVERITIES, UNCLASSIFIED_KIND, type ScanCandidate } from "./scan.js";
+import {
+  candidateItem,
+  linesMeet,
+  SEVERITIES,
+  UNCLASSIFIED_KIND,
+  type PrFinding,
+} from "./scan.js";
 
 export const REPLAY_FILE = "setup/replay.json";
 export const REPLAY_VERSION = 1;
@@ -328,15 +334,16 @@ export function replayValidatorPrompt(
     `The lenses' ${candidates.length} candidate finding(s):`,
     blocks.join("\n\n"),
     "",
-    `Validate every candidate against the worktree. Return the survivors as a findings block headed \`FINDINGS ${validator} PR#${pr.number} @${tree.sha}\` (keep each survivor's path, line, kind and detail), then your DOUBTED and KILLED blocks.`,
+    `Validate every candidate against the worktree. Return the survivors as a findings block headed \`FINDINGS ${validator} PR#${pr.number} @${tree.sha}\` (keep each survivor's path, line, kind and detail — a candidate with no line stays without one), then your DOUBTED and KILLED blocks.`,
   ].join("\n");
 }
 
 // ---- the answers -------------------------------------------------------------------
 
 /** One finding of a replayed review, attributed to its lens. `doubt` is the
- * validator's "may not be valid" (a veto is kept, marked). */
-export interface ReplayFinding extends ScanCandidate {
+ * validator's "may not be valid" (a veto is kept, marked). Its lines are null
+ * when its lens wrote none: a finding about its whole file. */
+export interface ReplayFinding extends PrFinding {
   lens: string;
   doubt: { word: string; reason: string } | null;
   /** Whether a validator read it (false: its side runs none, or it did not finish). */
@@ -348,12 +355,13 @@ const SEVERITY_RANK = Object.fromEntries(SEVERITIES.map((s, i) => [s, i])) as Re
   number
 >;
 
-/** Findings most severe first, then by place. */
+/** Findings most severe first, then by place (a file's whole-file findings
+ * before its lines). */
 export function bySeverity(a: ReplayFinding, b: ReplayFinding): number {
   return (
     (SEVERITY_RANK[a.severity] ?? 9) - (SEVERITY_RANK[b.severity] ?? 9) ||
     (a.path < b.path ? -1 : a.path > b.path ? 1 : 0) ||
-    a.start - b.start
+    (a.start ?? 0) - (b.start ?? 0)
   );
 }
 
@@ -361,14 +369,14 @@ export function bySeverity(a: ReplayFinding, b: ReplayFinding): number {
 export const NEAR_LINES = 3;
 
 /** Two findings the two sides may share: the same file and class of problem
- * (or the same lens), anchored at the same code give or take a few lines. A
- * finding that names no kind has no class to share: only its own lens pairs it. */
+ * (or the same lens), anchored at the same code give or take a few lines —
+ * or both about the whole file (`linesMeet`). A finding that names no kind
+ * has no class to share: only its own lens pairs it. */
 export function sameFinding(a: ReplayFinding, b: ReplayFinding): boolean {
   return (
     a.path === b.path &&
     ((a.kind === b.kind && a.kind !== UNCLASSIFIED_KIND) || a.lens === b.lens) &&
-    a.start <= b.end + NEAR_LINES &&
-    b.start <= a.end + NEAR_LINES
+    linesMeet(a, b, NEAR_LINES)
   );
 }
 

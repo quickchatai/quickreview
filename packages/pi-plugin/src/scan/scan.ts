@@ -801,11 +801,14 @@ export function sameReadingLens(a: string, b: string): boolean {
 }
 
 /** One candidate as a validator reads it, in the findings grammar — the
- * scan's skeptic and the replay's validator alike. */
-export function candidateItem(f: ScanCandidate): string {
+ * scan's skeptic and the replay's validator alike. A PR finding with no line
+ * (about its whole file) is written with no `line:`, as its lens wrote it. */
+export function candidateItem(f: PrFinding): string {
   return [
     `- path: ${f.path}`,
-    `  line: ${f.start === f.end ? f.end : `${f.start}-${f.end}`}`,
+    ...(f.start !== null && f.end !== null
+      ? [`  line: ${f.start === f.end ? f.end : `${f.start}-${f.end}`}`]
+      : []),
     `  kind: ${f.kind}`,
     // The severity the LENS wrote, not the capped one: the validator audits
     // reachability, and a corrected `routine` must be able to restore it —
@@ -859,20 +862,36 @@ export function scanValidatorPrompt(
 export const SEVERITIES = ["P0", "P1", "P2", "P3", "nit"] as const;
 export type ScanSeverity = (typeof SEVERITIES)[number];
 
+/** A finding's lines: a range, or none (a PR finding about its whole file). */
+interface Lines {
+  start: number | null;
+  end: number | null;
+}
+
 /** A finding's place: its file, its line range and its kind. */
-interface Placed {
+interface Placed extends Lines {
   path: string;
-  start: number;
-  end: number;
   kind: string;
 }
 
 /**
+ * Do two findings' lines meet? Two ranges that overlap, or come within
+ * `slack` lines of each other; a finding with no line meets only another with
+ * none — a finding about a whole file is not one about any line of it.
+ */
+export function linesMeet(a: Lines, b: Lines, slack = 0): boolean {
+  if (a.start === null || a.end === null || b.start === null || b.end === null)
+    return (a.start === null || a.end === null) === (b.start === null || b.end === null);
+  return a.start <= b.end + slack && b.start <= a.end + slack;
+}
+
+/**
  * The candidate a validator's survivor stands for: one not yet `used`, on the
- * same file with overlapping lines — the same kind first. One survivor stands
- * for at most one candidate, so a duplicate on the same lines or a neighbour
- * of another kind is never silently claimed by a survivor that did not mean
- * it. The scan and the replay attribute survivors through this one rule.
+ * same file with lines that meet (`linesMeet`) — the same kind first. One
+ * survivor stands for at most one candidate, so a duplicate on the same lines
+ * or a neighbour of another kind is never silently claimed by a survivor that
+ * did not mean it. The scan and the replay attribute survivors through this
+ * one rule.
  */
 export function survivorSource<T extends Placed>(
   survivor: Placed,
@@ -880,11 +899,7 @@ export function survivorSource<T extends Placed>(
   used: ReadonlySet<T>,
 ): T | undefined {
   const open = candidates.filter(
-    (c) =>
-      !used.has(c) &&
-      c.path === survivor.path &&
-      c.start <= survivor.end &&
-      survivor.start <= c.end,
+    (c) => !used.has(c) && c.path === survivor.path && linesMeet(c, survivor),
   );
   return open.find((c) => c.kind === survivor.kind) ?? open[0];
 }
@@ -909,6 +924,17 @@ export interface ScanCandidate {
   evidence: string | null;
   fix: string | null;
   detail: string | null;
+}
+
+/**
+ * A finding in the PR findings grammar (prompts/pass-common.md), as the PR
+ * replay reads its lenses and validator: a scan candidate whose `line:` may
+ * be omitted — the grammar's "omit if unanchorable", a finding about its
+ * whole file, with `start` and `end` null.
+ */
+export interface PrFinding extends Omit<ScanCandidate, "start" | "end"> {
+  start: number | null;
+  end: number | null;
 }
 
 export interface ScanSuggestion {
@@ -1092,19 +1118,41 @@ function readFindings(
   return { candidates: read.map((r) => r.candidate), dropped };
 }
 
-/** `readFindings`, each candidate beside the raw fields it was read from. */
+/** `readFindings`, each candidate beside the raw fields it was read from.
+ * A scan finding must have lines: an item without is dropped. */
 function readFindingItems(
   text: string,
   root: string | null,
 ): { read: Array<{ candidate: ScanCandidate; fields: Map<string, string> }>; dropped: number } {
+  const items = readPrFindingItems(text, root);
   const read: Array<{ candidate: ScanCandidate; fields: Map<string, string> }> = [];
+  let dropped = items.dropped;
+  for (const { finding, fields } of items.read) {
+    const { start, end } = finding;
+    if (start === null || end === null) {
+      dropped++;
+      continue;
+    }
+    read.push({ candidate: { ...finding, start, end }, fields });
+  }
+  return { read, dropped };
+}
+
+/** Each item of a findings block read as a PR finding (its lines null when it
+ * wrote none that read as lines), beside the raw fields it was read from.
+ * An item without a path or a claim is dropped. */
+function readPrFindingItems(
+  text: string,
+  root: string | null,
+): { read: Array<{ finding: PrFinding; fields: Map<string, string> }>; dropped: number } {
+  const read: Array<{ finding: PrFinding; fields: Map<string, string> }> = [];
   let dropped = 0;
   for (const f of parseItems(text)) {
     const path = cleanPath(f.get("path") ?? f.get("file") ?? "", root);
     const claim = (f.get("claim") ?? "").trim();
     const range =
       lineRange(f.get("line")) ?? lineRange(/:(\d+(?:-\d+)?)`?$/.exec(f.get("path") ?? "")?.[1]);
-    if (path === "" || claim === "" || range === null) {
+    if (path === "" || claim === "") {
       dropped++;
       continue;
     }
@@ -1116,9 +1164,10 @@ function readFindingItems(
     const said = severityOf(f.get("severity"));
     const reachability = reachabilityOf(f.get("reachability"));
     const severity = reachabilityCappedSeverity(said, reachability);
-    const candidate: ScanCandidate = {
+    const finding: PrFinding = {
       path,
-      ...range,
+      start: range?.start ?? null,
+      end: range?.end ?? null,
       kind: normalizeKind(f.get("kind")),
       severity,
       confidence: (f.get("confidence") ?? "").trim() !== "" && Number.isFinite(conf) ? conf : null,
@@ -1131,7 +1180,7 @@ function readFindingItems(
       fix: opt("fix") ?? opt("request"),
       detail: opt("detail"),
     };
-    read.push({ candidate, fields: f });
+    read.push({ finding, fields: f });
   }
   return { read, dropped };
 }
@@ -1196,6 +1245,23 @@ export function parseScanAnswer(
     }
   }
   return { candidates, dropped, suggestions, suggestions_dropped: suggestionsDropped, none };
+}
+
+/**
+ * Read the findings block of an answer in the PR findings grammar (a PR
+ * replay's lens or validator): its findings, a finding with no `line:` kept
+ * as one about its whole file; items without a path or a claim dropped; and
+ * whether it said NONE. The trailing SUGGEST / DOUBTED / KILLED blocks are
+ * not findings. `root` strips an absolute tree prefix a lens wrote by mistake.
+ */
+export function parsePrFindings(
+  text: string,
+  opts: { root?: string | null } = {},
+): { findings: PrFinding[]; dropped: number; none: boolean } {
+  const head = findingsPart(text);
+  const { read, dropped } = readPrFindingItems(head, opts.root ?? null);
+  const findings = read.map((r) => r.finding);
+  return { findings, dropped, none: findings.length === 0 && /^\s*NONE\s*$/m.test(head) };
 }
 
 export interface DoubtLine {

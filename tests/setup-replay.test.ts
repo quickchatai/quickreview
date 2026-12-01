@@ -692,6 +692,38 @@ describe("replay: cost first, subagents, side by side", () => {
     expect(compared.findings.new.every((f) => !f.validated)).toBe(true);
   });
 
+  // The PR findings grammar lets a lens omit `line:` for a finding it cannot
+  // anchor to a changed line (prompts/pass-common.md): a finding about its
+  // whole file, read, validated and compared as one — never a dropped item.
+  // MUTATION: read the lens answer with parseScanAnswer in
+  // ReplayRunner.runCase — the line-less finding is dropped, and this fails.
+  it("a lens finding with no line is kept, validated and compared as one about its whole file", async () => {
+    const calls: Call[] = [];
+    const unanchored = `FINDINGS pass-baseline PR#7 @${HEAD}\n- path: ${FILE}\n  kind: design\n  severity: P2\n  claim: The module has no seam for a test.`;
+    const rr = runner(calls, undefined, (spec, outcome) =>
+      spec.agent.startsWith("pass-baseline--")
+        ? { ok: true, output: unanchored, cost_usd: 0.0001 }
+        : outcome,
+    );
+    const p = previewOf(await rr.preview({ prs: [7], old: "none" }));
+    const run = await ran(rr, p.key);
+    const lens = run.cases.find((c) => c.kind === "lens" && c.lens === "pass-baseline")!;
+    expect(lens.dropped).toBe(0);
+    expect(lens.findings).toMatchObject([{ path: FILE, start: null, end: null, kind: "design" }]);
+    // The validator reads it with no line, and keeps it so.
+    const task = calls.find((c) => c.spec.agent.startsWith(`${VALIDATE_PASS}--`))!.spec.prompt;
+    expect(task).toContain(`- path: ${FILE}\n  kind: design\n`);
+    const [c] = compareRun(run);
+    expect(c!.both.map((b) => [b.new!.lens, b.new!.start, b.new!.validated])).toContainEqual([
+      "pass-baseline",
+      null,
+      true,
+    ]);
+    expect(renderReplayStatus(rr.status())).toContain(
+      `${FILE} [whole file] (pass-baseline, design) The module has no seam for a test.`,
+    );
+  });
+
   it("a validator that judges nothing fails its case — the side keeps its lenses' candidates, never an empty review", async () => {
     const calls: Call[] = [];
     const inner = fakeRunner(calls);

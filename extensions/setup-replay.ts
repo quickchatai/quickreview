@@ -126,7 +126,11 @@ export function renderReplayPreview(p: ReplayPreview): string {
 }
 
 function finding(f: ReplayFinding): string {
-  const at = `${findingLocation(f)}`;
+  // A finding its lens wrote with no line is about its whole file.
+  const at =
+    f.start !== null && f.end !== null
+      ? findingLocation({ path: f.path, start: f.start, end: f.end })
+      : `${f.path} [whole file]`;
   const doubt = f.doubt
     ? ` — MAY NOT BE VALID (${f.doubt.word})`
     : f.validated
