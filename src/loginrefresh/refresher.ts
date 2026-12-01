@@ -41,7 +41,12 @@
 //             pause file or mark left behind is lifted after 15 minutes.
 //   Stop      `stop()` (main.ts, on SIGTERM) begins no new refresh, waits
 //             for the look in progress, so a refresh the provider answered
-//             is written, and only then drops the lock.
+//             is written, and only then drops the lock. The wait fits inside
+//             the supervisor's SIGKILL grace (STOP_GRACE_MS, 5 s; docker's
+//             10 s stop grace bounds the whole daemon), not the 15 s a
+//             refresh may take: a refresh still unanswered after STOP_WAIT_MS
+//             is cut through its signal, writes nothing and counts as no
+//             failure, and the next refresher refreshes the entry again.
 //
 // Nothing in here reads or prints a token outside the file it owns.
 import { existsSync, readFileSync, readdirSync, statSync, unlinkSync } from "node:fs";
@@ -71,6 +76,10 @@ export const PAUSE_STALE_MS = 15 * 60_000;
 export const PI_REFRESH_WINDOW_MS = 5 * 60_000;
 /** A refresh request is abandoned after this (pi's own bound). */
 export const REFRESH_TIMEOUT_MS = 15_000;
+/** How long `stop()` waits for a refresh in flight to be answered before it
+ * cuts it: inside the supervisor's SIGKILL grace (5 s), with room left to
+ * write the answer and drop the lock. */
+export const STOP_WAIT_MS = 3_000;
 
 /** One OAuth entry of auth.json, as pi stores it. */
 export interface OAuthEntry {
@@ -149,6 +158,8 @@ export interface RefresherDeps {
   /** How often the pause file is looked at (default PAUSE_POLL_MS). */
   pollMs?: number;
   pauseStaleMs?: number;
+  /** How long `stop()` waits for a refresh in flight (default STOP_WAIT_MS). */
+  stopWaitMs?: number;
   flockBin?: string;
 }
 
@@ -175,6 +186,8 @@ export class LoginRefresher {
   /** The look in progress, which `stop` waits for. */
   private inflight: Promise<void> | null = null;
   private stopping = false;
+  /** Aborted by `stop` once its wait is up: cuts the refresh in flight. */
+  private readonly cut = new AbortController();
   private paused = false;
   private expiresAt: number | null = null;
   private provider: string | null = null;
@@ -269,8 +282,18 @@ export class LoginRefresher {
     this.stopping = true;
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
-    // How that look ended is the ticker's to report.
-    await this.inflight?.catch(() => undefined);
+    if (this.inflight !== null) {
+      const cut = setTimeout(
+        () => this.cut.abort(new Error("the login refresher is stopping")),
+        this.deps.stopWaitMs ?? STOP_WAIT_MS,
+      );
+      try {
+        // How that look ended is the ticker's to report.
+        await this.inflight.catch(() => undefined);
+      } finally {
+        clearTimeout(cut);
+      }
+    }
     await this.lock.release();
   }
 
@@ -372,7 +395,7 @@ export class LoginRefresher {
           const fresh = await this.deps.refresh(
             name,
             entry,
-            AbortSignal.timeout(REFRESH_TIMEOUT_MS),
+            AbortSignal.any([AbortSignal.timeout(REFRESH_TIMEOUT_MS), this.cut.signal]),
           );
           parsed[name] = { ...entry, ...fresh, type: "oauth" };
           this.lastRefresh = new Date(this.now()).toISOString();
@@ -387,6 +410,12 @@ export class LoginRefresher {
           }
           this.deps.log(`login refresh: refreshed ${name}`);
         } catch (err) {
+          if (this.cut.signal.aborted) {
+            // Cut by stop(): the login did not fail. The entry is still due,
+            // and the next refresher refreshes it.
+            this.deps.log(`login refresh: stopped before the ${name} refresh was answered`);
+            break;
+          }
           if (err instanceof NoOAuthFlow) {
             // Nothing to refresh it with: a note, not a failure every check.
             skipped.push({ provider: name, reason: NO_OAUTH_FLOW });
@@ -397,6 +426,9 @@ export class LoginRefresher {
           failures.push(`${name}: ${redactError(err)}`);
         }
       }
+      // Cut short by stop(): what was refreshed is written; the status the
+      // process ends with stays what it last said.
+      if (this.cut.signal.aborted) return;
       this.skipped = skipped;
       this.expiresAt = null;
       this.provider = null;

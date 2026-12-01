@@ -70,11 +70,14 @@ import {
   PAUSE_FILE,
   PAUSE_STALE_MS,
   PI_REFRESH_WINDOW_MS,
+  REFRESH_TIMEOUT_MS,
   STATUS_FILE,
+  STOP_WAIT_MS,
   expiryText,
   redactError,
   type RefresherDeps,
 } from "../src/loginrefresh/refresher.js";
+import { STOP_GRACE_MS } from "../src/openviking/supervisor.js";
 import { piOAuthRefresh } from "../src/loginrefresh/pirefresh.js";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import {
@@ -819,6 +822,50 @@ describe("stopping", () => {
     expect(after["second"]!.refresh).toBe("s1"); // and nothing else was begun
     expect(asked).toEqual(["first"]);
     expect(loginLockHeld(join(r.dir, LOCK_FILE))).toBe(false);
+  });
+});
+
+describe("stopping inside the supervisor's grace", () => {
+  // The supervisor SIGKILLs a child its SIGTERM did not end within
+  // STOP_GRACE_MS (and docker's 10 s stop grace bounds the whole daemon), while
+  // a refresh may take up to REFRESH_TIMEOUT_MS. So stop() waits for an answer
+  // only as long as fits, then cuts the refresh through its signal.
+  // MUTATION: drop the stop-time abort from LoginRefresher.stop (wait for the
+  // refresh however long it takes) — a provider slow to answer holds the
+  // refresher past the supervisor's SIGKILL, and this fails.
+  it("cuts a refresh the provider has not answered within its stop wait, writes nothing, and counts no failure", async () => {
+    expect(STOP_WAIT_MS).toBeLessThan(REFRESH_TIMEOUT_MS);
+    expect(STOP_WAIT_MS + 1_000).toBeLessThanOrEqual(STOP_GRACE_MS);
+    const r = await rig();
+    writeLogin(r.dir, { expires: r.clk.now() + 24 * HOUR });
+    let signal: AbortSignal | undefined;
+    const refresher = await start(r, {
+      stopWaitMs: 50,
+      // a provider that never answers: only the signal ends the request
+      refresh: (_p, _c, s) => {
+        signal = s;
+        return new Promise((_, reject) =>
+          s.addEventListener("abort", () => reject(s.reason as Error), { once: true }),
+        );
+      },
+    });
+    writeLogin(r.dir, { expires: r.clk.now() + HOUR });
+    const before = readFileSync(join(r.dir, AUTH_FILE), "utf8");
+    r.clk.advance(10 * 60_000);
+    const ticking = refresher.tick(); // the refresh is out at the provider
+    expect(signal?.aborted).toBe(false);
+    const outcome = await Promise.race([
+      refresher.stop().then(() => "stopped"),
+      new Promise((res) => setTimeout(() => res("still waiting"), 2_000)),
+    ]);
+    expect(outcome).toBe("stopped");
+    await ticking;
+    expect(signal?.aborted).toBe(true);
+    expect(loginLockHeld(join(r.dir, LOCK_FILE))).toBe(false);
+    expect(readFileSync(join(r.dir, AUTH_FILE), "utf8")).toBe(before);
+    expect(r.failures).toEqual([]);
+    expect(readStatus(r.dir).last_error).toBeNull();
+    expect(r.logs.some((l) => l.includes("stopped before"))).toBe(true);
   });
 });
 
