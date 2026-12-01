@@ -1607,3 +1607,76 @@ describe("placing keys keeps the operator's own lines in the key file", () => {
     expect(readFileSync(keysFile, "utf8")).toBe(text);
   });
 });
+
+describe("the memory switch reaches a running memory sidecar", () => {
+  // The sidecar reads [openviking] enabled once, at boot (off: it idles), so
+  // the switch is delivered only when it is recreated too.
+  function stack(memoryUp: boolean, failMemory: () => boolean) {
+    const runs: string[][] = [];
+    const a = adapters(fakeServer().fetchFn);
+    a.runner = {
+      run: async () => ({
+        code: 0,
+        stdout: JSON.stringify([
+          { Service: "daemon", State: "running" },
+          ...(memoryUp ? [{ Service: "memory", State: "running" }] : []),
+        ]),
+        stderr: "",
+      }),
+    };
+    const options = stepOptions({
+      transport: {
+        stream: {
+          run: async (_cmd, args) => {
+            runs.push([...args]);
+            const memory = args.at(-1) === "memory";
+            return memory && failMemory()
+              ? { code: 1, stdout: "", stderr: "recreate failed" }
+              : { code: 0, stdout: "", stderr: "" };
+          },
+        },
+      },
+    });
+    return { a, options, runs };
+  }
+  const placeFixture = () =>
+    writeFileSync(
+      join(dirname(stateDir), "config.toml"),
+      readFileSync(join(process.cwd(), "tests", "fixtures", "config.toml"), "utf8"),
+    );
+
+  it("recreates a running sidecar after the daemon, and only then is the restart paid", async () => {
+    // MUTATION: clear restartOwed on the daemon restart alone — this fails.
+    placeFixture();
+    let fail = true;
+    const s = stack(true, () => fail);
+    const first = await new OnboardingEngine([memoryStep(s.options)], s.a).runStep(
+      MEMORY_STEP_ID,
+      { choice: "declined" },
+    );
+    expect(first.ok).toBe(false);
+    expect(s.runs.map((r) => r.at(-1))).toEqual(["daemon", "memory"]);
+    expect(s.runs[1]).toContain("--force-recreate");
+    const red = await new OnboardingEngine([memoryStep(s.options)], s.a).verifyAll();
+    expect(red.results[0]!.failures.join(" ")).toMatch(/restart is still owed/);
+
+    fail = false;
+    const next = await new OnboardingEngine([memoryStep(s.options)], s.a).runStep(MEMORY_STEP_ID, {
+      choice: "declined",
+    });
+    expect(next.ok).toBe(true);
+    expect(s.runs.map((r) => r.at(-1))).toEqual(["daemon", "memory", "daemon", "memory"]);
+    expect((await new OnboardingEngine([memoryStep(s.options)], s.a).verifyAll()).ok).toBe(true);
+  });
+
+  it("a sidecar that is not running is left alone: it reads the value when it starts", async () => {
+    placeFixture();
+    const s = stack(false, () => false);
+    const report = await new OnboardingEngine([memoryStep(s.options)], s.a).runStep(
+      MEMORY_STEP_ID,
+      { choice: "declined" },
+    );
+    expect(report.ok).toBe(true);
+    expect(s.runs.map((r) => r.at(-1))).toEqual(["daemon"]);
+  });
+});

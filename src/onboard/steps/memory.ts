@@ -87,11 +87,16 @@ import { deliverConfigChange } from "./configdelivery.js";
 import { configMountOf, MEMORY_HOST, memoryEndpointPatch } from "./bringup.js";
 import {
   MEMORY_SERVICE,
+  composeArgs,
+  composePs,
   interviewConfigPath,
+  isUp,
+  nodeStreamRunner,
   readEnvText,
   readTextOrNull,
   rootOf,
   secretsDirFor,
+  serviceRow,
   writeAtomic,
 } from "./compose.js";
 import { assertNoDryRunEdit, patchToml, type TomlEdit } from "./configfill.js";
@@ -627,6 +632,43 @@ function switchMemory(ctx: StepContext, on: boolean): CheckResult | null {
   };
 }
 
+/**
+ * Deliver the memory switch to the compose stack's memory sidecar: it reads
+ * `[openviking] enabled` once, at boot (off, it idles), so a running sidecar
+ * is recreated to read the value on disk. null when it is not running: it
+ * reads the value when it starts. A Docker that cannot be asked is a red row,
+ * and the caller keeps the restart owed.
+ */
+async function recreateMemorySidecar(
+  ctx: StepContext,
+  options: TransportOptions | undefined,
+): Promise<CheckResult | null> {
+  const name = "memory-restart";
+  const root = rootOf(ctx.adapters);
+  const ps = await composePs(ctx.adapters.runner, root);
+  if (!ps.ok)
+    return {
+      name,
+      ok: false,
+      detail: `could not ask Docker whether the memory sidecar runs (${ps.detail}) — the config is on disk; run this step again`,
+    };
+  if (!isUp(serviceRow(ps.rows, MEMORY_SERVICE))) return null;
+  const argv = composeArgs(root, ["up", "-d", "--no-deps", "--force-recreate", MEMORY_SERVICE]);
+  const line = `docker compose ${argv.slice(3).join(" ")}`;
+  const r = await (options?.stream ?? nodeStreamRunner).run("docker", argv, (l) =>
+    ctx.adapters.log?.(l),
+  );
+  return r.code === 0
+    ? { name, ok: true, detail: "the memory sidecar was recreated and reads the value on disk" }
+    : {
+        name,
+        ok: false,
+        detail:
+          `\`${line}\` exited ${r.code}: ${(r.stderr || r.stdout).trim().slice(0, 400) || "no output"} — ` +
+          "the sidecar still runs with the old value; run this step again",
+      };
+}
+
 /** Verify's half of the switch for a configured install: the daemon must not
  * have been told memory is OFF since. */
 function switchStillOn(ctx: StepContext): CheckResult | null {
@@ -1082,8 +1124,16 @@ export function memoryStep(opts: MemoryStepOptions = {}): OnboardingStep {
           MEMORY_STEP_ID,
         );
         restartOwed = delivery.restartOwed;
-        if (!restartOwed) rmSync(restartOwedMarker(ctx), { force: true });
         switchChecks.push(...delivery.checks);
+        // The daemon has the switch; a running memory sidecar reads it only at boot.
+        if (delivery.checks.length > 0 && !restartOwed && topologyOf(ctx.choices) === "local") {
+          const sidecar = await recreateMemorySidecar(ctx, opts.transport);
+          if (sidecar !== null) {
+            switchChecks.push(sidecar);
+            if (!sidecar.ok) restartOwed = true;
+          }
+        }
+        if (!restartOwed) rmSync(restartOwedMarker(ctx), { force: true });
         if (choice === "declined") {
           const declined = [...DECLINED_CHECKS, ...switchChecks];
           return { ok: declined.every((c) => c.ok), checks: declined, data: { declined: true } };
@@ -1237,7 +1287,7 @@ export function memoryStep(opts: MemoryStepOptions = {}): OnboardingStep {
               name: "daemon-restart",
               ok: false,
               detail:
-                "memory config is on disk but its daemon restart is still owed; run this step again",
+                "memory config is on disk but its restart is still owed (the daemon, then a running memory sidecar); run this step again",
             },
           ]
         : [];
