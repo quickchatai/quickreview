@@ -88,6 +88,28 @@ describe("onboarding regression seams", () => {
       owner: { name: 'Dana\n[owner]\ngithub_login = "quoted-body"\n', github_login: "new" },
     });
   });
+  // MUTATION: drop the multi-line string scan from sectionAt (configfill.ts) — this fails.
+  it("a bracket line in a multi-line string under a dotted key opens no table", () => {
+    const text =
+      '[github]\nrepo = "a/b"\n[review]\nx.note = """\n[github]\nbase_branch = "body"\n"""\nk = 1\n';
+    const patched = patchToml(text, [
+      { section: "github", key: "base_branch", value: '"develop"' },
+    ]);
+    expect(parse(patched)).toEqual({
+      github: { repo: "a/b", base_branch: "develop" },
+      review: { x: { note: '[github]\nbase_branch = "body"\n' }, k: 1 },
+    });
+  });
+  it("a key appended to a table that ends in a multi-line string lands after the string", () => {
+    const text = '[github]\nrepo = "a/b"\nnote = """\nx\n\n"""\n[ops]\ntimezone = "UTC"\n';
+    const patched = patchToml(text, [
+      { section: "github", key: "base_branch", value: '"develop"' },
+    ]);
+    expect(parse(patched)).toEqual({
+      github: { repo: "a/b", note: "x\n\n", base_branch: "develop" },
+      ops: { timezone: "UTC" },
+    });
+  });
   it.each(["review-.example.com", "review.example-.com"])("rejects invalid hostname %s", (name) => {
     expect(normalizeHostname(name)).toBeNull();
   });

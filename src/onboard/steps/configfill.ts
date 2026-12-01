@@ -43,7 +43,7 @@
 // Tests point both at a temp dir and fake the prompter — no network, no docker,
 // no real repo write.
 import { parse as parseToml } from "smol-toml";
-import { splitTail, tomlValueAt } from "../toml.js";
+import { linesInMultilineString, splitTail, tomlValueAt } from "../toml.js";
 export { splitTail } from "../toml.js";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
@@ -169,25 +169,17 @@ export function rewriteFillMarker(comment: string): string {
 /** A line without the CR of its CRLF ending. */
 const bare = (line: string): string => line.replace(/\r$/, "");
 
+/** The table each line belongs to, or "\0" for a line inside a multi-line
+ * string: string content, never a header or an assignment, whatever key opened
+ * the string (a dotted `x.note = """` included). */
 function sectionAt(lines: string[]): string[] {
-  const out: string[] = [];
+  const inString = linesInMultilineString(lines.map(bare));
   let cur = "";
-  let continuation: string | null = null;
-  for (const line of lines) {
-    if (continuation !== null) {
-      continuation += "\n" + line;
-      out.push("\0");
-      if (splitTail(continuation) !== null) continuation = null;
-      continue;
-    }
+  return lines.map((line, i) => {
+    if (inString[i]) return "\0";
     cur = tableHeader(bare(line)) ?? cur;
-    out.push(cur);
-    const assignment = /^\s*(?:"(?:[^"\\]|\\.)*"|'[^']*'|[A-Za-z0-9_-]+)\s*=\s*(.*)$/.exec(
-      bare(line),
-    );
-    if (assignment && splitTail(assignment[1]!) === null) continuation = assignment[1]!;
-  }
-  return out;
+    return cur;
+  });
 }
 
 /**
@@ -246,7 +238,10 @@ function patchLines(text: string, edits: readonly TomlEdit[]): string {
       lines.push(`[${edit.section}]`, `${edit.key} = ${edit.value}`, "");
       continue;
     }
-    while (end > 0 && lines[end]!.trim() === "") end--;
+    // The section's last value may open a multi-line string: its body and
+    // closing line are the section's too, so the key goes after them.
+    while (end + 1 < lines.length && sections[end + 1] === "\0") end++;
+    while (end > 0 && sections[end] !== "\0" && lines[end]!.trim() === "") end--;
     lines.splice(end + 1, 0, `${edit.key} = ${edit.value}`);
   }
   return lines.join("\n");
