@@ -21,6 +21,10 @@
 //   - models.json must parse; the IPC socket directory must be creatable at
 //     0700 and its socket path must fit sockaddr_un;
 //   - the config home is checked with `qcr config check`'s own function.
+// A first install (the updater's fresh VM, `QCR_PREFLIGHT_FIRST_INSTALL=1`,
+// and no state.db) has no state to migrate or resume and no daemon yet to
+// sign in through: those pass with a note, and a route that lacks only a
+// credential is a note too. Every other refusal stands.
 // It prints one JSON object (never a token, never a key, never transcript
 // text) and exits non-zero when any check failed, which is what makes the
 // updater rescue.
@@ -120,7 +124,14 @@ export interface PreflightOptions {
   now?: () => number;
   /** Where the scratch copy lives (default: a fresh dir under the OS tmp). */
   scratchParent?: string;
+  /** The updater says this is a first install. It counts only when the state
+   * dir holds no state.db: the flag alone never makes live state a first
+   * install. */
+  firstInstall?: boolean;
 }
+
+/** The environment variable the updater sets on a first install's preflight. */
+const FIRST_INSTALL_ENV = "QCR_PREFLIGHT_FIRST_INSTALL";
 
 const msgOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
@@ -147,7 +158,17 @@ function openPrs(db: string): number[] {
 function migrate(
   opts: PreflightOptions,
   scratch: string,
+  firstInstall: boolean,
 ): { check: PreflightCheck; db: string | null } {
+  if (firstInstall)
+    return {
+      check: {
+        name: "migrations",
+        ok: true,
+        detail: "first install: no state.db yet, nothing to migrate",
+      },
+      db: null,
+    };
   const db = join(scratch, "state.db");
   try {
     if (!copyIfPresent(join(opts.stateDir, "state.db"), db)) {
@@ -188,7 +209,14 @@ function migrate(
   }
 }
 
-function resume(opts: PreflightOptions, scratch: string, db: string | null): PreflightCheck {
+function resume(
+  opts: PreflightOptions,
+  scratch: string,
+  db: string | null,
+  firstInstall: boolean,
+): PreflightCheck {
+  if (firstInstall)
+    return { name: "resume", ok: true, detail: "first install: no open PRs, no sessions" };
   if (db === null)
     return {
       name: "resume",
@@ -339,7 +367,11 @@ function listed(items: readonly string[]): string {
  * `qcr model` asks, over what a worker is handed. Nothing is sent and no
  * session is started; the host runs over a private agent dir in the scratch.
  */
-async function login(opts: PreflightOptions, scratch: string): Promise<PreflightCheck> {
+async function login(
+  opts: PreflightOptions,
+  scratch: string,
+  firstInstall: boolean,
+): Promise<PreflightCheck> {
   const loginDir = opts.loginDir ?? opts.agentDir;
   const now = (opts.now ?? Date.now)();
   const need = (opts.workWindowMin ?? DEFAULT_WORK_WINDOW_MIN) * 60_000;
@@ -425,16 +457,25 @@ async function login(opts: PreflightOptions, scratch: string): Promise<Preflight
   }
   const { result, nameOf } = resolved;
 
-  if (!result.ok)
-    return fail(
-      refusalWords(result.refusal, {
-        loginDir,
-        need,
-        now,
-        configPath: opts.configPath ?? null,
-        nameOf,
-      }),
-    );
+  if (!result.ok) {
+    const words = refusalWords(result.refusal, {
+      loginDir,
+      need,
+      now,
+      configPath: opts.configPath ?? null,
+      nameOf,
+    });
+    // A first install signs in once its daemon runs: a route that lacks only
+    // a credential is not a refusal yet.
+    const code = result.refusal.code;
+    if (firstInstall && (code === "no-credential" || code === "pin-no-credential"))
+      return {
+        name: "login",
+        ok: true,
+        detail: `first install: no model route yet, sign in once the daemon runs (${words})`,
+      };
+    return fail(words);
+  }
   const route = result.route;
   const left = skipped.map((l) => nameOf(l.provider));
   return {
@@ -533,11 +574,12 @@ function config(opts: PreflightOptions): PreflightCheck {
 export async function runPreflight(opts: PreflightOptions): Promise<PreflightReport> {
   const scratch = mkdtempSync(join(opts.scratchParent ?? tmpdir(), "qcr-preflight-"));
   const checks: PreflightCheck[] = [];
+  const firstInstall = opts.firstInstall === true && !existsSync(join(opts.stateDir, "state.db"));
   try {
-    const m = migrate(opts, scratch);
+    const m = migrate(opts, scratch, firstInstall);
     checks.push(m.check);
-    checks.push(resume(opts, scratch, m.db));
-    checks.push(await login(opts, scratch));
+    checks.push(resume(opts, scratch, m.db, firstInstall));
+    checks.push(await login(opts, scratch, firstInstall));
     checks.push(models(opts));
     checks.push(socket(opts, scratch));
     checks.push(config(opts));
@@ -606,6 +648,7 @@ export async function preflightMain(
     env: workerInheritedEnv(env),
     ...(model !== undefined ? { model } : {}),
     root,
+    firstInstall: env[FIRST_INSTALL_ENV] === "1",
   });
   out(JSON.stringify(report));
   return report.ok ? 0 : 1;

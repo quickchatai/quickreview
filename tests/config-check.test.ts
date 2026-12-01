@@ -50,7 +50,32 @@ describe("qcr config check", () => {
     expect(r.out.join("\n")).toContain("config ok");
     const j = check(h, true);
     expect(j.code).toBe(0);
-    expect(JSON.parse(j.out[0]!)).toEqual({ ok: true, config_home: h, errors: [] });
+    expect(JSON.parse(j.out[0]!)).toEqual({
+      ok: true,
+      config_home: h,
+      errors: [],
+      memory_enabled: true,
+      session_dir: "state/pi-sessions",
+    });
+  });
+
+  // The VM's updater reads these from the new image's check of the staged
+  // config: memory off means the sidecar idles and serves no /ready, and the
+  // session dir is what it snapshots and the preflight resumes.
+  // MUTATION: leave memory_enabled out of checkConfigHome's result — this fails.
+  it("--json reports whether memory is on and where the sessions live, for a config that loaded", () => {
+    const off = GOOD.replace(/^enabled = true$/m, "enabled = false").replace(
+      'session_dir = "state/pi-sessions"',
+      'session_dir = "state/sessions"',
+    );
+    const h = home({ "config.toml": off });
+    const j = JSON.parse(check(h, true).out[0]!) as Record<string, unknown>;
+    expect(j["memory_enabled"]).toBe(false);
+    expect(j["session_dir"]).toBe("state/sessions");
+    // a config that does not load reports neither
+    const bad = JSON.parse(check(home({ "config.toml": "this is = not [valid" }), true).out[0]!);
+    expect(bad).not.toHaveProperty("memory_enabled");
+    expect(bad).not.toHaveProperty("session_dir");
   });
 
   it("reports a RETIRED key and exits non-zero (--json carries the error)", () => {
