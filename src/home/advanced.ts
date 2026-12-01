@@ -250,8 +250,10 @@ export class HomeAdvanced {
             )
           )?.trim();
           if (host === undefined) return null;
-          if (host !== "") input["hostname"] = host;
-          else if (choice.id === "named") return "the named tunnel needs its hostname";
+          if (host === "" && choice.id === "named") return "the named tunnel needs its hostname";
+          // ngrok's empty answer is "none": handed on, so the step drops a
+          // reserved domain chosen before instead of keeping it.
+          input["hostname"] = host;
         }
         return [{ id: INGRESS_STEP_ID, input }];
       }

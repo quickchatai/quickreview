@@ -316,6 +316,17 @@ describe("each choice runs its steps on the checklist, in order", () => {
     ]);
   });
 
+  it("Webhooks: an empty ngrok domain is handed on as none, so the step drops one chosen before", async () => {
+    const ran: Ran[] = [];
+    const ngrok = INGRESS_OPTIONS.find((x) => x.id === "ngrok")!;
+    const h = await openHome(recordingPort(ran), {
+      select: picking(ADVANCED.webhooks, () => ngrok.headline),
+      inputs: [""],
+    });
+    await h.pi.tool("home_advanced");
+    expect(ran).toEqual([{ id: INGRESS_STEP_ID, input: { choice: "ngrok", hostname: "" } }]);
+  });
+
   it("Webhooks on the own-account route say the App comes first, and run nothing", async () => {
     const ran: Ran[] = [];
     const quick = INGRESS_OPTIONS.find((x) => x.id === "quick")!;

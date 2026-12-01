@@ -1,4 +1,5 @@
 import type { CheckResult, StepContext } from "../engine.js";
+import type { IngressOption } from "./ingress.js";
 import { stackTransportFor, type TransportOptions } from "./transport.js";
 
 /** Deliver a config edit through the existing topology transport; failures
@@ -55,4 +56,31 @@ export function configDeliveryChecks(ctx: StepContext): CheckResult[] {
         },
       ]
     : [];
+}
+
+/** Bring what runs beside the daemon to the chosen ingress shape through the
+ * topology transport. On compose a sidecar that did not stop or start keeps
+ * the delivery owed, so the step's next run retries it; on the server route a
+ * missing tunnel service is the deploy step's to install, not a retry. */
+export async function applyIngressShape(
+  ctx: StepContext,
+  options: TransportOptions | undefined,
+  ingress: IngressOption,
+): Promise<{ owed: boolean; checks: CheckResult[] }> {
+  try {
+    const transport = stackTransportFor(ctx, options);
+    const checks = await transport.applyIngress(ingress, (line) => ctx.adapters.log?.(line));
+    return { owed: transport.kind === "compose" && checks.some((c) => !c.ok), checks };
+  } catch (err) {
+    return {
+      owed: true,
+      checks: [
+        {
+          name: "ingress-sidecar",
+          ok: false,
+          detail: `could not bring the running tunnel to the ${ingress.id} shape (${err instanceof Error ? err.message : "unknown error"}); run the ingress step again`,
+        },
+      ],
+    };
+  }
 }

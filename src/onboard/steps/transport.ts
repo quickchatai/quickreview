@@ -35,6 +35,7 @@ import {
   MEMORY_SERVICE,
   composeArgs,
   composePs,
+  composeTail,
   containerStateCheck,
   daemonExecArgs,
   daemonRootExecArgs,
@@ -54,8 +55,8 @@ import {
   deployCommandLine,
   recordedReleaseVersion,
 } from "./deploysh.js";
-import { readTomlKey, type IngressOption } from "./ingress.js";
-import { inventoryTargetMismatch } from "./inventory.js";
+import { INGRESS_OPTIONS, readTomlKey, type IngressOption } from "./ingress.js";
+import { VM_INVENTORY_STEP_ID, inventoryTargetMismatch } from "./inventory.js";
 import { sshArgv, sshCommandLine } from "./ssh.js";
 import { sshAliasOf, topologyOf } from "./topology.js";
 
@@ -100,6 +101,10 @@ export interface StackTransport {
   health(): Promise<CheckResult>;
   /** Make the daemon re-read config.toml. */
   restart(log: (line: string) => void, running: boolean): Promise<CheckResult>;
+  /** Bring what fronts the daemon to the chosen ingress shape: on compose the
+   * chosen tunnel sidecar up and every other one stopped; on the server the
+   * named tunnel's host service checked, which only a provision installs. */
+  applyIngress(ingress: IngressOption, log: (line: string) => void): Promise<CheckResult[]>;
   /** The command the OPERATOR types to read the daemon's log. */
   logsCommand(tail: number): string;
   /** The command the OPERATOR types to run something in the daemon container. */
@@ -184,6 +189,66 @@ function composeTransport(ctx: StepContext, opts: TransportOptions): StackTransp
 
     async restart(log, running) {
       return restartDaemon(stream, root, log, running);
+    },
+
+    async applyIngress(ingress, log) {
+      const ps = await composePs(ctx.adapters.runner, root);
+      if (!ps.ok) {
+        return [
+          {
+            name: "ingress-sidecar",
+            ok: false,
+            detail: `could not ask Docker which tunnel sidecar runs (${ps.detail}) — the config is on disk; make Docker reachable and run the ingress step again`,
+          },
+        ];
+      }
+      const checks: CheckResult[] = [];
+      // `.env` no longer names another shape's profile, so `up` leaves its
+      // sidecar running: stop it by name, under its own profile.
+      for (const row of ps.rows) {
+        if (!row.service.startsWith("tunnel-") || row.service === ingress.service || !isUp(row))
+          continue;
+        const profile = INGRESS_OPTIONS.find((o) => o.service === row.service)?.profile ?? "";
+        const stop = composeTail(profile, ["stop", row.service]);
+        log(`stopping ${row.service}: the ${ingress.id} shape does not use it`);
+        const r = await ctx.adapters.runner.run("docker", composeArgs(root, stop));
+        checks.push(
+          r.code === 0
+            ? {
+                name: "ingress-sidecar",
+                ok: true,
+                detail: `${row.service} stopped — the ${ingress.id} shape does not use it`,
+              }
+            : {
+                name: "ingress-sidecar",
+                ok: false,
+                detail:
+                  `\`docker compose ${stop.join(" ")}\` exited ${r.code}: ${(r.stderr || r.stdout).trim().slice(0, 300) || "no output"} — ` +
+                  "it still fronts the daemon; stop it by hand, or run the ingress step again",
+              },
+        );
+      }
+      // A stack that is down starts the chosen sidecar with its bring-up.
+      if (ingress.service === null || !isUp(serviceRow(ps.rows, DAEMON_SERVICE))) return checks;
+      const up = composeTail(ingress.profile, ["up", "-d", "--no-deps", ingress.service]);
+      log(`starting ${ingress.service} for the ${ingress.id} shape`);
+      const r = await stream.run("docker", composeArgs(root, up), (line) => log(line));
+      checks.push(
+        r.code === 0
+          ? {
+              name: "ingress-sidecar",
+              ok: true,
+              detail: `${ingress.service} is up with the ${ingress.id} shape's settings`,
+            }
+          : {
+              name: "ingress-sidecar",
+              ok: false,
+              detail:
+                `\`docker compose ${up.join(" ")}\` exited ${r.code}: ${(r.stderr || r.stdout).trim().slice(0, 300) || "no output"} — ` +
+                `the config is on disk but ${ingress.service} is not running; \`docker compose logs ${ingress.service}\` says why, then run the ingress step again`,
+            },
+      );
+      return checks;
     },
 
     logsCommand: (tail) => `docker compose logs --tail ${tail} daemon`,
@@ -301,6 +366,12 @@ function sshTransport(ctx: StepContext, opts: TransportOptions): StackTransport 
     `${sshCommandLine(facts.alias || "<vm>", [...dockerPrefix, "exec", facts.container])} ${rest}`;
   const cliCommand = (rest: string): string => execCommand(`node dist/src/cli.js ${rest}`);
 
+  const cloudflared = async () => {
+    const unit = await remote(["systemctl", "is-active", "cloudflared"]);
+    const status = (unit.stdout || unit.stderr).trim();
+    return { ...unit, status, active: unit.code === 0 && status.startsWith("active") };
+  };
+
   function noAlias(name: string): CheckResult {
     return {
       name,
@@ -390,11 +461,6 @@ function sshTransport(ctx: StepContext, opts: TransportOptions): StackTransport 
       // The VM route's ingress is cloudflared as a HOST service (the playbook
       // installs it), never a compose sidecar — so this is the only ingress
       // shape there is anything to check for here.
-      const cloudflared = async () => {
-        const unit = await remote(["systemctl", "is-active", "cloudflared"]);
-        const status = (unit.stdout || unit.stderr).trim();
-        return { ...unit, status, active: unit.code === 0 && status.startsWith("active") };
-      };
       if (ingress?.id === "named") {
         const unit = await cloudflared();
         const status = (unit.stdout || unit.stderr).trim() || `exit ${unit.code}`;
@@ -610,6 +676,31 @@ function sshTransport(ctx: StepContext, opts: TransportOptions): StackTransport 
               "the file on disk here is already correct; run that command yourself to ship it (it refuses on a dirty tree or a " +
               "pin mismatch, and those refusals are the point)",
           };
+    },
+
+    async applyIngress(ingress) {
+      // Only the named tunnel runs on the server (as cloudflared); a server
+      // with no daemon running gets the tunnel with its deploy.
+      if (ingress.id !== "named" || (await daemonState()).state !== "running") return [];
+      const unit = await cloudflared();
+      const status = unit.status || `exit ${unit.code}`;
+      return [
+        unit.active
+          ? {
+              name: "tunnel-service",
+              ok: true,
+              detail: `cloudflared on ${facts.alias} is ${status} — the named tunnel fronts your webhook hostname`,
+            }
+          : {
+              name: "tunnel-service",
+              ok: false,
+              detail:
+                `cloudflared on ${facts.alias} is ${status}, and the named tunnel is that host service. A release does not ` +
+                `install or enable it; only a provision does. Fix: run the ${VM_INVENTORY_STEP_ID} step (it sets ` +
+                'cloudflared_enabled=true), then the vm_deploy step with mode: "provision". If it is installed but stopped: ' +
+                `\`${sshCommandLine(facts.alias, ["sudo", "systemctl", "restart", "cloudflared"])}\``,
+            },
+      ];
     },
 
     logsCommand,
