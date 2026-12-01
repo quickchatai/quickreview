@@ -18,6 +18,13 @@ export const IPC_VERSION = `${IPC_PROTOCOL_MAJOR}.${IPC_PROTOCOL_MINOR}`;
  * (src/ghread.ts) and the read shim requests it. */
 export const GH_READ_OP = "github.read";
 
+/** What the post shim (postshim.ts) prints last, alone on its line after its
+ * script's name (`post-review: handed to the daemon`), on every exit 0: the
+ * daemon has the post (posted, recorded in dry-run, found confirmed, taken
+ * over, or in flight). The worker counts a post from it (src/botworker.ts),
+ * never from a command that only names a post script, as `cat` would. */
+export const POST_HANDED_OVER = "handed to the daemon";
+
 /** The longest line, in bytes without the newline. A result file travels by
  * PATH, never inline, so nothing legitimate comes near this. */
 export const MAX_LINE_BYTES = 1024 * 1024;

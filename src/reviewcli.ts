@@ -246,8 +246,15 @@ export interface ReviewCliDeps {
    * and the runtime resolves. */
   models?: ReviewModelDeps;
   /** Runs the round inside interactive pi (`--debug-pi`, src/engine/debugpi.ts).
-   * Absent: there is no terminal for it, and the flag is refused. */
-  debugPi?: (spec: RoundSpec) => Promise<OneShotResult>;
+   * `env` is what the run's model was resolved over (`models.env`: the model
+   * env of the install's secrets dir is in it), so the pi child finds the
+   * credential the route found (its credential lookup alone: the pi's bash
+   * gets the round's allowlist of that env); absent when the run has no
+   * `models`. Absent: there is no terminal for it, and the flag is refused. */
+  debugPi?: (
+    spec: RoundSpec,
+    env?: Readonly<Record<string, string | undefined>>,
+  ) => Promise<OneShotResult>;
   /** Where each run keeps its throwaway tree and its files. */
   runsDir: string;
   /** Where a dry-run install records the review it would have posted: under
@@ -771,7 +778,8 @@ export async function runReviewCli(
     runtime: () => (typeof runtime === "function" ? runtime(routed?.host() ?? {}, cfg) : runtime),
     ...(routed ? { route: routed.route } : {}),
     prepareHost: routed ? routed.prepareHost : prepareHostRun,
-    ...(debug ? { debugRound: deps.debugPi! } : {}),
+    // The debug pi reads its credentials from the env the route was resolved over.
+    ...(debug ? { debugRound: (spec: RoundSpec) => deps.debugPi!(spec, deps.models?.env) } : {}),
     ...(deps.memory !== undefined ? { memory: deps.memory } : {}),
     destinations,
     ...(cmd.out !== undefined ? { reportFile: resolve(deps.cwd, cmd.out) } : {}),
@@ -1020,7 +1028,10 @@ export async function cmdReview(
   // The model env of the install's secrets dir, where pi looks for a
   // provider's key beside this process's own environment (src/modelenv.ts):
   // the route `qcr model` names is the one this review runs on. It is handed
-  // to pi's credential lookup alone, never to a tool.
+  // to pi's credential lookup alone, never to a tool. A `--debug-pi` round's
+  // pi is a child process, whose lookup reads its env: it is started on this
+  // env with the model env over it, and its bash draws only the round's
+  // allowlist from that env (src/engine/debugpi.ts DEBUG_BASH_ALLOWLIST).
   const { oneShotModelEnv } = await import("./modelenv.js");
   const { sandboxRoot } = await import("./config.js");
   const modelEnv = oneShotModelEnv(loaded.cfg.github.secrets_dir, sandboxRoot(), {
@@ -1130,8 +1141,14 @@ export async function cmdReview(
     // A round inside interactive pi needs the whole terminal.
     ...(interactive && process.stdout.isTTY
       ? {
-          debugPi: async (spec: RoundSpec): Promise<OneShotResult> =>
-            (await import("./engine/debugpi.js")).runDebugRound(spec),
+          debugPi: async (
+            spec: RoundSpec,
+            env?: Readonly<Record<string, string | undefined>>,
+          ): Promise<OneShotResult> =>
+            (await import("./engine/debugpi.js")).runDebugRound(
+              spec,
+              env !== undefined ? { env } : {},
+            ),
         }
       : {}),
     runsDir: io.runsDir ?? join(stateHome(), "review", "runs"),

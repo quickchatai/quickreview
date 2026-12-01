@@ -15,6 +15,7 @@ import { toPiTool, textResult } from "@quickchatai/pi-quickreview/extensions/pi-
 import {
   BOT_BASH_ENV_ALLOW,
   GIT_CONFIG_PIN_NAMES,
+  NO_LENS,
   OPENVIKING_TOOL_NAMES,
   botSdkExtras,
   botSdkRuntime,
@@ -357,6 +358,66 @@ describe("[bot SDK] the session's pieces", () => {
       /named pr-<n>/,
     );
     expect(() => build(specOf({ env: botEnv({ HOME: undefined }) }))).toThrow(/pi HOME/);
+  });
+});
+
+describe("[bot SDK] memory", () => {
+  type MemoryConfig = Parameters<typeof NO_MEMORY>[0];
+  /** The extras of a round's session, or an answer's, and every OpenViking config built for them. */
+  const build = (env: Record<string, string | undefined>, answer?: { mayPost: boolean }) => {
+    const built: MemoryConfig[] = [];
+    const extras = botSdkExtras({
+      lens: answer ? NO_LENS : lens(),
+      processEnv: {},
+      ...(answer ? { answer } : {}),
+      openViking: (c) => {
+        built.push(c);
+        return NO_MEMORY(c);
+      },
+    })(specOf({ env }));
+    return { extras, built };
+  };
+
+  // With `[openviking] enabled = false` the daemon names no OPENVIKING_* in a
+  // worker's env (src/workerworld.ts `workerEnvFor`).
+  // MUTATION: build the OpenViking config and factory whatever the env names
+  // (drop the `memoryOn` test in botSdkExtras) — a memory-off session reads
+  // the key file in its pi HOME and probes an endpoint, and this fails.
+  it("switched off, a session gets no memory surface: no config is read, no extension, no memory tool", () => {
+    const off = botEnv();
+    for (const k of Object.keys(off)) if (k.startsWith("OPENVIKING_")) delete off[k];
+    for (const answer of [undefined, { mayPost: false }]) {
+      const { extras, built } = build(off, answer);
+      expect(built).toEqual([]);
+      expect(extras.extensions).toHaveLength(3);
+      expect(extras.tools?.filter((t) => t.startsWith("viking_"))).toEqual([]);
+    }
+    // the control: the daemon's memory identity in the env, and memory is there
+    const { extras, built } = build(botEnv());
+    expect(built).toHaveLength(1);
+    expect(extras.extensions).toHaveLength(4);
+    expect(extras.tools).toEqual(expect.arrayContaining([...OPENVIKING_TOOL_NAMES]));
+  });
+
+  // The extension syncs a session's turns into the OV session it attaches to,
+  // the PR's raw notes; with no session id it attaches to none (sync.ts
+  // `ensureSession`) and its lookups still work.
+  // MUTATION: hand an answer's OpenViking the PR's session id (drop the
+  // `sessionId: ""` in botSdkExtras' answer branch) — the answer's turns are
+  // captured into the PR's raw notes, and this fails.
+  it("an answer only looks things up: its memory attaches to no OV session, a round's does", () => {
+    const env = botEnv({
+      OPENVIKING_URL: "http://127.0.0.1:9",
+      OPENVIKING_SESSION_ID: "ov-pr-7",
+      QCR_OV_SESSION_ID: "ov-pr-7",
+    });
+    for (const mayPost of [false, true]) {
+      const answer = build(env, { mayPost });
+      expect(answer.built).toHaveLength(1);
+      expect(answer.built[0]!.sessionId).toBe("");
+    }
+    const round = build(env);
+    expect(round.built[0]!.sessionId).toBe("ov-pr-7");
   });
 });
 

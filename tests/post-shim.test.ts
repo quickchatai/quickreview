@@ -19,6 +19,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createCapabilityFd } from "../src/ipc/capability.js";
 import type { IpcClient } from "../src/ipc/client.js";
 import { POST_TIMEOUT_MS, postRequest, runPostShim } from "../src/ipc/postshim.js";
+import { POST_HANDED_OVER } from "../src/ipc/protocol.js";
 import { ownerRecord } from "../src/posting-journal.js";
 import { postingMarker } from "../src/posting-receipt.js";
 import {
@@ -126,6 +127,8 @@ describe("the client posts through a daemon", () => {
     );
     expect({ code, err }).toEqual({ code: 0, err: "" });
     expect(out).toMatch(/dry-run: post COMMENT review on #7 -> .*nothing was sent/);
+    // the line the worker counts a post by, last and alone on its line
+    expect(out.trimEnd().split("\n").at(-1)).toBe(`post-review: ${POST_HANDED_OVER}`);
     const [rec] = dryrunRecords(rig);
     expect(rec!.body.body).toBe(`from the shim\n\n${postingMarker(KEY)}`);
   });
@@ -234,6 +237,7 @@ describe("the client posts through a daemon", () => {
       ),
     ).toBe(0);
     expect(out).toMatch(/in flight in the daemon; do NOT post again/);
+    expect(out.trimEnd().split("\n").at(-1)).toBe(`approve-pr: ${POST_HANDED_OVER}`);
     const reply = rig.write(`pr-${PR}-reply.md`, "thanks");
     expect(
       await runPostShim("reply", [String(PR), "9001", reply], envFor("c-round"), io, {
