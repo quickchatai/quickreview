@@ -338,6 +338,9 @@ describe("the inventory is filled from the interview", () => {
     const cfg = loadConfig(join(root, "config.toml"));
     expect(cfg.tui.target).toBe("ssh");
     expect(cfg.tui.ssh_host).toBe(ALIAS);
+    // The shipped memory_container is "" (the daemon's own container): on this
+    // route the memory forward must relay into the deploy's sidecar instead.
+    expect(cfg.tui.memory_container).toBe("quickreview-memory");
   });
 
   it("verify is red before the file exists and green after — and never writes", async () => {
