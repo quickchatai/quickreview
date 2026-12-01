@@ -19,6 +19,8 @@ import { join } from "node:path";
 import type { GitHubReader } from "./engine.js";
 import { parseUnifiedDiff, type ReplayPr, type ReplayTree } from "./replay.js";
 import { gitScanSource, isFullSha } from "./scantree.js";
+import { REPO_THREAT_MODEL_PATH } from "@quickchatai/pi-quickreview/src/threatmodel.js";
+import { THREAT_MODEL_READ_MAX_BYTES } from "../securityrequest.js";
 
 /** Where replay trees and diffs live, under the state home. */
 export const REPLAY_TREES_DIR = "replay/tree";
@@ -181,11 +183,18 @@ export function gitReplaySource(opts: {
         };
       }
       const tree = opened.tree;
+      // The repository's threat model as a round reads it: on the base, never
+      // the PR's own copy. Missing, too big or unreadable: none.
+      const threatModel = git(
+        ["cat-file", "blob", `${base}:${REPO_THREAT_MODEL_PATH}`],
+        THREAT_MODEL_READ_MAX_BYTES,
+      );
       return {
         ok: true,
         tree: {
           sha,
           base,
+          threatModel,
           root: tree.root,
           diffPath,
           diffLines: diff === "" ? 0 : diff.split("\n").length - (diff.endsWith("\n") ? 1 : 0),

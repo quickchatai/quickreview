@@ -56,6 +56,7 @@ import {
   loadProfileAddenda,
   loadProfileEcosystem,
   loadProfileHeuristics,
+  loadProfileThreatModel,
   type ProfileLookup,
 } from "@quickchatai/pi-quickreview/src/profiles.js";
 import { latestBaseline, readBaselines, type ProfileBaseline } from "./baselines.js";
@@ -91,6 +92,9 @@ export interface ReplaySide {
   agentsDir: string;
   /** The built agent file, or null when this build has no such agent. */
   agentText(agent: string): string | null;
+  /** The profile's threat model (`loadProfileThreatModel`), null for none:
+   * what a round reads when the repository keeps none on its base. */
+  threatModel: string | null;
 }
 
 export interface SidesDeps {
@@ -379,6 +383,7 @@ function buildSide(deps: SidesDeps, name: SideName, src: SideSource, parsed: Con
     ecosystem: ecosystemFor(ecosystemName),
     heuristics,
     agentsDir: outDir,
+    threatModel: loadProfileThreatModel(deps.root, src.profile, lookup),
     agentText: (agent) => {
       if (!/^[a-z][a-z0-9-]*$/.test(agent)) return null;
       try {

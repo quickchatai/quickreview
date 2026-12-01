@@ -779,6 +779,57 @@ describe("replay: cost first, subagents, side by side", () => {
     expect(c!.complete).toEqual({ old: false, new: false });
   });
 
+  // A threat model plans the security family where the diff touches what it
+  // records (securitytriggers.ts), as a live round's plan does; the
+  // repository's own on the base wins over the profile's.
+  // MUTATION: drop `threatModel` from the sides' buildPassPlan call in
+  // ReplayRunner.plan — the new profile's threat model plans nothing, and
+  // this fails.
+  it("each side plans with its threat model — the profile's, unless the repository keeps one on the base", async () => {
+    write(
+      join(configHome(env), "profiles/acme/threat-model.md"),
+      "# Threat model\n\n## Sinks\n\n- `svc/auth/**` — the token store\n",
+    );
+    const over = (repoModel: string | null): { rr: ReplayRunner; calls: Call[] } => {
+      const calls: Call[] = [];
+      const state = stateHomeFs(stateRoot());
+      const rr = new ReplayRunner({
+        state,
+        clock: () => now,
+        source: {
+          pr: async (n) => ({ ok: true, pr: pr(n) }),
+          open: () => ({ ok: true, tree: { ...tree(), threatModel: repoModel } }),
+        },
+        sides: (req) =>
+          replaySides({ root: sandbox, env, stateRoot: stateRoot(), state, clock: () => now }, req),
+        cases: fakeRunner(calls),
+        styleGuide: () => [],
+        concurrency: 2,
+      });
+      return { rr, calls };
+    };
+    const sinkRows = (p: ReplayPreview, side: "old" | "new") =>
+      p.prs[0]!.plans[side].filter((r) => (r.why ?? "").includes("threat-model sink"));
+    const { rr, calls } = over(null);
+    const p = previewOf(await rr.preview({ prs: [7], old: "none" }));
+    expect(sinkRows(p, "new").length).toBeGreaterThan(0);
+    expect(sinkRows(p, "old")).toEqual([]);
+    // The family lens's task carries the model it was planned on.
+    await ran(rr, p.key);
+    const lens = sinkRows(p, "new")[0]!.agent;
+    const task = calls.find((c) => c.spec.agent === lens)!.spec.prompt;
+    expect(task).toContain("Threat model: the install profile's `threat-model.md`");
+    expect(task).toContain("`svc/auth/**` — the token store");
+    // The repository's threat model on the base wins on both sides.
+    const repo = previewOf(
+      await over("## Sinks\n\n- `elsewhere/**` — not this PR\n").rr.preview({
+        prs: [7],
+        old: "none",
+      }),
+    );
+    expect(sinkRows(repo, "new")).toEqual([]);
+  });
+
   // A PR finding may omit its line (pass-common.md: "omit if unanchorable"):
   // the review body's finding, not a broken answer.
   // MUTATION: read the lens's answer with the scan's grammar in
@@ -1779,6 +1830,39 @@ describe("gitReplaySource (a scratch git repo — git is the thing under test)",
       stateRoot: stateRoot(),
     });
     expect((await bad.pr(5)).ok).toBe(false);
+  });
+
+  // dispatch reads `.qcr/threat-model.md` on the base, never the PR's own.
+  // MUTATION: read it at the head in gitReplaySource.open — the PR's edit
+  // to it is what the replay plans with, and this fails.
+  it("reads the repository's threat model on the commit the diff is taken against — none there is null", () => {
+    const src = gitReplaySource({
+      github: github({}),
+      repo: "acme/app",
+      repoRoot: repo,
+      stateRoot: stateRoot(),
+    });
+    const bare = git("rev-parse", "HEAD");
+    git("checkout", "-qb", "plain");
+    write(join(repo, "app/a.py"), "one\ntwo\nthree\n");
+    git("add", "-A");
+    git("commit", "-qm", "plain");
+    const none = src.open({ ...pr(), head_sha: git("rev-parse", "HEAD"), base_sha: bare }, []);
+    if (!none.ok) throw new Error(none.reason);
+    expect(none.tree.threatModel).toBeNull();
+    git("checkout", "-q", "-");
+    write(join(repo, ".qcr/threat-model.md"), "## Sinks\n\n- `app/**`\n");
+    git("add", "-A");
+    git("commit", "-qm", "threat model");
+    const base = git("rev-parse", "HEAD");
+    git("checkout", "-qb", "feature");
+    write(join(repo, ".qcr/threat-model.md"), "## Sinks\n\n- `nothing/**`\n");
+    write(join(repo, "app/a.py"), "one\ntwo\nfour\n");
+    git("add", "-A");
+    git("commit", "-qm", "feature");
+    const opened = src.open({ ...pr(), head_sha: git("rev-parse", "HEAD"), base_sha: base }, []);
+    if (!opened.ok) throw new Error(opened.reason);
+    expect(opened.tree.threatModel).toBe("## Sinks\n\n- `app/**`\n");
   });
 
   it("materialises the head's tree and writes the diff against the merge base", () => {

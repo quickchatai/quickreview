@@ -40,6 +40,12 @@ import { DOUBT_WORDS } from "@quickchatai/pi-quickreview/src/doubtwords.js";
 import { VALIDATE_PASS } from "@quickchatai/pi-quickreview/src/include.js";
 import { findStyleGuide } from "@quickchatai/pi-quickreview/src/styleguide.js";
 import { findCiLinters } from "@quickchatai/pi-quickreview/src/lintconfig.js";
+import { lensEnabled } from "@quickchatai/pi-quickreview/src/lenstuning.js";
+import { SECURITY_FAMILY } from "@quickchatai/pi-quickreview/src/passes.js";
+import {
+  renderThreatModelExcerpt,
+  resolveThreatModel,
+} from "@quickchatai/pi-quickreview/src/threatmodel.js";
 import type { PassTier } from "@quickchatai/pi-quickreview/src/types.js";
 import { agentModelFlags } from "./caserunner.js";
 import type { CaseOutcome, CaseRunner, Refusal, StateFs } from "./engine.js";
@@ -466,6 +472,16 @@ export class ReplayRunner {
         {};
       for (const side of SIDES) {
         const s = sides[side];
+        // The threat model this side's round would read: the repository's on
+        // the base, else the profile's — none when the side runs no
+        // security-family lens (dispatch's `securityInputsFor`).
+        const threatModel = SECURITY_FAMILY.some((lens) => lensEnabled(s.cfg.lenses, lens))
+          ? resolveThreatModel({
+              readRepo: () => tree.threatModel ?? null,
+              readProfile: () => s.threatModel,
+            })
+          : null;
+        const excerpt = threatModel !== null ? renderThreatModelExcerpt(threatModel) : null;
         const { pass_plan } = buildPassPlan(
           s.cfg,
           tree.files,
@@ -474,6 +490,7 @@ export class ReplayRunner {
           s.heuristics,
           guides,
           findCiLinters(tree.root),
+          { threatModel },
         );
         for (const row of pass_plan) {
           const text = s.agentText(row.agent);
@@ -490,6 +507,9 @@ export class ReplayRunner {
             tier: row.tier,
             ...(row.why ? { why: row.why } : {}),
             ...(row.focus ? { focus: row.focus } : {}),
+            ...(excerpt !== null && SECURITY_FAMILY.includes(row.lens)
+              ? { threat_model: excerpt }
+              : {}),
           };
           const prompt = replayLensPrompt(pr, tree, lensRow);
           const key = caseKey(text, prompt);

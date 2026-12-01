@@ -77,6 +77,9 @@ export interface ReplayTree {
   diffLines: number;
   files: PrFileEntry[];
   lines(path: string): number | null;
+  /** The repository's own threat model (`.qcr/threat-model.md`) on `base`,
+   * as a round reads it from its base; null or absent: none there. */
+  threatModel?: string | null;
 }
 
 export { parseUnifiedDiff } from "@quickchatai/pi-quickreview/src/unifieddiff.js";
@@ -194,6 +197,9 @@ export interface LensRow {
   why?: string;
   /** A sweep row's files. */
   focus?: string[];
+  /** The threat model a security-family row reads (`renderThreatModelExcerpt`),
+   * as a round's task carries it. */
+  threat_model?: string;
 }
 
 function clip(text: string, max: number): string {
@@ -271,6 +277,7 @@ export function replayLensPrompt(pr: ReplayPr, tree: ReplayTree, row: LensRow): 
     `REPLAY — ${row.lens} at ${row.tier}.`,
     ...prHeader(pr, tree),
     ...(row.why ? ["", `Why this lens is in the plan: ${row.why}`] : []),
+    ...(row.threat_model ? ["", "## Threat model", "", row.threat_model] : []),
     ...(row.focus && row.focus.length > 0
       ? [
           "",
