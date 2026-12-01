@@ -230,11 +230,12 @@ export function policeBenchOutput(args: {
     typeof args.record === "object" && args.record !== null && !Array.isArray(args.record)
       ? (structuredClone(args.record) as Record<string, unknown>)
       : null;
-  const entries: Array<Record<string, unknown>> = Array.isArray(record?.["findings"])
-    ? (record["findings"] as unknown[]).filter(
-        (e): e is Record<string, unknown> => typeof e === "object" && e !== null,
-      )
-    : [];
+  // The entries `recordPostsPartialChain` read, the legacy `candidates`
+  // spelling included; written back as `findings`, as the renderer shapes them.
+  const entries: Array<Record<string, unknown>> = (
+    (record && recordEntries(record)) ??
+    []
+  ).filter((e): e is Record<string, unknown> => typeof e === "object" && e !== null);
   const posted = entries.filter((e) => entryDisposition(e) === "posted");
   const keys = recordPostingKeys(entries);
 
