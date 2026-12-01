@@ -34,6 +34,7 @@ import { opsDay } from "../eod.js";
 import { snapshotHeartbeat } from "../heartbeat.js";
 import type {
   PrStateRow,
+  ReviewFailureRow,
   SlackCooldownRow,
   SlackReopeningRow,
   SlackPostKind,
@@ -241,15 +242,24 @@ export function scanNotPickedUp(
 }
 
 /**
- * The announcement an open incident's alert was made with, from the stage the
- * incident records: the round deadline and a malformed verdict open incidents
- * of their own (verdicts.ts records them as `round_deadline` and
- * `malformed_verdict`); every other stage is an exhausted recovery.
+ * The announcement an open incident's alert is made with, chosen as
+ * verdicts.ts chooses it: an incident waiting on its automatic retry is
+ * FAILED_LOUD whatever its stage; otherwise the round deadline and a
+ * malformed verdict open incidents of their own (recorded as `round_deadline`
+ * and `malformed_verdict`), and every other stage is an exhausted recovery.
  */
-export function incidentAnnouncementKind(stage: string): AnomalyAnnouncement["kind"] {
-  if (stage === "round_deadline") return "overdue";
-  if (stage === "malformed_verdict") return "malformed";
+export function incidentAnnouncementKind(
+  failure: Pick<ReviewFailureRow, "stage" | "next_action">,
+): AnomalyAnnouncement["kind"] {
+  if (failure.next_action === "retry_wait") return "failed_loud";
+  if (failure.stage === "round_deadline") return "overdue";
+  if (failure.stage === "malformed_verdict") return "malformed";
   return "failed_loud";
+}
+
+/** An open incident's episode: what its Slack message must currently say is owed. */
+function incidentEpisodeKey(failure: Pick<ReviewFailureRow, "incident_id" | "reopen_epoch">) {
+  return `${failure.incident_id}@${failure.reopen_epoch ?? 0}`;
 }
 
 export class SlackAnnouncer implements DispatchAnnouncer, VerdictAnnouncer {
@@ -261,6 +271,12 @@ export class SlackAnnouncer implements DispatchAnnouncer, VerdictAnnouncer {
    * once. Keyed on the recovery, not the incident: a reopened-then-recovered
    * incident is a new recovery and owes its own correction. */
   private readonly correctedIncidents = new Set<string>();
+  /** Open incidents' episodes (`incident_id@reopen_epoch`) whose message Slack
+   * ACCEPTED as saying work is owed in this process: the alert posted in that
+   * episode, or its reopening edit. A reopened incident missing here is
+   * re-announced by the heartbeat; a restart forgets the set and re-applies
+   * the (identical) edit once. */
+  private readonly announcedEpisodes = new Set<string>();
   /** Ledger keys this process claimed — an unsettled claim it did not make
    * is a previous run's, interrupted mid-post. */
   /** Idem keys whose post request is awaiting Slack's answer in this process. */
@@ -623,13 +639,18 @@ export class SlackAnnouncer implements DispatchAnnouncer, VerdictAnnouncer {
     // An anomaly is a genuine escalation: it may spend the day's one bypass.
     const admitted = this.announcementAllowed(cause, a.pr, true);
     if (!admitted) return;
-    await this.post({
+    const ts = await this.post({
       idemKey: a.incident_id ?? `${cause}:${a.pr}:${a.round_no}`,
       kind: "announce",
       hourCapped: admitted,
       pr: a.pr,
       text,
     });
+    if (ts && a.incident_id) {
+      const failure = this.deps.store.openReviewFailure(a.pr);
+      if (failure?.incident_id === a.incident_id)
+        this.announcedEpisodes.add(incidentEpisodeKey(failure));
+    }
   }
 
   private async retryReopening(owed: SlackReopeningRow): Promise<void> {
@@ -654,7 +675,10 @@ export class SlackAnnouncer implements DispatchAnnouncer, VerdictAnnouncer {
       () => current() && causePolicy(cfg, owed.cause).enabled,
       owed.channel,
     );
-    if (edited) store.clearSlackReopening(owed.incident_id, owed.generation);
+    if (edited) {
+      store.clearSlackReopening(owed.incident_id, owed.generation);
+      this.announcedEpisodes.add(`${owed.incident_id}@${owed.episode}`);
+    }
   }
 
   /** An anomaly's policy cause and its message, chosen once by its kind. */
@@ -895,20 +919,30 @@ export class SlackAnnouncer implements DispatchAnnouncer, VerdictAnnouncer {
    * ledger's whole point. It is logged once per process instead.
    *
    * The re-post says what the original would have said: the incident's
-   * recorded stage names its cause (`incidentAnnouncementKind`).
+   * recorded stage and next action name its cause (`incidentAnnouncementKind`).
+   *
+   * A REOPENED incident whose message a recovery corrected is owed its
+   * reopening too: when no edit or post in its current episode was accepted
+   * in this process and none is queued, `anomaly` edits the message back to
+   * owed (the same edit a reopening announcement makes).
    */
   private owedIncidentAlerts(): AnomalyAnnouncement[] {
     const { store, cfg } = this.deps;
     let open;
+    let queuedReopenings;
     try {
       open = store.openReviewFailures();
+      queuedReopenings = new Set(store.owedSlackReopenings().map((r) => r.incident_id));
     } catch (err) {
       this.log("slack: open incidents unreadable — owed alerts not checked", err);
       return [];
     }
+    const live = new Set(open.map(incidentEpisodeKey));
+    for (const key of this.announcedEpisodes)
+      if (!live.has(key)) this.announcedEpisodes.delete(key);
     const owed: AnomalyAnnouncement[] = [];
     for (const failure of open) {
-      const kind = incidentAnnouncementKind(failure.stage);
+      const kind = incidentAnnouncementKind(failure);
       // A round-less incident (a failed wake's) is announced as FAILED_LOUD
       // and owed like any other; a round-less one of another kind stays
       // silent, as `anomaly` keeps it.
@@ -916,13 +950,25 @@ export class SlackAnnouncer implements DispatchAnnouncer, VerdictAnnouncer {
       const id = failure.incident_id;
       const post = store.slackPost(id);
       if (post?.ok === 1) {
-        if (!post.ts && !this.inFlight.has(id) && !this.ambiguousIncidents.has(id)) {
-          this.ambiguousIncidents.add(id);
-          this.log(
-            `slack: the alert for ${id} (#${failure.pr}) may or may not have posted — not re-posted (${post.error ?? "no answer"})`,
-          );
+        if (!post.ts) {
+          if (!this.inFlight.has(id) && !this.ambiguousIncidents.has(id)) {
+            this.ambiguousIncidents.add(id);
+            this.log(
+              `slack: the alert for ${id} (#${failure.pr}) may or may not have posted — not re-posted (${post.error ?? "no answer"})`,
+            );
+          }
+          continue;
         }
-        continue;
+        // Episode 0 was never recovered, so its message was never corrected.
+        // A PR announcement still running in this process may yet say the
+        // episode: the next heartbeat looks again.
+        if (
+          (failure.reopen_epoch ?? 0) === 0 ||
+          this.announcedEpisodes.has(incidentEpisodeKey(failure)) ||
+          queuedReopenings.has(id) ||
+          this.announcements.has(failure.pr)
+        )
+          continue;
       }
       owed.push({
         pr: failure.pr,
@@ -990,12 +1036,15 @@ export class SlackAnnouncer implements DispatchAnnouncer, VerdictAnnouncer {
       if (edited) this.correctedIncidents.add(recoveryKey(recovered));
     }
     const recovered = recoveries[0];
+    const openFailures = store.openReviewFailures();
+    const retrying = openFailures.filter((f) => f.next_action === "retry_wait").length;
     const text = heartbeatMessage({
       refreshed_at: refreshedAt.toISOString(),
       running: store.runningRounds().length,
       max_concurrent: cfg.daemon.max_concurrent_rounds,
       queued: store.allPrs().filter((p) => p.state === "queued" && !p.paused).length,
-      failed_loud: store.openReviewFailures().length,
+      failed_loud: openFailures.length - retrying,
+      retrying,
       ...(recovered ? { recovered_incident: recovered.incident_id } : {}),
       dry_run: cfg.dry_run,
     });

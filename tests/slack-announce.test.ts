@@ -677,6 +677,40 @@ describe("pinned heartbeat", () => {
     });
   });
 
+  it("the pinned heartbeat never says a review retrying on its own needs u", async () => {
+    store.upsertPr({
+      number: 5413,
+      state: "reviewing",
+      head_sha: "abc",
+      title: "PR",
+      author: "alice",
+      trigger_ts: null,
+      stale_recheck: 0,
+      migration_gate: 0,
+    });
+    const roundId = store.startRound(5413, "first", ["pass-baseline"], 75);
+    store.openReviewFailure({
+      pr: 5413,
+      command_id: "cmd-5413",
+      round_id: roundId,
+      round_no: 1,
+      head_sha: "abc",
+      stage: "provider_unavailable",
+      detail: "429",
+      attempts: 2,
+      retry_cap: 2,
+    });
+    store.db
+      .prepare(
+        "UPDATE review_failures SET next_action='retry_wait', next_retry_at='2026-08-17T09:45:00.000Z' WHERE pr=5413",
+      )
+      .run();
+    await announcer().heartbeat();
+    const pinned = slack.posts.find((post) => post.text.startsWith("💓"));
+    expect(pinned?.text).toContain("PIPELINE FAILED · 1 review retrying automatically");
+    expect(pinned?.text).not.toContain("needs u");
+  });
+
   // MUTATION: drop the retry_wait branch from anomalyMessage's failed_loud case —
   // the message tells the operator to press u for a failure that retries itself; this fails.
   it("a FAILED_LOUD incident waiting on its automatic retry says when, and that u need not wait", async () => {
@@ -856,6 +890,27 @@ describe("pinned heartbeat", () => {
       expect(store.slackPost(ID)).toMatchObject({ ok: 1 });
     });
 
+    // verdicts.ts announces an overdue incident on the automatic retry ladder
+    // as FAILED_LOUD; the re-post is owed under that switch, not round.overdue.
+    it("an overdue incident waiting on its automatic retry is owed under review.failed_loud", async () => {
+      openIncident("round_deadline");
+      store.db
+        .prepare(
+          "UPDATE review_failures SET next_action='retry_wait', next_retry_at='2026-08-17T09:45:00.000Z' WHERE pr=5420",
+        )
+        .run();
+      cfg.slack.policy.causes["review.failed_loud"] = { enabled: false, cooldown_min: 0 };
+      cfg.slack.policy.causes["round.overdue"] = { enabled: true, cooldown_min: 0 };
+      await announcer().heartbeat();
+      expect(slack.posts.filter((p) => p.text.includes("#5420"))).toEqual([]);
+
+      cfg.slack.policy.causes["review.failed_loud"] = { enabled: true, cooldown_min: 0 };
+      await announcer().heartbeat();
+      const posted = slack.posts.filter((p) => p.text.includes("#5420"));
+      expect(posted).toHaveLength(1);
+      expect(posted[0]!.text).toContain("Automatic retry at 09:45Z");
+    });
+
     // MUTATION: restore `if (failure.round_no === null) continue` in
     // owedIncidentAlerts — a failed wake's lost alert is never posted again;
     // this fails.
@@ -954,6 +1009,23 @@ describe("pinned heartbeat", () => {
       deadline_min: 75,
       incident_id: "review-failure:cmd-5410",
     };
+
+    it("repairs a reopening whose announcement was lost: the heartbeat edits the message back to owed, once", async () => {
+      const a = announcer();
+      const ts = await recoveredIncident(a);
+      await a.heartbeat();
+      const incidentEdits = () => slack.updates.filter((update) => update.ts === ts);
+      expect(incidentEdits().at(-1)?.text).toContain("recovered via");
+      at("2026-08-17T09:02:00.000Z");
+      // The incident reopens; its announcement never runs (it died with a
+      // process, or the call was lost).
+      reopenFailure();
+      await a.heartbeat();
+      expect(incidentEdits().at(-1)?.text).toContain("work is still owed");
+      const edits = incidentEdits().length;
+      await a.heartbeat();
+      expect(incidentEdits()).toHaveLength(edits);
+    });
 
     it("honours the cause switch before editing a reopened incident", async () => {
       const a = announcer();

@@ -275,7 +275,9 @@ export function causeMessage(cfg: Config, m: CauseMessageInput): string {
 }
 
 /** The pinned liveness message. Its staleness IS the signal, so it carries the
- * instant it was last refreshed. */
+ * instant it was last refreshed. Open FAILED_LOUD incidents are counted in two
+ * parts: `failed_loud` waits for the operator's u, `retrying` waits on its
+ * scheduled automatic retry. */
 export function heartbeatMessage(m: {
   refreshed_at: string;
   running: number;
@@ -283,11 +285,17 @@ export function heartbeatMessage(m: {
   queued: number;
   dry_run: boolean;
   failed_loud?: number;
+  retrying?: number;
   recovered_incident?: string;
 }): string {
+  const reviews = (n: number) => `${n} review${n === 1 ? "" : "s"}`;
+  const failed = [
+    ...(m.failed_loud ? [`${reviews(m.failed_loud)} needs u`] : []),
+    ...(m.retrying ? [`${reviews(m.retrying)} retrying automatically`] : []),
+  ];
   return (
     `💓 review daemon alive — ${isoSeconds(m.refreshed_at)} · ${m.running}/${m.max_concurrent} rounds running · ` +
-    `${m.queued} queued${m.failed_loud ? ` · ⛔ PIPELINE FAILED · ${m.failed_loud} review${m.failed_loud === 1 ? "" : "s"} needs u` : ""}` +
+    `${m.queued} queued${failed.length > 0 ? ` · ⛔ PIPELINE FAILED · ${failed.join(" · ")}` : ""}` +
     `${m.recovered_incident ? ` · ✓ recovered ${m.recovered_incident}` : ""}${m.dry_run ? " · DRY-RUN" : ""}`
   );
 }

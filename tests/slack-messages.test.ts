@@ -309,6 +309,37 @@ describe("unprompted causes", () => {
     );
   });
 
+  it("renders the heartbeat's operator-held and automatically retrying reviews apart", () => {
+    expect(
+      messages.heartbeatMessage({
+        refreshed_at: "2026-08-17T09:00:00.000Z",
+        running: 1,
+        max_concurrent: 2,
+        queued: 3,
+        dry_run: false,
+        failed_loud: 1,
+        retrying: 2,
+      }),
+    ).toBe(
+      "💓 review daemon alive — 2026-08-17T09:00:00Z · 1/2 rounds running · 3 queued · " +
+        "⛔ PIPELINE FAILED · 1 review needs u · 2 reviews retrying automatically",
+    );
+    expect(
+      messages.heartbeatMessage({
+        refreshed_at: "2026-08-17T09:00:00.000Z",
+        running: 0,
+        max_concurrent: 2,
+        queued: 1,
+        dry_run: false,
+        failed_loud: 0,
+        retrying: 1,
+      }),
+    ).toBe(
+      "💓 review daemon alive — 2026-08-17T09:00:00Z · 0/2 rounds running · 1 queued · " +
+        "⛔ PIPELINE FAILED · 1 review retrying automatically",
+    );
+  });
+
   it("still renders the v1-OFF causes, so flipping the config flag is enough", () => {
     for (const input of [
       { cause: "reconcile.storm", corrections: 9, window_min: 30 },
