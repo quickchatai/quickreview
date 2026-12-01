@@ -394,7 +394,11 @@ function caseOf(raw: unknown, where: string): BenchCase {
   return c;
 }
 
-const FINDING_KEY_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+/** A finding key as production's parser issues it (findingkey.ts
+ * `findingRecordKey`): the session's own trimmed `id`/`key`, or the fallback
+ * `<lens>@<path>:<line>#<index>`. It is one line of the prompt's
+ * prior-findings block, so it is trimmed and holds no control character. */
+const FINDING_KEY_RE = /^(?!\s)[^\p{Cc}]+(?<!\s)$/u;
 const LENS_ID_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
 /** Validate BenchCase.followup as shapes: the previous head reaches a git
