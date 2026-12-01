@@ -1275,7 +1275,23 @@ describe("installation pages", () => {
     expect(await findInstallation(fetchPage, API, "app-jwt", "acme")).toEqual({
       status: "found",
       id: 4242,
+      first: { id: 0, login: "other-0" },
     });
     expect(pages).toEqual([1, 2]);
+  });
+
+  // MUTATION: verify the owner's installation without comparing it with the listing's first — this fails.
+  it("an App on several accounts verifies only when the owner's installation is the daemon's", async () => {
+    landCredentials();
+    const labels = new Set<string>(Object.values(DEFAULT_LABELS));
+    const other = { id: 5, account: { login: "other" } };
+    const acme = { id: 77, account: { login: "acme" } };
+    const s = ghState({ labels, installations: [other, acme] });
+    const report = await verifyOnly(s);
+    expect(report.ok).toBe(false);
+    expect(detail(report.checks, "daemon installation")).toMatch(/installation 5 on other/);
+    expect(s.calls.some((c) => c.endsWith("/access_tokens"))).toBe(false);
+    // the owner's installation first in the listing is the daemon's own: verified
+    expect((await verifyOnly(ghState({ labels, installations: [acme, other] }))).ok).toBe(true);
   });
 });

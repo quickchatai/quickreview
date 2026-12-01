@@ -796,8 +796,17 @@ export async function convertManifestCode(
   };
 }
 
+/** The listing's first installation: the one the daemon's token minter
+ * serves (packages/pi-plugin/src/githubAuth.ts `resolveInstallationId`). */
+export interface FirstInstallation {
+  id: number | null;
+  login: string;
+}
+
 export type InstallationLookup =
-  { status: "found"; id: number } | { status: "none" } | { status: "error"; detail: string };
+  | { status: "found"; id: number; first: FirstInstallation }
+  | { status: "none" }
+  | { status: "error"; detail: string };
 
 /** The App's own installation listing (App JWT, never a user token). */
 export async function findInstallation(
@@ -807,6 +816,7 @@ export async function findInstallation(
   owner: string,
 ): Promise<InstallationLookup> {
   const seen = new Set<string>();
+  let first: FirstInstallation | null = null;
   for (let page = 1; page <= 100; page++) {
     const r = await api(
       fetchFn,
@@ -820,8 +830,14 @@ export async function findInstallation(
     if (!Array.isArray(r.body))
       return { status: "error", detail: "GET /app/installations returned an unreadable page" };
     const list = r.body as Array<{ id?: number; account?: { login?: string } }>;
+    if (first === null && list[0])
+      first = {
+        id: typeof list[0].id === "number" ? list[0].id : null,
+        login: list[0].account?.login ?? "",
+      };
     const match = list.find((i) => (i.account?.login ?? "").toLowerCase() === owner.toLowerCase());
-    if (match && typeof match.id === "number") return { status: "found", id: match.id };
+    if (match && typeof match.id === "number")
+      return { status: "found", id: match.id, first: first ?? { id: match.id, login: owner } };
     if (list.length < 100) return { status: "none" };
     const signature = JSON.stringify(list.map((i) => i.id).sort((a, b) => (a ?? 0) - (b ?? 0)));
     if (seen.has(signature))
@@ -1185,6 +1201,20 @@ export function githubAppStep(opts: GithubAppStepOptions = {}): OnboardingStep {
         detail:
           `the App is not installed on "${r.repo.owner}" yet — open the App's page, choose Install App, pick ${r.repo.owner}, ` +
           `select "Only select repositories" and add ${r.repo.name}, then run this step again`,
+      });
+      return checks;
+    }
+    // The daemon mints its token for the listing's first installation, so an
+    // App installed on several accounts works only when that one is the owner's.
+    if (found.first.id !== found.id) {
+      checks.push({
+        name: "daemon installation",
+        ok: false,
+        detail:
+          `the App is installed on ${r.repo.owner} (installation ${found.id}), but auto-review uses the App's first ` +
+          `installation, installation ${found.first.id ?? "with no id"} on ${found.first.login || "an unnamed account"}, ` +
+          `which cannot reach ${r.repo.owner}/${r.repo.name}. Uninstall the App from the other accounts, or create an ` +
+          "App for this repository alone, then run this step again.",
       });
       return checks;
     }
