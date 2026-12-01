@@ -254,12 +254,13 @@ older one is noted, not refused),
 `docker --version` and `docker compose version`, asks the registry whether the
 release image can be pulled, and captures your user id. The uid matters: the
 containers run as it, so they can read the 0600 files you own in the secrets
-directory. If you change user between here and the bring-up, this step goes red
-again on the next verification.
+directory. Root (uid 0) is refused: a daemon started as root drops to its own run
+uid, which cannot read the files root owns. If you change user between here and
+the bring-up, this step goes red again on the next verification.
 
 The registry question is a note, not a failure: an image it cannot reach (most
-often a `QCR_VERSION` no release carries) shows up here with its fix, but only the laptop route pulls the image — the server route
-builds on the server — and preflight runs before you have chosen. Bring-up's pull
+often a `QCR_VERSION` no release carries) shows up here with its fix, but only the laptop route pulls the image from this
+machine — the server route pulls it on the server, at its deploy — and preflight runs before you have chosen. Bring-up's pull
 is the hard gate and carries the same fix.
 
 Where the wizard runs inside the image there is no Docker, and never will be

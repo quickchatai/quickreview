@@ -363,7 +363,7 @@ console.log(JSON.stringify({provider:dense?.provider,model:dense?.model,dimensio
     ok: matches,
     detail: matches
       ? "the active embedder matches config.toml"
-      : "the active embedder differs from config.toml — run bring-up (or inventory and a rebuild on the server route) before claiming the change delivered",
+      : "the active embedder differs from config.toml — run bring-up (or the inventory step and a release on the server route) before claiming the change delivered",
   };
 }
 
