@@ -458,6 +458,32 @@ describe("profile write tools: validate, diff, commit", () => {
     expect(good.check.summary.lenses).toEqual({ "pass-security": { effort: "high" } });
   });
 
+  // MUTATION: drop the loadProfileSecurity, loadProfileStateMachines or
+  // applyProfileOverlays call from checkProfile — this fails.
+  it("the validate tool runs every loader the boot runs: [security], [state_machines], the threat model and the family overlays", () => {
+    liveConfig("acme");
+    const refused = (toml: string, why: RegExp): void => {
+      write(join(profileDir("acme"), "profile.toml"), `extends = "default"\n${toml}`);
+      const r = engine().profileValidate();
+      if (!("check" in r)) throw new Error("expected a check");
+      expect(r.check.ok, toml).toBe(false);
+      if (!r.check.ok) expect(r.check.errors.join("\n")).toMatch(why);
+    };
+    refused('[security]\nlabel = "x"\n', /\[security\] label is config\.toml only/);
+    refused('[state_machines]\ntriggers = "loud"\n', /\[state_machines\] triggers/);
+    refused(
+      "[security]\nonly = true\n[state_machines]\nonly = true\n",
+      /\[security\] only and \[state_machines\] only are both true/,
+    );
+    write(join(profileDir("acme"), "profile.toml"), 'extends = "default"\n');
+    mkdirSync(join(profileDir("acme"), "threat-model.md"), { recursive: true });
+    const unreadable = engine().profileValidate();
+    if (!("check" in unreadable)) throw new Error("expected a check");
+    expect(unreadable.check.ok).toBe(false);
+    if (!unreadable.check.ok)
+      expect(unreadable.check.errors.join("\n")).toMatch(/cannot read .*threat-model\.md/);
+  });
+
   it("status says setup is owed while no profile of the install's own is in use", () => {
     liveConfig("");
     const none = engine().profileStatus();
