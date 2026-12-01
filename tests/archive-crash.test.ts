@@ -549,6 +549,45 @@ describe("interference (acceptance 4)", () => {
     },
   );
 
+  it(
+    "an operator takeover granted before the unlink phase: zero unlinks — its pi writes the transcript",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const f = fixture();
+      const a = onArchiver(
+        f,
+        {},
+        {
+          step: (name) => {
+            if (name !== "before_unlink") return;
+            const g = f.store.grantHostLease({
+              pr: f.pr,
+              kind: "takeover",
+              token: "tok",
+              commandId: "takeover-tok",
+              holder: "operator",
+              at: new Date(f.clock.ms).toISOString(),
+            });
+            expect(g.ok).toBe(true);
+          },
+        },
+      );
+      try {
+        await a.tick();
+        for (const rel of [...f.transcripts, ...f.small])
+          expect(readFileSync(join(f.root, rel)).equals(f.bytes.get(rel)!), rel).toBe(true);
+        expect(manifestOf(f).entries.some((e) => e.source_removed_at || e.sources_removed_at)).toBe(
+          false,
+        );
+        expect(archiveRow(f.store, f.pr)?.state).toBe("archiving");
+        expect(a.status().files).toMatchObject({ removed: 0 });
+        expect(a.status().held_prs!.first).toContainEqual({ pr: f.pr, reason: "host_lease" });
+      } finally {
+        a.stop();
+      }
+    },
+  );
+
   for (const [what, reason] of [
     ["a worker of the PR came alive", "worker_alive"],
     ["a wake was dropped into its inject dir", "pending_inject"],
