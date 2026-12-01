@@ -33,13 +33,17 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
+  type Dirent,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, relative, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { writeAtomic } from "../channelfs.js";
 import { parse as parseToml } from "smol-toml";
 import { parseConfig, type Config, type ScanConfig } from "../config.js";
@@ -465,11 +469,11 @@ export function checkStaged(home: ProfileHome, name: string, files: ProfileFiles
     const src = join(realHome, PROFILES_DIR);
     // A plain copy (a dangling link or a loop elsewhere under profiles/ must
     // not break staging), from the resolved root so profiles/ itself is never
-    // a link. A copied symlink still points into the LIVE tree (cpSync even
-    // rewrites a relative target to an absolute one), so every link on the
-    // path of a candidate write is cut first — see `unlinkWritePath`.
-    if (existsSync(src))
-      cpSync(realpathSync(src), join(scratch, PROFILES_DIR), { recursive: true });
+    // a link. A copied link that led inside profiles/ leads to the same place
+    // in the copy (`copyTree`); one that leads out of it still points into
+    // the LIVE tree, so every link on the path of a candidate write is cut
+    // first — see `unlinkWritePath`.
+    if (existsSync(src)) copyTree(realpathSync(src), join(scratch, PROFILES_DIR), [src]);
     const root = join(scratch, PROFILES_DIR);
     const dir = join(root, assertPathSegment("profile", name));
     for (const [rel, text] of Object.entries(files)) {
@@ -490,6 +494,52 @@ export function checkStaged(home: ProfileHome, name: string, files: ProfileFiles
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
+}
+
+/**
+ * Copy the tree `from` to `to`, links as links (a dangling one or a loop is
+ * never followed), then point every copied link that led inside `from` (or
+ * an `alias` spelling of it) at the same place inside `to`. cpSync turns a
+ * relative link target into an absolute path in the source tree, so without
+ * this a profile's own link — a guide kept in a subdirectory — would resolve
+ * into the live tree and fail the guide's stay-inside-the-profile rule there.
+ * A link leading outside `from` keeps its target.
+ */
+export function copyTree(from: string, to: string, aliases: readonly string[] = []): void {
+  cpSync(from, to, { recursive: true });
+  const roots = [...new Set([from, ...aliases])];
+  const inside = (root: string, path: string): string | null => {
+    const rel = relative(root, path);
+    return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
+      ? rel
+      : null;
+  };
+  const walk = (dir: string): void => {
+    let entries: Dirent[];
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      const at = join(dir, e.name);
+      if (e.isDirectory()) {
+        walk(at);
+        continue;
+      }
+      if (!e.isSymbolicLink()) continue;
+      // Where the link led from its place in the source tree.
+      const led = resolve(dirname(join(from, relative(to, at))), readlinkSync(at));
+      for (const root of roots) {
+        const rel = inside(root, led);
+        if (rel === null) continue;
+        rmSync(at, { force: true });
+        symlinkSync(join(to, rel), at);
+        break;
+      }
+    }
+  };
+  walk(to);
 }
 
 /**
@@ -518,7 +568,7 @@ export function unlinkWritePath(root: string, rel: string): void {
       target = null;
     }
     rmSync(at, { force: true });
-    if (i < parts.length - 1 && target !== null) cpSync(target, at, { recursive: true });
+    if (i < parts.length - 1 && target !== null) copyTree(target, at);
   }
 }
 

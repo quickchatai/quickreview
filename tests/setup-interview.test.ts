@@ -610,6 +610,36 @@ describe("profile write tools: validate, diff, commit", () => {
     expect(r.written).toBe(false);
   });
 
+  // MUTATION: drop the re-pointing walk from copyTree (a bare cpSync) — this fails.
+  it("staging an unrelated edit keeps a style guide linked inside its own profile: the link resolves in the scratch copy", () => {
+    liveConfig("acme");
+    const guided = 'extends = "default"\n\n[lenses.pass-style]\nguide = "style-guide.md"\n';
+    const guide = "# House style\n\nKeep functions short.\n";
+    // a relative link, and an absolute one, to a guide kept in a subdirectory
+    for (const target of [
+      join("guides", "house.md"),
+      join(profileDir("acme"), "guides", "house.md"),
+    ]) {
+      rmSync(profileDir("acme"), { recursive: true, force: true });
+      write(join(profileDir("acme"), "guides", "house.md"), guide);
+      write(join(profileDir("acme"), "profile.toml"), guided);
+      symlinkSync(target, join(profileDir("acme"), "style-guide.md"));
+      const live = engine().profileValidate();
+      if (!("check" in live)) throw new Error("expected a check");
+      expect(live.check.ok, target).toBe(true);
+      const r = applied(engine().profileApply({ priorities: { security: "critical" } }));
+      expect(r.summary.lenses["pass-style"]).toMatchObject({ guide: "style-guide.md" });
+    }
+    // the whole profile directory linked into dotfiles, its guide linked inside it
+    rmSync(profileDir("acme"), { recursive: true, force: true });
+    write(join(dir, "dotfiles", "acme", "guides", "house.md"), guide);
+    write(join(dir, "dotfiles", "acme", "profile.toml"), guided);
+    symlinkSync(join("guides", "house.md"), join(dir, "dotfiles", "acme", "style-guide.md"));
+    symlinkSync(join(dir, "dotfiles", "acme"), profileDir("acme"));
+    applied(engine().profileApply({ priorities: { security: "critical" } }));
+    expect(readFileSync(join(dir, "dotfiles", "acme", "profile.toml"), "utf8")).toBe(guided);
+  });
+
   it("two changing writes in the same instant ask for two commits, never one reused id", () => {
     liveConfig("acme");
     const a = applied(
