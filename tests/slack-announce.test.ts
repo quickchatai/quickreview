@@ -249,6 +249,26 @@ describe("root-on-first-event (DP-2a)", () => {
     });
   });
 
+  it("a later round at the head the previous round reviewed never claims a push", async () => {
+    queuedPr(5263);
+    const a = announcer();
+    store.startRound(5263, "first", ["pass-baseline"], 45, { head_sha: round.head_sha });
+    await a.roundStarted(round);
+    // CI went green at the same head: the withheld approval's retry round.
+    store.startRound(5263, "re-review", ["pass-baseline"], 45, { head_sha: round.head_sha });
+    await a.roundStarted({ ...round, round_no: 2, round_type: "re-review" });
+    expect(slack.posts[1]!.text).toBe("🔄 round 2 started — same commit, rechecking (`abcdef1`)");
+    // A head that did move still says so.
+    store.startRound(5263, "re-review", ["pass-baseline"], 45, { head_sha: "fedcba9876543210" });
+    await a.roundStarted({
+      ...round,
+      round_no: 3,
+      round_type: "re-review",
+      head_sha: "fedcba9876543210",
+    });
+    expect(slack.posts[2]!.text).toBe("🔄 round 3 started — you pushed new commits (`fedcba9`)");
+  });
+
   it("a replayed round 1 says nothing at all — never a 🔄 line for the first round", async () => {
     const a = announcer();
     await a.roundStarted(round);

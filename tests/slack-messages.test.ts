@@ -232,6 +232,9 @@ describe("re-round, pre-flag, superseded", () => {
       reRoundMessage({ round_no: 4, reason: { kind: "re_requested" }, head_sha: "0123456789" }),
     ).toBe("🔄 round 4 started — re-requested review (`0123456`)");
     expect(
+      reRoundMessage({ round_no: 4, reason: { kind: "same_head" }, head_sha: "0123456789" }),
+    ).toBe("🔄 round 4 started — same commit, rechecking (`0123456`)");
+    expect(
       reRoundMessage({
         round_no: 5,
         reason: { kind: "rerun", requested_by: "mhale" },

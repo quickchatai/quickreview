@@ -519,8 +519,19 @@ export class SlackAnnouncer implements DispatchAnnouncer, VerdictAnnouncer {
         }),
       });
     } else if (a.round_no > 1 && this.lifecycleEnabled(LIFECYCLE_CAUSES.reRound)) {
+      // A push is claimed only when the head moved since the previous round's.
+      const previous = store
+        .roundsFor(a.pr)
+        .filter((r) => r.round_no < a.round_no && r.head_sha)
+        .at(-1);
+      const sameHead = previous?.head_sha?.toLowerCase() === a.head_sha.toLowerCase();
       const reason: ReRoundReason =
-        a.reason ?? (a.round_type === "staleness" ? { kind: "base_moved" } : { kind: "pushed" });
+        a.reason ??
+        (a.round_type === "staleness"
+          ? { kind: "base_moved" }
+          : sameHead
+            ? { kind: "same_head" }
+            : { kind: "pushed" });
       await this.post({
         idemKey: `reround:${a.pr}:${a.round_no}`,
         kind: "announce",

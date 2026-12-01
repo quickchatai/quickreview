@@ -160,10 +160,13 @@ export function verdictMessage(cfg: Config, m: VerdictMessageInput): string {
   return lines.join("\n");
 }
 
-/** Why a later round started. The `re-run by` variant carries the operator. */
+/** Why a later round started. The `re-run by` variant carries the operator.
+ * `same_head`: the head the previous round reviewed (a CI-green retry of a
+ * withheld approval, a reply, a recovery) — never a push. */
 export type ReRoundReason =
   | { kind: "pushed" }
   | { kind: "base_moved" }
+  | { kind: "same_head" }
   | { kind: "re_requested" }
   | { kind: "rerun"; requested_by: string };
 
@@ -173,6 +176,8 @@ export function reRoundReasonText(reason: ReRoundReason): string {
       return "you pushed new commits";
     case "base_moved":
       return "base moved, rechecking";
+    case "same_head":
+      return "same commit, rechecking";
     case "re_requested":
       return "re-requested review";
     case "rerun":
