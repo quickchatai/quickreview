@@ -680,6 +680,68 @@ describe("a named note is created at exactly its address, or found there", () =>
     expect(res.ok).toBe(true);
     expect([...server.files.keys()][0]).toMatch(/\/experiences\/20261006T100000-[0-9a-f]{8}\.md$/);
   });
+
+  // MUTATION: take `unchanged` as success for an unnamed note too — the
+  // second note reports "already present" and one entry stands for two.
+  it("an unnamed note never takes identical bytes already at its address — it lands under a fresh name", async () => {
+    const first = await store.apply({ op: "note", text: "#x the same words" });
+    const second = await store.apply({ op: "note", text: "#x the same words" });
+    expect(first.ok).toBe(true);
+    expect(second.ok).toBe(true);
+    expect(second.unchanged).toBeUndefined();
+    expect(second.uri).not.toBe(first.uri);
+    expect(server.files.size).toBe(2);
+  });
+
+  // MUTATION: return the failure of a write whose answer was lost as it
+  // stands — the note that landed reads as failed, and the unknown one names
+  // no address.
+  it("an unnamed note whose answer was lost is read back: landed, absent, or unknown at its address", async () => {
+    const storeOver = (fetchFn: HttpFetch) =>
+      new OpenVikingStore({
+        client: client(server, { fetchFn }).client,
+        now: () => new Date("2026-10-06T10:00:00Z"),
+      });
+    const isBatch = (url: string) => new URL(url).pathname === "/api/v1/content/batch-write";
+    const badGateway = () =>
+      json(502, { status: "error", error: { code: "BAD_GATEWAY", message: "forward dropped it" } });
+
+    // It committed, and the answer was lost.
+    let lose = true;
+    const losing: HttpFetch = async (url, init) => {
+      if (!lose || !isBatch(url)) return server.fetch(url, init);
+      lose = false;
+      await server.fetch(url, init);
+      const e = new Error("The operation was aborted due to timeout");
+      e.name = "TimeoutError";
+      throw e;
+    };
+    const landed = await storeOver(losing).apply({ op: "note", text: "#x a lost answer" });
+    expect(landed).toMatchObject({ ok: true, uri: [...server.files.keys()][0] });
+    expect(landed.message).toMatch(/a re-read confirmed it/);
+    expect(server.files.size).toBe(1);
+
+    // It did not commit, and the read-back says so.
+    const dropping: HttpFetch = (url, init) =>
+      isBatch(url) ? badGateway() : server.fetch(url, init);
+    const absent = await storeOver(dropping).apply({ op: "note", text: "#x never written" });
+    expect(absent.ok).toBe(false);
+    expect(absent.message).toMatch(
+      /experiences\/20261006T100000-[0-9a-f]{8}\.md was read back absent: nothing was written/,
+    );
+
+    // It did not commit, and the read-back fails too: unknown, at its address.
+    const blind: HttpFetch = (url, init) =>
+      isBatch(url) || new URL(url).pathname === "/api/v1/content/read"
+        ? badGateway()
+        : server.fetch(url, init);
+    const unknown = await storeOver(blind).apply({ op: "note", text: "#x nobody knows" });
+    expect(unknown.ok).toBe(false);
+    expect(unknown.message).toMatch(
+      /the outcome is unknown: experiences\/20261006T100000-[0-9a-f]{8}\.md could not be confirmed/,
+    );
+    expect(server.files.size).toBe(1);
+  });
 });
 
 // ---- 3. the ledger records what memory owes ----------------------------------

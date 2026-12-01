@@ -1084,7 +1084,14 @@ export class OpenVikingStore implements MemoryStore {
    * the same bytes `unchanged` (landed — a plain success), and a 409 there
    * means the address already holds other bytes, which is KEPT and reported
    * `existed`. Only the precondition 409 means that: a BUSY 409 never
-   * reaches here as a conflict (the client retries it, then fails it).
+   * reaches here as a conflict (the client retries it, then fails it). An
+   * unnamed create asks for a NEW entry, so identical bytes already at its
+   * address are somebody else's entry, and the name is taken like any other.
+   *
+   * A write whose answer proves nothing (a timeout, a lost connection, a 5xx)
+   * may have committed after its answer was lost, so its address is read
+   * back: landed when it holds the bytes, a failure when it provably does
+   * not, and an unknown outcome — naming the address — otherwise.
    */
   private async create(
     body: string,
@@ -1118,15 +1125,37 @@ export class OpenVikingStore implements MemoryStore {
         wait: false,
       });
       if (res.ok && batchWriteLanded(res.result, uri)) {
-        this.forget(id);
-        if (isRetired(body)) this.noteRetired(uri);
-        await this.mirrorTags(uri, body);
         const same = res.result.unchanged.includes(uri);
-        return {
-          ok: true,
-          message: same ? `already present: ${id}` : `wrote ${id}`,
+        if (same && name === undefined) {
+          this.log(
+            `openviking: memory name ${id} holds the same bytes — retrying under a fresh name`,
+          );
+          continue;
+        }
+        return await this.created(
+          id,
           uri,
-          ...(same ? { unchanged: true } : {}),
+          body,
+          same ? `already present: ${id}` : `wrote ${id}`,
+          same,
+        );
+      }
+      if (!res.ok && !provenUnwritten(res)) {
+        const outcome = await this.writeOutcome(uri, body, null);
+        if (outcome === "landed")
+          return await this.created(
+            id,
+            uri,
+            body,
+            `wrote ${id} (its answer was lost — ${res.message}; a re-read confirmed it)`,
+            false,
+          );
+        return {
+          ok: false,
+          message:
+            outcome === "absent"
+              ? `memory write failed: ${res.message} — ${id} was read back absent: nothing was written`
+              : `memory write failed: ${res.message} — the outcome is unknown: ${id} could not be confirmed either way; read memory again before writing this entry again`,
         };
       }
       if (res.ok)
@@ -1155,6 +1184,20 @@ export class OpenVikingStore implements MemoryStore {
       this.log(`openviking: memory name ${id} taken — retrying under a fresh name`);
     }
     return { ok: false, message: "refused: could not find a free name for this entry" };
+  }
+
+  /** The bookkeeping after `create` landed `body` at `id`. */
+  private async created(
+    id: string,
+    uri: string,
+    body: string,
+    message: string,
+    unchanged: boolean,
+  ): Promise<MemoryWriteResult> {
+    this.forget(id);
+    if (isRetired(body)) this.noteRetired(uri);
+    await this.mirrorTags(uri, body);
+    return { ok: true, message, uri, ...(unchanged ? { unchanged: true } : {}) };
   }
 
   /** The immutable claim is the global identity, independent of placement.
@@ -1944,15 +1987,22 @@ export class OpenVikingStore implements MemoryStore {
 /** Does a failed batch-write PROVE that nothing was written? Yes when the
  * server answered and refused — a 4xx other than 408: a precondition
  * (checked before the first write), a busy lock, a missing root, a bad
- * request, auth. No answer at all (status 0: a timeout, a lost connection), a
- * 408 (a timeout the server reports) and a 5xx prove nothing: the batch may
- * have committed after its answer was lost. */
+ * request, auth — and when nothing was sent (`no_key`: no key to send it
+ * with). No answer at all (status 0: a timeout, a lost connection), a 408 (a
+ * timeout the server reports) and a 5xx prove nothing: the batch may have
+ * committed after its answer was lost. */
 export function provenUnwritten(res: {
   status: number;
+  code: string;
   conflict: boolean;
   busy: boolean;
 }): boolean {
-  return res.conflict || res.busy || (res.status >= 400 && res.status < 500 && res.status !== 408);
+  return (
+    res.conflict ||
+    res.busy ||
+    res.code === "no_key" ||
+    (res.status >= 400 && res.status < 500 && res.status !== 408)
+  );
 }
 
 /** The `unread` line for a listing whose every file answered NOT_FOUND when
