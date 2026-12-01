@@ -32,7 +32,8 @@ import {
 import { createHash } from "node:crypto";
 import { parseConfig } from "../src/config.js";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   OnboardingEngine,
@@ -79,6 +80,10 @@ const provisionModule =
   };
 const matrixModule =
   (await import("../scripts/companion-memory-forward.mjs")) as unknown as MatrixModule;
+
+/** The app's own root (this checkout): where its scripts/ ship. */
+const APP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const FORWARD_SCRIPT = join(APP_ROOT, "scripts", "companion-memory-forward.mjs");
 
 let root: string;
 let stateDir: string;
@@ -1189,10 +1194,10 @@ describe("reaching the server", () => {
     const detail = detailOf(result, "memory-server")?.detail ?? "";
     expect(detail).toMatch(/memory forward/);
     // The wizard opens its own forward on this route; the command is for one
-    // that stays up outside it.
-    expect(detail).toContain(
-      `cd ${dirname(stateDir)} && node scripts/companion-memory-forward.mjs install --local`,
-    );
+    // that stays up outside it: the app's script, run from the stack's dir
+    // (the compose lookup in its flags reads the stack's project there).
+    // MUTATION: render `node scripts/companion-memory-forward.mjs` again — this fails.
+    expect(detail).toContain(`cd ${dirname(stateDir)} && node ${FORWARD_SCRIPT} install --local`);
     expect(detail).toContain(`--container "$(sudo docker compose ps --format '{{.Name}}' memory)"`);
   });
 
@@ -1212,7 +1217,7 @@ describe("reaching the server", () => {
     const detail = report.checks.find((c) => c.name === "memory-server")?.detail ?? "";
     for (const sub of ["run", "install"])
       expect(detail).toContain(
-        `node scripts/companion-memory-forward.mjs ${sub} --ssh-host review-box --container my-reviewer --no-sudo`,
+        `node ${FORWARD_SCRIPT} ${sub} --ssh-host review-box --container my-reviewer --no-sudo`,
       );
     // No other host is ever named — the script's own default included.
     expect(detail.match(/--ssh-host \S+/g)).toEqual([
@@ -1385,12 +1390,12 @@ describe("the step-scoped memory forward (compose route)", () => {
   // holds the memory forward open for its own duration, through the adapter
   // seam the real assembly fills. The fake records what it was asked.
   function forwarded(fetchFn: typeof fetch, started = true) {
-    const asked: Array<{ container: string; baseUrl: string }> = [];
+    const asked: Array<{ container: string; baseUrl: string; repoRoot: string }> = [];
     let stops = 0;
     const a: OnboardAdapters = {
       ...adapters(fetchFn),
       memoryForward: async (req) => {
-        asked.push({ container: req.container, baseUrl: req.baseUrl });
+        asked.push({ container: req.container, baseUrl: req.baseUrl, repoRoot: req.repoRoot });
         return { started, detail: "opened for the test", stop: () => void stops++ };
       },
     };
@@ -1404,9 +1409,41 @@ describe("the step-scoped memory forward (compose route)", () => {
     const engine = new OnboardingEngine([memoryStep(stepOptions())], f.a);
     const result = await engine.runStep(MEMORY_STEP_ID);
     expect(result.ok).toBe(true);
-    expect(f.asked).toEqual([{ container: "quickreview-sandbox", baseUrl: "http://memory.test" }]);
+    // No config yet (the home's fresh one says no more): the bundled compose
+    // project's memory sidecar, and the scripts the app ships.
+    expect(f.asked).toEqual([
+      { container: "quickreview-memory-1", baseUrl: "http://memory.test", repoRoot: APP_ROOT },
+    ]);
     expect(f.stops()).toBe(1);
     expect(detailOf(result, "memory-forward")?.detail).toBe("opened for the test");
+  });
+
+  // MUTATION: container: facts.memoryContainer in withForward — this fails.
+  it("relays into the compose memory sidecar, never the daemon's container", async () => {
+    const containerFor = async (tui: string): Promise<string | undefined> => {
+      writeFileSync(join(dirname(stateDir), "config.toml"), `[tui]\n${tui}`);
+      const f = forwarded(fakeServer().fetchFn);
+      await new OnboardingEngine([memoryStep(stepOptions())], f.a).runStep(MEMORY_STEP_ID);
+      return f.asked[0]?.container;
+    };
+    // The template's VM-shaped daemon container names no sidecar.
+    expect(await containerFor('container = "quickreview-sandbox"\nsudo_docker = true\n')).toBe(
+      "quickreview-memory-1",
+    );
+    expect(await containerFor('container = "other-daemon-2"\n')).toBe("other-memory-2");
+    expect(await containerFor('memory_container = "my-memory"\n')).toBe("my-memory");
+  });
+
+  // MUTATION: defaultLoaders(rootOf(ctx.adapters)) — this fails.
+  it("with no loaders given, loads the scripts the app ships, not ones beside the state dir", async () => {
+    // A package-manager install keeps its state in a writable stack dir that
+    // holds no scripts/: the temp state dir's parent is that dir here.
+    expect(existsSync(join(dirname(stateDir), "scripts"))).toBe(false);
+    const server = fakeServer();
+    const result = await runStep(
+      engineWith(server.fetchFn, { loadProvision: undefined, loadMatrix: undefined }),
+    );
+    expect(result.ok, result.failures.join("; ")).toBe(true);
   });
 
   it("adopts a forward that already runs without adding a line, and still releases it", async () => {

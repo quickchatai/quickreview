@@ -288,9 +288,48 @@ export interface ChecklistOptions {
   file: string | null;
 }
 
+/** Three-way merge of the checklist file into `ours`: a key `theirs` (the
+ * file now) changed since `base` (the file as this checklist last read or
+ * wrote it) and `ours` did not takes the file's value. Where both changed,
+ * `ours` stands. Choices and step records merge key by key, the completion
+ * stamps one by one. */
+function mergeFromFile(ours: ChecklistFile, base: ChecklistFile, theirs: ChecklistFile): void {
+  const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
+  const take = (
+    o: Record<string, unknown>,
+    b: Record<string, unknown>,
+    t: Record<string, unknown>,
+  ): void => {
+    for (const k of new Set([...Object.keys(b), ...Object.keys(t)])) {
+      if (same(t[k], b[k]) || !same(o[k], b[k])) continue;
+      if (Object.hasOwn(t, k)) o[k] = t[k];
+      else delete o[k];
+    }
+  };
+  take(ours.choices, base.choices, theirs.choices);
+  take(ours.steps, base.steps, theirs.steps);
+  const stamps = (f: ChecklistFile): Record<string, unknown> => ({
+    created_at: f.created_at,
+    completed_at: f.completed_at,
+    ...(f.reopened_at !== undefined ? { reopened_at: f.reopened_at } : {}),
+  });
+  const merged = stamps(ours);
+  take(merged, stamps(base), stamps(theirs));
+  ours.created_at = merged.created_at as string;
+  ours.completed_at = merged.completed_at as string | null;
+  if (Object.hasOwn(merged, "reopened_at")) ours.reopened_at = merged.reopened_at as string | null;
+  else delete ours.reopened_at;
+}
+
+const cloneChecklist = (f: ChecklistFile): ChecklistFile =>
+  JSON.parse(JSON.stringify(f)) as ChecklistFile;
+
 export class SetupChecklist<A extends ChecklistAdapters = ChecklistAdapters> {
   private readonly registry: SetupStep<A>[];
   private checklist: ChecklistFile;
+  /** The file as this checklist last read or wrote it: what another
+   * checklist over the same file changed since is measured against it. */
+  private base: ChecklistFile;
   private readonly file: string | null;
 
   constructor(
@@ -307,6 +346,7 @@ export class SetupChecklist<A extends ChecklistAdapters = ChecklistAdapters> {
       );
     }
     this.checklist = loaded ?? this.fresh();
+    this.base = cloneChecklist(this.checklist);
   }
 
   private fresh(): ChecklistFile {
@@ -321,9 +361,23 @@ export class SetupChecklist<A extends ChecklistAdapters = ChecklistAdapters> {
     };
   }
 
+  /** Take in what another checklist over the same file (another action of
+   * this process, or another process) saved since this one last read or
+   * wrote it, so a save never drops a choice or step record it recorded. */
+  private sync(): void {
+    if (this.file === null) return;
+    const disk = readChecklistFile(this.file);
+    if (disk === null) return;
+    mergeFromFile(this.checklist, this.base, disk);
+    this.base = disk;
+  }
+
   private save(): void {
     this.checklist.updated_at = this.adapters.clock().toISOString();
-    if (this.file !== null) writeAtomic(this.file, `${JSON.stringify(this.checklist, null, 2)}\n`);
+    if (this.file === null) return;
+    this.sync();
+    writeAtomic(this.file, `${JSON.stringify(this.checklist, null, 2)}\n`);
+    this.base = cloneChecklist(this.checklist);
   }
 
   private record(id: string): StepRecord {
@@ -398,6 +452,7 @@ export class SetupChecklist<A extends ChecklistAdapters = ChecklistAdapters> {
    * throwing detect is a "missing", never a throw. Persists once at the end.
    */
   async detect(): Promise<DetectReport> {
+    this.sync();
     const report: DetectReport = { results: [] };
     for (const step of this.registry) {
       if (!step.detect || !this.enabled(step)) continue;
@@ -434,6 +489,7 @@ export class SetupChecklist<A extends ChecklistAdapters = ChecklistAdapters> {
    * therefore re-runs as verify-only. Persists once at the end.
    */
   async reconcile(): Promise<ReconcileReport> {
+    this.sync();
     const report: ReconcileReport = { verified: [], demoted: [] };
     for (const step of this.registry) {
       if (!this.enabled(step)) continue;
@@ -462,6 +518,7 @@ export class SetupChecklist<A extends ChecklistAdapters = ChecklistAdapters> {
    * params). Unknown/disabled ids are refusals-as-answers, never throws (the
    * caller may be an LLM tool belt). Persists after the step. */
   async runStep(id: string, input: Record<string, unknown> = {}): Promise<StepRunResult> {
+    this.sync();
     const step = this.registry.find((s) => s.id === id);
     if (!step) {
       return {
@@ -530,6 +587,7 @@ export class SetupChecklist<A extends ChecklistAdapters = ChecklistAdapters> {
    * reports red here (finish refuses) but demotion is reconcile()'s job.
    */
   async verifyAll(): Promise<VerifyAllResult> {
+    this.sync();
     const results: VerifyAllResult["results"] = [];
     for (const step of this.registry) {
       if (!this.enabled(step)) continue;

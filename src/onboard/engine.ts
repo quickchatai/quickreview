@@ -18,7 +18,6 @@ import {
   SetupChecklist,
   checklistCompleteNow,
   readChecklistFile,
-  writeAtomic,
   type ChecklistAdapters,
   type ChecklistFile,
   type SetupStep,
@@ -28,8 +27,9 @@ import {
 } from "@quickchatai/pi-quickreview/src/setupchecklist.js";
 import { loadConfig } from "../config.js";
 import type { StepForward, StepForwardRequest } from "./stepforward.js";
-import { existsSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { randomUUID } from "node:crypto";
+import { linkSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 
 export {
   CHECKLIST_VERSION,
@@ -133,6 +133,26 @@ export function sandboxRoot(paths: { readonly stateDir: string }): string {
   return resolve(paths.stateDir, "..");
 }
 
+/** Write `text` at `path` only when no file is there, and report whether it
+ * did. The filesystem decides in one step — a hard link fails on an existing
+ * name, where writeAtomic's rename would replace it — so of two processes
+ * finishing at once exactly one writes. The text is whole in the tmp file
+ * before the name appears, so a reader never sees it half-written. */
+export function writeOnce(path: string, text: string): boolean {
+  mkdirSync(dirname(path), { recursive: true });
+  const tmp = join(dirname(path), `.${basename(path)}.${randomUUID()}.tmp`);
+  writeFileSync(tmp, text);
+  try {
+    linkSync(tmp, path);
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "EEXIST") return false;
+    throw err;
+  } finally {
+    unlinkSync(tmp);
+  }
+}
+
 // ---- engine -----------------------------------------------------------------
 
 export type FinishResult =
@@ -151,18 +171,17 @@ export class OnboardingEngine extends SetupChecklist<OnboardAdapters> {
    * The finish tool's engine half: the checklist's full verification. Anything
    * red ⇒ refuse with the failures (the caller returns them as the tool
    * result and does not exit). All green ⇒ the checklist is complete, and the
-   * first-run marker is written — once: a marker already on disk is left
-   * untouched, so the completed_at the companion greets on never moves.
+   * first-run marker is written — once, across processes too: a marker
+   * already on disk is left untouched, so the completed_at the companion
+   * greets on never moves.
    */
   override async finish(): Promise<FinishResult> {
     const done = await super.finish();
     if (!done.ok) return done;
-    const marker = firstRunMarkerPath(this.adapters.paths.stateDir);
-    let markerWritten = false;
-    if (!existsSync(marker)) {
-      writeAtomic(marker, `${JSON.stringify({ completed_at: done.completed_at })}\n`);
-      markerWritten = true;
-    }
+    const markerWritten = writeOnce(
+      firstRunMarkerPath(this.adapters.paths.stateDir),
+      `${JSON.stringify({ completed_at: done.completed_at })}\n`,
+    );
     return { ok: true, completed_at: done.completed_at, marker_written: markerWritten };
   }
 

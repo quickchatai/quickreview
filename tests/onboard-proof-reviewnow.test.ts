@@ -101,6 +101,8 @@ function harness(
     receipt?: Record<string, unknown> | null;
     writeCode?: number;
     pollAttempts?: number;
+    /** The running daemon's status.json `dry_run`. */
+    runningDryRun?: boolean;
   } = {},
 ): Harness {
   const calls: string[][] = [];
@@ -151,6 +153,12 @@ function harness(
         return {
           code: 0,
           stdout: "2026-10-24T12-00-30-000Z-0001-create_review.json\n",
+          stderr: "",
+        };
+      if (args.includes("cat") && script.endsWith("/status.json"))
+        return {
+          code: 0,
+          stdout: JSON.stringify({ dry_run: o.runningDryRun ?? true }),
           stderr: "",
         };
       if (args.includes("cat")) return { code: 0, stdout: JSON.stringify(REVIEW), stderr: "" };
@@ -335,6 +343,52 @@ describe("the review starts immediately", () => {
     });
     const r = await h.engine.runStep(PROOF_STEP_ID, { pr: 17 });
     expect(r.ok, r.failures.join("; ")).toBe(true);
+    expect(h.calls.some((c) => c.includes("-u"))).toBe(false);
+  });
+
+  // MUTATION: const floor = requested ? (before?.round_no ?? 0) : -Infinity — this fails.
+  it("a PR already queued waits for the round it is queued for, not the review before it", async () => {
+    const old = {
+      round_no: 1,
+      status: "done",
+      verdict: "APPROVE",
+      started_at: "2026-10-01T00:00:00Z",
+    };
+    const h = harness({
+      whyRounds: [
+        [old],
+        [old],
+        [
+          old,
+          { round_no: 2, status: "running", verdict: null, started_at: "2026-10-24T12:00:10Z" },
+        ],
+        [
+          old,
+          {
+            round_no: 2,
+            status: "done",
+            verdict: "REQUEST_CHANGES",
+            started_at: "2026-10-24T12:00:10Z",
+          },
+        ],
+      ],
+      whyState: ["queued", "queued", "reviewing", "tracked"],
+    });
+    const r = await h.engine.runStep(PROOF_STEP_ID, { pr: 17 });
+    expect(r.ok, r.failures.join("; ")).toBe(true);
+    expect(h.calls.some((c) => c.includes("-u"))).toBe(false);
+    expect(h.engine.choices()[PROOF_CHOICE_KEY]).toMatchObject({
+      round_no: 2,
+      verdict: "REQUEST_CHANGES",
+    });
+  });
+
+  // MUTATION: take the posture from config.toml alone (drop runningDryRun in postingPosture) — this fails.
+  it("a daemon still running with dry_run = false asks first, whatever config.toml says", async () => {
+    const h = harness({ runningDryRun: false });
+    const r = await h.engine.runStep(PROOF_STEP_ID, { pr: 17 });
+    expect(r.ok).toBe(false);
+    expect(r.failures.join(" ")).toMatch(/LIVE .* POSTS the review to GitHub/);
     expect(h.calls.some((c) => c.includes("-u"))).toBe(false);
   });
 
