@@ -14,6 +14,7 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import {
   chmodSync,
+  chownSync,
   closeSync,
   constants,
   fstatSync,
@@ -39,11 +40,6 @@ export function capsDirOf(stateDir: string): string {
   return join(runDirOf(stateDir), "caps");
 }
 
-/** Make `dir` (and parents) and force it to 0700 owned by this uid. A dir that
- * belongs to someone else is an error: the daemon's secrets live under it.
- * `searchable` makes it 0710 instead: the group may pass through it to a name it
- * already knows (the socket, for the tool uid's post and read shims),
- * never list it or create anything in it. */
 /** Whether the model's tools run as another uid of this process's group (the
  * entrypoint named one): the dirs a pane's pi must pass through to reach what
  * was shared with it are then searchable by the group (0710), never listable. */
@@ -51,12 +47,26 @@ export function toolUidSplit(env: NodeJS.ProcessEnv = process.env): boolean {
   return /^[1-9][0-9]*$/.test(env["QCR_TOOL_UID"] ?? "");
 }
 
-export function ensurePrivateDir(dir: string, o: { searchable?: boolean } = {}): void {
+/** Make `dir` (and parents) and force it to 0700 owned by this uid. A dir that
+ * belongs to someone else is an error: the daemon's secrets live under it.
+ * `searchable` makes it 0710 instead, in the tool gid (`QCR_TOOL_GID`) where
+ * one is named: the group may pass through it to a name it already knows (the
+ * socket, for the tool uid's post and read shims; a pane's spec), never list
+ * it or create anything in it. */
+export function ensurePrivateDir(
+  dir: string,
+  o: { searchable?: boolean; env?: NodeJS.ProcessEnv } = {},
+): void {
   const mode = o.searchable === true ? 0o710 : 0o700;
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const st = statSync(dir);
   if (typeof process.getuid === "function" && st.uid !== process.getuid())
     throw new Error(`${dir} is not owned by this user`);
+  // The tools run in a gid of their own (QCR_TOOL_GID): a searchable dir's
+  // group bit is theirs only once the dir is in that group.
+  const gid = (o.env ?? process.env)["QCR_TOOL_GID"];
+  if (o.searchable === true && gid !== undefined && /^[1-9][0-9]*$/.test(gid))
+    if (st.gid !== Number(gid)) chownSync(dir, st.uid, Number(gid));
   if ((st.mode & 0o777) !== mode) chmodSync(dir, mode);
 }
 

@@ -2,7 +2,7 @@
 // A fake /proc stands in for the machine, so "another container" and "the pid was
 // reused" are cases, not hopes.
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { toolUidSplit } from "../src/ipc/capability.js";
+import { ensurePrivateDir, toolUidSplit } from "../src/ipc/capability.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -281,6 +281,24 @@ describe("the pane dirs under the tool uid split", () => {
       new WorkerLeases(join(base, "workers"));
       expect(statSync(join(base, "takeover")).mode & 0o777).toBe(0o710);
       expect(statSync(join(base, "workers")).mode & 0o777).toBe(0o700);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  // MUTATION: drop the chown to QCR_TOOL_GID from ensurePrivateDir — this fails
+  // (where this uid has a group besides its primary one, as the image's run uid does)
+  it("a searchable dir is handed to the tool gid, whose search bit it opens; a plain one keeps its group", () => {
+    const primary = process.getegid!();
+    const tool = (process.getgroups?.() ?? []).find((g) => g !== primary) ?? primary;
+    const env = { QCR_TOOL_GID: String(tool) };
+    const base = mkdtempSync(join(tmpdir(), "pane-gid-"));
+    try {
+      ensurePrivateDir(join(base, "takeover"), { searchable: true, env });
+      ensurePrivateDir(join(base, "workers"), { env });
+      expect(statSync(join(base, "takeover")).gid).toBe(tool);
+      expect(statSync(join(base, "takeover")).mode & 0o777).toBe(0o710);
+      expect(statSync(join(base, "workers")).gid).toBe(statSync(base).gid);
     } finally {
       rmSync(base, { recursive: true, force: true });
     }
