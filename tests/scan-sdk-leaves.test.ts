@@ -754,6 +754,35 @@ describe("the driver's host: a login per case, refused and read-only", () => {
     expect(made).toHaveLength(0);
   });
 
+  // A lens may pin a provider of its own. When that provider's login was left
+  // out as too short, the pin is refused as such, never moved to another
+  // provider that serves the same id.
+  // MUTATION: hand a case's host the route without the case's skipped logins
+  // (drop `skipped` from the `route` in scanSdkCases' hostOptions) — the
+  // lens pinned to anthropic/m runs on faux/m, and this fails.
+  it("with a route, a lens pinned to a provider whose login is too short is refused, not moved", async () => {
+    const src = join(dir, "src-agent");
+    mkdirSync(src);
+    // The faux key lasts; the anthropic login ends inside the case.
+    writeFileSync(join(src, "auth.json"), login(Date.now() + 60_000));
+    const expired: string[] = [];
+    const { cases, made } = driver(
+      { PATH: "/bin", HOME: dir, QCR_SCAN_AUTH_SRC: src },
+      (r) => expired.push(r),
+      () => FAUX_ROUTE,
+    );
+    // The lens pins the short login's provider, at an id the faux provider serves.
+    writeFileSync(join(agentsDir, "pass-survey.md"), AGENT("anthropic/m"));
+    const out = await cases.run(spec, new AbortController().signal);
+    expect(out, JSON.stringify(out)).toMatchObject({ ok: false, cost_usd: 0 });
+    expect((out as { reason: string }).reason).toMatch(
+      /the anthropic login expires at .*nothing here renews it/,
+    );
+    // The route's own credential is good: the scan is not stopped.
+    expect(expired).toEqual([]);
+    expect(made).toHaveLength(1);
+  });
+
   // MUTATION: drop the `scanLoginGone` refusal in scanSdkCases — every case
   // left of the scan starts on a login that is gone, and this fails.
   it("with a route on a stored credential that is gone, the run stops naming the way back in", async () => {

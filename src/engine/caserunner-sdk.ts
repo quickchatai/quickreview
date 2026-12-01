@@ -136,10 +136,18 @@ export interface CaseHostOptions {
  * The scan's route as a case's host takes it: fixed, so the host resolves
  * nothing of its own. A custom id (one pi's catalog does not hold) is handed
  * over as a pin instead: the host then makes pi's own model object for the
- * id, on the same catalog the route was resolved over.
+ * id, on the same catalog the route was resolved over. `skipped` is the
+ * logins the case's borrow left out as too short: a lens pinned to one of
+ * their providers is refused as such, never moved to another provider.
  */
-export function caseHostRoute(route: ModelRoute): NonNullable<PiHostOptions["route"]> {
-  return route.custom ? { pin: { text: route.spec, from: "flag" } } : { fixed: route };
+export function caseHostRoute(
+  route: ModelRoute,
+  skipped: readonly SkippedLogin[] = [],
+): NonNullable<PiHostOptions["route"]> {
+  const left = skipped.length > 0 ? { skipped } : {};
+  return route.custom
+    ? { pin: { text: route.spec, from: "flag" }, ...left }
+    : { fixed: route, ...left };
 }
 
 /** Where the borrowed login is read from: the scan container's read-only mount
@@ -443,7 +451,7 @@ export function scanSdkCases(o: ScanSdkCasesOptions): CaseRunner {
         agentDir: o.agentDir,
         credentials: borrowed.credentials,
         authEnv: o.authEnv ?? o.env,
-        ...(route !== undefined ? { route: caseHostRoute(route) } : {}),
+        ...(route !== undefined ? { route: caseHostRoute(route, borrowed.skipped) } : {}),
       };
       const host = await (o.makeHost
         ? o.makeHost(hostOptions)

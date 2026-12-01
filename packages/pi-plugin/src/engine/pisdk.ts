@@ -481,9 +481,11 @@ export interface PiHostOptions {
   /** What decides the model of a session whose spec names none. Either a
    * route an earlier step resolved, used as it is (`model`: the pi model it
    * resolved to, for an id this host's own catalog lacks), or the inputs the
-   * host resolves one from over its own inventory. Omitted: no pin, no choice. */
+   * host resolves one from over its own inventory. Omitted: no pin, no choice.
+   * `skipped`, with either, is the logins left out of the store as too short:
+   * a spec that names one of their providers is refused as such, never moved. */
   route?:
-    | { fixed: ModelRoute; model?: Model<Api> }
+    | { fixed: ModelRoute; model?: Model<Api>; skipped?: readonly SkippedLogin[] }
     | Partial<Pick<RouteInput, "pin" | "choice" | "piProvider" | "skipped">>;
   /** Where pi's environment lookups for credentials read. Omitted: process.env. */
   authEnv?: Readonly<Record<string, string | undefined>>;
@@ -914,7 +916,7 @@ export class PiHost {
       getModel: (provider, id) => this.modelRuntime.getModel(provider, id),
       inventory: () => this.inventory(),
       routeModel: () => this.routeModel(),
-      ...(inputs?.skipped ? { skipped: inputs.skipped } : {}),
+      ...(given?.skipped ? { skipped: given.skipped } : {}),
       ...(inputs?.choice ? { prefer: inputs.choice.provider } : {}),
       moved: (move) => {
         if (
