@@ -724,7 +724,7 @@ export class Learner {
     const at = this.ts();
     const day = this.today();
     const changes: Array<{ id: number; change: string; why?: string }> = [];
-    const refresh = (c: CandidateRow, d: CandidateDraft) => [
+    const refresh = (d: CandidateDraft, occurredAt: string) => [
       d.kind,
       d.polarity,
       d.class,
@@ -734,9 +734,7 @@ export class Learner {
       JSON.stringify(d.evidence),
       d.path,
       d.line,
-      // The event's time moves only with its fate: a recurrence window
-      // counts the human outcome, not the capture's re-reading of it.
-      d.kind !== c.kind ? d.occurred_at : c.occurred_at,
+      occurredAt,
     ];
     db.transaction(() => {
       for (const c of rows) {
@@ -754,13 +752,21 @@ export class Learner {
         }
         const d = r.draft;
         if (c.status === "withdrawn") {
+          // A reinstatement is a new outcome: the fate came back after it was
+          // gone, so the event is dated by the fate as it stands now.
           db.prepare(
             `UPDATE lesson_candidates SET status = 'open', decided_at = NULL, decided_day = NULL, reason = ?,
                reopened_day = CASE WHEN offered_day IS NULL THEN NULL ELSE ? END,
                kind = ?, polarity = ?, class = ?, lens_ids = ?, summary = ?, quote = ?, evidence = ?,
                path = ?, line = ?, occurred_at = ?, updated_at = ?
              WHERE id = ? AND status = 'withdrawn'`,
-          ).run(`reinstated: its fate is ${d.kind} again`, day, ...refresh(c, d), at, c.id);
+          ).run(
+            `reinstated: its fate is ${d.kind} again`,
+            day,
+            ...refresh(d, d.occurred_at),
+            at,
+            c.id,
+          );
           out.reinstated += 1;
           changes.push({ id: c.id, change: "reinstated" });
           continue;
@@ -772,15 +778,18 @@ export class Learner {
           JSON.stringify(d.lens_ids) === c.lens_ids &&
           d.summary === c.summary &&
           d.quote === c.quote &&
+          JSON.stringify(d.evidence) === c.evidence &&
           d.path === c.path &&
           d.line === c.line
         )
           continue;
+        // The event's time moves only with its fate: a recurrence window
+        // counts the human outcome, not the capture's re-reading of it.
         db.prepare(
           `UPDATE lesson_candidates SET kind = ?, polarity = ?, class = ?, lens_ids = ?, summary = ?, quote = ?,
              evidence = ?, path = ?, line = ?, occurred_at = ?, updated_at = ?
            WHERE id = ? AND status = 'open'`,
-        ).run(...refresh(c, d), at, c.id);
+        ).run(...refresh(d, d.kind !== c.kind ? d.occurred_at : c.occurred_at), at, c.id);
         out.revised += 1;
         changes.push({ id: c.id, change: d.kind !== c.kind ? `${c.kind} → ${d.kind}` : "revised" });
       }

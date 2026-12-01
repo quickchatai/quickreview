@@ -1759,6 +1759,44 @@ describe("the miner — fates are re-read, never trusted as written", () => {
     expect(h.learner.candidate(1)!.summary).toContain("backend/api/invoices.py");
   });
 
+  it("a fate candidate takes its root's comment link when that is the only thing that changed", async () => {
+    const h = harness();
+    h.pr(15);
+    h.finding(15, { key: "F" }, "refuted_conceded", { roundNo: 1 });
+    await h.learner.mine();
+    expect(JSON.parse(h.learner.candidate(1)!.evidence)).not.toContain("comment:1500");
+    // The outcome capture links the root posting to its bot comment later.
+    h.store.db.prepare("UPDATE finding_outcomes SET comment_id = 1500 WHERE pr = 15").run();
+    const r = await h.learner.mine();
+    expect(r.fates.revised).toBe(1);
+    expect(JSON.parse(h.learner.candidate(1)!.evidence)).toContain("comment:1500");
+  });
+
+  it("a reinstated candidate is dated by the fate that came back, never the outcome it was withdrawn over", async () => {
+    const h = harness();
+    h.pr(16);
+    h.finding(16, { key: "F" }, "refuted_conceded", { roundNo: 1 });
+    await h.learner.mine();
+    expect(h.learner.candidate(1)!.occurred_at).toBe("2026-10-07T10:00:00.000Z");
+    const fateAt = (fate: string, at: string) => {
+      h.setNow(at);
+      h.store.db
+        .prepare(
+          "UPDATE finding_outcomes SET fate = ?, decided_at = ?, fate_changed_at = ? WHERE pr = 16",
+        )
+        .run(fate, at, at);
+    };
+    fateAt("fixed", "2026-10-09T10:00:00.000Z");
+    expect((await h.learner.mine()).fates.withdrawn).toBe(1);
+    fateAt("refuted_conceded", "2026-10-12T10:00:00.000Z");
+    expect((await h.learner.mine()).fates.reinstated).toBe(1);
+    expect(h.learner.candidate(1)).toMatchObject({
+      status: "open",
+      kind: "refuted_conceded",
+      occurred_at: "2026-10-12T10:00:00.000Z",
+    });
+  });
+
   it("a posting that joins an earlier chain withdraws its own candidate; the chain is named by its root and read from its END", async () => {
     const h = harness();
     h.pr(12);
