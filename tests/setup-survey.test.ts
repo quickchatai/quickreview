@@ -871,6 +871,34 @@ describe("a survey run", () => {
     });
   });
 
+  it("a stop accepted while the leftovers are retired ends the run there: stopped, never complete, nothing more retired", async () => {
+    const mem = new FakeMemory([
+      "#survey kind=convention unit=gone run=survey-old — gone one",
+      "#survey kind=convention unit=gone run=survey-old — gone two",
+    ]);
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    let retires = 0;
+    const apply = mem.apply.bind(mem);
+    mem.apply = async (op) => {
+      if (op.op === "retire") {
+        retires++;
+        await held;
+      }
+      return apply(op);
+    };
+    const fake = new FakeCases((spec) => answer(`[convention] ${spec.unit} v2`));
+    const { engine } = await started({ cases: fake, memory: mem });
+    await until(() => retires === 1);
+    expect(engine.surveyStop().ok).toBe(true);
+    release();
+    await engine.surveyIdle();
+    expect(retires).toBe(1);
+    expect(mem.live().map((e) => e.text.split(" — ")[1])).toContain("gone two");
+    expect(engine.surveyStatus().run).toMatchObject({ state: "stopped", superseded: 1 });
+    expect(onDisk().last_complete).toBeNull();
+  });
+
   it("a run left 'running' by a restarted companion reads as interrupted and may be started again", async () => {
     const { run } = await started();
     const fresh = setup({ save: false }).engine; // same state home, new process

@@ -536,11 +536,11 @@ export class SurveyRunner {
       this.runCase(ctx, c, repoFinished ? repoNotes : null, repoPartial),
     );
 
-    if (signal.aborted) {
+    const stopped = (): void => {
       for (const c of run.cases) if (c.status === "pending") c.status = "stopped";
       this.settle(file, run, "stopped");
-      return;
-    }
+    };
+    if (signal.aborted) return stopped();
     // A run that could not see the earlier survey memory could not supersede
     // it: it is not complete, so a plain start may run it again once memory
     // answers, rather than a "re-survey" leaving two generations live.
@@ -551,8 +551,10 @@ export class SurveyRunner {
     if (complete) {
       // Whatever earlier survey memory is still live belongs to a unit this
       // cut no longer has (or to @repo parts that no longer exist).
-      if (!(await this.supersede(run, ctx.earlier, () => true))) ctx.retireFailed = true;
+      if (!(await this.supersede(run, ctx.earlier, () => true, signal))) ctx.retireFailed = true;
     }
+    // A stop accepted while those were retired ends the run there.
+    if (signal.aborted) return stopped();
     complete &&= !ctx.retireFailed;
     this.settle(file, run, complete ? "complete" : "partial");
   }
@@ -684,7 +686,7 @@ export class SurveyRunner {
     // every file was opened and every note landed; a partial read keeps them.
     const mine = run.cases.filter((x) => x.unit === plan.unit);
     if (mine.every(caseComplete)) {
-      if (!(await this.supersede(run, ctx.earlier, (unit) => unit === plan.unit)))
+      if (!(await this.supersede(run, ctx.earlier, (unit) => unit === plan.unit, signal)))
         ctx.retireFailed = true;
       this.store(file);
     }
@@ -700,17 +702,20 @@ export class SurveyRunner {
   }
 
   /** Retire the `earlier` entries (of any other run) whose unit `which`
-   * picks, taking each out of `earlier` so none is retired twice. False when
-   * memory refused any retire (recorded in `run.problems`). */
+   * picks, taking each out of `earlier` so none is retired twice. Stops at a
+   * stop: nothing more is retired once `signal` aborts. False when memory
+   * refused any retire (recorded in `run.problems`) or a stop cut it short. */
   private async supersede(
     run: SurveyRun,
     earlier: LiveSurveyEntry[],
     which: (unit: string | null) => boolean,
+    signal: AbortSignal,
   ): Promise<boolean> {
     let ok = true;
     for (const e of [...earlier]) {
       // Never this run's own.
       if (!supersedable(e) || e.run === run.id || !which(e.unit)) continue;
+      if (signal.aborted) return false;
       earlier.splice(earlier.indexOf(e), 1);
       let r: { ok: boolean; message: string };
       try {
