@@ -451,8 +451,12 @@ token with `vm_deploy` in mode `provision`.
 **`app` — a GitHub App.** The step records the answer; steps 40 and 65 do the
 rest.
 
-You can switch later by running the step again with the other answer. Nothing
-is deleted either way: an App's secrets and your token file stay where they are.
+You can switch later by running the step again with the other answer: the step
+stays available on both routes. Nothing is deleted either way: an App's secrets
+and your token file stay where they are. Switching to an App leaves
+`config.toml` on your account, so the daemon keeps a credential it can use,
+until the App exists: `app_slug_reconcile` then moves `auth`, `app_slug` and
+`bot_login` together and restarts the daemon.
 
 ### 35 — The interview, and `config.toml`
 

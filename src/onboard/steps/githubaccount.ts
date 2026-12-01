@@ -11,7 +11,10 @@
 //         reconcile poll is the one trigger path. Reviews post AS the person,
 //         as COMMENT events with the verdict stated in the body.
 //   app   a GitHub App (the github_app step, order 40): its own bot identity,
-//         webhooks, the trigger label. The step only records the answer.
+//         webhooks, the trigger label. The step only records the answer: a
+//         config.toml still on `auth = "user"` stays there, so the daemon
+//         keeps a credential it can use, until app_slug_reconcile has the
+//         App's own answer and moves auth, app_slug and bot_login at once.
 //
 // The DEFAULT is "user" whenever `gh auth token` works here: the person
 // already signed in, and that is the fast path. Without a working gh and no
@@ -53,9 +56,9 @@
 //      `app_slug = ""`, and `[ingress] shape = "polling"` (the route forbids any
 //      other shape, so the file is never left in a state the loader refuses).
 //
-// Exactly one of github_account / github_app is enabled once the route is
-// answered; while it is unanswered both are, and this step (order 33) is the
-// one that answers.
+// The step stays enabled on both routes, so it can always switch: github_app
+// and app_slug_reconcile are enabled only off the own-account route. This
+// step (order 33) is the one that answers.
 //
 // verify() re-checks reality: the token file and its mode, `GET /user` with
 // it, config.toml, this install's crontab entry, the repo config.toml now
@@ -760,7 +763,8 @@ export function githubAccountStep(opts: GithubAccountStepOptions = {}): Onboardi
     // — which asks the App questions only on the App route and reads the
     // repo and login this step records — and before the App step (40).
     order: 33,
-    enabled: (choices) => githubAuthOf(choices) !== "app",
+    // Enabled on both routes: this step is where the route is switched, either
+    // way, so an App route on record must not lock it.
     parameters: {
       type: "object",
       properties: {
@@ -807,17 +811,21 @@ export function githubAccountStep(opts: GithubAccountStepOptions = {}): Onboardi
               "creates the trigger labels",
           },
         ];
-        // A config left on the own-account route would keep the daemon there.
+        // config.toml is what the daemon runs on. Moving its auth line now,
+        // before the App's credentials exist, would boot the daemon at its
+        // next restart with no credential at all — so this step leaves the
+        // file alone, and app_slug_reconcile moves it once GitHub answers
+        // for the App: auth, app_slug and bot_login in one write.
         const text = readTextOrNull(ctx.adapters.paths.configPath);
-        if (text !== null && readTomlKey(text, "github", "auth") === "user") {
-          const next = setTomlKey(text, "github", "auth", "app");
-          if (next !== null) writeAtomic(ctx.adapters.paths.configPath, next);
+        if (text !== null && readTomlKey(text, "github", "auth") === "user")
           checks.push({
             name: "config",
             ok: true,
-            detail: '[github] auth = "app" — your token file is left in place, unused',
+            detail:
+              '[github] auth stays "user" for now: the reviewer keeps running on your own account until the App exists. ' +
+              "The github_app step creates it, then app_slug_reconcile moves config.toml to it (auth, app_slug and bot_login " +
+              "together) and restarts the daemon. Your token file is left in place",
           });
-        }
         return { ok: true, checks, data: { route: "app" } };
       }
       const report = await runUser(ctx, switching);

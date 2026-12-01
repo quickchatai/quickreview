@@ -24,6 +24,7 @@ import {
   APP_SLUG_STEP_ID,
   appSlugStep,
   botLoginFor,
+  routeEdits,
   slugEdits,
 } from "../src/onboard/steps/appslug.js";
 import type { StreamRunner } from "../src/onboard/steps/compose.js";
@@ -166,6 +167,53 @@ describe("slugEdits — the pure reconciliation", () => {
 
   it("derives the bot login by the one rule", () => {
     expect(botLoginFor("acme-reviewer")).toBe("acme-reviewer[bot]");
+  });
+});
+
+describe("a switch from your own account lands here", () => {
+  // github_account records the App route but leaves config.toml on
+  // `auth = "user"` — the credential the daemon can use — until the App
+  // exists. This step has GitHub's answer for the App, so auth moves here,
+  // with app_slug and bot_login, in one write and one restart.
+  function seedRoute(route: string): void {
+    mkdirSync(join(root, "state", "onboarding"), { recursive: true });
+    writeFileSync(
+      join(root, "state", "onboarding", "checklist.json"),
+      JSON.stringify({
+        version: 1,
+        created_at: "2026-08-30T10:00:00Z",
+        updated_at: "2026-08-30T10:00:00Z",
+        completed_at: null,
+        choices: { github_auth: route },
+        steps: {},
+      }),
+    );
+  }
+  function writeUserConfig(): void {
+    writeConfig("", "dana-op");
+    writeFileSync(join(root, "config.toml"), setTomlKey(configText(), "github", "auth", "user")!);
+  }
+
+  it("moves auth to the App with app_slug and bot_login, and restarts the daemon onto it", async () => {
+    writeUserConfig();
+    writeCreds();
+    seedRoute("app");
+    const h = harness({ slug: "quick-review-9f2", daemonRunning: true });
+    const result = await h.engine.runStep(APP_SLUG_STEP_ID);
+    expect(result.ok, JSON.stringify(result.failures)).toBe(true);
+    expect(readTomlKey(configText(), "github", "auth")).toBe("app");
+    expect(readTomlKey(configText(), "github", "app_slug")).toBe("quick-review-9f2");
+    expect(readTomlKey(configText(), "github", "bot_login")).toBe("quick-review-9f2[bot]");
+    expect(h.streamed).toHaveLength(1);
+  });
+
+  it('touches auth only on the App route, and only from "user"', () => {
+    writeUserConfig();
+    expect(routeEdits(configText(), { github_auth: "app" }).map((e) => e.value)).toEqual(['"app"']);
+    expect(routeEdits(configText(), {})).toEqual([]);
+    expect(routeEdits(configText(), { github_auth: "user" })).toEqual([]);
+    writeConfig("quick-review");
+    expect(routeEdits(configText(), { github_auth: "app" })).toEqual([]);
   });
 });
 

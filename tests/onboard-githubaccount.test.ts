@@ -222,9 +222,9 @@ describe("which of the GitHub steps run, by route", () => {
     });
   });
 
-  it("app: the App steps only", () => {
+  it("app: the App steps, and github_account stays enabled so it can switch back", () => {
     expect(matrix({ [CHOICE_KEYS.githubAuth]: "app" })).toEqual({
-      github_account: false,
+      github_account: true,
       github_app: true,
       app_slug_reconcile: true,
     });
@@ -531,25 +531,47 @@ describe("verify re-checks reality", () => {
 });
 
 describe("the App route", () => {
-  it("records the answer, says what comes next, and disables itself", async () => {
+  it("records the answer, says what comes next, and stays enabled", async () => {
     const w = world();
     const e = engineFor(w);
     const r = await e.runStep(GITHUB_ACCOUNT_STEP_ID, { github_auth: "app" });
     expect(r.ok).toBe(true);
     expect(r.checks[0]!.detail).toMatch(/github_app step creates it next/);
     expect(e.choices()[CHOICE_KEYS.githubAuth]).toBe("app");
-    expect(e.list()[0]!.status).toBe("disabled");
+    expect(e.list()[0]!.status).toBe("done");
     // Nothing of the own-account route ran.
     expect(w.calls.some((c) => c.includes("auth token") || c.startsWith("GET /user"))).toBe(false);
   });
 
-  it("switching back from the own-account route flips [github] auth and leaves the token file alone", async () => {
+  it("switching to the App leaves config.toml on your account until the App exists, and the token file alone", async () => {
+    // The daemon runs on config.toml's auth line: moved now, a restart before
+    // the App's credentials exist would leave it with none.
     const w = world();
     await engineFor(w).runStep(GITHUB_ACCOUNT_STEP_ID, { repo: "acme/web" });
+    const before = configText();
     const r = await engineFor(w).runStep(GITHUB_ACCOUNT_STEP_ID, { github_auth: "app" });
     expect(r.ok).toBe(true);
-    expect(readTomlKey(configText(), "github", "auth")).toBe("app");
-    expect(readFileSync(join(secretsDir, "github_token"), "utf8")).toBe(TOKEN);
+    expect(configText()).toBe(before);
+    expect(readTomlKey(configText(), "github", "auth")).toBe("user");
+    expect(r.checks.find((c) => c.name === "config")!.detail).toMatch(
+      /stays "user".*app_slug_reconcile moves/s,
+    );
+    expect(readFileSync(tokenPath(), "utf8")).toBe(TOKEN);
+  });
+
+  it("an App route on record can be switched back to your own account by running the step again", async () => {
+    const w = world();
+    const e = engineFor(w);
+    await e.runStep(GITHUB_ACCOUNT_STEP_ID, { github_auth: "app" });
+    const r = await engineFor(w).runStep(GITHUB_ACCOUNT_STEP_ID, {
+      github_auth: "user",
+      repo: "acme/web",
+    });
+    expect(r.ok, r.failures.join("; ")).toBe(true);
+    expect(r.checks[0]).toMatchObject({ name: "route" });
+    expect(r.checks[0]!.detail).toMatch(/switched to your own account/);
+    expect(engineFor(w).choices()[CHOICE_KEYS.githubAuth]).toBe("user");
+    expect(readTomlKey(configText(), "github", "auth")).toBe("user");
   });
 
   it("a signed-out gh with no answer offers both routes", async () => {

@@ -981,6 +981,17 @@ export const MAX_ATTEMPTS = 3;
  * unanswered is reported — never guessed. Every value that lands, whatever
  * its source, passes the question's validator.
  */
+/** The route the fill derives the identity (bot_login) for: "user" while
+ * config.toml itself still says `[github] auth = "user"` — a switch to the
+ * App keeps the file on the person's account until app_slug_reconcile moves
+ * auth, app_slug and bot_login together — else the recorded answer. */
+function fillRoute(
+  choices: Readonly<Record<string, unknown>>,
+  liveAuth: string | null | undefined,
+): string {
+  return liveAuth?.trim() === "user" ? "user" : str(choices, CHOICE_KEYS.githubAuth);
+}
+
 export async function collectAnswers(
   ctx: StepContext,
   cfg: Config | null,
@@ -1091,7 +1102,10 @@ export async function collectAnswers(
       DEFAULT_SECRETS_DIR,
     topology: str(choices, CHOICE_KEYS.topology),
     ingress: str(choices, CHOICE_KEYS.ingress),
-    github_auth: str(choices, CHOICE_KEYS.githubAuth),
+    github_auth: fillRoute(
+      choices,
+      configText !== null ? readTomlKey(configText, "github", "auth") : null,
+    ),
     account_login: str(choices, CHOICE_KEYS.accountLogin),
     vm_names: vmDeployNames(rootFromStateDir(ctx.adapters.paths.stateDir)),
   };
@@ -1509,7 +1523,7 @@ export function configFillStep(opts: { transport?: TransportOptions } = {}): Onb
         secrets_dir: cfg.github.secrets_dir,
         topology: str(ctx.choices, CHOICE_KEYS.topology),
         ingress: str(ctx.choices, CHOICE_KEYS.ingress),
-        github_auth: str(ctx.choices, CHOICE_KEYS.githubAuth),
+        github_auth: fillRoute(ctx.choices, cfg.github.auth),
         account_login: str(ctx.choices, CHOICE_KEYS.accountLogin),
       };
       for (const d of DERIVABLES) {

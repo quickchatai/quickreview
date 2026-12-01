@@ -23,6 +23,12 @@
 // the file and the checklist's recorded choice: a rename after creation is
 // exactly the case a record cannot see.
 //
+// A switch from the own-account route lands here too: the github_account step
+// records the App route but leaves `[github] auth = "user"` in config.toml
+// until the App exists, so the daemon never restarts onto a credential that
+// is not there yet. This step moves auth to "app" in the same write as the
+// slug and the login (`routeEdits`).
+//
 // This runs (order 65) before bring-up (order 70) because the daemon reads
 // config.toml once, at boot — and if the stack is somehow already running when a correction
 // lands, the step restarts it rather than leaving a live daemon on a stale
@@ -52,7 +58,8 @@ import {
   tomlString,
   type TomlEdit,
 } from "./configfill.js";
-import { CHOICE_KEYS, botLoginFor, userAuthRecorded } from "../choices.js";
+import { CHOICE_KEYS, botLoginFor, githubAuthOf, userAuthRecorded } from "../choices.js";
+import { readTomlKey } from "./ingress.js";
 import { api, readCredentials } from "./githubapp.js";
 
 export const APP_SLUG_STEP_ID = "app_slug_reconcile";
@@ -88,6 +95,24 @@ export function slugEdits(configText: string, slug: string): TomlEdit[] {
   ];
   assertNoDryRunEdit(wanted);
   return changedEdits(configText, wanted);
+}
+
+/**
+ * The route edit a switch from the own-account route leaves to this step: the
+ * github_account step records the App route but keeps config.toml's
+ * `[github] auth = "user"` (the credential the daemon can use) until the App
+ * exists. GitHub has just answered for the App here, so auth moves now, in the
+ * same write as app_slug and bot_login. Empty unless the App route is on
+ * record and the file still says "user".
+ */
+export function routeEdits(
+  configText: string,
+  choices: Readonly<Record<string, unknown>>,
+): TomlEdit[] {
+  if (githubAuthOf(choices) !== "app") return [];
+  return readTomlKey(configText, "github", "auth")?.trim() === "user"
+    ? [{ section: "github", key: "auth", value: tomlString("app") }]
+    : [];
 }
 
 interface AppIdentity {
@@ -186,7 +211,7 @@ export function appSlugStep(opts: AppSlugStepOptions = {}): OnboardingStep {
       return { ok: false, checks };
     }
 
-    const edits = slugEdits(configText, identity.slug);
+    const edits = [...slugEdits(configText, identity.slug), ...routeEdits(configText, ctx.choices)];
     if (edits.length === 0) {
       checks.push({
         name: "config",
@@ -199,7 +224,8 @@ export function appSlugStep(opts: AppSlugStepOptions = {}): OnboardingStep {
         ok: false,
         detail:
           `config.toml disagrees with the App: ${edits.map((e) => `[${e.section}] ${e.key}`).join(", ")} — Fix: run the ` +
-          `${APP_SLUG_STEP_ID} step, which corrects both to "${identity.slug}" / "${botLoginFor(identity.slug)}"`,
+          `${APP_SLUG_STEP_ID} step, which sets app_slug "${identity.slug}" and bot_login "${botLoginFor(identity.slug)}"` +
+          `${edits.some((e) => e.key === "auth") ? ' and moves auth to "app"' : ""}`,
       });
       return { ok: false, checks };
     } else {
