@@ -150,6 +150,34 @@ describe("verdict (in-thread)", () => {
     );
   });
 
+  it("a verdict GitHub holds only as a COMMENT never reads as a submitted approval or change request", () => {
+    const base = {
+      pr: 1,
+      author: "alice",
+      round_no: 1,
+      summary: "s",
+      duration_min: 3,
+      posted_event: "COMMENT",
+    } as const;
+    expect(verdictMessage(cfg, { ...base, verdict: "APPROVE" }).split("\n")[0]).toBe(
+      "<@U_ALICE> 💬 *NO BLOCKERS (posted as a comment, not an approval)* — round 1, 3 min",
+    );
+    expect(verdictMessage(cfg, { ...base, verdict: "REQUEST_CHANGES" }).split("\n")[0]).toBe(
+      "<@U_ALICE> 💬 *CHANGES NEEDED (posted as a comment, not a change request)* — round 1, 3 min",
+    );
+    // The submitted events, and an approval CI withheld, keep their own headlines.
+    expect(
+      verdictMessage(cfg, {
+        ...base,
+        verdict: "REQUEST_CHANGES",
+        posted_event: "REQUEST_CHANGES",
+      }).split("\n")[0],
+    ).toBe("<@U_ALICE> 🔧 *CHANGES REQUESTED* — round 1, 3 min");
+    expect(
+      verdictMessage(cfg, { ...base, verdict: "APPROVE", approval_withheld: true }).split("\n")[0],
+    ).toBe("<@U_ALICE> ⏳ *APPROVAL WITHHELD (CI not green)* — round 1, 3 min");
+  });
+
   it("renders CHANGES REQUESTED with the 🔧 glyph", () => {
     const text = verdictMessage(cfg, {
       pr: 1,
@@ -271,6 +299,19 @@ describe("unprompted causes", () => {
   it("renders round.malformed_verdict", () => {
     expect(causeMessage(cfg, { cause: "round.malformed_verdict", pr: 5263, round_no: 2 })).toBe(
       "⚠️ #5263 round 2 ended without a usable verdict — nothing was posted and no approval was implied.",
+    );
+  });
+
+  it("a malformed verdict whose review GitHub holds says it was posted", () => {
+    expect(
+      causeMessage(cfg, {
+        cause: "round.malformed_verdict",
+        pr: 5263,
+        round_no: 2,
+        gh_review_id: 987,
+      }),
+    ).toBe(
+      "⚠️ #5263 round 2 ended without a usable verdict — its review was posted (GitHub review 987), but what it decided is unknown.",
     );
   });
 

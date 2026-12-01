@@ -437,6 +437,11 @@ export class SlackAnnouncer implements DispatchAnnouncer, VerdictAnnouncer {
     return run;
   }
 
+  /** A PR's round by its number (`round_no` is unique per PR). */
+  private roundRow(pr: number, roundNo: number) {
+    return this.deps.store.roundsFor(pr).find((r) => r.round_no === roundNo);
+  }
+
   /** Lifecycle gate: the cause's own switch, nothing more (see header). */
   private lifecycleEnabled(cause: string): boolean {
     if (!this.enabled) return false;
@@ -566,6 +571,9 @@ export class SlackAnnouncer implements DispatchAnnouncer, VerdictAnnouncer {
   private async verdictNow(a: VerdictAnnouncement): Promise<void> {
     if (!this.lifecycleEnabled(LIFECYCLE_CAUSES.verdict)) return;
     const author = a.author ?? this.deps.store.getPr(a.pr)?.author ?? "";
+    // The event GitHub holds for the review: a COMMENT is no approval and no
+    // change request, whatever the verdict.
+    const postedEvent = this.roundRow(a.pr, a.round_no)?.posted_event ?? null;
     await this.post({
       idemKey: `verdict:${a.pr}:${a.round_no}`,
       kind: "verdict",
@@ -578,6 +586,7 @@ export class SlackAnnouncer implements DispatchAnnouncer, VerdictAnnouncer {
         ...(a.approval_withheld ? { approval_withheld: true } : {}),
         summary: a.summary,
         duration_min: Math.max(0, Math.round((a.duration_s ?? 0) / 60)),
+        posted_event: postedEvent,
       }),
     });
   }
@@ -727,6 +736,9 @@ export class SlackAnnouncer implements DispatchAnnouncer, VerdictAnnouncer {
             cause: "round.malformed_verdict",
             pr: a.pr,
             round_no: roundNo,
+            // A review GitHub confirmed was posted, whatever the verdict file says.
+            gh_review_id:
+              a.round_no === null ? null : (this.roundRow(a.pr, a.round_no)?.gh_review_id ?? null),
           }),
         };
     }

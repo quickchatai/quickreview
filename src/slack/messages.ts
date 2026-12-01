@@ -124,6 +124,16 @@ const VERDICT_RENDER: Record<VerdictName, { glyph: string; label: string }> = {
  * and the approval follows only once CI is green at the head. */
 const APPROVAL_WITHHELD_RENDER = { glyph: "⏳", label: "APPROVAL WITHHELD (CI not green)" };
 
+/** A decided verdict GitHub holds only as a COMMENT review (person mode, a
+ * softened change request): neither an approval nor a change request exists. */
+const COMMENT_ONLY_RENDER: Partial<Record<VerdictName, { glyph: string; label: string }>> = {
+  APPROVE: { glyph: "💬", label: "NO BLOCKERS (posted as a comment, not an approval)" },
+  REQUEST_CHANGES: {
+    glyph: "💬",
+    label: "CHANGES NEEDED (posted as a comment, not a change request)",
+  },
+};
+
 export interface VerdictMessageInput {
   pr: number;
   author: string;
@@ -137,13 +147,18 @@ export interface VerdictMessageInput {
   duration_min: number;
   /** Link target; the daemon has no per-review URL, so this is the PR. */
   review_url?: string;
+  /** The event GitHub holds for the round's review (`rounds.posted_event`),
+   * when the posting was confirmed; absent or null when unknown. */
+  posted_event?: string | null;
 }
 
 export function verdictMessage(cfg: Config, m: VerdictMessageInput): string {
+  const commentOnly =
+    (m.posted_event ?? "").toUpperCase() === "COMMENT" ? COMMENT_ONLY_RENDER[m.verdict] : undefined;
   const { glyph, label } =
     m.verdict === "APPROVE" && m.approval_withheld
       ? APPROVAL_WITHHELD_RENDER
-      : VERDICT_RENDER[m.verdict];
+      : (commentOnly ?? VERDICT_RENDER[m.verdict]);
   const lines = [
     `${userRef(cfg, m.author)} ${glyph} *${label}* — round ${m.round_no}, ${m.duration_min} min`,
   ];
@@ -218,7 +233,13 @@ export function supersededMessage(m: {
  * calls the announcer for them. */
 export type CauseMessageInput =
   | { cause: "round.overdue"; pr: number; round_no: number; deadline_min: number }
-  | { cause: "round.malformed_verdict"; pr: number; round_no: number }
+  | {
+      cause: "round.malformed_verdict";
+      pr: number;
+      round_no: number;
+      /** The round's review GitHub confirmed (`rounds.gh_review_id`), if any. */
+      gh_review_id?: number | null;
+    }
   | {
       cause: "pr.not_picked_up";
       pr: number;
@@ -244,7 +265,9 @@ export function causeMessage(cfg: Config, m: CauseMessageInput): string {
         `no verdict was posted, and no approval was implied. ${ownerRef(cfg)}`
       );
     case "round.malformed_verdict":
-      return `⚠️ #${m.pr} round ${m.round_no} ended without a usable verdict — nothing was posted and no approval was implied.`;
+      return m.gh_review_id !== undefined && m.gh_review_id !== null
+        ? `⚠️ #${m.pr} round ${m.round_no} ended without a usable verdict — its review was posted (GitHub review ${m.gh_review_id}), but what it decided is unknown.`
+        : `⚠️ #${m.pr} round ${m.round_no} ended without a usable verdict — nothing was posted and no approval was implied.`;
     case "pr.not_picked_up":
       return (
         `🐢 #${m.pr} has been waiting ${m.age_min} min for a review slot ` +

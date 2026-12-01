@@ -305,6 +305,38 @@ describe("root-on-first-event (DP-2a)", () => {
   });
 });
 
+describe("what GitHub holds for the round", () => {
+  function postedRound(cols: { posted_event?: string; gh_review_id?: number }): void {
+    queuedPr(5263);
+    const id = store.startRound(5263, "first", ["pass-baseline"], 45);
+    store.db
+      .prepare("UPDATE rounds SET posted_event = ?, gh_review_id = ? WHERE id = ?")
+      .run(cols.posted_event ?? null, cols.gh_review_id ?? null, id);
+  }
+
+  it("a verdict posted as a COMMENT is announced as one", async () => {
+    postedRound({ posted_event: "COMMENT", gh_review_id: 987 });
+    await announcer().verdict({
+      pr: 5263,
+      round_no: 1,
+      verdict: "REQUEST_CHANGES",
+      summary: "s",
+      duration_s: 60,
+    });
+    expect(slack.posts[0]!.text.split("\n")[0]).toBe(
+      "<@U_ALICE> 💬 *CHANGES NEEDED (posted as a comment, not a change request)* — round 1, 1 min",
+    );
+  });
+
+  it("a malformed verdict whose review GitHub confirmed never claims nothing was posted", async () => {
+    postedRound({ posted_event: "COMMENT", gh_review_id: 987 });
+    await announcer().anomaly({ pr: 5263, round_no: 1, kind: "malformed", deadline_min: 45 });
+    expect(slack.posts[0]!.text).toBe(
+      "⚠️ #5263 round 1 ended without a usable verdict — its review was posted (GitHub review 987), but what it decided is unknown.",
+    );
+  });
+});
+
 describe("idempotence", () => {
   it("a repeated pickup does not double-post", async () => {
     const a = announcer();
