@@ -271,6 +271,35 @@ export interface ReviewCliDeps {
   /** The host-plugin contract the caller reads (`qcr --schema N`). Absent:
    * the code's own review schema. */
   contract?: number;
+  /** Stops the run: it ends at its next step and removes what it made (a
+   * PR's scratch repository). `qcr review --preview` is handed the process's
+   * SIGINT and SIGTERM through it (`previewStop`). */
+  signal?: AbortSignal;
+}
+
+/** A preview's SIGINT and SIGTERM, what the home sends when it cancels the
+ * price of the PR under its cursor (src/home/reviews.ts `qcrChild`): the
+ * first stops the preview through `signal`, so it ends at its next step and
+ * removes its PR's scratch repository before the process exits; a second
+ * exits at once. `release` takes the handlers off again. */
+export function previewStop(proc: Pick<NodeJS.Process, "on" | "off" | "exit">): {
+  signal: AbortSignal;
+  release: () => void;
+} {
+  const stop = new AbortController();
+  const onSignal = (): void => {
+    if (stop.signal.aborted) proc.exit(130);
+    else stop.abort();
+  };
+  proc.on("SIGINT", onSignal);
+  proc.on("SIGTERM", onSignal);
+  return {
+    signal: stop.signal,
+    release: () => {
+      proc.off("SIGINT", onSignal);
+      proc.off("SIGTERM", onSignal);
+    },
+  };
 }
 
 /** What the run's runtime is handed of the model side: the login the route
@@ -768,6 +797,7 @@ export async function runReviewCli(
     ...(json ? {} : { progress: deps.out }),
     warn: deps.warn ?? ((l) => console.error(l)),
     ...(deps.log ? { log: deps.log } : {}),
+    ...(deps.signal ? { signal: deps.signal } : {}),
   };
   const target = targetOf(cmd, deps);
   let result: ReviewResult;
@@ -1019,7 +1049,10 @@ export async function cmdReview(
   // A stop that arrives while the route is being resolved, before any runtime
   // is built, already ends the run as an SDK stop.
   markSdkRoute();
+  // A preview stops on SIGINT or SIGTERM and removes what it made (previewStop).
+  const stop = rest.includes("--preview") ? previewStop(process) : undefined;
   return runReviewCli(rest, json, {
+    ...(stop ? { signal: stop.signal } : {}),
     cwd: process.cwd(),
     readStdin,
     route,
@@ -1107,5 +1140,5 @@ export async function cmdReview(
     memory: loaded.path === null ? null : (io.memory?.(loaded.path) ?? null),
     timeoutMs: 60 * 60_000,
     log: (l) => console.error(l),
-  });
+  }).finally(() => stop?.release());
 }
