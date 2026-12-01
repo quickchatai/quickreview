@@ -1337,6 +1337,13 @@ export function rebuildResults(
     const dir = join(outDir, "cases", safeId(c.instance_id));
     const sPath = join(dir, "case-summary.json");
     if (!existsSync(sPath)) continue;
+    // A case dir that holds none of the review's own files (a slim re-score
+    // bundle ships only case-summary.json) has nothing to rebuild from: its
+    // result files and summary stay as they are.
+    if (!Object.values(CASE_FILES).some((f) => existsSync(join(dir, f)))) {
+      log(`results: ${c.instance_id} — no review files in its case dir; its result files are kept`);
+      continue;
+    }
     const s = JSON.parse(readFileSync(sPath, "utf8")) as CaseSummary;
     const collected = collectComments(dir);
     // Refresh the per-case counts too, so the report describes exactly
