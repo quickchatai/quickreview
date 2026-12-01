@@ -276,10 +276,13 @@ export class SlackApiClient implements SlackWebApi {
         };
       }
       if (!res.ok || payload?.ok !== true) {
+        // Only an explicit `ok: false` is Slack refusing; a 2xx answer with
+        // no boolean `ok` is unreadable, so Slack may have done the work.
+        const unreadable = res.ok && typeof payload?.ok !== "boolean";
         return {
           ok: false,
           error: payload?.error ?? `http_${res.status}`,
-          ...(res.status >= 500 ? { ambiguous: true } : {}),
+          ...(res.status >= 500 || unreadable ? { ambiguous: true } : {}),
         };
       }
       // ts is a string, always — never coerce it to a number.

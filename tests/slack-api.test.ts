@@ -56,6 +56,21 @@ describe("chat.postMessage", () => {
     expect(f.calls).toHaveLength(1);
     expect(await p).toMatchObject({ ok: false, ambiguous: true });
   });
+  it("does not resend a create whose 2xx answer carries no boolean ok", async () => {
+    for (const payload of [{}, { ok: "true" }, { warning: "superfluous_charset" }]) {
+      const f = fakeFetch(() => ({ status: 200, payload }));
+      const p = build(f.fetchFn).postMessage({ channel: "C1", text: "one announcement" });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(f.calls).toHaveLength(1);
+      expect(await p).toMatchObject({ ok: false, ambiguous: true });
+    }
+    // A 2xx answer that says ok:false is a definite refusal, retried as ever.
+    const refused = fakeFetch(() => ({ status: 200, payload: { ok: false, error: "x" } }));
+    const r = build(refused.fetchFn).postMessage({ channel: "C1", text: "one announcement" });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(refused.calls).toHaveLength(3);
+    expect(await r).toEqual({ ok: false, error: "x" });
+  });
   it("preserves ambiguity for callers after a lost create response", async () => {
     const fetchFn = (async () => {
       throw new Error("ECONNRESET");
