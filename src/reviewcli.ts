@@ -248,8 +248,9 @@ export interface ReviewCliDeps {
   /** Runs the round inside interactive pi (`--debug-pi`, src/engine/debugpi.ts).
    * `env` is what the run's model was resolved over (`models.env`: the model
    * env of the install's secrets dir is in it), so the pi child finds the
-   * credential the route found; absent when the run has no `models`.
-   * Absent: there is no terminal for it, and the flag is refused. */
+   * credential the route found (its credential lookup alone: the pi's bash
+   * gets the round's allowlist of that env); absent when the run has no
+   * `models`. Absent: there is no terminal for it, and the flag is refused. */
   debugPi?: (
     spec: RoundSpec,
     env?: Readonly<Record<string, string | undefined>>,
@@ -999,7 +1000,8 @@ export async function cmdReview(
   // the route `qcr model` names is the one this review runs on. It is handed
   // to pi's credential lookup alone, never to a tool. A `--debug-pi` round's
   // pi is a child process, whose lookup reads its env: it is started on this
-  // env and the model env over it, as a debug pane's pi is (src/takeoverpi.ts).
+  // env with the model env over it, and its bash draws only the round's
+  // allowlist from that env (src/engine/debugpi.ts DEBUG_BASH_ALLOWLIST).
   const { oneShotModelEnv } = await import("./modelenv.js");
   const { sandboxRoot } = await import("./config.js");
   const modelEnv = oneShotModelEnv(loaded.cfg.github.secrets_dir, sandboxRoot(), {

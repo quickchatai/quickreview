@@ -637,7 +637,13 @@ compiled `dist/` guard.
   pane's process reads the loader there), as does a CLI pi session the
   session manager starts in tmux (`PiSessionManager.buildEnv`); and a
   credential *file* that an environment variable names (a cloud provider's
-  key file, a web identity token) gets no tool fence of its own. In the
+  key file, a web identity token) gets no tool fence of its own. The
+  one-shot `qcr review --debug-pi` pi is a CLI pi started on the model env
+  too (`src/engine/debugpi.ts`), and is not one of those limits: the debug
+  extension replaces pi's bash with one whose environment is the round's
+  allowlist of pi's (`DEBUG_BASH_ALLOWLIST`, the same rule as the engine
+  host's, `packages/pi-plugin/src/engine/bashenv.ts`), and bash-guard refuses
+  `/proc/<pid>/environ` by its spelling. In the
   image the tool uid
   cannot read the secrets mount; on a laptop the model's bash runs as the
   person and can read what they can.

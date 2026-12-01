@@ -34,6 +34,16 @@
 //                     tool in its place that hands the fd on: the post shims read the
 //                     capability from it for every post
 //
+// The one-shot route (src/engine/debugpi.ts) sets
+//
+//   QCR_DEBUG_BASH_ALLOWLIST=1   the model's bash gets its env from the round's
+//                     allowlist over this pi's own (engine/bashenv.ts, with
+//                     DEBUG_BASH_ENV_ALLOW), as an engine round's main session has it,
+//                     in place of pi's own bash, which hands a command this pi's whole
+//                     env. That pi is started on the model env of the install's secrets
+//                     dir, which its credential lookup reads: a provider key there
+//                     reaches no command (and bash-guard refuses /proc/<pid>/environ)
+//
 // Not loaded by the tmux bot or by `qcr open`. VERIFY-ON-PIN: registerCommand,
 // sendUserMessage, registerTool replacing the built-in bash, and the session_shutdown
 // event, as in extensions/inject-bridge.ts.
@@ -54,6 +64,7 @@ import {
   LENS_SESSIONS_DIR,
 } from "@quickchatai/pi-quickreview/src/engine/openable.js";
 import { inheritingBashOperations } from "@quickchatai/pi-quickreview/src/engine/tooluid.js";
+import { buildBashEnv } from "@quickchatai/pi-quickreview/src/engine/bashenv.js";
 import { launchWave, type WaveRow } from "@quickchatai/pi-quickreview/src/engine/lens/wave.js";
 import {
   planLaunch,
@@ -77,6 +88,8 @@ export const DEBUG_STATUS_ENV = "QCR_DEBUG_STATUS_FILE";
 export const DEBUG_PACK_ENV = "QCR_DEBUG_PACK_FILE";
 export const DEBUG_LENS_DIR_ENV = "QCR_DEBUG_LENS_DIR";
 export const DEBUG_STUB_ENV = "QCR_DEBUG_STUB_FILE";
+/** `1`: the model's bash draws its env from the round's allowlist (`bashAllowlist`). */
+export const DEBUG_BASH_ALLOWLIST_ENV = "QCR_DEBUG_BASH_ALLOWLIST";
 
 export { capabilityFdOf };
 
@@ -101,6 +114,11 @@ export interface DebugRoundOptions {
   /** The capability fd the model's commands inherit (a round that posts through the
    * daemon). Omitted: pi's own bash tool, which hands a command nothing but stdio. */
   capFd?: number;
+  /** The model's bash gets its env from the round's allowlist over this pi's own
+   * (`debugBashEnv`), never the whole of it: a provider key in this pi's env, which
+   * its credential lookup reads, reaches no command. Omitted: the env pi's own bash
+   * hands a command, this pi's whole env. */
+  bashAllowlist?: boolean;
   /** The cwd the replacement bash tool runs commands in, and the sandbox root the
    * planned wave falls back to when `env` names none. Default: the process's own
    * (".", resolved when a command starts); no wave fallback. */
@@ -139,15 +157,31 @@ export function patchStatus(file: string, patch: Partial<DebugStatus>): void {
   }
 }
 
+/** The env of one of the model's bash commands under `bashAllowlist`: what pi
+ * would hand it (this pi's env and its session names), filtered by the round's
+ * allowlist, as an engine round's main session gets it (pisdk.ts). */
+export function debugBashEnv(
+  piEnv: Readonly<Record<string, string | undefined>>,
+): Record<string, string> {
+  return buildBashEnv(piEnv, piEnv, { allow: DEBUG_BASH_ENV_ALLOW });
+}
+
 /** The factory: the lens tools, the command and the shutdown that ends the wave. */
 export function createDebugRound(o: DebugRoundOptions): ExtensionFactory {
   return (pi: ExtensionAPI): void => {
     // the factory registers synchronously; its type allows a promise
     void o.lens.factory(pi);
-    if (o.capFd !== undefined && typeof pi.registerTool === "function")
+    // pi's own bash in its place, when the round asks for more than it gives.
+    if (
+      (o.capFd !== undefined || o.bashAllowlist === true) &&
+      typeof pi.registerTool === "function"
+    )
       pi.registerTool(
         createBashToolDefinition(o.cwd ?? ".", {
-          operations: inheritingBashOperations([o.capFd]),
+          ...(o.capFd !== undefined ? { operations: inheritingBashOperations([o.capFd]) } : {}),
+          ...(o.bashAllowlist === true
+            ? { spawnHook: (ctx) => ({ ...ctx, env: debugBashEnv(ctx.env) }) }
+            : {}),
         }) as unknown as ToolDefinition,
       );
     const now = o.now ?? ((): Date => new Date());
@@ -278,6 +312,7 @@ export function activateDebugRound(
     env,
     statusFile,
     ...(capFd !== null ? { capFd } : {}),
+    ...(env[DEBUG_BASH_ALLOWLIST_ENV] === "1" ? { bashAllowlist: true } : {}),
     cwd,
   })(pi);
 }

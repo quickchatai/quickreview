@@ -21,7 +21,11 @@
 // from the lens ledger and those results, each run counted once.
 //
 // The model still has no GitHub credential and no posting tool: pi gets the round's
-// env, which carries no token, and the extension set below.
+// env, which carries no token, and the extension set below. pi's credential
+// lookup reads a provider key from pi's env (the install's model env included,
+// src/reviewcli.ts), and the model's bash never does: the debug extension
+// replaces pi's bash with one whose env is the round's allowlist over pi's
+// (DEBUG_BASH_ALLOWLIST), as an engine round's main session has it.
 import { spawn } from "node:child_process";
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -68,6 +72,12 @@ export const DEBUG_ROUND_EXTENSIONS = [
  * since a login made there would be thrown away with the copy. */
 export const DEBUG_LOGIN_OPEN = { QCR_LOGIN_OPEN: "none" } as const;
 
+/** What the debug extension reads to give the model's bash the round's allowlist
+ * of pi's env, never the whole of it (extensions/debug-round.ts
+ * DEBUG_BASH_ALLOWLIST_ENV): the model env pi is started on is for its
+ * credential lookup alone. */
+export const DEBUG_BASH_ALLOWLIST = { QCR_DEBUG_BASH_ALLOWLIST: "1" } as const;
+
 /** pi's first message: the extension command that starts the round. */
 export const DEBUG_START_MESSAGE = "/qcr-round";
 
@@ -101,9 +111,10 @@ export function debugArgv(o: {
   ];
 }
 
-/** The env a debug round's pi is started with: the person's terminal env without
- * any GitHub token, then the round's env, then the names the debug extension and
- * the login route read. */
+/** The env a debug round's pi is started with: `base` (the terminal's env, under
+ * the install's model env when the review hands it) without any GitHub token,
+ * then the round's env, then the names the debug extension and the login route
+ * read. The model's bash gets the round's allowlist of it (DEBUG_BASH_ALLOWLIST). */
 export function debugEnv(
   base: Readonly<Record<string, string | undefined>>,
   prep: Pick<PreparedRound, "env">,
@@ -117,6 +128,7 @@ export function debugEnv(
     QCR_DEBUG_ORDER_FILE: files.order,
     QCR_DEBUG_TASKS_DIR: files.tasksDir,
     ...DEBUG_LOGIN_OPEN,
+    ...DEBUG_BASH_ALLOWLIST,
   };
 }
 
