@@ -804,6 +804,26 @@ describe("the record reader agrees with the production findings-record reader", 
     expect(rows.map((r) => r.disposition)).toEqual(["posted", "downgraded", "doubted", "killed"]);
   });
 
+  // Line numbers count on their own side of the diff, so a row and a
+  // candidate on opposite sides are never an exact anchor match.
+  // MUTATION: compare lines across sides in linkRecord — this fails.
+  it("links a LEFT row to the LEFT candidate a line off, not the RIGHT one on the same number", () => {
+    const cand = (index: number, line: number, side: "LEFT" | "RIGHT", claim: string) =>
+      ({ ...WHO, index, path: "a.py", line, side, severity: "P2", claim }) as RawCandidate;
+    const candidates = [
+      cand(0, 40, "RIGHT", "an unrelated head-side claim"),
+      cand(1, 41, "LEFT", "the removed guard"),
+    ];
+    const rec = parseFindingsRecord({
+      findings: [{ lens: "baseline", path: "a.py", line: 40, side: "LEFT", disposition: "killed" }],
+    });
+    const [link] = linkRecord(rec, candidates);
+    expect(link).toMatchObject({ candidate: 1, lineDelta: 1 });
+    expect(recordExtras([link!], candidates, ["killed"]).map((x) => x.content)).toEqual([
+      "the removed guard",
+    ]);
+  });
+
   it("does not hand a record's old-side line to a head-side candidate", () => {
     const cand: RawCandidate = {
       ...WHO,

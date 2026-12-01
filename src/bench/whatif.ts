@@ -446,8 +446,10 @@ export function linkRecord(
     candidates.forEach((c, ci) => {
       if (!f.path || c.path !== f.path) return;
       const sameLens = f.lenses.length === 0 || f.lenses.includes(c.lens);
+      // A line counts on its own side of the diff: lines on opposite sides
+      // are not comparable, a weak but real tie like a lineless one.
       const delta =
-        f.line !== undefined && c.line !== undefined
+        f.line !== undefined && c.line !== undefined && (f.side ?? "RIGHT") === c.side
           ? Math.abs(f.line - c.line)
           : f.line === undefined && c.line === undefined
             ? 0
