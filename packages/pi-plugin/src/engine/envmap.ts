@@ -151,6 +151,11 @@ export const EXTENSION_ENV: Readonly<Record<string, ExtensionEnvEntry>> = {
     readers: ["debug-round.ts"],
     note: "where a bot debug round keeps its lens ledger and lens JSONLs",
   },
+  QCR_DEBUG_BASH_ALLOWLIST: {
+    kind: "extension-config",
+    readers: ["debug-round.ts"],
+    note: "=1 on a one-shot debug pi's own env: the model's bash draws its env from the round's allowlist, never this pi's whole env (a provider key in it reaches no command)",
+  },
   QCR_SESSION_BRIDGE_GENERATION: {
     kind: "extension-config",
     readers: ["inject-bridge.ts"],

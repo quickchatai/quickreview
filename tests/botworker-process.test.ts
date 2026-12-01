@@ -98,7 +98,9 @@ function register(id: string, order: string) {
   return spec;
 }
 
-/** Start the worker as the supervisor will: the capability on stdio[3]. */
+/** Start the worker as the supervisor will: a capability minted for this launch
+ * (src/workersupervisor.ts launchHeld), on stdio[3]. A capability admits one
+ * worker hello, so a fresh worker for a requeued command gets a fresh one. */
 function start(
   id: string,
   mode: "round" | "answer" = "round",
@@ -107,7 +109,7 @@ function start(
   exit: Promise<number | null>;
   stderr: () => string;
 } {
-  const fd = createCapabilityFd(runDir, daemon.caps.get(id)!);
+  const fd = createCapabilityFd(runDir, daemon.caps.mint(id));
   const child = spawn(process.execPath, [DIST, "--command", id, "--mode", mode], {
     stdio: ["ignore", "ignore", "pipe", fd],
     env: {

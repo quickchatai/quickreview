@@ -869,6 +869,7 @@ describe("the one install site", () => {
       "packages/pi-plugin/src/reviewhost.ts", // the host isolation's per-run copy, into the run's own out dir
       "scripts/deploy.sh", // a name the base clone may not take
       "scripts/vm-postcutover-cleanup.sh", // the legacy sandbox's stub, kept and reported as legacy runtime data; it writes none
+      "src/onboard/steps/bringup.ts", // deploy.sh's reserved base-clone names, mirrored: a name the clone may not take
       "src/resumecheck.ts", // the offline resume check compares a session's context file with the stub text; reads, never writes
       "src/usage.ts", // the cost split counts it as a context file
     ]);
