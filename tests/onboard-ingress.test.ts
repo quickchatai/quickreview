@@ -778,6 +778,41 @@ describe("a hostname belongs to the shape it was given for", () => {
     expect(choices["webhook_url"]).toBeNull();
   });
 
+  it("leaving the named tunnel for quick or polling clears the [server] hostname this step wrote", async () => {
+    for (const next of ["quick", "polling"]) {
+      writeFileSync(join(secretsDir, "tunnel_token"), "connector-token\n");
+      const f = fake();
+      await f.engine.runStep(INGRESS_STEP_ID, { choice: "named", hostname: "review.example.com" });
+      expect(readTomlKey(configText(), "server", "hostname")).toBe("review.example.com");
+      const r = await f.engine.runStep(INGRESS_STEP_ID, { choice: next });
+      expect(r.ok, r.failures.join("; ")).toBe(true);
+      expect([next, readTomlKey(configText(), "server", "hostname")]).toEqual([next, ""]);
+      expect(configText().match(/^hostname = /gm)).toHaveLength(1);
+    }
+  });
+
+  it("never clears a [server] hostname this step did not write", async () => {
+    writeFileSync(join(secretsDir, "tunnel_token"), "connector-token\n");
+    // Set by hand, with no hostname ever recorded by the step.
+    writeFileSync(
+      join(root, "config.toml"),
+      setTomlKey(configText(), "server", "hostname", "mine.example.org")!,
+    );
+    await fake().engine.runStep(INGRESS_STEP_ID, { choice: "polling" });
+    expect(readTomlKey(configText(), "server", "hostname")).toBe("mine.example.org");
+    // Recorded by the step, then changed by hand: the hand-set value stays.
+    await fake().engine.runStep(INGRESS_STEP_ID, {
+      choice: "named",
+      hostname: "review.example.com",
+    });
+    writeFileSync(
+      join(root, "config.toml"),
+      setTomlKey(configText(), "server", "hostname", "edge.example.org")!,
+    );
+    await fake().engine.runStep(INGRESS_STEP_ID, { choice: "quick" });
+    expect(readTomlKey(configText(), "server", "hostname")).toBe("edge.example.org");
+  });
+
   it("ignores a hostname argument for the quick tunnel, as the schema says", async () => {
     const before = readTomlKey(configText(), "server", "hostname");
     const result = await fake().engine.runStep(INGRESS_STEP_ID, {

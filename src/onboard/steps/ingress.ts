@@ -679,14 +679,23 @@ export function ingressStep(opts: { stream?: StreamRunner } = {}): OnboardingSte
           ok: true,
           detail: `[server] hostname = "${hostname}"`,
         });
-      } else if (option.id === "ngrok" && hostnameCleared) {
-        // The reserved domain this step wrote before is no longer served.
+      } else {
+        // No fixed hostname now (quick, polling, ngrok without a reserved
+        // domain): the one this step recorded before is no longer served.
+        // Cleared only while [server] still holds exactly that value — a
+        // hostname the step did not write is the operator's.
         const previous = normalizeHostname(ctx.choices[INGRESS_HOSTNAME_KEY]);
         if (
           previous !== null &&
           normalizeHostname(readTomlKey(patched, "server", "hostname")) === previous
-        )
+        ) {
           patched = setTomlKey(patched, "server", "hostname", "") ?? patched;
+          checks.push({
+            name: "server-hostname",
+            ok: true,
+            detail: `[server] hostname = "" — ${previous} was the ${String(ctx.choices[INGRESS_CHOICE_KEY] ?? "previous")} shape's, and the ${option.id} shape serves no fixed hostname`,
+          });
+        }
       }
       // Never replace a config the daemon can read with one it cannot.
       if (parsesAsToml(configToml) && !parsesAsToml(patched)) {
