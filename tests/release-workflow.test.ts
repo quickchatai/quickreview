@@ -689,7 +689,8 @@ process.exit(2);
 // .github/npm-trust.sh sets the trusted publishers the `npm` job logs in by.
 // It runs against a fake npm and a fake gh on the PATH, which log their
 // arguments; `npm trust github <package>` fails for a package named in
-// FAKE_TRUST_FAIL, and the fake gh lists FAKE_SECRETS as the environment's.
+// FAKE_TRUST_FAIL, and the fake gh lists FAKE_SECRETS as the environment's
+// (or fails the listing when FAKE_SECRET_LIST_FAIL is set).
 describe("npm-trust.sh — the trusted publishers", () => {
   const script = join(root, ".github", "npm-trust.sh");
   const body = readFileSync(script, "utf8");
@@ -745,6 +746,7 @@ process.exit(2);`,
     fake(
       "gh",
       `if (a[0] === "secret" && a[1] === "list") {
+  if (process.env.FAKE_SECRET_LIST_FAIL) { console.error("HTTP 403"); process.exit(1); }
   for (const s of (process.env.FAKE_SECRETS || "").split(",").filter(Boolean)) console.log(s);
   process.exit(0);
 }
@@ -834,6 +836,16 @@ process.exit(2);`,
     ]);
     expect(r.calls.filter((c) => c[0] === "gh")).toEqual([]);
     expect(r.err).toContain("NPM_TOKEN is kept");
+  });
+
+  // MUTATION: make the `if` test `gh secret list ... | grep -qx NPM_TOKEN` as
+  // one pipeline — a failed listing reads as "no NPM_TOKEN" and exits 0, and
+  // this fails.
+  it("--apply fails when it cannot list the environment's secrets", () => {
+    const r = run(["--apply"], { FAKE_SECRETS: "NPM_TOKEN", FAKE_SECRET_LIST_FAIL: "1" });
+    expect(r.status).toBe(1);
+    expect(r.calls.filter((c) => c[0] === "gh" && c[2] === "delete")).toEqual([]);
+    expect(r.err).toContain("could not list the npm-publish secrets");
   });
 
   it("refuses an npm that cannot set a stage-only publisher", () => {
