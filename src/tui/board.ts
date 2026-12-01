@@ -843,7 +843,12 @@ function currentProgressLines(
       // Only a started execution has a transcript to pick: a pending row is
       // no click target, or a click would open another run of the lens.
       if (executions[i])
-        rowsOut?.push({ line: firstLine + lines.length, lens: name, nth: i, round: round.round_no });
+        rowsOut?.push({
+          line: firstLine + lines.length,
+          lens: name,
+          nth: i,
+          round: round.round_no,
+        });
       lines.push(truncate(agentLine(name, executions[i]), width));
     }
   }

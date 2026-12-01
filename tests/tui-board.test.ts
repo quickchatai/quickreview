@@ -1709,7 +1709,11 @@ describe("the transcript viewer in the board's pane", () => {
   it("the pane header keeps a delivery notice whole, cutting the header's tail", () => {
     const notice = "? steer #5012 unconfirmed (the sender gave no outcome)";
     for (const cols of [80, 100, 140]) {
-      const frame = renderBoard(liveView({ piFocus: true, piPr: 5012, noticeLine: notice }), cols, 40);
+      const frame = renderBoard(
+        liveView({ piFocus: true, piPr: 5012, noticeLine: notice }),
+        cols,
+        40,
+      );
       const header = stripAnsi(frame.lines[frame.meta["piTop"]! + 1]!);
       expect(header, `${cols} cols`).toContain(notice);
       expect(header, `${cols} cols`).toContain("LIVE pr-5012"); // which PR, still named
