@@ -20,7 +20,8 @@
 //     x.c:12`) are body text. The finding's text is the whole item: its title,
 //     its body, its nested bullets, markdown kept;
 //   - an item whose first line starts `Line N` / `Lines A-B` under a lead-in
-//     that names exactly ONE file (`…both in \`src/x.c\`:`) — that file;
+//     that names exactly ONE file (`…both in \`src/x.c\`:`) — that file,
+//     even when the line goes on to cite another `path:line`;
 //   - a PARAGRAPH whose first line STARTS with a location
 //     (`pkg/a.ts:372 — ACP mode …`); it takes the list that follows it with
 //     no blank line, when none of that list's items has a location of its own.
@@ -358,30 +359,29 @@ export function parseClaudeProse(
         if (loc) skipped.non_finding++;
         continue;
       }
-      if (loc) {
-        cands.push({
-          written: loc.written,
-          start: loc.start,
-          end: loc.end,
-          text: itemText,
-          group: g,
-        });
-        continue;
-      }
-      // `1. **Line 10533 — …**` under "both in `src/gpu/x.c`:"
+      // `1. **Line 10533 — …**` under "both in `src/gpu/x.c`:" — that file and
+      // line, even when the first line goes on to cite another `path:line`
       const lineOnly = /^[\s*_]*Lines?\s+(\d+)(?:\s*[-–]\s*(\d+))?\b/.exec(first);
       const file = lineOnly && leadIn !== null ? soleFile(leadIn) : undefined;
       if (lineOnly && file) {
         const a = Number(lineOnly[1]);
         const e = lineOnly[2] ? Number(lineOnly[2]) : a;
-        if (a < 1 || e < 1) {
-          skipped.unlocated++;
+        if (a >= 1 && e >= 1) {
+          cands.push({
+            written: file,
+            start: Math.min(a, e),
+            end: Math.max(a, e),
+            text: itemText,
+            group: g,
+          });
           continue;
         }
+      }
+      if (loc) {
         cands.push({
-          written: file,
-          start: Math.min(a, e),
-          end: Math.max(a, e),
+          written: loc.written,
+          start: loc.start,
+          end: loc.end,
           text: itemText,
           group: g,
         });

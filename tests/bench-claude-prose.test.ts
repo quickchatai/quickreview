@@ -349,6 +349,15 @@ describe("the parser's rules, one at a time", () => {
     expect(r.skipped.unlocated).toBe(1);
   });
 
+  // MUTATION: take the first line's `path:line` before the `Line N` anchor again — this fails
+  it("a `Line N` item under a one-file lead-in keeps that anchor over a later citation on its first line", () => {
+    const s =
+      "Two bugs, both in `src/gpu/x.c`:\n\n" +
+      "1. **Line 10533** — the same off-by-one as `src/gpu/y.c:12`.\n" +
+      "2. **Line 20** — the buffer leaks.\n";
+    expect(paths(s)).toEqual(["src/gpu/x.c:10533-10533", "src/gpu/x.c:20-20"]);
+  });
+
   it("the first location of the first line is the item's; later ones are body text", () => {
     const s =
       "I found 1 issue.\n\n- `src/a.ts:198` (and line 229; same bug in `src/b.ts:12`) — a clipboard error stalls.\n";
