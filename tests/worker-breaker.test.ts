@@ -15,8 +15,11 @@ import Database from "better-sqlite3";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { AnomalyWakePolicy } from "../src/anomalies.js";
+import { CompanionInbox } from "../src/companioninbox.js";
 import { StateStore, buildStatusSnapshot } from "../src/state.js";
-import { maybeWriteWorkerCrashAlerts } from "../src/tui/alerts.js";
+import { AlertConsumer, AlertPolicy, maybeWriteWorkerCrashAlerts } from "../src/tui/alerts.js";
+import { inboxAlert, inboxAlertName } from "../src/tui/inboxpull.js";
 import { stripAnsi } from "../src/tui/paint.js";
 import { topBar, type BoardView } from "../src/tui/board.js";
 import { WorkerBreaker } from "../src/workerbreaker.js";
@@ -342,6 +345,76 @@ describe("the TUI alert", () => {
     expect(
       names.map((n) => JSON.parse(readFileSync(join(alerts, n), "utf8")).cause).sort(),
     ).toEqual(["worker-crash-loop", "worker-failures-drain"]);
+  });
+
+  // The file is named for the park (and the drain) itself, so a TUI that
+  // opens later — or a second TUI on the same alerts dir — finds what was
+  // already said, pending or in the consumer's `.done/`, and stays quiet.
+  // MUTATION: name the file by the clock again — red.
+  it("a reopened TUI does not republish a park or a drain that was already published", () => {
+    const alerts = join(dir, "alerts");
+    const s = snap({
+      draining: true,
+      draining_reason: "worker_failures",
+      draining_since: "2026-10-19T10:00:00Z",
+    });
+    expect(maybeWriteWorkerCrashAlerts(alerts, s, true, { written: new Set() })).toHaveLength(2);
+    // Still pending: a second TUI with its own memory writes nothing.
+    expect(maybeWriteWorkerCrashAlerts(alerts, s, true, { written: new Set() })).toEqual([]);
+    new AlertConsumer(alerts, new AlertPolicy(20), {
+      notice: () => {},
+      badge: () => {},
+      notify: () => {},
+    }).scanOnce();
+    expect(readdirSync(alerts).filter((f) => f.endsWith(".json"))).toEqual([]);
+    // Archived: the TUI reopens with an empty memory and writes nothing.
+    expect(maybeWriteWorkerCrashAlerts(alerts, s, true, { written: new Set() })).toEqual([]);
+    // A new park of the same PR is news.
+    const reparked = {
+      ...s,
+      prs: s.prs.map((p) => ({
+        ...p,
+        worker_crash: { ...p.worker_crash!, parked_at: "2026-10-20T08:00:00.000Z" },
+      })),
+    };
+    expect(
+      maybeWriteWorkerCrashAlerts(alerts, reparked, true, { written: new Set() }),
+    ).toHaveLength(1);
+  });
+
+  // The daemon tells of a park twice: a `worker_crash_loop` anomaly in the
+  // companion inbox the TUI pulls into the alerts dir, and the snapshot this
+  // bridge reads. Filed under one cause, the second copy folds into the
+  // cooldown — one desktop notification per park, and one per drain.
+  // MUTATION: give the inbox's copy its own `inbox:<id>` cause — red.
+  it("a park and a drain reach the desktop once, though the inbox and the snapshot both report them", () => {
+    const store = new StateStore(":memory:");
+    const bot = new CompanionInbox({ root: join(dir, "bot") });
+    const wakes = new AnomalyWakePolicy({ writeInbox: bot.writer() });
+    store.setAnomalySink((signal) => wakes.onAnomaly(signal));
+    for (const n of [7, 8, 9]) upsert(store, n);
+    const b = new WorkerBreaker(store);
+    b.failure(9, "c1", "the provider refused");
+    b.failure(9, "c2", "the provider refused");
+    b.failure(7, "c3", "x");
+    expect(b.failure(8, "c4", "x").drained).toBe(true);
+    const alerts = join(dir, "alerts");
+    mkdirSync(alerts, { recursive: true });
+    const items = bot.list();
+    expect(items).toHaveLength(2);
+    for (const item of items)
+      writeFileSync(join(alerts, inboxAlertName(item)), JSON.stringify(inboxAlert(item)));
+    const snapshot = buildStatusSnapshot(store, true);
+    expect(
+      maybeWriteWorkerCrashAlerts(alerts, snapshot, true, { written: new Set() }),
+    ).toHaveLength(2);
+    const notified: string[] = [];
+    new AlertConsumer(alerts, new AlertPolicy(20), {
+      notice: () => {},
+      badge: () => {},
+      notify: (title) => notified.push(title),
+    }).scanOnce();
+    expect(notified).toHaveLength(2);
   });
 
   it("the board shows the drain's cause", () => {

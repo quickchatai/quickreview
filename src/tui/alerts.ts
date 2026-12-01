@@ -15,6 +15,7 @@
 //   (notice → alert) of a folded cause may break the cooldown exactly once a
 //   day. Spend is never an alert — that exclusion lives in the prompt.
 import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -511,12 +512,30 @@ export class AlertConsumer {
 }
 
 /** Publish `record` as `<alertsDir>/<name>` so a consumer never sees a partial
- * file: written under a dot-name (`pending()` skips those), then renamed. */
+ * file: written under a dot-name (`pending()` skips those), then renamed. The
+ * staging name is private to this call, so two TUIs publishing one name never
+ * share a staging file. */
 function publishAlert(alertsDir: string, name: string, record: unknown): void {
   mkdirSync(alertsDir, { recursive: true });
-  const tmp = join(alertsDir, `.${name}.tmp`);
+  const tmp = join(alertsDir, `.${name}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`);
   writeFileSync(tmp, JSON.stringify(record));
   renameSync(tmp, join(alertsDir, name));
+}
+
+/** `publishAlert` unless `name` is already there — pending in the alerts dir,
+ * or archived by the consumer into `.done/`. For a name derived from the
+ * incident, that is "already said", across TUI restarts and across TUIs on
+ * one alerts dir. False when it was already there. */
+function publishAlertOnce(alertsDir: string, name: string, record: unknown): boolean {
+  if (existsSync(join(alertsDir, name)) || existsSync(join(alertsDir, ".done", name))) return false;
+  publishAlert(alertsDir, name, record);
+  return true;
+}
+
+/** An instant from a snapshot as a file-name stamp: ISO punctuation, and
+ * anything else that is not a letter or digit, becomes `-`. */
+function nameStamp(iso: string): string {
+  return iso.replace(/[^0-9A-Za-z-]/g, "-");
 }
 
 // ---- a model credential the daemon saw refused → the same alert pipeline ----
@@ -666,6 +685,12 @@ export function maybeWriteCurationAlert(
 
 // ---- a PR parked by the worker crash-loop breaker → the same alert pipeline ----
 
+/** The cause a worker park is filed under — by the bridge below, and by the
+ * inbox pull's copy of the same incident (`bridgedAnomalyCause`). */
+export const WORKER_PARK_CAUSE = "worker-crash-loop";
+/** The cause a worker-failures drain is filed under, likewise. */
+export const WORKER_DRAIN_CAUSE = "worker-failures-drain";
+
 export interface WorkerCrashAlertMemory {
   /** `<pr>@<parked_at>` of every park a file was already written for. */
   written: Set<string>;
@@ -674,8 +699,11 @@ export interface WorkerCrashAlertMemory {
 /**
  * Bridge from status.json (`prs[].worker_crash.parked_at`, and `draining_reason`
  * `worker_failures`) into the alert pipeline: ONE alert-tier file per park, and
- * one per breaker drain, keyed by when they began so a TUI that opens later does
- * not repeat what a running one already said. Fresh snapshots only.
+ * one per breaker drain. The file is named for when the park or drain began, and
+ * a name already in the alerts dir or its `.done/` is not written again, so a
+ * TUI that opens later, or a second TUI on the same alerts dir, does not repeat
+ * what was already said. A drain that reports no start is named by the clock
+ * and remembered by this process only. Fresh snapshots only.
  */
 export function maybeWriteWorkerCrashAlerts(
   alertsDir: string,
@@ -693,30 +721,26 @@ export function maybeWriteWorkerCrashAlerts(
   const names: string[] = [];
   const write = (
     key: string,
+    began: string | undefined,
     cause: string,
     pr: number | null,
     title: string,
     body: string,
   ): void => {
     if (mem.written.has(key)) return;
-    const name = `${now().toISOString().replace(/[:.]/g, "-")}-${cause}${pr === null ? "" : `-${pr}`}.json`;
-    publishAlert(alertsDir, name, {
-      tier: "alert",
-      cause,
-      pr,
-      title,
-      body,
-      ts: now().toISOString(),
-    });
+    const name = `${nameStamp(began ?? now().toISOString())}-${cause}${pr === null ? "" : `-${pr}`}.json`;
+    const record = { tier: "alert", cause, pr, title, body, ts: now().toISOString() };
+    const published = publishAlertOnce(alertsDir, name, record);
     mem.written.add(key);
-    names.push(name);
+    if (published) names.push(name);
   };
   for (const pr of snapshot.prs) {
     const crash = pr.worker_crash;
     if (!crash?.parked_at) continue;
     write(
       `${pr.number}@${crash.parked_at}`,
-      "worker-crash-loop",
+      crash.parked_at,
+      WORKER_PARK_CAUSE,
       pr.number,
       `PR #${pr.number} parked: its workers keep failing`,
       `${crash.failures} consecutive worker failures; no worker starts for it until rerun-round or restart-session. Last error: ${crash.last_error ?? "unknown"}`,
@@ -725,7 +749,8 @@ export function maybeWriteWorkerCrashAlerts(
   if (snapshot.draining && snapshot.draining_reason === "worker_failures")
     write(
       `drain@${snapshot.draining_since ?? ""}`,
-      "worker-failures-drain",
+      snapshot.draining_since || undefined,
+      WORKER_DRAIN_CAUSE,
       null,
       "workers failing on several PRs: the bot is draining",
       snapshot.draining_until
@@ -736,6 +761,10 @@ export function maybeWriteWorkerCrashAlerts(
 }
 
 // ---- reviews run on another model or credential → the same alert pipeline ----
+
+/** The cause a route change is filed under — by the bridge below, and by the
+ * inbox pull's copy of the same change (`bridgedAnomalyCause`). */
+export const MODEL_ROUTE_CAUSE = "model-route-changed";
 
 export interface ModelRouteAlertMemory {
   /** The route the last fresh snapshot carried; undefined until one did. */
@@ -773,7 +802,7 @@ export function maybeWriteModelRouteAlert(
   const name = `${now().toISOString().replace(/[:.]/g, "-")}-model-route-changed.json`;
   publishAlert(alertsDir, name, {
     tier: "alert",
-    cause: "model-route-changed",
+    cause: MODEL_ROUTE_CAUSE,
     pr: null,
     title: "reviews now run on another model or credential",
     body: routeChangeText(prev, route),
@@ -783,4 +812,24 @@ export function maybeWriteModelRouteAlert(
   // change to the next poll.
   mem.last = route;
   return name;
+}
+
+// ---- the inbox's copy of an incident a bridge above also reports ----------
+
+/**
+ * The cause an anomaly item from the companion inbox is filed under when a
+ * snapshot bridge above reports the same incident: the daemon raises the
+ * anomaly into the inbox the TUI pulls AND carries the fact in status.json, so
+ * both copies land in the alerts dir. Under the bridge's cause the later copy
+ * folds into the cooldown instead of notifying again. Read from the item's
+ * header line, `ANOMALY (<kind>)` and ` — PR #<n>` for a PR's, which both
+ * kinds' items open with (the anomaly wake's generic text in
+ * src/anomalies.ts, and the breaker's own in src/workerbreaker.ts).
+ * Undefined for any other line: that item keeps its own cause.
+ */
+export function bridgedAnomalyCause(header: string): string | undefined {
+  const m = /^ANOMALY \(([a-z_]+)\)( — PR #\d+)?/.exec(header);
+  if (m?.[1] === "worker_crash_loop") return m[2] ? WORKER_PARK_CAUSE : WORKER_DRAIN_CAUSE;
+  if (m?.[1] === "model_route_changed") return MODEL_ROUTE_CAUSE;
+  return undefined;
 }
