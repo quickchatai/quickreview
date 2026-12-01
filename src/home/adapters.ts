@@ -283,6 +283,16 @@ export function reviewCli(env: Readonly<Record<string, string | undefined>>, cwd
   return { execPath: process.execPath, bin: detachedEntry(), cwd, env };
 }
 
+/** The config the home's reviews run on, read as `qcr review` reads it
+ * (src/reviewcli.ts): the install's config over the shipped defaults, with
+ * the wizards' secrets-dir override (`$QC_SECRETS_DIR`) below a configured
+ * one. A saved review is posted on it, so the post resolves its GitHub
+ * credential from the secrets dir the review read the PR with. */
+export function homeReviewConfig(env: Readonly<Record<string, string | undefined>>) {
+  return loadOneShotConfig({ root: assetRoot(), env, secretsOverride: env["QC_SECRETS_DIR"] })
+    .cfg;
+}
+
 export function realReviewsPort(
   env: Readonly<Record<string, string | undefined>>,
   stack: { root: string; runner: ProcessRunner },
@@ -291,7 +301,7 @@ export function realReviewsPort(
   // the home's own working directory (src/home/launch.ts `homePaths`)
   const cwd = join(state, "home");
   const proc = reviewCli(env, cwd);
-  const config = () => loadOneShotConfig({ root: assetRoot(), env }).cfg;
+  const config = () => homeReviewConfig(env);
   return reviewsPort({
     registry: join(state, "review", "detached"),
     reportsDir: join(cwd, "reviews"),

@@ -14,7 +14,9 @@ import {
   type QcrResult,
   type ReviewsPortDeps,
 } from "../src/home/reviews.js";
-import { realReviewsPort, reviewCli } from "../src/home/adapters.js";
+import { homeReviewConfig, realReviewsPort, reviewCli } from "../src/home/adapters.js";
+import { loadOneShotConfig } from "../src/homes.js";
+import { assetRoot } from "@quickchatai/pi-quickreview/src/assetroot.js";
 import { detachedEntry } from "../src/reviewdetach.js";
 import type { DaemonSnapshot } from "../src/home/daemonstatus.js";
 import type { Known } from "../src/home/ports.js";
@@ -905,5 +907,27 @@ describe("the real port's CLI", () => {
     expect(dirs).toEqual(expect.arrayContaining(["dist", "src"]));
     expect(dirs).not.toContain("bin");
     expect(dirs).toContain(relative(ROOT, cli.bin).split(sep)[0]);
+  });
+});
+
+describe("the real port's config", () => {
+  /** The config `qcr review` runs on, as src/reviewcli.ts loads it. */
+  const reviewsOwn = (env: Record<string, string>) =>
+    loadOneShotConfig({ root: assetRoot(), env, secretsOverride: env["QC_SECRETS_DIR"] }).cfg;
+
+  // MUTATION: drop `secretsOverride` from homeReviewConfig (src/home/adapters.ts)
+  // - the post resolves its credential from the default secrets dir while the
+  // review read the PR from $QC_SECRETS_DIR's App, posting as another identity,
+  // and this fails.
+  it("posts on the secrets dir the review ran on, the wizards' override below a configured one", () => {
+    const dir = mkdtempSync(join(tmp, "config-"));
+    const file = join(dir, "config.toml");
+    writeFileSync(file, "dry_run = true\n");
+    const env = { HOME: join(dir, "home"), QCR_CONFIG: file, QC_SECRETS_DIR: "/srv/qc-secrets" };
+    expect(homeReviewConfig(env).github.secrets_dir).toBe("/srv/qc-secrets");
+    expect(homeReviewConfig(env).github.secrets_dir).toBe(reviewsOwn(env).github.secrets_dir);
+    writeFileSync(file, 'dry_run = true\n[github]\nsecrets_dir = "/srv/configured"\n');
+    expect(homeReviewConfig(env).github.secrets_dir).toBe("/srv/configured");
+    expect(homeReviewConfig(env).github.secrets_dir).toBe(reviewsOwn(env).github.secrets_dir);
   });
 });
