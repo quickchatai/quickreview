@@ -403,19 +403,22 @@ export async function pullPrSession(o: OpenPrOptions, deps: PrPullDeps): Promise
   let text: string;
   let source: "live" | "archive";
   let remotePath: string;
+  /** The local copy's file name. */
+  let name: string;
   if (live !== undefined) {
     const read = await readLive(live, deps);
     if ("error" in read) return fail(read.error);
     text = read.text;
     source = "live";
     remotePath = live.path;
+    name = basename(live.path);
   } else {
     const manifest = all.find((l) => l.kind === "archive-manifest");
     if (manifest === undefined)
       return fail(`pr-${o.pr} has no session on ${where}, live or archived`);
     const got = await pullArchived(o.pr, manifest.path, deps);
     if (typeof got === "string") return fail(got);
-    ({ text, remotePath } = got);
+    ({ text, remotePath, name } = got);
     source = "archive";
   }
 
@@ -456,7 +459,7 @@ export async function pullPrSession(o: OpenPrOptions, deps: PrPullDeps): Promise
 
   const dir = cut ? join(base, `round-${cut.round}`) : base;
   mkdirSync(dir, { recursive: true });
-  const file = placeCopy(dir, MAIN_SESSION_DIR, basename(remotePath).replace(/\.gz$/, ""), text);
+  const file = placeCopy(dir, MAIN_SESSION_DIR, name, text);
   record(dir, {
     version: 1,
     pr: o.pr,
@@ -503,13 +506,14 @@ async function readLive(
 /**
  * The newest archived transcript, through `extractPr` on a mirror: the manifest and
  * the one gzip are read off the box, laid out as an archive root, and extracted
- * with every byte checked against the sha256 the manifest records.
+ * with every byte checked against the sha256 the manifest records. `name` is the
+ * extracted file's (a versioned gzip's `.v<k>` before its `.jsonl`).
  */
 async function pullArchived(
   pr: number,
   manifestPath: string,
   deps: PrPullDeps,
-): Promise<string | { text: string; remotePath: string }> {
+): Promise<string | { text: string; remotePath: string; name: string }> {
   const { cfg, ssh } = deps;
   const root = remoteSandboxRoot(cfg);
   const mtext = await ssh(cfg.ssh_host, readArgv(cfg, manifestPath, 64 * 1024 * 1024), {
@@ -561,7 +565,11 @@ async function pullArchived(
       return `the archive extract failed: ${res.errors.map((e) => `${e.path}: ${e.error}`).join("; ")}`;
     const out = res.files.find((f) => f.from === rel);
     if (out === undefined) return `the archive extract produced nothing for ${rel}`;
-    return { text: readFileSync(join(to, out.path), "utf8"), remotePath: gzPath };
+    return {
+      text: readFileSync(join(to, out.path), "utf8"),
+      remotePath: gzPath,
+      name: basename(out.path),
+    };
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }

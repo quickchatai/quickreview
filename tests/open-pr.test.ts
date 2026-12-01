@@ -14,6 +14,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   statSync,
   utimesSync,
@@ -601,6 +602,31 @@ describe("[open-pr] an archived session", () => {
       for (const s of r.scripts) expect(s, s).not.toMatch(WRITES);
       // the scratch mirror went with the pull
       expect(readdirSync(join(r.home, "open")).filter((n) => n.startsWith("pull-"))).toEqual([]);
+    },
+  );
+
+  it(
+    "a later revision under a versioned archive name comes through as a `*.jsonl`",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const { f, texts } = await archived();
+      const dir = join(f.root, "archive", "pr-7");
+      const manifestFile = join(dir, "manifest.json");
+      const m = JSON.parse(readFileSync(manifestFile, "utf8")) as {
+        entries: Array<{ kind: string; archive?: string; source?: string }>;
+      };
+      const newest = f.transcripts[2]!;
+      const e = m.entries.find((x) => x.kind === "transcript" && x.source === newest)!;
+      const v2 = e.archive!.replace(/\.jsonl\.gz$/, ".jsonl.v2.gz");
+      renameSync(join(dir, e.archive!), join(dir, v2));
+      e.archive = v2;
+      writeFileSync(manifestFile, `${JSON.stringify(m, null, 1)}\n`);
+      const r = rig(f.root);
+      const got = await pullPrSession({ pr: 7 }, r.deps);
+      expect(got.ok).toBe(true);
+      if (!got.ok) return;
+      expect(readFileSync(got.file, "utf8")).toBe(texts[2]);
+      expect(basename(got.file)).toBe(basename(newest).replace(/\.jsonl$/, ".v2.jsonl"));
     },
   );
 

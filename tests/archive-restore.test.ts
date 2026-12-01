@@ -975,6 +975,40 @@ describe("a restore cut short, then a re-close: nothing is compressed twice (reh
       expect(archiveRow(f.store, f.pr)).toMatchObject({ transcript_files: 3 });
     },
   );
+
+  it(
+    "…but never for a damaged copy: an earlier gzip that no longer decompresses to those bytes keeps the new one",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const f = await archived();
+      reopen(f);
+      const a = onArchiver(f);
+      await a.beforeBirth(f.pr);
+      a.stop();
+      const t = f.transcripts[1]!;
+      const p = join(f.root, t);
+      const bytes = readFileSync(p);
+      const { mtime } = statSync(p);
+      const copy = `${p}.copy`;
+      writeFileSync(copy, bytes);
+      utimesSync(copy, mtime, mtime);
+      renameSync(copy, p);
+      // The earlier gzip, damaged on disk: it decompresses to other bytes.
+      const dir = join(f.root, "archive", `pr-${f.pr}`);
+      const base = `transcripts/${t.slice(`state/pi-sessions/pr-${f.pr}/`.length)}.gz`;
+      writeFileSync(join(dir, base), gzipSync(Buffer.from("damaged\n")));
+      const logs: string[] = [];
+      await reclose(f, [], logs);
+      expect(logs.some((l) => /holds the bytes .* already does: reused/.test(l))).toBe(false);
+      const mine = manifestOf(f).entries.filter((e) => e.kind === "transcript" && e.source === t);
+      const last = mine.at(-1)!;
+      expect(last.reused).toBeUndefined();
+      expect(last.archive).not.toBe(base);
+      expect(gunzipSync(readFileSync(join(dir, last.archive as string))).equals(bytes)).toBe(true);
+      expect(last.source_removed_at).toBeTruthy();
+      expect(existsSync(p)).toBe(false);
+    },
+  );
 });
 
 describe("a restore has priority over a running pass (§8.3)", () => {

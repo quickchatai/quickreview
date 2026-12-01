@@ -169,7 +169,7 @@ export async function archivePiGlobal(deps: PiGlobalPassDeps): Promise<StorePass
   const { removed, stop: unlinkStop } = await writer.unlinkAll(pass.unlinks, () =>
     deps.signal.aborted ? "stopping" : unlinkStopOf(deps.stopReason()),
   );
-  await writer.finish(removed, []);
+  res.unsettled = !(await writer.finish(removed, []));
   // Emptied directories, deepest first, never recursively, never the store.
   await removeEmptyDirs(dirs);
   const stop = pass.stop ?? unlinkStop;

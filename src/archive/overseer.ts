@@ -277,7 +277,7 @@ export async function archiveOverseer(deps: OverseerPassDeps): Promise<StorePass
         removedDuplicates.push(d.entry);
       else incomplete = true;
     }
-  await writer.finish(removed, []);
+  res.unsettled = !(await writer.finish(removed, []));
 
   stop = stop ?? unlinkStop ?? duplicateStop;
   if (unlinks.some((u) => !removed.has(u.source))) incomplete = true;
