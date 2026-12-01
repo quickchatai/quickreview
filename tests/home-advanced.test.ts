@@ -608,6 +608,46 @@ describe("Advanced over the wizard's own step modules", () => {
     expect(file.choices[CHOICE_KEYS.githubAuth]).toBe("app");
   });
 
+  // MUTATION: log the webhook-placeholder line after the page to open — this fails.
+  it("A GitHub App with no fixed webhook host: the page to open is the notice while it waits", async () => {
+    writeFileSync(
+      join(root, "config.toml"),
+      setTomlKey(configText(), "github", "repo", "acme/widgets") ?? configText(),
+    );
+    let seen = "";
+    let h: Home | undefined;
+    const stand = (id: string): SetupStep<OnboardAdapters> => ({
+      id,
+      title: id,
+      explain: "",
+      order: id === GITHUB_ACCOUNT_STEP_ID ? 33 : 65,
+      run: async () => ({ ok: true, checks: [{ name: id, ok: true, detail: `${id} stand-in` }] }),
+      verify: async () => ({ ok: true, checks: [] }),
+    });
+    const app = githubAppStep({
+      repoRoot,
+      env: {},
+      serveCallback: async (o) => {
+        const url = "http://127.0.0.1:8788/";
+        o.page({ url, redirectUrl: `${url}manifest-callback` });
+        return {
+          url,
+          redirectUrl: `${url}manifest-callback`,
+          waitForCode: async () => {
+            seen = h!.text();
+            return { code: null, detail: "no callback" };
+          },
+          close: async () => undefined,
+        };
+      },
+    });
+    const port = realPort(() => [stand(GITHUB_ACCOUNT_STEP_ID), app, stand(APP_SLUG_STEP_ID)]);
+    h = await openHome(port, { select: picking(ADVANCED.identity, () => "Create the App") });
+    await h.pi.tool("home_advanced");
+    expect(seen).toMatch(/open http:\/\/127\.0\.0\.1:8788\//);
+    expect(seen).not.toMatch(/REPLACE-WITH-YOUR-WEBHOOK-HOST/);
+  });
+
   it("Slack's step: off says how to set it up; on, with its tokens, is done", async () => {
     const off = await openHome(
       realPort(() => [slackStep()]),

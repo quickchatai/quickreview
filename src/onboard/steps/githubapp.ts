@@ -1275,17 +1275,19 @@ export function githubAppStep(opts: GithubAppStepOptions = {}): OnboardingStep {
     }
 
     try {
-      log(ctx, `open ${listener.url} in your browser and click "Create the App on GitHub".`);
-      log(
-        ctx,
-        `it creates "${name}" under ${formatTarget(target)}; you can rename it on GitHub's own page.`,
-      );
+      // The page to open is the last line with a link before the wait: a
+      // surface that keeps the latest link (the home's notice) shows it.
       if (!webhookUrl)
         log(
           ctx,
           `the webhook URL is the manifest placeholder (${manifest.hook_attributes.url}) — no fixed hostname was recorded by the ingress step. ` +
             "A rotating tunnel's daemon re-points it itself; under polling nothing is delivered; for any other endpoint, set it on the App's settings page.",
         );
+      log(ctx, `open ${listener.url} in your browser and click "Create the App on GitHub".`);
+      log(
+        ctx,
+        `it creates "${name}" under ${formatTarget(target)}; you can rename it on GitHub's own page.`,
+      );
       if (opts.openBrowser) {
         const opener = process.platform === "darwin" ? "open" : "xdg-open";
         await ctx.adapters.runner.run(opener, [listener.url]).catch(() => undefined);
