@@ -677,6 +677,18 @@ mode_login() {
   else
     shared=""
   fi
+  # pi runs in a tmux session (loginInPi). A tmux server already running here
+  # (the daemon's, when this is a `docker exec` into the bot) would run it in
+  # the environment that server started with, not this one, and pi would sign
+  # in to the container's own pi home instead of PI_CODING_AGENT_DIR. So the
+  # login starts a tmux server of its own, from this environment: a socket
+  # directory of its own under the one tmux would use, and no $TMUX naming
+  # another server.
+  local tmux_dir
+  tmux_dir="$(mktemp -d "${TMUX_TMPDIR:-/tmp}/qcr-login.XXXXXX")" ||
+    die "login: no socket directory for the login's tmux server under ${TMUX_TMPDIR:-/tmp}"
+  unset TMUX
+  export TMUX_TMPDIR="$tmux_dir"
   # The bot's login has ONE refresher (src/loginrefresh/); when this
   # container runs it, it stands down for the login and takes over again after.
   login_handover_begin
@@ -684,6 +696,7 @@ mode_login() {
   # however the session ended, and the refresher is released after that.
   local rc=0
   sh -c "$script" || rc=$?
+  rm -rf "$tmux_dir"
   [ -n "$shared" ] || share_login
   login_handover_end
   exit "$rc"
@@ -767,14 +780,17 @@ login_handover_end() {
 
 # Leave pi's agent dir (the login volume) readable by a later run under any
 # uid, and writable by a later login under any uid: the login group, files
-# 0660, directories 2770. Best effort per entry - what another uid wrote in an
-# earlier login was shared by that login already, and this uid may not own it.
+# 0660, programs (a file its owner may execute, such as a tool pi fetched into
+# bin/) 0770, directories 2770. Best effort per entry - what another uid wrote
+# in an earlier login was shared by that login already, and this uid may not
+# own it.
 share_login() {
   local dir="$HOME/.pi/agent"
   [ -d "$dir" ] || return 0
   find "$dir" -mindepth 1 ! -group "$LOGIN_GID" -exec chgrp -h "$LOGIN_GID" {} + 2>/dev/null || true
   find "$dir" -mindepth 1 -type d -exec chmod 2770 {} + 2>/dev/null || true
-  find "$dir" -mindepth 1 -type f -exec chmod 0660 {} + 2>/dev/null || true
+  find "$dir" -mindepth 1 -type f -perm -u=x -exec chmod 0770 {} + 2>/dev/null || true
+  find "$dir" -mindepth 1 -type f ! -perm -u=x -exec chmod 0660 {} + 2>/dev/null || true
 }
 
 # ssh will not run for a uid the image has no passwd entry for, and the tui and
