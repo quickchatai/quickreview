@@ -584,12 +584,13 @@ export class HomeModel {
   /** The first notice, once everything has been read. */
   private greet(): void {
     const repo = this.repo();
-    if (this.state.pulls.kind === "unknown" && repo !== null) {
+    const pulls = this.state.pulls;
+    if (pulls.kind === "unknown" && repo !== null) {
       this.pullsWarned = true;
-      this.say(`Couldn't read ${repo}'s pull requests: ${this.state.pulls.why}.`, "warn");
+      this.say(`Couldn't read ${repo}'s pull requests: ${pulls.why}.`, "warn");
       return;
     }
-    if (this.pullsWarned) {
+    if (this.pullsWarned && pulls.kind === "known") {
       // the list came back: the warning about it no longer holds
       this.pullsWarned = false;
       const open = this.ordered().length;
@@ -601,6 +602,14 @@ export class HomeModel {
     const gaps = this.gaps();
     if (gaps.length > 0) {
       this.say("Not set up yet: the steps above say what is missing.", "warn");
+      return;
+    }
+    // no list read (the repository is unknown or none is chosen): no count,
+    // and the list's return says its own
+    if (pulls.kind !== "known") {
+      this.pullsWarned = true;
+      const why = pulls.kind === "unknown" ? pulls.why : "they are still being read";
+      this.say(`Couldn't list the pull requests: ${why}.`, "warn");
       return;
     }
     const user = nullable(this.state.github);
