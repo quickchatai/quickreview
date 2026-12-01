@@ -53,9 +53,10 @@ import {
   deployArgv,
   deployCommandLine,
   recordedReleaseVersion,
+  releaseVersionOf,
 } from "./deploysh.js";
 import { readTomlKey, type IngressOption } from "./ingress.js";
-import { inventoryTargetMismatch } from "./inventory.js";
+import { VM_INVENTORY_STEP_ID, inventoryTargetMismatch, vmDeployNames } from "./inventory.js";
 import { sshArgv, sshCommandLine } from "./ssh.js";
 import { sshAliasOf, topologyOf } from "./topology.js";
 
@@ -93,8 +94,9 @@ export interface StackTransport {
    * levers do. Used for the operator's own commands only. */
   execAsRoot(argv: readonly string[]): Promise<ProcessResult>;
   /** Run an argv INSIDE the container that owns the memory engine: the memory
-   * sidecar on the compose stack, `[tui] memory_container` (else the daemon's
-   * container) on the server route. */
+   * sidecar on the compose stack; on the server route the one
+   * `[tui] memory_container` names apart from the daemon's, else the sidecar
+   * the deploy runs — the container the stack check probes. */
   execMemory(argv: readonly string[]): Promise<ProcessResult>;
   /** Layer 2 of verification: does the daemon answer `GET /health`? */
   health(): Promise<CheckResult>;
@@ -202,6 +204,9 @@ export interface RemoteFacts {
   /** The container the memory engine runs in: `[tui] memory_container`, else `container`. */
   memoryContainer: string;
   sudo: boolean;
+  /** The loopback port the server's run spec publishes the daemon on: the
+   * inventory's `webhook_port`, else group_vars' (never config.toml's own
+   * `[server] port`, which is the port inside the container). */
   port: number;
 }
 
@@ -212,7 +217,6 @@ export function remoteFactsFor(
   const text = readConfigText(adapters);
   const container = (text ? readTomlKey(text, "tui", "container") : null)?.trim();
   const sudo = (text ? readTomlKey(text, "tui", "sudo_docker") : null)?.trim();
-  const port = (text ? readTomlKey(text, "server", "port") : null)?.trim();
   const daemonContainer = container && container !== "" ? container : TUI_DEFAULTS.container;
   const memory = (text ? readTomlKey(text, "tui", "memory_container") : null)?.trim();
   return {
@@ -222,7 +226,7 @@ export function remoteFactsFor(
     // The playbook's Docker socket is root-owned; sudo is the shipped default
     // and only an explicit `false` turns it off.
     sudo: sudo === undefined || sudo === "" ? TUI_DEFAULTS.sudo_docker : sudo !== "false",
-    port: port && /^[0-9]{1,5}$/.test(port) ? Number(port) : 8787,
+    port: vmDeployNames(rootOf(adapters)).webhookPort,
   };
 }
 
@@ -239,9 +243,6 @@ function psRows(stdout: string): Array<{ name: string; rest: string }> {
       return cut < 0 ? { name: l, rest: "" } : { name: l.slice(0, cut), rest: l.slice(cut).trim() };
     });
 }
-
-/** deploy.sh's default `memory_container_name` for the VM sidecar. */
-const DEPLOY_MEMORY_CONTAINER = "quickreview-memory";
 
 function sshTransport(ctx: StepContext, opts: TransportOptions): StackTransport {
   const root = rootOf(ctx.adapters);
@@ -260,11 +261,12 @@ function sshTransport(ctx: StepContext, opts: TransportOptions): StackTransport 
   );
   const dockerPrefix = facts.sudo ? ["sudo", "docker"] : ["docker"];
   const memoryContainer = facts.memoryContainer;
-  // The sidecar the stack check probes: the one `[tui] memory_container` names
-  // apart from the daemon's container, else the sidecar scripts/deploy.sh always
-  // deploys on the VM (`memory_container_name`), never the daemon's own name.
+  // The container the memory engine runs in, for the stack check and for
+  // execMemory alike: the one `[tui] memory_container` names apart from the
+  // daemon's container, else the sidecar scripts/deploy.sh always deploys on
+  // the VM (`memory_container_name`), never the daemon's own name.
   const sidecarContainer =
-    memoryContainer !== facts.container ? memoryContainer : DEPLOY_MEMORY_CONTAINER;
+    memoryContainer !== facts.container ? memoryContainer : vmDeployNames(root).memoryContainer;
   const remote = (argv: readonly string[]): Promise<ProcessResult> =>
     ctx.adapters.runner.run("ssh", sshArgv(facts.alias, argv));
   const healthEndpoint = `http://127.0.0.1:${facts.port}/health`;
@@ -474,7 +476,7 @@ function sshTransport(ctx: StepContext, opts: TransportOptions): StackTransport 
     async execMemory(argv) {
       if (facts.alias === "")
         return { code: 1, stdout: "", stderr: "no ssh alias recorded for the server route" };
-      return remote([...dockerPrefix, "exec", memoryContainer, ...argv]);
+      return remote([...dockerPrefix, "exec", sidecarContainer, ...argv]);
     },
 
     async health() {
@@ -560,7 +562,21 @@ function sshTransport(ctx: StepContext, opts: TransportOptions): StackTransport 
               `the changed config is NOT known to be on the server. Fix: \`${shipLine()}\` ships it`,
           };
         }
-        if (!psRows(ps.stdout).some((r) => r.name === facts.container)) return nothingDeployed;
+        if (!psRows(ps.stdout).some((r) => r.name === facts.container)) {
+          // No such container is only "nothing deployed" while no release is
+          // recorded for this host. With one recorded, the server runs a
+          // container under another name ([tui] container left from the
+          // compose route, say), and the config has not reached it.
+          if (version === null) return nothingDeployed;
+          return {
+            name: "daemon-restart",
+            ok: false,
+            detail:
+              `no ${facts.container} container exists on ${facts.alias}, yet release ${version} is recorded as deployed ` +
+              "there — [tui] container names a container the deploy did not create, so the changed config is NOT known " +
+              `to be on the server. Fix: run the ${VM_INVENTORY_STEP_ID} step (it sets [tui] container to the deploy's name), then \`${shipLine()}\``,
+          };
+        }
         return {
           name: "daemon-restart",
           ok: false,
@@ -570,8 +586,9 @@ function sshTransport(ctx: StepContext, opts: TransportOptions): StackTransport 
             "ships the change and recreates the container",
         };
       }
-      // The deploy ships to whatever the inventory names; everything above
-      // checked facts.alias. Refuse rather than ship to a host never looked at.
+      // The deploy ships to whatever the inventory names, or to an inherited
+      // $QC_VM_HOST; everything above checked facts.alias. Refuse rather than
+      // ship to a host never looked at.
       const mismatch = inventoryTargetMismatch(root, facts.alias, effectiveInventoryPath(root));
       if (mismatch !== null) {
         return {
@@ -580,9 +597,6 @@ function sshTransport(ctx: StepContext, opts: TransportOptions): StackTransport 
           detail: `not shipping: ${mismatch}. The file on disk here is already correct; it reaches the server with the next deploy`,
         };
       }
-      log(
-        `shipping the changed config to ${facts.alias} with \`${shipLine()}\` — on the server route the deploy IS the restart`,
-      );
       if (version === null) {
         return {
           name: "daemon-restart",
@@ -593,6 +607,28 @@ function sshTransport(ctx: StepContext, opts: TransportOptions): StackTransport 
             "`scripts/deploy.sh release <version>` yourself",
         };
       }
+      // The recorded release is the last one the wizard saw succeed. One the
+      // updater put in place after it (the TUI's deploy tab, a hand-run
+      // deploy.sh, or a wizard release whose updater succeeded and whose later
+      // check failed) is what runs, and re-releasing the recorded version
+      // would roll the server back to it. An unreadable report ships on:
+      // deploy.sh's own release refuses a server whose updater it cannot read.
+      const status = await remote(UPDATE_STATUS_ARGV);
+      const landed = status.code === 0 ? landedReleaseOf(status.stdout) : null;
+      if (landed !== null && landed !== version) {
+        return {
+          name: "daemon-restart",
+          ok: false,
+          detail:
+            `not shipping: the updater on ${facts.alias} last put release ${landed} in place, but the release recorded ` +
+            `here is ${version} — re-releasing ${version} to ship the config would roll the server back. The file on disk ` +
+            `here is already correct. Fix: run the deploy step with version ${landed} (it records it and ships this config), ` +
+            `or \`${deployCommandLine("release", { version: landed })}\` yourself`,
+        };
+      }
+      log(
+        `shipping the changed config to ${facts.alias} with \`${shipLine()}\` — on the server route the deploy IS the restart`,
+      );
       const r = await stream.run("bash", deployArgv(root, "release", { version }), (line) =>
         log(line),
       );
@@ -616,6 +652,30 @@ function sshTransport(ctx: StepContext, opts: TransportOptions): StackTransport 
     execCommand,
     cliCommand,
   };
+}
+
+/** The updater's own report on the server (`scripts/deploy.sh` and the TUI's
+ * deploy tab read the same). Read-only. */
+const UPDATE_STATUS_ARGV = ["sudo", "qcr-update", "status", "--json"];
+
+/**
+ * The release the updater's last run left running, from its
+ * `status --json` report: `last_run.version` when that run recreated the
+ * container (`ok`, or `failed-forward`, which is fixed forward rather than
+ * rolled back). null otherwise — a run that was refused or rescued left the
+ * version before it running, and the report does not name that one.
+ */
+export function landedReleaseOf(statusJson: string): string | null {
+  let report: unknown;
+  try {
+    report = JSON.parse(statusJson);
+  } catch {
+    return null;
+  }
+  const last = (report as { last_run?: unknown } | null)?.last_run;
+  if (typeof last !== "object" || last === null) return null;
+  const { version, result } = last as Record<string, unknown>;
+  return result === "ok" || result === "failed-forward" ? releaseVersionOf(version) : null;
 }
 
 // ---- shared -----------------------------------------------------------------
