@@ -26,6 +26,7 @@
 // it), and remote sudo must be passwordless (the playbook runs `become: true`,
 // and a sudo password prompt is the same hang wearing a different hat).
 import {
+  newAgentFollowUp,
   sshIdentityLines,
   sshAgentUnavailable,
   sshConfigRows,
@@ -143,8 +144,7 @@ export function agentLoadCommands(agent: AgentState): string {
  * it, which this session never had, so they start qcr again from that shell. */
 export function agentFollowUp(agent: AgentState): string {
   return agent.kind === "no-agent"
-    ? "The agent this starts is known only to that shell, through its SSH_AUTH_SOCK, and this session cannot " +
-        "reach it: quit, start `qcr` again from that same shell, and run this step again."
+    ? `${newAgentFollowUp("qcr")}, and run this step again.`
     : "Then run this step again.";
 }
 

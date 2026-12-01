@@ -30,6 +30,7 @@ import {
   sshArgv,
   sshPreflightStep,
 } from "../src/onboard/steps/ssh.js";
+import { newAgentFollowUp } from "../src/ssh-observation.js";
 import { SSH_ALIAS_CHOICE_KEY, TOPOLOGY_CHOICE_KEY } from "../src/onboard/steps/topology.js";
 
 let root: string;
@@ -203,6 +204,8 @@ describe("a missing key: the passphrase trap, in the open", () => {
       expect(said).toMatch(/eval "\$\(ssh-agent -s\)"/);
       expect(said).toMatch(/SSH_AUTH_SOCK/);
       expect(said).toMatch(/start `qcr` again from that same shell/);
+      // The one wording the TUI's connection triage uses too.
+      expect(said).toContain(newAgentFollowUp("qcr"));
       expect(said).not.toMatch(/Then run this step again/);
     }
     // An agent that runs but is empty is one this session already reaches.

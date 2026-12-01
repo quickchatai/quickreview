@@ -12,6 +12,7 @@
 // probe is local-ish, bounded and non-interactive (BatchMode), so a triage can
 // never hang the TUI and never prompts for a passphrase behind the alt screen.
 import {
+  newAgentFollowUp,
   sshIdentityLines,
   sshAgentUnavailable,
   sshConfigRows,
@@ -56,6 +57,9 @@ export interface ConnectionDiagnosis {
   cause: string;
   /** The exact command to paste into their own shell ("" = nothing to run). */
   remedy: string;
+  /** What to do once the remedy has run, when this TUI cannot see its effect.
+   * Prose to read, never part of the command to paste. */
+  then?: string;
   /** Raw evidence (ssh stderr, agent output) — never a guess. */
   detail?: string;
 }
@@ -178,13 +182,27 @@ export function agentHoldsIdentity(p: ConnectionProbes): "yes" | "no" | "unknown
 }
 
 /** The `ssh-add` line for this host's key, or the generic one when ssh named
- * no identity file at all. An unreachable agent needs starting first. */
+ * no identity file at all. An unreachable agent needs starting first, and
+ * sshAddFollowUp says what comes after. */
 export function sshAddRemedy(p: ConnectionProbes): string {
   const named = p.identity ?? p.identityFiles[0];
   // A resolved path is quoted so a space in it stays one argument; the generic
   // fallback is left bare so the shell expands its `~`.
   const add = `ssh-add ${named === undefined ? "~/.ssh/id_ed25519" : shellQuote(named)}`;
   return p.agent.reachable ? add : `eval "$(ssh-agent -s)" && ${add}`;
+}
+
+/** After an sshAddRemedy that starts an agent: that agent lives in the
+ * operator's shell, whose SSH_AUTH_SOCK this TUI never had, so the TUI is
+ * started again from there. None when the agent is reachable already. */
+export function sshAddFollowUp(p: ConnectionProbes): string | undefined {
+  return p.agent.reachable ? undefined : `${newAgentFollowUp("qcr tui")}.`;
+}
+
+/** The key case's remedy, and what follows it. */
+function sshAddFix(p: ConnectionProbes): Pick<ConnectionDiagnosis, "remedy" | "then"> {
+  const then = sshAddFollowUp(p);
+  return { remedy: sshAddRemedy(p), ...(then !== undefined ? { then } : {}) };
 }
 
 /**
@@ -238,7 +256,7 @@ export function classifyConnection(p: ConnectionProbes): ConnectionDiagnosis {
     return {
       kind: "no-agent-key",
       cause: agentCause(p, holdsKey, `ssh to ${p.host} was refused for lack of a usable key`),
-      remedy: sshAddRemedy(p),
+      ...sshAddFix(p),
       ...(evidence ? { detail: evidence } : {}),
     };
   }
@@ -273,7 +291,7 @@ export function classifyConnection(p: ConnectionProbes): ConnectionDiagnosis {
     return {
       kind: "no-agent-key",
       cause: agentCause(p, holdsKey, `ssh to ${p.host} failed and no usable key is loaded`),
-      remedy: sshAddRemedy(p),
+      ...sshAddFix(p),
       ...(evidence ? { detail: evidence } : {}),
     };
   }
@@ -627,5 +645,7 @@ export async function triageConnection(
 
 /** The one-line summary the board's top bar and the notice line share. */
 export function diagnosisLine(d: ConnectionDiagnosis): string {
-  return d.remedy === "" ? d.cause : `${d.cause} · fix: ${d.remedy}`;
+  return d.remedy === ""
+    ? d.cause
+    : `${d.cause} · fix: ${d.remedy}${d.then !== undefined ? ` · ${d.then}` : ""}`;
 }
