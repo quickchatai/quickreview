@@ -92,14 +92,17 @@ export function runCostUsd(caseDirs: readonly string[]): {
 
 /** A case's token counts from its case-summary.json, whichever arm wrote it:
  * `usage` (pi style, input without cache reads — our arm, Codex, OpenCode,
- * PR-Agent), `ocr_tokens` (the OCR arm) or Claude Code's `tokens` (input,
- * cache reads and cache writes apart). Input counts cache reads. A summary
- * that records no counts is null — unknown, never zero. */
+ * PR-Agent), `ocr_tokens` (the OCR arm), the bridge's counts (an OCR case
+ * that recorded only those — the tokens `caseCostUsd` prices) or Claude
+ * Code's `tokens` (input, cache reads and cache writes apart). Input counts
+ * cache reads. A summary that records no counts is null — unknown, never
+ * zero. */
 export function caseTokenCounts(summary: unknown): { input: number; output: number } | null {
   if (typeof summary !== "object" || summary === null) return null;
   const s = summary as {
     usage?: { input?: unknown; output?: unknown; cacheRead?: unknown } | null;
     ocr_tokens?: { input?: unknown; output?: unknown } | null;
+    bridge?: { input_tokens?: unknown; output_tokens?: unknown } | null;
     tokens?: {
       input?: unknown;
       output?: unknown;
@@ -110,6 +113,7 @@ export function caseTokenCounts(summary: unknown): { input: number; output: numb
   if (s.usage)
     return { input: num(s.usage.input) + num(s.usage.cacheRead), output: num(s.usage.output) };
   if (s.ocr_tokens) return { input: num(s.ocr_tokens.input), output: num(s.ocr_tokens.output) };
+  if (s.bridge) return { input: num(s.bridge.input_tokens), output: num(s.bridge.output_tokens) };
   const t = s.tokens;
   if (t && typeof t.input === "number" && typeof t.output === "number")
     return {
