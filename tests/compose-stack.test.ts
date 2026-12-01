@@ -330,7 +330,12 @@ describe("the daemon's writable trees are the VM's", () => {
   it("the bring-up refuses every clone name the daemon already has under /opt/qcr, and deploy.sh's list", () => {
     const own = /^\/opt\/qcr\/([^/]+)$/;
     const mounted = (daemon.volumes ?? [])
-      .map((v) => v.replace(/^\$\{[^}]+\}:/, "").replace(/^[\w-]+:/, "").replace(/:ro$/, ""))
+      .map((v) =>
+        v
+          .replace(/^\$\{[^}]+\}:/, "")
+          .replace(/^[\w-]+:/, "")
+          .replace(/:ro$/, ""),
+      )
       .filter((t) => !t.includes("QCR_CLONE_DIR"))
       .map((t) => own.exec(t)?.[1])
       .filter((d): d is string => d !== undefined);

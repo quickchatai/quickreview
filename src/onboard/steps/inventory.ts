@@ -19,7 +19,10 @@
 // The step also pins the operator TUI to this machine: `[tui] target = "ssh"`
 // (the shipped default, asserted rather than assumed) and `[tui] ssh_host` =
 // the recorded alias. The TUI's native ssh mode is what this topology uses;
-// its local mode (`target = "local"`) belongs to the this-computer route.
+// its local mode (`target = "local"`) belongs to the this-computer route. And
+// it points the daemon at the memory sidecar the deploy runs on the server
+// (`[openviking] endpoint = "remote"`, `host = "quickreview-memory"`), the
+// pair scripts/deploy.sh checks against group_vars.
 import { existsSync } from "node:fs";
 import { effectiveInventoryPath } from "./deploysh.js";
 import { join } from "node:path";

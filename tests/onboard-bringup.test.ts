@@ -398,7 +398,12 @@ describe("bring-up, happy path", () => {
     ] as const) {
       writeFileSync(
         cfg,
-        setTomlKey(setTomlKey(exampleConfig, "github", "repo", repo)!, "github", "clone_dir", cloneDir)!,
+        setTomlKey(
+          setTomlKey(exampleConfig, "github", "repo", repo)!,
+          "github",
+          "clone_dir",
+          cloneDir,
+        )!,
       );
       for (const noDocker of [false, true]) {
         const h = harness({ noDocker });

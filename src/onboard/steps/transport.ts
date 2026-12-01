@@ -260,8 +260,7 @@ function sshTransport(ctx: StepContext, opts: TransportOptions): StackTransport 
   // The sidecar the stack check probes: the one `[tui] memory_container` names
   // apart from the daemon's container, else the sidecar scripts/deploy.sh always
   // deploys on the VM (`memory_container_name`), never the daemon's own name.
-  const sidecarContainer =
-    memoryContainer !== facts.container ? memoryContainer : VM_MEMORY_HOST;
+  const sidecarContainer = memoryContainer !== facts.container ? memoryContainer : VM_MEMORY_HOST;
   const remote = (argv: readonly string[]): Promise<ProcessResult> =>
     ctx.adapters.runner.run("ssh", sshArgv(facts.alias, argv));
   const healthEndpoint = `http://127.0.0.1:${facts.port}/health`;
