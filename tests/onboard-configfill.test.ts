@@ -1234,6 +1234,12 @@ describe("interview validators agree with the sibling steps' predicates", () => 
     expect(q.validate("my-vm-qc")).toBeNull();
   });
 
+  it("refuses a repository written with the clone spelling's trailing .git", () => {
+    const q = QUESTIONS.find((x) => x.id === "repo")!;
+    expect(q.validate("acme/web.git")).not.toBeNull();
+    expect(q.validate("acme/web")).toBeNull();
+  });
+
   it("refuses a hostname label longer than 63 characters", () => {
     const q = QUESTIONS.find((x) => x.id === "webhook_hostname")!;
     expect(q.validate(`${"a".repeat(64)}.com`)).not.toBeNull();
