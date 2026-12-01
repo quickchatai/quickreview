@@ -77,6 +77,9 @@ export interface ReplayTree {
   diffLines: number;
   files: PrFileEntry[];
   lines(path: string): number | null;
+  /** The repository's own threat model (`.qcr/threat-model.md`) at `base`,
+   * which a round plans by ahead of the profile's; null or absent: none. */
+  threatModel?: string | null;
 }
 
 export { parseUnifiedDiff } from "@quickchatai/pi-quickreview/src/unifieddiff.js";

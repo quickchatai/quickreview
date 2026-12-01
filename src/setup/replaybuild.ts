@@ -56,13 +56,14 @@ import {
   loadProfileAddenda,
   loadProfileEcosystem,
   loadProfileHeuristics,
+  loadProfileThreatModel,
   type ProfileLookup,
 } from "@quickchatai/pi-quickreview/src/profiles.js";
 import { latestBaseline, readBaselines, type ProfileBaseline } from "./baselines.js";
 import type { Refusal, StateFs } from "./engine.js";
 import { checkProfile, unlinkWritePath } from "./profile.js";
 import type { SideName } from "./replay.js";
-import { profileStatus } from "./tuning.js";
+import { profileStatus, recoverProfileWrite } from "./tuning.js";
 
 /** Where each side's agents are built, relative to the state home. */
 export const REPLAY_AGENTS_DIR = "replay/agents";
@@ -88,6 +89,10 @@ export interface ReplaySide {
   cfg: Config;
   ecosystem: Ecosystem;
   heuristics: HeuristicsExtension;
+  /** The profile's threat model (`loadProfileThreatModel`), or null when it
+   * keeps none: what a round of this side plans by when the repository keeps
+   * no threat model of its own. */
+  threatModel: string | null;
   agentsDir: string;
   /** The built agent file, or null when this build has no such agent. */
   agentText(agent: string): string | null;
@@ -134,6 +139,13 @@ export function replaySides(
   }
 
   const home = { root: deps.root, env: deps.env };
+  // A profile write awaiting recovery may have left a profile half written:
+  // no side is resolved until it is retried, whichever profiles are named.
+  const pending = recoverProfileWrite(
+    { state: deps.state, profiles: home, memory: null, clock: deps.clock },
+    false,
+  );
+  if (!pending.ok) return pending;
   let newProfile = (req.new_profile ?? "").trim();
   if (newProfile === "") {
     const status = profileStatus({
@@ -351,6 +363,7 @@ function buildSide(deps: SidesDeps, name: SideName, src: SideSource, parsed: Con
   const cfg = applyProfileOverlays(deps.root, base, lookup);
   const ecosystemName = loadProfileEcosystem(deps.root, src.profile, lookup);
   const heuristics = loadProfileHeuristics(deps.root, src.profile, lookup);
+  const threatModel = loadProfileThreatModel(deps.root, src.profile, lookup);
   const outDir = join(deps.stateRoot, REPLAY_AGENTS_DIR, name);
   buildAgents(join(deps.root, "agents"), outDir, {
     root: deps.root,
@@ -378,6 +391,7 @@ function buildSide(deps: SidesDeps, name: SideName, src: SideSource, parsed: Con
     cfg,
     ecosystem: ecosystemFor(ecosystemName),
     heuristics,
+    threatModel,
     agentsDir: outDir,
     agentText: (agent) => {
       if (!/^[a-z][a-z0-9-]*$/.test(agent)) return null;

@@ -276,6 +276,7 @@ function runner(
   calls: Call[],
   cost?: (spec: CaseSpec) => number | null,
   transform?: (spec: CaseSpec, outcome: CaseOutcome) => CaseOutcome,
+  treeOf: () => ReplayTree = tree,
 ): ReplayRunner {
   const state = stateHomeFs(stateRoot());
   return new ReplayRunner({
@@ -284,7 +285,7 @@ function runner(
     source: {
       pr: async (n) =>
         n === 404 ? { ok: false, reason: "GitHub answered 404" } : { ok: true, pr: pr(n) },
-      open: () => ({ ok: true, tree: tree() }),
+      open: () => ({ ok: true, tree: treeOf() }),
     },
     sides: (req) =>
       replaySides({ root: sandbox, env, stateRoot: stateRoot(), state, clock: () => now }, req),
@@ -405,6 +406,16 @@ describe("the two sides resolve the way the daemon resolves a profile", () => {
     if (r.ok) return;
     expect(r.errors.join(" ")).toContain("awaiting recovery");
     expect(r.errors.join(" ")).not.toContain("no profile to replay");
+  });
+
+  it("a pending profile write refuses a replay that names its profile outright, too", () => {
+    tune({ security: "critical" });
+    write(join(stateRoot(), "setup", "qcr-profile-write.json"), "{}\n");
+    for (const r of [sides(null, "acme"), sides("profile:acme", "acme"), sides("none", "acme")]) {
+      expect(r.ok).toBe(false);
+      if (r.ok) return;
+      expect(r.errors.join(" ")).toContain("awaiting recovery");
+    }
   });
 
   it("an agent file that cannot be read says so; only a missing one is null", () => {
@@ -612,6 +623,39 @@ describe("replay: cost first, subagents, side by side", () => {
     expect(shown).toContain(`Estimate $${p.estimate_usd.toFixed(2)}`);
     expect(shown).toContain(`key ${p.key}`);
     expect(shown).toContain("the same on both, run once");
+  });
+
+  it("each side plans with the threat model a round reads: its profile's, unless the repository keeps one at the base", async () => {
+    write(
+      join(configHome(env), "profiles", "acme", "threat-model.md"),
+      "# Threat model\n\n## Entry points\n\n- `svc/auth/**` — the token check\n",
+    );
+    const fromModel = (rows: { lens: string; why?: string }[]): string[] =>
+      rows.filter((r) => /threat-model/.test(r.why ?? "")).map((r) => r.lens);
+    // The new side's profile has a threat model naming the changed file; the
+    // old side (no profile) has none.
+    const p = previewOf(await runner([]).preview({ prs: [7], old: "none" }));
+    expect(fromModel(p.prs[0]!.plans.new)).not.toEqual([]);
+    expect(fromModel(p.prs[0]!.plans.old)).toEqual([]);
+    // The repository's own threat model wins over the profile's, on both
+    // sides, as in a round: one naming nothing this PR touches plans nothing.
+    const elsewhere = () => ({
+      ...tree(),
+      threatModel: "# Threat model\n\n## Entry points\n\n- `web/**` — the pages\n",
+    });
+    const q = previewOf(
+      await runner([], undefined, undefined, elsewhere).preview({ prs: [7], old: "none" }),
+    );
+    expect(fromModel(q.prs[0]!.plans.new)).toEqual([]);
+    const here = () => ({
+      ...tree(),
+      threatModel: "# Threat model\n\n## Entry points\n\n- `svc/**` — the service\n",
+    });
+    const r = previewOf(
+      await runner([], undefined, undefined, here).preview({ prs: [7], old: "none" }),
+    );
+    expect(fromModel(r.prs[0]!.plans.old)).not.toEqual([]);
+    expect(fromModel(r.prs[0]!.plans.new)).toEqual(fromModel(r.prs[0]!.plans.old));
   });
 
   it("start needs the preview's key, and refuses once anything moved since", async () => {
@@ -1511,6 +1555,38 @@ describe("gitReplaySource (a scratch git repo — git is the thing under test)",
     ]);
     expect(readFileSync(t.diffPath, "utf8")).toContain("+three");
     expect(t.lines("app/a.py")).toBe(3);
+  });
+
+  it("reads the repository's threat model at the base — never the head's — and none when the base keeps none", () => {
+    const src = gitReplaySource({
+      github: github({}),
+      repo: "acme/app",
+      repoRoot: repo,
+      stateRoot: stateRoot(),
+    });
+    const branch = (name: string, edit: () => void): string => {
+      git("checkout", "-qb", name);
+      edit();
+      git("add", "-A");
+      git("commit", "-qm", name);
+      const head = git("rev-parse", "HEAD");
+      git("checkout", "-q", "-");
+      return head;
+    };
+    const plain = branch("plain", () => write(join(repo, "app/b.py"), "b\n"));
+    const none = src.open({ ...pr(), head_sha: plain, base_sha: git("rev-parse", "HEAD") }, []);
+    if (!none.ok) throw new Error(none.reason);
+    expect(none.tree.threatModel).toBeNull();
+    write(join(repo, ".qcr/threat-model.md"), "## Entry points\n\n- `app/**` — base\n");
+    git("add", "-A");
+    git("commit", "-qm", "threat model");
+    const head = branch("feature", () => {
+      write(join(repo, ".qcr/threat-model.md"), "## Entry points\n\n- `lib/**` — head\n");
+      write(join(repo, "app/c.py"), "c\n");
+    });
+    const opened = src.open({ ...pr(), head_sha: head, base_sha: git("rev-parse", "HEAD") }, []);
+    if (!opened.ok) throw new Error(opened.reason);
+    expect(opened.tree.threatModel).toBe("## Entry points\n\n- `app/**` — base\n");
   });
 
   it("a non-ASCII or quoted path in the diff is the tree's own filename", () => {
