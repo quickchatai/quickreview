@@ -40,7 +40,13 @@ import { existsSync, readFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { INGRESS_DEFAULTS } from "../../config.js";
 import { locateSecrets } from "../../install.js";
-import { CHOICE_KEYS, INGRESS_CHOICES, userAuthRecorded, type IngressChoice } from "../choices.js";
+import {
+  CHOICE_KEYS,
+  INGRESS_CHOICES,
+  ingressChoiceOf,
+  userAuthRecorded,
+  type IngressChoice,
+} from "../choices.js";
 import { topologyOf } from "./topology.js";
 import {
   readTextOrNull,
@@ -693,7 +699,7 @@ export function ingressStep(opts: { stream?: StreamRunner } = {}): OnboardingSte
           checks.push({
             name: "server-hostname",
             ok: true,
-            detail: `[server] hostname = "" — ${previous} was the ${String(ctx.choices[INGRESS_CHOICE_KEY] ?? "previous")} shape's, and the ${option.id} shape serves no fixed hostname`,
+            detail: `[server] hostname = "" — ${previous} was the ${ingressChoiceOf(ctx.choices) ?? "previous"} shape's, and the ${option.id} shape serves no fixed hostname`,
           });
         }
       }
