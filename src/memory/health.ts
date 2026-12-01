@@ -892,8 +892,9 @@ export class MemoryHealthMonitor {
   /** Who sees an incident, and how often the wake repeats — from the settings
    * in force, never a fixed promise. */
   private whoSees(): string {
-    // The TUI files a ticket only into a wayfinder tracker (its own `[sink]`),
-    // which this daemon cannot see — so the ticket is stated as conditional.
+    // The TUI files a ticket only into a wayfinder tracker its own `[sink]`
+    // names, a setting this monitor never reads — so the ticket is stated as
+    // conditional.
     return `A person sees this on the TUI board and in \`qcr status\` (status.json \`memory\`); where the TUI has a wayfinder issue tracker (\`[sink] kind = "wayfinder"\`), it also files a tracker ticket once the incident is older than \`[memory] incident_ticket_after_min\`. Re-raised every ${fmtDuration(this.rewakeMs)} while it lasts.`;
   }
 
