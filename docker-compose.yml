@@ -167,8 +167,10 @@ services:
       - qcr-ingress:/opt/qcr/state/ingress
       # The memory sidecar's boot provisioning report (provision.json), read
       # once at boot where the daemon reads it
-      # (src/openviking/provisionreport.ts): the one directory the sidecar
-      # shares with the daemon, nested and read-only like the ingress dir.
+      # (src/openviking/provisionreport.ts), and its re-embed block
+      # (reembed-status.json, src/openviking/reembed.ts), read every
+      # heartbeat: the one directory the sidecar shares with the daemon,
+      # nested and read-only like the ingress dir.
       - qcr-memory-report:/opt/qcr/state/openviking:ro
       - ${QCR_SECRETS_DIR:?set QCR_SECRETS_DIR to your secrets directory}:/opt/quickreview/secrets:ro
       # The directory holding the live config.toml the install locator found
@@ -250,7 +252,8 @@ services:
       # journal. Never wiped by anything here; `docker compose down` keeps it.
       - qcr-memory:/opt/quickreview/state/openviking
       # Where the boot provisioning writes its report for the daemon
-      # (docker/memory/entrypoint.sh): the report and nothing else.
+      # (docker/memory/entrypoint.sh) and the sidecar publishes its re-embed
+      # block: those two files and nothing else.
       - qcr-memory-report:/opt/quickreview/report
       # Read-only: the root and reviewer keys (and the hosted-embeddings key,
       # only under that opt-in).

@@ -346,7 +346,10 @@ round.
 
 ### The heartbeat
 
-`state/status.json` → `openviking.reembed`:
+`state/status.json` → `openviking.reembed`. Under the memory sidecar
+(`endpoint = "remote"`) the driver is the sidecar's, and the daemon carries the
+block the sidecar publishes as `reembed-status.json` beside the provisioning
+report (`unknown`, with the reason, until there is one):
 
 ```json
 {
