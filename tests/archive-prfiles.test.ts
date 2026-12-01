@@ -12,21 +12,25 @@
 //       per file and per chunk;
 //  (10) the fences: no pi/session strings, no memory imports.
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import type { Dirent } from "node:fs";
-import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { basename, join, relative } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
+import { extractPr } from "../src/archive/extract.js";
 import { archiveFile } from "../src/archive/gzfile.js";
 import { settledIndex, type Manifest } from "../src/archive/manifest.js";
 import { computePlan } from "../src/archive/plan.js";
 import { SpanMeter, groupBy, PR_DIR } from "../src/archive/prfiles.js";
 import { archiveRow } from "../src/archive/rows.js";
+import { rotateSessionFiles } from "../src/sessionjsonl.js";
 import {
   DAY,
   T0,
   bundleRecords,
   filesUnder,
+  line,
   manifestOf,
   onArchiver,
   prFixture,
@@ -180,6 +184,55 @@ describe("the happy path (acceptance 1)", () => {
         expect(readFileSync(join(f.root, notes), "utf8")).toBe("claimed by no class\n");
       } finally {
         a.stop();
+      }
+    },
+  );
+
+  it(
+    "a transcript restart-session rotated aside leaves with the others: gzipped, gone from the live tree, laid out by qcr archive extract",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const f = fixture();
+      const oldDir = join(f.root, `state/pi-sessions/pr-${f.pr}/old`);
+      const content = line("<!-- qcr-transcript-rotated -->").repeat(120);
+      put(
+        f.root,
+        `state/pi-sessions/pr-${f.pr}/old/2026-09-20T10-00-00_z.jsonl`,
+        content,
+        T0 - 40 * DAY,
+      );
+      // The real rotation, as the operator's restart-session runs it.
+      const [moved] = rotateSessionFiles(oldDir, "20261001T120000Z");
+      const rotated = relative(f.root, moved!.to);
+      expect(rotated).toMatch(/\.jsonl\.rotated-20261001T120000Z$/);
+      const a = onArchiver(f);
+      try {
+        await a.tick();
+        expect(existsSync(moved!.to), "the rotated transcript left the live tree").toBe(false);
+        expect(existsSync(join(f.root, `state/pi-sessions/pr-${f.pr}`))).toBe(false);
+        expect(archiveRow(f.store, f.pr)).toMatchObject({ state: "archived", transcript_files: 4 });
+        const entry = manifestOf(f).entries.find(
+          (e) => e.kind === "transcript" && e.source === rotated,
+        );
+        expect(entry?.source_removed_at).toBeTruthy();
+      } finally {
+        a.stop();
+      }
+      const to = mkdtempSync(join(tmpdir(), "qcr-archive-extract-rotated-"));
+      try {
+        const out = await extractPr({
+          root: f.root,
+          sessionsRoot: join(f.root, "state", "pi-sessions"),
+          pr: f.pr,
+          to,
+          bytesPerS: 1e12,
+        });
+        expect(out.ok).toBe(true);
+        expect(readFileSync(join(to, "transcripts", "old", basename(moved!.to)), "utf8")).toBe(
+          content,
+        );
+      } finally {
+        rmSync(to, { recursive: true, force: true });
       }
     },
   );

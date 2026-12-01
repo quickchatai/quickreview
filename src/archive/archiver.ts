@@ -1643,6 +1643,7 @@ export class Archiver {
         signal: this.abort.signal,
         hold: () => this.batchHold(),
         roomFor: async (bytes) => (this.sealRoomHold = await this.checkDisk(bytes)),
+        waitsAlone: (reason) => this.oneFileTooLarge(reason),
         log: this.log,
       });
     } catch (err) {

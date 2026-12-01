@@ -34,6 +34,17 @@ export function newestSessionFile(root: string): string | undefined {
   return newest?.path;
 }
 
+/** What `rotateSessionFiles` appends to a JSONL it moves aside:
+ * `<name>.jsonl.rotated-<stamp>` (or `…-<stamp>-<k>`). */
+const ROTATED_INFIX = ".rotated-";
+const ROTATED_JSONL = /\.jsonl\.rotated-[^/\\]+$/;
+
+/** Is `path` one of a session's transcripts: a `*.jsonl`, or one
+ * `rotateSessionFiles` moved aside (no longer resumed, still a transcript). */
+export function isSessionTranscript(path: string): boolean {
+  return path.endsWith(".jsonl") || ROTATED_JSONL.test(path);
+}
+
 /** One JSONL moved aside by `rotateSessionFiles`. */
 export interface RotatedFile {
   from: string;
@@ -63,8 +74,8 @@ export function rotateSessionFiles(root: string, stamp: string): RotatedFile[] {
       const full = join(dir, e.name);
       if (e.isDirectory()) walk(full);
       else if (e.name.endsWith(".jsonl")) {
-        let to = `${full}.rotated-${stamp}`;
-        for (let k = 2; existsSync(to); k++) to = `${full}.rotated-${stamp}-${k}`;
+        let to = `${full}${ROTATED_INFIX}${stamp}`;
+        for (let k = 2; existsSync(to); k++) to = `${full}${ROTATED_INFIX}${stamp}-${k}`;
         renameSync(full, to);
         moves.push({ from: full, to });
       }

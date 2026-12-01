@@ -116,8 +116,13 @@ export interface SealDeps {
   /** Re-read before each file: a reason starts nothing more (§10). */
   hold?: () => string | null;
   /** Room for a gzip of `bytes` on the archive mount, the headroom kept
-   * (§7.7): a reason starts no gzip — the file is `held` and sealing stops. */
+   * (§7.7): a reason starts no gzip — the file is `held` and sealing stops,
+   * unless `waitsAlone` accepts the reason. */
   roomFor?: (bytes: number) => Promise<string | null>;
+  /** Is a `held` reason this one file's alone (its gzip does not fit, both
+   * mounts keep their headroom)? Then only that month waits and the later,
+   * smaller months still try. */
+  waitsAlone?: (reason: string) => boolean;
   /** Tests: runs after the gzip partial is written, before it is verified. */
   beforeVerify?: (partial: string) => Promise<void>;
   log?: (msg: string, extra?: unknown) => void;
@@ -436,7 +441,9 @@ async function removeSqliteFiles(dir: string, path: string): Promise<void> {
 /**
  * Seal what is due: every open file the rule allows, oldest month first, at
  * most `max` per call. Files the rule does not allow yet are left alone, and
- * a hold (re-read before each file) starts nothing more.
+ * a hold (re-read before each file) starts nothing more. A month `held` for
+ * room stops sealing, unless `waitsAlone` says only its own gzip did not fit:
+ * then the next month is tried.
  */
 export async function sealDue(deps: SealDeps, max = 1): Promise<SealResult[]> {
   const out: SealResult[] = [];
@@ -450,7 +457,7 @@ export async function sealDue(deps: SealDeps, max = 1): Promise<SealResult[]> {
     if (deps.hold?.()) break;
     const r = await sealFile(deps, entry);
     if (r.outcome !== "not_due") out.push(r);
-    if (r.outcome === "held") break;
+    if (r.outcome === "held" && !deps.waitsAlone?.(r.detail ?? "")) break;
     await yieldToLoop();
   }
   return out;
