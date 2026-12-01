@@ -1689,6 +1689,40 @@ describe("reanchorLeftLine / reanchorLeftComments", () => {
       rmSync(out, { recursive: true, force: true });
     }
   });
+
+  it("a results rebuild keeps a case whose dir holds only its summary (the slim bundle's shape)", () => {
+    const out = mkdtempSync(join(tmpdir(), "bench-rebuild-slim-"));
+    try {
+      const c = { instance_id: "o__r@1234567" } as BenchCase;
+      const caseDir = join(out, "cases", c.instance_id);
+      mkdirSync(caseDir, { recursive: true });
+      const summary = {
+        instance_id: c.instance_id,
+        status: "ok",
+        duration_seconds: 1,
+        usage: { input: 0, output: 0, cacheRead: 0, children: 0 },
+        comments: { total: 1, by_tag: { blocker: 1 }, left_side: 0, unparseable: 0, body: 0 },
+        bench_cost_usd: 0.5,
+      };
+      const summaryText = JSON.stringify(summary);
+      writeFileSync(join(caseDir, "case-summary.json"), summaryText);
+      const all = join(out, "results", "all");
+      mkdirSync(all, { recursive: true });
+      const result = JSON.stringify({
+        review: { comments: [{ path: "f.ts", start_line: 3, content: "[blocker] x" }] },
+      });
+      writeFileSync(join(all, `${c.instance_id}.json`), result);
+      writeFileSync(join(all, "metrics_ocr_round_1.json"), "{}\n");
+      const lines: string[] = [];
+      rebuildResults(out, [c], (l) => lines.push(l));
+      expect(readFileSync(join(all, `${c.instance_id}.json`), "utf8")).toBe(result);
+      expect(readFileSync(join(caseDir, "case-summary.json"), "utf8")).toBe(summaryText);
+      expect(existsSync(join(all, "metrics_ocr_round_1.json"))).toBe(true);
+      expect(lines.join("\n")).toContain("no review files in its case dir");
+    } finally {
+      rmSync(out, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("prepareReviewCases: what a review run keeps of an earlier invocation", () => {

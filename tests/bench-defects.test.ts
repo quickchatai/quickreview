@@ -14,6 +14,7 @@ import { parseCaseSet, type BenchCase } from "../src/bench/aacr.js";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  countedJudgeModel,
   judgePrompt,
   lastJsonObject,
   parseDefectSet,
@@ -34,7 +35,7 @@ import {
   readJudgeEvents,
 } from "../src/bench/defectjudge.js";
 import { recordUnprefetched, runJudgeSession, type RunFingerprint } from "../src/bench/runner.js";
-import { caseTokenCounts, runCostUsd } from "../src/bench/cost.js";
+import { caseTokenCounts, defectRunCost, median, runCostUsd } from "../src/bench/cost.js";
 // The hand price table is the bench's own module: no product path imports it.
 import { caseCostUsd, CODEX_USD_PER_MTOK } from "../src/bench/pricetable.js";
 
@@ -595,6 +596,26 @@ describe("scoring", () => {
     expect(md).toContain("Approved despite a missed high-severity defect: o__r@1234567");
     expect(md).toContain("| 1000k | 15.0k | 5.0 |");
   });
+
+  it("with no model named, the score is the counted rounds' judge: one model, or null for none or several", () => {
+    const iid = "o__r@1234567";
+    const counted = (rounds: CaseJudgement[]): string | null =>
+      countedJudgeModel(set, [iid], { [iid]: rounds }, { [iid]: REVIEW });
+    const other = { model: "anthropic/other" };
+    expect(counted([J(1, "found", "correct-minor", other)])).toBe("anthropic/other");
+    // An errored round and one of another defect-set version are not counted.
+    expect(
+      counted([
+        J(1, "found", "correct-minor", other),
+        J(2, "found", "correct-minor", { error: "x" }),
+        J(3, "found", "correct-minor", { defect_set_version: "0" }),
+      ]),
+    ).toBe("anthropic/other");
+    expect(counted([J(1, "found", "correct-minor"), J(2, "found", "correct-minor", other)])).toBe(
+      null,
+    );
+    expect(counted([])).toBeNull();
+  });
 });
 
 describe("the judge session", () => {
@@ -1150,6 +1171,24 @@ describe("token counts, whichever arm recorded them", () => {
     expect(caseTokenCounts({ tokens: null, usage: null })).toBeNull();
     expect(caseTokenCounts({ duration_seconds: 3 })).toBeNull();
     expect(caseTokenCounts(null)).toBeNull();
+  });
+
+  it("the report's median is over the cases that recorded a duration, the two middle ones averaged", () => {
+    expect(median([])).toBeNull();
+    expect(median([5])).toBe(5);
+    expect(median([180, 60])).toBe(120);
+    expect(median([3, 1, 2])).toBe(2);
+    const out = mkdtempSync(join(tmpdir(), "defects-cost-median-"));
+    const dirs = ["a", "b", "c", "d"].map((n) => join(out, n));
+    for (const d of dirs) mkdirSync(d);
+    writeFileSync(join(dirs[0]!, "case-summary.json"), JSON.stringify({ duration_seconds: 60 }));
+    writeFileSync(join(dirs[1]!, "case-summary.json"), JSON.stringify({ duration_seconds: 180 }));
+    // c recorded no duration; d has no summary at all.
+    writeFileSync(join(dirs[2]!, "case-summary.json"), JSON.stringify({ status: "failed" }));
+    expect(defectRunCost(dirs).medianMinPerPr).toBe(2);
+    // No case recorded a duration: no median, not zero.
+    expect(defectRunCost([dirs[2]!])).toEqual({});
+    expect(defectRunCost([dirs[3]!])).toEqual({});
   });
 
   it("a report with no recorded tokens says so rather than 0k", () => {

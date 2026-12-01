@@ -733,6 +733,24 @@ export function scoreRun(
   };
 }
 
+/** The judge model of the rounds `scoreRun` counts when no model is named:
+ * the one model every error-free round that judged the run's review names;
+ * null when those rounds name none or more than one. */
+export function countedJudgeModel(
+  set: DefectSet,
+  instanceIds: readonly string[],
+  judgements: Record<string, CaseJudgement[]>,
+  reviews: Record<string, ReviewForJudge>,
+): string | null {
+  const models = new Set<string>();
+  for (const iid of instanceIds) {
+    const review = reviews[iid] ?? { verdict: null, body: null, comments: [] };
+    for (const j of judgements[iid] ?? [])
+      if (!j.error && judgedReview(j, review, set.version)) models.add(j.model);
+  }
+  return models.size === 1 ? [...models][0]! : null;
+}
+
 const pct = (x: number): string => `${Math.round(x * 100)}%`;
 const num = (x: number): string => (Number.isInteger(x) ? String(x) : x.toFixed(1));
 

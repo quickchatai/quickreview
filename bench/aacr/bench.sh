@@ -691,6 +691,10 @@ case "$cmd" in
       # credential file (--env-file; never an argv, never the host's login). Its
       # verdicts land under judge/v<version>-<model>/, beside the GPT judge's.
       if [[ "${JUDGE_MODEL:-}" == anthropic/* ]]; then claude_env_args; jm+=("${CENV[@]}"); fi
+    elif [[ "$AUTH_MODE" == api-key ]]; then
+      # The credential ROUTE, never a credential: the report's default label
+      # names the judge model as this route runs it, the label judge wrote.
+      jm+=(-e QCR_BENCH_AUTH=api-key)
     fi
     args=("${HARDEN[@]}" ${jn[@]+"${jn[@]}"} "${jm[@]}" -e "QCR_RUN_ID=$RUN"
       --mount "type=bind,src=$d,dst=/bench-out"

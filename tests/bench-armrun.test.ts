@@ -1,15 +1,18 @@
 // What the third-party arms' runs share (src/bench/armrun.ts): a run dir set
 // up for a new configuration — its cases, their judge inputs and the run's
 // metrics — the run record's lifecycle, and the report's warnings. Temp dirs
-// only; the bench CLI's usage text is read off the compiled entrypoint.
+// only; the bench CLI's usage text, its flag checks and its defect scoring
+// are read off the compiled entrypoint.
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type { BenchCase } from "../src/bench/aacr.js";
+import { safeId, type BenchCase } from "../src/bench/aacr.js";
 import { caseWarningsSection, prepareArmCases, runLifecycle } from "../src/bench/armrun.js";
+import { parseOnly, positiveIntFlag } from "../src/bench/cliflags.js";
+import { parseDefectSet } from "../src/bench/defects.js";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const A = { instance_id: "o__r@aaaaaaa" } as BenchCase;
@@ -200,5 +203,146 @@ describe("the bench CLI's usage", () => {
     ])
       expect(r.stderr, cmd).toContain(cmd);
     expect(r.stderr).not.toContain("import ");
+  });
+});
+
+describe("the bench CLI's flags", () => {
+  it("--only names each id once, in order, and a flag that names none is refused", () => {
+    expect(parseOnly(false, undefined)).toBeUndefined();
+    expect(parseOnly(true, " a , b,a,, c ")).toEqual(["a", "b", "c"]);
+    for (const raw of [undefined, "", ",", " , "])
+      expect(() => parseOnly(true, raw), String(raw)).toThrow(/--only names no case/);
+  });
+
+  it("a count flag is its default when absent and refused unless a whole number of at least 1", () => {
+    expect(positiveIntFlag("--concurrency", undefined, 3)).toBe(3);
+    expect(positiveIntFlag("--concurrency", "4", 1)).toBe(4);
+    for (const raw of ["abc", "", " ", "0", "-2", "1.5", "NaN"])
+      expect(() => positiveIntFlag("--concurrency", raw, 1), raw).toThrow(
+        /--concurrency must be a positive integer/,
+      );
+  });
+});
+
+describe("the bench CLI on a run dir", () => {
+  const cli = join(ROOT, "dist", "src", "bench", "cli.js");
+  const SET = join(ROOT, "bench", "aacr", "sets", "smoke10.json");
+  const DEFECTS = join(ROOT, "bench", "aacr", "defects", "smoke10.json");
+  const defectSet = parseDefectSet(JSON.parse(readFileSync(DEFECTS, "utf8")));
+  const [X, Y, Z] = Object.keys(defectSet.cases) as [string, string, string];
+  const runCli = (args: string[], env: NodeJS.ProcessEnv = {}): ReturnType<typeof spawnSync> => {
+    if (!existsSync(cli)) throw new Error("dist/src/bench/cli.js is missing — run `npm run build`");
+    return spawnSync(process.execPath, [cli, ...args], {
+      encoding: "utf8",
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: out, ...env },
+    });
+  };
+  const summary = (id: string, s: Record<string, unknown>): void => {
+    mkdirSync(join(out, "cases", safeId(id)), { recursive: true });
+    writeFileSync(join(out, "cases", safeId(id), "case-summary.json"), JSON.stringify(s));
+  };
+
+  it("a fresh review refuses an --only that names no case or a count that is no number, before it clears anything", () => {
+    const c = { instance_id: X } as BenchCase;
+    seed(c, "m");
+    for (const [flags, error] of [
+      [["--only", ","], /--only names no case/],
+      [["--only", ""], /--only names no case/],
+      [["--only", X, "--concurrency", "abc"], /--concurrency must be a positive integer/],
+    ] as const) {
+      const r = runCli(["review", "--set", SET, "--out", out, ...flags]);
+      expect(r.status, String(r.stderr)).toBe(2);
+      expect(String(r.stderr)).toMatch(error);
+      expect(has("results", "all", `${X}.json`)).toBe(true);
+      expect(has("cases", X, "comments.json")).toBe(true);
+    }
+  });
+
+  it("a label-only defect report names the judge its rounds name, counts a repeated id once, and times only the cases that recorded a duration", () => {
+    const judge = "anthropic/claude-judge-test";
+    mkdirSync(join(out, "judge", "L"), { recursive: true });
+    for (const id of [X, Y])
+      writeFileSync(
+        join(out, "judge", "L", `${safeId(id)}.r1.json`),
+        JSON.stringify({
+          instance_id: safeId(id),
+          round: 1,
+          defect_set_version: defectSet.version,
+          model: judge,
+          defects: [],
+          comments: [],
+        }),
+      );
+    summary(X, { duration_seconds: 60 });
+    summary(Y, { duration_seconds: 180 });
+    summary(Z, {});
+    const r = runCli([
+      "defect-report",
+      "--set",
+      SET,
+      "--defects",
+      DEFECTS,
+      "--out",
+      out,
+      "--label",
+      "L",
+      "--only",
+      `${X},${X},${Y},${Z}`,
+    ]);
+    expect(r.status, String(r.stderr)).not.toBe(2);
+    const score = JSON.parse(readFileSync(join(out, "judge", "L", "score.json"), "utf8")) as {
+      model: string | null;
+      cases: number;
+      judged: number;
+      cost: { medianMinPerPr?: number };
+    };
+    expect(score.model).toBe(judge);
+    expect([score.cases, score.judged]).toEqual([3, 2]);
+    // 60 s and 180 s: the mean of the two middle durations; Z recorded none.
+    expect(score.cost.medianMinPerPr).toBe(2);
+  });
+
+  it("the defect judge admits a case only on a login that outlasts all of its rounds", () => {
+    const src = join(out, "auth-src");
+    mkdirSync(src);
+    writeFileSync(
+      join(src, "auth.json"),
+      JSON.stringify({
+        "openai-codex": {
+          type: "oauth",
+          access: "a",
+          refresh: "r",
+          expires: Date.now() + 60 * 60_000,
+        },
+      }),
+    );
+    const r = runCli(
+      [
+        "defect-judge",
+        "--set",
+        SET,
+        "--defects",
+        DEFECTS,
+        "--out",
+        join(out, "run"),
+        "--only",
+        X,
+        "--rounds",
+        "3",
+        "--timeout-min",
+        "30",
+        "--auth-src",
+        src,
+        "--agent-dir",
+        join(out, "agent"),
+        "--root",
+        join(out, "root"),
+      ],
+      { QCR_CONFIG: join(ROOT, "config.example.toml") },
+    );
+    // Three 30-minute rounds need 90 minutes; the login has 60.
+    expect(String(r.stderr)).toContain("defect-judge: STOPPED");
+    expect(String(r.stderr)).not.toContain("never reviewed");
+    expect(r.status).toBe(1);
   });
 });

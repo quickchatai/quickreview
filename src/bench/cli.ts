@@ -127,6 +127,7 @@ import {
   type CaseSummary,
 } from "./runner.js";
 import {
+  countedJudgeModel,
   parseDefectSet,
   renderDefectReport,
   reviewForJudge,
@@ -147,12 +148,14 @@ import {
 import {
   CASE_HOST_AUTH_STOP,
   exitWithParent,
+  judgeCaseBudgetMs,
   judgeCaseHosted,
   killCaseHosts,
   reviewCaseHosted,
   type HostPool,
 } from "./casehost.js";
-import { caseTokenCounts, runCostUsd } from "./cost.js";
+import { defectRunCost } from "./cost.js";
+import { parseOnly, positiveIntFlag } from "./cliflags.js";
 
 const DEFAULTS = {
   root: "/opt/quickreview/sandbox",
@@ -261,13 +264,7 @@ function loadSet(path: string | undefined): CaseSet {
 }
 
 function only(f: ReturnType<typeof flags>): string[] | undefined {
-  const v = f.get("--only");
-  return v
-    ? v
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean)
-    : undefined;
+  return parseOnly(f.has("--only"), f.get("--only"));
 }
 
 function readMeta(store: string, c: BenchCase): PrefetchMeta {
@@ -389,6 +386,7 @@ async function main(): Promise<number> {
     const phase = f.get("--phase") ?? "all";
     if (!["all", "init", "case", "finish"].includes(phase))
       throw new Error("--phase must be all | init | case | finish");
+    const concurrency = positiveIntFlag("--concurrency", f.get("--concurrency"), 1);
     const profileFlag = f.get("--profile") ?? "";
     const cases = selectCases(set, only(f));
     const runFile = join(outDir, "run.json");
@@ -503,7 +501,7 @@ async function main(): Promise<number> {
     const hosts = hosted ? hostPool("review") : undefined;
     const summaries: CaseSummary[] = [];
     let authStop: string | null = null;
-    await pool(cases, Number(f.get("--concurrency") ?? "1"), async (c) => {
+    await pool(cases, concurrency, async (c) => {
       if (authStop) return;
       const prior = join(outDir, "cases", safeId(c.instance_id), "case-summary.json");
       if (resume && existsSync(prior)) {
@@ -1096,6 +1094,7 @@ async function main(): Promise<number> {
       const rounds = Number(f.get("--rounds") ?? "1");
       if (!Number.isInteger(rounds) || rounds < 1)
         throw new Error("--rounds must be a positive integer");
+      const concurrency = positiveIntFlag("--concurrency", f.get("--concurrency"), 3);
       const authSrc = f.get("--auth-src") ?? DEFAULTS.authSrc;
       const agentDir = f.get("--agent-dir") ?? DEFAULTS.agentDir;
       const timeoutMs = Number(f.get("--timeout-min") ?? "30") * 60_000;
@@ -1180,12 +1179,18 @@ async function main(): Promise<number> {
           rmSync(tmpDir, { recursive: true, force: true });
         }
       };
-      await pool(cases, Number(f.get("--concurrency") ?? "3"), async (c) => {
+      await pool(cases, concurrency, async (c) => {
         if (authStop) return;
         try {
-          // A case host's pool synced the login just before starting it.
+          // A case host's pool synced the login just before starting it, for
+          // every round the case runs.
           if (!caseHost)
-            syncBenchAuth({ srcDir: authSrc, dstDir: agentDir, root, needMs: timeoutMs });
+            syncBenchAuth({
+              srcDir: authSrc,
+              dstDir: agentDir,
+              root,
+              needMs: judgeCaseBudgetMs(rounds, timeoutMs),
+            });
         } catch (err) {
           if (!(err instanceof AuthExpiring)) throw err;
           authStop = err.message;
@@ -1221,51 +1226,22 @@ async function main(): Promise<number> {
     for (const c of cases) byCase[c.instance_id] = judged[safeId(c.instance_id)] ?? [];
     // Scored under `model`: when judging, or when a report names one, a round
     // another judge model left in the dir is stale rather than averaged in.
-    const score = scoreRun(
-      defects,
-      cases.map((c) => c.instance_id),
-      byCase,
-      reviews,
-      f.cmd === "defect-judge" || f.get("--model") !== undefined ? model : undefined,
-    );
-    // Cost, from what the run itself recorded (both arms).
-    // A case that recorded no token counts is left out of the token average
-    // rather than counted as zero.
-    let tin = 0,
-      tout = 0,
-      tokened = 0;
-    const secs: number[] = [];
-    for (const c of cases) {
-      const p = join(outDir, "cases", safeId(c.instance_id), "case-summary.json");
-      if (!existsSync(p)) continue;
-      const s = JSON.parse(readFileSync(p, "utf8")) as { duration_seconds?: number };
-      const t = caseTokenCounts(s);
-      if (t) {
-        tin += t.input;
-        tout += t.output;
-        tokened++;
-      }
-      secs.push(s.duration_seconds ?? 0);
-    }
-    secs.sort((a, b) => a - b);
-    // Dollars the way pi prices them (src/bench/cost.ts): summed per call for
-    // our arm, the bridge's tokens at pi's rates for the case's model for the
-    // bridge arms (OCR, OpenCode, PR-Agent); Claude Code's own for its arm.
-    const dollars = runCostUsd(cases.map((c) => join(outDir, "cases", safeId(c.instance_id))));
-    const extra = secs.length
-      ? {
-          ...(tokened ? { tokensInPerPr: tin / tokened, tokensOutPerPr: tout / tokened } : {}),
-          medianMinPerPr: (secs[Math.floor(secs.length / 2)] ?? 0) / 60,
-          ...dollars,
-        }
-      : {};
+    const ids = cases.map((c) => c.instance_id);
+    const scoredAs = f.cmd === "defect-judge" || f.get("--model") !== undefined ? model : undefined;
+    const score = scoreRun(defects, ids, byCase, reviews, scoredAs);
+    // A report that names no model is attributed to the model its counted
+    // rounds name (null when they name none or several).
+    const judgeModel = scoredAs ?? countedJudgeModel(defects, ids, byCase, reviews);
+    // Cost, from what the run itself recorded (both arms), in pi's prices
+    // (src/bench/cost.ts `defectRunCost`).
+    const extra = defectRunCost(cases.map((c) => join(outDir, "cases", safeId(c.instance_id))));
     mkdirSync(judgeDir, { recursive: true });
     writeFileSync(
       join(judgeDir, "score.json"),
       JSON.stringify(
         {
           label,
-          model,
+          model: judgeModel,
           defect_set: defects.set,
           defect_set_version: defects.version,
           ...score,
