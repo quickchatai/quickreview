@@ -760,10 +760,20 @@ trap 'rm -rf "$WORK_DIR"' EXIT
 UPDATE_CONF_SRC="$WORK_DIR/update.conf"
 ANSIBLE_CMD=()
 if [[ "$MODE" == provision ]]; then
+  # `[github] auth` picks the GitHub credential the playbook ships: the App's
+  # files ("app", also when the key is absent) or the account's github_token.
+  GITHUB_AUTH="$(config_table_key github auth || true)"
+  GITHUB_AUTH="${GITHUB_AUTH:-app}"
+  [[ "$GITHUB_AUTH" == app || "$GITHUB_AUTH" == user ]] ||
+    die "[github] auth = \"$GITHUB_AUTH\" in $CONFIG — expected \"app\" or \"user\""
   ANSIBLE_CMD=(ansible-playbook -i "$INVENTORY" "$PLAYBOOK"
     -e "base_clone_dir=$CLONE_DIR" -e "secrets_src=$SECRETS_SRC"
     -e "slack_bot_token_file=$SLACK_BOT_TOKEN_FILE" -e "slack_app_token_file=$SLACK_APP_TOKEN_FILE"
+    -e "github_auth=$GITHUB_AUTH"
     -e "update_conf_src=$UPDATE_CONF_SRC")
+  # One VM: the inventory's first host, whose host vars render the run spec.
+  PROVISION_HOST="$(first_inventory_host)"
+  [[ -n "$PROVISION_HOST" ]] && ANSIBLE_CMD+=(--limit "$PROVISION_HOST")
 fi
 
 # Ansible's `| bool`: its BOOLEANS_TRUE set (quoted or not, any case) is true,
