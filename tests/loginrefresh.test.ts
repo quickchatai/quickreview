@@ -1253,6 +1253,21 @@ describe("the supervisor", () => {
     expect(await s.sup.whenResumed(1)).toBe(true); // not paused: at once
   });
 
+  // MUTATION: answer paused() from the last poll's cache — a pause the
+  // refresher acknowledged since that poll does not hold a spawn, a worker
+  // borrows the file the login is rewriting, and this fails.
+  it("the spawn gate reads the refresher's word when it asks, not at the last poll", () => {
+    const s = supRig();
+    s.sup.start();
+    s.setFile({});
+    s.fire(LOGIN_STATUS_POLL_MS);
+    expect(s.sup.paused()).toBe(false);
+    s.setFile({ paused: true }); // acknowledged after that poll
+    expect(s.sup.paused()).toBe(true);
+    s.setFile({ paused: false });
+    expect(s.sup.paused()).toBe(false);
+  });
+
   it("gives up the hold after its bound", async () => {
     const s = supRig();
     s.sup.start();
