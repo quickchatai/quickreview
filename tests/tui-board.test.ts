@@ -1624,6 +1624,27 @@ describe("the transcript viewer in the board's pane", () => {
     expect(none).toContain("no round log yet");
   });
 
+  // The viewer's header alone fills an ordinary width; the notice after it is
+  // the outcome of a command the operator just sent, so it keeps its room
+  // and the header's tail gives way.
+  // MUTATION: append the notice after the full header again — at 100 columns
+  // it is cut away entirely, red.
+  it("the pane header keeps a delivery notice whole, cutting the header's tail", () => {
+    const notice = "? steer #5012 unconfirmed (the sender gave no outcome)";
+    for (const cols of [80, 100, 140]) {
+      const frame = renderBoard(liveView({ piFocus: true, piPr: 5012, noticeLine: notice }), cols, 40);
+      const header = stripAnsi(frame.lines[frame.meta["piTop"]! + 1]!);
+      expect(header, `${cols} cols`).toContain(notice);
+      expect(header, `${cols} cols`).toContain("LIVE pr-5012"); // which PR, still named
+      expect(displayWidth(header)).toBe(cols);
+    }
+    // with room for both, nothing is cut
+    const wide = renderBoard(liveView({ noticeLine: "✓ sent" }), 220, 40);
+    const row = stripAnsi(wide.lines[wide.meta["piTop"]! + 1]!);
+    expect(row).toContain("< > round");
+    expect(row).toContain("✓ sent");
+  });
+
   it("a terminal surface names its own tmux session in the header", () => {
     const h = stripAnsi(
       piHeader(5012, {

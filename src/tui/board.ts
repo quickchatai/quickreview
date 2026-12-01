@@ -1244,6 +1244,24 @@ export function piHeader(
   return `${name}${mode}${scroll}`;
 }
 
+/** Cells of the pane header kept ahead of a notice that does not fit beside
+ * it whole: the surface and the PR it shows. */
+const HEADER_KEEP = 16;
+
+/**
+ * The pane header row: the header, then the notice — the outcome of what the
+ * operator just did (a steer delivered, a send refused). When the two do not
+ * fit in `width` cells the header's tail is cut, never the notice.
+ */
+export function paneHeaderLine(header: string, notice: string | undefined, width: number): string {
+  if (!notice) return header;
+  const sep = "   ";
+  const room = width - sep.length - displayWidth(notice);
+  if (displayWidth(header) <= room) return `${header}${sep}${notice}`;
+  const keep = Math.max(Math.min(displayWidth(header), HEADER_KEEP), room);
+  return `${truncate(header, keep)}${sep}${notice}`;
+}
+
 /** The window of the capture that fits the region, already width-clamped.
  * `pane.offset` parks the window that many lines above the live tail. */
 export function piBody(
@@ -1534,7 +1552,7 @@ export function renderBoard(view: BoardView, cols: number, rows: number): Frame 
   } else if (pRows > 0) {
     frame.boxRow(piTop + 1, [
       {
-        text: ` ${piHeader(panePr, view.pi, piFocused)}${view.noticeLine ? `   ${view.noticeLine}` : ""}`,
+        text: ` ${paneHeaderLine(piHeader(panePr, view.pi, piFocused), view.noticeLine, cols - 3)}`,
         width: cols - 2,
       },
     ]);
