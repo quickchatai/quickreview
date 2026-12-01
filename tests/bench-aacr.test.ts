@@ -72,6 +72,7 @@ import {
   ocrReviewArgv,
   runArmOf,
   scoredOcrComments,
+  settledBridgeStats,
   summarizeOcrRun,
   unprefetchedOcrCase,
   type BridgeStats,
@@ -1331,6 +1332,56 @@ describe("the open-code-review baseline arm", () => {
       by_status: { "200": 4, "429": 1 },
     });
     expect(bridgeDelta(null, at(1, {}))).toBeNull();
+  });
+
+  // MUTATION: return the first /stats answer in settledBridgeStats, busy or not — this fails
+  it("a case's bridge snapshot waits for the model requests OCR left in flight", async () => {
+    const stats = (answers: Array<Record<string, number>>, asked: string[] = []) =>
+      (async (url: string) => {
+        asked.push(String(url));
+        const a = answers.length > 1 ? answers.shift() : answers[0];
+        return new Response(JSON.stringify(a), { status: 200 });
+      }) as unknown as typeof fetch;
+    const asked: string[] = [];
+    const waits: number[] = [];
+    const warnings: string[] = [];
+    const settled = await settledBridgeStats(
+      {
+        bridgeUrl: "http://127.0.0.1:8766/",
+        fetchImpl: stats(
+          [
+            { requests: 4, inflight: 2 },
+            { requests: 5, inflight: 1 },
+            { requests: 6, inflight: 0 },
+          ],
+          asked,
+        ),
+      },
+      warnings,
+      { sleep: async (ms) => void waits.push(ms) },
+    );
+    // the stragglers are counted before the snapshot: this case's cost holds them
+    expect(settled).toMatchObject({ requests: 6, inflight: 0 });
+    expect(asked).toEqual(Array(3).fill("http://127.0.0.1:8766/stats"));
+    expect(waits).toHaveLength(2);
+    expect(warnings).toEqual([]);
+    // still busy at the deadline: no snapshot (the cost is unknown), and the case says so
+    expect(
+      await settledBridgeStats(
+        { bridgeUrl: "http://b", fetchImpl: stats([{ requests: 1, inflight: 1 }]) },
+        warnings,
+        { drainMs: 3_000, pollMs: 1_000, sleep: async () => {} },
+      ),
+    ).toBeNull();
+    expect(warnings).toEqual([
+      "bridge: 1 model request(s) still in flight after 3s — this case's bridge cost is unknown",
+    ]);
+    // a bridge that does not count them is read as it answers
+    expect(
+      await settledBridgeStats({ bridgeUrl: "http://b", fetchImpl: stats([{ requests: 9 }]) }, [], {
+        sleep: () => Promise.reject(new Error("no wait")),
+      }),
+    ).toMatchObject({ requests: 9 });
   });
 
   it("the report shows every judge round and the average, and the per-case cost", () => {

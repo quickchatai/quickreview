@@ -186,6 +186,9 @@ export interface BridgeStats {
   reasoning_tokens: number;
   by_status: Record<string, number>;
   dropped_keys: Record<string, number>;
+  /** Model requests taken and not yet counted and answered (absent on an
+   * older bridge). */
+  inflight?: number;
   model?: string;
   effort?: string;
   verbosity?: string;
@@ -365,6 +368,39 @@ export async function bridgeCall(
   }
 }
 
+/** How long a case waits for the bridge to finish the requests OCR left in
+ * flight: the bridge's default --read-timeout. */
+export const BRIDGE_DRAIN_MS = 600_000;
+
+/** The bridge's `/stats` once no model request is in flight there. A request
+ * OCR left behind when it exited or was killed is counted only when it
+ * finishes, so a snapshot taken before then leaves it out of this case's cost
+ * and charges it to the next case. Polled every `pollMs` until `drainMs`
+ * passes; still busy then, there is no snapshot (the case's cost is unknown,
+ * never an undercount) and `warnings` says why. A bridge that reports no
+ * `inflight` count is read as it answers. */
+export async function settledBridgeStats(
+  o: Pick<OcrRunnerOptions, "bridgeUrl" | "fetchImpl">,
+  warnings: string[],
+  t: { drainMs?: number; pollMs?: number; sleep?: (ms: number) => Promise<void> } = {},
+): Promise<BridgeStats | null> {
+  const drainMs = t.drainMs ?? BRIDGE_DRAIN_MS;
+  const pollMs = t.pollMs ?? 1_000;
+  const sleep = t.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  for (let waited = 0; ; waited += pollMs) {
+    const s = (await bridgeCall(o, "/stats")) as BridgeStats | null;
+    const busy = typeof s?.inflight === "number" ? s.inflight : 0;
+    if (s === null || busy <= 0) return s;
+    if (waited >= drainMs) {
+      warnings.push(
+        `bridge: ${busy} model request(s) still in flight after ${Math.round(drainMs / 1000)}s — this case's bridge cost is unknown`,
+      );
+      return null;
+    }
+    await sleep(pollMs);
+  }
+}
+
 /** A case's summary before anything is known: failed, nothing measured. */
 function blankOcrSummary(c: BenchCase, fingerprint: OcrFingerprint): OcrCaseSummary {
   return {
@@ -447,8 +483,10 @@ export async function reviewCaseOcr(
       join(caseDir, "ocr-argv.json"),
       JSON.stringify([o.ocrBin, ...argv], null, 2) + "\n",
     );
+    // Both snapshots wait out model requests still in flight: a straggler is
+    // counted in the case that sent it (after) and never in the next (before).
+    const before = await settledBridgeStats(o, summary.warnings);
     await bridgeCall(o, "/label", { label: c.instance_id });
-    const before = (await bridgeCall(o, "/stats")) as BridgeStats | null;
     log(
       `ocr: ${c.instance_id} — ${meta.diff.files} files, ${o.ocrBin} ${argv.slice(0, 7).join(" ")} …`,
     );
@@ -457,7 +495,7 @@ export async function reviewCaseOcr(
       env,
       timeoutMs: ocrProcessTimeoutMs(o.flags.timeoutMin),
     });
-    const after = (await bridgeCall(o, "/stats")) as BridgeStats | null;
+    const after = await settledBridgeStats(o, summary.warnings);
     await bridgeCall(o, "/label", { label: "" });
     stdout = r.stdout;
     stderr = r.stderr;
