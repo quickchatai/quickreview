@@ -32,7 +32,7 @@ import {
 import { createHash } from "node:crypto";
 import { parseConfig } from "../src/config.js";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   OnboardingEngine,
@@ -65,6 +65,7 @@ import {
   type MemoryStepOptions,
   type ProvisionModule,
 } from "../src/onboard/steps/memory.js";
+import { secretsDirFor } from "../src/onboard/steps/compose.js";
 import { defaultSteps } from "../src/onboard/steps/index.js";
 import { waitFor } from "./helpers/wait-for.js";
 
@@ -1482,5 +1483,29 @@ describe("the secret file names follow config.toml", () => {
     expect(detailOf(result, "key-file-names")?.detail).toMatch(/bare file name/);
     expect(existsSync(join(root, "outside"))).toBe(false);
     expect(existsSync(secretsDir)).toBe(false);
+  });
+});
+
+describe("the secrets dir is the one the compose bring-up mounts", () => {
+  it("resolves a relative [github] secrets_dir against the stack root, as bring-up does", async () => {
+    // MUTATION: resolve the located secrets dir against the process cwd — this fails.
+    const rel = `rel-secrets-${process.pid}`;
+    writeFileSync(
+      join(dirname(stateDir), "config.toml"),
+      `[github]\nrepo = "acme/widgets"\nsecrets_dir = "${rel}"\n`,
+    );
+    const a = adapters(fakeServer().fetchFn);
+    try {
+      const engine = new OnboardingEngine([memoryStep(stepOptions({ secretsDir: undefined }))], a);
+      const result = await runStep(engine);
+      expect(result.failures).toEqual([]);
+      const mounted = secretsDirFor(a, {}, { HOME: join(root, "home") });
+      expect(mounted).toBe(join(dirname(stateDir), rel));
+      expect(existsSync(join(mounted, ROOT_KEY_FILE))).toBe(true);
+      expect(existsSync(join(mounted, REVIEWER_KEY_FILE))).toBe(true);
+    } finally {
+      // A cwd-relative placement (the defect) lands beside the test run.
+      rmSync(resolve(rel), { recursive: true, force: true });
+    }
   });
 });

@@ -88,6 +88,7 @@ import {
   interviewConfigPath,
   readTextOrNull,
   rootOf,
+  secretsDirFor,
   writeAtomic,
 } from "./compose.js";
 import { assertNoDryRunEdit, patchToml, type TomlEdit } from "./configfill.js";
@@ -253,16 +254,6 @@ export function resolveSecretsDir(
   return resolve(
     locateSecrets({ configured, override: env.QC_SECRETS_DIR, env: { ...env, HOME: home } }).path,
   );
-}
-
-/** `[github] secrets_dir` as the live config.toml writes it; null when the
- * file is not there yet (the step then resolves as an unset value would). */
-function configuredSecretsDir(configPath: string): string | null {
-  try {
-    return readTomlKey(readFileSync(configPath, "utf8"), "github", "secrets_dir");
-  } catch {
-    return null;
-  }
 }
 
 /** The documented key-file location — the install locator's, the
@@ -716,9 +707,11 @@ interface Resolved {
 function resolvePaths(opts: MemoryStepOptions, ctx: StepContext): Resolved {
   const env = opts.env ?? process.env;
   const home = opts.home ?? homedir();
+  // The dir the compose bring-up mounts (`secretsDirFor`): the same
+  // precedence, and a relative value resolved against the stack root.
   const secretsDir = opts.secretsDir
     ? resolve(opts.secretsDir)
-    : resolveSecretsDir(env, home, configuredSecretsDir(ctx.adapters.paths.configPath));
+    : secretsDirFor(ctx.adapters, ctx.choices, { ...env, HOME: home });
   const mounted = daemonMounts(ctx);
   const keys = opts.keysFile
     ? keysFileConfinement(resolve(opts.keysFile), secretsDir, env, home, mounted)
