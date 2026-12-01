@@ -54,7 +54,6 @@ import { join } from "node:path";
 import { publishText, readJsonObject } from "./publication.js";
 import { safeId, type BenchCase, type CaseSet, type PrefetchMeta } from "./aacr.js";
 import {
-  aacrScoreTable,
   checkMergeBase,
   HARNESS_TIMEOUT_MIN,
   harnessProcessTimeoutMs,
@@ -66,7 +65,7 @@ import { piUsageFromInclusive } from "./cost.js";
 import { GIT_ISOLATION_ENV, run } from "./exec.js";
 import { bridgeCall, bridgeDelta, type BridgeStats, type BridgeUsage } from "./ocr.js";
 import type { OcrShapedComment } from "./opencode.js";
-import { datasetLine, kTokens, reportPreamble, roundMetrics } from "./report.js";
+import { aacrScoreTableFor, datasetLine, kTokens, reportPreamble } from "./report.js";
 import { prepareTree } from "./runner.js";
 
 /** The harness's CLI-runner budget (reviewers/codex.py: 30 min + 60 s), per
@@ -962,7 +961,7 @@ export function renderPragentReport(set: CaseSet, outDir: string, cases: BenchCa
   L.push("");
   L.push("## Scores (the AACR harness, OCR reader)");
   L.push("");
-  L.push(...aacrScoreTable(roundMetrics(join(outDir, "results", "all")), cases.length));
+  L.push(...aacrScoreTableFor(join(outDir, "results", "all"), cases));
   L.push("");
   L.push("## Per case");
   L.push("");

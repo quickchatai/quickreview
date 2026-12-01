@@ -89,7 +89,6 @@ import { join } from "node:path";
 import { safeId, type BenchCase, type CaseSet, type PrefetchMeta } from "./aacr.js";
 import { CASE_FILES } from "./artifacts.js";
 import {
-  aacrScoreTable,
   caseWarningsSection,
   checkMergeBase,
   HARNESS_TIMEOUT_MIN,
@@ -109,7 +108,7 @@ import { piUsageFromInclusive } from "./cost.js";
 import { GIT_ISOLATION_ENV, run } from "./exec.js";
 import { bridgeCall, bridgeDelta, bridgeStatsWhenIdle, type BridgeUsage } from "./ocr.js";
 import { prTextFor } from "./prtext.js";
-import { datasetLine, formatToolCounts, kTokens, roundMetrics } from "./report.js";
+import { aacrScoreTableFor, datasetLine, formatToolCounts, kTokens } from "./report.js";
 import { prepareTree } from "./runner.js";
 
 // ---- the harness's codex runner, mirrored -----------------------------------------
@@ -1327,7 +1326,7 @@ export function renderOpencodeReport(set: CaseSet, outDir: string, cases: BenchC
   L.push("");
   L.push("## Scores (the AACR harness, OCR reader over the same comments)");
   L.push("");
-  L.push(...aacrScoreTable(roundMetrics(join(outDir, "results", "all")), cases.length));
+  L.push(...aacrScoreTableFor(join(outDir, "results", "all"), cases));
   L.push("");
   L.push("## Per case");
   L.push("");

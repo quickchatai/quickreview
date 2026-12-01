@@ -1407,6 +1407,9 @@ describe("the open-code-review baseline arm", () => {
           line_match_rate: 0.5,
           line_recall_rate: 0.3,
         },
+        // The cases the eval scored: exactly this report's one (the harness
+        // lists them; a report of other cases shows no score).
+        eval_res: [{ instance_id: c.instance_id, comments: [] }],
       });
       writeFileSync(join(all, "metrics_ocr_20260925_100000_round_1.json"), JSON.stringify(m(8)));
       writeFileSync(join(all, "metrics_ocr_20260925_100100_round_2.json"), JSON.stringify(m(6)));

@@ -1157,7 +1157,7 @@ describe("claudeRebuildRun: the view for a finished run, no model and no network
     );
   });
 
-  // MUTATION: render roundMetrics without the casesScoredOutside check (renderClaudeReport) — this fails
+  // MUTATION: render aacrScoreTable(roundMetrics(…)) instead of aacrScoreTableFor (renderClaudeReport) — this fails
   it("the report shows a saved evaluation's scores only for a selection that holds every case it scored", () => {
     const t = mkdtempSync(join(tmpdir(), "qcr-claude-rebuild-"));
     const { set, out, id } = finishedRun(t, rawResult());
@@ -1187,7 +1187,7 @@ describe("claudeRebuildRun: the view for a finished run, no model and no network
     const one = renderClaudeReport(set, out, [set.cases[0]!]);
     expect(one).not.toContain("| 1 | 2/1 |");
     expect(one).toContain("| — | — | — | — | — | — | — | — | — |");
-    expect(one).toContain("scored 1 case(s) outside this selection");
+    expect(one).toContain("_Scores not shown: the saved evaluation scored 2 case(s), not the 1 selected here.");
     // An evaluation of exactly the shown case is its score.
     writeFileSync(join(all, "metrics_ocr_round_1.json"), round([id]));
     expect(renderClaudeReport(set, out, [set.cases[0]!])).toContain("| 1 | 1/1 | 3 |");
