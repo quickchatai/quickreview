@@ -79,6 +79,7 @@ export async function codexCommand(cmd: string, d: CodexCliDeps): Promise<number
   const prep = prepareArmCases({
     outDir,
     cases,
+    setCases: [...set.cases, ...set.backups],
     resume,
     fingerprint,
     readSummary: readCodexSummary,

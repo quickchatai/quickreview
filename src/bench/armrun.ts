@@ -65,10 +65,17 @@ export interface ArmCasePrep {
  * of this run's fingerprint). The run's metrics go BEFORE the first file is
  * removed (and with the first result rewritten), so no stop can leave a score
  * of findings already gone; a resume that keeps every case keeps them.
+ * Given the set's cases (`setCases`), a case this run does not review (an
+ * `--only` subset) goes the same way when another configuration reviewed it,
+ * or left a result with no summary: a full-set score of the run dir would
+ * otherwise count it under the new label.
  */
 export function prepareArmCases(o: {
   outDir: string;
   cases: readonly BenchCase[];
+  /** Every case the run dir can hold a result for (the set's cases and
+   * backups); those outside `cases` keep only a result this configuration made. */
+  setCases?: readonly BenchCase[];
   resume: boolean;
   fingerprint: unknown;
   readSummary: (outDir: string, c: BenchCase) => { fingerprint: unknown } | null;
@@ -88,13 +95,17 @@ export function prepareArmCases(o: {
   const want = JSON.stringify(o.fingerprint);
   const dropped: string[] = [];
   const clear: string[][] = [];
-  for (const c of o.cases) {
+  // A case's summary, its judge inputs and its result file.
+  const caseFiles = (c: BenchCase): string[] => {
     const caseDir = join(o.outDir, "cases", safeId(c.instance_id));
-    const files = [
+    return [
       join(caseDir, "case-summary.json"),
       ...JUDGE_INPUT_FILES.map((f) => join(caseDir, f)),
       join(resultsDir, `${safeId(c.instance_id)}.json`),
     ];
+  };
+  for (const c of o.cases) {
+    const files = caseFiles(c);
     if (o.resume) {
       let prior: { fingerprint: unknown } | null;
       try {
@@ -121,6 +132,29 @@ export function prepareArmCases(o: {
         );
       }
     }
+    clear.push(files);
+  }
+  const seen = new Set(o.cases.map((c) => c.instance_id));
+  for (const c of o.setCases ?? []) {
+    if (seen.has(c.instance_id)) continue;
+    seen.add(c.instance_id);
+    const files = caseFiles(c);
+    let prior: { fingerprint: unknown } | null;
+    try {
+      prior = o.readSummary(o.outDir, c);
+    } catch {
+      prior = { fingerprint: undefined };
+    }
+    if (
+      prior
+        ? JSON.stringify(prior.fingerprint) === want
+        : !files.slice(1).some((f) => existsSync(f))
+    )
+      continue;
+    o.log(
+      `${o.arm}: ${c.instance_id} (not in this run's cases) ${prior ? `was reviewed by ${o.differs}` : "left a result without a case summary"} — its result is dropped`,
+    );
+    dropped.push(c.instance_id);
     clear.push(files);
   }
   if (!o.resume || clear.length) dropMetrics();

@@ -551,6 +551,94 @@ exit 0
   });
 });
 
+describe("codex-review --only with a changed configuration", () => {
+  // MUTATION: drop `setCases` from codexCommand's prepareArmCases call — this fails
+  it("a subset rerun leaves no other case's old-configuration result for a full-set score under the new label", async () => {
+    const { codexCommand } = await import("../src/bench/codexcli.js");
+    const bin = join(t, "bin");
+    mkdirSync(bin);
+    writeFileSync(join(bin, "codex"), "#!/bin/sh\necho 'codex-cli 9.9.9'\n");
+    chmodSync(join(bin, "codex"), 0o755);
+    const picked: BenchCase = { ...CASE, instance_id: "o__r@1111111" };
+    const oldOther: BenchCase = { ...CASE, instance_id: "o__r@2222222" };
+    const newOther: BenchCase = { ...CASE, instance_id: "o__r@3333333" };
+    const out = join(t, "run");
+    const fp = (model: string) => ({
+      qcr_commit: "c1",
+      codex_version: "9.9.9",
+      model,
+      effort: "medium",
+      timeout_min: 30,
+    });
+    mkdirSync(join(out, "results", "all"), { recursive: true });
+    writeFileSync(join(out, "run.json"), JSON.stringify({ reviewer: "codex", model: "old" }));
+    for (const [c, model] of [
+      [picked, "old"],
+      [oldOther, "old"],
+      [newOther, "new"],
+    ] as const) {
+      mkdirSync(join(out, "cases", c.instance_id), { recursive: true });
+      writeFileSync(
+        join(out, "cases", c.instance_id, "case-summary.json"),
+        JSON.stringify({
+          instance_id: c.instance_id,
+          arm: "codex",
+          status: "ok",
+          fingerprint: fp(model),
+          comments: 1,
+        }),
+      );
+      writeFileSync(join(out, "results", "all", `${c.instance_id}.json`), "{}");
+    }
+    const flags: Record<string, string> = {
+      "--out": out,
+      "--model": "new",
+      "--effort": "medium",
+      "--timeout-min": "30",
+    };
+    const env = { PATH: process.env.PATH, QCR_BENCH_COMMIT: process.env.QCR_BENCH_COMMIT };
+    process.env.PATH = `${bin}:${process.env.PATH}`;
+    process.env.QCR_BENCH_COMMIT = "c1";
+    const lines: string[] = [];
+    try {
+      await codexCommand("codex-review", {
+        root: t,
+        store: join(t, "store"),
+        authSrc: join(t, "no-login"), // no auth.json: the run stops before any review
+        agentDir: join(t, "agent"),
+        get: (k) => flags[k],
+        has: () => false,
+        loadSet: () => ({
+          name: "t",
+          dataset: { source: "s", commit: "c", file: "f", sha256: "x" },
+          rule: "r",
+          references: 3,
+          cases: [picked, oldOther, newOther],
+          backups: [],
+        }),
+        only: [picked.instance_id],
+        readMeta: () => {
+          throw new Error("unreached");
+        },
+        log: (l) => lines.push(l),
+      });
+    } finally {
+      process.env.PATH = env.PATH;
+      if (env.QCR_BENCH_COMMIT === undefined) delete process.env.QCR_BENCH_COMMIT;
+      else process.env.QCR_BENCH_COMMIT = env.QCR_BENCH_COMMIT;
+    }
+    const run = JSON.parse(readFileSync(join(out, "run.json"), "utf8")) as Record<string, unknown>;
+    expect(run["model"]).toBe("new");
+    // the case outside --only that the old configuration reviewed is no result of this run…
+    expect(existsSync(join(out, "cases", oldOther.instance_id, "case-summary.json"))).toBe(false);
+    expect(existsSync(join(out, "results", "all", `${oldOther.instance_id}.json`))).toBe(false);
+    expect(lines.join("\n")).toContain(`codex: ${oldOther.instance_id} (not in this run's cases)`);
+    // …one the new configuration reviewed stays.
+    expect(existsSync(join(out, "results", "all", `${newOther.instance_id}.json`))).toBe(true);
+    expect(existsSync(join(out, "cases", newOther.instance_id, "case-summary.json"))).toBe(true);
+  });
+});
+
 describe("codex-review --resume with a changed configuration", () => {
   it("a stop before every stale case re-ran leaves those cases incomplete, never scoreable under the new label", async () => {
     const { codexCommand } = await import("../src/bench/codexcli.js");
