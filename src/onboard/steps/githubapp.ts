@@ -1248,8 +1248,9 @@ export function githubAppStep(opts: GithubAppStepOptions = {}): OnboardingStep {
     return checks;
   }
 
-  /** Choice > prompter > owner-type probe. The result is recorded, so the
-   * question is asked at most once. */
+  /** Choice > prompter > owner-type probe. An answer or a probe GitHub
+   * answered is recorded, so the question is asked at most once; an owner
+   * type the probe could not read is assumed for this run only. */
   async function resolveTarget(ctx: StepContext, r: Resolved): Promise<AppTarget> {
     const recorded = parseTargetChoice(ctx.choices[CHOICE_KEYS.appTarget]);
     if (recorded) return recorded;
@@ -1274,12 +1275,13 @@ export function githubAppStep(opts: GithubAppStepOptions = {}): OnboardingStep {
     const type = (probe.body as { type?: string } | null)?.type;
     const derived: AppTarget =
       type === "Organization" ? { kind: "org", login: r.repo.owner } : { kind: "personal" };
-    if (probe.status !== 200) {
+    if (probe.status !== 200 || (type !== "Organization" && type !== "User")) {
       log(
         ctx,
-        `could not read the owner type of "${r.repo.owner}" (${apiError(probe)}) — assuming a personal account. ` +
-          `Record the "${CHOICE_KEYS.appTarget}" choice as "org:<login>" to override.`,
+        `could not read the owner type of "${r.repo.owner}" (${apiError(probe)}) — assuming a personal account for this run; ` +
+          `nothing is recorded, so the next run looks it up again. Record the "${CHOICE_KEYS.appTarget}" choice as "org:<login>" to override.`,
       );
+      return derived;
     }
     ctx.recordChoice(CHOICE_KEYS.appTarget, formatTarget(derived));
     return derived;

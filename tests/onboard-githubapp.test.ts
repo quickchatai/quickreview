@@ -109,6 +109,8 @@ interface GhState {
   installationsStatus?: number;
   appBody: { id: number; slug: string };
   ownerType: string;
+  /** A non-200 makes GET /users/{owner} fail. */
+  ownerStatus?: number;
   calls: string[];
   labelCreateStatus?: number;
   /** With a non-201 labelCreateStatus: does the label exist afterwards? True
@@ -195,7 +197,9 @@ function ghFetch(s: GhState): typeof fetch {
         : json(s.repoStatus, { message: "Not Found" });
     }
     if (method === "GET" && path.startsWith("/users/"))
-      return json(200, { login: path.slice(7), type: s.ownerType });
+      return s.ownerStatus && s.ownerStatus !== 200
+        ? json(s.ownerStatus, { message: "Service Unavailable" })
+        : json(200, { login: path.slice(7), type: s.ownerType });
     return json(500, { message: `unrouted ${method} ${path}` });
   }) as unknown as typeof fetch;
 }
@@ -466,6 +470,23 @@ describe("personal vs organization targeting", () => {
     const server2 = fakeServer({ code: "code-1" });
     const second = await runStep(personal, server2.factory);
     expect(second.engine.choices()[APP_TARGET_CHOICE_KEY]).toBe("personal");
+  });
+
+  // MUTATION: record the assumed target after a failed owner-type lookup — this fails.
+  it("a failed owner-type lookup records no target, so the next run looks it up again", async () => {
+    const failed = ghState({ ownerStatus: 503 });
+    const first = await runStep(failed, fakeServer({ code: "code-1" }).factory);
+    expect(failed.calls).toContain("GET /users/acme");
+    expect(first.engine.choices()[APP_TARGET_CHOICE_KEY]).toBeUndefined();
+
+    // The same checklist, fresh secrets: GitHub answers this time.
+    secretsDir = mkdtempSync(join(tmpdir(), "qcr-ghapp-secrets-"));
+    const answered = ghState({ ownerType: "Organization" });
+    const server = fakeServer({ code: "code-1" });
+    const second = await runStep(answered, server.factory);
+    expect(answered.calls).toContain("GET /users/acme");
+    expect(second.engine.choices()[APP_TARGET_CHOICE_KEY]).toBe("org:acme");
+    expect(server.pages[0]).toContain("/organizations/acme/settings/apps/new");
   });
 
   it("the prompter's answer wins over the derivation and is recorded once", async () => {
