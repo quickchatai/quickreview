@@ -275,19 +275,27 @@ prompt_pem() {
   bold "app.pem — the GitHub App private key"
   info "GitHub → Settings → Developer settings → GitHub Apps → your App → Private keys"
   read -r -e -p "  path to the downloaded .pem (or Enter to paste it instead): " pempath || return 0
+  # The candidate lands beside app.pem and replaces it only once it parses,
+  # so a rejected replacement leaves the previous key in place.
   if [[ -n "$pempath" ]]; then
     pempath="${pempath/#\~/$HOME}"
     [[ -r "$pempath" ]] || { bad "cannot read $pempath"; return 1; }
-    save app.pem < "$pempath"
+    save app.pem.new < "$pempath"
   else
-    info "paste the whole PEM, then Ctrl-D on an empty line:"
-    save app.pem
+    info "paste the whole PEM (input hidden), then Ctrl-D on an empty line:"
+    stty -echo 2>/dev/null || true
+    trap 'stty echo 2>/dev/null || true' EXIT
+    save app.pem.new
+    stty echo 2>/dev/null || true
+    trap - EXIT
+    echo
   fi
-  if openssl pkey -in "$DIR/app.pem" -noout 2>/dev/null; then
+  if openssl pkey -in "$DIR/app.pem.new" -noout 2>/dev/null; then
+    mv -f "$DIR/app.pem.new" "$DIR/app.pem"
     ok "app.pem saved (valid private key)"
   else
     bad "app.pem does not parse as a private key — re-run to fix"
-    rm -f "$DIR/app.pem"
+    rm -f "$DIR/app.pem.new"
     return 1
   fi
 }

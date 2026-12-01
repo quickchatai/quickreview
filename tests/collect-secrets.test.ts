@@ -351,6 +351,43 @@ describe("wizard UX conventions survive the shape split", () => {
     expect(statSync(join(dir, "app_id")).mode & 0o777).toBe(0o600);
   });
 
+  // MUTATION: write the candidate straight to app.pem again (`save app.pem`)
+  // — the rejected file then replaces the old key and this fails.
+  it("a --force PEM replacement that does not parse keeps the previous key", async () => {
+    seedRequired();
+    const before = readFileSync(join(dir, "app.pem"), "utf8");
+    const junk = join(dir, "not-a-key.pem");
+    writeFileSync(junk, "not a private key\n");
+    // stdin: keep app_id, replace app.pem from the junk path, keep the
+    // webhook secret, then Enter-skips for the model key name, the
+    // embeddings key and both openviking keys.
+    const { out } = await runWizard(`n\ny\n${junk}\nn\n\n\n\n\n`, {
+      env: { QC_DEPLOY_SHAPE: "docker" },
+      args: ["--force"],
+    });
+    expect(out).toContain("app.pem does not parse as a private key");
+    expect(readFileSync(join(dir, "app.pem"), "utf8")).toBe(before);
+    expect(readdirSync(dir).filter((f) => f.startsWith("app.pem"))).toEqual(["app.pem"]);
+  });
+
+  // A pasted PEM is read with the terminal's echo off, and the echo comes
+  // back afterwards. A stub `stty` first on PATH records each call.
+  // MUTATION: drop the `stty -echo` before the paste — this fails.
+  it("the pasted PEM is read with echo off, and echo is restored", async () => {
+    writeFileSync(join(dir, "app_id"), "123456");
+    writeFileSync(join(dir, "webhook_secret"), "a".repeat(32));
+    const bin = join(dir, "bin");
+    mkdirSync(bin);
+    const log = join(dir, "stty.log");
+    writeFileSync(join(bin, "stty"), `#!/bin/sh\necho "$*" >> "${log}"\n`, { mode: 0o755 });
+    // stdin: Enter (paste instead of a path), then the paste runs to EOF.
+    const { out } = await runWizard("\nnot a key\n", {
+      env: { QC_DEPLOY_SHAPE: "docker", PATH: `${bin}:${process.env.PATH ?? ""}` },
+    });
+    expect(out).toContain("input hidden");
+    expect(readFileSync(log, "utf8").trim().split("\n")).toEqual(["-echo", "echo"]);
+  });
+
   it("existing files are kept — no prompt, no overwrite, without --force", async () => {
     seedRequired();
     const before = readFileSync(join(dir, "webhook_secret"), "utf8");
