@@ -52,6 +52,8 @@ import type { FindingsStore } from "../src/setup/findings.js";
 import { stateHomeFs } from "../src/setup/adapters.js";
 import { loadScanConfig } from "../src/setup/scanbuild.js";
 import { assembleScan, scanRuns } from "@quickchatai/pi-quickreview/src/scan/scanassemble.js";
+import { SCAN_CHAIN_STRATEGIES } from "@quickchatai/pi-quickreview/src/scan/stage2.js";
+import { CHAIN_PASS } from "@quickchatai/pi-quickreview/src/passes.js";
 import {
   FINDINGS_LIMIT,
   FINDINGS_LIMIT_MAX,
@@ -278,7 +280,8 @@ export function scanToolDefinitions(
     description:
       "Answer the pending match question WHOLE: its key, and the pairs {old, new} (fingerprints) that are the same finding. A pair keeps " +
       "the old finding's state (dismissed stays dismissed, promoted stays promoted) under the new wording and position. Every unpaired " +
-      "old finding becomes fixed (an unpaired dismissed finding stays dismissed); every unpaired fresh one stays new. An empty `pairs` means none are the same. Refused whole on a stale key.",
+      "old finding becomes fixed (an unpaired dismissed finding stays dismissed); every unpaired fresh one stays new. `pairs` is required: " +
+      "an empty list ([]) says none are the same; left out, nothing is settled. Refused whole on a stale key.",
     promptSnippet: "Settle which re-scan findings are the same as old ones",
     parameters: {
       type: "object",
@@ -293,14 +296,19 @@ export function scanToolDefinitions(
           },
         },
       },
-      required: ["key"],
+      required: ["key", "pairs"],
     },
     execute: async (_id, params) => {
-      const r = await answerMatch(
-        findings,
-        { key: params?.key, pairs: params?.pairs ?? [] },
-        afterMatch,
-      );
+      // Every unpaired old finding becomes fixed: "none are the same" is
+      // said as an empty list, never read from a missing one.
+      const pairs: unknown = params?.pairs;
+      if (!Array.isArray(pairs))
+        return refused("Match", {
+          errors: [
+            "`pairs` is required: the {old, new} pairs that are the same finding, or [] when none are",
+          ],
+        });
+      const r = await answerMatch(findings, { key: params?.key, pairs }, afterMatch);
       if (!r.ok) return refused("Match", r);
       const { tickets, lines, ...result } = r;
       return text(lines.join("\n"), { ...result, tickets_closed: tickets?.closed.length ?? 0 });
@@ -326,7 +334,8 @@ export function scanToolDefinitions(
     label: "Propose scan stage 2",
     description:
       "Propose stage 2 — the scan's deep, targeted plan — as rows: each a set of files, ONE deep lens, a tier (optional) and a one-line " +
-      "reason, most valuable first. A row may span units (cross-cutting problems live between them). Name code only: each code file's " +
+      `reason, most valuable first; a ${CHAIN_PASS} row also names its strategy (${SCAN_CHAIN_STRATEGIES.join(" or ")}). ` +
+      "A row may span units (cross-cutting problems live between them). Name code only: each code file's " +
       "tests are paired in automatically. Give budget_usd to fit the plan to a budget (rows that do not fit are left out). Every row is " +
       "priced from the coverage ledger; the proposal is stored (the TUI shows it) and runs nothing. Refused as a whole if any row is bad. " +
       'A DEEP proposal ([scan] depth = "deep", or deep: true; deep: false makes it standard) adds the floor after your rows — every ' +
@@ -345,6 +354,11 @@ export function scanToolDefinitions(
               files: { type: "array", items: { type: "string" } },
               tier: { type: "string" },
               reason: { type: "string" },
+              strategy: {
+                type: "string",
+                enum: [...SCAN_CHAIN_STRATEGIES],
+                description: `${CHAIN_PASS}'s row only, and required there: the direction its chain is traced in. No other lens takes one.`,
+              },
             },
             required: ["lens", "files", "reason"],
           },
