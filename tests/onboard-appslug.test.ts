@@ -83,6 +83,8 @@ function harness(
     daemonRunning?: boolean;
     psFails?: boolean;
     streamCode?: number;
+    /** The restart's own answer, in place of `streamCode`. */
+    restart?: () => Promise<ProcessResult>;
   } = {},
 ): Harness {
   const runs: string[][] = [];
@@ -119,6 +121,7 @@ function harness(
   const stream: StreamRunner = {
     run: async (cmd, args) => {
       streamed.push([cmd, ...args]);
+      if (o.restart) return o.restart();
       return { code: o.streamCode ?? 0, stdout: "", stderr: "" };
     },
   };
@@ -286,6 +289,45 @@ describe("the step", () => {
     expect(retry.streamed.map((a) => a.slice(-2))).toEqual([["restart", "daemon"]]);
 
     // Paid: a further run neither restarts again nor goes red.
+    const settled = harness({ slug: "quick-review-9f2", daemonRunning: true });
+    expect((await settled.engine.runStep(APP_SLUG_STEP_ID)).ok).toBe(true);
+    expect(settled.streamed).toEqual([]);
+    expect((await settled.engine.verifyAll()).ok).toBe(true);
+  });
+
+  // MUTATION: drop the owed-restart marker written before the config write in
+  // src/onboard/steps/appslug.ts — this fails: the next session reads a file
+  // that agrees and reports success with the daemon still on the old login.
+  it("a run killed between the correction and the restart still owes the restart to the next session", async () => {
+    writeConfig("quick-review");
+    writeCreds();
+    let reached!: () => void;
+    const restarting = new Promise<void>((resolve) => (reached = resolve));
+    const killed = harness({
+      slug: "quick-review-9f2",
+      daemonRunning: true,
+      restart: () => {
+        reached();
+        // the process dies mid-restart: this run never returns
+        return new Promise<ProcessResult>(() => undefined);
+      },
+    });
+    void killed.engine.runStep(APP_SLUG_STEP_ID);
+    await restarting;
+    // The corrected file is on disk; the checklist was never saved.
+    expect(readTomlKey(configText(), "github", "bot_login")).toBe("quick-review-9f2[bot]");
+
+    const verifying = harness({ slug: "quick-review-9f2", daemonRunning: true });
+    const all = await verifying.engine.verifyAll();
+    expect(all.ok).toBe(false);
+    expect(all.results[0]!.failures.join(" ")).toMatch(/never restarted/);
+
+    const retry = harness({ slug: "quick-review-9f2", daemonRunning: true });
+    const result = await retry.engine.runStep(APP_SLUG_STEP_ID);
+    expect(result.ok, result.failures.join("; ")).toBe(true);
+    expect(retry.streamed.map((a) => a.slice(-2))).toEqual([["restart", "daemon"]]);
+
+    // Paid: a further session neither restarts again nor goes red.
     const settled = harness({ slug: "quick-review-9f2", daemonRunning: true });
     expect((await settled.engine.runStep(APP_SLUG_STEP_ID)).ok).toBe(true);
     expect(settled.streamed).toEqual([]);
