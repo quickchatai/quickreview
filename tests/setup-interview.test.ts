@@ -484,6 +484,38 @@ describe("profile write tools: validate, diff, commit", () => {
       expect(unreadable.check.errors.join("\n")).toMatch(/cannot read .*threat-model\.md/);
   });
 
+  // MUTATION: overlay the families onto `parseConfig("")` in checkProfile
+  // again (the shipped config, not the live one) — this fails.
+  it("the validate tool and a staged write read the family settings the live config.toml carries", () => {
+    write(
+      join(home(), "config.toml"),
+      `dry_run = true\n\n[review]\nprofile = "acme"\n\n[security]\nonly = true\n`,
+    );
+    write(
+      join(profileDir("acme"), "profile.toml"),
+      'extends = "default"\n[state_machines]\nonly = true\n',
+    );
+    const r = engine().profileValidate();
+    if (!("check" in r)) throw new Error("expected a check");
+    expect(r.check.ok).toBe(false);
+    if (!r.check.ok)
+      expect(r.check.errors.join("\n")).toMatch(
+        /\[security\] only and \[state_machines\] only are both true/,
+      );
+    // A staged write checks against the same live config, not the scratch home's.
+    const staged = engine().profileApply({ priorities: answers(), goals: "g" });
+    expect(staged.ok).toBe(false);
+    if (!staged.ok)
+      expect(staged.errors.join("\n")).toMatch(
+        /\[security\] only and \[state_machines\] only are both true/,
+      );
+    // The same profile under a live config with one family alone loads.
+    liveConfig("acme");
+    const alone = engine().profileValidate();
+    if (!("check" in alone)) throw new Error("expected a check");
+    expect(alone.check.ok).toBe(true);
+  });
+
   it("status says setup is owed while no profile of the install's own is in use", () => {
     liveConfig("");
     const none = engine().profileStatus();
