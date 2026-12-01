@@ -89,17 +89,21 @@ export function parseLegacyMemory(md: string): MemoryEntry[] {
   return entries;
 }
 
-/** The import's source: one archived markdown file, read on demand. An
- * unreadable file is an empty source, never a throw — the import has no abort
- * path, and "the file is already gone" is a legitimate outcome. */
+/** The import's source: one archived markdown file, read on demand. A file
+ * that is not there is an empty source — "the file is already gone" is a
+ * legitimate outcome. Any other read failure rejects, naming the file, so the
+ * import stops before writing instead of reporting zero entries. */
 export function legacyMemoryFileSource(path: string = legacyMemoryPath()): MemorySource {
   return {
     async read(): Promise<MemoryEntry[]> {
+      let md: string;
       try {
-        return parseLegacyMemory(await readFile(path, "utf8"));
-      } catch {
-        return [];
+        md = await readFile(path, "utf8");
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+        throw new Error(`memory import: could not read ${path}: ${String(err)}`, { cause: err });
       }
+      return parseLegacyMemory(md);
     },
   };
 }

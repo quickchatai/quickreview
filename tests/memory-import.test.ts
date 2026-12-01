@@ -628,6 +628,36 @@ describe("destination provenance identity", () => {
 });
 
 describe("import identity after destination housekeeping", () => {
+  // MUTATION: strip `#pinned` from the whole text in memoryTextKey — the
+  // second lesson is skipped as a duplicate of the first.
+  it("a #pinned word in the prose is part of the entry's words: two entries, not one", async () => {
+    const md =
+      "<!-- 2026-08-19 18:13:54 [p] -->\n#eod-learning the #pinned head is read in full.\n\n" +
+      "#eod-learning the head is read in full.\n";
+    const report = await importMemory({
+      source: recordingMemoryStore(parseMemory(md)),
+      dest: recordingMemoryStore(),
+    });
+    expect(report.imported).toHaveLength(2);
+    expect(report.skipped).toEqual([]);
+  });
+
+  // An identity rule may change; what the destination holds is still
+  // recognised by its own words. MUTATION: index destination entries by
+  // their stamped key alone — the entry is imported a second time.
+  it("an entry stamped under another key is still recognised by its own words", async () => {
+    const entry = sourceEntries()[2]!;
+    const dest = recordingMemoryStore();
+    await dest.apply({
+      op: "note",
+      text: importedText(entry, "learning", "sha1:0000000000000000"),
+    });
+    const report = await importMemory({ source: recordingMemoryStore([entry]), dest });
+    expect(report.imported).toEqual([]);
+    expect(report.skipped.map((s) => s.reason)).toEqual(["already-imported"]);
+    expect(dest.entries).toHaveLength(1);
+  });
+
   it("recognizes an imported header after pin prepends a tag", async () => {
     const entry = sourceEntries()[1]!;
     const dest = recordingMemoryStore();

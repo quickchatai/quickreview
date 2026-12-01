@@ -952,8 +952,11 @@ describe("pin proposals go to the operator", () => {
     ]);
     if (!r.ok) throw new Error(r.errors.join("; "));
     expect(r.proposed.map((p) => p.id)).toEqual(["a", "b"]);
-    expect(r.pinned_chars).toBe("pinned one".length + 2);
-    expect(r.projected_chars).toBeGreaterThan(r.pinned_chars);
+    // The head as delivered: the pinned texts joined by one blank line.
+    expect(r.pinned_chars).toBe("pinned one".length);
+    expect(r.projected_chars).toBe(
+      ["pinned one", "#survey Views are thin.", "#survey Money in cents."].join("\n\n").length,
+    );
     expect(applied).toEqual([]);
     const file = JSON.parse(readFileSync(join(dir, "state", PIN_PROPOSALS_FILE), "utf8"));
     expect(file.entries[0]).toMatchObject({

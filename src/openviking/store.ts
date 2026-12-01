@@ -293,6 +293,10 @@ export interface RelocateItem {
    * back to where it once was, or the pointer a failed move left behind): the
    * copy replaces the stub under it instead of being created. */
   toExpect?: string;
+  /** The destination already held `text`, live, before this move: its copy
+   * is not the move's to undo, so a refused source write leaves it as it
+   * was (both copies stay live, as they were). */
+  toLive?: true;
   /** The new bytes (the moved copy's, or the in-place rewrite's). */
   text: string;
 }
@@ -1569,7 +1573,7 @@ export class OpenVikingStore implements MemoryStore {
           if (out.landed.has(this.uriOf(it.id))) done(it);
           else if (out.refused) {
             fail(it, out.message);
-            if (it.to !== undefined) unplace.push(it);
+            if (it.to !== undefined && !it.toLive) unplace.push(it);
           } else unsure.push(it);
         }
         // The batch may have committed after its answer was lost: read each
@@ -1582,7 +1586,7 @@ export class OpenVikingStore implements MemoryStore {
             done(it, ` (its answer was lost — ${why}; a re-read confirmed it)`);
           else if (outcome === "absent") {
             fail(it, `${why} — nothing written`);
-            if (it.to !== undefined) unplace.push(it);
+            if (it.to !== undefined && !it.toLive) unplace.push(it);
           } else
             fail(
               it,
@@ -1597,7 +1601,9 @@ export class OpenVikingStore implements MemoryStore {
     // Phase 3 — a move whose source write provably did not land: its new
     // copy becomes a `#moved` pointer back at the source (retired, so no
     // reader shows it; a pointer, so a re-run may write over it), and the
-    // source stays the one live copy.
+    // source stays the one live copy. A destination that held the bytes,
+    // live, before the move (`toLive`) was never this move's copy and is
+    // left as it was.
     for (const [root, group] of groupBy(unplace, (it) => parentOf(this.uriOf(it.to!)))) {
       for (const chunk of chunks(group, BATCH_MAX_OPERATIONS)) {
         const out = await this.batchWithArea(

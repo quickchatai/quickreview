@@ -137,17 +137,24 @@ export function createdOfUri(uri: string): string | null {
   return m[4] !== undefined ? `${day}T${m[4]}:${m[5]}:${m[6]}` : day;
 }
 
+/** Is `name` a file a round may be given: Markdown, never a dot-file (the
+ * engine's `.abstract.md`/`.overview.md` blurbs)? The store also lists
+ * `.txt` files; no round ever carries one, so the learner counts none as a
+ * lesson in force either. */
+export function isDeliverableFileName(name: string): boolean {
+  return name.endsWith(".md") && !name.startsWith(".");
+}
+
 /** Is `uri` a FILE directly addressable under `<root>/<area>/` (never a
  * folder, never the engine's `.abstract.md`/`.overview.md` blurbs)? */
 export function inArea(uri: string, root: string, area: string): boolean {
   const prefix = `${root.replace(/\/+$/, "")}/${area}/`;
   if (!uri.startsWith(prefix)) return false;
   const rest = uri.slice(prefix.length);
-  const base = rest.slice(rest.lastIndexOf("/") + 1);
   // `experiences/` holds files directly; a deeper path is another area
   // (`preferences/pinned/` under `preferences/`) or something we never write.
   if (rest.includes("/")) return false;
-  return base.endsWith(".md") && !base.startsWith(".");
+  return isDeliverableFileName(rest);
 }
 
 /** A hit's engine score, or 0 when it is missing or not finite. */

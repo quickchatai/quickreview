@@ -12,7 +12,9 @@
 // tag write is a store mutation and can be refused (stale hash, store down),
 // and a refused stamp must not produce a duplicate ticket on the next tick.
 // Both keys are stable across pin and across the stamp itself — `memoryKey`
-// normalizes those mutations and the pin provenance header away.
+// normalizes those mutations and the pin provenance header away — and a
+// ticket keyed under the earlier identity rule still matches
+// (`memoryKeysFiledAs`).
 import {
   existsSync,
   mkdirSync,
@@ -23,7 +25,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { EVENT_TAG_RE, parseEventTags } from "../memory/eventtags.js";
-import { memoryTextKey } from "../memory/textidentity.js";
+import { earlierMemoryTextKey, memoryTextKey } from "../memory/textidentity.js";
 import { withHeaderTags, withoutHeaderTag } from "../memory/layout.js";
 import { claimTrackerId } from "../trackerid.js";
 import { refOf, type MemoryEntry, type MemoryStore } from "./memory.js";
@@ -41,7 +43,22 @@ export const FILED_TAG = "filed";
  * those would make an already-filed defect look new and file a duplicate
  * ticket. Same words = same defect. */
 export function memoryKey(e: MemoryEntry): string {
-  return memoryTextKey(withoutHeaderTag(withoutHeaderTag(e.text, FILED_TAG), "from"));
+  return memoryTextKey(bookkeepingFree(e));
+}
+
+/** The text a key is computed over: the header's `filed=` and `from=` gone. */
+function bookkeepingFree(e: MemoryEntry): string {
+  return withoutHeaderTag(withoutHeaderTag(e.text, FILED_TAG), "from");
+}
+
+/** Every key a ticket may carry for this entry: `memoryKey`, and the key the
+ * earlier identity rule gave it (a ticket filed before that rule changed
+ * holds that one). A refused `filed=` stamp is then still caught by the
+ * `Memory-key:` scan, whichever rule filed the ticket. */
+function memoryKeysFiledAs(e: MemoryEntry): string[] {
+  const now = memoryKey(e);
+  const earlier = earlierMemoryTextKey(bookkeepingFree(e));
+  return earlier === now ? [now] : [now, earlier];
 }
 
 /** The ticket a previous run filed this entry as, read off its own tag. */
@@ -211,7 +228,7 @@ export async function autofileDefects(
       if (filedAs(e) !== undefined) continue;
       seen ??= filedKeys(paths);
       const key = memoryKey(e);
-      if (seen.has(key)) continue;
+      if (memoryKeysFiledAs(e).some((k) => seen!.has(k))) continue;
       mkdirSync(ticketsDir, { recursive: true });
       const id = claimNextId(
         paths.root,

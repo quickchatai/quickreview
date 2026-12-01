@@ -1197,6 +1197,28 @@ describe("the relayout plan over a fixture shaped like the live store", () => {
     expect(parseEventTags(action.text)).toMatchObject({ kind: "ops", area: "operations" });
   });
 
+  // A `#bug` behind a `k=v` is not in the header the hash parser reads, so
+  // the header edit may not move it there. MUTATION: set kind/area by
+  // removing the tokens and appending them again — the `#bug` becomes the
+  // header's leading tag and the TUI's auto-filer files the note.
+  it("a header edit never turns a #bug behind a k=v tag into the header's defect flag", () => {
+    for (const text of [
+      "#operations kind=note #bug a restart note",
+      "kind=ops #bug a restart note",
+    ]) {
+      const action = planRelayout({
+        entries: [entryFrom("experiences/r.md", text, "")],
+        retired: [],
+      }).actions[0]!;
+      expect(action.kind, text).toBe("move");
+      if (action.kind !== "move") continue;
+      expect(action.why).toBe("ops note (kind=ops)");
+      expect(parseHashTags(action.text), text).toEqual(parseHashTags(text));
+      expect(parseEventTags(action.text)).toMatchObject({ kind: "ops", area: "operations" });
+      expect(isDefect(entryFrom("events/r.md", action.text, "")), text).toBe(false);
+    }
+  });
+
   const plan = planRelayout(fixtureEntries());
   const action = (id: string) => plan.actions.find((a) => a.id === id)!;
 
@@ -1668,6 +1690,36 @@ describe("qcr memory relayout --apply", () => {
       "#feedback kind=feedback someone else's entry\n",
     );
     expect(server.batches().map((b) => b.root)).not.toContain(`${ROOT}/experiences`);
+  });
+
+  // A destination that already held the same bytes, live, before the plan
+  // is not the move's copy, so a rollback never turns it into a stub.
+  // MUTATION: undo every move whose source write was refused, toLive or not —
+  // the owner's pinned instruction leaves the head.
+  it("a refused move never retires a destination that was already live with the same bytes", async () => {
+    const server = new OvServer();
+    const words = "#pinned always check migrations against the merge base.";
+    seed(server, [
+      ["experiences/x.md", words],
+      ["preferences/pinned/x.md", words],
+    ]);
+    const { client, store } = wire(server);
+    const sweep = await store.sweep();
+    const plan = planRelayout({ entries: sweep.entries, retired: sweep.retired });
+    expect(plan.actions.find((a) => a.id === "experiences/x.md")).toMatchObject({
+      kind: "move",
+      to: "preferences/pinned/x.md",
+      toLive: true,
+    });
+    // A writer edits the SOURCE after the plan read it: its stub is refused.
+    server.files.set(`${ROOT}/experiences/x.md`, `${words} (edited)\n`);
+    const report = await store.relocate(relocateItemsOf(plan));
+    expect(report.results.every((r) => !r.ok)).toBe(true);
+    expect(server.files.get(`${ROOT}/preferences/pinned/x.md`)).toBe(`${words}\n`);
+    await expect(new OpenVikingContextAssembler({ client, store }).pinnedHead()).resolves.toEqual({
+      status: "read",
+      text: words,
+    });
   });
 
   it("a plan with a BLOCKED move never reads as laid out — --plan and --apply both fail and say why", async () => {

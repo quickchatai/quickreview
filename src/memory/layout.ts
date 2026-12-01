@@ -242,6 +242,29 @@ export function withHeaderTags(text: string, tags: Readonly<Record<string, strin
   return tail.trim() === "" ? `${head} ${add}` : `${head} ${add}${tail}`;
 }
 
+/**
+ * `text` with its header's `k=v` tags set to these values: a key the header
+ * already carries has its token's value replaced where the token stands; a
+ * key it lacks is added as `withHeaderTags` adds it. No token moves or goes,
+ * so the leading `#tag` run `parseHashTags` reads stays the one the text had
+ * (taking out a `kind=` that opens the header would make a `#bug` behind it
+ * the header's first tag). Returns the trimmed text.
+ */
+export function withHeaderTagValues(text: string, tags: Readonly<Record<string, string>>): string {
+  const tokens = text.trim().split(/(\s+)/);
+  const { end } = headerRun(tokens);
+  const missing: Record<string, string> = {};
+  for (const [k, v] of Object.entries(tags)) {
+    if (!EVENT_TAG_RE.test(`${k}=${v}`)) continue;
+    let at = -1;
+    for (let i = 0; i < end && at < 0; i += 2)
+      if (tokens[i]!.startsWith(`${k}=`) && EVENT_TAG_RE.test(tokens[i]!)) at = i;
+    if (at >= 0) tokens[at] = `${k}=${v}`;
+    else missing[k] = v;
+  }
+  return withHeaderTags(tokens.join(""), missing);
+}
+
 /** `text` without the header's `key=…` token. Only the header is touched, and
  * only the gap the token leaves is closed; the rest is the writer's bytes. */
 export function withoutHeaderTag(text: string, key: string): string {

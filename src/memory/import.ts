@@ -333,9 +333,10 @@ async function readDestFully(dest: MemoryStore, written = 0): Promise<DestEntry[
 /**
  * Run the import. Never throws on a refused or failed write — every outcome
  * lands in the report and in the log. The only way this rejects is a source
- * or destination whose `read()` throws, i.e. no transport at all, or a
- * destination that reports it could not read part of itself (dedup against a
- * partial listing would duplicate what it missed).
+ * or destination whose `read()` throws (no transport at all, or a source
+ * file that is there but cannot be read), or a destination that reports it
+ * could not read part of itself (dedup against a partial listing would
+ * duplicate what it missed).
  */
 export async function importMemory(opts: ImportOptions): Promise<ImportReport> {
   const batchSize = Math.max(1, opts.batchSize ?? DEFAULT_BATCH_SIZE);
@@ -506,10 +507,13 @@ async function runArchive(archive: () => Promise<ArchiveResult>): Promise<Archiv
 function indexByKey(entries: DestEntry[]): Map<string, DestEntry> {
   const byKey = new Map<string, DestEntry>();
   for (const e of entries) {
-    const key = keyOfDestEntry(e);
-    // Keep the FIRST occurrence: pin rewrites move an entry to the head, and
-    // an older duplicate is the one a repair should address.
-    if (!byKey.has(key)) byKey.set(key, e);
+    // Under its stamped key and the key its own words produce now, so an
+    // entry stamped by an earlier identity rule is still recognised.
+    for (const key of [keyOfDestEntry(e), importKey(e.text)]) {
+      // Keep the FIRST occurrence: pin rewrites move an entry to the head,
+      // and an older duplicate is the one a repair should address.
+      if (!byKey.has(key)) byKey.set(key, e);
+    }
   }
   return byKey;
 }
