@@ -29,7 +29,7 @@ import {
 } from "node:fs";
 import { join, sep } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { anomalySeverity } from "../src/anomalies.js";
 import { StrictMutex } from "../src/archive/archiver.js";
 import { sweepLiveTrees, type LiveSweepResult } from "../src/archive/liveretention.js";
@@ -48,9 +48,23 @@ import {
   put,
   reopen,
   lifecycleRig,
+  sha,
   type PrFixture,
 } from "./helpers/archive-pr.js";
 import { HEAVY_TIMEOUT_MS } from "./helpers/suite-timeouts.js";
+
+// Counts the bundle reads a restore makes (the reads themselves are real).
+const bundleReads = vi.hoisted(() => ({ n: 0 }));
+vi.mock("../src/archive/bundle.js", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../src/archive/bundle.js")>();
+  return {
+    ...real,
+    readBundleRecords: (async (...a: Parameters<typeof real.readBundleRecords>) => {
+      bundleReads.n += 1;
+      return real.readBundleRecords(...a);
+    }) as typeof real.readBundleRecords,
+  };
+});
 
 const open: PrFixture[] = [];
 afterEach(() => {
@@ -392,6 +406,90 @@ describe("restore before birth (acceptance 6)", () => {
       } finally {
         a.stop();
       }
+    },
+  );
+
+  it(
+    "a sessions dir moved since the archive: the restore fails naming the transcripts, and a retry may run",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const f = await archived();
+      reopen(f);
+      const r = await restorePr(
+        {
+          store: f.store,
+          root: f.root,
+          sessionsRoot: join(f.root, "state", "pi-sessions-moved"),
+          now: () => new Date(f.clock.ms),
+          bytesPerS: 1e9,
+          log: () => {},
+        },
+        f.pr,
+        "reopen",
+      );
+      expect(r.outcome).toBe("failed");
+      expect(r.error).toMatch(/3 file\(s\) not restored/);
+      expect(r.error).toMatch(/outside the sessions dir/);
+      expect(archiveRow(f.store, f.pr)?.state).toBe("restore_failed");
+      // The payload, under state/, still came back.
+      expect(readFileSync(join(f.root, payload(f))).equals(f.bytes.get(payload(f))!)).toBe(true);
+      const entry = manifestOf(f).entries.at(-1)!;
+      expect(entry).toMatchObject({ kind: "restore" });
+      expect((entry["failed"] as Array<{ source: string }>).map((x) => x.source).sort()).toEqual(
+        [...f.transcripts].sort(),
+      );
+    },
+  );
+
+  it(
+    "a bundle that does not verify is read once, however many payloads it holds",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const f = prFixture();
+      open.push(f);
+      // A second payload, so the bundle carries two of them.
+      const extra = put(f.root, `state/session-commands/cmd-${f.pr}-3.md`, "the third payload\n");
+      f.store.createSessionCommand({
+        id: `cmd-${f.pr}-3`,
+        pr: f.pr,
+        session: `pr-${f.pr}`,
+        kind: "round",
+        round_no: 1,
+        payload_sha256: sha(readFileSync(extra)),
+        payload_path: extra,
+        inject_path: join(f.root, `inject/pr-${f.pr}/.done/w3.md`),
+        next_check_at: new Date(T0).toISOString(),
+      });
+      f.store.db
+        .prepare("UPDATE session_commands SET status = 'acked' WHERE id = ?")
+        .run(`cmd-${f.pr}-3`);
+      const a = onArchiver(f);
+      await a.tick();
+      a.stop();
+      expect(archiveRow(f.store, f.pr)?.state).toBe("archived");
+      for (const rel of [payload(f), `state/session-commands/cmd-${f.pr}-3.md`])
+        expect(existsSync(join(f.root, rel)), rel).toBe(false);
+      const archiveDir = join(f.root, "archive", `pr-${f.pr}`);
+      const bundles = filesUnder(f.root, archiveDir).filter((p) => /state-.+\.jsonl\.gz$/.test(p));
+      expect(bundles).toHaveLength(1);
+      writeFileSync(join(f.root, bundles[0]!), "not a gzip at all");
+      reopen(f);
+      bundleReads.n = 0;
+      const r = await restorePr(
+        {
+          store: f.store,
+          root: f.root,
+          sessionsRoot: join(f.root, "state", "pi-sessions"),
+          now: () => new Date(f.clock.ms),
+          bytesPerS: 1e9,
+          log: () => {},
+        },
+        f.pr,
+        "reopen",
+      );
+      expect(r.outcome).toBe("failed");
+      expect(r.error).toMatch(/2 file\(s\) not restored/);
+      expect(bundleReads.n).toBe(1);
     },
   );
 

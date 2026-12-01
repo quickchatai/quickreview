@@ -879,9 +879,10 @@ export class Archiver {
     });
   }
 
-  /** Room for a restored file of `bytes` on the mount its `target` lands on,
-   * plus the headroom (§7.7): null = room; `disk_low`, or `disk_unknown` when
-   * statfs failed — never a guess. */
+  /** Room for a restored file of `bytes` on the mount its `target` lands on
+   * (its directory, or that directory's nearest existing ancestor), plus the
+   * headroom (§7.7): null = room; `disk_low`, or `disk_unknown` when statfs
+   * failed — never a guess. */
   private async liveRoomFor(
     bytes: number,
     target: string,
@@ -1802,6 +1803,12 @@ export class Archiver {
         signal: this.abort.signal,
         interrupted: () => this.interruption() !== null,
       });
+      // A removal whose stamp failed is logged even when the pass yielded:
+      // the file is gone either way.
+      for (const [pr, why] of Object.entries(r.stamp_errors))
+        this.log(
+          `archive pr-${pr}: worker logs removed, but the manifest could not be stamped (${why})`,
+        );
       if (r.interrupted) {
         // Ended at a file boundary for a restore (or a stop): its partial
         // figures are not published, and the next tick sweeps again.
