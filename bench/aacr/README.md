@@ -495,6 +495,12 @@ one that says whether the reviewer got better rather than merely noisier.
 Everything is resumable: `prefetch` reuses a verified store, `review --resume`
 skips cases already `ok`.
 
+`eval` writes its judge line to the run's `judge.txt` and, with that
+variant's warnings, beside each variant's metrics
+(`results/<variant>/judge.txt`): after an `eval --variants` the report names
+the judge of every variant that eval left out. The report shows a variant's
+scores only when its eval scored exactly the cases reported (`--only`).
+
 ## The safety model
 
 Every container runs with `--read-only` root, `--cap-drop ALL`,
