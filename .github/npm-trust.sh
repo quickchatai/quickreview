@@ -51,7 +51,11 @@ if [ "$failed" = 1 ]; then
   echo "a publisher was refused: NPM_TOKEN is kept" >&2
   exit 1
 fi
-if gh secret list --repo "$REPO" --env "$ENVIRONMENT" --json name --jq '.[].name' | grep -qx NPM_TOKEN; then
+if ! secrets=$(gh secret list --repo "$REPO" --env "$ENVIRONMENT" --json name --jq '.[].name'); then
+  echo "could not list the $ENVIRONMENT secrets: whether NPM_TOKEN is left is unknown" >&2
+  exit 1
+fi
+if grep -qx NPM_TOKEN <<<"$secrets"; then
   gh secret delete NPM_TOKEN --repo "$REPO" --env "$ENVIRONMENT"
   echo "deleted NPM_TOKEN from $ENVIRONMENT; revoke it on npmjs too (Access Tokens)"
 fi
