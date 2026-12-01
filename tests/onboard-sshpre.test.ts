@@ -185,6 +185,36 @@ describe("a missing key: the passphrase trap, in the open", () => {
     expect(result.failures.join(" ")).toMatch(/eval "\$\(ssh-agent -s\)"/);
   });
 
+  // MUTATION: make agentFollowUp in src/onboard/steps/ssh.ts answer "Then run
+  // this step again." for no agent too — this fails: the agent started in the
+  // operator's shell is one this session has no socket for.
+  it("no agent at all: the operator starts qcr again from the shell that started the agent", async () => {
+    const h = harness({
+      agent: {
+        code: 2,
+        stdout: "",
+        stderr: "Could not open a connection to your authentication agent.",
+      },
+      connect: { code: 255, stdout: "", stderr: "Permission denied (publickey)." },
+    });
+    const result = await h.engine.runStep(SSH_PREFLIGHT_STEP_ID);
+    for (const name of ["ssh-agent", "connection"]) {
+      const said = result.checks.find((c) => c.name === name)!.detail;
+      expect(said).toMatch(/eval "\$\(ssh-agent -s\)"/);
+      expect(said).toMatch(/SSH_AUTH_SOCK/);
+      expect(said).toMatch(/start `qcr` again from that same shell/);
+      expect(said).not.toMatch(/Then run this step again/);
+    }
+    // An agent that runs but is empty is one this session already reaches.
+    const empty = connectionAdvice(
+      "auth",
+      { kind: "empty", count: 0, detail: "the agent is running but holds no keys" },
+      "review-box",
+    );
+    expect(empty).toMatch(/Then run this step again/);
+    expect(empty).not.toMatch(/start `qcr` again/);
+  });
+
   it("a LOADED key that the server rejects gets a different remedy — the public half is not there", async () => {
     const h = harness({
       connect: { code: 255, stdout: "", stderr: "Permission denied (publickey)." },
