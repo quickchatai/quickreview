@@ -816,7 +816,10 @@ release both images are pinned to), `QCR_UID`, `COMPOSE_PROFILES`, the config
 home, the secrets dir and the memory embedder's knobs into the project's
 `.env`, and `[openviking] endpoint = "remote"` with `host = "memory"` into
 `config.toml` (the daemon probes the memory service this stack runs; memory is
-a container of its own, not a process inside the daemon's). Then it runs
+a container of its own, not a process inside the daemon's). It also writes
+`QCR_CLONE_DIR`, the base clone's directory name, and refuses one the daemon
+already has under its app root (`wt`, `login`, `dist`, …), as `scripts/deploy.sh`
+does on the server route; `[github] clone_dir` sets a free one. Then it runs
 `docker compose --project-directory <root> [--profile <p>] pull --ignore-buildable`
 and `... up -d`, streaming every line. Nothing is built except the tunnel you
 chose, from a small wrapper over the vendor's image.
