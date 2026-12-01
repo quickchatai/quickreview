@@ -375,9 +375,13 @@ companion's context, and a feed write never injects a chat turn.
 
 `TuiView` leads with `deploy` (`ViewDeploy`): `deployed` is the marker sha, or
 the literal `"absent"` / `"unparseable"`, or `null` for a read that failed and
-therefore says nothing. `dirty_files` and `pending_commit_count` are `null`
-rather than `0` when the repository could not be read, and
-`board.dry_run` is `null` until a heartbeat proves a mode. The rule the file
+therefore says nothing. `fetched_at` is when the deploy tab fetched those
+facts, which the view's own `written_at` is not. `dirty_files` and
+`pending_commit_count` are `null` rather than `0` when the repository could
+not be read, and `board.dry_run` is `null` until a heartbeat proves a mode.
+`board.total` counts the tracked PRs that are not closed and `board.offered`
+the untracked open PRs the board offers for review, `null` while the snapshot
+carries no open-PR listing. The rule the file
 enforces is that a value published from no data is the same lie as a value
 rendered from no data — so the key stays with an explicit `null` instead of
 being dropped, because a dropped key reads as "nothing to report".

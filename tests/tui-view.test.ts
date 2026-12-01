@@ -10,7 +10,15 @@
 //     the module has nothing to fetch with. That is asserted here against the
 //     source, so a future edit that adds an ssh/spawn/fetch path fails loudly.
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -493,7 +501,9 @@ describe("tui_* tools — the read surface", () => {
 
   it("tui_screen hands back exactly what is on screen", () => {
     const v = buildTuiView({ now: NOW, tab: "board", screen: "BOARD\n  #5012 reviewing" });
-    const answer = screenAnswer(publish(v, "BOARD\n  #5012 reviewing"), NOW);
+    publish(v, "BOARD\n  #5012 reviewing");
+    utimesSync(join(dir, "screen.txt"), NOW, NOW);
+    const answer = screenAnswer(dir, NOW);
     expect(answer).toContain("BOARD");
     expect(answer).toContain("#5012 reviewing");
     expect(answer).toContain("Live — as of");
@@ -520,7 +530,7 @@ describe("tui_* tools — the read surface", () => {
     });
     const answer = boardAnswer(publish(v), NOW);
     expect(answer).toContain("daemon health: ok");
-    expect(answer).toContain("open PRs: 2");
+    expect(answer).toContain("tracked PRs (not closed): 2");
     expect(answer).toContain("5012");
     expect(answer).toContain("snapshot.json");
   });
@@ -633,6 +643,166 @@ describe("tui_* tools — the read surface", () => {
         sendUserMessage: () => {},
       } as unknown as ExtensionAPI),
     ).not.toThrow();
+  });
+});
+
+describe("tui_deploy and tui_board say what the published facts are, and no more", () => {
+  it("stamps the deploy facts with when the TUI fetched them, not when it republished the view", () => {
+    const fetchedMs = NOW.getTime() - 2 * 3600_000;
+    const v = buildTuiView({ now: NOW, tab: "board", deploy: { ...DEPLOY, loadedAt: fetchedMs } });
+    expect(v.deploy.fetched_at).toBe(new Date(fetchedMs).toISOString());
+    const answer = deployAnswer(publish(v), NOW);
+    expect(answer).toContain(
+      `deploy facts fetched by the TUI at ${new Date(fetchedMs).toISOString()} (7200s ago)`,
+    );
+    // A load with no stamp is unknown, never the view's own time.
+    const unstamped = buildTuiView({ now: NOW, tab: "board", deploy: DEPLOY });
+    expect(unstamped.deploy.fetched_at).toBeNull();
+    expect(deployAnswer(publish(unstamped), NOW)).toContain(
+      "deploy facts fetched by the TUI: UNKNOWN",
+    );
+  });
+
+  it("names the version the updater's last successful run recorded beside the running sha", () => {
+    const v = buildTuiView({
+      now: NOW,
+      tab: "deploy",
+      deploy: {
+        ...DEPLOY,
+        deployed: { sha: "aaa1111", version: "1.6.0", at: "2026-08-24T09:00:00Z" },
+      },
+    });
+    expect(deployAnswer(publish(v), NOW)).toContain(
+      "VM release version (last successful updater run): 1.6.0",
+    );
+    // A marker with no recorded version says so, as the tab does.
+    expect(
+      deployAnswer(publish(buildTuiView({ now: NOW, tab: "deploy", deploy: DEPLOY })), NOW),
+    ).toContain("VM release version (last successful updater run): unrecorded");
+  });
+
+  it("a load in flight is said as loading, not as a tab nobody opened", () => {
+    const v = buildTuiView({
+      now: NOW,
+      tab: "deploy",
+      deploy: { loaded: false, loading: true, dirty: undefined },
+    });
+    const answer = deployAnswer(publish(v), NOW);
+    expect(answer).toContain("loading its state right now");
+    expect(answer).not.toContain("nobody has opened it");
+  });
+
+  it("a pending-commit list cut to its newest entries says it is an excerpt", () => {
+    const commits = Array.from(
+      { length: 45 },
+      (_, i) => `c${String(i).padStart(6, "0")} commit ${i}`,
+    );
+    const answer = deployAnswer(
+      publish(buildTuiView({ now: NOW, tab: "deploy", deploy: { ...DEPLOY, commits } })),
+      NOW,
+    );
+    expect(answer).toContain("Pending commits (newest first; the 40 newest of 45):");
+    expect(answer).not.toContain("commit 44");
+    const whole = deployAnswer(
+      publish(buildTuiView({ now: NOW, tab: "deploy", deploy: DEPLOY })),
+      NOW,
+    );
+    expect(whole).toContain("Pending commits (newest first):");
+  });
+
+  it("a finished run whose log is still open is not called in flight", () => {
+    const answer = (run: { kind: string; running: boolean; code?: number | null }): string =>
+      deployAnswer(
+        publish(buildTuiView({ now: NOW, tab: "deploy", deploy: { ...DEPLOY, run } })),
+        NOW,
+      );
+    expect(answer({ kind: "deploy", running: true })).toContain("run in flight: deploy");
+    const done = answer({ kind: "deploy", running: false, code: 1 });
+    expect(done).not.toContain("in flight");
+    expect(done).toContain("last run (finished): deploy, exit code 1");
+    expect(answer({ kind: "stop", running: false, code: null })).toContain(
+      "last run (finished): stop, no exit code (killed by a signal",
+    );
+  });
+
+  it("counts tracked PRs and offered open PRs apart, so an untracked repo is not '0 open PRs'", () => {
+    const listed = snap({
+      prs: [],
+      open_prs: {
+        listed_at: "2026-08-25T10:00:00Z",
+        prs: [
+          { number: 7, title: "a", author: "x", updated_at: "2026-08-25T09:00:00Z", draft: false },
+          { number: 8, title: "b", author: "y", updated_at: "2026-08-25T09:30:00Z", draft: true },
+        ],
+      },
+    });
+    const v = buildTuiView({ now: NOW, tab: "board", snapshot: listed });
+    expect(v.board.offered).toBe(2);
+    const answer = boardAnswer(publish(v), NOW);
+    expect(answer).toContain("tracked PRs (not closed): 0");
+    expect(answer).toContain("open PRs offered for review (not tracked): 2");
+    expect(answer).not.toMatch(/^open PRs: 0$/m);
+    // A tracked PR the listing also carries is counted once, as tracked.
+    const both = buildTuiView({
+      now: NOW,
+      tab: "board",
+      snapshot: snap({
+        open_prs: {
+          listed_at: "2026-08-25T10:00:00Z",
+          prs: [
+            {
+              number: 5012,
+              title: "t",
+              author: "x",
+              updated_at: "2026-08-25T09:00:00Z",
+              draft: false,
+            },
+            {
+              number: 7,
+              title: "a",
+              author: "x",
+              updated_at: "2026-08-25T09:00:00Z",
+              draft: false,
+            },
+          ],
+        },
+      }),
+    });
+    expect(both.board.total).toBe(2);
+    expect(both.board.offered).toBe(1);
+    // A daemon that has not listed open PRs yet: the offered count is unknown.
+    const unlisted = buildTuiView({ now: NOW, tab: "board", snapshot: snap() });
+    expect(unlisted.board.offered).toBeNull();
+    expect(boardAnswer(publish(unlisted), NOW)).toContain(
+      "open PRs offered for review (not tracked): UNKNOWN",
+    );
+  });
+
+  it("points at snapshot.json in the directory it read the view from", () => {
+    const v = buildTuiView({ now: NOW, tab: "board", snapshot: snap() });
+    const answer = boardAnswer(publish(v), NOW);
+    expect(answer).toContain(`${join(dir, "snapshot.json")} has every PR row`);
+    expect(answer).not.toContain("/feed/snapshot.json");
+  });
+
+  it("tui_screen dates the frame by screen.txt's own write, not by view.json's stamp", () => {
+    // A fresh view.json beside a frame written ten minutes earlier.
+    publish(buildTuiView({ now: NOW, tab: "board" }), "OLD FRAME");
+    const old = new Date(NOW.getTime() - 10 * 60_000);
+    utimesSync(join(dir, "screen.txt"), old, old);
+    const answer = screenAnswer(dir, NOW);
+    expect(answer.startsWith("STALE")).toBe(true);
+    expect(answer).toContain(old.toISOString());
+    expect(answer).not.toContain("Live");
+  });
+
+  it("a stamp far ahead of this clock is an unknown age, not 'Live, 0s ago'", () => {
+    const ahead = new Date(NOW.getTime() + STALE_AFTER_MS + 3600_000).toISOString();
+    const line = freshness(ahead, NOW);
+    expect(line).not.toContain("Live");
+    expect(line).toContain("Age unknown");
+    // A second of skew is still live.
+    expect(freshness(new Date(NOW.getTime() + 1000).toISOString(), NOW)).toContain("Live");
   });
 });
 

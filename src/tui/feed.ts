@@ -42,7 +42,7 @@ import { archiveAttention, archiveStatusLine, readArchiveStatus } from "../archi
 import type { StatusSnapshot } from "../state.js";
 import type { DaemonLoadStatus } from "../eventloop.js";
 import type { MemoryStatus, RequestCounter } from "../memory/health.js";
-import { onBoard } from "./model.js";
+import { offeredPrs, onBoard } from "./model.js";
 import { stripAnsi } from "./paint.js";
 import { configDrift, configDriftText, type ConfigRead } from "./confighome.js";
 
@@ -89,6 +89,10 @@ export const VIEW_MIN_INTERVAL_MS = 500;
 export interface ViewDeploy {
   loaded: boolean;
   loading?: boolean;
+  /** When the deploy tab last fetched the facts below, ISO — not when the
+   * view was written. `null` when the tab has not loaded, or its load carries
+   * no stamp. */
+  fetched_at: string | null;
   /** The release the VM runs (`qcr-update status`). `"absent"` is a VM that
    * runs no release image (never deployed to, or still on the legacy layout);
    * `"unparseable"` is a status report the TUI read but that names no build
@@ -96,7 +100,8 @@ export interface ViewDeploy {
    * nothing about what the VM runs. Never a dropped key: the companion's
    * renderer shows an absent key as nothing at all, which reads as "nothing to
    * report". */
-  deployed: { sha: string; at?: string; mode?: string } | "absent" | "unparseable" | null;
+  deployed:
+    { sha: string; version?: string; at?: string; mode?: string } | "absent" | "unparseable" | null;
   /** Local HEAD in the sandbox checkout; `null` when git could not be read. */
   head: string | null;
   /** `null` when the working tree could not be read — never 0. */
@@ -141,8 +146,13 @@ export interface TuiView {
     dry_run: boolean | null;
     health: string;
     health_stale_s?: number;
-    /** `null` when no snapshot has arrived — the feed's `PRS (?)`. */
+    /** Tracked PRs that are not closed; `null` when no snapshot has arrived —
+     * the feed's `PRS (?)`. */
     total: number | null;
+    /** The repo's open PRs the daemon does not track, offered on the board for
+     * review (`offeredPrs`); `null` when the snapshot carries no open-PR
+     * listing (no snapshot, not listed yet, or an older daemon). */
+    offered: number | null;
     by_state: Record<string, number> | null;
     running_rounds?: number;
     max_concurrent_rounds?: number;
@@ -238,11 +248,15 @@ export interface ViewSource {
   deploy?: {
     loaded: boolean;
     loading?: boolean;
+    /** Structural echo of `DeployState.loadedAt`: ms when the last load's
+     * facts were fetched. */
+    loadedAt?: number;
     /** Structural echo of `DeployState.deployed`: the release stamp, `"absent"`
      * for a VM running no release image, `"unparseable"` for a status report
      * naming no build stamp,
      * `undefined` for a read that failed. */
-    deployed?: { sha: string; at?: string; mode?: string } | "absent" | "unparseable";
+    deployed?:
+      { sha: string; version?: string; at?: string; mode?: string } | "absent" | "unparseable";
     head?: string;
     /** undefined = git status could not be read, not "clean". */
     dirty: string[] | undefined;
@@ -302,6 +316,10 @@ export function buildTuiView(src: ViewSource): TuiView {
     deploy: {
       loaded: d?.loaded ?? false,
       ...(d?.loading === true ? { loading: true } : {}),
+      fetched_at:
+        d?.loaded === true && typeof d.loadedAt === "number" && Number.isFinite(d.loadedAt)
+          ? new Date(d.loadedAt).toISOString()
+          : null,
       deployed: d?.deployed ?? null,
       head: d?.head ?? null,
       dirty_files: d?.dirty?.length ?? null,
@@ -328,6 +346,7 @@ export function buildTuiView(src: ViewSource): TuiView {
       health: src.health?.kind ?? "unknown",
       ...(healthAgeS(src.health) !== undefined ? { health_stale_s: healthAgeS(src.health) } : {}),
       total: prs === undefined ? null : prs.filter(onBoard).length,
+      offered: src.snapshot?.open_prs === undefined ? null : offeredPrs(src.snapshot).length,
       by_state,
       running_rounds: src.snapshot?.running_rounds,
       max_concurrent_rounds: src.snapshot?.max_concurrent_rounds,

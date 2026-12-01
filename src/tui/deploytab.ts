@@ -286,6 +286,8 @@ export interface DeployedMarker {
 export interface DeployState {
   loaded: boolean;
   loading: boolean;
+  /** When the load that set `loaded` finished fetching, ms. */
+  loadedAt?: number;
   /** What the VM runs, from `qcr-update status --json`: the marker when the
    * report names a build stamp; `"absent"` when the VM runs no release image
    * (no daemon container, or the legacy one); `"unparseable"` when the report
@@ -851,6 +853,7 @@ export function installDeployHooks(
         if (st.version !== requested) continue;
         Object.assign(st, result);
         st.loaded = true;
+        st.loadedAt = now();
         break;
       }
     } finally {
@@ -1038,6 +1041,7 @@ export function installDeployHooks(
         if (st.run !== run || st.deployPhase !== "waiting-rounds") return;
         Object.assign(st, latest);
         st.loaded = true;
+        st.loadedAt = now();
         launchDeployProcess(theApp, run);
       })
       .catch((err: unknown) => {

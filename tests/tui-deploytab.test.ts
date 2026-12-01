@@ -618,6 +618,27 @@ function quietDrain(rounds = 0): DeployDrainSender {
   };
 }
 
+describe("the deploy tab stamps its load", () => {
+  it("records when the load that set `loaded` fetched its facts", async () => {
+    const streams = fakeStreams();
+    const app = new App(TUI_DEFAULTS, async () => ok(""), streams.out, streams.input);
+    const st = installDeployHooks(
+      app,
+      { load: async () => ({ dirty: [], plan: [], head: "abc1234" }) },
+      () => 4242,
+      quietDrain(),
+    );
+    const run = app.run();
+    expect(st.loadedAt).toBeUndefined();
+    streams.type("5");
+    await settle();
+    expect(st.loaded).toBe(true);
+    expect(st.loadedAt).toBe(4242);
+    app.quit();
+    await run;
+  });
+});
+
 describe("deploy tab drain orchestration", () => {
   it(
     "engages drain, visibly waits through running rounds, then deploys exactly once at zero",
