@@ -3,9 +3,10 @@
 //
 // VALIDATION IS THE DAEMON'S OWN. `checkProfile` resolves a profile through
 // every loader the daemon runs at boot (packages/pi-plugin/src/profiles.ts — the addenda pack,
-// the ecosystem, the per-lens tuning, the heuristics, the `[scan]` table —
-// and the addenda the tuning compiles into), so "valid here" means "boots
-// there". The same check serves a DIRECT edit (the operator's editor; the
+// the ecosystem, the per-lens tuning, the heuristics, the `[scan]`,
+// `[posting]`, `[security]` and `[state_machines]` tables, the threat model,
+// the family overlays over the shipped config — and the addenda the tuning
+// compiles into), so "valid here" means "boots there". The same check serves a DIRECT edit (the operator's editor; the
 // companion's `setup_profile_validate`, `qcr setup validate`) and every write
 // this file makes.
 //
@@ -41,7 +42,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative, sep } from "node:path";
 import { writeAtomic } from "../channelfs.js";
 import { parse as parseToml } from "smol-toml";
-import type { ScanConfig } from "../config.js";
+import { parseConfig, type ScanConfig } from "../config.js";
 import {
   assertPathSegment,
   configHome,
@@ -59,12 +60,16 @@ import {
   type LensTuning,
 } from "@quickchatai/pi-quickreview/src/lenstuning.js";
 import {
+  applyProfileOverlays,
   loadProfileAddenda,
   loadProfileEcosystem,
   loadProfileHeuristics,
   loadProfileLensTuning,
   loadProfilePosting,
   loadProfileScan,
+  loadProfileSecurity,
+  loadProfileStateMachines,
+  loadProfileThreatModel,
   resolveProfileChain,
 } from "@quickchatai/pi-quickreview/src/profiles.js";
 
@@ -172,6 +177,18 @@ export function checkProfile(home: ProfileHome, name: string): ProfileCheck {
     const heuristics = loadProfileHeuristics(home.root, name, lookup);
     const scan = loadProfileScan(home.root, name, lookup);
     const posting = loadProfilePosting(home.root, name, lookup);
+    loadProfileSecurity(home.root, name, lookup);
+    loadProfileStateMachines(home.root, name, lookup);
+    loadProfileThreatModel(home.root, name, lookup);
+    // The family overlays the boot applies to the resolved config refuse what
+    // no single loader sees (two one-family reviews at once, a risk pass the
+    // shipped tiers pin): applied here over the shipped config.
+    const shipped = parseConfig("");
+    applyProfileOverlays(
+      home.root,
+      { ...shipped, review: { ...shipped.review, profile: name } },
+      lookup,
+    );
     lensTuningAddenda(lenses); // compiles at build; a throw here is a boot failure too
     return {
       ok: true,

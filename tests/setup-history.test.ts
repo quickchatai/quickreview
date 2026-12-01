@@ -23,7 +23,7 @@ import {
   readHistoryThemes,
   themeEntryText,
 } from "../src/setup/history.js";
-import { buildEngine, toolDefinitions } from "../extensions/setup.js";
+import { buildEngine, renderHistory, toolDefinitions } from "../extensions/setup.js";
 
 let dir: string;
 beforeEach(() => {
@@ -210,10 +210,53 @@ describe("reading the digest", () => {
       section: "human",
       total: 2,
       offset: 1,
-      lines: ["#11 review [COMMENTED] @quinnx: Needs a test for the empty cart."],
+      lines: ["#11 review [COMMENTED] reviewer-2: Needs a test for the empty cart."],
     });
     expect(e.history({ section: "rounds" }).page!.lines[0]).toMatch(/^#12 round 1 REQUEST_CHANGES/);
     expect(e.history({ section: "feedback", limit: 500 }).page!.lines).toHaveLength(1);
+  });
+
+  // MUTATION: print `@${c.author}` again in historyPage — this fails.
+  it("a page names no author: each login is a stable reviewer-N, in the author slot and in a body's @mention", () => {
+    const { e, put } = engine(null);
+    const d = digest();
+    d.human.comments[0]!.body = `${RAW_1} cc @QuinnX`;
+    put(d);
+    const human = e.history({ section: "human" }).page!.lines;
+    const feedback = e.history({ section: "feedback" }).page!.lines;
+    expect(human).toEqual([
+      `#12 inline pay/charge.py [CHANGES_REQUESTED] reviewer-1: ${RAW_1} cc @reviewer-2`,
+      "#11 review [COMMENTED] reviewer-2: Needs a test for the empty cart.",
+    ]);
+    expect(feedback).toEqual([`#12 feedback_comment 2026-09-02T00:00:00Z reviewer-2: ${RAW_2}`]);
+    for (const who of ["rev-alpha", "quinnx"])
+      expect([...human, ...feedback].join("\n").toLowerCase()).not.toContain(who);
+  });
+
+  // MUTATION: drop `d.problems.length === 0` from summarize's `empty` — this fails.
+  it("a pull that read nothing and had problems is UNKNOWN, never an empty history to save", () => {
+    const { e, put } = engine(null);
+    put(
+      digest({
+        human: {
+          prs_enumerated: 0,
+          prs_scanned: 0,
+          prs_missing: 0,
+          truncated: false,
+          comments: [],
+        },
+        rounds: [],
+        feedback: [],
+        problems: ["merged-PR search failed (is:pr is:merged): HTTP 502"],
+      }),
+    );
+    const h = e.history();
+    expect(h.summary).toMatchObject({ empty: false, human_comments: 0, rounds: 0, feedback: 0 });
+    const out = renderHistory(h);
+    expect(out).not.toMatch(/EMPTY history/);
+    expect(out).not.toMatch(/Save an empty theme list/);
+    expect(out).toMatch(/history is UNKNOWN, not empty/);
+    expect(out).toMatch(/qcr history pull/);
   });
 });
 

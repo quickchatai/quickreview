@@ -6,10 +6,12 @@
 // companion's own words.
 //
 // The boundary this module exists for: the raw comments are colleagues' names
-// and words, and they never leave the state home. The companion may read them
-// (that is how it condenses), but what goes onward — to reviewer memory as
-// `#history` entries, and to the repo portrait through `readHistoryThemes` —
-// is only the validated theme list. A theme that quotes a raw comment (eight
+// and words. The digest that holds them stays in the state home. The
+// companion reads it a page at a time (that is how it condenses), and a page
+// carries no login — each author is a `reviewer-N` stand-in — so the page
+// text in the companion's own session transcript names nobody. What goes
+// onward — to reviewer memory as `#history` entries, and to the repo
+// portrait through `readHistoryThemes` — is only the validated theme list. A theme that quotes a raw comment (eight
 // words running) or names a comment's author is REFUSED, with the reason, so
 // the companion rewrites it; nothing is silently trimmed into something the
 // companion did not say. The quote check is a belt, not a proof: a paraphrase
@@ -101,7 +103,9 @@ export interface HistorySummary {
   rounds: number;
   feedback: number;
   problems: string[];
-  /** Nothing in any half — a repo with no merged-PR reviews, rounds or feedback. */
+  /** Nothing in any half, read by a pull with no problems — a repo with no
+   * merged-PR reviews, rounds or feedback. A pull that read nothing and had
+   * problems is not empty: what it missed is unknown. */
   empty: boolean;
 }
 
@@ -118,13 +122,33 @@ export function summarize(d: ReviewHistoryDigest): HistorySummary {
     rounds: d.rounds.length,
     feedback: d.feedback.length,
     problems: d.problems,
-    empty: d.human.comments.length === 0 && d.rounds.length === 0 && d.feedback.length === 0,
+    empty:
+      d.human.comments.length === 0 &&
+      d.rounds.length === 0 &&
+      d.feedback.length === 0 &&
+      d.problems.length === 0,
   };
 }
 
+/** Each comment author's stand-in name, `reviewer-N`, numbered in order of
+ * first appearance (human comments, then feedback) and keyed by the
+ * lower-cased login — the same for every page of one digest. */
+function authorAliases(d: ReviewHistoryDigest): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const login of [
+    ...d.human.comments.map((c) => c.author),
+    ...d.feedback.map((f) => f.author),
+  ]) {
+    const key = (login ?? "").toLowerCase();
+    if (key !== "" && !out.has(key)) out.set(key, `reviewer-${out.size + 1}`);
+  }
+  return out;
+}
+
 /** One page of one half, rendered as lines the companion reads in context.
- * Raw text, by design: this is the condensing step, inside the state home's
- * boundary. */
+ * Raw comment text, by design: this is the condensing step. No login is on
+ * the page: each author is its `reviewer-N` stand-in, in the author slot and
+ * in an `@mention` inside a body. */
 export function historyPage(
   d: ReviewHistoryDigest,
   section: HistorySection,
@@ -133,12 +157,24 @@ export function historyPage(
 ): { total: number; offset: number; lines: string[] } {
   const lim = Math.max(1, Math.min(HISTORY_PAGE_MAX, Math.floor(limit)));
   const off = Math.max(0, Math.floor(offset));
-  const one = (s: string | null): string => (s ?? "").replace(/\s+/g, " ").trim();
+  const aliases = authorAliases(d);
+  const alias = (login: string): string => aliases.get(login.toLowerCase()) ?? "reviewer";
+  const one = (s: string | null): string =>
+    (s ?? "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .replace(
+        /@([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)(?![A-Za-z0-9-])/g,
+        (m, login: string) => {
+          const a = aliases.get(login.toLowerCase());
+          return a === undefined ? m : `@${a}`;
+        },
+      );
   let all: string[];
   if (section === "human") {
     all = d.human.comments.map(
       (c) =>
-        `#${c.pr} ${c.kind}${c.path ? ` ${c.path}` : ""} [${c.state}] @${c.author}: ${one(c.body)}`,
+        `#${c.pr} ${c.kind}${c.path ? ` ${c.path}` : ""} [${c.state}] ${alias(c.author)}: ${one(c.body)}`,
     );
   } else if (section === "rounds") {
     all = d.rounds.map(
@@ -148,7 +184,7 @@ export function historyPage(
   } else {
     all = d.feedback.map(
       (f) =>
-        `#${f.pr} ${f.kind} ${f.created_at}${f.author ? ` @${f.author}` : ""}: ${one(f.body) || "(no text)"}`,
+        `#${f.pr} ${f.kind} ${f.created_at}${f.author ? ` ${alias(f.author)}` : ""}: ${one(f.body) || "(no text)"}`,
     );
   }
   return { total: all.length, offset: off, lines: all.slice(off, off + lim) };
