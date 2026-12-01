@@ -26,6 +26,7 @@ import {
   type StepRegistry,
   type VerifyAllResult,
 } from "@quickchatai/pi-quickreview/src/setupchecklist.js";
+import { loadConfig } from "../config.js";
 import type { StepForward, StepForwardRequest } from "./stepforward.js";
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -163,5 +164,15 @@ export class OnboardingEngine extends SetupChecklist<OnboardAdapters> {
       markerWritten = true;
     }
     return { ok: true, completed_at: done.completed_at, marker_written: markerWritten };
+  }
+
+  /** `dry_run` as the install's config.toml has it now; null when that
+   * config cannot be read. */
+  dryRunNow(): boolean | null {
+    try {
+      return loadConfig(this.adapters.paths.configPath).dry_run;
+    } catch {
+      return null;
+    }
   }
 }

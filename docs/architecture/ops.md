@@ -93,8 +93,12 @@ extension (`extensions/onboarding.ts`) whose `--tools` allowlist names
 `finish_and_exit`. The model talks; the tools act. Nothing in the belt runs a
 free-form shell command.
 
-On exit, `runOnboard` reads the checklist: complete ⇒ it execs `qcr tui`;
-otherwise it prints how to resume.
+A green `finish_and_exit` shuts the session down and nothing opens the TUI
+after it: its result tells the operator to run `qcr tui`, and says whether a
+review from the board posts, read from `dry_run` in the config as it is then.
+The `onboard_go_live` tool asks the owner directly, in a dialog, to type
+`GO LIVE` before a decision to go live runs; the step gets what they typed as
+its confirmation, never the model's own `confirm`.
 
 ### The engine and its resumability contract
 

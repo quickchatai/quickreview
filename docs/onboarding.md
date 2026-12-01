@@ -970,7 +970,9 @@ reviewed, the reviewer learns, the TUI and the companion work, and every review
 lands in `state/dryrun/` for you to read. You can flip whenever you like.
 
 Accepting takes the explicit phrase `GO LIVE` — not "yes", because a flip is
-worth a sentence. The wizard then writes the flag, loads the result with the
+worth a sentence. In a pi that loads the wizard's tool belt, the go-live tool
+asks you for that phrase itself, in a dialog; what the model passes does not
+count. The wizard then writes the flag, loads the result with the
 strict loader to prove it reads back false, restarts the daemon (on the server
 route that restart is `scripts/deploy.sh release <version>`, with all of its preflights
 intact — so a flip can fail for a reason that looks unrelated, like a dirty
@@ -984,9 +986,11 @@ that flag as a side effect.
 
 When every step is done, the finish tool re-runs the **entire** verification
 checklist. Anything red comes back as the answer and the session does not exit —
-onboarding is never presented as finished while something is broken. All green
-and it marks the checklist complete, writes
-`state/companion/first-run.json` and closes itself.
+onboarding is never presented as finished while something is broken. Every
+required step green (an after-setup step never holds it up, and the result
+names any still open) and it marks the checklist complete, writes
+`state/companion/first-run.json` and closes itself; open the board with
+`qcr tui`.
 
 ### The companion's first-run interview
 

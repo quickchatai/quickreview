@@ -191,7 +191,9 @@ function transportOptionsOf(opts: GoLiveStepOptions): TransportOptions {
   return opts.stream ? { stream: opts.stream } : {};
 }
 
-function decisionOf(input: Readonly<Record<string, unknown>>): GoLiveDecision | null {
+/** The decision a go_live call carries, in any spelling the step accepts;
+ * null when it carries none. */
+export function goLiveDecisionOf(input: Readonly<Record<string, unknown>>): GoLiveDecision | null {
   const raw = String(input.decision ?? "")
     .trim()
     .toLowerCase();
@@ -287,7 +289,7 @@ export function goLiveStep(opts: GoLiveStepOptions = {}): OnboardingStep {
 
     async run(ctx): Promise<StepReport> {
       const transport = stackTransportFor(ctx, transportOpts);
-      const decision = decisionOf(ctx.input);
+      const decision = goLiveDecisionOf(ctx.input);
 
       // The proof gate comes FIRST, before the offer is even made: an
       // installation that has not proven itself is not offered a flip at all.
