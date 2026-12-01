@@ -19,9 +19,10 @@
  * attaches regardless, so every login pi offers is there and quitting pi ends
  * it; a failed attach (no terminal) ends the session instead of leaving pi
  * running where nobody can reach it. `pi` is the pi to start: the
- * companion image's CLI on its PATH by default; the release image's entrypoint
- * passes its one pi, node_modules/.bin/pi (src/picli.ts `piCliIn`), and
- * `qcr login` the pinned package's own bin (src/picli.ts `piCliPath`). */
+ * scan image's CLI on its PATH by default; the release image's entrypoint and
+ * `qcr scan login` into the running companion (a release image) pass its one
+ * pi, node_modules/.bin/pi (src/picli.ts `piCliIn`), and `qcr login` the
+ * pinned package's own bin (src/picli.ts `piCliPath`). */
 export function loginInPi(provider?: string, pi: string = "pi"): string[] {
   if (provider !== undefined && !/^[A-Za-z0-9._-]+$/.test(provider))
     throw new Error(

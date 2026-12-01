@@ -442,6 +442,92 @@ describe("memory entrypoint — the boot of a container that only runs OpenVikin
   });
 });
 
+// ---- the health check ---------------------------------------------------------
+
+// sidecar-main serves on config.toml [openviking] port and reads no environment
+// for it, while the image's ENV always carries the default port. The entrypoint
+// records the configured port and the HEALTHCHECK probes the recorded one.
+describe("the health check probes the port the supervisor serves on, executed", () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "qcr-ovhealth-"));
+  });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  /** The HEALTHCHECK's CMD, as the image's shell runs it. */
+  const healthCmd = (): string => {
+    const m = /^HEALTHCHECK [^\n]*\\\n\s*CMD (.+)$/m.exec(dockerfile);
+    expect(m, "HEALTHCHECK … CMD").not.toBeNull();
+    return m![1]!;
+  };
+
+  /** Run the CMD with a fake curl that records the URL it was asked for. */
+  const probe = (home: string): string => {
+    const bin = join(dir, "bin");
+    mkdirSync(bin, { recursive: true });
+    const seen = join(dir, "curl-url");
+    writeFileSync(
+      join(bin, "curl"),
+      `#!/bin/sh\nfor a in "$@"; do case "$a" in http*) printf '%s' "$a" > "${seen}";; esac; done\n`,
+      { mode: 0o755 },
+    );
+    const r = spawnSync("sh", ["-c", healthCmd()], {
+      env: { PATH: `${bin}:${process.env.PATH ?? ""}`, HOME: home, QCR_OPENVIKING_PORT: "1933" },
+      encoding: "utf8",
+    });
+    expect(r.status, r.stderr).toBe(0);
+    return readFileSync(seen, "utf8");
+  };
+
+  /** Run the entrypoint over a stub app whose config.toml says `port`, with
+   * memory switched off so no boot step runs; HOME is the scratch dir. */
+  const boot = (port: number): ReturnType<typeof spawnSync> => {
+    const app = join(dir, "app");
+    mkdirSync(join(app, "dist", "src", "openviking"), { recursive: true });
+    writeFileSync(join(app, "package.json"), '{ "type": "module" }\n');
+    writeFileSync(
+      join(app, "dist", "src", "config.js"),
+      `export const loadConfig = () => ({ openviking: { enabled: false, port: ${port} } });\n`,
+    );
+    writeFileSync(join(app, "dist", "src", "openviking", "sidecar-main.js"), "\n");
+    mkdirSync(join(dir, "home"), { recursive: true });
+    return spawnSync("bash", [join(root, "docker/memory/entrypoint.sh")], {
+      env: {
+        PATH: process.env.PATH ?? "",
+        HOME: join(dir, "home"),
+        QCR_APP_ROOT: app,
+        QCR_OPENVIKING_HOME: join(dir, "ov"),
+        QCR_OPENVIKING_PORT: "1933",
+        QCR_SECRETS: join(dir, "secrets"),
+      },
+      encoding: "utf8",
+    });
+  };
+
+  // MUTATION: drop the entrypoint's `ov_config_value port` (keep the image's
+  // 1933), or probe `${QCR_OPENVIKING_PORT:-1933}` in the HEALTHCHECK again — this fails.
+  it(
+    "a config.toml port other than the image's default is the one probed",
+    { timeout: PROCESS_TIMEOUT_MS },
+    () => {
+      const r = boot(2999);
+      expect(r.status, String(r.stderr)).toBe(0);
+      expect(probe(join(dir, "home"))).toBe("http://127.0.0.1:2999/health");
+    },
+  );
+
+  it(
+    "with no port recorded, the probe falls back to the image's port",
+    { timeout: PROCESS_TIMEOUT_MS },
+    () => {
+      mkdirSync(join(dir, "empty"), { recursive: true });
+      expect(probe(join(dir, "empty"))).toBe("http://127.0.0.1:1933/health");
+    },
+  );
+});
+
 // ---- the ov.conf document --------------------------------------------------
 
 describe("ov.conf — the sidecar renders the document, executed", () => {

@@ -249,6 +249,22 @@ describe("the build stamp", () => {
     expect(dockerfile).toContain(`WORKDIR /workspace`);
     expect(dockerfile).toMatch(/npm ci --omit=dev/);
   });
+
+  // pi's grep and find run ripgrep and fd from the PATH, and otherwise
+  // download them into the pi home, which in a scan is a tmpfs they cannot
+  // run from.
+  // MUTATION: drop `ripgrep` or `fd-find` from the image's apt line — this fails.
+  it("carries ripgrep and fd from the distro, so pi's grep and find never fetch helpers", () => {
+    const dockerfile = readFileSync(resolve(root, "docker/companion/Dockerfile"), "utf8");
+    const packages = dockerfile
+      .replace(/\\\n/g, " ")
+      .split("\n")
+      .filter((l) => /^RUN apt-get update && apt-get install /.test(l))
+      .join(" ")
+      .split(/\s+/);
+    expect(packages).toContain("ripgrep");
+    expect(packages).toContain("fd-find");
+  });
 });
 
 describe("the companion image build", () => {
@@ -528,10 +544,21 @@ describe("the scan container's argv", () => {
     expect(() => loginInPi("x'; rm -rf /")).toThrow(/provider/);
   });
 
-  it("`qcr scan login` with the companion running: pi inside the companion", async () => {
+  // The running companion is the release image, which carries no pi on the
+  // PATH (docker/Dockerfile asserts that): the login runs the image's one pi.
+  // MUTATION: build the exec route's script with `loginInPi(provider)` — this fails.
+  it("`qcr scan login` with the companion running: the release image's own pi inside the companion", async () => {
     const r = await scanLoginRoute(companionDocker("true"), SANDBOX, companionOf);
     expect(r.route).toBe("exec");
-    expect(r.argv).toEqual(["exec", "-it", "qcr-companion", ...LOGIN]);
+    expect(r.argv).toEqual([
+      "exec",
+      "-it",
+      "qcr-companion",
+      ...loginInPi(undefined, "/opt/qcr/node_modules/.bin/pi"),
+    ]);
+    expect(r.argv.at(-1)).toMatch(
+      /tmux new-session -d -s "\$s" \/opt\/qcr\/node_modules\/\.bin\/pi /,
+    );
     expect(r.say).toMatch(/running/);
     expect(r.say).toMatch(/qcr-companion/);
   });

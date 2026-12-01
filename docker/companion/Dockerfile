@@ -27,8 +27,11 @@ FROM node:26-bookworm
 ENV DEBIAN_FRONTEND=noninteractive \
     TZ=Europe/Warsaw
 
+# ripgrep and fd (Debian's fd-find, which pi also finds as `fdfind`): pi's
+# grep and find tools run them from the PATH, and without them download their
+# own into the pi home, which in a scan is a tmpfs they cannot run from.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl git jq openssh-client tzdata \
+      ca-certificates curl git jq openssh-client ripgrep fd-find tzdata \
     && rm -rf /var/lib/apt/lists/*
 
 # tmux 3.5a from source — bookworm ships 3.3a, below the ≥3.5 needed for

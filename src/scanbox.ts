@@ -68,6 +68,8 @@ import {
 import { dirname, join, resolve } from "node:path";
 import { writeAtomic } from "./channelfs.js";
 import { loginInPi } from "./pilogin.js";
+import { piCliIn } from "./picli.js";
+import { IMAGE_APP_ROOT } from "./installkind.js";
 import { appStamp } from "./appstamp.js";
 import { isInside } from "@quickchatai/pi-quickreview/src/pathinside.js";
 import type { ScanSandboxConfig } from "./config.js";
@@ -325,9 +327,11 @@ export interface ScanLoginRoute {
 /** `qcr scan login` opens pi on the companion's pi home — the login every
  * scan reads — with `/login` already sent. With the companion container
  * running, inside it (`docker exec`), so the companion stays the one process
- * that writes its login; otherwise in a throwaway container over its pi home
- * volume, read-write. A `[scan] pihome_volume` that is not the companion's
- * is logged in the throwaway way. */
+ * that writes its login; the companion is the release image, whose one pi is
+ * node_modules/.bin/pi under its app root (it has no pi on the PATH).
+ * Otherwise in a throwaway scan-image container over its pi home volume,
+ * read-write, on that image's `pi`. A `[scan] pihome_volume` that is not the
+ * companion's is logged in the throwaway way. */
 export async function scanLoginRoute(
   docker: DockerRunner,
   s: ScanSandboxConfig,
@@ -342,7 +346,7 @@ export async function scanLoginRoute(
     if (st.ok && st.stdout.trim() === "true") {
       return {
         route: "exec",
-        argv: ["exec", "-it", name, ...pi],
+        argv: ["exec", "-it", name, ...loginInPi(provider, piCliIn(IMAGE_APP_ROOT))],
         say: `scan login: the companion container ${name} is running — opening its pi with /login (pi home ${vol}, the login every scan reads).`,
       };
     }

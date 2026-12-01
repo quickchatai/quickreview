@@ -175,8 +175,11 @@ COPY docker/companion/memory-health.mjs ./docker/companion/memory-health.mjs
 COPY docker-compose.yml ./docker-compose.yml
 COPY docker/tunnel ./docker/tunnel
 # The seed manifest, at the path it has in the repo, so code that reads it
-# relative to the app root finds it in the image.
+# relative to the app root finds it in the image. The same for the case set
+# `qcr regression` reads unless `--set` names another (src/regression.ts
+# DEFAULT_CASE_SET).
 COPY tests/fixtures/seed-manifest.json ./tests/fixtures/seed-manifest.json
+COPY tests/fixtures/regression-cases.json ./tests/fixtures/regression-cases.json
 # The reviewer context stub, in the engine's cwd (see the header).
 COPY deploy/reviewer/AGENTS.override.md ./AGENTS.override.md
 

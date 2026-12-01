@@ -187,9 +187,11 @@ ENV HOME=/home/review \
 
 USER review
 WORKDIR /opt/quickreview/state/openviking
-# The port is the container network's, never published to a host.
+# The port is the container network's, never published to a host. The
+# server listens on config.toml [openviking] port, which the entrypoint
+# records in $HOME/.qcr-openviking-port; the image's port is the fallback.
 EXPOSE ${OPENVIKING_PORT}
 HEALTHCHECK --interval=30s --timeout=5s --start-period=120s --retries=3 \
-    CMD curl -fsS "http://127.0.0.1:${QCR_OPENVIKING_PORT:-1933}/health" >/dev/null || exit 1
+    CMD curl -fsS "http://127.0.0.1:$(cat "$HOME/.qcr-openviking-port" 2>/dev/null || echo "${QCR_OPENVIKING_PORT:-1933}")/health" >/dev/null || exit 1
 
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

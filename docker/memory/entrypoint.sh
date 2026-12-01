@@ -76,6 +76,17 @@ if [[ -z "${QCR_OPENVIKING_REVIEWER_KEY_FILE:-}" ]]; then
   OV_REVIEWER_KEY_FILE="$(ov_config_value reviewer_key_file)"
   OV_REVIEWER_KEY_FILE="${OV_REVIEWER_KEY_FILE:-openviking_reviewer_key}"
 fi
+# The port: config.toml [openviking] port, the one sidecar-main serves on (it
+# reads no environment for it), so the boot provisioning and the health check
+# reach that server; the knob above only covers a config that cannot be read.
+# The image's HEALTHCHECK (docker/memory/Dockerfile) probes the port recorded
+# in $HOME/.qcr-openviking-port.
+OV_CONFIG_PORT="$(ov_config_value port)"
+if [[ "$OV_CONFIG_PORT" =~ ^[0-9]+$ ]]; then
+  OV_PORT="$OV_CONFIG_PORT"
+fi
+printf '%s\n' "$OV_PORT" > "$HOME/.qcr-openviking-port" \
+  || echo "openviking: could not record port $OV_PORT for the health check" >&2
 if [[ "$OV_ENABLED" == 0 ]]; then
   BOOT_OK=0
   echo "openviking: memory is disabled in config.toml; boot steps skipped" >&2
