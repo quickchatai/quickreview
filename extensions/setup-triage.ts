@@ -81,7 +81,8 @@ export function triageToolDefinitions(triage: ScanTriage): QcrTool[] {
         effort: {
           type: "string",
           description:
-            "The tracker effort the ticket goes in (ignored by the markdown fallback beyond being recorded).",
+            "The tracker effort the ticket goes in (ignored by the markdown fallback beyond being recorded). " +
+            "Needed to file a new ticket; a finding that already has one goes back onto it and needs none.",
         },
         title: { type: "string" },
         note: { type: "string" },
@@ -91,7 +92,7 @@ export function triageToolDefinitions(triage: ScanTriage): QcrTool[] {
             "true only on the operator's explicit word: promote a finding the skeptic did not confirm (likely, doubtful or unknown).",
         },
       },
-      required: ["fingerprint", "effort"],
+      required: ["fingerprint"],
     },
     execute: async (_id, params) => {
       const r = await triage.promote({
