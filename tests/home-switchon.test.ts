@@ -583,13 +583,16 @@ describe("the login step: the stack reviews on the home's own login", () => {
     /** The running daemon's answer to the login probe (exit code). */
     probe?: number;
     compose?: string;
+    /** Every docker call's answer, in place of the probe's. */
+    answer?: (args: string[]) => ProcessResult;
   }) => {
     const calls: string[][] = [];
     const adapters = adaptersOver(
-      (args) =>
-        args.includes("exec") && o.probe !== undefined
-          ? { code: o.probe, stdout: "", stderr: "" }
-          : ok(),
+      o.answer ??
+        ((args) =>
+          args.includes("exec") && o.probe !== undefined
+            ? { code: o.probe, stdout: "", stderr: "" }
+            : ok()),
       calls,
     );
     writeFileSync(adapters.paths.configPath, o.config ?? EXAMPLE);
@@ -651,6 +654,38 @@ describe("the login step: the stack reviews on the home's own login", () => {
     expect(again.ok).toBe(true);
     expect(s.calls).toHaveLength(1);
     expect(s.calls[0]).toEqual(expect.arrayContaining(["exec", ...DAEMON_LOGIN_PROBE]));
+  });
+
+  // MUTATION: recreate the daemon only when this run wrote something — this fails.
+  it("a retry after a failed recreate recreates the daemon again, though the files are written already", async () => {
+    let recreateCode = 1;
+    let onLogin = false;
+    const s = setUp({
+      broughtUp: true,
+      answer: (args) => {
+        if (args.includes("--force-recreate")) {
+          onLogin = recreateCode === 0;
+          return { code: recreateCode, stdout: "", stderr: "Error: no space left on device" };
+        }
+        // the old container is not handed the login until it is recreated
+        if (args.includes("exec")) return { code: onLogin ? 0 : 3, stdout: "", stderr: "" };
+        return ok();
+      },
+    });
+    const first = await s.checklist.runStep(LOGIN_SHARE_STEP_ID);
+    expect(first.ok).toBe(false);
+    expect(first.failures.join()).toMatch(/--force-recreate daemon` exited 1/);
+    expect(s.env()).toContain(`${PI_LOGIN_DIR_ENV}=${s.loginDir}\n`);
+
+    recreateCode = 0;
+    s.calls.length = 0;
+    const again = await s.checklist.runStep(LOGIN_SHARE_STEP_ID);
+    expect(again.ok, again.failures.join("; ")).toBe(true);
+    expect(s.calls).toContainEqual(
+      expect.arrayContaining(["up", "-d", "--no-deps", "--force-recreate", "daemon"]),
+    );
+    expect(s.calls.at(-1)).toEqual(expect.arrayContaining(["exec", ...DAEMON_LOGIN_PROBE]));
+    expect(s.calls.some((c) => c.includes("down") || c.includes("rm"))).toBe(false);
   });
 
   // MUTATION: push the "daemon" check as ok whatever the probe answers — this fails.
