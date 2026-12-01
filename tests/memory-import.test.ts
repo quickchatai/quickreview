@@ -20,6 +20,7 @@ import {
   type ImportReport,
 } from "../src/memory/import.js";
 import { parseLegacyMemory as parseMemory } from "../src/memory/legacy-file.js";
+import { isDefect } from "../src/tui/memory.js";
 import type { MemoryEntry, MemoryOp, MemoryStore, MemoryWriteResult } from "../src/memory/store.js";
 
 const SAMPLE = `<!-- 2026-08-19 18:13:54 [01a01ab3] -->
@@ -130,6 +131,23 @@ describe("classify", () => {
     });
   });
 
+  it("a #bug quoted in feedback prose does not make the entry a bug thread", () => {
+    // The import header carries the category, and a `#bug` header is what the
+    // TUI's auto-filer files: only the source entry's own header may say bug.
+    expect(
+      classify(of('#feedback human [feedback] on PR 5320: "this is a #bug in the guard"')),
+    ).toEqual({ keep: true, category: "feedback" });
+  });
+
+  it("a closing tag in the prose does not close an open thread", () => {
+    expect(
+      classify(of("#bug guard 2 suppressed a review again; the old #fixed note did not hold")),
+    ).toEqual({ keep: true, category: "bug" });
+    expect(
+      classify(of('#feedback human [feedback] on PR 5321: "why is this #resolved already?"')),
+    ).toEqual({ keep: true, category: "feedback" });
+  });
+
   it("raw daily working notes — no curated tag — do not cross", () => {
     expect(classify(of("ran qcr today; dispatched pr-5312 round 2"))).toEqual({
       keep: false,
@@ -209,6 +227,17 @@ describe("importMemory — what crosses", () => {
     expect(areaOf("too picky about naming")).toBe("events");
     // The pinned entry's own `#pinned` header places it; the `pin` op follows.
     expect(areaOf("always cite the sha")).toBeUndefined();
+  });
+
+  it("a feedback entry quoting #bug lands as feedback, not as a defect the TUI files", async () => {
+    const quoted = parseMemory(
+      `<!-- 2026-08-20 10:00:00 [q] -->\n#feedback human [feedback] on PR 5320: "this is a #bug in the guard"\n`,
+    );
+    const dest = recordingMemoryStore();
+    const report = await importMemory({ source: recordingMemoryStore(quoted), dest });
+    expect(report.imported.map((r) => r.category)).toEqual(["feedback"]);
+    expect(dest.entries).toHaveLength(1);
+    expect(isDefect(dest.entries[0]!)).toBe(false);
   });
 
   it("a #manual entry that is not pinned is imported without a pin", async () => {
@@ -525,6 +554,26 @@ describe("archiveReadOnly", () => {
     expect(fs.chmodded).toEqual([]);
   });
 
+  it("a file with no write bits that its owner cannot read gets owner read back", async () => {
+    const locked = fakeFs(0o100000);
+    const res = await archiveReadOnly("/m.md", locked);
+    expect(res.ok).toBe(true);
+    expect(locked.chmodded).toEqual([{ path: "/m.md", mode: 0o400 }]);
+    expect(res.now).toBe("0400");
+
+    const othersOnly = fakeFs(0o100044);
+    expect((await archiveReadOnly("/m.md", othersOnly)).now).toBe("0444");
+    expect(othersOnly.chmodded).toEqual([{ path: "/m.md", mode: 0o444 }]);
+  });
+
+  it("a directory named as the memory file is refused, never chmodded", async () => {
+    const dir = fakeFs(0o040755);
+    const res = await archiveReadOnly("/opt/quickreview", dir);
+    expect(res.ok).toBe(false);
+    expect(res.message).toContain("NOT archived: not a regular file");
+    expect(dir.chmodded).toEqual([]);
+  });
+
   it("a failure is reported, never thrown", async () => {
     const res = await archiveReadOnly("/nope.md", {
       stat: () => Promise.reject(new Error("ENOENT")),
@@ -587,6 +636,23 @@ describe("import identity after destination housekeeping", () => {
     const landed = dest.entries[0]!;
     dest.entries[0] = { ...landed, text: "#pinned " + landed.text, pinned: true };
     expect((await importMemory({ source, dest })).imported).toHaveLength(0);
+    expect(dest.entries).toHaveLength(1);
+  });
+
+  it("recognizes an unstamped entry after a pin added its placement metadata", async () => {
+    // The store's pin adds `#pinned` and a header `from=<area>` to an entry
+    // that reached it by another route; neither is the entry's words.
+    const entry = sourceEntries()[1]!;
+    const pinned = {
+      ...entry,
+      id: "preferences/pinned/never-dismiss.md",
+      text: "#pinned #manual from=preferences never dismiss an approval — ever.",
+      pinned: true,
+    };
+    const dest = recordingMemoryStore([pinned]);
+    const report = await importMemory({ source: recordingMemoryStore([entry]), dest });
+    expect(report.imported).toHaveLength(0);
+    expect(report.skipped.map((s) => s.reason)).toEqual(["already-imported"]);
     expect(dest.entries).toHaveLength(1);
   });
 
