@@ -41,6 +41,10 @@ import { LensWave, type WaveRunner } from "@quickchatai/pi-quickreview/src/engin
 import { mainSessionOf, lensSessionsOf } from "@quickchatai/pi-quickreview/src/engine/openable.js";
 import { PiHost } from "@quickchatai/pi-quickreview/src/engine/pisdk.js";
 import { BASH_ENV_ALLOW } from "@quickchatai/pi-quickreview/src/engine/roundsdk.js";
+import {
+  stagesFromEvents,
+  usageFromEvents,
+} from "@quickchatai/pi-quickreview/src/engine/roundevents.js";
 import { sdkRuntime } from "@quickchatai/pi-quickreview/src/engine/sdkruntime.js";
 import { HOST_CONTEXT_STUB, REVIEWER_STUB } from "../src/hostroute.js";
 import { findSession, runOpen } from "../src/opencli.js";
@@ -50,7 +54,15 @@ import {
   writeFakeProvider,
   type FakeOpenAI,
 } from "./helpers/fake-openai.js";
-import { FILES, FIXTURE_CONFIG, TARGET, mkRoot, mkTree } from "./helpers/round-rig.js";
+import {
+  FILES,
+  FIXTURE_CONFIG,
+  OUTCOME,
+  RECORD,
+  TARGET,
+  mkRoot,
+  mkTree,
+} from "./helpers/round-rig.js";
 
 vi.stubEnv("QCR_CONFIG", FIXTURE_CONFIG);
 const { benchConfig } = await import("../src/bench/runner.js");
@@ -182,6 +194,69 @@ describe("[debug-pi] what pi is started with", () => {
     const lines = eventsFromSession(f).map((l) => JSON.parse(l) as Record<string, unknown>);
     expect(lines.map((l) => l["type"])).toEqual(["session", "message_end", "message_end"]);
     expect(lines[2]).toEqual({ type: "message_end", message: msg });
+  });
+
+  // MUTATION: emit only `message_end` lines in eventsFromSession (drop the
+  // tool_execution_start/end it rebuilds from tool calls and tool results) —
+  // the lens call and its child's tokens are gone from usage and stages, and
+  // this fails.
+  it("rebuilds a lens tool's call and result as the tool events a json run prints: its children count", () => {
+    const f = join(tmp, "lens-call.jsonl");
+    const child = {
+      id: "lens-1",
+      agent: "pass-a",
+      model: "m",
+      usage: { input: 100, output: 20, cacheRead: 5, cost: 0.25 },
+      messages: [{ role: "assistant", timestamp: 1_500 }],
+      exitCode: 0,
+    };
+    writeFileSync(
+      f,
+      [
+        { type: "session", version: 3, id: "S" },
+        {
+          type: "message",
+          id: "1",
+          message: {
+            role: "assistant",
+            timestamp: 1_000,
+            content: [
+              { type: "toolCall", id: "call-1", name: "lens", arguments: { agent: "pass-a" } },
+            ],
+            usage: { input: 10, output: 2, cacheRead: 0, cost: { total: 0.01 } },
+          },
+        },
+        {
+          type: "message",
+          id: "2",
+          message: {
+            role: "toolResult",
+            toolCallId: "call-1",
+            toolName: "lens",
+            content: [{ type: "text", text: "pass-a: nothing" }],
+            details: { results: [child] },
+            isError: false,
+            timestamp: 2_000,
+          },
+        },
+      ]
+        .map((l) => JSON.stringify(l))
+        .join("\n") + "\n",
+    );
+    const lines = eventsFromSession(f);
+    expect(lines.map((l) => (JSON.parse(l) as { type: string }).type)).toEqual([
+      "session",
+      "message_end",
+      "tool_execution_start",
+      "tool_execution_end",
+      "message_end",
+    ]);
+    const usage = usageFromEvents(lines);
+    expect(usage).toEqual({ input: 110, output: 22, cacheRead: 5, children: 1 });
+    const stages = stagesFromEvents(lines);
+    expect(stages.calls).toHaveLength(1);
+    expect(stages.calls[0]).toMatchObject({ agents: ["pass-a"], children: 1 });
+    expect(stages.phases.delta.calls).toBe(1);
   });
 });
 
@@ -315,6 +390,97 @@ describe("[debug-pi] the tool uid", () => {
       );
       expect(bin).toBe("pi-under-test");
     }
+  });
+});
+
+describe("[debug-pi] the round's files and what it left", () => {
+  /** A round on `root`, its prompts given: nothing is read from `root`. */
+  const roundOn = (dir: string, root: string) => ({
+    root,
+    cwd: dir,
+    agentScope: "user" as const,
+    agentDir: join(dir, "agent"),
+    tree: mkTree(dir, "tree"),
+    files: FILES,
+    target: TARGET,
+    outDir: join(dir, "out"),
+    cfg: benchConfig(""),
+    ecosystem: ecosystemFor("none"),
+    timeoutMs: 60_000,
+    prompts: {
+      system: "s",
+      order: "o",
+      plannedLenses: [],
+      passPlan: [],
+      taskFiles: [],
+    },
+  });
+
+  /** What pi leaves in the round's dir: its kept session, and the named case files. */
+  const leaves = (outDir: string, files: Record<string, string>) => async (): Promise<number> => {
+    mkdirSync(join(outDir, "session"), { recursive: true });
+    writeFileSync(
+      join(outDir, "session", "s.jsonl"),
+      [
+        { type: "session", version: 3, id: "S" },
+        { type: "message", id: "1", message: { role: "assistant", content: [] } },
+      ]
+        .map((l) => JSON.stringify(l))
+        .join("\n") + "\n",
+    );
+    for (const [name, text] of Object.entries(files)) writeFileSync(join(outDir, name), text);
+    return 0;
+  };
+
+  // An npm install's round root is the core package's `assets/`, which holds
+  // the core's data and none of the app's env shims.
+  // MUTATION: resolve the extension list against the round's `root` in
+  // runDebugRound (pass `root: i.root` to debugArgv) — the shims are looked
+  // for under the data root, pi loads no `/qcr-round`, and this fails.
+  it("loads the app's env shims from the app's own tree, whatever the round's data root is", async () => {
+    const dir = mkdtempSync(join(tmp, "shims-"));
+    const assets = join(dir, "assets");
+    mkdirSync(join(assets, "agents"), { recursive: true });
+    let args: string[] = [];
+    await runDebugRound(roundOn(dir, assets), {
+      piBin: "pi-under-test",
+      env: { PATH: "/usr/bin" },
+      run: async (cmd) => {
+        args = cmd.args;
+        return 0;
+      },
+    });
+    const loaded = args.filter((_, i) => args[i - 1] === "--extension");
+    expect(loaded).toHaveLength(DEBUG_ROUND_EXTENSIONS.length);
+    for (const f of loaded) expect(existsSync(f), f).toBe(true);
+    expect(loaded.some((f) => f.startsWith(assets))).toBe(false);
+  });
+
+  // The person can leave pi at any moment. A round whose findings are written
+  // and whose outcome (the file written last) is not has not finished.
+  // MUTATION: drop the missing-outcome error in runDebugRound — a round left
+  // between its findings and its outcome reads as finished, the checkpoint
+  // moves past an unreviewed head, and this fails.
+  it("a round left before its outcome was written did not finish, whatever it had written", async () => {
+    const dir = mkdtempSync(join(tmp, "left-"));
+    const spec = roundOn(dir, mkRoot(dir, "root"));
+    const left = await runDebugRound(spec, {
+      piBin: "pi-under-test",
+      env: { PATH: "/usr/bin" },
+      run: leaves(spec.outDir, { "findings-record.json": RECORD }),
+    });
+    expect(left.findings).toBeDefined();
+    expect(left.outcome).toBeUndefined();
+    expect(left.error).toMatch(/outcome/);
+
+    // The control: the same round with its outcome written finished.
+    const done = await runDebugRound(spec, {
+      piBin: "pi-under-test",
+      env: { PATH: "/usr/bin" },
+      run: leaves(spec.outDir, { "findings-record.json": RECORD, "outcome.json": OUTCOME }),
+    });
+    expect(done.outcome).toBeDefined();
+    expect(done.error).toBeUndefined();
   });
 });
 
