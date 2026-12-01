@@ -689,6 +689,18 @@ describe("qcr archive status", () => {
       expect(out).toMatch(
         /registry: 745 PR\(s\) — 49 open, 696 closed: 199 inside the 14-day window, 485 eligible, 12 held/,
       );
+      // The PRs archived already are a part of the eligible ones, said inside that count.
+      expect(
+        renderArchiveReport({
+          block: planned(),
+          statusNote: null,
+          ledger: archiveLedgerSummary(store),
+          policy: archivePolicy(ARCHIVE_DEFAULTS),
+          plan: { ...plan, registry: { ...plan.registry, archived: 40 } },
+        }),
+      ).toContain(
+        "696 closed: 199 inside the 14-day window, 485 eligible (40 of them archived already), 12 held",
+      );
       expect(out).toMatch(/transcripts\s+1200\s+file\(s\)\s+3\.4 GB/);
       expect(out).toContain("held (1): #5546 failure_open");
       expect(out).toContain(
