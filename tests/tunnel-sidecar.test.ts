@@ -21,6 +21,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parse as parseYaml } from "yaml";
 import { WebhookHealer } from "../src/webhookheal.js";
 import type { GateResult } from "@quickchatai/pi-quickreview/src/gate.js";
 
@@ -484,12 +485,37 @@ describe("compose topology — a sidecar only when the operator chose one", () =
     expect(compose).toMatch(/^ {2}qcr-ingress:$/m);
   });
 
-  it("the token-bearing sidecars mount the secrets dir READ-ONLY and pass nothing on a command line", () => {
-    for (const name of ["tunnel-ngrok", "tunnel-named"]) {
-      expect(service(name)).toContain(
-        "${QCR_SECRETS_DIR:?set QCR_SECRETS_DIR to your secrets directory}:/opt/quickreview/secrets:ro",
+  // The secrets dir also holds the GitHub App's key and the webhook secret:
+  // a tunnel client sees its own token file and nothing else of it.
+  // MUTATION: mount `${QCR_SECRETS_DIR…}:/opt/quickreview/secrets:ro` on
+  // tunnel-ngrok or tunnel-named again — this fails.
+  it("the token-bearing sidecars mount their one token file READ-ONLY, never the secrets dir", () => {
+    const services = (parseYaml(compose) as { services: Record<string, { volumes?: unknown[] }> })
+      .services;
+    const secretsDir = "${QCR_SECRETS_DIR:?set QCR_SECRETS_DIR to your secrets directory}";
+    for (const [name, kind] of [
+      ["tunnel-ngrok", "ngrok"],
+      ["tunnel-named", "named"],
+    ] as const) {
+      // The file the wrapper reads (named by its refusal over an empty dir),
+      // under the secrets dir the image's defaults give it.
+      const conf = sidecar.sidecarConfig({ QCR_TUNNEL_KIND: kind });
+      const empty = join(dir, "empty");
+      const file = sidecar
+        .tunnelSpec({ ...conf, secretsDir: empty })
+        .missing!.slice(`${empty}/`.length);
+      const read = `${String(conf.secretsDir)}/${file}`;
+      const secretMounts = (services[name]!.volumes ?? []).filter((v) =>
+        JSON.stringify(v).includes("QCR_SECRETS_DIR"),
       );
+      // Long syntax with no create_host_path: a missing file stops the
+      // sidecar rather than docker making a root-owned directory there.
+      expect(secretMounts, name).toEqual([
+        { type: "bind", source: `${secretsDir}/${file}`, target: read, read_only: true },
+      ]);
     }
+    expect(service("tunnel-ngrok")).not.toContain(":/opt/quickreview/secrets");
+    expect(service("tunnel-named")).not.toContain(":/opt/quickreview/secrets");
     // The quick tunnel needs no credential at all, so it gets no secrets mount.
     expect(service("tunnel-quick")).not.toContain("secrets");
     // No credential value ever reaches compose — not as an env assignment

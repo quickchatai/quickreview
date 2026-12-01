@@ -167,9 +167,10 @@ docker compose logs -f tunnel-quick                     # the assigned hostname
 
 Credentials never reach a command line. The ngrok authtoken is a file,
 `<secrets dir>/ngrok_authtoken`, and the named tunnel's connector token is the
-`tunnel_token` the secrets wizard already collects; both sidecars mount the
-secrets dir **read-only** and the wrapper passes the value to the client in its
-environment:
+`tunnel_token` the secrets wizard already collects. Each sidecar mounts that
+one file **read-only**, never the rest of the secrets dir (the App key, the
+webhook secret), so the file must exist before its profile starts; the wrapper
+passes the value to the client in its environment:
 
 ```sh
 (umask 077; printf %s '<ngrok authtoken>' > ~/.config/qcr/default/secrets/ngrok_authtoken)

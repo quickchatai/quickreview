@@ -277,7 +277,8 @@ services:
   # compose network, so nothing new is exposed on the host. OpenViking's port
   # (1933) stays unpublished on the host; it is reachable from the sidecars on
   # the shared compose network, where its key is the access control. The
-  # sidecars mount one directory and, at most, the secrets dir.
+  # sidecars mount one directory and, at most, their own token file out of
+  # the secrets dir -- never the dir itself, which holds the GitHub App key.
 
   # The default laptop shape: no account, no signup, rotating hostname.
   # cloudflared prints the assigned *.trycloudflare.com name; the wrapper
@@ -306,6 +307,10 @@ services:
   # handed to the client in its environment — never on a command line.
   # QCR_NGROK_DOMAIN is your reserved domain, if you have one; without it the
   # name still rotates and the self-heal still handles it.
+  # Only that one file is mounted, read-only. The long form carries no
+  # create_host_path, so a missing file stops this sidecar from starting
+  # instead of docker creating a root-owned directory in its place; a token
+  # replaced by a rename reaches the client after a restart of the sidecar.
   tunnel-ngrok:
     profiles: ["ngrok"]
     build:
@@ -323,12 +328,16 @@ services:
       QCR_TUNNEL_DOMAIN: ${QCR_NGROK_DOMAIN:-}
     volumes:
       - qcr-ingress:/ingress
-      - ${QCR_SECRETS_DIR:?set QCR_SECRETS_DIR to your secrets directory}:/opt/quickreview/secrets:ro
+      - type: bind
+        source: ${QCR_SECRETS_DIR:?set QCR_SECRETS_DIR to your secrets directory}/ngrok_authtoken
+        target: /opt/quickreview/secrets/ngrok_authtoken
+        read_only: true
 
   # Your own named Cloudflare tunnel: a permanent hostname on your domain,
   # driven by the connector token the secrets wizard collects (tunnel_token).
   # It writes NO hostname file — the name is yours and does not rotate, so
   # `[ingress] shape` stays "none" and `[server] hostname` carries it.
+  # Like ngrok's, its one token file is all it mounts of the secrets dir.
   tunnel-named:
     profiles: ["named-tunnel"]
     build:
@@ -342,7 +351,10 @@ services:
     environment:
       QCR_TUNNEL_KIND: named
     volumes:
-      - ${QCR_SECRETS_DIR:?set QCR_SECRETS_DIR to your secrets directory}:/opt/quickreview/secrets:ro
+      - type: bind
+        source: ${QCR_SECRETS_DIR:?set QCR_SECRETS_DIR to your secrets directory}/tunnel_token
+        target: /opt/quickreview/secrets/tunnel_token
+        read_only: true
 
 volumes:
   qcr-state:
