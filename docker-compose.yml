@@ -74,7 +74,9 @@ services:
   # entrypoint sets them; pi's home 0700; and the operator channel,
   # commands/operator, made root's own 0755 here, so the operator's
   # `docker exec -u 0` writes into a directory root owns and the daemon needs
-  # no capability for it.
+  # no capability for it. The memory sidecar's report directory, which the
+  # sidecar writes and the daemon reads, both as QCR_UID, is handed over the
+  # same way (0700).
   volume-init:
     image: ghcr.io/quickchatai/quickreview:${QCR_VERSION:?set QCR_VERSION to the release to run (the image tag)}
     user: "0:0"
@@ -83,12 +85,12 @@ services:
       - >-
         set -eu;
         for d in /v/state /v/wt /v/archive /v/commands /v/digest /v/inject /v/verdict
-        /v/pihome /v/base-clone /v/home-pi; do chown "$$QCR_UID:$$QCR_UID" "$$d"; done;
+        /v/pihome /v/base-clone /v/home-pi /v/memory-report; do chown "$$QCR_UID:$$QCR_UID" "$$d"; done;
         chgrp 4749 /v/state /v/verdict /v/commands;
         chmod 3775 /v/state /v/commands;
         chmod 2775 /v/verdict;
         chmod 0755 /v/wt /v/archive /v/digest /v/inject /v/pihome /v/base-clone;
-        chmod 0700 /v/home-pi;
+        chmod 0700 /v/home-pi /v/memory-report;
         if [ -L /v/commands/operator ]; then echo 'commands/operator is a symlink' >&2; exit 1; fi;
         mkdir -p /v/commands/operator;
         chown -h 0:0 /v/commands/operator;
@@ -111,6 +113,7 @@ services:
       - qcr-sessions-home:/v/pihome
       - qcr-base-clone:/v/base-clone
       - qcr-pihome:/v/home-pi
+      - qcr-memory-report:/v/memory-report
 
   daemon:
     image: ghcr.io/quickchatai/quickreview:${QCR_VERSION:?set QCR_VERSION to the release to run (the image tag)}
@@ -162,6 +165,11 @@ services:
       # A nested mount so the sidecar never sees the rest of the state volume:
       # no SQLite, no memory, no dry-run record.
       - qcr-ingress:/opt/qcr/state/ingress
+      # The memory sidecar's boot provisioning report (provision.json), read
+      # once at boot where the daemon reads it
+      # (src/openviking/provisionreport.ts): the one directory the sidecar
+      # shares with the daemon, nested and read-only like the ingress dir.
+      - qcr-memory-report:/opt/qcr/state/openviking:ro
       - ${QCR_SECRETS_DIR:?set QCR_SECRETS_DIR to your secrets directory}:/opt/quickreview/secrets:ro
       # The directory holding the live config.toml the install locator found
       # on the host -- the install's config home, or wherever QCR_CONFIG
@@ -225,6 +233,10 @@ services:
   memory:
     image: ghcr.io/quickchatai/quickreview-memory:${QCR_VERSION:?set QCR_VERSION to the release to run (the image tag)}
     user: "${QCR_UID:-1000}:${QCR_UID:-1000}"
+    # volume-init hands it the report directory below.
+    depends_on:
+      volume-init:
+        condition: service_completed_successfully
     init: true
     restart: unless-stopped
     cap_drop: [ALL]
@@ -237,6 +249,9 @@ services:
       # The memory store: memories, the vector db, ov.conf, the re-embed
       # journal. Never wiped by anything here; `docker compose down` keeps it.
       - qcr-memory:/opt/quickreview/state/openviking
+      # Where the boot provisioning writes its report for the daemon
+      # (docker/memory/entrypoint.sh): the report and nothing else.
+      - qcr-memory-report:/opt/quickreview/report
       # Read-only: the root and reviewer keys (and the hosted-embeddings key,
       # only under that opt-in).
       - ${QCR_SECRETS_DIR:?set QCR_SECRETS_DIR to your secrets directory}:/opt/quickreview/secrets:ro
@@ -372,6 +387,9 @@ volumes:
   qcr-login:
   # The memory store, the sidecar's alone.
   qcr-memory:
+  # Shared by the memory sidecar (write) and the daemon (read): the boot
+  # provisioning report, and nothing else.
+  qcr-memory-report:
   # Shared by the daemon (read) and a tunnel sidecar (write): the hostname
   # file, and nothing else.
   qcr-ingress:

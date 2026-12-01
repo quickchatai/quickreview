@@ -271,6 +271,55 @@ describe("dispatch", () => {
     expect(gone.stderr).toContain("qcr login");
   });
 
+  // `docker exec` into a running bot: the daemon's tmux server is already up,
+  // started with the daemon's environment, and a session made on it runs in
+  // that environment (tmux copies only a few named variables from the
+  // client), not the login's PI_CODING_AGENT_DIR. The fake tmux below plays
+  // that server on the socket dir it was started under ($TMUX_TMPDIR), and on
+  // the socket $TMUX names, which tmux prefers; a server on a socket dir of
+  // its own is started from the caller's environment.
+  // MUTATION: drop the TMUX_TMPDIR export from mode_login — the login's pi
+  // runs on the daemon's server, signs in to the container's own pi home, and
+  // this fails.
+  it("login in a container whose tmux server already runs still signs in where the daemon reads its login", () => {
+    const r = rig();
+    const seen = join(r.dir, "tmux-dir");
+    // where the daemon's tmux server keeps its socket
+    const daemonTmux = join(r.dir, "tmux");
+    mkdirSync(daemonTmux);
+    put(
+      join(r.bin, "tmux"),
+      [
+        "#!/bin/sh",
+        `echo "\${TMUX_TMPDIR:-}" > ${JSON.stringify(seen)}`,
+        `[ -z "\${TMUX:-}" ] && [ "\${TMUX_TMPDIR:-/tmp}" != ${JSON.stringify(daemonTmux)} ] && [ -d "$TMUX_TMPDIR" ] || unset PI_CODING_AGENT_DIR`,
+        '[ "$1" = new-session ] || exit 0',
+        "shift 4",
+        'exec "$@"',
+        "",
+      ].join("\n"),
+      0o755,
+    );
+    const script = `tmux new-session -d -s qcr-login sh -c 'echo "agent:\${PI_CODING_AGENT_DIR:-own}"'`;
+    put(
+      join(r.app, "dist/src/scanbox.js"),
+      `export const loginInPi = () => ["sh", "-c", ${JSON.stringify(script)}];\n`,
+    );
+    const shared = join(r.dir, "shared-login");
+    mkdirSync(shared);
+    const out = run(r, ["login"], {
+      QCR_LOGIN_DIR: shared,
+      TMUX_TMPDIR: daemonTmux,
+      TMUX: `${daemonTmux}/tmux-1000/default,1,0`,
+    });
+    expect(out.status, out.stderr).toBe(0);
+    expect(out.stdout).toBe(`agent:${shared}\n`);
+    // the login's own server dir, under the daemon's, is gone once pi has exited
+    const dir = readFileSync(seen, "utf8").trim();
+    expect(dirname(dir)).toBe(daemonTmux);
+    expect(existsSync(dir)).toBe(false);
+  });
+
   it("login runs the script scanbox builds: pi's own /login in a tmux session", () => {
     // the stub above stands in for dist/src/scanbox.js; the real one:
     const [sh, c, script] = loginInPi("openai-codex");
@@ -314,6 +363,33 @@ describe("home mode", () => {
     expect(out.status, out.stderr).toBe(0);
     expect(statSync(auth).mode & 0o777).toBe(0o660);
   });
+
+  // pi keeps programs of its own in its agent dir (the tools it fetches into
+  // bin/): sharing the login opens them to the group without taking away
+  // their execute bit, while the login's files lose any bit for others.
+  // MUTATION: chmod every file 0660 in share_login again — the helper is no
+  // longer executable and this fails.
+  it("sharing the login keeps pi's own programs executable", () => {
+    const r = rig();
+    const agent = join(r.home, ".pi", "agent");
+    const auth = join(agent, "auth.json");
+    const tool = join(agent, "bin", "fd");
+    put(
+      join(r.app, "dist/src/cli.js"),
+      [
+        'import { mkdirSync, writeFileSync } from "node:fs";',
+        `mkdirSync(${JSON.stringify(join(agent, "bin"))}, { recursive: true });`,
+        `writeFileSync(${JSON.stringify(auth)}, "{}", { mode: 0o644 });`,
+        `writeFileSync(${JSON.stringify(tool)}, "#!/bin/sh\\n", { mode: 0o755 });`,
+        'console.log("{}");',
+        "",
+      ].join("\n"),
+    );
+    const out = run(r, ["home"]);
+    expect(out.status, out.stderr).toBe(0);
+    expect(statSync(auth).mode & 0o777).toBe(0o660);
+    expect(statSync(tool).mode & 0o777).toBe(0o770);
+  });
 });
 
 describe("the pi pin", () => {
@@ -343,6 +419,40 @@ describe("the pi pin", () => {
     expect(bad.stderr).toContain("[pi] version is 1.3.1");
     // …and without a config at all, the baked example answers
     expect(run(r, ["version"]).status).toBe(0);
+  });
+
+  // TOML allows whitespace before a table header and inside its brackets.
+  // MUTATION: match the header at column 0 only (`/^\[/`) in toml_pi — the
+  // indented pin is skipped, the example's answers, and this fails.
+  it("an indented [pi] header still names the pin, and an indented table after it ends it", () => {
+    const r = rig();
+    const example = read("config.example.toml");
+    const indented = example
+      .replace(/^\[pi\]$/m, "  [ pi ]  # indented")
+      .replace(`version = "${VERSION}"`, 'version = "1.3.1"');
+    expect(indented).not.toBe(example);
+    const bad = run(r, ["version"], withConfig(r, indented));
+    expect(bad.status).not.toBe(0);
+    expect(bad.stderr).toContain("[pi] version is 1.3.1");
+    // a [pi] with no version, then an indented table that has one: not pi's
+    const borrowed = example
+      .replace(`version = "${VERSION}"\n`, "")
+      .replace(/^\[pi\]$/m, '[pi]\n  [other]\nversion = "1.3.1"\n[pi.more]');
+    const ok = run(r, ["version"], withConfig(r, borrowed));
+    expect(ok.status, ok.stderr).toBe(0);
+  });
+
+  // TOML's literal strings ('…') are as valid as basic ones ("…").
+  // MUTATION: strip only double quotes in toml_pi — the quotes stay on the
+  // value, the matching pin reads as a mismatch, and this fails.
+  it("a pin spelled as TOML literal strings matches the installed pi", () => {
+    const r = rig();
+    const literal = read("config.example.toml")
+      .replace(`version = "${VERSION}"`, `version = '${VERSION}'  # literal`)
+      .replace(`package = "${PKG}"`, `package = '${PKG}'`);
+    const out = run(r, ["version"], withConfig(r, literal));
+    expect(out.status, out.stderr).toBe(0);
+    expect(JSON.parse(out.stdout).argv).toEqual(["version"]);
   });
 
   it("a missing pi is a refusal too", () => {

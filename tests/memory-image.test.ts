@@ -1091,9 +1091,10 @@ describe("memory entrypoint — executed against a stub app root", () => {
     mkdirSync(join(app, "dist/src/openviking"), { recursive: true });
     const log = join(dir, "calls.log");
     for (const s of ["openviking-ov-conf", "openviking-reembed", "openviking-provision"]) {
+      // the renderer takes its target from the environment, the others from argv
       writeFileSync(
         join(app, "scripts", `${s}.mjs`),
-        `import { appendFileSync } from "node:fs"; appendFileSync(${JSON.stringify(log)}, "${s} " + process.argv.slice(2).join(" ") + "\\n");\n`,
+        `import { appendFileSync } from "node:fs"; appendFileSync(${JSON.stringify(log)}, "${s} " + (process.env.OPENVIKING_CONF ? "OPENVIKING_CONF=" + process.env.OPENVIKING_CONF + " " : "") + process.argv.slice(2).join(" ") + "\\n");\n`,
       );
     }
     writeFileSync(
@@ -1155,6 +1156,67 @@ describe("memory entrypoint — executed against a stub app root", () => {
       );
       expect(fromEnv).toContain(`--root-key-file ${secrets}/env_root`);
       expect(fromEnv).toContain(`--reviewer-key-file ${secrets}/custom_rev`);
+    },
+  );
+
+  // Compose passes no QCR_OPENVIKING_PROVISION_USERS: the users are the
+  // mounted config.toml's [openviking] provision_users, as the key file names are.
+  // MUTATION: drop the provision_users read from the memory entrypoint — the
+  // two default users are provisioned and this fails.
+  it(
+    "provisions and journals the users config.toml lists, unless the environment names them",
+    { timeout: PROCESS_TIMEOUT_MS },
+    () => {
+      const cfg = { provision_users: ["reviewer", "ops"] };
+      const users = (r: { calls: string[] }, step: string): string =>
+        /--users (\S+)/.exec(r.calls.find((c) => c.startsWith(step)) ?? "")?.[1] ?? "";
+      const fromConfig = boot(true, { cfg });
+      expect(users(fromConfig, "openviking-provision")).toBe("reviewer,ops");
+      expect(users(fromConfig, "openviking-reembed")).toBe("reviewer,ops");
+      const fromEnv = boot(true, { cfg, env: { QCR_OPENVIKING_PROVISION_USERS: "reviewer" } });
+      expect(users(fromEnv, "openviking-provision")).toBe("reviewer");
+      // an unreadable config keeps the knob's default
+      expect(users(boot(true), "openviking-provision")).toBe("reviewer,companion");
+    },
+  );
+
+  // The permanent server opens config.toml's [openviking] config_file
+  // (src/openviking/supervisor.ts); the boot renders, migrates and provisions
+  // against that same file.
+  // MUTATION: render to "$OV_HOME/ov.conf" again — the boot writes a file the
+  // server never opens and this fails.
+  it(
+    "renders, migrates and provisions against the ov.conf the server opens",
+    { timeout: PROCESS_TIMEOUT_MS },
+    () => {
+      const conf = join(dir, "elsewhere", "server.conf");
+      const r = boot(true, { cfg: { config_file: conf } });
+      const call = (step: string): string => r.calls.find((c) => c.startsWith(step)) ?? "";
+      expect(call("openviking-ov-conf")).toContain(`OPENVIKING_CONF=${conf}`);
+      expect(call("openviking-reembed")).toContain(`--config ${conf}`);
+      expect(call("openviking-provision")).toContain(`--config ${conf}`);
+      // with no config to read, the one under the store's home
+      const fallback = boot(true).calls.find((c) => c.startsWith("openviking-provision")) ?? "";
+      expect(fallback).toContain(`--config ${join(dir, "ovhome", "ov.conf")}`);
+    },
+  );
+
+  // The provisioning report is the daemon's to read: it goes to the one
+  // directory the sidecar shares with the daemon (docker-compose.yml,
+  // deploy/qcr-update.sh), never to the image's read-only app root.
+  // MUTATION: drop --report from the provisioning call — the script writes
+  // under the app root and this fails.
+  it(
+    "writes the provisioning report into the directory it shares with the daemon",
+    { timeout: PROCESS_TIMEOUT_MS },
+    () => {
+      const provision = (r: { calls: string[] }): string =>
+        r.calls.find((c) => c.startsWith("openviking-provision")) ?? "";
+      expect(provision(boot(true))).toContain("--report /opt/quickreview/report/provision.json");
+      const elsewhere = join(dir, "report.json");
+      expect(
+        provision(boot(true, { env: { QCR_OPENVIKING_PROVISION_REPORT: elsewhere } })),
+      ).toContain(`--report ${elsewhere}`);
     },
   );
 

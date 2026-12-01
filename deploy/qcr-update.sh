@@ -811,6 +811,8 @@ mem_args=(
   --network "${C[MEMORY_NETWORK]}"
   # no published port: OpenViking answers on the container network only
   -v "${C[MEMORY_STATE_DIR]}:${C[OPENVIKING_HOME]}"
+  # where its boot provisioning writes the report the daemon reads (provision.json)
+  -v "$ROOT/memory-report:/opt/quickreview/report"
   -v "$ROOT/secrets:/opt/quickreview/secrets:ro"
   -v "$ROOT/config-home:/opt/quickreview/config-home:ro"
   -e "TZ=${C[TZ]}" -e "QCR_CONFIG=$CONFIG_PATH_IN_CONTAINER"
@@ -864,6 +866,10 @@ daemon_args=(
   -p "127.0.0.1:${C[WEBHOOK_PORT]}:${C[WEBHOOK_PORT]}"
   --network "${C[MEMORY_NETWORK]}"
   -v "$ROOT/state:${C[APP_ROOT]}/state"
+  # the sidecar's boot provisioning report, read-only where the daemon reads it
+  # (src/openviking/provisionreport.ts); over the legacy store's path, which
+  # the release daemon does not open
+  -v "$ROOT/memory-report:${C[APP_ROOT]}/state/openviking:ro"
   -v "$ROOT/secrets:/opt/quickreview/secrets:ro"
   -v "$ROOT/config-home:/opt/quickreview/config-home:ro"
   -v "$ROOT/pihome:/home/qcr/.pi"

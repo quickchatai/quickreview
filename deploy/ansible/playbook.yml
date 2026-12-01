@@ -468,6 +468,18 @@
         - "{{ openviking_home }}"
         - "{{ memory_state_dir }}"
 
+    # The sidecar's boot provisioning report (provision.json): the one
+    # directory the sidecar shares with the daemon, which the updater mounts
+    # read-only where the daemon reads the report (<app root>/state/openviking).
+    # Both containers run as the container user.
+    - name: The sidecar's report directory, read by the daemon (container user = uid {{ container_uid }})
+      ansible.builtin.file:
+        path: "{{ sandbox_root }}/memory-report"
+        state: directory
+        mode: "0700"
+        owner: "{{ container_uid }}"
+        group: "{{ container_uid }}"
+
     - name: Note — what happens next
       ansible.builtin.debug:
         msg: >-
