@@ -261,6 +261,24 @@ describe("fork + mirror prefetch (Martian)", () => {
     expect(has(storeDir(store, c), P2)).toBe(true);
   });
 
+  // MUTATION: read the 200 answer's body without a catch in prFromApi — this fails
+  it("a PR API answer whose body cannot be read leaves the PR text unavailable, never fails the case", async () => {
+    const c = forkCase();
+    const lines: string[] = [];
+    const meta = await prefetchCase(c, {
+      store: join(tmp, "store-fork-unreadable"),
+      remoteFor: () => NOT_THERE,
+      mirrors: new Map([["bench-org/proj__PR1234", mirror]]),
+      fetchImpl: (async () =>
+        new Response("<html>an error page", { status: 200 })) as unknown as typeof fetch,
+      log: (l) => lines.push(l),
+    });
+    expect(meta.merge_base).toBe(B0);
+    expect(meta.title).toBeNull();
+    expect(meta.body).toBeNull();
+    expect(lines.join("\n")).toMatch(/PR API answer unreadable/);
+  });
+
   it("refuses a merge-base other than the set's", async () => {
     const c = { ...forkCase(), expect_merge_base: B1 };
     await expect(

@@ -235,7 +235,20 @@ async function prFromApi(c: BenchCase, o: PrefetchOptions): Promise<PrApi | "rat
       return null;
     }
     if (res.status === 200) {
-      const j = (await res.json()) as Record<string, unknown>;
+      // A body that cannot be read, or is no JSON object, is no PR text: the
+      // case goes on without it, as with any other failed answer.
+      let j: Record<string, unknown>;
+      try {
+        const parsed = (await res.json()) as unknown;
+        if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
+          throw new Error("not a JSON object");
+        j = parsed as Record<string, unknown>;
+      } catch (err) {
+        o.log?.(
+          `prefetch: ${c.instance_id} — PR API answer unreadable (${String(err).slice(0, 120)}); title/body unavailable`,
+        );
+        return null;
+      }
       const base = j["base"] as Record<string, unknown> | undefined;
       return {
         title: typeof j["title"] === "string" ? j["title"] : null,
