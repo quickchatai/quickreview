@@ -786,6 +786,21 @@ describe("the server", () => {
     await other.stop();
     await server.start(); // afterEach stops it
   });
+
+  it("a server that never bound the socket leaves the live daemon's where it is when stopped", async () => {
+    // MUTATION: unlink the socket path in IpcServer.stop() whether or not this server bound it — this fails
+    const other = new IpcServer({
+      socketPath: socketPathOf(state),
+      capabilities: store,
+      commands: cmds.lookup,
+    });
+    await expect(other.start()).rejects.toThrow(/already listening/);
+    await other.stop(); // the failed start's cleanup
+    expect(existsSync(socketPathOf(state))).toBe(true);
+    cmds.set("c1", 7);
+    const c = await connect("c1", store.mint("c1"));
+    expect(await c.request("echo")).toMatchObject({ pr: 7 });
+  });
 });
 
 describe("[selfimprove] frames that share a chunk with hello_ok, and big answers", () => {

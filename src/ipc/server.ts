@@ -124,11 +124,12 @@ export class IpcServer {
         resolve();
       });
     });
+    // Bound: from here on the socket path is this server's, and stop() removes it.
+    this.server = server;
     chmodSync(socketPath, group ? 0o660 : 0o600);
     // The tools run in a gid of their own: the run dir and the socket
     // are handed to it, whatever group they were made in.
     if (group) shareWithToolGid([dirname(socketPath), socketPath]);
-    this.server = server;
     this.unsubscribe = this.opts.capabilities.onRevoke((id) => this.dropCommand(id));
   }
 
@@ -138,7 +139,10 @@ export class IpcServer {
     for (const c of [...this.conns]) this.close(c);
     const server = this.server;
     this.server = null;
-    if (server) await new Promise<void>((resolve) => server.close(() => resolve()));
+    // A server that never bound (its start failed, or it was stopped already)
+    // leaves the path alone: a socket there is another daemon's.
+    if (!server) return;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
     try {
       unlinkSync(this.opts.socketPath);
     } catch {
