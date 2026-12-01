@@ -165,46 +165,20 @@ export function cloneDirOfConfig(configText: string): string {
   });
 }
 
+/** scripts/deploy.sh's BASE_CLONE_RESERVED, word for word, as that script
+ * spells it: one space-separated list. */
+const DEPLOY_CLONE_RESERVED =
+  ".git .claude node_modules state wt archive commands digest inject verdict memory notes ledger.md " +
+  "AGENTS.override.md pihome dist packages package.json package-lock.json src extensions agents prompts seeds " +
+  "profiles schemas scripts config.example.toml docker docker-compose.yml tests";
+
 /**
  * Names the base clone may not take: the compose file mounts the base clone
  * at /opt/qcr/<name>, beside the daemon's other volumes there and the image's
- * own tree. scripts/deploy.sh's BASE_CLONE_RESERVED, plus `login`, which the
- * compose file also mounts there (tests/compose-stack.test.ts holds both).
+ * own tree. deploy.sh's list, plus `login`, which the compose file also mounts
+ * there (tests/compose-stack.test.ts holds both).
  */
-export const CLONE_DIR_RESERVED: readonly string[] = [
-  ".git",
-  ".claude",
-  "node_modules",
-  "state",
-  "wt",
-  "archive",
-  "commands",
-  "digest",
-  "inject",
-  "verdict",
-  "memory",
-  "notes",
-  "ledger.md",
-  "AGENTS.override.md",
-  "pihome",
-  "dist",
-  "packages",
-  "package.json",
-  "package-lock.json",
-  "src",
-  "extensions",
-  "agents",
-  "prompts",
-  "seeds",
-  "profiles",
-  "schemas",
-  "scripts",
-  "config.example.toml",
-  "docker",
-  "docker-compose.yml",
-  "tests",
-  "login",
-];
+export const CLONE_DIR_RESERVED: readonly string[] = [...DEPLOY_CLONE_RESERVED.split(" "), "login"];
 
 /** Why a base-clone name cannot be the compose file's `QCR_CLONE_DIR`, or
  * null: it must be one plain directory name, and one nothing else under the
