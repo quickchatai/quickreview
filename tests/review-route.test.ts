@@ -595,6 +595,31 @@ describe("qcr review: one host, and the question", () => {
   });
 });
 
+describe("qcr review --debug-pi: the debug pi's credentials", () => {
+  // The route of a debug round is resolved over `models.env`: the terminal's
+  // env with the install's model env over it. The pi child must read the same,
+  // or a key held only in the model env routes the run and the child has none.
+  // MUTATION: hand deps.debugPi the spec alone in runReviewCli — the debug pi
+  // is started on the terminal's env, without the key the route ran on, and
+  // this fails.
+  it("is handed the env the route was resolved over, a key held only in the model env included", async () => {
+    const h = harness({ env: { [BUILTIN_ENV]: KEY_VALUE } });
+    const handed: Array<Readonly<Record<string, string | undefined>> | undefined> = [];
+    // A model with no estimate needs the stop named: no terminal is asked here.
+    await runReviewCli(["--debug-pi", "--limit", "5"], false, {
+      ...h.deps,
+      debugPi: (_spec, env) => {
+        handed.push(env);
+        return Promise.reject(new Error("no pi is started here"));
+      },
+    });
+    expect(handed, [h.text(), ...h.said].join("\n")).toHaveLength(1);
+    expect(handed[0]?.[BUILTIN_ENV]).toBe(KEY_VALUE);
+    // the refusal of the stand-in says nothing of the key
+    for (const said of [h.text(), ...h.said]) expect(said).not.toContain(KEY_VALUE);
+  });
+});
+
 describe("qcr review --model", () => {
   it("parses, needs a value, and is in the help", () => {
     expect(parseReviewArgs(["--model", "p/m:high"])).toMatchObject({ model: "p/m:high" });
