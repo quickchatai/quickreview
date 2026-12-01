@@ -219,7 +219,14 @@ function harness(
     },
     /** A typed lesson in memory citing `cands` (in `area`, experiences/ by
      * default — the only area whose lessons are in force). */
-    lesson(name: string, kind: string, cls: string, cands: number[], area = "experiences") {
+    lesson(
+      name: string,
+      kind: string,
+      cls: string,
+      cands: number[],
+      area = "experiences",
+      ext = "md",
+    ) {
       const v = validateLessonFields({
         kind,
         lens: ["pass-baseline"],
@@ -229,7 +236,7 @@ function harness(
       });
       if (!v.ok) throw new Error(v.error);
       memory.push({
-        id: `${area}/${name}.md`,
+        id: `${area}/${name}.${ext}`,
         text: `${renderLessonHeader(v.fields)}\n\nrule`,
       });
     },
@@ -1449,6 +1456,16 @@ describe("the curation receipt", () => {
     h.lesson("20261007-c", "dont-raise", "feedback.general", [3]);
     await h.learner.verify();
     expect(h.learner.candidate(3)!.status).toBe("adopted");
+  });
+
+  // Round selection delivers Markdown files only (memory/selection.ts
+  // `inArea`). MUTATION: drop the file-name check in readLessons — the .txt
+  // lesson adopts c3.
+  it("a lesson in a file no round is given (.txt) adopts nothing", async () => {
+    const h = await offered();
+    h.lesson("20261007-t", "dont-raise", "feedback.general", [3], "experiences", "txt");
+    await h.learner.verify();
+    expect(h.learner.candidate(3)!.status).toBe("open");
   });
 
   it("decides only what its packet offered, and never overturns a settled candidate", async () => {

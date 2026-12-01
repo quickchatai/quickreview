@@ -45,13 +45,14 @@ import { MEMORY_DEFAULTS } from "../config.js";
 import { localWallClockToInstant, zoneDateString, zonedParts, parseHHMM } from "../eod.js";
 import type { FileOutcome } from "../improvements.js";
 import { jsonColumn } from "../lessonledger.js";
-import { EXPERIENCES_AREA, areaOfId } from "../memory/layout.js";
+import { EXPERIENCES_AREA, areaOfId, nameOfId } from "../memory/layout.js";
 import {
   coveringLessons,
   lessonBalance,
   parseLesson,
   type IndexedLesson,
 } from "../memory/lessons.js";
+import { isDeliverableFileName } from "../memory/selection.js";
 import type { StateStore } from "../state.js";
 import {
   chainRoots,
@@ -808,7 +809,8 @@ export class Learner {
     if (res === "timeout") return null;
     const lessons: IndexedLesson[] = [];
     for (const e of res.entries) {
-      if (areaOfId(e.id) !== EXPERIENCES_AREA) continue;
+      // Only a file round selection can deliver is a lesson in force.
+      if (areaOfId(e.id) !== EXPERIENCES_AREA || !isDeliverableFileName(nameOfId(e.id))) continue;
       const p = parseLesson(e.text);
       if (p) lessons.push({ ...p, id: e.id });
     }
