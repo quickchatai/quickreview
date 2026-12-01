@@ -489,10 +489,13 @@ async function runArchive(archive: () => Promise<ArchiveResult>): Promise<Archiv
 function indexByKey(entries: DestEntry[]): Map<string, DestEntry> {
   const byKey = new Map<string, DestEntry>();
   for (const e of entries) {
-    const key = keyOfDestEntry(e);
-    // Keep the FIRST occurrence: pin rewrites move an entry to the head, and
-    // an older duplicate is the one a repair should address.
-    if (!byKey.has(key)) byKey.set(key, e);
+    // Under its stamped key and the key its own words produce now, so an
+    // entry stamped by an earlier identity rule is still recognised.
+    for (const key of [keyOfDestEntry(e), importKey(e.text)]) {
+      // Keep the FIRST occurrence: pin rewrites move an entry to the head,
+      // and an older duplicate is the one a repair should address.
+      if (!byKey.has(key)) byKey.set(key, e);
+    }
   }
   return byKey;
 }

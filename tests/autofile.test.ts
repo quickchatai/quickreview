@@ -145,6 +145,15 @@ describe("autofile", () => {
     expect(memoryKey(entry({ text: withFiledTag(a.text, "FT-0199") }))).toBe(memoryKey(a));
   });
 
+  // Only the header's `#pinned` is the pin's; one in the prose is the
+  // reporter's words. MUTATION: strip `#pinned` from the whole text again — red.
+  it("a `#pinned` word in the prose is part of the defect, not pin placement", () => {
+    const a = entry({ text: "#bug the #pinned head drops its last line" });
+    const b = entry({ text: "#bug the head drops its last line" });
+    expect(memoryKey(a)).not.toBe(memoryKey(b));
+    expect(memoryKey(entry({ text: `#pinned ${a.text}`, pinned: true }))).toBe(memoryKey(a));
+  });
+
   // The stamp goes through the vocabulary's one header editor, so the body
   // keeps its own shape. MUTATION: rebuild the text with single spaces — red.
   it("the stamp keeps the entry's paragraph breaks", () => {
