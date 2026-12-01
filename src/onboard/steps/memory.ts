@@ -437,6 +437,21 @@ export function renderKeysFile(
   return `${[...head, ...body].join("\n")}\n`;
 }
 
+/** An existing key file with the variables it lacks added at the end: every
+ * line already there (comments, and assignments `parseKeysFile` does not read,
+ * such as lowercase names) is kept byte for byte, and no value is replaced. An
+ * empty or absent file is rendered whole, with the header. */
+export function mergeKeysFile(existingText: string, next: Record<string, string>): string {
+  if (existingText.trim() === "") return renderKeysFile({}, next);
+  const existing = parseKeysFile(existingText);
+  const added = Object.entries(next)
+    .filter(([k, v]) => v && !existing[k])
+    .map(([k, v]) => `${k}=${v}`);
+  if (added.length === 0) return existingText;
+  const sep = existingText.endsWith("\n") ? "" : "\n";
+  return `${existingText}${sep}${added.join("\n")}\n`;
+}
+
 /** Every file under `dir`, at any depth (the whole tree is bind-mounted),
  * whose contents contain `value`. The companion-key negative assertion runs
  * through this. A symlinked directory is not descended: its target is not
@@ -954,14 +969,15 @@ export function placeKeys(args: {
     checks.push(unreadableCheck("key-file", keysFile, keysUnreadable));
     return checks;
   }
-  const existingKeys = readKeysFile(keysFile);
+  const existingText = existsSync(keysFile) ? readFileSync(keysFile, "utf8") : "";
+  const existingKeys = parseKeysFile(existingText);
   const next: Record<string, string> = {};
   for (const v of COMPANION_VARS) next[v] = companionKey;
   next[REVIEWER_VAR] = reviewerKey;
   const conflicts = Object.entries(next).filter(
     ([k, v]) => v && existingKeys[k] && existingKeys[k] !== v,
   );
-  writePrivate(keysFile, renderKeysFile(existingKeys, next));
+  writePrivate(keysFile, mergeKeysFile(existingText, next));
   const after = readKeysFile(keysFile);
   const haveBoth = Boolean(after[COMPANION_VARS[0]] && after[REVIEWER_VAR]);
   checks.push({

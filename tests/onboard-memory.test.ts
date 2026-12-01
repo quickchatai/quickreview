@@ -1581,3 +1581,29 @@ describe("the scripts come from the installed package, not the compose project",
     expect(roots).toEqual([sandboxRoot()]);
   });
 });
+
+describe("placing keys keeps the operator's own lines in the key file", () => {
+  it("keeps lowercase, mixed-case and comment lines byte for byte, adding only what is missing", () => {
+    // MUTATION: render the file from parseKeysFile's map alone — this fails.
+    mkdirSync(dirname(keysFile), { recursive: true });
+    const own = "# my notes\nmy_token=abc\nSome_Var=x\nexport lower_case = 'q'\nOTHER=1";
+    writeFileSync(keysFile, own, { mode: 0o600 });
+    const checks = placeKeys({
+      secretsDir,
+      keysFile,
+      rootKey: "R",
+      reviewerKey: "REV",
+      companionKey: "COMP",
+    });
+    expect(checks.find((c) => c.name === "key-file")?.ok).toBe(true);
+    const text = readFileSync(keysFile, "utf8");
+    expect(text.startsWith(`${own}\n`)).toBe(true);
+    const parsed = parseKeysFile(text);
+    expect(parsed[REVIEWER_VAR]).toBe("REV");
+    for (const v of COMPANION_VARS) expect(parsed[v]).toBe("COMP");
+    expect(statSync(keysFile).mode & 0o077).toBe(0);
+    // A second placement has nothing to add and changes nothing.
+    placeKeys({ secretsDir, keysFile, rootKey: "R", reviewerKey: "REV", companionKey: "COMP" });
+    expect(readFileSync(keysFile, "utf8")).toBe(text);
+  });
+});
