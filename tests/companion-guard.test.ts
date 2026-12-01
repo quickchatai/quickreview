@@ -227,7 +227,7 @@ describe("frozenPaths + writeBlockReason", () => {
         handler = h;
       },
     };
-    createCompanionGuard({ root, home: root })(pi as never);
+    void createCompanionGuard({ root, home: root })(pi as never);
     const write = (path: string, cwd?: string) =>
       handler!({ toolName: "write", input: { path } }, cwd !== undefined ? { cwd } : undefined);
     expect(write("@agents/pass-baseline.md")?.reason).toMatch(/rule 6/);
@@ -523,7 +523,7 @@ describe("git argument boundaries in the shared checkout", () => {
       let handler:
         | ((e: unknown, ctx?: { cwd: string }) => { block?: boolean; reason?: string } | undefined)
         | undefined;
-      createCompanionGuard({ root: join(dir, "nowhere") })({
+      void createCompanionGuard({ root: join(dir, "nowhere") })({
         on: (_name: string, h: typeof handler) => {
           handler = h;
         },
