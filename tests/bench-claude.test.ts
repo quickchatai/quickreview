@@ -689,8 +689,11 @@ describe("claudeReviewRun: one case at a time, through the driver", () => {
       log: (l: string) => lines.push(l),
     };
     expect(await claudeReviewRun({ ...opts, resume: false })).toBe(0);
-    // the run was scored…
-    writeFileSync(join(all, "metrics_ocr_round_1.json"), "{}\n");
+    // the run was scored (its round file lists the cases it scored, as the harness's do)…
+    writeFileSync(
+      join(all, "metrics_ocr_round_1.json"),
+      JSON.stringify({ eval_res: set.cases.map((x) => ({ instance_id: x.instance_id })) }),
+    );
     writeFileSync(join(all, "metrics_ocr_average.json"), "{}\n");
     // …a resume that re-reviews nothing leaves the score standing
     expect(await claudeReviewRun({ ...opts, resume: true })).toBe(0);
