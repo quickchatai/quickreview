@@ -483,6 +483,35 @@ export function roundMetrics(
   };
 }
 
+/** `roundMetrics` for a report over `cases`: when any metrics file's
+ * `eval_res` names an instance outside them, the eval scored another case
+ * set (an earlier run over another subset), so no score is returned and
+ * those instances are named in `foreign`. A file that records no `eval_res`
+ * says nothing either way. */
+export function roundMetricsFor(
+  dir: string,
+  cases: readonly BenchCase[],
+  reviewer = "ocr",
+): ReturnType<typeof roundMetrics> & { foreign: string[] } {
+  const files = metricsFiles(dir, reviewer);
+  const ids = new Set(cases.flatMap((c) => [c.instance_id, safeId(c.instance_id)]));
+  const foreign = new Set<string>();
+  const read = (f: string): Record<string, number> => {
+    const m = JSON.parse(readFileSync(f, "utf8")) as Metrics & { eval_res?: unknown };
+    if (Array.isArray(m.eval_res))
+      for (const e of m.eval_res as Array<{ instance_id?: unknown } | null>) {
+        const id = String(e?.instance_id ?? "?");
+        if (!ids.has(id)) foreign.add(id);
+      }
+    return m.summary;
+  };
+  const rounds = files.rounds.map((r) => ({ round: r.round, summary: read(r.file) }));
+  const average = files.average === null ? null : read(files.average);
+  return foreign.size
+    ? { rounds: [], average: null, foreign: [...foreign].sort() }
+    : { rounds, average, foreign: [] };
+}
+
 /** One scores-table row: a variant or a judge round. */
 export function scoreRow(label: string, s: Record<string, number>, cases: number): string {
   return `| ${label} | ${n(s["evaluated_instances"])}/${cases} | ${n(s["generated_notes"])} | ${n(s["matched_semantic_notes"])}/${n(s["expected_notes"])} | ${s["semantic_match_rate"]} | ${s["semantic_recall_rate"]} | ${s["semantic_f1"]} | ${s["line_match_rate"]} | ${s["line_recall_rate"]} |`;

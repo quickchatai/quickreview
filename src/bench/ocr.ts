@@ -186,6 +186,8 @@ export interface BridgeStats {
   reasoning_tokens: number;
   by_status: Record<string, number>;
   dropped_keys: Record<string, number>;
+  /** Model requests the bridge is still running (counted when they end). */
+  inflight?: number;
   model?: string;
   effort?: string;
   verbosity?: string;
@@ -362,6 +364,31 @@ export async function bridgeCall(
     return res.ok ? ((await res.json()) as Record<string, unknown>) : null;
   } catch {
     return null;
+  }
+}
+
+/** The bridge's /stats once no model request is running there (`inflight`
+ * 0) — a client killed mid-request leaves that request running, and the
+ * bridge counts it only when the backend answers. A bridge that reports no
+ * `inflight`, or no stats, is read once. Past `deadlineMs` it is the last
+ * snapshot, with the requests still running. */
+export async function bridgeStatsWhenIdle(
+  o: Pick<OcrRunnerOptions, "bridgeUrl" | "fetchImpl">,
+  w: {
+    deadlineMs: number;
+    pollMs: number;
+    sleep?: (ms: number) => Promise<void>;
+    now?: () => number;
+  },
+): Promise<{ stats: BridgeStats | null; inflight: number }> {
+  const sleep = w.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const now = w.now ?? Date.now;
+  const end = now() + w.deadlineMs;
+  for (;;) {
+    const stats = (await bridgeCall(o, "/stats")) as BridgeStats | null;
+    const inflight = typeof stats?.inflight === "number" ? stats.inflight : 0;
+    if (inflight <= 0 || now() >= end) return { stats, inflight: Math.max(inflight, 0) };
+    await sleep(w.pollMs);
   }
 }
 

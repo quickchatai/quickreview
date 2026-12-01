@@ -19,7 +19,9 @@
 //     severity, summary, description)
 //   --sandbox workspace-write                 --auto (permissions not explicitly denied are
 //                                               approved); webfetch and directories outside
-//                                               the tree denied (workspace-write has no network)
+//                                               the tree denied, and the shell's HTTP(S)
+//                                               sent to a dead proxy (workspace-write has
+//                                               no network; see opencodeEnv)
 //   process timeout = timeout×60 + 60 s       the same (timeout 30 → 1,860 s)
 //   save_result: MCP partial vs JSON parsed   the same dual channel and the same tie rule
 //     from the final text, the larger wins,     (text = the session's last answer)
@@ -85,6 +87,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { safeId, type BenchCase, type CaseSet, type PrefetchMeta } from "./aacr.js";
+import { CASE_FILES } from "./artifacts.js";
 import {
   aacrScoreTable,
   caseWarningsSection,
@@ -104,7 +107,7 @@ import {
 import { codexFindingNote, sandboxChatgptLogin } from "./codex.js";
 import { piUsageFromInclusive } from "./cost.js";
 import { GIT_ISOLATION_ENV, run } from "./exec.js";
-import { bridgeCall, bridgeDelta, type BridgeStats, type BridgeUsage } from "./ocr.js";
+import { bridgeCall, bridgeDelta, bridgeStatsWhenIdle, type BridgeUsage } from "./ocr.js";
 import { prTextFor } from "./prtext.js";
 import { datasetLine, formatToolCounts, kTokens, roundMetrics } from "./report.js";
 import { prepareTree } from "./runner.js";
@@ -451,12 +454,30 @@ export function opencodeXdgDataHome(home: string): string {
   return join(home, ".local", "share");
 }
 
+/** The proxy OpenCode's process tree — the shell commands its `bash` tool
+ * runs included — sends every non-exempt HTTP(S) request to: nothing listens
+ * on port 9, so curl, wget, git, pip and the Python/Node HTTP clients that
+ * honour the proxy variables reach no network host. */
+export const OFFLINE_PROXY = "http://127.0.0.1:9";
+
+/** The hosts exempt from OFFLINE_PROXY: the loopback (the bridge) and, on the
+ * native provider, the ChatGPT backend and its token issuer, which OpenCode's
+ * own ChatGPT transport needs (neither serves the dataset's references). */
+export function opencodeNoProxy(provider: OpencodeProvider | undefined): string {
+  return provider === "native"
+    ? "127.0.0.1,localhost,chatgpt.com,auth.openai.com"
+    : "127.0.0.1,localhost";
+}
+
 /** The environment OpenCode runs with: a fresh HOME and XDG tree per case (its
  * auth.json, sessions DB and caches live there and die with the case), the
  * per-case config, every phone-home off, git without any system/global
- * config. No pi agent dir and no token in the environment: on the bridge the
- * credential stays in the bridge; on the native provider it is the per-case
- * auth.json under that HOME (opencodeAuthFrom). */
+ * config, and every HTTP(S) request but the exempt hosts' sent to a dead
+ * proxy — the config denies the web tools, and this keeps the shell's own
+ * clients off the network too (a raw socket is not covered). No pi agent dir
+ * and no token in the environment: on the bridge the credential stays in the
+ * bridge; on the native provider it is the per-case auth.json under that HOME
+ * (opencodeAuthFrom). */
 export function opencodeEnv(o: {
   path: string;
   home: string;
@@ -481,6 +502,14 @@ export function opencodeEnv(o: {
     OPENCODE_DISABLE_LSP_DOWNLOAD: "1",
     OPENCODE_DISABLE_DEFAULT_PLUGINS: "1",
     OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER: "1",
+    HTTP_PROXY: OFFLINE_PROXY,
+    HTTPS_PROXY: OFFLINE_PROXY,
+    ALL_PROXY: OFFLINE_PROXY,
+    http_proxy: OFFLINE_PROXY,
+    https_proxy: OFFLINE_PROXY,
+    all_proxy: OFFLINE_PROXY,
+    NO_PROXY: opencodeNoProxy(o.provider),
+    no_proxy: opencodeNoProxy(o.provider),
     ...GIT_ISOLATION_ENV,
   };
   // The ChatGPT login is an internal DEFAULT plugin: the native path needs it.
@@ -491,8 +520,11 @@ export function opencodeEnv(o: {
 // ---- reading what OpenCode did -----------------------------------------------------
 
 export interface OpencodeEvents {
-  /** The session's last text — or, if the review ran as a subtask (the
-   * built-in command's default), the `task` tool's result — what codex.py reads as the `agent_message`. */
+  /** What codex.py reads as the `agent_message`: the session's last text —
+   * or, when the review command itself ran as a subtask (the built-in
+   * command as shipped, the native path), the `task` tool's result. A `task`
+   * the reviewing session spawned on its own (an Explore agent) is never the
+   * answer. */
   resultText: string;
   /** Tokens OpenCode itself reported per step (the parent session only — a
    * subtask's steps are not in the stream; the bridge counts everything). */
@@ -506,7 +538,9 @@ export interface OpencodeEvents {
 
 const TASK_RESULT_RE = /<task_result>\s*([\s\S]*?)\s*<\/task_result>/;
 
-export function parseOpencodeEvents(stdout: string): OpencodeEvents {
+/** `reviewRanAsSubtask`: the review command ran as a subtask (`subtask:
+ * true`, the native path), so its `task` result is the review. */
+export function parseOpencodeEvents(stdout: string, reviewRanAsSubtask = false): OpencodeEvents {
   const out: OpencodeEvents = {
     resultText: "",
     tokens: { input: 0, output: 0, reasoning: 0, cacheRead: 0 },
@@ -565,7 +599,7 @@ export function parseOpencodeEvents(stdout: string): OpencodeEvents {
       }
     }
   }
-  out.resultText = taskResult || lastText;
+  out.resultText = (reviewRanAsSubtask && taskResult) || lastText;
   return out;
 }
 
@@ -807,7 +841,15 @@ export interface OpencodeRunnerOptions {
   benchAuthFile?: string;
   /** Hand OpenCode the PR title/body in the review arguments (src/bench/prtext.ts). */
   prText?: boolean;
+  /** Injected in tests; defaults to a timer (the wait for the bridge to go idle). */
+  sleepImpl?: (ms: number) => Promise<void>;
 }
+
+/** How long a case waits for the bridge to finish the model requests still
+ * running there (a killed OpenCode leaves its last one running): past
+ * OpenCode's own header/chunk timeout for one call (opencodeConfig). */
+export const BRIDGE_IDLE_DEADLINE_MS = 960_000;
+const BRIDGE_IDLE_POLL_MS = 2_000;
 
 function emptySummary(c: BenchCase, fingerprint: OpencodeFingerprint): OpencodeCaseSummary {
   return {
@@ -909,8 +951,17 @@ export async function reviewCaseOpencode(
       join(caseDir, "opencode-argv.json"),
       JSON.stringify([o.opencodeBin, ...argv], null, 2) + "\n",
     );
+    // The bridge counts a request when the backend answers it, and a killed
+    // OpenCode leaves its last request running there: both snapshots wait
+    // until none is running, so no request lands on the wrong case.
+    const idle = () =>
+      bridgeStatsWhenIdle(o, {
+        deadlineMs: BRIDGE_IDLE_DEADLINE_MS,
+        pollMs: BRIDGE_IDLE_POLL_MS,
+        ...(o.sleepImpl ? { sleep: o.sleepImpl } : {}),
+      });
+    const before = native ? null : await idle();
     if (!native) await bridgeCall(o, "/label", { label: c.instance_id });
-    const before = native ? null : ((await bridgeCall(o, "/stats")) as BridgeStats | null);
     log(
       `opencode: ${c.instance_id} — ${meta.diff.files} files, /review ${c.base_commit.slice(0, 7)}...${c.head_commit.slice(0, 7)}`,
     );
@@ -944,12 +995,20 @@ export async function reviewCaseOpencode(
           `opencode db: no model counts (${models.stderr.trim().slice(0, 200)})`,
         );
     } else {
-      const after = (await bridgeCall(o, "/stats")) as BridgeStats | null;
+      const after = await idle();
       await bridgeCall(o, "/label", { label: "" });
-      summary.bridge = bridgeDelta(before, after);
+      const running = Math.max(before?.inflight ?? 0, after.inflight);
+      if (running > 0) {
+        // A request still running past the deadline is in neither snapshot:
+        // the case's usage is unknown, never the part that was counted.
+        summary.warnings.push(
+          `bridge: ${running} model request(s) still running after ${BRIDGE_IDLE_DEADLINE_MS / 1000} s — this case's usage is unknown`,
+        );
+        summary.bridge = null;
+      } else summary.bridge = bridgeDelta(before?.stats ?? null, after.stats);
       summary.usage_source = "bridge";
     }
-    const events = parseOpencodeEvents(stdout);
+    const events = parseOpencodeEvents(stdout, native);
     summary.opencode_tokens = events.tokens;
     summary.tools = events.tools;
     chosen = chooseFindings(
@@ -969,6 +1028,10 @@ export async function reviewCaseOpencode(
     if (summary.status !== "ok")
       summary.error = (events.errors.join(" | ") || stderr.trim() || stdout.trim()).slice(-1500);
     writeFileSync(join(caseDir, "opencode-result.txt"), events.resultText);
+    // The final answer is the review body the defect judge reads beside the
+    // comments: a finding OpenCode wrote only in prose is judged too.
+    if (events.resultText.trim())
+      writeFileSync(join(caseDir, CASE_FILES.review), events.resultText.trim() + "\n");
     // OpenCode's own log (it writes one per process under its data dir).
     const logDir = join(opencodeXdgDataHome(home), "opencode", "log");
     if (existsSync(logDir))
@@ -1026,6 +1089,7 @@ export async function reviewCaseOpencode(
  * one that fails early writes only some of them, and an earlier attempt's
  * must never stand beside this one's outcome. */
 const OPENCODE_ATTEMPT_FILES = [
+  CASE_FILES.review,
   "opencode-config.json",
   "opencode-argv.json",
   "opencode-result.txt",
