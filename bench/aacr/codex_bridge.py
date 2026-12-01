@@ -29,7 +29,8 @@ This bridge sits between them, inside the sandbox, on 127.0.0.1:
                               `inflight`: the model requests still running (a
                               request is counted when it ends, so a client that
                               reads /stats after its own process died waits for
-                              `inflight` 0 before charging a case).
+                              `inflight` 0 before charging a case — src/bench/
+                              ocr.ts bridgeStatsWhenIdle, settledBridgeStats).
 
 What it forces, so every call is the configured model at the configured
 effort whatever OCR asks for: `model`, `reasoning.effort`, `store: false`,
@@ -764,6 +765,41 @@ def _self_test() -> None:
     assert login.stats["inflight"] == 1 and login.stats["requests"] == 1 and login.stats["input_tokens"] == 3, login.stats
     login.end()
     assert login.stats["inflight"] == 0 and login.stats["requests"] == 1, login.stats
+
+    # Over HTTP: /stats shows a model request in flight from the moment the
+    # handler takes it until it is counted, so a case's cost is read only once
+    # its stragglers are in (loopback only; the upstream call is held in-process).
+    entered, release = threading.Event(), threading.Event()
+    held = Bridge(argparse.Namespace(api_key=True, auth="", upstream=other, model="m", effort="e",
+                                     verbosity="v", log="", max_inflight=1))
+
+    def held_call(body: Dict[str, Any]) -> Dict[str, Any]:
+        entered.set()
+        release.wait(10)
+        return {"status": "completed", "output": [], "usage": {"input_tokens": 3, "output_tokens": 1}}
+
+    held.call = held_call  # type: ignore[method-assign]
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(held))
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    stats = lambda: json.loads(opener.open(base + "/stats", timeout=5).read())  # noqa: E731
+    req = urllib.request.Request(base + "/v1/responses", method="POST", headers={"content-type": "application/json"},
+                                 data=json.dumps({"input": [{"role": "user", "content": "u"}]}).encode())
+    client = threading.Thread(target=lambda: opener.open(req, timeout=10).read(), daemon=True)
+    try:
+        client.start()
+        assert entered.wait(5), "the held request never reached the upstream call"
+        s = stats()
+        assert s["inflight"] == 1 and s["requests"] == 0, s
+        release.set()
+        client.join(10)
+        s = stats()
+        assert s["inflight"] == 0 and s["requests"] == 1 and s["input_tokens"] == 3, s
+    finally:
+        release.set()
+        srv.shutdown()
     print("codex_bridge self-test: ok")
 
 

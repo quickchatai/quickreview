@@ -183,6 +183,30 @@ describe("the report's warnings section", () => {
   });
 });
 
+describe("the bench CLI on a harvested upstream run", () => {
+  // MUTATION: call assertArm(outDir, "qcr") without { rewrites: true } in cli.ts `results` — this fails
+  it("`results` refuses to rebuild its result files", () => {
+    const cli = join(ROOT, "dist", "src", "bench", "cli.js");
+    if (!existsSync(cli)) throw new Error("dist/src/bench/cli.js is missing — run `npm run build`");
+    const id = "comfyanonymous__ComfyUI@0bb6023";
+    writeFileSync(
+      join(out, "run.json"),
+      JSON.stringify({ reviewer: null, kind: "harvested-upstream-reviews" }),
+    );
+    mkdirSync(join(out, "results", "all"), { recursive: true });
+    const harvested = JSON.stringify({ review: { comments: [{ path: "a.py", content: "x" }] } });
+    writeFileSync(join(out, "results", "all", `${id}.json`), harvested);
+    const r = spawnSync(
+      process.execPath,
+      [cli, "results", "--set", join(ROOT, "bench", "aacr", "sets", "smoke10.json"), "--out", out],
+      { encoding: "utf8", env: { PATH: process.env.PATH ?? "/usr/bin:/bin" } },
+    );
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain("harvested upstream-review run");
+    expect(readFileSync(join(out, "results", "all", `${id}.json`), "utf8")).toBe(harvested);
+  });
+});
+
 describe("the bench CLI's usage", () => {
   it("lists every command its header documents, not a fixed number of lines", () => {
     const cli = join(ROOT, "dist", "src", "bench", "cli.js");

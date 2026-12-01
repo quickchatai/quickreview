@@ -512,6 +512,29 @@ export function roundMetricsFor(
     : { rounds, average, foreign: [] };
 }
 
+/** The cases a variant dir's judge rounds scored (each round file's
+ * `eval_res`) that are not among `ids`: none when nothing was scored; null
+ * when a round does not name the cases it scored, or only an average is left. */
+export function casesScoredOutside(
+  dir: string,
+  ids: readonly string[],
+  reviewer = "ocr",
+): string[] | null {
+  const files = metricsFiles(dir, reviewer);
+  if (files.rounds.length === 0) return files.average === null ? [] : null;
+  const want = new Set(ids);
+  const outside = new Set<string>();
+  for (const r of files.rounds) {
+    const res = (JSON.parse(readFileSync(r.file, "utf8")) as { eval_res?: unknown }).eval_res;
+    if (!Array.isArray(res)) return null;
+    for (const e of res as Array<{ instance_id?: unknown }>) {
+      const id = String(e?.instance_id);
+      if (!want.has(id)) outside.add(id);
+    }
+  }
+  return [...outside];
+}
+
 /** One scores-table row: a variant or a judge round. */
 export function scoreRow(label: string, s: Record<string, number>, cases: number): string {
   return `| ${label} | ${n(s["evaluated_instances"])}/${cases} | ${n(s["generated_notes"])} | ${n(s["matched_semantic_notes"])}/${n(s["expected_notes"])} | ${s["semantic_match_rate"]} | ${s["semantic_recall_rate"]} | ${s["semantic_f1"]} | ${s["line_match_rate"]} | ${s["line_recall_rate"]} |`;
