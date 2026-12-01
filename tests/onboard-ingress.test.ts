@@ -732,7 +732,8 @@ describe("delivery of ingress changes", () => {
     );
     await engine.runStep(INGRESS_STEP_ID, { choice: "polling" });
     const written = configText();
-    const restarts = (): number => streamed.filter((c) => c.includes("restart")).length;
+    // Config delivery recreates the daemon: `up -d --no-deps --force-recreate daemon`.
+    const restarts = (): number => streamed.filter((c) => c.includes("--force-recreate")).length;
     expect(restarts()).toBe(1);
     const again = await engine.runStep(INGRESS_STEP_ID, { choice: "polling" });
     expect(again.ok, again.failures.join("; ")).toBe(true);
@@ -741,12 +742,13 @@ describe("delivery of ingress changes", () => {
   });
 
   it("restarts a running daemon and retries a failed delivery even when the config is already written", async () => {
-    // Counts the daemon restarts; the sidecar's own `up` is the same stream.
+    // Counts the daemon's recreates (`--force-recreate`); the sidecar's own
+    // `up` is the same stream.
     let attempts = 0;
     const step = ingressStep({
       stream: {
         run: async (_cmd, args) => ({
-          code: args.includes("restart") && ++attempts === 1 ? 1 : 0,
+          code: args.includes("--force-recreate") && ++attempts === 1 ? 1 : 0,
           stdout: "",
           stderr: "",
         }),
@@ -1012,7 +1014,9 @@ describe("a compose ingress change reaches the running sidecars", () => {
           stream: {
             run: async (cmd, args) => {
               streamed.push([cmd, ...args]);
-              return { code: args.includes("up") ? (o.upCode ?? 0) : 0, stdout: "", stderr: "" };
+              // The daemon's recreate is an `up` too; upCode is the sidecar's.
+              const sidecarUp = args.includes("up") && !args.includes("--force-recreate");
+              return { code: sidecarUp ? (o.upCode ?? 0) : 0, stdout: "", stderr: "" };
             },
           },
         }),
@@ -1052,6 +1056,10 @@ describe("a compose ingress change reaches the running sidecars", () => {
       "--no-deps",
       "tunnel-ngrok",
     ]);
+    // MUTATION: apply the ingress shape before deliverConfigChange — this fails.
+    const recreate = rig.streamed.findIndex((c) => c.includes("--force-recreate"));
+    expect(recreate).toBeGreaterThanOrEqual(0);
+    expect(rig.streamed.findIndex((c) => c.includes("tunnel-ngrok"))).toBeGreaterThan(recreate);
   });
 
   it("a sidecar that does not start keeps the step red and the delivery owed", async () => {
@@ -1080,7 +1088,7 @@ describe("the reminder to re-point an existing App", () => {
     const step = ingressStep({
       stream: {
         run: async (_cmd, args) => ({
-          code: args.includes("restart") && ++restarts === 1 ? 1 : 0,
+          code: args.includes("--force-recreate") && ++restarts === 1 ? 1 : 0,
           stdout: "",
           stderr: "",
         }),
