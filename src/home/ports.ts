@@ -218,6 +218,9 @@ export interface ReviewRunStatus {
     postFile?: string;
     /** It posted already (its own `--to pr`). */
     posted?: boolean;
+    /** It stopped at its spend cap: the findings are those written before
+     * the stop, and the cost what it spent up to it. */
+    partial?: true;
   };
   /** Why it failed or stopped. */
   errors: readonly string[];
