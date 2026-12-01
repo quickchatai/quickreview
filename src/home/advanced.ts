@@ -23,6 +23,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { parse } from "smol-toml";
+import { parseConfig } from "../config.js";
 import {
   type StepRegistry,
   type StepRunResult,
@@ -387,8 +388,10 @@ const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !
 /** What the config and the secrets dir say of the Slack concierge. */
 function slackFacts(ctx: StepContext): { found: string } | { missing: string } {
   let cfg: Obj;
+  let text: string;
   try {
-    const v = parse(readFileSync(ctx.adapters.paths.configPath, "utf8")) as unknown;
+    text = readFileSync(ctx.adapters.paths.configPath, "utf8");
+    const v = parse(text) as unknown;
     cfg = isObj(v) ? v : {};
   } catch (err) {
     return { missing: `can't read ${ctx.adapters.paths.configPath}: ${String(err)}` };
@@ -402,6 +405,16 @@ function slackFacts(ctx: StepContext): { found: string } | { missing: string } {
   if (slack["enabled"] !== true) return { missing: `Slack is off: ${howTo}` };
   const channel = typeof slack["channel"] === "string" ? slack["channel"].trim() : "";
   if (channel === "") return { missing: `Slack is on but names no channel: ${howTo}` };
+  // The daemon's own loader judges the rest of [slack] (the owner, its
+  // [slack.users] entry, channel_kind, the caps): a config it refuses runs
+  // no concierge.
+  try {
+    parseConfig(text);
+  } catch (err) {
+    return {
+      missing: `Slack is on, but the daemon refuses ${ctx.adapters.paths.configPath}: ${err instanceof Error ? err.message : String(err)}. ${howTo}`,
+    };
+  }
   const secrets = secretsDirFor(ctx.adapters, ctx.choices);
   const missingTokens = (
     [
@@ -411,10 +424,13 @@ function slackFacts(ctx: StepContext): { found: string } | { missing: string } {
   ).flatMap(([key, fallback]) => {
     const name = typeof slack[key] === "string" && slack[key] !== "" ? slack[key] : fallback;
     const path = isAbsolute(name) ? name : join(secrets, name);
-    return existsSync(path) ? [] : [path];
+    // the loader's own read: a file that is absent or only whitespace is no token
+    return (readTextOrNull(path) ?? "").trim() !== "" ? [] : [path];
   });
   if (missingTokens.length > 0)
-    return { missing: `Slack is on, but ${missingTokens.join(" and ")} is missing: ${howTo}` };
+    return {
+      missing: `Slack is on, but ${missingTokens.join(" and ")} is missing or empty: ${howTo}`,
+    };
   return { found: `Slack is on, in channel ${channel}` };
 }
 

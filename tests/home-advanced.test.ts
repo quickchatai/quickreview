@@ -802,11 +802,58 @@ describe("Advanced over the wizard's own step modules", () => {
     );
     writeFileSync(join(secretsDir, "slack_bot_token"), "x");
     writeFileSync(join(secretsDir, "slack_app_token"), "x");
+    // the owner the concierge needs: [owner] slack_id, a key of [slack.users]
+    const owned = setTomlKey(
+      setTomlKey(configText(), "owner", "slack_id", "U0OWNER")!,
+      "slack.users",
+      "U0OWNER",
+      "octo",
+    )!;
+    writeFileSync(join(root, "config.toml"), owned);
     const on = await openHome(
       realPort(() => [slackStep()]),
       { select: picking(ADVANCED.slack) },
     );
     expect(await on.pi.tool("home_advanced")).toMatch(/^done: Slack is on, in channel C0123456/);
+  });
+
+  // MUTATION: drop the loader's parse from slackFacts — this fails.
+  it("Slack's step: on, with its tokens, but a config the daemon refuses is not done, and says why", async () => {
+    const withChannel = setTomlKey(configText(), "slack", "channel", "C0123456")!;
+    const at = withChannel.indexOf("\n[slack]\n");
+    writeFileSync(
+      join(root, "config.toml"),
+      withChannel.slice(0, at) +
+        withChannel.slice(at).replace(/^enabled = false$/m, "enabled = true"),
+    );
+    writeFileSync(join(secretsDir, "slack_bot_token"), "x");
+    writeFileSync(join(secretsDir, "slack_app_token"), "x");
+    // no [owner] slack_id: the daemon refuses to load this config
+    const unowned = await openHome(
+      realPort(() => [slackStep()]),
+      { select: picking(ADVANCED.slack) },
+    );
+    expect(await unowned.pi.tool("home_advanced")).toMatch(
+      /^not done: .*the daemon refuses .*\[owner\] slack_id/,
+    );
+    // an empty token file is a token the daemon refuses as missing
+    writeFileSync(
+      join(root, "config.toml"),
+      setTomlKey(
+        setTomlKey(configText(), "owner", "slack_id", "U0OWNER")!,
+        "slack.users",
+        "U0OWNER",
+        "octo",
+      )!,
+    );
+    writeFileSync(join(secretsDir, "slack_app_token"), "  \n");
+    const empty = await openHome(
+      realPort(() => [slackStep()]),
+      { select: picking(ADVANCED.slack) },
+    );
+    expect(await empty.pi.tool("home_advanced")).toMatch(
+      /^not done: .*slack_app_token is missing or empty/,
+    );
   });
 });
 
