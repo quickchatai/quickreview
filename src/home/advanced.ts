@@ -40,7 +40,11 @@ import { userAuthRecorded } from "../onboard/choices.js";
 import { APP_SLUG_STEP_ID, appSlugStep } from "../onboard/steps/appslug.js";
 import { releaseVersion } from "../onboard/steps/compose.js";
 import { GITHUB_ACCOUNT_STEP_ID } from "../onboard/steps/githubaccount.js";
-import { GITHUB_APP_STEP_ID, githubAppStep } from "../onboard/steps/githubapp.js";
+import {
+  GITHUB_APP_STEP_ID,
+  appCreationProblem,
+  githubAppStep,
+} from "../onboard/steps/githubapp.js";
 import { INGRESS_OPTIONS, INGRESS_STEP_ID, secretsDirFor } from "../onboard/steps/ingress.js";
 import { VM_INVENTORY_STEP_ID, vmInventoryStep } from "../onboard/steps/inventory.js";
 import { SSH_PREFLIGHT_STEP_ID, sshPreflightStep } from "../onboard/steps/ssh.js";
@@ -96,6 +100,9 @@ export interface AdvancedPort {
   checklist(log: (line: string) => void): AdvancedChecklist;
   /** The release a server deploys when the person names none: this app's. */
   release(): string;
+  /** Why this install cannot create a GitHub App, or null when it can; the
+   * App choice refuses with it before any step runs. Absent: it can. */
+  appCreation?(): string | null;
 }
 
 /** How Advanced asks: pi's select, and its input for a name or a hostname. */
@@ -216,6 +223,9 @@ export class HomeAdvanced {
   ): Promise<Array<{ id: string; input: Record<string, unknown> }> | string | null> {
     switch (r) {
       case "identity": {
+        // Refused before the App route's first step rewrites the config.
+        const cannot = port.appCreation?.() ?? null;
+        if (cannot !== null) return cannot;
         const go = await ask.select(
           "Use a GitHub App? It is created from your browser (one click on GitHub's page), installed on your repository, and auto-review then posts as its bot.",
           [CANCEL, "Create the App"],
@@ -417,5 +427,6 @@ export function composeAdvanced(o: {
   return {
     checklist: (log) => new OnboardingEngine(advancedRegistry({ env: o.env }), o.stepAdapters(log)),
     release: () => releaseVersion(o.root),
+    appCreation: () => appCreationProblem(),
   };
 }
