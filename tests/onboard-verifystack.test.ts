@@ -21,6 +21,7 @@ import {
 } from "../src/onboard/engine.js";
 import { healthUrl } from "../src/onboard/steps/compose.js";
 import { SECRET_FILES } from "../src/onboard/steps/githubapp.js";
+import { CHOICE_KEYS } from "../src/onboard/choices.js";
 import { INGRESS_CHOICE_KEY, setTomlKey } from "../src/onboard/steps/ingress.js";
 import {
   VERIFY_STACK_STEP_ID,
@@ -98,6 +99,8 @@ function harness(
     services?: Array<{ Service: string; State: string }>;
     health?: { status: number; body: string } | "refused";
     hookConfigStatus?: number;
+    /** The URL GitHub says it delivers this App's webhooks to. */
+    hookUrl?: string;
     deliveries?: Delivery[] | "error";
     /** The delivery log as GitHub pages it: page N+1 is linked from page N. */
     pages?: Delivery[][];
@@ -142,7 +145,9 @@ function harness(
       const status = o.hookConfigStatus ?? 200;
       return new Response(
         JSON.stringify(
-          status === 200 ? { url: "https://abc.trycloudflare.com/webhook" } : { message: "bad" },
+          status === 200
+            ? { url: o.hookUrl ?? "https://abc.trycloudflare.com/webhook" }
+            : { message: "bad" },
         ),
         { status },
       );
@@ -303,6 +308,46 @@ describe("all three layers green", () => {
     expect(result.checks.find((c) => c.name === "webhook-url")?.detail).toContain(
       "new.example.test",
     );
+  });
+
+  // MUTATION: check the fixed endpoint for "named" alone in pingLayer
+  // (src/onboard/steps/verifyup.ts) — this fails: a ping accepted at the old
+  // URL certifies the reserved ngrok domain the App does not deliver to.
+  it("refuses a successful old-endpoint ping when an ngrok reserved domain is selected", async () => {
+    const ngrok = {
+      services: [
+        { Service: "daemon", State: "running" },
+        { Service: "memory", State: "running" },
+        { Service: "tunnel-ngrok", State: "running" },
+      ],
+    };
+    seedChoices({
+      [INGRESS_CHOICE_KEY]: "ngrok",
+      [CHOICE_KEYS.ingressHostname]: "review.ngrok.app",
+      [CHOICE_KEYS.webhookUrl]: "https://review.ngrok.app/webhook",
+    });
+    const stale = await harness(ngrok).engine.runStep(VERIFY_STACK_STEP_ID);
+    expect(stale.ok).toBe(false);
+    const check = stale.checks.find((c) => c.name === "webhook-url");
+    expect(check?.ok).toBe(false);
+    expect(check?.detail).toContain("review.ngrok.app");
+    expect(stale.checks.some((c) => c.name === "ping-delivery")).toBe(false);
+
+    // The App delivering to the reserved domain is proven by its ping.
+    const current = await harness({
+      ...ngrok,
+      hookUrl: "https://review.ngrok.app/webhook",
+    }).engine.runStep(VERIFY_STACK_STEP_ID);
+    expect(current.ok, current.failures.join("; ")).toBe(true);
+
+    // ngrok with no reserved domain assigns its own address: nothing to compare.
+    seedChoices({
+      [INGRESS_CHOICE_KEY]: "ngrok",
+      [CHOICE_KEYS.ingressHostname]: null,
+      [CHOICE_KEYS.webhookUrl]: null,
+    });
+    const assigned = await harness(ngrok).engine.runStep(VERIFY_STACK_STEP_ID);
+    expect(assigned.ok, assigned.failures.join("; ")).toBe(true);
   });
 
   it("containers, health, and a ping GitHub says it delivered", async () => {

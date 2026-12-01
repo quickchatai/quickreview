@@ -208,7 +208,15 @@ export function verifyStackStep(opts: VerifyStackStepOptions = {}): OnboardingSt
             "private key must belong to the same App; re-run the github_app step",
     });
     if (config.status !== 200) return checks;
-    if (ingressOptionOf(ctx.choices)?.id === "named") {
+    // A fixed endpoint: a named tunnel's hostname, or an ngrok reserved domain
+    // (the ingress step records a hostname for ngrok only when one was given).
+    // Nothing re-points the App to one, so a ping is only proof at its URL.
+    const ingress = ingressOptionOf(ctx.choices)?.id;
+    const reserved = ctx.choices[CHOICE_KEYS.ingressHostname];
+    if (
+      ingress === "named" ||
+      (ingress === "ngrok" && typeof reserved === "string" && reserved !== "")
+    ) {
       const host =
         ctx.choices[CHOICE_KEYS.ingressHostname] ??
         readTomlKey(readConfigText(ctx.adapters) ?? "", "server", "hostname");
