@@ -628,10 +628,11 @@ function switchStillOff(ctx: StepContext): CheckResult {
 const forwardScript = (): string => join(appRoot(), "scripts", "companion-memory-forward.mjs");
 
 /** The two scripts, from the app's own package root (as `forwardScript`). */
-function defaultLoaders(root: string = appRoot()): {
+function defaultLoaders(): {
   provision: () => Promise<ProvisionModule>;
   matrix: () => Promise<MatrixModule>;
 } {
+  const root = appRoot();
   // Dynamic, by file URL, for the same reason src/tui/memforward.ts does it:
   // both scripts are dependency-free ESM outside tsconfig's include, and a
   // static import would either drag them into the build or fork their logic.
@@ -749,7 +750,8 @@ export function forwardFlags(ctx: StepContext): string {
  * `[tui] memory_container` names, else the compose memory sidecar, by the
  * TUI's rule (src/tui/route.ts): the `-memory-N` beside a compose `-daemon-N`,
  * else the bundled project's. Never the daemon's container, which runs no
- * engine on this route, as a config the fill step has not written yet says. */
+ * engine on this route (a config the fill step has not written yet names the
+ * daemon's default). */
 export function localMemoryContainer(facts: RemoteFacts): string {
   if (facts.memoryContainer !== facts.container) return facts.memoryContainer;
   return composeMemoryFor(facts.container) || COMPOSE_MEMORY_CONTAINER;
@@ -962,7 +964,7 @@ export function memoryStep(opts: MemoryStepOptions = {}): OnboardingStep {
     return read(answer);
   };
 
-  const loaders = (ctx: StepContext) => {
+  const loaders = () => {
     const fallback = defaultLoaders();
     return {
       provision: opts.loadProvision ?? fallback.provision,
@@ -1034,7 +1036,7 @@ export function memoryStep(opts: MemoryStepOptions = {}): OnboardingStep {
         // --- phase A: the root key (offline; needed before the daemon boots) ---
         const rootPath = join(secretsDir, ROOT_KEY_FILE);
         let rootKey = readSecretFile(rootPath);
-        const { provision, matrix } = loaders(ctx);
+        const { provision, matrix } = loaders();
         let prov: ProvisionModule;
         try {
           prov = await provision();
@@ -1269,7 +1271,7 @@ export function memoryStep(opts: MemoryStepOptions = {}): OnboardingStep {
         });
         return { ok: false, checks };
       }
-      const { matrix } = loaders(ctx);
+      const { matrix } = loaders();
       checks.push(
         ...(await matrixChecks(
           matrix,
