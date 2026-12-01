@@ -742,6 +742,75 @@ describe("a named note is created at exactly its address, or found there", () =>
     );
     expect(server.files.size).toBe(1);
   });
+
+  // The same read-back for an edit, the write beside it.
+  // MUTATION: return an edit's failure as it stands — the edit that landed
+  // reads as failed.
+  it("an edit whose answer was lost is read back: landed, absent, or unknown", async () => {
+    const storeOver = (fetchFn: HttpFetch) =>
+      new OpenVikingStore({
+        client: client(server, { fetchFn }).client,
+        now: () => new Date("2026-10-06T10:00:00Z"),
+      });
+    const isBatch = (url: string) => new URL(url).pathname === "/api/v1/content/batch-write";
+    const badGateway = () =>
+      json(502, { status: "error", error: { code: "BAD_GATEWAY", message: "forward dropped it" } });
+    expect((await store.apply({ op: "note", text: "#x first words" })).ok).toBe(true);
+    // A fresh store per read: `store` caches its sweep under the fixed clock.
+    const current = async () => refOf((await storeOver(server.fetch).read())[0]!);
+
+    // It committed, and the answer was lost.
+    let lose = true;
+    const losing: HttpFetch = async (url, init) => {
+      if (!lose || !isBatch(url)) return server.fetch(url, init);
+      lose = false;
+      await server.fetch(url, init);
+      const e = new Error("The operation was aborted due to timeout");
+      e.name = "TimeoutError";
+      throw e;
+    };
+    const landed = await storeOver(losing).apply({
+      op: "edit",
+      ...(await current()),
+      text: "#x second words",
+    });
+    expect(landed.ok).toBe(true);
+    expect(landed.message).toMatch(/a re-read confirmed it/);
+    expect([...server.files.values()]).toEqual(["#x second words\n"]);
+
+    // It did not commit, and the read-back says so.
+    const dropping: HttpFetch = (url, init) =>
+      isBatch(url) ? badGateway() : server.fetch(url, init);
+    const absent = await storeOver(dropping).apply({
+      op: "edit",
+      ...(await current()),
+      text: "#x third words",
+    });
+    expect(absent.ok).toBe(false);
+    expect(absent.message).toMatch(/still holds the bytes you read: nothing was written/);
+
+    // It did not commit, and the read-back fails too.
+    let wrote = false;
+    const blind: HttpFetch = (url, init) => {
+      if (isBatch(url)) {
+        wrote = true;
+        return badGateway();
+      }
+      return wrote && new URL(url).pathname === "/api/v1/content/read"
+        ? badGateway()
+        : server.fetch(url, init);
+    };
+    const unknown = await storeOver(blind).apply({
+      op: "edit",
+      ...(await current()),
+      text: "#x fourth words",
+    });
+    expect(unknown.ok).toBe(false);
+    expect(unknown.message).toMatch(
+      /the outcome is unknown: experiences\/\S+ could not be confirmed/,
+    );
+    expect([...server.files.values()]).toEqual(["#x second words\n"]);
+  });
 });
 
 // ---- 3. the ledger records what memory owes ----------------------------------

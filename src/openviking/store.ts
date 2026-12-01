@@ -1254,6 +1254,8 @@ export class OpenVikingStore implements MemoryStore {
     return this.create(body, category, name);
   }
 
+  /** Rewrite `id` under `expect`. A write whose answer proves nothing is
+   * read back, as `create` reads one back. */
   private async replace(id: string, body: string, expect: string): Promise<MemoryWriteResult> {
     const uri = this.uriOf(id);
     const res = await this.client.batchWrite({
@@ -1281,7 +1283,23 @@ export class OpenVikingStore implements MemoryStore {
         message: "refused: the entry changed since you read it — re-read it and retry",
       };
     }
-    return { ok: false, message: `memory write failed: ${res.message}` };
+    if (provenUnwritten(res)) return { ok: false, message: `memory write failed: ${res.message}` };
+    const outcome = await this.writeOutcome(uri, body, expect);
+    this.forget(id);
+    if (outcome === "landed") {
+      await this.mirrorTags(uri, body);
+      return {
+        ok: true,
+        message: `updated ${id} (its answer was lost — ${res.message}; a re-read confirmed it)`,
+      };
+    }
+    return {
+      ok: false,
+      message:
+        outcome === "absent"
+          ? `memory write failed: ${res.message} — ${id} still holds the bytes you read: nothing was written`
+          : `memory write failed: ${res.message} — the outcome is unknown: ${id} could not be confirmed either way; read it again before editing it`,
+    };
   }
 
   /**
