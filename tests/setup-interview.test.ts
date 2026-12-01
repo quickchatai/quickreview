@@ -716,16 +716,17 @@ describe("the commit hand-off (processProfileCommits)", () => {
     const id = requestOne();
     git(home(), "init", "-q");
     crossDevice.on = true;
-    let res;
-    try {
-      [res] = processProfileCommits({
-        stateHome: join(dir, "state"),
-        configHome: home(),
-        git: identityGit,
-      });
-    } finally {
-      crossDevice.on = false;
-    }
+    const [res] = (() => {
+      try {
+        return processProfileCommits({
+          stateHome: join(dir, "state"),
+          configHome: home(),
+          git: identityGit,
+        });
+      } finally {
+        crossDevice.on = false;
+      }
+    })();
     expect(res).toMatchObject({ id, state: "committed" });
     expect(res!.detail).not.toMatch(/index could not be refreshed/);
     // The commit is the index too: nothing is left staged against it — the
