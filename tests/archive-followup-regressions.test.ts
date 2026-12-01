@@ -46,6 +46,11 @@ vi.mock("node:fs/promises", async (original) => {
       if (race.noLinks) throw Object.assign(new Error("hard links unsupported"), { code: "EPERM" });
       return real.link(...args);
     },
+    open: async (...args: Parameters<typeof real.open>) => {
+      const fh = await real.open(...args);
+      if (String(args[0]) === race.target && args[1] === "wx") await arrive(args[0]);
+      return fh;
+    },
     lstat: async (...args: Parameters<typeof real.lstat>) => {
       try {
         return await real.lstat(...args);
@@ -91,6 +96,34 @@ it("keeps output that already sits at the target during no-hard-link placement",
   writeFileSync(target, "operator output");
   race.noLinks = true;
   expect(await renameNoReplace(source, target)).toBe("exists");
+  expect(readFileSync(target, "utf8")).toBe("operator output");
+  expect(readFileSync(source, "utf8")).toBe("archived bytes");
+  expect(existsSync(`${target}.place-partial`)).toBe(false);
+});
+
+it("never removes a file already at the no-hard-link staging name", async () => {
+  const dir = scratch(),
+    source = join(dir, "source"),
+    target = join(dir, "target"),
+    sibling = `${target}.place-partial`;
+  writeFileSync(source, "archived bytes");
+  writeFileSync(sibling, "operator output");
+  race.noLinks = true;
+  await expect(renameNoReplace(source, target)).rejects.toThrow(/already exists/);
+  expect(readFileSync(sibling, "utf8")).toBe("operator output");
+  expect(existsSync(target)).toBe(false);
+  expect(readFileSync(source, "utf8")).toBe("archived bytes");
+});
+
+it("never replaces a destination written after the no-hard-link absence check", async () => {
+  const dir = scratch(),
+    source = join(dir, "source"),
+    target = join(dir, "target");
+  writeFileSync(source, "archived bytes");
+  race.noLinks = true;
+  race.target = target;
+  expect(await renameNoReplace(source, target)).toBe("exists");
+  expect(race.arrived).toBe(true);
   expect(readFileSync(target, "utf8")).toBe("operator output");
   expect(readFileSync(source, "utf8")).toBe("archived bytes");
   expect(existsSync(`${target}.place-partial`)).toBe(false);

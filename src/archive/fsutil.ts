@@ -109,10 +109,14 @@ const NO_LINK = new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"]);
  * Move `from` to `to` WITHOUT replacing anything already at `to`: a hard link
  * (which fails on EEXIST), then the old name unlinked. Returns "exists" — with
  * `from` left in place — when `to` is taken. On a filesystem without hard
- * links it copies the verified source to a staging name, syncs it, renames
- * it into place if the destination is still absent, then removes the old name;
- * an existing destination is never replaced. A crash between the link and the unlink
- * leaves both names on one inode, which recovery's stray-partial sweep tidies.
+ * links it copies the verified source to a staging name it creates
+ * exclusively, syncs it, reserves `to` with an exclusive create, and renames
+ * the copy over that reservation only while it is still its own empty file;
+ * then it removes the old name. Neither a file already at the staging name
+ * nor one at `to` is ever removed or replaced. A crash between the link and
+ * the unlink leaves both names on one inode, which recovery's stray-partial
+ * sweep tidies; a crash between the reservation and its rename leaves an
+ * empty file at `to`, which no later placement replaces.
  */
 export async function renameNoReplace(from: string, to: string): Promise<"placed" | "exists"> {
   try {
@@ -121,35 +125,78 @@ export async function renameNoReplace(from: string, to: string): Promise<"placed
     const code = (err as NodeJS.ErrnoException).code ?? "";
     if (code === "EEXIST") return "exists";
     if (!NO_LINK.has(code)) throw err;
-    const source = await lstat(from);
-    const staging = placeStagingOf(to);
-    try {
-      await unlinkIfPresent(staging);
-      await copyFile(from, staging, constants.COPYFILE_EXCL);
-      await utimes(staging, source.atime, source.mtime);
-      await fsyncFile(staging);
-      if (
-        await lstat(to).then(
-          () => true,
-          (e: NodeJS.ErrnoException) => {
-            if (e.code === "ENOENT") return false;
-            throw e;
-          },
-        )
-      ) {
-        await unlinkIfPresent(staging);
-        return "exists";
-      }
-      await rename(staging, to);
-    } catch (e) {
-      await unlinkIfPresent(staging).catch(() => undefined);
-      throw e;
-    }
-    await unlink(from);
-    return "placed";
+    return placeByCopy(from, to);
   }
   await unlink(from);
   return "placed";
+}
+
+/** The link-less half of `renameNoReplace`. */
+async function placeByCopy(from: string, to: string): Promise<"placed" | "exists"> {
+  const source = await lstat(from);
+  const staging = placeStagingOf(to);
+  try {
+    await copyFile(from, staging, constants.COPYFILE_EXCL);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "EEXIST")
+      throw new Error(
+        `${staging} already exists — a placement never removes a file it did not create`,
+      );
+    await unlinkIfPresent(staging).catch(() => undefined);
+    throw e;
+  }
+  // `to` is published only over the empty file this call created there.
+  let reserved: FileIdentity | null = null;
+  const stillReserved = async (): Promise<boolean> => {
+    const now = await identityOrGone(to);
+    return now !== null && now.size === 0 && sameIdentity(reserved, now);
+  };
+  try {
+    await utimes(staging, source.atime, source.mtime);
+    await fsyncFile(staging);
+    reserved = await createEmpty(to);
+    if (reserved === null || !(await stillReserved())) {
+      await unlink(staging);
+      return "exists";
+    }
+    await rename(staging, to);
+    reserved = null;
+  } catch (e) {
+    await unlinkIfPresent(staging).catch(() => undefined);
+    if (reserved && (await stillReserved().catch(() => false)))
+      await unlinkIfPresent(to).catch(() => undefined);
+    throw e;
+  }
+  await unlink(from);
+  return "placed";
+}
+
+/** Create `path` as an empty file, exclusively: its identity, or null when
+ * something is already there. */
+async function createEmpty(path: string): Promise<FileIdentity | null> {
+  let fh;
+  try {
+    fh = await open(path, "wx");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "EEXIST") return null;
+    throw err;
+  }
+  try {
+    const st = await fh.stat();
+    return { dev: st.dev, ino: st.ino, size: st.size, mtimeMs: st.mtimeMs };
+  } finally {
+    await fh.close();
+  }
+}
+
+/** `identityOf`, with a missing path as null. */
+async function identityOrGone(path: string): Promise<FileIdentity | null> {
+  try {
+    return await identityOf(path);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw err;
+  }
 }
 
 /** A file's identity: a change in any of these between the hash and the
