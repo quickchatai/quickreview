@@ -44,8 +44,15 @@ function runWizard(
   opts: { env?: Record<string, string>; args?: string[] } = {},
 ): Promise<{ code: number; out: string }> {
   return new Promise((done, reject) => {
+    // QCR_CONFIG names a file that does not exist unless a test writes it, so
+    // the operator's own config never decides the route.
     const child = spawn("bash", [script, ...(opts.args ?? [])], {
-      env: { ...process.env, QC_SECRETS_DIR: dir, ...(opts.env ?? {}) },
+      env: {
+        ...process.env,
+        QC_SECRETS_DIR: dir,
+        QCR_CONFIG: join(dir, "config.toml"),
+        ...(opts.env ?? {}),
+      },
     });
     let out = "";
     child.stdout.on("data", (d) => (out += d));
@@ -405,6 +412,44 @@ describe("wizard UX conventions survive the shape split", () => {
       "server falls back to auth_mode=dev and per-user confinement is NOT enforced",
     );
     expect(out).toContain("NEVER put the COMPANION key here");
+  });
+});
+
+// `[github] auth = "user"` is the own-account route: the person's token in
+// github_token, polling only, no App and no webhook. The wizard asks for none
+// of the App's secrets there and judges the set by github_token alone.
+//
+// MUTATION: make `required` always (app_id app.pem webhook_secret) — the
+// first case reports "still missing: app_id" and fails.
+describe('the own-account route ([github] auth = "user")', () => {
+  const userConfig = (): void =>
+    writeFileSync(
+      join(dir, "config.toml"),
+      `[github]\nrepo = "o/r"\nauth = "user" # own account\n`,
+    );
+
+  it("passes with github_token and the embeddings key, asking for no App secret or shape", async () => {
+    userConfig();
+    writeFileSync(join(dir, "github_token"), "gho_" + "a".repeat(36));
+    // stdin: skip the model key, paste the embeddings key, skip both openviking keys.
+    const { code, out } = await runWizard("\nsk-embeddings-only-0123456789\n\n\n");
+    expect(out).toContain("openai_embeddings_api_key saved");
+    expect(out).toContain("all required secrets in place for the own-account route");
+    expect(out).not.toContain("still missing");
+    expect(out).not.toContain("app_id — the numeric GitHub App ID");
+    expect(out).not.toContain("app.pem — the GitHub App private key");
+    expect(out).not.toContain("choose [1/2]");
+    expect(code).toBe(0);
+    expect(existsSync(join(dir, "deploy_shape"))).toBe(false);
+  });
+
+  it("names github_token, and the command that writes it, when it is missing", async () => {
+    userConfig();
+    const { code, out } = await runWizard("\n\n\n\n");
+    expect(code).toBe(1);
+    expect(out).toContain("still missing: github_token");
+    expect(out).not.toContain("still missing: app_id");
+    expect(out).toContain("qcr github-token sync");
   });
 });
 
