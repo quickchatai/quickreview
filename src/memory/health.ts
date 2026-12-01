@@ -523,39 +523,43 @@ export class MemoryHealthMonitor {
       this.log("memory health: beforeProbe threw (probing anyway)", err);
     }
     const started = this.now().getTime();
-    const answers = await Promise.all(
-      CREDENTIALS.map(async (name): Promise<[CredentialName, ProbeAnswer]> => {
+    // Each credential's answer is recorded the moment it arrives, so a
+    // request recorded after it (a newer verdict on the same key) is never
+    // overwritten while the other credential's probe is still out.
+    await Promise.all(
+      CREDENTIALS.map(async (name): Promise<void> => {
+        let answer: ProbeAnswer;
         try {
-          return [name, await this.deps.probes[name]()];
+          answer = await this.deps.probes[name]();
         } catch (err) {
-          return [
-            name,
-            {
-              result: "unreachable",
-              status: 0,
-              code: "transport",
-              ms: 0,
-              detail: err instanceof Error ? err.message : String(err),
-            },
-          ];
+          answer = {
+            result: "unreachable",
+            status: 0,
+            code: "transport",
+            ms: 0,
+            detail: err instanceof Error ? err.message : String(err),
+          };
         }
+        this.recordProbe(name, answer, this.now().getTime());
       }),
     );
     const t = this.now().getTime();
     this.probedOnce = true;
     this.lastProbeAt = t;
     this.lastProbeMs = t - started;
-    for (const [name, answer] of answers) {
-      this.creds[name] = { ...answer, at: new Date(t).toISOString(), source: "probe" };
-      if (answer.result !== "absent") {
-        this.count("probe", answer.result === "ok" ? "ok" : isAuthResult(this.creds[name]) ? "auth" : "failed");
-      }
-      if (name === "daemon" && answer.result === "ok") this.lastOkAt = t;
-      if (isProbeFailure(answer.result)) {
-        this.noteError(t, `probe:${name}`, answer.status, answer.code, answer.detail ?? answer.result);
-      }
-    }
     this.evaluate();
+  }
+
+  /** One credential's probe answer, at the time it arrived. */
+  private recordProbe(name: CredentialName, answer: ProbeAnswer, t: number): void {
+    this.creds[name] = { ...answer, at: new Date(t).toISOString(), source: "probe" };
+    if (answer.result !== "absent") {
+      this.count("probe", answer.result === "ok" ? "ok" : isAuthResult(this.creds[name]) ? "auth" : "failed");
+    }
+    if (name === "daemon" && answer.result === "ok") this.lastOkAt = t;
+    if (isProbeFailure(answer.result)) {
+      this.noteError(t, `probe:${name}`, answer.status, answer.code, answer.detail ?? answer.result);
+    }
   }
 
   /** One of the daemon's own requests (the client's `onRequest`). */
@@ -785,6 +789,7 @@ export class MemoryHealthMonitor {
     const open = this.incident ?? this.storedIncident;
     if (
       open &&
+      this.servingRecoveredFor(open) &&
       (s === "healthy" ||
         (s === "degraded" &&
           this.answeredSince(open) &&
@@ -806,6 +811,18 @@ export class MemoryHealthMonitor {
     // restarted more often than the ticket age would never get one at all).
     // `unknown` decides nothing either: a boot inside an incident keeps it on
     // file.
+  }
+
+  /** May `open` close as far as search is concerned? A `down` incident that
+   * began before this boot may have been a search outage, and the
+   * not-serving clock restarted with the daemon: with serving measured, only
+   * a measured `ok: true` proves search recovered. An incident this process
+   * opened carries its own not-serving clock, so it needs nothing more. */
+  private servingRecoveredFor(open: MemoryIncident): boolean {
+    if (!this.deps.serving || open.kind !== "down") return true;
+    const since = Date.parse(open.since);
+    const inherited = Number.isNaN(since) || since < this.bootAt;
+    return !inherited || this.servingOk === true;
   }
 
   /** Does either credential's latest probe read a failure? An answer on the
@@ -875,7 +892,9 @@ export class MemoryHealthMonitor {
   /** Who sees an incident, and how often the wake repeats — from the settings
    * in force, never a fixed promise. */
   private whoSees(): string {
-    return `A person sees this on the TUI board and in \`qcr status\` (status.json \`memory\`), and the TUI files a tracker ticket once the incident is older than \`[memory] incident_ticket_after_min\`. Re-raised every ${fmtDuration(this.rewakeMs)} while it lasts.`;
+    // The TUI files a ticket only into a wayfinder tracker (its own `[sink]`),
+    // which this daemon cannot see — so the ticket is stated as conditional.
+    return `A person sees this on the TUI board and in \`qcr status\` (status.json \`memory\`); where the TUI has a wayfinder issue tracker (\`[sink] kind = "wayfinder"\`), it also files a tracker ticket once the incident is older than \`[memory] incident_ticket_after_min\`. Re-raised every ${fmtDuration(this.rewakeMs)} while it lasts.`;
   }
 
   private downWakes(t: number): void {
