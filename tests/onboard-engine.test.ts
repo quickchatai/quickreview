@@ -275,6 +275,52 @@ describe("persistence", () => {
   });
 });
 
+describe("two checklists over one file", () => {
+  // The home's switch-on and Advanced each build their own engine over the
+  // same checklist, and a switch-on step (the bring-up) can run for minutes
+  // while Advanced records a choice and a step of its own.
+  const done = async () => ({ ok: true, checks: [] });
+  const chooser: OnboardingStep = {
+    id: "chooser",
+    title: "chooser",
+    explain: "x",
+    order: 10,
+    run: async (ctx) => {
+      ctx.recordChoice("route", "server");
+      return { ok: true, checks: [] };
+    },
+    verify: done,
+  };
+
+  // MUTATION: drop this.sync() from save() in packages/pi-plugin/src/setupchecklist.ts — this fails.
+  it("a save keeps what the other recorded while this one's step ran", async () => {
+    let release!: () => void;
+    const slow: OnboardingStep = {
+      id: "slow",
+      title: "slow",
+      explain: "x",
+      order: 20,
+      run: () =>
+        new Promise((r) => {
+          release = () => r({ ok: true, checks: [] });
+        }),
+      verify: done,
+    };
+    const switchOn = new OnboardingEngine([chooser, slow], fakeAdapters());
+    const advanced = new OnboardingEngine([chooser, slow], fakeAdapters());
+    const running = switchOn.runStep("slow");
+    expect((await advanced.runStep("chooser")).ok).toBe(true);
+    release();
+    expect((await running).ok).toBe(true);
+    const file = readChecklist(stateDir)!;
+    expect(file.choices.route).toBe("server");
+    expect(file.steps.chooser?.status).toBe("done");
+    expect(file.steps.slow?.status).toBe("done");
+    // The in-memory view took it in too.
+    expect(switchOn.choices().route).toBe("server");
+  });
+});
+
 describe("kill / resume re-verification", () => {
   it("a new engine over the same state dir re-verifies a claimed-done step; reality changed ⇒ demoted", async () => {
     await engine().runStep(PREFLIGHT_STEP_ID);
