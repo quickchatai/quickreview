@@ -515,7 +515,14 @@ export function profileApply(
       errors: [`${where.dir} cannot be read: ${String(err)} — nothing was changed`],
     };
   }
-  const edited = editLensTables(before === "" ? newProfileText(DEFAULT_BASE) : before, changes);
+  // A profile.toml written from nothing extends the shipped base — unless the
+  // profile already loads without one (an addenda pack): it keeps its own
+  // inheritance, never a new base with that base's posting and ecosystem.
+  const keepsBase = before === "" && where.exists && checkProfile(home, profile).ok;
+  const edited = editLensTables(
+    before === "" ? newProfileText(keepsBase ? null : DEFAULT_BASE) : before,
+    changes,
+  );
   if (!edited.ok) return { ok: false, errors: [`${where.dir}/${PROFILE_FILE}: ${edited.error}`] };
   if (edited.text !== before) files[PROFILE_FILE] = edited.text;
   if (files[DRAFTED_GUIDE_FILE] === guideBefore) delete files[DRAFTED_GUIDE_FILE];

@@ -357,6 +357,31 @@ describe("profile write tools: validate, diff, commit", () => {
     expect(existsSync(join(dir, "state", INTERVIEW_FILE))).toBe(false);
   });
 
+  // MUTATION: always seed an absent profile.toml with
+  // newProfileText(DEFAULT_BASE) in profileApply — this fails.
+  it("a profile that loads with no profile.toml keeps its base: the write adds no extends", () => {
+    liveConfig("acme");
+    write(join(profileDir("acme"), "addenda", ".gitkeep"), "");
+    const before = engine().profileValidate();
+    if (!("check" in before) || !before.check.ok) throw new Error("expected a loading profile");
+    expect(before.check.summary.chain.map((l) => l.name)).toEqual(["acme"]);
+    const r = applied(
+      engine().profileApply({
+        priorities: answers({ security: "critical" }),
+        goals: "g",
+        write: true,
+      }),
+    );
+    expect(r.created).toBe(false);
+    const text = readFileSync(join(profileDir("acme"), "profile.toml"), "utf8");
+    expect(text).not.toMatch(/^extends/m);
+    expect(text).toContain("[lenses.pass-security]");
+    const after = engine().profileValidate();
+    if (!("check" in after) || !after.check.ok) throw new Error("expected a loading profile");
+    expect(after.check.summary.chain.map((l) => l.name)).toEqual(["acme"]);
+    expect(after.check.summary.posting).toEqual(before.check.summary.posting);
+  });
+
   it("a write is refused until the four points are covered: every concern and the goals", () => {
     liveConfig("acme");
     const r = engine().profileApply({ priorities: { security: "critical" }, write: true });

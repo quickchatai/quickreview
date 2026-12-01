@@ -330,13 +330,14 @@ const sameTables = (a: Record<string, RawLensTable>, b: Record<string, RawLensTa
   return norm(a) === norm(b);
 };
 
-/** A new profile.toml: extends a base, says why it exists. */
-export function newProfileText(base: string): string {
+/** A new profile.toml: says why it exists, and extends `base` — or nothing,
+ * for a profile that already loads as a base of its own. */
+export function newProfileText(base: string | null): string {
   return (
     "# The repo profile setup writes. The [lenses.<pass>] tables are\n" +
     "# kept in step with the setup interview by `setup_profile_apply`; edit\n" +
     "# anything by hand too, then check it with `qcr setup validate`.\n" +
-    `extends = ${JSON.stringify(base)}\n`
+    (base === null ? "" : `extends = ${JSON.stringify(base)}\n`)
   );
 }
 
