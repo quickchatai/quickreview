@@ -528,10 +528,21 @@ describe("the scan container's argv", () => {
     expect(() => loginInPi("x'; rm -rf /")).toThrow(/provider/);
   });
 
-  it("`qcr scan login` with the companion running: pi inside the companion", async () => {
+  // The running companion is the release image, which carries no pi on the
+  // PATH (docker/Dockerfile asserts that): the login runs the image's one pi.
+  // MUTATION: build the exec route's script with `loginInPi(provider)` — this fails.
+  it("`qcr scan login` with the companion running: the release image's own pi inside the companion", async () => {
     const r = await scanLoginRoute(companionDocker("true"), SANDBOX, companionOf);
     expect(r.route).toBe("exec");
-    expect(r.argv).toEqual(["exec", "-it", "qcr-companion", ...LOGIN]);
+    expect(r.argv).toEqual([
+      "exec",
+      "-it",
+      "qcr-companion",
+      ...loginInPi(undefined, "/opt/qcr/node_modules/.bin/pi"),
+    ]);
+    expect(r.argv.at(-1)).toMatch(
+      /tmux new-session -d -s "\$s" \/opt\/qcr\/node_modules\/\.bin\/pi /,
+    );
     expect(r.say).toMatch(/running/);
     expect(r.say).toMatch(/qcr-companion/);
   });
