@@ -395,6 +395,10 @@ export function jsonlHasMarker(file: string, marker: string): boolean {
 
 const POST_RE = /(?:^|[\s/;&|(])(post-review|approve-pr|reply-thread)\.sh(?:\s|$)/;
 
+/** The line scripts/commit-verdict.sh prints once it has published a verdict,
+ * alone on its line: a read of the script shows it only inside its `echo`. */
+const VERDICT_PUBLISHED_RE = /^commit-verdict: published verdict\/\S+$/m;
+
 /** What the daemon wants to know of the session's work: a verdict committed, a
  * post made, and whether the model's last answer was the provider's failure.
  * Observed off the session's events, the way the supervisor reads a round's
@@ -455,7 +459,10 @@ class RoundWatch {
     const command = this.commands.get(id);
     this.commands.delete(id);
     if (command === undefined || event["isError"] !== false) return;
-    if (COMMIT_VERDICT_RE.test(command)) {
+    // A command that names the script and succeeded may only have read it: a
+    // verdict is written when the script's output says it published one.
+    const output = textOf((event["result"] as { content?: unknown } | null | undefined)?.content);
+    if (COMMIT_VERDICT_RE.test(command) && VERDICT_PUBLISHED_RE.test(output)) {
       this.verdictWritten = true;
       this.report("verdict_written", {});
     }

@@ -381,6 +381,26 @@ describe("a round at birth", () => {
     expect(jsonlHasMarker(file, marker)).toBe(true);
   });
 
+  // A read of the script names it and succeeds; the script says it published
+  // a verdict only when it did.
+  // MUTATION: report verdict_written for any successful command that names
+  // commit-verdict.sh (drop the published-line test in RoundWatch) — the read
+  // below reports a verdict nobody wrote, and this fails.
+  it("a command that only reads the verdict script writes no verdict, and none is reported", async () => {
+    const { code } = await round(
+      "ROUND ORDER for PR 7\n",
+      // its last lines: the move, and the `echo` of the published line
+      script([bash("tail -n 2 scripts/commit-verdict.sh"), say("round done")]),
+    );
+    expect(code).toBe(EXIT.ok);
+    // the read ran: its output is the script's own text
+    const file = join(world.sessionDir, jsonl()[0]!);
+    expect(readFileSync(file, "utf8")).toContain('echo \\"commit-verdict: published verdict/$NAME');
+    expect(daemon.kinds()).not.toContain("verdict_written");
+    expect(daemon.of("done")[0]!.body).toMatchObject({ verdict_written: false });
+    expect(existsSync(join(world.root, "verdict", "pr-7-round-1.json"))).toBe(false);
+  });
+
   it("hands the model's bash the post shims' IPC names, and nothing of a GitHub token", async () => {
     const { code } = await round(
       "ORDER\n",
