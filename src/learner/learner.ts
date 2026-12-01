@@ -519,7 +519,8 @@ export class Learner {
     };
     run("fates", () => mineFates(this.store, since));
     // The ledger before the tagged comments: a [feedback] comment the ledger
-    // holds is a `feedback_comment`; only a drained one is a `tagged_comment`.
+    // holds is a `feedback_comment`; only one the sweep alone captured is a
+    // `tagged_comment`.
     run("feedback", () => mineFeedback(this.store, since));
     run("tagged comments", () => mineTaggedComments(this.store, since));
     run("human recall", () => mineHumanRecall(this.store, since, this.deps.botLogin));

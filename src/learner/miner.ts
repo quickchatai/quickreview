@@ -29,10 +29,12 @@
 //       answered (dont-raise); a set-aside review, a merge over a block and a
 //       withdrawn trigger are WHOLE-REVIEW signals (`review.*` classes),
 //       counted per review and never smeared over a lens.
-//   tagged pr_comments                 a `[feedback]` comment a drain dropped
-//       (the reconcile sweep keeps its text in `pr_comments` with `tagged = 1`
-//       but deliberately never a ledger row) — the same ref as the ledger's,
-//       so one comment is one candidate whichever route saw it.
+//   tagged pr_comments                 a `[feedback]` comment the ledger has
+//       no row for — the webhook never delivered it (a drain dropped it, the
+//       daemon was down, or the install only polls), and the reconcile sweep
+//       keeps its text in `pr_comments` with `tagged = 1` but deliberately
+//       never a ledger row — the same ref as the ledger's, so one comment is
+//       one candidate whichever route saw it.
 //   recall (look-for)                  a human REQUEST_CHANGES review, or a
 //       human root inline comment, on a PR whose standing bot verdict before
 //       it was APPROVE (not the PR's author; a recheck's flip to
@@ -543,7 +545,7 @@ export function reviewFateCandidates(
   return out;
 }
 
-// ---- 2. the feedback ledger, and the [feedback] comments a drain dropped -------
+// ---- 2. the feedback ledger, and the [feedback] comments only the sweep captured
 
 interface SignalRow {
   id: number;
@@ -592,7 +594,7 @@ function feedbackCommentDraft(
     summary: oneLine(
       `PR #${c.pr}: a human [feedback] comment${f ? ` on the ${findingPhrase(f)}` : c.in_reply_to_id !== null ? ` replying to bot comment ${c.in_reply_to_id}` : ""}${
         c.kind === "tagged_comment"
-          ? " (dropped during a drain; recovered by the comment sweep)"
+          ? " (captured by the comment sweep; the feedback ledger has no row for it)"
           : ""
       }`,
     ),

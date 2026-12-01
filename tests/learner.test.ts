@@ -2,7 +2,7 @@
 //
 //   * a deterministic miner fills `lesson_candidates` from the human fates
 //     (the outcome capture), the feedback ledger (and the [feedback] comments
-//     a drain dropped), and the recall sources — post-merge commits that touch
+//     only the comment sweep captured), and the recall sources — post-merge commits that touch
 //     a bot-approved PR's lines, human REQUEST_CHANGES / root comments on
 //     lines the bot approved, recheck APPROVE → REQUEST_CHANGES flips (as
 //     candidates only: gated on a standing APPROVE, one per (PR, head), worded
@@ -368,7 +368,7 @@ describe("the miner — human fates", () => {
   });
 });
 
-describe("the miner — the feedback ledger and drained [feedback] comments", () => {
+describe("the miner — the feedback ledger and the [feedback] comments only the sweep captured", () => {
   it("a [feedback] reply carries its finding's class; whole-review signals are review.* and never a lens's", async () => {
     const h = harness();
     h.pr(20);
@@ -440,7 +440,7 @@ describe("the miner — the feedback ledger and drained [feedback] comments", ()
     expect(JSON.parse(c!.evidence)).toEqual(["pr:22", "review:8002"]);
   });
 
-  it("a [feedback] comment a drain dropped (pr_comments tagged=1, no ledger row) is mined once — and one the ledger has is not doubled", async () => {
+  it("a [feedback] comment only the comment sweep captured (pr_comments tagged=1, no ledger row) is mined once — and one the ledger has is not doubled", async () => {
     const h = harness();
     h.pr(21);
     h.comment({
@@ -465,13 +465,18 @@ describe("the miner — the feedback ledger and drained [feedback] comments", ()
       ["feedback-comment:review_comment:9101", "feedback_comment"],
       ["feedback-comment:review_comment:9100", "tagged_comment"],
     ]);
-    expect(rows[1]!.summary).toContain("dropped during a drain");
+    // The record shows the sweep captured it and the ledger has no row — not
+    // why (a drain, the daemon down, a polling-only install): no drain is claimed.
+    expect(rows[1]!.summary).toContain(
+      "(captured by the comment sweep; the feedback ledger has no row for it)",
+    );
+    expect(rows[1]!.summary).not.toContain("drain");
     // the ledger's draft keeps precedence on every later mine too: the relink
-    // never rewrites it with the tagged route's drain wording
-    expect(rows[0]!.summary).not.toContain("dropped during a drain");
+    // never rewrites it with the tagged route's wording
+    expect(rows[0]!.summary).not.toContain("comment sweep");
     const again = await h.learner.mine();
     expect(again.relinked).toBe(0);
-    expect(h.learner.allCandidates()[0]!.summary).not.toContain("dropped during a drain");
+    expect(h.learner.allCandidates()[0]!.summary).not.toContain("comment sweep");
   });
 });
 
