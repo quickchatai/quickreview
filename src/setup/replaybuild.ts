@@ -22,15 +22,7 @@
 // Builds land in `<state home>/replay/agents/<side>/`, the old side's config
 // home in `<state home>/replay/home/old/`; both are rebuilt on every preview
 // and start, so a replay always reads the profiles as they are.
-import {
-  cpSync,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  realpathSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { parseConfig, type Config } from "../config.js";
 import { ecosystemFor, type Ecosystem } from "@quickchatai/pi-quickreview/src/ecosystem.js";
@@ -60,7 +52,7 @@ import {
 } from "@quickchatai/pi-quickreview/src/profiles.js";
 import { latestBaseline, readBaselines, type ProfileBaseline } from "./baselines.js";
 import type { Refusal, StateFs } from "./engine.js";
-import { checkProfile, unlinkWritePath } from "./profile.js";
+import { checkProfile, copyTree, unlinkWritePath } from "./profile.js";
 import type { SideName } from "./replay.js";
 import { profileStatus } from "./tuning.js";
 
@@ -268,13 +260,14 @@ function restoreBaseline(
     assertPathSegment("profile", b.profile);
     rmSync(out, { recursive: true, force: true });
     mkdirSync(out, { recursive: true });
-    // The copy keeps links, and a copied link still points into the LIVE
-    // tree (a profile directory linked into the operator's dotfiles), so
-    // every link on the path of a restoring write is cut first — the same
-    // hazard, and the same guard, as `checkStaged`.
+    // The copy keeps links: one that led inside profiles/ leads to the same
+    // place in the copy (`copyTree`), one that leads out of it (a profile
+    // directory linked into the operator's dotfiles) still points into the
+    // LIVE tree, so every link on the path of a restoring write is cut first
+    // — the same hazard, and the same guard, as `checkStaged`.
     const real = join(configHome(deps.env), PROFILES_DIR);
     const root = join(out, PROFILES_DIR);
-    if (existsSync(real)) cpSync(realpathSync(real), root, { recursive: true });
+    if (existsSync(real)) copyTree(realpathSync(real), root, [real]);
     const dir = join(root, b.profile);
     for (const w of unwind) {
       if (!w.existed) {

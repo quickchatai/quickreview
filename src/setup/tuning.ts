@@ -31,6 +31,7 @@ import {
   PROFILE_GUIDE_MAX_CHARS,
   STYLE_LENS,
 } from "@quickchatai/pi-quickreview/src/lenstuning.js";
+import { leakChecker, readDigest } from "./history.js";
 import { lineDiff } from "./portrait.js";
 import {
   parsePinProposals,
@@ -459,6 +460,32 @@ export function profileApply(
         `\`style_guide\` must be markdown text of at most ${PROFILE_GUIDE_MAX_CHARS} characters, or null`,
       ],
     };
+  }
+
+  // New emphasis and a drafted guide land in the profile, which leaves the
+  // state home: checked against the review history digest the way the themes
+  // and the portrait narrative are — no raw comment, no comment author.
+  const supplied: Array<[string, string]> = [
+    ...Object.entries(em.emphasis).flatMap(([lens, text]): Array<[string, string]> =>
+      text === null ? [] : [[`emphasis for ${lens}`, text]],
+    ),
+    ...(typeof guide === "string" ? [["the style guide", guide] as [string, string]] : []),
+  ];
+  if (supplied.length > 0) {
+    const digest = readDigest(deps.state);
+    if (digest.state === "unreadable") {
+      return {
+        ok: false,
+        errors: [
+          `${digest.error} — new emphasis or a style guide cannot be checked for raw review comments until it is pulled again`,
+        ],
+      };
+    }
+    if (digest.state === "ok") {
+      const leaksOf = leakChecker(digest.digest);
+      const leaks = supplied.flatMap(([what, text]) => leaksOf(text).map((l) => `${what} ${l}`));
+      if (leaks.length > 0) return { ok: false, errors: leaks };
+    }
   }
 
   // The answers so far: the record's (same profile only), then this call's.

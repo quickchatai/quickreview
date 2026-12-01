@@ -40,6 +40,7 @@ import {
   loadProfileAddenda,
   loadProfileLensTuning,
 } from "@quickchatai/pi-quickreview/src/profiles.js";
+import { DIGEST_KIND, DIGEST_VERSION, type ReviewHistoryDigest } from "../src/reviewhistory.js";
 import { notYetTrackerSink, stateHomeFs } from "../src/setup/adapters.js";
 import { processProfileCommits, refusePath, type GitRun } from "../src/setup/configcommit.js";
 import { SetupEngine, type Refusal } from "../src/setup/engine.js";
@@ -51,6 +52,7 @@ import {
   PRIORITY_SETTINGS,
   type Priority,
 } from "../src/setup/interview.js";
+import { HISTORY_DIGEST_FILE } from "../src/setup/history.js";
 import { describeSummary, editLensTables } from "../src/setup/profile.js";
 import { PIN_PROPOSALS_FILE, parsePinProposals } from "../src/setup/pins.js";
 import { INTERVIEW_FILE, type ApplyResult } from "../src/setup/tuning.js";
@@ -321,6 +323,82 @@ describe("a profile the interview wrote, resolved the way the daemon resolves it
     expect(tuned("acme").lenses?.["pass-style"]?.guide).toBeUndefined();
   });
 
+  // MUTATION: drop the history leak check from profileApply — this fails.
+  it("new emphasis or a drafted guide that quotes a raw review comment or names its author is refused — the profile leaves the state home", () => {
+    const raw =
+      "Please always wrap payment writes in a database transaction so a crash never leaves half a charge.";
+    const digest: ReviewHistoryDigest = {
+      kind: DIGEST_KIND,
+      version: DIGEST_VERSION,
+      repo: "example-org/example-app",
+      generated_at: "2026-09-29T09:00:00.000Z",
+      window: { since: "2026-03-29T09:00:00.000Z", until: "2026-09-29T09:00:00.000Z", months: 6 },
+      human: {
+        prs_enumerated: 1,
+        prs_scanned: 1,
+        prs_missing: 0,
+        truncated: false,
+        comments: [
+          {
+            pr: 12,
+            merged_at: null,
+            kind: "inline",
+            state: "CHANGES_REQUESTED",
+            path: "pay/charge.py",
+            author: "rev-alpha",
+            body: raw,
+          },
+        ],
+      },
+      rounds: [],
+      feedback: [],
+      problems: [],
+    };
+    const state = stateHomeFs(join(dir, "state"));
+    state.write(HISTORY_DIGEST_FILE, JSON.stringify(digest));
+    const quoting = engine(null, state).profileApply({
+      priorities: answers(),
+      goals: "g",
+      emphasis: {
+        "pass-data-safety":
+          "Always wrap payment writes in a database transaction so a crash never.",
+      },
+    });
+    expect(quoting.ok).toBe(false);
+    if (!quoting.ok)
+      expect(quoting.errors).toEqual([
+        expect.stringMatching(/^emphasis for pass-data-safety quotes a raw review comment/),
+      ]);
+    const naming = engine(null, state).profileApply({
+      priorities: answers(),
+      goals: "g",
+      style_guide: "# Style\n- As rev-alpha says, one transaction per charge.\n",
+      write: true,
+    });
+    expect(naming.ok).toBe(false);
+    if (!naming.ok)
+      expect(naming.errors).toEqual([
+        expect.stringMatching(/^the style guide names a comment author \(rev-alpha\)/),
+      ]);
+    expect(existsSync(profileDir("acme"))).toBe(false);
+    // The same guide in the companion's own words is written.
+    applied(
+      engine(null, state).profileApply({
+        priorities: answers(),
+        goals: "g",
+        style_guide: "# Style\n- One transaction around every charge.\n",
+        write: true,
+      }),
+    );
+    // A digest that cannot be read leaves the new text unchecked: refused.
+    state.write(HISTORY_DIGEST_FILE, "{ torn");
+    const unknown = engine(null, state).profileApply({
+      emphasis: { "pass-data-safety": "Tenant data never crosses accounts." },
+    });
+    expect(unknown.ok).toBe(false);
+    if (!unknown.ok) expect(unknown.errors.join("\n")).toMatch(/cannot be checked/);
+  });
+
   it("re-tuning back to normal clears what the table wrote and keeps every other byte", () => {
     write(
       join(profileDir("acme"), "profile.toml"),
@@ -484,6 +562,68 @@ describe("profile write tools: validate, diff, commit", () => {
       expect(unreadable.check.errors.join("\n")).toMatch(/cannot read .*threat-model\.md/);
   });
 
+  // MUTATION: apply the family overlays over `parseConfig("")` again instead
+  // of the live config — this fails.
+  it("the family overlays run over the LIVE config: a profile that clashes with config.toml's [security] does not validate, nor stage", () => {
+    write(
+      join(home(), "config.toml"),
+      'dry_run = true\n\n[review]\nprofile = "acme"\n\n[security]\nonly = true\n',
+    );
+    write(
+      join(profileDir("acme"), "profile.toml"),
+      'extends = "default"\n[state_machines]\nonly = true\n',
+    );
+    const r = engine().profileValidate();
+    if (!("check" in r)) throw new Error("expected a check");
+    expect(r.check.ok).toBe(false);
+    if (!r.check.ok)
+      expect(r.check.errors.join("\n")).toMatch(
+        /\[security\] only and \[state_machines\] only are both true/,
+      );
+    // A staged write sees the same live config, not the scratch home's none.
+    const staged = engine().profileApply({ priorities: { security: "critical" } });
+    expect(staged.ok).toBe(false);
+    if (!staged.ok)
+      expect(staged.errors.join("\n")).toMatch(/\[security\] only and \[state_machines\] only/);
+    // The same profile under a live config with no [security] only loads.
+    liveConfig("acme");
+    const fine = engine().profileValidate();
+    if (!("check" in fine)) throw new Error("expected a check");
+    expect(fine.check.ok).toBe(true);
+  });
+
+  it("a live config that does not load is the answer, never the shipped defaults in its place", () => {
+    write(
+      join(home(), "config.toml"),
+      '[review]\nprofile = "acme"\n\n[ingress]\nshape = "pigeon"\n',
+    );
+    write(join(profileDir("acme"), "profile.toml"), 'extends = "default"\n');
+    const r = engine().profileValidate();
+    if (!("check" in r)) throw new Error("expected a check");
+    expect(r.check.ok).toBe(false);
+    if (!r.check.ok) expect(r.check.errors.join("\n")).toMatch(/config\.toml does not load/);
+  });
+
+  // MUTATION: list only `heuristics.paths` and `heuristics.addedLines` in
+  // checkProfile's summary — this fails.
+  it("the summary names every lens the heuristics extend, removed-line and config-line probes included", () => {
+    liveConfig("acme");
+    write(join(profileDir("acme"), "profile.toml"), 'extends = "default"\n');
+    write(
+      join(profileDir("acme"), "heuristics.toml"),
+      "[pass-sec-authn-coverage]\nremoved_lines = ['@login_required']\n\n" +
+        "[pass-sec-infra]\nconfig_lines = ['AuthType:\\s*NONE']\n\n" +
+        "[pass-security]\npaths = ['(^|/)settings[^/]*\\.py$']\n",
+    );
+    const r = engine().profileValidate();
+    if (!("check" in r) || !r.check.ok) throw new Error("expected a passing check");
+    expect(r.check.summary.heuristics).toEqual([
+      "pass-sec-authn-coverage",
+      "pass-sec-infra",
+      "pass-security",
+    ]);
+  });
+
   it("status says setup is owed while no profile of the install's own is in use", () => {
     liveConfig("");
     const none = engine().profileStatus();
@@ -546,6 +686,36 @@ describe("profile write tools: validate, diff, commit", () => {
     symlinkSync("..", join(profileDir("other"), "loop"));
     const r = applied(engine().profileApply({ priorities: { security: "critical" } }));
     expect(r.written).toBe(false);
+  });
+
+  // MUTATION: drop the re-pointing walk from copyTree (a bare cpSync) — this fails.
+  it("staging an unrelated edit keeps a style guide linked inside its own profile: the link resolves in the scratch copy", () => {
+    liveConfig("acme");
+    const guided = 'extends = "default"\n\n[lenses.pass-style]\nguide = "style-guide.md"\n';
+    const guide = "# House style\n\nKeep functions short.\n";
+    // a relative link, and an absolute one, to a guide kept in a subdirectory
+    for (const target of [
+      join("guides", "house.md"),
+      join(profileDir("acme"), "guides", "house.md"),
+    ]) {
+      rmSync(profileDir("acme"), { recursive: true, force: true });
+      write(join(profileDir("acme"), "guides", "house.md"), guide);
+      write(join(profileDir("acme"), "profile.toml"), guided);
+      symlinkSync(target, join(profileDir("acme"), "style-guide.md"));
+      const live = engine().profileValidate();
+      if (!("check" in live)) throw new Error("expected a check");
+      expect(live.check.ok, target).toBe(true);
+      const r = applied(engine().profileApply({ priorities: { security: "critical" } }));
+      expect(r.summary.lenses["pass-style"]).toMatchObject({ guide: "style-guide.md" });
+    }
+    // the whole profile directory linked into dotfiles, its guide linked inside it
+    rmSync(profileDir("acme"), { recursive: true, force: true });
+    write(join(dir, "dotfiles", "acme", "guides", "house.md"), guide);
+    write(join(dir, "dotfiles", "acme", "profile.toml"), guided);
+    symlinkSync(join("guides", "house.md"), join(dir, "dotfiles", "acme", "style-guide.md"));
+    symlinkSync(join(dir, "dotfiles", "acme"), profileDir("acme"));
+    applied(engine().profileApply({ priorities: { security: "critical" } }));
+    expect(readFileSync(join(dir, "dotfiles", "acme", "profile.toml"), "utf8")).toBe(guided);
   });
 
   it("two changing writes in the same instant ask for two commits, never one reused id", () => {

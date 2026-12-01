@@ -323,14 +323,16 @@ export class SetupEngine {
   }
 
   /** Save the companion's themes — the only part of the history that goes on
-   * to memory and the portrait. One save at a time: two overlapping saves
+   * to memory and the portrait — condensed from the digest whose
+   * `generated_at` is `digest`. One save at a time: two overlapping saves
    * would each read the same earlier entries to replace and both write their
    * own, leaving two sets live while the file holds one. */
-  saveHistoryThemes(raw: unknown): Promise<SaveThemesResult> {
+  saveHistoryThemes(raw: unknown, digest: unknown): Promise<SaveThemesResult> {
     const run = this.historySaves.then(() =>
       saveHistoryThemes(
         { state: this.ports.state, memory: this.ports.memory, clock: this.ports.clock },
         raw,
+        digest,
       ),
     );
     this.historySaves = run.catch(() => undefined);

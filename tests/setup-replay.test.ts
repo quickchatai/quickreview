@@ -470,6 +470,23 @@ describe("the two sides resolve the way the daemon resolves a profile", () => {
     expect(r.sides.new.cfg.lenses?.["pass-tests"]).toEqual({ enabled: false });
   });
 
+  // MUTATION: copy profiles/ with a bare cpSync again in restoreBaseline — this fails.
+  it("putting the old profile back keeps a style guide linked inside the profile resolving inside the copy", () => {
+    const acme = join(configHome(env), "profiles", "acme");
+    write(join(acme, "guides", "house.md"), "# House style\n\nKeep functions short.\n");
+    symlinkSync(join("guides", "house.md"), join(acme, "style-guide.md"));
+    write(
+      join(acme, "profile.toml"),
+      'extends = "default"\n\n[lenses.pass-style]\nguide = "style-guide.md"\n',
+    );
+    tune({ security: "critical" });
+    tune({ security: "critical", tests: "ignore" });
+    const r = sides();
+    if (!r.ok) throw new Error(r.errors.join("; "));
+    expect(r.sides.old.cfg.lenses?.["pass-tests"]).toBeUndefined();
+    expect(r.sides.new.cfg.lenses?.["pass-tests"]).toEqual({ enabled: false });
+  });
+
   it("a write that created the profile compares against what the config named then — here, none", () => {
     const first = tune({ security: "critical" });
     const r = sides();

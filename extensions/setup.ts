@@ -800,7 +800,9 @@ export function toolDefinitions(engine: SetupEngine): QcrTool[] {
       `(≤${THEME_SUMMARY_MAX}), source: ${THEME_SOURCES.join("|")}, weight: items behind it}. Your own words about the code and ` +
       `what reviewers ask for; a theme that quotes a raw comment (${QUOTE_WORDS} words running) or names a comment's author is refused. ` +
       "Saved to the state home (the portrait reads them) and written to reviewer memory as #history entries, replacing the " +
-      "earlier unpinned ones. An empty list is valid for an empty history.",
+      "earlier unpinned ones. `digest` is the generated_at of the digest you condensed (the history view shows it); a save " +
+      "from another digest than the one in the state home is refused. An empty list is valid for an empty history, never " +
+      "for a pull that had problems.",
     promptSnippet: "Save the review history themes",
     parameters: {
       type: "object",
@@ -818,13 +820,16 @@ export function toolDefinitions(engine: SetupEngine): QcrTool[] {
             required: ["title", "summary", "source", "weight"],
           },
         },
+        digest: {
+          type: "string",
+          description: "The generated_at of the digest the themes were condensed from.",
+        },
       },
-      required: ["themes"],
+      required: ["themes", "digest"],
     },
     execute: async (_id, params) => {
-      const r = await engine.saveHistoryThemes(
-        (params as { themes?: unknown } | undefined)?.themes,
-      );
+      const p = params as { themes?: unknown; digest?: unknown } | undefined;
+      const r = await engine.saveHistoryThemes(p?.themes, p?.digest);
       if (!r.ok) return refused("Themes", r);
       const mem = r.memory;
       const memLine =
