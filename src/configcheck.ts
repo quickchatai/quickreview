@@ -42,6 +42,12 @@ export interface ConfigCheckResult {
   ok: boolean;
   config_home: string;
   errors: ConfigCheckError[];
+  /** `[openviking] enabled` of a config that loaded: the VM's updater awaits
+   * the memory sidecar's /ready only when it is on (off, the sidecar idles). */
+  memory_enabled?: boolean;
+  /** `[pi] session_dir` of a config that loaded: the sessions the updater
+   * snapshots and the preflight resumes. */
+  session_dir?: string;
 }
 
 function messageOf(err: unknown): string {
@@ -52,7 +58,13 @@ export function checkConfigHome(opts: { home: string; root?: string }): ConfigCh
   const home = resolve(opts.home);
   const root = opts.root ?? sandboxRoot();
   const errors: ConfigCheckError[] = [];
-  const result = (): ConfigCheckResult => ({ ok: errors.length === 0, config_home: home, errors });
+  let read: Pick<ConfigCheckResult, "memory_enabled" | "session_dir"> = {};
+  const result = (): ConfigCheckResult => ({
+    ok: errors.length === 0,
+    config_home: home,
+    errors,
+    ...read,
+  });
 
   const file = join(home, CONFIG_FILE_NAME);
   if (!existsSync(file)) {
@@ -69,6 +81,7 @@ export function checkConfigHome(opts: { home: string; root?: string }): ConfigCh
     errors.push({ where: file, message: messageOf(err) });
     return result();
   }
+  read = { memory_enabled: cfg.openviking.enabled, session_dir: cfg.pi.session_dir };
   const profile = cfg.review.profile;
 
   // Only this home's profiles/ and the image's generic examples are searched:
