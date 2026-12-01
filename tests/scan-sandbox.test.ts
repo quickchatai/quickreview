@@ -249,6 +249,22 @@ describe("the build stamp", () => {
     expect(dockerfile).toContain(`WORKDIR /workspace`);
     expect(dockerfile).toMatch(/npm ci --omit=dev/);
   });
+
+  // pi's grep and find run ripgrep and fd from the PATH, and otherwise
+  // download them into the pi home, which in a scan is a tmpfs they cannot
+  // run from.
+  // MUTATION: drop `ripgrep` or `fd-find` from the image's apt line — this fails.
+  it("carries ripgrep and fd from the distro, so pi's grep and find never fetch helpers", () => {
+    const dockerfile = readFileSync(resolve(root, "docker/companion/Dockerfile"), "utf8");
+    const packages = dockerfile
+      .replace(/\\\n/g, " ")
+      .split("\n")
+      .filter((l) => /^RUN apt-get update && apt-get install /.test(l))
+      .join(" ")
+      .split(/\s+/);
+    expect(packages).toContain("ripgrep");
+    expect(packages).toContain("fd-find");
+  });
 });
 
 describe("the companion image build", () => {
