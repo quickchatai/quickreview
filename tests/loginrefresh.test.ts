@@ -267,6 +267,7 @@ describe("the refresh", () => {
         "expires_at",
         "last_error",
         "last_refresh",
+        "login_changed_at",
         "paused",
         "pid",
         "provider",
@@ -949,6 +950,39 @@ describe("the pause", () => {
     expect(seen).toEqual(["login-refresh"]);
     expect(readLogin(r.dir)["openai-codex"].access).toBe("access-2");
     expect(readStatus(r.dir).paused).toBe(false);
+  });
+
+  // The home ends a pause on a refused login only on evidence the login
+  // changed (src/home/autoreview.ts worksSince): a look at the same file is
+  // none, and the refresher's own refresh is last_refresh, not a new login.
+  // MUTATION: set loginChangedAt on every look in LoginRefresher.saw, or drop
+  // the seen update after a refresh — this fails.
+  it("publishes when a look finds the stored login changed, and only then", async () => {
+    const r = await rig();
+    writeLogin(r.dir, { expires: r.clk.now() + 24 * HOUR });
+    const refresher = await start(r);
+    expect(readStatus(r.dir).login_changed_at).toBeNull();
+    r.clk.advance(10 * 60_000);
+    await refresher.tick();
+    expect(readStatus(r.dir).login_changed_at).toBeNull();
+    // a re-login, through the pause
+    const pause = writePause(r);
+    await refresher.tick();
+    writeLogin(r.dir, { expires: r.clk.now() + 24 * HOUR, access: "login-access" });
+    r.clk.advance(60_000);
+    rmSync(pause);
+    await refresher.tick();
+    const relogged = new Date(r.clk.now()).toISOString();
+    expect(readStatus(r.dir).login_changed_at).toBe(relogged);
+    // its own refresh is last_refresh, and the look after it is not a change
+    r.clk.advance(23 * HOUR);
+    await refresher.tick();
+    expect(r.oauth.grants()).toBe(1);
+    expect(readStatus(r.dir).last_refresh).toBe(new Date(r.clk.now()).toISOString());
+    expect(readStatus(r.dir).login_changed_at).toBe(relogged);
+    r.clk.advance(10 * 60_000);
+    await refresher.tick();
+    expect(readStatus(r.dir).login_changed_at).toBe(relogged);
   });
 
   it("lifts a pause file left behind after 15 minutes (fake clock)", async () => {
