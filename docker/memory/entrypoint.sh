@@ -76,6 +76,17 @@ if [[ -z "${QCR_OPENVIKING_REVIEWER_KEY_FILE:-}" ]]; then
   OV_REVIEWER_KEY_FILE="$(ov_config_value reviewer_key_file)"
   OV_REVIEWER_KEY_FILE="${OV_REVIEWER_KEY_FILE:-openviking_reviewer_key}"
 fi
+# The users to provision, the same way: compose names none in the environment.
+if [[ -z "${QCR_OPENVIKING_PROVISION_USERS:-}" ]]; then
+  OV_PROVISION_USERS="$(ov_config_value provision_users)"
+  OV_PROVISION_USERS="${OV_PROVISION_USERS:-reviewer,companion}"
+fi
+# The ov.conf the permanent server opens (config.toml [openviking] config_file,
+# by default <home>/ov.conf; src/openviking/supervisor.ts): the boot renders,
+# migrates and provisions against that same file. Without a readable config,
+# the one under OV_HOME.
+OV_CONF="$(ov_config_value config_file)"
+OV_CONF="${OV_CONF:-$OV_HOME/ov.conf}"
 if [[ "$OV_ENABLED" == 0 ]]; then
   BOOT_OK=0
   echo "openviking: memory is disabled in config.toml; boot steps skipped" >&2
@@ -98,7 +109,7 @@ if [[ "$BOOT_OK" == 1 ]]; then
 # ov.conf is RENDERED on every boot (scripts/openviking-ov-conf.mjs), so a knob change ships with a
 # restart. The `||` is deliberate: a memory engine that cannot be configured
 # must not stop the container from coming up.
-OPENVIKING_CONF="$OV_HOME/ov.conf" QCR_SECRETS="$SECRETS" QCR_OV_HOST="$OV_BIND_HOST" \
+OPENVIKING_CONF="$OV_CONF" QCR_SECRETS="$SECRETS" QCR_OV_HOST="$OV_BIND_HOST" \
 QCR_OV_PORT="$OV_PORT" QCR_OV_WORKERS="$OV_WORKERS" \
 QCR_OV_QUEUE_CONCURRENCY="$OV_QUEUE_CONCURRENCY" \
 QCR_OV_AUTH_MODE="$OV_AUTH_MODE" \
@@ -123,7 +134,7 @@ node "$APP/scripts/openviking-ov-conf.mjs" \
 # is its key holder's (docs/memory-embeddings.md). On a matching store this is
 # a no-op in milliseconds, every boot. Exit 0 by contract, `||` as belt.
 node "$APP/scripts/openviking-reembed.mjs" prepare \
-  --home "$OV_HOME" --config "$OV_HOME/ov.conf" \
+  --home "$OV_HOME" --config "$OV_CONF" \
   --users "$OV_PROVISION_USERS" --user reviewer \
   || echo "openviking: embedder migration check did not complete - the server may refuse to start on a mismatched store until an operator looks (docs/memory-embeddings.md)" >&2
 
@@ -150,7 +161,7 @@ node "$APP/scripts/openviking-provision.mjs" \
   --reviewer-key-file "$SECRETS/$OV_REVIEWER_KEY_FILE" \
   --start-server \
   --bin "$OV_VENV/bin/openviking-server" \
-  --config "$OV_HOME/ov.conf" \
+  --config "$OV_CONF" \
   --host 127.0.0.1 --port "$OV_PORT" \
   "${OV_EMBEDDER_ARGS[@]}" \
   || echo "openviking: boot provisioning did not complete - the sidecar starts and memory degrades until it does" >&2

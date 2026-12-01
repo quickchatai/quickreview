@@ -277,7 +277,7 @@ describe("boot-time ov.conf (never the interactive wizard)", () => {
     const provision = entrypoint.indexOf('scripts/openviking-provision.mjs"');
     expect(reembed).toBeGreaterThan(0);
     expect(reembed).toBeLessThan(provision);
-    expect(entrypoint).toContain('--home "$OV_HOME" --config "$OV_HOME/ov.conf"');
+    expect(entrypoint).toContain('--home "$OV_HOME" --config "$OV_CONF"');
     expect(entrypoint).toMatch(/\|\| echo "openviking: embedder migration check did not complete/);
   });
 
