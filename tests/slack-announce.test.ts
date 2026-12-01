@@ -459,6 +459,56 @@ describe("scanNotPickedUp", () => {
       max_concurrent: cfg.daemon.max_concurrent_rounds,
     });
   });
+
+  // A FAILED_LOUD hold keeps a queued PR from dispatching even with a slot
+  // free: it waits for its retry or for the operator, and its own alert says so.
+  it("leaves out a PR held by an open FAILED_LOUD incident — it is not waiting for a slot", async () => {
+    at("2026-08-17T07:30:00.000Z");
+    queuedPr(7, "2026-08-17T07:30:00.000Z");
+    store.openReviewFailure({
+      pr: 7,
+      command_id: "cmd-7",
+      round_id: null,
+      round_no: 1,
+      head_sha: "abcdef1234567890",
+      stage: "command_start",
+      detail: "no start",
+      attempts: 2,
+      retry_cap: 2,
+    });
+    at(T0.toISOString());
+    expect(store.getPr(7)?.state).toBe("queued");
+    expect(scanNotPickedUp(store, cfg, clock)).toEqual([]);
+    expect(await announcer().announceNotPickedUp()).toEqual([]);
+    expect(slack.posts).toEqual([]);
+  });
+});
+
+describe("announceNotPickedUp", () => {
+  it("returns the PRs whose notice Slack confirmed — never an unknown delivery, always a retried one", async () => {
+    cfg.slack.policy.causes["pr.not_picked_up"] = { enabled: true, cooldown_min: 0 };
+    queuedPr(1, "2026-08-17T08:00:00.000Z");
+    queuedPr(2, "2026-08-17T08:00:00.000Z");
+    const a = announcer();
+    // #1's create is ambiguous (Slack may hold it); #2's is refused outright.
+    const original = slack.postMessage.bind(slack);
+    vi.spyOn(slack, "postMessage")
+      .mockResolvedValueOnce({
+        ok: false,
+        error: "response lost",
+        ambiguous: true,
+      } as SlackPostResult)
+      .mockResolvedValueOnce({ ok: false, error: "rate_limited" })
+      .mockImplementation(original);
+    expect(await a.announceNotPickedUp()).toEqual([]);
+    expect(store.slackPost(`pr.not_picked_up:1:2026-08-17T09`)).toMatchObject({ ok: 1, ts: null });
+    expect(store.slackPost(`pr.not_picked_up:2:2026-08-17T09`)).toMatchObject({ ok: 0 });
+
+    // The next sweep: #1 is not re-posted (the ledger holds its claim), and
+    // #2's retry is delivered — that one counts.
+    expect(await a.announceNotPickedUp()).toEqual([2]);
+    expect(slack.posts.map((p) => p.text.slice(0, 5))).toEqual(["🐢 #2"]);
+  });
 });
 
 describe("daemon lifecycle", () => {
@@ -1292,6 +1342,28 @@ describe("concurrent posts", () => {
     const root = store.slackThreadForPr(5263)!.root_ts;
     expect(slack.posts[1]!.thread_ts).toBe(root);
     expect(root).toBe("1700000001.0001");
+  });
+
+  it("a PR the sweep listed, then dispatch picked up while it waited on Slack, gets no waiting notice", async () => {
+    queuedPr(1, "2026-08-17T08:00:00.000Z");
+    queuedPr(5263, "2026-08-17T08:00:00.000Z");
+    const a = announcer();
+    const release = holdSlack();
+    const sweep = a.announceNotPickedUp(); // #1's notice in flight; #5263 listed behind it
+    await Promise.resolve();
+    // Dispatch starts #5263's round (recorded first) and announces it.
+    store.startRound(5263, "first", ["pass-baseline"], 45);
+    const pickup = a.roundStarted(round);
+    await Promise.resolve();
+    release();
+    await Promise.all([sweep, pickup]);
+
+    expect(slack.posts.some((p) => p.text.startsWith("🐢 #1 "))).toBe(true);
+    expect(
+      slack.posts.filter((p) => p.text.includes("#5263")).map((p) => Array.from(p.text)[0]),
+    ).toEqual(["👀"]);
+    // The dropped notice paid no cooldown: should the PR wait again, it may say so.
+    expect(store.slackCooldown(announcementKey("pr.not_picked_up", 5263))).toBeUndefined();
   });
 
   it("two heartbeat ticks retrying a failed first post deliver ONE message", async () => {

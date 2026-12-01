@@ -32,7 +32,13 @@ import { existsSync, readFileSync } from "node:fs";
 import type { Config } from "../config.js";
 import { opsDay } from "../eod.js";
 import { snapshotHeartbeat } from "../heartbeat.js";
-import type { SlackCooldownRow, SlackReopeningRow, SlackPostKind, StateStore } from "../state.js";
+import type {
+  PrStateRow,
+  SlackCooldownRow,
+  SlackReopeningRow,
+  SlackPostKind,
+  StateStore,
+} from "../state.js";
 import type { RoundType } from "@quickchatai/pi-quickreview/src/types.js";
 import {
   causeMessage,
@@ -182,6 +188,9 @@ interface PostRequest {
    * (policy.ts decideAnnouncement). Lifecycle posts leave it unset — they
    * count, they are never blocked (header rule 3). */
   hourCapped?: Admission;
+  /** Re-read inside the lane just before the claim: false drops the post,
+   * and an admitted one gets its cooldown row back as admission found it. */
+  stillTrue?: () => boolean;
 }
 
 /** One `pr.not_picked_up` candidate, as the scan reports it. */
@@ -194,9 +203,24 @@ export interface NotPickedUpItem {
 }
 
 /**
- * PRs that have waited past `pickup_grace_min` without a round: queued, not
- * paused, triggered, and with no round started since that trigger. Pure over
- * the store — the caller drives it on a timer.
+ * Whether a PR is waiting past `pickup_grace_min` for a review slot: queued,
+ * not paused, triggered, not held by an open FAILED_LOUD incident (that hold
+ * waits for its retry or the operator, whatever the free slots, and its own
+ * alert says so), and with no round started since that trigger.
+ */
+function waitingForSlot(store: StateStore, p: PrStateRow, graceMs: number, nowMs: number): boolean {
+  if (p.state !== "queued" || p.paused || !p.trigger_ts) return false;
+  const triggered = Date.parse(p.trigger_ts);
+  if (!Number.isFinite(triggered)) return false;
+  if (nowMs - triggered <= graceMs) return false;
+  if (store.openReviewFailure(p.number)) return false;
+  // A round already answering this trigger means the PR was picked up.
+  return !store.roundsFor(p.number).some((r) => Date.parse(r.started_at) >= triggered);
+}
+
+/**
+ * PRs that have waited past `pickup_grace_min` for a review slot
+ * (`waitingForSlot`). Pure over the store — the caller drives it on a timer.
  */
 export function scanNotPickedUp(
   store: StateStore,
@@ -206,13 +230,7 @@ export function scanNotPickedUp(
   const graceMs = cfg.slack.policy.pickup_grace_min * 60_000;
   const queued = store.allPrs().filter((p) => p.state === "queued" && !p.paused && p.trigger_ts);
   const running = store.runningRounds().length;
-  const waiting = queued.filter((p) => {
-    const triggered = Date.parse(p.trigger_ts!);
-    if (!Number.isFinite(triggered)) return false;
-    if (now.getTime() - triggered <= graceMs) return false;
-    // A round already answering this trigger means the PR was picked up.
-    return !store.roundsFor(p.number).some((r) => Date.parse(r.started_at) >= triggered);
-  });
+  const waiting = queued.filter((p) => waitingForSlot(store, p, graceMs, now.getTime()));
   return waiting.map((p) => ({
     pr: p.number,
     age_min: Math.round((now.getTime() - Date.parse(p.trigger_ts!)) / 60_000),
@@ -314,6 +332,12 @@ export class SlackAnnouncer implements DispatchAnnouncer, VerdictAnnouncer {
     const thread = req.pr === undefined ? undefined : store.slackThreadForPr(req.pr);
     // Root-on-first-event: with no recorded root, this post BECOMES the root.
     const threadTs = thread?.channel === cfg.slack.channel ? thread.root_ts : undefined;
+
+    if (req.stillTrue && !req.stillTrue()) {
+      this.log(`slack: announcement dropped at claim (${req.idemKey}) — no longer true`);
+      if (req.hourCapped) store.restoreSlackCooldown(req.hourCapped.key, req.hourCapped.prior);
+      return undefined;
+    }
 
     if (req.hourCapped && store.slackPost(req.idemKey)?.ok !== 1) {
       const ceiling = hourlyCeiling(store, cfg, this.now());
@@ -708,29 +732,42 @@ export class SlackAnnouncer implements DispatchAnnouncer, VerdictAnnouncer {
   }
 
   /** A PR still waiting for a slot. This may be the FIRST event on the PR, in
-   * which case it opens the thread (root-on-first-event). */
-  async notPickedUp(item: NotPickedUpItem): Promise<void> {
+   * which case it opens the thread (root-on-first-event). The wait is read
+   * again just before the claim: a round dispatch started meanwhile drops the
+   * notice. True when Slack confirmed the post. */
+  async notPickedUp(item: NotPickedUpItem): Promise<boolean> {
     const admitted = this.announcementAllowed("pr.not_picked_up", item.pr);
-    if (!admitted) return;
-    await this.post({
+    if (!admitted) return false;
+    const { store, cfg } = this.deps;
+    const ts = await this.post({
       idemKey: this.notPickedUpKey(item.pr),
       kind: "announce",
       hourCapped: admitted,
+      stillTrue: () => {
+        const row = store.getPr(item.pr);
+        return (
+          row !== undefined &&
+          waitingForSlot(
+            store,
+            row,
+            cfg.slack.policy.pickup_grace_min * 60_000,
+            this.now().getTime(),
+          )
+        );
+      },
       pr: item.pr,
-      text: causeMessage(this.deps.cfg, { cause: "pr.not_picked_up", ...item }),
+      text: causeMessage(cfg, { cause: "pr.not_picked_up", ...item }),
     });
+    return ts !== undefined;
   }
 
-  /** Run the scan and announce every hit. Returns what it announced. */
+  /** Run the scan and announce every hit. Returns the PRs whose notice Slack
+   * confirmed in this sweep — a retried one included, an unknown one not. */
   async announceNotPickedUp(): Promise<number[]> {
     if (!this.enabled) return [];
     const announced: number[] = [];
     for (const item of scanNotPickedUp(this.deps.store, this.deps.cfg, this.now())) {
-      const key = this.notPickedUpKey(item.pr);
-      const before = this.deps.store.slackPost(key);
-      await this.notPickedUp(item);
-      const after = this.deps.store.slackPost(key);
-      if (!before && after?.ok === 1) announced.push(item.pr);
+      if (await this.notPickedUp(item)) announced.push(item.pr);
     }
     return announced;
   }
