@@ -247,6 +247,12 @@ export async function reviewCaseHosted(
   );
 }
 
+/** The model time one judged case may take: its `rounds` run one after
+ * another, each with up to `timeoutMs`. */
+export function judgeCaseBudgetMs(rounds: number, timeoutMs: number): number {
+  return Math.max(1, rounds) * timeoutMs;
+}
+
 /** How a judged case ended in its host. */
 export type HostedJudge = "judged" | "unjudged" | "auth-stop";
 
@@ -261,7 +267,7 @@ export async function judgeCaseHosted(
   pool: HostPool,
   o: { root: string; rounds: number; timeoutMs: number },
 ): Promise<HostedJudge> {
-  const wall = Math.max(1, o.rounds) * o.timeoutMs + HOST_SLACK_MS;
+  const wall = judgeCaseBudgetMs(o.rounds, o.timeoutMs) + HOST_SLACK_MS;
   const end = await runCaseHost(caseHostArgv(pool.argv, c.instance_id), {
     ...pool,
     timeoutMs: wall,
