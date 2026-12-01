@@ -129,12 +129,24 @@ export function rateFor(
 /** A case's estimate: the scan's one rule (at least one line, per kline). */
 export { caseEstimate } from "./scan.js";
 
-/** What a lens reads: the diff, and every changed file it is pointed at in full. */
+/** What a lens reads: the diff, and every changed file the task sends it to
+ * open whole (`wholeFileLines` — the task's own rule, so the price counts
+ * exactly what the task sends). */
 export function linesRead(
-  tree: Pick<ReplayTree, "diffLines" | "lines">,
+  tree: Pick<ReplayTree, "diffLines" | "lines" | "files">,
   files: readonly string[],
 ): number {
-  return tree.diffLines + files.reduce((n, f) => n + (tree.lines(f) ?? 0), 0);
+  return tree.diffLines + files.reduce((n, f) => n + (wholeFileLines(tree, f) ?? 0), 0);
+}
+
+/** A changed file's lines when a lens is sent to open it whole in the
+ * worktree; null when it reads that file only through the diff — the PR
+ * removed it (it is not in the worktree), or the tree cannot read it as text
+ * (binary, past the reader's size cap, not a regular file), so its size is
+ * unknown. */
+function wholeFileLines(tree: Pick<ReplayTree, "lines" | "files">, path: string): number | null {
+  if (tree.files.some((f) => f.filename === path && f.status === "removed")) return null;
+  return tree.lines(path);
 }
 
 /** The rates measured from finished, priced cases, by model spec. */
@@ -216,6 +228,16 @@ export function worktreePath(root: string, path: string): string {
   return posix.join(root, path);
 }
 
+/** Where a task tells a lens to read one changed file: its worktree path
+ * when it is to be opened whole (`wholeFileLines`), else why it is read only
+ * through the diff. */
+function whereToRead(tree: Pick<ReplayTree, "root" | "lines" | "files">, path: string): string {
+  if (wholeFileLines(tree, path) !== null) return `open ${worktreePath(tree.root, path)}`;
+  return tree.files.some((f) => f.filename === path && f.status === "removed")
+    ? "not in the worktree (removed); its old lines are in the diff"
+    : "not read whole here: the tree cannot read it as text (binary, too big, or not a regular file); its change is in the diff";
+}
+
 /**
  * A case's file reads (the runner's, already resolved the way pi resolved
  * them), split into what read the PR — inside its worktree, or its diff file
@@ -254,9 +276,7 @@ function prHeader(pr: ReplayPr, tree: ReplayTree): string[] {
     // the task.
     ...tree.files.map((f) =>
       flatControls(
-        `- ${f.filename} (${f.status}, +${f.additions}/-${f.deletions})${f.previous_filename ? ` — was ${f.previous_filename}` : ""}${
-          f.status === "removed" ? "" : ` — open ${worktreePath(tree.root, f.filename)}`
-        }`,
+        `- ${f.filename} (${f.status}, +${f.additions}/-${f.deletions})${f.previous_filename ? ` — was ${f.previous_filename}` : ""} — ${whereToRead(tree, f.filename)}`,
       ),
     ),
     "",
@@ -281,7 +301,7 @@ export function replayLensPrompt(pr: ReplayPr, tree: ReplayTree, row: LensRow): 
       ? [
           "",
           `Your focus files (${row.focus.length}):`,
-          ...row.focus.map((f) => flatControls(`- ${f} — open ${worktreePath(tree.root, f)}`)),
+          ...row.focus.map((f) => flatControls(`- ${f} — ${whereToRead(tree, f)}`)),
         ]
       : []),
     "",
