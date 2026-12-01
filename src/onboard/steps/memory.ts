@@ -124,9 +124,45 @@ export const REVIEWER_USER = "reviewer";
 export const COMPANION_USER = "companion";
 
 /** Secret FILE NAMES — taken from the one config authority so this step cannot
- * drift from the entrypoint, ansible and the secrets wizard. */
+ * drift from the entrypoint, ansible and the secrets wizard. These are the
+ * defaults; `keyFileNames` reads the ones the live config.toml sets. */
 export const ROOT_KEY_FILE = OPENVIKING_DEFAULTS.root_key_file;
 export const REVIEWER_KEY_FILE = OPENVIKING_DEFAULTS.reviewer_key_file;
+
+/** The root and reviewer key file names in the secrets dir. */
+export interface KeyFileNames {
+  root: string;
+  reviewer: string;
+}
+
+/** The names the memory sidecar's entrypoint and the daemon's loader read:
+ * config.toml's `[openviking] root_key_file` / `reviewer_key_file`, else the
+ * defaults (a missing config, or one that does not load, reads as the
+ * defaults there too). */
+export function keyFileNames(configText: string | null): KeyFileNames {
+  if (configText !== null) {
+    try {
+      const ov = parseConfig(configText).openviking;
+      return { root: ov.root_key_file, reviewer: ov.reviewer_key_file };
+    } catch {
+      // the defaults below
+    }
+  }
+  return { root: ROOT_KEY_FILE, reviewer: REVIEWER_KEY_FILE };
+}
+
+/** The configured names that are not one plain file name inside the secrets
+ * dir, as `key = "value"` for a check detail. */
+function nonBareKeyFileNames(names: KeyFileNames): string[] {
+  return (
+    [
+      ["root_key_file", names.root],
+      ["reviewer_key_file", names.reviewer],
+    ] as const
+  )
+    .filter(([, v]) => v.trim() === "" || /[/\\]/.test(v) || v === "." || v === "..")
+    .map(([k, v]) => `${k} = ${JSON.stringify(v)}`);
+}
 
 /** The operator key file's three variables (docs/companion-memory-access.md).
  * `OPENVIKING_API_KEY` is the companion extension's own identity. */
@@ -770,10 +806,11 @@ function serverUnreachableDetail(ctx: StepContext, base: string, why: string): s
 async function daemonReviewerCopyCheck(
   ctx: StepContext,
   localPath: string,
+  reviewerKeyFile: string,
 ): Promise<CheckResult | null> {
   if (topologyOf(ctx.choices) !== "vm") return null;
   const name = "reviewer-key-on-server";
-  const remotePath = `${CONTAINER_SECRETS_DIR}/${REVIEWER_KEY_FILE}`;
+  const remotePath = `${CONTAINER_SECRETS_DIR}/${reviewerKeyFile}`;
   const ship =
     'run the vm_deploy step with mode "provision" (`bash scripts/deploy.sh provision`) — only provision copies the ' +
     "secrets dir to the server; a release never does — then run this step again";
@@ -821,15 +858,18 @@ export function placeKeys(args: {
   rootKey: string;
   reviewerKey: string;
   companionKey: string;
+  /** The file names in the secrets dir (default: the knob defaults). */
+  names?: KeyFileNames;
 }): CheckResult[] {
   const checks: CheckResult[] = [];
   const { secretsDir, keysFile, rootKey, reviewerKey, companionKey } = args;
+  const names = args.names ?? { root: ROOT_KEY_FILE, reviewer: REVIEWER_KEY_FILE };
   mkdirSync(secretsDir, { recursive: true, mode: 0o700 });
 
   // --- daemon side: root + reviewer, and NOTHING else ---
   for (const [name, file, value] of [
-    ["root", ROOT_KEY_FILE, rootKey],
-    ["reviewer", REVIEWER_KEY_FILE, reviewerKey],
+    ["root", names.root, rootKey],
+    ["reviewer", names.reviewer, reviewerKey],
   ] as const) {
     if (!value) continue;
     const path = join(secretsDir, file);
@@ -1005,10 +1045,22 @@ export function memoryStep(opts: MemoryStepOptions = {}): OnboardingStep {
           checks.push({ name: "key-file-location", ok: false, detail: keys.note });
           return { ok: false, checks };
         }
+        const names = keyFileNames(readTextOrNull(interviewConfigPath(ctx)));
+        const nonBare = nonBareKeyFileNames(names);
+        if (nonBare.length > 0) {
+          checks.push({
+            name: "key-file-names",
+            ok: false,
+            detail:
+              `[openviking] ${nonBare.join(", ")} in ${interviewConfigPath(ctx)} is not a bare file name inside the secrets dir — ` +
+              "nothing was written. Set it to one plain file name and run this step again.",
+          });
+          return { ok: false, checks };
+        }
         ctx.recordChoice(KEYS_FILE_CHOICE_KEY, keys.path);
 
         // --- phase A: the root key (offline; needed before the daemon boots) ---
-        const rootPath = join(secretsDir, ROOT_KEY_FILE);
+        const rootPath = join(secretsDir, names.root);
         let rootKey = readSecretFile(rootPath);
         const { provision, matrix } = loaders(ctx);
         let prov: ProvisionModule;
@@ -1082,7 +1134,14 @@ export function memoryStep(opts: MemoryStepOptions = {}): OnboardingStep {
           return { ok: false, checks, data: { root_key_placed: true, keys_file: keys.path } };
 
         checks.push(
-          ...placeKeys({ secretsDir, keysFile: keys.path, rootKey, reviewerKey, companionKey }),
+          ...placeKeys({
+            secretsDir,
+            keysFile: keys.path,
+            rootKey,
+            reviewerKey,
+            companionKey,
+            names,
+          }),
         );
         if (!checks.every((c) => c.ok))
           return { ok: false, checks, data: { root_key_placed: true, keys_file: keys.path } };
@@ -1098,7 +1157,11 @@ export function memoryStep(opts: MemoryStepOptions = {}): OnboardingStep {
           )),
         );
         // --- the daemon's own copy, where it is not this machine's file ---
-        const onServer = await daemonReviewerCopyCheck(ctx, join(secretsDir, REVIEWER_KEY_FILE));
+        const onServer = await daemonReviewerCopyCheck(
+          ctx,
+          join(secretsDir, names.reviewer),
+          names.reviewer,
+        );
         if (onServer) checks.push(onServer);
         return {
           ok: checks.every((c) => c.ok),
@@ -1154,8 +1217,9 @@ export function memoryStep(opts: MemoryStepOptions = {}): OnboardingStep {
       const switched = switchStillOn(ctx);
       if (switched) checks.push(switched);
 
-      const rootPath = join(secretsDir, ROOT_KEY_FILE);
-      const reviewerPath = join(secretsDir, REVIEWER_KEY_FILE);
+      const names = keyFileNames(readTextOrNull(interviewConfigPath(ctx)));
+      const rootPath = join(secretsDir, names.root);
+      const reviewerPath = join(secretsDir, names.reviewer);
       for (const [name, path] of [
         ["root-key", rootPath],
         ["reviewer-key", reviewerPath],
@@ -1255,7 +1319,7 @@ export function memoryStep(opts: MemoryStepOptions = {}): OnboardingStep {
           opts,
         )),
       );
-      const onServer = await daemonReviewerCopyCheck(ctx, reviewerPath);
+      const onServer = await daemonReviewerCopyCheck(ctx, reviewerPath, names.reviewer);
       if (onServer) checks.push(onServer);
       return { ok: checks.every((c) => c.ok), checks };
     },

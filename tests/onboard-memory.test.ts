@@ -1446,3 +1446,41 @@ describe("the step-scoped memory forward (compose route)", () => {
     expect(detail).not.toMatch(/in another terminal/);
   });
 });
+
+describe("the secret file names follow config.toml", () => {
+  // The memory sidecar's entrypoint and the daemon's loader read the root and
+  // reviewer key under `[openviking] root_key_file` / `reviewer_key_file`.
+  it("places, verifies and compares the keys under the configured names", async () => {
+    // MUTATION: use ROOT_KEY_FILE / REVIEWER_KEY_FILE in place of the configured names — this fails.
+    writeFileSync(
+      join(dirname(stateDir), "config.toml"),
+      readFileSync(join(process.cwd(), "tests", "fixtures", "config.toml"), "utf8")
+        .replace('root_key_file = "openviking_root_key"', 'root_key_file = "ov_root"')
+        .replace('reviewer_key_file = "openviking_reviewer_key"', 'reviewer_key_file = "ov_rev"'),
+    );
+    const engine = engineWith(fakeServer().fetchFn);
+    const result = await runStep(engine);
+    expect(result.failures).toEqual([]);
+    expect(existsSync(join(secretsDir, "ov_root"))).toBe(true);
+    expect(existsSync(join(secretsDir, "ov_rev"))).toBe(true);
+    expect(existsSync(join(secretsDir, ROOT_KEY_FILE))).toBe(false);
+    expect(existsSync(join(secretsDir, REVIEWER_KEY_FILE))).toBe(false);
+    const verified = await engine.verifyAll();
+    expect(verified.results.find((r) => r.id === MEMORY_STEP_ID)?.failures).toEqual([]);
+  });
+
+  it("refuses a configured name that is not a bare file name, writing nothing", async () => {
+    writeFileSync(
+      join(dirname(stateDir), "config.toml"),
+      readFileSync(join(process.cwd(), "tests", "fixtures", "config.toml"), "utf8").replace(
+        'root_key_file = "openviking_root_key"',
+        'root_key_file = "../outside"',
+      ),
+    );
+    const result = await runStep(engineWith(fakeServer().fetchFn));
+    expect(result.ok).toBe(false);
+    expect(detailOf(result, "key-file-names")?.detail).toMatch(/bare file name/);
+    expect(existsSync(join(root, "outside"))).toBe(false);
+    expect(existsSync(secretsDir)).toBe(false);
+  });
+});
