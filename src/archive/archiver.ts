@@ -421,7 +421,8 @@ export class Archiver {
   private dbCache: {
     at: number;
     totals: ArchiveTotals | null;
-    restores: ArchiveStatus["restores"];
+    /** `awaiting`: the reopened PRs whose archived files are not back. */
+    restores: { awaiting: number[]; done: number; failed: number } | null;
     freelist: number | null;
     verifyFailures: number | null;
   } | null = null;
@@ -1813,7 +1814,7 @@ export class Archiver {
     if (this.dbCache && nowMs - this.dbCache.at < STATUS_DB_TTL_MS) return this.dbCache;
     const db = this.deps.store.db;
     let totals: ArchiveTotals | null = null;
-    let restores: ArchiveStatus["restores"] = null;
+    let restores: NonNullable<Archiver["dbCache"]>["restores"] = null;
     let freelist: number | null = null;
     let verifyFailures: number | null = null;
     try {
@@ -1830,16 +1831,23 @@ export class Archiver {
         delivery_rows: markNumber(this.deps.store, DELIVERIES_TABLE.countMark!),
         duplicates_removed: markNumber(this.deps.store, "duplicates.removed"),
       };
-      restores = db
+      const ended = db
         .prepare(
-          `SELECT COALESCE(SUM(CASE WHEN a.state = 'restoring'
-                                     OR (a.state IN ('archiving', 'archived') AND p.state IS NOT NULL AND p.state != 'closed')
-                                    THEN 1 ELSE 0 END), 0) AS pending,
-                  COALESCE(SUM(CASE WHEN a.state = 'restored' THEN 1 ELSE 0 END), 0) AS done,
-                  COALESCE(SUM(CASE WHEN a.state = 'restore_failed' THEN 1 ELSE 0 END), 0) AS failed
-             FROM archive_prs a LEFT JOIN pr_state p ON p.number = a.pr`,
+          `SELECT COALESCE(SUM(CASE WHEN state = 'restored' THEN 1 ELSE 0 END), 0) AS done,
+                  COALESCE(SUM(CASE WHEN state = 'restore_failed' THEN 1 ELSE 0 END), 0) AS failed
+             FROM archive_prs`,
         )
-        .get() as { pending: number; done: number; failed: number };
+        .get() as { done: number; failed: number };
+      // A PR the registry no longer calls closed whose files are archived (or
+      // whose restore a crash cut short); a closed PR's restore is the
+      // operator's own, never one awaited.
+      const awaiting = db
+        .prepare(
+          `SELECT a.pr AS pr FROM archive_prs a JOIN pr_state p ON p.number = a.pr
+            WHERE p.state != 'closed' AND a.state IN ('archiving', 'archived', 'restoring')`,
+        )
+        .all() as Array<{ pr: number }>;
+      restores = { awaiting: awaiting.map((r) => r.pr), ...ended };
     } catch (err) {
       this.log("archive: could not read the archive ledger", err);
     }
@@ -1903,7 +1911,14 @@ export class Archiver {
       // The quiet `archive_verify_failed` anomalies of the last 24 h (null
       // when they could not be counted — never a guessed 0).
       verify_failures_24h: db.verifyFailures,
-      restores: db.restores,
+      // A restore running in this process is not awaited.
+      restores: db.restores
+        ? {
+            pending: db.restores.awaiting.filter((pr) => !this.restoring.has(pr)).length,
+            done: db.restores.done,
+            failed: db.restores.failed,
+          }
+        : null,
       held_prs: plan ? this.heldPrs(plan) : null,
       orphans: plan ? { count: plan.orphans.length, first: plan.orphans.slice(0, 20) } : null,
       freelist_pages: db.freelist,

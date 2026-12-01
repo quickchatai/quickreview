@@ -181,6 +181,8 @@ export interface ArchiveStatus {
   /** Free bytes on both mounts at the last check, and the headroom kept. */
   disk: ArchiveDisk | null;
   verify_failures_24h: number | null;
+  /** `pending`: reopened PRs whose archived files are not back and whose
+   * restore is not running in the daemon. */
   restores: { pending: number; done: number; failed: number } | null;
   /** Closed PRs past the window that the rule holds: a count, the first 20. */
   held_prs: { count: number; first: Array<{ pr: number; reason: string }> } | null;
@@ -655,10 +657,14 @@ export function archiveAttention(s: ArchiveStatus): string[] {
     );
   if (s.verify_failures_24h !== null && s.verify_failures_24h >= 3)
     out.push(`${s.verify_failures_24h} VERIFY FAILURES in 24h`);
-  if (s.live?.over_cap)
+  if (s.live?.over_cap) {
+    const { bytes, cap_bytes: cap } = s.live;
     out.push(
-      `worker logs ${fmtBytes(s.live.bytes)} past the ${fmtBytes(s.live.cap_bytes ?? 0)} cap (state/live + state/lens)`,
+      cap === null
+        ? `worker logs at ${fmtBytes(bytes)}, over their cap (state/live + state/lens)`
+        : `worker logs at ${fmtBytes(bytes)}, ${fmtBytes(Math.max(0, bytes - cap))} past the ${fmtBytes(cap)} cap (state/live + state/lens)`,
     );
+  }
   return out;
 }
 

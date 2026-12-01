@@ -19,7 +19,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { archiveRow } from "../src/archive/rows.js";
-import { OPERATOR_WAIT_MS } from "../src/archive/status.js";
+import { OPERATOR_WAIT_MS, archiveAttention } from "../src/archive/status.js";
 import { ARCHIVE_USAGE, parseArchiveArgs } from "../src/cli.js";
 import {
   COMMAND_WHITELIST,
@@ -40,7 +40,7 @@ import {
   renderArchiveOp,
 } from "../src/tui/archiveops.js";
 import type { RemoteResult, SshRunner } from "../src/tui/remote.js";
-import type { Archiver } from "../src/archive/archiver.js";
+import { STATUS_DB_TTL_MS, type Archiver } from "../src/archive/archiver.js";
 import { filesUnder, onArchiver, prFixture, reopen, type PrFixture } from "./helpers/archive-pr.js";
 import { HEAVY_TIMEOUT_MS } from "./helpers/suite-timeouts.js";
 
@@ -580,6 +580,51 @@ describe("operatorRestore", () => {
       const p = archiverOn(g, { mode: "plan" });
       expect(await p.operatorRestore(g.pr)).toMatchObject({ ok: true, outcome: "restored" });
       for (const rel of g.transcripts) expect(existsSync(join(g.root, rel))).toBe(true);
+    },
+  );
+
+  it(
+    "a restore running in the daemon is not one awaited, and a closed PR's is never a reopened PR's; one a crash cut short is",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const f = fixture();
+      await onArchiver(f).tick();
+      let release!: () => void;
+      const gate = new Promise<void>((r) => (release = r));
+      const a = archiverOn(
+        f,
+        { mode: "plan" },
+        {
+          operatorWaitMs: 5,
+          step: async (name) => {
+            if (name === "restored_file") await gate;
+          },
+        },
+      );
+      const awaitingBanner = (): string[] =>
+        archiveAttention(a.status()).filter((l) => /AWAITING RESTORE/.test(l));
+      // The operator's restore of a PR that never reopened, still running.
+      expect(await a.operatorRestore(f.pr)).toMatchObject({ ok: true, done: false });
+      expect(archiveRow(f.store, f.pr)?.state).toBe("restoring");
+      expect(a.status().restores).toMatchObject({ pending: 0 });
+      expect(awaitingBanner()).toEqual([]);
+      // Reopened while it runs: still not one to start.
+      reopen(f);
+      f.clock.ms += STATUS_DB_TTL_MS + 1;
+      expect(a.status().restores).toMatchObject({ pending: 0 });
+      expect(awaitingBanner()).toEqual([]);
+      release();
+      for (let i = 0; i < 500 && archiveRow(f.store, f.pr)?.state !== "restored"; i++)
+        await new Promise((r) => setTimeout(r, 10));
+      expect(archiveRow(f.store, f.pr)?.state).toBe("restored");
+      await turns(5);
+      // A row a crash left `restoring` on a reopened PR: nothing runs it in plan mode.
+      f.store.db.prepare("UPDATE archive_prs SET state = 'restoring' WHERE pr = ?").run(f.pr);
+      f.clock.ms += STATUS_DB_TTL_MS + 1;
+      expect(a.status().restores).toMatchObject({ pending: 1 });
+      expect(awaitingBanner()).toEqual([
+        "1 REOPENED PR(S) AWAITING RESTORE (mode plan: qcr archive restore <pr>)",
+      ]);
     },
   );
 
