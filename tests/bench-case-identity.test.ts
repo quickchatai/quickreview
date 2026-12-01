@@ -536,6 +536,32 @@ describe("a rendered round under [review] quiet and the default policy", () => {
   });
 });
 
+describe("a handwritten comments file in neither accepted shape", () => {
+  // MUTATION: make commentsEnvelope return [] for an unsupported shape — this fails.
+  it("is no output that names the file, never an ok empty review", async () => {
+    const cfg = benchConfig("");
+    cfg.review.render_outputs = false;
+    const { summary, caseDir } = await writtenRound(
+      "envelope",
+      {
+        "outcome.json": JSON.stringify({ verdict: "APPROVE", passes: [] }),
+        "comments.json": JSON.stringify({ path: "b.ts", line: 1, body: "[blocker] x" }),
+        "review.md": "Approved",
+        "findings-record.json": JSON.stringify({ findings: [] }),
+      },
+      cfg,
+    );
+    expect(summary.status).toBe("no-output");
+    expect(summary.error).toMatch(/comments\.json/);
+    // Left as the session wrote it.
+    expect(JSON.parse(readFileSync(join(caseDir, "comments.json"), "utf8"))).toEqual({
+      path: "b.ts",
+      line: 1,
+      body: "[blocker] x",
+    });
+  });
+});
+
 describe("the changed files' hunks", () => {
   it("a renamed file with one edited line gets that hunk, not the whole file as added", async () => {
     const repo = join(tmp, "rename");

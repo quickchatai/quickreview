@@ -784,6 +784,16 @@ describe("benchmark export: a cut comment marks ITS record entry, never a neighb
     expect(existsSync(join(d, "comments.session.json"))).toBe(false);
   });
 
+  // MUTATION: in enforceBenchPosting, return null only for `undefined` — this fails.
+  it("a comments file in neither accepted envelope is left as written too", () => {
+    const d = caseDir(SESSION);
+    const one = JSON.stringify(SESSION.comments[0]);
+    writeFileSync(join(d, "comments.json"), one);
+    expect(enforceBenchPosting(d, SNAPPY)).toBeNull();
+    expect(readFileSync(join(d, "comments.json"), "utf8")).toBe(one);
+    expect(existsSync(join(d, "comments.session.json"))).toBe(false);
+  });
+
   // A hand-written case under the default policy is policed for the one cut
   // no policy moves — a posted partial chain — and for nothing else.
   // MUTATION: make benchPolicyToEnforce return null under the default policy
@@ -814,11 +824,14 @@ describe("benchmark export: a cut comment marks ITS record entry, never a neighb
   // MUTATION: read only `record.findings` in policeBenchOutput — this fails.
   it("a record spelled `candidates` that posts a partial chain has that comment cut and its entry marked", () => {
     const findings = structuredClone(SESSION.record.findings) as Array<Record<string, unknown>>;
-    Object.assign(findings.find((f) => f["id"] === "f4")!, {
-      lens: "pass-sec-exploit-chain:delta",
-      kind: "exploit-chain",
-      word: "partial-chain",
-    });
+    Object.assign(
+      findings.find((f) => f["id"] === "f4")!,
+      {
+        lens: "pass-sec-exploit-chain:delta",
+        kind: "exploit-chain",
+        word: "partial-chain",
+      },
+    );
     const record: Record<string, unknown> = { ...SESSION.record, candidates: findings };
     delete record["findings"];
     const d = caseDir({ ...SESSION, record });

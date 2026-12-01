@@ -3,8 +3,10 @@
 // round's own (packages/pi-plugin/src/engine/caseout.ts).
 export { CASE_FILES, prDescription } from "@quickchatai/pi-quickreview/src/engine/caseout.js";
 
-/** Session comments accept both historical bare arrays and wrapped arrays. */
-export function commentsEnvelope(raw: unknown): unknown[] {
+/** Session comments accept both historical bare arrays and wrapped arrays.
+ * Null for anything else (a file not read included), so an unsupported
+ * envelope stays distinguishable from an intentional `[]`. */
+export function commentsEnvelope(raw: unknown): unknown[] | null {
   if (Array.isArray(raw)) return raw;
   if (
     typeof raw === "object" &&
@@ -12,7 +14,7 @@ export function commentsEnvelope(raw: unknown): unknown[] {
     Array.isArray((raw as { comments?: unknown }).comments)
   )
     return (raw as { comments: unknown[] }).comments;
-  return [];
+  return null;
 }
 
 export function singleLineComment(

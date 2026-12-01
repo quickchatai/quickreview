@@ -123,6 +123,7 @@ import {
   type PrefetchMeta,
   type Variant,
 } from "./aacr.js";
+import { commentsEnvelope } from "./artifacts.js";
 import { GIT_ISOLATION_ENV, must, run } from "./exec.js";
 import { dropMetricsFiles } from "./report.js";
 import { resultStemsOutside } from "./armrun.js";
@@ -993,6 +994,9 @@ export async function reviewCase(
       }
     }
     const rawComments = readJson(join(caseDir, CASE_FILES.comments));
+    // A comments file in neither accepted envelope is unreadable output, never
+    // an empty review.
+    const badEnvelope = rawComments !== undefined && commentsEnvelope(rawComments) === null;
     const collected = collectComments(caseDir);
     comments = collected.comments;
     summary.comments.reanchored = collected.reanchored;
@@ -1012,6 +1016,7 @@ export async function reviewCase(
         ? "failed"
         : outcome === undefined ||
             rawComments === undefined ||
+            badEnvelope ||
             (ctx.cfg.review.render_outputs && record === undefined)
           ? "no-output"
           : summary.verdict === "APPROVE" || summary.verdict === "REQUEST_CHANGES"
@@ -1021,6 +1026,9 @@ export async function reviewCase(
     if (summary.status === "no-output" && summary.error === undefined) {
       const still = [
         ...unparseableOutputs(caseDir, ctx.cfg.review.render_outputs),
+        ...(badEnvelope
+          ? [`${CASE_FILES.comments} is neither a comments array nor {"comments": [...]}`]
+          : []),
         ...missingOutputs(caseDir, ctx.cfg.review.render_outputs).map(
           (name) => `${name} not written`,
         ),
