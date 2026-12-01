@@ -830,6 +830,77 @@ describe("replay: cost first, subagents, side by side", () => {
     expect(sinkRows(repo, "new")).toEqual([]);
   });
 
+  // The planner's post-discovery stage (planner.ts `post_plan`): the
+  // chain's `compose` row runs after the wave, over the security leads it
+  // found (templates.ts `renderChainNote`), and is validated with them.
+  // MUTATION: plan only `pass_plan` in ReplayRunner.plan (drop the
+  // `post_plan` rows) — the compose row is neither priced nor run, and this
+  // fails.
+  it("the chain's compose row is priced, runs after its side's discovery over the security leads, and is validated", async () => {
+    const CHAIN = "pass-sec-exploit-chain";
+    write(
+      join(configHome(env), "profiles/acme/threat-model.md"),
+      "# Threat model\n\n## Sinks\n\n- `svc/auth/**` — the token store\n",
+    );
+    const calls: Call[] = [];
+    const isCompose = (spec: CaseSpec): boolean => spec.prompt.includes("Strategy: compose");
+    const rr = runner(calls, undefined, (spec, outcome) =>
+      isCompose(spec)
+        ? {
+            ...outcome,
+            output: [
+              `FINDINGS ${CHAIN} PR#7 @${HEAD}`,
+              `- path: ${FILE}`,
+              "  line: 1",
+              "  kind: exploit-chain",
+              "  severity: P1",
+              "  claim: L1 then L2: any token reaches the session store.",
+            ].join("\n"),
+          }
+        : outcome,
+    );
+    const p = previewOf(await rr.preview({ prs: [7], old: "none" }));
+    const compose = p.prs[0]!.plans.new.find((r) => r.lens === CHAIN && r.strategy === "compose");
+    expect(compose).toBeDefined();
+    expect(p.cases.find((c) => c.id === compose!.case)!.estimate_usd).toBeGreaterThan(0);
+    expect(renderReplayPreview(p)).toContain(`${CHAIN}:compose`);
+    const run = await ran(rr, p.key);
+    const at = calls.findIndex((c) => isCompose(c.spec));
+    expect(at).toBeGreaterThan(-1);
+    // After every discovery case; only validations after it.
+    expect(calls.slice(at + 1).every((c) => c.spec.agent.startsWith(`${VALIDATE_PASS}--`))).toBe(
+      true,
+    );
+    expect(calls[at]!.spec.prompt).toMatch(/\nCHAIN LEADS\nL1 svc\/auth\/token\.py:\d+ — /);
+    expect(
+      calls.some(
+        (c) =>
+          c.spec.agent.startsWith(`${VALIDATE_PASS}--`) &&
+          c.spec.prompt.includes(`FINDINGS ${CHAIN} PR#7`),
+      ),
+    ).toBe(true);
+    const [c] = compareRun(run);
+    expect(c!.findings.new).toContainEqual(
+      expect.objectContaining({ lens: CHAIN, kind: "exploit-chain", validated: true }),
+    );
+
+    // With no security lead the round does not launch it: done, free, unrun.
+    const none: Call[] = [];
+    const quiet = runner(none, undefined, (spec, outcome) => ({
+      ...outcome,
+      output: `FINDINGS ${spec.agent.replace(/--.*$/, "")} PR#7 @${HEAD}\nNONE`,
+    }));
+    const q = previewOf(await quiet.preview({ prs: [7], old: "none" }));
+    const qrun = await ran(quiet, q.key);
+    const qc = q.prs[0]!.plans.new.find((r) => r.strategy === "compose")!;
+    expect(qrun.cases.find((x) => x.id === qc.case)).toMatchObject({
+      status: "done",
+      cost_usd: 0,
+      findings: [],
+    });
+    expect(none.some((x) => isCompose(x.spec))).toBe(false);
+  });
+
   // A PR finding may omit its line (pass-common.md: "omit if unanchorable"):
   // the review body's finding, not a broken answer.
   // MUTATION: read the lens's answer with the scan's grammar in
@@ -1074,10 +1145,11 @@ describe("replay: cost first, subagents, side by side", () => {
       concurrency: 1,
     });
     const p = previewOf(await rr.preview({ prs: [7], old: "none" }));
-    lensCases = p.cases.filter((c) => c.kind === "lens").length;
+    // The discovery cases: a compose row with no lead is never called.
+    lensCases = p.cases.filter((c) => c.kind === "lens" && c.stage === undefined).length;
     const validations = p.cases.filter((c) => c.kind === "validate");
     expect(validations.length).toBeGreaterThan(0);
-    big = p.cap_usd - p.cases.filter((c) => c.kind === "lens").length * 0.0001 - 0.001;
+    big = p.cap_usd - lensCases * 0.0001 - 0.001;
     expect(big + Math.min(...validations.map((v) => v.estimate_usd))).toBeGreaterThan(p.cap_usd);
     const run = await ran(rr, p.key);
     expect(called.some((a) => a.startsWith(`${VALIDATE_PASS}--`))).toBe(false);

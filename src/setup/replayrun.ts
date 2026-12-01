@@ -28,9 +28,11 @@
 //     recorded on the run, never thrown.
 //
 // The order: every lens case first (one per plan row; a case byte-identical
-// on both sides runs once), then each side's validator over that side's
-// candidates for the PR — once for both when both sides planned the same
-// cases and the same validator, since its input is then the same too.
+// on both sides runs once), then each side's post-discovery rows (the
+// chain's `compose`, over the security leads its side's lenses found — not
+// run, and free, when they found none), then each side's validator over that
+// side's candidates for the PR — once for both when both sides planned the
+// same cases and the same validator, since its input is then the same too.
 //
 // Persistence: `<state home>/setup/replay.json` — the last preview (its key
 // and request), the current run, and the rates measured from finished cases
@@ -46,7 +48,7 @@ import {
   renderThreatModelExcerpt,
   resolveThreatModel,
 } from "@quickchatai/pi-quickreview/src/threatmodel.js";
-import type { PassTier } from "@quickchatai/pi-quickreview/src/types.js";
+import type { PassPlanEntry, PassTier } from "@quickchatai/pi-quickreview/src/types.js";
 import { agentModelFlags } from "./caserunner.js";
 import type { CaseOutcome, CaseRunner, Refusal, StateFs } from "./engine.js";
 import {
@@ -54,6 +56,7 @@ import {
   caseEstimate,
   caseKey,
   compareFindings,
+  isChainLead,
   linesRead,
   MAX_REPLAY_PRS,
   measuredRates,
@@ -62,6 +65,7 @@ import {
   REPLAY_CAP_FACTOR,
   REPLAY_FILE,
   REPLAY_VERSION,
+  replayComposePrompt,
   replayLensPrompt,
   replayReads,
   replayValidatorPrompt,
@@ -133,6 +137,8 @@ export interface ReplayPlanRow {
   case: string;
   why?: string;
   focus?: string[];
+  /** An exploit-chain row's search. */
+  strategy?: string;
 }
 
 export interface ReplayCaseState {
@@ -159,6 +165,9 @@ export interface ReplayCaseState {
   started_at: string | null;
   finished_at: string | null;
   kind: "lens" | "validate";
+  /** A lens case that runs after every discovery case of its side (the
+   * chain's `compose`), over what they found. Absent: a discovery case. */
+  stage?: "post-discovery";
   /** How many of its file reads opened the PR (inside its worktree, or its
    * diff file) and how many opened something else — a relative read resolves
    * against the app root, the wrong repository. Absent when the runner did
@@ -232,7 +241,16 @@ export interface ReplayPreview {
   cases: Array<
     Pick<
       ReplayCaseState,
-      "id" | "pr" | "lens" | "tier" | "sides" | "lines" | "estimate_usd" | "rate_basis" | "kind"
+      | "id"
+      | "pr"
+      | "lens"
+      | "tier"
+      | "sides"
+      | "lines"
+      | "estimate_usd"
+      | "rate_basis"
+      | "kind"
+      | "stage"
     >
   >;
   /** Cases planned on both sides and run once. */
@@ -273,7 +291,8 @@ interface CaseJob {
   state: ReplayCaseState;
   agentsDir: string;
   prompt: (candidates: ReplayFinding[]) => string;
-  /** For a validation: the lens cases whose findings it reads, per side. */
+  /** For a validation or a post-discovery case: the lens cases whose
+   * findings it reads, per side. */
   reads?: string[];
   root: string;
   diffPath: string;
@@ -470,6 +489,13 @@ export class ReplayRunner {
       const read: Record<SideName, string[]> = { old: [], new: [] };
       const validators: Partial<Record<SideName, { agent: string; tier: PassTier; text: string }>> =
         {};
+      // Each side's post-discovery rows (the chain's `compose`), and the
+      // threat model its family rows read.
+      const posts: Record<SideName, Array<{ row: PassPlanEntry; text: string }>> = {
+        old: [],
+        new: [],
+      };
+      const excerpts: Record<SideName, string | null> = { old: null, new: null };
       for (const side of SIDES) {
         const s = sides[side];
         // The threat model this side's round would read: the repository's on
@@ -482,7 +508,8 @@ export class ReplayRunner {
             })
           : null;
         const excerpt = threatModel !== null ? renderThreatModelExcerpt(threatModel) : null;
-        const { pass_plan } = buildPassPlan(
+        excerpts[side] = excerpt;
+        const { pass_plan, post_plan } = buildPassPlan(
           s.cfg,
           tree.files,
           { title: pr.title, body: pr.body },
@@ -492,6 +519,11 @@ export class ReplayRunner {
           findCiLinters(tree.root),
           { threatModel },
         );
+        for (const row of post_plan ?? []) {
+          const text = s.agentText(row.agent);
+          if (text === null) errors.push(`the ${side} side's build has no agent ${row.agent}`);
+          else posts[side].push({ row, text });
+        }
         for (const row of pass_plan) {
           const text = s.agentText(row.agent);
           if (text === null) {
@@ -507,6 +539,7 @@ export class ReplayRunner {
             tier: row.tier,
             ...(row.why ? { why: row.why } : {}),
             ...(row.focus ? { focus: row.focus } : {}),
+            ...(row.strategy ? { strategy: row.strategy } : {}),
             ...(excerpt !== null && SECURITY_FAMILY.includes(row.lens)
               ? { threat_model: excerpt }
               : {}),
@@ -560,6 +593,76 @@ export class ReplayRunner {
             case: job.state.id,
             ...(row.why ? { why: row.why } : {}),
             ...(row.focus ? { focus: row.focus } : {}),
+            ...(row.strategy ? { strategy: row.strategy } : {}),
+          });
+        }
+      }
+      // The post-discovery rows, after the wave: each reads its side's
+      // discovery cases, and its task is theirs and its own — so both sides
+      // reading the same cases through the same agent run it once.
+      const discovery: Record<SideName, string[]> = { old: [...read.old], new: [...read.new] };
+      for (const side of SIDES) {
+        for (const { row, text } of posts[side]) {
+          const excerpt = excerpts[side];
+          const task = replayLensPrompt(pr, tree, {
+            lens: row.lens,
+            tier: row.tier,
+            ...(row.why ? { why: row.why } : {}),
+            ...(row.strategy ? { strategy: row.strategy } : {}),
+            ...(excerpt !== null && SECURITY_FAMILY.includes(row.lens)
+              ? { threat_model: excerpt }
+              : {}),
+          });
+          const key = caseKey(text, `${task}\0${discovery[side].join(",")}`);
+          let job = byKey.get(key);
+          if (!job) {
+            const model = caseModelSpec(row.agent, text, route);
+            notePrice(model);
+            const rate = rateFor(model, row.tier, rates);
+            const lines = linesRead(tree, allFiles);
+            bases.add(rate.basis);
+            job = {
+              state: {
+                id: `c${++n}`,
+                pr: pr.number,
+                lens: row.lens,
+                tier: row.tier,
+                agent: row.agent,
+                sides: [],
+                model,
+                lines,
+                estimate_usd: usd(caseEstimate(lines, rate)),
+                rate_basis: rate.basis,
+                status: "pending",
+                cost_usd: null,
+                error: null,
+                findings: null,
+                dropped: 0,
+                none: false,
+                started_at: null,
+                finished_at: null,
+                kind: "lens",
+                stage: "post-discovery",
+              },
+              agentsDir: sides[side].agentsDir,
+              prompt: (leads) => replayComposePrompt(task, leads),
+              reads: discovery[side],
+              root: tree.root,
+              diffPath: tree.diffPath,
+              fingerprint: key,
+            };
+            byKey.set(key, job);
+            jobs.push(job);
+          }
+          if (!job.state.sides.includes(side)) job.state.sides.push(side);
+          read[side].push(job.state.id);
+          state.plans[side].push({
+            agent: row.agent,
+            lens: row.lens,
+            tier: row.tier,
+            case: job.state.id,
+            ...(row.why ? { why: row.why } : {}),
+            ...(row.strategy ? { strategy: row.strategy } : {}),
           });
         }
       }
@@ -729,6 +832,7 @@ export class ReplayRunner {
           estimate_usd: j.state.estimate_usd,
           rate_basis: j.state.rate_basis,
           kind: j.state.kind,
+          ...(j.state.stage ? { stage: j.state.stage } : {}),
         })),
         shared: planned.jobs.filter((j) => j.state.sides.length === 2).length,
         estimate_usd: planned.estimate,
@@ -908,10 +1012,10 @@ export class ReplayRunner {
       const lane = async (): Promise<void> => {
         while (next < list.length && !signal.aborted) {
           const job = list[next]!;
-          // A validation with nothing to read makes no model call: it holds
-          // nothing of the cap.
+          // A validation with nothing to read, or a compose row with no lead,
+          // makes no model call: it holds nothing of the cap.
           const est =
-            job.state.kind === "validate" && readBy(run, job).candidates.length === 0
+            job.reads !== undefined && inputOf(run, job).candidates.length === 0
               ? 0
               : job.state.estimate_usd;
           // Not beside what is in flight: this lane stops, and another may
@@ -939,7 +1043,9 @@ export class ReplayRunner {
       await drainLanes(Math.max(1, Math.min(this.concurrency, list.length)), lane, abort);
       if (!signal.aborted && list.some((j) => j.state.status === "pending")) capHit = true;
     };
-    await phase(jobs.filter((j) => j.state.kind === "lens"));
+    await phase(jobs.filter((j) => j.state.kind === "lens" && j.state.stage === undefined));
+    if (!signal.aborted && !capHit)
+      await phase(jobs.filter((j) => j.state.stage === "post-discovery"));
     if (!signal.aborted && !capHit) await phase(jobs.filter((j) => j.state.kind === "validate"));
     for (const c of run.cases)
       if (c.status === "pending") c.status = capHit ? "skipped" : "stopped";
@@ -967,26 +1073,30 @@ export class ReplayRunner {
       c.status = "stopped";
       return 0;
     }
-    // A validation reads what its side's lenses found.
+    // A validation reads what its side's lenses found; a compose row, the
+    // security leads among it.
     let candidates: ReplayFinding[] = [];
-    if (c.kind === "validate") {
-      const got = readBy(run, job);
+    if (job.reads !== undefined) {
+      const got = inputOf(run, job);
       const read = got.read;
       candidates = got.candidates;
       if (read.some((x) => x.status !== "done")) {
         run.problems.push(
-          `${c.id}: the validator reads only what finished — ${read
+          `${c.id}: the ${c.kind === "validate" ? "validator" : `${c.lens} row`} reads only what finished — ${read
             .filter((x) => x.status !== "done")
             .map((x) => x.id)
             .join(", ")} did not`,
         );
       }
       if (candidates.length === 0) {
-        // Nothing to validate is a finished validation, and free.
+        // Nothing to validate is a finished validation, and free; a compose
+        // row with no lead is not launched (a round's `CHAIN-SKIPPED no
+        // leads`), and is free.
         c.status = "done";
         c.cost_usd = 0;
         c.findings = [];
-        c.kept = c.doubted = c.killed = 0;
+        if (c.kind === "validate") c.kept = c.doubted = c.killed = 0;
+        else c.none = true;
         c.finished_at = this.ports.clock().toISOString();
         return 0;
       }
@@ -1104,13 +1214,18 @@ export class ReplayRunner {
   }
 }
 
-/** The cases a validation reads and the findings they answered with. */
-function readBy(
+/** The cases a validation or a compose row reads, and what it is handed of
+ * their findings: all of them, or the security leads among them. */
+function inputOf(
   run: ReplayRun,
   job: CaseJob,
 ): { read: ReplayCaseState[]; candidates: ReplayFinding[] } {
   const read = (job.reads ?? []).map((id) => run.cases.find((x) => x.id === id)!);
-  return { read, candidates: read.flatMap((x) => x.findings ?? []) };
+  const found = read.flatMap((x) => x.findings ?? []);
+  return {
+    read,
+    candidates: job.state.stage === "post-discovery" ? found.filter(isChainLead) : found,
+  };
 }
 
 /** The hard stop a replay estimate gets — the preview's and the run's. */

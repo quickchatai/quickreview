@@ -200,6 +200,9 @@ export interface LensRow {
   /** The threat model a security-family row reads (`renderThreatModelExcerpt`),
    * as a round's task carries it. */
   threat_model?: string;
+  /** An exploit-chain row's search (`delta`, `forward`, `backward`, or
+   * `compose` after the discovery wave): the `Strategy:` line it reads. */
+  strategy?: string;
 }
 
 function clip(text: string, max: number): string {
@@ -276,6 +279,7 @@ export function replayLensPrompt(pr: ReplayPr, tree: ReplayTree, row: LensRow): 
   return [
     `REPLAY — ${row.lens} at ${row.tier}.`,
     ...prHeader(pr, tree),
+    ...(row.strategy ? ["", `Strategy: ${row.strategy}`] : []),
     ...(row.why ? ["", `Why this lens is in the plan: ${row.why}`] : []),
     ...(row.threat_model ? ["", "## Threat model", "", row.threat_model] : []),
     ...(row.focus && row.focus.length > 0
@@ -288,6 +292,31 @@ export function replayLensPrompt(pr: ReplayPr, tree: ReplayTree, row: LensRow): 
     "",
     `Answer with exactly your findings block headed \`FINDINGS ${row.lens} PR#${pr.number} @${tree.sha}\` (or NONE).`,
   ].join("\n");
+}
+
+/** Whether a finding is a security lead the chain's `compose` row reads, as
+ * a round's session collects them: raised by a `pass-sec-*` lens or
+ * `pass-security`, or of a `kind` that begins `security`, `exploit-chain` or
+ * `partial-chain`. */
+export function isChainLead(f: Pick<ReplayFinding, "lens" | "kind">): boolean {
+  return (
+    f.lens.startsWith("pass-sec-") ||
+    f.lens === "pass-security" ||
+    /^(security|exploit-chain|partial-chain)/.test(f.kind)
+  );
+}
+
+/** The `compose` row's task: its lens task, then this side's security leads
+ * as a round's session hands them over, one line each, `L1 <path:line> —
+ * <claim>`. */
+export function replayComposePrompt(task: string, leads: ReadonlyArray<ReplayFinding>): string {
+  const at = (f: ReplayFinding): string =>
+    f.body_only
+      ? f.path
+      : `${f.path}:${f.start === f.end ? f.start : `${f.start}-${f.end}`}${f.side === "LEFT" ? " (LEFT)" : ""}`;
+  return [task, "", "CHAIN LEADS", ...leads.map((f, i) => `L${i + 1} ${at(f)} — ${f.claim}`)].join(
+    "\n",
+  );
 }
 
 /** The validator's task over one side's candidates for one PR, grouped by lens. */
