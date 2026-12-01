@@ -1710,3 +1710,79 @@ describe("the memory switch reaches a running memory sidecar", () => {
     expect(s.runs.map((r) => r.at(-1))).toEqual(["daemon"]);
   });
 });
+
+describe("the root key goes only to an endpoint shown to be this installation's", () => {
+  // Minting sends the server's root key. Through a listener this step did not
+  // open (a forward to another install, or anything else on the port) it would
+  // hand that key to a server that is not this installation's.
+  function withForwardAdapter(started: boolean | null, choices: Record<string, unknown> = {}) {
+    const server = fakeServer();
+    const asked: Array<{ container: string; sshHost?: string }> = [];
+    const a: OnboardAdapters = {
+      ...adapters(server.fetchFn),
+      memoryForward: async (req) => {
+        asked.push({ container: req.container, ...(req.sshHost ? { sshHost: req.sshHost } : {}) });
+        return started === null
+          ? null
+          : { started, detail: "forward for the test", stop: () => {} };
+      },
+    };
+    const run = (over: Partial<MemoryStepOptions> = {}) =>
+      memoryStep(stepOptions({ base: undefined, ...over })).run({
+        adapters: a,
+        input: { choice: "configure" },
+        choices,
+        data: {},
+        recordChoice: () => {},
+      });
+    const adminCalls = () => server.calls.filter((c) => c.includes("/admin/"));
+    return { run, asked, adminCalls };
+  }
+
+  it("refuses to send it through a forward this step did not open", async () => {
+    // MUTATION: drop the endpoint check before mintUserKeys — this fails.
+    const f = withForwardAdapter(false);
+    const report = await f.run();
+    expect(report.ok).toBe(false);
+    expect(detailOf(report, "memory-endpoint")?.detail).toMatch(
+      /QCR_OV_BASE=http:\/\/127\.0\.0\.1:1933/,
+    );
+    expect(f.adminCalls()).toEqual([]);
+    // Phase A is still done: the root key is on disk for the daemon's boot.
+    expect(existsSync(join(secretsDir, ROOT_KEY_FILE))).toBe(true);
+    expect(existsSync(keysFile)).toBe(false);
+  });
+
+  it("refuses when no forward could be opened but something answers", async () => {
+    const f = withForwardAdapter(null);
+    const report = await f.run();
+    expect(detailOf(report, "memory-endpoint")?.ok).toBe(false);
+    expect(f.adminCalls()).toEqual([]);
+  });
+
+  it("mints through a forward this step opened to this installation", async () => {
+    const f = withForwardAdapter(true);
+    const report = await f.run();
+    expect(report.checks.filter((c) => !c.ok)).toEqual([]);
+    expect(f.adminCalls().length).toBeGreaterThan(0);
+  });
+
+  it("mints through an endpoint the operator names with QCR_OV_BASE", async () => {
+    const f = withForwardAdapter(false);
+    const report = await f.run({ env: { QCR_OV_BASE: "http://127.0.0.1:1933" } });
+    expect(report.checks.filter((c) => !c.ok)).toEqual([]);
+    expect(f.adminCalls().length).toBeGreaterThan(0);
+  });
+
+  it("on the server route opens its own forward over ssh to the recorded alias", async () => {
+    writeFileSync(
+      join(dirname(stateDir), "config.toml"),
+      '[tui]\ncontainer = "my-reviewer"\nmemory_container = "my-memory"\n',
+    );
+    const f = withForwardAdapter(true, { topology: "vm", vm_ssh_alias: "review-box" });
+    const report = await f.run();
+    expect(f.asked).toEqual([{ container: "my-memory", sshHost: "review-box" }]);
+    expect(detailOf(report, "memory-endpoint")).toBeUndefined();
+    expect(f.adminCalls().length).toBeGreaterThan(0);
+  });
+});

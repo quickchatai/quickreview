@@ -1,18 +1,21 @@
 // The memory forward, held open for ONE onboarding step call.
 //
-// On the compose route the memory engine listens only on its own container's
-// loopback; this machine reaches it through the memory forward, the same relay
-// the TUI runs in-process (src/tui/memforward.ts over
-// scripts/companion-memory-forward.mjs). The wizard runs before any TUI, so
-// without this the memory steps' phase B (minting the user keys, the
-// confinement matrix) found nothing listening and sent the operator to a
-// second terminal — and a wizard driven in order never got memory working.
+// The memory engine listens only on its own container's loopback (the compose
+// sidecar here, or on the server); this machine reaches it through the memory
+// forward, the same relay the TUI runs in-process (src/tui/memforward.ts over
+// scripts/companion-memory-forward.mjs): a local `docker exec` on the compose
+// route, ssh to the recorded alias on the server route. The wizard runs
+// before any TUI, so without this the memory steps' phase B (minting the user
+// keys, the confinement matrix) found nothing listening and sent the operator
+// to a second terminal — and a wizard driven in order never got memory
+// working.
 //
 // A forward that is already listening (`qcr tui`, the systemd unit) is
-// adopted and left alone; one this opens is closed when the step ends, so the
-// wizard leaves nothing running behind it. The real adapter assembly
-// (extensions/onboarding.ts) hands this to the steps; a test's adapters never
-// do, so no test binds a port.
+// adopted and left alone (the memory step sends no root key through it); one
+// this opens is closed when the step ends, so the wizard leaves nothing
+// running behind it. The real adapter assembly (extensions/onboarding.ts)
+// hands this to the steps; a test's adapters never do, so no test binds a
+// port.
 import { MemoryForward } from "../tui/memforward.js";
 
 export interface StepForwardRequest {
@@ -23,6 +26,9 @@ export interface StepForwardRequest {
   /** The memory sidecar's container. */
   container: string;
   sudoDocker: boolean;
+  /** The server route's ssh alias: the forward relays over ssh to that host.
+   * Absent: the compose route, a local `docker exec`. */
+  sshHost?: string;
   log?: (line: string) => void;
 }
 
@@ -43,8 +49,9 @@ export async function openStepMemoryForward(
     baseUrl: req.baseUrl,
     repoRoot: req.repoRoot,
     env,
-    local: true,
+    local: req.sshHost === undefined,
     sudoDocker: req.sudoDocker,
+    ...(req.sshHost !== undefined ? { sshHost: req.sshHost } : {}),
     container: req.container,
     ...(req.log ? { log: req.log } : {}),
   });

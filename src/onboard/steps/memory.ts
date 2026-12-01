@@ -559,6 +559,20 @@ export const MEMORY_SWITCH_CHECK = "memory-switch";
 /** The check row that says phase B waits on a server not answering yet. */
 export const MEMORY_SERVER_CHECK = "memory-server";
 
+/** The check row that refuses to send the root key to an endpoint not shown
+ * to be this installation's. */
+export const MEMORY_ENDPOINT_CHECK = "memory-endpoint";
+
+/** Why the root key was not sent to `base`, and the two ways forward. */
+function endpointUnprovenDetail(base: string): string {
+  return (
+    `the server answering at ${base} is not shown to be this installation's memory engine: this step did not open the ` +
+    "forward there (something else already listens — `qcr tui`, the forward's systemd unit, or a forward to another " +
+    "install), so the server's root key was not sent to it. Stop that forward and run this step again: the step opens " +
+    `its own, to this installation. If it is this installation's, name it with QCR_OV_BASE=${base} and run this step again.`
+  );
+}
+
 /** A run that landed phase A (the root key) and stopped only because the
  * server is not up yet: on a stack not running memory, the bring-up starts
  * it and the memory_user_keys step finishes phase B. Any other failure is a
@@ -778,6 +792,8 @@ interface Resolved {
   secretsDir: string;
   keys: KeysFileChoice;
   base: string;
+  /** `base` is the operator's own choice (`QCR_OV_BASE`, or the option). */
+  pinned: boolean;
   account: string;
   env: NodeJS.ProcessEnv;
   home: string;
@@ -799,9 +815,11 @@ function resolvePaths(opts: MemoryStepOptions, ctx: StepContext): Resolved {
   // The endpoint is the memory forward's loopback listener on both routes —
   // the engine is never published on a host port (docker-compose.yml, the
   // playbook) — so this step reaches memory exactly where the TUI does.
-  const base = opts.base ?? ((env.QCR_OV_BASE ?? "").trim() || tuiMemoryBaseUrl(env));
+  const named = (env.QCR_OV_BASE ?? "").trim();
+  const base = opts.base ?? (named || tuiMemoryBaseUrl(env));
   const account = opts.account ?? ((env.QCR_OV_ADMIN_ACCOUNT ?? "").trim() || "default");
-  return { secretsDir, keys, base, account, env, home, mounted };
+  const pinned = opts.base !== undefined || named !== "";
+  return { secretsDir, keys, base, pinned, account, env, home, mounted };
 }
 
 /** The host dirs bring-up mounts into the daemon container besides the
@@ -896,10 +914,12 @@ function serverUnreachableDetail(ctx: StepContext, base: string, why: string): s
     );
   return (
     `no OpenViking answering at ${base} (${why}). The root key is in place, which is what the daemon needs at boot. ` +
-    "The memory engine listens only on its own container's loopback (the memory sidecar on the laptop route), so this machine reaches it through the memory " +
-    "forward: bring the stack up if it is not, then start the forward in another terminal, from the repo root — " +
-    `${cmd("run")} — or install it as the systemd unit with the same flags, ${cmd("install")}, or open \`qcr tui\`, which ` +
-    "starts one — and run this step again: the two user keys are minted and placed. Nothing is lost by waiting."
+    "The memory engine listens only on its own container's loopback on the server, so this machine reaches it through a memory " +
+    "forward the wizard opens itself over ssh for each step call: deploy the stack if it is not, check that ssh to the server " +
+    "works without a prompt and the memory container runs, then run this step again — the two user keys are minted and placed. " +
+    `Nothing is lost by waiting. The same forward by hand is ${cmd("run")}; one that stays up for the companion is ` +
+    `${cmd("install")} (the systemd unit) or \`qcr tui\`. While one of those listens at ${base}, this step sends the root ` +
+    "key through it only when QCR_OV_BASE names it."
   );
 }
 
@@ -1087,6 +1107,10 @@ export function memoryStep(opts: MemoryStepOptions = {}): OnboardingStep {
     return read(answer);
   };
 
+  // The step calls whose memory endpoint is a forward the call opened itself,
+  // to this installation's memory engine (`withForward`).
+  const ownForward = new WeakSet<StepContext>();
+
   const loaders = () => {
     const fallback = defaultLoaders(packageRoot());
     return {
@@ -1154,7 +1178,7 @@ export function memoryStep(opts: MemoryStepOptions = {}): OnboardingStep {
           return { ok: declined.every((c) => c.ok), checks: declined, data: { declined: true } };
         }
 
-        const { secretsDir, keys, base, account } = resolvePaths(opts, ctx);
+        const { secretsDir, keys, base, pinned, account } = resolvePaths(opts, ctx);
         // A failed switch-on stays in `checks` and turns the step red at the end;
         // the keys are still worth placing.
         const checks: CheckResult[] = [...switchChecks];
@@ -1222,6 +1246,18 @@ export function memoryStep(opts: MemoryStepOptions = {}): OnboardingStep {
             detail: ready.answering
               ? `OpenViking answers at ${base} but is not ready (${ready.detail}). Check the engine and embedder logs, then run this step again; the memory forward already reaches it.`
               : serverUnreachableDetail(ctx, base, ready.detail),
+          });
+          return { ok: false, checks, data: { root_key_placed: true, keys_file: keys.path } };
+        }
+
+        // Minting sends the server's root key: only to an endpoint shown to
+        // be this installation's — one the operator named, or a forward this
+        // step call opened itself to this installation's memory engine.
+        if (!pinned && !ownForward.has(ctx)) {
+          checks.push({
+            name: MEMORY_ENDPOINT_CHECK,
+            ok: false,
+            detail: endpointUnprovenDetail(base),
           });
           return { ok: false, checks, data: { root_key_placed: true, keys_file: keys.path } };
         }
@@ -1442,10 +1478,13 @@ export function memoryStep(opts: MemoryStepOptions = {}): OnboardingStep {
     },
   };
 
-  // On the compose route the engine is reachable from this machine only
-  // through the memory forward, and the wizard runs before any TUI has opened
+  // The engine is reachable from this machine only through the memory
+  // forward (a local `docker exec` on the compose route, ssh to the recorded
+  // alias on the server route), and the wizard runs before any TUI has opened
   // one: each call holds one open for its own duration (adopting a running
-  // forward, closing one it started). A declined memory needs no server.
+  // forward, closing one it started). A call that started its own is marked
+  // in `ownForward`: only through it does `run` send the root key. A declined
+  // memory needs no server.
   const withForward = async (
     ctx: StepContext,
     body: () => Promise<StepReport>,
@@ -1454,20 +1493,23 @@ export function memoryStep(opts: MemoryStepOptions = {}): OnboardingStep {
     const declined =
       ctx.input.choice === "declined" ||
       (ctx.input.choice === undefined && ctx.choices[MEMORY_CHOICE_KEY] === "declined");
-    if (!open || declined || topologyOf(ctx.choices) === "vm") return body();
+    const vm = topologyOf(ctx.choices) === "vm";
     const facts = remoteFactsFor(ctx.adapters, ctx.choices);
+    if (!open || declined || (vm && facts.alias === "")) return body();
     let forward: Awaited<ReturnType<typeof open>> = null;
     try {
       forward = await open({
         baseUrl: resolvePaths(opts, ctx).base,
         repoRoot: packageRoot(),
-        container: composeMemoryContainer(facts),
+        container: vm ? facts.memoryContainer : composeMemoryContainer(facts),
         sudoDocker: facts.sudo,
+        ...(vm ? { sshHost: facts.alias } : {}),
         log: (line) => ctx.adapters.log?.(line),
       });
     } catch {
       forward = null;
     }
+    if (forward?.started) ownForward.add(ctx);
     try {
       const report = await body();
       return forward?.started
@@ -1480,6 +1522,7 @@ export function memoryStep(opts: MemoryStepOptions = {}): OnboardingStep {
           }
         : report;
     } finally {
+      ownForward.delete(ctx);
       forward?.stop();
     }
   };
