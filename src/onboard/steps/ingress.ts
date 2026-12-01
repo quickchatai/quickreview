@@ -220,12 +220,23 @@ function sectionSpan(
   return { header: header.index, body, end: body + (nextTable?.index ?? toml.length - body) };
 }
 
+/** The blank lines a section ends with, before the next table's header. */
+function trailingBlankLines(text: string): string {
+  return /\n((?:[ \t]*\n)*)$/.exec(text)?.[1] ?? "";
+}
+
 /** Replace `[section]`…(next top-level table) with `body`; insert before the
  * anchor (or append) when the section does not exist. Commented-out template
- * blocks (`#[ingress]`) are left exactly as they are — they are documentation. */
+ * blocks (`#[ingress]`) are left exactly as they are — they are documentation.
+ * The blank lines between the section and the next table stay as they were,
+ * so rewriting a section with the body it already has changes nothing. */
 export function patchTomlSection(toml: string, section: string, body: string): string {
   const span = sectionSpan(toml, section);
-  if (span !== null) return `${toml.slice(0, span.header)}${body}${toml.slice(span.end)}`;
+  if (span !== null) {
+    const kept = trailingBlankLines(toml.slice(span.header, span.end));
+    const content = body.replace(/\n(?:[ \t]*\n)*$/, "\n");
+    return `${toml.slice(0, span.header)}${content}${kept}${toml.slice(span.end)}`;
+  }
   const anchor = INGRESS_ANCHOR.exec(toml);
   if (anchor?.index !== undefined)
     return `${toml.slice(0, anchor.index)}${body}\n${toml.slice(anchor.index)}`;

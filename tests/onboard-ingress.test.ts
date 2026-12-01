@@ -114,6 +114,19 @@ describe("deterministic file surgery", () => {
     expect(readTomlKey(patched, "daemon", "poll_interval_s")).toBe("300");
   });
 
+  it("patchTomlSection rewriting a section it inserted with the same body changes nothing", () => {
+    const body = '[ingress]\nshape = "polling"\n';
+    const once = patchTomlSection(exampleConfig, "ingress", body);
+    expect(once).toContain(`${body}\n[daemon]`);
+    expect(patchTomlSection(once, "ingress", body)).toBe(once);
+    // A section at the end of the file, and one whose next table is indented.
+    const tail = "[server]\nport = 1\n";
+    expect(patchTomlSection(tail, "ingress", body)).toBe(`${tail}\n${body}`);
+    expect(patchTomlSection(`${tail}\n${body}`, "ingress", body)).toBe(`${tail}\n${body}`);
+    const indented = `${body}\n\n  [daemon]\n  x = 2\n`;
+    expect(patchTomlSection(indented, "ingress", body)).toBe(indented);
+  });
+
   it("patchTomlSection REPLACES an existing section, keeping the rest byte-identical", () => {
     const once = patchTomlSection(exampleConfig, "ingress", '[ingress]\nshape = "tunnel-file"\n');
     const twice = patchTomlSection(once, "ingress", '[ingress]\nshape = "none"\n');
@@ -702,6 +715,31 @@ describe("the secrets dir is the one every step resolves", () => {
 });
 
 describe("delivery of ingress changes", () => {
+  it("a second identical run is no config change, so the daemon is not restarted again", async () => {
+    const streamed: string[][] = [];
+    const engine = new OnboardingEngine(
+      [
+        ingressStep({
+          stream: {
+            run: async (cmd, args) => {
+              streamed.push([cmd, ...args]);
+              return { code: 0, stdout: "", stderr: "" };
+            },
+          },
+        }),
+      ],
+      adapters(fakeDocker([["daemon", "running"]], null)),
+    );
+    await engine.runStep(INGRESS_STEP_ID, { choice: "polling" });
+    const written = configText();
+    const restarts = (): number => streamed.filter((c) => c.includes("restart")).length;
+    expect(restarts()).toBe(1);
+    const again = await engine.runStep(INGRESS_STEP_ID, { choice: "polling" });
+    expect(again.ok, again.failures.join("; ")).toBe(true);
+    expect(configText()).toBe(written);
+    expect(restarts()).toBe(1);
+  });
+
   it("restarts a running daemon and retries a failed delivery even when the config is already written", async () => {
     // Counts the daemon restarts; the sidecar's own `up` is the same stream.
     let attempts = 0;
@@ -1054,14 +1092,11 @@ describe("the named tunnel on a server", () => {
 
   async function namedOnServer(unit: string) {
     writeFileSync(join(secretsDir, "tunnel_token"), "connector-token\n");
-    // The config is already written: this run has nothing to ship. (The
-    // first write inserts [ingress] with a blank line after it, which the
-    // second run's rewrite drops, so it takes two runs to settle.)
-    for (let i = 0; i < 2; i++)
-      await fake().engine.runStep(INGRESS_STEP_ID, {
-        choice: "named",
-        hostname: "review.example.com",
-      });
+    // The config is already written: this run has nothing to ship.
+    await fake().engine.runStep(INGRESS_STEP_ID, {
+      choice: "named",
+      hostname: "review.example.com",
+    });
     seedChoices({ topology: "vm", vm_ssh_alias: "review-box" });
     const calls: string[][] = [];
     const engine = new OnboardingEngine(
