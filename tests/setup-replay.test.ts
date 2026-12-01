@@ -733,7 +733,9 @@ describe("replay: cost first, subagents, side by side", () => {
     const calls: Call[] = [];
     const left = `FINDINGS pass-baseline PR#7 @${HEAD}\n- path: ${FILE}\n  line: 2\n  side: LEFT\n  kind: correctness\n  severity: P2\n  claim: The removed return was the only exit for an empty token.`;
     const rr = runner(calls, undefined, (spec, outcome) =>
-      spec.agent.startsWith("pass-baseline--") ? { ok: true, output: left, cost_usd: 0.0001 } : outcome,
+      spec.agent.startsWith("pass-baseline--")
+        ? { ok: true, output: left, cost_usd: 0.0001 }
+        : outcome,
     );
     const p = previewOf(await rr.preview({ prs: [7], old: "none" }));
     const run = await ran(rr, p.key);

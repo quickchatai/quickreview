@@ -96,7 +96,9 @@ describe("every replay task names where to open each file", () => {
       tier: "high" as never,
       focus: ["svc/auth/token.py", "svc/old.py"],
     });
-    expect(task).toContain(`Your focus files (2):\n- svc/auth/token.py — open ${ROOT}/svc/auth/token.py`);
+    expect(task).toContain(
+      `Your focus files (2):\n- svc/auth/token.py — open ${ROOT}/svc/auth/token.py`,
+    );
     expect(task).toContain(
       "- svc/old.py — not in the worktree (removed); its old lines are in the diff",
     );

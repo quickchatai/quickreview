@@ -33,13 +33,7 @@ import {
   RISK_TIER,
   type PassTier,
 } from "@quickchatai/pi-quickreview/src/types.js";
-import {
-  candidateItem,
-  linesMeet,
-  SEVERITIES,
-  UNCLASSIFIED_KIND,
-  type PrFinding,
-} from "./scan.js";
+import { candidateItem, linesMeet, SEVERITIES, UNCLASSIFIED_KIND, type PrFinding } from "./scan.js";
 
 export const REPLAY_FILE = "setup/replay.json";
 export const REPLAY_VERSION = 1;
