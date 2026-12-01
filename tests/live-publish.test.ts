@@ -73,6 +73,27 @@ describe("RoundProgressPublisher", () => {
     expect(readFileSync(progressLogPath(snapshotPath), "utf8")).toBe(r.goldenTransitions);
   });
 
+  it("a replacement worker appends only the transitions the log does not hold yet", () => {
+    const r = recorded();
+    const lines = readFileSync(r.logPath, "utf8").split("\n").filter(Boolean);
+    const dir = scratch();
+    const log = join(dir, "main.jsonl");
+    const snapshotPath = roundProgressPath(dir, PR);
+    const who = { pr: PR, session: `pr-${PR}` };
+    const cut = Math.floor(lines.length / 3);
+    // The first worker publishes the first third, then dies before it
+    // publishes the second third it wrote.
+    writeFileSync(log, "");
+    for (const line of lines.slice(0, cut)) appendFileSync(log, `${line}\n`);
+    new RoundProgressPublisher({ logPath: log, snapshotPath, who }).catchUp();
+    for (const line of lines.slice(cut, 2 * cut)) appendFileSync(log, `${line}\n`);
+    // The replacement resumes the same log and re-projects it from its start.
+    for (const line of lines.slice(2 * cut)) appendFileSync(log, `${line}\n`);
+    new RoundProgressPublisher({ logPath: log, snapshotPath, who }).catchUp();
+    expect(readFileSync(progressLogPath(snapshotPath), "utf8")).toBe(r.goldenTransitions);
+    expect(readFileSync(snapshotPath, "utf8")).toBe(r.goldenSnapshot);
+  });
+
   it("leaves a torn last line for the next catch-up", () => {
     const r = recorded();
     const text = readFileSync(r.logPath, "utf8");
