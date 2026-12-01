@@ -399,7 +399,9 @@ export function realHomeAdapters(o: {
 }
 
 /** What a compose project needs from the app: the stack, the tunnel
- * wrappers' build context, and the config template the steps fill from. */
+ * wrappers' build context, and the config template the steps fill from. The
+ * steps' own machinery (the memory scripts, the GitHub App manifest) is read
+ * from the app's package root (src/config.ts `sandboxRoot`), never from here. */
 export const STACK_FILES: readonly string[] = [
   "docker-compose.yml",
   join("docker", "tunnel"),

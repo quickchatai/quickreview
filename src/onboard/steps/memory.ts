@@ -76,10 +76,11 @@ import {
 import { homedir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
-import { OPENVIKING_DEFAULTS, parseConfig } from "../../config.js";
+import { OPENVIKING_DEFAULTS, parseConfig, sandboxRoot as appRoot } from "../../config.js";
 import { configHome, locateKeysFile, locateSecrets } from "../../install.js";
 import { tuiMemoryBaseUrl } from "../../tui/memoryurl.js";
 import { shellQuote } from "../../tui/remote.js";
+import { COMPOSE_MEMORY_CONTAINER, composeMemoryFor } from "../../tui/route.js";
 import { CHOICE_KEYS, MEMORY_CHOICE_IDS, type MemoryChoice } from "../choices.js";
 import { deliverConfigChange } from "./configdelivery.js";
 import { configMountOf, MEMORY_HOST, memoryEndpointPatch } from "./bringup.js";
@@ -93,7 +94,12 @@ import {
 import { assertNoDryRunEdit, patchToml, type TomlEdit } from "./configfill.js";
 import { readTomlKey } from "./ingress.js";
 import { topologyOf } from "./topology.js";
-import { remoteFactsFor, stackTransportFor, type TransportOptions } from "./transport.js";
+import {
+  remoteFactsFor,
+  stackTransportFor,
+  type RemoteFacts,
+  type TransportOptions,
+} from "./transport.js";
 import type { CheckResult, OnboardingStep, StepContext, StepReport } from "../engine.js";
 
 export const MEMORY_STEP_ID = "memory";
@@ -615,7 +621,14 @@ function switchStillOff(ctx: StepContext): CheckResult {
 
 // ---- the step ---------------------------------------------------------------
 
-function defaultLoaders(root: string): {
+/** The forward script the operator runs, under the app's own package root
+ * (src/config.ts `sandboxRoot`): the checkout, the installed package or the
+ * image tree, never the stack dir a package-manager install keeps its state
+ * in, which holds no scripts/. */
+const forwardScript = (): string => join(appRoot(), "scripts", "companion-memory-forward.mjs");
+
+/** The two scripts, from the app's own package root (as `forwardScript`). */
+function defaultLoaders(root: string = appRoot()): {
   provision: () => Promise<ProvisionModule>;
   matrix: () => Promise<MatrixModule>;
 } {
@@ -732,15 +745,26 @@ export function forwardFlags(ctx: StepContext): string {
   ].join(" ");
 }
 
+/** The container the step's own forward relays into on this machine: the one
+ * `[tui] memory_container` names, else the compose memory sidecar, by the
+ * TUI's rule (src/tui/route.ts): the `-memory-N` beside a compose `-daemon-N`,
+ * else the bundled project's. Never the daemon's container, which runs no
+ * engine on this route, as a config the fill step has not written yet says. */
+export function localMemoryContainer(facts: RemoteFacts): string {
+  if (facts.memoryContainer !== facts.container) return facts.memoryContainer;
+  return composeMemoryFor(facts.container) || COMPOSE_MEMORY_CONTAINER;
+}
+
 /** Why nothing answered at `base`, and the one thing that makes it answer: the
  * memory forward, in the mode this topology needs, with this install's own
  * flags. The engine listens on its own container's loopback (the compose
  * `memory` sidecar on the laptop route) and is never published. */
 function serverUnreachableDetail(ctx: StepContext, base: string, why: string): string {
+  // from the stack dir (the compose lookup in the flags), the app's own script
   const root = shellQuote(rootOf(ctx.adapters));
+  const script = shellQuote(forwardScript());
   const flags = forwardFlags(ctx);
-  const cmd = (sub: string): string =>
-    `\`cd ${root} && node scripts/companion-memory-forward.mjs ${sub} ${flags}\``;
+  const cmd = (sub: string): string => `\`cd ${root} && node ${script} ${sub} ${flags}\``;
   if (topologyOf(ctx.choices) !== "vm")
     return (
       `no OpenViking answering at ${base} (${why}). The root key is in place, which is what the daemon needs at boot. ` +
@@ -939,7 +963,7 @@ export function memoryStep(opts: MemoryStepOptions = {}): OnboardingStep {
   };
 
   const loaders = (ctx: StepContext) => {
-    const fallback = defaultLoaders(rootOf(ctx.adapters));
+    const fallback = defaultLoaders();
     return {
       provision: opts.loadProvision ?? fallback.provision,
       matrix: opts.loadMatrix ?? fallback.matrix,
@@ -1279,8 +1303,8 @@ export function memoryStep(opts: MemoryStepOptions = {}): OnboardingStep {
     try {
       forward = await open({
         baseUrl: resolvePaths(opts, ctx).base,
-        repoRoot: rootOf(ctx.adapters),
-        container: facts.memoryContainer,
+        repoRoot: appRoot(),
+        container: localMemoryContainer(facts),
         sudoDocker: facts.sudo,
         log: (line) => ctx.adapters.log?.(line),
       });
@@ -1375,7 +1399,7 @@ async function matrixChecks(
         ? "the matrix produced no rows — it did not run"
         : `${report.rows.length - report.failed - report.unclear} pass, ${report.failed} fail, ${report.unclear} inconclusive` +
           (report.failed === 0 && report.unclear === 0
-            ? " (run `node scripts/companion-memory-forward.mjs verify --write` for the write half)"
+            ? ` (run \`node ${shellQuote(forwardScript())} verify --write\` for the write half)`
             : " — an inconclusive cell is not a pass"),
   });
   return checks;
