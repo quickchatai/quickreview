@@ -126,11 +126,12 @@ export function renderReplayPreview(p: ReplayPreview): string {
 }
 
 function finding(f: ReplayFinding): string {
-  // A finding its lens wrote with no line is about its whole file.
+  // A finding its lens wrote with no line is about its whole file; one on
+  // the diff's LEFT side counts its line in the base file.
   const at =
-    f.start !== null && f.end !== null
+    (f.start !== null && f.end !== null
       ? findingLocation({ path: f.path, start: f.start, end: f.end })
-      : `${f.path} [whole file]`;
+      : `${f.path} [whole file]`) + (f.side === "LEFT" ? " [base side]" : "");
   const doubt = f.doubt
     ? ` — MAY NOT BE VALID (${f.doubt.word})`
     : f.validated

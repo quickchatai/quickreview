@@ -164,7 +164,7 @@ describe("every replay task names where to open each file", () => {
     expect(task).toContain("  severity: P1");
     expect(task).toContain("  reachability: contrived");
     expect(task).toContain("  detail: an expired token passes check() and reaches the session");
-    expect(task).toMatch(/keep each survivor's path, line, kind and detail/);
+    expect(task).toMatch(/keep each survivor's path, line, side, kind and detail/);
   });
 });
 

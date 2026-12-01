@@ -724,6 +724,33 @@ describe("replay: cost first, subagents, side by side", () => {
     );
   });
 
+  // `side: LEFT` puts a finding on the base side of the diff — a removed
+  // line, whose number counts in the base file, not the head.
+  // MUTATION: drop the side from the PR finding reader (parsePrFindings) —
+  // the finding reaches the validator and the comparison as a head-side
+  // line, and this fails.
+  it("a finding on the base side of the diff keeps its side through the validator to the comparison", async () => {
+    const calls: Call[] = [];
+    const left = `FINDINGS pass-baseline PR#7 @${HEAD}\n- path: ${FILE}\n  line: 2\n  side: LEFT\n  kind: correctness\n  severity: P2\n  claim: The removed return was the only exit for an empty token.`;
+    const rr = runner(calls, undefined, (spec, outcome) =>
+      spec.agent.startsWith("pass-baseline--") ? { ok: true, output: left, cost_usd: 0.0001 } : outcome,
+    );
+    const p = previewOf(await rr.preview({ prs: [7], old: "none" }));
+    const run = await ran(rr, p.key);
+    const lens = run.cases.find((c) => c.kind === "lens" && c.lens === "pass-baseline")!;
+    expect(lens.findings).toMatchObject([{ start: 2, end: 2, side: "LEFT" }]);
+    const task = calls.find((c) => c.spec.agent.startsWith(`${VALIDATE_PASS}--`))!.spec.prompt;
+    expect(task).toContain(`- path: ${FILE}\n  line: 2\n  side: LEFT\n`);
+    const [c] = compareRun(run);
+    expect(c!.both.find((b) => b.new!.lens === "pass-baseline")!.new).toMatchObject({
+      side: "LEFT",
+      validated: true,
+    });
+    expect(renderReplayStatus(rr.status())).toContain(
+      `${FILE}:2 [base side] (pass-baseline, correctness)`,
+    );
+  });
+
   it("a validator that judges nothing fails its case — the side keeps its lenses' candidates, never an empty review", async () => {
     const calls: Call[] = [];
     const inner = fakeRunner(calls);
@@ -1325,6 +1352,36 @@ describe("replay rules", () => {
     expect(
       compareFindings([f({ lens: "pass-security" })], [f({ lens: "pass-tests" })]).both,
     ).toHaveLength(1);
+  });
+
+  // MUTATION: drop the side check from sameFinding — a base-side line pairs
+  // with the head-side line of the same number, and this fails.
+  it("a base-side finding and a head-side one at the same line number are different code", () => {
+    expect(compareFindings([f({ side: "LEFT" })], [f({})]).both).toHaveLength(0);
+    expect(
+      compareFindings([f({ side: "LEFT" })], [f({ side: "LEFT", start: 11, end: 11 })]).both,
+    ).toHaveLength(1);
+    // No side written is the head side, the grammar's default.
+    expect(compareFindings([f({ side: "RIGHT" })], [f({})]).both).toHaveLength(1);
+  });
+
+  // MUTATION: drop the side check from survivorSource — the survivor naming
+  // RIGHT claims the base-side candidate on the same line, and this fails.
+  it("a survivor naming its side stands for the candidate on that side; one naming none keeps its candidate's", () => {
+    const cands = [
+      f({ side: "LEFT", start: 2, end: 2 }),
+      f({ lens: "pass-security", start: 2, end: 2 }),
+    ];
+    const v = validated(
+      "FINDINGS pass-validate PR#1 @x\n- path: a.py\n  line: 2\n  side: RIGHT\n  kind: bug\n  severity: P2\n  claim: one\n- path: a.py\n  line: 2\n  kind: bug\n  severity: P2\n  claim: two",
+      "/t",
+      cands,
+    );
+    expect(v.findings.map((x) => [x.claim, x.lens, x.side ?? null])).toEqual([
+      ["one", "pass-security", "RIGHT"],
+      ["two", "pass-baseline", "LEFT"],
+    ]);
+    expect([v.kept, v.killed]).toEqual([2, 0]);
   });
 
   it("a validator's answer keeps survivors under their lens, marks doubts, and counts the killed", () => {

@@ -334,7 +334,7 @@ export function replayValidatorPrompt(
     `The lenses' ${candidates.length} candidate finding(s):`,
     blocks.join("\n\n"),
     "",
-    `Validate every candidate against the worktree. Return the survivors as a findings block headed \`FINDINGS ${validator} PR#${pr.number} @${tree.sha}\` (keep each survivor's path, line, kind and detail — a candidate with no line stays without one), then your DOUBTED and KILLED blocks.`,
+    `Validate every candidate against the worktree. Return the survivors as a findings block headed \`FINDINGS ${validator} PR#${pr.number} @${tree.sha}\` (keep each survivor's path, line, side, kind and detail — a candidate with no line stays without one), then your DOUBTED and KILLED blocks.`,
   ].join("\n");
 }
 
@@ -368,13 +368,15 @@ export function bySeverity(a: ReplayFinding, b: ReplayFinding): number {
 /** How far apart two anchors may be and still point at the same code. */
 export const NEAR_LINES = 3;
 
-/** Two findings the two sides may share: the same file and class of problem
- * (or the same lens), anchored at the same code give or take a few lines —
- * or both about the whole file (`linesMeet`). A finding that names no kind
- * has no class to share: only its own lens pairs it. */
+/** Two findings the two sides may share: the same file, the same side of the
+ * diff (none written is RIGHT) and the same class of problem (or the same
+ * lens), anchored at the same code give or take a few lines, or both about
+ * the whole file (`linesMeet`). A finding that names no kind has no class to
+ * share: only its own lens pairs it. */
 export function sameFinding(a: ReplayFinding, b: ReplayFinding): boolean {
   return (
     a.path === b.path &&
+    (a.side ?? "RIGHT") === (b.side ?? "RIGHT") &&
     ((a.kind === b.kind && a.kind !== UNCLASSIFIED_KIND) || a.lens === b.lens) &&
     linesMeet(a, b, NEAR_LINES)
   );

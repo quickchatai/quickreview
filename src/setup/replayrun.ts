@@ -1102,7 +1102,14 @@ export function validated(
   for (const s of survived.findings) {
     const from = survivorSource(s, candidates, used);
     if (from) used.add(from);
-    findings.push({ ...s, lens: from?.lens ?? VALIDATE_PASS, doubt: null, validated: true });
+    findings.push({
+      ...s,
+      // A survivor that names no side is on its candidate's.
+      ...(s.side === undefined && from?.side !== undefined ? { side: from.side } : {}),
+      lens: from?.lens ?? VALIDATE_PASS,
+      doubt: null,
+      validated: true,
+    });
   }
   const kept = findings.length;
   let doubted = 0;

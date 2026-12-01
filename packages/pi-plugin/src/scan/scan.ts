@@ -29,6 +29,7 @@
 // and contributes the files it has there, and exclusions, the ledger and a
 // delta apply within it. A path is one relative folder inside the repo,
 // never absolute and never above the root (`scanPath`).
+import type { Side } from "../anchors.js";
 import { planKey } from "../plankey.js";
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
@@ -809,6 +810,7 @@ export function candidateItem(f: PrFinding): string {
     ...(f.start !== null && f.end !== null
       ? [`  line: ${f.start === f.end ? f.end : `${f.start}-${f.end}`}`]
       : []),
+    ...(f.side ? [`  side: ${f.side}`] : []),
     `  kind: ${f.kind}`,
     // The severity the LENS wrote, not the capped one: the validator audits
     // reachability, and a corrected `routine` must be able to restore it —
@@ -868,10 +870,12 @@ interface Lines {
   end: number | null;
 }
 
-/** A finding's place: its file, its line range and its kind. */
+/** A finding's place: its file, its line range, its kind, and — for a PR
+ * finding that names it — its diff side. */
 interface Placed extends Lines {
   path: string;
   kind: string;
+  side?: Side;
 }
 
 /**
@@ -887,11 +891,12 @@ export function linesMeet(a: Lines, b: Lines, slack = 0): boolean {
 
 /**
  * The candidate a validator's survivor stands for: one not yet `used`, on the
- * same file with lines that meet (`linesMeet`) — the same kind first. One
- * survivor stands for at most one candidate, so a duplicate on the same lines
- * or a neighbour of another kind is never silently claimed by a survivor that
- * did not mean it. The scan and the replay attribute survivors through this
- * one rule.
+ * same file with lines that meet (`linesMeet`) and, when the survivor names
+ * its diff side, on that side (a candidate naming none is on RIGHT, the PR
+ * grammar's default) — the same kind first. One survivor stands for at most
+ * one candidate, so a duplicate on the same lines or a neighbour of another
+ * kind is never silently claimed by a survivor that did not mean it. The scan
+ * and the replay attribute survivors through this one rule.
  */
 export function survivorSource<T extends Placed>(
   survivor: Placed,
@@ -899,7 +904,11 @@ export function survivorSource<T extends Placed>(
   used: ReadonlySet<T>,
 ): T | undefined {
   const open = candidates.filter(
-    (c) => !used.has(c) && c.path === survivor.path && linesMeet(c, survivor),
+    (c) =>
+      !used.has(c) &&
+      c.path === survivor.path &&
+      linesMeet(c, survivor) &&
+      (survivor.side === undefined || (c.side ?? "RIGHT") === survivor.side),
   );
   return open.find((c) => c.kind === survivor.kind) ?? open[0];
 }
@@ -930,11 +939,14 @@ export interface ScanCandidate {
  * A finding in the PR findings grammar (prompts/pass-common.md), as the PR
  * replay reads its lenses and validator: a scan candidate whose `line:` may
  * be omitted — the grammar's "omit if unanchorable", a finding about its
- * whole file, with `start` and `end` null.
+ * whole file, with `start` and `end` null — and whose `side:` names the diff
+ * side its line is on: LEFT, a line of the base (a removed line), or RIGHT, a
+ * line of the head. Absent when it wrote none: RIGHT, the grammar's default.
  */
 export interface PrFinding extends Omit<ScanCandidate, "start" | "end"> {
   start: number | null;
   end: number | null;
+  side?: Side;
 }
 
 export interface ScanSuggestion {
@@ -1249,10 +1261,11 @@ export function parseScanAnswer(
 
 /**
  * Read the findings block of an answer in the PR findings grammar (a PR
- * replay's lens or validator): its findings, a finding with no `line:` kept
- * as one about its whole file; items without a path or a claim dropped; and
- * whether it said NONE. The trailing SUGGEST / DOUBTED / KILLED blocks are
- * not findings. `root` strips an absolute tree prefix a lens wrote by mistake.
+ * replay's lens or validator): its findings, each with the `side:` it wrote
+ * and a finding with no `line:` kept as one about its whole file; items
+ * without a path or a claim dropped; and whether it said NONE. The trailing
+ * SUGGEST / DOUBTED / KILLED blocks are not findings. `root` strips an
+ * absolute tree prefix a lens wrote by mistake.
  */
 export function parsePrFindings(
   text: string,
@@ -1260,7 +1273,12 @@ export function parsePrFindings(
 ): { findings: PrFinding[]; dropped: number; none: boolean } {
   const head = findingsPart(text);
   const { read, dropped } = readPrFindingItems(head, opts.root ?? null);
-  const findings = read.map((r) => r.finding);
+  const findings = read.map(({ finding, fields }) => {
+    const side = /^(LEFT|RIGHT)\b/.exec(
+      (fields.get("side") ?? "").trim().replace(/[`*]/g, "").toUpperCase(),
+    )?.[1] as Side | undefined;
+    return side ? { ...finding, side } : finding;
+  });
   return { findings, dropped, none: findings.length === 0 && /^\s*NONE\s*$/m.test(head) };
 }
 
