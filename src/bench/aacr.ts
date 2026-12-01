@@ -541,12 +541,15 @@ export function parseCaseSet(raw: unknown): CaseSet {
   };
 }
 
-/** Select cases by id (`--only`), keeping set order; an unknown id is an error,
- * never a silent narrowing. Backups are addressable too. */
+/** Select cases by id (`--only`), in the order given, each case once (a
+ * repeat keeps its first place); an unknown id is an error, never a silent
+ * narrowing. Backups are addressable too. `undefined` selects the set's
+ * cases; an empty list names no case and is refused. */
 export function selectCases(set: CaseSet, only: readonly string[] | undefined): BenchCase[] {
-  if (!only || only.length === 0) return set.cases;
+  if (!only) return set.cases;
+  if (only.length === 0) throw new Error(`--only names no case of set ${set.name}`);
   const all = new Map([...set.cases, ...set.backups].map((c) => [c.instance_id, c]));
-  return only.map((id) => {
+  return [...new Set(only)].map((id) => {
     const c = all.get(id);
     if (!c) throw new Error(`--only: ${id} is not in set ${set.name}`);
     return c;

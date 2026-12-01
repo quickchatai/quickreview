@@ -176,6 +176,18 @@ describe("case sets", () => {
     expect(selectCases(s, undefined)).toHaveLength(10);
   });
 
+  // MUTATION: return set.cases for an empty `only` list — this fails
+  it("--only that names no case selects nothing: it is refused, never read as the whole set", () => {
+    expect(() => selectCases(parseCaseSet(SMOKE), [])).toThrow(/names no case/);
+  });
+
+  // MUTATION: map every id of `only` without dropping a repeat — this fails
+  it("--only naming a case twice selects it once, at its first place", () => {
+    const s = parseCaseSet(SMOKE);
+    const [a, b] = [s.cases[3]!.instance_id, s.cases[1]!.instance_id];
+    expect(selectCases(s, [a, b, a, b]).map((c) => c.instance_id)).toEqual([a, b]);
+  });
+
   it.each(["smoke10", "holdout10", "dev10"])(
     "the %s labels cover every reference, in the dataset's own order",
     (name) => {
