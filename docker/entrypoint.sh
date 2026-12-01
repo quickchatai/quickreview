@@ -258,12 +258,17 @@ debug_ptrace_scope() {
 # shellcheck source=../scripts/install-locator.sh
 . "$APP/scripts/install-locator.sh"
 
-# A key of the [pi] table of a config file, unquoted; nothing when absent.
+# A key of the [pi] table of a config file, unquoted; nothing when absent. A
+# table header may be indented and spaced inside its brackets (`  [ pi ]`), and
+# the value a basic ("…") or a literal ('…') string: TOML allows all of them.
 toml_pi() { # toml_pi <file> <key>
-  awk -v key="$2" '
-    /^\[/ { in_pi = ($0 ~ /^\[pi\][[:space:]]*(#.*)?$/); next }
+  awk -v key="$2" -v sq="'" '
+    /^[[:space:]]*\[/ { in_pi = ($0 ~ /^[[:space:]]*\[[[:space:]]*pi[[:space:]]*\][[:space:]]*(#.*)?$/); next }
     in_pi && $0 ~ "^[[:space:]]*" key "[[:space:]]*=" {
-      sub(/^[^=]*=[[:space:]]*/, ""); sub(/[[:space:]]*#.*$/, ""); gsub(/"/, ""); print; exit
+      v = $0; sub(/^[^=]*=[[:space:]]*/, "", v); q = substr(v, 1, 1)
+      if (q == "\"" || q == sq) { v = substr(v, 2); sub(q ".*$", "", v) }
+      else sub(/[[:space:]]*(#.*)?$/, "", v)
+      print v; exit
     }
   ' "$1"
 }

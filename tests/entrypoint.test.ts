@@ -345,6 +345,40 @@ describe("the pi pin", () => {
     expect(run(r, ["version"]).status).toBe(0);
   });
 
+  // TOML allows whitespace before a table header and inside its brackets.
+  // MUTATION: match the header at column 0 only (`/^\[/`) in toml_pi — the
+  // indented pin is skipped, the example's answers, and this fails.
+  it("an indented [pi] header still names the pin, and an indented table after it ends it", () => {
+    const r = rig();
+    const example = read("config.example.toml");
+    const indented = example
+      .replace(/^\[pi\]$/m, "  [ pi ]  # indented")
+      .replace(`version = "${VERSION}"`, 'version = "1.3.1"');
+    expect(indented).not.toBe(example);
+    const bad = run(r, ["version"], withConfig(r, indented));
+    expect(bad.status).not.toBe(0);
+    expect(bad.stderr).toContain("[pi] version is 1.3.1");
+    // a [pi] with no version, then an indented table that has one: not pi's
+    const borrowed = example
+      .replace(`version = "${VERSION}"\n`, "")
+      .replace(/^\[pi\]$/m, '[pi]\n  [other]\nversion = "1.3.1"\n[pi.more]');
+    const ok = run(r, ["version"], withConfig(r, borrowed));
+    expect(ok.status, ok.stderr).toBe(0);
+  });
+
+  // TOML's literal strings ('…') are as valid as basic ones ("…").
+  // MUTATION: strip only double quotes in toml_pi — the quotes stay on the
+  // value, the matching pin reads as a mismatch, and this fails.
+  it("a pin spelled as TOML literal strings matches the installed pi", () => {
+    const r = rig();
+    const literal = read("config.example.toml")
+      .replace(`version = "${VERSION}"`, `version = '${VERSION}'  # literal`)
+      .replace(`package = "${PKG}"`, `package = '${PKG}'`);
+    const out = run(r, ["version"], withConfig(r, literal));
+    expect(out.status, out.stderr).toBe(0);
+    expect(JSON.parse(out.stdout).argv).toEqual(["version"]);
+  });
+
   it("a missing pi is a refusal too", () => {
     const r = rig();
     rmSync(join(r.app, "node_modules", PKG), { recursive: true });
