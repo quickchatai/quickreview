@@ -719,13 +719,19 @@ mode_home() {
 # proper-lockfile path, a directory, and a plain file there makes every pi fail
 # with ENOTDIR - so a leftover file from an earlier build is removed first): when that lock is held, a refresher is running, and a login
 # rewriting auth.json beside it would race its refresh. So the login asks it to
-# pause - writes <agent>/auth.json.pause - and waits for `"paused": true` in
-# its status file. A paused refresher neither refreshes nor writes, but KEEPS
-# the lock, so no second refresher can start during the login. login_handover_end
-# removes the pause file and the refresher re-reads the new login and resumes (a
-# pause file left behind is lifted by the refresher after 15 minutes). Where
-# nobody holds the lock (a laptop, the companion) nothing is done.
+# pause - writes a mark of its own, <agent>/auth.json.pause.<id>, and the shared
+# <agent>/auth.json.pause (all an earlier build's refresher reads) - and waits
+# for `"paused": true` in its status file. A paused refresher neither refreshes
+# nor writes, but KEEPS the lock, so no second refresher can start during the
+# login; it stays paused while the shared file or any mark is there. The login's
+# end removes its mark, and the shared file only with the last fresh mark, so
+# a second login here, or the home's re-login (src/loginrefresh/handover.ts,
+# the same scheme), keeps its pause; once all are gone the refresher re-reads
+# the new login and resumes (a mark left behind is lifted by the refresher
+# after 15 minutes). Where nobody holds the lock (a laptop, the companion)
+# nothing is done.
 LOGIN_PAUSE_FILE=""
+LOGIN_PAUSE_MARK=""
 login_agent_dir() { printf '%s\n' "${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"; }
 
 # Earlier builds' refresher locked a plain FILE at <agent>/auth.json.lock, pi's
@@ -755,10 +761,13 @@ login_handover_begin() {
   flock -n -E 75 "$lock" true 2>/dev/null || rc=$?
   [ "$rc" -eq 75 ] || return 0
   LOGIN_PAUSE_FILE="$dir/auth.json.pause"
-  trap 'rm -f "$LOGIN_PAUSE_FILE"' EXIT
+  LOGIN_PAUSE_MARK="$dir/auth.json.pause.$$-$RANDOM$RANDOM"
+  trap login_handover_lift EXIT
   say "login: the bot's login refresher holds $lock - asking it to pause while you log in"
+  # This login's own mark first (never over another's), then the shared file.
+  (set -C && umask 007 && : >"$LOGIN_PAUSE_MARK") || die "login: cannot write $LOGIN_PAUSE_MARK"
   (umask 007 && : >"$LOGIN_PAUSE_FILE") || die "login: cannot write $LOGIN_PAUSE_FILE"
-  chgrp "$LOGIN_GID" "$LOGIN_PAUSE_FILE" 2>/dev/null || true
+  chgrp "$LOGIN_GID" "$LOGIN_PAUSE_MARK" "$LOGIN_PAUSE_FILE" 2>/dev/null || true
   max="${QCR_LOGIN_PAUSE_WAIT_S:-60}"
   # Half-second polls: the refresher looks at the pause file every 2 s.
   while ! grep -q '"paused": true' "$status" 2>/dev/null; do
@@ -771,11 +780,22 @@ login_handover_begin() {
   say "login: the refresher is paused (it keeps the lock) - /login is yours"
 }
 
-login_handover_end() {
-  [ -n "$LOGIN_PAUSE_FILE" ] || return 0
-  rm -f "$LOGIN_PAUSE_FILE"
+# Lift this login's pause: its own mark, and the shared pause file only when no
+# other login's fresh mark (younger than the refresher's 15 minutes) is left.
+login_handover_lift() {
+  [ -n "$LOGIN_PAUSE_MARK" ] || return 0
+  rm -f "$LOGIN_PAUSE_MARK"
+  if [ -z "$(find "${LOGIN_PAUSE_FILE%/*}" -maxdepth 1 -name 'auth.json.pause.*' -mmin -15 -print -quit 2>/dev/null)" ]; then
+    rm -f "$LOGIN_PAUSE_FILE"
+  fi
+  LOGIN_PAUSE_MARK=""
   LOGIN_PAUSE_FILE=""
-  say "login: released - the refresher re-reads the login and resumes"
+}
+
+login_handover_end() {
+  [ -n "$LOGIN_PAUSE_MARK" ] || return 0
+  login_handover_lift
+  say "login: released - the refresher re-reads the login and resumes once no other login holds it"
 }
 
 # Leave pi's agent dir (the login volume) readable by a later run under any
