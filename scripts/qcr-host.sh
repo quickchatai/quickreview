@@ -127,6 +127,10 @@ OPENCODE_API_KEY
 OPENROUTER_API_KEY
 QWEN_TOKEN_PLAN_API_KEY
 QWEN_TOKEN_PLAN_CN_API_KEY
+QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY
+QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY
+QWEN_TOKEN_PLAN_TEAM_API_KEY
+QWEN_TOKEN_PLAN_TEAM_CN_API_KEY
 RADIUS_API_KEY
 TOGETHER_API_KEY
 TYPESAFE_API_KEY
@@ -215,41 +219,53 @@ mountable() {
   esac
 }
 
-# Run a command, bounded when `timeout` exists (macOS has none by default).
-bounded() {
-  if command -v timeout >/dev/null 2>&1; then timeout "$@"; else
-    shift
-    "$@"
-  fi
+state_dir() { printf '%s\n' "${XDG_STATE_HOME:-$HOME/.local/state}/qcr/wrapper"; }
+
+# ---- the newest release ---------------------------------------------------------
+
+# The newest release's version (X.Y.Z): GitHub's latest release of the
+# repository an image at ghcr.io/<owner>/<name> comes from, which never names a
+# prerelease. There is no `latest` image tag to ask instead. Fails when the
+# image is not on ghcr.io, there is no curl, or GitHub did not answer.
+newest_release() { # newest_release <image repository>
+  case "$1" in
+    ghcr.io/*/*) ;;
+    *) return 1 ;;
+  esac
+  command -v curl >/dev/null 2>&1 || return 1
+  tag="$(curl -fsSL --max-time 8 -H 'Accept: application/vnd.github+json' \
+    "https://api.github.com/repos/${1#ghcr.io/}/releases/latest" 2>/dev/null |
+    sed -n 's/.*"tag_name": *"v\{0,1\}\([0-9]\{1,\}\.[0-9]\{1,\}\.[0-9]\{1,\}\)".*/\1/p' | head -n 1)"
+  [ -n "$tag" ] || return 1
+  printf '%s\n' "$tag"
 }
 
-state_dir() { printf '%s\n' "${XDG_STATE_HOME:-$HOME/.local/state}/qcr/wrapper"; }
+# Is release $1 (X.Y.Z) newer than $2 (X.Y.Z, or a prerelease of one)?
+is_newer() { # is_newer <release> <version>
+  awk -v a="$1" -v b="$2" 'BEGIN {
+    if (a !~ /^[0-9]+\.[0-9]+\.[0-9]+$/) exit 1
+    pre = index(b, "-") > 0
+    sub(/-.*/, "", b)
+    if (b !~ /^[0-9]+\.[0-9]+\.[0-9]+$/) exit 1
+    split(a, x, "."); split(b, y, ".")
+    for (i = 1; i <= 3; i++) if (x[i] + 0 != y[i] + 0) exit (x[i] + 0 > y[i] + 0 ? 0 : 1)
+    exit (pre ? 0 : 1)
+  }'
+}
 
 # ---- qcr update ---------------------------------------------------------------
 
-# The version an image reports, from `version --json` (image.version).
-image_version() {
-  docker run --rm --init --user "$(id -u):$(id -g)" --cap-drop ALL \
-    --security-opt no-new-privileges "$1" cli version --json 2>/dev/null |
-    sed -n 's/.*"image":{[^}]*"version":"\([^"]*\)".*/\1/p' | head -n 1
-}
-
 do_update() { # do_update [version]
-  target="${1:-latest}"
-  valid_ref "$target" || die "update: \"$target\" is not a version tag"
   repo="$(image_repo "$IMAGE")"
-  say "pulling $repo:$target"
-  docker pull "$repo:$target" >&2 || die "update: the pull failed — $PULL_HINT"
-  if [ "$target" = latest ]; then
-    version="$(image_version "$repo:latest")"
-    [ -n "$version" ] || die "update: could not read the version of $repo:latest"
-  else
-    version="$target"
+  version="${1:-latest}"
+  if [ "$version" = latest ]; then
+    version="$(newest_release "$repo")" ||
+      die "update: could not read the newest release of $repo (GitHub's latest release, read with curl) — name the version: qcr update <version>"
   fi
+  valid_ref "$version" || die "update: \"$version\" is not a version tag"
   new="$repo:$version"
-  if [ "$new" != "$repo:$target" ]; then
-    docker pull "$new" >&2 || die "update: the pull of $new failed — $PULL_HINT"
-  fi
+  say "pulling $new"
+  docker pull "$new" >&2 || die "update: the pull of $new failed — $PULL_HINT"
   case "$0" in
     */*) self="$0" ;;
     *) self="$(command -v "$0" 2>/dev/null || true)" ;;
@@ -280,9 +296,10 @@ do_update() { # do_update [version]
 
 # ---- the once-a-day notice ----------------------------------------------------
 
-# After a call, on a terminal, never in CI: say when a newer image exists.
-# At most one look a day (the stamp is written before the look, so a failed
-# look is not retried until tomorrow). Never the cause of a failed call.
+# After a call, on a terminal, never in CI: say when a release newer than the
+# pinned version exists. At most one look a day (the stamp is written before
+# the look, so a failed look is not retried until tomorrow). Never the cause
+# of a failed call.
 maybe_notice() {
   in_ci && return 0
   [ -z "${QCR_NO_UPDATE_NOTICE:-}" ] || return 0
@@ -297,10 +314,12 @@ maybe_notice() {
   [ $((now - last)) -ge 86400 ] || return 0
   mkdir -p "$dir" 2>/dev/null && printf '%s\n' "$now" >"$stamp" 2>/dev/null || return 0
   repo="$(image_repo "$IMAGE")"
-  mine="$(bounded 8 docker manifest inspect "$IMAGE" 2>/dev/null)" || return 0
-  newest="$(bounded 8 docker manifest inspect "$repo:latest" 2>/dev/null)" || return 0
-  if [ -n "$mine" ] && [ -n "$newest" ] && [ "$mine" != "$newest" ]; then
-    say "a newer qcr image is available — run \`qcr update\`"
+  # the pinned version: the tag after the repository (none for a digest)
+  mine="${IMAGE#"$repo"}"
+  mine="${mine#:}"
+  newest="$(newest_release "$repo")" || return 0
+  if is_newer "$newest" "$mine"; then
+    say "a newer qcr image is available ($newest, this is $mine) — run \`qcr update\`"
   fi
   return 0
 }

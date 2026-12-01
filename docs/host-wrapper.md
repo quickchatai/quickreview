@@ -247,14 +247,17 @@ Which model a review then runs on is the route's: `qcr model` says it, and
   with it. The clone route's docker launch (`src/scanbox.ts`) is unchanged.
 - Everything else goes to the image's `cli` mode, exactly as typed. The wrapper
   always names the mode, so `qcr daemon` or `qcr mint` cannot select an image mode.
-- `qcr update [version]` pulls the image (default `latest`), asks it for its
-  version, has it write its own wrapper into a temporary directory and
-  replaces `~/.local/bin/qcr` with that file.
+- `qcr update [version]` pulls the image of that version (by default the
+  newest release: GitHub's latest release of the repository the image comes
+  from, read with `curl`, since the release pushes no `latest` tag), has it
+  write its own wrapper into a temporary directory and replaces
+  `~/.local/bin/qcr` with that file. When the newest release cannot be read,
+  it says so and asks for the version.
 
 ## The update notice
 
-After a call on a terminal, at most once a day, the wrapper compares the
-registry manifest of the pinned tag with `:latest` and prints one line when they
-differ. It never runs in CI (`CI` or `GITHUB_ACTIONS` set), when stderr is not a
-terminal, or with `QCR_NO_UPDATE_NOTICE` set, and it never changes the call's
+After a call on a terminal, at most once a day, the wrapper reads the newest
+release the same way and prints one line when it is newer than the pinned
+version. It never runs in CI (`CI` or `GITHUB_ACTIONS` set), when stderr is not
+a terminal, or with `QCR_NO_UPDATE_NOTICE` set, and it never changes the call's
 exit status.
