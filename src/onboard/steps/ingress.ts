@@ -335,9 +335,19 @@ export function setEnvKey(text: string, key: string, value: string): string {
   return `${base}${key}=${value}\n`;
 }
 
+/** A project `.env` value as Docker Compose reads it: a single-quoted value is
+ * the text between its quotes, a double-quoted one the same with its `\"` and
+ * `\\` escapes undone, and an unquoted one ends at a ` #` comment. */
 export function readEnvKey(text: string, key: string): string | null {
   const m = new RegExp(`^${key}=(.*)$`, "m").exec(text);
-  return m ? (m[1] ?? "").trim() : null;
+  if (!m) return null;
+  const v = (m[1] ?? "").trim();
+  const single = /^'([^']*)'/.exec(v);
+  if (single) return single[1]!;
+  const double = /^"((?:[^"\\]|\\.)*)"/.exec(v);
+  if (double) return double[1]!.replace(/\\(["\\])/g, "$1");
+  const comment = v.indexOf(" #");
+  return (comment < 0 ? v : v.slice(0, comment)).trim();
 }
 
 /**

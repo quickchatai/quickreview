@@ -184,7 +184,7 @@ export interface GoLiveStepOptions {
 }
 
 /** The stream runner is the transport's, not this step's: the "restart" that
- * makes the daemon re-read the flag is `docker compose restart` here and
+ * makes the daemon re-read the flag is a recreate of the daemon container here and
  * `scripts/deploy.sh release <version>` on the server route, and only the transport knows
  * which. */
 function transportOptionsOf(opts: GoLiveStepOptions): TransportOptions {

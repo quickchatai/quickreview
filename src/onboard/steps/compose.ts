@@ -33,7 +33,7 @@
 // onboarding file that writes that key at all (AGENTS.md invariant 6).
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { sandboxRoot as packageRoot } from "../../config.js";
 import {
   readTextOrNull,
@@ -290,19 +290,52 @@ export function healthUrl(root: string): string {
 
 // ---- restart ----------------------------------------------------------------
 
+/** The compose argv that makes the daemon re-read config.toml: a recreate, not
+ * a `restart`, because a restarted container keeps the config home it was
+ * created with, and the project `.env` may name another one since. */
+export function recreateDaemonArgs(root: string): string[] {
+  return composeArgs(root, ["up", "-d", "--no-deps", "--force-recreate", DAEMON_SERVICE]);
+}
+
 /**
- * Restart the daemon so it re-reads config.toml (the loader runs once, at
- * boot). Streamed, because a restart re-runs the entrypoint. Returns one
+ * When the project `.env` mounts a config home other than the directory of
+ * `configPath` (or another file in it), the reason a recreated daemon would
+ * still not read that config; null when it mounts this one. A value compose
+ * interpolates (`$…`) or an absent one is not judged here: the first is the
+ * host's to expand, and compose itself refuses the second.
+ */
+export function configMountMismatch(root: string, configPath: string): string | null {
+  const env = readEnvText(root);
+  const home = readEnvKey(env, "QCR_CONFIG_HOME") ?? "";
+  if (home === "" || home.includes("$")) return null;
+  const name = readEnvKey(env, "QCR_CONFIG_NAME") || "config.toml";
+  const want = resolve(configPath);
+  const mounted = resolve(root, home, name);
+  return mounted === want
+    ? null
+    : `the stack mounts ${mounted} as the daemon's config (QCR_CONFIG_HOME and QCR_CONFIG_NAME in ${join(root, ".env")}), ` +
+        `not ${want}, where this config was written — a restart would re-read the other one. Fix: run the bringup step; it ` +
+        "points .env at this config and recreates the daemon";
+}
+
+/**
+ * Make the daemon re-read config.toml (the loader runs once, at boot) by
+ * recreating its container, so it mounts the config home the project `.env`
+ * names now. Streamed, because a recreate re-runs the entrypoint. Returns one
  * check; a stack that is not up at all is reported as such rather than as a
  * failure — there is nothing to restart, and the next bring-up reads the new
- * config anyway.
+ * config anyway. A `.env` that mounts another config than `configPath` is red
+ * either way: no restart of this stack delivers the file just written.
  */
 export async function restartDaemon(
   stream: StreamRunner,
   root: string,
   log: (line: string) => void,
   running: boolean,
+  configPath: string,
 ): Promise<CheckResult> {
+  const mismatch = configMountMismatch(root, configPath);
+  if (mismatch !== null) return { name: "daemon-restart", ok: false, detail: mismatch };
   if (!running) {
     return {
       name: "daemon-restart",
@@ -311,22 +344,22 @@ export async function restartDaemon(
         "the daemon is not running, so there is nothing to restart — it reads the new value the next time it starts",
     };
   }
-  log("restarting the daemon so it re-reads config.toml (the config is read once, at boot)");
-  const r = await stream.run("docker", composeArgs(root, ["restart", DAEMON_SERVICE]), (line) =>
-    log(line),
-  );
+  log("recreating the daemon so it re-reads config.toml (the config is read once, at boot)");
+  const argv = recreateDaemonArgs(root);
+  const line = `docker compose ${argv.slice(3).join(" ")}`;
+  const r = await stream.run("docker", argv, (l) => log(l));
   return r.code === 0
     ? {
         name: "daemon-restart",
         ok: true,
-        detail: "the daemon was restarted and is running with the value on disk",
+        detail: "the daemon was recreated and is running with the value on disk",
       }
     : {
         name: "daemon-restart",
         ok: false,
         detail:
-          `\`docker compose restart ${DAEMON_SERVICE}\` exited ${r.code}: ${(r.stderr || r.stdout).trim().slice(0, 400) || "no output"} — ` +
-          "restart it by hand (`docker compose restart daemon`); the file on disk is already correct",
+          `\`${line}\` exited ${r.code}: ${(r.stderr || r.stdout).trim().slice(0, 400) || "no output"} — ` +
+          `run it by hand (\`${line}\`); the file on disk is already correct`,
       };
 }
 

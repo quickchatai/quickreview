@@ -288,7 +288,10 @@ describe("going live", () => {
       "compose",
       "--project-directory",
       root,
-      "restart",
+      "up",
+      "-d",
+      "--no-deps",
+      "--force-recreate",
       "daemon",
     ]);
     expect(h.engine.choices()[GO_LIVE_CHOICE_KEY]).toBe("live");
