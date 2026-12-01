@@ -1500,7 +1500,9 @@ describe("the open-code-review baseline arm", () => {
         JSON.stringify({ reviewer: null, kind: "harvested-upstream-reviews" }),
       );
       expect(() => assertArm(tmp, "qcr")).not.toThrow();
-      expect(() => assertArm(tmp, "qcr", { rewrites: true })).toThrow(/harvested upstream-review run/);
+      expect(() => assertArm(tmp, "qcr", { rewrites: true })).toThrow(
+        /harvested upstream-review run/,
+      );
       expect(() => assertArm(tmp, "ocr", { rewrites: true })).toThrow();
       writeFileSync(join(tmp, "run.json"), JSON.stringify({ set: "smoke10" }));
       expect(() => assertArm(tmp, "qcr", { rewrites: true })).not.toThrow();

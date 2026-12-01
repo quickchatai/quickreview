@@ -239,7 +239,7 @@ async function prFromApi(c: BenchCase, o: PrefetchOptions): Promise<PrApi | "rat
       // case goes on without it, as with any other failed answer.
       let j: Record<string, unknown>;
       try {
-        const parsed = (await res.json()) as unknown;
+        const parsed: unknown = await res.json();
         if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
           throw new Error("not a JSON object");
         j = parsed as Record<string, unknown>;

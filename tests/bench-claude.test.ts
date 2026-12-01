@@ -1133,7 +1133,10 @@ describe("claudeRebuildRun: the view for a finished run, no model and no network
         eval_res: ids.map((instance_id) => ({ instance_id, comments: [] })),
       });
     // The saved evaluation scored the whole set…
-    writeFileSync(join(all, "metrics_ocr_round_1.json"), round(set.cases.map((c) => c.instance_id)));
+    writeFileSync(
+      join(all, "metrics_ocr_round_1.json"),
+      round(set.cases.map((c) => c.instance_id)),
+    );
     expect(renderClaudeReport(set, out, set.cases)).toContain("| 1 | 2/2 | 3 |");
     // …so a report of one case shows no score as its own, and says why.
     const one = renderClaudeReport(set, out, [set.cases[0]!]);
