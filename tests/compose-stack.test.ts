@@ -177,9 +177,10 @@ describe("the mounts land on the release image's own paths", () => {
   // daemon_args) — the report never reaches the daemon and this fails.
   it("the memory sidecar's provisioning report reaches the daemon, in compose and on the VM", () => {
     const reportDir = dirname(provisionReportPath("/opt/qcr"));
-    const sidecarReport = /^OV_PROVISION_REPORT="\$\{QCR_OPENVIKING_PROVISION_REPORT:-([^}]+)\}"$/m.exec(
-      read("docker/memory/entrypoint.sh"),
-    )?.[1];
+    const sidecarReport =
+      /^OV_PROVISION_REPORT="\$\{QCR_OPENVIKING_PROVISION_REPORT:-([^}]+)\}"$/m.exec(
+        read("docker/memory/entrypoint.sh"),
+      )?.[1];
     expect(sidecarReport).toBeDefined();
     expect(basename(sidecarReport!)).toBe(basename(provisionReportPath("/opt/qcr")));
     const sidecarDir = dirname(sidecarReport!);
