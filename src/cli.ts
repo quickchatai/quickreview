@@ -5,6 +5,7 @@
 import {
   readFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   renameSync,
@@ -23,6 +24,7 @@ import {
   ManifestUnreadable,
   parseManifestText,
   summarizeManifest,
+  type DuplicateEntry,
   type ManifestSummary,
 } from "./archive/manifest.js";
 import { archiveStatusLine, fmtBytes } from "./archive/status.js";
@@ -715,10 +717,22 @@ export function archiveManifestSummary(archiveDir: string): WhyArchiveManifest |
     return { state: "unreadable", error: (err as Error).message };
   }
   try {
-    return { state: "read", ...summarizeManifest(parseManifestText(text, path)) };
+    const m = parseManifestText(text, path);
+    return { state: "read", ...summarizeManifest(m, (e) => duplicateStillThere(archiveDir, e)) };
   } catch (err) {
     if (err instanceof ManifestUnreadable) return { state: "unreadable", error: err.message };
     throw err;
+  }
+}
+
+/** Whether a recorded legacy duplicate is still in the archive dir: anything
+ * at its path, or a path that cannot be stat'ed, is not gone. */
+function duplicateStillThere(archiveDir: string, e: DuplicateEntry): boolean {
+  try {
+    lstatSync(join(archiveDir, e.path));
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code !== "ENOENT";
   }
 }
 

@@ -117,6 +117,31 @@ describe("extraction is byte-identical (acceptance 2)", () => {
   );
 
   it(
+    "the manifest written out is the one the files were extracted by, though the archiver appended since",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const f = await archivedFixture();
+      const live = join(f.root, "archive", `pr-${f.pr}`, "manifest.json");
+      const read = readFileSync(live);
+      const to = scratchDir();
+      const r = await extractPr({
+        ...opts(f, to),
+        step: (name) => {
+          if (name !== "extracted") return;
+          // A later pass appends while the extraction runs (it takes no lock).
+          const m = JSON.parse(read.toString("utf8")) as { passes: unknown[] };
+          m.passes.push({ id: "later", kind: "archive", started_at: "2026-10-22T00:00:00.000Z" });
+          writeFileSync(live, `${JSON.stringify(m, null, 1)}\n`);
+        },
+      });
+      expect(r.ok && r.errors).toEqual([]);
+      expect(r.ok && r.copied).toContain("manifest.json");
+      expect(readFileSync(join(to, "manifest.json")).equals(read)).toBe(true);
+      expect(readFileSync(live).equals(read)).toBe(false);
+    },
+  );
+
+  it(
     "a re-run is idempotent; a different file at a target is reported, never overwritten",
     { timeout: HEAVY_TIMEOUT_MS },
     async () => {
@@ -431,5 +456,39 @@ describe("qcr why carries the manifest summary", () => {
     expect(why.archive_manifest).toMatchObject({ state: "unreadable" });
     expect(archiveManifestLine(why.archive_manifest!)).toMatch(/^archive manifest: UNREADABLE/);
     expect(why.ledger).toBe("## Ledger\nSETTLED: nothing\n");
+  });
+
+  it("a manifest whose passes or entries a reader would trip on is unreadable, never a throw", () => {
+    const f = prFixture();
+    open.push(f);
+    const dir = join(f.root, "archive", `pr-${f.pr}`);
+    const bundle = {
+      pass: "p",
+      kind: "bundle",
+      archive: "state-p.jsonl.gz",
+      records: 0,
+      bytes: 0,
+      gz_bytes: 0,
+      verified_at: "2026-10-21T12:00:00.000Z",
+      files: [],
+    };
+    const shapes: Array<[string, unknown[], unknown[]]> = [
+      ["a null pass", [null], []],
+      ["a bundle without files", [], [{ ...bundle, files: null }]],
+      ["a bundle with a null record", [], [{ ...bundle, files: [null] }]],
+      ["a bundle whose kept is not a list", [], [{ ...bundle, sources_removed_at: "x", kept: 7 }]],
+      ["a removal without paths", [], [{ pass: "p", kind: "sources_removed", archive: "a" }]],
+      ["a restore with a null file", [], [{ pass: "p", kind: "restore", restored: [null] }]],
+    ];
+    for (const [what, passes, entries] of shapes) {
+      writeFileSync(
+        join(dir, "manifest.json"),
+        JSON.stringify({ format: 1, subject: `pr-${f.pr}`, passes, entries }),
+      );
+      expect(whyJson(f.store, f.pr, dir).archive_manifest, what).toMatchObject({
+        state: "unreadable",
+        error: expect.stringContaining("not a format-1 manifest"),
+      });
+    }
   });
 });

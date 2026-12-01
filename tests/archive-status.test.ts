@@ -410,6 +410,24 @@ describe("the one line `qcr status` prints", () => {
     expect(archiveAttention(planned({ verify_failures_24h: 2 }))).toEqual([]);
   });
 
+  it("archiveAttention: the worker-log banner names the total and the excess over the cap apart", () => {
+    const live = {
+      at: "2026-10-21T12:00:00.000Z",
+      bytes: 12 * 1024 ** 3,
+      files: 40,
+      cap_bytes: 10 * 1024 ** 3,
+      over_cap: true,
+      removed_files: 0,
+      removed_bytes: 0,
+      unarchived_files: 0,
+      unarchived_bytes: 0,
+    };
+    expect(archiveAttention(planned({ live }))).toEqual([
+      "worker logs at 12.0 GB, 2.0 GB past the 10.0 GB cap (state/live + state/lens)",
+    ]);
+    expect(archiveAttention(planned({ live: { ...live, over_cap: false } }))).toEqual([]);
+  });
+
   it("a DB run the live checkpoint stopped says what it moved — never 'nothing deleted'", () => {
     const db = {
       last_run_at: "2026-10-21T12:00:00.000Z",

@@ -12,6 +12,8 @@
 //   - no worker of `pr-<n>` runs (its lease, confirmed by the process table —
 //     src/workerliveness.ts; leases that cannot be read are unknown and hold);
 //   - no session birth is in flight;
+//   - no host lease stands on its session (an operator takeover or a debug
+//     round, `held` or `ending`: its pi may still write the transcript);
 //   - no `rounds` row is running (or overdue — not terminal either);
 //   - no `session_commands` row is pending or running;
 //   - no `review_failures` row owes work (`work_owed = 1`) — clearing that on
@@ -34,6 +36,7 @@ export const INELIGIBLE_REASONS = [
   "worker_alive",
   "worker_unknown",
   "birth_in_flight",
+  "host_lease",
   "round_running",
   "round_overdue",
   "command_active",
@@ -146,6 +149,8 @@ export function prEligibility(
   if (workerAlive === null) fail("worker_unknown");
   else if (workerAlive) fail("worker_alive");
   if (birthInFlight) fail("birth_in_flight");
+
+  if (store.hostLease(pr)) fail("host_lease");
 
   const rounds = store.db
     .prepare("SELECT DISTINCT status FROM rounds WHERE pr = ? AND status IN ('running', 'overdue')")

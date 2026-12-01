@@ -19,10 +19,12 @@
 //   4. every row read back from the archive and compared with the live row,
 //      column by column — any absent or different row stops the batch with
 //      nothing deleted;
-//   5. live BEGIN IMMEDIATE: DELETE exactly those ids (a count that differs
-//      rolls it back), upsert `archived_event_counts` (events) or the archived
-//      count (deliveries), add to the file's running totals, advance the
-//      watermark; COMMIT;
+//   5. live BEGIN IMMEDIATE (busy_timeout 0 for its span, the daemon's own
+//      put back after — a write lock another connection holds fails the batch
+//      at once, never a wait on the loop): DELETE exactly those ids (a count
+//      that differs rolls it back), upsert `archived_event_counts` (events)
+//      or the archived count (deliveries), add to the file's running totals,
+//      advance the watermark; COMMIT;
 //   6. a PASSIVE checkpoint past 16 MB of WAL, then an awaited fsync of the
 //      file; the LIVE database's checkpoint, on its worker (below);
 //      `yieldToLoop()`; a 100 ms pause, which that checkpoint runs inside.
@@ -193,7 +195,7 @@ export type MoveOutcome =
 
 export type SkipReason =
   | "archive_busy" // the month's file is locked (an analyst has it open)
-  | "live_busy" // state.db's write lock was not had inside its busy timeout
+  | "live_busy" // state.db's write lock is held by another connection (never waited for)
   | "verify_mismatch" // a row read back from the archive differs, or is absent
   | "live_changed" // the live delete did not remove exactly the rows copied
   | "wal_sync_failed" // the archive's fsync failed
@@ -598,9 +600,11 @@ export class DbMover {
     const persist = (caughtUp: boolean): void => {
       if (watermark === persisted && !caughtUp) return;
       meter.measure(() =>
-        live
-          .transaction(() => this.writeStamps(spec, watermark, persisted, caughtUp, cutoffIso))
-          .immediate(),
+        this.noWait(() =>
+          live
+            .transaction(() => this.writeStamps(spec, watermark, persisted, caughtUp, cutoffIso))
+            .immediate(),
+        ),
       );
       persisted = watermark;
     };
@@ -707,28 +711,30 @@ export class DbMover {
       const ids = JSON.stringify(moves.map((r) => r[0]));
       try {
         meter.measure(() =>
-          live
-            .transaction(() => {
-              const info = live
-                .prepare(
-                  `DELETE FROM ${spec.table} WHERE rowid IN (SELECT value FROM json_each(?))`,
-                )
-                .run(ids);
-              if (info.changes !== moves.length)
-                throw new Stop(
-                  "skipped",
-                  "live_changed",
-                  `${spec.table}: the delete removed ${info.changes} row(s), not the ${moves.length} copied — rolled back`,
-                );
-              this.deps.fault?.("after_live_delete", spec.table);
-              if (spec.rollup) this.rollup(moves, tsIdx, kindIdx);
-              if (spec.countMark) bumpMark(this.deps.store, spec.countMark, moves.length);
-              for (const { conn, rows: group } of byFile.values())
-                bumpMark(this.deps.store, fileRowsMark(conn.file, spec.table), group.length);
-              this.deps.fault?.("before_watermark", spec.table);
-              this.writeStamps(spec, watermark, persisted, stop, cutoffIso);
-            })
-            .immediate(),
+          this.noWait(() =>
+            live
+              .transaction(() => {
+                const info = live
+                  .prepare(
+                    `DELETE FROM ${spec.table} WHERE rowid IN (SELECT value FROM json_each(?))`,
+                  )
+                  .run(ids);
+                if (info.changes !== moves.length)
+                  throw new Stop(
+                    "skipped",
+                    "live_changed",
+                    `${spec.table}: the delete removed ${info.changes} row(s), not the ${moves.length} copied — rolled back`,
+                  );
+                this.deps.fault?.("after_live_delete", spec.table);
+                if (spec.rollup) this.rollup(moves, tsIdx, kindIdx);
+                if (spec.countMark) bumpMark(this.deps.store, spec.countMark, moves.length);
+                for (const { conn, rows: group } of byFile.values())
+                  bumpMark(this.deps.store, fileRowsMark(conn.file, spec.table), group.length);
+                this.deps.fault?.("before_watermark", spec.table);
+                this.writeStamps(spec, watermark, persisted, stop, cutoffIso);
+              })
+              .immediate(),
+          ),
         );
       } catch (err) {
         if (err instanceof Stop) throw err;
@@ -799,6 +805,20 @@ export class DbMover {
   ): void {
     if (watermark !== persisted) this.setMark(spec.mark, watermark);
     if (caughtUp) this.setMark(spec.caughtUpMark, cutoffIso);
+  }
+
+  /** `fn` on the live connection with its busy timeout at 0, the daemon's own
+   * put back after: a write lock another connection holds throws SQLITE_BUSY
+   * at once instead of blocking the loop for the daemon's timeout. */
+  private noWait<T>(fn: () => T): T {
+    const live = this.deps.store.db;
+    const was = Number(live.pragma("busy_timeout", { simple: true }));
+    live.pragma("busy_timeout = 0");
+    try {
+      return fn();
+    } finally {
+      live.pragma(`busy_timeout = ${was}`);
+    }
   }
 
   private checkAborted(): void {

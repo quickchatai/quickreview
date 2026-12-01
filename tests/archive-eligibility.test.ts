@@ -90,6 +90,18 @@ function failure(h: ReturnType<typeof rig>, workOwed: 0 | 1): void {
     );
 }
 
+function hostLease(h: ReturnType<typeof rig>, kind: "takeover" | "debug"): void {
+  const g = h.store.grantHostLease({
+    pr: PR,
+    kind,
+    token: "tok",
+    commandId: `${kind}-tok`,
+    holder: "operator",
+    at: new Date(T0).toISOString(),
+  });
+  expect(g.ok).toBe(true);
+}
+
 describe("archive eligibility — every clause of §7.1, each alone", () => {
   it("a PR closed 20 days ago with nothing standing is eligible, counted from its pr_closed event", () => {
     const h = rig();
@@ -147,6 +159,19 @@ describe("archive eligibility — every clause of §7.1, each alone", () => {
       reason: "birth_in_flight",
       setup: () => {},
       outside: { birthInFlight: true },
+    },
+    {
+      clause: "an operator takeover holds the session",
+      reason: "host_lease",
+      setup: (h) => hostLease(h, "takeover"),
+    },
+    {
+      clause: "a host lease is ending (its pi not yet seen gone)",
+      reason: "host_lease",
+      setup: (h) => {
+        hostLease(h, "debug");
+        h.store.endHostLease(PR, "tok", new Date(T0).toISOString(), "released");
+      },
     },
     {
       clause: "a round is running",

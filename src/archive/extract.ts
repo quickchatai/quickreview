@@ -12,8 +12,10 @@
 //                                state/lens/; `qcr open <to>` reads them)
 //   state-<pass>/<live path>     each bundle's records, at the live path they
 //                                were archived from (`same_as` resolved)
-//   manifest.json, ledger.md,    copied as they are — plain, and carrying no
-//   meta.json                    hash of their own
+//   manifest.json                the manifest as read at the start: the one
+//                                the files above were extracted by
+//   ledger.md, meta.json         copied as they are — plain, and carrying no
+//                                hash of their own
 //
 // Refused before anything is written: a `--to` inside the sandbox root (its
 // live trees `state/`, the pi sessions root, `inject/` and `archive/`, and its
@@ -44,10 +46,11 @@ import { fileDigest, gunzipToFile, renameNoReplace, unlinkIfPresent } from "./fs
 import {
   MANIFEST_FILE,
   ManifestUnreadable,
-  readManifestIfPresent,
+  readManifestSnapshot,
   type Manifest,
 } from "./manifest.js";
 import { injectDirOf } from "./prfiles.js";
+import type { StepFn } from "./gzfile.js";
 import { holdsArchiveFiles } from "./restore.js";
 
 /** The suffix of a file being extracted (never left behind on a failure). */
@@ -63,6 +66,9 @@ export interface ExtractOptions {
   to: string;
   bytesPerS: number;
   signal?: AbortSignal;
+  /** Tests: `extracted` once the archive files are out, before the plain
+   * record is written. */
+  step?: StepFn;
 }
 
 export interface ExtractedFile {
@@ -224,14 +230,14 @@ export async function extractPr(opts: ExtractOptions): Promise<ExtractResult> {
   const refusal = await liveTreeRefusal(opts.to, root, opts.sessionsRoot);
   if (refusal) return { ok: false, reason: refusal };
   const dir = join(root, "archive", `pr-${pr}`);
-  let manifest: Manifest | null;
+  let snapshot: { manifest: Manifest; bytes: Buffer } | null;
   try {
-    manifest = await readManifestIfPresent(dir);
+    snapshot = await readManifestSnapshot(dir);
   } catch (err) {
     if (err instanceof ManifestUnreadable) return { ok: false, reason: err.message };
     throw err;
   }
-  if (manifest === null) {
+  if (snapshot === null) {
     return {
       ok: false,
       reason: (await holdsArchiveFiles(dir))
@@ -239,6 +245,7 @@ export async function extractPr(opts: ExtractOptions): Promise<ExtractResult> {
         : `pr-${pr} has no archive manifest — nothing of it was archived`,
     };
   }
+  const { manifest } = snapshot;
   const to = resolve(opts.to);
   await mkdir(to, { recursive: true });
   const files: ExtractedFile[] = [];
@@ -320,9 +327,20 @@ export async function extractPr(opts: ExtractOptions): Promise<ExtractResult> {
     }
   }
 
-  // The plain record, as it is.
+  await opts.step?.("extracted", { pr });
+
+  // The plain record: the manifest these files were extracted by (the archiver
+  // may have appended to the live one since), then the rest as they are.
   const copied: string[] = [];
-  for (const name of [MANIFEST_FILE, "ledger.md", "meta.json"]) {
+  const manifestTarget = join(to, MANIFEST_FILE);
+  const manifestError = await throughPartial(to, manifestTarget, signal, async (partial) => {
+    await writeFile(partial, snapshot.bytes, { flag: "wx" });
+    const got = await fileDigest(partial, { bytesPerS, ...(signal ? { signal } : {}) });
+    await place(partial, manifestTarget, got, null, bytesPerS, signal);
+    copied.push(MANIFEST_FILE);
+  });
+  if (manifestError !== null) errors.push({ path: MANIFEST_FILE, error: manifestError });
+  for (const name of ["ledger.md", "meta.json"]) {
     const src = join(dir, name);
     try {
       if (!(await lstat(src)).isFile()) continue;

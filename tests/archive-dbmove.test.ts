@@ -6,7 +6,8 @@
 // own synchronous span with a turn between, sized to stay ≤ 25 ms; old
 // deliveries move while a recent guid still dedupes; plan mode moves nothing.
 import Database from "better-sqlite3";
-import { existsSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Archiver, VERIFY_FAILURES_SQL } from "../src/archive/archiver.js";
@@ -14,6 +15,7 @@ import { ArchiveConn, ArchiveDb, monthFile } from "../src/archive/archivedb.js";
 import {
   BATCH_PAUSE_MS,
   DB_SYNC_BUDGET_MS,
+  DbMover,
   MAX_BATCH_ROWS,
   MIN_BATCH_ROWS,
   fileRowsMark,
@@ -24,6 +26,7 @@ import {
 import { ARCHIVE_EVENT_KINDS } from "../src/archive/kinds.js";
 import type { ArchivePlan } from "../src/archive/plan.js";
 import { ARCHIVE_DEFAULTS } from "../src/config.js";
+import { StateStore } from "../src/state.js";
 import {
   DAY,
   T0,
@@ -368,6 +371,51 @@ describe("a locked archive month (acceptance 4)", () => {
       a.stop();
     }
   });
+});
+
+describe("a locked state.db", () => {
+  const cases: Array<[string, Array<[string, string]>]> = [
+    ["a batch's live delete", [[iso(OLD), "webhook_event"]]],
+    ["a window's caught-up stamp, with nothing to move", [[iso(OLD), "pr_closed"]]],
+  ];
+  it.each(cases)(
+    "%s fails at once (live_busy): the loop never waits out the daemon's busy timeout",
+    async (_what, rows) => {
+      const root = mkdtempSync(join(tmpdir(), "qcr-dbmove-busy-"));
+      const path = join(root, "state", "state.db");
+      const store = new StateStore(path, () => new Date(T0));
+      const adb = new ArchiveDb(join(root, "archive", "db"), { now: () => new Date(T0) });
+      const other = new Database(path, { timeout: 0 });
+      try {
+        await adb.open();
+        seedEvents(store, rows);
+        const before = liveEvents(store);
+        const daemonTimeout = store.db.pragma("busy_timeout", { simple: true });
+        expect(daemonTimeout).toBeGreaterThanOrEqual(1000);
+        other.exec("BEGIN IMMEDIATE"); // another writer holds state.db
+        const res = await new DbMover({
+          store,
+          adb,
+          now: () => new Date(T0),
+          eventsAfterDays: 35,
+          afterDays: 14,
+          batchRows: 500,
+          sleep: async () => {},
+          liveCheckpointer: null,
+        }).run();
+        expect(res).toMatchObject({ outcome: "skipped", skipped_reason: "live_busy" });
+        expect(res.max_span_ms).toBeLessThan(500);
+        expect(liveEvents(store)).toEqual(before);
+        expect(store.db.pragma("busy_timeout", { simple: true })).toBe(daemonTimeout);
+      } finally {
+        if (other.inTransaction) other.exec("ROLLBACK");
+        other.close();
+        adb.close();
+        store.close();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
 });
 
 describe("every batch is its own bounded span (acceptance 5)", () => {
