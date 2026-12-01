@@ -16,7 +16,9 @@
 //
 // Exit code 0: the daemon posted, recorded the post in dry-run, found it
 // already confirmed, took the delivery over (deferred), or another attempt in
-// the daemon owns the round's posting right now (in flight). A keyed round's
+// the daemon owns the round's posting right now (in flight). Every exit 0
+// ends with `<script>: handed to the daemon` (protocol.ts POST_HANDED_OVER),
+// the line the worker counts a post by. A keyed round's
 // review or approval this client stopped waiting for is in flight too: the
 // daemon goes on and records its outcome under the round's receipt, so the
 // session is told not to post again. An UNKEYED post (no round: an answer
@@ -25,7 +27,7 @@
 // daemon's typed refusal and exits 1.
 import { resolve } from "node:path";
 import { connectFromEnv, type IpcEnv } from "./client.js";
-import { IpcError } from "./protocol.js";
+import { IpcError, POST_HANDED_OVER } from "./protocol.js";
 
 const KINDS = {
   review: {
@@ -169,6 +171,7 @@ export async function runPostShim(
     try {
       const out = await client.request<Outcome>(k.op, body, { pr });
       for (const line of Array.isArray(out?.lines) ? out.lines : []) io.stdout(`${String(line)}\n`);
+      io.stdout(`${k.prefix}: ${POST_HANDED_OVER}\n`);
       return 0;
     } catch (e) {
       // The request reached the daemon and no answer came in time: the post
@@ -189,6 +192,7 @@ export async function runPostShim(
           return 1;
         }
         io.stdout(`${IN_FLIGHT}\n`);
+        io.stdout(`${k.prefix}: ${POST_HANDED_OVER}\n`);
         return 0;
       }
       throw e;

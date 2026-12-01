@@ -135,7 +135,7 @@ import {
 } from "@quickchatai/pi-quickreview/src/engine/tooluid.js";
 import { connectFromEnv, type IpcClient } from "./ipc/client.js";
 import { brokerPermits } from "./ipc/permits.js";
-import { IpcError, type IpcEventKind } from "./ipc/protocol.js";
+import { IpcError, POST_HANDED_OVER, type IpcEventKind } from "./ipc/protocol.js";
 import { routeReportOf } from "./ipc/routereport.js";
 import {
   WAKES_ACK_OP,
@@ -395,6 +395,13 @@ export function jsonlHasMarker(file: string, marker: string): boolean {
 
 const POST_RE = /(?:^|[\s/;&|(])(post-review|approve-pr|reply-thread)\.sh(?:\s|$)/;
 
+/** Whether `output` holds the line the post shim prints last on a post the
+ * daemon took, for the script `name` (protocol.ts POST_HANDED_OVER), alone on
+ * its line: a read of the script or of the shim shows no such line. */
+function postHandedOver(name: string, output: string): boolean {
+  return output.split("\n").some((l) => l.trim() === `${name}: ${POST_HANDED_OVER}`);
+}
+
 /** The line scripts/commit-verdict.sh prints once it has published a verdict,
  * alone on its line: a read of the script shows it only inside its `echo`. */
 const VERDICT_PUBLISHED_RE = /^commit-verdict: published verdict\/\S+$/m;
@@ -466,8 +473,9 @@ class RoundWatch {
       this.verdictWritten = true;
       this.report("verdict_written", {});
     }
+    // The same for a post: the script must have run and the daemon taken it.
     const post = POST_RE.exec(command);
-    if (post) {
+    if (post && postHandedOver(post[1]!, output)) {
       this.posted++;
       this.report("posted", { script: `${post[1]}.sh` });
     }
