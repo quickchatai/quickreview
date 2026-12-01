@@ -1106,8 +1106,15 @@ export async function cmdHistory(rest: string[]): Promise<number> {
  * front even if one were live.
  */
 export async function cmdRegression(rest: string[], json: boolean): Promise<number> {
-  const { nodeReplayIo, parseRegressionArgs, readCaseSet, runRegressionCli, ScratchReplay } =
-    await import("./replay.js");
+  const {
+    nodeReplayIo,
+    parseRegressionArgs,
+    readCaseSet,
+    regressionReportPath,
+    runRegressionCli,
+    ScratchReplay,
+  } = await import("./replay.js");
+  const { DEFAULT_CASE_SET } = await import("./regression.js");
   const root = sandboxRoot();
   // The replay plans rounds with `buildPassPlan`, so it must see the
   // profile's overlays exactly as the daemon does (wire.ts buildParts, the
@@ -1119,7 +1126,7 @@ export async function cmdRegression(rest: string[], json: boolean): Promise<numb
   const gate = recordOnlyGate(join(stateDir(), "dryrun"), "qcr regression");
   const scratchRoot = join(stateDir(), "regression");
   return runRegressionCli(args, {
-    loadCaseSet: (p) => readCaseSet(p ?? join(root, "tests", "fixtures", "regression-cases.json")),
+    loadCaseSet: (p) => readCaseSet(p ?? join(root, DEFAULT_CASE_SET)),
     gate,
     makeReplay: async (g) => {
       const io = await nodeReplayIo({ cfg, sandboxRoot: root, scratchRoot });
@@ -1133,7 +1140,7 @@ export async function cmdRegression(rest: string[], json: boolean): Promise<numb
         log: (l) => console.log(l),
       }).replay;
     },
-    reportPath: (ranAt) => join(root, "reports", `regression-${ranAt.replace(/[:.]/g, "-")}.md`),
+    reportPath: (ranAt) => regressionReportPath(root, stateDir(), ranAt),
     writeReport: (p, body) => {
       mkdirSync(join(p, ".."), { recursive: true });
       writeFileSync(p, body);

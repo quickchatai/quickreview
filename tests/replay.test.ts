@@ -24,6 +24,7 @@ import { coreExtensionPath } from "../src/coreext.js";
 import { DJANGO_ECOSYSTEM, NONE_ECOSYSTEM } from "@quickchatai/pi-quickreview/src/ecosystem.js";
 import { parseUnifiedDiff } from "@quickchatai/pi-quickreview/src/unifieddiff.js";
 import {
+  DEFAULT_CASE_SET,
   ReplayRefused,
   parseCaseSet,
   runRegression,
@@ -39,6 +40,8 @@ import {
   nodeReplayIo,
   parseRegressionArgs,
   parseReplayFindings,
+  readCaseSet,
+  regressionReportPath,
   replayOrder,
   replaySystemPrompt,
   runRegressionCli,
@@ -677,6 +680,32 @@ describe("qcr regression", () => {
       }) as never,
     );
     expect(seen).toHaveLength(2);
+  });
+
+  it("reads a committed, valid case set by default", () => {
+    expect(readCaseSet(join(REPO_ROOT, DEFAULT_CASE_SET)).cases.length).toBeGreaterThan(0);
+  });
+
+  // The release image's app root and an installed package are read-only at
+  // run time: only a checkout keeps its reports beside the code.
+  // MUTATION: return join(root, "reports", …) whatever the install — this fails.
+  it("writes its default report where the install can write: a checkout's reports/, else the state dir's", () => {
+    const ranAt = "2026-12-01T10:20:30.456Z";
+    const file = "regression-2026-12-01T10-20-30-456Z.md";
+    expect(regressionReportPath("/home/u/qcr", "/home/u/qcr/state", ranAt, {})).toBe(
+      `/home/u/qcr/reports/${file}`,
+    );
+    expect(regressionReportPath("/opt/qcr", "/opt/qcr/state", ranAt, {})).toBe(
+      `/opt/qcr/state/reports/${file}`,
+    );
+    expect(
+      regressionReportPath(
+        "/usr/lib/node_modules/@quickchatai/quickreview",
+        "/home/u/.local/state/qcr",
+        ranAt,
+        {},
+      ),
+    ).toBe(`/home/u/.local/state/qcr/reports/${file}`);
   });
 
   it("hands runRegression the same gate it asserted against", async () => {
