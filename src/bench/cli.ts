@@ -145,6 +145,7 @@ import {
   parseRuntimeKind,
   selectRuntime,
 } from "@quickchatai/pi-quickreview/src/engine/select.js";
+import { lazyEngineRuntime } from "@quickchatai/pi-quickreview/src/engine/reviewruntime.js";
 import {
   CASE_HOST_AUTH_STOP,
   exitWithParent,
@@ -222,11 +223,15 @@ function lazyRuntime(make: () => Promise<Runtime>): Runtime {
   };
 }
 
-/** The runtime a bench command hosts the review's main session on. */
+/** The runtime a bench command hosts the review's main session on. With the
+ * planned wave it is an engine route before its host exists, so the round
+ * starts the wave the run's fingerprint records. */
 function benchRuntime(kind: EngineRuntimeKind, plannedWave: boolean): Runtime {
   return selectRuntime(kind, "bench", () =>
-    lazyRuntime(() =>
-      import("../engine/benchsdk.js").then((m) => m.benchSdkRuntime({ plannedWave })),
+    lazyEngineRuntime(
+      (wave) =>
+        import("../engine/benchsdk.js").then((m) => m.benchSdkRuntime({ plannedWave, wave })),
+      plannedWave ? true : undefined,
     ),
   );
 }

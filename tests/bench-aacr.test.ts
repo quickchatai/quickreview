@@ -54,6 +54,13 @@ import {
   type PrefetchMeta,
 } from "../src/bench/aacr.js";
 import { parseReferenceLabels, recallByQuality, renderReport } from "../src/bench/report.js";
+import { caseCostUsd } from "../src/bench/cost.js";
+import {
+  lensSessionsOf,
+  mainSessionOf,
+  readOpenMeta,
+  writeOpenMeta,
+} from "@quickchatai/pi-quickreview/src/engine/openable.js";
 import { renderReviewFromRecord } from "@quickchatai/pi-quickreview/src/reviewrender.js";
 import {
   AuthExpiring,
@@ -85,6 +92,7 @@ import {
   boundBody,
   buildBenchAgents,
   benchConfig,
+  clearAttemptFiles,
   collectComments,
   prepareReviewCases,
   recordHostFailure,
@@ -1915,6 +1923,28 @@ describe("prepareReviewCases: what a review run keeps of an earlier invocation",
       });
   });
 
+  it("an invalidated case loses what its cost is read from, so an unreached case prices nothing", () => {
+    for (const resume of [true, false])
+      run((out) => {
+        const dir = join(out, "cases", safeId(cases[1]!.instance_id));
+        const call = JSON.stringify({
+          type: "message_end",
+          message: { role: "assistant", usage: { input: 10, output: 10, cost: { total: 3 } } },
+        });
+        writeFileSync(join(dir, "pi-events.jsonl"), call + "\n");
+        writeFileSync(
+          join(dir, "lens-ledger.jsonl"),
+          JSON.stringify({ v: 1, kind: "lens", id: "r1", agent: "a", usage: { cost: 1 } }) + "\n",
+        );
+        expect(caseCostUsd(dir)).toEqual({ usd: 4, source: "pi" });
+        // MUTATION: in removeCaseFiles (runner.ts), remove only the review
+        // body and comments again — this fails
+        prepareReviewCases(out, cases, { resume, fingerprint: fp }, () => {});
+        // the defect report's dollars sum caseCostUsd over every selected case dir
+        expect(caseCostUsd(dir)).toBeNull();
+      });
+  });
+
   it("a host failure stays empty through a results rebuild, whatever the dead host wrote", () => {
     run((out) => {
       const c = cases[1]!;
@@ -1976,14 +2006,16 @@ describe("prepareReviewCases: what a review run keeps of an earlier invocation",
       const lines: string[] = [];
       expect(
         prepareReviewCases(out, cases, { resume: true, fingerprint: fp }, (l) => lines.push(l)),
-      ).toEqual(["o__r@2", "o__r@3"]);
+      ).toEqual(["o__r@2", "o__r@3", "o__r@4"]);
       expect(has(out, cases[0]!)).toEqual([true, true]);
       expect(has(out, cases[1]!)).toEqual([false, false]);
       expect(has(out, cases[2]!)).toEqual([false, false]);
-      // no summary claims it for any configuration: left as it is
-      expect(has(out, cases[3]!)).toEqual([false, true]);
+      // MUTATION: skip a case with no summary in dropForeignCases (runner.ts) — this fails
+      // no summary vouches for its result files: the scorer must not read them
+      expect(has(out, cases[3]!)).toEqual([false, false]);
       expect(has(out, cases[4]!)).toEqual([true, true]);
-      expect(lines).toHaveLength(2);
+      expect(lines).toHaveLength(3);
+      expect(lines[2]).toContain("o__r@4 has result files but no summary");
       // and under the OTHER configuration, the same seed loses everything `fp` produced
       expect(prepareReviewCases(out, cases, { resume: true, fingerprint: old }, () => {})).toEqual([
         "o__r@1",
@@ -2412,6 +2444,54 @@ describe("report and result bookkeeping", () => {
     }
   });
 
+  it("an attempt starts without an earlier attempt's lens ledger: the case is priced from its own runs", () => {
+    const out = mkdtempSync(join(tmpdir(), "bench-attempt-ledger-"));
+    try {
+      const caseDir = join(out, "cases", safeId(c.instance_id));
+      mkdirSync(caseDir, { recursive: true });
+      const call = (usd: number): string =>
+        JSON.stringify({
+          type: "message_end",
+          message: { role: "assistant", usage: { input: 10, output: 10, cost: { total: usd } } },
+        }) + "\n";
+      // The earlier attempt: its stream, and a lens run only its ledger priced.
+      writeFileSync(join(caseDir, "pi-events.jsonl"), call(1));
+      writeFileSync(
+        join(caseDir, "lens-ledger.jsonl"),
+        JSON.stringify({ v: 1, kind: "lens", id: "r1", agent: "pass-a", usage: { cost: 0.5 } }) +
+          "\n",
+      );
+      // MUTATION: drop LENS_LEDGER_FILE from clearAttemptFiles (runner.ts) — this fails
+      clearAttemptFiles(caseDir);
+      expect(existsSync(join(caseDir, "lens-ledger.jsonl"))).toBe(false);
+      // This attempt's own stream is all the case cost.
+      writeFileSync(join(caseDir, "pi-events.jsonl"), call(2));
+      expect(caseCostUsd(caseDir)).toEqual({ usd: 2, source: "pi" });
+    } finally {
+      rmSync(out, { recursive: true, force: true });
+    }
+  });
+
+  it("an unprefetched attempt leaves no earlier attempt's conversation for `qcr open`", () => {
+    const out = mkdtempSync(join(tmpdir(), "bench-unprefetched-sessions-"));
+    try {
+      const caseDir = join(out, "cases", safeId(c.instance_id));
+      mkdirSync(join(caseDir, "session"), { recursive: true });
+      mkdirSync(join(caseDir, "lens-sessions", "r1"), { recursive: true });
+      writeFileSync(join(caseDir, "session", "earlier.jsonl"), '{"type":"session"}\n');
+      writeFileSync(join(caseDir, "lens-sessions", "r1", "earlier.jsonl"), '{"type":"session"}\n');
+      writeOpenMeta(caseDir, { version: 1, sessionName: "s", cwd: out, model: "", env: {} });
+      expect(mainSessionOf(caseDir)).not.toBeNull();
+      // MUTATION: drop MAIN_SESSION_DIR from clearAttemptFiles (runner.ts) — this fails
+      recordUnprefetched(out, c, "no store", { qcr_commit: "x" } as unknown as RunFingerprint);
+      expect(mainSessionOf(caseDir)).toBeNull();
+      expect(lensSessionsOf(caseDir)).toEqual([]);
+      expect(readOpenMeta(caseDir)).toBeNull();
+    } finally {
+      rmSync(out, { recursive: true, force: true });
+    }
+  });
+
   it("an unprefetched OCR attempt leaves no earlier attempt's argv, stdout or stderr behind", () => {
     const out = mkdtempSync(join(tmpdir(), "bench-ocr-unprefetched-clear-"));
     try {
@@ -2421,6 +2501,33 @@ describe("report and result bookkeeping", () => {
       for (const f of earlier) writeFileSync(join(caseDir, f), "earlier attempt\n");
       unprefetchedOcrCase(out, c, {} as unknown as OcrFingerprint, "no store");
       for (const f of earlier) expect(existsSync(join(caseDir, f)), f).toBe(false);
+    } finally {
+      rmSync(out, { recursive: true, force: true });
+    }
+  });
+
+  it("a rebuild scores a timed-out round's written comments as an empty review, as the live run did", () => {
+    const out = mkdtempSync(join(tmpdir(), "bench-rebuild-timeout-"));
+    try {
+      const fp = { qcr_commit: "x" } as unknown as RunFingerprint;
+      const s = recordUnprefetched(out, c, "x", fp);
+      const caseDir = join(out, "cases", safeId(c.instance_id));
+      writeFileSync(
+        join(caseDir, "case-summary.json"),
+        JSON.stringify({ ...s, status: "timeout", error: undefined }),
+      );
+      writeFileSync(
+        join(caseDir, "comments.json"),
+        JSON.stringify([{ path: "f.ts", line: 12, side: "RIGHT", body: "[blocker] partial" }]),
+      );
+      // MUTATION: make scoresSessionFiles (runner.ts) return true — this fails
+      rebuildResults(out, [c], () => {});
+      const result = JSON.parse(
+        readFileSync(join(out, "results", "all", `${safeId(c.instance_id)}.json`), "utf8"),
+      );
+      expect(result.review.comments).toEqual([]);
+      const rebuilt = JSON.parse(readFileSync(join(caseDir, "case-summary.json"), "utf8"));
+      expect(rebuilt.comments.total).toBe(0);
     } finally {
       rmSync(out, { recursive: true, force: true });
     }
@@ -2480,6 +2587,17 @@ describe("report and result bookkeeping", () => {
     ).not.toEqual(same);
     expect(fp((x) => (x.review.lint_conformance = !x.review.lint_conformance))).not.toEqual(same);
     expect(fp((x) => (x.engine.lens_max_concurrency += 1))).not.toEqual(same);
+    // MUTATION: leave pass_deadline_min, state_machines or small_diff_lines out
+    // of reviewSettingsDigest (runner.ts) — this fails
+    expect(fp((x) => (x.engine.lens_pass_deadline_min += 1))).not.toEqual(same);
+    expect(
+      fp(
+        (x) =>
+          (x.state_machines.triggers = x.state_machines.triggers === "strong" ? "off" : "strong"),
+      ),
+    ).not.toEqual(same);
+    expect(fp((x) => (x.state_machines.only = !x.state_machines.only))).not.toEqual(same);
+    expect(fp((x) => (x.models.small_diff_lines += 1))).not.toEqual(same);
   });
 
   it("`--config models.effort` takes the config file's spellings", () => {

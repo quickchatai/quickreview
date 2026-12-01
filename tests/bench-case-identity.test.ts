@@ -223,7 +223,12 @@ describe("a retried case's continuation", () => {
 });
 
 describe("a completed benchmark process with invalid output guarantees", () => {
-  const finished = async (record: boolean, fault = false) => {
+  let lastOut = "";
+  const finished = async (
+    record: boolean,
+    fault = false,
+    o: { comments?: string; render?: boolean; quiet?: boolean; findings?: unknown } = {},
+  ) => {
     const dir = mkdtempSync(join(tmp, "finished-"));
     const c = mkCase(B1);
     const cstore = join(dir, "store");
@@ -234,12 +239,13 @@ describe("a completed benchmark process with invalid output guarantees", () => {
       if (!["wt", ".git", "state"].includes(entry))
         symlinkSync(join(ROOT, entry), join(root, entry));
     const outDir = join(dir, "out");
+    lastOut = outDir;
     const caseDir = join(outDir, "cases", safeId(c.instance_id));
     const files: Record<string, string> = {
       "outcome.json": JSON.stringify({ verdict: "APPROVE", passes: [] }),
-      "comments.json": "[]",
+      "comments.json": o.comments ?? "[]",
       "review.md": "Approved",
-      ...(record ? { "findings-record.json": JSON.stringify({ findings: [] }) } : {}),
+      ...(record ? { "findings-record.json": JSON.stringify(o.findings ?? { findings: [] }) } : {}),
     };
     const piBin = join(dir, "fake-pi");
     writeFileSync(
@@ -248,7 +254,8 @@ describe("a completed benchmark process with invalid output guarantees", () => {
     );
     chmodSync(piBin, 0o755);
     const cfg = benchConfig("");
-    cfg.review.render_outputs = true;
+    cfg.review.render_outputs = o.render ?? true;
+    if (o.quiet !== undefined) cfg.review.quiet = o.quiet;
     captureFault.enabled = fault;
     try {
       return await reviewCase(
@@ -277,6 +284,58 @@ describe("a completed benchmark process with invalid output guarantees", () => {
     const summary = await finished(true, true);
     expect(summary.status).toBe("failed");
     expect(summary.error).toContain("capture quota exhausted");
+  });
+  it("a failed round scores an empty review, whatever comments it wrote before it stopped", async () => {
+    const written = JSON.stringify([
+      { path: "b.ts", line: 1, side: "RIGHT", body: "[blocker] written before the stream broke" },
+    ]);
+    // MUTATION: make scoresSessionFiles (runner.ts) return true — this fails
+    const summary = await finished(true, true, { comments: written, render: false });
+    expect(summary.status).toBe("failed");
+    expect(summary.comments.total).toBe(0);
+    const result = JSON.parse(
+      readFileSync(join(lastOut, "results", "all", `${safeId(summary.instance_id)}.json`), "utf8"),
+    ) as { review: { comments: unknown[] } };
+    expect(result.review.comments).toEqual([]);
+    // the same round without the stream failure scores what it wrote
+    expect((await finished(true, false, { comments: written, render: false })).comments.total).toBe(
+      1,
+    );
+  });
+  it("a quiet rendered round is policed once: the session's record is kept, the cut reported by none", async () => {
+    const entry = (id: string, postedAs: string, severity: string) => ({
+      id,
+      path: "b.ts",
+      line: 1,
+      side: "RIGHT",
+      lens: "pass-baseline",
+      severity,
+      confidence: 0.9,
+      disposition: "posted",
+      posted_as: postedAs,
+      title: `Finding ${id}`,
+      body: `Body of ${id}.`,
+    });
+    const findings = {
+      verdict: "REQUEST_CHANGES",
+      summary: "One blocker.",
+      findings: [entry("blocker", "blocker", "P1"), entry("nit", "nit", "nit")],
+    };
+    // MUTATION: run the bench's posting pass on a rendered case again
+    // (runner.ts `outcome !== undefined && record === undefined`) — this fails
+    const summary = await finished(true, false, { quiet: true, findings });
+    const caseDir = join(lastOut, "cases", safeId(summary.instance_id));
+    // The render withheld the nit and kept the session's record beside.
+    const rendered = JSON.parse(readFileSync(join(caseDir, "findings-record.json"), "utf8"));
+    expect(rendered.findings.find((f: { id: string }) => f.id === "nit").disposition).toBe(
+      "withheld",
+    );
+    const original = JSON.parse(
+      readFileSync(join(caseDir, "findings-record.session.json"), "utf8"),
+    );
+    expect(original).toEqual(findings);
+    expect(summary.posting).toBeUndefined();
+    expect(existsSync(join(caseDir, "posting-policy.json"))).toBe(false);
   });
 });
 

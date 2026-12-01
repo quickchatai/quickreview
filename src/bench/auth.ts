@@ -172,6 +172,21 @@ export function authFingerprint(mode: BenchAuthMode = benchAuthMode()): {
     : {};
 }
 
+/** Spread into the QuickReview arm's fingerprint: the login's provider ids
+ * (`QCR_BENCH_LOGIN`, which bench.sh reads from the login volume; never a
+ * credential) when the config pins no model (`model` ""), because the review
+ * then runs on whichever of them pi's route picks, so two login volumes that
+ * pick different models fingerprint apart. Empty when a model is pinned (every
+ * published fingerprint is unchanged), on the key route, and when unset. */
+export function loginFingerprint(
+  model: string,
+  mode: BenchAuthMode = benchAuthMode(),
+  env: NodeJS.ProcessEnv = process.env,
+): { login?: string } {
+  const login = (env["QCR_BENCH_LOGIN"] ?? "").trim();
+  return mode === "login" && model === "" && login !== "" ? { login } : {};
+}
+
 export { AuthExpiring, DISABLED_REFRESH };
 
 /**
