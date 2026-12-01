@@ -10,8 +10,12 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
+import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { createQuickReview } from "@quickchatai/pi-quickreview/extensions/quickreview.js";
+import {
+  createQuickReview,
+  type RunningPi,
+} from "@quickchatai/pi-quickreview/extensions/quickreview.js";
 import { ScanSessions, type ScanCommandDeps } from "@quickchatai/pi-quickreview/src/plugin/scan.js";
 import type {
   PluginHost,
@@ -181,6 +185,81 @@ describe("/selfimprove, the app's", () => {
     // (plugin/scan.ts followRun, tests/pi-plugin.test.ts)
     expect(bad.notes[0]).toMatch(/\[--path DIR\]/);
     expect(bad.notes[0]).not.toMatch(/qcr-scan/);
+  });
+
+  // The scan's cases run on review hosts, which read no file under the home
+  // directory (engine/authcontext.ts): a provider whose only credential is
+  // one is no route for them.
+  // MUTATION: build the host's auth without `unseen` in createSelfImprove —
+  // the route names the session's provider, which no case could open, and
+  // this fails.
+  it("routes the scan past a credential its case hosts would not find", async () => {
+    const model = (provider: string): Model<Api> =>
+      ({
+        id: "m-2",
+        name: "m-2",
+        provider,
+        api: "openai-completions",
+        baseUrl: "http://127.0.0.1:9/v1",
+        reasoning: true,
+        input: ["text"],
+        cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: 200_000,
+        maxTokens: 4_000,
+      }) as Model<Api>;
+    const providers = ["alpha", "homely"];
+    // `homely` is found by pi in a file under the home directory; `alpha` is a stored login.
+    const registry: RunningPi["modelRegistry"] = {
+      getAll: () => providers.map(model),
+      getAvailable: () => providers.map(model),
+      getProviderAuthStatus: (p) =>
+        p === "homely"
+          ? { configured: true, source: "environment", label: "a file" }
+          : { configured: true, source: "stored" },
+      getProvider: (p) =>
+        p === "homely"
+          ? {
+              auth: {
+                apiKey: {
+                  resolve: async (o: { ctx: { fileExists(path: string): Promise<boolean> } }) =>
+                    (await o.ctx.fileExists("~/.config/homely/cred.json"))
+                      ? { auth: {} }
+                      : undefined,
+                },
+              },
+            }
+          : { auth: {} },
+      getProviderDisplayName: (p) => p.charAt(0).toUpperCase() + p.slice(1),
+      isUsingOAuth: () => false,
+      find: (p, id) => (providers.includes(p) && id === "m-2" ? model(p) : undefined),
+      getRegisteredProviderIds: () => [],
+    } as RunningPi["modelRegistry"];
+    const app = fakePi();
+    const hosts: PluginHost[] = [];
+    createSelfImprove({
+      env: {},
+      home: tmp,
+      runner: scriptedRunner(),
+      print: () => {},
+      agentDir: join(tmp, "agent"),
+      run: async (_line, host) => void hosts.push(host),
+    })(app.api);
+    const command = app.commands.get("selfimprove") as {
+      handler: (args: string, ctx: unknown) => Promise<void>;
+    };
+    await command.handler("", {
+      cwd: tmp,
+      mode: "tui",
+      hasUI: true,
+      model: model("homely"),
+      modelRegistry: registry,
+      ui: { notify: () => {} },
+      isIdle: () => true,
+    });
+    expect(hosts).toHaveLength(1);
+    const routed = hosts[0]!.auth.route!({});
+    expect(routed.result).toMatchObject({ ok: true, route: { provider: "alpha" } });
+    expect(routed.notes.join(" ")).toMatch(/Homely's credential is under your home directory/);
   });
 
   // MUTATION: drop the registerCommand from createSelfImprove — the app's pi
