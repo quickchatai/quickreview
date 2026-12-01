@@ -70,7 +70,7 @@ import {
   runLifecycle,
 } from "./armrun.js";
 import { GIT_ISOLATION_ENV, run } from "./exec.js";
-import { datasetLine, reportPreamble, roundMetrics } from "./report.js";
+import { casesScoredOutside, datasetLine, reportPreamble, roundMetrics } from "./report.js";
 import { claudeRowsForJudge, claudeScoredFindings } from "./claudeshape.js";
 import { parseClaudeProse, PROSE_PARSER_VERSION } from "./claudeprose.js";
 import { prepareTree } from "./runner.js";
@@ -1031,7 +1031,25 @@ export function renderClaudeReport(set: CaseSet, outDir: string, cases: BenchCas
   L.push("");
   L.push("## Scores (the AACR harness, OCR reader on the `review.comments` view)");
   L.push("");
-  L.push(...aacrScoreTable(roundMetrics(join(outDir, "results", "all"), "ocr"), cases.length));
+  // The saved evaluation's scores are this selection's only when every case
+  // it scored is shown here; otherwise the table shows none.
+  const scores = join(outDir, "results", "all");
+  const outside = casesScoredOutside(
+    scores,
+    cases.map((c) => c.instance_id),
+  );
+  if (outside === null || outside.length > 0) {
+    L.push(...aacrScoreTable({ rounds: [], average: null }, cases.length));
+    L.push("");
+    L.push(
+      outside === null
+        ? "No score shown: the saved evaluation does not name the cases it scored — re-run eval for this selection."
+        : `No score shown: the saved evaluation scored ${outside.length} case(s) outside this selection (${outside
+            .slice(0, 5)
+            .map((id) => `\`${id}\``)
+            .join(", ")}${outside.length > 5 ? ", …" : ""}) — re-run eval with the same --only.`,
+    );
+  } else L.push(...aacrScoreTable(roundMetrics(scores, "ocr"), cases.length));
   L.push("");
   L.push("## Per case");
   L.push("");

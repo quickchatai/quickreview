@@ -1112,6 +1112,39 @@ describe("claudeRebuildRun: the view for a finished run, no model and no network
     );
   });
 
+  // MUTATION: render roundMetrics without the casesScoredOutside check (renderClaudeReport) — this fails
+  it("the report shows a saved evaluation's scores only for a selection that holds every case it scored", () => {
+    const t = mkdtempSync(join(tmpdir(), "qcr-claude-rebuild-"));
+    const { set, out, id } = finishedRun(t, rawResult());
+    const all = join(out, "results", "all");
+    const round = (ids: string[]): string =>
+      JSON.stringify({
+        summary: {
+          evaluated_instances: ids.length,
+          generated_notes: 3,
+          matched_semantic_notes: 1,
+          expected_notes: 2,
+          semantic_match_rate: 0.33,
+          semantic_recall_rate: 0.5,
+          semantic_f1: 0.4,
+          line_match_rate: 0.1,
+          line_recall_rate: 0.2,
+        },
+        eval_res: ids.map((instance_id) => ({ instance_id, comments: [] })),
+      });
+    // The saved evaluation scored the whole set…
+    writeFileSync(join(all, "metrics_ocr_round_1.json"), round(set.cases.map((c) => c.instance_id)));
+    expect(renderClaudeReport(set, out, set.cases)).toContain("| 1 | 2/2 | 3 |");
+    // …so a report of one case shows no score as its own, and says why.
+    const one = renderClaudeReport(set, out, [set.cases[0]!]);
+    expect(one).not.toContain("| 1 | 2/1 |");
+    expect(one).toContain("| — | — | — | — | — | — | — | — | — |");
+    expect(one).toContain("scored 1 case(s) outside this selection");
+    // An evaluation of exactly the shown case is its score.
+    writeFileSync(join(all, "metrics_ocr_round_1.json"), round([id]));
+    expect(renderClaudeReport(set, out, [set.cases[0]!])).toContain("| 1 | 1/1 | 3 |");
+  });
+
   it("the report names the set's own dataset and preamble, never AACR-Bench's for another", () => {
     const t = mkdtempSync(join(tmpdir(), "qcr-claude-rebuild-"));
     const { set, out } = finishedRun(t, rawResult());
