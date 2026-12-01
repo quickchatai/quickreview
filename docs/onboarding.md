@@ -632,9 +632,20 @@ tunnel on this computer, the named tunnel on a server.
   `sudo systemctl disable --now cloudflared` if it is yours.
 
 The step writes the `[ingress]` block in `config.toml`, `[server] hostname` when
-you gave one, and `COMPOSE_PROFILES` in the project's `.env`. It never accepts a
-token as an argument: for `ngrok` and `named` it checks the secrets file exists
-and tells you the `umask 077` line (or `deploy/collect-secrets.sh`) to create it.
+you gave one (adding the `[server]` table if your file has none), and
+`COMPOSE_PROFILES` in the project's `.env`. For `ngrok`, an empty hostname means
+no reserved domain and drops one you chose before. It never accepts a token as an
+argument: for `ngrok` and `named` it checks the secrets file exists, and while it
+does not, the step writes nothing and tells you the `umask 077` line (or
+`deploy/collect-secrets.sh`) to create it. Under `[github] auth = "user"` in
+`config.toml` it refuses every shape but polling, whatever the checklist recorded.
+
+When the stack already runs on this computer, the step restarts the daemon,
+stops the tunnel sidecar of the shape you left and starts the one you picked; it
+is not done until both happened. On a server, a named tunnel is the
+`cloudflared` host service, which only `provision` installs: when the server
+runs without it, the step says to run `vm_inventory` and then `vm_deploy` with
+mode `provision`.
 
 Note that re-running this step replaces the whole `[ingress]` section body, so
 hand-tuned `debounce_ms` / `sweep_interval_s` values go back to their defaults.

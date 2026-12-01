@@ -98,7 +98,12 @@ function recordingSteps(
 /** An advanced port over one in-memory checklist, with recorded choices. */
 function recordingPort(
   ran: Ran[],
-  o: { fail?: string; disabled?: string[]; choices?: Record<string, unknown> } = {},
+  o: {
+    fail?: string;
+    disabled?: string[];
+    choices?: Record<string, unknown>;
+    config?: string;
+  } = {},
 ): AdvancedPort {
   const c = new SetupChecklist(
     new StepRegistry(recordingSteps(ran, o)),
@@ -112,7 +117,7 @@ function recordingPort(
     list: () => c.list(),
     choices: () => o.choices ?? c.choices(),
   };
-  return { checklist: () => list, release: () => "1.2.0" };
+  return { checklist: () => list, release: () => "1.2.0", configText: () => o.config ?? null };
 }
 
 interface Control {
@@ -330,6 +335,17 @@ describe("each choice runs its steps on the checklist, in order", () => {
     ]);
   });
 
+  it("Webhooks: an empty ngrok domain is handed on as none, so the step drops one chosen before", async () => {
+    const ran: Ran[] = [];
+    const ngrok = INGRESS_OPTIONS.find((x) => x.id === "ngrok")!;
+    const h = await openHome(recordingPort(ran), {
+      select: picking(ADVANCED.webhooks, () => ngrok.headline),
+      inputs: [""],
+    });
+    await h.pi.tool("home_advanced");
+    expect(ran).toEqual([{ id: INGRESS_STEP_ID, input: { choice: "ngrok", hostname: "" } }]);
+  });
+
   it("Webhooks on the own-account route say the App comes first, and run nothing", async () => {
     const ran: Ran[] = [];
     const quick = INGRESS_OPTIONS.find((x) => x.id === "quick")!;
@@ -340,6 +356,18 @@ describe("each choice runs its steps on the checklist, in order", () => {
       },
     );
     expect(await h.pi.tool("home_advanced")).toMatch(/delivered to a GitHub App/);
+    expect(ran).toEqual([]);
+  });
+
+  it('Webhooks under auth = "user" in config.toml say the App comes first, before asking for a hostname', async () => {
+    const ran: Ran[] = [];
+    const ngrok = INGRESS_OPTIONS.find((x) => x.id === "ngrok")!;
+    const h = await openHome(recordingPort(ran, { config: '[github]\nauth = "user"\n' }), {
+      select: picking(ADVANCED.webhooks, () => ngrok.headline),
+      inputs: ["reviews.example.org"],
+    });
+    expect(await h.pi.tool("home_advanced")).toMatch(/delivered to a GitHub App/);
+    expect(h.inputs).toEqual([]);
     expect(ran).toEqual([]);
   });
 
@@ -408,6 +436,7 @@ describe("each choice runs its steps on the checklist, in order", () => {
           { file: null },
         ),
       release: () => "1.2.0",
+      configText: () => null,
     };
     h = await openHome(port, { select: () => "Create the App" });
     await h.pi.tool("home_advanced", { choice: "identity" });
@@ -553,6 +582,7 @@ function realPort(steps: () => ConstructorParameters<typeof OnboardingEngine>[0]
   return {
     checklist: (log) => new OnboardingEngine(steps(), stepAdapters(log)),
     release: () => "1.2.0",
+    configText: () => readFileSync(join(root, "config.toml"), "utf8"),
   };
 }
 

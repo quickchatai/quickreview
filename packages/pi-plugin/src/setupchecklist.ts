@@ -47,6 +47,10 @@ export interface CheckResult {
   name: string;
   ok: boolean;
   detail: string;
+  /** The check could not read what it checks: neither a pass nor a failure.
+   * It is carried with `ok: true` so it never fails the step or names an
+   * action, and a renderer shows it as unknown, never as a pass. */
+  unknown?: true;
 }
 
 /** What run() and verify() both return. `data` (run only) is persisted onto

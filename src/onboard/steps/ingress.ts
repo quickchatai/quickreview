@@ -40,7 +40,13 @@ import { existsSync, readFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { INGRESS_DEFAULTS } from "../../config.js";
 import { locateSecrets } from "../../install.js";
-import { CHOICE_KEYS, INGRESS_CHOICES, userAuthRecorded, type IngressChoice } from "../choices.js";
+import {
+  CHOICE_KEYS,
+  INGRESS_CHOICES,
+  ingressChoiceOf,
+  userAuthRecorded,
+  type IngressChoice,
+} from "../choices.js";
 import { topologyOf } from "./topology.js";
 import {
   readTextOrNull,
@@ -220,16 +226,34 @@ function sectionSpan(
   return { header: header.index, body, end: body + (nextTable?.index ?? toml.length - body) };
 }
 
+/** The blank lines a section ends with, before the next table's header. */
+function trailingBlankLines(text: string): string {
+  return /\n((?:[ \t]*\n)*)$/.exec(text)?.[1] ?? "";
+}
+
 /** Replace `[section]`…(next top-level table) with `body`; insert before the
  * anchor (or append) when the section does not exist. Commented-out template
- * blocks (`#[ingress]`) are left exactly as they are — they are documentation. */
+ * blocks (`#[ingress]`) are left exactly as they are — they are documentation.
+ * The blank lines between the section and the next table stay as they were,
+ * so rewriting a section with the body it already has changes nothing. */
 export function patchTomlSection(toml: string, section: string, body: string): string {
   const span = sectionSpan(toml, section);
-  if (span !== null) return `${toml.slice(0, span.header)}${body}${toml.slice(span.end)}`;
+  if (span !== null) {
+    const kept = trailingBlankLines(toml.slice(span.header, span.end));
+    const content = body.replace(/\n(?:[ \t]*\n)*$/, "\n");
+    return `${toml.slice(0, span.header)}${content}${kept}${toml.slice(span.end)}`;
+  }
   const anchor = INGRESS_ANCHOR.exec(toml);
   if (anchor?.index !== undefined)
     return `${toml.slice(0, anchor.index)}${body}\n${toml.slice(anchor.index)}`;
   return `${toml.replace(/\n*$/, "\n")}\n${body}`;
+}
+
+/** A key as a line may spell it: bare, "basic-quoted" or 'literal-quoted' —
+ * the loader reads all three as the same key. */
+function keyPattern(key: string): string {
+  const k = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return `(?:${k}|"${k}"|'${k}')`;
 }
 
 /** Read a bare `key = "value"` (or unquoted scalar) out of one table.
@@ -246,7 +270,7 @@ export function readTomlKey(toml: string, section: string, key: string): string 
   const span = sectionSpan(toml, section);
   if (span === null) return null;
   const body = toml.slice(span.body, span.end);
-  const line = new RegExp(`^[ \\t]*${key}\\s*=\\s*(.+)$`, "m").exec(body);
+  const line = new RegExp(`^[ \\t]*${keyPattern(key)}\\s*=\\s*(.+)$`, "m").exec(body);
   if (!line?.[1]) return null;
   return tomlScalarText(line[1]);
 }
@@ -307,13 +331,14 @@ export function setTomlKey(
   key: string,
   value: string,
 ): string | null {
-  // Indentation is accepted exactly as readTomlKey accepts it: a key this
-  // misses would be written a second time, and the loader rejects duplicates.
+  // Indentation and a quoted key are accepted exactly as readTomlKey accepts
+  // them: a key this misses would be written a second time, and the loader
+  // rejects duplicates.
   const span = sectionSpan(toml, section);
   if (span === null) return null;
   const { body: bodyStart, end: bodyEnd } = span;
   const body = toml.slice(bodyStart, bodyEnd);
-  const line = new RegExp(`^([ \\t]*)${key}\\s*=\\s*([^\\n]*)$`, "m");
+  const line = new RegExp(`^([ \\t]*)${keyPattern(key)}\\s*=\\s*([^\\n]*)$`, "m");
   const replacement = `${key} = ${JSON.stringify(value)}`;
   const patched = line.test(body)
     ? body.replace(line, (original, indent: string, tail: string) => {
@@ -512,6 +537,26 @@ function credentialPresent(file: string): boolean {
   return existsSync(file) && readFileSync(file, "utf8").trim() !== "";
 }
 
+/** The own-account route, as either record states it: the checklist's answer,
+ * or `[github] auth = "user"` in config.toml — the file the daemon loads, and
+ * it refuses every ingress shape but polling under that line. */
+export function ownAccountRoute(
+  choices: Readonly<Record<string, unknown>>,
+  configText: string | null,
+): boolean {
+  if (userAuthRecorded(choices)) return true;
+  return configText !== null && readTomlKey(configText, "github", "auth")?.trim() === "user";
+}
+
+function parsesAsToml(text: string): boolean {
+  try {
+    parseToml(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function ingressStep(opts: { stream?: StreamRunner } = {}): OnboardingStep {
   return {
     id: INGRESS_STEP_ID,
@@ -520,10 +565,11 @@ export function ingressStep(opts: { stream?: StreamRunner } = {}): OnboardingSte
       "GitHub delivers webhooks to an HTTPS URL, so your daemon needs one. Offer the four shapes with their real " +
       "trade-offs — quick tunnel (no account, rotating hostname the daemon re-points itself), ngrok " +
       "(stable hostname, free-tier caps), a named Cloudflare tunnel (your own domain), or polling-only (no tunnel; " +
-      "the reconcile poll triggers reviews, and author-reply routing plus the feedback loop go quiet). The recommended " +
-      "answer depends on where the reviewer lives: the quick tunnel on this computer, the named tunnel on a server (the " +
-      "deploy installs cloudflared there). Call the tool with no arguments first to read the options out, then again with " +
-      "the operator's pick.",
+      "the reconcile poll triggers reviews, and author-reply routing plus the feedback loop go quiet). Polling is the " +
+      "default: called with no choice, the step applies the shape recorded earlier, or polling when none is, and says so. " +
+      "The upgrade worth having depends on where the reviewer lives: the quick tunnel on this computer, the named tunnel " +
+      "on a server (the deploy installs cloudflared there). Read the shapes out before calling with the operator's pick; " +
+      "an answer that names no shape makes the step list them with their trade-offs and change nothing.",
     // 39: after the interview (35) that seeds config.toml, and BEFORE the App
     // step (40) — the App step reads the webhook URL this step records into the
     // manifest exactly once, at creation, and a named hostname has no self-heal
@@ -536,18 +582,23 @@ export function ingressStep(opts: { stream?: StreamRunner } = {}): OnboardingSte
           type: "string",
           enum: CHOICE_IDS,
           description:
-            "The ingress shape the operator picked. Omit to have the step list the options and their trade-offs.",
+            "The ingress shape the operator picked. Omitted, the step applies the shape recorded earlier, or the polling " +
+            "default when none is: it writes the config, not a preview. An answer that names no shape lists the options " +
+            "and their trade-offs.",
         },
         hostname: {
           type: "string",
           description:
-            "The public hostname. Required for the named Cloudflare tunnel (your domain); optional for ngrok (a reserved domain). Ignored otherwise.",
+            "The public hostname. Required for the named Cloudflare tunnel (your domain); optional for ngrok (a reserved " +
+            "domain; omitted, the one chosen before is kept, and an empty string means none). Ignored otherwise.",
         },
       },
     },
 
     async run(ctx): Promise<StepReport> {
-      const userRoute = userAuthRecorded(ctx.choices);
+      const configPath = ctx.adapters.paths.configPath;
+      const configToml = readTextOrNull(configPath);
+      const userRoute = ownAccountRoute(ctx.choices, configToml);
       const typed = ctx.input.choice;
       const typedAnswer = typeof typed === "string" && typed.trim() !== "";
       let choice = chosen(ctx);
@@ -570,7 +621,7 @@ export function ingressStep(opts: { stream?: StreamRunner } = {}): OnboardingSte
           ok: true,
           detail:
             defaulted && option.id === "polling"
-              ? `${pollingDefaultLine(readTextOrNull(ctx.adapters.paths.configPath))}\nThe other shapes, for later: ${CHOICE_IDS.filter((id) => id !== "polling").join(", ")}.`
+              ? `${pollingDefaultLine(configToml)}\nThe other shapes, for later: ${CHOICE_IDS.filter((id) => id !== "polling").join(", ")}.`
               : `${option.id} — ${option.headline}`,
         },
         { name: "trade-offs", ok: true, detail: option.tradeoffs.map((t) => `• ${t}`).join("\n") },
@@ -580,7 +631,10 @@ export function ingressStep(opts: { stream?: StreamRunner } = {}): OnboardingSte
       // and ngrok's optional reserved domain — the others assign or need none,
       // so an argument there is ignored, as the schema says). A hostname
       // recorded earlier is carried only for the SAME shape: a named tunnel's
-      // domain is not an ngrok account's reserved domain.
+      // domain is not an ngrok account's reserved domain. An empty hostname
+      // is an answer, "none": nothing recorded is carried over it.
+      const hostnameCleared =
+        typeof ctx.input.hostname === "string" && ctx.input.hostname.trim() === "";
       const hostname = OPERATOR_HOSTNAME_SHAPES.has(choice)
         ? normalizeHostname(
             ctx.input.hostname ??
@@ -600,9 +654,9 @@ export function ingressStep(opts: { stream?: StreamRunner } = {}): OnboardingSte
       }
 
       // 2. the credential, where the shape needs one. Read from the secrets
-      // dir, never from an argument: the wizard must not carry a token.
-      const configPath = ctx.adapters.paths.configPath;
-      const configToml = readTextOrNull(configPath);
+      // dir, never from an argument: the wizard must not carry a token. A
+      // missing one stops the step before anything is written, so the shape
+      // that works now stays configured and running.
       const secretsDir = secretsDirFor(ctx.adapters, ctx.choices);
       if (option.secret) {
         const file = join(secretsDir, option.secret);
@@ -617,6 +671,7 @@ export function ingressStep(opts: { stream?: StreamRunner } = {}): OnboardingSte
                 ? "  (`bash deploy/collect-secrets.sh` collects this one interactively.)"
                 : ""),
         });
+        if (!present) return { ok: false, checks };
       }
 
       // 3. config.toml's [ingress] section — the daemon's half of the contract.
@@ -630,21 +685,45 @@ export function ingressStep(opts: { stream?: StreamRunner } = {}): OnboardingSte
       }
       let patched = patchTomlSection(configToml, "ingress", ingressBlock(option));
       if (hostname !== null) {
-        const withHost = setTomlKey(patched, "server", "hostname", hostname);
-        if (withHost === null) {
-          checks.push({
-            name: "server-hostname",
-            ok: false,
-            detail: "config.toml has no [server] table to write the hostname into",
-          });
-          return { ok: false, checks };
-        }
-        patched = withHost;
+        // [server] is optional in the file (the loader fills it from the
+        // shipped defaults), so a file without one gets the table here.
+        patched =
+          setTomlKey(patched, "server", "hostname", hostname) ??
+          patchTomlSection(patched, "server", `[server]\nhostname = ${JSON.stringify(hostname)}\n`);
         checks.push({
           name: "server-hostname",
           ok: true,
           detail: `[server] hostname = "${hostname}"`,
         });
+      } else {
+        // No fixed hostname now (quick, polling, ngrok without a reserved
+        // domain): the one this step recorded before is no longer served.
+        // Cleared only while [server] still holds exactly that value — a
+        // hostname the step did not write is the operator's.
+        const previous = normalizeHostname(ctx.choices[INGRESS_HOSTNAME_KEY]);
+        if (
+          previous !== null &&
+          normalizeHostname(readTomlKey(patched, "server", "hostname")) === previous
+        ) {
+          patched = setTomlKey(patched, "server", "hostname", "") ?? patched;
+          checks.push({
+            name: "server-hostname",
+            ok: true,
+            detail: `[server] hostname = "" — ${previous} was the ${ingressChoiceOf(ctx.choices) ?? "previous"} shape's, and the ${option.id} shape serves no fixed hostname`,
+          });
+        }
+      }
+      // Never replace a config the daemon can read with one it cannot.
+      if (parsesAsToml(configToml) && !parsesAsToml(patched)) {
+        checks.push({
+          name: "config",
+          ok: false,
+          detail:
+            `writing the ${option.id} shape would leave ${configPath} unreadable as TOML (a table or key it spells in a way ` +
+            "this step does not edit), so nothing was written. Set [ingress] and [server] hostname by hand as " +
+            "config.example.toml shows, then run this step again",
+        });
+        return { ok: false, checks };
       }
       writeAtomic(configPath, patched);
       checks.push({
@@ -665,9 +744,10 @@ export function ingressStep(opts: { stream?: StreamRunner } = {}): OnboardingSte
       // ngrok's reserved domain: the sidecar passes --domain only from
       // QCR_NGROK_DOMAIN (docker-compose.yml → QCR_TUNNEL_DOMAIN), and the
       // App's webhook URL below points at this hostname — so it must reach the
-      // tunnel. Without a hostname, an operator's own value is left alone.
-      if (option.id === "ngrok" && hostname !== null) {
-        nextEnv = setEnvKey(nextEnv, NGROK_DOMAIN_ENV, hostname);
+      // tunnel. An empty hostname clears it (no reserved domain); an omitted
+      // one leaves an operator's own value alone.
+      if (option.id === "ngrok" && (hostname !== null || hostnameCleared)) {
+        nextEnv = setEnvKey(nextEnv, NGROK_DOMAIN_ENV, hostname ?? "");
       }
       writeAtomic(envPath, nextEnv);
       checks.push({
@@ -678,15 +758,21 @@ export function ingressStep(opts: { stream?: StreamRunner } = {}): OnboardingSte
             ? `${envPath}: COMPOSE_PROFILES= (empty) — \`docker compose up\` brings up the daemon alone, no sidecar`
             : `${envPath}: COMPOSE_PROFILES=${option.profile} — \`docker compose up\` also starts the ${option.service} sidecar`,
       });
-      if (option.id === "ngrok" && hostname !== null) {
+      if (option.id === "ngrok" && (hostname !== null || hostnameCleared)) {
         checks.push({
           name: "ngrok-domain",
           ok: true,
-          detail: `${envPath}: ${NGROK_DOMAIN_ENV}=${hostname} — the ngrok sidecar serves your reserved domain`,
+          detail:
+            hostname !== null
+              ? `${envPath}: ${NGROK_DOMAIN_ENV}=${hostname} — the ngrok sidecar serves your reserved domain`
+              : `${envPath}: ${NGROK_DOMAIN_ENV}= (empty) — no reserved domain: the hostname rotates and the daemon re-points the App's webhook URL`,
         });
       }
 
       ctx.recordChoice(CHOICE_KEYS.ingress, choice);
+      // The URL an existing App was told to change to, while no run that said
+      // so has succeeded: a failed run's surface shows only its failures.
+      let reminded: string | null = null;
       if (hostname !== null) {
         ctx.recordChoice(CHOICE_KEYS.ingressHostname, hostname);
         // The public endpoint, for the ONE reader of it: the App step puts it
@@ -699,7 +785,9 @@ export function ingressStep(opts: { stream?: StreamRunner } = {}): OnboardingSte
         // has no self-heal — so a new URL here never reaches it on its own.
         const appId = join(secretsDir, "app_id");
         const appExists = existsSync(appId) && readFileSync(appId, "utf8").trim() !== "";
-        if (appExists && ctx.choices[CHOICE_KEYS.webhookUrl] !== url) {
+        const owed = ctx.data.app_webhook_url_owed === url;
+        if (appExists && (ctx.choices[CHOICE_KEYS.webhookUrl] !== url || owed)) {
+          reminded = url;
           const page =
             typeof ctx.choices[CHOICE_KEYS.appHtmlUrl] === "string"
               ? ` (${ctx.choices[CHOICE_KEYS.appHtmlUrl] as string})`
@@ -720,7 +808,7 @@ export function ingressStep(opts: { stream?: StreamRunner } = {}): OnboardingSte
       }
       // Resolve lazily: the topology transport imports this module's pure
       // ingress readers through compose, so startup must not form a cycle.
-      const { deliverConfigChange } = await import("./configdelivery.js");
+      const { applyIngressShape, deliverConfigChange } = await import("./configdelivery.js");
       const delivery = await deliverConfigChange(
         ctx,
         opts,
@@ -728,15 +816,26 @@ export function ingressStep(opts: { stream?: StreamRunner } = {}): OnboardingSte
         INGRESS_STEP_ID,
       );
       checks.push(...delivery.checks);
+      let restartOwed = delivery.restartOwed;
+      // With the config delivered, what runs beside the daemon follows the
+      // shape: the chosen tunnel up and the previous one stopped (compose), or
+      // the server's tunnel service there (the VM route).
+      if (!restartOwed) {
+        const applied = await applyIngressShape(ctx, opts, option);
+        checks.push(...applied.checks);
+        restartOwed = applied.owed;
+      }
+      const ok = checks.every((c) => c.ok);
       return {
-        ok: checks.every((c) => c.ok),
+        ok,
         checks,
         data: {
           choice,
           profile: option.profile,
           shape: option.shape,
           hostname,
-          restart_owed: delivery.restartOwed,
+          restart_owed: restartOwed,
+          app_webhook_url_owed: ok ? null : reminded,
         },
       };
     },
@@ -774,7 +873,9 @@ export function ingressStep(opts: { stream?: StreamRunner } = {}): OnboardingSte
             }
           : shape === option.shape ||
               // a polling install from before the shape had its own name
-              (option.id === "polling" && shape === "none" && !userAuthRecorded(ctx.choices))
+              (option.id === "polling" &&
+                shape === "none" &&
+                !ownAccountRoute(ctx.choices, configToml))
             ? { name: "config", ok: true, detail: `[ingress] shape = "${shape}"` }
             : {
                 name: "config",
