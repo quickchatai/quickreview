@@ -1049,6 +1049,21 @@ describe("the repository write (setupadapters.ts)", () => {
     );
   });
 
+  // MUTATION: check only [github] repo after the patch again — this fails.
+  it("refuses an edit the patch did not land where the config reads it", () => {
+    // A `[github]` line inside another table's multi-line string: the branch
+    // edit is appended after it, in [review].
+    const wrongTable =
+      '[github]\nrepo = "acme/widgets"\n[review]\nx.note = """\n[github]\n"""\nk = 1\n';
+    const r = renderRepoConfig(wrongTable, "", choice);
+    expect(r).toMatchObject({ ok: false });
+    expect(r.ok ? "" : r.why).toMatch(/\[github\] base_branch/);
+    // Appended inside [github]'s own multi-line string, it is string content.
+    const inString =
+      '[github]\nrepo = "acme/widgets"\nnote = """\nx\n\n"""\n[ops]\ntimezone = "UTC"\n';
+    expect(renderRepoConfig(inString, "", choice)).toMatchObject({ ok: false });
+  });
+
   it("a config that is not TOML is refused, and the template that dropped dry_run too", () => {
     expect(renderRepoConfig("[github\nrepo = ", "", choice)).toMatchObject({ ok: false });
     const noDry = TEMPLATE.replace(/^dry_run = true/m, "dry_run = false");
