@@ -1136,6 +1136,42 @@ describe("renderBoard", () => {
       expect(line.replace(/\x1b\[[0-9;]*m/g, "")).not.toMatch(/[\x00-\x1f\x7f-\x9f]/);
   });
 
+  // A long PR (description, ledger, comments) is taller than the body; the
+  // sections at its foot were cut off with no way to reach them.
+  // MUTATION: paint `dLines[r]` straight into the body again — COMMENTS is
+  // never on screen at any scroll, red.
+  it("scrolls a long detail so its last sections are reachable", () => {
+    const long: WhyPayload = {
+      pr: 5012,
+      known: true,
+      state: "reviewing",
+      title: "fix(crm): retry send_message",
+      head_sha: "a2e380ff11",
+      spend_usd: 1,
+      rounds: [{ round_no: 1, status: "done", verdict: "COMMENT" } as WhyPayload["rounds"][number]],
+      threads: { open: 0, total: 2 },
+      ledger: Array.from({ length: 30 }, (_, i) => `- finding ${i}`).join("\n"),
+      comments: [{ author: "dana", created_at: "2026-08-13T11:00:00Z", body: "LAST WORDS" }],
+    } as WhyPayload;
+    const at = (detailScroll?: number) =>
+      renderBoard(view({ detail: long, detailScroll }), 100, 24);
+    const top = at();
+    const text = (f: Frame) => f.lines.map(stripAnsi).join("\n");
+    expect(text(top)).toContain("#5012");
+    expect(text(top)).not.toContain("COMMENTS");
+    expect(text(top)).toMatch(/… \d+ more lines — the wheel scrolls/);
+    const max = top.meta["detailMax"]!;
+    expect(max).toBeGreaterThan(0);
+    const end = at(max);
+    expect(text(end)).toContain("COMMENTS");
+    expect(text(end)).toContain("LAST WORDS");
+    expect(text(end)).toMatch(/↑ \d+ lines above — the wheel scrolls/);
+    expect(text(at(10_000))).toBe(text(end)); // clamped to the last page
+    for (const line of end.lines) expect(displayWidth(line)).toBe(100);
+    // a detail that fits declares nothing to scroll
+    expect(renderBoard(view(), 100, 24).meta["detailMax"]).toBe(0);
+  });
+
   it("scrolls the help overlay so a short terminal can reach every section", () => {
     const top = renderBoard(view({ help: true }), 100, 24)
       .lines.map(stripAnsi)
@@ -1586,6 +1622,17 @@ describe("the transcript viewer in the board's pane", () => {
   // The panel is round 3; a viewer stepped back to round 2 would open round
   // 2's run of the lens, so the rows pick nothing until it shows round 3.
   // MUTATION: drop the `row.round !== viewer.round` check — four zones, red.
+  // MUTATION: place the zones at `row.line + 2` ignoring the scroll — each
+  // lands on the row the lens row used to occupy, red.
+  it("a scrolled detail moves its lens zones with the rows they name", () => {
+    const frame = renderBoard(liveView({ detailScroll: 3 }), 100, 30);
+    expect(frame.meta["detailMax"]).toBeGreaterThanOrEqual(3); // it does scroll at this height
+    const zones = (frame.zones as Zone<BoardAction>[]).filter((z) => z.action.t === "viewer-lens");
+    expect(zones.length).toBeGreaterThan(0);
+    for (const z of zones)
+      expect(stripAnsi(frame.lines[z.y1 - 1]!)).toContain((z.action as { lens: string }).lens);
+  });
+
   it("declares no lens zones while the viewer shows another round than the panel", () => {
     const past = { ...viewerPane.viewer!, round: 2, roundIndex: 2, atLatest: false };
     const frame = renderBoard(liveView({ pi: { ...viewerPane, viewer: past } }), 100, 40);

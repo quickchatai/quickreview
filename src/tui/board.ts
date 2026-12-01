@@ -75,6 +75,9 @@ export interface BoardView {
   events: EventLine[]; // newest first
   selected: number;
   detail?: WhyPayload;
+  /** Lines the wheel has scrolled into the selected PR's detail; the App
+   * resets it when the selection moves, the render clamps it. */
+  detailScroll?: number;
   /** The EVENTS overlay is open (and owns j/k) — `e` toggles it. */
   eventsFocus: boolean;
   eventsScroll: number;
@@ -1140,7 +1143,7 @@ export const HELP_LINES = [
   "               wheel over the column (or PgUp/PgDn while focused) walks its scrollback · drag its left edge to resize",
   "               the column is always there at full width — nothing in the TUI collapses it or goes full-screen",
   "[1] board — the verbs act on the SELECTED PR, so they exist only while one is selected, and only here:",
-  "j/k ↓/↑        select PR (mouse: click a row; click again to focus its pi pane)",
+  "j/k ↓/↑        select PR (mouse: click a row; click again to focus its pi pane; the wheel over a long detail scrolls it)",
   "⏎ / a          focus the selected PR's pi pane (embedded, below the list; Ctrl-q back) — it is a live terminal, not a picture",
   "g              open the PR on GitHub (PR numbers are Ctrl+clickable links)",
   "[ / ]          a worker-hosted PR's pane is a transcript viewer, not a terminal: previous / next stream (main, then each lens); a click on a progress row picks its lens",
@@ -1533,6 +1536,21 @@ export function renderBoard(view: BoardView, cols: number, rows: number): Frame 
         progressRows,
       )
     : unknownDetailLines(view.connection, detailW - 2);
+  // The detail scrolls rather than clipping: longer than the body, its last
+  // row says how much is out of sight and the wheel over it reads on (App),
+  // so no section of a long PR is out of reach.
+  const overflow = dLines.length > bodyRows;
+  const detailRows = overflow ? Math.max(0, bodyRows - 1) : bodyRows;
+  const detailMax = Math.max(0, dLines.length - detailRows);
+  const detailTop = Math.min(Math.max(0, view.detailScroll ?? 0), detailMax);
+  frame.meta["detailMax"] = detailMax;
+  const detailShown = dLines.slice(detailTop, detailTop + detailRows);
+  if (overflow) {
+    const below = dLines.length - detailTop - detailRows;
+    detailShown.push(
+      `${FG.dim}${below > 0 ? `… ${below} more lines` : `↑ ${detailTop} lines above`} — the wheel scrolls${RESET}`,
+    );
+  }
   // With the transcript viewer in the pane, a lens row of the progress panel is
   // a click target: it selects that lens's transcript. A painted row only (an
   // off-screen one would be a phantom target), only while the viewer is up,
@@ -1541,12 +1559,13 @@ export function renderBoard(view: BoardView, cols: number, rows: number): Frame 
   const viewer = view.pi?.pr === selectedPr?.number ? view.pi?.viewer : undefined;
   if (viewer) {
     for (const row of progressRows) {
-      if (row.line >= bodyRows || row.round !== viewer.round) continue;
+      const at = row.line - detailTop; // its body row, scrolled
+      if (at < 0 || at >= detailRows || row.round !== viewer.round) continue;
       frame.zones.push({
         x1: listW + 3,
-        y1: row.line + 2,
+        y1: at + 2,
         x2: cols - 1,
-        y2: row.line + 2,
+        y2: at + 2,
         action: {
           t: "viewer-lens",
           lens: row.lens,
@@ -1560,7 +1579,7 @@ export function renderBoard(view: BoardView, cols: number, rows: number): Frame 
     const isLegendRow = r === bodyRows - 1;
     frame.boxRow(1 + r, [
       { text: isLegendRow ? ` ${legendLine()}` : ` ${listLines[r] ?? ""}`, width: listW },
-      { text: ` ${dLines[r] ?? ""}`, width: detailW },
+      { text: ` ${detailShown[r] ?? ""}`, width: detailW },
     ]);
   }
 
