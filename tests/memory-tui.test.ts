@@ -235,6 +235,36 @@ describe("the desktop notification (the existing alert pipeline)", () => {
     expect(maybeWriteMemoryAlert(dir, down, true, mem, () => NOW)).toMatch(/memory-down\.json$/);
   });
 
+  // What is lost depends on WHICH credential is refused, exactly as the
+  // daemon's wake says it: the sessions' ovcli.conf alone leaves the daemon's
+  // rounds their memory. MUTATION: say "rounds run memory-less" for every
+  // auth_failed block — red.
+  it("says what the refused credential costs, and only that", () => {
+    const bodyOf = (b: MemoryStatus): string => {
+      const dir = tempDir("qcr-memalert-");
+      const name = maybeWriteMemoryAlert(dir, b, true, { lastWritten: "" }, () => NOW)!;
+      return (JSON.parse(readFileSync(join(dir, name), "utf8")) as { body: string }).body;
+    };
+    const daemon = block().credentials.daemon!;
+    const sessionsOnly = bodyOf(
+      block({
+        credentials: {
+          daemon: { result: "ok", status: 200, code: "", ms: 3, at: SINCE, source: "probe" },
+          sessions: daemon,
+        },
+      }),
+    );
+    expect(sessionsOnly).not.toContain("memory-less");
+    expect(sessionsOnly).toContain(
+      "no session recalls or searches memory and the EOD curator writes no lesson",
+    );
+    expect(bodyOf(block())).toContain("they run memory-less");
+    // A block that names no refused credential cannot say what is lost.
+    const unnamed = bodyOf(block({ credentials: { daemon: null, sessions: null } }));
+    expect(unnamed).not.toContain("memory-less");
+    expect(unnamed).toContain("what is lost is unknown");
+  });
+
   it("recovery re-arms it", () => {
     const dir = tempDir("qcr-memalert-");
     const mem = { lastWritten: "" };
@@ -646,6 +676,19 @@ describe("the EOD curation (status.json memory.curation) reaches a person", () =
       maybeWriteCurationAlert(dir, healthy(curation()), false, mem, () => NOW),
     ).toBeUndefined();
     expect(maybeWriteCurationAlert(dir, healthy(curation()), true, mem, () => NOW)).toBeDefined();
+  });
+
+  // An unread curation block (null) or none at all is UNKNOWN, not a
+  // recovery: the incident it last alerted on may still stand, so the alert
+  // stays spent. MUTATION: re-arm when `curation` is null — red.
+  it("an unreadable curation block does not re-arm the alert", () => {
+    const dir = tempDir("qcr-curalert-");
+    const mem = { lastWritten: "" };
+    expect(maybeWriteCurationAlert(dir, healthy(curation()), true, mem, () => NOW)).toBeDefined();
+    expect(maybeWriteCurationAlert(dir, healthy(null), true, mem, () => NOW)).toBeUndefined();
+    expect(maybeWriteCurationAlert(dir, healthy(undefined), true, mem, () => NOW)).toBeUndefined();
+    expect(maybeWriteCurationAlert(dir, healthy(curation()), true, mem, () => NOW)).toBeUndefined();
+    expect(readdirSync(dir)).toHaveLength(1);
   });
 
   it("an older unresolved day rides beside the newest — on the board and in qcr status", () => {

@@ -336,6 +336,32 @@ export function isAuthResult(c: CredentialStatus | null): boolean {
   return c !== null && (c.result === "auth_failed" || c.result === "no_key");
 }
 
+/** The credentials whose latest verdict is a refusal (or no key to send). A
+ * credential with no verdict is not counted. */
+export function refusedCredentials(
+  creds: Partial<Record<CredentialName, CredentialStatus | null>> | undefined,
+): CredentialName[] {
+  return CREDENTIALS.filter((n) => isAuthResult(creds?.[n] ?? null));
+}
+
+/** What is lost while these credentials are refused — the two are used by
+ * different readers and writers. The `memory_auth_failed` wake and the TUI's
+ * desktop alert both say it. */
+export function refusedCredentialEffects(refused: readonly CredentialName[]): string[] {
+  return [
+    ...(refused.includes("daemon")
+      ? [
+          "with the daemon key refused, rounds get no pinned head or recalled context (they run memory-less) and nothing the daemon records (feedback, finding cases) is written",
+        ]
+      : []),
+    ...(refused.includes("sessions")
+      ? [
+          "with the sessions' ovcli.conf refused, no session recalls or searches memory and the EOD curator writes no lesson",
+        ]
+      : []),
+  ];
+}
+
 /** `1h05m` / `12m` / `40s`. */
 export function fmtDuration(ms: number): string {
   const s = Math.max(0, Math.floor(ms / 1000));
@@ -868,16 +894,8 @@ export class MemoryHealthMonitor {
       (n) => `  ${n === "daemon" ? "daemon key" : "sessions' ovcli.conf"}${this.deps.where?.[n] ? ` (${this.deps.where[n]})` : ""}: ${credentialPhrase(this.creds[n])}`,
     );
     const detail = `reviewer memory refuses a credential in use — ${authBad.map((n) => `${n} ${credentialPhrase(this.creds[n])}`).join("; ")}`;
-    // What is lost depends on WHICH credential is refused: the two are used by
-    // different readers and writers.
-    const effects = [
-      ...(authBad.includes("daemon")
-        ? ["with the daemon key refused, rounds get no pinned head or recalled context (they run memory-less) and nothing the daemon records (feedback, finding cases) is written"]
-        : []),
-      ...(authBad.includes("sessions")
-        ? ["with the sessions' ovcli.conf refused, no session recalls or searches memory and the EOD curator writes no lesson"]
-        : []),
-    ];
+    // What is lost depends on WHICH credential is refused.
+    const effects = refusedCredentialEffects(authBad);
     const fired = this.fire(MEMORY_WAKE.auth, detail, [
       "MEMORY AUTH FAILED — reviewer memory is refusing a credential the review system uses.",
       ...lines,

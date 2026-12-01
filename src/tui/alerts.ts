@@ -37,7 +37,12 @@ import {
   type RouteRecord,
 } from "../ipc/routereport.js";
 import { curationNeedsAttention } from "../learner/status.js";
-import { memoryStatusLine, type MemoryStatus } from "../memory/health.js";
+import {
+  memoryStatusLine,
+  refusedCredentialEffects,
+  refusedCredentials,
+  type MemoryStatus,
+} from "../memory/health.js";
 import type { StatusSnapshot } from "../state.js";
 import { DEFAULT_BREAKER_LIMITS } from "../workerbreaker.js";
 
@@ -589,12 +594,20 @@ export function maybeWriteMemoryAlert(
   if (mem.lastWritten === key) return undefined;
   const auth = memory.state === "auth_failed";
   const name = `${now().toISOString().replace(/[:.]/g, "-")}-memory-${auth ? "auth-failed" : "down"}.json`;
+  // A refused credential costs what that credential is used for (the wake's
+  // own words); a block that names none cannot say what is lost.
+  const effects = auth ? refusedCredentialEffects(refusedCredentials(memory.credentials)) : [];
+  const cost = !auth
+    ? "rounds run memory-less and nothing is learned until it is fixed"
+    : effects.length > 0
+      ? `${effects.join("; and ")}, until it is fixed`
+      : "the block names no refused credential, so what is lost is unknown";
   publishAlert(alertsDir, name, {
     tier: "alert",
     cause: auth ? "memory-auth-failed" : "memory-down",
     pr: null,
     title: auth ? "reviewer memory: a key is refused" : "reviewer memory: down",
-    body: `${memoryStatusLine(memory, now())} — rounds run memory-less and nothing is learned until it is fixed (the TUI board shows it; qcr status has the detail).`,
+    body: `${memoryStatusLine(memory, now())} — ${cost} (the TUI board shows it; qcr status has the detail).`,
     ts: now().toISOString(),
   });
   mem.lastWritten = key;
@@ -614,7 +627,8 @@ export interface CurationAlertMemory {
  * receipt) or `not_persisted` (a lesson refused or not found) — badge,
  * notify-send and cooldown from the existing consumer, exactly like the memory
  * alert, so a curation that persisted nothing reaches a person. Fresh
- * snapshots only; a day that recovers re-arms it.
+ * snapshots only; a day that recovers re-arms it, and an unread block (null)
+ * or none at all is unknown — it neither alerts nor re-arms.
  */
 export function maybeWriteCurationAlert(
   alertsDir: string,
@@ -625,7 +639,8 @@ export function maybeWriteCurationAlert(
 ): string | undefined {
   if (!fresh || !memory) return undefined;
   const c = memory.curation;
-  if (!curationNeedsAttention(c) || !c) {
+  if (!c) return undefined;
+  if (!curationNeedsAttention(c)) {
     mem.lastWritten = "";
     return undefined;
   }
