@@ -57,7 +57,14 @@ export interface EventPrMeta {
 export type Interpretation =
   | { kind: "trigger"; pr: number; source: "label" | "team_request"; meta: EventPrMeta }
   | { kind: "synchronize"; pr: number; meta: EventPrMeta }
-  | { kind: "closed"; pr: number; merged: boolean; meta: EventPrMeta }
+  | {
+      kind: "closed";
+      pr: number;
+      merged: boolean;
+      /** GitHub's `merged_at`, when the payload carries one. */
+      merged_at?: string;
+      meta: EventPrMeta;
+    }
   | {
       kind: "author_reply";
       pr: number;
@@ -295,7 +302,13 @@ function interpretPullRequest(
     case "synchronize":
       return { kind: "synchronize", pr: meta.number, meta };
     case "closed":
-      return { kind: "closed", pr: meta.number, merged: Boolean(pr.merged), meta };
+      return {
+        kind: "closed",
+        pr: meta.number,
+        merged: Boolean(pr.merged),
+        ...(typeof pr.merged_at === "string" ? { merged_at: pr.merged_at } : {}),
+        meta,
+      };
     // A human removing the trigger is "take the bot off this PR" —
     // a behavioral feedback signal. The daemon consumes triggers itself
     // (label removal / team-request deletion through the gate), so a bot
@@ -1030,7 +1043,13 @@ export async function applyInterpretation(
         }
         const result = applyEventFor(store, i.pr, { type: "closed" }, i.meta, opts);
         if (result.skipped) return false;
-        store.logEvent("pr_closed", i.pr, { merged: i.merged, source: "webhook" });
+        // A merge carries GitHub's own time: the learner's post-merge window
+        // starts at the merge, not when the daemon observed the close.
+        store.logEvent("pr_closed", i.pr, {
+          merged: i.merged,
+          ...(i.merged && i.merged_at ? { merged_at: i.merged_at } : {}),
+          source: "webhook",
+        });
         store.clearReviewRequests(i.pr, "pr-closed");
         const over = mergedOverBlock(i.merged, priorState);
         if (over)

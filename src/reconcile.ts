@@ -847,7 +847,14 @@ export async function reconcileOnce(deps: ReconcileDeps): Promise<ReconcileRepor
           { botLogin, now },
         );
         if (result.skipped) return false;
-        store.logEvent("pr_closed", local.number, { merged: ref.merged, source: "reconcile" });
+        // A merge carries GitHub's own time: the poll may observe the close
+        // long after it happened (the learner's post-merge window starts at
+        // the merge).
+        store.logEvent("pr_closed", local.number, {
+          merged: ref.merged,
+          ...(ref.merged && ref.merged_at ? { merged_at: ref.merged_at } : {}),
+          source: "reconcile",
+        });
         const over = mergedOverBlock(ref.merged, priorState);
         if (over)
           ledgerFeedbackSignal(

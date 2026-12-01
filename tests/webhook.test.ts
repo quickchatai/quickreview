@@ -646,6 +646,31 @@ describe("applyInterpretation", () => {
     }
   });
 
+  it("records GitHub's merge time on a merged close — the learner's post-merge window starts there", async () => {
+    const store = new StateStore(":memory:");
+    try {
+      tracked(store);
+      const payload = {
+        ...closedPayload(true),
+        pull_request: prBody({ merged: true, merged_at: "2026-08-12T07:30:00Z" }),
+      };
+      await applyInterpretation(
+        { cfg, store },
+        interpretEvent("pull_request", "closed", payload, deps()),
+      );
+      const row = store.db
+        .prepare("SELECT payload FROM events WHERE kind='pr_closed' AND pr=4242")
+        .get() as { payload: string };
+      expect(JSON.parse(row.payload)).toEqual({
+        merged: true,
+        merged_at: "2026-08-12T07:30:00Z",
+        source: "webhook",
+      });
+    } finally {
+      store.close();
+    }
+  });
+
   it("repairs interrupted closed cleanup without publishing another close fact", async () => {
     const store = new StateStore(":memory:");
     try {

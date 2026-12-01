@@ -61,6 +61,9 @@ export interface PrRef {
   state: "open" | "closed";
   draft: boolean;
   merged: boolean;
+  /** When GitHub merged it — the single-PR read carries it for a merged PR;
+   * absent otherwise. */
+  merged_at?: string;
   labels: string[];
 }
 
@@ -895,7 +898,8 @@ export class GitHubAdapter {
 
   async getPr(n: number): Promise<PrRef> {
     const pr = await this.request<any>("GET", `/repos/${this.owner}/${this.repo}/pulls/${n}`);
-    return toPrRef(pr, Boolean(pr.merged));
+    const ref = toPrRef(pr, Boolean(pr.merged));
+    return typeof pr.merged_at === "string" ? { ...ref, merged_at: pr.merged_at } : ref;
   }
 
   /** Authoritative terminality read for operator debt cleanup. A PR-endpoint

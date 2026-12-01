@@ -208,6 +208,26 @@ describe("authoritative per-PR reads", () => {
     });
   });
 
+  it("getPr carries GitHub's merge time when the PR merged", async () => {
+    const { adapter } = build(() => ({
+      number: 12,
+      title: "T",
+      user: { login: "alice" },
+      head: { sha: "abc" },
+      base: { ref: "master" },
+      updated_at: "2026-08-13T10:00:00Z",
+      state: "closed",
+      draft: false,
+      merged: true,
+      merged_at: "2026-08-13T09:58:00Z",
+      labels: [],
+    }));
+    expect(await adapter.getPr(12)).toMatchObject({
+      merged: true,
+      merged_at: "2026-08-13T09:58:00Z",
+    });
+  });
+
   it("classifies authoritative open, closed and repository-scoped absent PRs", async () => {
     const open = build(() => ({
       number: 12,
