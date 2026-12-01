@@ -65,6 +65,7 @@ import {
   type MemoryStepOptions,
   type ProvisionModule,
 } from "../src/onboard/steps/memory.js";
+import { BROUGHT_UP_CHOICE_KEY } from "../src/onboard/steps/bringup.js";
 import { secretsDirFor } from "../src/onboard/steps/compose.js";
 import { defaultSteps } from "../src/onboard/steps/index.js";
 import { waitFor } from "./helpers/wait-for.js";
@@ -848,6 +849,38 @@ describe("degraded modes stay legal and loud", () => {
     expect(ov.host).toBe("memory");
   });
 
+  it("configuring on a stack brought up while memory was off points the daemon at the sidecar, even when enabled already says on", async () => {
+    // The stack's bring-up left a memory-off config's endpoint alone; a later
+    // `enabled` back on (by hand, or an earlier release's switch) did not
+    // point it, and configuring must.
+    // MUTATION: point the endpoint only when `enabled` flips from false — this fails.
+    placeConfig();
+    const report = await memoryStep(stepOptions()).run({
+      adapters: adapters(fakeServer().fetchFn),
+      input: { choice: "configure" },
+      choices: { [BROUGHT_UP_CHOICE_KEY]: "2026-08-30T11:00:00Z" },
+      data: {},
+      recordChoice: () => {},
+    });
+    expect(report.checks.filter((c) => !c.ok)).toEqual([]);
+    expect(detailOf(report, MEMORY_SWITCH_CHECK)?.detail).toMatch(/endpoint = "remote"/);
+    const ov = parseConfig(readFileSync(liveConfig(), "utf8")).openviking;
+    expect(ov.enabled).toBe(true);
+    expect(ov.endpoint).toBe("remote");
+    expect(ov.host).toBe("memory");
+    // Pointed already: a second run writes nothing.
+    const before = readFileSync(liveConfig(), "utf8");
+    const again = await memoryStep(stepOptions()).run({
+      adapters: adapters(fakeServer().fetchFn),
+      input: { choice: "configure" },
+      choices: { [BROUGHT_UP_CHOICE_KEY]: "2026-08-30T11:00:00Z" },
+      data: {},
+      recordChoice: () => {},
+    });
+    expect(detailOf(again, MEMORY_SWITCH_CHECK)).toBeUndefined();
+    expect(readFileSync(liveConfig(), "utf8")).toBe(before);
+  });
+
   it("on the server route the switch-on leaves the endpoint to the inventory step", async () => {
     placeConfig((t) => t.replace(/^(\[openviking\][\s\S]*?^)enabled = true/m, "$1enabled = false"));
     const before = parseConfig(readFileSync(liveConfig(), "utf8")).openviking;
@@ -1197,9 +1230,7 @@ describe("reaching the server", () => {
     // that stays up outside it: run from the stack root, the package's script
     // (a package-installed home keeps scripts/ apart from its compose project).
     // MUTATION: print `node scripts/companion-memory-forward.mjs` whatever the package root — this fails.
-    expect(detail).toContain(
-      `cd ${dirname(stateDir)} && node ${FORWARD_SCRIPT} install --local`,
-    );
+    expect(detail).toContain(`cd ${dirname(stateDir)} && node ${FORWARD_SCRIPT} install --local`);
     expect(detail).toContain(`--container "$(sudo docker compose ps --format '{{.Name}}' memory)"`);
   });
 
@@ -1650,10 +1681,9 @@ describe("the memory switch reaches a running memory sidecar", () => {
     placeFixture();
     let fail = true;
     const s = stack(true, () => fail);
-    const first = await new OnboardingEngine([memoryStep(s.options)], s.a).runStep(
-      MEMORY_STEP_ID,
-      { choice: "declined" },
-    );
+    const first = await new OnboardingEngine([memoryStep(s.options)], s.a).runStep(MEMORY_STEP_ID, {
+      choice: "declined",
+    });
     expect(first.ok).toBe(false);
     expect(s.runs.map((r) => r.at(-1))).toEqual(["daemon", "memory"]);
     expect(s.runs[1]).toContain("--force-recreate");

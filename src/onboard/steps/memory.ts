@@ -84,7 +84,12 @@ import { COMPOSE_MEMORY_CONTAINER, composeMemoryFor } from "../../tui/route.js";
 import { shellQuote } from "../../tui/remote.js";
 import { CHOICE_KEYS, MEMORY_CHOICE_IDS, type MemoryChoice } from "../choices.js";
 import { deliverConfigChange } from "./configdelivery.js";
-import { configMountOf, MEMORY_HOST, memoryEndpointPatch } from "./bringup.js";
+import {
+  BROUGHT_UP_CHOICE_KEY,
+  configMountOf,
+  MEMORY_HOST,
+  memoryEndpointPatch,
+} from "./bringup.js";
 import {
   MEMORY_SERVICE,
   composeArgs,
@@ -572,7 +577,9 @@ export function waitsOnServer(checks: readonly CheckResult[]): boolean {
  * false` on a decline — its word for "off", under which memory health reports
  * "not monitored" and raises nothing — and back to `true` when memory is
  * configured over an earlier decline. Configuring never ADDS the key: an
- * install that never said "off" stays exactly as it is. The patched text is
+ * install that never said "off" stays exactly as it is, except that on a
+ * compose stack already brought up the daemon is pointed at the memory
+ * sidecar when it is not yet. The patched text is
  * parsed by the daemon's own loader before it is written, like every other
  * wizard config write. Returns the row to report, or null when there is
  * nothing to say (configuring an install that is already on).
@@ -592,7 +599,15 @@ function switchMemory(ctx: StepContext, on: boolean): CheckResult | null {
         };
   }
   const current = readTomlKey(text, "openviking", "enabled");
-  if (on && current !== "false") return null;
+  // Switching on, on this computer: bring-up leaves a memory-off config's
+  // endpoint as it was, so the daemon is also pointed at the compose stack's
+  // memory sidecar here (the server route's endpoint is the inventory step's)
+  // — over a decline, and on a stack brought up while memory was off whose
+  // `enabled` already says on again.
+  const flip = on ? current === "false" : true;
+  const stackUp = typeof ctx.choices[BROUGHT_UP_CHOICE_KEY] === "string";
+  const point = on && topologyOf(ctx.choices) === "local" && (flip || stackUp);
+  if (on && !flip && (!point || memoryEndpointPatch(text) === null)) return null;
   if (!on && current === "false") {
     return {
       name: MEMORY_SWITCH_CHECK,
@@ -600,15 +615,12 @@ function switchMemory(ctx: StepContext, on: boolean): CheckResult | null {
       detail: `[openviking] enabled = false already in ${path} — the daemon reports memory "not monitored" and raises no memory alert`,
     };
   }
-  const edits: TomlEdit[] = [
-    { section: "openviking", key: "enabled", value: on ? "true" : "false" },
-  ];
+  const edits: TomlEdit[] = flip
+    ? [{ section: "openviking", key: "enabled", value: on ? "true" : "false" }]
+    : [];
   assertNoDryRunEdit(edits);
-  let patched = patchToml(text, edits);
-  // Switching on, on this computer: bring-up leaves a memory-off config's
-  // endpoint as it was, so the daemon is also pointed at the compose stack's
-  // memory sidecar here (the server route's endpoint is the inventory step's).
-  const pointed = on && topologyOf(ctx.choices) === "local" ? memoryEndpointPatch(patched) : null;
+  let patched = flip ? patchToml(text, edits) : text;
+  const pointed = point ? memoryEndpointPatch(patched) : null;
   if (pointed !== null) patched = pointed;
   try {
     parseConfig(patched);
@@ -616,7 +628,7 @@ function switchMemory(ctx: StepContext, on: boolean): CheckResult | null {
     return {
       name: MEMORY_SWITCH_CHECK,
       ok: false,
-      detail: `[openviking] enabled = ${on ? "true" : "false"} would not load in ${path}: ${String(err)} — nothing was written`,
+      detail: `[openviking] ${flip ? `enabled = ${on ? "true" : "false"}` : `endpoint = "remote" / host = "${MEMORY_HOST}"`} would not load in ${path}: ${String(err)} — nothing was written`,
     };
   }
   writeAtomic(restartOwedMarker(ctx), `${ctx.adapters.clock().toISOString()}\n`);
@@ -624,11 +636,14 @@ function switchMemory(ctx: StepContext, on: boolean): CheckResult | null {
   return {
     name: MEMORY_SWITCH_CHECK,
     ok: true,
-    detail: on
-      ? `[openviking] enabled = true written to ${path} (it said false from an earlier decline)` +
-        `${pointed !== null ? `, with endpoint = "remote" and host = "${MEMORY_HOST}" for the memory sidecar` : ""} — ready for the daemon to reload`
-      : `[openviking] enabled = false written to ${path} — the daemon's word for "off": memory health reports "not monitored" ` +
-        "and raises no memory alert after the daemon reloads it",
+    detail: !on
+      ? `[openviking] enabled = false written to ${path} — the daemon's word for "off": memory health reports "not monitored" ` +
+        "and raises no memory alert after the daemon reloads it"
+      : flip
+        ? `[openviking] enabled = true written to ${path} (it said false from an earlier decline)` +
+          `${pointed !== null ? `, with endpoint = "remote" and host = "${MEMORY_HOST}" for the memory sidecar` : ""} — ready for the daemon to reload`
+        : `[openviking] endpoint = "remote" and host = "${MEMORY_HOST}" written to ${path} — the stack's daemon still ` +
+          "pointed at an engine of its own (bring-up leaves that alone while memory is off); ready for the daemon to reload",
   };
 }
 
