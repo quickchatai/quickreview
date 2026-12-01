@@ -36,6 +36,9 @@
 //             can start during the login. When the pause file goes it re-reads
 //             the (new) file and resumes. A pause file left behind is lifted
 //             after 15 minutes.
+//   Stop      `stop()` (main.ts, on SIGTERM) begins no new refresh, waits
+//             for the look in progress, so a refresh the provider answered
+//             is written, and only then drops the lock.
 //
 // Nothing in here reads or prints a token outside the file it owns.
 import { existsSync, readFileSync, statSync, unlinkSync } from "node:fs";
@@ -144,7 +147,9 @@ export class LoginRefresher {
   private readonly pauseStaleMs: number;
   private readonly startedAt: string;
   private nextCheckAt = 0;
-  private busy = false;
+  /** The look in progress, which `stop` waits for. */
+  private inflight: Promise<void> | null = null;
+  private stopping = false;
   private paused = false;
   private expiresAt: number | null = null;
   private provider: string | null = null;
@@ -229,40 +234,49 @@ export class LoginRefresher {
     };
   }
 
-  /** Stop looking and drop the lock. */
+  /** Stop looking and drop the lock, once a look in progress has ended: a
+   * refresh the provider has answered is written before the lock goes, since
+   * the rotated refresh token lives nowhere else. */
   async stop(): Promise<void> {
+    this.stopping = true;
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+    // How that look ended is the ticker's to report.
+    await this.inflight?.catch(() => undefined);
     await this.lock.release();
   }
 
   /** One look: the pause file first, then the expiry when it is due. */
   async tick(): Promise<void> {
-    if (this.busy) return;
-    this.busy = true;
+    if (this.inflight !== null || this.stopping) return;
+    this.inflight = this.look();
     try {
-      if (this.pauseActive()) {
-        if (!this.paused) {
-          this.paused = true;
-          this.deps.log("login refresh: paused for a login (lock kept)");
-          this.publish();
-        }
-        return;
-      }
-      if (this.paused) {
-        // The login ended: whatever it wrote is the file now. Look at once.
-        this.paused = false;
-        this.nextCheckAt = 0;
-        // A refreshed file held back from before the login is older than it.
-        this.unsaved = null;
-        this.deps.log("login refresh: resumed");
+      await this.inflight;
+    } finally {
+      this.inflight = null;
+    }
+  }
+
+  private async look(): Promise<void> {
+    if (this.pauseActive()) {
+      if (!this.paused) {
+        this.paused = true;
+        this.deps.log("login refresh: paused for a login (lock kept)");
         this.publish();
       }
-      if (this.now() < this.nextCheckAt) return;
-      await this.check();
-    } finally {
-      this.busy = false;
+      return;
     }
+    if (this.paused) {
+      // The login ended: whatever it wrote is the file now. Look at once.
+      this.paused = false;
+      this.nextCheckAt = 0;
+      // A refreshed file held back from before the login is older than it.
+      this.unsaved = null;
+      this.deps.log("login refresh: resumed");
+      this.publish();
+    }
+    if (this.now() < this.nextCheckAt) return;
+    await this.check();
   }
 
   /** True while a login holds the pause. A stale file is removed (and false). */
@@ -323,6 +337,8 @@ export class LoginRefresher {
       // One that never expires is never due.
       for (const [name, entry] of Object.entries(parsed)) {
         if (!isOAuthEntry(entry) || entry.expires > threshold) continue;
+        // Stopping: what was refreshed is written, nothing more is begun.
+        if (this.stopping) break;
         try {
           const fresh = await this.deps.refresh(
             name,

@@ -752,6 +752,55 @@ describe("failures", () => {
   });
 });
 
+describe("stopping", () => {
+  // MUTATION: release the lock in LoginRefresher.stop without waiting for the
+  // tick in flight — the provider has rotated the refresh token, the process
+  // exits before the new one is on disk, the login is dead, and this fails.
+  it("writes a refresh in flight before it drops the lock, and starts no other", async () => {
+    const r = await rig();
+    const logins = (expires: number): void =>
+      writeFileSync(
+        join(r.dir, AUTH_FILE),
+        JSON.stringify({
+          first: { type: "oauth", access: "a1", refresh: "r1", expires },
+          second: { type: "oauth", access: "b1", refresh: "s1", expires },
+        }) + "\n",
+      );
+    logins(r.clk.now() + 24 * HOUR);
+    let answer: () => void = () => undefined;
+    const answered = new Promise<void>((res) => (answer = res));
+    const asked: string[] = [];
+    const refresher = await start(r, {
+      refresh: async (provider) => {
+        asked.push(provider);
+        await answered;
+        return { access: `${provider}-2`, refresh: `${provider}-r2`, expires: r.clk.now() + HOUR };
+      },
+    });
+    logins(r.clk.now() + HOUR);
+    r.clk.advance(10 * 60_000);
+    const ticking = refresher.tick(); // the first refresh is now out at the provider
+    await Promise.resolve();
+    expect(asked).toEqual(["first"]);
+    let stopped = false;
+    const stopping = refresher.stop().then(() => (stopped = true));
+    await new Promise((res) => setTimeout(res, 50));
+    expect(stopped).toBe(false);
+    expect(loginLockHeld(join(r.dir, LOCK_FILE))).toBe(true);
+    answer();
+    await stopping;
+    await ticking;
+    const after = JSON.parse(readFileSync(join(r.dir, AUTH_FILE), "utf8")) as Record<
+      string,
+      { refresh: string }
+    >;
+    expect(after["first"]!.refresh).toBe("first-r2"); // the rotated token is on disk
+    expect(after["second"]!.refresh).toBe("s1"); // and nothing else was begun
+    expect(asked).toEqual(["first"]);
+    expect(loginLockHeld(join(r.dir, LOCK_FILE))).toBe(false);
+  });
+});
+
 describe("the pause", () => {
   it("stops refreshing and writing, keeps the lock, and resumes on whatever file is there after", async () => {
     const r = await rig();
