@@ -741,6 +741,8 @@ describe("qcr-update — the happy path", () => {
       `${sb.root}/sandbox/repo:/opt/qcr/repo`,
       `${sb.root}/sandbox/wt:/opt/quickreview/sandbox/wt`,
       `${sb.root}/sandbox/repo:/opt/quickreview/sandbox/repo`,
+      // the sidecar's provisioning report, read-only where the daemon reads it
+      `${sb.root}/memory-report:/opt/qcr/state/openviking:ro`,
     ]) {
       expect(vols, v).toContain(v);
     }
@@ -761,6 +763,10 @@ describe("qcr-update — the happy path", () => {
     );
     expect(mem.filter((_a, i) => mem[i - 1] === "-v")).toContain(
       `${sb.memState}:${sb.root}/state/openviking`,
+    );
+    // …and the directory its boot provisioning writes the daemon's report to
+    expect(mem.filter((_a, i) => mem[i - 1] === "-v")).toContain(
+      `${sb.root}/memory-report:/opt/quickreview/report`,
     );
   });
 

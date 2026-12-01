@@ -117,7 +117,9 @@ embedding model.
 - **Named volumes** (compose creates them): `qcr-state` (`/opt/qcr/state` —
   SQLite, heartbeat, the dry-run record, the onboarding checklist), `qcr-pihome`
   (`/home/qcr/.pi` — pi's model login + session JSONLs; sticky conversations
-  depend on it surviving a recreate), `qcr-memory` (the memory store) and
+  depend on it surviving a recreate), `qcr-memory` (the memory store),
+  `qcr-memory-report` (the memory engine's boot provisioning report, which the
+  daemon reads at `/opt/qcr/state/openviking/provision.json`) and
   `qcr-ingress` (the tunnel's hostname file), and the daemon's runtime trees
   under the read-only app root, the same set the VM mounts: `qcr-wt`
   (`/opt/qcr/wt`, the PR worktrees), `qcr-archive`, `qcr-commands`,

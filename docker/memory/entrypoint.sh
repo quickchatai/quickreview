@@ -45,6 +45,11 @@ OV_LOCAL_EMBEDDER_THREADS="${QCR_OPENVIKING_LOCAL_EMBEDDER_THREADS:-1}"
 OV_ROOT_KEY_FILE="${QCR_OPENVIKING_ROOT_KEY_FILE:-openviking_root_key}"
 OV_REVIEWER_KEY_FILE="${QCR_OPENVIKING_REVIEWER_KEY_FILE:-openviking_reviewer_key}"
 OV_PROVISION_USERS="${QCR_OPENVIKING_PROVISION_USERS:-reviewer,companion}"
+# The boot provisioning report (provision.json), for the daemon to read at its
+# boot (src/openviking/provisionreport.ts): the one directory this container
+# shares with the daemon, which mounts it read-only where it reads the report,
+# <app root>/state/openviking (docker-compose.yml, deploy/qcr-update.sh).
+OV_PROVISION_REPORT="${QCR_OPENVIKING_PROVISION_REPORT:-/opt/quickreview/report/provision.json}"
 OV_VENV="${QCR_OPENVIKING_VENV:-/opt/openviking/venv}"
 
 # ~/.openviking is a SYMLINK onto the state volume, so memories, the vector db
@@ -159,6 +164,7 @@ node "$APP/scripts/openviking-provision.mjs" \
   --users "$OV_PROVISION_USERS" \
   --root-key-file "$SECRETS/$OV_ROOT_KEY_FILE" \
   --reviewer-key-file "$SECRETS/$OV_REVIEWER_KEY_FILE" \
+  --report "$OV_PROVISION_REPORT" \
   --start-server \
   --bin "$OV_VENV/bin/openviking-server" \
   --config "$OV_CONF" \

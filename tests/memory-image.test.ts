@@ -1115,6 +1115,25 @@ describe("memory entrypoint — executed against a stub app root", () => {
     },
   );
 
+  // The provisioning report is the daemon's to read: it goes to the one
+  // directory the sidecar shares with the daemon (docker-compose.yml,
+  // deploy/qcr-update.sh), never to the image's read-only app root.
+  // MUTATION: drop --report from the provisioning call — the script writes
+  // under the app root and this fails.
+  it(
+    "writes the provisioning report into the directory it shares with the daemon",
+    { timeout: PROCESS_TIMEOUT_MS },
+    () => {
+      const provision = (r: { calls: string[] }): string =>
+        r.calls.find((c) => c.startsWith("openviking-provision")) ?? "";
+      expect(provision(boot(true))).toContain("--report /opt/quickreview/report/provision.json");
+      const elsewhere = join(dir, "report.json");
+      expect(
+        provision(boot(true, { env: { QCR_OPENVIKING_PROVISION_REPORT: elsewhere } })),
+      ).toContain(`--report ${elsewhere}`);
+    },
+  );
+
   it(
     "skips render, migration check and provisioning when memory is disabled",
     { timeout: PROCESS_TIMEOUT_MS },
