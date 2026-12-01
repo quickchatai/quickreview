@@ -20,6 +20,7 @@ import {
   loginRouteConfigFromEnv,
   movedLines,
   openLogin,
+  refusalLines,
   registerLoginRoute,
   registerModelRoute,
   routeSessionModel,
@@ -455,6 +456,30 @@ describe("registerLoginRoute", () => {
     expect(text).toContain("would be thrown away");
     for (const line of borrowedRefusalLines({ code: "no-model", providers: ["south", "east"] }))
       expect(line.length).toBeLessThanOrEqual(96);
+  });
+
+  // pi holds a credential whose models none passes the review's filter: a
+  // sign-in adds nothing, the refusal says what does.
+  // MUTATION: open the login on every refusal in registerLoginRoute's
+  // onRefused — /login opens over a credential pi already holds and this fails.
+  it("a credential with no model that qualifies is told why, never sent to sign in", async () => {
+    const small = [NORTH, model("south", "mini-1", { reasoning: false })];
+    for (const open of ["submit", "prefill"] as const) {
+      const pi = eventPi(["south"]);
+      registerLoginRoute(pi as never, { open });
+      const ui = fakeEditorUi();
+      const ctx = { hasUI: true, ui, model: undefined, modelRegistry: registry(["south"], small) };
+      await pi.emit("session_start", {}, ctx);
+      await settleSubmit();
+      expect(ui.submitted).toEqual([]);
+      expect(ui.text).toBe("");
+      const refusal = { code: "no-model", providers: ["south"] } as const;
+      expect(ui.widgets).toEqual([[LOGIN_WIDGET, refusalLines(refusal)]]);
+      expect(refusalLines(refusal).join(" ")).toContain("qcr model use");
+      expect(refusalLines(refusal).join(" ")).not.toContain(LOGIN_COMMAND);
+      await pi.emit("model_select", {}, ctx);
+      expect(ui.widgets.at(-1)).toEqual([LOGIN_WIDGET, undefined]);
+    }
   });
 
   it("reads the remembered choice from the agent dir it is given, and only then", async () => {

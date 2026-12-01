@@ -8,8 +8,16 @@ import {
   type ExtensionAPI,
   type ExtensionCommandContext,
 } from "@earendil-works/pi-coding-agent";
-import { hostAuth, sessionUi } from "@quickchatai/pi-quickreview/extensions/quickreview.js";
-import type { PluginHost, Runner } from "@quickchatai/pi-quickreview/src/plugin/session.js";
+import {
+  hostAuth,
+  sessionUi,
+  unseenByReviewHost,
+} from "@quickchatai/pi-quickreview/extensions/quickreview.js";
+import type {
+  PluginHost,
+  Runner,
+  SessionUi,
+} from "@quickchatai/pi-quickreview/src/plugin/session.js";
 import { runSelfImproveCommand } from "../src/selfimprove.js";
 
 export interface SelfImproveConfig {
@@ -23,6 +31,9 @@ export interface SelfImproveConfig {
   /** Test seams: the running pi's version and its agent dir. */
   piVersion?: string;
   agentDir?: string;
+  /** Test seam: the command's run over the host it built. Default
+   * `runSelfImproveCommand`. */
+  run?: (line: string, host: PluginHost, ui: SessionUi) => Promise<void>;
 }
 
 /** The extension factory: registers /selfimprove, one run at a time. */
@@ -45,17 +56,24 @@ export function createSelfImprove(config: SelfImproveConfig): (pi: ExtensionAPI)
         busy = true;
         try {
           const agentDir = config.agentDir ?? getAgentDir();
+          // The providers whose credential the scan's case hosts would not
+          // find, left out of its route as the plugin's own commands do.
+          const unseen = await unseenByReviewHost(ctx.modelRegistry, config.env);
           const host: PluginHost = {
             cwd: ctx.cwd,
             env: config.env,
             home: config.home,
             piVersion: config.piVersion ?? "",
             agentDir,
-            auth: hostAuth(ctx, agentDir),
+            auth: hostAuth(ctx, agentDir, unseen),
             runner: config.runner,
             shutdown: shutdown.signal,
           };
-          await runSelfImproveCommand(args.trim(), host, sessionUi(pi, ctx, config.print));
+          await (config.run ?? runSelfImproveCommand)(
+            args.trim(),
+            host,
+            sessionUi(pi, ctx, config.print),
+          );
         } finally {
           busy = false;
         }

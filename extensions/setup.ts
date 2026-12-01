@@ -49,7 +49,11 @@
 // without registerTool registers nothing and says so, and every tool answers
 // a refusal as its result rather than throwing.
 import { usd } from "../src/setup/presentation.js";
-import type { ExtensionAPI, ExtensionFactory } from "@earendil-works/pi-coding-agent";
+import type {
+  ExtensionAPI,
+  ExtensionContext,
+  ExtensionFactory,
+} from "@earendil-works/pi-coding-agent";
 import {
   registerQcrTool,
   textResult as text,
@@ -127,6 +131,8 @@ import type { MemoryStore } from "../src/memory/store.js";
 import type { TrackerSink } from "../src/setup/engine.js";
 import { scanTrackerSink } from "../src/setup/trackersink.js";
 import { buildReplay, replayToolDefinitions } from "./setup-replay.js";
+import { listPrice } from "@quickchatai/pi-quickreview/src/modelpick.js";
+import { splitModelSpec } from "@quickchatai/pi-quickreview/src/reviewconfig.js";
 
 const NO_PARAMS = { type: "object", properties: {} } as const;
 
@@ -1373,6 +1379,17 @@ function registerSetup(pi: ExtensionAPI, config: SetupConfig): void {
     return;
   }
   for (const def of toolDefinitions(engine)) registerQcrTool(pi, def);
+  // pi's model registry, as the session last handed it: whether pi has a
+  // list price for a model spec. Not known before the session starts, nor
+  // for an id pi's catalog does not hold.
+  let registry: Pick<ExtensionContext["modelRegistry"], "find"> | undefined;
+  const priced = (spec: string): boolean | undefined => {
+    const { model } = splitModelSpec(spec);
+    const slash = model.indexOf("/");
+    if (slash <= 0 || registry === undefined) return undefined;
+    const found = registry.find(model.slice(0, slash), model.slice(slash + 1));
+    return found === undefined ? undefined : listPrice(found) > 0;
+  };
   // The scan tools, over the same engine's saved unit cut.
   const { scan, findings, settingsOf, triage, home } = buildScan(
     engine,
@@ -1394,7 +1411,7 @@ function registerSetup(pi: ExtensionAPI, config: SetupConfig): void {
   // Triage — dismiss, promote, close fixed, scan memory.
   if (triage) for (const def of triageToolDefinitions(triage)) registerQcrTool(pi, def);
   // The PR replay — old vs new profile, cost first.
-  const replay = buildReplay(reviewedCheckout(env), env, resolveMaxConcurrency(env), route);
+  const replay = buildReplay(reviewedCheckout(env), env, resolveMaxConcurrency(env), route, priced);
   for (const def of replayToolDefinitions(replay)) registerQcrTool(pi, def);
   // The TUI's stage-2 start click and its scan stop, answered while the
   // companion's session runs (the inject-bridge's lifecycle: start on
@@ -1403,6 +1420,7 @@ function registerSetup(pi: ExtensionAPI, config: SetupConfig): void {
   // VERIFY-ON-PIN: "session_start" / "session_shutdown" event names (as inject-bridge).
   pi.on("session_start", (_event, ctx) => {
     noteModel(ctx.model);
+    registry = ctx.modelRegistry;
     unwatch?.();
     unwatch = watchTuiRequests(scan);
   });

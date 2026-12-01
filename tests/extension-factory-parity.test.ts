@@ -199,8 +199,8 @@ function companionCases(): Record<string, ParityCase<never>> {
     },
     "companion-guard": {
       shimPath: cli("companion-guard"),
-      env: { QCR_ROOT: ROOT },
-      config: { root: ROOT } as never,
+      env: { QCR_ROOT: ROOT, HOME: "/home/parity" },
+      config: { root: ROOT, home: "/home/parity" } as never,
       factory: (c) => createCompanionGuard(c as never),
       resolved: {
         fromEnv: (e) => companionGuardConfigFromEnv(e, process.cwd()),

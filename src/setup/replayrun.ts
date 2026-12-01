@@ -16,7 +16,9 @@
 //     flight fits; the moment spending reaches the cap — read live from the
 //     runner's running cost — everything in flight is aborted and the run
 //     ends `capped`. A failed case counts what it spent (its estimate when
-//     the runner cannot say), never nothing.
+//     the runner cannot say), never nothing. A case on a model pi has no
+//     price for spends $0 by pi's count, so no cap stops it: the preview
+//     names those models (`unpriced_models`) rather than promise a stop.
 //   * THE COMPANION STAYS RESPONSIVE. `start` records the run and returns;
 //     the cases run in the background as pi subagents (the case runner), at
 //     most `concurrency` at once, and `status` reads progress — and, once the
@@ -81,14 +83,22 @@ export interface ReplayPorts {
   source: ReplaySource;
   /** Resolve and build both sides (replaybuild.ts `replaySides`). */
   sides: (req: SideRequest) => { ok: true; sides: Record<SideName, ReplaySide> } | Refusal;
-  /** The case runner over the agents built into `agentsDir`. */
-  cases: (agentsDir: string) => CaseRunner;
+  /** The case runner over the agents built into `agentsDir`. `route` is the
+   * one the case was planned on (`route` below, as the plan asked it): a case
+   * whose agent names no model runs on it, so the model it runs on is the one
+   * its rate is keyed by, whatever the route answers by then. */
+  cases: (agentsDir: string, route: { spec: string } | undefined) => CaseRunner;
   /** The model a case whose agent names none will run on (the one the case
    * runner hands its child), asked per plan. A measured rate is keyed by the
    * spec a case runs on, so without it such a case has no key and its cost
    * is never learned. Omitted, or answering nothing: nothing is known of the
    * model, and the reference rate stands. */
   route?: () => { spec: string } | undefined;
+  /** Whether pi has a list price for the model a case runs on (its spec, a
+   * level suffix and all). pi counts a call of a model it has no price for at
+   * $0, so no dollar figure can stop a case on one: false says so. Omitted,
+   * or answering undefined: not known, and the stop stands. */
+  priced?: (spec: string) => boolean | undefined;
   /** The repo's written style guide references in a tree (the style lens's
    * trigger); `findStyleGuide` by default. */
   styleGuide?: (root: string) => string[];
@@ -183,6 +193,9 @@ export interface ReplayRun {
   spent_usd: number;
   /** Cases the runner could not price, counted at their estimate. */
   unpriced_cases: number;
+  /** The models its cases run on that pi has no price for: no dollar stop
+   * holds a case on them. Absent on a run recorded before it was kept. */
+  unpriced_models?: string[];
   sides: Record<SideName, ReplaySideView>;
   prs: ReplayPrState[];
   cases: ReplayCaseState[];
@@ -219,6 +232,9 @@ export interface ReplayPreview {
   cap_usd: number;
   /** Every basis a price stands on (reference until a replay measured it). */
   rate_bases: string[];
+  /** The models its cases would run on that pi has no price for: the cap
+   * cannot stop a case on them. */
+  unpriced_models: string[];
   concurrency: number;
 }
 
@@ -264,6 +280,10 @@ interface Planned {
   jobs: CaseJob[];
   estimate: number;
   bases: string[];
+  /** The route the plan was made on, which every case then runs on. */
+  route: { spec: string } | undefined;
+  /** The case models pi has no price for. */
+  unpriced: string[];
 }
 
 const EPS = 1e-9;
@@ -414,6 +434,11 @@ export class ReplayRunner {
     const bases = new Set<string>();
     // The route a case with no model of its own runs on: its rate's key.
     const route = this.ports.route?.();
+    // The case models pi has no price for: no dollar stop holds them.
+    const unpriced = new Set<string>();
+    const notePrice = (model: string | null): void => {
+      if (model !== null && this.ports.priced?.(model) === false) unpriced.add(model);
+    };
     const prs: ReplayPrState[] = [];
     let n = 0;
     const errors: string[] = [];
@@ -468,6 +493,7 @@ export class ReplayRunner {
           let job = byKey.get(key);
           if (!job) {
             const model = caseModelSpec(row.agent, text, route);
+            notePrice(model);
             const rate = rateFor(model, row.tier, rates);
             const lines = linesRead(tree, row.focus ?? allFiles);
             bases.add(rate.basis);
@@ -531,6 +557,7 @@ export class ReplayRunner {
             : undefined;
         if (!job) {
           const model = caseModelSpec(v.agent, v.text, route);
+          notePrice(model);
           const rate = rateFor(model, v.tier, rates);
           const lines = linesRead(tree, allFiles);
           bases.add(rate.basis);
@@ -587,8 +614,22 @@ export class ReplayRunner {
         j.state.estimate_usd,
         j.fingerprint,
       ]),
+      unpriced: [...unpriced],
     });
-    return { ok: true, planned: { key, request, sides, prs, jobs, estimate, bases: [...bases] } };
+    return {
+      ok: true,
+      planned: {
+        key,
+        request,
+        sides,
+        prs,
+        jobs,
+        estimate,
+        bases: [...bases],
+        route,
+        unpriced: [...unpriced],
+      },
+    };
   }
 
   // -- the verbs --
@@ -667,6 +708,7 @@ export class ReplayRunner {
         estimate_usd: planned.estimate,
         cap_usd: capOf(planned.estimate),
         rate_bases: planned.bases,
+        unpriced_models: planned.unpriced,
         concurrency: this.concurrency,
       },
     };
@@ -741,6 +783,7 @@ export class ReplayRunner {
       cap_usd: capOf(planned.estimate),
       spent_usd: 0,
       unpriced_cases: 0,
+      unpriced_models: planned.unpriced,
       sides: sideViews(planned.sides),
       prs: planned.prs,
       cases: planned.jobs.map((j) => j.state),
@@ -758,7 +801,7 @@ export class ReplayRunner {
       };
     }
     const abort = new AbortController();
-    const done = this.drive(file, run, planned.jobs, abort)
+    const done = this.drive(file, run, planned.jobs, planned.route, abort)
       .catch((err: unknown) => {
         // One lane's failure rejects the drive once every lane has stopped
         // (drainLanes aborted the others); the abort here stops anything
@@ -812,6 +855,7 @@ export class ReplayRunner {
     file: ReplayFile,
     run: ReplayRun,
     jobs: readonly CaseJob[],
+    route: { spec: string } | undefined,
     abort: AbortController,
   ): Promise<void> {
     const signal = abort.signal;
@@ -840,7 +884,9 @@ export class ReplayRunner {
           next++;
           reserved += est;
           live.set(job.state.id, 0);
-          const spent = await this.runCase(file, run, job, signal, (v) => onCost(job.state.id, v));
+          const spent = await this.runCase(file, run, job, route, signal, (v) =>
+            onCost(job.state.id, v),
+          );
           live.delete(job.state.id);
           reserved -= est;
           run.spent_usd = usd(run.spent_usd + spent);
@@ -877,6 +923,7 @@ export class ReplayRunner {
     file: ReplayFile,
     run: ReplayRun,
     job: CaseJob,
+    route: { spec: string } | undefined,
     signal: AbortSignal,
     onCost: (spentSoFar: number) => void,
   ): Promise<number> {
@@ -914,7 +961,7 @@ export class ReplayRunner {
     let seen = 0;
     let outcome: CaseOutcome;
     try {
-      outcome = await this.ports.cases(job.agentsDir).run(
+      outcome = await this.ports.cases(job.agentsDir, route).run(
         {
           id: `${run.id}/${c.id}`,
           unit: `PR #${c.pr}`,
