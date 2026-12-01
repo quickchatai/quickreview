@@ -23,16 +23,17 @@
 // produces carries a token value.
 //
 // The wizard installs a user crontab entry that runs this every 20 minutes,
-// marked `# qcr github-token sync` so a re-run replaces it instead of adding a
-// second. Boxes' gh hands out an 8 h `ghu_` token from its broker, so there the
-// refresh is what keeps the reviewer signed in; a `gho_`/`ghp_` token does not
-// expire and the entry is merely harmless.
+// marked `# qcr github-token sync` so a re-run for the same secrets dir
+// replaces it instead of adding a second (another install's entry, with its
+// own secrets dir, is left alone). Boxes' gh hands out an 8 h `ghu_` token
+// from its broker, so there the refresh is what keeps the reviewer signed in;
+// a `gho_`/`ghp_` token does not expire and the entry is merely harmless.
 //
 // The daemon never imports this module (it reads no personal token itself):
 // the CLI and the onboarding wizard are its only callers.
 import { execFile } from "node:child_process";
-import { chmodSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { USER_TOKEN_FILE } from "@quickchatai/pi-quickreview/src/githubAuth.js";
 
@@ -209,16 +210,28 @@ export type SyncResult =
     }
   | { ok: false; problem: string };
 
-/** The whole refresh: read the person's token, prove it with `GET /user`, and
- * only then rewrite the file. A token GitHub refuses never reaches the file. */
-export async function syncGithubToken(o: {
+export type ProvenToken =
+  | {
+      ok: true;
+      /** The token itself: held in memory by the caller, never printed. */
+      token: string;
+      login: string;
+      kind: TokenKind;
+      source: TokenSource;
+      expiry: string | null;
+    }
+  | { ok: false; problem: string };
+
+/** Read the person's token and prove it with `GET /user`, writing nothing:
+ * the first half of a sync, for a caller that writes the file only once its
+ * own checks have passed. */
+export async function proveGithubToken(o: {
   runner: TokenRunner;
   env: Readonly<Record<string, string | undefined>>;
   fetch: typeof fetch;
-  secretsDir: string;
   gh?: string | null;
   apiBase?: string;
-}): Promise<SyncResult> {
+}): Promise<ProvenToken> {
   const got = await readPersonToken(o);
   if (!got.ok) return got;
   const who = await githubLogin(o.fetch, got.token, o.apiBase);
@@ -230,23 +243,107 @@ export async function syncGithubToken(o: {
           ? `GitHub rejected the token from ${got.source} (${who.detail}) — sign in again (\`gh auth login\`); the token file was left as it was`
           : `could not check the token from ${got.source} with GitHub (${who.detail}); the token file was left as it was`,
     };
-  let path: string;
-  try {
-    path = writeTokenFile(o.secretsDir, got.token);
-  } catch (err) {
-    return {
-      ok: false,
-      problem: `could not write ${join(o.secretsDir, GITHUB_TOKEN_FILE)}: ${String(err)}`,
-    };
-  }
   return {
     ok: true,
+    token: got.token,
     login: who.login,
     kind: tokenKind(got.token),
     source: got.source,
     expiry: who.expiry,
+  };
+}
+
+/** Write a proven token to the file; the problem, never a throw. */
+export function writeProvenToken(
+  secretsDir: string,
+  proven: Extract<ProvenToken, { ok: true }>,
+): SyncResult {
+  let path: string;
+  try {
+    path = writeTokenFile(secretsDir, proven.token);
+  } catch (err) {
+    return {
+      ok: false,
+      problem: `could not write ${join(secretsDir, GITHUB_TOKEN_FILE)}: ${String(err)}`,
+    };
+  }
+  return {
+    ok: true,
+    login: proven.login,
+    kind: proven.kind,
+    source: proven.source,
+    expiry: proven.expiry,
     path,
   };
+}
+
+/** The whole refresh: read the person's token, prove it with `GET /user`, and
+ * only then rewrite the file. A token GitHub refuses never reaches the file. */
+export async function syncGithubToken(o: {
+  runner: TokenRunner;
+  env: Readonly<Record<string, string | undefined>>;
+  fetch: typeof fetch;
+  secretsDir: string;
+  gh?: string | null;
+  apiBase?: string;
+}): Promise<SyncResult> {
+  const proven = await proveGithubToken(o);
+  return proven.ok ? writeProvenToken(o.secretsDir, proven) : proven;
+}
+
+export type TokenFileCheck =
+  | { ok: true; login: string; kind: TokenKind; expiry: string | null }
+  | { ok: false; problem: string };
+
+/** Does the token file in `secretsDir` sign in? Reads it and asks `GET /user`
+ * — what the daemon on this host would be using. Writes nothing; the result
+ * carries the login and the token's kind, never the token. */
+export async function checkTokenFile(o: {
+  fetch: typeof fetch;
+  secretsDir: string;
+  apiBase?: string;
+}): Promise<TokenFileCheck> {
+  const path = join(o.secretsDir, GITHUB_TOKEN_FILE);
+  let token: string;
+  try {
+    token = readFileSync(path, "utf8").trim();
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code ?? "unreadable";
+    return { ok: false, problem: `${path} cannot be read (${code})` };
+  }
+  if (!TOKEN_RE.test(token)) return { ok: false, problem: `${path} does not hold one token` };
+  const who = await githubLogin(o.fetch, token, o.apiBase);
+  if (!who.ok)
+    return { ok: false, problem: `the token in ${path} does not sign in (${who.detail})` };
+  return { ok: true, login: who.login, kind: tokenKind(token), expiry: who.expiry };
+}
+
+/** The one JSON line `qcr github-token check` prints: no token value in it. */
+export function renderCheck(r: TokenFileCheck): string {
+  return JSON.stringify(
+    r.ok
+      ? { ok: true, login: r.login, kind: r.kind.prefix, expiry: r.expiry }
+      : { ok: false, problem: r.problem },
+  );
+}
+
+/** Read `qcr github-token check`'s line back; null when it is not one. */
+export function parseCheckLine(
+  stdout: string,
+): { ok: true; login: string; kind: string } | { ok: false; problem: string } | null {
+  const line = stdout.trim().split("\n").pop() ?? "";
+  let v: unknown;
+  try {
+    v = JSON.parse(line);
+  } catch {
+    return null;
+  }
+  if (typeof v !== "object" || v === null) return null;
+  const o = v as Record<string, unknown>;
+  if (o.ok === true && typeof o.login === "string" && o.login !== "")
+    return { ok: true, login: o.login, kind: typeof o.kind === "string" ? o.kind : "unknown" };
+  if (o.ok === false && typeof o.problem === "string") return { ok: false, problem: o.problem };
+  return null;
 }
 
 /** The one line a sync reports. No token value can appear in it. */
@@ -265,9 +362,15 @@ function shq(word: string): string {
   return /^[A-Za-z0-9_./=:@%+-]+$/.test(word) ? word : `'${word.replace(/'/g, `'\\''`)}'`;
 }
 
-/** The app's own cli.js, beside this module in the built tree. */
-export function defaultCliPath(): string {
-  return resolve(dirname(fileURLToPath(import.meta.url)), "cli.js");
+/** The app's built cli.js. Built, this module is dist/src/githubtoken.js and
+ * cli.js sits beside it; loaded from source (pi loads the home's extension as
+ * TypeScript), it is src/githubtoken.ts, and the cli.js a command can run is
+ * still dist/src/cli.js under the same root — src/ ships no .js. */
+export function defaultCliPath(moduleUrl: string = import.meta.url): string {
+  const file = fileURLToPath(moduleUrl);
+  return extname(file) === ".ts"
+    ? resolve(dirname(file), "..", "dist", "src", "cli.js")
+    : resolve(dirname(file), "cli.js");
 }
 
 /** The command a refresh runs: absolute node, absolute cli.js, the gh the
@@ -298,11 +401,23 @@ export function cronLine(o: Parameters<typeof syncCommandWords>[0]): string {
   return `${CRON_SCHEDULE} ${syncCommandLine(o)} >/dev/null 2>&1 ${CRON_MARKER}`;
 }
 
-/** Replace every marked line with `line` (or add it). Idempotent: a crontab
- * that already carries exactly this line comes back unchanged. */
+/** The words that say which install a marked line refreshes: its
+ * `--secrets-dir <dir>`, as cronLine quotes it. Each install has its own
+ * secrets dir, so two installs under one OS user keep one entry each. */
+function cronInstallWords(line: string): string | null {
+  const at = line.indexOf(" --secrets-dir ");
+  if (at < 0) return null;
+  const end = line.indexOf(" >/dev/null", at);
+  return line.slice(at, end < 0 ? undefined : end);
+}
+
+/** Replace the marked line for the same secrets dir with `line` (or add it);
+ * another install's marked line is kept. Idempotent: a crontab that already
+ * carries exactly this line comes back unchanged. */
 export function mergeCrontab(existing: string, line: string): { text: string; changed: boolean } {
   const lines = existing.split("\n").filter((l, i, all) => !(l === "" && i === all.length - 1));
-  const kept = lines.filter((l) => !l.includes(CRON_MARKER));
+  const mine = cronInstallWords(line);
+  const kept = lines.filter((l) => !l.includes(CRON_MARKER) || cronInstallWords(l) !== mine);
   const text = `${[...kept, line].join("\n")}\n`;
   const before = lines.length === 0 ? "" : `${lines.join("\n")}\n`;
   return { text, changed: text !== before };
@@ -354,17 +469,20 @@ export async function installCronEntry(o: {
   return { kind: "installed", line: o.line };
 }
 
-/** Does the user crontab carry the marked entry, and does it run THIS gh? */
+/** Does the user crontab carry the marked entry for THIS secrets dir, and
+ * does it run THIS gh? Another install's entry is not this one's. */
 export async function cronEntryState(
   runner: TokenRunner,
   gh: string | null,
+  secretsDir: string,
 ): Promise<"present" | "stale" | "absent" | "no-crontab"> {
   const which = await runner.run("sh", ["-c", "command -v crontab"]);
   if (which.code !== 0 || which.stdout.trim() === "") return "no-crontab";
   const current = await runner.run("crontab", ["-l"]);
+  const mine = ` --secrets-dir ${shq(secretsDir)}`;
   const line = (current.code === 0 ? current.stdout : "")
     .split("\n")
-    .find((l) => l.includes(CRON_MARKER));
+    .find((l) => l.includes(CRON_MARKER) && cronInstallWords(l) === mine);
   if (!line) return "absent";
   if (gh && !line.includes(` --gh ${shq(gh)} `)) return "stale";
   return "present";
@@ -373,25 +491,30 @@ export async function cronEntryState(
 // ---- the CLI verb ------------------------------------------------------------
 
 export const GITHUB_TOKEN_USAGE =
-  "usage: qcr github-token sync [--gh <path to gh>] [--secrets-dir <dir>]";
+  "usage: qcr github-token sync [--gh <path to gh>] [--secrets-dir <dir>]\n" +
+  "       qcr github-token check [--secrets-dir <dir>]";
 
 export function parseGithubTokenArgs(rest: readonly string[]): {
+  verb: "sync" | "check";
   gh: string | null;
   secretsDir: string | null;
 } {
-  if (rest[0] !== "sync") throw new Error(GITHUB_TOKEN_USAGE);
+  const verb = rest[0];
+  if (verb !== "sync" && verb !== "check") throw new Error(GITHUB_TOKEN_USAGE);
   let gh: string | null = null;
   let secretsDir: string | null = null;
   for (let i = 1; i < rest.length; i++) {
     const a = rest[i]!;
     const v = rest[i + 1];
-    if ((a === "--gh" || a === "--secrets-dir") && v !== undefined && v.trim() !== "") {
+    // `check` reads the file and runs no gh, so it takes no --gh.
+    const known = a === "--secrets-dir" || (a === "--gh" && verb === "sync");
+    if (known && v !== undefined && v.trim() !== "") {
       if (a === "--gh") gh = v;
       else secretsDir = v;
       i++;
     } else throw new Error(GITHUB_TOKEN_USAGE);
   }
-  return { gh, secretsDir };
+  return { verb, gh, secretsDir };
 }
 
 /** A real runner for the CLI: execFile, never a shell, never a throw. */
@@ -409,7 +532,10 @@ export const execRunner: TokenRunner = {
     }),
 };
 
-/** `qcr github-token sync`. Exit 0 on a written, proven token; 1 otherwise. */
+/** `qcr github-token sync`: exit 0 on a written, proven token; 1 otherwise.
+ * `qcr github-token check`: one JSON line saying whether the token file signs
+ * in, and as whom (the onboarding wizard runs it in a server's daemon
+ * container); exit 0 when it does. */
 export async function cmdGithubToken(
   rest: readonly string[],
   deps: {
@@ -423,6 +549,14 @@ export async function cmdGithubToken(
 ): Promise<number> {
   const args = parseGithubTokenArgs(rest);
   const log = deps.log ?? ((l: string) => console.log(l));
+  if (args.verb === "check") {
+    const checked = await checkTokenFile({
+      fetch: deps.fetch ?? fetch,
+      secretsDir: args.secretsDir ?? deps.secretsDir(),
+    });
+    log(renderCheck(checked));
+    return checked.ok ? 0 : 1;
+  }
   const result = await syncGithubToken({
     runner: deps.runner ?? execRunner,
     env: deps.env ?? process.env,

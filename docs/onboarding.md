@@ -412,35 +412,51 @@ AI approval must never count as yours). What the step does, one ✓/✗ line eac
   (from the `gh` this shell resolves; `GH_TOKEN` / `GITHUB_TOKEN` when there is
   no gh), `GET /user` to prove it and name your login, then
   `<secrets>/github_token` written atomically, `0600`, the token alone. The
-  login and the token's kind (`ghu_`/`gho_`/`ghp_`/`github_pat_`) are shown;
-  the token never is.
+  file is written only once the repository, label and config checks below
+  have passed: the daemon reads it, so a run that stops short leaves the
+  token it runs on as it was. The login and the token's kind
+  (`ghu_`/`gho_`/`ghp_`/`github_pat_`) are shown; the token never is.
 - **the refresh** — a user crontab entry every 20 minutes, marked
-  `# qcr github-token sync` (a re-run replaces it), running absolute `node` and
-  `cli.js` with `--gh <the gh this wizard found>` and `--secrets-dir`, because
+  `# qcr github-token sync` (a re-run replaces it; each secrets dir, so each
+  install, keeps its own), running absolute `node` and the built `cli.js`
+  with `--gh <the gh this wizard found>` and `--secrets-dir`, because
   cron's `PATH` is not yours (on Boxes the signed-in gh is the broker wrapper
   in `/usr/local/bin`, and the `/usr/bin/gh` beside it has no login). Boxes'
   gh hands out an 8-hour `ghu_` token, so there the refresh is what keeps the
   reviewer signed in; a `gho_`/`ghp_` token does not expire. A machine with no
-  `crontab` gets the manual command and a plain statement of what lapses.
+  `crontab` gets the manual command and a plain statement of what lapses, and
+  so does a token read from `GH_TOKEN` / `GITHUB_TOKEN`: a scheduled job does
+  not see the variable, so no entry is installed.
 - **the repository** — call the step with `repo` (`owner/name` or its GitHub
   URL); with none, it lists the 15 repositories your account pushed to most
-  recently. `GET /repos/{owner}/{repo}` proves your account can read it, which
-  is enough to review and comment.
+  recently. `GET /repos/{owner}/{repo}` proves your account can read it. A
+  `repo` that does not parse is refused as given, never swapped for an earlier
+  answer.
 - **the labels** — the three trigger labels of [step 40](#40--github-app-create-install-label),
   created the same way, with your token, when your account may manage labels
   (triage or better). Otherwise they are skipped with the reason: nothing needs
   them for the first review.
 - **the config** — `[github] auth = "user"`, `bot_login = "<your login>"`,
   `app_slug = ""` and `[ingress] shape = "polling"`. No App secrets exist on this
-  route.
+  route. The edits are parsed back before they are written: a result the TOML
+  parser refuses is never written, and a `config.toml` that exists but cannot
+  be read is refused, never replaced by the template.
+
+On the server route the daemon reads its own copy of the token file, the one
+the deploy shipped, which this machine's refresh never touches. The step's
+verification asks the daemon's container, with `qcr github-token check`,
+whether that copy signs in and as whom; when it does not, ship this machine's
+token with `vm_deploy` in mode `provision`.
 
 **`app` — a GitHub App.** The step records the answer; steps 40 and 65 do the
-rest. A config on your own account stays there until the App exists: step 65
-switches `[github] auth` to `"app"` with the App's slug, so the daemon never
-restarts onto an App that was not created.
+rest.
 
-You can switch later by running the step again with the other answer. Nothing
-is deleted either way: an App's secrets and your token file stay where they are.
+You can switch later by running the step again with the other answer: the step
+stays available on both routes. Nothing is deleted either way: an App's secrets
+and your token file stay where they are. Switching to an App leaves
+`config.toml` on your account, so the daemon keeps a credential it can use,
+until the App exists: `app_slug_reconcile` then moves `auth`, `app_slug` and
+`bot_login` together and restarts the daemon.
 
 ### 35 — The interview, and `config.toml`
 

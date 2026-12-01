@@ -187,6 +187,48 @@ describe("slugEdits — the pure reconciliation", () => {
   });
 });
 
+describe("a switch from your own account lands here", () => {
+  // github_account records the App route but leaves config.toml on
+  // `auth = "user"` — the credential the daemon can use — until the App
+  // exists. This step has GitHub's answer for the App, so auth moves here,
+  // with app_slug and bot_login, in one write and one restart.
+  function writeUserConfig(): void {
+    writeConfig("", "dana-op");
+    writeFileSync(join(root, "config.toml"), setTomlKey(configText(), "github", "auth", "user")!);
+  }
+
+  // MUTATION: drop the [github] auth edit from slugEdits — this fails.
+  it("moves auth to the App with app_slug and bot_login, and restarts the daemon onto it", async () => {
+    writeUserConfig();
+    writeCreds();
+    seedChoices({ [CHOICE_KEYS.githubAuth]: "app" });
+    const h = harness({ slug: "quick-review-9f2", daemonRunning: true });
+    const result = await h.engine.runStep(APP_SLUG_STEP_ID);
+    expect(result.ok, JSON.stringify(result.failures)).toBe(true);
+    expect(readTomlKey(configText(), "github", "auth")).toBe("app");
+    expect(readTomlKey(configText(), "github", "app_slug")).toBe("quick-review-9f2");
+    expect(readTomlKey(configText(), "github", "bot_login")).toBe("quick-review-9f2[bot]");
+    expect(result.checks.find((c) => c.name === "config")!.detail).toMatch(/auth = "app"/);
+    // one restart, onto the new identity
+    expect(h.streamed).toHaveLength(1);
+    expect(h.streamed.some((c) => c.includes("--force-recreate"))).toBe(true);
+  });
+
+  // MUTATION: drop the githubAuthOf(choices) === "app" condition in slugEdits — this fails.
+  it('touches auth only on the App route, and only from "user"', () => {
+    writeUserConfig();
+    const authEdits = (choices?: Record<string, unknown>) =>
+      slugEdits(configText(), "quick-review-9f2", choices).filter((e) => e.key === "auth");
+    expect(authEdits({ [CHOICE_KEYS.githubAuth]: "app" }).map((e) => e.value)).toEqual(['"app"']);
+    // a config on your own account with no App route recorded is the operator's
+    expect(authEdits()).toEqual([]);
+    expect(authEdits({})).toEqual([]);
+    expect(authEdits({ [CHOICE_KEYS.githubAuth]: "user" })).toEqual([]);
+    writeConfig("quick-review");
+    expect(authEdits({ [CHOICE_KEYS.githubAuth]: "app" })).toEqual([]);
+  });
+});
+
 describe("the step", () => {
   it("corrects a uniqueness-suffixed slug and records both choices", async () => {
     writeConfig("quick-review");
@@ -202,27 +244,6 @@ describe("the step", () => {
     expect(result.checks.find((c) => c.name === "config")!.detail).toMatch(
       /recognises its OWN reviews/,
     );
-  });
-
-  // MUTATION: drop the [github] auth edit from slugEdits — this fails.
-  it('on a switch from your own account, [github] auth = "app" lands with the App\'s identity, then the daemon restarts onto it', async () => {
-    writeConfig("", "octo");
-    writeFileSync(join(root, "config.toml"), setTomlKey(configText(), "github", "auth", "user")!);
-    writeCreds();
-    seedChoices({ [CHOICE_KEYS.githubAuth]: "app" });
-    const h = harness({ slug: "quick-review-9f2", daemonRunning: true });
-    const result = await h.engine.runStep(APP_SLUG_STEP_ID);
-    expect(result.ok, result.failures.join("; ")).toBe(true);
-    expect(readTomlKey(configText(), "github", "auth")).toBe("app");
-    expect(readTomlKey(configText(), "github", "bot_login")).toBe("quick-review-9f2[bot]");
-    expect(h.streamed.some((c) => c.includes("--force-recreate"))).toBe(true);
-  });
-
-  it("a config on your own account with no App route recorded is the operator's: [github] auth is left alone", async () => {
-    writeConfig("quick-review");
-    writeFileSync(join(root, "config.toml"), setTomlKey(configText(), "github", "auth", "user")!);
-    expect(slugEdits(configText(), "quick-review-9f2").map((e) => e.key)).not.toContain("auth");
-    expect(slugEdits(configText(), "quick-review-9f2", true).map((e) => e.key)).toContain("auth");
   });
 
   it("THE DEFECT NOTHING ELSE CATCHES: a wrong bot login is corrected on its own", async () => {

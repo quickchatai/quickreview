@@ -42,8 +42,9 @@ export function defaultSteps(): OnboardingStep[] {
   //
   // The GitHub route split is the second question, asked by github_account
   // (33): "user" (the person's own account — token file, polling, no App) or
-  // "app". Once answered, exactly one of github_account (33) / github_app (40)
-  // is enabled, and app_slug_reconcile (65) runs only on the App route.
+  // "app". github_account stays enabled on both routes, since it is where
+  // the route is switched; github_app (40) and app_slug_reconcile (65) run
+  // only on the App route.
   //
   //   vm_inventory (68)  VM only: the deploy inventory, from the answers;
   //   vm_deploy (71)     VM only: `scripts/deploy.sh`, composed, with every

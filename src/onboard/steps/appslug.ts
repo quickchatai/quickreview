@@ -21,9 +21,13 @@
 // and reconcile the answer against config.toml, correcting `[github] app_slug`
 // and `[github] bot_login` when they disagree. The live answer wins over both
 // the file and the checklist's recorded choice: a rename after creation is
-// exactly the case a record cannot see. On a switch from the person's own
-// account the same write sets `[github] auth = "app"`: the github_account step
-// leaves the config on the account until the App exists.
+// exactly the case a record cannot see.
+//
+// A switch from the own-account route lands here too: the github_account step
+// records the App route but leaves `[github] auth = "user"` in config.toml
+// until the App exists, so the daemon never restarts onto a credential that
+// is not there yet. This step moves auth to "app" in the same write as the
+// slug and the login (`slugEdits`, the one place the three move together).
 //
 // This runs (order 65) before bring-up (order 70) because the daemon reads
 // config.toml once, at boot — and if the stack is somehow already running when a correction
@@ -83,16 +87,28 @@ export { botLoginFor };
  * The edits that make config.toml agree with the App's real slug. Empty when
  * the file already agrees — which is what makes a re-run a no-op rather than a
  * rewrite. Never returns an edit naming `dry_run` (asserted, not assumed).
- * `appRoute`: the App route is recorded, so a config still on the person's
- * own account (`auth = "user"`, which the github_account step leaves there
- * until the App exists) is switched to the App with the same write.
+ *
+ * `choices` are the recorded answers. A switch from the own-account route
+ * lands here: the github_account step records the App route but keeps
+ * config.toml's `[github] auth = "user"` (the credential the daemon can use)
+ * until the App exists. GitHub has just answered for the App, so auth moves
+ * to "app" in the same write as app_slug and bot_login — only when the App
+ * route is on record and the file still says "user"; a config on the
+ * person's own account with no App route recorded is the operator's.
  */
-export function slugEdits(configText: string, slug: string, appRoute = false): TomlEdit[] {
+export function slugEdits(
+  configText: string,
+  slug: string,
+  choices: Readonly<Record<string, unknown>> = {},
+): TomlEdit[] {
   const wanted: TomlEdit[] = [
     { section: "github", key: "app_slug", value: tomlString(slug) },
     { section: "github", key: "bot_login", value: tomlString(botLoginFor(slug)) },
   ];
-  if (appRoute && readTomlKey(configText, "github", "auth")?.trim() === "user")
+  if (
+    githubAuthOf(choices) === "app" &&
+    readTomlKey(configText, "github", "auth")?.trim() === "user"
+  )
     wanted.push({ section: "github", key: "auth", value: tomlString("app") });
   assertNoDryRunEdit(wanted);
   return changedEdits(configText, wanted);
@@ -194,7 +210,7 @@ export function appSlugStep(opts: AppSlugStepOptions = {}): OnboardingStep {
       return { ok: false, checks };
     }
 
-    const edits = slugEdits(configText, identity.slug, githubAuthOf(ctx.choices) === "app");
+    const edits = slugEdits(configText, identity.slug, ctx.choices);
     if (edits.length === 0) {
       checks.push({
         name: "config",
@@ -207,7 +223,8 @@ export function appSlugStep(opts: AppSlugStepOptions = {}): OnboardingStep {
         ok: false,
         detail:
           `config.toml disagrees with the App: ${edits.map((e) => `[${e.section}] ${e.key}`).join(", ")} — Fix: run the ` +
-          `${APP_SLUG_STEP_ID} step, which corrects both to "${identity.slug}" / "${botLoginFor(identity.slug)}"`,
+          `${APP_SLUG_STEP_ID} step, which sets app_slug "${identity.slug}" and bot_login "${botLoginFor(identity.slug)}"` +
+          `${edits.some((e) => e.key === "auth") ? ' and moves auth to "app"' : ""}`,
       });
       return { ok: false, checks };
     } else {

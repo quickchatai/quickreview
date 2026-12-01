@@ -972,6 +972,18 @@ function argumentHint(q: Question): string {
  * cannot loop forever. */
 export const MAX_ATTEMPTS = 3;
 
+/** The route the fill derives the identity (bot_login) for: "user" while
+ * config.toml itself still says `[github] auth = "user"` — a switch to the
+ * App keeps the file on the person's account until app_slug_reconcile moves
+ * auth, app_slug and bot_login together (appslug.ts `slugEdits`), so until
+ * then bot_login stays the person's login — else the recorded answer. */
+function fillRoute(
+  choices: Readonly<Record<string, unknown>>,
+  liveAuth: string | null | undefined,
+): string {
+  return liveAuth?.trim() === "user" ? "user" : str(choices, CHOICE_KEYS.githubAuth);
+}
+
 /**
  * Run the interview. Precedence per question: a value a SIBLING step recorded
  * in the checklist (a key some other step writes) > a fresh answer (the tool
@@ -982,15 +994,6 @@ export const MAX_ATTEMPTS = 3;
  * unanswered is reported — never guessed. Every value that lands, whatever
  * its source, passes the question's validator.
  */
-/** The route the derived identity follows: the recorded answer, except that
- * a config still on the person's own account stays there until the App
- * exists. The github_account step records a switch to the App but leaves
- * `[github] auth = "user"`, and app_slug_reconcile switches it with the
- * App's slug, so until then bot_login stays the person's login. */
-function fillRoute(choices: Readonly<Record<string, unknown>>, cfg: Config | null): string {
-  return cfg?.github.auth === "user" ? "user" : str(choices, CHOICE_KEYS.githubAuth);
-}
-
 export async function collectAnswers(
   ctx: StepContext,
   cfg: Config | null,
@@ -1101,7 +1104,10 @@ export async function collectAnswers(
       DEFAULT_SECRETS_DIR,
     topology: str(choices, CHOICE_KEYS.topology),
     ingress: str(choices, CHOICE_KEYS.ingress),
-    github_auth: fillRoute(choices, cfg),
+    github_auth: fillRoute(
+      choices,
+      configText !== null ? readTomlKey(configText, "github", "auth") : null,
+    ),
     account_login: str(choices, CHOICE_KEYS.accountLogin),
     vm_names: vmDeployNames(rootFromStateDir(ctx.adapters.paths.stateDir)),
   };
@@ -1519,7 +1525,7 @@ export function configFillStep(opts: { transport?: TransportOptions } = {}): Onb
         secrets_dir: cfg.github.secrets_dir,
         topology: str(ctx.choices, CHOICE_KEYS.topology),
         ingress: str(ctx.choices, CHOICE_KEYS.ingress),
-        github_auth: fillRoute(ctx.choices, cfg),
+        github_auth: fillRoute(ctx.choices, cfg.github.auth),
         account_login: str(ctx.choices, CHOICE_KEYS.accountLogin),
       };
       for (const d of DERIVABLES) {

@@ -5,12 +5,20 @@
 // `/user/repos`, `/repos/{o}/{r}` and the label endpoints, temp dirs for the
 // config and the secrets. The composed flow (tests/onboard-flow.test.ts) owns
 // the handoffs; this file owns the step's own branches and its verify.
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { loadConfig } from "../src/config.js";
+import { TUI_DEFAULTS, loadConfig } from "../src/config.js";
 import { CHOICE_KEYS } from "../src/onboard/choices.js";
 import {
   OnboardingEngine,
@@ -47,23 +55,32 @@ afterEach(() => rmSync(root, { recursive: true, force: true }));
 
 interface World {
   token: string | null;
+  /** Where `command -v gh` finds gh; null: no gh on this machine. */
+  ghPath: string | null;
   crontab: string | null;
   hasCrontab: boolean;
   perms: Record<string, boolean>;
   repoStatus: number;
   labels: Set<string>;
   calls: string[];
+  /** `docker compose ps`'s exit code on this machine. */
+  dockerCode: number;
+  /** The line `qcr github-token check` prints in the server's daemon container. */
+  serverCheck: string;
 }
 
 function world(over: Partial<World> = {}): World {
   return {
     token: TOKEN,
+    ghPath: GH,
     crontab: null,
     hasCrontab: true,
     perms: { pull: true, triage: true, push: true },
     repoStatus: 200,
     labels: new Set(),
     calls: [],
+    dockerCode: 0,
+    serverCheck: JSON.stringify({ ok: true, login: "dana-op", kind: "gho_", expiry: null }),
     ...over,
   };
 }
@@ -73,7 +90,9 @@ function adapters(w: World, over: Partial<OnboardAdapters> = {}): OnboardAdapter
     async run(cmd: string, args: string[]): Promise<ProcessResult> {
       w.calls.push([cmd, ...args].join(" "));
       if (cmd === "sh" && args[1] === "command -v gh")
-        return { code: 0, stdout: `${GH}\n`, stderr: "" };
+        return w.ghPath
+          ? { code: 0, stdout: `${w.ghPath}\n`, stderr: "" }
+          : { code: 1, stdout: "", stderr: "" };
       if (cmd === GH && args.join(" ") === "auth token")
         return w.token
           ? { code: 0, stdout: `${w.token}\n`, stderr: "" }
@@ -90,7 +109,22 @@ function adapters(w: World, over: Partial<OnboardAdapters> = {}): OnboardAdapter
         w.crontab = readFileSync(args[0]!, "utf8");
         return { code: 0, stdout: "", stderr: "" };
       }
-      if (cmd === "docker") return { code: 0, stdout: "", stderr: "" }; // nothing running
+      if (cmd === "docker")
+        // nothing running, or Docker cannot be asked
+        return {
+          code: w.dockerCode,
+          stdout: "",
+          stderr: w.dockerCode ? "docker: daemon down" : "",
+        };
+      if (cmd === "ssh") {
+        // The server route: the last argument is the remote command line.
+        const remote = args[args.length - 1]!;
+        if (remote.includes(" ps "))
+          return { code: 0, stdout: `${TUI_DEFAULTS.container}\n`, stderr: "" };
+        if (remote.includes("github-token check"))
+          return { code: 0, stdout: `${w.serverCheck}\n`, stderr: "" };
+        return { code: 1, stdout: "", stderr: `unrouted ssh: ${remote}` };
+      }
       return { code: 127, stdout: "", stderr: `${cmd}: not found` };
     },
   };
@@ -142,11 +176,15 @@ function adapters(w: World, over: Partial<OnboardAdapters> = {}): OnboardAdapter
   };
 }
 
-function engineFor(w: World, over: Partial<OnboardAdapters> = {}): OnboardingEngine {
+function engineFor(
+  w: World,
+  over: Partial<OnboardAdapters> = {},
+  env: Record<string, string> = {},
+): OnboardingEngine {
   return new OnboardingEngine(
     [
       githubAccountStep({
-        env: {},
+        env,
         nodePath: "/usr/bin/node",
         cliPath: "/opt/qcr/dist/src/cli.js",
       }),
@@ -156,6 +194,15 @@ function engineFor(w: World, over: Partial<OnboardAdapters> = {}): OnboardingEng
 }
 
 const configText = (): string => readFileSync(join(root, "config.toml"), "utf8");
+const tokenPath = (): string => join(secretsDir, "github_token");
+
+/** Add recorded choices to the checklist on disk, as another step would. */
+function recordChoices(extra: Record<string, unknown>): void {
+  const path = join(root, "state", "onboarding", "checklist.json");
+  const file = JSON.parse(readFileSync(path, "utf8")) as { choices: Record<string, unknown> };
+  file.choices = { ...file.choices, ...extra };
+  writeFileSync(path, JSON.stringify(file));
+}
 
 describe("which of the GitHub steps run, by route", () => {
   // The enabled matrix, over the REAL registry. Exactly one of github_account
@@ -175,9 +222,9 @@ describe("which of the GitHub steps run, by route", () => {
     });
   });
 
-  it("app: the App steps only", () => {
+  it("app: the App steps, and github_account stays enabled so it can switch back", () => {
     expect(matrix({ [CHOICE_KEYS.githubAuth]: "app" })).toEqual({
-      github_account: false,
+      github_account: true,
       github_app: true,
       app_slug_reconcile: true,
     });
@@ -284,6 +331,90 @@ describe("the own-account route", () => {
     expect(JSON.stringify(r)).not.toContain("ghu_brokerTokenValue");
   });
 
+  it("the repo check claims read access only, never that the token may post", async () => {
+    const r = await engineFor(world()).runStep(GITHUB_ACCOUNT_STEP_ID, { repo: "acme/web" });
+    const access = r.checks.find((c) => c.name === "repo access")!.detail;
+    expect(access).toMatch(/can read acme\/web/);
+    expect(access).not.toMatch(/review|comment|post/i);
+  });
+
+  it("a refused run leaves the token file the daemon reads, and the crontab, as they were", async () => {
+    mkdirSync(secretsDir, { recursive: true });
+    const working = "gho_theWorkingDaemonToken0123456789ab";
+    writeFileSync(tokenPath(), working, { mode: 0o600 });
+    const w = world({ repoStatus: 404 });
+    const r = await engineFor(w).runStep(GITHUB_ACCOUNT_STEP_ID, { repo: "acme/web" });
+    expect(r.ok).toBe(false);
+    expect(readFileSync(tokenPath(), "utf8")).toBe(working);
+    expect(w.crontab).toBeNull();
+    // The listing round trip (no repo yet) writes nothing either.
+    const listed = await engineFor(world()).runStep(GITHUB_ACCOUNT_STEP_ID);
+    expect(listed.ok).toBe(false);
+    expect(readFileSync(tokenPath(), "utf8")).toBe(working);
+  });
+
+  it("a repo answer that does not parse is refused as itself, never swapped for the one before", async () => {
+    const w = world();
+    await engineFor(w).runStep(GITHUB_ACCOUNT_STEP_ID, { repo: "acme/web" });
+    w.calls.length = 0;
+    const r = await engineFor(w).runStep(GITHUB_ACCOUNT_STEP_ID, { repo: "acme web" });
+    expect(r.ok).toBe(false);
+    expect(r.checks.find((c) => c.name === "repo")!.detail).toMatch(
+      /"acme web" is not a repository/,
+    );
+    expect(w.calls.some((c) => c.includes("/repos/acme/web"))).toBe(false);
+  });
+
+  it("a token read from GH_TOKEN gets no crontab entry, which would have no credential to read", async () => {
+    const w = world({ ghPath: null });
+    // No gh here, so the route is answered rather than defaulted.
+    const r = await engineFor(w, {}, { GH_TOKEN: TOKEN }).runStep(GITHUB_ACCOUNT_STEP_ID, {
+      github_auth: "user",
+      repo: "acme/web",
+    });
+    expect(r.ok, r.failures.join("; ")).toBe(true);
+    expect(r.checks.find((c) => c.name === "refresh")!.detail).toMatch(
+      /came from GH_TOKEN, which a scheduled job does not see/,
+    );
+    expect(w.calls.some((c) => c.startsWith("crontab"))).toBe(false);
+    expect(JSON.stringify(r)).not.toContain(TOKEN);
+  });
+
+  it.skipIf(process.getuid?.() === 0)(
+    "an existing config.toml it cannot read is refused, never replaced by the template",
+    async () => {
+      const mine = `${configText()}\n# the operator's own edits\n`;
+      writeFileSync(join(root, "config.toml"), mine);
+      chmodSync(join(root, "config.toml"), 0o000);
+      try {
+        const r = await engineFor(world()).runStep(GITHUB_ACCOUNT_STEP_ID, { repo: "acme/web" });
+        expect(r.ok).toBe(false);
+        expect(r.checks.find((c) => c.name === "config")!.detail).toMatch(
+          /exists but cannot be read/,
+        );
+      } finally {
+        chmodSync(join(root, "config.toml"), 0o600);
+      }
+      expect(configText()).toBe(mine);
+    },
+  );
+
+  it("edits the TOML parser would refuse are never written", async () => {
+    // `[ ingress ]` is valid TOML for [ingress]; the section surgery does not
+    // see that spelling and would add a second [ingress] table.
+    const spelled = configText().replace(
+      /^\[daemon\]/m,
+      '[ ingress ]\nshape = "tunnel-file"\n\n[daemon]',
+    );
+    writeFileSync(join(root, "config.toml"), spelled);
+    const r = await engineFor(world()).runStep(GITHUB_ACCOUNT_STEP_ID, { repo: "acme/web" });
+    expect(r.ok).toBe(false);
+    expect(r.checks.find((c) => c.name === "config")!.detail).toMatch(/would not parse/);
+    expect(configText()).toBe(spelled);
+    // Refused before anything was written: no token file either.
+    expect(existsSync(tokenPath())).toBe(false);
+  });
+
   it("inside a container no crontab entry is attempted", async () => {
     const w = world();
     const r = await engineFor(w, {
@@ -318,6 +449,68 @@ describe("verify re-checks reality", () => {
     expect((await engineFor(w).verifyAll()).results[0]!.failures.join(" ")).toMatch(/auth = "app"/);
   });
 
+  it("a config delivery still owed keeps verify red", async () => {
+    // Docker cannot be asked, so the restart onto the new config is owed.
+    const w = world({ dockerCode: 1 });
+    const r = await engineFor(w).runStep(GITHUB_ACCOUNT_STEP_ID, { repo: "acme/web" });
+    expect(r.ok).toBe(false);
+    w.dockerCode = 0;
+    const all = await engineFor(w).verifyAll();
+    expect(all.ok).toBe(false);
+    expect(all.results[0]!.failures.join(" ")).toMatch(/delivery is still owed/);
+    expect(engineFor(w).list()[0]!.status).toBe("pending");
+  });
+
+  it("another install's crontab entry is not this one's", async () => {
+    const w = world();
+    await engineFor(w).runStep(GITHUB_ACCOUNT_STEP_ID, { repo: "acme/web" });
+    w.crontab = (w.crontab ?? "").replace(
+      ` --secrets-dir ${secretsDir} `,
+      " --secrets-dir /elsewhere/secrets ",
+    );
+    expect((await engineFor(w).verifyAll()).results[0]!.failures.join(" ")).toMatch(
+      /crontab refresh entry is gone/,
+    );
+  });
+
+  it("probes the repo config.toml names now, not the one onboarding recorded", async () => {
+    const w = world();
+    await engineFor(w).runStep(GITHUB_ACCOUNT_STEP_ID, { repo: "acme/web" });
+    writeFileSync(
+      join(root, "config.toml"),
+      setTomlKey(configText(), "github", "repo", "acme/other")!,
+    );
+    const all = await engineFor(w).verifyAll();
+    expect(all.ok).toBe(false);
+    expect(all.results[0]!.failures.join(" ")).toMatch(/acme\/other/);
+  });
+
+  it("on the server route, asks the daemon's container whether the token it reads signs in", async () => {
+    const w = world();
+    await engineFor(w).runStep(GITHUB_ACCOUNT_STEP_ID, { repo: "acme/web" });
+    recordChoices({ [CHOICE_KEYS.topology]: "vm", [CHOICE_KEYS.sshAlias]: "review-box" });
+    const green = await engineFor(w).verifyAll();
+    expect(green.ok, green.results[0]!.failures.join("; ")).toBe(true);
+    expect(w.calls.some((c) => c.startsWith("ssh ") && c.includes("github-token check"))).toBe(
+      true,
+    );
+    // The copy the deploy shipped no longer signs in: this machine's file
+    // still does, and the step is red all the same.
+    w.serverCheck = JSON.stringify({
+      ok: false,
+      problem:
+        "the token in /opt/quickreview/secrets/github_token does not sign in (GET /user answered HTTP 401)",
+    });
+    const red = await engineFor(w).verifyAll();
+    expect(red.ok).toBe(false);
+    expect(red.results[0]!.failures.join(" ")).toMatch(/daemon reads .* does not work.*vm_deploy/);
+    // Another account's token there is red too.
+    w.serverCheck = JSON.stringify({ ok: true, login: "someone-else", kind: "gho_", expiry: null });
+    expect((await engineFor(w).verifyAll()).results[0]!.failures.join(" ")).toMatch(
+      /signs in as someone-else, but onboarding recorded dana-op/,
+    );
+  });
+
   it("an expired token is red with the refresh command named", async () => {
     const w = world();
     await engineFor(w).runStep(GITHUB_ACCOUNT_STEP_ID, { repo: "acme/web" });
@@ -338,30 +531,48 @@ describe("verify re-checks reality", () => {
 });
 
 describe("the App route", () => {
-  it("records the answer, says what comes next, and disables itself", async () => {
+  it("records the answer, says what comes next, and stays enabled", async () => {
     const w = world();
     const e = engineFor(w);
     const r = await e.runStep(GITHUB_ACCOUNT_STEP_ID, { github_auth: "app" });
     expect(r.ok).toBe(true);
     expect(r.checks[0]!.detail).toMatch(/github_app step creates it next/);
     expect(e.choices()[CHOICE_KEYS.githubAuth]).toBe("app");
-    expect(e.list()[0]!.status).toBe("disabled");
+    expect(e.list()[0]!.status).toBe("done");
     // Nothing of the own-account route ran.
     expect(w.calls.some((c) => c.includes("auth token") || c.startsWith("GET /user"))).toBe(false);
   });
 
   // MUTATION: write [github] auth = "app" in the App branch again — this fails.
-  it("switching to the App route keeps [github] auth on your own account until the App exists, and leaves the token file alone", async () => {
+  it("switching to the App leaves config.toml on your account until the App exists, and the token file alone", async () => {
+    // The daemon runs on config.toml's auth line: moved now, a restart before
+    // the App's credentials exist would leave it with none.
     const w = world();
     await engineFor(w).runStep(GITHUB_ACCOUNT_STEP_ID, { repo: "acme/web" });
     const before = configText();
     const r = await engineFor(w).runStep(GITHUB_ACCOUNT_STEP_ID, { github_auth: "app" });
     expect(r.ok).toBe(true);
-    // the daemon keeps the credential it has: no App id, key or install yet
     expect(configText()).toBe(before);
     expect(readTomlKey(configText(), "github", "auth")).toBe("user");
-    expect(r.checks.find((c) => c.name === "config")?.detail).toMatch(/app_slug_reconcile/);
-    expect(readFileSync(join(secretsDir, "github_token"), "utf8")).toBe(TOKEN);
+    expect(r.checks.find((c) => c.name === "config")!.detail).toMatch(
+      /stays "user".*app_slug_reconcile moves/s,
+    );
+    expect(readFileSync(tokenPath(), "utf8")).toBe(TOKEN);
+  });
+
+  it("an App route on record can be switched back to your own account by running the step again", async () => {
+    const w = world();
+    const e = engineFor(w);
+    await e.runStep(GITHUB_ACCOUNT_STEP_ID, { github_auth: "app" });
+    const r = await engineFor(w).runStep(GITHUB_ACCOUNT_STEP_ID, {
+      github_auth: "user",
+      repo: "acme/web",
+    });
+    expect(r.ok, r.failures.join("; ")).toBe(true);
+    expect(r.checks[0]).toMatchObject({ name: "route" });
+    expect(r.checks[0]!.detail).toMatch(/switched to your own account/);
+    expect(engineFor(w).choices()[CHOICE_KEYS.githubAuth]).toBe("user");
+    expect(readTomlKey(configText(), "github", "auth")).toBe("user");
   });
 
   it("a signed-out gh with no answer offers both routes", async () => {

@@ -751,19 +751,6 @@ describe("the own-account route hands its choices on (nothing seeded)", () => {
     );
   });
 
-  // MUTATION: derive config_fill's bot_login from the recorded route alone — this fails.
-  it("a switch to the App route: the interview asks for the App's slug but keeps the daemon on your login until the App exists", async () => {
-    const engine = new OnboardingEngine(defaultSteps(), adapters());
-    await drive(engine, USER_INPUTS, "config_fill", SKIP);
-    expect((await engine.runStep("github_account", { github_auth: "app" })).ok).toBe(true);
-    const fill = await engine.runStep("config_fill");
-    expect(fill.ok, fill.failures.join("; ")).toBe(true);
-    const text = readFileSync(join(root, "config.toml"), "utf8");
-    expect(readTomlKey(text, "github", "auth")).toBe("user");
-    // bot_login is how the daemon recognises its own posts, which go out as you
-    expect(producedConfig().github.bot_login).toBe(PERSON);
-  });
-
   it("HANDOFF U3 — the crontab refresh runs the gh this environment resolved, not cron's PATH", async () => {
     const engine = new OnboardingEngine(defaultSteps(), adapters());
     await drive(engine, USER_INPUTS, "github_account", SKIP);
@@ -803,6 +790,38 @@ describe("the own-account route hands its choices on (nothing seeded)", () => {
     expect([...labels]).toContain(TRIGGER_LABEL);
     expect(calls).toContain(`POST /repos/${REPO}/labels`);
   });
+
+  // MUTATION: derive config_fill's bot_login from the recorded route alone — this fails.
+  // MUTATION: drop the [github] auth edit from slugEdits — this fails.
+  it(
+    "SWITCH to an App — config.toml keeps your identity until app_slug_reconcile moves auth, app_slug and bot_login at once",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const engine = new OnboardingEngine(defaultSteps(), adapters());
+      await drive(engine, USER_INPUTS, "ingress", SKIP);
+      const github = (key: string): string | null =>
+        readTomlKey(readFileSync(join(root, "config.toml"), "utf8"), "github", key);
+      expect((await engine.runStep("github_account", { github_auth: "app" })).ok).toBe(true);
+      // No App credentials exist yet: the daemon's config stays on your account.
+      expect(github("auth")).toBe("user");
+      // The interview, run again before the App exists, keeps the bot login
+      // yours: a daemon restarted now still posts as you and must know it.
+      const fill = await engine.runStep("config_fill");
+      expect(fill.ok, fill.failures.join("; ")).toBe(true);
+      expect(github("auth")).toBe("user");
+      expect(github("bot_login")).toBe(PERSON);
+      // The App's credentials land; GitHub answers for the App, and the
+      // reconcile moves the whole identity in one write.
+      writeFileSync(join(secretsDir, SECRET_FILES.appId), "4242\n");
+      writeFileSync(join(secretsDir, SECRET_FILES.pem), PEM);
+      writeFileSync(join(secretsDir, SECRET_FILES.webhookSecret), "s".repeat(40));
+      const moved = await engine.runStep("app_slug_reconcile");
+      expect(moved.ok, moved.failures.join("; ")).toBe(true);
+      expect(github("auth")).toBe("app");
+      expect(github("app_slug")).toBe(REAL_SLUG);
+      expect(github("bot_login")).toBe(`${REAL_SLUG}[bot]`);
+    },
+  );
 
   it("with no repo answer, github_account offers the account's repos, most recently pushed first", async () => {
     const engine = new OnboardingEngine(defaultSteps(), adapters());

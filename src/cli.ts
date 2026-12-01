@@ -2238,6 +2238,8 @@ export async function main(rawArgv: string[]): Promise<void> {
     case "github-token": {
       // The own-account route's token refresher (src/githubtoken.ts): gh's
       // token → <secrets>/github_token, 0600. The crontab entry runs this.
+      // `check` says whether that file signs in (the wizard asks a server's
+      // daemon container).
       const { cmdGithubToken } = await import("./githubtoken.js");
       process.exitCode = await cmdGithubToken(rest, {
         secretsDir: () => {
