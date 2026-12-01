@@ -158,6 +158,20 @@ describe("the switch", () => {
     }
   });
 
+  // The introductory rates ended on 2026-11-30 (bench/aacr/docs/DIGITALOCEAN.md);
+  // the open-model gate's table prices the same model (models.py says they agree).
+  // MUTATION: restore the introductory input rate of 2 in googleModels — this fails.
+  it("prices Argon at Google's list rates, the same in the open-model gate's table", () => {
+    const argon = googleModels().providers.google.models.find((m) => m.id === "gemini-4-argon")!;
+    expect(argon.cost).toEqual({ input: 4, output: 20, cacheRead: 0.2, cacheWrite: 0 });
+    const table = readFileSync(join(ROOT, "bench", "aacr", "openmodels", "models.py"), "utf8");
+    const row = /"gemini-4-argon":.*"price": \{([^}]*)\}/.exec(table)?.[1] ?? "";
+    const price = Object.fromEntries(
+      [...row.matchAll(/"(\w+)": ([\d.]+)/g)].map((m) => [m[1], Number(m[2])]),
+    );
+    expect(price).toEqual({ input: 4, output: 20, cacheRead: 0.2 });
+  });
+
   it("DigitalOcean admits only the named provider and forwards only its credential", () => {
     expect(benchProvider({})).toBeUndefined();
     expect(() => benchProvider({ QCR_BENCH_PROVIDER: "other" })).toThrow(/digitalocean/);

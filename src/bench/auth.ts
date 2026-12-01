@@ -115,9 +115,9 @@ export function digitalOceanModels() {
  * `google` provider (pi: "a `models` entry adds or replaces a model with the
  * same ID on that provider") — the native Gemini API, `GEMINI_API_KEY`, pi's
  * own Google request handling. Limits and list prices from Google's Gemini API
- * pricing page (2026-10-14; the introductory rates, which double on
- * 2026-12-01). Thinking levels as pi lists them for the Gemini Pro line:
- * low/medium/high, no off/minimal/xhigh/max. */
+ * pricing page (2026-10-14): the list rates from 2026-12-01, double the
+ * introductory ones that ran to 2026-11-30. Thinking levels as pi lists them
+ * for the Gemini Pro line: low/medium/high, no off/minimal/xhigh/max. */
 export function googleModels() {
   return {
     providers: {
@@ -131,7 +131,7 @@ export function googleModels() {
             input: ["text"],
             contextWindow: 1048576,
             maxTokens: 65536,
-            cost: { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 0 },
+            cost: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 0 },
             thinkingLevelMap: { off: null, minimal: null, xhigh: null, max: null },
           },
         ],
