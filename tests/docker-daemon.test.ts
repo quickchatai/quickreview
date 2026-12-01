@@ -294,6 +294,19 @@ describe("ansible decoupling", () => {
     expect(example).toContain("Copy to inventory.ini");
     expect(example).toContain("ansible_user");
   });
+
+  // `deploy.sh release` and `verify` run plain `ssh <host>`, which reads the
+  // ssh config and never the inventory, so the example's IAP proxy is an ssh
+  // config entry for the inventory's host.
+  // MUTATION: put back `# ansible_ssh_common_args=-o ProxyCommand=…` — this fails.
+  it("the example's IAP proxy lives in ssh config, where release and verify read it too", () => {
+    const example = readFileSync(resolve(root, "deploy/ansible/inventory.example.ini"), "utf8");
+    expect(example).not.toMatch(/ansible_ssh_(common|extra)_args/);
+    const host = /^\[quickreview\]\n([^\s#]+)/m.exec(example)?.[1];
+    expect(host).toBeDefined();
+    expect(example).toMatch(new RegExp(`^#\\s+Host ${host!.replace(/\./g, "\\.")}$`, "m"));
+    expect(example).toMatch(/^#\s+ProxyCommand gcloud compute start-iap-tunnel /m);
+  });
 });
 
 describe("entrypoint secrets link", () => {
