@@ -17,11 +17,7 @@ import { join } from "node:path";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { PiHost, type PiHostOptions } from "@quickchatai/pi-quickreview/src/engine/pisdk.js";
-import {
-  benchSdkRuntime,
-  judgeSdkRuntime,
-  type BenchSdkOptions,
-} from "../src/engine/benchsdk.js";
+import { benchSdkRuntime, judgeSdkRuntime, type BenchSdkOptions } from "../src/engine/benchsdk.js";
 import { lazyEngineRuntime } from "@quickchatai/pi-quickreview/src/engine/reviewruntime.js";
 import { lensAgentsDir } from "@quickchatai/pi-quickreview/src/engine/lens/round-lens.js";
 import {
@@ -309,67 +305,70 @@ describe("a bench review round on the SDK with the engine's planned wave", () =>
       make: (o: BenchSdkOptions) =>
         lazyEngineRuntime((wave) => Promise.resolve(benchSdkRuntime({ ...o, wave })), true),
     },
-  ])("$how: starts the planned wave itself, from the case's tasks/ over the bench's agents, and the main session joins it", async ({ make }) => {
-    const agentDir = agentDirWith(["pass-a", "pass-b"]);
-    const outDir = join(tmp, `out-${n++}`);
-    const seen: unknown[] = [];
-    const lensWave = (): ReturnType<typeof fauxAssistantMessage> =>
-      fauxAssistantMessage([fauxToolCall("lens_wave", {})], { stopReason: "toolUse" });
-    const runtime = make({
-      plannedWave: true,
-      makeHost: fauxHost(
-        [
-          () => {
-            mkdirSync(outDir, { recursive: true });
-            writeFileSync(join(outDir, "findings-record.json"), RECORD);
-            writeFileSync(join(outDir, "outcome.json"), OUTCOME);
-            return lensWave();
+  ])(
+    "$how: starts the planned wave itself, from the case's tasks/ over the bench's agents, and the main session joins it",
+    async ({ make }) => {
+      const agentDir = agentDirWith(["pass-a", "pass-b"]);
+      const outDir = join(tmp, `out-${n++}`);
+      const seen: unknown[] = [];
+      const lensWave = (): ReturnType<typeof fauxAssistantMessage> =>
+        fauxAssistantMessage([fauxToolCall("lens_wave", {})], { stopReason: "toolUse" });
+      const runtime = make({
+        plannedWave: true,
+        makeHost: fauxHost(
+          [
+            () => {
+              mkdirSync(outDir, { recursive: true });
+              writeFileSync(join(outDir, "findings-record.json"), RECORD);
+              writeFileSync(join(outDir, "outcome.json"), OUTCOME);
+              return lensWave();
+            },
+            () => fauxAssistantMessage("pass found nothing"),
+            () => fauxAssistantMessage("pass found nothing"),
+            () => fauxAssistantMessage("done"),
+          ],
+          seen,
+        ),
+      });
+      expect((runtime as { engineLens?: { plannedWave: boolean } }).engineLens).toMatchObject({
+        plannedWave: true,
+      });
+      const cfg = benchConfig("");
+      cfg.models.model = "faux/m";
+      const r = await runRound(
+        {
+          root: mkRoot(tmp, `root-${n++}`),
+          agentDir,
+          agentScope: "user",
+          tree: mkTree(tmp, `tree-${n++}`),
+          files: FILES,
+          target: TARGET,
+          outDir,
+          cfg,
+          ecosystem: ecosystemFor("none"),
+          timeoutMs: 10 * 60_000,
+          prompts: {
+            system: "You are the reviewer.",
+            order: "ROUND ORDER: review the PR.",
+            plannedLenses: ["pass-a", "pass-b"],
+            passPlan: [],
+            taskFiles: ["01-pass-a.md", "02-pass-b.md"].map((f) => ({
+              path: join(outDir, "tasks", f),
+              text: `task ${f}\n`,
+            })),
           },
-          () => fauxAssistantMessage("pass found nothing"),
-          () => fauxAssistantMessage("pass found nothing"),
-          () => fauxAssistantMessage("done"),
-        ],
-        seen,
-      ),
-    });
-    expect((runtime as { engineLens?: { plannedWave: boolean } }).engineLens).toMatchObject({
-      plannedWave: true,
-    });
-    const cfg = benchConfig("");
-    cfg.models.model = "faux/m";
-    const r = await runRound(
-      {
-        root: mkRoot(tmp, `root-${n++}`),
-        agentDir,
-        agentScope: "user",
-        tree: mkTree(tmp, `tree-${n++}`),
-        files: FILES,
-        target: TARGET,
-        outDir,
-        cfg,
-        ecosystem: ecosystemFor("none"),
-        timeoutMs: 10 * 60_000,
-        prompts: {
-          system: "You are the reviewer.",
-          order: "ROUND ORDER: review the PR.",
-          plannedLenses: ["pass-a", "pass-b"],
-          passPlan: [],
-          taskFiles: ["01-pass-a.md", "02-pass-b.md"].map((f) => ({
-            path: join(outDir, "tasks", f),
-            text: `task ${f}\n`,
-          })),
         },
-      },
-      runtime,
-    );
-    expect(r.error).toBeUndefined();
-    expect(r.outcome).toBeDefined();
-    // Both rows ran as passes of the engine's wave; the session only joined.
-    const ledger = readFileSync(join(outDir, "lens-ledger.jsonl"), "utf8").trim().split("\n");
-    expect(ledger).toHaveLength(2);
-    expect(r.usage?.children).toBe(2);
-    expect(readFileSync(join(outDir, "round-order.md"), "utf8")).toContain("lens_wave");
-  });
+        runtime,
+      );
+      expect(r.error).toBeUndefined();
+      expect(r.outcome).toBeDefined();
+      // Both rows ran as passes of the engine's wave; the session only joined.
+      const ledger = readFileSync(join(outDir, "lens-ledger.jsonl"), "utf8").trim().split("\n");
+      expect(ledger).toHaveLength(2);
+      expect(r.usage?.children).toBe(2);
+      expect(readFileSync(join(outDir, "round-order.md"), "utf8")).toContain("lens_wave");
+    },
+  );
 
   // The bench runs the round production runs: with a context pack beside the
   // case's ledger, a cache group on the pack's API is warmed with it. Without

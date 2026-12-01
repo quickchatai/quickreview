@@ -245,9 +245,7 @@ describe("a completed benchmark process with invalid output guarantees", () => {
       "outcome.json": JSON.stringify({ verdict: "APPROVE", passes: [] }),
       "comments.json": o.comments ?? "[]",
       "review.md": "Approved",
-      ...(record
-        ? { "findings-record.json": JSON.stringify(o.findings ?? { findings: [] }) }
-        : {}),
+      ...(record ? { "findings-record.json": JSON.stringify(o.findings ?? { findings: [] }) } : {}),
     };
     const piBin = join(dir, "fake-pi");
     writeFileSync(
