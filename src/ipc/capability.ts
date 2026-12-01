@@ -245,10 +245,11 @@ export class LaunchFiles {
     this.ttlMs = opts.ttlMs ?? LAUNCH_FILE_TTL_MS;
     this.now = opts.now ?? (() => Date.now());
     ensurePrivateDir(opts.capsDir);
-    this.purge();
   }
 
-  /** Delete whatever a previous daemon left behind: its workers died with it. */
+  /** Delete whatever a previous daemon left behind: its workers died with it.
+   * Only once this daemon owns the socket: until then the files may be a live
+   * daemon's, waiting for their panes. */
   purge(): void {
     for (const name of readdirSync(this.opts.capsDir)) {
       try {

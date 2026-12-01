@@ -466,6 +466,8 @@ export function buildWorkerWorld(o: WorkerWorldOptions): WorkerWorld {
           `workers: a worker's process is given the model env of ${cfg.github.secrets_dir}: ${modelNames.join(", ")}`,
         );
       await server.start();
+      // The socket is this daemon's: a launch file left in run/caps is a dead daemon's.
+      launchFiles.purge();
       // Whatever a previous daemon left: workers are reaped and their commands requeued before
       // any launch, and an operator's pi is ended and its lease freed once it is gone.
       const recovered = await supervisor.recover();

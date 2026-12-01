@@ -356,7 +356,9 @@ describe("launch files", () => {
     const first = new LaunchFiles({ capsDir: capsDirOf(state), store });
     const lf = first.create("c");
     first.dispose();
-    new LaunchFiles({ capsDir: capsDirOf(state), store });
+    const next = new LaunchFiles({ capsDir: capsDirOf(state), store });
+    expect(existsSync(lf.path)).toBe(true); // until this daemon owns the socket
+    next.purge();
     expect(existsSync(lf.path)).toBe(false);
   });
 

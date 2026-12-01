@@ -22,6 +22,8 @@ import { roundPostingKey } from "../src/posting-receipt.js";
 import { PiSessionManager } from "../src/sessions.js";
 import { StateStore } from "../src/state.js";
 import { PermitBroker } from "../src/ipc/permits.js";
+import { CapabilityStore, capsDirOf, socketPathOf } from "../src/ipc/capability.js";
+import { IpcServer } from "../src/ipc/server.js";
 import { WorkerSessionHost } from "../src/worker-session-host.js";
 import { CHECK_EVERY_MS, STATUS_FILE } from "../src/loginrefresh/refresher.js";
 import type { LoginRefreshFileStatus } from "../src/loginrefresh/types.js";
@@ -176,6 +178,32 @@ describe("the worker world", () => {
     await r.world.host.inject(7, "a wake").catch(() => {});
     expect(r.tmuxCalls.filter((c) => c.some((a) => /pr-\d+/.test(a)))).toEqual([]);
     expect(r.tmuxCalls.filter((c) => c.includes("new-session"))).toEqual([]);
+  });
+
+  // MUTATION: purge the caps dir in the LaunchFiles constructor again (src/ipc/capability.ts) — this fails
+  it("a second daemon leaves the live one's launch files alone: it clears them only once it owns the socket", async () => {
+    const state = join(dir, "root", "state"); // the rig's root
+    // The live daemon: its socket, and a pane's launch file it has not seen claimed yet.
+    const live = new IpcServer({
+      socketPath: socketPathOf(state),
+      capabilities: new CapabilityStore(),
+      commands: () => null,
+    });
+    await live.start();
+    const handoff = join(capsDirOf(state), "pane.cap");
+    mkdirSync(capsDirOf(state), { recursive: true, mode: 0o700 });
+    writeFileSync(handoff, "x", { mode: 0o600 });
+    try {
+      const r = rig(); // the second daemon's world, built over the same root
+      await expect(r.world.start()).rejects.toThrow(/already listening/);
+      expect(readdirSync(capsDirOf(state))).toEqual(["pane.cap"]);
+      // Once that daemon is gone, the next start owns the socket and clears what it left.
+      await live.stop();
+      await r.world.start();
+      expect(readdirSync(capsDirOf(state))).toEqual([]);
+    } finally {
+      await live.stop();
+    }
   });
 
   it("gives a worker the environment a tmux round's pi had, bar the names it does not use", () => {
