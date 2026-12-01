@@ -77,7 +77,7 @@ import {
 import { homedir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
-import { OPENVIKING_DEFAULTS, parseConfig } from "../../config.js";
+import { OPENVIKING_DEFAULTS, parseConfig, sandboxRoot as packageRoot } from "../../config.js";
 import { configHome, locateKeysFile, locateSecrets } from "../../install.js";
 import { tuiMemoryBaseUrl } from "../../tui/memoryurl.js";
 import { shellQuote } from "../../tui/remote.js";
@@ -646,6 +646,9 @@ function switchStillOff(ctx: StepContext): CheckResult {
 
 // ---- the step ---------------------------------------------------------------
 
+/** The two scripts, from `root`'s scripts/: the installed package's
+ * (`packageRoot`), which is not the compose project on a package-installed
+ * home. */
 function defaultLoaders(root: string): {
   provision: () => Promise<ProvisionModule>;
   matrix: () => Promise<MatrixModule>;
@@ -785,10 +788,18 @@ export function forwardFlags(ctx: StepContext): string {
  * flags. The engine listens on its own container's loopback (the compose
  * `memory` sidecar on the laptop route) and is never published. */
 function serverUnreachableDetail(ctx: StepContext, base: string, why: string): string {
-  const root = shellQuote(rootOf(ctx.adapters));
+  const stack = rootOf(ctx.adapters);
+  const root = shellQuote(stack);
   const flags = forwardFlags(ctx);
-  const cmd = (sub: string): string =>
-    `\`cd ${root} && node scripts/companion-memory-forward.mjs ${sub} ${flags}\``;
+  // Run from the stack root (the compose lookup in the flags needs it); the
+  // script is the installed package's, which a package-installed home keeps
+  // apart from its compose project.
+  const pkg = packageRoot();
+  const script =
+    resolve(pkg) === resolve(stack)
+      ? "scripts/companion-memory-forward.mjs"
+      : shellQuote(join(pkg, "scripts", "companion-memory-forward.mjs"));
+  const cmd = (sub: string): string => `\`cd ${root} && node ${script} ${sub} ${flags}\``;
   if (topologyOf(ctx.choices) !== "vm")
     return (
       `no OpenViking answering at ${base} (${why}). The root key is in place, which is what the daemon needs at boot. ` +
@@ -990,8 +1001,8 @@ export function memoryStep(opts: MemoryStepOptions = {}): OnboardingStep {
     return read(answer);
   };
 
-  const loaders = (ctx: StepContext) => {
-    const fallback = defaultLoaders(rootOf(ctx.adapters));
+  const loaders = () => {
+    const fallback = defaultLoaders(packageRoot());
     return {
       provision: opts.loadProvision ?? fallback.provision,
       matrix: opts.loadMatrix ?? fallback.matrix,
@@ -1074,7 +1085,7 @@ export function memoryStep(opts: MemoryStepOptions = {}): OnboardingStep {
         // --- phase A: the root key (offline; needed before the daemon boots) ---
         const rootPath = join(secretsDir, names.root);
         let rootKey = readSecretFile(rootPath);
-        const { provision, matrix } = loaders(ctx);
+        const { provision, matrix } = loaders();
         let prov: ProvisionModule;
         try {
           prov = await provision();
@@ -1321,7 +1332,7 @@ export function memoryStep(opts: MemoryStepOptions = {}): OnboardingStep {
         });
         return { ok: false, checks };
       }
-      const { matrix } = loaders(ctx);
+      const { matrix } = loaders();
       checks.push(
         ...(await matrixChecks(
           matrix,
@@ -1355,7 +1366,7 @@ export function memoryStep(opts: MemoryStepOptions = {}): OnboardingStep {
     try {
       forward = await open({
         baseUrl: resolvePaths(opts, ctx).base,
-        repoRoot: rootOf(ctx.adapters),
+        repoRoot: packageRoot(),
         container: facts.memoryContainer,
         sudoDocker: facts.sudo,
         log: (line) => ctx.adapters.log?.(line),

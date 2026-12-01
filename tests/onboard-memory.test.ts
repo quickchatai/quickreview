@@ -30,7 +30,7 @@ import {
   mkdirSync,
 } from "node:fs";
 import { createHash } from "node:crypto";
-import { parseConfig } from "../src/config.js";
+import { parseConfig, sandboxRoot } from "../src/config.js";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -80,6 +80,10 @@ const provisionModule =
   };
 const matrixModule =
   (await import("../scripts/companion-memory-forward.mjs")) as unknown as MatrixModule;
+
+/** The forward script as the step prints it: the package's, since the test's
+ * stack root is a temp dir apart from the package. */
+const FORWARD_SCRIPT = join(sandboxRoot(), "scripts", "companion-memory-forward.mjs");
 
 let root: string;
 let stateDir: string;
@@ -1190,9 +1194,11 @@ describe("reaching the server", () => {
     const detail = detailOf(result, "memory-server")?.detail ?? "";
     expect(detail).toMatch(/memory forward/);
     // The wizard opens its own forward on this route; the command is for one
-    // that stays up outside it.
+    // that stays up outside it: run from the stack root, the package's script
+    // (a package-installed home keeps scripts/ apart from its compose project).
+    // MUTATION: print `node scripts/companion-memory-forward.mjs` whatever the package root — this fails.
     expect(detail).toContain(
-      `cd ${dirname(stateDir)} && node scripts/companion-memory-forward.mjs install --local`,
+      `cd ${dirname(stateDir)} && node ${FORWARD_SCRIPT} install --local`,
     );
     expect(detail).toContain(`--container "$(sudo docker compose ps --format '{{.Name}}' memory)"`);
   });
@@ -1213,7 +1219,7 @@ describe("reaching the server", () => {
     const detail = report.checks.find((c) => c.name === "memory-server")?.detail ?? "";
     for (const sub of ["run", "install"])
       expect(detail).toContain(
-        `node scripts/companion-memory-forward.mjs ${sub} --ssh-host review-box --container my-reviewer --no-sudo`,
+        `node ${FORWARD_SCRIPT} ${sub} --ssh-host review-box --container my-reviewer --no-sudo`,
       );
     // No other host is ever named — the script's own default included.
     expect(detail.match(/--ssh-host \S+/g)).toEqual([
@@ -1529,5 +1535,32 @@ describe("the key file stays out of the shared login mount", () => {
     writeFileSync(join(dirname(stateDir), ".env"), "QCR_PI_LOGIN_DIR=qcr-login\n");
     const result = await runStep(engineWith(fakeServer().fetchFn));
     expect(result.failures).toEqual([]);
+  });
+});
+
+describe("the scripts come from the installed package, not the compose project", () => {
+  // A package-installed home runs its compose project apart from the package
+  // (the state home's stack/), so scripts/ is only in the package. Here the
+  // stack root is a temp dir with no scripts/ at all.
+  it("loads the provisioning script from the package when none is injected", async () => {
+    // MUTATION: defaultLoaders(rootOf(ctx.adapters)) — this fails.
+    const result = await runStep(
+      engineWith(fakeServer({ unreachable: true }).fetchFn, { loadProvision: undefined }),
+    );
+    expect(detailOf(result, "provisioning-machinery")).toBeUndefined();
+    expect(detailOf(result, "root-key")?.ok).toBe(true);
+  });
+
+  it("opens the step's memory forward from the package's scripts", async () => {
+    const roots: string[] = [];
+    const a: OnboardAdapters = {
+      ...adapters(fakeServer().fetchFn),
+      memoryForward: async (req) => {
+        roots.push(req.repoRoot);
+        return { started: true, detail: "opened", stop: () => {} };
+      },
+    };
+    await new OnboardingEngine([memoryStep(stepOptions())], a).runStep(MEMORY_STEP_ID);
+    expect(roots).toEqual([sandboxRoot()]);
   });
 });
