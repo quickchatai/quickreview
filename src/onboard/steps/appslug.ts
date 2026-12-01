@@ -224,8 +224,7 @@ export function appSlugStep(opts: AppSlugStepOptions = {}): OnboardingStep {
     // restart is kept in the step's data and in the marker file, and paid by
     // the next run, never forgotten because the edits came back empty.
     const marker = restartOwedMarker(ctx.adapters.paths.stateDir);
-    let restartOwed =
-      edits.length > 0 || ctx.data[RESTART_OWED_KEY] === true || existsSync(marker);
+    let restartOwed = edits.length > 0 || ctx.data[RESTART_OWED_KEY] === true || existsSync(marker);
     if (write && restartOwed) {
       const delivery = await deliverConfigChange(
         ctx,
