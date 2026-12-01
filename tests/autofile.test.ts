@@ -2,6 +2,7 @@
 // tracker: id claim via exclusive create, the two dedup guards (the
 // entry's own `filed=` tag and the ticket-side Memory-key stamp), actor
 // qcr-tui, never-throws contract.
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -152,6 +153,34 @@ describe("autofile", () => {
     const b = entry({ text: "#bug the head drops its last line" });
     expect(memoryKey(a)).not.toBe(memoryKey(b));
     expect(memoryKey(entry({ text: `#pinned ${a.text}`, pinned: true }))).toBe(memoryKey(a));
+  });
+
+  // Tickets filed before the identity key dropped `#pinned` from the header
+  // only carry a key that also dropped it from the prose. A defect whose
+  // stamp was refused is still recognised by that key. MUTATION: check only
+  // `memoryKey(e)` against the scanned tickets — a second ticket is filed.
+  it("a ticket filed under the earlier key rule still holds the dedup for a #pinned in the prose", async () => {
+    const e = entry({ text: "#bug the #pinned head drops its last line on reload." });
+    // The earlier rule, spelled out: every standalone `#pinned` removed.
+    const earlier = `sha1:${createHash("sha1")
+      .update(
+        e.text
+          .replace(/(^|\s)#pinned(?=\s|$)/g, "$1")
+          .replace(/\s+/g, " ")
+          .trim(),
+        "utf8",
+      )
+      .digest("hex")
+      .slice(0, 16)}`;
+    expect(earlier).not.toBe(memoryKey(e));
+    const tickets = join(root, "efforts/review-sandbox/tickets");
+    writeFileSync(
+      join(tickets, "FT-0132-the-head-drops.md"),
+      `# Auto-filed defect: the head drops\n\nId: FT-0132\n\nMemory-key: ${earlier}\n\n## Flagged entry\n\n${e.text}\n`,
+    );
+    const store = recordingStore(false);
+    expect(await autofileDefects(paths, [e], "2026-08-20T10:00:00Z", store)).toEqual([]);
+    expect(readdirSync(tickets)).toEqual(["FT-0132-the-head-drops.md"]);
   });
 
   // The stamp goes through the vocabulary's one header editor, so the body
