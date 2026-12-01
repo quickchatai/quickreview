@@ -68,7 +68,7 @@ import { archivedEventTotal } from "./rows.js";
 // come back; its session is born anyway, and the receipt guard keeps the
 // archived window unknown).
 import { statfs as fsStatfs } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { performance } from "node:perf_hooks";
 import type { ArchiveConfig } from "../config.js";
 import type { FileOutcome } from "../improvements.js";
@@ -106,7 +106,14 @@ import {
   restoreTargets,
   type RestoreResult,
 } from "./restore.js";
-import { archiveRow, bumpMark, inFlightRows, markNumber, reopenedRows } from "./rows.js";
+import {
+  archiveRow,
+  bumpMark,
+  inFlightRows,
+  markNumber,
+  reopenedRows,
+  type ArchiveRow,
+} from "./rows.js";
 import { SEAL_PROBLEMS, recoverSeals, sealDue, type SealResult } from "./seal.js";
 import {
   OPERATOR_WAIT_MS,
@@ -397,15 +404,15 @@ export class Archiver {
   /** Why a planned PR was not archived when its pass ran (its fresh
    * eligibility, an unreadable manifest, …). */
   private readonly fileHeld = new Map<number, string>();
-  /** Restores started by a birth, by PR: shared by every caller, each waiting
-   * until the flight's own deadline. */
+  /** PRs whose last pass stopped at one file too large for the archive mount:
+   * queued after every other PR, across plans, until a pass archives them. */
+  private readonly waitingForRoom = new Set<number>();
+  /** Restores running, by PR — started by a birth, the operator or a tick:
+   * shared by every caller, each waiting until the flight's own deadline. */
   private readonly restoring = new Map<
     number,
     { promise: Promise<RestoreResult | null>; deadline: number }
   >();
-  /** When each PR's last restore attempt ran (ms) — a failed one is retried
-   * only after RESTORE_RETRY_MS. */
-  private readonly restoreAttempted = new Map<number, number>();
   /** The disk-low incident: when its wake last fired, and the archive-mount
    * free space it needs to be over (the headroom plus the largest file that
    * did not fit in it). */
@@ -834,15 +841,18 @@ export class Archiver {
         this.log(`archive: beforeBirth could not read pr-${pr}'s archive row`, err);
         return;
       }
-      if (row.state === "restore_failed" && !this.restoreRetryDue(pr)) return;
+      if (row.state === "restore_failed" && !this.restoreRetryDue(row)) return;
       flight = this.startRestore(pr);
     }
     await waitAtMost(flight.promise, flight.deadline - performance.now());
   }
 
-  private restoreRetryDue(pr: number): boolean {
-    const last = this.restoreAttempted.get(pr);
-    return last === undefined || this.now().getTime() - last >= RESTORE_RETRY_MS;
+  /** Is a `restore_failed` row's retry due? Its `updated_at` is when the
+   * restore failed — on the row, so the spacing outlives a daemon restart. An
+   * unreadable time is due. */
+  private restoreRetryDue(row: ArchiveRow): boolean {
+    const failedAt = Date.parse(row.updated_at);
+    return !Number.isFinite(failedAt) || this.now().getTime() - failedAt >= RESTORE_RETRY_MS;
   }
 
   /** The daemon's load reading; a reader that throws is UNKNOWN (undefined),
@@ -864,17 +874,20 @@ export class Archiver {
     });
   }
 
-  /** Room for a restored file of `bytes` on the LIVE (state) mount, plus the
-   * headroom (§7.7): null = room; `disk_low`, or `disk_unknown` when statfs
-   * failed — never a guess. */
-  private async liveRoomFor(bytes: number): Promise<"disk_low" | "disk_unknown" | null> {
+  /** Room for a restored file of `bytes` on the mount its `target` lands on,
+   * plus the headroom (§7.7): null = room; `disk_low`, or `disk_unknown` when
+   * statfs failed — never a guess. */
+  private async liveRoomFor(
+    bytes: number,
+    target: string,
+  ): Promise<"disk_low" | "disk_unknown" | null> {
     const statfs = this.deps.statfs ?? ((p: string) => fsStatfs(p));
     let free: number;
     try {
-      free = await freeBytes(join(this.deps.root, "state"), statfs);
+      free = await freeBytes(dirname(target), statfs);
     } catch (err) {
       this.log(
-        "archive: statfs of the live mount failed before a restored file — disk UNKNOWN",
+        `archive: statfs of ${dirname(target)} failed before a restored file — disk UNKNOWN`,
         err,
       );
       return "disk_unknown";
@@ -915,7 +928,6 @@ export class Archiver {
 
   /** One restore; the mutex is held by the caller. */
   private async restoreOne(pr: number, trigger: "reopen" | "operator"): Promise<RestoreResult> {
-    this.restoreAttempted.set(pr, this.now().getTime());
     const r = await restorePr(
       {
         store: this.deps.store,
@@ -925,7 +937,7 @@ export class Archiver {
         bytesPerS: this.policy.maxBytesPerS,
         signal: this.abort.signal,
         log: this.log,
-        roomFor: (bytes) => this.liveRoomFor(bytes),
+        roomFor: (bytes, target) => this.liveRoomFor(bytes, target),
         ...(this.deps.step ? { step: this.deps.step } : {}),
       },
       pr,
@@ -968,7 +980,7 @@ export class Archiver {
       // A birth's (or the operator's) restore waiting with priority goes
       // first: the rest are the next tick's.
       if (this.interruption()) return;
-      if (row.state === "restore_failed" && !this.restoreRetryDue(row.pr)) continue;
+      if (row.state === "restore_failed" && !this.restoreRetryDue(row)) continue;
       // A drain never holds a restore (§10); a stalled loop or a starved CPU
       // does — the tick's restores wait for the next tick (a birth's own
       // restore is not held: the birth is waiting on it).
@@ -977,11 +989,21 @@ export class Archiver {
         this.log(`archive: the restores wait for the next tick — ${load}`);
         return;
       }
+      // Registered as the PR's flight while it runs: a birth or the
+      // operator's verb arriving meanwhile joins it.
+      const run = this.restoreOne(row.pr, "reopen");
+      const flight = {
+        promise: run.catch(() => null),
+        deadline: performance.now() + (this.deps.restoreWaitMs ?? RESTORE_WAIT_MS),
+      };
+      this.restoring.set(row.pr, flight);
       try {
-        await this.restoreOne(row.pr, "reopen");
+        await run;
       } catch (err) {
         if (this.abort.signal.aborted) throw err;
         this.log(`archive: pr-${row.pr} restore threw`, err);
+      } finally {
+        if (this.restoring.get(row.pr) === flight) this.restoring.delete(row.pr);
       }
     }
   }
@@ -1122,11 +1144,15 @@ export class Archiver {
       return { failure: null, hold: null };
     }
     const plan = this.plan;
-    const queue = plan
-      ? [...plan.candidates.map((c) => c.pr), ...plan.empty].filter(
-          (pr) => !this.doneSincePlan.has(pr),
-        )
-      : [];
+    const offered = plan ? [...plan.candidates.map((c) => c.pr), ...plan.empty] : [];
+    const inPlan = new Set(offered);
+    for (const pr of this.waitingForRoom) if (!inPlan.has(pr)) this.waitingForRoom.delete(pr);
+    const open = offered.filter((pr) => !this.doneSincePlan.has(pr));
+    // A PR waiting for room for one large file goes after every other PR.
+    const queue = [
+      ...open.filter((pr) => !this.waitingForRoom.has(pr)),
+      ...open.filter((pr) => this.waitingForRoom.has(pr)),
+    ];
     if (queue.length === 0) {
       this.files = blank("none", null);
       return { failure: null, hold: null };
@@ -1157,8 +1183,7 @@ export class Archiver {
       }
       const stop = this.fileStop(at);
       if (stop) {
-        run.outcome =
-          stop === "budget" ? "budget" : stop === "restore_pending" ? "yielded" : "held";
+        run.outcome = phaseOutcomeOf(stop);
         run.held_reason = stop;
         if (isHoldReason(stop)) hold = stop;
         break;
@@ -1210,6 +1235,7 @@ export class Archiver {
         run.prs_archived += 1;
         this.doneSincePlan.add(pr);
         this.fileHeld.delete(pr);
+        this.waitingForRoom.delete(pr);
         const plannedPr = plan?.candidates.find((c) => c.pr === pr);
         this.filesSincePlan.prs += 1;
         this.filesSincePlan.bytes += plannedPr?.bytes ?? 0;
@@ -1236,24 +1262,21 @@ export class Archiver {
         run.prs_partial += 1;
         this.fileHeld.set(pr, "disk_low");
         this.doneSincePlan.add(pr);
+        this.waitingForRoom.add(pr);
       } else {
         run.prs_partial += 1;
-        // Stopped by the tick (budget, a hold, a restore): resumed next tick.
-        // Stopped by the PR itself (a verify failure, a changed source): the
-        // next plan offers it again.
-        if (
-          !["budget", "stopping", "restore_pending"].includes(r.reason ?? "") &&
-          !isHoldReason(r.reason ?? "")
-        ) {
-          this.fileHeld.set(pr, r.reason ?? "incomplete");
-          this.doneSincePlan.add(pr);
-        }
-        if (r.reason && isHoldReason(r.reason)) {
-          hold = r.reason;
-          run.outcome = "held";
-          run.held_reason = r.reason;
+        // Stopped by the tick (budget, a hold, a restore): the phase ends
+        // here and the PR is resumed next tick. Stopped by the PR itself (a
+        // verify failure, a changed source): the next plan offers it again.
+        const reason = r.reason ?? "";
+        if (isTickStop(reason) || isHoldReason(reason)) {
+          run.outcome = phaseOutcomeOf(reason);
+          run.held_reason = reason;
+          if (isHoldReason(reason)) hold = reason;
           break;
         }
+        this.fileHeld.set(pr, r.reason ?? "incomplete");
+        this.doneSincePlan.add(pr);
       }
       await yieldToLoop();
     }
@@ -1758,7 +1781,14 @@ export class Archiver {
         retentionMs: this.policy.liveRetentionMs,
         remove: on,
         signal: this.abort.signal,
+        interrupted: () => this.interruption() !== null,
       });
+      if (r.interrupted) {
+        // Ended at a file boundary for a restore (or a stop): its partial
+        // figures are not published, and the next tick sweeps again.
+        this.log("archive: worker-log sweep yielded at a file boundary — it runs again next tick");
+        return;
+      }
       this.liveSweptAtMs = nowMs;
       const cap = this.policy.liveCapBytes;
       const over = overLiveCap(r.bytes_after, cap);
@@ -1817,11 +1847,14 @@ export class Archiver {
     let freelist: number | null = null;
     let verifyFailures: number | null = null;
     try {
+      // `prs` counts the PRs a pass has completed; the files and bytes are
+      // what every PR's archive holds, a PR still `archiving` included.
       const prs = db
         .prepare(
-          `SELECT COUNT(*) AS prs, COALESCE(SUM(transcript_files + state_files), 0) AS files,
+          `SELECT COALESCE(SUM(CASE WHEN archived_at IS NOT NULL THEN 1 ELSE 0 END), 0) AS prs,
+                  COALESCE(SUM(transcript_files + state_files), 0) AS files,
                   COALESCE(SUM(bytes_in), 0) AS bytes_in, COALESCE(SUM(bytes_out), 0) AS bytes_out
-             FROM archive_prs WHERE archived_at IS NOT NULL`,
+             FROM archive_prs`,
         )
         .get() as { prs: number; files: number; bytes_in: number; bytes_out: number };
       totals = {
@@ -1949,6 +1982,15 @@ const HOLD_REASONS: ReadonlySet<string> = new Set([
   "disk_unknown",
 ]);
 const isHoldReason = (r: string): r is ArchiveHoldReason => HOLD_REASONS.has(r);
+
+/** The stops that belong to the tick, not to a PR: the budget, the archiver
+ * stopping, a restore waiting for the mutex. */
+const isTickStop = (r: string): boolean =>
+  r === "budget" || r === "stopping" || r === "restore_pending";
+
+/** The file phase's outcome for the reason it stopped. */
+const phaseOutcomeOf = (stop: string): string =>
+  stop === "budget" ? "budget" : stop === "restore_pending" ? "yielded" : "held";
 
 /** Wait for `p`, but never longer than `ms` (a real, unref'd timer). */
 async function waitAtMost(p: Promise<unknown>, ms: number): Promise<void> {

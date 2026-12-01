@@ -45,6 +45,9 @@ export interface LiveSweepResult {
   manifest_unreadable: number[];
   /** Why each of those manifests could not be read, by PR number. */
   manifest_errors: Record<string, string>;
+  /** The pass ended at an `interrupted` boundary: its figures cover only what
+   * it reached (what it removed stays removed). */
+  interrupted?: boolean;
 }
 
 export interface LiveSweepOptions {
@@ -54,6 +57,8 @@ export interface LiveSweepOptions {
   /** Remove what retention allows (mode `on`); false only measures. */
   remove: boolean;
   signal?: AbortSignal;
+  /** Asked before each PR dir and each file: true ends the pass there. */
+  interrupted?: () => boolean;
 }
 
 interface Found {
@@ -63,13 +68,19 @@ interface Found {
   id: FileIdentity;
 }
 
-/** The files of one `pr-<n>` dir, with their identities. */
-async function filesOf(prDir: string, signal?: AbortSignal): Promise<Found[]> {
+/** The files of one `pr-<n>` dir, with their identities; null when `cut`
+ * answered true before a file. */
+async function filesOf(
+  prDir: string,
+  cut: () => boolean,
+  signal?: AbortSignal,
+): Promise<Found[] | null> {
   const paths: string[] = [];
   await walkFiles(prDir, paths, signal);
   const out: Found[] = [];
   for (const path of paths) {
     signal?.throwIfAborted();
+    if (cut()) return null;
     const id = await identityOf(path);
     if (id) out.push({ path, group: relative(prDir, path).split("/")[0]!, id });
     await yieldToLoop();
@@ -107,13 +118,19 @@ export async function sweepLiveTrees(o: LiveSweepOptions): Promise<LiveSweepResu
     manifest_errors: {},
   };
   const unreadable = new Set<number>();
-  for (const [, tree] of LIVE_TREES) {
+  const cut = (): boolean => {
+    if (!res.interrupted && o.interrupted?.()) res.interrupted = true;
+    return res.interrupted === true;
+  };
+  trees: for (const [, tree] of LIVE_TREES) {
     const treeDir = join(o.root, "state", tree);
     for (const e of await listDir(treeDir)) {
       o.signal?.throwIfAborted();
+      if (cut()) break trees;
       if (!e.isDirectory()) continue;
       const prDir = join(treeDir, e.name);
-      const found = await filesOf(prDir, o.signal);
+      const found = await filesOf(prDir, cut, o.signal);
+      if (found === null) break trees;
       for (const f of found) {
         res.bytes += f.id.size;
         res.files += 1;
@@ -139,6 +156,7 @@ export async function sweepLiveTrees(o: LiveSweepOptions): Promise<LiveSweepResu
       }
       for (const f of expired) {
         o.signal?.throwIfAborted();
+        if (cut()) break;
         const rec = held?.get(relative(o.root, f.path));
         const archived =
           archiveDir !== null &&
@@ -168,6 +186,7 @@ export async function sweepLiveTrees(o: LiveSweepOptions): Promise<LiveSweepResu
         await walkFiles(prDir, [], o.signal, dirs);
         await pruneEmpty([...dirs, prDir]);
       }
+      if (res.interrupted) break trees;
     }
   }
   res.bytes_after = res.bytes - res.removed_bytes;

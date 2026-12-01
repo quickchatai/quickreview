@@ -70,11 +70,12 @@ export interface RestoreDeps {
   bytesPerS: number;
   signal?: AbortSignal;
   log: (msg: string, extra?: unknown) => void;
-  /** Room on the LIVE (state) mount for a file of `bytes` plus the headroom
-   * (§7.7): null = room; otherwise why not (`disk_low`, `disk_unknown`). A
-   * refusal stops the restore as a failure — nothing is written onto a mount
-   * short of its headroom. Absent = not checked (a direct test call). */
-  roomFor?: (bytes: number) => Promise<string | null>;
+  /** Room for a file of `bytes` plus the headroom (§7.7) on the mount its
+   * live `target` path lands on: null = room; otherwise why not (`disk_low`,
+   * `disk_unknown`). A refusal stops the restore as a failure — nothing is
+   * written onto a mount short of its headroom. Absent = not checked (a
+   * direct test call). */
+  roomFor?: (bytes: number, target: string) => Promise<string | null>;
   step?: StepFn;
 }
 
@@ -196,9 +197,9 @@ export async function restorePr(
         } else out.liveDiffers.push(r.source);
         continue;
       }
-      // Room on the live mount first (§7.7, §8.4): short of it, nothing more
-      // is written and the restore is a failure (the guard stays armed).
-      const room = deps.roomFor ? await deps.roomFor(r.bytes) : null;
+      // Room on the target's mount first (§7.7, §8.4): short of it, nothing
+      // more is written and the restore is a failure (the guard stays armed).
+      const room = deps.roomFor ? await deps.roomFor(r.bytes, target) : null;
       if (room !== null) {
         diskStop = room;
         failed.push({ source: r.source, error: `${room} — not written` });
