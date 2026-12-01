@@ -278,6 +278,21 @@ describe("preview", () => {
       ok: false,
       why: "no model credential: sign in to a model provider (qcr login), then review again",
     });
+    // A priced preview that names a refusal: a start would be refused, so it
+    // is no quote whatever its price.
+    // MUTATION: read the refusal only under an `unknown` basis again
+    // (src/home/reviews.ts parsePreview) - the price is offered and the start
+    // then refused, and this fails.
+    expect(
+      await previewOf({
+        ...PLAN,
+        model: { spec: "alpha/measured-model" },
+        price_basis: "measured",
+        estimate_usd: 1.5,
+        cap_usd: 3,
+        refusal: { code: "login-too-short", text: "the beta login is too short: sign in again" },
+      }),
+    ).toEqual({ ok: false, why: "the beta login is too short: sign in again" });
     // a basis that has an estimate, and none given
     expect(
       await previewOf({ ...PLAN, price_basis: "measured", estimate_usd: null, cap_usd: null }),
@@ -391,6 +406,49 @@ describe("start, status and stop over the registry", () => {
       },
       errors: [],
     });
+  });
+
+  // MUTATION: read only the result's `findings` in parseRunStatus
+  // (src/home/reviews.ts) - a re-review that found nothing new reads clean
+  // while its earlier findings are still open, and this fails.
+  it("a re-review's findings are its new ones and the earlier ones still open", async () => {
+    const r = rig();
+    const open = {
+      path: "src/a.ts",
+      line: 9,
+      severity: "P1",
+      title: "still broken",
+      lens: "pass-x--deep",
+      head_sha: "abc",
+    };
+    // a delta round that found nothing new
+    seedRun(r, "d1", {
+      exit: { code: 0, at: NOW - 1_000 },
+      result: { ...RESULT, findings: {}, still_open: [open] },
+    });
+    // a head unchanged since the last review: nothing reviewed, the rest still open
+    seedRun(r, "d2", {
+      pr: 4,
+      exit: { code: 0, at: NOW - 1_000 },
+      result: {
+        schema_version: 2,
+        ok: true,
+        unchanged: true,
+        cost_usd: 0,
+        still_open: [{ ...open, severity: null }],
+      },
+    });
+    const port = reviewsPort(r.deps);
+    const finding = { path: "src/a.ts", line: 9, title: "still broken", lens: "pass-x--deep" };
+    expect(value(await port.status("d1")).result?.findings).toEqual([
+      { ...finding, severity: "P1" },
+    ]);
+    expect(value(await port.status("d2")).result?.findings).toEqual([
+      { ...finding, severity: "P3" },
+    ]);
+    const m = value(await port.latest("acme/widgets"));
+    expect(m.get(3)).toMatchObject({ findings: 1, high: 1 });
+    expect(m.get(4)).toMatchObject({ findings: 1, high: 0 });
   });
 
   it("a failed run carries why; a stopped one reads stopped; an unknown id is unknown", async () => {

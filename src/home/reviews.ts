@@ -128,18 +128,19 @@ const BASES: readonly ReviewQuote["basis"][] = ["repo", "measured", "unpriced", 
  * basis: its estimate was the measured one). One without an estimate is a
  * quote only when it says why there is none: an unmeasured model, which a
  * spend limit holds, or one pi has no price for. A preview with no model
- * route is no quote: the review could not start, and the reason is the
- * preview's own refusal, in its words. Signing in is said only where it is
- * the cure: the refusal's code is `no-credential`, or an older reviewer
- * named no refusal (its only one then was a missing credential). */
+ * route, or one that names a refusal whatever its price (a pinned tier whose
+ * login cannot run here), is no quote: the review could not start, and the
+ * reason is the preview's own refusal, in its words. Signing in is said only
+ * where it is the cure: the refusal's code is `no-credential`, or an older
+ * reviewer named no refusal (its only one then was a missing credential). */
 export function parsePreview(o: Json | undefined): Outcome<{ quote: ReviewQuote }> {
   const p = obj(o?.["preview"]);
   const est = num(p?.["estimate_usd"]);
   const key = str(p?.["key"]);
   const said = str(p?.["price_basis"]);
   const basis = BASES.find((b) => b === said) ?? (est !== undefined ? "measured" : undefined);
-  if (o?.["ok"] === true && p !== undefined && said === "unknown") {
-    const refusal = obj(p["refusal"]);
+  const refusal = obj(p?.["refusal"]);
+  if (o?.["ok"] === true && p !== undefined && (said === "unknown" || refusal !== undefined)) {
     const words = str(refusal?.["text"]);
     return {
       ok: false,
@@ -206,6 +207,26 @@ export function parseFindings(groups: unknown): ReviewFinding[] {
   );
 }
 
+/** A result's earlier findings that are still open (`still_open`), which a
+ * re-review lists apart from its new ones. A severity it does not name reads
+ * P3, as the review state's open findings do. */
+export function parseStillOpen(list: unknown): ReviewFinding[] {
+  if (!Array.isArray(list)) return [];
+  return list.flatMap((f: unknown) => {
+    const x = obj(f);
+    if (x === undefined) return [];
+    return [
+      {
+        severity: str(x["severity"]) ?? "P3",
+        path: str(x["path"]) ?? null,
+        line: num(x["line"]) ?? null,
+        title: str(x["title"]) ?? "(untitled finding)",
+        lens: str(x["lens"]) ?? null,
+      },
+    ];
+  });
+}
+
 /** The PR a run reviews, from its target label (`PR owner/name#12`). */
 export function prOfTarget(target: string | undefined): { repo: string; pr: number } | null {
   const m = /^PR ([\w.-]+\/[\w.-]+)#(\d+)$/.exec(target ?? "");
@@ -270,7 +291,13 @@ export function parseRunStatus(v: Json, argv: readonly string[] = []): ReviewRun
     ...(state !== "running" && result !== undefined
       ? {
           result: {
-            findings: parseFindings(result["findings"]),
+            // what is open on the PR after the run: its new findings, then
+            // the earlier ones still open (a re-review that found nothing new
+            // is not clean while those are)
+            findings: [
+              ...parseFindings(result["findings"]),
+              ...parseStillOpen(result["still_open"]),
+            ],
             costUsd: num(result["cost_usd"]) ?? null,
             ...(str(result["post_ready"]) !== undefined
               ? { postFile: str(result["post_ready"])! }
