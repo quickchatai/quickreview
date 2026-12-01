@@ -881,6 +881,61 @@ describe("replay: cost first, subagents, side by side", () => {
     expect(run.state).toBe("capped");
   });
 
+  // A validation over no candidates makes no model call and costs nothing.
+  // MUTATION: reserve a validation's estimate whatever it reads in
+  // ReplayRunner.drive's lane — the free validations never start, the run
+  // ends capped with both sides incomplete, and this fails.
+  it("a validation with nothing to validate runs though the cap has no room for its estimate", async () => {
+    let n = 0;
+    let lensCases = 0;
+    let big = 0;
+    const called: string[] = [];
+    const rr = new ReplayRunner({
+      state: stateHomeFs(stateRoot()),
+      clock: () => now,
+      source: {
+        pr: async (k) => ({ ok: true, pr: pr(k) }),
+        open: () => ({ ok: true, tree: tree() }),
+      },
+      sides: (req) =>
+        replaySides(
+          {
+            root: sandbox,
+            env,
+            stateRoot: stateRoot(),
+            state: stateHomeFs(stateRoot()),
+            clock: () => now,
+          },
+          req,
+        ),
+      cases: () => ({
+        run: async (spec, _signal, onCost) => {
+          called.push(spec.agent);
+          // Every lens finds nothing; the last one spends nearly the cap.
+          const cost = ++n === lensCases ? big : 0.0001;
+          onCost?.(cost);
+          const lens = spec.agent.replace(/--.*$/, "");
+          return { ok: true, output: `FINDINGS ${lens} PR#7 @${HEAD}\nNONE`, cost_usd: cost };
+        },
+      }),
+      styleGuide: () => [],
+      concurrency: 1,
+    });
+    const p = previewOf(await rr.preview({ prs: [7], old: "none" }));
+    lensCases = p.cases.filter((c) => c.kind === "lens").length;
+    const validations = p.cases.filter((c) => c.kind === "validate");
+    expect(validations.length).toBeGreaterThan(0);
+    big = p.cap_usd - p.cases.filter((c) => c.kind === "lens").length * 0.0001 - 0.001;
+    expect(big + Math.min(...validations.map((v) => v.estimate_usd))).toBeGreaterThan(p.cap_usd);
+    const run = await ran(rr, p.key);
+    expect(called.some((a) => a.startsWith(`${VALIDATE_PASS}--`))).toBe(false);
+    expect(run.cases.filter((c) => c.kind === "validate").map((c) => c.status)).toEqual(
+      validations.map(() => "done"),
+    );
+    expect(run.state).toBe("complete");
+    expect(compareRun(run)[0]!.complete).toEqual({ old: true, new: true });
+  });
+
   it("stops HARD at the cap: what is in flight is aborted, the rest never starts", async () => {
     const calls: Call[] = [];
     const rr = runner(calls, () => 100); // every case costs far past any estimate

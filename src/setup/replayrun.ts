@@ -886,7 +886,12 @@ export class ReplayRunner {
       const lane = async (): Promise<void> => {
         while (next < list.length && !signal.aborted) {
           const job = list[next]!;
-          const est = job.state.estimate_usd;
+          // A validation with nothing to read makes no model call: it holds
+          // nothing of the cap.
+          const est =
+            job.state.kind === "validate" && readBy(run, job).candidates.length === 0
+              ? 0
+              : job.state.estimate_usd;
           // Not beside what is in flight: this lane stops, and another may
           // still take the case once those reservations settle. Only a case
           // no lane could take is a cap hit (below).
@@ -943,8 +948,9 @@ export class ReplayRunner {
     // A validation reads what its side's lenses found.
     let candidates: ReplayFinding[] = [];
     if (c.kind === "validate") {
-      const read = (job.reads ?? []).map((id) => run.cases.find((x) => x.id === id)!);
-      candidates = read.flatMap((x) => x.findings ?? []);
+      const got = readBy(run, job);
+      const read = got.read;
+      candidates = got.candidates;
       if (read.some((x) => x.status !== "done")) {
         run.problems.push(
           `${c.id}: the validator reads only what finished — ${read
@@ -1061,6 +1067,15 @@ export class ReplayRunner {
       this.ports.log?.(`setup: could not record replay ${run.id}: ${clean(err)}`);
     }
   }
+}
+
+/** The cases a validation reads and the findings they answered with. */
+function readBy(
+  run: ReplayRun,
+  job: CaseJob,
+): { read: ReplayCaseState[]; candidates: ReplayFinding[] } {
+  const read = (job.reads ?? []).map((id) => run.cases.find((x) => x.id === id)!);
+  return { read, candidates: read.flatMap((x) => x.findings ?? []) };
 }
 
 /** The hard stop a replay estimate gets — the preview's and the run's. */
