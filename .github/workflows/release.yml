@@ -20,8 +20,10 @@
 # version (the image's own `version --json`). Each is one multi-arch index
 # over linux/amd64 and linux/arm64. Each architecture is also pushed under
 # <version>-amd64 and <version>-arm64 so the index can be assembled from
-# digests; those are plumbing, not tags to pin. No image has a `latest` tag, and the floating
-# v1 major tag of the Action is moved by hand, not by this workflow.
+# digests; those are plumbing, not tags to pin. No image has a `latest` tag
+# (the host wrapper's `qcr update` follows GitHub's latest release, which
+# attach-manifest creates), and the floating v1 major tag of the Action is
+# moved by hand, not by this workflow.
 #
 # The npm packages: @quickchatai/pi-quickreview (packages/pi-plugin, the core
 # and the pi plugin) and @quickchatai/quickreview (the root, the qcr app),

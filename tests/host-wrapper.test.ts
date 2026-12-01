@@ -17,7 +17,10 @@
 //     the uid split, the others as the caller; a bare qcr is the home;
 //     home/tui/open/login/debug get a
 //     terminal; a scan runs in the foreground inside the sandbox marker;
-//   - update: repins the file; the once-a-day notice never fires in CI.
+//   - update: repins the file to GitHub's latest release (a fake `curl`
+//     answers for GitHub), never to a `latest` image tag, which the release
+//     never pushes; the once-a-day notice compares versions the same way and
+//     never fires in CI.
 import { afterEach, describe, expect, it } from "vitest";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
@@ -93,13 +96,6 @@ case "$1" in
     esac
     exit 0
     ;;
-  manifest)
-    case "$3" in
-      *:latest) printf '%s' "\${FAKE_LATEST-same}" ;;
-      *) printf '%s' "\${FAKE_MINE-same}" ;;
-    esac
-    exit 0
-    ;;
   run)
     case " $* " in
       *" cli companion plan "*)
@@ -162,6 +158,21 @@ case " $* " in
 esac
 exit "\${FAKE_RC-0}"
 `;
+// A curl that stands in for GitHub's API: it logs its call the way the docker
+// above does (`curl` first) and answers a latest-release request with
+// FAKE_RELEASE's tag (default 2.0.0); FAKE_CURL_FAIL fails it as an HTTP error.
+const FAKE_CURL = `#!/bin/sh
+dir="$FAKE_DIR/calls"
+mkdir -p "$dir"
+n=$(ls "$dir" | grep -c '^[0-9]*$')
+f="$dir/$(printf '%03d' "$n")"
+{ echo curl; for a in "$@"; do printf '%s\\n' "$a"; done; } > "$f"
+[ -z "\${FAKE_CURL_FAIL-}" ] || exit 22
+case "$*" in
+  *"/releases/latest"*) printf '{\\n  "url": "x",\\n  "tag_name": "v%s",\\n  "prerelease": false\\n}\\n' "\${FAKE_RELEASE-2.0.0}" ;;
+  *) exit 22 ;;
+esac
+`;
 const FAKE_GH = `#!/bin/sh
 [ "$1 $2" = "auth token" ] || exit 2
 [ -n "\${FAKE_GH_TOKEN-}" ] || exit 1
@@ -221,6 +232,7 @@ function rig(): Rig {
   chmodSync(join(dir, "run"), 0o700);
   writeFileSync(join(bin, "docker"), FAKE_DOCKER, { mode: 0o755 });
   writeFileSync(join(bin, "gh"), FAKE_GH, { mode: 0o755 });
+  writeFileSync(join(bin, "curl"), FAKE_CURL, { mode: 0o755 });
   // what `qcr companion plan` prints for this HOME, from the real planner
   writeFileSync(
     join(dir, "plan.txt"),
@@ -1192,24 +1204,46 @@ describe("the TUI and its companion", () => {
 // ---- update and the notice -------------------------------------------------------
 
 describe("qcr update", () => {
-  it("pulls the newest, repins the file and keeps it executable", () => {
+  // GitHub's latest release of the repository the image comes from
+  const LATEST_RELEASE = `https://api.github.com/repos/${REPO.slice("ghcr.io/".length)}/releases/latest`;
+
+  // MUTATION: pull `$repo:latest` again for a bare update — this fails.
+  it("pulls the newest release, repins the file and keeps it executable", () => {
     const r = rig();
-    const out = r.run(["update"]);
+    const out = r.run(["update"], { env: { FAKE_RELEASE: "2.0.1" } });
     expect(out.status, out.stderr).toBe(0);
-    expect(out.stderr).toContain(`now pinned to ${REPO}:2.0.0`);
-    expect(readFileSync(r.wrapper, "utf8")).toContain(`# repinned ${REPO}:2.0.0`);
+    expect(out.stderr).toContain(`now pinned to ${REPO}:2.0.1`);
+    expect(readFileSync(r.wrapper, "utf8")).toContain(`# repinned ${REPO}:2.0.1`);
     expect(statSync(r.wrapper).mode & 0o111).not.toBe(0);
-    const verbs = r.calls().map((c) => c[0]);
-    expect(verbs[0]).toBe("pull");
-    expect(r.calls()[0]).toEqual(["pull", `${REPO}:latest`]);
+    const [ask, pull] = r.calls();
+    expect(ask![0]).toBe("curl");
+    expect(ask!.at(-1)).toBe(LATEST_RELEASE);
+    expect(pull).toEqual(["pull", `${REPO}:2.0.1`]);
+    // no image is ever asked for by a `latest` tag: the release pushes none
+    expect(r.calls().flat().join("\n")).not.toContain(":latest");
     // the new image writes its own wrapper, named to itself, as the caller
     const install = r.calls().find((c) => c.includes("install"))!;
-    expect(envs(install)).toContain(`QCR_IMAGE=${REPO}:2.0.0`);
+    expect(envs(install)).toContain(`QCR_IMAGE=${REPO}:2.0.1`);
     expect(install.join(" ")).toContain(`--user ${process.getuid?.()}:${process.getgid?.()}`);
     expect(install.join("\n")).not.toContain(TOKEN);
   });
 
-  it("takes an explicit version", () => {
+  it("takes `latest` as the newest release too", () => {
+    const r = rig();
+    expect(r.run(["update", "latest"], { env: { FAKE_RELEASE: "2.0.1" } }).status).toBe(0);
+    expect(r.calls()[1]).toEqual(["pull", `${REPO}:2.0.1`]);
+  });
+
+  it("says how to name the version when the newest release cannot be read, and pulls nothing", () => {
+    const r = rig();
+    const out = r.run(["update"], { env: { FAKE_CURL_FAIL: "1" } });
+    expect(out.status).toBe(1);
+    expect(out.stderr).toContain("qcr update <version>");
+    expect(r.calls().filter((c) => c[0] !== "curl")).toEqual([]);
+    expect(readFileSync(r.wrapper, "utf8")).not.toContain("# repinned");
+  });
+
+  it("takes an explicit version, and asks GitHub nothing", () => {
     const r = rig();
     expect(r.run(["update", "1.9.0"]).status).toBe(0);
     expect(readFileSync(r.wrapper, "utf8")).toContain(`# repinned ${REPO}:1.9.0`);
@@ -1225,49 +1259,63 @@ describe("qcr update", () => {
 });
 
 describe("the update notice", () => {
-  const NEWER = { FAKE_MINE: "old", FAKE_LATEST: "new", QCR_NOTICE_ANYWHERE: "1" };
-  const manifestCalls = (r: Rig): number => r.calls().filter((c) => c[0] === "manifest").length;
+  const NEWER = { FAKE_RELEASE: "99.0.0", QCR_NOTICE_ANYWHERE: "1" };
+  const lookups = (r: Rig): number => r.calls().filter((c) => c[0] === "curl").length;
 
-  it("appears once a day when a newer image exists", () => {
+  // MUTATION: compare against `docker manifest inspect "$repo:latest"` again —
+  // the fake docker knows no `manifest` and this fails.
+  it("appears once a day when a newer release exists", () => {
     const r = rig();
     const first = r.run(["review"], { env: NEWER });
-    expect(first.stderr).toContain("a newer qcr image is available");
+    expect(first.stderr).toContain(
+      `a newer qcr image is available (99.0.0, this is ${PKG.version})`,
+    );
     const second = r.run(["review"], { env: NEWER });
     expect(second.stderr).not.toContain("newer qcr image");
-    expect(manifestCalls(r)).toBe(2);
+    expect(lookups(r)).toBe(1);
   });
 
-  it("says nothing when the pinned image is the newest", () => {
+  it.each([PKG.version, "0.0.1"])(
+    "says nothing when the newest release is %s, not newer than the pinned image",
+    (release) => {
+      const r = rig();
+      const out = r.run(["review"], { env: { ...NEWER, FAKE_RELEASE: release } });
+      expect(out.stderr).not.toContain("newer");
+      expect(lookups(r)).toBe(1);
+    },
+  );
+
+  it("says nothing when GitHub does not answer", () => {
     const r = rig();
-    expect(
-      r.run(["review"], { env: { ...NEWER, FAKE_MINE: "same", FAKE_LATEST: "same" } }).stderr,
-    ).not.toContain("newer");
+    const out = r.run(["review"], { env: { ...NEWER, FAKE_CURL_FAIL: "1" } });
+    expect(out.status).toBe(0);
+    expect(out.stderr).not.toContain("newer");
   });
 
   it.each<Record<string, string>>([
     { CI: "true" },
     { GITHUB_ACTIONS: "true" },
     { QCR_NO_UPDATE_NOTICE: "1" },
-  ])("is suppressed under %j, and docker is not even asked", (extra) => {
+  ])("is suppressed under %j, and GitHub is not even asked", (extra) => {
     const r = rig();
     const out = r.run(["review"], { env: { ...NEWER, ...extra } });
     expect(out.stderr).not.toContain("newer qcr image");
-    expect(manifestCalls(r)).toBe(0);
+    expect(lookups(r)).toBe(0);
   });
 
   // MUTATION: drop `[ -n "$schema" ] ||` before the last maybe_notice — this fails.
-  it("is not shown on a host plugin's --schema call, and docker is not asked", () => {
+  it("is not shown on a host plugin's --schema call, and GitHub is not asked", () => {
     const r = rig();
     const out = r.run(["--schema", "1", "review"], { env: NEWER });
     expect(out.stderr).not.toContain("newer qcr image");
-    expect(manifestCalls(r)).toBe(0);
+    expect(lookups(r)).toBe(0);
   });
 
   it("is not shown to a caller with no terminal on stderr (a plugin, a script)", () => {
     const r = rig();
-    const out = r.run(["review"], { env: { FAKE_MINE: "old", FAKE_LATEST: "new" } });
+    const out = r.run(["review"], { env: { FAKE_RELEASE: "99.0.0" } });
     expect(out.stderr).not.toContain("newer qcr image");
-    expect(manifestCalls(r)).toBe(0);
+    expect(lookups(r)).toBe(0);
   });
 
   it("never fails the call it follows", () => {
