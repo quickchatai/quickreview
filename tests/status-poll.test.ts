@@ -83,6 +83,23 @@ describe("the daemon writes the poll record", () => {
     },
   );
 
+  // MUTATION: drop `snapshot.repo = …` from the heartbeat in src/daemon.ts —
+  // the home cannot tell whose PR numbers the snapshot lists, and this fails.
+  it(
+    "names the repository it reviews, whose pull requests `prs` numbers",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const daemon = daemonOver(adapter(async () => []));
+      await daemon.start();
+      try {
+        expect(status().repo).toBe(cfg.github.repo);
+        expect(cfg.github.repo).toBe("example-org/example-app");
+      } finally {
+        await daemon.stop();
+      }
+    },
+  );
+
   // MUTATION: record every pass as ok in reconcilePass — this fails.
   it(
     "a pass with a step error: not ok, with the error",

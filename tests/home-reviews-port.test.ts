@@ -648,15 +648,17 @@ describe("the Reviewed list's sources", () => {
       kind: "text",
       text: JSON.stringify({
         written_at: "2026-10-26T11:00:00Z",
+        repo: "acme/widgets",
         prs: [
           {
             number: 3,
             state: "REVIEWED",
             rounds: 2,
             last_verdict: "COMMENT",
+            last_verdict_at: "2026-10-26T09:00:00Z",
             updated_at: "2026-10-26T10:00:00Z",
           },
-          { number: 4, state: "NEW", rounds: 0, last_verdict: null },
+          { number: 4, state: "NEW", rounds: 0, last_verdict: null, last_verdict_at: null },
         ],
       }),
     };
@@ -667,7 +669,79 @@ describe("the Reviewed list's sources", () => {
       findings: null,
       high: null,
       by: "auto",
-      at: Date.parse("2026-10-26T10:00:00Z"),
+      at: Date.parse("2026-10-26T09:00:00Z"),
+    });
+  });
+
+  // MUTATION: drop the repository check from autoRounds (src/home/reviews.ts)
+  // - another repository's PR #3 reads as this one's reviewed #3, and this fails.
+  it("auto-review's verdicts are the repository's only when the daemon reviews it", async () => {
+    const r = rig();
+    const port = reviewsPort(r.deps);
+    const prs = [
+      {
+        number: 3,
+        rounds: 1,
+        last_verdict: "COMMENT",
+        last_verdict_at: "2026-10-26T09:00:00Z",
+      },
+    ];
+    r.snap = { kind: "text", text: JSON.stringify({ repo: "other/repo", prs }) };
+    expect(await port.autoRounds("acme/widgets")).toEqual({ kind: "known", value: new Map() });
+    // GitHub's names are case-insensitive
+    r.snap = { kind: "text", text: JSON.stringify({ repo: "Acme/Widgets", prs }) };
+    expect([...value(await port.autoRounds("acme/widgets")).keys()]).toEqual([3]);
+    // an older daemon names no repository: whose PRs they are is not known
+    r.snap = { kind: "text", text: JSON.stringify({ prs }) };
+    expect(await port.autoRounds("acme/widgets")).toEqual({
+      kind: "unknown",
+      why: "auto-review's status does not say which repository it reviews",
+    });
+  });
+
+  // MUTATION: date an auto review by the row's `updated_at` again
+  // (src/home/reviews.ts autoRounds) - a title edit after the verdict makes
+  // the old verdict outrank a newer review of your own, and this fails.
+  it("an auto review is dated by when its verdict's round finished, not the PR row's update", async () => {
+    const r = rig();
+    seedRun(r, "mine", {
+      pr: 3,
+      startedAt: Date.parse("2026-10-26T09:30:00Z"),
+      exit: { code: 0, at: Date.parse("2026-10-26T09:40:00Z") },
+      result: RESULT,
+    });
+    r.snap = {
+      kind: "text",
+      text: JSON.stringify({
+        repo: "acme/widgets",
+        prs: [
+          {
+            number: 3,
+            rounds: 1,
+            last_verdict: "COMMENT",
+            last_verdict_at: "2026-10-26T09:00:00Z",
+            // the title was edited after both reviews
+            updated_at: "2026-10-26T11:00:00Z",
+          },
+        ],
+      }),
+    };
+    const port = reviewsPort(r.deps);
+    const auto = value(await port.autoRounds("acme/widgets")).get(3)!;
+    const mine = value(await port.latest("acme/widgets")).get(3)!;
+    expect(auto.at).toBe(Date.parse("2026-10-26T09:00:00Z"));
+    expect(mine.at).toBeGreaterThan(auto.at);
+    // a verdict with no time: when it was reviewed is not known
+    r.snap = {
+      kind: "text",
+      text: JSON.stringify({
+        repo: "acme/widgets",
+        prs: [{ number: 3, rounds: 1, last_verdict: "COMMENT", updated_at: "2026-10-26T11:00:00Z" }],
+      }),
+    };
+    expect(await port.autoRounds("acme/widgets")).toEqual({
+      kind: "unknown",
+      why: "auto-review's status does not say when it reviewed #3",
     });
   });
 
@@ -678,6 +752,7 @@ describe("the Reviewed list's sources", () => {
       kind: "text",
       text: JSON.stringify({
         written_at: "2026-10-26T11:00:00Z",
+        repo: "acme/widgets",
         prs: [
           // the first round is still running
           {
@@ -689,7 +764,13 @@ describe("the Reviewed list's sources", () => {
           // its one round failed: counted, but no verdict was ever recorded
           { number: 6, rounds: 1, last_verdict: null },
           // a second round runs after a finished first: that one is a review
-          { number: 7, rounds: 2, last_verdict: "APPROVE", current_round: { round_no: 2 } },
+          {
+            number: 7,
+            rounds: 2,
+            last_verdict: "APPROVE",
+            last_verdict_at: "2026-10-26T10:00:00Z",
+            current_round: { round_no: 2 },
+          },
         ],
       }),
     };
@@ -743,7 +824,15 @@ describe("the real port's auto-review half", () => {
             code: 0,
             stdout: JSON.stringify({
               written_at: "2026-10-26T11:00:00Z",
-              prs: [{ number: 9, rounds: 1, last_verdict: "COMMENT" }],
+              repo: "acme/widgets",
+              prs: [
+                {
+                  number: 9,
+                  rounds: 1,
+                  last_verdict: "COMMENT",
+                  last_verdict_at: "2026-10-26T10:00:00Z",
+                },
+              ],
             }),
             stderr: "",
           };

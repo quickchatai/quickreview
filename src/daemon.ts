@@ -1219,6 +1219,7 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
             };
         }
       if (openPrs) snapshot.open_prs = openPrs;
+      snapshot.repo = cfg.github.repo;
       snapshot.poll = {
         last_at: lastPoll?.at ?? null,
         ok: lastPoll?.ok ?? null,

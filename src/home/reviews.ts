@@ -21,7 +21,9 @@
 //              a PR counts, the newest round wins).
 //   autoRounds the PRs the daemon finished a review round of, from its
 //              status snapshot (src/home/daemonstatus.ts): a PR whose rounds
-//              are all still running or failed has no review yet.
+//              are all still running or failed has no review yet. Only when
+//              the snapshot names the repository as the one it reviews, and
+//              each review's time is when its verdict's round finished.
 //   post       a finished review the run kept for later
 //              (packages/pi-plugin/src/savedpost.ts `postSavedReview`): one
 //              comment-only review through the gate with the install's dry_run.
@@ -501,7 +503,7 @@ export function reviewsPort(d: ReviewsPortDeps): ReviewsPort {
       return known(by);
     },
 
-    autoRounds: async () => {
+    autoRounds: async (repo) => {
       let snapshot: DaemonSnapshot;
       try {
         snapshot = await d.snapshot();
@@ -521,7 +523,12 @@ export function reviewsPort(d: ReviewsPortDeps): ReviewsPort {
       }
       const prs = snap?.["prs"];
       if (!Array.isArray(prs)) return unknown("auto-review's status lists no pull requests");
-      const written = Date.parse(str(snap?.["written_at"]) ?? "");
+      // The daemon reviews one repository, and its PR numbers are that one's:
+      // another repository's are none of this one's reviews.
+      const reviewed = str(snap?.["repo"]);
+      if (reviewed === undefined)
+        return unknown("auto-review's status does not say which repository it reviews");
+      if (reviewed.toLowerCase() !== repo.toLowerCase()) return known(new Map());
       const by = new Map<number, PrReview>();
       for (const p of prs) {
         const x = obj(p);
@@ -530,14 +537,13 @@ export function reviewsPort(d: ReviewsPortDeps): ReviewsPort {
         // is only recorded when a round finishes (src/state.ts): that is a review
         const verdict = str(x?.["last_verdict"]);
         if (x === undefined || n === undefined || verdict === undefined || verdict === "") continue;
-        const at = Date.parse(str(x["updated_at"]) ?? "");
+        // when that round finished: the row's own `updated_at` moves with the
+        // PR's title, labels and pushes, and would rank an old verdict as new
+        const at = Date.parse(str(x["last_verdict_at"]) ?? "");
+        if (!Number.isFinite(at))
+          return unknown(`auto-review's status does not say when it reviewed #${n}`);
         // the snapshot counts rounds, not findings: those are on the PR
-        by.set(n, {
-          findings: null,
-          high: null,
-          by: "auto",
-          at: Number.isFinite(at) ? at : Number.isFinite(written) ? written : 0,
-        });
+        by.set(n, { findings: null, high: null, by: "auto", at });
       }
       return known(by);
     },

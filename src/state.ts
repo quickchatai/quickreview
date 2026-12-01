@@ -8666,6 +8666,10 @@ export interface PollStatus {
 export interface StatusSnapshot {
   written_at: string;
   dry_run: boolean;
+  /** The repository the daemon reviews (`[github] repo`): whose pull requests
+   * `prs` numbers. Absent in snapshots from an older daemon, which a reader
+   * cannot place in a repository. */
+  repo?: string;
   /** The reconcile poll's last pass. Absent in snapshots from an older
    * daemon — readers say "unknown", never "working". */
   poll?: PollStatus;
@@ -8686,6 +8690,11 @@ export interface StatusSnapshot {
          * here with `approval_withheld` set never reached GitHub as an
          * approval. */
         last_verdict?: string | null;
+        /** When the round that recorded `last_verdict` finished, ISO; null
+         * with no verdict. The row's `updated_at` is no review time: it moves
+         * with the PR's title, labels and pushes. Absent: a snapshot from an
+         * older daemon. */
+        last_verdict_at?: string | null;
         /** An approval decided and withheld for CI at this head — the code
          * verdict is APPROVE, GitHub holds only the COMMENT — including while
          * a retry round re-decides it, or null when none is outstanding. Absent: a snapshot from an older daemon, unknown. */
@@ -9003,7 +9012,7 @@ function pipelineFrom(
  * (tests/archive-schema.test.ts).
  */
 export const ROUND_STATS_SQL =
-  "SELECT pr, COUNT(*) AS c, (SELECT verdict FROM rounds r2 WHERE r2.pr = rounds.pr AND verdict IS NOT NULL ORDER BY round_no DESC LIMIT 1) AS v FROM rounds WHERE status != 'expired' GROUP BY pr";
+  "SELECT pr, COUNT(*) AS c, (SELECT verdict FROM rounds r2 WHERE r2.pr = rounds.pr AND verdict IS NOT NULL ORDER BY round_no DESC LIMIT 1) AS v, (SELECT finished_at FROM rounds r3 WHERE r3.pr = rounds.pr AND verdict IS NOT NULL ORDER BY round_no DESC LIMIT 1) AS va FROM rounds WHERE status != 'expired' GROUP BY pr";
 
 /** A stored tier as a surface shows it: in the ladder's spelling. A row
  * keeps the name it was written with (nothing migrates it), so the reader
@@ -9039,6 +9048,7 @@ export function buildStatusSnapshot(
     pr: number;
     c: number;
     v: string | null;
+    va: string | null;
   }>;
   const byPr = new Map(roundStats.map((r) => [r.pr, r]));
   const runningByPr = new Map(store.runningRounds().map((r) => [r.pr, r]));
@@ -9090,6 +9100,7 @@ export function buildStatusSnapshot(
     prs: store.allPrs().map((p) => ({
       rounds: byPr.get(p.number)?.c ?? 0,
       last_verdict: byPr.get(p.number)?.v ?? null,
+      last_verdict_at: byPr.get(p.number)?.va ?? null,
       approval_withheld: outstandingApproval(p.number),
       ...(runningByPr.get(p.number)
         ? {
