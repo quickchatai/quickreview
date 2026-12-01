@@ -296,7 +296,7 @@ export interface ArchiverDeps {
   /** When the overseer session was born (its birth record); null = unknown —
    * the overseer store then moves nothing. Absent = no overseer pass. */
   overseerBornAt?: () => Date | null;
-  /** pi's global session store (`~/.pi/agent/sessions`). Absent = no
+  /** pi's global session store (`piGlobalSessionsDir`). Absent = no
    * pi-global pass. */
   piGlobalDir?: string;
   /** How long `beforeBirth` waits for a restore (default RESTORE_WAIT_MS). */

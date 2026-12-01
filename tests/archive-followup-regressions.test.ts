@@ -13,7 +13,7 @@ import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { renameNoReplace } from "../src/archive/fsutil.js";
 import { extractPr } from "../src/archive/extract.js";
-import { archivePiGlobal } from "../src/archive/piglobal.js";
+import { archivePiGlobal, piGlobalSessionsDir } from "../src/archive/piglobal.js";
 import { ArchiveConn } from "../src/archive/archivedb.js";
 import { prFixture, onArchiver, put, reopen, type PrFixture } from "./helpers/archive-pr.js";
 import { rig, seedEvents, iso, T0, DAY, type Rig } from "./helpers/archive-rows.js";
@@ -170,6 +170,38 @@ it("refuses a later archive writer until a failed checkpoint database sync is re
   await expect(r.adb.target("2026-09")).rejects.toThrow("disk sync failed");
   failure.mockRestore();
   await expect(r.adb.target("2026-09")).resolves.toBeDefined();
+});
+
+it("closes a new month file's connection when making the file durable fails, so a retry holds one connection for the month", async () => {
+  const r = await rig();
+  databases.push(r);
+  const failure = vi
+    .spyOn(ArchiveConn.prototype, "syncDb")
+    .mockRejectedValueOnce(new Error("disk sync failed"));
+  await expect(r.adb.target("2026-08")).rejects.toThrow("disk sync failed");
+  const failed = failure.mock.contexts[0] as ArchiveConn;
+  expect(failed.file).toBe("state-2026-08.sqlite");
+  expect(failed.db.open).toBe(false);
+  expect(r.adb.files().filter((f) => f.month === "2026-08")).toEqual([]);
+  const next = await r.adb.target("2026-08");
+  expect(next).not.toBe(failed);
+  expect(next.db.open).toBe(true);
+  expect(
+    r.adb
+      .files()
+      .filter((f) => f.month === "2026-08")
+      .map((f) => f.file),
+  ).toEqual([next.file]);
+  expect(failed.db.open).toBe(false);
+});
+
+it("finds pi's global session store in the agent dir pi reads: PI_CODING_AGENT_DIR, else ~/.pi/agent", () => {
+  expect(piGlobalSessionsDir({ PI_CODING_AGENT_DIR: "/srv/pi-agent", HOME: "/home/qcr" })).toBe(
+    join("/srv/pi-agent", "sessions"),
+  );
+  expect(piGlobalSessionsDir({ PI_CODING_AGENT_DIR: "  ", HOME: "/home/qcr" })).toBe(
+    join("/home/qcr", ".pi", "agent", "sessions"),
+  );
 });
 
 it.each([false, true])(
