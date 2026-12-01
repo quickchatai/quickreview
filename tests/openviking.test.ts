@@ -13,6 +13,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   EMBEDDING_PROVIDERS,
+  HEALTH_INTERVAL_BOUNDS_S,
   HOSTED_EMBEDDING,
   LOCAL_EMBEDDING,
   OPENVIKING_DEFAULTS,
@@ -90,6 +91,23 @@ describe("[openviking] config block", () => {
   it("a disabled block parses — the daemon then runs memory-less", () => {
     const off = configToml.replace(/^enabled = true$/m, "enabled = false");
     expect(parseConfig(off).openviking.enabled).toBe(false);
+  });
+
+  // The health loop re-arms itself every `health_interval_s`: a zero would
+  // probe back-to-back, and a value past the timer's 24.8-day ceiling fires
+  // at once.
+  // MUTATION: drop the health_interval_s check from parseOpenViking — this fails.
+  it("health_interval_s is a cadence: zero, negative or not a number is the default, the rest bounded", () => {
+    const at = (v: unknown) => parseOpenViking({ health_interval_s: v }).health_interval_s;
+    expect(at(0)).toBe(OPENVIKING_DEFAULTS.health_interval_s);
+    expect(at(-5)).toBe(OPENVIKING_DEFAULTS.health_interval_s);
+    expect(at(Number.NaN)).toBe(OPENVIKING_DEFAULTS.health_interval_s);
+    expect(at("30s")).toBe(OPENVIKING_DEFAULTS.health_interval_s);
+    expect(at(0.001)).toBe(HEALTH_INTERVAL_BOUNDS_S.min);
+    expect(at(1e9)).toBe(HEALTH_INTERVAL_BOUNDS_S.max);
+    expect(at(10)).toBe(10);
+    expect(HEALTH_INTERVAL_BOUNDS_S.min).toBeGreaterThan(0);
+    expect(HEALTH_INTERVAL_BOUNDS_S.max * 1000).toBeLessThan(2 ** 31);
   });
 });
 

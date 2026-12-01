@@ -652,6 +652,7 @@ queue_concurrency = 2             # accepted, unused: the entrypoint takes ov.co
 # exits 1 when no `vlm` is configured, which is our normal state. /health is
 # unauthenticated and carries the version the drift check reads. The heartbeat
 # reports the CACHED sample, so writing status.json never waits on the network.
+# In seconds, clamped 1…86400; zero or less means the default.
 health_interval_s = 30
 # The /health + /ready probe and the local embedder's /health, in ms (clamped
 # 100…20000). /ready runs an embedding and queues behind a case batch's
