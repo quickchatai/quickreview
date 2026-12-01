@@ -989,9 +989,12 @@ export async function reviewCase(
       log(
         `review: ${c.instance_id} — posting policy kept ${renderedPosting.kept} of ${renderedPosting.kept + renderedPosting.withheld.length} (${renderedPosting.withheld.map((w) => w.word).join(", ") || "nothing withheld"})`,
       );
-    } else if (outcome !== undefined) {
+    } else if (outcome !== undefined && record === undefined) {
       // A hand-written case (no render): the profile's policy, or — under the
-      // default — the partial-chain cut alone, when the record posts one.
+      // default — the partial-chain cut alone, when the record posts one. A
+      // rendered case was cut by the render step, quiet backstop included,
+      // which kept the session's record beside: a second pass would overwrite
+      // that original and report nothing cut.
       const quiet = ctx.cfg.review.quiet === true;
       const enforce = benchPolicyToEnforce(caseDir, ctx.cfg.posting, quiet);
       const policed = enforce
