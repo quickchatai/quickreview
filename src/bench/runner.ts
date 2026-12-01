@@ -45,6 +45,7 @@ import {
   type OneShotPrompts,
 } from "@quickchatai/pi-quickreview/src/engine/prompts.js";
 import { renderBenchOutputs } from "@quickchatai/pi-quickreview/src/engine/render.js";
+import { LENS_LEDGER_FILE } from "@quickchatai/pi-quickreview/src/engine/openable.js";
 
 // The prompts, render and context moved to src/engine/; their callers still
 // import them from here.
@@ -809,15 +810,17 @@ export async function runJudgeSession(
 
 /** An attempt starts by removing what an earlier attempt wrote into the case
  * dir — the session's files, the posting policy's originals, the kept
- * patches, the event stream (the cost reader prices it whatever the
- * attempt's outcome) — so nothing this attempt did not produce is read as
- * its review, by the scorer, a results rebuild or the defect judge. */
+ * patches, the event stream and the lens ledger (the cost reader prices both
+ * whatever the attempt's outcome) — so nothing this attempt did not produce
+ * is read as its review or its cost, by the scorer, a results rebuild or the
+ * defect judge. */
 export function clearAttemptFiles(caseDir: string): void {
   for (const f of [
     ...Object.values(CASE_FILES),
     ...POLICED_ORIGINALS,
     HEAD_PATCHES_FILE,
     ...PI_RUN_FILES,
+    LENS_LEDGER_FILE,
   ])
     rmSync(join(caseDir, f), { force: true });
 }

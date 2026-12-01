@@ -54,6 +54,7 @@ import {
   type PrefetchMeta,
 } from "../src/bench/aacr.js";
 import { parseReferenceLabels, recallByQuality, renderReport } from "../src/bench/report.js";
+import { caseCostUsd } from "../src/bench/cost.js";
 import { renderReviewFromRecord } from "@quickchatai/pi-quickreview/src/reviewrender.js";
 import {
   AuthExpiring,
@@ -85,6 +86,7 @@ import {
   boundBody,
   buildBenchAgents,
   benchConfig,
+  clearAttemptFiles,
   collectComments,
   prepareReviewCases,
   recordHostFailure,
@@ -2377,6 +2379,34 @@ describe("report and result bookkeeping", () => {
         readFileSync(join(out, "results", "all", `${safeId(c.instance_id)}.json`), "utf8"),
       );
       expect(result.review.comments).toEqual([]);
+    } finally {
+      rmSync(out, { recursive: true, force: true });
+    }
+  });
+
+  it("an attempt starts without an earlier attempt's lens ledger: the case is priced from its own runs", () => {
+    const out = mkdtempSync(join(tmpdir(), "bench-attempt-ledger-"));
+    try {
+      const caseDir = join(out, "cases", safeId(c.instance_id));
+      mkdirSync(caseDir, { recursive: true });
+      const call = (usd: number): string =>
+        JSON.stringify({
+          type: "message_end",
+          message: { role: "assistant", usage: { input: 10, output: 10, cost: { total: usd } } },
+        }) + "\n";
+      // The earlier attempt: its stream, and a lens run only its ledger priced.
+      writeFileSync(join(caseDir, "pi-events.jsonl"), call(1));
+      writeFileSync(
+        join(caseDir, "lens-ledger.jsonl"),
+        JSON.stringify({ v: 1, kind: "lens", id: "r1", agent: "pass-a", usage: { cost: 0.5 } }) +
+          "\n",
+      );
+      // MUTATION: drop LENS_LEDGER_FILE from clearAttemptFiles (runner.ts) — this fails
+      clearAttemptFiles(caseDir);
+      expect(existsSync(join(caseDir, "lens-ledger.jsonl"))).toBe(false);
+      // This attempt's own stream is all the case cost.
+      writeFileSync(join(caseDir, "pi-events.jsonl"), call(2));
+      expect(caseCostUsd(caseDir)).toEqual({ usd: 2, source: "pi" });
     } finally {
       rmSync(out, { recursive: true, force: true });
     }
