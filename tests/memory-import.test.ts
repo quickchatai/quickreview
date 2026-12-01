@@ -599,7 +599,10 @@ describe("import identity after destination housekeeping", () => {
   it("an entry stamped under another key is still recognised by its own words", async () => {
     const entry = sourceEntries()[2]!;
     const dest = recordingMemoryStore();
-    await dest.apply({ op: "note", text: importedText(entry, "learning", "sha1:0000000000000000") });
+    await dest.apply({
+      op: "note",
+      text: importedText(entry, "learning", "sha1:0000000000000000"),
+    });
     const report = await importMemory({ source: recordingMemoryStore([entry]), dest });
     expect(report.imported).toEqual([]);
     expect(report.skipped.map((s) => s.reason)).toEqual(["already-imported"]);

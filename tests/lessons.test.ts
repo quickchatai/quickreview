@@ -148,8 +148,7 @@ describe("the tolerant reader — the live store's legacy shapes", () => {
   // MUTATION: read `lens=` from the provenance line only — the imported
   // lesson names no lens and is delivered to every lens.
   it("an imported lesson keeps the lens= its source header named", () => {
-    const source =
-      "#false-positive #eod-learning lens=pass-security [[pr-5308]] prove each sink.";
+    const source = "#false-positive #eod-learning lens=pass-security [[pr-5308]] prove each sink.";
     expect(parseLesson(source)).toMatchObject({ kind: "dont-raise", lens: ["pass-security"] });
     const p = parseLesson(
       `#imported #learning import-key:sha1:eeeeeeeeeeeeeeee — from pi-memory 2026-08-19 [01a#4]\n${source}`,

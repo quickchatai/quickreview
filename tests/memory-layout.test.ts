@@ -1202,7 +1202,10 @@ describe("the relayout plan over a fixture shaped like the live store", () => {
   // removing the tokens and appending them again — the `#bug` becomes the
   // header's leading tag and the TUI's auto-filer files the note.
   it("a header edit never turns a #bug behind a k=v tag into the header's defect flag", () => {
-    for (const text of ["#operations kind=note #bug a restart note", "kind=ops #bug a restart note"]) {
+    for (const text of [
+      "#operations kind=note #bug a restart note",
+      "kind=ops #bug a restart note",
+    ]) {
       const action = planRelayout({
         entries: [entryFrom("experiences/r.md", text, "")],
         retired: [],
