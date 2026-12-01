@@ -534,6 +534,28 @@ describe("scanNotPickedUp", () => {
     expect(await announcer().announceNotPickedUp()).toEqual([]);
     expect(slack.posts).toEqual([]);
   });
+
+  it("counts only the PRs queued for a slot — an incident-held one is not in that queue", async () => {
+    queuedPr(1, "2026-08-17T08:00:00.000Z");
+    queuedPr(7, "2026-08-17T08:00:00.000Z");
+    store.openReviewFailure({
+      pr: 7,
+      command_id: "cmd-7",
+      round_id: null,
+      round_no: 1,
+      head_sha: "abcdef1234567890",
+      stage: "command_start",
+      detail: "no start",
+      attempts: 2,
+      retry_cap: 2,
+    });
+    expect(store.getPr(7)?.state).toBe("queued");
+    const hits = scanNotPickedUp(store, cfg, clock);
+    expect(hits.map((h) => h.pr)).toEqual([1]);
+    expect(hits[0]!.queue_depth).toBe(1);
+    await announcer().announceNotPickedUp();
+    expect(slack.posts[0]!.text).toContain("(1 queued, ");
+  });
 });
 
 describe("announceNotPickedUp", () => {

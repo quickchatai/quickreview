@@ -204,17 +204,25 @@ export interface NotPickedUpItem {
 }
 
 /**
- * Whether a PR is waiting past `pickup_grace_min` for a review slot: queued,
- * not paused, triggered, not held by an open FAILED_LOUD incident (that hold
- * waits for its retry or the operator, whatever the free slots, and its own
- * alert says so), and with no round started since that trigger.
+ * Whether a PR is in the queue for a review slot: queued, not paused,
+ * triggered, and not held by an open FAILED_LOUD incident (that hold waits for
+ * its retry or the operator, whatever the free slots, and its own alert says
+ * so). The 🐢 notice's queue count counts exactly these.
+ */
+function queuedForSlot(store: StateStore, p: PrStateRow): boolean {
+  return p.state === "queued" && !p.paused && !!p.trigger_ts && !store.openReviewFailure(p.number);
+}
+
+/**
+ * Whether a PR is waiting past `pickup_grace_min` for a review slot: queued
+ * for one (`queuedForSlot`), past the grace, and with no round started since
+ * its trigger.
  */
 function waitingForSlot(store: StateStore, p: PrStateRow, graceMs: number, nowMs: number): boolean {
-  if (p.state !== "queued" || p.paused || !p.trigger_ts) return false;
-  const triggered = Date.parse(p.trigger_ts);
+  if (!queuedForSlot(store, p)) return false;
+  const triggered = Date.parse(p.trigger_ts!);
   if (!Number.isFinite(triggered)) return false;
   if (nowMs - triggered <= graceMs) return false;
-  if (store.openReviewFailure(p.number)) return false;
   // A round already answering this trigger means the PR was picked up.
   return !store.roundsFor(p.number).some((r) => Date.parse(r.started_at) >= triggered);
 }
@@ -229,7 +237,7 @@ export function scanNotPickedUp(
   now: Date = new Date(),
 ): NotPickedUpItem[] {
   const graceMs = cfg.slack.policy.pickup_grace_min * 60_000;
-  const queued = store.allPrs().filter((p) => p.state === "queued" && !p.paused && p.trigger_ts);
+  const queued = store.allPrs().filter((p) => queuedForSlot(store, p));
   const running = store.runningRounds().length;
   const waiting = queued.filter((p) => waitingForSlot(store, p, graceMs, now.getTime()));
   return waiting.map((p) => ({
