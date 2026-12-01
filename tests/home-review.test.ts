@@ -132,6 +132,8 @@ function fakeReviewer(o: { instant?: boolean; dryRun?: Known<boolean> } = {}) {
     statuses,
     registry: [] as ReviewRunStatus[],
     latest: known(new Map<number, PrReview>()) as Known<ReadonlyMap<number, PrReview>>,
+    /** The install's dry_run, as the next read answers it. */
+    dry: o.dryRun ?? (known(true) as Known<boolean>),
     startAnswer: null as Outcome<{ runId: string; report: string }> | null,
     postAnswer: { ok: true, line: "Dry run: the review was recorded, not posted." } as Outcome<{
       line: string;
@@ -183,7 +185,7 @@ function fakeReviewer(o: { instant?: boolean; dryRun?: Known<boolean> } = {}) {
       posts.push(file);
       return r.postAnswer;
     },
-    dryRun: async () => o.dryRun ?? known(true),
+    dryRun: async () => r.dry,
   };
   return Object.assign(r, { asked });
 }
@@ -752,6 +754,41 @@ describe("the posting rule after a review", () => {
     const h = await finish({ posting: "ask", select: (_t, options) => options[1] });
     expect(h.rv.posts).toEqual([FINDINGS.postFile]);
     expect(flat(h.lines())).toMatch(/Dry run: the review was recorded, not posted\./);
+  });
+
+  // A yes to "recorded, not sent" holds only while the install is in dry
+  // run: one that went live while the question was open is asked again, in
+  // the live words. MUTATION: post on the first yes in HomeModel.offerPost
+  // without reading dry_run again — this fails.
+  it("ask: a yes to a dry-run post is asked again when the install went live meanwhile", async () => {
+    const rv = fakeReviewer({ instant: true });
+    const h = await reviewing(
+      {
+        posting: "ask",
+        select: (_t, options) => {
+          if (options[1]!.startsWith("Yes, post it (dry run")) {
+            // the install goes live while this question is open
+            rv.dry = known(false);
+            return options[1];
+          }
+          return options[0];
+        },
+      },
+      rv,
+    );
+    rv.statuses.set("r1", [done("r1", 3)]);
+    await h.fire(STATUS_POLL_MS);
+    expect(rv.posts).toEqual([]);
+    expect(h.pi.selects).toHaveLength(2);
+    expect(h.pi.selects[0]!.options[1]).toMatch(/^Yes, post it \(dry run/);
+    expect(h.pi.selects[1]!.title).toBe(
+      "Your install's dry_run changed while you were deciding. Post the review of #3 (acme/widgets) on GitHub as a comment-only review?",
+    );
+    expect(h.pi.selects[1]!.options).toEqual([
+      KEEP_IT_HERE,
+      "Yes, post it as a comment-only review",
+    ]);
+    expect(flat(h.lines())).toMatch(/The review of #3 stays here: nothing was posted\./);
   });
 
   it("ask: No keeps it here", async () => {

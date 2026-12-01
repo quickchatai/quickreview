@@ -873,23 +873,37 @@ export class HomeModel {
     if (ask === undefined) return;
     // the review first, so the question is about something the person has read
     this.showReview(n);
-    const dry = await safe(() => this.o.adapters.reviews.dryRun());
-    const yes =
-      dry.kind === "known"
-        ? postAnswer(dry.value)
-        : "Yes, post it as a comment-only review (your install's dry_run decides whether it is sent)";
-    let picked: string | undefined;
-    try {
-      picked = await ask(`Post the review of #${n} (${repo}) on GitHub as a comment-only review?`, [
-        KEEP_IT_HERE,
-        yes,
-      ]);
-    } catch {
-      picked = undefined;
-    }
-    if (picked !== yes) {
-      this.say(`The review of #${n} stays here: nothing was posted.`);
-      return;
+    const readDry = (): Promise<Known<boolean>> => safe(() => this.o.adapters.reviews.dryRun());
+    let dry = await readDry();
+    let changed = false;
+    for (;;) {
+      const yes =
+        dry.kind === "known"
+          ? postAnswer(dry.value)
+          : "Yes, post it as a comment-only review (your install's dry_run decides whether it is sent)";
+      const question = `Post the review of #${n} (${repo}) on GitHub as a comment-only review?`;
+      let picked: string | undefined;
+      try {
+        picked = await ask(
+          changed
+            ? `Your install's dry_run changed while you were deciding. ${question}`
+            : question,
+          [KEEP_IT_HERE, yes],
+        );
+      } catch {
+        picked = undefined;
+      }
+      if (picked !== yes) {
+        this.say(`The review of #${n} stays here: nothing was posted.`);
+        return;
+      }
+      // A yes is to the dry_run its words named ("recorded, not sent", or
+      // sent): read again once answered, a changed one is asked again in
+      // its own words. The words that name none hold either way.
+      const now = await readDry();
+      if (dry.kind === "unknown" || (now.kind === "known" && now.value === dry.value)) break;
+      dry = now;
+      changed = true;
     }
     await this.postNow(n, file);
   }
