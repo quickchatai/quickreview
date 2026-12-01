@@ -359,6 +359,42 @@ describe("nothing is touched while a clause holds the PR (acceptance 2)", () => 
   );
 });
 
+describe("the file phase says why it stopped", () => {
+  it(
+    "the tick budget spent inside the last queued PR: the phase reports budget, not done",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const f = fixture();
+      let spent = false;
+      const a = onArchiver(
+        f,
+        {},
+        {
+          step: (name, info) => {
+            // The budget (300 s in this rig) runs out with the first transcript.
+            if (spent || name !== "manifest_appended" || info.pr !== f.pr) return;
+            spent = true;
+            f.clock.ms += 400_000;
+          },
+        },
+      );
+      try {
+        await a.tick();
+        expect(spent).toBe(true);
+        expect(archiveRow(f.store, f.pr)?.state).toBe("archiving");
+        expect(a.status().files).toMatchObject({
+          outcome: "budget",
+          held_reason: "budget",
+          prs_started: 1,
+          prs_partial: 1,
+        });
+      } finally {
+        a.stop();
+      }
+    },
+  );
+});
+
 describe("linear, and never one long span (acceptance 9)", () => {
   /** A fake listing: `n` PR dirs plus noise. */
   function entries(n: number): Dirent[] {

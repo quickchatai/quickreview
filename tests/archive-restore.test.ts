@@ -12,9 +12,12 @@
 // Plus what keeps a restore honest: a gzip that decompresses to the wrong
 // bytes, or a manifest gone missing beside archived files, is a failure
 // (never "restored"); a failed file leaves no `.restore-partial` behind; a
-// live mount short of its headroom writes nothing; a crash mid-file is swept
-// at the next start; a file that appears at the target is never replaced;
-// and the tick's restores obey every load hold but the drain.
+// live mount short of its headroom writes nothing, and the mount asked is the
+// one each file lands on; a crash mid-file is swept at the next start; a file
+// that appears at the target is never replaced; the tick's restores obey
+// every load hold but the drain; a birth joins the tick's restore of its PR;
+// a failed restore's retry spacing outlives a restart; and a restore queued
+// during the worker-log sweep is served at the sweep's next file boundary.
 import {
   existsSync,
   readFileSync,
@@ -29,8 +32,9 @@ import { gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
 import { anomalySeverity } from "../src/anomalies.js";
 import { StrictMutex } from "../src/archive/archiver.js";
+import { sweepLiveTrees, type LiveSweepResult } from "../src/archive/liveretention.js";
 import { archiveRow } from "../src/archive/rows.js";
-import { restorePr } from "../src/archive/restore.js";
+import { RESTORE_RETRY_MS, restorePr } from "../src/archive/restore.js";
 import type { DaemonLoadStatus } from "../src/eventloop.js";
 import {
   DAY,
@@ -70,6 +74,20 @@ const restorePartials = (f: PrFixture): string[] =>
 const turns = async (n: number): Promise<void> => {
   for (let i = 0; i < n; i++) await new Promise((r) => setImmediate(r));
 };
+/** Overwrite the archived gzip of the fixture's second transcript. */
+const corruptSecondTranscript = (f: PrFixture): void =>
+  writeFileSync(
+    join(
+      f.root,
+      "archive",
+      `pr-${f.pr}`,
+      "transcripts",
+      `${f.transcripts[1]!.split("/").pop()}.gz`,
+    ),
+    "not a gzip at all",
+  );
+const restoreWakes = (f: PrFixture): number =>
+  f.store.anomalies().filter((x) => x.kind === "archive_restore_failed").length;
 
 describe("restore before birth (acceptance 6)", () => {
   it(
@@ -250,7 +268,10 @@ describe("restore before birth (acceptance 6)", () => {
           // The archive mount has plenty; the state mount (where restored
           // files land) is 100 bytes over the headroom — less than any file.
           statfs: async (p: string) => ({
-            bavail: p.endsWith(`${sep}state`) ? 2 * GB + 100 : 1e12,
+            bavail:
+              p === join(f.root, "state") || p.startsWith(join(f.root, "state") + sep)
+                ? 2 * GB + 100
+                : 1e12,
             bsize: 1,
           }),
         },
@@ -271,6 +292,109 @@ describe("restore before birth (acceptance 6)", () => {
       );
     },
   );
+  it(
+    "admission asks the mount each file lands on: pi's session dir on its own short mount refuses, whatever state/ has",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const f = await archived();
+      const GB = 1024 ** 3;
+      const sessions = join(f.root, "state", "pi-sessions");
+      const a = onArchiver(
+        f,
+        {},
+        {
+          // pi's session dir is its own mount, 100 bytes over the headroom;
+          // every other path (state/ itself included) has plenty.
+          statfs: async (p: string) => ({
+            bavail: p === sessions || p.startsWith(sessions + sep) ? 2 * GB + 100 : 1e12,
+            bsize: 1,
+          }),
+        },
+      );
+      reopen(f);
+      await a.beforeBirth(f.pr);
+      a.stop();
+      for (const rel of f.transcripts) expect(existsSync(join(f.root, rel)), rel).toBe(false);
+      expect(restorePartials(f)).toEqual([]);
+      expect(archiveRow(f.store, f.pr)).toMatchObject({ state: "restore_failed" });
+      expect(archiveRow(f.store, f.pr)!.last_error).toMatch(/disk_low/);
+    },
+  );
+
+  it(
+    "the retry spacing of a failed restore outlives a daemon restart",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const f = await archived();
+      corruptSecondTranscript(f);
+      reopen(f);
+      const a = onArchiver(f);
+      await a.beforeBirth(f.pr);
+      a.stop();
+      const failed = archiveRow(f.store, f.pr)!;
+      expect(failed.state).toBe("restore_failed");
+      expect(restoreWakes(f)).toBe(1);
+      // The daemon starts again an hour later: neither a birth nor a tick
+      // retries inside the spacing.
+      f.clock.ms += 3_600_000;
+      const b = onArchiver(f);
+      try {
+        await b.beforeBirth(f.pr);
+        await b.tick();
+        expect(archiveRow(f.store, f.pr)!.updated_at).toBe(failed.updated_at);
+        expect(restoreWakes(f)).toBe(1);
+        // RESTORE_RETRY_MS after the failure, a birth retries.
+        f.clock.ms += RESTORE_RETRY_MS;
+        await b.beforeBirth(f.pr);
+        expect(archiveRow(f.store, f.pr)!.updated_at).not.toBe(failed.updated_at);
+        expect(restoreWakes(f)).toBe(2);
+      } finally {
+        b.stop();
+      }
+    },
+  );
+
+  it(
+    "a birth that arrives during the tick's restore of its PR joins that restore — a failure is not retried at once",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const f = await archived();
+      corruptSecondTranscript(f);
+      let reached!: () => void;
+      const atGate = new Promise<void>((r) => (reached = r));
+      let release!: () => void;
+      const gate = new Promise<void>((r) => (release = r));
+      const logs: string[] = [];
+      const a = onArchiver(
+        f,
+        {},
+        {
+          log: (m) => logs.push(m),
+          step: async (name) => {
+            if (name !== "restored_file") return;
+            reached();
+            await gate;
+          },
+        },
+      );
+      reopen(f);
+      try {
+        const tick = a.tick();
+        // The tick's restore has put the first file back and waits there.
+        await atGate;
+        expect(archiveRow(f.store, f.pr)?.state).toBe("restoring");
+        const birth = a.beforeBirth(f.pr);
+        release();
+        await Promise.all([tick, birth]);
+        expect(archiveRow(f.store, f.pr)?.state).toBe("restore_failed");
+        expect(logs.filter((l) => l.includes(`pr-${f.pr} restore FAILED`))).toHaveLength(1);
+        expect(restoreWakes(f)).toBe(1);
+      } finally {
+        a.stop();
+      }
+    },
+  );
+
   it(
     "a restore that outlasts the bound never holds the birth past it",
     { timeout: HEAVY_TIMEOUT_MS },
@@ -391,6 +515,54 @@ describe("the tick's restores obey every hold but the drain (§10)", () => {
         expect(f.store.anomalies().filter((x) => x.kind === "archive_verify_failed")).toHaveLength(
           1,
         );
+      } finally {
+        a.stop();
+      }
+    },
+  );
+});
+
+describe("a restore never waits for a whole worker-log sweep (§10)", () => {
+  it(
+    "a birth's restore queued during the sweep is served at the sweep's next file boundary; the partial sweep is not published",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const f = await archived();
+      // An open PR's worker logs: three files for the sweep to measure.
+      for (const k of [1, 2, 3]) put(f.root, `state/live/pr-777/r${k}/main.jsonl`, "log\n");
+      const seen: { birth?: Promise<void>; swept?: LiveSweepResult } = {};
+      const a = onArchiver(
+        f,
+        {},
+        {
+          sweepLive: async (o) => {
+            seen.swept = await sweepLiveTrees({
+              ...o,
+              interrupted: () => {
+                // The PR is reopened and its session born while the sweep runs.
+                if (!seen.birth) {
+                  reopen(f);
+                  seen.birth = a.beforeBirth(f.pr);
+                }
+                return o.interrupted?.() ?? false;
+              },
+            });
+            return seen.swept;
+          },
+        },
+      );
+      try {
+        expect((await a.tick()).state).toBe("idle");
+        expect(seen.birth).toBeDefined();
+        await seen.birth;
+        expect(seen.swept).toMatchObject({ interrupted: true, files: 0 });
+        expect(archiveRow(f.store, f.pr)?.state).toBe("restored");
+        expect(a.status().live).toBeNull();
+        // The next tick sweeps the trees whole.
+        f.clock.ms += 60_000;
+        await a.tick();
+        expect(seen.swept?.interrupted).toBeUndefined();
+        expect(a.status().live).toMatchObject({ files: 3 });
       } finally {
         a.stop();
       }

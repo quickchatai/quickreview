@@ -177,6 +177,35 @@ describe("the backlog is null until the first plan completes — never 0", () =>
       store.close();
     }
   });
+
+  it("the file and byte totals count what a PR's unfinished first pass already archived; the PR count does not", () => {
+    const store = new StateStore(":memory:");
+    try {
+      const ins = store.db.prepare(
+        `INSERT INTO archive_prs (pr, state, archived_at, transcript_files, state_files, bytes_in, bytes_out, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'x')`,
+      );
+      ins.run(1, "archived", "2026-10-20T00:00:00.000Z", 3, 10, 1000, 300);
+      // A first pass the tick budget cut short: two files already in its archive.
+      ins.run(2, "archiving", null, 1, 1, 200, 60);
+      const a = new Archiver({
+        store,
+        cfg: { ...ARCHIVE_DEFAULTS },
+        root: "/sandbox",
+        sessionsRoot: "/sandbox/state/pi-sessions",
+        firstHealthyReconcileAt: () => null,
+        now: () => new Date(T0),
+      });
+      expect(a.status().totals).toMatchObject({
+        prs: 1,
+        files: 15,
+        bytes_in: 1200,
+        bytes_out: 360,
+      });
+    } finally {
+      store.close();
+    }
+  });
 });
 
 describe("readArchiveStatus — total over whatever JSON is there", () => {
