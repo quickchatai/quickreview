@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   APP_SECRET_FILES,
   checkReaderModes,
@@ -2179,5 +2179,30 @@ describe("scan findings: an ANSI-C escape the guard cannot decode in a bash -c p
 
   it("still lifts a payload whose escapes it decodes", () => {
     allow("bash -c $'git status\\t-s'");
+  });
+});
+
+describe("the ambient checkers' secret-path context", () => {
+  it("expands ~ against the env its secrets dirs were resolved from, not the live one", async () => {
+    const saved = { HOME: process.env.HOME, QC_SECRETS_DIR: process.env.QC_SECRETS_DIR };
+    try {
+      process.env.HOME = "/home/first";
+      process.env.QC_SECRETS_DIR = "~/vault";
+      vi.resetModules();
+      const ambient = await import("../extensions/cli/bash-guard-ambient.js");
+      expect(ambient.checkSecretPaths("cat ~/vault/notes").allowed).toBe(false);
+      const held = ambient.defaultSecretPathContext();
+      process.env.HOME = "/home/second";
+      expect(ambient.checkSecretPaths("cat ~/vault/notes").allowed).toBe(false);
+      expect(ambient.checkReadPath("~/vault/notes").allowed).toBe(false);
+      expect(ambient.checkBashCommand("cat ~/vault/notes").allowed).toBe(false);
+      expect(ambient.checkSecretPaths("cat ~/vault/notes", held).allowed).toBe(false);
+    } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      vi.resetModules();
+    }
   });
 });
