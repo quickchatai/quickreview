@@ -1048,6 +1048,66 @@ describe("dollar cost across the arms", () => {
     expect(py(none)).toBe("None");
   });
 
+  // MUTATION: drop the prunedEventsCost fallback from caseCostUsd - the
+  // archive's QuickReview case is null (unpriced) and this fails.
+  it("a run-archive case (the stream as its numbers-only extract) is priced from the extract, as compare.py prices it", () => {
+    const root = join(import.meta.dirname, "..", "bench", "aacr");
+    const py = (caseDir: string): string =>
+      spawnSync(
+        "python3",
+        [
+          "-I",
+          "-c",
+          "import sys; sys.path.insert(0, sys.argv[1]); import compare; print(compare.usd_and_minutes(sys.argv[2])[0])",
+          root,
+          caseDir,
+        ],
+        { encoding: "utf8" },
+      ).stdout.trim();
+    const dir = mkdtempSync(join(tmpdir(), "defects-cost-archive-"));
+    const ev = [
+      { type: "message_end", message: { role: "assistant", usage: { cost: { total: 0.1 } } } },
+      {
+        type: "tool_execution_end",
+        toolName: "lens_wave",
+        result: { details: { results: [{ id: "L1", usage: { cost: 0.25 } }] } },
+      },
+    ];
+    writeFileSync(
+      join(dir, "pi-events.pruned.jsonl"),
+      ev.map((e) => JSON.stringify(e)).join("\n") + "\n",
+    );
+    // A warm-up only the ledger records.
+    writeFileSync(
+      join(dir, "lens-ledger.jsonl"),
+      JSON.stringify({
+        v: 1,
+        kind: "warmup",
+        id: "W1",
+        timestamp: "2026-01-01T00:00:00Z",
+        agent: "pass-x",
+        model: "m",
+        usage: { input: 1, output: 1, cacheRead: 0, cost: 0.05 },
+      }) + "\n",
+    );
+    writeFileSync(
+      join(dir, "case-summary.json"),
+      JSON.stringify({ usage: { input: 1, output: 2, cacheRead: 0 }, duration_seconds: 60 }),
+    );
+    const c = caseCostUsd(dir)!;
+    expect(c.source).toBe("pi");
+    expect(c.usd).toBeCloseTo(0.4, 12);
+    expect(Number(py(dir))).toBeCloseTo(0.4, 12);
+    expect(runCostUsd([dir])).toMatchObject({ usdPriced: 1, usdCases: 1 });
+    // The slim bundle's exported figure still wins over the extract.
+    writeFileSync(
+      join(dir, "case-summary.json"),
+      JSON.stringify({ bench_cost_usd: 0.37, usage: { input: 1, output: 2, cacheRead: 0 } }),
+    );
+    expect(caseCostUsd(dir)).toEqual({ usd: 0.37, source: "pi" });
+    expect(Number(py(dir))).toBeCloseTo(0.37, 12);
+  });
+
   it("a partly priced run says how many cases its dollar figures cover", () => {
     const out = mkdtempSync(join(tmpdir(), "defects-cost-partial-"));
     const dirs = ["a", "b"].map((n) => join(out, n));
@@ -1144,6 +1204,24 @@ describe("token counts, whichever arm recorded them", () => {
         tokens: { input: 10, output: 900, cache_read: 1000, cache_creation: 200 },
       }),
     ).toEqual({ input: 1210, output: 900 });
+  });
+
+  // MUTATION: drop the bridge branch from caseTokenCounts - the bridge-only
+  // OCR case reads null and this fails.
+  it("reads an OCR case's bridge counts when it recorded no ocr_tokens — the tokens it is priced on", () => {
+    const bridgeOnly = {
+      arm: "ocr",
+      bridge: { input_tokens: 1_000_000, cached_tokens: 400_000, output_tokens: 50_000 },
+    };
+    expect(caseTokenCounts(bridgeOnly)).toEqual({ input: 1_000_000, output: 50_000 });
+    const dir = mkdtempSync(join(tmpdir(), "defects-tokens-bridge-"));
+    writeFileSync(join(dir, "case-summary.json"), JSON.stringify(bridgeOnly));
+    expect(caseCostUsd(dir)?.source).toBe("priced");
+    // The OCR arm's own counts still win when it recorded both.
+    expect(caseTokenCounts({ ...bridgeOnly, ocr_tokens: { input: 40, output: 7 } })).toEqual({
+      input: 40,
+      output: 7,
+    });
   });
 
   it("is unknown (null) when the summary records no counts — never zero", () => {
