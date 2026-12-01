@@ -22,7 +22,10 @@
 //      refusal is swallowed like every other extension-side send failure, so
 //      nothing is submitted while pi is not idle (pi's own `ctx.isIdle()`,
 //      else the bridge's compaction events) and the queue drains again when
-//      it ends.
+//      it ends,
+//   5. a session with no model holds the mailbox the same way: pi rejects
+//      the prompt after the send returns, so the wake waits for a model
+//      (`model_select`, else the recheck).
 //
 // pi is a dependency of this repo, so the pi API is typechecked against its own
 // declarations; what a live session does with it stays VERIFY-ON-PIN.
@@ -298,6 +301,18 @@ function registerInjectBridge(pi: ExtensionAPI, config: InjectBridgeConfig): voi
     return compacting;
   };
 
+  /** Does pi run with no model? pi rejects a prompt with no model selected
+   * after the extension call has returned, so the wake would never be
+   * acknowledged. False when unknown (no context, a stale one, or a pi
+   * without `model`). */
+  const piHasNoModel = (): boolean => {
+    try {
+      return piCtx !== undefined && "model" in piCtx && piCtx.model === undefined;
+    } catch {
+      return false;
+    }
+  };
+
   const scheduleIdleRecheck = (): void => {
     if (closed || idleRecheckTimer) return;
     idleRecheckTimer = setTimeout(() => {
@@ -373,10 +388,11 @@ function registerInjectBridge(pi: ExtensionAPI, config: InjectBridgeConfig): voi
     const full = join(dir, file);
     if (closed || bridgeFailed || busy || submitted || activeWake || !existsSync(full))
       return false;
-    // pi refuses a prompt while it compacts, and the refusal is
-    // invisible here. Nothing is reserved or submitted until pi is idle again;
-    // the compaction's end (or the recheck) drains the queue.
-    if (piNotReady()) {
+    // pi refuses a prompt while it compacts, or while it has no model, and
+    // the refusal is invisible here. Nothing is reserved or submitted until pi
+    // is idle with a model; the compaction's end, a model selection (or the
+    // recheck) drains the queue.
+    if (piNotReady() || piHasNoModel()) {
       scheduleIdleRecheck();
       return false;
     }
@@ -530,6 +546,12 @@ function registerInjectBridge(pi: ExtensionAPI, config: InjectBridgeConfig): voi
     remember(ctx);
     markRunActive();
     republish();
+  });
+  // A wake held while pi had no model goes once one is selected (a sign-in
+  // inside the session).
+  pi.on("model_select", (_event, ctx) => {
+    remember(ctx);
+    drain();
   });
   // A turn cannot start outside a run, so this reaffirms `busy` but is NOT a
   // correlated acceptance ack.

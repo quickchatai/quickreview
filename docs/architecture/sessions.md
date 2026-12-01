@@ -676,6 +676,8 @@ structurally rather than by convention:
 3. **Delivered means acknowledged.** A wake file leaves `inject/` only on a
    marker-correlated user `message_start`, and only `agent_settled` frees the
    mailbox. A compaction holds it too: nothing is submitted until it ends.
+   So does a session with no model: nothing is submitted until one is
+   selected.
 4. **Unreadable is not empty.** Receipt reads are three-valued; `null` must
    never be collapsed into "lost".
 5. **Redelivery sends the exact dispatched bytes.** Never re-render a prompt to
