@@ -66,7 +66,7 @@ pi_version: "1.7.0"
 openviking_version: "0.4.15"
 llama_cpp_python_version: "0.3.35"
 openviking_venv: /opt/openviking/venv  # a mirror of the memory image's baked OPENVIKING_VENV, not forwarded to the sidecar: changing it here changes nothing at runtime
-openviking_port: 1933                 # never a published port: loopback in the container that runs it
+openviking_port: 1933                 # never a published port: the sidecar's server port on the memory container network
 # WHO RUNS THE SERVER. "remote" (the VM's value) is the memory SIDECAR: a
 # second container beside the daemon's (docker/memory/, the `memory_*` knobs
 # below) runs OpenViking and its local embedder, owns the boot provisioning and
@@ -134,7 +134,9 @@ openviking_local_embedder_port: 1934
 openviking_local_embedder_threads: 1
 # Server-side confinement. `api_key` makes every request carry a USER key the
 # server confines to that user's tree; `dev` bypasses authentication and makes
-# the two-user design nominal, so it is never the deployed value. MIRRORS
+# the two-user design nominal, so it is never the configured value. The sidecar
+# still renders `dev` (loudly) when the root key file is missing from the
+# secrets mount (scripts/openviking-ov-conf.mjs). MIRRORS
 # config.toml [openviking] auth_mode / root_key_file / reviewer_key_file / provision_users;
 # tests/openviking.test.ts and the scripts/deploy.sh preflight refuse on drift.
 openviking_auth_mode: "api_key"
