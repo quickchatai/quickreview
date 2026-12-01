@@ -15,6 +15,7 @@ vi.stubEnv(
 
 const { openReviewMemory, seedReviewMemory } = await import("../src/reviewmemory.js");
 const { loadConfig } = await import("../src/config.js");
+const { OpenVikingContextAssembler } = await import("../src/openviking/context.js");
 
 const input = { title: "feature against main", files: [{ filename: "src/a.ts" }] };
 
@@ -60,6 +61,45 @@ describe("seedReviewMemory", () => {
     expect(Date.now() - t0).toBeLessThan(2000);
     expect(r.used).toBe(false);
     expect(r.notice).toMatch(/unreachable|unavailable/i);
+  });
+
+  it("never sends the search after its memory deadline when the retired list is slow", async () => {
+    // A cold store answers the retired list only after its first sweep; the
+    // one-shot review's deadline has passed by then, and a search sent now
+    // could no longer reach the review.
+    vi.useFakeTimers();
+    try {
+      const sent: string[] = [];
+      let answerRetired!: (uris: string[]) => void;
+      const assembler = new OpenVikingContextAssembler({
+        client: {
+          searchContext: (q: string) => {
+            sent.push(q);
+            return Promise.resolve({
+              ok: true,
+              status: 200,
+              result: { rendered: "", entries: [], stats: {} },
+            });
+          },
+        } as never,
+        store: {
+          pinnedSweep: async () => ({ entries: [], unread: [] }),
+          retiredUris: () =>
+            new Promise<string[]>((resolve) => {
+              answerRetired = resolve;
+            }),
+        } as never,
+      });
+      const seeding = seedReviewMemory({ assembler, timeoutMs: 1000 }, input);
+      await vi.advanceTimersByTimeAsync(1000);
+      const r = await seeding;
+      expect(r.memory.gaps).toContainEqual({ part: "context", reason: "timeout" });
+      answerRetired([]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sent).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("survives an assembler that throws, and one that reports unreadable", async () => {

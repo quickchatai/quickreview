@@ -1312,7 +1312,7 @@ describe("the seed says when its search is out — the lesson finds wait for tha
     });
   });
 
-  it("assembleRoundMemory hands contextBlock the signal only when asked — `{ maxTokens }` otherwise", async () => {
+  it("assembleRoundMemory hands contextBlock the signal only when asked — `{ maxTokens, timeoutMs }` otherwise", async () => {
     const seen: Array<Record<string, unknown>> = [];
     const a: ContextAssembler = {
       pinnedHead: async () => ({ status: "read", text: "" }),
@@ -1324,8 +1324,8 @@ describe("the seed says when its search is out — the lesson finds wait for tha
     await assembleRoundMemory(a, "q", { maxTokens: 100, timeoutMs: 1000 });
     const sent = () => {};
     await assembleRoundMemory(a, "q", { maxTokens: 100, timeoutMs: 1000, onContextSent: sent });
-    expect(seen[0]).toEqual({ maxTokens: 100 });
-    expect(seen[1]).toEqual({ maxTokens: 100, onSent: sent });
+    expect(seen[0]).toEqual({ maxTokens: 100, timeoutMs: 1000 });
+    expect(seen[1]).toEqual({ maxTokens: 100, onSent: sent, timeoutMs: 1000 });
   });
 });
 
