@@ -435,6 +435,77 @@ describe("dry config check: a pinned config on the key route", () => {
     expect(keyedFp.conversation).toMatch(/^openai\//);
   });
 
+  it("with no model pin, two logins holding different providers fingerprint apart; a pinned run's is unchanged", () => {
+    const pinned = contextFor(ROOT, "").cfg;
+    const unpinned = { ...pinned, models: { ...pinned.models, model: "" } };
+    const fp = (cfg: typeof pinned, login: string, auth?: string) =>
+      withEnv({ QCR_BENCH_LOGIN: login, QCR_BENCH_AUTH: auth, QCR_BENCH_PROVIDER: undefined }, () =>
+        runFingerprint(cfg, ""),
+      );
+    // MUTATION: return {} from loginFingerprint (src/bench/auth.ts) — this fails
+    expect(fp(unpinned, "openai-codex").login).toBe("openai-codex");
+    expect(fp(unpinned, "openai-codex")).not.toEqual(fp(unpinned, "anthropic"));
+    // a pin is the model whatever the login holds: the published fingerprint stays
+    expect(fp(pinned, "openai-codex")).not.toHaveProperty("login");
+    expect(fp(pinned, "openai-codex")).toEqual(fp(pinned, "anthropic"));
+    // the key route names its own route, never a login
+    expect(fp(unpinned, "openai-codex", "api-key")).not.toHaveProperty("login");
+  });
+
+  it("bench.sh hands the QuickReview arm's init and case containers the login's provider ids, never the login", () => {
+    // The real script against a stub `docker` that logs its argv and answers
+    // the provider read: no container runs.
+    const tmp = mkdtempSync(join(tmpdir(), "bench-login-ids-"));
+    try {
+      const bin = join(tmp, "bin");
+      mkdirSync(bin);
+      const log = join(tmp, "docker.log");
+      writeFileSync(
+        join(bin, "docker"),
+        `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> "${log}"\n` +
+          `[[ "$*" == *"--entrypoint node"* ]] && echo anthropic,openai-codex\nexit 0\n`,
+      );
+      chmodSync(join(bin, "docker"), 0o755);
+      const runOf = (phase: string, run: string, auth?: string): string => {
+        const env: NodeJS.ProcessEnv = {
+          PATH: `${bin}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+          HOME: tmp,
+          QCR_BENCH_RUNS_DIR: join(tmp, "runs"),
+          QCR_BENCH_OPENAI_ENV: join(tmp, "openai.env"),
+        };
+        if (auth !== undefined) env["QCR_BENCH_AUTH"] = auth;
+        if (auth === "api-key") writeFileSync(join(tmp, "openai.env"), "OPENAI_API_KEY=x\n");
+        const r = spawnSync(
+          "bash",
+          [
+            join(ROOT, "bench", "aacr", "bench.sh"),
+            "review",
+            "--phase",
+            phase,
+            "--run",
+            run,
+            "--set",
+            "smoke",
+            "--resume",
+          ],
+          { env, encoding: "utf8" },
+        );
+        expect(r.status, r.stderr).toBe(0);
+        const calls = readFileSync(log, "utf8").trim().split("\n");
+        return calls.filter((l) => l.startsWith("run ")).at(-1)!;
+      };
+      // MUTATION: drop login_env from the init phase in bench.sh — this fails
+      const init = runOf("init", "l-init");
+      expect(init).toContain("-e QCR_BENCH_LOGIN=anthropic,openai-codex");
+      expect(init).not.toContain("pi-agent-src");
+      expect(runOf("case", "l-case")).toContain("-e QCR_BENCH_LOGIN=anthropic,openai-codex");
+      expect(runOf("finish", "l-finish")).not.toContain("QCR_BENCH_LOGIN");
+      expect(runOf("init", "k-init", "api-key")).not.toContain("QCR_BENCH_LOGIN");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   it("a keyed resume's init keeps every case the keyed case containers finished; a changed lever drops exactly its own", () => {
     // What the review command computes, in init and in every case container:
     // runFingerprint over contextFor, with the environment bench.sh gives it.

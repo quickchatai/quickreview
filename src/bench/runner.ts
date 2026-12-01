@@ -135,7 +135,7 @@ import {
 import { GIT_ISOLATION_ENV, must, run } from "./exec.js";
 import { dropMetricsFiles } from "./report.js";
 import { resultStemsOutside } from "./armrun.js";
-import { authFingerprint } from "./auth.js";
+import { authFingerprint, loginFingerprint } from "./auth.js";
 import { withAuthModels } from "./keyroute.js";
 import { contextFor as installContextFor } from "../reviewcontext.js";
 
@@ -272,6 +272,10 @@ export interface RunFingerprint {
   /** Present only on the API-key route (src/bench/auth.ts authFingerprint). */
   auth?: "api-key";
   inference?: { provider: "digitalocean" | "google"; config_sha256: string };
+  /** The login's provider ids, recorded only on the login route when the
+   * config pins no model (src/bench/auth.ts loginFingerprint): the route pi
+   * picks from them is the review's model. */
+  login?: string;
   conversation: string;
   tiers: Record<string, string>;
   validate_tier: string;
@@ -421,6 +425,7 @@ export function runFingerprint(
     profile,
     ...(overrides ? { overrides } : {}),
     ...authFingerprint(),
+    ...loginFingerprint(cfg.models.model),
     conversation: cfg.models.model,
     tiers: { ...cfg.models.tiers },
     validate_tier: cfg.models.validate_tier,

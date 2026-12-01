@@ -306,6 +306,22 @@ auth_mounts() {
   )
 }
 
+# The login's provider ids, never a credential: with no [models] model pin the
+# review runs on whichever of them pi's route picks, so the QuickReview arm's
+# fingerprint records them (src/bench/auth.ts loginFingerprint), in the init
+# container, which mounts no login, as in every case container. Nothing on the
+# key route.
+login_env() {
+  LOGIN_ENV=()
+  [[ "$AUTH_MODE" == api-key ]] && return 0
+  local ids
+  ids="$(docker run --rm --entrypoint node --user "$(id -u):$(id -g)" --network none \
+    --mount "type=volume,src=$AUTH_VOLUME,dst=/p,volume-subpath=agent,readonly" "$IMAGE" \
+    -e 'console.log(Object.keys(JSON.parse(require("fs").readFileSync("/p/auth.json","utf8"))).sort().join(","))')" \
+    || die "$AUTH_VOLUME: cannot read the providers of its login (agent/auth.json)"
+  LOGIN_ENV=(-e "QCR_BENCH_LOGIN=$ids")
+}
+
 # The Claude Code arm's credential: its OWN token file, handed to docker with
 # --env-file so no value ever reaches an argv or the reproduction log. Only the
 # key NAMES are read here, never a value.
@@ -549,6 +565,10 @@ case "$cmd" in
       if [[ -n "$PROVIDER" ]]; then
         am=(-e QCR_BENCH_AUTH=api-key -e QCR_BENCH_PROVIDER="$PROVIDER")
       fi
+      if [[ "$PHASE" == init && -z "$PROVIDER" ]]; then
+        login_env
+        am+=(${LOGIN_ENV[@]+"${LOGIN_ENV[@]}"})
+      fi
       args=("${HARDEN[@]}" ${am[@]+"${am[@]}"} --network none --mount "type=bind,src=$d,dst=/bench-out"
         ${PRIV[@]+"${PRIV[@]}"}
         "$IMAGE" review "$SET" ${ONLY_ARGS[@]+"${ONLY_ARGS[@]}"} ${EXTRA[@]+"${EXTRA[@]}"})
@@ -576,6 +596,10 @@ case "$cmd" in
       fi
     else
       if [[ "$ARM" == qcr && " ${EXTRA[*]-} " == *anthropic/* ]]; then auth_mounts optional; else auth_mounts; fi
+      if [[ "$ARM" == qcr ]]; then
+        login_env
+        AUTH+=(${LOGIN_ENV[@]+"${LOGIN_ENV[@]}"})
+      fi
       # QuickReview on an Anthropic model (--config models.*=anthropic/…): pi's
       # anthropic provider needs an ANTHROPIC_API_KEY — the same dedicated
       # credential file as the Claude Code arm, by --env-file, never an argv.
