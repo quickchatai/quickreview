@@ -578,6 +578,24 @@ describe("what the session wrote → what the scorer reads", () => {
     expect(moved.comments[0]?.side).toBe("RIGHT");
   });
 
+  // MUTATION: read only `record.findings` in bodyPostedFindings — this fails
+  it("reads a legacy `candidates` record's body findings, as the production renderer does", () => {
+    const entry = {
+      path: "f.ts",
+      line: 12,
+      inline: false,
+      disposition: "posted",
+      posted_as: "blocker",
+      reason: "Guard removed",
+    };
+    const comments = bodyPostedFindings({ candidates: [entry] }, "", []);
+    expect(comments.map((c) => [c.path, c.line, c.tag, c.source, c.body])).toEqual([
+      ["f.ts", 12, "blocker", "body", "[blocker] Guard removed"],
+    ]);
+    // `findings` comes first when a record carries both, as it does there.
+    expect(bodyPostedFindings({ findings: [], candidates: [entry] }, "", [])).toEqual([]);
+  });
+
   describe("body findings on the rendered route (render_outputs)", () => {
     const entry = (over: Record<string, unknown>) => ({
       disposition: "posted",

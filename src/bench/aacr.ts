@@ -38,7 +38,11 @@ import {
 } from "@quickchatai/pi-quickreview/src/severity.js";
 import type { PrFileEntry } from "../github.js";
 import { parseHunkHeader } from "@quickchatai/pi-quickreview/src/hunkheader.js";
-import { entryDisposition, recordSide } from "@quickchatai/pi-quickreview/src/findingkey.js";
+import {
+  entryDisposition,
+  recordEntries,
+  recordSide,
+} from "@quickchatai/pi-quickreview/src/findingkey.js";
 
 // The offline override (`benchAppendix`) and the event-stream readers are the
 // one-shot round's own, so they live in the core (packages/pi-plugin/src/engine/caseout.ts,
@@ -1089,11 +1093,10 @@ export function bodyPostedFindings(
   reviewMd: string,
   inline: readonly BenchComment[],
 ): BenchComment[] {
+  // `findings`, else the legacy `candidates` — the renderer's own precedence.
   const rows =
-    typeof record === "object" &&
-    record !== null &&
-    Array.isArray((record as { findings?: unknown }).findings)
-      ? (record as { findings: unknown[] }).findings
+    typeof record === "object" && record !== null && !Array.isArray(record)
+      ? (recordEntries(record as Record<string, unknown>) ?? [])
       : [];
   const posted = rows
     .map((row) => (typeof row === "object" && row !== null ? row : {}) as Record<string, unknown>)
