@@ -118,6 +118,9 @@ export interface ModelCliDeps {
   /** The bot's refresher is renewing the login right now (`refresherOwnsLogin`):
    * a login shorter than a review is kept, as a worker keeps it. Absent: no. */
   owner?: boolean;
+  /** The providers that refresher says it leaves alone: `owner` does not
+   * cover a login of one. Absent: none. */
+  unrenewed?: readonly string[];
   out: (line: string) => void;
   err: (line: string) => void;
   /** How long a review may last; default `REVIEW_WINDOW_MS`. */
@@ -193,6 +196,7 @@ async function resolve(
     srcDir: loginDir,
     needMs: deps.needMs ?? REVIEW_WINDOW_MS,
     owner: deps.owner === true,
+    ...(deps.unrenewed ? { unrenewed: deps.unrenewed } : {}),
     ...(deps.now ? { now: deps.now } : {}),
   });
   const modelEnv =
@@ -501,16 +505,18 @@ export async function cmdModel(
  * rule a worker's spec is built with: `[login_refresh] enabled` in the
  * install's own config (`toml`; null when the shipped defaults stand in, and
  * no daemon runs on those), and the refresher's status file beside the login
- * saying it works. A file that is not there or cannot be read says nothing
- * renews the login.
+ * saying it works (`owner`). A file that is not there or cannot be read says
+ * nothing renews the login. `unrenewed`: the providers that file says the
+ * refresher leaves alone, which `owner` does not cover.
  */
 export async function refresherOwnsLogin(o: {
   toml: string | null;
   loginDir: string;
   now: number;
   alive?: (pid: number) => boolean;
-}): Promise<boolean> {
-  if (o.toml === null) return false;
+}): Promise<{ owner: boolean; unrenewed: string[] }> {
+  const none = { owner: false, unrenewed: [] };
+  if (o.toml === null) return none;
   let enabled = false;
   try {
     const { parse } = await import("smol-toml");
@@ -520,23 +526,27 @@ export async function refresherOwnsLogin(o: {
       section !== null &&
       (section as Record<string, unknown>)["enabled"] === true;
   } catch {
-    return false;
+    return none;
   }
-  if (!enabled) return false;
+  if (!enabled) return none;
   // Loaded only where a refresher may run: the daemon's own module.
-  const { LOGIN_STATUS_FILE, loginOwnerOf } = await import("./loginrefresh/owner.js");
+  const { LOGIN_STATUS_FILE, loginOwnerOf, refresherAliveIn, unrenewedOf } =
+    await import("./loginrefresh/owner.js");
   let statusText: string | null = null;
   try {
     statusText = readFileSync(join(o.loginDir, LOGIN_STATUS_FILE), "utf8");
   } catch {
     // no file, or one that cannot be read: nothing is known to renew the login
   }
-  return loginOwnerOf({
+  const owner = loginOwnerOf({
     enabled,
     statusText,
     now: o.now,
-    ...(o.alive ? { alive: o.alive } : {}),
+    // This verb may run on the host, outside the refresher's PID namespace:
+    // its lock, not the pid it wrote, says whether it is there.
+    alive: o.alive ?? refresherAliveIn(o.loginDir),
   });
+  return owner ? { owner, unrenewed: unrenewedOf(statusText) } : none;
 }
 
 /**
@@ -616,11 +626,11 @@ export async function runModelCli(
       secretsDir: oneShotSecretsDir(loaded.cfg.github.secrets_dir, sandboxRoot()),
       daemon: loaded.path !== null,
       // What a worker of this install is told as it starts.
-      owner: await refresherOwnsLogin({
+      ...(await refresherOwnsLogin({
         toml: loaded.path !== null ? loaded.toml : null,
         loginDir,
         now: Date.now(),
-      }),
+      })),
       out,
       err,
     };

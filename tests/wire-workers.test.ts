@@ -27,6 +27,7 @@ import { IpcServer } from "../src/ipc/server.js";
 import { WorkerSessionHost } from "../src/worker-session-host.js";
 import { CHECK_EVERY_MS, STATUS_FILE } from "../src/loginrefresh/refresher.js";
 import type { LoginRefreshFileStatus } from "../src/loginrefresh/types.js";
+import { unrenewedOf } from "../src/loginrefresh/owner.js";
 import {
   LOGIN_OWNER_FRESH_MS,
   LOGIN_STATUS_FILE,
@@ -360,6 +361,32 @@ describe("the worker world", () => {
       healthy({ last_error: "prov-a: 400 invalid_grant", error_since: "2026-11-11T11:50:00Z" }),
     );
     expect(r.specOf(row).login_owner).toBe(false);
+  });
+
+  // MUTATION: leave `login_unrenewed` out of buildSpec (src/workerworld.ts)
+  // — the worker takes a short login the refresher says it skips on the
+  // refresher's word, and this fails.
+  it("names in the spec the providers the refresher says it leaves alone", () => {
+    const loginDir = join(dir, "login");
+    mkdirSync(loginDir, { recursive: true });
+    const write = (text: string): void => writeFileSync(join(loginDir, LOGIN_STATUS_FILE), text);
+    const r = rig({}, {}, { loginRefresh: true, loginDir, now: () => NOW });
+    const row = r.world.supervisor.submit({ pr: 7, kind: "wake", round_no: null, payload: "w" });
+    write(healthy());
+    expect(r.specOf(row)).not.toHaveProperty("login_unrenewed");
+    write(healthy({ skipped: [{ provider: "prov-x", reason: "pi has no OAuth flow for it" }] }));
+    const spec = r.specOf(row);
+    expect(spec.login_owner).toBe(true);
+    expect(spec.login_unrenewed).toEqual(["prov-x"]);
+    expect(parseWorkerSpec(JSON.parse(JSON.stringify(spec))).login_unrenewed).toEqual(["prov-x"]);
+    expect(unrenewedOf(null)).toEqual([]);
+    for (const text of [
+      "{ not json",
+      "null",
+      '{"skipped": "prov-x"}',
+      '{"skipped": [{"provider": 1}]}',
+    ])
+      expect(unrenewedOf(text), text).toEqual([]);
   });
 
   /** A healthy refresher's file in `<dir>/login`. */

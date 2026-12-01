@@ -119,16 +119,21 @@ export function acquireLoginLock(
   });
 }
 
-/** What `removeLegacyLockFile` found at the old lock path. */
-export type LegacyLockOutcome = "absent" | "not-a-file" | "removed" | "unremovable";
+/** What `removeLegacyLockFile` found at the old lock path. `undetermined`:
+ * the probe could not tell whether a refresher holds it, so it was left. */
+export type LegacyLockOutcome =
+  "absent" | "not-a-file" | "removed" | "unremovable" | "undetermined";
 
 /**
  * Remove the plain lock FILE an earlier refresher left at `path` (the old
  * `auth.json.lock`, which is pi's proper-lockfile path and breaks every pi CLI
  * while it is a file). Only a regular file is removed: a directory there is
- * pi's own live lock and a symlink is not ours, so both are left alone. Throws
- * `LoginLockHeld` when a refresher of an earlier build still holds a flock on
- * it (the two would otherwise run side by side on different lock files).
+ * pi's own live lock and a symlink is not ours, so both are left alone, and
+ * so is a file the probe could not take the lock on and give back (no flock,
+ * or flock failed): whether an earlier build's refresher holds it is unknown.
+ * Throws `LoginLockHeld` when a refresher of an earlier build still holds a
+ * flock on it (the two would otherwise run side by side on different lock
+ * files).
  */
 export function removeLegacyLockFile(
   path: string,
@@ -147,6 +152,7 @@ export function removeLegacyLockFile(
     { stdio: "ignore" },
   );
   if (probe.status === LOCK_HELD_EXIT) throw new LoginLockHeld(path);
+  if (probe.error || probe.status !== 0) return "undetermined";
   try {
     unlinkSync(path);
     return "removed";

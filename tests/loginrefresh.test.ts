@@ -33,6 +33,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -55,6 +56,9 @@ import {
   removeLegacyLockFile,
 } from "../src/loginrefresh/lock.js";
 import { holdRefresher, refresherRuns } from "../src/loginrefresh/handover.js";
+import { npmVerbDeps } from "../src/npmverbs.js";
+import { refresherOwnsLogin } from "../src/modelcli.js";
+import { LOGIN_LOCK_FILE, refresherAliveIn } from "../src/loginrefresh/owner.js";
 import { expiredWhy, hostLoginOwner, isLoginError } from "../src/home/loginowner.js";
 import {
   AUTH_FILE,
@@ -66,11 +70,14 @@ import {
   PAUSE_FILE,
   PAUSE_STALE_MS,
   PI_REFRESH_WINDOW_MS,
+  REFRESH_TIMEOUT_MS,
   STATUS_FILE,
+  STOP_WAIT_MS,
   expiryText,
   redactError,
   type RefresherDeps,
 } from "../src/loginrefresh/refresher.js";
+import { STOP_GRACE_MS } from "../src/openviking/supervisor.js";
 import { piOAuthRefresh } from "../src/loginrefresh/pirefresh.js";
 import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import {
@@ -572,6 +579,23 @@ describe("the lock is never pi's", () => {
     expect(removeLegacyLockFile(join(dir, "absent.lock"))).toBe("absent");
   });
 
+  // MUTATION: unlink the old lock file whatever the probe answered (only a
+  // held lock refused) — a file an earlier build's refresher may still lock is
+  // removed on a probe that said nothing, and this fails.
+  it("removes the old lock file only when the probe got the lock: a probe that cannot tell leaves it", () => {
+    const dir = agentDir();
+    const legacy = join(dir, LEGACY_LOCK_FILE);
+    writeFileSync(legacy, "");
+    // flock that fails (cannot open the file, say), and flock that is not there
+    expect(removeLegacyLockFile(legacy, { flockBin: "false" })).toBe("undetermined");
+    expect(removeLegacyLockFile(legacy, { flockBin: join(dir, "no-such-flock") })).toBe(
+      "undetermined",
+    );
+    expect(existsSync(legacy)).toBe(true);
+    expect(removeLegacyLockFile(legacy)).toBe("removed");
+    expect(existsSync(legacy)).toBe(false);
+  });
+
   it("refuses to start while an earlier build's refresher still holds the old lock, and lets go of the new one", async () => {
     const r = await rig();
     const legacy = join(r.dir, LEGACY_LOCK_FILE);
@@ -752,6 +776,99 @@ describe("failures", () => {
   });
 });
 
+describe("stopping", () => {
+  // MUTATION: release the lock in LoginRefresher.stop without waiting for the
+  // tick in flight — the provider has rotated the refresh token, the process
+  // exits before the new one is on disk, the login is dead, and this fails.
+  it("writes a refresh in flight before it drops the lock, and starts no other", async () => {
+    const r = await rig();
+    const logins = (expires: number): void =>
+      writeFileSync(
+        join(r.dir, AUTH_FILE),
+        JSON.stringify({
+          first: { type: "oauth", access: "a1", refresh: "r1", expires },
+          second: { type: "oauth", access: "b1", refresh: "s1", expires },
+        }) + "\n",
+      );
+    logins(r.clk.now() + 24 * HOUR);
+    let answer: () => void = () => undefined;
+    const answered = new Promise<void>((res) => (answer = res));
+    const asked: string[] = [];
+    const refresher = await start(r, {
+      refresh: async (provider) => {
+        asked.push(provider);
+        await answered;
+        return { access: `${provider}-2`, refresh: `${provider}-r2`, expires: r.clk.now() + HOUR };
+      },
+    });
+    logins(r.clk.now() + HOUR);
+    r.clk.advance(10 * 60_000);
+    const ticking = refresher.tick(); // the first refresh is now out at the provider
+    await Promise.resolve();
+    expect(asked).toEqual(["first"]);
+    let stopped = false;
+    const stopping = refresher.stop().then(() => (stopped = true));
+    await new Promise((res) => setTimeout(res, 50));
+    expect(stopped).toBe(false);
+    expect(loginLockHeld(join(r.dir, LOCK_FILE))).toBe(true);
+    answer();
+    await stopping;
+    await ticking;
+    const after = JSON.parse(readFileSync(join(r.dir, AUTH_FILE), "utf8")) as Record<
+      string,
+      { refresh: string }
+    >;
+    expect(after["first"]!.refresh).toBe("first-r2"); // the rotated token is on disk
+    expect(after["second"]!.refresh).toBe("s1"); // and nothing else was begun
+    expect(asked).toEqual(["first"]);
+    expect(loginLockHeld(join(r.dir, LOCK_FILE))).toBe(false);
+  });
+});
+
+describe("stopping inside the supervisor's grace", () => {
+  // The supervisor SIGKILLs a child its SIGTERM did not end within
+  // STOP_GRACE_MS (and docker's 10 s stop grace bounds the whole daemon), while
+  // a refresh may take up to REFRESH_TIMEOUT_MS. So stop() waits for an answer
+  // only as long as fits, then cuts the refresh through its signal.
+  // MUTATION: drop the stop-time abort from LoginRefresher.stop (wait for the
+  // refresh however long it takes) — a provider slow to answer holds the
+  // refresher past the supervisor's SIGKILL, and this fails.
+  it("cuts a refresh the provider has not answered within its stop wait, writes nothing, and counts no failure", async () => {
+    expect(STOP_WAIT_MS).toBeLessThan(REFRESH_TIMEOUT_MS);
+    expect(STOP_WAIT_MS + 1_000).toBeLessThanOrEqual(STOP_GRACE_MS);
+    const r = await rig();
+    writeLogin(r.dir, { expires: r.clk.now() + 24 * HOUR });
+    let signal: AbortSignal | undefined;
+    const refresher = await start(r, {
+      stopWaitMs: 50,
+      // a provider that never answers: only the signal ends the request
+      refresh: (_p, _c, s) => {
+        signal = s;
+        return new Promise((_, reject) =>
+          s.addEventListener("abort", () => reject(s.reason as Error), { once: true }),
+        );
+      },
+    });
+    writeLogin(r.dir, { expires: r.clk.now() + HOUR });
+    const before = readFileSync(join(r.dir, AUTH_FILE), "utf8");
+    r.clk.advance(10 * 60_000);
+    const ticking = refresher.tick(); // the refresh is out at the provider
+    expect(signal?.aborted).toBe(false);
+    const outcome = await Promise.race([
+      refresher.stop().then(() => "stopped"),
+      new Promise((res) => setTimeout(() => res("still waiting"), 2_000)),
+    ]);
+    expect(outcome).toBe("stopped");
+    await ticking;
+    expect(signal?.aborted).toBe(true);
+    expect(loginLockHeld(join(r.dir, LOCK_FILE))).toBe(false);
+    expect(readFileSync(join(r.dir, AUTH_FILE), "utf8")).toBe(before);
+    expect(r.failures).toEqual([]);
+    expect(readStatus(r.dir).last_error).toBeNull();
+    expect(r.logs.some((l) => l.includes("stopped before"))).toBe(true);
+  });
+});
+
 describe("the pause", () => {
   it("stops refreshing and writing, keeps the lock, and resumes on whatever file is there after", async () => {
     const r = await rig();
@@ -841,6 +958,10 @@ describe("the pause", () => {
     const refresher = await start(r);
     r.oauth.failWith(null);
     const pause = writePause(r);
+    // and a login's own mark beside it, left by a home killed mid-login
+    const mark = join(r.dir, `${PAUSE_FILE}.4242-left`);
+    writeFileSync(mark, "");
+    utimesSync(mark, new Date(r.clk.now()), new Date(r.clk.now()));
     r.clk.advance(14 * 60_000);
     await refresher.tick();
     expect(readStatus(r.dir).paused).toBe(true);
@@ -849,6 +970,7 @@ describe("the pause", () => {
     expect(PAUSE_STALE_MS).toBe(15 * 60_000);
     await refresher.tick();
     expect(existsSync(pause)).toBe(false);
+    expect(existsSync(mark)).toBe(false);
     expect(readStatus(r.dir).paused).toBe(false);
     expect(r.oauth.grants()).toBe(1); // it resumed and refreshed
     expect(r.logs.some((l) => l.includes("lifted a pause file"))).toBe(true);
@@ -1204,6 +1326,21 @@ describe("the supervisor", () => {
     expect(await s.sup.whenResumed(1)).toBe(true); // not paused: at once
   });
 
+  // MUTATION: answer paused() from the last poll's cache — a pause the
+  // refresher acknowledged since that poll does not hold a spawn, a worker
+  // borrows the file the login is rewriting, and this fails.
+  it("the spawn gate reads the refresher's word when it asks, not at the last poll", () => {
+    const s = supRig();
+    s.sup.start();
+    s.setFile({});
+    s.fire(LOGIN_STATUS_POLL_MS);
+    expect(s.sup.paused()).toBe(false);
+    s.setFile({ paused: true }); // acknowledged after that poll
+    expect(s.sup.paused()).toBe(true);
+    s.setFile({ paused: false });
+    expect(s.sup.paused()).toBe(false);
+  });
+
   it("gives up the hold after its bound", async () => {
     const s = supRig();
     s.sup.start();
@@ -1463,6 +1600,51 @@ describe("one login per box: the hand-over", () => {
   });
 });
 
+describe("one login per box: whether the refresher renews the login, seen from the host", () => {
+  // The daemon's refresher runs in its container and writes its pid there; a
+  // `qcr model` on the host shares the login dir, not the PID namespace.
+  const OTHER_NAMESPACE_PID = 4_194_305; // above any pid_max: no process here has it
+
+  // MUTATION: ask only the pid in refresherOwnsLogin (src/modelcli.ts drops
+  // `refresherAliveIn`) — the host takes the container's refresher for a dead
+  // one, refuses a short login every worker keeps, and this fails.
+  it("asks the refresher's lock, not the pid it wrote, whether it is there", async () => {
+    expect(LOGIN_LOCK_FILE).toBe(LOCK_FILE);
+    const r = await rig();
+    const status = (pid: number): void =>
+      writeFileSync(
+        join(r.dir, STATUS_FILE),
+        JSON.stringify({
+          pid,
+          checked_at: new Date().toISOString(),
+          paused: false,
+          last_error: null,
+        }),
+      );
+    const ask = async (): Promise<boolean> =>
+      (
+        await refresherOwnsLogin({
+          toml: "[login_refresh]\nenabled = true\n",
+          loginDir: r.dir,
+          now: Date.now(),
+        })
+      ).owner;
+    status(OTHER_NAMESPACE_PID);
+    expect(await ask()).toBe(false); // no lock file: the pid is asked, and nothing has it
+    const lock = await acquireLoginLock(join(r.dir, LOCK_FILE));
+    cleanups.push(() => lock.release());
+    expect(await ask()).toBe(true); // held: it runs, whatever its pid means here
+    await lock.release();
+    status(process.pid);
+    expect(await ask()).toBe(false); // free: a pid that is there here is not a refresher
+    // where flock cannot tell, the pid is all there is to ask
+    expect(existsSync(join(r.dir, LOCK_FILE))).toBe(true);
+    const flockBin = join(r.dir, "no-such-flock");
+    expect(refresherAliveIn(r.dir, { flockBin })(process.pid)).toBe(true);
+    expect(refresherAliveIn(r.dir, { flockBin })(OTHER_NAMESPACE_PID)).toBe(false);
+  });
+});
+
 describe("one login per box: the home's re-login", () => {
   // MUTATION: resolve holdRefresher without waiting for `"paused": true`, or keep the
   // pause file after release — this fails.
@@ -1519,6 +1701,47 @@ describe("one login per box: the home's re-login", () => {
     );
   });
 
+  // MUTATION: have a hold's release remove the shared pause file whatever
+  // other holds there are (or drop the marks from the refresher's pauseActive)
+  // — the first login's release resumes the refresher under the second
+  // login, and this fails.
+  it("one login's release leaves another login's pause in place", async () => {
+    const r = await rig();
+    writeLogin(r.dir, { expires: Date.now() + 24 * HOUR });
+    const refresher = await start(r, { now: Date.now });
+    const o = { pollMs: 0, sleep: () => refresher.tick() };
+    const first = await holdRefresher(r.dir, o);
+    const second = await holdRefresher(r.dir, o);
+    expect(first).toMatchObject({ ok: true, held: true });
+    expect(second).toMatchObject({ ok: true, held: true });
+    if (first.ok) first.release();
+    await refresher.tick();
+    expect(readStatus(r.dir).paused).toBe(true); // the second login still holds it
+    if (second.ok) second.release();
+    await refresher.tick();
+    expect(readStatus(r.dir).paused).toBe(false);
+    expect(readdirSync(r.dir).filter((n) => n.startsWith(PAUSE_FILE))).toEqual([]);
+  });
+
+  // MUTATION: implement npmVerbDeps' runInteractive with spawnSync — `qcr
+  // login` holds the thread while pi is open, the hold's renewal never fires,
+  // and this fails.
+  it("qcr login's child runs with this process still turning, so a long login keeps its pause", async () => {
+    let turns = 0;
+    const turning = setInterval(() => (turns += 1), 5);
+    try {
+      const r = await npmVerbDeps(root).runInteractive(
+        process.execPath,
+        ["-e", "setTimeout(() => {}, 300)"],
+        {},
+      );
+      expect(r).toEqual({ status: 0 });
+    } finally {
+      clearInterval(turning);
+    }
+    expect(turns).toBeGreaterThan(0);
+  });
+
   it("refuses, and lifts its pause file, when the refresher does not pause in time", async () => {
     const r = await rig();
     writeLogin(r.dir, { expires: r.clk.now() + 24 * HOUR });
@@ -1533,7 +1756,7 @@ describe("one login per box: the home's re-login", () => {
     });
     expect(hold.ok).toBe(false);
     if (!hold.ok) expect(hold.why).toMatch(/did not pause within 3 s/);
-    expect(existsSync(join(r.dir, PAUSE_FILE))).toBe(false);
+    expect(readdirSync(r.dir).filter((n) => n.startsWith(PAUSE_FILE))).toEqual([]);
   });
 
   it("reads 'login expired' from the refresher's record: a refused grant, or a failing refresh past expiry", () => {

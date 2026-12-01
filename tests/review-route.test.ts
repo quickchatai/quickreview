@@ -842,12 +842,13 @@ describe("qcr login: the help and the route line", () => {
       pkgRoot: join(tmp, "pkg"),
       piCli: () => join(tmp, "pkg", "pi-cli.js"),
       pluginDir: () => join(tmp, "pkg", "plugin"),
-      run: () => {
+      run: () => ({ status: 0 }),
+      runInteractive: () => {
         writeFileSync(
           join(home, "auth.json"),
           JSON.stringify({ [BUILTIN]: { type: "oauth", access: "a", refresh: "r", expires: 1 } }),
         );
-        return { status: 0 };
+        return Promise.resolve({ status: 0 });
       },
       interactive: true,
       out: (l) => out.push(l),

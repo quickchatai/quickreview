@@ -1,7 +1,11 @@
 // Is the login refresher renewing the login right now. Its own module, importing
-// only the status type, so the daemon's worker assembly and the `qcr model` verb
-// (a route that must not reach the state store) ask the same question.
+// only the status type and the lock's probe, so the daemon's worker assembly
+// and the `qcr model` verb (a route that must not reach the state store) ask
+// the same question.
 
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { loginLockHeld } from "./lock.js";
 import type { LoginRefreshFileStatus } from "./types.js";
 
 /** The file the login refresher publishes its state in, beside the login
@@ -14,6 +18,10 @@ export const LOGIN_STATUS_FILE = "loginrefresh.status.json";
  * check is not a dead refresher and a dead one is noticed within two. */
 export const LOGIN_OWNER_FRESH_MS = 20 * 60_000;
 
+/** The refresher's single-instance lock beside the login (refresher.ts
+ * `LOCK_FILE`), named here for the same reason as the status file. */
+export const LOGIN_LOCK_FILE = "loginrefresh.lock";
+
 /** Is a process with this pid there. One this process may not signal is. */
 function pidAlive(pid: number): boolean {
   try {
@@ -22,6 +30,23 @@ function pidAlive(pid: number): boolean {
   } catch (err) {
     return (err as NodeJS.ErrnoException).code === "EPERM";
   }
+}
+
+/**
+ * `loginOwnerOf`'s `alive` for a process that may not share the refresher's
+ * PID namespace: a `qcr model` on the host, beside a daemon's container whose
+ * refresher wrote its own pid, which names nothing (or another process) here.
+ * The refresher is there while its lock beside the login is held: a flock is
+ * on the file, which the container and the host share. Where the lock cannot
+ * tell (no lock file beside the login, or no flock here), the pid is asked of
+ * this system.
+ */
+export function refresherAliveIn(
+  loginDir: string,
+  o: { flockBin?: string } = {},
+): (pid: number) => boolean {
+  const lock = join(loginDir, LOGIN_LOCK_FILE);
+  return (pid) => (existsSync(lock) ? loginLockHeld(lock, o) : null) ?? pidAlive(pid);
 }
 
 /**
@@ -62,4 +87,28 @@ export function loginOwnerOf(o: {
   return typeof pid === "number" && Number.isSafeInteger(pid) && pid > 0
     ? (o.alive ?? pidAlive)(pid)
     : false;
+}
+
+/**
+ * The providers the refresher's status file (`statusText`) says it leaves
+ * alone: its `skipped`, the due OAuth logins pi has no flow to refresh. Its
+ * `loginOwnerOf` word covers every other login, never these: a short login of
+ * one has to last a whole command like any other. Empty when the file names
+ * none, or says nothing readable.
+ */
+export function unrenewedOf(statusText: string | null): string[] {
+  if (statusText === null) return [];
+  let status: unknown;
+  try {
+    status = JSON.parse(statusText);
+  } catch {
+    return [];
+  }
+  if (typeof status !== "object" || status === null) return [];
+  const skipped = (status as Partial<LoginRefreshFileStatus>).skipped;
+  if (!Array.isArray(skipped)) return [];
+  return skipped.flatMap((s: unknown) => {
+    const provider = (s as { provider?: unknown } | null)?.provider;
+    return typeof provider === "string" && provider !== "" ? [provider] : [];
+  });
 }

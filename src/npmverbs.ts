@@ -21,7 +21,7 @@
 //
 // Everything effectful is injected, so tests drive each verb with fakes;
 // `npmVerbDeps()` is the real assembly.
-import { spawnSync, type SpawnSyncOptions } from "node:child_process";
+import { spawn, spawnSync, type SpawnSyncOptions } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { loginSummary } from "@quickchatai/pi-quickreview/src/engine/auth.js";
@@ -92,6 +92,14 @@ export interface NpmVerbDeps {
     args: readonly string[],
     opts: { env?: NodeJS.ProcessEnv },
   ) => { status: number | null; error?: Error };
+  /** `run`, without blocking this process while the child is open: `qcr
+   * login`'s hold on the refresher renews its pause on a timer meanwhile
+   * (src/loginrefresh/handover.ts), and a timer cannot fire under spawnSync. */
+  runInteractive: (
+    cmd: string,
+    args: readonly string[],
+    opts: { env?: NodeJS.ProcessEnv },
+  ) => Promise<{ status: number | null; error?: Error }>;
   /** Is this an interactive terminal (stdin and stdout)? */
   interactive: boolean;
   out: (line: string) => void;
@@ -118,6 +126,22 @@ export function npmVerbDeps(pkgRoot: string): NpmVerbDeps {
       const r = spawnSync(cmd, [...args], o);
       return { status: r.status, ...(r.error ? { error: r.error } : {}) };
     },
+    runInteractive: (cmd, args, opts) =>
+      new Promise((resolve) => {
+        try {
+          const child = spawn(cmd, [...args], {
+            stdio: "inherit",
+            ...(opts.env ? { env: opts.env } : {}),
+          });
+          child.once("error", (error) => resolve({ status: null, error }));
+          child.once("exit", (status) => resolve({ status }));
+        } catch (error) {
+          resolve({
+            status: null,
+            error: error instanceof Error ? error : new Error(String(error)),
+          });
+        }
+      }),
     interactive: Boolean(process.stdin.isTTY && process.stdout.isTTY),
     out: (l) => console.log(l),
     err: (l) => console.error(l),
@@ -271,7 +295,8 @@ async function runLogin(
     // Inside tmux already: the login session is a session of its own, not nested.
     const env: NodeJS.ProcessEnv = { ...deps.env };
     delete env["TMUX"];
-    const r = deps.run(argv[0]!, argv.slice(1), { env });
+    // Awaited, never run under spawnSync: the hold renews its pause meanwhile.
+    const r = await deps.runInteractive(argv[0]!, argv.slice(1), { env });
     if (r.error) {
       deps.err(`qcr login: tmux could not start: ${r.error.message}`);
       return 1;
@@ -283,7 +308,7 @@ async function runLogin(
     );
     // --no-approve as on the tmux route (src/pilogin.ts): a login needs
     // nothing from this folder, so pi neither asks to trust it nor trusts it.
-    const r = deps.run(deps.execPath, [pi, "--no-approve"], {});
+    const r = await deps.runInteractive(deps.execPath, [pi, "--no-approve"], {});
     if (r.error) {
       deps.err(`qcr login: pi could not start: ${r.error.message}`);
       return 1;

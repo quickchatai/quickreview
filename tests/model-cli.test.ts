@@ -954,6 +954,12 @@ describe("qcr model for a process: which directories its environment names", () 
     const owned = await asProcess(envOf());
     expect(owned.ok).toBe(true);
     expect(owned.route).toMatchObject({ provider: SIGN_IN, credential: { kind: "oauth" } });
+    // MUTATION: drop `unrenewed` from runModelCli's deps (src/modelcli.ts) —
+    // the verb names a route on a login the refresher says it skips, and
+    // this fails.
+    // a refresher that says it leaves this provider alone renews nothing of it
+    status({ skipped: [{ provider: SIGN_IN, reason: "pi has no OAuth flow for it" }] });
+    expect((await asProcess(envOf())).refusal?.code).toBe("login-too-short");
     // failing, or paused for a sign-in: it renews nothing
     status({ last_error: "refresh refused" });
     expect((await asProcess(envOf())).refusal?.code).toBe("login-too-short");
@@ -982,8 +988,16 @@ describe("qcr model for a process: which directories its environment names", () 
         last_error: null,
       }),
     );
-    const ask = (o: Partial<Parameters<typeof refresherOwnsLogin>[0]>): Promise<boolean> =>
-      refresherOwnsLogin({ toml: toml(true), loginDir: agent, now: NOW, alive: () => true, ...o });
+    const ask = async (o: Partial<Parameters<typeof refresherOwnsLogin>[0]>): Promise<boolean> =>
+      (
+        await refresherOwnsLogin({
+          toml: toml(true),
+          loginDir: agent,
+          now: NOW,
+          alive: () => true,
+          ...o,
+        })
+      ).owner;
     expect(await ask({})).toBe(true);
     expect(await ask({ alive: () => false })).toBe(false);
     expect(await ask({ toml: toml(false) })).toBe(false);

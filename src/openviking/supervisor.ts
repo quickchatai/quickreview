@@ -68,7 +68,7 @@ export type SpawnFn = (
 export type Schedule = (fn: () => void, ms: number) => () => void;
 
 /** How long a SIGTERM'd child gets before SIGKILL on daemon shutdown. */
-const STOP_GRACE_MS = 5_000;
+export const STOP_GRACE_MS = 5_000;
 
 /** A supervised child's stdout and stderr, line-buffered: each complete,
  * non-blank line (trailing whitespace trimmed) goes to `onLine`; a partial

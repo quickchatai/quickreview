@@ -147,8 +147,16 @@ export class LoginRefreshSupervisor {
     this.armPoll();
   }
 
-  /** A login holds the handover: spawns that borrow auth.json wait. */
+  /** A login holds the handover: spawns that borrow auth.json wait. The
+   * refresher's file is read now, not at the last poll: a login starts
+   * rewriting auth.json as soon as the refresher says it paused. */
   paused(): boolean {
+    this.readFile();
+    return this.pausedAsRead();
+  }
+
+  /** The cached file says the running refresher is paused. */
+  private pausedAsRead(): boolean {
     return this.current()?.paused === true;
   }
 
@@ -288,7 +296,7 @@ export class LoginRefreshSupervisor {
         // marked only once raised: a failed write leaves the episode to the next poll
         this.raisedFor = file.error_since;
       }
-      if (!this.paused()) for (const w of this.resumeWaiters.splice(0)) w();
+      if (!this.pausedAsRead()) for (const w of this.resumeWaiters.splice(0)) w();
     } catch (err) {
       this.deps.log("login refresh: status file unreadable", err);
     }

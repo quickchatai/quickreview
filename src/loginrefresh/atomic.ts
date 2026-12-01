@@ -43,7 +43,9 @@ export function writeFileAtomic(target: string, text: string, o: AtomicWriteOpti
   const tmp = join(dirname(target), `.${basename(target)}.${process.pid}.tmp`);
   const fd = openSync(tmp, "w", LOGIN_FILE_MODE);
   try {
-    writeSync(fd, text);
+    // writeSync may take fewer bytes than it is handed: write until all are in.
+    const bytes = Buffer.from(text, "utf8");
+    for (let off = 0; off < bytes.length;) off += writeSync(fd, bytes, off, bytes.length - off);
     fsyncSync(fd);
   } catch (err) {
     closeSync(fd);

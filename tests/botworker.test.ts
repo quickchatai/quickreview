@@ -296,6 +296,21 @@ describe("the spec the daemon answers with", () => {
       );
   });
 
+  // MUTATION: drop login_unrenewed from parseWorkerSpec — the providers the
+  // refresher leaves alone never reach the worker, and this fails.
+  it("carries the providers the refresher leaves alone: a list of names, absent when there are none", () => {
+    const spec = parseWorkerSpec(
+      JSON.parse(JSON.stringify({ ...good(), login_owner: true, login_unrenewed: ["prov-x"] })),
+    );
+    expect(spec.login_unrenewed).toEqual(["prov-x"]);
+    expect(parseWorkerSpec(JSON.parse(JSON.stringify(good()))).login_unrenewed).toBeUndefined();
+    for (const bad of ["prov-x", [""], [1], null])
+      expect(
+        () => parseWorkerSpec({ ...good(), login_unrenewed: bad }),
+        JSON.stringify(bad),
+      ).toThrow(/`login_unrenewed` must be a list of provider names/);
+  });
+
   // A config that pins no model hands the worker a spec with no model part.
   // MUTATION: read `model` with str() again in parseWorkerSpec (a non-empty
   // string) — the unpinned spec is `bad_request`, and this fails.
@@ -1073,6 +1088,29 @@ describe("the model route, resolved before the first session", () => {
       const owned = workerRoute({ ...base(), model: "", login_owner: true });
       expect("skipped" in owned.route && owned.route.skipped?.map((l) => l.provider)).toEqual([
         "ending",
+      ]);
+    });
+
+    // MUTATION: drop `unrenewed` from workerRoute's borrow (src/botworker.ts)
+    // — a short login of a provider the refresher skips is kept on its word,
+    // runs out mid-command with nothing to renew it, and this fails.
+    it("does not take the refresher's word for a provider it says it leaves alone", async () => {
+      writeFileSync(
+        join(world.agentDir, "auth.json"),
+        JSON.stringify({
+          short: { type: "oauth", access: "A", refresh: "R", expires: Date.now() + 10 * 60_000 },
+          noflow: { type: "oauth", access: "N", refresh: "R", expires: Date.now() + 10 * 60_000 },
+        }),
+      );
+      const owned = workerRoute({
+        ...base(),
+        model: "",
+        login_owner: true,
+        login_unrenewed: ["noflow"],
+      });
+      expect((await owned.credentials.list()).map((c) => c.providerId)).toEqual(["short"]);
+      expect("skipped" in owned.route && owned.route.skipped?.map((l) => l.provider)).toEqual([
+        "noflow",
       ]);
     });
 

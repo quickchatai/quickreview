@@ -43,19 +43,30 @@ function fakeDeps(o: {
   interactive?: boolean;
   onRun?: (r: Ran) => number | null;
   holdLogin?: NpmVerbDeps["holdLogin"];
+  /** How long the child stays open: `run` holds the thread that long, as a
+   * child under spawnSync does; `runInteractive` lets it turn. */
+  openMs?: number;
 }): { deps: NpmVerbDeps; ran: Ran[]; out: string[]; err: string[] } {
   const ran: Ran[] = [];
   const out: string[] = [];
   const err: string[] = [];
+  const child = (cmd: string, args: readonly string[], opts: { env?: NodeJS.ProcessEnv }) => {
+    const r: Ran = { cmd, args, ...(opts.env ? { env: opts.env } : {}) };
+    ran.push(r);
+    return { status: o.onRun ? o.onRun(r) : 0 };
+  };
   const deps: NpmVerbDeps = {
     env: o.env ?? { PATH: join(tmp, "empty-path"), HOME: join(tmp, "home") },
     pkgRoot: o.pkgRoot ?? "/usr/lib/node_modules/@quickchatai/quickreview",
     piCli: () => "/pkg/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
     pluginDir: () => "/pkg/node_modules/@quickchatai/pi-quickreview",
     run: (cmd, args, opts) => {
-      const r: Ran = { cmd, args, ...(opts.env ? { env: opts.env } : {}) };
-      ran.push(r);
-      return { status: o.onRun ? o.onRun(r) : 0 };
+      if (o.openMs) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, o.openMs);
+      return child(cmd, args, opts);
+    },
+    runInteractive: async (cmd, args, opts) => {
+      if (o.openMs) await new Promise((res) => setTimeout(res, o.openMs));
+      return child(cmd, args, opts);
     },
     interactive: o.interactive ?? true,
     out: (l) => out.push(l),
@@ -260,6 +271,25 @@ describe("qcr login", () => {
     expect(await cmdLogin([], f.deps)).toBe(1);
     expect(order).toEqual([`hold ${join(home, ".pi", "agent")}`, "pi", "release"]);
     expect(f.out.join("\n")).toMatch(/refresher is paused/);
+  });
+
+  // MUTATION: run the login's pi through the blocking `run` (spawnSync) again
+  // — the hold's renewal timer cannot fire while pi is open, the refresher
+  // lifts a pause file 15 minutes old in the middle of a long login, and this
+  // fails.
+  it("keeps this process turning while pi is open, so the hold renews its pause", async () => {
+    let renewals = 0;
+    const f = fakeDeps({
+      env: { PATH: join(tmp, "no-tmux"), HOME: join(tmp, "renew-home") },
+      holdLogin: () => {
+        const renew = setInterval(() => (renewals += 1), 5);
+        return Promise.resolve({ ok: true, held: true, release: () => clearInterval(renew) });
+      },
+      openMs: 100,
+    });
+    await cmdLogin([], f.deps);
+    expect(f.ran).toHaveLength(1);
+    expect(renewals).toBeGreaterThan(0);
   });
 
   it("starts nothing when the refresher cannot be paused", async () => {
