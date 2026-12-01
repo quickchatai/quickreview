@@ -1197,6 +1197,25 @@ describe("the relayout plan over a fixture shaped like the live store", () => {
     expect(parseEventTags(action.text)).toMatchObject({ kind: "ops", area: "operations" });
   });
 
+  // A `#bug` behind a `k=v` is not in the header the hash parser reads, so
+  // the header edit may not move it there. MUTATION: set kind/area by
+  // removing the tokens and appending them again — the `#bug` becomes the
+  // header's leading tag and the TUI's auto-filer files the note.
+  it("a header edit never turns a #bug behind a k=v tag into the header's defect flag", () => {
+    for (const text of ["#operations kind=note #bug a restart note", "kind=ops #bug a restart note"]) {
+      const action = planRelayout({
+        entries: [entryFrom("experiences/r.md", text, "")],
+        retired: [],
+      }).actions[0]!;
+      expect(action.kind, text).toBe("move");
+      if (action.kind !== "move") continue;
+      expect(action.why).toBe("ops note (kind=ops)");
+      expect(parseHashTags(action.text), text).toEqual(parseHashTags(text));
+      expect(parseEventTags(action.text)).toMatchObject({ kind: "ops", area: "operations" });
+      expect(isDefect(entryFrom("events/r.md", action.text, "")), text).toBe(false);
+    }
+  });
+
   const plan = planRelayout(fixtureEntries());
   const action = (id: string) => plan.actions.find((a) => a.id === id)!;
 

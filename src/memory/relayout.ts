@@ -56,8 +56,7 @@ import {
   areaOfId,
   isMovedStub,
   nameOfId,
-  withHeaderTags,
-  withoutHeaderTag,
+  withHeaderTagValues,
 } from "./layout.js";
 import type { MemoryEntry } from "./store.js";
 
@@ -225,7 +224,9 @@ function decide(e: MemoryEntry, adjudicated: ReadonlySet<string>): Decision {
     const bodySaysBug =
       loose.hash.has("bug") || loose.kv["kind"] === "bug" || loose.kv["filed"] !== undefined;
     const kind = headerDefect ? "bug" : "ops";
-    const text = withHeaderTags(withoutHeaderTag(withoutHeaderTag(e.text, "kind"), "area"), { kind, area: "operations" });
+    // Set in place: a `#bug` behind a `kind=`/`area=` token stays behind it,
+    // out of the header the auto-filer reads.
+    const text = withHeaderTagValues(e.text, { kind, area: "operations" });
     return {
       dest: EVENTS_AREA,
       why: `ops note (kind=${kind})`,
