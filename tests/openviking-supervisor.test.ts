@@ -40,6 +40,9 @@ class FakeChild extends EventEmitter implements SupervisedChild {
   killed: NodeJS.Signals[] = [];
   /** SIGTERM is ignored when true — the SIGKILL escalation path. */
   stubborn = false;
+  /** No signal produces an exit when true: a killed process the kernel has
+   * not reaped yet. */
+  unreaped = false;
 
   constructor(pid: number | undefined) {
     super();
@@ -48,6 +51,7 @@ class FakeChild extends EventEmitter implements SupervisedChild {
 
   kill(signal: NodeJS.Signals = "SIGTERM"): boolean {
     this.killed.push(signal);
+    if (this.unreaped) return true;
     if (signal === "SIGKILL" || !this.stubborn) this.exit(0, signal);
     return true;
   }
@@ -112,6 +116,7 @@ function harness(
     fetchFn?: FetchLike;
     exists?: (p: string) => boolean;
     onReady?: () => void;
+    bindHost?: string;
     /** Spawn n (0-based) fails the way Node reports it: no pid, then an
      * async `error` (and `close`) — never `exit`. */
     spawnFails?: (n: number) => boolean;
@@ -135,6 +140,7 @@ function harness(
     schedule: clock.schedule,
     ...(opts.fetchFn ? { fetchFn: opts.fetchFn } : {}),
     ...(opts.onReady ? { onReady: opts.onReady } : {}),
+    ...(opts.bindHost ? { bindHost: opts.bindHost } : {}),
   });
   return { sup, clock, children, lines, spawns };
 }
@@ -279,6 +285,15 @@ describe("OpenVikingSupervisor", () => {
     expect(h.sup.status()).toMatchObject({ enabled: true, running: true, pid: 1000, ready: false });
   });
 
+  // MUTATION: log `this.cfg.host` instead of `this.bindHost` in spawnChild's
+  // start line — this fails.
+  it("logs the address the server binds, not the loopback address it is probed on", () => {
+    const h = harness({}, { bindHost: "0.0.0.0" });
+    h.sup.start();
+    expect(h.spawns[0]!.args).toContain("0.0.0.0");
+    expect(h.lines).toContain("openviking: server started (pid 1000) on 0.0.0.0:1933");
+  });
+
   it("start() never blocks on readiness — the daemon boots memory-less", () => {
     const h = harness();
     h.sup.start();
@@ -315,6 +330,19 @@ describe("OpenVikingSupervisor", () => {
     // The split line is reassembled rather than logged twice.
     expect(h.lines).toContain("openviking: INFO listening on 1933");
     expect(h.lines).toContain("openviking: WARN slow embed");
+  });
+
+  // MUTATION: decode each chunk alone (`String(chunk)`) in foldChildLines —
+  // the split character comes out as replacement characters and this fails.
+  it("reassembles a UTF-8 character whose bytes arrive in two chunks", () => {
+    const h = harness();
+    h.sup.start();
+    const out = h.children[0]!.stdout as unknown as EventEmitter;
+    const bytes = Buffer.from("INFO café ready\n", "utf8");
+    const cut = bytes.indexOf(0xc3) + 1; // between the two bytes of "é"
+    out.emit("data", bytes.subarray(0, cut));
+    out.emit("data", bytes.subarray(cut));
+    expect(h.lines).toContain("openviking: INFO café ready");
   });
 
   it("restarts on crash, walking the backoff ladder and never giving up", () => {
@@ -454,6 +482,47 @@ describe("OpenVikingSupervisor", () => {
       // The exit walks the ordinary ladder and a new child comes up.
       expect(h.clock.fireLast()).toBe(1000);
       expect(h.children).toHaveLength(2);
+    });
+
+    // MUTATION: clear `livenessStopping` when terminateChild resolves — the
+    // child still running after its SIGKILL is stopped, counted and reported
+    // again on the next failed probe, and this fails.
+    it("a child still running after its SIGKILL is not counted as a second liveness restart", async () => {
+      const h = live();
+      h.sup.start();
+      await h.sup.poll(); // answered once: it is serving
+      const stuck = h.children[0]!;
+      stuck.unreaped = true;
+      h.answer(false);
+      for (const t of [30_000, 60_000, 90_000, 120_000]) {
+        h.at(t);
+        await h.sup.poll();
+      }
+      expect(stuck.killed).toEqual(["SIGTERM"]);
+      h.clock.fire(h.clock.delays.indexOf(5000)); // the grace window: SIGKILL
+      await new Promise((r) => setImmediate(r));
+      expect(stuck.killed).toEqual(["SIGTERM", "SIGKILL"]);
+      for (const t of [150_000, 180_000, 210_000]) {
+        h.at(t);
+        await h.sup.poll();
+      }
+      expect(h.reported).toHaveLength(1);
+      expect(h.sup.status().liveness_restarts).toBe(1);
+      expect(stuck.killed).toEqual(["SIGTERM", "SIGKILL"]);
+      // Its exit walks the ladder, and the replacement is judged afresh.
+      stuck.exit(null, "SIGKILL");
+      expect(h.clock.fireLast()).toBe(1000);
+      expect(h.children).toHaveLength(2);
+      h.answer(true);
+      h.at(240_000);
+      await h.sup.poll();
+      h.answer(false);
+      for (const t of [270_000, 300_000, 330_000, 360_000]) {
+        h.at(t);
+        await h.sup.poll();
+      }
+      expect(h.children[1]!.killed).toEqual(["SIGTERM"]);
+      expect(h.sup.status().liveness_restarts).toBe(2);
     });
 
     it("a probe that answers resets the count", async () => {
@@ -654,6 +723,32 @@ describe("OpenVikingSupervisor", () => {
     await h.sup.poll();
     expect(fired).toBe(0);
     expect(h.sup.status()).toMatchObject({ running: false, ready: false, reachable: false });
+  });
+
+  // MUTATION: drop the no-child return at the top of poll — the backoff poll
+  // installs the other listener's ready sample and fires onReady.
+  it("during a restart backoff, another listener on the port is not this server: no ready, no onReady", async () => {
+    let fired = 0;
+    const h = harness(
+      { restart_backoff_ms: [1000] },
+      {
+        fetchFn: async (url) =>
+          url.endsWith("/health") ? jsonRes(200, { version: "0.4.15" }) : jsonRes(200, {}),
+        onReady: () => {
+          fired += 1;
+        },
+      },
+    );
+    h.sup.start();
+    h.children[0]!.exit(1, null); // crashed; the respawn waits on the ladder
+    await h.sup.poll(); // something else answers the port meanwhile
+    expect(fired).toBe(0);
+    expect(h.sup.status()).toMatchObject({ running: false, reachable: false, ready: false });
+    expect(h.sup.status().checked_at).toBeUndefined();
+    h.clock.fireLast(); // the respawn
+    await h.sup.poll();
+    expect(fired).toBe(1);
+    expect(h.sup.status()).toMatchObject({ running: true, reachable: true, ready: true });
   });
 
   it("flags version drift against the triple-mirrored pin", async () => {
