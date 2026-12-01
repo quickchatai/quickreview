@@ -279,6 +279,51 @@ describe("fork + mirror prefetch (Martian)", () => {
     expect(lines.join("\n")).toMatch(/PR API answer unreadable/);
   });
 
+  // MUTATION: return the cached meta as it is on a store hit (prefetchCase) — this fails
+  it("a cached store takes the PR text and base branch the set now carries", async () => {
+    const store = join(tmp, "store-fork-set-text");
+    const opts = {
+      store,
+      remoteFor: () => NOT_THERE,
+      mirrors: new Map([["bench-org/proj__PR1234", mirror]]),
+    };
+    const first = await prefetchCase(forkCase(), {
+      ...opts,
+      fetchImpl: (async () =>
+        new Response(JSON.stringify({ title: "T", body: "B", base: { ref: "main" } }), {
+          status: 200,
+        })) as unknown as typeof fetch,
+    });
+    expect(first).toMatchObject({ title: "T", body: "B", base_ref: "main" });
+    const carried: BenchCase = {
+      ...forkCase(),
+      title: "The set's title",
+      body: "The set's body",
+      base_ref: "develop",
+    };
+    const lines: string[] = [];
+    const meta = await prefetchCase(carried, {
+      ...opts,
+      fetchImpl: (() => {
+        throw new Error("a set that carries the PR text must not call the API");
+      }) as unknown as typeof fetch,
+      log: (l) => lines.push(l),
+    });
+    const want = {
+      title: "The set's title",
+      body: "The set's body",
+      base_ref: "develop",
+      base_ref_source: "set",
+      merge_base: B0,
+    };
+    expect(meta).toMatchObject(want);
+    // The review reads the store's bench-meta.json, so the set's text is there too.
+    expect(
+      JSON.parse(readFileSync(join(storeDir(store, carried), "bench-meta.json"), "utf8")),
+    ).toMatchObject(want);
+    expect(lines.join("\n")).toMatch(/cached/);
+  });
+
   it("refuses a merge-base other than the set's", async () => {
     const c = { ...forkCase(), expect_merge_base: B1 };
     await expect(
