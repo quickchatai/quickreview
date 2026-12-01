@@ -15,7 +15,15 @@ import {
   legacyMemoryFileSource,
   parseLegacyMemory,
 } from "../src/memory/legacy-file.js";
-import { matchesQuery, normalizeTag, refOf, type MemoryEntry } from "../src/memory/store.js";
+import {
+  matchesQuery,
+  normalizeTag,
+  PINNED_BUDGET_CHARS,
+  pinnedBudget,
+  refOf,
+  tagsOf,
+  type MemoryEntry,
+} from "../src/memory/store.js";
 
 const SAMPLE = `<!-- 2026-08-19 18:13:54 [01a01ab3] -->
 #false-positive #eod-learning [[pr-5308]] compare transforms with the merge base first.
@@ -56,6 +64,39 @@ describe("the shared match predicate", () => {
 
   it("normalizeTag strips every leading # and lowercases", () => {
     expect(normalizeTag("##Pinned")).toBe("pinned");
+  });
+
+  // MUTATION: tagsOf back to `#([\w-]+)` — `#baseline.authz` reads as
+  // `baseline`, so the exact search misses it and the prefix finds it.
+  it("reads a dotted tag whole: an exact tag search finds it, never by its prefix", () => {
+    expect(tagsOf("#baseline.authz #bug. see #pr-1.")).toEqual(["baseline.authz", "bug", "pr-1"]);
+    const [e] = parseLegacyMemory(
+      "<!-- 2026-08-19 18:13:54 [d] -->\n#baseline.authz #eod-learning scope checks.\n",
+    );
+    expect(matchesQuery(e!, "", { tag: "#baseline.authz" })).toBe(true);
+    expect(matchesQuery(e!, "", { tag: "baseline" })).toBe(false);
+  });
+});
+
+describe("the pinned budget", () => {
+  const pinned = (text: string, on = true): MemoryEntry => ({
+    ...parseLegacyMemory(`<!-- 2026-08-19 18:13:54 [p] -->\n${text}\n`)[0]!,
+    pinned: on,
+  });
+
+  // The head is the pinned entries joined by one blank line
+  // (src/openviking/context.ts `pinnedHead`). MUTATION: count two separator
+  // characters per entry — one entry of exactly the budget reads as over.
+  it("counts the head as it is delivered: the pinned texts joined by one blank line", () => {
+    expect(pinnedBudget([])).toEqual({ chars: 0, over: false });
+    expect(pinnedBudget([pinned("x".repeat(PINNED_BUDGET_CHARS))])).toEqual({
+      chars: PINNED_BUDGET_CHARS,
+      over: false,
+    });
+    const half = (PINNED_BUDGET_CHARS - 2) / 2;
+    const two = [pinned("a".repeat(half)), pinned("b".repeat(half)), pinned("c".repeat(50), false)];
+    expect(pinnedBudget(two)).toEqual({ chars: PINNED_BUDGET_CHARS, over: false });
+    expect(pinnedBudget([...two, pinned("d")]).over).toBe(true);
   });
 });
 
