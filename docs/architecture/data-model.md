@@ -353,10 +353,17 @@ say — a reader must default rather than assume:
   never impersonates another.
 - `thread_decisions` — breaker state and durable backlog counts.
 
+`repo` is the repository the daemon reviews (`[github] repo`), whose pull
+requests `prs` numbers; a snapshot from an older daemon has none, and the
+home then cannot place its verdicts in a repository.
+
 Each `prs[]` entry carries `number`, `state`, `title`, `head_sha`,
 `stale_recheck`, and optionally `trigger_ts`, `updated_at`, `author`,
-`paused`, `rounds`, `last_verdict`, `current_round`, `review_failure` and
-`pause`. `current_round` is the authoritative plan and timing; live lens
+`paused`, `rounds`, `last_verdict`, `last_verdict_at`, `current_round`,
+`review_failure` and `pause`. `last_verdict_at` is when the round that
+recorded `last_verdict` finished (null with no verdict); `updated_at` is the
+row's own and moves with the PR's title, labels and pushes, so it never dates
+a review. `current_round` is the authoritative plan and timing; live lens
 activity is a separate ephemeral sidecar (`state/round-progress/`) and neither
 source impersonates the other.
 

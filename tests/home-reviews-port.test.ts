@@ -4,9 +4,9 @@
 // daemon's status snapshot as a value: what each method asks of the reviewer
 // and what it answers. No model runs and nothing is posted.
 import { afterAll, describe, expect, it } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative, sep } from "node:path";
 import {
   lastJson,
   parseRunStatus,
@@ -14,11 +14,13 @@ import {
   type QcrResult,
   type ReviewsPortDeps,
 } from "../src/home/reviews.js";
-import { realReviewsPort } from "../src/home/adapters.js";
+import { realReviewsPort, reviewCli } from "../src/home/adapters.js";
+import { detachedEntry } from "../src/reviewdetach.js";
 import type { DaemonSnapshot } from "../src/home/daemonstatus.js";
 import type { Known } from "../src/home/ports.js";
 import type { ProcessRunner } from "../src/onboard/engine.js";
 
+const ROOT = join(import.meta.dirname, "..");
 const tmp = mkdtempSync(join(tmpdir(), "home-reviews-"));
 /** A known answer's value; an unknown one fails the case with its reason. */
 const value = <T>(k: Known<T>): T => {
@@ -101,6 +103,7 @@ function seedRun(
     result?: unknown;
     stoppedAt?: number;
     pid?: number | null;
+    container?: string;
   },
 ): string {
   const dir = join(r.deps.registry, "runs", id);
@@ -115,6 +118,7 @@ function seedRun(
       label: `PR ${repo}#${pr}`,
       argv: [String(pr), "--repo", repo, "--to", "file", "--out", `/reports/pr-${pr}.md`],
       pid: o.pid === undefined ? null : o.pid,
+      ...(o.container !== undefined ? { container: o.container } : {}),
       started_at: o.startedAt ?? NOW - 60_000,
     }),
   );
@@ -278,6 +282,21 @@ describe("preview", () => {
       ok: false,
       why: "no model credential: sign in to a model provider (qcr login), then review again",
     });
+    // A priced preview that names a refusal: a start would be refused, so it
+    // is no quote whatever its price.
+    // MUTATION: read the refusal only under an `unknown` basis again
+    // (src/home/reviews.ts parsePreview) - the price is offered and the start
+    // then refused, and this fails.
+    expect(
+      await previewOf({
+        ...PLAN,
+        model: { spec: "alpha/measured-model" },
+        price_basis: "measured",
+        estimate_usd: 1.5,
+        cap_usd: 3,
+        refusal: { code: "login-too-short", text: "the beta login is too short: sign in again" },
+      }),
+    ).toEqual({ ok: false, why: "the beta login is too short: sign in again" });
     // a basis that has an estimate, and none given
     expect(
       await previewOf({ ...PLAN, price_basis: "measured", estimate_usd: null, cap_usd: null }),
@@ -393,6 +412,49 @@ describe("start, status and stop over the registry", () => {
     });
   });
 
+  // MUTATION: read only the result's `findings` in parseRunStatus
+  // (src/home/reviews.ts) - a re-review that found nothing new reads clean
+  // while its earlier findings are still open, and this fails.
+  it("a re-review's findings are its new ones and the earlier ones still open", async () => {
+    const r = rig();
+    const open = {
+      path: "src/a.ts",
+      line: 9,
+      severity: "P1",
+      title: "still broken",
+      lens: "pass-x--deep",
+      head_sha: "abc",
+    };
+    // a delta round that found nothing new
+    seedRun(r, "d1", {
+      exit: { code: 0, at: NOW - 1_000 },
+      result: { ...RESULT, findings: {}, still_open: [open] },
+    });
+    // a head unchanged since the last review: nothing reviewed, the rest still open
+    seedRun(r, "d2", {
+      pr: 4,
+      exit: { code: 0, at: NOW - 1_000 },
+      result: {
+        schema_version: 2,
+        ok: true,
+        unchanged: true,
+        cost_usd: 0,
+        still_open: [{ ...open, severity: null }],
+      },
+    });
+    const port = reviewsPort(r.deps);
+    const finding = { path: "src/a.ts", line: 9, title: "still broken", lens: "pass-x--deep" };
+    expect(value(await port.status("d1")).result?.findings).toEqual([
+      { ...finding, severity: "P1" },
+    ]);
+    expect(value(await port.status("d2")).result?.findings).toEqual([
+      { ...finding, severity: "P3" },
+    ]);
+    const m = value(await port.latest("acme/widgets"));
+    expect(m.get(3)).toMatchObject({ findings: 1, high: 1 });
+    expect(m.get(4)).toMatchObject({ findings: 1, high: 0 });
+  });
+
   it("a failed run carries why; a stopped one reads stopped; an unknown id is unknown", async () => {
     const r = rig();
     seedRun(r, "f1", {
@@ -416,6 +478,22 @@ describe("start, status and stop over the registry", () => {
     expect(r.killed).toEqual([7001]);
     expect(existsSync(join(r.deps.registry, "runs", "run1", "stopped.json"))).toBe(true);
     expect(await port.stop("run1")).toMatchObject({ ok: false });
+  });
+
+  // MUTATION: drop the container check from the port's stop
+  // (src/home/reviews.ts) - the run is marked stopped and its lock freed
+  // while its container keeps reviewing, and this fails.
+  it("stop refuses a run that is a container of its own, and marks nothing", async () => {
+    const r = rig();
+    const dir = seedRun(r, "c1", { container: "qcr-review-c1" });
+    const port = reviewsPort(r.deps);
+    expect(await port.stop("c1")).toEqual({
+      ok: false,
+      why: "review c1 runs in its own container (qcr-review-c1): stop it on the host with `qcr review stop c1`",
+    });
+    expect(existsSync(join(dir, "stopped.json"))).toBe(false);
+    expect(r.killed).toEqual([]);
+    expect(await port.status("c1")).toMatchObject({ value: { state: "running" } });
   });
 
   it("runs lists the repo's runs oldest first, for re-attaching", async () => {
@@ -600,15 +678,17 @@ describe("the Reviewed list's sources", () => {
       kind: "text",
       text: JSON.stringify({
         written_at: "2026-10-26T11:00:00Z",
+        repo: "acme/widgets",
         prs: [
           {
             number: 3,
             state: "REVIEWED",
             rounds: 2,
             last_verdict: "COMMENT",
+            last_verdict_at: "2026-10-26T09:00:00Z",
             updated_at: "2026-10-26T10:00:00Z",
           },
-          { number: 4, state: "NEW", rounds: 0, last_verdict: null },
+          { number: 4, state: "NEW", rounds: 0, last_verdict: null, last_verdict_at: null },
         ],
       }),
     };
@@ -619,7 +699,81 @@ describe("the Reviewed list's sources", () => {
       findings: null,
       high: null,
       by: "auto",
-      at: Date.parse("2026-10-26T10:00:00Z"),
+      at: Date.parse("2026-10-26T09:00:00Z"),
+    });
+  });
+
+  // MUTATION: drop the repository check from autoRounds (src/home/reviews.ts)
+  // - another repository's PR #3 reads as this one's reviewed #3, and this fails.
+  it("auto-review's verdicts are the repository's only when the daemon reviews it", async () => {
+    const r = rig();
+    const port = reviewsPort(r.deps);
+    const prs = [
+      {
+        number: 3,
+        rounds: 1,
+        last_verdict: "COMMENT",
+        last_verdict_at: "2026-10-26T09:00:00Z",
+      },
+    ];
+    r.snap = { kind: "text", text: JSON.stringify({ repo: "other/repo", prs }) };
+    expect(await port.autoRounds("acme/widgets")).toEqual({ kind: "known", value: new Map() });
+    // GitHub's names are case-insensitive
+    r.snap = { kind: "text", text: JSON.stringify({ repo: "Acme/Widgets", prs }) };
+    expect([...value(await port.autoRounds("acme/widgets")).keys()]).toEqual([3]);
+    // an older daemon names no repository: whose PRs they are is not known
+    r.snap = { kind: "text", text: JSON.stringify({ prs }) };
+    expect(await port.autoRounds("acme/widgets")).toEqual({
+      kind: "unknown",
+      why: "auto-review's status does not say which repository it reviews",
+    });
+  });
+
+  // MUTATION: date an auto review by the row's `updated_at` again
+  // (src/home/reviews.ts autoRounds) - a title edit after the verdict makes
+  // the old verdict outrank a newer review of your own, and this fails.
+  it("an auto review is dated by when its verdict's round finished, not the PR row's update", async () => {
+    const r = rig();
+    seedRun(r, "mine", {
+      pr: 3,
+      startedAt: Date.parse("2026-10-26T09:30:00Z"),
+      exit: { code: 0, at: Date.parse("2026-10-26T09:40:00Z") },
+      result: RESULT,
+    });
+    r.snap = {
+      kind: "text",
+      text: JSON.stringify({
+        repo: "acme/widgets",
+        prs: [
+          {
+            number: 3,
+            rounds: 1,
+            last_verdict: "COMMENT",
+            last_verdict_at: "2026-10-26T09:00:00Z",
+            // the title was edited after both reviews
+            updated_at: "2026-10-26T11:00:00Z",
+          },
+        ],
+      }),
+    };
+    const port = reviewsPort(r.deps);
+    const auto = value(await port.autoRounds("acme/widgets")).get(3)!;
+    const mine = value(await port.latest("acme/widgets")).get(3)!;
+    expect(auto.at).toBe(Date.parse("2026-10-26T09:00:00Z"));
+    expect(mine.at).toBeGreaterThan(auto.at);
+    // a verdict with no time: when it was reviewed is not known
+    r.snap = {
+      kind: "text",
+      text: JSON.stringify({
+        repo: "acme/widgets",
+        prs: [
+          { number: 3, rounds: 1, last_verdict: "COMMENT", updated_at: "2026-10-26T11:00:00Z" },
+        ],
+      }),
+    };
+    expect(await port.autoRounds("acme/widgets")).toEqual({
+      kind: "unknown",
+      why: "auto-review's status does not say when it reviewed #3",
     });
   });
 
@@ -630,6 +784,7 @@ describe("the Reviewed list's sources", () => {
       kind: "text",
       text: JSON.stringify({
         written_at: "2026-10-26T11:00:00Z",
+        repo: "acme/widgets",
         prs: [
           // the first round is still running
           {
@@ -641,7 +796,13 @@ describe("the Reviewed list's sources", () => {
           // its one round failed: counted, but no verdict was ever recorded
           { number: 6, rounds: 1, last_verdict: null },
           // a second round runs after a finished first: that one is a review
-          { number: 7, rounds: 2, last_verdict: "APPROVE", current_round: { round_no: 2 } },
+          {
+            number: 7,
+            rounds: 2,
+            last_verdict: "APPROVE",
+            last_verdict_at: "2026-10-26T10:00:00Z",
+            current_round: { round_no: 2 },
+          },
         ],
       }),
     };
@@ -695,7 +856,15 @@ describe("the real port's auto-review half", () => {
             code: 0,
             stdout: JSON.stringify({
               written_at: "2026-10-26T11:00:00Z",
-              prs: [{ number: 9, rounds: 1, last_verdict: "COMMENT" }],
+              repo: "acme/widgets",
+              prs: [
+                {
+                  number: 9,
+                  rounds: 1,
+                  last_verdict: "COMMENT",
+                  last_verdict_at: "2026-10-26T10:00:00Z",
+                },
+              ],
             }),
             stderr: "",
           };
@@ -710,5 +879,31 @@ describe("the real port's auto-review half", () => {
         c.includes("--project-directory /stack exec -T daemon cat /opt/qcr/state/status.json"),
       ),
     ).toBe(true);
+  });
+});
+
+describe("the real port's CLI", () => {
+  /** The top-level directories the release image copies into the app root
+   * (docker/Dockerfile's `COPY … ./<dir>` lines). */
+  const imageDirs = (): string[] =>
+    readFileSync(join(ROOT, "docker", "Dockerfile"), "utf8")
+      .split("\n")
+      .flatMap((l) => {
+        const m = /^COPY (?:--from=\S+ )?\S+ \.\/([^/\s]+)/.exec(l.trim());
+        return m ? [m[1]!] : [];
+      });
+
+  // MUTATION: run the reviews through join(sandboxRoot(), "bin", "qcr.js")
+  // again (src/home/adapters.ts reviewCli) - the release image has no bin/,
+  // so the Docker home's preview and start find no entry, and this fails.
+  it("runs the bin's front door beside the app's modules, which the release image carries", () => {
+    const cli = reviewCli({ HOME: "/h" }, "/state/home");
+    expect(cli).toMatchObject({ execPath: process.execPath, cwd: "/state/home" });
+    // the entry the detached driver runs too (`dist/src/qcrbin.js` when built)
+    expect(cli.bin).toBe(detachedEntry());
+    const dirs = imageDirs();
+    expect(dirs).toEqual(expect.arrayContaining(["dist", "src"]));
+    expect(dirs).not.toContain("bin");
+    expect(dirs).toContain(relative(ROOT, cli.bin).split(sep)[0]);
   });
 });

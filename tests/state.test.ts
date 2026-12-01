@@ -605,6 +605,33 @@ describe("status.json", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  // MUTATION: drop `last_verdict_at` from the snapshot's PR entries, or take
+  // it from the row's updated_at (src/state.ts buildStatusSnapshot) - a title
+  // edit after the review would date the verdict, and this fails.
+  it("dates each PR's verdict by the round that recorded it, never the row's update", () => {
+    store.upsertPr(prRow(7));
+    const first = store.startRound(7, "initial", [], 45);
+    clock = new Date("2026-08-13T09:10:00.000Z");
+    store.finishRound(first, "COMMENT", 1);
+    // a later round still running has recorded no verdict
+    clock = new Date("2026-08-13T10:00:00.000Z");
+    store.startRound(7, "re-review", [], 45);
+    // the PR's title changes after the review; another PR has no review
+    clock = new Date("2026-08-13T11:00:00.000Z");
+    store.upsertPr(prRow(7, { title: "renamed" }));
+    store.upsertPr(prRow(8));
+    const prs = buildStatusSnapshot(store, true, undefined, now).prs;
+    expect(prs.find((p) => p.number === 7)).toMatchObject({
+      updated_at: "2026-08-13T11:00:00.000Z",
+      last_verdict: "COMMENT",
+      last_verdict_at: "2026-08-13T09:10:00.000Z",
+    });
+    expect(prs.find((p) => p.number === 8)).toMatchObject({
+      last_verdict: null,
+      last_verdict_at: null,
+    });
+  });
+
   it("builds a snapshot from the store", () => {
     store.upsertPr(prRow(7, { state: "reviewing", stale_recheck: 1 }));
     const id = store.startRound(7, "initial", [], 45);
@@ -633,6 +660,8 @@ describe("status.json", () => {
         paused: 0,
         rounds: 1,
         last_verdict: "APPROVE",
+        // when the round that recorded the verdict finished
+        last_verdict_at: expect.any(String),
         approval_withheld: null,
       },
     ]);

@@ -56,6 +56,7 @@ import { composeAdvanced, type AdvancedPort } from "./advanced.js";
 import { checkoutTune, type TunePort } from "./tune.js";
 import { stepRunner } from "./switchon.js";
 import { piAgentDir } from "../piagentdir.js";
+import { detachedEntry } from "../reviewdetach.js";
 import { qcrChild, realDetachSeams, reviewsPort } from "./reviews.js";
 import {
   known,
@@ -273,15 +274,23 @@ export const unbuiltPorts: {
 /** The reviewer as the person: the app's own bin and registry, the install's
  * state home and config, in the environment the home runs in; auto-review's
  * rounds from the daemon of the compose stack at `stack.root`. */
+/** The app's own CLI as the home's reviews run it, as the person: this node
+ * and the bin's front door beside the app's modules (src/reviewdetach.ts
+ * `detachedEntry`, `dist/src/qcrbin.js`), which an npm install and the
+ * release image both carry. `bin/qcr.js` is the npm package's link target
+ * alone: the image has no `bin/`. */
+export function reviewCli(env: Readonly<Record<string, string | undefined>>, cwd: string) {
+  return { execPath: process.execPath, bin: detachedEntry(), cwd, env };
+}
+
 export function realReviewsPort(
   env: Readonly<Record<string, string | undefined>>,
   stack: { root: string; runner: ProcessRunner },
 ): ReviewsPort {
   const state = stateHome(env);
-  const appRoot = sandboxRoot();
   // the home's own working directory (src/home/launch.ts `homePaths`)
   const cwd = join(state, "home");
-  const proc = { execPath: process.execPath, bin: join(appRoot, "bin", "qcr.js"), cwd, env };
+  const proc = reviewCli(env, cwd);
   const config = () => loadOneShotConfig({ root: assetRoot(), env }).cfg;
   return reviewsPort({
     registry: join(state, "review", "detached"),

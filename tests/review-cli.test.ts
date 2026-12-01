@@ -26,7 +26,7 @@ vi.stubEnv(
   resolve(dirname(fileURLToPath(import.meta.url)), "fixtures", "config.toml"),
 );
 
-const { runReviewCli, parseReviewArgs, providerRows, REVIEW_USAGE, reviewHelp } =
+const { runReviewCli, parseReviewArgs, previewStop, providerRows, REVIEW_USAGE, reviewHelp } =
   await import("../src/reviewcli.js");
 const { MEASURED } = await import("@quickchatai/pi-quickreview/src/measured.js");
 type ModelRoute = import("@quickchatai/pi-quickreview/src/modelroute.js").ModelRoute;
@@ -217,6 +217,51 @@ describe("qcr review: the preview and the price", () => {
     expect(o.preview.estimate_usd).toBeGreaterThan(0);
     expect(o.preview.key).toMatch(/^[0-9a-f]{16}$/);
     expect(o.preview.base).toBe("main");
+  });
+
+  // MUTATION: drop the signal from runReviewCli's ReviewIo (src/reviewcli.ts)
+  // - the stopped preview runs on and prices the branch, and this fails.
+  it("a stopped preview ends stopped, exit 1, and leaves no run behind", async () => {
+    const h = harness({ repo: mkRepo("previewstop"), piBin: "false" });
+    const stop = new AbortController();
+    stop.abort();
+    expect(await runReviewCli(["--preview"], true, { ...h.deps, signal: stop.signal })).toBe(1);
+    expect(JSON.parse(h.lines[0]!)).toMatchObject({ ok: false, stopped: true });
+    expect(existsSync(h.deps.runsDir)).toBe(false);
+  });
+
+  // The home cancels the price of the PR under its cursor with SIGTERM
+  // (src/home/reviews.ts qcrChild): the preview hears it as its stop, so it
+  // removes the PR's scratch repository before it exits.
+  // MUTATION: make previewStop exit on the first signal (src/reviewcli.ts) -
+  // the preview dies before its cleanup, and this fails.
+  it("previewStop: the first SIGINT or SIGTERM stops the preview, a second exits at once", () => {
+    for (const sig of ["SIGTERM", "SIGINT"] as const) {
+      const handlers = new Map<string, Array<() => void>>();
+      const exits: number[] = [];
+      const proc = {
+        on: (e: string, f: () => void) => handlers.set(e, [...(handlers.get(e) ?? []), f]),
+        off: (e: string, f: () => void) =>
+          handlers.set(
+            e,
+            (handlers.get(e) ?? []).filter((g) => g !== f),
+          ),
+        exit: (code?: number) => {
+          exits.push(code ?? 0);
+        },
+      } as unknown as Parameters<typeof previewStop>[0];
+      const fire = (e: string): void => (handlers.get(e) ?? []).forEach((f) => f());
+      const stop = previewStop(proc);
+      expect(stop.signal.aborted).toBe(false);
+      fire(sig);
+      expect(stop.signal.aborted, sig).toBe(true);
+      expect(exits, sig).toEqual([]);
+      fire(sig);
+      expect(exits, sig).toEqual([130]);
+      stop.release();
+      expect(handlers.get("SIGINT"), sig).toEqual([]);
+      expect(handlers.get("SIGTERM"), sig).toEqual([]);
+    }
   });
 
   it("a branch with nothing against its base is refused, exit 1", async () => {

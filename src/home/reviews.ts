@@ -10,7 +10,8 @@
 //              nothing by itself. The run's driver is the app's bin again,
 //              detached, so it outlives the home.
 //   status     the registry's `status`, read in this process.
-//   stop       the registry's `stop`.
+//   stop       the registry's `stop`. A run that is a container of its own
+//              (the host wrapper's) is refused: only the host stops those.
 //   runs       every run the registry holds for the repo: what the home
 //              re-attaches to when it opens.
 //   latest     the person's own reviews of the repo's PRs: the registry's
@@ -20,7 +21,9 @@
 //              a PR counts, the newest round wins).
 //   autoRounds the PRs the daemon finished a review round of, from its
 //              status snapshot (src/home/daemonstatus.ts): a PR whose rounds
-//              are all still running or failed has no review yet.
+//              are all still running or failed has no review yet. Only when
+//              the snapshot names the repository as the one it reviews, and
+//              each review's time is when its verdict's round finished.
 //   post       a finished review the run kept for later
 //              (packages/pi-plugin/src/savedpost.ts `postSavedReview`): one
 //              comment-only review through the gate with the install's dry_run.
@@ -37,6 +40,7 @@ import {
   identifyTarget,
   launchDetached,
   listRunViews,
+  runContainer,
   runDetachedVerb,
   runView,
   type DetachDeps,
@@ -128,18 +132,19 @@ const BASES: readonly ReviewQuote["basis"][] = ["repo", "measured", "unpriced", 
  * basis: its estimate was the measured one). One without an estimate is a
  * quote only when it says why there is none: an unmeasured model, which a
  * spend limit holds, or one pi has no price for. A preview with no model
- * route is no quote: the review could not start, and the reason is the
- * preview's own refusal, in its words. Signing in is said only where it is
- * the cure: the refusal's code is `no-credential`, or an older reviewer
- * named no refusal (its only one then was a missing credential). */
+ * route, or one that names a refusal whatever its price (a pinned tier whose
+ * login cannot run here), is no quote: the review could not start, and the
+ * reason is the preview's own refusal, in its words. Signing in is said only
+ * where it is the cure: the refusal's code is `no-credential`, or an older
+ * reviewer named no refusal (its only one then was a missing credential). */
 export function parsePreview(o: Json | undefined): Outcome<{ quote: ReviewQuote }> {
   const p = obj(o?.["preview"]);
   const est = num(p?.["estimate_usd"]);
   const key = str(p?.["key"]);
   const said = str(p?.["price_basis"]);
   const basis = BASES.find((b) => b === said) ?? (est !== undefined ? "measured" : undefined);
-  if (o?.["ok"] === true && p !== undefined && said === "unknown") {
-    const refusal = obj(p["refusal"]);
+  const refusal = obj(p?.["refusal"]);
+  if (o?.["ok"] === true && p !== undefined && (said === "unknown" || refusal !== undefined)) {
     const words = str(refusal?.["text"]);
     return {
       ok: false,
@@ -206,6 +211,26 @@ export function parseFindings(groups: unknown): ReviewFinding[] {
   );
 }
 
+/** A result's earlier findings that are still open (`still_open`), which a
+ * re-review lists apart from its new ones. A severity it does not name reads
+ * P3, as the review state's open findings do. */
+export function parseStillOpen(list: unknown): ReviewFinding[] {
+  if (!Array.isArray(list)) return [];
+  return list.flatMap((f: unknown) => {
+    const x = obj(f);
+    if (x === undefined) return [];
+    return [
+      {
+        severity: str(x["severity"]) ?? "P3",
+        path: str(x["path"]) ?? null,
+        line: num(x["line"]) ?? null,
+        title: str(x["title"]) ?? "(untitled finding)",
+        lens: str(x["lens"]) ?? null,
+      },
+    ];
+  });
+}
+
 /** The PR a run reviews, from its target label (`PR owner/name#12`). */
 export function prOfTarget(target: string | undefined): { repo: string; pr: number } | null {
   const m = /^PR ([\w.-]+\/[\w.-]+)#(\d+)$/.exec(target ?? "");
@@ -270,7 +295,13 @@ export function parseRunStatus(v: Json, argv: readonly string[] = []): ReviewRun
     ...(state !== "running" && result !== undefined
       ? {
           result: {
-            findings: parseFindings(result["findings"]),
+            // what is open on the PR after the run: its new findings, then
+            // the earlier ones still open (a re-review that found nothing new
+            // is not clean while those are)
+            findings: [
+              ...parseFindings(result["findings"]),
+              ...parseStillOpen(result["still_open"]),
+            ],
             costUsd: num(result["cost_usd"]) ?? null,
             ...(str(result["post_ready"]) !== undefined
               ? { postFile: str(result["post_ready"])! }
@@ -383,6 +414,14 @@ export function reviewsPort(d: ReviewsPortDeps): ReviewsPort {
     },
 
     stop: async (runId) => {
+      // A run that is a container of its own is stopped by the host wrapper,
+      // which this process is not: marking it would read stopped while it runs.
+      const container = runContainer(d.registry, runId);
+      if (container !== null)
+        return {
+          ok: false,
+          why: `review ${runId} runs in its own container (${container}): stop it on the host with \`qcr review stop ${runId}\``,
+        };
       const r = await verb("stop", [runId]);
       return r.code === 0 ? { ok: true } : { ok: false, why: errorsOf(r.json, "it did not stop") };
     },
@@ -465,7 +504,7 @@ export function reviewsPort(d: ReviewsPortDeps): ReviewsPort {
       return known(by);
     },
 
-    autoRounds: async () => {
+    autoRounds: async (repo) => {
       let snapshot: DaemonSnapshot;
       try {
         snapshot = await d.snapshot();
@@ -485,7 +524,12 @@ export function reviewsPort(d: ReviewsPortDeps): ReviewsPort {
       }
       const prs = snap?.["prs"];
       if (!Array.isArray(prs)) return unknown("auto-review's status lists no pull requests");
-      const written = Date.parse(str(snap?.["written_at"]) ?? "");
+      // The daemon reviews one repository, and its PR numbers are that one's:
+      // another repository's are none of this one's reviews.
+      const reviewed = str(snap?.["repo"]);
+      if (reviewed === undefined)
+        return unknown("auto-review's status does not say which repository it reviews");
+      if (reviewed.toLowerCase() !== repo.toLowerCase()) return known(new Map());
       const by = new Map<number, PrReview>();
       for (const p of prs) {
         const x = obj(p);
@@ -494,14 +538,13 @@ export function reviewsPort(d: ReviewsPortDeps): ReviewsPort {
         // is only recorded when a round finishes (src/state.ts): that is a review
         const verdict = str(x?.["last_verdict"]);
         if (x === undefined || n === undefined || verdict === undefined || verdict === "") continue;
-        const at = Date.parse(str(x["updated_at"]) ?? "");
+        // when that round finished: the row's own `updated_at` moves with the
+        // PR's title, labels and pushes, and would rank an old verdict as new
+        const at = Date.parse(str(x["last_verdict_at"]) ?? "");
+        if (!Number.isFinite(at))
+          return unknown(`auto-review's status does not say when it reviewed #${n}`);
         // the snapshot counts rounds, not findings: their count is unknown here
-        by.set(n, {
-          findings: null,
-          high: null,
-          by: "auto",
-          at: Number.isFinite(at) ? at : Number.isFinite(written) ? written : 0,
-        });
+        by.set(n, { findings: null, high: null, by: "auto", at });
       }
       return known(by);
     },
