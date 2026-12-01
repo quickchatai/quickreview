@@ -2474,6 +2474,33 @@ describe("report and result bookkeeping", () => {
     }
   });
 
+  it("a rebuild scores a timed-out round's written comments as an empty review, as the live run did", () => {
+    const out = mkdtempSync(join(tmpdir(), "bench-rebuild-timeout-"));
+    try {
+      const fp = { qcr_commit: "x" } as unknown as RunFingerprint;
+      const s = recordUnprefetched(out, c, "x", fp);
+      const caseDir = join(out, "cases", safeId(c.instance_id));
+      writeFileSync(
+        join(caseDir, "case-summary.json"),
+        JSON.stringify({ ...s, status: "timeout", error: undefined }),
+      );
+      writeFileSync(
+        join(caseDir, "comments.json"),
+        JSON.stringify([{ path: "f.ts", line: 12, side: "RIGHT", body: "[blocker] partial" }]),
+      );
+      // MUTATION: make scoresSessionFiles (runner.ts) return true — this fails
+      rebuildResults(out, [c], () => {});
+      const result = JSON.parse(
+        readFileSync(join(out, "results", "all", `${safeId(c.instance_id)}.json`), "utf8"),
+      );
+      expect(result.review.comments).toEqual([]);
+      const rebuilt = JSON.parse(readFileSync(join(caseDir, "case-summary.json"), "utf8"));
+      expect(rebuilt.comments.total).toBe(0);
+    } finally {
+      rmSync(out, { recursive: true, force: true });
+    }
+  });
+
   it("a rebuild writes a case's summary only after its result files", () => {
     const out = mkdtempSync(join(tmpdir(), "bench-rebuild-summary-last-"));
     try {

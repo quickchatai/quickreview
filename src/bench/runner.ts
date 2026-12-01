@@ -1005,11 +1005,6 @@ export async function reviewCase(
       }
     }
     const rawComments = readJson(join(caseDir, CASE_FILES.comments));
-    const collected = collectComments(caseDir);
-    comments = collected.comments;
-    summary.comments.reanchored = collected.reanchored;
-    summary.comments.unparseable = collected.dropped;
-    summary.comments.body = collected.body;
     summary.verdict = typeof outcome?.["verdict"] === "string" ? outcome["verdict"] : null;
     summary.executed_passes = Array.isArray(outcome?.["passes"])
       ? (outcome["passes"] as Array<Record<string, unknown>>).map((p) => executedAgent(p))
@@ -1029,6 +1024,15 @@ export async function reviewCase(
           : summary.verdict === "APPROVE" || summary.verdict === "REQUEST_CHANGES"
             ? "ok"
             : "no-verdict";
+    // What the session wrote is scored only for a round that ended: a timed-out
+    // or failed one scores an empty review, as a dead host's does.
+    if (scoresSessionFiles(summary.status)) {
+      const collected = collectComments(caseDir);
+      comments = collected.comments;
+      summary.comments.reanchored = collected.reanchored;
+      summary.comments.unparseable = collected.dropped;
+      summary.comments.body = collected.body;
+    }
     // A no-output round says why when the files are there but unreadable.
     if (summary.status === "no-output" && summary.error === undefined) {
       const still = [
@@ -1066,6 +1070,15 @@ export async function reviewCase(
 
 /** The case file holding the run's head-side patches by path. */
 export const HEAD_PATCHES_FILE = "head-patches.json";
+
+/** Whether a case's session files are its scored review: not for a round that
+ * timed out or failed (its stream broke), whatever it wrote before it stopped
+ * — that case scores an empty review, as an unprefetched case and a dead
+ * host's do (recordUnprefetched, recordHostFailure). One rule for a live run
+ * and a rebuild. */
+function scoresSessionFiles(status: CaseSummary["status"]): boolean {
+  return status !== "timeout" && status !== "failed";
+}
 
 /** Everything this case POSTED, as scored comments: the inline comments the
  * session wrote, plus the findings its record marks posted that went into the
@@ -1391,7 +1404,9 @@ export function rebuildResults(
       continue;
     }
     const s = JSON.parse(readFileSync(sPath, "utf8")) as CaseSummary;
-    const collected = collectComments(dir);
+    const collected = scoresSessionFiles(s.status)
+      ? collectComments(dir)
+      : { comments: [], dropped: 0, body: 0, reanchored: 0 };
     // Refresh the per-case counts too, so the report describes exactly
     // what the rebuilt result files score.
     s.comments = {

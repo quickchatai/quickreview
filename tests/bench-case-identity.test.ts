@@ -223,7 +223,8 @@ describe("a retried case's continuation", () => {
 });
 
 describe("a completed benchmark process with invalid output guarantees", () => {
-  const finished = async (record: boolean, fault = false) => {
+  let lastOut = "";
+  const finished = async (record: boolean, fault = false, comments = "[]", render = true) => {
     const dir = mkdtempSync(join(tmp, "finished-"));
     const c = mkCase(B1);
     const cstore = join(dir, "store");
@@ -234,10 +235,11 @@ describe("a completed benchmark process with invalid output guarantees", () => {
       if (!["wt", ".git", "state"].includes(entry))
         symlinkSync(join(ROOT, entry), join(root, entry));
     const outDir = join(dir, "out");
+    lastOut = outDir;
     const caseDir = join(outDir, "cases", safeId(c.instance_id));
     const files: Record<string, string> = {
       "outcome.json": JSON.stringify({ verdict: "APPROVE", passes: [] }),
-      "comments.json": "[]",
+      "comments.json": comments,
       "review.md": "Approved",
       ...(record ? { "findings-record.json": JSON.stringify({ findings: [] }) } : {}),
     };
@@ -248,7 +250,7 @@ describe("a completed benchmark process with invalid output guarantees", () => {
     );
     chmodSync(piBin, 0o755);
     const cfg = benchConfig("");
-    cfg.review.render_outputs = true;
+    cfg.review.render_outputs = render;
     captureFault.enabled = fault;
     try {
       return await reviewCase(
@@ -277,6 +279,21 @@ describe("a completed benchmark process with invalid output guarantees", () => {
     const summary = await finished(true, true);
     expect(summary.status).toBe("failed");
     expect(summary.error).toContain("capture quota exhausted");
+  });
+  it("a failed round scores an empty review, whatever comments it wrote before it stopped", async () => {
+    const written = JSON.stringify([
+      { path: "b.ts", line: 1, side: "RIGHT", body: "[blocker] written before the stream broke" },
+    ]);
+    // MUTATION: make scoresSessionFiles (runner.ts) return true — this fails
+    const summary = await finished(true, true, written, false);
+    expect(summary.status).toBe("failed");
+    expect(summary.comments.total).toBe(0);
+    const result = JSON.parse(
+      readFileSync(join(lastOut, "results", "all", `${safeId(summary.instance_id)}.json`), "utf8"),
+    ) as { review: { comments: unknown[] } };
+    expect(result.review.comments).toEqual([]);
+    // the same round without the stream failure scores what it wrote
+    expect((await finished(true, false, written, false)).comments.total).toBe(1);
   });
 });
 
