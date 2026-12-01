@@ -376,7 +376,7 @@ async function main(): Promise<number> {
     const set = loadSet(f.get("--set"));
     const outDir = resolve(f.get("--out") ?? "");
     if (!f.get("--out")) throw new Error("--out <dir> is required");
-    assertArm(outDir, "qcr");
+    assertArm(outDir, "qcr", { rewrites: true });
     // --phase splits one review run so arm.sh can schedule its cases on a
     // machine-wide queue, one container per case (bench/aacr/arm.sh):
     //   all     (default) the whole run in this process
@@ -585,7 +585,7 @@ async function main(): Promise<number> {
   if (f.cmd === "results") {
     const set = loadSet(f.get("--set"));
     const outDir = resolve(f.get("--out") ?? "");
-    assertArm(outDir, "qcr");
+    assertArm(outDir, "qcr", { rewrites: true });
     rebuildResults(outDir, selectCases(set, only(f)), log);
     log("results: rebuilt");
     return 0;

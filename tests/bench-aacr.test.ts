@@ -63,6 +63,7 @@ import {
   BENCH_RETRY,
 } from "../src/bench/auth.js";
 import {
+  assertArm,
   bridgeDelta,
   OCR_HARNESS_DEFAULTS,
   ocrEnv,
@@ -1438,6 +1439,25 @@ describe("the open-code-review baseline arm", () => {
     }
   });
 
+  // MUTATION: drop the harvested-run refusal from assertArm — this fails
+  it("a harvested upstream run reads as a QuickReview run but no command may rewrite its result files", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "bench-arm-"));
+    try {
+      // bench/aacr/harvest_upstream.py's run.json: no reviewer, scored like a QuickReview run.
+      writeFileSync(
+        join(tmp, "run.json"),
+        JSON.stringify({ reviewer: null, kind: "harvested-upstream-reviews" }),
+      );
+      expect(() => assertArm(tmp, "qcr")).not.toThrow();
+      expect(() => assertArm(tmp, "qcr", { rewrites: true })).toThrow(/harvested upstream-review run/);
+      expect(() => assertArm(tmp, "ocr", { rewrites: true })).toThrow();
+      writeFileSync(join(tmp, "run.json"), JSON.stringify({ set: "smoke10" }));
+      expect(() => assertArm(tmp, "qcr", { rewrites: true })).not.toThrow();
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   it("each arm refuses the other's run dir (a quickreviewd rebuild would wipe OCR's scored files)", () => {
     const tmp = mkdtempSync(join(tmpdir(), "bench-arm-"));
     try {
@@ -1450,9 +1470,13 @@ describe("the open-code-review baseline arm", () => {
       rmSync(tmp, { recursive: true, force: true });
     }
     const cli = readFileSync(join(ROOT, "src", "bench", "cli.ts"), "utf8");
-    for (const cmd of ["review", "results", "report"]) {
+    for (const [cmd, guard] of [
+      ["review", 'assertArm(outDir, "qcr", { rewrites: true })'],
+      ["results", 'assertArm(outDir, "qcr", { rewrites: true })'],
+      ["report", 'assertArm(outDir, "qcr")'],
+    ] as const) {
       const at = cli.indexOf(`if (f.cmd === "${cmd}")`);
-      expect(cli.slice(at, at + 600), cmd).toContain('assertArm(outDir, "qcr")');
+      expect(cli.slice(at, at + 600), cmd).toContain(guard);
     }
     for (const cmd of ["ocr-review", "ocr-report"]) {
       const at = cli.indexOf(`if (f.cmd === "${cmd}")`);

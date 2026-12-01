@@ -561,13 +561,33 @@ export type ArmName = keyof typeof ARM_NAMES;
 
 /** A command of one arm refuses another arm's run dir: the QuickReview
  * `review`/`results` rewrite every variant's result files, which would wipe an
- * OCR run's scored input. A dir with no run.json yet belongs to anyone. */
-export function assertArm(outDir: string, arm: ArmName): void {
+ * OCR run's scored input. A dir with no run.json yet belongs to anyone. A
+ * command that `rewrites` result files also refuses a harvested upstream run
+ * (bench/aacr/harvest_upstream.py), which reads as a QuickReview run but
+ * holds a third party's reviews no arm can make again. */
+export function assertArm(outDir: string, arm: ArmName, o: { rewrites?: boolean } = {}): void {
   const found = runArmOf(outDir);
   if (found !== null && found !== arm)
     throw new Error(
       `${outDir} is ${ARM_NAMES[found]} run — this command belongs to ${ARM_NAMES[arm]} arm (bench.sh --arm ${found})`,
     );
+  if (o.rewrites && isHarvestedRun(outDir))
+    throw new Error(
+      `${outDir} is a harvested upstream-review run (bench/aacr/harvest_upstream.py) — no command rewrites its result files`,
+    );
+}
+
+/** Does the run dir hold reviews harvested from the upstream PRs (run.json
+ * `kind: "harvested-upstream-reviews"`)? */
+function isHarvestedRun(outDir: string): boolean {
+  const p = join(outDir, "run.json");
+  if (!existsSync(p)) return false;
+  try {
+    const r = JSON.parse(readFileSync(p, "utf8")) as Record<string, unknown> | null;
+    return r?.["kind"] === "harvested-upstream-reviews";
+  } catch {
+    return false;
+  }
 }
 
 /** The arm a run dir holds, from its run.json's `reviewer` (one of ARM_NAMES;
