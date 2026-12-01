@@ -14,6 +14,7 @@
 import type {
   ChecklistAdapters,
   SetupChecklist,
+  StepRegistry,
 } from "@quickchatai/pi-quickreview/src/setupchecklist.js";
 import { OnboardingEngine, type OnboardAdapters, type ProcessRunner } from "../onboard/engine.js";
 import { BROUGHT_UP_CHOICE_KEY } from "../onboard/steps/bringup.js";
@@ -70,6 +71,9 @@ export interface ComposeMemoryOptions extends SwitchOnStepOptions {
   repo: () => Promise<string | null>;
   /** Between phase B's tries while the engine starts (tests skip the wait). */
   sleep?: (ms: number) => Promise<void>;
+  /** The steps the switch walks; switch-on's registry unless a test hands
+   * its own. */
+  registry?: () => StepRegistry<OnboardAdapters>;
 }
 
 const firstLine = (s: string): string => s.trim().split("\n")[0]?.trim() || "no output";
@@ -125,7 +129,7 @@ export function composeMemory(o: ComposeMemoryOptions): MemoryPort {
         };
   };
   const engine = (log: (line: string) => void): OnboardingEngine =>
-    new OnboardingEngine(switchOnRegistry(o), o.stepAdapters(log));
+    new OnboardingEngine(o.registry?.() ?? switchOnRegistry(o), o.stepAdapters(log));
   const startMemory = (): Promise<SwitchResult> =>
     compose(["up", "-d", MEMORY_SERVICE], "the memory engine runs");
 
@@ -157,11 +161,23 @@ export function composeMemory(o: ComposeMemoryOptions): MemoryPort {
             },
             steps,
           );
-          if (!walked.ok) return { ok: false, detail: walked.detail };
-          if (daemonWas.kind === "known" && daemonWas.value !== "running") {
-            const stopped = await compose(["stop", DAEMON_SERVICE], "");
-            if (!stopped.ok) return { ok: false, detail: `memory is on, but ${stopped.detail}` };
-          }
+          // The daemon is put back as it was whether the walk finished or
+          // not: a bring-up that started it before a later step failed must
+          // not leave auto-review running.
+          const putBack =
+            daemonWas.kind === "known" && daemonWas.value !== "running"
+              ? await compose(["stop", DAEMON_SERVICE], "")
+              : null;
+          if (!walked.ok)
+            return {
+              ok: false,
+              detail:
+                putBack && !putBack.ok
+                  ? `${walked.detail}; and auto-review could not be stopped again: ${putBack.detail}`
+                  : walked.detail,
+            };
+          if (putBack && !putBack.ok)
+            return { ok: false, detail: `memory is on, but ${putBack.detail}` };
           return { ok: true, detail: "Memory is on." };
         }
         return memoryOnStack(e, {

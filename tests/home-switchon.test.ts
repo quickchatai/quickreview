@@ -249,6 +249,28 @@ describe("running switch-on", () => {
     });
   });
 
+  // The bring-up starts the whole stack, memory with it; a step after it
+  // that fails must not leave running the memory the person said no to.
+  // MUTATION: return the failed walk before stopMemory in runSwitchOn — this fails.
+  it("a walk that fails after the bring-up still keeps memory off when the person said no", async () => {
+    const ran: Ran[] = [];
+    const stops: string[] = [];
+    const out = await runSwitchOn({
+      checklist: checklistOver(fakeSteps(ran, { fail: "verify_stack" })),
+      answers: { memory: false, confirmed: true },
+      repo: null,
+      dryRun: () => true,
+      stopMemory: async () => {
+        stops.push("memory");
+        return { ok: true, detail: "memory stopped" };
+      },
+    });
+    expect(ran.map((r) => r.id)).toContain("bringup");
+    expect(out.ok).toBe(false);
+    expect(stops).toEqual(["memory"]);
+    expect(out.steps).toContain("memory: kept off");
+  });
+
   it("an already-live config skips the go-live: nothing to move", async () => {
     const ran: Ran[] = [];
     const out = await runSwitchOn({
