@@ -94,6 +94,35 @@ async function moved(): Promise<Rig> {
   return r;
 }
 
+const JUL = monthFile("2026-07", 1);
+/** Room on the archive mount for August's small file, never for July's. */
+const JUL_AUG_ROOM = 256 * 1024;
+
+/** A large July and a small August, both due at T0, moved. */
+async function movedJulAug(): Promise<Rig> {
+  const r = await rig();
+  rigs.push(r);
+  const pad = "x".repeat(600);
+  const ev: Array<[string, string, number | null, unknown]> = [];
+  for (let i = 0; i < 2000; i++)
+    ev.push([
+      iso(Date.parse("2026-07-05T00:00:00Z") + i * 60_000),
+      "webhook_event",
+      null,
+      { i, pad },
+    ]);
+  for (let i = 0; i < 3; i++)
+    ev.push([iso(Date.parse("2026-08-05T00:00:00Z") + i * 60_000), "webhook_event", null, { i }]);
+  seedEvents(r.store, ev);
+  seedDeliveries(r.store, [
+    ["jul-1", "2026-07-20T00:00:00.000Z"],
+    ["aug-1", "2026-08-20T00:00:00.000Z"],
+  ]);
+  const res = await r.mover().run();
+  expect(res.outcome).toBe("caught_up");
+  return r;
+}
+
 function deps(r: Rig, over: Partial<SealDeps> = {}): SealDeps {
   return {
     store: r.store,
@@ -212,6 +241,29 @@ describe("sealing and the disk", () => {
     // With room, the same month seals.
     const again = await sealDue(deps(r, { roomFor: async () => null }), 5);
     expect(again.map((x) => [x.file, x.outcome])).toEqual([[AUG, "sealed"]]);
+  });
+
+  it("an oldest month too large for the archive mount waits alone: the smaller due month after it seals", async () => {
+    const r = await movedJulAug();
+    const tooLarge = async (bytes: number): Promise<string | null> =>
+      bytes > JUL_AUG_ROOM ? "disk_low" : null;
+    // A reason that is not this file's alone stops sealing at July.
+    const stopped = await sealDue(deps(r, { roomFor: tooLarge, waitsAlone: () => false }), 5);
+    expect(stopped.map((x) => [x.file, x.outcome])).toEqual([[JUL, "held"]]);
+    expect(existsSync(join(r.dir, `${AUG}.gz`))).toBe(false);
+    // One file too large: July waits, August seals.
+    const out = await sealDue(deps(r, { roomFor: tooLarge, waitsAlone: () => true }), 1);
+    expect(out.map((x) => [x.file, x.outcome])).toEqual([
+      [JUL, "held"],
+      [AUG, "sealed"],
+    ]);
+    expect(r.adb.files().map((f) => [f.file, f.state])).toEqual([
+      [JUL, "open"],
+      [AUG, "sealed"],
+    ]);
+    expect(existsSync(join(r.dir, JUL))).toBe(true);
+    expect(existsSync(join(r.dir, `${JUL}.gz`))).toBe(false);
+    expect(partials(r)).toEqual([]);
   });
 });
 
@@ -929,6 +981,29 @@ describe("sealing through the archiver (mode on)", () => {
       expect((await readDbManifest(r.dir)).files.find((f) => f.file === AUG)?.state).toBe("open");
       expect(r.store.anomalies().map((x) => x.kind)).toEqual(["archive_disk_low"]);
       expect(logs.filter((l) => l.includes(`${AUG} not sealed (held)`))).toHaveLength(1);
+    } finally {
+      a.stop();
+    }
+  });
+
+  it("one month too large for the archive mount waits alone: the smaller due month after it seals in the same tick", async () => {
+    const r = await movedJulAug();
+    r.adb.close();
+    const headroom = ARCHIVE_DEFAULTS.disk_headroom_gb * 1024 ** 3;
+    const a = archiver(r, {
+      // The headroom and room for August's file, never for July's.
+      statfs: async () => ({ bavail: headroom + JUL_AUG_ROOM, bsize: 1 }),
+    });
+    try {
+      expect(await a.tick()).toMatchObject({ state: "idle", held_reason: null });
+      expect(existsSync(join(r.dir, `${AUG}.gz`))).toBe(true);
+      expect(existsSync(join(r.dir, AUG))).toBe(false);
+      expect(existsSync(join(r.dir, JUL))).toBe(true);
+      expect(existsSync(join(r.dir, `${JUL}.gz`))).toBe(false);
+      expect((await readDbManifest(r.dir)).files.map((f) => [f.file, f.state])).toEqual([
+        [JUL, "open"],
+        [AUG, "sealed"],
+      ]);
     } finally {
       a.stop();
     }
