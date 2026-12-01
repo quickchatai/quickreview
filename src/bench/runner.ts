@@ -1197,8 +1197,10 @@ function logDroppedMetrics(
 
 /** Every case whose summary records another fingerprint (or none, or cannot
  * be read) loses its summary and every variant's result file. A case with no
- * summary is left as it is: nothing claims it for any configuration. Returns
- * the dropped instance ids. */
+ * summary loses any result file left without one (an attempt that stopped
+ * between its result writes and its summary): no summary vouches for it, so
+ * the scorer must not read it as this run's. Returns the dropped instance
+ * ids. */
 export function dropForeignCases(
   outDir: string,
   cases: readonly BenchCase[],
@@ -1208,17 +1210,21 @@ export function dropForeignCases(
   const dropped: string[] = [];
   for (const c of cases) {
     const files = caseFiles(outDir, c);
-    if (!existsSync(files[0])) continue;
-    let prior: CaseSummary | null = null;
-    try {
-      prior = JSON.parse(readFileSync(files[0], "utf8")) as CaseSummary;
-    } catch {
-      // an unreadable summary is no proof of this run's fingerprint
+    if (!existsSync(files[0])) {
+      if (!files.slice(1).some((f) => existsSync(f))) continue;
+      log(`review: ${c.instance_id} has result files but no summary — they are dropped`);
+    } else {
+      let prior: CaseSummary | null = null;
+      try {
+        prior = JSON.parse(readFileSync(files[0], "utf8")) as CaseSummary;
+      } catch {
+        // an unreadable summary is no proof of this run's fingerprint
+      }
+      if (JSON.stringify(prior?.fingerprint ?? null) === JSON.stringify(fingerprint)) continue;
+      log(
+        `review: ${c.instance_id} was reviewed by a different build/profile — its result is dropped`,
+      );
     }
-    if (JSON.stringify(prior?.fingerprint ?? null) === JSON.stringify(fingerprint)) continue;
-    log(
-      `review: ${c.instance_id} was reviewed by a different build/profile — its result is dropped`,
-    );
     logDroppedMetrics(removeCaseFiles(outDir, safeId(c.instance_id)), log, "review");
     dropped.push(c.instance_id);
   }

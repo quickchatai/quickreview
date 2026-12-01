@@ -1976,14 +1976,16 @@ describe("prepareReviewCases: what a review run keeps of an earlier invocation",
       const lines: string[] = [];
       expect(
         prepareReviewCases(out, cases, { resume: true, fingerprint: fp }, (l) => lines.push(l)),
-      ).toEqual(["o__r@2", "o__r@3"]);
+      ).toEqual(["o__r@2", "o__r@3", "o__r@4"]);
       expect(has(out, cases[0]!)).toEqual([true, true]);
       expect(has(out, cases[1]!)).toEqual([false, false]);
       expect(has(out, cases[2]!)).toEqual([false, false]);
-      // no summary claims it for any configuration: left as it is
-      expect(has(out, cases[3]!)).toEqual([false, true]);
+      // MUTATION: skip a case with no summary in dropForeignCases (runner.ts) — this fails
+      // no summary vouches for its result files: the scorer must not read them
+      expect(has(out, cases[3]!)).toEqual([false, false]);
       expect(has(out, cases[4]!)).toEqual([true, true]);
-      expect(lines).toHaveLength(2);
+      expect(lines).toHaveLength(3);
+      expect(lines[2]).toContain("o__r@4 has result files but no summary");
       // and under the OTHER configuration, the same seed loses everything `fp` produced
       expect(prepareReviewCases(out, cases, { resume: true, fingerprint: old }, () => {})).toEqual([
         "o__r@1",
