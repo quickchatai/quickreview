@@ -19,7 +19,7 @@
 //      by class with the 90-day recurrence, the fixed / left-open counterweight
 //      and the lessons already covering the class. Written to
 //      `state/eod/<day>/outcomes.{json,md}`; the sweep prompt points at it
-//      (`prepareEod` → wire.ts's `dayContext`).
+//      and carries its candidates (`prepareEod` → wire.ts's `dayContext`).
 //   3. RECEIPT — the curator answers with the whitelisted command
 //      `eod-curation-receipt` (src/learner/receipt.ts): per candidate,
 //      adopted / declined with a reason / refused (the write failed).
@@ -1119,7 +1119,8 @@ export class Learner {
    * The EOD sweep's day context (wire.ts → `dayContext`): mine first when the
    * day's mine has not run (bounded — a slow git read never holds the sweep),
    * then build the packet. `lines` is the pointer the digest carries;
-   * `curation` the instructions the prompt renders after the seed.
+   * `curation` the instructions and the candidates the prompt renders after
+   * the seed.
    */
   async prepareEod(
     day: string,
