@@ -605,6 +605,7 @@ export function buildScan(
       tracker: shared.tracker,
       clock: () => new Date(),
       units: () => engine.savedCut()?.units.map((u) => u.name) ?? null,
+      cutSavedAt: () => engine.savedCut()?.saved_at ?? null,
       runs: () => scanRuns(scan),
     });
   }

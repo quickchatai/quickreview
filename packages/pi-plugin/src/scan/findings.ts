@@ -249,6 +249,10 @@ export interface Dismissal {
   at: string;
   /** The unpinned memory note: written, or why not (a later dismiss retries). */
   memory: "written" | { problem: string };
+  /** The note's memory name (`scan-<hash>` of its text, triage.ts): a promote
+   * retires the entry carrying it. Absent on records written before it was
+   * kept. */
+  note?: string;
 }
 
 export interface FindingTicket {
