@@ -216,13 +216,13 @@ describe("the findings record, linked back onto the lens candidates", () => {
           line: 12,
           side: "LEFT",
           lens: "pass-baseline",
-          disposition: "killed",
+          disposition: "merged",
           severity: "P1",
           evidence: "Guard removed",
         },
       ],
     });
-    const extras = recordExtras(linkRecord(records, []), [], ["killed"]);
+    const extras = recordExtras(linkRecord(records, []), [], ["merged"]);
     expect(extras[0]?.side).toBe("LEFT");
     expect(toOcrComments(extras).comments).toEqual([]);
     expect(toOcrComments(extras).excluded.left_side).toBe(1);
@@ -276,28 +276,60 @@ describe("the findings record, linked back onto the lens candidates", () => {
     }
   });
 
-  it("an unlinkable dropped row falls back to its EVIDENCE, flagged — its reason never", () => {
+  it("an unlinkable merged row falls back to its EVIDENCE, flagged — its reason never", () => {
     const rec = parseFindingsRecord({
       findings: [
         {
-          id: "k1",
-          disposition: "killed",
+          id: "m1",
+          disposition: "merged",
           lens: "pass-baseline",
           path: "x.py",
           line: 7,
           severity: "P2",
           evidence: "x.py:7 reads a closed handle",
-          reason: "refuted: the handle is reopened",
+          reason: "same defect as f2",
         },
       ],
     });
-    const [x] = recordExtras(linkRecord(rec, []), [], ["killed"]);
+    const [x] = recordExtras(linkRecord(rec, []), [], ["merged"]);
     expect(x).toMatchObject({
       path: "x.py",
       line: 7,
       content: "x.py:7 reads a closed handle",
-      prov: { text_source: "record-evidence", link: "unlinked", origin: "killed" },
+      prov: { text_source: "record-evidence", link: "unlinked", origin: "merged" },
     });
+  });
+
+  // A killed or doubted row's evidence may be the validator's rebuttal (the
+  // ComfyUI fixture's ruff.toml row says the opposite of its lens's claim).
+  // MUTATION: let a killed row fall back to its evidence again — this fails.
+  it("an unlinkable killed or doubted row adds nothing: its evidence may be the rebuttal", () => {
+    const rec = parseFindingsRecord({
+      findings: [
+        {
+          id: "k1",
+          disposition: "killed",
+          word: "duplicate",
+          lens: "pass-baseline",
+          path: "x.py",
+          line: 7,
+          severity: "P2",
+          evidence: "the handle is reopened at x.py:5 before the read",
+        },
+        {
+          id: "d1",
+          disposition: "killed",
+          word: "refuted",
+          lens: "pass-baseline",
+          path: "x.py",
+          line: 9,
+          severity: "P2",
+          evidence: "the guard at x.py:8 already covers it",
+        },
+      ],
+    });
+    expect(rec.map((r) => r.disposition)).toEqual(["killed", "doubted"]);
+    expect(recordExtras(linkRecord(rec, []), [], ["killed", "doubted"])).toEqual([]);
   });
 });
 
@@ -884,12 +916,12 @@ describe("the report on control comments and missing inputs", () => {
       CASES.find((c) => c.instance_id === COMFY)!,
     );
     const rec = JSON.parse(readFileSync(recPath, "utf8")) as { findings: unknown[] };
-    // A killed row no lens candidate fits, with evidence but no line: its
+    // A merged row no lens candidate fits, with evidence but no line: its
     // extra is excluded (no anchor), so it adds nothing.
     rec.findings.push({
       lens: "pass-nowhere",
       path: "nowhere/at/all.py",
-      disposition: "killed",
+      disposition: "merged",
       evidence: "an unanchored claim",
     });
     writeFileSync(recPath, JSON.stringify(rec));
@@ -897,7 +929,7 @@ describe("the report on control comments and missing inputs", () => {
       join(out, "source"),
       CASES.find((c) => c.instance_id === COMFY)!,
     );
-    const k = (b: typeof before) => b.summary.variants["posted+killed"];
+    const k = (b: typeof before) => b.summary.variants["posted+merged"];
     expect(k(after).excluded.no_line).toBe(k(before).excluded.no_line + 1);
     expect(k(after).from_record_evidence).toBe(k(before).from_record_evidence);
   });
@@ -912,19 +944,19 @@ describe("the report on control comments and missing inputs", () => {
     writeWhatifRun(out, CASES);
     for (const v of WHATIF_VARIANTS)
       expect(existsSync(join(out, "results", v, "metrics_ocr_2026_round_1.json"))).toBe(true);
-    // A killed row the record gains changes posted+killed alone.
+    // A merged row the record gains changes posted+merged alone.
     const recPath = join(out, "source", "cases", COMFY, "findings-record.json");
     const rec = JSON.parse(readFileSync(recPath, "utf8")) as { findings: unknown[] };
     rec.findings.push({
       lens: "pass-nowhere",
       path: "nowhere/at/all.py",
       line: 4,
-      disposition: "killed",
-      evidence: "a new killed claim",
+      disposition: "merged",
+      evidence: "a new merged claim",
     });
     writeFileSync(recPath, JSON.stringify(rec));
     writeWhatifRun(out, CASES);
-    expect(existsSync(join(out, "results", "posted+killed", "metrics_ocr_2026_round_1.json"))).toBe(
+    expect(existsSync(join(out, "results", "posted+merged", "metrics_ocr_2026_round_1.json"))).toBe(
       false,
     );
     expect(existsSync(join(out, "results", "posted", "metrics_ocr_2026_round_1.json"))).toBe(true);
