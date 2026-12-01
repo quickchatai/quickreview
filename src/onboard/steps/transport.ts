@@ -33,6 +33,7 @@
 import { TUI_DEFAULTS } from "../../config.js";
 import type { CheckResult, OnboardAdapters, ProcessResult, StepContext } from "../engine.js";
 import {
+  CONTAINER_STATE_DIR,
   DAEMON_SERVICE,
   MEMORY_SERVICE,
   composeArgs,
@@ -122,6 +123,24 @@ export interface TransportOptions {
   stream?: StreamRunner;
   /** Health probe budget. */
   healthTimeoutMs?: number;
+}
+
+/** The running daemon's own `dry_run` — the value it read at boot, from the
+ * status.json it writes — or why it could not be read. config.toml is what
+ * the NEXT start reads; this is what the gate does now. */
+export async function runningDryRun(
+  transport: StackTransport,
+): Promise<{ dryRun: boolean } | { unknown: string }> {
+  const r = await transport.exec(["cat", `${CONTAINER_STATE_DIR}/status.json`]);
+  if (r.code !== 0)
+    return { unknown: (r.stderr || r.stdout).trim().slice(0, 200) || `exit ${r.code}` };
+  try {
+    const parsed = JSON.parse(r.stdout) as { dry_run?: unknown };
+    if (typeof parsed.dry_run === "boolean") return { dryRun: parsed.dry_run };
+  } catch {
+    // falls through: not a status snapshot
+  }
+  return { unknown: "status.json carries no dry_run" };
 }
 
 /**

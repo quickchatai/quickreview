@@ -38,13 +38,7 @@ import type {
   StepContext,
   StepReport,
 } from "../engine.js";
-import {
-  CONTAINER_STATE_DIR,
-  configPath,
-  readConfigText,
-  writeAtomic,
-  type StreamRunner,
-} from "./compose.js";
+import { configPath, readConfigText, writeAtomic, type StreamRunner } from "./compose.js";
 import { parse as parseToml } from "smol-toml";
 import { patchToml } from "./configfill.js";
 import {
@@ -56,7 +50,12 @@ import {
   type ProofRecord,
 } from "./proof.js";
 import { deliverConfigChange } from "./configdelivery.js";
-import { stackTransportFor, type StackTransport, type TransportOptions } from "./transport.js";
+import {
+  runningDryRun,
+  stackTransportFor,
+  type StackTransport,
+  type TransportOptions,
+} from "./transport.js";
 
 export const GO_LIVE_STEP_ID = "go_live";
 /** Recorded decision: "live" | "dry_run" (declined). */
@@ -222,24 +221,6 @@ function currentDryRun(adapters: OnboardAdapters): boolean | null {
   } catch {
     return null;
   }
-}
-
-/** The running daemon's own `dry_run` — the value it read at boot, from the
- * status.json it writes — or why it could not be read. config.toml is what
- * the NEXT start reads; this is what the gate does now. */
-async function runningDryRun(
-  transport: StackTransport,
-): Promise<{ dryRun: boolean } | { unknown: string }> {
-  const r = await transport.exec(["cat", `${CONTAINER_STATE_DIR}/status.json`]);
-  if (r.code !== 0)
-    return { unknown: (r.stderr || r.stdout).trim().slice(0, 200) || `exit ${r.code}` };
-  try {
-    const parsed = JSON.parse(r.stdout) as { dry_run?: unknown };
-    if (typeof parsed.dry_run === "boolean") return { dryRun: parsed.dry_run };
-  } catch {
-    // falls through: not a status snapshot
-  }
-  return { unknown: "status.json carries no dry_run" };
 }
 
 export function goLiveStep(opts: GoLiveStepOptions = {}): OnboardingStep {
