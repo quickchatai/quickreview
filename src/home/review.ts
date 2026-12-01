@@ -7,14 +7,16 @@
 //   validate  the validator checks every finding against the code
 //   write     the write-up, once the validator is done
 //   done      the result is in: time, cost, one line per finding
-//   failed    failed or stopped, with why; the PR is reviewable again
+//   failed    failed or stopped, with why; the PR is reviewable again (a
+//             review stopped at its spend cap keeps the findings and the
+//             cost it had reached, and says so)
 //
 // A lens's name is its agent name without the `pass-` prefix and the tier
 // suffix (the core's `lensShortName`). Severity maps P0 and P1 to high, P2
 // to medium, and anything else to low.
 import { lensShortName } from "@quickchatai/pi-quickreview/src/live/lensline.js";
 import type { PrReview, ReviewFinding, ReviewQuote, ReviewRunStatus } from "./ports.js";
-import { plural } from "./words.js";
+import { money, plural } from "./words.js";
 
 export type Severity = "high" | "medium" | "low";
 
@@ -57,6 +59,9 @@ export interface Run {
   raw?: readonly ReviewFinding[];
   /** The finished review kept for a post. */
   postFile?: string;
+  /** It stopped at its spend cap: `findings` and `spent` are what it had
+   * reached by then. */
+  partial?: true;
 }
 
 export const sevOf = (severity: string): Severity =>
@@ -148,6 +153,19 @@ export function foldStatus(run: Run, s: ReviewRunStatus, now: number): boolean {
   }
   if (s.state === "running") return false;
   run.ended = s.endedAt ?? now;
+  if (s.state !== "done" && s.result?.partial === true) {
+    // stopped at its spend cap: what it found and spent up to the stop is
+    // its result, and the PR is reviewable again
+    foldResult(run, s.result);
+    run.partial = true;
+    run.stage = "failed";
+    const spent = run.spent === null ? "spend unknown" : `spent ${money(run.spent)}`;
+    run.error =
+      `it hit its spend cap${run.cap === null ? "" : ` of ${money(run.cap)}`} (${spent}), ` +
+      `with ${plural(run.findings.length, "finding")} written before the stop` +
+      (run.report !== undefined ? `; its partial report is ${run.report}` : "");
+    return true;
+  }
   if (s.state !== "done") {
     run.stage = "failed";
     run.error =
@@ -158,7 +176,16 @@ export function foldStatus(run: Run, s: ReviewRunStatus, now: number): boolean {
           : "it ended without a result";
     return true;
   }
-  const all = s.result?.findings ?? [];
+  foldResult(run, s.result);
+  for (const l of run.lenses) if (l.state === "run" || l.state === "wait") l.state = "done";
+  if (s.result?.postFile !== undefined) run.postFile = s.result.postFile;
+  run.stage = "done";
+  return true;
+}
+
+/** A result's findings, counted per lens, and its cost, on the run. */
+function foldResult(run: Run, result: ReviewRunStatus["result"]): void {
+  const all = result?.findings ?? [];
   run.findings = all.map((f) => ({ sev: sevOf(f.severity), where: whereOf(f), text: f.title }));
   run.raw = all;
   for (const l of run.lenses) l.findings = 0;
@@ -166,11 +193,7 @@ export function foldStatus(run: Run, s: ReviewRunStatus, now: number): boolean {
     const lens = f.lens ? run.lenses.find((l) => l.name === lensName(f.lens!)) : undefined;
     if (lens) lens.findings++;
   }
-  for (const l of run.lenses) if (l.state === "run" || l.state === "wait") l.state = "done";
-  run.spent = s.result?.costUsd ?? null;
-  if (s.result?.postFile !== undefined) run.postFile = s.result.postFile;
-  run.stage = "done";
-  return true;
+  run.spent = result?.costUsd ?? null;
 }
 
 /** A finished run as the Reviewed list holds it. */

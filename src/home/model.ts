@@ -842,7 +842,7 @@ export class HomeModel {
     const n = run.pr;
     if (run.stage === "failed") {
       this.say(
-        `#${n} was not reviewed: ${run.error ?? "unknown"}. It can be reviewed again.`,
+        `#${n} was ${run.partial ? "only partly" : "not"} reviewed: ${run.error ?? "unknown"}. It can be reviewed again.`,
         "warn",
       );
       return;

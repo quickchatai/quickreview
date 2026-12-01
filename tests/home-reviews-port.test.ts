@@ -479,6 +479,36 @@ describe("status's live lens activity", () => {
     });
   });
 
+  // A review stopped at its spend cap exits failed with `partial: true`, its
+  // findings so far and what it spent. MUTATION: drop `partial` from
+  // parseRunStatus's result — this fails.
+  it("a run stopped at its spend cap keeps its partial findings, its cost and says partial", () => {
+    const s = parseRunStatus(
+      {
+        run_id: "c1",
+        state: "failed",
+        target: "PR acme/widgets#3",
+        started_at: NOW,
+        ended_at: NOW + 60_000,
+        result: {
+          ok: false,
+          partial: true,
+          findings: {
+            P1: [{ severity: "P1", path: "src/a.ts", line: 2, title: "b", lens: "pass-x--deep" }],
+          },
+          cost_usd: 2.7,
+        },
+      },
+      [],
+    );
+    expect(s?.result).toEqual({
+      findings: [{ severity: "P1", path: "src/a.ts", line: 2, title: "b", lens: "pass-x--deep" }],
+      costUsd: 2.7,
+      partial: true,
+    });
+    expect(s?.errors).toEqual([]);
+  });
+
   it("finds the last JSON object a command printed", () => {
     expect(lastJson('{"a":1}\nnoise\n{"b":2}\n')).toEqual({ b: 2 });
     expect(lastJson("no json")).toBeUndefined();

@@ -276,6 +276,7 @@ export function parseRunStatus(v: Json, argv: readonly string[] = []): ReviewRun
               ? { postFile: str(result["post_ready"])! }
               : {}),
             ...(obj(result["post"])?.["ok"] === true ? { posted: true } : {}),
+            ...(result["partial"] === true ? { partial: true as const } : {}),
           },
         }
       : {}),

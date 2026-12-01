@@ -615,6 +615,31 @@ describe("a failed or stopped run", () => {
     expect(await h.pi.tool("home_review_pr")).toMatch(/did not start: a review of PR/);
     expect(details(h.lines())).toMatch(/The last review stopped: a review of PR/);
   });
+
+  // A review stopped at its spend cap returns what it found before the stop
+  // and what it spent: the home says so, never "without a result".
+  // MUTATION: drop the `partial` branch in foldStatus (src/home/review.ts) —
+  // this fails.
+  it("a review that hit its spend cap says what it found and spent before the stop", async () => {
+    const h = await reviewing();
+    h.rv.statuses.set("r1", [
+      {
+        ...running("r1", 3),
+        state: "failed",
+        endedAt: NOW + 120_000,
+        result: { findings: FINDINGS.findings.slice(0, 2), costUsd: 2.7, partial: true },
+        errors: [],
+      },
+    ]);
+    await h.fire(STATUS_POLL_MS);
+    const lines = h.lines();
+    expect(flat(lines)).toMatch(
+      /#3 was only partly reviewed: it hit its spend cap of \$2\.66 \(spent \$2\.70\), with 2 findings written before the stop; its partial report is \/state\/home\/reviews\/acme-widgets\/pr-3\.md\. It can be reviewed again\./,
+    );
+    expect(flat(lines)).not.toMatch(/without a result/);
+    expect(details(lines)).toMatch(/✗ The last review stopped: it hit its spend cap of \$2\.66/);
+    expect(rowOf(lines, 3)).toMatch(/○ #3/);
+  });
 });
 
 describe("runs survive the home", () => {
