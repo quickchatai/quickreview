@@ -54,6 +54,11 @@ export interface Sidecar {
 
 export function startSidecar(deps: SidecarDeps): Sidecar {
   const cfg = sidecarConfig(deps.cfg);
+  // The supervisors' timers are unref'd: in the daemon the process lives for
+  // other reasons. This process lives for them alone, so one ref'd interval
+  // holds it open until stop() — through the embedder gate, a restart backoff
+  // or a missing binary, when no child is running to keep it alive.
+  const hold = setInterval(() => undefined, 1 << 30);
   const seams = {
     ...(deps.spawn ? { spawn: deps.spawn } : {}),
     ...(deps.fetchFn ? { fetchFn: deps.fetchFn } : {}),
@@ -98,9 +103,13 @@ export function startSidecar(deps: SidecarDeps): Sidecar {
       embedder: embedder.status(),
     }),
     async stop() {
-      reembed.stop();
-      await server.stop();
-      await embedder.stop();
+      try {
+        reembed.stop();
+        await server.stop();
+        await embedder.stop();
+      } finally {
+        clearInterval(hold);
+      }
     },
   };
 }

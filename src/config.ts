@@ -437,7 +437,8 @@ export interface OpenVikingConfig {
    * `QCR_OPENVIKING_QUEUE_CONCURRENCY` for the plain image), never from here. */
   queue_concurrency: number;
   /** Health-poll cadence; the heartbeat reports the CACHED sample, so
-   * status.json writing never waits on the network. */
+   * status.json writing never waits on the network. Zero, negative or not a
+   * number is the default; the rest is clamped to `HEALTH_INTERVAL_BOUNDS_S`. */
   health_interval_s: number;
   /** The supervisor's `/health` + `/ready` probe and the local embedder's
    * `/health` probe. `/ready` runs an embedding, so it queues behind a case
@@ -692,6 +693,10 @@ export interface MemoryConfig {
 export const CONTEXT_TIMEOUT_BOUNDS_MS = { min: 100, max: 15_000 } as const;
 export const SEARCH_TIMEOUT_BOUNDS_MS = { min: 100, max: 15_000 } as const;
 export const HEALTH_TIMEOUT_BOUNDS_MS = { min: 100, max: 20_000 } as const;
+/** `[openviking] health_interval_s`, in seconds: at least a second between
+ * probes, and at most a day — inside the timer's 24.8-day ceiling, past which
+ * a timeout fires at once. */
+export const HEALTH_INTERVAL_BOUNDS_S = { min: 1, max: 86_400 } as const;
 export const CASE_EMBED_TAIL_MAX_MS = 30_000;
 
 /** `v` as an integer inside `bounds`, or `fallback` when it is not a finite
@@ -847,6 +852,14 @@ export function parseOpenViking(raw: Record<string, unknown>): OpenVikingConfig 
     HEALTH_TIMEOUT_BOUNDS_MS,
     OPENVIKING_DEFAULTS.health_timeout_ms,
   );
+  // The health loop's cadence (the server's and the local embedder's): a
+  // positive number of seconds, else the default — a zero would probe
+  // back-to-back.
+  const interval = merged.health_interval_s;
+  merged.health_interval_s =
+    typeof interval !== "number" || !Number.isFinite(interval) || interval <= 0
+      ? OPENVIKING_DEFAULTS.health_interval_s
+      : Math.max(HEALTH_INTERVAL_BOUNDS_S.min, Math.min(HEALTH_INTERVAL_BOUNDS_S.max, interval));
   // The liveness restart's thresholds: whole, non-negative numbers, else the
   // default — never a NaN that would restart on every probe or never.
   for (const key of ["liveness_failures", "liveness_span_s", "liveness_startup_grace_s"] as const) {

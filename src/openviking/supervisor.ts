@@ -41,6 +41,7 @@
 // branch: its code path is the one that was here before the switch.
 import { existsSync } from "node:fs";
 import { spawn as nodeSpawn } from "node:child_process";
+import { StringDecoder } from "node:string_decoder";
 import { openVikingBaseUrl, type OpenVikingConfig } from "../config.js";
 import { probeHealth, type FetchLike } from "./health.js";
 import { ProcSampler } from "./proc.js";
@@ -71,13 +72,15 @@ const STOP_GRACE_MS = 5_000;
 
 /** A supervised child's stdout and stderr, line-buffered: each complete,
  * non-blank line (trailing whitespace trimmed) goes to `onLine`; a partial
- * chunk waits for the rest of its line. */
+ * chunk waits for the rest of its line. Bytes are decoded as UTF-8 per
+ * stream, so a character split across two chunks is joined, not mangled. */
 export function foldChildLines(child: SupervisedChild, onLine: (line: string) => void): void {
   for (const stream of [child.stdout, child.stderr]) {
     if (!stream) continue;
     let buffer = "";
+    const decoder = new StringDecoder("utf8");
     stream.on("data", (chunk: unknown) => {
-      buffer += String(chunk);
+      buffer += Buffer.isBuffer(chunk) ? decoder.write(chunk) : String(chunk);
       const lines = buffer.split("\n");
       buffer = lines.pop() ?? "";
       for (const line of lines) if (line.trim()) onLine(line.trimEnd());
@@ -198,7 +201,9 @@ export class OpenVikingSupervisor {
   private livenessSince: number | null = null;
   /** The current child has answered `/health` at least once. */
   private answeredSinceSpawn = false;
-  /** The child a liveness restart is stopping (never stopped twice). */
+  /** The child a liveness restart is stopping, kept until a new child is
+   * spawned: one still running after its SIGKILL is never stopped, counted
+   * or reported twice. */
   private livenessStopping: SupervisedChild | null = null;
   private livenessRestarts = 0;
   private proc: ProcSample | undefined;
@@ -303,6 +308,7 @@ export class OpenVikingSupervisor {
     this.livenessFailures = 0;
     this.livenessSince = null;
     this.answeredSinceSpawn = false;
+    this.livenessStopping = null;
     const args = [
       "--config",
       this.cfg.config_file,
@@ -341,7 +347,7 @@ export class OpenVikingSupervisor {
       });
       child.on("exit", (code, signal) => this.onExit(code, signal));
       this.log(
-        `openviking: server started (pid ${child.pid ?? "?"}) on ${this.cfg.host}:${this.cfg.port}`,
+        `openviking: server started (pid ${child.pid ?? "?"}) on ${this.bindHost}:${this.cfg.port}`,
       );
     } catch (err) {
       this.child = null;
@@ -400,6 +406,10 @@ export class OpenVikingSupervisor {
   async poll(): Promise<void> {
     const wasReady = this.health?.ready ?? false;
     const child = this.child;
+    // Under `local` the server is this supervisor's child. With none tracked
+    // (a restart backoff, a failed spawn) whatever answers the port is some
+    // other listener: nothing is probed, and the cleared cache stays cleared.
+    if (!this.remote && child === null) return;
     let health: OpenVikingHealth;
     try {
       health = await probeHealth({
@@ -475,9 +485,7 @@ export class OpenVikingSupervisor {
     } catch (err) {
       this.log("openviking: onLivenessRestart callback threw", err);
     }
-    void terminateChild(child, this.schedule).finally(() => {
-      if (this.livenessStopping === child) this.livenessStopping = null;
-    });
+    void terminateChild(child, this.schedule);
   }
 
   /** The `openviking` block of status.json. Synchronous, cached, total. */
