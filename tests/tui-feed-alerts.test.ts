@@ -828,6 +828,25 @@ describe("companion tab", () => {
     await h.close();
   });
 
+  // The bar paints what ⏎ does on this frame: while the alert owns it, its
+  // button names the companion — with no PR selected too, since ⏎ answers then
+  // as well. MUTATION: drop the `alertFocus` branch from boardKeys — the
+  // button is missing here (nothing selected), red.
+  it("while an alert owns ⏎, the bar's ⏎ button names the companion", async () => {
+    const h = harness();
+    const enter = () => h.app.liveKeys().bar.find((b) => b.key === "\r");
+    expect(enter()).toBeUndefined(); // nothing selected, no alert: ⏎ does nothing
+    h.app.setAlertBadge({
+      count: 1,
+      folds: 0,
+      latest: { tier: "alert", title: "t", cause: "c", pr: 5012, ts: "x" },
+    });
+    expect(enter()).toEqual({ key: "\r", label: "⏎ companion" });
+    h.s.type("\x1b"); // Esc acknowledges: ⏎ goes back to doing nothing here
+    expect(enter()).toBeUndefined();
+    await h.close();
+  });
+
   it("a folded repeat of an acknowledged alert does not take ⏎ back", async () => {
     const h = harness();
     // The consumer publishes ONE badge object; a fold bumps its counters and

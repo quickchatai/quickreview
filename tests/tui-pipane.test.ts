@@ -7,7 +7,7 @@ import { EventEmitter } from "node:events";
 import { describe, expect, it, vi } from "vitest";
 import { TUI_DEFAULTS } from "../src/config.js";
 import { App } from "../src/tui/app.js";
-import { piHeader } from "../src/tui/board.js";
+import { piHeader, renderBoard } from "../src/tui/board.js";
 import { stripAnsi } from "../src/tui/paint.js";
 import { PiMirror, keepSgrOnly, keysToTmux, splitCapture } from "../src/tui/pipane.js";
 import {
@@ -822,6 +822,40 @@ describe("pi pane scrollback (wheel)", () => {
     await settle();
     expect(app.view.pi?.offset).toBe(0);
     expect(captureArgvs.at(-1)).not.toContain("-S");
+    app.quit();
+    await running;
+  });
+
+  // The board's detail is cut at the body's height; the wheel over it is the
+  // way to the sections below. MUTATION: drop the scrollDetail branch from the
+  // board's wheel handling — the wheel moves the selection instead, red.
+  it("wheel over a long detail scrolls it; moving the selection starts the next PR's at its top", async () => {
+    const { app, streams, running } = appWith();
+    await settle();
+    app.view.detail = {
+      pr: 5012,
+      known: true,
+      state: "reviewing",
+      title: "a",
+      head_sha: "aa",
+      spend_usd: 0,
+      rounds: [],
+      threads: { open: 0, total: 0 },
+      ledger: Array.from({ length: 40 }, (_, i) => `- finding ${i}`).join("\n"),
+    } as never;
+    app.repaint();
+    const meta = renderBoard(app.view, 100, 24).meta;
+    expect(meta["detailMax"]).toBeGreaterThan(3);
+    const overDetail = `${meta["listW"]! + 10};4`;
+    streams.type(`\x1b[<65;${overDetail}M`); // wheel-down over the detail
+    expect(app.view.detailScroll).toBe(3);
+    expect(app.view.selected).toBe(0); // the selection stayed put
+    streams.type(`\x1b[<64;${overDetail}M`);
+    expect(app.view.detailScroll).toBe(0);
+    streams.type(`\x1b[<65;${overDetail}M`);
+    streams.type("j"); // another PR: its detail starts at the top
+    expect(app.view.selected).toBe(1);
+    expect(app.view.detailScroll).toBe(0);
     app.quit();
     await running;
   });

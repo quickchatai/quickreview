@@ -102,8 +102,8 @@ the PRS header says what to do: select a pull request, then `R`.
 | key | does |
 | --- | --- |
 | `R` | review the selected PR now — any open PR of the repo, tracked or not: the daemon queues one round (the `review-now` operator command, as `qcr review-now <n>`), and in dry-run nothing is posted |
-| `⏎` / `a` | focus the selected PR's pane (embedded below the list; Ctrl-q back) |
-| `[` / `]` | transcript viewer only: previous / next stream of the shown round — the main session, then each lens (a click on a lens row of the progress panel picks that lens) |
+| `⏎` / `a` | focus the selected PR's pane (embedded below the list; Ctrl-q back); while an alert in the top bar owns `⏎`, `⏎` opens the companion instead and its button says `⏎ companion` |
+| `[` / `]` | transcript viewer only: previous / next stream of the shown round — the main session, then each lens (a click on a started lens row of the progress panel picks that run of the lens, while the viewer shows the panel's round) |
 | `<` / `>` | transcript viewer only: an earlier / later round; the newest round is followed |
 | `m` | quick-message the selected PR's session |
 | `g` | open the PR on GitHub (PR numbers are Ctrl+clickable links) |
@@ -259,9 +259,11 @@ starts or stops that was not on screen.
 
 ## The mouse
 
-Click a PR row to select it, again to focus its pi pane; click a `[button]`
+Click a PR row to select it, again to focus its pi pane (a tracked PR's: an
+offered row has no session, and the mouse refuses it as `⏎` does); click a `[button]`
 to press its key; click a list row on any surface to select it. Wheel over
-the companion column or the pi pane scrolls that surface's scrollback;
+the companion column or the pi pane scrolls that surface's scrollback; over
+the board's detail, while it is longer than the pane, it scrolls the detail;
 elsewhere it moves the selection. Drag the companion column's left border to
 resize it — the only drag that is chrome rather than selection.
 

@@ -838,7 +838,10 @@ export class App {
    * follows it — the progress panel (another PR's is never shown), the
    * detail, and the mirrored session. */
   private selectionMoved(pr: number | undefined): void {
-    if (pr !== this.selectedPr) this.msgDraft = ""; // a cancelled draft belongs to the PR it was typed for
+    if (pr !== this.selectedPr) {
+      this.msgDraft = ""; // a cancelled draft belongs to the PR it was typed for
+      this.view.detailScroll = 0; // another PR's detail starts at its top
+    }
     this.selectedPr = pr;
     if (this.view.progress?.pr !== pr) this.view.progress = undefined;
     // An offered row (not tracked yet) has no detail, round or session to
@@ -851,6 +854,21 @@ export class App {
     void this.refreshDetail();
     void this.refreshProgress();
     this.followSelection();
+  }
+
+  /** The wheel over the board's detail column while the detail is longer than
+   * the column: read on through it, three lines a notch. False when the
+   * pointer is elsewhere or the detail fits (the wheel then keeps its board
+   * meaning). The geometry is the last painted frame's. */
+  private scrollDetail(x: number, y: number, delta: number): boolean {
+    const meta = this.lastFrame?.meta;
+    const listW = meta?.["listW"];
+    const bodyRows = meta?.["bodyRows"];
+    const max = meta?.["detailMax"] ?? 0;
+    if (listW === undefined || bodyRows === undefined || max <= 0) return false;
+    if (x < listW + 3 || y < 2 || y > bodyRows + 1) return false;
+    this.view.detailScroll = Math.min(Math.max(0, (this.view.detailScroll ?? 0) + delta * 3), max);
+    return true;
   }
 
   /** Move the events overlay's scroll, clamped to its lines. */
@@ -1238,7 +1256,7 @@ export class App {
       // moves the selection (and the mirror follows it).
       if (this.view.eventsFocus) {
         this.scrollEvents(delta);
-      } else {
+      } else if (!this.scrollDetail(ev.x, ev.y, delta)) {
         const sorted = visiblePrs(this.view);
         this.view.selected = moveSelection(this.view.selected, delta, sorted.length);
         this.selectionMoved(sorted[this.view.selected]?.number);
@@ -1262,6 +1280,8 @@ export class App {
           // ⏎ does. If the pane WAS focused, the click above already handed the
           // keyboard back, and that is the whole meaning of it.
           if (paneWasFocused) return;
+          // An offered row has no session: refused here as ⏎ refuses it.
+          if (this.refuseOffered()) return;
           this.focusPiPane();
           this.repaint();
           return;
@@ -1283,7 +1303,7 @@ export class App {
         // A lens row of the progress panel, with the transcript viewer in the pane.
         const pr = this.selectedPr;
         if (!this.viewerOn(pr)) return;
-        if (this.viewer.selectLens(pr, action.lens, action.nth)) {
+        if (this.viewer.selectLens(pr, action.round, action.lens, action.nth)) {
           this.syncPiPane();
           this.repaint();
           void this.viewer.refresh(pr);
