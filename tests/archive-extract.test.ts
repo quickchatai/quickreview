@@ -117,6 +117,31 @@ describe("extraction is byte-identical (acceptance 2)", () => {
   );
 
   it(
+    "the manifest written out is the one the files were extracted by, though the archiver appended since",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const f = await archivedFixture();
+      const live = join(f.root, "archive", `pr-${f.pr}`, "manifest.json");
+      const read = readFileSync(live);
+      const to = scratchDir();
+      const r = await extractPr({
+        ...opts(f, to),
+        step: (name) => {
+          if (name !== "extracted") return;
+          // A later pass appends while the extraction runs (it takes no lock).
+          const m = JSON.parse(read.toString("utf8")) as { passes: unknown[] };
+          m.passes.push({ id: "later", kind: "archive", started_at: "2026-10-22T00:00:00.000Z" });
+          writeFileSync(live, `${JSON.stringify(m, null, 1)}\n`);
+        },
+      });
+      expect(r.ok && r.errors).toEqual([]);
+      expect(r.ok && r.copied).toContain("manifest.json");
+      expect(readFileSync(join(to, "manifest.json")).equals(read)).toBe(true);
+      expect(readFileSync(live).equals(read)).toBe(false);
+    },
+  );
+
+  it(
     "a re-run is idempotent; a different file at a target is reported, never overwritten",
     { timeout: HEAVY_TIMEOUT_MS },
     async () => {

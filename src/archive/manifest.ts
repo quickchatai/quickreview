@@ -213,14 +213,22 @@ export async function readManifest(dir: string, subject: string): Promise<Manife
  * that must tell "no manifest" from "an empty one" (a restore: a missing
  * manifest beside archived files is a lost record, never "nothing moved"). */
 export async function readManifestIfPresent(dir: string): Promise<Manifest | null> {
-  let text: string;
+  return (await readManifestSnapshot(dir))?.manifest ?? null;
+}
+
+/** The manifest in `dir` and the exact bytes it was parsed from, or null when
+ * there is none (ENOENT); ManifestUnreadable as `readManifestIfPresent`. */
+export async function readManifestSnapshot(
+  dir: string,
+): Promise<{ manifest: Manifest; bytes: Buffer } | null> {
+  let bytes: Buffer;
   try {
-    text = await readFile(manifestPath(dir), "utf8");
+    bytes = await readFile(manifestPath(dir));
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw new ManifestUnreadable(`${manifestPath(dir)}: ${(err as Error).message}`);
   }
-  return parseManifestText(text, manifestPath(dir));
+  return { manifest: parseManifestText(bytes.toString("utf8"), manifestPath(dir)), bytes };
 }
 
 /** A manifest's text parsed and checked (`where` names it in an error);
