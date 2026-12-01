@@ -1574,12 +1574,14 @@ describe("one login per box: whether the refresher renews the login, seen from t
           last_error: null,
         }),
       );
-    const ask = (): Promise<boolean> =>
-      refresherOwnsLogin({
-        toml: "[login_refresh]\nenabled = true\n",
-        loginDir: r.dir,
-        now: Date.now(),
-      });
+    const ask = async (): Promise<boolean> =>
+      (
+        await refresherOwnsLogin({
+          toml: "[login_refresh]\nenabled = true\n",
+          loginDir: r.dir,
+          now: Date.now(),
+        })
+      ).owner;
     status(OTHER_NAMESPACE_PID);
     expect(await ask()).toBe(false); // no lock file: the pid is asked, and nothing has it
     const lock = await acquireLoginLock(join(r.dir, LOCK_FILE));

@@ -88,3 +88,27 @@ export function loginOwnerOf(o: {
     ? (o.alive ?? pidAlive)(pid)
     : false;
 }
+
+/**
+ * The providers the refresher's status file (`statusText`) says it leaves
+ * alone: its `skipped`, the due OAuth logins pi has no flow to refresh. Its
+ * `loginOwnerOf` word covers every other login, never these: a short login of
+ * one has to last a whole command like any other. Empty when the file names
+ * none, or says nothing readable.
+ */
+export function unrenewedOf(statusText: string | null): string[] {
+  if (statusText === null) return [];
+  let status: unknown;
+  try {
+    status = JSON.parse(statusText);
+  } catch {
+    return [];
+  }
+  if (typeof status !== "object" || status === null) return [];
+  const skipped = (status as Partial<LoginRefreshFileStatus>).skipped;
+  if (!Array.isArray(skipped)) return [];
+  return skipped.flatMap((s: unknown) => {
+    const provider = (s as { provider?: unknown } | null)?.provider;
+    return typeof provider === "string" && provider !== "" ? [provider] : [];
+  });
+}

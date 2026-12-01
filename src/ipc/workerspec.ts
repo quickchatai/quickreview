@@ -55,6 +55,10 @@ export interface WorkerSpec {
    * renewed one from the login's dir when pi asks for it. Absent or false:
    * nothing renews it, and a login has to last the whole command. */
   login_owner?: boolean;
+  /** The providers the refresher says it leaves alone (its status file's
+   * `skipped`): `login_owner` does not cover a login of one, which has to
+   * last the whole command. Absent: none. */
+  login_unrenewed?: string[];
   /** The providers the config's pinned models name (modelroute.ts
    * `reviewProviders`). Omitted: the config pins no model. The worker's
    * borrow does not narrow by it: it takes every login that lasts the
@@ -200,6 +204,12 @@ export function parseWorkerSpec(raw: unknown): WorkerSpec {
   if (raw["login_owner"] !== undefined) {
     if (typeof raw["login_owner"] !== "boolean") return bad("`login_owner` must be a boolean");
     spec.login_owner = raw["login_owner"];
+  }
+  if (raw["login_unrenewed"] !== undefined) {
+    const p = raw["login_unrenewed"];
+    if (!Array.isArray(p) || p.some((x) => typeof x !== "string" || x === ""))
+      return bad("`login_unrenewed` must be a list of provider names");
+    spec.login_unrenewed = p as string[];
   }
   if (raw["providers"] !== undefined) {
     const p = raw["providers"];

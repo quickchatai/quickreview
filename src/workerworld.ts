@@ -38,7 +38,7 @@ import {
 import type { PermitBroker } from "./ipc/permits.js";
 import { IpcServer, type EventHandler } from "./ipc/server.js";
 import type { WorkerMode, WorkerSpec } from "./ipc/workerspec.js";
-import { LOGIN_STATUS_FILE, loginOwnerOf } from "./loginrefresh/owner.js";
+import { LOGIN_STATUS_FILE, loginOwnerOf, unrenewedOf } from "./loginrefresh/owner.js";
 import { modelEnvFrom } from "./modelenv.js";
 import type { OvSessionLifecycle } from "./memory/ovsession.js";
 import { PostingJournal } from "./posting-journal.js";
@@ -232,6 +232,8 @@ export function buildWorkerWorld(o: WorkerWorldOptions): WorkerWorld {
       statusText,
       now: (o.now ?? Date.now)(),
     });
+    // The logins the refresher says it leaves alone: its word covers none of them.
+    const unrenewed = loginOwner ? unrenewedOf(statusText) : [];
     // The providers the config's pinned models name. A config that pins none
     // names none, and the spec then carries no list: an empty one would read
     // as "no provider", and the worker runs on whatever the login holds.
@@ -249,6 +251,7 @@ export function buildWorkerWorld(o: WorkerWorldOptions): WorkerWorld {
       agent_dir: o.agentDir,
       ...(o.loginDir !== undefined && o.loginDir !== o.agentDir ? { login_dir: o.loginDir } : {}),
       login_owner: loginOwner,
+      ...(unrenewed.length > 0 ? { login_unrenewed: unrenewed } : {}),
       ...(providers.length > 0 ? { providers } : {}),
       session_dir: sessions.sessionDir(row.session),
       system_prompt_file: sessions.writeSystemPrompt(row.session, prompt),

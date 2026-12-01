@@ -433,6 +433,7 @@ export interface BorrowedAuth {
  *   an API key                                          kept
  *   a login that lasts `needMs` plus the margin         kept
  *   a login shorter than that, outside the margin now   kept with an `owner`
+ *                                                       that renews its provider
  *                                                       (the store re-borrows),
  *                                                       else skipped
  *   a login inside the margin now                       skipped
@@ -453,6 +454,10 @@ export function borrowedCredentials(o: {
   /** Something renews this login while the run is going: the pi the run is
    * inside, or the bot's refresher while it is healthy. */
   owner: boolean;
+  /** The providers the owner says it does not renew (the bot's refresher
+   * names them in its status file): a login of one has to last the run like
+   * any other. */
+  unrenewed?: readonly string[];
   /** Ask the owner to renew one provider's login now. */
   renew?: (provider: string) => Promise<void>;
   /** How a file that does not parse is waited out (a login being rewritten). */
@@ -481,7 +486,8 @@ export function borrowedCredentials(o: {
     const expires = entry["expires"];
     if (typeof expires === "number") {
       const lasts = expires >= now + o.needMs + margin;
-      const renewed = o.owner && expires >= now + margin;
+      const renewed =
+        o.owner && !(o.unrenewed?.includes(provider) ?? false) && expires >= now + margin;
       if (!lasts && !renewed) {
         skipped.push({ provider, name: provider, expiresAt: expires });
         continue;

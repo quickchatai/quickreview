@@ -280,7 +280,8 @@ export interface WorkerRoute {
  *    run out is left out before the route is chosen, and is then never
  *    picked; unless the spec says the bot's refresher is renewing the login
  *    (`login_owner`), and then one that is still outside pi's own refresh
- *    window is kept. A login file that is there and cannot be read throws
+ *    window is kept, unless its provider is one the refresher says it
+ *    leaves alone (`login_unrenewed`). A login file that is there and cannot be read throws
  *    (`AuthUnreadable`): an unknown store is never an empty one.
  *  - The pin: the spec's model when it names one (the config's `[models]
  *    model`). A spec with no model part pins nothing.
@@ -289,7 +290,10 @@ export interface WorkerRoute {
  * `note` hears why a remembered choice that is there was not used.
  */
 export function workerRoute(
-  spec: Pick<WorkerSpec, "agent_dir" | "login_dir" | "login_owner" | "model" | "wall_clock_ms">,
+  spec: Pick<
+    WorkerSpec,
+    "agent_dir" | "login_dir" | "login_owner" | "login_unrenewed" | "model" | "wall_clock_ms"
+  >,
   o: { now?: () => number; note?: (line: string) => void } = {},
 ): WorkerRoute {
   const loginDir = spec.login_dir ?? spec.agent_dir;
@@ -299,6 +303,8 @@ export function workerRoute(
     // The daemon's word, and only `true` counts: a spec that does not say
     // is one where nothing renews the login for this worker.
     owner: spec.login_owner === true,
+    // ...but not for the providers the refresher says it leaves alone.
+    ...(spec.login_unrenewed ? { unrenewed: spec.login_unrenewed } : {}),
     ...(o.now ? { now: o.now } : {}),
   });
   const remembered = readModelChoice(loginDir);
