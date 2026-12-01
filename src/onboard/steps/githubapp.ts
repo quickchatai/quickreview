@@ -264,6 +264,10 @@ export interface CredentialState {
   webhookSecret: string | null;
   /** One line per missing/malformed file — rendered straight into checks. */
   problems: string[];
+  /** One line per file that is there but could not be read (permissions,
+   * a directory in its place): the set cannot be inspected, which is not
+   * the same as no set. */
+  unreadable: string[];
   complete: boolean;
 }
 
@@ -288,25 +292,33 @@ export function validateCredentialValues(v: {
 }
 
 export function readCredentials(secretsDir: string): CredentialState {
+  const unreadable: string[] = [];
+  const unreadableNames = new Set<string>();
   const read = (name: string): string | null => {
     const path = join(secretsDir, name);
     try {
       const body = readFileSync(path, "utf8");
       return body.trim() ? body : null;
-    } catch {
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT") {
+        unreadableNames.add(name);
+        unreadable.push(`${name} in ${secretsDir} could not be read (${code ?? String(err)})`);
+      }
       return null;
     }
   };
   const appId = read(SECRET_FILES.appId);
   const pem = read(SECRET_FILES.pem);
   const webhookSecret = read(SECRET_FILES.webhookSecret);
-  const problems: string[] = [];
+  const problems: string[] = [...unreadable];
   for (const [name, value] of [
     [SECRET_FILES.appId, appId],
     [SECRET_FILES.pem, pem],
     [SECRET_FILES.webhookSecret, webhookSecret],
   ] as const) {
-    if (value === null) problems.push(`${name} missing from ${secretsDir}`);
+    if (value === null && !unreadableNames.has(name))
+      problems.push(`${name} missing from ${secretsDir}`);
   }
   if (appId !== null && pem !== null && webhookSecret !== null) {
     problems.push(...validateCredentialValues({ appId, pem, webhookSecret }));
@@ -316,6 +328,7 @@ export function readCredentials(secretsDir: string): CredentialState {
     pem,
     webhookSecret: webhookSecret?.trim() ?? null,
     problems,
+    unreadable,
     complete: problems.length === 0,
   };
 }
@@ -1496,6 +1509,24 @@ export function githubAppStep(opts: GithubAppStepOptions = {}): OnboardingStep {
         const polled = await pollInstallAndLabels(ctx, r, checks);
         polled.push(orgCaveat(target));
         return { ok: polled.every((c) => c.ok), checks: polled, data: { created: false } };
+      }
+      // A set that is there but cannot be read may be a working App's: a
+      // creation would spend GitHub's one-time code and then fail to write
+      // where it could not read. Stop before anything is created.
+      if (existing.unreadable.length > 0) {
+        return {
+          ok: false,
+          checks: [
+            {
+              name: "credentials",
+              ok: false,
+              detail:
+                `${existing.unreadable.join("; ")} — the existing App's credentials cannot be inspected, so no new App ` +
+                "was created. Make the secrets dir and its files readable (and writable) by this user, then run this step again.",
+            },
+          ],
+          data: { created: false },
+        };
       }
 
       const target = await resolveTarget(ctx, r);

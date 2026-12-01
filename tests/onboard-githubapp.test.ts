@@ -598,6 +598,21 @@ describe("expired / stale / single-use codes", () => {
     expect(detail(report.checks, "credentials replaced")).toMatch(/app_id.*replaced/);
   });
 
+  // MUTATION: treat every read error in readCredentials as a missing file — this fails.
+  it("a credential file that exists but cannot be read stops the step before any App is created", async () => {
+    writeFileSync(join(secretsDir, SECRET_FILES.appId), "4242\n");
+    writeFileSync(join(secretsDir, SECRET_FILES.webhookSecret), "s".repeat(40));
+    // a read error that is not absence, for root too: the path is a directory
+    mkdirSync(join(secretsDir, SECRET_FILES.pem));
+    const s = ghState();
+    const { report } = await runStep(s, refusingServer);
+    expect(report.ok).toBe(false);
+    expect(detail(report.checks, "credentials")).toMatch(/app\.pem.*could not be read.*EISDIR/);
+    expect(detail(report.checks, "credentials")).toMatch(/no new App/);
+    expect(detail(report.checks, "callback listener")).toBe("<no check named callback listener>");
+    expect(s.calls.some((c) => c.startsWith("GET /users/"))).toBe(false);
+  });
+
   it("a 404 conversion is plain guidance with a restart, and writes nothing", async () => {
     const s = ghState({ conversion: { status: 404, body: { message: "Not Found" } } });
     const server = fakeServer({ code: "stale-code" });
