@@ -33,7 +33,7 @@ import {
   RISK_TIER,
   type PassTier,
 } from "@quickchatai/pi-quickreview/src/types.js";
-import { candidateItem, SEVERITIES, type ScanCandidate } from "./scan.js";
+import { candidateItem, SEVERITIES, UNCLASSIFIED_KIND, type ScanCandidate } from "./scan.js";
 
 export const REPLAY_FILE = "setup/replay.json";
 export const REPLAY_VERSION = 1;
@@ -361,11 +361,12 @@ export function bySeverity(a: ReplayFinding, b: ReplayFinding): number {
 export const NEAR_LINES = 3;
 
 /** Two findings the two sides may share: the same file and class of problem
- * (or the same lens), anchored at the same code give or take a few lines. */
+ * (or the same lens), anchored at the same code give or take a few lines. A
+ * finding that names no kind has no class to share: only its own lens pairs it. */
 export function sameFinding(a: ReplayFinding, b: ReplayFinding): boolean {
   return (
     a.path === b.path &&
-    (a.kind === b.kind || a.lens === b.lens) &&
+    ((a.kind === b.kind && a.kind !== UNCLASSIFIED_KIND) || a.lens === b.lens) &&
     a.start <= b.end + NEAR_LINES &&
     b.start <= a.end + NEAR_LINES
   );

@@ -1068,6 +1068,9 @@ function reachabilityOf(v: string | undefined): Reachability | null {
   return (REACHABILITY_VALUES as readonly string[]).includes(r) ? (r as Reachability) : null;
 }
 
+/** The kind a finding that names none is read with: no class at all. */
+export const UNCLASSIFIED_KIND = "unclassified";
+
 /** One lowercase word naming the class — the identity half of a kind. */
 export function normalizeKind(v: string | undefined): string {
   const k = (v ?? "")
@@ -1076,7 +1079,7 @@ export function normalizeKind(v: string | undefined): string {
     .trim()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "");
-  return k === "" ? "unclassified" : k.slice(0, 40);
+  return k === "" ? UNCLASSIFIED_KIND : k.slice(0, 40);
 }
 
 /** The findings of one block of text (the part before SUGGEST / DOUBTED /

@@ -48,6 +48,7 @@ import {
   type ReplayTree,
 } from "../src/setup/replay.js";
 import { REPLAY_AGENTS_DIR, REPLAY_HOME_DIR, replaySides } from "../src/setup/replaybuild.js";
+import { normalizeKind } from "../src/setup/scan.js";
 import {
   compareRun,
   ReplayRunner,
@@ -1273,6 +1274,25 @@ describe("replay rules", () => {
     expect(r.both[0]!.new!.severity).toBe("P1");
     expect(r.old_only.map((x) => x.path)).toEqual(["b.py"]);
     expect(r.new_only.map((x) => x.path).sort()).toEqual(["a.py", "c.py"]);
+  });
+
+  // A lens that writes no `kind:` is read as `unclassified`: that names no
+  // class, so it pairs only within its own lens.
+  // MUTATION: compare kinds with `a.kind === b.kind` alone in sameFinding —
+  // two lenses' unclassified findings pair under "Both found", and this fails.
+  it("a finding with no kind shares a class with nothing: only its own lens pairs it", () => {
+    // The kind a finding with no `kind:` line is read with.
+    const unkinded = (lens: string, start: number): ReplayFinding =>
+      f({ kind: normalizeKind(undefined), lens, start, end: start });
+    expect(
+      compareFindings([unkinded("pass-security", 10)], [unkinded("pass-tests", 11)]).both,
+    ).toHaveLength(0);
+    expect(
+      compareFindings([unkinded("pass-security", 10)], [unkinded("pass-security", 11)]).both,
+    ).toHaveLength(1);
+    expect(
+      compareFindings([f({ lens: "pass-security" })], [f({ lens: "pass-tests" })]).both,
+    ).toHaveLength(1);
   });
 
   it("a validator's answer keeps survivors under their lens, marks doubts, and counts the killed", () => {
