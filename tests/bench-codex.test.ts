@@ -709,7 +709,9 @@ describe("codex-review --only with a changed configuration", () => {
     // the case outside --only that the old configuration reviewed is no result of this run…
     expect(existsSync(join(out, "cases", oldOther.instance_id, "case-summary.json"))).toBe(false);
     expect(existsSync(join(out, "results", "all", `${oldOther.instance_id}.json`))).toBe(false);
-    expect(lines.join("\n")).toContain(`codex: ${oldOther.instance_id} (not in this run) was reviewed by`);
+    expect(lines.join("\n")).toContain(
+      `codex: ${oldOther.instance_id} (not in this run) was reviewed by`,
+    );
     // …one the new configuration reviewed stays.
     expect(existsSync(join(out, "results", "all", `${newOther.instance_id}.json`))).toBe(true);
     expect(existsSync(join(out, "cases", newOther.instance_id, "case-summary.json"))).toBe(true);

@@ -70,7 +70,8 @@ describe.each([
   ["Claude Code", renderClaudeReport],
   ["pi-review", renderPireviewReport],
 ] as const)("the %s report's scores", (_arm, render) => {
-  const file = (): string => join(out, "results", "all", "metrics_ocr_20261201_000000_round_1.json");
+  const file = (): string =>
+    join(out, "results", "all", "metrics_ocr_20261201_000000_round_1.json");
   const scored = "| 1 | 1/1 | 9 | 3/12 | 0.333 | 0.25 | 0.286 | 0.5 | 0.4 |";
 
   it("are another selection's when the eval scored a case this report does not list", () => {

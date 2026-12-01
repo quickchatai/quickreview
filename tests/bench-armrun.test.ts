@@ -193,7 +193,9 @@ describe("the cases outside a run's selection", () => {
         expect(has("cases", id, "case-summary.json"), id).toBe(false);
         expect(has("cases", id, "review.md"), id).toBe(false);
         expect(p.dropped, id).toContain(id);
-        expect(log.join("\n")).toContain(`x: ${id} (not in this run) was reviewed by another model`);
+        expect(log.join("\n")).toContain(
+          `x: ${id} (not in this run) was reviewed by another model`,
+        );
       }
       expect(has("results", "all", "o__r@2222222.json")).toBe(true);
       expect(has("cases", "o__r@2222222", "case-summary.json")).toBe(true);
@@ -224,7 +226,7 @@ describe("the cases outside a run's selection", () => {
     mkdirSync(bin);
     writeFileSync(join(bin, "ocr"), "#!/bin/sh\necho 'open-code-review v9'\n");
     chmodSync(join(bin, "ocr"), 0o755);
-    const bridge = createServer((req, res) => {
+    const bridge = createServer((_req, res) => {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ ok: true, model: "gpt-x", effort: "medium" }));
     });
@@ -243,7 +245,10 @@ describe("the cases outside a run's selection", () => {
           ...["--store", join(out, "store"), "--auth-src", join(out, "no-login")],
           ...["--agent-dir", join(out, "agent")],
         ],
-        { encoding: "utf8", env: { PATH: process.env.PATH ?? "/usr/bin:/bin", QCR_BENCH_COMMIT: "c1" } },
+        {
+          encoding: "utf8",
+          env: { PATH: process.env.PATH ?? "/usr/bin:/bin", QCR_BENCH_COMMIT: "c1" },
+        },
       ).catch((e: { stderr?: string }) => ({ stderr: e.stderr ?? "" }));
       stderr = r.stderr;
     } finally {

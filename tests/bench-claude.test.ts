@@ -1187,7 +1187,9 @@ describe("claudeRebuildRun: the view for a finished run, no model and no network
     const one = renderClaudeReport(set, out, [set.cases[0]!]);
     expect(one).not.toContain("| 1 | 2/1 |");
     expect(one).toContain("| — | — | — | — | — | — | — | — | — |");
-    expect(one).toContain("_Scores not shown: the saved evaluation scored 2 case(s), not the 1 selected here.");
+    expect(one).toContain(
+      "_Scores not shown: the saved evaluation scored 2 case(s), not the 1 selected here.",
+    );
     // An evaluation of exactly the shown case is its score.
     writeFileSync(join(all, "metrics_ocr_round_1.json"), round([id]));
     expect(renderClaudeReport(set, out, [set.cases[0]!])).toContain("| 1 | 1/1 | 3 |");
