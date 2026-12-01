@@ -165,6 +165,27 @@ describe("rate limits and retries", () => {
     expect(logs).toContain("slack.api.dropped");
   });
 
+  it("a post dropped on a final 429 makes the next queued post wait out its Retry-After", async () => {
+    const f = fakeFetch((_c, n) =>
+      n <= 3 ? { status: 429, headers: { "retry-after": "7" } } : {},
+    );
+    const api = build(f.fetchFn);
+    const first = api.postMessage({ channel: "C1", text: "rate limited" });
+    const second = api.postMessage({ channel: "C1", text: "next" });
+
+    // Attempts at 0 s, 7 s and 14 s, every one answered 429.
+    await vi.advanceTimersByTimeAsync(14_000);
+    expect(f.calls).toHaveLength(3);
+    expect(await first).toMatchObject({ ok: false, error: "rate_limited" });
+    // The third 429 asked for 7 s more: the next post waits for it, not
+    // just for post_min_interval_ms.
+    await vi.advanceTimersByTimeAsync(6_999);
+    expect(f.calls).toHaveLength(3);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(f.calls).toHaveLength(4);
+    expect((await second).ok).toBe(true);
+  });
+
   it("a dropped post does not wedge the queue for the next one", async () => {
     const f = fakeFetch((_c, n) =>
       n === 1 ? { status: 500, payload: { ok: false, error: "boom" } } : {},
