@@ -1544,7 +1544,10 @@ export function renderBoard(view: BoardView, cols: number, rows: number): Frame 
       ]);
     // Clicking anywhere in the region (divider, header or body) gives the pane
     // the keyboard, in place — nothing on the board takes the whole terminal.
-    if (panePr !== undefined) {
+    // An offered row (not reviewed yet) has no session to type into: ⏎
+    // refuses it, so its region is no click target either.
+    const paneOffered = sorted.find((p) => p.number === panePr)?.offered === true;
+    if (panePr !== undefined && !paneOffered) {
       frame.zones.push({
         x1: 2,
         y1: piTop + 1,

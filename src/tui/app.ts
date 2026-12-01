@@ -1262,6 +1262,8 @@ export class App {
           // ⏎ does. If the pane WAS focused, the click above already handed the
           // keyboard back, and that is the whole meaning of it.
           if (paneWasFocused) return;
+          // An offered row has no session: refused here as ⏎ refuses it.
+          if (this.refuseOffered()) return;
           this.focusPiPane();
           this.repaint();
           return;

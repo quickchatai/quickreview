@@ -259,7 +259,8 @@ starts or stops that was not on screen.
 
 ## The mouse
 
-Click a PR row to select it, again to focus its pi pane; click a `[button]`
+Click a PR row to select it, again to focus its pi pane (a tracked PR's: an
+offered row has no session, and the mouse refuses it as `⏎` does); click a `[button]`
 to press its key; click a list row on any surface to select it. Wheel over
 the companion column or the pi pane scrolls that surface's scrollback;
 elsewhere it moves the selection. Drag the companion column's left border to
