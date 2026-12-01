@@ -612,6 +612,38 @@ describe("OpenVikingStore round trip", () => {
     // The quoted `kind=bug` sits past the header and must not have won.
     expect(tags).not.toContain("kind=bug");
   });
+
+  // MUTATION: mirror the event tags alone — the edit replaces the list and
+  // the lesson drops out of a `lesson`-filtered search.
+  it("a prose edit to a typed lesson keeps its native `lesson` tag", async () => {
+    const { store } = wire(server);
+    const header =
+      "#lesson kind=look-for lens=pass-baseline class=baseline.authz paths=src/** evidence=pr:5312";
+    const uri = `${ROOT}/experiences/20260820T153000-lesson01.md`;
+    // As the companion's viking_write leaves it: the header, the prose, its
+    // Tags line, and `lesson` on the native list.
+    server.files.set(uri, `${header}\nCheck the guard.\n\nTags: #lesson\n`);
+    server.tags.set(uri, ["lesson"]);
+    const [entry] = await store.read();
+    const res = await store.apply({
+      op: "edit",
+      ...refOf(entry!),
+      text: `${header}\nCheck the guard on every route.\n\nTags: #lesson`,
+    });
+    expect(res.ok).toBe(true);
+    expect(server.tags.get(uri)).toEqual([
+      "lesson",
+      "kind=look-for",
+      "lens=pass-baseline",
+      "class=baseline.authz",
+      "paths=src/**",
+      "evidence=pr:5312",
+    ]);
+    // A `#lesson` quoted past the header mints nothing.
+    await store.apply({ op: "note", text: "#feedback kind=feedback quoted #lesson text" });
+    const note = (await store.read()).find((e) => e.text.startsWith("#feedback"))!;
+    expect(server.tags.get(`${ROOT}/${note.id}`)).toEqual(["kind=feedback"]);
+  });
 });
 
 // ---- the search call --------------------------------------------------------

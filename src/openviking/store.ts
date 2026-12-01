@@ -80,9 +80,10 @@ import {
   pinnedIdFor,
   unpinTargetArea,
   validArea,
-  withHeaderTags,
+  withHeaderTagValues,
   withoutHeaderTag,
 } from "../memory/layout.js";
+import { LESSON_TAG } from "../memory/lessons.js";
 import {
   linksOf,
   normalizeTag,
@@ -1013,7 +1014,14 @@ export class OpenVikingStore implements MemoryStore {
       // put it, they only fix its tag in place.
       if (op.op === "pin" && !isPinnedId(op.id)) {
         const area = areaOfId(op.id);
-        const tagged = area === "" ? entry.text : withHeaderTags(entry.text, { [FROM_TAG]: area });
+        // `from=` records the area the entry is pinned from NOW: a `from=`
+        // already in its header is replaced, and an entry at the root (no
+        // area to name) carries none, so unpin never moves it somewhere it
+        // did not live.
+        const tagged =
+          area === ""
+            ? withoutHeaderTag(entry.text, FROM_TAG)
+            : withHeaderTagValues(entry.text, { [FROM_TAG]: area });
         return await this.move(op.id, op.expect, pinnedIdFor(op.id), withTag(tagged, PINNED_TAG));
       }
       if (op.op === "unpin" && isPinnedId(op.id)) {
@@ -1912,11 +1920,17 @@ export class OpenVikingStore implements MemoryStore {
    * already inside the bytes just committed and every reader re-parses them
    * from there, so a failure here narrows retrieval — it never loses the
    * memory or its tags.
+   *
+   * The list is REPLACED, so it also carries `lesson` when the header opens a
+   * typed lesson (`#lesson`, header-only like the rest): the companion's
+   * `viking_write` tags every typed lesson `lesson` natively, and a rewrite
+   * here must not take it out of a `lesson`-filtered search.
    */
   private async mirrorTags(uri: string, body: string): Promise<void> {
     const tags = formatEventTags(parseEventTags(body))
       .split(" ")
       .filter((t) => t !== "");
+    if (parseHashTags(body).includes(LESSON_TAG)) tags.unshift(LESSON_TAG);
     const ok = await this.client.setTags(uri, tags);
     if (!ok)
       this.log(

@@ -651,6 +651,22 @@ describe("pin and unpin MOVE an entry through the one seam", () => {
     ]);
   });
 
+  // MUTATION: add `from=` only when the header has none — the stale
+  // `from=events` survives the pin and unpin moves the entry into events/.
+  it("pin records the area the entry is pinned from now, over a stale from= in its header", async () => {
+    const server = new OvServer();
+    seed(server, [["experiences/20260901T000000-l.md", "#refuted from=events a lesson"]]);
+    const { store } = wire(server);
+    let [entry] = await store.read();
+    expect((await store.apply({ op: "pin", ...refOf(entry!) })).ok).toBe(true);
+    [entry] = await store.read();
+    expect(entry!.text).toBe("#pinned #refuted from=experiences a lesson");
+    expect((await store.apply({ op: "unpin", ...refOf(entry!) })).ok).toBe(true);
+    expect((await store.read()).map((e) => [e.id, e.text])).toEqual([
+      ["experiences/20260901T000000-l.md", "#refuted a lesson"],
+    ]);
+  });
+
   it("a stale view moves nothing — and a refused stub never leaves two live copies", async () => {
     const server = new OvServer();
     seed(server, [["experiences/20260901T000000-l.md", "#refuted lesson"]]);
