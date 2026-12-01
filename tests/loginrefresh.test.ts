@@ -57,6 +57,8 @@ import {
 } from "../src/loginrefresh/lock.js";
 import { holdRefresher, refresherRuns } from "../src/loginrefresh/handover.js";
 import { npmVerbDeps } from "../src/npmverbs.js";
+import { refresherOwnsLogin } from "../src/modelcli.js";
+import { LOGIN_LOCK_FILE, refresherAliveIn } from "../src/loginrefresh/owner.js";
 import { expiredWhy, hostLoginOwner, isLoginError } from "../src/home/loginowner.js";
 import {
   AUTH_FILE,
@@ -1548,6 +1550,49 @@ describe("one login per box: the hand-over", () => {
     const hold = await holdRefresher(r.dir, { flockBin });
     expect(hold.ok).toBe(false);
     expect(existsSync(join(r.dir, PAUSE_FILE))).toBe(false);
+  });
+});
+
+describe("one login per box: whether the refresher renews the login, seen from the host", () => {
+  // The daemon's refresher runs in its container and writes its pid there; a
+  // `qcr model` on the host shares the login dir, not the PID namespace.
+  const OTHER_NAMESPACE_PID = 4_194_305; // above any pid_max: no process here has it
+
+  // MUTATION: ask only the pid in refresherOwnsLogin (src/modelcli.ts drops
+  // `refresherAliveIn`) — the host takes the container's refresher for a dead
+  // one, refuses a short login every worker keeps, and this fails.
+  it("asks the refresher's lock, not the pid it wrote, whether it is there", async () => {
+    expect(LOGIN_LOCK_FILE).toBe(LOCK_FILE);
+    const r = await rig();
+    const status = (pid: number): void =>
+      writeFileSync(
+        join(r.dir, STATUS_FILE),
+        JSON.stringify({
+          pid,
+          checked_at: new Date().toISOString(),
+          paused: false,
+          last_error: null,
+        }),
+      );
+    const ask = (): Promise<boolean> =>
+      refresherOwnsLogin({
+        toml: "[login_refresh]\nenabled = true\n",
+        loginDir: r.dir,
+        now: Date.now(),
+      });
+    status(OTHER_NAMESPACE_PID);
+    expect(await ask()).toBe(false); // no lock file: the pid is asked, and nothing has it
+    const lock = await acquireLoginLock(join(r.dir, LOCK_FILE));
+    cleanups.push(() => lock.release());
+    expect(await ask()).toBe(true); // held: it runs, whatever its pid means here
+    await lock.release();
+    status(process.pid);
+    expect(await ask()).toBe(false); // free: a pid that is there here is not a refresher
+    // where flock cannot tell, the pid is all there is to ask
+    expect(existsSync(join(r.dir, LOCK_FILE))).toBe(true);
+    const flockBin = join(r.dir, "no-such-flock");
+    expect(refresherAliveIn(r.dir, { flockBin })(process.pid)).toBe(true);
+    expect(refresherAliveIn(r.dir, { flockBin })(OTHER_NAMESPACE_PID)).toBe(false);
   });
 });
 

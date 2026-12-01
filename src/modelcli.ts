@@ -524,7 +524,8 @@ export async function refresherOwnsLogin(o: {
   }
   if (!enabled) return false;
   // Loaded only where a refresher may run: the daemon's own module.
-  const { LOGIN_STATUS_FILE, loginOwnerOf } = await import("./loginrefresh/owner.js");
+  const { LOGIN_STATUS_FILE, loginOwnerOf, refresherAliveIn } =
+    await import("./loginrefresh/owner.js");
   let statusText: string | null = null;
   try {
     statusText = readFileSync(join(o.loginDir, LOGIN_STATUS_FILE), "utf8");
@@ -535,7 +536,9 @@ export async function refresherOwnsLogin(o: {
     enabled,
     statusText,
     now: o.now,
-    ...(o.alive ? { alive: o.alive } : {}),
+    // This verb may run on the host, outside the refresher's PID namespace:
+    // its lock, not the pid it wrote, says whether it is there.
+    alive: o.alive ?? refresherAliveIn(o.loginDir),
   });
 }
 
