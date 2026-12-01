@@ -28,6 +28,12 @@ beforeEach(() => {
 });
 afterEach(() => rmSync(out, { recursive: true, force: true }));
 
+/** The metrics of an eval over A and B, listing the cases it scored as the
+ * harness's round files do. */
+const METRICS_AB = JSON.stringify({
+  eval_res: [A, B].map((c) => ({ instance_id: c.instance_id })),
+});
+
 /** A case reviewed under `model`, with its result and judge inputs, in an
  * evaluated run (a metrics file beside the results). */
 function seed(c: BenchCase, model: string): void {
@@ -38,7 +44,7 @@ function seed(c: BenchCase, model: string): void {
   writeFileSync(join(caseDir, "review.md"), "body\n");
   writeFileSync(join(caseDir, "comments.json"), "[]\n");
   writeFileSync(join(out, "results", "all", `${c.instance_id}.json`), "{}");
-  writeFileSync(join(out, "results", "all", "metrics_ocr_round_1.json"), "{}");
+  writeFileSync(join(out, "results", "all", "metrics_ocr_round_1.json"), METRICS_AB);
 }
 
 const has = (...p: string[]): boolean => existsSync(join(out, ...p));
@@ -153,6 +159,69 @@ describe("a run dir set up for a new configuration", () => {
     p.beforeReview();
     expect(has("results", "all", "metrics_ocr_round_2.json")).toBe(true);
     expect(log.filter((l) => l.includes("metrics file(s)"))).toHaveLength(1);
+  });
+
+  // MUTATION: skip a fingerprint-matching case on resume without comparing its result's commits — this fails
+  it("a resume reviews again a case whose result reviewed other commits than the case names", () => {
+    const at = (c: string, base: string, head: string) =>
+      ({ instance_id: `o__r@${c.repeat(7)}`, base_commit: base, head_commit: head }) as BenchCase;
+    const moved = at("c", "1".repeat(40), "c".repeat(40));
+    const same = at("d", "2".repeat(40), "d".repeat(40));
+    const bare = at("e", "3".repeat(40), "e".repeat(40));
+    for (const c of [moved, same, bare]) seed(c, "m");
+    const result = (c: BenchCase, body: unknown) =>
+      writeFileSync(join(out, "results", "all", `${c.instance_id}.json`), JSON.stringify(body));
+    // reviewed against an older base of the same head
+    result(moved, { base_commit: "9".repeat(40), head_commit: moved.head_commit });
+    result(same, { base_commit: same.base_commit, head_commit: same.head_commit });
+    const log: string[] = [];
+    const p = prepareArmCases({
+      outDir: out,
+      cases: [moved, same, bare],
+      resume: true,
+      fingerprint: { model: "m" },
+      readSummary,
+      log: (l) => log.push(l),
+      arm: "x",
+      differs: "another model",
+    });
+    expect(p.dropped).toEqual([moved.instance_id]);
+    expect(has("results", "all", `${moved.instance_id}.json`)).toBe(false);
+    expect(has("cases", moved.instance_id, "case-summary.json")).toBe(false);
+    expect(log.join("\n")).toContain(
+      `x: ${moved.instance_id} has a result of other commits than the case's — reviewed again`,
+    );
+    // a result that names the case's commits, or none, stays
+    for (const c of [same, bare]) expect(has("results", "all", `${c.instance_id}.json`)).toBe(true);
+  });
+
+  // MUTATION: keep the metrics on a resume whatever selection they scored — this fails
+  it("a resume narrowed to fewer cases drops the metrics that scored the larger selection", () => {
+    seed(A, "m");
+    seed(B, "m");
+    // B, outside the narrowed selection, is this arm's and configuration's: it stays.
+    for (const c of [A, B])
+      writeFileSync(
+        join(out, "cases", c.instance_id, "case-summary.json"),
+        JSON.stringify({ arm: "x", fingerprint: { model: "m" } }),
+      );
+    const narrowed = (cases: BenchCase[]) =>
+      prepareArmCases({
+        outDir: out,
+        cases,
+        resume: true,
+        fingerprint: { model: "m" },
+        readSummary,
+        log: () => {},
+        arm: "x",
+        differs: "another model",
+      });
+    // over the selection the eval scored, they stay
+    expect(narrowed([A, B]).dropped).toEqual([]);
+    expect(has("results", "all", "metrics_ocr_round_1.json")).toBe(true);
+    expect(narrowed([A]).dropped).toEqual([]);
+    expect(has("results", "all", `${B.instance_id}.json`)).toBe(true);
+    expect(has("results", "all", "metrics_ocr_round_1.json")).toBe(false);
   });
 });
 

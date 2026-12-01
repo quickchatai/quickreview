@@ -65,6 +65,7 @@ import {
   renderWhatifReport,
   roundMetrics,
   writeWhatifRun,
+  type WhatifVariantScore,
 } from "../src/bench/whatifrun.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -465,6 +466,15 @@ function metrics(
   };
 }
 
+/** The rows of a harness eval over every case of CASES, as its files list
+ * each case it scored: `row` for its own case, no references for the rest. */
+function everyCase(row: {
+  id: string;
+  refs: Array<[boolean, string]>;
+}): Array<{ id: string; refs: Array<[boolean, string]> }> {
+  return [row, ...IDS.filter((id) => id !== row.id).map((id) => ({ id, refs: [] }))];
+}
+
 describe("reading the scored metrics back", () => {
   it("counts per reference the rounds each variant matched it, and diffs against the control", () => {
     const rounds = {
@@ -616,7 +626,7 @@ describe("reading the scored metrics back", () => {
       for (const r of [1, 2, 3]) {
         writeFileSync(
           join(out, "results", v, `metrics_ocr_2026_round_${r}.json`),
-          JSON.stringify(metrics([{ id: COMFY, refs: refs(m) }], m ? 1 : 0)),
+          JSON.stringify(metrics(everyCase({ id: COMFY, refs: refs(m) }), m ? 1 : 0)),
         );
       }
     }
@@ -654,7 +664,7 @@ describe("reading the scored metrics back", () => {
         const m = v === "posted" ? r !== 3 : true;
         writeFileSync(
           join(out, "results", v, `metrics_ocr_2026_round_${r}.json`),
-          JSON.stringify(metrics([{ id: COMFY, refs: [[m, m ? ctl : ""]] }], m ? 1 : 0)),
+          JSON.stringify(metrics(everyCase({ id: COMFY, refs: [[m, m ? ctl : ""]] }), m ? 1 : 0)),
         );
       }
     const md = renderWhatifReport(SET, out, CASES).markdown;
@@ -846,7 +856,9 @@ describe("the report on control comments and missing inputs", () => {
         const note = v === "posted" ? (r === 1 ? a : r === 2 ? b : "") : a;
         writeFileSync(
           join(out, "results", v, `metrics_ocr_2026_round_${r}.json`),
-          JSON.stringify(metrics([{ id: COMFY, refs: [[note !== "", note]] }], note ? 1 : 0)),
+          JSON.stringify(
+            metrics(everyCase({ id: COMFY, refs: [[note !== "", note]] }), note ? 1 : 0),
+          ),
         );
       }
     const md = renderWhatifReport(SET, out, CASES).markdown;
@@ -924,5 +936,122 @@ describe("the report on control comments and missing inputs", () => {
     expect(md).toContain(
       `- \`${COMFY}\`: no pi-events.jsonl — no raw candidates; findings-record.json unreadable — no record rows`,
     );
+  });
+});
+
+describe("the report over exactly the cases it names, under the judge it names", () => {
+  const GPT =
+    "`gpt-x` through the local pi shim (NOT the paper's Qwen3-235B judge — same prompt, different model), 3 round(s) averaged";
+  const MOCK =
+    "MOCK — the harness's local string similarity. Plumbing check only; these numbers mean nothing.";
+
+  /** A what-if run over CASES whose variants an eval over `scored.variants`
+   * scored (COMFY's one reference matched in every posted+killed round only),
+   * and whose source run's own `all` an eval over `scored.source` scored. */
+  function scoredRun(
+    prefix: string,
+    scored: { variants: readonly string[]; source: readonly string[] },
+    judges: { ours: string; source: string },
+  ): string {
+    const out = mkdtempSync(join(tmpdir(), prefix));
+    cpSync(FIX, join(out, "source"), { recursive: true });
+    writeWhatifRun(out, CASES);
+    const rows = (ids: readonly string[], hit: boolean) =>
+      ids.map((id) => ({
+        id,
+        refs: [[hit && id === COMFY, hit && id === COMFY ? "K" : ""]] as Array<[boolean, string]>,
+      }));
+    for (const v of WHATIF_VARIANTS)
+      for (const r of [1, 2, 3])
+        writeFileSync(
+          join(out, "results", v, `metrics_ocr_2026_round_${r}.json`),
+          JSON.stringify(
+            metrics(rows(scored.variants, v === "posted+killed"), v === "posted+killed" ? 1 : 0),
+          ),
+        );
+    writeFileSync(
+      join(out, "source", "results", "all", "metrics_ocr_2026_round_1.json"),
+      JSON.stringify(metrics(rows(scored.source, false), 2)),
+    );
+    writeFileSync(join(out, "judge.txt"), `${judges.ours}\n`);
+    writeFileSync(join(out, "source", "judge.txt"), `${judges.source}\n`);
+    return out;
+  }
+  const ALL = { variants: IDS, source: IDS };
+  const ONE = CASES.filter((c) => c.instance_id === COMFY);
+
+  // MUTATION: drop the scoredOtherCases checks in renderWhatifReport — this fails
+  it("an --only report shows no score, case row or reference of a case it does not name", () => {
+    const r = renderWhatifReport(
+      SET,
+      scoredRun("whatif-only-", ALL, { ours: GPT, source: GPT }),
+      ONE,
+    );
+    expect(r.markdown).toContain(`, 1 PRs, ${ONE[0]!.references} references`);
+    // every eval scored the five cases, not the one named
+    expect(r.markdown).toContain(
+      `_Scores not shown: posted+killed — the saved evaluation scored ${IDS.length} case(s), not the 1 selected here.`,
+    );
+    expect(
+      (r.summary["scores"] as WhatifVariantScore[]).map((s) => [s.variant, s.matched_avg]),
+    ).toEqual(WHATIF_VARIANTS.map((v) => [v, null]));
+    expect(r.summary["own"]).toBeNull();
+    expect(r.markdown).not.toContain("_source run's own `all`_ |");
+    expect(r.markdown).not.toContain("Control check");
+    for (const id of IDS) expect(r.markdown.includes(`| ${id} |`), id).toBe(id === COMFY);
+    expect(r.markdown).toMatch(
+      /## posted\+killed: references matched more often than by the control \(0\)/,
+    );
+    // Over the cases the evals scored, the same files are its scores.
+    const all = renderWhatifReport(
+      SET,
+      scoredRun("whatif-all-", ALL, { ours: GPT, source: GPT }),
+      CASES,
+    );
+    expect(all.markdown).not.toContain("Scores not shown");
+    expect(all.markdown).toContain("_source run's own `all`_ |");
+    expect(all.markdown).toMatch(
+      /## posted\+killed: references matched more often than by the control \(1\)/,
+    );
+  });
+
+  // MUTATION: print the judge-noise line whatever cases and judges the two scorings had — this fails
+  it("reads the control's difference as judge noise only for one judge over the same cases", () => {
+    const check = (scored: typeof ALL, judges: { ours: string; source: string }, cases = CASES) =>
+      renderWhatifReport(SET, scoredRun("whatif-noise-", scored, judges), cases)
+        .markdown.split("\n")
+        .find((l) => l.startsWith("Control check"));
+    // The same judge (its round count is not the judge).
+    expect(check(ALL, { ours: GPT, source: GPT.replace("3 round(s)", "1 round(s)") })).toMatch(
+      /^Control check: `posted` re-scored 0 matched vs the source run's own 2 \(Δ -2\) — the scale of judge noise on this set/,
+    );
+    const judges = check(ALL, { ours: GPT, source: MOCK });
+    expect(judges).toMatch(
+      /^Control check: `posted` re-scored 0 matched vs the source run's own 2/,
+    );
+    expect(judges).toContain("not judge noise");
+    expect(judges).toContain(MOCK);
+    expect(check(ALL, { ours: GPT, source: "" })).toContain("not judge noise");
+    // The source run's own eval scored more cases than the re-scoring did.
+    expect(check({ variants: [COMFY], source: IDS }, { ours: GPT, source: GPT }, ONE)).toBe(
+      undefined,
+    );
+  });
+
+  // MUTATION: name a GPT judge in the reading note whatever judge.txt says — this fails
+  it("names the judge its scoring recorded in the reading note: a mock judge is no model", () => {
+    const mock = renderWhatifReport(
+      SET,
+      scoredRun("whatif-mock-", ALL, { ours: MOCK, source: MOCK }),
+      CASES,
+    ).markdown;
+    expect(mock).not.toContain("GPT model");
+    expect(mock).toContain("Reading this: the judge was MOCK");
+    const gpt = renderWhatifReport(
+      SET,
+      scoredRun("whatif-gpt-", ALL, { ours: GPT, source: GPT }),
+      CASES,
+    ).markdown;
+    expect(gpt).toContain("Reading this: the judge named above is a language model");
   });
 });

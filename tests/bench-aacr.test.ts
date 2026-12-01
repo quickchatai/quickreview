@@ -176,6 +176,18 @@ describe("case sets", () => {
     expect(selectCases(s, undefined)).toHaveLength(10);
   });
 
+  // MUTATION: return set.cases for an empty `only` list — this fails
+  it("--only that names no case selects nothing: it is refused, never read as the whole set", () => {
+    expect(() => selectCases(parseCaseSet(SMOKE), [])).toThrow(/names no case/);
+  });
+
+  // MUTATION: map every id of `only` without dropping a repeat — this fails
+  it("--only naming a case twice selects it once, at its first place", () => {
+    const s = parseCaseSet(SMOKE);
+    const [a, b] = [s.cases[3]!.instance_id, s.cases[1]!.instance_id];
+    expect(selectCases(s, [a, b, a, b]).map((c) => c.instance_id)).toEqual([a, b]);
+  });
+
   it.each(["smoke10", "holdout10", "dev10"])(
     "the %s labels cover every reference, in the dataset's own order",
     (name) => {
@@ -469,9 +481,9 @@ describe("what the session wrote → what the scorer reads", () => {
     };
     expect(all.review.comments).toEqual([
       { path: "a.py", start_line: 10, end_line: 10, content: "[blocker] x" },
-      // Single-line even though the session wrote start_line 18: production's
-      // posting script drops start_line, so the span never reaches GitHub.
-      { path: "a.py", start_line: 20, end_line: 20, content: "[question] y" },
+      // The span the session wrote (18-20): production posts a multi-line
+      // comment with its start_line.
+      { path: "a.py", start_line: 18, end_line: 20, content: "[question] y" },
       { path: "b.py", start_line: 3, end_line: 3, content: "[nit] z" },
     ]);
     expect(all.review.summary).toEqual({ input_tokens: 6000, output_tokens: 200 });
@@ -564,6 +576,24 @@ describe("what the session wrote → what the scorer reads", () => {
     });
     expect(moved.reanchored).toBe(1);
     expect(moved.comments[0]?.side).toBe("RIGHT");
+  });
+
+  // MUTATION: read only `record.findings` in bodyPostedFindings — this fails
+  it("reads a legacy `candidates` record's body findings, as the production renderer does", () => {
+    const entry = {
+      path: "f.ts",
+      line: 12,
+      inline: false,
+      disposition: "posted",
+      posted_as: "blocker",
+      reason: "Guard removed",
+    };
+    const comments = bodyPostedFindings({ candidates: [entry] }, "", []);
+    expect(comments.map((c) => [c.path, c.line, c.tag, c.source, c.body])).toEqual([
+      ["f.ts", 12, "blocker", "body", "[blocker] Guard removed"],
+    ]);
+    // `findings` comes first when a record carries both, as it does there.
+    expect(bodyPostedFindings({ findings: [], candidates: [entry] }, "", [])).toEqual([]);
   });
 
   describe("body findings on the rendered route (render_outputs)", () => {

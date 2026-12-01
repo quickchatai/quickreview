@@ -1112,7 +1112,8 @@ describe("what an attempt and a run leave behind", () => {
         ),
       );
       writeFileSync(join(all, `${CASE.instance_id}.json`), "{}\n");
-      writeFileSync(metrics, "{}\n");
+      // its round file lists the case it scored, as the harness's do
+      writeFileSync(metrics, JSON.stringify({ eval_res: [{ instance_id: CASE.instance_id }] }));
       await runPragentReview({ ...base, resume: true });
       expect(readdirSync(all)).toContain("metrics_ocr_round_1.json");
       // Run again without --resume: the case is reviewed again, the score goes.

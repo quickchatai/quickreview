@@ -15,7 +15,14 @@ import { singleLineComment } from "./artifacts.js";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { CASE_FILES, safeId, type BenchCase, type CaseSet } from "./aacr.js";
-import { dropMetricsFiles, latestMetrics, metricsFiles } from "./report.js";
+import {
+  dropMetricsFiles,
+  latestMetrics,
+  metricsFiles,
+  scoredOtherCases,
+  scoresNotShownLine,
+  variantJudge,
+} from "./report.js";
 import { publishChangedResult, readJsonValue as readJson } from "./publication.js";
 import { collectComments } from "./runner.js";
 import {
@@ -303,6 +310,9 @@ function originOf(outDir: string, variant: WhatifVariant, ref: RefOutcome, note:
 
 export interface WhatifVariantScore {
   variant: WhatifVariant;
+  /** Why the saved metrics are not this report's cases' scores (every number
+   * below is then null), or null when they are. */
+  not_shown: string | null;
   rounds: number;
   generated: number | null;
   matched_avg: number | null;
@@ -314,12 +324,13 @@ export interface WhatifVariantScore {
   line_matched: number | null;
 }
 
-function scoreOf(outDir: string, v: WhatifVariant): WhatifVariantScore {
+function scoreOf(outDir: string, v: WhatifVariant, notShown: string | null): WhatifVariantScore {
   const dir = join(outDir, "results", v);
-  const rs = roundMetrics(dir);
-  const avg = latestMetrics(dir)?.summary;
+  const rs = notShown === null ? roundMetrics(dir) : [];
+  const avg = notShown === null ? latestMetrics(dir)?.summary : undefined;
   return {
     variant: v,
+    not_shown: notShown,
     rounds: rs.length,
     generated: avg?.["generated_notes"] ?? null,
     matched_avg: avg?.["matched_semantic_notes"] ?? null,
@@ -359,10 +370,20 @@ function postedInGate(outDir: string, r: RefOutcome): string[] {
     .map((c) => String(c["content"]));
 }
 
-/** The what-if report: per variant the harness's numbers, the control beside
- * the run's own score, and every reference whose match count moved — with
- * the reference text and OUR text the judge matched it to, so a reader can
- * tell a real catch from judge noise. */
+/** Two judge lines name one judge: both known and equal but for the number
+ * of rounds averaged (in-container.sh's `, N round(s) averaged`). */
+function sameJudge(a: string | undefined, b: string | undefined): boolean {
+  const bare = (j: string | undefined): string =>
+    (j ?? "").replace(/,\s*\d+ round\(s\) averaged$/, "").trim();
+  return bare(a) !== "" && bare(a) === bare(b);
+}
+
+/** The what-if report over `cases`: per variant the harness's numbers, the
+ * control beside the run's own score, and every reference whose match count
+ * moved — with the reference text and OUR text the judge matched it to, so a
+ * reader can tell a real catch from judge noise. A saved score is shown, and
+ * its references read, only when its eval scored exactly these cases; the
+ * case rows are these cases'. */
 export function renderWhatifReport(
   set: CaseSet,
   outDir: string,
@@ -379,16 +400,29 @@ export function renderWhatifReport(
   const srcJudge = existsSync(join(src, "judge.txt"))
     ? readFileSync(join(src, "judge.txt"), "utf8").trim().split("\n")[0]
     : "unknown";
-  const own = latestMetrics(join(src, "results", "all"))?.summary;
-  const cs = (readJson(join(outDir, "whatif-cases.json")) ?? []) as WhatifCaseSummary[];
-  const scores = WHATIF_VARIANTS.map((v) => scoreOf(outDir, v));
+  const selected = new Set(cases.map((c) => c.instance_id));
+  const ownDir = join(src, "results", "all");
+  const ownNotShown = scoredOtherCases(ownDir, cases);
+  const own = ownNotShown === null ? latestMetrics(ownDir)?.summary : undefined;
+  const cs = ((readJson(join(outDir, "whatif-cases.json")) ?? []) as WhatifCaseSummary[]).filter(
+    (s) => selected.has(s.instance_id),
+  );
+  const scores = WHATIF_VARIANTS.map((v) =>
+    scoreOf(outDir, v, scoredOtherCases(join(outDir, "results", v), cases)),
+  );
   const rounds = Object.fromEntries(
-    WHATIF_VARIANTS.map((v) => [v, roundMetrics(join(outDir, "results", v))]),
+    scores.map((s) => [
+      s.variant,
+      s.not_shown === null ? roundMetrics(join(outDir, "results", s.variant)) : [],
+    ]),
   ) as Record<WhatifVariant, MetricsRound[]>;
   const rows = refOutcomes(rounds);
   // The source run's own per-reference matches, for the control-noise column.
   const ownRows = new Map(
-    refOutcomes({ posted: roundMetrics(join(src, "results", "all")) }).map((r) => [refKey(r), r]),
+    refOutcomes({ posted: ownNotShown === null ? roundMetrics(ownDir) : [] }).map((r) => [
+      refKey(r),
+      r,
+    ]),
   );
   const ownOf = (r: RefOutcome): RefOutcome | undefined => ownRows.get(refKey(r));
 
@@ -412,6 +446,10 @@ export function renderWhatifReport(
   );
   L.push("|---|---|---|---|---|---|---|---|---|");
   for (const s of scores) {
+    if (s.not_shown !== null) {
+      L.push(`| ${s.variant} | — | — | — | — | — | — | — | — |`);
+      continue;
+    }
     L.push(
       `| ${s.variant} | ${s.rounds} | ${num(s.generated ?? undefined)} | ${num(s.matched_avg ?? undefined)}/${num(s.expected ?? undefined)} | ${s.matched_per_round.join(" / ") || "—"} | ${num(s.precision ?? undefined, 4)} | ${num(s.recall ?? undefined, 4)} | ${num(s.f1 ?? undefined, 4)} | ${num(s.line_matched ?? undefined)} |`,
     );
@@ -422,11 +460,28 @@ export function renderWhatifReport(
     );
   }
   L.push("");
+  const notShown = [
+    ...scores.flatMap((s) =>
+      s.not_shown === null ? [] : [scoresNotShownLine(`${s.variant} — ${s.not_shown}`)],
+    ),
+    ...(ownNotShown === null
+      ? []
+      : [`_The source run's own \`all\` score is not shown: ${ownNotShown}._`]),
+  ];
+  if (notShown.length) L.push(...notShown, "");
   const posted = scores.find((s) => s.variant === "posted");
   if (own && posted?.matched_avg !== null && posted?.matched_avg !== undefined) {
+    // Both scored exactly these cases (above); the difference is the judge's
+    // own noise only when one judge scored both.
     const d = posted.matched_avg - (own["matched_semantic_notes"] ?? 0);
+    const postedJudge = variantJudge(join(outDir, "results", "posted"))?.[0] ?? judge[0];
+    const ownJudge = variantJudge(ownDir)?.[0] ?? srcJudge;
     L.push(
-      `Control check: \`posted\` re-scored ${num(posted.matched_avg)} matched vs the source run's own ${num(own["matched_semantic_notes"])} (Δ ${d >= 0 ? "+" : ""}${num(d)}) — the scale of judge noise on this set; read every delta below against it.`,
+      `Control check: \`posted\` re-scored ${num(posted.matched_avg)} matched vs the source run's own ${num(own["matched_semantic_notes"])} (Δ ${d >= 0 ? "+" : ""}${num(d)}) — ${
+        sameJudge(postedJudge, ownJudge)
+          ? "the scale of judge noise on this set; read every delta below against it."
+          : `not judge noise alone: the two scorings' judges differ or are unknown (this scoring: ${postedJudge || "unknown"}; the source run's: ${ownJudge || "unknown"}).`
+      }`,
     );
     L.push("");
   }
@@ -543,7 +598,11 @@ export function renderWhatifReport(
     L.push("");
   }
   L.push(
-    "Reading this: the judge is `pi -p` on a GPT model at its default temperature, and it is noisy — the same pair can be judged yes/no across rounds. A reference gained in 1 of 3 rounds is weak evidence; one gained in 3 of 3 whose OUR text states the reference's defect is a real catch the validator or the merge step removed. Precision counts every comment against the dataset's references only, so extra comments that are true but unrecorded still count as false positives.",
+    `${
+      (judge[0] ?? "").startsWith("MOCK")
+        ? "Reading this: the judge was MOCK — the harness's local string similarity, a plumbing check: no score, match or delta above says anything about review quality."
+        : "Reading this: the judge named above is a language model, and it is noisy — the same pair can be judged yes/no across rounds. A reference gained in 1 of 3 rounds is weak evidence; one gained in 3 of 3 whose OUR text states the reference's defect is a real catch the validator or the merge step removed."
+    } Precision counts every comment against the dataset's references only, so extra comments that are true but unrecorded still count as false positives.`,
   );
   L.push("");
   return {

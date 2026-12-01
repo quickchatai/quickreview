@@ -27,7 +27,7 @@
 // credential, so the override is backed by an environment in which posting is
 // impossible rather than merely forbidden.
 
-import { commentsEnvelope, singleLineComment } from "./artifacts.js";
+import { commentsEnvelope } from "./artifacts.js";
 import { postedSeverityTag } from "@quickchatai/pi-quickreview/src/reviewrender.js";
 import type { Usage } from "@quickchatai/pi-quickreview/src/engine/roundevents.js";
 import {
@@ -38,7 +38,11 @@ import {
 } from "@quickchatai/pi-quickreview/src/severity.js";
 import type { PrFileEntry } from "../github.js";
 import { parseHunkHeader } from "@quickchatai/pi-quickreview/src/hunkheader.js";
-import { entryDisposition, recordSide } from "@quickchatai/pi-quickreview/src/findingkey.js";
+import {
+  entryDisposition,
+  recordEntries,
+  recordSide,
+} from "@quickchatai/pi-quickreview/src/findingkey.js";
 
 // The offline override (`benchAppendix`) and the event-stream readers are the
 // one-shot round's own, so they live in the core (packages/pi-plugin/src/engine/caseout.ts,
@@ -394,7 +398,11 @@ function caseOf(raw: unknown, where: string): BenchCase {
   return c;
 }
 
-const FINDING_KEY_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+/** A finding key as production's parser issues it (findingkey.ts
+ * `findingRecordKey`): the session's own trimmed `id`/`key`, or the fallback
+ * `<lens>@<path>:<line>#<index>`. It is one line of the prompt's
+ * prior-findings block, so it is trimmed and holds no control character. */
+const FINDING_KEY_RE = /^(?!\s)[^\p{Cc}]+(?<!\s)$/u;
 const LENS_ID_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
 /** Validate BenchCase.followup as shapes: the previous head reaches a git
@@ -537,12 +545,15 @@ export function parseCaseSet(raw: unknown): CaseSet {
   };
 }
 
-/** Select cases by id (`--only`), keeping set order; an unknown id is an error,
- * never a silent narrowing. Backups are addressable too. */
+/** Select cases by id (`--only`), in the order given, each case once (a
+ * repeat keeps its first place); an unknown id is an error, never a silent
+ * narrowing. Backups are addressable too. `undefined` selects the set's
+ * cases; an empty list names no case and is refused. */
 export function selectCases(set: CaseSet, only: readonly string[] | undefined): BenchCase[] {
-  if (!only || only.length === 0) return set.cases;
+  if (!only) return set.cases;
+  if (only.length === 0) throw new Error(`--only names no case of set ${set.name}`);
   const all = new Map([...set.cases, ...set.backups].map((c) => [c.instance_id, c]));
-  return only.map((id) => {
+  return [...new Set(only)].map((id) => {
     const c = all.get(id);
     if (!c) throw new Error(`--only: ${id} is not in set ${set.name}`);
     return c;
@@ -1082,11 +1093,10 @@ export function bodyPostedFindings(
   reviewMd: string,
   inline: readonly BenchComment[],
 ): BenchComment[] {
+  // `findings`, else the legacy `candidates` — the renderer's own precedence.
   const rows =
-    typeof record === "object" &&
-    record !== null &&
-    Array.isArray((record as { findings?: unknown }).findings)
-      ? (record as { findings: unknown[] }).findings
+    typeof record === "object" && record !== null && !Array.isArray(record)
+      ? (recordEntries(record as Record<string, unknown>) ?? [])
       : [];
   const posted = rows
     .map((row) => (typeof row === "object" && row !== null ? row : {}) as Record<string, unknown>)
@@ -1171,7 +1181,14 @@ export function toOcrResult(
       variant++;
       continue;
     }
-    out.push(singleLineComment(c.path, c.line, c.body));
+    // A multi-line comment keeps its span, as production posts it with its
+    // start_line; any other is the single line it is anchored on.
+    out.push({
+      path: c.path,
+      start_line: c.start_line ?? c.line,
+      end_line: c.line,
+      content: c.body,
+    });
   }
   const { unparseable, ...rest } = meta;
   return {

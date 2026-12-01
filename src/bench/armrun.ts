@@ -11,7 +11,12 @@ import { join } from "node:path";
 import { readJsonObject } from "./publication.js";
 import { safeId, type BenchCase, type PrefetchMeta } from "./aacr.js";
 import type { ExecOptions, ExecResult } from "./exec.js";
-import { caseWarningLines, dropMetricsFiles, type CaseDiagnostics } from "./report.js";
+import {
+  caseWarningLines,
+  dropMetricsFiles,
+  scoredOtherCases,
+  type CaseDiagnostics,
+} from "./report.js";
 
 // The harness's review budget lives in the leaf exec.ts: the arms read it at
 // module load, and armrun sits in an import cycle (report → ocr → armrun).
@@ -72,6 +77,11 @@ export interface ArmCasePrep {
  * case OUTSIDE this run's selection (an `--only` rerun) goes the same way,
  * resume or not, unless its summary shows this arm and configuration made it
  * (another fingerprint or arm, an unreadable summary, or none).
+ * On resume, a case whose summary carries this fingerprint is kept only when
+ * its result is readable and names no other commits than the case's
+ * (`base_commit`/`head_commit`: a set may move a case's base under one id);
+ * and the metrics go too when they scored another selection than this one
+ * (a narrowed resume), since they are not this run's scores.
  */
 export function prepareArmCases(o: {
   outDir: string;
@@ -116,10 +126,12 @@ export function prepareArmCases(o: {
       }
       if (prior) {
         if (JSON.stringify(prior.fingerprint) === want) {
-          if (readJsonObject(join(resultsDir, `${safeId(c.instance_id)}.json`)) !== undefined)
-            continue;
+          const result = readJsonObject(join(resultsDir, `${safeId(c.instance_id)}.json`));
+          if (result !== undefined && sameCommits(result, c)) continue;
           o.log(
-            `${o.arm}: ${c.instance_id} has no readable result despite its summary — reviewed again`,
+            result === undefined
+              ? `${o.arm}: ${c.instance_id} has no readable result despite its summary — reviewed again`
+              : `${o.arm}: ${c.instance_id} has a result of other commits than the case's — reviewed again`,
           );
         } else
           o.log(`${o.arm}: ${c.instance_id} was reviewed by ${o.differs} — its result is dropped`);
@@ -141,9 +153,17 @@ export function prepareArmCases(o: {
     dropped.push(id);
     clear.push(caseFiles(id));
   }
-  if (!o.resume || clear.length) dropMetrics();
+  if (!o.resume || clear.length || scoredOtherCases(resultsDir, o.cases) !== null) dropMetrics();
   for (const files of clear) for (const f of files) rmSync(f, { force: true });
   return { beforeReview: dropMetrics, dropped };
+}
+
+/** Whether a result file reviewed the case's commits: each of `base_commit`
+ * and `head_commit` it records is the case's own. */
+function sameCommits(result: Record<string, unknown>, c: BenchCase): boolean {
+  return (["base_commit", "head_commit"] as const).every(
+    (k) => result[k] === undefined || result[k] === c[k],
+  );
 }
 
 /** The cases outside the selection that the given results dirs hold a result

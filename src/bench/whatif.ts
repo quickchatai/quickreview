@@ -22,15 +22,16 @@
 //   all-candidates  every raw lens candidate (validator excluded), deduped
 //                   only when path, line and claim text are identical
 //
-// The extra comments follow toOcrResult's conversion rules exactly: a
-// single-line anchor at `line`, LEFT-side excluded (the harness forces every
-// generated comment to the right side), and a candidate with no line
-// excluded — the harness SKIPS its line gate when a generated comment has no
-// line, so a lineless comment would be judged against every reference in its
-// file, a free pass no posted comment gets. Every exclusion is counted. The
-// anchor is the lens's own; only a lens that gave NO line borrows the line
-// the session's record gave the same finding in the same file (flagged
-// `anchor: "record"`), since that is where it would have been posted.
+// The extra comments follow toOcrResult's conversion rules exactly: an
+// anchor at `line` (a lens candidate names no span, so it is single-line),
+// LEFT-side excluded (the harness forces every generated comment to the
+// right side), and a candidate with no line excluded — the harness SKIPS
+// its line gate when a generated comment has no line, so a lineless comment
+// would be judged against every reference in its file, a free pass no posted
+// comment gets. Every exclusion is counted. The anchor is the lens's own;
+// only a lens that gave NO line borrows the line the session's record gave
+// the same finding in the same file (flagged `anchor: "record"`), since that
+// is where it would have been posted.
 //
 // Posted comments stay FIRST, in their original order, in every posted+
 // variant. The harness walks generated comments in order per reference and a
@@ -707,8 +708,9 @@ export interface WhatifExcluded {
   no_line: number;
 }
 
-/** Extras → the scorer's comment shape, by toOcrResult's rules: one line,
- * RIGHT side only, and a comment with no line is excluded (never anchored). */
+/** Extras → the scorer's comment shape, by toOcrResult's rules: at its line
+ * (a candidate names no span), RIGHT side only, and a comment with no line is
+ * excluded (never anchored). */
 export function toOcrComments(extras: readonly ExtraCandidate[]): {
   comments: OcrComment[];
   excluded: WhatifExcluded;
