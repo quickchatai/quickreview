@@ -47,6 +47,7 @@ import {
   parseInventoryHost,
   parseInventoryHostVars,
   renderInventory,
+  vmDeployNames,
   vmDeployNamesOf,
   vmInventoryStep,
 } from "../src/onboard/steps/inventory.js";
@@ -341,6 +342,41 @@ describe("the inventory is filled from the interview", () => {
     // The shipped memory_container is "" (the daemon's own container): on this
     // route the memory forward must relay into the deploy's sidecar instead.
     expect(cfg.tui.memory_container).toBe("quickreview-memory");
+  });
+
+  it("points the daemon at the memory sidecar the stock deploy runs, as deploy.sh requires", async () => {
+    // MUTATION: drop "memory" from VM_CONFIG_GROUPS — verify stays green and this fails.
+    // A config brought up with Compose first names the compose service.
+    const cfgPath = join(root, "config.toml");
+    let text = readFileSync(cfgPath, "utf8");
+    text = setTomlKey(text, "openviking", "endpoint", "remote")!;
+    text = setTomlKey(text, "openviking", "host", "memory")!;
+    writeFileSync(cfgPath, text);
+    const e = inventoryEngine({ ...VM_CHOICES, [INGRESS_CHOICE_KEY]: "named" });
+    const before = await e.verifyAll();
+    expect(before.results[0]!.failures.join(" ")).toMatch(
+      /memory-endpoint: \[openviking\] host = "memory", but a release on this route needs host = "quickreview-memory"/,
+    );
+    expect(readFileSync(cfgPath, "utf8")).toBe(text);
+    const run = await e.runStep(VM_INVENTORY_STEP_ID);
+    expect(run.ok).toBe(true);
+    const cfg = loadConfig(cfgPath);
+    // One name for the sidecar: the daemon's memory host and the TUI's memory
+    // container are both what vmDeployNames resolves for this inventory.
+    const names = vmDeployNames(root);
+    expect(cfg.openviking.endpoint).toBe("remote");
+    expect(cfg.openviking.host).toBe(names.memoryContainer);
+    expect(cfg.tui.memory_container).toBe(names.memoryContainer);
+    // deploy.sh compares these with group_vars openviking_endpoint, memory_container_name and openviking_port
+    const groupVars = readFileSync(
+      join(repoRoot, "deploy", "ansible", "group_vars", "all.yml"),
+      "utf8",
+    );
+    expect(/^openviking_endpoint:\s*"(\S+)"/m.exec(groupVars)?.[1]).toBe(cfg.openviking.endpoint);
+    expect(cfg.openviking.host).toBe(/^memory_container_name:\s*(\S+)/m.exec(groupVars)?.[1]);
+    expect(cfg.openviking.port).toBe(Number(/^openviking_port:\s*(\d+)/m.exec(groupVars)?.[1]));
+    expect(cfg.dry_run).toBe(loadConfig(join(repoRoot, "config.example.toml")).dry_run);
+    expect((await e.verifyAll()).ok).toBe(true);
   });
 
   it("verify is red before the file exists and green after — and never writes", async () => {
@@ -1505,6 +1541,9 @@ describe("the go-live flip on the server route", () => {
             stderr: "",
           };
         }
+        // The running daemon's own mode, read by a decline.
+        if (line.includes("status.json"))
+          return { code: 0, stdout: JSON.stringify({ dry_run: true }), stderr: "" };
         return { code: 1, stdout: "", stderr: `unexpected ${cmd} ${line}` };
       },
     };

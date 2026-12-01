@@ -69,6 +69,7 @@ import {
   readFileSync,
   readdirSync,
   renameSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
@@ -81,7 +82,7 @@ import { tuiMemoryBaseUrl } from "../../tui/memoryurl.js";
 import { shellQuote } from "../../tui/remote.js";
 import { CHOICE_KEYS, MEMORY_CHOICE_IDS, type MemoryChoice } from "../choices.js";
 import { deliverConfigChange } from "./configdelivery.js";
-import { configMountOf } from "./bringup.js";
+import { configMountOf, MEMORY_HOST, memoryEndpointPatch } from "./bringup.js";
 import {
   MEMORY_SERVICE,
   interviewConfigPath,
@@ -99,6 +100,23 @@ export const MEMORY_STEP_ID = "memory";
 /** Recorded choice: "configure" (default) | "declined". */
 export const MEMORY_CHOICE_KEY = CHOICE_KEYS.memory;
 export const MEMORY_RESTART_CHOICE_KEY = CHOICE_KEYS.memoryRestartOwed;
+/** The restart obligation as a file in the state dir, written before the
+ * switch reaches config.toml and removed once its delivery is done: choices
+ * and step data are saved only when the run returns, so a run interrupted
+ * during the delivery leaves this file behind and the restart stays owed. */
+function restartOwedMarker(ctx: StepContext): string {
+  return join(ctx.adapters.paths.stateDir, "onboarding", "memory.restart-owed");
+}
+
+/** Whether a memory switch's daemon restart is still owed: the marker an
+ * interrupted run leaves behind, else the recorded choice, else (no choice
+ * recorded) the step data's flag. */
+function restartOwedNow(ctx: StepContext): boolean {
+  if (existsSync(restartOwedMarker(ctx))) return true;
+  const recorded = ctx.choices[MEMORY_RESTART_CHOICE_KEY];
+  return typeof recorded === "boolean" ? recorded : ctx.data.restart_owed === true;
+}
+
 /** Private placement bookkeeping; verification follows the current locator. */
 export const KEYS_FILE_CHOICE_KEY = "openviking_keys_file";
 
@@ -534,7 +552,12 @@ function switchMemory(ctx: StepContext, on: boolean): CheckResult | null {
     { section: "openviking", key: "enabled", value: on ? "true" : "false" },
   ];
   assertNoDryRunEdit(edits);
-  const patched = patchToml(text, edits);
+  let patched = patchToml(text, edits);
+  // Switching on, on this computer: bring-up leaves a memory-off config's
+  // endpoint as it was, so the daemon is also pointed at the compose stack's
+  // memory sidecar here (the server route's endpoint is the inventory step's).
+  const pointed = on && topologyOf(ctx.choices) === "local" ? memoryEndpointPatch(patched) : null;
+  if (pointed !== null) patched = pointed;
   try {
     parseConfig(patched);
   } catch (err) {
@@ -544,12 +567,14 @@ function switchMemory(ctx: StepContext, on: boolean): CheckResult | null {
       detail: `[openviking] enabled = ${on ? "true" : "false"} would not load in ${path}: ${String(err)} — nothing was written`,
     };
   }
+  writeAtomic(restartOwedMarker(ctx), `${ctx.adapters.clock().toISOString()}\n`);
   writeAtomic(path, patched);
   return {
     name: MEMORY_SWITCH_CHECK,
     ok: true,
     detail: on
-      ? `[openviking] enabled = true written to ${path} (it said false from an earlier decline) — ready for the daemon to reload`
+      ? `[openviking] enabled = true written to ${path} (it said false from an earlier decline)` +
+        `${pointed !== null ? `, with endpoint = "remote" and host = "${MEMORY_HOST}" for the memory sidecar` : ""} — ready for the daemon to reload`
       : `[openviking] enabled = false written to ${path} — the daemon's word for "off": memory health reports "not monitored" ` +
         "and raises no memory alert after the daemon reloads it",
   };
@@ -948,10 +973,7 @@ export function memoryStep(opts: MemoryStepOptions = {}): OnboardingStep {
     },
 
     async run(ctx): Promise<StepReport> {
-      let restartOwed =
-        typeof ctx.choices[MEMORY_RESTART_CHOICE_KEY] === "boolean"
-          ? ctx.choices[MEMORY_RESTART_CHOICE_KEY] === true
-          : ctx.data.restart_owed === true;
+      let restartOwed = restartOwedNow(ctx);
       const perform = async (): Promise<StepReport> => {
         const choice = await askChoice(ctx);
         if (typeof choice !== "string")
@@ -968,6 +990,7 @@ export function memoryStep(opts: MemoryStepOptions = {}): OnboardingStep {
           MEMORY_STEP_ID,
         );
         restartOwed = delivery.restartOwed;
+        if (!restartOwed) rmSync(restartOwedMarker(ctx), { force: true });
         switchChecks.push(...delivery.checks);
         if (choice === "declined") {
           const declined = [...DECLINED_CHECKS, ...switchChecks];
@@ -1093,14 +1116,7 @@ export function memoryStep(opts: MemoryStepOptions = {}): OnboardingStep {
     },
 
     async verify(ctx): Promise<StepReport> {
-      // The recorded choice is authoritative: a run's data is merged into the
-      // step record, so an earlier decline's `declined` flag outlives a later
-      // configure. The flag counts only when no choice is recorded.
-      const delivery: CheckResult[] = (
-        typeof ctx.choices[MEMORY_RESTART_CHOICE_KEY] === "boolean"
-          ? ctx.choices[MEMORY_RESTART_CHOICE_KEY] === true
-          : ctx.data.restart_owed === true
-      )
+      const delivery: CheckResult[] = restartOwedNow(ctx)
         ? [
             {
               name: "daemon-restart",
@@ -1110,6 +1126,9 @@ export function memoryStep(opts: MemoryStepOptions = {}): OnboardingStep {
             },
           ]
         : [];
+      // The recorded choice is authoritative: a run's data is merged into the
+      // step record, so an earlier decline's `declined` flag outlives a later
+      // configure. The flag counts only when no choice is recorded.
       const recorded = ctx.choices[MEMORY_CHOICE_KEY];
       if (recorded === "declined" || (recorded === undefined && ctx.data.declined === true)) {
         const declined = [...DECLINED_CHECKS, switchStillOff(ctx), ...delivery];

@@ -66,6 +66,7 @@ import {
   type ProvisionModule,
 } from "../src/onboard/steps/memory.js";
 import { defaultSteps } from "../src/onboard/steps/index.js";
+import { waitFor } from "./helpers/wait-for.js";
 
 const provisionModule =
   (await import("../scripts/openviking-provision.mjs")) as unknown as ProvisionModule & {
@@ -689,6 +690,46 @@ describe("degraded modes stay legal and loud", () => {
     expect((await resumed.verifyAll()).ok).toBe(true);
   });
 
+  it("a switch cut off during its restart leaves the restart owed on disk, and the next run pays it", async () => {
+    placeConfig();
+    let restarts = 0;
+    let hang = true;
+    const a = adapters(fakeServer().fetchFn);
+    a.runner = {
+      run: async () => ({
+        code: 0,
+        stdout: JSON.stringify([{ Service: "daemon", State: "running" }]),
+        stderr: "",
+      }),
+    };
+    const options = stepOptions({
+      transport: {
+        stream: {
+          run: async () => {
+            restarts++;
+            // The process ends while the restart runs: the step never returns.
+            if (hang) return new Promise(() => undefined);
+            return { code: 0, stdout: "", stderr: "" };
+          },
+        },
+      },
+    });
+    void new OnboardingEngine([memoryStep(options)], a).runStep(MEMORY_STEP_ID, {
+      choice: "declined",
+    });
+    await waitFor(() => restarts > 0, "the restart to start");
+    expect(memoryEnabled()).toBe(false);
+    // The next process reads the checklist and the state directory afresh.
+    const red = await new OnboardingEngine([memoryStep(options)], a).verifyAll();
+    expect(red.results[0]!.failures.join(" ")).toMatch(/restart is still owed/);
+
+    hang = false;
+    const next = new OnboardingEngine([memoryStep(options)], a);
+    expect((await next.runStep(MEMORY_STEP_ID, { choice: "declined" })).ok).toBe(true);
+    expect(restarts).toBe(2);
+    expect((await new OnboardingEngine([memoryStep(options)], a).verifyAll()).ok).toBe(true);
+  });
+
   it("declining mints nothing, tells the DAEMON memory is off, stays green, and says what memory-less means", async () => {
     placeConfig();
     expect(memoryEnabled()).toBe(true);
@@ -787,6 +828,36 @@ describe("degraded modes stay legal and loud", () => {
     expect(result.failures).toEqual([]);
     expect(memoryEnabled()).toBe(true);
     expect(detailOf(result, MEMORY_SWITCH_CHECK)).toMatchObject({ ok: true });
+  });
+
+  it("configuring over an earlier decline on this computer points the daemon at the compose sidecar", async () => {
+    // Bring-up leaves a memory-off config's endpoint alone, so the stack it
+    // started has a daemon set for its own engine; switching memory on later
+    // must point it at the sidecar the compose stack runs.
+    placeConfig((t) => t.replace(/^(\[openviking\][\s\S]*?^)enabled = true/m, "$1enabled = false"));
+    const result = await runStep(engineWith(fakeServer().fetchFn));
+    expect(result.failures).toEqual([]);
+    const ov = parseConfig(readFileSync(liveConfig(), "utf8")).openviking;
+    expect(ov.enabled).toBe(true);
+    expect(ov.endpoint).toBe("remote");
+    expect(ov.host).toBe("memory");
+  });
+
+  it("on the server route the switch-on leaves the endpoint to the inventory step", async () => {
+    placeConfig((t) => t.replace(/^(\[openviking\][\s\S]*?^)enabled = true/m, "$1enabled = false"));
+    const before = parseConfig(readFileSync(liveConfig(), "utf8")).openviking;
+    const report = await memoryStep(stepOptions()).run({
+      adapters: adapters(fakeServer().fetchFn),
+      input: { choice: "configure" },
+      choices: { topology: "vm", vm_ssh_alias: "review-box" },
+      data: {},
+      recordChoice: () => {},
+    });
+    expect(detailOf(report, MEMORY_SWITCH_CHECK)).toMatchObject({ ok: true });
+    const ov = parseConfig(readFileSync(liveConfig(), "utf8")).openviking;
+    expect(ov.enabled).toBe(true);
+    expect(ov.endpoint).toBe(before.endpoint);
+    expect(ov.host).toBe(before.host);
   });
 
   it("configuring an install that never said off leaves its config byte-for-byte alone", async () => {

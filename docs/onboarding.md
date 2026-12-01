@@ -773,7 +773,11 @@ end-of-day curator and the `[feedback]` sink have nowhere to write. Declining
 mints and places nothing; its one write is `[openviking] enabled = false` in
 config.toml — the daemon's word for "off" — so memory health reports "not
 monitored" and raises nothing (on the server route it ships with the next
-release). Configuring memory later switches it back on. The difference
+release). Configuring memory later switches it back on, and on this computer
+also points the daemon at the compose memory service (`endpoint = "remote"`,
+`host = "memory"`). Either switch restarts the daemon; until that restart is
+confirmed, `state/onboarding/memory.restart-owed` says it is owed, so a run cut
+off mid-restart still verifies red and the next run restarts it. The difference
 matters: with memory left ON and no reviewer key, a missing key is what it is —
 a credential failure — and memory health treats it as one: every
 round prompt carries a short `MEMORY UNAVAILABLE THIS ROUND` note (the session
@@ -821,7 +825,7 @@ machine and the containers the deploy creates there (`[tui] target = "ssh"`,
 `[tui] ssh_host`, `[tui] container`, `[tui] memory_container`), and the daemon
 at the memory sidecar the deploy runs (`[openviking] endpoint = "remote"` with
 `host = "quickreview-memory"`, which `scripts/deploy.sh` requires of every
-release).
+release, with memory on or off).
 
 The deploy targets the inventory's first host, and a release goes to
 `$QC_VM_HOST` instead when it is set. The wizard checks the recorded alias over
@@ -838,7 +842,10 @@ release both images are pinned to), `QCR_UID`, `COMPOSE_PROFILES`, the config
 home, the secrets dir and the memory embedder's knobs into the project's
 `.env`, and `[openviking] endpoint = "remote"` with `host = "memory"` into
 `config.toml` (the daemon probes the memory service this stack runs; memory is
-a container of its own, not a process inside the daemon's). Then it runs
+a container of its own, not a process inside the daemon's). It also writes
+`QCR_CLONE_DIR`, the base clone's directory name, and refuses one the daemon
+already has under its app root (`wt`, `login`, `dist`, …), as `scripts/deploy.sh`
+does on the server route; `[github] clone_dir` sets a free one. Then it runs
 `docker compose --project-directory <root> [--profile <p>] pull --ignore-buildable`
 and `... up -d`, streaming every line. Nothing is built except the tunnel you
 chose, from a small wrapper over the vendor's image.
@@ -983,7 +990,9 @@ The last decision, and it is yours alone, made after setup: re-run the wizard
 and ask for it. It is offered only after a completed
 proof round, and the wizard re-checks that round against the daemon's own state
 store first: this is the one decision it will not make on the strength of a
-checklist file.
+checklist file. The round must still be there, finished, with the verdict you
+were shown; when the daemon answers and it is not, the recorded proof is set
+aside, so the next attempt runs a new proof round.
 
 What it reads out:
 
@@ -1004,7 +1013,9 @@ What it reads out:
 
 **Declining is a finished installation, not a failure.** Labelled PRs get
 reviewed, the reviewer learns, the TUI and the companion work, and every review
-lands in `state/dryrun/` for you to read. You can flip whenever you like.
+lands in `state/dryrun/` for you to read. You can flip whenever you like. A
+decline is recorded only when both `config.toml` and the running daemon (its
+`status.json`, the value it read at boot) say dry-run.
 
 Accepting takes the explicit phrase `GO LIVE` — not "yes", because a flip is
 worth a sentence. In a pi that loads the wizard's tool belt, the go-live tool
@@ -1013,7 +1024,9 @@ count. The wizard then writes the flag, loads the result with the
 strict loader to prove it reads back false, restarts the daemon (on the server
 route that restart is `scripts/deploy.sh release <version>`, with all of its preflights
 intact — so a flip can fail for a reason that looks unrelated, like a dirty
-tree), and re-reads the flag from disk to confirm.
+tree), and re-reads the flag from disk to confirm. Until that restart is
+confirmed, `state/onboarding/golive.restart-owed` says it is owed, so a run cut
+off mid-restart still verifies red.
 
 This is the owner-only surface described in [docs/ownership.md](ownership.md):
 the wizard offers, the owner decides, and no other step in the wizard can move

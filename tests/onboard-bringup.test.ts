@@ -388,6 +388,34 @@ describe("bring-up, happy path", () => {
     }
   });
 
+  it("refuses a base-clone name the daemon already mounts or keeps under its app root, before anything runs", async () => {
+    const cfg = join(root, "config.toml");
+    for (const [repo, cloneDir] of [
+      ["acme/wt", ""],
+      ["acme/login", ""],
+      ["acme/web", "dist"],
+      ["acme/web", "a/b"],
+    ] as const) {
+      writeFileSync(
+        cfg,
+        setTomlKey(
+          setTomlKey(exampleConfig, "github", "repo", repo)!,
+          "github",
+          "clone_dir",
+          cloneDir,
+        )!,
+      );
+      for (const noDocker of [false, true]) {
+        const h = harness({ noDocker });
+        const result = await h.engine.runStep(BRINGUP_STEP_ID);
+        expect(result.ok, `${repo} ${cloneDir}`).toBe(false);
+        expect(result.checks.find((c) => c.name === "clone-dir")?.detail).toMatch(/clone_dir/);
+        expect(existsSync(join(root, ".env"))).toBe(false);
+        expect(h.streamed).toEqual([]);
+      }
+    }
+  });
+
   it("refuses a mount path whose whitespace-hash suffix Compose would treat as a comment", async () => {
     const chosen = join(root, "config #team");
     mkdirSync(chosen);

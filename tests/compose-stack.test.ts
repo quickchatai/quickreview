@@ -18,7 +18,12 @@ import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse } from "yaml";
 import { parse as parseToml } from "smol-toml";
-import { cloneDirOfConfig, memoryEndpointPatch } from "../src/onboard/steps/bringup.js";
+import {
+  CLONE_DIR_RESERVED,
+  cloneDirOfConfig,
+  cloneDirProblem,
+  memoryEndpointPatch,
+} from "../src/onboard/steps/bringup.js";
 import { provisionReportPath } from "../src/openviking/provisionreport.js";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -319,6 +324,32 @@ describe("the daemon's writable trees are the VM's", () => {
   it("the bring-up writes QCR_CLONE_DIR as the daemon's loader resolves it", () => {
     expect(cloneDirOfConfig('[github]\nrepo = "acme/webapp"\n')).toBe("webapp");
     expect(cloneDirOfConfig('[github]\nrepo = "acme/webapp"\nclone_dir = "base"\n')).toBe("base");
+  });
+
+  // MUTATION: drop "login" (or "wt") from CLONE_DIR_RESERVED in bringup.ts — this fails
+  it("the bring-up refuses every clone name the daemon already has under /opt/qcr, and deploy.sh's list", () => {
+    const own = /^\/opt\/qcr\/([^/]+)$/;
+    const mounted = (daemon.volumes ?? [])
+      .map((v) =>
+        v
+          .replace(/^\$\{[^}]+\}:/, "")
+          .replace(/^[\w-]+:/, "")
+          .replace(/:ro$/, ""),
+      )
+      .filter((t) => !t.includes("QCR_CLONE_DIR"))
+      .map((t) => own.exec(t)?.[1])
+      .filter((d): d is string => d !== undefined);
+    expect(mounted).toEqual(expect.arrayContaining(["wt", "state", "login"]));
+    const deployList = /^BASE_CLONE_RESERVED=\(([^)]*)\)$/m
+      .exec(read("scripts/deploy.sh"))?.[1]
+      ?.split(/\s+/)
+      .filter(Boolean);
+    expect(deployList).toBeDefined();
+    for (const d of [...mounted, ...deployList!]) {
+      expect(CLONE_DIR_RESERVED, d).toContain(d);
+      expect(cloneDirProblem(d), d).not.toBeNull();
+    }
+    expect(cloneDirProblem("webapp")).toBeNull();
   });
 });
 

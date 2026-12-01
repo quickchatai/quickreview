@@ -260,6 +260,16 @@ export function cloneUrlFor(repo: string): string {
     : `https://github.com/${repo}.git`;
 }
 
+/** The `owner/name` a github.com remote URL names (https, ssh or scp form),
+ * lowercased; null for any other URL or path. */
+export function githubRepoOfUrl(url: string): string | null {
+  const m =
+    /^(?:https?:\/\/(?:[^@/]+@)?github\.com\/|ssh:\/\/git@github\.com(?::\d+)?\/|git@github\.com:)([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/i.exec(
+      url.trim(),
+    );
+  return m ? `${m[1]}/${m[2]}`.toLowerCase() : null;
+}
+
 /** The info/exclude file of the git repository whose work tree is exactly
  * `root`, or null when `root` is not a work-tree root (the VM's sandbox: the
  * rsync ships no `.git`). Pure filesystem — no `git` process, so a checkout
@@ -427,6 +437,8 @@ export class WorktreeManager {
   readonly wtRoot: string;
   private readonly cloneUrl: string;
   private readonly run: ExecFn;
+  /** The existing clone's `origin` was checked once (`retargetOrigin`). */
+  private originChecked = false;
 
   constructor(opts: WorktreeManagerOptions) {
     this.root = opts.root;
@@ -456,13 +468,38 @@ export class WorktreeManager {
     // anchored `/<name>/` rule describes.
     if (resolve(dirname(this.basePath)) === resolve(this.root))
       ensureLocallyIgnored(this.root, basename(this.basePath));
-    if (existsSync(join(this.basePath, ".git"))) return this.basePath;
+    if (existsSync(join(this.basePath, ".git"))) {
+      if (!this.originChecked) {
+        await this.retargetOrigin();
+        this.originChecked = true;
+      }
+      return this.basePath;
+    }
     const key = resolve(this.basePath);
     const inFlight = BASE_CLONES.get(key);
     if (inFlight) return inFlight;
     const clone = this.cloneBase().finally(() => BASE_CLONES.delete(key));
     BASE_CLONES.set(key, clone);
     return clone;
+  }
+
+  /**
+   * The clone directory is named after the repository's basename, so a clone
+   * of `team/api` is found where `other/api`'s manager looks, and every fetch
+   * and push goes to its `origin`. When the clone's `origin` and this
+   * manager's URL are both github.com URLs naming different repositories,
+   * `origin` is re-pointed at this one. Any other origin (a mirror, a local
+   * path) is left as it is.
+   */
+  private async retargetOrigin(): Promise<void> {
+    const want = githubRepoOfUrl(this.cloneUrl);
+    if (want === null) return;
+    const got = await this.run("git", ["config", "--get", "remote.origin.url"], {
+      cwd: this.basePath,
+    });
+    const have = got.code === 0 ? githubRepoOfUrl(got.stdout) : null;
+    if (have === null || have === want) return;
+    await this.git(["remote", "set-url", "origin", this.cloneUrl]);
   }
 
   private async cloneBase(): Promise<string> {

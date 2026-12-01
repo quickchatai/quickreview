@@ -28,7 +28,7 @@
 // file instead of to GitHub. The decline path therefore records the decision,
 // writes nothing, and reports green with that explanation. It is not a failure
 // and must never be presented as one.
-import { rmSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { loadConfig } from "../../config.js";
 import type {
@@ -38,7 +38,13 @@ import type {
   StepContext,
   StepReport,
 } from "../engine.js";
-import { configPath, readConfigText, writeAtomic, type StreamRunner } from "./compose.js";
+import {
+  CONTAINER_STATE_DIR,
+  configPath,
+  readConfigText,
+  writeAtomic,
+  type StreamRunner,
+} from "./compose.js";
 import { parse as parseToml } from "smol-toml";
 import { patchToml } from "./configfill.js";
 import {
@@ -114,6 +120,14 @@ export const GO_LIVE_EXPLANATION = goLiveExplanation(true);
 /** Step data: the flag is on disk as false, but the restart that makes the
  * daemon read it did not complete — kept until a run pays it. */
 const RESTART_OWED_KEY = "restart_owed";
+
+/** The same obligation as a file in the state dir, written before the flag
+ * reaches config.toml and removed once its delivery is done: step data is
+ * saved only when the run returns, so a run interrupted during the delivery
+ * leaves this file behind and verify still reports the restart owed. */
+function restartOwedMarker(adapters: OnboardAdapters): string {
+  return join(adapters.paths.stateDir, "onboarding", "golive.restart-owed");
+}
 
 /**
  * What comes after onboarding, said at its end whichever way the operator
@@ -210,6 +224,24 @@ function currentDryRun(adapters: OnboardAdapters): boolean | null {
   }
 }
 
+/** The running daemon's own `dry_run` — the value it read at boot, from the
+ * status.json it writes — or why it could not be read. config.toml is what
+ * the NEXT start reads; this is what the gate does now. */
+async function runningDryRun(
+  transport: StackTransport,
+): Promise<{ dryRun: boolean } | { unknown: string }> {
+  const r = await transport.exec(["cat", `${CONTAINER_STATE_DIR}/status.json`]);
+  if (r.code !== 0)
+    return { unknown: (r.stderr || r.stdout).trim().slice(0, 200) || `exit ${r.code}` };
+  try {
+    const parsed = JSON.parse(r.stdout) as { dry_run?: unknown };
+    if (typeof parsed.dry_run === "boolean") return { dryRun: parsed.dry_run };
+  } catch {
+    // falls through: not a status snapshot
+  }
+  return { unknown: "status.json carries no dry_run" };
+}
+
 export function goLiveStep(opts: GoLiveStepOptions = {}): OnboardingStep {
   const transportOpts = transportOptionsOf(opts);
 
@@ -248,13 +280,27 @@ export function goLiveStep(opts: GoLiveStepOptions = {}): OnboardingStep {
           "checklist file alone. Fix: make sure the daemon is running, then run this step again",
       };
     }
+    // The daemon answered, so a missing round or another verdict disproves the
+    // record: it is forgotten, and the next attempt asks for a new proof round
+    // (a daemon that could not be asked, above, disproves nothing).
     const round = obs.rounds.find((x) => x.round_no === recorded.round_no);
     if (!completedRound(round)) {
+      ctx.recordChoice(PROOF_CHOICE_KEY, null);
       return {
         proof: null,
         detail:
           `the daemon's state does not show #${recorded.pr} round ${recorded.round_no} as a finished round, so the recorded ` +
-          "proof cannot be confirmed. Fix: run the proof_round step again and watch a round through",
+          `proof cannot be confirmed and is set aside. Fix: run the ${PROOF_STEP_ID} step again and watch a round through`,
+      };
+    }
+    if (round.verdict !== recorded.verdict) {
+      ctx.recordChoice(PROOF_CHOICE_KEY, null);
+      return {
+        proof: null,
+        detail:
+          `the daemon's state has #${recorded.pr} round ${recorded.round_no} with verdict ${round.verdict}, but the review ` +
+          `you were shown had verdict ${recorded.verdict}: that is another round than the one you read, so the recorded ` +
+          `proof is set aside. Fix: run the ${PROOF_STEP_ID} step again and watch a round through`,
       };
     }
     return { proof: recorded, detail: "" };
@@ -339,7 +385,32 @@ export function goLiveStep(opts: GoLiveStepOptions = {}): OnboardingStep {
             ],
           };
         }
+        // The file says true; the running daemon must say so too, or reviews
+        // still reach GitHub until it restarts (or, on the server route, until
+        // the config is shipped).
+        const running = await runningDryRun(transport);
+        if (!("dryRun" in running) || running.dryRun !== true) {
+          return {
+            ok: false,
+            checks: [
+              {
+                name: "decision",
+                ok: false,
+                detail:
+                  ("dryRun" in running
+                    ? `nothing was recorded and nothing was changed: ${configPath(ctx.adapters)} has dry_run = true, but the ` +
+                      "running daemon started with dry_run = false and still posts reviews to GitHub — it reads the flag at boot. "
+                    : `nothing was recorded and nothing was changed: ${configPath(ctx.adapters)} has dry_run = true, but whether ` +
+                      `the running daemon is in dry-run is unknown (${running.unknown}). `) +
+                  "Fix: restart the daemon so it reads the file (on the server route, ship the config with " +
+                  `scripts/deploy.sh release <version>), check that \`${transport.cliCommand("status")}\` says DRY-RUN, ` +
+                  "then run this step again.",
+              },
+            ],
+          };
+        }
         ctx.recordChoice(GO_LIVE_CHOICE_KEY, "dry_run");
+        rmSync(restartOwedMarker(ctx.adapters), { force: true });
         return {
           ok: true,
           checks: [
@@ -436,6 +507,7 @@ export function goLiveStep(opts: GoLiveStepOptions = {}): OnboardingStep {
       } finally {
         rmSync(probe, { force: true });
       }
+      writeAtomic(restartOwedMarker(ctx.adapters), `${ctx.adapters.clock().toISOString()}\n`);
       writeAtomic(configPath(ctx.adapters), flipped);
 
       const checks: CheckResult[] = [
@@ -449,6 +521,7 @@ export function goLiveStep(opts: GoLiveStepOptions = {}): OnboardingStep {
       ];
       const delivery = await deliverConfigChange(ctx, transportOpts, true, GO_LIVE_STEP_ID);
       checks.push(...delivery.checks);
+      if (!delivery.restartOwed) rmSync(restartOwedMarker(ctx.adapters), { force: true });
       const now = currentDryRun(ctx.adapters);
       checks.push(
         now === false
@@ -483,7 +556,9 @@ export function goLiveStep(opts: GoLiveStepOptions = {}): OnboardingStep {
       const dryRun = currentDryRun(ctx.adapters);
       // The wizard's own flip whose restart failed: the file says live, the
       // daemon was never made to read it. Owed until a run restarts it.
-      if (ctx.data[RESTART_OWED_KEY] === true && dryRun === false) {
+      const owed =
+        ctx.data[RESTART_OWED_KEY] === true || existsSync(restartOwedMarker(ctx.adapters));
+      if (owed && dryRun === false) {
         return {
           ok: false,
           checks: [

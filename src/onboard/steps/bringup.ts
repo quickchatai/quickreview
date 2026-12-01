@@ -165,6 +165,39 @@ export function cloneDirOfConfig(configText: string): string {
   });
 }
 
+/** scripts/deploy.sh's BASE_CLONE_RESERVED, word for word, as that script
+ * spells it: one space-separated list. */
+const DEPLOY_CLONE_RESERVED =
+  ".git .claude node_modules state wt archive commands digest inject verdict memory notes ledger.md " +
+  "AGENTS.override.md pihome dist packages package.json package-lock.json src extensions agents prompts seeds " +
+  "profiles schemas scripts config.example.toml docker docker-compose.yml tests";
+
+/**
+ * Names the base clone may not take: the compose file mounts the base clone
+ * at /opt/qcr/<name>, beside the daemon's other volumes there and the image's
+ * own tree. deploy.sh's list, plus `login`, which the compose file also mounts
+ * there (tests/compose-stack.test.ts holds both).
+ */
+export const CLONE_DIR_RESERVED: readonly string[] = [...DEPLOY_CLONE_RESERVED.split(" "), "login"];
+
+/** Why a base-clone name cannot be the compose file's `QCR_CLONE_DIR`, or
+ * null: it must be one plain directory name, and one nothing else under the
+ * daemon's app root already is (two volumes cannot share a mount point). */
+export function cloneDirProblem(dir: string): string | null {
+  if (!/^[A-Za-z0-9._-]+$/.test(dir) || dir === "." || dir === "..")
+    return (
+      `the base clone's directory name "${dir}" ([github] clone_dir, else the repo's name) is not one plain directory name — ` +
+      "Fix: set [github] clone_dir in config.toml to one, then run this step again"
+    );
+  if (CLONE_DIR_RESERVED.includes(dir))
+    return (
+      `the base clone's directory name "${dir}" ([github] clone_dir, else the repo's name) is already a directory of the ` +
+      `daemon's (/opt/qcr/${dir}), so the clone and it would share one mount point — Fix: set [github] clone_dir in ` +
+      "config.toml to a free name, then run this step again"
+    );
+  return null;
+}
+
 /** The project `.env` lines the host commands write, for a host this process
  * cannot see: paths are the host's own defaults, spelled with shell variables.
  * The heredoc that writes them is quoted, so the variables land literally in
@@ -287,9 +320,15 @@ export function bringUpStep(opts: BringUpStepOptions = {}): OnboardingStep {
         return { ok: false, checks };
       }
 
+      let configText = readFileSync(ctx.adapters.paths.configPath, "utf8");
+      const cloneProblem = cloneDirProblem(cloneDirOfConfig(configText));
+      if (cloneProblem !== null) {
+        checks.push({ name: "clone-dir", ok: false, detail: cloneProblem });
+        return { ok: false, checks };
+      }
+
       // The memory sidecar replaces the in-container OpenViking: the daemon
       // must be told to probe it instead of supervising its own.
-      let configText = readFileSync(ctx.adapters.paths.configPath, "utf8");
       const patched = memoryEndpointPatch(configText);
       if (patched !== null) {
         try {

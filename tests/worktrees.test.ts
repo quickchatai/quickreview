@@ -20,6 +20,7 @@ import {
   WorktreeManager,
   cloneUrlFor,
   ensureLocallyIgnored,
+  githubRepoOfUrl,
   findMergeCommit,
   hunksTouchLine,
   localExcludePath,
@@ -129,6 +130,19 @@ describe("cloneUrlFor", () => {
     expect(cloneUrlFor("git@github.com:o/n.git")).toBe("git@github.com:o/n.git");
     expect(cloneUrlFor("https://example.com/n.git")).toBe("https://example.com/n.git");
     expect(cloneUrlFor("/srv/mirror.git")).toBe("/srv/mirror.git");
+  });
+
+  it("reads the repository a github.com URL names, in every spelling git takes", () => {
+    for (const url of [
+      "https://github.com/O/N.git",
+      "https://x-access-token@github.com/o/n",
+      "ssh://git@github.com/o/n.git",
+      "git@github.com:o/n.git",
+      "https://github.com/o/n/",
+    ])
+      expect(githubRepoOfUrl(url), url).toBe("o/n");
+    for (const url of ["/srv/mirror.git", "https://example.com/o/n.git", ""])
+      expect(githubRepoOfUrl(url), url).toBeNull();
   });
 });
 
@@ -380,6 +394,30 @@ describe("WorktreeManager", () => {
     });
     await m2.ensureBaseClone();
     expect(calls).toEqual([]); // already cloned — no second clone
+  });
+
+  it("re-points a clone of another GitHub repository with the same name at the configured one", async () => {
+    // The clone dir is the repo's basename: team/example-app's clone is where
+    // other/example-app's manager looks, and its fetches go to `origin`.
+    const m = mgr();
+    await m.ensureBaseClone();
+    git(m.basePath, "remote", "set-url", "origin", "https://github.com/team/example-app.git");
+    const other = new WorktreeManager({ root, repo: "other/example-app" });
+    expect(other.basePath).toBe(m.basePath);
+    await other.ensureBaseClone();
+    expect(git(m.basePath, "config", "--get", "remote.origin.url").trim()).toBe(
+      "https://github.com/other/example-app.git",
+    );
+  });
+
+  it("leaves an origin naming the same repository, or one that is no GitHub URL, as it is", async () => {
+    const m = mgr();
+    await m.ensureBaseClone();
+    for (const url of ["git@github.com:Team/example-app.git", "/srv/mirror/example-app.git"]) {
+      git(m.basePath, "remote", "set-url", "origin", url);
+      await new WorktreeManager({ root, repo: "team/example-app" }).ensureBaseClone();
+      expect(git(m.basePath, "config", "--get", "remote.origin.url").trim()).toBe(url);
+    }
   });
 
   it("materialises a worktree at the PR head", async () => {
