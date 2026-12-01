@@ -17,8 +17,10 @@
 //     runner's running cost — everything in flight is aborted and the run
 //     ends `capped`. A failed case counts what it spent (its estimate when
 //     the runner cannot say), never nothing. A case on a model pi has no
-//     price for spends $0 by pi's count, so no cap stops it: the preview
-//     names those models (`unpriced_models`) rather than promise a stop.
+//     price for spends $0 by pi's count — no price at all: its cost is
+//     unknown and it counts at its estimate, and since no cap can stop it by
+//     what it really spends, the preview names those models
+//     (`unpriced_models`) rather than promise a stop.
 //   * THE COMPANION STAYS RESPONSIVE. `start` records the run and returns;
 //     the cases run in the background as pi subagents (the case runner), at
 //     most `concurrency` at once, and `status` reads progress — and, once the
@@ -191,7 +193,8 @@ export interface ReplayRun {
   estimate_usd: number;
   cap_usd: number;
   spent_usd: number;
-  /** Cases the runner could not price, counted at their estimate. */
+  /** Cases with no price — the runner could not say, or pi has no price for
+   * their model — counted at their estimate. */
   unpriced_cases: number;
   /** The models its cases run on that pi has no price for: no dollar stop
    * holds a case on them. Absent on a run recorded before it was kept. */
@@ -992,7 +995,10 @@ export class ReplayRunner {
     } catch (err) {
       outcome = { ok: false, reason: `the case runner threw: ${clean(err)}`, cost_usd: null };
     }
-    const cost = outcome.cost_usd === undefined ? null : outcome.cost_usd;
+    // pi counts a call of a model it has no price for at $0: no price at
+    // all, so the cost is unknown and the case counts at its estimate.
+    const unpricedModel = c.model !== null && (run.unpriced_models ?? []).includes(c.model);
+    const cost = outcome.cost_usd === undefined || unpricedModel ? null : outcome.cost_usd;
     c.cost_usd = cost;
     c.finished_at = this.ports.clock().toISOString();
     if (cost === null) run.unpriced_cases++;

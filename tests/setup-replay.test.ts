@@ -1278,6 +1278,44 @@ describe("replay: cost first, subagents, side by side", () => {
     }
   });
 
+  // pi's $0 for a model it has no price for is no price at all.
+  // MUTATION: keep the runner's cost for a case on an unpriced model in
+  // ReplayRunner.runCase (drop the `unpricedModel` check) — those cases read
+  // as free, spend nothing against the cap, and this fails.
+  it("a case on a model pi has no price for costs UNKNOWN, counted at its estimate — never free", async () => {
+    unpinnedTiers();
+    const state = stateHomeFs(stateRoot());
+    const rr = new ReplayRunner({
+      state,
+      clock: () => now,
+      source: {
+        pr: async (n) => ({ ok: true, pr: pr(n) }),
+        open: () => ({ ok: true, tree: tree() }),
+      },
+      sides: (req) =>
+        replaySides({ root: sandbox, env, stateRoot: stateRoot(), state, clock: () => now }, req),
+      cases: fakeRunner([], () => 0),
+      route: () => ({ spec: "north/large-3" }),
+      priced: (spec) => !spec.startsWith("north/"),
+      styleGuide: () => [],
+      concurrency: 2,
+    });
+    const p = previewOf(await rr.preview({ prs: [7], old: "none" }));
+    expect(p.unpriced_models.length).toBeGreaterThan(0);
+    const run = await ran(rr, p.key);
+    const ranCases = run.cases.filter((c) => c.started_at !== null);
+    expect(ranCases.length).toBeGreaterThan(0);
+    for (const c of ranCases) expect(c.cost_usd, c.id).toBeNull();
+    expect(run.unpriced_cases).toBe(ranCases.length);
+    expect(run.spent_usd).toBeCloseTo(
+      ranCases.reduce((t, c) => t + c.estimate_usd, 0),
+      3,
+    );
+    const [c] = compareRun(run);
+    expect(c!.cost).toEqual({ old: null, new: null, shared: null });
+    expect(renderReplayStatus(rr.status())).not.toContain("$0.00");
+  });
+
   it("refuses more than two PRs, a PR GitHub will not give, and a second start while one runs", async () => {
     const rr = runner([]);
     expect(await rr.preview({ prs: [1, 2, 3] })).toMatchObject({ ok: false });

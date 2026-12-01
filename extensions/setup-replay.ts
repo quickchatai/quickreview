@@ -105,8 +105,8 @@ function stopLine(capUsd: number, unpriced: readonly string[] | undefined): stri
   if (unpriced === undefined || unpriced.length === 0)
     return `It stops HARD at ${usd(capUsd)} (${REPLAY_CAP_FACTOR}× the estimate).`;
   return (
-    `NO DOLLAR STOP for the cases on ${unpriced.join(", ")}: pi has no price for ${unpriced.length === 1 ? "that model" : "those models"}, so it counts what they spend as $0 and the ${usd(capUsd)} cap cannot stop them` +
-    ` (the estimate prices them at a reference rate).`
+    `NO DOLLAR STOP for the cases on ${unpriced.join(", ")}: pi has no price for ${unpriced.length === 1 ? "that model" : "those models"}, so what they really spend is unknown — each counts against the ${usd(capUsd)} cap at its estimate` +
+    ` (a reference rate), and the cap cannot stop one by what it actually spends.`
   );
 }
 
