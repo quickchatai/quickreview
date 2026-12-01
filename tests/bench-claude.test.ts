@@ -897,7 +897,7 @@ describe("withClaudeView: the view the eval scores, beside the harness's payload
     expect(v["bench"]).toEqual({
       claude_view: { source: "prose", comments: 2 },
       claude_prose_parsed: {
-        parser_version: 1,
+        parser_version: 2,
         findings: 2,
         paths_matched: 2,
         paths_unmatched: 0,

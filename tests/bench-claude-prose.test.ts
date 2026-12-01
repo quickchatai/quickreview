@@ -24,6 +24,14 @@ it("does not score located paragraphs introduced as unreported findings", () => 
   );
   expect(parsed.findings.map((f) => f.path)).toEqual(["src/b.ts"]);
 });
+// MUTATION: test the located paragraph against STRONG_NEG again (parseClaudeProse) — this fails
+it("a located paragraph whose finding says the reviewed code did not report something is kept", () => {
+  const parsed = parseClaudeProse(
+    "I found one bug.\n\n`pkg/a.ts:372` — the handler did not report the write error to the caller, so a failed save reads as success.",
+  );
+  expect(parsed.findings.map((f) => `${f.path}:${f.start_line}`)).toEqual(["pkg/a.ts:372"]);
+  expect(parsed.skipped.non_finding).toBe(0);
+});
 it("keeps a rejected located paragraph's explicit negative introduction for its following list", () => {
   const parsed = parseClaudeProse(
     "Findings:\n\nsrc/a.ts:12 — I chose not to report:\n\n- src/b.ts:14 — An observation.",
