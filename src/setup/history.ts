@@ -170,24 +170,31 @@ export function historyPage(
           return a === undefined ? m : `@${a}`;
         },
       );
-  let all: string[];
+  // Only the page's own items are formatted: the slice comes first.
+  const page = <T>(items: readonly T[], line: (item: T) => string) => ({
+    total: items.length,
+    offset: off,
+    lines: items.slice(off, off + lim).map(line),
+  });
   if (section === "human") {
-    all = d.human.comments.map(
+    return page(
+      d.human.comments,
       (c) =>
         `#${c.pr} ${c.kind}${c.path ? ` ${c.path}` : ""} [${c.state}] ${alias(c.author)}: ${one(c.body)}`,
     );
-  } else if (section === "rounds") {
-    all = d.rounds.map(
+  }
+  if (section === "rounds") {
+    return page(
+      d.rounds,
       (r) =>
         `#${r.pr} round ${r.round_no}${r.backfilled ? " (imported)" : ""} ${r.verdict ?? "—"} ${r.finished_at ?? ""}: ${one(r.summary) || "(no summary)"}`,
     );
-  } else {
-    all = d.feedback.map(
-      (f) =>
-        `#${f.pr} ${f.kind} ${f.created_at}${f.author ? ` ${alias(f.author)}` : ""}: ${one(f.body) || "(no text)"}`,
-    );
   }
-  return { total: all.length, offset: off, lines: all.slice(off, off + lim) };
+  return page(
+    d.feedback,
+    (f) =>
+      `#${f.pr} ${f.kind} ${f.created_at}${f.author ? ` ${alias(f.author)}` : ""}: ${one(f.body) || "(no text)"}`,
+  );
 }
 
 // ---- themes: validation and the leak belt ----
@@ -223,13 +230,21 @@ function* shinglesOf(w: readonly string[]): Generator<string> {
 /**
  * What a theme's text gives away, or [] when it gives nothing: a run of
  * QUOTE_WORDS words out of any raw comment, or a comment author's login —
- * `@login` always, and the bare login when it cannot pass for an ordinary word
- * (four characters or more, or carrying a digit or a hyphen).
+ * `@login` always (the whole mention, never a prefix of a longer one), and
+ * the bare login when it cannot pass for an ordinary word (four characters or
+ * more, or carrying a digit or a hyphen).
  */
 export function leakChecker(d: ReviewHistoryDigest): (text: string) => string[] {
   const shingles = new Set<string>();
   for (const raw of rawTexts(d)) for (const s of shinglesOf(words(raw))) shingles.add(s);
-  const authors = authorsOf(d);
+  // Each login with its @mention: the whole login, so `@type` is not found in
+  // `@types/node` or `@type-checker`.
+  const authors = new Map(
+    [...authorsOf(d)].map((login) => [
+      login,
+      new RegExp(`@${login.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![a-z0-9-])`),
+    ]),
+  );
   return (text) => {
     const out: string[] = [];
     const tw = words(text);
@@ -241,9 +256,9 @@ export function leakChecker(d: ReviewHistoryDigest): (text: string) => string[] 
     }
     const lower = text.toLowerCase();
     const tokens = new Set(lower.split(/[^a-z0-9_-]+/).filter(Boolean));
-    for (const login of authors) {
+    for (const [login, mention] of authors) {
       const distinctive = login.length >= 4 || /[\d-]/.test(login);
-      if (lower.includes(`@${login}`) || (distinctive && tokens.has(login))) {
+      if (mention.test(lower) || (distinctive && tokens.has(login))) {
         out.push(`names a comment author (${login}) — themes are about the code, not who said it`);
       }
     }
@@ -349,12 +364,17 @@ function readThemesFile(fs: StateFs): { file: HistoryThemesFile | null; error: s
  * Save the companion's themes: validated, checked against the digest they came
  * from for anything raw, then written to the state home and — when this
  * assembly has memory — to reviewer memory as `#history` entries, replacing
- * the earlier unpinned ones. Refused outright when there is no digest to have
- * condensed from, or a themes file this version cannot read is in the way.
+ * the earlier unpinned ones. `digest` is the `generated_at` of the digest the
+ * companion condensed; the save is refused when the state home holds another
+ * one (a pull in between), when there is no digest to have condensed from, or
+ * a themes file this version cannot read is in the way. An empty list is
+ * refused from a pull that had problems: what it missed is unknown, and
+ * saving nothing would retire the saved themes.
  */
 export async function saveHistoryThemes(
   deps: SaveThemesDeps,
   raw: unknown,
+  digest: unknown,
 ): Promise<SaveThemesResult> {
   const read = readDigest(deps.state);
   if (read.state === "absent") {
@@ -366,6 +386,23 @@ export async function saveHistoryThemes(
     };
   }
   if (read.state === "unreadable") return { ok: false, errors: [read.error] };
+  const key = typeof digest === "string" ? digest.trim() : "";
+  if (key === "") {
+    return {
+      ok: false,
+      errors: [
+        "no `digest` — quote the generated_at of the digest the themes were condensed from (the history view shows it)",
+      ],
+    };
+  }
+  if (key !== read.digest.generated_at) {
+    return {
+      ok: false,
+      errors: [
+        `the themes were condensed from the digest of ${key}, but the state home now holds the digest of ${read.digest.generated_at} — read the history again and condense what it says now`,
+      ],
+    };
+  }
   const n = normalizeThemes(raw);
   if (!n.ok) return n;
   const leaksOf = leakChecker(read.digest);
@@ -373,6 +410,15 @@ export async function saveHistoryThemes(
     leaksOf(`${t.title} ${t.summary}`).map((l) => `themes[${i}] ${l}`),
   );
   if (leaks.length > 0) return { ok: false, errors: leaks };
+  if (n.themes.length === 0 && read.digest.problems.length > 0) {
+    return {
+      ok: false,
+      errors: [
+        "an empty theme list from a pull that had problems — what it missed is unknown, and saving nothing would retire " +
+          "the saved themes. Save the themes you found, or ask the owner to run `qcr history pull` again",
+      ],
+    };
+  }
   const prior = readThemesFile(deps.state);
   if (prior.error !== null) return { ok: false, errors: [prior.error] };
 

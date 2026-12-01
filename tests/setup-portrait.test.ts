@@ -250,7 +250,7 @@ describe("the facts: assembled into the state home", () => {
   it("carries the saved history THEMES, never the digest", async () => {
     const { e } = engine();
     stateHomeFs(stateDir()).write(HISTORY_DIGEST_FILE, JSON.stringify(digest()));
-    const saved = await e.saveHistoryThemes([THEME]);
+    const saved = await e.saveHistoryThemes([THEME], "2026-09-29T09:00:00.000Z");
     expect(saved.ok).toBe(true);
     const r = assembled(e);
     expect(r.current.facts.history).toEqual({
