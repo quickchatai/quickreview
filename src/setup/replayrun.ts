@@ -607,10 +607,13 @@ export class ReplayRunner {
     const key = planKeyOf({
       prs: prs.map((p) => [p.number, p.sha, p.base]),
       sides: SIDES.map((s) => [sides[s].profile, sides[s].basis]),
+      // The model each case runs on, beside its price: two models priced
+      // alike are still two different runs.
       jobs: jobs.map((j) => [
         j.state.id,
         j.state.agent,
         j.state.sides,
+        j.state.model,
         j.state.estimate_usd,
         j.fingerprint,
       ]),

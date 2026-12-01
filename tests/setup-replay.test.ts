@@ -1084,6 +1084,44 @@ describe("replay: cost first, subagents, side by side", () => {
     for (const c of run.cases) expect(c.model, c.agent).toMatch(/^north\/large-3:[a-z]+$/);
   });
 
+  // Two unmeasured models price alike (the tier's reference rate), so the
+  // estimate cannot tell them apart.
+  // MUTATION: drop `j.state.model` from the plan key in ReplayRunner.plan —
+  // the preview's key still starts the run on the other model, and this fails.
+  it("a preview's key no longer starts the replay once the model its cases run on moved", async () => {
+    unpinnedTiers();
+    let current = "north/large-3";
+    const calls: Call[] = [];
+    const state = stateHomeFs(stateRoot());
+    const rr = new ReplayRunner({
+      state,
+      clock: () => now,
+      source: {
+        pr: async (n) => ({ ok: true, pr: pr(n) }),
+        open: () => ({ ok: true, tree: tree() }),
+      },
+      sides: (req) =>
+        replaySides({ root: sandbox, env, stateRoot: stateRoot(), state, clock: () => now }, req),
+      cases: fakeRunner(calls),
+      route: () => ({ spec: current }),
+      styleGuide: () => [],
+      concurrency: 2,
+    });
+    const p = previewOf(await rr.preview({ prs: [7], old: "none" }));
+    current = "south/pro-5"; // the companion's model moved; the price did not
+    const moved = previewOf(await rr.preview({ prs: [7], old: "none" }));
+    expect(moved.estimate_usd).toBe(p.estimate_usd);
+    expect(moved.key).not.toBe(p.key);
+    // the stored preview is the moved one now: re-preview on the first model
+    current = "north/large-3";
+    const again = previewOf(await rr.preview({ prs: [7], old: "none" }));
+    expect(again.key).toBe(p.key);
+    current = "south/pro-5";
+    const refused = await rr.start({ key: p.key });
+    expect(!refused.ok && refused.errors[0]).toContain("changed since that preview");
+    expect(calls).toEqual([]);
+  });
+
   // pi counts a call of a model it has no list price for at $0.
   // MUTATION: drop `notePrice(model)` from the planner — the preview promises
   // a HARD stop over cases no cap can stop, and this fails.
