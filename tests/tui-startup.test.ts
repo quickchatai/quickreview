@@ -1631,7 +1631,8 @@ describe("published facts are never invented either", () => {
     expect(deploy).toContain("commits waiting to ship: UNKNOWN");
     const board = boardAnswer(dir, now);
     expect(board).toContain("dry run: UNKNOWN");
-    expect(board).toContain("open PRs: UNKNOWN");
+    expect(board).toContain("tracked PRs (not closed): UNKNOWN");
+    expect(board).toContain("open PRs offered for review (not tracked): UNKNOWN");
     rmSync(dir, { recursive: true, force: true });
   });
 });
