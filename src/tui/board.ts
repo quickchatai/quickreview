@@ -1177,6 +1177,38 @@ export const HELP_LINES = [
   "↑/↓ scroll when the terminal is short · any other key closes",
 ];
 
+/** Cells the help's key column may take; the words start right after it. */
+const HELP_KEY_COL = 15;
+
+/**
+ * HELP_LINES as the overlay paints them at `width` cells. An entry longer
+ * than the width wraps, its continuation rows indented to where its words
+ * start (two cells for an entry with no key column), so the overlay's
+ * vertical scroll reaches every word rather than a row clipped at the edge.
+ */
+export function helpRows(width: number): string[] {
+  const w = Math.max(8, width);
+  const out: string[] = [];
+  for (const line of HELP_LINES) {
+    if (displayWidth(line) <= w) {
+      out.push(line);
+      continue;
+    }
+    const m = /^(?:.*?\S)?( {2,})(?=\S)/.exec(line);
+    const lead = m && displayWidth(m[0]) <= HELP_KEY_COL ? m[0] : "";
+    const indent = lead !== "" ? displayWidth(lead) : 2;
+    // Too narrow for a hanging indent: the words wrap from the edge.
+    if (w - indent < 8) {
+      out.push(...wrap(line, w));
+      continue;
+    }
+    wrap(line.slice(lead.length), w - indent).forEach((row, i) =>
+      out.push(i === 0 ? `${lead}${row}` : `${" ".repeat(indent)}${row}`),
+    );
+  }
+  return out;
+}
+
 // ---- live pi pane ----------------------------------------------------------
 
 /** The viewer header after its name: where it is in the PR's logs, whether it
@@ -1417,14 +1449,16 @@ export function renderBoard(view: BoardView, cols: number, rows: number): Frame 
     frame.boxRow(1, [
       { text: ` ${sectionTitle("KEYS", "everything the TUI answers to")}`, width: cols - 2 },
     ]);
-    const helpRows = Math.max(0, rows - 3);
-    const helpMax = Math.max(0, HELP_LINES.length - helpRows);
+    // Each row is painted after three spaces inside the borders.
+    const help = helpRows(cols - 5);
+    const shown = Math.max(0, rows - 3);
+    const helpMax = Math.max(0, help.length - shown);
     const helpTop = Math.min(Math.max(0, view.helpScroll ?? 0), helpMax);
     frame.meta["helpMax"] = helpMax;
-    HELP_LINES.slice(helpTop, helpTop + helpRows).forEach((l, i) => {
+    help.slice(helpTop, helpTop + shown).forEach((l, i) => {
       frame.boxRow(2 + i, [{ text: `   ${l}`, width: cols - 2 }]);
     });
-    for (let r = 2 + Math.min(HELP_LINES.length - helpTop, helpRows); r < rows - 1; r++)
+    for (let r = 2 + Math.min(help.length - helpTop, shown); r < rows - 1; r++)
       frame.boxRow(r, [{ text: "", width: cols - 2 }]);
     frame.set(rows - 1, rule(cols, "└", "┘", []));
     return frame;

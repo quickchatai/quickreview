@@ -4,6 +4,8 @@ import type { WhyPayload } from "../src/cli.js";
 import type { StatusSnapshot } from "../src/state.js";
 import {
   boardKeys,
+  HELP_LINES,
+  helpRows,
   piHeader,
   piPaneSize,
   piRows,
@@ -1146,6 +1148,34 @@ describe("renderBoard", () => {
       .join("\n");
     expect(end).toContain("[8] scan");
     expect(end).toContain("any other key closes");
+  });
+
+  // A help entry wider than the terminal was clipped at the edge, and the
+  // vertical scroll could never reveal the rest. It wraps now, so every word
+  // is on some row the scroll reaches.
+  // MUTATION: paint HELP_LINES unwrapped again — rows end in a truncation
+  // `…`, red.
+  it("wraps the help overlay to the terminal, so scrolling reaches every word", () => {
+    const words = (ls: string[]) => ls.join(" ").split(/\s+/).filter(Boolean);
+    for (const width of [40, 75, 95, 200]) {
+      const rows = helpRows(width);
+      for (const r of rows) expect(displayWidth(r), `${width}: ${r}`).toBeLessThanOrEqual(width);
+      expect(words(rows)).toEqual(words(HELP_LINES));
+    }
+    // a continuation row starts where its entry's words start
+    const at80 = helpRows(75);
+    const i = at80.findIndex((r) => r.startsWith("r / s / ? / q  refresh"));
+    expect(at80[i + 1]).toMatch(/^ {15}\S/);
+
+    for (const cols of [80, 100]) {
+      const max = renderBoard(view({ help: true }), cols, 24).meta["helpMax"]!;
+      expect(max).toBe(helpRows(cols - 5).length - (24 - 3));
+      for (let top = 0; top <= max; top++) {
+        const frame = renderBoard(view({ help: true, helpScroll: top }), cols, 24);
+        for (const line of frame.lines.slice(2, 23).map(stripAnsi))
+          expect(line, `${cols} cols, scrolled ${top}`).not.toMatch(/…\s*│$/);
+      }
+    }
   });
 
   it("renders the help overlay over the board", () => {
