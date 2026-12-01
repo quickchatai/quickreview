@@ -141,6 +141,7 @@ async function placeByCopy(from: string, to: string): Promise<"placed" | "exists
     if ((e as NodeJS.ErrnoException).code === "EEXIST")
       throw new Error(
         `${staging} already exists — a placement never removes a file it did not create`,
+        { cause: e },
       );
     await unlinkIfPresent(staging).catch(() => undefined);
     throw e;
