@@ -330,7 +330,7 @@ describe("the step", () => {
     const retry = harness({ slug: "quick-review-9f2", daemonRunning: true });
     const result = await retry.engine.runStep(APP_SLUG_STEP_ID);
     expect(result.ok, result.failures.join("; ")).toBe(true);
-    expect(retry.streamed.map((a) => a.slice(-2))).toEqual([["restart", "daemon"]]);
+    expect(retry.streamed.map((a) => a.slice(-2))).toEqual([["--force-recreate", "daemon"]]);
 
     // Paid: a further session neither restarts again nor goes red.
     const settled = harness({ slug: "quick-review-9f2", daemonRunning: true });
