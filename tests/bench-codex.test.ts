@@ -412,6 +412,76 @@ describe("the result file: the harness's payload + the OCR-shaped view", () => {
     expect(md).toContain(`- \`${CASE.instance_id}\`: merge-base(aaaaaaa, head) = x, prefetched y`);
   });
 
+  it("with the PR-text switch on, the report names the cases that were reviewed without it", () => {
+    const set = { name: "s", dataset: { commit: "c".repeat(40) } } as unknown as CaseSet;
+    const WITH: BenchCase = { ...CASE, instance_id: "o__r@7654321" };
+    writeFileSync(join(t, "run.json"), JSON.stringify({ reviewer: "codex", pr_text: true }));
+    for (const [c, prText] of [
+      [CASE, false],
+      [WITH, true],
+    ] as const) {
+      mkdirSync(join(t, "cases", c.instance_id), { recursive: true });
+      writeFileSync(
+        join(t, "cases", c.instance_id, "case-summary.json"),
+        JSON.stringify({
+          instance_id: c.instance_id,
+          arm: "codex",
+          status: "ok",
+          duration_seconds: 60,
+          comments: 0,
+          tokens: null,
+          merge_base_ok: true,
+          warnings: [],
+          pr_text: prText,
+        }),
+      );
+    }
+    const md = renderCodexReport(set, t, [CASE, WITH]);
+    expect(md).toContain(
+      `- Reviewed WITHOUT the PR title/description (none prefetched): \`${CASE.instance_id}\`\n`,
+    );
+    writeFileSync(join(t, "run.json"), JSON.stringify({ reviewer: "codex", pr_text: false }));
+    expect(renderCodexReport(set, t, [CASE, WITH])).not.toContain("Reviewed WITHOUT");
+  });
+
+  it("a report over some cases never shows the score of an eval over others", () => {
+    const set = { name: "s", dataset: { commit: "c".repeat(40) } } as unknown as CaseSet;
+    writeFileSync(join(t, "run.json"), JSON.stringify({ reviewer: "codex" }));
+    const all = join(t, "results", "all");
+    mkdirSync(all, { recursive: true });
+    const scored = (ids: string[]) =>
+      writeFileSync(
+        join(all, "metrics_ocr_round_1.json"),
+        JSON.stringify({
+          summary: {
+            evaluated_instances: ids.length,
+            generated_notes: 4,
+            matched_semantic_notes: 1,
+            expected_notes: 2,
+            semantic_match_rate: 0.25,
+            semantic_recall_rate: 0.5,
+            semantic_f1: 0.33,
+            line_match_rate: 0.25,
+            line_recall_rate: 0.5,
+          },
+          eval_res: ids.map((instance_id) => ({ instance_id, comments: [] })),
+        }),
+      );
+    // The eval scored one other case: as many as this report has.
+    scored(["o__r@7654321"]);
+    const other = renderCodexReport(set, t, [CASE]);
+    expect(other).not.toContain("| 1 | 1/1 |");
+    expect(other).toContain("| — | — | — | — | — | — | — | — | — |");
+    expect(other).toContain(
+      "The scores on disk are not shown: the eval scored 1 case(s) outside this report (`o__r@7654321`).",
+    );
+    // An eval over exactly this report's case is shown.
+    scored([CASE.instance_id]);
+    const own = renderCodexReport(set, t, [CASE]);
+    expect(own).toContain("| 1 | 1/1 |");
+    expect(own).not.toContain("not shown");
+  });
+
   it("a result that records no token usage has unknown tokens, never zero", () => {
     const { token_usage: _drop, ...noUsage } = harness;
     const s = summarizeCodexRun({ exitCode: 0, timedOut: false, result: noUsage });
