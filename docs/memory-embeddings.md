@@ -110,7 +110,8 @@ other request (measured on the live store: search p50 22 s, max 155 s).
   `config.toml` says `local` AND the rendered ov.conf's `api_base` is this
   config's loopback URL. Otherwise nothing is spawned, and the heartbeat says
   why: a hosted opt-in, or an ov.conf from an image that predates the local
-  embedder (that case asks for `scripts/deploy.sh rebuild`). A missing interpreter, script or
+  embedder (that case asks for a newer memory image: `scripts/deploy.sh release <version>`
+  on a server, `docker compose pull` on a laptop). A missing interpreter, script or
   model file is reported once and never retried, like the server's binary on
   a dev PC.
 - **Boot provisioning** (`scripts/openviking-provision.mjs`, `--embedder-*`

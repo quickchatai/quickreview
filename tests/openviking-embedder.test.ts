@@ -259,7 +259,10 @@ describe("refusals — it never serves an unpinned model, or beyond loopback", (
       modelSha,
     ]);
     expect(r.code).toBe(3);
-    expect(r.out).toMatch(/does not exist — it is baked into the image; rebuild it/);
+    expect(r.out).toMatch(/does not exist — it is baked into the memory image/);
+    // deploy.sh refuses `rebuild`; the way to a newer image is a release.
+    expect(r.out).toContain("scripts/deploy.sh release <version>");
+    expect(r.out).not.toMatch(/rebuild/);
   });
 
   it("missing required flags", () => {
@@ -596,8 +599,9 @@ describe("one argv for the boot scripts and the daemon", () => {
     expect(spawned).toBe(0);
     expect(r).toMatchObject({ child: null, ready: false });
     expect(lines.join("\n")).toMatch(
-      /model file .* does not exist — .*scripts\/deploy\.sh rebuild/,
+      /model file .* does not exist — .*scripts\/deploy\.sh release <version>/,
     );
+    expect(lines.join("\n")).not.toMatch(/rebuild/);
   });
 
   // Both boot children are unref'd. If the stop's grace timer were unref'd
