@@ -1689,6 +1689,36 @@ describe("qcr memory relayout --apply", () => {
     expect(server.batches().map((b) => b.root)).not.toContain(`${ROOT}/experiences`);
   });
 
+  // A destination that already held the same bytes, live, before the plan
+  // is not the move's copy, so a rollback never turns it into a stub.
+  // MUTATION: undo every move whose source write was refused, toLive or not —
+  // the owner's pinned instruction leaves the head.
+  it("a refused move never retires a destination that was already live with the same bytes", async () => {
+    const server = new OvServer();
+    const words = "#pinned always check migrations against the merge base.";
+    seed(server, [
+      ["experiences/x.md", words],
+      ["preferences/pinned/x.md", words],
+    ]);
+    const { client, store } = wire(server);
+    const sweep = await store.sweep();
+    const plan = planRelayout({ entries: sweep.entries, retired: sweep.retired });
+    expect(plan.actions.find((a) => a.id === "experiences/x.md")).toMatchObject({
+      kind: "move",
+      to: "preferences/pinned/x.md",
+      toLive: true,
+    });
+    // A writer edits the SOURCE after the plan read it: its stub is refused.
+    server.files.set(`${ROOT}/experiences/x.md`, `${words} (edited)\n`);
+    const report = await store.relocate(relocateItemsOf(plan));
+    expect(report.results.every((r) => !r.ok)).toBe(true);
+    expect(server.files.get(`${ROOT}/preferences/pinned/x.md`)).toBe(`${words}\n`);
+    await expect(new OpenVikingContextAssembler({ client, store }).pinnedHead()).resolves.toEqual({
+      status: "read",
+      text: words,
+    });
+  });
+
   it("a plan with a BLOCKED move never reads as laid out — --plan and --apply both fail and say why", async () => {
     const server = new OvServer();
     seed(server, [

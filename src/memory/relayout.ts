@@ -76,6 +76,10 @@ export type RelayoutAction =
       /** The destination holds a move's stub with this hash; the copy
        * replaces it (an entry moving back where it once was). */
       toExpect?: string;
+      /** The destination already holds these exact bytes, live, as the plan
+       * read it: the copy there is not this move's, so a refused source write
+       * leaves it as it was instead of turning it into a stub. */
+      toLive?: true;
       /** Said beside the line when it matters to the operator. */
       note?: string;
     }
@@ -320,6 +324,7 @@ export function planRelayout(input: {
       expect: e.hash,
       why: d.why,
       ...(stub && there ? { toExpect: there.hash } : {}),
+      ...(there && !stub ? { toLive: true as const } : {}),
       ...("note" in d && d.note ? { note: d.note } : {}),
     });
   }
