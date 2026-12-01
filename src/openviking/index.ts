@@ -45,9 +45,12 @@ export {
 export {
   REEMBED_POLL_MS,
   REEMBED_RETRY_MS,
+  REEMBED_STATUS_FILE,
   ReembedDriver,
   loadReembedModule,
+  readPublishedReembedStatus,
   reembedNamespaces,
+  writeReembedStatus,
   type OperatorReembedResult,
   type ReembedDriverDeps,
   type ReembedFetch,

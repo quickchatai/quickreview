@@ -191,6 +191,8 @@ node "$APP/scripts/openviking-provision.mjs" \
 fi
 
 # PID 1 is the supervisor: it owns the server, the embedder and the re-embed
-# driver, and stops them on SIGTERM.
+# driver, and stops them on SIGTERM. It publishes the driver's block beside the
+# provisioning report, in the directory the daemon reads.
 export QCR_OPENVIKING_BIND_HOST="$OV_BIND_HOST"
+export QCR_OPENVIKING_PROVISION_REPORT="$OV_PROVISION_REPORT"
 exec node "$APP/dist/src/openviking/sidecar-main.js"
