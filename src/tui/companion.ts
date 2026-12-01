@@ -743,10 +743,10 @@ export class CompanionLifecycle {
       // won't start.
       `${ext}/cli/setup.ts`,
       "--extension",
-      // `!{cmd}` inline expansion in typed prompts — vendored
-      // verbatim from the pinned pi package's shipped examples (see its
-      // header; byte-identical at 0.84.1 and 0.84.4). QoL for the operator
-      // typing into the mirrored terminal.
+      // `!{cmd}` inline expansion in typed prompts — adapted from the
+      // pinned pi package's shipped examples (its header lists the
+      // changes). Expands only input typed into the mirrored terminal, never
+      // an injected wake. QoL for the operator.
       `${ext}/inline-bash.ts`,
       // `--model` only for a pinned `[companion] model` (config.ts
       // piModelFlags): with none, pi starts on its own choice for the login.
