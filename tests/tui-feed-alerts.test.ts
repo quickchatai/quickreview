@@ -778,6 +778,20 @@ describe("alert badge in the top bar", () => {
   it("has no zone when there is no alert", () => {
     expect(alertZone(baseView(), 120)).toBeUndefined();
   });
+
+  // A same-day restart restores today's count from the policy state but not
+  // the latest alert (that is never persisted): the badge shows the count it
+  // knows, and no title it does not. MUTATION: return "" from alertSegment
+  // whenever `latest` is absent — red.
+  it("a restored count with no latest alert still shows, with its click zone", () => {
+    const restored: AlertBadge = { count: 2, folds: 1 };
+    const view = { ...baseView(), alerts: restored };
+    const bar = stripAnsi(topBar(view, 120));
+    expect(bar).toContain("• 2 alerts today +1");
+    const zone = alertZone(view, 120)!;
+    expect(bar.slice(zone.x1 - 1, zone.x2)).toBe(stripAnsi(alertSegment(restored, false)));
+    expect(stripAnsi(alertSegment({ count: 1, folds: 0 }, false))).toBe("• 1 alert today");
+  });
 });
 
 function fakeStreams() {
