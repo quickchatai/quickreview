@@ -799,6 +799,38 @@ describe("the sidecar's process tree", () => {
     expect({ ...mine, endpoint: "", host: "" }).toEqual({ ...daemonSide, endpoint: "", host: "" });
   });
 
+  // The supervisors' timers are unref'd, so with no child running (the
+  // embedder gate, a restart backoff, a missing binary) nothing of theirs
+  // keeps the sidecar's process alive.
+  // MUTATION: drop the interval startSidecar holds (or unref it) — this fails.
+  it("holds the process open while no child runs, until stop()", async () => {
+    const refTimers = (): number =>
+      process.getActiveResourcesInfo().filter((r) => r === "Timeout").length;
+    const clock = new FakeClock();
+    const before = refTimers();
+    const sidecar = startSidecar({
+      cfg: resolveOpenVikingPaths({ ...OPENVIKING_DEFAULTS }),
+      repoRoot: root,
+      secretsDir: "/nonexistent",
+      bindHost: "0.0.0.0",
+      log: () => {},
+      spawn: () => {
+        throw new Error("nothing spawns: no binary is present");
+      },
+      exists: () => false,
+      schedule: clock.schedule,
+      readOvConf: () => RENDERED_LOCAL,
+      reembedLoad: async () => {
+        throw new Error("no re-embed in this case");
+      },
+    });
+    expect(sidecar.status()).toMatchObject({ running: false });
+    expect(sidecar.status().embedder?.running).toBe(false);
+    expect(refTimers()).toBe(before + 1);
+    await sidecar.stop();
+    expect(refTimers()).toBe(before);
+  });
+
   it("starts the embedder, then the server on the bind address once it serves; stops both on SIGTERM", async () => {
     const clock = new FakeClock();
     const lines: string[] = [];
