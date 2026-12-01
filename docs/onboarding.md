@@ -664,7 +664,9 @@ forwards a public https origin to the box's `127.0.0.1:8788`), set
 manifest's redirect URL becomes `<origin>/manifest-callback`, the listener
 admits the proxy's Host header beside loopback, and it binds port 8788
 strictly: a busy port is a clear refusal, never a silent move to a port the
-proxy does not forward.
+proxy does not forward. The proxy forwards anyone who reaches it, so the page
+answers only the link the wizard prints, which carries a key for this run
+(`page_key`); anyone else gets a refusal, never the page or its state token.
 
 GitHub redirects back to the wizard with a one-time code, which it exchanges for
 the App id, private key and webhook secret — **the only moment GitHub ever

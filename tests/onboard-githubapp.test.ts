@@ -1094,6 +1094,15 @@ describe("a hosted setup (QCR_ONBOARD_PUBLIC_ORIGIN): a proxy forwards a public 
     ]);
   });
 
+  /** A free port, as the proxy's fixed upstream would be. */
+  const freePort = async (): Promise<number> => {
+    const probe = createServer();
+    await new Promise<void>((r) => probe.listen(0, "127.0.0.1", () => r()));
+    const port = (probe.address() as { port: number }).port;
+    await new Promise<void>((r) => probe.close(() => r()));
+    return port;
+  };
+
   const rawGet = (port: number, path: string, host: string): Promise<string> =>
     new Promise((resolveRaw, rejectRaw) => {
       const sock = connect(port, "127.0.0.1", () =>
@@ -1111,11 +1120,7 @@ describe("a hosted setup (QCR_ONBOARD_PUBLIC_ORIGIN): a proxy forwards a public 
     { timeout: HEAVY_TIMEOUT_MS },
     async () => {
       const hosted = { origin: "https://box.example.com", pageUrl: "https://box.example.com/" };
-      // A free port, as the proxy's fixed upstream would be.
-      const probe = createServer();
-      await new Promise<void>((r) => probe.listen(0, "127.0.0.1", () => r()));
-      const port = (probe.address() as { port: number }).port;
-      await new Promise<void>((r) => probe.close(() => r()));
+      const port = await freePort();
       const listener = await nodeCallbackServer({
         state: "state-token",
         port,
@@ -1124,15 +1129,16 @@ describe("a hosted setup (QCR_ONBOARD_PUBLIC_ORIGIN): a proxy forwards a public 
         page: (bound) => `<html>state-token ${bound.redirectUrl}</html>`,
       });
       try {
-        expect(listener.url).toBe("https://box.example.com/");
+        expect(listener.url).toMatch(/^https:\/\/box\.example\.com\/\?page_key=[0-9a-f]{32}$/);
         expect(listener.redirectUrl).toBe(`https://box.example.com${CALLBACK_PATH}`);
+        const keyed = `/?page_key=${new URL(listener.url).searchParams.get("page_key")}`;
         // The proxy's Host header is the public one: the page, then the callback.
-        const page = await rawGet(port, "/", "box.example.com");
+        const page = await rawGet(port, keyed, "box.example.com");
         expect(page).toMatch(/^HTTP\/1\.1 200/);
         expect(page).toContain(`https://box.example.com${CALLBACK_PATH}`);
-        expect(await rawGet(port, "/", "box.example.com:443")).toMatch(/^HTTP\/1\.1 200/);
+        expect(await rawGet(port, keyed, "box.example.com:443")).toMatch(/^HTTP\/1\.1 200/);
         // Any other name is still a rebinding attempt.
-        expect(await rawGet(port, "/", "attacker.example")).toMatch(/^HTTP\/1\.1 421/);
+        expect(await rawGet(port, keyed, "attacker.example")).toMatch(/^HTTP\/1\.1 421/);
         const cb = await rawGet(
           port,
           `${CALLBACK_PATH}?code=real-code&state=state-token`,
@@ -1140,6 +1146,45 @@ describe("a hosted setup (QCR_ONBOARD_PUBLIC_ORIGIN): a proxy forwards a public 
         );
         expect(cb).toMatch(/^HTTP\/1\.1 200/);
         await expect(listener.waitForCode()).resolves.toMatchObject({ code: "real-code" });
+      } finally {
+        await listener.close();
+      }
+    },
+  );
+
+  // MUTATION: serve the page behind a hosted origin without checking its page key — this fails.
+  it(
+    "behind a hosted origin only the link the operator is given opens the page and its state",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const port = await freePort();
+      const listener = await nodeCallbackServer({
+        state: "state-token",
+        port,
+        timeoutMs: 5_000,
+        hosted: { origin: "https://box.example.com", pageUrl: "https://box.example.com/setup?t=1" },
+        page: () => "<html>state-token</html>",
+      });
+      try {
+        const opened = new URL(listener.url);
+        // the setup URL as given, with this run's key beside its own query
+        expect(`${opened.origin}${opened.pathname}`).toBe("https://box.example.com/setup");
+        expect(opened.searchParams.get("t")).toBe("1");
+        const key = opened.searchParams.get("page_key");
+        expect(key).toMatch(/^[0-9a-f]{32}$/);
+        // Anyone else the proxy forwards: no key, a wrong one, or a Host the proxy rewrote.
+        for (const [path, host] of [
+          ["/", "box.example.com"],
+          ["/?page_key=0123", "box.example.com"],
+          ["/", `127.0.0.1:${port}`],
+        ] as const) {
+          const refused = await rawGet(port, path, host);
+          expect(refused).toMatch(/^HTTP\/1\.1 403/);
+          expect(refused).not.toContain("state-token");
+        }
+        const page = await rawGet(port, `/?t=1&page_key=${key}`, "box.example.com");
+        expect(page).toMatch(/^HTTP\/1\.1 200/);
+        expect(page).toContain("state-token");
       } finally {
         await listener.close();
       }

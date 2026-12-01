@@ -42,7 +42,7 @@
 // adapters, and the loopback listener + sleep + token source through the
 // step's own options — so the tests fake the whole flow and never bind a port
 // or touch the network.
-import { createPrivateKey, randomBytes } from "node:crypto";
+import { createPrivateKey, randomBytes, timingSafeEqual } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { isAbsolute, join } from "node:path";
@@ -444,7 +444,8 @@ export interface CallbackServerOptions {
 export interface HostedCallback {
   /** `https://host[:port]`, no path. */
   origin: string;
-  /** The page URL the operator is told to open (default: the origin). */
+  /** The page URL the operator is told to open (default: the origin); the
+   * listener adds its page key to it (`PAGE_KEY_PARAM`). */
   pageUrl: string;
 }
 
@@ -482,6 +483,17 @@ export function hostedCallbackFromEnv(env: NodeJS.ProcessEnv): {
 
 export type CallbackServerFactory = (o: CallbackServerOptions) => Promise<CallbackListener>;
 
+/** The query parameter that carries a hosted page's key. */
+export const PAGE_KEY_PARAM = "page_key";
+
+/** Does `given` equal `expected`, compared in constant time? */
+function sameSecret(given: string | null, expected: string): boolean {
+  if (given === null) return false;
+  const a = Buffer.from(given);
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
 /** The real listener: loopback only, deterministic close (open sockets are
  * destroyed, so close() never hangs on a browser keep-alive). */
 export const nodeCallbackServer: CallbackServerFactory = async (o) => {
@@ -503,6 +515,10 @@ export const nodeCallbackServer: CallbackServerFactory = async (o) => {
   // else is a rebound hostname (DNS rebinding) that must never see the page,
   // which carries the state token, nor reach the callback.
   let allowedHosts = new Set<string>();
+  // Behind a hosted origin the proxy forwards anyone who reaches it, so the
+  // page (and its state token) is served only to a request carrying this
+  // run's key, which is in the page URL the operator is told to open.
+  const pageKey = o.hosted ? randomBytes(16).toString("hex") : null;
   const handler = (req: IncomingMessage, res: ServerResponse): void => {
     if (!allowedHosts.has((req.headers.host ?? "").toLowerCase())) {
       res.writeHead(421, { "content-type": "text/plain; charset=utf-8" });
@@ -547,6 +563,16 @@ export const nodeCallbackServer: CallbackServerFactory = async (o) => {
       return;
     }
     if (url.pathname === "/") {
+      if (pageKey !== null && !sameSecret(url.searchParams.get(PAGE_KEY_PARAM), pageKey)) {
+        res.writeHead(403, { "content-type": "text/html; charset=utf-8" });
+        res.end(
+          resultPageHtml(
+            "Not this link",
+            "Open the exact link the wizard printed: it carries this run's page key.",
+          ),
+        );
+        return;
+      }
       res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
       res.end(html);
       return;
@@ -596,7 +622,9 @@ export const nodeCallbackServer: CallbackServerFactory = async (o) => {
     const pub = new URL(o.hosted.origin);
     allowedHosts.add(pub.host.toLowerCase());
     if (pub.port === "") allowedHosts.add(`${pub.hostname.toLowerCase()}:443`);
-    url = o.hosted.pageUrl;
+    const page = new URL(o.hosted.pageUrl);
+    page.searchParams.set(PAGE_KEY_PARAM, pageKey!);
+    url = page.href;
     redirectUrl = `${o.hosted.origin}${CALLBACK_PATH}`;
   }
   html = o.page({ url, redirectUrl });
