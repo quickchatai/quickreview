@@ -4,9 +4,9 @@
 // daemon's status snapshot as a value: what each method asks of the reviewer
 // and what it answers. No model runs and nothing is posted.
 import { afterAll, describe, expect, it } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative, sep } from "node:path";
 import {
   lastJson,
   parseRunStatus,
@@ -14,11 +14,13 @@ import {
   type QcrResult,
   type ReviewsPortDeps,
 } from "../src/home/reviews.js";
-import { realReviewsPort } from "../src/home/adapters.js";
+import { realReviewsPort, reviewCli } from "../src/home/adapters.js";
+import { detachedEntry } from "../src/reviewdetach.js";
 import type { DaemonSnapshot } from "../src/home/daemonstatus.js";
 import type { Known } from "../src/home/ports.js";
 import type { ProcessRunner } from "../src/onboard/engine.js";
 
+const ROOT = join(import.meta.dirname, "..");
 const tmp = mkdtempSync(join(tmpdir(), "home-reviews-"));
 /** A known answer's value; an unknown one fails the case with its reason. */
 const value = <T>(k: Known<T>): T => {
@@ -738,5 +740,31 @@ describe("the real port's auto-review half", () => {
         c.includes("--project-directory /stack exec -T daemon cat /opt/qcr/state/status.json"),
       ),
     ).toBe(true);
+  });
+});
+
+describe("the real port's CLI", () => {
+  /** The top-level directories the release image copies into the app root
+   * (docker/Dockerfile's `COPY … ./<dir>` lines). */
+  const imageDirs = (): string[] =>
+    readFileSync(join(ROOT, "docker", "Dockerfile"), "utf8")
+      .split("\n")
+      .flatMap((l) => {
+        const m = /^COPY (?:--from=\S+ )?\S+ \.\/([^/\s]+)/.exec(l.trim());
+        return m ? [m[1]!] : [];
+      });
+
+  // MUTATION: run the reviews through join(sandboxRoot(), "bin", "qcr.js")
+  // again (src/home/adapters.ts reviewCli) - the release image has no bin/,
+  // so the Docker home's preview and start find no entry, and this fails.
+  it("runs the bin's front door beside the app's modules, which the release image carries", () => {
+    const cli = reviewCli({ HOME: "/h" }, "/state/home");
+    expect(cli).toMatchObject({ execPath: process.execPath, cwd: "/state/home" });
+    // the entry the detached driver runs too (`dist/src/qcrbin.js` when built)
+    expect(cli.bin).toBe(detachedEntry());
+    const dirs = imageDirs();
+    expect(dirs).toEqual(expect.arrayContaining(["dist", "src"]));
+    expect(dirs).not.toContain("bin");
+    expect(dirs).toContain(relative(ROOT, cli.bin).split(sep)[0]);
   });
 });
