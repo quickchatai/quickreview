@@ -302,6 +302,14 @@ describe("the real adapter reads this machine's stack", () => {
     const live = composeOver({ ps: ok("") }, "dry_run = false\n").port;
     expect(await live.control!.dryRun()).toEqual(known(false));
   });
+
+  // MUTATION: answer known("user") from postsAs whatever the config says — this fails.
+  it("says whose name a live post goes out under from [github] auth: the App unless it says user", async () => {
+    const shipped = composeOver({ ps: ok("") }, '[review]\nprofile = "state-machines"\n').port;
+    expect(await shipped.control!.postsAs()).toEqual(known("app"));
+    const own = composeOver({ ps: ok("") }, '[github]\nauth = "user"\n').port;
+    expect(await own.control!.postsAs()).toEqual(known("user"));
+  });
 });
 
 // ---- through the home -----------------------------------------------------

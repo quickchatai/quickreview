@@ -329,6 +329,13 @@ export function composeAutoReview(o: ComposeAutoReviewOptions): AutoReviewPort {
       const d = dryRunNow();
       return d === null ? unknown(`can't read dry_run from ${o.configPath()}`) : known(d);
     },
+    postsAs: async () => {
+      const c = config();
+      if (typeof c === "string") return unknown(c);
+      // the loader's rule (identity.ts authMode): anything but "user" is the App
+      const github = c["github"];
+      return known(isObj(github) && github["auth"] === "user" ? "user" : "app");
+    },
     switchOn: async (answers, progress) => {
       const c = config();
       const github = typeof c === "string" ? undefined : c["github"];

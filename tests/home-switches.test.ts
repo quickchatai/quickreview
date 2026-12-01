@@ -71,6 +71,7 @@ function adaptersOver(m: Machine): HomeAdapters {
       return m.machineChecks;
     },
     dryRun: async () => m.dryRun,
+    postsAs: async () => known("app"),
     switchOn: async (answers, progress) => {
       m.log.push("auto.switchOn");
       m.answers.push(answers);

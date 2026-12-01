@@ -29,7 +29,13 @@ import {
   type AdvancedChecklist,
   type AdvancedPort,
 } from "../src/home/advanced.js";
-import { known, type AutoReviewControl, type HomeAdapters, type Known } from "../src/home/ports.js";
+import {
+  known,
+  type AutoReviewControl,
+  type AutoReviewStatus,
+  type HomeAdapters,
+  type Known,
+} from "../src/home/ports.js";
 import { switchOnRegistry, SWITCH_ON_ORDER } from "../src/home/switchon.js";
 import {
   OnboardingEngine,
@@ -125,12 +131,15 @@ interface Control {
   goLive: number;
   /** The proof round on record (none: undefined). */
   proof?: { pr: number; verdict: string };
+  /** `[github] auth`: whose name a live post goes out under (default: the App). */
+  postsAs?: Known<"user" | "app">;
 }
 
 function control(c: Control): AutoReviewControl {
   return {
     machineChecks: async () => ({ ok: true, detail: "ok" }),
     dryRun: async () => c.dryRun,
+    postsAs: async () => c.postsAs ?? known("app"),
     switchOn: async () => ({ ok: true, live: false, detail: "on", steps: [] }),
     proof: async () => c.proof ?? null,
     proofRound: async () => ({ ok: false, detail: "no daemon here" }),
@@ -143,7 +152,10 @@ function control(c: Control): AutoReviewControl {
   };
 }
 
-function adapters(ctl?: AutoReviewControl): HomeAdapters {
+function adapters(
+  ctl?: AutoReviewControl,
+  state: AutoReviewStatus["state"] = "on-dry",
+): HomeAdapters {
   return {
     login: { providers: async () => known(["openai-codex"]) },
     github: {
@@ -155,7 +167,7 @@ function adapters(ctl?: AutoReviewControl): HomeAdapters {
     clock: { now: () => NOW },
     reviews: idleReviews(),
     autoReview: {
-      status: async () => known({ state: "on-dry" as const }),
+      status: async () => known({ state }),
       ...(ctl ? { control: ctl } : {}),
     },
     memory: { status: async () => known("off" as const) },
@@ -179,6 +191,8 @@ async function openHome(
   advanced: AdvancedPort | undefined,
   person: Person,
   ctl?: AutoReviewControl,
+  /** What the running daemon's own status says. */
+  state?: AutoReviewStatus["state"],
 ): Promise<Home> {
   const pi = fakePi({ select: person.select });
   const answers = [...(person.inputs ?? [])];
@@ -191,7 +205,7 @@ async function openHome(
     },
   });
   await createHome({
-    adapters: adapters(ctl),
+    adapters: adapters(ctl, state),
     model: "openai-codex/gpt-6.1-sol",
     tools: "reviewer",
     every: () => () => {},
@@ -498,6 +512,77 @@ describe("dry-run or live", () => {
     const h = await openHome(recordingPort([]), { select: picking(ADVANCED.posting) }, control(c));
     expect(await h.pi.tool("home_advanced")).toMatch(/posts live.*Nothing here moves it/);
     expect(h.pi.selects).toHaveLength(1);
+  });
+
+  // MUTATION: read only control.dryRun() in the posting choice — this fails.
+  it("the config says dry-run but the running daemon posts live: says so, and offers nothing", async () => {
+    const c: Control = { dryRun: known(true), goLive: 0 };
+    const h = await openHome(
+      recordingPort([]),
+      { select: picking(ADVANCED.posting, () => GO_LIVE) },
+      control(c),
+      "on-live",
+    );
+    const said = await h.pi.tool("home_advanced");
+    expect(said).toMatch(/posts live now/);
+    expect(said).toMatch(/dry_run = true .*when it restarts/);
+    expect(h.pi.selects).toHaveLength(1);
+    expect(c.goLive).toBe(0);
+  });
+
+  it("the config says live but the running daemon is still in dry-run: says so, and offers nothing", async () => {
+    const c: Control = { dryRun: known(false), goLive: 0 };
+    const h = await openHome(
+      recordingPort([]),
+      { select: picking(ADVANCED.posting) },
+      control(c),
+      "on-dry",
+    );
+    const said = await h.pi.tool("home_advanced");
+    expect(said).toMatch(/in dry-run now/);
+    expect(said).not.toMatch(/^Auto-review posts live/);
+    expect(h.pi.selects).toHaveLength(1);
+  });
+
+  // MUTATION: say "under your name" whatever [github] auth is — this fails.
+  it("going live names whose name the reviews post under: the App's bot, or yours", async () => {
+    const app: Control = { dryRun: known(true), goLive: 0, proof: { pr: 7, verdict: "COMMENT" } };
+    const a = await openHome(
+      recordingPort([]),
+      { select: picking(ADVANCED.posting, () => GO_LIVE) },
+      control(app),
+    );
+    await a.pi.tool("home_advanced");
+    for (const title of [a.pi.selects[1]!.title, a.pi.selects[2]!.title]) {
+      expect(title).toMatch(/as your GitHub App's bot/);
+      expect(title).not.toMatch(/your name/);
+    }
+    const user: Control = {
+      dryRun: known(true),
+      goLive: 0,
+      proof: { pr: 7, verdict: "COMMENT" },
+      postsAs: known("user"),
+    };
+    const u = await openHome(
+      recordingPort([]),
+      { select: picking(ADVANCED.posting, () => GO_LIVE) },
+      control(user),
+    );
+    await u.pi.tool("home_advanced");
+    expect(u.pi.selects[1]!.title).toMatch(/under your name/);
+    expect(u.pi.selects[2]!.title).toMatch(/under your name/);
+    const unread: Control = {
+      dryRun: known(true),
+      goLive: 0,
+      postsAs: { kind: "unknown", why: "no config" },
+    };
+    const n = await openHome(
+      recordingPort([]),
+      { select: picking(ADVANCED.posting, () => STAY_DRY) },
+      control(unread),
+    );
+    await n.pi.tool("home_advanced");
+    expect(n.pi.selects[1]!.title).toMatch(/under whose name is unknown: no config/);
   });
 
   it("an unreadable dry_run is unknown, and nothing is offered", async () => {

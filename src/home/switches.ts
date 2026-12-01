@@ -23,7 +23,7 @@ import type {
   MemoryState,
   Slot,
 } from "./ports.js";
-import { known } from "./ports.js";
+import { known, unknown } from "./ports.js";
 import { EVERY_OPEN_PR, runningWarning } from "./autoreview.js";
 
 export { EVERY_OPEN_PR };
@@ -79,6 +79,19 @@ export function pickUpPhrase(trigger: string | null): string {
 /** The same, as a sentence. */
 export function pickUpLine(trigger: string | null): string {
   return `It picks up ${pickUpPhrase(trigger)}.`;
+}
+
+/** Whose name a live post goes out under, as the config's `[github] auth`
+ * says; unknown when it can't be read. */
+export async function postsUnder(control: AutoReviewControl): Promise<string> {
+  let who: Known<"user" | "app">;
+  try {
+    who = await control.postsAs();
+  } catch (err) {
+    who = unknown(String(err));
+  }
+  if (who.kind === "unknown") return `(under whose name is unknown: ${who.why})`;
+  return who.value === "user" ? "under your name" : "as your GitHub App's bot";
 }
 
 /** Is auto-review, as last read, something to switch off? */
@@ -241,7 +254,7 @@ export async function goLive(
     proven = pr;
   }
   const go = await ask.select(
-    `Go live? You have read the review of #${proven}. Auto-review then posts each review to GitHub under your name.`,
+    `Go live? You have read the review of #${proven}. Auto-review then posts each review to GitHub ${await postsUnder(control)}.`,
     [CHOICE.cancel, CHOICE.goLive],
   );
   if (go !== CHOICE.goLive) return cancelled(host);
