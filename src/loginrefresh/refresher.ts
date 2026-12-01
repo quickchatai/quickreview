@@ -33,15 +33,18 @@
 //   Login     the entrypoint's login mode writes `auth.json.pause` and waits for
 //             `paused: true` in the status file. The refresher then neither
 //             refreshes nor writes, but KEEPS the lock, so no second refresher
-//             can start during the login. When the pause file goes it re-reads
-//             the (new) file and resumes. A pause file left behind is lifted
-//             after 15 minutes.
+//             can start during the login. A login made through handover.ts
+//             also writes a mark of its own, `auth.json.pause.<id>`, and the
+//             refresher stays paused while the pause file or any mark is
+//             there, so one login's release cannot lift another's pause. When
+//             they are all gone it re-reads the (new) file and resumes. A
+//             pause file or mark left behind is lifted after 15 minutes.
 //   Stop      `stop()` (main.ts, on SIGTERM) begins no new refresh, waits
 //             for the look in progress, so a refresh the provider answered
 //             is written, and only then drops the lock.
 //
 // Nothing in here reads or prints a token outside the file it owns.
-import { existsSync, readFileSync, statSync, unlinkSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { writeFileAtomic } from "./atomic.js";
 import { acquireLoginLock, removeLegacyLockFile, type LoginLock } from "./lock.js";
@@ -53,6 +56,8 @@ export const LOCK_FILE = "loginrefresh.lock";
 /** Where earlier builds kept the lock: pi's proper-lockfile path, cleared at start. */
 export const LEGACY_LOCK_FILE = "auth.json.lock";
 export const PAUSE_FILE = "auth.json.pause";
+/** One login's own mark of its pause: `auth.json.pause.<id>` (handover.ts). */
+export const PAUSE_MARK_PREFIX = `${PAUSE_FILE}.`;
 export const STATUS_FILE = "loginrefresh.status.json";
 
 /** How often the expiry is checked. */
@@ -98,6 +103,27 @@ export class NoOAuthFlow extends Error {
   }
 }
 
+/** The pause file and every login's mark in `dir`, with their times. */
+export function pauseFiles(dir: string): Array<{ path: string; mark: boolean; mtimeMs: number }> {
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return [];
+  }
+  const found: Array<{ path: string; mark: boolean; mtimeMs: number }> = [];
+  for (const name of names) {
+    if (name !== PAUSE_FILE && !name.startsWith(PAUSE_MARK_PREFIX)) continue;
+    const path = join(dir, name);
+    try {
+      found.push({ path, mark: name !== PAUSE_FILE, mtimeMs: statSync(path).mtimeMs });
+    } catch {
+      /* lifted meanwhile */
+    }
+  }
+  return found;
+}
+
 /** An expiry as the status file says it: the ISO time, or `never` for one that
  * is no date. pi writes the largest safe integer for a login that does not
  * expire, and a Date made from it is invalid (`toISOString` throws). */
@@ -140,7 +166,6 @@ function isOAuthEntry(v: unknown): v is OAuthEntry {
 
 export class LoginRefresher {
   private readonly auth: string;
-  private readonly pause: string;
   private readonly statusPath: string;
   private readonly now: () => number;
   private readonly checkEveryMs: number;
@@ -169,7 +194,6 @@ export class LoginRefresher {
     private readonly lock: LoginLock,
   ) {
     this.auth = join(deps.agentDir, AUTH_FILE);
-    this.pause = join(deps.agentDir, PAUSE_FILE);
     this.statusPath = join(deps.agentDir, STATUS_FILE);
     this.now = deps.now ?? Date.now;
     this.checkEveryMs = deps.checkEveryMs ?? CHECK_EVERY_MS;
@@ -283,24 +307,25 @@ export class LoginRefresher {
     await this.check();
   }
 
-  /** True while a login holds the pause. A stale file is removed (and false). */
+  /** True while a login holds the pause: the pause file or any login's mark
+   * is there. A stale one is removed (and does not count). */
   private pauseActive(): boolean {
-    let mtime: number;
-    try {
-      mtime = statSync(this.pause).mtimeMs;
-    } catch {
-      return false;
+    let active = false;
+    for (const f of pauseFiles(this.deps.agentDir)) {
+      if (this.now() - f.mtimeMs < this.pauseStaleMs) {
+        active = true;
+        continue;
+      }
+      try {
+        unlinkSync(f.path);
+      } catch {
+        /* lifted by someone else meanwhile */
+      }
+      this.deps.log(
+        `login refresh: lifted a pause file left behind for over ${Math.round(this.pauseStaleMs / 60_000)} minutes`,
+      );
     }
-    if (this.now() - mtime < this.pauseStaleMs) return true;
-    try {
-      unlinkSync(this.pause);
-    } catch {
-      /* lifted by someone else meanwhile */
-    }
-    this.deps.log(
-      `login refresh: lifted a pause file left behind for over ${Math.round(this.pauseStaleMs / 60_000)} minutes`,
-    );
-    return false;
+    return active;
   }
 
   private async check(): Promise<void> {

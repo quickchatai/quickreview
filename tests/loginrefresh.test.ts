@@ -33,6 +33,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -908,6 +909,10 @@ describe("the pause", () => {
     const refresher = await start(r);
     r.oauth.failWith(null);
     const pause = writePause(r);
+    // and a login's own mark beside it, left by a home killed mid-login
+    const mark = join(r.dir, `${PAUSE_FILE}.4242-left`);
+    writeFileSync(mark, "");
+    utimesSync(mark, new Date(r.clk.now()), new Date(r.clk.now()));
     r.clk.advance(14 * 60_000);
     await refresher.tick();
     expect(readStatus(r.dir).paused).toBe(true);
@@ -916,6 +921,7 @@ describe("the pause", () => {
     expect(PAUSE_STALE_MS).toBe(15 * 60_000);
     await refresher.tick();
     expect(existsSync(pause)).toBe(false);
+    expect(existsSync(mark)).toBe(false);
     expect(readStatus(r.dir).paused).toBe(false);
     expect(r.oauth.grants()).toBe(1); // it resumed and refreshed
     expect(r.logs.some((l) => l.includes("lifted a pause file"))).toBe(true);
@@ -1601,6 +1607,28 @@ describe("one login per box: the home's re-login", () => {
     );
   });
 
+  // MUTATION: have a hold's release remove the shared pause file whatever
+  // other holds there are (or drop the marks from the refresher's pauseActive)
+  // — the first login's release resumes the refresher under the second
+  // login, and this fails.
+  it("one login's release leaves another login's pause in place", async () => {
+    const r = await rig();
+    writeLogin(r.dir, { expires: Date.now() + 24 * HOUR });
+    const refresher = await start(r, { now: Date.now });
+    const o = { pollMs: 0, sleep: () => refresher.tick() };
+    const first = await holdRefresher(r.dir, o);
+    const second = await holdRefresher(r.dir, o);
+    expect(first).toMatchObject({ ok: true, held: true });
+    expect(second).toMatchObject({ ok: true, held: true });
+    if (first.ok) first.release();
+    await refresher.tick();
+    expect(readStatus(r.dir).paused).toBe(true); // the second login still holds it
+    if (second.ok) second.release();
+    await refresher.tick();
+    expect(readStatus(r.dir).paused).toBe(false);
+    expect(readdirSync(r.dir).filter((n) => n.startsWith(PAUSE_FILE))).toEqual([]);
+  });
+
   // MUTATION: implement npmVerbDeps' runInteractive with spawnSync — `qcr
   // login` holds the thread while pi is open, the hold's renewal never fires,
   // and this fails.
@@ -1634,7 +1662,7 @@ describe("one login per box: the home's re-login", () => {
     });
     expect(hold.ok).toBe(false);
     if (!hold.ok) expect(hold.why).toMatch(/did not pause within 3 s/);
-    expect(existsSync(join(r.dir, PAUSE_FILE))).toBe(false);
+    expect(readdirSync(r.dir).filter((n) => n.startsWith(PAUSE_FILE))).toEqual([]);
   });
 
   it("reads 'login expired' from the refresher's record: a refused grant, or a failing refresh past expiry", () => {

@@ -6,21 +6,33 @@
 // while auto-review runs (one login per box). A login that rewrites
 // that file beside it would race its refresh: whichever wrote last wins, and a
 // refresh landing after the login would put the old grant back. So a login
-// first asks the refresher to pause: it writes `auth.json.pause` and waits for
-// `"paused": true` in the refresher's status file. A paused refresher neither
-// refreshes nor writes, and KEEPS its lock, so no second refresher can start
-// during the login. Releasing removes the pause file; the refresher re-reads
-// the new login at once and resumes. A pause file left behind (the home killed
-// mid-login) is lifted by the refresher after 15 minutes; while the hold
-// lasts, the file's time is renewed so a slow device login is never cut off.
+// first asks the refresher to pause: it writes a mark of its own,
+// `auth.json.pause.<id>`, and the shared `auth.json.pause` (all a refresher of
+// an earlier build reads), and waits for `"paused": true` in the refresher's
+// status file. A paused refresher neither refreshes nor writes, and KEEPS its
+// lock, so no second refresher can start during the login. Releasing removes
+// the mark, and the shared file with the last fresh mark, so one login's
+// release never lifts another's pause; once all are gone the refresher
+// re-reads the new login at once and resumes. A mark left behind (the home
+// killed mid-login) is lifted by the refresher after 15 minutes; while the
+// hold lasts, its files' times are renewed so a slow device login is never
+// cut off.
 //
 // Where no refresher holds the lock (auto-review off) nothing is paused: the
 // home's own pi owns the login then, and its /login runs under pi's own lock.
 // Nothing here reads or writes auth.json.
+import { randomBytes } from "node:crypto";
 import { readFileSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { loginLockHeld } from "./lock.js";
-import { LOCK_FILE, PAUSE_FILE, STATUS_FILE } from "./refresher.js";
+import {
+  LOCK_FILE,
+  PAUSE_FILE,
+  PAUSE_MARK_PREFIX,
+  PAUSE_STALE_MS,
+  STATUS_FILE,
+  pauseFiles,
+} from "./refresher.js";
 
 /** How long a login waits for the refresher to pause (the entrypoint's 60 s). */
 export const PAUSE_WAIT_MS = 60_000;
@@ -94,14 +106,35 @@ export async function holdRefresher(agentDir: string, o: HoldOptions = {}): Prom
     };
   if (!runs) return { ok: true, held: false, release: () => {} };
   const pause = join(agentDir, PAUSE_FILE);
+  const mark = join(
+    agentDir,
+    `${PAUSE_MARK_PREFIX}${process.pid}-${randomBytes(4).toString("hex")}`,
+  );
   const status = join(agentDir, STATUS_FILE);
+  /** Remove this hold's mark, and the shared pause file when no other
+   * login's fresh mark is left. */
+  const lift = (): void => {
+    removeQuietly(mark);
+    const others = pauseFiles(agentDir).some(
+      (f) => f.mark && Date.now() - f.mtimeMs < PAUSE_STALE_MS,
+    );
+    if (!others) removeQuietly(pause);
+  };
+  const cantWrite = (path: string, err: unknown): RefresherHold => ({
+    ok: false,
+    why: `can't write ${path}: ${err instanceof Error ? err.message : String(err)}`,
+  });
+  try {
+    writeFileSync(mark, "", { mode: 0o660, flag: "wx" });
+  } catch (err) {
+    return cantWrite(mark, err);
+  }
   try {
     writeFileSync(pause, "", { mode: 0o660 });
   } catch (err) {
-    return {
-      ok: false,
-      why: `can't write ${pause}: ${err instanceof Error ? err.message : String(err)}`,
-    };
+    // Only this hold's own mark goes: the other logins' files stay as they were.
+    removeQuietly(mark);
+    return cantWrite(pause, err);
   }
   const sleep = o.sleep ?? realSleep;
   const now = o.now ?? Date.now;
@@ -109,7 +142,7 @@ export async function holdRefresher(agentDir: string, o: HoldOptions = {}): Prom
   const until = now() + waitMs;
   while (!pausedNow(status)) {
     if (now() >= until) {
-      removeQuietly(pause);
+      lift();
       return {
         ok: false,
         why: `auto-review's login refresher did not pause within ${Math.round(waitMs / 1000)} s (${status})`,
@@ -118,12 +151,13 @@ export async function holdRefresher(agentDir: string, o: HoldOptions = {}): Prom
     await sleep(o.pollMs ?? PAUSE_POLL_MS);
   }
   const renew = setInterval(() => {
-    try {
-      const t = new Date();
-      utimesSync(pause, t, t);
-    } catch {
-      /* lifted meanwhile */
-    }
+    const t = new Date();
+    for (const p of [mark, pause])
+      try {
+        utimesSync(p, t, t);
+      } catch {
+        /* lifted meanwhile */
+      }
   }, o.renewMs ?? PAUSE_RENEW_MS);
   renew.unref?.();
   let released = false;
@@ -134,7 +168,7 @@ export async function holdRefresher(agentDir: string, o: HoldOptions = {}): Prom
       if (released) return;
       released = true;
       clearInterval(renew);
-      removeQuietly(pause);
+      lift();
     },
   };
 }
