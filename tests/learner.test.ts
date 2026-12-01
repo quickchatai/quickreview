@@ -1292,6 +1292,26 @@ describe("the curation receipt", () => {
       [
         {
           day: "2026-10-07",
+          decisions: [{ candidates: ["c1"], decision: "adopted", lesson: "late-lesson" }],
+        },
+        "must be the lesson's viking:// URI",
+      ],
+      [
+        {
+          day: "2026-10-07",
+          decisions: [
+            {
+              candidates: ["c1"],
+              decision: "adopted",
+              lesson: "memories/experiences/viking://a.md",
+            },
+          ],
+        },
+        "must be the lesson's viking:// URI",
+      ],
+      [
+        {
+          day: "2026-10-07",
           decisions: [
             { candidates: ["c1"], decision: "adopted" },
             { candidates: ["c1"], decision: "declined", reason: "r" },
