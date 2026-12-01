@@ -48,6 +48,7 @@
 
 import { bridgeApiBase } from "./values.js";
 import { integerOrNull as lineOf } from "./values.js";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { publishText, readJsonObject } from "./publication.js";
@@ -55,6 +56,7 @@ import { safeId, type BenchCase, type CaseSet, type PrefetchMeta } from "./aacr.
 import {
   aacrScoreTable,
   checkMergeBase,
+  dropOtherConfigurations,
   HARNESS_TIMEOUT_MIN,
   harnessProcessTimeoutMs,
   prepareArmCases,
@@ -368,12 +370,42 @@ export interface PragentFingerprint {
   timeout_min: number;
 }
 
+/** What one case was reviewed from, beyond the run's fingerprint. */
+export interface PragentInputs {
+  base_commit: string;
+  head_commit: string;
+  /** sha256 of the PR title and body handed to PR-Agent; null when none was. */
+  pr_text_sha256: string | null;
+}
+
+/** A case's inputs: its commits and, with the PR-text switch on, the
+ * prefetched title and body PR-Agent is handed (pragentDriverArgv's files). */
+export function pragentInputs(
+  c: BenchCase,
+  meta: Pick<PrefetchMeta, "title" | "body">,
+  prText: boolean,
+): PragentInputs {
+  const handed = prText && (meta.title !== null || meta.body !== null);
+  return {
+    base_commit: c.base_commit,
+    head_commit: c.head_commit,
+    pr_text_sha256: handed
+      ? createHash("sha256")
+          .update(JSON.stringify([meta.title, meta.body]))
+          .digest("hex")
+      : null,
+  };
+}
+
 export interface PragentCaseSummary {
   instance_id: string;
   arm: "pragent";
   status: PragentStatus;
   error?: string;
   fingerprint: PragentFingerprint;
+  /** What the case was reviewed from; `--resume` skips an ok case only while
+   * the case, as selected now, has the same. */
+  inputs?: PragentInputs;
   /** The model the bridge served — what compare.py / cost.ts price the tokens as. */
   model: string;
   commands: Record<PragentCommand, { status: CommandStatus; exit: number | null; seconds: number }>;
@@ -537,6 +569,7 @@ export async function reviewCasePragent(
   const startedAt = new Date().toISOString();
   const started = Date.now();
   const summary = emptySummary(c, o.fingerprint);
+  summary.inputs = pragentInputs(c, meta, o.prText);
   const caps: Record<PragentCommand, PragentCapture | null> = {
     describe: null,
     review: null,
@@ -751,6 +784,30 @@ export interface PragentReviewRun {
   runImpl?: typeof run;
 }
 
+/** Does an ok case's review stand for the case as selected now — the same
+ * commits, the same PR text handed over? A summary that records no inputs,
+ * or PR text that cannot be read now, proves nothing. */
+function reviewedSameInputs(
+  prior: PragentCaseSummary,
+  c: BenchCase,
+  r: Pick<PragentReviewRun, "prText" | "readMeta">,
+): boolean {
+  const had = prior.inputs;
+  if (!had) return false;
+  let meta: Pick<PrefetchMeta, "title" | "body">;
+  try {
+    meta = r.prText ? r.readMeta(c) : { title: null, body: null };
+  } catch {
+    return false;
+  }
+  const now = pragentInputs(c, meta, r.prText);
+  return (
+    had.base_commit === now.base_commit &&
+    had.head_commit === now.head_commit &&
+    had.pr_text_sha256 === now.pr_text_sha256
+  );
+}
+
 /** Every case, ONE AT A TIME (as the harness runs its CLI reviewers; the login
  * is shared). Returns the process exit code. */
 export async function runPragentReview(r: PragentReviewRun): Promise<number> {
@@ -782,6 +839,16 @@ export async function runPragentReview(r: PragentReviewRun): Promise<number> {
     arm: "pragent",
     differs: "a different PR-Agent/model/verbosity/flags",
   });
+  // The eval scores every result in the dir under this label, the cases
+  // outside this run's selection included.
+  dropOtherConfigurations({
+    outDir: r.outDir,
+    cases: r.cases,
+    fingerprint,
+    log: r.log,
+    arm: "pragent",
+    differs: "a different PR-Agent/model/verbosity/flags",
+  });
   const runRecord = {
     reviewer: "pragent",
     set: r.set.name,
@@ -791,6 +858,7 @@ export async function runPragentReview(r: PragentReviewRun): Promise<number> {
     effort: r.effort,
     verbosity: r.verbosity,
     pr_text: r.prText,
+    ...authFingerprint(),
     endpoint:
       benchAuthMode() === "api-key"
         ? "the public OpenAI API (API key) via the loopback bridge (bench/aacr/codex_bridge.py)"
@@ -810,9 +878,14 @@ export async function runPragentReview(r: PragentReviewRun): Promise<number> {
   for (const c of r.cases) {
     const prior = readPragentSummary(r.outDir, c);
     if (r.resume && prior && prior.status === "ok") {
-      r.log(`pragent: ${c.instance_id} already done — skipped (--resume)`);
-      summaries.push(prior);
-      continue;
+      if (reviewedSameInputs(prior, c, r)) {
+        r.log(`pragent: ${c.instance_id} already done — skipped (--resume)`);
+        summaries.push(prior);
+        continue;
+      }
+      r.log(
+        `pragent: ${c.instance_id} was reviewed from another base/head commit or PR text (or records none) — reviewed again`,
+      );
     }
     try {
       // The bridge reads this refresh-disabled copy on every call.

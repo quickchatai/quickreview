@@ -4,7 +4,7 @@
 // budget, the prepared tree's merge-base check and the AACR score table.
 
 import { CASE_FILES } from "./artifacts.js";
-import { existsSync, rmSync } from "node:fs";
+import { existsSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { readJsonObject } from "./publication.js";
 import { safeId, type BenchCase, type PrefetchMeta } from "./aacr.js";
@@ -126,6 +126,56 @@ export function prepareArmCases(o: {
   if (!o.resume || clear.length) dropMetrics();
   for (const files of clear) for (const f of files) rmSync(f, { force: true });
   return { beforeReview: dropMetrics, dropped };
+}
+
+/**
+ * The results/all files of cases OUTSIDE this run's selection, set up for the
+ * run.json about to carry `fingerprint`: the eval scores every result file in
+ * the dir under that label, so a case another configuration reviewed (its
+ * summary records another fingerprint or another arm, or cannot be read, or
+ * is missing) loses its result, its summary and its judge inputs. A case this
+ * configuration reviewed stays. The run's metrics go before the first file.
+ * Returns the dropped file stems (`safeId` of each instance).
+ */
+export function dropOtherConfigurations(o: {
+  outDir: string;
+  /** The run's selection: prepareArmCases handles these. */
+  cases: readonly BenchCase[];
+  fingerprint: unknown;
+  log: (line: string) => void;
+  /** The arm's name: its log prefix and the `arm` its case summaries carry. */
+  arm: string;
+  /** What changed, for the log: "a different Codex/model/effort". */
+  differs: string;
+}): string[] {
+  const resultsDir = join(o.outDir, "results", "all");
+  if (!existsSync(resultsDir)) return [];
+  const selected = new Set(o.cases.map((c) => safeId(c.instance_id)));
+  const want = JSON.stringify(o.fingerprint);
+  const dropped: string[] = [];
+  for (const name of readdirSync(resultsDir).sort()) {
+    if (!name.endsWith(".json") || name.startsWith("metrics_") || name.startsWith(".")) continue;
+    const stem = name.slice(0, -".json".length);
+    if (selected.has(stem)) continue;
+    const summary = readJsonObject(join(o.outDir, "cases", stem, "case-summary.json"));
+    if (summary?.["arm"] === o.arm && JSON.stringify(summary["fingerprint"]) === want) continue;
+    dropped.push(stem);
+  }
+  if (!dropped.length) return [];
+  dropStaleMetrics(resultsDir, o.log, o.arm, "the cases that remain");
+  for (const stem of dropped) {
+    o.log(
+      `${o.arm}: ${stem} (not in this run) was reviewed by ${o.differs} — its result is dropped`,
+    );
+    const caseDir = join(o.outDir, "cases", stem);
+    for (const f of [
+      join(resultsDir, `${stem}.json`),
+      join(caseDir, "case-summary.json"),
+      ...JUDGE_INPUT_FILES.map((f) => join(caseDir, f)),
+    ])
+      rmSync(f, { force: true });
+  }
+  return dropped;
 }
 
 /** The run record's lifecycle fields: a resume keeps the run's start and adds
