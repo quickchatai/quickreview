@@ -2555,6 +2555,17 @@ describe("report and result bookkeeping", () => {
     ).not.toEqual(same);
     expect(fp((x) => (x.review.lint_conformance = !x.review.lint_conformance))).not.toEqual(same);
     expect(fp((x) => (x.engine.lens_max_concurrency += 1))).not.toEqual(same);
+    // MUTATION: leave pass_deadline_min, state_machines or small_diff_lines out
+    // of reviewSettingsDigest (runner.ts) — this fails
+    expect(fp((x) => (x.engine.lens_pass_deadline_min += 1))).not.toEqual(same);
+    expect(
+      fp(
+        (x) =>
+          (x.state_machines.triggers = x.state_machines.triggers === "strong" ? "off" : "strong"),
+      ),
+    ).not.toEqual(same);
+    expect(fp((x) => (x.state_machines.only = !x.state_machines.only))).not.toEqual(same);
+    expect(fp((x) => (x.models.small_diff_lines += 1))).not.toEqual(same);
   });
 
   it("`--config models.effort` takes the config file's spellings", () => {

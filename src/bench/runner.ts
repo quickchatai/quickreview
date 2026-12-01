@@ -93,7 +93,10 @@ import {
   type Customisation,
 } from "@quickchatai/pi-quickreview/src/profileoverrides.js";
 import type { LensTuning } from "@quickchatai/pi-quickreview/src/lenstuning.js";
-import { SECURITY_DEFAULTS } from "@quickchatai/pi-quickreview/src/reviewconfig.js";
+import {
+  SECURITY_DEFAULTS,
+  STATE_MACHINES_DEFAULTS,
+} from "@quickchatai/pi-quickreview/src/reviewconfig.js";
 import { homeProfileLookup } from "../install.js";
 import type { ProfileLookup } from "@quickchatai/pi-quickreview/src/profiles.js";
 import {
@@ -341,22 +344,30 @@ export interface RunFingerprint {
    * fingerprint. */
   customised?: true;
   profile_overrides?: Array<{ path: string; origin: string; sha256: string }>;
-  /** sha256 of the whole effective `[review]` table and the subagent
-   * settings the case's pi runs under: a setting none of the named fields
-   * above records (task files, rendered outputs, the context pack, a lever
-   * added later) still tells two configurations apart. */
+  /** sha256 of the whole effective `[review]` table, the subagent settings
+   * the case's pi runs under (the pass deadline included), the
+   * state-machine triggers and the light-tier diff threshold
+   * (reviewSettingsDigest): a setting none of the named fields above records
+   * (task files, rendered outputs, the context pack, a lever added later)
+   * still tells two configurations apart. */
   settings_sha256?: string;
 }
 
-/** The settings `settings_sha256` covers. */
+/** The settings `settings_sha256` covers: the `[review]` table, the lens
+ * passes' settings (their deadline included), the state-machine family's
+ * planning keys and the diff size below which a round starts at light. */
 function reviewSettingsDigest(cfg: Config): string {
+  const sm = cfg.state_machines ?? STATE_MACHINES_DEFAULTS;
   const settings = {
     review: cfg.review,
     subagents: {
       max_concurrency: cfg.engine.lens_max_concurrency,
       cache_group: cfg.engine.lens_cache_group,
       cache_stagger_ms: cfg.engine.lens_cache_stagger_ms,
+      pass_deadline_min: cfg.engine.lens_pass_deadline_min,
     },
+    state_machines: { triggers: sm.triggers, only: sm.only },
+    small_diff_lines: cfg.models.small_diff_lines,
   };
   return createHash("sha256").update(JSON.stringify(settings)).digest("hex");
 }
