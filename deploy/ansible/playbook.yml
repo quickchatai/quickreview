@@ -41,19 +41,23 @@
       failed_when: false
       when: cloudflared_enabled | bool
 
-    - name: "Fail: a foreign cloudflared already runs here"
+    # Running or stopped: a unit that is already there is skipped by the
+    # install task's `creates:` and then started and enabled by the task after
+    # it, so a stopped foreign unit is refused as firmly as a running one.
+    - name: "Fail: a foreign cloudflared is already installed here"
       ansible.builtin.fail:
         msg: >-
-          cloudflared.service is already active on the VM but the sandbox
-          was never installed — it is serving someone else's tunnel. The
-          `cloudflared service install` step would clobber it. Wire the
-          quickreview hostname into the existing tunnel instead, or run the two
-          side by side manually, then re-run with `-e cloudflared_enabled=false`.
+          cloudflared.service is already installed on the VM but the sandbox
+          was never installed — it belongs to someone else's tunnel, running or
+          not. This playbook would start and enable it instead of installing
+          the quickreview tunnel. Wire the quickreview hostname into the
+          existing tunnel instead, or run the two side by side manually, then
+          re-run with `-e cloudflared_enabled=false`.
       when: >-
         cloudflared_enabled | bool and
         not sandbox_dir.stat.exists and
         cf_service.status is defined and
-        (cf_service.status.ActiveState | default('inactive')) == 'active'
+        (cf_service.status.LoadState | default('not-found')) != 'not-found'
 
     - name: "Fail: not enough free disk"
       ansible.builtin.fail:

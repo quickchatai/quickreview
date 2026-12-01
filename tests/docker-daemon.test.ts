@@ -194,6 +194,22 @@ describe("ansible decoupling", () => {
     expect(playbook).not.toMatch(/^\s+vars:\n\s+cloudflared_tunnel_token/m);
   });
 
+  it("a fresh install refuses any cloudflared unit already on the host, running or stopped", () => {
+    // A stopped foreign unit would otherwise be skipped by the install task's
+    // `creates:` and then started and enabled by "Cloudflared service running".
+    // MUTATION: key the refusal on ActiveState == 'active' again — this fails.
+    const at = playbook.indexOf('- name: "Fail: a foreign cloudflared');
+    expect(at).toBeGreaterThan(0);
+    const next = playbook.indexOf("- name:", at + 1);
+    const block = playbook.slice(at, next === -1 ? undefined : next);
+    expect(block).toContain("not sandbox_dir.stat.exists");
+    expect(block).toMatch(/LoadState \| default\('not-found'\)\) != 'not-found'/);
+    expect(block).not.toContain("ActiveState");
+    // …and it comes before the install and the start.
+    expect(at).toBeLessThan(playbook.indexOf("- name: Register cloudflared as a systemd service"));
+    expect(at).toBeLessThan(playbook.indexOf("- name: Cloudflared service running"));
+  });
+
   it("ships the Slack tokens into the container's secrets, copied-if-present", () => {
     // An enabled [slack] with a missing token refuses to start, so the token
     // files the Slack wizard saves must reach the VM under the names the
