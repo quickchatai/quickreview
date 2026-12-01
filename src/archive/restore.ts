@@ -9,7 +9,8 @@
 //     crash between an unlink and its stamp must not leave a removed file
 //     un-restored. Nothing else returns to a live path (analysis reads the
 //     archive); the legacy session-at-close copies and the ledger snapshot
-//     never do.
+//     never do. A transcript archived from outside today's sessions dir (the
+//     dir moved since) is not put back, and the restore fails naming it.
 //   - How: `<path>.restore-partial` (a name that does not end in `.jsonl`, so
 //     neither the receipt scan nor authwatch sees it), the sha256 verified
 //     against the manifest, `utimes` to the original mtime, renamed into place
@@ -70,11 +71,12 @@ export interface RestoreDeps {
   bytesPerS: number;
   signal?: AbortSignal;
   log: (msg: string, extra?: unknown) => void;
-  /** Room on the LIVE (state) mount for a file of `bytes` plus the headroom
-   * (§7.7): null = room; otherwise why not (`disk_low`, `disk_unknown`). A
-   * refusal stops the restore as a failure — nothing is written onto a mount
-   * short of its headroom. Absent = not checked (a direct test call). */
-  roomFor?: (bytes: number) => Promise<string | null>;
+  /** Room on the mount `target` is written to for a file of `bytes` plus the
+   * headroom (§7.7): null = room; otherwise why not (`disk_low`,
+   * `disk_unknown`). A refusal stops the restore as a failure — nothing is
+   * written onto a mount short of its headroom. Absent = not checked (a
+   * direct test call). */
+  roomFor?: (bytes: number, target: string) => Promise<string | null>;
   step?: StepFn;
 }
 
@@ -88,12 +90,17 @@ export interface RestoreResult {
   error: string | null;
 }
 
-/** Is this record one restore puts back? A PR transcript (never a legacy
- * copy) or a session-command payload. */
+/** Is this record a PR transcript (never a legacy copy) archived and not
+ * restored since? */
+const archivedTranscript = (r: SettledRecord): boolean =>
+  r.via === "archive" && r.kind === "transcript" && !r.legacy && r.source.endsWith(".jsonl");
+
+/** Is this record one restore puts back? A PR transcript under the sessions
+ * dir, or a session-command payload. */
 function restorable(r: SettledRecord, sessionsRel: string): boolean {
   if (r.via !== "archive") return false;
   if (r.kind === "transcript")
-    return !r.legacy && r.source.startsWith(`${sessionsRel}/`) && r.source.endsWith(".jsonl");
+    return archivedTranscript(r) && r.source.startsWith(`${sessionsRel}/`);
   return r.class === "session_commands";
 }
 
@@ -148,9 +155,15 @@ export async function restorePr(
     throw err;
   }
   const sessionsRel = relative(root, join(deps.sessionsRoot, `pr-${pr}`));
-  const want = [...settledIndex(manifest).values()].filter((r) => restorable(r, sessionsRel));
+  const settled = [...settledIndex(manifest).values()];
+  const want = settled.filter((r) => restorable(r, sessionsRel));
   const restored: RestoredFile[] = [];
-  const failed: Array<{ source: string; error: string }> = [];
+  const failed: Array<{ source: string; error: string }> = settled
+    .filter((r) => archivedTranscript(r) && !restorable(r, sessionsRel))
+    .map((r) => ({
+      source: r.source,
+      error: `archived from outside the sessions dir ${sessionsRel}/ — not put back`,
+    }));
   // Bundles are read once each, for the records wanted from them.
   const fromBundles = new Map<string, Set<string>>();
   for (const r of want)
@@ -158,7 +171,8 @@ export async function restorePr(
       (fromBundles.get(r.archive) ?? fromBundles.set(r.archive, new Set()).get(r.archive)!).add(
         r.source,
       );
-  const bundleData = new Map<string, Map<string, Buffer>>();
+  // A bundle that could not be read is not read again: its error stands.
+  const bundleData = new Map<string, Map<string, Buffer> | Error>();
   let diskStop: string | null = null;
   for (const r of want) {
     deps.signal?.throwIfAborted();
@@ -196,9 +210,9 @@ export async function restorePr(
         } else out.liveDiffers.push(r.source);
         continue;
       }
-      // Room on the live mount first (§7.7, §8.4): short of it, nothing more
-      // is written and the restore is a failure (the guard stays armed).
-      const room = deps.roomFor ? await deps.roomFor(r.bytes) : null;
+      // Room on the target's mount first (§7.7, §8.4): short of it, nothing
+      // more is written and the restore is a failure (the guard stays armed).
+      const room = deps.roomFor ? await deps.roomFor(r.bytes, target) : null;
       if (room !== null) {
         diskStop = room;
         failed.push({ source: r.source, error: `${room} — not written` });
@@ -210,13 +224,20 @@ export async function restorePr(
       if (fromBundles.has(r.archive)) {
         let records = bundleData.get(r.archive);
         if (!records) {
-          const read = await readBundleRecords(join(dir, r.archive), fromBundles.get(r.archive)!, {
-            bytesPerS: deps.bytesPerS,
-            ...(deps.signal ? { signal: deps.signal } : {}),
-          });
-          records = new Map([...read].map(([k, v]) => [k, v.data]));
+          try {
+            const read = await readBundleRecords(
+              join(dir, r.archive),
+              fromBundles.get(r.archive)!,
+              { bytesPerS: deps.bytesPerS, ...(deps.signal ? { signal: deps.signal } : {}) },
+            );
+            records = new Map([...read].map(([k, v]) => [k, v.data]));
+          } catch (err) {
+            if (deps.signal?.aborted) throw err;
+            records = err instanceof Error ? err : new Error(String(err));
+          }
           bundleData.set(r.archive, records);
         }
+        if (records instanceof Error) throw records;
         const data = records.get(r.source);
         if (!data) throw new Error(`${r.archive} holds no record for ${r.source}`);
         result = await restoreFromBytes(data, target, expect, stepOpt);

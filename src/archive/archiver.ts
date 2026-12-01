@@ -864,14 +864,18 @@ export class Archiver {
     });
   }
 
-  /** Room for a restored file of `bytes` on the LIVE (state) mount, plus the
-   * headroom (§7.7): null = room; `disk_low`, or `disk_unknown` when statfs
-   * failed — never a guess. */
-  private async liveRoomFor(bytes: number): Promise<"disk_low" | "disk_unknown" | null> {
+  /** Room for a restored file of `bytes` on the mount it is written to
+   * (`target`, or its nearest existing ancestor), plus the headroom (§7.7):
+   * null = room; `disk_low`, or `disk_unknown` when statfs failed — never a
+   * guess. */
+  private async liveRoomFor(
+    bytes: number,
+    target: string,
+  ): Promise<"disk_low" | "disk_unknown" | null> {
     const statfs = this.deps.statfs ?? ((p: string) => fsStatfs(p));
     let free: number;
     try {
-      free = await freeBytes(join(this.deps.root, "state"), statfs);
+      free = await freeBytes(target, statfs);
     } catch (err) {
       this.log(
         "archive: statfs of the live mount failed before a restored file — disk UNKNOWN",
@@ -925,7 +929,7 @@ export class Archiver {
         bytesPerS: this.policy.maxBytesPerS,
         signal: this.abort.signal,
         log: this.log,
-        roomFor: (bytes) => this.liveRoomFor(bytes),
+        roomFor: (bytes, target) => this.liveRoomFor(bytes, target),
         ...(this.deps.step ? { step: this.deps.step } : {}),
       },
       pr,
