@@ -1212,6 +1212,26 @@ describe("memory entrypoint — executed against a stub app root", () => {
     },
   );
 
+  // `prepare` journals the namespace this host re-embeds as pending; the
+  // sidecar's re-embed driver then resumes config.toml's [openviking] user
+  // (src/openviking/reembed.ts). The two must name the same namespace.
+  // MUTATION: pass `--user reviewer` to prepare again — a configured user
+  // other than reviewer is journalled as another key holder's and this fails.
+  it(
+    "journals as pending the namespace the re-embed driver resumes: config.toml's user",
+    { timeout: PROCESS_TIMEOUT_MS },
+    () => {
+      const own = (r: { calls: string[] }): string =>
+        /--user (\S+)/.exec(r.calls.find((c) => c.startsWith("openviking-reembed")) ?? "")?.[1] ??
+        "";
+      expect(own(boot(true, { cfg: { user: "ops", provision_users: ["ops", "companion"] } }))).toBe(
+        "ops",
+      );
+      // an unreadable config keeps the default user
+      expect(own(boot(true))).toBe("reviewer");
+    },
+  );
+
   // The permanent server opens config.toml's [openviking] config_file
   // (src/openviking/supervisor.ts); the boot renders, migrates and provisions
   // against that same file.
