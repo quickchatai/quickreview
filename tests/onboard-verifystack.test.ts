@@ -35,6 +35,8 @@ const exampleConfig = readFileSync(join(repoRoot, "config.example.toml"), "utf8"
 const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const PEM = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
 const API = "https://api.test";
+/** A status.json the board reads: its time and its PR list. */
+const STATUS_JSON = JSON.stringify({ written_at: "2026-08-30T12:00:00Z", prs: [] });
 
 let root: string;
 let secretsDir: string;
@@ -214,7 +216,7 @@ function harness(
     tuiRoute: {
       runner: () => async (host, argv) => {
         tuiReads.push({ host, argv });
-        return { code: 0, ...(o.tuiStatus ?? { ok: true, stdout: '{"prs":[]}', stderr: "" }) };
+        return { code: 0, ...(o.tuiStatus ?? { ok: true, stdout: STATUS_JSON, stderr: "" }) };
       },
       facts: { dockerSocketAccess: true },
       sleep: async () => undefined,
@@ -271,6 +273,26 @@ describe("the TUI's own route", () => {
     // Retried while a just-booted daemon may not have written it yet.
     expect(h.tuiReads.length).toBe(4);
     expect(result.checks.some((c) => c.name === "ping-delivery")).toBe(true);
+  });
+
+  // MUTATION: accept any JSON object in tuiRouteCheck
+  // (src/onboard/steps/tuiroute.ts) instead of parseSnapshot — this fails:
+  // the board would open on "unreachable" while this check says it reads.
+  it("is red on a status.json object the board reads as unreachable (no written_at)", async () => {
+    seedChoices({ [INGRESS_CHOICE_KEY]: "quick", topology: "local" });
+    const h = harness({
+      services: [
+        { Service: "daemon", State: "running" },
+        { Service: "memory", State: "running" },
+        { Service: "tunnel-quick", State: "running" },
+      ],
+      tuiStatus: { ok: true, stdout: '{"prs":[]}', stderr: "" },
+    });
+    const result = await h.engine.runStep(VERIFY_STACK_STEP_ID);
+    const check = result.checks.find((c) => c.name === "tui-route")!;
+    expect(check.ok).toBe(false);
+    expect(check.detail).toMatch(/not a status snapshot the board can read/);
+    expect(h.tuiReads.length).toBe(4);
   });
 });
 
