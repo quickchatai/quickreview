@@ -73,10 +73,15 @@ export function startSidecar(deps: SidecarDeps): Sidecar {
     ...(deps.readOvConf ? { readOvConf: deps.readOvConf } : {}),
   });
   embedder.start();
+  const where = `:${cfg.port} on ${deps.bindHost}`;
   const server = new OpenVikingSupervisor({
     cfg,
     log: deps.log,
     bindHost: deps.bindHost,
+    // Said when the server first answers /ready, and again after each
+    // restart: before then nothing serves (the first start waits for the
+    // embedder).
+    onReady: () => deps.log(`openviking: memory sidecar serving ${where}`),
     startGate: {
       open: () => embedder.gateOpen(),
       maxWaitMs: EMBEDDER_GATE_MAX_WAIT_MS,
@@ -85,6 +90,9 @@ export function startSidecar(deps: SidecarDeps): Sidecar {
     ...seams,
   });
   server.start();
+  deps.log(
+    `openviking: memory sidecar started — it serves ${where} for endpoint = remote daemons once the server is ready`,
+  );
   const reembed = new ReembedDriver({
     cfg,
     repoRoot: deps.repoRoot,

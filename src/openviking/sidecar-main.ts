@@ -16,6 +16,7 @@ if (!cfg.enabled) {
   setInterval(() => undefined, 1 << 30);
 } else {
   const bindHost = process.env.QCR_OPENVIKING_BIND_HOST ?? "0.0.0.0";
+  // startSidecar says when it starts, and again when the server serves.
   const sidecar = startSidecar({
     cfg,
     repoRoot: process.env.QCR_APP_ROOT ?? "/opt/qcr",
@@ -23,9 +24,6 @@ if (!cfg.enabled) {
     bindHost,
     log,
   });
-  log(
-    `openviking: memory sidecar up — serving :${cfg.port} on ${bindHost} for endpoint = remote daemons`,
-  );
   let stopping = false;
   const shutdown = (signal: string): void => {
     if (stopping) return;

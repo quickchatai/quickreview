@@ -889,6 +889,56 @@ describe("the sidecar's process tree", () => {
     await sidecar.stop();
     expect(children.map((c) => c.killed)).toEqual([["SIGTERM"], ["SIGTERM"]]);
   });
+
+  // The server's first start waits for the embedder, so "serving" at boot
+  // would be said before anything listens.
+  // MUTATION: log the serving line in startSidecar (or sidecar-main) right
+  // after the supervisors start — it lands before the server spawns and this
+  // fails.
+  it("says it serves only once the server is ready, never at boot", async () => {
+    const clock = new FakeClock();
+    const lines: string[] = [];
+    let ready = false;
+    const sidecar = startSidecar({
+      cfg: resolveOpenVikingPaths({ ...OPENVIKING_DEFAULTS }),
+      repoRoot: root,
+      secretsDir: "/nonexistent",
+      bindHost: "0.0.0.0",
+      log: (m) => lines.push(m),
+      spawn: () => new FakeChild(4000 + lines.length),
+      fetchFn: async (url) => {
+        const ok = !url.endsWith("/ready") || ready;
+        return {
+          ok,
+          status: ok ? 200 : 503,
+          json: async () => ({ version: cfg.openviking.version }),
+        };
+      },
+      exists: () => true,
+      schedule: clock.schedule,
+      readOvConf: () => RENDERED_LOCAL,
+      reembedLoad: async () => {
+        throw new Error("no re-embed in this case");
+      },
+    });
+    const serving = (): string[] => lines.filter((l) => /memory sidecar serving/.test(l));
+    expect(lines.some((l) => /memory sidecar started/.test(l))).toBe(true);
+    expect(serving()).toEqual([]);
+    await clock.fire(500); // the embedder answers
+    await clock.fire(500); // the gate opens: the server spawns
+    await clock.fire(cfg.openviking.health_interval_s * 1000);
+    await clock.fire(cfg.openviking.health_interval_s * 1000);
+    expect(serving()).toEqual([]); // up, but /ready still fails
+    ready = true;
+    await clock.fire(cfg.openviking.health_interval_s * 1000);
+    await clock.fire(cfg.openviking.health_interval_s * 1000);
+    expect(serving()).toEqual(["openviking: memory sidecar serving :1933 on 0.0.0.0"]);
+    // The entry point cannot know when that is, so it never says it.
+    expect(readFileSync(join(root, "src/openviking/sidecar-main.ts"), "utf8")).not.toMatch(
+      /serving :/,
+    );
+    await sidecar.stop();
+  });
 });
 
 // ---- the sidecar-side boot re-embed, against a COPY of a store --------------
