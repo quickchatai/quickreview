@@ -481,9 +481,9 @@ describe("what the session wrote → what the scorer reads", () => {
     };
     expect(all.review.comments).toEqual([
       { path: "a.py", start_line: 10, end_line: 10, content: "[blocker] x" },
-      // Single-line even though the session wrote start_line 18: production's
-      // posting script drops start_line, so the span never reaches GitHub.
-      { path: "a.py", start_line: 20, end_line: 20, content: "[question] y" },
+      // The span the session wrote (18-20): production posts a multi-line
+      // comment with its start_line.
+      { path: "a.py", start_line: 18, end_line: 20, content: "[question] y" },
       { path: "b.py", start_line: 3, end_line: 3, content: "[nit] z" },
     ]);
     expect(all.review.summary).toEqual({ input_tokens: 6000, output_tokens: 200 });

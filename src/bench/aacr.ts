@@ -27,7 +27,7 @@
 // credential, so the override is backed by an environment in which posting is
 // impossible rather than merely forbidden.
 
-import { commentsEnvelope, singleLineComment } from "./artifacts.js";
+import { commentsEnvelope } from "./artifacts.js";
 import { postedSeverityTag } from "@quickchatai/pi-quickreview/src/reviewrender.js";
 import type { Usage } from "@quickchatai/pi-quickreview/src/engine/roundevents.js";
 import {
@@ -1181,7 +1181,14 @@ export function toOcrResult(
       variant++;
       continue;
     }
-    out.push(singleLineComment(c.path, c.line, c.body));
+    // A multi-line comment keeps its span, as production posts it with its
+    // start_line; any other is the single line it is anchored on.
+    out.push({
+      path: c.path,
+      start_line: c.start_line ?? c.line,
+      end_line: c.line,
+      content: c.body,
+    });
   }
   const { unparseable, ...rest } = meta;
   return {
