@@ -78,9 +78,9 @@ import {
   isPinnedId,
   nameOfId,
   pinnedIdFor,
+  pinnedText,
   unpinTargetArea,
   validArea,
-  withHeaderTags,
   withoutHeaderTag,
 } from "../memory/layout.js";
 import {
@@ -1011,11 +1011,8 @@ export class OpenVikingStore implements MemoryStore {
       // Pin and unpin move the entry: into the pinned area, and
       // back to where it came from. On an entry already where the verb would
       // put it, they only fix its tag in place.
-      if (op.op === "pin" && !isPinnedId(op.id)) {
-        const area = areaOfId(op.id);
-        const tagged = area === "" ? entry.text : withHeaderTags(entry.text, { [FROM_TAG]: area });
-        return await this.move(op.id, op.expect, pinnedIdFor(op.id), withTag(tagged, PINNED_TAG));
-      }
+      if (op.op === "pin" && !isPinnedId(op.id))
+        return await this.move(op.id, op.expect, pinnedIdFor(op.id), pinnedText(op.id, entry.text));
       if (op.op === "unpin" && isPinnedId(op.id)) {
         const to = `${unpinTargetArea(entry.text)}/${nameOfId(op.id)}`;
         const body = renderEntryBody(

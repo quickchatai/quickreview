@@ -1009,11 +1009,15 @@ describe("pin proposals go to the operator", () => {
     ]);
     if (!r.ok) throw new Error(r.errors.join("; "));
     expect(r.proposed.map((p) => p.id)).toEqual(["a", "b"]);
-    // The head as delivered: the pinned texts joined by one blank line.
+    // The head as delivered: the pinned texts joined by one blank line —
+    // each proposal as pinning writes it, `#pinned` at its front.
     expect(r.pinned_chars).toBe("pinned one".length);
     expect(r.projected_chars).toBe(
-      ["pinned one", "#survey Views are thin.", "#survey Money in cents."].join("\n\n").length,
+      ["pinned one", "#pinned #survey Views are thin.", "#pinned #survey Money in cents."].join(
+        "\n\n",
+      ).length,
     );
+    expect(r.budget_unknown).toBeNull();
     expect(applied).toEqual([]);
     const file = JSON.parse(readFileSync(join(dir, "state", PIN_PROPOSALS_FILE), "utf8"));
     expect(file.entries[0]).toMatchObject({
@@ -1029,6 +1033,54 @@ describe("pin proposals go to the operator", () => {
     expect(
       parsePinProposals(JSON.stringify({ ...file, entries: [file.entries[0], hashless] })),
     ).toMatchObject({ state: "unreadable", error: expect.stringMatching(/entries\[1\]/) });
+  });
+
+  // MUTATION: price the projection with `{ ...e, pinned: true }` (the
+  // entry's current text) in proposePins — this fails.
+  it("prices a proposal as the longer text pinning puts in the head", async () => {
+    const mem = fakeMemory([
+      entry("experiences/a.md", "#survey Views are thin."),
+      entry("preferences/pinned/c.md", "pinned one", true),
+    ]);
+    const r = await engine(mem).proposePins([
+      { id: "experiences/a.md", ts: "2026-09-29 09:00:00", block: 0, why: "every view PR" },
+    ]);
+    if (!r.ok) throw new Error(r.errors.join("; "));
+    // The pin moves it out of experiences/: `from=` says where an unpin returns it.
+    expect(r.projected_chars).toBe(
+      ["pinned one", "#pinned #survey from=experiences Views are thin."].join("\n\n").length,
+    );
+  });
+
+  // MUTATION: read memory with `read()` alone in proposePins (no sweep) —
+  // this fails.
+  it("a memory read that skipped files leaves the pinned head's size unknown, never a number", async () => {
+    const entries = [entry("a", "#survey Views are thin."), entry("c", "pinned one", true)];
+    const mem = Object.assign(fakeMemory(entries), {
+      sweep: async () => ({ entries, unread: ["read viking://x/preferences/pinned/d.md: 500"] }),
+    });
+    const r = await engine(mem).proposePins([
+      { id: "a", ts: "2026-09-29 09:00:00", block: 0, why: "every view PR trips on this" },
+    ]);
+    if (!r.ok) throw new Error(r.errors.join("; "));
+    expect(r.proposed.map((p) => p.id)).toEqual(["a"]);
+    expect(r.pinned_chars).toBeNull();
+    expect(r.projected_chars).toBeNull();
+    expect(r.budget_unknown).toMatch(/could not be read.*pinned\/d\.md/);
+  });
+
+  // MUTATION: drop the `prior.state === "unreadable"` refusal in proposePins
+  // — this fails.
+  it("refuses to replace a prior proposals file that is not a proposals file", async () => {
+    const mem = fakeMemory([entry("a", "#survey Views are thin.")]);
+    const path = join(dir, "state", PIN_PROPOSALS_FILE);
+    write(path, '{"proposed_at": "2026-09-28T10:00:00Z"}\n');
+    const r = await engine(mem).proposePins([
+      { id: "a", ts: "2026-09-29 09:00:00", block: 0, why: "every view PR trips on this" },
+    ]);
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.errors.join("\n")).toMatch(/not a proposals file.*move it aside/);
+    expect(readFileSync(path, "utf8")).toBe('{"proposed_at": "2026-09-28T10:00:00Z"}\n');
   });
 
   it("refuses an unknown or already-pinned entry, a missing reason, and more than a handful", async () => {

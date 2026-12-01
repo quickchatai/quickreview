@@ -20,6 +20,7 @@
 // said. A preview never does, and never writes anything.
 import { ALL_PASSES } from "@quickchatai/pi-quickreview/src/passes.js";
 import { EXAMPLE_PROFILES, PROFILES_DIR } from "../install.js";
+import { pinnedText } from "../memory/layout.js";
 import {
   PINNED_BUDGET_CHARS,
   pinnedBudget,
@@ -679,9 +680,13 @@ export interface PinProposeResult {
   ok: true;
   proposed: PinProposal[];
   replaced: number;
-  /** Pinned-head characters now, and with every proposal pinned. */
-  pinned_chars: number;
-  projected_chars: number;
+  /** Pinned-head characters now, and with every proposal pinned (each as
+   * pinning writes it). Null when part of memory could not be read: the
+   * head's size is then unknown, never a smaller number. */
+  pinned_chars: number | null;
+  projected_chars: number | null;
+  /** Why the two sizes are unknown, or null when memory was read whole. */
+  budget_unknown: string | null;
   budget_chars: number;
 }
 
@@ -711,8 +716,19 @@ export async function proposePins(
     };
   }
   let entries: MemoryEntry[];
+  let unread: string[] = [];
   try {
-    entries = await deps.memory.read();
+    // The seam's read() skips a file it could not read, which would price a
+    // head missing that file. An engine that can say what it skipped
+    // (OpenViking's sweep) is asked that way.
+    const sweeper = deps.memory as MemoryStore & {
+      sweep?: () => Promise<{ entries: MemoryEntry[]; unread: string[] }>;
+    };
+    if (typeof sweeper.sweep === "function") {
+      ({ entries, unread } = await sweeper.sweep());
+    } else {
+      entries = await deps.memory.read();
+    }
   } catch (err) {
     return { ok: false, errors: [`reviewer memory could not be read: ${String(err)}`] };
   }
@@ -755,19 +771,30 @@ export async function proposePins(
       ],
     };
   }
+  if (prior.state === "unreadable")
+    return {
+      ok: false,
+      errors: [`${prior.error} — nothing will overwrite it; move it aside to start over`],
+    };
   const file: PinProposalsFile = { proposed_at: deps.clock().toISOString(), entries: proposed };
   deps.state.write(PIN_PROPOSALS_FILE, `${JSON.stringify(file, null, 2)}\n`);
-  const now = pinnedBudget(entries).chars;
   const keys = new Set(proposed.map(proposalKey));
+  // A proposal is priced as pinning writes it (`#pinned`, `from=<area>`).
   const projected = pinnedBudget(
-    entries.map((e) => (keys.has(proposalKey(e)) ? { ...e, pinned: true } : e)),
+    entries.map((e) =>
+      keys.has(proposalKey(e)) ? { ...e, text: pinnedText(e.id, e.text), pinned: true } : e,
+    ),
   ).chars;
+  const known = unread.length === 0;
   return {
     ok: true,
     proposed,
     replaced: prior.state === "ok" ? prior.file.entries.length : 0,
-    pinned_chars: now,
-    projected_chars: projected,
+    pinned_chars: known ? pinnedBudget(entries).chars : null,
+    projected_chars: known ? projected : null,
+    budget_unknown: known
+      ? null
+      : `part of reviewer memory could not be read (${unread[0]}${unread.length > 1 ? `, +${unread.length - 1} more` : ""}) — the pinned head may hold more than was counted`,
     budget_chars: PINNED_BUDGET_CHARS,
   };
 }
