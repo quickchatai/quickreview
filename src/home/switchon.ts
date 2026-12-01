@@ -429,8 +429,11 @@ export async function runSteps<A extends ChecklistAdapters>(
       say(line(s.id, "not on this route"));
       continue;
     }
-    // a memory "yes" given now runs even over a recorded answer
-    const answered = s.id === MEMORY_STEP_ID && r.memory === true;
+    // a memory answer given now runs even over a recorded one: a yes sets
+    // memory up, and a no tells the daemon it is off (`[openviking] enabled
+    // = false`) before runSwitchOn stops the engine, so a daemon never
+    // watches a stopped engine as a failed one
+    const answered = s.id === MEMORY_STEP_ID && r.memory !== null;
     if (s.status === "done" && !EVERY_TIME.has(s.id) && !answered) {
       say(line(s.id, "already done"));
       continue;
@@ -465,13 +468,16 @@ export async function runSwitchOn<A extends ChecklistAdapters>(
     r.progress?.(s);
   };
   const walked = await runSteps({ ...r, memory: r.answers.memory }, steps);
-  if (!walked.ok) {
-    const dry = r.dryRun();
-    return { ok: false, live: dry === null ? null : !dry, detail: walked.detail, steps };
-  }
+  // Memory the person left off is kept off whether the walk finished or not:
+  // a bring-up that started it before a later step failed must not leave it
+  // running.
   if (r.answers.memory === false) {
     const stopped = await r.stopMemory();
     say(line("memory", stopped.ok ? "kept off" : `could not be kept off: ${stopped.detail}`));
+  }
+  if (!walked.ok) {
+    const dry = r.dryRun();
+    return { ok: false, live: dry === null ? null : !dry, detail: walked.detail, steps };
   }
   const dry = r.dryRun();
   if (dry === false) {

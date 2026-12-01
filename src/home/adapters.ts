@@ -283,6 +283,9 @@ export function reviewCli(env: Readonly<Record<string, string | undefined>>, cwd
   return { execPath: process.execPath, bin: detachedEntry(), cwd, env };
 }
 
+/** This process runs inside a container (the Docker-wrapper home). */
+const inContainer = (): boolean => existsSync("/.dockerenv");
+
 export function realReviewsPort(
   env: Readonly<Record<string, string | undefined>>,
   stack: { root: string; runner: ProcessRunner },
@@ -296,7 +299,7 @@ export function realReviewsPort(
     registry: join(state, "review", "detached"),
     reportsDir: join(cwd, "reviews"),
     reviewHome: join(state, "review"),
-    snapshot: () => daemonSnapshot(stack.runner, stack.root),
+    snapshot: () => daemonSnapshot(stack.runner, stack.root, { inContainer: inContainer() }),
     qcr: qcrChild(proc),
     detach: realDetachSeams(proc),
     post: async (file) => {
@@ -321,7 +324,7 @@ export function stepAdapters(root: string, configPath: () => string) {
     host: {
       nodeVersion: process.version,
       uid: typeof process.getuid === "function" ? process.getuid() : null,
-      inContainer: existsSync("/.dockerenv"),
+      inContainer: inContainer(),
     },
     paths: { stateDir: join(root, "state"), configPath: configPath() },
     log,
@@ -449,6 +452,7 @@ export function homeOptionsFromEnv(env: Readonly<Record<string, string | undefin
         registry: join(stateHome(env), "review", "detached"),
         root,
         runner: stepRunner,
+        inContainer: inContainer(),
       }),
     }),
     model,

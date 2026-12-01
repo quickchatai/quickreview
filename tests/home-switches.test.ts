@@ -45,6 +45,8 @@ interface Machine {
   /** Everything asked of the outside world, in order. */
   log: string[];
   answers: SwitchOnAnswers[];
+  /** What switching memory on sets up besides (absent: the control says nothing). */
+  alsoSetsUp?: string | null;
 }
 
 function machine(over: Partial<Machine> = {}): Machine {
@@ -111,6 +113,7 @@ function adaptersOver(m: Machine): HomeAdapters {
   };
   const memory: MemoryControl = {
     ramCost: () => "up to 4 GB of RAM",
+    ...(m.alsoSetsUp !== undefined ? { alsoSetsUp: async () => m.alsoSetsUp ?? null } : {}),
     switchOn: async () => {
       m.log.push("memory.switchOn");
       m.memory = "on";
@@ -430,12 +433,12 @@ describe("the memory switch, on its own", () => {
     expect(h.text()).toMatch(/● Memory on/);
   });
 
-  it("switching memory never touches auto-review", async () => {
+  it("switching memory off leaves auto-review on: it only asks what is running", async () => {
     const m = machine({ auto: "on-live", memory: "on" });
     const h = await home(m, [CHOICE.switchOff]);
     await h.pi.key("alt+m");
     await drain();
-    expect(m.log).toEqual(["memory.switchOff"]);
+    expect(m.log).toEqual(["auto.running", "memory.switchOff"]);
     expect(h.text()).toMatch(/● Auto-review on · live/);
     expect(h.text()).toMatch(/○ Memory off/);
   });
@@ -445,5 +448,40 @@ describe("the memory switch, on its own", () => {
     const h = await home(m, [CHOICE.notNow]);
     expect(await h.pi.tool("home_memory")).toMatch(/nothing changed/);
     expect(m.log).toEqual([]);
+  });
+
+  // On a machine with no auto-review stack yet, memory on sets one up: the
+  // person consents to that too, so the question names it.
+  // MUTATION: drop alsoSetsUp from the memory question in switchMemory — this fails.
+  it("names what else switching it on sets up, in the one question", async () => {
+    const m = machine({
+      alsoSetsUp: "No auto-review stack runs here yet, so this sets one up first.",
+    });
+    const h = await home(m, [CHOICE.notNow]);
+    await h.pi.tool("home_memory");
+    expect(h.asked[0]!.title).toMatch(
+      /It uses up to 4 GB of RAM\. No auto-review stack runs here yet, so this sets one up first\.$/,
+    );
+    expect(m.log).toEqual([]);
+    const plain = machine({ alsoSetsUp: null });
+    const h2 = await home(plain, [CHOICE.notNow]);
+    await h2.pi.tool("home_memory");
+    expect(h2.asked[0]!.title).toMatch(/It uses up to 4 GB of RAM\.$/);
+  });
+
+  // Switching memory off restarts a running daemon so it stops using it
+  // (src/home/memory.ts): the question says so, and names the running round.
+  // MUTATION: drop the restart sentence from switchMemory's off question — this fails.
+  it("switching it off says a running auto-review restarts, and what that stops", async () => {
+    const m = machine({ auto: "on-live", memory: "on", running: known([{ pr: 12, round: 2 }]) });
+    const h = await home(m, [CHOICE.keepOn]);
+    await h.pi.tool("home_memory");
+    expect(h.asked[0]!.title).toBe(
+      "Switch memory off? What it learned is kept. Auto-review restarts so it stops using memory. A review of #12 is running and will be stopped.",
+    );
+    const off = machine({ memory: "on" });
+    const h2 = await home(off, [CHOICE.keepOn]);
+    await h2.pi.tool("home_memory");
+    expect(h2.asked[0]!.title).toBe("Switch memory off? What it learned is kept.");
   });
 });

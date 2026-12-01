@@ -39,6 +39,11 @@
 //             there, so one login's release cannot lift another's pause. When
 //             they are all gone it re-reads the (new) file and resumes. A
 //             pause file or mark left behind is lifted after 15 minutes.
+//   Change    a look that finds the stored logins different from the look
+//             before it publishes when (`login_changed_at`): the evidence
+//             that a login was written over them, which the home's label
+//             needs before it ends a pause on a refused login
+//             (src/home/autoreview.ts). Its own refreshes are `last_refresh`.
 //   Stop      `stop()` (main.ts, on SIGTERM) begins no new refresh, waits
 //             for the look in progress, so a refresh the provider answered
 //             is written, and only then drops the lock. The wait fits inside
@@ -49,6 +54,7 @@
 //             failure, and the next refresher refreshes the entry again.
 //
 // Nothing in here reads or prints a token outside the file it owns.
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, statSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { writeFileAtomic } from "./atomic.js";
@@ -56,6 +62,16 @@ import { acquireLoginLock, removeLegacyLockFile, type LoginLock } from "./lock.j
 import type { LoginRefreshFileStatus, LoginRefreshSkip } from "./types.js";
 
 export const AUTH_FILE = "auth.json";
+
+/** What a look that finds no auth.json saw. */
+const ABSENT = "absent";
+
+/** A one-way digest of the stored logins, whitespace aside: what tells one
+ * look's file from the next. Never written anywhere. */
+function loginsDigest(parsed: Record<string, unknown>): string {
+  return createHash("sha256").update(JSON.stringify(parsed)).digest("hex");
+}
+
 /** The single-instance lock. Not `${AUTH_FILE}.lock`: that is pi's (lock.ts). */
 export const LOCK_FILE = "loginrefresh.lock";
 /** Where earlier builds kept the lock: pi's proper-lockfile path, cleared at start. */
@@ -197,6 +213,10 @@ export class LoginRefresher {
   private lastError: string | null = null;
   private errorSince: string | null = null;
   private checkedAt: string | null = null;
+  /** A digest of the stored logins as the last look left them (ABSENT: no
+   * file); null before the first look. */
+  private seen: string | null = null;
+  private loginChangedAt: string | null = null;
   /** A refreshed file that could not be written yet: the rotated refresh token
    * lives only here, so the next check writes it before anything else. */
   private unsaved: string | null = null;
@@ -271,6 +291,7 @@ export class LoginRefresher {
       error_since: this.errorSince,
       paused: this.paused,
       checked_at: this.checkedAt,
+      login_changed_at: this.loginChangedAt,
       skipped: this.skipped,
     };
   }
@@ -370,6 +391,7 @@ export class LoginRefresher {
       this.expiresAt = null;
       this.provider = null;
       this.skipped = [];
+      this.saw(ABSENT);
     }
     if (this.unsaved === null && existsSync(this.auth)) {
       try {
@@ -377,6 +399,7 @@ export class LoginRefresher {
         if (typeof v !== "object" || v === null || Array.isArray(v))
           throw new Error("not an object");
         parsed = v as Record<string, unknown>;
+        this.saw(loginsDigest(parsed));
       } catch (err) {
         failures.push(`auth.json is unreadable: ${redactError(err)}`);
       }
@@ -399,6 +422,9 @@ export class LoginRefresher {
           );
           parsed[name] = { ...entry, ...fresh, type: "oauth" };
           this.lastRefresh = new Date(this.now()).toISOString();
+          // its own write is last_refresh: the next look must not take it
+          // for a login written over the file
+          this.seen = loginsDigest(parsed);
           // Persist now: the provider may have rotated the refresh token.
           const text = JSON.stringify(parsed, null, 2) + "\n";
           try {
@@ -446,6 +472,14 @@ export class LoginRefresher {
     if (failures.length > 0) this.fail(failures.join("; "));
     else this.recover();
     this.publish();
+  }
+
+  /** Note what this look found: a change from the look before it is a
+   * login written over the file. The first look has nothing to compare. */
+  private saw(digest: string): void {
+    if (this.seen !== null && this.seen !== digest)
+      this.loginChangedAt = new Date(this.now()).toISOString();
+    this.seen = digest;
   }
 
   private fail(message: string): void {
