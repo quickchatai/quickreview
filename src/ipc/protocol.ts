@@ -193,9 +193,10 @@ function wireError(x: unknown): WireError {
 /**
  * One line to one message. The version is judged FIRST, before any other field
  * is read, so a future major whose shapes differ is refused as such rather than
- * as a malformed request.
+ * as a malformed request. Null is a newer minor's event of a kind this build
+ * does not know: the reader ignores it, as the version rule promises.
  */
-export function decodeMessage(line: string): IpcMessage {
+export function decodeMessage(line: string): IpcMessage | null {
   let raw: unknown;
   try {
     raw = JSON.parse(line);
@@ -254,8 +255,10 @@ export function decodeMessage(line: string): IpcMessage {
     }
     case "event": {
       const kind = raw.kind;
-      if (!IPC_EVENT_KINDS.includes(kind as IpcEventKind))
+      if (!IPC_EVENT_KINDS.includes(kind as IpcEventKind)) {
+        if (ver.minor > IPC_PROTOCOL_MINOR && typeof kind === "string" && kind !== "") return null;
         throw new IpcError("bad_request", "`kind` is not a known event kind");
+      }
       return {
         v,
         type: "event",

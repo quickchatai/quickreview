@@ -107,6 +107,19 @@ describe("messages and the version gate", () => {
     expect(m).toMatchObject({ type: "control", kind: "steer" });
   });
 
+  // MUTATION: refuse an unknown event kind whatever the minor (src/ipc/protocol.ts) — this fails
+  it("reads a newer minor's added event kind as nothing to act on, and the same minor's as malformed", () => {
+    const event = (v: string): string =>
+      JSON.stringify({ v, type: "event", kind: "thinking", generation: 1 });
+    expect(decodeMessage(event("1.7"))).toBeNull();
+    expect(() => decodeMessage(event(IPC_VERSION))).toThrowError(
+      expect.objectContaining({ code: "bad_request" }),
+    );
+    // A newer minor's known kind is read as ever.
+    expect(decodeMessage(JSON.stringify({ v: "1.7", type: "event", kind: "done", generation: 1 })))
+      .toMatchObject({ type: "event", kind: "done" });
+  });
+
   it("types the malformed", () => {
     const code = (line: string): string => {
       try {
@@ -572,6 +585,23 @@ describe("the server", () => {
     const silent = raw();
     await silent.hangUp();
     expect(silent.isClosed()).toBe(true);
+  });
+
+  it("ignores a newer minor's added event kind and keeps the connection", async () => {
+    // MUTATION: refuse a null decode in IpcServer.onLine like a malformed line — this fails
+    cmds.set("c1", 7);
+    const cap = store.mint("c1");
+    const r = raw();
+    await r.send(hello("c1", cap));
+    await r.settle(); // hello_ok
+    await r.send(JSON.stringify({ v: "1.7", type: "event", kind: "thinking", generation: 1 }) + "\n");
+    await r.send(
+      JSON.stringify({ v: "1.7", type: "request", id: "9", op: "echo", generation: 1 }) + "\n",
+    );
+    await r.settle();
+    expect(r.isClosed()).toBe(false);
+    expect(JSON.parse(r.lines.at(-1)!)).toMatchObject({ type: "response", id: "9", ok: true });
+    expect(events).toEqual([]);
   });
 
   it("refuses an unknown major version on the wire", async () => {

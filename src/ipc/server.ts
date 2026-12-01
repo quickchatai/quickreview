@@ -198,7 +198,7 @@ export class IpcServer {
   }
 
   private onLine(conn: Conn, line: string): void {
-    let msg: IpcMessage;
+    let msg: IpcMessage | null;
     try {
       msg = decodeMessage(line);
     } catch (e) {
@@ -206,13 +206,15 @@ export class IpcServer {
       return;
     }
     if (conn.hello === null) {
-      if (msg.type !== "hello") {
+      if (msg?.type !== "hello") {
         this.refuse(conn, new IpcError("no_hello", "the first message must be a hello"));
         return;
       }
       this.onHello(conn, msg);
       return;
     }
+    // A newer minor's addition this build does not know: ignored.
+    if (msg === null) return;
     if (msg.type === "request") {
       void this.onRequest(conn, msg);
     } else if (msg.type === "event") {
