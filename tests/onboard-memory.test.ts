@@ -1509,3 +1509,25 @@ describe("the secrets dir is the one the compose bring-up mounts", () => {
     }
   });
 });
+
+describe("the key file stays out of the shared login mount", () => {
+  it("refuses a key file inside the host login dir the project .env mounts into the daemon", async () => {
+    // MUTATION: drop the QCR_PI_LOGIN_DIR mount from daemonMounts — this fails.
+    const loginDir = join(root, "pi-agent");
+    writeFileSync(join(dirname(stateDir), ".env"), `QCR_PI_LOGIN_DIR=${loginDir}\n`);
+    const pin = join(loginDir, "keys.env");
+    const result = await runStep(
+      engineWith(fakeServer().fetchFn, { keysFile: undefined, env: { QCR_OPENVIKING_KEYS: pin } }),
+    );
+    expect(result.ok).toBe(false);
+    expect(detailOf(result, "key-file-location")?.detail).toContain(loginDir);
+    expect(existsSync(pin)).toBe(false);
+    expect(existsSync(join(secretsDir, ROOT_KEY_FILE))).toBe(false);
+  });
+
+  it("a named login volume is no host directory, so the key file's home is not refused", async () => {
+    writeFileSync(join(dirname(stateDir), ".env"), "QCR_PI_LOGIN_DIR=qcr-login\n");
+    const result = await runStep(engineWith(fakeServer().fetchFn));
+    expect(result.failures).toEqual([]);
+  });
+});

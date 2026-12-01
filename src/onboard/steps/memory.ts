@@ -22,8 +22,9 @@
 // so the key file must never sit inside it. Its documented home is the
 // operator home, outside every mounted dir; `resolveKeysFile` refuses any
 // layout that would put it inside a dir the container mounts anyway (the
-// secrets dir, the config home, the live config's directory, the checkout —
-// `keysFileConfinement`), rather than writing a key into a mounted directory.
+// secrets dir, the config home, the live config's directory, the checkout,
+// the shared login dir — `keysFileConfinement`), rather than writing a key
+// into a mounted directory.
 //
 // IDEMPOTENT BY CONSTRUCTION. An existing key is left exactly alone: minting
 // asks the server for the key a user ALREADY has instead of issuing a second
@@ -86,13 +87,15 @@ import { configMountOf, MEMORY_HOST, memoryEndpointPatch } from "./bringup.js";
 import {
   MEMORY_SERVICE,
   interviewConfigPath,
+  readEnvText,
   readTextOrNull,
   rootOf,
   secretsDirFor,
   writeAtomic,
 } from "./compose.js";
 import { assertNoDryRunEdit, patchToml, type TomlEdit } from "./configfill.js";
-import { readTomlKey } from "./ingress.js";
+import { readEnvKey, readTomlKey } from "./ingress.js";
+import { PI_LOGIN_DIR_ENV } from "./loginshare.js";
 import { topologyOf } from "./topology.js";
 import { remoteFactsFor, stackTransportFor, type TransportOptions } from "./transport.js";
 import type { CheckResult, OnboardingStep, StepContext, StepReport } from "../engine.js";
@@ -304,9 +307,10 @@ export function resolveKeysFile(
  * Is a key file at `path` confined — outside EVERY directory the daemon
  * container mounts? Those are the secrets dir, the install's config home,
  * and whatever the caller adds: bring-up mounts the directory of
- * the live config.toml (wherever `QCR_CONFIG` points, `configMountOf`) and the
- * whole checkout (read-write, at /opt/quickreview/sandbox). A key file inside
- * any of them is one `cat` away from every review session.
+ * the live config.toml (wherever `QCR_CONFIG` points, `configMountOf`), the
+ * whole checkout (read-write, at /opt/quickreview/sandbox) and the host login
+ * dir the project `.env` shares (`QCR_PI_LOGIN_DIR`). A key file inside any of
+ * them is one `cat` away from every review session.
  */
 export function keysFileConfinement(
   path: string,
@@ -712,7 +716,7 @@ function resolvePaths(opts: MemoryStepOptions, ctx: StepContext): Resolved {
   const secretsDir = opts.secretsDir
     ? resolve(opts.secretsDir)
     : secretsDirFor(ctx.adapters, ctx.choices, { ...env, HOME: home });
-  const mounted = daemonMounts(ctx);
+  const mounted = daemonMounts(ctx, home);
   const keys = opts.keysFile
     ? keysFileConfinement(resolve(opts.keysFile), secretsDir, env, home, mounted)
     : resolveKeysFile(secretsDir, env, home, mounted);
@@ -726,9 +730,24 @@ function resolvePaths(opts: MemoryStepOptions, ctx: StepContext): Resolved {
 
 /** The host dirs bring-up mounts into the daemon container besides the
  * secrets dir and the config home: the live config's directory
- * (`configMountOf`) and the checkout. */
-function daemonMounts(ctx: StepContext): string[] {
-  return [configMountOf(ctx.adapters.paths.configPath).dir, rootOf(ctx.adapters)];
+ * (`configMountOf`), the checkout, and the host login dir the project `.env`
+ * shares with the daemon (`QCR_PI_LOGIN_DIR`, mounted at /opt/qcr/login). */
+function daemonMounts(ctx: StepContext, home: string): string[] {
+  const root = rootOf(ctx.adapters);
+  const login = loginMountOf(root, home);
+  return [configMountOf(ctx.adapters.paths.configPath).dir, root, ...(login ? [login] : [])];
+}
+
+/** The host directory `QCR_PI_LOGIN_DIR` in the project `.env` names, read as
+ * Compose reads a volume source: an absolute path, `~`, or a path starting
+ * with `.` (against the project dir) is a bind mount; anything else (unset,
+ * or a name) is a named volume, no host directory. */
+function loginMountOf(root: string, home: string): string | null {
+  const raw = (readEnvKey(readEnvText(root), PI_LOGIN_DIR_ENV) ?? "").trim();
+  if (raw.startsWith("/")) return raw;
+  if (raw === "~" || raw.startsWith("~/")) return join(home, raw.slice(1));
+  if (raw.startsWith(".")) return resolve(root, raw);
+  return null;
 }
 
 /**
