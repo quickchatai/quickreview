@@ -61,6 +61,11 @@ export function effectiveInventoryPath(root: string, env: NodeJS.ProcessEnv = pr
   );
 }
 
+/** The memory sidecar's container on the VM: the tracked group_vars'
+ * `memory_container_name`, which an inventory host var may override (a test
+ * holds the two equal). */
+export const DEPLOY_MEMORY_CONTAINER = "quickreview-memory";
+
 export const DEPLOY_SCRIPT_REL = "scripts/deploy.sh";
 
 export function deployScriptPath(root: string): string {

@@ -33,7 +33,12 @@ import {
   type StepContext,
 } from "../src/onboard/engine.js";
 import type { StreamRunner } from "../src/onboard/steps/compose.js";
-import { deployArgv, deployCommandLine, deployScriptPath } from "../src/onboard/steps/deploysh.js";
+import {
+  DEPLOY_MEMORY_CONTAINER,
+  deployArgv,
+  deployCommandLine,
+  deployScriptPath,
+} from "../src/onboard/steps/deploysh.js";
 import { GO_LIVE_CONFIRMATION, GO_LIVE_STEP_ID, goLiveStep } from "../src/onboard/steps/golive.js";
 import { SECRET_FILES } from "../src/onboard/steps/githubapp.js";
 import { INGRESS_CHOICE_KEY, setTomlKey } from "../src/onboard/steps/ingress.js";
@@ -313,6 +318,16 @@ describe("the inventory is filled from the interview", () => {
     );
     const line = /^cloudflared_enabled:\s*(\S+)\s*$/m.exec(groupVars);
     expect(line?.[1]).toBe(String(GROUP_VARS_CLOUDFLARED_ENABLED));
+  });
+
+  it("the memory sidecar's container name is the tracked group_vars value", () => {
+    const groupVars = readFileSync(
+      join(repoRoot, "deploy", "ansible", "group_vars", "all.yml"),
+      "utf8",
+    );
+    // MUTATION: change DEPLOY_MEMORY_CONTAINER in deploysh.ts — this fails.
+    const line = /^memory_container_name:\s*(\S+)\s*$/m.exec(groupVars);
+    expect(line?.[1]).toBe(DEPLOY_MEMORY_CONTAINER);
   });
 
   it("only the named tunnel means cloudflared on the server; the others stay selectable and say what they mean", () => {

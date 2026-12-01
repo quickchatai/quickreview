@@ -49,6 +49,7 @@ import {
   type StreamRunner,
 } from "./compose.js";
 import {
+  DEPLOY_MEMORY_CONTAINER,
   effectiveInventoryPath,
   deployArgv,
   deployCommandLine,
@@ -239,9 +240,6 @@ function psRows(stdout: string): Array<{ name: string; rest: string }> {
       return cut < 0 ? { name: l, rest: "" } : { name: l.slice(0, cut), rest: l.slice(cut).trim() };
     });
 }
-
-/** deploy.sh's default `memory_container_name` for the VM sidecar. */
-const DEPLOY_MEMORY_CONTAINER = "quickreview-memory";
 
 function sshTransport(ctx: StepContext, opts: TransportOptions): StackTransport {
   const root = rootOf(ctx.adapters);

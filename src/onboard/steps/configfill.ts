@@ -77,6 +77,7 @@ import {
 } from "../engine.js";
 import { deliverConfigChange, configDeliveryChecks } from "./configdelivery.js";
 import type { TransportOptions } from "./transport.js";
+import { DEPLOY_MEMORY_CONTAINER } from "./deploysh.js";
 import { BARE_HOSTNAME_RE, CONTAINER_STATE_DIR, readTomlKey, secretsDirFor } from "./ingress.js";
 import { SSH_ALIAS_RE, topologyOf, type Topology } from "./topology.js";
 
@@ -97,9 +98,50 @@ export interface TomlEdit {
   value: string;
 }
 
-// A header may carry a trailing comment (`[tui] # mine` is legal TOML, and the
-// ingress reader accepts it) — missing one would append a duplicate table.
-const HEADER_RE = /^\s*\[([^\]]+)\]\s*(?:#.*)?$/;
+/** A bare TOML key: written as is in a canonical table name. */
+const BARE_KEY_RE = /^[A-Za-z0-9_-]+$/;
+
+/**
+ * The table a header line opens, canonical: its dotted key parsed the way the
+ * loader parses it, so `["tui"]`, `[ tui ]` and `[slack . "policy"]` name the
+ * same tables as `[tui]` and `[slack.policy]` (a missed spelling would append
+ * a duplicate table). A part that is not a bare key stays quoted, so `["a.b"]`
+ * is not `[a.b]`. An array-of-tables header (`[[x]]`) opens `[[x]]`, which no
+ * edit names. A trailing comment is legal (`[tui] # mine`). null when the line
+ * is not a header.
+ */
+function tableHeader(line: string): string | null {
+  const open = /^\s*\[(\[?)/.exec(line);
+  if (!open) return null;
+  const array = open[1] === "[";
+  let i = open[0].length;
+  for (; i < line.length && line[i] !== "]"; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      for (i++; i < line.length && line[i] !== '"'; i++) if (line[i] === "\\") i++;
+    } else if (ch === "'") {
+      const end = line.indexOf("'", i + 1);
+      if (end < 0) return null;
+      i = end;
+    }
+  }
+  const close = array ? /^\]\]\s*(?:#.*)?$/ : /^\]\s*(?:#.*)?$/;
+  if (!close.test(line.slice(i))) return null;
+  const path: string[] = [];
+  try {
+    let node: unknown = parseToml(`${line.slice(open[0].length, i)} = 0`);
+    while (typeof node === "object" && node !== null) {
+      const keys = Object.keys(node);
+      if (keys.length !== 1) return null;
+      path.push(keys[0]!);
+      node = (node as Record<string, unknown>)[keys[0]!];
+    }
+  } catch {
+    return null;
+  }
+  const name = path.map((p) => (BARE_KEY_RE.test(p) ? p : JSON.stringify(p))).join(".");
+  return array ? `[[${name}]]` : name;
+}
 
 /** A TOML basic string. JSON's escape set is a subset of TOML's, so a hostile
  * answer (quotes, backslashes, newlines) can never break out of the value. */
@@ -138,8 +180,7 @@ function sectionAt(lines: string[]): string[] {
       if (splitTail(continuation) !== null) continuation = null;
       continue;
     }
-    const m = HEADER_RE.exec(bare(line));
-    if (m) cur = m[1]!.trim();
+    cur = tableHeader(bare(line)) ?? cur;
     out.push(cur);
     const assignment = /^\s*(?:"(?:[^"\\]|\\.)*"|'[^']*'|[A-Za-z0-9_-]+)\s*=\s*(.*)$/.exec(
       bare(line),
@@ -538,6 +579,16 @@ function tuiTargetFor(topology: string): "local" | "ssh" {
 /** The release image's state dir inside the compose daemon container (the
  * `qcr-state` volume), where the local TUI reads status.json. */
 const LOCAL_TUI_STATE_DIR = CONTAINER_STATE_DIR;
+/** The bundled Compose project's daemon and memory containers. */
+const LOCAL_TUI_CONTAINER = "quickreview-daemon-1";
+const LOCAL_TUI_MEMORY_CONTAINER = "quickreview-memory-1";
+
+/** Whether the existing config still carries the daemon container this step
+ * writes for the local route: it was filled there, and its sudo_docker is the
+ * local fill's too, not an operator's choice. */
+function filledForLocal(existing: Config | undefined): boolean {
+  return existing?.tui.container === LOCAL_TUI_CONTAINER;
+}
 
 export const DERIVABLES: readonly Derivable[] = [
   {
@@ -613,47 +664,36 @@ export const DERIVABLES: readonly Derivable[] = [
     stable: false,
     holds: () => null,
   },
+  // The three cascades below are the loader's: an absent key follows its
+  // source, and an explicit one is a supported override (the template says
+  // when to uncomment it). Neither is a fault, so none of them is checked.
   {
     id: "eod_timezone",
     path: "[eod] timezone",
     explain:
-      "the end-of-day sweep runs on the [ops] timezone — the cascade means you state your day once",
+      "the end-of-day sweep runs on the [ops] timezone unless [eod] timezone overrides it — the cascade means you state your day once",
     write: () => null,
-    stable: true,
-    holds: (cfg) =>
-      cfg.eod.timezone === cfg.ops.timezone
-        ? null
-        : `[eod] timezone "${cfg.eod.timezone}" no longer follows [ops] "${cfg.ops.timezone}"`,
+    stable: false,
+    holds: () => null,
   },
   {
     id: "slack_policy_timezone",
     path: "[slack.policy] timezone",
-    explain: "the Slack day caps run on the [ops] timezone by the same cascade",
+    explain:
+      "the Slack day caps run on the [ops] timezone by the same cascade, unless [slack.policy] timezone overrides it",
     write: () => null,
-    stable: true,
-    holds: (cfg) =>
-      cfg.slack.policy.timezone === cfg.ops.timezone
-        ? null
-        : `[slack.policy] timezone "${cfg.slack.policy.timezone}" no longer follows [ops] "${cfg.ops.timezone}"`,
+    stable: false,
+    holds: () => null,
   },
   {
     id: "backfill_identity",
     path: "[backfill] *",
     explain:
-      "the history importer's identity and labels cascade off [github] — never a second copy to keep in sync",
+      "the history importer's identity and labels cascade off [github] — never a second copy to keep in sync; a key set in " +
+      "[backfill] overrides its cascade (a renamed label or another identity)",
     write: () => null,
-    stable: true,
-    holds: (cfg, f) => {
-      if (cfg.backfill.bot_login !== cfg.github.bot_login)
-        return "[backfill] bot_login no longer follows [github] bot_login";
-      // The actor is the App slug; the own-account route has no App, and the
-      // loader decides what stands in for it there.
-      if (f.github_auth !== "user" && cfg.backfill.bot_actor !== cfg.github.app_slug)
-        return "[backfill] bot_actor no longer follows [github] app_slug";
-      if (cfg.backfill.trigger_label !== cfg.github.trigger_label)
-        return "[backfill] trigger_label no longer follows [github] trigger_label";
-      return null;
-    },
+    stable: false,
+    holds: () => null,
   },
   {
     id: "sink_kind",
@@ -683,16 +723,24 @@ export const DERIVABLES: readonly Derivable[] = [
         : null;
     },
   },
+  // The four [tui] keys below get local values on the local route. On the VM
+  // route, a value this step wrote for the local route (the config was filled
+  // there before the topology switched) goes back to what the VM deploy runs;
+  // an operator's own value stays.
   {
     id: "tui_container",
     path: "[tui] container",
     explain:
-      "the bundled local Compose project runs service daemon as quickreview-daemon-1; preserve an operator's custom container",
+      `the bundled local Compose project runs service daemon as ${LOCAL_TUI_CONTAINER}; the VM deploy runs ${TUI_DEFAULTS.container}; ` +
+      "preserve an operator's custom container",
     write: (f, fresh, existing) =>
-      fillTopology(f.topology) === "local" &&
-      (fresh || existing?.tui.container === TUI_DEFAULTS.container)
-        ? { section: "tui", key: "container", value: tomlString("quickreview-daemon-1") }
-        : null,
+      fillTopology(f.topology) === "local"
+        ? fresh || existing?.tui.container === TUI_DEFAULTS.container
+          ? { section: "tui", key: "container", value: tomlString(LOCAL_TUI_CONTAINER) }
+          : null
+        : filledForLocal(existing)
+          ? { section: "tui", key: "container", value: tomlString(TUI_DEFAULTS.container) }
+          : null,
     stable: false,
     holds: () => null,
   },
@@ -700,12 +748,20 @@ export const DERIVABLES: readonly Derivable[] = [
     id: "tui_memory_container",
     path: "[tui] memory_container",
     explain:
-      "the bundled local Compose project runs the memory sidecar as quickreview-memory-1, where the memory forward must relay; preserve an operator's custom container",
+      `the bundled local Compose project runs the memory sidecar as ${LOCAL_TUI_MEMORY_CONTAINER}, where the memory forward must relay; ` +
+      `the VM deploy runs it as ${DEPLOY_MEMORY_CONTAINER}; preserve an operator's custom container`,
     write: (f, fresh, existing) =>
-      fillTopology(f.topology) === "local" &&
-      (fresh || (existing?.tui.memory_container ?? "") === "")
-        ? { section: "tui", key: "memory_container", value: tomlString("quickreview-memory-1") }
-        : null,
+      fillTopology(f.topology) === "local"
+        ? fresh || (existing?.tui.memory_container ?? "") === ""
+          ? {
+              section: "tui",
+              key: "memory_container",
+              value: tomlString(LOCAL_TUI_MEMORY_CONTAINER),
+            }
+          : null
+        : existing?.tui.memory_container === LOCAL_TUI_MEMORY_CONTAINER
+          ? { section: "tui", key: "memory_container", value: tomlString(DEPLOY_MEMORY_CONTAINER) }
+          : null,
     stable: false,
     holds: () => null,
   },
@@ -716,10 +772,17 @@ export const DERIVABLES: readonly Derivable[] = [
       `on this machine the TUI reads status.json inside the daemon container, where the release image keeps its state (${LOCAL_TUI_STATE_DIR}, ` +
       "the compose state volume) — the shipped default is the VM host's path; preserve an operator's custom path",
     write: (f, fresh, existing) =>
-      fillTopology(f.topology) === "local" &&
-      (fresh || existing?.tui.remote_state_dir === TUI_DEFAULTS.remote_state_dir)
-        ? { section: "tui", key: "remote_state_dir", value: tomlString(LOCAL_TUI_STATE_DIR) }
-        : null,
+      fillTopology(f.topology) === "local"
+        ? fresh || existing?.tui.remote_state_dir === TUI_DEFAULTS.remote_state_dir
+          ? { section: "tui", key: "remote_state_dir", value: tomlString(LOCAL_TUI_STATE_DIR) }
+          : null
+        : existing?.tui.remote_state_dir === LOCAL_TUI_STATE_DIR
+          ? {
+              section: "tui",
+              key: "remote_state_dir",
+              value: tomlString(TUI_DEFAULTS.remote_state_dir),
+            }
+          : null,
     stable: false,
     holds: () => null,
   },
@@ -730,10 +793,13 @@ export const DERIVABLES: readonly Derivable[] = [
       "off on this machine: the wizard's own bring-up drives docker without sudo, so the TUI does too (a sudo password " +
       "prompt behind the TUI's screen can only fail); on the VM route sudo stays the shipped default",
     write: (f, fresh, existing) =>
-      fillTopology(f.topology) === "local" &&
-      (fresh || existing?.tui.sudo_docker === TUI_DEFAULTS.sudo_docker)
-        ? { section: "tui", key: "sudo_docker", value: "false" }
-        : null,
+      fillTopology(f.topology) === "local"
+        ? fresh || existing?.tui.sudo_docker === TUI_DEFAULTS.sudo_docker
+          ? { section: "tui", key: "sudo_docker", value: "false" }
+          : null
+        : filledForLocal(existing) && existing?.tui.sudo_docker !== TUI_DEFAULTS.sudo_docker
+          ? { section: "tui", key: "sudo_docker", value: String(TUI_DEFAULTS.sudo_docker) }
+          : null,
     stable: false,
     holds: () => null,
   },

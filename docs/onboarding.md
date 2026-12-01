@@ -452,7 +452,9 @@ when your ingress does not assign one itself.
 Derived, never asked: the bot login (`<app_slug>[bot]`), the clone directory,
 the secrets directory, the end-of-day and Slack timezones (they cascade off
 `[ops] timezone`, so you state your day once), the backfill identity, the defect
-sink, the companion's repo dir, and the escalation-mention fallback.
+sink, the companion's repo dir, and the escalation-mention fallback. A cascade is
+a default: a timezone you set in `[eod]` or `[slack.policy]`, or a `[backfill]`
+key, is yours, and the step neither rewrites nor flags it.
 
 Three properties worth knowing:
 
