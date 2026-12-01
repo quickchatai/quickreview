@@ -1301,7 +1301,9 @@ export class OpenVikingStore implements MemoryStore {
    * source holding other bytes, a re-read that fails), NOTHING is undone: two
    * live copies are recoverable by hand, and retiring the only live one is
    * not. (A copy write whose answer was lost is read back the same way —
-   * `createExact`.)
+   * `createExact`.) A destination the server answered already held the
+   * copy's exact bytes (`unchanged`) is not this move's copy, so a failed
+   * move never undoes it: it stays as it was.
    */
   private async move(
     from: string,
@@ -1372,13 +1374,15 @@ export class OpenVikingStore implements MemoryStore {
           `again and retire the copy that should not stay`,
       };
     }
-    const undone = await this.unplaceCopy(toUri, content, from);
+    const undone = placed.wrote ? await this.unplaceCopy(toUri, content, from) : "kept";
     const left =
       undone === "landed"
         ? ""
-        : undone === "absent"
-          ? ` — and the new copy at ${to} could not be turned back into a pointer: retire it`
-          : ` — the rollback outcome at ${to} is unknown; re-read it before deciding whether to retire a copy`;
+        : undone === "kept"
+          ? ` — ${to} already held these bytes before this move and is left as it was`
+          : undone === "absent"
+            ? ` — and the new copy at ${to} could not be turned back into a pointer: retire it`
+            : ` — the rollback outcome at ${to} is unknown; re-read it before deciding whether to retire a copy`;
     if (!res.ok && res.conflict)
       return {
         ok: false,
@@ -1415,11 +1419,13 @@ export class OpenVikingStore implements MemoryStore {
    * entry moving back to where it once was, or the pointer a failed move left
    * behind: the stub is only a pointer, and it is replaced under its own
    * hash). A write whose answer was lost is read back: landed if the bytes
-   * are there. Makes the area directory once if it is missing. */
+   * are there. Makes the area directory once if it is missing. `wrote` is
+   * false when the server answered that `uri` already held these bytes
+   * (`unchanged`): the copy there is not this call's. */
   private async createExact(
     uri: string,
     content: string,
-  ): Promise<{ ok: true } | { ok: false; message: string }> {
+  ): Promise<{ ok: true; wrote: boolean } | { ok: false; message: string }> {
     const dir = parentOf(uri);
     let precondition: BatchWritePrecondition = { kind: "create_if_absent" };
     for (let attempt = 0; attempt < 3; attempt += 1) {
@@ -1428,7 +1434,8 @@ export class OpenVikingStore implements MemoryStore {
         operations: [{ uri, content, precondition }],
         wait: false,
       });
-      if (res.ok && batchWriteLanded(res.result, uri)) return { ok: true };
+      if (res.ok && batchWriteLanded(res.result, uri))
+        return { ok: true, wrote: !res.result.unchanged.includes(uri) };
       if (
         !res.ok &&
         precondition.kind === "create_if_absent" &&
@@ -1451,7 +1458,7 @@ export class OpenVikingStore implements MemoryStore {
         return { ok: false, message: `memory write failed: ${res.message}` };
       // An answer that proves nothing: the copy may have landed anyway.
       const there = await this.client.readContent(uri);
-      if (there.ok && there.result === content) return { ok: true };
+      if (there.ok && there.result === content) return { ok: true, wrote: true };
       return {
         ok: false,
         message: `memory write failed: ${res.ok ? `the server accepted the batch without writing ${uri}` : res.message}`,
@@ -1569,6 +1576,9 @@ export class OpenVikingStore implements MemoryStore {
     // Phase 1 — every new copy, one batch per destination directory.
     const moves = valid.filter((it) => it.to !== undefined);
     const placed = new Set<string>();
+    /** Moves whose destination the server answered already held the copy's
+     * bytes (`unchanged`): the copy there is not theirs to undo. */
+    const found = new Set<string>();
     for (const [root, group] of groupBy(moves, (it) => parentOf(this.uriOf(it.to!)))) {
       for (const chunk of chunks(group, BATCH_MAX_OPERATIONS)) {
         const out = await this.batchWithArea(
@@ -1585,8 +1595,11 @@ export class OpenVikingStore implements MemoryStore {
         batches.push({ root, ops: chunk.length, ok: out.ok, message: out.message });
         const unsure: RelocateItem[] = [];
         for (const it of chunk) {
-          if (out.landed.has(this.uriOf(it.to!))) placed.add(it.id);
-          else if (out.refused) fail(it, out.message);
+          const to = this.uriOf(it.to!);
+          if (out.landed.has(to)) {
+            placed.add(it.id);
+            if (out.unchanged.has(to)) found.add(it.id);
+          } else if (out.refused) fail(it, out.message);
           else unsure.push(it);
         }
         // An answer that proves nothing: a copy that is there byte for byte
@@ -1604,6 +1617,10 @@ export class OpenVikingStore implements MemoryStore {
     // not there would leave the entry's bytes nowhere live.
     const sources = valid.filter((it) => it.to === undefined || placed.has(it.id));
     const unplace: RelocateItem[] = [];
+    /** A move whose copy is its own to undo: not a destination that held
+     * the bytes, live, before it (`toLive`, or answered `unchanged`). */
+    const ownCopy = (it: RelocateItem): boolean =>
+      it.to !== undefined && !it.toLive && !found.has(it.id);
     for (const [root, group] of groupBy(sources, (it) => parentOf(this.uriOf(it.id)))) {
       for (const chunk of chunks(group, BATCH_MAX_OPERATIONS)) {
         const wrote = (it: RelocateItem): string =>
@@ -1624,7 +1641,7 @@ export class OpenVikingStore implements MemoryStore {
           if (out.landed.has(this.uriOf(it.id))) done(it);
           else if (out.refused) {
             fail(it, out.message);
-            if (it.to !== undefined && !it.toLive) unplace.push(it);
+            if (ownCopy(it)) unplace.push(it);
           } else unsure.push(it);
         }
         // The batch may have committed after its answer was lost: read each
@@ -1637,7 +1654,7 @@ export class OpenVikingStore implements MemoryStore {
             done(it, ` (its answer was lost — ${why}; a re-read confirmed it)`);
           else if (outcome === "absent") {
             fail(it, `${why} — nothing written`);
-            if (it.to !== undefined && !it.toLive) unplace.push(it);
+            if (ownCopy(it)) unplace.push(it);
           } else
             fail(
               it,
@@ -1653,8 +1670,8 @@ export class OpenVikingStore implements MemoryStore {
     // copy becomes a `#moved` pointer back at the source (retired, so no
     // reader shows it; a pointer, so a re-run may write over it), and the
     // source stays the one live copy. A destination that held the bytes,
-    // live, before the move (`toLive`) was never this move's copy and is
-    // left as it was.
+    // live, before the move (`toLive`, or a copy the server answered
+    // `unchanged`) was never this move's copy and is left as it was.
     for (const [root, group] of groupBy(unplace, (it) => parentOf(this.uriOf(it.to!)))) {
       for (const chunk of chunks(group, BATCH_MAX_OPERATIONS)) {
         const out = await this.batchWithArea(
@@ -1891,10 +1908,11 @@ export class OpenVikingStore implements MemoryStore {
 
   /** One batch-write under `root`, making the directory once if it is
    * missing. `landed` = the URIs the server wrote or already held byte for
-   * byte. `refused` = PROVEN that nothing in the batch was written: a
-   * precondition refusal (checked before the first write) or a root that does
-   * not exist. Any other failure proves nothing — the batch may have
-   * committed after its answer was lost — and the caller reads back. */
+   * byte; `unchanged` = the ones it already held. `refused` = PROVEN that
+   * nothing in the batch was written: a precondition refusal (checked before
+   * the first write) or a root that does not exist. Any other failure proves
+   * nothing — the batch may have committed after its answer was lost — and
+   * the caller reads back. */
   private async batchWithArea(
     root: string,
     operations: BatchWriteOperation[],
@@ -1906,6 +1924,7 @@ export class OpenVikingStore implements MemoryStore {
     conflict: boolean;
     message: string;
     landed: Set<string>;
+    unchanged: Set<string>;
   }> {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const res = await this.client.batchWrite({ root_uri: root, operations, wait: false });
@@ -1919,6 +1938,7 @@ export class OpenVikingStore implements MemoryStore {
           conflict: false,
           message: `${landed.size}/${operations.length} written under ${root}`,
           landed,
+          unchanged: new Set([...landed].filter((uri) => res.result.unchanged.includes(uri))),
         };
       }
       if (attempt === 0 && (await this.madeMissingArea(res.code, root))) continue;
@@ -1930,6 +1950,7 @@ export class OpenVikingStore implements MemoryStore {
           ? `refused under ${root}: an entry changed since the plan read it, or a destination already holds other bytes — nothing in this batch was written; plan again and re-run`
           : `memory write failed under ${root}: ${res.message}`,
         landed: new Set(),
+        unchanged: new Set(),
       };
     }
     return {
@@ -1938,6 +1959,7 @@ export class OpenVikingStore implements MemoryStore {
       conflict: false,
       message: `memory write failed: could not create ${root}`,
       landed: new Set(),
+      unchanged: new Set(),
     };
   }
 

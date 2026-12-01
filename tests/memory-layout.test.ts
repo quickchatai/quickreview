@@ -772,6 +772,37 @@ describe("pin and unpin MOVE an entry through the one seam", () => {
     },
   );
 
+  // A pinned copy a half-finished earlier pin left live is not this pin's
+  // copy: when its stub is refused, the copy stays as it was.
+  // MUTATION: undo the copy whatever createExact found — the server's
+  // `unchanged` copy becomes a stub and leaves the head.
+  it("a refused pin never turns a pinned copy that was already there into a stub", async () => {
+    const server = new OvServer();
+    const source = `${ROOT}/experiences/20260901T000000-l.md`;
+    const pinned = `${ROOT}/preferences/pinned/20260901T000000-l.md`;
+    seed(server, [
+      ["experiences/20260901T000000-l.md", "#refuted lesson"],
+      ["preferences/pinned/20260901T000000-l.md", "#pinned #refuted from=experiences lesson"],
+    ]);
+    const { store } = wire(server);
+    const entry = (await store.read()).find((e) => e.id === "experiences/20260901T000000-l.md")!;
+    // The source is edited between the copy and the stub.
+    const racing: HttpFetch = async (url, init) => {
+      const res = await server.fetch(url, init);
+      if (batchRoot(url, init.body) === `${ROOT}/preferences/pinned`)
+        server.files.set(source, "#refuted lesson, edited\n");
+      return res;
+    };
+    const res = await storeOver(racing).apply({ op: "pin", ...refOf(entry) });
+    expect(res.ok).toBe(false);
+    expect(res.message).toMatch(/nothing moved/);
+    expect(res.message).toMatch(/already held these bytes/);
+    expect(server.files.get(pinned)).toBe("#pinned #refuted from=experiences lesson\n");
+    expect((await store.pinnedSweep()).entries.map((e) => e.id)).toEqual([
+      "preferences/pinned/20260901T000000-l.md",
+    ]);
+  });
+
   it("a stub write that LANDED but lost its answer is a finished move — never a second retirement", async () => {
     const server = new OvServer();
     seed(server, [["experiences/20260901T000000-l.md", "#refuted lesson"]]);
@@ -1728,6 +1759,33 @@ describe("qcr memory relayout --apply", () => {
       toLive: true,
     });
     // A writer edits the SOURCE after the plan read it: its stub is refused.
+    server.files.set(`${ROOT}/experiences/x.md`, `${words} (edited)\n`);
+    const report = await store.relocate(relocateItemsOf(plan));
+    expect(report.results.every((r) => !r.ok)).toBe(true);
+    expect(server.files.get(`${ROOT}/preferences/pinned/x.md`)).toBe(`${words}\n`);
+    await expect(new OpenVikingContextAssembler({ client, store }).pinnedHead()).resolves.toEqual({
+      status: "read",
+      text: words,
+    });
+  });
+
+  // The plan saw no destination, but one with the same bytes appeared before
+  // --apply: the server answers its copy `unchanged`, so it is not the move's
+  // to undo either.
+  // MUTATION: undo every refused move that is not `toLive`, whatever the
+  // server said of its copy — the destination becomes a stub.
+  it("a refused move never retires a destination that appeared with the same bytes after the plan", async () => {
+    const server = new OvServer();
+    const words = "#pinned always check migrations against the merge base.";
+    seed(server, [["experiences/x.md", words]]);
+    const { client, store } = wire(server);
+    const sweep = await store.sweep();
+    const plan = planRelayout({ entries: sweep.entries, retired: sweep.retired });
+    const action = plan.actions.find((a) => a.id === "experiences/x.md");
+    expect(action).toMatchObject({ kind: "move", to: "preferences/pinned/x.md" });
+    expect(action).not.toHaveProperty("toLive");
+    // Another writer pins the same words, then edits the source.
+    server.files.set(`${ROOT}/preferences/pinned/x.md`, `${words}\n`);
     server.files.set(`${ROOT}/experiences/x.md`, `${words} (edited)\n`);
     const report = await store.relocate(relocateItemsOf(plan));
     expect(report.results.every((r) => !r.ok)).toBe(true);
