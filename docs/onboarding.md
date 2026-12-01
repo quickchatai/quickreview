@@ -881,6 +881,11 @@ part on a small connection.
 After the deploy the wizard does not take the script's word for it — it asks
 Docker on that machine what is running.
 
+The script's post-deploy checks include a search with the reviewer's memory
+key. A first deploy has no such key on the server yet: only the running memory
+server can mint it (step 72), and the next `provision` ships it. Until then the
+script says the search was not checked, and the deploy passes.
+
 ### 74 — Verify the running system, in layers
 
 Three layers, each meaningful only if the one before it holds. A red layer stops

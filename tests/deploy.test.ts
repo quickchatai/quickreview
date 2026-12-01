@@ -2959,7 +2959,7 @@ describe("deploy — the memory sidecar", () => {
         "(polled) sudo docker exec quickreview-memory curl -fsS http://127.0.0.1:1933/ready",
       );
       expect(r.stdout).toContain(
-        "(polled) sudo docker exec quickreview-sandbox node /opt/qcr/scripts/memory-search-check.mjs --base http://quickreview-memory:1933 --key-file /opt/quickreview/secrets/openviking_reviewer_key",
+        "(polled) sudo sh -c 'test -e /opt/quickreview/secrets/openviking_reviewer_key || exit 3' && sudo docker exec quickreview-sandbox node /opt/qcr/scripts/memory-search-check.mjs --base http://quickreview-memory:1933 --key-file /opt/quickreview/secrets/openviking_reviewer_key",
       );
     });
 
@@ -3150,6 +3150,20 @@ describe("deploy — the memory sidecar", () => {
       expect(r.code).toBe(1);
       expect(r.stderr).toContain("CHECK FAILED: memory sidecar search");
       expect(r.stdout).toContain("the reviewer key was refused");
+    });
+
+    it("passes, saying the search was not checked, while the VM has no reviewer key yet", () => {
+      // A first release: the server mints the key once it runs, and the next
+      // provision ships it. Exit 3 is the command's own "no key placed".
+      const r = verifyRemote({
+        QC_MEMORY_PROBE_CMD: "echo ready",
+        QC_MEMORY_SEARCH_CMD: "exit 3",
+      });
+      expect(r.code).toBe(0);
+      expect(r.stderr).toContain("memory sidecar search NOT checked");
+      expect(r.stderr).toContain("/opt/quickreview/secrets/openviking_reviewer_key");
+      expect(r.stderr).toContain("provision");
+      expect(r.stderr).not.toContain("CHECK FAILED");
     });
 
     it("runs no sidecar check under endpoint local", () => {

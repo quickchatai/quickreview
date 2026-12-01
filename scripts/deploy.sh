@@ -834,12 +834,17 @@ BOOT_CMDS=(
 # server's own readiness (the embedder it probes included); the search runs from
 # the DAEMON's container, as a round would make it: the sidecar's name resolves,
 # the reviewer key authenticates, a vector search answers
-# (scripts/memory-search-check.mjs, which the image carries).
+# (scripts/memory-search-check.mjs, which the image carries). The search first
+# exits MEMORY_NO_KEY_RC when the VM holds no reviewer key: only a running
+# server can mint one (onboarding's memory step, after the first release), and
+# only `provision` ships it, so a first release has none to search with.
+MEMORY_NO_KEY_RC=3
 memory_ready_cmd() {
   echo "sudo docker exec $MEMORY_CONTAINER curl -fsS http://127.0.0.1:$OV_PORT/ready"
 }
+memory_key_path() { echo "$SANDBOX_ROOT_EFF/secrets/$OV_REVIEWER_KEY_FILE"; }
 memory_search_cmd() {
-  echo "sudo docker exec $CONTAINER node $APP_ROOT/scripts/memory-search-check.mjs --base http://$MEMORY_CONTAINER:$OV_PORT --key-file /opt/quickreview/secrets/$OV_REVIEWER_KEY_FILE"
+  echo "sudo sh -c 'test -e $(memory_key_path) || exit $MEMORY_NO_KEY_RC' && sudo docker exec $CONTAINER node $APP_ROOT/scripts/memory-search-check.mjs --base http://$MEMORY_CONTAINER:$OV_PORT --key-file /opt/quickreview/secrets/$OV_REVIEWER_KEY_FILE"
 }
 
 # ---- the run spec ---------------------------------------------------------------
@@ -1362,11 +1367,19 @@ memory_probe() {
   fi
 }
 check_memory_sidecar() {
-  local wait_s="${QC_MEMORY_WAIT_S:-240}" waited=0 which out=""
+  local wait_s="${QC_MEMORY_WAIT_S:-240}" waited=0 which out="" rc
   for which in ready search; do
     echo "--- memory sidecar $which (${wait_s}s budget shared by both checks, $((wait_s - waited))s left)"
     while :; do
-      out="$(memory_probe "$which" 2>&1)" && { echo "$out"; break; }
+      rc=0
+      out="$(memory_probe "$which" 2>&1)" || rc=$?
+      (( rc == 0 )) && { echo "$out"; break; }
+      # No reviewer key on the VM: nothing to search with, and no wait makes one.
+      if [[ "$which" == search && $rc -eq $MEMORY_NO_KEY_RC ]]; then
+        [[ -z "$out" ]] || echo "$out"
+        note "memory sidecar search NOT checked: no reviewer key on the VM ($(memory_key_path)). A first release has none: the running server mints it (the onboarding memory step), and the next \`$SELF provision\` ships it. Until then memory health reports the missing key; rounds run without memory"
+        break
+      fi
       if (( waited >= wait_s )); then
         echo "$out"
         echo "$SELF: CHECK FAILED: memory sidecar $which — the daemon would run memory-less; read 'sudo docker logs --tail 100 $MEMORY_CONTAINER'" >&2
