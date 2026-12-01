@@ -152,35 +152,47 @@ export function issueTrackerSink(opts: IssueTrackerOptions): TrackerSink {
     }
   };
 
-  /** Every ticket directory, live and archived, with the names in it. */
-  const ticketDirs = function* (): Generator<[string, string[]]> {
+  /** Every ticket directory, live and archived, with the names in it —
+   * or, for one that exists and cannot be listed, why. */
+  const ticketDirs = function* (): Generator<[string, string[] | { error: string }]> {
     for (const e of efforts()) {
       for (const dir of [
         join(root, "efforts", e, "tickets"),
         join(root, "efforts", e, "tickets", "archive"),
       ]) {
-        let names: string[];
+        let names: string[] | { error: string };
         try {
           names = readdirSync(dir);
-        } catch {
-          continue;
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
+          names = { error: clean(err) };
         }
         yield [dir, names];
       }
     }
   };
 
-  /** Every ticket file, live and archived: `[path, text]`. */
-  const tickets = function* (): Generator<[string, string]> {
+  /** Every ticket file, live and archived: its text, or why it (or its
+   * directory) could not be read. */
+  const tickets = function* (): Generator<
+    { path: string; text: string } | { path: string; error: string }
+  > {
     for (const [dir, names] of ticketDirs()) {
+      if (!Array.isArray(names)) {
+        yield { path: dir, error: names.error };
+        continue;
+      }
       for (const n of names) {
         if (!n.endsWith(".md")) continue;
         const p = join(dir, n);
+        let text: string;
         try {
-          yield [p, readFileSync(p, "utf8")];
-        } catch {
-          /* mid-rename or unreadable: not a stamp we can see */
+          text = readFileSync(p, "utf8");
+        } catch (err) {
+          yield { path: p, error: clean(err) };
+          continue;
         }
+        yield { path: p, text };
       }
     }
   };
@@ -199,6 +211,7 @@ export function issueTrackerSink(opts: IssueTrackerOptions): TrackerSink {
     const m = /^FT-(\d{4,})$/.exec(ref);
     if (!m) return null;
     for (const [dir, names] of ticketDirs()) {
+      if (!Array.isArray(names)) continue;
       const hit = names.find((n) => n.startsWith(`${ref}-`) && n.endsWith(".md"));
       if (hit) return join(dir, hit);
     }
@@ -212,8 +225,16 @@ export function issueTrackerSink(opts: IssueTrackerOptions): TrackerSink {
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         const fd = openSync(lock, "wx");
-        writeFileSync(fd, `${who} ${now()}\n`);
-        closeSync(fd);
+        try {
+          writeFileSync(fd, `${who} ${now()}\n`);
+        } catch (err) {
+          // A lock it could not stamp with its owner is released, never left
+          // held, unowned, until it goes stale.
+          rmSync(lock, { force: true });
+          throw err;
+        } finally {
+          closeSync(fd);
+        }
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== "EEXIST")
           return { ok: false, reason: `cannot take the edit lock for FT-${id}: ${clean(err)}` };
@@ -261,13 +282,25 @@ export function issueTrackerSink(opts: IssueTrackerOptions): TrackerSink {
           };
         }
         // The backstop: a ticket already stamped with any of the finding's
-        // fingerprints is this finding's.
+        // fingerprints is this finding's. One that cannot be read may be it,
+        // so no id is claimed while any cannot.
         const want = new Set(stamps(t));
-        for (const [, text] of tickets()) {
-          if (stampedFingerprints(text).some((fp) => want.has(fp))) {
-            const id = field(text, "Id");
+        let unread: { path: string; error: string } | null = null;
+        for (const tk of tickets()) {
+          if ("error" in tk) {
+            unread ??= tk;
+            continue;
+          }
+          if (stampedFingerprints(tk.text).some((fp) => want.has(fp))) {
+            const id = field(tk.text, "Id");
             if (id) return { ok: true, ref: id, existing: true };
           }
+        }
+        if (unread !== null) {
+          return {
+            ok: false,
+            reason: `${unread.path} cannot be read (${unread.error}), so whether this finding is filed there is unknown — nothing was filed`,
+          };
         }
         const slug = slugify(t.title);
         const rel = (n: string): string => `efforts/${t.effort}/tickets/FT-${n}-${slug}.md`;
