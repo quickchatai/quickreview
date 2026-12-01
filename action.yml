@@ -46,14 +46,19 @@ inputs:
     required: false
     default: ${{ github.actor }}
   limit:
-    description: A cost limit in USD for this review. There is no default limit; with none, the review is not capped.
+    description: >-
+      A cost limit in USD for this review. There is no default limit; with
+      none, the review is not capped. pi counts no cost on a model it has no
+      list price for, so on such a model the limit stops nothing and only the
+      review's time limit holds.
     required: false
     default: ""
   model:
     description: >-
       The model the review runs on, as pi names it (provider/model, with an
       optional :level). Default is the newest model of the provider whose
-      credential the step has.
+      credential the step has, or pi's own default for that provider when
+      the newest is priced under a quarter of it.
     required: false
     default: ""
   pi-auth:

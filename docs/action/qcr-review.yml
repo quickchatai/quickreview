@@ -7,10 +7,13 @@
 #
 # Request-only: set the repository variable QCR_REQUEST_ONLY to true and a
 # review starts only when someone adds the label qcr-review to the pull
-# request or comments /qcr on it (members, owners and collaborators only).
+# request or comments /qcr on it (members, owners and collaborators only):
+# the comment is /qcr alone, or /qcr then a space or a new line and any words.
 # Both ways of asking work in the every-push mode too.
 #
-# There is no cost cap. To set one, pass `limit` (US dollars) below.
+# There is no cost cap. To set one, pass `limit` (US dollars) below. pi
+# counts no cost on a model it has no list price for, so on such a model
+# `limit` stops nothing and only the review's 60-minute time limit holds.
 name: qcr review
 
 on:
@@ -41,7 +44,10 @@ jobs:
       || (github.event.action != 'labeled' && vars.QCR_REQUEST_ONLY != 'true')))
       || (github.event_name == 'issue_comment'
       && github.event.issue.pull_request
-      && startsWith(github.event.comment.body, '/qcr')
+      && (github.event.comment.body == '/qcr'
+      || startsWith(github.event.comment.body, '/qcr ')
+      || startsWith(github.event.comment.body, fromJSON('"/qcr\n"'))
+      || startsWith(github.event.comment.body, fromJSON('"/qcr\r"')))
       && contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association))
     steps:
       # A comment event carries no draft or fork flag: look the pull request up.
@@ -81,7 +87,9 @@ jobs:
           #   env:
           #     ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           pi-auth: ${{ secrets.QCR_PI_AUTH }}
-          # The model, as pi names it. Default: the provider's newest.
+          # The model, as pi names it. Default: the provider's newest, or
+          # pi's own default for the provider when the newest is priced under
+          # a quarter of that default (a small model with a high version).
           # model: provider/model
           # limit: "5"
           # The release image is public and needs no registry login. Only an
