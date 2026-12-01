@@ -908,9 +908,10 @@ export interface RecallGit {
 
 /** How many merged PRs one scan pass reads with git, how long it may take,
  * how often an in-window PR is re-read, and how many unknown answers in a row
- * (since its last answered read) a closed PR gets before it is given up on. The learner runs a pass on EVERY
- * 5-minute tick (`prsPerTick`) as well as in the day's mine (`prsPerMine`),
- * so it keeps up with the day's bot-approved merges and drains a backlog. */
+ * (since its last answered read) a closed PR gets before it is given up on.
+ * The learner runs a pass on EVERY 5-minute tick (`prsPerTick`) as well as in
+ * the day's mine (`prsPerMine`), so it keeps up with the day's bot-approved
+ * merges and drains a backlog. */
 export const RECALL_SCAN_LIMITS = Object.freeze({
   prsPerMine: 10,
   prsPerTick: 3,
