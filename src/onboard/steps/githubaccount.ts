@@ -11,7 +11,9 @@
 //         reconcile poll is the one trigger path. Reviews post AS the person,
 //         as COMMENT events with the verdict stated in the body.
 //   app   a GitHub App (the github_app step, order 40): its own bot identity,
-//         webhooks, the trigger label. The step only records the answer.
+//         webhooks, the trigger label. The step only records the answer: a
+//         config on the own-account route keeps `auth = "user"` until the
+//         App exists, and app_slug_reconcile (order 65) switches it.
 //
 // The DEFAULT is "user" whenever `gh auth token` works here: the person
 // already signed in, and that is the fast path. Without a working gh and no
@@ -650,15 +652,18 @@ export function githubAccountStep(opts: GithubAccountStepOptions = {}): Onboardi
               "creates the trigger labels",
           },
         ];
-        // A config left on the own-account route would keep the daemon there.
+        // A config on the own-account route stays there until the App exists:
+        // the app_slug_reconcile step switches [github] auth together with the
+        // App's slug and bot login, so a daemon never boots onto an App whose
+        // id, key and installation are not there yet.
         const text = readTextOrNull(ctx.adapters.paths.configPath);
         if (text !== null && readTomlKey(text, "github", "auth") === "user") {
-          const next = setTomlKey(text, "github", "auth", "app");
-          if (next !== null) writeAtomic(ctx.adapters.paths.configPath, next);
           checks.push({
             name: "config",
             ok: true,
-            detail: '[github] auth = "app" — your token file is left in place, unused',
+            detail:
+              '[github] auth stays "user" until the App exists: the app_slug_reconcile step switches it to "app" once the ' +
+              "App is created and installed. Until then the daemon runs on your own account, and your token file is left in place",
           });
         }
         return { ok: true, checks, data: { route: "app" } };

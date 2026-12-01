@@ -23,6 +23,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { parse } from "smol-toml";
+import { parseConfig } from "../config.js";
 import {
   type StepRegistry,
   type StepRunResult,
@@ -59,9 +60,9 @@ import {
   topologyRecorded,
 } from "../onboard/steps/topology.js";
 import { VM_DEPLOY_STEP_ID, vmDeployStep } from "../onboard/steps/vmdeploy.js";
-import type { AutoReviewControl } from "./ports.js";
+import type { AutoReviewControl, AutoReviewStatus, Known } from "./ports.js";
 import { switchOnRegistry, type SwitchOnStepOptions } from "./switchon.js";
-import { goLive, type Ask } from "./switches.js";
+import { goLive, postsUnder, type Ask } from "./switches.js";
 
 /** The choices, in the person's words. */
 export const ADVANCED = {
@@ -122,6 +123,9 @@ export interface HomeAdvancedOptions {
   port?: AdvancedPort;
   /** Auto-review's switch: its go-live is the posting choice's. */
   autoReview?: AutoReviewControl;
+  /** Auto-review's label, read from the running daemon: on-dry or on-live is
+   * the dry_run it enforces now, whatever the config says since. */
+  status?: () => Promise<Known<AutoReviewStatus>>;
   say: (text: string, kind?: "info" | "ok" | "warn") => void;
   refresh: () => Promise<string>;
   /** The selected pull request: going live's proof round reviews it. */
@@ -318,6 +322,19 @@ export class HomeAdvanced {
     }
   }
 
+  /** The dry_run the running daemon enforces, from its own status: null
+   * when none runs or its status does not say. */
+  private async enforcedDryRun(): Promise<boolean | null> {
+    let s: Known<AutoReviewStatus> | null = null;
+    try {
+      s = (await this.o.status?.()) ?? null;
+    } catch {
+      s = null;
+    }
+    if (s === null || s.kind === "unknown") return null;
+    return s.value.state === "on-dry" ? true : s.value.state === "on-live" ? false : null;
+  }
+
   /** Dry-run or live: staying in dry-run comes first. */
   private async posting(ask: AdvancedAsk): Promise<string> {
     const control = this.o.autoReview;
@@ -327,6 +344,16 @@ export class HomeAdvanced {
       this.o.say(`Whether auto-review posts live is unknown: ${dry.why}.`, "warn");
       return `dry-run unknown: ${dry.why}`;
     }
+    // The running daemon read its dry_run at boot: when its own status says
+    // the other one, that is what it does until it restarts.
+    const enforced = await this.enforcedDryRun();
+    if (enforced !== null && enforced !== dry.value) {
+      const said = enforced
+        ? "Auto-review is in dry-run now: the daemon started before your qcr config set dry_run = false, and posts live once it restarts. Nothing here moves it."
+        : "Auto-review posts live now: the daemon started with dry_run = false, and your qcr config's dry_run = true holds only when it restarts. Nothing here moves it.";
+      this.o.say(said, "warn");
+      return said;
+    }
     if (!dry.value) {
       const said =
         "Auto-review posts live. Going back to dry-run is your own edit: set dry_run = true in your qcr config. Nothing here moves it.";
@@ -334,7 +361,7 @@ export class HomeAdvanced {
       return said;
     }
     const pick = await ask.select(
-      "Auto-review is in dry-run: it reviews, and records what it would post instead of posting it. Going live posts each review to GitHub under your name, after a proof round you read.",
+      `Auto-review is in dry-run: it reviews, and records what it would post instead of posting it. Going live posts each review to GitHub ${await postsUnder(control)}, after a proof round you read.`,
       [STAY_DRY, GO_LIVE],
     );
     if (pick !== GO_LIVE) {
@@ -361,8 +388,10 @@ const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !
 /** What the config and the secrets dir say of the Slack concierge. */
 function slackFacts(ctx: StepContext): { found: string } | { missing: string } {
   let cfg: Obj;
+  let text: string;
   try {
-    const v = parse(readFileSync(ctx.adapters.paths.configPath, "utf8")) as unknown;
+    text = readFileSync(ctx.adapters.paths.configPath, "utf8");
+    const v = parse(text) as unknown;
     cfg = isObj(v) ? v : {};
   } catch (err) {
     return { missing: `can't read ${ctx.adapters.paths.configPath}: ${String(err)}` };
@@ -376,6 +405,16 @@ function slackFacts(ctx: StepContext): { found: string } | { missing: string } {
   if (slack["enabled"] !== true) return { missing: `Slack is off: ${howTo}` };
   const channel = typeof slack["channel"] === "string" ? slack["channel"].trim() : "";
   if (channel === "") return { missing: `Slack is on but names no channel: ${howTo}` };
+  // The daemon's own loader judges the rest of [slack] (the owner, its
+  // [slack.users] entry, channel_kind, the caps): a config it refuses runs
+  // no concierge.
+  try {
+    parseConfig(text);
+  } catch (err) {
+    return {
+      missing: `Slack is on, but the daemon refuses ${ctx.adapters.paths.configPath}: ${err instanceof Error ? err.message : String(err)}. ${howTo}`,
+    };
+  }
   const secrets = secretsDirFor(ctx.adapters, ctx.choices);
   const missingTokens = (
     [
@@ -385,10 +424,13 @@ function slackFacts(ctx: StepContext): { found: string } | { missing: string } {
   ).flatMap(([key, fallback]) => {
     const name = typeof slack[key] === "string" && slack[key] !== "" ? slack[key] : fallback;
     const path = isAbsolute(name) ? name : join(secrets, name);
-    return existsSync(path) ? [] : [path];
+    // the loader's own read: a file that is absent or only whitespace is no token
+    return (readTextOrNull(path) ?? "").trim() !== "" ? [] : [path];
   });
   if (missingTokens.length > 0)
-    return { missing: `Slack is on, but ${missingTokens.join(" and ")} is missing: ${howTo}` };
+    return {
+      missing: `Slack is on, but ${missingTokens.join(" and ")} is missing or empty: ${howTo}`,
+    };
   return { found: `Slack is on, in channel ${channel}` };
 }
 

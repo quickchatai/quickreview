@@ -29,7 +29,13 @@ import {
   type AdvancedChecklist,
   type AdvancedPort,
 } from "../src/home/advanced.js";
-import { known, type AutoReviewControl, type HomeAdapters, type Known } from "../src/home/ports.js";
+import {
+  known,
+  type AutoReviewControl,
+  type AutoReviewStatus,
+  type HomeAdapters,
+  type Known,
+} from "../src/home/ports.js";
 import { switchOnRegistry, SWITCH_ON_ORDER } from "../src/home/switchon.js";
 import {
   OnboardingEngine,
@@ -125,12 +131,15 @@ interface Control {
   goLive: number;
   /** The proof round on record (none: undefined). */
   proof?: { pr: number; verdict: string };
+  /** `[github] auth`: whose name a live post goes out under (default: the App). */
+  postsAs?: Known<"user" | "app">;
 }
 
 function control(c: Control): AutoReviewControl {
   return {
     machineChecks: async () => ({ ok: true, detail: "ok" }),
     dryRun: async () => c.dryRun,
+    postsAs: async () => c.postsAs ?? known("app"),
     switchOn: async () => ({ ok: true, live: false, detail: "on", steps: [] }),
     proof: async () => c.proof ?? null,
     proofRound: async () => ({ ok: false, detail: "no daemon here" }),
@@ -143,7 +152,10 @@ function control(c: Control): AutoReviewControl {
   };
 }
 
-function adapters(ctl?: AutoReviewControl): HomeAdapters {
+function adapters(
+  ctl?: AutoReviewControl,
+  state: AutoReviewStatus["state"] = "on-dry",
+): HomeAdapters {
   return {
     login: { providers: async () => known(["openai-codex"]) },
     github: {
@@ -155,7 +167,7 @@ function adapters(ctl?: AutoReviewControl): HomeAdapters {
     clock: { now: () => NOW },
     reviews: idleReviews(),
     autoReview: {
-      status: async () => known({ state: "on-dry" as const }),
+      status: async () => known({ state }),
       ...(ctl ? { control: ctl } : {}),
     },
     memory: { status: async () => known("off" as const) },
@@ -179,6 +191,8 @@ async function openHome(
   advanced: AdvancedPort | undefined,
   person: Person,
   ctl?: AutoReviewControl,
+  /** What the running daemon's own status says. */
+  state?: AutoReviewStatus["state"],
 ): Promise<Home> {
   const pi = fakePi({ select: person.select });
   const answers = [...(person.inputs ?? [])];
@@ -191,7 +205,7 @@ async function openHome(
     },
   });
   await createHome({
-    adapters: adapters(ctl),
+    adapters: adapters(ctl, state),
     model: "openai-codex/gpt-6.1-sol",
     tools: "reviewer",
     every: () => () => {},
@@ -500,6 +514,77 @@ describe("dry-run or live", () => {
     expect(h.pi.selects).toHaveLength(1);
   });
 
+  // MUTATION: read only control.dryRun() in the posting choice — this fails.
+  it("the config says dry-run but the running daemon posts live: says so, and offers nothing", async () => {
+    const c: Control = { dryRun: known(true), goLive: 0 };
+    const h = await openHome(
+      recordingPort([]),
+      { select: picking(ADVANCED.posting, () => GO_LIVE) },
+      control(c),
+      "on-live",
+    );
+    const said = await h.pi.tool("home_advanced");
+    expect(said).toMatch(/posts live now/);
+    expect(said).toMatch(/dry_run = true .*when it restarts/);
+    expect(h.pi.selects).toHaveLength(1);
+    expect(c.goLive).toBe(0);
+  });
+
+  it("the config says live but the running daemon is still in dry-run: says so, and offers nothing", async () => {
+    const c: Control = { dryRun: known(false), goLive: 0 };
+    const h = await openHome(
+      recordingPort([]),
+      { select: picking(ADVANCED.posting) },
+      control(c),
+      "on-dry",
+    );
+    const said = await h.pi.tool("home_advanced");
+    expect(said).toMatch(/in dry-run now/);
+    expect(said).not.toMatch(/^Auto-review posts live/);
+    expect(h.pi.selects).toHaveLength(1);
+  });
+
+  // MUTATION: say "under your name" whatever [github] auth is — this fails.
+  it("going live names whose name the reviews post under: the App's bot, or yours", async () => {
+    const app: Control = { dryRun: known(true), goLive: 0, proof: { pr: 7, verdict: "COMMENT" } };
+    const a = await openHome(
+      recordingPort([]),
+      { select: picking(ADVANCED.posting, () => GO_LIVE) },
+      control(app),
+    );
+    await a.pi.tool("home_advanced");
+    for (const title of [a.pi.selects[1]!.title, a.pi.selects[2]!.title]) {
+      expect(title).toMatch(/as your GitHub App's bot/);
+      expect(title).not.toMatch(/your name/);
+    }
+    const user: Control = {
+      dryRun: known(true),
+      goLive: 0,
+      proof: { pr: 7, verdict: "COMMENT" },
+      postsAs: known("user"),
+    };
+    const u = await openHome(
+      recordingPort([]),
+      { select: picking(ADVANCED.posting, () => GO_LIVE) },
+      control(user),
+    );
+    await u.pi.tool("home_advanced");
+    expect(u.pi.selects[1]!.title).toMatch(/under your name/);
+    expect(u.pi.selects[2]!.title).toMatch(/under your name/);
+    const unread: Control = {
+      dryRun: known(true),
+      goLive: 0,
+      postsAs: { kind: "unknown", why: "no config" },
+    };
+    const n = await openHome(
+      recordingPort([]),
+      { select: picking(ADVANCED.posting, () => STAY_DRY) },
+      control(unread),
+    );
+    await n.pi.tool("home_advanced");
+    expect(n.pi.selects[1]!.title).toMatch(/under whose name is unknown: no config/);
+  });
+
   it("an unreadable dry_run is unknown, and nothing is offered", async () => {
     const c: Control = { dryRun: { kind: "unknown", why: "no config" }, goLive: 0 };
     const h = await openHome(recordingPort([]), { select: picking(ADVANCED.posting) }, control(c));
@@ -638,6 +723,30 @@ describe("Advanced over the wizard's own step modules", () => {
     expect(file.choices[CHOICE_KEYS.githubAuth]).toBe("app");
   });
 
+  // MUTATION: write [github] auth = "app" in the account step's App branch — this fails.
+  it("A GitHub App whose creation does not finish leaves the daemon on your own account", async () => {
+    writeFileSync(
+      join(root, "config.toml"),
+      setTomlKey(configText(), "github", "auth", "user") ?? configText(),
+    );
+    const before = configText();
+    const app: SetupStep<OnboardAdapters> = {
+      id: GITHUB_APP_STEP_ID,
+      title: "The GitHub App",
+      explain: "",
+      order: 40,
+      run: async () => ({
+        ok: false,
+        checks: [{ name: "manifest exchange", ok: false, detail: "no callback" }],
+      }),
+      verify: async () => ({ ok: true, checks: [] }),
+    };
+    const port = realPort(() => [githubAccountStep({ env: {} }), app, appSlugStep()]);
+    const h = await openHome(port, { select: picking(ADVANCED.identity, () => "Create the App") });
+    expect(await h.pi.tool("home_advanced")).toMatch(/^not done: .*no callback/);
+    expect(configText()).toBe(before);
+  });
+
   // MUTATION: log the webhook-placeholder line after the page to open — this fails.
   it("A GitHub App with no fixed webhook host: the page to open is the notice while it waits", async () => {
     writeFileSync(
@@ -693,11 +802,58 @@ describe("Advanced over the wizard's own step modules", () => {
     );
     writeFileSync(join(secretsDir, "slack_bot_token"), "x");
     writeFileSync(join(secretsDir, "slack_app_token"), "x");
+    // the owner the concierge needs: [owner] slack_id, a key of [slack.users]
+    const owned = setTomlKey(
+      setTomlKey(configText(), "owner", "slack_id", "U0OWNER")!,
+      "slack.users",
+      "U0OWNER",
+      "octo",
+    )!;
+    writeFileSync(join(root, "config.toml"), owned);
     const on = await openHome(
       realPort(() => [slackStep()]),
       { select: picking(ADVANCED.slack) },
     );
     expect(await on.pi.tool("home_advanced")).toMatch(/^done: Slack is on, in channel C0123456/);
+  });
+
+  // MUTATION: drop the loader's parse from slackFacts — this fails.
+  it("Slack's step: on, with its tokens, but a config the daemon refuses is not done, and says why", async () => {
+    const withChannel = setTomlKey(configText(), "slack", "channel", "C0123456")!;
+    const at = withChannel.indexOf("\n[slack]\n");
+    writeFileSync(
+      join(root, "config.toml"),
+      withChannel.slice(0, at) +
+        withChannel.slice(at).replace(/^enabled = false$/m, "enabled = true"),
+    );
+    writeFileSync(join(secretsDir, "slack_bot_token"), "x");
+    writeFileSync(join(secretsDir, "slack_app_token"), "x");
+    // no [owner] slack_id: the daemon refuses to load this config
+    const unowned = await openHome(
+      realPort(() => [slackStep()]),
+      { select: picking(ADVANCED.slack) },
+    );
+    expect(await unowned.pi.tool("home_advanced")).toMatch(
+      /^not done: .*the daemon refuses .*\[owner\] slack_id/,
+    );
+    // an empty token file is a token the daemon refuses as missing
+    writeFileSync(
+      join(root, "config.toml"),
+      setTomlKey(
+        setTomlKey(configText(), "owner", "slack_id", "U0OWNER")!,
+        "slack.users",
+        "U0OWNER",
+        "octo",
+      )!,
+    );
+    writeFileSync(join(secretsDir, "slack_app_token"), "  \n");
+    const empty = await openHome(
+      realPort(() => [slackStep()]),
+      { select: picking(ADVANCED.slack) },
+    );
+    expect(await empty.pi.tool("home_advanced")).toMatch(
+      /^not done: .*slack_app_token is missing or empty/,
+    );
   });
 });
 

@@ -350,12 +350,17 @@ describe("the App route", () => {
     expect(w.calls.some((c) => c.includes("auth token") || c.startsWith("GET /user"))).toBe(false);
   });
 
-  it("switching back from the own-account route flips [github] auth and leaves the token file alone", async () => {
+  // MUTATION: write [github] auth = "app" in the App branch again — this fails.
+  it("switching to the App route keeps [github] auth on your own account until the App exists, and leaves the token file alone", async () => {
     const w = world();
     await engineFor(w).runStep(GITHUB_ACCOUNT_STEP_ID, { repo: "acme/web" });
+    const before = configText();
     const r = await engineFor(w).runStep(GITHUB_ACCOUNT_STEP_ID, { github_auth: "app" });
     expect(r.ok).toBe(true);
-    expect(readTomlKey(configText(), "github", "auth")).toBe("app");
+    // the daemon keeps the credential it has: no App id, key or install yet
+    expect(configText()).toBe(before);
+    expect(readTomlKey(configText(), "github", "auth")).toBe("user");
+    expect(r.checks.find((c) => c.name === "config")?.detail).toMatch(/app_slug_reconcile/);
     expect(readFileSync(join(secretsDir, "github_token"), "utf8")).toBe(TOKEN);
   });
 

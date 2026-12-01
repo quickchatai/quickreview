@@ -330,6 +330,9 @@ export interface AutoReviewControl {
   machineChecks(): Promise<SwitchResult>;
   /** The config's `dry_run` now: whether it posts live once on. */
   dryRun(): Promise<Known<boolean>>;
+  /** The config's `[github] auth`: whose name a live post goes out under,
+   * "user" the person's own account, "app" the GitHub App's bot. */
+  postsAs(): Promise<Known<"user" | "app">>;
   /** Run switch-on's steps in order; `progress` gets each line as it comes. */
   switchOn(answers: SwitchOnAnswers, progress?: (line: string) => void): Promise<SwitchOnOutcome>;
   /** The proof round the checklist records; null when there is none yet. */
