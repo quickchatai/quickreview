@@ -55,6 +55,7 @@ import {
   removeLegacyLockFile,
 } from "../src/loginrefresh/lock.js";
 import { holdRefresher, refresherRuns } from "../src/loginrefresh/handover.js";
+import { npmVerbDeps } from "../src/npmverbs.js";
 import { expiredWhy, hostLoginOwner, isLoginError } from "../src/home/loginowner.js";
 import {
   AUTH_FILE,
@@ -1598,6 +1599,25 @@ describe("one login per box: the home's re-login", () => {
     expect(((await owner.health()) as { value: { expired?: string } }).value.expired).toBe(
       undefined,
     );
+  });
+
+  // MUTATION: implement npmVerbDeps' runInteractive with spawnSync — `qcr
+  // login` holds the thread while pi is open, the hold's renewal never fires,
+  // and this fails.
+  it("qcr login's child runs with this process still turning, so a long login keeps its pause", async () => {
+    let turns = 0;
+    const turning = setInterval(() => (turns += 1), 5);
+    try {
+      const r = await npmVerbDeps(root).runInteractive(
+        process.execPath,
+        ["-e", "setTimeout(() => {}, 300)"],
+        {},
+      );
+      expect(r).toEqual({ status: 0 });
+    } finally {
+      clearInterval(turning);
+    }
+    expect(turns).toBeGreaterThan(0);
   });
 
   it("refuses, and lifts its pause file, when the refresher does not pause in time", async () => {

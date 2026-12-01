@@ -81,7 +81,9 @@ function removeQuietly(path: string): void {
  * Pause the refresher of the login in `agentDir` for a login, when one runs.
  * Answers once it is paused (or none runs), with the release; refuses when it
  * does not pause in time (the pause file is then removed again) or when
- * whether one runs cannot be told.
+ * whether one runs cannot be told. The pause file is renewed by a timer in
+ * this process, so the caller keeps its event loop turning while it holds:
+ * a login run under spawnSync is cut off when the file goes stale.
  */
 export async function holdRefresher(agentDir: string, o: HoldOptions = {}): Promise<RefresherHold> {
   const runs = await refresherRuns(agentDir, o);
