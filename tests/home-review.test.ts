@@ -216,6 +216,8 @@ async function openHome(
     /** The configured repository, as each read answers it. */
     repo?: () => Known<string | null>;
     openPulls?: (repo: string) => Promise<Known<readonly OpenPull[]>>;
+    /** The GitHub port's read of one PR by number. */
+    pull?: (repo: string, pr: number) => Promise<Known<OpenPull | null>>;
   } = {},
 ): Promise<Home> {
   const timers: Timer[] = [];
@@ -229,6 +231,7 @@ async function openHome(
     github: {
       user: async () => known("octo"),
       openPulls: o.openPulls ?? (async () => known(pulls)),
+      ...(o.pull ? { pull: o.pull } : {}),
       openInBrowser: async () => ({ ok: true }),
     },
     repo: { repo: async () => o.repo?.() ?? known("acme/widgets") },
@@ -593,6 +596,50 @@ describe("the review button", () => {
     h.rv.statuses.set("r1", [done("r1", 3, { ...FINDINGS, costUsd: null })]);
     await h.fire(STATUS_POLL_MS);
     expect(details(h.lines())).toMatch(/took 3:19 · cost unknown │/);
+  });
+});
+
+describe("a PR past the list's cap", () => {
+  // MUTATION: refuse an unlisted number in HomeModel.review without reading
+  // it on its own (src/home/model.ts reach) - an open PR the capped list
+  // left out can never be reviewed, and this fails.
+  it("an explicit review request reads it on its own, lists it and reviews it", async () => {
+    const rv = fakeReviewer({ instant: true });
+    const open = new Map<number, OpenPull | null>([[512, pull(512)]]);
+    const looked: number[] = [];
+    const h = await openHome(rv, {
+      posting: "never",
+      pull: async (_repo, pr) => {
+        looked.push(pr);
+        return known(open.get(pr) ?? null);
+      },
+    });
+    expect(await h.pi.tool("home_review_pr", { pr: 512 })).toMatch(
+      /the review of #512 started \(run r1/,
+    );
+    expect(looked).toEqual([512]);
+    expect(rv.starts).toEqual([{ repo: "acme/widgets", pr: 512, key: "key-512" }]);
+    expect(rowOf(h.lines(), 512)).toBeDefined();
+    // a refresh keeps it listed while it is open, and drops it once it is not
+    await h.pi.tool("home_refresh");
+    expect(rowOf(h.lines(), 512)).toBeDefined();
+    open.set(512, null);
+    await h.pi.tool("home_refresh");
+    expect(rowOf(h.lines(), 512)).toBeUndefined();
+  });
+
+  it("a number that is no open PR is refused as before; one GitHub cannot say about is unknown", async () => {
+    const rv = fakeReviewer({ instant: true });
+    let answer: Known<OpenPull | null> = known(null);
+    const h = await openHome(rv, { pull: async () => answer });
+    expect(await h.pi.tool("home_review_pr", { pr: 77 })).toBe(
+      "#77 is not listed: it is not an open pull request in acme/widgets, or the list is not known",
+    );
+    answer = unknown("gh failed: HTTP 502");
+    expect(await h.pi.tool("home_review_pr", { pr: 77 })).toBe(
+      "#77 is not in the list, and whether it is an open pull request in acme/widgets is unknown: gh failed: HTTP 502",
+    );
+    expect(rv.starts).toEqual([]);
   });
 });
 

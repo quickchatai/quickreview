@@ -621,7 +621,14 @@ function switchStillOff(ctx: StepContext): CheckResult {
 
 // ---- the step ---------------------------------------------------------------
 
-function defaultLoaders(root: string): {
+/** The forward script the operator runs, under the app's own package root
+ * (src/config.ts `sandboxRoot`): the checkout, the installed package or the
+ * image tree, never the stack dir a package-manager install keeps its state
+ * in, which holds no scripts/. */
+const forwardScript = (): string => join(appRoot(), "scripts", "companion-memory-forward.mjs");
+
+/** The two scripts, from the app's own package root (as `forwardScript`). */
+function defaultLoaders(): {
   provision: () => Promise<ProvisionModule>;
   matrix: () => Promise<MatrixModule>;
 } {
@@ -631,12 +638,9 @@ function defaultLoaders(root: string): {
   return {
     provision: () =>
       import(
-        pathToFileURL(join(root, "scripts", "openviking-provision.mjs")).href
+        pathToFileURL(join(appRoot(), "scripts", "openviking-provision.mjs")).href
       ) as Promise<ProvisionModule>,
-    matrix: () =>
-      import(
-        pathToFileURL(join(root, "scripts", "companion-memory-forward.mjs")).href
-      ) as Promise<MatrixModule>,
+    matrix: () => import(pathToFileURL(forwardScript()).href) as Promise<MatrixModule>,
   };
 }
 
@@ -742,7 +746,8 @@ export function forwardFlags(ctx: StepContext): string {
  * (src/tui/route.ts): `[tui] memory_container` when the config names one,
  * else the `-memory-N` sidecar of a compose `-daemon-N` container, else the
  * bundled compose project's. Never the daemon's container: on this route the
- * engine runs in the sidecar. */
+ * engine runs in the sidecar (a config the fill step has not written yet
+ * names the daemon's default). */
 function localMemoryContainer(facts: RemoteFacts): string {
   if (facts.memoryContainer !== facts.container) return facts.memoryContainer;
   return composeMemoryFor(facts.container) || COMPOSE_MEMORY_CONTAINER;
@@ -753,8 +758,9 @@ function localMemoryContainer(facts: RemoteFacts): string {
  * flags. The engine listens on its own container's loopback (the compose
  * `memory` sidecar on the laptop route) and is never published. */
 function serverUnreachableDetail(ctx: StepContext, base: string, why: string): string {
+  // from the stack dir (the compose lookup in the flags), the app's own script
   const root = shellQuote(rootOf(ctx.adapters));
-  const script = shellQuote(join(appRoot(), "scripts", "companion-memory-forward.mjs"));
+  const script = shellQuote(forwardScript());
   const flags = forwardFlags(ctx);
   const cmd = (sub: string): string => `\`cd ${root} && node ${script} ${sub} ${flags}\``;
   if (topologyOf(ctx.choices) !== "vm")
@@ -955,9 +961,7 @@ export function memoryStep(opts: MemoryStepOptions = {}): OnboardingStep {
   };
 
   const loaders = () => {
-    // The scripts ship with the app, not with the stack: a package-manager
-    // install keeps its stack in a writable dir that holds no scripts/.
-    const fallback = defaultLoaders(appRoot());
+    const fallback = defaultLoaders();
     return {
       provision: opts.loadProvision ?? fallback.provision,
       matrix: opts.loadMatrix ?? fallback.matrix,
@@ -1393,7 +1397,7 @@ async function matrixChecks(
         ? "the matrix produced no rows — it did not run"
         : `${report.rows.length - report.failed - report.unclear} pass, ${report.failed} fail, ${report.unclear} inconclusive` +
           (report.failed === 0 && report.unclear === 0
-            ? " (run `node scripts/companion-memory-forward.mjs verify --write` for the write half)"
+            ? ` (run \`node ${shellQuote(forwardScript())} verify --write\` for the write half)`
             : " — an inconclusive cell is not a pass"),
   });
   return checks;

@@ -164,6 +164,14 @@ const SIGNED_OUT = /gh auth login|not logged in|authentication required|HTTP 401
 const PR_FIELDS =
   "number,title,author,updatedAt,isDraft,additions,deletions,changedFiles,headRefName,headRefOid";
 
+/** How many open PRs the list asks gh for, newest first. A repository with
+ * more has open PRs the list does not hold: one asked for by number is read
+ * on its own (`pull`). */
+export const OPEN_PULLS_LIMIT = 200;
+
+/** gh's words for "no pull request has that number". */
+const NO_SUCH_PULL = /could not resolve to a pullrequest/i;
+
 export function githubPort(runner: Runner): GithubPort {
   const why = (r: RunResult): string =>
     r.missing ? "gh is not installed" : `gh failed: ${firstLine(r.stderr)}`;
@@ -183,7 +191,7 @@ export function githubPort(runner: Runner): GithubPort {
         "--state",
         "open",
         "--limit",
-        "200",
+        String(OPEN_PULLS_LIMIT),
         "--json",
         PR_FIELDS,
       ]);
@@ -192,6 +200,25 @@ export function githubPort(runner: Runner): GithubPort {
         return known(parsePulls(r.stdout));
       } catch (err) {
         return unknown(`gh's answer is not a pull request list: ${message(err)}`);
+      }
+    },
+    pull: async (repo, pr) => {
+      const r = await runner.run("gh", [
+        "pr",
+        "view",
+        String(pr),
+        "-R",
+        repo,
+        "--json",
+        `${PR_FIELDS},state`,
+      ]);
+      if (r.code !== 0)
+        return !r.missing && NO_SUCH_PULL.test(r.stderr) ? known(null) : unknown(why(r));
+      try {
+        const row = JSON.parse(r.stdout) as Record<string, unknown>;
+        return known(row["state"] === "OPEN" ? pullOf(row) : null);
+      } catch (err) {
+        return unknown(`gh's answer is not a pull request: ${message(err)}`);
       }
     },
     openInBrowser: async (repo, pr) => {
@@ -205,24 +232,27 @@ export function githubPort(runner: Runner): GithubPort {
 export function parsePulls(json: string): OpenPull[] {
   const rows = JSON.parse(json) as unknown;
   if (!Array.isArray(rows)) throw new Error("not an array");
-  return rows.map((r: Record<string, unknown>) => {
-    if (typeof r["number"] !== "number" || typeof r["title"] !== "string")
-      throw new Error("a row without a number or title");
-    const author = r["author"] as { login?: unknown } | null | undefined;
-    const num = (k: string): number => (typeof r[k] === "number" ? r[k] : 0);
-    return {
-      number: r["number"],
-      title: r["title"],
-      author: typeof author?.login === "string" ? author.login : "ghost",
-      updatedAt: typeof r["updatedAt"] === "string" ? r["updatedAt"] : "",
-      isDraft: r["isDraft"] === true,
-      additions: num("additions"),
-      deletions: num("deletions"),
-      changedFiles: num("changedFiles"),
-      headRefName: typeof r["headRefName"] === "string" ? r["headRefName"] : "",
-      headSha: typeof r["headRefOid"] === "string" ? r["headRefOid"] : "",
-    };
-  });
+  return rows.map((r: Record<string, unknown>) => pullOf(r));
+}
+
+/** One `gh pr … --json` row as an OpenPull; throws on a row of the wrong shape. */
+function pullOf(r: Record<string, unknown>): OpenPull {
+  if (typeof r["number"] !== "number" || typeof r["title"] !== "string")
+    throw new Error("a row without a number or title");
+  const author = r["author"] as { login?: unknown } | null | undefined;
+  const num = (k: string): number => (typeof r[k] === "number" ? r[k] : 0);
+  return {
+    number: r["number"],
+    title: r["title"],
+    author: typeof author?.login === "string" ? author.login : "ghost",
+    updatedAt: typeof r["updatedAt"] === "string" ? r["updatedAt"] : "",
+    isDraft: r["isDraft"] === true,
+    additions: num("additions"),
+    deletions: num("deletions"),
+    changedFiles: num("changedFiles"),
+    headRefName: typeof r["headRefName"] === "string" ? r["headRefName"] : "",
+    headSha: typeof r["headRefOid"] === "string" ? r["headRefOid"] : "",
+  };
 }
 
 /** `[github] repo` of the config at `configPath()`, located again on every
@@ -286,6 +316,15 @@ export function reviewCli(env: Readonly<Record<string, string | undefined>>, cwd
 /** This process runs inside a container (the Docker-wrapper home). */
 const inContainer = (): boolean => existsSync("/.dockerenv");
 
+/** The config the home's reviews run on, read as `qcr review` reads it
+ * (src/reviewcli.ts): the install's config over the shipped defaults, with
+ * the wizards' secrets-dir override (`$QC_SECRETS_DIR`) below a configured
+ * one. A saved review is posted on it, so the post resolves its GitHub
+ * credential from the secrets dir the review read the PR with. */
+export function homeReviewConfig(env: Readonly<Record<string, string | undefined>>) {
+  return loadOneShotConfig({ root: assetRoot(), env, secretsOverride: env["QC_SECRETS_DIR"] }).cfg;
+}
+
 export function realReviewsPort(
   env: Readonly<Record<string, string | undefined>>,
   stack: { root: string; runner: ProcessRunner },
@@ -294,7 +333,7 @@ export function realReviewsPort(
   // the home's own working directory (src/home/launch.ts `homePaths`)
   const cwd = join(state, "home");
   const proc = reviewCli(env, cwd);
-  const config = () => loadOneShotConfig({ root: assetRoot(), env }).cfg;
+  const config = () => homeReviewConfig(env);
   return reviewsPort({
     registry: join(state, "review", "detached"),
     reportsDir: join(cwd, "reviews"),
@@ -344,6 +383,9 @@ export function realHomeAdapters(o: {
   spend?: SpendPort;
 }): HomeAdapters {
   const repo = repoPort(o.configPath);
+  // Both switches walk switch-on's steps over this stack, and whichever walks
+  // them first shares the home's login with it (src/onboard/steps/loginshare.ts):
+  // each is handed the login, so neither records that step done without it.
   const stack =
     o.root === undefined
       ? null
@@ -352,6 +394,7 @@ export function realHomeAdapters(o: {
           configPath: o.configPath,
           runner: stepRunner,
           stepAdapters: stepAdapters(o.root, o.configPath),
+          loginDir: o.agentDir,
         };
   const daemonRuns = stack
     ? async (): Promise<boolean | null> => {
@@ -374,8 +417,7 @@ export function realHomeAdapters(o: {
     ...(o.spend ? { spend: o.spend } : {}),
     ...(stack
       ? {
-          // switch-on shares the home's login with the stack (src/onboard/steps/loginshare.ts)
-          autoReview: composeAutoReview({ ...stack, loginDir: o.agentDir, now: () => Date.now() }),
+          autoReview: composeAutoReview({ ...stack, now: () => Date.now() }),
           memory: composeMemory({
             ...stack,
             repo: async () => {
@@ -389,7 +431,9 @@ export function realHomeAdapters(o: {
 }
 
 /** What a compose project needs from the app: the stack, the tunnel
- * wrappers' build context, and the config template the steps fill from. */
+ * wrappers' build context, and the config template the steps fill from. The
+ * steps' own machinery (the memory scripts, the GitHub App manifest) is read
+ * from the app's package root (src/config.ts `sandboxRoot`), never from here. */
 export const STACK_FILES: readonly string[] = [
   "docker-compose.yml",
   join("docker", "tunnel"),
