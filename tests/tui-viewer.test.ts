@@ -395,6 +395,12 @@ describe("TranscriptViewer — a hand-written round", () => {
     // a lens the round never started has no transcript to show
     expect(v.selectLens(7, "pass-tests", 0)).toBe(false);
     expect(v.view(7)!.viewer?.stream).toBe("pass-security--deep");
+    // nor a run of a lens the main log has not named: never another run instead
+    // (MUTATION: fall back to `runs.at(-1)` again — the third run opens the
+    // second's transcript, red)
+    expect(v.selectLens(7, "pass-security", 2)).toBe(false);
+    await v.refresh(7);
+    expect(text(v.view(7)!.lines).join("\n")).toContain("first lens speaking");
   });
 
   it("follows the newest round, and a past round stays pinned and is read no more", async () => {

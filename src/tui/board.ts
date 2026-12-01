@@ -835,7 +835,9 @@ function currentProgressLines(
     const executions = runs.get(name) ?? [];
     const rows = Math.max(planned.filter((p) => p === name).length, executions.length);
     for (let i = 0; i < rows; i++) {
-      rowsOut?.push({ line: firstLine + lines.length, lens: name, nth: i });
+      // Only a started execution has a transcript to pick: a pending row is
+      // no click target, or a click would open another run of the lens.
+      if (executions[i]) rowsOut?.push({ line: firstLine + lines.length, lens: name, nth: i });
       lines.push(truncate(agentLine(name, executions[i]), width));
     }
   }

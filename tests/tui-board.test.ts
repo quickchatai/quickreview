@@ -1506,6 +1506,34 @@ describe("the transcript viewer in the board's pane", () => {
     expect(lines[rows[2]!.line]).toContain("pass-security · running");
   });
 
+  // A lens planned twice whose second run has not started paints a pending
+  // row; nothing is there to pick, so it names no lens run.
+  // MUTATION: push a ProgressRow for every planned row again — the pending
+  // second pass-security row is a target for a run that does not exist, red.
+  it("a pending execution's row is no click target", () => {
+    const rows: import("../src/tui/board.js").ProgressRow[] = [];
+    const oneSecurityRun = {
+      ...PROGRESS,
+      agents: PROGRESS.agents.filter((a) => a.execution_id !== "c"),
+    };
+    const lines = detailLines(
+      { ...why, pr: 5012, rounds: [] },
+      running,
+      80,
+      NOW,
+      oneSecurityRun,
+      rows,
+    ).map(stripAnsi);
+    const securityRows = lines.filter((l) => /pass-security · (running|pending)/.test(l));
+    expect(securityRows).toHaveLength(2); // both runs are painted
+    expect(lines.some((l) => l.includes("pass-security · pending"))).toBe(true);
+    expect(rows.map((r) => [r.lens, r.nth])).toEqual([
+      ["pass-baseline", 0],
+      ["pass-security", 0],
+      ["pass-extra", 0],
+    ]);
+  });
+
   it("a click on a progress row is a viewer-lens zone over exactly that painted row", () => {
     const frame = renderBoard(liveView(), 100, 40);
     const zones = (frame.zones as Zone<BoardAction>[]).filter((z) => z.action.t === "viewer-lens");

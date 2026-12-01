@@ -396,13 +396,14 @@ export class TranscriptViewer {
   }
 
   /** The lens a progress row stands for: the `nth` run of `lens` the main log
-   * named. False when the main log has not named one yet. */
+   * named. False when the main log has not named that run yet — never
+   * another run of the lens in its place. */
   selectLens(pr: number, lens: string, nth: number): boolean {
     const s = this.state(pr);
     const round = this.roundOf(s);
     const main = round !== undefined ? s.logs.get(this.logKey(round, "main.jsonl")) : undefined;
     const runs = (main?.lensRuns ?? []).filter((l) => lensForAgent(l.agent) === lens);
-    const run = runs[nth] ?? runs.at(-1);
+    const run = runs[nth];
     if (!run) return false;
     this.pickStream(s, run.id);
     return true;
