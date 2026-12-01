@@ -970,6 +970,72 @@ describe("the credential: the bridge's refresh-disabled copy, never a refresher"
     },
   );
 
+  // MUTATION: skip the out-of-selection sweep in prepareArmCases (armrun.ts) — this fails
+  it("an --only run drops another configuration's result outside its selection and keeps this one's", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "bench-opencode-outside-"));
+    try {
+      const out = join(tmp, "out");
+      const fp: OpencodeFingerprint = {
+        qcr_commit: "c",
+        opencode_version: "1.18.33",
+        model: "model-B",
+        effort: "medium",
+        verbosity: "medium",
+        variant: "medium",
+        timeout_min: 30,
+        ...authFingerprint(),
+      };
+      const seed = (id: string, f: OpencodeFingerprint) => {
+        mkdirSync(join(out, "cases", id), { recursive: true });
+        writeFileSync(
+          join(out, "cases", id, "case-summary.json"),
+          JSON.stringify({ instance_id: id, arm: "opencode", status: "ok", fingerprint: f }),
+        );
+        mkdirSync(join(out, "results", "all"), { recursive: true });
+        writeFileSync(join(out, "results", "all", `${id}.json`), "{}");
+      };
+      const OLD = "acme__widget@ccccccc";
+      const SAME = "acme__widget@ddddddd";
+      seed(CASE.instance_id, fp);
+      seed(OLD, { ...fp, model: "model-A" });
+      seed(SAME, fp);
+      const lines: string[] = [];
+      const code = await runOpencodeReview({
+        set: SET,
+        cases: [CASE],
+        outDir: out,
+        root: join(tmp, "root"),
+        store: join(tmp, "store"),
+        authSrc: join(tmp, "no-login"),
+        agentDir: join(tmp, "agent"),
+        opencodeBin: "opencode",
+        opencodeVersion: fp.opencode_version,
+        bridgeUrl: "http://127.0.0.1:1",
+        model: fp.model,
+        effort: fp.effort,
+        verbosity: "medium",
+        mcpPython: "p",
+        mcpScript: "s",
+        flags: { timeoutMin: fp.timeout_min, variant: fp.variant },
+        qcrCommit: fp.qcr_commit,
+        resume: true,
+        keepTree: false,
+        readMeta: () => {
+          throw new Error("unreached: the selected case is done");
+        },
+        log: (l) => lines.push(l),
+      });
+      expect(code).toBe(0);
+      expect(lines.join("\n")).toContain(`opencode: ${OLD} (not in this run) was reviewed by`);
+      expect(existsSync(join(out, "results", "all", `${OLD}.json`))).toBe(false);
+      expect(existsSync(join(out, "cases", OLD, "case-summary.json"))).toBe(false);
+      expect(existsSync(join(out, "results", "all", `${SAME}.json`))).toBe(true);
+      expect(existsSync(join(out, "results", "all", `${CASE.instance_id}.json`))).toBe(true);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   it("the bridge's self-test passes, streaming replay included", () => {
     const r = spawnSync(
       "python3",

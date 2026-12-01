@@ -56,7 +56,6 @@ import { safeId, type BenchCase, type CaseSet, type PrefetchMeta } from "./aacr.
 import {
   aacrScoreTable,
   checkMergeBase,
-  dropOtherConfigurations,
   HARNESS_TIMEOUT_MIN,
   harnessProcessTimeoutMs,
   prepareArmCases,
@@ -835,16 +834,6 @@ export async function runPragentReview(r: PragentReviewRun): Promise<number> {
     resume: r.resume,
     fingerprint,
     readSummary: readPragentSummary,
-    log: r.log,
-    arm: "pragent",
-    differs: "a different PR-Agent/model/verbosity/flags",
-  });
-  // The eval scores every result in the dir under this label, the cases
-  // outside this run's selection included.
-  dropOtherConfigurations({
-    outDir: r.outDir,
-    cases: r.cases,
-    fingerprint,
     log: r.log,
     arm: "pragent",
     differs: "a different PR-Agent/model/verbosity/flags",

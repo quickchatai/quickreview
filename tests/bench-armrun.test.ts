@@ -3,7 +3,11 @@
 // metrics — the run record's lifecycle, and the report's warnings. Temp dirs
 // only; the bench CLI's usage text, its flag checks and its defect scoring
 // are read off the compiled entrypoint.
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
+import { chmodSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { promisify } from "node:util";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -149,6 +153,109 @@ describe("a run dir set up for a new configuration", () => {
     p.beforeReview();
     expect(has("results", "all", "metrics_ocr_round_2.json")).toBe(true);
     expect(log.filter((l) => l.includes("metrics file(s)"))).toHaveLength(1);
+  });
+});
+
+describe("the cases outside a run's selection", () => {
+  /** A case outside the selection: its result and judge inputs, and a summary
+   * when one is given. */
+  function outside(id: string, summary: Record<string, unknown> | null): void {
+    const caseDir = join(out, "cases", id);
+    mkdirSync(caseDir, { recursive: true });
+    mkdirSync(join(out, "results", "all"), { recursive: true });
+    if (summary) writeFileSync(join(caseDir, "case-summary.json"), JSON.stringify(summary));
+    writeFileSync(join(caseDir, "review.md"), "body\n");
+    writeFileSync(join(out, "results", "all", `${id}.json`), "{}");
+  }
+
+  // MUTATION: skip the out-of-selection sweep in prepareArmCases — this fails
+  it.each([true, false])(
+    "keep a result only when this arm and configuration made it (resume %s)",
+    (resume) => {
+      seed(A, "m");
+      outside("o__r@1111111", { arm: "x", fingerprint: { model: "old" } });
+      outside("o__r@2222222", { arm: "x", fingerprint: { model: "m" } });
+      outside("o__r@3333333", { arm: "y", fingerprint: { model: "m" } });
+      outside("o__r@4444444", null);
+      const log: string[] = [];
+      const p = prepareArmCases({
+        outDir: out,
+        cases: [A],
+        resume,
+        fingerprint: { model: "m" },
+        readSummary,
+        log: (l) => log.push(l),
+        arm: "x",
+        differs: "another model",
+      });
+      for (const id of ["o__r@1111111", "o__r@3333333", "o__r@4444444"]) {
+        expect(has("results", "all", `${id}.json`), id).toBe(false);
+        expect(has("cases", id, "case-summary.json"), id).toBe(false);
+        expect(has("cases", id, "review.md"), id).toBe(false);
+        expect(p.dropped, id).toContain(id);
+        expect(log.join("\n")).toContain(`x: ${id} (not in this run) was reviewed by another model`);
+      }
+      expect(has("results", "all", "o__r@2222222.json")).toBe(true);
+      expect(has("cases", "o__r@2222222", "case-summary.json")).toBe(true);
+      // the run's score counted the dropped results
+      expect(has("results", "all", "metrics_ocr_round_1.json")).toBe(false);
+    },
+  );
+
+  // MUTATION: skip the out-of-selection sweep in prepareArmCases — this fails
+  it("`ocr-review --only` drops another configuration's result outside the selection", async () => {
+    const cli = join(ROOT, "dist", "src", "bench", "cli.js");
+    if (!existsSync(cli)) throw new Error("dist/src/bench/cli.js is missing — run `npm run build`");
+    const set = JSON.parse(
+      readFileSync(join(ROOT, "bench", "aacr", "sets", "smoke10.json"), "utf8"),
+    ) as { cases: BenchCase[] };
+    const [picked, oldOther, sameOther] = set.cases.map((c) => safeId(c.instance_id));
+    // the fingerprint this run computes: commit, OCR's version line, the bridge's model/effort, flags
+    const fp = (model: string) => ({
+      qcr_commit: "c1",
+      ocr_version: "open-code-review v9",
+      model,
+      effort: "medium",
+      flags: { concurrency: 8, timeoutMin: 30, maxTools: 30 },
+    });
+    outside(oldOther!, { arm: "ocr", fingerprint: fp("old-model") });
+    outside(sameOther!, { arm: "ocr", fingerprint: fp("gpt-x") });
+    const bin = join(out, "bin");
+    mkdirSync(bin);
+    writeFileSync(join(bin, "ocr"), "#!/bin/sh\necho 'open-code-review v9'\n");
+    chmodSync(join(bin, "ocr"), 0o755);
+    const bridge = createServer((req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true, model: "gpt-x", effort: "medium" }));
+    });
+    await new Promise<void>((r) => bridge.listen(0, "127.0.0.1", r));
+    const port = (bridge.address() as AddressInfo).port;
+    let stderr = "";
+    try {
+      const r = await promisify(execFile)(
+        process.execPath,
+        [
+          cli,
+          "ocr-review",
+          ...["--set", join(ROOT, "bench", "aacr", "sets", "smoke10.json")],
+          ...["--only", picked!, "--out", out, "--bridge", `http://127.0.0.1:${port}`],
+          ...["--ocr-bin", join(bin, "ocr"), "--root", join(out, "root")],
+          ...["--store", join(out, "store"), "--auth-src", join(out, "no-login")],
+          ...["--agent-dir", join(out, "agent")],
+        ],
+        { encoding: "utf8", env: { PATH: process.env.PATH ?? "/usr/bin:/bin", QCR_BENCH_COMMIT: "c1" } },
+      ).catch((e: { stderr?: string }) => ({ stderr: e.stderr ?? "" }));
+      stderr = r.stderr;
+    } finally {
+      await new Promise((r) => bridge.close(r));
+    }
+    // no login: the run stops before its one case — the sweep already ran
+    expect(stderr).toContain("ocr: STOPPED");
+    expect(stderr).toContain(`ocr: ${oldOther} (not in this run) was reviewed by`);
+    expect(has("results", "all", `${oldOther}.json`)).toBe(false);
+    expect(has("cases", oldOther!, "case-summary.json")).toBe(false);
+    expect(has("results", "all", `${sameOther}.json`)).toBe(true);
+    expect(has("cases", sameOther!, "case-summary.json")).toBe(true);
   });
 });
 

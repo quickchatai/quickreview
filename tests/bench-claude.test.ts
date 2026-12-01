@@ -623,6 +623,51 @@ describe("claudeReviewRun: one case at a time, through the driver", () => {
     expect(readClaudeSummary(out, c)!.fingerprint.model).toBeUndefined();
   });
 
+  // MUTATION: skip the out-of-selection sweep in prepareArmCases (armrun.ts) — this fails
+  it("a run drops another configuration's result outside its selection and keeps this one's", async () => {
+    const t = mkdtempSync(join(tmpdir(), "qcr-claude-"));
+    const { set, c, meta, store } = scratchCase(t);
+    const out = join(t, "run");
+    const lines: string[] = [];
+    const opts = {
+      set,
+      outDir: out,
+      store,
+      workRoot: join(t, "work"),
+      homeRoot: join(t, "homes"),
+      python: "python3",
+      driver: stubDriver(t, "ok"),
+      timeoutMin: 30,
+      keepTree: false,
+      env: { PATH: process.env.PATH, CLAUDE_CODE_OAUTH_TOKEN: "tok-123" },
+      readMeta: () => meta,
+      log: (l: string) => lines.push(l),
+    };
+    expect(await claudeReviewRun({ ...opts, resume: false })).toBe(0);
+    const fp = readClaudeSummary(out, c)!.fingerprint;
+    // two cases this run does not select: one another build reviewed, one this one did
+    const OLD = "o__r@1111111";
+    const SAME = "o__r@2222222";
+    for (const [id, f] of [
+      [OLD, { ...fp, qcr_commit: "an-older-build" }],
+      [SAME, fp],
+    ] as const) {
+      mkdirSync(join(out, "cases", id), { recursive: true });
+      writeFileSync(
+        join(out, "cases", id, "case-summary.json"),
+        JSON.stringify({ instance_id: id, arm: "claude", status: "ok", fingerprint: f }),
+      );
+      writeFileSync(join(out, "results", "all", `${id}.json`), "{}");
+    }
+    lines.length = 0;
+    expect(await claudeReviewRun({ ...opts, resume: true })).toBe(0);
+    expect(lines.join("\n")).toContain(`claude: ${OLD} (not in this run) was reviewed by`);
+    expect(existsSync(join(out, "results", "all", `${OLD}.json`))).toBe(false);
+    expect(existsSync(join(out, "cases", OLD, "case-summary.json"))).toBe(false);
+    expect(existsSync(join(out, "results", "all", `${SAME}.json`))).toBe(true);
+    expect(existsSync(join(out, "results", "all", `${c.instance_id}.json`))).toBe(true);
+  });
+
   it("a re-review drops the run's metrics — old scores never sit beside new reviews; a resume that skips every case keeps them", async () => {
     const t = mkdtempSync(join(tmpdir(), "qcr-claude-"));
     const { set, c, meta, store } = scratchCase(t);
