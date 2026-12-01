@@ -29,6 +29,11 @@
 // the manual path — before the real invocation. A refusal at plan time costs
 // nothing and is where nearly every refusal shows up.
 //
+// ONE CONFIG WRITE, BEFORE THE PLAN: `[openviking] endpoint = "remote"` and
+// `host` = the sidecar's container name, the only memory settings a release
+// accepts (`vmMemoryEndpointPatch`; bring-up makes the same write on the
+// compose route). It never touches `dry_run`.
+//
 // FIRST DEPLOY IS `provision` THEN `release <version>`. A machine with no
 // updater needs the host made (packages, Docker, secrets, `qcr-update`);
 // after that every deploy is `release <version>`: the image CI built once from
