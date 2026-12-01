@@ -19,8 +19,9 @@
 //     own registry: first the model it names on another provider that serves
 //     the same id, else the route's model. pi.setModel does not persist the
 //     move to settings, and the person is told once where the session runs.
-//   - Login hint. When there is no route, a widget says what to do, and pi's
-//     input line holds `/login`, so one Enter opens pi's login. The widget
+//   - Login hint. When there is no credential, a widget says what to do, and
+//     pi's input line holds `/login`, so one Enter opens pi's login; a route
+//     refused for another reason shows the refusal instead. The widget
 //     clears once a model is selected (`model_select`). A pi that runs over a
 //     borrowed copy of a login (`prompt: false`: a takeover, a debug round) is
 //     told why there is no model and where to sign in instead: a login made
@@ -95,12 +96,17 @@ function wrapped(text: string, width: number): string[] {
   return lines;
 }
 
+/** Why a session has no model to run on, in the words every surface uses
+ * for that refusal (modelroute.ts `refusalText`). */
+export function refusalLines(refusal: RouteRefusal): string[] {
+  return wrapped(`No model for this session: ${refusalText(refusal, "app")}`, REFUSAL_WIDTH);
+}
+
 /** What a pi on a borrowed copy of a login reads when it has no model to run
- * on: why, in the words every surface uses for that refusal
- * (modelroute.ts `refusalText`), and that pi's own login is not the way here. */
+ * on: why (`refusalLines`), and that pi's own login is not the way here. */
 export function borrowedRefusalLines(refusal: RouteRefusal): string[] {
   return [
-    ...wrapped(`No model for this session: ${refusalText(refusal, "app")}`, REFUSAL_WIDTH),
+    ...refusalLines(refusal),
     ...wrapped(
       `This pi runs on a copy of the login, so a sign-in made here with ${LOGIN_COMMAND} would be thrown away with it.`,
       REFUSAL_WIDTH,
@@ -340,6 +346,11 @@ export function registerLoginRoute(pi: ExtensionAPI, config: LoginRouteConfig): 
         ctx.ui.setWidget(LOGIN_WIDGET, borrowedRefusalLines(refusal), {
           placement: "aboveEditor",
         });
+      // pi holds a credential and the route refuses it for another reason (no
+      // model passes the filter, a remembered choice it cannot run): the
+      // refusal says what to do, and a sign-in is not it.
+      else if (refusal.code !== "no-credential")
+        ctx.ui.setWidget(LOGIN_WIDGET, refusalLines(refusal), { placement: "aboveEditor" });
       else openLogin(ctx.ui, config.open);
     },
   });
