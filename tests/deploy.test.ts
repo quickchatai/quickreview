@@ -696,6 +696,21 @@ describe("deploy.sh provision", () => {
     expect(fingerprintOf(env)).toBe(want);
   });
 
+  it("provisions only the inventory's first host — the one whose host vars render the run spec", () => {
+    // MUTATION: drop the `--limit` from deploy.sh's provision argv — this fails.
+    env = makeScratch({
+      configPi: "0.84.1",
+      groupVarsPi: "0.84.1",
+      github: { repo: "acme/widgets" },
+      inventory: "[quickreview]\nquickreview-vm container_memory=12g\nother-vm\n",
+    });
+    const r = provisionWithStub(env);
+    expect(r.code, r.stderr).toBe(0);
+    expect(r.argv).toMatch(/(^| )--limit quickreview-vm( |$)/m);
+    expect(r.argv).not.toContain("other-vm");
+    expect(r.conf).toContain("DAEMON_MEMORY=12g\n");
+  });
+
   it("an inventory host var outranks group_vars in the run spec, and the fingerprint moves", () => {
     env = makeScratch({ configPi: "0.84.1", groupVarsPi: "0.84.1" });
     const before = fingerprintOf(env);

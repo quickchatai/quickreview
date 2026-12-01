@@ -764,6 +764,9 @@ if [[ "$MODE" == provision ]]; then
     -e "base_clone_dir=$CLONE_DIR" -e "secrets_src=$SECRETS_SRC"
     -e "slack_bot_token_file=$SLACK_BOT_TOKEN_FILE" -e "slack_app_token_file=$SLACK_APP_TOKEN_FILE"
     -e "update_conf_src=$UPDATE_CONF_SRC")
+  # One VM: the inventory's first host, whose host vars render the run spec.
+  PROVISION_HOST="$(first_inventory_host)"
+  [[ -n "$PROVISION_HOST" ]] && ANSIBLE_CMD+=(--limit "$PROVISION_HOST")
 fi
 
 # Ansible's `| bool`: its BOOLEANS_TRUE set (quoted or not, any case) is true,
