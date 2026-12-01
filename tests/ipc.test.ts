@@ -892,6 +892,49 @@ describe("[selfimprove] frames that share a chunk with hello_ok, and big answers
     }
   });
 
+  // MUTATION: refuse an unknown `error.code` in wireError (src/ipc/protocol.ts) — this fails
+  it("a refusal with an error code this build does not know is still a refusal, never silence", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ipc-code-"));
+    const sock = join(dir, "s.sock");
+    const srv = net.createServer((s) => {
+      const dec = new LineDecoder();
+      s.on("data", (b) => {
+        for (const line of dec.push(b)) {
+          const m = JSON.parse(line) as { type: string; id?: string };
+          const ok = { v: IPC_VERSION, type: "hello_ok", command_id: "c1", pr: 7, generation: 1 };
+          // A newer daemon's code: the post was refused, for a reason this shim has no name for.
+          const refused = {
+            v: "1.3",
+            type: "response",
+            id: m.id,
+            ok: false,
+            error: { code: "post_superseded", message: "a newer post took its place" },
+          };
+          s.write(`${JSON.stringify(m.type === "hello" ? ok : refused)}\n`);
+        }
+      });
+    });
+    await new Promise<void>((r) => srv.listen(sock, r));
+    try {
+      const c = await IpcClient.connect({
+        socketPath: sock,
+        role: "shim",
+        commandId: "c1",
+        capability: "x",
+        generation: 1,
+        timeoutMs: 1000,
+      });
+      await expect(c.request("post.review", {})).rejects.toMatchObject({
+        code: "internal",
+        message: "post_superseded: a newer post took its place",
+      });
+      c.close();
+    } finally {
+      srv.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("sends a response over the request limit when maxResponseBytes allows it", async () => {
     const state = mkdtempSync(join(tmpdir(), "ipc-big-"));
     const store = new CapabilityStore();

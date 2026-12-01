@@ -185,9 +185,14 @@ function nat(o: Record<string, unknown>, key: string): number {
 function wireError(x: unknown): WireError {
   if (!isRecord(x)) throw new IpcError("bad_request", "`error` must be an object");
   const code = x.code;
-  if (!IPC_ERROR_CODES.includes(code as IpcErrorCode))
-    throw new IpcError("bad_request", "`error.code` is not a known code");
-  return { code: code as IpcErrorCode, message: typeof x.message === "string" ? x.message : "" };
+  const message = typeof x.message === "string" ? x.message : "";
+  if (IPC_ERROR_CODES.includes(code as IpcErrorCode))
+    return { code: code as IpcErrorCode, message };
+  // A code a newer peer added is still a refusal: read as `internal`, its own
+  // name kept in the message, so a caller never mistakes it for no answer.
+  if (typeof code === "string" && /^[a-z_]{1,64}$/.test(code))
+    return { code: "internal", message: message === "" ? code : `${code}: ${message}` };
+  throw new IpcError("bad_request", "`error.code` is not a known code");
 }
 
 /**
