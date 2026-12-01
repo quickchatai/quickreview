@@ -265,6 +265,18 @@ describe("when the daemon runs the local embedder", () => {
   }
 });
 
+// The runbook the diagnostics send an operator to spells the same deploy:
+// every `scripts/deploy.sh <mode>` in it is a mode the script accepts.
+describe("the operator's runbook, docs/memory-embeddings.md", () => {
+  // MUTATION: put `scripts/deploy.sh rebuild` back into any step of
+  // docs/memory-embeddings.md — deploy.sh refuses that mode, and this fails.
+  it("names only deploy.sh modes the script accepts", () => {
+    expectDeployModesAccepted(
+      readFileSync(join(process.cwd(), "docs/memory-embeddings.md"), "utf8"),
+    );
+  });
+});
+
 describe("readiness and the restart ladder", () => {
   it("ready is a 200 from /health on the loopback port, polled fast until it first answers, then at the health cadence", async () => {
     let healthy = false;

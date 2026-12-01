@@ -101,7 +101,7 @@ export function localEmbedderArgv(spec: LocalEmbedderSpec): string[] {
  * `rebuild`. */
 const NEWER_MEMORY_IMAGE =
   "run a release whose memory image carries it (server: scripts/deploy.sh release <version>; " +
-  "laptop: QCR_VERSION in the project .env, then docker compose pull && docker compose up -d)";
+  "laptop: QCR_VERSION in the project .env, then docker compose pull --ignore-buildable && docker compose up -d)";
 
 /**
  * Does the rendered ov.conf route embeddings to THIS config's local

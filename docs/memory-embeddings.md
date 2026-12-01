@@ -189,7 +189,7 @@ each checked:
 |---|---|
 | `config.toml [openviking]` | `local_embedder_file` / `_url` / `_sha256` (and `_port` / `_threads`) |
 | `deploy/ansible/group_vars/all.yml` | `openviking_local_embedder_model` / `_dimension` / `_dir` / `_url` / `_sha256` / `_port` / `_threads` |
-| the image | the memory image, `docker/memory/Dockerfile` (its `LOCAL_EMBEDDER_*` ARG defaults, which a VM-side build is fed from the group_vars) |
+| the image | the memory image, `docker/memory/Dockerfile` (its `LOCAL_EMBEDDER_*` ARG defaults, which CI builds the release's memory image from) |
 
 The model layer downloads the file **at build time** and fails the build
 unless `sha256sum -c` passes, so a running container never fetches a model
@@ -197,8 +197,16 @@ unless `sha256sum -c` passes, so a running container never fetches a model
 The URL names a Hugging Face commit, never a branch. `tests/openviking.test.ts`
 and `tests/memory-image.test.ts` refuse drift between the mirrors, and so
 does the `scripts/deploy.sh` preflight, which also names the pin in its plan.
-**Changing the pin needs `scripts/deploy.sh rebuild`**: the playbook's
-stale-image guard refuses a `sync` whose Dockerfile or entrypoint changed. The model's name and dimension also live in
+**Changing the pin is a release.** Change the three mirrors together; CI
+builds the release's memory image, the new model file inside it, from the
+release tag, and nothing is built on a server or a laptop. On a server,
+`scripts/deploy.sh release <version>` holds the release manifest's
+`embedder_file` and `embedder_sha256` to `group_vars` and `config.toml` and
+refuses on any disagreement; the new `group_vars` also change the run spec,
+so `scripts/deploy.sh provision` comes first (the release refuses with
+"re-run provision" otherwise). On a laptop, set `QCR_VERSION` in the project
+`.env` to that release, then `docker compose pull --ignore-buildable` and
+`docker compose up -d`. The model's name and dimension also live in
 code (`LOCAL_EMBEDDING` in `src/config.ts`, the service's model table, the
 re-embed script's `LOCAL_EMBEDDER`), and `tests/openviking-embedder.test.ts`
 holds them together.
@@ -418,12 +426,20 @@ boot. In order:
    `config.toml` together with the code.
 2. **Rehearse on a copy first** (below) if the store matters to you. It does
    here.
-3. **Deploy with `scripts/deploy.sh rebuild`, not `sync`.** The model file and
-   the entrypoint that renders the new ov.conf ride the image, and the
-   playbook's stale-image guard refuses a `sync` whose Dockerfile or
-   entrypoint changed. On compose, pull the release that carries it
-   (`QCR_VERSION`, then `docker compose pull`) first.
-4. **Watch the boot log.**
+3. **Deploy a release that carries it.** The model file and the entrypoint
+   that renders the new ov.conf ride the memory image, which CI builds from
+   the release tag; nothing is built where it runs.
+   - Server: `scripts/deploy.sh release <version>`. The updater pulls both
+     images by digest, starts the new memory sidecar (its boot renders
+     ov.conf, runs `prepare` and provisions) and waits for its `/ready`
+     before it recreates the daemon. A release whose run spec the VM does not
+     hold is refused with "re-run provision": run `scripts/deploy.sh provision`
+     first.
+   - Laptop: set `QCR_VERSION` in the project `.env` to that release, then
+     `docker compose pull --ignore-buildable` and `docker compose up -d`.
+4. **Watch the memory sidecar's boot log**: `sudo docker logs -f quickreview-memory`
+   on a server (the inventory's `memory_container_name`), `docker compose logs -f memory`
+   on a laptop.
    - The render: `openviking: ov.conf rendered … embedder
      openai/bge-small-en-v1.5-f16 384 dims at http://127.0.0.1:1934/v1`.
    - `prepare`: `openviking: reembed prepare — RESET: the collection was built
@@ -431,35 +447,38 @@ boot. In order:
      openai/bge-small-en-v1.5-f16 (384 dims) … The old collection is kept at …`.
    - Provisioning: `openviking-embedder: ready — bge-small-en-v1.5-f16 (384
      dims, sha256 verified, 1 thread)`.
-   - The daemon: `openviking: local embedder started`, then `local embedder
-     ready`, then `the local embedder is ready — starting the server`.
-   - Once `/ready` passes: `openviking: reembed of reviewer memory completed`.
+   - The sidecar: `openviking: local embedder started`, then `local embedder
+     ready`, then `the local embedder is ready — starting the server`, and
+     `memory sidecar serving` once `/ready` passes.
+   - Then: `openviking: reembed of reviewer memory completed`.
 
-   In the heartbeat, `openviking.embedder.state` is `supervised` with
-   `ready: true`, and `openviking.reembed.state` goes `pending` →
-   `completed`.
+   In the daemon's heartbeat, `openviking.ready` is `true` (the sidecar's
+   `/ready`, which runs an embedding), and `openviking.reembed.state`, the
+   block the sidecar publishes, goes `pending` → `completed`.
 5. **Rebuild the companion namespace from the PC** and receipt it (the
    section above).
-6. **Rollback**, if ever needed — prefer the boring route:
-   1. Check out the previous release, with `config.toml` reverted with it if
-      it was edited (left as step 1 says, it needs nothing).
-   2. `scripts/deploy.sh rebuild`. The previous release's boot `prepare`
-      sees a collection built under `openai/bge-small-en-v1.5-f16` (384) and
-      an ov.conf configuring the built-in local model (512): it RESETS the
-      collection and journals the reviewer namespace pending, and its daemon
-      re-embeds ALL of reviewer memory — everything written since the deploy
-      included. Rebuild the companion namespace from the PC with `qcr memory
-      reembed --user companion`, as in the section above.
-   3. Before starting the previous code, take the memory tree back to a shape
-      it reads: see "Rolling back the code" in
-      `docs/memory-context-engine.md` ("Deploy and verify") — the finding
-      cases and the pinned area need a step of their own.
+6. **Rollback**, if ever needed — a release, like every deploy:
+   1. Prefer a forward fix: a patch release that goes back to the previous
+      embedder, deployed as in step 3 (`deploy/ansible/README.md`, Rollback).
+      Redeploy a previous version only when no migration lies between it and
+      the running one (`qcr-update status --json` and the release notes say),
+      with `config.toml` reverted with it if it was edited (left as step 1
+      says, it needs nothing). A previous version must also read the memory
+      tree this release wrote: the finding cases and the pinned area need a
+      step of their own.
+   2. That release's boot `prepare` sees a collection built under
+      `openai/bge-small-en-v1.5-f16` (384) and an ov.conf configuring the
+      previous embedder: it RESETS the collection and journals the reviewer
+      namespace pending, and the sidecar's driver re-embeds ALL of reviewer
+      memory — everything written since the deploy included. Rebuild the
+      companion namespace from the PC with `qcr memory reembed --user
+      companion`, as in the section above.
 
-   The manual rename route (stop; move the new `context` aside; move the
+   The manual rename route (stop the memory sidecar; move the new `context` aside; move the
    NEWEST `context.pre-reembed-<ts>` back to `context` — the volume may also
    hold an older one from an earlier migration, which is not it; delete
    `reembed.json`;
-   start) restores only the vectors of records that existed at the deploy's
+   start the sidecar again) restores only the vectors of records that existed at the deploy's
    reset. Everything written since — curator lessons, `events/` entries, the
    relayout's moves, the finding cases — then has NO vectors under the
    restored embedder and nothing re-embeds it: invisible to search. If you
@@ -467,11 +486,13 @@ boot. In order:
    --user companion,reviewer` (an upsert: safe on records that kept their
    vectors).
 
-If the daemon reports `openviking.embedder.state = "off"` with the reason
-"ov.conf does not route embeddings to http://127.0.0.1:1934/v1 … rebuild",
-the image predates the change: new code is running on the old entrypoint.
-Memory keeps working on the old model, and the heartbeat carries
-`EMBEDDER DRIFT`. Rebuild.
+If the memory sidecar logs `openviking: local embedder NOT started — ov.conf
+does not route embeddings to http://127.0.0.1:1934/v1 … predates the local
+English embedder?`, its ov.conf was rendered by an entrypoint older than the
+code reading it. Memory keeps working on the old model, the sidecar logs
+`EMBEDDER DRIFT`, and the daemon's heartbeat names both embedders in
+`openviking.reembed.config_drift`. Deploy a release whose memory image
+carries the local embedder, as in step 3.
 
 ## An existing install that used the hosted embedder — what to run
 
@@ -490,11 +511,19 @@ In order:
 
    Keeping hosted means no re-embed at all: the collection already matches.
 2. **Rehearse on a copy first** (below) if the store matters to you.
-3. **Deploy with `scripts/deploy.sh rebuild`.** On the server route the
-   embedder knobs are rendered into the entrypoint that is baked into the
-   image, so any change to them is a rebuild: the stale-image guard refuses a
-   `sync` whose entrypoint changed. The preflight refuses if `config.toml`
-   and the inventory disagree.
+3. **Deploy.** The embedder knobs reach the memory sidecar as its
+   environment, and its entrypoint renders ov.conf from them on every boot;
+   nothing is built.
+   - Server: the knobs ride the run spec `scripts/deploy.sh provision` renders
+     from `group_vars`, and only `provision` copies the key file to the VM.
+     Run `scripts/deploy.sh provision`, then `scripts/deploy.sh release <version>`;
+     a release over a run spec that changed is refused with "re-run
+     provision". The preflight refuses if `config.toml` and the inventory
+     disagree.
+   - Laptop: the bring-up step mirrors the four `QCR_OPENVIKING_EMBEDDING_*`
+     keys from `config.toml` into the project `.env` and brings the stack up;
+     by hand, write them there and run `docker compose up -d`, which recreates
+     the memory service with them.
 4. **Watch the boot log** as in the section above. The `prepare` line says
    `built under openai/text-embedding-3-small (1536 dims)`.
 5. **Rebuild the companion namespace from the PC** and receipt it.

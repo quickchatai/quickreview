@@ -729,7 +729,7 @@ export async function startEmbedder(
     ["model file", spec.file],
   ]) {
     if (!exists(path)) {
-      const detail = `the local embedder's ${what} ${path} does not exist${what === "model file" ? " — the memory image carries it and this one predates it: run a release whose image carries it (server: scripts/deploy.sh release <version>; laptop: docker compose pull)" : ""}`;
+      const detail = `the local embedder's ${what} ${path} does not exist${what === "model file" ? " — the memory image carries it and this one predates it: run a release whose image carries it (server: scripts/deploy.sh release <version>; laptop: QCR_VERSION in the project .env, then docker compose pull --ignore-buildable and docker compose up -d)" : ""}`;
       log(`openviking: ${detail}`);
       return { child: null, ready: false, detail };
     }
