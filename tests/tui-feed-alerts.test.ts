@@ -382,6 +382,44 @@ describe("AlertPolicy", () => {
     expect(p.decide(rec("notice", "a"))).toMatchObject({ action: "route" });
     expect(p.decide(rec("notice", "b"))).toMatchObject({ action: "route" });
   });
+
+  // The badge's fold counter is the DAY's: a cause that routes again after its
+  // window restarts the counter its status line shows, but the folds it
+  // already took stay in the day's total. MUTATION: sum each cause's window
+  // `folds` in totalFolds — red.
+  it("the day's fold total never drops when a cause starts another cooldown window", () => {
+    let t = new Date("2026-08-14T10:00:00Z");
+    const p = new AlertPolicy(20, () => t);
+    p.decide(rec("notice"));
+    t = new Date("2026-08-14T10:05:00Z");
+    p.decide(rec("notice"));
+    p.decide(rec("notice"));
+    expect(p.totalFolds()).toBe(2);
+    t = new Date("2026-08-14T10:25:00Z");
+    expect(p.decide(rec("notice"))).toEqual({ action: "route", bypass: false });
+    expect(p.totalFolds()).toBe(2);
+    t = new Date("2026-08-14T10:30:00Z");
+    expect(p.decide(rec("notice"))).toEqual({ action: "fold", count: 1 });
+    expect(p.totalFolds()).toBe(3);
+  });
+
+  it("a state file written before the day's fold total existed counts its window's folds", () => {
+    const t = new Date("2026-08-14T10:00:00Z");
+    const legacy: PolicyState = {
+      day: "2026-08-14",
+      causes: {
+        x: {
+          day: "2026-08-14",
+          lastAt: t.getTime(),
+          lastTier: "notice",
+          folds: 2,
+          bypassed: false,
+        },
+      },
+    };
+    const p = new AlertPolicy(20, () => t, { load: () => legacy, save: () => {} });
+    expect(p.totalFolds()).toBe(2);
+  });
 });
 
 // ---- consumer: routing per tier + malformed surfacing ----------------------
@@ -540,6 +578,46 @@ describe("AlertConsumer", () => {
     t = new Date("2026-08-14T22:30:00Z"); // 00:30 in Warsaw
     first.scanOnce();
     expect(f.badges.at(-1)).toEqual({ count: 0, folds: 0 });
+  });
+
+  // Two TUIs on one alerts dir share one policy state file: each takes in what
+  // the other already decided before it decides, so neither save drops the
+  // other's causes and a cause the other just routed folds here.
+  // MUTATION: decide from this TUI's own memory alone — red.
+  it("two TUIs sharing the policy state keep each other's history and fold what the other routed", () => {
+    let t = new Date("2026-08-14T10:00:00Z");
+    let saved = "";
+    // The file round trip: each TUI reads its own copy of what is on disk.
+    const store: PolicyStore = {
+      load: () => (saved ? (JSON.parse(saved) as PolicyState) : undefined),
+      save: (st) => (saved = JSON.stringify(st)),
+    };
+    const alertFor = (cause: string) => ({
+      tier: "alert",
+      cause,
+      pr: null,
+      title: cause,
+      body: "b",
+      ts: "x",
+    });
+    const a = fakeSinks();
+    const b = fakeSinks();
+    const tuiA = new AlertConsumer(dir, new AlertPolicy(60, () => t, store), a.sinks, () => t);
+    const tuiB = new AlertConsumer(dir, new AlertPolicy(60, () => t, store), b.sinks, () => t);
+    dropAlert(dir, "a1.json", alertFor("daemon-stale"));
+    tuiA.scanOnce();
+    dropAlert(dir, "a2.json", alertFor("round-overdue"));
+    tuiB.scanOnce();
+    expect(Object.keys((JSON.parse(saved) as PolicyState).causes).sort()).toEqual([
+      "daemon-stale",
+      "round-overdue",
+    ]);
+    t = new Date("2026-08-14T10:05:00Z");
+    dropAlert(dir, "a3.json", alertFor("daemon-stale"));
+    tuiB.scanOnce();
+    expect(a.notified.map(([title]) => title)).toEqual(["daemon-stale"]);
+    expect(b.notified.map(([title]) => title)).toEqual(["round-overdue"]); // no second popup
+    expect(b.notices.at(-1)).toContain("×2");
   });
 
   // Two TUIs read one alert before either moves it: only the one whose move

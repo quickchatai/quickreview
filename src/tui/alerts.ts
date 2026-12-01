@@ -113,12 +113,24 @@ export interface CauseMemory {
   day: string;
   lastAt: number;
   lastTier: AlertTier;
+  /** Repeats folded in the current cooldown window — the status line's
+   * counter; it restarts when the cause routes again. */
   folds: number;
   /** The one escalation bypass this cause gets today. */
   bypassed: boolean;
   /** Times this cause was ROUTED (not folded) today — the badge's count.
    * Optional: a state file written before it existed still loads. */
   routed?: number;
+  /** Times this cause was FOLDED today, across every window — the badge's
+   * fold count. Optional: a state file written before it existed counts its
+   * window's `folds`. */
+  folded?: number;
+}
+
+/** Decisions a cause has taken today: each one routes or folds it once, so
+ * of two copies of the same cause's day, the larger count is the later one. */
+function decisionsToday(m: CauseMemory): number {
+  return (m.routed ?? 1) + (m.folded ?? m.folds);
 }
 
 /** The whole "already told you" memory, as it survives a TUI restart. */
@@ -207,23 +219,40 @@ export class AlertPolicy {
     this.store?.save({ day: today, causes: Object.fromEntries(this.memory) });
   }
 
+  /** Take in what the store holds for `today` before a decision: a second TUI
+   * on the same state file routes and folds too, and deciding from this one's
+   * memory alone would route a cause the other just routed, then save over
+   * the other's causes. Per cause, the copy with more of the day's decisions
+   * wins. */
+  private takeInStore(today: string): void {
+    const loaded = this.store?.load();
+    if (!loaded || loaded.day !== today) return;
+    for (const [cause, theirs] of Object.entries(loaded.causes)) {
+      if (theirs?.day !== today) continue;
+      const mine = this.memory.get(cause);
+      if (!mine || mine.day !== today || decisionsToday(theirs) > decisionsToday(mine))
+        this.memory.set(cause, theirs);
+    }
+  }
+
   /** The operations day it is now — the day every count here belongs to. */
   today(): string {
     return this.dayKey(this.now());
   }
 
-  /** Folded repeats for a cause today (0 when it is fresh, or last folded on
-   * an earlier day). */
+  /** Folded repeats for a cause in its current cooldown window today (0 when
+   * it is fresh, or last folded on an earlier day). */
   folds(cause: string): number {
     const m = this.memory.get(cause);
     return m && m.day === this.today() ? m.folds : 0;
   }
 
-  /** Total folded repeats across all causes today — the status-line counter. */
+  /** Total folded repeats across all causes today, every cooldown window
+   * included — the badge's fold counter. */
   totalFolds(): number {
     const today = this.dayKey(this.now());
     let total = 0;
-    for (const m of this.memory.values()) if (m.day === today) total += m.folds;
+    for (const m of this.memory.values()) if (m.day === today) total += m.folded ?? m.folds;
     return total;
   }
 
@@ -239,6 +268,7 @@ export class AlertPolicy {
   decide(alert: AlertRecord): AlertDecision {
     const now = this.now();
     const today = this.dayKey(now);
+    this.takeInStore(today);
     const prev = this.memory.get(alert.cause);
     this.reapStaleDays(today);
     if (!prev || prev.day !== today) {
@@ -250,11 +280,13 @@ export class AlertPolicy {
         folds: 0,
         bypassed: false,
         routed: 1,
+        folded: 0,
       });
       this.persist(today);
       return { action: "route", bypass: false };
     }
-    // A cause routed again: its folds restart, its routed count grows.
+    // A cause routed again: its window's folds restart, its routed count
+    // grows, and the day's folds stay counted.
     const routeAgain = (bypass: boolean): AlertDecision => {
       this.memory.set(alert.cause, {
         ...prev,
@@ -263,6 +295,7 @@ export class AlertPolicy {
         folds: 0,
         bypassed: prev.bypassed || bypass,
         routed: (prev.routed ?? 1) + 1,
+        folded: prev.folded ?? prev.folds,
       });
       this.persist(today);
       return { action: "route", bypass };
@@ -273,7 +306,12 @@ export class AlertPolicy {
     if (prev.lastTier === "notice" && alert.tier === "alert" && !prev.bypassed)
       return routeAgain(true);
     const folds = prev.folds + 1;
-    this.memory.set(alert.cause, { ...prev, folds, lastTier: alert.tier });
+    this.memory.set(alert.cause, {
+      ...prev,
+      folds,
+      folded: (prev.folded ?? prev.folds) + 1,
+      lastTier: alert.tier,
+    });
     this.persist(today);
     return { action: "fold", count: folds };
   }
