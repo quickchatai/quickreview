@@ -341,6 +341,9 @@ export function realHomeAdapters(o: {
   spend?: SpendPort;
 }): HomeAdapters {
   const repo = repoPort(o.configPath);
+  // Both switches walk switch-on's steps over this stack, and whichever walks
+  // them first shares the home's login with it (src/onboard/steps/loginshare.ts):
+  // each is handed the login, so neither records that step done without it.
   const stack =
     o.root === undefined
       ? null
@@ -349,6 +352,7 @@ export function realHomeAdapters(o: {
           configPath: o.configPath,
           runner: stepRunner,
           stepAdapters: stepAdapters(o.root, o.configPath),
+          loginDir: o.agentDir,
         };
   const daemonRuns = stack
     ? async (): Promise<boolean | null> => {
@@ -371,8 +375,7 @@ export function realHomeAdapters(o: {
     ...(o.spend ? { spend: o.spend } : {}),
     ...(stack
       ? {
-          // switch-on shares the home's login with the stack (src/onboard/steps/loginshare.ts)
-          autoReview: composeAutoReview({ ...stack, loginDir: o.agentDir, now: () => Date.now() }),
+          autoReview: composeAutoReview({ ...stack, now: () => Date.now() }),
           memory: composeMemory({
             ...stack,
             repo: async () => {
