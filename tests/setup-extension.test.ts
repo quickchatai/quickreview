@@ -948,6 +948,37 @@ describe("checkoutReader", () => {
     });
   });
 
+  it("says whether files hold their blobs at HEAD — an edit, an untracked file or a link is not the commit", () => {
+    const repo = join(dir, "at-head");
+    tree(repo, { "a.py": "x\n", "sub/b.py": "y\n", "café.ts": "z\n" });
+    symlinkSync("a.py", join(repo, "link.py"));
+    const git = (...args: string[]) =>
+      execFileSync("git", ["-C", repo, ...args], { stdio: "ignore" });
+    git("init", "-q");
+    git("add", "-A");
+    git(
+      "-c",
+      "user.email=t@t",
+      "-c",
+      "user.name=t",
+      "-c",
+      "commit.gpgsign=false",
+      "commit",
+      "-qm",
+      "init",
+    );
+    const r = checkoutReader(repo);
+    expect(r.matchesHead?.(["a.py", "sub/b.py", "café.ts"])).toBe(true);
+    expect(r.matchesHead?.([])).toBe(true);
+    expect(r.matchesHead?.(["link.py"])).toBe(false);
+    tree(repo, { "new.py": "n\n" });
+    expect(r.matchesHead?.(["a.py", "new.py"])).toBe(false);
+    writeFileSync(join(repo, "sub/b.py"), "edited\n");
+    expect(r.matchesHead?.(["a.py"])).toBe(true);
+    expect(r.matchesHead?.(["a.py", "sub/b.py"])).toBe(false);
+    expect(checkoutReader(join(dir, "absent")).matchesHead?.(["a.py"])).toBeNull();
+  });
+
   it("falls back to a walk without git, and never reads outside the root or a binary", () => {
     const repo = join(dir, "plain");
     tree(repo, { "x.ts": "x\n", "node_modules/y.js": "y\n", "stray.ts": "const k = `a\0b`;\n" });
@@ -1072,6 +1103,32 @@ describe("tokenFileGitHubReader — GET only, API paths only", () => {
     expect(url).toBe("https://api.github.com/repos/o/r");
     expect(init.method).toBe("GET");
     expect((init.headers as Record<string, string>).Authorization).toBe("Bearer ghs_abc");
+  });
+
+  it("a repo name with consecutive dots inside it is an API path; a dot segment or an encoded separator is not", async () => {
+    const fetch = vi.fn(async () => new Response(JSON.stringify({ number: 1 }), { status: 200 }));
+    const gh = tokenFileGitHubReader({
+      envFile: envFile("2026-09-29T11:00:00Z"),
+      fetch: fetch as unknown as typeof globalThis.fetch,
+      clock: () => now,
+    });
+    expect(await gh.get("/repos/acme/my..app/pulls/1")).toEqual({ ok: true, data: { number: 1 } });
+    expect((fetch.mock.calls[0] as unknown as [string])[0]).toBe(
+      "https://api.github.com/repos/acme/my..app/pulls/1",
+    );
+    for (const bad of [
+      "/repos/acme/../x",
+      "/repos/acme/..",
+      "/repos/./acme/app",
+      "/repos/acme/app%2f..%2fx",
+      "/repos/acme/app%5C..%5Cx",
+    ]) {
+      expect(await gh.get(bad)).toEqual({
+        ok: false,
+        reason: `not an API path: ${JSON.stringify(bad)}`,
+      });
+    }
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 
   it("refuses a path that could aim the token elsewhere, and an expired or missing token", async () => {

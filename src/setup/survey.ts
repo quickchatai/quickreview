@@ -424,6 +424,9 @@ export function parseSurveyNotes(output: string): ParsedNotes {
 
 /**
  * One note as a memory entry: `#survey kind=… unit=… run=… sha=… — text`.
+ * `sha` is the commit the files the note was read from are verified to hold
+ * (surveyrun.ts); null when they are not — an edited working tree is not a
+ * commit — and the entry then names none.
  * The header is written HERE, from values the engine owns; the lens's text
  * only ever follows the em dash, which ends the header scan, so a note can
  * neither pin itself nor forge a run or a unit (eventtags.ts reads the
@@ -434,10 +437,10 @@ export function surveyMemoryText(
   note: SurveyNote,
   unit: string,
   run: string,
-  head: string | null,
+  sha: string | null,
 ): string {
   const tags: Record<string, string> = { kind: note.kind, unit, run };
-  if (head) tags.sha = head.slice(0, 12);
+  if (sha) tags.sha = sha.slice(0, 12);
   return `#${SURVEY_TAG} ${formatEventTags(tags)} — ${dehash(note.text)}`;
 }
 

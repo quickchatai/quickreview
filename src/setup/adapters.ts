@@ -45,11 +45,15 @@ export function tokenFileGitHubReader(opts: {
   const apiRoot = opts.apiRoot ?? "https://api.github.com";
   return {
     get: async (path) => {
+      // A dot SEGMENT is what a URL resolves away, so only a whole `.` or
+      // `..` segment is refused — a repo name may hold `..` inside it — and
+      // an encoded dot or separator, which could spell one past this check.
+      const segments = path.split("?")[0]!.split("/");
       if (
         !/^\/[A-Za-z0-9_./?&=%,:+-]*$/.test(path) ||
         path.startsWith("//") ||
-        path.includes("..") ||
-        /%2e/i.test(path)
+        segments.some((s) => s === "." || s === "..") ||
+        /%2e|%2f|%5c/i.test(path)
       ) {
         return { ok: false, reason: `not an API path: ${JSON.stringify(path)}` };
       }

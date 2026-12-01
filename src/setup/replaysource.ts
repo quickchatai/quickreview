@@ -9,10 +9,11 @@
 // replay and a scan never prune each other's trees) and the diff against the
 // merge base is written beside it, in `replay/diff/<sha>-<base>.diff`, for the lenses to read
 // in place of `git diff` (they have no shell). A PR whose head the checkout
-// does not hold (a squash-merged branch long deleted) is read at the commit
-// GitHub merged it as, diffed against that commit's first parent — the change
-// as it landed. Neither in the checkout: refused, with the fix (pull it on the
-// host; the checkout is mounted read-only and nothing here fetches).
+// does not hold (a squash-merged branch long deleted), or whose merge base it
+// cannot find, is read at the commit GitHub merged it as, diffed against that
+// commit's first parent — the change as it landed. Neither in the checkout:
+// refused, with the fix (pull it on the host; the checkout is mounted
+// read-only and nothing here fetches).
 import { execFileSync } from "node:child_process";
 import { mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -135,12 +136,16 @@ export function gitReplaySource(opts: {
             `so the head against the merge base is no change at all, and its merge commit is not in the reviewed checkout at ${opts.repoRoot}`,
         };
       }
-      if (headHere && !headInBase) {
+      // The head needs its merge base; without one (the base not in the
+      // checkout) the merge commit still gives the change as it landed.
+      if (headHere && headBase !== null && !headInBase) {
         sha = pr.head_sha;
         base = headBase;
       } else if (pr.merge_commit_sha !== null && mergeHere) {
         sha = pr.merge_commit_sha;
         base = git(["rev-parse", "--verify", "--quiet", `${sha}^1`])?.trim() || null;
+      } else if (headHere) {
+        sha = pr.head_sha; // no merge base: refused below
       } else {
         return {
           ok: false,

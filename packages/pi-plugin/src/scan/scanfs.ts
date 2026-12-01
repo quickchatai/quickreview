@@ -5,7 +5,7 @@
 // "exists but cannot be read", which its callers turn into a reported,
 // write-refusing problem.
 import { execFileSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   lstatSync,
   mkdirSync,
@@ -152,6 +152,37 @@ export function checkoutReader(root: string): RepoReader {
       return textLineCount(text);
     },
     head: () => git(["rev-parse", "HEAD"])?.trim() || null,
+    matchesHead: (paths) => {
+      if (paths.length === 0) return true;
+      // The blob ids at HEAD from `ls-tree` (objects only: no index, so no
+      // fsmonitor, and no filter runs), against the checkout's raw bytes
+      // hashed the way git names a blob.
+      const listed = git(["--literal-pathspecs", "ls-tree", "-z", "HEAD", "--", ...paths]);
+      if (listed === null) return null;
+      const blobs = new Map<string, string>();
+      for (const rec of listed.split("\0")) {
+        const m = /^(\d+) blob ([0-9a-f]+)\t([^]*)$/.exec(rec);
+        if (m && m[1] !== "120000") blobs.set(m[3]!, m[2]!);
+      }
+      for (const rel of paths) {
+        const id = blobs.get(rel);
+        const full = inside(root, rel);
+        if (id === undefined || full === null) return false;
+        let bytes: Buffer;
+        try {
+          if (!lstatSync(full).isFile()) return false;
+          bytes = readFileSync(full);
+        } catch {
+          return false;
+        }
+        const named = createHash(id.length === 64 ? "sha256" : "sha1")
+          .update(`blob ${bytes.length}\0`)
+          .update(bytes)
+          .digest("hex");
+        if (named !== id) return false;
+      }
+      return true;
+    },
     changeCounts: () => {
       // Six months, bounded twice over: a busy repo's whole history is not
       // what "most-changed" means, and the listing must stay cheap.
