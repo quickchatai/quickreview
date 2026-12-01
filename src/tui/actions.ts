@@ -1,8 +1,9 @@
 // Companion → TUI action channel.
 //
-// The companion (a local pi in a docker container, no VM credentials, no
-// keyboard) drives the operator's TUI by dropping request files into
-// `<alerts_dir>/tui-actions/<iso-ts>-<slug>.json`. The TUI sweeps the
+// The companion (a local pi in a docker container, with no keyboard; it does
+// reach the VM, over the host's ssh agent mounted read-only — `SSH` in
+// src/tui/companion.ts, rule 8) drives the operator's TUI by dropping request
+// files into `<alerts_dir>/tui-actions/<iso-ts>-<slug>.json`. The TUI sweeps the
 // directory on its poll cadence, validates each request against a strict
 // schema, and executes it against the `TuiDriver` the wiring supplies.
 //
