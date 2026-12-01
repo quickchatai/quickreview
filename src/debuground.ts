@@ -479,7 +479,8 @@ export class DebugRoundManager {
       claimed = this.deps.commands.claimHosted(command.id, lease.token, deadline);
       if (!claimed) throw new Error(`command ${command.id} was claimed by another`);
       this.leases.create(this.processLease(lease.token, claimed, session));
-      this.deps.capabilities.mint(claimed.id);
+      // The pane runs pi itself: no worker ever says hello for this command.
+      this.deps.capabilities.mint(claimed.id, { worker: false });
       const launch = this.deps.launchFiles.create(claimed.id);
       const planned = this.planFor(claimed, spec);
       // The status file is shared by every debug round of the PR: a receipt left by

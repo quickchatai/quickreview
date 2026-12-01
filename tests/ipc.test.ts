@@ -491,8 +491,8 @@ describe("the server", () => {
     };
   }
 
-  const hello = (command_id: string, capability: string, v = IPC_VERSION) =>
-    JSON.stringify({ v, type: "hello", role: "worker", command_id, capability }) + "\n";
+  const hello = (command_id: string, capability: string, v = IPC_VERSION, role = "worker") =>
+    JSON.stringify({ v, type: "hello", role, command_id, capability }) + "\n";
 
   it("listens on <state>/run/qcr.sock with the socket 0600 and the directory 0700", () => {
     expect(socketPathOf(state)).toBe(join(runDirOf(state), "qcr.sock"));
@@ -589,7 +589,7 @@ describe("the server", () => {
     const errors: IpcError[] = [];
     c.onError((e) => errors.push(e));
     const r = raw();
-    await r.send(hello("c1", cap));
+    await r.send(hello("c1", cap, IPC_VERSION, "shim")); // the worker has said hello already
     await r.settle();
     await r.send("x".repeat(5000)); // over the 4096 bound, no newline
     await r.hangUp();
@@ -612,10 +612,10 @@ describe("the server", () => {
     expect(store.verify("c1", cap)).toBe(true); // the capability itself is still good
     await expect(c.request("echo")).rejects.toMatchObject({ code: "stale_generation" });
     // A guessed or replayed generation authenticates nothing: ahead of the live one is refused too.
-    const ahead = await connect("c1", cap, { generation: 5 });
+    const ahead = await connect("c1", cap, { role: "shim", generation: 5 });
     await expect(ahead.request("echo")).rejects.toMatchObject({ code: "stale_generation" });
     // The current generation works.
-    const fresh = await connect("c1", cap, { generation: 2 });
+    const fresh = await connect("c1", cap, { role: "shim", generation: 2 });
     expect(await fresh.request("echo")).toMatchObject({ pr: 7 });
   });
 
@@ -666,6 +666,31 @@ describe("the server", () => {
     const w = await connect("c1", cap);
     const err = await w.request("boom").catch((e: IpcError) => e);
     expect(err).toMatchObject({ code: "internal", message: "internal error" });
+  });
+
+  it("admits one worker hello per capability: a process that inherited it is never the worker", async () => {
+    // MUTATION: drop the claimWorker check from IpcServer.onHello — this fails
+    cmds.set("c1", 7);
+    const cap = store.mint("c1");
+    const w = await connect("c1", cap);
+    // A shim, or the model's bash, holds the same capability and says it is the worker.
+    await expect(connect("c1", cap)).rejects.toMatchObject({ code: "forbidden" });
+    const shim = await connect("c1", cap, { role: "shim" });
+    await expect(shim.request("pr.echo", { pr: 7 })).rejects.toMatchObject({ code: "forbidden" });
+    expect(await w.request("pr.echo", { pr: 7 })).toMatchObject({ ok: true });
+    // Nor once the worker's own connection is gone.
+    w.close();
+    await expect(connect("c1", cap)).rejects.toMatchObject({ code: "forbidden" });
+    // A capability minted afresh (the command's next worker) admits its one worker.
+    const next = await connect("c1", store.mint("c1"));
+    expect(await next.request("pr.echo", { pr: 7 })).toMatchObject({ ok: true });
+    // A pane's command (a takeover, a debug round) has no worker at all.
+    cmds.set("p1", 8);
+    const pane = store.mint("p1", { worker: false });
+    await expect(connect("p1", pane)).rejects.toMatchObject({ code: "forbidden" });
+    expect(await (await connect("p1", pane, { role: "shim" })).request("echo")).toMatchObject({
+      pr: 8,
+    });
   });
 
   it("serves two concurrent clients, each with its own command", async () => {

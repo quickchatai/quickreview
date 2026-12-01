@@ -73,16 +73,33 @@ export function mintCapability(): string {
  * The daemon-side table of live capabilities, one per command. Verification is
  * constant-time. Revoking drops the entry and tells the listeners (the server
  * closes that command's connections).
+ *
+ * The capability reaches the worker and every process under it alike, so it
+ * cannot tell the worker from a shim. The worker says hello before any tool of
+ * its model runs, so a capability admits ONE worker hello, the first
+ * (`claimWorker`); a pane's command (a takeover, a debug round) has no worker
+ * and is minted with `worker: false`.
  */
 export class CapabilityStore {
   private readonly caps = new Map<string, string>();
+  /** Commands whose live capability has not admitted its worker hello yet. */
+  private readonly workerSlots = new Set<string>();
   private readonly revokeListeners = new Set<(commandId: string) => void>();
 
-  /** Mint (or replace) the command's capability. */
-  mint(commandId: string): string {
+  /** Mint (or replace) the command's capability, with one worker hello to
+   * admit unless `worker: false`. */
+  mint(commandId: string, o: { worker?: boolean } = {}): string {
     const cap = mintCapability();
     this.caps.set(commandId, cap);
+    if (o.worker === false) this.workerSlots.delete(commandId);
+    else this.workerSlots.add(commandId);
     return cap;
+  }
+
+  /** Take the command's one worker hello: true the first time after a mint,
+   * false after that and for a command minted with no worker. */
+  claimWorker(commandId: string): boolean {
+    return this.workerSlots.delete(commandId);
   }
 
   get(commandId: string): string | undefined {
@@ -96,6 +113,7 @@ export class CapabilityStore {
   }
 
   revoke(commandId: string): void {
+    this.workerSlots.delete(commandId);
     if (!this.caps.delete(commandId)) return;
     for (const fn of this.revokeListeners) fn(commandId);
   }

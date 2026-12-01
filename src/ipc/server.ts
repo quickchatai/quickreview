@@ -233,6 +233,13 @@ export class IpcServer {
       this.refuse(conn, new IpcError("command_inactive", "the command is not active"));
       return;
     }
+    // The role is the caller's word, and every process under the worker holds
+    // the same capability: the worker role goes to the capability's first
+    // worker hello, which the worker sends before any tool of its model runs.
+    if (hello.role === "worker" && !this.opts.capabilities.claimWorker(hello.command_id)) {
+      this.refuse(conn, new IpcError("forbidden", "the command's worker has already said hello"));
+      return;
+    }
     conn.hello = { commandId: hello.command_id, role: hello.role, capability: hello.capability };
     this.send(conn, {
       v: IPC_VERSION,

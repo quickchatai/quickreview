@@ -267,7 +267,8 @@ export class TakeoverManager {
     try {
       this.files.set(pr, plan.session_file);
       this.leases.create(this.processLease(token, commandId, pr, session));
-      this.deps.capabilities.mint(commandId);
+      // The pane runs pi itself: no worker ever says hello for this command.
+      this.deps.capabilities.mint(commandId, { worker: false });
       const launch = this.deps.launchFiles.create(commandId);
       specFile = this.writeSpec(pr, session, plan, commandId);
       const node = this.deps.nodeBin ?? process.execPath;

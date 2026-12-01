@@ -331,6 +331,8 @@ describe("granting the lease", () => {
     // the capability exists for the launch file, and is not in the spec
     expect(r.capabilities.get(lease.command_id)).toMatch(/^[0-9a-f]{32}$/);
     expect(JSON.stringify(spec)).not.toContain(r.capabilities.get(lease.command_id)!);
+    // MUTATION: mint the takeover's capability without `worker: false` — this fails
+    expect(r.capabilities.claimWorker(lease.command_id)).toBe(false); // the pane has no worker
     expect(r.launchFiles.outstanding()).toBe(1);
     // the status runtime
     expect(runtimeOfPr(7, { workers: () => [], lease: (pr) => r.mgr.leaseOf(pr) })).toBe(
