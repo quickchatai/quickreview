@@ -882,7 +882,7 @@ export class MemoryHealthMonitor {
       "MEMORY AUTH FAILED — reviewer memory is refusing a credential the review system uses.",
       ...lines,
       `Since ${this.incident?.since ?? new Date(this.stateSince).toISOString()}. Rounds are NOT blocked — but ${effects.join("; and ")}, until this is fixed.`,
-      "Fix the credential, not the symptom: the key in the secrets mount must be the reviewer USER key the server holds (docs/companion-memory-access.md). Never mint or rotate a key from a session.",
+      "Fix the credential, not the symptom: the key in the secrets mount must be the reviewer USER key the server holds (docs/architecture/memory.md, \"Keys and confinement\"). Never mint or rotate a key from a session.",
       this.whoSees(),
     ].join("\n"));
     // An undelivered wake stays due: the next evaluation raises it again.

@@ -504,7 +504,7 @@ const MEMORY_SCOPE_WRITE_RE = new RegExp(
 /** The same memory-scope files as a WRITE-TOOL target path: the hint dir and
  * anything in it, the retired list and its atomic-write temp — the guard's
  * shapes, so the audit flags exactly what the guard refuses (a
- * `docs/recall-hints.md` or a `retired-uris.json.bak` is neither). */
+ * `notes/recall-hints.md` or a `retired-uris.json.bak` is neither). */
 const MEMORY_SCOPE_PATH_RE = /(?:^|\/)(?:recall-hints(?:\/|$)|retired-uris\.json(?:\.tmp-[^/]*)?$)/;
 
 /**

@@ -116,7 +116,7 @@ export function provisionWake(
       ...errors.slice(0, 6).map((e) => `  ${e}`),
       ...(created.length > 0
         ? [
-            `A user that had to be created (${created.join(", ")}) means the server lost it: the key it minted for the new user was discarded on purpose (keys are never rotated from here), so every distributed copy of the OLD key no longer authenticates. Re-mint and re-distribute through the onboarding memory step (docs/companion-memory-access.md) — on a first install this is expected once.`,
+            `A user that had to be created (${created.join(", ")}) means the server lost it: the key it minted for the new user was discarded on purpose (keys are never rotated from here), so every distributed copy of the OLD key no longer authenticates. Re-mint and re-distribute through the onboarding memory step (docs/onboarding.md, "60 and 72 — Memory, in two phases") — on a first install this is expected once.`,
           ]
         : []),
       "Rounds are not blocked; memory degrades until this is fixed. The report rides status.json `memory.provision`.",

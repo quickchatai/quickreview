@@ -1076,7 +1076,7 @@ export class CompanionLifecycle {
     let usableKeys: string | undefined;
     if (keysText === undefined) {
       notes.push(
-        `no OpenViking keys at ${keysFile} — memory reads/writes will be refused (see docs/companion-memory-access.md)`,
+        `no OpenViking keys at ${keysFile} — memory reads/writes will be refused (see docs/architecture/memory.md, "Keys and confinement")`,
       );
       // The old-place copy is never read; say so when it is the reason.
       const stranded = `${legacySecretsDir({ ...this.env, HOME: homedir() })}/${KEYS_FILE}`;
