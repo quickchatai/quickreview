@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { CHOICE_KEYS } from "../src/onboard/choices.js";
 import {
   OnboardingEngine,
   type OnboardAdapters,
@@ -53,6 +54,23 @@ function writeConfig(slug: string, botLogin = `${slug}[bot]`): void {
 
 function configText(): string {
   return readFileSync(join(root, "config.toml"), "utf8");
+}
+
+/** Pre-record the choices earlier steps made, through the file the engine
+ * resumes from. */
+function seedChoices(choices: Record<string, unknown>): void {
+  mkdirSync(join(root, "state", "onboarding"), { recursive: true });
+  writeFileSync(
+    join(root, "state", "onboarding", "checklist.json"),
+    JSON.stringify({
+      version: 1,
+      created_at: "2026-08-30T10:00:00Z",
+      updated_at: "2026-08-30T10:00:00Z",
+      completed_at: null,
+      choices,
+      steps: {},
+    }),
+  );
 }
 
 function writeCreds(): void {
@@ -184,6 +202,27 @@ describe("the step", () => {
     expect(result.checks.find((c) => c.name === "config")!.detail).toMatch(
       /recognises its OWN reviews/,
     );
+  });
+
+  // MUTATION: drop the [github] auth edit from slugEdits — this fails.
+  it('on a switch from your own account, [github] auth = "app" lands with the App\'s identity, then the daemon restarts onto it', async () => {
+    writeConfig("", "octo");
+    writeFileSync(join(root, "config.toml"), setTomlKey(configText(), "github", "auth", "user")!);
+    writeCreds();
+    seedChoices({ [CHOICE_KEYS.githubAuth]: "app" });
+    const h = harness({ slug: "quick-review-9f2", daemonRunning: true });
+    const result = await h.engine.runStep(APP_SLUG_STEP_ID);
+    expect(result.ok, result.failures.join("; ")).toBe(true);
+    expect(readTomlKey(configText(), "github", "auth")).toBe("app");
+    expect(readTomlKey(configText(), "github", "bot_login")).toBe("quick-review-9f2[bot]");
+    expect(h.streamed.some((c) => c.includes("--force-recreate"))).toBe(true);
+  });
+
+  it("a config on your own account with no App route recorded is the operator's: [github] auth is left alone", async () => {
+    writeConfig("quick-review");
+    writeFileSync(join(root, "config.toml"), setTomlKey(configText(), "github", "auth", "user")!);
+    expect(slugEdits(configText(), "quick-review-9f2").map((e) => e.key)).not.toContain("auth");
+    expect(slugEdits(configText(), "quick-review-9f2", true).map((e) => e.key)).toContain("auth");
   });
 
   it("THE DEFECT NOTHING ELSE CATCHES: a wrong bot login is corrected on its own", async () => {

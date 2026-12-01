@@ -638,6 +638,30 @@ describe("Advanced over the wizard's own step modules", () => {
     expect(file.choices[CHOICE_KEYS.githubAuth]).toBe("app");
   });
 
+  // MUTATION: write [github] auth = "app" in the account step's App branch — this fails.
+  it("A GitHub App whose creation does not finish leaves the daemon on your own account", async () => {
+    writeFileSync(
+      join(root, "config.toml"),
+      setTomlKey(configText(), "github", "auth", "user") ?? configText(),
+    );
+    const before = configText();
+    const app: SetupStep<OnboardAdapters> = {
+      id: GITHUB_APP_STEP_ID,
+      title: "The GitHub App",
+      explain: "",
+      order: 40,
+      run: async () => ({
+        ok: false,
+        checks: [{ name: "manifest exchange", ok: false, detail: "no callback" }],
+      }),
+      verify: async () => ({ ok: true, checks: [] }),
+    };
+    const port = realPort(() => [githubAccountStep({ env: {} }), app, appSlugStep()]);
+    const h = await openHome(port, { select: picking(ADVANCED.identity, () => "Create the App") });
+    expect(await h.pi.tool("home_advanced")).toMatch(/^not done: .*no callback/);
+    expect(configText()).toBe(before);
+  });
+
   // MUTATION: log the webhook-placeholder line after the page to open — this fails.
   it("A GitHub App with no fixed webhook host: the page to open is the notice while it waits", async () => {
     writeFileSync(

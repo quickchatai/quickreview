@@ -19,7 +19,9 @@
 // The fix: after the App exists, ask the App itself (`GET /app` with the App
 // JWT — the App's own identity, no installation token, no personal credential)
 // and reconcile the answer against config.toml, correcting `[github] app_slug`
-// and `[github] bot_login` when they disagree. The live answer wins over both
+// and `[github] bot_login` when they disagree. On a switch from the person's
+// own account the same write sets `[github] auth = "app"`: the github_account
+// step leaves the config on the account until the App exists. The live answer wins over both
 // the file and the checklist's recorded choice: a rename after creation is
 // exactly the case a record cannot see.
 //
@@ -52,8 +54,9 @@ import {
   tomlString,
   type TomlEdit,
 } from "./configfill.js";
-import { CHOICE_KEYS, botLoginFor, userAuthRecorded } from "../choices.js";
+import { CHOICE_KEYS, botLoginFor, githubAuthOf, userAuthRecorded } from "../choices.js";
 import { api, readCredentials } from "./githubapp.js";
+import { readTomlKey } from "./ingress.js";
 
 export const APP_SLUG_STEP_ID = "app_slug_reconcile";
 
@@ -80,12 +83,17 @@ export { botLoginFor };
  * The edits that make config.toml agree with the App's real slug. Empty when
  * the file already agrees — which is what makes a re-run a no-op rather than a
  * rewrite. Never returns an edit naming `dry_run` (asserted, not assumed).
+ * `appRoute`: the App route is recorded, so a config still on the person's
+ * own account (`auth = "user"`, which the github_account step leaves there
+ * until the App exists) is switched to the App with the same write.
  */
-export function slugEdits(configText: string, slug: string): TomlEdit[] {
+export function slugEdits(configText: string, slug: string, appRoute = false): TomlEdit[] {
   const wanted: TomlEdit[] = [
     { section: "github", key: "app_slug", value: tomlString(slug) },
     { section: "github", key: "bot_login", value: tomlString(botLoginFor(slug)) },
   ];
+  if (appRoute && readTomlKey(configText, "github", "auth")?.trim() === "user")
+    wanted.push({ section: "github", key: "auth", value: tomlString("app") });
   assertNoDryRunEdit(wanted);
   return changedEdits(configText, wanted);
 }
@@ -186,7 +194,7 @@ export function appSlugStep(opts: AppSlugStepOptions = {}): OnboardingStep {
       return { ok: false, checks };
     }
 
-    const edits = slugEdits(configText, identity.slug);
+    const edits = slugEdits(configText, identity.slug, githubAuthOf(ctx.choices) === "app");
     if (edits.length === 0) {
       checks.push({
         name: "config",
@@ -210,7 +218,11 @@ export function appSlugStep(opts: AppSlugStepOptions = {}): OnboardingStep {
         ok: true,
         detail:
           `corrected ${edits.map((e) => `[${e.section}] ${e.key}`).join(", ")} to match the App: app_slug = "${identity.slug}", ` +
-          `bot_login = "${botLoginFor(identity.slug)}". bot_login is how the daemon recognises its OWN reviews — a wrong one is ` +
+          `bot_login = "${botLoginFor(identity.slug)}"` +
+          (edits.some((e) => e.key === "auth")
+            ? ', auth = "app" (the daemon leaves your own account for the App when it restarts)'
+            : "") +
+          ". bot_login is how the daemon recognises its OWN reviews — a wrong one is " +
           "invisible until the reviewer mistakes itself for a human",
       });
     }

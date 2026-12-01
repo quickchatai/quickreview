@@ -76,7 +76,7 @@ choice (`qcr-model.json`) sits beside it, so they share that too.
   `auth.json.lock`, which is pi's own.
 
 **When the login expires or is revoked,** the home's login line says
-*login expired*, and auto-review shows *Paused: login*. `alt+l` (`l` on the
+_login expired_, and auto-review shows _Paused: login_. `alt+l` (`l` on the
 focused panel, or the `home_relogin` tool) signs in again through pi's own
 `/login`, for any provider. While auto-review runs, the home first pauses its refresher, the same
 handover the image's `login` mode makes, and waits until the refresher says it
@@ -136,7 +136,7 @@ host's login is never copied there.
 
 The wizard takes a machine with Docker to a working installation whose first
 review you have watched happen. It is an interactive session: a pi agent talks
-you through what the system is *while building it*, and every act it performs is
+you through what the system is _while building it_, and every act it performs is
 a named, deterministic tool whose result you see. The agent never improvises a
 shell command; the tools do the work, and the agent reads their output back to
 you honestly, red checks included.
@@ -171,8 +171,8 @@ wizard composes exactly those tools rather than replacing them.
   route needs a GitHub account that can create a GitHub App and install it on
   the repository you want reviewed.
 - **On the server route only**: a Linux machine you already reach as `ssh
-  <alias>`, with passwordless sudo there, and `ansible-playbook` installed on
-  *your* machine — the deploy is an Ansible run from here, over your ssh.
+<alias>`, with passwordless sudo there, and `ansible-playbook` installed on
+  _your_ machine — the deploy is an Ansible run from here, over your ssh.
 
 The steps run inside the home, on its own pi at the pinned version
 (`config.toml [pi]`, which the image carries and checks at every start), and on
@@ -220,27 +220,27 @@ topology chose. The GitHub question splits the list a second way: your own
 account (`user`) runs step 33, a GitHub App (`app`) runs steps 40 and 65 — once
 it is answered, exactly one of 33 and 40 is enabled.
 
-| # | step | route |
-|---|---|---|
-| 10 | preflight | both |
-| 20 | topology — where the reviewer lives | both |
-| 22 | ssh preflight | server |
-| 30 | model credential | both |
-| 33 | GitHub: your own account (the default), or an App | own account |
-| 35 | interview and `config.toml` | both |
-| 36 | escalation (optional, off by default) | both |
-| 38 | memory embeddings: local by default | both |
-| 39 | webhook ingress | both |
-| 40 | GitHub App: create, install, label | App |
-| 60 | memory keys, phase A | both |
-| 65 | reconcile the App's real slug | App |
-| 68 | deploy inventory | server |
-| 70 | bring the compose stack up | laptop |
-| 71 | deploy to the server | server |
-| 72 | memory keys, phase B | both |
-| 74 | verify the running system | both |
-| 76 | the proof round: review this one PR now (after setup) | both |
-| 78 | go live, or stay in dry-run (after setup) | both |
+| #   | step                                                  | route       |
+| --- | ----------------------------------------------------- | ----------- |
+| 10  | preflight                                             | both        |
+| 20  | topology — where the reviewer lives                   | both        |
+| 22  | ssh preflight                                         | server      |
+| 30  | model credential                                      | both        |
+| 33  | GitHub: your own account (the default), or an App     | own account |
+| 35  | interview and `config.toml`                           | both        |
+| 36  | escalation (optional, off by default)                 | both        |
+| 38  | memory embeddings: local by default                   | both        |
+| 39  | webhook ingress                                       | both        |
+| 40  | GitHub App: create, install, label                    | App         |
+| 60  | memory keys, phase A                                  | both        |
+| 65  | reconcile the App's real slug                         | App         |
+| 68  | deploy inventory                                      | server      |
+| 70  | bring the compose stack up                            | laptop      |
+| 71  | deploy to the server                                  | server      |
+| 72  | memory keys, phase B                                  | both        |
+| 74  | verify the running system                             | both        |
+| 76  | the proof round: review this one PR now (after setup) | both        |
+| 78  | go live, or stay in dry-run (after setup)             | both        |
 
 Steps 76 and 78 are **after setup**: they run and verify like the others, but
 the checklist completes without them, so setup finishes once the stack
@@ -321,7 +321,7 @@ anything**, that sudo on that machine needs no password, and that
 `ansible-playbook` is installed here.
 
 The one worth understanding: a passphrase-protected key with no agent does not
-fail, it *prompts* — and a prompt inside a deploy is an invisible hang. Every
+fail, it _prompts_ — and a prompt inside a deploy is an invisible hang. Every
 ssh the wizard runs carries `-o BatchMode=yes`, so it fails in the open instead.
 When your agent is empty this step hands you the exact `ssh-add` line to run
 **in your own shell**; the passphrase prompt belongs to your terminal and the
@@ -364,7 +364,7 @@ way in for the login the daemon actually reads:
 - **a daemon with a pi home of its own** (the server route, or a stack brought
   up without the shared login): the one `docker exec` line that runs the
   image's `login` mode there. That login lands on the container's
-  *persistent* pi-home volume, so a container recreate does not cost it;
+  _persistent_ pi-home volume, so a container recreate does not cost it;
 - **a key instead of a login:** a file `model-env/<ENV_NAME>` in the secrets
   dir, named for the environment variable the provider documents.
 
@@ -435,7 +435,9 @@ AI approval must never count as yours). What the step does, one ✓/✗ line eac
   route.
 
 **`app` — a GitHub App.** The step records the answer; steps 40 and 65 do the
-rest.
+rest. A config on your own account stays there until the App exists: step 65
+switches `[github] auth` to `"app"` with the App's slug, so the daemon never
+restarts onto an App that was not created.
 
 You can switch later by running the step again with the other answer. Nothing
 is deleted either way: an App's secrets and your token file stay where they are.
@@ -486,7 +488,7 @@ is **not** "send the hard ones to a human". The reviewer decides every pull
 request itself, on the merits, and posts a verdict — that never changes, and
 there is no setting here that makes a review wait for a person. What escalation
 adds is a **note beside that verdict**: an @-mention of one named person,
-pointing them at *one thing* — this file and these lines, this migration, this
+pointing them at _one thing_ — this file and these lines, this migration, this
 decision — with the question spelled out. It is a `[check this]` item with a
 name on it.
 
@@ -507,10 +509,10 @@ Two optional answers:
 - `shape` — `comment` (the default) posts the note. `review_request` **also**
   puts the pull request in that person's review-requested queue. Be aware of
   what you are choosing: GitHub words that queue entry "review this pull
-  request", which is exactly what is *not* being asked, so the note is still
+  request", which is exactly what is _not_ being asked, so the note is still
   posted alongside it and says so explicitly. `comment` is the shape that
   matches the intent.
-- `session_judgement` — may the reviewer *also* escalate on its own judgement?
+- `session_judgement` — may the reviewer _also_ escalate on its own judgement?
   Off by default. With it on it is still bounded to the same `targets`: a
   session that names anyone else is dropped by the daemon, not argued with.
 
@@ -582,7 +584,7 @@ tunnel on this computer, the named tunnel on a server.
 **`quick` — Cloudflare quick tunnel. No account, nothing to sign up for.**
 
 - No account, no credential, no DNS: it works within seconds of `docker compose
-  up`.
+up`.
 - The `*.trycloudflare.com` hostname **rotates** on every tunnel restart — and
   the daemon re-points the App's webhook URL itself, so this costs you nothing
   to operate.
@@ -601,7 +603,7 @@ tunnel on this computer, the named tunnel on a server.
   exhaust that; the paid tier lifts it.
 - Without a reserved domain the hostname still rotates, and the same self-heal
   covers it.
-- The authtoken lives in a *file* in your secrets dir, never on a command line:
+- The authtoken lives in a _file_ in your secrets dir, never on a command line:
   `<secrets>/ngrok_authtoken`.
 
 **`named` — your own Cloudflare tunnel, on your own domain.**
@@ -618,7 +620,7 @@ tunnel on this computer, the named tunnel on a server.
 
 - Nothing to install, nothing reachable from the internet: the daemon only makes
   outbound calls.
-- The reconcile poll becomes the *only* trigger path, so a review starts up to
+- The reconcile poll becomes the _only_ trigger path, so a review starts up to
   one poll interval late (`[daemon] poll_interval_s`, 300s by default).
 - What degrades, plainly: author replies do not route to the PR's session (the
   ping-pong path is webhook-driven), the `[feedback]` tuning loop never sees a
@@ -694,11 +696,11 @@ Then you click Install on your repo. The wizard verifies it through the App's
 own installation listing, checks that the repository is among the selected ones,
 and creates the three labels:
 
-| role | name | colour |
-|---|---|---|
-| trigger | `AI review requested` | blue |
+| role        | name                    | colour |
+| ----------- | ----------------------- | ------ |
+| trigger     | `AI review requested`   | blue   |
 | in progress | `AI review in progress` | yellow |
-| reviewed | `Automatic Review` | green |
+| reviewed    | `Automatic Review`      | green  |
 
 Those are the shipped defaults. The names come from **your** `config.toml`
 (`[github] trigger_label` and its two siblings, recorded by the interview at
@@ -715,13 +717,13 @@ Two things that trip people up:
   A rejected exchange is not a lost App: run the step again and it serves a
   fresh page with a fresh code. Nothing was written.
 - **Organization Apps need an owner's approval for `members: read`** — and that
-  approval is *deferrable*. It only powers the optional review-team trigger. The
+  approval is _deferrable_. It only powers the optional review-team trigger. The
   label trigger, which is the default way to ask for a review, works fully
   without it, so onboarding never waits for an org owner.
 
 Re-running the step never creates a second App: with valid credentials already
 in place it verifies the existing one instead. The only repository write it ever
-makes is creating those label *definitions* — it never applies a label to a PR,
+makes is creating those label _definitions_ — it never applies a label to a PR,
 never posts a review, never pushes a branch.
 
 ### 60 and 72 — Memory, in two phases
@@ -730,11 +732,11 @@ Memory is what lets the reviewer remember what it learned about your repo across
 pull requests. Three keys make it work, and **where each one lives is a security
 boundary**:
 
-| key | the secrets dir (the daemon's, read-only in its container) | the operator key file (yours) |
-|---|---|---|
-| root | `openviking_root_key` | never |
-| reviewer | `openviking_reviewer_key` | `OPENVIKING_REVIEWER_KEY` |
-| companion | **never** | `OPENVIKING_API_KEY` and `OPENVIKING_COMPANION_KEY` |
+| key       | the secrets dir (the daemon's, read-only in its container) | the operator key file (yours)                       |
+| --------- | ---------------------------------------------------------- | --------------------------------------------------- |
+| root      | `openviking_root_key`                                      | never                                               |
+| reviewer  | `openviking_reviewer_key`                                  | `OPENVIKING_REVIEWER_KEY`                           |
+| companion | **never**                                                  | `OPENVIKING_API_KEY` and `OPENVIKING_COMPANION_KEY` |
 
 The reviewer key is what the daemon and every review session hold, and the
 server confines it to the reviewer's namespace. The companion key is yours; it
@@ -742,10 +744,10 @@ must never reach the daemon host, because the container mounts the whole secrets
 directory read-only and a review session could read it there.
 
 **The step is two-phase, and the first phase ending red is expected.** The root
-key can be minted offline and must exist *before* the daemon boots, because the
+key can be minted offline and must exist _before_ the daemon boots, because the
 entrypoint renders it into the server's configuration — without it the memory
 engine degrades to a mode with no per-user confinement at all. The two user keys
-can only be issued *by a running server*. So step 60 places the root key, says
+can only be issued _by a running server_. So step 60 places the root key, says
 so plainly, and step 72 — after bring-up — mints the user keys, places them, and
 proves the confinement with the four-cell matrix. An inconclusive matrix row
 fails: a probe that cannot tell reach from refusal is never a pass.
@@ -764,7 +766,7 @@ key itself — and stays red, naming the provision, until they match.
 
 Nothing is ever re-issued. A key that already exists is read back and
 redistributed; a rotation would orphan every copy already handed out, so a file
-holding a *different* value is reported as a conflict and left alone.
+holding a _different_ value is reported as a conflict and left alone.
 
 **Declining memory is a supported answer, and the step tells the daemon.** The
 reviewer then runs memory-less: rounds still run and are never blocked or
@@ -804,10 +806,11 @@ set it yourself for them to find the relocated file.
 Your App's slug is only settled once the App exists: GitHub makes the name
 globally unique, and you can rename it on GitHub's own page afterwards. The
 config was filled before that. This step asks the App itself (`GET /app` with an
-App JWT) and corrects `[github] app_slug` and `bot_login` to match.
+App JWT) and corrects `[github] app_slug` and `bot_login` to match. On a
+switch from your own account it also sets `[github] auth = "app"`.
 
 It matters more than it looks. `bot_login` is how the reviewer recognises its
-own reviews and comments — and a wrong one fails *silently*: the posting guard
+own reviews and comments — and a wrong one fails _silently_: the posting guard
 reads the bot's own review as a human approval, the ping-pong path mistakes its
 own comments for the author's, and nothing else in the system checks it.
 
@@ -873,7 +876,7 @@ have run them and run the step again to see the stack up. The paths in that
 elsewhere. No secret is in any of it.
 
 Bring-up's own success bar is "the compose command succeeded and the daemon
-and memory containers are running". Whether the system *works* is step 74's
+and memory containers are running". Whether the system _works_ is step 74's
 question.
 
 ### 71 — Deploy to the server (server route)
@@ -980,7 +983,7 @@ If nothing happens it stops waiting and tells you what to check, in order: that
 the label is exactly the configured one (a near-miss looks like nothing
 happening); that the PR is in the configured repo, open, and not authored by the
 App itself; that polling-only ingress means allowing one poll interval; then the
-verification step and the daemon's event log. If a round *failed*, the commonest
+verification step and the daemon's event log. If a round _failed_, the commonest
 first-install cause is the review session having no working model credential —
 attach to the session and a login prompt there is your answer.
 
@@ -998,7 +1001,7 @@ What it reads out:
 
 > Right now `dry_run = true` in your config.toml. Everything runs — a labelled
 > PR starts a round, the lenses read the diff, the session writes a review — but
-> the single gate every GitHub write passes through records what it *would* have
+> the single gate every GitHub write passes through records what it _would_ have
 > done into `state/dryrun/` instead of doing it. Nothing this system has ever
 > done has reached your repository.
 >
