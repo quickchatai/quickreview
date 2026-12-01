@@ -69,6 +69,7 @@ import {
   readFileSync,
   readdirSync,
   renameSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
@@ -99,6 +100,23 @@ export const MEMORY_STEP_ID = "memory";
 /** Recorded choice: "configure" (default) | "declined". */
 export const MEMORY_CHOICE_KEY = CHOICE_KEYS.memory;
 export const MEMORY_RESTART_CHOICE_KEY = CHOICE_KEYS.memoryRestartOwed;
+/** The restart obligation as a file in the state dir, written before the
+ * switch reaches config.toml and removed once its delivery is done: choices
+ * and step data are saved only when the run returns, so a run interrupted
+ * during the delivery leaves this file behind and the restart stays owed. */
+function restartOwedMarker(ctx: StepContext): string {
+  return join(ctx.adapters.paths.stateDir, "onboarding", "memory.restart-owed");
+}
+
+/** Whether a memory switch's daemon restart is still owed: the marker an
+ * interrupted run leaves behind, else the recorded choice, else (no choice
+ * recorded) the step data's flag. */
+function restartOwedNow(ctx: StepContext): boolean {
+  if (existsSync(restartOwedMarker(ctx))) return true;
+  const recorded = ctx.choices[MEMORY_RESTART_CHOICE_KEY];
+  return typeof recorded === "boolean" ? recorded : ctx.data.restart_owed === true;
+}
+
 /** Private placement bookkeeping; verification follows the current locator. */
 export const KEYS_FILE_CHOICE_KEY = "openviking_keys_file";
 
@@ -549,6 +567,7 @@ function switchMemory(ctx: StepContext, on: boolean): CheckResult | null {
       detail: `[openviking] enabled = ${on ? "true" : "false"} would not load in ${path}: ${String(err)} — nothing was written`,
     };
   }
+  writeAtomic(restartOwedMarker(ctx), `${ctx.adapters.clock().toISOString()}\n`);
   writeAtomic(path, patched);
   return {
     name: MEMORY_SWITCH_CHECK,
@@ -954,10 +973,7 @@ export function memoryStep(opts: MemoryStepOptions = {}): OnboardingStep {
     },
 
     async run(ctx): Promise<StepReport> {
-      let restartOwed =
-        typeof ctx.choices[MEMORY_RESTART_CHOICE_KEY] === "boolean"
-          ? ctx.choices[MEMORY_RESTART_CHOICE_KEY] === true
-          : ctx.data.restart_owed === true;
+      let restartOwed = restartOwedNow(ctx);
       const perform = async (): Promise<StepReport> => {
         const choice = await askChoice(ctx);
         if (typeof choice !== "string")
@@ -974,6 +990,7 @@ export function memoryStep(opts: MemoryStepOptions = {}): OnboardingStep {
           MEMORY_STEP_ID,
         );
         restartOwed = delivery.restartOwed;
+        if (!restartOwed) rmSync(restartOwedMarker(ctx), { force: true });
         switchChecks.push(...delivery.checks);
         if (choice === "declined") {
           const declined = [...DECLINED_CHECKS, ...switchChecks];
@@ -1099,14 +1116,7 @@ export function memoryStep(opts: MemoryStepOptions = {}): OnboardingStep {
     },
 
     async verify(ctx): Promise<StepReport> {
-      // The recorded choice is authoritative: a run's data is merged into the
-      // step record, so an earlier decline's `declined` flag outlives a later
-      // configure. The flag counts only when no choice is recorded.
-      const delivery: CheckResult[] = (
-        typeof ctx.choices[MEMORY_RESTART_CHOICE_KEY] === "boolean"
-          ? ctx.choices[MEMORY_RESTART_CHOICE_KEY] === true
-          : ctx.data.restart_owed === true
-      )
+      const delivery: CheckResult[] = restartOwedNow(ctx)
         ? [
             {
               name: "daemon-restart",
@@ -1116,6 +1126,9 @@ export function memoryStep(opts: MemoryStepOptions = {}): OnboardingStep {
             },
           ]
         : [];
+      // The recorded choice is authoritative: a run's data is merged into the
+      // step record, so an earlier decline's `declined` flag outlives a later
+      // configure. The flag counts only when no choice is recorded.
       const recorded = ctx.choices[MEMORY_CHOICE_KEY];
       if (recorded === "declined" || (recorded === undefined && ctx.data.declined === true)) {
         const declined = [...DECLINED_CHECKS, switchStillOff(ctx), ...delivery];

@@ -756,7 +756,11 @@ end-of-day curator and the `[feedback]` sink have nowhere to write. Declining
 mints and places nothing; its one write is `[openviking] enabled = false` in
 config.toml — the daemon's word for "off" — so memory health reports "not
 monitored" and raises nothing (on the server route it ships with the next
-release). Configuring memory later switches it back on. The difference
+release). Configuring memory later switches it back on, and on this computer
+also points the daemon at the compose memory service (`endpoint = "remote"`,
+`host = "memory"`). Either switch restarts the daemon; until that restart is
+confirmed, `state/onboarding/memory.restart-owed` says it is owed, so a run cut
+off mid-restart still verifies red and the next run restarts it. The difference
 matters: with memory left ON and no reviewer key, a missing key is what it is —
 a credential failure — and memory health treats it as one: every
 round prompt carries a short `MEMORY UNAVAILABLE THIS ROUND` note (the session

@@ -66,6 +66,7 @@ import {
   type ProvisionModule,
 } from "../src/onboard/steps/memory.js";
 import { defaultSteps } from "../src/onboard/steps/index.js";
+import { waitFor } from "./helpers/wait-for.js";
 
 const provisionModule =
   (await import("../scripts/openviking-provision.mjs")) as unknown as ProvisionModule & {
@@ -687,6 +688,46 @@ describe("degraded modes stay legal and loud", () => {
     expect((await resumed.runStep(MEMORY_STEP_ID, { choice: "declined" })).ok).toBe(true);
     expect(restarts).toBe(2);
     expect((await resumed.verifyAll()).ok).toBe(true);
+  });
+
+  it("a switch cut off during its restart leaves the restart owed on disk, and the next run pays it", async () => {
+    placeConfig();
+    let restarts = 0;
+    let hang = true;
+    const a = adapters(fakeServer().fetchFn);
+    a.runner = {
+      run: async () => ({
+        code: 0,
+        stdout: JSON.stringify([{ Service: "daemon", State: "running" }]),
+        stderr: "",
+      }),
+    };
+    const options = stepOptions({
+      transport: {
+        stream: {
+          run: async () => {
+            restarts++;
+            // The process ends while the restart runs: the step never returns.
+            if (hang) return new Promise(() => undefined);
+            return { code: 0, stdout: "", stderr: "" };
+          },
+        },
+      },
+    });
+    void new OnboardingEngine([memoryStep(options)], a).runStep(MEMORY_STEP_ID, {
+      choice: "declined",
+    });
+    await waitFor(() => restarts > 0, "the restart to start");
+    expect(memoryEnabled()).toBe(false);
+    // The next process reads the checklist and the state directory afresh.
+    const red = await new OnboardingEngine([memoryStep(options)], a).verifyAll();
+    expect(red.results[0]!.failures.join(" ")).toMatch(/restart is still owed/);
+
+    hang = false;
+    const next = new OnboardingEngine([memoryStep(options)], a);
+    expect((await next.runStep(MEMORY_STEP_ID, { choice: "declined" })).ok).toBe(true);
+    expect(restarts).toBe(2);
+    expect((await new OnboardingEngine([memoryStep(options)], a).verifyAll()).ok).toBe(true);
   });
 
   it("declining mints nothing, tells the DAEMON memory is off, stays green, and says what memory-less means", async () => {
