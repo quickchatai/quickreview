@@ -952,7 +952,9 @@ The last decision, and it is yours alone, made after setup: re-run the wizard
 and ask for it. It is offered only after a completed
 proof round, and the wizard re-checks that round against the daemon's own state
 store first: this is the one decision it will not make on the strength of a
-checklist file.
+checklist file. The round must still be there, finished, with the verdict you
+were shown; when the daemon answers and it is not, the recorded proof is set
+aside, so the next attempt runs a new proof round.
 
 What it reads out:
 
@@ -973,7 +975,9 @@ What it reads out:
 
 **Declining is a finished installation, not a failure.** Labelled PRs get
 reviewed, the reviewer learns, the TUI and the companion work, and every review
-lands in `state/dryrun/` for you to read. You can flip whenever you like.
+lands in `state/dryrun/` for you to read. You can flip whenever you like. A
+decline is recorded only when both `config.toml` and the running daemon (its
+`status.json`, the value it read at boot) say dry-run.
 
 Accepting takes the explicit phrase `GO LIVE` — not "yes", because a flip is
 worth a sentence. In a pi that loads the wizard's tool belt, the go-live tool
@@ -982,7 +986,9 @@ count. The wizard then writes the flag, loads the result with the
 strict loader to prove it reads back false, restarts the daemon (on the server
 route that restart is `scripts/deploy.sh release <version>`, with all of its preflights
 intact — so a flip can fail for a reason that looks unrelated, like a dirty
-tree), and re-reads the flag from disk to confirm.
+tree), and re-reads the flag from disk to confirm. Until that restart is
+confirmed, `state/onboarding/golive.restart-owed` says it is owed, so a run cut
+off mid-restart still verifies red.
 
 This is the owner-only surface described in [docs/ownership.md](ownership.md):
 the wizard offers, the owner decides, and no other step in the wizard can move

@@ -851,6 +851,21 @@ export function proofRoundStep(opts: ProofStepOptions = {}): OnboardingStep {
         };
       }
       const round = obs.rounds.find((r) => r.round_no === proof.round_no);
+      // Same number, another verdict: another round than the one shown.
+      if (completedRound(round) && round.verdict !== proof.verdict) {
+        return {
+          ok: false,
+          checks: [
+            {
+              name: "proof",
+              ok: false,
+              detail:
+                `the daemon's state has #${proof.pr} round ${proof.round_no} with verdict ${round.verdict}, not the ` +
+                `${proof.verdict} you were shown — Fix: run this step again so the proof is the round the daemon recorded`,
+            },
+          ],
+        };
+      }
       return completedRound(round)
         ? {
             ok: true,

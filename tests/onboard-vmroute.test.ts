@@ -355,9 +355,7 @@ describe("the inventory is filled from the interview", () => {
     expect(/^openviking_endpoint:\s*"(\S+)"/m.exec(groupVars)?.[1]).toBe("remote");
     expect(cfg.openviking.endpoint).toBe("remote");
     expect(cfg.openviking.host).toBe(/^memory_container_name:\s*(\S+)/m.exec(groupVars)?.[1]);
-    expect(cfg.openviking.port).toBe(
-      Number(/^openviking_port:\s*(\d+)/m.exec(groupVars)?.[1]),
-    );
+    expect(cfg.openviking.port).toBe(Number(/^openviking_port:\s*(\d+)/m.exec(groupVars)?.[1]));
     expect(cfg.dry_run).toBe(loadConfig(join(repoRoot, "config.example.toml")).dry_run);
     expect((await e.verifyAll()).ok).toBe(true);
   });
@@ -1224,6 +1222,9 @@ describe("the go-live flip on the server route", () => {
             stderr: "",
           };
         }
+        // The running daemon's own mode, read by a decline.
+        if (line.includes("status.json"))
+          return { code: 0, stdout: JSON.stringify({ dry_run: true }), stderr: "" };
         return { code: 1, stdout: "", stderr: `unexpected ${cmd} ${line}` };
       },
     };

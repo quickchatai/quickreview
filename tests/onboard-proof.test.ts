@@ -585,6 +585,22 @@ describe("verify and resumability", () => {
     expect(all.results[0]!.failures.join(" ")).toMatch(/no longer shows #17 round 9/);
   });
 
+  it("a round of the same number with another verdict does not verify the recorded proof", async () => {
+    seedChoices({
+      [PROOF_CHOICE_KEY]: {
+        pr: 17,
+        round_no: 1,
+        verdict: "REQUEST_CHANGES",
+        completed_at: "2026-08-30T11:59:00Z",
+        review_shown: true,
+      },
+    });
+    const other = harness({ whyRounds: [[{ round_no: 1, status: "done", verdict: "APPROVE" }]] });
+    const all = await other.engine.verifyAll();
+    expect(all.results[0]!.ok).toBe(false);
+    expect(all.results[0]!.failures.join(" ")).toMatch(/verdict APPROVE/);
+  });
+
   it("does not ask twice: a re-run follows the PR it already recorded", async () => {
     seedChoices({
       [PROOF_CHOICE_KEY]: {
