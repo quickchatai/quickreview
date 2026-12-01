@@ -840,6 +840,56 @@ describe("the host side (bench.sh, ext.sh)", () => {
     }
   });
 
+  it("judge-report gets the credential ROUTE (and no credential) on the key route, so its default label is judge's", () => {
+    // The real script against a stub `docker` that logs its argv: no container runs.
+    const tmp = mkdtempSync(join(tmpdir(), "bench-apikey-judge-report-"));
+    try {
+      const bin = join(tmp, "bin");
+      mkdirSync(bin);
+      const log = join(tmp, "docker.log");
+      writeFileSync(join(bin, "docker"), `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> "${log}"\n`);
+      chmodSync(join(bin, "docker"), 0o755);
+      const reportCall = (auth: string | undefined, run: string): string => {
+        const env: NodeJS.ProcessEnv = {
+          PATH: `${bin}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+          HOME: tmp,
+          QCR_BENCH_RUNS_DIR: join(tmp, "runs"),
+          // no key file exists: a re-score must not need one
+          QCR_BENCH_OPENAI_ENV: join(tmp, "openai.env"),
+        };
+        if (auth !== undefined) env["QCR_BENCH_AUTH"] = auth;
+        const r = spawnSync(
+          "bash",
+          [
+            join(ROOT, "bench", "aacr", "bench.sh"),
+            "judge-report",
+            "--run",
+            run,
+            "--set",
+            "smoke10",
+          ],
+          { env, encoding: "utf8" },
+        );
+        expect(r.status, r.stderr).toBe(0);
+        return readFileSync(log, "utf8")
+          .trim()
+          .split("\n")
+          .filter((l) => l.startsWith("run "))
+          .at(-1)!;
+      };
+      const keyed = reportCall("api-key", "k-report");
+      expect(keyed).toContain("-e QCR_BENCH_AUTH=api-key");
+      expect(keyed).toContain("--network none");
+      expect(keyed).not.toContain("--env-file");
+      expect(keyed).not.toContain("pi-agent-src");
+      expect(keyed).toContain(" judge-report smoke10 ");
+      expect(reportCall(undefined, "l-report")).not.toContain("QCR_BENCH_AUTH");
+      expect(reportCall("login", "l2-report")).not.toContain("QCR_BENCH_AUTH");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   it("the login-only AACR judge shim is refused on the key route (--judge openai is the keyed path)", () => {
     expect(sh).toMatch(/--judge codex reads the pi login; on the API-key route use --judge openai/);
   });
