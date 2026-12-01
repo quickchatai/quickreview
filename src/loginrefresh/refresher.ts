@@ -203,6 +203,10 @@ export class LoginRefresher {
       deps.log(
         `login refresh: could not remove the old lock file ${legacy}; pi fails until it goes`,
       );
+    if (outcome === "undetermined")
+      deps.log(
+        `login refresh: left the old lock file ${legacy}: flock cannot tell whether an earlier refresher holds it; pi fails until it goes`,
+      );
     const r = new LoginRefresher(deps, lock);
     r.publish();
     await r.tick();

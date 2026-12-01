@@ -572,6 +572,23 @@ describe("the lock is never pi's", () => {
     expect(removeLegacyLockFile(join(dir, "absent.lock"))).toBe("absent");
   });
 
+  // MUTATION: unlink the old lock file whatever the probe answered (only a
+  // held lock refused) — a file an earlier build's refresher may still lock is
+  // removed on a probe that said nothing, and this fails.
+  it("removes the old lock file only when the probe got the lock: a probe that cannot tell leaves it", () => {
+    const dir = agentDir();
+    const legacy = join(dir, LEGACY_LOCK_FILE);
+    writeFileSync(legacy, "");
+    // flock that fails (cannot open the file, say), and flock that is not there
+    expect(removeLegacyLockFile(legacy, { flockBin: "false" })).toBe("undetermined");
+    expect(removeLegacyLockFile(legacy, { flockBin: join(dir, "no-such-flock") })).toBe(
+      "undetermined",
+    );
+    expect(existsSync(legacy)).toBe(true);
+    expect(removeLegacyLockFile(legacy)).toBe("removed");
+    expect(existsSync(legacy)).toBe(false);
+  });
+
   it("refuses to start while an earlier build's refresher still holds the old lock, and lets go of the new one", async () => {
     const r = await rig();
     const legacy = join(r.dir, LEGACY_LOCK_FILE);
