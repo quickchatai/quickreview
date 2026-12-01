@@ -132,11 +132,7 @@ export function prepareArmCases(o: {
     }
     clear.push(files);
   }
-  const selected = new Set(o.cases.map((c) => safeId(c.instance_id)));
-  for (const name of existsSync(resultsDir) ? readdirSync(resultsDir).sort() : []) {
-    if (!name.endsWith(".json") || name.startsWith("metrics_") || name.startsWith(".")) continue;
-    const id = name.slice(0, -".json".length);
-    if (selected.has(id)) continue;
+  for (const id of resultStemsOutside([resultsDir], o.cases)) {
     const summary = readJsonObject(join(o.outDir, "cases", id, "case-summary.json"));
     if (summary?.["arm"] === o.arm && JSON.stringify(summary["fingerprint"]) === want) continue;
     o.log(`${o.arm}: ${id} (not in this run) was reviewed by ${o.differs} — its result is dropped`);
@@ -146,6 +142,27 @@ export function prepareArmCases(o: {
   if (!o.resume || clear.length) dropMetrics();
   for (const files of clear) for (const f of files) rmSync(f, { force: true });
   return { beforeReview: dropMetrics, dropped };
+}
+
+/** The cases outside the selection that the given results dirs hold a result
+ * file for, by its name (`safeId` of the instance), sorted: what an eval over
+ * the whole set would score beside the selection. Metrics files and dotfiles
+ * are not results. */
+export function resultStemsOutside(
+  dirs: readonly string[],
+  cases: readonly BenchCase[],
+): string[] {
+  const selected = new Set(cases.map((c) => safeId(c.instance_id)));
+  const stems = new Set<string>();
+  for (const dir of dirs) {
+    if (!existsSync(dir)) continue;
+    for (const name of readdirSync(dir)) {
+      if (!name.endsWith(".json") || name.startsWith("metrics_") || name.startsWith(".")) continue;
+      const stem = name.slice(0, -".json".length);
+      if (!selected.has(stem)) stems.add(stem);
+    }
+  }
+  return [...stems].sort();
 }
 
 /** The run record's lifecycle fields: a resume keeps the run's start and adds

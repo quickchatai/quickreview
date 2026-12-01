@@ -57,7 +57,7 @@ export {
 } from "@quickchatai/pi-quickreview/src/engine/context.js";
 export { benchConfig } from "../reviewcontext.js";
 import type { Runtime, SessionSpec } from "@quickchatai/pi-quickreview/src/engine/port.js";
-import { publishChangedResult } from "./publication.js";
+import { publishChangedResult, readJsonObject } from "./publication.js";
 import {} from "@quickchatai/pi-quickreview/src/reviewrender.js";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
@@ -125,6 +125,7 @@ import {
 } from "./aacr.js";
 import { GIT_ISOLATION_ENV, must, run } from "./exec.js";
 import { dropMetricsFiles } from "./report.js";
+import { resultStemsOutside } from "./armrun.js";
 import { authFingerprint } from "./auth.js";
 import { withAuthModels } from "./keyroute.js";
 import { contextFor as installContextFor } from "../reviewcontext.js";
@@ -1116,16 +1117,17 @@ function caseFiles(outDir: string, c: BenchCase): [string, ...string[]] {
 
 /** Remove one case's summary, result files and judge inputs (review body and
  * comments) — a retained input would be read as the next attempt's review. A variant whose result file
- * was there loses its metrics with it (they scored that file). Returns the
- * metrics files removed per variant. */
-function removeCaseFiles(outDir: string, c: BenchCase): MetricsDropped {
+ * was there loses its metrics with it (they scored that file). The case is
+ * named by its files' stem (`safeId` of the instance). Returns the metrics
+ * files removed per variant. */
+function removeCaseFiles(outDir: string, stem: string): MetricsDropped {
   const dropped: MetricsDropped = [];
-  rmSync(caseFiles(outDir, c)[0], { force: true });
-  const caseDir = join(outDir, "cases", safeId(c.instance_id));
+  const caseDir = join(outDir, "cases", stem);
+  rmSync(join(caseDir, "case-summary.json"), { force: true });
   for (const f of [CASE_FILES.review, CASE_FILES.comments])
     rmSync(join(caseDir, f), { force: true });
   for (const v of Object.keys(VARIANTS) as Variant[]) {
-    const file = caseResultFile(outDir, c, v);
+    const file = join(outDir, "results", v, `${stem}.json`);
     if (!existsSync(file)) continue;
     dropped.push({ variant: v, metrics: dropMetricsFiles(join(outDir, "results", v)).length });
     rmSync(file, { force: true });
@@ -1172,8 +1174,35 @@ export function dropForeignCases(
     log(
       `review: ${c.instance_id} was reviewed by a different build/profile — its result is dropped`,
     );
-    logDroppedMetrics(removeCaseFiles(outDir, c), log, "review");
+    logDroppedMetrics(removeCaseFiles(outDir, safeId(c.instance_id)), log, "review");
     dropped.push(c.instance_id);
+  }
+  return dropped;
+}
+
+/** The run dir's cases OUTSIDE this selection (an `--only` run): an eval
+ * scores every result file a variant dir holds under the run.json about to be
+ * written, so a case whose summary records another fingerprint (or none, or
+ * cannot be read, or is missing) loses its summary, judge inputs and every
+ * variant's result, the metrics they fed going with them. A case this
+ * configuration produced stays. Returns the dropped cases by file stem. */
+function dropForeignOutside(
+  outDir: string,
+  cases: readonly BenchCase[],
+  fingerprint: RunFingerprint,
+  log: (line: string) => void,
+): string[] {
+  const dirs = Object.keys(VARIANTS).map((v) => join(outDir, "results", v));
+  const want = JSON.stringify(fingerprint);
+  const dropped: string[] = [];
+  for (const stem of resultStemsOutside(dirs, cases)) {
+    const s = readJsonObject(join(outDir, "cases", stem, "case-summary.json"));
+    if (JSON.stringify(s?.["fingerprint"] ?? null) === want) continue;
+    log(
+      `review: ${stem} (not in this run) was reviewed by a different build/profile — its result is dropped`,
+    );
+    logDroppedMetrics(removeCaseFiles(outDir, stem), log, "review");
+    dropped.push(stem);
   }
   return dropped;
 }
@@ -1182,18 +1211,22 @@ export function dropForeignCases(
  * clears every case it owns; a resumed run keeps the cases this fingerprint
  * produced and drops the rest (dropForeignCases), so a run stopped partway
  * (AuthExpiring) leaves those cases missing rather than scored under the new
- * configuration's label. The fingerprint is the one the case containers
- * compute: bench.sh gives the init phase the same QCR_BENCH_AUTH. Returns the
- * dropped instance ids of a resume. */
+ * configuration's label. Either way the cases outside the selection keep only
+ * what this fingerprint produced (dropForeignOutside). The fingerprint is the
+ * one the case containers compute: bench.sh gives the init phase the same
+ * QCR_BENCH_AUTH. Returns the dropped cases: a resume's selected ones by
+ * instance id, then those outside by file stem. */
 export function prepareReviewCases(
   outDir: string,
   cases: readonly BenchCase[],
   opts: { resume: boolean; fingerprint: RunFingerprint },
   log: (line: string) => void,
 ): string[] {
-  if (opts.resume) return dropForeignCases(outDir, cases, opts.fingerprint, log);
-  for (const c of cases) logDroppedMetrics(removeCaseFiles(outDir, c), log, "review");
-  return [];
+  const outside = dropForeignOutside(outDir, cases, opts.fingerprint, log);
+  if (opts.resume) return [...dropForeignCases(outDir, cases, opts.fingerprint, log), ...outside];
+  for (const c of cases)
+    logDroppedMetrics(removeCaseFiles(outDir, safeId(c.instance_id)), log, "review");
+  return outside;
 }
 
 /** The record of a case that was never prefetched: a failed summary carrying

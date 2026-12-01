@@ -1914,8 +1914,11 @@ describe("prepareReviewCases: what a review run keeps of an earlier invocation",
         { resume: true, fingerprint: fp },
         (l) => lines.push(l),
       );
-      expect(dropped).toEqual([]);
-      expect(lines).toEqual([]);
+      // (the seed's other cases lie outside this selection: the sweep's test is below)
+      for (const c of [cases[0]!, cases[4]!]) {
+        expect(dropped, c.instance_id).not.toContain(c.instance_id);
+        expect(lines.join("\n"), c.instance_id).not.toContain(c.instance_id);
+      }
       expect(has(out, cases[0]!)).toEqual([true, true]);
       // the failed summary AND its empty result file: the scorer's denominator keeps it
       expect(has(out, cases[4]!)).toEqual([true, true]);
@@ -1957,6 +1960,40 @@ describe("prepareReviewCases: what a review run keeps of an earlier invocation",
         "o__r@5",
       ]);
     });
+  });
+
+  // MUTATION: skip the out-of-selection sweep in prepareReviewCases (runner.ts) — this fails
+  it("a case outside the selection keeps its results only when this configuration made them", () => {
+    for (const resume of [true, false])
+      run((out) => {
+        const all = join(out, "results", "all");
+        writeFileSync(join(all, "metrics_ocr_round_1.json"), "{}\n");
+        const judged = join(out, "cases", safeId(cases[1]!.instance_id), "review.md");
+        writeFileSync(judged, "old body\n");
+        const lines: string[] = [];
+        // an --only run of cases[0]: every other case's results are in the variant dirs
+        const dropped = prepareReviewCases(
+          out,
+          [cases[0]!],
+          { resume, fingerprint: fp },
+          (l) => lines.push(l),
+        );
+        // another fingerprint, none, or no summary at all: every variant's result goes
+        for (const c of [cases[1]!, cases[2]!, cases[3]!]) {
+          const id = safeId(c.instance_id);
+          expect(dropped, id).toContain(c.instance_id);
+          expect(existsSync(join(out, "cases", id, "case-summary.json")), id).toBe(false);
+          for (const v of Object.keys(VARIANTS))
+            expect(existsSync(join(out, "results", v, `${id}.json`)), `${id} ${v}`).toBe(false);
+          expect(lines.join("\n")).toContain(`review: ${id} (not in this run) was reviewed by`);
+        }
+        expect(existsSync(judged)).toBe(false);
+        // what this configuration produced stays, a never-prefetched case's empty result too
+        expect(has(out, cases[4]!)).toEqual([true, true]);
+        expect(dropped).not.toContain(cases[4]!.instance_id);
+        // the score counted the dropped results
+        expect(existsSync(join(all, "metrics_ocr_round_1.json"))).toBe(false);
+      });
   });
 
   it("a fresh run clears every case it owns, whatever produced it", () => {
