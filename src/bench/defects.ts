@@ -272,7 +272,7 @@ export function reviewForJudge(runDir: string, instanceId: string): ReviewForJud
   // a scored row has its path and text.
   let movedUnseen = patches === undefined ? (posInt(summary?.comments?.reanchored) ?? 0) : 0;
   const matched = new Set<number>();
-  for (const row of commentsEnvelope(posted)) {
+  for (const row of commentsEnvelope(posted) ?? []) {
     const r = (row ?? {}) as Record<string, unknown>;
     if (typeof r["side"] !== "string" || r["side"].toUpperCase() !== "LEFT") continue;
     const raw =

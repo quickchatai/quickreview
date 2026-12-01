@@ -225,16 +225,16 @@ export function policeBenchOutput(args: {
 }): { comments: unknown[]; reviewMd: string; record: unknown; report: BenchPostingReport } {
   const { policy } = args;
   const runs = args.patches ? runsByPath(args.patches) : undefined;
-  const rawRows = commentsEnvelope(args.comments);
+  const rawRows = commentsEnvelope(args.comments) ?? [];
   const record =
     typeof args.record === "object" && args.record !== null && !Array.isArray(args.record)
       ? (structuredClone(args.record) as Record<string, unknown>)
       : null;
-  const entries: Array<Record<string, unknown>> = Array.isArray(record?.["findings"])
-    ? (record["findings"] as unknown[]).filter(
-        (e): e is Record<string, unknown> => typeof e === "object" && e !== null,
-      )
-    : [];
+  // The entries `recordPostsPartialChain` read, the legacy `candidates`
+  // spelling included; written back as `findings`, as the renderer shapes them.
+  const entries: Array<Record<string, unknown>> = ((record && recordEntries(record)) ?? []).filter(
+    (e): e is Record<string, unknown> => typeof e === "object" && e !== null,
+  );
   const posted = entries.filter((e) => entryDisposition(e) === "posted");
   const keys = recordPostingKeys(entries);
 
@@ -467,7 +467,8 @@ export function benchPolicyToEnforce(
  * Apply the policy to one case dir, in place: the session's files move to
  * `POLICED_ORIGINALS`, the policed ones take their names, and the report goes
  * to `posting-policy.json`. Null when the session wrote no comments file, or
- * one that does not parse (nothing to police — the case scores as it stands).
+ * one that does not parse or is in neither accepted envelope (nothing to
+ * police — the case scores as it stands).
  */
 export function enforceBenchPosting(
   caseDir: string,
@@ -478,10 +479,11 @@ export function enforceBenchPosting(
 ): BenchPostingReport | null {
   const cPath = join(caseDir, CASE_FILES.comments);
   if (!existsSync(cPath)) return null;
-  // A comments file that does not parse is left as the session wrote it, so
-  // the case reads as unparseable output — never rewritten as an empty review.
+  // A comments file that does not parse, or parses to neither accepted
+  // envelope, is left as the session wrote it, so the case reads as
+  // unreadable output — never rewritten as an empty review.
   const comments = readJsonOr(cPath);
-  if (comments === undefined) return null;
+  if (commentsEnvelope(comments) === null) return null;
   const rPath = join(caseDir, CASE_FILES.review);
   const fPath = join(caseDir, CASE_FILES.findings);
   const reviewMd = existsSync(rPath) ? readFileSync(rPath, "utf8") : "";

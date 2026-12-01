@@ -865,7 +865,7 @@ export function posInt(v: unknown): number | undefined {
  * never reached.
  */
 export function parseSessionComments(raw: unknown): { comments: BenchComment[]; dropped: number } {
-  const rows = commentsEnvelope(raw);
+  const rows = commentsEnvelope(raw) ?? [];
   const comments: BenchComment[] = [];
   let dropped = 0;
   for (const row of rows) {

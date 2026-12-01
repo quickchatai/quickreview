@@ -21,7 +21,7 @@ import type { Ecosystem } from "../ecosystem.js";
 import type { PrFileEntry } from "../githubcore.js";
 import { CONTEXT_PACK_FILE } from "../contextpack.js";
 import type { RoundMemory } from "../memoryport.js";
-import { isDefaultPosting } from "../postingpolicy.js";
+import { DEFAULT_POSTING_POLICY, isDefaultPosting } from "../postingpolicy.js";
 import {
   modelErrorKind,
   modelErrorsFromEvents,
@@ -707,8 +707,10 @@ export function settleRound(
         );
       }
       // The `[posting]` cut ran inside the render step, as on the live
-      // route — so a caller must not cut a second time.
-      if (!isDefaultPosting(cfg.posting)) {
+      // route, and a caller never cuts a rendered case again. Its report:
+      // under a profile's policy always, and under the default whenever the
+      // cut withheld anything (the quiet backstop, a partial chain).
+      if (!isDefaultPosting(cfg.posting) || out.withheld.length > 0) {
         result.renderedPosting = {
           kept: out.rendered.comments.length + out.rendered.in_body,
           withheld: out.withheld.map((w) => ({
@@ -720,7 +722,7 @@ export function settleRound(
             word: w.word,
             title: w.title,
           })),
-          body: cfg.posting!.body,
+          body: (cfg.posting ?? DEFAULT_POSTING_POLICY).body,
         };
         writeFileSync(
           join(outDir, POLICED_ORIGINALS[3]),

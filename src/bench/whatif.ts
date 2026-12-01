@@ -447,8 +447,10 @@ export function linkRecord(
     candidates.forEach((c, ci) => {
       if (!f.path || c.path !== f.path) return;
       const sameLens = f.lenses.length === 0 || f.lenses.includes(c.lens);
+      // A line counts on its own side of the diff: lines on opposite sides
+      // are not comparable, a weak but real tie like a lineless one.
       const delta =
-        f.line !== undefined && c.line !== undefined
+        f.line !== undefined && c.line !== undefined && (f.side ?? "RIGHT") === c.side
           ? Math.abs(f.line - c.line)
           : f.line === undefined && c.line === undefined
             ? 0
@@ -549,8 +551,8 @@ export interface ExtraProvenance {
   record_id?: string;
   link?: LinkHow;
   /** `lens-claim`: the lens's own claim sentence. `record-evidence`: no raw
-   * candidate could be linked to this record row, so its evidence stands in
-   * (never its `reason`). */
+   * candidate could be linked to this merged or folded record row, so its
+   * evidence stands in (never its `reason`). */
   text_source: "lens-claim" | "record-evidence";
   /** Where the anchor came from: the lens's own `path`/`line`/`side` (the
    * rule), or the record's line when the lens gave none. */
@@ -637,9 +639,11 @@ export function recordExtras(
       out.push(x);
       continue;
     }
-    // No raw candidate fits: the record's evidence is the only description of
-    // WHAT it claimed (its reason says why it was dropped). Flagged.
-    if (!l.record.evidence) continue;
+    // No raw candidate fits. A merged or folded row's evidence is the only
+    // description of WHAT it claimed (its reason says why it was dropped).
+    // Flagged. A killed or doubted row adds nothing: its evidence may be the
+    // validator's rebuttal, not the claim it rejected.
+    if (origin === "killed" || !l.record.evidence) continue;
     out.push({
       path: l.record.path,
       ...(l.record.line !== undefined ? { line: l.record.line } : {}),

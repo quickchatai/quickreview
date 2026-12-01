@@ -302,28 +302,27 @@ describe("a completed benchmark process with invalid output guarantees", () => {
       1,
     );
   });
-  it("a quiet rendered round is policed once: the session's record is kept, the cut reported by none", async () => {
-    const entry = (id: string, postedAs: string, severity: string) => ({
-      id,
-      path: "b.ts",
-      line: 1,
-      side: "RIGHT",
-      lens: "pass-baseline",
-      severity,
-      confidence: 0.9,
-      disposition: "posted",
-      posted_as: postedAs,
-      title: `Finding ${id}`,
-      body: `Body of ${id}.`,
-    });
+  const entry = (id: string, postedAs: string, severity: string) => ({
+    id,
+    path: "b.ts",
+    line: 1,
+    side: "RIGHT",
+    lens: "pass-baseline",
+    severity,
+    confidence: 0.9,
+    disposition: "posted",
+    posted_as: postedAs,
+    title: `Finding ${id}`,
+    body: `Body of ${id}.`,
+  });
+  it("a quiet rendered round is policed once: the session's record is kept, the cut reported by the render", async () => {
     const findings = {
       verdict: "REQUEST_CHANGES",
       summary: "One blocker.",
       findings: [entry("blocker", "blocker", "P1"), entry("nit", "nit", "nit")],
     };
-    // MUTATION: run the bench's posting pass on a rendered case again
-    // (runner.ts `outcome !== undefined && record === undefined`) — this fails
     const summary = await finished(true, false, { quiet: true, findings });
+    expect(summary.status).toBe("ok");
     const caseDir = join(lastOut, "cases", safeId(summary.instance_id));
     // The render withheld the nit and kept the session's record beside.
     const rendered = JSON.parse(readFileSync(join(caseDir, "findings-record.json"), "utf8"));
@@ -334,8 +333,41 @@ describe("a completed benchmark process with invalid output guarantees", () => {
       readFileSync(join(caseDir, "findings-record.session.json"), "utf8"),
     );
     expect(original).toEqual(findings);
+    // MUTATION: in round.ts, report renderedPosting only under a profile's
+    // policy (drop `out.withheld.length > 0`) — this fails
+    expect(summary.posting?.withheld.map((w) => w.word)).toEqual(["nits-off"]);
+    expect(summary.posting?.kept).toBe(1);
+    const report = JSON.parse(readFileSync(join(caseDir, "posting-policy.json"), "utf8"));
+    expect(report).toEqual(summary.posting);
+  });
+  it("a rendered round the render cut nothing from is not policed again by the bench", async () => {
+    const findings = {
+      verdict: "REQUEST_CHANGES",
+      summary: "One blocker.",
+      findings: [entry("blocker", "blocker", "P1")],
+    };
+    // MUTATION: run the bench's posting pass on a rendered case again
+    // (runner.ts `outcome !== undefined && record === undefined`) — this fails
+    const summary = await finished(true, false, { quiet: true, findings });
+    expect(summary.status).toBe("ok");
+    const caseDir = join(lastOut, "cases", safeId(summary.instance_id));
     expect(summary.posting).toBeUndefined();
-    expect(existsSync(join(caseDir, "posting-policy.json"))).toBe(false);
+    for (const f of [
+      "posting-policy.json",
+      "comments.session.json",
+      "findings-record.session.json",
+    ])
+      expect(existsSync(join(caseDir, f)), f).toBe(false);
+  });
+  // MUTATION: make commentsEnvelope return [] for an unsupported shape — this fails
+  it("a handwritten comments file in neither accepted shape is no output, never an ok empty review", async () => {
+    const one = { path: "b.ts", line: 1, body: "[blocker] x" };
+    const summary = await finished(true, false, { comments: JSON.stringify(one), render: false });
+    expect(summary.status).toBe("no-output");
+    expect(summary.error).toMatch(/comments\.json/);
+    // Left as the session wrote it.
+    const caseDir = join(lastOut, "cases", safeId(summary.instance_id));
+    expect(JSON.parse(readFileSync(join(caseDir, "comments.json"), "utf8"))).toEqual(one);
   });
 });
 

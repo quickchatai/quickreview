@@ -132,6 +132,7 @@ import {
   type PrefetchMeta,
   type Variant,
 } from "./aacr.js";
+import { commentsEnvelope } from "./artifacts.js";
 import { GIT_ISOLATION_ENV, must, run } from "./exec.js";
 import { dropMetricsFiles } from "./report.js";
 import { resultStemsOutside } from "./armrun.js";
@@ -1000,6 +1001,11 @@ export async function reviewCase(
     // The profile's `[posting]` policy, applied to what the session wrote
     // exactly as production posting applies it: an over-posting session is
     // still cut, and what is cut is recorded `withheld` (originals kept beside).
+    // A case is policed ONCE. A rendered case was cut by the render step, quiet
+    // backstop included, which kept the session's record beside and reports
+    // what it cut (round.ts `renderedPosting`); a second pass would overwrite
+    // that original and report nothing cut. Only a case the round did not
+    // render gets the bench's own pass.
     if (renderedPosting) {
       summary.posting = renderedPosting;
       log(
@@ -1007,10 +1013,7 @@ export async function reviewCase(
       );
     } else if (outcome !== undefined && record === undefined) {
       // A hand-written case (no render): the profile's policy, or — under the
-      // default — the partial-chain cut alone, when the record posts one. A
-      // rendered case was cut by the render step, quiet backstop included,
-      // which kept the session's record beside: a second pass would overwrite
-      // that original and report nothing cut.
+      // default — the partial-chain cut alone, when the record posts one.
       const quiet = ctx.cfg.review.quiet === true;
       const enforce = benchPolicyToEnforce(caseDir, ctx.cfg.posting, quiet);
       const policed = enforce
@@ -1024,6 +1027,9 @@ export async function reviewCase(
       }
     }
     const rawComments = readJson(join(caseDir, CASE_FILES.comments));
+    // A comments file in neither accepted envelope is unreadable output, never
+    // an empty review.
+    const badEnvelope = rawComments !== undefined && commentsEnvelope(rawComments) === null;
     summary.verdict = typeof outcome?.["verdict"] === "string" ? outcome["verdict"] : null;
     summary.executed_passes = Array.isArray(outcome?.["passes"])
       ? (outcome["passes"] as Array<Record<string, unknown>>).map((p) => executedAgent(p))
@@ -1038,6 +1044,7 @@ export async function reviewCase(
         ? "failed"
         : outcome === undefined ||
             rawComments === undefined ||
+            badEnvelope ||
             (ctx.cfg.review.render_outputs && record === undefined)
           ? "no-output"
           : summary.verdict === "APPROVE" || summary.verdict === "REQUEST_CHANGES"
@@ -1056,6 +1063,9 @@ export async function reviewCase(
     if (summary.status === "no-output" && summary.error === undefined) {
       const still = [
         ...unparseableOutputs(caseDir, ctx.cfg.review.render_outputs),
+        ...(badEnvelope
+          ? [`${CASE_FILES.comments} is neither a comments array nor {"comments": [...]}`]
+          : []),
         ...missingOutputs(caseDir, ctx.cfg.review.render_outputs).map(
           (name) => `${name} not written`,
         ),
