@@ -1972,11 +1972,8 @@ describe("prepareReviewCases: what a review run keeps of an earlier invocation",
         writeFileSync(judged, "old body\n");
         const lines: string[] = [];
         // an --only run of cases[0]: every other case's results are in the variant dirs
-        const dropped = prepareReviewCases(
-          out,
-          [cases[0]!],
-          { resume, fingerprint: fp },
-          (l) => lines.push(l),
+        const dropped = prepareReviewCases(out, [cases[0]!], { resume, fingerprint: fp }, (l) =>
+          lines.push(l),
         );
         // another fingerprint, none, or no summary at all: every variant's result goes
         for (const c of [cases[1]!, cases[2]!, cases[3]!]) {

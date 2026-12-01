@@ -150,10 +150,7 @@ export function prepareArmCases(o: {
  * file for, by its name (`safeId` of the instance), sorted: what an eval over
  * the whole set would score beside the selection. Metrics files and dotfiles
  * are not results. */
-export function resultStemsOutside(
-  dirs: readonly string[],
-  cases: readonly BenchCase[],
-): string[] {
+export function resultStemsOutside(dirs: readonly string[], cases: readonly BenchCase[]): string[] {
   const selected = new Set(cases.map((c) => safeId(c.instance_id)));
   const stems = new Set<string>();
   for (const dir of dirs) {
