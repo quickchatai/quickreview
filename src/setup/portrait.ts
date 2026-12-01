@@ -231,6 +231,10 @@ export function factsKey(f: PortraitFacts): string {
   // A portrait that never saw a scan keeps the key it had before the scan
   // section existed, so the upgrade alone never stales a narrative.
   if (lines.scan!.length === 0) delete lines.scan;
+  // Each section's lines in sorted order: the key is over which lines there
+  // are, as `factsDiff` compares them, so the same units saved in another
+  // order are the same shape.
+  for (const section of Object.values(lines)) section.sort();
   return createHash("sha256").update(JSON.stringify(lines)).digest("hex").slice(0, FACTS_KEY_HEX);
 }
 
@@ -288,6 +292,34 @@ function factsVersionError(v: unknown, at: string): string | null {
   } catch (err) {
     return `\`${at}.facts\` is not portrait facts (${String(err)})`;
   }
+  const scan = scanSectionError(f.scan);
+  if (scan !== null) return `\`${at}.facts.scan\` ${scan}`;
+  return null;
+}
+
+/** Why a scan section is not one every reader can walk, or null. Walked
+ * whatever its state: an `unreadable` section is still rendered (its partial
+ * counts and hotspots), so it carries the same lists as an `ok` one. */
+function scanSectionError(s: unknown): string | null {
+  if (s === undefined || s === null) return null;
+  if (typeof s !== "object") return "is not a scan section";
+  const o = s as Partial<PortraitScan>;
+  const t = o.findings as Partial<PortraitScan["findings"]> | null | undefined;
+  if (
+    (o.state !== "ok" && o.state !== "unreadable") ||
+    typeof t !== "object" ||
+    t === null ||
+    typeof t.by_severity !== "object" ||
+    t.by_severity === null ||
+    !Array.isArray(t.units) ||
+    !Array.isArray(o.hotspots)
+  )
+    return "is not {state, findings {by_severity, units}, hotspots}";
+  try {
+    scanShape({ ...(o as PortraitScan), state: "ok" });
+  } catch (err) {
+    return `cannot be walked (${String(err)})`;
+  }
   return null;
 }
 
@@ -342,15 +374,22 @@ export type AssembleResult =
 /**
  * Store freshly assembled facts. A new SHAPE rotates the stored current into
  * `previous`; the same shape refreshes current in place, so re-assembling
- * after a commit never throws away the version the diff is against. A facts
+ * after a commit never throws away the version the diff is against. The same
+ * shape is no line added or removed in any section (`factsDiff`), and it
+ * keeps the stored key: a key written before the key was order-free still
+ * names these facts, so no narrative stored against it reads stale. A facts
  * file this version cannot read refuses rather than being replaced.
  */
 export function saveFacts(fs: StateFs, facts: PortraitFacts, now: Date): AssembleResult {
   const prior = readPortraitFacts(fs);
   if (prior.state === "unreadable") return { ok: false, errors: [prior.error] };
-  const current: FactsVersion = { key: factsKey(facts), assembled_at: now.toISOString(), facts };
   const before = prior.state === "ok" ? prior.file : null;
-  const unchanged = before !== null && before.current.key === current.key;
+  const unchanged = before !== null && factsDiff(before.current.facts, facts).length === 0;
+  const current: FactsVersion = {
+    key: unchanged ? before.current.key : factsKey(facts),
+    assembled_at: now.toISOString(),
+    facts,
+  };
   const previous = before === null ? null : unchanged ? before.previous : before.current;
   const file: PortraitFactsFile = { version: PORTRAIT_FACTS_VERSION, current, previous };
   try {
@@ -394,7 +433,10 @@ export function renderNarrative(
   return `<!-- qcr repo portrait narrative · facts ${factsKey} at ${head ? head.slice(0, 12) : "unknown-head"} · written ${writtenAt} -->\n\n${body}\n`;
 }
 
-export function parseNarrative(text: string): NarrativeDoc {
+export function parseNarrative(raw: string): NarrativeDoc {
+  // A file resaved with CRLF (or CR) line endings is the same narrative: its
+  // header still names its facts, and its body compares as the stored text.
+  const text = raw.replace(/\r\n?/g, "\n");
   const m = HEADER_RE.exec(text);
   if (!m) return { facts_key: null, written_at: null, body: text.trim() };
   return { facts_key: m[1]!, written_at: m[3]!, body: text.slice(m[0].length).trim() };
