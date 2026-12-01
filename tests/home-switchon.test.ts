@@ -38,7 +38,7 @@ import {
 import type { OnboardAdapters, ProcessResult } from "../src/onboard/engine.js";
 import { BROUGHT_UP_CHOICE_KEY } from "../src/onboard/steps/bringup.js";
 import { GO_LIVE_CONFIRMATION, GO_LIVE_STEP_ID, goLiveStep } from "../src/onboard/steps/golive.js";
-import { memoryOnStack } from "../src/home/memory.js";
+import { MEMORY_ON, memoryOnStack } from "../src/home/memory.js";
 import { MEMORY_SERVER_CHECK } from "../src/onboard/steps/memory.js";
 import { MEMORY_KEYS_STEP_ID } from "../src/onboard/steps/memorykeys.js";
 import { PROOF_CHOICE_KEY, PROOF_STEP_ID, proofRoundStep } from "../src/onboard/steps/proof.js";
@@ -321,6 +321,22 @@ describe("running switch-on", () => {
     expect(ran[0]!.input).toEqual({ choice: "configure" });
   });
 
+  // The engine is stopped after the walk (stopMemory); a daemon still told
+  // memory is on would watch it as a failed service.
+  // MUTATION: run the memory step over a recorded answer only on a yes in
+  // runSteps — this fails.
+  it("a memory no runs the memory step again over an earlier yes, before the engine stops", async () => {
+    const ran: Ran[] = [];
+    const checklist = checklistOver(fakeSteps(ran));
+    const base = { checklist, repo: null, dryRun: () => false, stopMemory: stopped };
+    await runSwitchOn({ ...base, answers: { memory: true, confirmed: true } });
+    ran.length = 0;
+    const out = await runSwitchOn({ ...base, answers: { memory: false, confirmed: true } });
+    expect(ran.map((r) => r.id)).toEqual(["memory", DAEMON_START_STEP_ID]);
+    expect(ran[0]!.input).toEqual({ choice: "declined" });
+    expect(out.steps.at(-2)).toBe("memory: kept off");
+  });
+
   it("skips a step the recorded route disables", async () => {
     const ran: Ran[] = [];
     const out = await runSwitchOn({
@@ -441,7 +457,7 @@ describe("memory's two phases on a fresh switch-on", () => {
       },
       sleep: async () => {},
     });
-    expect(r).toEqual({ ok: true, detail: "Memory is on." });
+    expect(r).toEqual({ ok: true, detail: MEMORY_ON });
     expect(log).toEqual(["up memory"]);
     expect(ran.map((x) => x.id)).toEqual(["memory", "memory", MEMORY_KEYS_STEP_ID]);
     expect(ran[0]!.input).toEqual({ choice: "configure" });

@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { StepRegistry } from "@quickchatai/pi-quickreview/src/setupchecklist.js";
-import { composeMemory } from "../src/home/memory.js";
+import { MEMORY_ON, composeMemory } from "../src/home/memory.js";
 import { SWITCH_ON_ORDER } from "../src/home/switchon.js";
 import {
   OnboardingEngine,
@@ -17,7 +17,7 @@ import {
   type ProcessResult,
 } from "../src/onboard/engine.js";
 import { BRINGUP_STEP_ID, BROUGHT_UP_CHOICE_KEY } from "../src/onboard/steps/bringup.js";
-import { MEMORY_STEP_ID } from "../src/onboard/steps/memory.js";
+import { MEMORY_CHOICE_KEY, MEMORY_STEP_ID } from "../src/onboard/steps/memory.js";
 import { VERIFY_STACK_STEP_ID } from "../src/onboard/steps/verifyup.js";
 
 const CLOCK = (): Date => new Date("2026-11-30T12:00:00Z");
@@ -42,8 +42,9 @@ afterEach(() => {
 
 const res = (code: number, stdout = "", stderr = ""): ProcessResult => ({ code, stdout, stderr });
 
-/** Steps with switch-on's ids: each records what it was handed; the bring-up
- * starts the stack and records it, as the real one does. */
+/** Steps with switch-on's ids: each records what it was handed; the memory
+ * step records its answer and the bring-up starts the stack and records it,
+ * as the real ones do. */
 function fakeSteps(m: Stack): OnboardingStep[] {
   return SWITCH_ON_ORDER.map((id, i) => ({
     id,
@@ -55,6 +56,9 @@ function fakeSteps(m: Stack): OnboardingStep[] {
       m.events.push(`step ${id}`);
       if (id === m.fail)
         return { ok: false, checks: [{ name: id, ok: false, detail: "it broke" }] };
+      // the memory step records the answer it was handed, as the real one does
+      if (id === MEMORY_STEP_ID && typeof ctx.input.choice === "string")
+        ctx.recordChoice(MEMORY_CHOICE_KEY, ctx.input.choice);
       if (id === BRINGUP_STEP_ID) {
         m.running.add("daemon");
         m.running.add("memory");
@@ -131,7 +135,7 @@ describe("memory on, on a machine whose stack was never brought up", () => {
   it("brings the stack up and puts the stopped daemon back: auto-review stays off", async () => {
     const { m, port } = rig();
     const r = await port.control!.switchOn();
-    expect(r.ok).toBe(true);
+    expect(r).toEqual({ ok: true, detail: MEMORY_ON });
     expect(m.running).toEqual(new Set(["memory"]));
     expect(m.docker).toEqual(["stop daemon"]);
   });
@@ -165,5 +169,79 @@ describe("memory on, on a stack brought up before", () => {
     expect(m.ran.map((x) => x.id)).toEqual([MEMORY_STEP_ID, "memory_user_keys"]);
     expect(m.docker).toEqual(["up memory"]);
     expect(m.running).toEqual(new Set(["daemon", "memory"]));
+  });
+});
+
+// The engine runs inside the stack's own network, where the daemon reaches it
+// by its service name; a review the home starts runs outside it. "On" says
+// whose reviews use it, never that every review does.
+// MUTATION: say "Memory is on." again in memoryOnStack — this fails.
+describe("what memory on says", () => {
+  it("names auto-review as the one that uses it, and says reviews started here go without", async () => {
+    const { port, broughtUp } = rig({ running: ["daemon"] });
+    await broughtUp();
+    const r = await port.control!.switchOn();
+    expect(r).toEqual({ ok: true, detail: MEMORY_ON });
+    expect(MEMORY_ON).toMatch(/^Memory is on for auto-review\./);
+    expect(MEMORY_ON).toMatch(/Reviews you start here run without it/);
+  });
+});
+
+describe("what else memory on sets up, for the person's consent", () => {
+  // MUTATION: return null from alsoSetsUp whatever the stack — this fails.
+  it("on a machine with no stack yet: the token, its crontab, the labels, the login, the containers", async () => {
+    const { m, port } = rig();
+    const said = await port.control!.alsoSetsUp!();
+    expect(said).toMatch(/no auto-review stack yet/);
+    expect(said).toMatch(/GitHub token/);
+    expect(said).toMatch(/crontab/);
+    expect(said).toMatch(/labels in acme\/widgets/);
+    expect(said).toMatch(/pi login/);
+    expect(said).toMatch(/Auto-review itself stays off\.$/);
+    // asking changes nothing
+    expect(m.ran).toEqual([]);
+    expect(m.docker).toEqual([]);
+  });
+
+  it("on a stack brought up before: nothing but memory", async () => {
+    const { port, broughtUp } = rig({ running: ["daemon"] });
+    await broughtUp();
+    expect(await port.control!.alsoSetsUp!()).toBeNull();
+  });
+});
+
+describe("memory off", () => {
+  // A daemon still configured for memory reads a stopped engine as a failed
+  // one: it is told memory is off (the memory step's decline restarts it on
+  // `[openviking] enabled = false`) before the engine stops.
+  // MUTATION: stop the memory service without running the memory step in
+  // composeMemory's switchOff — this fails.
+  it("tells the daemon through the memory step's decline, then stops the engine", async () => {
+    const { m, port, broughtUp } = rig({ running: ["daemon", "memory"] });
+    await broughtUp();
+    const r = await port.control!.switchOff();
+    expect(r).toEqual({ ok: true, detail: "Memory is off. What it learned is kept." });
+    expect(m.ran).toEqual([{ id: MEMORY_STEP_ID, input: { choice: "declined" } }]);
+    expect(m.events).toEqual([`step ${MEMORY_STEP_ID}`, "stop memory"]);
+    expect(m.running).toEqual(new Set(["daemon"]));
+  });
+
+  it("a daemon that cannot be told keeps memory on, and says why", async () => {
+    const { m, port, broughtUp } = rig({ running: ["daemon", "memory"], fail: MEMORY_STEP_ID });
+    await broughtUp();
+    const r = await port.control!.switchOff();
+    expect(r.ok).toBe(false);
+    expect(r.detail).toMatch(/^memory stays on: .*it broke/);
+    expect(m.docker).toEqual([]);
+    expect(m.running.has("memory")).toBe(true);
+  });
+
+  it("memory on again over that decline runs the memory step's yes", async () => {
+    const { m, port, broughtUp } = rig({ running: ["daemon", "memory"] });
+    await broughtUp();
+    await port.control!.switchOff();
+    m.ran = [];
+    await port.control!.switchOn();
+    expect(m.ran[0]).toEqual({ id: MEMORY_STEP_ID, input: { choice: "configure" } });
   });
 });

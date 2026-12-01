@@ -349,8 +349,14 @@ export interface AutoReviewControl {
 export interface MemoryControl {
   /** What memory costs to run, as the person reads it ("up to 4 GB of RAM"). */
   ramCost(): string;
+  /** What switching memory on sets up besides memory, in the person's words,
+   * for the consent prompt: on a machine whose auto-review stack was never
+   * brought up, the stack itself. null: nothing but memory. Absent: this
+   * switch sets up nothing else. */
+  alsoSetsUp?(): Promise<string | null>;
   switchOn(progress?: (line: string) => void): Promise<SwitchResult>;
-  /** Stop the memory engine. What it learned is kept. */
+  /** Tell auto-review memory is off (a running daemon restarts on it), then
+   * stop the memory engine. What it learned is kept. */
   switchOff(): Promise<SwitchResult>;
 }
 

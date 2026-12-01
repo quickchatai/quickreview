@@ -9,8 +9,15 @@
 // user keys (memoryPhaseB), then memory_user_keys. On a machine whose
 // stack was never brought up it brings the stack up through switch-on's own
 // steps (never the go-live, and never a confirm) and leaves the daemon as it
-// found it: memory on never switches auto-review on. Switching auto-review
-// off never stops memory (src/home/autoreview.ts stops the daemon alone).
+// found it: memory on never switches auto-review on. The person's one
+// question says so first (alsoSetsUp). Switching auto-review off never stops
+// memory (src/home/autoreview.ts stops the daemon alone). Switching memory
+// off tells the daemon first, through the memory step's decline
+// (`[openviking] enabled = false`, a running daemon restarted on it), then
+// stops the engine.
+//
+// Memory on is auto-review's: the engine runs inside the stack's own
+// network, and a review the home starts runs outside it (MEMORY_ON).
 import type {
   ChecklistAdapters,
   SetupChecklist,
@@ -84,6 +91,18 @@ const MEMORY_YES = switchOnInput(MEMORY_STEP_ID, {
   repo: null,
 });
 
+/** The memory step's answer when the person turns memory off. */
+const MEMORY_NO = switchOnInput(MEMORY_STEP_ID, {
+  answers: { memory: false, confirmed: false },
+  repo: null,
+});
+
+/** What the switch says once memory is on. The engine runs inside the
+ * stack's own network, where the daemon reaches it by its service name; a
+ * review the home starts runs outside it and goes without (it says so). */
+export const MEMORY_ON =
+  "Memory is on for auto-review. Reviews you start here run without it: the memory engine runs inside auto-review's stack, out of their reach.";
+
 /**
  * Memory on, on a stack brought up before. Set up when it never was (or was
  * declined): phase A places the root key, and when the engine does not run
@@ -115,7 +134,7 @@ export async function memoryOnStack<A extends ChecklistAdapters>(
     const r = await e.runStep(MEMORY_KEYS_STEP_ID);
     if (!r.ok) return { ok: false, detail: `the engine runs, but ${r.failures.join("; ")}` };
   }
-  return { ok: true, detail: "Memory is on." };
+  return { ok: true, detail: MEMORY_ON };
 }
 
 export function composeMemory(o: ComposeMemoryOptions): MemoryPort {
@@ -141,6 +160,17 @@ export function composeMemory(o: ComposeMemoryOptions): MemoryPort {
           (readEnvKey(readEnvText(o.root), "QCR_MEMORY_LIMIT") ?? "").trim() ||
             DEFAULT_MEMORY_LIMIT,
         ),
+      alsoSetsUp: async () => {
+        if (typeof engine(() => {}).choices()[BROUGHT_UP_CHOICE_KEY] === "string") return null;
+        // switch-on's own steps, as switchOn below walks them
+        const repo = (await o.repo()) ?? "your repository";
+        return (
+          "This machine has no auto-review stack yet, so this sets one up first, with auto-review's own steps: " +
+          "it saves your GitHub token for the stack with a crontab entry that renews it every 20 minutes, " +
+          `creates the review labels in ${repo} when your account may, shares your pi login with the stack, ` +
+          "and pulls and starts its containers. Auto-review itself stays off."
+        );
+      },
       switchOn: async (progress) => {
         const e = engine((l) => progress?.(l));
         if (typeof e.choices()[BROUGHT_UP_CHOICE_KEY] !== "string") {
@@ -178,7 +208,7 @@ export function composeMemory(o: ComposeMemoryOptions): MemoryPort {
             };
           if (putBack && !putBack.ok)
             return { ok: false, detail: `memory is on, but ${putBack.detail}` };
-          return { ok: true, detail: "Memory is on." };
+          return { ok: true, detail: MEMORY_ON };
         }
         return memoryOnStack(e, {
           startMemory,
@@ -186,7 +216,19 @@ export function composeMemory(o: ComposeMemoryOptions): MemoryPort {
           ...(progress ? { progress } : {}),
         });
       },
-      switchOff: () => compose(["stop", MEMORY_SERVICE], "Memory is off. What it learned is kept."),
+      switchOff: async () => {
+        // The daemon is told first, through the memory step's decline:
+        // `[openviking] enabled = false`, and a running daemon restarted on
+        // it, so it stops using memory instead of reporting a stopped engine
+        // as a failed one. Then the engine stops.
+        const told = await engine(() => {}).runStep(MEMORY_STEP_ID, MEMORY_NO);
+        if (!told.ok)
+          return {
+            ok: false,
+            detail: `memory stays on: auto-review could not be told it is off (${told.failures.join("; ")})`,
+          };
+        return compose(["stop", MEMORY_SERVICE], "Memory is off. What it learned is kept.");
+      },
     },
   };
 }

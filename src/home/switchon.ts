@@ -429,8 +429,11 @@ export async function runSteps<A extends ChecklistAdapters>(
       say(line(s.id, "not on this route"));
       continue;
     }
-    // a memory "yes" given now runs even over a recorded answer
-    const answered = s.id === MEMORY_STEP_ID && r.memory === true;
+    // a memory answer given now runs even over a recorded one: a yes sets
+    // memory up, and a no tells the daemon it is off (`[openviking] enabled
+    // = false`) before runSwitchOn stops the engine, so a daemon never
+    // watches a stopped engine as a failed one
+    const answered = s.id === MEMORY_STEP_ID && r.memory !== null;
     if (s.status === "done" && !EVERY_TIME.has(s.id) && !answered) {
       say(line(s.id, "already done"));
       continue;

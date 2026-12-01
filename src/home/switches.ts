@@ -13,7 +13,10 @@
 //                   dry-run, or Advanced's "Dry-run or live"
 // Auto-review off:  a warning naming the running round → stop at once, data
 //                   kept, memory untouched
-// Memory:           its RAM cost → on or off, auto-review untouched
+// Memory:           its RAM cost, and what else switching it on sets up
+//                   (a stack never brought up) → on or off, auto-review
+//                   left as it was (switching memory off restarts a
+//                   running daemon so it stops using it: the prompt says so)
 import type {
   AutoReviewControl,
   AutoReviewStatus,
@@ -266,7 +269,14 @@ export async function switchMemory(
   if (!ask) return NEEDS_PERSON;
   const s = host.memory();
   if (s.kind === "known" && s.value !== "off") {
-    const a = await ask.select("Switch memory off? What it learned is kept.", [
+    // a daemon that runs is told memory is off by a restart (src/home/memory.ts)
+    const auto = host.autoReview();
+    const autoControl = adapters.autoReview.control;
+    const restarts =
+      auto.kind === "known" && auto.value.state === "off"
+        ? ""
+        : ` Auto-review restarts so it stops using memory.${autoControl ? ` ${runningWarning(await autoControl.running())}` : ""}`;
+    const a = await ask.select(`Switch memory off? What it learned is kept.${restarts}`, [
       CHOICE.keepOn,
       CHOICE.switchOff,
     ]);
@@ -276,8 +286,14 @@ export async function switchMemory(
     host.say(r.ok ? r.detail : `Couldn't switch memory off: ${r.detail}`, r.ok ? "ok" : "warn");
     return r.ok ? "memory is off" : `couldn't switch memory off: ${r.detail}`;
   }
+  let also: string | null;
+  try {
+    also = (await control.alsoSetsUp?.()) ?? null;
+  } catch (err) {
+    also = `Whether this also sets up auto-review's stack can't be told (${String(err)}).`;
+  }
   const a = await ask.select(
-    `Turn on memory? Reviews remember this repository's conventions and past findings. It uses ${control.ramCost()}.`,
+    `Turn on memory? Auto-review's reviews remember this repository's conventions and past findings. It uses ${control.ramCost()}.${also ? ` ${also}` : ""}`,
     [CHOICE.notNow, CHOICE.memoryOn],
   );
   if (a !== CHOICE.memoryOn) return cancelled(host);
