@@ -341,6 +341,47 @@ describe("the client tells a busy 409 from a precondition 409", () => {
     }
   });
 
+  // A foreground CLI write has nothing else on the event loop while it
+  // waits: an unref'd wait lets the process exit before the retry runs.
+  // MUTATION: `unref()` the default sleep's timer — this fails.
+  it("the default wait between busy retries keeps the process alive", async () => {
+    const server = new FakeServer();
+    server.dirs.add(`${ROOT}/events`);
+    server.busyNext = 1;
+    const timers: Array<{ ms: number | undefined; timer: { hasRef?: () => boolean } }> = [];
+    const realSetTimeout = globalThis.setTimeout;
+    const spy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+      fn: () => void,
+      ms?: number,
+    ) => {
+      const timer = realSetTimeout(fn, ms);
+      timers.push({ ms, timer });
+      return timer;
+    }) as typeof setTimeout);
+    try {
+      const c = new OpenVikingClient({
+        baseUrl: BASE,
+        apiKey: KEY,
+        fetchFn: server.fetch,
+        busyRetry: { baseMs: 1, capMs: 1 },
+        random: () => 1,
+      });
+      const uri = `${ROOT}/events/a.md`;
+      const res = await c.batchWrite({
+        root_uri: `${ROOT}/events`,
+        operations: [{ uri, content: "x\n", precondition: { kind: "create_if_absent" } }],
+        wait: false,
+      });
+      expect(res.ok).toBe(true);
+      expect(server.files.get(uri)).toBe("x\n");
+    } finally {
+      spy.mockRestore();
+    }
+    const waits = timers.filter((t) => t.ms === 1);
+    expect(waits).toHaveLength(1);
+    expect(waits[0]!.timer.hasRef?.()).toBe(true);
+  });
+
   it("a busy mkdir is NOT a directory that exists (only the precondition 409 is)", async () => {
     const busyOnce = new FakeServer();
     let first = true;
