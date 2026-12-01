@@ -33,6 +33,8 @@
 // refuses an edit naming `dry_run` however it is spelled. The only onboarding
 // step that writes that flag is golive.ts, and only on an explicit
 // confirmation after a completed proof.
+import { existsSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { mintAppJwt } from "@quickchatai/pi-quickreview/src/githubAuth.js";
 import type { CheckResult, OnboardingStep, StepContext, StepReport } from "../engine.js";
 import {
@@ -57,6 +59,13 @@ export const APP_SLUG_STEP_ID = "app_slug_reconcile";
 
 /** Step data: a correction is on disk that the daemon has not been restarted onto. */
 const RESTART_OWED_KEY = "restart_owed";
+
+/** The same obligation as a file, written before the config and removed once
+ * the restart lands: step data is saved only when a run returns, so a run
+ * killed between the write and the restart leaves only this behind. */
+export function restartOwedMarker(stateDir: string): string {
+  return join(stateDir, "onboarding", "app-slug-restart-owed");
+}
 
 export interface AppSlugStepOptions {
   apiBase?: string;
@@ -194,6 +203,7 @@ export function appSlugStep(opts: AppSlugStepOptions = {}): OnboardingStep {
       });
       return { ok: false, checks };
     } else {
+      writeAtomic(restartOwedMarker(ctx.adapters.paths.stateDir), `${identity.slug}\n`);
       writeAtomic(configPath(ctx.adapters), patchToml(configText, edits));
       checks.push({
         name: "config",
@@ -211,9 +221,10 @@ export function appSlugStep(opts: AppSlugStepOptions = {}): OnboardingStep {
     // A correction only reaches a running daemon through a restart: the config
     // loader runs once, at boot. The file is corrected before the restart, so
     // a restart that fails leaves a file that already agrees — the owed
-    // restart is kept in the step's data and paid by the next run, never
-    // forgotten because the edits came back empty.
-    let restartOwed = edits.length > 0 || ctx.data[RESTART_OWED_KEY] === true;
+    // restart is kept in the step's data and in the marker file, and paid by
+    // the next run, never forgotten because the edits came back empty.
+    const marker = restartOwedMarker(ctx.adapters.paths.stateDir);
+    let restartOwed = edits.length > 0 || ctx.data[RESTART_OWED_KEY] === true || existsSync(marker);
     if (write && restartOwed) {
       const delivery = await deliverConfigChange(
         ctx,
@@ -223,6 +234,7 @@ export function appSlugStep(opts: AppSlugStepOptions = {}): OnboardingStep {
       );
       checks.push(...delivery.checks);
       restartOwed = delivery.restartOwed;
+      if (!restartOwed) rmSync(marker, { force: true });
     } else if (restartOwed) {
       checks.push({
         name: "daemon-restart",

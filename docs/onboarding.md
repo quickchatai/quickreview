@@ -325,7 +325,9 @@ fail, it *prompts* — and a prompt inside a deploy is an invisible hang. Every
 ssh the wizard runs carries `-o BatchMode=yes`, so it fails in the open instead.
 When your agent is empty this step hands you the exact `ssh-add` line to run
 **in your own shell**; the passphrase prompt belongs to your terminal and the
-wizard will never try to type into it.
+wizard will never try to type into it. With no agent at all, the line starts
+one first, and that agent is reachable only from the shell that started it, so
+you start `qcr` again from that shell before running the step again.
 
 Passwordless sudo matters for the same reason: the deploy installs packages and
 runs Docker as root on that machine, and a sudo password prompt would hang it

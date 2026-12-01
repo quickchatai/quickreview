@@ -1268,7 +1268,12 @@ describe("the layered verification runs over ssh, unchanged", () => {
       tuiRoute: {
         runner: () => async (host, argv) => {
           tuiReads.push({ host, argv });
-          return { ok: true, stdout: '{"prs":[]}', stderr: "", code: 0 };
+          return {
+            ok: true,
+            stdout: JSON.stringify({ written_at: "2026-08-30T12:00:00Z", prs: [] }),
+            stderr: "",
+            code: 0,
+          };
         },
         sleep: async () => undefined,
       },

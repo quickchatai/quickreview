@@ -344,6 +344,8 @@ export function unknownSourceLines(
       lines.push("");
       lines.push(`${STRONG}run this:${RESET}`);
       for (const l of wrap(conn.remedy, width)) lines.push(`${FG.accent}  ${l}${RESET}`);
+      if (conn.then !== undefined)
+        for (const l of wrap(conn.then, width)) lines.push(`${FG.dim}  ${l}${RESET}`);
       // The remedy is a shell command, and the operator is inside the alt
       // screen looking at it. For the one class `s` can clear in place — a key
       // that is simply not loaded — say so here rather than leaving it to the

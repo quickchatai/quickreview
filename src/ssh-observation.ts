@@ -23,6 +23,18 @@ export function sshConfigRows(text: string): Array<readonly [string, string]> {
   });
 }
 
+/** What follows a remedy that starts an ssh agent in the operator's own shell:
+ * ssh finds an agent through SSH_AUTH_SOCK, which `eval "$(ssh-agent -s)"`
+ * sets in that shell alone, so a qcr already running never reaches it.
+ * `relaunch` is the command to start again from that shell. One wording for
+ * the onboarding ssh step and the TUI's connection triage. */
+export function newAgentFollowUp(relaunch: string): string {
+  return (
+    "The agent this starts is known only to that shell, through its SSH_AUTH_SOCK, and this session cannot " +
+    `reach it: quit, start \`${relaunch}\` again from that same shell`
+  );
+}
+
 export const SSH_HOST_KEY_FAILURE =
   /host key verification failed|remote host identification has changed/i;
 export const SSH_DNS_FAILURE = /could not resolve hostname|name or service not known/i;

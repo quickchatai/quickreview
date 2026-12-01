@@ -26,6 +26,7 @@
 // it), and remote sudo must be passwordless (the playbook runs `become: true`,
 // and a sudo password prompt is the same hang wearing a different hat).
 import {
+  newAgentFollowUp,
   sshIdentityLines,
   sshAgentUnavailable,
   sshConfigRows,
@@ -138,6 +139,15 @@ export function agentLoadCommands(agent: AgentState): string {
     : "    ssh-add ~/.ssh/id_ed25519";
 }
 
+/** What the operator does after running agentLoadCommands. An agent they
+ * start is reachable only through the SSH_AUTH_SOCK of the shell that started
+ * it, which this session never had, so they start qcr again from that shell. */
+export function agentFollowUp(agent: AgentState): string {
+  return agent.kind === "no-agent"
+    ? `${newAgentFollowUp("qcr")}, and run this step again.`
+    : "Then run this step again.";
+}
+
 /**
  * The remedy, in the operator's own shell, for a failed connection. `agent`
  * shapes it because the same "Permission denied (publickey)" means two very
@@ -169,7 +179,7 @@ export function connectionAdvice(failure: SshFailure, agent: AgentState, alias: 
             "PASSPHRASE CASE, and it is the one that would otherwise hang a deploy halfway through:\n\n" +
             `${agentLoadCommands(agent)}\n` +
             "\nRun that IN YOUR OWN SHELL — the passphrase prompt belongs to your terminal and this wizard must never try to " +
-            `type into it. (Use the path of your own key if it is not id_ed25519.) Then run this step again. ${batch}`;
+            `type into it. (Use the path of your own key if it is not id_ed25519.) ${agentFollowUp(agent)} ${batch}`;
     case "timeout":
       return `the connection to ${alias} timed out. Fix: is the machine up, and is port 22 reachable from here (firewall, VPN, bastion)? ${batch}`;
     case "refused":
@@ -272,7 +282,7 @@ export function sshPreflightStep(opts: SshPreflightOptions = {}): OnboardingStep
             ? `${agent.detail}, and the connection below still succeeded — so your key has no passphrase and needs no agent`
             : `${agent.detail}. If your key has a passphrase this fails the connection below rather than prompting, which is ` +
               "deliberate. Load it in your own shell:\n" +
-              agentLoadCommands(agent),
+              `${agentLoadCommands(agent)}\n${agentFollowUp(agent)}`,
     });
     if (!connected) {
       const failure = classifySshFailure(connect.stderr || connect.stdout);

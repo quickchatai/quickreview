@@ -594,6 +594,43 @@ describe("connection triage", () => {
     expect(d.remedy).toContain("ssh-add /home/x/.ssh/google_compute_engine");
   });
 
+  // MUTATION: drop the `then` sshAddFix sets in src/tui/sshtriage.ts, or set
+  // it for a reachable agent too — this fails: the agent the remedy starts is
+  // one this TUI has no SSH_AUTH_SOCK for.
+  it("with no agent, says to start the TUI again from the shell that starts one, outside the pasted command", async () => {
+    const { classifyConnection, diagnosisLine } = await import("../src/tui/sshtriage.js");
+    const { unknownSourceLines } = await import("../src/tui/board.js");
+    const { newAgentFollowUp } = await import("../src/ssh-observation.js");
+    // Both no-agent-key branches: ssh said publickey, and ssh said nothing.
+    for (const stderr of ["Permission denied (publickey).", ""]) {
+      const d = classifyConnection({
+        ...base,
+        agent: { reachable: false, identities: [] },
+        connect: { ok: false, stderr, timedOut: false },
+      });
+      expect(d.kind).toBe("no-agent-key");
+      // The one wording onboarding's ssh step uses, for this TUI's own verb.
+      expect(d.then).toBe(`${newAgentFollowUp("qcr tui")}.`);
+      expect(d.then).toMatch(/SSH_AUTH_SOCK/);
+      expect(d.then).toMatch(/start `qcr tui` again from that same shell/);
+      // The command to paste stays a command.
+      expect(d.remedy).toBe('eval "$(ssh-agent -s)" && ssh-add /home/x/.ssh/google_compute_engine');
+      expect(diagnosisLine(d)).toContain(d.then!);
+      const lines = unknownSourceLines(d, 400).map(stripAnsi);
+      const command = lines.findIndex((l) => l.trim() === d.remedy);
+      expect(command).toBeGreaterThan(-1);
+      expect(lines[command + 1]?.trim()).toBe(d.then);
+    }
+    // An agent this TUI reaches needs no restart: the ssh-add line is enough.
+    const reached = classifyConnection({
+      ...base,
+      agent: { reachable: true, identities: [] },
+      connect: { ok: false, stderr: "Permission denied (publickey).", timedOut: false },
+    });
+    expect(reached.then).toBeUndefined();
+    expect(unknownSourceLines(reached, 400).map(stripAnsi).join("\n")).not.toMatch(/SSH_AUTH_SOCK/);
+  });
+
   it("calls a wedged ControlMaster by its name and gives `ssh -O exit`", async () => {
     const { classifyConnection } = await import("../src/tui/sshtriage.js");
     const d = classifyConnection({

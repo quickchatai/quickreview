@@ -439,8 +439,10 @@ export function llmAuthStep(opts: LlmAuthOptions = {}): OnboardingStep {
     async run(ctx): Promise<StepReport> {
       const { checks, spec } = await modelChecks(ctx, opts);
       const ok = checks.every((c) => c.ok);
-      // The one thing recorded: the model found, for the interview's shape line.
-      if (ok && spec !== null) ctx.recordChoice(CHOICE_KEYS.model, spec);
+      // The one thing recorded: the model found, for the interview's shape
+      // line. A green run that found none records null, so a model recorded
+      // for an earlier topology is not shown as this one's.
+      if (ok) ctx.recordChoice(CHOICE_KEYS.model, spec);
       return { ok, checks, data: { model: spec } };
     },
 

@@ -5,9 +5,11 @@
 // it. The TUI reads status.json its own way — the [tui] block, resolved by
 // src/tui/route.ts, through `runnerFor` (local docker, or ssh to the VM) — so
 // this check runs exactly that: the same resolution, the same argv
-// (`statusArgv`), the same runner, and it needs a status.json that parses.
-// A red check here is the board that would open on "✖ unreachable".
+// (`statusArgv`), the same runner, and it needs a status.json the board's own
+// `parseSnapshot` accepts. A red check here is the board that would open on
+// "✖ unreachable".
 import { loadConfig, type TuiConfig } from "../../config.js";
+import { parseSnapshot } from "../../tui/poll.js";
 import { runnerFor, statusArgv, transportOf, type SshRunner } from "../../tui/remote.js";
 import { readRouteFacts, resolveTuiRoute, type RouteFacts } from "../../tui/route.js";
 import { sandboxRoot, type CheckResult, type StepContext } from "../engine.js";
@@ -85,22 +87,20 @@ export async function tuiRouteCheck(
       res = { ok: false, stdout: "", stderr: String(err), code: null };
     }
     if (res.ok) {
-      try {
-        const parsed = JSON.parse(res.stdout) as unknown;
-        if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-          const prs = (parsed as { prs?: unknown }).prs;
-          return {
-            name: TUI_ROUTE_CHECK,
-            ok: true,
-            detail:
-              `the TUI's own read works (${where}: \`${argv.join(" ")}\`) — status.json parses` +
-              `${Array.isArray(prs) ? `, ${prs.length} PR${prs.length === 1 ? "" : "s"} on the board` : ""}`,
-          };
-        }
-        last = "status.json is not a JSON object";
-      } catch {
-        last = "status.json is not valid JSON";
+      // The board's parse: what it rejects, it shows as unreachable.
+      const snapshot = parseSnapshot(res.stdout);
+      if (snapshot !== undefined) {
+        const n = snapshot.prs.length;
+        return {
+          name: TUI_ROUTE_CHECK,
+          ok: true,
+          detail:
+            `the TUI's own read works (${where}: \`${argv.join(" ")}\`) — status.json parses, ` +
+            `${n} PR${n === 1 ? "" : "s"} on the board`,
+        };
       }
+      last =
+        "status.json is not a status snapshot the board can read (it needs a written_at time and a prs list)";
     } else {
       last = firstLine(res.stderr) || `exit ${String(res.code)}`;
     }
