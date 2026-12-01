@@ -863,17 +863,24 @@ export class ReplayRunner {
   ): Promise<void> {
     const signal = abort.signal;
     let capHit = false;
-    let reserved = 0;
-    const live = new Map<string, number>();
-    const liveTotal = (): number => [...live.values()].reduce((t, v) => t + v, 0);
+    // Each case in flight: its reservation (its estimate) and what it has
+    // reported spending so far.
+    const live = new Map<string, { est: number; spent: number }>();
+    const liveTotal = (): number => [...live.values()].reduce((t, v) => t + v.spent, 0);
     const onCost = (id: string, spentSoFar: number): void => {
-      live.set(id, spentSoFar);
+      const l = live.get(id);
+      if (l) l.spent = spentSoFar;
       if (!signal.aborted && run.spent_usd + liveTotal() >= run.cap_usd - EPS) {
         capHit = true;
         abort.abort();
       }
     };
-    const within = (est: number): boolean => run.spent_usd + reserved + est <= run.cap_usd + EPS;
+    // A case in flight holds its estimate, or what it already spent when that
+    // is more: a case past its estimate leaves that much less for the next.
+    const committed = (): number =>
+      [...live.values()].reduce((t, v) => t + Math.max(v.est, v.spent), 0);
+    const within = (est: number): boolean =>
+      run.spent_usd + committed() + est <= run.cap_usd + EPS;
     const phase = async (list: readonly CaseJob[]): Promise<void> => {
       let next = 0;
       const lane = async (): Promise<void> => {
@@ -885,13 +892,11 @@ export class ReplayRunner {
           // no lane could take is a cap hit (below).
           if (!within(est)) return;
           next++;
-          reserved += est;
-          live.set(job.state.id, 0);
+          live.set(job.state.id, { est, spent: 0 });
           const spent = await this.runCase(file, run, job, route, signal, (v) =>
             onCost(job.state.id, v),
           );
           live.delete(job.state.id);
-          reserved -= est;
           run.spent_usd = usd(run.spent_usd + spent);
           this.store(file);
           if (

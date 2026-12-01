@@ -825,6 +825,62 @@ describe("replay: cost first, subagents, side by side", () => {
     expect(run.state).toBe("complete");
   });
 
+  // A case in flight can report spending past its estimate before it ends.
+  // MUTATION: reserve only the estimate of a case in flight in
+  // ReplayRunner.drive's `within` (drop the reported spend) — the second lane
+  // launches case after case beside it, and this fails.
+  it("no case starts beside one in flight whose reported spend leaves too little of the cap", async () => {
+    const calls: Call[] = [];
+    const base = fakeRunner(calls, () => 0.0001);
+    let n = 0;
+    let big = 0;
+    const rr = new ReplayRunner({
+      state: stateHomeFs(stateRoot()),
+      clock: () => now,
+      source: {
+        pr: async (k) => ({ ok: true, pr: pr(k) }),
+        open: () => ({ ok: true, tree: tree() }),
+      },
+      sides: (req) =>
+        replaySides(
+          {
+            root: sandbox,
+            env,
+            stateRoot: stateRoot(),
+            state: stateHomeFs(stateRoot()),
+            clock: () => now,
+          },
+          req,
+        ),
+      cases: (agentsDir) => ({
+        run: async (spec, signal, onCost) => {
+          const k = ++n;
+          const tick = (): Promise<void> => new Promise((r) => setImmediate(r));
+          if (k === 1) {
+            // Once the second case is in flight: far past its estimate, still
+            // under the cap — and still running when the second case ends
+            // and its lane looks for the next one.
+            await tick();
+            onCost?.(big);
+            await tick();
+            await tick();
+          } else if (k === 2) await tick();
+          const out = await base(agentsDir).run(spec, signal, onCost);
+          return k === 1 ? { ...out, cost_usd: big } : out;
+        },
+      }),
+      styleGuide: () => [],
+      concurrency: 2,
+    });
+    const p = previewOf(await rr.preview({ prs: [7], old: "none" }));
+    const est = Math.max(...p.cases.map((c) => c.estimate_usd));
+    big = p.cap_usd - est / 2;
+    expect(p.cases.filter((c) => c.kind === "lens").length).toBeGreaterThan(3);
+    const run = await ran(rr, p.key);
+    expect(calls).toHaveLength(2);
+    expect(run.state).toBe("capped");
+  });
+
   it("stops HARD at the cap: what is in flight is aborted, the rest never starts", async () => {
     const calls: Call[] = [];
     const rr = runner(calls, () => 100); // every case costs far past any estimate
