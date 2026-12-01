@@ -25,7 +25,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join, sep } from "node:path";
-import { gzipSync } from "node:zlib";
+import { gunzipSync, gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
 import { anomalySeverity } from "../src/anomalies.js";
 import { StrictMutex } from "../src/archive/archiver.js";
@@ -576,6 +576,58 @@ describe("idempotent, and a re-archive reuses (acceptance 6)", () => {
       c.stop();
       for (const rel of f.transcripts)
         expect(readFileSync(join(f.root, rel)).equals(f.bytes.get(rel)!), rel).toBe(true);
+    },
+  );
+
+  it(
+    "a re-archive never reuses an archive file shorter than its entry recorded: the restored transcript and payload are archived again before they are unlinked",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const f = await archived();
+      const dir = join(f.root, "archive", `pr-${f.pr}`);
+      reopen(f);
+      const a = onArchiver(f);
+      await a.beforeBirth(f.pr);
+      a.stop();
+      // Storage damage after the restore: one transcript's gzip and the
+      // payload's bundle lose their tails.
+      const t = f.transcripts[1]!;
+      const base = `transcripts/${t.slice(`state/pi-sessions/pr-${f.pr}/`.length)}.gz`;
+      const bundle = manifestOf(f).entries.find((e) => e.kind === "bundle")!.archive as string;
+      for (const rel of [base, bundle]) {
+        const whole = readFileSync(join(dir, rel));
+        writeFileSync(join(dir, rel), whole.subarray(0, whole.length - 8));
+      }
+      f.store.db.prepare("UPDATE pr_state SET state = 'closed' WHERE number = ?").run(f.pr);
+      f.store.logEvent("pr_closed", f.pr, { merged: true });
+      f.clock.ms = T0 + 15 * DAY;
+      const b = onArchiver(f);
+      await b.tick();
+      b.stop();
+      expect(archiveRow(f.store, f.pr)?.state).toBe("archived");
+      expect(existsSync(join(f.root, t))).toBe(false);
+      expect(existsSync(join(f.root, payload(f)))).toBe(false);
+      const entries = manifestOf(f).entries;
+      // The transcript's latest entry is a new gzip that holds its bytes.
+      const mine = entries.filter((e) => e.kind === "transcript" && e.source === t).at(-1)!;
+      expect(mine.archive).not.toBe(base);
+      expect(mine.reused).toBeUndefined();
+      expect(
+        gunzipSync(readFileSync(join(dir, mine.archive as string))).equals(f.bytes.get(t)!),
+      ).toBe(true);
+      // The payload went into a new bundle, not a reuse of the damaged one.
+      expect(entries.some((e) => e.kind === "reused" && e.source === payload(f))).toBe(false);
+      const holders = entries.filter(
+        (e) =>
+          e.kind === "bundle" &&
+          (e.files as Array<{ path: string }>).some((x) => x.path === payload(f)),
+      );
+      expect(holders.map((e) => e.archive).filter((x) => x !== bundle)).toHaveLength(1);
+      // The undamaged transcripts are still reused.
+      for (const other of f.transcripts.filter((x) => x !== t))
+        expect(
+          entries.filter((e) => e.kind === "transcript" && e.source === other).at(-1),
+        ).toMatchObject({ reused: true });
     },
   );
 });

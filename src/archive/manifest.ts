@@ -422,6 +422,9 @@ export interface SettledRecord {
   /** For a bundle record: its class. */
   class?: string;
   legacy?: boolean;
+  /** The archive file's size as its entry recorded it; absent when no entry
+   * of that archive file recorded one. */
+  gz_bytes?: number;
 }
 
 /** For each live path the manifest knows, its LATEST record — archive
@@ -438,8 +441,18 @@ export function indexEntries(
   out: Map<string, SettledRecord>,
   entries: readonly ManifestEntry[],
 ): void {
+  /** The recorded size an earlier record of `source` carried for `archive`. */
+  const priorGz = (source: string, archive: string): { gz_bytes?: number } => {
+    const prior = out.get(source);
+    return prior?.archive === archive && prior.gz_bytes !== undefined
+      ? { gz_bytes: prior.gz_bytes }
+      : {};
+  };
+  const ownGz = (gz: unknown): { gz_bytes?: number } =>
+    typeof gz === "number" ? { gz_bytes: gz } : {};
   for (const e of entries) {
     if (e.kind === "transcript" || e.kind === "file" || e.kind === "reused") {
+      const gz = e.kind === "reused" ? priorGz(e.source, e.archive) : ownGz(e.gz_bytes);
       out.set(e.source, {
         source: e.source,
         via: "archive",
@@ -452,6 +465,7 @@ export function indexEntries(
         ino: e.ino,
         ...(e.kind === "file" || e.kind === "reused" ? { class: e.class } : {}),
         ...(e.kind === "transcript" && e.legacy ? { legacy: true } : {}),
+        ...gz,
       });
     } else if (e.kind === "bundle") {
       for (const f of e.files)
@@ -466,10 +480,12 @@ export function indexEntries(
           dev: f.dev,
           ino: f.ino,
           class: f.class,
+          ...ownGz(e.gz_bytes),
         });
     } else if (e.kind === "restore") {
       for (const r of e.restored) {
         const prior = out.get(r.source);
+        const gz = priorGz(r.source, r.archive);
         out.set(r.source, {
           source: r.source,
           via: "restore",
@@ -481,6 +497,7 @@ export function indexEntries(
           dev: r.dev,
           ino: r.ino,
           ...(prior?.class !== undefined ? { class: prior.class } : {}),
+          ...gz,
         });
       }
     }
