@@ -9,6 +9,9 @@
 // What is left here is what belongs to `store.ts` itself: the addressing
 // helper and the shared match predicate every implementation reuses, plus the
 // read-only source over the archived file that the curated import needs.
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   legacyBlockHash,
@@ -108,13 +111,28 @@ describe("the pinned budget", () => {
 describe("legacy memory file source", () => {
   it("parses batches into addressable entries", async () => {
     const entries = await legacyMemoryFileSource("/nonexistent/MEMORY.md").read();
-    expect(entries).toEqual([]); // an unreadable source is empty, never a throw
+    expect(entries).toEqual([]); // a source that is gone is empty, never a throw
 
     const parsed = parseLegacyMemory(SAMPLE);
     expect(parsed).toHaveLength(3);
     expect(parsed[0]).toMatchObject({ id: "01a01ab3", day: "2026-08-19", block: 0 });
     expect(parsed[1]).toMatchObject({ id: "01a01ab3", block: 1 });
     expect(parsed[2]).toMatchObject({ id: "01a01b03", block: 0, pinned: true });
+  });
+
+  // A file that is there but cannot be read is not "gone": the import must
+  // not report it as zero entries. MUTATION: swallow every read error — the
+  // read resolves [].
+  it("a source it fails to read rejects, naming the file — only a missing one is empty", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "qcr-legacy-"));
+    try {
+      const read = legacyMemoryFileSource(dir).read();
+      await expect(read).rejects.toThrow(`could not read ${dir}`);
+      await expect(read).rejects.toThrow(/EISDIR/);
+      await expect(legacyMemoryFileSource(join(dir, "gone.md")).read()).resolves.toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("is READ ONLY — there is no write path left to reach", () => {
