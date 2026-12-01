@@ -252,7 +252,10 @@ describe("the pack-first payload (child side)", () => {
   // MUTATION: default a missing `instructions` to "" in packFirstPayload - the
   // warm-up form then puts the pack ahead of the system message and this fails.
   it("a request with its system prompt at the head of the input keeps it ahead of the pack", () => {
-    const task = { role: "user", content: [{ type: "input_text", text: "Task: Task file: /x.md." }] };
+    const task = {
+      role: "user",
+      content: [{ type: "input_text", text: "Task: Task file: /x.md." }],
+    };
     const inInput = (system: string) => ({
       model: "gpt-6.1-sol",
       input: [{ role: "developer", content: system }, task],
@@ -282,7 +285,10 @@ describe("the pack-first payload (child side)", () => {
   // MUTATION: in packFirstPayload take the first developer item of the input,
   // wherever it is, as the system prompt - the first case is rewritten and this fails.
   it("fail-open inside the family: a system prompt in the input where pi does not put it is sent as it came", () => {
-    const task = { role: "user", content: [{ type: "input_text", text: "Task: Task file: /x.md." }] };
+    const task = {
+      role: "user",
+      content: [{ type: "input_text", text: "Task: Task file: /x.md." }],
+    };
     const late = (system: string) => ({
       model: "gpt-6.1-sol",
       input: [task, { role: "developer", content: system }],
