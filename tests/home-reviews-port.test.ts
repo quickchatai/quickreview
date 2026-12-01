@@ -736,7 +736,9 @@ describe("the Reviewed list's sources", () => {
       kind: "text",
       text: JSON.stringify({
         repo: "acme/widgets",
-        prs: [{ number: 3, rounds: 1, last_verdict: "COMMENT", updated_at: "2026-10-26T11:00:00Z" }],
+        prs: [
+          { number: 3, rounds: 1, last_verdict: "COMMENT", updated_at: "2026-10-26T11:00:00Z" },
+        ],
       }),
     };
     expect(await port.autoRounds("acme/widgets")).toEqual({
