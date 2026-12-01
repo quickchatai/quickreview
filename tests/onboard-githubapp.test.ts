@@ -337,6 +337,24 @@ describe("the pinned manifest is consumed, never copied", () => {
     expect(manifestPath(repoRoot).endsWith("deploy/github-app-manifest.json")).toBe(true);
   });
 
+  // MUTATION: default the manifest root to sandboxRoot(ctx.adapters.paths) again — this fails.
+  it("with no root given, reads the manifest the app ships, not one beside the state dir", async () => {
+    // A package-manager install keeps its state in a writable stack dir that
+    // holds no deploy/: the temp state dir's parent is that dir here.
+    expect(existsSync(manifestPath(dirname(stateDir)))).toBe(false);
+    const s = ghState();
+    const server = fakeServer({ code: "code-1" });
+    const { report } = await runStep(
+      s,
+      server.factory,
+      { [APP_TARGET_CHOICE_KEY]: "personal" },
+      { repoRoot: undefined },
+    );
+    expect(detail(report.checks, "manifest")).toBe("<no check named manifest>");
+    expect(server.pages).toHaveLength(1);
+    expect(report.ok).toBe(true);
+  });
+
   it("rendering overrides exactly name/redirect_url/webhook, and drops $comment", () => {
     const rendered = renderManifest(pinnedManifest, {
       name: "quick-review-abc",

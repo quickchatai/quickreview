@@ -48,6 +48,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { isAbsolute, join } from "node:path";
 import type { Socket } from "node:net";
 import { mintAppJwt } from "@quickchatai/pi-quickreview/src/githubAuth.js";
+import { sandboxRoot as appRoot } from "../../config.js";
 import { CHOICE_KEYS, REPO_SLUG_RE, botLoginFor, userAuthRecorded } from "../choices.js";
 import { CONFIG_FILL_STEP_ID } from "./configfill.js";
 import { readTomlKey, secretsDirFor } from "./ingress.js";
@@ -895,8 +896,9 @@ export async function ensureLabel(
 // ---- step options -----------------------------------------------------------
 
 export interface GithubAppStepOptions {
-  /** Repo root holding deploy/github-app-manifest.json; default: the parent of
-   * the engine's stateDir (`<root>/state`). */
+  /** The root holding deploy/github-app-manifest.json; default: the app's own
+   * package root (src/config.ts `sandboxRoot`) — the checkout, the installed
+   * package or the image tree — never the writable stack dir the state is in. */
   repoRoot?: string;
   /** Secrets dir; default: the recorded choice, then QC_SECRETS_DIR, then the
    * install locator's answer (`<config home>/secrets`). */
@@ -919,6 +921,7 @@ export interface GithubAppStepOptions {
 }
 
 interface Resolved {
+  /** Where deploy/github-app-manifest.json is read from. */
   root: string;
   secretsDir: string;
   apiBase: string;
@@ -995,10 +998,12 @@ export function githubAppStep(opts: GithubAppStepOptions = {}): OnboardingStep {
     // The one resolution every step uses: config.toml, then the recorded
     // choice, then $QC_SECRETS_DIR, then the install locator.
     const secretsDir = opts.secretsDir ?? secretsDirFor(ctx.adapters, ctx.choices);
-    const root = opts.repoRoot ?? sandboxRoot(ctx.adapters.paths);
     return {
-      root,
-      secretsDir: isAbsolute(secretsDir) ? secretsDir : join(root, secretsDir),
+      // The manifest ships with the app; a relative secrets dir is the stack's.
+      root: opts.repoRoot ?? appRoot(),
+      secretsDir: isAbsolute(secretsDir)
+        ? secretsDir
+        : join(sandboxRoot(ctx.adapters.paths), secretsDir),
       apiBase,
       githubBase,
       repo,
