@@ -10,7 +10,15 @@
 //
 // If one of these tests goes red, the fix is almost certainly in the code.
 import { describe, expect, it } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CapturedComment } from "../src/capture.js";
@@ -125,6 +133,57 @@ describe("the good path and its one carve-out", () => {
     });
     const d = detectCandidates(f).find((x) => x.family === "repeat-blocks");
     expect(d?.severity).toBe(4);
+  });
+});
+
+// The family counts consecutive ROUNDS. A round that produced no verdict, or a
+// round missing from the local record (its verdict unknown), sits between the
+// blocks either side of it.
+describe("blocking rounds in a row are adjacent rounds", () => {
+  // MUTATION: let a verdict-less round leave the run running — red.
+  it("a round with no verdict ends the run", () => {
+    const f = facts({
+      pr: 5250,
+      rounds: [
+        round(1, "REQUEST_CHANGES"),
+        round(2, "REQUEST_CHANGES"),
+        round(3, null, "overdue"),
+        round(4, "REQUEST_CHANGES"),
+      ],
+      rounds_reported: 4,
+    });
+    expect(detectCandidates(f).map((d) => d.family)).not.toContain("repeat-blocks");
+  });
+
+  // MUTATION: count blocks without comparing round numbers — red.
+  it("a round not on disk ends the run", () => {
+    const f = facts({
+      pr: 5251,
+      rounds: [
+        round(1, "REQUEST_CHANGES"),
+        round(2, "REQUEST_CHANGES"),
+        round(4, "REQUEST_CHANGES"),
+      ],
+      rounds_reported: 4,
+    });
+    expect(detectCandidates(f).map((d) => d.family)).not.toContain("repeat-blocks");
+  });
+
+  it("the longest adjacent run is the one reported", () => {
+    const f = facts({
+      pr: 5252,
+      rounds: [
+        round(1, "REQUEST_CHANGES"),
+        round(2, null, "cancelled"),
+        round(3, "REQUEST_CHANGES"),
+        round(4, "REQUEST_CHANGES"),
+        round(5, "REQUEST_CHANGES"),
+      ],
+      rounds_reported: 5,
+    });
+    const d = detectCandidates(f).find((x) => x.family === "repeat-blocks");
+    expect(d?.severity).toBe(3);
+    expect(d?.headline).toBe("3 blocking rounds in a row");
   });
 });
 
@@ -664,6 +723,72 @@ describe("the sweep and the empty answer", () => {
       "2 rounds produced no verdict",
     );
     expect(second!.coverage.rounds_with_local_record).toBe(second!.coverage.rounds_reported);
+  });
+
+  // While a later round runs, the daemon already counts it and no manifest
+  // exists for it yet. Only a new manifest on disk is a reason to re-read.
+  // MUTATION: also require the local record to reach the reported count
+  // before trusting the cache — red (the unchanged poll re-reads round 1).
+  it("a round still running costs an unchanged poll no manifest re-reads", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "qcr-cand-"));
+    writeManifest(dir, 5300, 1, "done", "REQUEST_CHANGES");
+    const sweeper = new CandidateSweeper(new CandidateStore(dir), {
+      evidenceDir: dir,
+      now: () => new Date("2026-08-25T09:00:00Z"),
+    });
+    const snap = snapshot([
+      {
+        number: 5300,
+        state: "reviewing",
+        title: "t",
+        head_sha: "abc",
+        stale_recheck: 0,
+        rounds: 2,
+      } as never,
+    ]);
+    expect((await sweeper.sweep(snap))!.coverage.rounds_with_local_record).toBe(1);
+    // Same manifest count, unreadable content: a re-read would lose round 1.
+    writeFileSync(join(dir, "pr-5300", "round-1", "manifest.json"), "{");
+    expect((await sweeper.sweep(snap))!.coverage.rounds_with_local_record).toBe(1);
+    // Round 2 lands: the new manifest is read.
+    writeManifest(dir, 5300, 1, "done", "REQUEST_CHANGES");
+    writeManifest(dir, 5300, 2, "done", "REQUEST_CHANGES");
+    expect((await sweeper.sweep(snap))!.coverage.rounds_with_local_record).toBe(2);
+  });
+
+  // Two TUIs on one evidence dir each hold a list in memory. MUTATION: merge
+  // onto the in-memory list without checking the file — red (B's row for
+  // PR 5402 is written over by A's older copy).
+  it("a list another TUI saved since this one's last write is the baseline", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "qcr-cand-"));
+    for (const n of [1, 2, 3]) {
+      writeManifest(dir, 5401, n, "done", "REQUEST_CHANGES");
+      writeManifest(dir, 5402, n, "done", "REQUEST_CHANGES");
+    }
+    const pr = (number: number, head_sha: string): never =>
+      ({ number, state: "reviewing", title: "t", head_sha, stale_recheck: 0, rounds: 3 }) as never;
+    const store = new CandidateStore(dir);
+    const sweeper = (): CandidateSweeper =>
+      new CandidateSweeper(new CandidateStore(dir), {
+        evidenceDir: dir,
+        now: () => new Date("2026-08-25T09:00:00Z"),
+      });
+    const a = sweeper();
+    const b = sweeper();
+    await a.sweep(snapshot([pr(5401, "abc")]));
+    await b.sweep(snapshot([pr(5402, "abc")])); // B starts from A's file
+    await a.sweep(snapshot([pr(5401, "def")])); // A's PR moved: A saves
+    expect(
+      listIn(store)!
+        .candidates.map((c) => c.pr)
+        .sort(),
+    ).toEqual([5401, 5402]);
+
+    // Re-reading the other's file is not a reason to write it back: B's
+    // unchanged sweep finds nothing new and leaves A's save in place.
+    const before = statSync(store.path).ino;
+    await b.sweep(snapshot([pr(5402, "abc")]));
+    expect(statSync(store.path).ino).toBe(before);
   });
 
   it("a sweep is re-entrant-safe and never throws on a bad snapshot", async () => {

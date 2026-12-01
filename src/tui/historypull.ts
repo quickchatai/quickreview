@@ -10,9 +10,11 @@
 //
 // The operator starts it — `qcr history pull` on the PC, over the TUI's route
 // (`[tui] target`: ssh to the VM, or local docker). Deliberately not a
-// companion action: the companion holds no VM credentials, and the TUI does
-// not fetch on its behalf (rule 8; `prompts/companion.md` "They read; they
-// never fetch"). It asks the operator to run this, then reads the file.
+// companion action: the TUI does not fetch on the companion's behalf (rule 8;
+// `prompts/companion.md` "They read; they never fetch"). The companion does
+// reach the VM itself, over the host's ssh agent mounted read-only (`SSH` in
+// src/tui/companion.ts), but it asks the operator to run this, then reads the
+// file.
 import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { TuiConfig } from "../config.js";

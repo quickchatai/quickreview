@@ -550,13 +550,20 @@ and the executed trace lands on the notice line. Idempotency comes from
 a crash mid-execute cannot re-run it (a double-send or a double-arm is worse
 than a lost request, which the companion notices from the missing result and
 re-requests). Results are written as `<name>.result.json`; a malformed or
-unknown request produces a refused result, never a crash.
+unknown request produces a refused result, never a crash. A request that does
+not parse yet and changed in the last few seconds is left for the next sweep,
+since its writer may still be writing it. The sweep follows no link the
+companion could plant in the queue: a queue or `.done/` that is a symlink is
+not swept, a request that is not a regular file is refused unread, and a
+result is written to a fresh temp file and renamed over its name.
 
-**TUI → companion: `/evidence`** (`src/tui/evidence.ts`). The companion cannot
-reach the deployment host, so the TUI — which already holds that access —
-copies each finished round's artefacts down to a local store the companion
-reads read-only. Nothing is granted to it by this: no ssh, no credential, no
-network reach. Copying happens on completion rather than on demand, because a
+**TUI → companion: `/evidence`** (`src/tui/evidence.ts`). The TUI, which
+already reads the deployment host on every poll, copies each finished round's
+artefacts down to a local store the companion reads read-only, so reading a
+round never needs the companion's own VM access. That access exists: the
+companion reaches the VM over the host's ssh agent, mounted read-only (`SSH`
+in `src/tui/companion.ts`). This channel grants it nothing more: no ssh, no
+credential, no network reach. Copying happens on completion rather than on demand, because a
 round that has finished is a round whose evidence is complete.
 
 The sweep that finds those rounds asks the daemon `qcr why <n> --json` only

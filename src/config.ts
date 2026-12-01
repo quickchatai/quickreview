@@ -143,9 +143,10 @@ export interface CompanionConfig {
   tracker_docs_dir: string;
   /** Host path of the REVIEWED repo → /reviewed-repo, READ-ONLY. The
    * companion reads the code a review is about; it can never write to it, and
-   * rule 8's boundary is otherwise unchanged (no GitHub write, no gate, no
-   * deploy.sh, no VM credential). A missing checkout simply drops the mount —
-   * under-equipped, never broken. */
+   * rule 8's boundary is otherwise unchanged (no GitHub write, no gate; it
+   * reaches the VM over the host's ssh agent, mounted read-only, and runs
+   * deploy.sh only in the modes companion-guard allows). A missing checkout
+   * simply drops the mount — under-equipped, never broken. */
   reviewed_repo_dir: string;
   /** Host dir the TUI copies finished-round evidence into → /evidence,
    * READ-ONLY. The companion reads transcripts, ledgers, prompts and
