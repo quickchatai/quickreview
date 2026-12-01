@@ -205,7 +205,7 @@ export function listWidth(prs: SnapshotPr[], cols: number, now: Date = new Date(
  * printable twin and `F` clears a filter the PRS subtitle is advertising.
  */
 export function boardKeys(
-  view: Pick<BoardView, "snapshot" | "boardFilter" | "selected" | "repo">,
+  view: Pick<BoardView, "snapshot" | "boardFilter" | "selected" | "repo" | "alertFocus">,
 ): LiveKeys {
   const row = visiblePrs(view)[view.selected];
   const selected = row !== undefined;
@@ -214,7 +214,11 @@ export function boardKeys(
   const tracked = selected && row.offered !== true;
   const bar: BarButton[] = [];
   if (selected) bar.push({ key: "R", label: "R review now" });
-  if (tracked) bar.push({ key: "\r", label: "⏎ pi pane" }, { key: "m", label: "m message" });
+  // A live alert owns ⏎ until it is acknowledged (Esc) or followed: the
+  // button names where ⏎ goes now — the companion, PR selected or not.
+  if (view.alertFocus === true) bar.push({ key: "\r", label: "⏎ companion" });
+  else if (tracked) bar.push({ key: "\r", label: "⏎ pi pane" });
+  if (tracked) bar.push({ key: "m", label: "m message" });
   if (selected && view.repo) bar.push({ key: "g", label: "g github" });
   bar.push({ key: "e", label: "e events" });
   if (tracked) bar.push({ key: "u", label: "u unwedge" });
@@ -234,7 +238,7 @@ export function boardKeys(
 /** Rows the command bar takes on the board at this width — the one number
  * `renderBoard` and the App's pi-viewport arithmetic must agree on. */
 export function boardBarHeight(
-  view: Pick<BoardView, "snapshot" | "boardFilter" | "selected" | "repo">,
+  view: Pick<BoardView, "snapshot" | "boardFilter" | "selected" | "repo" | "alertFocus">,
   cols: number,
 ): number {
   return barHeight("board", cols, boardKeys(view).bar);

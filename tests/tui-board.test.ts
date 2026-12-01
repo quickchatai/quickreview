@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { WhyPayload } from "../src/cli.js";
 import type { StatusSnapshot } from "../src/state.js";
 import {
+  boardKeys,
   piHeader,
   piPaneSize,
   piRows,
@@ -1602,6 +1603,16 @@ describe("the transcript viewer in the board's pane", () => {
       }),
     );
     expect(gone).toContain("takeover-pr-5012");
+  });
+
+  // MUTATION: keep pushing `⏎ pi pane` while `alertFocus` — the label lies
+  // about the click (App routes ⏎ to the companion), red.
+  it("the ⏎ button says companion while an alert owns ⏎, pi pane otherwise", () => {
+    const keys = (alertFocus: boolean) =>
+      boardKeys({ snapshot, selected: 0, boardFilter: null, repo: undefined, alertFocus }).bar;
+    expect(keys(false)).toContainEqual({ key: "\r", label: "⏎ pi pane" });
+    expect(keys(true)).toContainEqual({ key: "\r", label: "⏎ companion" });
+    expect(keys(true).filter((b) => b.key === "\r")).toHaveLength(1);
   });
 
   it("the viewer's keys are registered only for a viewer PR", async () => {
