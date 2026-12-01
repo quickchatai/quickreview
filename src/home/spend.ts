@@ -28,7 +28,7 @@
 // never zero: the line then says the sum alone and claims nothing more.
 import { listRunViews } from "../reviewdetach.js";
 import type { ProcessRunner } from "../onboard/engine.js";
-import { daemonSnapshot } from "./daemonstatus.js";
+import { daemonSnapshot, type SnapshotHost } from "./daemonstatus.js";
 import { known, unknown, type Known, type SpendPort, type SpendTotals } from "./ports.js";
 import { parseRunStatus } from "./reviews.js";
 
@@ -195,7 +195,7 @@ export function snapshotSpend(text: string, now: number): Known<AutoSpend> {
   });
 }
 
-export interface ComposeSpendOptions {
+export interface ComposeSpendOptions extends SnapshotHost {
   /** The app's root: the compose project directory. */
   root: string;
   runner: ProcessRunner;
@@ -207,7 +207,7 @@ export interface ComposeSpendOptions {
  * cannot read them: unknown. */
 export function composeAutoSpend(o: ComposeSpendOptions): SpendSources["auto"] {
   return async (now) => {
-    const s = await daemonSnapshot(o.runner, o.root);
+    const s = await daemonSnapshot(o.runner, o.root, o);
     if (s.kind === "text") return snapshotSpend(s.text, now);
     if (s.kind === "none") return known(NOTHING);
     if (s.kind === "off")
@@ -224,6 +224,8 @@ export function realSpendPort(o: {
   root: string | null;
   runner: ProcessRunner;
   now?: () => number;
+  /** The home runs inside a container (src/home/daemonstatus.ts). */
+  inContainer?: boolean;
 }): SpendPort {
   const now = o.now ?? Date.now;
   return spendPort(
@@ -232,7 +234,11 @@ export function realSpendPort(o: {
       auto:
         o.root === null
           ? async () => known(NOTHING)
-          : composeAutoSpend({ root: o.root, runner: o.runner }),
+          : composeAutoSpend({
+              root: o.root,
+              runner: o.runner,
+              ...(o.inContainer !== undefined ? { inContainer: o.inContainer } : {}),
+            }),
     },
     now,
   );

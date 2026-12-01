@@ -400,4 +400,18 @@ describe("auto-review's costs on this machine's stack", () => {
     const r = await composeAutoSpend({ root: "/app", runner: docker({ psFails: true }) })(NOW);
     expect(r.kind).toBe("unknown");
   });
+
+  // The Docker-wrapper home runs in a container with no docker CLI: the
+  // host's daemon may have run for months, and its history is out of reach,
+  // not absent.
+  // MUTATION: drop the inContainer branch in daemonSnapshot — this fails.
+  it("no docker CLI inside a container is unknown, never nothing", async () => {
+    const r = await composeAutoSpend({
+      root: "/app",
+      runner: docker({ missing: true }),
+      inContainer: true,
+    })(NOW);
+    expect(r.kind).toBe("unknown");
+    expect(r.kind === "unknown" ? r.why : "").toMatch(/container/);
+  });
 });
