@@ -33,6 +33,8 @@ export interface Lens {
 }
 
 export interface Run {
+  /** The repository it reviews, `owner/name`. */
+  repo: string;
   pr: number;
   stage: "plan" | "lenses" | "validate" | "write" | "done" | "failed";
   lenses: Lens[];
@@ -82,8 +84,9 @@ export function shortWhere(where: string): string {
 }
 
 /** A run that has its quote and is about to start. */
-export function plannedRun(pr: number, now: number): Run {
+export function plannedRun(repo: string, pr: number, now: number): Run {
   return {
+    repo,
     pr,
     stage: "plan",
     lenses: [],
@@ -107,9 +110,10 @@ export function quoteRun(run: Run, q: ReviewQuote): void {
     .map((l) => ({ name: lensName(l), state: "wait", findings: 0, tools: 0 }));
 }
 
-/** A run the home finds already going (or over) when it opens. */
-export function attachedRun(s: ReviewRunStatus): Run {
+/** A run of `repo` the home finds already going (or over) when it opens. */
+export function attachedRun(repo: string, s: ReviewRunStatus): Run {
   return {
+    repo,
     pr: s.pr ?? 0,
     stage: "plan",
     lenses: [],

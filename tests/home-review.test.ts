@@ -213,6 +213,9 @@ async function openHome(
     pulls?: OpenPull[];
     posting?: string;
     select?: (title: string, options: string[]) => string | undefined;
+    /** The configured repository, as each read answers it. */
+    repo?: () => Known<string | null>;
+    openPulls?: (repo: string) => Promise<Known<readonly OpenPull[]>>;
   } = {},
 ): Promise<Home> {
   const timers: Timer[] = [];
@@ -225,10 +228,10 @@ async function openHome(
     login: { providers: async () => known(["openai-codex"]) },
     github: {
       user: async () => known("octo"),
-      openPulls: async () => known(pulls),
+      openPulls: o.openPulls ?? (async () => known(pulls)),
       openInBrowser: async () => ({ ok: true }),
     },
-    repo: { repo: async () => known("acme/widgets") },
+    repo: { repo: async () => o.repo?.() ?? known("acme/widgets") },
     clock: { now: () => NOW },
     reviews: rv.port,
     autoReview: { status: async () => unknown("not in this test") },
@@ -679,6 +682,78 @@ describe("runs survive the home", () => {
     expect(details(second.lines())).toMatch(/Reviewed by you · 3 findings\s+took 3:19 · \$1\.11/);
     expect(asked).toEqual([]);
     expect(rv.starts).toHaveLength(1);
+  });
+
+  // MUTATION: mark the repository attached in HomeModel.attach before its
+  // registry read lands — this fails.
+  it("a registry that could not be read is read again on the next refresh", async () => {
+    const rv = fakeReviewer({ instant: true });
+    rv.registry = [running("r1", 3)];
+    rv.statuses.set("r1", [running("r1", 3)]);
+    const read = rv.port.runs;
+    let locked = true;
+    rv.port.runs = async (repo) => (locked ? unknown("the registry is locked") : read(repo));
+    const h = await openHome(rv);
+    expect(rowOf(h.lines(), 3)).toMatch(/○ #3/);
+    locked = false;
+    await h.pi.tool("home_refresh");
+    expect(rowOf(h.lines(), 3)).toMatch(/▱/);
+    expect(await h.pi.tool("home_stop_review", { pr: 3 })).toBe(
+      "stopped the review of #3 (run r1)",
+    );
+    expect(rv.stops).toEqual(["r1"]);
+  });
+});
+
+describe("a repository switch", () => {
+  // MUTATION: keep another repository's runs in HomeModel.runs when it
+  // attaches to a new one — this fails.
+  it("the previous repository's run is neither shown, stopped nor asked about under the new one", async () => {
+    const world = { repo: known("acme/widgets") as Known<string | null> };
+    const rv = fakeReviewer({ instant: true });
+    const h = await reviewing({ repo: () => world.repo }, rv);
+    rv.statuses.set("r1", [running("r1", 3)]);
+    expect(rowOf(h.lines(), 3)).toMatch(/▱/);
+    world.repo = known("acme/gadgets");
+    await h.pi.tool("home_refresh");
+    const lines = h.lines();
+    expect(lines[0]).toMatch(/acme\/gadgets ─╮$/);
+    expect(rowOf(lines, 3)).toMatch(/○ #3/);
+    expect(await h.pi.tool("home_stop_review", { pr: 3 })).toBe("no review of #3 is running");
+    expect(rv.stops).toEqual([]);
+    // the run goes on, out of this repository's view: its end asks nothing here
+    rv.statuses.set("r1", [done("r1", 3)]);
+    await h.fire(STATUS_POLL_MS);
+    expect(h.pi.selects).toEqual([]);
+    expect(rowOf(h.lines(), 3)).toMatch(/○ #3/);
+  });
+
+  // MUTATION: land the new repository in HomeModel.detect and keep the old
+  // one's lists until the new ones are read — this fails.
+  it("while the new repository's pull requests are read, the old one's rows are not offered", async () => {
+    const world = { repo: known("acme/widgets") as Known<string | null> };
+    let release: () => void = () => {};
+    const gate = new Promise<void>((r) => (release = r));
+    const rv = fakeReviewer({ instant: true });
+    const h = await openHome(rv, {
+      repo: () => world.repo,
+      openPulls: async (repo) => {
+        if (repo === "acme/gadgets") await gate;
+        return known([pull(1), pull(2), pull(3)]);
+      },
+    });
+    expect(rowOf(h.lines(), 3)).toMatch(/○ #3/);
+    world.repo = known("acme/gadgets");
+    const refreshing = h.pi.tool("home_refresh");
+    await settle();
+    const lines = h.lines();
+    expect(lines[0]).toMatch(/acme\/gadgets ─╮$/);
+    expect(rowOf(lines, 3)).toBeUndefined();
+    expect(await h.pi.tool("home_review_pr", { pr: 3 })).toMatch(/#3 is not listed/);
+    expect(rv.asked).toEqual([]);
+    release();
+    await refreshing;
+    expect(rowOf(h.lines(), 3)).toMatch(/○ #3/);
   });
 });
 

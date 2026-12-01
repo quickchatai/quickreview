@@ -534,6 +534,16 @@ export class HomeModel {
         : Promise.resolve(),
     ]);
     const repo = await safe(() => a.repo.repo());
+    const name = repo.kind === "known" ? repo.value : null;
+    if (name !== null && name !== this.repo()) {
+      // A new repository: the old one's lists and prices are not its own, so
+      // none is shown or acted on while its own are read.
+      this.state.pulls = PENDING;
+      this.state.reviews = PENDING;
+      this.state.autoRounds = PENDING;
+      this.yieldPricing();
+      this.quotes.clear();
+    }
     land("repo")(repo);
     if (repo.kind === "unknown") {
       const why = `can't read the repository from your qcr config: ${repo.why}`;
@@ -774,7 +784,7 @@ export class HomeModel {
     const running = this.runs.get(n);
     if (running && this.isRunning(n))
       return `#${n} is already being reviewed${running.runId ? ` (run ${running.runId})` : ""}`;
-    const run = plannedRun(n, this.now());
+    const run = plannedRun(repo, n, this.now());
     this.runs.set(n, run);
     this.stopping.delete(n);
     this.selected = n;
@@ -953,17 +963,21 @@ export class HomeModel {
 
   /** On opening (and on a new repository): the registry's runs of `repo`.
    * A running one is followed, a finished or failed one shown; nothing is
-   * asked about a run that ended while the home was closed. */
+   * asked about a run that ended while the home was closed. Another
+   * repository's runs go on, out of this one's view: none of them is shown,
+   * stopped or asked about under it. A registry that could not be read is
+   * read again on the next refresh. */
   private async attach(repo: string): Promise<void> {
     if (this.attachedTo === repo) return;
-    this.attachedTo = repo;
+    for (const [pr, run] of this.runs) if (run.repo !== repo) this.runs.delete(pr);
     const r = await safe(() => this.o.adapters.reviews.runs(repo));
     if (r.kind === "unknown" || this.disposed) return;
+    this.attachedTo = repo;
     const latest = new Map<number, ReviewRunStatus>();
     for (const s of r.value) if (s.pr !== null && s.repo === repo) latest.set(s.pr, s);
     for (const [pr, s] of latest) {
       if (this.runs.has(pr)) continue;
-      const run = attachedRun(s);
+      const run = attachedRun(repo, s);
       foldStatus(run, s, this.now());
       this.runs.set(pr, run);
       if (s.state === "running") this.follow(run);
