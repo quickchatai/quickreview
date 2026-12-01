@@ -164,6 +164,14 @@ const SIGNED_OUT = /gh auth login|not logged in|authentication required|HTTP 401
 const PR_FIELDS =
   "number,title,author,updatedAt,isDraft,additions,deletions,changedFiles,headRefName,headRefOid";
 
+/** How many open PRs the list asks gh for, newest first. A repository with
+ * more has open PRs the list does not hold: one asked for by number is read
+ * on its own (`pull`). */
+export const OPEN_PULLS_LIMIT = 200;
+
+/** gh's words for "no pull request has that number". */
+const NO_SUCH_PULL = /could not resolve to a pullrequest/i;
+
 export function githubPort(runner: Runner): GithubPort {
   const why = (r: RunResult): string =>
     r.missing ? "gh is not installed" : `gh failed: ${firstLine(r.stderr)}`;
@@ -183,7 +191,7 @@ export function githubPort(runner: Runner): GithubPort {
         "--state",
         "open",
         "--limit",
-        "200",
+        String(OPEN_PULLS_LIMIT),
         "--json",
         PR_FIELDS,
       ]);
@@ -192,6 +200,25 @@ export function githubPort(runner: Runner): GithubPort {
         return known(parsePulls(r.stdout));
       } catch (err) {
         return unknown(`gh's answer is not a pull request list: ${message(err)}`);
+      }
+    },
+    pull: async (repo, pr) => {
+      const r = await runner.run("gh", [
+        "pr",
+        "view",
+        String(pr),
+        "-R",
+        repo,
+        "--json",
+        `${PR_FIELDS},state`,
+      ]);
+      if (r.code !== 0)
+        return !r.missing && NO_SUCH_PULL.test(r.stderr) ? known(null) : unknown(why(r));
+      try {
+        const row = JSON.parse(r.stdout) as Record<string, unknown>;
+        return known(row["state"] === "OPEN" ? pullOf(row) : null);
+      } catch (err) {
+        return unknown(`gh's answer is not a pull request: ${message(err)}`);
       }
     },
     openInBrowser: async (repo, pr) => {
@@ -205,24 +232,27 @@ export function githubPort(runner: Runner): GithubPort {
 export function parsePulls(json: string): OpenPull[] {
   const rows = JSON.parse(json) as unknown;
   if (!Array.isArray(rows)) throw new Error("not an array");
-  return rows.map((r: Record<string, unknown>) => {
-    if (typeof r["number"] !== "number" || typeof r["title"] !== "string")
-      throw new Error("a row without a number or title");
-    const author = r["author"] as { login?: unknown } | null | undefined;
-    const num = (k: string): number => (typeof r[k] === "number" ? r[k] : 0);
-    return {
-      number: r["number"],
-      title: r["title"],
-      author: typeof author?.login === "string" ? author.login : "ghost",
-      updatedAt: typeof r["updatedAt"] === "string" ? r["updatedAt"] : "",
-      isDraft: r["isDraft"] === true,
-      additions: num("additions"),
-      deletions: num("deletions"),
-      changedFiles: num("changedFiles"),
-      headRefName: typeof r["headRefName"] === "string" ? r["headRefName"] : "",
-      headSha: typeof r["headRefOid"] === "string" ? r["headRefOid"] : "",
-    };
-  });
+  return rows.map((r: Record<string, unknown>) => pullOf(r));
+}
+
+/** One `gh pr … --json` row as an OpenPull; throws on a row of the wrong shape. */
+function pullOf(r: Record<string, unknown>): OpenPull {
+  if (typeof r["number"] !== "number" || typeof r["title"] !== "string")
+    throw new Error("a row without a number or title");
+  const author = r["author"] as { login?: unknown } | null | undefined;
+  const num = (k: string): number => (typeof r[k] === "number" ? r[k] : 0);
+  return {
+    number: r["number"],
+    title: r["title"],
+    author: typeof author?.login === "string" ? author.login : "ghost",
+    updatedAt: typeof r["updatedAt"] === "string" ? r["updatedAt"] : "",
+    isDraft: r["isDraft"] === true,
+    additions: num("additions"),
+    deletions: num("deletions"),
+    changedFiles: num("changedFiles"),
+    headRefName: typeof r["headRefName"] === "string" ? r["headRefName"] : "",
+    headSha: typeof r["headRefOid"] === "string" ? r["headRefOid"] : "",
+  };
 }
 
 /** `[github] repo` of the config at `configPath()`, located again on every
@@ -289,8 +319,7 @@ export function reviewCli(env: Readonly<Record<string, string | undefined>>, cwd
  * one. A saved review is posted on it, so the post resolves its GitHub
  * credential from the secrets dir the review read the PR with. */
 export function homeReviewConfig(env: Readonly<Record<string, string | undefined>>) {
-  return loadOneShotConfig({ root: assetRoot(), env, secretsOverride: env["QC_SECRETS_DIR"] })
-    .cfg;
+  return loadOneShotConfig({ root: assetRoot(), env, secretsOverride: env["QC_SECRETS_DIR"] }).cfg;
 }
 
 export function realReviewsPort(

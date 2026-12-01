@@ -100,8 +100,13 @@ export interface OpenPull {
 export interface GithubPort {
   /** The `gh` account's login; null when `gh` is not signed in. */
   user(): Promise<Known<string | null>>;
-  /** The repository's open pull requests (closed and merged ones never). */
+  /** The repository's open pull requests (closed and merged ones never):
+   * the newest, up to a cap, so a PR may be open and not in it. */
   openPulls(repo: string): Promise<Known<readonly OpenPull[]>>;
+  /** One pull request by number, whether the list holds it or not: null when
+   * it is not an open pull request of `repo`. Absent: only the list's PRs
+   * can be reached. */
+  pull?(repo: string, pr: number): Promise<Known<OpenPull | null>>;
   /** Open one pull request in the person's browser. */
   openInBrowser(repo: string, pr: number): Promise<{ ok: true } | { ok: false; why: string }>;
 }
