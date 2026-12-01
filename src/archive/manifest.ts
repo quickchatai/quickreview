@@ -237,10 +237,28 @@ export function parseManifestText(text: string, where: string): Manifest {
     parsed.format !== MANIFEST_FORMAT ||
     !Array.isArray(parsed.passes) ||
     !Array.isArray(parsed.entries) ||
-    !parsed.entries.every((e) => isObj(e) && typeof e.kind === "string")
+    !parsed.passes.every(isObj) ||
+    !parsed.entries.every(entryShapeOk)
   )
     throw new ManifestUnreadable(`${where}: not a format-${MANIFEST_FORMAT} manifest`);
   return parsed as unknown as Manifest;
+}
+
+/** An entry is an object with a string `kind`, and the arrays the readers walk
+ * for its kind are arrays (of objects, where a reader reads their fields). */
+function entryShapeOk(e: unknown): boolean {
+  if (!isObj(e) || typeof e.kind !== "string") return false;
+  const objects = (v: unknown): boolean => Array.isArray(v) && v.every(isObj);
+  switch (e.kind) {
+    case "bundle":
+      return objects(e.files) && (e.kept === undefined || Array.isArray(e.kept));
+    case "sources_removed":
+      return Array.isArray(e.paths);
+    case "restore":
+      return objects(e.restored);
+    default:
+      return true;
+  }
 }
 
 /** A manifest in brief (`qcr why`): what it holds and what left
@@ -259,13 +277,21 @@ export interface ManifestSummary {
   gz_bytes: number;
   /** Live sources the manifest says were removed after their copy verified. */
   sources_removed: number;
+  /** Legacy duplicates recorded as removed whose file is gone: a record is
+   * committed before its unlink, so one whose file is still there is not
+   * counted. */
   duplicates_removed: number;
   restores: number;
   /** When the newest pass started (null when none says). */
   last_pass_at: string | null;
 }
 
-export function summarizeManifest(m: Manifest): ManifestSummary {
+/** `stillPresent` says whether a recorded duplicate's file is still on disk
+ * (its unlink has not happened). */
+export function summarizeManifest(
+  m: Manifest,
+  stillPresent: (e: DuplicateEntry) => boolean,
+): ManifestSummary {
   const out: ManifestSummary = {
     passes: m.passes.length,
     transcripts: 0,
@@ -306,7 +332,7 @@ export function summarizeManifest(m: Manifest): ManifestSummary {
         out.sources_removed += e.paths.length;
         break;
       case "duplicate_removed":
-        out.duplicates_removed += 1;
+        if (!stillPresent(e)) out.duplicates_removed += 1;
         break;
       case "restore":
         out.restores += 1;

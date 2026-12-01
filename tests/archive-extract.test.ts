@@ -432,4 +432,38 @@ describe("qcr why carries the manifest summary", () => {
     expect(archiveManifestLine(why.archive_manifest!)).toMatch(/^archive manifest: UNREADABLE/);
     expect(why.ledger).toBe("## Ledger\nSETTLED: nothing\n");
   });
+
+  it("a manifest whose passes or entries a reader would trip on is unreadable, never a throw", () => {
+    const f = prFixture();
+    open.push(f);
+    const dir = join(f.root, "archive", `pr-${f.pr}`);
+    const bundle = {
+      pass: "p",
+      kind: "bundle",
+      archive: "state-p.jsonl.gz",
+      records: 0,
+      bytes: 0,
+      gz_bytes: 0,
+      verified_at: "2026-10-21T12:00:00.000Z",
+      files: [],
+    };
+    const shapes: Array<[string, unknown[], unknown[]]> = [
+      ["a null pass", [null], []],
+      ["a bundle without files", [], [{ ...bundle, files: null }]],
+      ["a bundle with a null record", [], [{ ...bundle, files: [null] }]],
+      ["a bundle whose kept is not a list", [], [{ ...bundle, sources_removed_at: "x", kept: 7 }]],
+      ["a removal without paths", [], [{ pass: "p", kind: "sources_removed", archive: "a" }]],
+      ["a restore with a null file", [], [{ pass: "p", kind: "restore", restored: [null] }]],
+    ];
+    for (const [what, passes, entries] of shapes) {
+      writeFileSync(
+        join(dir, "manifest.json"),
+        JSON.stringify({ format: 1, subject: `pr-${f.pr}`, passes, entries }),
+      );
+      expect(whyJson(f.store, f.pr, dir).archive_manifest, what).toMatchObject({
+        state: "unreadable",
+        error: expect.stringContaining("not a format-1 manifest"),
+      });
+    }
+  });
 });
