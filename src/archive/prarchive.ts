@@ -955,7 +955,8 @@ function bundleRemovals(m: Manifest): Map<string, Set<string>> {
 /**
  * Which transcript the legacy copy is checked against (§7.5): the one
  * `meta.json`'s `session_file` names (by path under this root, else by name),
- * else the newest of the PR's transcripts, live or archived.
+ * else the newest of the PR's transcripts, live or archived. Only `*.jsonl`
+ * names are candidates: a rotated-aside transcript never is.
  */
 async function legacySource(
   dir: string,
@@ -964,7 +965,7 @@ async function legacySource(
   index: ReadonlyMap<string, SettledRecord>,
 ): Promise<{ rel: string } | null> {
   const cands = new Map<string, number>();
-  for (const t of live) cands.set(t.rel, t.id.mtimeMs);
+  for (const t of live) if (t.rel.endsWith(".jsonl")) cands.set(t.rel, t.id.mtimeMs);
   for (const r of index.values())
     if (r.kind === "transcript" && !r.legacy && r.source.endsWith(".jsonl") && !cands.has(r.source))
       cands.set(r.source, r.mtime_ms);
