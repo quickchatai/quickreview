@@ -57,6 +57,7 @@ import type { PostingPolicy } from "@quickchatai/pi-quickreview/src/postingpolic
 import {
   LENS_TUNING_KEYS,
   lensTuningAddenda,
+  STYLE_LENS,
   type LensTuning,
 } from "@quickchatai/pi-quickreview/src/lenstuning.js";
 import {
@@ -136,6 +137,9 @@ export interface ProfileSummary {
   addenda: string[];
   /** Per lens, the resolved keys (a guide by its file name). */
   lenses: Record<string, Record<string, string | boolean>>;
+  /** The text of the guide `pass-style` resolves to, or null when none does:
+   * two layers may each name a guide by the same file name. */
+  style_guide: string | null;
   /** Lenses the heuristics extension adds predicates to. */
   heuristics: string[];
   scan: Partial<ScanConfig>;
@@ -200,6 +204,7 @@ export function checkProfile(home: ProfileHome, name: string): ProfileCheck {
         lenses: Object.fromEntries(
           Object.entries(lenses).map(([lens, t]) => [lens, plainTuning(t)]),
         ),
+        style_guide: lenses[STYLE_LENS]?.guide?.text ?? null,
         heuristics: [
           ...new Set([...Object.keys(heuristics.paths), ...Object.keys(heuristics.addedLines)]),
         ].sort(),
