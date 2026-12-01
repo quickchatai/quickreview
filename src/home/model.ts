@@ -711,13 +711,20 @@ export class HomeModel {
     return this.ordered().find((p) => p.number === pr);
   }
 
+  /** Is the PR's head priced, or being priced? A preview that failed is no
+   * price: the next rest on the PR, or a refresh, asks again. */
+  private priced(p: OpenPull): boolean {
+    const q = this.quoteOf(p);
+    return q !== null && q.kind !== "unknown";
+  }
+
   /** The cursor came to rest on a PR: price it in a moment, unless its head
    * is priced already. A rest on another PR first cancels this one's. */
   private rested(): void {
     this.pricer?.();
     this.pricer = null;
     const p = this.selectedPull();
-    if (this.disposed || !p || this.quoteOf(p) !== null || this.isRunning(p.number)) return;
+    if (this.disposed || !p || this.priced(p) || this.isRunning(p.number)) return;
     this.pricer = this.after(PRICE_REST_MS, () => {
       this.pricer = null;
       void this.priceSelected();
@@ -738,7 +745,7 @@ export class HomeModel {
   private async priceSelected(): Promise<void> {
     const repo = this.repo();
     const p = this.selectedPull();
-    if (repo === null || !p || this.quoteOf(p) !== null || this.isRunning(p.number)) return;
+    if (repo === null || !p || this.priced(p) || this.isRunning(p.number)) return;
     this.yieldPricing();
     const stop = new AbortController();
     this.pricing = { pr: p.number, stop };

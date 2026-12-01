@@ -386,6 +386,28 @@ describe("the price, on rest", () => {
     expect(rowOf(h.lines(), 3)).not.toMatch(/\$/);
   });
 
+  // A failed preview is no price for the head: the next rest on the PR, or a
+  // refresh, asks again. MUTATION: count an unknown quote as priced in
+  // HomeModel.rested and priceSelected — this fails.
+  it("a preview that failed is asked again on the next rest and on a refresh", async () => {
+    const h = await openHome();
+    await h.fire(PRICE_REST_MS);
+    h.rv.answer(3, { ok: false, why: "gh: HTTP 502" });
+    await settle();
+    await h.pi.key("alt+j");
+    await h.pi.key("alt+k");
+    await h.fire(PRICE_REST_MS);
+    expect(h.rv.asked).toEqual([3, 3]);
+    h.rv.answer(3, { ok: false, why: "gh: HTTP 502" });
+    await settle();
+    await h.pi.tool("home_refresh");
+    await h.fire(PRICE_REST_MS);
+    expect(h.rv.asked).toEqual([3, 3, 3]);
+    h.rv.answer(3);
+    await settle();
+    expect(details(h.lines())).toMatch(/~\$1\.33 · stops at \$2\.66 │/);
+  });
+
   // The prototype's bug: a pricer still pending for a PR the cursor had left
   // held the next PR's price back. MUTATION: skip pricing while another
   // preview is in flight — this fails.
