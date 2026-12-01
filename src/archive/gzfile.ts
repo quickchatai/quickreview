@@ -29,6 +29,7 @@ import { lstat, mkdir, readdir, rename, unlink, utimes, writeFile } from "node:f
 import { dirname, join } from "node:path";
 import {
   PARTIAL_SUFFIX,
+  PLACE_STAGING_SUFFIX,
   fileDigestWithPrefix,
   fsyncDir,
   fsyncFile,
@@ -346,10 +347,11 @@ export async function unlinkIfIdentity(
   }
 }
 
-/** Delete every stray `*.partial` under an ARCHIVE dir (recursive; a missing
- * dir is nothing to do). Only archive dirs hold them, and only the archiver,
- * under its strict mutex, writes there — so one found outside a step in
- * flight is a leftover (§7.6). */
+/** Delete every stray temporary under an ARCHIVE dir (recursive; a missing
+ * dir is nothing to do): a `*.partial`, and a `*.place-partial` — the copy a
+ * placement on a filesystem without hard links stages (`renameNoReplace`).
+ * Only archive dirs hold them, and only the archiver, under its strict mutex,
+ * writes there — so one found outside a step in flight is a leftover (§7.6). */
 export async function sweepPartials(dir: string): Promise<number> {
   let n = 0;
   let entries;
@@ -362,7 +364,10 @@ export async function sweepPartials(dir: string): Promise<number> {
   for (const e of entries) {
     const p = join(dir, e.name);
     if (e.isDirectory()) n += await sweepPartials(p);
-    else if (e.isFile() && e.name.endsWith(PARTIAL_SUFFIX)) {
+    else if (
+      e.isFile() &&
+      (e.name.endsWith(PARTIAL_SUFFIX) || e.name.endsWith(PLACE_STAGING_SUFFIX))
+    ) {
       if (await unlinkIfPresent(p)) n += 1;
     }
   }

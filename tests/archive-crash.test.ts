@@ -30,6 +30,7 @@ import { join } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
 import { PLAN_REFRESH_MS } from "../src/archive/archiver.js";
+import { placeStagingOf } from "../src/archive/fsutil.js";
 import { archiveRow } from "../src/archive/rows.js";
 import {
   T0,
@@ -332,6 +333,37 @@ describe("crash injection — the next start converges (acceptance 3)", () => {
       await second.tick();
       second.stop();
       expect(partials(f)).toEqual([]);
+    },
+  );
+
+  it(
+    "a link-less placement's staged copy a crash left is deleted at the next start too",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const f = fixture();
+      let staged = "";
+      const first = onArchiver(
+        f,
+        {},
+        {
+          step: (name, info) => {
+            if (staged || name !== "partial_written" || info.src !== undefined) return;
+            // The process dies while renameNoReplace copies the bundle to its
+            // staging name (a filesystem without hard links).
+            staged = placeStagingOf(info.dest as string);
+            writeFileSync(staged, "torn");
+            throw new Crash("crash mid-copy");
+          },
+        },
+      );
+      await first.tick();
+      first.stop();
+      expect(existsSync(staged)).toBe(true);
+      const second = onArchiver(f);
+      await second.tick();
+      second.stop();
+      expect(existsSync(staged)).toBe(false);
+      converged(f);
     },
   );
 });
