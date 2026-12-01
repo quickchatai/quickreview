@@ -17,6 +17,7 @@ import type { Dirent } from "node:fs";
 import { lstat, readdir } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 import { performance } from "node:perf_hooks";
+import { isSessionTranscript } from "../sessionjsonl.js";
 import type { StateStore } from "../state.js";
 
 /** The per-PR artifact classes that LEAVE the live tree (§7.2). */
@@ -256,7 +257,8 @@ export interface SmallFile extends InventoryFile {
 /** What one PR has in the live tree (§7.2). */
 export interface PrInventory {
   pr: number;
-  /** Every `*.jsonl` under `<sessionsRoot>/pr-<n>/` (not only the newest). */
+  /** Every `*.jsonl` under `<sessionsRoot>/pr-<n>/` (not only the newest),
+   * and every one a session restart rotated aside (`*.jsonl.rotated-<stamp>`). */
   transcripts: InventoryFile[];
   /** The bundled classes. */
   small: SmallFile[];
@@ -305,13 +307,14 @@ export async function prInventory(
     seen.add(f.path);
     inv.small.push(f);
   };
-  // Transcripts: every *.jsonl under pi-sessions/pr-<n>/, not just the newest.
+  // Transcripts: every *.jsonl under pi-sessions/pr-<n>/, not just the newest,
+  // and the ones a session restart rotated aside.
   for (const dir of listing.sessionDirs.get(pr) ?? []) {
     const files: string[] = [];
     const dirs: string[] = [];
     await walkFiles(dir, files, signal, dirs);
     for (const f of files) {
-      if (!f.endsWith(".jsonl")) continue;
+      if (!isSessionTranscript(f)) continue;
       const size = await fileSize(f);
       if (size !== null) inv.transcripts.push({ path: f, size });
     }

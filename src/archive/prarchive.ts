@@ -73,7 +73,13 @@ import {
   type Packed,
 } from "./archivewrite.js";
 import { prEligibility, type OutsideFacts } from "./eligibility.js";
-import { fsyncDir, sameIdentity, unlinkIfPresent, type FileIdentity } from "./fsutil.js";
+import {
+  fsyncDir,
+  sameIdentity,
+  unlinkIfPresent,
+  verifyGzip,
+  type FileIdentity,
+} from "./fsutil.js";
 import {
   fileDigestWithPrefix,
   identityOrNull,
@@ -224,7 +230,8 @@ export async function archivePr(deps: PrPassDeps, pr: number): Promise<PrPassRes
     );
     return held("manifest_unreadable");
   }
-  res.duplicatesRemoved += await recoverDuplicateCounts(store, pr, join(dir, "session.jsonl"));
+  const legacyCopy = join(dir, "session.jsonl");
+  res.duplicatesRemoved += await recoverDuplicateCounts(store, pr, (p) => p === legacyCopy);
   let index = settledIndex(manifest);
   const sessionDir = join(deps.sessionsRoot, subject);
 
@@ -400,7 +407,8 @@ export async function archivePr(deps: PrPassDeps, pr: number): Promise<PrPassRes
   /**
    * The entry for a freshly verified gzip at `dest` — unless an earlier entry
    * of the SAME source already holds these exact bytes (sha256 and length) in
-   * an archive file on disk. Then the new gzip is a proven duplicate: it is
+   * an archive file on disk that decompresses to them now (a damaged one
+   * holds nothing). Then the new gzip is a proven duplicate: it is
    * removed and a `reused` entry points at the one already there, so a file
    * whose identity changed with its bytes unchanged (a restore that died
    * before recording it, a tree copy or migration that renumbered every
@@ -423,7 +431,14 @@ export async function archivePr(deps: PrPassDeps, pr: number): Promise<PrPassRes
         e.archive !== dest &&
         e.sha256 === p.sha256 &&
         e.bytes === p.bytes &&
-        (await archiveFileSize(dir, e.archive)) !== null
+        (await archiveFileSize(dir, e.archive)) !== null &&
+        (
+          await verifyGzip(
+            join(dir, e.archive),
+            { bytes: p.bytes, sha256: p.sha256 },
+            { bytesPerS: deps.bytesPerS, signal },
+          )
+        ).kind === "verified"
       ) {
         held = e;
         break;
@@ -720,7 +735,14 @@ export async function archivePr(deps: PrPassDeps, pr: number): Promise<PrPassRes
             identity: identityFields(legacyId),
           });
         else {
-          stop = deps.stopReason() ?? (await deps.diskFor(legacyId.size));
+          // A copy compared in this pass is the file in hand: only the stops
+          // an unlink obeys (the archiver stopping, a restore waiting) and the
+          // disk keep it from its gzip — never a budget or a load hold the
+          // compare itself may have outlasted.
+          const compared = srcArchived && legacyCmp !== null;
+          stop =
+            (compared ? unlinkStopOf(deps.stopReason()) : deps.stopReason()) ??
+            (await deps.diskFor(legacyId.size));
           if (!stop) {
             const meta = await readSessionMeta(dir);
             const baseRel = legacyArchiveName(meta.archived_at, legacyId.mtimeMs);

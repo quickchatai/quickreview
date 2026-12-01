@@ -6,7 +6,8 @@
 // Layout under `<to>/`:
 //
 //   transcripts/<name>.jsonl     each archived transcript gzip, decompressed
-//                                (a `.v<k>` or `session-at-close-…` name kept)
+//                                (a `session-at-close-…` name kept; a versioned
+//                                `<name>.jsonl.v<k>.gz` as `<name>.v<k>.jsonl`)
 //   files/<live path>            each state file too large for a bundle, and every
 //                                worker round log and lens JSONL (state/live/,
 //                                state/lens/; `qcr open <to>` reads them)
@@ -139,6 +140,13 @@ export async function liveTreeRefusal(
   return null;
 }
 
+/** Where an archive gzip extracts to, relative to `--to`: its name without
+ * `.gz`, a versioned JSONL's `.v<k>` moved before the extension
+ * (`a.jsonl.v2.gz` → `a.v2.jsonl`), so every revision of a transcript is a
+ * `*.jsonl` that `qcr open` reads. */
+export const extractedName = (archive: string): string =>
+  archive.replace(/\.jsonl\.(v\d+)\.gz$/, ".$1.jsonl").replace(/\.gz$/, "");
+
 /** A name from the archive, safe to place under `to`: relative, no `..`. */
 function safeUnder(to: string, rel: string): string | null {
   if (rel.length === 0 || rel.includes("\0") || isAbsolute(rel)) return null;
@@ -251,7 +259,7 @@ export async function extractPr(opts: ExtractOptions): Promise<ExtractResult> {
       gzips.set(e.archive, { bytes: e.bytes, sha256: e.sha256, mtime_ms: e.mtime_ms });
   for (const [archive, expect] of gzips) {
     signal?.throwIfAborted();
-    const rel = archive.replace(/\.gz$/, "");
+    const rel = extractedName(archive);
     const target = safeUnder(to, rel);
     if (!target || !archive.endsWith(".gz") || !safeUnder(dir, archive)) {
       errors.push({ path: archive, error: "an unsafe archive name — skipped" });

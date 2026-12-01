@@ -17,6 +17,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -155,6 +156,36 @@ describe("extraction is byte-identical (acceptance 2)", () => {
       expect(existsSync(join(to, r.errors[0]!.path))).toBe(false);
       expect(r.files.length).toBeGreaterThan(f.small.length);
       expect(filesUnder(to).filter((p) => p.endsWith(".extract-partial"))).toEqual([]);
+    },
+  );
+});
+
+describe("a versioned transcript extracts as a JSONL", () => {
+  it(
+    "`<name>.jsonl.v2.gz` becomes `<name>.v2.jsonl` — every revision a `*.jsonl` `qcr open` reads",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const f = await archivedFixture();
+      const dir = join(f.root, "archive", `pr-${f.pr}`);
+      const manifestFile = join(dir, "manifest.json");
+      const m = JSON.parse(readFileSync(manifestFile, "utf8")) as {
+        entries: Array<{ kind: string; archive?: string; source?: string }>;
+      };
+      // The newest transcript's copy as a later revision under its `.v2` name.
+      const newest = f.transcripts[2]!;
+      const e = m.entries.find((x) => x.kind === "transcript" && x.source === newest)!;
+      const v2 = e.archive!.replace(/\.jsonl\.gz$/, ".jsonl.v2.gz");
+      renameSync(join(dir, e.archive!), join(dir, v2));
+      e.archive = v2;
+      writeFileSync(manifestFile, `${JSON.stringify(m, null, 1)}\n`);
+      const to = scratchDir();
+      const r = await extractPr(opts(f, to));
+      expect(r.ok && r.errors).toEqual([]);
+      if (!r.ok) return;
+      const out = r.files.find((x) => x.from === v2)!;
+      expect(out.path).toBe(v2.replace(/\.jsonl\.v2\.gz$/, ".v2.jsonl"));
+      expect(sha(readFileSync(join(to, out.path)))).toBe(sha(f.bytes.get(newest)!));
+      expect(statSync(join(to, out.path)).mtimeMs).toBe(f.mtimes.get(newest));
     },
   );
 });

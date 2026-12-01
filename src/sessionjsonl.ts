@@ -34,6 +34,15 @@ export function newestSessionFile(root: string): string | undefined {
   return newest?.path;
 }
 
+/** The infix `rotateSessionFiles` puts after a JSONL's name: `<name>.jsonl.rotated-<stamp>`. */
+const ROTATED_INFIX = ".rotated-";
+const ROTATED_NAME = /\.jsonl\.rotated-[^/\\]+$/;
+
+/** Is `path` a session transcript: a `*.jsonl`, or one `rotateSessionFiles`
+ * moved aside? */
+export const isSessionTranscript = (path: string): boolean =>
+  path.endsWith(".jsonl") || ROTATED_NAME.test(path);
+
 /** One JSONL moved aside by `rotateSessionFiles`. */
 export interface RotatedFile {
   from: string;
@@ -63,8 +72,8 @@ export function rotateSessionFiles(root: string, stamp: string): RotatedFile[] {
       const full = join(dir, e.name);
       if (e.isDirectory()) walk(full);
       else if (e.name.endsWith(".jsonl")) {
-        let to = `${full}.rotated-${stamp}`;
-        for (let k = 2; existsSync(to); k++) to = `${full}.rotated-${stamp}-${k}`;
+        let to = `${full}${ROTATED_INFIX}${stamp}`;
+        for (let k = 2; existsSync(to); k++) to = `${full}${ROTATED_INFIX}${stamp}-${k}`;
         renameSync(full, to);
         moves.push({ from: full, to });
       }

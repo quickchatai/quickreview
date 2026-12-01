@@ -92,12 +92,28 @@ export async function archiveFile(
 ): Promise<ArchiveFileResult> {
   const partial = partialOf(dest);
   await mkdir(dirname(dest), { recursive: true });
-  const { bytes, sha256, prefixSha256 } = await gzipFile(src, partial, {
-    level: opts.level,
-    bytesPerS: opts.bytesPerS,
-    ...(opts.signal ? { signal: opts.signal } : {}),
-    ...(opts.prefixBytes !== undefined ? { prefixBytes: opts.prefixBytes } : {}),
-  });
+  let packed: Awaited<ReturnType<typeof gzipFile>>;
+  try {
+    packed = await gzipFile(src, partial, {
+      level: opts.level,
+      bytesPerS: opts.bytesPerS,
+      ...(opts.signal ? { signal: opts.signal } : {}),
+      ...(opts.prefixBytes !== undefined ? { prefixBytes: opts.prefixBytes } : {}),
+    });
+  } catch (err) {
+    // A source gone before (or while) it was read is a changed source: the
+    // partial goes, the caller leaves the file for the next pass. Any other
+    // failure, or one with the source still the file hashed, is thrown.
+    if (opts.signal?.aborted || (err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    const now = await identityOrNull(src);
+    if (sameIdentity(opts.identity, now)) throw err;
+    await unlinkIfPresent(partial);
+    return {
+      kind: "changed",
+      detail: `${src} changed before it was read (${describe(opts.identity)} → ${describe(now)})`,
+    };
+  }
+  const { bytes, sha256, prefixSha256 } = packed;
   await opts.step?.("partial_written", { src, dest, partial });
   // Step 3: the partial decompresses to exactly what was read. A gzip that
   // does not even decompress (a corrupt byte trips its CRC) is the same

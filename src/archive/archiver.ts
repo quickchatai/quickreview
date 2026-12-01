@@ -1,4 +1,8 @@
-import { recoverAllDuplicateCounts } from "./duplicatecounts.js";
+import {
+  finishDuplicateCount,
+  prepareDuplicateCount,
+  recoverAllDuplicateCounts,
+} from "./duplicatecounts.js";
 import { STORE_LABELS } from "./status.js";
 import { archivedEventTotal } from "./rows.js";
 // The closed-PR archiver (docs/archiving.md §10) — daemon
@@ -106,7 +110,7 @@ import {
   restoreTargets,
   type RestoreResult,
 } from "./restore.js";
-import { archiveRow, bumpMark, inFlightRows, markNumber, reopenedRows } from "./rows.js";
+import { archiveRow, inFlightRows, markNumber, reopenedRows } from "./rows.js";
 import { SEAL_PROBLEMS, recoverSeals, sealDue, type SealResult } from "./seal.js";
 import {
   OPERATOR_WAIT_MS,
@@ -361,8 +365,9 @@ export class Archiver {
   private mover: DbMover | null = null;
   /** The disk reason that stopped this tick's DB phase between batches. */
   private dbRoomHold: "disk_low" | "disk_unknown" | null = null;
-  /** The stores whose manifest a pass has settled since this start (a crash's
-   * unstamped removals are stamped once, even with nothing to move). */
+  /** The stores whose manifest the last pass settled (a crash's unstamped
+   * removals are stamped, even with nothing to move: a pass that failed or
+   * stopped its walk early leaves its store to the next pass's settle). */
   private readonly storesSettled = new Set<"overseer" | "pi_global">();
   /** The disk reason a month's gzip found no room under this tick. */
   private sealRoomHold: "disk_low" | "disk_unknown" | null = null;
@@ -994,8 +999,14 @@ export class Archiver {
    * and its recovery retried every tick — the restores, the other PRs and
    * every later phase go on. */
   private async recoverFiles(): Promise<void> {
-    const counted = await recoverAllDuplicateCounts(this.deps.store, this.deps.root, (pr, error) =>
-      this.log(`archive: pr-${pr} duplicate accounting recovery deferred`, error),
+    const counted = await recoverAllDuplicateCounts(
+      this.deps.store,
+      this.deps.root,
+      (scope, error) =>
+        this.log(
+          `archive: ${typeof scope === "number" ? `pr-${scope}` : scope} duplicate accounting recovery deferred`,
+          error,
+        ),
     );
     if (counted > 0) this.dbCache = null;
     if (this.filesRecovered && this.recoveryOwed.size === 0) return;
@@ -1327,6 +1338,11 @@ export class Archiver {
             root: this.deps.root,
             sessionsRoot: this.deps.sessionsRoot,
             bornAt,
+            duplicateCount: {
+              prepare: (path, identity) =>
+                prepareDuplicateCount(this.deps.store, OVERSEER_STORE, { path, identity }),
+              finish: (key, removed) => finishDuplicateCount(this.deps.store, key, removed),
+            },
           }),
       });
     const piGlobalDir = this.deps.piGlobalDir;
@@ -1356,7 +1372,6 @@ export class Archiver {
         stopReason: () => this.fileStop(at),
         verifyFailed: (key, detail) => this.raiseQuiet(key, detail),
         log: this.log,
-        duplicateRemoved: () => bumpMark(this.deps.store, "duplicates.removed", 1),
         // Every synchronous span over the store's manifest (its shards'
         // parses, the index, each write's copy, check and stringify).
         meter,
@@ -1371,7 +1386,10 @@ export class Archiver {
         this.log(`archive: the ${p.key} store's pass failed`, err);
         r = emptyStoreResult("failed", (err as Error).message);
       }
-      if (r.outcome !== "held" && r.outcome !== "failed") this.storesSettled.add(p.key);
+      // A pass that failed, or whose walk for unstamped removals stopped
+      // early, leaves the store to be settled again.
+      if (r.outcome === "failed" || r.unsettled) this.storesSettled.delete(p.key);
+      else if (r.outcome !== "held") this.storesSettled.add(p.key);
       this.stores[p.key] = {
         last_run_at: startedAt,
         outcome: r.outcome,

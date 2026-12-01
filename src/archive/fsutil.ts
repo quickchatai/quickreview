@@ -168,6 +168,18 @@ export async function identityOf(path: string): Promise<FileIdentity | null> {
   return { dev: st.dev, ino: st.ino, size: st.size, mtimeMs: st.mtimeMs };
 }
 
+/** Is nothing at `path` at all — no file, directory or link? A nonregular
+ * entry there is present, never absent. */
+export async function pathAbsent(path: string): Promise<boolean> {
+  try {
+    await lstat(path);
+    return false;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return true;
+    throw err;
+  }
+}
+
 export const sameIdentity = (a: FileIdentity | null, b: FileIdentity | null): boolean =>
   a !== null &&
   b !== null &&
