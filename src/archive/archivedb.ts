@@ -472,7 +472,9 @@ export class ArchiveDb {
    * sealed — which must be on disk (`ArchiveFileMissing` otherwise, never a
    * recreation) — or, when there is none, a NEW file at a seq no name on disk
    * or in the manifest has used, its database file, its directory entry and
-   * its manifest entry all made durable before a row goes in.
+   * its manifest entry all made durable before a row goes in. When one of
+   * those steps fails, the new file's connection is closed and dropped; the
+   * file stays on disk, unlisted, for the next `open()` to adopt.
    */
   async target(month: string): Promise<ArchiveConn> {
     const m = this.manifest;
@@ -500,12 +502,18 @@ export class ArchiveDb {
     const file = monthFile(month, seq);
     const conn = new ArchiveConn(join(this.dir, file), file, { create: true });
     this.conns.set(file, conn);
-    await conn.syncDb();
-    await fsyncDir(this.dir);
-    await this.mutate((files) => [
-      ...files,
-      { file, month, seq, state: "open", created_at: this.opts.now().toISOString() },
-    ]);
+    try {
+      await conn.syncDb();
+      await fsyncDir(this.dir);
+      await this.mutate((files) => [
+        ...files,
+        { file, month, seq, state: "open", created_at: this.opts.now().toISOString() },
+      ]);
+    } catch (err) {
+      if (this.conns.get(file) === conn) this.conns.delete(file);
+      conn.close();
+      throw err;
+    }
     return conn;
   }
 

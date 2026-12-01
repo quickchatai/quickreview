@@ -55,6 +55,7 @@ import {
 } from "./bundle.js";
 import {
   archiveFileSize,
+  archiveHeld,
   archiveStamp,
   bundleName,
   bundlePassOf,
@@ -400,7 +401,8 @@ export async function archivePr(deps: PrPassDeps, pr: number): Promise<PrPassRes
   /**
    * The entry for a freshly verified gzip at `dest` — unless an earlier entry
    * of the SAME source already holds these exact bytes (sha256 and length) in
-   * an archive file on disk. Then the new gzip is a proven duplicate: it is
+   * an archive file on disk at its recorded size. Then the new gzip is a
+   * proven duplicate: it is
    * removed and a `reused` entry points at the one already there, so a file
    * whose identity changed with its bytes unchanged (a restore that died
    * before recording it, a tree copy or migration that renumbered every
@@ -423,7 +425,7 @@ export async function archivePr(deps: PrPassDeps, pr: number): Promise<PrPassRes
         e.archive !== dest &&
         e.sha256 === p.sha256 &&
         e.bytes === p.bytes &&
-        (await archiveFileSize(dir, e.archive)) !== null
+        (await archiveHeld(dir, e.archive, e.gz_bytes))
       ) {
         held = e;
         break;

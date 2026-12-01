@@ -103,20 +103,35 @@ export async function archiveFileSize(dir: string, rel: string): Promise<number 
   }
 }
 
+/** Is `rel` (relative to `dir`) a regular file at the size its entry
+ * recorded (`gzBytes`; any size when none was recorded)? A truncated or
+ * rewritten archive file is not held. */
+export async function archiveHeld(
+  dir: string,
+  rel: string,
+  gzBytes: number | undefined,
+): Promise<boolean> {
+  const size = await archiveFileSize(dir, rel);
+  return size !== null && (gzBytes === undefined || size === gzBytes);
+}
+
 /** Is the live source archived already with exactly this identity, its
- * archive file still on disk under `dir` (unlink only)? */
+ * archive file still on disk under `dir` at its recorded size (unlink only)? */
 export async function heldAsRecorded(
   dir: string,
   rec:
-    (Pick<SettledRecord, "dev" | "ino" | "bytes" | "mtime_ms"> & { archive: string }) | undefined,
+    | (Pick<SettledRecord, "dev" | "ino" | "bytes" | "mtime_ms" | "gz_bytes"> & {
+        archive: string;
+      })
+    | undefined,
   id: FileIdentity | null,
 ): Promise<boolean> {
-  return sameRecorded(rec, id) && (await archiveFileSize(dir, rec!.archive)) !== null;
+  return sameRecorded(rec, id) && (await archiveHeld(dir, rec!.archive, rec!.gz_bytes));
 }
 
 /** Does some transcript or file entry already hold these exact bytes (sha256
- * and length) in an archive file on disk under `dir`? An orphan gzip holding
- * them is then a proven duplicate. */
+ * and length) in an archive file on disk under `dir`, at its recorded size?
+ * An orphan gzip holding them is then a proven duplicate. */
 export async function bytesHeld(
   entries: Iterable<ManifestEntry>,
   dir: string,
@@ -128,7 +143,7 @@ export async function bytesHeld(
       (e.kind === "transcript" || e.kind === "file") &&
       e.sha256 === sha256 &&
       e.bytes === bytes &&
-      (await archiveFileSize(dir, e.archive)) !== null
+      (await archiveHeld(dir, e.archive, e.gz_bytes))
     )
       return true;
   return false;

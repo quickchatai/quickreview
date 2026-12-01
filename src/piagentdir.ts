@@ -1,6 +1,7 @@
 // pi's agent dir, the way pi itself finds it: a leaf, so the npm verbs
-// (src/npmverbs.ts) and the home's login reader (src/home/adapters.ts) read
-// one rule without importing each other.
+// (src/npmverbs.ts), the home's login reader (src/home/adapters.ts) and the
+// archiver's pi-global store (src/archive/piglobal.ts) read one rule without
+// importing each other.
 import { homedir } from "node:os";
 import { join } from "node:path";
 
