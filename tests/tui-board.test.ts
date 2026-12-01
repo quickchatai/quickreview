@@ -1010,6 +1010,25 @@ describe("renderBoard", () => {
     }
   });
 
+  // MUTATION: start the zone at x 4 and end it at 4 + digits + 1 again — it
+  // covers the glyph and misses the number's last digit, red.
+  it("the GitHub click target is exactly the painted `#<n>`, whatever the glyph's width", () => {
+    const prs = [
+      { ...snapshot.prs[0]!, number: 5012 },
+      { ...snapshot.prs[1]!, number: 77, stale_recheck: 1 }, // `↻✎`: a two-cell glyph
+    ];
+    const frame = renderBoard(view({ snapshot: { ...snapshot, prs } }), 140, 30);
+    const zones = (frame.zones as Zone<BoardAction>[]).filter((z) => z.action.t === "open-github");
+    expect(zones.length).toBe(2);
+    for (const z of zones) {
+      const pr = (z.action as { pr: number }).pr;
+      const row = stripAnsi(frame.lines[z.y1 - 1]!);
+      // 1-based terminal columns over the painted cells of the row
+      const cells = Array.from(row);
+      expect(cells.slice(z.x1 - 1, z.x2).join("")).toBe(`#${pr}`);
+    }
+  });
+
   it("scrolls the PR list so the selected row stays painted and clickable", () => {
     // `j` walks the whole sorted list; a list painted from index 0 would lose
     // the highlight (and its click target) once the selection passed the

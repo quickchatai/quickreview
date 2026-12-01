@@ -1450,10 +1450,13 @@ export function renderBoard(view: BoardView, cols: number, rows: number): Frame 
       y2: y,
       action: { t: "select-pr", pr: pr.number } satisfies BoardAction,
     });
+    // The `#<n>` cells exactly: the row is `│` + two spaces, the state glyph
+    // (one or two cells), a space, then the number.
+    const numX1 = 4 + displayWidth(glyphFor(pr)) + 1;
     frame.zones.push({
-      x1: 4,
+      x1: numX1,
       y1: y,
-      x2: 4 + String(pr.number).length + 1,
+      x2: Math.min(numX1 + String(pr.number).length, listW),
       y2: y,
       action: { t: "open-github", pr: pr.number } satisfies BoardAction,
     });
