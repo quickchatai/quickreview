@@ -1535,6 +1535,30 @@ describe("the curation receipt", () => {
     });
   });
 
+  it("a decline settles only the fate the curator was shown — one re-decided since its packet stays open", async () => {
+    const h = harness();
+    h.pr(17);
+    h.finding(17, { key: "F" }, "refuted_conceded", { roundNo: 1 });
+    await h.learner.mine();
+    await h.learner.buildPacket("2026-10-07");
+    // After the packet: the capture re-decides the fate — contested now.
+    h.store.db
+      .prepare("UPDATE finding_outcomes SET fate = 'upheld_after_reply' WHERE pr = 17")
+      .run();
+    await h.learner.mine();
+    expect(h.learner.candidate(1)!.kind).toBe("upheld_after_reply");
+    const out = h.learner.applyReceipt({
+      day: "2026-10-07",
+      decisions: [{ candidates: [1], decision: "declined", reason: "the bot conceded: noise" }],
+    });
+    expect(out).toMatchObject({ ok: true, declined: 1, revised_since_packet: [1] });
+    expect(h.learner.candidate(1)).toMatchObject({ status: "open", kind: "upheld_after_reply" });
+    // The next packet offers it as it now stands.
+    h.setNow("2026-10-08T10:00:00.000Z");
+    const next = await h.learner.buildPacket("2026-10-08");
+    expect(next.clusters[0]!.candidates[0]).toMatchObject({ id: 1, kind: "upheld_after_reply" });
+  });
+
   it("a late adoption never rewrites a settled candidate's reason or claimed lesson", async () => {
     const h = await offered();
     h.store.db
@@ -2361,6 +2385,75 @@ describe("the packet — the numbers a curator weighs", () => {
     expect(
       h.store.db.prepare("SELECT COUNT(*) AS n FROM events WHERE kind = 'lessons_mined'").get(),
     ).toEqual({ n: 1 });
+  });
+});
+
+describe("a candidate's decision window starts when its packet reaches the curator", () => {
+  it("a deferred sweep's first offers start their window the day the packet was built, not on its historical day", async () => {
+    const h = harness();
+    h.pr(70);
+    h.store.recordFeedbackSignal({
+      kind: "feedback_comment",
+      pr: 70,
+      comment_id: 7001,
+      scope: "issue_comment",
+      author: "p",
+      body: "[feedback] x",
+      day: "2026-10-07",
+    });
+    await h.learner.mine();
+    // A drain held the 10-07 sweep; it fires once the drain lifts, on 10-12.
+    h.setNow("2026-10-12T16:00:00.000Z");
+    const late = await h.learner.buildPacket("2026-10-07");
+    expect(late.clusters[0]!.candidates[0]).toMatchObject({
+      id: 1,
+      offered_day: "2026-10-07",
+      new: true,
+      expires_after: "2026-10-18",
+    });
+    // Two days later it is still the curator's to decide.
+    h.setNow("2026-10-14T16:00:00.000Z");
+    const next = await h.learner.buildPacket("2026-10-14");
+    expect(next.expired).toEqual([]);
+    expect(next.clusters[0]!.candidates[0]).toMatchObject({ id: 1, new: false });
+    // Seven ops days after the packet reached the curator, it expires — and
+    // the record says from when.
+    h.setNow("2026-10-19T16:00:00.000Z");
+    expect((await h.learner.buildPacket("2026-10-19")).expired.map((e) => e.id)).toEqual([1]);
+    expect(h.learner.candidate(1)!.reason).toBe(
+      "undecided 7 ops days after it was first offered (in the 2026-10-07 packet, built 2026-10-12)",
+    );
+  });
+});
+
+describe("a state.db from before the window day and the shown kinds", () => {
+  it("gains both columns when the learner opens it, and a packet and a receipt work on it", async () => {
+    const h = harness();
+    h.store.db.exec("ALTER TABLE lesson_candidates DROP COLUMN window_day");
+    h.store.db.exec("ALTER TABLE eod_curations DROP COLUMN offered_kinds");
+    const columns = (table: string) =>
+      (h.store.db.pragma(`table_info(${table})`) as Array<{ name: string }>).map((c) => c.name);
+    expect(columns("lesson_candidates")).not.toContain("window_day");
+    const learner = new Learner({
+      store: h.store,
+      root: h.root,
+      eodTime: "18:00",
+      timeZone: "Europe/Warsaw",
+      botLogin: BOT,
+      baseBranch: "main",
+      now: () => new Date("2026-10-07T10:00:00.000Z"),
+    });
+    expect(columns("lesson_candidates")).toContain("window_day");
+    expect(columns("eod_curations")).toContain("offered_kinds");
+    h.candidateRow({ ref: "old", cls: "feedback.general", occurredAt: "2026-10-07T09:00:00.000Z" });
+    expect((await learner.buildPacket("2026-10-07")).offered).toBe(1);
+    expect(
+      learner.applyReceipt({
+        day: "2026-10-07",
+        decisions: [{ candidates: [1], decision: "declined", reason: "noise" }],
+      }),
+    ).toMatchObject({ ok: true, declined: 1 });
+    expect(learner.candidate(1)!.status).toBe("declined");
   });
 });
 

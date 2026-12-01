@@ -211,6 +211,9 @@ CREATE TABLE IF NOT EXISTS lesson_candidates (
   -- the ops day it first rode a packet; NULL = queued, never offered
   offered_day TEXT,
   last_offered_day TEXT,
+  -- the ops day its first packet was built, where its decision window starts
+  -- (a deferred sweep builds an earlier day's packet later; NULL = offered_day)
+  window_day TEXT,
   offers INTEGER NOT NULL DEFAULT 0,
   -- the ops day a refused write or an unfound adoption re-opened it: its
   -- expiry clock restarts there (NULL = it runs from offered_day)
@@ -234,6 +237,8 @@ CREATE TABLE IF NOT EXISTS eod_curations (
   day TEXT PRIMARY KEY,
   packet_at TEXT,
   offered TEXT NOT NULL DEFAULT '[]',
+  -- {id: kind} of every offered candidate as the packet showed it
+  offered_kinds TEXT NOT NULL DEFAULT '{}',
   new_today TEXT NOT NULL DEFAULT '[]',
   expired TEXT NOT NULL DEFAULT '[]',
   fired_at TEXT,
@@ -294,6 +299,7 @@ export interface CandidateRow {
   mined_at: string;
   offered_day: string | null;
   last_offered_day: string | null;
+  window_day: string | null;
   offers: number;
   reopened_day: string | null;
   status: CandidateStatus;
@@ -311,6 +317,7 @@ interface CurationRow {
   day: string;
   packet_at: string | null;
   offered: string;
+  offered_kinds: string;
   new_today: string;
   expired: string;
   fired_at: string | null;
@@ -374,10 +381,19 @@ async function withTimeout<T>(
 }
 
 /** The ops day a candidate's expiry clock runs from: the day it was
- * re-opened, else its first offer. */
-function clockDay(c: Pick<CandidateRow, "offered_day" | "reopened_day">): string {
-  return c.reopened_day ?? c.offered_day ?? "";
+ * re-opened, else the day its first packet was built, else its first offer. */
+function clockDay(
+  c: Pick<CandidateRow, "offered_day" | "reopened_day" | "window_day">,
+): string {
+  return c.reopened_day ?? c.window_day ?? c.offered_day ?? "";
 }
+
+/** The columns added after the tables first shipped: a database created
+ * before them gains them on open. */
+const ADDED_COLUMNS = [
+  "ALTER TABLE lesson_candidates ADD COLUMN window_day TEXT",
+  "ALTER TABLE eod_curations ADD COLUMN offered_kinds TEXT NOT NULL DEFAULT '{}'",
+];
 
 function writeAtomic(path: string, body: string): void {
   const tmp = `${path}.tmp-${process.pid}`;
@@ -419,6 +435,14 @@ export class Learner {
     this.now = deps.now ?? (() => new Date());
     this.log = deps.log ?? (() => {});
     this.store.db.exec(SCHEMA);
+    for (const ddl of ADDED_COLUMNS) {
+      try {
+        this.store.db.exec(ddl);
+      } catch (err) {
+        if (!/duplicate column name/i.test(err instanceof Error ? err.message : String(err)))
+          throw err;
+      }
+    }
   }
 
   private ts(): string {
@@ -924,7 +948,9 @@ export class Learner {
           day,
           c.reopened_day
             ? `undecided ${this.cfg.lessons_expiry_ops_days} ops days after it was re-opened (${c.reopened_day}; first offered ${c.offered_day})`
-            : `undecided ${this.cfg.lessons_expiry_ops_days} ops days after it was first offered (${c.offered_day})`,
+            : c.window_day && c.window_day !== c.offered_day
+              ? `undecided ${this.cfg.lessons_expiry_ops_days} ops days after it was first offered (in the ${c.offered_day} packet, built ${c.window_day})`
+              : `undecided ${this.cfg.lessons_expiry_ops_days} ops days after it was first offered (${c.offered_day})`,
           at,
           c.id,
         );
@@ -983,10 +1009,15 @@ export class Learner {
         )
         .all(slots) as Array<{ id: number }>;
       const offer = db.prepare(
-        "UPDATE lesson_candidates SET offered_day = ?, updated_at = ? WHERE id = ? AND offered_day IS NULL",
+        "UPDATE lesson_candidates SET offered_day = ?, window_day = ?, updated_at = ? WHERE id = ? AND offered_day IS NULL",
       );
+      // The decision window starts the day the packet is built: a deferred
+      // sweep builds an earlier day's packet later, and the curator first sees
+      // its candidates now.
+      const today = this.today();
+      const windowDay = today > day ? today : day;
       db.transaction(() => {
-        for (const f of fresh) offer.run(day, at, f.id);
+        for (const f of fresh) offer.run(day, windowDay, at, f.id);
       })();
     }
     // Carry: every offered candidate still undecided rides today's packet.
@@ -1091,14 +1122,16 @@ export class Learner {
     writeAtomic(join(dir, "outcomes.json"), `${JSON.stringify(packet, null, 2)}\n`);
     writeAtomic(join(this.deps.root, packetMarkdownRel(day)), renderPacketMarkdown(packet));
     db.prepare(
-      `INSERT INTO eod_curations (day, packet_at, offered, new_today, expired, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?)
+      `INSERT INTO eod_curations (day, packet_at, offered, offered_kinds, new_today, expired, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(day) DO UPDATE SET packet_at = excluded.packet_at, offered = excluded.offered,
-         new_today = excluded.new_today, expired = excluded.expired, updated_at = excluded.updated_at`,
+         offered_kinds = excluded.offered_kinds, new_today = excluded.new_today,
+         expired = excluded.expired, updated_at = excluded.updated_at`,
     ).run(
       day,
       at,
       JSON.stringify(offered.map((c) => c.id)),
+      JSON.stringify(Object.fromEntries(offered.map((c) => [c.id, c.kind]))),
       JSON.stringify(offered.filter((c) => c.offered_day === day).map((c) => c.id)),
       JSON.stringify(expired.map((e) => e.id)),
       at,
@@ -1202,6 +1235,12 @@ export class Learner {
     const db = this.store.db;
     const counts = { adopted: 0, declined: 0, refused: 0 };
     const refused: Array<{ id: number; why: string }> = [];
+    // What the packet showed of each candidate (a packet written before this
+    // was recorded shows nothing, and every decline applies as it is).
+    const shownKind = jsonColumn<Record<string, string>>(row.offered_kinds, {});
+    const revisedSincePacket: number[] = [];
+    const revised = () =>
+      revisedSincePacket.length > 0 ? { revised_since_packet: revisedSincePacket } : {};
     db.transaction(() => {
       for (const d of receipt.decisions) {
         for (const id of d.candidates) {
@@ -1220,10 +1259,26 @@ export class Learner {
           } else if (d.decision === "declined") {
             // Only an undecided candidate is declined: a declination never
             // overwrites a memory-verified adoption, a withdrawal or an expiry.
-            db.prepare(
-              `UPDATE lesson_candidates SET status = 'declined', decided_at = ?, decided_day = ?, reason = ?,
-                 receipt_day = ?, receipt_at = ?, updated_at = ? WHERE id = ? AND status IN ('open', 'adopting')`,
-            ).run(at, receipt.day, d.reason ?? null, receipt.day, at, at, id);
+            // And only the fate the curator was shown: one the outcome
+            // capture re-decided since the packet stays undecided and rides
+            // the next packet as it now stands.
+            const shown = shownKind[String(id)] ?? null;
+            const declined = db
+              .prepare(
+                `UPDATE lesson_candidates SET status = 'declined', decided_at = ?, decided_day = ?, reason = ?,
+                 receipt_day = ?, receipt_at = ?, updated_at = ?
+               WHERE id = ? AND status IN ('open', 'adopting') AND (? IS NULL OR kind = ?)`,
+              )
+              .run(at, receipt.day, d.reason ?? null, receipt.day, at, at, id, shown, shown);
+            if (
+              declined.changes === 0 &&
+              db
+                .prepare(
+                  "SELECT 1 FROM lesson_candidates WHERE id = ? AND status IN ('open', 'adopting')",
+                )
+                .get(id) !== undefined
+            )
+              revisedSincePacket.push(id);
             db.prepare(
               "UPDATE lesson_candidates SET receipt_day = ?, receipt_at = ?, updated_at = ? WHERE id = ? AND status NOT IN ('open', 'adopting')",
             ).run(receipt.day, at, at, id);
@@ -1265,10 +1320,14 @@ export class Learner {
         at,
         receipt.day,
       );
-      this.store.logEvent("eod_curation_receipt", null, { day: receipt.day, ...counts });
+      this.store.logEvent("eod_curation_receipt", null, {
+        day: receipt.day,
+        ...counts,
+        ...revised(),
+      });
       if (refused.length > 0) this.notPersisted(receipt.day, refused);
     })();
-    return { ok: true, day: receipt.day, ...counts };
+    return { ok: true, day: receipt.day, ...counts, ...revised() };
   }
 
   /** Record adoptions memory does not hold / writes refused, and wake when
