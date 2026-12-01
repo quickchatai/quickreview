@@ -1893,6 +1893,28 @@ describe("prepareReviewCases: what a review run keeps of an earlier invocation",
       });
   });
 
+  it("an invalidated case loses what its cost is read from, so an unreached case prices nothing", () => {
+    for (const resume of [true, false])
+      run((out) => {
+        const dir = join(out, "cases", safeId(cases[1]!.instance_id));
+        const call = JSON.stringify({
+          type: "message_end",
+          message: { role: "assistant", usage: { input: 10, output: 10, cost: { total: 3 } } },
+        });
+        writeFileSync(join(dir, "pi-events.jsonl"), call + "\n");
+        writeFileSync(
+          join(dir, "lens-ledger.jsonl"),
+          JSON.stringify({ v: 1, kind: "lens", id: "r1", agent: "a", usage: { cost: 1 } }) + "\n",
+        );
+        expect(caseCostUsd(dir)).toEqual({ usd: 4, source: "pi" });
+        // MUTATION: in removeCaseFiles (runner.ts), remove only the review
+        // body and comments again — this fails
+        prepareReviewCases(out, cases, { resume, fingerprint: fp }, () => {});
+        // the defect report's dollars sum caseCostUsd over every selected case dir
+        expect(caseCostUsd(dir)).toBeNull();
+      });
+  });
+
   it("a host failure stays empty through a results rebuild, whatever the dead host wrote", () => {
     run((out) => {
       const c = cases[1]!;

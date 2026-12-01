@@ -1127,8 +1127,10 @@ function caseFiles(outDir: string, c: BenchCase): [string, ...string[]] {
   ];
 }
 
-/** Remove one case's summary, result files and judge inputs (review body and
- * comments) — a retained input would be read as the next attempt's review. A variant whose result file
+/** Remove one case's summary, result files and every file its attempt wrote
+ * (clearAttemptFiles) — the judge inputs would be read as the next attempt's
+ * review, and the event stream and lens ledger priced as this run's cost
+ * though the run may never reach the case. A variant whose result file
  * was there loses its metrics with it (they scored that file). The case is
  * named by its files' stem (`safeId` of the instance). Returns the metrics
  * files removed per variant. */
@@ -1136,8 +1138,7 @@ function removeCaseFiles(outDir: string, stem: string): MetricsDropped {
   const dropped: MetricsDropped = [];
   const caseDir = join(outDir, "cases", stem);
   rmSync(join(caseDir, "case-summary.json"), { force: true });
-  for (const f of [CASE_FILES.review, CASE_FILES.comments])
-    rmSync(join(caseDir, f), { force: true });
+  clearAttemptFiles(caseDir);
   for (const v of Object.keys(VARIANTS) as Variant[]) {
     const file = join(outDir, "results", v, `${stem}.json`);
     if (!existsSync(file)) continue;
