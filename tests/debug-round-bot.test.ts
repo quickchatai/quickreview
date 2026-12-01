@@ -431,6 +431,8 @@ describe("the round is delivered to interactive pi, not to a worker", () => {
     const cap = r.capabilities.get(row.id)!;
     expect(cap).toMatch(/^[0-9a-f]{32}$/);
     expect(JSON.stringify(spec)).not.toContain(cap);
+    // MUTATION: mint the debug round's capability without `worker: false` — this fails
+    expect(r.capabilities.claimWorker(row.id)).toBe(false); // the pane has no worker
     expect(JSON.stringify(spec)).not.toMatch(/GITHUB_TOKEN|GH_TOKEN/);
     expect(r.launchFiles.outstanding()).toBe(1);
 

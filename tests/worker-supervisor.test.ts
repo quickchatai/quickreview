@@ -527,18 +527,22 @@ describe("the fences", () => {
     const row = r.submit();
     await r.sup.launch(row.id);
     await until(() => r.observed.some((o) => o.kind === "accepted"));
+    // The worker itself was served its spec.
+    expect(JSON.parse(r.out(row.id, "spec.json"))).toMatchObject({ command_id: row.id });
     const cap = r.caps.get(row.id)!;
-    const client = await IpcClient.connect({
-      socketPath: join(r.runDir, "q.sock"),
-      role: "worker",
-      commandId: row.id,
-      capability: cap,
-      generation: 1,
-    });
-    await expect(client.request("worker.spec")).resolves.toMatchObject({ command_id: row.id });
+    // Another process holding the worker's capability is not the worker.
+    await expect(
+      IpcClient.connect({
+        socketPath: join(r.runDir, "q.sock"),
+        role: "worker",
+        commandId: row.id,
+        capability: cap,
+        generation: 1,
+      }),
+    ).rejects.toMatchObject({ code: "forbidden" });
     const old = await IpcClient.connect({
       socketPath: join(r.runDir, "q.sock"),
-      role: "worker",
+      role: "shim",
       commandId: row.id,
       capability: cap,
       generation: 0,
@@ -553,7 +557,6 @@ describe("the fences", () => {
       generation: 1,
     });
     await expect(shim.request("worker.spec")).rejects.toMatchObject({ code: "forbidden" });
-    client.close();
     old.close();
     shim.close();
     r.sup.kill(row.id);

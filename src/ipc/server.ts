@@ -124,11 +124,12 @@ export class IpcServer {
         resolve();
       });
     });
+    // Bound: from here on the socket path is this server's, and stop() removes it.
+    this.server = server;
     chmodSync(socketPath, group ? 0o660 : 0o600);
     // The tools run in a gid of their own: the run dir and the socket
     // are handed to it, whatever group they were made in.
     if (group) shareWithToolGid([dirname(socketPath), socketPath]);
-    this.server = server;
     this.unsubscribe = this.opts.capabilities.onRevoke((id) => this.dropCommand(id));
   }
 
@@ -138,7 +139,10 @@ export class IpcServer {
     for (const c of [...this.conns]) this.close(c);
     const server = this.server;
     this.server = null;
-    if (server) await new Promise<void>((resolve) => server.close(() => resolve()));
+    // A server that never bound (its start failed, or it was stopped already)
+    // leaves the path alone: a socket there is another daemon's.
+    if (!server) return;
+    await new Promise<void>((resolve) => server.close(() => resolve()));
     try {
       unlinkSync(this.opts.socketPath);
     } catch {
@@ -194,7 +198,7 @@ export class IpcServer {
   }
 
   private onLine(conn: Conn, line: string): void {
-    let msg: IpcMessage;
+    let msg: IpcMessage | null;
     try {
       msg = decodeMessage(line);
     } catch (e) {
@@ -202,13 +206,15 @@ export class IpcServer {
       return;
     }
     if (conn.hello === null) {
-      if (msg.type !== "hello") {
+      if (msg?.type !== "hello") {
         this.refuse(conn, new IpcError("no_hello", "the first message must be a hello"));
         return;
       }
       this.onHello(conn, msg);
       return;
     }
+    // A newer minor's addition this build does not know: ignored.
+    if (msg === null) return;
     if (msg.type === "request") {
       void this.onRequest(conn, msg);
     } else if (msg.type === "event") {
@@ -227,6 +233,13 @@ export class IpcServer {
     const state = this.opts.commands(hello.command_id);
     if (state === null || !state.active) {
       this.refuse(conn, new IpcError("command_inactive", "the command is not active"));
+      return;
+    }
+    // The role is the caller's word, and every process under the worker holds
+    // the same capability: the worker role goes to the capability's first
+    // worker hello, which the worker sends before any tool of its model runs.
+    if (hello.role === "worker" && !this.opts.capabilities.claimWorker(hello.command_id)) {
+      this.refuse(conn, new IpcError("forbidden", "the command's worker has already said hello"));
       return;
     }
     conn.hello = { commandId: hello.command_id, role: hello.role, capability: hello.capability };

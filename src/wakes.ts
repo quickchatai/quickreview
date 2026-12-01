@@ -21,9 +21,11 @@
 // every other ordinary wake, oldest first — a ci or base-advance recheck
 // among them. Their rendered question remains durably owed independently of
 // this capped queue and the receipt sweep restores it. A burst of author replies is
-// delivered in chunks of at most MAX_AUTHOR_REPLIES_PER_DELIVERY, so the
-// never-evicted backlog cannot grow one prompt without bound.
+// delivered in chunks of at most MAX_AUTHOR_REPLIES_PER_DELIVERY and at most
+// MAX_DELIVERY_WIRE_BYTES, so the never-evicted backlog cannot grow one prompt
+// without bound.
 import { randomUUID } from "node:crypto";
+import { MAX_LINE_BYTES } from "./ipc/protocol.js";
 import type { WakeBatch } from "./ipc/workerspec.js";
 import { AUTHOR_REPLY_WAKE_HEADING } from "./pingpong.js";
 import {
@@ -38,6 +40,12 @@ import {
 /** The most author replies one coalesced delivery carries. A longer backlog
  * goes in several runs, oldest first, so the prompt stays bounded. */
 export const MAX_AUTHOR_REPLIES_PER_DELIVERY = 10;
+
+/** The most one coalesced delivery may take as a JSON string. A worker takes
+ * its delivery as the answer to `wakes.take`, one IPC line of at most
+ * MAX_LINE_BYTES, and drops the connection on a longer one; this leaves room
+ * for the answer around the message. A single wake goes alone whatever its size. */
+export const MAX_DELIVERY_WIRE_BYTES = MAX_LINE_BYTES - 16 * 1024;
 
 export interface WakeDeps {
   store: StateStore;
@@ -248,17 +256,26 @@ export function withRepoFacts(wake: string, facts: string): string {
   return facts ? `${wake.replace(/\s+$/, "")}${facts}` : wake;
 }
 
-function leadingDeliveryCount(wakes: PendingWakeRow[]): number {
+/** How many of the oldest wakes go out as one delivery: a run of author replies,
+ * up to MAX_AUTHOR_REPLIES_PER_DELIVERY and while the coalesced message stays
+ * within MAX_DELIVERY_WIRE_BYTES; any other wake alone. */
+function leadingDeliveryCount(pr: number, wakes: PendingWakeRow[]): number {
   if (wakes.length === 0) return 0;
   if (!isAuthorReplyWake(wakes[0]!)) return 1;
   let count = 1;
   while (
     count < wakes.length &&
     count < MAX_AUTHOR_REPLIES_PER_DELIVERY &&
-    isAuthorReplyWake(wakes[count]!)
+    isAuthorReplyWake(wakes[count]!) &&
+    wireBytes(deliveryPayload(pr, wakes.slice(0, count + 1))) <= MAX_DELIVERY_WIRE_BYTES
   )
     count++;
   return count;
+}
+
+/** A message's size as the JSON string it travels as. */
+function wireBytes(message: string): number {
+  return Buffer.byteLength(JSON.stringify(message));
 }
 
 /** A unit an earlier flusher claimed and never acked comes back as that same unit,
@@ -326,7 +343,7 @@ function claimNextDelivery(
   // A paused PR's recheck nudges wait for the resume; the rest go now.
   const skip = store.getPr(pr)?.paused ? RECHECK_WAKE_PREFIX : undefined;
   const queued = store.heldWakes(pr, skip);
-  const batchSize = retryBatchCount(queued) ?? leadingDeliveryCount(queued);
+  const batchSize = retryBatchCount(queued) ?? leadingDeliveryCount(pr, queued);
   if (batchSize === 0) return null;
   const token = randomUUID();
   const wakes = store.claimHeldWakeBatch(

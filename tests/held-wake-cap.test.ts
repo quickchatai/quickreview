@@ -30,8 +30,10 @@ import {
   stampPrompt,
   type SessionHooks,
 } from "@quickchatai/pi-quickreview/src/types.js";
+import { IPC_VERSION, MAX_LINE_BYTES, encodeMessage } from "../src/ipc/protocol.js";
 import {
   AUTHOR_REPLY_DROPPED_KIND,
+  HeldWakeHandoff,
   MAX_AUTHOR_REPLIES_PER_DELIVERY,
   RECHECK_WAKE_DROPPED_KIND,
   flushHeldWakes,
@@ -211,6 +213,38 @@ describe("the held-wake cap", () => {
       expect(injected[0]).toContain(`comment-${c}.json`);
     expect(injected[1]).toContain(`comment-${total}.json`);
     expect(injected[1]).not.toContain(`comment-1.json`);
+  });
+
+  it("a burst of long author replies is split so each delivery fits the line the worker reads", async () => {
+    // MUTATION: drop the wire-size bound from leadingDeliveryCount (src/wakes.ts) — this fails
+    // ~300 KB of UTF-8 each (more as JSON): three of them are over the worker's 1 MiB line.
+    const long = (c: number): string => `${authorReply(c)}\n\n${"\u017c\n".repeat(100_000)}`;
+    const total = 4;
+    for (let c = 1; c <= total; c++) await wakeOrHold(deps(), PR, long(c), "author_reply");
+    store.db.prepare("UPDATE rounds SET status='done' WHERE pr=?").run(PR);
+
+    const handoff = new HeldWakeHandoff(store);
+    const deliveries: string[] = [];
+    for (let batches = handoff.take(PR); batches.length > 0; batches = handoff.take(PR)) {
+      // `wakes.take`'s answer as the daemon sends it; the worker's decoder refuses a longer line.
+      const line = encodeMessage({
+        v: IPC_VERSION,
+        type: "response",
+        id: "1",
+        ok: true,
+        body: { batches },
+      });
+      expect(Buffer.byteLength(line) - 1).toBeLessThanOrEqual(MAX_LINE_BYTES);
+      deliveries.push(batches[0]!.message);
+      handoff.ack(PR, batches[0]!.id);
+    }
+    expect(deliveries.length).toBeGreaterThan(1);
+    // Every reply goes out once, oldest first.
+    const order = deliveries.flatMap((m) =>
+      [...m.matchAll(/comment-(\d+)\.json/g)].map((x) => Number(x[1])),
+    );
+    expect(order).toEqual([1, 2, 3, 4]);
+    expect(store.heldWakes(PR)).toEqual([]);
   });
 
   it("an author reply dropped by the store would be loud — a WAKE anomaly, never a silent row", async () => {

@@ -180,12 +180,13 @@ describe("renderStatus", () => {
         .split("\n")
         .find((l) => l.startsWith("model:"))!;
 
+    // MUTATION: say "the one provider pi has a credential for" again (src/ipc/routereport.ts) — this fails
     it("names the reported model, why it is the one, and when it was reported", () => {
       expect(modelLine(route)).toBe(
         "model: prov-a/model-9 (pinned by [models] model); last reported 2026-08-13T17:00:00.000Z",
       );
       expect(modelLine({ ...route, source: "only-credential", pick: "newest" })).toBe(
-        "model: prov-a/model-9 (the one provider pi has a credential for); last reported 2026-08-13T17:00:00.000Z",
+        "model: prov-a/model-9 (the one provider pi has a usable credential for); last reported 2026-08-13T17:00:00.000Z",
       );
     });
 
