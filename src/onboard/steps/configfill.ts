@@ -981,6 +981,15 @@ export const MAX_ATTEMPTS = 3;
  * unanswered is reported — never guessed. Every value that lands, whatever
  * its source, passes the question's validator.
  */
+/** The route the derived identity follows: the recorded answer, except that
+ * a config still on the person's own account stays there until the App
+ * exists. The github_account step records a switch to the App but leaves
+ * `[github] auth = "user"`, and app_slug_reconcile switches it with the
+ * App's slug, so until then bot_login stays the person's login. */
+function fillRoute(choices: Readonly<Record<string, unknown>>, cfg: Config | null): string {
+  return cfg?.github.auth === "user" ? "user" : str(choices, CHOICE_KEYS.githubAuth);
+}
+
 export async function collectAnswers(
   ctx: StepContext,
   cfg: Config | null,
@@ -1091,7 +1100,7 @@ export async function collectAnswers(
       DEFAULT_SECRETS_DIR,
     topology: str(choices, CHOICE_KEYS.topology),
     ingress: str(choices, CHOICE_KEYS.ingress),
-    github_auth: str(choices, CHOICE_KEYS.githubAuth),
+    github_auth: fillRoute(choices, cfg),
     account_login: str(choices, CHOICE_KEYS.accountLogin),
     vm_names: vmDeployNames(rootFromStateDir(ctx.adapters.paths.stateDir)),
   };
@@ -1509,7 +1518,7 @@ export function configFillStep(opts: { transport?: TransportOptions } = {}): Onb
         secrets_dir: cfg.github.secrets_dir,
         topology: str(ctx.choices, CHOICE_KEYS.topology),
         ingress: str(ctx.choices, CHOICE_KEYS.ingress),
-        github_auth: str(ctx.choices, CHOICE_KEYS.githubAuth),
+        github_auth: fillRoute(ctx.choices, cfg),
         account_login: str(ctx.choices, CHOICE_KEYS.accountLogin),
       };
       for (const d of DERIVABLES) {

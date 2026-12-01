@@ -49,7 +49,7 @@ import {
 import { QUESTIONS, questionAsked, type AnswerKey } from "../src/onboard/steps/configfill.js";
 import { ESCALATION_STEP_ID } from "../src/onboard/steps/escalation.js";
 import { GITHUB_APP_STEP_ID, SECRET_FILES } from "../src/onboard/steps/githubapp.js";
-import { optionFor, setTomlKey } from "../src/onboard/steps/ingress.js";
+import { optionFor, readTomlKey, setTomlKey } from "../src/onboard/steps/ingress.js";
 import { defaultSteps } from "../src/onboard/steps/index.js";
 import { githubAppStep } from "../src/onboard/steps/githubapp.js";
 import { stackTransportFor } from "../src/onboard/steps/transport.js";
@@ -749,6 +749,19 @@ describe("the own-account route hands its choices on (nothing seeded)", () => {
     expect(readFileSync(join(root, "state", "onboarding", "checklist.json"), "utf8")).not.toContain(
       GH_TOKEN_VALUE,
     );
+  });
+
+  // MUTATION: derive config_fill's bot_login from the recorded route alone — this fails.
+  it("a switch to the App route: the interview asks for the App's slug but keeps the daemon on your login until the App exists", async () => {
+    const engine = new OnboardingEngine(defaultSteps(), adapters());
+    await drive(engine, USER_INPUTS, "config_fill", SKIP);
+    expect((await engine.runStep("github_account", { github_auth: "app" })).ok).toBe(true);
+    const fill = await engine.runStep("config_fill");
+    expect(fill.ok, fill.failures.join("; ")).toBe(true);
+    const text = readFileSync(join(root, "config.toml"), "utf8");
+    expect(readTomlKey(text, "github", "auth")).toBe("user");
+    // bot_login is how the daemon recognises its own posts, which go out as you
+    expect(producedConfig().github.bot_login).toBe(PERSON);
   });
 
   it("HANDOFF U3 — the crontab refresh runs the gh this environment resolved, not cron's PATH", async () => {
