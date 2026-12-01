@@ -539,14 +539,26 @@ export function embeddingsStep(): OnboardingStep {
       ];
       if (declared.provider !== "local")
         checks.push(keyFileCheck(secretsDirFor(ctx.adapters, ctx.choices), declared.keyFile));
-      const state = await stackTransportFor(ctx).daemonState();
+      const transport = stackTransportFor(ctx);
+      const state = await transport.daemonState();
       if (state.state === "unknown")
         checks.push({
           name: "embedder-runtime",
           ok: false,
           detail: `running embedder is unknown (${state.detail}) — restore host access before verifying delivery`,
         });
-      else if (state.state === "running") {
+      else if (state.state === "stopped" && ov.enabled) {
+        // The memory engine runs in its own container: a stopped daemon can
+        // leave it up, embedding with whatever ov.conf it booted on.
+        const memory = await transport.memoryState();
+        if (memory.state === "unknown")
+          checks.push({
+            name: "embedder-runtime",
+            ok: false,
+            detail: `whether the memory engine runs is unknown (${memory.detail}) — its embedder is unknown; restore host access before verifying delivery`,
+          });
+        else if (memory.state === "running") checks.push(await activeEmbedderCheck(ctx, ov));
+      } else if (state.state === "running") {
         if (ov.enabled) checks.push(await activeEmbedderCheck(ctx, ov));
         if (topologyOf(ctx.choices) === "vm") {
           const inventory = await vmInventoryStep().verify(ctx);

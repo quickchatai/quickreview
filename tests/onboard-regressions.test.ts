@@ -178,6 +178,47 @@ describe("onboarding regression seams", () => {
       true,
     );
   });
+  it("checks the active embedder of a memory engine that runs while the daemon is stopped", async () => {
+    // MUTATION: run activeEmbedderCheck only when the daemon is running again — this fails.
+    const c = ctx();
+    c.adapters.runner = {
+      run: async (_cmd, args) => ({
+        code: 0,
+        stdout: args.includes("exec")
+          ? JSON.stringify({ provider: "openai", model: "text-embedding-3-small", dimension: 1536 })
+          : JSON.stringify([
+              { Service: "daemon", State: "exited" },
+              { Service: "memory", State: "running" },
+            ]),
+        stderr: "",
+      }),
+    };
+    const report = await embeddingsStep().verify(c);
+    expect(report.ok).toBe(false);
+    expect(report.checks.find((check) => check.name === "embedder-runtime")).toMatchObject({
+      ok: false,
+    });
+  });
+  it("with the daemon and the memory engine both stopped there is no active embedder to read", async () => {
+    const c = ctx();
+    const execs: string[][] = [];
+    c.adapters.runner = {
+      run: async (_cmd, args) => {
+        if (args.includes("exec")) execs.push([...args]);
+        return {
+          code: 0,
+          stdout: JSON.stringify([
+            { Service: "daemon", State: "exited" },
+            { Service: "memory", State: "exited" },
+          ]),
+          stderr: "",
+        };
+      },
+    };
+    const report = await embeddingsStep().verify(c);
+    expect(execs).toHaveLength(0);
+    expect(report.checks.some((check) => check.name === "embedder-runtime")).toBe(false);
+  });
   it("an unreadable active embedder names the exit and stderr and does not blame daemon access", async () => {
     const c = ctx();
     c.adapters.runner = {

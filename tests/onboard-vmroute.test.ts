@@ -1262,6 +1262,29 @@ describe("the ssh transport's probes and restart", () => {
     expect(calls.at(-1)).toMatch(/sudo docker exec quickreview-memory true$/);
   });
 
+  it("memoryState probes the sidecar execMemory runs in, by EXACT name", async () => {
+    // MUTATION: probe facts.container (the daemon's) in memoryState — this fails.
+    writeFileSync(
+      join(root, "config.toml"),
+      setTomlKey(exampleConfig, "github", "secrets_dir", secretsDir)!,
+    );
+    const running = sshWith((line) =>
+      line.includes("name=quickreview-memory")
+        ? ok("quickreview-memory-old\nquickreview-memory\n")
+        : ok(""),
+    );
+    expect((await stackTransportFor(running.ctx).memoryState()).state).toBe("running");
+    const sibling = sshWith((line) =>
+      line.includes("name=quickreview-memory") ? ok("quickreview-memory-old\n") : ok(""),
+    );
+    expect((await stackTransportFor(sibling.ctx).memoryState()).state).toBe("stopped");
+    const failed = sshWith(() => ({ code: 255, stdout: "", stderr: "ssh: connection refused" }));
+    expect(await stackTransportFor(failed.ctx).memoryState()).toMatchObject({
+      state: "unknown",
+      detail: "ssh: connection refused",
+    });
+  });
+
   it("a container name the deploy never created is not 'nothing deployed' once a release is recorded", async () => {
     // MUTATION: return nothingDeployed whatever the record says — this fails.
     writeFileSync(

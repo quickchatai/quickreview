@@ -90,6 +90,9 @@ export interface StackTransport {
    * running: `unknown` carries why the host could not be asked.
    */
   daemonState(): Promise<DaemonState>;
+  /** The same probe for the container `execMemory` runs in. The memory engine
+   * runs apart from the daemon, so it can be up while the daemon is stopped. */
+  memoryState(): Promise<DaemonState>;
   /** Run an argv INSIDE the daemon container. */
   exec(argv: readonly string[]): Promise<ProcessResult>;
   /** The same, as uid 0: the one way to write the root-sealed operator
@@ -139,11 +142,12 @@ function composeTransport(ctx: StepContext, opts: TransportOptions): StackTransp
   const root = rootOf(ctx.adapters);
   const stream = opts.stream ?? nodeStreamRunner;
   const healthTimeoutMs = opts.healthTimeoutMs ?? DEFAULT_HEALTH_TIMEOUT_MS;
-  const daemonState = async (): Promise<DaemonState> => {
+  const serviceState = async (service: string): Promise<DaemonState> => {
     const ps = await composePs(ctx.adapters.runner, root);
     if (!ps.ok) return { state: "unknown", detail: ps.detail };
-    return { state: isUp(serviceRow(ps.rows, DAEMON_SERVICE)) ? "running" : "stopped" };
+    return { state: isUp(serviceRow(ps.rows, service)) ? "running" : "stopped" };
   };
+  const daemonState = (): Promise<DaemonState> => serviceState(DAEMON_SERVICE);
 
   return {
     kind: "compose",
@@ -161,6 +165,8 @@ function composeTransport(ctx: StepContext, opts: TransportOptions): StackTransp
     },
 
     daemonState,
+
+    memoryState: () => serviceState(MEMORY_SERVICE),
 
     async exec(argv) {
       return ctx.adapters.runner.run("docker", daemonExecArgs(root, argv));
@@ -337,14 +343,14 @@ function sshTransport(ctx: StepContext, opts: TransportOptions): StackTransport 
   const remote = (argv: readonly string[]): Promise<ProcessResult> =>
     ctx.adapters.runner.run("ssh", sshArgv(facts.alias, argv));
   const healthEndpoint = `http://127.0.0.1:${facts.port}/health`;
-  const daemonState = async (): Promise<DaemonState> => {
+  const containerState = async (container: string): Promise<DaemonState> => {
     // No alias recorded: the server route was never deployed to.
     if (facts.alias === "") return { state: "stopped" };
     const ps = await remote([
       ...dockerPrefix,
       "ps",
       "--filter",
-      `name=${facts.container}`,
+      `name=${container}`,
       "--format",
       "{{.Names}}",
     ]);
@@ -355,9 +361,10 @@ function sshTransport(ctx: StepContext, opts: TransportOptions): StackTransport 
       };
     }
     return {
-      state: psRows(ps.stdout).some((r) => r.name === facts.container) ? "running" : "stopped",
+      state: psRows(ps.stdout).some((r) => r.name === container) ? "running" : "stopped",
     };
   };
+  const daemonState = (): Promise<DaemonState> => containerState(facts.container);
   const logsCommand = (tail: number): string =>
     sshCommandLine(facts.alias || "<vm>", [
       ...dockerPrefix,
@@ -528,6 +535,8 @@ function sshTransport(ctx: StepContext, opts: TransportOptions): StackTransport 
     },
 
     daemonState,
+
+    memoryState: () => containerState(sidecarContainer),
 
     async exec(argv) {
       if (facts.alias === "")
