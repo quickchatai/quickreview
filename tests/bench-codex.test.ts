@@ -28,14 +28,21 @@ import {
   codexProcessTimeoutMs,
   emptyCodexResult,
   REFRESH_BLACKHOLE,
+  reviewCaseCodex,
   summarizeCodexRun,
+  unprefetchedCodexCase,
   withOcrView,
 } from "../src/bench/codex.js";
 import { caseCostUsd } from "../src/bench/cost.js";
 import { reviewForJudge } from "../src/bench/defects.js";
 import { runArmOf } from "../src/bench/ocr.js";
 import { renderCodexReport } from "../src/bench/codexreport.js";
-import { DATASET_PINS, type BenchCase, type CaseSet } from "../src/bench/aacr.js";
+import {
+  DATASET_PINS,
+  type BenchCase,
+  type CaseSet,
+  type PrefetchMeta,
+} from "../src/bench/aacr.js";
 
 const execp = promisify(execFile);
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -637,5 +644,67 @@ describe("codex-review --resume with a changed configuration", () => {
     expect(existsSync(join(out, "results", "all", `${stale.instance_id}.json`))).toBe(false);
     // …and no report can print the old results' scores beside the new label.
     expect(existsSync(join(out, "results", "all", "metrics_ocr_round_1.json"))).toBe(false);
+  });
+});
+
+describe("a Codex retry starts from a clean case record", () => {
+  const FP = {
+    qcr_commit: "c1",
+    codex_version: "9.9.9",
+    model: "gpt-6-sol",
+    effort: "medium",
+    timeout_min: 30,
+  };
+  // An earlier attempt's driver record, config copy, session rollouts and log.
+  const plantEarlierAttempt = (caseDir: string): void => {
+    mkdirSync(join(caseDir, "codex-sessions"), { recursive: true });
+    writeFileSync(join(caseDir, "codex-sessions", "rollout-earlier.jsonl"), "{}\n");
+    writeFileSync(join(caseDir, "codex-driver.json"), "{}\n");
+    writeFileSync(join(caseDir, "codex-config.toml"), "model = 'earlier'\n");
+    writeFileSync(join(caseDir, "codex-driver.log"), "earlier attempt\n");
+  };
+  const leftovers = (caseDir: string): string[] =>
+    ["codex-sessions", "codex-driver.json", "codex-config.toml", "codex-driver.log"].filter((f) =>
+      existsSync(join(caseDir, f)),
+    );
+
+  // MUTATION: drop clearCodexAttempt(caseDir) from reviewCaseCodex - the
+  // earlier attempt's files stay beside this attempt's summary and this fails.
+  it("an attempt that fails before the driver runs leaves none of an earlier attempt's files", async () => {
+    const out = join(t, "run");
+    const caseDir = join(out, "cases", CASE.instance_id);
+    plantEarlierAttempt(caseDir);
+    // The harness's own result check, stubbed: it accepts the empty result.
+    const driver = join(t, "driver.mjs");
+    writeFileSync(driver, "process.exit(0);\n");
+    const summary = await reviewCaseCodex(CASE, {} as PrefetchMeta, {
+      root: t,
+      store: join(t, "store"),
+      outDir: out,
+      benchAuthFile: join(t, "no-login.json"), // absent: the attempt fails at once
+      codexAuthFile: join(t, "codex-auth.json"),
+      python: process.execPath,
+      driver,
+      dataset: join(t, "dataset.jsonl"),
+      model: "gpt-6-sol",
+      effort: "medium",
+      timeoutMin: 30,
+      fingerprint: FP,
+      authMode: "login",
+    });
+    expect(summary.status).toBe("failed");
+    expect(summary.error).toMatch(/no-login\.json/);
+    expect(leftovers(caseDir)).toEqual([]);
+    expect(existsSync(join(caseDir, "case-summary.json"))).toBe(true);
+  });
+
+  // MUTATION: drop clearCodexAttempt(caseDir) from unprefetchedCodexCase - this fails.
+  it("a case recorded unprefetched leaves none of an earlier attempt's files", () => {
+    const out = join(t, "run");
+    const caseDir = join(out, "cases", CASE.instance_id);
+    plantEarlierAttempt(caseDir);
+    unprefetchedCodexCase(out, CASE, FP, "gpt-6-sol", "not prefetched");
+    expect(leftovers(caseDir)).toEqual([]);
+    expect(existsSync(join(caseDir, "case-summary.json"))).toBe(true);
   });
 });
