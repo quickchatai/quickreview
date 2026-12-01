@@ -856,6 +856,14 @@ later ones are `release <version>` alone, and you pass `provision` by name after
 changing the inventory's host settings or the secrets. A release needs the
 deploy manifest CI emitted for that version.
 
+Before the plan, the step points `config.toml` at the server's memory sidecar:
+`[openviking] endpoint = "remote"` and `host` = the sidecar's container name
+(`quickreview-memory`, unless the inventory sets `memory_container_name`). The
+release image carries no memory engine of its own, and the script refuses a
+config that names another one. It is the server route's counterpart of step
+70's write, and like every config edit in the wizard it never touches
+`dry_run`.
+
 The wizard passes no skip flag and no environment override — there is nowhere in
 the argv builder to put one — so the guided path gets byte-identically the
 manual path's refusals: a dirty working tree, any version-pin mismatch, a

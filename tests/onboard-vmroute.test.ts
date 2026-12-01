@@ -434,7 +434,13 @@ interface DeployHarness {
 }
 
 function deployHarness(
-  o: { choices?: Record<string, unknown>; results?: ProcessResult[]; containerState?: string } = {},
+  o: {
+    choices?: Record<string, unknown>;
+    results?: ProcessResult[];
+    containerState?: string;
+    /** Called as each deploy.sh invocation starts, before its result. */
+    onRun?: (args: readonly string[]) => void;
+  } = {},
 ): DeployHarness {
   seedChoices(o.choices ?? VM_CHOICES);
   const runs: string[][] = [];
@@ -443,6 +449,7 @@ function deployHarness(
   const stream: StreamRunner = {
     run: async (cmd, args, onLine) => {
       runs.push([cmd, ...args]);
+      o.onRun?.(args);
       // Distinguishable per invocation, so a test can pin what came before what.
       onLine(args.includes("--dry-run") ? "plan — deploy.sh" : "PLAY [quickreview] ****");
       return queue.shift() ?? { code: 0, stdout: "ok\n", stderr: "" };
@@ -526,6 +533,63 @@ describe("the deploy composes the real script, at full strictness", () => {
       expect(h.runs).toEqual([]);
     },
   );
+
+  it("refuses when an inherited QC_VM_HOST would send the release elsewhere — nothing runs", async () => {
+    writeFileSync(inventoryPath(root), `[quickreview]\n${ALIAS}\n`);
+    vi.stubEnv("QC_VM_HOST", "other-box");
+    const h = deployHarness();
+    const result = await h.engine.runStep(VM_DEPLOY_STEP_ID, { version: V });
+    expect(result.ok).toBe(false);
+    expect(result.failures.join(" ")).toMatch(
+      /QC_VM_HOST is "other-box".*not the recorded alias "review-box"/,
+    );
+    expect(h.runs).toEqual([]);
+
+    // The same alias, spelled through the variable, is the host the wizard checked.
+    vi.stubEnv("QC_VM_HOST", ALIAS);
+    const same = deployHarness();
+    expect((await same.engine.runStep(VM_DEPLOY_STEP_ID, { version: V })).ok).toBe(true);
+  });
+
+  it("points config.toml's memory at the server's sidecar before the plan — what every release requires", async () => {
+    writeFileSync(inventoryPath(root), `[quickreview]\n${ALIAS}\n`);
+    const configFile = join(root, "config.toml");
+    // A compose fill left the compose service's name; the template says "local".
+    writeFileSync(
+      configFile,
+      setTomlKey(readFileSync(configFile, "utf8"), "openviking", "host", "memory")!,
+    );
+    expect(loadConfig(configFile).openviking.endpoint).toBe("local");
+    const seen: Array<{ endpoint: string; host: string }> = [];
+    const h = deployHarness({
+      onRun: () => {
+        const ov = loadConfig(configFile).openviking;
+        seen.push({ endpoint: ov.endpoint, host: ov.host });
+      },
+    });
+    const result = await h.engine.runStep(VM_DEPLOY_STEP_ID, { version: V });
+    expect(result.ok).toBe(true);
+    // Already so when the first plan ran.
+    expect(seen[0]).toEqual({ endpoint: "remote", host: DEPLOY_MEMORY_CONTAINER });
+    expect(result.checks.find((c) => c.name === "memory-endpoint")!.detail).toMatch(
+      /quickreview-memory/,
+    );
+    expect(loadConfig(configFile).dry_run).toBe(true);
+
+    // A re-run with the file already right rewrites nothing.
+    const before = readFileSync(configFile, "utf8");
+    await deployHarness({
+      choices: { ...VM_CHOICES, [VM_DEPLOY_CHOICE_KEY]: RECORD() },
+    }).engine.runStep(VM_DEPLOY_STEP_ID, { version: V });
+    expect(readFileSync(configFile, "utf8")).toBe(before);
+
+    // An inventory that names its own sidecar container is the deploy's word.
+    writeFileSync(inventoryPath(root), `[quickreview]\n${ALIAS} memory_container_name=qr-mem\n`);
+    await deployHarness({
+      choices: { ...VM_CHOICES, [VM_DEPLOY_CHOICE_KEY]: RECORD() },
+    }).engine.runStep(VM_DEPLOY_STEP_ID, { version: V });
+    expect(loadConfig(configFile).openviking.host).toBe("qr-mem");
+  });
 
   it("needs a version: nothing runs without one, and a bad spelling is refused", async () => {
     writeFileSync(inventoryPath(root), `[quickreview]\n${ALIAS}\n`);

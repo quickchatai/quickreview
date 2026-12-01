@@ -13,7 +13,10 @@
 //     own `scripts/deploy.sh` would use. The defaults it computes are exactly
 //     the ones the manual path gets: the install locator's config
 //     (`$QCR_CONFIG`, else the config home's config.toml — never the
-//     checkout's) and deploy/ansible/inventory.ini in the checkout.
+//     checkout's) and deploy/ansible/inventory.ini in the checkout. What the
+//     operator's environment does override is read here as deploy.sh reads
+//     it (`effectiveInventoryPath`, `vmHostOverride`), so every deploy checks
+//     the host the script will actually reach.
 //
 // Every refusal therefore lands unchanged on the guided route: a dirty working
 // tree, a pi/OpenViking pin mismatch (all five mirrors), the "PIN-ME"
@@ -59,6 +62,13 @@ export function effectiveInventoryPath(root: string, env: NodeJS.ProcessEnv = pr
   return (
     env.QC_INVENTORY || join(env.QC_ANSIBLE_DIR || join(root, "deploy", "ansible"), "inventory.ini")
   );
+}
+
+/** The inherited `QC_VM_HOST`, which deploy.sh's release ships the config
+ * to and runs its post-deploy checks on instead of the inventory's first
+ * host; null when it is unset or empty (deploy.sh's `${QC_VM_HOST:-…}`). */
+export function vmHostOverride(env: NodeJS.ProcessEnv = process.env): string | null {
+  return env.QC_VM_HOST || null;
 }
 
 /** The memory sidecar's container on the VM: the tracked group_vars'

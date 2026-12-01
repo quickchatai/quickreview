@@ -39,8 +39,18 @@
 import { existsSync } from "node:fs";
 import { CHOICE_KEYS } from "../choices.js";
 import type { CheckResult, OnboardingStep, StepContext, StepReport } from "../engine.js";
-import { nodeStreamRunner, readTextOrNull, rootOf, type StreamRunner } from "./compose.js";
 import {
+  configPath,
+  nodeStreamRunner,
+  readConfigText,
+  readTextOrNull,
+  rootOf,
+  writeAtomic,
+  type StreamRunner,
+} from "./compose.js";
+import { assertNoDryRunEdit, patchToml, tomlString, type TomlEdit } from "./configfill.js";
+import {
+  DEPLOY_MEMORY_CONTAINER,
   effectiveInventoryPath,
   deployArgv,
   deployCommandLine,
@@ -49,6 +59,7 @@ import {
   type DeployArgvOptions,
   type DeployMode,
 } from "./deploysh.js";
+import { readTomlKey } from "./ingress.js";
 import { inventoryTargetMismatch, parseInventoryHostVars } from "./inventory.js";
 import { SSH_PREFLIGHT_STEP_ID } from "./ssh.js";
 import { SSH_ALIAS_RE, TOPOLOGY_STEP_ID, sshAliasOf, topologyOf } from "./topology.js";
@@ -121,6 +132,32 @@ export function changedHostVars(
 ): string[] {
   const keys = new Set([...Object.keys(before), ...Object.keys(now)]);
   return [...keys].filter((k) => before[k] !== now[k]).sort();
+}
+
+/** The memory sidecar's container the deploy runs: the inventory's
+ * `memory_container_name` host var, else the tracked group_vars default. */
+export function memorySidecarOf(hostVars: Readonly<Record<string, string>>): string {
+  return hostVars.memory_container_name || DEPLOY_MEMORY_CONTAINER;
+}
+
+/**
+ * Point the daemon at the server's memory sidecar: `[openviking] endpoint =
+ * "remote"` and `host` = the sidecar's container name. The release image
+ * carries no OpenViking, and deploy.sh refuses every shipping mode whose
+ * config names another endpoint or host than the deploy runs — the template's
+ * in-container "local", or the compose route's "memory". The server route's
+ * counterpart of bring-up's write. Returns the patched text, or null when the
+ * file already says so. Comment-preserving, and never `dry_run`.
+ */
+export function vmMemoryEndpointPatch(configText: string, sidecar: string): string | null {
+  const edits: TomlEdit[] = [];
+  if (readTomlKey(configText, "openviking", "endpoint") !== "remote")
+    edits.push({ section: "openviking", key: "endpoint", value: tomlString("remote") });
+  if (readTomlKey(configText, "openviking", "host") !== sidecar)
+    edits.push({ section: "openviking", key: "host", value: tomlString(sidecar) });
+  if (edits.length === 0) return null;
+  assertNoDryRunEdit(edits);
+  return patchToml(configText, edits);
 }
 
 /** The deploy recorded for THIS alias, or null: a bare release only makes
@@ -273,6 +310,22 @@ export function vmDeployStep(opts: VmDeployStepOptions = {}): OnboardingStep {
       const alias = sshAliasOf(ctx.choices);
       const previous = deployRecordFor(ctx.choices[VM_DEPLOY_CHOICE_KEY], alias);
       const hostVars = currentHostVars(root);
+      // The config the release ships must point at the sidecar the deploy
+      // runs before the plan reads it: deploy.sh's pin check refuses anything
+      // else.
+      const configText = readConfigText(ctx.adapters);
+      if (configText !== null) {
+        const sidecar = memorySidecarOf(hostVars);
+        const patched = vmMemoryEndpointPatch(configText, sidecar);
+        if (patched !== null) writeAtomic(configPath(ctx.adapters), patched);
+        checks.push({
+          name: "memory-endpoint",
+          ok: true,
+          detail:
+            `config.toml [openviking] endpoint = "remote", host = "${sidecar}" — the daemon reaches memory in the server's ` +
+            `sidecar container, the one the deploy runs${patched !== null ? " (written now; the release ships it)" : ""}`,
+        });
+      }
       // A release starts past the host provisioning (cloudflared, packages), so
       // an ingress or embedder choice that changed the inventory's host vars
       // since the last deploy is applied only by `provision`.

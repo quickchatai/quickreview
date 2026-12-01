@@ -21,7 +21,7 @@
 // the recorded alias. The TUI's native ssh mode is what this topology uses;
 // its local mode (`target = "local"`) belongs to the this-computer route.
 import { existsSync } from "node:fs";
-import { effectiveInventoryPath } from "./deploysh.js";
+import { effectiveInventoryPath, vmHostOverride } from "./deploysh.js";
 import { join } from "node:path";
 import type {
   CheckResult,
@@ -153,13 +153,24 @@ export function parseInventoryHost(text: string): string {
  * Whether the inventory deploy.sh will run against targets the recorded alias.
  * Every deploy consults this BEFORE mutating: the wizard checks and verifies
  * the recorded alias over ssh, so an inventory still naming another host would
- * ship to a machine the wizard never looked at. `null` when it does.
+ * ship to a machine the wizard never looked at. The same holds for an
+ * inherited `QC_VM_HOST`, which deploy.sh's release uses over the inventory.
+ * `null` when both name the alias.
  */
 export function inventoryTargetMismatch(
   root: string,
   alias: string,
   path = inventoryPath(root),
+  env: NodeJS.ProcessEnv = process.env,
 ): string | null {
+  const override = vmHostOverride(env);
+  if (override !== null && override !== alias) {
+    return (
+      `QC_VM_HOST is "${override}" in this environment, so scripts/deploy.sh would ship the release to "${override}" ` +
+      `and run its post-deploy checks there, not the recorded alias "${alias}" — Fix: unset QC_VM_HOST (or set it to ` +
+      `"${alias}") and run this step again`
+    );
+  }
   const existing = readTextOrNull(path);
   if (existing === null) {
     return (
