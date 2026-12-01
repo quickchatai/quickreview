@@ -93,6 +93,9 @@ export class SlackApiClient implements SlackWebApi {
   /** The single serialized post chain. */
   private queue: Promise<unknown> = Promise.resolve();
   private lastPostAt = Number.NEGATIVE_INFINITY;
+  /** The Retry-After a dropped post's final 429 asked for: the next post
+   * waits until then, not just for the minimum interval. */
+  private rateLimitedUntil = Number.NEGATIVE_INFINITY;
   private readonly userCache = new Map<string, { at: number; info: SlackUserInfo }>();
 
   constructor(opts: SlackApiOptions) {
@@ -192,7 +195,8 @@ export class SlackApiClient implements SlackWebApi {
   }
 
   private async spaceOut(): Promise<void> {
-    const wait = this.lastPostAt + this.postMinIntervalMs - this.now();
+    const wait =
+      Math.max(this.lastPostAt + this.postMinIntervalMs, this.rateLimitedUntil) - this.now();
     if (wait > 0) await this.sleep(wait);
   }
 
@@ -211,7 +215,11 @@ export class SlackApiClient implements SlackWebApi {
     for (let attempt = 0; attempt <= RETRIES; attempt += 1) {
       last = await this.callOnce(method, body);
       if (last.ok) return { ok: true, ...(last.ts ? { ts: last.ts } : {}) };
-      if (attempt === RETRIES) break;
+      if (attempt === RETRIES) {
+        // The retry budget is spent, but the 429's wait still binds the queue.
+        if (last.retryAfterMs !== undefined) this.rateLimitedUntil = this.now() + last.retryAfterMs;
+        break;
+      }
       if (last.ambiguous && CREATES.has(method)) {
         this.log("slack.api.not_retried", { method, error: last.error });
         break;
@@ -268,10 +276,13 @@ export class SlackApiClient implements SlackWebApi {
         };
       }
       if (!res.ok || payload?.ok !== true) {
+        // Only an explicit `ok: false` is Slack refusing; a 2xx answer with
+        // no boolean `ok` is unreadable, so Slack may have done the work.
+        const unreadable = res.ok && typeof payload?.ok !== "boolean";
         return {
           ok: false,
           error: payload?.error ?? `http_${res.status}`,
-          ...(res.status >= 500 ? { ambiguous: true } : {}),
+          ...(res.status >= 500 || unreadable ? { ambiguous: true } : {}),
         };
       }
       // ts is a string, always — never coerce it to a number.
