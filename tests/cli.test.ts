@@ -549,10 +549,34 @@ describe("qcr companion rebuild", () => {
       async () => void order.push("refresh"),
       (l) => lines.push(l),
     );
-    expect(order).toEqual(["check", "remove", "build", "refresh", "ensureUp", "spawnPi"]);
+    expect(order).toEqual(["check", "build", "remove", "refresh", "ensureUp", "spawnPi"]);
     expect(lines.at(-1)).toBe(
       "companion qcr-companion: image rebuilt, created; pi session spawned",
     );
+  });
+
+  // The running container is the operator's companion until a replacement
+  // exists. MUTATION: remove the container before the build — this fails.
+  it("a build that fails leaves the running container in place", async () => {
+    const order: string[] = [];
+    await expect(
+      rebuildCompanion(
+        {
+          checkBuildable: () => void order.push("check"),
+          removeContainer: async () => void order.push("remove"),
+          buildImage: async () => {
+            order.push("build");
+            throw new Error("docker build qcr-companion failed: no space left on device");
+          },
+          ensureUp: async () => "created",
+          spawnPi: async () => true,
+        },
+        "qcr-companion",
+        async () => {},
+        () => {},
+      ),
+    ).rejects.toThrow(/no space left/);
+    expect(order).toEqual(["check", "build"]);
   });
 
   it("an app with nothing built is refused before the running container is removed", async () => {

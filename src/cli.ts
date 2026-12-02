@@ -1608,10 +1608,10 @@ export async function companionDown(lc: {
   await lc.gracefulStop({ force: true });
 }
 
-/** `qcr companion rebuild`: replace the container and image, then start the
- * new one exactly as `up` does. The pihome volume is untouched. To rebuild
- * the scan sandbox's image without touching the companion: `qcr scan
- * rebuild`. */
+/** `qcr companion rebuild`: build the new image, then replace the container
+ * and start the new one exactly as `up` does. The pihome volume is untouched.
+ * To rebuild the scan sandbox's image without touching the companion: `qcr
+ * scan rebuild`. */
 export async function rebuildCompanion(
   lc: CompanionStarter & {
     checkBuildable(): void;
@@ -1622,11 +1622,12 @@ export async function rebuildCompanion(
   refreshInputs: () => Promise<void>,
   log: (line: string) => void,
 ): Promise<void> {
-  // Refused before the running container goes: a rebuild that cannot build
-  // must leave the companion as it was.
+  // The running container goes only once its replacement image is built: a
+  // rebuild that is refused, or whose build fails, leaves the companion as it
+  // was. (The build retags the image; the running container keeps the old one.)
   lc.checkBuildable();
-  await lc.removeContainer();
   await lc.buildImage(log);
+  await lc.removeContainer();
   const { outcome, born } = await startCompanion(lc, refreshInputs, log);
   log(
     `companion ${name}: image rebuilt, ${outcome}; pi session ${born ? "spawned" : "already running"}`,
