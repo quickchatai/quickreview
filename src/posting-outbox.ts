@@ -1169,60 +1169,7 @@ export class PostingOutbox {
     }
   }
   private acquire(lock: string): boolean {
-    const mine = ownerRecord(process.pid) ?? String(process.pid);
-    try {
-      mkdirSync(lock);
-    } catch {
-      // Serialize stale-lock inspection/removal. PID + start time + boot id
-      // distinguishes a dead owner from a reused PID after container restart.
-      const reclaim = `${lock}.reclaim`;
-      try {
-        mkdirSync(reclaim);
-      } catch {
-        // A restart may interrupt even the very short reclamation critical
-        // section. Only the singleton daemon reclaims these old mutexes.
-        try {
-          if (this.now().getTime() - statSync(reclaim).mtimeMs < 600_000) return false;
-          const recorded = existsSync(join(reclaim, "pid"))
-            ? readFileSync(join(reclaim, "pid"), "utf8").trim()
-            : "";
-          // A pid-only reclaimer is never taken over; a full record only
-          // once its owner's death is established (lockOwnerAlive).
-          if (recorded && (!recorded.includes(" ") || lockOwnerAlive(recorded))) return false;
-          rmSync(reclaim, { recursive: true });
-          mkdirSync(reclaim);
-        } catch {
-          return false;
-        }
-      }
-      writeFileSync(join(reclaim, "pid"), mine);
-      try {
-        const age = this.now().getTime() - statSync(lock).mtimeMs;
-        const recorded = existsSync(join(lock, "pid"))
-          ? readFileSync(join(lock, "pid"), "utf8").trim()
-          : "";
-        if (!recorded) {
-          // Owner metadata is written before any network access. An aged,
-          // ownerless directory can only be interrupted initialization.
-          if (age < 600_000) return false;
-          rmSync(lock, { recursive: true });
-          mkdirSync(lock);
-          writeFileSync(join(lock, "pid"), mine);
-          return true;
-        }
-        const pid = Number(recorded.split(" ")[0]);
-        if (!Number.isInteger(pid) || pid <= 0 || age < QUIET_WINDOW_MS) return false;
-        if (lockOwnerAlive(recorded)) return false;
-        rmSync(lock, { recursive: true });
-        mkdirSync(lock);
-      } catch {
-        return false;
-      } finally {
-        rmSync(reclaim, { recursive: true, force: true });
-      }
-    }
-    writeFileSync(join(lock, "pid"), mine);
-    return true;
+    return acquirePostingLock(lock, { now: () => this.now() });
   }
   private async deliver(path: string, j: PostingJob): Promise<void> {
     const lock = `${postingReceiptPath(this.deps.dir, j.pr, j.round_no)}.lock`;
@@ -1383,4 +1330,69 @@ export class PostingOutbox {
       rmSync(lock, { recursive: true, force: true });
     }
   }
+}
+
+/** Take a round's posting lock (`<receipt>.lock`), the one rule the outbox and
+ * the posting journal share: a held lock is only taken over from a dead owner
+ * (pid + start time + boot id) after the quiet window, and the takeover is
+ * itself serialised by a `.reclaim` mutex. */
+export function acquirePostingLock(
+  lock: string,
+  o: { now: () => Date; probe?: OwnerProbe },
+): boolean {
+  const probe = o.probe ?? PROC_PROBE;
+  const mine = probe.record(process.pid) ?? String(process.pid);
+  try {
+    mkdirSync(lock);
+  } catch {
+    // Serialize stale-lock inspection/removal. PID + start time + boot id
+    // distinguishes a dead owner from a reused PID after container restart.
+    const reclaim = `${lock}.reclaim`;
+    try {
+      mkdirSync(reclaim);
+    } catch {
+      // A restart may interrupt even the very short reclamation critical
+      // section. Only the singleton daemon reclaims these old mutexes.
+      try {
+        if (o.now().getTime() - statSync(reclaim).mtimeMs < 600_000) return false;
+        const recorded = existsSync(join(reclaim, "pid"))
+          ? readFileSync(join(reclaim, "pid"), "utf8").trim()
+          : "";
+        // A pid-only reclaimer is never taken over; a full record only
+        // once its owner's death is established (lockOwnerAlive).
+        if (recorded && (!recorded.includes(" ") || lockOwnerAlive(recorded, probe))) return false;
+        rmSync(reclaim, { recursive: true });
+        mkdirSync(reclaim);
+      } catch {
+        return false;
+      }
+    }
+    writeFileSync(join(reclaim, "pid"), mine);
+    try {
+      const age = o.now().getTime() - statSync(lock).mtimeMs;
+      const recorded = existsSync(join(lock, "pid"))
+        ? readFileSync(join(lock, "pid"), "utf8").trim()
+        : "";
+      if (!recorded) {
+        // Owner metadata is written before any network access. An aged,
+        // ownerless directory can only be interrupted initialization.
+        if (age < 600_000) return false;
+        rmSync(lock, { recursive: true });
+        mkdirSync(lock);
+        writeFileSync(join(lock, "pid"), mine);
+        return true;
+      }
+      const pid = Number(recorded.split(" ")[0]);
+      if (!Number.isInteger(pid) || pid <= 0 || age < QUIET_WINDOW_MS) return false;
+      if (lockOwnerAlive(recorded, probe)) return false;
+      rmSync(lock, { recursive: true });
+      mkdirSync(lock);
+    } catch {
+      return false;
+    } finally {
+      rmSync(reclaim, { recursive: true, force: true });
+    }
+  }
+  writeFileSync(join(lock, "pid"), mine);
+  return true;
 }

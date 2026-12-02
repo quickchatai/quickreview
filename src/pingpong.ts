@@ -27,6 +27,11 @@ import {
 } from "@quickchatai/pi-quickreview/src/githubcore.js";
 import type { GateResult } from "@quickchatai/pi-quickreview/src/gate.js";
 import type { StateStore } from "./state.js";
+import {
+  readSettledJson,
+  resolvePartialWritePolicy,
+  type PartialWritePolicy,
+} from "@quickchatai/pi-quickreview/src/settledread.js";
 
 /** The event every exchange-cap hit logs, with the thread and the reason:
  * the one record of WHEN a hit happened (the thread row keeps a lifetime
@@ -882,8 +887,9 @@ export interface ThreadDecisionDeps extends ReplyDeps {
   ownerActorAlias?: string;
   log?: (message: string, extra?: unknown) => void;
   /** A session writes JSON in place, so fs.watch can fire before its final
-   * byte. An unchanged invalid body is only condemned after this delay. */
-  malformedSettleMs?: number;
+   * byte: an unparseable file is waited out by the repository's settled JSON
+   * reader (packages/pi-plugin/src/settledread.ts) under this policy. */
+  partialWrite?: Partial<PartialWritePolicy>;
 }
 
 /** Reliable session→daemon handoff for ping-pong judgments. Session output is
@@ -892,10 +898,6 @@ export interface ThreadDecisionDeps extends ReplyDeps {
 export class ThreadDecisionWatcher {
   private watcher: FSWatcher | null = null;
   private readonly inFlight = new Set<string>();
-  /** An unusable read of a decision file: its bytes and when they were first
-   * seen unchanged. */
-  private readonly invalidReads = new Map<string, { body: string; since: number }>();
-  private readonly retryTimers = new Map<string, NodeJS.Timeout>();
   private readonly processedDir: string;
   private readonly failedDir: string;
   private pauseLogged = false;
@@ -1113,8 +1115,6 @@ export class ThreadDecisionWatcher {
     if (this.schedulerTimer) clearTimeout(this.schedulerTimer);
     this.schedulerTimer = undefined;
     this.schedulerDeadline = 0;
-    for (const timer of this.retryTimers.values()) clearTimeout(timer);
-    this.retryTimers.clear();
   }
 
   async sweep(): Promise<string[]> {
@@ -1191,45 +1191,15 @@ export class ThreadDecisionWatcher {
     }
   }
 
-  /** A decision file that does not parse or does not validate. fs.watch
-   * commonly fires before a writer's last byte, so a read is provisional until
-   * the same bytes have sat unchanged for the settle window under our own
-   * observation; only then is the file malformed and archived. */
-  private malformedRead(name: string, pr: number, body: string, error: string, now: Date): boolean {
-    const seen = this.invalidReads.get(name);
-    const settleMs = this.settleMs();
-    if (seen?.body !== body || now.getTime() - seen.since < settleMs) {
-      if (seen?.body !== body) this.invalidReads.set(name, { body, since: now.getTime() });
-      this.retryAfterSettle(name);
-      return false;
-    }
+  /** A decision file that does not parse or does not validate, once the
+   * settled reader has waited out a writer that was still at it. */
+  private malformed(name: string, pr: number, error: string): boolean {
     this.deps.store.logEvent("pingpong_decision_malformed", pr, { file: name, error });
     this.archive(name);
     return true;
   }
 
-  private settleMs(): number {
-    return this.deps.malformedSettleMs ?? 250;
-  }
-
-  private retryAfterSettle(name: string): void {
-    if (this.retryTimers.has(name)) return;
-    const timer = setTimeout(() => {
-      this.retryTimers.delete(name);
-      this.requestSweep();
-    }, this.settleMs());
-    this.retryTimers.set(name, timer);
-  }
-
-  private clearInvalid(name: string): void {
-    this.invalidReads.delete(name);
-    const timer = this.retryTimers.get(name);
-    if (timer) clearTimeout(timer);
-    this.retryTimers.delete(name);
-  }
-
   private archive(name: string): void {
-    this.clearInvalid(name);
     mkdirSync(this.processedDir, { recursive: true });
     const ts = (this.deps.now ?? (() => new Date()))().toISOString().replace(/[:.]/g, "-");
     try {
@@ -1262,15 +1232,13 @@ export class ThreadDecisionWatcher {
     try {
       const path = join(this.deps.verdictDir, name);
       if (!existsSync(path)) return false;
-      const body = readFileSync(path, "utf8");
-      let parsed: ReturnType<typeof validateThreadDecision>;
-      try {
-        parsed = validateThreadDecision(JSON.parse(body));
-      } catch (err) {
-        parsed = { ok: false, error: `unparseable: ${String(err)}` };
-      }
-      if (!parsed.ok) return this.malformedRead(name, Number(match[1]), body, parsed.error, now);
-      this.clearInvalid(name);
+      const read = await readSettledJson(path, resolvePartialWritePolicy(this.deps.partialWrite));
+      if (read.kind === "missing") return false;
+      const parsed: ReturnType<typeof validateThreadDecision> =
+        read.kind === "parsed"
+          ? validateThreadDecision(read.value)
+          : { ok: false, error: `unparseable: ${read.error}` };
+      if (!parsed.ok) return this.malformed(name, Number(match[1]), parsed.error);
       const d = parsed.value;
       if (
         d.pr !== Number(match[1]) ||

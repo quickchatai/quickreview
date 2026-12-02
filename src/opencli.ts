@@ -47,8 +47,10 @@ import {
   type LensSessionRef,
   type OpenMeta,
 } from "@quickchatai/pi-quickreview/src/engine/openable.js";
-import { openPrOptions, type OpenPrOptions, type PrPull } from "./openpr.js";
+import { matchLensIds, openPrOptions, type OpenPrOptions, type PrPull } from "./openpr.js";
 import { piCliPath } from "./picli.js";
+import { piAgentDir } from "./piagentdir.js";
+import { runOnTerminal } from "./terminalchild.js";
 
 export const OPEN_USAGE =
   "usage: qcr open [RUN_ID | DIR | FILE.jsonl | scan[:RUN]] [--lens ID] [--write] [--print] [--json]\n" +
@@ -337,7 +339,11 @@ function pickLens(roundDir: string, lens: string): LensSessionRef | string {
   if (byAgent.length === 1) return byAgent[0]!;
   if (byAgent.length > 1)
     return `${byAgent.length} lens sessions ran as ${lens}; name one by id: ${byAgent.map((r) => r.id).join(", ")}`;
-  const prefixed = all.filter((r) => r.id.startsWith(lens));
+  const prefixedIds = matchLensIds(
+    all.map((r) => r.id),
+    lens,
+  );
+  const prefixed = all.filter((r) => prefixedIds.includes(r.id));
   if (prefixed.length === 1) return prefixed[0]!;
   return `no lens session ${lens}${prefixed.length > 1 ? " (more than one id starts with it)" : ""}; this run kept: ${all.map(label).join(", ")}`;
 }
@@ -640,15 +646,11 @@ export async function openPrepare(o: {
 export async function cmdOpen(rest: string[], json: boolean): Promise<number> {
   const { sandboxRoot, loadConfig } = await import("./config.js");
   const { stateHome } = await import("./install.js");
-  const { homedir } = await import("node:os");
-  const { spawn } = await import("node:child_process");
   const { scanTranscriptsDir } = await import("./scanenv.js");
   const { DEFAULT_REVIEWED_REPO } = await import("../extensions/setup.js");
   const root = sandboxRoot();
   const home = stateHome();
-  const srcAgentDir =
-    process.env["PI_CODING_AGENT_DIR"]?.trim() ||
-    join(process.env["HOME"] || homedir(), ".pi", "agent");
+  const srcAgentDir = piAgentDir(process.env);
   return runOpen(rest, json, {
     detachedHome: join(home, "review", "detached"),
     runsDir: join(home, "review", "runs"),
@@ -681,24 +683,6 @@ export async function cmdOpen(rest: string[], json: boolean): Promise<number> {
     // A round inside a git checkout opens from here instead (openScratchDirs).
     scratchAway: join(home, "open"),
     prepare: await openPrepare({ root, srcAgentDir, env: process.env }),
-    spawn: (cmd) =>
-      new Promise<number>((resolveExit) => {
-        const child = spawn(cmd.bin, cmd.args, { cwd: cmd.cwd, env: cmd.env, stdio: "inherit" });
-        // The terminal's ^C reaches pi and this process alike: pi decides what
-        // it means, and the login copy is removed once pi is gone.
-        const ignore = (): void => {};
-        process.on("SIGINT", ignore);
-        process.on("SIGTERM", ignore);
-        const done = (code: number): void => {
-          process.off("SIGINT", ignore);
-          process.off("SIGTERM", ignore);
-          resolveExit(code);
-        };
-        child.on("error", (e) => {
-          console.error(`could not start ${cmd.bin}: ${e.message}`);
-          done(1);
-        });
-        child.on("close", (code) => done(code ?? 1));
-      }),
+    spawn: runOnTerminal,
   });
 }

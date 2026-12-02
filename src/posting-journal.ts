@@ -23,11 +23,10 @@ import {
   readFileSync,
   renameSync,
   rmSync,
-  statSync,
-  writeFileSync,
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import {
+  acquirePostingLock,
   jobPath as postingJobPath,
   lockOwnerAlive,
   ownerRecord,
@@ -41,6 +40,7 @@ import {
 } from "./posting-outbox.js";
 import {
   postingMarker,
+  postedEventOf,
   postingReceiptPath,
   withheldApprovalFields,
   type PostingReceipt,
@@ -73,14 +73,6 @@ export class JournalError extends Error {
 
 const EVENTS: readonly string[] = REVIEW_EVENTS;
 const ATTEMPTED: readonly string[] = ["prepared", "confirmed", "dryrun", "deferred"];
-/** The state GitHub reports for each review event it accepted. */
-const STATE_OF: Record<ReviewEvent, string> = {
-  APPROVE: "APPROVED",
-  REQUEST_CHANGES: "CHANGES_REQUESTED",
-  COMMENT: "COMMENTED",
-};
-/** Same quiet window the outbox applies before it reclaims a dead owner's lock. */
-const LOCK_QUIET_MS = 120_000;
 
 export type JobPayload = PostingJob["payload"];
 
@@ -195,46 +187,7 @@ export class PostingJournal {
   }
 
   private acquire(lock: string): boolean {
-    const mine = this.probe.record(process.pid) ?? String(process.pid);
-    try {
-      mkdirSync(lock);
-      writeFileSync(join(lock, "pid"), mine);
-      return true;
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-    }
-    // Held. Only a dead owner's lock, quiet for the window, is taken over, and
-    // the takeover is itself serialised so two reclaimers cannot both win.
-    const reclaim = `${lock}.reclaim`;
-    try {
-      mkdirSync(reclaim);
-    } catch {
-      // The reclamation section is synchronous and short; a mutex older than
-      // the quiet window was stranded by a dead reclaimer.
-      try {
-        if (this.now().getTime() - statSync(reclaim).mtimeMs < LOCK_QUIET_MS) return false;
-        rmSync(reclaim, { recursive: true });
-        mkdirSync(reclaim);
-      } catch {
-        return false;
-      }
-    }
-    try {
-      const recorded = existsSync(join(lock, "pid"))
-        ? readFileSync(join(lock, "pid"), "utf8").trim()
-        : "";
-      const age = this.now().getTime() - statSync(lock).mtimeMs;
-      if (age < LOCK_QUIET_MS) return false;
-      if (lockOwnerAlive(recorded, this.probe)) return false;
-      rmSync(lock, { recursive: true });
-      mkdirSync(lock);
-      writeFileSync(join(lock, "pid"), mine);
-      return true;
-    } catch {
-      return false;
-    } finally {
-      rmSync(reclaim, { recursive: true, force: true });
-    }
+    return acquirePostingLock(lock, { now: this.now, probe: this.probe });
   }
 
   // ---- reading -------------------------------------------------------------
@@ -396,7 +349,7 @@ export class PostingJournal {
     if (typeof r.id !== "number" || !Number.isInteger(r.id) || typeof r.commit_id !== "string")
       throw new JournalError("GitHub response lacks returned id/commit_id");
     const state = typeof r.state === "string" ? r.state.toUpperCase() : "";
-    const actual = (Object.keys(STATE_OF) as ReviewEvent[]).find((e) => STATE_OF[e] === state);
+    const actual = postedEventOf(state);
     // Guard 1 softens a REQUEST_CHANGES and guard 4 an APPROVE, both to a
     // COMMENT; nothing else may differ from what was asked for.
     if (

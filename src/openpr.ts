@@ -608,7 +608,7 @@ async function pullLens(
             "pass is a child of the PR's session and has no file of its own; workers persist " +
             "them. Open the PR's session without --lens.",
     );
-  const hit = ids.includes(want) ? [want] : ids.filter((i) => i.startsWith(want));
+  const hit = matchLensIds(ids, want);
   if (hit.length !== 1)
     return fail(
       hit.length === 0
@@ -661,6 +661,12 @@ async function pullLens(
       `Copied ${pulled.source === "live" ? "" : "archived "}lens ${id} of pr-${o.pr} from ${where} ` +
       `(${mib(Buffer.byteLength(got))}) to ${file}`,
   };
+}
+
+/** The lens ids a request names: the exact id alone, else every id it is a
+ * prefix of. Both `qcr open pr --lens` and `qcr open --lens` select this way. */
+export function matchLensIds(ids: readonly string[], want: string): string[] {
+  return ids.includes(want) ? [want] : ids.filter((i) => i.startsWith(want));
 }
 
 /** The lens-pass JSONLs the PR's archive took: a worker's
