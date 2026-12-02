@@ -1245,7 +1245,9 @@ export async function runDrain(on: boolean, deps: DrainRunDeps, hold = false): P
     }
     return 0;
   }
-  deps.log(`✖ drain refused: ${result.reason ?? "no reason given"}`);
+  deps.log(
+    `✖ drain ${result.unconfirmed ? "not confirmed" : "refused"}: ${result.reason ?? "no reason given"}`,
+  );
   deps.log("manual fallback — run:");
   deps.log(`  ${drainManualCommand(tui, on, (deps.now ?? (() => new Date()))(), hold)}`);
   return 1;

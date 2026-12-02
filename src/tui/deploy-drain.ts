@@ -31,6 +31,10 @@ export interface DrainCommandOutcome {
   /** The daemon's word on the no-auto-lift HOLD: true = no boot lifts
    * it. Absent when the daemon said nothing (an older daemon). */
   hold?: boolean;
+  /** Set on a failure that is not a refusal: the write was never confirmed
+   * (the transport died) and no receipt came, so the daemon may or may not
+   * have taken the command. */
+  unconfirmed?: true;
 }
 
 export interface DeployDrainSender {
@@ -129,6 +133,10 @@ export class CommandDrainSender implements DeployDrainSender {
           : 0;
       return { ok: true, draining: false, dropped_deliveries: dropped };
     }
-    return { ok: false, reason: noReceiptReason(failed) };
+    return {
+      ok: false,
+      reason: noReceiptReason(failed),
+      ...(failed !== undefined ? { unconfirmed: true as const } : {}),
+    };
   }
 }
