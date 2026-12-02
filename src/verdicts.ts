@@ -29,7 +29,7 @@ import {
   sweepStatusOf,
   type SweepStatus,
 } from "@quickchatai/pi-quickreview/src/sweepstatus.js";
-import { jobPath, pendingPosting, readPostingJob } from "./posting-outbox.js";
+import { deliverablePosting, jobPath, pendingPosting, readPostingJob } from "./posting-outbox.js";
 import { newestSnapshotQueuedAt } from "./posting-journal.js";
 import {
   isOperatorWorkerFailure,
@@ -1296,7 +1296,7 @@ export class VerdictWatcher {
         return;
       } else if (
         proof.kind === "waiting" &&
-        pendingPosting(this.postingReceiptDir(), pr, roundNo, round.posting_key)
+        this.outboxWillDeliver(round)
       ) {
         // The malformed tail cannot cancel independently owned delivery.
         // Its confirmed receipt will settle the decision on a later tick.
@@ -1601,7 +1601,7 @@ export class VerdictWatcher {
       receipt &&
       receipt.status === "deferred" &&
       !this.deps.cfg.dry_run &&
-      pendingPosting(this.postingReceiptDir(), round.pr, round.round_no, round.posting_key)
+      this.outboxWillDeliver(round)
     )
       return { kind: "waiting" };
     if (receiptIdentityOk && receipt && receipt.status !== "skipped") {
@@ -1795,7 +1795,7 @@ export class VerdictWatcher {
     // waiting verdict merely because GitHub's outage outlasted the grace.
     if (
       !this.deps.cfg.dry_run &&
-      pendingPosting(this.postingReceiptDir(), round.pr, round.round_no, round.posting_key)
+      this.outboxWillDeliver(round)
     )
       return { kind: "waiting" };
     // A deferred posting whose retry is over (the outbox job is failed or
@@ -1904,6 +1904,23 @@ export class VerdictWatcher {
       .prepare("SELECT posted_at, gh_review_id FROM rounds WHERE id = ?")
       .get(round.id) as { posted_at: string | null; gh_review_id: number | null } | undefined;
     return row !== undefined && (row.posted_at !== null || row.gh_review_id !== null);
+  }
+
+  /** This round has a delivery its own outbox will process: a pending job in
+   * live mode for this repo. A pending dry-run snapshot (left over a flip to
+   * live) or another repo's job is never delivered, so a watcher that waited
+   * on it would hold the round past its deadline for nothing. */
+  private outboxWillDeliver(round: Pick<RoundRow, "pr" | "round_no" | "posting_key">): boolean {
+    return (
+      round.posting_key !== null &&
+      deliverablePosting(
+        this.postingReceiptDir(),
+        round.pr,
+        round.round_no,
+        round.posting_key,
+        this.deps.cfg.github.repo,
+      )
+    );
   }
 
   /** Nothing of this round's review reached GitHub, on the evidence this
@@ -4477,8 +4494,7 @@ export class VerdictWatcher {
     if (
       proof.kind === "waiting" &&
       (this.postInFlight(round) ||
-        (round.posting_key &&
-          pendingPosting(this.postingReceiptDir(), round.pr, round.round_no, round.posting_key)))
+        this.outboxWillDeliver(round))
     ) {
       store.logEvent("round_stage_posting_in_flight", round.pr, {
         round_id: round.id,
@@ -4757,13 +4773,7 @@ export class VerdictWatcher {
         proof.kind === "confirmed" ||
         proof.kind === "skipped" ||
         (proof.kind === "waiting" &&
-          (this.postInFlight(round) ||
-            pendingPosting(
-              this.postingReceiptDir(),
-              round.pr,
-              round.round_no,
-              round.posting_key,
-            ))) ||
+          (this.postInFlight(round) || this.outboxWillDeliver(round))) ||
         (proof.kind === "failed" &&
           (proof.failure === "ambiguous" ||
             proof.failure === "contradicted" ||

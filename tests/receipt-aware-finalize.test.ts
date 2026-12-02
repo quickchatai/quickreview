@@ -360,6 +360,48 @@ describe("a posted round 5 replayed", () => {
     expectOnePostingAndNothingOwed();
   });
 
+  // A pending job the outbox never processes — a dry-run snapshot left over a
+  // flip to live, or another repo's — is not delivery debt: the round must not
+  // wait on it past its deadline.
+  // MUTATION: use pendingPosting instead of outboxWillDeliver in postingProof — the round stays running.
+  it.each([
+    ["a dry-run snapshot", { mode: "dry-run" }],
+    ["another repo's job", { repo: "someone/else" }],
+  ])("a pending job the outbox will not process (%s) does not hold the round past its deadline", async (_label, over) => {
+    const key = roundPostingKey(PR, 5, HEAD);
+    const dir = join(root, "state", "posting-receipts");
+    mkdirSync(dir, { recursive: true });
+    const payload = {
+      commit_id: HEAD,
+      event: "REQUEST_CHANGES",
+      body: `Review\n\n${postingMarker(key)}`,
+    };
+    writeFileSync(
+      join(dir, `pr-${PR}-round-5.outbox.json`),
+      JSON.stringify({
+        version: 1,
+        posting_key: key,
+        repo: cfg.github.repo,
+        mode: "live",
+        pr: PR,
+        round_no: 5,
+        head_sha: HEAD,
+        intended_event: "REQUEST_CHANGES",
+        payload,
+        status: "pending",
+        attempts: 0,
+        payload_sha256: createHash("sha256").update(JSON.stringify(payload)).digest("hex"),
+        next_attempt_at: clock.toISOString(),
+        created_at: clock.toISOString(),
+        ...over,
+      }),
+    );
+    const { watcher } = wire(true);
+    set("2026-01-16T10:00:00.000Z");
+    await watcher.checkDeadlines();
+    expect(round5().status).not.toBe("running");
+  });
+
   it("the parent_finalize limit after a confirmed posting waits; the late verdict then lands — one posting", async () => {
     const { watcher, supervisor } = wire();
     postReview();
