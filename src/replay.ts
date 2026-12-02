@@ -603,6 +603,26 @@ export async function nodeReplayIo(opts: {
   const { nodeExec, Tmux } = await import("./tmux.js");
   const { PiSessionManager } = await import("./sessions.js");
   const run: ExecFn = opts.exec ?? nodeExec;
+  // The replay's sessions live in tmux and its trees come from git: a machine
+  // without either is not where a replay runs (`ReplayUnavailable`, exit 3),
+  // which is said here, before a case starts, rather than as a spawn's ENOENT
+  // escaping from the first case that reaches for one.
+  for (const [bin, args] of [
+    ["tmux", ["-V"]],
+    ["git", ["--version"]],
+  ] as const) {
+    let why: string;
+    try {
+      const probe = await run(bin, [...args], { timeoutMs: 10_000 });
+      if (probe.code === 0) continue;
+      why = (probe.stderr || probe.stdout).trim().split("\n")[0] || `exit ${probe.code}`;
+    } catch (err) {
+      why = err instanceof Error ? err.message : String(err);
+    }
+    throw new ReplayUnavailable(
+      `regression replay: ${bin} is not available on this machine (${why}). Run this where the sandbox's sessions run (the VM container).`,
+    );
+  }
   // Layer 5: the throwaway session gets no memory surface. The OpenViking
   // extension would register `viking_write` under the reviewer key — the same
   // namespace live reviews read — and nothing else would stop a replay's
@@ -718,17 +738,28 @@ export interface RegressionArgs {
 
 /** Flag parsing, split out so it is testable without a config or a clone. */
 export function parseRegressionArgs(rest: string[], json: boolean): RegressionArgs {
-  const flag = (name: string): string | undefined => {
-    const i = rest.indexOf(name);
-    return i >= 0 ? rest[i + 1] : undefined;
-  };
+  const usage = (why?: string): Error =>
+    new Error(
+      "usage: qcr regression [--set <path>] [--clone <path>] [--change <name>] [--limit <n>] [--out <path>] [--json]" +
+        (why ? `\n(${why})` : ""),
+    );
+  // Every token is a flag this verb knows, each value flag with its operand:
+  // a bound the parser dropped (`--limit` last, `--limit --out x`, `--limt 3`)
+  // would otherwise run the whole case set.
+  const values = new Map<string, string>();
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i]!;
+    if (!["--set", "--clone", "--change", "--limit", "--out"].includes(a))
+      throw usage(`unknown argument ${a}`);
+    const v = rest[++i];
+    if (v === undefined || v.startsWith("--")) throw usage(`${a} needs a value`);
+    values.set(a, v);
+  }
+  const flag = (name: string): string | undefined => values.get(name);
   const limitRaw = flag("--limit");
   const limit = limitRaw === undefined ? undefined : Number(limitRaw);
-  if (limit !== undefined && (!Number.isInteger(limit) || limit <= 0)) {
-    throw new Error(
-      "usage: qcr regression [--set <path>] [--clone <path>] [--change <name>] [--limit <n>] [--out <path>] [--json]",
-    );
-  }
+  if (limit !== undefined && (!Number.isInteger(limit) || limit <= 0))
+    throw usage("--limit must be a positive whole number of cases");
   return {
     ...(flag("--set") !== undefined ? { setPath: flag("--set") } : {}),
     ...(flag("--clone") !== undefined ? { clonePath: flag("--clone") } : {}),
