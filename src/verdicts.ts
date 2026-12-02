@@ -1566,7 +1566,7 @@ export class VerdictWatcher {
     unposted?: boolean;
   }> {
     if (!round.posting_key) return { kind: "legacy" };
-    const expectedHead = verdict?.head_sha ?? round.posting_key.split(":").slice(3).join(":");
+    const expectedHead = verdict?.head_sha ?? postingKeyAnyHead(round.posting_key);
     const receipt = readPostingReceipt(this.postingReceiptDir(), round.pr, round.round_no);
     const receiptIdentityOk =
       receipt !== undefined &&
