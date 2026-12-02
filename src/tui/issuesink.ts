@@ -22,7 +22,9 @@
 // filing exists on the other side, so a crash between the two costs a
 // re-check, never a lost filing. The backstop differs per sink — wayfinder
 // scans ticket `Memory-key:` lines, github leans on the daemon's title dedup
-// (the re-filed duplicate is refused, not doubled).
+// (the re-filed duplicate is refused, not doubled); a refusal that names the
+// existing issue (`duplicate_of`) counts as a successful receipt, so the
+// missing stamp is repaired with that issue's number.
 import { validateCommand } from "../commands.js";
 import type { Config, IssueSinkKind, TuiConfig } from "../config.js";
 import { sinkTicketsEffort } from "../config.js";

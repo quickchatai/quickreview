@@ -189,8 +189,8 @@ export interface MemForwardDeps {
    * script's own default and env. */
   sshHost?: string;
   /** The OpenViking container the forward execs into (the script's
-   * `--container`): the memory sidecar when `[tui] memory_container` is set,
-   * else `[tui] container`. Absent = the script's own default and env. */
+   * `--container`), as `tuiMemoryContainer` resolves it: the memory sidecar
+   * when `[tui] memory_container` is set, else `[tui] container`. Absent = the script's own default and env. */
   container?: string;
   /** `[openviking] port` — where the engine listens inside that container
    * (the supervisor's `--port`, the sidecar's entrypoint), which the relay
