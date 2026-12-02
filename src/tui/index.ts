@@ -140,12 +140,12 @@ export function tuiHelpMarker(
 /**
  * Where the TUI keeps state of its own — the change register, the deploy
  * ceremony journal and run logs, the evidence sweep's progress, the
- * companion's rollover and alert-policy files: the operator state dir, as for the key-map marker
- * (`tuiHelpMarker`). `<root>/state` for a checkout and the image, where it
- * always was; the state home for an installed package, never inside a
- * package that a root-owned prefix refuses to write and an update replaces
- * (which is also why nothing written there before can be read back: the
- * update that brings this code replaced that directory).
+ * companion's rollover and alert-policy files: the operator state dir, as
+ * for the key-map marker (`tuiHelpMarker`). `<root>/state` for a checkout
+ * and the image, where it always was; the state home for an installed
+ * package, never inside a package that a root-owned prefix refuses to write
+ * and an update replaces (which is also why nothing written there before can
+ * be read back: the update that brings this code replaced that directory).
  *
  * The onboarding wizard's first-run marker is the wizard's, not the TUI's:
  * it is read where the wizard writes it (src/onboard/engine.ts
