@@ -988,7 +988,10 @@ export async function cmdReview(
       dir: claimed.dir,
       key: claimed.key,
       run: async (out) => {
-        code = await cmdReview([...claimed.argv, "--json"], true, {
+        // The arguments `start` recorded are the review's own, `--json`
+        // already taken off by the bin: JSON is this call's `json` flag, and
+        // a `--json` token handed back would be refused as unknown.
+        code = await cmdReview([...claimed.argv], true, {
           out,
           runsDir: join(claimed.dir, "work"),
           ...(io.memory ? { memory: io.memory } : {}),
