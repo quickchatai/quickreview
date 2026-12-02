@@ -97,6 +97,7 @@ import {
   type SkippedLogin,
 } from "../modelroute.js";
 import { keyOnlyCredentials } from "./auth.js";
+import { DEFAULT_HTTP_IDLE_TIMEOUT_MS } from "../pibuiltins.js";
 import { DEFAULT_TOOLS } from "../pidefaulttools.js";
 import type { AgentsFile } from "./port.js";
 import {
@@ -118,9 +119,7 @@ import { inheritingBashOperations, isolatedBashOperations, type ToolIds } from "
 export const UNDICI_GLOBAL_DISPATCHER = Symbol.for("undici.globalDispatcher.1");
 /** Set on globalThis to the dispatcher PiHost itself installed. */
 const INSTALLED_BY_PIHOST = Symbol.for("qcr.pisdk.dispatcher");
-/** The idle timeout the production routes run pi with (bench/aacr/Dockerfile's
- * project settings). pi's own default is five minutes. */
-export const DEFAULT_HTTP_IDLE_TIMEOUT_MS = 120_000;
+export { DEFAULT_HTTP_IDLE_TIMEOUT_MS };
 
 /** What PiHost found, or did, about the process-global HTTP dispatcher.
  *  - installed: pi's dispatcher, installed by a PiHost of this process.
