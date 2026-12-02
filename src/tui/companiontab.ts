@@ -49,8 +49,8 @@ export function companionStarter(deps: {
     }
     await deps.start();
     if (wired || !deps.up()) return;
-    wired = true;
     await deps.wire();
+    wired = true;
   };
   return () => {
     inFlight ??= once().finally(() => {
