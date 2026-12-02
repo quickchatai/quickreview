@@ -28,6 +28,7 @@ import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import {
   preview,
   review,
+  type ResolvedTargetId,
   type ReviewOptions,
   type ReviewRouted,
   type ReviewRuntime,
@@ -328,6 +329,49 @@ describe("review(): the local review as a call", () => {
         expect(stored.join("\n")).toMatch(/"cost_usd":\s*null/);
       },
     );
+
+  // A caller that claimed a target before the run read it (a detached run's
+  // start) is handed the target as resolved, before anything is spent.
+  // MUTATION: drop the `opts.confirmTarget` check in runPipeline
+  // (packages/pi-plugin/src/reviewapi.ts) — the run reviews whatever the
+  // arguments name now, a session starts, and this fails.
+  it(
+    "a target its caller does not confirm ends the run in the caller's words, before any session",
+    { timeout: 30_000 },
+    async () => {
+      const faux = pricedFaux(() => 0.25, { provider: "faux", models: [{ id: "m" }] });
+      const { runtime, created } = fauxRuntime(faux);
+      const opts = options("confirm", runtime);
+      const seen: ResolvedTargetId[] = [];
+      const r = await review(
+        { kind: "branch" },
+        {
+          ...opts,
+          confirmTarget: (t) => {
+            seen.push(t);
+            return "not the target this run claimed";
+          },
+        },
+      );
+      expect(r.exitCode, r.text).toBe(1);
+      expect(r.data).toMatchObject({ ok: false, errors: ["not the target this run claimed"] });
+      expect(created()).toBe(0);
+      expect(seen).toEqual([{ kind: "branch", repo: "local/confirm", branch: "feature" }]);
+      // a diff is handed over as the text the run read
+      const text = "--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1,1 +1,2 @@\n export const a = 1;\n+x\n";
+      seen.length = 0;
+      const d = await review(
+        { kind: "diff", diff: async () => text },
+        { ...opts, confirmTarget: (t) => (seen.push(t), "moved") },
+      );
+      expect(d.exitCode, d.text).toBe(1);
+      expect(seen).toEqual([{ kind: "diff", text }]);
+      expect(created()).toBe(0);
+      // a confirmed target runs on: the preview of one reads it as before
+      const p = await preview({ kind: "branch" }, { ...opts, confirmTarget: () => null });
+      expect(p.exitCode, p.text).toBe(0);
+    },
+  );
 
   it("preview() shows the plan and the price and starts nothing", { timeout: 30_000 }, async () => {
     const faux = pricedFaux(() => 0.25, { provider: "faux", models: [{ id: "m" }] });

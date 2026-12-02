@@ -286,6 +286,11 @@ export interface ReviewCliDeps {
    * PR's scratch repository). `qcr review --preview` is handed the process's
    * SIGINT and SIGTERM through it (`previewStop`). */
   signal?: AbortSignal;
+  /** The check a detached run's driver makes of the target its review
+   * resolved against the one its start locked (src/reviewdetach.ts
+   * `confirmLocked`): a reason ends the run before anything is spent.
+   * Absent: whatever the arguments name now is reviewed. */
+  confirmTarget?: ReviewOptions["confirmTarget"];
 }
 
 /** A preview's SIGINT and SIGTERM, what the home sends when it cancels the
@@ -787,6 +792,7 @@ export async function runReviewCli(
     prepareHost: routed ? routed.prepareHost : prepareHostRun,
     // The debug pi reads its credentials from the env the route was resolved over.
     ...(debug ? { debugRound: (spec: RoundSpec) => deps.debugPi!(spec, deps.models?.env) } : {}),
+    ...(deps.confirmTarget !== undefined ? { confirmTarget: deps.confirmTarget } : {}),
     ...(deps.memory !== undefined ? { memory: deps.memory } : {}),
     destinations,
     ...(cmd.out !== undefined ? { reportFile: resolve(deps.cwd, cmd.out) } : {}),
@@ -882,6 +888,9 @@ export async function cmdReview(
     /** The host-plugin contract the caller reads. Absent: the one this
      * process's `--schema N` named (src/schemaflag.ts), else the code's own. */
     contract?: number;
+    /** A detached run's driver: the target its start locked, which the
+     * review must still resolve to (src/reviewdetach.ts `confirmLocked`). */
+    confirmTarget?: ReviewCliDeps["confirmTarget"];
   } = {},
 ): Promise<number> {
   const contract = io.contract ?? requestedContract();
@@ -911,14 +920,8 @@ export async function cmdReview(
           .replace(/[^0-9]/g, "")
           .slice(0, 14)}-${randomBytes(3).toString("hex")}`,
       liveContainers: () => det.liveContainersFromEnv(process.env),
-      alive: (pid) => {
-        try {
-          process.kill(pid, 0);
-          return true;
-        } catch {
-          return false;
-        }
-      },
+      // the driver's pid, only while it is the process the launch started
+      alive: det.processAlive,
       kill: (pid, sig) => process.kill(-pid, sig),
       identify: (args) => det.identifyTarget(args, process.cwd()),
       launch: (l) =>
@@ -940,22 +943,16 @@ export async function cmdReview(
     });
   }
   if (rest[0] === "--watchdog") {
-    const [, dir, key, pid] = rest;
-    if (!dir || !key || !/^\d+$/.test(pid ?? "")) return 2;
+    // dir, key, pid, and the driver's start when its launch read one
+    const [, dir, key, pid, start] = rest;
+    if (!dir || !key || !/^\d+$/.test(pid ?? "") || rest.length > 5) return 2;
     const det = await import("./reviewdetach.js");
     await det.runWatchdog(
-      { dir, key, pid: Number(pid) },
+      { dir, key, pid: Number(pid), ...(start !== undefined ? { start } : {}) },
       {
         now: Date.now,
         sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
-        alive: (p) => {
-          try {
-            process.kill(p, 0);
-            return true;
-          } catch {
-            return false;
-          }
-        },
+        alive: det.processAlive,
         kill: (pgid, sig) => process.kill(-pgid, sig),
       },
     );
@@ -998,6 +995,9 @@ export async function cmdReview(
           // The contract the run was started under: a review it cannot state
           // is refused before it spends anything.
           ...(claimed.contract !== undefined ? { contract: claimed.contract } : {}),
+          // The target the claim locked: the arguments are read again here,
+          // and one that names another target now is refused.
+          confirmTarget: det.confirmLocked(claimed.key),
         });
         return code;
       },
@@ -1022,6 +1022,9 @@ export async function cmdReview(
           runsDir: join(dir, "work"),
           ...(io.memory ? { memory: io.memory } : {}),
           ...(started !== undefined ? { contract: started } : {}),
+          // The target the start locked: the arguments are read again here,
+          // and one that names another target now is refused.
+          confirmTarget: det.confirmLocked(key),
         });
         return code;
       },
@@ -1174,5 +1177,6 @@ export async function cmdReview(
     memory: loaded.path === null ? null : (io.memory?.(loaded.path) ?? null),
     timeoutMs: 60 * 60_000,
     log: (l) => console.error(l),
+    ...(io.confirmTarget !== undefined ? { confirmTarget: io.confirmTarget } : {}),
   }).finally(() => stop?.release());
 }

@@ -227,6 +227,8 @@ describe("the review family under a contract", () => {
   const preview = (estimate: number | null, basis: string, spec: string | null) => ({
     lenses: ["pass-a"],
     model: spec === null ? null : { spec },
+    alternatives: [],
+    tiers: { light: ":low", standard: ":medium", deep: ":high" },
     price_basis: basis,
     estimate_usd: estimate,
     cap_usd: estimate === null ? 15 : estimate * 2,
@@ -288,6 +290,57 @@ describe("the review family under a contract", () => {
       run_id: "r",
       state: "done",
       result: { schema_version: 1, ...MEASURED_PREVIEW },
+    });
+  });
+
+  // A result an older qcr stored under version 1 (before the preview named its
+  // model, alternatives, tiers and price basis) cannot be stated as version 2,
+  // whose preview requires them; one this build wrote under contract 1 carries
+  // them, and restamps. MUTATION: restamp every payload in toReviewNative
+  // (packages/pi-plugin/src/contract.ts, drop the preview check) — the older
+  // result goes out as version 2 without what version 2 promises, and this fails.
+  it("a result an older qcr stored under version 1 is refused in words for a version-2 reader, never restamped", () => {
+    const old = {
+      schema_version: 1,
+      ok: true,
+      preview: { lenses: ["pass-a"], estimate_usd: 1.5, cap_usd: 3, key: "0123456789abcdef" },
+      findings: {},
+    };
+    const status = { ok: true, run_id: "r1", state: "done", exit_code: 0, result: old };
+    expect(toReviewNative(old)).toBeNull();
+    expect(toReviewNative(status)).toBeNull();
+    for (const contract of [undefined, 2]) {
+      const got = reviewForContract(contract, status);
+      expect(got.refused).toBe(
+        "this review's result was written by an older qcr in review schema 1, and its preview " +
+          "names no model, alternatives, tiers or price_basis, which version 2 states: read it " +
+          "with `qcr --schema 1`",
+      );
+      expect(got.data).toEqual({
+        schema_version: 2,
+        run_id: "r1",
+        state: "done",
+        exit_code: 0,
+        ok: false,
+        errors: [got.refused],
+      });
+      expect(reviewForContract(contract, old).data).toEqual({
+        schema_version: 2,
+        ok: false,
+        errors: [got.refused],
+      });
+    }
+    // a reader on contract 1 reads it as what it is
+    expect(reviewForContract(1, status)).toEqual({
+      data: { schema_version: 1, ...status, result: old },
+      refused: null,
+    });
+    // and a version-1 result this build wrote (a projection of version 2) restamps
+    expect(
+      reviewForContract(2, { ...status, result: { schema_version: 1, ...MEASURED_PREVIEW } }),
+    ).toEqual({
+      data: { schema_version: 2, ...status, result: { schema_version: 2, ...MEASURED_PREVIEW } },
+      refused: null,
     });
   });
 

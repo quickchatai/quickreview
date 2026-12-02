@@ -40,6 +40,7 @@ import {
   identifyTarget,
   launchDetached,
   listRunViews,
+  processAlive,
   runContainer,
   runDetachedVerb,
   runView,
@@ -622,14 +623,8 @@ export function realDetachSeams(o: {
         .toISOString()
         .replace(/[^0-9]/g, "")
         .slice(0, 14)}-${randomBytes(3).toString("hex")}`,
-    alive: (pid) => {
-      try {
-        process.kill(pid, 0);
-        return true;
-      } catch {
-        return false;
-      }
-    },
+    // a run's pid, only while it is the process its launch started
+    alive: processAlive,
     kill: (pid, sig) => process.kill(-pid, sig),
     identify: (args) => identifyTarget(args, o.cwd),
     launch: (l) =>

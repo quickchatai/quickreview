@@ -169,10 +169,10 @@ import {
 import { openReviewStoreIn } from "./reviewstore.js";
 import { prepareReviewHost } from "./reviewhost.js";
 import { postAssembled, type PostGithub, SAVED_POST_FILE, type SavedPost } from "./savedpost.js";
-import type { ReviewTarget } from "./reviewtarget.js";
+import type { ResolvedTargetId, ReviewTarget } from "./reviewtarget.js";
 
 export { postSavedReview, SAVED_POST_FILE, type PostOutcome, type SavedPost } from "./savedpost.js";
-export type { ReviewTarget } from "./reviewtarget.js";
+export type { ResolvedTargetId, ReviewTarget } from "./reviewtarget.js";
 
 /** Who is asking. "laptop" previews the price, asks above the limit (or, on
  * a model with no estimate, once) and stops hard at twice the estimate or at
@@ -318,6 +318,13 @@ export interface ReviewOptions {
   /** Runs the round inside interactive pi instead of on `runtime` (a debug
    * round: no live log, no cap, nothing posted, no destination asked). */
   debugRound?: (spec: RoundSpec) => Promise<OneShotResult>;
+  /** For a caller that claimed the target before this run read it (a detached
+   * run's start locks it by its arguments, and the run reads them again
+   * later): handed the target as the run resolved it, before anything is
+   * spent, it says why that is not the target claimed (a branch checked out
+   * meanwhile, a diff file rewritten), or null. A reason ends the run with it,
+   * in its own words. */
+  confirmTarget?: (resolved: ResolvedTargetId) => string | null;
   /** The install's memory. Absent or null: the review runs without memory
    * and says so once. */
   memory?: ReviewMemoryPort | null;
@@ -748,6 +755,8 @@ async function runPipeline(
   } | null = null;
   let runDir: string;
   let prToken = "";
+  /** A diff target's text, as the run read it. */
+  let diffText: string | undefined;
   const gh = opts.github;
   if (target.kind === "pr") {
     const parsed = parsePrTarget(String(target.pr), {
@@ -793,6 +802,7 @@ async function runPipeline(
       } catch (err) {
         return refuse(1, [err instanceof Error ? err.message : String(err)]);
       }
+      diffText = text;
       resolved = resolveDiff(repoDir, text);
     } else
       resolved =
@@ -810,6 +820,22 @@ async function runPipeline(
   // Resolving the target can take a while (a PR's fetch): a stop that came
   // meanwhile ends a preview as well as a review here.
   if (io.signal?.aborted) return stopped();
+  // The target as resolved is the one the caller claimed, or the run ends
+  // here, before anything is spent on another.
+  if (opts.confirmTarget !== undefined) {
+    const why = opts.confirmTarget(
+      prInfo !== null
+        ? { kind: "pr", repo: prInfo.repo, number: prInfo.number }
+        : target.kind === "diff"
+          ? { kind: "diff", text: diffText ?? "" }
+          : {
+              kind: target.kind === "uncommitted" ? "uncommitted" : "branch",
+              repo: t.repo,
+              branch: t.branch,
+            },
+    );
+    if (why !== null) return refuse(1, [why]);
+  }
   // The first interactive run in a repo asks where results go and keeps the
   // answer for it; a run with no terminal and no default never waits. The
   // answer comes before anything reads the destinations (posting to a PR
