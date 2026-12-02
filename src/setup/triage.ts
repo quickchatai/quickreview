@@ -133,7 +133,7 @@ export function findingTicket(
     "",
     `A whole-repo scan (${(f.lenses?.length ?? 0) > 1 ? `lenses ${f.lenses!.map((l) => `\`${l}\``).join(", ")}` : `lens \`${f.lens}\``}, unit \`${f.unit}\`) reported this at \`${where(f)}\`, ` +
       `first at ${f.first_seen.sha.slice(0, 12)}, last at ${f.last_seen.sha.slice(0, 12)} (${f.seen} scan(s)). ` +
-      "The companion promoted it; a re-scan that no longer reports it closes this ticket with its sha.",
+      "The companion promoted it; a re-scan that reads its unit and no longer reports it closes this ticket with its sha (one that reads the unit unchanged leaves it open).",
     "",
     `- **Severity:** ${f.severity}${f.confidence !== null ? ` (confidence ${f.confidence})` : ""}`,
     `- **Kind:** ${f.kind}`,
@@ -513,12 +513,27 @@ export class ScanTriage {
       filed_at: at,
       closed: null,
     };
-    const saved = this.ports.findings.update(f.fingerprint, (cur) =>
-      settled(cur)
-        ? `it became fixed, or no longer reported, meanwhile — ${filed.ref} was filed; close it by hand`
-        : { ...cur, state: "promoted", ticket },
-    );
-    if (!saved.ok) return saved;
+    let orphaned = false;
+    const saved = this.ports.findings.update(f.fingerprint, (cur) => {
+      if (!settled(cur)) return { ...cur, state: "promoted", ticket };
+      orphaned = true;
+      return `it became fixed, or no longer reported, meanwhile — ${filed.ref} was filed; close it by hand`;
+    });
+    if (!saved.ok) {
+      // A ticket this call created for a finding that settled meanwhile
+      // would be orphaned (no finding points at it, so no scan closes it):
+      // close it now, best effort; the refusal still says when it stays.
+      if (orphaned && filed.existing !== true) {
+        const closed = await this.ports.tracker.close(
+          filed.ref,
+          "Closed at once: the finding settled (fixed or no longer reported) while this ticket was being filed.",
+        );
+        if (closed.ok) {
+          return { ok: false, errors: saved.errors.map((e) => e.replace(/ — .* was filed; close it by hand$/, ` — ${filed.ref} was filed and closed again`)) };
+        }
+      }
+      return saved;
+    }
     return {
       ok: true,
       finding: saved.finding,
