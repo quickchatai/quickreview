@@ -1226,9 +1226,11 @@ describe("the sweep is paced, and held while the daemon is busy", () => {
     )?.[1];
     expect(wiring).toBeDefined();
     expect(wiring).toContain("whyIntervalMs: evidenceWhyIntervalMs(cfg)");
+    // Beside the TUI's other state files: the operator state dir (tuiStatePaths).
     expect(wiring).toContain(
-      'progress: new SweepProgressFile(join(sandboxRoot(), "state", SWEEP_PROGRESS_FILE))',
+      "progress: new SweepProgressFile(join(tuiState.stateDir, SWEEP_PROGRESS_FILE))",
     );
+    expect(index).toContain("const tuiState = tuiStatePaths();");
   });
 });
 

@@ -206,6 +206,7 @@ describe("the native rollover over a host path with an apostrophe, run by a real
     expect(await ro.readConversation(file)).toEqual({
       state: "read",
       text: '{"role":"user","content":"hi"}\n',
+      partial: false,
     });
   });
 });
