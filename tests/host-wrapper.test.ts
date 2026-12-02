@@ -776,7 +776,7 @@ describe("the other verbs", () => {
     const r = rig();
     r.run([], { env: { GITHUB_TOKEN: TOKEN } });
     r.run(["home"]);
-    r.run(["tui", "overseer"]);
+    r.run(["tui", "overseer"], { env: { QCR_NO_COMPANION: "" } });
     const [bare, home, named] = r.calls();
     expect(bare!.slice(bare!.indexOf(IMAGE))).toEqual([IMAGE, "home"]);
     expect(home!.slice(home!.indexOf(IMAGE))).toEqual([IMAGE, "home"]);
@@ -1169,6 +1169,16 @@ describe("the TUI and its companion", () => {
     }
     // the TUI keeps its own state volume as the state home
     expect(envs(r.calls(true)[1]!)).toContain("QCR_STATE_HOME=/opt/qcr/state/home");
+  });
+
+  it("QCR_NO_COMPANION also tells the TUI itself, which would otherwise run its companion pipeline", () => {
+    const r = rig();
+    r.run(["tui"], { env: { QCR_NO_COMPANION: "1" } });
+    const tui = tuiCall(r);
+    expect(tui.slice(tui.indexOf(IMAGE))).toEqual([IMAGE, "tui", "--no-companion"]);
+    r.run(["tui", "--no-companion"], { env: { QCR_NO_COMPANION: "1" } });
+    const again = r.calls(true)[1]!;
+    expect(again.slice(again.indexOf(IMAGE))).toEqual([IMAGE, "tui", "--no-companion"]);
   });
 
   it.each([

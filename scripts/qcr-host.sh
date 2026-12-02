@@ -692,7 +692,12 @@ if [ "$mode" = tui ]; then
   for a in "$@"; do
     [ "$a" != --no-companion ] || companion=0
   done
-  [ -z "${QCR_NO_COMPANION:-}" ] || companion=0
+  if [ -n "${QCR_NO_COMPANION:-}" ]; then
+    # The TUI reads the flag, not the variable: tell it, or it runs its own
+    # companion pipeline against a companion nobody started.
+    [ "$companion" = 0 ] || set -- "$@" --no-companion
+    companion=0
+  fi
 fi
 tui_mounts=''
 tui_volumes=''
