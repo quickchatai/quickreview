@@ -144,6 +144,30 @@ export function commandResultArgv(cfg: TuiConfig, name: string): string[] {
   ];
 }
 
+/** One reading of a command-result probe, shared by every command sender:
+ * `wait` (nothing there yet), `partial` (the daemon writes in place, so a
+ * read can land mid-write: not JSON yet), `malformed` (valid JSON that is not
+ * an object: no receipt), or the receipt object. */
+export type ReceiptRead =
+  | { t: "wait" }
+  | { t: "partial" }
+  | { t: "malformed" }
+  | { t: "receipt"; value: Record<string, unknown> };
+
+export function readReceipt(stdout: string): ReceiptRead {
+  const body = stdout.trim();
+  if (body === "" || body === "pending") return { t: "wait" };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    return { t: "partial" };
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
+    return { t: "malformed" };
+  return { t: "receipt", value: parsed as Record<string, unknown> };
+}
+
 /** The command payload. Built here rather than accepted from a caller, so a
  * malformed or unexpected command cannot be produced by this module at all. */
 export function commandPayload(command: UnwedgeCommand, pr: number): string {
@@ -209,21 +233,14 @@ export class CommandFileSender implements UnwedgeSender {
       await this.sleep(2000);
       const probe = await this.ssh(this.cfg.ssh_host, commandResultArgv(this.cfg, name));
       if (!probe.ok) continue;
-      const body = probe.stdout.trim();
-      if (body === "pending" || body === "") continue;
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(body);
-      } catch {
-        unreadable = true;
-        continue;
-      }
-      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      const read = readReceipt(probe.stdout);
+      if (read.t === "wait") continue;
+      if (read.t === "partial" || read.t === "malformed") {
         unreadable = true;
         continue;
       }
       unreadable = false;
-      const result = parsed as { ok?: unknown; reason?: unknown; cancelled_rounds?: unknown };
+      const result = read.value as { ok?: unknown; reason?: unknown; cancelled_rounds?: unknown };
       if (result.ok === true) {
         const cancelled = Array.isArray(result.cancelled_rounds)
           ? result.cancelled_rounds.length

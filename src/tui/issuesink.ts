@@ -43,6 +43,7 @@ import type { SshRunner } from "./remote.js";
 import {
   commandFileName,
   commandResultArgv,
+  readReceipt,
   commandWriteArgv,
   commandWriteFailure,
   noReceiptReason,
@@ -188,16 +189,14 @@ export class GithubIssueSink implements IssueSink {
       await this.sleep(2000);
       const probe = await this.ssh(this.cfg.ssh_host, commandResultArgv(this.cfg, name));
       if (!probe.ok) continue;
-      const body = probe.stdout.trim();
-      if (body === "pending" || body === "") continue;
-      let result: { ok?: unknown; reason?: unknown; issue?: unknown; duplicate_of?: unknown };
-      try {
-        result = JSON.parse(body) as typeof result;
-      } catch {
-        // A concurrent reader can see the daemon still writing its receipt.
-        continue;
-      }
-      if (typeof result !== "object" || result === null || Array.isArray(result)) continue;
+      const read = readReceipt(probe.stdout);
+      if (read.t !== "receipt") continue; // nothing yet, or the daemon is still writing it
+      const result = read.value as {
+        ok?: unknown;
+        reason?: unknown;
+        issue?: unknown;
+        duplicate_of?: unknown;
+      };
       if (
         result.ok !== true &&
         typeof result.duplicate_of === "number" &&

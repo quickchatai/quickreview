@@ -644,7 +644,7 @@ function returnedState(f: ScanFinding): FindingState {
   return "new";
 }
 
-export { goneDismissal } from "./scanreport.js";
+export { canDismiss, canPromote, goneDismissal } from "./scanreport.js";
 
 /** Is `f` already settled — fixed, or a gone dismissal? A settled finding is
  * out of play until a scan reports it again. */

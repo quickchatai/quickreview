@@ -24,6 +24,7 @@
 // `[ ] < >` step the viewer's streams and rounds only while the draft is empty:
 // once there is text they are text, so a message can contain brackets.
 import { CONTROL_TEXT_MAX } from "../commands.js";
+import { decodeControl, hasPrintable } from "./keys.js";
 import { displayWidth, dropLastGrapheme, sanitizeText, tailCells, truncate } from "./paint.js";
 import { FG, RESET } from "./theme.js";
 
@@ -61,9 +62,6 @@ export interface ViewerInputResult {
 /** The viewer's navigation keys: text once there is a draft. */
 const NAV_KEYS = new Set(["[", "]", "<", ">"]);
 
-/** A byte that is not text: C0, DEL and C1 controls. */
-const PRINTABLE = /[^\x00-\x1f\x7f-\x9f]/;
-
 /**
  * One stdin chunk against the line. `running` is whether a round (or an answer)
  * is running for the PR, which decides what ⏎ is: a steer, or a message.
@@ -80,6 +78,8 @@ export function viewerInputKey(
     next: Partial<ViewerInput>,
     effect: ViewerInputEffect = { t: "none" },
   ): ViewerInputResult => ({ state: { ...state, ...next }, effect, handled: true });
+
+  const control = decodeControl(raw);
 
   // The abort prompt owns the next key: `y` confirms, anything else is "no".
   // A yes reaches only the round that was asked about: one that ended, or was
@@ -101,8 +101,8 @@ export function viewerInputKey(
     return done({ confirmAbort: true, abortRound: round });
   }
   if (raw === "\x1bp") return done({ mayPost: !state.mayPost });
-  if (raw === "\x15" || (raw === "\x1b" && state.text !== "")) return done({ text: "" });
-  if (raw === "\r" || raw === "\n") {
+  if (raw === "\x15" || (control?.kind === "escape" && state.text !== "")) return done({ text: "" });
+  if (control?.kind === "enter") {
     const text = state.text.trim();
     if (text === "") return done({});
     // The toggle is for a message; it resets on every send, so it never rides
@@ -114,7 +114,7 @@ export function viewerInputKey(
         : { t: "send", kind: "message", text, may_post: state.mayPost },
     );
   }
-  if (raw === "\x1b\r" || raw === "\x1b\n") {
+  if (control?.kind === "alt-enter") {
     const text = state.text.trim();
     if (!running)
       return done(
@@ -125,14 +125,14 @@ export function viewerInputKey(
     return done({ text: "", mayPost: false }, { t: "send", kind: "follow-up", text });
   }
   // One character as the operator sees it: a grapheme cluster, not a code point.
-  if (raw === "\x7f" || raw === "\b") return done({ text: dropLastGrapheme(state.text) });
+  if (control?.kind === "backspace") return done({ text: dropLastGrapheme(state.text) });
   if (state.text === "" && NAV_KEYS.has(raw))
     return { state, effect: { t: "none" }, handled: false };
   // Text: one key or a paste. Newlines become spaces (the line is one line);
   // every other control byte, and any escape sequence, is not text. A chunk is
   // text when it holds anything printable, wherever that starts: a paste may
   // open with a tab or a newline. A lone control key is not text.
-  if (!raw.includes("\x1b") && PRINTABLE.test(raw)) {
+  if (!raw.includes("\x1b") && hasPrintable(raw)) {
     const add = sanitizeText(raw).replace(/\n/g, " ");
     return done({ text: (state.text + add).slice(0, CONTROL_TEXT_MAX) });
   }

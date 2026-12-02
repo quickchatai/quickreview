@@ -23,7 +23,7 @@ import {
   SSH_ROUTE_FAILURE,
 } from "../ssh-observation.js";
 import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import type { TuiConfig } from "../config.js";
 import { masterCheckArgv } from "./connect.js";
@@ -419,14 +419,28 @@ export function expandHome(path: string, home: string): string {
   return path.startsWith("~/") ? `${home}/${path.slice(2)}` : path;
 }
 
+/** Does the directory hold a unix socket? (An unreadable directory: no.) */
+export function dirHoldsSocket(dir: string): boolean {
+  try {
+    return readdirSync(dir, { withFileTypes: true }).some((e) => e.isSocket());
+  } catch {
+    return false;
+  }
+}
+
 /** True when SOMETHING is multiplexing at that path. An unexpandable token
- * (`%C`) leaves a path we cannot stat, so fall back to its directory rather
- * than reporting "no control socket", which is a different claim. */
-export function controlSocketPresent(path: string, exists: (p: string) => boolean): boolean {
+ * (`%C`) leaves a path we cannot stat, so fall back to its directory — which
+ * must exist AND hold a socket: a bare directory is not a control socket, so
+ * a wedged master is never diagnosed from it. */
+export function controlSocketPresent(
+  path: string,
+  exists: (p: string) => boolean,
+  hasSocketIn: (dir: string) => boolean = dirHoldsSocket,
+): boolean {
   if (path === "") return false;
   if (!/%[a-zA-Z]/.test(path)) return exists(path);
   const dir = path.slice(0, path.lastIndexOf("/"));
-  return dir !== "" && exists(dir);
+  return dir !== "" && exists(dir) && hasSocketIn(dir);
 }
 
 /** `ssh -G <host>` output → the fields the triage uses. */
@@ -472,6 +486,8 @@ export function parseAgentList(res: ProbeResult): AgentProbe {
 export interface TriageDeps {
   run?: ProbeRunner;
   exists?: (path: string) => boolean;
+  /** Does this directory hold a unix socket (the unresolved-ControlPath fallback). */
+  hasSocketIn?: (dir: string) => boolean;
   home?: string;
   /** The compose project directory, for the local route's remedy line. */
   projectDir?: string;
@@ -684,7 +700,7 @@ export async function triageConnection(
     host,
     masterAlive,
     ...(controlPath ? { controlPath } : {}),
-    controlSocketExists: controlSocketPresent(controlPath, exists),
+    controlSocketExists: controlSocketPresent(controlPath, exists, deps.hasSocketIn),
     identityFiles,
     ...(identity ? { identity } : {}),
     ...(identityFingerprint ? { identityFingerprint } : {}),

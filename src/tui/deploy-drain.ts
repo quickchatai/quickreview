@@ -6,6 +6,7 @@ import { randomUUID } from "node:crypto";
 import type { TuiConfig } from "../config.js";
 import {
   commandResultArgv,
+  readReceipt,
   commandWriteArgv,
   commandWriteFailure,
   noReceiptReason,
@@ -96,9 +97,9 @@ export class CommandDrainSender implements DeployDrainSender {
       await this.sleep(2000);
       const probe = await this.ssh(this.cfg.ssh_host, commandResultArgv(this.cfg, name));
       if (!probe.ok) continue;
-      const body = probe.stdout.trim();
-      if (body === "" || body === "pending") continue;
-      let value: {
+      const read = readReceipt(probe.stdout);
+      if (read.t !== "receipt") continue; // nothing yet, or the daemon is still writing it
+      const value = read.value as {
         ok?: unknown;
         reason?: unknown;
         draining?: unknown;
@@ -108,14 +109,6 @@ export class CommandDrainSender implements DeployDrainSender {
         expires_at?: unknown;
         hold?: unknown;
       };
-      try {
-        value = JSON.parse(body) as typeof value;
-      } catch {
-        // A concurrent reader can see the daemon still writing its receipt.
-        continue;
-      }
-      // Valid JSON that is not an object (null, an array, a number) is no receipt: read again.
-      if (typeof value !== "object" || value === null || Array.isArray(value)) continue;
       if (value.ok !== true)
         return { ok: false, reason: resultReason(value.reason, "no reason given") };
       if (value.draining !== on)

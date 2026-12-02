@@ -34,6 +34,7 @@ import {
 import type { SshRunner } from "./remote.js";
 import {
   commandResultArgv,
+  readReceipt,
   commandWriteArgv,
   commandWriteFailure,
   noReceiptReason,
@@ -112,19 +113,13 @@ export class ArchiveOpSender {
       await this.sleep(2000);
       const probe = await this.ssh(this.cfg.ssh_host, commandResultArgv(this.cfg, name));
       if (!probe.ok) continue;
-      const body = probe.stdout.trim();
-      if (body === "" || body === "pending") continue;
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(body);
-      } catch {
-        // A concurrent reader can see the daemon still writing its receipt.
-        continue;
-      }
-      // Valid JSON is not yet a receipt: anything but an object is unreadable.
-      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
-        return { ok: false, reason: "unreadable daemon result" };
-      const v = parsed as Record<string, unknown>;
+      const read = readReceipt(probe.stdout);
+      if (read.t === "wait") continue;
+      // A mid-write read (not JSON yet) is read again; valid JSON that is
+      // not an object is no receipt and says so.
+      if (read.t === "partial") continue;
+      if (read.t === "malformed") return { ok: false, reason: "unreadable daemon result" };
+      const v = read.value;
       const issuer =
         v["issuer"] === "operator" || v["issuer"] === "session" ? v["issuer"] : undefined;
       if (v["ok"] !== true)

@@ -24,6 +24,7 @@ import type { SshRunner } from "./remote.js";
 import {
   commandFileName,
   commandResultArgv,
+  readReceipt,
   commandWriteArgv,
   commandWriteFailure,
   resultReason,
@@ -159,21 +160,14 @@ export class LiveControlSender implements ControlSender, CommandSender {
       await this.sleep(POLL_MS);
       const probe = await this.ssh(this.cfg.ssh_host, commandResultArgv(this.cfg, name));
       if (!probe.ok) continue;
-      const body = probe.stdout.trim();
-      if (body === "pending" || body === "") continue;
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(body);
-      } catch {
+      const read = readReceipt(probe.stdout);
+      if (read.t === "wait") continue;
+      if (read.t === "partial" || read.t === "malformed") {
         unreadable = true; // the daemon writes in place: a read can land mid-write
         continue;
       }
-      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-        unreadable = true;
-        continue;
-      }
       unreadable = false;
-      const result = parsed as { ok?: unknown; reason?: unknown; ack?: unknown };
+      const result = read.value as { ok?: unknown; reason?: unknown; ack?: unknown };
       if (result.ok === true)
         return result.ack === "queued"
           ? say("queued", `⧗ ${what} queued — the session has it`)

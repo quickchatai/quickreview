@@ -19,6 +19,7 @@ import type { TuiConfig } from "../config.js";
 import type { SshRunner } from "./remote.js";
 import {
   commandResultArgv,
+  readReceipt,
   commandWriteArgv,
   commandWriteFailure,
   noReceiptReason,
@@ -99,16 +100,9 @@ export class PrLeverSender {
       await this.sleep(2000);
       const probe = await this.ssh(this.cfg.ssh_host, commandResultArgv(this.cfg, name));
       if (!probe.ok) continue;
-      const body = probe.stdout.trim();
-      if (body === "" || body === "pending") continue;
-      let v: Record<string, unknown>;
-      try {
-        v = JSON.parse(body) as Record<string, unknown>;
-      } catch {
-        // A concurrent reader can see the daemon still writing its receipt.
-        continue;
-      }
-      if (typeof v !== "object" || v === null || Array.isArray(v)) continue;
+      const read = readReceipt(probe.stdout);
+      if (read.t !== "receipt") continue; // nothing yet, or the daemon is still writing it
+      const v = read.value;
       const issuer =
         v["issuer"] === "operator" || v["issuer"] === "session" ? v["issuer"] : undefined;
       if (v["ok"] !== true)

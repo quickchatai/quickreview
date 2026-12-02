@@ -62,6 +62,16 @@ export const DISMISS_REASON_MAX = 500;
 export const goneDismissal = (f: Pick<ScanFinding, "state" | "unreported">): boolean =>
   f.state === "dismissed" && f.unreported != null;
 
+/** A finding a dismissal applies to: new, or already dismissed (a dismissal
+ * may be re-worded). One rule for triage and the TUI. */
+export const canDismiss = (f: Pick<ScanFinding, "state">): boolean =>
+  f.state === "new" || f.state === "dismissed";
+
+/** A finding a promotion applies to: new, or a dismissal still reported (a
+ * gone dismissal is out of play). One rule for triage and the TUI. */
+export const canPromote = (f: Pick<ScanFinding, "state" | "unreported">): boolean =>
+  f.state === "new" || (f.state === "dismissed" && !goneDismissal(f));
+
 /** A finding's tier as stored — `unknown` when it carries none. */
 export function validityOf(f: { validity?: Validity | null }): ValidityView {
   return f.validity !== undefined &&
