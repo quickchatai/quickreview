@@ -25,6 +25,7 @@ import {
 } from "@quickchatai/pi-quickreview/src/identity.js";
 import type { Config } from "./config.js";
 import type { SearchIssueItem } from "./github.js";
+import { isFeedbackBody } from "./feedback.js";
 import { mapPool } from "./mappool.js";
 import type { FeedbackSignalRow, RoundRow } from "./state.js";
 
@@ -200,7 +201,7 @@ function humanReviewer(
 /** Pure: one PR's reviews → the human comments the digest keeps. */
 export function humanCommentsOf(pr: PrReviews, cfg: Config): HumanComment[] {
   const out: HumanComment[] = [];
-  const keep = (body: string): boolean => body.trim() !== "" && !/^\s*\[feedback\]/i.test(body);
+  const keep = (body: string): boolean => body.trim() !== "" && !isFeedbackBody(body);
   for (const r of pr.reviews) {
     const reviewer = humanReviewer(r.author, pr, cfg, r.body);
     if (reviewer !== null && keep(r.body)) {
