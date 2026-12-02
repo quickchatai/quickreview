@@ -920,8 +920,10 @@ describe("the model's tools run as another uid", () => {
 
   it("the engine's launch: setpriv to the tool uid, no capabilities, no new privileges", () => {
     const env = { QCR_TOOL_UID: "65534", QCR_TOOL_GID: "1000" };
-    expect(toolIsolation("pi", ["-p", "--mode", "json"], env)).toEqual({
-      bin: "setpriv",
+    expect(
+      toolIsolation("pi", ["-p", "--mode", "json"], env, (p) => p === "/usr/bin/setpriv"),
+    ).toEqual({
+      bin: "/usr/bin/setpriv",
       isolated: true,
       argv: [
         "--reuid=65534",

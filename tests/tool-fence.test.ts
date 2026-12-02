@@ -4,6 +4,7 @@
 // dir, not even through a link its own bash planted in the worktree.
 import { spawnSync } from "node:child_process";
 import {
+  chmodSync,
   closeSync,
   mkdirSync,
   mkdtempSync,
@@ -62,6 +63,29 @@ describe("the fence on paths", () => {
     expect(() => fence.checkTree(agent)).toThrow(ToolFenceError);
     expect(() => fence.checkTree(work)).not.toThrow();
   });
+
+  it.skipIf(process.getuid?.() === 0)(
+    "refuses a path it cannot resolve, and says so rather than naming a fenced path",
+    () => {
+      // MUTATION: throw new ToolFenceError(path) with no reason in resolvedForFence — this fails
+      const fence = createToolFence({ dirs: [agent] });
+      const locked = join(dir, "locked");
+      mkdirSync(join(locked, "in"), { recursive: true });
+      writeFileSync(join(locked, "in", "f"), "x");
+      chmodSync(locked, 0o000);
+      try {
+        for (const check of [
+          () => fence.check(join(locked, "in", "f")),
+          () => fence.checkWrite(join(locked, "in", "f")),
+          () => fence.checkTree(join(locked, "in")),
+        ])
+          expect(check).toThrow(/could not be resolved.*EACCES/);
+        expect(() => fence.check(agent)).toThrow(/leads into a fenced path/);
+      } finally {
+        chmodSync(locked, 0o755);
+      }
+    },
+  );
 
   it("refuses /proc, /run/qcr-in and the agent dir, as given", () => {
     const fence = createToolFence({ dirs: [agent] });
