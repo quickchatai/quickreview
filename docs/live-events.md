@@ -83,7 +83,10 @@ status` carries both, and the plugin reads the same projection through
   port's `subscribe(listener, {updates: true})` is how the writer hears the
   update events the ordinary stream leaves out.
 - `createLensRunner` takes `live: (id, agent) => LiveSink` and logs each pass to
-  `lens-<id>.jsonl`.
+  `lens-<id>.jsonl`. The bot's round worker (`src/botworker.ts`) gives its
+  runner one (`lensLiveSinks`, `packages/pi-plugin/src/engine/livewire.ts`), so
+  the board's transcript viewer finds a log for every pass the main log names;
+  a one-shot `qcr review` writes the main log only.
 - `qcr review status` projects the latest round to show which lenses run, what
   each is doing and what the parent is doing, before the stage record exists.
 - `qcr live [RUN_ID|DIR] [--lens ID] [--round N] [--follow] [--json]` prints the

@@ -98,6 +98,7 @@ import {
 } from "@quickchatai/pi-quickreview/src/engine/lens/wave.js";
 import type { LensRun } from "@quickchatai/pi-quickreview/src/engine/lens/runlens.js";
 import { stopLiveSessions } from "@quickchatai/pi-quickreview/src/engine/livesessions.js";
+import { lensLiveSinks, type RoundLive } from "@quickchatai/pi-quickreview/src/engine/livewire.js";
 import {
   LENS_LEDGER_FILE,
   LENS_SESSIONS_DIR,
@@ -1085,6 +1086,10 @@ async function openSession(
   if (answer) return openAnswerSession(host, spec, env, marker, deps, log, answer);
   const round = spec.round_no ?? 0;
   const lensDir = lensDirOf(spec);
+  const live: RoundLive | undefined =
+    spec.round_no !== null
+      ? { root: spec.root, key: spec.session, round: spec.round_no }
+      : undefined;
   const lensSpec: SessionSpec = {
     ...sessionSpecOf(spec, {}),
     env: { ...spec.env, PI_CODING_AGENT_DIR: spec.agent_dir },
@@ -1102,6 +1107,15 @@ async function openSession(
       permitPort,
       ledgerPath: lensLedgerOf(spec),
       sessionsDir: join(lensDir, LENS_SESSIONS_DIR),
+      // Each pass's own LiveEvent log beside the main one: the board's viewer
+      // lists the round's lens logs, and a pass without one has no transcript.
+      ...(live
+        ? {
+            live: lensLiveSinks(live, { pr: spec.pr, session: spec.session }, spec.env, (m) =>
+              log(`botworker: ${m}`),
+            ),
+          }
+        : {}),
       ...(base.cache && pack ? { cache: { ...base.cache, pack } } : {}),
     },
     wave,
@@ -1110,9 +1124,7 @@ async function openSession(
   const runtime = botSdkRuntime(host, {
     lens: tools,
     processEnv: env,
-    ...(spec.round_no !== null
-      ? { live: { root: spec.root, key: spec.session, round: spec.round_no } }
-      : {}),
+    ...(live ? { live } : {}),
     warn: (m) => log(`botworker: ${m}`),
     ...(deps.openViking ? { openViking: deps.openViking } : {}),
   });

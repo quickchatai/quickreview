@@ -56,7 +56,11 @@ import {
   isProviderTransient,
   providerFailureKind,
 } from "../src/providerfailure.js";
-import { LIVE_MAIN_FILE, liveRoundDir } from "@quickchatai/pi-quickreview/src/live/events.js";
+import {
+  LIVE_MAIN_FILE,
+  liveRoundDir,
+  readLiveEvents,
+} from "@quickchatai/pi-quickreview/src/live/events.js";
 import { DISABLED_REFRESH } from "@quickchatai/pi-quickreview/src/engine/auth.js";
 import { getBuiltinModels } from "@earendil-works/pi-ai/providers/all";
 import { PiHost, type PiHostOptions } from "@quickchatai/pi-quickreview/src/engine/pisdk.js";
@@ -70,6 +74,10 @@ import { TranscriptIndex } from "../src/transcriptindex.js";
 import { sessionCommandMarker } from "@quickchatai/pi-quickreview/src/session-command.js";
 import { newestSessionFile } from "../src/sessionjsonl.js";
 import { ROUTABLE_FAUX_MODEL, pricedFaux, routableFaux } from "./helpers/priced-faux.js";
+import { TUI_DEFAULTS } from "../src/config.js";
+import { stripAnsi } from "../src/tui/paint.js";
+import { TranscriptViewer } from "../src/tui/viewer.js";
+import { stateDirRunner } from "./helpers/live-state-runner.js";
 import { useOfflineGuard } from "./pi-canary/harness.js";
 import {
   FakeDaemon,
@@ -580,6 +588,46 @@ describe("the planned wave and the lens JSONLs", () => {
     expect(measured.usage?.cost_usd).toBeCloseTo(1.0, 9); // main: 2 messages, the passes: 1 each
     const reported = daemon.of("done")[0]!.body["total_usd"] as number;
     expect(reported).toBeCloseTo(measured.usage!.cost_usd!, 9);
+  });
+
+  it("logs each pass to the round's lens-<id>.jsonl, which the board's viewer steps onto", async () => {
+    // 6b9f94a0543c: the viewer lists a round's lens logs, so the worker writes them.
+    faux = pricedFaux(() => 0.25);
+    writeTasks(world, 1, ["pass-a", "pass-b"]);
+    const { code } = await round(
+      "ORDER\n",
+      script([tool("lens_wave"), say("wave collected")], {
+        lens: { "pass-a": [say("a: nothing found")], "pass-b": [say("b: nothing found")] },
+      }),
+      { planned_wave: true },
+    );
+    expect(code).toBe(EXIT.ok);
+    const dir = liveRoundDir(world.root, SESSION, 1);
+    // MUTATION: drop `live` from the worker's lens runner config — no lens log, red
+    const logs = readdirSync(dir).filter((f) => /^lens-.+\.jsonl$/.test(f));
+    expect(logs).toHaveLength(2);
+    // Each is the log of a run the main log's lens results name, under the PR's key.
+    const named = readLiveEvents(join(dir, LIVE_MAIN_FILE)).events.flatMap((e) =>
+      e.type === "tool_update" || e.type === "tool_end" ? e.results.flatMap((r) => r.id ?? []) : [],
+    );
+    for (const f of logs) {
+      const head = readLiveEvents(join(dir, f)).events[0];
+      expect(head).toMatchObject({ type: "session_start", stream: "lens", key: SESSION, round: 1 });
+      expect(named).toContain(head?.type === "session_start" ? head.lens_id : undefined);
+    }
+    // The board's transcript viewer, over the same state dir, shows both passes.
+    const viewer = new TranscriptViewer(TUI_DEFAULTS, stateDirRunner(world.root).ssh, () => {}, 0);
+    viewer.setViewport({ cols: 120, rows: 40 });
+    await viewer.refresh(7);
+    expect(viewer.view(7)!.viewer).toMatchObject({ round: 1, streams: 3 });
+    const said: string[] = [];
+    for (const _ of logs) {
+      viewer.stepStream(7, 1);
+      await viewer.refresh(7);
+      said.push(...viewer.view(7)!.lines.map((l) => stripAnsi(l)));
+    }
+    expect(said.join("\n")).toContain("a: nothing found");
+    expect(said.join("\n")).toContain("b: nothing found");
   });
 
   it("without the planned wave the order tells the session to launch it itself", async () => {

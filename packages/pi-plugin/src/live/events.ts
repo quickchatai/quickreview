@@ -1,7 +1,7 @@
 // LiveEvent v1: the one event log a viewer reads, whatever hosts the session.
 //
-// A host (the one-shot engine today; a bot round worker later) appends one JSON
-// line per event to
+// A host (the one-shot engine, the bot's round worker) appends one JSON line
+// per event to
 //
 //   state/live/<key>/r<round>/main.jsonl          the round's main session
 //   state/live/<key>/r<round>/lens-<id>.jsonl     one lens session
