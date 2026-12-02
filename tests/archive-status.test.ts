@@ -1,4 +1,4 @@
-// status.json `archive` (docs/archiving.md §11): the block's
+// status.json `archive`: the block's
 // backlog is NULL until the first plan completes (never 0); the total reader
 // answers absent / unreadable / read and never throws; `qcr status` prints the
 // line every time; the daemon publishes the block through its injected cached

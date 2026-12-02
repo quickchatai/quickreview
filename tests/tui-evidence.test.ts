@@ -1328,12 +1328,12 @@ describe("a round that finished during a hold is a backfill", () => {
   });
 });
 
-// The archive fallback (docs/archiving.md §4, §14). A round copied after its
+// The archive fallback. A round copied after its
 // PR's files were archived finds them in archive/pr-<n>/:
-//   (5) with the live transcript missing and the archive .gz present, the
-//       transcript role resolves to the archive and the manifest records it;
-//       a role found only inside a bundle is recorded as `archived` with its
-//       pointer — never `missing`.
+//   - with the live transcript missing and the archive .gz present, the
+//     transcript role resolves to the archive and the manifest records it;
+//     a role found only inside a bundle is recorded as `archived` with its
+//     pointer — never `missing`.
 describe("the archive fallback", () => {
   let dir: string;
   let store: EvidenceStore;

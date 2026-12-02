@@ -1,13 +1,13 @@
-// Restore (docs/archiving.md §8.2–§8.4):
+// Restore:
 //
-//   (6) a slow restore makes a birth await it; a failing restore raises the
-//       `archive_restore_failed` wake, the birth goes ahead and the receipt
-//       guard stays armed; the restore is idempotent; a re-archive after a
-//       re-close REUSES the archived copies (no recompress) and the manifest
-//       only appends. Plus: the tick restores a reopened PR first, even while
-//       draining; a birth never waits past the bound; the transcripts and the
-//       payloads come back with their original bytes and mtimes, and nothing
-//       else returns to a live path.
+//   - a slow restore makes a birth await it; a failing restore raises the
+//     `archive_restore_failed` wake, the birth goes ahead and the receipt
+//     guard stays armed; the restore is idempotent; a re-archive after a
+//     re-close REUSES the archived copies (no recompress) and the manifest
+//     only appends. Plus: the tick restores a reopened PR first, even while
+//     draining; a birth never waits past the bound; the transcripts and the
+//     payloads come back with their original bytes and mtimes, and nothing
+//     else returns to a live path.
 //
 // Plus what keeps a restore honest: a gzip that decompresses to the wrong
 // bytes, or a manifest gone missing beside archived files, is a failure
@@ -103,7 +103,7 @@ const corruptSecondTranscript = (f: PrFixture): void =>
 const restoreWakes = (f: PrFixture): number =>
   f.store.anomalies().filter((x) => x.kind === "archive_restore_failed").length;
 
-describe("restore before birth (acceptance 6)", () => {
+describe("restore before birth", () => {
   it(
     "a slow restore makes the birth await it — the session is born only once the files are back",
     { timeout: HEAVY_TIMEOUT_MS },
@@ -538,7 +538,7 @@ describe("restore before birth (acceptance 6)", () => {
   });
 });
 
-describe("the tick restores first (§8.3)", () => {
+describe("the tick restores first", () => {
   it(
     "a PR reopened while nothing was born is restored by the next tick — even while draining",
     { timeout: HEAVY_TIMEOUT_MS },
@@ -556,7 +556,7 @@ describe("the tick restores first (§8.3)", () => {
   );
 });
 
-describe("the tick's restores obey every hold but the drain (§10)", () => {
+describe("the tick's restores obey every hold but the drain", () => {
   it(
     "a stalled loop holds the tick's restores; once it clears, the next tick restores",
     { timeout: HEAVY_TIMEOUT_MS },
@@ -620,7 +620,7 @@ describe("the tick's restores obey every hold but the drain (§10)", () => {
   );
 });
 
-describe("a restore never waits for a whole worker-log sweep (§10)", () => {
+describe("a restore never waits for a whole worker-log sweep", () => {
   it(
     "a birth's restore queued during the sweep is served at the sweep's next file boundary; the partial sweep is not published",
     { timeout: HEAVY_TIMEOUT_MS },
@@ -668,7 +668,7 @@ describe("a restore never waits for a whole worker-log sweep (§10)", () => {
   );
 });
 
-describe("a restore's own crash safety (§7.6, §8.2)", () => {
+describe("a restore's own crash safety", () => {
   it(
     "a crash between a file's .restore-partial and its rename: the next start removes the stray, then the restore completes",
     { timeout: HEAVY_TIMEOUT_MS },
@@ -744,7 +744,7 @@ describe("a restore's own crash safety (§7.6, §8.2)", () => {
   );
 });
 
-describe("idempotent, and a re-archive reuses (acceptance 6)", () => {
+describe("idempotent, and a re-archive reuses", () => {
   it(
     "restoring twice changes nothing the second time; files already present are left alone",
     { timeout: HEAVY_TIMEOUT_MS },
@@ -1109,7 +1109,7 @@ describe("a restore cut short, then a re-close: nothing is compressed twice (reh
   );
 });
 
-describe("a restore has priority over a running pass (§8.3)", () => {
+describe("a restore has priority over a running pass", () => {
   it("the strict mutex serves a priority waiter before every ordinary one", async () => {
     const m = new StrictMutex();
     const order: string[] = [];
@@ -1178,7 +1178,7 @@ describe("a restore has priority over a running pass (§8.3)", () => {
   );
 });
 
-describe("the tick's restores yield to a priority restore (§8.3)", () => {
+describe("the tick's restores yield to a priority restore", () => {
   it(
     "a birth's restore queued during the tick's restores runs next; the remaining reopened PRs wait for the next tick",
     { timeout: HEAVY_TIMEOUT_MS },

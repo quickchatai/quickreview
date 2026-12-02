@@ -1,4 +1,4 @@
-// The identity-checked unlink (docs/archiving.md §7.3): a source is removed
+// The identity-checked unlink: a source is removed
 // only while it is still the file that was archived. Anything else at the
 // path — another file, a directory, a link — is "changed" and stays; only a
 // path that no longer exists is "gone".

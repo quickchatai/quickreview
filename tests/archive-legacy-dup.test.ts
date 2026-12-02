@@ -1,9 +1,9 @@
-// The legacy `archive/pr-<n>/session.jsonl` copies (docs/
-// archiving.md §7.5, acceptance 7). `archiveSession` copied the newest JSONL
-// there at close — before the tmux kill, so it can be a strict byte-prefix of
-// the transcript. Once that transcript is archived and verified, a copy equal
-// to it, or to a prefix of it, is a PROVEN duplicate: removed, with a
-// `duplicate_removed` manifest entry. Anything else is gzipped and kept.
+// The legacy `archive/pr-<n>/session.jsonl` copies. `archiveSession` copied
+// the newest JSONL there at close — before the tmux kill, so it can be a
+// strict byte-prefix of the transcript. Once that transcript is archived and
+// verified, a copy equal to it, or to a prefix of it, is a PROVEN duplicate:
+// removed, with a `duplicate_removed` manifest entry. Anything else is gzipped
+// and kept.
 import { appendFileSync, existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
@@ -60,7 +60,7 @@ async function tick(f: PrFixture): Promise<ReturnType<ReturnType<typeof onArchiv
   }
 }
 
-describe("legacy session.jsonl (acceptance 7)", () => {
+describe("legacy session.jsonl", () => {
   it(
     "equal to the transcript meta.json names: removed, a duplicate_removed entry (exact)",
     { timeout: HEAVY_TIMEOUT_MS },

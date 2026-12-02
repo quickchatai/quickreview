@@ -1,8 +1,8 @@
-// The stores that belong to no PR (docs/archiving.md §5, §7.5):
+// The stores that belong to no PR:
 //
-//   (4) The current overseer file is never archived; non-current files are
-//       (into archive/overseer/transcripts/, named by their own file names);
-//       two rotations on the same date never overwrite each other.
+//   - The current overseer file is never archived; non-current files are
+//     (into archive/overseer/transcripts/, named by their own file names);
+//     two rotations on the same date never overwrite each other.
 //
 // Plus the overseer's legacy archive/overseer/<date>/session.jsonl copies:
 // removed only as a verified exact or byte-prefix duplicate of the
@@ -97,7 +97,7 @@ const mark = (f: PrFixture, name: string): unknown =>
       { value: unknown } | undefined
   )?.value;
 
-describe("the overseer store (acceptance 4)", () => {
+describe("the overseer store", () => {
   it(
     "the CURRENT file is never archived; every non-current one is, by its own name",
     { timeout: HEAVY_TIMEOUT_MS },
@@ -199,7 +199,7 @@ describe("the overseer store (acceptance 4)", () => {
   });
 });
 
-describe("the overseer's legacy rotation copies (§7.5)", () => {
+describe("the overseer's legacy rotation copies", () => {
   it.each(["duplicate_recorded", "duplicate_unlinked"])(
     "a crash at %s preserves one duplicate receipt and counts only the unlink",
     async (cut) => {
@@ -600,7 +600,7 @@ describe("pi's global session store", () => {
   });
 });
 
-describe("the plan measures the stores (§13: before anyone flips to `on`)", () => {
+describe("the plan measures the stores (before anyone flips to `on`)", () => {
   it("what is there and what a pass would move — movable UNKNOWN when the birth is not visible", async () => {
     const f = root();
     put(f.root, `${OV}/old.jsonl`, "x".repeat(100), BORN - 3 * DAY);

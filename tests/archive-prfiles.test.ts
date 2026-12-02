@@ -1,16 +1,16 @@
-// Per-PR file archiving (docs/archiving.md §7) over a real temp
+// Per-PR file archiving over a real temp
 // root, through the real archiver in mode `on`:
 //
-//   (1) the happy path: three transcripts become gzips whose bytes and mtimes
-//       are the originals', one bundle holds one verified record per small
-//       file (the ledger snapshotted, a payload deduped with same_as, binary
-//       bytes as base64), the manifest records it all, the live sources and
-//       the emptied dirs are gone — and ledger.md, meta.json and the live
-//       ledger are untouched;
-//   (2) every eligibility clause holds the PR with its reason, nothing moved;
-//   (9) the synchronous parts grow linearly with the PRs, and the work yields
-//       per file and per chunk;
-//  (10) the fences: no pi/session strings, no memory imports.
+//   - the happy path: three transcripts become gzips whose bytes and mtimes
+//     are the originals', one bundle holds one verified record per small
+//     file (the ledger snapshotted, a payload deduped with same_as, binary
+//     bytes as base64), the manifest records it all, the live sources and
+//     the emptied dirs are gone — and ledger.md, meta.json and the live
+//     ledger are untouched;
+//   - every eligibility clause holds the PR with its reason, nothing moved;
+//   - the synchronous parts grow linearly with the PRs, and the work yields
+//     per file and per chunk;
+//   - the fences: no pi/session strings, no memory imports.
 import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import type { Dirent } from "node:fs";
@@ -69,7 +69,7 @@ function treeState(root: string): Map<string, string> {
   return out;
 }
 
-describe("the happy path (acceptance 1)", () => {
+describe("the happy path", () => {
   it(
     "a PR closed 15 days: transcripts gzipped with their mtimes, one verified bundle, sources and emptied dirs gone, the ledgers untouched",
     { timeout: HEAVY_TIMEOUT_MS },
@@ -267,7 +267,7 @@ describe("the happy path (acceptance 1)", () => {
   );
 });
 
-describe("nothing is touched while a clause holds the PR (acceptance 2)", () => {
+describe("nothing is touched while a clause holds the PR", () => {
   const cases: Array<{
     reason: string;
     setup: (f: PrFixture) => void;
@@ -448,7 +448,7 @@ describe("the file phase says why it stopped", () => {
   );
 });
 
-describe("linear, and never one long span (acceptance 9)", () => {
+describe("linear, and never one long span", () => {
   /** A fake listing: `n` PR dirs plus noise. */
   function entries(n: number): Dirent[] {
     const out: Dirent[] = [];
@@ -575,7 +575,7 @@ describe("linear, and never one long span (acceptance 9)", () => {
   );
 });
 
-describe("fences (acceptance 10)", () => {
+describe("fences", () => {
   const dir = join(import.meta.dirname, "..", "src", "archive");
   const sources = readdirSync(dir)
     .filter((n) => n.endsWith(".ts"))

@@ -1,18 +1,17 @@
-// The per-file protocol under crash injection and interference
-// (docs/archiving.md §7.3, §7.4, §7.6):
+// The per-file protocol under crash injection and interference:
 //
-//   (3) a crash after each step — a partial written, a gzip renamed, a
-//       manifest entry appended, k of n unlinks done — for a transcript and
-//       for the bundle: the next start converges with no lost byte, no
-//       duplicate gzip and no orphaned `.partial`;
-//   (4) a byte flipped in the `.partial` (a transcript's or the bundle's)
-//       keeps the source and counts a verify failure; a source appended to
-//       mid-copy — or changed after its copy was recorded, right before its
-//       unlink — is kept and archived as a new entry by the next pass; a
-//       registry flip to tracked, a worker come alive or a wake dropped
-//       before the unlink phase means zero unlinks.
+//   - a crash after each step — a partial written, a gzip renamed, a
+//     manifest entry appended, k of n unlinks done — for a transcript and
+//     for the bundle: the next start converges with no lost byte, no
+//     duplicate gzip and no orphaned `.partial`;
+//   - a byte flipped in the `.partial` (a transcript's or the bundle's)
+//     keeps the source and counts a verify failure; a source appended to
+//     mid-copy — or changed after its copy was recorded, right before its
+//     unlink — is kept and archived as a new entry by the next pass; a
+//     registry flip to tracked, a worker come alive or a wake dropped
+//     before the unlink phase means zero unlinks.
 //
-// Plus the orphans (§7.6): a gzip renamed into place with no entry is adopted
+// Plus the orphans: a gzip renamed into place with no entry is adopted
 // when it holds the source's bytes, kept under its own entry when it holds an
 // earlier version, and redone only when it does not decompress — under its
 // base name or a `.v<k>` one alike.
@@ -134,7 +133,7 @@ function converged(f: PrFixture): void {
   });
 }
 
-describe("crash injection — the next start converges (acceptance 3)", () => {
+describe("crash injection — the next start converges", () => {
   const cases: Array<[string, ReturnType<typeof crashAt> | (() => ReturnType<typeof crashAt>)]> = [
     [
       "a transcript's partial written",
@@ -368,7 +367,7 @@ describe("crash injection — the next start converges (acceptance 3)", () => {
   );
 });
 
-describe("interference (acceptance 4)", () => {
+describe("interference", () => {
   it(
     "a byte flipped in the .partial keeps the source and counts a verify failure",
     { timeout: HEAVY_TIMEOUT_MS },

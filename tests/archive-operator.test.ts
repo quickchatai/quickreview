@@ -1,11 +1,11 @@
-// The operator's archive verbs (docs/archiving.md §11):
+// The operator's archive verbs:
 //
-//   (1) `archive-run` and `archive-restore` are OPERATOR commands: a file in
-//       a session's `commands/` dir (or an unsealed operator dir) is refused;
-//       from the root-sealed `commands/operator/` they execute under the
-//       archiver's strict mutex and write their result. A restore issued
-//       during a pass waits for the file boundary — the pass yields there,
-//       starts no next file and unlinks nothing.
+//   - `archive-run` and `archive-restore` are OPERATOR commands: a file in
+//     a session's `commands/` dir (or an unsealed operator dir) is refused;
+//     from the root-sealed `commands/operator/` they execute under the
+//     archiver's strict mutex and write their result. A restore issued
+//     during a pass waits for the file boundary — the pass yields there,
+//     starts no next file and unlinks nothing.
 //
 // Plus: the strict schemas; the belt in `executeCommand`; Slack can never
 // authorize them; mode `off` refuses a run, a run forces a fresh plan and
@@ -172,7 +172,7 @@ describe("archive-run / archive-restore are the operator's alone", () => {
   });
 });
 
-describe("through the CommandWatcher (acceptance 1)", () => {
+describe("through the CommandWatcher", () => {
   let dirs: string[] = [];
   afterEach(() => {
     for (const d of dirs) rmSync(d, { recursive: true, force: true });
@@ -325,7 +325,7 @@ describe("through the CommandWatcher (acceptance 1)", () => {
   );
 });
 
-describe("a restore issued during a pass waits for the file boundary (acceptance 1)", () => {
+describe("a restore issued during a pass waits for the file boundary", () => {
   it(
     "the pass finishes the file in hand, starts no next one, unlinks nothing — then the restore runs",
     { timeout: HEAVY_TIMEOUT_MS },

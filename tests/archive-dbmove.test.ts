@@ -1,4 +1,4 @@
-// The DB MOVER (docs/archiving.md §9.1–§9.3) on a seeded
+// The DB MOVER on a seeded
 // StateStore(":memory:") and a temp `archive/db/`: only the reader-less kinds
 // older than `events_after_days` move, ids and DDL preserved; a crash at any
 // step leaves every row in at least one place and a re-run converges; a
@@ -67,7 +67,7 @@ const FACT_KINDS = [
 ];
 const REGISTER_KINDS = ["overseer_heartbeat", "memory_incident", "round_memory_seeded"];
 
-describe("what moves (acceptance 2)", () => {
+describe("what moves", () => {
   it(
     "only the allowlisted kinds older than events_after_days; facts, registers and young rows stay; ids and DDL preserved",
     { timeout: HEAVY_TIMEOUT_MS },
@@ -205,7 +205,7 @@ describe("what moves (acceptance 2)", () => {
   });
 });
 
-describe("crash at any step — every row in at least one place; a re-run converges (acceptance 3)", () => {
+describe("crash at any step — every row in at least one place; a re-run converges", () => {
   const POINTS: FaultPoint[] = [
     "after_archive_commit",
     "after_fsync",
@@ -245,7 +245,7 @@ describe("crash at any step — every row in at least one place; a re-run conver
       for (const e of original)
         expect(live.has(e.id) || arch.has(e.id), `id ${String(e.id)}`).toBe(true);
       // Distinct ids across both places = the original count, and whatever sits
-      // in both is the interrupted batch only (§9.2: "both, never neither").
+      // in both is the interrupted batch only — both, never neither.
       const both = [...arch.keys()].filter((id) => live.has(id));
       expect(live.size + arch.size - both.length).toBe(original.length);
       if (point === "after_live_commit") expect(both).toEqual([]);
@@ -275,7 +275,7 @@ describe("crash at any step — every row in at least one place; a re-run conver
   }
 });
 
-describe("a locked archive month (acceptance 4)", () => {
+describe("a locked archive month", () => {
   it("fails the batch fast — no wait, no throw, nothing deleted — and a later run moves it", async () => {
     const r = await make();
     seedEvents(r.store, [
@@ -418,7 +418,7 @@ describe("a locked state.db", () => {
   );
 });
 
-describe("every batch is its own bounded span (acceptance 5)", () => {
+describe("every batch is its own bounded span", () => {
   /** How many real event-loop turns ran while `fn` did, and at which turn
    * each batch ended (the deleted receipt scan test's counter). */
   async function counting<T>(
@@ -748,7 +748,7 @@ describe("every batch is its own bounded span (acceptance 5)", () => {
   });
 });
 
-describe("deliveries (acceptance 6)", () => {
+describe("deliveries", () => {
   it("rows older than after_days move; a guid received within 3 days still dedupes", async () => {
     const r = await make();
     seedDeliveries(r.store, [
@@ -799,7 +799,7 @@ describe("deliveries (acceptance 6)", () => {
   });
 });
 
-describe("plan mode moves nothing (acceptance 9)", () => {
+describe("plan mode moves nothing", () => {
   it("a plan tick leaves every row live and creates no archive/db", async () => {
     const r = await make();
     seedEvents(r.store, [

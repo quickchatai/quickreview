@@ -1,4 +1,4 @@
-// Archive eligibility, docs/archiving.md §7.1: ONE function, and
+// Archive eligibility: ONE function, and
 // every clause of it, each alone. A PR is eligible only when ALL hold; each
 // row below breaks exactly one and must come back with exactly its reason.
 import { describe, expect, it } from "vitest";
@@ -102,7 +102,7 @@ function hostLease(h: ReturnType<typeof rig>, kind: "takeover" | "debug"): void 
   expect(g.ok).toBe(true);
 }
 
-describe("archive eligibility — every clause of §7.1, each alone", () => {
+describe("archive eligibility — every clause, each alone", () => {
   it("a PR closed 20 days ago with nothing standing is eligible, counted from its pr_closed event", () => {
     const h = rig();
     closedPr(h);
