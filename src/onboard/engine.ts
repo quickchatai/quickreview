@@ -24,13 +24,12 @@ import {
   type StepContext as ChecklistStepContext,
   type StepRegistry,
   type VerifyAllResult,
+  writeOnce,
 } from "@quickchatai/pi-quickreview/src/setupchecklist.js";
 import { loadConfig } from "../config.js";
 import type { StepForward, StepForwardRequest } from "./stepforward.js";
 import type { ExecFileException } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { linkSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 
 export {
   CHECKLIST_VERSION,
@@ -45,6 +44,7 @@ export {
   type StepRunResult,
   type StepStatusLine,
   type VerifyAllResult,
+  writeOnce,
 } from "@quickchatai/pi-quickreview/src/setupchecklist.js";
 
 // ---- adapters ---------------------------------------------------------------
@@ -203,25 +203,7 @@ export function sandboxRoot(paths: { readonly stateDir: string }): string {
   return resolve(paths.stateDir, "..");
 }
 
-/** Write `text` at `path` only when no file is there, and report whether it
- * did. The filesystem decides in one step — a hard link fails on an existing
- * name, where writeAtomic's rename would replace it — so of two processes
- * finishing at once exactly one writes. The text is whole in the tmp file
- * before the name appears, so a reader never sees it half-written. */
-export function writeOnce(path: string, text: string): boolean {
-  mkdirSync(dirname(path), { recursive: true });
-  const tmp = join(dirname(path), `.${basename(path)}.${randomUUID()}.tmp`);
-  writeFileSync(tmp, text);
-  try {
-    linkSync(tmp, path);
-    return true;
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "EEXIST") return false;
-    throw err;
-  } finally {
-    unlinkSync(tmp);
-  }
-}
+export { writeOnce };
 
 // ---- engine -----------------------------------------------------------------
 

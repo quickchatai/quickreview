@@ -28,7 +28,16 @@
 //     re-verifies everything anyway), never a crash.
 // A checklist kept in memory (`file: null`, /qcr-setup's) has the same
 // behaviour for its lifetime and writes nothing.
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import {
+  existsSync,
+  linkSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { basename, dirname, join } from "node:path";
 
 // ---- adapters ---------------------------------------------------------------
@@ -221,14 +230,38 @@ export function checklistCompleteNow(
   return typeof file.completed_at === "string" && !file.reopened_at;
 }
 
+/** Stage `content` in a tmp file beside `path` (creating the directory) and
+ * return the tmp name: the one staging step both writers below share. */
+function stageTmp(path: string, content: string, suffix: string): string {
+  mkdirSync(dirname(path), { recursive: true });
+  const tmp = join(dirname(path), `.${basename(path)}.${suffix}.tmp`);
+  writeFileSync(tmp, content);
+  return tmp;
+}
+
 /** tmp+rename atomic write: a reader never sees a half-written file, and an
  * interrupted write leaves the previous file whole. The checklist's writer,
  * and the one the app's setup steps write their files through. */
 export function writeAtomic(path: string, content: string): void {
-  mkdirSync(dirname(path), { recursive: true });
-  const tmp = join(dirname(path), `.${basename(path)}.onboard.tmp`);
-  writeFileSync(tmp, content);
-  renameSync(tmp, path);
+  renameSync(stageTmp(path, content, "onboard"), path);
+}
+
+/** Write `text` at `path` only when no file is there, and report whether it
+ * did. The filesystem decides in one step — a hard link fails on an existing
+ * name, where writeAtomic's rename would replace it — so of two processes
+ * finishing at once exactly one writes. The text is whole in the tmp file
+ * before the name appears, so a reader never sees it half-written. */
+export function writeOnce(path: string, text: string): boolean {
+  const tmp = stageTmp(path, text, randomUUID());
+  try {
+    linkSync(tmp, path);
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "EEXIST") return false;
+    throw err;
+  } finally {
+    unlinkSync(tmp);
+  }
 }
 
 /** A file's text, or null when it cannot be read for any reason. For a read
