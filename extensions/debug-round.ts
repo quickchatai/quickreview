@@ -222,36 +222,49 @@ export function createDebugRound(o: DebugRoundOptions): ExtensionFactory {
       description:
         "Start this debug round: launch the planned lens wave, then send the round order",
       handler: async (_args, ctx) => {
-        if (status.state === "started") {
+        if (status.state === "started" && status.order_sent_at !== undefined) {
           ctx.ui.notify("The round has already started.", "info");
           return;
         }
-        status.state = "started";
-        status.started_at = now().toISOString();
-        o.lens.wave.clear();
-        let rows: WaveRow[] = [];
-        if (o.tasksDir !== null) {
-          const plan = planLaunch({ dirs: [o.tasksDir] }, { ...o.env }, o.cwd);
-          if (plan.ok) {
-            const units: LaunchUnit[] = plan.units;
-            rows = launchWave(o.lens.wave, o.lens.runner, units, stop.signal);
-            status.wave = units.map((u) => u.agent);
-          } else status.wave_error = plan.error.slice(0, 300);
+        if (status.state !== "started") {
+          status.state = "started";
+          status.started_at = now().toISOString();
+          o.lens.wave.clear();
+          let rows: WaveRow[] = [];
+          if (o.tasksDir !== null) {
+            const plan = planLaunch({ dirs: [o.tasksDir] }, { ...o.env }, o.cwd);
+            if (plan.ok) {
+              const units: LaunchUnit[] = plan.units;
+              rows = launchWave(o.lens.wave, o.lens.runner, units, stop.signal);
+              status.wave = units.map((u) => u.agent);
+            } else status.wave_error = plan.error.slice(0, 300);
+          }
+          for (const row of rows)
+            void row.done.then(() => {
+              status.wave_settled += 1;
+              write();
+            });
+          ctx.ui.notify(
+            rows.length > 0
+              ? `Round started: ${rows.length} lenses launched (${status.wave.join(", ")}).`
+              : `Round started${status.wave_error ? ` (wave not planned: ${status.wave_error})` : ""}.`,
+            status.wave_error ? "warning" : "info",
+          );
         }
-        for (const row of rows)
-          void row.done.then(() => {
-            status.wave_settled += 1;
-            write();
-          });
+        // The wave is out once; a refused order is the one step a second
+        // /qcr-round repeats (the status keeps no order_sent_at until pi took it).
+        try {
+          pi.sendUserMessage(o.order);
+        } catch (err) {
+          write();
+          ctx.ui.notify(
+            `The round order was not sent (${String(err)}); run /${DEBUG_ROUND_COMMAND} again to retry it.`,
+            "error",
+          );
+          return;
+        }
         status.order_sent_at = now().toISOString();
         write();
-        ctx.ui.notify(
-          rows.length > 0
-            ? `Round started: ${rows.length} lenses launched (${status.wave.join(", ")}).`
-            : `Round started${status.wave_error ? ` (wave not planned: ${status.wave_error})` : ""}.`,
-          status.wave_error ? "warning" : "info",
-        );
-        pi.sendUserMessage(o.order);
       },
     });
   };
