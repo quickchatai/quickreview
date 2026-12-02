@@ -8,6 +8,7 @@ import { cmdCompare } from "../src/cliops.js";
 
 const fixture = vi.hoisted(() => ({
   root: "",
+  github: { bot_login: "review-bot" } as Record<string, string>,
   reviews: [] as Array<{
     id: number;
     user: string;
@@ -16,7 +17,9 @@ const fixture = vi.hoisted(() => ({
     commit_id: string;
   }>,
   comments: [] as Array<{
+    id?: number;
     pull_request_review_id: number;
+    in_reply_to_id?: number | null;
     path: string;
     line: number;
     body: string;
@@ -25,7 +28,7 @@ const fixture = vi.hoisted(() => ({
 vi.mock("../src/config.js", async (original) => ({
   ...(await original<typeof import("../src/config.js")>()),
   sandboxRoot: () => fixture.root,
-  loadConfig: () => ({ github: { bot_login: "review-bot" } }),
+  loadConfig: () => ({ github: fixture.github }),
 }));
 vi.mock("../src/wire.js", () => ({
   buildParts: () => ({
@@ -39,6 +42,7 @@ vi.mock("../src/wire.js", () => ({
 
 afterEach(() => {
   vi.restoreAllMocks();
+  fixture.github = { bot_login: "review-bot" };
   fixture.reviews = [];
   fixture.comments = [];
   if (fixture.root) rmSync(fixture.root, { recursive: true, force: true });
@@ -134,3 +138,103 @@ it.each(["migration", "escalation", "ordinary"])(
     );
   },
 );
+
+/** One recorded sandbox review for #501 that approves with no blockers. */
+function approvingSandboxRecord(): void {
+  const directory = join(fixture.root, "state/dryrun");
+  mkdirSync(directory, { recursive: true });
+  writeFileSync(
+    join(directory, "review.json"),
+    JSON.stringify({
+      kind: "create_review",
+      method: "POST",
+      path: "/repos/test/repo/pulls/501/reviews",
+      pr: 501,
+      body: { event: "APPROVE", body: "Looks good", comments: [] },
+    }),
+  );
+}
+
+// GitHub files every thread reply under a body-less COMMENTED review of its
+// own. Taken as the latest bot review, the reply replaced the substantive
+// review as the baseline and its blocker vanished from the parity gate.
+// MUTATION: drop the reply-wrapper exclusion from oldReviewFetcher — this fails.
+it("never takes a bot's thread-reply wrapper as the old-flow baseline", async () => {
+  fixture.root = mkdtempSync(join(tmpdir(), "qcr-compare-reply-"));
+  vi.spyOn(console, "log").mockImplementation(() => {});
+  fixture.reviews = [
+    {
+      id: 1,
+      user: "review-bot",
+      body: "Substantive review",
+      state: "CHANGES_REQUESTED",
+      commit_id: "abc",
+    },
+    { id: 2, user: "review-bot", body: "", state: "COMMENTED", commit_id: "abc" },
+  ];
+  fixture.comments = [
+    {
+      id: 100,
+      pull_request_review_id: 1,
+      in_reply_to_id: null,
+      path: "actual-blocker.ts",
+      line: 1,
+      body: "blocker: the implementation always drops requests",
+    },
+    {
+      id: 101,
+      pull_request_review_id: 2,
+      in_reply_to_id: 100,
+      path: "actual-blocker.ts",
+      line: 1,
+      body: "Thanks for the explanation, that settles it.",
+    },
+  ];
+  approvingSandboxRecord();
+  expect(await cmdCompare([501])).toBe(1);
+  const report = readFileSync(join(fixture.root, "reports/501-compare.md"), "utf8");
+  expect(report).toContain("actual-blocker.ts");
+  expect(report).toContain("**MISSED**");
+});
+
+// Own-account mode posts as the person: the login alone proves nothing, and
+// the person's own review is a human's. The reviewer's is the one carrying
+// its marker or footer (identity.ts isOwnContent).
+// MUTATION: filter reviews by `r.user === cfg.github.bot_login` again — this fails.
+it("in own-account mode, takes the reviewer's review and never the person's own", async () => {
+  fixture.root = mkdtempSync(join(tmpdir(), "qcr-compare-person-"));
+  vi.spyOn(console, "log").mockImplementation(() => {});
+  fixture.github = { auth: "user", bot_login: "the-person" };
+  fixture.reviews = [
+    {
+      id: 1,
+      user: "the-person",
+      body: "Reviewer verdict\n\n_Automated review by `the-person` (quickreview sandbox)._",
+      state: "COMMENTED",
+      commit_id: "abc",
+    },
+    {
+      id: 2,
+      user: "the-person",
+      body: "My own note: shipping this today.",
+      state: "COMMENTED",
+      commit_id: "abc",
+    },
+  ];
+  fixture.comments = [
+    {
+      id: 100,
+      pull_request_review_id: 1,
+      in_reply_to_id: null,
+      path: "actual-blocker.ts",
+      line: 1,
+      body: "blocker: the implementation always drops requests",
+    },
+  ];
+  approvingSandboxRecord();
+  expect(await cmdCompare([501])).toBe(1);
+  const report = readFileSync(join(fixture.root, "reports/501-compare.md"), "utf8");
+  expect(report).toContain("Reviewer verdict");
+  expect(report).not.toContain("My own note");
+  expect(report).toContain("actual-blocker.ts");
+});

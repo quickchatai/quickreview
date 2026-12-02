@@ -1,7 +1,11 @@
 // qcr checklist / qcr compare — production wiring of the cutover harnesses. Local
 // runs exercise the offline halves; the live halves (tunnel, real searches,
 // live rounds) light up on the VM where the daemon and pi are running.
-import { botAccountLogin } from "@quickchatai/pi-quickreview/src/identity.js";
+import {
+  botAccountLogin,
+  isOwnContent,
+  type GithubIdentity,
+} from "@quickchatai/pi-quickreview/src/identity.js";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { runChecklist, type ChecklistDeps } from "./checklist.js";
@@ -325,19 +329,38 @@ function mechanicalReviewBody(body: string): boolean {
   );
 }
 
-function oldReviewFetcher(adapter: GitHubAdapter, botLogin: string) {
+/** GitHub files every thread reply under a COMMENTED review of its own with
+ * no body. Such a wrapper (no body, no comment that opens a thread) is a
+ * reply, never a round's review. */
+function replyWrapper(
+  review: { id: number; state: string; body: string },
+  comments: readonly { pull_request_review_id: number | null; in_reply_to_id: number | null }[],
+): boolean {
+  return (
+    review.state === "COMMENTED" &&
+    review.body.trim() === "" &&
+    !comments.some((c) => c.pull_request_review_id === review.id && c.in_reply_to_id === null)
+  );
+}
+
+/** The old flow's latest substantive review. "Ours" is the identity rule's
+ * answer (`isOwnContent`): by login in app mode, and in own-account mode by
+ * the person's login AND the reviewer's marker or footer, so the person's own
+ * reviews are never taken for the reviewer's. */
+function oldReviewFetcher(adapter: GitHubAdapter, github: GithubIdentity) {
   return async (pr: number): Promise<ReviewSnapshot | null> => {
-    const reviews = (await adapter.listReviewsFull(pr)).filter(
+    const all = await adapter.listReviewsFull(pr);
+    const prComments = await adapter.listReviewCommentsFull(pr);
+    const reviews = all.filter(
       (r) =>
-        r.user === botLogin &&
+        isOwnContent(github, r.user, r.body) &&
         ["APPROVED", "CHANGES_REQUESTED", "COMMENTED"].includes(r.state) &&
-        !(r.state === "COMMENTED" && mechanicalReviewBody(r.body)),
+        !(r.state === "COMMENTED" && mechanicalReviewBody(r.body)) &&
+        !replyWrapper(r, prComments),
     );
     const latest = reviews[reviews.length - 1];
     if (!latest) return null;
-    const comments = (await adapter.listReviewCommentsFull(pr)).filter(
-      (c) => c.pull_request_review_id === latest.id,
-    );
+    const comments = prComments.filter((c) => c.pull_request_review_id === latest.id);
     return {
       source: "old-flow",
       state: latest.state,
@@ -365,7 +388,7 @@ export async function cmdCompare(prs: number[], parts?: ProductionParts): Promis
     },
     readRecords: (pr) =>
       readDryrunDir(dryrunDir).filter((r) => r.pr === pr || r.kind === "unparseable"),
-    fetchOldReview: oldReviewFetcher(p.adapter, cfg.github.bot_login),
+    fetchOldReview: oldReviewFetcher(p.adapter, cfg.github),
     fetchPatches: async (pr) =>
       (await p.adapter.listPrFiles(pr))
         .filter((f) => typeof f.patch === "string")
