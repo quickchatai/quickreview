@@ -994,7 +994,9 @@ export class App {
         box.text += key.ch;
         break;
       case "backspace":
-        box.text = box.text.slice(0, -1);
+        // By code point, as the viewer's input line does: a character outside
+        // the BMP is two code units, and half of one is a lone surrogate.
+        box.text = [...box.text].slice(0, -1).join("");
         break;
       case "alt-enter":
         box.text += "\n";

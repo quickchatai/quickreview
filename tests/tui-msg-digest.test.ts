@@ -389,6 +389,26 @@ describe("quick-message input box", () => {
     await running;
   });
 
+  // A character outside the BMP is two UTF-16 code units; Backspace takes the
+  // whole character, in a message and in a tab prompt (the same box).
+  // MUTATION: slice one code unit off on Backspace — red (a lone surrogate).
+  it("Backspace deletes a whole character, a supplementary one included", () => {
+    const streams = fakeStreams();
+    const app = new App(TUI_DEFAULTS, async () => fail(), streams.out, streams.input);
+    const key = (s: string): void =>
+      (app as unknown as { handleInput(b: Buffer): void }).handleInput(Buffer.from(s));
+    app.openMessageBox("pr-1");
+    key("ok 👍");
+    key("\x7f");
+    expect(app.view.inputBox?.text).toBe("ok ");
+    key("\x1b");
+    app.promptInput("edit memory", "lesson 𝔸", () => {});
+    key("\b");
+    expect(app.view.inputBox?.text).toBe("lesson ");
+    key("\x7f");
+    expect(app.view.inputBox?.text).toBe("lesson");
+  });
+
   // MUTATION: restore the draft into whichever session's box opens next — red.
   it("a cancelled draft reopens only in the box of the session it was typed for", () => {
     const streams = fakeStreams();
