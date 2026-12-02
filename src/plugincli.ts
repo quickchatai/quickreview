@@ -446,19 +446,24 @@ function renderFor(ctx: Ctx, host: string): string {
   return dir;
 }
 
-/** Delete `host`'s renders other than `keep`, the one the host references
+/** Delete `host`'s renders other than `keep`, the ones the host references
  * (null: none); nothing when the reference is unknown. After a verb pointed
  * the host at a render, that render is the reference: a host is never asked
  * again, so one that cannot list what it was just given keeps it. The
  * deleted paths. */
-function tidy(ctx: Ctx, host: string, keep: string | null | undefined): string[] {
+function tidy(
+  ctx: Ctx,
+  host: string,
+  keep: string | readonly string[] | null | undefined,
+): string[] {
   if (keep === undefined) return [];
+  const kept = new Set((keep === null ? [] : typeof keep === "string" ? [keep] : keep).map(real));
   const base = join(ctx.root, host);
   if (!existsSync(base)) return [];
   const removed: string[] = [];
   for (const name of readdirSync(base)) {
     const p = join(base, name);
-    if (keep !== null && real(p) === real(keep)) continue;
+    if (kept.has(real(p))) continue;
     rmSync(p, { recursive: true, force: true });
     removed.push(p);
   }
@@ -595,13 +600,20 @@ function claudeInstaller(): HostInstaller {
         detail = up.message;
       }
       const updated = prior !== undefined && prior.version !== ctx.version;
+      // Every other scope's install this one left alone still loads the
+      // render of its own release, so that render stays (an update moves
+      // them all); one whose release is unknown keeps every render.
+      const others = before.filter((e) => e !== prior);
+      const keep = others.some((e) => e.version === null)
+        ? undefined
+        : [dir, ...others.map((e) => join(ctx.root, host, e.version!))];
       return row(host, updated ? "updated" : "installed", detail, {
         scopes: [scope],
         version: ctx.version,
         dir,
         invoke: invokeOf(ctx, host),
         reload,
-        removed: tidy(ctx, host, dir),
+        removed: tidy(ctx, host, keep),
         notes,
       });
     },
