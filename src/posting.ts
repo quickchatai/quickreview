@@ -599,8 +599,11 @@ export interface ApprovalContext {
  * The ordered mutations of `scripts/approve-pr.sh`: post the APPROVE review,
  * then clear *both* triggers (the label and the team review request) so the PR
  * cannot be re-dispatched by a stale trigger. The daemon executes them in
- * order through the one gate; a failure at any step leaves the later steps
- * unexecuted (the reconcile poll re-derives the truth).
+ * order through the one gate. The review comes first and the cleanup only
+ * after it; the two cleanup steps are each tried whatever the other did, and
+ * a cleanup step that fails or is refused is a line of the answer, never a
+ * refusal of the approval (`PostOps.approval`; dispatch already consumed both
+ * triggers when the round started).
  */
 export function approvalActions(ctx: ApprovalContext): ApprovalAction[] {
   if (ctx.payload.event !== "APPROVE") {
