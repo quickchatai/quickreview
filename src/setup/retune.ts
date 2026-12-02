@@ -121,15 +121,20 @@ export function retune(deps: RetuneDeps, input: RetuneInput): RetuneResult | Ref
     return { ok: false, errors: ["this assembly has no config home to write profiles to"] };
   const recovered = recoverProfileWrite(deps, input.write === true);
   if (!recovered.ok) return recovered;
-  if (recovered.recovered) {
-    const portrait = deps.refreshPortrait();
+  // A pending portrait marker is settled on any write, not only after a
+  // recovered intent: a crash between clearing the intent and the refresh
+  // leaves the marker with no intent to trigger recovery.
+  if (recovered.recovered || input.write === true) {
     const saved = parseRetunes(deps.state.read(RETUNES_FILE));
     if (saved.state === "ok") {
       const last = saved.retunes.at(-1);
       if (last?.portrait && "error" in last.portrait && last.portrait.error === PORTRAIT_PENDING) {
+        const portrait = deps.refreshPortrait();
         last.portrait = portrait.ok ? { key: portrait.key } : { error: portrait.errors.join("; ") };
         deps.state.write(RETUNES_FILE, serializeRetunes(saved.retunes));
       }
+    } else if (recovered.recovered) {
+      deps.refreshPortrait();
     }
   }
   const runs = finishedRuns(deps.state);

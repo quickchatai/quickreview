@@ -44,7 +44,9 @@ export function inRoot(back: string): boolean {
   return back !== "" && back !== ".." && !back.startsWith(`..${sep}`) && !isAbsolute(back);
 }
 
-function inside(root: string, rel: string): string | null {
+/** Where `rel` lands under `root`, or null for a path that leaves it (absolute
+ * or climbing out). The one root-confined resolution the scan's readers share. */
+export function inside(root: string, rel: string): string | null {
   if (isAbsolute(rel)) return null;
   const full = normalize(join(root, rel));
   return inRoot(relative(root, full)) ? full : null;

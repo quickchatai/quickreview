@@ -18,6 +18,7 @@ import { parse as parseToml } from "smol-toml";
 import { DEFAULT_DIRECTIVE_VOCABULARY } from "../severity.js";
 import { styleGuideRefsIn } from "../styleguide.js";
 import { escapeControls } from "./textsniff.js";
+import { ciSystemOf } from "../cisystems.js";
 
 export type RepoRead = (rel: string) => string | null;
 
@@ -388,15 +389,7 @@ function frameworks(files: readonly string[], read: RepoRead): Evidence[] {
 function ciFacts(files: readonly string[], read: RepoRead): CiFact[] {
   const out: CiFact[] = [];
   for (const f of files) {
-    let system: string | null = null;
-    if (/^\.github\/workflows\/[^/]+\.ya?ml$/.test(f)) system = "GitHub Actions";
-    else if (f === ".gitlab-ci.yml") system = "GitLab CI";
-    else if (f === ".circleci/config.yml") system = "CircleCI";
-    else if (f === "Jenkinsfile") system = "Jenkins";
-    else if (f === "azure-pipelines.yml") system = "Azure Pipelines";
-    else if (f === ".travis.yml") system = "Travis CI";
-    else if (f === "bitbucket-pipelines.yml") system = "Bitbucket Pipelines";
-    else if (/^\.buildkite\/[^/]+\.ya?ml$/.test(f)) system = "Buildkite";
+    const system = ciSystemOf(f);
     if (!system) continue;
     const text = system === "GitHub Actions" ? read(f) : null;
     // The name reaches the portrait and the companion's prompt: a control
