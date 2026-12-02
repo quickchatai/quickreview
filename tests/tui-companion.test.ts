@@ -1056,6 +1056,47 @@ describe("CompanionLifecycle state machine", () => {
     expect(calls.filter((c) => c[0] === "start")).toHaveLength(1);
   });
 
+  // Two starts (a second TUI, `qcr companion up`) can both see no container
+  // before a minutes-long first build; the first `docker run` claims the
+  // name. The loser's conflict is the winner's companion, adopted the way
+  // spawnPi adopts a session another start created. MUTATION: throw on every
+  // failed run — red.
+  it("a cold start that loses the container name to another start adopts the winner", async () => {
+    let created = false;
+    const conflict = {
+      ok: false,
+      stdout: "",
+      stderr:
+        'docker: Error response from daemon: Conflict. The container name "/qcr-companion" is already in use by container "4f2a". You have to remove (or rename) that container to be able to reuse that name.\n',
+      code: 125,
+    };
+    const { lc, calls } = withBuiltApp([
+      (argv) =>
+        argv[0] === "inspect" ? (created ? { ...OK, stdout: "true\n" } : FAIL) : undefined,
+      okFor("image"),
+      (argv) => {
+        if (argv[0] !== "run") return undefined;
+        created = true; // the other start's run landed first
+        return conflict;
+      },
+    ]);
+    expect(await lc.ensureUp()).toBe("adopted");
+    expect(calls.filter((c) => c[0] === "run")).toHaveLength(1);
+    expect(calls.some((c) => c[0] === "rm")).toBe(false);
+  });
+
+  it("a name conflict with no container behind it is still a failure", async () => {
+    const { lc } = withBuiltApp([
+      inspect("absent"),
+      okFor("image"),
+      (argv) =>
+        argv[0] === "run"
+          ? { ...FAIL, stderr: 'Conflict. The container name "/qcr-companion" is already in use\n' }
+          : undefined,
+    ]);
+    await expect(lc.ensureUp()).rejects.toThrow(/docker run .* failed: Conflict/);
+  });
+
   it("reports a docker run failure with the stderr tail", async () => {
     const { lc } = withBuiltApp([
       inspect("absent"),

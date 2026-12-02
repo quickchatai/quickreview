@@ -1522,7 +1522,19 @@ export class CompanionLifecycle {
       homes.github,
     ]);
     const created = await this.docker(this.runArgv(), { timeoutMs: 120_000 });
-    if (!created.ok) throw new Error(`docker run ${this.image} failed: ${errText(created)}`);
+    if (!created.ok) {
+      // Another start (a second TUI, `qcr companion up`) saw the same absence
+      // — a first build or pull takes minutes — and its run claimed the name
+      // first. Its container is this companion: adopt it, as spawnPi adopts a
+      // session another start created. A conflict with nothing running
+      // behind it is still this start's failure.
+      if (NAME_CONFLICT.test(errText(created)) && (await this.waitRunning())) {
+        onProgress?.(`another start created ${this.cfg.container_name} first — adopting it`);
+        await this.attachToMemoryNetwork();
+        return "adopted";
+      }
+      throw new Error(`docker run ${this.image} failed: ${errText(created)}`);
+    }
     return st.exists || recreating ? "recreated" : "created";
   }
 
@@ -1607,6 +1619,10 @@ export class CompanionLifecycle {
     if (!res.ok) throw new Error(`docker stop ${this.cfg.container_name} failed: ${errText(res)}`);
   }
 }
+
+/** docker's refusal of a `docker run --name` whose name another container
+ * already holds. */
+const NAME_CONFLICT = /Conflict\. The container name .* is already in use/i;
 
 /** One-line cause from a failed docker call: the last line of stderr, else
  * of stdout, else the exit status. */
