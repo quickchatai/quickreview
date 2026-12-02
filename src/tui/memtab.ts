@@ -316,11 +316,13 @@ export function renderMemoryTab(
       `memory${selected ? ` · ${selected.day}` : ""}`,
       // The banner lives in the list, but the title bar must carry it too:
       // the tab is often read at a glance from another pane.
-      ...(store.memError
-        ? [`${WARN}${STRONG}✖ MEMORY UNREACHABLE${RESET}`]
-        : store.memWarn
-          ? [`${WARN}⚠ memory degraded${RESET}`]
-          : []),
+      ...(store.memOff !== undefined
+        ? [`${MUTED}○ memory off${RESET}`]
+        : store.memError
+          ? [`${WARN}${STRONG}✖ MEMORY UNREACHABLE${RESET}`]
+          : store.memWarn
+            ? [`${WARN}⚠ memory degraded${RESET}`]
+            : []),
     ]),
   );
   const live = memoryKeys(store, st);
@@ -336,7 +338,16 @@ export function renderMemoryTab(
   const partial = store.memLoaded && !store.memError && store.memWarn !== undefined;
   const unread = partial ? "+?" : "";
   if (!store.memLoaded) left.push(emptyLine({ kind: "unread", how: "reading the store" }));
-  else if (store.memError) {
+  else if (store.memOff !== undefined) {
+    // Off is the route's answer, not a failure: memory is off on this host,
+    // and it says why. Nothing was read, so nothing below may count.
+    left.push(`${MUTED}${STRONG}○ MEMORY OFF${RESET}`);
+    left.push("");
+    for (const l of wrap(sanitizeText(store.memOff), leftW - 3)) left.push(`${MUTED}${l}${RESET}`);
+    left.push("");
+    left.push(`${MUTED}nothing below is memory — memory is off on this host.${RESET}`);
+    left.push(`${MUTED}r asks the route again once it can run.${RESET}`);
+  } else if (store.memError) {
     // The point of this branch: a store we cannot reach must not render as a
     // store with nothing in it. Banner, reason, and the retry key — never a
     // bare "none yet".
@@ -451,7 +462,10 @@ export function renderMemoryTab(
     st.scrollMax = 0;
     st.scroll = 0;
   }
-  const defects = store.memLoaded && !store.memError ? defectEntries(store.entries) : undefined;
+  const defects =
+    store.memLoaded && !store.memError && store.memOff === undefined
+      ? defectEntries(store.entries)
+      : undefined;
   row([
     {
       text: `${sectionTitle(`DEFECT FLAGS ${defects === undefined ? "(—)" : `(${defects.length}${unread})`}`)}${store.filedTotal > 0 ? ` ${MUTED}${store.filedTotal} auto-filed${RESET}` : ""}`,

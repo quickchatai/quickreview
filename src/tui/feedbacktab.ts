@@ -539,7 +539,11 @@ export function renderFeedbackTab(
       modeBadge(dryRun),
       "feedback",
       `${MUTED}signal ▸ adjudication ▸ proposal ▸ change ▸ revert${RESET}`,
-      ...(store.memError ? [`${WARN}${STRONG}✖ MEMORY UNREACHABLE${RESET}`] : []),
+      ...(store.memOff !== undefined
+        ? [`${MUTED}○ memory off${RESET}`]
+        : store.memError
+          ? [`${WARN}${STRONG}✖ MEMORY UNREACHABLE${RESET}`]
+          : []),
     ]),
   );
   const { leftW, rightW } = splitWidths(cols);
@@ -552,6 +556,11 @@ export function renderFeedbackTab(
   if (!store.memLoaded) {
     left.push(sectionTitle("INBOX (—)"));
     left.push(emptyLine({ kind: "unread", how: "reading the store" }));
+  } else if (store.memOff !== undefined) {
+    left.push(sectionTitle("INBOX (—)"));
+    left.push(`${MUTED}${STRONG}○ MEMORY OFF${RESET}`);
+    for (const l of wrap(sanitizeText(store.memOff), leftW - 3)) left.push(`${MUTED}${l}${RESET}`);
+    left.push(`${MUTED}the signals live in memory, which is off on this host.${RESET}`);
   } else if (store.memError) {
     left.push(sectionTitle("INBOX (—)"));
     left.push(`${WARN}${STRONG}✖ MEMORY UNREACHABLE${RESET}`);

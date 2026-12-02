@@ -317,6 +317,10 @@ export function buildTuiDriver(
               `memory has not been read yet — nothing to say about ${opts.day}; ask again once the memory tab has loaded`,
             );
           }
+          if (learning.store.memOff !== undefined)
+            throw new Error(
+              `memory is off on this host (${learning.store.memOff}) — nothing to say about ${opts.day}`,
+            );
           const gap = learning.store.memError ?? learning.store.memWarn;
           if (gap !== undefined)
             throw new Error(
