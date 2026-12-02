@@ -1606,6 +1606,9 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
           // The bot ACCOUNT, against captured human comments: none in person
           // mode, where the person's replies are a human's.
           botLogin: botAccountLogin(cfg.github),
+          // Whose comments in the backfill's read are a human's (person mode:
+          // the reviewer's marked words under the person's login are not).
+          identity: cfg.github,
           healthy: () => health.currentState() === "healthy",
           // No case batch starts while a review round reads memory (its seed,
           // its lesson selection); every batch sent reports its embedding

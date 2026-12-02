@@ -127,6 +127,33 @@ export const FINDING_FATES = [
 ] as const;
 export type FindingFate = (typeof FINDING_FATES)[number];
 
+/** The bases whose evidence is a human reply in the finding's thread: a reply
+ * citing a fix, the session's decision on a reply or its keeping the thread
+ * open after one, a resolve or a concession a reply contradicts, a repost
+ * after a reply. A fate on one of them says a human replied, whatever the
+ * comment record holds: a thread decision names its reply by id, from the
+ * ping-pong ledger, not from `pr_comments`. */
+export const REPLY_EVIDENCE_BASES: readonly string[] = [
+  "sha_cited",
+  "pingpong_outcome",
+  "kept_open",
+  "conflict:kept_open_after_unverified_sha",
+  "resolved_after_cited_fix",
+  "conflict:resolved_no_change",
+  "conflict:conceded_unchanged",
+  "reposted_after_reply",
+];
+
+/** The basis a carried one was carried from (`carried:` stripped, however deep). */
+export function ownBasis(basis: string): string {
+  return basis.replace(/^(?:carried:)+/, "");
+}
+
+/** Does a fate on this basis, carried or not, rest on a human reply? */
+export function basisCitesReply(basis: string | null | undefined): boolean {
+  return !!basis && REPLY_EVIDENCE_BASES.includes(ownBasis(basis));
+}
+
 type DecisiveFate = "fixed" | "refuted_conceded" | "upheld_after_reply";
 /** What one piece of evidence can say: a decisive fate, or `unknown` — a
  * rule that would have decided, held back by evidence that contradicts it

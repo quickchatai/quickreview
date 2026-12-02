@@ -77,7 +77,12 @@ import { shellQuote, transportOf } from "./tui/remote.js";
 import { MutationGate } from "@quickchatai/pi-quickreview/src/gate.js";
 import { foldTier } from "@quickchatai/pi-quickreview/src/types.js";
 import { spendText } from "@quickchatai/pi-quickreview/src/pricing.js";
-import { botAccountLogin, isPersonMode } from "@quickchatai/pi-quickreview/src/identity.js";
+import {
+  botAccountLogin,
+  isPersonMode,
+  type GithubIdentity,
+} from "@quickchatai/pi-quickreview/src/identity.js";
+import { recordHumanReviewComments } from "./capture.js";
 import type { GitHubAdapter } from "./github.js";
 import type { OutcomeCapture } from "./outcomes.js";
 import type { Learner, MineReport } from "./learner/learner.js";
@@ -153,6 +158,9 @@ export async function captureOutcomesWindow(opts: {
   store: StateStore;
   outcomes: Pick<OutcomeCapture, "observeBotComments" | "capturePr">;
   since: string;
+  /** `[github]`'s identity: whose comments in the read are a human's, kept
+   * like the sweep keeps them (`recordHumanReviewComments`). */
+  identity: GithubIdentity;
   read?: Pick<GitHubAdapter, "listReviewCommentsFull">;
   write?: (line: string) => void;
 }): Promise<number[]> {
@@ -167,7 +175,11 @@ export async function captureOutcomesWindow(opts: {
   for (const pr of prs) {
     if (opts.read) {
       try {
-        opts.outcomes.observeBotComments(pr, await opts.read.listReviewCommentsFull(pr));
+        const comments = await opts.read.listReviewCommentsFull(pr);
+        // The humans' replies ride the same read: one the comment record
+        // lacks is kept, so the capture below reads it as evidence.
+        recordHumanReviewComments(opts.store, pr, comments, opts.identity, "backfill");
+        opts.outcomes.observeBotComments(pr, comments);
       } catch (err) {
         write(`outcomes #${pr}: could not read its comments: ${String(err)}`);
       }
@@ -223,7 +235,13 @@ export async function cmdOutcomes(rest: string[], json: boolean): Promise<number
           recordOnlyGate(join(stateDir(), "dryrun")),
         );
       }
-      await captureOutcomesWindow({ store, outcomes, since, ...(read ? { read } : {}) });
+      await captureOutcomesWindow({
+        store,
+        outcomes,
+        since,
+        identity: cfg.github,
+        ...(read ? { read } : {}),
+      });
     }
     const summary = outcomes.summary(since);
     console.log(json ? JSON.stringify(summary) : renderOutcomeSummary(summary));

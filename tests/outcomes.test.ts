@@ -1857,11 +1857,22 @@ describe("`qcr outcomes --capture [--read-github]`", () => {
       store: h.store,
       outcomes: h.capture,
       since,
+      identity: cfg.github,
       read: {
         async listReviewCommentsFull(pr: number) {
           reads.push(pr);
           if (pr === 6003) throw new Error("rate limited");
-          return [botComment({ id: 660, body: `[blocker] t\n\n${findingMarker(1, "F1")}` })];
+          return [
+            botComment({ id: 660, body: `[blocker] t\n\n${findingMarker(1, "F1")}` }),
+            // A human reply GitHub holds and the comment record does not.
+            botComment({
+              id: 661,
+              user: "carol",
+              user_type: "User",
+              body: "Not reachable from the API.",
+              in_reply_to_id: 660,
+            }),
+          ];
         },
       },
       write: (l) => lines.push(l),
@@ -1869,6 +1880,10 @@ describe("`qcr outcomes --capture [--read-github]`", () => {
     expect(captured).toEqual([PR, 6003]);
     expect(reads).toEqual([PR, 6003]);
     expect(h.capture.commentsFor(PR)).toMatchObject([{ comment_id: 660, via: "marker" }]);
+    // MUTATION: drop recordHumanReviewComments from captureOutcomesWindow —
+    // the reply the read returned is dropped, and this fails.
+    expect(h.store.prComments(PR).map((c) => [c.comment_id, c.author])).toEqual([[661, "carol"]]);
+    expect(h.capture.outcomesFor(PR)[0]!.human_replies).toBe(1);
     // a failed read is reported, and the PR is still captured from the database
     expect(lines.some((l) => l.includes("#6003: could not read its comments"))).toBe(true);
     expect(h.capture.outcomesFor(6003).map((o) => o.finding_key)).toEqual(["H1"]);
