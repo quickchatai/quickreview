@@ -536,7 +536,8 @@ refuse_taken_names "$DAEMON" "$MEMORY" "$STUB"; OWNED=1`);
   });
 
   it("removes what it created once the names were free", () => {
-    const r = run(`docker() { echo "docker $*" >> "$LOG"; case "$1" in inspect | network) [ "$2" = rm ] || return 1 ;; esac; }
+    const r =
+      run(`docker() { echo "docker $*" >> "$LOG"; case "$1" in inspect | network) [ "$2" = rm ] || return 1 ;; esac; }
 teardown_containers() { docker rm -f x; }
 ${fnText("cleanup")}
 trap cleanup EXIT

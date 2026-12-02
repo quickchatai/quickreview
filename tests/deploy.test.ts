@@ -2239,7 +2239,9 @@ describe("deploy.sh — base clone name", () => {
     const reserved = /^BASE_CLONE_RESERVED=\(([^)]*)\)$/m.exec(readFileSync(deploySh, "utf8"))?.[1];
     const list = reserved!.split(/\s+/).filter(Boolean);
     const dockerfile = readFileSync(join(root, "docker", "Dockerfile"), "utf8");
-    const written = [...dockerfile.matchAll(/> \/opt\/qcr\/([A-Za-z0-9._-]+)\s*$/gm)].map((m) => m[1]!);
+    const written = [...dockerfile.matchAll(/> \/opt\/qcr\/([A-Za-z0-9._-]+)\s*$/gm)].map(
+      (m) => m[1]!,
+    );
     expect(written).toContain("BUILD_SHA");
     for (const f of written) expect(list, f).toContain(f);
   });
