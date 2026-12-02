@@ -109,6 +109,15 @@ describe("MouseDecoder — a report split across two reads", () => {
     expect(r.rest.toString()).toBe("jk");
   });
 
+  // MUTATION: build `parts` as all events first, then `rest` — this fails.
+  it("keeps the keys and the reports of one read in the order they came", () => {
+    const d = new MouseDecoder();
+    const r = d.feed(Buffer.from("j\x1b[<0;3;4Mk\x1b[<0;3;4m"));
+    expect(
+      r.parts.map((p) => (p.kind === "mouse" ? p.event.kind : p.bytes.toString("utf8"))),
+    ).toEqual(["j", "click", "k", "release"]);
+  });
+
   it("keeps a UTF-8 character split across two reads whole", () => {
     const d = new MouseDecoder();
     const a = d.feed(Buffer.from([0x61, 0xc3]));

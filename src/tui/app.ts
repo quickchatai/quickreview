@@ -1327,10 +1327,17 @@ export class App {
       return;
     }
     if (this.suspended) return;
-    const { events, rest } = this.mouse.feed(buf);
-    for (const ev of events) this.handleMouse(ev);
-    if (rest.length === 0) return;
-    buf = rest;
+    // In the order typed: a key that came before a click in the same read
+    // acts on what was selected when it was typed, never on the clicked row.
+    for (const part of this.mouse.feed(buf).parts) {
+      if (this.suspended || this.stopped) return;
+      if (part.kind === "mouse") this.handleMouse(part.event);
+      else this.handleKeys(part.bytes);
+    }
+  }
+
+  /** The key bytes of one read, mouse reports already taken out. */
+  private handleKeys(buf: Buffer): void {
     if (this.view.inputBox) {
       this.handleMessageBoxKey(buf);
       return;
