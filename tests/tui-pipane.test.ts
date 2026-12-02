@@ -189,6 +189,24 @@ describe("keysToTmux", () => {
     expect(t("a\r- b")).toEqual([["-l", "--", "a"], ["Enter"], ["-l", "--", "- b"]]);
   });
 
+  // tmux reads an argument that ENDS in `;` as its command separator, so a
+  // `;` typed on its own, or the last `;` of a run, never reached the pane.
+  // A semicolon inside a run is plain text; only the trailing ones travel as
+  // hex key codes, which hold no `;` for tmux to split on.
+  // MUTATION: push the literal whole in keysToTmux's flushLiteral — this fails.
+  it("a trailing semicolon travels as a key code, never as tmux's command separator", () => {
+    expect(t(";")).toEqual([["-H", "3b"]]);
+    expect(t("let x = 1;")).toEqual([["-l", "--", "let x = 1"], ["-H", "3b"]]);
+    expect(t("a;b")).toEqual([["-l", "--", "a;b"]]);
+    expect(t("p;q;;\r")).toEqual([["-l", "--", "p;q"], ["-H", "3b", "3b"], ["Enter"]]);
+    // Alt-; is ESC then `;` — the name `M-;` would end in the separator too.
+    expect(t("\x1b;")).toEqual([["-H", "1b", "3b"]]);
+    expect(t("a\x1b;\r")).toEqual([["-l", "--", "a"], ["-H", "1b", "3b"], ["Enter"]]);
+    // No argument of any group ends in `;` — what tmux would split on.
+    for (const s of [";", "x;", ";;", "\x1b;", "a;\x1b[A;"])
+      for (const g of t(s)) for (const a of g) expect(a.endsWith(";"), JSON.stringify(s)).toBe(false);
+  });
+
   it("keeps a pasted multi-line block to one invocation per run", () => {
     expect(t("line one\nline two")).toEqual([
       ["-l", "--", "line one"],

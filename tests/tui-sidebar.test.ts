@@ -318,6 +318,17 @@ describe("CompanionSidebar", () => {
     sb.stop();
   });
 
+  // MUTATION: send `["-l", "--", text]` whole in CompanionSidebar.send — this
+  // fails: tmux reads the trailing `;` as its separator and pi never gets it.
+  it("sends a draft's trailing semicolon as a key code, not as tmux's separator", async () => {
+    const { runner, calls } = fakeDocker();
+    const sb = new CompanionSidebar(CFG, runner);
+    await sb.send("run it;");
+    const sends = calls.filter((c) => c[3] === "send-keys").map((c) => c.slice(6));
+    expect(sends).toEqual([["-l", "--", "run it"], ["-H", "3b"], ["Enter"]]);
+    sb.stop();
+  });
+
   it("strips newlines from a pasted draft so the row discipline holds", async () => {
     const { runner, calls } = fakeDocker();
     const sb = new CompanionSidebar(CFG, runner);

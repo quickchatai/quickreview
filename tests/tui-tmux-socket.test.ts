@@ -35,6 +35,7 @@ import {
   laptopLifecycle,
   renderPlan,
 } from "../src/tui/companionplan.js";
+import { keysToTmux } from "../src/tui/termmirror.js";
 import { tmuxSocketRunner } from "../src/tui/tmuxsocket.js";
 
 const OK: DockerResult = { ok: true, stdout: "", stderr: "", code: 0 };
@@ -441,6 +442,30 @@ describe.skipIf(spawnSync("tmux", ["-V"]).status !== 0)(
       expect(killed.ok).toBe(true);
       // the server stays up with no session (exit-empty off): the TUI can still find it
       expect((await exec("tmux", "show-options", "-s", "exit-empty")).ok).toBe(true);
+    });
+
+    // tmux reads an argument ending in `;` as its command separator, so the
+    // groups keysToTmux builds are typed into a real pane here and read back.
+    // MUTATION: push the literal whole in termmirror's flushLiteral — this fails.
+    it("types semicolons — alone, trailing, inside a run, with Alt — into the pane", async () => {
+      spawnSync("tmux", ["-S", socket, "start-server", ";", "set", "-s", "exit-empty", "off"]);
+      const born = await exec("tmux", "new-session", "-d", "-s", "semi", "cat -v");
+      expect(born.ok, born.stderr).toBe(true);
+      for (const typed of [";", "let x = 1;", "a;b", "p;;", "\x1b;", "\r"])
+        for (const g of keysToTmux(Buffer.from(typed, "utf8"))) {
+          const sent = await exec("tmux", "send-keys", "-t", "semi", ...g);
+          expect(sent.ok, `${JSON.stringify(g)}: ${sent.stderr}`).toBe(true);
+        }
+      // `cat -v` prints what it read after the Enter; the tty echo shows it too.
+      const deadline = Date.now() + 5_000;
+      let shot = "";
+      while (Date.now() < deadline) {
+        shot = (await exec("tmux", "capture-pane", "-p", "-t", "semi")).stdout;
+        if (shot.split("\n").filter((l) => l.trim() !== "").length >= 2) break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      expect(shot.split("\n")[0]).toBe(";let x = 1;a;bp;;^[;");
+      await exec("tmux", "kill-session", "-t", "semi");
     });
   },
 );

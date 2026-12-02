@@ -28,6 +28,7 @@
 // (msg.ts) is the thing you actually want, and it is for sessions you are NOT
 // focused on.
 import type { CompanionConfig } from "../config.js";
+import { literalKeyGroups } from "../tmux.js";
 import type { DockerRunner } from "./companion.js";
 import { ACCENT, BAD, MUTED, OK, RESET, SEP, WARN } from "./design.js";
 import { displayWidth, fit } from "./paint.js";
@@ -622,11 +623,12 @@ export class CompanionSidebar {
       .catch(() => settle(false, ""));
   }
 
-  /** Literal text (`send-keys -l`) then Enter — two invocations, because `-l`
-   * is a flag of the command and Enter must arrive as a named key. */
+  /** Literal text (`send-keys -l`) then Enter — separate invocations, because
+   * `-l` is a flag of the command and Enter must arrive as a named key (and a
+   * trailing `;`, tmux's separator, as a key code: literalKeyGroups). */
   async send(text: string): Promise<void> {
     await this.inOrder(async () => {
-      await this.tmux(["-l", "--", sidebarInputText(text)]);
+      for (const group of literalKeyGroups(sidebarInputText(text))) await this.tmux(group);
       await this.tmux(["Enter"]);
     });
     this.offset = 0; // a send always returns the mirror to the live tail
