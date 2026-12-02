@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ReviewedHeadRow } from "./state.js";
 import {
+  authorRepliedSinceReview,
   snapshotMark,
   standingReview,
   type StandingMarkSnapshot,
@@ -191,11 +192,7 @@ function parseGuardedNoop(
   // The guard-2 condition, re-derived from the record's own evidence. `>=`
   // reads an ambiguous same-millisecond reply as new evidence, exactly as
   // guards.ts does.
-  if (
-    recorded.last_author_reply_at !== null &&
-    recorded.last_author_reply_at >= recorded.reviewed_at
-  )
-    return undefined;
+  if (authorRepliedSinceReview(recorded)) return undefined;
   const asRow: ReviewedHeadRow = {
     pr: value.pr!,
     head_sha: recorded.head_sha,

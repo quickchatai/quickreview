@@ -75,6 +75,7 @@ import { IMAGE_APP_ROOT } from "./installkind.js";
 import { appStamp } from "./appstamp.js";
 import { isInside } from "@quickchatai/pi-quickreview/src/pathinside.js";
 import type { ScanSandboxConfig } from "./config.js";
+import type { LaunchOutcome } from "@quickchatai/pi-quickreview/src/scan/scanverbs.js";
 import { isPinned } from "@quickchatai/pi-quickreview/src/reviewconfig.js";
 import { CATALOG_FILES } from "@quickchatai/pi-quickreview/src/reviewhost.js";
 import type { LoginSummary } from "@quickchatai/pi-quickreview/src/engine/auth.js";
@@ -121,9 +122,7 @@ export { loginInPi } from "./pilogin.js";
 /** What a launch answers: the run the driver recorded (as `qcr scan`'s
  * `DetachOutcome` carries it — `R` is its run record), its log and, from a
  * sandbox, its container; or a refusal. */
-export type StartOutcome<R = unknown> =
-  | { ok: true; run: R; log: string; container?: string }
-  | { ok: false; errors: string[]; usage?: true };
+export type StartOutcome<R = unknown> = LaunchOutcome<R>;
 
 /** In-container paths of a scan sandbox. The image fixes the app's and the
  * pi home's; the rest are the companion's own mount points, so code inside
@@ -915,7 +914,9 @@ export function dockerDetach<R = unknown>(
       ? await deps.memory()
       : { network: "", endpoint: "", notes: ["memory wiring not resolved"] };
     const keys = reviewerKeyFile(memory, join(operatorStateHome(deps.env), SCAN_KEYS_FILE));
-    if (typeof keys === "object") return refuse(keys.failed);
+    // Memory degrades, never refuses: a key that cannot be prepared leaves the
+    // scan without memory writes, and the wiring's notes say why.
+    if (typeof keys === "object") memory.notes = [...(memory.notes ?? []), keys.failed];
     const plan: ScanBoxPlan = {
       name: scanContainerName(install, token),
       image: deps.sandbox.image,
@@ -929,7 +930,7 @@ export function dockerDetach<R = unknown>(
       ...(source === null ? { shippedConfig: true as const } : {}),
       install,
       token,
-      ...(keys !== "" ? { keysFile: keys } : {}),
+      ...(typeof keys === "string" && keys !== "" ? { keysFile: keys } : {}),
       memory,
     };
     const started = join(home, STARTED_DIR, `${token}.json`);

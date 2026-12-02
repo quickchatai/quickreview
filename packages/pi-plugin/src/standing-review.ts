@@ -63,6 +63,18 @@ export function standingReview(mark: StandingMarkSnapshot | undefined | null): S
   return { kind: "unknown", posted_event: mark.posted_event ?? null };
 }
 
+/** Guard 2's evidence rule: has the author replied at or after the review?
+ * `>=`, not `>`: a reply stamped in the same millisecond as the review is
+ * ambiguous, and the safe reading of an ambiguous reply is "new evidence".
+ * Re-stamping the mark clears the reply, so this cannot loop. The one reading
+ * the guard, the exact-head recovery, the journal and the receipt share. */
+export function authorRepliedSinceReview(mark: {
+  last_author_reply_at: string | null | undefined;
+  reviewed_at: string;
+}): boolean {
+  return !!mark.last_author_reply_at && mark.last_author_reply_at >= mark.reviewed_at;
+}
+
 /** The decided standing verdict, or null when none stands (no mark, an
  * undecided legacy mark, or a COMMENT-only / bare mark). */
 export function standingVerdict(
