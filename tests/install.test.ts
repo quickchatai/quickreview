@@ -1430,6 +1430,39 @@ describe("migrate repoints the compose .env", () => {
     expect(readFileSync(envFile, "utf8")).toBe(`QCR_SECRETS_DIR=${secretsHome(env)}\n`);
   });
 
+  // `model-env/` is a directory of credential files the workers read one by
+  // one (src/modelenv.ts): a home `model-env/` stands in for the mounted one
+  // only when it holds every file in it, byte for byte — never because both
+  // are directories.
+  // MUTATION: let two directories pass standsIn without reading a child —
+  // the mount moves onto the empty model-env/ and the key is gone.
+  it("holds the mount while the home's model-env/ lacks a credential the legacy one has", async () => {
+    const { cmdInstall } = await import("../src/cli.js");
+    mkdirSync(join(legacy(), "model-env"), { recursive: true });
+    writeFileSync(join(legacy(), "app.pem"), "PEM\n", { mode: 0o600 });
+    writeFileSync(join(legacy(), "model-env", "OPENAI_API_KEY"), "sk-1\n", { mode: 0o600 });
+    mkdirSync(join(secretsHome(env), "model-env"), { recursive: true });
+    const envFile = join(root, ".env");
+    writeFileSync(envFile, `QCR_SECRETS_DIR=${legacy()}\n`);
+    const out: string[] = [];
+    cmdInstall(["migrate"], { root, env, log: (l) => out.push(l) });
+    // The legacy dir is kept whole, and the mount stays on it.
+    expect(readFileSync(envFile, "utf8")).toBe(`QCR_SECRETS_DIR=${legacy()}\n`);
+    expect(readFileSync(join(legacy(), "model-env", "OPENAI_API_KEY"), "utf8")).toBe("sk-1\n");
+    expect(readFileSync(join(legacy(), "app.pem"), "utf8")).toBe("PEM\n");
+    expect(repointComposeSecrets({ root, env })).toMatchObject({
+      kind: "held",
+      differ: ["model-env"],
+    });
+    expect(out.join("\n")).not.toMatch(/docker compose up -d/);
+
+    // Once the home's copy holds the same key, the mount follows.
+    writeFileSync(join(secretsHome(env), "model-env", "OPENAI_API_KEY"), "sk-1\n", {
+      mode: 0o600,
+    });
+    expect(repointComposeSecrets({ root, env }).kind).toBe("repointed");
+  });
+
   it("leaves the line while the home does not exist yet (nothing was moved)", () => {
     const envFile = join(root, ".env");
     mkdirSync(root, { recursive: true });

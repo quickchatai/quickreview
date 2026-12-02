@@ -1148,16 +1148,25 @@ export function repointComposeSecrets(opts: { root: string; env?: InstallEnv }):
 }
 
 /** Whether the home's entry `b` can stand in for the mounted one `a`: two
- * regular files must hold identical bytes; two non-files (migrate skips
- * those) pass; a file against a non-file, a missing `b`, or anything
- * unreadable, does not. The one rule both `migrateSecrets` (what keeps the
- * legacy dir whole) and `repointComposeSecrets` (what holds the mount) use. */
-function standsIn(a: string, b: string): boolean {
+ * regular files must hold identical bytes; a directory must be matched by a
+ * directory holding a stand-in for every entry of `a` (`model-env/` is read
+ * file by file — src/modelenv.ts — so an empty or partial one is not the
+ * working one); two other non-files pass; a mismatch of kinds, a missing `b`,
+ * or anything unreadable, does not. The one rule both `migrateSecrets` (what
+ * keeps the legacy dir whole) and `repointComposeSecrets` (what holds the
+ * mount) use. */
+function standsIn(a: string, b: string, depth = 0): boolean {
   try {
-    const aFile = statSync(a).isFile();
-    const bFile = statSync(b).isFile();
-    if (!aFile || !bFile) return !aFile && !bFile;
-    return readFileSync(a).equals(readFileSync(b));
+    const sa = statSync(a);
+    const sb = statSync(b);
+    if (sa.isFile() || sb.isFile())
+      return sa.isFile() && sb.isFile() && readFileSync(a).equals(readFileSync(b));
+    if (sa.isDirectory() || sb.isDirectory()) {
+      // A link cycle under a secrets dir is no credential layout: refused.
+      if (!sa.isDirectory() || !sb.isDirectory() || depth >= 16) return false;
+      return readdirSync(a).every((name) => standsIn(join(a, name), join(b, name), depth + 1));
+    }
+    return true;
   } catch {
     return false;
   }
