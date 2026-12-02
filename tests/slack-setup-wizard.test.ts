@@ -2,8 +2,8 @@
 // no prompts, no real files. The load-bearing one is patchConfigToml: the real
 // config.toml goes in, the daemon's own parseConfig reads the result back.
 import { describe, expect, it } from "vitest";
-import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseConfig } from "../src/config.js";
@@ -671,5 +671,20 @@ describe("enableSlack", () => {
     const out = wiz.enableSlack('[slack]\nchannel = "x"\n\n[owner]\nenabled = false\n');
     expect(wiz.readSlackValues(out).enabled).toBe(true);
     expect(out).toContain("[owner]\nenabled = false");
+  });
+});
+
+describe("writeFileAtomic", () => {
+  it("publishes the text at the path and leaves no temp file behind", () => {
+    const dir = mkdtempSync(join(tmpdir(), "qcr-atomic-"));
+    try {
+      const target = join(dir, "config.toml");
+      wiz.writeFileAtomic(target, "a = 1\n");
+      wiz.writeFileAtomic(target, "a = 2\n");
+      expect(readFileSync(target, "utf8")).toBe("a = 2\n");
+      expect(readdirSync(dir)).toEqual(["config.toml"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
