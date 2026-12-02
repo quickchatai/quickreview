@@ -42,7 +42,7 @@ import { resolveLayout } from "./layout.js";
 import type { SshRunner } from "./remote.js";
 import {
   commandFileName,
-  commandResultArgv,
+  pollCommandReceipt,
   commandWriteArgv,
   commandWriteFailure,
   noReceiptReason,
@@ -80,7 +80,7 @@ export class NoneIssueSink implements IssueSink {
 
 /** The filesystem wayfinder tracker — a thin adapter over the auto-filer,
  * so the ticket format, the id claim, the crash-safe order and the
- * quiet-skip on an unavailable tracker are exactly autofile.ts's. */
+ * skip on an unavailable tracker (reported as `refused`) are exactly autofile.ts's. */
 export class WayfinderIssueSink implements IssueSink {
   readonly kind = "wayfinder" as const;
 
@@ -90,8 +90,14 @@ export class WayfinderIssueSink implements IssueSink {
   ) {}
 
   async file(defects: MemoryEntry[], nowIso: string): Promise<SinkReport> {
-    const filed = await autofileDefects(this.paths, defects, nowIso, this.store);
-    return { filed: filed.map((f) => ({ id: f.ticketId, key: f.key })) };
+    let refused: string | undefined;
+    const filed = await autofileDefects(this.paths, defects, nowIso, this.store, (err) => {
+      refused = `tracker unavailable (${(err instanceof Error ? err.message : String(err)).slice(0, 200)})`;
+    });
+    return {
+      filed: filed.map((f) => ({ id: f.ticketId, key: f.key })),
+      ...(refused !== undefined ? { refused } : {}),
+    };
   }
 }
 
@@ -183,21 +189,17 @@ export class GithubIssueSink implements IssueSink {
       return { ok: false, reason: `command write failed (${failed.reason.slice(0, 200)})` };
     // Read the daemon's verdict, not the write's: a cap or dedup refusal is a
     // real answer, and only a receipt may stamp the entry as filed.
-    const deadline = this.now().getTime() + this.cfg.msg_timeout_s * 1000;
-    while (this.now().getTime() < deadline) {
-      await this.sleep(2000);
-      const probe = await this.ssh(this.cfg.ssh_host, commandResultArgv(this.cfg, name));
-      if (!probe.ok) continue;
-      const body = probe.stdout.trim();
-      if (body === "pending" || body === "") continue;
-      let result: { ok?: unknown; reason?: unknown; issue?: unknown; duplicate_of?: unknown };
-      try {
-        result = JSON.parse(body) as typeof result;
-      } catch {
-        // A concurrent reader can see the daemon still writing its receipt.
-        continue;
-      }
-      if (typeof result !== "object" || result === null || Array.isArray(result)) continue;
+    const polled = await pollCommandReceipt(
+      { cfg: this.cfg, ssh: this.ssh, now: this.now, sleep: this.sleep },
+      name,
+    );
+    if (polled.receipt) {
+      const result = polled.receipt as {
+        ok?: unknown;
+        reason?: unknown;
+        issue?: unknown;
+        duplicate_of?: unknown;
+      };
       if (
         result.ok !== true &&
         typeof result.duplicate_of === "number" &&

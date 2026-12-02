@@ -327,7 +327,7 @@ ${e.text}
 /**
  * File every unfiled defect entry; returns what was filed. Never throws — a
  * broken tracker (or an unreachable memory store) must not take down the TUI
- * poll loop.
+ * poll loop; a tracker failure is handed to `onError` instead.
  *
  * Two dedup guards, in this order: the entry's own `filed=` tag (checked
  * first — it survives a tracker that was rebuilt, and the tracker is scanned
@@ -345,6 +345,7 @@ export async function autofileDefects(
   defects: MemoryEntry[],
   nowIso: string,
   store?: MemoryStore,
+  onError?: (err: unknown) => void,
 ): Promise<AutoFiled[]> {
   const filed: AutoFiled[] = [];
   const stamps: Array<{ entry: MemoryEntry; ticketId: string }> = [];
@@ -371,8 +372,10 @@ export async function autofileDefects(
           stamps.push({ entry: e, ticketId: `FT-${id}` });
         }
       });
-  } catch {
-    /* tracker unavailable — quietly do nothing this tick */
+  } catch (err) {
+    // Tracker unavailable: nothing more is filed this tick, but the caller is
+    // told why (a silent failure reads as "nothing new to file").
+    onError?.(err);
   }
   if (store) for (const { entry, ticketId } of stamps) await stampFiled(store, entry, ticketId);
   return filed;

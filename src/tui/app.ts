@@ -1455,9 +1455,7 @@ export class App {
       if (this.view.eventsFocus) {
         this.scrollEvents(delta);
       } else if (!this.scrollDetail(ev.x, ev.y, delta)) {
-        const sorted = visiblePrs(this.view);
-        this.view.selected = moveSelection(this.view.selected, delta, sorted.length);
-        this.selectionMoved(sorted[this.view.selected]?.number);
+        this.moveBoardSelection(delta);
       }
       this.repaint();
       return;
@@ -1667,10 +1665,8 @@ export class App {
           this.scrollEvents(delta);
           break;
         }
-        const sorted = visiblePrs(this.view);
-        this.view.selected = moveSelection(this.view.selected, delta, sorted.length);
         this.msgDraft = undefined; // board navigation drops a cancelled draft
-        this.selectionMoved(sorted[this.view.selected]?.number);
+        this.moveBoardSelection(delta);
         break;
       }
       case "escape":
@@ -1734,7 +1730,7 @@ export class App {
       case "newer":
         // `[ ]` step the viewer's streams — registered only while it is up.
         if (this.tab === "board" && this.viewerOn(this.selectedPr))
-          this.stepViewer(this.selectedPr, "stream", key.kind === "older" ? -1 : 1);
+          this.stepViewerKey(this.selectedPr, key.kind === "older" ? "[" : "]");
         return;
       case "char":
         // `< >` step the viewer's rounds.
@@ -1743,7 +1739,7 @@ export class App {
           this.tab === "board" &&
           this.viewerOn(this.selectedPr)
         ) {
-          this.stepViewer(this.selectedPr, "round", key.ch === "<" ? -1 : 1);
+          this.stepViewerKey(this.selectedPr, key.ch);
           return;
         }
         // F clears the board filter — the indicator promises it.
@@ -1802,6 +1798,19 @@ export class App {
     });
   }
 
+  /** Move the board selection through the filtered list (wheel and keys alike). */
+  private moveBoardSelection(delta: number): void {
+    const sorted = visiblePrs(this.view);
+    this.view.selected = moveSelection(this.view.selected, delta, sorted.length);
+    this.selectionMoved(sorted[this.view.selected]?.number);
+  }
+
+  /** The one binding table for viewer stepping: `[ ]` streams, `< >` rounds. */
+  private stepViewerKey(pr: number, ch: "[" | "]" | "<" | ">"): void {
+    const what = ch === "[" || ch === "]" ? "stream" : "round";
+    this.stepViewer(pr, what, ch === "[" || ch === "<" ? -1 : 1);
+  }
+
   /** Step the viewer's stream (`[ ]`) or round (`< >`) and read what it now shows. */
   private stepViewer(pr: number, what: "stream" | "round", dir: 1 | -1): void {
     if (what === "stream") this.viewer.stepStream(pr, dir);
@@ -1829,8 +1838,7 @@ export class App {
       this.repaint();
       return;
     }
-    if (raw === "[" || raw === "]") return this.stepViewer(pr, "stream", raw === "[" ? -1 : 1);
-    if (raw === "<" || raw === ">") return this.stepViewer(pr, "round", raw === "<" ? -1 : 1);
+    if (raw === "[" || raw === "]" || raw === "<" || raw === ">") return this.stepViewerKey(pr, raw);
     if (raw === "\x1b[5~") this.viewer.page(pr, 1);
     else if (raw === "\x1b[6~") this.viewer.page(pr, -1);
     else if (raw === "\x1b[A") this.viewer.setOffset(pr, this.viewer.offsetFor(pr) + 1);

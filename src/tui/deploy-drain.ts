@@ -5,7 +5,8 @@
 import { randomUUID } from "node:crypto";
 import type { TuiConfig } from "../config.js";
 import {
-  commandResultArgv,
+  pollCommandReceipt,
+  stampedCommandFileName,
   commandWriteArgv,
   commandWriteFailure,
   noReceiptReason,
@@ -64,8 +65,7 @@ export function droppedDeliveriesNote(dropped: number | undefined): string {
 }
 
 export function drainCommandFileName(now: Date, clientId: string, seq: number): string {
-  const ts = now.toISOString().replace(/[:.]/g, "-");
-  return `${ts}-tui-deploy-drain-${clientId}-${String(seq).padStart(4, "0")}.json`;
+  return stampedCommandFileName(now, "tui-deploy-drain", clientId, seq);
 }
 
 export class CommandDrainSender implements DeployDrainSender {
@@ -91,14 +91,12 @@ export class CommandDrainSender implements DeployDrainSender {
     const failed = commandWriteFailure(write);
     if (failed?.definite) return { ok: false, reason: `command write failed (${failed.reason})` };
 
-    const deadline = this.now().getTime() + this.cfg.msg_timeout_s * 1000;
-    while (this.now().getTime() < deadline) {
-      await this.sleep(2000);
-      const probe = await this.ssh(this.cfg.ssh_host, commandResultArgv(this.cfg, name));
-      if (!probe.ok) continue;
-      const body = probe.stdout.trim();
-      if (body === "" || body === "pending") continue;
-      let value: {
+    const polled = await pollCommandReceipt(
+      { cfg: this.cfg, ssh: this.ssh, now: this.now, sleep: this.sleep },
+      name,
+    );
+    if (polled.receipt) {
+      const value = polled.receipt as {
         ok?: unknown;
         reason?: unknown;
         draining?: unknown;
@@ -108,14 +106,6 @@ export class CommandDrainSender implements DeployDrainSender {
         expires_at?: unknown;
         hold?: unknown;
       };
-      try {
-        value = JSON.parse(body) as typeof value;
-      } catch {
-        // A concurrent reader can see the daemon still writing its receipt.
-        continue;
-      }
-      // Valid JSON that is not an object (null, an array, a number) is no receipt: read again.
-      if (typeof value !== "object" || value === null || Array.isArray(value)) continue;
       if (value.ok !== true)
         return { ok: false, reason: resultReason(value.reason, "no reason given") };
       if (value.draining !== on)

@@ -23,7 +23,7 @@ import type { App } from "./app.js";
 import type { SshRunner } from "./remote.js";
 import {
   commandFileName,
-  commandResultArgv,
+  pollCommandReceipt,
   commandWriteArgv,
   commandWriteFailure,
   resultReason,
@@ -153,27 +153,15 @@ export class LiveControlSender implements ControlSender, CommandSender {
     // host), is definite — the one rule every command sender reads.
     const failed = commandWriteFailure(write);
     if (failed?.definite) return say("failed", `✖ ${what} failed (write failed: ${failed.reason})`);
-    const deadline = this.now().getTime() + this.cfg.msg_timeout_s * 1000;
-    let unreadable = false;
-    while (this.now().getTime() < deadline) {
-      await this.sleep(POLL_MS);
-      const probe = await this.ssh(this.cfg.ssh_host, commandResultArgv(this.cfg, name));
-      if (!probe.ok) continue;
-      const body = probe.stdout.trim();
-      if (body === "pending" || body === "") continue;
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(body);
-      } catch {
-        unreadable = true; // the daemon writes in place: a read can land mid-write
-        continue;
-      }
-      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-        unreadable = true;
-        continue;
-      }
-      unreadable = false;
-      const result = parsed as { ok?: unknown; reason?: unknown; ack?: unknown };
+    const polled = await pollCommandReceipt(
+      { cfg: this.cfg, ssh: this.ssh, now: this.now, sleep: this.sleep },
+      name,
+      this.cfg.msg_timeout_s * 1000,
+      POLL_MS,
+    );
+    const unreadable = polled.unreadable;
+    if (polled.receipt) {
+      const result = polled.receipt as { ok?: unknown; reason?: unknown; ack?: unknown };
       if (result.ok === true)
         return result.ack === "queued"
           ? say("queued", `⧗ ${what} queued — the session has it`)

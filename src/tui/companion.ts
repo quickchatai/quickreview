@@ -56,6 +56,7 @@ import { appStamp } from "../appstamp.js";
 import { TOKEN_FILE } from "./ghread.js";
 import { MEMORY_KEYS_DOC } from "../memory/health.js";
 import { MEMORY_PORT, memoryForwardPort } from "./memoryurl.js";
+import { MEMORY_BRIDGE } from "../plain/memory-bridge-defaults.mjs";
 import { rubricDir } from "./proposals.js";
 
 export interface DockerResult {
@@ -342,9 +343,9 @@ const VENDOR_EXTENSION = "extensions/vendor/openviking-pi/index.ts";
  */
 export const MEMORY = {
   /** User-defined docker bridge shared by the forward and the companion. */
-  network: "qcr-memory",
-  subnet: "198.51.100.0/24",
-  gateway: "198.51.100.1",
+  network: MEMORY_BRIDGE.network,
+  subnet: MEMORY_BRIDGE.subnet,
+  gateway: MEMORY_BRIDGE.gateway,
   /** Same port the server listens on in the VM container ([openviking] port). */
   port: MEMORY_PORT,
   /** The OpenViking user whose memory the companion owns — becomes the
