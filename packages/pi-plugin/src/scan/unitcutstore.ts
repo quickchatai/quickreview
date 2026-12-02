@@ -97,10 +97,17 @@ export interface CutStatus {
 
 /** Why a stored cut is not one this version can read, or null when it is (or
  * is absent). Structure only — the partition itself is `checkCut`'s. */
-function cutShapeError(cut: unknown): string | null {
+function cutShapeError(cut: unknown, kind: "saved" | "draft"): string | null {
   if (cut === null) return null;
   if (typeof cut !== "object") return "is not an object";
-  const c = cut as { units?: unknown; ignored?: unknown };
+  const c = cut as {
+    units?: unknown;
+    ignored?: unknown;
+    saved_at?: unknown;
+    head?: unknown;
+    updated_at?: unknown;
+    source?: unknown;
+  };
   const strings = (v: unknown): boolean =>
     Array.isArray(v) && v.every((x) => typeof x === "string");
   if (!Array.isArray(c.units)) return "has no `units` array";
@@ -116,6 +123,16 @@ function cutShapeError(cut: unknown): string | null {
     }
   }
   if (!strings(c.ignored)) return "has no `ignored` array of paths";
+  // The metadata the status view renders (`head.slice`, the timestamps) is read
+  // on trust too, so a wrong type is reported here, not thrown there.
+  if (kind === "draft") {
+    if (typeof c.updated_at !== "string") return "has no `updated_at` string";
+    if (typeof c.source !== "string") return "has no `source` string";
+  } else {
+    if (typeof c.saved_at !== "string") return "has no `saved_at` string";
+    if (c.head !== undefined && c.head !== null && typeof c.head !== "string")
+      return "has a `head` that is not a string or null";
+  }
   return null;
 }
 
@@ -198,7 +215,7 @@ export class UnitCutStore {
       // A hand-edited file must be reported, never crash a view: every later
       // reader (assign, splitUnit) takes the shape on trust.
       for (const key of ["saved", "previous", "draft"] as const) {
-        const bad = cutShapeError(file[key]);
+        const bad = cutShapeError(file[key], key === "draft" ? "draft" : "saved");
         if (bad !== null) throw new Error(`\`${key}\` ${bad}`);
       }
       return { file, error: null };

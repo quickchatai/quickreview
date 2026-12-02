@@ -288,6 +288,26 @@ describe("the unit cut: propose → adjust → save, persisted in the state home
   });
 });
 
+describe("a stored cut's metadata is validated like its units", () => {
+  it("a numeric saved.head is reported as an unreadable file, never a throw in the status view", () => {
+    mkdirSync(join(stateDir, "setup"), { recursive: true });
+    writeFileSync(
+      join(stateDir, UNIT_CUT_FILE),
+      JSON.stringify({
+        version: 1,
+        saved: { units: [], ignored: [], saved_at: "2026-01-01T00:00:00Z", head: 12345, files: 1 },
+        previous: null,
+        draft: null,
+      }),
+    );
+    const e = engine();
+    const s = e.status();
+    expect(s.ok).toBe(false);
+    expect(s.cut_file_unreadable).toBe(true);
+    expect(s.problems.join("\n")).toMatch(/`saved` has a `head`/);
+  });
+});
+
 describe("cases — the saved cut split to fit, names kept", () => {
   it("refuses without a saved cut: nothing runs on a guess", () => {
     const e = engine();
