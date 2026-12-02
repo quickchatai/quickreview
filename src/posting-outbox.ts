@@ -74,9 +74,12 @@ export interface PostingJob {
    * (`pr-unreadable`), so an exhausted job never claims a POST it did not
    * send. A deferral starts the count afresh. */
   unposted_attempts?: number;
-  /** Deferred retry only: GitHub asked for a wait (`Retry-After`, a
-   * rate-limit reset) that ends here. No attempt — read or POST — runs
-   * before it; the retry window's end still exhausts the job on time. */
+  /** GitHub asked for a wait (`Retry-After`, a rate-limit reset) that ends
+   * here. Deferred retry: no attempt — read or POST — runs before it, and the
+   * retry window's end still exhausts the job on time. Ordinary delivery: the
+   * window's end expires the job without a read while it holds; a wait that
+   * is only the outbox's own backoff is not recorded here, so the marker is
+   * read before such a job expires. */
   not_before?: string;
   /** The ordinary delivery's window ran out (`failed` with this set): the
    * terminal proof the verdict watcher's posting proof reads as `exhausted`,
@@ -539,10 +542,26 @@ export class PostingOutbox {
       rmSync(lock, { recursive: true, force: true });
     }
   }
-  private schedule(path: string, j: PostingJob, error: string, minimumMs = 0): void {
+  /** The ordinary delivery's next attempt: after our own backoff, after
+   * `minimumMs` (a wait of ours: the quiet window, the gap between negative
+   * reads), and after the wait GitHub asked for (`retryAfter`), which is kept
+   * on the job as `not_before` — the one wait the window's end may not read
+   * GitHub inside (`deliver`). */
+  private schedule(
+    path: string,
+    j: PostingJob,
+    error: string,
+    minimumMs = 0,
+    retryAfter: Pick<GitHubFailure, "retryAfterMs"> = {},
+  ): void {
+    const now = this.now().getTime();
     j.last_error = error;
+    const notBefore = notBeforeOf(retryAfter, now);
+    if (notBefore) j.not_before = notBefore;
+    else delete j.not_before;
     const backoff = Math.min(900_000, 30_000 * 2 ** Math.min(j.attempts, 5));
-    j.next_attempt_at = new Date(this.now().getTime() + Math.max(minimumMs, backoff)).toISOString();
+    const wait = Math.max(minimumMs, retryAfter.retryAfterMs ?? 0, backoff);
+    j.next_attempt_at = new Date(now + wait).toISOString();
     writePostingFile(path, j);
     this.deps.log(`posting pending: ${error}`, j);
   }
@@ -758,7 +777,10 @@ export class PostingOutbox {
       const unposted = j.unposted_attempts ?? 0;
       const { windowEnd } = this.deferredSchedule(d, row, unposted);
       const ceiling = Date.parse(row.first_failed_at) + d.windowMs * DEFERRED_READ_WINDOW_FACTOR;
-      const lastChance = this.now().getTime() >= windowEnd;
+      // Read the clock at each decision, never once up front: an await in
+      // between (the marker read) can run past the window's end.
+      const pastWindow = (): boolean => this.now().getTime() >= windowEnd;
+      const lastChance = pastWindow();
       if (!d.ledger.beginPostingRetryAttempt(j.posting_key, row.attempts, iso())) return false;
       row = d.ledger.postingRetry(j.posting_key) ?? row;
       j.attempts = row.attempts; // every outcome below persists and logs the ledger's count
@@ -776,15 +798,22 @@ export class PostingOutbox {
         writePostingFile(path, j);
         this.deps.log(`deferred posting attempt ${row.attempts} ${what}: ${detail}`, j);
       };
-      // A POST was sent (or may have been) and failed.
-      const failed = (detail: string): void => {
+      // A POST was sent (or may have been) and failed. A wait GitHub asked
+      // for with the failure (`Retry-After` on a 5xx) is kept on the job, as
+      // for an attempt that sent nothing.
+      const failed = (
+        detail: string,
+        retryAfter: Pick<GitHubFailure, "retryAfterMs"> = {},
+      ): void => {
         const posts = row.attempts - unposted;
-        if (lastChance || posts >= d.offsetsMs.length) {
+        if (pastWindow() || posts >= d.offsetsMs.length) {
           exhaust(
             `${posts} POST attempt(s) inside ${Math.round((windowEnd - Date.parse(row.first_failed_at)) / 60_000)} min of the first failure; last: ${detail}`,
           );
           return;
         }
+        const notBefore = notBeforeOf(retryAfter, this.now().getTime());
+        if (notBefore) j.not_before = notBefore;
         reschedule(detail, "failed");
       };
       // Nothing was sent: the attempt is given back to the POST budget, and
@@ -851,7 +880,9 @@ export class PostingOutbox {
         this.fail(path, j, "deferred posting abandoned: round no longer running");
         return true;
       }
-      if (lastChance) {
+      // The window's end, read again after the marker read: a read that ran
+      // past it is never followed by a POST.
+      if (pastWindow()) {
         exhaust(
           "the retry window passed before the next attempt could run (no POST past the window)",
         );
@@ -887,7 +918,7 @@ export class PostingOutbox {
         const f = classifyGitHubFailure(error);
         if (f.kind === "rate_limited") unsent(`rate limited: ${String(error)}`, f);
         else if (f.kind === "rejected") exhaust(`GitHub rejected the review: ${String(error)}`);
-        else failed(String(error));
+        else failed(String(error), f);
       }
       return true;
     } finally {
@@ -978,11 +1009,17 @@ export class PostingOutbox {
       // Another worker may have advanced the schedule before we acquired.
       const fresh = readPostingJob(path);
       if (!fresh || fresh.status !== "pending") return;
-      if (Date.parse(fresh.next_attempt_at) > this.now().getTime()) {
-        // Not due yet, but the window may be over: the bound holds without
-        // calling GitHub before the wait it asked for has passed.
-        this.deliveryExpired(path, fresh, fresh.last_error ?? "no attempt succeeded");
-        return;
+      const now = this.now().getTime();
+      if (Date.parse(fresh.next_attempt_at) > now) {
+        // Not due yet, but the window may be over. While a wait GitHub asked
+        // for still holds, the bound holds without calling GitHub; a wait that
+        // is only our own backoff falls through to the marker read, so a
+        // review the last POST landed confirms rather than expires.
+        if (!this.windowPassed(fresh)) return;
+        if (fresh.not_before !== undefined && Date.parse(fresh.not_before) > now) {
+          this.deliveryExpired(path, fresh, fresh.last_error ?? "no attempt succeeded");
+          return;
+        }
       }
       j = fresh;
       // Reread after lock: a concurrent shell may have completed meanwhile.
@@ -1016,7 +1053,7 @@ export class PostingOutbox {
         reviews = await this.deps.adapter.listReviewsFull(j.pr);
       } catch (error) {
         if (this.deliveryExpired(path, j, `marker read failed: ${String(error)}`)) return;
-        this.schedule(path, j, String(error), classifyGitHubFailure(error).retryAfterMs ?? 0);
+        this.schedule(path, j, String(error), 0, classifyGitHubFailure(error));
         return;
       }
       const matches = this.markedReviews(reviews, j);
@@ -1082,8 +1119,7 @@ export class PostingOutbox {
           j.unposted_attempts = (j.unposted_attempts ?? 0) + 1;
           // A read the delivery depends on (the PR, an approval's CI) could
           // not be read: retried, inside the delivery window.
-          if (result.blocked === "pr-unreadable")
-            this.schedule(path, j, result.blocked, result.retryAfterMs ?? 0);
+          if (result.blocked === "pr-unreadable") this.schedule(path, j, result.blocked, 0, result);
           else this.fail(path, j, `posting guard: ${result.blocked}`);
           return;
         }
@@ -1101,13 +1137,15 @@ export class PostingOutbox {
         const f = classifyGitHubFailure(error);
         // Explicit client rejection is not ambiguous acceptance. Rate-limit
         // responses retain delivery debt; permission/validation errors are loud.
+        // Any other failure retains it too, after the wait GitHub asked for
+        // with it (`Retry-After` on a 5xx), as for a rate limit.
         if (f.kind === "rate_limited") {
           delete j.attempted_at;
           rmSync(postingReceiptPath(this.deps.dir, j.pr, j.round_no)); // explicit rate-limit rejection
-          this.schedule(path, j, String(error), f.retryAfterMs ?? 60_000);
+          this.schedule(path, j, String(error), f.retryAfterMs === undefined ? 60_000 : 0, f);
         } else if (f.kind === "rejected") {
           this.fail(path, j, String(error));
-        } else this.schedule(path, j, String(error));
+        } else this.schedule(path, j, String(error), 0, f);
       }
     } finally {
       rmSync(lock, { recursive: true, force: true });

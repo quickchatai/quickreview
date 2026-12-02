@@ -370,6 +370,48 @@ describe("durable review delivery", () => {
     await worker().tick();
     expect(jobFile().next_attempt_at).toBe(new Date(clock + 30 * 60_000).toISOString());
   });
+  // A 5xx may carry GitHub's wait (`Retry-After` on a 503); the classifier
+  // keeps it, and the ordinary delivery honours it like a rate limit's.
+  // MUTATION: schedule the transient POST failure without its retryAfterMs — this fails.
+  it("a POST that failed with a long Retry-After waits that long before the next attempt", async () => {
+    createReview.mockRejectedValueOnce(
+      new GitHubRequestError("POST", "/x", 503, "GitHub unavailable", 30 * 60_000),
+    );
+    await worker().tick();
+    expect(createReview).toHaveBeenCalledTimes(1);
+    expect(jobFile().next_attempt_at).toBe(new Date(clock + 30 * 60_000).toISOString());
+    expect(jobFile().not_before).toBe(new Date(clock + 30 * 60_000).toISOString());
+  });
+  // Our own backoff is not GitHub's wait: when the window ends inside it,
+  // the marker read still runs, and a review the last POST landed confirms.
+  // MUTATION: expire a not-yet-due job without the marker read whatever its wait — this fails.
+  it("a window that ends inside our own backoff reads the marker before it expires", async () => {
+    const expired = vi.fn();
+    job.attempts = 5; // the backoff is now its 15-minute cap
+    save();
+    advance(50 * 60_000);
+    createReview.mockImplementationOnce(async () => {
+      reviews.push({
+        id: 77,
+        user: "review[bot]",
+        body: job.payload.body,
+        commit_id: head,
+        state: "COMMENTED",
+        submitted_at: new Date(clock).toISOString(),
+      });
+      throw new Error("connection reset after acceptance");
+    });
+    await boundedWorker(expired).tick();
+    expect(createReview).toHaveBeenCalledTimes(1);
+    expect(Date.parse(jobFile().next_attempt_at)).toBe(clock + 15 * 60_000);
+    expect(jobFile().not_before).toBeUndefined();
+    advance(10 * 60_000); // minute 60: the window's end, inside our backoff
+    await boundedWorker(expired).tick();
+    expect(expired).not.toHaveBeenCalled();
+    expect(createReview).toHaveBeenCalledTimes(1);
+    expect(readPostingReceipt(dir, 12, 1)).toMatchObject({ status: "confirmed", gh_review_id: 77 });
+    expect(jobFile()).toMatchObject({ status: "done" });
+  });
   it("without a window the ordinary delivery keeps its debt", async () => {
     listReviewsFull.mockRejectedValue(new Error("offline"));
     for (let i = 0; i < 5; i++) {
