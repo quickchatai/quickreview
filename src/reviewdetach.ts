@@ -193,6 +193,11 @@ function readJson<T>(path: string): T | null {
   }
 }
 
+/** A PR's lock key. GitHub names one repository in any case, and the PR
+ * target's own check compares the spellings so (prtarget.ts
+ * `parsePrTarget`): `Owner/Repo#5` and `owner/repo#5` are one claim. */
+const prKey = (repo: string, number: number): string => `pr:${repo.toLowerCase()}#${number}`;
+
 /** The target a review is of, from its arguments alone (git only; no network). */
 export function identifyTarget(rest: readonly string[], cwd: string): Identified {
   let pr: string | undefined;
@@ -250,7 +255,7 @@ export function identifyTarget(rest: readonly string[], cwd: string): Identified
       ...(repo !== undefined ? { repo } : {}),
     });
     if (!p.ok) return { ok: false, error: p.error };
-    return { ok: true, key: `pr:${p.repo}#${p.number}`, label: `PR ${p.repo}#${p.number}` };
+    return { ok: true, key: prKey(p.repo, p.number), label: `PR ${p.repo}#${p.number}` };
   }
   const r = uncommitted ? resolveUncommitted(cwd) : resolveBranch(cwd, base);
   if (!r.ok) return { ok: false, error: r.error };

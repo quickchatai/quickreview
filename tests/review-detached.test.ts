@@ -649,6 +649,38 @@ describe("identifyTarget", () => {
   });
 });
 
+describe("identifyTarget for a PR", () => {
+  // GitHub names one repository in any case, and the PR target's own check
+  // (packages/pi-plugin/src/prtarget.ts parsePrTarget) compares the spellings
+  // so. MUTATION: key a PR by its repository as spelled (drop the
+  // toLowerCase from the PR key in reviewdetach.ts) — two spellings of one PR
+  // are two claims, a second review of it starts, and this fails.
+  it("keys a PR by its repository in any case, so a second spelling of a running PR is refused", async () => {
+    const dir = join(tmp, "prcase");
+    mkdirSync(dir);
+    const a = identifyTarget(["5", "--repo", "Owner/Repo"], dir);
+    const b = identifyTarget(["https://github.com/owner/repo/pull/5", "--repo", "OWNER/REPO"], dir);
+    expect(a.ok && b.ok).toBe(true);
+    if (a.ok && b.ok) {
+      expect(a.key).toBe(b.key);
+      // the label keeps the spelling the person gave
+      expect(a.label).toBe("PR Owner/Repo#5");
+    }
+    const h = harness({ identify: (rest) => identifyTarget(rest, dir) });
+    expect(await runDetachedVerb("start", ["5", "--repo", "Owner/Repo"], true, h.deps)).toBe(0);
+    expect(
+      await runDetachedVerb(
+        "start",
+        ["https://github.com/owner/repo/pull/5", "--repo", "owner/repo"],
+        true,
+        h.deps,
+      ),
+    ).toBe(1);
+    expect(json(h).errors[0]).toMatch(/already running.*run1/);
+    expect(h.launched).toHaveLength(1);
+  });
+});
+
 describe("identifyTarget for a diff", () => {
   it("keys a diff file by its content, needs no repository, and refuses a piped one", () => {
     const dir = join(tmp, "difftarget");
