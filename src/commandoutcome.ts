@@ -12,6 +12,12 @@ export interface CommandWrite {
   ok: boolean;
   stderr: string;
   code: number | null;
+  /** A runner that keeps a numeric `code` for a process that gave none (the
+   * onboarding runners' ProcessResult, src/onboard/engine.ts, keeps 1) says
+   * so in one of these instead: its deadline stopped the write, or the write
+   * ended with no exit code of its own. Either reads as a null `code`. */
+  timedOut?: true;
+  noExitCode?: true;
 }
 
 /** The `reason` of a daemon result file, made safe to paint. Every result
@@ -31,19 +37,20 @@ export function resultReason(value: unknown, fallback: string): string {
 /** What a failed command write proves. The write script's own refusal (any
  * exit code but ssh's 255: no commands dir, a symlinked operator dir) is
  * `definite` — nothing was published. A transport failure (ssh exit 255, a
- * timeout or spawn error: no exit code) can land after the remote rename
- * published the file, so it is no proof of non-delivery: the caller still
- * reads the daemon's receipt, and says the outcome is unknown when none comes.
- * Undefined for a write that succeeded. The reason is the last stderr line,
- * made safe to paint. */
+ * timeout or spawn error: no exit code, or a runner's flag saying so) can
+ * land after the remote rename published the file, so it is no proof of
+ * non-delivery: the caller still reads the daemon's receipt, and says the
+ * outcome is unknown when none comes. Undefined for a write that succeeded.
+ * The reason is the last stderr line, made safe to paint. */
 export function commandWriteFailure(
   write: CommandWrite,
 ): { definite: boolean; reason: string } | undefined {
   if (write.ok) return undefined;
   const why = write.stderr.trim().split("\n").at(-1) ?? "";
+  const code = write.timedOut === true || write.noExitCode === true ? null : write.code;
   return {
-    definite: write.code !== null && write.code !== 255,
-    reason: resultReason(why, `exit ${write.code ?? "?"}`),
+    definite: code !== null && code !== 255,
+    reason: resultReason(why, `exit ${code ?? "?"}`),
   };
 }
 
