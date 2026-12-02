@@ -63,6 +63,15 @@
 //      named profile reviews that target in full once rather than take
 //      another profile's round as its own. `covers` keeps taking a
 //      no-coverage round for the profile whose own file it is.
+//   8. a feedback receipt's unscoped comment episode: before episodes named
+//      the GitHub object, a [feedback] top-level comment and a review body
+//      were both `episode=comment-<id>`, and the companion wrote its
+//      #adjudication / #feedback-review / #feedback-action receipts under
+//      that name. They are `issue-comment-<id>` and `review-body-<id>` now
+//      (`comment-<id>` is the review comment's alone), and an old receipt
+//      still settles its signal while no other signal on the PR claims the
+//      old name (feedbackPresentation, src/tui/feedbacktab.ts). The receipts
+//      live in reviewer memory for good.
 // Not a fold: regression.ts's Recommendation "ask-owner-legacy" → "ask-owner" —
 // that value is produced and rendered only, never parsed back, so there is no
 // input side to keep.
@@ -85,6 +94,8 @@ import {
   type CommandDeps,
 } from "../src/commands.js";
 import { whyJson } from "../src/cli.js";
+import { memoryEntryFor } from "../src/feedback.js";
+import type { MemoryEntry } from "../src/memory/store.js";
 import { parseConfig, TUI_DEFAULTS } from "../src/config.js";
 import {
   LEGACY_MODEL_KEY_ENV,
@@ -105,6 +116,7 @@ import { OriginStore, parseOriginRecord } from "../src/slack/origin.js";
 import { buildStatusSnapshot, foldSlackTier, StateStore } from "../src/state.js";
 import { App } from "../src/tui/app.js";
 import { detailLines } from "../src/tui/board.js";
+import { feedbackInbox, feedbackPresentation } from "../src/tui/feedbacktab.js";
 import { stripAnsi } from "../src/tui/paint.js";
 import { VerdictWatcher, type VerdictAdapter } from "../src/verdicts.js";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -1465,6 +1477,60 @@ describe("a profile's review state: the shared file of a build before per-profil
     const shared = write("shared.json", stateAt("aaa", "security"));
     const own = write("own.json", stateAt("bbb", "security"));
     expect(loadProfileState(own, shared, target, "security")?.rounds[0]?.head_sha).toBe("bbb");
+  });
+});
+
+// ---- fold 8: a feedback receipt's unscoped comment episode ---------------
+
+describe("feedback receipts: an unscoped comment-<id> episode is read forever", () => {
+  const entry = (text: string, ts: string): MemoryEntry => ({
+    id: `entry-${ts}`,
+    ts,
+    day: ts.slice(0, 10),
+    block: 0,
+    text,
+    tags: [],
+    links: [],
+    pinned: false,
+    hash: `hash-${ts}`,
+  });
+  const signal = (scope: "issue_comment" | "review" | "review_comment", ts: string): MemoryEntry =>
+    entry(
+      memoryEntryFor(
+        {
+          kind: "feedback_comment",
+          pr: 5372,
+          comment_id: 77,
+          in_reply_to_id: null,
+          author: "pmercier",
+          body: "[feedback] this is wrong",
+          scope,
+        },
+        "2026-08-25",
+      ),
+      ts,
+    );
+  const oldReceipt = entry(
+    "#feedback-action #feedback pr=5372 episode=comment-77 action=landed acted=2026-08-25\nResult: noted.",
+    "2026-08-25 12:00:00",
+  );
+
+  // MUTATION: drop the legacy episode from feedbackPresentation's
+  // dispositionFor call — this fails.
+  it("an old receipt still archives the top-level comment or review body it was written for", () => {
+    for (const scope of ["issue_comment", "review"] as const) {
+      const s = signal(scope, "2026-08-25 09:00:00");
+      expect(feedbackPresentation(s, [s, oldReceipt])?.status).toBe("acted-on");
+      expect(feedbackInbox([s, oldReceipt])).toEqual([]);
+    }
+  });
+
+  it("…but not when another signal on the PR claims the same old name", () => {
+    const top = signal("issue_comment", "2026-08-25 09:00:00");
+    const inline = signal("review_comment", "2026-08-25 10:00:00");
+    // The review comment owns comment-77 now; whose the old receipt was cannot be told.
+    expect(feedbackPresentation(inline, [top, inline, oldReceipt])?.status).toBe("acted-on");
+    expect(feedbackPresentation(top, [top, inline, oldReceipt])?.status).toBe("unprocessed");
   });
 });
 
