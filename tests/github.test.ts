@@ -5,7 +5,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseConfig, type Config } from "../src/config.js";
 import { MutationGate } from "@quickchatai/pi-quickreview/src/gate.js";
-import { GitHubAdapter } from "../src/github.js";
+import { COMPARE_FILES_CAP, GitHubAdapter } from "../src/github.js";
 import {
   GitHubRequestError,
   IncompleteReadError,
@@ -1303,14 +1303,41 @@ describe("complete GitHub evidence", () => {
     const { adapter } = build(() => ({ total_count: 101, check_runs: [], statuses: [] }));
     await expect(adapter.listChecks("a")).rejects.toThrow(/incomplete|count/i);
   });
+  // A non-linear range is listed against the merge base: not the change
+  // between the two trees (`diverged`), yet a whole list of what it does
+  // name — the merge-base diff a PR's ownership is read from. Only GitHub's
+  // file cap makes the list a floor (`truncated`).
+  // MUTATION: flag a diverged compare `truncated` again — red.
   it.each(["behind", "diverged"])(
     "does not treat %s compare output as a complete two-head delta",
     async (status) => {
       const { adapter } = build(() => ({ status, files: [] }));
       const files = await adapter.compareFiles("approved-head", "rewritten-head");
-      expect(files.truncated).toBe(true);
+      expect(files.diverged).toBe(true);
+      expect(files.truncated).toBeUndefined();
     },
   );
+  it("flags only a compare at GitHub's file cap truncated", async () => {
+    const rows = (n: number) =>
+      Array.from({ length: n }, (_, i) => ({
+        filename: `f${i}.py`,
+        additions: 1,
+        deletions: 1,
+        status: "modified",
+      }));
+    const capped = await build(() => ({
+      status: "ahead",
+      files: rows(COMPARE_FILES_CAP),
+    })).adapter.compareFiles("a", "b");
+    expect(capped.truncated).toBe(true);
+    expect(capped.diverged).toBeUndefined();
+    const whole = await build(() => ({ status: "ahead", files: rows(3) })).adapter.compareFiles(
+      "a",
+      "b",
+    );
+    expect(whole.truncated).toBeUndefined();
+    expect(whole.diverged).toBeUndefined();
+  });
 });
 
 // `[github] auth = "user"` (person mode): the adapter runs on the person's

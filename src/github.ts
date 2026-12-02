@@ -304,8 +304,12 @@ export const COMPARE_FILES_CAP = 300;
 /** GitHub serves at most this many pages of 100 from `pulls/<n>/files`. */
 const PR_FILES_MAX_PAGES = 30;
 
-/** A file list that may have been cut short by GitHub's own cap. */
-export type FileList = PrFileEntry[] & { truncated?: boolean };
+/** A file list as GitHub serves it. `truncated`: its own cap cut the list
+ * short, so it is a floor and a file's absence proves nothing. `diverged`: a
+ * compare whose range is not linear (GitHub's `behind` or `diverged`), so the
+ * list is the merge-base diff of the head — whole, but not the change between
+ * the two trees. */
+export type FileList = PrFileEntry[] & { truncated?: boolean; diverged?: boolean };
 
 interface RawPrHistory {
   number?: number;
@@ -1030,8 +1034,10 @@ export class GitHubAdapter {
    * the files on the FIRST page only (later pages page the commits) and caps
    * them at COMPARE_FILES_CAP, so a list that long is flagged `truncated`: the
    * classifier must not read an unseen remainder as "nothing PR-owned".
-   * A behind/diverged comparison is merge-base-relative rather than the two
-   * reviewed trees; it also cannot prove an empty post-approval delta.
+   * A behind/diverged comparison is flagged `diverged`: it is merge-base-relative
+   * rather than the two reviewed trees, so it cannot prove a post-approval
+   * delta (not even an empty one) — yet it is exactly the PR's own diff when
+   * the question is what `<base>...<head>` owns.
    */
   async compareFiles(base: string, head: string): Promise<FileList> {
     const res = await this.request<{ files?: any[]; status?: string }>(
@@ -1040,8 +1046,8 @@ export class GitHubAdapter {
     );
     const files = res.files ?? [];
     const out: FileList = files.map(fileEntry);
-    if (files.length >= COMPARE_FILES_CAP || res.status === "behind" || res.status === "diverged")
-      out.truncated = true;
+    if (files.length >= COMPARE_FILES_CAP) out.truncated = true;
+    if (res.status === "behind" || res.status === "diverged") out.diverged = true;
     return out;
   }
 

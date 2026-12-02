@@ -31,6 +31,7 @@ import {
   runRecheck,
   validateRecheckDecision,
   type DeltaFile,
+  type DeltaList,
   type RecheckAdapter,
   type RecheckDeps,
 } from "../src/recheck.js";
@@ -735,8 +736,8 @@ class FakeAdapter implements RecheckAdapter {
   }
   /** What the PR owned at the reviewed head (`compare <base_ref>...<reviewed>`);
    * undefined ⇒ the same as it owns now. */
-  ownedAtReview: DeltaFile[] | undefined;
-  async compareFiles(base: string, head: string): Promise<DeltaFile[]> {
+  ownedAtReview: DeltaList | undefined;
+  async compareFiles(base: string, head: string): Promise<DeltaList> {
     this.calls.push(`compare:${base.slice(0, 4)}..${head.slice(0, 4)}`);
     if (base === this.base_ref) return this.ownedAtReview ?? this.own;
     return this.delta;
@@ -1359,6 +1360,35 @@ describe("runRecheck", () => {
     const out = await runRecheck(h.deps, { pr: PR, trigger: "push", head_sha: HEAD });
     expect(out).toMatchObject({ action: "recheck" });
     expect(h.injected).toHaveLength(1);
+  });
+
+  // Once both branches advanced, `<base>...<reviewed>` is diverged, and its
+  // merge-base diff is exactly the PR's own diff at the reviewed head: the
+  // ownership it gives is whole, so a clean merge of main stays a base merge.
+  it("a clean merge of an advanced base keeps the ownership a diverged compare gives", async () => {
+    const h = harness();
+    h.adapter.ownedAtReview = Object.assign([file({ filename: "src/app.ts" })], {
+      diverged: true,
+    });
+    h.adapter.own = [file({ filename: "src/app.ts" })];
+    h.adapter.delta = [file({ filename: "src/base_only.py", patch: "@@\n-x=1\n+x=2" })];
+    const out = await runRecheck(h.deps, { pr: PR, trigger: "push", head_sha: HEAD });
+    expect(out).toMatchObject({ action: "noop", reason: "trivial-delta" });
+    expect(out.classification?.files[0]?.reason).toBe("base-merge");
+    expect(h.injected).toHaveLength(0);
+  });
+
+  // A non-linear delta (a force push or a rebase since the reviewed head) is
+  // listed against the merge base: not the change since the review, so
+  // nothing — not even an empty list — is concluded from it.
+  // MUTATION: drop the diverged check from classifyDelta — red.
+  it("a diverged delta is significant, whatever the visible files say", async () => {
+    const h = harness();
+    h.adapter.delta = Object.assign([], { diverged: true });
+    const out = await runRecheck(h.deps, { pr: PR, trigger: "push", head_sha: HEAD });
+    expect(out).toMatchObject({ action: "recheck", class: "significant" });
+    expect(out.order?.evidence).toMatch(/not linear/);
+    expect(h.store.rechecksFor(PR)[0]?.reason ?? "").not.toMatch(/^noop:/);
   });
 
   it("a file the PR never owned at either head stays a trivial base-merge", async () => {

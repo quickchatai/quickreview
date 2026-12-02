@@ -77,9 +77,15 @@ export type DeltaFile = PrFileEntry & { previous_filename?: string };
 /** A file list as the adapter hands it over. `truncated` means GitHub's own
  * cap cut it short (a compare's 300 files, a PR's 3,000): the list is a
  * floor, and nothing may be concluded from a file's ABSENCE from it.
- * `unread` means the read failed and the list is empty for that reason
- * alone (`unreadDelta`). */
-export type DeltaList = readonly DeltaFile[] & { truncated?: boolean; unread?: boolean };
+ * `diverged` means the compared range is not linear (a force push, a rebase):
+ * the list is the merge-base diff of its head — whole as an ownership answer,
+ * but not the change between the two trees. `unread` means the read failed
+ * and the list is empty for that reason alone (`unreadDelta`). */
+export type DeltaList = readonly DeltaFile[] & {
+  truncated?: boolean;
+  diverged?: boolean;
+  unread?: boolean;
+};
 
 /** The delta of a range GitHub could not list: no files, and significant by
  * construction — nothing is known about what it holds. */
@@ -98,6 +104,9 @@ export interface DeltaClassification {
   significant: FileClass[];
   /** The delta was cut short by GitHub — significant whatever it shows. */
   truncated?: true;
+  /** The delta's range is not linear, so its list is not the change since
+   * the reviewed head — significant whatever it shows. */
+  diverged?: true;
   /** The delta could not be read at all — significant, with no files. */
   unread?: true;
 }
@@ -605,7 +614,9 @@ export function ownedBy(
 
 /** The PR's own files as an ownership set — or undefined, "ownership not
  * consulted", when the list was truncated: a PR-owned file past GitHub's cap
- * would otherwise read as a base-merge file, which is trivial. */
+ * would otherwise read as a base-merge file, which is trivial. A `diverged`
+ * list is whole: `<base>...<head>` is the merge-base diff, which is what the
+ * PR owns, and a base that advanced beside the PR is the ordinary case. */
 export function ownershipSet(own: DeltaList): Set<string> | undefined {
   if (own.truncated) return undefined;
   return new Set(
@@ -721,6 +732,10 @@ export function classifyDelta(files: DeltaList, opts: ClassifyOpts = {}): DeltaC
   if (files.unread) return { class: "significant", files: classified, significant, unread: true };
   if (files.truncated)
     return { class: "significant", files: classified, significant, truncated: true };
+  // A non-linear range is listed against its merge base, not against the
+  // reviewed head: nothing it shows, an empty list included, is this delta.
+  if (files.diverged)
+    return { class: "significant", files: classified, significant, diverged: true };
   const cls: DeltaClass =
     classified.length === 0 ? "empty" : significant.length > 0 ? "significant" : "trivial";
   return { class: cls, files: classified, significant };
@@ -884,7 +899,9 @@ export function planRecheck(input: RecheckPlanInput): RecheckPlan {
     class: classification.class,
     evidence: classification.truncated
       ? `GitHub truncated the delta at ${classification.files.length} file(s) — the unseen remainder may hold changes this review has not seen`
-      : `${classification.significant.length} changed file(s) this review has not seen`,
+      : classification.diverged
+        ? "the compared range is not linear (a force push or a rebase since the reviewed head) — GitHub listed its files against their merge base, not the change since the review"
+        : `${classification.significant.length} changed file(s) this review has not seen`,
     classification,
   };
 }
