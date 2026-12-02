@@ -114,6 +114,26 @@ OV_CONFIG_PORT="$(ov_config_value port)"
 if [[ "$OV_CONFIG_PORT" =~ ^[0-9]+$ ]]; then
   OV_PORT="$OV_CONFIG_PORT"
 fi
+# The runtime knobs the supervisor reads from the same config.toml [openviking]
+# (src/openviking/supervisor.ts), by the same rule (the port is read above): the environment when it names
+# one, else config.toml, else the knob default above - so the ov.conf this boot
+# renders and the port it provisions on agree with the server the supervisor runs.
+ov_setting() { # <var> <environment name> <config.toml key>
+  local value
+  if [[ -z "${!2:-}" ]]; then
+    value="$(ov_config_value "$3")"
+    if [[ -n "$value" ]]; then
+      printf -v "$1" '%s' "$value"
+    fi
+  fi
+}
+ov_setting OV_WORKERS QCR_OPENVIKING_WORKERS workers
+ov_setting OV_QUEUE_CONCURRENCY QCR_OPENVIKING_QUEUE_CONCURRENCY queue_concurrency
+ov_setting OV_AUTH_MODE QCR_OPENVIKING_AUTH_MODE auth_mode
+ov_setting OV_EMBEDDING_PROVIDER QCR_OPENVIKING_EMBEDDING_PROVIDER embedding_provider
+ov_setting OV_EMBEDDING_MODEL QCR_OPENVIKING_EMBEDDING_MODEL embedding_model
+ov_setting OV_EMBEDDING_DIMENSION QCR_OPENVIKING_EMBEDDING_DIMENSION embedding_dimension
+ov_setting OV_LOCAL_EMBEDDER_PORT QCR_OPENVIKING_LOCAL_EMBEDDER_PORT local_embedder_port
 printf '%s\n' "$OV_PORT" > "$HOME/.qcr-openviking-port" \
   || echo "openviking: could not record port $OV_PORT for the health check" >&2
 if [[ "$OV_ENABLED" == 0 ]]; then
