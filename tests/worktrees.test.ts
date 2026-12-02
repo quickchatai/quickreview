@@ -219,7 +219,7 @@ describe("network git commands are bounded", () => {
     }
   });
 
-  it("a caller's own timeout wins, and a command that is not fetch or clone passes through", async () => {
+  it("a caller's own timeout wins, and a command that is not a network verb passes through", async () => {
     const seen: Array<{ args: string[]; opts: ExecOpts | undefined }> = [];
     const inner: ExecFn = async (_cmd, args, opts) => {
       seen.push({ args, opts });

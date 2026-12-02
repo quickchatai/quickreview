@@ -371,6 +371,10 @@ export const pinnedGitExec: ExecFn = (cmd, args, opts = {}) =>
 export const GIT_FETCH_TIMEOUT_MS = 120_000;
 /** How long the daemon's one `git clone` of the base repo may run. */
 export const GIT_CLONE_TIMEOUT_MS = 600_000;
+/** How long one daemon `git push` may run: the improvement channel's branch
+ * push (src/improvements.ts), which runs inside its one-filing-at-a-time chain,
+ * so a push that never settled would hold every later filing behind it. */
+export const GIT_PUSH_TIMEOUT_MS = 120_000;
 /**
  * A transfer slower than 1000 bytes/s for 60 s is abandoned by git itself,
  * well before the wall-clock timeout above: a stalled connection fails
@@ -387,11 +391,12 @@ export const GIT_NETWORK_CONFIG: readonly string[] = [
 const NETWORK_GIT_TIMEOUTS: Readonly<Record<string, number>> = {
   fetch: GIT_FETCH_TIMEOUT_MS,
   clone: GIT_CLONE_TIMEOUT_MS,
+  push: GIT_PUSH_TIMEOUT_MS,
 };
 
 /**
  * `run`, with a bound on every daemon git command that reaches the network
- * (`fetch`, `clone`); every other command passes through untouched.
+ * (`fetch`, `clone`, `push`); every other command passes through untouched.
  *
  * One hung fetch would otherwise stall the whole dispatch pump, and every
  * webhook delivery that waits on it. A network command gets three

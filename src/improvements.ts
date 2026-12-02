@@ -35,9 +35,11 @@ export type Run = (args: string[], cwd: string) => Promise<string>;
 
 /** The production `Run` over an `ExecFn` (`nodeExec` in wire.ts). A failing
  * git step throws instead of returning its stdout, so a refused fetch or push
- * never reads as success. Its base fetch is bounded like every daemon fetch
- * (`networkGitExec`): a hung one fails instead of holding the filing. The
- * end-to-end test drives this same runner against real git. */
+ * never reads as success. Its base fetch and its branch push are bounded like
+ * every daemon network git (`networkGitExec`): a hung one fails instead of
+ * holding the filing — and every filing queued behind it
+ * (`oneFilingAtATime`). The end-to-end test drives this same runner against
+ * real git. */
 export function gitRunner(exec: ExecFn): Run {
   const bounded = networkGitExec(exec);
   return async (args, cwd) => (await runOrThrow(bounded, "git", args, { cwd })).stdout;
