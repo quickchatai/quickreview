@@ -398,7 +398,7 @@ describe("the rehearsal's scripts and report", () => {
       "scripts/worker-rehearsal/legacy-db.sh",
     ])
       execFileSync("bash", ["-n", join(ROOT, f)]);
-    for (const f of ["stub.mjs", "patch-toml.mjs", "report.mjs"])
+    for (const f of ["stub.mjs", "patch-toml.mjs", "report.mjs", "report-lib.mjs"])
       execFileSync("node", ["--check", join(RH, f)]);
     execFileSync("python3", [
       "-I",
@@ -470,6 +470,37 @@ describe("the rehearsal's scripts and report", () => {
       expect(md).toContain("| A-1 | first thing | pass | it held |");
       expect(md).toContain("| B-2 | second thing | **FAIL** | it did not |");
       expect(md).toContain("abc1234");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("the cutover report renders through the same decoding and table row as the worker report", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rh-cut-report-"));
+    try {
+      writeFileSync(join(dir, "r.tsv"), "A-1\tpass\tt | one\tmulti\nB-2\tfail\ttwo\tbad\n");
+      writeFileSync(join(dir, "f.tsv"), "wizard_a\tx\ty\n");
+      writeFileSync(join(dir, "findings.md"), "FINDINGS\n");
+      execFileSync("node", [
+        join(ROOT, "scripts", "cutover-rehearsal", "report.mjs"),
+        join(dir, "r.tsv"),
+        join(dir, "f.tsv"),
+        join(dir, "out.md"),
+        "abc12345678",
+        join(dir, "findings.md"),
+      ]);
+      const md = readFileSync(join(dir, "out.md"), "utf8");
+      expect(md).toContain("| A-1 | t \\| one | pass | multi |");
+      expect(md).toContain("`x\ty`");
+      // MUTATION: define `cell` or the TSV split again in either report.mjs - this fails.
+      for (const f of [
+        join(RH, "report.mjs"),
+        join(ROOT, "scripts", "cutover-rehearsal", "report.mjs"),
+      ]) {
+        const src = readFileSync(f, "utf8");
+        expect(src, f).toContain("report-lib.mjs");
+        expect(src, f).not.toMatch(/const cell\b|split\("\\t"\)/);
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
