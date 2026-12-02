@@ -971,7 +971,7 @@ export class FindingsStore {
     const newest = new Map<string, Reading>();
     const rowLenses = [...new Set(args.rows.map((r) => r.lens))];
     for (const lens of rowLenses) {
-      for (const [path, r] of readings(args.rows, lens))
+      for (const [path, r] of readings(args.rows, lens, "standard", { acrossKeys: true }))
         if (r.complete) newest.set(`${lens}\0${path}`, r);
     }
     // The ledger keys that read each file in each run.
