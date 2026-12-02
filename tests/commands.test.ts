@@ -87,7 +87,12 @@ describe("validateCommand — whitelist", () => {
       file: "fresh-version",
     });
     await executeCommand({ command: "lessons-off" }, deps, ctx);
-    expect(deps.lessonSwitch).toHaveBeenCalledWith({ action: "off" }, "fresh-version");
+    // The delivery identity is also the switch's replay receipt.
+    expect(deps.lessonSwitch).toHaveBeenCalledWith(
+      { action: "off" },
+      "fresh-version",
+      "fresh-version",
+    );
     await executeCommand({ command: "archive-run" }, deps, ctx);
     expect(deps.archiveRun).toHaveBeenCalledWith("fresh-version");
     await executeCommand({ command: "archive-restore", pr: 5 }, deps, ctx);
