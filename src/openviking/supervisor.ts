@@ -47,11 +47,18 @@ import { probeHealth, type FetchLike } from "./health.js";
 import { ProcSampler } from "./proc.js";
 import type { OpenVikingHealth, OpenVikingStatus, ProcSample } from "./types.js";
 
+/** The slice of a child's output stream this module uses: its chunks, and the
+ * end of the stream (which flushes a final line that has no newline). */
+export interface SupervisedStream {
+  on(event: "data", cb: (chunk: unknown) => void): unknown;
+  on(event: "end", cb: () => void): unknown;
+}
+
 /** The slice of ChildProcess this module uses — the whole spawn seam. */
 export interface SupervisedChild {
   readonly pid?: number | undefined;
-  stdout: { on(event: "data", cb: (chunk: unknown) => void): unknown } | null;
-  stderr: { on(event: "data", cb: (chunk: unknown) => void): unknown } | null;
+  stdout: SupervisedStream | null;
+  stderr: SupervisedStream | null;
   on(event: "exit", cb: (code: number | null, signal: NodeJS.Signals | null) => void): unknown;
   on(event: "error", cb: (err: Error) => void): unknown;
   kill(signal?: NodeJS.Signals): boolean;
@@ -84,6 +91,14 @@ export function foldChildLines(child: SupervisedChild, onLine: (line: string) =>
       const lines = buffer.split("\n");
       buffer = lines.pop() ?? "";
       for (const line of lines) if (line.trim()) onLine(line.trimEnd());
+    });
+    // The last line of a dying child often has no newline: say it at the end
+    // of the stream instead of dropping the diagnostic that explains the exit.
+    stream.on("end", () => {
+      buffer += decoder.end();
+      const last = buffer;
+      buffer = "";
+      if (last.trim()) onLine(last.trimEnd());
     });
   }
 }
@@ -142,7 +157,11 @@ export function terminateChild(child: SupervisedChild, schedule: Schedule): Prom
       finish();
     });
     try {
-      child.kill("SIGTERM");
+      // false: the signal was not sent (already gone) — nothing to wait for.
+      if (!child.kill("SIGTERM")) {
+        cancelKill();
+        finish();
+      }
     } catch {
       cancelKill();
       finish();
@@ -183,7 +202,7 @@ export interface SupervisorDeps {
   onLivenessRestart?: (detail: string) => void;
 }
 
-const defaultSchedule: Schedule = (fn, ms) => {
+export const defaultSchedule: Schedule = (fn, ms) => {
   const t = setTimeout(fn, ms);
   t.unref?.();
   return () => clearTimeout(t);

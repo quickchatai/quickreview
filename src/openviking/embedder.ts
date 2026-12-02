@@ -43,6 +43,7 @@ import {
   foldChildLines,
   RestartBackoff,
   terminateChild,
+  defaultSchedule,
   type Schedule,
   type SpawnFn,
   type SupervisedChild,
@@ -231,12 +232,6 @@ export interface LocalEmbedderDeps {
   sampler?: ProcSampler;
   schedule?: Schedule;
 }
-
-const defaultSchedule: Schedule = (fn, ms) => {
-  const t = setTimeout(fn, ms);
-  t.unref?.();
-  return () => clearTimeout(t);
-};
 
 export class LocalEmbedderSupervisor {
   private readonly cfg: OpenVikingConfig;

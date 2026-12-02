@@ -42,7 +42,7 @@ import {
   type OpenVikingConfig,
   type OvConfEmbedder,
 } from "../config.js";
-import type { Schedule } from "./supervisor.js";
+import { defaultSchedule, type Schedule } from "./supervisor.js";
 import type { Embedder, ReembedJournalStatus, ReembedStatus } from "./types.js";
 
 /** One namespace's reindex outcome, as the script reports it. */
@@ -120,12 +120,6 @@ export interface ReembedDriverDeps {
   pollMs?: number;
   retryMs?: number;
 }
-
-const defaultSchedule: Schedule = (fn, ms) => {
-  const t = setTimeout(fn, ms);
-  t.unref?.();
-  return () => clearTimeout(t);
-};
 
 /** A journal state with a re-embed still owed by this host: the one test the
  * boot, the tick and the retry all apply. */

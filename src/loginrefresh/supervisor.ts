@@ -23,6 +23,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { spawn as nodeSpawn } from "node:child_process";
 import { isAbsolute, join } from "node:path";
 import {
+  defaultSchedule,
   foldChildLines,
   restartDelayMs,
   terminateChild,
@@ -82,12 +83,6 @@ export interface LoginRefreshSupervisorDeps {
   exists?: (path: string) => boolean;
   readStatusFile?: () => string | null;
 }
-
-const defaultSchedule: Schedule = (fn, ms) => {
-  const t = setTimeout(fn, ms);
-  t.unref?.();
-  return () => clearTimeout(t);
-};
 
 export function loginRefreshMain(repoRoot: string): string {
   return join(repoRoot, "dist", "src", "loginrefresh", "main.js");
