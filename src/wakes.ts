@@ -90,13 +90,7 @@ export async function wakeOrHold(
       return hold(deps, pr, message, reason);
     })();
     if (id === null) return "held";
-    if (
-      (opts.deferWhilePaused && store.getPr(pr)?.paused) ||
-      store.hasRunningRound(pr) ||
-      store.blockingSessionCommand(`pr-${pr}`) ||
-      store.hostLease(pr) ||
-      store.openReviewFailure(pr)
-    )
+    if ((opts.deferWhilePaused && store.getPr(pr)?.paused) || deliveryBlocked(store, pr))
       return "held";
     // No network/process action runs inside the claim transaction.
     const flushed = await flushHeldWakeBatches(deps, pr);
@@ -112,12 +106,7 @@ export async function wakeOrHold(
     store.logEvent("wake_deferred_paused", pr, { reason });
     return "held";
   }
-  if (
-    !store.hasRunningRound(pr) &&
-    !store.blockingSessionCommand(`pr-${pr}`) &&
-    !store.hostLease(pr) &&
-    !store.openReviewFailure(pr) // owed review work keeps conversation behind it
-  ) {
+  if (!deliveryBlocked(store, pr)) {
     // An existing backlog goes first (arrival order): queue behind it and
     // flush oldest-first, rather than letting this wake take the slot ahead of
     // wakes still waiting for the stranded-wake sweep. The flush may carry
@@ -155,6 +144,18 @@ export async function wakeOrHold(
   }
   hold(deps, pr, message, reason);
   return "held";
+}
+
+/** Does anything keep a wake from being delivered to the PR's session now: a
+ * running round, a command holding the session slot, a host lease, or owed
+ * review work (which keeps conversation behind it)? */
+function deliveryBlocked(store: StateStore, pr: number): boolean {
+  return (
+    store.hasRunningRound(pr) ||
+    !!store.blockingSessionCommand(`pr-${pr}`) ||
+    !!store.hostLease(pr) ||
+    !!store.openReviewFailure(pr)
+  );
 }
 
 /** Is this exact wake still held? Absence alone never proves delivery. */
