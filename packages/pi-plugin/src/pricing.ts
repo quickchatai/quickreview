@@ -59,6 +59,11 @@ export function isUnpricedUsage(usage: unknown): boolean {
   return usedTokens(usage);
 }
 
+/** Dollar rendering for the whole scan/setup family; a missing measurement
+ * stays unknown. */
+export const usd = (n: number | null): string => (n === null ? "unknown" : `$${n.toFixed(2)}`);
+const usdText = usd;
+
 /** A spend sum as every surface says it. `unknownRounds` is how many rounds
  * behind the sum recorded tokens and no price: `$X` with none, `$X + N rounds
  * unknown` with both, `unknown (N rounds)` when nothing was priced at all.
@@ -66,7 +71,7 @@ export function isUnpricedUsage(usage: unknown): boolean {
  * is not a zero: the sum is said as it is, and nothing is claimed about the
  * rest. `basis` is said after the sum (`at list prices`). */
 export function spendText(usd: number, unknownRounds?: number | null, basis = ""): string {
-  const sum = `$${usd.toFixed(2)}${basis === "" ? "" : ` ${basis}`}`;
+  const sum = `${usdText(usd)}${basis === "" ? "" : ` ${basis}`}`;
   const n = unknownRounds ?? 0;
   if (!(n > 0)) return sum;
   const rounds = `${n} round${n === 1 ? "" : "s"}`;
@@ -82,7 +87,7 @@ export const NO_PRICE_NO_STOP = "no price for this model: no dollar stop";
  * at 0 — that there is none. The runner admits a zero-cap run's cases until it
  * sees spend (scanrun.ts), so a zero is never offered as "$0.00". */
 export function hardStopWords(capUsd: number): string {
-  return capUsd > 0 ? `hard stop $${capUsd.toFixed(2)}` : NO_PRICE_NO_STOP;
+  return capUsd > 0 ? `hard stop ${usd(capUsd)}` : NO_PRICE_NO_STOP;
 }
 
 /** Did this scan run read its cases on a model pi has no price for? Every

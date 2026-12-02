@@ -174,6 +174,7 @@ import {
   type RouteResult,
   type RouteSurface,
 } from "../modelroute.js";
+import { usd } from "../pricing.js";
 import type { CaseOutcome, CaseRunner, Refusal, StateFs } from "./scanports.js";
 import {
   FindingsStore,
@@ -1723,7 +1724,7 @@ export class ScanRunner {
         ok: false,
         errors: [
           `the threat model is drafted first (stage 0 — ${stage0.why}): start it with key ${stage0.key}, ` +
-            `stopped hard at $${stage0.cap_usd.toFixed(2)}, then preview again; [scan] threat_model = "off" scans without one`,
+            `stopped hard at ${usd(stage0.cap_usd)}, then preview again; [scan] threat_model = "off" scans without one`,
         ],
       };
     }

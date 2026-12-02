@@ -44,6 +44,25 @@ export function inRoot(back: string): boolean {
   return back !== "" && back !== ".." && !back.startsWith(`..${sep}`) && !isAbsolute(back);
 }
 
+/** The one text-read admission: a regular file, within the size cap, not a
+ * binary. Both the checkout reader and the scan tree read through it; a
+ * refusal says why ("unreadable" for anything that is not a file or throws). */
+export function admitText(
+  full: string,
+  rel: string,
+): { text: string } | { why: "too-big" | "binary" | "unreadable" } {
+  try {
+    const st = statSync(full);
+    if (!st.isFile()) return { why: "unreadable" };
+    if (st.size > MAX_READ_BYTES) return { why: "too-big" };
+    const buf = readFileSync(full);
+    if (isBinaryContent(buf, rel)) return { why: "binary" };
+    return { text: buf.toString("utf8") };
+  } catch {
+    return { why: "unreadable" };
+  }
+}
+
 /** Where `rel` lands under `root`, or null for a path that leaves it (absolute
  * or climbing out). The one root-confined resolution the scan's readers share. */
 export function inside(root: string, rel: string): string | null {
@@ -131,11 +150,8 @@ export function checkoutReader(root: string): RepoReader {
       // file outside the checkout is not the checkout's content.
       const top = resolvedRoot();
       if (top === null || !inRoot(relative(top, realpathSync(full)))) return null;
-      const st = statSync(full);
-      if (!st.isFile() || st.size > MAX_READ_BYTES) return null;
-      const buf = readFileSync(full);
-      if (isBinaryContent(buf, rel)) return null; // binary — one stray NUL is not
-      return buf.toString("utf8");
+      const got = admitText(full, rel);
+      return "text" in got ? got.text : null;
     } catch {
       return null;
     }
