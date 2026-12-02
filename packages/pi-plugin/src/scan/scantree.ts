@@ -33,10 +33,10 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, normalize, relative } from "node:path";
-import { inRoot, MAX_READ_BYTES } from "./scanfs.js";
+import { admitText, inRoot } from "./scanfs.js";
 import type { ScanSource, ScanTree } from "./scanrun.js";
 import type { UnreadableReason } from "./scan.js";
-import { isBinaryContent, textLineCount } from "./textsniff.js";
+import { textLineCount } from "./textsniff.js";
 import type { TreeFile } from "./scan.js";
 
 /** Where materialised trees live, under the state home. */
@@ -263,22 +263,10 @@ export function treeAt(sha: string, root: string, files: TreeFile[]): ScanTree {
     const full = normalize(join(root, rel));
     const back = relative(root, full);
     if (!inRoot(back)) return null;
-    try {
-      const st = statSync(full);
-      if (!st.isFile()) return null;
-      if (st.size > MAX_READ_BYTES) {
-        why.set(rel, "too-big");
-        return null;
-      }
-      const buf = readFileSync(full);
-      if (isBinaryContent(buf, rel)) {
-        why.set(rel, "binary");
-        return null;
-      }
-      return buf.toString("utf8");
-    } catch {
-      return null;
-    }
+    const got = admitText(full, rel);
+    if ("text" in got) return got.text;
+    if (got.why !== "unreadable") why.set(rel, got.why);
+    return null;
   };
   const cache = new Map<string, number | null>();
   return {

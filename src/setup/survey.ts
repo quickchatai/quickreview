@@ -17,12 +17,12 @@
 // set) writes convention and architecture notes, nothing else. Each note
 // becomes one UNPINNED `#survey` memory entry, and a re-survey supersedes the
 // entries of the run before it.
-import { createHash } from "node:crypto";
 import {
   CODE_FILE_RE,
   isSweepSkipped,
   isTestFile,
 } from "@quickchatai/pi-quickreview/src/heuristics.js";
+import { planKey as sharedPlanKey } from "@quickchatai/pi-quickreview/src/plankey.js";
 import { dehash, formatEventTags, parseEventTags, parseHashTags } from "../memory/eventtags.js";
 import { normalizeTag, type MemoryEntry } from "../memory/store.js";
 import { isMigrationFile, isVendored } from "./facts.js";
@@ -264,10 +264,7 @@ export function planSurvey(input: PlanInput): SurveyPlan {
 export function planKey(plan: SurveyPlan, head: string | null, rate: SurveyRate): string {
   const shape = plan.cases.map((c) => [c.id, c.files.map((f) => [f.path, f.lines])]);
   const price = [rate.usd_per_case, rate.usd_per_kline];
-  return createHash("sha256")
-    .update(JSON.stringify([head, shape, plan.unsampled, plan.unassigned, price]))
-    .digest("hex")
-    .slice(0, 12);
+  return sharedPlanKey([head, shape, plan.unsampled, plan.unassigned, price], 12);
 }
 
 // ---- the price ------------------------------------------------------------------

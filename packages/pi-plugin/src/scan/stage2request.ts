@@ -120,7 +120,23 @@ export function parseStage2File(text: string): Stage2File {
       typeof p.sha !== "string" ||
       typeof p.cap_usd !== "number" ||
       !Array.isArray(p.rows) ||
-      !Array.isArray(p.request))
+      !p.rows.every(
+        (r) =>
+          typeof r === "object" &&
+          r !== null &&
+          typeof r.id === "string" &&
+          typeof r.lens === "string" &&
+          typeof r.estimate_usd === "number",
+      ) ||
+      !Array.isArray(p.request) ||
+      !p.request.every(
+        (r) =>
+          typeof r === "object" &&
+          r !== null &&
+          typeof r.lens === "string" &&
+          Array.isArray(r.files) &&
+          r.files.every((f) => typeof f === "string"),
+      ))
   ) {
     throw new Error("`proposal` is not a stage 2 proposal");
   }

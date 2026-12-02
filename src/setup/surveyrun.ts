@@ -68,6 +68,7 @@ export const SURVEY_VERSION = 1;
 export const DEFAULT_SURVEY_CONCURRENCY = 4;
 
 export type CaseStatus = "pending" | "running" | "done" | "failed" | "stopped";
+const CASE_STATUSES: readonly CaseStatus[] = ["pending", "running", "done", "failed", "stopped"];
 export type RunState = "running" | "complete" | "partial" | "stopped";
 
 export interface SurveyCaseState {
@@ -239,6 +240,22 @@ export class SurveyRunner {
       const current = raw.current ?? null;
       if (current !== null && (typeof current !== "object" || !Array.isArray(current.cases))) {
         throw new Error("`current` is not a survey run");
+      }
+      for (const c of current?.cases ?? []) {
+        const k = c as Partial<SurveyCaseState> | null;
+        if (
+          typeof k !== "object" ||
+          k === null ||
+          typeof k.id !== "string" ||
+          typeof k.unit !== "string" ||
+          (k.stage !== "repo" && k.stage !== "unit") ||
+          !Array.isArray(k.files) ||
+          !k.files.every((f) => typeof f === "string") ||
+          typeof k.lines !== "number" ||
+          !CASE_STATUSES.includes(k.status as CaseStatus)
+        ) {
+          throw new Error("`current` holds a case that is not a survey case");
+        }
       }
       return {
         file: {
@@ -413,8 +430,7 @@ export class SurveyRunner {
     const run: SurveyRun = {
       id: `survey-${now
         .toISOString()
-        .replace(/[-:]/g, "")
-        .replace(/\.\d+Z$/, "Z")}`,
+        .replace(/[-:.]/g, "")}`,
       started_at: now.toISOString(),
       finished_at: null,
       head: p.head,
