@@ -1028,8 +1028,9 @@ export interface WatchdogDeps {
 }
 
 /** Watch one detached run until its driver is gone. Resolves "killed" after
- * it SIGKILLs a driver that is past its deadline plus the grace with a
- * heartbeat that has stopped advancing, or one still there the stop grace
+ * it SIGKILLs (with the pi groups its beat names whose leaders are still the
+ * processes that started then) a driver that is past its deadline plus the
+ * grace with a heartbeat that has stopped advancing, or one still there the stop grace
  * after `stop` marked the run (a stop is a request the driver must hear, and
  * a frozen one never does), and records that as the run's end (exit.json, an
  * output line, the target freed while it is still this run's). Resolves
@@ -1058,7 +1059,15 @@ export async function runWatchdog(
       now - beat.at > staleMs;
     const unheard = stopSeenAt !== null && now - stopSeenAt >= stopGraceMs;
     if (overdue || unheard) {
-      for (const pgid of [...(beat?.pgids ?? []), w.pid]) {
+      // A pgid is a pid: a group the beat names is the run's only while its
+      // leader is the process that started then (`pgid_starts`), as the driver
+      // is `alive(w.pid, w.start)` above. A group named with no start (an
+      // older driver's beat) stands by its number, as a run that recorded no
+      // driver start does.
+      const groups = (beat?.pgids ?? []).filter((pgid) =>
+        deps.alive(pgid, beat?.pgid_starts[String(pgid)]),
+      );
+      for (const pgid of [...groups, w.pid]) {
         try {
           deps.kill(pgid, "SIGKILL");
         } catch {
