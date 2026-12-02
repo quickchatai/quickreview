@@ -5298,13 +5298,21 @@ export class StateStore {
       const row = this.getPr(arg.pr);
       const successor = this.successorFor(arg.pr);
       // A human request already waiting in the queue keeps its identity and FIFO
-      // position; only an absent or system one is stamped with the failure's.
+      // position, beside an owed successor too (its head is still published);
+      // only an absent or system one is stamped with the failure's or the
+      // successor's.
       const keepQueuedHuman =
-        !successor &&
-        row?.state === "queued" &&
-        row.trigger_provenance === "human" &&
-        row.trigger_ts !== null;
-      if (row && row.state !== "closed") {
+        row?.state === "queued" && row.trigger_provenance === "human" && row.trigger_ts !== null;
+      // A conversation command's failure (a wake's, an answer's: no round of
+      // its own) owes the author an answer, which the command's own replay
+      // delivers (`activateCommandRetry`). The incident holds the PR's next
+      // round; it queues none.
+      const owesReview = !(
+        (arg.round_id ?? null) === null &&
+        (arg.round_no ?? null) === null &&
+        (command?.kind === "wake" || command?.kind === "answer")
+      );
+      if (row && row.state !== "closed" && owesReview) {
         this.db
           .prepare(
             `UPDATE pr_state
@@ -5313,8 +5321,8 @@ export class StateStore {
           )
           .run(
             successor?.head_sha ?? arg.head_sha,
-            successor?.requested_at ?? (keepQueuedHuman ? row.trigger_ts : ts),
-            successor?.provenance ?? (keepQueuedHuman ? "human" : "system"),
+            keepQueuedHuman ? row.trigger_ts : (successor?.requested_at ?? ts),
+            keepQueuedHuman ? "human" : (successor?.provenance ?? "system"),
             ts,
             arg.pr,
           );
@@ -6531,18 +6539,28 @@ export class StateStore {
 
   /** Translate the obligation into ordinary queued work without deleting its
    * evidence. Queue publication + target head are one transaction; the row is
-   * cleared only when a verdict later covers that head. */
+   * cleared only when a verdict later covers that head.
+   *
+   * A human request already waiting in the queue keeps its identity: the
+   * obligation is retained after its first promotion, and stamping its older
+   * time and system provenance over a person's fresh request would have
+   * dispatch settle that request as a system re-trigger of an unchanged head
+   * (consumed, never run). Only the target head is published over it. */
   promoteSuccessor(pr: number): boolean {
     const promoted = this.db.transaction((): SuccessorObligationRow | undefined => {
       const successor = this.successorFor(pr);
       const row = this.getPr(pr);
       if (!successor || !row || row.state === "closed" || row.paused || this.hasRunningRound(pr))
         return undefined;
+      const queuedHuman =
+        row.state === "queued" && row.trigger_provenance === "human" && row.trigger_ts !== null;
+      const triggerTs = queuedHuman ? row.trigger_ts : successor.requested_at;
+      const provenance = queuedHuman ? "human" : successor.provenance;
       if (
         row.state === "queued" &&
         row.head_sha === successor.head_sha &&
-        row.trigger_ts === successor.requested_at &&
-        row.trigger_provenance === successor.provenance
+        row.trigger_ts === triggerTs &&
+        row.trigger_provenance === provenance
       )
         return undefined;
       this.db
@@ -6551,7 +6569,7 @@ export class StateStore {
             SET state='queued', head_sha=?, trigger_ts=?, trigger_provenance=?, updated_at=?
           WHERE number=? AND state!='closed'`,
         )
-        .run(successor.head_sha, successor.requested_at, successor.provenance, this.ts(), pr);
+        .run(successor.head_sha, triggerTs, provenance, this.ts(), pr);
       return successor;
     })();
     if (!promoted) return false;
