@@ -248,13 +248,15 @@ const FENCED = [
 ].join("\n");
 
 describe("postImageViolation — a config post-image is still a config the daemon loads", () => {
-  const images = (pre: string | null, post: string | null) =>
-    [
-      ["config.toml"],
-      new Map([["config.toml", pre]]),
-      new Map([["config.toml", post]]),
-      "config",
-    ] as const;
+  const images = (
+    pre: string | null,
+    post: string | null,
+  ): [string[], Map<string, string | null>, Map<string, string | null>, "config"] => [
+    ["config.toml"],
+    new Map([["config.toml", pre]]),
+    new Map([["config.toml", post]]),
+    "config",
+  ];
   const loads = (): null => null;
 
   // MUTATION: drop the post-image deletion check — this fails.
