@@ -105,6 +105,27 @@ describe("transcriptFile", () => {
     expect(transcriptFile("solo")).toBe("solo.jsonl");
   });
 
+  // MUTATION: return `${base}.jsonl` for every id (drop the hash branch of
+  // transcriptFile) — `r3/a#1` and `r3/a_1` share a file and this fails.
+  it("two different case ids never share a file", () => {
+    const ids = [
+      "r3/a#1",
+      "r3/a_1",
+      "r3/a/b",
+      "r3/a.b",
+      "r3/a b",
+      "r3/a_b",
+      "x.y",
+      "x_y",
+      "r/a//b",
+      "r/a/_/b",
+    ];
+    const files = ids.map((id) => transcriptFile(id));
+    expect(new Set(files).size).toBe(ids.length);
+    // The ordinary spellings stay readable.
+    expect(transcriptFile("r3/a#1")).toBe("r3/a_1.jsonl");
+  });
+
   it("never names a path outside its directory", () => {
     for (const id of ["../x", "r/../../etc/passwd", "./.", "..", "r/..", "/abs/x", "a//b"]) {
       const rel = transcriptFile(id);

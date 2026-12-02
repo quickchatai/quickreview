@@ -839,10 +839,16 @@ export async function runScanVerb(
         await deps.sleep(POLL_MS);
         s = scan.status();
       }
+      // A record it could not read is no run to have ended: `run` is null
+      // with a problem, which is a failure, not "nothing running".
       const code = cmd.wait
-        ? s.run === null || s.run.display === "complete"
-          ? 0
-          : 1
+        ? s.run === null
+          ? s.ok
+            ? 0
+            : 1
+          : s.run.display === "complete"
+            ? 0
+            : 1
         : s.ok
           ? 0
           : 1;

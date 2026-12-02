@@ -250,3 +250,26 @@ describe("a promoted finding's ticket", () => {
     expect(sink.closes).toEqual(["FT-9001"]);
   });
 });
+
+describe("a ranged re-read never borrows ranges another scope's reading superseded", () => {
+  // MUTATION: drop `{ acrossKeys: true }` from the readings call in
+  // FindingsStore.reconcile — the stale first half of the file is borrowed,
+  // the file reads as re-read, the finding settles `fixed`, and this fails.
+  it("half a file re-read after a sibling scope's reading is not a whole re-read", () => {
+    const st = new FindingsStore(stateHomeFs(dir));
+    st.report([reported()], S("r1", "2026-09-30T10:00:00Z"));
+    const scoped = "pass-security:kinds=security";
+    const half = (start: number, end: number) => ({ start, end, total: 40 });
+    const rows = [
+      // The file's new content, first half, read by the general reading ...
+      row({ blob: "b2", run: "r2", at: "2026-09-30T11:00:00Z", range: half(1, 20) }),
+      // ... then the content went back and a kinds-scoped reading read it whole,
+      row({ blob: "b1", run: "r3", at: "2026-09-30T12:00:00Z", lens: scoped }),
+      // ... and the general reading came back to the new content's second half.
+      row({ blob: "b2", run: "r4", at: "2026-09-30T13:00:00Z", range: half(21, 40) }),
+    ];
+    const out = st.reconcile({ rows, tree, blobs: at("b2"), run: S("r4", "2026-09-30T13:00:01Z") });
+    expect(out.fixed).toBe(0);
+    expect(only(st).state).toBe("new");
+  });
+});

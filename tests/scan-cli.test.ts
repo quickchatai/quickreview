@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ScanTriage } from "../src/setup/triage.js";
 import { stateHomeFs } from "../src/setup/adapters.js";
-import { SCAN_STOP_FILE } from "../src/setup/scanreport.js";
+import { RUN_FILE, SCAN_STOP_FILE } from "../src/setup/scanreport.js";
 import {
   SCAN_ROUTE_SCRIPT,
   detachDriver,
@@ -293,6 +293,21 @@ describe("status", () => {
     expect(polls).toBe(2);
     expect(w.code).toBe(1);
     expect(w.json.run).toMatchObject({ id: started.run.id, display: "stopped" });
+  });
+
+  // MUTATION: restore `s.run === null ||` to the --wait exit rule in
+  // scanverbs.ts — an unreadable run record reads as an ended scan, and this fails.
+  it("--wait on a run record it cannot read is a failure, never an ended scan", async () => {
+    const rig = scanRig({ dir });
+    const h = harness(rig);
+    mkdirSync(join(rig.home, "scan"), { recursive: true });
+    writeFileSync(join(rig.home, RUN_FILE), "{ not json");
+    const w = await h.run(["status", "--wait"], true);
+    expect(w.json.ok).toBe(false);
+    expect(w.code).toBe(1);
+    // Nothing recorded at all is still a scan that is not running.
+    const clean = harness(scanRig({ dir: join(dir, "clean") }));
+    expect((await clean.run(["status", "--wait"], true)).code).toBe(0);
   });
 
   it("--wait gives up at --timeout with exit 3", async () => {
@@ -1032,7 +1047,13 @@ describe("--model and the scan's route on the verbs", () => {
 
   it("stage 2 is proposed and started under one model, and says which", async () => {
     const h = routedHarness();
-    await calibrate(h);
+    // Stage 2 is priced from stage 1 measured on its own model.
+    const first = await h.run(["preview", "--model", "p/m"], true);
+    const calibrated = await h.run(
+      ["start", "--key", first.json.preview.key, "--model", "p/m", "--foreground"],
+      true,
+    );
+    expect(calibrated.code).toBe(0);
     const rowsFile = join(dir, "rows.json");
     writeFileSync(
       rowsFile,
@@ -1050,7 +1071,10 @@ describe("--model and the scan's route on the verbs", () => {
       true,
     );
     expect(other.code).toBe(1);
-    expect(other.json.errors[0]).toMatch(/the plan changed since the proposal/);
+    // The default route has no stage-1 price of its own: refused either way.
+    expect(other.json.errors[0]).toMatch(
+      /the plan changed since the proposal|no measured price for any scan lens/,
+    );
     const s = await h.run(
       ["stage2", "start", "--key", p.json.proposal.key, "--model", "p/m", "--foreground"],
       true,
