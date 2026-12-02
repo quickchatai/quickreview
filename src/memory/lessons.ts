@@ -185,7 +185,7 @@ export function renderLessonHeader(f: LessonFields): string {
 // ---- the tolerant reader ----------------------------------------------------
 
 /** The legacy `type:` values and the lesson kind each one is. */
-const LEGACY_TYPES: Readonly<Record<string, LessonKind>> = {
+export const LEGACY_TYPES: Readonly<Record<string, LessonKind>> = {
   "missed-finding": "look-for",
   "false-positive": "dont-raise",
   refuted: "dont-raise",

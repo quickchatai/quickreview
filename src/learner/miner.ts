@@ -97,7 +97,7 @@ import { FEEDBACK_PREFIX_RE } from "../feedback.js";
 import { recheckHead12, recheckKeyPrefix } from "@quickchatai/pi-quickreview/src/findingkey.js";
 import { canonicalLensIds, storedLensIds } from "@quickchatai/pi-quickreview/src/lensids.js";
 import { cleanQuotedText } from "../memory/datafence.js";
-import { LESSON_CLASS_RE } from "../memory/lessons.js";
+import { LEGACY_TYPES, LESSON_CLASS_RE } from "../memory/lessons.js";
 import { carriedToRef } from "../outcomes.js";
 import { tableExists, type StateStore } from "../state.js";
 export { tableExists } from "../state.js";
@@ -799,12 +799,13 @@ export function recheckHeadKey(head: unknown): string | null {
 
 /** The posted rows of the recheck's own findings record at that head (the
  * reasoning behind the reversal) — its lens ids and first anchor.
- * Empty when it wrote none, or the record cannot be read. */
+ * Empty when it wrote none; `error` says why when the record cannot be read
+ * (an unread record is not an absent one). */
 function recheckFindings(
   store: StateStore,
   pr: number,
   head12: string,
-): { lens_ids: string[]; path: string | null; line: number | null } {
+): { lens_ids: string[]; path: string | null; line: number | null; error: string | null } {
   const prefix = recheckKeyPrefix(head12);
   try {
     const rows = store.db
@@ -820,9 +821,19 @@ function recheckFindings(
     }>;
     const lens = [...new Set(rows.flatMap((r) => lensIdsOf(r.lens_ids, r.lens)))];
     const anchored = rows.find((r) => r.path);
-    return { lens_ids: lens, path: anchored?.path ?? null, line: anchored?.line ?? null };
-  } catch {
-    return { lens_ids: [], path: null, line: null };
+    return {
+      lens_ids: lens,
+      path: anchored?.path ?? null,
+      line: anchored?.line ?? null,
+      error: null,
+    };
+  } catch (err) {
+    return {
+      lens_ids: [],
+      path: null,
+      line: null,
+      error: err instanceof Error ? err.message : String(err),
+    };
   }
 }
 
@@ -886,7 +897,7 @@ export function mineRecheckFlips(store: StateStore, sinceIso: string): Candidate
       path: f.path,
       line: f.line,
       summary: oneLine(
-        `PR #${e.pr}: the REVIEWER's own post-approval re-check reversed its APPROVE to REQUEST_CHANGES at ${sha.slice(0, 7)}${f.path ? `, first${where(f)}` : ""} — the reviewer's conclusion, no person's; was the miss in the code it had approved?`,
+        `PR #${e.pr}: the REVIEWER's own post-approval re-check reversed its APPROVE to REQUEST_CHANGES at ${sha.slice(0, 7)}${f.path ? `, first${where(f)}` : ""} — the reviewer's conclusion, no person's; was the miss in the code it had approved?${f.error ? ` (its findings record could not be read: ${f.error})` : ""}`,
       ),
       quote: quoteOf(typeof reason === "string" ? reason : null),
       evidence: [`pr:${e.pr}`, `commit:${sha.toLowerCase()}`],
@@ -1076,7 +1087,7 @@ export async function minePostMerge(
   for (const row of eligible) {
     if (scanned >= maxPrs) break;
     if (opts.budgetMs !== undefined && scanned > 0 && clock() - started >= opts.budgetMs) break;
-    const windowEnd = Date.parse(row.merged_at) + windowMs;
+    const windowEnd = endOf(row);
     const closed = nowMs > windowEnd;
     if (verdictAt(store, row.pr, row.merged_at) !== "APPROVE") {
       finish.run(row.attempts, nowIso, null, null, null, 1, "not bot-approved at merge", row.pr);
@@ -1195,14 +1206,12 @@ export function parseDigestLearnings(md: string): string[] {
   );
 }
 
-const DIGEST_TYPES: Readonly<Record<string, Polarity>> = {
-  "missed-finding": "look-for",
-  "false-positive": "dont-raise",
-  refuted: "dont-raise",
-  "wontfix-pattern": "dont-raise",
-  wontfix: "dont-raise",
-  "repo-gotcha": "either",
-};
+/** A legacy digest `type` word's polarity: derived from the lesson reader's
+ * own spellings (`LEGACY_TYPES`), so the two never drift; a repo fact says
+ * nothing about which way to lean. */
+const DIGEST_TYPES: Readonly<Record<string, Polarity>> = Object.fromEntries(
+  Object.entries(LEGACY_TYPES).map(([t, kind]) => [t, kind === "repo-fact" ? "either" : kind]),
+);
 
 /** A bullet's `type` word: any key of DIGEST_TYPES, the longer spelling first
  * (`wontfix-pattern` before `wontfix`). */
@@ -1258,11 +1267,14 @@ export function mineDigestBackfill(opts: { dir: string; from: string; to: string
   files: number;
   absent: number;
   unreadable: number;
+  /** One `<date>: <cause>` line per unreadable file. */
+  unreadableDetail: string[];
 } {
   const drafts: CandidateDraft[] = [];
   let files = 0;
   let absent = 0;
   let unreadable = 0;
+  const unreadableDetail: string[] = [];
   for (const date of datesBetween(opts.from, opts.to)) {
     const path = join(opts.dir, `${date}.md`);
     if (!existsSync(path)) {
@@ -1272,8 +1284,9 @@ export function mineDigestBackfill(opts: { dir: string; from: string; to: string
     let md: string;
     try {
       md = readFileSync(path, "utf8");
-    } catch {
+    } catch (err) {
       unreadable += 1;
+      unreadableDetail.push(`${date}: ${err instanceof Error ? err.message : String(err)}`);
       continue;
     }
     files += 1;
@@ -1303,5 +1316,5 @@ export function mineDigestBackfill(opts: { dir: string; from: string; to: string
       });
     }
   }
-  return { drafts, files, absent, unreadable };
+  return { drafts, files, absent, unreadable, unreadableDetail };
 }

@@ -39,8 +39,9 @@
 // Nothing here writes memory or GitHub, and nothing here is on the round
 // path. Its tables live on the state database beside the outcome capture's.
 import { withinBudget } from "@quickchatai/pi-quickreview/src/budget.js";
-import { mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
+import { writeAtomic } from "../channelfs.js";
 import { MEMORY_DEFAULTS } from "../config.js";
 import { localWallClockToInstant, zoneDateString, zonedParts, parseHHMM } from "../eod.js";
 import type { FileOutcome } from "../improvements.js";
@@ -275,6 +276,10 @@ CREATE TABLE IF NOT EXISTS learner_recall_scans (
 export type CandidateStatus =
   "open" | "adopting" | "adopted" | "declined" | "expired" | "withdrawn";
 
+/** The statuses of a candidate nobody has decided, as the SQL list every
+ * receipt and memory-verification statement shares. */
+const UNDECIDED_SQL = "('open', 'adopting')";
+
 /** A candidate in one of these is decided: it leaves the not-persisted lists,
  * and a refused write re-opens only an expired one (`applyReceipt`). */
 const SETTLED_STATUSES = ["adopted", "declined", "expired", "withdrawn"] as const;
@@ -394,10 +399,16 @@ const ADDED_COLUMNS = [
   "ALTER TABLE eod_curations ADD COLUMN offered_kinds TEXT NOT NULL DEFAULT '{}'",
 ];
 
-function writeAtomic(path: string, body: string): void {
-  const tmp = `${path}.tmp-${process.pid}`;
-  writeFileSync(tmp, body);
-  renameSync(tmp, path);
+/** The packet's projection of an expired candidate: the one place its
+ * fields are named, for newly expired and recovered rows alike. */
+function expiredEntry(c: CandidateRow, offeredDay: string): ExpiredCandidate {
+  return {
+    id: c.id,
+    label: candidateLabel(c.id),
+    class: c.class,
+    summary: c.summary,
+    offered_day: offeredDay,
+  };
 }
 
 /** Shared admission for the status incident and the durable wake. */
@@ -629,6 +640,7 @@ export class Learner {
         report.digest = { files: d.files, absent: d.absent, unreadable: d.unreadable, added };
         report.added_by_source["digest-backfill"] = added;
         report.seen["digest-backfill"] = d.drafts.length;
+        for (const u of d.unreadableDetail) report.errors.push(`digest backfill unreadable ${u}`);
         if (d.unreadable === 0) this.setMark(digestKey, JSON.stringify(report.digest));
       } catch (err) {
         report.errors.push(`digest backfill: ${err instanceof Error ? err.message : String(err)}`);
@@ -954,13 +966,7 @@ export class Learner {
           at,
           c.id,
         );
-        expired.push({
-          id: c.id,
-          label: candidateLabel(c.id),
-          class: c.class,
-          summary: c.summary,
-          offered_day: c.offered_day!,
-        });
+        expired.push(expiredEntry(c, c.offered_day!));
       }
       if (expired.length > 0)
         this.store.logEvent("lesson_candidates_expired", null, {
@@ -978,14 +984,7 @@ export class Learner {
     for (const id of [...priorExpired, ...expiredOnDay.map((c) => c.id)]) {
       if (expired.some((e) => e.id === id)) continue;
       const c = this.candidates("id = ?", id)[0];
-      if (c)
-        expired.push({
-          id: c.id,
-          label: candidateLabel(c.id),
-          class: c.class,
-          summary: c.summary,
-          offered_day: c.offered_day ?? day,
-        });
+      if (c) expired.push(expiredEntry(c, c.offered_day ?? day));
     }
     // Offer: queued candidates, look-for first, up to the day's cap — the
     // reviewer's own recheck reversals after every other source, so its own
@@ -1121,6 +1120,19 @@ export class Learner {
     mkdirSync(dir, { recursive: true });
     writeAtomic(join(dir, "outcomes.json"), `${JSON.stringify(packet, null, 2)}\n`);
     writeAtomic(join(this.deps.root, packetMarkdownRel(day)), renderPacketMarkdown(packet));
+    // A rebuild keeps who an earlier build of the day offered: a candidate it
+    // showed that has since settled is no longer in `offered`, but a receipt
+    // written against that packet is still owed its decision.
+    const offeredIds = [
+      ...new Set([
+        ...(prior ? jsonColumn<number[]>(prior.offered, []) : []),
+        ...offered.map((c) => c.id),
+      ]),
+    ];
+    const offeredKinds = {
+      ...(prior ? jsonColumn<Record<string, string>>(prior.offered_kinds, {}) : {}),
+      ...Object.fromEntries(offered.map((c) => [c.id, c.kind])),
+    };
     db.prepare(
       `INSERT INTO eod_curations (day, packet_at, offered, offered_kinds, new_today, expired, updated_at)
        VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -1130,8 +1142,8 @@ export class Learner {
     ).run(
       day,
       at,
-      JSON.stringify(offered.map((c) => c.id)),
-      JSON.stringify(Object.fromEntries(offered.map((c) => [c.id, c.kind]))),
+      JSON.stringify(offeredIds),
+      JSON.stringify(offeredKinds),
       JSON.stringify(offered.filter((c) => c.offered_day === day).map((c) => c.id)),
       JSON.stringify(expired.map((e) => e.id)),
       at,
@@ -1249,9 +1261,9 @@ export class Learner {
             // waits for the lesson to be found; a settled one keeps its
             // decision and the reason for it — only the receipt is recorded.
             db.prepare(
-              `UPDATE lesson_candidates SET status = CASE WHEN status IN ('open', 'adopting') THEN 'adopting' ELSE status END,
-                 claimed_lesson = CASE WHEN status IN ('open', 'adopting') THEN ? ELSE claimed_lesson END,
-                 reason = CASE WHEN status IN ('open', 'adopting') THEN COALESCE(?, reason) ELSE reason END,
+              `UPDATE lesson_candidates SET status = CASE WHEN status IN ${UNDECIDED_SQL} THEN 'adopting' ELSE status END,
+                 claimed_lesson = CASE WHEN status IN ${UNDECIDED_SQL} THEN ? ELSE claimed_lesson END,
+                 reason = CASE WHEN status IN ${UNDECIDED_SQL} THEN COALESCE(?, reason) ELSE reason END,
                  receipt_day = ?, receipt_at = ?, updated_at = ?
                WHERE id = ?`,
             ).run(d.lesson ?? null, d.reason ?? null, receipt.day, at, at, id);
@@ -1267,20 +1279,20 @@ export class Learner {
               .prepare(
                 `UPDATE lesson_candidates SET status = 'declined', decided_at = ?, decided_day = ?, reason = ?,
                  receipt_day = ?, receipt_at = ?, updated_at = ?
-               WHERE id = ? AND status IN ('open', 'adopting') AND (? IS NULL OR kind = ?)`,
+               WHERE id = ? AND status IN ${UNDECIDED_SQL} AND (? IS NULL OR kind = ?)`,
               )
               .run(at, receipt.day, d.reason ?? null, receipt.day, at, at, id, shown, shown);
             if (
               declined.changes === 0 &&
               db
                 .prepare(
-                  "SELECT 1 FROM lesson_candidates WHERE id = ? AND status IN ('open', 'adopting')",
+                  `SELECT 1 FROM lesson_candidates WHERE id = ? AND status IN ${UNDECIDED_SQL}`,
                 )
                 .get(id) !== undefined
             )
               revisedSincePacket.push(id);
             db.prepare(
-              "UPDATE lesson_candidates SET receipt_day = ?, receipt_at = ?, updated_at = ? WHERE id = ? AND status NOT IN ('open', 'adopting')",
+              `UPDATE lesson_candidates SET receipt_day = ?, receipt_at = ?, updated_at = ? WHERE id = ? AND status NOT IN ${UNDECIDED_SQL}`,
             ).run(receipt.day, at, at, id);
             counts.declined += 1;
           } else {
@@ -1362,7 +1374,7 @@ export class Learner {
         [
           `EOD LESSONS NOT PERSISTED — the curation of ${day} did not land ${merged.length} lesson(s) in reviewer memory: ${labels}.`,
           ...merged.slice(0, 8).map((m) => `- ${candidateLabel(m.id)}: ${m.why.slice(0, 200)}`),
-          "The candidates are open again and ride the next outcomes packet. Check memory health (`qcr status`) and the overseer's viking_write answers; a lesson counts only once its typed header cites the candidate (`cand:c<id>`).",
+          "The candidates are open again and ride the next outcomes packet. Check memory health (`qcr status`) and the companion's viking_write answers; a lesson counts only once its typed header cites the candidate (`cand:c<id>`).",
         ].join("\n"),
       );
     })();
@@ -1442,7 +1454,7 @@ export class Learner {
           `EOD ${r.day}: no curation receipt ${this.cfg.lessons_receipt_wait_min} min after the sweep`,
           [
             `EOD CURATION MISSING — the EOD sweep for ${r.day} was delivered at ${r.fired_at}, its outcomes packet offered ${offered.length} candidate(s) (\`${packetMarkdownRel(r.day)}\`), and no \`eod-curation-receipt\` arrived within ${this.cfg.lessons_receipt_wait_min} minutes.`,
-            "Nothing says the day's outcomes were curated. The candidates stay open and ride the next packet; undecided, they expire (recorded). Check the overseer session, then curate the packet and write the receipt.",
+            "Nothing says the day's outcomes were curated. The candidates stay open and ride the next packet; undecided, they expire (recorded). Check the companion session, then curate the packet and write the receipt.",
           ].join("\n"),
         );
       })();
@@ -1482,7 +1494,7 @@ export class Learner {
     const last = this.lessonsRead ? Date.parse(this.lessonsRead.at) : NaN;
     if (waiting === 0 && Number.isFinite(last) && this.now().getTime() - last < LESSON_REFRESH_MS)
       return;
-    const pending = this.candidates("status IN ('open', 'adopting')");
+    const pending = this.candidates(`status IN ${UNDECIDED_SQL}`);
     const read = await this.readLessons();
     if (!read) return;
     const cited = new Map<number, string[]>();
@@ -1501,7 +1513,7 @@ export class Learner {
           db.prepare(
             `UPDATE lesson_candidates SET status = 'adopted', lesson_ids = ?, decided_at = COALESCE(decided_at, ?),
              decided_day = COALESCE(decided_day, receipt_day, ?), updated_at = ?
-           WHERE id = ? AND status IN ('open', 'adopting')`,
+           WHERE id = ? AND status IN ${UNDECIDED_SQL}`,
           ).run(JSON.stringify(lessons), at, this.today(), at, c.id);
           continue;
         }
