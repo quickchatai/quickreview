@@ -923,11 +923,11 @@ export class WorktreeManager {
    */
   async introducedBetween(sha: string, from: string, to: string): Promise<boolean | null> {
     if (!SHA_RE.test(sha) || !SHA_RE.test(from) || !SHA_RE.test(to)) return null;
-    const key = `${sha.toLowerCase()}\0${from}\0${to}`;
-    const known = this.betweenMemo.get(key);
-    if (known !== undefined) return known;
     try {
       for (const c of [from, to]) if (!(await this.present(c))) return null;
+      // Resolved on every call, memoised by the commit it names: an
+      // abbreviation that a later fetch made ambiguous must answer unknown
+      // again, never from a cache of what it once meant.
       const resolved = await this.run(
         "git",
         ["rev-parse", "--verify", "--quiet", `${sha}^{commit}`],
@@ -936,6 +936,9 @@ export class WorktreeManager {
       if (resolved.code !== 0) return null;
       const commit = resolved.stdout.trim();
       if (!SHA_RE.test(commit)) return null;
+      const key = `${commit.toLowerCase()}\0${from}\0${to}`;
+      const known = this.betweenMemo.get(key);
+      if (known !== undefined) return known;
       const inTo = await this.isAncestor(commit, to);
       if (inTo === null) return null;
       let answer = false;

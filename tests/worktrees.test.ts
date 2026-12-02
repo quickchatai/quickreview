@@ -1229,6 +1229,25 @@ describe("introducedBetween", () => {
     expect(await m.introducedBetween(later, reviewed, fix)).toBe(false);
   });
 
+  // MUTATION: key the memo by the token as given (`sha.toLowerCase()`) and read it
+  // before resolving — the abbreviation a fetch made ambiguous still answers true.
+  it("an abbreviation a later fetch made ambiguous is unknown again, never the cached answer", async () => {
+    const reviewed = commit("app.py", "a\n");
+    const fix = commit("app.py", "b\n");
+    const later = commit("other.py", "c\n");
+    let ambiguous = false;
+    const run: ExecFn = async (cmd, args, opts) =>
+      ambiguous && args[0] === "rev-parse" && args.some((a) => a.endsWith("^{commit}"))
+        ? { code: 1, stdout: "", stderr: "" } // git: short SHA is ambiguous
+        : nodeExec(cmd, args, opts);
+    const m = new WorktreeManager({ root, repo: "exampleorg/example-app", cloneUrl: origin, run });
+    await m.ensureBaseClone();
+    const short = fix.slice(0, 7);
+    expect(await m.introducedBetween(short, reviewed, later)).toBe(true);
+    ambiguous = true;
+    expect(await m.introducedBetween(short, reviewed, later)).toBeNull();
+  });
+
   it("is unknown — never a guess — for a token that is no commit the clone holds", async () => {
     const reviewed = commit("app.py", "a\n");
     const m = mgr();
