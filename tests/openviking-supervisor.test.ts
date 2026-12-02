@@ -664,6 +664,32 @@ describe("OpenVikingSupervisor", () => {
     expect(s.checked_at).toBeTruthy();
   });
 
+  it("an async onReady that rejects is logged, not an unhandled rejection", async () => {
+    const unhandled: unknown[] = [];
+    const on = (e: unknown): void => {
+      unhandled.push(e);
+    };
+    process.on("unhandledRejection", on);
+    try {
+      const h = harness(
+        {},
+        {
+          fetchFn: async (url) =>
+            url.endsWith("/health") ? jsonRes(200, { version: "0.4.15" }) : jsonRes(200, {}),
+          onReady: (() => Promise.reject(new Error("async hook blew up"))) as () => void,
+        },
+      );
+      h.sup.start();
+      await h.sup.poll();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(unhandled).toEqual([]);
+      expect(h.lines.some((l) => l.includes("onReady callback rejected"))).toBe(true);
+      expect(h.sup.status().ready).toBe(true);
+    } finally {
+      process.off("unhandledRejection", on);
+    }
+  });
+
   // The daemon materializes the memory root when the server comes up. The
   // hook fires on each not-ready → ready flip and never while the server
   // merely stays ready.
