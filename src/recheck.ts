@@ -1527,7 +1527,7 @@ async function rowLagsHead(deps: RecheckDeps, req: RecheckRequest, head: string)
   }
 }
 
-function triggerEnabled(cfg: Config, trigger: RecheckTrigger): boolean {
+export function triggerEnabled(cfg: Config, trigger: RecheckTrigger): boolean {
   switch (trigger) {
     case "push":
       return cfg.recheck.on_push;
