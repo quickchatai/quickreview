@@ -14,7 +14,8 @@
 // lens that failed or timed out stays on the board as the failure it was, and
 // the session re-runs it through `lens` if it wants it again.
 import { randomUUID } from "node:crypto";
-import type { Runtime } from "../port.js";
+import { ledgerLineOf } from "../../lensresult.js";
+import type { Runtime, RuntimeSession } from "../port.js";
 import type { LensActivity } from "./activity.js";
 import { unitMessage, type LaunchUnit } from "./launch-plan.js";
 import type { LensRequest, LensRun } from "./runlens.js";
@@ -157,6 +158,30 @@ export function launchWave(
   signal?: AbortSignal,
 ): WaveRow[] {
   return units.map((unit) => wave.start(runner, unit, "engine", signal).row);
+}
+
+/**
+ * Tell the round's session what each started row spent as it settles. The
+ * session's dollar cap reads a lens's price off the tool results it collects,
+ * so a wave the engine started would otherwise spend unseen until the session
+ * joined it. The price goes in as the row's ledger line, which the meter counts
+ * once per run id: collecting the same row later adds nothing.
+ */
+export function chargeRows(
+  rows: readonly WaveRow[],
+  session: Pick<RuntimeSession, "charge">,
+): void {
+  for (const row of rows)
+    void row.done.then((run) => {
+      try {
+        if (run.result.id === undefined) return;
+        session.charge?.({
+          ...ledgerLineOf("lens", run.result.id, run.result, { endedAtMs: Date.now() }),
+        });
+      } catch {
+        // metering is telemetry: a failure here never costs the round
+      }
+    });
 }
 
 /** What a runtime that hosts the engine's lens tools hands the round: the board

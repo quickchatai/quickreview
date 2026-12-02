@@ -141,6 +141,10 @@ export interface RuntimeSession {
   steer(text: string, options?: LateTurnOptions): Promise<Delivery>;
   /** Stop the running turn (and everything it started). */
   abort(): Promise<void>;
+  /** Count an event the session did not produce (a lens pass its engine ran
+   * beside it) against the turn in flight's dollar cap. Absent where the
+   * runtime meters nothing itself. */
+  charge?(event: SessionEvent): void;
   /** Hear each event as it is written; returns the unsubscribe. */
   subscribe(listener: (event: SessionEvent) => void, options?: SubscribeOptions): () => void;
   /** Compact the conversation once nothing is in flight, through pi's own
