@@ -41,7 +41,7 @@ import type { FetchLike } from "./health.js";
 import { ProcSampler } from "./proc.js";
 import {
   foldChildLines,
-  restartDelayMs,
+  RestartBackoff,
   terminateChild,
   type Schedule,
   type SpawnFn,
@@ -258,8 +258,7 @@ export class LocalEmbedderSupervisor {
   private child: SupervisedChild | null = null;
   private childPid: number | undefined;
   private startedAt: number | null = null;
-  private attempt = 0;
-  private restarts = 0;
+  private readonly backoff: RestartBackoff;
   private ready = false;
   private everReady = false;
   private checkedAt: string | undefined;
@@ -271,6 +270,10 @@ export class LocalEmbedderSupervisor {
 
   constructor(deps: LocalEmbedderDeps) {
     this.cfg = deps.cfg;
+    this.backoff = new RestartBackoff(
+      deps.cfg.restart_backoff_ms,
+      deps.cfg.restart_reset_after_s * 1000,
+    );
     this.spec = localEmbedderSpec(deps.cfg, deps.repoRoot);
     this.log = deps.log;
     this.spawnFn = deps.spawn ?? ((cmd, args, opts) => nodeSpawn(cmd, args, opts));
@@ -405,7 +408,7 @@ export class LocalEmbedderSupervisor {
     this.cancelHealth = null;
     this.lastExit = { code, signal, at: this.now().toISOString() };
     if (this.stopping) return;
-    if (upMs >= this.cfg.restart_reset_after_s * 1000) this.attempt = 0;
+    this.backoff.exited(upMs);
     this.log(
       `openviking: local embedder exited (code=${code ?? "null"} signal=${signal ?? "null"}) after ${Math.round(upMs / 1000)}s`,
     );
@@ -414,10 +417,8 @@ export class LocalEmbedderSupervisor {
 
   private scheduleRestart(): void {
     if (this.stopping) return;
-    const delay = restartDelayMs(this.cfg.restart_backoff_ms, this.attempt);
-    this.attempt += 1;
-    this.restarts += 1;
-    this.log(`openviking: local embedder restarting in ${delay}ms (attempt ${this.attempt})`);
+    const { delay, attempt } = this.backoff.next();
+    this.log(`openviking: local embedder restarting in ${delay}ms (attempt ${attempt})`);
     this.cancelRestart = this.schedule(() => this.spawnChild(), delay);
   }
 
@@ -484,7 +485,7 @@ export class LocalEmbedderSupervisor {
         threads: this.spec.threads,
         running: this.child !== null,
         ready: this.isReady(),
-        restarts: this.restarts,
+        restarts: this.backoff.restarts,
         ...(this.childPid !== undefined ? { pid: this.childPid } : {}),
         ...(this.startedAt !== null ? { started_at: new Date(this.startedAt).toISOString() } : {}),
         ...(this.lastExit ? { last_exit: this.lastExit } : {}),
@@ -501,7 +502,7 @@ export class LocalEmbedderSupervisor {
         threads: this.cfg.local_embedder_threads,
         running: false,
         ready: false,
-        restarts: this.restarts,
+        restarts: this.backoff.restarts,
       };
     }
   }
