@@ -47,6 +47,9 @@ interface Machine {
   answers: SwitchOnAnswers[];
   /** What switching memory on sets up besides (absent: the control says nothing). */
   alsoSetsUp?: string | null;
+  /** Why auto-review's status, or memory's, can't be read (absent: it is read). */
+  autoUnknown?: string;
+  memoryUnknown?: string;
 }
 
 function machine(over: Partial<Machine> = {}): Machine {
@@ -150,11 +153,18 @@ function adaptersOver(m: Machine): HomeAdapters {
     clock: { now: () => NOW },
     reviews: idleReviews(),
     autoReview: {
-      status: async () => known({ state: m.auto, checkedAt: NOW - 30_000 }),
+      status: async () =>
+        m.autoUnknown !== undefined
+          ? unknown(m.autoUnknown)
+          : known({ state: m.auto, checkedAt: NOW - 30_000 }),
       trigger: async () => known("AI review requested"),
       control,
     },
-    memory: { status: async () => known(m.memory), control: memory },
+    memory: {
+      status: async () =>
+        m.memoryUnknown !== undefined ? unknown(m.memoryUnknown) : known(m.memory),
+      control: memory,
+    },
     spend: { totals: async () => unknown("not yet") },
   };
 }
@@ -309,6 +319,42 @@ describe("switching auto-review on", () => {
     await h2.pi.input("a");
     await drain();
     expect(m2.log).toEqual(["auto.machineChecks", "auto.switchOn"]);
+  });
+});
+
+describe("a switch whose state can't be read", () => {
+  // MUTATION: treat an unknown status as off in switchAutoReview (isOn
+  // answering false) — the switch-on questions are asked, and this fails.
+  // MUTATION: drop the known-status check from HomePanel.autoRow — the row
+  // offers "alt+a turns it on", and this fails.
+  it("auto-review's unknown status offers no key and switches nothing either way (invariant 9)", async () => {
+    const m = machine({ autoUnknown: "the daemon runs but has written no status yet" });
+    const h = await home(m, [CHOICE.here, CHOICE.notNow, CHOICE.turnOn]);
+    expect(h.text()).toMatch(/\? Auto-review unknown · can't read its status/);
+    expect(h.text()).not.toMatch(/turns it on|switches it off/);
+    const said = await h.pi.tool("home_auto_review");
+    expect(said).toMatch(
+      /^auto-review's state is unknown \(the daemon runs but has written no status yet\): nothing was switched/,
+    );
+    expect(h.asked).toEqual([]);
+    expect(m.log).toEqual([]);
+    await h.pi.key("alt+a");
+    await drain();
+    expect(h.asked).toEqual([]);
+    expect(m.log).toEqual([]);
+    expect(h.text()).toMatch(/Whether auto-review is on is unknown/);
+  });
+
+  // MUTATION: treat an unknown memory state as off in switchMemory — the
+  // switch-on question is asked, and this fails.
+  it("memory's unknown state switches nothing either way", async () => {
+    const m = machine({ memoryUnknown: "docker compose ps failed" });
+    const h = await home(m, [CHOICE.memoryOn]);
+    expect(await h.pi.tool("home_memory")).toMatch(
+      /^memory's state is unknown \(docker compose ps failed\): nothing was switched/,
+    );
+    expect(h.asked).toEqual([]);
+    expect(m.log).toEqual([]);
   });
 });
 

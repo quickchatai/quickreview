@@ -97,9 +97,15 @@ export async function postsUnder(control: AutoReviewControl): Promise<string> {
   return who.value === "user" ? "under your name" : "as your GitHub App's bot";
 }
 
-/** Is auto-review, as last read, something to switch off? */
-function isOn(s: Slot<AutoReviewStatus>): boolean {
-  return s.kind === "known" && s.value.state !== "off";
+/** A switch whose state was not read (unknown, or still being read):
+ * neither way is offered, for either could be the wrong one (invariant 9). */
+function notKnown(host: Pick<SwitchHost, "say">, what: string, s: Slot<unknown>): string {
+  const why = s.kind === "unknown" ? s.why : "it is still being read";
+  host.say(
+    `Whether ${what} is on is unknown (${why}): nothing was switched. alt+u reads it again.`,
+    "warn",
+  );
+  return `${what}'s state is unknown (${why}): nothing was switched either way; home_refresh reads it again`;
 }
 
 export async function switchAutoReview(
@@ -110,7 +116,9 @@ export async function switchAutoReview(
   const control = adapters.autoReview.control;
   if (!control) return "auto-review can't be switched from this home";
   if (!ask) return NEEDS_PERSON;
-  return isOn(host.autoReview())
+  const s = host.autoReview();
+  if (s.kind !== "known") return notKnown(host, "auto-review", s);
+  return s.value.state !== "off"
     ? switchOff(host, control, ask)
     : switchOn(host, adapters, control, ask);
 }
@@ -281,7 +289,8 @@ export async function switchMemory(
   if (!control) return "memory can't be switched from this home";
   if (!ask) return NEEDS_PERSON;
   const s = host.memory();
-  if (s.kind === "known" && s.value !== "off") {
+  if (s.kind !== "known") return notKnown(host, "memory", s);
+  if (s.value !== "off") {
     // a daemon that runs is told memory is off by a restart (src/home/memory.ts)
     const auto = host.autoReview();
     const autoControl = adapters.autoReview.control;
