@@ -10,7 +10,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { captureFromEvent, recordCapturedComment } from "./capture.js";
 import { reviewTeamSlug, type Config } from "./config.js";
 import { botAccountLogin } from "@quickchatai/pi-quickreview/src/identity.js";
-import { interpretReviewEvent, isFeedbackBody, ledgerFeedbackSignal } from "./feedback.js";
+import { interpretReviewEvent, isBotUser, isFeedbackBody, ledgerFeedbackSignal } from "./feedback.js";
 import { applyEvent as applyEventFor, mergedOverBlock } from "./statemachine.js";
 import { WORKER_FAILURES_DRAIN_REASON, type StateStore, type StatusSnapshot } from "./state.js";
 import { blockedPrAuthor } from "./pr-conversation.js";
@@ -187,10 +187,6 @@ function prMeta(pr: any): EventPrMeta {
     author: pr?.user?.login ?? "",
     head_sha: pr?.head?.sha ?? "",
   };
-}
-
-function isBotUser(user: any, botLogin: string): boolean {
-  return user?.type === "Bot" || user?.login === botLogin;
 }
 
 /** A deleted comment on either comment route: a human deleting one of the

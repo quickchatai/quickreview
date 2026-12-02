@@ -109,6 +109,11 @@ export type ReviewEventInterpretation =
     }
   | { kind: "ignored"; reason: string; pr?: number };
 
+/** A GitHub App/bot account, or the reviewer's own login. */
+export function isBotUser(user: any, botLogin: string): boolean {
+  return user?.type === "Bot" || user?.login === botLogin;
+}
+
 export function interpretReviewEvent(
   action: string | null,
   payload: any,
@@ -126,12 +131,12 @@ export function interpretReviewEvent(
     // Another automation dismissing it is mechanics, not a person's verdict —
     // the same line the comment-deletion and trigger-withdrawal signals draw.
     const sender = payload?.sender;
-    if (sender?.type === "Bot" || sender?.login === deps.botLogin)
+    if (isBotUser(sender, deps.botLogin))
       return { kind: "ignored", reason: "review set aside by a bot", pr };
     return { kind: "review_set_aside", pr, review_id: review.id, by: payload?.sender?.login ?? "" };
   }
   if (action === "submitted") {
-    if (review.user?.type === "Bot" || review.user?.login === deps.botLogin)
+    if (isBotUser(review.user, deps.botLogin))
       return { kind: "ignored", reason: "bot-authored review", pr };
     if (isFeedbackBody(review.body))
       return {
