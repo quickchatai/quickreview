@@ -20,6 +20,7 @@ import {
   patchFenceViolation,
   patchShapeViolation,
   patchTargets,
+  postImageViolation,
   proposalKind,
   readRubricFile,
   recordRatification,
@@ -245,6 +246,44 @@ const FENCED = [
   "outro line",
   "",
 ].join("\n");
+
+describe("postImageViolation — a config post-image is still a config the daemon loads", () => {
+  const images = (pre: string | null, post: string | null) =>
+    [
+      ["config.toml"],
+      new Map([["config.toml", pre]]),
+      new Map([["config.toml", post]]),
+      "config",
+    ] as const;
+  const loads = (): null => null;
+
+  // MUTATION: drop the post-image deletion check — this fails.
+  it("refuses a config that is gone after the patch, though no dry_run moved", () => {
+    expect(postImageViolation(...images('[ops]\ntimezone = "UTC"\n', null), loads)).toMatch(
+      /deletes config\.toml/,
+    );
+  });
+
+  it("refuses a post-image the loader refuses, unless the loader already refused the config", () => {
+    const loader = (text: string): string | null => (text.includes("bad") ? `no: ${text}` : null);
+    expect(postImageViolation(...images("x = 1\n", "x = 'bad'\n"), loader)).toMatch(
+      /daemon would refuse config\.toml after this patch \(no: x = 'bad'/,
+    );
+    expect(postImageViolation(...images(null, "x = 'bad'\n"), loader)).toMatch(
+      /daemon would refuse/,
+    );
+    // the same refusal before and after: not the patch's doing
+    expect(postImageViolation(...images("x = 'bad'\n", "x = 'bad'\n"), loader)).toBeNull();
+    expect(postImageViolation(...images("x = 'bad'\n", "x = 2\n"), loader)).toBeNull();
+  });
+
+  it("judges with the daemon's own loader by default", () => {
+    expect(postImageViolation(...images("", '[ops]\ntimezone = "Mars/Base"\n'))).toMatch(
+      /Mars\/Base/,
+    );
+    expect(postImageViolation(...images("", '[ops]\ntimezone = "UTC"\n'))).toBeNull();
+  });
+});
 
 describe("patch vetting — RATIFIED fences (rule 6, structural)", () => {
   const read = (rel: string): FenceSource =>
@@ -689,6 +728,27 @@ describe("acceptProposal (local dirs, fake git)", () => {
     expect(existsSync(join(root, "state/rubric/flip-dry-run"))).toBe(true); // a refusal never deletes the evidence
   });
 
+  // MUTATION: drop the patchRemovals check of the config branch — this fails.
+  it("refuses a config patch that deletes config.toml, before touching git", async () => {
+    writeFileSync(join(root, "config.toml"), '[ops]\ntimezone = "UTC"\n');
+    propose(
+      "drop-config",
+      `--- a/config.toml\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-[ops]\n-timezone = "UTC"\n`,
+    );
+    const gitCalls: string[][] = [];
+    const res = await acceptProposal(
+      {
+        git: { run: (cmd, args) => (gitCalls.push([cmd, ...args]), Promise.resolve("")) },
+        repoRoot: root,
+        today: () => "2026-08-30",
+      },
+      "drop-config",
+    );
+    expect(res.ok).toBe(false);
+    expect(res.message).toMatch(/deletes config\.toml/);
+    expect(gitCalls).toHaveLength(0);
+  });
+
   it("refuses a patch mixing config.toml with rubric targets — kinds never mix", async () => {
     propose("mixed", CONFIG_PATCH + PATCH);
     const res = await acceptProposal(
@@ -812,6 +872,59 @@ describe("acceptProposal against a real scratch checkout (selfscan2)", () => {
     expect(readFileSync(join(root, "config.toml"), "utf8")).toBe(
       "dry_run = true\n\n[ops]\nx = 1\n",
     );
+  });
+
+  // A sparse config has no root dry_run, so "absent before, absent after"
+  // passed the dry_run proof while the patch deleted the whole file.
+  // MUTATION: drop both deletion refusals (the shape check in acceptProposal
+  // and the post-image one) — this fails.
+  it("a config patch that deletes a sparse config.toml is refused, the file kept", async () => {
+    writeFileSync(join(root, "config.toml"), '[ops]\ntimezone = "UTC"\n');
+    sh(["commit", "-q", "-am", "sparse config"]);
+    propose(
+      "drop-config",
+      `diff --git a/config.toml b/config.toml\ndeleted file mode 100644\n--- a/config.toml\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-[ops]\n-timezone = "UTC"\n`,
+    );
+    const res = await acceptProposal(deps(), "drop-config");
+    expect(res.ok).toBe(false);
+    expect(res.message).toMatch(/deletes config\.toml/);
+    expect(readFileSync(join(root, "config.toml"), "utf8")).toBe('[ops]\ntimezone = "UTC"\n');
+    expect(sh(["status", "--porcelain"])).toBe("");
+    expect(sh(["log", "--format=%s"]).trim().split("\n")[0]).toBe("sparse config");
+    expect(existsSync(join(root, "state/rubric/drop-config"))).toBe(true);
+  });
+
+  // Valid TOML is not a config the daemon loads: the post-image is judged by
+  // the daemon's own loader, and a config it would refuse is never written.
+  // MUTATION: judge only the TOML parse in postImageViolation — this fails.
+  it("a config patch the daemon's loader would refuse is refused, nothing applied", async () => {
+    propose(
+      "bad-timezone",
+      `--- a/config.toml\n+++ b/config.toml\n@@ -3,2 +3,3 @@\n [ops]\n x = 1\n+timezone = "Mars/Base"\n`,
+    );
+    const res = await acceptProposal(deps(), "bad-timezone");
+    expect(res.ok).toBe(false);
+    expect(res.message).toMatch(/daemon would refuse/);
+    expect(res.message).toMatch(/Mars\/Base/);
+    expect(readFileSync(join(root, "config.toml"), "utf8")).toBe(
+      "dry_run = true\n\n[ops]\nx = 1\n",
+    );
+    expect(sh(["log", "--format=%s"]).trim()).toBe("init");
+  });
+
+  it("a config the loader already refuses is not the proposal's doing — an unrelated knob still lands", async () => {
+    writeFileSync(
+      join(root, "config.toml"),
+      'dry_run = true\n\n[ops]\ntimezone = "Mars/Base"\nx = 1\n',
+    );
+    sh(["commit", "-q", "-am", "an old typo"]);
+    propose(
+      "knob",
+      `--- a/config.toml\n+++ b/config.toml\n@@ -4,2 +4,2 @@\n timezone = "Mars/Base"\n-x = 1\n+x = 2\n`,
+    );
+    const res = await acceptProposal(deps(), "knob");
+    expect(res.ok, res.message).toBe(true);
+    expect(readFileSync(join(root, "config.toml"), "utf8")).toContain("x = 2");
   });
 
   it("a binary section naming src/ only in its diff --git header is refused, nothing applied", async () => {

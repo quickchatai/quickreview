@@ -1820,10 +1820,16 @@ export const IMPROVEMENT_DENY_PREFIXES_DEFAULT: readonly string[] = [
  * `parseCoreConfig` reads it: a key the file leaves out takes the shipped
  * value, a key it sets is checked as written. `shipped` is the defaults'
  * text: by default the app package root's (src/shippeddefaults.ts), which an
- * image without the core's asset root still carries. */
-export function parseConfig(toml: string, shipped: string = appShippedConfigText()): Config {
+ * image without the core's asset root still carries. `warn` takes the
+ * deprecation notes (stderr by default); a caller judging a text under a
+ * painted frame (the TUI) passes its own sink. */
+export function parseConfig(
+  toml: string,
+  shipped: string = appShippedConfigText(),
+  warn: (line: string) => void = (line) => console.warn(line),
+): Config {
   const raw = readConfigToml(toml, shipped) as Record<string, any>;
-  for (const line of configDeprecations(raw)) console.warn(`[quickreviewd] ${line}`);
+  for (const line of configDeprecations(raw)) warn(`[quickreviewd] ${line}`);
   const github = parseGithubSection(raw);
   const preset = presetOf(raw);
   const engine = parseEngine((raw.engine ?? {}) as Record<string, unknown>);

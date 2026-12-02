@@ -48,11 +48,19 @@
 //     refused, and the commit is `--only` the proposal's paths, so neither
 //     the companion's in-flight edits nor its staged work ride along.
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+  type Dirent,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { parse as parseToml } from "smol-toml";
-import type { TuiConfig } from "../config.js";
+import { parseConfig, validateSlackConfig, type TuiConfig } from "../config.js";
 import { dockerShArgv, shellQuote } from "./remote.js";
 import { TRAILER_RATIFIED } from "./changelog-store.js";
 import { remoteSandboxRoot } from "./layout.js";
@@ -350,6 +358,25 @@ export function fenceBlocks(content: string): string[] {
   return fenceRanges(content).map((r) => lines.slice(r.start - 1, r.end).join("\n"));
 }
 
+/** The refusal for a config proposal that removes the live config. */
+const CONFIG_DELETION =
+  "refused: config proposal deletes config.toml — the live config is edited in place, never removed";
+
+/**
+ * What the daemon's own loader says about a config text — `parseConfig`, then
+ * the Slack validation `loadConfig` runs after it — or null when it loads.
+ * Deprecation notes are not refusals and are not printed: this runs under the
+ * TUI's painted frame.
+ */
+export function configLoadProblem(text: string): string | null {
+  try {
+    validateSlackConfig(parseConfig(text, undefined, () => {}));
+    return null;
+  } catch (err) {
+    return err instanceof Error ? err.message : String(err);
+  }
+}
+
 /**
  * The post-image half of rule 6 (and rule 1 for config): `patchFenceViolation`
  * reads the hunk headers, but git places a hunk by its context and will
@@ -359,6 +386,13 @@ export function fenceBlocks(content: string): string[] {
  * patch must leave the parsed root `dry_run` exactly as it was (a quoted or
  * escaped key, or an edit that moves the assignment into a table, changes
  * what the daemon loads without any changed line saying `dry_run`).
+ *
+ * A config post-image must also still be a config: it may not be gone (a
+ * sparse config has no root `dry_run`, so "absent before, absent after" is no
+ * proof of anything), and it must be one the daemon's loader takes
+ * (`loadProblem`) — valid TOML is not enough. A refusal the loader already
+ * gave the config before the patch is not the patch's doing and does not
+ * block it.
  * Returns the refusal message, or null when clean.
  */
 export function postImageViolation(
@@ -366,6 +400,7 @@ export function postImageViolation(
   before: Map<string, string | null>,
   after: Map<string, string | null>,
   kind: ProposalKind,
+  loadProblem: (text: string) => string | null = configLoadProblem,
 ): string | null {
   for (const rel of files) {
     const pre = before.get(rel) ?? null;
@@ -385,12 +420,18 @@ export function postImageViolation(
         return { ok: false, value: undefined };
       }
     };
-    const pre = rootDryRun(before.get("config.toml") ?? null);
-    const post = rootDryRun(after.get("config.toml") ?? null);
+    const preText = before.get("config.toml") ?? null;
+    const postText = after.get("config.toml") ?? null;
+    if (preText !== null && postText === null) return CONFIG_DELETION;
+    const pre = rootDryRun(preText);
+    const post = rootDryRun(postText);
     if (!pre.ok || !post.ok)
       return "refused: config.toml does not parse before or after the patch — cannot prove dry_run is untouched (rule 1)";
     if (JSON.stringify(pre.value) !== JSON.stringify(post.value))
       return "refused: config proposal changes the effective dry_run — rule 1: the flag is the owner's alone, never a proposal";
+    const broken = postText === null ? null : loadProblem(postText);
+    if (broken !== null && (preText === null || broken !== loadProblem(preText)))
+      return `refused: the daemon would refuse config.toml after this patch (${broken.slice(0, 200)}) — the live config stays as it is`;
   }
   return null;
 }
@@ -621,6 +662,10 @@ export async function acceptProposal(
   if (kind === "config") {
     const cfgViolation = configPatchViolation(patch);
     if (cfgViolation !== null) return { ok: false, message: cfgViolation };
+    // The live config is edited in place, never removed: a sparse one has no
+    // dry_run to prove untouched, so its deletion is refused by shape here
+    // (and again on the post-image, `postImageViolation`).
+    if (patchRemovals(patch).length > 0) return { ok: false, message: CONFIG_DELETION };
   }
   const target: ConfigTarget = kind === "config" ? configTargetOf(deps) : { kind: "checkout" };
   if (target.kind === "unappliable")
@@ -808,10 +853,19 @@ async function shadowApply(
   }
 }
 
-/** Every non-directory under `dir`, as `/`-joined paths relative to it. */
+/** Every non-directory under `dir`, as `/`-joined paths relative to it. A
+ * `dir` that is gone holds nothing: git removes the directories a deletion
+ * empties, the shadow's root among them. */
 function walkFiles(dir: string, prefix = ""): string[] {
   const out: string[] = [];
-  for (const ent of readdirSync(join(dir, prefix), { withFileTypes: true })) {
+  let entries: Dirent[];
+  try {
+    entries = readdirSync(join(dir, prefix), { withFileTypes: true });
+  } catch (err) {
+    if (prefix === "" && (err as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw err;
+  }
+  for (const ent of entries) {
     const rel = prefix ? `${prefix}/${ent.name}` : ent.name;
     if (ent.isDirectory()) out.push(...walkFiles(dir, rel));
     else out.push(rel);
