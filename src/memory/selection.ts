@@ -388,7 +388,10 @@ export interface CaseHeader {
   lens: string[];
   fate: string | null;
   posted: string | null;
-  replies: number;
+  /** The human replies the finding drew; null when the case does not say how
+   * many (src/cases.ts drops the tag when a reply is on record and none is
+   * quoted, or the tag does not parse): unknown, never 0. */
+  replies: number | null;
 }
 
 /** A case header value, decoded (src/cases.ts `tagValue` encodes `%`, the
@@ -410,7 +413,10 @@ export function parseCaseHeader(text: string): CaseHeader | null {
   const tags = parseEventTags(t);
   if (tags["kind"] !== "case") return null;
   const pr = tags["pr"] !== undefined && /^\d{1,9}$/.test(tags["pr"]) ? Number(tags["pr"]) : null;
-  const replies = tags["replies"] !== undefined && /^\d{1,6}$/.test(tags["replies"]) ? Number(tags["replies"]) : 0;
+  const replies =
+    tags["replies"] !== undefined && /^\d{1,6}$/.test(tags["replies"])
+      ? Number(tags["replies"])
+      : null;
   return {
     pr,
     path: tags["path"] !== undefined ? decodeTagValue(tags["path"]) : null,
@@ -505,13 +511,20 @@ export function filterCaseHits(
   return { eligible, dropped };
 }
 
+/** How a case's reply count ranks. An unknown count is a reply the record
+ * proves and none it counts: above a case known to have drawn none, below any
+ * known count — never ranked as 0. */
+function repliesRank(replies: number | null): number {
+  return replies === null ? 0.5 : replies;
+}
+
 /** Deterministic: a shared lens > replies drawn > recency > URI. */
 export function rankCases(cands: readonly CaseCandidate[]): CaseCandidate[] {
   return [...cands].sort(
     (a, b) =>
       compareKeys(
-        [a.lensHit ? 1 : 0, a.header.replies, a.header.posted ?? ""],
-        [b.lensHit ? 1 : 0, b.header.replies, b.header.posted ?? ""],
+        [a.lensHit ? 1 : 0, repliesRank(a.header.replies), a.header.posted ?? ""],
+        [b.lensHit ? 1 : 0, repliesRank(b.header.replies), b.header.posted ?? ""],
       ) || cmp(a.uri, b.uri),
   );
 }
@@ -666,7 +679,8 @@ export interface SelectedCase {
   path: string | null;
   lens: string[];
   fate: string | null;
-  replies: number;
+  /** null: unknown (`CaseHeader.replies`). */
+  replies: number | null;
   tokens: number;
   score: number;
 }
