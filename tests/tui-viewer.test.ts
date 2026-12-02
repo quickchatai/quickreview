@@ -274,6 +274,27 @@ describe("TranscriptViewer — a hand-written round", () => {
     }
   });
 
+  // A line's envelope can parse while its body is malformed. The read has
+  // already moved past the batch, so a throw here lost every later event of
+  // it for good. MUTATION: drop the try/catch around `this.one(e)` in
+  // LogState.ingest — this fails.
+  it("a malformed event body is named and skipped; the rest of the read still shows", async () => {
+    const root = ROOT("malformed");
+    put(
+      root,
+      "pr-7/r1/main.jsonl",
+      line(1, { type: "message_start", role: "user", text: "the order" }) +
+        line(2, { type: "tool_update", id: "t", tool: "lens", n: 1 }) +
+        line(3, { type: "message_start", role: "user", text: "after the bad line" }),
+    );
+    const { v } = viewerOver(root);
+    await v.refresh(7);
+    const lines = text(v.view(7)!.lines).join("\n");
+    expect(lines).toContain("> the order");
+    expect(lines).toContain("(unreadable tool_update event #2 skipped)");
+    expect(lines).toContain("> after the bad line");
+  });
+
   it("wraps to the pane width", async () => {
     const root = ROOT("wide");
     put(

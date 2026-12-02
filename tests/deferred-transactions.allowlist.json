@@ -35,11 +35,6 @@
     "note": "deferred; reads via notPersisted; writes via .run, notPersisted"
   },
   {
-    "file": "src/lessonledger.ts",
-    "fn": "LessonLedger.apply",
-    "note": "deferred; reads via lessonsOff; writes via .run"
-  },
-  {
     "file": "src/outcomes.ts",
     "fn": "OutcomeCapture.ingestLocalFacts",
     "note": "deferred; reads via add, isBotComment, prComments; writes via add"

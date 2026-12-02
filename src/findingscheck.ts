@@ -55,13 +55,14 @@ export interface FindingsCheckTarget {
   planned: readonly string[];
 }
 
-export type FindingsCheckResult = "recorded" | "nudged" | "already_nudged";
+export type FindingsCheckResult = "recorded" | "nudged" | "already_nudged" | "closed";
 
 /**
  * The enforcement step. Parsed ⇒ rows are written and the per-round comment
  * count lands on the round. Otherwise an anomaly EVERY time (the durable
  * audit trail) — `findings_record_missing` until the round's one nudge has
  * gone out, `findings_record_unresolved` after it — plus at most ONE nudge.
+ * A closed PR is nudged nothing (its worker refuses every wake): "closed".
  *
  * The once-mark is stamped BEFORE the inject, so no failure mode — a throwing
  * inject, a crash between the two, a second sweep of the same round — can ever
@@ -84,6 +85,19 @@ export async function enforceFindingsRecord(
 
   const detail = `findings record ${parsed.status} at ${path}`;
   log?.(`findings: #${pr} round ${roundNo} record ${parsed.status}`, { path });
+
+  // Closed: the worker refuses every wake into a closed PR's session
+  // (worker-session-host.ts). The round tail is owed work, retried until it
+  // returns: checked BEFORE the once-mark, so a nudge the close refused never
+  // reads, on that retry, as one the session ignored.
+  if (store.getPr(pr)?.state === "closed") {
+    store.logAnomaly("findings_record_missing", pr, roundNo, detail);
+    store.logEvent("findings_record_check_closed", pr, {
+      round_no: roundNo,
+      status: parsed.status,
+    });
+    return "closed";
+  }
 
   const key = `round-${roundNo}`;
   if (store.findingsNudgeSent(pr, key)) {

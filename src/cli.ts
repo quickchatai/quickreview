@@ -450,10 +450,15 @@ export async function cmdLessons(rest: string[], json: boolean): Promise<number>
 async function cmdShadowReport(days: number, json: boolean): Promise<number> {
   const cfg = loadConfig();
   const { LessonLedger } = await import("./lessonledger.js");
-  const { renderShadowReport, shadowReport } = await import("./lessonshadow.js");
+  const { lessonSelectorRuns, renderShadowReport, shadowReport } =
+    await import("./lessonshadow.js");
   const store = openStore();
   try {
-    const report = shadowReport(new LessonLedger(store), { days, mode: cfg.memory.delivery });
+    const report = shadowReport(new LessonLedger(store), {
+      days,
+      mode: cfg.memory.delivery,
+      selecting: lessonSelectorRuns(cfg),
+    });
     console.log(json ? JSON.stringify(report) : renderShadowReport(report));
     return 0;
   } finally {

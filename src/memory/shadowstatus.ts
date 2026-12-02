@@ -13,6 +13,10 @@ export interface LessonTierCounts {
   harm: number;
   help: number;
   unknown: number;
+  /** …of which P0s: the validator's license never demotes one, so the class
+   * tier's would-demote count leaves them out. Absent from a daemon that
+   * predates the field — unknown, never zero. */
+  exempt_p0?: number;
 }
 
 /** The headline the operator reads before switching `[memory] delivery` to
@@ -109,10 +113,17 @@ export function lessonTierLine(s: LessonDeliveryStatus | null): string | null {
   if (s === null || s.delivery === "off" || s.lessons_off) return null;
   if (s.tiers === undefined)
     return "by tier: UNKNOWN (this daemon predates lens-level matching)";
-  return (
-    `by tier: class ${outcomePhrase("would-demote", s.tiers.class)} · ` +
-    `lens ${outcomePhrase("evidence only", s.tiers.lens)}`
-  );
+  return `by tier: class ${classTierPhrase(s.tiers.class)} · lens ${outcomePhrase("evidence only", s.tiers.lens)}`;
+}
+
+/** The class tier's phrase: would-demote is its findings less the P0s the
+ * validator's license exempts. Without that count (an older daemon) the
+ * tier is "marked", its exemptions UNKNOWN — never all would-demote. */
+function classTierPhrase(t: LessonTierCounts): string {
+  if (t.exempt_p0 === undefined)
+    return `${outcomePhrase("marked", t)}, P0 exemptions UNKNOWN`;
+  const exempt = t.exempt_p0 > 0 ? ` + ${t.exempt_p0} P0 exempt` : "";
+  return `${outcomePhrase("would-demote", { ...t, marks: t.marks - t.exempt_p0 })}${exempt}`;
 }
 
 /** `qcr status`'s clause for the lesson block: "" from a daemon that does not

@@ -17,6 +17,7 @@ import {
   lensLogName,
   readLiveEvents,
   type LiveEvent,
+  type LiveUsage,
 } from "@quickchatai/pi-quickreview/src/live/events.js";
 import {
   latestLiveRound,
@@ -57,17 +58,49 @@ const oneLine = (s: string, max = 160): string => {
 };
 
 /** Per-render memory: a message whose text already streamed as deltas does not
- * print again at its end. */
+ * print again at its end, and the streamed line not yet ended waits in
+ * `pending` — the writer coalesces deltas on a timer, so a delta can end
+ * mid-word, and only a newline (or the next event) ends a line. */
 export interface RenderState {
   streamed: boolean;
+  pending: string;
 }
 
 export function newRenderState(): RenderState {
-  return { streamed: false };
+  return { streamed: false, pending: "" };
 }
 
-/** One event as transcript lines. */
+/** The streamed line still open, as a line of its own: before the next event,
+ * and when a read ends on it. */
+export function flushLiveRender(state: RenderState): string[] {
+  if (state.pending === "") return [];
+  const line = state.pending;
+  state.pending = "";
+  return [`    ${line}`];
+}
+
+/** pi stamps a cost of 0 on a call of a model it has no price for: tokens at
+ * $0 are unknown spend (src/usage.ts `addLineUsage`), never free. */
+function spend(u: LiveUsage): string {
+  const tokens = u.input > 0 || u.output > 0 || u.cache_read > 0;
+  return u.cost_usd === 0 && tokens ? "cost unknown (unpriced)" : `$${u.cost_usd.toFixed(4)}`;
+}
+
+/**
+ * One event as transcript lines. The envelope was checked when the line was
+ * read, the body was not: a body this cannot render is named and skipped, so
+ * one bad line never ends the transcript before the rest of the log.
+ */
 export function renderLiveEvent(e: LiveEvent, state: RenderState): string[] {
+  const open = e.type === "message_delta" ? [] : flushLiveRender(state);
+  try {
+    return [...open, ...renderEvent(e, state)];
+  } catch {
+    return [...open, `${clock(e.at)}  (unreadable ${e.type} event #${e.seq} skipped)`];
+  }
+}
+
+function renderEvent(e: LiveEvent, state: RenderState): string[] {
   const t = clock(e.at);
   switch (e.type) {
     case "session_start":
@@ -88,16 +121,22 @@ export function renderLiveEvent(e: LiveEvent, state: RenderState): string[] {
     case "message_start":
       state.streamed = false;
       return e.role === "user" && e.text ? [`${t}  > ${oneLine(e.text)}`] : [];
-    case "message_delta":
-      state.streamed = state.streamed || Boolean(e.text);
-      return e.text ? e.text.split("\n").map((l) => `    ${l}`) : [];
+    case "message_delta": {
+      if (!e.text) return [];
+      if (typeof e.text !== "string") throw new TypeError("message_delta text is not a string");
+      state.streamed = true;
+      // Only what a newline ends is a line; the rest waits for the next delta.
+      const parts = (state.pending + e.text).split("\n");
+      state.pending = parts.pop()!;
+      return parts.map((l) => `    ${l}`);
+    }
     case "message_end": {
       const lines: string[] = [];
       if (!state.streamed && e.text) lines.push(...e.text.split("\n").map((l) => `    ${l}`));
       const bits = [
         e.tool_calls?.length ? `calls ${e.tool_calls.join(", ")}` : "",
         e.stop_reason ?? "",
-        e.usage ? `$${e.usage.cost_usd.toFixed(4)}` : "",
+        e.usage ? spend(e.usage) : "",
         e.error ? `error: ${oneLine(e.error, 100)}` : "",
       ].filter(Boolean);
       if (bits.length > 0) lines.push(`${t}  assistant ${bits.join(" · ")}`);
@@ -341,6 +380,11 @@ export async function runLive(
   }
 
   const state = newRenderState();
+  // The last read shows the streamed line it ends on; a follow keeps it open,
+  // since the next poll may carry the rest of it.
+  const flush = (): void => {
+    if (!json) for (const line of flushLiveRender(state)) deps.out(line);
+  };
   let offset = 0;
   let announced = false;
   // Whether the session's LAST turn has settled: a settlement followed by a new
@@ -355,17 +399,22 @@ export async function runLive(
       if (json) deps.out(JSON.stringify(e));
       else for (const line of renderLiveEvent(e, state)) deps.out(line);
     }
+    const done = !follow || settled;
+    if (done) flush();
     if (!announced && !json) {
       announced = true;
       const lenses = lensLogIds(target.ref.dir);
       if (lens === undefined && lenses.length > 0)
         deps.out(`(lens logs: ${lenses.join(", ")}; read one with --lens ID)`);
     }
-    if (!follow || settled) return 0;
+    if (done) return 0;
     // A run that ended, or whose driver died, writes nothing more.
     if (target.runDir !== undefined && ended(target.runDir, target, deps)) {
       const last = readLiveEvents(file, offset);
-      if (last.events.length === 0) return 0;
+      if (last.events.length === 0) {
+        flush();
+        return 0;
+      }
       continue;
     }
     await deps.sleep(POLL_MS);

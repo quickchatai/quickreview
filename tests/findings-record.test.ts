@@ -348,6 +348,53 @@ describe("enforceFindingsRecord", () => {
     expect(injects).toEqual([]);
   });
 
+  // A closed PR's worker refuses every wake; the round tail that runs this
+  // check is retried until it returns. A refused nudge must never read, on
+  // that retry, as one the session ignored (findings_record_unresolved WAKES
+  // the overseer). MUTATION: drop the closed-PR branch in enforceFindingsRecord — this fails.
+  it("a closed PR is nudged nothing, and a retry after a refused nudge raises no unresolved anomaly", async () => {
+    const pr = (state: "reviewing" | "closed") =>
+      store.upsertPr({
+        number: 7,
+        state,
+        head_sha: HEAD,
+        title: "t",
+        author: "alice",
+        trigger_ts: null,
+        stale_recheck: 0,
+        migration_gate: 0,
+      });
+    const refusing: FindingsCheckDeps = {
+      ...deps([]),
+      inject: async (n) => {
+        if (store.getPr(n)?.state === "closed") throw new Error(`PR #${n} is closed — refusing`);
+      },
+    };
+    pr("closed");
+    expect(await enforceFindingsRecord(refusing, target)).toBe("closed");
+    expect(await enforceFindingsRecord(refusing, target)).toBe("closed");
+    expect(store.findingsNudgeSent(7, "round-2")).toBe(false);
+    expect(store.heldWakes(7)).toEqual([]);
+    expect(anomalyKinds()).toEqual(["findings_record_missing", "findings_record_missing"]);
+
+    // The close lands between the once-mark and the inject.
+    pr("reviewing");
+    const closing: FindingsCheckDeps = {
+      ...refusing,
+      inject: async (n) => {
+        pr("closed");
+        return refusing.inject(n, "");
+      },
+    };
+    const next = { ...target, roundNo: 3 };
+    await expect(enforceFindingsRecord(closing, next)).rejects.toThrow("is closed");
+    expect(await enforceFindingsRecord(refusing, next)).toBe("closed");
+    expect(anomalyKinds()).not.toContain("findings_record_unresolved");
+    // A record that lands on a closed PR is still stored.
+    writeRecord("pr-7-round-2.json", RECORD);
+    expect(await enforceFindingsRecord(refusing, target)).toBe("recorded");
+  });
+
   it("unparseable / wrong-round / findings-less records are enforced like missing ones", async () => {
     const injects: string[] = [];
     writeRecord("pr-7-round-2.json", "}}}");

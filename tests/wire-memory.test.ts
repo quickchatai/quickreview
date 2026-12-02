@@ -353,7 +353,9 @@ describe("wire.ts: the lesson shadow ledger is actually connected", () => {
     expect(wire).toMatch(
       /budgetMs: cfg\.memory\.delivery_budget_ms,[\s\S]{0,240}?shadowBudgetMs: cfg\.memory\.shadow_budget_ms,\s*activity: roundActivity,/,
     );
-    expect(wire).toMatch(/if \(cfg\.openviking\.enabled && cfg\.memory\.delivery !== "off"\)/);
+    // Built on the one predicate `qcr lessons shadow-report` reads too; what
+    // it says is pinned in tests/lesson-shadow.test.ts.
+    expect(wire).toMatch(/if \(lessonSelectorRuns\(cfg\)\) \{[\s\S]{0,400}?const lessonEngine =/);
   });
 
   it("shutdown CUTS the shadow selections and waits only for an awaited one's ≤ 2 s budget — never the shadow budget (docker's 10 s stop grace)", () => {

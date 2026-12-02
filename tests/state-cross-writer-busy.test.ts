@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { Worker } from "node:worker_threads";
 import { afterEach, describe, expect, it } from "vitest";
 import { LEVERS_DEFAULTS } from "../src/config.js";
+import { LessonLedger } from "../src/lessonledger.js";
 import { drainLever, pauseLever } from "../src/levers.js";
 import { StateStore } from "../src/state.js";
 
@@ -122,6 +123,25 @@ describe("state.db: a second writer holding the lock briefly", () => {
     );
     await done(worker);
     expect(paused).toMatchObject({ ok: true, paused: 7 });
+  });
+
+  // The kill switch reads the standing value, then writes: deferred, a
+  // second writer made it throw, and the operator's command was consumed
+  // with the switch unchanged. MUTATION: drop `.immediate()` from
+  // LessonLedger.apply — this fails.
+  it("the operator's lesson kill switch waits for the lock instead of throwing SQLITE_BUSY", async () => {
+    dir = mkdtempSync(join(tmpdir(), "qcr-busy-"));
+    const path = join(dir, "state.db");
+    store = new StateStore(path);
+    const ledger = new LessonLedger(store);
+    const worker = await holdWriteLock(path, HOLD_MS);
+    const t0 = performance.now();
+    const res = ledger.apply({ action: "off" }, "operator/lessons-off.json");
+    const waited = performance.now() - t0;
+    await done(worker);
+    expect(res).toMatchObject({ changed: true, lessons_off: true });
+    expect(ledger.lessonsOff()).toBe(true);
+    expect(waited).toBeGreaterThanOrEqual(HOLD_MS - 50);
   });
 
   it("retrySessionCommandAfterFence waits for the lock instead of throwing SQLITE_BUSY", async () => {

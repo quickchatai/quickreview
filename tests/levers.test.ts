@@ -51,6 +51,7 @@ import { queuedInOrder } from "../src/dispatch.js";
 import type { GateResult } from "@quickchatai/pi-quickreview/src/gate.js";
 import type { PrRef } from "../src/github.js";
 import {
+  bootDrainFate,
   boundSessionGrant,
   drainLever,
   holdActive,
@@ -62,7 +63,7 @@ import {
   sweepExpiredLevers,
   type LeverDeps,
 } from "../src/levers.js";
-import { buildStatusSnapshot, StateStore } from "../src/state.js";
+import { buildStatusSnapshot, StateStore, WORKER_FAILURES_DRAIN_REASON } from "../src/state.js";
 import { detailLines, leverHolderLabel, topBar, type BoardView } from "../src/tui/board.js";
 import { stripAnsi } from "../src/tui/paint.js";
 import type { RemoteResult } from "../src/tui/remote.js";
@@ -1572,12 +1573,14 @@ describe("durable lever delivery", () => {
       store.close();
     }
   });
-  // `drain` skips the watcher's delivery journal (its handler owns recovery),
-  // and the lift kept no receipt of its own: a `drain off` file replayed after
-  // an interrupted delivery lifted whatever drain stood by then.
+  // `drain` is a handler-recovery command: it skips the watcher's delivery
+  // journal, and the watcher re-delivers a file whose finish an interruption
+  // lost. A replayed `drain off` must answer from its receipt, never lift
+  // whatever drain stands by then — a plain one or an operator's hold — and
+  // never run the pump again.
   // MUTATION: lift in drainLever's OFF branch outside atomicCommandEffect — this fails.
-  it("does not lift a newer drain when an accepted drain-off delivery is replayed", async () => {
-    const { store, now } = clocked();
+  it("does not lift a newer drain, a hold included, when an accepted drain off is replayed", async () => {
+    const { store, tick, now } = clocked();
     try {
       const d = (key: string) => ({ ...deps(store, now), deliveryKey: key });
       let lifts = 0;
@@ -1590,13 +1593,56 @@ describe("durable lever delivery", () => {
       expect(store.drainState().draining).toBe(true);
       expect(eventsOf(store, "drain_off")).toHaveLength(1);
       expect(lifts).toBe(1);
-      // A fresh delivery of the same command still lifts.
+      // An operator's hold engaged since stands through the replay too.
+      tick(5);
+      await drainLever(d("hold-1"), true, "operator", undefined, async () => {}, true);
+      expect(store.drainState()).toMatchObject({ draining: true, hold: true });
+      expect(await drainLever(d("off-1"), false, "operator", undefined, afterLift)).toEqual(off);
+      expect(store.drainState()).toMatchObject({ draining: true, hold: true });
+      expect(eventsOf(store, "drain_off")).toHaveLength(1);
+      expect(lifts).toBe(1);
+      // A fresh delivery of the same command still lifts, the hold included.
       expect(await drainLever(d("off-2"), false, "operator", undefined, afterLift)).toMatchObject({
         ok: true,
         draining: false,
       });
       expect(store.drainState().draining).toBe(false);
       expect(lifts).toBe(2);
+    } finally {
+      store.close();
+    }
+  });
+
+  // The worker breaker's drain carries a reason, and the boot keeps such a
+  // drain (daemon.ts): a refused session lift must not promise a reboot lifts
+  // it. MUTATION: drop the "reason" arm of bootDrainFate — this fails.
+  it("a refused session lift of the worker breaker's drain names its expiry, not a reboot", async () => {
+    const { store, now } = clocked();
+    try {
+      const lapses = minutesFromNow(T0, 20);
+      store.engageDrain({ issuer: "operator", expires_at: lapses }, WORKER_FAILURES_DRAIN_REASON);
+      expect(bootDrainFate(store.drainState())).toBe("kept_for_reason");
+      const refused = await drainLever(
+        deps(store, now),
+        false,
+        "session",
+        undefined,
+        async () => {},
+      );
+      expect(refused.ok).toBe(false);
+      const reason = (refused as { reason: string }).reason;
+      expect(reason).not.toMatch(/boot|reconcile pass/);
+      expect(reason).toContain(`held for ${WORKER_FAILURES_DRAIN_REASON}`);
+      expect(reason).toContain(`lapses on its own at ${lapses}`);
+      expect(reason).toContain("a restart does not lift it");
+      expect(store.drainState().draining).toBe(true);
+      // A plain operator drain is the one a healthy boot lifts, and says so.
+      store.liftDrain("operator");
+      store.engageDrain({ issuer: "operator", expires_at: null });
+      expect(bootDrainFate(store.drainState())).toBe("lifted");
+      expect(
+        await drainLever(deps(store, now), false, "session", undefined, async () => {}),
+      ).toMatchObject({ reason: expect.stringContaining("next boot's first reconcile pass") });
     } finally {
       store.close();
     }
