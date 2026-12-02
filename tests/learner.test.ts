@@ -52,9 +52,12 @@ import {
 } from "../src/learner/packet.js";
 import { validateReceipt } from "../src/learner/receipt.js";
 import { renderLessonHeader, validateLessonFields } from "../src/memory/lessons.js";
+import { pendingMemoryStatus } from "../src/memory/health.js";
 import { OutcomeCapture } from "../src/outcomes.js";
 import { StateStore, type RoundFindingInput } from "../src/state.js";
+import { maybeWriteCurationAlert } from "../src/tui/alerts.js";
 import type { PostMergeScan } from "../src/worktrees.js";
+import { desktopPopups, pullInboxAlerts, wireWakePath } from "./helpers/inbox-alerts.js";
 
 const BOT = "quickreview[bot]";
 const roots: string[] = [];
@@ -1728,6 +1731,65 @@ describe("a missing receipt wakes a person", () => {
     expect(h.wakes).toEqual([]);
     expect(h.learner.status().unresolved ?? []).toEqual([]);
   });
+});
+
+// The daemon tells of a curation failure twice: the learner's wake, through
+// store.logAnomaly into the companion inbox (the item names the anomaly), and
+// status.json `memory.curation`, which the TUI's curation bridge reads. Filed
+// under one cause, the second copy folds into the cooldown.
+// MUTATION: drop `eod_curation_missing` (or `eod_lessons_not_persisted`) from
+// BRIDGED_CAUSES (src/tui/alerts.ts) — red.
+describe("the desktop hears of a curation failure once", () => {
+  async function failedDay(kind: string) {
+    const root = mkdtempSync(join(tmpdir(), "qcr-curtwice-"));
+    roots.push(root);
+    // As wire.ts wires the learner's wake.
+    const h: ReturnType<typeof harness> = harness({
+      wake: (k, detail, message) => h.store.logAnomaly(k, null, null, detail, message),
+    });
+    const wake = wireWakePath(h.store, join(root, "bot"));
+    h.pr(70);
+    for (let i = 0; i < 3; i++)
+      h.store.recordFeedbackSignal({
+        kind: "feedback_comment",
+        pr: 70,
+        comment_id: 7000 + i,
+        scope: "issue_comment",
+        author: "p",
+        body: "[feedback] x",
+        day: "2026-10-07",
+      });
+    await h.learner.mine();
+    await h.learner.buildPacket("2026-10-07");
+    h.learner.eodFired("2026-10-07");
+    if (kind === LEARNER_WAKE.missing) {
+      h.addMinutes(181);
+      h.learner.checkMissing();
+    } else {
+      h.learner.applyReceipt({
+        day: "2026-10-07",
+        decisions: [{ candidates: [1], decision: "refused", reason: "409 REFUSED: busy" }],
+      });
+    }
+    return { h, root, wake };
+  }
+
+  it.each([LEARNER_WAKE.missing, LEARNER_WAKE.notPersisted])(
+    "%s reaches the desktop once, though the inbox and the snapshot both report it",
+    async (kind) => {
+      const { h, root, wake } = await failedDay(kind);
+      expect(h.wakes.map((w) => w.kind)).toEqual([kind]);
+      const alerts = join(root, "alerts");
+      expect(pullInboxAlerts(wake.inbox, alerts).map((i) => i.anomaly)).toEqual([
+        { kind, pr: null },
+      ]);
+      // The block wire.ts builds: the monitor's status with the learner's curation.
+      const block = { ...pendingMemoryStatus(), curation: h.learner.status() };
+      expect(maybeWriteCurationAlert(alerts, block, true, { lastWritten: "" })).toBeDefined();
+      expect(desktopPopups(alerts)).toHaveLength(1);
+      wake.stop();
+    },
+  );
 });
 
 describe("the schedule and the status block", () => {

@@ -332,6 +332,10 @@ export interface Daemon {
   scanRoundStages(): Promise<void>;
   /** Public deterministic verdict-sweep seam; the periodic tick calls the same watcher. */
   sweepVerdicts(): Promise<unknown>;
+  /** Public deterministic authwatch seam: one scan of the pi session logs for
+   * a refused model credential; the periodic tick calls the same function. A
+   * daemon with no sessions dir watches nothing. */
+  scanPiAuth(): void;
   wakeThreadDecisions(): void;
   retryThreadDecision(commentId: number): { ok: boolean; reason?: string; file?: string };
   readonly store: StateStore;
@@ -1250,6 +1254,7 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
     retryDueReviewFailures,
     scanRoundStages: () => roundStages.scan(),
     sweepVerdicts: () => verdicts.sweep(),
+    scanPiAuth: authWatchTick,
     wakeThreadDecisions: () => threadDecisions.requestSweep(),
     retryThreadDecision: (commentId) => threadDecisions.retryFailed(commentId),
 

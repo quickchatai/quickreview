@@ -9,8 +9,8 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { boardAnswer, memoryLine } from "../extensions/tui-view.js";
 import type { CurationStatus } from "../src/learner/status.js";
-import { memoryStatusLine, type MemoryStatus } from "../src/memory/health.js";
-import type { StatusSnapshot } from "../src/state.js";
+import { MemoryHealthMonitor, memoryStatusLine, type MemoryStatus } from "../src/memory/health.js";
+import { StateStore, type StatusSnapshot } from "../src/state.js";
 import {
   maybeWriteCurationAlert,
   maybeWriteMemoryAlert,
@@ -36,6 +36,7 @@ import {
 } from "../src/tui/memincident.js";
 import { TuiMemoryStore } from "../src/tui/memory.js";
 import { sliceDisplay, stripAnsi } from "../src/tui/paint.js";
+import { desktopPopups, pullInboxAlerts, wireWakePath } from "./helpers/inbox-alerts.js";
 
 const NOW = new Date("2026-10-06T14:05:00.000Z");
 const SINCE = "2026-10-06T12:00:00.000Z";
@@ -234,6 +235,88 @@ describe("the desktop notification (the existing alert pipeline)", () => {
     const down = block({ state: "down", since: "2026-10-06T14:00:00.000Z" });
     expect(maybeWriteMemoryAlert(dir, down, true, mem, () => NOW)).toMatch(/memory-down\.json$/);
   });
+
+  // What is lost depends on WHICH credential is refused, exactly as the
+  // daemon's wake says it: the sessions' ovcli.conf alone leaves the daemon's
+  // rounds their memory. MUTATION: say "rounds run memory-less" for every
+  // auth_failed block — red.
+  it("says what the refused credential costs, and only that", () => {
+    const bodyOf = (b: MemoryStatus): string => {
+      const dir = tempDir("qcr-memalert-");
+      const name = maybeWriteMemoryAlert(dir, b, true, { lastWritten: "" }, () => NOW)!;
+      return (JSON.parse(readFileSync(join(dir, name), "utf8")) as { body: string }).body;
+    };
+    const daemon = block().credentials.daemon!;
+    const sessionsOnly = bodyOf(
+      block({
+        credentials: {
+          daemon: { result: "ok", status: 200, code: "", ms: 3, at: SINCE, source: "probe" },
+          sessions: daemon,
+        },
+      }),
+    );
+    expect(sessionsOnly).not.toContain("memory-less");
+    expect(sessionsOnly).toContain(
+      "no session recalls or searches memory and the EOD curator writes no lesson",
+    );
+    expect(bodyOf(block())).toContain("they run memory-less");
+    // A block that names no refused credential cannot say what is lost.
+    const unnamed = bodyOf(block({ credentials: { daemon: null, sessions: null } }));
+    expect(unnamed).not.toContain("memory-less");
+    expect(unnamed).toContain("what is lost is unknown");
+  });
+
+  // The daemon tells of an outage twice: the monitor's wake, through
+  // store.logAnomaly into the companion inbox (the item names the anomaly),
+  // and status.json `memory`, which the bridge above reads. Filed under one
+  // cause, the second copy folds into the cooldown.
+  // MUTATION: drop `memory_auth_failed` (or `memory_down`) from BRIDGED_CAUSES
+  // (src/tui/alerts.ts) — red.
+  it.each([
+    ["memory_auth_failed", "a refused key"],
+    ["memory_down", "no answer for 10 min"],
+  ])(
+    "%s (%s) reaches the desktop once, though the inbox and the snapshot both report it",
+    async (kind) => {
+      const dir = tempDir("qcr-memtwice-");
+      const store = new StateStore(":memory:");
+      const wake = wireWakePath(store, join(dir, "bot"));
+      let at = NOW.getTime();
+      const refused = {
+        result: "auth_failed",
+        status: 401,
+        code: "UNAUTHENTICATED",
+        ms: 4,
+      } as const;
+      const dead = { result: "unreachable", status: 0, code: "transport", ms: 1 } as const;
+      const answer = kind === "memory_auth_failed" ? refused : dead;
+      const monitor = new MemoryHealthMonitor({
+        probes: {
+          daemon: async () => answer,
+          sessions: async () => ({ result: "ok", status: 200, code: "", ms: 3 }),
+        },
+        // As wire.ts wires it.
+        wake: (k, detail, message) => store.logAnomaly(k, null, null, detail, message),
+        now: () => new Date(at),
+      });
+      for (const min of [0, 2, 4, 6, 8, 10]) {
+        at = NOW.getTime() + min * 60_000;
+        await monitor.probeNow();
+      }
+      const block = monitor.status();
+      expect(block.state).toBe(kind === "memory_auth_failed" ? "auth_failed" : "down");
+      const alerts = join(dir, "alerts");
+      expect(pullInboxAlerts(wake.inbox, alerts).map((i) => i.anomaly)).toEqual([
+        { kind, pr: null },
+      ]);
+      expect(
+        maybeWriteMemoryAlert(alerts, block, true, { lastWritten: "" }, () => new Date(at)),
+      ).toBeDefined();
+      expect(desktopPopups(alerts)).toHaveLength(1);
+      wake.stop();
+      store.close();
+    },
+  );
 
   it("recovery re-arms it", () => {
     const dir = tempDir("qcr-memalert-");
@@ -646,6 +729,19 @@ describe("the EOD curation (status.json memory.curation) reaches a person", () =
       maybeWriteCurationAlert(dir, healthy(curation()), false, mem, () => NOW),
     ).toBeUndefined();
     expect(maybeWriteCurationAlert(dir, healthy(curation()), true, mem, () => NOW)).toBeDefined();
+  });
+
+  // An unread curation block (null) or none at all is UNKNOWN, not a
+  // recovery: the incident it last alerted on may still stand, so the alert
+  // stays spent. MUTATION: re-arm when `curation` is null — red.
+  it("an unreadable curation block does not re-arm the alert", () => {
+    const dir = tempDir("qcr-curalert-");
+    const mem = { lastWritten: "" };
+    expect(maybeWriteCurationAlert(dir, healthy(curation()), true, mem, () => NOW)).toBeDefined();
+    expect(maybeWriteCurationAlert(dir, healthy(null), true, mem, () => NOW)).toBeUndefined();
+    expect(maybeWriteCurationAlert(dir, healthy(undefined), true, mem, () => NOW)).toBeUndefined();
+    expect(maybeWriteCurationAlert(dir, healthy(curation()), true, mem, () => NOW)).toBeUndefined();
+    expect(readdirSync(dir)).toHaveLength(1);
   });
 
   it("an older unresolved day rides beside the newest — on the board and in qcr status", () => {

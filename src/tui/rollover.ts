@@ -400,8 +400,11 @@ export function openAlerts(alertsDir: string, policyStatePath: string, today: st
   if (policy && policy.day !== today) {
     for (const [cause, mem] of Object.entries(policy.causes)) {
       if (mem.lastTier !== "alert") continue;
+      // The day's folds; a state file that predates `folded` has only its
+      // last window's.
+      const folded = mem.folded ?? mem.folds;
       lines.push(
-        `- [alert] cause \`${cause}\` last raised ${policy.day}${mem.folds > 0 ? ` (+${mem.folds} folded repeats)` : ""} — carried over`,
+        `- [alert] cause \`${cause}\` last raised ${policy.day}${folded > 0 ? ` (+${folded} folded repeats)` : ""} — carried over`,
       );
     }
   }

@@ -34,7 +34,7 @@ import {
   type InboxItem,
 } from "../companioninbox.js";
 import type { TuiConfig } from "../config.js";
-import { MAX_TITLE, type AlertTier } from "./alerts.js";
+import { MAX_TITLE, bridgedAnomalyCause, type AlertTier } from "./alerts.js";
 import { inboxAckArgv, inboxListArgv, type SshRunner } from "./remote.js";
 
 /** The class line each item carries into the companion's session. */
@@ -79,7 +79,9 @@ export function inboxInjectText(item: InboxItem): string {
 
 /** The alert record an item becomes (the schema `parseAlert` reads). The cause
  * is the item's id: the bot already folded identical items into one, so each
- * distinct one reaches the owner. */
+ * distinct one reaches the owner. An anomaly a snapshot bridge in alerts.ts
+ * also reports takes that bridge's cause instead, so the one incident notifies
+ * once (`bridgedAnomalyCause`). */
 export function inboxAlert(item: InboxItem): Record<string, unknown> {
   const firstLine = item.text.split("\n").find((l) => l.trim() !== "") ?? item.text;
   const label = CLASS_LABEL[item.class];
@@ -88,7 +90,7 @@ export function inboxAlert(item: InboxItem): Record<string, unknown> {
     .trim();
   return {
     tier: ALERT_TIER[item.class],
-    cause: `inbox:${item.id}`,
+    cause: bridgedAnomalyCause(item) ?? `inbox:${item.id}`,
     pr: null,
     title: (title === "" ? label : title).slice(0, MAX_TITLE),
     body: item.class === "eod" ? "" : item.text.slice(0, 1500),

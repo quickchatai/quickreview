@@ -15,6 +15,7 @@ import {
 } from "../src/state.js";
 import { routeChangeText, type RouteReport } from "../src/ipc/routereport.js";
 import { maybeWriteModelRouteAlert, type ModelRouteAlertMemory } from "../src/tui/alerts.js";
+import { desktopPopups, pullInboxAlerts, wireWakePath } from "./helpers/inbox-alerts.js";
 import { HEAVY_TIMEOUT_MS } from "./helpers/suite-timeouts.js";
 
 const T0 = new Date("2026-08-13T09:00:00.000Z");
@@ -895,6 +896,27 @@ describe("the model route workers report", () => {
       // The same route again says nothing more.
       expect(maybeWriteModelRouteAlert(dir, { ...keyed, at }, true, m, now)).toBeUndefined();
       expect(alerts()).toEqual([name]);
+    });
+
+    // The daemon tells of a change twice: the `model_route_changed` anomaly's
+    // wake in the companion inbox, which names the anomaly, and status.json
+    // `model_route`. Filed under one cause, the second copy folds into the
+    // cooldown. MUTATION: drop `model_route_changed` from BRIDGED_CAUSES
+    // (src/tui/alerts.ts) — red.
+    it("the inbox's copy of a change folds into this one: one desktop notification", () => {
+      const wake = wireWakePath(store, join(dir, "bot"));
+      const alertsDir = join(dir, "alerts");
+      const m = mem();
+      const route = () => buildStatusSnapshot(store, true, undefined, now).model_route;
+      store.recordModelRoute(A, from(1));
+      expect(maybeWriteModelRouteAlert(alertsDir, route(), true, m, now)).toBeUndefined();
+      store.recordModelRoute({ ...A, credential_origin: "env-key" }, from(2));
+      expect(maybeWriteModelRouteAlert(alertsDir, route(), true, m, now)).toBeDefined();
+      expect(pullInboxAlerts(wake.inbox, alertsDir).map((i) => i.anomaly)).toEqual([
+        { kind: "model_route_changed", pr: null },
+      ]);
+      expect(desktopPopups(alertsDir)).toHaveLength(1);
+      wake.stop();
     });
 
     // MUTATION: remember an unknown block as the last route (set `mem.last`

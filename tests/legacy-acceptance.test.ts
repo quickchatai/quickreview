@@ -63,6 +63,12 @@
 //      named profile reviews that target in full once rather than take
 //      another profile's round as its own. `covers` keeps taking a
 //      no-coverage round for the profile whose own file it is.
+//   8. a companion-inbox item that names no anomaly: the TUI reads the kind
+//      from its `ANOMALY (<kind>)` header line, ` — PR #<n>` for a PR's
+//      (bridgedAnomalyCause, src/tui/alerts.ts), to file its alert under the
+//      cause the same incident's status.json bridge uses. A daemon built
+//      before items carried their `anomaly` writes every item this way, and
+//      the inbox keeps an item until a TUI pulls it.
 // Not a fold: regression.ts's Recommendation "ask-owner-legacy" → "ask-owner" —
 // that value is produced and rendered only, never parsed back, so there is no
 // input side to keep.
@@ -103,8 +109,10 @@ import {
 import { LLM_AUTH_STEP_ID, MODEL_QUERY, llmAuthStep } from "../src/onboard/steps/llmauth.js";
 import { OriginStore, parseOriginRecord } from "../src/slack/origin.js";
 import { buildStatusSnapshot, foldSlackTier, StateStore } from "../src/state.js";
+import { parseInboxItem } from "../src/companioninbox.js";
 import { App } from "../src/tui/app.js";
 import { detailLines } from "../src/tui/board.js";
+import { inboxAlert } from "../src/tui/inboxpull.js";
 import { stripAnsi } from "../src/tui/paint.js";
 import { VerdictWatcher, type VerdictAdapter } from "../src/verdicts.js";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -1465,6 +1473,42 @@ describe("a profile's review state: the shared file of a build before per-profil
     const shared = write("shared.json", stateAt("aaa", "security"));
     const own = write("own.json", stateAt("bbb", "security"));
     expect(loadProfileState(own, shared, target, "security")?.rounds[0]?.head_sha).toBe("bbb");
+  });
+});
+
+// ---- fold 8: an inbox item that names no anomaly -------------------------
+
+describe("an inbox item an older daemon wrote: its ANOMALY header names the kind", () => {
+  const legacy = (text: string): string =>
+    JSON.stringify({
+      id: "anomaly-0123456789abcdef",
+      class: "anomaly",
+      text,
+      created_at: "2026-10-19T10:00:00.000Z",
+    });
+  const causeOf = (text: string): unknown => inboxAlert(parseInboxItem(legacy(text))!)["cause"];
+
+  // MUTATION: return undefined from bridgedAnomalyCause for an item that
+  // names no anomaly — this fails.
+  it("a park, a drain and a route change file under their bridge's cause", () => {
+    expect(causeOf("ANOMALY (worker_crash_loop) — PR #9\n2 consecutive worker failures")).toBe(
+      "worker-crash-loop",
+    );
+    expect(causeOf("ANOMALY (worker_crash_loop)\nworkers failed for 3 PRs")).toBe(
+      "worker-failures-drain",
+    );
+    expect(causeOf("ANOMALY (model_route_changed)\nreviews now run on prov-b/m")).toBe(
+      "model-route-changed",
+    );
+  });
+
+  it("any other header keeps the item's own cause", () => {
+    for (const text of [
+      "ANOMALY (malformed) — PR #42\nx",
+      "MEMORY DOWN — no answer",
+      "ANOMALY (constructor)",
+    ])
+      expect(causeOf(text)).toBe("inbox:anomaly-0123456789abcdef");
   });
 });
 

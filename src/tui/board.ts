@@ -288,15 +288,22 @@ export function eventsOverlayBand(rows: number, barRows: number): { top: number;
 // ---- pieces ----------------------------------------------------------------
 
 /** The companion's alert badge as it sits in the top bar: tier color, today's
- * count, the latest title, and how many repeats folded into counters. */
+ * count, the latest title, and how many repeats folded into counters. A count
+ * restored from today's policy state after a restart comes without its latest
+ * alert (that is not persisted), so it shows as the count alone. */
 export function alertSegment(badge: AlertBadge, focused: boolean): string {
   const latest = badge.latest;
-  if (!latest) return "";
+  const folds = badge.folds > 0 ? ` +${badge.folds}` : "";
+  const companion = focused ? " ⏎ companion" : "";
+  if (!latest) {
+    if (badge.count === 0) return "";
+    const counted = `${FG.accent}• ${badge.count} alert${badge.count === 1 ? "" : "s"} today${folds}${companion}${RESET}`;
+    return focused ? selectedLine(counted) : counted;
+  }
   const color = latest.tier === "alert" ? FG.anomaly : FG.accent;
   const glyph = latest.tier === "alert" ? "▲" : "•";
   const where = latest.pr !== null ? ` #${latest.pr}` : "";
-  const folds = badge.folds > 0 ? ` +${badge.folds}` : "";
-  const label = `${glyph} ${badge.count}${where} ${truncate(latest.title, 40)}${folds}${focused ? " ⏎ companion" : ""}`;
+  const label = `${glyph} ${badge.count}${where} ${truncate(latest.title, 40)}${folds}${companion}`;
   return focused ? selectedLine(`${color}${label}${RESET}`) : `${color}${label}${RESET}`;
 }
 
@@ -600,7 +607,7 @@ export function topBar(view: BoardView, cols: number): string {
  * segment.
  */
 export function alertZone(view: BoardView, cols: number): { x1: number; x2: number } | undefined {
-  if (!view.alerts?.latest) return undefined;
+  if (!view.alerts || alertSegment(view.alerts, false) === "") return undefined;
   const before = barSegments(view, false);
   const prefix = before.length > 0 ? `${before.join(RULE_SEGMENT_SEP)}${RULE_SEGMENT_SEP}` : "";
   const x1 = 3 + displayWidth(stripAnsi(prefix));

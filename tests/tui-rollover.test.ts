@@ -435,6 +435,33 @@ describe("carry items", () => {
     expect(text).not.toContain("chatter"); // notice tier is not "unresolved"
   });
 
+  // A cause that routed again after its window restarted its window's
+  // `folds`; the day's repeats are `folded`. MUTATION: print `folds` — red.
+  it("carries over the day's folded repeats, not only the last window's", () => {
+    const policyPath = join(dir, "state", "alert-policy.json");
+    mkdirSync(dirname(policyPath), { recursive: true });
+    writeFileSync(
+      policyPath,
+      JSON.stringify({
+        day: "2026-08-13",
+        causes: {
+          "daemon-stale": {
+            day: "2026-08-13",
+            lastAt: 1,
+            lastTier: "alert",
+            folds: 0,
+            bypassed: false,
+            routed: 2,
+            folded: 3,
+          },
+        },
+      }),
+    );
+    expect(openAlerts(join(dir, "no-alerts"), policyPath, "2026-08-14")).toContain(
+      "+3 folded repeats",
+    );
+  });
+
   it("quotes the alert knobs from config", () => {
     expect(alertKnobs(cfg({ cooldown_min: 20, overdue_grace_min: 30 }))).toContain(
       "per-cause cooldown: 20 min",
