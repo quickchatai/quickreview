@@ -12,7 +12,10 @@
 // asked), output.jsonl (what the review printed), exit.json (written by the
 // child when it ends) and stopped.json (written by `stop`); `locks/<hash>.json`
 // names the run that holds a target. A lock whose run is over or dead is
-// stale and is replaced, so a crash never wedges a target.
+// stale and is replaced, so a crash never wedges a target. The driver reads
+// the run's arguments again, later: the target its review resolves must be
+// the one the start locked (`confirmLocked`, a branch checked out or a diff
+// rewritten meanwhile is another), or the run ends refused before it spends.
 //
 // A frozen driver (a synchronous loop stops every timer and signal handler in
 // it) is beyond its own deadline's reach. `start` therefore also launches a
@@ -69,6 +72,7 @@ import {
 import { latestLiveRound, viewRound } from "@quickchatai/pi-quickreview/src/live/read.js";
 import { lensActivityLine, lensElapsedMs } from "@quickchatai/pi-quickreview/src/live/lensline.js";
 import { parsePrTarget } from "@quickchatai/pi-quickreview/src/prtarget.js";
+import type { ResolvedTargetId } from "@quickchatai/pi-quickreview/src/reviewtarget.js";
 import {
   unknownProfile,
   type ProfilePlace,
@@ -260,10 +264,31 @@ function releaseLock(home: string, key: string, runId: string): void {
   if (readJson<{ run_id?: string }>(lock)?.run_id === runId) rmSync(lock, { force: true });
 }
 
-/** A PR's lock key. GitHub names one repository in any case, and the PR
+/** A target's lock key, from the target as it resolves: what `start` claims,
+ * and what the run's driver checks the target its review resolved against
+ * (`confirmLocked`). GitHub names one repository in any case, and the PR
  * target's own check compares the spellings so (prtarget.ts
- * `parsePrTarget`): `Owner/Repo#5` and `owner/repo#5` are one claim. */
-const prKey = (repo: string, number: number): string => `pr:${repo.toLowerCase()}#${number}`;
+ * `parsePrTarget`): `Owner/Repo#5` and `owner/repo#5` are one claim. A diff
+ * is its text, as the review reads it (UTF-8). */
+export function targetKey(t: ResolvedTargetId): string {
+  if (t.kind === "pr") return `pr:${t.repo.toLowerCase()}#${t.number}`;
+  if (t.kind === "diff") return `diff:${createHash("sha1").update(t.text).digest("hex")}`;
+  return `${t.kind}:${t.repo}@${t.branch}`;
+}
+
+/** The driver's check of the target its review resolved against the one its
+ * start locked (`key`): the review reads its arguments again, later, and a
+ * branch checked out or a diff file rewritten meanwhile is another target,
+ * which this run neither claimed nor may review under that claim. */
+export function confirmLocked(key: string): (resolved: ResolvedTargetId) => string | null {
+  return (resolved) => {
+    const now = targetKey(resolved);
+    if (now === key) return null;
+    return resolved.kind === "diff"
+      ? "the diff changed after this review was started: start it again to review it as it is now"
+      : `the target changed after this review was started: it was ${key}, its arguments now name ${now}; start it again to review that`;
+  };
+}
 
 /** The target a review is of, from its arguments alone (git only; no network). */
 export function identifyTarget(rest: readonly string[], cwd: string): Identified {
@@ -299,12 +324,8 @@ export function identifyTarget(rest: readonly string[], cwd: string): Identified
           "a piped diff cannot run detached: run `qcr review --diff -` in the foreground, or `qcr review start --diff FILE`",
       };
     try {
-      const text = readFileSync(resolve(cwd, diff));
-      return {
-        ok: true,
-        key: `diff:${createHash("sha1").update(text).digest("hex")}`,
-        label: `the diff ${diff}`,
-      };
+      const text = readFileSync(resolve(cwd, diff), "utf8");
+      return { ok: true, key: targetKey({ kind: "diff", text }), label: `the diff ${diff}` };
     } catch (err) {
       return {
         ok: false,
@@ -322,18 +343,23 @@ export function identifyTarget(rest: readonly string[], cwd: string): Identified
       ...(repo !== undefined ? { repo } : {}),
     });
     if (!p.ok) return { ok: false, error: p.error };
-    return { ok: true, key: prKey(p.repo, p.number), label: `PR ${p.repo}#${p.number}` };
+    return {
+      ok: true,
+      key: targetKey({ kind: "pr", repo: p.repo, number: p.number }),
+      label: `PR ${p.repo}#${p.number}`,
+    };
   }
   const r = uncommitted ? resolveUncommitted(cwd) : resolveBranch(cwd, base);
   if (!r.ok) return { ok: false, error: r.error };
   const t = r.target;
+  const key = targetKey({
+    kind: uncommitted ? "uncommitted" : "branch",
+    repo: t.repo,
+    branch: t.branch,
+  });
   return uncommitted
-    ? {
-        ok: true,
-        key: `uncommitted:${t.repo}@${t.branch}`,
-        label: `uncommitted changes on ${t.branch}`,
-      }
-    : { ok: true, key: `branch:${t.repo}@${t.branch}`, label: `${t.branch} against ${t.base}` };
+    ? { ok: true, key, label: `uncommitted changes on ${t.branch}` }
+    : { ok: true, key, label: `${t.branch} against ${t.base}` };
 }
 
 interface Observed {

@@ -27,11 +27,13 @@ import {
   CONTAINER_START_GRACE_MS,
   DETACHED_USAGE,
   identifyTarget,
+  confirmLocked,
   launchDetached,
   processAlive,
   processStart,
   runIsAlive,
   startFromProcStat,
+  targetKey,
   driverSignals,
   runDetachedChild,
   runContract,
@@ -788,6 +790,51 @@ describe("identifyTarget for a PR", () => {
     ).toBe(1);
     expect(json(h).errors[0]).toMatch(/already running.*run1/);
     expect(h.launched).toHaveLength(1);
+  });
+});
+
+describe("the driver's check of its target", () => {
+  // The start locks the target its arguments name; the driver reads them again
+  // later, and the review hands its own resolution to `confirmLocked`. The two
+  // keys must be one function of one resolution, or a target that never moved
+  // is refused. MUTATION: hash the diff file's raw bytes in identifyTarget
+  // again, or key a branch there by hand — a diff or branch that did not move
+  // reads as moved, and this fails.
+  it("the start's key is the key of the target as the review resolves it", () => {
+    const dir = join(tmp, "keyed");
+    mkdirSync(dir);
+    const text = "one\n\u00e9\n";
+    writeFileSync(join(dir, "a.patch"), text);
+    const d = identifyTarget(["--diff", "a.patch"], dir);
+    expect(d.ok && d.key).toBe(targetKey({ kind: "diff", text }));
+    const p = identifyTarget(["12", "--repo", "Owner/R"], dir);
+    expect(p.ok && p.key).toBe(targetKey({ kind: "pr", repo: "owner/r", number: 12 }));
+    expect(targetKey({ kind: "branch", repo: "o/r", branch: "feature" })).toBe(
+      "branch:o/r@feature",
+    );
+    expect(targetKey({ kind: "uncommitted", repo: "o/r", branch: "main" })).toBe(
+      "uncommitted:o/r@main",
+    );
+  });
+
+  // MUTATION: make confirmLocked accept any target — a driver whose branch was
+  // switched after the start reviews the other branch under this claim, and
+  // this fails.
+  it("refuses a target that moved after the start, and lets the locked one run", () => {
+    const confirm = confirmLocked("branch:o/r@feature");
+    expect(confirm({ kind: "branch", repo: "o/r", branch: "feature" })).toBeNull();
+    expect(confirm({ kind: "branch", repo: "o/r", branch: "other" })).toBe(
+      "the target changed after this review was started: it was branch:o/r@feature, " +
+        "its arguments now name branch:o/r@other; start it again to review that",
+    );
+    expect(confirm({ kind: "uncommitted", repo: "o/r", branch: "feature" })).not.toBeNull();
+    const diff = confirmLocked(targetKey({ kind: "diff", text: "one\n" }));
+    expect(diff({ kind: "diff", text: "one\n" })).toBeNull();
+    expect(diff({ kind: "diff", text: "two\n" })).toMatch(/^the diff changed after/);
+    // a PR in another spelling is the same PR
+    expect(
+      confirmLocked("pr:owner/repo#5")({ kind: "pr", repo: "Owner/Repo", number: 5 }),
+    ).toBeNull();
   });
 });
 
