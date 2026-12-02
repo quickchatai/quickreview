@@ -1104,7 +1104,7 @@ release_problem() {
 # updater's pull. scripts/vm-ghcr-login.sh records the expiry on this
 # controller; release and verify read it back. Within GHCR_WARN_DAYS of it
 # (or past it) the plan line starts with WARNING. Warn only, never a refusal.
-GHCR_WARN_DAYS=14
+GHCR_WARN_DAYS=$QCR_GHCR_WARN_DAYS
 GHCR_EXPIRY_LINE=""
 GHCR_EXPIRY_WARNS=0
 ghcr_expiry_status() {
@@ -1116,7 +1116,7 @@ ghcr_expiry_status() {
     return 0
   fi
   iso="$(head -1 "$file" | tr -d '[:space:]')"
-  epoch="$(date -u -d "$iso" +%s 2>/dev/null || date -u -j -f '%Y-%m-%dT%H:%M:%SZ' "$iso" +%s 2>/dev/null || true)"
+  epoch="$(qcr_ghcr_expiry_epoch "$iso")"
   if [[ -z "$epoch" ]]; then
     GHCR_EXPIRY_LINE="WARNING — the recorded ghcr token expiry in $file ('$iso') is not a date; re-run scripts/vm-ghcr-login.sh"
     GHCR_EXPIRY_WARNS=1
