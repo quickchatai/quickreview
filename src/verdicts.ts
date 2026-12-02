@@ -4797,14 +4797,23 @@ export class VerdictWatcher {
     return this.deps.cfg.daemon.max_self_requeues ?? DEFAULT_MAX_SELF_REQUEUES;
   }
 
-  /** True when the per-head self-requeue budget has no attempt left. */
-  private selfRequeueSpent(pr: number, head: string, persistent?: "passes_incomplete"): boolean {
+  /** Attempts already spent against the per-head self-requeue budget: the
+   * ordinary count, or the persistent stage's own when it is larger. */
+  private selfRequeueAttempts(
+    pr: number,
+    head: string,
+    persistent?: "passes_incomplete" | "posting_unconfirmed" | "required_pass_missing",
+  ): number {
     const { store } = this.deps;
-    const spent = Math.max(
+    return Math.max(
       store.selfRequeueCount(pr, head),
       persistent ? store.persistentRequeueCount(pr, head, persistent) : 0,
     );
-    return spent >= this.selfRequeueCap();
+  }
+
+  /** True when the per-head self-requeue budget has no attempt left. */
+  private selfRequeueSpent(pr: number, head: string, persistent?: "passes_incomplete"): boolean {
+    return this.selfRequeueAttempts(pr, head, persistent) >= this.selfRequeueCap();
   }
 
   private async selfRequeue(
@@ -4824,10 +4833,7 @@ export class VerdictWatcher {
     // (`persistentRequeueCount`).
     const persistentKey =
       mode === "posting_unconfirmed" || mode === "required_pass_missing" ? mode : persistentStage;
-    const spent = Math.max(
-      store.selfRequeueCount(round.pr, head),
-      persistentKey ? store.persistentRequeueCount(round.pr, head, persistentKey) : 0,
-    );
+    const spent = this.selfRequeueAttempts(round.pr, head, persistentKey);
     const attempt = spent + 1;
     const exhausted = spent >= cap;
     const infrastructure = mode === "infrastructure_active" || mode === "infrastructure_settled";
