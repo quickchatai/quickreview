@@ -15,6 +15,7 @@
 import { CHOICE_KEYS } from "../choices.js";
 import type { CheckResult, OnboardingStep, StepContext, StepReport } from "../engine.js";
 import { releaseImage, releaseVersion, rootOf } from "./compose.js";
+import { topologyRecorded } from "./topology.js";
 
 export const PREFLIGHT_STEP_ID = "preflight";
 /** The supported Node, the floor of an npm install. Both packages'
@@ -52,6 +53,18 @@ export function meetsNodeFloor(version: string): boolean {
 async function toolingChecks(ctx: StepContext): Promise<CheckResult[]> {
   const { host, runner } = ctx.adapters;
   const checks: CheckResult[] = [];
+  // Once the SSH-only VM route is recorded, this machine never runs the stack:
+  // a missing docker or compose is noted, not a blocker. (Before a topology is
+  // chosen the laptop route is assumed.)
+  const vmRoute = topologyRecorded(ctx.choices) === "vm";
+  const needsLocalDocker = (c: CheckResult): CheckResult =>
+    vmRoute && !c.ok
+      ? {
+          ...c,
+          ok: true,
+          detail: `${c.detail} — not needed on the VM route (the stack runs on the server)`,
+        }
+      : c;
 
   checks.push(
     meetsNodeFloor(host.nodeVersion)
@@ -83,32 +96,36 @@ async function toolingChecks(ctx: StepContext): Promise<CheckResult[]> {
     return checks;
   }
   checks.push(
-    docker.code === 0
-      ? {
-          name: "docker",
-          ok: true,
-          detail: docker.stdout.trim().split("\n")[0] ?? "docker present",
-        }
-      : {
-          name: "docker",
-          ok: false,
-          detail: `docker not runnable (exit ${docker.code}): ${(docker.stderr || docker.stdout).trim() || "is Docker installed and on PATH?"}`,
-        },
+    needsLocalDocker(
+      docker.code === 0
+        ? {
+            name: "docker",
+            ok: true,
+            detail: docker.stdout.trim().split("\n")[0] ?? "docker present",
+          }
+        : {
+            name: "docker",
+            ok: false,
+            detail: `docker not runnable (exit ${docker.code}): ${(docker.stderr || docker.stdout).trim() || "is Docker installed and on PATH?"}`,
+          },
+    ),
   );
 
   const compose = await runner.run("docker", ["compose", "version"]);
   checks.push(
-    compose.code === 0
-      ? {
-          name: "compose",
-          ok: true,
-          detail: compose.stdout.trim().split("\n")[0] ?? "docker compose present",
-        }
-      : {
-          name: "compose",
-          ok: false,
-          detail: `docker compose not runnable (exit ${compose.code}): ${(compose.stderr || compose.stdout).trim() || "the Compose v2 plugin is required (docker compose, not docker-compose)"}`,
-        },
+    needsLocalDocker(
+      compose.code === 0
+        ? {
+            name: "compose",
+            ok: true,
+            detail: compose.stdout.trim().split("\n")[0] ?? "docker compose present",
+          }
+        : {
+            name: "compose",
+            ok: false,
+            detail: `docker compose not runnable (exit ${compose.code}): ${(compose.stderr || compose.stdout).trim() || "the Compose v2 plugin is required (docker compose, not docker-compose)"}`,
+          },
+    ),
   );
 
   // The stack is pulled, not built: ask the registry for the manifest now, so
