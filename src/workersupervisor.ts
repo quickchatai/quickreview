@@ -1076,14 +1076,14 @@ export class WorkerSupervisor {
         this.log(`worker ${rec.row.id}: group members survived the kill`);
       }
       this.deps.capabilities.revoke(rec.row.id);
-      const outcome = decideOutcome({
+      let outcome = decideOutcome({
         code,
         signal,
         killedFor: rec.killedFor,
         failedReason: rec.failedReason,
         spawnError: rec.spawnError,
       });
-      this.apply(rec, outcome);
+      outcome = this.apply(rec, outcome);
       store.logEvent("worker_exited", rec.row.pr, {
         command_id: rec.row.id,
         generation: rec.generation,
@@ -1172,19 +1172,24 @@ export class WorkerSupervisor {
     }
   }
 
-  private apply(rec: LiveWorker, outcome: Outcome): void {
+  /** Decide the row, and return the outcome the row actually got: a requeue that
+   * was refused (answer cancelled, requeues spent, round over) is a failure. */
+  private apply(rec: LiveWorker, outcome: Outcome): Outcome {
     const { store } = this.deps;
     const id = rec.row.id;
-    if (outcome.kind === "leave") return;
+    if (outcome.kind === "leave") return outcome;
     if (outcome.kind === "acked") {
       // An exit 0 is the round served, whether or not `accepted` got through.
       store.markSessionCommandStarted(id, rec.token, this.iso(this.now()));
       store.finishSessionCommand(id, rec.token, "acked");
     } else if (outcome.kind === "failed") {
       this.finishFailed(id, rec.token, outcome.reason);
-    } else {
-      this.requeueOrFail(id, rec.token, outcome.reason, outcome.backoff === "provider");
+    } else if (
+      !this.requeueOrFail(id, rec.token, outcome.reason, outcome.backoff === "provider")
+    ) {
+      return { kind: "failed", reason: outcome.reason };
     }
+    return outcome;
   }
 
   /** Hand the command to a fresh worker, or fail it once the requeues are spent
