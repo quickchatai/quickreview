@@ -48,6 +48,10 @@ describe("cmdCompare collection", () => {
   it("fails on unattributable malformed evidence while excluding other PRs", async () => {
     fixture.root = mkdtempSync(join(tmpdir(), "qcr-cliops-compare-"));
     vi.spyOn(console, "log").mockImplementation(() => {});
+    // The old flow's baseline: with none, gate (a) is unknown, never a pass.
+    fixture.reviews = [
+      { id: 1, user: "review-bot", body: "Looks good", state: "APPROVED", commit_id: "abc" },
+    ];
     const dir = join(fixture.root, "state", "dryrun");
     mkdirSync(dir, { recursive: true });
     writeFileSync(

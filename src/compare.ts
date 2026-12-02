@@ -854,13 +854,19 @@ export interface ComparePrInput {
   dryRun?: DryRunObservation;
 }
 
+export type GateVerdict = "PASS" | "FAIL" | "UNKNOWN";
+
 export interface CompareResult {
   pr: number;
   parity: ParityRow[];
   violations: InvariantViolation[];
   anchors: AnchorCheck[];
   settled: SettledViolation[];
-  /** (a)–(d) clean. (e), tone, is the human's. */
+  /** The mechanical verdict on (a)–(d): FAIL when any gate fails, UNKNOWN
+   * when none fails but gate (a) has no old-flow baseline to judge against,
+   * PASS only when all four are judged and clean. (e), tone, is the human's. */
+  gates: GateVerdict;
+  /** `gates === "PASS"`. */
   gatesPass: boolean;
   /** What the harness could actually establish about dry-run. Never inferred
    * from `config.toml`, and never assumed. */
@@ -890,12 +896,17 @@ export function comparePr(input: ComparePrInput): CompareResult {
 
   const missed = parity.filter(isMissedBlocker);
   const badAnchors = anchors.filter(isBadAnchor);
-  const gatesPass =
-    missed.length === 0 &&
-    violations.length === 0 &&
-    badAnchors.length === 0 &&
-    settled.length === 0 &&
-    input.sandboxReview !== null;
+  // No qualifying old-flow review is no baseline: gate (a) cannot be judged,
+  // so it is unknown — never a pass, and never "no blockers on either side".
+  const baseline = input.oldReview !== null;
+  const failing =
+    missed.length > 0 ||
+    violations.length > 0 ||
+    badAnchors.length > 0 ||
+    settled.length > 0 ||
+    input.sandboxReview === null;
+  const gates: GateVerdict = failing ? "FAIL" : baseline ? "PASS" : "UNKNOWN";
+  const gatesPass = gates === "PASS";
   const dryRun = attestDryRun(
     input.dryRun ?? { gateIsDryRun: null, executedMutations: null },
     input.records,
@@ -912,21 +923,35 @@ export function comparePr(input: ComparePrInput): CompareResult {
   L.push(
     `| state | ${input.oldReview?.state ?? "—"} | ${input.sandboxReview?.state ?? "— (no create_review record)"} |`,
   );
+  // A review that is not there has no count: "—", never a zero.
+  const counted = (review: ReviewSnapshot | null, n: number) => (review ? `${n}` : "—");
   L.push(
-    `| inline comments | ${input.oldReview?.comments.length ?? 0} | ${input.sandboxReview?.comments.length ?? 0} |`,
+    `| inline comments | ${counted(input.oldReview, input.oldReview?.comments.length ?? 0)} | ${counted(input.sandboxReview, input.sandboxReview?.comments.length ?? 0)} |`,
   );
   // Distinct blockers: a restated one is counted once (`restatementGroups`).
   L.push(
-    `| blockers | ${parity.filter((r) => r.old).length} | ${parity.filter((r) => r.sandbox).length} |`,
+    `| blockers | ${counted(input.oldReview, parity.filter((r) => r.old).length)} | ${counted(input.sandboxReview, parity.filter((r) => r.sandbox).length)} |`,
   );
   L.push("");
 
   L.push(
-    `## (a) Blocker parity ${missed.length === 0 ? "— PASS" : `— FAIL (${missed.length} missed)`}`,
+    `## (a) Blocker parity ${
+      !baseline
+        ? "— UNKNOWN (no old-flow baseline)"
+        : missed.length === 0
+          ? "— PASS"
+          : `— FAIL (${missed.length} missed)`
+    }`,
   );
   L.push("");
+  if (!baseline) {
+    L.push(
+      "There is no qualifying old-flow review for this PR, so there is no baseline to hold the sandbox to: parity is unknown, not a pass.",
+    );
+    if (parity.length > 0) L.push("");
+  }
   if (parity.length === 0) {
-    L.push("No blockers on either side.");
+    if (baseline) L.push("No blockers on either side.");
   } else {
     L.push("| status | old flow | sandbox | score |");
     L.push("| --- | --- | --- | --- |");
@@ -1008,7 +1033,9 @@ export function comparePr(input: ComparePrInput): CompareResult {
   L.push("");
   L.push(`---`);
   L.push("");
-  L.push(`**Mechanical gates (a)–(d): ${gatesPass ? "PASS" : "FAIL"}.**`);
+  L.push(
+    `**Mechanical gates (a)–(d): ${gates}.**${gates === "UNKNOWN" ? " Gate (a) has no old-flow baseline." : ""}`,
+  );
   L.push("");
   for (const line of renderDryRunAttestation(dryRun)) L.push(line);
   L.push("");
@@ -1019,6 +1046,7 @@ export function comparePr(input: ComparePrInput): CompareResult {
     violations,
     anchors,
     settled,
+    gates,
     gatesPass,
     dryRun,
     markdown: L.join("\n"),
@@ -1067,7 +1095,7 @@ export function renderIndex(results: CompareResult[]): string {
   L.push("| --- | --- | --- | --- | --- | --- | --- | --- |");
   for (const r of results) {
     L.push(
-      `| #${r.pr} | ${r.gatesPass ? "PASS" : "**FAIL**"} | ${r.parity.filter(isMissedBlocker).length} | ${
+      `| #${r.pr} | ${r.gates === "PASS" ? "PASS" : `**${r.gates}**`} | ${r.parity.filter(isMissedBlocker).length} | ${
         r.violations.length
       } | ${r.anchors.filter(isBadAnchor).length} | ${r.settled.length} | ${
         r.dryRun.substantiated ? "verified" : `**${r.dryRun.status}**`
@@ -1075,12 +1103,18 @@ export function renderIndex(results: CompareResult[]): string {
     );
   }
   L.push("");
-  const failing = results.filter((r) => !r.gatesPass);
-  L.push(
-    failing.length === 0
-      ? `All ${results.length} PR(s) clean on the mechanical gates.`
-      : `${failing.length} PR(s) fail a mechanical gate: ${failing.map((r) => `#${r.pr}`).join(", ")}.`,
-  );
+  const failing = results.filter((r) => r.gates === "FAIL");
+  const unknown = results.filter((r) => r.gates === "UNKNOWN");
+  if (failing.length === 0 && unknown.length === 0)
+    L.push(`All ${results.length} PR(s) clean on the mechanical gates.`);
+  if (failing.length > 0)
+    L.push(
+      `${failing.length} PR(s) fail a mechanical gate: ${failing.map((r) => `#${r.pr}`).join(", ")}.`,
+    );
+  if (unknown.length > 0)
+    L.push(
+      `${unknown.length} PR(s) cannot be judged on gate (a), no old-flow baseline: ${unknown.map((r) => `#${r.pr}`).join(", ")}.`,
+    );
   L.push("");
   const unverified = results.filter((r) => !r.dryRun.substantiated);
   if (unverified.length === 0) {
@@ -1132,7 +1166,7 @@ export async function runCompare(
     writeFileSync(file, result.markdown);
     reportPaths.push(file);
     results.push(result);
-    print(`#${pr}: gates ${result.gatesPass ? "PASS" : "FAIL"} -> ${file}`);
+    print(`#${pr}: gates ${result.gates} -> ${file}`);
     if (!result.dryRun.substantiated)
       print(
         `#${pr}: ⚠ dry run NOT substantiated (${result.dryRun.status}) — ${result.dryRun.detail}`,

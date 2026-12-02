@@ -833,6 +833,34 @@ describe("report rendering", () => {
     }
   });
 
+  // With no qualifying old-flow review there is no baseline: parity cannot be
+  // judged, so the report says so — never "no blockers on either side", never
+  // a zero count for a review that is not there — and the gates do not pass
+  // on it (honest-unknown, AGENTS.md invariant 9).
+  // MUTATION: render "No blockers on either side." whenever parity is empty — this fails.
+  it("says the baseline is unavailable when the old flow has no qualifying review", () => {
+    const r = comparePr({
+      ...input,
+      oldReview: null,
+      sandboxReview: { source: "sandbox", state: "APPROVE", body: "LGTM", comments: [] },
+      records: [],
+    });
+    expect(r.markdown).not.toContain("No blockers on either side");
+    expect(r.markdown).toContain("## (a) Blocker parity — UNKNOWN (no old-flow baseline)");
+    expect(r.markdown).toContain("no qualifying old-flow review");
+    expect(r.markdown).toContain("| inline comments | — | 0 |");
+    expect(r.markdown).toContain("| blockers | — | 0 |");
+    expect(r.gatesPass).toBe(false);
+    expect(r.gates).toBe("UNKNOWN");
+    expect(r.markdown).toContain("**Mechanical gates (a)–(d): UNKNOWN.**");
+    const idx = renderIndex([r]);
+    expect(idx).toContain("| #501 | **UNKNOWN** |");
+    expect(idx).toContain("no old-flow baseline: #501");
+    // A gate that fails outright still says FAIL.
+    const failing = comparePr({ ...input, oldReview: null, sandboxReview: null, records: [] });
+    expect(failing.gates).toBe("FAIL");
+  });
+
   it("index summarizes every PR and the gate verdict", () => {
     const idx = renderIndex([
       comparePr(input),
