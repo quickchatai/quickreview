@@ -83,6 +83,22 @@ export function configDriftText(d: ConfigDrift): string {
 // ---- the re-tunes a deploy would ship -----------------------------------------
 
 /**
+ * An instant, as ms since the epoch, from either spelling the deploy tab
+ * meets: ISO 8601 extended (`2026-09-29T08:00:00Z`, `…:00.123Z` — the re-tune
+ * log, deploy.sh's markers) or the compact basic form the VM's updater writes
+ * (`20260929T080000Z`, deploy/qcr-update.sh `TS`), which `Date.parse` reads as
+ * NaN. NaN for anything else: an unreadable time is no time.
+ */
+export function instantMs(text: string): number {
+  const basic = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/.exec(text);
+  if (basic) {
+    const [, y, mo, d, h, mi, sec] = basic;
+    return Date.parse(`${y}-${mo}-${d}T${h}:${mi}:${sec}Z`);
+  }
+  return Date.parse(text);
+}
+
+/**
  * Which post-scan re-tunes (`<state home>/setup/retunes.json`, written by the
  * companion's `setup_retune`) the VM does not run yet. The config drift is the
  * authority on whether the profile is behind; the re-tune log only says which
@@ -117,12 +133,13 @@ export function pendingRetunes(
   const written = log.retunes.filter((r) => r.files.length > 0);
   if (written.length === 0) return { state: "none" };
   if (drift.kind === "never-shipped") return { state: "pending", retunes: written };
-  // Compared as instants, never as strings: the BUILD_SHA marker is written
-  // to the second (`…:32Z`) and a re-tune to the millisecond (`…:32.123Z`),
-  // so a string compare reads a re-tune in the deploy's own second as shipped.
-  const deployed = deployedAt === undefined ? Number.NaN : Date.parse(deployedAt);
+  // Compared as instants, never as strings: the deploy time is written to the
+  // second (`…:32Z`, or the updater's `…T…32Z`) and a re-tune to the
+  // millisecond (`…:32.123Z`), so a string compare reads a re-tune in the
+  // deploy's own second as shipped.
+  const deployed = deployedAt === undefined ? Number.NaN : instantMs(deployedAt);
   const known = Number.isFinite(deployed);
-  const since = known ? written.filter((r) => !(Date.parse(r.at) < deployed)) : [];
+  const since = known ? written.filter((r) => !(instantMs(r.at) < deployed)) : [];
   if (!known) {
     const why =
       drift.kind === "unknown"

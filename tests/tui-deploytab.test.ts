@@ -126,6 +126,19 @@ describe("deploy tab argv + parsing", () => {
     expect(parseUpdateStatus('{"layout":"legacy","daemon":null,"last_run":null}')).toEqual({
       layout: "legacy",
     });
+    // the updater's own spelling (deploy/qcr-update.sh `TS`, compact ISO
+    // basic) reaches the tab as the extended form every comparison reads;
+    // a time that is neither is no time
+    // MUTATION: keep `l.at` as written — this fails.
+    const compact = JSON.parse(RELEASE_REPORT);
+    compact.last_run.at = "20260814T120000Z";
+    expect(parseUpdateStatus(JSON.stringify(compact))?.at).toBe("2026-08-14T12:00:00Z");
+    compact.last_run.at = "yesterday";
+    expect(parseUpdateStatus(JSON.stringify(compact))).toEqual({
+      layout: "release",
+      revision: "aaa1111",
+      version: "1.0.0",
+    });
     expect(parseUpdateStatus("not json")).toBeUndefined();
     expect(parseUpdateStatus('{"layout":"weird"}')).toBeUndefined();
     expect(parseUpdateStatus("[]")).toBeUndefined();

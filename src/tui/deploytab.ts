@@ -53,6 +53,7 @@ export type { DeployDrainSender } from "./deploy-drain.js";
 import {
   configDrift,
   configDriftText,
+  instantMs,
   parseConfigFingerprint,
   pendingRetuneLines,
   pendingRetunes,
@@ -74,7 +75,8 @@ export interface UpdateStatus {
   revision?: string;
   /** The version of the last successful `qcr-update` run. */
   version?: string;
-  /** When that run finished. */
+  /** That run's stamp (the updater takes it as the run starts), ISO 8601
+   * extended (`2026-09-29T08:00:00Z`) whatever spelling the updater wrote. */
   at?: string;
 }
 
@@ -104,7 +106,11 @@ export function parseUpdateStatus(stdout: string): UpdateStatus | undefined {
     const l = last as Record<string, unknown>;
     if (l.result === "ok" && typeof l.version === "string" && VERSION_RE.test(l.version)) {
       out.version = l.version;
-      if (typeof l.at === "string") out.at = l.at;
+      // The updater writes its compact stamp (`20260929T080000Z`); the tab
+      // and the re-tune comparison read one spelling, the extended one. A time
+      // that is neither is left out — unknown, never a guess.
+      const at = typeof l.at === "string" ? instantMs(l.at) : Number.NaN;
+      if (Number.isFinite(at)) out.at = new Date(at).toISOString().replace(".000Z", "Z");
     }
   }
   return out;
