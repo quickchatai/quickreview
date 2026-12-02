@@ -142,8 +142,6 @@ class LogState {
   running: boolean | undefined;
   /** The lens sessions this log started, in order of first appearance (main only). */
   readonly lensRuns: LensRun[] = [];
-  /** At least one read of this file has succeeded. */
-  loaded = false;
   /** The file did not exist the last time it was asked for. */
   missing = false;
   /** No more will be appended: a round that a later one has replaced. */
@@ -640,7 +638,6 @@ export class TranscriptViewer {
     }
     s.error = undefined;
     log.missing = false;
-    log.loaded = true;
     const bytes = Buffer.from(res.stdout, "utf8");
     const { events, consumed } = parseLiveLines(bytes);
     // Parked reading stays on the same text: what the log gains goes under it.
