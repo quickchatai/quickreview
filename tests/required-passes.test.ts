@@ -756,12 +756,12 @@ describe("scripts/required-passes.py answers as the TypeScript rule does", () =>
 
 describe("scripts/required-passes.py strips the tier suffixes the TypeScript ladder names", () => {
   // The shell copy cannot import PASS_TIER_ORDER or LEGACY_TIER_NAMES, so its
-  // TIER_SUFFIX is a hand-kept list; this pins it against the two both ways,
+  // tier list (scripts/tier-ladder.json) is hand-kept; this pins it against the two both ways,
   // by running the script's own lens_for_agent over every tier in either
   // spelling (and a name that is no tier). A session whose transcript keeps
   // a tier's other name reports its agents under it, so a suffix the script
   // does not strip reads as "required pass missing" and blocks the posting.
-  // MUTATION: drop sol-med from the alternation in scripts/required-passes.py
+  // MUTATION: drop sol-med from scripts/tier-ladder.json
   // (or add a tier to PASS_TIER_ORDER, or a name to LEGACY_TIER_NAMES) — this
   // fails.
   const script = join(root, "scripts", "required-passes.py");
@@ -793,11 +793,13 @@ describe("scripts/required-passes.py strips the tier suffixes the TypeScript lad
   });
 
   it("names exactly the ladder's tiers and their other spellings, no more", () => {
-    const src = readFileSync(script, "utf8");
-    const alt = /TIER_SUFFIX = re\.compile\(r"--\(\?:([^)]*)\)\$"\)/.exec(src)?.[1];
-    expect(alt, "TIER_SUFFIX not found in the script").toBeDefined();
+    const ladder = JSON.parse(readFileSync(join(root, "scripts", "tier-ladder.json"), "utf8")) as {
+      tiers: string[];
+      legacy: string[];
+    };
     expect(names).toHaveLength(2 * PASS_TIER_ORDER.length);
-    expect(alt!.split("|").sort()).toEqual([...names].sort());
+    expect(ladder.tiers).toEqual([...PASS_TIER_ORDER]);
+    expect(ladder.legacy.sort()).toEqual(Object.keys(LEGACY_TIER_NAMES).sort());
   });
 });
 

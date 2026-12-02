@@ -32,8 +32,11 @@ import sys
 # The tier ladder in both of its spellings, PASS_TIER_ORDER and
 # LEGACY_TIER_NAMES in packages/pi-plugin/src/types.ts (the TypeScript side
 # strips either in round-progress.ts lensForAgent). This script cannot import
-# them, so tests/required-passes.test.ts pins the list against the two.
-TIER_SUFFIX = re.compile(r"--(?:light|standard|deep|terra-med|sol-med|sol-high)$")
+# them, so it reads scripts/tier-ladder.json, which tests/required-passes.test.ts
+# pins against the two. A missing or malformed file fails loudly.
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "tier-ladder.json"), encoding="utf-8") as _fh:
+    _ladder = json.load(_fh)
+TIER_SUFFIX = re.compile("--(?:" + "|".join(re.escape(t) for t in _ladder["tiers"] + _ladder["legacy"]) + ")$")
 
 
 def lens_for_agent(agent):
@@ -77,6 +80,18 @@ def load_progress(progress_dir, pr):
     except Exception:
         return None
     if not isinstance(value, dict) or value.get("pr") != pr or not isinstance(value.get("agents"), list):
+        return None
+    # The structural checks of parseRoundProgress (round-progress.ts) that the
+    # admission decision rests on: a snapshot the daemon would call unavailable
+    # is unknown here too, never evidence.
+    if value.get("version") not in (1, 2) or isinstance(value.get("version"), bool):
+        return None
+    if not isinstance(value.get("session"), str) or value.get("parent_status") not in ("active", "settled"):
+        return None
+    round_no = value.get("round_no")
+    if round_no is not None and (isinstance(round_no, bool) or not isinstance(round_no, int) or round_no < 1):
+        return None
+    if any(not isinstance(a, dict) or not isinstance(a.get("agent"), str) for a in value["agents"]):
         return None
     return value
 
