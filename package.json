@@ -82,6 +82,7 @@
     "!scripts/tsc-watch.mjs",
     "!scripts/build-regression-set.mjs",
     "!scripts/action.sh",
+    "!scripts/launcher-common-sync.mjs",
     "deploy/",
     "!deploy/ansible/inventory.ini",
     "docker/",

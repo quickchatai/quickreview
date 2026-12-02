@@ -42,6 +42,7 @@ import {
 } from "../src/tui/companion.js";
 import { parseAlert } from "../src/tui/alerts.js";
 import { tuiMemoryBaseUrl } from "../src/tui/memoryurl.js";
+import { USER_KEY_ENV } from "../src/tui/memory.js";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -1166,4 +1167,11 @@ it("retries a memory outage notification after its alerts mount recovers", async
     timer.mockRestore();
     rmSync(dir, { recursive: true, force: true });
   }
+
+  // MUTATION: swap the two companion names in KEY_ENV in
+  // scripts/companion-memory-forward.mjs - this fails.
+  it("the forward's role-to-key table is the TUI's", async () => {
+    const { KEY_ENV } = await import("../scripts/companion-memory-forward.mjs");
+    expect(KEY_ENV).toEqual(USER_KEY_ENV);
+  });
 });

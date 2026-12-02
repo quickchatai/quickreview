@@ -163,7 +163,7 @@ export function remoteBridgeJs(host, port) {
   if (/'/.test(host)) throw new Error("remote host must not contain a quote");
   return (
     `const n=require("net");const s=n.connect(${Number(port)},"${host}");` +
-    `s.on("error",()=>process.exit(1));s.on("close",()=>process.exit(0));` +
+    `s.on("error",()=>process.exit(1));s.on("close",()=>process.stdout.write("",()=>process.exit(0)));` +
     `process.stdin.on("end",()=>s.end());process.stdin.pipe(s);s.pipe(process.stdout);`
   );
 }
@@ -1028,6 +1028,14 @@ export function createForwarder(cfg, opts = {}) {
     if (conn.closed || conn.lease !== lease) return;
     if (conn.tracker.atRest()) {
       conn.lease = null;
+      if (conn.clientEnded && conn.held.length === 0) {
+        try {
+          conn.socket.end();
+        } catch {
+          /* already gone */
+        }
+        return;
+      }
       resumeAfterRelay(conn);
       return;
     }
@@ -1195,6 +1203,13 @@ export function createForwarder(cfg, opts = {}) {
         } catch {
           /* already gone */
         }
+      } else if (conn.held.length === 0 && !conn.queued && !conn.closed) {
+        // Nothing in flight and nothing owed: the half-open socket ends here.
+        try {
+          socket.end();
+        } catch {
+          /* already gone */
+        }
       }
     });
     socket.on("error", () => closeConn(conn));
@@ -1208,7 +1223,9 @@ export function createForwarder(cfg, opts = {}) {
   return {
     async listen() {
       for (const address of cfg.binds) {
-        const server = createServer(onConnection);
+        // allowHalfOpen: a client that has sent its whole request and shut its write
+        // half still reads the answer; the relay's end, not the client's, ends it.
+        const server = createServer({ allowHalfOpen: true }, onConnection);
         servers.push(server);
         await new Promise((res, rej) => {
           server.once("error", rej);
@@ -1555,6 +1572,44 @@ export function verdictFor(expected, observed) {
   return observed === expected ? "PASS" : "FAIL";
 }
 
+/** The keys file's names per role, in precedence order: the one table both
+ * `status` and `verify` read (the TUI's is USER_KEY_ENV in src/tui/memory.ts;
+ * tests/companion-memory.test.ts holds the two equal). */
+export const KEY_ENV = {
+  companion: ["OPENVIKING_COMPANION_KEY", "OPENVIKING_API_KEY"],
+  reviewer: ["OPENVIKING_REVIEWER_KEY"],
+};
+
+/** The first of a role's names the keys hold. */
+export function pickKey(keys, role) {
+  for (const name of KEY_ENV[role]) if (keys[name]) return keys[name];
+  return undefined;
+}
+
+/** Lines of the keys file that this reader and docker's `--env-file` (which
+ * the companion container is started with) take differently: an `export `
+ * prefix is not a docker name, and a quoted value keeps its quotes there. Only
+ * line numbers and names are returned, never a value. */
+export function keysFileDivergences(path) {
+  let text;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch {
+    return [];
+  }
+  const out = [];
+  text.split("\n").forEach((line, i) => {
+    const m = /^\s*(export\s+)?([A-Z0-9_]+)\s*=\s*(.*)$/.exec(line);
+    if (!m) return;
+    const value = m[3].trim();
+    if (m[1]) out.push(`line ${i + 1} (${m[2]}): "export" is not read by docker's env-file`);
+    else if (value.length >= 2 && /^(["']).*\1$/.test(value)) {
+      out.push(`line ${i + 1} (${m[2]}): the quotes are part of the value for docker's env-file`);
+    }
+  });
+  return out;
+}
+
 /** Read the two keys. Values are used, never printed or logged. */
 export function readKeys(path) {
   const out = {};
@@ -1887,9 +1942,7 @@ async function status(cfg) {
     }
   }
   const keys = readKeys(cfg.keysFile);
-  const have = ["OPENVIKING_API_KEY", "OPENVIKING_COMPANION_KEY", "OPENVIKING_REVIEWER_KEY"].filter(
-    (n) => keys[n],
-  );
+  const have = [...KEY_ENV.companion, ...KEY_ENV.reviewer].filter((n) => keys[n]);
   console.log(
     `keys file ${cfg.keysFile}: ${have.length > 0 ? `defines ${have.join(", ")}` : "missing or empty"}`,
   );
@@ -1899,9 +1952,10 @@ async function status(cfg) {
 async function verify(cfg) {
   const raw = readKeys(cfg.keysFile);
   const keys = {
-    companion: raw.OPENVIKING_COMPANION_KEY ?? raw.OPENVIKING_API_KEY,
-    reviewer: raw.OPENVIKING_REVIEWER_KEY,
+    companion: pickKey(raw, "companion"),
+    reviewer: pickKey(raw, "reviewer"),
   };
+  for (const d of keysFileDivergences(cfg.keysFile)) console.error(`warning: ${cfg.keysFile} ${d}`);
   if (!keys.companion || !keys.reviewer) {
     console.error(
       `both keys are required in ${cfg.keysFile} (OPENVIKING_COMPANION_KEY / OPENVIKING_API_KEY and OPENVIKING_REVIEWER_KEY)`,
