@@ -108,6 +108,10 @@ class SdkSession implements RuntimeSession {
    * the first prompt): the next turn's budget counts it from its start. */
   private charged: SessionEvent[] = [];
   private stopped = false;
+  /** A turn's body is executing (an abort now reaches pi). */
+  private running = false;
+  /** An abort arrived while queued turns had not started: the next one must not run. */
+  private abortQueued = false;
   private streamError: string | null = null;
   /** The error text of the turn's last assistant message when the provider
    * ended it as an error (pi resolves the prompt for that, it does not throw). */
@@ -264,6 +268,9 @@ class SdkSession implements RuntimeSession {
   async abort(): Promise<void> {
     if (this.pending === 0) return;
     this.stopped = true;
+    // Queued but not started: pi has nothing to abort yet, and the turn's start
+    // would clear `stopped`, so the cancel is remembered for it.
+    if (!this.running) this.abortQueued = true;
     await this.session.abort().catch(() => {});
   }
 
@@ -309,12 +316,22 @@ class SdkSession implements RuntimeSession {
     this.pending++;
     const run = this.tail.then(async (): Promise<TurnResult> => {
       if (this.disposed) return { code: null, timedOut: false, streamError: "disposed" };
+      if (this.abortQueued) {
+        this.abortQueued = false;
+        return { code: null, timedOut: false, streamError: "aborted before the turn started" };
+      }
       const options = typeof late === "function" ? late() : late;
-      const r = await this.runTurn(
-        text,
-        options?.timeoutMs ?? spec.limits.timeoutMs,
-        options?.capUsd ?? spec.limits.capUsd,
-      );
+      this.running = true;
+      let r: TurnResult;
+      try {
+        r = await this.runTurn(
+          text,
+          options?.timeoutMs ?? spec.limits.timeoutMs,
+          options?.capUsd ?? spec.limits.capUsd,
+        );
+      } finally {
+        this.running = false;
+      }
       this.turns++;
       this.spentUsd += r.spentUsd ?? 0;
       this.last = r;

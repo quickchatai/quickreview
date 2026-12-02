@@ -244,10 +244,19 @@ export function setidHelperOf(
   if (file === undefined || !file.isFile()) return refuse("not a regular file");
   const dir = stat(dirname(named));
   if (dir === undefined || !dir.isDirectory()) return refuse("its directory is not a directory");
-  for (const [what, st] of [
+  const checks: Array<[string, NonNullable<ReturnType<typeof stat>>]> = [
     ["it", file],
     ["its directory", dir],
-  ] as const) {
+  ];
+  // Every ancestor too: one the run uid can write lets it swap the directory
+  // that holds the helper.
+  for (let up = dirname(dirname(named)); ; up = dirname(up)) {
+    const st = stat(up);
+    if (st === undefined || !st.isDirectory()) return refuse(`ancestor ${up} is not a directory`);
+    checks.push([`ancestor ${up}`, st]);
+    if (up === dirname(up)) break;
+  }
+  for (const [what, st] of checks) {
     if (st.uid !== 0) return refuse(`${what} is not owned by root`);
     if ((st.mode & 0o022) !== 0) return refuse(`${what} is writable by group or others`);
   }

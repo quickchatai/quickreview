@@ -146,7 +146,9 @@ describe("the bot's setid helper", () => {
         ? file
         : p === "/usr/local/libexec/qcr"
           ? dir
-          : undefined;
+          : ["/usr/local/libexec", "/usr/local", "/usr", "/"].includes(p)
+            ? st(0, 0o40755, "dir")
+            : undefined;
   const HELPER = { QCR_SETPRIV_BIN: "/usr/local/libexec/qcr/qcr-setid" };
 
   it("is trusted as a root-owned file in a root-owned dir, neither writable by group or others", () => {
@@ -165,6 +167,9 @@ describe("the bot's setid helper", () => {
     ] as const)
       expect(setidHelperOf(HELPER, fs(file, dir))).toHaveProperty("refused");
     expect(setidHelperOf({ QCR_SETPRIV_BIN: "setpriv" })).toHaveProperty("refused");
+    // An ancestor the run uid can write could swap the directory itself.
+    const open = (p: string) => (p === "/usr/local" ? st(0, 0o40777, "dir") : fs(st(0, 0o100750, "file"), st(0, 0o40755, "dir"))(p));
+    expect(setidHelperOf(HELPER, open)).toHaveProperty("refused");
   });
 
   it("is what a pane's pi and a worker's bash run through, and a bad one is a refusal", () => {
