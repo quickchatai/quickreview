@@ -1169,6 +1169,22 @@ function caseFiles(outDir: string, c: BenchCase): [string, ...string[]] {
   ];
 }
 
+/** What a resumed review run finds of one case: its summary when it can be
+ * read (a write cut short leaves a truncated file, which proves nothing and is
+ * `null`, never a throw that ends the case before it reaches the review), and
+ * whether the summary's every variant result file is there to be scored. */
+export function priorCaseSummary(
+  outDir: string,
+  c: BenchCase,
+): { summary: CaseSummary | null; resultsPresent: boolean } {
+  const [summaryFile, ...results] = caseFiles(outDir, c);
+  const read = readJsonObject(summaryFile);
+  return {
+    summary: read === undefined ? null : (read as unknown as CaseSummary),
+    resultsPresent: results.every((f) => existsSync(f)),
+  };
+}
+
 /** Remove one case's summary, result files and every file its attempt wrote
  * (clearAttemptFiles) — the judge inputs would be read as the next attempt's
  * review, and the event stream and lens ledger priced as this run's cost

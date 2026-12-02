@@ -80,7 +80,7 @@ import {
   apiKeyEnv,
   authFingerprint,
   AuthExpiring,
-  benchAuthMode,
+  bridgeEndpoint,
   modelForAuth,
   syncBenchAuth,
 } from "./auth.js";
@@ -92,6 +92,7 @@ import {
   ocrProcessTimeoutMs,
   readOcrSummary,
   reviewCaseOcr,
+  ocrFingerprint,
   runArmOf,
   unprefetchedOcrCase,
   type OcrCaseSummary,
@@ -117,6 +118,7 @@ import {
   buildBenchAgents,
   contextFor,
   prepareReviewCases,
+  priorCaseSummary,
   prepareTree,
   rebuildResults,
   recordUnprefetched,
@@ -508,17 +510,22 @@ async function main(): Promise<number> {
     let authStop: string | null = null;
     await pool(cases, concurrency, async (c) => {
       if (authStop) return;
-      const prior = join(outDir, "cases", safeId(c.instance_id), "case-summary.json");
-      if (resume && existsSync(prior)) {
-        const s = JSON.parse(readFileSync(prior, "utf8")) as CaseSummary;
-        const same = JSON.stringify(s.fingerprint ?? null) === JSON.stringify(ctx.fingerprint);
-        if (s.status === "ok" && same) {
+      const { summary: prior, resultsPresent } = resume
+        ? priorCaseSummary(outDir, c)
+        : { summary: null, resultsPresent: false };
+      if (prior) {
+        const same = JSON.stringify(prior.fingerprint ?? null) === JSON.stringify(ctx.fingerprint);
+        if (prior.status === "ok" && same && !resultsPresent)
+          log(
+            `review: ${c.instance_id} has a summary but its result files are missing — re-running`,
+          );
+        if (prior.status === "ok" && same && resultsPresent) {
           log(`review: ${c.instance_id} already done — skipped (--resume)`);
-          if (!caseHost) log(resultLine(s, true));
-          summaries.push(s);
+          if (!caseHost) log(resultLine(prior, true));
+          summaries.push(prior);
           return;
         }
-        if (s.status === "ok")
+        if (prior.status === "ok" && !same)
           log(`review: ${c.instance_id} was reviewed by a different build/profile — re-running`);
       }
       // A fresh, refresh-disabled copy of the live token before every case;
@@ -654,15 +661,16 @@ async function main(): Promise<number> {
       process.env.QCR_OCR_VERSION ||
       "unknown";
     const prText = prTextEnabled();
-    const fingerprint: OcrFingerprint = {
-      qcr_commit: process.env.QCR_BENCH_COMMIT ?? "unknown",
-      ocr_version: ocrVersion,
+    const fingerprint: OcrFingerprint = ocrFingerprint({
+      qcrCommit: process.env.QCR_BENCH_COMMIT ?? "unknown",
+      ocrVersion,
       model,
       effort,
+      verbosity: health["verbosity"],
       flags: flagsOcr,
-      ...(prText ? { pr_text: true as const } : {}),
-      ...authFingerprint(),
-    };
+      prText,
+      auth: authFingerprint(),
+    });
     const resume = f.has("--resume");
     mkdirSync(outDir, { recursive: true });
     const runFile = join(outDir, "run.json");
@@ -689,10 +697,7 @@ async function main(): Promise<number> {
       model,
       effort,
       verbosity: health["verbosity"] ?? null,
-      endpoint:
-        benchAuthMode() === "api-key"
-          ? "the public OpenAI API (API key) via the loopback bridge (bench/aacr/codex_bridge.py)"
-          : "ChatGPT Codex backend via the loopback bridge (bench/aacr/codex_bridge.py)",
+      endpoint: bridgeEndpoint(),
       flags: {
         concurrency: flagsOcr.concurrency,
         timeout_min: flagsOcr.timeoutMin,

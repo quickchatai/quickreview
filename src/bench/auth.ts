@@ -148,6 +148,14 @@ export const BENCH_PROVIDERS = {
   google: { keyVar: KEY_ROUTE_PROVIDERS.google, models: googleModels },
 } as const satisfies Record<BenchProviderId, { keyVar: string; models: () => unknown }>;
 
+/** The endpoint line of a run record for an arm that reaches its model through
+ * the loopback bridge (bench/aacr/codex_bridge.py), by credential route. */
+export function bridgeEndpoint(mode: BenchAuthMode = benchAuthMode()): string {
+  return mode === "api-key"
+    ? "the public OpenAI API (API key) via the loopback bridge (bench/aacr/codex_bridge.py)"
+    : "ChatGPT Codex backend via the loopback bridge (bench/aacr/codex_bridge.py)";
+}
+
 /** Spread into an arm's fingerprint: empty on the login route (so every
  * published fingerprint is unchanged), `{ auth: "api-key" }` on the key route. */
 export function authFingerprint(mode: BenchAuthMode = benchAuthMode()): {

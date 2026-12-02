@@ -60,7 +60,7 @@ import {
   prepareArmCases,
   runLifecycle,
 } from "./armrun.js";
-import { authFingerprint, AuthExpiring, benchAuthMode, syncBenchAuth } from "./auth.js";
+import { authFingerprint, AuthExpiring, bridgeEndpoint, syncBenchAuth } from "./auth.js";
 import { piUsageFromInclusive } from "./cost.js";
 import { GIT_ISOLATION_ENV, run } from "./exec.js";
 import { bridgeCall, bridgeDelta, type BridgeStats, type BridgeUsage } from "./ocr.js";
@@ -847,10 +847,7 @@ export async function runPragentReview(r: PragentReviewRun): Promise<number> {
     verbosity: r.verbosity,
     pr_text: r.prText,
     ...authFingerprint(),
-    endpoint:
-      benchAuthMode() === "api-key"
-        ? "the public OpenAI API (API key) via the loopback bridge (bench/aacr/codex_bridge.py)"
-        : "ChatGPT Codex backend via the loopback bridge (bench/aacr/codex_bridge.py)",
+    endpoint: bridgeEndpoint(),
     command:
       "git branch <base_ref> <base>; (in the tree at <head>) python pragent_driver.py --command describe|review|improve → python -m pr_agent.cli --pr_url <base_ref> describe|review|improve (local git provider; /describe's published body is the description /review and /improve read)",
     commands: [...PRAGENT_COMMANDS],

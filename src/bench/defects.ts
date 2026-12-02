@@ -27,6 +27,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { MARKER_TAGS } from "@quickchatai/pi-quickreview/src/severity.js";
 import { claudeRowsForJudge } from "./claudeshape.js";
 import { benchPath, posInt, reanchorLeftLine } from "./aacr.js";
 import { commentsEnvelope } from "./artifacts.js";
@@ -103,7 +104,11 @@ export function parseDefectSet(raw: unknown): DefectSet {
   for (const [iid, v] of Object.entries(rc)) {
     const c = (v ?? {}) as Record<string, unknown>;
     const ids = new Set<string>();
-    const defects = (Array.isArray(c["defects"]) ? c["defects"] : []).map((d, i) => {
+    // A case with no `defects` key is a defect-free PR; one whose list is
+    // anything but an array is a malformed ground truth, never a defect-free PR.
+    if (c["defects"] !== undefined && !Array.isArray(c["defects"]))
+      throw new Error(`defect set: ${iid} defects must be an array`);
+    const defects = ((c["defects"] as unknown[] | undefined) ?? []).map((d, i) => {
       const x = (d ?? {}) as Record<string, unknown>;
       const id = str(x["id"], `${iid} defect #${i} id`);
       if (ids.has(id)) throw new Error(`defect set: ${iid} has duplicate defect id ${id}`);
@@ -176,10 +181,18 @@ const TAG_RE = /^\s*\[([a-z][a-z ]*)\]\s*/i;
 const FOOTER_RE = /\n*_P\d[^\n]*_\s*$/;
 const MAX_BODY = 12_000;
 
+/** The routing markers the production posting grammar puts ahead of a tag
+ * (the check, ask and deferral markers): the one list is the
+ * core's (severity.ts MARKER_TAGS), never a copy of its spellings. */
+const MARKER_PREFIX_RE = new RegExp(
+  `^\\s*(?:${MARKER_TAGS.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})\\s*`,
+  "i",
+);
+
 /** A posted comment's tag (`[blocker]` …) and its text without the tag or
  * the severity footer. */
 function postedText(raw: string): { tag: string | null; text: string } {
-  const unmarked = raw.replace(/^\s*\[(?:ask your human|check this|deferred)\]\s*/i, "");
+  const unmarked = raw.replace(MARKER_PREFIX_RE, "");
   const m = TAG_RE.exec(unmarked);
   return {
     tag: m ? m[1]!.toLowerCase() : null,
@@ -220,12 +233,17 @@ function refuseOmitted(text: string, where: string): void {
  * scored `results/all/<id>.json` is the comment list (it already carries the
  * findings a round posted in the body); the verdict and body come from the
  * case dir when the arm has them. A case that produced nothing is an empty
- * review, which misses every defect — never an error. A third-party text the
+ * review, which misses every defect — never an error (a result file that is
+ * present but unreadable is one: corruption, not an empty review). A third-party text the
  * release replaced with its placeholder (OMITTED_TEXT) is refused, never judged.
  */
 export function reviewForJudge(runDir: string, instanceId: string): ReviewForJudge {
-  const scored = readJson(join(runDir, "results", "all", `${instanceId}.json`)) as
-    { review?: { comments?: unknown[] } } | undefined;
+  const scoredFile = join(runDir, "results", "all", `${instanceId}.json`);
+  const scored = readJson(scoredFile) as { review?: { comments?: unknown[] } } | undefined;
+  // A missing file is a reviewer that produced nothing; one that is there and
+  // cannot be read is corruption, which must not be judged as that reviewer's miss.
+  if (scored === undefined && existsSync(scoredFile))
+    throw new Error(`${instanceId}: results/all/${instanceId}.json is unreadable (not JSON)`);
   // The Claude Code arm's file carries the same OCR-shaped view (claudecode.ts
   // `withClaudeView`: the harness's findings, or the prose parser's); one
   // written before that view existed is read the harness's Claude reader's way

@@ -68,6 +68,7 @@ import {
   DISABLED_REFRESH,
   syncBenchAuth,
   BENCH_RETRY,
+  bridgeEndpoint,
 } from "../src/bench/auth.js";
 import {
   assertArm,
@@ -84,6 +85,7 @@ import {
   unprefetchedOcrCase,
   type BridgeStats,
   type OcrCaseSummary,
+  ocrFingerprint,
   type OcrFingerprint,
 } from "../src/bench/ocr.js";
 import { latestMetrics, metricsFiles, renderOcrReport, roundMetrics } from "../src/bench/report.js";
@@ -95,6 +97,7 @@ import {
   clearAttemptFiles,
   collectComments,
   prepareReviewCases,
+  priorCaseSummary,
   recordHostFailure,
   recordUnprefetched,
   HEAD_PATCHES_FILE,
@@ -2024,6 +2027,28 @@ describe("prepareReviewCases: what a review run keeps of an earlier invocation",
     });
   });
 
+  // MUTATION: JSON.parse the summary directly in priorCaseSummary (runner.ts) — the truncated case throws
+  it("a resumed case finds its prior summary tolerantly and knows whether its results are there", () => {
+    run((out) => {
+      expect(priorCaseSummary(out, cases[0]!)).toMatchObject({
+        summary: { instance_id: "o__r@1" },
+        resultsPresent: true,
+      });
+      // a summary write cut short is no summary, not a throw
+      writeFileSync(
+        join(out, "cases", safeId(cases[0]!.instance_id), "case-summary.json"),
+        '{"instance_id": "o__r@1", "stat',
+      );
+      expect(priorCaseSummary(out, cases[0]!)).toMatchObject({ summary: null });
+      // a summary whose result file is gone cannot be skipped on resume
+      rmSync(join(out, "results", "all", `${safeId(cases[1]!.instance_id)}.json`));
+      expect(priorCaseSummary(out, cases[1]!)).toMatchObject({
+        summary: { instance_id: "o__r@2" },
+        resultsPresent: false,
+      });
+    });
+  });
+
   // MUTATION: skip the out-of-selection sweep in prepareReviewCases (runner.ts) — this fails
   it("a case outside the selection keeps its results only when this configuration made them", () => {
     for (const resume of [true, false])
@@ -2614,5 +2639,37 @@ describe("report and result bookkeeping", () => {
     const out = withPresetInToml(toml, "max");
     expect(out.match(/^\[review\]/gm)).toHaveLength(1);
     expect(out).toContain('[review] # review settings\npreset = "max"\nnits = "strict"');
+  });
+});
+
+describe("OCR's run fingerprint and the bridge endpoint line", () => {
+  const base = {
+    qcrCommit: "abc",
+    ocrVersion: "1",
+    model: "m",
+    effort: "high",
+    flags: { concurrency: 1, timeoutMin: 2, maxTools: 3 },
+    prText: false,
+  };
+
+  // MUTATION: leave verbosity out of ocrFingerprint (ocr.ts) — this fails
+  it("a review made under another text verbosity never resumes as this run's", () => {
+    const low = ocrFingerprint({ ...base, verbosity: "low" });
+    const high = ocrFingerprint({ ...base, verbosity: "high" });
+    expect(JSON.stringify(low)).not.toBe(JSON.stringify(high));
+    expect(low.verbosity).toBe("low");
+    // a bridge that reports none keeps the published fingerprint shape
+    expect("verbosity" in ocrFingerprint({ ...base, verbosity: null })).toBe(false);
+  });
+
+  // MUTATION: restore a copy of the sentence in one arm's run record — the arms disagree
+  it("every bridge arm describes its endpoint through one function, by credential route", () => {
+    expect(bridgeEndpoint("api-key")).toContain("public OpenAI API");
+    expect(bridgeEndpoint("login")).toContain("ChatGPT Codex backend");
+    for (const f of ["cli", "opencode", "pragent"])
+      expect(
+        readFileSync(new URL(`../src/bench/${f}.ts`, import.meta.url), "utf8"),
+        f,
+      ).not.toContain("the public OpenAI API (API key)");
   });
 });
