@@ -448,6 +448,24 @@ describe("a round at birth", () => {
     expect(world.posts()).toEqual([]);
   });
 
+  // The client's last line for a post the daemon only recorded in dry-run is
+  // not the hand-over line (src/ipc/postshim.ts; post-shim.test.ts pins it).
+  // MUTATION: count a post on any `<script>: ` last line in postHandedOver — the
+  // dry-run record below is reported as a post, and this fails.
+  it("a post the daemon only recorded in dry-run is no post, and none is reported", async () => {
+    const { code, spec } = await round(
+      "ROUND ORDER for PR 7\n",
+      script([bash(`scripts/post-review.sh 7 COMMENT ${world.dir}/body.md`), say("round done")]),
+      { env: { ...world.spec("probe", "x").env, QCR_TEST_POST_STATUS: "dryrun" } },
+    );
+    expect(code).toBe(EXIT.ok);
+    expect(spec.env["QCR_TEST_POST_STATUS"]).toBe("dryrun");
+    // the client ran and the daemon had it: in dry-run
+    expect(world.posts()).toHaveLength(1);
+    expect(daemon.kinds()).not.toContain("posted");
+    expect(daemon.of("done")[0]!.body).toMatchObject({ posted: 0 });
+  });
+
   it("hands the model's bash the post shims' IPC names, and nothing of a GitHub token", async () => {
     const { code } = await round(
       "ORDER\n",

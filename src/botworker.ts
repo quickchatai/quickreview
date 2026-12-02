@@ -404,7 +404,8 @@ const POST_RE = /(?:^|[\s/;&|(])(post-review|approve-pr|reply-thread)\.sh(?:\s|$
 
 /** Whether `output` holds the line the post shim prints last on a post the
  * daemon took, for the script `name` (protocol.ts POST_HANDED_OVER), alone on
- * its line: a read of the script or of the shim shows no such line. */
+ * its line: a read of the script or of the shim shows no such line, and a post
+ * the daemon only recorded in dry-run ends with another (POST_DRY_RUN). */
 function postHandedOver(name: string, output: string): boolean {
   return output.split("\n").some((l) => l.trim() === `${name}: ${POST_HANDED_OVER}`);
 }
