@@ -94,6 +94,96 @@ describe("posting receipt identity", () => {
   });
 });
 
+// ---- a receipt and the verdict it certifies -----------------------------------
+
+describe("receiptMatchesVerdict reads a known intent", () => {
+  const confirmed = (
+    intended: PostingReceipt["intended_event"],
+    actual: PostingReceipt["actual_event"],
+    over: Partial<PostingReceipt> = {},
+  ): PostingReceipt => ({
+    version: 1,
+    posting_key: "v1:1:1:abc",
+    marker: "<!-- qcr-post:v1:1:1:abc -->",
+    pr: 1,
+    round_no: 1,
+    head_sha: "abc",
+    intended_event: intended,
+    actual_event: actual,
+    status: "confirmed",
+    payload_sha256: "c".repeat(64),
+    prepared_at: "2026-08-28T10:00:00Z",
+    confirmed_at: "2026-08-28T10:00:01Z",
+    gh_review_id: 7,
+    gh_commit_id: "abc",
+    gh_state: actual === "COMMENT" ? "COMMENTED" : actual,
+    ...over,
+  });
+  const verdict = (
+    v: "APPROVE" | "REQUEST_CHANGES" | "NEEDS_HUMAN",
+    withheld = false,
+  ): Parameters<typeof receiptMatchesVerdict>[1] => ({
+    pr: 1,
+    round_no: 1,
+    verdict: v,
+    ...(withheld ? { approval_withheld: true } : {}),
+    head_sha: "abc",
+    finished_at: "x",
+  });
+
+  // A COMMENT says little by itself; what the session asked for says the
+  // rest. A withheld APPROVE never certifies a change request, and a softened
+  // REQUEST_CHANGES never certifies an approval or an undecided round.
+  // MUTATION: drop the intent check from receiptMatchesVerdict — this fails.
+  it("never certifies the opposite of what the session asked for", () => {
+    const withheldApprove = confirmed("APPROVE", "COMMENT", { delivered_by: "daemon_retry" });
+    expect(receiptMatchesVerdict(withheldApprove, verdict("REQUEST_CHANGES"))).toBe(false);
+    expect(receiptMatchesVerdict(withheldApprove, verdict("NEEDS_HUMAN"))).toBe(false);
+    const softenedChanges = confirmed("REQUEST_CHANGES", "COMMENT");
+    expect(receiptMatchesVerdict(softenedChanges, verdict("APPROVE", true))).toBe(false);
+    expect(receiptMatchesVerdict(softenedChanges, verdict("NEEDS_HUMAN"))).toBe(false);
+    const askedComment = confirmed("COMMENT", "COMMENT");
+    expect(receiptMatchesVerdict(askedComment, verdict("REQUEST_CHANGES"))).toBe(false);
+  });
+
+  it("still certifies every pairing a posting script writes", () => {
+    expect(
+      receiptMatchesVerdict(confirmed("REQUEST_CHANGES", "COMMENT"), verdict("REQUEST_CHANGES")),
+    ).toBe(true);
+    expect(
+      receiptMatchesVerdict(
+        confirmed("REQUEST_CHANGES", "REQUEST_CHANGES"),
+        verdict("REQUEST_CHANGES"),
+      ),
+    ).toBe(true);
+    expect(receiptMatchesVerdict(confirmed("APPROVE", "APPROVE"), verdict("APPROVE"))).toBe(true);
+    expect(
+      receiptMatchesVerdict(
+        confirmed("APPROVE", "COMMENT", { delivered_by: "daemon_retry" }),
+        verdict("APPROVE"),
+      ),
+    ).toBe(true);
+    expect(receiptMatchesVerdict(confirmed("APPROVE", "COMMENT"), verdict("APPROVE", true))).toBe(
+      true,
+    );
+    expect(receiptMatchesVerdict(confirmed("COMMENT", "COMMENT"), verdict("APPROVE", true))).toBe(
+      true,
+    );
+    expect(receiptMatchesVerdict(confirmed("COMMENT", "COMMENT"), verdict("NEEDS_HUMAN"))).toBe(
+      true,
+    );
+  });
+
+  // A receipt synthesised from GitHub's marker alone knows only the posted
+  // event: a COMMENT there may be any of them.
+  it("a reconciled receipt, its intent unknown, is read on what was posted", () => {
+    const reconciled = confirmed("COMMENT", "COMMENT", { reconciled: true });
+    expect(receiptMatchesVerdict(reconciled, verdict("REQUEST_CHANGES"))).toBe(true);
+    expect(receiptMatchesVerdict(reconciled, verdict("NEEDS_HUMAN"))).toBe(true);
+    expect(receiptMatchesVerdict(reconciled, verdict("APPROVE", true))).toBe(true);
+  });
+});
+
 // ---- the guarded no-op record ------------------------------------------------
 
 const NOOP_HEAD = "a746573675f8eae0f13e69ad83006190aa8436e4";

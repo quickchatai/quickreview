@@ -288,6 +288,20 @@ export function retrySoftenedApproval(receipt: PostingReceipt): boolean {
   );
 }
 
+/** The events a session asks a posting script for under each verdict: a
+ * change request through `post-review.sh REQUEST_CHANGES`; an approval through
+ * `approve-pr.sh`, or `post-review.sh COMMENT` for one withheld for CI; an
+ * undecided round (NEEDS_HUMAN) as a COMMENT. */
+function intentFitsVerdict(
+  intended: PostingReceipt["intended_event"],
+  verdict: VerdictFile,
+): boolean {
+  if (verdict.verdict === "REQUEST_CHANGES") return intended === "REQUEST_CHANGES";
+  if (verdict.verdict === "APPROVE")
+    return intended === "APPROVE" || (intended === "COMMENT" && verdict.approval_withheld === true);
+  return intended === "COMMENT";
+}
+
 export function receiptMatchesVerdict(receipt: PostingReceipt, verdict: VerdictFile): boolean {
   if (
     receipt.pr !== verdict.pr ||
@@ -305,6 +319,12 @@ export function receiptMatchesVerdict(receipt: PostingReceipt, verdict: VerdictF
     delete asAsked.delivered_by;
     return receiptMatchesVerdict(asAsked, verdict);
   }
+  // What the session asked for, when the receipt knows it, must be what the
+  // verdict posts: a COMMENT alone says little (guard 1 softens a
+  // REQUEST_CHANGES to one, guard 4 an APPROVE), so a softened change request
+  // never certifies an approval, nor a withheld approval a change request.
+  if (receipt.reconciled !== true && !intentFitsVerdict(receipt.intended_event, verdict))
+    return false;
   if (verdict.verdict === "REQUEST_CHANGES")
     return receipt.actual_event === "REQUEST_CHANGES" || receipt.actual_event === "COMMENT";
   if (verdict.verdict === "APPROVE" && retrySoftenedApproval(receipt)) return true;
