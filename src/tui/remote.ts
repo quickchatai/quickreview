@@ -27,6 +27,10 @@ export interface RemoteResult {
   stdout: string;
   stderr: string;
   code: number | null;
+  /** The runner refused before running anything (no ssh host to run on, an
+   * empty argv): nothing was sent, so the failure is definite — unlike a
+   * timeout or a spawn error, whose `code` is null too. */
+  notRun?: true;
 }
 
 /** Runs `ssh <host> <argv…>`. Injectable — tests never spawn.
@@ -349,7 +353,13 @@ export const NO_SSH_HOST_STDERR =
 
 export const realSshRunner: SshRunner = (host, argv, opts) =>
   host.trim() === ""
-    ? Promise.resolve({ ok: false, stdout: "", stderr: NO_SSH_HOST_STDERR, code: null })
+    ? Promise.resolve({
+        ok: false,
+        stdout: "",
+        stderr: NO_SSH_HOST_STDERR,
+        code: null,
+        notRun: true,
+      })
     : runChild("ssh", ["-o", "BatchMode=yes", host, argv.map(shellQuote).join(" ")], opts);
 
 /**
@@ -364,7 +374,7 @@ export const realSshRunner: SshRunner = (host, argv, opts) =>
 export const realLocalCommandRunner: SshRunner = (_host, argv, opts) => {
   const [bin, ...rest] = argv;
   if (bin === undefined)
-    return Promise.resolve({ ok: false, stdout: "", stderr: "empty argv", code: null });
+    return Promise.resolve({ ok: false, stdout: "", stderr: "empty argv", code: null, notRun: true });
   return runChild(bin, rest, opts);
 };
 

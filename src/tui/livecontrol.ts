@@ -21,7 +21,13 @@ import type { Command, ControlCommandName } from "../commands.js";
 import type { TuiConfig } from "../config.js";
 import type { App } from "./app.js";
 import type { SshRunner } from "./remote.js";
-import { commandFileName, commandResultArgv, commandWriteArgv, resultReason } from "./unwedge.js";
+import {
+  commandFileName,
+  commandResultArgv,
+  commandWriteArgv,
+  commandWriteFailure,
+  resultReason,
+} from "./unwedge.js";
 import { resolveLayout } from "./layout.js";
 
 /** What a control asks for. `text` is the steer, follow-up or message body;
@@ -143,13 +149,10 @@ export class LiveControlSender implements ControlSender, CommandSender {
     });
     // A timed-out or dropped ssh (no exit code, or 255) may have published the
     // file already: it is read back from the daemon below, never called failed.
-    if (!write.ok && write.code !== null && write.code !== 255) {
-      const why = write.stderr.trim().split("\n").at(-1) ?? "";
-      return say(
-        "failed",
-        `✖ ${what} failed (write failed: ${resultReason(why, `exit ${write.code ?? "?"}`)})`,
-      );
-    }
+    // The write script's own refusal, or a runner that ran nothing (no ssh
+    // host), is definite — the one rule every command sender reads.
+    const failed = commandWriteFailure(write);
+    if (failed?.definite) return say("failed", `✖ ${what} failed (write failed: ${failed.reason})`);
     const deadline = this.now().getTime() + this.cfg.msg_timeout_s * 1000;
     let unreadable = false;
     while (this.now().getTime() < deadline) {
