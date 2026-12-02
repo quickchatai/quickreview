@@ -453,22 +453,29 @@ function processLocked(
     if (names.includes(basename(priorResult)) || existsSync(priorResult)) {
       if (!retryFailed || answeredState(priorResult) !== "failed") continue;
     }
-    let text: string;
+    let text: string | null = null;
+    let unreadable: string | null = null;
     try {
       text = readFileSync(join(dir, name), "utf8");
-    } catch {
-      continue; // mid-write or unreadable: the next pass sees it
+    } catch (err) {
+      // A request that vanished since the listing is gone; one that cannot be
+      // read (permissions, not a file) is answered "failed", not skipped
+      // forever: the operator's `qcr setup commit` retries it once fixed.
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
+      unreadable = String(err);
     }
-    const req = parseRequest(text);
+    const req = text === null ? null : parseRequest(text);
     const outcome =
-      typeof req === "string"
-        ? { state: "refused" as const, detail: req }
-        : req.id !== id
-          ? {
-              state: "refused" as const,
-              detail: `the request's id ${JSON.stringify(req.id)} is not its file's`,
-            }
-          : commitOne(req, configHome, git);
+      req === null
+        ? { state: "failed" as const, detail: `the request cannot be read: ${unreadable}` }
+        : typeof req === "string"
+          ? { state: "refused" as const, detail: req }
+          : req.id !== id
+            ? {
+                state: "refused" as const,
+                detail: `the request's id ${JSON.stringify(req.id)} is not its file's`,
+              }
+            : commitOne(req, configHome, git);
     const result: CommitResult = { id, at: clock().toISOString(), ...outcome };
     const target = join(stateHome, resultFile(id));
     mkdirSync(dirname(target), { recursive: true });
