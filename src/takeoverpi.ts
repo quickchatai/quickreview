@@ -70,7 +70,7 @@ import {
   toolIsolation,
   toolUidEnv,
 } from "@quickchatai/pi-quickreview/src/engine/tooluid.js";
-import type { TakeoverSpec } from "./takeover.js";
+import { takeoverSession, type TakeoverSpec } from "./takeover.js";
 
 /** The env names the pane's pi may inherit. Everything else is dropped. */
 export const TAKEOVER_ENV_ALLOW: readonly string[] = [
@@ -123,7 +123,7 @@ export function readTakeoverSpec(file: string): TakeoverSpec {
     !raw ||
     raw.v !== 1 ||
     typeof raw.pr !== "number" ||
-    raw.session !== `takeover-pr-${raw.pr}` ||
+    raw.session !== takeoverSession(raw.pr) ||
     typeof raw.session_file !== "string" ||
     typeof raw.agent_dir !== "string" ||
     (raw.login_dir !== undefined && typeof raw.login_dir !== "string") ||

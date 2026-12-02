@@ -40,22 +40,18 @@
 // Neutral by design (node builtins, the state store, the ipc capability module and
 // src/workerlease.ts): the daemon imports it without reaching src/engine/. The
 // pane's side (src/debugroundpi.ts) is the part that touches the login and pi.
-import { randomBytes } from "node:crypto";
 import {
   existsSync,
-  mkdirSync,
   readdirSync,
   readFileSync,
   unlinkSync,
-  writeFileSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { FINDING_CLUSTERS_ENTRY, extensionFile } from "./coreext.js";
 import { GITHUB_TOKEN_ENVS } from "@quickchatai/pi-quickreview/src/envstrip.js";
 import {
   type CapabilityStore,
   type LaunchFiles,
-  ensurePrivateDir,
   toolUidSplit,
   ipcEnv,
 } from "./ipc/capability.js";
@@ -65,7 +61,7 @@ import { sessionCommandMarker } from "@quickchatai/pi-quickreview/src/session-co
 import { findReviewerStub } from "@quickchatai/pi-quickreview/src/reviewerstub.js";
 import { verifiedPayload } from "./session-command-payload.js";
 import type { HostLeaseRow, SessionCommandRow, StateStore } from "./state.js";
-import { killHostPane, leaseLastActivity } from "./takeover.js";
+import { killHostPane, leaseLastActivity, writePrivateSpec } from "./takeover.js";
 import type { Tmux } from "./tmux.js";
 import {
   WorkerLeases,
@@ -652,13 +648,7 @@ export class DebugRoundManager {
   }
 
   private writeSpec(session: string, spec: DebugRoundSpec): string {
-    const dir = join(this.deps.runDir, "debug");
-    // The pane's pi runs as the tool uid and reaches its agent dir through here.
-    ensurePrivateDir(dir, { searchable: toolUidSplit() });
-    const file = join(dir, `${session}.${randomBytes(6).toString("hex")}.spec.json`);
-    mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(file, `${JSON.stringify(spec)}\n`, { mode: 0o600 });
-    return file;
+    return writePrivateSpec(join(this.deps.runDir, "debug"), session, spec);
   }
 
   // ---- release ---------------------------------------------------------------
