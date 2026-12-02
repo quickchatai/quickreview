@@ -160,7 +160,14 @@ class LogState {
     for (const e of events) {
       if (e.seq <= this.lastSeq) continue; // a re-read of what was seen
       this.lastSeq = e.seq;
-      this.one(e);
+      // The envelope was checked on read, the body was not. The read has
+      // already moved past this batch, so a throw would lose the rest of it
+      // for good: a body this cannot take is named and skipped instead.
+      try {
+        this.one(e);
+      } catch {
+        this.push(`${e.at.slice(11, 19)}  (unreadable ${e.type} event #${e.seq} skipped)`, "dim");
+      }
     }
     if (events.length > 0) {
       if (this.rows.length > MAX_ROWS) dropped = this.rows.splice(0, this.rows.length - MAX_ROWS);

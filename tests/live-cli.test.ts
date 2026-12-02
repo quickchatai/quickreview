@@ -4,7 +4,13 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { newRenderState, renderLiveEvent, runLive, type LiveCliDeps } from "../src/livecli.js";
+import {
+  flushLiveRender,
+  newRenderState,
+  renderLiveEvent,
+  runLive,
+  type LiveCliDeps,
+} from "../src/livecli.js";
 import { liveRoundDir } from "@quickchatai/pi-quickreview/src/live/events.js";
 import { createLiveWriter } from "@quickchatai/pi-quickreview/src/live/writer.js";
 import { runDetachedVerb, type DetachDeps } from "../src/reviewdetach.js";
@@ -258,9 +264,9 @@ describe("renderLiveEvent", () => {
     const state = newRenderState();
     const at1 = (e: object) => ({ v: 1 as const, seq: 1, at, ...e }) as never;
     renderLiveEvent(at1({ type: "message_start", role: "assistant" }), state);
+    // A line is printed once it ends: "there" may go on in the next delta.
     expect(renderLiveEvent(at1({ type: "message_delta", text: "hello\nthere" }), state)).toEqual([
       "    hello",
-      "    there",
     ]);
     expect(
       renderLiveEvent(
@@ -273,12 +279,93 @@ describe("renderLiveEvent", () => {
         }),
         state,
       ),
-    ).toEqual(["10:00:00  assistant stop · $0.2500"]);
+    ).toEqual(["    there", "10:00:00  assistant stop · $0.2500"]);
     // a message that never streamed (a process runtime) prints its text at the end
     renderLiveEvent(at1({ type: "message_start", role: "assistant" }), state);
     expect(
       renderLiveEvent(at1({ type: "message_end", role: "assistant", text: "whole" }), state),
     ).toEqual(["    whole"]);
+  });
+});
+
+describe("renderLiveEvent — the transcript reads as the assistant wrote it", () => {
+  const at = "2026-10-01T10:00:00.000Z";
+  const ev = (seq: number, e: object) => ({ v: 1 as const, seq, at, ...e }) as never;
+
+  // The writer coalesces deltas on a ~250 ms timer, so a delta can end
+  // mid-word. MUTATION: print every delta's last piece as a line of its own
+  // in renderLiveEvent — this fails.
+  it("a line split across streamed deltas prints whole, and is flushed before the next event", () => {
+    const state = newRenderState();
+    const out = [
+      ev(1, { type: "message_start", role: "assistant" }),
+      ev(2, { type: "message_delta", text: "reading src/li" }),
+      ev(3, { type: "message_delta", text: "vecli.ts now\nthen the te" }),
+      ev(4, { type: "message_delta", text: "sts" }),
+      ev(5, { type: "tool_start", id: "t", tool: "read", preview: "tests/x.ts" }),
+      ev(6, { type: "message_end", role: "assistant", stop_reason: "toolUse" }),
+    ].flatMap((e) => renderLiveEvent(e, state));
+    expect(out).toEqual([
+      "    reading src/livecli.ts now",
+      "    then the tests",
+      "10:00:00  tool read tests/x.ts",
+      "10:00:00  assistant toolUse",
+    ]);
+    // What a log ends on mid-line is still shown.
+    const tail = newRenderState();
+    renderLiveEvent(ev(1, { type: "message_delta", text: "cut off" }), tail);
+    expect(flushLiveRender(tail)).toEqual(["    cut off"]);
+    expect(flushLiveRender(tail)).toEqual([]);
+  });
+
+  // pi stamps a cost of 0 on a call of a model it has no price for (src/usage.ts
+  // addLineUsage): tokens at $0 are unknown spend, never free.
+  // MUTATION: print `$${cost.toFixed(4)}` for every usage in renderLiveEvent — this fails.
+  it("an unpriced assistant call reads as unknown spend, never $0.0000", () => {
+    const end = (usage: object) =>
+      renderLiveEvent(
+        ev(1, { type: "message_end", role: "assistant", stop_reason: "stop", usage }),
+        newRenderState(),
+      );
+    expect(end({ input: 900, output: 40, cache_read: 0, cost_usd: 0 })).toEqual([
+      "10:00:00  assistant stop · cost unknown (unpriced)",
+    ]);
+    expect(end({ input: 900, output: 40, cache_read: 0, cost_usd: 0.0123 })).toEqual([
+      "10:00:00  assistant stop · $0.0123",
+    ]);
+    // No tokens, no spend: a zero that is a real zero.
+    expect(end({ input: 0, output: 0, cache_read: 0, cost_usd: 0 })).toEqual([
+      "10:00:00  assistant stop · $0.0000",
+    ]);
+  });
+
+  // isEvent checks only the envelope (v, seq, at, type): a body may still be
+  // malformed. MUTATION: drop the try/catch around renderEvent in
+  // renderLiveEvent — this fails.
+  it("a malformed event body is named and skipped; the rest of the log still reads", async () => {
+    const home = join(tmp, `malformed${n++}`);
+    const dir = liveRoundDir(home, "review-m", 1);
+    mkdirSync(dir, { recursive: true });
+    const events = [
+      { seq: 1, type: "agent_start" },
+      { seq: 2, type: "tool_update", id: "t", tool: "lens", n: 1 },
+      { seq: 3, type: "queue_update" },
+      { seq: 4, type: "message_end", role: "assistant", usage: { cost_usd: "x" } },
+      { seq: 5, type: "agent_settled", aborted: false },
+    ];
+    writeFileSync(
+      join(dir, "main.jsonl"),
+      events.map((e) => `${JSON.stringify({ v: 1, at, ...e })}\n`).join(""),
+    );
+    const { deps, lines } = cliDeps(home);
+    expect(await runLive([dir], false, deps)).toBe(0);
+    expect(lines).toEqual([
+      "10:00:00  agent started",
+      "10:00:00  (unreadable tool_update event #2 skipped)",
+      "10:00:00  (unreadable queue_update event #3 skipped)",
+      "10:00:00  (unreadable message_end event #4 skipped)",
+      "10:00:00  agent settled",
+    ]);
   });
 });
 
