@@ -55,7 +55,10 @@ import {
   takeoverPlanFor,
   type TakeoverPlan,
 } from "./takeover.js";
-import { renderConversationSystemPrompt } from "@quickchatai/pi-quickreview/src/templates.js";
+import {
+  promptTitle,
+  renderConversationSystemPrompt,
+} from "@quickchatai/pi-quickreview/src/templates.js";
 import { HeldWakeHandoff } from "./wakes.js";
 import { WorkerSessionHost } from "./worker-session-host.js";
 import { workerOperatorControl } from "./workercontrol.js";
@@ -180,7 +183,8 @@ export function buildWorkerWorld(o: WorkerWorldOptions): WorkerWorld {
   const workerEnvFor = (row: SessionCommandRow, worktree: string, title: string) => {
     const extra: Record<string, string> = {
       QCR_PR: String(row.pr),
-      QCR_PR_META: `PR #${row.pr} — ${title} (worktree ${worktree})`,
+      // The title is the author's: quoted on one line, as in every daemon prompt.
+      QCR_PR_META: `PR #${row.pr} — "${promptTitle(title)}" (worktree ${worktree})`,
       QCR_WORKTREE: worktree,
       // A raw tier that could not be created leaves the session memory-less, as on tmux.
       ...(rawMissing.has(row.pr) ? { QCR_OV_SESSION_ID: "", OPENVIKING_SESSION_ID: "" } : {}),
@@ -421,6 +425,7 @@ export function buildWorkerWorld(o: WorkerWorldOptions): WorkerWorld {
     store,
     supervisor,
     debugRounds: debug,
+    takeover,
     ...(o.ovSessions ? { ovSessions: o.ovSessions } : {}),
     onRawTier: (pr, ready) => {
       if (ready) rawMissing.delete(pr);
@@ -497,6 +502,13 @@ export function buildWorkerWorld(o: WorkerWorldOptions): WorkerWorld {
       takeover.stopTimer();
       debug.stopTimer();
       await supervisor.stop();
+      // The capability of an operator's pi dies with this server: its lease is ended and its
+      // pane stopped now, as the next start would (a worker's end is the supervisor's, above).
+      for (const [what, reap] of [
+        ["takeover", () => takeover.recover()],
+        ["debug", () => debug.recover()],
+      ] as const)
+        await reap().catch((err) => log(`workers: ${what} leases not reaped at shutdown`, err));
       await server.stop();
       launchFiles.dispose();
     },

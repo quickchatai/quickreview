@@ -173,6 +173,18 @@ export function reviewedHeadRef(pr: number, sha: string): string {
   return `${reviewedHeadPrefix(pr)}${sha.slice(0, 12).toLowerCase()}`;
 }
 
+/** Whether `name` is a branch name git itself accepts (`git check-ref-format`),
+ * so the names a PR can target all are: only what could not be a ref, or could
+ * read as an option, is refused. */
+export function isPlainBranchName(name: string): boolean {
+  if (name.length === 0 || name.length > 255) return false;
+  if (name.startsWith("-") || name === "@") return false;
+  if (/[\u0000-\u0020\u007f~^:?*[\\]/.test(name)) return false;
+  if (name.includes("..") || name.includes("@{") || name.includes("//")) return false;
+  if (name.endsWith("/") || name.endsWith(".")) return false;
+  return !name.split("/").some((part) => part.startsWith(".") || part.endsWith(".lock"));
+}
+
 /** The commits `git blame --porcelain` attributes lines to (each line's
  * header carries the full sha). */
 export function parseBlameShas(porcelain: string): Set<string> {
@@ -180,6 +192,17 @@ export function parseBlameShas(porcelain: string): Set<string> {
   for (const line of porcelain.split("\n")) {
     const m = /^([0-9a-f]{40}) \d+ \d+(?: \d+)?$/.exec(line);
     if (m) out.add(m[1]!);
+  }
+  return out;
+}
+
+/** `git blame --porcelain`'s attribution line by line: the final line number
+ * (in the blamed file) to the commit it is attributed to. */
+export function parseBlameLines(porcelain: string): Map<number, string> {
+  const out = new Map<number, string>();
+  for (const line of porcelain.split("\n")) {
+    const m = /^([0-9a-f]{40}) \d+ (\d+)(?: \d+)?$/.exec(line);
+    if (m) out.set(Number(m[2]), m[1]!);
   }
   return out;
 }
@@ -477,6 +500,11 @@ export class WorktreeManager {
     // anchored `/<name>/` rule describes.
     if (resolve(dirname(this.basePath)) === resolve(this.root))
       ensureLocallyIgnored(this.root, basename(this.basePath));
+    // A clone in flight has its `.git` before it has its tree: a caller that
+    // arrives meanwhile waits for it, whatever the directory already shows.
+    const key = resolve(this.basePath);
+    const inFlight = BASE_CLONES.get(key);
+    if (inFlight) return inFlight;
     if (existsSync(join(this.basePath, ".git"))) {
       if (!this.originChecked) {
         await this.retargetOrigin();
@@ -484,9 +512,6 @@ export class WorktreeManager {
       }
       return this.basePath;
     }
-    const key = resolve(this.basePath);
-    const inFlight = BASE_CLONES.get(key);
-    if (inFlight) return inFlight;
     const clone = this.cloneBase().finally(() => BASE_CLONES.delete(key));
     BASE_CLONES.set(key, clone);
     return clone;
@@ -721,7 +746,12 @@ export class WorktreeManager {
       const gone = await this.fetchMissing([from, to], pr);
       if (gone.length)
         return { files: [], degraded: true, reason: `not in the clone: ${gone.join(", ")}` };
-      const merges = (await this.git(["rev-list", "--merges", `${from}..${to}`])).stdout
+      // The PR's own merges only: the first-parent chain of `to`. A merge of the
+      // base branch brings the base's history in by its second parent, and a
+      // conflict resolved there was resolved upstream, not in this push.
+      const merges = (
+        await this.git(["rev-list", "--merges", "--first-parent", `${from}..${to}`])
+      ).stdout
         .split("\n")
         .map((l) => l.trim())
         .filter(Boolean);
@@ -739,17 +769,28 @@ export class WorktreeManager {
           continue;
         }
         // merge-tree exits 1 on conflicts while still printing the tree oid —
-        // run unchecked and read the first line.
-        const mt = await this.run("git", ["merge-tree", "--write-tree", parents[0]!, parents[1]!], {
-          cwd: this.basePath,
-        });
-        const tree = (mt.stdout.split("\n")[0] ?? "").trim();
+        // run unchecked. `-z --name-only`: the tree oid, then each conflicted
+        // path, NUL-terminated, then an empty field and git's messages.
+        const mt = await this.run(
+          "git",
+          ["merge-tree", "--write-tree", "-z", "--name-only", parents[0]!, parents[1]!],
+          { cwd: this.basePath },
+        );
+        const fields = mt.stdout.split("\0");
+        const tree = (fields[0] ?? "").trim();
         if (!/^[0-9a-f]{40,64}$/.test(tree))
           return {
             files: [...files],
             degraded: true,
             reason: `merge-tree gave no tree for ${m} (exit ${mt.code}): ${mt.stderr.trim().slice(0, 200)}`,
           };
+        // A path git itself could not merge is a hand resolution whatever the
+        // author committed: one that equals the provisional tree (the conflict
+        // markers kept, say) differs from nothing below.
+        for (const f of fields.slice(1)) {
+          if (f === "") break;
+          files.add(f);
+        }
         // NUL-separated: the names GitHub reports, never git's quoted display.
         const diff = await this.git(["diff", "-z", "--name-only", tree, `${m}^{tree}`]);
         for (const f of diff.stdout.split("\0").filter(Boolean)) files.add(f);
@@ -905,11 +946,11 @@ export class WorktreeManager {
    */
   async introducedBetween(sha: string, from: string, to: string): Promise<boolean | null> {
     if (!SHA_RE.test(sha) || !SHA_RE.test(from) || !SHA_RE.test(to)) return null;
-    const key = `${sha.toLowerCase()}\0${from}\0${to}`;
-    const known = this.betweenMemo.get(key);
-    if (known !== undefined) return known;
     try {
       for (const c of [from, to]) if (!(await this.present(c))) return null;
+      // Resolved on every call, memoised by the commit it names: an
+      // abbreviation that a later fetch made ambiguous must answer unknown
+      // again, never from a cache of what it once meant.
       const resolved = await this.run(
         "git",
         ["rev-parse", "--verify", "--quiet", `${sha}^{commit}`],
@@ -918,6 +959,9 @@ export class WorktreeManager {
       if (resolved.code !== 0) return null;
       const commit = resolved.stdout.trim();
       if (!SHA_RE.test(commit)) return null;
+      const key = `${commit.toLowerCase()}\0${from}\0${to}`;
+      const known = this.betweenMemo.get(key);
+      if (known !== undefined) return known;
       const inTo = await this.isAncestor(commit, to);
       if (inTo === null) return null;
       let answer = false;
@@ -956,12 +1000,7 @@ export class WorktreeManager {
   }): Promise<PostMergeScan | null> {
     const mergedMs = Date.parse(q.mergedAt);
     if (!Number.isInteger(q.pr) || q.pr <= 0 || !Number.isFinite(mergedMs)) return null;
-    if (
-      !/^[A-Za-z0-9._/-]+$/.test(q.baseRef) ||
-      q.baseRef.startsWith("-") ||
-      q.baseRef.includes("..")
-    )
-      return null;
+    if (!isPlainBranchName(q.baseRef)) return null;
     const ref = this.baseRef(q.baseRef);
     const day = 86_400_000;
     try {
@@ -1094,11 +1133,13 @@ export class WorktreeManager {
               scan.unread = true;
               continue;
             }
-            const shas = parseBlameShas(blame.stdout);
-            if ([...shas].some((sha) => prCommits.has(sha))) {
-              lo = Math.min(lo, h.old_start);
-              hi = Math.max(hi, end);
-            }
+            // Only the lines blame gives to the PR: a hunk that also spans
+            // lines of other commits is not wholly the PR's.
+            for (const [n, sha] of parseBlameLines(blame.stdout))
+              if (n >= h.old_start && n <= end && prCommits.has(sha)) {
+                lo = Math.min(lo, n);
+                hi = Math.max(hi, n);
+              }
           }
           if (lo !== Infinity)
             scan.touches.push({
@@ -1268,7 +1309,12 @@ export class WorktreeManager {
       });
     const path = this.worktreePath(pr);
     if (existsSync(path)) {
-      await this.run("git", ["worktree", "remove", "--force", path], { cwd: this.basePath });
+      // Twice `--force`: a locked worktree (a crashed `git worktree add`, an
+      // operator's lock) is removed only then, and a registration left locked
+      // is one `worktree prune` skips and the directory sweep cannot see.
+      await this.run("git", ["worktree", "remove", "--force", "--force", path], {
+        cwd: this.basePath,
+      });
       // Registry drift (or a path git never knew about): make sure it is gone.
       rmSync(path, { recursive: true, force: true });
     }

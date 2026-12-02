@@ -2950,11 +2950,10 @@ export class VerdictWatcher {
             round_no: work.round_no,
           });
         } else if ((await this.deliverEscalations(parsed.verdict)) === "deferred") {
-          // A later round of the PR evaluates its own facts: this one is
-          // answered by it. Otherwise the evaluation is owed again later.
-          const later = this.deps.store
-            .roundsFor(work.pr)
-            .some((r) => r.round_no > work.round_no && r.backfilled !== 1);
+          // A later round answers this one only with an evaluation of its own
+          // (round work, queued after the await above, perhaps): a round that
+          // merely exists may never get one (a head move, a cancel).
+          const later = laterRoundWork(this.deps.store, "escalations", work.pr, work.round_no);
           if (!later) {
             const due = new Date(this.now().getTime() + ESCALATION_FACTS_RETRY_MS);
             deferRoundWork(this.deps.store, work.key, due.toISOString());

@@ -21,6 +21,7 @@ import type { Ecosystem } from "../ecosystem.js";
 import type { PrFileEntry } from "../githubcore.js";
 import { CONTEXT_PACK_FILE } from "../contextpack.js";
 import type { RoundMemory } from "../memoryport.js";
+import { promptTitle } from "../codespan.js";
 import { DEFAULT_POSTING_POLICY, isDefaultPosting } from "../postingpolicy.js";
 import {
   modelErrorKind,
@@ -358,7 +359,7 @@ export function prepareRound(
       QCR_SANDBOX_ROOT: root,
       QCR_SESSION_NAME: sessionName,
       QCR_PR: String(i.target.number),
-      QCR_PR_META: `PR #${i.target.number} — ${i.target.title ?? i.target.repo} (worktree ${tree})`,
+      QCR_PR_META: `PR #${i.target.number} — "${promptTitle(i.target.title ?? i.target.repo)}" (worktree ${tree})`,
       QCR_WORKTREE: tree,
       QCR_LEDGER_FILE: join(outDir, "ledger.md"),
       QCR_PI_VERSION: cfg.pi.version,
