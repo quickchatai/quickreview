@@ -8470,6 +8470,16 @@ export class StateStore {
     })();
   }
 
+  /** The items of a kind charged since `sinceIso`, with their ref once settled. */
+  recentFiledItems(
+    kind: "improvement_pr" | "issue",
+    sinceIso: string,
+  ): Array<{ title: string; ref: string | null }> {
+    return this.db
+      .prepare("SELECT title, ref FROM filed_items WHERE kind = ? AND filed_at >= ?")
+      .all(kind, sinceIso) as Array<{ title: string; ref: string | null }>;
+  }
+
   filedSince(kind: "improvement_pr" | "issue", sinceIso: string): number {
     return (
       this.db

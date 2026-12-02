@@ -506,6 +506,40 @@ export function renderImprovementHandoffSection(base: string): string {
  * queue, so without this two overlapping filings both read the last slot as
  * free. A failing filing never wedges the next: the chain swallows it.
  */
+type FilingKind = "improvement_pr" | "issue";
+
+/** The durable receipt protocol both filings share: charge a slot before the
+ * request, settle it with the outcome, free it on a definite refusal. */
+function reserveSlot(
+  ctx: { store: StateStore },
+  key: string | undefined,
+  kind: FilingKind,
+  title: string,
+  branch: string | null,
+): number {
+  return key
+    ? ctx.store.reserveFiling(key, kind, title, branch)
+    : ctx.store.recordFiledItem(kind, title, branch);
+}
+function releaseSlot(ctx: { store: StateStore }, key: string | undefined, slot: number): void {
+  if (key) ctx.store.releaseFiling(key, slot);
+  else ctx.store.releaseFiledItem(slot);
+}
+function settleSlot(
+  ctx: { store: StateStore },
+  key: string | undefined,
+  slot: number,
+  ref: string | null,
+  outcome: FileOutcome,
+): void {
+  if (key) ctx.store.settleFiling(key, slot, ref, outcome);
+  else ctx.store.settleFiledItem(slot, ref);
+}
+/** A creation GitHub reported as executed must carry a positive integer number. */
+function creationReceiptInvalid(executed: boolean, n: number): boolean {
+  return executed && (!Number.isSafeInteger(n) || n <= 0);
+}
+
 const filingChains = new Map<"improvement_pr" | "issue", Promise<unknown>>();
 function oneFilingAtATime<T>(kind: "improvement_pr" | "issue", fn: () => Promise<T>): Promise<T> {
   const next = (filingChains.get(kind) ?? Promise.resolve()).then(fn, fn);
@@ -529,6 +563,27 @@ export function fileImprovementPr(
   ctx: ImprovementContext,
 ): Promise<FileOutcome> {
   return oneFilingAtATime("improvement_pr", () => fileImprovementPrNow(payload, ctx));
+}
+
+/** Label a filed improvement PR; a failure is logged, never thrown. Adding a
+ * label is idempotent, so a replay of a completed filing may repeat it. */
+async function labelImprovementPr(
+  ctx: ImprovementContext,
+  number: number,
+  branch: string,
+): Promise<string | undefined> {
+  try {
+    await ctx.adapter.addLabel(number, ctx.cfg.github.improvement_label);
+    return undefined;
+  } catch (err) {
+    const message = (err as Error).message;
+    ctx.store.logEvent("improvement_pr_label_failed", number > 0 ? number : null, {
+      branch,
+      label: ctx.cfg.github.improvement_label,
+      error: message,
+    });
+    return message;
+  }
 }
 
 async function fileImprovementPrNow(
@@ -573,8 +628,14 @@ async function fileImprovementPrNow(
   const marker = deliveryKey ? `<!-- qcr-filing:${deliveryKey} -->` : undefined;
   if (deliveryKey) {
     const receipt = ctx.store.filingReceipt(deliveryKey);
-    if (receipt?.result !== undefined && receipt.result !== null)
-      return JSON.parse(receipt.result) as FileOutcome;
+    if (receipt?.result !== undefined && receipt.result !== null) {
+      const done = JSON.parse(receipt.result) as FileOutcome;
+      // A crash between settling and labeling left the PR unlabeled: finish it.
+      const pr = (done as { pr?: unknown }).pr;
+      if (done.ok && typeof pr === "number" && pr > 0 && done.dry_run !== true)
+        await labelImprovementPr(ctx, pr, botBranch);
+      return done;
+    }
     if (receipt) {
       try {
         const number = await ctx.adapter.findFiledItem("improvement_pr", marker!, {
@@ -591,15 +652,7 @@ async function fileImprovementPrNow(
           };
           ctx.store.settleFiling(deliveryKey, receipt.slot, `#${number}`, outcome);
           // The lost-response creation never reached its label step.
-          try {
-            await ctx.adapter.addLabel(number, ctx.cfg.github.improvement_label);
-          } catch (err) {
-            ctx.store.logEvent("improvement_pr_label_failed", number, {
-              branch: botBranch,
-              label: ctx.cfg.github.improvement_label,
-              error: (err as Error).message,
-            });
-          }
+          await labelImprovementPr(ctx, number, botBranch);
           return outcome;
         }
       } catch (err) {
@@ -693,9 +746,7 @@ async function fileImprovementPrNow(
     // daemon that dies while GitHub creates the PR still has it spent; only a
     // definite refusal frees it. A label failure after the creation is a
     // warning on a real filing, never a rejection that frees the slot.
-    const slot = deliveryKey
-      ? ctx.store.reserveFiling(deliveryKey, "improvement_pr", payload.title, botBranch)
-      : ctx.store.recordFiledItem("improvement_pr", payload.title, botBranch);
+    const slot = reserveSlot(ctx, deliveryKey, "improvement_pr", payload.title, botBranch);
     let pull: Awaited<ReturnType<GitHubAdapter["createPull"]>>;
     try {
       pull = await ctx.adapter.createPull(
@@ -706,8 +757,7 @@ async function fileImprovementPrNow(
       );
     } catch (err) {
       if (!creationMayHaveHappened(err)) {
-        if (deliveryKey) ctx.store.releaseFiling(deliveryKey, slot);
-        else ctx.store.releaseFiledItem(slot);
+        releaseSlot(ctx, deliveryKey, slot);
         throw err;
       }
       return reject(
@@ -716,12 +766,11 @@ async function fileImprovementPrNow(
       );
     }
     if (pull.blocked) {
-      if (deliveryKey) ctx.store.releaseFiling(deliveryKey, slot);
-      else ctx.store.releaseFiledItem(slot);
+      releaseSlot(ctx, deliveryKey, slot);
       return reject(`gate refused create_pull: ${pull.blocked}`, { branch: botBranch });
     }
     const prNumber = (pull.response as { number?: number } | undefined)?.number ?? 0;
-    if (pull.executed && (!Number.isSafeInteger(prNumber) || prNumber <= 0))
+    if (creationReceiptInvalid(pull.executed, prNumber))
       return reject(
         "create_pull outcome unknown — no valid creation receipt, cap slot stays charged",
         { branch: botBranch },
@@ -736,19 +785,8 @@ async function fileImprovementPrNow(
       pr: prNumber > 0 ? prNumber : null,
       dry_run: ctx.gate.isDryRun,
     };
-    if (deliveryKey) ctx.store.settleFiling(deliveryKey, slot, ref, creationOutcome);
-    else ctx.store.settleFiledItem(slot, ref);
-    let labelWarning: string | undefined;
-    try {
-      await ctx.adapter.addLabel(prNumber, ctx.cfg.github.improvement_label);
-    } catch (err) {
-      labelWarning = (err as Error).message;
-      ctx.store.logEvent("improvement_pr_label_failed", prNumber > 0 ? prNumber : null, {
-        branch: botBranch,
-        label: ctx.cfg.github.improvement_label,
-        error: labelWarning,
-      });
-    }
+    settleSlot(ctx, deliveryKey, slot, ref, creationOutcome);
+    const labelWarning = await labelImprovementPr(ctx, prNumber, botBranch);
 
     ctx.store.logEvent("improvement_pr_filed", prNumber > 0 ? prNumber : null, {
       slug: payload.slug,
@@ -854,10 +892,19 @@ async function fileIssueNow(payload: IssuePayload, ctx: IssueContext): Promise<F
   } catch (err) {
     return reject(`dedup lookup failed: ${(err as Error).message}`);
   }
+  // GitHub search lags a fresh creation: also compare against issues this
+  // daemon filed itself in the last day (their slots are charged before the
+  // request, so an in-flight or just-created twin is visible here).
+  const known = new Set(open.map((i) => i.number));
+  for (const row of ctx.store.recentFiledItems("issue", daysAgoIso(now, 1))) {
+    const n = row.ref?.startsWith("#") ? Number(row.ref.slice(1)) : 0;
+    if (n > 0 && known.has(n)) continue;
+    open.push({ number: n, title: row.title });
+  }
   const dup = findDuplicateIssue(payload.title, open);
   if (dup) {
     return reject(
-      `duplicate of open issue #${dup.number} "${dup.title}" (similarity ${dup.score.toFixed(2)})`,
+      `duplicate of ${dup.number > 0 ? "open issue #" + dup.number : "a just-filed issue"} "${dup.title}" (similarity ${dup.score.toFixed(2)})`,
       {
         duplicate_of: dup.number,
       },
@@ -866,9 +913,7 @@ async function fileIssueNow(payload: IssuePayload, ctx: IssueContext): Promise<F
 
   // Charged before the request, as for an improvement PR: a daemon that dies
   // while GitHub creates the issue still has the slot spent.
-  const slot = deliveryKey
-    ? ctx.store.reserveFiling(deliveryKey, "issue", payload.title, null)
-    : ctx.store.recordFiledItem("issue", payload.title, null);
+  const slot = reserveSlot(ctx, deliveryKey, "issue", payload.title, null);
   let result: Awaited<ReturnType<GitHubAdapter["createIssue"]>>;
   try {
     result = await ctx.adapter.createIssue(
@@ -879,19 +924,17 @@ async function fileIssueNow(payload: IssuePayload, ctx: IssueContext): Promise<F
   } catch (err) {
     const message = (err as Error).message;
     if (!creationMayHaveHappened(err)) {
-      if (deliveryKey) ctx.store.releaseFiling(deliveryKey, slot);
-      else ctx.store.releaseFiledItem(slot);
+      releaseSlot(ctx, deliveryKey, slot);
       return reject(`create_issue refused: ${message}`);
     }
     return reject(`create_issue outcome unknown — the cap slot stays charged: ${message}`);
   }
   if (result.blocked) {
-    if (deliveryKey) ctx.store.releaseFiling(deliveryKey, slot);
-    else ctx.store.releaseFiledItem(slot);
+    releaseSlot(ctx, deliveryKey, slot);
     return reject(`gate refused create_issue: ${result.blocked}`);
   }
   const issueNumber = (result.response as { number?: number } | undefined)?.number ?? 0;
-  if (result.executed && (!Number.isSafeInteger(issueNumber) || issueNumber <= 0))
+  if (creationReceiptInvalid(result.executed, issueNumber))
     return reject(
       "create_issue outcome unknown — no valid creation receipt, cap slot stays charged",
     );
@@ -902,8 +945,7 @@ async function fileIssueNow(payload: IssuePayload, ctx: IssueContext): Promise<F
     pr,
     dry_run: ctx.gate.isDryRun,
   };
-  if (deliveryKey) ctx.store.settleFiling(deliveryKey, slot, ref, outcome);
-  else ctx.store.settleFiledItem(slot, ref);
+  settleSlot(ctx, deliveryKey, slot, ref, outcome);
   ctx.store.logEvent("issue_filed", pr, {
     title: payload.title,
     issue: issueNumber || null,

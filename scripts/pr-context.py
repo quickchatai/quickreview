@@ -71,8 +71,8 @@ def main():
         with opener.open(req, timeout=60) as response:
             return json.load(response)
 
-    # The one query text, shared with the daemon (src/ghread.ts GH_READ_QUERIES).
-    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "pr-context.graphql"), encoding="utf-8") as fh:
+    # one text, shared with src/ghread.ts (scripts/gh-queries/)
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "gh-queries", "pr-context.graphql"), encoding="utf-8") as fh:
         query = fh.read()
     variables = {"owner": owner, "name": name, "number": int(number), "filesCursor": None, "threadsCursor": None}
     active = {"files": "filesCursor", "reviewThreads": "threadsCursor"}

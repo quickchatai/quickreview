@@ -22,45 +22,33 @@
 // (a job log keeps its tail). Nothing here writes, and nothing goes near the
 // MutationGate: there is no mutation to gate.
 import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { packageRootFrom } from "@quickchatai/pi-quickreview/src/assetroot.js";
+import { join } from "node:path";
+import { sandboxRoot } from "./config.js";
 import type { RawReadAnswer, RawReadOptions } from "./github.js";
 import type { OpHandler, RequestContext } from "./ipc/server.js";
 import { GH_READ_OP, IpcError } from "./ipc/protocol.js";
 
 export { GH_READ_OP };
 
-/** The pr-context query, read from the one file scripts/pr-context.py reads too
- * (scripts/pr-context.graphql), so the two never drift. */
-const PR_CONTEXT_QUERY = readFileSync(
-  join(
-    packageRootFrom(dirname(fileURLToPath(import.meta.url)), "app package root"),
-    "scripts",
-    "pr-context.graphql",
-  ),
-  "utf8",
-).trim();
-
 /** The most of a body a read hands back, and of a job log's tail. */
 export const GH_READ_MAX_BYTES = 4 * 1024 * 1024;
 export const GH_READ_LOG_TAIL_BYTES = 512 * 1024;
 
+/** One query's text: scripts/gh-queries/<name>.graphql, the single source the
+ * scripts also read on a host without the daemon. */
+function queryText(name: string): string {
+  return readFileSync(join(sandboxRoot(), "scripts", "gh-queries", `${name}.graphql`), "utf8");
+}
+
 /** The GraphQL reads the helpers make, by name: the query text and the
- * variables it declares beside `$owner`/`$name` (which are the repo's). Each
- * text is the script's own, byte for byte where the script still carries it for
- * a host without the daemon (tests/gh-read.test.ts holds the two equal). */
+ * variables it declares beside `$owner`/`$name` (which are the repo's). */
 export const GH_READ_QUERIES = {
   "pr-threads": {
-    text: `query($owner:String!,$name:String!,$number:Int!,$after:String){
-  repository(owner:$owner,name:$name){ pullRequest(number:$number){
-    reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor}
-      nodes{id isResolved isOutdated path line
-        comments(first:100){totalCount nodes{databaseId author{login} body}}}}}}}`,
+    text: queryText("pr-threads"),
     cursors: ["after"],
   },
   "pr-context": {
-    text: PR_CONTEXT_QUERY,
+    text: queryText("pr-context"),
     cursors: ["filesCursor", "threadsCursor"],
   },
 } as const satisfies Record<string, { text: string; cursors: readonly string[] }>;
