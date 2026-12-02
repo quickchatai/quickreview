@@ -193,6 +193,19 @@ export function renderSlackValues(values) {
   return lines.join("\n");
 }
 
+/** Default Slack token file names — src/config.ts's [slack] defaults. */
+export const DEFAULT_BOT_TOKEN_FILE = "slack_bot_token";
+export const DEFAULT_APP_TOKEN_FILE = "slack_app_token";
+
+/** The one quoted-scalar grammar: a double- or single-quoted value (captures 1/2). */
+const QUOTED_VALUE = `(?:"([^"]*)"|'([^']*)')`;
+
+/** The quoted value of `key = "…"` in a section body, or "" when absent. */
+function scalarIn(body, key) {
+  const m = body.match(new RegExp(`^\\s*${key}\\s*=\\s*${QUOTED_VALUE}`, "m"));
+  return m ? (m[1] ?? m[2]) : "";
+}
+
 /**
  * Read back the [slack] scalars + users map from config.toml text (no TOML dep).
  * `legacy_owner_slack_id` is the owner's Slack id resolved as the daemon resolves it:
@@ -203,10 +216,6 @@ export function renderSlackValues(values) {
 export function readSlackValues(text) {
   const section = sliceSection(String(text ?? ""), "[slack]");
   const ownerSection = sliceSection(String(text ?? ""), "[owner]");
-  const scalarIn = (body, key) => {
-    const m = body.match(new RegExp(`^\\s*${key}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, "m"));
-    return m ? (m[1] ?? m[2]) : "";
-  };
   const scalar = (key) => scalarIn(section.body, key);
   const ownerId = scalarIn(ownerSection.body, "slack_id").trim();
   const legacyId = scalar("legacy_owner_slack_id").trim();
@@ -532,8 +541,7 @@ export function expandHome(p, home = homedir()) {
  * written — "" when unset, which leaves the choice to the install locator. */
 export function readSecretsDir(text) {
   const gh = sliceSection(String(text ?? ""), "[github]");
-  const m = gh.body.match(/^\s*secrets_dir\s*=\s*(?:"([^"]*)"|'([^']*)')/m);
-  return m ? (m[1] ?? m[2]) : "";
+  return scalarIn(gh.body, "secrets_dir");
 }
 
 /**
@@ -545,13 +553,12 @@ export function readSecretsDir(text) {
 export function slackTokenPaths(text, secretsDir, home = homedir()) {
   const section = sliceSection(String(text ?? ""), "[slack]");
   const pathOf = (key, fallback) => {
-    const m = section.body.match(new RegExp(`^\\s*${key}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, "m"));
-    const name = expandHome(m ? (m[1] ?? m[2]) : fallback, home);
+    const name = expandHome(scalarIn(section.body, key) || fallback, home);
     return isAbsolute(name) ? name : join(secretsDir, name);
   };
   return {
-    bot: pathOf("bot_token_file", "slack_bot_token"),
-    app: pathOf("app_token_file", "slack_app_token"),
+    bot: pathOf("bot_token_file", DEFAULT_BOT_TOKEN_FILE),
+    app: pathOf("app_token_file", DEFAULT_APP_TOKEN_FILE),
   };
 }
 
