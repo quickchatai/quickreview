@@ -23,6 +23,7 @@ import {
   openArgv,
   openScratchDirs,
   openEnv,
+  openPrepare,
   runOpen,
   type OpenDeps,
 } from "../src/opencli.js";
@@ -44,6 +45,7 @@ import {
 } from "@quickchatai/pi-quickreview/src/engine/toolfence.js";
 import { coreExtensionPath, extensionFile } from "../src/coreext.js";
 import { sourcePath } from "./helpers/source-trees.js";
+import { HEAVY_TIMEOUT_MS } from "./helpers/suite-timeouts.js";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const tmp = mkdtempSync(join(tmpdir(), "open-session-"));
@@ -278,6 +280,35 @@ describe("[open] the environment", () => {
     expect(await runOpen(["wt"], false, there.d)).toBe(0);
     expect(there.calls.spawned[0]!.env["QCR_WORKTREE"]).toBe(tree);
   });
+
+  // `qcr review` runs on the shipped defaults when the install has no config
+  // of its own (homes.ts loadOneShotConfig); what it kept opens the same way.
+  // MUTATION: load the daemon's config (`loadConfig()`) in openPrepare again
+  // — an install with no config.toml cannot open the review it just ran, and
+  // this fails.
+  it(
+    "prepares the open over the config the review ran on, the shipped defaults when the install has none",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const dir = round(join(home, "runs", "nc", "out"), { main: "M" });
+      writeFileSync(join(dir, "ledger.md"), "# ledger\n");
+      const srcAgentDir = join(home, "no-login");
+      mkdirSync(srcAgentDir, { recursive: true });
+      const prepare = await openPrepare({ root: ROOT, srcAgentDir, env: process.env });
+      const host = prepare({ roundDir: dir, copyRound: true, instance: "9" });
+      expect(host).toMatchObject(openScratchDirs(dir, "9"));
+      expect(readFileSync(join(host.cwd, "ledger.md"), "utf8")).toBe("# ledger\n");
+      expect(readdirSync(join(host.agentDir, "agents")).length).toBeGreaterThan(0);
+      host.cleanup();
+      expect(readdirSync(dir).filter((n) => n.startsWith("open-"))).toEqual([]);
+      // the terminal side opens through it
+      const src = readFileSync(join(ROOT, "src", "opencli.ts"), "utf8");
+      const body = src.slice(src.indexOf("export async function cmdOpen("));
+      expect(body).toMatch(
+        /prepare: await openPrepare\(\{ root, srcAgentDir, env: process\.env \}\)/,
+      );
+    },
+  );
 
   it("keeps only QCR_* names in the open record, and nothing that looks like a secret", () => {
     expect(

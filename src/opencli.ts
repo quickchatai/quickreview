@@ -552,12 +552,54 @@ export async function runOpen(
   }
 }
 
+/**
+ * The terminal side's `prepare`: a private agent dir holding a refresh-blanked
+ * copy of the login in `srcAgentDir`, and a cwd beside the round, over the
+ * config `qcr review` runs on (src/reviewcli.ts): the install's config, or the
+ * shipped defaults when it has none, so an install with no config of its own
+ * opens what it reviewed. The config is read when an open is prepared, never
+ * for `--print` or `--help`.
+ */
+export async function openPrepare(o: {
+  root: string;
+  srcAgentDir: string;
+  env: NodeJS.ProcessEnv;
+}): Promise<OpenDeps["prepare"]> {
+  const [{ homeProfilePlaces, loadOneShotConfig }, { contextFrom }, { prepareHostRun }] =
+    await Promise.all([
+      import("./homes.js"),
+      import("@quickchatai/pi-quickreview/src/engine/context.js"),
+      import("./hostroute.js"),
+    ]);
+  const { root, srcAgentDir, env } = o;
+  return ({ roundDir, copyRound, instance }) => {
+    const loaded = loadOneShotConfig({ root, env, secretsOverride: env["QC_SECRETS_DIR"] });
+    const { cfg } = contextFrom(root, loaded, loaded.cfg.review.profile, "", {
+      homes: homeProfilePlaces(env),
+    });
+    const { agentDir, cwd } = openScratchDirs(roundDir, instance);
+    // An open lasts as long as someone looks: 30 minutes of login at least.
+    prepareHostRun({ root, srcAgentDir, agentDir, cwd, cfg, needMs: 30 * 60_000, checkouts: [] });
+    // A fork works on a copy of what the round's tools read from beside its
+    // ledger, so what it launches lands in a directory that goes with the open.
+    if (copyRound)
+      for (const f of ["ledger.md", CONTEXT_PACK_FILE])
+        if (existsSync(join(roundDir, f))) copyFileSync(join(roundDir, f), join(cwd, f));
+    return {
+      agentDir,
+      cwd,
+      cleanup: () => {
+        rmSync(agentDir, { recursive: true, force: true });
+        rmSync(cwd, { recursive: true, force: true });
+      },
+    };
+  };
+}
+
 /** The terminal side: the real state home, config, login and pi. */
 export async function cmdOpen(rest: string[], json: boolean): Promise<number> {
   const { sandboxRoot, loadConfig } = await import("./config.js");
   const { stateHome } = await import("./install.js");
-  const { contextFor } = await import("./reviewcontext.js");
-  const { prepareHostRun } = await import("./hostroute.js");
   const { homedir } = await import("node:os");
   const { spawn } = await import("node:child_process");
   const { scanTranscriptsDir } = await import("./scanenv.js");
@@ -594,26 +636,7 @@ export async function cmdOpen(rest: string[], json: boolean): Promise<number> {
       });
     },
     instance: String(process.pid),
-    prepare: ({ roundDir, copyRound, instance }) => {
-      const cfg0 = loadConfig();
-      const { cfg } = contextFor(root, cfg0.review.profile);
-      const { agentDir, cwd } = openScratchDirs(roundDir, instance);
-      // An open lasts as long as someone looks: 30 minutes of login at least.
-      prepareHostRun({ root, srcAgentDir, agentDir, cwd, cfg, needMs: 30 * 60_000, checkouts: [] });
-      // A fork works on a copy of what the round's tools read from beside its
-      // ledger, so what it launches lands in a directory that goes with the open.
-      if (copyRound)
-        for (const f of ["ledger.md", CONTEXT_PACK_FILE])
-          if (existsSync(join(roundDir, f))) copyFileSync(join(roundDir, f), join(cwd, f));
-      return {
-        agentDir,
-        cwd,
-        cleanup: () => {
-          rmSync(agentDir, { recursive: true, force: true });
-          rmSync(cwd, { recursive: true, force: true });
-        },
-      };
-    },
+    prepare: await openPrepare({ root, srcAgentDir, env: process.env }),
     spawn: (cmd) =>
       new Promise<number>((resolveExit) => {
         const child = spawn(cmd.bin, cmd.args, { cwd: cmd.cwd, env: cmd.env, stdio: "inherit" });
