@@ -289,12 +289,18 @@ export class SurveyRunner {
       };
       if (typeof sweeper.sweep === "function") {
         const sweep = await sweeper.sweep();
-        if (sweep.unread.length > 0) return null;
+        if (sweep.unread.length > 0) {
+          this.ports.log?.(
+            `setup: survey memory sweep left ${sweep.unread.length} part(s) unread: ${sweep.unread.join(", ")}`,
+          );
+          return null;
+        }
         entries = sweep.entries.filter((e) => matchesQuery(e, "", { tag: SURVEY_TAG }));
       } else {
         entries = await memory.search("", { tag: SURVEY_TAG });
       }
-    } catch {
+    } catch (err) {
+      this.ports.log?.(`setup: could not read survey memory: ${clean(err)}`);
       return null;
     }
     return entries.flatMap((e) => {
