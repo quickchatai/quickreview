@@ -98,9 +98,11 @@ export interface PreflightOptions {
   stateDir: string;
   /** The session store, when not `<stateDir>/pi-sessions`. */
   sessionsDir?: string;
-  /** The config home (config.toml + profiles/), read. */
+  /** The install's config home (its profiles/, and its config.toml unless
+   * `configPath` names the file), read. */
   configHome: string;
-  /** The located config file, named in a refusal about a model it pins. */
+  /** The located config file: the one the config check reads, and the one a
+   * refusal about a model it pins names. */
   configPath?: string;
   /** pi's agent dir: the catalog (models.json), and the login unless
    * `loginDir` names it; read. */
@@ -558,8 +560,12 @@ function socket(opts: PreflightOptions, scratch: string): PreflightCheck {
 }
 
 function config(opts: PreflightOptions): PreflightCheck {
-  const res = checkConfigHome({ home: opts.configHome, ...(opts.root ? { root: opts.root } : {}) });
-  if (res.ok) return { name: "config", ok: true, detail: `config ok: ${res.config_home}` };
+  const res = checkConfigHome({
+    home: opts.configHome,
+    ...(opts.configPath ? { file: opts.configPath } : {}),
+    ...(opts.root ? { root: opts.root } : {}),
+  });
+  if (res.ok) return { name: "config", ok: true, detail: `config ok: ${res.config_file}` };
   return {
     name: "config",
     ok: false,
@@ -640,7 +646,9 @@ export async function preflightMain(
   const report = await runPreflight({
     stateDir,
     ...(sessionsDir ? { sessionsDir } : {}),
-    configHome: dirname(located.path),
+    // The daemon's config and profile places: the file it reads, whatever it
+    // is called, and the install's config home.
+    configHome: located.home,
     configPath: located.path,
     agentDir,
     loginDir: loginDirOf(env, agentDir),

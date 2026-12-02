@@ -2346,7 +2346,12 @@ export async function main(rawArgv: string[]): Promise<void> {
       // Load a config home the way the daemon boots, print every error
       // (src/configcheck.ts); the VM updater runs it on the staged home.
       const { cmdConfig } = await import("./configcheck.js");
-      process.exitCode = cmdConfig(rest, json, { defaultHome: () => locateConfig().home });
+      process.exitCode = cmdConfig(rest, json, {
+        defaultConfig: () => {
+          const located = locateConfig();
+          return { home: located.home, file: located.path };
+        },
+      });
       return;
     }
     case "takeover":
