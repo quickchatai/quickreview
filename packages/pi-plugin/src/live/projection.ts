@@ -1,21 +1,24 @@
 // The round-progress v2 projection of a LiveEvent log.
 //
-// extensions/round-progress.ts publishes `state/round-progress/pr-<n>.json`
-// (and the append-only transition log beside it) from inside the tmux pi, by
-// listening to pi's events. This module reproduces both from the LiveEvent log
-// alone, so the engine routes - which have no such extension - and a viewer
-// reading a finished or running round all get the same snapshot, with the
-// contract in packages/pi-plugin/src/round-progress.ts unchanged: board.ts, requiredpasses.ts and
-// the supervisor read it as they always have.
+// The retired tmux extension (extensions/round-progress.ts, no longer in the
+// tree) published `state/round-progress/pr-<n>.json` (and the append-only
+// transition log beside it) from inside the tmux pi, by listening to pi's
+// events. This module reproduces both from the LiveEvent log alone, so the
+// engine routes - which have no such extension - and a viewer reading a
+// finished or running round all get the same snapshot, with the contract in
+// packages/pi-plugin/src/round-progress.ts unchanged: board.ts,
+// requiredpasses.ts and the supervisor read it as they always have.
 //
-// The extension is the REFERENCE. Every rule here mirrors the handler it
-// stands for, line by line, because the golden test
-// (tests/live-projection-golden.test.ts) holds the two byte-equal on the same
-// events. The one place the log is coarser than pi's stream is time: a held
-// update is stamped at its window's flush (~250 ms), so a heartbeat or a
-// `started_at` taken from an update can differ from the extension's by that
-// much. Nothing the supervisor decides on (the milestones' order, statuses,
-// command identity) depends on it.
+// The extension's recorded output is the REFERENCE. Every rule here mirrors the
+// handler it stood for, because the golden test
+// (tests/live-projection-golden.test.ts) holds this projection byte-equal to
+// goldens recorded from that extension on the same events. The one place the
+// log is coarser than pi's stream is time: a coalesced text delta is stamped
+// when its ~250 ms window opened, and a held tool update at its latest update
+// in the window (not at the flush), so a heartbeat or a `started_at` taken
+// from an update can differ from the extension's by up to that window.
+// Nothing the supervisor decides on (the milestones' order, statuses, command
+// identity) depends on it.
 //
 // One field goes past the extension: `current_target`, the path a running
 // lens's current tool works on, which only our lens tools report (their
