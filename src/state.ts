@@ -270,7 +270,8 @@ export interface PrStateRow {
    * — a lapsed session pause reads 0. */
   paused: number;
   /** Who holds the pause and until when (null = until resumed; operator
-   * only); all null when not paused. */
+   * only). Null when never paused or resumed; a lapsed session pause reads
+   * `paused: 0` but still carries the metadata it was stored with. */
   pause_issuer: LeverIssuer | null;
   pause_expires_at: string | null;
   pause_reason: string | null;
@@ -3407,9 +3408,10 @@ export class StateStore {
     // `expireOverdueRounds` only reaches it once the PR has closed or
     // verdicted on a later round, and a PR whose ONLY round blew its deadline
     // satisfies neither. A NULL `finished_at` would leave a row whose
-    // "duration" grows forever. The status is deliberately NOT
-    // changed to `expired` here — that would drop the round from spend and
-    // every other aggregate, hiding tokens this round really burned.
+    // "duration" grows forever. The status is deliberately NOT changed to
+    // `expired` here: `overdue` marks a round that blew its deadline and
+    // has not yet been superseded, and `expireOverdueRounds` owns that
+    // transition (expired rounds still count in spend).
     this.db
       .prepare(
         "UPDATE rounds SET status = 'overdue', finished_at = COALESCE(finished_at, ?) WHERE id = ?",
@@ -4659,10 +4661,6 @@ export class StateStore {
     }
   }
 
-  /** The review ids this daemon recorded posting for ONE pr — the
-   * per-review ledger, read as a trace by the ungated-review audit.
-   * Scoped per PR (unlike `importedReviewIds`) because the audit asks a
-   * per-PR question and a global set would let one PR's row vouch for another. */
   /** Every inline review-comment id the gate posted on this PR
    * (`bot_comments`, kind `review_comment`, `registerGatedBotComment`): an
    * issue comment may share the number and is a different comment, and a
@@ -4692,6 +4690,10 @@ export class StateStore {
     ).c;
   }
 
+  /** The review ids this daemon recorded posting for ONE pr — the
+   * per-review ledger, read as a trace by the ungated-review audit.
+   * Scoped per PR (unlike `importedReviewIds`) because the audit asks a
+   * per-PR question and a global set would let one PR's row vouch for another. */
   postedReviewIds(pr: number): Set<number> {
     const rows = this.db
       .prepare("SELECT gh_review_id AS id FROM rounds WHERE pr = ? AND gh_review_id IS NOT NULL")
@@ -7854,9 +7856,10 @@ export class StateStore {
    * here. Kept in the events table (kind = 'anomaly'), so it needs no new DDL
    * and is boot-safe on the live DB by construction.
    *
-   * This is also the one funnel to the overseer wake — the record is
+   * This is also the one funnel to the wake path — the record is
    * forwarded to the optional sink (the daemon wires `AnomalyWakePolicy`),
-   * which applies the severity map + dedup and injects for WAKE classes only.
+   * which applies the severity map + dedup and delivers WAKE classes to the
+   * companion inbox only.
    * `injectMessage` is the call site's richer wake text; it is NOT persisted
    * (the `detail` field is the audit trail). No sink (bare store, tests, CLI)
    * ⇒ the row is written and nothing wakes.
@@ -9227,7 +9230,8 @@ export interface StatusSnapshot {
   /** Why a system engaged the drain (`worker_failures`); absent for a hand-set one. */
   draining_reason?: string;
   /** The operator's no-auto-lift HOLD: true when no boot lifts this
-   * drain (only `qcr drain off`), false when the next healthy boot would.
+   * drain (only `qcr drain off`), false when it is not that hold (a system
+   * or session drain, which lifts by its own rule).
    * Always written while draining by a daemon that knows holds; ABSENT from
    * an older daemon's snapshot, which readers must show as unknown. */
   draining_hold?: boolean;

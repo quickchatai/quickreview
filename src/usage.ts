@@ -69,7 +69,8 @@ export interface RoundUsage {
    * with any, `cost_usd` is null. */
   uncosted_calls?: number;
   models: Record<string, ModelUsage>;
-  /** True when at least one global-store (pass/subagent) file matched. */
+  /** Legacy field, always false: the current measurement never reads the
+   * global pass store. Kept so the result shape stays stable. */
   passes_included: boolean;
   /** True when at least one child's usage counted from a subagent or
    * launch_plan tool result. */
