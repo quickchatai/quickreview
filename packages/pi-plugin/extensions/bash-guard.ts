@@ -3045,6 +3045,12 @@ function longOptionPrefixes(name: string, min: number): string {
   return out.join("|");
 }
 
+/** uniq's long options that take their value as the NEXT word. getopt_long
+ * accepts any unique prefix, so `--skip-f 1` is `--skip-fields 1`. */
+const UNIQ_VALUE_LONG_OPTS = new RegExp(
+  `^--(?:${longOptionPrefixes("skip-fields", 6)}|${longOptionPrefixes("skip-chars", 6)}|${longOptionPrefixes("check-chars", 2)})$`,
+);
+
 const READER_MODE_RULES: Readonly<Record<string, ReaderModeRule>> = {
   // -exec/-ok run a command; -delete removes files; the -fprint family writes
   // an arbitrary path (the `-fprintf` bypass above). find's primaries do not
@@ -3575,7 +3581,7 @@ export function checkReaderModes(
         continue;
       }
       if (options && a.startsWith("-") && a !== "-") {
-        if (/^--(?:skip-fields|skip-chars|check-chars)$/.test(a)) i++;
+        if (UNIQ_VALUE_LONG_OPTS.test(a)) i++;
         else if (!a.startsWith("--")) {
           // A short cluster: f, s and w take the rest of the cluster as their
           // value, or the next word when they end it.

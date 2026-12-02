@@ -266,6 +266,17 @@ describe("uniq: operands bash expands, and redirections that are no operand", ()
   });
 });
 
+describe("uniq: abbreviated long options take their value", () => {
+  // MUTATION: make UNIQ_VALUE_LONG_OPTS exact names only, and the first case fails.
+  it("reads a detached value of an abbreviated option as a value, not an operand", () => {
+    allow("uniq --skip-f 1 input");
+    allow("uniq --skip-c 1 input");
+    allow("uniq --ch 3 input");
+    allow("uniq -cf 1 input");
+    refuse("uniq --skip-f 1 input out.txt");
+  });
+});
+
 describe("rg and sort: -- ends the options", () => {
   // MUTATION: delete the `a === "--"` break in checkReaderModes.
   it("searches for literal option text after --", () => {
