@@ -199,7 +199,7 @@ function hold(deps: WakeDeps, pr: number, message: string, reason: string): numb
           RECHECK_WAKE_DROPPED_KIND,
           pr,
           null,
-          `held-wake cap evicted ${wake.reason} nudge ${wake.id} (${wake.released_recheck}); its claim is released, but no sweep re-raises a ${wake.reason} recheck — only an identical webhook asks it again`,
+          `held-wake cap evicted ${wake.reason} nudge ${wake.id} (${wake.released_recheck}); its claim is released, but its push backstop does not re-raise it and no saved payload remains — only an identical webhook asks it again`,
         );
     }
     // Structurally impossible (the store never selects an author reply or an

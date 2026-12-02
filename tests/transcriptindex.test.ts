@@ -571,7 +571,6 @@ function firstStatFs(): TranscriptFs {
         ...id,
         size: st.size,
         isFile: () => st.isFile(),
-        isDirectory: () => st.isDirectory(),
       };
     },
     open: (path) => nodeTranscriptFs.open(path),

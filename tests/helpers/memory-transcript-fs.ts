@@ -139,7 +139,6 @@ export class MemoryTranscriptFs implements TranscriptFs {
         dev: 1,
         ino: f.ino,
         isFile: () => true,
-        isDirectory: () => false,
       };
     if (this.isDir(path))
       return {
@@ -148,7 +147,6 @@ export class MemoryTranscriptFs implements TranscriptFs {
         dev: 1,
         ino: 0,
         isFile: () => false,
-        isDirectory: () => true,
       };
     throw errno("ENOENT", path);
   }
