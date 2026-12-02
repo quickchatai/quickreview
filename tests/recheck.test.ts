@@ -1090,8 +1090,28 @@ describe("runRecheck", () => {
     // The session is told the delta went unread, not shown an empty one.
     expect(out.order?.evidence).toContain("CI concluded failure");
     expect(out.order?.evidence).toContain("the delta's files could not be read");
+    // At the reviewed head the range is empty by construction: nothing to mark.
+    expect(out.order?.delta_gap).toBeUndefined();
     expect(h.injected).toHaveLength(1);
     expect(h.store.rechecksFor(PR)).toHaveLength(1);
+  });
+
+  // At a new head the unread delta is a real range the session must read
+  // itself: the order marks all of it for review rather than "no files".
+  it("marks the whole range of an unread delta at a new head for review", async () => {
+    const h = harness();
+    h.adapter.compareFiles = async () => {
+      throw new Error("GitHub 502");
+    };
+    const out = await runRecheck(h.deps, {
+      pr: PR,
+      trigger: "ci",
+      head_sha: HEAD,
+      ci: { conclusion: "failure" },
+    });
+    expect(out).toMatchObject({ action: "recheck", delivered: "injected" });
+    expect(out.order?.files).toEqual([]);
+    expect(out.order?.delta_gap).toEqual({ why: "unread", from: OLD, to: HEAD });
   });
 
   // A base advance nobody could classify is NOT asked: almost every one
@@ -1161,6 +1181,7 @@ describe("runRecheck", () => {
       decision_file: recheckDecisionFile(PR, HEAD),
     });
     expect(out.order?.files.map((f) => f.filename)).toEqual(["src/app.ts"]);
+    expect(out.order?.delta_gap).toBeUndefined();
   });
 
   it("holds the nudge while a round is in flight (single-shepherd S4)", async () => {
@@ -1210,6 +1231,10 @@ describe("runRecheck", () => {
     expect(h.store.rechecksFor(PR)[0]?.reason ?? "").not.toMatch(/^noop:/);
     // A real nudge: its receipt is the sweep's to look for.
     expect(h.store.rechecksFor(PR)[0]?.nudged).toBe(1);
+    // The order names what the list does not show, over the range it read,
+    // so the session's scope is not limited to the visible 300.
+    // MUTATION: build the order without its delta_gap — red.
+    expect(out.order?.delta_gap).toEqual({ why: "truncated", from: OLD, to: HEAD });
   });
 
   // An incomplete PR file list is not an ownership answer —
@@ -1388,6 +1413,7 @@ describe("runRecheck", () => {
     const out = await runRecheck(h.deps, { pr: PR, trigger: "push", head_sha: HEAD });
     expect(out).toMatchObject({ action: "recheck", class: "significant" });
     expect(out.order?.evidence).toMatch(/not linear/);
+    expect(out.order?.delta_gap).toEqual({ why: "diverged", from: OLD, to: HEAD });
     expect(h.store.rechecksFor(PR)[0]?.reason ?? "").not.toMatch(/^noop:/);
   });
 

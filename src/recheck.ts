@@ -63,13 +63,14 @@ import {
   type PartialWritePolicy,
 } from "@quickchatai/pi-quickreview/src/settledread.js";
 import type {
+  DeltaGap,
   FileClass,
   RecheckOrder,
   RecheckTrigger,
   TrivialReason,
 } from "@quickchatai/pi-quickreview/src/recheckorder.js";
 // The order the core renders is its own (packages/pi-plugin/src/recheckorder.ts).
-export type { FileClass, RecheckOrder, RecheckTrigger, TrivialReason };
+export type { DeltaGap, FileClass, RecheckOrder, RecheckTrigger, TrivialReason };
 
 /** A changed file as the compare/files APIs report it. */
 export type DeltaFile = PrFileEntry & { previous_filename?: string };
@@ -932,6 +933,24 @@ export function recheckFingerprint(
   return [req.trigger, head, req.ci?.conclusion ?? "", req.base?.after ?? ""].join(":");
 }
 
+/** What a classified delta's file list does not show, over the range it was
+ * read from — undefined when the list is the whole delta, or the range is one
+ * commit (nothing can be missing from it). */
+export function deltaGap(
+  classification: DeltaClassification,
+  range: { from: string; to: string },
+): DeltaGap | undefined {
+  if (range.from.toLowerCase() === range.to.toLowerCase()) return undefined;
+  const why = classification.unread
+    ? "unread"
+    : classification.truncated
+      ? "truncated"
+      : classification.diverged
+        ? "diverged"
+        : null;
+  return why ? { why, from: range.from, to: range.to } : undefined;
+}
+
 /** Fallback renderer (stub-wired daemon, unit tests): the order as JSON. */
 export function defaultRecheckPrompt(order: RecheckOrder): string {
   return JSON.stringify(order, null, 2);
@@ -1273,6 +1292,7 @@ export async function runRecheck(deps: RecheckDeps, req: RecheckRequest): Promis
       classification: plan.classification,
     });
 
+  const gap = deltaGap(plan.classification, range);
   const order: RecheckOrder = {
     pr: req.pr,
     title: row.title,
@@ -1288,6 +1308,9 @@ export async function runRecheck(deps: RecheckDeps, req: RecheckRequest): Promis
         ? `the base branch \`${req.base.branch}\` advanced ${range.from.slice(0, 12)}→${range.to.slice(0, 12)}; ${plan.evidence}`
         : plan.evidence,
     files: plan.classification.files,
+    // A list that is not the whole delta marks what it does not show for
+    // review: the session is limited to what the order marks.
+    ...(gap ? { delta_gap: gap } : {}),
     resolved_files: resolvedFiles,
     decision_file: recheckDecisionFile(req.pr, head),
     issued_at: now().toISOString(),
