@@ -123,6 +123,73 @@ describe("the daemon writes the poll record", () => {
     },
   );
 
+  // A pass abandoned as overdue runs on beside its replacement. When it
+  // settles after the replacement kept its observations, its own are the
+  // older ones: the poll record and the open-PR list stay the replacement's.
+  // MUTATION: drop the `pass.current()` check in reconcilePass
+  // (src/daemon.ts) — the late boot pass's list overwrites the newer one and
+  // this fails.
+  it(
+    "an abandoned pass that settles late keeps none of its older observations",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const pr = (number: number): PrRef => ({
+        number,
+        title: `PR ${number}`,
+        author: "someone",
+        head_sha: "a".repeat(40),
+        base_ref: "main",
+        updated_at: "2026-01-01T00:00:00Z",
+        state: "open",
+        draft: false,
+        merged: false,
+      });
+      let calls = 0;
+      let releaseBoot: (prs: PrRef[]) => void = () => {};
+      const boot = new Promise<PrRef[]>((r) => (releaseBoot = r));
+      const daemon = createDaemon({
+        // a 60 ms bound: three poll intervals of 20 ms
+        cfg: { ...cfg, dry_run: true, daemon: { ...cfg.daemon, poll_interval_s: 0.02 } },
+        root,
+        store,
+        // the boot pass hangs until released; the next lists PR 2; every
+        // later one hangs for good, so nothing else writes the list
+        adapter: adapter(() =>
+          ++calls === 1
+            ? boot
+            : calls === 2
+              ? Promise.resolve([pr(2)])
+              : new Promise<PrRef[]>(() => {}),
+        ),
+        listen: false,
+        log: () => {},
+      });
+      const started = daemon.start();
+      try {
+        const listed = (): number[] | undefined => {
+          try {
+            return status().open_prs?.prs.map((p) => p.number);
+          } catch {
+            return undefined;
+          }
+        };
+        const deadline = Date.now() + 10_000;
+        while (Date.now() < deadline && listed()?.[0] !== 2)
+          await new Promise((r) => setTimeout(r, 10));
+        expect(listed()).toEqual([2]);
+        const kept = status().poll!.last_at;
+        // the abandoned boot pass settles now, with an older list
+        releaseBoot([pr(1)]);
+        await started;
+        expect(listed()).toEqual([2]);
+        expect(status().poll!.last_at).toBe(kept);
+      } finally {
+        releaseBoot([]);
+        await daemon.stop();
+      }
+    },
+  );
+
   it(
     "before the boot's first pass has ended: no time and no verdict, never ok",
     { timeout: HEAVY_TIMEOUT_MS },
