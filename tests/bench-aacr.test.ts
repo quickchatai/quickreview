@@ -2670,6 +2670,6 @@ describe("OCR's run fingerprint and the bridge endpoint line", () => {
       expect(
         readFileSync(new URL(`../src/bench/${f}.ts`, import.meta.url), "utf8"),
         f,
-      ).not.toContain("via the loopback bridge");
+      ).not.toContain("the public OpenAI API (API key)");
   });
 });
