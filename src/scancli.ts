@@ -46,7 +46,7 @@
 // its own (src/setup/scanbuild.ts `SCAN_MODEL_ENV`).
 import { spawn, spawnSync, type SpawnOptions } from "node:child_process";
 import { closeSync, existsSync, openSync } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join, resolve as resolvePath } from "node:path";
 import { loadConfig, sandboxRoot, type ScanSandboxConfig } from "./config.js";
 import { stateHome } from "./install.js";
 import { oneShotConfigFile } from "./homes.js";
@@ -494,11 +494,41 @@ interface DriverChild {
   kill(signal?: NodeJS.Signals): boolean;
 }
 
+/** The env a scan reads as paths that resolve against the cwd. A home
+ * override (`QCR_CONFIG_HOME`, `QCR_STATE_HOME`, the XDG dirs) is not among
+ * them: it is read only when absolute, wherever the process stands. */
+const CWD_PATH_ENV = [
+  "QCR_ROOT",
+  "QCR_CONFIG",
+  "QCR_REVIEWED_REPO",
+  "QCR_TRACKER_DIR",
+  "QC_SECRETS_DIR",
+] as const;
+
+/** `env` with each relative `CWD_PATH_ENV` value made absolute against
+ * `cwd`: the paths mean in a process standing elsewhere what they meant
+ * here. A value starting with `~` is a home path its reader expands, and is
+ * handed on as it is. */
+function absolutePathEnv(env: NodeJS.ProcessEnv, cwd: string): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = { ...env };
+  for (const name of CWD_PATH_ENV) {
+    const v = env[name]?.trim();
+    if (v && !isAbsolute(v) && !v.startsWith("~")) out[name] = resolvePath(cwd, v);
+  }
+  return out;
+}
+
 /** Launch the foreground driver detached — this CLI again, under the same
  * node flags, from the app root, its output appended to the driver log
  * (rotated past `logMax`) — and resolve once it says it started (or
  * refused). A driver that exits first, or stays silent past `timeoutMs` (it
- * is then stopped), is a refusal. */
+ * is then stopped), is a refusal.
+ *
+ * The driver is a host driver, so it is told `--sandbox host`: a config that
+ * says "docker" would otherwise send its route to the sandbox and refuse the
+ * host model this launch's plan showed. It stands in the app root, not in
+ * `launchCwd` (this process's), so the env's relative paths are made
+ * absolute against `launchCwd` first (`absolutePathEnv`). */
 export function detachDriver(
   env: NodeJS.ProcessEnv,
   home: string,
@@ -509,11 +539,14 @@ export function detachDriver(
     script?: string;
     timeoutMs?: number;
     logMax?: number;
+    /** Where this launch stands (default this process's cwd). */
+    launchCwd?: string;
   } = {},
 ): ScanCliDeps["detach"] {
   const spawnFn = opts.spawn ?? ((c, a, o) => spawn(c, a, o));
   const timeoutMs = opts.timeoutMs ?? DETACH_TIMEOUT_MS;
   const logMax = opts.logMax ?? DRIVER_LOG_MAX;
+  const driverEnv = absolutePathEnv(env, opts.launchCwd ?? process.cwd());
   return (argv) =>
     new Promise((resolve) => {
       const prepared = prepareDriverLog(home, logMax);
@@ -543,14 +576,16 @@ export function detachDriver(
             opts.script ?? process.argv[1]!,
             "scan",
             ...argv,
+            "--sandbox",
+            "host",
             "--foreground",
             "--json",
           ],
           {
-            cwd: env.QCR_ROOT?.trim() || sandboxRoot(),
+            cwd: driverEnv.QCR_ROOT?.trim() || sandboxRoot(),
             detached: true,
             stdio: ["ignore", fd, fd, "ipc"],
-            env,
+            env: driverEnv,
           },
         );
       } catch (err) {

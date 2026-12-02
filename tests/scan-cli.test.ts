@@ -675,11 +675,13 @@ describe("the detached driver launch", () => {
     kill = vi.fn((): boolean => true);
   }
 
-  function launch(opts: { timeoutMs?: number; logMax?: number } = {}) {
+  function launch(
+    opts: { timeoutMs?: number; logMax?: number; env?: NodeJS.ProcessEnv; launchCwd?: string } = {},
+  ) {
     const home = join(dir, "state");
     const child = new FakeChild();
     const calls: Array<{ command: string; args: string[]; options: Record<string, unknown> }> = [];
-    const detach = detachDriver({ QCR_ROOT: "/app/root" }, home, {
+    const detach = detachDriver(opts.env ?? { QCR_ROOT: "/app/root" }, home, {
       spawn: (command, args, options) => {
         calls.push({ command, args, options: options as Record<string, unknown> });
         return child as never;
@@ -689,10 +691,16 @@ describe("the detached driver launch", () => {
       script: "/app/root/dist/src/cli.js",
       timeoutMs: opts.timeoutMs ?? 60_000,
       ...(opts.logMax !== undefined ? { logMax: opts.logMax } : {}),
+      ...(opts.launchCwd !== undefined ? { launchCwd: opts.launchCwd } : {}),
     });
     return { home, child, calls, detach };
   }
 
+  // The detached driver is a host driver by construction, whatever made it
+  // one (`--sandbox host`, or the config): it is told so, or a config that
+  // says "docker" sends its run through the sandbox's route and refuses the
+  // host model the preview showed (`foregroundMismatch`).
+  // MUTATION: drop "--sandbox", "host" from detachDriver's child argv — this fails.
   it("runs this CLI again under the same node flags, from the app root, detached with IPC", async () => {
     const { child, calls, detach } = launch();
     const pending = detach(["start", "--key", "k"]);
@@ -708,6 +716,8 @@ describe("the detached driver launch", () => {
       "start",
       "--key",
       "k",
+      "--sandbox",
+      "host",
       "--foreground",
       "--json",
     ]);
@@ -715,6 +725,41 @@ describe("the detached driver launch", () => {
     expect((calls[0]!.options.stdio as unknown[])[3]).toBe("ipc");
     expect(child.disconnect).toHaveBeenCalled();
     expect(child.unref).toHaveBeenCalled();
+  });
+
+  // The driver runs from the app root, the plan from wherever it was typed:
+  // a path the env gives relative to the cwd is made absolute against the
+  // launch's cwd, so the driver reads the config (and checkout) the plan read.
+  // A value read only when absolute (a home override) or one with a `~` is
+  // handed on as it is: its meaning does not depend on the cwd.
+  // MUTATION: hand the child `env` as it is in detachDriver — the driver
+  // reads conf/config.toml under the app root and this fails.
+  it("hands the driver relative path env made absolute against the launch's cwd", async () => {
+    const { child, calls, detach } = launch({
+      env: {
+        QCR_ROOT: "app",
+        QCR_CONFIG: "conf/config.toml",
+        QCR_REVIEWED_REPO: "../repo",
+        QCR_TRACKER_DIR: "/abs/tracker",
+        QC_SECRETS_DIR: "~/secrets",
+        QCR_STATE_HOME: "rel-state",
+      },
+      launchCwd: "/work/here",
+    });
+    const pending = detach(["start", "--key", "k"]);
+    child.emit("exit", 1);
+    await pending;
+    expect(calls[0]!.options).toMatchObject({
+      cwd: "/work/here/app",
+      env: {
+        QCR_ROOT: "/work/here/app",
+        QCR_CONFIG: "/work/here/conf/config.toml",
+        QCR_REVIEWED_REPO: "/work/repo",
+        QCR_TRACKER_DIR: "/abs/tracker",
+        QC_SECRETS_DIR: "~/secrets",
+        QCR_STATE_HOME: "rel-state",
+      },
+    });
   });
 
   it("a driver that exits before it started is a refusal naming its log", async () => {
