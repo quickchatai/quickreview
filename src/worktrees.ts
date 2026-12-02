@@ -662,7 +662,7 @@ export class WorktreeManager {
     const path = this.worktreePath(pr);
     if (existsSync(path) && (await this.isOwnWorktree(path))) {
       await this.git(["reset", "--hard", sha], path);
-      await this.git(["clean", "-fdx"], path);
+      await this.git(["clean", "-ffdx"], path);
       return path;
     }
     if (existsSync(path)) {
@@ -916,6 +916,7 @@ export class WorktreeManager {
             "diff",
             "--no-color",
             "--no-ext-diff",
+            "--no-textconv",
             "--no-renames",
             "-U0",
             from,
@@ -1045,6 +1046,7 @@ export class WorktreeManager {
           "diff",
           "--no-color",
           "--no-ext-diff",
+          "--no-textconv",
           "--no-renames",
           "-z",
           "--name-only",
@@ -1101,6 +1103,7 @@ export class WorktreeManager {
           "diff",
           "--no-color",
           "--no-ext-diff",
+          "--no-textconv",
           "--no-renames",
           "--src-prefix=a/",
           "--dst-prefix=b/",

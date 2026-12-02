@@ -1812,6 +1812,17 @@ export const DEFAULT_SESSION_COMPACTION_MAX_S = 600;
 /** The idle-PR answer worker: ten minutes of wall clock, two dollars. */
 export const DEFAULT_ANSWER_TIMEOUT_S = 600;
 export const DEFAULT_ANSWER_CAP_USD = 2;
+
+/** The answer worker's caps from `[daemon] answer_timeout_s` / `answer_cap_usd`,
+ * defaults filled: the one reading every caller shares. */
+export function answerCapsOf(
+  daemon: Pick<Config["daemon"], "answer_timeout_s" | "answer_cap_usd">,
+): { timeoutMs: number; capUsd: number } {
+  return {
+    timeoutMs: Math.round((daemon.answer_timeout_s ?? DEFAULT_ANSWER_TIMEOUT_S) * 1000),
+    capUsd: daemon.answer_cap_usd ?? DEFAULT_ANSWER_CAP_USD,
+  };
+}
 export const DEFAULT_ROUND_STAGE_SUPERVISOR_STALE_S = 180;
 
 /** The app's root: the checkout (or image tree) this module runs from. The

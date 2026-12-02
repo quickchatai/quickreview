@@ -93,11 +93,19 @@ export function parseNewSideRanges(hunks: string): NewSideParse {
       deletions += 1;
       oldLeft -= 1;
     } else if (ch === " " || line === "") {
-      // `diff.suppressBlankEmpty` writes an empty context line as "".
+      // `diff.suppressBlankEmpty` writes an empty context line as "". A context
+      // line consumes both sides, so one past either side's count is malformed,
+      // exactly like an extra `+` or `-`.
+      if (oldLeft === 0 || newLeft === 0) {
+        ok = false;
+        flush();
+        oldLeft = newLeft = 0;
+        continue;
+      }
       flush();
       newLine += 1;
-      oldLeft = Math.max(0, oldLeft - 1);
-      newLeft = Math.max(0, newLeft - 1);
+      oldLeft -= 1;
+      newLeft -= 1;
     } else {
       ok = false;
       flush();
