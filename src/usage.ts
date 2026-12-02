@@ -32,6 +32,7 @@ import {
   lensIdOf,
   type LensLedgerLine,
 } from "@quickchatai/pi-quickreview/src/lensresult.js";
+import { isUnpricedUsage, usedTokens } from "@quickchatai/pi-quickreview/src/pricing.js";
 import { splitModelSpec } from "@quickchatai/pi-quickreview/src/reviewconfig.js";
 import {
   normalizeRedirections,
@@ -53,13 +54,20 @@ export interface RoundUsage {
   tokens_cache_read: number;
   /** Sum of pi's own per-record usage.cost.total (USD) — the one cost source,
    * verified live on the VM. Null when the window's cost is not known: no
-   * record in it carried a cost object, or one was unpriced
-   * (`unpriced_calls`). Never a partial sum. */
+   * record in it carried a cost object, one was unpriced (`unpriced_calls`),
+   * or one used tokens and recorded no cost (`uncosted_calls`). Never a
+   * partial sum. */
   cost_usd: number | null;
   /** Assistant messages and lens children that used tokens at a cost of
    * exactly 0: pi stamps that on a model it has no price for, so it is not
-   * "free". Absent when there are none; with any, `cost_usd` is null. */
+   * "free". Absent when there are none; with any, `cost_usd` is null.
+   * "Used tokens" is the worker's reading (`usedTokens`, every token field
+   * pi reports), so the two never disagree about what is unpriced. */
   unpriced_calls?: number;
+  /** Assistant messages and lens children that used tokens and carry no
+   * finite cost at all: spend nobody can read. Absent when there are none;
+   * with any, `cost_usd` is null. */
+  uncosted_calls?: number;
   models: Record<string, ModelUsage>;
   /** True when at least one global-store (pass/subagent) file matched. */
   passes_included: boolean;
@@ -129,6 +137,11 @@ export interface LineUsage {
   cache: number;
   /** pi's own `usage.cost.total`, when the record carries a finite one. */
   cost: number | null;
+  /** pi's stamp on a model it has no price for: tokens used at a cost of
+   * exactly 0 (`isUnpricedUsage`, the worker's rule). */
+  unpriced: boolean;
+  /** Tokens used (`usedTokens`) and no finite cost recorded. */
+  uncosted: boolean;
   /** A lens child's run id (LensResult v1), when it carries one: the key the
    * round counts it once by. */
   lensId?: string;
@@ -219,8 +232,18 @@ function ledgerUsageOf(line: LensLedgerLine): LineUsage {
     tout: line.usage.output,
     cache: line.usage.cacheRead,
     cost: line.usage.cost,
+    unpriced: isUnpricedUsage(line.usage),
+    uncosted: false, // a ledger line's cost is always a number (`lensUsageOf`)
     lensId: line.id,
   };
+}
+
+/** A finite cost, as a lens child's `usage.cost` (a number) or an assistant
+ * message's (`{ total }`) carries it — the two forms the worker prices
+ * (`usageCost`) — or null when there is none. */
+function finiteCost(raw: unknown): number | null {
+  const value = typeof raw === "object" && raw !== null ? (raw as { total?: unknown }).total : raw;
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
 /** Each child's usage in a lens tool result (`subagent`, `launch_plan`, `lens`,
@@ -242,14 +265,16 @@ function childUsageOf(rec: JsonlRecord): LineUsage[] {
     if (typeof r !== "object" || r === null) continue;
     const { usage, model } = r as { usage?: Record<string, unknown>; model?: unknown };
     if (typeof usage !== "object" || usage === null) continue;
-    const cost = usage.cost;
+    const cost = finiteCost(usage.cost);
     const lensId = lensIdOf(r);
     out.push({
       model: childModel(model),
       tin: num(usage.input),
       tout: num(usage.output),
       cache: num(usage.cacheRead),
-      cost: typeof cost === "number" && Number.isFinite(cost) ? cost : null,
+      cost,
+      unpriced: isUnpricedUsage(usage),
+      uncosted: cost === null && usedTokens(usage),
       ...(lensId !== null ? { lensId } : {}),
     });
   }
@@ -267,12 +292,15 @@ function assistantUsage(rec: JsonlRecord, model: string): LineUsage | undefined 
   const usage = msg.usage;
   if (typeof usage !== "object" || usage === null) return undefined;
   const costTotal = usage.cost && typeof usage.cost === "object" ? usage.cost.total : undefined;
+  const cost = typeof costTotal === "number" && Number.isFinite(costTotal) ? costTotal : null;
   return {
     model,
     tin: num(usage.input),
     tout: num(usage.output) + num(usage.reasoning), // reasoning is output we paid for
     cache: num(usage.cacheRead),
-    cost: typeof costTotal === "number" && Number.isFinite(costTotal) ? costTotal : null,
+    cost,
+    unpriced: isUnpricedUsage(usage),
+    uncosted: cost === null && usedTokens(usage),
   };
 }
 
@@ -280,13 +308,15 @@ function assistantUsage(rec: JsonlRecord, model: string): LineUsage | undefined 
  * so the floating-point sums (which are order-sensitive) come out the same
  * bit for bit however the transcripts are read. */
 export function addLineUsage(acc: RoundUsage, u: LineUsage): void {
-  const tokens = u.tin !== 0 || u.tout !== 0 || u.cache !== 0;
   // pi stamps a cost of 0 on a call of a model it has no price for: tokens at
-  // exactly 0 are an unpriced call, and a window with one has no dollar
-  // figure at all, whatever its other calls cost.
-  if (tokens && u.cost === 0) acc.unpriced_calls = (acc.unpriced_calls ?? 0) + 1;
-  if (acc.unpriced_calls !== undefined) acc.cost_usd = null;
+  // exactly 0 are an unpriced call. A call with tokens and no cost recorded
+  // at all is spend nobody can read. A window with either has no dollar
+  // figure at all, whatever its other calls cost — never a partial sum.
+  if (u.unpriced) acc.unpriced_calls = (acc.unpriced_calls ?? 0) + 1;
+  else if (u.uncosted) acc.uncosted_calls = (acc.uncosted_calls ?? 0) + 1;
+  if (acc.unpriced_calls !== undefined || acc.uncosted_calls !== undefined) acc.cost_usd = null;
   else if (u.cost !== null) acc.cost_usd = (acc.cost_usd ?? 0) + u.cost; // pi's own accounting
+  const tokens = u.tin !== 0 || u.tout !== 0 || u.cache !== 0;
   if (!tokens) return;
   acc.tokens_in += u.tin;
   acc.tokens_out += u.tout;
