@@ -363,6 +363,11 @@ describe("first-scan calibration, then previews from the ledger", () => {
     expect(text).not.toContain("Estimate $0.00");
     expect(text).not.toContain("$0.00/kline");
     expect(text).not.toContain("stops hard at the estimate");
+    // …and no case it lists is "~$0.00" either: each has no price.
+    // MUTATION: list each case's estimate as `~$X` whatever unpricedEstimate
+    // says — this fails.
+    expect(text).not.toContain("~$0.00");
+    expect(text).toMatch(/^ {2}- tools: 1 files, 15 lines, no price$/m);
   });
 
   it("a priced scan still says its dollars", async () => {
@@ -374,6 +379,7 @@ describe("first-scan calibration, then previews from the ledger", () => {
     const text = renderPreview(await previewOf(s));
     expect(text).toMatch(/Estimate \$\d/);
     expect(text).toContain("The run stops hard at the estimate.");
+    expect(text).toMatch(/^ {2}- tools: 1 files, 15 lines, ~\$\d+\.\d\d$/m);
   });
 
   it("a runner that prices nothing blocks the estimate rather than calling it free", async () => {

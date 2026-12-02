@@ -174,11 +174,6 @@ export function eventsArgv(cfg: TuiConfig, tail: number): string[] {
   return cliArgv(cfg, "events", "--tail", String(tail), "--json");
 }
 
-/** In-container `qcr today --json` (digest tab's spend/rounds source). */
-export function todayArgv(cfg: TuiConfig): string[] {
-  return cliArgv(cfg, "today", "--json");
-}
-
 /** In-container `qcr metrics --json` (the metrics tab's aggregate source). */
 export function metricsArgv(cfg: TuiConfig): string[] {
   return cliArgv(cfg, "metrics", "--json");

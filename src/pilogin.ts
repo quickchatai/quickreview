@@ -18,7 +18,11 @@
  * that has already exited ends the wait at once. After 30 s the terminal
  * attaches regardless, so every login pi offers is there and quitting pi ends
  * it; a failed attach (no terminal) ends the session instead of leaving pi
- * running where nobody can reach it. `pi` is the pi to start: the
+ * running where nobody can reach it. The script ends when pi's session does,
+ * never at a detach (Ctrl-b d), after which `tmux attach` exits 0 with pi
+ * still running: the terminal attaches again. Its callers release the login
+ * refresher's hold and read the login store when it ends, so that end must
+ * be pi's. `pi` is the pi to start: the
  * scan image's CLI on its PATH by default; the release image's entrypoint and
  * `qcr scan login` into the running companion (a release image) pass its one
  * pi, node_modules/.bin/pi (src/picli.ts `piCliIn`), and `qcr login` the
@@ -67,7 +71,12 @@ export function loginInPi(provider?: string, piPath?: string, agentDir?: string)
       `elif [ "$e" = '${keys}' ]; then tmux send-keys -t "$s" Enter; sleep 1; i=$((i+3)); ` +
       `else break; fi; fi; ` +
       `sleep 0.3; i=$((i+1)); done; ` +
-      `tmux attach -t "$s" || { tmux kill-session -t "$s" 2>/dev/null; exit 1; }`,
+      // A detach (Ctrl-b d) ends `tmux attach` with 0 while pi runs on, and
+      // this script's end is taken for pi's: the terminal goes back to pi
+      // until its session is gone.
+      `while :; do tmux attach -t "$s" || { tmux kill-session -t "$s" 2>/dev/null; exit 1; }; ` +
+      `tmux has-session -t "$s" 2>/dev/null || exit 0; ` +
+      `echo 'pi is still open: back to it. Quit pi to end the login.' >&2; sleep 1; done`,
   ];
 }
 

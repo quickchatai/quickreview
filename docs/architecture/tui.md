@@ -178,7 +178,7 @@ companion column's left border, which resizes it.
 
 `src/tui/remote.ts` is the single place that reaches the daemon. Command
 construction is pure (`statusArgv`, `whyArgv`, `progressArgv`, `eventsArgv`,
-`todayArgv`, `metricsArgv`, `captureArgv`, `sendKeysArgv`), and execution goes
+`metricsArgv`, `captureArgv`, `sendKeysArgv`), and execution goes
 through one injectable `SshRunner`, so tests assert exact argv and never
 spawn.
 

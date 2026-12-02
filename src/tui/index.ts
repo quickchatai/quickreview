@@ -1421,6 +1421,7 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
           ssh: runner,
           injectDir: injectDirOf(full.companion),
           alertsDir: full.companion.alerts_dir,
+          timeZone: full.ops.timezone,
         },
         (line) => app.notice(line),
       );
