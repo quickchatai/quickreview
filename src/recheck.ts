@@ -653,12 +653,14 @@ export function ownedBy(
 }
 
 /** The PR's own files as an ownership set — or undefined, "ownership not
- * consulted", when the list was truncated: a PR-owned file past GitHub's cap
+ * consulted", when the list was truncated or unread: a PR-owned file past GitHub's cap
  * would otherwise read as a base-merge file, which is trivial. A `diverged`
  * list is whole: `<base>...<head>` is the merge-base diff, which is what the
  * PR owns, and a base that advanced beside the PR is the ordinary case. */
 export function ownershipSet(own: DeltaList): Set<string> | undefined {
-  if (own.truncated) return undefined;
+  // An unread list is empty for the read's failure alone: it is not known-empty
+  // ownership, which would read every changed file as a base merge.
+  if (own.truncated || own.unread) return undefined;
   return new Set(
     own.flatMap((f) => (f.previous_filename ? [f.filename, f.previous_filename] : [f.filename])),
   );

@@ -1033,12 +1033,26 @@ export class PostingOutbox {
       // A POST was sent (or may have been) and failed. A wait GitHub asked
       // for with the failure (`Retry-After` on a 5xx) is kept on the job, as
       // for an attempt that sent nothing.
-      const failed = (
+      const failed = async (
         detail: string,
         retryAfter: Pick<GitHubFailure, "retryAfterMs"> = {},
-      ): void => {
+      ): Promise<void> => {
         const posts = row.attempts - unposted;
         if (pastWindow() || posts >= d.offsetsMs.length) {
+          // The last POST's outcome is unknown (a timeout may have landed the
+          // review): read GitHub for the marker once more before closing the
+          // job, so a review that did land is confirmed, never exhausted.
+          try {
+            const landed = this.markedReviews(await this.deps.adapter.listReviewsFull(j.pr), j);
+            if (landed.length === 1) {
+              if (this.confirm(path, j, landed[0]!, "daemon_retry"))
+                d.ledger.settlePostingRetry(j.posting_key, "confirmed", null, iso());
+              else exhaust("GitHub holds a contradictory review for this posting key");
+              return;
+            }
+          } catch {
+            // Unreadable: nothing more can be proven inside the window.
+          }
           exhaust(
             `${posts} POST attempt(s) inside ${Math.round((windowEnd - Date.parse(row.first_failed_at)) / 60_000)} min of the first failure; last: ${detail}`,
           );
@@ -1151,7 +1165,7 @@ export class PostingOutbox {
         const response = reviewIdentityOf(result.response);
         if (!response) {
           // Executed but unreadable: the next attempt's marker read decides.
-          failed("POST response lacks a review identity");
+          await failed("POST response lacks a review identity");
           return true;
         }
         if (this.confirm(path, j, response, "daemon_retry"))
@@ -1161,7 +1175,7 @@ export class PostingOutbox {
         const f = classifyGitHubFailure(error);
         if (f.kind === "rate_limited") unsent(`rate limited: ${String(error)}`, f);
         else if (f.kind === "rejected") exhaust(`GitHub rejected the review: ${String(error)}`);
-        else failed(String(error), f);
+        else await failed(String(error), f);
       }
       return true;
     } finally {

@@ -50,7 +50,11 @@ import {
 } from "./cigate.js";
 import { classifyGitHubFailure, type GitHubFailure } from "./githubcore.js";
 import { renderedFooter } from "./reviewrender.js";
-import { standingReview, standingVerdict } from "./standing-review.js";
+import {
+  standingReview,
+  standingVerdict,
+  type StandingMarkSnapshot,
+} from "./standing-review.js";
 import type { GuardsConfig } from "./reviewconfig.js";
 import type { GateResult, GuardDecision, MutationGuard, MutationIntent } from "./gate.js";
 import type { ReviewedHeadRow } from "./storerows.js";
@@ -185,7 +189,10 @@ export function downgradeForHumanApproval(
  * An unknown head (empty string) is always "new": guessing would suppress a
  * real review.
  */
-export function hasNewEvidence(mark: ReviewedHeadRow | undefined, headSha: string): boolean {
+export function hasNewEvidence(
+  mark: StandingMarkSnapshot | undefined,
+  headSha: string,
+): boolean {
   if (!mark || !headSha) return true;
   // A NEEDS_HUMAN/ESCALATE mark (legacy vocabulary) is an undecided review:
   // it must never suppress a re-run or a posting — a re-triggered PR with only
