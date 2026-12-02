@@ -157,7 +157,7 @@ describe("the list and the pane", () => {
     key(rig, { kind: "newer" });
     expect(rig.learning.tickets).toMatchObject({ sel: 1, scroll: 5 });
 
-    // A new ticket lands above it: FT-0302 is now the third row.
+    // A new ticket lands above it: the open one is now the third row.
     tickets = [ticket("FT-0304"), ...tickets];
     rig.learning.store.reloadTickets();
     expect(rig.learning.tickets).toMatchObject({ sel: 2, scroll: 5 });
@@ -179,7 +179,7 @@ describe("the list and the pane", () => {
     key(rig, { kind: "newer" });
     expect(rig.learning.tickets.scroll).toBe(5);
 
-    // FT-0302 was resolved: it leaves the actionable list. Another ticket
+    // The open ticket was resolved: it leaves the actionable list. Another ticket
     // takes its row, and that ticket's body is read from its first line —
     // never at the scroll the operator had reached in a different one.
     tickets = [ticket("FT-0301"), ticket("FT-0302", "resolved", 80), ticket("FT-0303", "open", 80)];
