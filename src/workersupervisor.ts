@@ -109,10 +109,12 @@ import {
 import { workerProcessEnv } from "./workerenv.js";
 import { WorkerBreaker, type BreakerLimits } from "./workerbreaker.js";
 import { WORKER_EXIT_AUTH, WORKER_EXIT_PROVIDER, providerBackoffMs } from "./providerfailure.js";
+import { prSessionName } from "./pr-session-lifecycle.js";
 import type { SessionCommandKind, SessionCommandRow, StateStore } from "./state.js";
 import {
   WorkerLeases,
   judgeLease,
+  leaseDirOf,
   killLease,
   realProc,
   sendSignal,
@@ -461,7 +463,7 @@ export class WorkerSupervisor {
 
   constructor(private readonly deps: WorkerSupervisorDeps) {
     this.limits = { ...DEFAULT_WORKER_LIMITS, ...deps.limits };
-    this.leases = new WorkerLeases(join(deps.runDir, "workers"));
+    this.leases = new WorkerLeases(leaseDirOf(deps.runDir));
     this.spawnFn = deps.spawn ?? nodeSpawn;
     this.proc = deps.proc ?? realProc;
     this.signal = deps.signal ?? sendSignal;
@@ -641,7 +643,7 @@ export class WorkerSupervisor {
     payload: string;
   }): SessionCommandRow {
     const { store } = this.deps;
-    const session = `pr-${input.pr}`;
+    const session = prSessionName(input.pr);
     const blocking = store.blockingSessionCommand(session);
     if (blocking) throw new Error(`session command ${blocking.id} is ${blocking.status}`);
     if (input.kind === "round" && input.round_no !== null) {
@@ -1430,7 +1432,7 @@ export class WorkerSupervisor {
   /** The PR's worker, if it can be controlled: running, past `ready`, and not
    * already on its way out. A refusal says why. */
   private controllable(pr: number): LiveWorker | string {
-    const rec = this.bySession.get(`pr-${pr}`);
+    const rec = this.bySession.get(prSessionName(pr));
     if (!rec || rec.settled) return `no worker is running for #${pr}`;
     if (rec.killedFor !== undefined) return `the worker of #${pr} is ending`;
     if (rec.readyAt === undefined) return `the worker of #${pr} has not opened its session yet`;
@@ -1497,7 +1499,7 @@ export class WorkerSupervisor {
    * cannot be reached, has its group sent SIGKILL.
    */
   async abortRound(pr: number): Promise<ControlResult> {
-    const rec = this.bySession.get(`pr-${pr}`);
+    const rec = this.bySession.get(prSessionName(pr));
     if (!rec || rec.settled) return { ok: false, reason: `no worker is running for #${pr}` };
     if (rec.killedFor !== undefined)
       return { ok: true, ack: "handled", command_id: rec.row.id, killed: rec.forceKilled };

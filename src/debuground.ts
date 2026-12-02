@@ -64,6 +64,7 @@ import type { CommandLookup } from "./ipc/protocol.js";
 import { lensDirOf, roundPassesDir, type WorkerSpec } from "./ipc/workerspec.js";
 import { sessionCommandMarker } from "@quickchatai/pi-quickreview/src/session-command.js";
 import { findReviewerStub } from "@quickchatai/pi-quickreview/src/reviewerstub.js";
+import type { SpawnVerdict } from "./workerbreaker.js";
 import { verifiedPayload } from "./session-command-payload.js";
 import type { HostLeaseRow, SessionCommandRow, StateStore } from "./state.js";
 import { killHostPane } from "./takeover.js";
@@ -170,9 +171,7 @@ export type DebugRefusal =
   | "failed";
 
 /** What the breaker's gate answers (src/workerbreaker.ts `gate`). */
-export type DebugGate = (
-  pr: number,
-) => { ok: true } | { ok: false; why: "draining" | "parked"; reason: string };
+export type DebugGate = (pr: number) => SpawnVerdict;
 
 /** What the manager asks the WorkerSupervisor, the single writer of session_commands
  * rows, to do with the round command it hosts (`claimHosted`, `markHostedStarted` and
