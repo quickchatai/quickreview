@@ -102,6 +102,7 @@ import {
   type TransientFailureCause,
 } from "./state.js";
 import { enforceLedgerFreshness } from "./ledgercheck.js";
+import { ledgerFilePath, sessionDirPath } from "./sessionpaths.js";
 import {
   findingsRecordPath,
   readFindingsRecord,
@@ -3306,7 +3307,7 @@ export class VerdictWatcher {
     const custom = this.deps.ledgerPathFor;
     if (custom) return custom(pr);
     const root = this.deps.root ?? sandboxRoot();
-    return join(root, "state", "ledgers", `pr-${pr}.md`);
+    return ledgerFilePath(root, `pr-${pr}`);
   }
 
   /** Enforce the end-of-round ledger rewrite: header must read
@@ -3580,7 +3581,7 @@ export class VerdictWatcher {
     const custom = this.deps.usage?.sessionDirFor;
     if (custom) return custom(pr);
     const root = this.deps.root ?? sandboxRoot();
-    return join(root, this.deps.cfg.pi.session_dir, `pr-${pr}`);
+    return sessionDirPath(root, this.deps.cfg.pi.session_dir, `pr-${pr}`);
   }
 
   /**
@@ -3850,17 +3851,21 @@ export class VerdictWatcher {
     if (this.owedResumed) return;
     const { store } = this.deps;
     const owed = store.owedRoundMeasurements();
-    this.owedResumed = true;
+    // Marked resumed only once every owed round resumed: a round whose resume
+    // threw keeps its obligation in the store and is tried again next sweep.
+    let allResumed = true;
     for (const round of owed) {
       try {
         this.resumeOwedMeasurement(round);
       } catch (err) {
+        allResumed = false;
         this.log(
           `verdicts: resuming #${round.pr} round ${round.round_no}'s measurement failed`,
           err,
         );
       }
     }
+    if (allResumed) this.owedResumed = true;
   }
 
   private resumeOwedMeasurement(round: RoundRow): void {
@@ -4294,20 +4299,29 @@ export class VerdictWatcher {
         stage === "provider_unavailable"
           ? "provider_transient"
           : this.transientCause(round, detail, "infrastructure_exhausted");
-      const failure = this.deps.store.terminalizeInfrastructureReviewFailure({
-        pr,
-        command_id: command.id,
-        round_id: round.id,
-        round_no: roundNo,
-        head_sha: successor?.head_sha ?? this.deps.store.getPr(pr)?.head_sha ?? head,
-        stage,
-        detail,
-        attempts: cap,
-        retry_cap: cap,
-        summary: `infrastructure recovery exhausted after ${cap} self-requeue(s) — ${reason}`,
-        ...(cause ? { cause, nothing_posted: this.nothingPosted(round) } : {}),
-      });
-      if (!failure) {
+      // The terminal CAS and the owed measurement commit together: a kill
+      // between them cannot leave a terminal round nothing ever measures.
+      const terminal = this.deps.store.db
+        .transaction(() => {
+          const failure = this.deps.store.terminalizeInfrastructureReviewFailure({
+            pr,
+            command_id: command.id,
+            round_id: round.id,
+            round_no: roundNo,
+            head_sha: successor?.head_sha ?? this.deps.store.getPr(pr)?.head_sha ?? head,
+            stage,
+            detail,
+            attempts: cap,
+            retry_cap: cap,
+            summary: `infrastructure recovery exhausted after ${cap} self-requeue(s) — ${reason}`,
+            ...(cause ? { cause, nothing_posted: this.nothingPosted(round) } : {}),
+          });
+          return { failure, owed: failure ? this.oweMeasurement(round) : null };
+        })
+        .immediate();
+      const failure = terminal.failure;
+      const owedMeasurement = terminal.owed;
+      if (!failure || !owedMeasurement) {
         // An operator/verdict/concurrent recovery won the exact terminal CAS.
         return this.deps.store.reviewFailureForCommand(command.id)?.work_owed === 1
           ? "exhausted"
@@ -4318,7 +4332,7 @@ export class VerdictWatcher {
       // the terminal CAS and them (the measurement reads its transcripts
       // async), and in the background: this is the round-stage supervisor's
       // serialized scan.
-      const owed = this.oweMeasurement(round);
+      const owed = owedMeasurement;
       this.deps.store.logEvent("self_requeue_cap_exhausted", pr, {
         round_id: round.id,
         round_no: roundNo,
@@ -4726,10 +4740,14 @@ export class VerdictWatcher {
   private async fenceForRecovery(
     round: RoundRow,
     mode: SelfRequeueMode,
-  ): Promise<"kill_failed" | "verdict_won" | "posting_won" | "fenced"> {
+  ): Promise<"kill_failed" | "superseded" | "verdict_won" | "posting_won" | "fenced"> {
     const { store } = this.deps;
     const kill = this.deps.hooks.killSession;
     if ((mode === "alive_stuck" || mode === "infrastructure_active") && kill) {
+      // The kill is keyed by PR, not by round: if the round was ended or
+      // replaced since the caller read it, the PR's current session belongs to
+      // the replacement and must not be killed on this round's behalf.
+      if (!this.stillRunning(round)) return "superseded";
       try {
         await kill.call(this.deps.hooks, round.pr);
       } catch (error) {
@@ -4871,6 +4889,7 @@ export class VerdictWatcher {
       return false;
     }
     const fence = await this.fenceForRecovery(round, mode);
+    if (fence === "superseded") return true;
     if (fence === "kill_failed") {
       this.log(
         `verdicts: refusing ${mode} requeue for #${round.pr}; old session could not be stopped`,
@@ -5042,6 +5061,16 @@ export class VerdictWatcher {
     } catch {
       clearSilent(); // an unreadable signal is not evidence
       return;
+    }
+    // A dead session cannot receive a redelivery, and the deadline sweep owns
+    // it (stuck triage → `dead` requeue): spending this net's marks and
+    // recovery counters on it would only burn the budget the real recovery
+    // needs. An unreadable liveness signal is not evidence either way, so the
+    // net proceeds.
+    try {
+      if (!(await hooks.sessionAlive.call(hooks, round.pr))) return;
+    } catch {
+      // unknown liveness: carry on
     }
     // Two consecutive observations before acting. The receipt is a fact, but
     // the window around it is not: a prompt delivered a moment ago may not yet

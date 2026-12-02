@@ -30,6 +30,7 @@ import {
   type OvSessionLifecycle,
 } from "./memory/ovsession.js";
 import { newestSessionFile } from "./sessionjsonl.js";
+import { ledgerFilePath, sessionDirPath, sessionsRootPath } from "./sessionpaths.js";
 import type { StateStore } from "./state.js";
 import type { OvSessionSweepReport, RoundOrder } from "@quickchatai/pi-quickreview/src/types.js";
 import type { WorktreeManager } from "./worktrees.js";
@@ -125,15 +126,15 @@ export class PrSessionLifecycle {
 
   /** Where every session's `--session-dir` lives (one subdir per session). */
   sessionsRoot(): string {
-    return join(this.root, this.cfg.pi.session_dir);
+    return sessionsRootPath(this.root, this.cfg.pi.session_dir);
   }
 
   sessionDir(session: string): string {
-    return join(this.sessionsRoot(), session);
+    return sessionDirPath(this.root, this.cfg.pi.session_dir, session);
   }
 
   ledgerPath(session: string): string {
-    return join(this.root, "state", "ledgers", `${session}.md`);
+    return ledgerFilePath(this.root, session);
   }
 
   archiveDir(session: string): string {
