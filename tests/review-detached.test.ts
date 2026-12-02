@@ -265,6 +265,25 @@ describe("status", () => {
     expect(json(h)).toMatchObject({ timed_out: true, state: "running" });
   });
 
+  // MUTATION: sleep the whole POLL_MS in runDetachedVerb's wait loop — the
+  // wait ends up to a whole poll past its --timeout, and this fails.
+  it("--wait gives up at its --timeout, never a poll past it", async () => {
+    const h = harness();
+    await runDetachedVerb("start", [], true, h.deps);
+    for (const [timeout, waited] of [
+      ["5", 5_000],
+      ["0.5", 500],
+    ] as const) {
+      const t0 = h.clock.t;
+      h.lines.length = 0;
+      expect(await runDetachedVerb("status", ["--wait", "--timeout", timeout], true, h.deps)).toBe(
+        3,
+      );
+      expect(h.clock.t - t0, `--timeout ${timeout}`).toBe(waited);
+      expect(json(h)).toMatchObject({ timed_out: true, state: "running" });
+    }
+  });
+
   it("exits 2 on usage errors and 1 when there is no such run", async () => {
     const h = harness();
     expect(await runDetachedVerb("status", ["--timeout", "5"], true, h.deps)).toBe(2);

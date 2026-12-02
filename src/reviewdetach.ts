@@ -527,13 +527,15 @@ export async function runDetachedVerb(
   }
 
   let cur = o;
-  const t0 = deps.now();
+  const deadline = timeout !== undefined ? deps.now() + timeout * 1000 : undefined;
   while (wait && cur.state === "running") {
-    if (timeout !== undefined && deps.now() - t0 >= timeout * 1000) {
+    const left = deadline === undefined ? POLL_MS : deadline - deps.now();
+    if (left <= 0) {
       const v = view(cur, deps.now());
       return emit(3, `${text(v)}\nstill running after ${timeout}s`, { ...v, timed_out: true });
     }
-    await deps.sleep(POLL_MS);
+    // The last sleep ends at the deadline, never a whole poll past it.
+    await deps.sleep(Math.min(POLL_MS, left));
     cur = observe(deps.home, cur.run.run_id, deps) ?? cur;
   }
   const v = view(cur, deps.now());
