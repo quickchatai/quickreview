@@ -15,7 +15,7 @@ export interface CiLinter {
   tool: string;
   /** Repo-relative config files found for it (may be empty: defaults). */
   configs: string[];
-  /** Repo-relative CI files that invoke it. */
+  /** Repo-relative CI definitions and the reachable wrapper files (Makefile, package.json, ...) that invoke it. */
   ci: string[];
   /** File extensions its rules cover. */
   covers: RegExp;
