@@ -1,11 +1,12 @@
 // `qcr live` (src/livecli.ts) and the live part of `qcr review status`
 // (src/reviewdetach.ts): both read a run's LiveEvent logs from disk.
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { newRenderState, renderLiveEvent, runLive, type LiveCliDeps } from "../src/livecli.js";
-import { liveRoundDir } from "@quickchatai/pi-quickreview/src/live/events.js";
+import { HEARTBEAT_FILE } from "@quickchatai/pi-quickreview/src/heartbeat.js";
+import { LIVE_MAIN_FILE, liveRoundDir } from "@quickchatai/pi-quickreview/src/live/events.js";
 import { createLiveWriter } from "@quickchatai/pi-quickreview/src/live/writer.js";
 import { runDetachedVerb, type DetachDeps } from "../src/reviewdetach.js";
 
@@ -15,8 +16,20 @@ afterAll(() => rmSync(tmp, { recursive: true, force: true }));
 let n = 0;
 const sha = "e".repeat(64);
 
+/** A round's main log with its session start and one turn begun. */
+function writeLog(roundDir: string, key: string): void {
+  const sink = createLiveWriter({ dir: roundDir, env: {} }).main({
+    key,
+    round: 1,
+    pr: 7,
+    session: key,
+  });
+  sink.feed({ type: "agent_start" });
+  sink.close();
+}
+
 /** A registry home with one run whose work dir holds a live round. */
-function registry(opts: { settle?: boolean; exit?: boolean } = {}): {
+function registry(opts: { settle?: boolean; exit?: boolean; container?: string } = {}): {
   home: string;
   runId: string;
   runRoot: string;
@@ -34,7 +47,8 @@ function registry(opts: { settle?: boolean; exit?: boolean } = {}): {
       key: "pr:o/r#7",
       label: "PR o/r#7",
       argv: [],
-      pid: 4242,
+      pid: opts.container !== undefined ? null : 4242,
+      ...(opts.container !== undefined ? { container: opts.container } : {}),
       started_at: 1,
     }),
   );
@@ -198,6 +212,103 @@ describe("qcr live", () => {
     const { home, runId } = registry();
     const { deps } = cliDeps(home, { alive: () => false });
     expect(await runLive([runId, "--follow"], false, deps)).toBe(0);
+  });
+
+  it("with no run id, reads the run started last, whatever its id sorts as", async () => {
+    // Two runs of one second: the ids sort by their random tail, not by start.
+    const home = join(tmp, `home${n++}`);
+    const run = (id: string, startedAt: number, key: string): void => {
+      const dir = join(home, "runs", id);
+      const roundDir = liveRoundDir(join(dir, "work", "w"), key, 1);
+      writeLog(roundDir, key);
+      writeFileSync(
+        join(dir, "run.json"),
+        JSON.stringify({ run_id: id, key, label: key, argv: [], pid: 1, started_at: startedAt }),
+      );
+    };
+    run("20261001100000-ffffff", 1_000, "review-older");
+    run("20261001100000-000000", 2_000, "review-newer");
+    const { deps, lines } = cliDeps(home);
+    expect(await runLive([], false, deps)).toBe(0);
+    expect(lines.join("\n")).toMatch(/session review-newer/);
+    expect(lines.join("\n")).not.toMatch(/review-older/);
+  });
+
+  it("of a run with two work roots, reads the round written last", async () => {
+    const { home, runId } = registry({ settle: true });
+    const work = join(home, "runs", runId, "work");
+    // a root that sorts after the run's own, holding an older log
+    const older = liveRoundDir(join(work, "zz-older"), "review-old", 1);
+    writeLog(older, "review-old");
+    const past = new Date(Date.now() - 3_600_000);
+    utimesSync(join(older, LIVE_MAIN_FILE), past, past);
+    const { deps, lines } = cliDeps(home);
+    expect(await runLive([runId], false, deps)).toBe(0);
+    expect(lines.join("\n")).toMatch(/session review-x/);
+  });
+
+  it("--follow keeps on past a turn that settled when a later turn has started", async () => {
+    const { home, runId, roundDir } = registry({ settle: true });
+    // The session took a follow-up: a second turn is running.
+    const again = createLiveWriter({ dir: roundDir, env: {} }).main({
+      key: "review-x",
+      round: 2,
+      pr: 7,
+      session: "review-x",
+    });
+    again.feed({ type: "agent_start" });
+    again.close();
+    let polls = 0;
+    const { deps, lines } = cliDeps(home, {
+      sleep: async () => {
+        polls++;
+        if (polls > 5) throw new Error("still following");
+        if (polls === 1) {
+          const end = createLiveWriter({ dir: roundDir, env: {} }).main({
+            key: "review-x",
+            round: 2,
+            pr: 7,
+            session: "review-x",
+          });
+          end.feed({ type: "agent_settled", aborted: false });
+          end.close();
+        }
+      },
+    });
+    expect(await runLive([runId, "--follow"], false, deps)).toBe(0);
+    expect(polls).toBe(1);
+    expect(lines.filter((l) => /agent settled/.test(l))).toHaveLength(2);
+  });
+
+  it("stops following a container run whose driver's heartbeat has stopped", async () => {
+    // The wrapper's container list is what it saw when this call started:
+    // it still names a container that has since died.
+    const { home, runId } = registry({ container: "qcr-review-1" });
+    const dir = join(home, "runs", runId);
+    const beat = (at: number): void =>
+      writeFileSync(
+        join(dir, HEARTBEAT_FILE),
+        JSON.stringify({ seq: 1, at, pid: 9, deadline_at: null, pgids: [] }),
+      );
+    beat(100_000);
+    let now = 101_000;
+    let polls = 0;
+    const { deps } = cliDeps(home, {
+      alive: () => {
+        throw new Error("a container run has no pid");
+      },
+      liveContainers: () => new Set(["qcr-review-1"]),
+      now: () => now,
+      sleep: async () => {
+        polls++;
+        if (polls > 5) throw new Error("still following a dead container");
+        // the beat advanced once, then the container died
+        if (polls === 1) beat(102_000);
+        now += 10_000;
+      },
+    });
+    expect(await runLive([runId, "--follow"], false, deps)).toBe(0);
+    expect(polls).toBe(2);
   });
 
   it("refuses clearly: no run, no log yet, bad arguments", async () => {

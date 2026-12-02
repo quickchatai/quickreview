@@ -3,12 +3,15 @@
 // said and did, tool by tool, and with `--lens` one lens session's.
 //
 // RUN_ID is a detached run (`qcr review start`), DIR a run directory or a round
-// directory (`.../state/live/<key>/r<n>`); with neither, the newest run. With
-// `--follow` it keeps reading what is appended until the session settles or the
-// run is over. The log is read by byte offset, so a follow never re-reads, and
-// a line a writer is still finishing is left for the next poll.
+// directory (`.../state/live/<key>/r<n>`); with neither, the run started last
+// (its record's `started_at`, as `qcr review status` picks it). With
+// `--follow` it keeps reading what is appended until the session settles (its
+// last turn has settled and no later one has started) or the run is over. The
+// log is read by byte offset, so a follow never re-reads, and a line a writer is
+// still finishing is left for the next poll.
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { HEARTBEAT_FILE, readBeat } from "@quickchatai/pi-quickreview/src/heartbeat.js";
 import {
   LIVE_MAIN_FILE,
   lensLogName,
@@ -32,11 +35,19 @@ export interface LiveCliDeps {
   sleep: (ms: number) => Promise<void>;
   /** Whether a pid is alive (to stop following a run that died). */
   alive: (pid: number) => boolean;
-  /** The review containers that are up, for runs that are one (null: not told). */
+  /** The review containers that are up, for runs that are one (null: not told).
+   * The wrapper tells it once, when the call starts: a follow outlives it. */
   liveContainers?: () => ReadonlySet<string> | null;
+  /** The clock a run's heartbeat is judged by (ms since the epoch). Absent:
+   * `Date.now`. */
+  now?: () => number;
 }
 
 const POLL_MS = 500;
+
+/** A driver's heartbeat older than this has stopped (the driver rewrites it
+ * every 2 s; the watchdog's `WATCHDOG_STALE_MS` in src/reviewdetach.ts). */
+const BEAT_STALE_MS = 15_000;
 
 const clock = (at: string): string => at.slice(11, 19);
 
@@ -176,16 +187,57 @@ function runRoots(runDir: string): string[] {
   }
 }
 
+/** A run id as the registry names its directories. */
+const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+/** The run started last, by its record's `started_at` (an id sorts by the
+ * second at best, and a container run's id is the wrapper's); a record with no
+ * start sorts first, ties by id. */
 function newestRun(home: string): string | undefined {
   const runs = join(home, "runs");
+  let ids: string[];
   try {
-    return readdirSync(runs)
-      .filter((d) => existsSync(join(runs, d, "run.json")))
-      .sort()
-      .at(-1);
+    ids = readdirSync(runs);
   } catch {
     return undefined;
   }
+  const started = (id: string): number | null => {
+    const run = readJson<{ started_at?: unknown }>(join(runs, id, "run.json"));
+    if (run === null) return null;
+    return typeof run.started_at === "number" && Number.isFinite(run.started_at)
+      ? run.started_at
+      : -Infinity;
+  };
+  return ids
+    .filter((id) => RUN_ID.test(id))
+    .map((id) => ({ id, at: started(id) }))
+    .filter((r): r is { id: string; at: number } => r.at !== null)
+    .sort((a, b) => a.at - b.at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+    .at(-1)?.id;
+}
+
+function mtimeMs(path: string): number {
+  try {
+    return statSync(path).mtimeMs;
+  } catch {
+    return 0;
+  }
+}
+
+/** Of the newest round of each root, the one written last (`latestLiveRound`'s
+ * rule across roots, which a directory listing's order is not). */
+function latestOfRoots(roots: readonly string[]): LiveRoundRef | undefined {
+  return roots
+    .map((r) => latestLiveRound(r))
+    .filter((r): r is LiveRoundRef => r !== undefined)
+    .reduce<LiveRoundRef | undefined>(
+      (best, r) =>
+        best === undefined ||
+        mtimeMs(join(r.dir, LIVE_MAIN_FILE)) >= mtimeMs(join(best.dir, LIVE_MAIN_FILE))
+          ? r
+          : best,
+      undefined,
+    );
 }
 
 function resolveTarget(
@@ -199,7 +251,7 @@ function resolveTarget(
   let container: string | undefined;
   const id = arg ?? newestRun(deps.home);
   const run =
-    id !== undefined && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(id)
+    id !== undefined && RUN_ID.test(id)
       ? readJson<{ pid: number | null; container?: string }>(
           join(deps.home, "runs", id, "run.json"),
         )
@@ -227,10 +279,7 @@ function resolveTarget(
           .flatMap((r) => listLiveRounds(r))
           .filter((r) => r.round === round)
           .at(-1)
-      : roots
-          .map((r) => latestLiveRound(r))
-          .filter((r): r is LiveRoundRef => r !== undefined)
-          .at(-1);
+      : latestOfRoots(roots);
   if (pick === undefined)
     return round !== undefined
       ? `no round ${round} log yet`
@@ -294,10 +343,15 @@ export async function runLive(
   const state = newRenderState();
   let offset = 0;
   let announced = false;
+  // Whether the session's LAST turn has settled: a settlement followed by a new
+  // turn's start (a follow-up, a steer) is not the end of the session.
+  let settled = false;
   for (;;) {
     const read = readLiveEvents(file, offset);
     offset = read.nextOffset;
     for (const e of read.events) {
+      if (e.type === "agent_settled") settled = true;
+      else if (e.type === "agent_start") settled = false;
       if (json) deps.out(JSON.stringify(e));
       else for (const line of renderLiveEvent(e, state)) deps.out(line);
     }
@@ -307,9 +361,7 @@ export async function runLive(
       if (lens === undefined && lenses.length > 0)
         deps.out(`(lens logs: ${lenses.join(", ")}; read one with --lens ID)`);
     }
-    const settled = read.events.some((e) => e.type === "agent_settled");
-    if (!follow || (settled && lens === undefined)) return 0;
-    if (lens !== undefined && settled) return 0;
+    if (!follow || settled) return 0;
     // A run that ended, or whose driver died, writes nothing more.
     if (target.runDir !== undefined && ended(target.runDir, target, deps)) {
       const last = readLiveEvents(file, offset);
@@ -323,10 +375,15 @@ export async function runLive(
 function ended(runDir: string, run: Pick<Target, "pid" | "container">, deps: LiveCliDeps): boolean {
   if (existsSync(join(runDir, "exit.json")) || existsSync(join(runDir, "stopped.json")))
     return true;
-  // a container run's liveness is the wrapper's list of the containers that are up
   if (run.container !== undefined) {
+    // A container that is not on the wrapper's list is gone. The list is the
+    // one the wrapper made when this call started, so a container on it may
+    // have died since: its driver's heartbeat, which stops with it, says so.
+    // No beat yet (a driver not started) is no answer, and the follow goes on.
     const live = deps.liveContainers?.() ?? null;
-    return live !== null && !live.has(run.container);
+    if (live !== null && !live.has(run.container)) return true;
+    const beat = readBeat(join(runDir, HEARTBEAT_FILE));
+    return beat !== null && (deps.now ?? Date.now)() - beat.at > BEAT_STALE_MS;
   }
   return run.pid !== null && !deps.alive(run.pid);
 }

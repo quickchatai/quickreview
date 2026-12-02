@@ -835,6 +835,85 @@ describe("restart command delivery receipts", () => {
   });
 });
 
+describe("restart-session never acts beside a pane that holds the session", () => {
+  const grant = (store: StateStore, pr: number, kind: "takeover" | "debug") =>
+    store.grantHostLease({
+      pr,
+      kind,
+      token: `t-${kind}`,
+      commandId: `${kind}-t`,
+      holder: "operator",
+      at: T0,
+    });
+
+  it("refuses under a takeover lease: no kill, no rotation, nothing requeued", async () => {
+    const { store, pr } = setup();
+    expect(grant(store, pr, "takeover").ok).toBe(true);
+    const killSession = vi.fn(async () => {});
+    const rotateSession = vi.fn(async () => () => {});
+    const pump = vi.fn(async () => {});
+
+    const result = await recoverPrForOperator(
+      { store, pump, killSession, rotateSession, workerRuns: () => false },
+      pr,
+      "restart-session",
+    );
+
+    expect(result).toMatchObject({ ok: false });
+    expect(result.reason).toContain("takeover lease");
+    expect(result.reason).toContain("release");
+    expect(killSession).not.toHaveBeenCalled();
+    expect(rotateSession).not.toHaveBeenCalled();
+    expect(pump).not.toHaveBeenCalled();
+    expect(store.hostLease(pr)?.kind).toBe("takeover");
+  });
+
+  it("refuses under a debug lease, and leaves the pane's round command running", async () => {
+    const { store, dir, pr } = setup();
+    const c = command(store, dir, pr);
+    // the debug round adopts the pending round order, and its pane runs it
+    expect(grant(store, pr, "debug").ok).toBe(true);
+    expect(store.claimSessionCommand(c.row.id, "debug-pane", T0)).toBeDefined();
+    const killSession = vi.fn(async () => {});
+    const rotateSession = vi.fn(async () => () => {});
+    const pump = vi.fn(async () => {});
+
+    const result = await recoverPrForOperator(
+      { store, pump, killSession, rotateSession, workerRuns: () => false },
+      pr,
+      "restart-session",
+    );
+
+    expect(result).toMatchObject({ ok: false });
+    expect(result.reason).toContain("debug lease");
+    expect(killSession).not.toHaveBeenCalled();
+    expect(rotateSession).not.toHaveBeenCalled();
+    expect(store.getSessionCommand(c.row.id)?.status).toBe("running");
+    expect(store.blockingSessionCommand(`pr-${pr}`)?.id).toBe(c.row.id);
+  });
+
+  it("refuses a lease granted while the kill was in flight, before anything rotates", async () => {
+    const { store, pr } = setup();
+    const killSession = vi.fn(async () => {
+      expect(grant(store, pr, "takeover").ok).toBe(true);
+    });
+    const rotateSession = vi.fn(async () => () => {});
+    const pump = vi.fn(async () => {});
+
+    const result = await recoverPrForOperator(
+      { store, pump, killSession, rotateSession, workerRuns: () => false },
+      pr,
+      "restart-session",
+    );
+
+    expect(killSession).toHaveBeenCalledWith(pr);
+    expect(result).toMatchObject({ ok: false });
+    expect(result.reason).toContain("takeover lease");
+    expect(rotateSession).not.toHaveBeenCalled();
+    expect(pump).not.toHaveBeenCalled();
+  });
+});
+
 describe("operator PR recovery reads worker liveness", () => {
   it("rerun-round refuses a PR a worker runs for, and a lease directory it cannot read", async () => {
     const { store, pr } = setup();

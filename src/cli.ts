@@ -2379,6 +2379,7 @@ export async function main(rawArgv: string[]): Promise<void> {
       process.exitCode = await runLive(rest, json, {
         home: join(stateHome(), "review", "detached"),
         liveContainers: () => liveContainersFromEnv(process.env),
+        now: Date.now,
         out: (l) => console.log(l),
         sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
         alive: (pid) => {

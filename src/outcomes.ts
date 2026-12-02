@@ -585,8 +585,11 @@ export class OutcomeCapture {
    * marker is unchanged stands.
    */
   observeBotComments(pr: number, comments: readonly ReviewCommentFull[]): number {
+    // A comment's own read is authoritative for its PR too: a row a local fact
+    // placed on another PR moves to the comment's, and its link goes with it.
     const keep =
       "(finding_comments.via = 'marker'" +
+      " AND finding_comments.pr = excluded.pr" +
       " AND finding_comments.marker_round IS excluded.marker_round" +
       " AND finding_comments.marker_key IS excluded.marker_key)";
     const stmt = this.store.db.prepare(
@@ -596,7 +599,7 @@ export class OutcomeCapture {
        VALUES (@comment_id, @pr, @review_id, @path, @line, @head, @marker_round, @marker_key,
           @created_at, 'github', @seen_at)
        ON CONFLICT(comment_id) DO UPDATE SET
-         review_id = excluded.review_id, path = excluded.path, line = excluded.line,
+         pr = excluded.pr, review_id = excluded.review_id, path = excluded.path, line = excluded.line,
          head = excluded.head, marker_round = excluded.marker_round,
          marker_key = excluded.marker_key, created_at = excluded.created_at, source = 'github',
          seen_at = excluded.seen_at,
@@ -605,6 +608,7 @@ export class OutcomeCapture {
          via = CASE WHEN ${keep} THEN finding_comments.via ELSE NULL END,
          linked_at = CASE WHEN ${keep} THEN finding_comments.linked_at ELSE NULL END
        WHERE finding_comments.source != 'github'
+          OR finding_comments.pr IS NOT excluded.pr
           OR finding_comments.review_id IS NOT excluded.review_id
           OR finding_comments.path IS NOT excluded.path
           OR finding_comments.line IS NOT excluded.line
@@ -643,10 +647,11 @@ export class OutcomeCapture {
   }
 
   /** Link facts the state database already holds: the root a human reply
-   * names (when the registry says the bot posted it — its path, and its line
-   * as GitHub reported it then, which may have drifted from the posted one)
-   * and a record's own `thread_id`. Never overwrites a row: the bot's own
-   * comment, when read, replaces these facts (and re-opens their link). */
+   * names (when the registry says the bot posted it ON THIS PR — its path, and
+   * its line as GitHub reported it then, which may have drifted from the
+   * posted one) and a record's own `thread_id` (the same test: a record can
+   * name any number). Never overwrites a row: the bot's own comment, when
+   * read, replaces these facts (and re-opens their link). */
   private ingestLocalFacts(pr: number, posted: readonly RoundFindingRow[]): void {
     const insert = this.store.db.prepare(
       `INSERT OR IGNORE INTO finding_comments (comment_id, pr, path, line, created_at, source, seen_at)
@@ -660,6 +665,8 @@ export class OutcomeCapture {
       "UPDATE finding_comments SET created_at = ? WHERE comment_id = ? AND created_at IS NULL",
     );
     const seen = this.ts();
+    const ours = (commentId: number): boolean =>
+      this.store.botCommentPr(commentId, "review_comment") === pr;
     const add = (commentId: number, path: string | null, line: number | null, source: string) => {
       const postedAt = this.store.botCommentPostedAt(commentId, "review_comment");
       insert.run(commentId, pr, path, line, postedAt, source, seen);
@@ -668,12 +675,11 @@ export class OutcomeCapture {
     this.store.db.transaction(() => {
       for (const c of this.store.prComments(pr)) {
         if (c.source !== "review_comment" || c.in_reply_to_id === null) continue;
-        if (!this.store.isBotComment(c.in_reply_to_id, "review_comment")) continue;
+        if (!ours(c.in_reply_to_id)) continue;
         add(c.in_reply_to_id, c.path, c.line, "reply");
       }
       for (const f of posted) {
-        if (f.thread_id === null || !this.store.isBotComment(f.thread_id, "review_comment"))
-          continue;
+        if (f.thread_id === null || !ours(f.thread_id)) continue;
         add(f.thread_id, f.path, f.line, "record");
       }
     })();
@@ -746,6 +752,12 @@ export class OutcomeCapture {
       "UPDATE finding_comments SET round_no = NULL, finding_key = NULL, via = NULL, linked_at = NULL WHERE comment_id = ?",
     );
     const at = this.ts();
+    // A row an earlier capture placed here for a comment the registry puts on
+    // another PR is no fact of this PR's (its own read moves it there).
+    const foreign = (c: FindingCommentRow): boolean => {
+      const owner = this.store.botCommentPr(c.comment_id, "review_comment");
+      return owner !== undefined && owner !== pr;
+    };
     const resolve = (c: FindingCommentRow): { f: RoundFindingRow; via: LinkVia } | null => {
       if (c.marker_round !== null && c.marker_key !== null) {
         const f = byKey.get(fkey(c.marker_round, c.marker_key));
@@ -767,15 +779,19 @@ export class OutcomeCapture {
       if (named !== undefined) pool = here.filter((f) => f.round_no === named);
       else {
         // The comment's round is the first whose record was parsed after the
-        // comment was posted (a record is written after posting).
-        const rounds = [...new Set(here.map((f) => f.round_no))].sort((a, b) => a - b);
+        // comment was posted (a record is written after posting) — of EVERY
+        // recorded round, so a round with nothing at this anchor leaves the
+        // comment unmatched rather than reaching on to a later round's.
         const created = ms(c.created_at);
+        const anchored = [...new Set(here.map((f) => f.round_no))];
         const round =
           created === null
-            ? rounds.length === 1
-              ? rounds[0]
+            ? anchored.length === 1
+              ? anchored[0]
               : undefined
-            : rounds.find((r) => (recorded.get(r)?.at ?? -Infinity) >= created);
+            : [...recorded.keys()]
+                .sort((a, b) => a - b)
+                .find((r) => recorded.get(r)!.at >= created);
         pool = round === undefined ? [] : here.filter((f) => f.round_no === round);
       }
       if (pool.length === 1) return { f: pool[0]!, via: "path_line" };
@@ -793,8 +809,9 @@ export class OutcomeCapture {
     const hits = new Map<number, { f: RoundFindingRow; via: LinkVia } | null>();
     const claims = new Map<string, { marker: number[]; fallback: number[] }>();
     for (const c of comments) {
-      const hit =
-        c.via === "marker" && c.round_no !== null && c.finding_key !== null
+      const hit = foreign(c)
+        ? null
+        : c.via === "marker" && c.round_no !== null && c.finding_key !== null
           ? (() => {
               const f = byKey.get(fkey(c.round_no, c.finding_key));
               return f ? { f, via: "marker" as LinkVia } : resolve(c);
