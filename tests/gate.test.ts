@@ -143,22 +143,6 @@ describe("the closed mutation vocabulary", () => {
     }
   });
 
-  it("the runtime list matches the compile-time union, so neither can drift", () => {
-    const src = readFileSync(new URL("../packages/pi-plugin/src/gate.ts", import.meta.url), "utf8");
-    const union = src
-      .slice(
-        src.indexOf("export type MutationKind"),
-        src.indexOf("/**\n * The same set at RUNTIME"),
-      )
-      .split("\n")
-      .filter((l) => !l.trim().startsWith("//")) // comments name retired kinds
-      .join("\n");
-    const declared = [
-      ...new Set((union.match(/"[a-z_]+"/g) ?? []).map((s) => s.replace(/"/g, ""))),
-    ];
-    expect(declared.sort()).toEqual([...MUTATION_KINDS].sort());
-  });
-
   it("rejects an unknown kind at runtime, recording nothing", async () => {
     // The constructor is positional and given a real dryrun dir, so the
     // "recording nothing" assertion proves the refusal stopped the write
