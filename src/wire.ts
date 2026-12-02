@@ -15,6 +15,7 @@ import {
   sandboxRoot,
   slackTokenPath,
   refusingProfile,
+  requireReviewedRepo,
   validateSlackConfig,
   withProfileOverlays,
   type Config,
@@ -230,6 +231,9 @@ export function buildParts(
   // The profile's `[posting]` policy rides the same overlay (packages/pi-plugin/src/postingpolicy.ts).
   // A refusal there refuses the config: one line at the entry, never a stack.
   const overlaid = withProfileOverlays(root, loaded);
+  // The repository the daemon reviews: the parser lets the shipped example's
+  // empty `[github] repo` through, the daemon refuses it here, the same way.
+  requireReviewedRepo(overlaid);
   // A failed optional boot migration leaves its destination incomplete. No
   // client, raw session or supervisor may open it until the next clean boot.
   // Memory switched off for this host (no Docker outside the image) is the

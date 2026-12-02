@@ -11,7 +11,7 @@ import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ConfigError } from "@quickchatai/pi-quickreview/src/configerror.js";
 import { parseConfig } from "../src/config.js";
-import { createProductionDaemon, type ProductionParts } from "../src/wire.js";
+import { buildParts, createProductionDaemon, type ProductionParts } from "../src/wire.js";
 
 const FIXTURE = readFileSync(resolve(import.meta.dirname, "fixtures", "config.toml"), "utf8");
 const ENV_KEYS = ["QCR_CONFIG", "QCR_CONFIG_HOME"] as const;
@@ -83,4 +83,38 @@ describe("the daemon's assembly refuses a profile as a config refusal", () => {
     expect((err as Error).message.startsWith(`${cfgFile}: `)).toBe(true);
     expect((err as Error).message).toMatch(said);
   });
+});
+
+// The parser accepts an empty `[github] repo` (the shipped example leaves it
+// to fill in), but the daemon cannot review nothing: its assembly refuses it
+// the way it refuses any other unusable config, a ConfigError naming the live
+// config file, which the direct entry prints as one line — never the
+// adapter's plain "bad repo" Error with a stack.
+describe("the daemon's assembly refuses an unusable [github] repo as a config refusal", () => {
+  // MUTATION: drop the requireReviewedRepo call from buildParts — the
+  // adapter's plain Error comes out instead, and this fails.
+  it.each(['""', '"example-org"', '"example-org/"', '"/example-app"', '"a/b/c"', '" o/r "'])(
+    "repo = %s",
+    (value) => {
+      const toml = FIXTURE.replace(/^repo = ".*"$/m, `repo = ${value}`);
+      expect(toml).not.toBe(FIXTURE);
+      const cfgFile = join(dir, "config.toml");
+      writeFileSync(cfgFile, toml);
+      process.env["QCR_CONFIG_HOME"] = dir;
+      process.env["QCR_CONFIG"] = cfgFile;
+      const root = join(dir, "root");
+      mkdirSync(join(root, "state"), { recursive: true });
+      let err: unknown;
+      try {
+        buildParts(root, parseConfig(toml));
+      } catch (e) {
+        err = e;
+      }
+      expect(err).toBeInstanceOf(ConfigError);
+      expect((err as ConfigError).file).toBe(cfgFile);
+      expect((err as Error).message).toMatch(
+        new RegExp(`^${cfgFile.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}: \\[github\\] repo must name`),
+      );
+    },
+  );
 });

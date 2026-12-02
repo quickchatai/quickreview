@@ -2294,6 +2294,24 @@ export function refusingProfile<T>(load: () => T, file: string = liveConfigPath(
   }
 }
 
+/**
+ * The reviewed repository a daemon boots on: `[github] repo` as `owner/name`,
+ * one non-blank segment each side of the one slash. The parser accepts the
+ * key empty, because the shipped example leaves it to fill in; an entry that
+ * reviews the repository (the daemon's assembly, wire.ts buildParts) refuses
+ * anything else here, as a config refusal naming `file` that the entry prints
+ * as one line (src/configrefusal.ts), as it refuses any other unusable config.
+ */
+export function requireReviewedRepo(cfg: Config, file?: string): void {
+  if (/^[^/\s]+\/[^/\s]+$/.test(cfg.github.repo)) return;
+  throw configErrorAt(
+    file ?? liveConfigPath(),
+    new Error(
+      `config.toml: [github] repo must name the reviewed repository as owner/name (got ${JSON.stringify(cfg.github.repo)})`,
+    ),
+  );
+}
+
 /** `cfg` with its profile's overlays applied (`applyProfileOverlays`), as an
  * entry booting on the live config resolves it: the daemon (wire.ts
  * buildParts) and the regression replay (cli.ts). Refuses as
