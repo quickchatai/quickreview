@@ -389,10 +389,19 @@ export async function cmdCompare(prs: number[], parts?: ProductionParts): Promis
     readRecords: (pr) =>
       readDryrunDir(dryrunDir).filter((r) => r.pr === pr || r.kind === "unparseable"),
     fetchOldReview: oldReviewFetcher(p.adapter, cfg.github),
-    fetchPatches: async (pr) =>
-      (await p.adapter.listPrFiles(pr))
-        .filter((f) => typeof f.patch === "string")
-        .map((f) => ({ path: f.filename, patch: f.patch! })),
+    // The diff and the head it is the diff of: the head read on both sides of
+    // the files read, so a push landing in between pins nothing (null).
+    fetchPatches: async (pr) => {
+      const before = (await p.adapter.getPr(pr)).head_sha;
+      const files = await p.adapter.listPrFiles(pr);
+      const after = (await p.adapter.getPr(pr)).head_sha;
+      return {
+        head_sha: before !== "" && before === after ? after : null,
+        patches: files
+          .filter((f) => typeof f.patch === "string")
+          .map((f) => ({ path: f.filename, patch: f.patch! })),
+      };
+    },
     readLedger: (pr) => {
       for (const candidate of [
         join(root, "archive", `pr-${pr}`, "ledger.md"),

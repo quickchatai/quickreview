@@ -464,6 +464,7 @@ describe("(d) settled threads", () => {
       },
       records: [],
       patches: [],
+      patchesHead: null,
       ledgerMd: ledger,
     });
     expect(r.settled).toHaveLength(1);
@@ -479,8 +480,38 @@ describe("report rendering", () => {
     sandboxReview: sandboxReviewFrom(sandboxRecords, 501),
     records: sandboxRecords,
     patches,
+    patchesHead: "deadbeef",
     ledgerMd: "- `api/handler.py` naming — SETTLED",
   };
+
+  // Gate (c) grades anchors against a diff, so it must be the diff the
+  // sandbox reviewed: the PR's diff now, at a head that moved since the
+  // round, is someone else's. Unestablished is not a pass.
+  // MUTATION: grade with `checkAnchors(...)` whatever `patchesHead` says — this fails.
+  it.each([
+    ["a moved head", "cafebabe"],
+    ["an unknown head", null],
+  ])("never grades anchors against the diff at %s", (_label, head) => {
+    const r = comparePr({ ...input, patchesHead: head });
+    expect(r.anchors.map((a) => a.status)).toEqual(["unverified-diff", "unverified-diff"]);
+    expect(r.gatesPass).toBe(false);
+    expect(r.markdown).toContain("(c) Anchor validity — FAIL (2)");
+    expect(r.markdown).toContain("deadbeef");
+  });
+
+  it("grades anchors when the diff in hand is at the reviewed head", () => {
+    const r = comparePr({ ...input, patchesHead: "DEADBEEF" });
+    expect(r.anchors.every((a) => a.status === "on-changed-line")).toBe(true);
+    expect(r.gatesPass).toBe(true);
+  });
+
+  it("a review recorded without its head cannot have its anchors graded", () => {
+    const sandboxReview = { ...sandboxReviewFrom(sandboxRecords, 501)! };
+    delete sandboxReview.commit_id;
+    const r = comparePr({ ...input, sandboxReview });
+    expect(r.anchors.every((a) => a.status === "unverified-diff")).toBe(true);
+    expect(r.gatesPass).toBe(false);
+  });
 
   it("renders all five rubric sections and reproduces both bodies verbatim", () => {
     const r = comparePr(input);
@@ -611,7 +642,7 @@ describe("runCompare", () => {
         dispatchDryRun: async (pr) => void dispatched.push(pr),
         readRecords: (pr) => (pr === 501 ? sandboxRecords : []),
         fetchOldReview: async () => oldReview,
-        fetchPatches: async () => patches,
+        fetchPatches: async () => ({ head_sha: "deadbeef", patches }),
         readLedger: () => "",
         outDir,
       },
@@ -636,7 +667,7 @@ describe("runCompare", () => {
         dispatchDryRun: async () => {},
         readRecords: () => sandboxRecords,
         fetchOldReview: async () => oldReview,
-        fetchPatches: async () => patches,
+        fetchPatches: async () => ({ head_sha: "deadbeef", patches }),
         readLedger: () => "",
         observeDryRun: () => ({ gateIsDryRun: false, executedMutations: 1 }),
         outDir,
@@ -649,6 +680,27 @@ describe("runCompare", () => {
     expect(readFileSync(run.indexPath, "utf8")).toContain("Dry run NOT substantiated on 1 PR(s)");
   });
 
+  it("hands the diff's head to the anchor gate", async () => {
+    const outDir = join(scratch(), "reports");
+    const run = await runCompare(
+      [501],
+      {
+        dispatchDryRun: async () => {},
+        readRecords: () => sandboxRecords,
+        fetchOldReview: async () => oldReview,
+        fetchPatches: async () => ({ head_sha: "cafebabe", patches }),
+        readLedger: () => "",
+        outDir,
+      },
+      () => {},
+    );
+    expect(run.results[0]!.anchors.map((a) => a.status)).toEqual([
+      "unverified-diff",
+      "unverified-diff",
+    ]);
+    expect(run.exitCode).toBe(1);
+  });
+
   it("creates the output directory when missing", async () => {
     const base = scratch();
     const outDir = join(base, "nested", "reports");
@@ -659,7 +711,7 @@ describe("runCompare", () => {
         dispatchDryRun: async () => {},
         readRecords: () => [],
         fetchOldReview: async () => null,
-        fetchPatches: async () => [],
+        fetchPatches: async () => ({ head_sha: null, patches: [] }),
         readLedger: () => "",
         outDir,
       },

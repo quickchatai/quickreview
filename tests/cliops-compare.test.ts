@@ -24,6 +24,9 @@ const fixture = vi.hoisted(() => ({
     line: number;
     body: string;
   }>,
+  /** The PR head each successive getPr answers (the last one repeats). */
+  heads: ["abc"] as string[],
+  files: [] as Array<{ filename: string; patch?: string }>,
 }));
 vi.mock("../src/config.js", async (original) => ({
   ...(await original<typeof import("../src/config.js")>()),
@@ -35,7 +38,10 @@ vi.mock("../src/wire.js", () => ({
     adapter: {
       listReviewsFull: async () => fixture.reviews,
       listReviewCommentsFull: async () => fixture.comments,
-      listPrFiles: async () => [],
+      getPr: async () => ({
+        head_sha: fixture.heads.length > 1 ? fixture.heads.shift()! : fixture.heads[0]!,
+      }),
+      listPrFiles: async () => fixture.files,
     },
   }),
 }));
@@ -45,6 +51,8 @@ afterEach(() => {
   fixture.github = { bot_login: "review-bot" };
   fixture.reviews = [];
   fixture.comments = [];
+  fixture.heads = ["abc"];
+  fixture.files = [];
   if (fixture.root) rmSync(fixture.root, { recursive: true, force: true });
 });
 
@@ -237,4 +245,41 @@ it("in own-account mode, takes the reviewer's review and never the person's own"
   expect(report).toContain("Reviewer verdict");
   expect(report).not.toContain("My own note");
   expect(report).toContain("actual-blocker.ts");
+});
+
+// Gate (c) grades the sandbox's anchors against the PR's diff only when that
+// diff is the one the sandbox reviewed: read at its recorded head, and with
+// the head unchanged across the read.
+// MUTATION: in cmdCompare's fetchPatches, read the head once (before or after the files) — a mid-read case fails.
+it.each([
+  ["at the reviewed head", ["abc"], "ok"],
+  ["after the head moved", ["def"], "unverified-diff"],
+  ["while the head moved away mid-read", ["abc", "def"], "unverified-diff"],
+  ["while the head moved onto it mid-read", ["def", "abc"], "unverified-diff"],
+])("grades anchors only on the reviewed diff (%s)", async (_label, heads, want) => {
+  fixture.root = mkdtempSync(join(tmpdir(), "qcr-compare-head-"));
+  vi.spyOn(console, "log").mockImplementation(() => {});
+  fixture.heads = [...heads];
+  fixture.files = [{ filename: "a.ts", patch: "@@ -1,1 +1,2 @@\n line one\n+line two" }];
+  const directory = join(fixture.root, "state/dryrun");
+  mkdirSync(directory, { recursive: true });
+  writeFileSync(
+    join(directory, "review.json"),
+    JSON.stringify({
+      kind: "create_review",
+      method: "POST",
+      path: "/repos/test/repo/pulls/501/reviews",
+      pr: 501,
+      body: {
+        event: "COMMENT",
+        body: "note",
+        commit_id: "abc",
+        comments: [{ path: "a.ts", line: 2, body: "on the added line" }],
+      },
+    }),
+  );
+  const code = await cmdCompare([501]);
+  const report = readFileSync(join(fixture.root, "reports/501-compare.md"), "utf8");
+  expect(report).toContain(`| \`a.ts\` | 2 | ${want === "ok" ? "ok" : `**${want}**`} |`);
+  expect(code).toBe(want === "ok" ? 0 : 1);
 });
