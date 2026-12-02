@@ -83,6 +83,24 @@ describe("pickup (the thread root)", () => {
     );
   });
 
+  // MUTATION: render the counts unconditionally — a size dispatch could not
+  // read (GitHub cut the file list short) is announced as "null files".
+  it("says the size is unknown when dispatch could not read it, never a count", () => {
+    const text = pickupMessage(cfg, {
+      pr: 5263,
+      title: "Add rate limiting",
+      author: "alice",
+      round_no: 1,
+      round_type: "first",
+      changed_files: null,
+      additions: null,
+      deletions: null,
+      lenses: ["pass-baseline"],
+    });
+    expect(text).toContain("_round 1 · first review · size unknown · lenses: pass-baseline_");
+    expect(text).not.toMatch(/null|files,/);
+  });
+
   it("renders re-review and staleness round types in words", () => {
     const base = {
       pr: 1,

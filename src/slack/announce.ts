@@ -82,9 +82,10 @@ export interface RoundAnnouncement {
   round_no: number;
   round_type: RoundType;
   lenses: string[];
-  additions: number;
-  deletions: number;
-  changed_files: number;
+  /** The PR's size; null when unknown (GitHub cut the file list short). */
+  additions: number | null;
+  deletions: number | null;
+  changed_files: number | null;
   /** Why this later round started; defaults from `round_type`. Ignored when
    * the announcement opens the thread (the root carries the round type). */
   reason?: ReRoundReason;
