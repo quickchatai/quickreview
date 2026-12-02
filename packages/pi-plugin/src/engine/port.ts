@@ -99,7 +99,7 @@ export interface SessionStats {
   turns: number;
   /** A turn is running or queued. */
   busy: boolean;
-  /** Spend across every settled turn. */
+  /** Spend across every settled turn. Metered only for a turn that ran under a dollar cap: a turn with no cap reports 0, which is "not metered", not "free". */
   spentUsd: number;
   /** The most recent settled turn. */
   last: TurnResult | null;
