@@ -102,13 +102,34 @@ keeps `rg`, `grep`, `jq`, `cut`, `sort`, `uniq`, `head`, `tail`, `wc`, `nl`,
    environment. The global/XDG search path is never consulted.
 2. **Command guard** — `checkBashCommand`, `packages/pi-plugin/extensions/bash-guard.ts`. Program
    allowlist; `gh` and `git` by read-verb allowlist; the config-injection and
-   config-relocation option and env families; and `checkReaderModes`, which gates the write and exec modes of the three
+   config-relocation option and env families; and `checkReaderModes`, which gates the write and exec modes of the
    programs allowlisted for *reading*: `sed`, which is PARSED rather than
    matched (`checkSedInvocation`: `-i`/`-f`, the `e`/`w`/`W`/`r`/`R` commands
    and `s`'s `e`/`w` flags at any address and with any delimiter, and anything
    the parser cannot read),
-   `sort -o`/`--compress-program`, and `find -exec`/`-delete`/`-fprintf` and
-   kin. `awk` is off the allowlist entirely. git's read verbs have two such
+   `sort -o`/`--compress-program`, `find -exec`/`-delete`/`-fprintf` and
+   kin, and `rg --pre`/`--hostname-bin` (each runs a program of the caller's
+   choosing). `awk` is off the allowlist entirely. The env family
+   (`COMMAND_INJECTING_ENV`) is refused as a prefix of ANY program, because the
+   name reaches whatever that program runs: git's pager, editor, diff, ssh and
+   askpass programs, its config pointers and their search path (`HOME`,
+   `XDG_CONFIG_HOME`), the loader's, the shells' and the interpreters' names
+   (`LD_PRELOAD`, `BASH_ENV`, `PATH`, `IFS`, `NODE_OPTIONS`, …), and
+   `RIPGREP_CONFIG_PATH`, a file `rg` reads as more arguments, so it can carry
+   the `--pre` refused on the command line (verified running the helper).
+   `xargs` is resolved through: its own options are read (a value-taking one
+   consumes its value), the program it launches is checked as itself, `find`,
+   `uniq`, `sh` and `xargs` are refused under it outright (stdin could hand
+   them an executable or output operand), and `sed`, `sort`, `git`, `gh` and
+   `rg` run under it only when their words end with a closing `--` and xargs
+   is not asked for replacement, which puts stdin text anywhere in the argv,
+   before the `--` too. Replacement is read as getopt reads it
+   (`xargsAsksReplacement`): `-I`/`-i` anywhere in a short cluster, digits
+   included (`-0I{}` is `-0 -I{}`), and `--replace` by any prefix getopt
+   accepts (`--repl`, `--re`). `xargs -0I{} sort {} --` and
+   `xargs --repl sort {} --` were each verified writing the file stdin named
+   through `sort -o`. The rule fails closed: `-nI`, n's value, reads as
+   replacement too. git's read verbs have two such
    modes of their own, both refused: the diff options' `--output=<file>` (`git log`/`show`/`diff` WRITE
    their output there — a committed blob or a `--format=format:` string makes
    the bytes anything) and `git grep`'s `-O<cmd>`/`--open-files-in-pager`
@@ -356,6 +377,55 @@ policy surface, dequoted, every spelling) and `policy_relocation` (a `QCR_*`
 relocator, at the top level or inside a `bash -c` payload) — so a write that
 somehow gets past the guard is at least *seen*, never silent; and
 `memory_scope_write` the same way, for the memory-scope files below.
+
+The audit reads what a segment runs, and what only reads, on its own. It
+borrows the guard's tokeniser (the splitter, the redirection normaliser, the
+word and redirection-target readers), never a policy:
+
+- **The reader set.** `AUDIT_READERS` (`rg`, `grep`, `cat`, `sed`, `sort`,
+  `find`, `xargs`, `cd` and the other plain readers; `cd`'s one argument is a
+  directory, so `cd packages/node-utils` runs no node) and git's read verbs
+  (`GIT_READ_VERBS`, read by `gitReader`: `grep`, `log`, `show`, `diff`,
+  `blame`, `cat-file`, `rev-parse`, `merge-base` and the rest of its 30). A
+  git segment is a reader only when its words are fixed by the text, its
+  global options select nothing (`-C`, `--no-pager`, `--paginate`,
+  `--literal-pathspecs`, `--no-optional-locks`), its verb is one of those,
+  and no word anywhere is `--git-dir`, `--work-tree`, `--exec-path`,
+  `--config-env`, `--upload-pack`, `--receive-pack` or `--exec`. A reader's
+  arguments are data: the content rules (interpreter, `git_write`,
+  `github_write`, and the whole-segment config-injection and
+  policy-relocation rules) do not read them, so `git show HEAD:src/node/x.ts`
+  and `rg 'git push'` write no line. What still runs on a reader: the surface
+  rules (every redirection and `sed -i` target, every `--output`), its
+  reader-mode rule, and its assignment prefix (`LD_PRELOAD=… cat f`,
+  `GIT_DIR=… git log`). For an `AUDIT_READERS` segment the surface rules also
+  read a quoted or escaped `>` or blank as text (`readerSurfaceText`), so
+  `rg -n "> config.toml" docs/` is no write; any other program may hand its
+  quoted words to a shell, and is read as written. Left out on purpose: the
+  git namespaces that also write (`branch`, `tag`, `config`, `worktree`,
+  `remote`), the network reads `fetch` and `ls-remote`, whose URL can name a
+  transport program, and every `gh` verb (gh launches extensions, aliases and
+  a browser). Those go through the content rules, and their false lines are
+  the known cost. `git_write` matches a verb WHOLE, so `merge-base` is not
+  `merge`; the hyphenated writers (`merge-file`, `commit-tree`,
+  `checkout-index`, …) are named.
+- **What xargs launches.** `segmentLaunch` counts `xargs` only where a
+  segment's command starts; as an argument it is a word like any other
+  (`git grep xargs`). It parses xargs' own options as GNU findutils does (a
+  letter that takes a value takes the rest of its cluster, a required value
+  with nothing after it takes the next word, and long names match by unique
+  prefix), so `xargs -n 1 sed -i …` resolves to `sed`,
+  and the launched program's own `-i` is not read as xargs'. Replacement is
+  read here independently of the guard's `xargsAsksReplacement`: `-I`/`-i` in
+  a cluster, `--replace` by a unique prefix. The launched program is judged as
+  itself, its reader-mode rule included. Under xargs, `find`, `uniq`, `sh` and
+  `xargs` are always a `reader_write_or_exec` line, and `sort`, `sed`, `git`,
+  `gh` and `rg` are one unless a closing `--` ends their words and no
+  replacement was asked for. A bare `xargs` runs `echo`.
+- **rg's helpers.** `rgAuditHit` reads each word as bash hands it to `rg` for
+  `--pre` or `--hostname-bin` (a quoted pattern that mentions one is data),
+  and a `RIPGREP_CONFIG_PATH=` prefix in front of an `rg` is the same line:
+  the file it names is more arguments.
 
 Layers 1 and 3 make the git-config-executes-shell family *impossible* at all
 three of git's config scopes for the write paths they can see; layer 4 catches
