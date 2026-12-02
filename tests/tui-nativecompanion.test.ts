@@ -173,6 +173,28 @@ describe("the choice", () => {
     ]);
   });
 
+  // What the TUI writes for the companion names the paths it can open: the
+  // host's once native is chosen, the container's otherwise. MUTATION: make
+  // SelectingCompanion.hostText return the text as it is — red.
+  it("hostText: host paths once native is chosen, the text as it is for the container", async () => {
+    const said = "improve the TUI in `/workspace`; the archive is /home/qcr/.pi/archive/companion";
+    const nat = new SelectingCompanion(containerLc(), noDocker, {
+      dockerUp: async () => false,
+      makeNative: () => native().nc,
+    });
+    expect(nat.hostText(said)).toBe(said); // nothing chosen yet
+    await nat.select();
+    expect(nat.hostText(said)).toBe(
+      `improve the TUI in \`/host/checkout\`; the archive is ${NATIVE}/archive/companion`,
+    );
+    const box = new SelectingCompanion(containerLc(), noDocker, {
+      dockerUp: async () => true,
+      makeNative: () => native().nc,
+    });
+    await box.select();
+    expect(box.hostText(said)).toBe(said);
+  });
+
   it("with Docker up it is the container companion, exactly as before", async () => {
     const lc = containerLc();
     let made = 0;
@@ -642,6 +664,14 @@ describe("the TUI wires it", () => {
     // The column says it: the header flag and a notice, when native is chosen.
     expect(index).toMatch(
       /onNative: \(\) => \{\s*app\.sidebar\?\.setHeader\(\{ unsandboxed: true \}\);/,
+    );
+  });
+
+  // MUTATION: drop the `hostText` option from the CompanionRollover in
+  // src/tui/index.ts — the native rollover delivers container paths, red.
+  it("hands the rollover the companion's own path spelling", () => {
+    expect(index).toMatch(
+      /new CompanionRollover\([^]*?hostText: \(text\) => companion\.hostText\?\.\(text\) \?\? text,[^]*?\}\);/,
     );
   });
 

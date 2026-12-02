@@ -501,6 +501,14 @@ export class NativeCompanion {
     return this.lc.syncConfigMirror();
   }
 
+  /** A message this TUI writes for the companion (the rollover's day-open
+   * and first-run interview, a path it reports), with every container path
+   * standing as a path rewritten to the host's: the native pi has no
+   * /workspace or /home/qcr to open. */
+  hostText(text: string): string {
+    return toHostProse(text, this.map);
+  }
+
   hostInjectDir(): string {
     return this.lc.hostInjectDir();
   }
@@ -520,6 +528,9 @@ export interface CompanionHost {
   syncConfigMirror(): ConfigMirrorOutcome;
   hostInjectDir(): string;
   hostHomes(): ReturnType<CompanionLifecycle["hostHomes"]>;
+  /** `text` with its paths as this companion reaches them: the host's for
+   * the native one. Absent: the container, whose paths the text names. */
+  hostText?(text: string): string;
 }
 
 /**
@@ -591,6 +602,12 @@ export class SelectingCompanion implements CompanionHost {
 
   hostInjectDir(): string {
     return this.host.hostInjectDir();
+  }
+
+  /** The native companion's rewrite once it is chosen; the text as it is for
+   * the container, and before the choice. */
+  hostText(text: string): string {
+    return this.native ? this.native.hostText(text) : text;
   }
 
   hostHomes(): ReturnType<CompanionLifecycle["hostHomes"]> {

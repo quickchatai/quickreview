@@ -77,6 +77,28 @@ describe("viewerInputKey", () => {
     expect(r.state.text).toHaveLength(CONTROL_TEXT_MAX);
   });
 
+  // What the operator sees as one character can be several code points: a
+  // skin-tone modifier, a flag's two regional indicators, a ZWJ family, a
+  // letter and its combining mark. Backspace takes the whole of it.
+  // MUTATION: drop one code point on Backspace (`[...text].slice(0, -1)`)
+  // in src/tui/viewerinput.ts — a modifier or half a flag is left, and this fails.
+  it("Backspace deletes the last character as the operator sees it, a grapheme cluster", () => {
+    for (const [cluster, name] of [
+      ["👍🏽", "skin tone"],
+      ["🇵🇱", "flag"],
+      ["👨‍👩‍👧", "ZWJ family"],
+      ["é", "combining mark"],
+      ["𝔸", "supplementary"],
+    ] as const) {
+      const r = press({ ...newViewerInput(), text: `ok ${cluster}` }, true, "\x7f");
+      expect(r.state.text, name).toBe("ok ");
+      expect(press({ ...newViewerInput(), text: `ok ${cluster}` }, true, "\b").state.text).toBe(
+        "ok ",
+      );
+    }
+    expect(press({ ...newViewerInput(), text: "" }, true, "\x7f").state.text).toBe("");
+  });
+
   it("control bytes in a paste never reach the draft", () => {
     expect(press(newViewerInput(), true, "a\x07b\x00c").state.text).toBe("abc");
   });

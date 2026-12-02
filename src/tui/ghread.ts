@@ -26,7 +26,8 @@
 // Under `[github] auth = "user"` (the person's own credential, SECURITY.md)
 // there is no App to mint from. The companion then gets a COPY of
 // the person's token file (`<secrets dir>/github_token`), re-copied whenever
-// the host refresher rewrites it, in the same env file and the same
+// the host refresher rewrites it and withdrawn as soon as that file no longer
+// holds a token (deleted, emptied, unreadable), in the same env file and the same
 // read-only mount. That token is the person's and is NOT down-scoped: in this
 // mode `companion-guard`'s veto of write-shaped calls is the only fence, and
 // the env file's header says so.
@@ -407,13 +408,11 @@ export class CompanionGithubToken {
     try {
       token = readFileSync(source, "utf8").trim();
     } catch {
-      return {
-        kind: "unavailable",
-        reason: `no user token at ${source} (run \`qcr github-token sync\` on the host)`,
-      };
+      return this.withdrawCopy(
+        `no user token at ${source} (run \`qcr github-token sync\` on the host)`,
+      );
     }
-    if (token === "")
-      return { kind: "unavailable", reason: `the user token file ${source} is empty` };
+    if (token === "") return this.withdrawCopy(`the user token file ${source} is empty`);
     const now = (this.opts.now ?? Date.now)();
     const expiresAt = new Date(now + REFRESH_MARGIN_MS * 2).toISOString();
     const held = readHeld(this.opts.dir);
@@ -434,6 +433,25 @@ export class CompanionGithubToken {
     } catch (err) {
       return { kind: "failed", reason: err instanceof Error ? err.message : String(err) };
     }
+  }
+
+  /** `auth = "user"` with no token in the person's file (deleted, emptied,
+   * unreadable): the copy is the person's own credential, held only while
+   * their file holds it, so it goes now — never left to run out its re-check
+   * stamp. `why` says what is missing; the outcome says the copy is gone, or
+   * that it could not be removed. Never echoes the token. */
+  private withdrawCopy(why: string): TokenOutcome {
+    const held = readHeld(this.opts.dir);
+    if (!held) return { kind: "unavailable", reason: why };
+    try {
+      rmSync(join(this.opts.dir, TOKEN_FILE), { force: true });
+    } catch (err) {
+      return {
+        kind: "failed",
+        reason: `${why} — and the copy the companion holds could not be withdrawn: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+    return { kind: "unavailable", reason: `${why} — the copy the companion held is withdrawn` };
   }
 
   /** Check every `everyMs`; each outcome goes to `onOutcome`. Idempotent. */

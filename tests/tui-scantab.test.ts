@@ -541,6 +541,27 @@ describe("the stage 2 plan", () => {
     });
   });
 
+  // Esc acknowledges a live alert on every tab, as on the board — one press,
+  // even where the tab has an Esc of its own (the plan's "back"), which still
+  // acts. MUTATION: drop the alert acknowledgement ahead of the tab's key hook
+  // in App.handleKeys — the plan takes Esc, the alert keeps ⏎, red.
+  it("one Esc on the plan both acknowledges a live alert and goes back to the findings", async () => {
+    const { app, type, screen } = rig({ running: false });
+    await driving(app, () => {
+      type("P");
+      app.setAlertBadge({
+        count: 1,
+        folds: 0,
+        latest: { tier: "alert", title: "t", cause: "c", pr: null, ts: "x" },
+      });
+      expect(app.view.alertFocus).toBe(true);
+      type("\x1b");
+      expect(app.view.alertFocus).toBe(false);
+      expect(screen()).toContain("FINDINGS (all units)");
+      expect(barLabels(app)).not.toContain("⏎ companion");
+    });
+  });
+
   it("space toggles a row off; ⏎ asks the companion to start exactly the kept rows, at their total", async () => {
     const { app, s, type, screen } = rig({ running: false });
     await driving(app, () => {

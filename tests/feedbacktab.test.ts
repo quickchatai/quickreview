@@ -253,6 +253,40 @@ describe("the signal, as a card", () => {
     rig.app.quit();
   });
 
+  // A disposition found in a partial read is not the last word: a later one
+  // (an adjudication over a needs-attention mark, an action receipt over
+  // either) may sit in the part that did not answer. The card says what was
+  // found AND that it may be out of date; only an action receipt, which
+  // nothing supersedes, stands as read. MUTATION: set `partial` only for
+  // `unknown` in feedbackPresentation — settled reads as final, red.
+  it("a partial read shows a settled or needs-attention signal as possibly superseded, never as final", async () => {
+    for (const [found, status] of [
+      [adjudication, "settled"],
+      [needsAttention, "needs-attention"],
+    ] as const) {
+      expect(feedbackPresentation(raw, [raw, found], false), status).toMatchObject({
+        status,
+        processed: true,
+        partial: true,
+      });
+      expect(feedbackPresentation(raw, [raw, found], true)?.partial, status).toBe(false);
+    }
+    expect(feedbackPresentation(raw, [raw, actedOn], false)?.partial).toBe(false);
+    const half = memoryOf([raw, adjudication]);
+    (half as unknown as { health: () => unknown }).health = () => ({
+      ok: true,
+      namespaces: [],
+      warning: "reviewer: no key file",
+    });
+    const rig = await loaded({ mem: half });
+    const screen = screenOf(rig);
+    expect(screen).toContain("PROCESSED · SETTLED");
+    expect(screen).toMatch(/SETTLED as read so far/);
+    expect(screen).toContain("2026-08-25 ? #5372"); // the row's mark is not a ✓ either
+    expect(screen).not.toContain("2026-08-25 ✓ #5372");
+    rig.app.quit();
+  });
+
   it("RAW FEEDBACK is the comment's FULL text when the entry carries it — not the 280-character cut", async () => {
     const body = `[feedback] First line of the complaint.\nSECONDLINE says ${"why ".repeat(90)}and ends at TAILWORD.`;
     const full = memoryEntry(

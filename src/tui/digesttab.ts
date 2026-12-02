@@ -14,10 +14,10 @@ import { DIGEST_DIR_NAME, digestFiles, zoneDateString } from "../eod.js";
 import type { App } from "./app.js";
 import { barHeight, paintCmdBar, type LiveKeys } from "./cmdbar.js";
 import { HEADING, MUTED, RESET, modeBadge } from "./design.js";
-import { emptyLine } from "./emptystate.js";
+import { emptyParts } from "./emptystate.js";
 import type { BoardKey } from "./keys.js";
 import type { LearningStore } from "./learning.js";
-import { Frame, rule, sanitizeText } from "./paint.js";
+import { Frame, rule, sanitizeText, wrap } from "./paint.js";
 import { dockerShArgv, type SshRunner } from "./remote.js";
 import { remoteSandboxRoot, resolveLayout } from "./layout.js";
 import { wrapRow } from "./viewer.js";
@@ -62,6 +62,14 @@ export function digestRows(line: string, width: number): string[] {
   const heading = DIGEST_HEADING.exec(line);
   if (heading) return wrapRow(heading[1]!, width).map((r) => `${HEADING}${r}${RESET}`);
   return wrapRow(line, width);
+}
+
+/** A status in the document's place (not listed, could not read, loading,
+ * none yet) as the rows it takes at `width` cells, each in its colour. Like
+ * the document's own lines it wraps rather than being cut at the border: the
+ * cut-off tail of a cause is the part the operator needed. */
+function statusRows({ style, text }: { style: string; text: string }, width: number): string[] {
+  return wrap(text, width).map((r) => `${style}${r}${RESET}`);
 }
 
 /** When the EOD sweep runs (`[eod] time` / `timezone`) — the zone its digest
@@ -174,25 +182,38 @@ export function renderDigestTab(
   const bodyRows = rows - 2 - barHeight("digest", cols, live.bar); // top bar + command bar + bottom border
 
   const body: string[] = [];
+  const width = cols - 3; // the box's two borders and the leading space
   if (st.listError !== undefined)
-    body.push(emptyLine({ kind: "unreadable", why: `${st.listError} · r retries` }));
+    body.push(
+      ...statusRows(emptyParts({ kind: "unreadable", why: `${st.listError} · r retries` }), width),
+    );
   else if (files === undefined)
-    body.push(emptyLine({ kind: "unread", how: "listing digest/ on the VM" }));
+    body.push(
+      ...statusRows(emptyParts({ kind: "unread", how: "listing digest/ on the VM" }), width),
+    );
   else if (!file)
     body.push(
-      emptyLine({
-        kind: "none",
-        what: eod
-          ? `the EOD sweep writes digest/<date>.md at ${eod.time} ${eod.timezone}`
-          : "the EOD sweep writes digest/<date>.md once a day, at [eod] time",
-      }),
+      ...statusRows(
+        emptyParts({
+          kind: "none",
+          what: eod
+            ? `the EOD sweep writes digest/<date>.md at ${eod.time} ${eod.timezone}`
+            : "the EOD sweep writes digest/<date>.md once a day, at [eod] time",
+        }),
+        width,
+      ),
     );
   else if (st.contentError !== undefined)
-    body.push(emptyLine({ kind: "unreadable", why: `${st.contentError} · r retries` }));
-  else if (st.content === undefined) body.push(`${MUTED}loading ${file}…${RESET}`);
+    body.push(
+      ...statusRows(
+        emptyParts({ kind: "unreadable", why: `${st.contentError} · r retries` }),
+        width,
+      ),
+    );
+  else if (st.content === undefined)
+    body.push(...statusRows({ style: MUTED, text: `loading ${file}…` }, width));
   else {
-    for (const line of sanitizeText(st.content).split("\n"))
-      body.push(...digestRows(line, cols - 3)); // the box's two borders and the leading space
+    for (const line of sanitizeText(st.content).split("\n")) body.push(...digestRows(line, width));
     // Stored and painted offsets agree: a document that now needs fewer rows
     // (a wider frame) is scrolled back to where it is painted. Only the
     // document sets them — a status line in its place (a refresh's re-list)

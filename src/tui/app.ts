@@ -36,6 +36,7 @@ import {
   cleanCopiedBlock,
   cloneFrame,
   composeColumn,
+  dropLastGrapheme,
   fit,
   sliceDisplay,
   spliceDisplay,
@@ -313,12 +314,15 @@ export class App {
   }
 
   /** What is running for the PR, as a token that changes when another round
-   * starts — an abort confirmed for one round must never reach the next.
-   * Undefined: nothing runs. An answer carries no round, so its token is the
-   * runtime alone. */
+   * or answer starts — an abort confirmed for one must never reach the next.
+   * Undefined: nothing runs. An answer carries no round: its token is the
+   * command it serves (status.json `current_answer`), or the runtime alone
+   * from an older daemon that does not name it. */
   private runningRound(pr: number): string | undefined {
     const row = this.view.snapshot?.prs.find((p) => p.number === pr);
-    if (row?.runtime !== "worker" && row?.runtime !== "answer") return undefined;
+    if (row?.runtime === "answer")
+      return row.current_answer ? `answer:${row.current_answer.command_id}` : "answer";
+    if (row?.runtime !== "worker") return undefined;
     const round = row.current_round;
     return round ? `${row.runtime}:r${round.round_no}@${round.started_at}` : row.runtime;
   }
@@ -1045,6 +1049,22 @@ export class App {
     this.repaint();
   }
 
+  /** A quick-message that definitively did not land (refused, failed, no
+   * sender) is the session's draft again, as the viewer's input line gives
+   * its own back: into the box if it is open for that session and empty, or
+   * kept for the box's next opening. Never over a draft typed or kept since,
+   * and never once the board has moved off the PR — navigation drops a
+   * draft, and the text belonged to the PR it was typed for. */
+  private giveBackMessage(session: string, text: string): void {
+    const box = this.view.inputBox;
+    if (box && !this.inputSubmit && this.msgSession === session) {
+      if (box.text === "") box.text = text;
+    } else if (this.msgDraft === undefined && this.selectedSession() === session) {
+      this.msgDraft = { session, text };
+    } else return;
+    this.repaint();
+  }
+
   /** Generic one-line input over the same box UI. Esc cancels (no draft). */
   promptInput(target: string, initial: string, onSubmit: (text: string) => void): void {
     this.inputSubmit = onSubmit;
@@ -1060,9 +1080,10 @@ export class App {
         box.text += key.ch;
         break;
       case "backspace":
-        // By code point, as the viewer's input line does: a character outside
-        // the BMP is two code units, and half of one is a lone surrogate.
-        box.text = [...box.text].slice(0, -1).join("");
+        // One character as the operator sees it, as the viewer's input line
+        // does: a grapheme cluster — never half a surrogate pair, a lone
+        // skin-tone modifier or half a flag.
+        box.text = dropLastGrapheme(box.text);
         break;
       case "alt-enter":
         box.text += "\n";
@@ -1086,8 +1107,20 @@ export class App {
         }
         this.msgDraft = undefined;
         if (text.length > 0 && session) {
-          if (this.hooks.sendMessage) void this.hooks.sendMessage(session, text, this);
-          else this.notice(`✖ msg ${session} undelivered (sender not wired)`);
+          // ⏎ emptied the box at once; a message that definitively did not
+          // land comes back to retry. One that may have landed (queued,
+          // unconfirmed) does not: a retry could deliver it twice.
+          if (this.hooks.sendMessage)
+            void Promise.resolve(this.hooks.sendMessage(session, text, this)).then(
+              (outcome) => {
+                if (outcome?.state === "undelivered") this.giveBackMessage(session, text);
+              },
+              () => {},
+            );
+          else {
+            this.notice(`✖ msg ${session} undelivered (sender not wired)`);
+            this.giveBackMessage(session, text);
+          }
         }
         break;
       }
@@ -1578,6 +1611,11 @@ export class App {
       this.openCompanion();
       return;
     }
+    // Esc acknowledges a live alert from wherever you are, in one press —
+    // before a tab's own Esc (the scan plan's "back") can take the key. The
+    // key still goes on: the tab's Esc acts too, as the board's closes the
+    // events overlay in the same press.
+    if (key.kind === "escape" && this.view.alertFocus) this.view.alertFocus = false;
     // `\` is plain text for pi like any other unclaimed printable: the column
     // is always at its full width and the layout never changes shape.
     // The installed surface gets first crack at every key — including the

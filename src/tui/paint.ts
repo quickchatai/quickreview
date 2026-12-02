@@ -107,6 +107,18 @@ export function displayWidth(s: string): number {
   return w;
 }
 
+const GRAPHEMES = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+/** `s` without its last character as the operator sees it — one grapheme
+ * cluster, not one code point: Backspace after a thumbs-up with a skin tone,
+ * a flag, a ZWJ family or a letter with a combining mark takes all of it,
+ * never leaving a lone modifier, half a flag or a bare mark behind. */
+export function dropLastGrapheme(s: string): string {
+  let last = 0;
+  for (const g of GRAPHEMES.segment(s)) last = g.index;
+  return s.slice(0, last);
+}
+
 /** Truncate to `width` cells with a `…` when cut. ANSI-aware: escape
  * sequences are zero-width and never sliced mid-sequence; a truncated
  * styled string gets a trailing reset so styling can't leak. */

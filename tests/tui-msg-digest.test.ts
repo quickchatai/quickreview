@@ -1,8 +1,10 @@
 import { EventEmitter } from "node:events";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { stateHome } from "../src/homes.js";
-import { tuiHelpMarker } from "../src/tui/index.js";
+import { stackRoot, stateHome } from "../src/homes.js";
+import { firstRunMarkerPath } from "../src/onboard/engine.js";
+import { tuiHelpMarker, tuiStatePaths } from "../src/tui/index.js";
 import { TUI_DEFAULTS } from "../src/config.js";
 import { App } from "../src/tui/app.js";
 import {
@@ -23,7 +25,7 @@ import {
   styleDigestLine,
   type DigestState,
 } from "../src/tui/digesttab.js";
-import { HEADING } from "../src/tui/design.js";
+import { HEADING, MUTED, WARN } from "../src/tui/design.js";
 import { displayWidth, stripAnsi } from "../src/tui/paint.js";
 import type { ControlRequest, ControlSender } from "../src/tui/livecontrol.js";
 import type { PrRuntime, StatusSnapshot } from "../src/state.js";
@@ -183,6 +185,82 @@ describe("quick-message input box", () => {
     await running;
   });
 
+  // ⏎ empties the box at once. A message that definitively did not land
+  // (refused, failed, no sender) comes back to retry — as the viewer's input
+  // line gives its own back — while one that may have landed (queued,
+  // unconfirmed) does not: a retry could deliver it twice. MUTATION: drop the
+  // give-back in App.handleMessageBoxKey's ⏎ — the refused text is gone, red.
+  it.each([
+    ["refused", true],
+    ["queued", false],
+    ["handled", false],
+  ] as const)("a %s message comes back to its box: %s", async (state, back) => {
+    const streams = fakeStreams();
+    const app = new App(TUI_DEFAULTS, async () => fail(), streams.out, streams.input);
+    installMessageHooks(app, recordingControl(state).control);
+    app.view.snapshot = twoPrs([7]);
+    const running = app.run();
+    streams.type("m");
+    streams.type("look at the lock again");
+    streams.type("\r");
+    await settle();
+    expect(app.view.inputBox).toBeUndefined();
+    streams.type("m");
+    expect(app.view.inputBox?.text).toBe(back ? "look at the lock again" : "");
+    if (back) expect(app.view.noticeLine).toContain("refused");
+    streams.type(Buffer.from("\x1b"));
+    app.quit();
+    await running;
+  });
+
+  it("a refusal never overwrites a draft typed since, and goes nowhere once the board moved on", async () => {
+    const streams = fakeStreams();
+    const app = new App(TUI_DEFAULTS, async () => fail(), streams.out, streams.input);
+    let answer: (o: { state: "refused"; label: string }) => void = () => {};
+    installMessageHooks(app, { send: () => new Promise((r) => (answer = r)) });
+    app.view.snapshot = twoPrs([7, 8]);
+    const running = app.run();
+    // A new draft typed in the reopened box while the first is out: kept.
+    streams.type("m");
+    streams.type("first");
+    streams.type("\r");
+    streams.type("m");
+    streams.type("second");
+    answer({ state: "refused", label: "✖ message #7 refused (x)" });
+    await settle();
+    expect(app.view.inputBox?.text).toBe("second");
+    streams.type(Buffer.from("\x1b")); // kept as #7's draft
+    streams.type("j"); // board navigation drops it
+    streams.type("k");
+    // The board moved on before the refusal: the text belonged to #7.
+    streams.type("m");
+    streams.type("third");
+    streams.type("\r");
+    streams.type("j");
+    answer({ state: "refused", label: "✖ message #7 refused (x)" });
+    await settle();
+    streams.type("m");
+    expect(app.view.inputBox?.target).toBe("#8 (a message to its session)");
+    expect(app.view.inputBox?.text).toBe("");
+    streams.type(Buffer.from("\x1b"));
+    app.quit();
+    await running;
+  });
+
+  it("with no sender wired the message stays in the box's draft", () => {
+    const streams = fakeStreams();
+    const app = new App(TUI_DEFAULTS, async () => fail(), streams.out, streams.input);
+    const key = (s: string): void =>
+      (app as unknown as { handleInput(b: Buffer): void }).handleInput(Buffer.from(s));
+    app.view.snapshot = twoPrs([7]);
+    app.openMessageBox("pr-7");
+    key("nobody hears this");
+    key("\r");
+    expect(app.view.noticeLine).toContain("sender not wired");
+    app.openMessageBox("pr-7");
+    expect(app.view.inputBox?.text).toBe("nobody hears this");
+  });
+
   it("Esc cancels and preserves the draft until board navigation", async () => {
     const streams = fakeStreams();
     const app = new App(TUI_DEFAULTS, async () => fail(), streams.out, streams.input);
@@ -275,6 +353,28 @@ describe("quick-message input box", () => {
     expect(app.view.inputBox?.text).toBe("lesson ");
     key("\x7f");
     expect(app.view.inputBox?.text).toBe("lesson");
+  });
+
+  // One character as the operator sees it can be several code points (a
+  // skin tone, a flag, a ZWJ sequence, a combining mark): Backspace takes the
+  // whole cluster, in a message and in a tab prompt. MUTATION: drop one code
+  // point on Backspace in App.handleMessageBoxKey — a lone modifier or half a
+  // flag is left, and this fails.
+  it("Backspace deletes a whole grapheme cluster, never part of one", () => {
+    const streams = fakeStreams();
+    const app = new App(TUI_DEFAULTS, async () => fail(), streams.out, streams.input);
+    const key = (s: string): void =>
+      (app as unknown as { handleInput(b: Buffer): void }).handleInput(Buffer.from(s));
+    for (const cluster of ["👍🏽", "🇵🇱", "👨‍👩‍👧", "é"]) {
+      app.openMessageBox("pr-1");
+      key(`ok ${cluster}`);
+      key("\x7f");
+      expect(app.view.inputBox?.text, cluster).toBe("ok ");
+      app.view.inputBox = undefined; // closed without a draft: the next box opens empty
+    }
+    app.promptInput("edit memory", "lesson 🇵🇱", () => {});
+    key("\b");
+    expect(app.view.inputBox?.text).toBe("lesson ");
   });
 
   // MUTATION: restore the draft into whichever session's box opens next — red.
@@ -422,6 +522,56 @@ describe("digest tab", () => {
     expect(headRows.length).toBeGreaterThan(1);
     for (const r of headRows) expect(r).toContain(HEADING);
     for (const line of frame.lines) expect(displayWidth(line)).toBe(60);
+  });
+
+  // The status lines in the document's place are read whole too: a cause
+  // cut at the border is the part of it the operator needed. MUTATION: make
+  // digesttab.ts statusRows return the status as one row — the tail is cut, red.
+  it.each<[string, DigestState, string]>([
+    [
+      "could not list",
+      {
+        back: 0,
+        scroll: 0,
+        listError: "ssh: connect to host vm port 22: Connection timed out after 30 s LISTTAIL",
+      },
+      "could not read — ssh: connect to host vm port 22: Connection timed out after 30 s LISTTAIL · r retries",
+    ],
+    [
+      "could not read",
+      {
+        files: ["2026-08-12.md"],
+        back: 0,
+        scroll: 0,
+        contentError: "cat: permission denied while reading the digest file READTAIL",
+      },
+      "could not read — cat: permission denied while reading the digest file READTAIL · r retries",
+    ],
+    [
+      "loading",
+      { files: ["2026-08-12-with-a-long-name-LOADTAIL.md"], back: 0, scroll: 0 },
+      "loading 2026-08-12-with-a-long-name-LOADTAIL.md…",
+    ],
+    [
+      "none yet",
+      { files: [], back: 0, scroll: 0 },
+      "none yet — the EOD sweep writes digest/<date>.md once a day, at [eod] time",
+    ],
+  ])("a %s status wider than the tab wraps onto the rows below, never cut", (_k, st, whole) => {
+    const frame = renderDigestTab(st, false, "2026-08-13", 40, 24);
+    const words = (t: string): string => t.replace(/[│\s]/g, "");
+    const rows = frame.lines.slice(1, -1);
+    const first = rows.findIndex((l) => stripAnsi(l).includes(whole.split(" ")[0]!));
+    const painted: string[] = [];
+    for (let i = first; i >= 0 && i < rows.length && words(stripAnsi(rows[i]!)) !== ""; i++)
+      painted.push(rows[i]!);
+    expect(painted.length).toBeGreaterThan(1); // it took more than one row
+    // Every character of the status is on screen, in order: nothing was cut.
+    expect(words(painted.map(stripAnsi).join(""))).toBe(words(whole));
+    // Every row of it keeps the status's colour.
+    const style = whole.startsWith("could not read") ? WARN : MUTED;
+    for (const l of painted) expect(l).toContain(style);
+    for (const line of frame.lines) expect(displayWidth(line)).toBe(40);
   });
 
   it("paints no carriage return or terminal control from the document", () => {
@@ -835,6 +985,49 @@ describe("the first-launch key map", () => {
     expect(tuiHelpMarker("/src/checkout", env)).toBe(
       join("/src/checkout", "state", "tui-help-shown"),
     );
+  });
+});
+
+// The TUI's own state files — the change register, the deploy ceremony
+// journal and run logs, the evidence sweep's progress, the companion's rollover and
+// alert-policy files — follow the key-map marker into the operator state
+// dir: unchanged for a checkout and the image, the state home for an
+// installed package, whose own directory a root-owned prefix refuses and an
+// update replaces. The onboarding wizard's first-run marker is the wizard's,
+// read where the wizard writes it: under the compose stack's state.
+describe("the TUI's own state", () => {
+  const env = { HOME: "/h", XDG_STATE_HOME: "/h/st" };
+  const global = "/usr/lib/node_modules/@quickchatai/quickreview";
+
+  it("lives in the state home for an installed package, and in <root>/state for a checkout", () => {
+    const pkg = tuiStatePaths(global, env);
+    expect(pkg.stateDir).toBe(stateHome(env));
+    expect(pkg.companionDir).toBe(join(stateHome(env), "companion"));
+    for (const p of Object.values(pkg)) expect(p.startsWith(global), p).toBe(false);
+    expect(pkg.firstRunMarker).toBe(firstRunMarkerPath(join(stackRoot(env, global), "state")));
+    expect(tuiStatePaths("/src/checkout", env)).toEqual({
+      stateDir: join("/src/checkout", "state"),
+      companionDir: join("/src/checkout", "state", "companion"),
+      firstRunMarker: firstRunMarkerPath(join("/src/checkout", "state")),
+    });
+  });
+
+  // MUTATION: build any of them as `join(sandboxRoot(), "state", …)` again in
+  // src/tui/index.ts, or give DurableDeployProcess no state dir of its own
+  // (its default is `<root>/state`) — an installed package writes inside
+  // itself, red.
+  it("every writer in the TUI's wiring takes its path from there", () => {
+    const src = readFileSync(join(process.cwd(), "src", "tui", "index.ts"), "utf8");
+    expect(src).not.toMatch(/join\(sandboxRoot\(\),\s*"state"/);
+    expect(src).toMatch(/new ChangeRegisterStore\(join\(tuiState\.stateDir, "changes"\)\)/);
+    expect(src).toMatch(
+      /new DurableDeployProcess\(\s*sandboxRoot\(\),\s*join\(tuiState\.stateDir, "tui-deploy-runs"\),?\s*\)/,
+    );
+    expect(src).toMatch(/new FileDeployCeremonyStore\(tuiState\.stateDir, deployTargetId\(cfg\)\)/);
+    expect(src).toMatch(/new SweepProgressFile\(join\(tuiState\.stateDir, SWEEP_PROGRESS_FILE\)\)/);
+    expect(src).toMatch(/statePath: join\(tuiState\.companionDir, "rollover\.json"\)/);
+    expect(src).toMatch(/policyStatePath = join\(tuiState\.companionDir, "alert-policy\.json"\)/);
+    expect(src).toMatch(/firstRunMarkerPath: tuiState\.firstRunMarker/);
   });
 });
 

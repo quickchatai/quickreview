@@ -438,6 +438,47 @@ describe("status.json carries runtime per PR", () => {
     expect(without.prs.every((p) => !("runtime" in p))).toBe(true);
     store.close();
   });
+
+  // An answer has no round, so the TUI's abort prompt is answered for the
+  // answer it was asked about by this identity (src/tui/app.ts runningRound).
+  // MUTATION: drop the `current_answer` spread from buildStatusSnapshot — red.
+  it("names the answer command a PR's answer worker serves, and nothing for a round", () => {
+    const store = new StateStore(":memory:");
+    for (const n of [1, 2, 3])
+      store.upsertPr({
+        number: n,
+        state: "tracked",
+        head_sha: "a".repeat(40),
+        title: `PR ${n}`,
+        author: "alice",
+        trigger_ts: null,
+        stale_recheck: 0,
+        migration_gate: 0,
+      });
+    const command = (id: string, pr: number, kind: "answer" | "round") =>
+      store.createSessionCommand({
+        id,
+        pr,
+        session: `pr-${pr}`,
+        kind,
+        round_no: kind === "round" ? 1 : null,
+        payload_sha256: "c".repeat(64),
+        payload_path: `/p/${id}`,
+        inject_path: `/i/${id}`,
+        next_check_at: "2026-10-19T12:00:00.000Z",
+      });
+    command("answer-2a", 2, "answer");
+    command("round-1a", 1, "round");
+    const answers = Object.fromEntries(
+      buildStatusSnapshot(store, true).prs.map((p) => [p.number, p.current_answer]),
+    );
+    expect(answers).toEqual({
+      1: undefined,
+      2: { command_id: "answer-2a", started_at: null },
+      3: undefined,
+    });
+    store.close();
+  });
 });
 
 describe("rotating a PR's JSONLs", () => {

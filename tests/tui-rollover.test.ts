@@ -24,7 +24,7 @@ import {
   type AlertRecord,
 } from "../src/tui/alerts.js";
 import { CONTAINER, type DockerResult, type DockerRunner } from "../src/tui/companion.js";
-import { nativeRunner } from "../src/tui/nativecompanion.js";
+import { nativeRunner, toHostProse } from "../src/tui/nativecompanion.js";
 import {
   CompanionRollover,
   alertKnobs,
@@ -199,6 +199,76 @@ describe("the native rollover over a host path with an apostrophe, run by a real
       state: "read",
       text: '{"role":"user","content":"hi"}\n',
     });
+  });
+});
+
+// On the native companion there is no container: what the rollover reports
+// and what it delivers must name the host's paths, or the companion is sent
+// to a /workspace that does not exist and the operator told an archive path
+// they cannot open. MUTATION: write the inject text, or report `archivedTo`,
+// without `hostText` in CompanionRollover — red.
+describe("the native rollover says host paths, in what it delivers and what it reports", () => {
+  const MAP: Array<[string, string]> = [
+    [`${CONTAINER.piHome}/archive`, "/host/state/companion-native/archive"],
+    [CONTAINER.reviewedRepo, "/host/reviewed"],
+    [CONTAINER.workspace, "/host/checkout"],
+  ];
+  const hostText = (text: string): string => toHostProse(text, MAP);
+
+  it("a new day's archive is reported where it is on the host", async () => {
+    writeRolloverState(join(dir, "state", "rollover.json"), {
+      last_open_date: "2026-08-13",
+      updated_at: "",
+    });
+    const { runner } = fakeDocker({
+      "ls -1t": "/host/state/companion-native/sessions/companion/abc.jsonl\n",
+      "tail -c": JSON.stringify({ role: "user", content: "morning" }),
+    });
+    const ro = new CompanionRollover(cfg(), runner, {
+      statePath: join(dir, "state", "rollover.json"),
+      policyStatePath: join(dir, "state", "alert-policy.json"),
+      templatePath: join(repoRoot, "prompts", "companion-day-open.md"),
+      injectDir: join(dir, "repo", "inject", "companion"),
+      now: () => new Date("2026-08-14T09:00:00Z"),
+      env: {},
+      hostText,
+    });
+    const report = await ro.run();
+    expect(report.archivedTo).toBe(
+      "/host/state/companion-native/archive/companion/2026-08-13/session.jsonl",
+    );
+    expect(report.steps.join("\n")).not.toContain(CONTAINER.piHome);
+    expect(readRolloverState(join(dir, "state", "rollover.json"))?.last_archive).toBe(
+      report.archivedTo,
+    );
+  });
+
+  it("the first-run interview names the host's checkout and reviewed repo", async () => {
+    const { runner } = fakeDocker();
+    const ro = new CompanionRollover(cfg(), runner, {
+      statePath: join(dir, "state", "rollover.json"),
+      policyStatePath: join(dir, "state", "alert-policy.json"),
+      templatePath: join(repoRoot, "prompts", "companion-day-open.md"),
+      injectDir: join(dir, "repo", "inject", "companion"),
+      firstRunTemplatePath: join(repoRoot, "prompts", "companion-first-run.md"),
+      firstRunMarkerPath: join(dir, "state", "companion", "first-run.json"),
+      now: () => new Date("2026-08-14T09:00:00Z"),
+      env: {},
+      hostText,
+    });
+    const report = await ro.run();
+    const delivered = readFileSync(report.interviewFile!, "utf8");
+    expect(delivered).toContain("/host/checkout");
+    expect(delivered).toContain("/host/reviewed");
+    expect(delivered).not.toMatch(/(^|[\s`(])\/workspace\b/m);
+    expect(delivered).not.toMatch(/(^|[\s`(])\/reviewed-repo\b/m);
+    expect(report.interview).toBe(delivered); // the report says what was delivered
+  });
+
+  it("without a translator (the container) the text is delivered as written", async () => {
+    const { runner } = fakeDocker();
+    const report = await rollover(runner, { firstRun: true }).run();
+    expect(readFileSync(report.interviewFile!, "utf8")).toContain("`/workspace`");
   });
 });
 
