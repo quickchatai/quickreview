@@ -570,9 +570,10 @@ export function proofRoundStep(opts: ProofStepOptions = {}): OnboardingStep {
     const name = reviewNowFileName(ctx.adapters.clock(), pr);
     const write = await transport.execAsRoot(reviewNowWriteArgv(name, pr));
     // The write script's own refusal is definite: nothing was published. A
-    // dropped ssh (exit 255) can land after the remote rename published the
-    // file, so the receipt is still read (commandWriteFailure, the rule every
-    // operator command sender shares).
+    // dropped ssh (exit 255), or a write the runner timed out or that gave no
+    // exit code of its own (its timedOut / noExitCode flag), can land after
+    // the remote rename published the file, so the receipt is still read
+    // (commandWriteFailure, the rule every operator command sender shares).
     const failed = commandWriteFailure({ ...write, ok: write.code === 0 });
     if (failed?.definite)
       return {

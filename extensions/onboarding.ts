@@ -39,6 +39,7 @@ import {
 } from "@quickchatai/pi-quickreview/extensions/pi-tool.js";
 import {
   OnboardingEngine,
+  execFileRunner,
   type CheckResult,
   type OnboardAdapters,
   type ReconcileReport,
@@ -68,19 +69,9 @@ const NO_PARAMS = { type: "object", properties: {} } as const;
 export function realAdapters(root: string): OnboardAdapters {
   return {
     fetch: (input, init) => fetch(input, init),
-    runner: {
-      run: (cmd, args) =>
-        new Promise((resolvePromise) => {
-          execFile(cmd, args, { timeout: 60_000 }, (err, stdout, stderr) => {
-            const code = err === null ? 0 : typeof err.code === "number" ? err.code : 1;
-            resolvePromise({
-              code,
-              stdout: String(stdout),
-              stderr: err && !stderr ? String(err.message) : String(stderr),
-            });
-          });
-        }),
-    },
+    // A minute per call; a timeout or a spawn error says so in the result
+    // (timedOut / noExitCode) rather than passing for the program's exit 1.
+    runner: execFileRunner(execFile, { timeoutMs: 60_000 }),
     clock: () => new Date(),
     host: {
       nodeVersion: process.version,

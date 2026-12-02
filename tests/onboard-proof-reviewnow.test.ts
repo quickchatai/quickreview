@@ -100,6 +100,8 @@ function harness(
     whyState?: string[];
     receipt?: Record<string, unknown> | null;
     writeCode?: number;
+    /** What the runner says of a write that gave no exit code of its own. */
+    writeEnd?: Pick<ProcessResult, "timedOut" | "noExitCode"> & { stderr: string };
     pollAttempts?: number;
     /** The running daemon's status.json `dry_run`. */
     runningDryRun?: boolean;
@@ -124,6 +126,7 @@ function harness(
           code: o.writeCode ?? 0,
           stdout: "",
           stderr: o.writeCode ? "permission denied" : "",
+          ...o.writeEnd,
         };
       if (args.includes("sh") && script.includes("/results/")) {
         if (o.receipt === null) return { code: 0, stdout: "pending\n", stderr: "" };
@@ -462,6 +465,79 @@ describe("the review starts immediately", () => {
     expect(said).not.toMatch(/could not ask the daemon directly/);
     expect(h.engine.choices()[PROOF_CHOICE_KEY]).toBeUndefined();
     expect(r.failures.join(" ")).toMatch(/no finished round for #17/);
+  });
+
+  // The onboarding runners keep code 1 for a process that gave none, and say
+  // so in a flag: a write the runner timed out after a minute, or one that
+  // ended with no exit code of its own, can have published the file before it
+  // was stopped, so it is no refusal (commandWriteFailure).
+  // MUTATION: drop the `timedOut` / `noExitCode` checks from commandWriteFailure — both cases fail.
+  it.each([
+    ["timed out", { timedOut: true, stderr: "docker: timed out after 60000ms" }],
+    ["ended with no exit code", { noExitCode: true, stderr: "docker: stopped by SIGKILL" }],
+  ] as const)(
+    "a write the runner %s still reads the receipt, and a queued review is followed as asked for",
+    async (_how, writeEnd) => {
+      const old = {
+        round_no: 1,
+        status: "done",
+        verdict: "APPROVE",
+        started_at: "2026-10-01T00:00:00Z",
+      };
+      const h = harness({
+        writeCode: 1,
+        writeEnd,
+        whyRounds: [
+          [old],
+          [
+            old,
+            { round_no: 2, status: "running", verdict: null, started_at: "2026-10-24T12:00:10Z" },
+          ],
+          [
+            old,
+            {
+              round_no: 2,
+              status: "done",
+              verdict: "REQUEST_CHANGES",
+              started_at: "2026-10-24T12:00:10Z",
+            },
+          ],
+        ],
+        whyState: ["tracked", "reviewing", "tracked"],
+      });
+      const r = await h.engine.runStep(PROOF_STEP_ID, { pr: 17 });
+      expect(r.ok, r.failures.join("; ")).toBe(true);
+      expect(h.calls.some((c) => (c.at(-1) ?? "").includes("/results/"))).toBe(true);
+      expect(h.logs.some((l) => /could not ask the daemon directly/.test(l))).toBe(false);
+      expect(h.engine.choices()[PROOF_CHOICE_KEY]).toMatchObject({
+        round_no: 2,
+        verdict: "REQUEST_CHANGES",
+      });
+    },
+  );
+
+  it("a write the runner timed out, with no receipt, is an unknown outcome naming the timeout", async () => {
+    const old = {
+      round_no: 1,
+      status: "done",
+      verdict: "APPROVE",
+      started_at: "2026-10-01T00:00:00Z",
+    };
+    const h = harness({
+      writeCode: 1,
+      writeEnd: { timedOut: true, stderr: "docker: timed out after 60000ms" },
+      receipt: null,
+      whyRounds: [[old]],
+      pollAttempts: 2,
+    });
+    const r = await h.engine.runStep(PROOF_STEP_ID, { pr: 17 });
+    expect(r.ok).toBe(false);
+    const said = h.logs.join("\n");
+    expect(said).toMatch(
+      /outcome unknown: the command write was not confirmed \(docker: timed out after 60000ms\)/,
+    );
+    expect(said).not.toMatch(/the command write failed/);
+    expect(h.engine.choices()[PROOF_CHOICE_KEY]).toBeUndefined();
   });
 
   it("a write the script itself refused is definite: no receipt is read, and the label is followed", async () => {

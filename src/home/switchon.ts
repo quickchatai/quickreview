@@ -48,12 +48,13 @@ import {
   type ChecklistAdapters,
   type SetupChecklist,
 } from "@quickchatai/pi-quickreview/src/setupchecklist.js";
-import type {
-  CheckResult,
-  OnboardAdapters,
-  OnboardingStep,
-  ProcessRunner,
-  StepReport,
+import {
+  execFileRunner,
+  type CheckResult,
+  type OnboardAdapters,
+  type OnboardingStep,
+  type ProcessRunner,
+  type StepReport,
 } from "../onboard/engine.js";
 import { BRINGUP_STEP_ID, BROUGHT_UP_CHOICE_KEY, bringUpStep } from "../onboard/steps/bringup.js";
 import {
@@ -544,17 +545,9 @@ export async function runGoLive<A extends ChecklistAdapters>(
 // ---- the real adapters -----------------------------------------------------
 
 /** A process runner for the steps (a minute per call; the long pulls stream
- * through the steps' own runner). */
-export const stepRunner: ProcessRunner = {
-  run: (cmd, args) =>
-    new Promise((resolve) => {
-      execFile(cmd, args, { timeout: 60_000, maxBuffer: 16 << 20 }, (err, stdout, stderr) => {
-        const code = err === null ? 0 : typeof err.code === "number" ? err.code : 1;
-        resolve({
-          code,
-          stdout: String(stdout),
-          stderr: err && !stderr ? String(err.message) : String(stderr),
-        });
-      });
-    }),
-};
+ * through the steps' own runner). A timeout or a spawn error says so in the
+ * result (timedOut / noExitCode) rather than passing for the program's exit 1. */
+export const stepRunner: ProcessRunner = execFileRunner(execFile, {
+  timeoutMs: 60_000,
+  maxBuffer: 16 << 20,
+});
