@@ -2000,6 +2000,30 @@ describe("qcr scan doctor", () => {
     expect(calls.some((c) => c[0] === "run")).toBe(false);
   });
 
+  // Honest-unknown: an inspect that failed for another reason (docker's
+  // permissions, a daemon that timed out) says nothing of whether the volume
+  // exists, so it is never "never logged in" with the login fix.
+  // MUTATION: report every failed `volume inspect` in pihomeCheck as a
+  // missing volume — this fails.
+  it("a volume docker could not inspect is said so, never read as never logged in", async () => {
+    const { report, calls } = doctor([
+      all[0]!,
+      all[1]!,
+      (a) =>
+        a[0] === "volume"
+          ? fail("permission denied while trying to connect to the Docker daemon socket")
+          : undefined,
+    ]);
+    const pihome = (await report).checks.find((c) => c.check === "pihome")!;
+    expect(pihome.ok).toBe(false);
+    expect(pihome.detail).toMatch(
+      /companion-pihome cannot be inspected: permission denied while trying to connect/,
+    );
+    expect(pihome.detail).not.toMatch(/never logged in|does not exist/);
+    expect(pihome.fix).not.toBe("qcr scan login");
+    expect(calls.some((c) => c[0] === "run")).toBe(false);
+  });
+
   // MUTATION: probe `d.sandbox`'s configured tier spec (or any literal) in
   // pihomeCheck instead of `route.model` — the probe names another model and
   // this fails.

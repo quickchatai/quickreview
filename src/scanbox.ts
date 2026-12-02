@@ -444,6 +444,30 @@ export async function readLoginSummary(
   }
 }
 
+/** Whether the companion's pi home volume is there, asked, never assumed:
+ * `docker run` would create it empty, and an empty login reads as "never
+ * logged in". Only docker's "no such volume" says it is missing; any other
+ * failed inspect says nothing of it, and is said as such. */
+async function pihomeVolume(
+  docker: DockerRunner,
+  vol: string,
+): Promise<{ ok: true } | { ok: false; missing: boolean; error: string }> {
+  const r = await docker(["volume", "inspect", vol]);
+  if (r.ok) return { ok: true };
+  const why = dockerFailureLine(r);
+  return /no such volume/i.test(why)
+    ? {
+        ok: false,
+        missing: true,
+        error: `the companion's pi home volume ${vol} does not exist — run \`qcr scan login\` to log the companion's pi in`,
+      }
+    : {
+        ok: false,
+        missing: false,
+        error: `the companion's pi home volume ${vol} cannot be inspected: ${why}`,
+      };
+}
+
 // ---- asking the image, over the read-only login ----------------------------------
 
 /** Where a script run by `askOnLogin` may write: the run's private tmpfs pi
@@ -501,14 +525,8 @@ export async function askOnLogin(
   const problem = await imageProblem(docker, o.sandbox.image, o.stamp());
   if (problem !== null) return { ok: false, error: problem };
   const vol = o.sandbox.pihome_volume;
-  const volume = await docker(["volume", "inspect", vol]);
-  if (!volume.ok)
-    return {
-      ok: false,
-      error: /no such volume/i.test(dockerFailureLine(volume))
-        ? `the companion's pi home volume ${vol} does not exist — run \`qcr scan login\` to log the companion's pi in`
-        : `the companion's pi home volume ${vol} cannot be inspected: ${dockerFailureLine(volume)}`,
-    };
+  const volume = await pihomeVolume(docker, vol);
+  if (!volume.ok) return { ok: false, error: volume.error };
   const r = await docker(loginScriptArgv(o.sandbox.image, vol, o.script, o.args), {
     timeoutMs: o.timeoutMs ?? LOGIN_SCRIPT_TIMEOUT_MS,
   });
@@ -804,13 +822,8 @@ export function dockerDetach<R = unknown>(
     // Asked, never assumed: `docker run` would create the volume empty, and
     // every case would then fail on a pi that is not logged in.
     const vol = deps.sandbox.pihome_volume;
-    const volume = await deps.docker(["volume", "inspect", vol]);
-    if (!volume.ok)
-      return refuse(
-        /no such volume/i.test(dockerFailureLine(volume))
-          ? `the companion's pi home volume ${vol} does not exist — run \`qcr scan login\` to log the companion's pi in`
-          : `the companion's pi home volume ${vol} cannot be inspected: ${dockerFailureLine(volume)}`,
-      );
+    const volume = await pihomeVolume(deps.docker, vol);
+    if (!volume.ok) return refuse(volume.error);
     // The login is read before anything starts: a token the first case
     // would not outlive is refused here, not case by case.
     const login = await readLoginSummary(deps.docker, deps.sandbox.image, vol);
@@ -1252,15 +1265,23 @@ async function pihomeCheck(
   login: string,
 ): Promise<DoctorCheck> {
   const vol = d.sandbox.pihome_volume;
-  // Asked first: `docker run` would create an empty volume.
-  const exists = await d.docker(["volume", "inspect", vol]);
+  // Asked first: `docker run` would create an empty volume. Only docker's
+  // "no such volume" is a volume that is not there.
+  const exists = await pihomeVolume(d.docker, vol);
   if (!exists.ok)
-    return {
-      check: "pihome",
-      ok: false,
-      detail: `the companion's pi home volume ${vol} does not exist — never logged in`,
-      fix: login,
-    };
+    return exists.missing
+      ? {
+          check: "pihome",
+          ok: false,
+          detail: `the companion's pi home volume ${vol} does not exist — never logged in`,
+          fix: login,
+        }
+      : {
+          check: "pihome",
+          ok: false,
+          detail: exists.error,
+          fix: `make \`docker volume inspect ${vol}\` work here, then run qcr scan doctor again`,
+        };
   if (!imageOk)
     return { check: "pihome", ok: false, detail: "not checked — the image must match first" };
   const read = await readLoginSummary(d.docker, d.sandbox.image, vol);
