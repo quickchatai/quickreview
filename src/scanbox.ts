@@ -674,7 +674,8 @@ export interface ScanBoxDeps {
   gitDirs?: (repo: string) => GitDirs;
   /** The memory wiring (the companion's; degrades, never refuses). */
   memory?: () => Promise<MemoryWiring>;
-  mirror?: (source: string, dir: string) => ConfigMirrorOutcome;
+  /** Copy `source` into `dir`; undefined clears a copy left there. */
+  mirror?: (source: string | undefined, dir: string) => ConfigMirrorOutcome;
   /** The providers the planned scan's models are on (`scanProviders`), when
    * a route is known for the start's arguments (its `--model` among them):
    * the only logins the launch then judges. Omitted, or answering nothing:
