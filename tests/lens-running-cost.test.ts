@@ -25,10 +25,14 @@ describe("LensActivityTracker usage", () => {
     const t = new LensActivityTracker(0, () => 0, undefined, "run-1");
     expect(t.view()).not.toHaveProperty("usage");
     expect(t.view().runId).toBe("run-1");
-    expect(t.feed(call(0.25))).toBe(true);
+    expect(t.feed(call(0.25))).toBe(false);
     t.settle();
-    expect(t.feed(call(0.5))).toBe(true);
+    expect(t.feed(call(0.5))).toBe(false);
     expect(t.view().usage).toEqual({ input: 20, output: 10, cacheRead: 4, cost: 0.75 });
+    // it rides the next tool call's update
+    expect(
+      t.feed({ type: "tool_execution_start", toolCallId: "1", toolName: "read", args: {} }),
+    ).toBe(true);
     // a user message, or a call with no usage, is nothing to add
     expect(t.feed({ type: "message_end", message: { role: "user" } })).toBe(false);
     expect(t.feed({ type: "message_end", message: { role: "assistant" } })).toBe(false);

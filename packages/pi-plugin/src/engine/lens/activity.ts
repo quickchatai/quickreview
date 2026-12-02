@@ -97,7 +97,9 @@ export class LensActivityTracker {
         cacheRead: held.cacheRead + n(usage["cacheRead"]),
         cost: held.cost + n(record(usage["cost"])?.["total"]),
       };
-      return true;
+      // Not a change worth an update of its own: the next tool call tells it,
+      // and a call that asks for a tool is always followed by one.
+      return false;
     }
     if (e["type"] === "tool_execution_start") {
       const tool = text(e["toolName"]) ?? text(e["name"]) ?? "tool";
