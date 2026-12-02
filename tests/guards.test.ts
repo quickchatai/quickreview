@@ -63,7 +63,7 @@ class FakeGuardAdapter implements GuardAdapter {
   reviews: Array<{ id: number; user: string; state: string; commit_id: string }> = [];
   failGetPr = false;
   /** Thrown by getPr when set: the read's own failure. */
-  getPrError: unknown = null;
+  getPrError: Error | null = null;
   getPrCalls = 0;
 
   async getPr(): Promise<{

@@ -74,7 +74,6 @@ export function loginInPi(provider?: string, pi: string = "pi", agentDir?: strin
  * character (a newline would end the command it rides on). Anything else is
  * quoted (`shWord`), never refused. */
 function usablePath(what: string, path: string): void {
-  // eslint-disable-next-line no-control-regex
   if (path === "" || /[\u0000-\u001f\u007f]/.test(path))
     throw new Error(`scan login: ${what} ${JSON.stringify(path)} is not a usable path`);
 }
