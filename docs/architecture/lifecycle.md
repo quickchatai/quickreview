@@ -561,13 +561,20 @@ no-op here — `src/pingpong.ts` owns that path end to end (§8).
 `classifyDelta()` narrowly recognises files not worth re-reviewing —
 `base-merge` (a file this PR does not own, i.e. it arrived from the base
 branch), `migration-renumber`, `pure-rename`, `version-bump` (lockfiles and
-version-only manifest edits), `formatting`, `no-content-change` — and anything a
-rule does not positively recognise is **significant**. A hand-resolved merge
-conflict beats every trivial rule, wherever the file lives: a clean base merge
-is identical to git's own auto-merge and stays a no-op, but a resolution is a
-decision, and the session is asked to audit each resolved file against *both*
-merge parents. A degraded merge check keeps the delta-only classification but is
-logged, never silently quieter.
+version-only manifest edits), `formatting`, `no-content-change` (GitHub's own
+`unchanged` only: no patch and no line churn is also a replaced binary or a mode
+change) — and anything a rule does not positively recognise is
+**significant**. A hand-resolved merge conflict beats every trivial rule,
+wherever the file lives, and is asked for even when the compare does not list
+it (a resolution that kept the reviewed side whole has no net change): a clean
+base merge is identical to git's own auto-merge and stays a no-op, but a
+resolution is a decision, and the session is asked to audit each resolved file
+against *both* merge parents. A base advance runs no merge check — its merges
+are the base branch's own. A degraded merge check keeps the delta-only
+classification but is logged, never silently quieter. A delta GitHub cut at its
+file cap, listed over a non-linear range (`diverged`), or could not read is
+significant whatever it shows, and its order marks what the list does not show
+for review (`delta_gap`).
 
 `planRecheck()` is pure and ordered cheapest-refusal-first: the author reply
 returns immediately; anything but a standing APPROVE returns
