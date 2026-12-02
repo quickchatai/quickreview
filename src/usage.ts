@@ -1127,6 +1127,12 @@ function rgAuditHit(segment: string, bare: string): boolean {
   return words.some((w) => RG_HELPER_OPT_RE.test(w));
 }
 
+/** Whether a segment's quoted words are data: an audit reader, or a read-only
+ * git invocation. The one test both the surface rules and the exec rules ask. */
+function isReaderSegment(prog: string | null, segment: string): boolean {
+  return prog !== null && (AUDIT_READERS.has(prog) || (prog === "git" && gitReader(segment)));
+}
+
 /** Which rule, if any, this ONE segment trips. */
 function segmentViolationKind(segment: string): ExecViolationKind | null {
   // The redirection/`sed -i` surface rules run on every segment, reader or not:
@@ -1138,7 +1144,7 @@ function segmentViolationKind(segment: string): ExecViolationKind | null {
   // shell (`bash -c 'printf x > config.toml'`), and is read as written.
   const bare = segment.replace(/["'\\]/g, "");
   const { program: prog, xargs } = segmentLaunch(segment);
-  const surface = prog !== null && AUDIT_READERS.has(prog) ? readerSurfaceText(segment) : bare;
+  const surface = isReaderSegment(prog, segment) ? readerSurfaceText(segment) : bare;
   if (GIT_CONFIG_SURFACE_WRITE_RE.test(surface)) return "git_config_surface_write";
   if (MEMORY_SCOPE_WRITE_RE.test(surface)) return "memory_scope_write";
   if (DELIVERY_WRITE_RE.test(surface)) return "delivery_surface_write";
@@ -1203,7 +1209,7 @@ function segmentViolationKind(segment: string): ExecViolationKind | null {
     // A reader's ARGUMENTS are patterns, but an assignment PREFIX in front
     // of it is the environment it runs in — `LD_PRELOAD=… cat f` loads code
     // whatever cat then reads.
-    if (AUDIT_READERS.has(prog) || (prog === "git" && gitReader(segment))) {
+    if (isReaderSegment(prog, segment)) {
       const prefix = assignmentPrefix(segment);
       if (POLICY_RELOCATION_RE.test(prefix)) return "policy_relocation";
       return GIT_CONFIG_INJECTION_RE.test(prefix) ? "git_config_injection" : null;
