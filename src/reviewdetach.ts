@@ -11,12 +11,15 @@
 //
 // The registry lives under `home`: `runs/<id>/` holds run.json (what was
 // asked), output.jsonl (what the review printed), exit.json (written by the
-// child when it ends) and stopped.json (written by `stop`); `locks/<hash>.json`
-// names the run that holds a target. A lock whose run is over or dead is
-// stale and is replaced, so a crash never wedges a target. The driver reads
-// the run's arguments again, later: the target its review resolves must be
-// the one the start locked (`confirmLocked`, a branch checked out or a diff
-// rewritten meanwhile is another), or the run ends refused before it spends.
+// child when it ends) and stopped.json (written by `stop`, once);
+// `locks/<hash>/` is a target's claim, a directory whose one entry is named
+// after the run that holds it. A claim whose run is over or dead is stale and
+// is replaced, so a crash never wedges a target. Claiming, freeing and
+// replacing are each atomic (`claimTarget`, `releaseLock`): nothing frees a
+// claim another run has made since it looked. The driver reads the run's
+// arguments again, later: the target its review resolves must be the one the
+// start locked (`confirmLocked`, a branch checked out or a diff rewritten
+// meanwhile is another), or the run ends refused before it spends.
 //
 // A frozen driver (a synchronous loop stops every timer and signal handler in
 // it) is beyond its own deadline's reach. `start` therefore also launches a
@@ -53,7 +56,10 @@ import {
   openSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
+  rmdirSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, extname, join, resolve } from "node:path";
@@ -247,8 +253,18 @@ export function processAlive(pid: number, start?: string): boolean {
 type Liveness = Pick<DetachDeps, "alive" | "liveContainers" | "now">;
 
 const runsDir = (home: string): string => join(home, "runs");
-const lockPath = (home: string, key: string): string =>
-  join(home, "locks", `${createHash("sha256").update(key).digest("hex").slice(0, 20)}.json`);
+const lockName = (key: string): string =>
+  createHash("sha256").update(key).digest("hex").slice(0, 20);
+/** A target's claim: a directory holding one entry, `<run id>.json`
+ * (`{ run_id, at }`), named after the run that holds it. */
+const claimPath = (home: string, key: string): string => join(home, "locks", lockName(key));
+const holderEntry = (runId: string): string => `${runId}.json`;
+/** A target's claim as an older build made it: one file naming its run. Read
+ * only, by `start` (tests/legacy-acceptance.test.ts, fold 13). */
+const legacyLockPath = (home: string, key: string): string =>
+  join(home, "locks", `${lockName(key)}.json`);
+/** A run id safe as a file name: the registry's own and the host wrapper's. */
+const RUN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 function readJson<T>(path: string): T | null {
   try {
@@ -258,12 +274,74 @@ function readJson<T>(path: string): T | null {
   }
 }
 
-/** Free a target's claim, but only while it is this run's: once a run reads
- * as over (stopped, or its driver gone) a new start may claim its target, and
- * that claim is the newer run's to free. */
+/**
+ * Claim a target for `runId`: true when the claim is now this run's, false
+ * when another claim stands. The claim is prepared whole under a private name
+ * and renamed into place, which fails while a claim with an entry is there, so
+ * a claim is never seen half made, and two starts never both win it. An empty
+ * claim directory (a free cut short between its two steps) is no claim: the
+ * rename replaces it.
+ */
+function claimTarget(home: string, key: string, runId: string, at: number): boolean {
+  // the run id is new, so this name is no one else's
+  const prep = join(home, "locks", `.claim-${runId}`);
+  mkdirSync(prep, { recursive: true });
+  writeFileSync(join(prep, holderEntry(runId)), JSON.stringify({ run_id: runId, at }));
+  try {
+    renameSync(prep, claimPath(home, key));
+    return true;
+  } catch {
+    rmSync(prep, { recursive: true, force: true });
+    return false;
+  }
+}
+
+/** The run holding a target's claim, by its entry's name, and when it
+ * claimed; null when no claim stands. An empty claim directory is removed on
+ * the way (only while it is empty, so never a claim made since). */
+function claimHolder(home: string, key: string): { run_id: string; at?: number } | null {
+  const dir = claimPath(home, key);
+  let entries: string[];
+  try {
+    entries = readdirSync(dir);
+  } catch {
+    return null;
+  }
+  const entry = entries.find((e) => e.endsWith(".json"));
+  if (entry === undefined) {
+    if (entries.length === 0) {
+      try {
+        rmdirSync(dir);
+      } catch {
+        // claimed meanwhile, or already gone
+      }
+    }
+    return null;
+  }
+  const at = readJson<{ at?: unknown }>(join(dir, entry))?.at;
+  return { run_id: entry.slice(0, -".json".length), ...(typeof at === "number" ? { at } : {}) };
+}
+
+/** Free a target's claim, but only while it is `runId`'s: once a run reads as
+ * over (stopped, or its driver gone) a new start may claim its target, and
+ * that claim is the newer run's to free. Atomic, by ownership: the run's own
+ * entry is removed by its name, which no other run's claim holds, and then
+ * the directory only while it is empty, which a claim published since never
+ * is. A start replacing a stale claim frees it the same way, on the stale
+ * run's behalf. */
 function releaseLock(home: string, key: string, runId: string): void {
-  const lock = lockPath(home, key);
-  if (readJson<{ run_id?: string }>(lock)?.run_id === runId) rmSync(lock, { force: true });
+  if (!RUN_ID_RE.test(runId)) return;
+  const dir = claimPath(home, key);
+  try {
+    unlinkSync(join(dir, holderEntry(runId)));
+  } catch {
+    return; // not this run's claim (any more)
+  }
+  try {
+    rmdirSync(dir);
+  } catch {
+    // a newer claim was published over the emptied one
+  }
 }
 
 /** A target's lock key, from the target as it resolves: what `start` claims,
@@ -611,10 +689,26 @@ export async function runDetachedVerb(
   if (verb === "stop") {
     if (o.state !== "running")
       return refuse([`review ${o.run.run_id} is not running (${o.state})`]);
-    writeFileSync(join(o.dir, "stopped.json"), JSON.stringify({ at: deps.now() }));
+    // The stop is made once: its mark is created exclusively, and a stop that
+    // finds one there is as late as one that read the run stopped.
     try {
-      // a container run has no pid: the wrapper stops the container after this
-      if (o.run.pid !== null) deps.kill(o.run.pid, "SIGTERM");
+      writeFileSync(join(o.dir, "stopped.json"), JSON.stringify({ at: deps.now() }), {
+        flag: "wx",
+      });
+    } catch {
+      return refuse([`review ${o.run.run_id} is not running (stopped)`]);
+    }
+    // The driver is signalled only while it is still the run's own live
+    // process, checked again right before the signal: one that has ended since
+    // this stop read it running (its exit written, or its pid handed to
+    // another process) is never signalled. A kill cannot be one step with that
+    // check (Node has no process handle to signal through), so this is the
+    // narrowest the window gets. A container run has no pid: the wrapper
+    // stops the container after this.
+    try {
+      const pid = o.run.pid;
+      if (pid !== null && !existsSync(join(o.dir, "exit.json")) && deps.alive(pid, o.run.pid_start))
+        deps.kill(pid, "SIGTERM");
     } catch {
       // already gone
     }
@@ -692,28 +786,37 @@ function start(
   const id = deps.identify(rest);
   if (!id.ok) return refuse([id.error]);
   const runId = deps.newId();
+  if (!RUN_ID_RE.test(runId)) return refuse([`the run id ${runId} is not a usable name`]);
   if (existsSync(join(runsDir(deps.home), runId)))
     return refuse([`the run id ${runId} is already used`]);
-  const lock = lockPath(deps.home, id.key);
-  mkdirSync(dirname(lock), { recursive: true });
+  const alreadyRunning = (o: Observed): number =>
+    refuse([
+      `a review of ${id.label} is already running (run ${o.run.run_id}): ` +
+        `\`qcr review status ${o.run.run_id}\` follows it, \`qcr review stop ${o.run.run_id}\` cancels it`,
+    ]);
+  // A claim an older build made (one file naming its run) still holds the
+  // target while its run is running; that build's own run frees it.
+  const older = readJson<{ run_id?: unknown }>(legacyLockPath(deps.home, id.key))?.run_id;
+  if (typeof older === "string") {
+    const o = observe(deps.home, older, deps);
+    if (o !== null && o.state === "running") return alreadyRunning(o);
+  }
+  mkdirSync(join(deps.home, "locks"), { recursive: true });
   for (let attempt = 0; ; attempt++) {
-    try {
-      writeFileSync(lock, JSON.stringify({ run_id: runId, at: deps.now() }), { flag: "wx" });
-      break;
-    } catch {
-      const held = readJson<{ run_id: string; at?: number }>(lock);
-      const o = held ? observe(deps.home, held.run_id, deps) : null;
-      // a starter that has the lock and has not yet published its run
-      if (o === null && held?.at !== undefined && deps.now() - held.at < CONTAINER_START_GRACE_MS)
+    if (claimTarget(deps.home, id.key, runId, deps.now())) break;
+    const held = claimHolder(deps.home, id.key);
+    if (held !== null) {
+      const o = observe(deps.home, held.run_id, deps);
+      // a starter that has the claim and has not yet published its run
+      if (o === null && held.at !== undefined && deps.now() - held.at < CONTAINER_START_GRACE_MS)
         return refuse(["another start of this review is in progress; try again"]);
-      if (o !== null && o.state === "running")
-        return refuse([
-          `a review of ${id.label} is already running (run ${o.run.run_id}): ` +
-            `\`qcr review status ${o.run.run_id}\` follows it, \`qcr review stop ${o.run.run_id}\` cancels it`,
-        ]);
-      if (attempt > 0) return refuse(["could not claim the review target; try again"]);
-      rmSync(lock, { force: true });
+      if (o !== null && o.state === "running") return alreadyRunning(o);
     }
+    if (attempt > 0) return refuse(["could not claim the review target; try again"]);
+    // Stale: freed on its run's behalf, by ownership (`releaseLock`), so only
+    // while it is still that run's claim: a claim another start has made since
+    // this one looked stands, and the next attempt reads it.
+    if (held !== null) releaseLock(deps.home, id.key, held.run_id);
   }
   const dir = join(runsDir(deps.home), runId);
   mkdirSync(dir, { recursive: true });
@@ -729,7 +832,7 @@ function start(
   writeFileSync(join(dir, "run.json"), JSON.stringify(run));
   const l = deps.launch({ runId, dir, key: id.key, argv: [...rest] });
   if (!l.ok) {
-    rmSync(lock, { force: true });
+    releaseLock(deps.home, id.key, runId);
     rmSync(dir, { recursive: true, force: true });
     return refuse([`the review could not be started: ${l.error}`]);
   }

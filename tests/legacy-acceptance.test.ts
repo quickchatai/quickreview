@@ -98,6 +98,13 @@
 //      loadTargetState), and the home's Reviewed list reads a state of any
 //      spelling (reviewsPort.latest, src/home/reviews.ts). Every PR reviewed
 //      from a checkout before the fold has that file.
+//  13. a detached review's target claim as an older build made it: one file,
+//      `locks/<hash>.json`, naming its run. A claim is a directory now (its
+//      one entry named after the run, so it is freed by ownership; `start`
+//      in src/reviewdetach.ts). A run an older qcr started keeps running
+//      across an update, and the older file still holds its target while
+//      that run is running: a start of it is refused, never a second review
+//      beside it. The older build's own run frees the file.
 // Not a fold: regression.ts's Recommendation "ask-owner-legacy" → "ask-owner" —
 // that value is produced and rendered only, never parsed back, so there is no
 // input side to keep.
@@ -210,6 +217,7 @@ import {
   type ReviewState,
 } from "@quickchatai/pi-quickreview/src/reviewstate.js";
 import { reviewsPort, type ReviewsPortDeps } from "../src/home/reviews.js";
+import { runDetachedVerb, type DetachDeps } from "../src/reviewdetach.js";
 import { HEAVY_TIMEOUT_MS } from "./helpers/suite-timeouts.js";
 import { fakeStreams, installScanRig, okSsh } from "./helpers/tui-rig.js";
 
@@ -1878,6 +1886,64 @@ describe("a PR's review state kept under the repository as the person spelled it
       const got = await reviewsPort(deps).latest(repo);
       expect(got.kind).toBe("known");
       if (got.kind === "known") expect([...got.value.keys()].sort()).toEqual([5, 6]);
+    }
+  });
+});
+
+// ---- fold 13: a detached review's claim as an older build made it ------------
+
+describe("a detached review's target claim an older build made: one file naming its run", () => {
+  // MUTATION: drop the older claim's read from `start` (src/reviewdetach.ts)
+  // — a second review of the target starts beside the older build's, and
+  // this fails.
+  it("holds the target while its run is running, and not after", async () => {
+    const home = mkdtempSync(join(tmpdir(), "legacy-detached-claim-"));
+    try {
+      const key = "branch:o/r@feature";
+      const alive = new Set([4242]);
+      const lines: string[] = [];
+      const launched: string[] = [];
+      const deps: DetachDeps = {
+        home,
+        out: (l) => lines.push(l),
+        now: () => 1_000_000,
+        sleep: async () => {},
+        newId: () => `new${launched.length}`,
+        alive: (p) => alive.has(p),
+        kill: () => {},
+        identify: () => ({ ok: true, key, label: "feature" }),
+        launch: (l) => {
+          launched.push(l.runId);
+          return { ok: true, pid: 5000 + launched.length };
+        },
+      };
+      // what an older build left: its run's record and the one-file claim
+      mkdirSync(join(home, "runs", "older"), { recursive: true });
+      writeFileSync(
+        join(home, "runs", "older", "run.json"),
+        JSON.stringify({
+          run_id: "older",
+          key,
+          label: "feature",
+          argv: [],
+          pid: 4242,
+          started_at: 900_000,
+        }),
+      );
+      mkdirSync(join(home, "locks"), { recursive: true });
+      writeFileSync(
+        join(home, "locks", `${createHash("sha256").update(key).digest("hex").slice(0, 20)}.json`),
+        JSON.stringify({ run_id: "older", at: 900_000 }),
+      );
+      expect(await runDetachedVerb("start", [], true, deps)).toBe(1);
+      expect(JSON.parse(lines.at(-1)!).errors[0]).toMatch(/already running \(run older\)/);
+      expect(launched).toEqual([]);
+      // its run is over: the older file holds nothing
+      alive.clear();
+      expect(await runDetachedVerb("start", [], true, deps)).toBe(0);
+      expect(launched).toEqual(["new0"]);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
     }
   });
 });
