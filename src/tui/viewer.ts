@@ -248,8 +248,8 @@ class LogState {
   runOf(lens: string, nth: number): string | undefined {
     const execution = (this.progress?.snapshot?.agents ?? []).filter(
       (a) => lensForAgent(a.agent) === lens,
-    )[nth];
-    return execution !== undefined ? this.progress?.runOf(execution.execution_id) : undefined;
+    )[nth]?.execution_id;
+    return execution !== undefined ? this.progress?.runOf(execution) : undefined;
   }
 }
 
