@@ -406,14 +406,24 @@ export function cancellationOrder(a: CancellationTally, b: CancellationTally): n
   return Number(b.loud) - Number(a.loud) || b.count - a.count || a.cause.localeCompare(b.cause);
 }
 
+/** What the spend rule reads of a round: its price and its measured tokens.
+ * Cache reads are measured tokens like the others; a row read before the
+ * column, or built without it, has none. */
+export type RoundSpendFields = Pick<RoundRow, "est_usd" | "tokens_in" | "tokens_out"> &
+  Partial<Pick<RoundRow, "tokens_cache_read">>;
+
 /** Is this round's spend unknown: tokens recorded and no price beside them?
  * A round on a model pi has no price for is one (its `est_usd` is NULL: pi
  * stamps such calls at 0, which is not free), and so is an older row whose
- * transcripts carried no cost object. The word for both is "unknown". A row
- * with no tokens was never measured and is not counted: nothing says it
- * spent anything. */
-export function spendIsUnknown(r: Pick<RoundRow, "est_usd" | "tokens_in" | "tokens_out">): boolean {
-  return r.est_usd === null && ((r.tokens_in ?? 0) > 0 || (r.tokens_out ?? 0) > 0);
+ * transcripts carried no cost object. The word for both is "unknown". Any
+ * measured token counts, a cache read included: a round whose every input
+ * was a cache hit still spent. A row with no tokens was never measured and is
+ * not counted: nothing says it spent anything. */
+export function spendIsUnknown(r: RoundSpendFields): boolean {
+  return (
+    r.est_usd === null &&
+    ((r.tokens_in ?? 0) > 0 || (r.tokens_out ?? 0) > 0 || (r.tokens_cache_read ?? 0) > 0)
+  );
 }
 
 /** Spend and measured tokens summed over `rounds`. Expired rounds count:
@@ -424,9 +434,7 @@ export function spendIsUnknown(r: Pick<RoundRow, "est_usd" | "tokens_in" | "toke
  * (`spendIsUnknown`) adds nothing to it and is counted in
  * `unknown_spend_rounds` instead, so a reader never takes a missing price
  * for $0. Say the two together (`spendText`). */
-export function roundUsage(
-  rounds: readonly Pick<RoundRow, "est_usd" | "tokens_in" | "tokens_out">[],
-): {
+export function roundUsage(rounds: readonly RoundSpendFields[]): {
   spend_usd: number;
   unknown_spend_rounds: number;
   tokens_in: number;
@@ -4448,7 +4456,8 @@ export class StateStore {
       this.db
         .prepare(
           `SELECT COUNT(*) AS n FROM rounds
-            WHERE est_usd IS NULL AND (COALESCE(tokens_in, 0) > 0 OR COALESCE(tokens_out, 0) > 0)`,
+            WHERE est_usd IS NULL AND (COALESCE(tokens_in, 0) > 0 OR COALESCE(tokens_out, 0) > 0
+              OR COALESCE(tokens_cache_read, 0) > 0)`,
         )
         .get() as { n: number }
     ).n;

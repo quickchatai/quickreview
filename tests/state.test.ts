@@ -275,6 +275,28 @@ describe("rounds", () => {
     expect(spendIsUnknown({ est_usd: 0, tokens_in: 10, tokens_out: 1 })).toBe(false);
   });
 
+  // Cache reads are measured tokens too: a round whose every recorded token
+  // was a cache read, with no price, spent something nobody priced. It read
+  // as never measured and dropped out of the count beside the sum.
+  // MUTATION: drop tokens_cache_read from spendIsUnknown (or from the SQL in
+  // totalUnknownSpendRounds) — this fails.
+  it("a round with only cache-read tokens and no price is unknown spend, not unmeasured", () => {
+    const cached = store.startRound(7, "initial", [], 45);
+    const unmeasured = store.startRound(8, "initial", [], 45);
+    store.recordRoundUsage(cached, {
+      tokens_in: 0,
+      tokens_out: 0,
+      tokens_cache_read: 40_000,
+      est_usd: null,
+    });
+    const rows = [cached, unmeasured].map(
+      (id) => store.db.prepare("SELECT * FROM rounds WHERE id = ?").get(id) as RoundRow,
+    );
+    expect(rows.map(spendIsUnknown)).toEqual([true, false]);
+    expect(roundUsage(rows).unknown_spend_rounds).toBe(1);
+    expect(store.totalUnknownSpendRounds()).toBe(1);
+  });
+
   it("the snapshot carries each sum's unknown-round count beside it", () => {
     const a = store.startRound(7, "initial", [], 45);
     const b = store.startRound(8, "initial", [], 45);
