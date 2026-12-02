@@ -1034,7 +1034,7 @@ export function installDeployHooks(
   /** A run's process ended: flush its trailing fragment and record the exit. */
   const finishRun = (run: DeployRun, code: number | null): void => {
     if (run.partial) {
-      run.lines.push(stripAnsi(run.partial));
+      run.lines.push(stripAnsi(run.partial).split("\r").pop() ?? "");
       run.partial = "";
     }
     run.running = false;
