@@ -82,6 +82,13 @@
 //      merged close kind `close`, labelled "merged"; the current one names it
 //      `merge`. The TUI may read either build's payload, so `close` +
 //      "merged" is drawn as a merge (timelineKind, src/tui/metricstab.ts).
+//  11. a companion-inbox item's inject file under its older name: a TUI
+//      before inject names led with the operations day wrote
+//      `<UTC stamp>-inbox-<id>.md`. An item it delivered and never acked
+//      is pulled again by the next build, which finds that name, pending in
+//      the companion's inject dir or consumed in its `.done/`, and delivers
+//      nothing twice (legacyInboxInjectName, src/tui/inboxpull.ts). The bot
+//      keeps an item until a pull acks it.
 // Not a fold: regression.ts's Recommendation "ask-owner-legacy" → "ask-owner" —
 // that value is produced and rendered only, never parsed back, so there is no
 // input side to keep.
@@ -128,9 +135,10 @@ import { parseInboxItem } from "../src/companioninbox.js";
 import { App } from "../src/tui/app.js";
 import { detailLines } from "../src/tui/board.js";
 import { feedbackInbox, feedbackPresentation } from "../src/tui/feedbacktab.js";
-import { inboxAlert } from "../src/tui/inboxpull.js";
+import { inboxAlert, pullCompanionInbox } from "../src/tui/inboxpull.js";
 import { timelineKind } from "../src/tui/metricstab.js";
 import { stripAnsi } from "../src/tui/paint.js";
+import type { SshRunner } from "../src/tui/remote.js";
 import { VerdictWatcher, type VerdictAdapter } from "../src/verdicts.js";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createQuickReview } from "@quickchatai/pi-quickreview/extensions/quickreview.js";
@@ -1529,6 +1537,50 @@ describe("an inbox item an older daemon wrote: its ANOMALY header names the kind
   });
 });
 
+describe("an inbox item's inject file under its older name: never delivered twice", () => {
+  const item = {
+    id: "anomaly-0123456789abcdef",
+    class: "anomaly",
+    text: "[anomaly] delivered by an older TUI",
+    created_at: "2026-10-19T22:30:00.000Z",
+  };
+  // The older spelling, written out: the pin is the name, not a helper's.
+  const OLDER = "2026-10-19T22-30-00-000Z-inbox-anomaly-0123456789abcdef.md";
+
+  // MUTATION: drop the older name from the pull's dedupe
+  // (src/tui/inboxpull.ts `pullCompanionInbox`) — both cases fail.
+  it.each([
+    ["pending", ""],
+    ["consumed", ".done"],
+  ])("an item %s under the older name is acked and not delivered again", async (_how, sub) => {
+    const dir = mkdtempSync(join(tmpdir(), "qcr-legacy-inbox-"));
+    try {
+      const injectDir = join(dir, "inject");
+      mkdirSync(join(injectDir, sub), { recursive: true });
+      writeFileSync(join(injectDir, sub, OLDER), "delivered");
+      const acks: string[][] = [];
+      const ssh: SshRunner = async (_host, argv) => {
+        const ack = argv.some((a) => a.includes("rm -f"));
+        if (ack) acks.push(argv);
+        return { ok: true, stdout: ack ? "" : `${JSON.stringify(item)}\n`, stderr: "", code: 0 };
+      };
+      const res = await pullCompanionInbox({
+        cfg: TUI_DEFAULTS,
+        ssh,
+        injectDir,
+        alertsDir: join(dir, "alerts"),
+        timeZone: "Europe/Warsaw",
+      });
+      expect(res.delivered.map((i) => i.id)).toEqual([item.id]);
+      expect(acks).toHaveLength(1);
+      expect(readdirSync(join(injectDir, sub)).filter((f) => f.endsWith(".md"))).toEqual([OLDER]);
+      if (sub !== "") expect(readdirSync(injectDir).filter((f) => f.endsWith(".md"))).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 // ---- not a fold: the plugin's dropped command names (ADR 0001) ------------
 
 describe("the pi plugin's unprefixed commands are dropped, not folded", () => {
@@ -1610,6 +1662,50 @@ describe("feedback receipts: an unscoped comment-<id> episode is read forever", 
   });
 });
 
+describe("an inbox item's inject file under its older name: never delivered twice", () => {
+  const item = {
+    id: "anomaly-0123456789abcdef",
+    class: "anomaly",
+    text: "[anomaly] delivered by an older TUI",
+    created_at: "2026-10-19T22:30:00.000Z",
+  };
+  // The older spelling, written out: the pin is the name, not a helper's.
+  const OLDER = "2026-10-19T22-30-00-000Z-inbox-anomaly-0123456789abcdef.md";
+
+  // MUTATION: drop the older name from the pull's dedupe
+  // (src/tui/inboxpull.ts `pullCompanionInbox`) — both cases fail.
+  it.each([
+    ["pending", ""],
+    ["consumed", ".done"],
+  ])("an item %s under the older name is acked and not delivered again", async (_how, sub) => {
+    const dir = mkdtempSync(join(tmpdir(), "qcr-legacy-inbox-"));
+    try {
+      const injectDir = join(dir, "inject");
+      mkdirSync(join(injectDir, sub), { recursive: true });
+      writeFileSync(join(injectDir, sub, OLDER), "delivered");
+      const acks: string[][] = [];
+      const ssh: SshRunner = async (_host, argv) => {
+        const ack = argv.some((a) => a.includes("rm -f"));
+        if (ack) acks.push(argv);
+        return { ok: true, stdout: ack ? "" : `${JSON.stringify(item)}\n`, stderr: "", code: 0 };
+      };
+      const res = await pullCompanionInbox({
+        cfg: TUI_DEFAULTS,
+        ssh,
+        injectDir,
+        alertsDir: join(dir, "alerts"),
+        timeZone: "Europe/Warsaw",
+      });
+      expect(res.delivered.map((i) => i.id)).toEqual([item.id]);
+      expect(acks).toHaveLength(1);
+      expect(readdirSync(join(injectDir, sub)).filter((f) => f.endsWith(".md"))).toEqual([OLDER]);
+      if (sub !== "") expect(readdirSync(injectDir).filter((f) => f.endsWith(".md"))).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 // ---- not a fold: the plugin's dropped command names (ADR 0001) ------------
 
 describe("the pi plugin's unprefixed commands are dropped, not folded", () => {
@@ -1645,6 +1741,50 @@ describe("an older daemon's merged close is drawn as a merge", () => {
     expect(timelineKind({ kind: "close", label: "merged" })).toBe("merge");
     expect(timelineKind({ kind: "merge", label: "merged" })).toBe("merge");
     expect(timelineKind({ kind: "close", label: "closed" })).toBe("close");
+  });
+});
+
+describe("an inbox item's inject file under its older name: never delivered twice", () => {
+  const item = {
+    id: "anomaly-0123456789abcdef",
+    class: "anomaly",
+    text: "[anomaly] delivered by an older TUI",
+    created_at: "2026-10-19T22:30:00.000Z",
+  };
+  // The older spelling, written out: the pin is the name, not a helper's.
+  const OLDER = "2026-10-19T22-30-00-000Z-inbox-anomaly-0123456789abcdef.md";
+
+  // MUTATION: drop the older name from the pull's dedupe
+  // (src/tui/inboxpull.ts `pullCompanionInbox`) — both cases fail.
+  it.each([
+    ["pending", ""],
+    ["consumed", ".done"],
+  ])("an item %s under the older name is acked and not delivered again", async (_how, sub) => {
+    const dir = mkdtempSync(join(tmpdir(), "qcr-legacy-inbox-"));
+    try {
+      const injectDir = join(dir, "inject");
+      mkdirSync(join(injectDir, sub), { recursive: true });
+      writeFileSync(join(injectDir, sub, OLDER), "delivered");
+      const acks: string[][] = [];
+      const ssh: SshRunner = async (_host, argv) => {
+        const ack = argv.some((a) => a.includes("rm -f"));
+        if (ack) acks.push(argv);
+        return { ok: true, stdout: ack ? "" : `${JSON.stringify(item)}\n`, stderr: "", code: 0 };
+      };
+      const res = await pullCompanionInbox({
+        cfg: TUI_DEFAULTS,
+        ssh,
+        injectDir,
+        alertsDir: join(dir, "alerts"),
+        timeZone: "Europe/Warsaw",
+      });
+      expect(res.delivered.map((i) => i.id)).toEqual([item.id]);
+      expect(acks).toHaveLength(1);
+      expect(readdirSync(join(injectDir, sub)).filter((f) => f.endsWith(".md"))).toEqual([OLDER]);
+      if (sub !== "") expect(readdirSync(injectDir).filter((f) => f.endsWith(".md"))).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
