@@ -78,6 +78,7 @@ import {
 } from "@quickchatai/pi-quickreview/src/localreview.js";
 import { latestLiveRound, viewRound } from "@quickchatai/pi-quickreview/src/live/read.js";
 import { lensActivityLine, lensElapsedMs } from "@quickchatai/pi-quickreview/src/live/lensline.js";
+import { lensesInStages } from "@quickchatai/pi-quickreview/src/reviewapi.js";
 import { parsePrTarget } from "@quickchatai/pi-quickreview/src/prtarget.js";
 import type { ResolvedTargetId } from "@quickchatai/pi-quickreview/src/reviewtarget.js";
 import {
@@ -560,8 +561,7 @@ function progress(dir: string, now: number): Progress | null {
     );
     if (stages) {
       known = true;
-      for (const c of stages.calls ?? [])
-        if (c.kind === "lens") for (const a of c.agents ?? []) started.add(a);
+      for (const a of lensesInStages(stages)) started.add(a);
     }
     const ref = latestLiveRound(join(work, d));
     const snapshot = ref ? viewRound(ref).snapshot : undefined;
