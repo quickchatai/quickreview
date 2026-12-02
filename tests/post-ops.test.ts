@@ -764,7 +764,10 @@ describe("post.review live", () => {
     expect(text).not.toMatch(/not on GitHub/);
     expect(text).toMatch(/whether the review landed is unknown/);
     expect(text).toMatch(/Do NOT post again/);
-    expect(receipt()).toMatchObject({ status: "deferred", defer_reason: /marker read: unreadable/ });
+    expect(receipt()).toMatchObject({
+      status: "deferred",
+      defer_reason: /marker read: unreadable/,
+    });
   });
 
   // The control beside it: a marker read that answered, and found nothing,
