@@ -544,6 +544,27 @@ describe("a review call", () => {
     expect(envs(argv!)).toContain("QCR_GH_TOKEN_FILE=/run/qcr-in/gh-token");
   });
 
+  // On a root host the container drops to uid 1000 with no capability to read another owner's 0700
+  // directory, so the staged token is handed to 1000 (as scripts/action.sh does).
+  // MUTATION: delete the `chown -R 1000:1000 "$tokdir"` in scripts/qcr-host.sh — this fails.
+  it("hands the staged token to uid 1000 on a root host, and chowns nothing otherwise", () => {
+    for (const rootHost of [true, false]) {
+      const r = rig();
+      const log = join(r.dir, "chown.log");
+      writeFileSync(
+        join(r.bin, "id"),
+        `#!/bin/sh\ncase "$1" in -u|-g) echo ${rootHost ? 0 : 4242} ;; *) exec /usr/bin/id "$@" ;; esac\n`,
+        { mode: 0o755 },
+      );
+      writeFileSync(join(r.bin, "chown"), `#!/bin/sh\necho "$*" >> "${log}"\n`, { mode: 0o755 });
+      const out = r.run(["review"], { env: { GITHUB_TOKEN: TOKEN } });
+      expect(out.status, out.stderr).toBe(0);
+      const t = r.token(0)!;
+      if (rootHost) expect(readFileSync(log, "utf8").trim()).toBe(`-R 1000:1000 ${t.dir}`);
+      else expect(existsSync(log)).toBe(false);
+    }
+  });
+
   it("puts the token in no -e/--env, and in no argument at all", () => {
     const r = rig();
     r.run(["review", "42"], {

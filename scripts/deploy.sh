@@ -459,7 +459,7 @@ fi
 # runtime dir, and one named for something the release image keeps under the app
 # root would be mounted over it. tests/deploy.test.ts pins this list against the
 # updater's mounts and the image's COPY lines.
-BASE_CLONE_RESERVED=(.git .claude node_modules state wt archive commands digest inject verdict memory notes ledger.md AGENTS.override.md pihome dist packages package.json package-lock.json src extensions agents prompts seeds profiles schemas scripts config.example.toml docker docker-compose.yml tests)
+BASE_CLONE_RESERVED=(.git .claude node_modules state wt archive commands digest inject verdict memory notes ledger.md AGENTS.override.md BUILD_SHA pihome dist packages package.json package-lock.json src extensions agents prompts seeds profiles schemas scripts config.example.toml docker docker-compose.yml tests)
 for reserved in "${BASE_CLONE_RESERVED[@]}"; do
   if [[ "$CLONE_DIR" == "$reserved" ]]; then
     die "base clone name '$CLONE_DIR' is a runtime or build directory of the sandbox root — set [github] clone_dir to a free name"
@@ -1408,8 +1408,9 @@ One or more post-deploy checks failed. Triage order (README §fallback):
   2. container not running       -> docker logs quickreview-sandbox --tail 100
   3. stale/absent status.json    -> the daemon is not writing its heartbeat; docker logs, then restart the container
   4. memory sidecar check failed -> docker logs quickreview-memory --tail 100
-  5. wrong image / bad release    -> 'release <previous version>', or the legacy image (deploy/ansible/README.md, Rollback);
-                                    the old state, pihome and host directories are the same ones, untouched
+  5. wrong image / bad release    -> fix forward: cut a patch release and 'release <that version>'. The first boot of the
+                                    new release has already migrated state.db, and an older image over it is not supported
+                                    (deploy/ansible/README.md, Rollback); the state is the new release's
 While the sandbox is down, run manual laptop ticks (`/auto-review <n>`) —
 NEVER concurrently with a live sandbox.
 EOF

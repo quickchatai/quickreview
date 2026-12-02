@@ -169,7 +169,7 @@ export function cloneDirOfConfig(configText: string): string {
  * spells it: one space-separated list. */
 const DEPLOY_CLONE_RESERVED =
   ".git .claude node_modules state wt archive commands digest inject verdict memory notes ledger.md " +
-  "AGENTS.override.md pihome dist packages package.json package-lock.json src extensions agents prompts seeds " +
+  "AGENTS.override.md BUILD_SHA pihome dist packages package.json package-lock.json src extensions agents prompts seeds " +
   "profiles schemas scripts config.example.toml docker docker-compose.yml tests";
 
 /**

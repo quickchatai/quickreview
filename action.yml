@@ -83,8 +83,9 @@ inputs:
     default: ""
   digitalocean-api-key:
     description: >-
-      A model API key, as a secret. pi has no built-in provider for it: the
-      login given as pi-auth must define one in its models.json.
+      A model API key, as a secret. pi has no built-in provider for it, and
+      pi-auth carries auth.json only (no models.json), so the key alone routes
+      no model here: use a provider pi knows.
     required: false
     default: ""
   image:

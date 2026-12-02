@@ -778,6 +778,11 @@ if { [ "$split" = 1 ] || [ "$mode" = home ]; } && [ "$gh" = 1 ] && [ "$phase" !=
     tokdir="$(umask 077 && mktemp -d "$base/qcr-in.XXXXXX")" || die "no private directory for the GitHub token under $base"
     mountable "$tokdir"
     (umask 077 && printf '%s' "$token" >"$tokdir/gh-token") || die "could not stage the GitHub token"
+    # A root host's split review drops to uid 1000 in the container (below), with no capability to
+    # read another owner's 0700 directory: hand it the staging, as scripts/action.sh does.
+    if [ "$split" = 1 ] && [ "$uid" = 0 ]; then
+      chown -R 1000:1000 "$tokdir" || die "could not hand the staged GitHub token to uid 1000"
+    fi
   fi
   token=''
 fi

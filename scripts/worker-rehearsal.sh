@@ -103,9 +103,21 @@ check() {
 }
 fact() { printf '%s\t%s\n' "$1" "$(printf '%s' "$2" | tr '\n\t' '  ')" >>"$FACTS"; }
 
+# The rehearsal's container names are the run spec's, the names a live deployment on this docker host
+# also uses. A name already taken is not the rehearsal's to remove: refuse before anything is created,
+# and let the EXIT cleanup remove only what this run created (OWNED).
+OWNED=0
+# refuse_taken_names <container>...: refuses when any of them, or the network, exists
+refuse_taken_names() {
+  local n taken=""
+  for n in "$@"; do docker inspect "$n" >/dev/null 2>&1 && taken="$taken $n"; done
+  docker network inspect "$NET" >/dev/null 2>&1 && taken="$taken network:$NET"
+  [[ -z "$taken" ]] || die "already present on this docker host:$taken. Not removing them (they may be a live deployment); if they are leftovers of a --keep run, remove them yourself and run again"
+}
 cleanup() {
   local rc=$?
   if [[ "$KEEP" == 1 ]]; then log "kept: containers $DAEMON $MEMORY $STUB, network $NET, work $WORK"; return; fi
+  [[ "$OWNED" == 1 ]] || return $rc
   docker rm -f "$DAEMON" "$MEMORY" "$STUB" >/dev/null 2>&1
   docker network rm "$NET" >/dev/null 2>&1
   # The operator's command files are written as root (docker exec -u 0, the sealed channel),
@@ -118,6 +130,7 @@ trap cleanup EXIT
 command -v docker >/dev/null && command -v sqlite3 >/dev/null && command -v openssl >/dev/null \
   && command -v python3 >/dev/null && command -v node >/dev/null || die "needs docker, sqlite3, openssl, python3 and node"
 docker info >/dev/null 2>&1 || die "docker is not reachable"
+[[ -n "$ADOPT" ]] || { refuse_taken_names "$DAEMON" "$MEMORY" "$STUB"; OWNED=1; }
 
 # ---- helpers -----------------------------------------------------------------------------------
 dx() { docker exec "$DAEMON" "$@"; }

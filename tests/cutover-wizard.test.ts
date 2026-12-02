@@ -108,7 +108,14 @@ function rig(opts: { lensPermits?: number } = {}): Rig {
     join(dir, "vm"),
     `echo "vm $1" >> "${log}"
 case "$1" in
-  *qcr-update*status*) cat "${vmState}" ;;
+  *qcr-update*status*)
+    # drain-off-lag: the next n reads still show the state from before the lift (the heartbeat lags)
+    if [ -f "${dir}/drain-off-lag" ] && [ -f "${vmState}.after" ]; then
+      read -r lag < "${dir}/drain-off-lag"
+      if [ "$lag" -gt 0 ]; then echo $((lag - 1)) > "${dir}/drain-off-lag"; cat "${vmState}"; exit 0; fi
+      mv "${vmState}.after" "${vmState}"
+    fi
+    cat "${vmState}" ;;
   *state/status.json*) c="\${1#sudo }"; bash -c "$(printf '%s' "$c" | sed "s#/opt/quickreview/state/status.json#${statusFile}#")" ;;
   *drain_hold_kept*) cat "${keptFile}" ;;
   *cli.js*status*)
@@ -141,7 +148,11 @@ case "$1 $2" in
     echo '${vmJson({ draining: true, rounds: 0 })}' > "${vmState}" ;;
   "drain off")
     echo '{}' > "${statusFile}"
-    echo '${vmJson({ layout: "release", draining: false, rounds: 0 })}' > "${vmState}" ;;
+    if [ -f "${dir}/drain-off-lag" ]; then
+      echo '${vmJson({ layout: "release", draining: false, rounds: 0 })}' > "${vmState}.after"
+    else
+      echo '${vmJson({ layout: "release", draining: false, rounds: 0 })}' > "${vmState}"
+    fi ;;
   "config check") [ -f "${dir}/badconfig" ] && { echo "retired key [engine] runtime"; exit 1; }; exit 0 ;;
 esac
 case "$1" in
@@ -566,6 +577,17 @@ describe("scripts/cutover.sh", () => {
       expect(res.out).toContain("waiting for the daemon's snapshot to show the pause of: #14");
       expect(res.out).not.toContain("not lifting");
       expect(r.calls()).toContain("qcr drain off");
+    });
+
+    // MUTATION: put the single `read_vm_status && [[ "$(jfield draining)" != true ]] || { bad ...` check back
+    // after `qcr drain off` in stage 9 — this fails.
+    it("waits for a status that shows the drain lifted, not reporting a lift that worked as failed", () => {
+      const r = board();
+      writeFileSync(join(r.dir, "drain-off-lag"), "1\n");
+      const res = r.run([...TO_STAGE_9, "13", "y", "y", "y"]);
+      expect(res.out).toContain("waiting for the VM's status to show the drain lifted");
+      expect(res.out).not.toContain("the drain is still on");
+      expect(res.out).toContain("drain lifted by the owner's go");
     });
 
     it("never lifts while a PR tracked since the pauses were sent is not paused", () => {

@@ -242,7 +242,7 @@ describe("the workflow template — when it runs", () => {
 
 interface ActionYml {
   runs: { using: string; steps: Step[] };
-  inputs: Record<string, { default?: string }>;
+  inputs: Record<string, { default?: string; description?: string }>;
 }
 const action = parse(read("action.yml")) as ActionYml;
 
@@ -291,6 +291,20 @@ describe("action.yml", () => {
     expect(action.inputs["model"]!.default).toBe("");
     const run = action.runs.steps.find((s) => s.run?.endsWith('action.sh" run'))!;
     expect(run.env!["QCR_ACTION_MODEL"]).toBe("${{ inputs.model }}");
+  });
+
+  // The action stages the pi login as auth.json alone (scripts/action.sh), so a
+  // provider definition in models.json can never reach the container; the
+  // digitalocean key input must not promise it.
+  // MUTATION: put "the login given as pi-auth must define one in its models.json"
+  // back in the digitalocean-api-key description or docs/action.md — this fails.
+  it("does not promise a models.json through pi-auth, which stages auth.json only", () => {
+    const script = read("scripts/action.sh");
+    expect(script).toContain('"$login_dir/auth.json"');
+    expect(script).not.toMatch(/models\.json/);
+    const claim = /must define one in its\s+`?models\.json/;
+    expect(action.inputs["digitalocean-api-key"]!.description).not.toMatch(claim);
+    expect(read("docs/action.md")).not.toMatch(claim);
   });
 
   // An input that was not given is an empty string: under the variable's own

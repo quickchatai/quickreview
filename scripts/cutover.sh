@@ -671,7 +671,14 @@ s_first_round() {
     confirm "Lift the drain now (qcr drain off)?" || { say "The drain stays on; the pauses stay recorded. Re-run $SELF $VERSION when ready."; return 1; }
     state_set lift sent
     "$QCR" drain off || { bad "\`qcr drain off\` failed"; return 1; }
-    read_vm_status && [[ "$(jfield draining)" != true ]] || { bad "the drain is still on"; return 1; }
+    # The status is the heartbeat's, rewritten about every 30 s: a read just after the lift can still show
+    # the old drain. Wait for it, bounded, as the drain-on check does, rather than fail a lift that worked.
+    polls=0
+    until read_vm_status && [[ "$(jfield draining)" != true ]]; do
+      polls=$((polls + 1))
+      if (( polls > MAX_POLLS )); then bad "the drain is still on"; return 1; fi
+      note "waiting for the VM's status to show the drain lifted…"; sleep "$POLL_S"
+    done
     lifted="$(now_epoch)"; state_set lifted_at "$lifted"
     good "drain lifted by the owner's go; only #$pr can start a round"
   fi
