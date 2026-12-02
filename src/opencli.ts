@@ -30,6 +30,8 @@ import { CONTEXT_PACK_FILE } from "@quickchatai/pi-quickreview/src/contextpack.j
 import { GITHUB_TOKEN_ENVS } from "@quickchatai/pi-quickreview/src/envstrip.js";
 import { LOGIN_SOURCE_ENV } from "@quickchatai/pi-quickreview/src/engine/toolfence.js";
 import {
+  LENS_SESSIONS_DIR,
+  MAIN_SESSION_DIR,
   hasSessions,
   lensAgentsOf,
   lensSessionsOf,
@@ -307,6 +309,21 @@ function pickLens(roundDir: string, lens: string): LensSessionRef | string {
   return `no lens session ${lens}${prefixed.length > 1 ? " (more than one id starts with it)" : ""}; this run kept: ${all.map(label).join(", ")}`;
 }
 
+/** What a session file opened by path is, from where it sits: a lens pass's
+ * (`<round>/lens-sessions/<id>/`) is that lens pass, a leaf; a main session's
+ * (`<round>/session/`) belongs to its round, whose record and ledger sit
+ * beside `session/`; any other file is a main session in its own dir. */
+function sessionFileIn(
+  file: string,
+): Pick<Extract<Found, { ok: true }>, "kind" | "id" | "roundDir"> {
+  const dir = dirname(file);
+  const parent = dirname(dir);
+  if (basename(parent) === LENS_SESSIONS_DIR)
+    return { kind: "lens", id: basename(dir), roundDir: dirname(parent) };
+  if (basename(dir) === MAIN_SESSION_DIR) return { kind: "main", id: null, roundDir: parent };
+  return { kind: "main", id: null, roundDir: dir };
+}
+
 /** Which session JSONL `arg` and `lens` name. */
 export function findSession(
   arg: string | undefined,
@@ -315,12 +332,12 @@ export function findSession(
 ): Found {
   if (lens !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(lens))
     return fail("--lens needs a lens id or an agent name");
-  // A session file is opened as it is.
+  // A session file is opened as it is, as what its place in a round makes it.
   if (arg !== undefined && arg.endsWith(".jsonl")) {
     const file = resolve(deps.cwd, arg);
     if (!existsSync(file) || isDir(file)) return fail(`no session file ${arg}`);
     if (lens !== undefined) return fail("--lens goes with a run, not with a session file");
-    return { ok: true, file, kind: "main", id: null, roundDir: dirname(file) };
+    return { ok: true, file, ...sessionFileIn(file) };
   }
   let runs: string[];
   if (arg === undefined) runs = knownRuns(deps);

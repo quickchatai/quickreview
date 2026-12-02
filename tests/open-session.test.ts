@@ -411,6 +411,60 @@ describe("[open] finding the session", () => {
     expect(!none.ok && none.error).toMatch(/aaaa1111 \(pass-a\)/);
   });
 
+  // MUTATION: open a .jsonl as kind "main" whatever directory holds it — a
+  // lens pass's own file gets the main session's tools, the lens launcher
+  // among them, and this fails.
+  it("a lens pass's file opened by path is that lens pass: a leaf, in its round", async () => {
+    const dir = round(join(home, "runs", "lp", "out"), {
+      main: "M",
+      lenses: [{ id: "L1", agent: "pass-a" }],
+    });
+    const file = lensSessionsOf(dir)[0]!.file;
+    expect(findSession(file, undefined, deps().d)).toEqual({
+      ok: true,
+      file,
+      kind: "lens",
+      id: "L1",
+      roundDir: dir,
+    });
+    const { d, calls } = deps();
+    expect(await runOpen([file], false, d)).toBe(0);
+    const args = calls.spawned[0]!.args;
+    const loaded = args.flatMap((a, i) => (args[i - 1] === "--extension" ? [a] : []));
+    expect(loaded).toEqual(LENS_OPEN_EXTENSIONS.map((e) => extensionFile(ROOT, e)));
+    expect(args.join(" ")).not.toMatch(/cli\/lens\.ts/);
+    expect(calls.out.join("\n")).toMatch(/lens L1/);
+  });
+
+  // MUTATION: take a session file's own directory for its round again — the
+  // round's open record (beside session/, not in it) is not found, `--write`
+  // appends to the transcript while its ledger and lens sessions go to a
+  // throwaway copy, and this fails.
+  it("a main session's file opened by path belongs to its round: --write keeps the round's ledger", async () => {
+    const dir = round(join(home, "runs", "mp", "out"), { main: "M" });
+    writeOpenMeta(dir, {
+      version: 1,
+      sessionName: "s",
+      cwd: dir,
+      model: "m",
+      env: { QCR_PR: "7" },
+    });
+    const file = mainSessionOf(dir)!;
+    expect(findSession(file, undefined, deps().d)).toMatchObject({
+      ok: true,
+      kind: "main",
+      roundDir: dir,
+    });
+    const { d, calls } = deps();
+    expect(await runOpen([file, "--write"], false, d)).toBe(0);
+    expect(calls.copied).toEqual([false]);
+    expect(calls.prepared).toEqual([dir]);
+    const env = calls.spawned[0]!.env;
+    expect(env["QCR_LEDGER_FILE"]).toBe(join(dir, "ledger.md"));
+    expect(env["QCR_PR"]).toBe("7");
+    expect(calls.spawned[0]!.args.slice(-2)).toEqual(["--session", file]);
+  });
+
   it("refuses a run that kept nothing, and a --lens that is not a name", () => {
     mkdirSync(join(home, "runs", "empty", "out"), { recursive: true });
     const { d } = deps();
