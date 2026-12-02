@@ -36,7 +36,7 @@ import { join } from "node:path";
 import { mintAppJwt, USER_TOKEN_FILE } from "@quickchatai/pi-quickreview/src/githubAuth.js";
 import { loadConfig } from "../../config.js";
 import { operatorCommandWriteScriptAt } from "../../operatorwrite.js";
-import { commandWriteFailure, noReceiptReason } from "../../tui/unwedge.js";
+import { commandWriteFailure, noReceiptReason } from "../../commandoutcome.js";
 import { CHOICE_KEYS, userAuthRecorded } from "../choices.js";
 import { readTextOrNull } from "../engine.js";
 import type {
