@@ -168,7 +168,10 @@ describe("the bot's setid helper", () => {
       expect(setidHelperOf(HELPER, fs(file, dir))).toHaveProperty("refused");
     expect(setidHelperOf({ QCR_SETPRIV_BIN: "setpriv" })).toHaveProperty("refused");
     // An ancestor the run uid can write could swap the directory itself.
-    const open = (p: string) => (p === "/usr/local" ? st(0, 0o40777, "dir") : fs(st(0, 0o100750, "file"), st(0, 0o40755, "dir"))(p));
+    const open = (p: string) =>
+      p === "/usr/local"
+        ? st(0, 0o40777, "dir")
+        : fs(st(0, 0o100750, "file"), st(0, 0o40755, "dir"))(p);
     expect(setidHelperOf(HELPER, open)).toHaveProperty("refused");
   });
 

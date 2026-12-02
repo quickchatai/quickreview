@@ -428,9 +428,7 @@ export class SurveyRunner {
 
     const now = this.ports.clock();
     const run: SurveyRun = {
-      id: `survey-${now
-        .toISOString()
-        .replace(/[-:.]/g, "")}`,
+      id: `survey-${now.toISOString().replace(/[-:.]/g, "")}`,
       started_at: now.toISOString(),
       finished_at: null,
       head: p.head,

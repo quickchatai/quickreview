@@ -16,14 +16,7 @@
 // The lock is the shell's: a `<receipt>.lock` directory holding `pid`. One
 // attempt owns a round's posting at a time, whichever route it came by.
 import { createHash } from "node:crypto";
-import {
-  existsSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-} from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import {
   acquirePostingLock,
@@ -46,7 +39,10 @@ import {
   type PostingReceipt,
   type PostingReceiptStatus,
 } from "./posting-receipt.js";
-import { snapshotMark, type StandingMarkSnapshot } from "@quickchatai/pi-quickreview/src/standing-review.js";
+import {
+  snapshotMark,
+  type StandingMarkSnapshot,
+} from "@quickchatai/pi-quickreview/src/standing-review.js";
 import { hasNewEvidence } from "@quickchatai/pi-quickreview/src/guards.js";
 
 export type ReviewEvent = PostingReceipt["intended_event"];
@@ -534,7 +530,10 @@ export class PostingJournal {
     const m = o.mark;
     // Guard 2's own reading of the mark (hasNewEvidence), so the journal never
     // records a skip the gate would not have refused; head compared case-blind.
-    if (!m.reviewed_at || hasNewEvidence(m, m.head_sha.toLowerCase() === o.head.toLowerCase() ? m.head_sha : o.head))
+    if (
+      !m.reviewed_at ||
+      hasNewEvidence(m, m.head_sha.toLowerCase() === o.head.toLowerCase() ? m.head_sha : o.head)
+    )
       return false;
     const path = this.receiptPath(o.pr, o.round);
     const existing = readObject(path, "receipt");

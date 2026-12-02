@@ -335,8 +335,7 @@ export class StoreWriter {
   private absorb(entries: readonly ManifestEntry[]): void {
     indexEntries(this.index, entries);
     for (const e of entries) {
-      if (e.kind === "duplicate_removed")
-        this.duplicates.add(duplicateKey(e));
+      if (e.kind === "duplicate_removed") this.duplicates.add(duplicateKey(e));
       const a = placedArchive(e);
       if (a !== null) this.refs.add(a);
     }

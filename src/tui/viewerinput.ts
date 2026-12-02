@@ -101,7 +101,8 @@ export function viewerInputKey(
     return done({ confirmAbort: true, abortRound: round });
   }
   if (raw === "\x1bp") return done({ mayPost: !state.mayPost });
-  if (raw === "\x15" || (control?.kind === "escape" && state.text !== "")) return done({ text: "" });
+  if (raw === "\x15" || (control?.kind === "escape" && state.text !== ""))
+    return done({ text: "" });
   if (control?.kind === "enter") {
     const text = state.text.trim();
     if (text === "") return done({});

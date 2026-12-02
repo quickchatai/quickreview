@@ -1185,7 +1185,6 @@ export class WorkerSupervisor {
   /** Decide the row, and return the outcome the row actually got: a requeue that
    * was refused (answer cancelled, requeues spent, round over) is a failure. */
   private apply(rec: LiveWorker, outcome: Outcome): Outcome {
-    const { store } = this.deps;
     const id = rec.row.id;
     if (outcome.kind === "leave") return outcome;
     if (outcome.kind === "acked") {

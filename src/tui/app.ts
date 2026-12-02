@@ -1838,7 +1838,8 @@ export class App {
       this.repaint();
       return;
     }
-    if (raw === "[" || raw === "]" || raw === "<" || raw === ">") return this.stepViewerKey(pr, raw);
+    if (raw === "[" || raw === "]" || raw === "<" || raw === ">")
+      return this.stepViewerKey(pr, raw);
     if (raw === "\x1b[5~") this.viewer.page(pr, 1);
     else if (raw === "\x1b[6~") this.viewer.page(pr, -1);
     else if (raw === "\x1b[A") this.viewer.setOffset(pr, this.viewer.offsetFor(pr) + 1);

@@ -1573,10 +1573,7 @@ export class VerdictWatcher {
     );
   }
 
-  private async postingProof(
-    round: RoundRow,
-    verdict?: VerdictFile,
-  ): Promise<PostingProof> {
+  private async postingProof(round: RoundRow, verdict?: VerdictFile): Promise<PostingProof> {
     if (!round.posting_key) return { kind: "legacy" };
     const expectedHead = verdict?.head_sha ?? postingKeyAnyHead(round.posting_key);
     const receipt = readPostingReceipt(this.postingReceiptDir(), round.pr, round.round_no);

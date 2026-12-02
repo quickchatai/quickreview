@@ -552,8 +552,7 @@ export class DebugRoundManager {
    * another command, no GitHub token, no IPC name (those are the manager's). */
   private checkedSpec(row: SessionCommandRow): WorkerSpec {
     const built = this.deps.buildSpec(row);
-    if (!specIsForCommand(built, row))
-      throw new Error("the spec is not for this command");
+    if (!specIsForCommand(built, row)) throw new Error("the spec is not for this command");
     const env = sanitizedSpecEnv(built.env, "manager", (m) => {
       throw new Error(m);
     });

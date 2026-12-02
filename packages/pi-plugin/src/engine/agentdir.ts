@@ -25,6 +25,7 @@ export function agentDirSettings(agentDir: string): PiHostOptions["settings"] {
     if ((e as NodeJS.ErrnoException).code === "ENOENT") return {};
     throw new Error(
       `${join(agentDir, "settings.json")} is unreadable or not valid JSON: ${e instanceof Error ? e.message : String(e)}`,
+      { cause: e },
     );
   }
 }

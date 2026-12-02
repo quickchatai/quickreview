@@ -280,7 +280,11 @@ export class CommandFileSender implements UnwedgeSender {
     );
     const unreadable = polled.unreadable;
     if (polled.receipt) {
-      const result = polled.receipt as { ok?: unknown; reason?: unknown; cancelled_rounds?: unknown };
+      const result = polled.receipt as {
+        ok?: unknown;
+        reason?: unknown;
+        cancelled_rounds?: unknown;
+      };
       if (result.ok === true) {
         const cancelled = Array.isArray(result.cancelled_rounds)
           ? result.cancelled_rounds.length

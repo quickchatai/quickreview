@@ -263,88 +263,88 @@ export function issueTrackerSink(opts: IssueTrackerOptions): TrackerSink {
   };
 
   const fileUnlocked = async (t: TrackerTicket): Promise<SinkResult> => {
-      try {
-        if (!isIssueTracker(root)) return { ok: false, reason: `no issue tracker at ${root}` };
-        const known = efforts();
-        if (!EFFORT_RE.test(t.effort) || !known.includes(t.effort)) {
-          return {
-            ok: false,
-            reason: `effort ${JSON.stringify(t.effort)} does not exist on the tracker — pick the one that fits: ${known.join(", ")}`,
-          };
-        }
-        const parent = mapId(t.effort);
-        if (parent === null && t.effort !== "inbox") {
-          return {
-            ok: false,
-            reason: `effort ${t.effort} has no map to parent the ticket under — pick an effort with a map, or \`inbox\``,
-          };
-        }
-        // The backstop: a ticket already stamped with any of the finding's
-        // fingerprints is this finding's. One that cannot be read may be it,
-        // so no id is claimed while any cannot.
-        const want = new Set(stamps(t));
-        let unread: { path: string; error: string } | null = null;
-        for (const tk of tickets()) {
-          if ("error" in tk) {
-            unread ??= tk;
-            continue;
-          }
-          if (stampedFingerprints(tk.text).some((fp) => want.has(fp))) {
-            const id = field(tk.text, "Id");
-            if (id) return { ok: true, ref: id, existing: true };
-          }
-        }
-        if (unread !== null) {
-          return {
-            ok: false,
-            reason: `${unread.path} cannot be read (${unread.error}), so whether this finding is filed there is unknown — nothing was filed`,
-          };
-        }
-        const slug = slugify(t.title);
-        const rel = (n: string): string => `${effortTicketsRel(t.effort)}/FT-${n}-${slug}.md`;
-        const n = claimTrackerId(root, rel);
-        const ts = now();
-        const content = [
-          `# ${titleLine(t.title)}`,
-          "",
-          ...ticketHeaderLines({
-            id: n,
-            effort: t.effort,
-            category: t.category ?? "bug",
-            labels: "scan-finding",
-            parent: parent ?? null,
-            actor,
-            nowIso: ts,
-            dispatch: true,
-          }),
-          "",
-          safeBody(t.body),
-          "",
-          stampLines(t),
-          "",
-          "## Comments",
-          "",
-        ].join("\n");
-        // An effort may have a map and no ticket yet: its tickets/ is made
-        // here, or the claimed id would point at a file never written.
-        mkdirSync(join(root, effortTicketsRel(t.effort)), { recursive: true });
-        const target = join(root, rel(n));
-        const tmp = `${target}.tmp-${randomUUID()}`;
-        let fd: number | undefined;
-        try {
-          fd = openSync(tmp, "wx");
-          writeFileSync(fd, content);
-          closeSync(fd);
-          fd = undefined;
-          linkSync(tmp, target); // complete bytes, exclusive destination
-        } finally {
-          if (fd !== undefined) closeSync(fd);
-          rmSync(tmp, { force: true });
-        }
-        return { ok: true, ref: `FT-${n}` };
-      } catch (err) {
-        return { ok: false, reason: `the tracker refused the ticket: ${clean(err)}` };
+    try {
+      if (!isIssueTracker(root)) return { ok: false, reason: `no issue tracker at ${root}` };
+      const known = efforts();
+      if (!EFFORT_RE.test(t.effort) || !known.includes(t.effort)) {
+        return {
+          ok: false,
+          reason: `effort ${JSON.stringify(t.effort)} does not exist on the tracker — pick the one that fits: ${known.join(", ")}`,
+        };
       }
+      const parent = mapId(t.effort);
+      if (parent === null && t.effort !== "inbox") {
+        return {
+          ok: false,
+          reason: `effort ${t.effort} has no map to parent the ticket under — pick an effort with a map, or \`inbox\``,
+        };
+      }
+      // The backstop: a ticket already stamped with any of the finding's
+      // fingerprints is this finding's. One that cannot be read may be it,
+      // so no id is claimed while any cannot.
+      const want = new Set(stamps(t));
+      let unread: { path: string; error: string } | null = null;
+      for (const tk of tickets()) {
+        if ("error" in tk) {
+          unread ??= tk;
+          continue;
+        }
+        if (stampedFingerprints(tk.text).some((fp) => want.has(fp))) {
+          const id = field(tk.text, "Id");
+          if (id) return { ok: true, ref: id, existing: true };
+        }
+      }
+      if (unread !== null) {
+        return {
+          ok: false,
+          reason: `${unread.path} cannot be read (${unread.error}), so whether this finding is filed there is unknown — nothing was filed`,
+        };
+      }
+      const slug = slugify(t.title);
+      const rel = (n: string): string => `${effortTicketsRel(t.effort)}/FT-${n}-${slug}.md`;
+      const n = claimTrackerId(root, rel);
+      const ts = now();
+      const content = [
+        `# ${titleLine(t.title)}`,
+        "",
+        ...ticketHeaderLines({
+          id: n,
+          effort: t.effort,
+          category: t.category ?? "bug",
+          labels: "scan-finding",
+          parent: parent ?? null,
+          actor,
+          nowIso: ts,
+          dispatch: true,
+        }),
+        "",
+        safeBody(t.body),
+        "",
+        stampLines(t),
+        "",
+        "## Comments",
+        "",
+      ].join("\n");
+      // An effort may have a map and no ticket yet: its tickets/ is made
+      // here, or the claimed id would point at a file never written.
+      mkdirSync(join(root, effortTicketsRel(t.effort)), { recursive: true });
+      const target = join(root, rel(n));
+      const tmp = `${target}.tmp-${randomUUID()}`;
+      let fd: number | undefined;
+      try {
+        fd = openSync(tmp, "wx");
+        writeFileSync(fd, content);
+        closeSync(fd);
+        fd = undefined;
+        linkSync(tmp, target); // complete bytes, exclusive destination
+      } finally {
+        if (fd !== undefined) closeSync(fd);
+        rmSync(tmp, { force: true });
+      }
+      return { ok: true, ref: `FT-${n}` };
+    } catch (err) {
+      return { ok: false, reason: `the tracker refused the ticket: ${clean(err)}` };
+    }
   };
 
   /** Lookup and publication are one critical section per fingerprint, so two
@@ -374,7 +374,10 @@ export function issueTrackerSink(opts: IssueTrackerOptions): TrackerSink {
         }
       }
       if (!held)
-        return { ok: false, reason: "another writer is filing this finding — the next close retries" };
+        return {
+          ok: false,
+          reason: "another writer is filing this finding — the next close retries",
+        };
       return await fileUnlocked(t);
     } finally {
       if (held) rmSync(lock, { force: true });

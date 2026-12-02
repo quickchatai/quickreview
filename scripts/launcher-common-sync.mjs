@@ -11,7 +11,12 @@ export const END_MARK = "# END launcher common";
 export const COPY_FILE = "scripts/qcr-host.sh";
 
 export function renderBlock(source) {
-  return [BEGIN_MARK, "# Copied from scripts/launcher-common.sh by scripts/launcher-common-sync.mjs. Do not edit.", source.trimEnd(), END_MARK].join("\n");
+  return [
+    BEGIN_MARK,
+    "# Copied from scripts/launcher-common.sh by scripts/launcher-common-sync.mjs. Do not edit.",
+    source.trimEnd(),
+    END_MARK,
+  ].join("\n");
 }
 
 export function blockOf(text) {
@@ -38,9 +43,14 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   }
   if (old !== block) {
     if (mode === "--check") {
-      process.stderr.write(`${COPY_FILE}: the block is not scripts/launcher-common.sh (run with --write)\n`);
+      process.stderr.write(
+        `${COPY_FILE}: the block is not scripts/launcher-common.sh (run with --write)\n`,
+      );
       process.exit(1);
     }
-    writeFileSync(path, text.replace(old, () => block));
+    writeFileSync(
+      path,
+      text.replace(old, () => block),
+    );
   }
 }

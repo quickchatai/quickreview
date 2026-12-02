@@ -2611,14 +2611,7 @@ export class StateStore {
                              preflight_posting_state)
          VALUES (?, ?, ?, ?, ?, ?, 'running', 'none')`,
       )
-      .run(
-        pr,
-        nextNo,
-        roundType,
-        lenses.join(","),
-        started.toISOString(),
-        deadline.toISOString(),
-      );
+      .run(pr, nextNo, roundType, lenses.join(","), started.toISOString(), deadline.toISOString());
     const id = Number(info.lastInsertRowid);
     // Every meta column rides the one serializer (`setRoundMeta`), written
     // only when given, so a round started without them keeps them NULL. A null

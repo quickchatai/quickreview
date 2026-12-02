@@ -38,7 +38,13 @@ import { createHash } from "node:crypto";
 import { dehash, formatEventTags } from "../memory/eventtags.js";
 import { refOf, sweepIfAble, type MemoryStore } from "../memory/store.js";
 import type { Refusal, StateFs, TrackerSink, TrackerTicket } from "./engine.js";
-import { canDismiss, goneDismissal, settled, type FindingsStore, type ScanFinding } from "./findings.js";
+import {
+  canDismiss,
+  goneDismissal,
+  settled,
+  type FindingsStore,
+  type ScanFinding,
+} from "./findings.js";
 import { DISMISS_REASON_MAX, isDoubted, validityOf } from "./scanreport.js";
 import { findingLocation } from "./presentation.js";
 

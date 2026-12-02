@@ -207,7 +207,8 @@ describe("the model table", () => {
 
   it("every other runtime table of the local model (group_vars, compose, reembed record) says the same", async () => {
     const gv = readFileSync(join(root, "deploy/ansible/group_vars/all.yml"), "utf8");
-    const key = (k: string): string => new RegExp(`^${k}:\\s*"?([^"\\n]+)"?\\s*$`, "m").exec(gv)![1]!;
+    const key = (k: string): string =>
+      new RegExp(`^${k}:\\s*"?([^"\\n]+)"?\\s*$`, "m").exec(gv)![1]!;
     expect(key("openviking_embedding_model")).toBe(LOCAL_EMBEDDING.model);
     expect(key("openviking_local_embedder_model")).toBe(LOCAL_EMBEDDING.model);
     expect(Number(key("openviking_embedding_dimension"))).toBe(LOCAL_EMBEDDING.dimension);

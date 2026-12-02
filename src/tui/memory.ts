@@ -619,4 +619,3 @@ export class TuiMemoryStore implements HealthyMemoryStore {
 export function tuiMemoryStore(opts: TuiMemoryOptions = {}): TuiMemoryStore {
   return new TuiMemoryStore(opts);
 }
-

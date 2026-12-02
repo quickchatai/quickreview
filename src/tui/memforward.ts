@@ -502,4 +502,3 @@ export class MemoryForward {
     this.status = { ...this.status, state: "off", detail: "stopped with the TUI" };
   }
 }
-

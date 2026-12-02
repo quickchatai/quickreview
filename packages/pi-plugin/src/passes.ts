@@ -62,7 +62,6 @@ export const STATE_FAMILY: readonly string[] = [
  * tests/state-family.test.ts. */
 export const ALL_PASSES: readonly string[] = [...Object.keys(LENS_PLANNING), "pass-validate"];
 
-
 /** Named lens families — what a profile's `only`, an addendum scope or a
  * request names in place of a list of lenses that would go stale. */
 export const LENS_FAMILIES: Readonly<Record<"security" | "state", readonly string[]>> = {

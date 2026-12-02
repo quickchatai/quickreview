@@ -190,10 +190,7 @@ export function downgradeForHumanApproval(
  * An unknown head (empty string) is always "new": guessing would suppress a
  * real review.
  */
-export function hasNewEvidence(
-  mark: StandingMarkSnapshot | undefined,
-  headSha: string,
-): boolean {
+export function hasNewEvidence(mark: StandingMarkSnapshot | undefined, headSha: string): boolean {
   if (!mark || !headSha) return true;
   // A NEEDS_HUMAN/ESCALATE mark (legacy vocabulary) is an undecided review:
   // it must never suppress a re-run or a posting — a re-triggered PR with only

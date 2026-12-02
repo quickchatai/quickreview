@@ -67,7 +67,12 @@
     "allowJs": true,
     "types": ["node"]
   },
-  "include": ["src/**/*.ts", "extensions/**/*.ts", "extensions/vendor/openviking-pi/**/*.mjs", "src/plain/**/*.mjs"],
+  "include": [
+    "src/**/*.ts",
+    "extensions/**/*.ts",
+    "extensions/vendor/openviking-pi/**/*.mjs",
+    "src/plain/**/*.mjs"
+  ],
   // One extension adapted from a pi example is excluded from the BUILD only — pi
   // loads its .ts source via jiti at runtime, and it uses pi API surface our
   // deliberately-minimal ambient pi-api.d.ts does not declare. Typechecking

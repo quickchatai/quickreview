@@ -107,10 +107,9 @@ import {
 import { operatorDir, operatorStateDir, placeDaemonState } from "./homes.js";
 import { homeProfileLookup } from "./install.js";
 import { hostFacts, type HostFacts, type RunHostStatus } from "./runhost.js";
+import type { LocalEmbedderSupervisor, OpenVikingSupervisor } from "./openviking/index.js";
 import {
-  LocalEmbedderSupervisor,
   OpenVikingClient,
-  OpenVikingSupervisor,
   REEMBED_STATUS_FILE,
   ReembedDriver,
   keyFromFile,

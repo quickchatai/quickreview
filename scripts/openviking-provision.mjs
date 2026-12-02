@@ -68,12 +68,20 @@ import {
   renameSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { PATHS, authHeaders, classify } from "./companion-memory-forward.mjs";
-import { provisionAckPath, provisionReportId, provisionReportPath as reportPathFor } from "./openviking-report.mjs";
-import { embedderArgv, embedderMissingHint, embedderRequiredFiles } from "./openviking-embedder-spec.mjs";
+import {
+  provisionAckPath,
+  provisionReportId,
+  provisionReportPath as reportPathFor,
+} from "./openviking-report.mjs";
+import {
+  embedderArgv,
+  embedderMissingHint,
+  embedderRequiredFiles,
+} from "./openviking-embedder-spec.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const ROOT = resolve(HERE, "..");

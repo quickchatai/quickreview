@@ -38,6 +38,7 @@ const read = (f) => JSON.parse(readFileSync(f, "utf8"));
 const checkRuns = read(runsFile).check_runs ?? [];
 const workflowRuns = read(workflowsFile).workflow_runs ?? [];
 const present = new Set();
-for (const c of checkRuns) if (typeof c?.check_suite?.id === "number") present.add(c.check_suite.id);
+for (const c of checkRuns)
+  if (typeof c?.check_suite?.id === "number") present.add(c.check_suite.id);
 const map = gate.supersededSuites(gate.workflowRunsFromRows(workflowRuns, head), present);
 console.log(JSON.stringify(Object.fromEntries(map)));

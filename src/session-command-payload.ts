@@ -12,7 +12,13 @@ export function messagePayload(message: string): string {
  * bytes. A spec for another command is a bug, not a request; the supervisor and
  * the debug host both check it here. */
 export function specIsForCommand(
-  spec: { command_id: string; pr: number; session: string; payload_path: string; payload_sha256: string },
+  spec: {
+    command_id: string;
+    pr: number;
+    session: string;
+    payload_path: string;
+    payload_sha256: string;
+  },
   row: { id: string; pr: number; session: string; payload_path: string; payload_sha256: string },
 ): boolean {
   return (

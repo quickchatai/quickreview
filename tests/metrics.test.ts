@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { StateStore } from "../src/state.js";
 import { CAP_HIT_EVENT, PingPongLedger } from "../src/pingpong.js";
 import { parseBuildSha } from "../src/tui/deploytab.js";
+import { percentile } from "../src/percentile.js";
 import {
   COUNT_BUCKETS,
   EVENT_KIND_CAP,
@@ -14,7 +15,6 @@ import {
   emptyOps,
   readOps,
   histogram,
-  percentile,
   renderMetrics,
   renderTimeline,
 } from "../src/metrics.js";

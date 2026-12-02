@@ -225,7 +225,9 @@ export function applyModelSpec(frontmatter: string, spec: string): string {
     model === "" ? dropField(frontmatter, "model") : applyModelOverride(frontmatter, spec);
   // No level in the spec: no inherited `thinking:` line survives, so the file
   // and the BuiltAgent record (`thinking: null`) say the same thing.
-  return thinking === null ? dropField(routed, "thinking") : applyThinkingOverride(routed, thinking);
+  return thinking === null
+    ? dropField(routed, "thinking")
+    : applyThinkingOverride(routed, thinking);
 }
 
 /** Rewrite the `name:` frontmatter field. Adds it when absent. */
