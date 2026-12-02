@@ -1447,6 +1447,31 @@ describe("the shadow report over a fixture joined with fates", () => {
     },
   );
 
+  // The findings hook is owed work, retried until it returns, and a replayed
+  // selection marks again too: a mark already on record keeps the time it was
+  // first made, so a rolling report never reads a replay as new evidence.
+  // MUTATION: stamp every replaced mark with `at` in LessonLedger.writeMarks — this fails.
+  it("re-marking a round keeps each mark's first time: a replay is not new evidence", () => {
+    seed();
+    markRound(ledger, store, 100, 1);
+    const first = clock.toISOString();
+    const window = () => shadowReport(ledger, { days: 7, mode: "shadow", now: () => clock }).marks;
+    expect(window()).toBe(7);
+
+    clock = new Date("2026-11-20T10:00:00Z");
+    markRound(ledger, store, 100, 1); // the findings hook replayed
+    expect(new Set(ledger.marks(100, 1).map((m) => m.marked_at))).toEqual(new Set([first]));
+    expect(window()).toBe(0);
+
+    // A replayed selection record re-derives the same marks: their times stand.
+    const previous = ledger.roundRow(11)!;
+    ledger.recordRound({ ...previous, round_id: 12 }, selections());
+    markRound(ledger, store, 100, 1);
+    expect(ledger.marks(100, 1)).toHaveLength(7);
+    expect(new Set(ledger.marks(100, 1).map((m) => m.marked_at))).toEqual(new Set([first]));
+    expect(window()).toBe(0);
+  });
+
   function candidate(id: number, source: string, cls: string, pr: number, at: string): void {
     store.db
       .prepare(
