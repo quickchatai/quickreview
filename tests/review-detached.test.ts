@@ -28,7 +28,10 @@ import {
   DETACHED_USAGE,
   identifyTarget,
   launchDetached,
+  processAlive,
+  processStart,
   runIsAlive,
+  startFromProcStat,
   driverSignals,
   runDetachedChild,
   runContract,
@@ -558,6 +561,65 @@ describe("stop", () => {
   });
 });
 
+describe("a pid the system reused", () => {
+  // MUTATION: drop `run.pid_start` from runIsAlive's alive call — the process
+  // now holding the dead driver's pid reads as the driver, status says
+  // running, stop signals that process's group, and this fails.
+  it("is not the run's driver: status reads the run failed, stop refuses and signals nothing", async () => {
+    // pid → when that process started, as the system would say
+    const procs = new Map<number, string>();
+    const signalled: number[] = [];
+    const h = harness({
+      alive: (p, start) => procs.has(p) && (start === undefined || procs.get(p) === start),
+      kill: (p) => void signalled.push(p),
+      launch: () => {
+        procs.set(4100, "started-then");
+        return { ok: true, pid: 4100, start: "started-then" };
+      },
+    });
+    expect(await runDetachedVerb("start", [], true, h.deps)).toBe(0);
+    expect(await runDetachedVerb("status", [], true, h.deps)).toBe(0);
+    expect(json(h).state).toBe("running");
+    // the driver dies without a word, and its pid goes to a later process
+    procs.set(4100, "started-later");
+    expect(await runDetachedVerb("status", [], true, h.deps)).toBe(1);
+    expect(json(h).state).toBe("failed");
+    expect(await runDetachedVerb("stop", [], true, h.deps)).toBe(1);
+    expect(json(h).errors[0]).toMatch(/not running \(failed\)/);
+    expect(signalled).toEqual([]);
+    // and the target is free for a new review
+    expect(await runDetachedVerb("start", [], true, h.deps)).toBe(0);
+  });
+
+  it("a run with no recorded start (an older record) stands on its pid alone", async () => {
+    const h = harness();
+    await runDetachedVerb("start", [], true, h.deps);
+    expect(await runDetachedVerb("status", [], true, h.deps)).toBe(0);
+    expect(json(h).state).toBe("running");
+  });
+
+  // MUTATION: return null from processStart, or drop the `start` comparison in
+  // processAlive — this process with another start reads as alive, and this fails.
+  it("processAlive tells this process from one with its pid that started at another time", () => {
+    const start = processStart(process.pid);
+    expect(start).not.toBeNull();
+    expect(processStart(process.pid)).toBe(start);
+    expect(processAlive(process.pid)).toBe(true);
+    expect(processAlive(process.pid, start!)).toBe(true);
+    expect(processAlive(process.pid, `${start}-other`)).toBe(false);
+    expect(processStart(2 ** 22 + 7)).toBeNull();
+    expect(processAlive(2 ** 22 + 7)).toBe(false);
+  });
+
+  it("reads the start time of a /proc stat line, whatever its command name holds", () => {
+    const rest = "S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 987654 19 20";
+    expect(startFromProcStat(`42 (node) ${rest}`)).toBe("987654");
+    expect(startFromProcStat(`42 (a) b (c) ) ${rest}\n`)).toBe("987654");
+    expect(startFromProcStat("42 (node S 1")).toBeNull();
+    expect(startFromProcStat("garbage")).toBeNull();
+  });
+});
+
 describe("the real child", () => {
   it("a launched node process outlives the call that started it, and status --wait returns its findings", async () => {
     const home = join(tmp, "real");
@@ -601,6 +663,9 @@ await runDetachedChild({ dir: process.argv[2], key: process.argv[3], run: async 
     };
     // start returns while the child is still working: it did not wait for it
     expect(await runDetachedVerb("start", [], true, deps)).toBe(0);
+    // the run knows its driver by pid and by when that process started
+    const run = JSON.parse(readFileSync(join(home, "runs", "real1", "run.json"), "utf8"));
+    expect(run.pid_start).toBe(processStart(run.pid));
     expect(await runDetachedVerb("status", [], true, deps)).toBe(0);
     expect(JSON.parse(lines[lines.length - 1]!).state).toBe("running");
     writeFileSync(release, "");

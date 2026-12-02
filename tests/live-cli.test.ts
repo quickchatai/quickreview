@@ -16,7 +16,7 @@ let n = 0;
 const sha = "e".repeat(64);
 
 /** A registry home with one run whose work dir holds a live round. */
-function registry(opts: { settle?: boolean; exit?: boolean } = {}): {
+function registry(opts: { settle?: boolean; exit?: boolean; pidStart?: string } = {}): {
   home: string;
   runId: string;
   runRoot: string;
@@ -35,6 +35,7 @@ function registry(opts: { settle?: boolean; exit?: boolean } = {}): {
       label: "PR o/r#7",
       argv: [],
       pid: 4242,
+      ...(opts.pidStart !== undefined ? { pid_start: opts.pidStart } : {}),
       started_at: 1,
     }),
   );
@@ -197,6 +198,22 @@ describe("qcr live", () => {
   it("stops following a run whose driver died", async () => {
     const { home, runId } = registry();
     const { deps } = cliDeps(home, { alive: () => false });
+    expect(await runLive([runId, "--follow"], false, deps)).toBe(0);
+  });
+
+  // MUTATION: drop `run.pidStart` from livecli.ts `ended`'s alive call — the
+  // process now holding the dead driver's pid reads as the driver, the follow
+  // never ends, and this fails.
+  it("stops following a run whose driver died, though its pid is now another process's", async () => {
+    const { home, runId } = registry({ pidStart: "started-then" });
+    let polls = 0;
+    const { deps } = cliDeps(home, {
+      // pid 4242 is alive, but it is a process that started later
+      alive: (_pid, start) => start === undefined || start === "started-later",
+      sleep: async () => {
+        if (++polls > 50) throw new Error("still following a run whose driver is gone");
+      },
+    });
     expect(await runLive([runId, "--follow"], false, deps)).toBe(0);
   });
 

@@ -139,6 +139,28 @@ describe("runWatchdog", () => {
     }
   });
 
+  // MUTATION: drop `w.start` from runWatchdog's alive call — the process that
+  // now holds the dead driver's pid reads as the driver, its group is killed,
+  // and this fails.
+  it("ends, killing nothing, once the driver's pid is another process's", async () => {
+    const { dir } = runDir();
+    const f = fake();
+    const starts = new Map<number, string>([[77, "started-then"]]);
+    const deps: WatchdogDeps = {
+      ...f.deps,
+      alive: (p, start) => f.alive.has(p) && (start === undefined || starts.get(p) === start),
+    };
+    // past its deadline, with a stale beat: the driver would be killed
+    writeBeat(dir, { at: f.clock.t, deadline_at: f.clock.t, pgids: [501] });
+    // the driver died and pid 77 went to a process that started later
+    starts.set(77, "started-later");
+    expect(await runWatchdog({ dir, key: "k", pid: 77, start: "started-then" }, deps)).toBe(
+      "ended",
+    );
+    expect(f.killed).toEqual([]);
+    expect(existsSync(join(dir, "exit.json"))).toBe(false);
+  });
+
   it("frees the target the run held", async () => {
     const { home, dir } = runDir();
     const f = fake();
@@ -165,6 +187,13 @@ describe("watchdogCommand", () => {
       command: "/n/node",
       args: ["--x", "/e/cli.js", "review", "--watchdog", "/d", "k", "9"],
     });
+    // and the driver's start, when the launch read one
+    expect(
+      watchdogCommand(
+        { dir: "/d", key: "k", pid: 9, start: "Wed Dec  2 10:00:00 2026" },
+        { entry: "/e/cli.js", execPath: "/n/node", execArgv: [] },
+      ).args.slice(-4),
+    ).toEqual(["/d", "k", "9", "Wed Dec  2 10:00:00 2026"]);
   });
 });
 

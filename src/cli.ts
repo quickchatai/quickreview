@@ -2321,21 +2321,15 @@ export async function main(rawArgv: string[]): Promise<void> {
       // A review's LiveEvent log as a transcript (src/livecli.ts). Usage
       // errors are its own exit code 2.
       const { runLive } = await import("./livecli.js");
-      const { liveContainersFromEnv } = await import("./reviewdetach.js");
+      const { liveContainersFromEnv, processAlive } = await import("./reviewdetach.js");
       const { stateHome } = await import("./install.js");
       process.exitCode = await runLive(rest, json, {
         home: join(stateHome(), "review", "detached"),
         liveContainers: () => liveContainersFromEnv(process.env),
         out: (l) => console.log(l),
         sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
-        alive: (pid) => {
-          try {
-            process.kill(pid, 0);
-            return true;
-          } catch {
-            return false;
-          }
-        },
+        // a run's pid, only while it is the process its launch started
+        alive: processAlive,
       });
       return;
     }

@@ -38,7 +38,7 @@
 // to state (packages/pi-plugin/src/localreview.ts `reviewForContract`). The
 // contract a run was started under is kept in its record, so its driver
 // refuses such a review before it spends anything.
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   appendFileSync,
@@ -95,7 +95,10 @@ export interface DetachDeps {
   now: () => number;
   sleep: (ms: number) => Promise<void>;
   newId: () => string;
-  alive: (pid: number) => boolean;
+  /** Is the process with this pid alive and, when `start` is given, the one
+   * that started then (`processStart`)? A pid the system has since handed
+   * to another process is not the run's. Production: `processAlive`. */
+  alive: (pid: number, start?: string) => boolean;
   /** Signal a run's whole process group. */
   kill: (pid: number, signal: NodeJS.Signals) => void;
   /** Which target a `start` is of, without running anything. */
@@ -106,19 +109,23 @@ export interface DetachDeps {
    * `status` is where that refusal shows. */
   profiles?: { root: string; homes: readonly ProfilePlace[] };
   /** Start the detached child; it must outlive this process. A run whose
-   * container is its process returns no pid, and the container's name. */
+   * container is its process returns no pid, and the container's name; a
+   * process's `start` (`processStart`) is what tells it from a later process
+   * given the same pid. */
   launch: (l: {
     runId: string;
     dir: string;
     key: string;
     argv: string[];
-  }) => { ok: true; pid: number | null; container?: string } | { ok: false; error: string };
+  }) =>
+    | { ok: true; pid: number | null; container?: string; start?: string }
+    | { ok: false; error: string };
   /** The names of the review containers that are up, for runs that are one
    * (null: not told, so such a run is taken to be alive). */
   liveContainers?: () => ReadonlySet<string> | null;
   /** Start the run's watchdog once the child has a pid. A failure to start it
    * leaves the run without that backstop, which is no reason to refuse it. */
-  watch?: (w: { dir: string; key: string; pid: number }) => void;
+  watch?: (w: { dir: string; key: string; pid: number; start?: string }) => void;
 }
 
 export type RunState = "running" | "done" | "failed" | "stopped";
@@ -129,6 +136,11 @@ interface RunRecord {
   label: string;
   argv: string[];
   pid: number | null;
+  /** When the process with `pid` started (`processStart`), so a later process
+   * the system gives the same pid is never taken for this run's driver.
+   * Absent: the launch could not read it (or the run predates it), and the
+   * pid alone stands for the driver. */
+  pid_start?: string;
   /** The container that is this run, when it is one (the release image). */
   container?: string;
   /** The contract the start named, when it named one: the run's driver
@@ -156,7 +168,7 @@ export function liveContainersFromEnv(
 
 /** Whether a run is still going, by the pid it has or by the container it is. */
 export function runIsAlive(
-  run: { pid: number | null; container?: string; started_at?: number },
+  run: { pid: number | null; pid_start?: string; container?: string; started_at?: number },
   deps: Pick<DetachDeps, "alive" | "liveContainers"> & { now?: () => number },
 ): boolean {
   if (run.container !== undefined) {
@@ -176,7 +188,53 @@ export function runIsAlive(
       deps.now === undefined ||
       deps.now() - run.started_at < CONTAINER_START_GRACE_MS
     );
-  return deps.alive(run.pid);
+  // the process that has the pid now, only when it is the one the launch started
+  return deps.alive(run.pid, run.pid_start);
+}
+
+/** The start time of a `/proc/<pid>/stat` line (its 22nd field), read after
+ * the command name, which may itself hold spaces and parentheses. */
+export function startFromProcStat(stat: string): string | null {
+  const close = stat.lastIndexOf(")");
+  if (close < 0) return null;
+  const v = stat
+    .slice(close + 1)
+    .trim()
+    .split(/\s+/)[19];
+  return v !== undefined && /^\d+$/.test(v) ? v : null;
+}
+
+/** When the process with this pid started, as the system records it: what
+ * tells it from a later process given the same pid (Linux: the start time in
+ * /proc; elsewhere `ps -o lstart=`). Null when it cannot be read: there is no
+ * such process, or no way to read it here. */
+export function processStart(
+  pid: number,
+  platform: NodeJS.Platform = process.platform,
+): string | null {
+  try {
+    if (platform === "linux") return startFromProcStat(readFileSync(`/proc/${pid}/stat`, "utf8"));
+    const out = execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    return out === "" ? null : out;
+  } catch {
+    return null;
+  }
+}
+
+/** Is the process with this pid alive and, when `start` is given, the one that
+ * started then? A pid can be handed to a new process once its own has ended,
+ * so a run that recorded its driver's start never takes another process for it
+ * (nor signals that process's group). */
+export function processAlive(pid: number, start?: string): boolean {
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+  return start === undefined || processStart(pid) === start;
 }
 
 type Liveness = Pick<DetachDeps, "alive" | "liveContainers" | "now">;
@@ -630,11 +688,18 @@ function start(
     JSON.stringify({
       ...run,
       pid: l.pid,
+      ...(l.pid !== null && l.start !== undefined ? { pid_start: l.start } : {}),
       ...(l.container !== undefined ? { container: l.container } : {}),
     }),
   );
   try {
-    if (l.pid !== null) deps.watch?.({ dir, key: id.key, pid: l.pid });
+    if (l.pid !== null)
+      deps.watch?.({
+        dir,
+        key: id.key,
+        pid: l.pid,
+        ...(l.start !== undefined ? { start: l.start } : {}),
+      });
   } catch {
     // see DetachDeps.watch
   }
@@ -696,7 +761,7 @@ export function launchDetached(o: {
   cwd?: string;
   /** The log file in `dir`; default driver.log. */
   log?: string;
-}): { ok: true; pid: number } | { ok: false; error: string } {
+}): { ok: true; pid: number; start?: string } | { ok: false; error: string } {
   try {
     const fd = openSync(join(o.dir, o.log ?? "driver.log"), "a");
     const child = spawn(o.command, o.args, {
@@ -709,7 +774,9 @@ export function launchDetached(o: {
     child.on("error", () => {});
     child.unref();
     if (child.pid === undefined) return { ok: false, error: "no process was created" };
-    return { ok: true, pid: child.pid };
+    // read at once, while the child is certainly the process with this pid
+    const start = processStart(child.pid);
+    return { ok: true, pid: child.pid, ...(start !== null ? { start } : {}) };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
@@ -794,7 +861,9 @@ export const WATCHDOG_EXIT_CODE = 124;
 export interface WatchdogDeps {
   now: () => number;
   sleep: (ms: number) => Promise<void>;
-  alive: (pid: number) => boolean;
+  /** As `DetachDeps.alive`: the driver is the process with its pid that
+   * started at its `start`, when the run recorded one. */
+  alive: (pid: number, start?: string) => boolean;
   /** Signal a whole process group. */
   kill: (pgid: number, signal: NodeJS.Signals) => void;
   pollMs?: number;
@@ -809,7 +878,7 @@ export interface WatchdogDeps {
  * driver that is past its deadline but still beating is the in-process
  * budget's to stop, not this one's. */
 export async function runWatchdog(
-  w: { dir: string; key: string; pid: number },
+  w: { dir: string; key: string; pid: number; start?: string },
   deps: WatchdogDeps,
 ): Promise<"ended" | "killed"> {
   const graceMs = deps.graceMs ?? WATCHDOG_GRACE_MS;
@@ -818,7 +887,7 @@ export async function runWatchdog(
     if (
       existsSync(join(w.dir, "exit.json")) ||
       existsSync(join(w.dir, "stopped.json")) ||
-      !deps.alive(w.pid)
+      !deps.alive(w.pid, w.start)
     )
       return "ended";
     const beat = readBeat(join(w.dir, HEARTBEAT_FILE));
@@ -889,9 +958,10 @@ export function detachedCommand(
 }
 
 /** The watchdog `qcr review start` detaches beside the run: this node, this
- * entry, the run's directory, key and driver pid. */
+ * entry, the run's directory, key and driver pid, and the driver's start when
+ * the launch read it. */
 export function watchdogCommand(
-  w: { dir: string; key: string; pid: number },
+  w: { dir: string; key: string; pid: number; start?: string },
   o: { entry?: string; execPath?: string; execArgv?: readonly string[] } = {},
 ): { command: string; args: string[] } {
   return {
@@ -904,6 +974,7 @@ export function watchdogCommand(
       w.dir,
       w.key,
       String(w.pid),
+      ...(w.start !== undefined ? [w.start] : []),
     ],
   };
 }

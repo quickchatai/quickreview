@@ -30,8 +30,10 @@ export interface LiveCliDeps {
   home: string;
   out: (line: string) => void;
   sleep: (ms: number) => Promise<void>;
-  /** Whether a pid is alive (to stop following a run that died). */
-  alive: (pid: number) => boolean;
+  /** Whether a pid is alive and, when `start` is given, the process that
+   * started then (to stop following a run that died, even once its pid is
+   * another process's): src/reviewdetach.ts `processAlive`. */
+  alive: (pid: number, start?: string) => boolean;
   /** The review containers that are up, for runs that are one (null: not told). */
   liveContainers?: () => ReadonlySet<string> | null;
 }
@@ -152,6 +154,8 @@ interface Target {
   /** Set when the target is a registry run: where its exit lives. */
   runDir?: string;
   pid: number | null;
+  /** When the driver with `pid` started, when its launch recorded it. */
+  pidStart?: string;
   /** The container the run is, when it is one. */
   container?: string;
 }
@@ -196,17 +200,19 @@ function resolveTarget(
   let roots: string[];
   let runDir: string | undefined;
   let pid: number | null = null;
+  let pidStart: string | undefined;
   let container: string | undefined;
   const id = arg ?? newestRun(deps.home);
   const run =
     id !== undefined && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(id)
-      ? readJson<{ pid: number | null; container?: string }>(
+      ? readJson<{ pid: number | null; pid_start?: string; container?: string }>(
           join(deps.home, "runs", id, "run.json"),
         )
       : null;
   if (run !== null && id !== undefined) {
     runDir = join(deps.home, "runs", id);
     pid = run.pid;
+    pidStart = typeof run.pid_start === "string" ? run.pid_start : undefined;
     container = run.container;
     roots = runRoots(runDir);
   } else if (arg !== undefined && existsSync(join(arg, LIVE_MAIN_FILE))) {
@@ -239,6 +245,7 @@ function resolveTarget(
     ref: pick,
     ...(runDir !== undefined ? { runDir } : {}),
     pid,
+    ...(pidStart !== undefined ? { pidStart } : {}),
     ...(container !== undefined ? { container } : {}),
   };
 }
@@ -320,7 +327,11 @@ export async function runLive(
   }
 }
 
-function ended(runDir: string, run: Pick<Target, "pid" | "container">, deps: LiveCliDeps): boolean {
+function ended(
+  runDir: string,
+  run: Pick<Target, "pid" | "pidStart" | "container">,
+  deps: LiveCliDeps,
+): boolean {
   if (existsSync(join(runDir, "exit.json")) || existsSync(join(runDir, "stopped.json")))
     return true;
   // a container run's liveness is the wrapper's list of the containers that are up
@@ -328,7 +339,7 @@ function ended(runDir: string, run: Pick<Target, "pid" | "container">, deps: Liv
     const live = deps.liveContainers?.() ?? null;
     return live !== null && !live.has(run.container);
   }
-  return run.pid !== null && !deps.alive(run.pid);
+  return run.pid !== null && !deps.alive(run.pid, run.pidStart);
 }
 
 function usage(deps: LiveCliDeps, why: string, json: boolean): number {

@@ -26,7 +26,7 @@
 // snapshot), and the line says "$X + N rounds unknown". A snapshot from a
 // daemon that predates those counts leaves the count itself unknown (null),
 // never zero: the line then says the sum alone and claims nothing more.
-import { listRunViews } from "../reviewdetach.js";
+import { listRunViews, processAlive } from "../reviewdetach.js";
 import type { ProcessRunner } from "../onboard/engine.js";
 import { daemonSnapshot, type SnapshotHost } from "./daemonstatus.js";
 import { known, unknown, type Known, type SpendPort, type SpendTotals } from "./ports.js";
@@ -118,28 +118,19 @@ export function spendPort(src: SpendSources, now: () => number): SpendPort {
 
 // ---- the home's half: the detached registry -------------------------------
 
-/** Is the process with this pid alive? */
-const alive = (pid: number): boolean => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-};
-
 /** The costs of every run in the registry at `registry` that has ended, at
  * the time it ended: what its result says it cost, or null for a finished
  * review whose result names no cost (unknown, not free). A run that did not
  * finish a review and names no cost has nothing to add. */
 export function registryCosts(
   registry: string,
-  o: { now: () => number; alive?: (pid: number) => boolean } = { now: Date.now },
+  o: { now: () => number; alive?: (pid: number, start?: string) => boolean } = { now: Date.now },
 ): SpendSources["home"] {
   return async () => {
     let views;
     try {
-      views = listRunViews(registry, { alive: o.alive ?? alive, now: o.now });
+      // a run's pid, only while it is the process its launch started
+      views = listRunViews(registry, { alive: o.alive ?? processAlive, now: o.now });
     } catch (err) {
       return unknown(`can't read the review runs in ${registry}: ${message(err)}`);
     }

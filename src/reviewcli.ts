@@ -906,14 +906,8 @@ export async function cmdReview(
           .replace(/[^0-9]/g, "")
           .slice(0, 14)}-${randomBytes(3).toString("hex")}`,
       liveContainers: () => det.liveContainersFromEnv(process.env),
-      alive: (pid) => {
-        try {
-          process.kill(pid, 0);
-          return true;
-        } catch {
-          return false;
-        }
-      },
+      // the driver's pid, only while it is the process the launch started
+      alive: det.processAlive,
       kill: (pid, sig) => process.kill(-pid, sig),
       identify: (args) => det.identifyTarget(args, process.cwd()),
       launch: (l) =>
@@ -935,22 +929,16 @@ export async function cmdReview(
     });
   }
   if (rest[0] === "--watchdog") {
-    const [, dir, key, pid] = rest;
-    if (!dir || !key || !/^\d+$/.test(pid ?? "")) return 2;
+    // dir, key, pid, and the driver's start when its launch read one
+    const [, dir, key, pid, start] = rest;
+    if (!dir || !key || !/^\d+$/.test(pid ?? "") || rest.length > 5) return 2;
     const det = await import("./reviewdetach.js");
     await det.runWatchdog(
-      { dir, key, pid: Number(pid) },
+      { dir, key, pid: Number(pid), ...(start !== undefined ? { start } : {}) },
       {
         now: Date.now,
         sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
-        alive: (p) => {
-          try {
-            process.kill(p, 0);
-            return true;
-          } catch {
-            return false;
-          }
-        },
+        alive: det.processAlive,
         kill: (pgid, sig) => process.kill(-pgid, sig),
       },
     );
