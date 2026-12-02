@@ -50,6 +50,7 @@ import { COMPANION_IMAGE, isPinned, piModelFlags, type CompanionConfig } from ".
 import { writeAtomic } from "../channelfs.js";
 import { appStamp } from "../appstamp.js";
 import { TOKEN_FILE } from "./ghread.js";
+import { MEMORY_KEYS_DOC } from "../memory/health.js";
 import { MEMORY_PORT, memoryForwardPort } from "./memoryurl.js";
 
 export interface DockerResult {
@@ -1304,7 +1305,7 @@ export class CompanionLifecycle {
     let usableKeys: string | undefined;
     if (keysText === undefined) {
       notes.push(
-        `no OpenViking keys at ${keysFile} — memory reads/writes will be refused (see docs/architecture/memory.md, "Keys and confinement")`,
+        `no OpenViking keys at ${keysFile} — memory reads/writes will be refused (see ${MEMORY_KEYS_DOC})`,
       );
       // The old-place copy is never read; say so when it is the reason.
       const stranded = `${legacySecretsDir({ ...this.env, HOME: homedir() })}/${KEYS_FILE}`;

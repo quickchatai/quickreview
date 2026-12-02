@@ -22,6 +22,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { CurationStatus } from "../learner/status.js";
 import {
+  MEMORY_KEYS_DOC,
   credentialPhrase,
   fmtDuration,
   refusedCredentialEffects,
@@ -178,7 +179,7 @@ ${MEMORY_INCIDENT_LINE} ${since}
 
 - \`qcr status\` (the memory line) and the \`openviking\` + \`memory\` blocks of state/status.json
 - an auth failure: the reviewer key in the secrets mount must be the key the
-  server holds for user \`reviewer\` — docs/architecture/memory.md, "Keys and confinement" (never
+  server holds for user \`reviewer\` — ${MEMORY_KEYS_DOC} (never
   rotate from a session)
 - down: the supervisor's \`openviking\` block (running, ready, restarts,
   last_error), its \`embedder\` block — the local English embedder the server

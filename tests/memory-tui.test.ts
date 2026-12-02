@@ -9,7 +9,12 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { boardAnswer, memoryLine } from "../extensions/tui-view.js";
 import type { CurationStatus } from "../src/learner/status.js";
-import { MemoryHealthMonitor, memoryStatusLine, type MemoryStatus } from "../src/memory/health.js";
+import {
+  MEMORY_KEYS_DOC,
+  MemoryHealthMonitor,
+  memoryStatusLine,
+  type MemoryStatus,
+} from "../src/memory/health.js";
 import { StateStore, type StatusSnapshot } from "../src/state.js";
 import {
   maybeWriteCurationAlert,
@@ -404,6 +409,8 @@ describe("ONE issue-tracker ticket per incident older than 2 h", () => {
     expect(body).toContain("daemon key: auth_failed (401 UNAUTHENTICATED: Invalid API Key)");
     expect(body).toContain("sessions' ovcli.conf: ok");
     expect(body).toContain("probe 0/63 ok, 63 auth");
+    // The runbook is the published page: an npm install ships no docs/.
+    expect(body.replace(/\s+/g, " ")).toContain(MEMORY_KEYS_DOC);
 
     // Every later poll: nothing new (this process remembers)…
     expect(maybeFileMemoryIncident(paths, block(), opts(memo))).toEqual({

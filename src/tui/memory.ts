@@ -49,7 +49,12 @@ import {
   type OvGap,
   type OvRequestRecord,
 } from "../openviking/client.js";
-import { countOutcome, emptyRequestCounter, type RequestCounter } from "../memory/health.js";
+import {
+  MEMORY_KEYS_DOC,
+  countOutcome,
+  emptyRequestCounter,
+  type RequestCounter,
+} from "../memory/health.js";
 import { OpenVikingStore } from "../openviking/store.js";
 import { readRetiredUrisFile, writeRetiredUris } from "../memory/ovsession.js";
 import { keysFilePath } from "./companion.js";
@@ -570,7 +575,7 @@ export class TuiMemoryStore implements HealthyMemoryStore {
   /** A gap, as a sentence that tells the operator what to do about it. */
   private describe(user: MemoryUser, gap: OvGap): string {
     if (gap.code === "no_key") {
-      return `no ${USER_KEY_ENV[user][0]} in ${this.keysFile} (see docs/architecture/memory.md, "Keys and confinement")`;
+      return `no ${USER_KEY_ENV[user][0]} in ${this.keysFile} (see ${MEMORY_KEYS_DOC})`;
     }
     if (gap.code === "transport" || gap.status === 0) {
       // The TUI runs its own forward, so the first thing to look at

@@ -15,11 +15,12 @@
 //      explicit health error, never a bare empty list — an empty tab is
 //      indistinguishable from a healthy tab with nothing in it.
 import { beforeEach, describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HttpFetch } from "../src/openviking/client.js";
 import { sha256Prefixed } from "../src/openviking/store.js";
+import { MEMORY_KEYS_DOC } from "../src/memory/health.js";
 import { refOf } from "../src/memory/store.js";
 import {
   MEMORY_USERS,
@@ -473,6 +474,28 @@ describe("TuiMemoryStore — unreachable is not empty", () => {
     const health = store.health();
     expect(health.error).toContain("OPENVIKING_REVIEWER_KEY");
     expect(health.error).toContain("openviking-keys.env");
+    // The runbook is the published page: an npm install ships no docs/.
+    // MUTATION: name the repo-relative docs path again — red.
+    expect(health.error).toContain(MEMORY_KEYS_DOC);
+  });
+
+  // The link must land on a page and a heading this tree has: the path after
+  // the branch is a file here, and the anchor is the slug of one of its
+  // headings. MUTATION: rename the "Keys and confinement" heading — red.
+  it("the keys runbook link names a page and a heading that exist", () => {
+    const m = /^https:\/\/github\.com\/quickchatai\/quickreview\/blob\/main\/(docs\/[\w./-]+\.md)#([a-z0-9-]+)$/.exec(
+      MEMORY_KEYS_DOC,
+    );
+    expect(m, MEMORY_KEYS_DOC).not.toBeNull();
+    const page = readFileSync(join(import.meta.dirname, "..", m![1]!), "utf8");
+    const slugs = [...page.matchAll(/^#+ (.+)$/gm)].map((h) =>
+      h[1]!
+        .trim()
+        .toLowerCase()
+        .replace(/[^\w\s-]/g, "")
+        .replace(/\s/g, "-"),
+    );
+    expect(slugs).toContain(m![2]);
   });
 
   it("a missing key STAYS an error on every refresh — the client's once-only gap never turns into a healthy empty store", async () => {
