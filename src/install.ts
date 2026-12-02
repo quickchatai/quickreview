@@ -62,6 +62,7 @@ import {
   symlinkSync,
   unlinkSync,
   writeFileSync,
+  type Dirent,
 } from "node:fs";
 import { constants as fsConstants } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -211,7 +212,8 @@ export type ProfileMigrateOutcome =
   | { kind: "conflict"; name: string; from: string; to: string }
   /** The home's entry is the checkout's (a symlink to it, or the reverse, or
    * a home profile whose files link into the checkout's): one copy, already
-   * read from the home — nothing moved, nothing removed. */
+   * read from the home — nothing moved, nothing removed. `to` is that home
+   * entry, which may be named differently (`team -> …/profiles/shared`). */
   | { kind: "aliased"; name: string; from: string; to: string }
   /** `$QCR_CONFIG` is set: nothing moves (see migrateProfiles). */
   | { kind: "override"; name: string; path: string };
@@ -267,6 +269,35 @@ function linksInto(dir: string, target: string): boolean {
     return false;
   };
   return walk(dir);
+}
+
+/** The home entry, other than `name`'s own, that depends on the checkout
+ * profile `from`: a link resolving into it, or a home profile whose files
+ * link into it (`linksInto`). The same-name entry is the aliased check's
+ * (migrateProfiles); this is the home profile that reads the checkout's under
+ * ANOTHER name (`team -> <checkout>/profiles/shared`), which a move or a
+ * "deduplication" of `from` would leave dangling. Null when none does. */
+function homeDependent(toBase: string, name: string, from: string): string | null {
+  let entries: Dirent[];
+  let realFrom: string;
+  try {
+    entries = readdirSync(toBase, { withFileTypes: true });
+    realFrom = realpathSync(from);
+  } catch {
+    return null;
+  }
+  for (const entry of entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
+    if (entry.name === name) continue;
+    const path = join(toBase, entry.name);
+    if (entry.isSymbolicLink()) {
+      try {
+        if (within(realFrom, realpathSync(path))) return path;
+      } catch {
+        // a dangling link depends on nothing that exists
+      }
+    } else if (entry.isDirectory() && linksInto(path, from)) return path;
+  }
+  return null;
 }
 
 /** What a link migrate writes at `at` names for `target`: relative when both
@@ -500,12 +531,22 @@ export function migrateProfiles(opts: { root: string; env?: InstallEnv }): Profi
     equalTrees.set(name, equal);
     if (!equal) conflicts.add(name);
   }
+  // A checkout profile the home reads under another name stays where it is
+  // (reported as aliased): resolved before anything moves, while its links
+  // still resolve.
+  const dependents = new Map<string, string>();
+  for (const name of names) {
+    const from = join(fromBase, name);
+    if (!isDirectory(from)) continue;
+    const at = homeDependent(toBase, name, from);
+    if (at !== null) dependents.set(name, at);
+  }
   const linkMap = new Map(previousPlan.links.map((link) => [`${link.profile}/${link.path}`, link]));
   for (const name of names) {
     if (!isDirectory(join(fromBase, name))) continue;
-    // A conflicted profile stays in the checkout, so its links to a sibling
-    // that moves are repaired like a moved profile's.
-    const kept = equalTrees.get(name) === true;
+    // A conflicted or depended-on profile stays in the checkout, so its links
+    // to a sibling that moves are repaired like a moved profile's.
+    const kept = equalTrees.get(name) === true && !dependents.has(name);
     for (const link of profileLinks(join(fromBase, name), name)) {
       // A duplicate's checkout copy is deleted and the home's stays as it is:
       // only a link the home copy holds as a link is the repair's to redirect.
@@ -568,8 +609,18 @@ export function migrateProfiles(opts: { root: string; env?: InstallEnv }): Profi
         outcomes.push({ kind: "conflict", name, from, to });
         continue;
       }
+      const dependent = dependents.get(name);
+      if (dependent !== undefined) {
+        outcomes.push({ kind: "aliased", name, from, to: dependent });
+        continue;
+      }
       rmSync(from, { recursive: true });
       outcomes.push({ kind: "deduplicated", name, from, to });
+      continue;
+    }
+    const dependent = dependents.get(name);
+    if (dependent !== undefined) {
+      outcomes.push({ kind: "aliased", name, from, to: dependent });
       continue;
     }
     mkdirSync(toBase, { recursive: true, mode: 0o700 });

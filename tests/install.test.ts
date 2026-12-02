@@ -544,6 +544,39 @@ describe("migrateProfiles", () => {
     expect(readFileSync(join(to, "addenda", "10-rule.md"), "utf8")).toBe("only copy\n");
   });
 
+  // The home may depend on a checkout profile under ANOTHER name — a link
+  // `team -> <checkout>/profiles/shared`, or a home profile whose files link
+  // into it. Moving or "deduplicating" `shared` would leave that dangling, so
+  // it stays where the home reads it from, like a same-name alias.
+  // MUTATION: look for dependents only at the home entry of the same name —
+  // `shared` moves and `team` dangles.
+  it("a checkout profile the home links to under another name stays put", () => {
+    const from = putProfile(root, "shared", "shared\n");
+    const home = join(configHome(env), "profiles");
+    mkdirSync(home, { recursive: true });
+    symlinkSync(from, join(home, "team"));
+    const out = migrateProfiles({ root, env });
+    expect(out).toEqual([{ kind: "aliased", name: "shared", from, to: join(home, "team") }]);
+    expect(readFileSync(join(home, "team", "addenda", "10-rule.md"), "utf8")).toBe("shared\n");
+    expect(profileMigrateReport(out).code).toBe(0);
+
+    // A home profile whose FILES link into it, beside an identical home copy
+    // that would otherwise make it a duplicate to delete.
+    rmSync(join(home, "team"));
+    putProfile(configHome(env), "shared", "shared\n");
+    mkdirSync(join(home, "crew", "addenda"), { recursive: true });
+    symlinkSync(join(from, "addenda", "10-rule.md"), join(home, "crew", "addenda", "10-rule.md"));
+    expect(migrateProfiles({ root, env })).toEqual([
+      { kind: "aliased", name: "shared", from, to: join(home, "crew") },
+    ]);
+    expect(readFileSync(join(home, "crew", "addenda", "10-rule.md"), "utf8")).toBe("shared\n");
+
+    // Nothing in the home depends on it any more: the duplicate goes.
+    rmSync(join(home, "crew"), { recursive: true });
+    expect(migrateProfiles({ root, env }).map((o) => o.kind)).toEqual(["deduplicated"]);
+    expect(existsSync(from)).toBe(false);
+  });
+
   it("a sibling link left dangling by an interrupted run still migrates on the re-run", () => {
     // the state a run stopped between moving house-real and re-pointing house
     put(join(configHome(env), "profiles", "house-real", "addenda", "10-rule.md"), "real\n");
