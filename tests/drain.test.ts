@@ -711,7 +711,50 @@ describe("qcr drain over the unwedge command channel", () => {
     expect(
       await runDrain(false, { cfg, ssh, log: (l) => lines.push(l), sleep: async () => {} }),
     ).toBe(0);
-    expect(lines.join("\n")).toContain("11 webhook delivery(ies)");
+    const out = lines.join("\n");
+    expect(out).toContain("11 webhook delivery(ies)");
+    // The reconcile poll re-derives triggers, heads, closes and the comment
+    // record; it answers no reply and applies no [feedback] that arrived in
+    // the drain (src/webhook.ts) — only a GitHub redelivery does.
+    // MUTATION: say the reconcile poll recovers them all again — this fails.
+    expect(out).not.toMatch(/reconcile poll recovers them/);
+    expect(out).toMatch(/redeliver/i);
+    expect(out).toMatch(/\[feedback\]/);
+  });
+
+  // A receipt without a count is not a zero (honest-unknown): an older
+  // daemon's lift may have dropped deliveries nobody counted.
+  // MUTATION: default a missing dropped_deliveries to 0 in the sender — this fails.
+  it("a lift whose receipt carries no count never says nothing was dropped", async () => {
+    const lines: string[] = [];
+    const ssh = async (
+      _h: string,
+      _a: string[],
+      opts?: { stdin?: string },
+    ): Promise<RemoteResult> =>
+      opts?.stdin !== undefined ? ok() : ok(JSON.stringify({ ok: true, draining: false }));
+    expect(
+      await runDrain(false, { cfg, ssh, log: (l) => lines.push(l), sleep: async () => {} }),
+    ).toBe(0);
+    const out = lines.join("\n");
+    expect(out).not.toMatch(/no webhook delivery was dropped|\b0 webhook/);
+    expect(out).toContain("an unknown number of webhook delivery(ies) were dropped");
+  });
+
+  it("a lift that dropped nothing claims no recovery at all", async () => {
+    const lines: string[] = [];
+    const ssh = async (
+      _h: string,
+      _a: string[],
+      opts?: { stdin?: string },
+    ): Promise<RemoteResult> =>
+      opts?.stdin !== undefined
+        ? ok()
+        : ok(JSON.stringify({ ok: true, draining: false, dropped_deliveries: 0 }));
+    expect(
+      await runDrain(false, { cfg, ssh, log: (l) => lines.push(l), sleep: async () => {} }),
+    ).toBe(0);
+    expect(lines.at(-1)).toBe("✓ drain lifted — no webhook delivery was dropped");
   });
 
   it("prints the exact manual ssh fallback when the runner path fails", async () => {

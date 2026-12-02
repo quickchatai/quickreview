@@ -38,6 +38,21 @@ export function drainPayload(on: boolean, hold = false): string {
   return `${JSON.stringify(body, null, 2)}\n`;
 }
 
+/** What a lifted deploy drain left owed, said honestly. The drain dropped
+ * every delivery unread (src/webhook.ts); the reconcile poll re-derives
+ * triggers, heads, closes and the comment record from GitHub, but it answers
+ * no author reply in a bot thread and applies no [feedback] comment that
+ * arrived meanwhile — only a GitHub redelivery serves those. `dropped`
+ * undefined is a count the daemon did not give. */
+export function droppedDeliveriesNote(dropped: number | undefined): string {
+  if (dropped === 0) return "no webhook delivery was dropped";
+  return (
+    `${dropped ?? "an unknown number of"} webhook delivery(ies) were dropped: the reconcile poll re-derives ` +
+    "triggers, heads, closes and the comment record, but answers no author reply in a bot thread and applies " +
+    "no [feedback] comment that arrived meanwhile — redeliver those from the GitHub App's Recent Deliveries"
+  );
+}
+
 export function drainCommandFileName(now: Date, clientId: string, seq: number): string {
   const ts = now.toISOString().replace(/[:.]/g, "-");
   return `${ts}-tui-deploy-drain-${clientId}-${String(seq).padStart(4, "0")}.json`;
@@ -118,11 +133,16 @@ export class CommandDrainSender implements DeployDrainSender {
           ...(typeof value.hold === "boolean" ? { hold: value.hold } : {}),
         };
       }
+      // A receipt without a count is unknown, never a zero.
       const dropped =
         typeof value.dropped_deliveries === "number" && Number.isInteger(value.dropped_deliveries)
           ? value.dropped_deliveries
-          : 0;
-      return { ok: true, draining: false, dropped_deliveries: dropped };
+          : undefined;
+      return {
+        ok: true,
+        draining: false,
+        ...(dropped !== undefined ? { dropped_deliveries: dropped } : {}),
+      };
     }
     return { ok: false, reason: "no result before timeout (daemon down?)" };
   }

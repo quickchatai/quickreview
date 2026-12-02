@@ -49,7 +49,7 @@ import {
   renderMetrics,
   renderTimeline,
 } from "./metrics.js";
-import { CommandDrainSender, drainPayload } from "./tui/deploy-drain.js";
+import { CommandDrainSender, drainPayload, droppedDeliveriesNote } from "./tui/deploy-drain.js";
 import {
   locateConfig,
   locateKeysFile,
@@ -1237,15 +1237,15 @@ export async function runDrain(on: boolean, deps: DrainRunDeps, hold = false): P
           "    check the directory is root-owned and 0755 in the container before deploying",
         );
       }
+      // The daemon's word on the drain that now stands, never the flag this
+      // invocation sent: a plain `on` over an operator's HOLD leaves the hold.
       deps.log(
-        hold
+        result.hold === true
           ? "  HOLD: no boot lifts it — only `qcr drain off` does"
           : "  (auto-lifts on the new boot's first healthy reconcile — re-drain before each step of a multi-deploy window)",
       );
     } else {
-      deps.log(
-        `✓ drain lifted — ${result.dropped_deliveries ?? 0} webhook delivery(ies) were dropped; the reconcile poll recovers them`,
-      );
+      deps.log(`✓ drain lifted — ${droppedDeliveriesNote(result.dropped_deliveries)}`);
     }
     return 0;
   }

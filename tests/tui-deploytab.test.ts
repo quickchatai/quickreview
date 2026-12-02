@@ -743,6 +743,7 @@ describe("deploy tab drain orchestration", () => {
       publishStatus(app, 0, false);
       expect(st.deployPhase).toBe("done");
       expect(app.view.noticeLine).toContain("drain lifted");
+      expect(app.view.noticeLine).not.toMatch(/reconcile is recovering dropped deliveries/);
       expect(drainCalls).toEqual([true]); // the healthy daemon boot owns the lift
       app.quit();
       await run;
@@ -1136,6 +1137,12 @@ describe("deploy tab drain orchestration", () => {
     expect(deploys).toBe(0);
     expect(st.deployPhase).toBe("aborted");
     expect(app.view.noticeLine).toContain("review work resumed");
+    // The reconcile poll answers no reply and applies no [feedback] that
+    // arrived in the drain. MUTATION: say reconcile recovers them all — this fails.
+    const lifted = st.run!.lines.find((l) => l.startsWith("✓ drain lifted"));
+    expect(lifted).toContain("3 webhook delivery(ies) were dropped");
+    expect(lifted).toMatch(/redeliver/);
+    expect(lifted).not.toMatch(/will be recovered by reconcile/);
     app.quit();
     await run;
   });
