@@ -13,7 +13,6 @@ import { spawn as nodeSpawn } from "node:child_process";
 import {
   appendFileSync,
   existsSync,
-  mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
@@ -26,14 +25,12 @@ import { StringDecoder } from "node:string_decoder";
 import { PI_PACKAGE, piCliPath } from "../picli.js";
 import {
   STDERR_TAIL_CHARS,
-  TRANSCRIPT_RUNS_KEPT,
   caseReadout as readoutIn,
   leafEnv as leafEnvOf,
-  parseAgentFile,
-  pruneTranscripts,
+  admitAgent,
+  openTranscript,
   resolvedReadPath as readPathIn,
   stderrExcerpt,
-  transcriptFile,
   type AgentFile,
 } from "@quickchatai/pi-quickreview/src/scan/caseread.js";
 import {
@@ -252,22 +249,9 @@ export function piCaseRunner(opts: {
       signal: AbortSignal,
       onCost?: (spentSoFar: number) => void,
     ): Promise<CaseOutcome> => {
-      if (!/^[a-z][a-z0-9-]*$/.test(spec.agent))
-        return {
-          ok: false,
-          reason: `not an agent name: ${JSON.stringify(spec.agent)}`,
-          cost_usd: 0,
-        };
-      let agent: AgentFile | null;
-      let agentText: string;
-      try {
-        agentText = readFileSync(join(opts.agentsDir, `${spec.agent}.md`), "utf8");
-        agent = parseAgentFile(agentText);
-      } catch {
-        return { ok: false, reason: `no agent ${spec.agent} in ${opts.agentsDir}`, cost_usd: 0 };
-      }
-      if (agent === null || agent.name !== spec.agent)
-        return { ok: false, reason: `${spec.agent}.md is not an agent file`, cost_usd: 0 };
+      const admitted = admitAgent(opts.agentsDir, spec.agent);
+      if (!admitted.ok) return { ok: false, reason: admitted.reason, cost_usd: 0 };
+      const { agent, text: agentText } = admitted;
       if (signal.aborted) return { ok: false, reason: "stopped before it started", cost_usd: 0 };
 
       let tmp: string;
@@ -313,18 +297,10 @@ export function piCaseRunner(opts: {
         let transcript: string | undefined;
         let transcriptAt: string | null = null;
         if (opts.transcriptDir !== undefined) {
-          try {
-            const rel = transcriptFile(spec.id);
-            const at = join(opts.transcriptDir, rel);
-            const runDir = rel.includes("/") ? rel.slice(0, rel.indexOf("/")) : null;
-            const fresh = runDir !== null && !existsSync(join(opts.transcriptDir, runDir));
-            mkdirSync(dirname(at), { recursive: true });
-            if (fresh) pruneTranscripts(opts.transcriptDir, TRANSCRIPT_RUNS_KEPT, runDir);
-            writeFileSync(at, "", { mode: 0o600 });
-            transcript = rel;
-            transcriptAt = at;
-          } catch {
-            transcript = undefined;
+          const opened = openTranscript(opts.transcriptDir, spec.id);
+          if (opened !== null) {
+            transcript = opened.rel;
+            transcriptAt = opened.at;
           }
         }
         const keep = (chunk: string): void => {
