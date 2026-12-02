@@ -128,6 +128,10 @@ export class RoundProgressProjection {
   private readonly agents = new Map<string, LiveAgentProgress>();
   private readonly callAgents = new Map<string, string[]>();
   private readonly runKeys = new Map<string, string>();
+  /** Executions a call's start made that a run it reports already held: call
+   * key → the key the run lives under. They leave the snapshot as soon as
+   * that is known, and their `pass_end` is the call's end. */
+  private readonly shadowed = new Map<string, string>();
   private readonly endLogged = new Set<string>();
   /** The children of each open lens call, rebuilt from the changed slots. */
   private readonly calls = new Map<string, LiveResult[]>();
@@ -202,6 +206,27 @@ export class RoundProgressProjection {
     return key;
   }
 
+  /** The names a call's executions are keyed by: the name the call started
+   * them under (a tier alias, a spelling the result no longer carries), else
+   * the result's own. */
+  private keyNames(
+    fallbacks: readonly string[],
+    reported: readonly { agent: LiveAgentProgress; slot: number }[],
+  ): string[] {
+    return reported.map(({ agent, slot }) => {
+      const started = fallbacks[slot] ?? (fallbacks.length === 1 ? fallbacks[0] : undefined);
+      return started ?? agent.agent;
+    });
+  }
+
+  /** A run that is already bound to another execution is that execution: the
+   * one this call's start made for it is not a second pass. */
+  private shadow(callKey: string, key: string): void {
+    if (callKey === key) return;
+    this.agents.delete(callKey);
+    this.shadowed.set(callKey, key);
+  }
+
   private executionKeys(callId: string, names: readonly string[]): string[] {
     const seen = new Map<string, number>();
     return names.map((agent) => {
@@ -272,6 +297,7 @@ export class RoundProgressProjection {
     this.agents.clear();
     this.callAgents.clear();
     this.runKeys.clear();
+    this.shadowed.clear();
     this.endLogged.clear();
     return {
       version: 2,
@@ -390,14 +416,12 @@ export class RoundProgressProjection {
         fallbacks[index] ?? (fallbacks.length === 1 ? fallbacks[0] : undefined),
         ev.mode === "parallel" ? result.exit_code === -1 : true,
       );
-      return agent ? [{ agent, run: result.id ?? null }] : [];
+      return agent ? [{ agent, run: result.id ?? null, slot: index }] : [];
     });
-    const updateKeys = this.executionKeys(
-      ev.id,
-      updated.map(({ agent }) => agent.agent),
-    );
+    const updateKeys = this.executionKeys(ev.id, this.keyNames(fallbacks, updated));
     for (const [index, { agent, run }] of updated.entries()) {
       const key = this.bindRun(run, updateKeys[index]!);
+      this.shadow(updateKeys[index]!, key);
       const previous = this.agents.get(key);
       // A parallel slot can finish while its siblings still run: a terminal
       // record carries its completion milestone from the first update that
@@ -434,14 +458,12 @@ export class RoundProgressProjection {
         result,
         fallbacks[index] ?? (fallbacks.length === 1 ? fallbacks[0] : undefined),
       );
-      return agent ? [{ agent, run: result.id ?? null }] : [];
+      return agent ? [{ agent, run: result.id ?? null, slot: index }] : [];
     });
-    const endKeys = this.executionKeys(
-      id,
-      ended.map(({ agent }) => agent.agent),
-    );
+    const endKeys = this.executionKeys(id, this.keyNames(fallbacks, ended));
     for (const [index, { agent, run }] of ended.entries()) {
       const key = this.bindRun(run, endKeys[index]!);
+      this.shadow(endKeys[index]!, key);
       const previous = this.agents.get(key);
       // A child the call returns still running (a placeholder) carries no
       // finish time, as in toolUpdate: the parser refuses the pair.
@@ -456,6 +478,14 @@ export class RoundProgressProjection {
       this.agents.set(key, finalAgent);
       finalAgents.push(finalAgent);
       this.passEnded(finalAgent);
+    }
+    // The call is over: its start's executions that were another's run end
+    // with it, so the log's starts and ends pair.
+    for (const [callKey, key] of [...this.shadowed]) {
+      if (!callKey.startsWith(`${id}:`)) continue;
+      this.shadowed.delete(callKey);
+      const bound = this.agents.get(key);
+      if (bound && bound.status !== "running") this.passEnded({ ...bound, execution_id: callKey });
     }
     if (finalAgents.length === 0 && fallbacks.length > 0) {
       const failed = ev.is_error;
