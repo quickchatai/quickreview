@@ -996,12 +996,6 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
         },
         // The polling route of `@<bot> security`: the same acknowledgement.
         ackSecurityRequest: (pr, by, kind) => ackSecurityRequest(pr, by, kind),
-        // Feedback backstop: merged-over-block for closes the webhook missed.
-        onMergedOverBlock: async (pr) => {
-          await guard(`feedback #${pr}`, async () =>
-            deps.onFeedback?.({ kind: "merged_over_block", pr }),
-          );
-        },
         outcomes,
         // The boot's first pass lifts a deploy drain; the undelivered-recheck
         // sweep reads session transcripts and is not needed for that, so it

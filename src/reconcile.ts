@@ -117,10 +117,6 @@ export interface ReconcileDeps {
    * fires. Same idiom as the withheld-approval sweep: the daemon wires
    * runRecheck here, never a copy. */
   onHeadPush?: (pr: number, head_sha: string) => Promise<void>;
-  /** Backstop: the merged-over-block feedback signal for closes the
-   * webhook missed (GitHub never redelivers). The daemon wires the same
-   * engine sink the webhook path uses; dedupe is the store's. */
-  onMergedOverBlock?: (pr: number) => Promise<void> | void;
   /** Backstop: capture comments the webhook never saw (GitHub never
    * redelivers, so a comment posted while the daemon was down would otherwise
    * be permanent evidence loss). Default on when the adapter can read;
@@ -834,11 +830,15 @@ export async function reconcileOnce(deps: ReconcileDeps): Promise<ReconcileRepor
         { merged: ref.merged, local: local.state },
         report,
       );
-      // The existing feedback ledger is the durable owed-memory intent. Commit
-      // it with closure, before a callback can fail or the process can stop.
-      const overBlock = store.db.transaction(() => {
+      // The feedback ledger is the durable owed-memory intent: the
+      // merged-over-block signal for a close the webhook missed (GitHub never
+      // redelivers) is committed with the closure, under the day of this
+      // pass, before anything can fail or the process can stop. It is its one
+      // record — the backfill pump writes its memory entry — and nothing
+      // after the transaction ledgers it again under another clock.
+      store.db.transaction(() => {
         const priorState = store.getPr(local.number)?.state;
-        if (priorState === "closed") return false;
+        if (priorState === "closed") return;
         const result = applyEvent(
           store,
           local.number,
@@ -846,7 +846,7 @@ export async function reconcileOnce(deps: ReconcileDeps): Promise<ReconcileRepor
           { title: ref.title, head_sha: ref.head_sha, author: ref.author },
           { botLogin, now },
         );
-        if (result.skipped) return false;
+        if (result.skipped) return;
         // A merge carries GitHub's own time: the poll may observe the close
         // long after it happened (the learner's post-merge window starts at
         // the merge).
@@ -855,8 +855,7 @@ export async function reconcileOnce(deps: ReconcileDeps): Promise<ReconcileRepor
           ...(ref.merged && ref.merged_at ? { merged_at: ref.merged_at } : {}),
           source: "reconcile",
         });
-        const over = mergedOverBlock(ref.merged, priorState);
-        if (over)
+        if (mergedOverBlock(ref.merged, priorState))
           ledgerFeedbackSignal(
             store,
             { kind: "merged_over_block", pr: local.number },
@@ -866,15 +865,7 @@ export async function reconcileOnce(deps: ReconcileDeps): Promise<ReconcileRepor
               memoryEnabled: cfg.openviking.enabled,
             },
           );
-        return over;
       })();
-      if (overBlock && deps.onMergedOverBlock) {
-        try {
-          await deps.onMergedOverBlock(local.number);
-        } catch (err) {
-          report.errors.push(`onMergedOverBlock #${local.number}: ${String(err)}`);
-        }
-      }
       report.closed.push(local.number);
       try {
         await deps.hooks.archiveAndClose(local.number);

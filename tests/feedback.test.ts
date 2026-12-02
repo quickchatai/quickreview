@@ -633,10 +633,11 @@ describe("applyInterpretation — feedback routing", () => {
     expect(store.reviewedHead(4242)?.last_author_reply_at ?? null).toBeNull();
   });
 
-  it("emits merged_over_block only for a MERGED close over a standing REQUEST_CHANGES", async () => {
+  it("ledgers merged_over_block only for a MERGED close over a standing REQUEST_CHANGES — in the close, never through the sink", async () => {
     const calls: unknown[] = [];
     const onFeedbackSignal = (e: unknown) => void calls.push(e);
     const meta = { number: 4242, title: "t", author: "alice", head_sha: "s" };
+    const signals = () => store.feedbackSignalsFor(4242).map((r) => r.kind);
 
     store.upsertPr(prRow("awaiting_author"));
     await applyInterpretation({ cfg, store, onFeedbackSignal } as never, {
@@ -645,9 +646,10 @@ describe("applyInterpretation — feedback routing", () => {
       merged: true,
       meta,
     });
-    expect(calls).toEqual([{ kind: "merged_over_block", pr: 4242 }]);
+    expect(signals()).toEqual(["merged_over_block"]);
+    expect(calls).toEqual([]);
 
-    calls.length = 0;
+    store.db.prepare("DELETE FROM feedback_signals").run();
     store.upsertPr(prRow("awaiting_author"));
     await applyInterpretation({ cfg, store, onFeedbackSignal } as never, {
       kind: "closed",
@@ -655,7 +657,7 @@ describe("applyInterpretation — feedback routing", () => {
       merged: false,
       meta,
     });
-    expect(calls).toEqual([]);
+    expect(signals()).toEqual([]);
 
     store.upsertPr(prRow("reviewing"));
     await applyInterpretation({ cfg, store, onFeedbackSignal } as never, {
@@ -664,7 +666,55 @@ describe("applyInterpretation — feedback routing", () => {
       merged: true,
       meta,
     });
+    expect(signals()).toEqual([]);
     expect(calls).toEqual([]);
+  });
+
+  // An accepted close whose cleanup failed is retried from the inbox, maybe
+  // on a later ops day. Its close transaction ledgered the signal once, under
+  // the day the close was applied; the retry replays the transaction's cached
+  // answer and must not ledger the same signal again under its own day.
+  // MUTATION: hand merged_over_block to onFeedbackSignal again after the
+  // close transaction in webhook.ts — this fails.
+  it("a merged close retried on a later ops day records its merge-over-block signal once", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date("2026-08-20T10:00:00Z"));
+      store.upsertPr(prRow("awaiting_author"));
+      expect(store.acceptWebhookDelivery("close-1", "pull_request", "closed", "{}")).toBe(true);
+      const engine = new FeedbackEngine({
+        store,
+        timezone: TZ,
+        rebuildAgents: () => {},
+        memory: new FakeMemoryStore(),
+      });
+      let closes = 0;
+      const deps = {
+        cfg,
+        store,
+        deliveryGuid: "close-1",
+        onFeedbackSignal: async (e: FeedbackEvent) => void (await engine.ingest(e)),
+        onClosed: () => {
+          closes += 1;
+          if (closes === 1) throw new Error("cleanup failed");
+        },
+      };
+      const close: Interpretation = {
+        kind: "closed",
+        pr: 4242,
+        merged: true,
+        meta: { number: 4242, title: "t", author: "alice", head_sha: "s" },
+      };
+      await expect(applyInterpretation(deps as never, close)).rejects.toThrow("cleanup failed");
+      vi.setSystemTime(new Date("2026-08-21T10:00:00Z"));
+      await applyInterpretation(deps as never, close);
+      expect(closes).toBe(2);
+      expect(
+        store.feedbackSignalsFor(4242).filter((r) => r.kind === "merged_over_block"),
+      ).toMatchObject([{ day: "2026-08-20" }]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
