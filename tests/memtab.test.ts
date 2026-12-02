@@ -379,6 +379,19 @@ describe("management verbs", () => {
     );
   });
 
+  it("a defect flag row is one display row even when the entry text spans lines (097f876ae63c)", async () => {
+    const mem = new FakeMemory(
+      `<!-- 2026-08-21 10:00:00 [cc] -->\n#bug first line\nsecond\tline\x07 tail\n\n${SAMPLE}`,
+    );
+    const rig = await loaded({ mem });
+    const flagged = screenOf(rig, 140, 40)
+      .split(/\r?\n/)
+      .filter((l) => l.includes("⚑"));
+    expect(flagged.length).toBeGreaterThan(0);
+    for (const l of flagged) expect(l).not.toMatch(/[\x00-\x08\x0b-\x1f]/);
+    expect(flagged.join("\n")).toContain("first line second line");
+  });
+
   it("a reload asked for while a read is in flight is read again, not dropped", async () => {
     const mem = new FakeMemory();
     let release!: () => void;

@@ -485,7 +485,14 @@ export function renderMemoryTab(
     const i = ordered.findIndex((e) => entryKey(e) === entryKey(d));
     row([
       {
-        text: truncate(`⚑ ${d.ts.slice(5, 10)} ${d.links[0] ?? d.text.slice(0, 30)}`, rightW - 2),
+        // One display row: the entry text is multiline free text.
+        text: truncate(
+          sanitizeText(`⚑ ${d.ts.slice(5, 10)} ${d.links[0] ?? d.text.slice(0, 30)}`).replace(
+            /\s+/g,
+            " ",
+          ),
+          rightW - 2,
+        ),
         action: i >= 0 ? { t: "mem", i } : undefined,
       },
     ]);
