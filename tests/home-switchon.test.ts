@@ -42,6 +42,7 @@ import { MEMORY_ON, memoryOnStack } from "../src/home/memory.js";
 import { MEMORY_SERVER_CHECK } from "../src/onboard/steps/memory.js";
 import { MEMORY_KEYS_STEP_ID } from "../src/onboard/steps/memorykeys.js";
 import { PROOF_CHOICE_KEY, PROOF_STEP_ID, proofRoundStep } from "../src/onboard/steps/proof.js";
+import { SSH_ALIAS_CHOICE_KEY, TOPOLOGY_CHOICE_KEY } from "../src/onboard/steps/topology.js";
 import type { StepReport } from "../src/onboard/engine.js";
 
 const CLOCK = (): Date => new Date("2026-10-26T12:00:00Z");
@@ -335,6 +336,38 @@ describe("running switch-on", () => {
     expect(ran.map((r) => r.id)).toEqual(["memory", DAEMON_START_STEP_ID]);
     expect(ran[0]!.input).toEqual({ choice: "declined" });
     expect(out.steps.at(-2)).toBe("memory: kept off");
+  });
+
+  // The home asks "This machine" and the steps are this machine's; on a
+  // checklist that records the server route every one of them is off its
+  // route, and a walk over them said auto-review was on having started
+  // nothing here.
+  // MUTATION: drop the recorded-server refusal at the top of runSteps — this fails.
+  it("a checklist that records another server is refused: never a successful walk over nothing", async () => {
+    const ran: Ran[] = [];
+    const thisMachine = [
+      LOGIN_SHARE_STEP_ID,
+      DAEMON_START_STEP_ID,
+      "bringup",
+      MEMORY_KEYS_STEP_ID,
+      "verify_stack",
+    ];
+    const checklist = checklistOver(fakeSteps(ran, { disabled: thisMachine }));
+    const choices = checklist.choices() as Record<string, unknown>;
+    choices[TOPOLOGY_CHOICE_KEY] = "vm";
+    choices[SSH_ALIAS_CHOICE_KEY] = "review-box";
+    const out = await runSwitchOn({
+      checklist,
+      answers: { memory: null, confirmed: true },
+      repo: null,
+      dryRun: () => true,
+      stopMemory: stopped,
+    });
+    expect(out.ok).toBe(false);
+    expect(out.detail).toMatch(/review-box/);
+    expect(out.detail).toMatch(/nothing was started here/);
+    expect(ran).toEqual([]);
+    expect(out.steps.join("\n")).not.toMatch(/not yet: auto-review is in dry-run/);
   });
 
   it("skips a step the recorded route disables", async () => {

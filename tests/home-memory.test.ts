@@ -18,6 +18,11 @@ import {
 } from "../src/onboard/engine.js";
 import { BRINGUP_STEP_ID, BROUGHT_UP_CHOICE_KEY } from "../src/onboard/steps/bringup.js";
 import { MEMORY_CHOICE_KEY, MEMORY_STEP_ID } from "../src/onboard/steps/memory.js";
+import {
+  SSH_ALIAS_CHOICE_KEY,
+  TOPOLOGY_CHOICE_KEY,
+  TOPOLOGY_STEP_ID,
+} from "../src/onboard/steps/topology.js";
 import { VERIFY_STACK_STEP_ID } from "../src/onboard/steps/verifyup.js";
 
 const CLOCK = (): Date => new Date("2026-11-30T12:00:00Z");
@@ -59,6 +64,12 @@ function fakeSteps(m: Stack): OnboardingStep[] {
       // the memory step records the answer it was handed, as the real one does
       if (id === MEMORY_STEP_ID && typeof ctx.input.choice === "string")
         ctx.recordChoice(MEMORY_CHOICE_KEY, ctx.input.choice);
+      // and the topology step its route, with the server's alias
+      if (id === TOPOLOGY_STEP_ID && typeof ctx.input.choice === "string") {
+        ctx.recordChoice(TOPOLOGY_CHOICE_KEY, ctx.input.choice);
+        if (typeof ctx.input.ssh_host === "string")
+          ctx.recordChoice(SSH_ALIAS_CHOICE_KEY, ctx.input.ssh_host);
+      }
       if (id === BRINGUP_STEP_ID) {
         m.running.add("daemon");
         m.running.add("memory");
@@ -128,7 +139,17 @@ function rig(o: { running?: string[]; fail?: string } = {}) {
     m.ran = [];
     m.events = [];
   };
-  return { m, port, broughtUp };
+  /** Auto-review set up on a server (Advanced's remote route): the
+   * checklist records the server route. */
+  const onServer = async (alias: string): Promise<void> => {
+    await new OnboardingEngine(registry(), adapters()).runStep(TOPOLOGY_STEP_ID, {
+      choice: "vm",
+      ssh_host: alias,
+    });
+    m.ran = [];
+    m.events = [];
+  };
+  return { m, port, broughtUp, onServer };
 }
 
 describe("memory on, on a machine whose stack was never brought up", () => {
@@ -150,6 +171,20 @@ describe("memory on, on a machine whose stack was never brought up", () => {
     expect(m.ran.map((x) => x.id)).toContain(BRINGUP_STEP_ID);
     expect(m.running.has("daemon")).toBe(false);
     expect(m.docker).toEqual(["stop daemon"]);
+  });
+
+  // The switch is this machine's stack's; on a checklist that records the
+  // server route every step of this machine's is off its route, and the walk
+  // said memory was on having started nothing here.
+  // MUTATION: drop the recorded-server refusal at the top of runSteps — this fails.
+  it("on a checklist that records another server it is refused, and nothing is walked", async () => {
+    const { m, port, onServer } = rig();
+    await onServer("review-box");
+    const r = await port.control!.switchOn();
+    expect(r.ok).toBe(false);
+    expect(r.detail).toMatch(/review-box/);
+    expect(m.ran.map((x) => x.id)).toEqual(["machine_checks"]);
+    expect(m.running.has("memory")).toBe(false);
   });
 
   it("a daemon that ran before is left running", async () => {

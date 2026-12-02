@@ -81,7 +81,12 @@ import {
   proofRoundStep,
   type ProofRecord,
 } from "../onboard/steps/proof.js";
-import { TOPOLOGY_STEP_ID, topologyOf, topologyStep } from "../onboard/steps/topology.js";
+import {
+  TOPOLOGY_STEP_ID,
+  sshAliasOf,
+  topologyOf,
+  topologyStep,
+} from "../onboard/steps/topology.js";
 import { VERIFY_STACK_STEP_ID, verifyStackStep } from "../onboard/steps/verifyup.js";
 import {
   LOGIN_SHARE_STEP_ID,
@@ -411,6 +416,19 @@ export async function runSteps<A extends ChecklistAdapters>(
     steps.push(line(id, `failed: ${why}`));
     return { ok: false, detail: `${title}: ${why}` };
   };
+  // Switch-on is this machine's: on a checklist that records the server
+  // route every step of this machine's is off its route, and a walk over
+  // them would say auto-review is on having started nothing here. Moving
+  // it back is the topology step's own act, with its own confirm.
+  const choices = r.checklist.choices();
+  if (topologyOf(choices) === "vm") {
+    const alias = sshAliasOf(choices);
+    return failed(
+      TOPOLOGY_STEP_ID,
+      "Where it runs",
+      `auto-review is set up to run on ${alias === "" ? "another server" : `the server ${alias}`}, not on this machine, so nothing was started here`,
+    );
+  }
   let memoryWaits = false;
   const phaseB = async (): Promise<Walked> => {
     memoryWaits = false;
