@@ -161,7 +161,10 @@ export class DurableDeployProcess {
           finishWith(late);
           return;
         }
-        const error = "detached deploy runner exited without a result; drain remains on";
+        // Not "the drain remains on": a runner that died after the new boot
+        // may already have had it lifted. The tab reads that from the status.
+        const error =
+          "detached deploy runner exited without a result; the TUI does not lift the drain — the daemon's status says whether it is still on";
         this.writeFailure(resultPath, error);
         finishWith(this.readResult(resultPath) ?? { code: 1, error });
         return;

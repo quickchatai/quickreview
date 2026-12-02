@@ -170,9 +170,27 @@ already happened in CI. The DEPLOYED line is the VM's running
 version and revision (`ssh <vm> sudo qcr-update status --json`), VERSION the
 chosen one (published versions come from a read-only `gh api` packages listing;
 `V` types one), PENDING the commits between the two revisions in the local
-checkout, PLAN `deploy.sh --dry-run release <version>` verbatim. The ceremony
+checkout, PLAN `deploy.sh --dry-run release <version>` verbatim. An empty
+PENDING is "nothing to ship" only when the two trees match: a chosen release
+older than the deployed revision is said to roll the VM back. The ceremony
 is drain, wait for zero rounds, `deploy.sh release <version>`, then watch the
 new boot's first reconcile lift the drain.
+
+- **An empty VM** (the updater's `layout none`: no daemon container) has
+  nothing to drain and nothing to answer a drain command: its first release
+  runs directly, and qcr-update refuses it unless the VM is a fresh install.
+- **The operator's HOLD** (`qcr drain on --hold`) is ridden, never lifted: an
+  abort leaves it on, and a finished release does not wait for a lift no boot
+  will do. `qcr drain off` is the operator's.
+- **A failed release** never says the drain is still on — deploy.sh fails in
+  its post-deploy checks too, after the new boot may have lifted it. The log
+  says what each fresh daemon status shows instead.
+- **The journal** (`state/tui-deploy-ceremony-<target>.json`) is one per
+  deploy target, so a TUI never resumes another install's ceremony against its
+  own daemon. It is read behind the first frame, carries the run's exit status
+  and last lines (a reopened failure is the real one), and names the detached
+  release from the ceremony's start: two TUIs following one ceremony attach to
+  one release, and neither rewinds what the other wrote.
 
 Every remote path (inject files, the digest, evidence, the operator command
 channel) is built from the container's app root, which the TUI reads from the

@@ -788,7 +788,8 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
   const projection = ticketProjection(full);
   const { RealDeployFetcher, installDeployHooks, powerSpawnArgv, realLocalRunner } =
     await import("./deploytab.js");
-  const { FileDeployCeremonyStore } = await import("./deploy-ceremony.js");
+  const { FileDeployCeremonyStore, ceremonyJournalPath, deployTargetId } =
+    await import("./deploy-ceremony.js");
   const localRunner = realLocalRunner(sandboxRoot());
   // The change register — every feedback-derived commit (identified by its
   // `Ratified-in-session:` trailer), newest first, with a one-key revert on
@@ -858,7 +859,11 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
     new RealDeployFetcher(cfg, runner, localRunner),
     undefined,
     undefined,
-    new FileDeployCeremonyStore(join(sandboxRoot(), "state", "tui-deploy-ceremony.json")),
+    // One journal per deploy target: another install's ceremony, run from
+    // this same checkout, is never restored against this install's daemon.
+    new FileDeployCeremonyStore(
+      ceremonyJournalPath(join(sandboxRoot(), "state"), deployTargetId(cfg)),
+    ),
   );
   const { installMetricsHooks, localHeadProbe } = await import("./metricstab.js");
   // The metrics OPERATIONS card answers "deploy needed?" through the same
