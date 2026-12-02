@@ -48,6 +48,7 @@ import type {
 } from "../engine.js";
 import {
   decodeDryrunRecord,
+  recordForPr,
   sandboxReviewFrom,
   type DryrunRecord,
   type ReviewSnapshot,
@@ -271,10 +272,7 @@ export async function readContainerDryrun(
   };
 }
 
-/** Does this dry-run record belong to PR `pr`? */
-export function recordForPr(r: DryrunRecord, pr: number): boolean {
-  return r.pr === pr || new RegExp(`/(pulls|issues)/${pr}(/|$)`).test(r.path);
-}
+export { recordForPr };
 
 /** How many findings the summary lists before "and N more". */
 export const TOP_FINDINGS = 5;

@@ -1287,6 +1287,9 @@ export function memoryStep(opts: MemoryStepOptions = {}): OnboardingStep {
           rootKey = prov.mintRootKey();
           mkdirSync(secretsDir, { recursive: true, mode: 0o700 });
           writePrivate(rootPath, `${rootKey}\n`);
+          // A running engine read its root key at boot: a new key reaches it only on a restart.
+          restartOwed = true;
+          writeAtomic(restartOwedMarker(ctx), `${ctx.adapters.clock().toISOString()}\n`);
           checks.push({
             name: "root-key",
             ok: true,
