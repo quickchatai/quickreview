@@ -863,6 +863,26 @@ describe("the server", () => {
   });
 });
 
+describe("[selfimprove] connection failures keep their cause", () => {
+  it("a missing socket names ENOENT in the refusal", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ipc-nosock-"));
+    try {
+      await expect(
+        IpcClient.connect({
+          socketPath: join(dir, "absent.sock"),
+          role: "worker",
+          commandId: "c",
+          capability: "x",
+          generation: 1,
+          timeoutMs: 2000,
+        }),
+      ).rejects.toThrow(/ENOENT/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("[selfimprove] frames that share a chunk with hello_ok, and big answers", () => {
   it("delivers a control frame that arrives in the same chunk as hello_ok", async () => {
     const dir = mkdtempSync(join(tmpdir(), "ipc-hello-"));

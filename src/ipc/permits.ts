@@ -102,7 +102,9 @@ export class PermitBroker {
 
   /** Resolves when `weight` permits are granted to `lensId` of the holder's
    * command; rejects `cancelled` if the wait is ended by a release or by the
-   * command ending. A weight is clamped to 1..ceiling, as the local semaphore does. */
+   * command ending. A weight is clamped to 1..ceiling, as the local semaphore does
+   * (src/engine/lens/semaphore.ts; src/ipc may not import it, so the
+   * test in tests/permit-broker.test.ts holds the two rules equal). */
   acquire(who: PermitHolder, lensId: string, weight = 1): Promise<void> {
     // A newer generation of the command means the older worker is gone: its
     // permits go first, so the newer one may reuse a lens id the older held.
