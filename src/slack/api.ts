@@ -13,6 +13,7 @@
 //
 // This class reads no config and no files: tokens and intervals arrive as
 // plain options (the caller owns config).
+import { SLACK_DEFAULTS } from "../config.js";
 import {
   SLACK_API_BASE,
   type SlackFetchFn,
@@ -46,7 +47,7 @@ export interface SlackApiOptions {
   log?: (message: string, meta?: Record<string, unknown>) => void;
 }
 
-const DEFAULT_POST_MIN_INTERVAL_MS = 1100;
+const DEFAULT_POST_MIN_INTERVAL_MS = SLACK_DEFAULTS.post_min_interval_ms;
 const DEFAULT_USER_CACHE_TTL_SEC = 86_400;
 /** One initial attempt + this many retries. */
 const RETRIES = 2;
