@@ -1294,10 +1294,7 @@ export class VerdictWatcher {
       } else if (proof.kind === "skipped" && proof.noop) {
         await this.settleGuardedNoop(round, proof.noop, "malformed_verdict");
         return;
-      } else if (
-        proof.kind === "waiting" &&
-        this.outboxWillDeliver(round)
-      ) {
+      } else if (proof.kind === "waiting" && this.outboxWillDeliver(round)) {
         // The malformed tail cannot cancel independently owned delivery.
         // Its confirmed receipt will settle the decision on a later tick.
         return;
@@ -1793,11 +1790,7 @@ export class VerdictWatcher {
     // Delivery debt outlives the session and its deadline. The independent
     // outbox worker reconciles/retries it; never rerun lenses or archive a
     // waiting verdict merely because GitHub's outage outlasted the grace.
-    if (
-      !this.deps.cfg.dry_run &&
-      this.outboxWillDeliver(round)
-    )
-      return { kind: "waiting" };
+    if (!this.deps.cfg.dry_run && this.outboxWillDeliver(round)) return { kind: "waiting" };
     // A deferred posting whose retry is over (the outbox job is failed or
     // gone) and whose marker the read above did not find: never confirmed,
     // and a POST may have been sent. Loud on every path — never a requeue.
@@ -4496,11 +4489,7 @@ export class VerdictWatcher {
       }
       return null;
     }
-    if (
-      proof.kind === "waiting" &&
-      (this.postInFlight(round) ||
-        this.outboxWillDeliver(round))
-    ) {
+    if (proof.kind === "waiting" && (this.postInFlight(round) || this.outboxWillDeliver(round))) {
       store.logEvent("round_stage_posting_in_flight", round.pr, {
         round_id: round.id,
         round_no: round.round_no,
@@ -4663,7 +4652,7 @@ export class VerdictWatcher {
     round: RoundRow,
     proven: boolean,
   ): Promise<boolean> {
-    const { cfg, store, adapter } = this.deps;
+    const { store } = this.deps;
     const progress = readRoundProgress(this.deps.root ?? sandboxRoot(), v.pr);
     const failures = failedPasses(progress, v.round_no);
     if (failures.length > 0)
@@ -4774,8 +4763,7 @@ export class VerdictWatcher {
       if (
         proof.kind === "confirmed" ||
         proof.kind === "skipped" ||
-        (proof.kind === "waiting" &&
-          (this.postInFlight(round) || this.outboxWillDeliver(round))) ||
+        (proof.kind === "waiting" && (this.postInFlight(round) || this.outboxWillDeliver(round))) ||
         (proof.kind === "failed" &&
           (proof.failure === "ambiguous" ||
             proof.failure === "contradicted" ||
@@ -4836,9 +4824,7 @@ export class VerdictWatcher {
     // a budget of its own too, one a replacement's fanout does not renew
     // (`persistentRequeueCount`).
     const persistentKey =
-      mode === "posting_unconfirmed" || mode === "required_pass_missing"
-        ? mode
-        : persistentStage;
+      mode === "posting_unconfirmed" || mode === "required_pass_missing" ? mode : persistentStage;
     const spent = Math.max(
       store.selfRequeueCount(round.pr, head),
       persistentKey ? store.persistentRequeueCount(round.pr, head, persistentKey) : 0,
