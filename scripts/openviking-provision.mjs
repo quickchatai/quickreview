@@ -931,7 +931,11 @@ export function parseArgs(argv, env = process.env) {
     readyTimeoutMs: Number(flags.get("ready-timeout-ms") ?? DEFAULTS.readyTimeoutMs),
     strict: flags.has("strict"),
     // Where the report lands; default beside the daemon's state.
-    reportPath: flags.get("report") ?? env.QCR_OV_PROVISION_REPORT ?? provisionReportPath(),
+    reportPath:
+      flags.get("report") ??
+      env.QCR_OPENVIKING_PROVISION_REPORT ??
+      env.QCR_OV_PROVISION_REPORT ??
+      provisionReportPath(),
     // The local embedder the server's `/ready` depends on — a
     // spec, `null` (hosted: nothing to run) or an error string.
     embedder: embedderSpecFromFlags(flags),

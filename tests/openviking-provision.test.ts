@@ -841,6 +841,15 @@ describe("the provisioning report", () => {
     expect(prov.parseArgs(["--report", "/tmp/x.json"]).reportPath).toBe("/tmp/x.json");
   });
 
+  it("takes the report path from the sidecar's own env name, the retired spelling still folded", () => {
+    // The sidecar entrypoint exports QCR_OPENVIKING_PROVISION_REPORT; a default path inside the
+    // sidecar's own tree is never the directory the daemon reads, so the env name must be honoured.
+    const sidecar = { QCR_OPENVIKING_PROVISION_REPORT: "/opt/quickreview/report/provision.json" };
+    expect(prov.parseArgs([], sidecar).reportPath).toBe("/opt/quickreview/report/provision.json");
+    expect(prov.parseArgs([], { QCR_OV_PROVISION_REPORT: "/old/p.json" }).reportPath).toBe("/old/p.json");
+    expect(prov.parseArgs(["--report", "/f.json"], sidecar).reportPath).toBe("/f.json");
+  });
+
   it("main() leaves a report on EVERY exit path — the early ones too", () => {
     const src = readFileSync(resolve(process.cwd(), "scripts/openviking-provision.mjs"), "utf8");
     const mainBody = src.slice(src.indexOf("async function main"));
