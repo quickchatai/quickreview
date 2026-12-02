@@ -278,10 +278,12 @@ export interface CommandDeps {
     text: string;
   }): Promise<FileOutcome | void> | FileOutcome | void;
   /** The operator's lesson kill switch (state.db). Reached only for an
-   * operator-issued command; optional like `drain`. */
+   * operator-issued command; optional like `drain`. `deliveryKey` is the
+   * watcher's delivery identity, the handler's replay receipt. */
   lessonSwitch?(
     change: LessonSwitchChange,
     file: string,
+    deliveryKey?: string,
   ): Promise<FileOutcome | void> | FileOutcome | void;
   /** The operator's archive verbs — one immediate bounded tick of the
    * archiver, and the restore of one PR's archive to its live paths. Reached
@@ -1027,7 +1029,9 @@ export async function executeCommand(
             : command.command === "suppress-lesson"
               ? { action: "suppress", uri: command.uri }
               : { action: "unsuppress", uri: command.uri };
-      return normalize(await deps.lessonSwitch(change, ctx.delivery_key ?? ctx.file));
+      return normalize(
+        await deps.lessonSwitch(change, ctx.delivery_key ?? ctx.file, ctx.delivery_key),
+      );
     }
     case "archive-run":
     case "archive-restore": {

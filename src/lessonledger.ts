@@ -42,6 +42,7 @@
 // after the round was dispatched; under `on` it records before the round's
 // handoff (the round waits for its selection), so a write here is on that
 // round's path and stays one small synchronous transaction.
+import { commandEffectKey } from "./commandeffects.js";
 import type { MemoryDelivery } from "./config.js";
 import { matchShadow } from "./lessonshadow.js";
 import type {
@@ -440,15 +441,31 @@ export class LessonLedger {
    * Apply one OPERATOR change. The caller (wire.ts's command handler) is only
    * ever reached from the sealed operator channel — `executeCommand` refuses
    * every other issuer — so this does not ask who is calling. Idempotent: a
-   * second `lessons-off` is a no-op that still answers with the state. One
-   * IMMEDIATE transaction: it reads the standing switch before it writes, and
-   * a deferred one would throw SQLITE_BUSY at once beside a second writer
-   * instead of waiting inside busy_timeout.
+   * second `lessons-off` is a no-op that still answers with the state. With
+   * the watcher's `deliveryKey` the change is journaled with its receipt: the
+   * watcher delivers a file again when an interruption lost its finish, and
+   * that replay changes nothing — it never overrides a newer command. One
+   * IMMEDIATE transaction: it reads before it writes, and a deferred one
+   * would throw SQLITE_BUSY at once beside a second writer instead of
+   * waiting inside busy_timeout.
    */
-  apply(change: LessonSwitchChange, file: string): LessonSwitchState & { changed: boolean } {
+  apply(
+    change: LessonSwitchChange,
+    file: string,
+    deliveryKey?: string,
+  ): LessonSwitchState & { changed: boolean } {
     const at = this.ts();
+    const key = commandEffectKey("lesson-switch", deliveryKey, change);
     let changed = false;
+    let replayed = false;
     const tx = this.store.db.transaction(() => {
+      if (key !== undefined) {
+        if (this.store.commandEffectReceipt(key)) {
+          replayed = true;
+          return;
+        }
+        this.store.reserveCommandEffect(key);
+      }
       switch (change.action) {
         case "off":
         case "on": {
@@ -484,9 +501,14 @@ export class LessonLedger {
           break;
         }
       }
+      if (key !== undefined) this.store.settleCommandEffect(key, { changed });
     });
     tx.immediate();
     const state = this.switchState();
+    if (replayed) {
+      this.store.logEvent("lesson_switch_replayed", null, { action: change.action, file });
+      return { ...state, changed: false };
+    }
     this.store.logEvent("lesson_switch_changed", null, {
       action: change.action,
       ...("uri" in change ? { uri: change.uri } : {}),

@@ -974,6 +974,41 @@ describe("lessons-off / lessons-on / suppress-lesson / unsuppress-lesson — ope
       ).toEqual(["off:true", "suppress:true", "unsuppress:true", "on:true", "unsuppress:false"]);
     });
 
+    // lessons-off/on are handler-recovery commands: the watcher delivers a
+    // file again when an interruption lost its finish, and the handler answers
+    // for the replay. A replayed toggle answers from its receipt and never
+    // overrides a newer one. MUTATION: drop the effect receipt from
+    // LessonLedger.apply — this fails.
+    it("a replayed kill-switch delivery never overrides a newer one", async () => {
+      const seen: Array<string | undefined> = [];
+      const d = {
+        lessonSwitch: (
+          change: Parameters<NonNullable<CommandDeps["lessonSwitch"]>>[0],
+          file: string,
+          deliveryKey?: string,
+        ) => {
+          seen.push(deliveryKey);
+          const r = ledger.apply(change, file, deliveryKey);
+          return { ok: true, changed: r.changed, lessons_off: r.lessons_off };
+        },
+      } as unknown as CommandDeps;
+      const ctx = (key: string) => ({
+        file: `${key}.json`,
+        delivery_key: key,
+        issuer: "operator" as const,
+      });
+      await executeCommand({ command: "lessons-off" }, d, ctx("operator/a/1"));
+      await executeCommand({ command: "lessons-on" }, d, ctx("operator/b/1"));
+      expect(ledger.lessonsOff()).toBe(false);
+      const replay = await executeCommand({ command: "lessons-off" }, d, ctx("operator/a/1"));
+      expect(replay).toMatchObject({ ok: true, changed: false, lessons_off: false });
+      expect(ledger.lessonsOff()).toBe(false);
+      expect(seen).toEqual(["operator/a/1", "operator/b/1", "operator/a/1"]);
+      // A fresh delivery of the same command is its own: it flips the switch.
+      await executeCommand({ command: "lessons-off" }, d, ctx("operator/a/2"));
+      expect(ledger.lessonsOff()).toBe(true);
+    });
+
     it("a SESSION's command directory cannot spell them", async () => {
       const dir = join(root, "commands");
       writeFileSync(join(dir, "s1.json"), JSON.stringify({ command: "lessons-off" }));

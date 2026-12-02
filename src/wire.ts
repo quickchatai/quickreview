@@ -1844,10 +1844,10 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
         // The operator's lesson kill switch — reached only for a command the
         // sealed commands/operator/ channel delivered (commands.ts refuses
         // every other issuer, twice). State in state.db.
-        lessonSwitch(change, file) {
+        lessonSwitch(change, file, deliveryKey) {
           if (!lessonLedger)
             return { ok: false, reason: "the lesson ledger is not built on this daemon yet" };
-          const r = lessonLedger.apply(change, file);
+          const r = lessonLedger.apply(change, file, deliveryKey);
           lessonStatusCache = null;
           // The validator's lesson addendum is composed only
           // while the kill switch is on — so flipping it rebuilds the agents,
