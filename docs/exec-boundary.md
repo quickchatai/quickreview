@@ -394,7 +394,7 @@ word and redirection-target readers), never a policy:
   `--config-env`, `--upload-pack`, `--receive-pack` or `--exec`. A reader's
   arguments are data: the content rules (interpreter, `git_write`,
   `github_write`, and the whole-segment config-injection and
-  policy-relocation rules) do not read them, so `git show HEAD:src/node/x.ts`
+  policy-relocation rules) do not read them, so `git show HEAD:lib/node/index.js`
   and `rg 'git push'` write no line. What still runs on a reader: the surface
   rules (every redirection and `sed -i` target, every `--output`), its
   reader-mode rule, and its assignment prefix (`LD_PRELOAD=… cat f`,
