@@ -496,24 +496,27 @@ describe('CompanionGithubToken under [github] auth = "user" — a copy of the pe
   it.each([
     ["deleted", (src: string) => rmSync(join(src, "github_token"))],
     ["emptied", (src: string) => writeFileSync(join(src, "github_token"), "\n")],
-  ])("a person's token file that is %s withdraws the copy the companion held", async (_how, gone) => {
-    const dir = mkdtempSync(join(tmp, "user-out-withdrawn-"));
-    const src = userSecrets("ghu_person123");
-    const t = new CompanionGithubToken({
-      dir,
-      repo: "acme/widgets",
-      secretsDir: src,
-      auth: "user",
-      now: () => NOW,
-    });
-    expect((await t.refresh()).kind).toBe("copied");
-    gone(src);
-    const outcome = await t.refresh();
-    expect(outcome.kind).toBe("unavailable");
-    expect(existsSync(join(dir, TOKEN_FILE))).toBe(false);
-    expect(tokenOutcomeLine(outcome)).toMatch(/withdrawn/);
-    expect(tokenOutcomeLine(outcome)).not.toContain("ghu_person123");
-  });
+  ])(
+    "a person's token file that is %s withdraws the copy the companion held",
+    async (_how, gone) => {
+      const dir = mkdtempSync(join(tmp, "user-out-withdrawn-"));
+      const src = userSecrets("ghu_person123");
+      const t = new CompanionGithubToken({
+        dir,
+        repo: "acme/widgets",
+        secretsDir: src,
+        auth: "user",
+        now: () => NOW,
+      });
+      expect((await t.refresh()).kind).toBe("copied");
+      gone(src);
+      const outcome = await t.refresh();
+      expect(outcome.kind).toBe("unavailable");
+      expect(existsSync(join(dir, TOKEN_FILE))).toBe(false);
+      expect(tokenOutcomeLine(outcome)).toMatch(/withdrawn/);
+      expect(tokenOutcomeLine(outcome)).not.toContain("ghu_person123");
+    },
+  );
 });
 
 describe("GitHub's current token format — the env file carries it, and only safe characters", () => {
