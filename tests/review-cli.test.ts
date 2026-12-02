@@ -838,6 +838,38 @@ describe("qcr review --uncommitted", () => {
     expect(() => parseReviewArgs(["--uncommitted", "--base", "main"])).toThrow(/usage: qcr review/);
     expect(() => parseReviewArgs(["--uncommitted", "branch"])).toThrow(/usage: qcr review/);
   });
+
+  // `branch` names a target as a PR does: the two together are ambiguous,
+  // never read as the PR.
+  // MUTATION: drop the branch-with-a-PR refusal from parseReviewArgs — this fails.
+  it("refuses the branch target with a PR, in either order", () => {
+    for (const rest of [
+      ["branch", "12"],
+      ["12", "branch"],
+      ["branch", "https://github.com/o/r/pull/12"],
+    ])
+      expect(() => parseReviewArgs(rest), rest.join(" ")).toThrow(/choose one target/);
+  });
+
+  // Only the positional names the branch target: an option's value that
+  // happens to read `branch` (a base ref, a report file, a profile) is the
+  // option's, and leaves the target alone.
+  // MUTATION: test `rest.includes("branch")` for the target again — this fails.
+  it("never takes an option's value `branch` for the branch target", () => {
+    expect(parseReviewArgs(["--uncommitted", "--out", "branch"])).toMatchObject({
+      uncommitted: true,
+      out: "branch",
+    });
+    expect(parseReviewArgs(["--uncommitted", "--profile", "branch"])).toMatchObject({
+      uncommitted: true,
+      profile: "branch",
+    });
+    expect(parseReviewArgs(["--diff", "p.patch", "--out", "branch"])).toMatchObject({
+      diff: "p.patch",
+      out: "branch",
+    });
+    expect(parseReviewArgs(["--base", "branch"])).toMatchObject({ base: "branch" });
+  });
 });
 
 describe("qcr review --diff", () => {
