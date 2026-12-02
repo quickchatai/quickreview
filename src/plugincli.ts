@@ -19,9 +19,10 @@
 // uninstall removes it through the host's own verb. Both, and install, then
 // delete the renders no host references any more. A re-point that removes
 // the working install first (Codex and Copilot drop the marketplace, Gemini
-// and Antigravity uninstall) and then fails puts the previous install back
-// from its render, which nothing has deleted yet; when that cannot be done,
-// the failed row says the host is left without QuickReview.
+// and Antigravity uninstall) and then fails, at the re-point or at the
+// plugin install that follows it, puts the previous install back from its
+// render, which nothing has deleted yet; when that cannot be done, the
+// failed row says the host is left without QuickReview.
 //
 // A host's own config-home variable names a profile of it (CLAUDE_CONFIG_DIR,
 // CODEX_HOME, COPILOT_HOME; opencode's XDG_CONFIG_HOME): a profile other than
@@ -775,23 +776,34 @@ function marketplaceInstaller(m: MarketplaceHost): HostInstaller {
     return listed === null ? undefined : m.declared(listed, ctx);
   };
   /** The marketplace on `dir`: left alone when it is there already, else
-   * added, after removing it from where it pointed. */
-  const point = (ctx: Ctx, exe: string, dir: string): HostAnswer => {
+   * added, after removing it from where it pointed. A move says where it
+   * pointed before (`from`, null when it was not declared). */
+  const point = (ctx: Ctx, exe: string, dir: string): HostAnswer & { from?: string | null } => {
     const at = referenced(ctx, exe);
     if (at === undefined)
       return { ok: false, json: null, message: noAnswer(m.exe, m.marketplaces) };
     if (at !== null && real(at) === real(dir)) return { ok: true, json: null, message: "" };
-    if (at === null) return ask(ctx, exe, m.addMarketplace(ctx, dir));
+    if (at === null) return { ...ask(ctx, exe, m.addMarketplace(ctx, dir)), from: null };
     const gone = ask(ctx, exe, m.removeMarketplace(ctx));
     if (!gone.ok) return gone;
     const added = ask(ctx, exe, m.addMarketplace(ctx, dir));
-    if (added.ok) return added;
+    if (added.ok) return { ...added, from: at };
     // the plugin's enablement outlives its marketplace, so adding the old
     // folder back restores the install
     return withMessage(
       added,
       afterRemoval(m, at, (prev) => ask(ctx, exe, m.addMarketplace(ctx, prev)).ok),
     );
+  };
+  /** The plugin install from the new render failed after `point` moved the
+   * marketplace from `from` (null: it was not declared): put it back, so a
+   * failed row leaves the host as it found it. What the row adds. */
+  const unpoint = (ctx: Ctx, exe: string, from: string | null): string => {
+    const gone = ask(ctx, exe, m.removeMarketplace(ctx));
+    if (!gone.ok)
+      return `; the marketplace it moved still points at this release's render (${gone.message})`;
+    if (from === null) return "";
+    return afterRemoval(m, from, (prev) => ask(ctx, exe, m.addMarketplace(ctx, prev)).ok);
   };
   const id = (ctx: Ctx): string => `${ctx.render.PLUGIN_NAME}@${ctx.render.MARKETPLACE_NAME}`;
   /** Point, then install: the row. `before` is what was installed. */
@@ -805,7 +817,10 @@ function marketplaceInstaller(m: MarketplaceHost): HostInstaller {
     const pointed = point(ctx, exe, dir);
     if (!pointed.ok) return row(host, "failed", pointed.message, { dir });
     const inst = ask(ctx, exe, m.installPlugin(ctx));
-    if (!inst.ok) return row(host, "failed", inst.message, { dir, scopes: ["user"] });
+    if (!inst.ok) {
+      const more = pointed.from === undefined ? "" : unpoint(ctx, exe, pointed.from);
+      return row(host, "failed", `${inst.message}${more}`, { dir, scopes: ["user"] });
+    }
     const was =
       before !== null && before.version !== null && before.version !== ctx.version
         ? ` (was ${before.version})`
