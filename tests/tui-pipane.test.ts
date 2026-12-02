@@ -196,7 +196,10 @@ describe("keysToTmux", () => {
   // MUTATION: push the literal whole in keysToTmux's flushLiteral — this fails.
   it("a trailing semicolon travels as a key code, never as tmux's command separator", () => {
     expect(t(";")).toEqual([["-H", "3b"]]);
-    expect(t("let x = 1;")).toEqual([["-l", "--", "let x = 1"], ["-H", "3b"]]);
+    expect(t("let x = 1;")).toEqual([
+      ["-l", "--", "let x = 1"],
+      ["-H", "3b"],
+    ]);
     expect(t("a;b")).toEqual([["-l", "--", "a;b"]]);
     expect(t("p;q;;\r")).toEqual([["-l", "--", "p;q"], ["-H", "3b", "3b"], ["Enter"]]);
     // Alt-; is ESC then `;` — the name `M-;` would end in the separator too.
@@ -204,7 +207,8 @@ describe("keysToTmux", () => {
     expect(t("a\x1b;\r")).toEqual([["-l", "--", "a"], ["-H", "1b", "3b"], ["Enter"]]);
     // No argument of any group ends in `;` — what tmux would split on.
     for (const s of [";", "x;", ";;", "\x1b;", "a;\x1b[A;"])
-      for (const g of t(s)) for (const a of g) expect(a.endsWith(";"), JSON.stringify(s)).toBe(false);
+      for (const g of t(s))
+        for (const a of g) expect(a.endsWith(";"), JSON.stringify(s)).toBe(false);
   });
 
   it("keeps a pasted multi-line block to one invocation per run", () => {

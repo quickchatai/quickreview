@@ -363,9 +363,7 @@ describe("tmuxSocketRunner: docker exec argv, run on the shared socket", () => {
       expect(res.ok).toBe(false);
       expect(res.stderr).toMatch(/tmux server is not up/);
       expect(res.stderr).toContain("no server running");
-      expect(down.ran).toEqual([
-        ["-N", "-S", "/run/qcr-tmux/c.sock", word, "-d", "-s", "x", "pi"],
-      ]);
+      expect(down.ran).toEqual([["-N", "-S", "/run/qcr-tmux/c.sock", word, "-d", "-s", "x", "pi"]]);
 
       const up = rig();
       await up.runner(["exec", "qcr-companion", "tmux", word, "-d", "-s", "x", "pi"]);
