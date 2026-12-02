@@ -74,6 +74,7 @@ import { appStamp } from "./appstamp.js";
 import { isInside } from "@quickchatai/pi-quickreview/src/pathinside.js";
 import type { ScanSandboxConfig } from "./config.js";
 import { isPinned } from "@quickchatai/pi-quickreview/src/reviewconfig.js";
+import { CATALOG_FILES } from "@quickchatai/pi-quickreview/src/reviewhost.js";
 import type { LoginSummary } from "@quickchatai/pi-quickreview/src/engine/auth.js";
 import {
   PI_REFRESH_MARGIN_MS,
@@ -398,10 +399,13 @@ export const LOGIN_SUMMARY_SCRIPT =
 export const SCAN_AUTH_COPY_SCRIPT =
   `const { syncScanAuthFromEnv } = await import("${SCANBOX.app}/dist/src/scanauth.js");` +
   `syncScanAuthFromEnv(process.env, ${PI_PROBE_TIMEOUT_MS});` +
-  // The SDK runner copies the login's custom model list beside auth.json; so does the probe.
+  // The route is resolved over the login's whole catalog (`CATALOG_FILES`,
+  // `copyCatalogFiles`), and the SDK runner copies the same files beside
+  // auth.json; so does the probe, or its pi may not know the route's model.
   `const { copyFileSync, existsSync } = await import("node:fs");` +
-  `const models = process.env.${SCAN_AUTH_SRC_ENV} + "/models.json";` +
-  `if (existsSync(models)) copyFileSync(models, process.env.PI_CODING_AGENT_DIR + "/models.json");`;
+  `for (const name of ${JSON.stringify(CATALOG_FILES)}) {` +
+  ` const from = process.env.${SCAN_AUTH_SRC_ENV} + "/" + name;` +
+  ` if (existsSync(from)) copyFileSync(from, process.env.PI_CODING_AGENT_DIR + "/" + name); }`;
 
 /** `docker run` reading the companion's login summary over a read-only mount. */
 export function loginSummaryArgv(image: string, pihomeVolume: string): string[] {

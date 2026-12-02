@@ -82,6 +82,7 @@ import {
   scanTranscriptsDir,
 } from "../src/scancli.js";
 import { repoScanHome, stateHome } from "../src/install.js";
+import { CATALOG_FILES } from "@quickchatai/pi-quickreview/src/reviewhost.js";
 import {
   CompanionLifecycle,
   imageBuildProblem,
@@ -1235,7 +1236,13 @@ describe("the sandboxed launch", () => {
     expect(r.stderr.trim().split("\n").at(-1)).toMatch(/auth\.json cannot be read: .*EISDIR/);
   });
 
-  it("the doctor's probe copy brings the login's models.json along, as the SDK runner does", () => {
+  // The route the probe asks was resolved over the login's whole catalog
+  // (packages/pi-plugin/src/reviewhost.ts `CATALOG_FILES`, the person's own
+  // providers and the models pi learned since its build): the probe's pi reads
+  // the same one, or it may not know the model the route named.
+  // MUTATION: copy only models.json in SCAN_AUTH_COPY_SCRIPT — the learned
+  // models' overlay is missing from the probe's agent dir and this fails.
+  it("the doctor's probe copy brings the login's whole catalog along, as the route and the SDK runner read it", () => {
     const stub = join(dir, "app");
     mkdirSync(join(stub, "dist/src"), { recursive: true });
     writeFileSync(join(stub, "dist/src/scanauth.js"), "export function syncScanAuthFromEnv() {}\n");
@@ -1243,12 +1250,23 @@ describe("the sandboxed launch", () => {
     const dst = join(dir, "login-dst");
     mkdirSync(src);
     mkdirSync(dst);
-    writeFileSync(join(src, "models.json"), '{"providers":{}}');
+    expect(CATALOG_FILES.length).toBeGreaterThan(1);
+    for (const name of CATALOG_FILES) writeFileSync(join(src, name), `{"from":"${name}"}`);
     const script = SCAN_AUTH_COPY_SCRIPT.replace(SCANBOX.app, stub);
     execFileSync("node", ["--input-type=module", "-e", script], {
       env: { ...process.env, [SCAN_AUTH_SRC_ENV]: src, PI_CODING_AGENT_DIR: dst },
     });
-    expect(readFileSync(join(dst, "models.json"), "utf8")).toBe('{"providers":{}}');
+    for (const name of CATALOG_FILES)
+      expect(readFileSync(join(dst, name), "utf8"), name).toBe(`{"from":"${name}"}`);
+    // A catalog file the login does not have is simply not there.
+    const bare = join(dir, "login-bare");
+    const bareDst = join(dir, "login-bare-dst");
+    mkdirSync(bare);
+    mkdirSync(bareDst);
+    execFileSync("node", ["--input-type=module", "-e", script], {
+      env: { ...process.env, [SCAN_AUTH_SRC_ENV]: bare, PI_CODING_AGENT_DIR: bareDst },
+    });
+    expect(readdirSync(bareDst)).toEqual([]);
   });
 
   it("mounts the profiles beside an explicit QCR_CONFIG where the container's config looks for them", async () => {
