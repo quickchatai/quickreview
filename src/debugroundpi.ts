@@ -14,7 +14,9 @@
 //      and a link to the built lens agents. The pi cannot refresh;
 //   3. writes the round order the extension sends as the first message: the round's
 //      saved order (verified against the sha256 recorded at dispatch), the engine's
-//      lens section, and the command's marker, exactly as a worker builds it;
+//      lens section, and the command's marker, exactly as a worker builds it. A
+//      JSONL that already holds the marker gets a worker's continuation instead,
+//      and no wave: an earlier pi took the order (marker idempotency);
 //   4. runs interactive pi on the PR's REAL session JSONL (`--session`, which
 //      appends: not a fork) in the production tree's root even when the JSONL's
 //      header names the legacy tree (src/picwd.ts: its scripts, state/ and verdict/
@@ -54,6 +56,7 @@ import { planLaunch } from "@quickchatai/pi-quickreview/src/engine/lens/launch-p
 import { engineLensSection } from "@quickchatai/pi-quickreview/src/engine/lens/section.js";
 import { CONTEXT_PACK_FILE } from "@quickchatai/pi-quickreview/src/contextpack.js";
 import { verifiedPayload } from "./session-command-payload.js";
+import { continuationText, jsonlHasMarker } from "./botworker.js";
 import { DEBUG_START_MESSAGE } from "./engine/debugpi.js";
 import { DEBUG_STATUS_NAME, debugSession, type DebugRoundSpec } from "./debuground.js";
 import { piModelFlags } from "./config.js";
@@ -110,14 +113,24 @@ export function readDebugSpec(file: string): DebugRoundSpec {
   return raw as DebugRoundSpec;
 }
 
+/** Does the PR's JSONL already hold this command's order? An earlier pi (a debug
+ * round's or a worker's) took it and stopped before the verdict, and the round came
+ * back to `pending`: the pane continues it, as a worker does (src/botworker.ts,
+ * marker idempotency), instead of sending the order and starting the wave again. */
+export function debugRoundContinues(spec: DebugRoundSpec): boolean {
+  return spec.session_file !== undefined && jsonlHasMarker(spec.session_file, spec.marker);
+}
+
 /** The round order as a worker sends it: the saved order, the engine lens section
- * (the wave the extension's command starts is named in it), and the marker. */
+ * (the wave the extension's command starts is named in it), and the marker. A round
+ * the JSONL already holds gets a worker's continuation in its place. */
 export function debugRoundOrder(spec: DebugRoundSpec, path = process.env["PATH"]): string {
   const payload = verifiedPayload(
     { payload_path: spec.payload_path, payload_sha256: spec.payload_sha256 },
     "the round's saved order",
   );
   if (!payload.ok) throw new Error(payload.why);
+  if (debugRoundContinues(spec)) return `${continuationText(spec.marker)}\n`;
   const tasks = join(spec.passes_dir, "tasks");
   let wave: { dir: string; agents: string[] } | null = null;
   if (spec.planned_wave && existsSync(tasks)) {
@@ -191,7 +204,9 @@ export function debugRoundEnv(
   env["QCR_DEBUG_LENS_DIR"] = spec.lens_dir;
   env["QCR_DEBUG_PACK_FILE"] = join(spec.passes_dir, CONTEXT_PACK_FILE);
   if (spec.stub_file) env["QCR_DEBUG_STUB_FILE"] = spec.stub_file;
-  if (spec.planned_wave) env["QCR_DEBUG_TASKS_DIR"] = spec.passes_dir;
+  // A continued round's wave ran in the pi that is gone: the continuation says to
+  // run `lens_wave` again for a row whose result was not read.
+  if (spec.planned_wave && !debugRoundContinues(spec)) env["QCR_DEBUG_TASKS_DIR"] = spec.passes_dir;
   else delete env["QCR_DEBUG_TASKS_DIR"];
   return env;
 }

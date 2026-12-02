@@ -33,7 +33,7 @@ import {
   createDebugRound,
   lensAdjust,
 } from "../extensions/debug-round.js";
-import { jsonlHasMarker } from "../src/botworker.js";
+import { continuationText, jsonlHasMarker } from "../src/botworker.js";
 import type { DebugRoundSpec } from "../src/debuground.js";
 import { LOCK_FILE } from "../src/loginrefresh/refresher.js";
 import {
@@ -312,6 +312,57 @@ describe("the round order the extension sends", () => {
     const spec = specOf();
     writeFileSync(spec.payload_path, "other\n");
     expect(() => debugRoundOrder(spec)).toThrow(/hash/);
+  });
+
+  // A pane can be handed a round whose order is already in the PR's JSONL: an
+  // earlier debug pi, or a worker, took it and stopped before the verdict, and
+  // the round went back to `pending`. The pane continues it, as a worker does.
+  // MUTATION: make debugRoundContinues return false - the pane sends the order
+  // again and its extension relaunches the planned wave; this fails.
+  it("continues a round whose marker the JSONL already holds: no second order, no second wave", async () => {
+    ownerAgent();
+    const spec = specOf({ planned_wave: true });
+    const tasks = join(spec.passes_dir, "tasks");
+    mkdirSync(tasks, { recursive: true });
+    writeFileSync(join(tasks, "01-pass-a.md"), "task\n");
+    const sessions = join(dir, "sessions");
+    mkdirSync(sessions, { recursive: true });
+    const jsonl = (file: string, text: string): string => {
+      const message = { role: "user", content: [{ type: "text", text }] };
+      writeFileSync(file, `${JSON.stringify({ type: "message", message })}\n`);
+      return file;
+    };
+    const taken = jsonl(join(sessions, "taken.jsonl"), `${ORDER_TEXT}\n\n${spec.marker}`);
+    const earlier = jsonl(join(sessions, "earlier.jsonl"), "ROUND ORDER: round 0");
+    const started = async (
+      sessionFile: string,
+    ): Promise<{ order: string; tasksDir: string | undefined }> => {
+      let seen: { order: string; tasksDir: string | undefined } | undefined;
+      const code = await runDebugRoundPane(
+        specFile({ planned_wave: true, session_file: sessionFile }),
+        {
+          env: { PATH: "/usr/bin" },
+          run: async (cmd) => {
+            seen = {
+              order: readFileSync(cmd.env["QCR_DEBUG_ORDER_FILE"]!, "utf8"),
+              tasksDir: cmd.env["QCR_DEBUG_TASKS_DIR"],
+            };
+            return 0;
+          },
+        },
+      );
+      expect(code).toBe(0);
+      return seen!;
+    };
+    const continued = await started(taken);
+    expect(continued.order.trimEnd()).toBe(continuationText(spec.marker));
+    expect(continued.order).not.toContain(ORDER_TEXT);
+    expect(continued.tasksDir).toBeUndefined();
+    // A JSONL without the marker: the order and the planned wave, as before.
+    const fresh = await started(earlier);
+    expect(fresh.order).toContain(ORDER_TEXT);
+    expect(fresh.order).toContain("The engine started the planned discovery wave");
+    expect(fresh.tasksDir).toBe(spec.passes_dir);
   });
 });
 
