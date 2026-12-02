@@ -36,8 +36,8 @@
 // TWO PHASES, because the two halves need different things:
 //   A. the root key is minted and placed OFFLINE — it must be in the secrets
 //      dir BEFORE the daemon container boots, since the entrypoint renders it
-//      into ov.conf (no root key ⇒ the server degrades to auth_mode=dev and
-//      confinement is not enforced);
+//      into ov.conf (no root key ⇒ no ov.conf is rendered and the memory
+//      server cannot start);
 //   B. the USER keys can only come from a RUNNING server (it mints them), so
 //      that half needs the stack up. Running this step before bring-up lands
 //      phase A and says plainly that phase B is waiting; re-run it after
@@ -1361,7 +1361,7 @@ export function memoryStep(opts: MemoryStepOptions = {}): OnboardingStep {
                 `${minted.kept.length > 0 ? `; kept the existing key for ${minted.kept.join(", ")} (never rotated)` : ""}`
               : `could not obtain a key for ${minted.missing.join(", ") || "every user"}${minted.detail ? ` (${minted.detail})` : ""} — ` +
                 "nothing was rotated. Check that the daemon restarted after the root key landed (the server reads it at boot, and " +
-                "without it runs auth_mode=dev), then run this step again.",
+                "without it no ov.conf is rendered), then run this step again.",
         });
         if (!reviewerKey || !companionKey)
           return { ok: false, checks, data: { root_key_placed: true, keys_file: keys.path } };

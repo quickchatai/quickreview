@@ -408,9 +408,7 @@ describe("wizard UX conventions survive the shape split", () => {
     seedRequired();
     const { code, out } = await runWizard("2\n\n\n\n");
     expect(code).toBe(0);
-    expect(out).toContain(
-      "server falls back to auth_mode=dev and per-user confinement is NOT enforced",
-    );
+    expect(out).toContain("no ov.conf is rendered and the memory server will not start");
     expect(out).toContain("NEVER put the COMPANION key here");
   });
 });

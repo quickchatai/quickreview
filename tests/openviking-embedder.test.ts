@@ -204,6 +204,22 @@ describe("the model table", () => {
     expect(spec!.query_prefix).toBe(QUERY_PREFIX);
     expect(table.query_max_tokens).toBeLessThanOrEqual(spec!.context);
   });
+
+  it("every other runtime table of the local model (group_vars, compose, reembed record) says the same", async () => {
+    const gv = readFileSync(join(root, "deploy/ansible/group_vars/all.yml"), "utf8");
+    const key = (k: string): string => new RegExp(`^${k}:\\s*"?([^"\\n]+)"?\\s*$`, "m").exec(gv)![1]!;
+    expect(key("openviking_embedding_model")).toBe(LOCAL_EMBEDDING.model);
+    expect(key("openviking_local_embedder_model")).toBe(LOCAL_EMBEDDING.model);
+    expect(Number(key("openviking_embedding_dimension"))).toBe(LOCAL_EMBEDDING.dimension);
+    expect(Number(key("openviking_local_embedder_dimension"))).toBe(LOCAL_EMBEDDING.dimension);
+    const compose = readFileSync(join(root, "docker-compose.yml"), "utf8");
+    expect(compose).toContain(`QCR_OPENVIKING_EMBEDDING_MODEL:-${LOCAL_EMBEDDING.model}}`);
+    expect(compose).toContain(`QCR_OPENVIKING_EMBEDDING_DIMENSION:-${LOCAL_EMBEDDING.dimension}}`);
+    const reembed = (await import("../scripts/openviking-reembed.mjs")) as {
+      LOCAL_EMBEDDER: { model: string; dimension: number };
+    };
+    expect(reembed.LOCAL_EMBEDDER).toMatchObject(LOCAL_EMBEDDING);
+  });
 });
 
 describe("refusals — it never serves an unpinned model, or beyond loopback", () => {

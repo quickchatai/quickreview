@@ -159,8 +159,8 @@ overview() {
   info "openai_embeddings_api_key is OPTIONAL and SEPARATE: memory embeds LOCALLY by default and nothing"
   info "but the model call leaves the machine. Only a hosted-embeddings opt-in (config.toml [openviking]"
   info "embedding_provider = \"openai\") reads it — pi's key is never used for embeddings."
-  info "openviking_root_key / openviking_reviewer_key: memory. Missing root key => the"
-  info "server falls back to auth_mode=dev and per-user confinement is NOT enforced."
+  info "openviking_root_key / openviking_reviewer_key: memory. Missing root key =>"
+  info "no ov.conf is rendered and the memory server will not start."
   info "NEVER put the COMPANION key here — a review session could read it (rule 8)."
   echo
 }

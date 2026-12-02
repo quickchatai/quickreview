@@ -110,8 +110,8 @@ embedding model.
     model call leaves the machine
     ([docs/memory-embeddings.md](../docs/memory-embeddings.md)).
   - `openviking_root_key`, `openviking_reviewer_key` — optional; without the
-    root key the memory engine degrades loudly to `auth_mode=dev` (no
-    per-user confinement) rather than blocking the boot.
+    root key no `ov.conf` is rendered and memory degrades loudly (the
+    sidecar still comes up; auth is never dropped to `auth_mode=dev`).
     `deploy/collect-secrets.sh` can assemble the dir interactively, from a clone;
     the wizard's secrets steps write the same files.
 - **Named volumes** (compose creates them): `qcr-state` (`/opt/qcr/state` —

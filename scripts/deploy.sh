@@ -272,12 +272,12 @@ upstream_commit() {
 # One pin, two spellings that must agree. Empty on EITHER side is fatal: a pin
 # we cannot read is a pin we cannot verify, and this script never guesses.
 check_pin() {
-  local label="$1" a_where="$2" a="$3" b_where="$4" b="$5"
+  local label="$1" a_where="$2" a="$3" b_where="$4" b="$5" what="${6:-$1 pin}"
   [[ -n "$a" ]] || die "$a_where has no $label pin — cannot verify it"
   [[ -n "$b" ]] || die "$b_where has no $label pin — cannot verify it"
   if [[ "$a" != "$b" ]]; then
     cat >&2 <<EOF
-$SELF: $label pin mismatch — refusing to deploy.
+$SELF: $what mismatch — refusing to deploy.
 
     $a_where = "$a"
     $b_where = "$b"
@@ -348,12 +348,7 @@ base_clone_dir() {
   echo "${tail:-repo}"
 }
 
-first_inventory_host() {
-  [[ -f "$INVENTORY" ]] || return 0
-  awk '/^[[:space:]]*[#;]/ { next }
-       /^[[:space:]]*\[/   { next }
-       NF { print $1; exit }' "$INVENTORY"
-}
+first_inventory_host() { qcr_first_inventory_host "$INVENTORY"; }
 
 # ---- pre-flight --------------------------------------------------------------
 
@@ -488,10 +483,7 @@ CFG_DRY_RUN="$(awk '/^\[/ { exit } /^[[:space:]]*dry_run[[:space:]]*=/ { sub(/^[
 # 2. the pi pin must agree, and must not be the placeholder
 CFG_PI="$(config_pi_version || true)"
 GV_PI="$(group_vars_pi_version || true)"
-[[ -n "$CFG_PI" ]] || die "config.toml has no [pi] version key — cannot verify the pin"
-[[ -n "$GV_PI" ]] || die "group_vars/all.yml has no pi_version key — cannot verify the pin"
-
-if [[ "$GV_PI" == "PIN-ME" ]]; then
+if [[ "$GV_PI" == "PIN-ME" && -n "$CFG_PI" ]]; then
   cat >&2 <<EOF
 $SELF: the ansible pin is still the placeholder.
 
@@ -505,19 +497,10 @@ EOF
   exit 1
 fi
 
-if [[ "$CFG_PI" != "$GV_PI" ]]; then
-  cat >&2 <<EOF
-$SELF: pi version mismatch — refusing to deploy.
-
-    config.toml   [pi] version = "$CFG_PI"
-    group_vars    pi_version   = "$GV_PI"
-
-Deploying would change the pinned pi version on the VM. That is a deliberate
-act: reconcile the two by hand (and package.json's "qcrPi" block) and cut a new
-release, so CI builds the image against the new pin.
-EOF
-  exit 1
-fi
+check_pin "pi" \
+  'config.toml   [pi] version' "$CFG_PI" \
+  'group_vars    pi_version' "$GV_PI" \
+  "pi version"
 
 # 2b. the OpenViking pins must agree too. Same discipline as pi: the
 # memory engine never floats, and a rebase of the vendored fork that nobody

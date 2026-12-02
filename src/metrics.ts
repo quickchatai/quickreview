@@ -16,6 +16,7 @@
 import { spendText } from "@quickchatai/pi-quickreview/src/pricing.js";
 import { zoneDateString } from "./eod.js";
 import { snapshotHeartbeat } from "./heartbeat.js";
+import { percentile } from "./percentile.js";
 import { CAP_HIT_EVENT } from "./pingpong.js";
 import {
   cancelCauseLabel,
@@ -179,14 +180,6 @@ export const COUNT_BUCKETS: Bucket[] = [
  * comments (a gap metric that fills as comments are recorded), so the "0"
  * bucket stays empty until a round can be known to have posted none. */
 export const DEPTH_BUCKETS: Bucket[] = [{ label: "0", max: 0 }, ...COUNT_BUCKETS];
-
-/** Nearest-rank percentile (p in 0..1) over an unsorted numeric sample. */
-export function percentile(values: number[], p: number): number | null {
-  if (values.length === 0) return null;
-  const sorted = [...values].sort((a, b) => a - b);
-  const rank = Math.max(1, Math.ceil(p * sorted.length));
-  return sorted[Math.min(rank, sorted.length) - 1] ?? null;
-}
 
 export function median(values: number[]): number | null {
   return percentile(values, 0.5);
