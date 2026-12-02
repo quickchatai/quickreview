@@ -70,6 +70,7 @@ import {
   isBusy,
   monthOf,
   quoteIdent as q,
+  retentionCutoffMs,
   tsMs,
   type ArchiveConn,
   type ArchiveDb,
@@ -77,8 +78,6 @@ import {
 import { ARCHIVE_EVENT_KINDS } from "./kinds.js";
 import { workerCheckpointer, type LiveCheckpointer } from "./livecheckpoint.js";
 import { bumpMark, markNumber } from "./rows.js";
-
-const DAY_MS = 86_400_000;
 
 /** Every synchronous call is kept at or under this. */
 export const SPAN_TARGET_MS = 25;
@@ -567,8 +566,7 @@ export class DbMover {
     takeBatchMax: () => number,
   ): Promise<void> {
     const live = this.deps.store.db;
-    const days = spec.table === "events" ? this.deps.eventsAfterDays : this.deps.afterDays;
-    const cutoffMs = this.deps.now().getTime() - days * DAY_MS;
+    const cutoffMs = retentionCutoffMs(this.deps.now().getTime(), spec.table, this.deps);
     const cutoffIso = new Date(cutoffMs).toISOString();
     // Read every run (one PRAGMA): a shape cached across runs would outlive a
     // migration and leave a new column's values out of the copy.

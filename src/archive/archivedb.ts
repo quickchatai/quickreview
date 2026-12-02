@@ -41,6 +41,24 @@ export const DB_MANIFEST = "manifest.json";
 export const CHECKPOINT_WAL_BYTES = 16 * 1024 * 1024;
 
 const DAY_MS = 86_400_000;
+
+/** The retention windows, in days: events leave after `eventsAfterDays`,
+ * every other table (deliveries) after `afterDays`. */
+export interface RetentionDays {
+  eventsAfterDays: number;
+  afterDays: number;
+}
+
+/** The instant before which a table's rows are old enough to archive. The
+ * mover, the planner and the sealer all take their cut-off here, so the
+ * policy lives in one place. */
+export function retentionCutoffMs(
+  nowMs: number,
+  table: "events" | "deliveries",
+  days: RetentionDays,
+): number {
+  return nowMs - (table === "events" ? days.eventsAfterDays : days.afterDays) * DAY_MS;
+}
 /** A month file's name: `state-YYYY-MM.sqlite`, or `state-YYYY-MM-<seq>.sqlite`
  * (groups: the month, the seq when written). `monthFile` writes it. */
 const FILE_NAME = String.raw`state-(\d{4}-\d{2})(?:-(\d+))?\.sqlite`;
