@@ -60,7 +60,7 @@ const order: RoundOrder = {
   base_sha: "base123",
   merge_base: "base123",
   migration_gate: false,
-  head_sha: "abc123",
+  head_sha: "abc1234",
   worktree: "wt/pr-42",
   settled_digest: "",
   issued_at: "2026-08-13T10:00:00Z",
@@ -565,13 +565,13 @@ describe("held wakes ride the round's own worker", () => {
         .find((event) => event.kind === "wakes_held_checkout_behind");
       expect(JSON.parse(held?.payload ?? "{}")).toMatchObject({
         checkout_head: "0ld",
-        pr_head: "abc123",
+        pr_head: "abc1234",
       });
 
       at = null; // unreadable
       expect(await wakes.take({ pr: PR })).toEqual([]);
 
-      at = "abc123"; // the row's head
+      at = "abc1234"; // the row's head
       const [batch] = await wakes.take({ pr: PR });
       expect(batch!.message).toBe("recheck: push");
       expect(asked).toEqual([PR, PR, PR]);
@@ -715,7 +715,7 @@ describe("operator-recovery's restart-session on the worker host", () => {
     const file = join(sessionDir(), "2026-10-19T10-00-00Z_abc.jsonl");
     writeFileSync(file, '{"type":"session","id":"abc"}\n');
     mkdirSync(join(rig.root, "state", "ledgers"), { recursive: true });
-    writeFileSync(ledger(), `LEDGER PR #${PR} @ abc123\nSETTLED: lock order ok\n`);
+    writeFileSync(ledger(), `LEDGER PR #${PR} @ abc1234\nSETTLED: lock order ok\n`);
     return file;
   }
 

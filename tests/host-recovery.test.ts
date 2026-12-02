@@ -54,7 +54,7 @@ const order: RoundOrder = {
   base_sha: "base123",
   merge_base: "base123",
   migration_gate: false,
-  head_sha: "abc123",
+  head_sha: "abc1234",
   worktree: "wt/pr-42",
   settled_digest: "",
   issued_at: "2026-08-13T10:00:00Z",
@@ -121,13 +121,13 @@ describe.each(SESSION_HOSTS)("recovery over the $name host", (host) => {
         await rig.seedIdleSession(SESSION);
         // A fresh ledger keeps the post-round ledger re-nudge out of this case.
         mkdirSync(join(dir, "state", "ledgers"), { recursive: true });
-        writeFileSync(join(dir, "state", "ledgers", `${SESSION}.md`), "LEDGER PR #42 @ abc123\n");
-        rig.store.holdWake(PR, "author says: fixed in abc123", "author_reply");
+        writeFileSync(join(dir, "state", "ledgers", `${SESSION}.md`), "LEDGER PR #42 @ abc1234\n");
+        rig.store.holdWake(PR, "author says: fixed in abc1234", "author_reply");
         const verdict = {
           pr: PR,
           round_no: 1,
           verdict: "APPROVE",
-          head_sha: "abc123",
+          head_sha: "abc1234",
           finished_at: "2026-08-13T12:00:00Z",
         } as VerdictFile;
         writeFileSync(join(dir, "verdict", `${SESSION}-round-1.json`), JSON.stringify(verdict));
@@ -141,7 +141,7 @@ describe.each(SESSION_HOSTS)("recovery over the $name host", (host) => {
             }
           ).status,
         ).toBe("done");
-        expect(rig.mailbox(SESSION)).toEqual(["author says: fixed in abc123\n"]);
+        expect(rig.mailbox(SESSION)).toEqual(["author says: fixed in abc1234\n"]);
         expect(rig.store.heldWakes(PR)).toEqual([]);
       },
     );
