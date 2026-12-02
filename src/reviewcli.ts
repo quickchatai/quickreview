@@ -110,8 +110,10 @@ import {
   type ReviewResult,
   type ReviewRoute,
   type ReviewRouted,
+  type ReviewRuntimeRequest,
   type ReviewTarget,
 } from "@quickchatai/pi-quickreview/src/reviewapi.js";
+import type { RunLive } from "@quickchatai/pi-quickreview/src/engine/livewire.js";
 import { reviewHome } from "./reviewhome.js";
 import { parseReviewArgs, REVIEW_USAGE, type ReviewCommand } from "./reviewargs.js";
 import { requestedContract } from "./schemaflag.js";
@@ -238,9 +240,11 @@ export interface ReviewCliDeps {
   ecosystem: Ecosystem;
   /** Hosts the review session (`[engine] runtime`, the SDK): a runtime, or
    * what builds one for the run, handed the model side the route resolved
-   * (the borrowed login, the route, the host it was resolved on) and the
-   * run's own config (its profile's, under `--profile`). */
-  runtime: Runtime | ((host: ReviewRunHost, cfg: CoreConfig) => Runtime);
+   * (the borrowed login, the route, the host it was resolved on), the run's
+   * own config (its profile's, under `--profile`) and what the run asked its
+   * runtime for (its dir and its live log, which the lens passes log beside). */
+  runtime:
+    Runtime | ((host: ReviewRunHost, cfg: CoreConfig, run?: ReviewRuntimeRequest) => Runtime);
   /** What the run's model is resolved from (`routeRun`). Absent: the review
    * says nothing of its model, and its sessions run on what the config pins
    * and the runtime resolves. */
@@ -775,7 +779,8 @@ export async function runReviewCli(
     // `qcr review` runs one review per process: its one runtime is that run's,
     // and what it holds goes with the process. It is asked for when the round
     // starts, after the route: the host the route was resolved on is its host.
-    runtime: () => (typeof runtime === "function" ? runtime(routed?.host() ?? {}, cfg) : runtime),
+    runtime: (run) =>
+      typeof runtime === "function" ? runtime(routed?.host() ?? {}, cfg, run) : runtime,
     ...(routed ? { route: routed.route } : {}),
     prepareHost: routed ? routed.prepareHost : prepareHostRun,
     // The debug pi reads its credentials from the env the route was resolved over.
@@ -841,6 +846,9 @@ export function selectReviewRuntime(
   /** The model side the route resolved for the run. Omitted: the runtime
    * reads the login from the run's agent dir and resolves a model itself. */
   host: ReviewRunHost = {},
+  /** The run's live log: each lens pass logs beside its main log. Omitted:
+   * the passes log nothing. */
+  live?: RunLive,
 ): EngineRouteRuntime {
   // A stop signal that arrives before the host is built already ends the run
   // as an SDK stop.
@@ -852,6 +860,7 @@ export function selectReviewRuntime(
     warn: (line) => console.error(line),
     homeDir: homedir(),
     ...host,
+    ...(live !== undefined ? { live } : {}),
   });
 }
 
@@ -1137,7 +1146,7 @@ export async function cmdReview(
     get ecosystem() {
       return configContext().ecosystem;
     },
-    runtime: (host, cfg) => selectReviewRuntime(cfg, host),
+    runtime: (host, cfg, run) => selectReviewRuntime(cfg, host, run?.live),
     // A round inside interactive pi needs the whole terminal.
     ...(interactive && process.stdout.isTTY
       ? {

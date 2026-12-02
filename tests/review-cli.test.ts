@@ -1331,6 +1331,29 @@ describe("qcr review --debug-pi", () => {
     expect(existsSync(pi.calls)).toBe(false);
   });
 
+  // `qcr review` builds its runtime per run: the request's live log goes
+  // with it, so the one-shot's lens passes log beside its main log.
+  // MUTATION: call `runtime(routed?.host() ?? {}, cfg)` without the run in runReviewCli — this fails.
+  it("hands the run's live log to the runtime it builds", async () => {
+    const repo = mkRepo("live-runtime");
+    setLimit(repo, 1000);
+    const pi = happyPi("live-runtime");
+    const h = harness({ repo, piBin: pi.bin });
+    const runs: unknown[] = [];
+    const code = await runReviewCli([], false, {
+      ...h.deps,
+      runtime: (_host, _cfg, run) => {
+        runs.push(run);
+        return piCliRuntime({ bin: pi.bin });
+      },
+    });
+    expect(code, h.text()).toBe(0);
+    expect(runs).toHaveLength(1);
+    const run = runs[0] as { runDir: string; live?: Record<string, unknown> };
+    expect(run.live).toMatchObject({ root: run.runDir, round: 1, pr: 0 });
+    expect(run.live!["key"]).toBe(run.live!["session"]);
+  });
+
   it("runs the round through the debug host, not the runtime: no cap and no live log, the outputs are read as any round's", async () => {
     const repo = mkRepo("debug-run");
     setLimit(repo, 1000);

@@ -1106,7 +1106,11 @@ function fakeReview(result: Partial<ReviewResult> = {}): ReviewCommandDeps & {
       }
       if (mode === "review") {
         handed = undefined;
-        opts.runtime({ runDir: join(tmp, "no-such-run") });
+        const runDir = join(tmp, "no-such-run");
+        opts.runtime({
+          runDir,
+          live: { root: runDir, key: "review-x", round: 1, pr: 12, session: "review-x" },
+        });
         if (handed !== undefined) call.runtime = handed;
       }
       return {
@@ -1236,6 +1240,22 @@ describe("/qcr-review's work, waited for (runReviewCommand)", () => {
         ["info", `model: ${provider}/m-2 (the provider pi has a credential for)`],
       ]);
     }
+  });
+
+  // The round's live log reaches the run's runtime, so its lens passes log
+  // beside the main log as the bot's do.
+  // MUTATION: drop `live` from the runtime's options in /qcr-review's runtime — this fails.
+  it("hands the run's runtime the round's live log", async () => {
+    const deps = fakeReview();
+    await runReviewCommand("", fakeHost(), fakeUi(), deps);
+    const runDir = join(tmp, "no-such-run");
+    expect(deps.calls[0]!.runtime!.live).toEqual({
+      root: runDir,
+      key: "review-x",
+      round: 1,
+      pr: 12,
+      session: "review-x",
+    });
   });
 
   // The run's own host resolves nothing: it is handed the route this pi

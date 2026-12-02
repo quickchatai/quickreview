@@ -129,6 +129,7 @@ import {
 } from "./reviewdest.js";
 import { runOneShot, type OneShotResult } from "./oneshot.js";
 import type { RoundSpec } from "./engine/round.js";
+import type { RunLive } from "./engine/livewire.js";
 import { renderOneShotPrompts, type OneShotPrompts } from "./engine/prompts.js";
 import { AuthError, AuthExpiring } from "./engine/auth.js";
 import type { Runtime } from "./engine/port.js";
@@ -256,6 +257,12 @@ export type ReviewRuntime = Runtime & { dispose?: () => Promise<void> | void };
 export interface ReviewRuntimeRequest {
   /** The run's own directory. */
   runDir: string;
+  /** The round's LiveEvent logs: the main session's (`RoundSpec.live`, under
+   * the run dir) and its identity. A runtime that runs the lens passes gives
+   * each its own `lens-<id>.jsonl` beside the main log
+   * (packages/pi-plugin/src/engine/reviewsdk.ts `live`). Optional for a caller
+   * that builds requests of its own: without it the passes log nothing. */
+  live?: RunLive;
 }
 
 export interface ReviewOptions {
@@ -1346,11 +1353,23 @@ async function runPipeline(
   }
   if (io.signal?.aborted) return stopped();
 
+  const sessionName = `review-${(kind === "diff" ? "diff" : kind === "uncommitted" ? "uncommitted" : t.branch).replace(/[^A-Za-z0-9._-]/g, "-")}`;
+  const roundNo = scope === "delta" && prev !== null ? lastRound(prev).round_no + 1 : 1;
+  // The round's LiveEvent log (src/live/): `qcr review status` and `qcr live`
+  // read it from the run's own directory. The runtime is told it too, so each
+  // lens pass logs beside the main session.
+  const live: RunLive = {
+    root: runDir,
+    key: sessionName,
+    round: roundNo,
+    pr: roundTarget.number,
+    session: sessionName,
+  };
   // The run's own runtime: built now, disposed when the run ends.
   let runtime: ReviewRuntime | null = null;
   if (!debug) {
     try {
-      runtime = opts.runtime({ runDir });
+      runtime = opts.runtime({ runDir, live });
     } catch (err) {
       return refuse(1, [`the review's runtime could not be built: ${String(err).slice(0, 300)}`]);
     }
@@ -1423,8 +1442,6 @@ async function runPipeline(
   if (seeded.notice !== null) progress(seeded.notice);
   const memoryReport = { used: seeded.used, notice: seeded.notice };
   if (io.signal?.aborted) return stopped();
-  const sessionName = `review-${(kind === "diff" ? "diff" : kind === "uncommitted" ? "uncommitted" : t.branch).replace(/[^A-Za-z0-9._-]/g, "-")}`;
-  const roundNo = scope === "delta" && prev !== null ? lastRound(prev).round_no + 1 : 1;
   let shot: OneShotResult;
   let runTarget = roundTarget;
   try {
@@ -1463,9 +1480,7 @@ async function runPipeline(
       ...(cap !== null ? { capUsd: cap } : {}),
       memory: seeded.memory,
       sessionName,
-      // The round's LiveEvent log (src/live/): `qcr review status` and `qcr live`
-      // read it from the run's own directory.
-      live: { root: runDir, key: sessionName, round: roundNo },
+      live: { root: live.root, key: live.key, round: live.round },
       label: `${t.repo}@${kind === "diff" ? "diff" : kind === "uncommitted" ? "uncommitted" : t.branch}`,
       ...(io.log ? { log: io.log } : {}),
       ...(io.signal ? { signal: io.signal } : {}),

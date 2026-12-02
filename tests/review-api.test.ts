@@ -51,6 +51,7 @@ import { allowNoEstimate, readModelChoice } from "@quickchatai/pi-quickreview/sr
 import { parseCoreConfig } from "@quickchatai/pi-quickreview/src/reviewconfig.js";
 import { contextFrom } from "@quickchatai/pi-quickreview/src/engine/context.js";
 import { reviewSdkRuntime } from "@quickchatai/pi-quickreview/src/engine/reviewsdk.js";
+import { liveRoundDir } from "@quickchatai/pi-quickreview/src/live/events.js";
 import { PiHost } from "@quickchatai/pi-quickreview/src/engine/pisdk.js";
 import type { Runtime } from "@quickchatai/pi-quickreview/src/engine/port.js";
 import { pricedFaux } from "./helpers/priced-faux.js";
@@ -655,6 +656,43 @@ describe("review(): the local review as a call", () => {
       const again = await review({ kind: "branch" }, second);
       expect(again.exitCode, again.text).toBe(0);
       expect(disposed).toBe(2);
+    },
+  );
+
+  // The runtime is built before the round starts, and its lens passes log
+  // beside the round's main log only if it is told where that is.
+  // MUTATION: build the runtime with `opts.runtime({ runDir })` again — this fails.
+  it(
+    "the runtime is asked for with the round's live log: the run dir, the session, the round and the main log's PR",
+    { timeout: 60_000 },
+    async () => {
+      const faux = pricedFaux(() => 0.25, { provider: "faux", models: [{ id: "m" }] });
+      const built = fauxRuntime(faux);
+      const asked: Array<Parameters<ReviewOptions["runtime"]>[0]> = [];
+      const opts = optionsOver("live-request", (req) => (asked.push(req), built.runtime));
+      faux.appendResponses([
+        async () => {
+          const out = outDirOf(opts.runsDir);
+          writeFileSync(join(out, "findings-record.json"), record);
+          writeFileSync(join(out, "outcome.json"), outcome);
+          return fauxAssistantMessage("done");
+        },
+      ]);
+      const r = await review({ kind: "branch" }, opts);
+      expect(r.exitCode, r.text).toBe(0);
+      expect(asked).toHaveLength(1);
+      const { runDir, live } = asked[0]!;
+      expect(live).toEqual({
+        root: runDir,
+        key: "review-feature",
+        round: 1,
+        pr: 0,
+        session: "review-feature",
+      });
+      // the very place the round's main log went
+      expect(existsSync(join(liveRoundDir(runDir, live!.key, live!.round), "main.jsonl"))).toBe(
+        true,
+      );
     },
   );
 
