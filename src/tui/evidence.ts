@@ -27,7 +27,7 @@
 // heartbeat stale, so the sweep can never be the thing that saturates the
 // container.
 //
-// The closed-PR archiver (docs/archiving.md §4, §14): a round
+// The closed-PR archiver: a round
 // copied after its PR's files were archived (14 days closed — a TUI that was
 // off that long) finds them in `archive/pr-<n>/` instead. The transcript is
 // read from its archived gzip (`zcat | head -c`, after `zcat -t` proves the

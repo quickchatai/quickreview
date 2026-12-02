@@ -1,4 +1,4 @@
-// Orphan gzip recovery (docs/archiving.md §7.6): only a gzip zlib refuses is
+// Orphan gzip recovery: only a gzip zlib refuses is
 // corrupt and removed; one that cannot be read proves nothing and is kept.
 import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";

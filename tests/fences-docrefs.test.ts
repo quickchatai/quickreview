@@ -1,7 +1,7 @@
 // Fence: every docs/ page the code names is a page in this checkout. It reads
-// only the source trees and docs/, never dist/, so it sits in DOCS_SUITE
-// (.github/ci/changes.mjs): a docs-only change that deletes or renames a page
-// still runs it.
+// only the source trees, config.example.toml and docs/, never dist/, so it
+// sits in DOCS_SUITE (.github/ci/changes.mjs): a docs-only change that deletes
+// or renames a page still runs it.
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -10,17 +10,10 @@ import { EXTENSION_DIRS, SRC_DIRS } from "./helpers/source-trees.js";
 const ROOT = join(import.meta.dirname, "..");
 describe("every docs/ page the code sends a reader to is a page in this checkout", () => {
   // The trees whose comments and messages name a doc: the app's and the
-  // core's sources and extensions, and the scripts.
+  // core's sources and extensions, and the scripts — and the shipped config
+  // example, whose comments an operator reads first.
   const TREES = [...SRC_DIRS, ...EXTENSION_DIRS, "scripts"];
   const CODE = /\.(?:[cm]?[jt]s|sh|py)$/;
-  // Pages the code names that this tree does not carry, each with why. Checked
-  // by set equality: an entry whose page appears, or that nothing names any
-  // more, fails too.
-  const UNPUBLISHED: Readonly<Record<string, string>> = {
-    "docs/archiving.md":
-      "the archiver's design spec, cited by section from src/archive/, src/state.ts and the TUI; it is not in " +
-      "the public tree, and publishing it or rewriting the citations is the owner's call",
-  };
 
   function codeFiles(dir: string): string[] {
     return readdirSync(join(ROOT, dir), { withFileTypes: true }).flatMap((e) =>
@@ -47,9 +40,10 @@ describe("every docs/ page the code sends a reader to is a page in this checkout
 
   // MUTATION: name docs/companion-memory-access.md again in src/tui/companion.ts — this fails.
   // MUTATION: build the forward unit's Documentation= as join(ROOT, "docs", "companion-memory-access.md") — this fails.
-  it("names no page that is not here, beyond the listed unpublished ones", () => {
+  // MUTATION: cite docs/archiving.md again in config.example.toml's [archive] comment — this fails.
+  it("names no page that is not here", () => {
     const namedIn = new Map<string, string[]>();
-    for (const file of TREES.flatMap(codeFiles))
+    for (const file of [...TREES.flatMap(codeFiles), "config.example.toml"])
       for (const doc of namedDocs(readFileSync(join(ROOT, file), "utf8")))
         namedIn.set(doc, [...(namedIn.get(doc) ?? []), file]);
     // The scan reads real references: a page every route documents is among them.
@@ -60,7 +54,7 @@ describe("every docs/ page the code sends a reader to is a page in this checkout
       missing
         .map((doc) => `${doc} (named in ${[...new Set(namedIn.get(doc))].join(", ")})`)
         .join("; "),
-    ).toEqual(Object.keys(UNPUBLISHED).sort());
+    ).toEqual([]);
   });
 
   it("reads both spellings of a doc path, and not a longer name ending in docs/", () => {

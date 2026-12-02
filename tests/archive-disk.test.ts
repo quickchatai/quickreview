@@ -1,4 +1,4 @@
-// The disk guard (docs/archiving.md §7.7, acceptance 8). Before
+// The disk guard. Before
 // each file, statfs on both mounts: the archive mount needs the file's size
 // plus `disk_headroom_gb`, the state mount the headroom. Short of it, NO file
 // is started (`held_reason: disk_low`) and the `archive_disk_low` WAKE fires
@@ -71,7 +71,7 @@ const untouched = (f: PrFixture): void => {
   ).toEqual([]);
 };
 
-describe("the disk guard (acceptance 8)", () => {
+describe("the disk guard", () => {
   it("both kinds are deliberate wakes", () => {
     expect(wakeKinds()).toContain("archive_disk_low");
     expect(anomalySeverity("archive_disk_low")).toBe("wake");

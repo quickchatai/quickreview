@@ -1,4 +1,4 @@
-// The per-pass bundle writer (docs/archiving.md §6, §7.3), on its own: every
+// The per-pass bundle writer, on its own: every
 // record's bytes come back exactly as read, and the bundle can be the first
 // thing a PR's archive dir holds.
 import { createHash } from "node:crypto";

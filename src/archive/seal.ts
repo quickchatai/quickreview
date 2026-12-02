@@ -1,4 +1,4 @@
-// SEALING an archive month (docs/archiving.md §9.5): a month's
+// SEALING an archive month: a month's
 // database stops taking rows and becomes one gzip file, verified before the
 // SQLite file is removed.
 //
@@ -113,10 +113,10 @@ export interface SealDeps {
   maxBytesPerS: number;
   signal?: AbortSignal;
   clock?: () => number;
-  /** Re-read before each file: a reason starts nothing more (§10). */
+  /** Re-read before each file: a reason starts nothing more. */
   hold?: () => string | null;
-  /** Room for a gzip of `bytes` on the archive mount, the headroom kept
-   * (§7.7): a reason starts no gzip — the file is `held` and sealing stops,
+  /** Room for a gzip of `bytes` on the archive mount, the headroom kept:
+   * a reason starts no gzip — the file is `held` and sealing stops,
    * unless `waitsAlone` accepts the reason. */
   roomFor?: (bytes: number) => Promise<string | null>;
   /** Is a `held` reason this one file's alone (its gzip does not fit, both

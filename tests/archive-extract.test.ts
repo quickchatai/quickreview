@@ -1,9 +1,8 @@
-// `qcr archive extract <pr> --to <dir>` (docs/archiving.md §11,
-// §15):
+// `qcr archive extract <pr> --to <dir>`:
 //
-//   (2) extract writes files byte-identical (by sha256) to a scratch dir, and
-//       refuses a --to under <root>/state, the pi-sessions root, inject/ or
-//       archive/ — and one that would contain them, symlinks resolved.
+//   - extract writes files byte-identical (by sha256) to a scratch dir, and
+//     refuses a --to under <root>/state, the pi-sessions root, inject/ or
+//     archive/ — and one that would contain them, symlinks resolved.
 //
 // Plus: it is read-only over the archive; a re-run is idempotent and never
 // overwrites a different file; a gzip that does not decompress to its
@@ -76,7 +75,7 @@ const opts = (f: PrFixture, to: string) => ({
 const tree = (dir: string): Map<string, string> =>
   new Map(filesUnder(dir).map((p) => [p, sha(readFileSync(join(dir, p)))]));
 
-describe("extraction is byte-identical (acceptance 2)", () => {
+describe("extraction is byte-identical", () => {
   it(
     "every archived byte lands in the scratch dir, sha256-equal to the original — and the archive is untouched",
     { timeout: HEAVY_TIMEOUT_MS },
@@ -272,7 +271,7 @@ describe("every byte is checked against the manifest's sha256", () => {
   );
 });
 
-describe("never into a live tree (acceptance 2)", () => {
+describe("never into a live tree", () => {
   it("refuses --to under state/, the pi sessions root, inject/, archive/ — or the root — and writes nothing", async () => {
     const f = await archivedFixture();
     const sessions = join(f.root, "state", "pi-sessions");

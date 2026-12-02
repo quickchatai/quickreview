@@ -1,4 +1,4 @@
-// What a person sees of the archiver (docs/archiving.md §11): beside the
+// What a person sees of the archiver: beside the
 // `qcr status` line, the TUI board's top-bar banner and the companion's view. A reopened PR whose
 // archived files no tick or birth will restore (mode not `on`) keeps its
 // receipts UNKNOWN and its pre-close recheck claims standing — that must be

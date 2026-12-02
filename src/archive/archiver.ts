@@ -5,7 +5,7 @@ import {
 } from "./duplicatecounts.js";
 import { STORE_LABELS } from "./status.js";
 import { archivedEventTotal } from "./rows.js";
-// The closed-PR archiver (docs/archiving.md §10) — daemon
+// The closed-PR archiver — daemon
 // bookkeeping on its own timer. It never spawns pi, injects, wakes or kills a
 // session, and makes no GitHub call (root rule 9; it is not a session kind).
 //
@@ -34,10 +34,10 @@ import { archivedEventTotal } from "./rows.js";
 // A `plan` tick moves no file, no directory and no archive row; its only write
 // is anomaly bookkeeping (the live-cap alert). In mode `on` a tick, in order:
 //
-//   1. once per daemon start, CRASH RECOVERY (§7.6): stray `.partial` files
+//   1. once per daemon start, CRASH RECOVERY: stray `.partial` files
 //      in the archive dirs of PRs left `archiving`/`restoring`, and stray
 //      `.restore-partial` files at their restore targets, are deleted;
-//   2. RESTORES (§8.3) of every PR the registry no longer calls closed whose
+//   2. RESTORES of every PR the registry no longer calls closed whose
 //      row is not `restored` — never held by a drain;
 //   3. the holds;
 //   4. the DB PHASE (src/archive/dbmove.ts): the reader-less event rows
@@ -45,7 +45,7 @@ import { archivedEventTotal } from "./rows.js";
 //   5. the plan;
 //   6. the FILE PHASE: the plan's eligible PRs, oldest window first, each
 //      through `prarchive.ts` — at most `max_prs_per_tick`, no new file after
-//      `tick_budget_s`, the disk checked before every file (§7.7);
+//      `tick_budget_s`, the disk checked before every file;
 //   7. the STORES that belong to no PR: the overseer's non-current
 //      transcripts (`overseer.ts`) and pi's global session store
 //      (`piglobal.ts`), under the same budget, holds and disk checks;
@@ -387,7 +387,7 @@ export class Archiver {
   /** The worker trees' last sweep, and when it ran (ms). */
   private live: ArchiveLiveStatus | null = null;
   private liveSweptAtMs: number | null = null;
-  /** Crash recovery (§7.6) has run once this start. */
+  /** Crash recovery has run once this start. */
   private filesRecovered = false;
   /** PRs whose crash recovery failed (an unreadable archive or live dir), by
    * why: retried every tick, and their archive pass held meanwhile — one
@@ -602,7 +602,7 @@ export class Archiver {
         if (files.failure) failure = files.failure;
         else if (files.hold) return this.hold(files.hold, { planned });
         if (this.mutex.priorityWaiting()) return this.yieldToRestore(at, planned);
-        // The stores that belong to no PR: after the PRs (§10).
+        // The stores that belong to no PR: after the PRs.
         if (failure === null) {
           const hold = await this.storesPhase(at);
           if (hold) return this.hold(hold, { planned });
@@ -612,7 +612,7 @@ export class Archiver {
       // The worker trees' retention and cap: at the plan's cadence, and
       // never a reason to fail or hold a tick.
       if (failure === null) await this.livePhase(at, on, force || planned);
-      // Sealing comes last (§10), and only after a DB phase that did not fail.
+      // Sealing comes last, and only after a DB phase that did not fail.
       // It starts nothing under a hold (re-read now, the disk included) or once
       // the tick budget is spent.
       if (on && failure === null) {
@@ -652,7 +652,7 @@ export class Archiver {
     return { state: "idle", held_reason: null, planned };
   }
 
-  // ---- the operator's verbs (§11) ------------------------------------------
+  // ---- the operator's verbs ------------------------------------------------
 
   /** Is the strict mutex held right now (a tick, or a restore)? */
   busy(): boolean {
@@ -728,7 +728,7 @@ export class Archiver {
 
   /**
    * `archive-restore <pr>` — one PR's archive back to its live paths (the
-   * repair verb, §11): its transcripts and session-command payloads, verified,
+   * repair verb): its transcripts and session-command payloads, verified,
    * at their original mtimes, never over a live file. In any mode, on a
    * closed PR too (it becomes eligible again `after_days` after the restore),
    * and a failed restore is retried at once (the 6 h retry spacing binds
@@ -814,10 +814,10 @@ export class Archiver {
     };
   }
 
-  // ---- restores (§8.2–§8.4) ------------------------------------------------
+  // ---- restores ------------------------------------------------------------
 
   /**
-   * Awaited by the session manager before a PR session is born (§8.3). With
+   * Awaited by the session manager before a PR session is born. With
    * no archive row, or a `restored` one, it returns at once (a synchronous
    * read). Otherwise it starts the PR's restore (or joins the one running)
    * and waits for it — at most `restoreWaitMs` from when that restore began.
@@ -863,7 +863,7 @@ export class Archiver {
     }
   }
 
-  /** The load holds a tick's restores obey: every one but the drain (§10). */
+  /** The load holds a tick's restores obey: every one but the drain. */
   private restoreLoadHold(): ArchiveHoldReason | null {
     return loadHold({
       draining: false,
@@ -874,7 +874,7 @@ export class Archiver {
 
   /** Room for a restored file of `bytes` on the mount its `target` lands on
    * (its directory, or that directory's nearest existing ancestor), plus the
-   * headroom (§7.7): null = room; `disk_low`, or `disk_unknown` when statfs
+   * headroom: null = room; `disk_low`, or `disk_unknown` when statfs
    * failed — never a guess. */
   private async liveRoomFor(
     bytes: number,
@@ -980,7 +980,7 @@ export class Archiver {
       // first: the rest are the next tick's.
       if (this.interruption()) return;
       if (row.state === "restore_failed" && !this.restoreRetryDue(row)) continue;
-      // A drain never holds a restore (§10); a stalled loop or a starved CPU
+      // A drain never holds a restore; a stalled loop or a starved CPU
       // does — the tick's restores wait for the next tick (a birth's own
       // restore is not held: the birth is waiting on it).
       const load = this.restoreLoadHold();
@@ -1007,7 +1007,7 @@ export class Archiver {
     }
   }
 
-  /** Crash recovery (§7.6), once per daemon start before any file work: the
+  /** Crash recovery, once per daemon start before any file work: the
    * stray temporaries of PRs a crash left `archiving` or `restoring` (or a
    * restore left `restore_failed`). The archive gzips with no entry are
    * settled by the PR's next pass. A PR whose dirs cannot be read is that
@@ -1062,7 +1062,7 @@ export class Archiver {
     if (removed > 0) this.log(`archive: crash recovery removed ${removed} stray temporary file(s)`);
   }
 
-  // ---- the file phase (§7) ---------------------------------------------------
+  // ---- the file phase --------------------------------------------------------
 
   /** Why no new file may start now: stopping, a restore waiting, the tick
    * budget spent, or a hold. */
@@ -1096,7 +1096,7 @@ export class Archiver {
     };
   }
 
-  /** Room for one file of `bytes` (§7.7): the archive mount needs the file
+  /** Room for one file of `bytes`: the archive mount needs the file
    * plus the headroom, the state mount the headroom. */
   private async diskFor(bytes: number): Promise<"disk_low" | "disk_unknown" | null> {
     return this.checkDisk(bytes);
@@ -1324,7 +1324,7 @@ export class Archiver {
   }
 
   /** The rate the file work runs at: an UNKNOWN load reading runs at the
-   * minimum — one PR, half the MB/s (§10). */
+   * minimum — one PR, half the MB/s. */
   private fileRate(): { maxPrs: number; bytesPerS: number } {
     const load = this.readLoad();
     const unknown = !load || load.event_loop?.state !== "ok" || load.cpu?.state !== "measured";
@@ -1334,7 +1334,7 @@ export class Archiver {
   }
 
   /**
-   * The stores that belong to no PR (§5): the overseer's non-current
+   * The stores that belong to no PR: the overseer's non-current
    * transcripts, then pi's global store — each only when wired, under the
    * tick's budget, holds and disk checks. Returns the hold that stopped it,
    * or null. One store's I/O failure is that store's (`failed`, retried next
@@ -1520,7 +1520,7 @@ export class Archiver {
   }
 
   /**
-   * Move the reader-less event rows and the old deliveries (§9.2). A batch a
+   * Move the reader-less event rows and the old deliveries. A batch a
    * lock or a check refused deletes nothing and is REPORTED (status `db`,
    * the log); only an unexpected failure fails the tick. Returns the failure,
    * or null.
@@ -1634,7 +1634,7 @@ export class Archiver {
     );
   }
 
-  /** Seal the months whose rows can no longer arrive (§9.5). A seal the rule
+  /** Seal the months whose rows can no longer arrive. A seal the rule
    * or a check refuses is reported and retried later; only an unexpected
    * failure fails the tick. */
   private async sealPhase(): Promise<string | null> {
@@ -1712,7 +1712,7 @@ export class Archiver {
 
   /**
    * Free space on both mounts against the headroom — plus, for a file about
-   * to be archived, its size on the archive mount (§7.7); records the
+   * to be archived, its size on the archive mount; records the
    * reading. A failed statfs is UNKNOWN (a hold, never a guess). In mode `on`
    * a low reading is the `archive_disk_low` wake, once per incident (the
    * incident ends at the first reading with room for what raised it) and

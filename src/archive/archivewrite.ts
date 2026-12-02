@@ -1,7 +1,7 @@
-// What every archive writer shares about ONE archived file (docs/archiving.md
-// §7.6): the PR pass (`prarchive.ts`), the store passes (`storepass.ts`) and
-// the restore (`restore.ts`) name, record and recognise archive files by one
-// set of rules, so a change to a rule reaches every writer at once.
+// What every archive writer shares about ONE archived file: the PR pass
+// (`prarchive.ts`), the store passes (`storepass.ts`) and the restore
+// (`restore.ts`) name, record and recognise archive files by one set of
+// rules, so a change to a rule reaches every writer at once.
 //
 //   - the pass stamp and the identity fields a manifest entry records;
 //   - a fresh pass id;
@@ -60,7 +60,7 @@ export async function readSessionMeta(
   }
 }
 
-/** The archive name a legacy session-at-close copy is kept under (§7.5):
+/** The archive name a legacy session-at-close copy is kept under:
  * stamped with its record's `archived_at`, else the copy's own mtime. */
 export function legacyArchiveName(archivedAt: string | null, mtimeMs: number): string {
   const at = Date.parse(archivedAt ?? "");
@@ -150,7 +150,7 @@ export async function bytesHeld(
 }
 
 /** The archive name for a base name: itself while no entry references it,
- * else the first `.v<k>` no entry references (§7.6). */
+ * else the first `.v<k>` no entry references. */
 export function versionedName(base: string, refs: ReadonlySet<string>): string {
   if (!refs.has(base)) return base;
   for (let k = 2; ; k++) {

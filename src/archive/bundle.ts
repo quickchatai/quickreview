@@ -1,4 +1,4 @@
-// The per-pass BUNDLE (docs/archiving.md §6, §7.3): one gzip of one
+// The per-pass BUNDLE: one gzip of one
 // JSON record per small state file, `archive/pr-<n>/state-<pass>.jsonl.gz`.
 //
 //   {"path":"state/round-prompts/pr-5406-round-2.md","bytes":12345,

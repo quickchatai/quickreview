@@ -1,6 +1,6 @@
 import { STORE_LABELS, storeEntries } from "./status.js";
 import { archivedEventTotal } from "./rows.js";
-// `qcr archive status [--plan]` (docs/archiving.md §11): the
+// `qcr archive status [--plan]`: the
 // archiver's block as the daemon published it, the archive ledger, the
 // policy every `[archive]` knob sets — and, with --plan, the plan detail:
 // per-artifact counts and bytes, every held PR with its reason, the orphans.

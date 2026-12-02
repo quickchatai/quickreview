@@ -1,4 +1,4 @@
-// The evidence copier's listings, run for real (acceptance 5): the listing
+// The evidence copier's listings, run for real: the listing
 // and fetch scripts the copier sends to the VM run under `sh` here — against
 // a PR the real archiver archived (the newest-file pick over the archived
 // gzips, their mtimes kept at the originals'; the exclusion of a legacy

@@ -1,4 +1,4 @@
-// The PI-GLOBAL store (docs/archiving.md §5): pi's default global session
+// The PI-GLOBAL store: pi's default global session
 // store (`<agent dir>/sessions/`: `$PI_CODING_AGENT_DIR`, else `~/.pi/agent`,
 // the pihome volume) — older lens transcripts
 // from pass children that ran without `--session-dir`, and any interactive pi

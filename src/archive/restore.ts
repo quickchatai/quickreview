@@ -1,4 +1,4 @@
-// RESTORE (docs/archiving.md §8.2–§8.4): a reopened PR's archived
+// RESTORE: a reopened PR's archived
 // transcripts and session-command payloads back to their original paths and
 // mtimes, so the wake-receipt check (`sessions.wakeReceiptPresent`) answers
 // truthfully again.
@@ -57,7 +57,7 @@ import {
 } from "./manifest.js";
 import { archiveRow, setRestoreState } from "./rows.js";
 
-/** How long a session birth waits for its PR's restore (§8.3). */
+/** How long a session birth waits for its PR's restore. */
 export const RESTORE_WAIT_MS = 120_000;
 
 /** A failed restore is retried at most this often (by a birth or a tick). */
@@ -71,7 +71,7 @@ export interface RestoreDeps {
   bytesPerS: number;
   signal?: AbortSignal;
   log: (msg: string, extra?: unknown) => void;
-  /** Room for a file of `bytes` plus the headroom (§7.7) on the mount its
+  /** Room for a file of `bytes` plus the headroom on the mount its
    * live `target` path lands on: null = room; otherwise why not (`disk_low`,
    * `disk_unknown`). A refusal stops the restore as a failure — nothing is
    * written onto a mount short of its headroom. Absent = not checked (a
@@ -107,7 +107,7 @@ function restorable(r: SettledRecord, sessionsRel: string): boolean {
 /** A bundle's name (`state-<pass>.jsonl.gz`), as opposed to a file's gzip. */
 const isBundle = (archive: string): boolean => bundlePassOf(archive) !== null;
 
-/** Restore one PR (§8.2). Never throws for a failure it can name — the row
+/** Restore one PR. Never throws for a failure it can name — the row
  * says `restore_failed` and the result carries the error. */
 export async function restorePr(
   deps: RestoreDeps,
@@ -210,7 +210,7 @@ export async function restorePr(
         } else out.liveDiffers.push(r.source);
         continue;
       }
-      // Room on the target's mount first (§7.7, §8.4): short of it, nothing
+      // Room on the target's mount first: short of it, nothing
       // more is written and the restore is a failure (the guard stays armed).
       const room = deps.roomFor ? await deps.roomFor(r.bytes, target) : null;
       if (room !== null) {

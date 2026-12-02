@@ -1458,12 +1458,12 @@ export function parseLevers(raw: Record<string, any>): LeversConfig {
   return cfg;
 }
 
-/** The values `[archive] mode` takes (docs/archiving.md §12). */
+/** The values `[archive] mode` takes. */
 export const ARCHIVE_MODES = ["off", "plan", "on"] as const;
 export type ArchiveMode = (typeof ARCHIVE_MODES)[number];
 
 /**
- * `[archive]` (docs/archiving.md): closed-PR history out of every
+ * `[archive]`: closed-PR history out of every
  * live path into a compressed archive under `<root>/archive/`, nothing of
  * analysis value deleted. Read by `src/archive/` (the archiver's policy) and
  * `qcr archive status`.
