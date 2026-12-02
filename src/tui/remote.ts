@@ -118,9 +118,15 @@ export function statusArgv(cfg: TuiConfig): string[] {
   return stateReadArgv(cfg, "status.json");
 }
 
+/** The command prefix for a read of host-visible state: a local Compose state
+ * volume needs `docker exec`; a VM's state is host-mounted and needs none. */
+function stateExecPrefix(cfg: TuiConfig): string[] {
+  return transportOf(cfg) === "local" ? [...dockerPrefix(cfg), cfg.container] : [];
+}
+
 function stateReadArgv(cfg: TuiConfig, path: string): string[] {
   return [
-    ...(transportOf(cfg) === "local" ? [...dockerPrefix(cfg), cfg.container] : []),
+    ...stateExecPrefix(cfg),
     "cat",
     `${cfg.remote_state_dir}/${path}`,
   ];
@@ -159,7 +165,7 @@ function livePath(cfg: TuiConfig, rel: readonly string[]): string {
  * `rel` is the path under `state/live/`, e.g. `["pr-7", "r2", "main.jsonl"]`.
  */
 export function liveReadArgv(cfg: TuiConfig, rel: readonly string[], fromOffset = 0): string[] {
-  const prefix = transportOf(cfg) === "local" ? [...dockerPrefix(cfg), cfg.container] : [];
+  const prefix = stateExecPrefix(cfg);
   const path = livePath(cfg, rel);
   return fromOffset > 0
     ? [...prefix, "tail", "-c", `+${Math.floor(fromOffset) + 1}`, path]
@@ -169,7 +175,7 @@ export function liveReadArgv(cfg: TuiConfig, rel: readonly string[], fromOffset 
 /** The names in a directory under `state/live/` (`ls -1`): a PR's rounds, or a
  * round's logs. */
 export function liveListArgv(cfg: TuiConfig, rel: readonly string[]): string[] {
-  const prefix = transportOf(cfg) === "local" ? [...dockerPrefix(cfg), cfg.container] : [];
+  const prefix = stateExecPrefix(cfg);
   return [...prefix, "ls", "-1", livePath(cfg, rel)];
 }
 
