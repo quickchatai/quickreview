@@ -384,7 +384,7 @@ export function bringUpStep(opts: BringUpStepOptions = {}): OnboardingStep {
             "there is no `docker compose` where this wizard runs (inside the qcr image there never is: no docker CLI, no socket), " +
             `so nothing was started. Run these on the host, in order — the images are ${releaseImage(version)} and ${memoryImage(version)}; ` +
             `the paths in the .env are the install's default config home, so edit those two lines if yours is elsewhere:\n${commands.join("\n")}\n` +
-            "Then run this step again to confirm the stack is up.",
+            "This wizard cannot see a stack on the host, so running this step again does not turn it green: confirm there with `docker compose ps` (the daemon and memory services up).",
         });
         return { ok: false, checks };
       }
