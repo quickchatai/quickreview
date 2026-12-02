@@ -37,6 +37,7 @@
 // companion is down — or that the companion answered it is not driving — is
 // shown as interrupted, never as "no scan"; no action is offered from a value
 // that was not read.
+import { SEVERITIES } from "@quickchatai/pi-quickreview/src/severityrank.js";
 import { foldTier } from "@quickchatai/pi-quickreview/src/types.js";
 import {
   hardStopWords,
@@ -108,7 +109,7 @@ import {
 
 // ---- the model -----------------------------------------------------------------
 
-const SEVERITY_ORDER: readonly ScanSeverity[] = ["P0", "P1", "P2", "P3", "nit"];
+const SEVERITY_ORDER: readonly ScanSeverity[] = SEVERITIES;
 const STATES = FINDING_STATES;
 
 /** Text from the reviewed repository or a scan leaf (a path, a unit name, a

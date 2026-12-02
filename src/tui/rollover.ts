@@ -1009,7 +1009,18 @@ export class CompanionRollover {
       );
       return {};
     }
-    const interviewFile = this.writeInject(firstRunFileName(today), interview);
+    let interviewFile: string;
+    try {
+      interviewFile = this.writeInject(firstRunFileName(today), interview);
+    } catch (err) {
+      // Same as an unreadable template: still owed, retried on the next start.
+      if (!state.first_run_owed)
+        writeRolloverState(this.opts.statePath, { ...state, first_run_owed: today });
+      steps.push(
+        `first-run interview not queued (${errText(err)}) — still owed, retried on the next start`,
+      );
+      return {};
+    }
     steps.push(`queued first-run interview → ${interviewFile}`);
     // Mark it delivered so it fires exactly once; later starts run the normal
     // day-open. An abandoned interview resumes in conversation, never here.

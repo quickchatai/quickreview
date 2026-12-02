@@ -395,16 +395,15 @@ export class TuiMemoryStore implements HealthyMemoryStore {
     const out: MemoryEntry[] = [];
     await Promise.all(
       this.ns.map(async (n) => {
-        this.enter(n, "ls");
         let entries: MemoryEntry[] = [];
-        try {
-          entries = await n.store.read();
-        } catch (err) {
-          // The OpenViking store is total; a caller-supplied fake need not be.
-          n.gaps.push({ op: "ls", status: 0, code: "transport", message: errText(err) });
-        } finally {
-          n.busy -= 1;
-        }
+        await this.within(n, "ls", async () => {
+          try {
+            entries = await n.store.read();
+          } catch (err) {
+            // The OpenViking store is total; a caller-supplied fake need not be.
+            n.gaps.push({ op: "ls", status: 0, code: "transport", message: errText(err) });
+          }
+        });
         this.settle(n, entries.length);
         for (const e of entries) out.push({ ...e, id: nsId(n.user, e.id) });
       }),
@@ -473,13 +472,7 @@ export class TuiMemoryStore implements HealthyMemoryStore {
   }
 
   private async applyIn(n: Namespace, op: MemoryOp): Promise<MemoryWriteResult> {
-    this.enter(n, op.op);
-    let res: MemoryWriteResult;
-    try {
-      res = await n.store.apply(op);
-    } finally {
-      n.busy -= 1;
-    }
+    const res = await this.within(n, op.op, () => n.store.apply(op));
     // A write gap is real evidence about reachability — a conflict is not (the
     // client keeps 409s out of the gap channel by design).
     const fatal = n.gaps.find((g) => g.code === "no_key" || g.code === "transport");
@@ -487,6 +480,17 @@ export class TuiMemoryStore implements HealthyMemoryStore {
       n.health = { user: n.user, ok: false, reason: this.describe(n.user, fatal), unreadable: 0 };
     }
     return res;
+  }
+
+  /** Run one read or write on a namespace under the shared gap-buffer
+   * lifecycle: `enter` before, the busy count released after, however it ends. */
+  private async within<T>(n: Namespace, op: string, run: () => Promise<T>): Promise<T> {
+    this.enter(n, op);
+    try {
+      return await run();
+    } finally {
+      n.busy -= 1;
+    }
   }
 
   /** Start one operation on a namespace: the first concurrent one clears the
