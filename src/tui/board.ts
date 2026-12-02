@@ -10,7 +10,7 @@ import { fmtDuration, isAuthResult, MEMORY_OFF_NO_DOCKER } from "../memory/healt
 import { cancelCauseLabel, isLoudCancelCause, type StatusSnapshot } from "../state.js";
 import type { AlertBadge } from "./alerts.js";
 import { barHeight, paintCmdBar, type BarButton, type LiveKeys } from "./cmdbar.js";
-import { filterLabel, visiblePrs, type BoardFilter } from "./filters.js";
+import { filterLabel, isEmptyBoardFilter, visiblePrs, type BoardFilter } from "./filters.js";
 import { glyphFor, OFFERED_GLYPH, type EventLine, type SnapshotPr } from "./model.js";
 import { windowStart } from "./panes.js";
 import {
@@ -229,7 +229,7 @@ export function boardKeys(
   bar.push({ key: "I", label: "I setup" });
   const inline: string[] = [];
   if (tracked) inline.push("a");
-  if (view.boardFilter != null) inline.push("F");
+  if (!isEmptyBoardFilter(view.boardFilter)) inline.push("F");
   // A worker-hosted PR's pane is the transcript viewer: `[ ]` step its streams
   // and `< >` its rounds. They are the pane header's keys (painted there), so
   // they exist only while the selected PR's pane is the viewer.
@@ -629,7 +629,8 @@ export function reviewGuideLines(
   offered: number,
   width: number,
 ): string[] {
-  if (view.boardFilter != null || tracked > 0 || view.snapshot?.open_prs === undefined) return [];
+  if (!isEmptyBoardFilter(view.boardFilter) || tracked > 0 || view.snapshot?.open_prs === undefined)
+    return [];
   if (offered === 0)
     return [
       truncate(
@@ -1181,6 +1182,7 @@ export const HELP_LINES = [
   "a              show / hide archived (acted-on) signals",
   "A / x          accept / reject the focused rubric proposal (accept applies + auto-ratifies + commits locally)",
   "R then y       arm and confirm a revert of the focused change — a local commit only, never pushed",
+  "[ / ]          scroll the right pane (the card, then the loop below it) when it is taller than the terminal",
   "[8] scan — the whole-repo scan: units left, the unit's findings by validity tier (confirmed first; style grouped per rule) over the detail, the run on top:",
   "[ / ] · j/k    previous / next unit · select a finding",
   "p / d          promote (the companion files one ticket each; unconfirmed ones need an explicit yes) · dismiss with a reason (it becomes reviewer memory)",

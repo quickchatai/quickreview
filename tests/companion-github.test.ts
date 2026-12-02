@@ -323,10 +323,31 @@ describe('CompanionGithubToken under [github] auth = "user" — a copy of the pe
       now: () => NOW,
     });
     expect((await t.refresh()).kind).toBe("copied");
-    expect((await t.refresh()).kind).toBe("fresh");
+    expect((await t.refresh()).kind).toBe("unchanged");
     writeFileSync(join(src, "github_token"), "ghu_two");
     expect((await t.refresh()).kind).toBe("copied");
     expect(readFileSync(join(dir, TOKEN_FILE), "utf8")).toContain(`${TOKEN_VAR}=ghu_two\n`);
+  });
+
+  // A restart finds the env file already holding the person's token. That
+  // token is not down-scoped, and the time in the file is when the host
+  // re-checks, not when the token expires — the line must say neither.
+  it("an unchanged personal token, found on restart, is never called read-only or given an expiry", async () => {
+    const dir = join(tmp, "user-out-restart");
+    const src = userSecrets("ghu_person123");
+    const opts = { dir, repo: "acme/widgets", secretsDir: src, auth: "user" as const };
+    expect((await new CompanionGithubToken({ ...opts, now: () => NOW }).refresh()).kind).toBe(
+      "copied",
+    );
+    const restarted = new CompanionGithubToken({ ...opts, now: () => NOW + 60_000 });
+    const outcome = await restarted.refresh();
+    const line = tokenOutcomeLine(outcome);
+    expect(line).not.toMatch(/read-only GitHub token/);
+    expect(line).not.toMatch(/valid until/);
+    expect(line).not.toContain(new Date(NOW + REFRESH_MARGIN_MS * 2).toISOString());
+    expect(line).toMatch(/the person's own token file/);
+    expect(line).toMatch(/not down-scoped/);
+    expect(line).not.toContain("ghu_person123");
   });
 
   it("no token file is an outcome naming the refresher — never a throw, never the App's files", async () => {

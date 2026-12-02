@@ -86,6 +86,33 @@ describe("offered rows", () => {
     expect(offeredPrs(snapshot({ open_prs: undefined }))).toEqual([]);
   });
 
+  // `applyBoardFilter` and `filterLabel` read a filter with no author and no
+  // state as no filter at all; every reader that decides what the board shows
+  // or answers to must read it the same way, or an object that filters
+  // nothing hides the offered rows and the guide, and claims an `F` the
+  // board paints nowhere.
+  it.each([{}, { author: "" }, { author: "", state: "" }])(
+    "an empty filter object %j is no filter: offered rows, the guide and no F",
+    (empty) => {
+      const filtered = visiblePrs({ snapshot: snapshot(), boardFilter: empty });
+      expect(filtered.map((r) => r.number)).toEqual(
+        visiblePrs({ snapshot: snapshot(), boardFilter: null }).map((r) => r.number),
+      );
+      expect(
+        boardKeys({ snapshot: snapshot(), boardFilter: empty, selected: 0, repo: "acme/web" })
+          .inline,
+      ).not.toContain("F");
+      expect(
+        reviewGuideLines(
+          { snapshot: snapshot({ prs: [] }), boardFilter: empty, repo: "acme/web" },
+          0,
+          3,
+          80,
+        ).map(stripAnsi),
+      ).toEqual(["select a pull request (j/k), then R reviews it now"]);
+    },
+  );
+
   it("an offered row answers only R and g; a tracked row keeps its verbs and gains R", () => {
     const view = (selected: number) =>
       ({ snapshot: snapshot(), boardFilter: null, selected, repo: "acme/web" }) as never;

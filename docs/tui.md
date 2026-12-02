@@ -69,7 +69,10 @@ Three rules hold everywhere:
 - **An embedded pi surface is a terminal.** While the board's pi pane or the
   companion column holds the keyboard, every byte goes to pi — `/` commands,
   Esc, ⏎, Ctrl-C included. `Ctrl-q` is the one reserved chord and releases
-  focus, the same on both.
+  focus, the same on both. The column taking the keyboard is "any other
+  key" to a tab's armed confirmation (the feedback revert, the memory
+  retire, the deploy and power buttons): it cancels, so a confirm key typed
+  after `Ctrl-q` arms afresh rather than confirming.
 - **Drag selects, release copies.** Mouse reporting takes the terminal's own
   selection away, so the TUI gives one back: a rectangular block of exactly
   what is on screen, as plain text, into the clipboard on release. A click
@@ -216,6 +219,13 @@ deploy time or the log could not be read.
 
 ### feedback
 
+A signal's card names what the comment is about, never which side its
+author takes: a keyword (`rare`, `prompt injection`, `small impact`) is a
+topic, quoted, and RAW FEEDBACK — the comment whole — carries the
+position. Each rubric proposal shows its pitch, the first three non-blank
+lines of its PROPOSAL.md. A BOT PRs / ISSUES count with one gh list
+unread reads `N+?`, like a partial inbox.
+
 Under the loop, a LESSONS line: the lesson shadow ledger's 7-day headline
 from status.json `memory.lessons` — the `[memory] delivery`
 switch, the operator's kill switch, and the posted findings a selected
@@ -238,6 +248,7 @@ zero; a daemon that reports no tiers gets a second line that says
 | `A` | accept the focused rubric proposal — applies the patch, auto-ratifies, commits locally |
 | `x` | reject it, with a reason |
 | `R` | arm a revert of the focused change; `y` confirms — a local commit only, never pushed |
+| `[` / `]` | scroll the right pane — the signal's card, then the loop below it — when it is taller than the terminal; offered only in a direction it can move, and never past the focused proposal or change |
 
 ### scan
 

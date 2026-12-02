@@ -23,7 +23,7 @@ import {
 import { barHitKey, NO_LIVE_KEYS, registeredKeys, type LiveKeys } from "./cmdbar.js";
 import { decodeInputKey, decodeKey, type BoardKey } from "./keys.js";
 import type { Tab } from "./tabs.js";
-import { visiblePrs, type BoardFilter } from "./filters.js";
+import { isEmptyBoardFilter, visiblePrs, type BoardFilter } from "./filters.js";
 import { formatEvent, moveSelection, reselect, type EventLine } from "./model.js";
 import { TripleCtrlC } from "./chord.js";
 import { MOUSE_OFF, MOUSE_ON, MouseDecoder, hitTest, type MouseEvent, type Zone } from "./mouse.js";
@@ -93,6 +93,13 @@ export interface TabHooks {
    * keystroke. Derived from the tab's state, never a constant.
    */
   keys: (app: App) => LiveKeys;
+  /**
+   * The companion column has just taken the keyboard from this tab. A
+   * confirmation armed on "any other key cancels" is cancelled here: the
+   * keys typed next go to pi, and the tab must not wait, armed, for the
+   * operator to come back and press its confirm key meaning something else.
+   */
+  blur?: (app: App) => void;
 }
 
 export interface AppHooks {
@@ -1487,7 +1494,7 @@ export class App {
     // the keyboard, and the menu you actually wanted never opens. Seeding it
     // makes `/` behave like every other printable — focus, then reach pi.
     if (raw === "/" && this.sidebar?.available()) {
-      this.sidebar.focus(raw);
+      this.sidebarTakesKeyboard(raw);
       this.repaint();
       return;
     }
@@ -1520,7 +1527,7 @@ export class App {
       raw !== "\b" &&
       !(raw.length === 1 && this.registeredKeys().has(raw))
     ) {
-      this.sidebar.focus(raw);
+      this.sidebarTakesKeyboard(raw);
       this.repaint();
       return;
     }
@@ -1630,7 +1637,7 @@ export class App {
           return;
         }
         // F clears the board filter — the indicator promises it.
-        if (key.ch === "F" && this.tab === "board" && this.view.boardFilter != null) {
+        if (key.ch === "F" && this.tab === "board" && !isEmptyBoardFilter(this.view.boardFilter)) {
           this.setBoardFilter(null);
           break;
         }
@@ -1741,8 +1748,18 @@ export class App {
   focusCompanion(): void {
     if (!this.sidebar) return;
     if (this.view.piFocus) this.blurPiPane();
-    this.sidebar.focus();
+    this.sidebarTakesKeyboard();
     this.repaint();
+  }
+
+  /** The one way the companion column takes the keyboard from a tab: the
+   * tab hears it first (`TabHooks.blur`), so a confirmation it armed on "any
+   * other key cancels" is cancelled by the keys that now go to pi — never
+   * left waiting for the operator's return. */
+  private sidebarTakesKeyboard(seed = ""): void {
+    if (!this.sidebar?.available()) return;
+    this.tabHooks()?.blur?.(this);
+    this.sidebar.focus(seed);
   }
 
   /**

@@ -43,6 +43,7 @@ import {
 import type { DrainCommandOutcome } from "../src/tui/deploy-drain.js";
 import { configDrift, configDriftText, parseConfigFingerprint } from "../src/tui/confighome.js";
 import type { RemoteResult } from "../src/tui/remote.js";
+import { CompanionSidebar } from "../src/tui/sidebar.js";
 import { HEAVY_TIMEOUT_MS } from "./helpers/suite-timeouts.js";
 
 const ok = (stdout: string): RemoteResult => ({ ok: true, stdout, stderr: "", code: 0 });
@@ -1419,6 +1420,52 @@ describe("deploy tab keys", () => {
     expect(loads).toBe(2);
     streams.type("1");
     expect(app.tab).toBe("board");
+    app.quit();
+    await run;
+  });
+
+  // The armed line says "any other key cancels": a key the companion column
+  // takes is another key, so the second D must not be inside the window.
+  it("D then handing the keyboard to the companion disarms — the next D only arms", async () => {
+    const streams = fakeStreams();
+    const app = new App(TUI_DEFAULTS, async () => ok(""), streams.out, streams.input);
+    let deploys = 0;
+    app.hooks.deployRun = (_a, _id, _v, _onData, onExit) => {
+      deploys++;
+      onExit(0);
+      return { kill: () => {} };
+    };
+    const st = installDeployHooks(
+      app,
+      {
+        load: async () => ({
+          dirty: [],
+          plan: [],
+          head: "abc1234",
+          layout: "release" as const,
+          version: "1.2.3",
+        }),
+      },
+      () => 1000,
+      quietDrain(),
+    );
+    app.sidebar = new CompanionSidebar({ container_name: "c", session: "s" }, async () => ok(""), {
+      available: () => true,
+    });
+    const run = app.run();
+    streams.type("5");
+    await new Promise((r) => setTimeout(r, 0));
+    streams.type("D");
+    expect(st.armedAt).toBe(1000);
+    streams.type("/");
+    expect(app.sidebar.focused).toBe(true);
+    expect(st.armedAt).toBeUndefined();
+    streams.type("\x11"); // Ctrl-q: back on the tab
+    streams.type("D");
+    await settle();
+    expect(deploys).toBe(0);
+    expect(st.armedAt).toBe(1000); // armed afresh, not confirmed
+    app.sidebar.stop();
     app.quit();
     await run;
   });

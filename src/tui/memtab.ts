@@ -475,6 +475,12 @@ export function installMemoryTab(app: App, store: LearningStore): MemoryTabState
 
   app.hooks.tabs.memory = {
     keys: () => memoryKeys(store, st),
+    // The companion took the keyboard: a pending retire is "any other key".
+    blur: (theApp) => {
+      if (st.confirmRetire === undefined) return;
+      st.confirmRetire = undefined;
+      theApp.repaint();
+    },
     screen: (theApp, cols, rows) => {
       store.ensureMemory();
       const frame = renderMemoryTab(store, st, theApp.view.dryRun, cols, rows);

@@ -1902,6 +1902,7 @@ export function installDeployHooks(
     }
   };
 
-  app.hooks.tabs.deploy = { screen, click, key: onKey, keys: () => deployKeys(st) };
+  // The companion taking the keyboard is "any other key": it disarms.
+  app.hooks.tabs.deploy = { screen, click, key: onKey, keys: () => deployKeys(st), blur: disarm };
   return st;
 }

@@ -23,6 +23,7 @@ import {
   pinnedOverrun,
 } from "../src/tui/memtab.js";
 import { displayWidth, stripAnsi } from "../src/tui/paint.js";
+import { CompanionSidebar } from "../src/tui/sidebar.js";
 import { FakeMemory, SAMPLE, learningRig, settle, type Rig } from "./helpers/tui-rig.js";
 
 const screenOf = (rig: Rig, cols = 110, rows = 30): string =>
@@ -220,6 +221,27 @@ describe("management verbs", () => {
     await settle();
     expect(rig.mem.applied).toHaveLength(1);
     expect(rig.mem.applied[0]).toMatchObject({ op: "retire" });
+  });
+
+  // A key the companion column takes is another key: a retire must not wait,
+  // armed, for the operator to come back and type `x` for something else.
+  it("handing the keyboard to the companion disarms a pending retire", async () => {
+    const rig = await loaded();
+    rig.app.sidebar = new CompanionSidebar(
+      { container_name: "c", session: "s" },
+      () => Promise.resolve({ ok: true, stdout: "", stderr: "", code: 0 }),
+      { available: () => true },
+    );
+    key(rig, { kind: "char", ch: "x" });
+    expect(rig.learning.memory.confirmRetire).toBeDefined();
+    rig.app.pressKey("/");
+    expect(rig.app.sidebar.focused).toBe(true);
+    expect(rig.learning.memory.confirmRetire).toBeUndefined();
+    rig.app.pressKey("\x11"); // Ctrl-q: back on the tab
+    key(rig, { kind: "char", ch: "x" });
+    await settle();
+    expect(rig.mem.applied).toHaveLength(0); // armed again, not retired
+    rig.app.sidebar.stop();
   });
 
   it("any other key disarms a pending retire", async () => {
