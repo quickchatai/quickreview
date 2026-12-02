@@ -75,14 +75,16 @@ export interface ProcView {
   /** Undefined when no such process exists, or only a zombie does. */
   identity(pid: number): ProcIdentity | undefined;
   /** The live processes of a group, with their start times. */
-  members(pgid: number): Array<{ pid: number; start: string }>;
+  members(pgid: number): Array<{ pid: number; start: string; sid?: number }>;
   bootId(): string;
 }
 
 /** `/proc/<pid>/stat` after its closing paren: field 3 is `rest[0]`, so field n
  * is `rest[n - 3]`. The command name (field 2) may hold spaces and parens, which
  * is why the split is after the LAST `)`. */
-export function parseStat(raw: string): { state: string; pgid: number; start: string } | undefined {
+export function parseStat(
+  raw: string,
+): { state: string; pgid: number; sid: number; start: string } | undefined {
   const close = raw.lastIndexOf(")");
   if (close < 0) return undefined;
   const rest = raw
@@ -90,10 +92,17 @@ export function parseStat(raw: string): { state: string; pgid: number; start: st
     .trim()
     .split(/\s+/);
   const pgid = Number(rest[2]);
+  const sid = Number(rest[3]);
   const start = rest[19];
-  if (!rest[0] || !Number.isInteger(pgid) || start === undefined || !/^\d+$/.test(start))
+  if (
+    !rest[0] ||
+    !Number.isInteger(pgid) ||
+    !Number.isInteger(sid) ||
+    start === undefined ||
+    !/^\d+$/.test(start)
+  )
     return undefined;
-  return { state: rest[0], pgid, start };
+  return { state: rest[0], pgid, sid, start };
 }
 
 function readStat(pid: number): ReturnType<typeof parseStat> {
@@ -142,7 +151,7 @@ export const realProc: ProcView = {
       : { start: s.start, pgid: s.pgid };
   },
   members(pgid) {
-    const out: Array<{ pid: number; start: string }> = [];
+    const out: Array<{ pid: number; start: string; sid?: number }> = [];
     let names: string[];
     try {
       names = readdirSync("/proc");
@@ -153,7 +162,7 @@ export const realProc: ProcView = {
       if (!/^\d+$/.test(name)) continue;
       const s = readStat(Number(name));
       if (s !== undefined && s.pgid === pgid && s.state !== "Z" && s.state !== "X")
-        out.push({ pid: Number(name), start: s.start });
+        out.push({ pid: Number(name), start: s.start, sid: s.sid });
     }
     return out;
   },
@@ -192,10 +201,18 @@ export function judgeLease(lease: WorkerLease, proc: ProcView = realProc): Lease
   if (leader === undefined) {
     // The leader is gone; its tool children may not be. They are told apart from
     // a stranger that took the pgid number by their start time: none can predate
-    // the leader that made the group.
+    // the leader that made the group, and by the session the leader opened.
     const pids = proc
       .members(lease.pgid)
-      .filter((m) => ticks(m.start) >= ticks(lease.start_time!))
+      .filter(
+        // A worker is spawned detached (its own session, id = its pid = its
+        // group), so everything left of its group still names that session. A
+        // stranger that took the group number after the group emptied started
+        // later too, but in a session of its own.
+        (m) =>
+          ticks(m.start) >= ticks(lease.start_time!) &&
+          (m.sid === undefined || m.sid === lease.pgid),
+      )
       .map((m) => m.pid);
     return pids.length > 0 ? { kind: "members", pids } : { kind: "dead" };
   }
