@@ -14,7 +14,9 @@ export type InstallKind =
   | { kind: "image" }
   | { kind: "checkout"; root: string }
   | { kind: "global"; installer: Installer; root: string }
-  | { kind: "local"; installer: Installer; root: string };
+  /** `project`: the project the package is a dependency of, where its
+   * update runs (the dir above the outermost `node_modules/`). */
+  | { kind: "local"; installer: Installer; root: string; project: string };
 
 /** Where this qcr's package sits, and who put it there. The path decides
  * first (pnpm's and bun's global stores are recognisable); otherwise the user
@@ -46,5 +48,14 @@ export function detectInstall(
     /\/\.bun\/install\/global\//.test(p) ||
     /\/npm\/node_modules\//i.test(p) ||
     (env["npm_config_global"] ?? "") === "true";
-  return { kind: global ? "global" : "local", installer, root: pkgRoot };
+  if (global) return { kind: "global", installer, root: pkgRoot };
+  // The outermost node_modules is the project's own: a nested dependency's
+  // and pnpm's store (`node_modules/.pnpm/…/node_modules/`) sit inside it.
+  const above = parts.slice(0, parts.indexOf("node_modules")).join("/");
+  return {
+    kind: "local",
+    installer,
+    root: pkgRoot,
+    project: pkgRoot.slice(0, above.length) || "/",
+  };
 }

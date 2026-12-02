@@ -72,9 +72,26 @@ function fakeDeps(o: {
     out: (l) => out.push(l),
     err: (l) => err.push(l),
     execPath: "/usr/bin/node",
-    holdLogin: o.holdLogin ?? (() => Promise.resolve({ ok: true, held: false, release: () => {} })),
+    holdLogin:
+      o.holdLogin ??
+      (() =>
+        Promise.resolve({
+          ok: true,
+          held: false,
+          release: () => {},
+          resumed: () => Promise.resolve(true),
+        })),
   };
   return { deps, ran, out, err };
+}
+
+/** A login store in `agentDir` holding `providers` (no token worth the name). */
+function storeLogins(agentDir: string, providers: readonly string[]): void {
+  mkdirSync(agentDir, { recursive: true });
+  writeFileSync(
+    join(agentDir, "auth.json"),
+    JSON.stringify(Object.fromEntries(providers.map((p) => [p, { type: "oauth", expires: 1 }]))),
+  );
 }
 
 describe("the bin's routes", () => {
@@ -261,7 +278,12 @@ describe("qcr login", () => {
       env: { PATH: join(tmp, "no-tmux"), HOME: home },
       holdLogin: (dir) => {
         order.push(`hold ${dir}`);
-        return Promise.resolve({ ok: true, held: true, release: () => order.push("release") });
+        return Promise.resolve({
+          ok: true,
+          held: true,
+          release: () => order.push("release"),
+          resumed: () => Promise.resolve(true),
+        });
       },
       onRun: () => {
         order.push("pi");
@@ -283,7 +305,12 @@ describe("qcr login", () => {
       env: { PATH: join(tmp, "no-tmux"), HOME: join(tmp, "renew-home") },
       holdLogin: () => {
         const renew = setInterval(() => (renewals += 1), 5);
-        return Promise.resolve({ ok: true, held: true, release: () => clearInterval(renew) });
+        return Promise.resolve({
+          ok: true,
+          held: true,
+          release: () => clearInterval(renew),
+          resumed: () => Promise.resolve(true),
+        });
       },
       openMs: 100,
     });
@@ -327,6 +354,84 @@ describe("qcr login", () => {
     expect(f.ran[0]!.args[1]).toContain("@earendil-works/pi-coding-agent/dist/bundle/cli.js");
     expect(f.ran[0]!.args[1]).toMatch(/\/login anthropic/);
     expect(f.ran[0]!.env?.["TMUX"]).toBeUndefined();
+  });
+
+  // MUTATION: drop the named-provider check from runLogin (src/npmverbs.ts)
+  // — `qcr login anthropic` quit with only an openai-codex login in the store
+  // says "pi holds logins for openai-codex" and exits 0, and this fails.
+  it("a named provider's login is what succeeds: another provider's in the store is not it", async () => {
+    const home = join(tmp, "named-home");
+    const agentDir = join(home, ".pi", "agent");
+    storeLogins(agentDir, ["openai-codex"]);
+    const f = fakeDeps({ env: { PATH: join(tmp, "no-tmux"), HOME: home } });
+    expect(await cmdLogin(["anthropic"], f.deps)).toBe(1);
+    expect(f.err.join("\n")).toMatch(/pi holds no anthropic login/);
+    expect(f.err.join("\n")).toMatch(/openai-codex/);
+    expect(f.out.join("\n")).not.toMatch(/pi holds logins for/);
+    // the provider asked for, once pi holds it (pi matches a name in any case)
+    const g = fakeDeps({
+      env: { PATH: join(tmp, "no-tmux"), HOME: home },
+      onRun: () => {
+        storeLogins(agentDir, ["openai-codex", "anthropic"]);
+        return 0;
+      },
+    });
+    expect(await cmdLogin(["Anthropic"], g.deps)).toBe(0);
+    expect(g.out.join("\n")).toMatch(/logged in to anthropic/);
+  });
+
+  // MUTATION: map a signalled child (status null) to 0 again in runLogin —
+  // a pi killed mid-login reports the earlier login as this one's success,
+  // and this fails.
+  it("a pi stopped by a signal is no login, whatever an earlier login left in the store", async () => {
+    const home = join(tmp, "signalled-home");
+    storeLogins(join(home, ".pi", "agent"), ["anthropic"]);
+    const f = fakeDeps({ env: { PATH: join(tmp, "no-tmux"), HOME: home }, onRun: () => null });
+    expect(await cmdLogin([], f.deps)).toBe(1);
+    expect(f.err.join("\n")).toMatch(/pi was stopped before it quit/);
+    expect(f.out.join("\n")).not.toMatch(/pi holds logins for|logged in to/);
+  });
+
+  // MUTATION: say the route inside cmdLogin's hold again (before release, or
+  // without waiting for `resumed`) — the route is judged while the refresher's
+  // status says it is paused, as if nothing renewed the login, and this fails.
+  it("says the route only once the refresher is released and has resumed", async () => {
+    const order: string[] = [];
+    const home = join(tmp, "route-home");
+    const agentDir = join(home, ".pi", "agent");
+    let resumes = true;
+    const f = fakeDeps({
+      env: { PATH: join(tmp, "no-tmux"), HOME: home },
+      holdLogin: () =>
+        Promise.resolve({
+          ok: true,
+          held: true,
+          release: () => order.push("release"),
+          resumed: () => {
+            order.push("resumed");
+            return Promise.resolve(resumes);
+          },
+        }),
+      onRun: () => {
+        storeLogins(agentDir, ["anthropic"]);
+        return 0;
+      },
+    });
+    f.deps.routeLines = () => {
+      order.push("route");
+      return Promise.resolve(["model: anthropic/x"]);
+    };
+    expect(await cmdLogin([], f.deps)).toBe(0);
+    expect(order).toEqual(["release", "resumed", "route"]);
+    expect(f.out.at(-1)).toBe("model: anthropic/x");
+    // a refresher that has not resumed: the route is not judged at all
+    order.length = 0;
+    resumes = false;
+    const said: string[] = [];
+    const g = { ...f.deps, out: (l: string) => said.push(l) };
+    expect(await cmdLogin([], g)).toBe(0);
+    expect(order).toEqual(["release", "resumed"]);
+    expect(said.at(-1)).toMatch(/has not resumed yet.*`qcr model`/);
   });
 });
 
@@ -399,6 +504,29 @@ describe("qcr update", () => {
     expect(cmdUpdate([], local.deps)).toBe(1);
     expect(local.err.join("\n")).toMatch(/dependency of a project/);
     expect([...co.ran, ...local.ran]).toEqual([]);
+  });
+
+  // MUTATION: name `install.root` in cmdUpdate's local line again — the
+  // person is sent into node_modules/@quickchatai/quickreview to run the
+  // update, and this fails.
+  it("names the project a local install belongs to, never the dependency's own dir", () => {
+    const at = (pkgRoot: string, env: Record<string, string> = {}): string => {
+      const f = fakeDeps({ pkgRoot, env });
+      expect(cmdUpdate([], f.deps)).toBe(1);
+      return f.err.join("\n");
+    };
+    const npm = at("/work/app/node_modules/@quickchatai/quickreview");
+    expect(npm).toContain("update it there (in /work/app)");
+    expect(npm).not.toContain("node_modules");
+    // pnpm's store sits inside the project's node_modules too
+    const pnpm = at(
+      "/work/app/node_modules/.pnpm/@quickchatai+quickreview@1.7.1/node_modules/@quickchatai/quickreview",
+    );
+    expect(pnpm).toContain("update it there (in /work/app)");
+    expect(pnpm).toContain("pnpm add @quickchatai/quickreview@latest");
+    expect(
+      detectInstall("/work/app/node_modules/dep/node_modules/@quickchatai/quickreview", {}),
+    ).toMatchObject({ kind: "local", project: "/work/app" });
   });
 });
 

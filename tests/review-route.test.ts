@@ -854,7 +854,13 @@ describe("qcr login: the help and the route line", () => {
       out: (l) => out.push(l),
       err: (l) => err.push(l),
       execPath: "node",
-      holdLogin: () => Promise.resolve({ ok: true, held: false, release: () => {} }),
+      holdLogin: () =>
+        Promise.resolve({
+          ok: true,
+          held: false,
+          release: () => {},
+          resumed: () => Promise.resolve(true),
+        }),
       ...(routeLines ? { routeLines } : {}),
     };
     return { deps, out, err, home };

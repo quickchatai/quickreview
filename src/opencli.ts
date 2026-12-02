@@ -36,6 +36,8 @@ import { GITHUB_TOKEN_ENVS } from "@quickchatai/pi-quickreview/src/envstrip.js";
 import { LOGIN_SOURCE_ENV } from "@quickchatai/pi-quickreview/src/engine/toolfence.js";
 import { enclosingCheckout } from "@quickchatai/pi-quickreview/src/reviewhost.js";
 import {
+  LENS_SESSIONS_DIR,
+  MAIN_SESSION_DIR,
   hasSessions,
   lensAgentsOf,
   lensSessionsOf,
@@ -358,6 +360,21 @@ function pickLens(roundDir: string, lens: string): LensSessionRef | string {
   return `no lens session ${lens}${prefixed.length > 1 ? " (more than one id starts with it)" : ""}; this run kept: ${all.map(label).join(", ")}`;
 }
 
+/** What a session file opened by path is, from where it sits: a lens pass's
+ * (`<round>/lens-sessions/<id>/`) is that lens pass, a leaf; a main session's
+ * (`<round>/session/`) belongs to its round, whose record and ledger sit
+ * beside `session/`; any other file is a main session in its own dir. */
+function sessionFileIn(
+  file: string,
+): Pick<Extract<Found, { ok: true }>, "kind" | "id" | "roundDir"> {
+  const dir = dirname(file);
+  const parent = dirname(dir);
+  if (basename(parent) === LENS_SESSIONS_DIR)
+    return { kind: "lens", id: basename(dir), roundDir: dirname(parent) };
+  if (basename(dir) === MAIN_SESSION_DIR) return { kind: "main", id: null, roundDir: parent };
+  return { kind: "main", id: null, roundDir: dir };
+}
+
 /** Which session JSONL `arg` and `lens` name. */
 export function findSession(
   arg: string | undefined,
@@ -366,12 +383,12 @@ export function findSession(
 ): Found {
   if (lens !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(lens))
     return fail("--lens needs a lens id or an agent name");
-  // A session file is opened as it is.
+  // A session file is opened as it is, as what its place in a round makes it.
   if (arg !== undefined && arg.endsWith(".jsonl")) {
     const file = resolve(deps.cwd, arg);
     if (!existsSync(file) || isDir(file)) return fail(`no session file ${arg}`);
     if (lens !== undefined) return fail("--lens goes with a run, not with a session file");
-    return { ok: true, file, kind: "main", id: null, roundDir: dirname(file) };
+    return { ok: true, file, ...sessionFileIn(file) };
   }
   let runs: string[];
   if (arg === undefined) runs = knownRuns(deps);
@@ -387,7 +404,8 @@ export function findSession(
     runs = bare.length > 0 ? bare : isDir(resolve(deps.cwd, arg)) ? [resolve(deps.cwd, arg)] : [];
   } else runs = [];
   let run = runs.find((r) => roundDirsOf(r).length > 0);
-  let roundDir = run === undefined ? undefined : roundDirsOf(run)[0];
+  const rounds = run === undefined ? [] : roundDirsOf(run);
+  let roundDir = rounds[0];
   // An extracted archive that kept only the main transcript has no worker round.
   if (run === undefined && lens === undefined) {
     run = runs.find((r) => extractedMainOf(r) !== null);
@@ -400,9 +418,12 @@ export function findSession(
         : `no run ${arg} kept a session to open (a run dir holds session/ or lens-sessions/)`,
     );
   if (lens !== undefined) {
-    const picked = pickLens(roundDir, lens);
+    // A lens run id names one pass wherever it ran: every round the run kept
+    // is looked in. A name or a prefix picks from the newest round.
+    const at = rounds.find((d) => lensSessionsOf(d).some((r) => r.id === lens)) ?? roundDir;
+    const picked = pickLens(at, lens);
     if (typeof picked === "string") return fail(picked);
-    return { ok: true, file: picked.file, kind: "lens", id: picked.id, roundDir };
+    return { ok: true, file: picked.file, kind: "lens", id: picked.id, roundDir: at };
   }
   // An extracted archive keeps the PR's main session as a transcript, not in the round.
   const main =
@@ -421,6 +442,16 @@ export function findSession(
     );
   }
   return { ok: true, file: main, kind: "main", id: null, roundDir };
+}
+
+/** The round's record, minus a worktree that is no longer there: a local
+ * review removes its tree when it ends, and a path published after that names
+ * nothing the round read (or, later, something it never read). */
+function withoutGoneWorktree(meta: OpenMeta | null): OpenMeta | null {
+  const tree = meta?.env["QCR_WORKTREE"];
+  if (meta === null || tree === undefined || isDir(tree)) return meta;
+  const { QCR_WORKTREE: _gone, ...env } = meta.env;
+  return { ...meta, env };
 }
 
 // ---- the verb ------------------------------------------------------------------------
@@ -494,7 +525,7 @@ export async function runOpen(
       ? MAIN_OPEN_EXTENSIONS
       : LENS_OPEN_EXTENSIONS;
   const extensions = names.map((n) => extensionFile(deps.root, n));
-  const meta = readOpenMeta(found.roundDir);
+  const meta = withoutGoneWorktree(readOpenMeta(found.roundDir));
   const bin = deps.piBin ?? piCliPath();
   // Writing into a round that recorded how it ran keeps its ledger and lens
   // sessions where they are; a fork (or a bare file) works on a copy.
@@ -579,12 +610,54 @@ export async function runOpen(
   }
 }
 
+/**
+ * The terminal side's `prepare` (`prepareOpen`, over `dirs`): a private agent
+ * dir holding a refresh-blanked copy of the login in `srcAgentDir`, and the
+ * cwd, over the config `qcr review` runs on (src/reviewcli.ts): the install's
+ * config, or the shipped defaults when it has none, so an install with no
+ * config of its own opens what it reviewed. The config is read when an open
+ * is prepared, never for `--print` or `--help`.
+ */
+export async function openPrepare(o: {
+  root: string;
+  srcAgentDir: string;
+  env: NodeJS.ProcessEnv;
+}): Promise<OpenDeps["prepare"]> {
+  const [{ homeProfilePlaces, loadOneShotConfig }, { contextFrom }, { prepareHostRun }] =
+    await Promise.all([
+      import("./homes.js"),
+      import("@quickchatai/pi-quickreview/src/engine/context.js"),
+      import("./hostroute.js"),
+    ]);
+  const { root, srcAgentDir, env } = o;
+  return ({ roundDir, copyRound, dirs }) =>
+    prepareOpen({
+      roundDir,
+      copyRound,
+      dirs,
+      host: ({ agentDir, cwd }) => {
+        const loaded = loadOneShotConfig({ root, env, secretsOverride: env["QC_SECRETS_DIR"] });
+        const { cfg } = contextFrom(root, loaded, loaded.cfg.review.profile, "", {
+          homes: homeProfilePlaces(env),
+        });
+        // An open lasts as long as someone looks: 30 minutes of login at least.
+        return prepareHostRun({
+          root,
+          srcAgentDir,
+          agentDir,
+          cwd,
+          cfg,
+          needMs: 30 * 60_000,
+          checkouts: [],
+        });
+      },
+    });
+}
+
 /** The terminal side: the real state home, config, login and pi. */
 export async function cmdOpen(rest: string[], json: boolean): Promise<number> {
   const { sandboxRoot, loadConfig } = await import("./config.js");
   const { stateHome } = await import("./install.js");
-  const { contextFor } = await import("./reviewcontext.js");
-  const { prepareHostRun } = await import("./hostroute.js");
   const { homedir } = await import("node:os");
   const { spawn } = await import("node:child_process");
   const { scanTranscriptsDir } = await import("./scanenv.js");
@@ -625,26 +698,7 @@ export async function cmdOpen(rest: string[], json: boolean): Promise<number> {
     instance: String(process.pid),
     // A round inside a git checkout opens from here instead (openScratchDirs).
     scratchAway: join(home, "open"),
-    prepare: ({ roundDir, copyRound, dirs }) =>
-      prepareOpen({
-        roundDir,
-        copyRound,
-        dirs,
-        host: ({ agentDir, cwd }) => {
-          const cfg0 = loadConfig();
-          const { cfg } = contextFor(root, cfg0.review.profile);
-          // An open lasts as long as someone looks: 30 minutes of login at least.
-          return prepareHostRun({
-            root,
-            srcAgentDir,
-            agentDir,
-            cwd,
-            cfg,
-            needMs: 30 * 60_000,
-            checkouts: [],
-          });
-        },
-      }),
+    prepare: await openPrepare({ root, srcAgentDir, env: process.env }),
     spawn: (cmd) =>
       new Promise<number>((resolveExit) => {
         const child = spawn(cmd.bin, cmd.args, { cwd: cmd.cwd, env: cmd.env, stdio: "inherit" });
