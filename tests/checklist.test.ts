@@ -30,7 +30,12 @@ import { verifySignature } from "../src/webhook.js";
 // Static, not `await import()` inside the tests: cliops pulls in a large
 // graph, and a mid-test import puts its transform on the test's clock — the
 // one step that stretches without bound when the machine is loaded.
-import { derivedQueueOf, manualQueueOf, stalenessSimulation } from "../src/cliops.js";
+import {
+  derivedQueueOf,
+  manualQueueOf,
+  stalenessSimulation,
+  untriggeredQueueOf,
+} from "../src/cliops.js";
 import { parseConfig } from "../src/config.js";
 import type { PrRef } from "../src/github.js";
 import {
@@ -321,6 +326,80 @@ describe("② derived queue (selfscan)", () => {
       expect(derived).toEqual(dryRun ? [10, 14] : [10, 14, 15]);
     });
   }
+});
+
+// Work no label or team request produced — `[github] trigger = "all"`, a
+// CI-green retry, a staleness recheck, a pushed-head successor, review-now —
+// is owed and queued, and no trigger search lists it: never "extra". A row
+// the store holds a label on, or never observed, still is.
+// MUTATION: drop untriggeredQueue from the probe's diff — this fails.
+describe("② queue work no trigger search lists", () => {
+  for (const dryRun of [true, false]) {
+    it(
+      `a reconcile pass under trigger = "all" queues work the probe accepts (${dryRun ? "dry-run" : "live"})`,
+      { timeout: HEAVY_TIMEOUT_MS },
+      async () => {
+        const store = new StateStore(":memory:");
+        const runCfg = {
+          ...checklistCfg,
+          dry_run: dryRun,
+          github: { ...checklistCfg.github, trigger: "all" as const },
+        };
+        const open = [openRef(20, "h20"), openRef(21, "h21")];
+        const label = [hit(21)];
+        const adapter: ReconcileAdapter = {
+          searchLabelTriggered: async () => label,
+          searchTeamTriggered: async () => [],
+          listOpenPrs: async () => open,
+          getPr: async (n) => open.find((r) => r.number === n) ?? openRef(n, `h${n}`, "closed"),
+          listBotReviewComments: async () => [],
+        };
+        const hooks: SessionHooks = {
+          async dispatchRound() {},
+          async inject() {},
+          async archiveAndClose() {},
+        };
+        await reconcileOnce({ cfg: runCfg, store, adapter, hooks });
+        const derived = derivedQueueOf(store.allPrs(), dryRun);
+        expect(derived).toEqual([20, 21]);
+        expect(untriggeredQueueOf(store.allPrs(), dryRun, store)).toEqual([20]);
+        const r = await probeQueueDiff({
+          labelTriggered: async () => manualQueueOf(label, "label", dryRun, BOT, store),
+          teamTriggered: async () => [],
+          derivedQueue: () => derived,
+          untriggeredQueue: () => untriggeredQueueOf(store.allPrs(), dryRun, store),
+        });
+        expect(r.pass, r.detail).toBe(true);
+        expect(r.detail).toContain("queued-otherwise=[20]");
+        expect(r.detail).not.toContain("extra=");
+      },
+    );
+  }
+
+  it("a queued row the store holds a label on, or never observed, is still extra", async () => {
+    const store = new StateStore(":memory:");
+    seedPr(store, 30, "queued", "h30"); // label still recorded present
+    store.observeTriggerLevel(30, "label", true);
+    store.observeTriggerLevel(30, "team_request", false);
+    seedPr(store, 31, "queued", "h31"); // no level observed: unknown, never absence
+    seedPr(store, 32, "queued", "h32"); // both observed absent: queued otherwise
+    store.observeTriggerLevel(32, "label", false);
+    store.observeTriggerLevel(32, "team_request", false);
+    expect(untriggeredQueueOf(store.allPrs(), false, store)).toEqual([32]);
+    const r = await probeQueueDiff({
+      labelTriggered: async () => [],
+      teamTriggered: async () => [],
+      derivedQueue: () => derivedQueueOf(store.allPrs(), false),
+      untriggeredQueue: () => untriggeredQueueOf(store.allPrs(), false, store),
+    });
+    expect(r.pass).toBe(false);
+    expect(r.detail).toContain("extra=[30,31]");
+    expect(r.detail).toContain("queued-otherwise=[32]");
+  });
+
+  it("a row both searches list is never set aside as queued otherwise", () => {
+    expect(diffQueues([5], [5, 6], [5, 6])).toMatchObject({ extra: [], otherwise: [6] });
+  });
 });
 
 const BOT = "example-review[bot]";

@@ -182,6 +182,23 @@ export function derivedQueueOf(
     .map((r) => r.number);
 }
 
+/** ② The derived rows no label or team request produced: owed work the
+ * store has observed BOTH trigger levels absent on — queued by `[github]
+ * trigger = "all"`, a CI-green retry, a staleness recheck, a pushed-head
+ * successor or `qcr review-now`. No trigger search lists them, so the probe
+ * never counts them as extra. A level the store never observed is unknown,
+ * never absence: such a row stays in the comparison. */
+export function untriggeredQueueOf(
+  rows: ReadonlyArray<{ number: number; state: string }>,
+  dryRun: boolean,
+  store: Pick<StateStore, "triggerLevel">,
+): number[] {
+  return derivedQueueOf(rows, dryRun).filter(
+    (pr) =>
+      store.triggerLevel(pr, "label") === false && store.triggerLevel(pr, "team_request") === false,
+  );
+}
+
 /** What the manual side reads to judge a search hit the way reconcile does. */
 export type TriggerEligibilityStore = Pick<
   StateStore,
@@ -273,6 +290,7 @@ export async function cmdChecklist(parts?: ProductionParts): Promise<number> {
           store,
         ),
       derivedQueue: () => derivedQueueOf(store.allPrs(), cfg.dry_run),
+      untriggeredQueue: () => untriggeredQueueOf(store.allPrs(), cfg.dry_run, store),
     },
     staleness: stalenessSimulation(cfg),
     pingPong: pingPongSimulation(cfg, root),
