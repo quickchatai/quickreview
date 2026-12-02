@@ -22,7 +22,8 @@
 # no network).
 #
 # Nothing here touches the VM, GitHub, or the persistent companion state: a
-# throwaway container, a temp image tag and temp dirs, all removed on exit.
+# throwaway container and temp dirs, removed on exit; the temp image tag is kept
+# (a rebuild reuses its layer cache; `docker rmi qcr-companion-e2e` drops it).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
