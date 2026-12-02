@@ -1462,6 +1462,24 @@ describe("head_moved outcome — a guard-5 refusal lands cheaply, session surviv
     expect(existsSync(join(dir, "pr-340-round-1.json"))).toBe(false);
   });
 
+  // MUTATION: remove the label unconditionally after the requeue — the label
+  // the already-running replacement added comes off.
+  it("a replacement that is already running keeps the in-progress label the requeue's cleanup would remove", async () => {
+    reviewingRound(341, "fresh-head");
+    const { hooks } = hooksWith(true);
+    // The replacement round starts while the requeue is still being announced.
+    inboxWriters.set(hooks, async (msg) => {
+      if (msg.startsWith("SELF-REQUEUE (recovery)"))
+        store.startRound(341, "first", ["pass-baseline"], baseCfg.daemon.round_deadline_min);
+    });
+    headMovedFile(341, 1);
+
+    await watcher(hooks).sweep();
+
+    expect(store.hasRunningRound(341)).toBe(true);
+    expect(adapter.calls.some((c) => c.startsWith("removeLabel:341"))).toBe(false);
+  });
+
   // MUTATION: drop apply's cancelled-round guard and the head_moved replay
   // check — the replay opens FAILED_LOUD debt over the queued replacement.
   it("a replay of a handled head_moved file is inert: no failure, the requeue stands", async () => {

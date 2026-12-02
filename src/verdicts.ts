@@ -1906,6 +1906,16 @@ export class VerdictWatcher {
     return row !== undefined && (row.posted_at !== null || row.gh_review_id !== null);
   }
 
+  /** The in-progress label comes off a requeued PR — unless its replacement
+   * round is already running: dispatch adds the label as that round starts,
+   * and this removal, awaited after the requeue, would take off the label the
+   * replacement just put on. */
+  private async removeInProgressUnlessRunning(pr: number): Promise<void> {
+    if (this.deps.store.hasRunningRound(pr)) return;
+    const label = this.deps.cfg.github.in_progress_label;
+    await this.safe(() => this.deps.adapter.removeLabel(pr, label), `remove ${label} on #${pr}`);
+  }
+
   /** This round has a delivery its own outbox will process: a pending job in
    * live mode for this repo. A pending dry-run snapshot (left over a flip to
    * live) or another repo's job is never delivered, so a watcher that waited
@@ -2399,10 +2409,7 @@ export class VerdictWatcher {
         file: name,
       });
       if (await this.selfRequeue(round, "head_moved")) {
-        await this.safe(
-          () => adapter.removeLabel(v.pr, cfg.github.in_progress_label),
-          `remove ${cfg.github.in_progress_label} on #${v.pr}`,
-        );
+        await this.removeInProgressUnlessRunning(v.pr);
         this.log(
           `verdicts: #${v.pr} round ${v.round_no} ended head_moved — cancelled and requeued at the fresh head`,
         );
@@ -2451,10 +2458,7 @@ export class VerdictWatcher {
         ...(posting ? { posting_receipt: posting } : {}),
       });
       if (!posting && (await this.selfRequeue(round, "needs_human_incomplete"))) {
-        await this.safe(
-          () => adapter.removeLabel(v.pr, cfg.github.in_progress_label),
-          `remove ${cfg.github.in_progress_label} on #${v.pr}`,
-        );
+        await this.removeInProgressUnlessRunning(v.pr);
         this.log(
           `verdicts: #${v.pr} round ${v.round_no} NEEDS_HUMAN without executed passes — requeued, not parked`,
         );
@@ -4692,10 +4696,7 @@ export class VerdictWatcher {
       missing,
     });
     if (await this.selfRequeue(round, "required_pass_missing")) {
-      await this.safe(
-        () => adapter.removeLabel(v.pr, cfg.github.in_progress_label),
-        `remove ${cfg.github.in_progress_label} on #${v.pr}`,
-      );
+      await this.removeInProgressUnlessRunning(v.pr);
       this.log(
         `verdicts: #${v.pr} round ${v.round_no} missing required pass(es) ${missing} — requeued, nothing posted`,
       );
