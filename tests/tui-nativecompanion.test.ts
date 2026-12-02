@@ -2,8 +2,11 @@
 // on the host with the very extensions the container's pi loads (the guards
 // among them), and said to be unsandboxed. Nothing here spawns docker, tmux
 // or pi: every runner is a recording fake.
-import { readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { lensRunConfigFromEnv } from "@quickchatai/pi-quickreview/extensions/lens.js";
+import type { PiHost } from "@quickchatai/pi-quickreview/src/engine/pisdk.js";
 import { describe, expect, it } from "vitest";
 import { COMPANION_DEFAULTS, resolveCompanionPaths, type CompanionConfig } from "../src/config.js";
 import {
@@ -312,6 +315,35 @@ describe("the native spawn loads the container's guards", () => {
     expect(note).toMatch(/not in the companion container/);
     expect(note).toContain(`\`${CONTAINER.workspace}\` → \`${CFG.repo_dir}\``);
     expect(note).toContain(`\`${CONTAINER.app}\` → \`${APP}\``);
+  });
+
+  // The container's entrypoint links <agent dir>/agents at the image's agent
+  // set; the native pi runs over the user's own agent dir, where nothing
+  // links it, so its lens tool would find no agent at all. MUTATION: drop
+  // QCR_LENS_AGENTS_DIR from NativeCompanion.piEnvPrefix (or stop reading it
+  // in lensRunConfigFromEnv) — the registry comes back empty and this fails.
+  it("its lens tool finds the shipped agent set over a fresh user agent dir", () => {
+    const fresh = mkdtempSync(join(tmpdir(), "qcr-native-agentdir-"));
+    try {
+      const nc = new NativeCompanion(containerLc(), {
+        appRoot: process.cwd(),
+        agentDir: fresh,
+        configHome: CONFIG_HOME,
+        stateDir: NATIVE,
+      });
+      const env = Object.fromEntries(
+        nc
+          .piEnvPrefix()
+          .slice(1)
+          .map((kv) => [kv.slice(0, kv.indexOf("=")), kv.slice(kv.indexOf("=") + 1)]),
+      );
+      expect(env["PI_CODING_AGENT_DIR"]).toBe(fresh); // the login stays the user's
+      const cfg = lensRunConfigFromEnv(env, {} as PiHost, CFG.repo_dir);
+      expect(cfg.registry.names()).toEqual(["evidence", "explore", "pass-survey", "study"]);
+      expect(existsSync(join(fresh, "agents"))).toBe(false); // nothing written into it
+    } finally {
+      rmSync(fresh, { recursive: true, force: true });
+    }
   });
 
   it("adopts a live session instead of spawning a twin", async () => {

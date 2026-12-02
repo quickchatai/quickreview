@@ -168,6 +168,11 @@ export const EXTENSION_ENV: Readonly<Record<string, ExtensionEnvEntry>> = {
   },
 
   // ---- QCR_*: lens launching
+  QCR_LENS_AGENTS_DIR: {
+    kind: "extension-config",
+    readers: ["lens.ts"],
+    note: "where an interactive pi's lens agents are, when not its agent dir's own agents/ (the native companion names the shipped set)",
+  },
   QCR_SUBAGENT_MAX_CONCURRENCY: {
     kind: "extension-config",
     readers: ["setup.ts"],

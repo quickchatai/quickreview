@@ -150,10 +150,26 @@ function requireAgentDir(env: Readonly<Record<string, string | undefined>>): str
   return agentDir;
 }
 
+/** Where an interactive pi's lens agents are: `QCR_LENS_AGENTS_DIR` when it
+ * names one (the native companion, whose agent dir is the user's own and
+ * holds no link to the shipped set), else the agent dir's own `agents`
+ * (where the container's entrypoint links it). Anything but an absolute path
+ * is refused, as the agent dir is. */
+function lensAgentsDir(
+  env: Readonly<Record<string, string | undefined>>,
+  agentDir: string,
+): string {
+  const named = env["QCR_LENS_AGENTS_DIR"];
+  if (named === undefined || named === "") return join(agentDir, "agents");
+  if (!isAbsolute(named))
+    throw new Error(`lens: QCR_LENS_AGENTS_DIR is not an absolute path (${named})`);
+  return named;
+}
+
 /** The runner of an interactive pi, from its environment. Exported so the shim's
  * wiring can be tested with a host of its own, and so an engine route (the bench)
  * can build its round's runner the same way over agents it keeps elsewhere
- * (`registry`; omitted: the agent dir's own `agents`). */
+ * (`registry`; omitted: `lensAgentsDir`). */
 export function lensRunConfigFromEnv(
   env: Readonly<Record<string, string | undefined>>,
   host: PiHost,
@@ -167,7 +183,7 @@ export function lensRunConfigFromEnv(
   return {
     host,
     permits: resolveMaxConcurrency({ ...env }),
-    registry: registry ?? loadBuiltAgents(join(agentDir, "agents")),
+    registry: registry ?? loadBuiltAgents(lensAgentsDir(env, agentDir)),
     cwd,
     env,
     bashEnv: { allow: LENS_BASH_ENV_ALLOW },

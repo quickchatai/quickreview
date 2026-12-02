@@ -365,9 +365,16 @@ export class NativeCompanion {
     (this.deps.writeText ?? writeTextAtomic)(this.promptPath(), text);
   }
 
-  /** The container pi's `env QCR_…` prefix, its paths rewritten. */
+  /** The container pi's `env QCR_…` prefix, its paths rewritten, plus where
+   * the lens tool's agents are: the container's entrypoint links the user
+   * agents dir at the image's set, and the native pi's agent dir is the
+   * user's own, where nothing links it (and a real `agents/` of theirs is
+   * never touched). */
   piEnvPrefix(): string[] {
-    return this.lc.piEnvPrefix().map((a) => toHostPaths(a, this.map));
+    return [
+      ...this.lc.piEnvPrefix().map((a) => toHostPaths(a, this.map)),
+      `QCR_LENS_AGENTS_DIR=${join(this.deps.appRoot, "docker", "companion", "agents")}`,
+    ];
   }
 
   /** `exec <name> tmux new-session -d -s <session> env … pi …`, for the
