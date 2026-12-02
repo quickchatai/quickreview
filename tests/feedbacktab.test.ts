@@ -398,13 +398,13 @@ describe("the surface", () => {
     expect(rig.learning.store.improvements).toBeUndefined();
     let screen = screenOf(rig);
     expect(screen).toContain("BOT PRs / ISSUES (—)");
-    expect(screen).not.toContain("none yet — the overseer files them");
+    expect(screen).not.toContain("none yet — the improvement worker files them");
 
     ghOut.stdout = `[]\n---\n${IMPROVEMENTS_FAILED}\n`;
     rig.learning.store.reloadProposals();
     await settle();
     screen = screenOf(rig);
-    expect(screen).not.toContain("none yet — the overseer files them");
+    expect(screen).not.toContain("none yet — the improvement worker files them");
     expect(screen).toContain("could not read — the gh issue list failed");
 
     ghOut.stdout = "[]\n---\n[]\n";
@@ -412,7 +412,7 @@ describe("the surface", () => {
     await settle();
     screen = screenOf(rig);
     expect(screen).toContain("BOT PRs / ISSUES (0)");
-    expect(screen).toContain("none yet — the overseer files them");
+    expect(screen).toContain("none yet — the improvement worker files them");
   });
 
   it("an unreachable store says so in the inbox and never renders a count", async () => {
