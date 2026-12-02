@@ -456,6 +456,29 @@ describe("review state", () => {
     expect(two.repeats).toHaveLength(1);
   });
 
+  // 65d71e7e63ba: a key is round-local, so the same key on the same file in a
+  // later round is not, by itself, the same finding.
+  it("does not read a reused round-local handle on the same file as a repeat", () => {
+    const r = (n: number, scope: "full" | "delta") => ({
+      round_no: n,
+      head_sha: `h${n}`,
+      base_sha: "b",
+      merge_base: "b",
+      reviewed_at: "2026-01-01T00:00:00Z",
+      verdict: null,
+      scope,
+      cost_usd: null,
+    });
+    const one = state.recordRound(null, "t", r(1, "full"), {
+      findings: [f("f1", "src/a.ts", 3, "P0", "c breaks the build")],
+    });
+    const two = state.recordRound(one.state, "t", r(2, "delta"), {
+      findings: [f("f1", "src/a.ts", 40, "P1", "unrelated null deref")],
+    });
+    expect(two.fresh.map((e) => e.title)).toEqual(["unrelated null deref"]);
+    expect(two.repeats).toHaveLength(0);
+  });
+
   const round = (n: number, scope: "full" | "delta") => ({
     round_no: n,
     head_sha: `h${n}`,
