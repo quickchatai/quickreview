@@ -21,6 +21,7 @@ import {
   chmodSync,
   copyFileSync,
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -1122,6 +1123,36 @@ describe("companion mode", () => {
     await exited;
     return s;
   };
+
+  // MUTATION: put fs.writeFileSync(trustFile, ...) back in PI_COMPANION_MERGE — the
+  // file keeps its inode (written in place, truncatable by an interrupted
+  // boot) and this fails.
+  it("publishes the companion's settings and trust files by rename, leaving no temp file", async () => {
+    const r = rig();
+    const agent = join(r.home, ".pi/agent");
+    put(join(agent, "settings.json"), JSON.stringify({ keep: 1 }));
+    put(join(agent, "trust.json"), JSON.stringify({}));
+    // A second link keeps each original inode alive, so a freed inode cannot
+    // be handed back to the replacement file.
+    mkdirSync(join(r.dir, "keep"), { recursive: true });
+    for (const f of ["settings.json", "trust.json"])
+      linkSync(join(agent, f), join(r.dir, "keep", f));
+    const before = ["settings.json", "trust.json"].map((f) => statSync(join(agent, f)).ino);
+    const child = spawn(ENTRYPOINT, ["companion"], {
+      env: r.env,
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    const exited = new Promise<number | null>((res) => child.on("exit", (code) => res(code)));
+    const log = join(r.dir, "tmux.log");
+    for (let i = 0; i < 200 && !existsSync(log); i++) await new Promise((r2) => setTimeout(r2, 50));
+    const after = ["settings.json", "trust.json"].map((f) => statSync(join(agent, f)).ino);
+    child.kill("SIGTERM");
+    await exited;
+    expect(after[0]).not.toBe(before[0]);
+    expect(after[1]).not.toBe(before[1]);
+    expect(readdirSync(agent).filter((f) => f.includes(".tmp-"))).toEqual([]);
+    expect(settings(r)["keep"]).toBe(1);
+  });
 
   // No twin: the entrypoint holds no credential logic. A pin is written as
   // pinned whatever the login file holds; which provider can serve it is the

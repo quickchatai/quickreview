@@ -493,6 +493,16 @@ provision_companion_settings() {
   QCR_COMPANION_AGENTS="${QCR_COMPANION_AGENTS:-$APP/docker/companion/agents}" node <<'PI_COMPANION_MERGE'
 const fs = require("fs");
 const path = require("path");
+// Published by rename, like the common merge: a boot cut off mid-write leaves
+// the old file, never truncated JSON that stops every later start.
+function atomicJsonWrite(target, value) {
+  const tmp = `${target}.tmp-${process.pid}-${require("node:crypto").randomUUID()}`;
+  try {
+    const mode = fs.existsSync(target) ? fs.statSync(target).mode & 0o777 : 0o600;
+    fs.writeFileSync(tmp, JSON.stringify(value, null, 2) + "\n", { mode });
+    fs.renameSync(tmp, target);
+  } finally { fs.rmSync(tmp, { force: true }); }
+}
 const home = process.env.HOME;
 const file = path.join(home, ".pi", "agent", "settings.json");
 let cfg = {};
@@ -530,7 +540,7 @@ if (defSlash > 0 && defSlash < defNamed.length - 1 && !/\s/.test(defNamed)) {
   cfg.defaultModel = defNamed.slice(defSlash + 1);
   if (defLevel) cfg.defaultThinkingLevel = defLevel;
 }
-fs.writeFileSync(file, JSON.stringify(cfg, null, 2) + "\n");
+atomicJsonWrite(file, cfg);
 console.log("pi skills registered: " + (cfg.skills.join(", ") || "none"));
 
 const trustFile = path.join(home, ".pi", "agent", "trust.json");
@@ -538,7 +548,7 @@ let trust = {};
 try { trust = JSON.parse(fs.readFileSync(trustFile, "utf8")); } catch {}
 if (trust["/workspace"] !== true) {
   trust["/workspace"] = true;
-  fs.writeFileSync(trustFile, JSON.stringify(trust, null, 2) + "\n");
+  atomicJsonWrite(trustFile, trust);
 }
 console.log("pi project trust: /workspace pre-trusted");
 
