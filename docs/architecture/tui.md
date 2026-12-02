@@ -21,34 +21,34 @@ companion→TUI action channel is wired into `src/tui/index.ts`.
 
 ## Where to look
 
-| you want                                                                             | file                                                                                                                                                 |
-| ------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| terminal setup, key routing, repaint, selection                                      | `src/tui/app.ts`                                                                                                                                     |
-| the eight surfaces and their digit keys                                              | `src/tui/tabs.ts`                                                                                                                                    |
-| stdin chunk → decoded key                                                            | `src/tui/keys.ts`                                                                                                                                    |
-| the command bar, and what "registered" means                                         | `src/tui/cmdbar.ts`                                                                                                                                  |
-| board rendering and the board's own keys                                             | `src/tui/board.ts`                                                                                                                                   |
-| per-tab surfaces                                                                     | `memtab.ts`, `digesttab.ts`, `ticketstab.ts`, `deploytab.ts`, `metricstab.ts`, `feedbacktab.ts`, `scantab.ts`                                        |
-| every remote command the TUI can issue                                               | `src/tui/remote.ts`                                                                                                                                  |
-| the status poll and its health classification                                        | `src/tui/poll.ts`                                                                                                                                    |
-| the two write paths                                                                  | `src/tui/msg.ts`, `src/tui/unwedge.ts`                                                                                                               |
-| mouse decode, hit zones                                                              | `src/tui/mouse.ts`                                                                                                                                   |
-| clipboard writers                                                                    | `src/tui/clipboard.ts`                                                                                                                               |
-| empty/unknown rendering grammar                                                      | `src/tui/emptystate.ts`                                                                                                                              |
-| bring-up progress                                                                    | `src/tui/startup.ts`                                                                                                                                 |
-| ssh diagnosis and the one interactive connect                                        | `src/tui/sshtriage.ts`, `src/tui/connect.ts`                                                                                                         |
-| hot reload                                                                           | `src/tui/reload.ts`, `scripts/dev-tui.sh`                                                                                                            |
-| companion container lifecycle and pi argv                                            | `src/tui/companion.ts`                                                                                                                               |
-| the containerised TUI's companion: the plan the wrapper runs, the tmux-socket runner | `src/tui/companionplan.ts`, `src/tui/tmuxsocket.ts`                                                                                                  |
-| the companion image                                                                  | the release image: `docker/Dockerfile`, and its `companion` mode in `docker/entrypoint.sh` (the agent set and health watcher in `docker/companion/`) |
-| TUI → companion ambient files                                                        | `src/tui/feed.ts`                                                                                                                                    |
-| companion → TUI alerts (and the status.json-sourced pi-auth / memory alerts)         | `src/tui/alerts.ts`                                                                                                                                  |
-| the memory-incident tracker ticket                                                   | `src/tui/memincident.ts`                                                                                                                             |
-| companion → TUI actions                                                              | `src/tui/actions.ts`                                                                                                                                 |
-| daily conversation rollover                                                          | `src/tui/rollover.ts`                                                                                                                                |
-| the companion's tool-call vetoes                                                     | `extensions/companion-guard.ts`                                                                                                                      |
-| the companion's read-only view tools                                                 | `extensions/tui-view.ts`                                                                                                                             |
-| assembly of all of the above                                                         | `src/tui/index.ts`                                                                                                                                   |
+| you want | file |
+| --- | --- |
+| terminal setup, key routing, repaint, selection | `src/tui/app.ts` |
+| the eight surfaces and their digit keys | `src/tui/tabs.ts` |
+| stdin chunk → decoded key | `src/tui/keys.ts` |
+| the command bar, and what "registered" means | `src/tui/cmdbar.ts` |
+| board rendering and the board's own keys | `src/tui/board.ts` |
+| per-tab surfaces | `memtab.ts`, `digesttab.ts`, `ticketstab.ts`, `deploytab.ts`, `metricstab.ts`, `feedbacktab.ts`, `scantab.ts` |
+| every remote command the TUI can issue | `src/tui/remote.ts` |
+| the status poll and its health classification | `src/tui/poll.ts` |
+| the two write paths | `src/tui/msg.ts`, `src/tui/unwedge.ts` |
+| mouse decode, hit zones | `src/tui/mouse.ts` |
+| clipboard writers | `src/tui/clipboard.ts` |
+| empty/unknown rendering grammar | `src/tui/emptystate.ts` |
+| bring-up progress | `src/tui/startup.ts` |
+| ssh diagnosis and the one interactive connect | `src/tui/sshtriage.ts`, `src/tui/connect.ts` |
+| hot reload | `src/tui/reload.ts`, `scripts/dev-tui.sh` |
+| companion container lifecycle and pi argv | `src/tui/companion.ts` |
+| the containerised TUI's companion: the plan the wrapper runs, the tmux-socket runner | `src/tui/companionplan.ts`, `src/tui/tmuxsocket.ts` |
+| the companion image | the release image: `docker/Dockerfile`, and its `companion` mode in `docker/entrypoint.sh` (the agent set and health watcher in `docker/companion/`) |
+| TUI → companion ambient files | `src/tui/feed.ts` |
+| companion → TUI alerts (and the status.json-sourced pi-auth / memory alerts) | `src/tui/alerts.ts` |
+| the memory-incident tracker ticket | `src/tui/memincident.ts` |
+| companion → TUI actions | `src/tui/actions.ts` |
+| daily conversation rollover | `src/tui/rollover.ts` |
+| the companion's tool-call vetoes | `extensions/companion-guard.ts` |
+| the companion's read-only view tools | `extensions/tui-view.ts` |
+| assembly of all of the above | `src/tui/index.ts` |
 
 ## One layout, always
 
@@ -72,8 +72,8 @@ Consequences that are enforced rather than agreed:
   session, and `remote.ts` types a capture or send-keys target as
   `debug-pr-<n>` | `takeover-pr-<n>` only.
 - **Nothing folds the column away.** `--no-companion` and
-  `[companion] enabled = false` decide what _runs_ — no container, no ambient
-  feed, no alert consumer — and what the column _says_
+  `[companion] enabled = false` decide what *runs* — no container, no ambient
+  feed, no alert consumer — and what the column *says*
   (`app.sidebar.setOff(...)`), never whether it is there.
 - **An unwired tab still paints inside the layout.** `TabHooks.screen` returns
   a `Frame`, never a bare string, and `placeholderFrame` builds one at the
@@ -100,7 +100,7 @@ companion's `switch_tab` verb accepts.
 The board is rendered by `App` itself (`renderBoard` in `src/tui/board.ts`).
 The other seven install a `TabHooks` — `screen` / `key` / `click` / `keys` —
 under `AppHooks.tabs[tab]` from their own module's `install…Hooks` function.
-What each surface is _for_ is [`tui.md`](../tui.md).
+What each surface is *for* is [`tui.md`](../tui.md).
 
 ## Keys: painted ⇔ registered ⇔ answered
 
@@ -143,7 +143,7 @@ Two further rules:
   either keeps, and it releases focus. Neither module has a draft/input/text
   field, and adding one is the bug: pi's own input line is already on screen
   in the mirror. The quick-message box (`src/tui/msg.ts`) is a different
-  thing — it addresses a session you are _not_ focused on.
+  thing — it addresses a session you are *not* focused on.
 - **Board verbs are board-only.** `BOARD_ONLY_VERBS` in `app.ts` refuses
   `attach`/`enter`/`message`/`github`/`events`/`unwedge` off the board — the
   membership test is "is this advertised by the board's command bar", not
@@ -286,14 +286,14 @@ Rendering:
   for that, and `LIVE` / `DRY-RUN` only once a heartbeat has proved one.
 - Reviewer memory (`memorySegment` in `src/tui/board.ts`, read
   from status.json `memory` and never from OpenViking): `⛔ MEMORY AUTH
-FAILED` / `⛔ MEMORY DOWN` / `▲ MEMORY DEGRADED` sit right after the daemon
+  FAILED` / `⛔ MEMORY DOWN` / `▲ MEMORY DEGRADED` sit right after the daemon
   health in the board's top bar; an unmeasured or unreported state is a dim
   `mem ?` (`mem off` when memory is switched off in config.toml) at the end — never nothing, which
   would read healthy. Only `healthy` paints nothing.
 - The daemon's own event loop (`eventLoopSegment` in
   `src/tui/board.ts`, read from status.json `daemon` and nothing else): a
   stall is a loud `⛔ DAEMON LOOP STALLED <max> · <cause>` (`⛔ DAEMON LOOP
-SLOW p99 …` for a sustained one) right after the memory banner, its cause
+  SLOW p99 …` for a sustained one) right after the memory banner, its cause
   `CPU starved (<n>% throttled)`, `loop itself blocked (on CPU <n>%)` or
   `cause unknown`; an unmeasured state, a snapshot from a daemon that
   reports no `daemon` block, or a block this build cannot read whole (a newer
@@ -378,7 +378,7 @@ build with the snapshot the exiting one wrote (`tui-resume-<its pid>.json`).
 The exit handler skips the terminal restore on that one code, so the next
 build inherits the alt screen and raw mode as they were — no flash of the
 shell between builds. The supervisor exits with the last build's code. The
-supervisor changes only how a reload runs, never _when_ one fires.
+supervisor changes only how a reload runs, never *when* one fires.
 
 `scripts/dev-tui.sh` (`npm run dev`) owns both halves in one terminal and one
 process group:
@@ -440,16 +440,16 @@ this way with a fake tmux and a fake remote.
 **Mounts.** `CONTAINER` in `companion.ts` fixes the in-container paths; the
 host side of each is configured under `[companion]`:
 
-| in container          | what                                                                                                                  | mode |
-| --------------------- | --------------------------------------------------------------------------------------------------------------------- | ---- |
-| `/home/qcr/.pi`       | its own pi home (OAuth, sessions) — a named volume, never the daemon's                                                | rw   |
-| `/workspace`          | this repository: the repo it works on and commits to, and its working directory (its code is the image's, `/opt/qcr`) | rw   |
-| `/tracker`            | the issue tracker it files to                                                                                         | rw   |
-| `/tracker-docs`       | the tracker's protocol docs                                                                                           | ro   |
-| _(the reviewed repo)_ | the source a review is about                                                                                          | ro   |
-| `/evidence`           | finished-round artefacts the TUI copied down                                                                          | ro   |
-| `/feed`               | TUI → companion ambient state                                                                                         | rw   |
-| `/alerts`             | companion → TUI files                                                                                                 | rw   |
+| in container | what | mode |
+| --- | --- | --- |
+| `/home/qcr/.pi` | its own pi home (OAuth, sessions) — a named volume, never the daemon's | rw |
+| `/workspace` | this repository: the repo it works on and commits to, and its working directory (its code is the image's, `/opt/qcr`) | rw |
+| `/tracker` | the issue tracker it files to | rw |
+| `/tracker-docs` | the tracker's protocol docs | ro |
+| *(the reviewed repo)* | the source a review is about | ro |
+| `/evidence` | finished-round artefacts the TUI copied down | ro |
+| `/feed` | TUI → companion ambient state | rw |
+| `/alerts` | companion → TUI files | rw |
 
 There is **no ssh mount and no agent socket**. Bind mounts freeze at container
 creation, so a mount-set change only reaches a container that is recreated:
@@ -465,7 +465,7 @@ exists) on which a **host-owned** forward listens; `resolveMemoryWiring()`
 still asks docker for the real gateway and only falls back to the constant.
 The relay itself is `scripts/companion-memory-forward.mjs`, run either as a
 user service or inside the TUI process (`src/tui/memforward.ts`, which
-_adopts_ a forward that is already listening and stops only one it started, so
+*adopts* a forward that is already listening and stops only one it started, so
 either install order works and the two never fight for the port). The two
 memory user keys ride `--env-file`, so no key value ever appears in this
 process's argv; `envFileProblems` pre-validates the file's syntax because a
@@ -485,7 +485,7 @@ the daemon uses, pointed at the companion's own inject directory),
 tools at cap 8, in place of pi's example subagent),
 `extensions/companion-guard.ts` and `extensions/inline-bash.ts`. Routing vars
 ride the command line as an `env K=V …` prefix (`piEnvPrefix()`) rather than
-the client environment, because tmux panes inherit the tmux _server_'s
+the client environment, because tmux panes inherit the tmux *server*'s
 environment.
 
 **The image** is the release image (`docker/Dockerfile`), built on the
@@ -607,7 +607,7 @@ credential for the deployment host, no `gh` binary in the image, no ssh mount,
 no agent socket. `extensions/companion-guard.ts` turns three remaining
 prompt-held lines into `tool_call` vetoes the model cannot talk itself past:
 
-1. **Frozen seeds.** The frozen set _is_ the seed manifest
+1. **Frozen seeds.** The frozen set *is* the seed manifest
    (`tests/fixtures/seed-manifest.json`), plus the two registry fixtures. Files
    the project owns are deliberately not in the manifest, so "in the manifest"
    is exactly "frozen". See [`ownership.md`](../ownership.md).

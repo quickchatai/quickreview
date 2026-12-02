@@ -199,7 +199,10 @@ export function configFingerprintArgv(cfg: TuiConfig): string[] {
   );
 }
 
-/** Container status straight from docker — works while it is stopped too. */
+/** Container status straight from docker — works while it is stopped too.
+ * Docker's name filter matches any name that CONTAINS the container's (the
+ * updater's `<container>-prev` rollback container among them), so each line
+ * carries its name and `parseContainerStatus` keeps the exact one. */
 export function containerStatusArgv(cfg: TuiConfig): string[] {
   return [
     ...(cfg.sudo_docker ? ["sudo"] : []),
@@ -209,8 +212,25 @@ export function containerStatusArgv(cfg: TuiConfig): string[] {
     "--filter",
     `name=${cfg.container}`,
     "--format",
-    "{{.Status}}",
+    "{{.Names}} {{.Status}}",
   ];
+}
+
+/** The status of the container named exactly `container` in a
+ * `containerStatusArgv` listing (`<names> <status>` per line; a name holds no
+ * space), or `""` when docker listed none by that name. */
+export function parseContainerStatus(stdout: string, container: string): string {
+  for (const line of stdout.split("\n")) {
+    const space = line.trim().indexOf(" ");
+    if (space < 0) continue;
+    const names = line.trim().slice(0, space).split(",");
+    if (names.some((n) => n.replace(/^\//, "") === container))
+      return line
+        .trim()
+        .slice(space + 1)
+        .trim();
+  }
+  return "";
 }
 
 /** The remote shell line hooks.powerRun streams: docker stop/start. */
@@ -231,9 +251,23 @@ export function powerSpawnArgv(cfg: TuiConfig, action: "stop" | "start"): string
 
 export const HEAD_ARGV = ["git", "rev-parse", "--short", "HEAD"];
 export const DIRTY_ARGV = ["git", "status", "--porcelain"];
-/** deploy.sh's own plan for a release, run locally. */
-export function planArgv(version: string): string[] {
-  return ["bash", "scripts/deploy.sh", "--dry-run", "release", version];
+/** deploy.sh's own plan for a release, run locally — for `vmHost`, the VM the
+ * tab reads (`deployHost`), named as QC_VM_HOST exactly as the release itself
+ * is, so the plan is the plan for that VM and not for deploy.sh's default. */
+export function planArgv(version: string, vmHost?: string): string[] {
+  const plan = ["bash", "scripts/deploy.sh", "--dry-run", "release", version];
+  return vmHost === undefined ? plan : ["env", `QC_VM_HOST=${vmHost}`, ...plan];
+}
+
+/** The VM a release from this tab goes to: the one it reads and drains,
+ * `[tui] ssh_host` on the ssh route. deploy.sh is told it (QC_VM_HOST), so it
+ * never falls back to its own default, the inventory's first host. Undefined
+ * when there is none to name — the local route reads and drains this
+ * machine's daemon, an empty host names nothing, and a host that would reach
+ * ssh as an option is no host — and then no deploy starts. */
+export function deployHost(cfg: TuiConfig): string | undefined {
+  if (transportOf(cfg) !== "ssh") return undefined;
+  return /^(?!-)[\x21-\x7e]+$/.test(cfg.ssh_host) ? cfg.ssh_host : undefined;
 }
 /** The chosen version's revision in the local checkout: its release tag. */
 export function versionRevArgv(version: string): string[] {
@@ -334,6 +368,11 @@ export interface DeployState {
   diffstat?: string[];
   /** deploy.sh --dry-run output — a refusal (dirty tree, pin drift) shows verbatim. */
   plan: string[];
+  /** Why a deploy may not start: deploy.sh's dry run exited non-zero (a hard
+   * refusal, or a plan that could not be run at all), so the release would
+   * refuse too — after the drain had already stopped new review work.
+   * Undefined when the plan ran clean. */
+  planRefusal?: string;
   scroll: number;
   /** First D/click at this ms timestamp; a second inside the window deploys. */
   armedAt?: number;
@@ -372,13 +411,14 @@ export type RunKind = "deploy" | "stop" | "start";
 
 /**
  * The power action a container status offers: definitely up → stop,
- * definitely not up → start, and not yet read → none at all.
+ * definitely not up → start, not yet read → none at all, and no container
+ * (`""`, docker listed none) → none either: there is nothing to start.
  *
  * Unknown is not stopped: if the reviewer is up and `docker ps` merely has
  * not been read, a "stop" would stop a live container on data nobody fetched.
  */
 export function powerActionFor(containerStatus: string | undefined): "stop" | "start" | undefined {
-  if (containerStatus === undefined) return undefined;
+  if (containerStatus === undefined || containerStatus === "") return undefined;
   return /^Up /.test(containerStatus) ? "stop" : "start";
 }
 
@@ -411,14 +451,22 @@ export function appendRunChunk(run: DeployRun, chunk: string): void {
 
 export const DEPLOY_CONFIRM_MS = 5000;
 
-/** Why a deploy cannot start now, or undefined. The version must be a release
- * version and the VM's layout must have been read as one a release can land on. */
-export function deployRefusal(st: DeployState): string | undefined {
+/** Why a deploy cannot start now, or undefined. The tab must read a VM over
+ * ssh to name it as the release's target, the version must be a release
+ * version, the VM's layout must have been read as one a release can land on,
+ * and deploy.sh's own plan must not refuse — each checked before the drain,
+ * which stops new review work. */
+export function deployRefusal(st: DeployState, cfg: TuiConfig): string | undefined {
+  if (deployHost(cfg) === undefined) return HOST_REFUSAL;
   if (st.layout !== "release" && st.layout !== "none") return layoutRefusal(st.layout);
   if (!st.version || !VERSION_RE.test(st.version))
     return "no deploy version chosen — press V and type one (X.Y.Z), or publish a release";
+  if (st.planRefusal !== undefined) return st.planRefusal;
   return undefined;
 }
+
+const HOST_REFUSAL =
+  'this TUI reads no VM over ssh ([tui] target = "local", or no usable ssh_host) — a release goes to the VM the tab reads and drains; set [tui] target = "ssh" and ssh_host to that VM';
 
 /** Why a deploy cannot start on this VM layout. The legacy VM's first release
  * is the cutover — its own window, drain and acknowledgement — not a button. */
@@ -490,7 +538,9 @@ export class RealDeployFetcher implements DeployFetcher {
       layout: reported?.layout,
       versions,
       version: chosen,
-      containerStatus: status.ok ? status.stdout.trim() : undefined,
+      containerStatus: status.ok
+        ? parseContainerStatus(status.stdout, this.cfg.container)
+        : undefined,
       configLocal: cfgLocal.ok ? parseConfigFingerprint(cfgLocal.stdout) : undefined,
       configDeployed: cfgRemote.ok ? parseConfigFingerprint(cfgRemote.stdout) : undefined,
       retunes: this.retuneLog(),
@@ -502,6 +552,7 @@ export class RealDeployFetcher implements DeployFetcher {
       commits: undefined,
       diffstat: undefined,
       plan: [],
+      planRefusal: undefined,
     };
     if (chosen === undefined) {
       out.plan = ["no version chosen — press V and type one (X.Y.Z), or publish a release"];
@@ -512,11 +563,13 @@ export class RealDeployFetcher implements DeployFetcher {
       return out;
     }
     const [plan, rev] = await Promise.all([
-      this.local(planArgv(chosen)),
+      this.local(planArgv(chosen, deployHost(this.cfg))),
       this.local(versionRevArgv(chosen)),
     ]);
     // A refusal exits non-zero with the reason on stderr — that IS the plan.
     out.plan = (plan.ok ? plan.stdout : `${plan.stdout}${plan.stderr}`).split("\n");
+    if (!plan.ok)
+      out.planRefusal = `deploy.sh --dry-run refused this release (exit ${plan.code ?? "?"}) — its PLAN says why; r refreshes once that is fixed`;
     if (rev.ok && rev.stdout.trim() !== "") out.versionRev = rev.stdout.trim();
     if (typeof deployed === "object" && out.versionRev !== undefined) {
       const [log, stat] = await Promise.all([
@@ -652,6 +705,9 @@ export function deployLines(st: DeployState, width: number): string[] {
         ? `press ${STRONG}S${DRESET} again to ${st.armedKind} the VM app`
         : `press ${STRONG}D${DRESET} again to drain → wait for zero → deploy`;
     lines.push(truncate(`${badge("warn", "ARMED")} ${armed} (any other key cancels)`, width));
+  } else if (st.planRefusal !== undefined) {
+    // deploy.sh would refuse the release, so D D refuses before the drain.
+    lines.push(truncate(`${BAD}✖ ${st.planRefusal}${DRESET}`, width));
   } else {
     lines.push(
       truncate(
@@ -759,9 +815,13 @@ export function renderDeployTab(
     // unknown state registers no zone and `pressPower` refuses, so nothing can
     // arm it) — but reading the armed branch first invites the next editor to
     // conclude the unknown case is merely a label.
+    // No container (docker listed none by that name) is a fact, not an
+    // unknown — and still no button: there is nothing to stop or start.
     const pLabel =
       running === undefined
-        ? " ▮ VM APP STATE UNKNOWN "
+        ? st.containerStatus === ""
+          ? " ▮ NO VM APP CONTAINER "
+          : " ▮ VM APP STATE UNKNOWN "
         : powerArmed
           ? powerKind === "stop"
             ? " ⚠ CLICK AGAIN TO STOP NOW "
@@ -1021,6 +1081,19 @@ export function installDeployHooks(
       theApp.repaint();
       return;
     }
+    // The preflight refresh ran deploy.sh's plan again: a release it refuses
+    // now would refuse in the run too, so none is started on it.
+    const refusedNow = deployHost(theApp.cfg) === undefined ? HOST_REFUSAL : st.planRefusal;
+    if (refusedNow !== undefined) {
+      st.deployPhase = "deploy-failed";
+      run.running = false;
+      run.code = 1;
+      persist("deploy-failed");
+      line(run, `✖ ${refusedNow} — deploy did not start; drain remains ON`);
+      theApp.notice("✖ deploy refused — drain remains on");
+      theApp.repaint();
+      return;
+    }
     st.preDeploySnapshotAt = theApp.view.snapshot?.written_at;
     st.deployRunId = `${new Date(now()).toISOString().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 12)}`;
     st.deployPhase = "syncing";
@@ -1197,7 +1270,7 @@ export function installDeployHooks(
 
   const startDrain = (theApp: App, resuming = false, resumeAbort = false): void => {
     if (!resuming) {
-      const refusal = deployRefusal(st);
+      const refusal = deployRefusal(st, theApp.cfg);
       if (refusal !== undefined) {
         theApp.notice(`✖ ${refusal}`);
         return;
@@ -1358,7 +1431,7 @@ export function installDeployHooks(
     }
     if (kind === "deploy") {
       const refusal = st.loaded
-        ? deployRefusal(st)
+        ? deployRefusal(st, theApp.cfg)
         : "the deploy target is still loading — wait, then press D again";
       if (refusal !== undefined) {
         theApp.notice(`✖ ${refusal}`);
@@ -1395,7 +1468,11 @@ export function installDeployHooks(
     if (kind === undefined) {
       st.armedAt = undefined;
       st.armedKind = undefined;
-      theApp.notice("VM app state has not been read — refreshing instead of guessing");
+      theApp.notice(
+        st.containerStatus === ""
+          ? "the VM has no app container to stop or start — a release creates it; refreshing"
+          : "VM app state has not been read — refreshing instead of guessing",
+      );
       void load();
       theApp.repaint();
       return;
