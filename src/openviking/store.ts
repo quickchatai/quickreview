@@ -744,7 +744,7 @@ export class OpenVikingStore implements MemoryStore {
     let vanished = 0;
     let reread = 0;
     let reused = 0;
-    await pool(files, this.concurrency, async (file) => {
+    await pool(this.log, files, this.concurrency, async (file) => {
       const sig = signatureOf(file);
       const had = prior.get(file.id);
       if (!full && sig !== null && had !== undefined && had.sig === sig) {
@@ -928,9 +928,9 @@ export class OpenVikingStore implements MemoryStore {
           out.push({ id: `${dir}/${row.name}`, size: row.size, modTime: row.modTime });
         }
       }
-      await pool(subdirs, this.concurrency, (d) => listDir(d, false));
+      await pool(this.log, subdirs, this.concurrency, (d) => listDir(d, false));
     };
-    await pool(dirs, this.concurrency, (dir) => listDir(dir, true));
+    await pool(this.log, dirs, this.concurrency, (dir) => listDir(dir, true));
     return { files: out, rootListed: true, failedDirs };
   }
 
@@ -963,7 +963,7 @@ export class OpenVikingStore implements MemoryStore {
       const files = listed.result.filter((r) => !r.isDir && isTextFile(r.name));
       const entries: MemoryEntry[] = [];
       let vanished = 0;
-      await pool(files, this.concurrency, async (file) => {
+      await pool(this.log, files, this.concurrency, async (file) => {
         const id = `${PINNED_AREA}/${file.name}`;
         const res = await this.client.readContent(this.uriOf(id));
         if (!res.ok) {
@@ -1640,7 +1640,7 @@ export class OpenVikingStore implements MemoryStore {
         }
         // An answer that proves nothing: a copy that is there byte for byte
         // landed; any other copy is not placed, and its source is not touched.
-        await pool(unsure, this.concurrency, async (it) => {
+        await pool(this.log, unsure, this.concurrency, async (it) => {
           const there = await this.client.readContent(this.uriOf(it.to!));
           if (there.ok && there.result === content(it)) placed.add(it.id);
           else fail(it, out.ok ? `the server did not write ${it.to}` : out.message);
@@ -1683,7 +1683,7 @@ export class OpenVikingStore implements MemoryStore {
         // The batch may have committed after its answer was lost: read each
         // source back. Undo a copy only when its source PROVABLY still holds
         // the bytes the plan read; never on a guess.
-        await pool(unsure, this.concurrency, async (it) => {
+        await pool(this.log, unsure, this.concurrency, async (it) => {
           const why = out.ok ? `the server did not write ${it.id}` : out.message;
           const outcome = await this.writeOutcome(this.uriOf(it.id), wrote(it), it.expect);
           if (outcome === "landed")
@@ -1723,7 +1723,7 @@ export class OpenVikingStore implements MemoryStore {
         );
         batches.push({ root, ops: chunk.length, ok: out.ok, message: `undo: ${out.message}` });
         for (const uri of out.landed) this.noteRetired(uri);
-        await pool(chunk, this.concurrency, async (it) => {
+        await pool(this.log, chunk, this.concurrency, async (it) => {
           if (out.landed.has(this.uriOf(it.to!))) return;
           const uri = this.uriOf(it.to!);
           const outcome = out.refused
@@ -1875,7 +1875,7 @@ export class OpenVikingStore implements MemoryStore {
       }
       // A precondition refusal, or an answer that proves nothing: read back.
       const again: Item[] = [];
-      await pool(group, this.concurrency, async (it) => {
+      await pool(this.log, group, this.concurrency, async (it) => {
         const now = await this.client.readContent(it.uri);
         if (now.ok && now.result === it.content) {
           written(it, "already holding its bytes:");
@@ -2118,10 +2118,11 @@ function parentOf(uri: string): string {
   return cut > 0 ? cleaned.slice(0, cut) : cleaned;
 }
 
-/** Run `fn` over `items` with at most `limit` in flight. Rejections are
- * swallowed by the callers above (each `fn` is already total); the pool exists
- * to bound the burst against a 2-core server, not to collect results. */
+/** Run `fn` over `items` with at most `limit` in flight. A rejection never
+ * loses the sweep, but it is logged through `log` rather than dropped; the pool
+ * exists to bound the burst against a 2-core server, not to collect results. */
 async function pool<T>(
+  log: (msg: string, extra?: unknown) => void,
   items: readonly T[],
   limit: number,
   fn: (item: T) => Promise<void>,
@@ -2135,8 +2136,15 @@ async function pool<T>(
       if (item === undefined) return;
       try {
         await fn(item);
-      } catch {
-        /* one bad file never loses the sweep */
+      } catch (err) {
+        /* one bad file never loses the sweep, but the failure is visible */
+        try {
+          log(
+            `openviking: sweep item failed — ${err instanceof Error ? err.message : String(err)}`,
+          );
+        } catch {
+          /* a throwing logger must not break the pool either */
+        }
       }
     }
   });
