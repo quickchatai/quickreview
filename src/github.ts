@@ -166,6 +166,16 @@ function toPrRef(pr: any, merged: boolean): PrRef {
   };
 }
 
+/** The line a review comment is shown at: GitHub's `line`, or — once the
+ * comment is outdated and `line` is null — the line it was posted on. One
+ * rule for the REST read and the webhook capture. */
+export function reviewCommentLine(
+  line: number | null | undefined,
+  originalLine: number | null | undefined,
+): number | null {
+  return line ?? originalLine ?? null;
+}
+
 function toReviewCommentFull(c: any): ReviewCommentFull {
   return {
     id: c.id,
@@ -173,7 +183,7 @@ function toReviewCommentFull(c: any): ReviewCommentFull {
     user_type: c.user?.type ?? "User",
     body: c.body ?? "",
     path: c.path ?? "",
-    line: c.line ?? c.original_line ?? null,
+    line: reviewCommentLine(c.line, c.original_line),
     pull_request_review_id: c.pull_request_review_id ?? null,
     in_reply_to_id: c.in_reply_to_id ?? null,
     created_at: c.created_at ?? null,

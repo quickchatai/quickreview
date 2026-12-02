@@ -35,7 +35,12 @@ import {
   type GithubIdentity,
 } from "@quickchatai/pi-quickreview/src/identity.js";
 import { isFeedbackBody } from "./feedback.js";
-import type { IssueCommentFull, ReviewCommentFull, ReviewFull } from "./github.js";
+import {
+  reviewCommentLine,
+  type IssueCommentFull,
+  type ReviewCommentFull,
+  type ReviewFull,
+} from "./github.js";
 import type { StateStore } from "./state.js";
 
 /** Where a captured comment sat. `review` is a submitted review's own body. */
@@ -166,7 +171,7 @@ function captureReviewCommentEvent(
       body: str(c.body),
       path: str(c.path),
       // An outdated comment's `line` is null; where it was posted still is not.
-      line: num(c.line) ?? num(c.original_line),
+      line: reviewCommentLine(num(c.line), num(c.original_line)),
       pull_request_review_id: num(c.pull_request_review_id),
       in_reply_to_id: num(c.in_reply_to_id),
       created_at: typeof c.created_at === "string" ? c.created_at : null,
