@@ -64,14 +64,19 @@ export function renderPlans(
   pr: ReplayPrState,
   priceOf: (caseId: string) => string = () => "",
 ): string {
+  // An exploit-chain row is named by its strategy, as a round names it
+  // (`pass-sec-exploit-chain:compose`): one row per strategy.
+  const lensOf = (r: ReplayPlanRow): string => (r.strategy ? `${r.lens}:${r.strategy}` : r.lens);
   const label = (r: ReplayPlanRow): string =>
-    r.focus ? `${r.lens} (${r.focus.length} file${r.focus.length === 1 ? "" : "s"})` : r.lens;
-  const keyOf = (r: ReplayPlanRow): string => `${r.lens}\0${(r.focus ?? []).join(",")}`;
+    r.focus ? `${lensOf(r)} (${r.focus.length} file${r.focus.length === 1 ? "" : "s"})` : lensOf(r);
+  const keyOf = (r: ReplayPlanRow): string => `${lensOf(r)}\0${(r.focus ?? []).join(",")}`;
   const rows = new Map<string, Partial<Record<SideName, ReplayPlanRow>>>();
   for (const side of SIDES)
     for (const r of pr.plans[side])
       rows.set(keyOf(r), { ...(rows.get(keyOf(r)) ?? {}), [side]: r });
-  const lines = [`  ${pad("lens", 30)} ${pad("old", 11)} ${pad("new", 11)} case`];
+  // Wide enough for every chain row's name (`pass-sec-exploit-chain:backward`).
+  const lensCol = 34;
+  const lines = [`  ${pad("lens", lensCol)} ${pad("old", 11)} ${pad("new", 11)} case`];
   for (const row of rows.values()) {
     const any = (row.old ?? row.new)!;
     const same = row.old && row.new && row.old.case === row.new.case;
@@ -85,7 +90,7 @@ export function renderPlans(
       .filter(Boolean)
       .join(" + ");
     lines.push(
-      `  ${pad(label(any), 30)} ${pad(row.old?.tier ?? "—", 11)} ${pad(row.new?.tier ?? "—", 11)} ${cases}${price ? `, ${price}` : ""}`,
+      `  ${pad(label(any), lensCol)} ${pad(row.old?.tier ?? "—", 11)} ${pad(row.new?.tier ?? "—", 11)} ${cases}${price ? `, ${price}` : ""}`,
     );
   }
   return lines.join("\n");
@@ -105,8 +110,8 @@ function stopLine(capUsd: number, unpriced: readonly string[] | undefined): stri
   if (unpriced === undefined || unpriced.length === 0)
     return `It stops HARD at ${usd(capUsd)} (${REPLAY_CAP_FACTOR}× the estimate).`;
   return (
-    `NO DOLLAR STOP for the cases on ${unpriced.join(", ")}: pi has no price for ${unpriced.length === 1 ? "that model" : "those models"}, so it counts what they spend as $0 and the ${usd(capUsd)} cap cannot stop them` +
-    ` (the estimate prices them at a reference rate).`
+    `NO DOLLAR STOP for the cases on ${unpriced.join(", ")}: pi has no price for ${unpriced.length === 1 ? "that model" : "those models"}, so what they really spend is unknown — each counts against the ${usd(capUsd)} cap at its estimate` +
+    ` (a reference rate), and the cap cannot stop one by what it actually spends.`
   );
 }
 
