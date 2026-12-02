@@ -846,7 +846,9 @@ describe("the provisioning report", () => {
     // sidecar's own tree is never the directory the daemon reads, so the env name must be honoured.
     const sidecar = { QCR_OPENVIKING_PROVISION_REPORT: "/opt/quickreview/report/provision.json" };
     expect(prov.parseArgs([], sidecar).reportPath).toBe("/opt/quickreview/report/provision.json");
-    expect(prov.parseArgs([], { QCR_OV_PROVISION_REPORT: "/old/p.json" }).reportPath).toBe("/old/p.json");
+    expect(prov.parseArgs([], { QCR_OV_PROVISION_REPORT: "/old/p.json" }).reportPath).toBe(
+      "/old/p.json",
+    );
     expect(prov.parseArgs(["--report", "/f.json"], sidecar).reportPath).toBe("/f.json");
   });
 
