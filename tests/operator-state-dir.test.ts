@@ -17,11 +17,18 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
+import { liveTreeRefusal } from "../src/archive/extract.js";
+import { listLiveTree } from "../src/archive/prfiles.js";
 import { cmdInstall } from "../src/cli.js";
+import { INBOX_REL_DIR, companionInboxDir } from "../src/companioninbox.js";
+import { loadConfig } from "../src/config.js";
+import { PiSessionManager } from "../src/sessions.js";
 import { fsDeniedLine } from "../src/fsdenied.js";
 import {
+  DAEMON_RUNTIME_DIRS,
   DaemonStateRefusal,
+  operatorDir,
   operatorReportsDir,
   operatorStateDir,
   placeDaemonState,
@@ -104,6 +111,25 @@ describe("operatorStateDir", () => {
   });
 });
 
+// The daemon's other runtime dirs live where its state does: inside the
+// package, an update would take the verdicts, digests, archive, worktrees and
+// wake drop-boxes with it.
+describe("operatorDir", () => {
+  // MUTATION: return join(root, name) for every kind — the installs below fail.
+  it("is <name> in the state home for a package-manager install, <root>/<name> for a checkout and the image", () => {
+    const global = join(tmp, "prefix", "lib", "node_modules", "@quickchatai", "quickreview");
+    const local = join(tmp, "proj", "node_modules", "@quickchatai", "quickreview");
+    const checkout = join(tmp, "checkout");
+    expect(DAEMON_RUNTIME_DIRS).toEqual(["verdict", "digest", "archive", "wt"]);
+    for (const name of [...DAEMON_RUNTIME_DIRS, "inject"]) {
+      expect(operatorDir(global, name, env)).toBe(join(stateHome(env), name));
+      expect(operatorDir(local, name, env)).toBe(join(stateHome(env), name));
+      expect(operatorDir(checkout, name, env)).toBe(join(checkout, name));
+      expect(operatorDir("/opt/qcr", name, env)).toBe(join("/opt/qcr", name));
+    }
+  });
+});
+
 // The daemon's state lives where the operator verbs, the TUI and compare read
 // it: `operatorStateDir`, the one rule. A checkout and the image keep
 // `<root>/state`; a package-manager install keeps it in the state home, and
@@ -145,6 +171,43 @@ describe("placeDaemonState", () => {
     const nm = installed("img1");
     expect(placeDaemonState(nm, { ...env, QCR_IMAGE_TOOL_UID: "1001" })).toBe(join(nm, "state"));
     expect(existsSync(join(nm, "state"))).toBe(false);
+    for (const name of DAEMON_RUNTIME_DIRS) {
+      expect(existsSync(join(checkout, name)), name).toBe(false);
+      expect(existsSync(join(nm, name)), name).toBe(false);
+    }
+  });
+
+  // The sessions write verdict/… and read wt/… relative to the app root, and
+  // the daemon's modules address each runtime dir as <root>/<name>.
+  // MUTATION: link only <root>/state in placeDaemonState — a verdict written
+  // under <root>/verdict lands inside the package, and this fails.
+  it("a package-manager install: each runtime dir is its dir in the state home, reached from <root>/<name> too", () => {
+    const root = installed("pm5");
+    const e = envOf("pm5");
+    placeDaemonState(root, e);
+    for (const name of DAEMON_RUNTIME_DIRS) {
+      expect(lstatSync(join(root, name)).isSymbolicLink(), name).toBe(true);
+      writeFileSync(join(root, name, "probe"), name);
+      expect(readFileSync(join(operatorDir(root, name, e), "probe"), "utf8")).toBe(name);
+    }
+    // Booting again (the links already there) places them the same way.
+    expect(placeDaemonState(root, e)).toBe(operatorStateDir(root, e));
+    // The wake drop-boxes are opened by the rule alone: no link, nothing
+    // inside the package.
+    expect(existsSync(join(root, "inject"))).toBe(false);
+  });
+
+  // MUTATION: replace a real <root>/wt with the link in placeDaemonState —
+  // worktrees a daemon made inside the package are set aside, and this fails.
+  it("refuses a runtime dir that is a directory inside the package, and moves nothing", () => {
+    const root = installed("pm6");
+    mkdirSync(join(root, "wt", "pr-1"), { recursive: true });
+    writeFileSync(join(root, "wt", "pr-1", "f"), "old");
+    expect(() => placeDaemonState(root, envOf("pm6"))).toThrow(DaemonStateRefusal);
+    expect(() => placeDaemonState(root, envOf("pm6"))).toThrow(
+      new RegExp(`${join(root, "wt")} is a directory inside the package`),
+    );
+    expect(readFileSync(join(root, "wt", "pr-1", "f"), "utf8")).toBe("old");
   });
 
   // MUTATION: replace a real <root>/state with the link in placeDaemonState —
@@ -185,6 +248,91 @@ describe("placeDaemonState", () => {
       }
     },
   );
+});
+
+// The operator's readers of the daemon's dirs open them by the rule, not
+// through the links: those exist only once a daemon has run from the package.
+describe("the archive's readers open the daemon's dirs where the rule puts them", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+  const installedAt = (name: string): { root: string; home: string } => {
+    const root = join(tmp, name, "lib", "node_modules", "@quickchatai", "quickreview");
+    mkdirSync(root, { recursive: true });
+    const home = join(tmp, name, "state-home");
+    vi.stubEnv("QCR_STATE_HOME", home);
+    return { root, home };
+  };
+
+  // MUTATION: list join(root, "state") or join(root, "inject") in listLiveTree
+  // again — a package-manager install's plan finds nothing, and this fails.
+  it("listLiveTree, in a package-manager install no daemon has linked", async () => {
+    const { root, home } = installedAt("rd1");
+    mkdirSync(join(home, "round-prompts"), { recursive: true });
+    writeFileSync(join(home, "round-prompts", "pr-5-round-1.md"), "x");
+    mkdirSync(join(home, "inject", "pr-5"), { recursive: true });
+    mkdirSync(join(home, "archive", "pr-6"), { recursive: true });
+    mkdirSync(join(home, "verdict", "processed"), { recursive: true });
+    writeFileSync(join(home, "verdict", "processed", "2026-01-01-pr-5-round-1.json"), "{}");
+    const listing = await listLiveTree(root, join(home, "pi-sessions"));
+    expect([...listing.injectDirs.keys()]).toEqual([5]);
+    expect([...listing.archiveDirs.keys()]).toEqual([6]);
+    const prsOf = (cls: string): number[] => [
+      ...(listing.flat.find(([c]) => c === cls)?.[1].keys() ?? []),
+    ];
+    expect(prsOf("round_prompts")).toEqual([5]);
+    expect(prsOf("verdicts")).toEqual([5]);
+  });
+
+  // MUTATION: name join(root, "archive") among liveTreeRefusal's trees again —
+  // an extraction into the live archive is let through, and this fails.
+  it("an extraction is refused into the live archive and state of a package-manager install", async () => {
+    const { root, home } = installedAt("rd2");
+    mkdirSync(join(home, "archive"), { recursive: true });
+    expect(await liveTreeRefusal(join(home, "archive", "out"), root, join(home, "s"))).toMatch(
+      /inside archive\//,
+    );
+    expect(await liveTreeRefusal(join(home, "agents", "out"), root, join(home, "s"))).toMatch(
+      /inside state\//,
+    );
+  });
+});
+
+// The wake drop-boxes are built only by their sanctioned modules
+// (tests/single-shepherd.test.ts), and each opens them by the rule: a
+// session's own and the companion inbox. Inside the package, an update would
+// drop the wakes still queued there.
+describe("the wake drop-boxes are where the rule keeps them", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  // MUTATION: return join(root, INBOX_REL_DIR) from companionInboxDir again —
+  // a package-manager install's inbox is written inside the package, and this fails.
+  it("the companion inbox", () => {
+    const pkg = join(tmp, "cib", "lib", "node_modules", "@quickchatai", "quickreview");
+    vi.stubEnv("QCR_STATE_HOME", join(tmp, "cib", "state-home"));
+    expect(companionInboxDir(pkg)).toBe(
+      join(tmp, "cib", "state-home", "inject", "companion-inbox"),
+    );
+    const checkout = join(tmp, "checkout");
+    expect(companionInboxDir(checkout)).toBe(join(checkout, INBOX_REL_DIR));
+  });
+
+  // MUTATION: return join(this.root, "inject", session) from
+  // PiSessionManager.injectDir again — this fails.
+  it("a session's drop-box", () => {
+    const pkg = join(tmp, "sib", "lib", "node_modules", "@quickchatai", "quickreview");
+    vi.stubEnv("QCR_STATE_HOME", join(tmp, "sib", "state-home"));
+    const cfg = loadConfig(resolve(import.meta.dirname, "fixtures", "config.toml"));
+    const exec = async () => ({ code: 1, stdout: "", stderr: "" });
+    const sessions = new PiSessionManager({ cfg, root: pkg, exec });
+    expect(sessions.injectDir("pr-7")).toBe(join(tmp, "sib", "state-home", "inject", "pr-7"));
+    const checkout = join(tmp, "checkout");
+    expect(new PiSessionManager({ cfg, root: checkout, exec }).injectDir("pr-7")).toBe(
+      join(checkout, "inject", "pr-7"),
+    );
+  });
 });
 
 describe("fsDeniedLine", () => {

@@ -92,7 +92,7 @@ import {
   type ReviewRequestKind,
 } from "./securityrequest.js";
 import { STATE_REQUEST } from "./staterequest.js";
-import { operatorStateDir } from "./homes.js";
+import { operatorDir, operatorStateDir } from "./homes.js";
 import {
   PostingOutbox,
   jobPath as postingJobPath,
@@ -543,7 +543,9 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
       }
     : undefined;
 
-  const verdictDir = join(root, "verdict");
+  // Where the sessions' verdicts land, by the rule that places the state
+  // (src/homes.ts operatorDir).
+  const verdictDir = operatorDir(root, "verdict");
   const verdicts = new VerdictWatcher({
     cfg,
     store,

@@ -85,6 +85,11 @@ it("in a package-manager install, opens the state database the operator verbs ad
   const deps = fixture.deps as ChecklistDeps;
   expect(deps.restart.statusPath).toBe(join(home, "status.json"));
   expect(deps.digest.statusPath).toBe(join(home, "status.json"));
+  // The daemon's digests and wake drop-boxes are where the state is, too.
+  // MUTATION: read `join(root, "digest")` in cmdChecklist again, or let the
+  // ping-pong probe write `join(root, "inject")` — this fails.
+  expect(deps.digest.digestDir).toBe(join(home, "digest"));
+  expect(deps.pingPong.injectDir).toBe(join(home, "inject"));
 });
 
 // A polling-only install has no webhook secret and its route refuses every

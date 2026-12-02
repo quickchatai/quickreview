@@ -528,15 +528,65 @@ describe("held wakes ride the round's own worker", () => {
       expect(handoff.take(PR)).toEqual([]);
     });
 
-    it("serves the supervisor's wakes dependency: take and ack by the request's PR", () => {
+    it("serves the supervisor's wakes dependency: take and ack by the request's PR", async () => {
       hold("author replied");
       const wakes = new HeldWakeHandoff(store).forWorker();
 
-      const [batch] = wakes.take({ pr: PR });
+      const [batch] = await wakes.take({ pr: PR });
       expect(batch!.message).toBe("author replied");
       wakes.ack({ pr: PR }, batch!.id);
 
       expect(store.heldWakes(PR)).toEqual([]);
+    });
+
+    // Every wake is about the head the PR row holds: the host revives a wake's checkout at
+    // it. The worker that takes held wakes after its own turn reads the checkout that turn
+    // read, which a push landing meanwhile leaves at another head. Then the wakes stay
+    // held, and go out once the worker has exited, through the host's wake path, which
+    // revives the checkout at the row's head. A checkout head that cannot be read proves
+    // nothing and holds them too.
+    // MUTATION: make forWorker().take skip the checkout check — the recheck goes out into
+    // the checkout at the old head, and this fails.
+    it("holds the wakes from the worker while the PR's checkout is at another head than the row's", async () => {
+      hold("recheck: push", "recheck:push");
+      let at: string | null = "0ld";
+      const asked: number[] = [];
+      const wakes = new HeldWakeHandoff(store, {
+        checkoutHead: async (pr) => {
+          asked.push(pr);
+          return at;
+        },
+      }).forWorker();
+
+      expect(await wakes.take({ pr: PR })).toEqual([]);
+      expect(store.heldWakes(PR)).toHaveLength(1);
+      const held = store
+        .recentEvents(20)
+        .find((event) => event.kind === "wakes_held_checkout_behind");
+      expect(JSON.parse(held?.payload ?? "{}")).toMatchObject({
+        checkout_head: "0ld",
+        pr_head: "abc123",
+      });
+
+      at = null; // unreadable
+      expect(await wakes.take({ pr: PR })).toEqual([]);
+
+      at = "abc123"; // the row's head
+      const [batch] = await wakes.take({ pr: PR });
+      expect(batch!.message).toBe("recheck: push");
+      expect(asked).toEqual([PR, PR, PR]);
+    });
+
+    it("asks nothing of the checkout when the PR holds no wake", async () => {
+      let asked = 0;
+      const wakes = new HeldWakeHandoff(store, {
+        checkoutHead: async () => {
+          asked++;
+          return null;
+        },
+      }).forWorker();
+      expect(await wakes.take({ pr: PR })).toEqual([]);
+      expect(asked).toBe(0);
     });
 
     it("names a delivery by its wakes, so a worker that died before acking is not sent it twice", () => {

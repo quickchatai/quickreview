@@ -26,6 +26,7 @@
 import { createHash } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { operatorDir } from "./homes.js";
 
 /** What an item is, so the companion's prompt can handle each kind. */
 export const INBOX_CLASSES = ["anomaly", "heartbeat", "login", "eod"] as const;
@@ -77,9 +78,12 @@ const ID_RE = INBOX_ID_RE;
  * appends it to the container's root. */
 export const INBOX_REL_DIR = "inject/companion-inbox";
 
-/** The inbox directory under a root — the TUI's runner reads the same path. */
+/** The inbox directory under a root — the TUI's runner reads the same path.
+ * Among the daemon's wake drop-boxes, where it keeps them (src/homes.ts
+ * `operatorDir`): `<root>/${INBOX_REL_DIR}` for a checkout and the image, the
+ * state home's for a package-manager install, never inside the package. */
 export function companionInboxDir(root: string): string {
-  return join(root, INBOX_REL_DIR);
+  return join(operatorDir(root, "inject"), "companion-inbox");
 }
 
 /** The anomaly kinds that mean "the model credential is failing" or is about

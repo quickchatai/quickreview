@@ -321,7 +321,7 @@ export interface WorkerSupervisorDeps {
   ghRead?: GhReader;
   /** Held wakes. Omitted: the worker is told the daemon does not know the op. */
   wakes?: {
-    take(ctx: RequestContext): WakeBatch[];
+    take(ctx: RequestContext): WakeBatch[] | Promise<WakeBatch[]>;
     ack(ctx: RequestContext, id: string): void;
   };
   /** The central lens permit broker. Given: its two ops ride `ops()`, its
@@ -537,7 +537,7 @@ export class WorkerSupervisor {
     if (wakes) {
       ops[WAKES_TAKE_OP] = {
         roles: ["worker"],
-        handle: (ctx) => ({ batches: wakes.take(ctx) }),
+        handle: async (ctx) => ({ batches: await wakes.take(ctx) }),
       };
       ops[WAKES_ACK_OP] = {
         roles: ["worker"],

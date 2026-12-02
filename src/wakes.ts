@@ -376,6 +376,15 @@ function claimNextDelivery(
  * the sweep would read "never delivered" and ask it again (or release a push claim).
  * The injecting flush records nothing of the kind: it hands a wake to a command
  * slot that may yet fail, and the sweep reads that command.
+ *
+ * Every wake is about the head the PR row holds: the host revives a wake's
+ * checkout at it (src/worker-session-host.ts). A worker takes held wakes after
+ * its own turn, in the checkout that turn read, which a push landing meanwhile
+ * leaves at another head. So the worker is given them only while the checkout
+ * is at the row's head (`checkoutHead`); otherwise they stay held, and go out
+ * once the worker has exited, through the host's wake path, which revives the
+ * checkout at the row's head. A checkout head that cannot be read proves
+ * nothing, and holds them too.
  */
 export class HeldWakeHandoff {
   private readonly out = new Map<
@@ -383,17 +392,41 @@ export class HeldWakeHandoff {
     { pr: number; ids: number[]; token: string; rechecks: string[] }
   >();
 
-  constructor(private readonly store: StateStore) {}
+  constructor(
+    private readonly store: StateStore,
+    private readonly opts: {
+      /** The commit the PR's checkout is at now, or null when it cannot be
+       * read. Omitted: the checkout is not asked (a host with no checkout). */
+      checkoutHead?: (pr: number) => Promise<string | null>;
+    } = {},
+  ) {}
 
   /** The shape `WorkerSupervisorDeps.wakes` takes: a request names its PR in its context. */
   forWorker(): {
-    take(ctx: { pr: number }): WakeBatch[];
+    take(ctx: { pr: number }): Promise<WakeBatch[]>;
     ack(ctx: { pr: number }, id: string): void;
   } {
     return {
-      take: (ctx) => this.take(ctx.pr),
+      take: async (ctx) => ((await this.checkoutAtRowHead(ctx.pr)) ? this.take(ctx.pr) : []),
       ack: (ctx, id) => this.ack(ctx.pr, id),
     };
+  }
+
+  /** May the worker be given the PR's held wakes: is its checkout at the head
+   * the PR row holds? True with nothing held (nothing is read), or with no
+   * checkout reader. */
+  private async checkoutAtRowHead(pr: number): Promise<boolean> {
+    const read = this.opts.checkoutHead;
+    if (read === undefined || !this.store.hasHeldWakes(pr)) return true;
+    const want = (this.store.getPr(pr)?.head_sha ?? "").toLowerCase();
+    const at = await read(pr).catch(() => null);
+    if (want !== "" && at !== null && at.toLowerCase() === want) return true;
+    this.store.logEvent("wakes_held_checkout_behind", pr, {
+      checkout_head: at,
+      pr_head: want === "" ? null : want,
+      held: this.store.heldWakes(pr).length,
+    });
+    return false;
   }
 
   /** The PR's next delivery unit, or none. One at a time: the worker takes again after its ack. */

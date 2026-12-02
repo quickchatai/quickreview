@@ -686,12 +686,18 @@ describe("the digest §4 writes reaches the file the daemon reads", () => {
     store.close();
   });
 
-  it("wire.ts hands the timer this section and routes the command to routeEodDigest under its root", () => {
+  // The digest dir is the rule's (src/homes.ts operatorDir: <root>/digest, or
+  // the state home's for a package-manager install), and the one the readers open.
+  it("wire.ts hands the timer this section and routes the command to routeEodDigest in the daemon's digest dir", () => {
     const wire = readFileSync(join(ROOT, "src", "wire.ts"), "utf8");
     expect(wire).toMatch(/digestDelivery: renderDigestDeliverySection,/);
+    expect(wire).toMatch(/const digestDir = operatorDir\(root, "digest"\);/);
     expect(wire).toMatch(
-      /eodDigest\(digest\) \{\s*return routeEodDigest\(join\(root, "digest"\), d\.store, digest\);\s*\}/,
+      /eodDigest\(digest\) \{\s*return routeEodDigest\(digestDir, d\.store, digest\);\s*\}/,
     );
+    expect(wire).toMatch(/digestWritten\(date, digestDir\)/);
+    expect(wire).toMatch(/latestDigestHeadline\(digestDir\)/);
+    expect(wire).not.toMatch(/join\(root, "digest"\)/);
   });
 });
 

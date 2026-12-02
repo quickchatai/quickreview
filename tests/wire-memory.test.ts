@@ -112,10 +112,11 @@ describe("wire.ts: the memory phase is actually connected", () => {
     // prompts/eod-sweep.md has the overseer (cwd = the sandbox root) write
     // `digest/<date>.md`. A readiness probe on state/digest/ would never see
     // it, so the watch would never close early and would run its whole window.
-    expect(wire).toContain('latestDigestHeadline(join(root, "digest"))');
-    expect(wire).toMatch(
-      /digestReady:\s*\(date\)\s*=>\s*digestWritten\(date, join\(root, "digest"\)\)/,
-    );
+    // The dir is the rule's (src/homes.ts operatorDir): `<root>/digest`, or for
+    // a package-manager install the state home's, which `<root>/digest` links to.
+    expect(wire).toMatch(/const digestDir = operatorDir\(root, "digest"\);/);
+    expect(wire).toContain("latestDigestHeadline(digestDir)");
+    expect(wire).toMatch(/digestReady:\s*\(date\)\s*=>\s*digestWritten\(date, digestDir\)/);
     expect(wire).not.toMatch(/"state",\s*"digest"/);
   });
 });

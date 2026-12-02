@@ -691,6 +691,16 @@ records the quiet anomaly `recheck_wake_dropped`. A dropped author reply,
 should a later change ever make one possible, is the WAKE anomaly
 `author_reply_wake_dropped`.
 
+Every wake is about the head the PR row holds, and is read in a checkout at
+that head: the worker host revives a wake's checkout at it. A round's own
+worker takes the wakes held during its round after its turns
+(`HeldWakeHandoff`, `wakes.take`), in the checkout the round read, so it is
+given them only while that checkout is at the row's head
+(`WorktreeManager.checkoutHead`). After a push mid-round they stay held
+(`wakes_held_checkout_behind`) and go out once the worker has exited, through
+the host's wake path, which revives the checkout first; a checkout head that
+cannot be read holds them the same way.
+
 **Self-requeue.** Round-level recovery lives in `src/verdicts.ts selfRequeue()`
 and covers a dead session, a live-but-wedged session (killed first, then
 rebirthed), a lost prompt, a `head_moved` ending, an infrastructure stage

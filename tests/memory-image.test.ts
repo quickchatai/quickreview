@@ -38,6 +38,7 @@ import {
   LOCAL_EMBEDDING,
   OPENVIKING_DEFAULTS,
   RETIRED_LOCAL_EMBEDDING,
+  isBareFileName,
   ovConfEmbedder,
   parseConfig,
   resolveOpenVikingPaths,
@@ -1226,11 +1227,13 @@ describe("memory entrypoint — executed against a stub app root", () => {
   });
 
   // A stub app root: every boot script records its name, the config module
-  // answers `enabled`, and sidecar-main records the secrets mount it was given.
+  // answers `enabled` and carries the config's own key-file name rule (the
+  // real `isBareFileName`, as built), and sidecar-main records the secrets
+  // mount it was given.
   function boot(
     enabled: boolean,
-    extra: { cfg?: Record<string, unknown>; env?: Record<string, string> } = {},
-  ): { calls: string[]; mount: string; report: string } {
+    extra: { cfg?: Record<string, unknown>; env?: Record<string, string>; noRule?: boolean } = {},
+  ): { calls: string[]; mount: string; report: string; stderr: string } {
     const app = join(dir, "app");
     mkdirSync(join(app, "scripts"), { recursive: true });
     mkdirSync(join(app, "dist/src/openviking"), { recursive: true });
@@ -1244,7 +1247,8 @@ describe("memory entrypoint — executed against a stub app root", () => {
     }
     writeFileSync(
       join(app, "dist/src/config.js"),
-      `export const loadConfig = () => ({ openviking: ${JSON.stringify({ enabled, ...extra.cfg })} });\n`,
+      `export const loadConfig = () => ({ openviking: ${JSON.stringify({ enabled, ...extra.cfg })} });\n` +
+        (extra.noRule ? "" : `export ${isBareFileName.toString()}\n`),
     );
     writeFileSync(
       join(app, "dist/src/openviking/sidecar-main.js"),
@@ -1273,6 +1277,7 @@ describe("memory entrypoint — executed against a stub app root", () => {
       calls: calls.filter((c) => !c.startsWith("main:") && !c.startsWith("report:")),
       mount: main.slice(5),
       report: report.slice(7),
+      stderr: r.stderr,
     };
   }
 
@@ -1306,6 +1311,57 @@ describe("memory entrypoint — executed against a stub app root", () => {
       );
       expect(fromEnv).toContain(`--root-key-file ${secrets}/env_root`);
       expect(fromEnv).toContain(`--reviewer-key-file ${secrets}/custom_rev`);
+    },
+  );
+
+  // A key file name is joined onto the secrets dir by every boot step, so the
+  // sidecar holds a name to the rule the config load holds `[openviking]
+  // *_key_file` to (config.ts `isBareFileName`), whichever source gave it: the
+  // environment deploy.sh and ansible fill, or config.toml. A name that is not
+  // one plain file name skips the boot steps that would read or write it, with
+  // a line saying which; the sidecar still comes up (degrade, never block).
+  // MUTATION: drop the key-file name check from the memory entrypoint — the
+  // boot provisions `--root-key-file <secrets>/../root` and this fails.
+  it(
+    "refuses a key file name that is not one plain file name in the secrets dir, from the environment or the config",
+    { timeout: PROCESS_TIMEOUT_MS },
+    () => {
+      const bad = ["../root", "keys/root", "a\\b", ".", "..", " padded", "padded ", "nbsp\u00a0"];
+      const cases: Array<[string, string]> = [
+        ...bad.map((name): [string, string] => ["QCR_OPENVIKING_ROOT_KEY_FILE", name]),
+        ["QCR_OPENVIKING_REVIEWER_KEY_FILE", "../rev"],
+        ["QCR_OPENVIKING_REVIEWER_KEY_FILE", "nbsp\u00a0"],
+        ["QCR_OPENVIKING_EMBEDDING_KEY_FILE", "../embed"],
+        ["QCR_OPENVIKING_EMBEDDING_KEY_FILE", "."],
+      ];
+      for (const [knob, name] of cases) {
+        expect(isBareFileName(name), name).toBe(false);
+        const r = boot(true, { env: { [knob]: name } });
+        expect(r.calls, `${knob}=${JSON.stringify(name)}`).toEqual([]);
+        expect(r.stderr).toContain(knob);
+        expect(r.stderr).toContain("boot steps skipped");
+        // the sidecar still comes up
+        expect(r.mount).toBe(join(dir, "secrets"));
+      }
+      // config.toml's names are held to the same rule
+      const fromConfig = boot(true, { cfg: { reviewer_key_file: "../rev" } });
+      expect(fromConfig.calls).toEqual([]);
+      expect(fromConfig.stderr).toContain("reviewer_key_file");
+      // a plain name, from either source, boots as before
+      const plain = boot(true, {
+        cfg: { reviewer_key_file: "rev.key" },
+        env: { QCR_OPENVIKING_ROOT_KEY_FILE: "root.key-2" },
+      });
+      expect(plain.calls.map((c) => c.split(" ")[0])).toEqual([
+        "openviking-ov-conf",
+        "openviking-reembed",
+        "openviking-provision",
+      ]);
+      expect(plain.stderr).not.toContain("boot steps skipped");
+      // a build that cannot answer for the rule proves no name plain
+      const unasked = boot(true, { noRule: true });
+      expect(unasked.calls).toEqual([]);
+      expect(unasked.stderr).toContain("could not be checked");
     },
   );
 

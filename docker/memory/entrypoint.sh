@@ -73,13 +73,17 @@ ov_config_value() {
     'const m = await import(process.argv[1]); process.stdout.write(String(m.loadConfig().openviking[process.argv[2]] ?? ""))' \
     "$APP/dist/src/config.js" "$1" 2>/dev/null || true
 }
+OV_ROOT_KEY_FILE_FROM=QCR_OPENVIKING_ROOT_KEY_FILE
+OV_REVIEWER_KEY_FILE_FROM=QCR_OPENVIKING_REVIEWER_KEY_FILE
 if [[ -z "${QCR_OPENVIKING_ROOT_KEY_FILE:-}" ]]; then
   OV_ROOT_KEY_FILE="$(ov_config_value root_key_file)"
   OV_ROOT_KEY_FILE="${OV_ROOT_KEY_FILE:-openviking_root_key}"
+  OV_ROOT_KEY_FILE_FROM="config.toml [openviking] root_key_file"
 fi
 if [[ -z "${QCR_OPENVIKING_REVIEWER_KEY_FILE:-}" ]]; then
   OV_REVIEWER_KEY_FILE="$(ov_config_value reviewer_key_file)"
   OV_REVIEWER_KEY_FILE="${OV_REVIEWER_KEY_FILE:-openviking_reviewer_key}"
+  OV_REVIEWER_KEY_FILE_FROM="config.toml [openviking] reviewer_key_file"
 fi
 # The users to provision, the same way: compose names none in the environment.
 if [[ -z "${QCR_OPENVIKING_PROVISION_USERS:-}" ]]; then
@@ -123,6 +127,37 @@ fi
 if [[ "$BOOT_OK" == 1 ]] && ! { [[ -L "$HOME/.openviking" ]] || ln -sfn "$OV_HOME" "$HOME/.openviking"; }; then
   BOOT_OK=0
   echo "openviking: state link failed; boot steps skipped" >&2
+fi
+
+# Every key file name is joined onto the secrets dir by the steps below, so
+# each is held to the rule the config load holds [openviking] *_key_file to:
+# one plain file name there (config.ts isBareFileName, asked of the image's
+# own build), whichever source gave it — the environment deploy.sh and ansible
+# fill, or config.toml. A name that is not, or one the rule cannot be asked
+# about, skips the boot steps that would read or write it; the sidecar still
+# comes up and memory degrades, as the daemon refuses that config outright.
+ov_bare_file_name() {
+  node --input-type=module -e \
+    'const m = await import(process.argv[1]); process.exit(m.isBareFileName(process.argv[2]) ? 0 : 3)' \
+    "$APP/dist/src/config.js" "$1" 2>/dev/null
+}
+ov_check_key_file() { # <where the name came from> <name>
+  local rc=0
+  ov_bare_file_name "$2" || rc=$?
+  if [[ "$rc" == 0 ]]; then
+    return 0
+  fi
+  BOOT_OK=0
+  if [[ "$rc" == 3 ]]; then
+    echo "openviking: $1 must be a bare file name inside the secrets dir (got '$2'); boot steps skipped" >&2
+  else
+    echo "openviking: $1 = '$2' could not be checked (the config module did not load); boot steps skipped" >&2
+  fi
+}
+if [[ "$BOOT_OK" == 1 ]]; then
+  ov_check_key_file "$OV_ROOT_KEY_FILE_FROM" "$OV_ROOT_KEY_FILE"
+  ov_check_key_file "$OV_REVIEWER_KEY_FILE_FROM" "$OV_REVIEWER_KEY_FILE"
+  ov_check_key_file QCR_OPENVIKING_EMBEDDING_KEY_FILE "$OV_EMBEDDING_KEY_FILE"
 fi
 
 if [[ "$BOOT_OK" == 1 ]]; then

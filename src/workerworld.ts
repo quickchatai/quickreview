@@ -269,7 +269,11 @@ export function buildWorkerWorld(o: WorkerWorldOptions): WorkerWorld {
     };
   };
 
-  const wakes = new HeldWakeHandoff(store);
+  // A worker is given its PR's held wakes only while the PR's checkout is at the
+  // head the row holds: the head every wake is about (src/wakes.ts).
+  const wakes = new HeldWakeHandoff(store, {
+    checkoutHead: (pr) => sessions.worktrees.checkoutHead(pr),
+  });
   const journal = new PostingJournal({
     dir: join(stateDir, "posting-receipts"),
     repo: cfg.github.repo,

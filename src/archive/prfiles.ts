@@ -17,6 +17,7 @@ import type { Dirent } from "node:fs";
 import { lstat, readdir } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 import { performance } from "node:perf_hooks";
+import { operatorDir, operatorStateDir } from "../homes.js";
 import { isSessionTranscript } from "../sessionjsonl.js";
 import type { StateStore } from "../state.js";
 
@@ -175,17 +176,20 @@ export const LIVE_TREES = [
 ] as const satisfies ReadonlyArray<readonly [SmallClass, string]>;
 
 /** List every live directory once. Throws when one cannot be listed (an
- * unreadable listing is never "nothing there"). */
+ * unreadable listing is never "nothing there"). Each is opened where the
+ * daemon keeps it (src/homes.ts `operatorStateDir`, `operatorDir`), so an
+ * operator's plan reads a package-manager install's dirs in the state home,
+ * whether or not a daemon has linked them into the package yet. */
 export async function listLiveTree(
   root: string,
   sessionsRoot: string,
   meter: SpanMeter = new SpanMeter(),
 ): Promise<LiveListing> {
-  const stateDir = join(root, "state");
+  const stateDir = operatorStateDir(root);
   const sessionDirs = groupBy(meter, sessionsRoot, await listDir(sessionsRoot), PR_DIR, "dir");
   const injectRoot = dirname(injectDirOf(root, 0));
   const injectDirs = groupBy(meter, injectRoot, await listDir(injectRoot), PR_DIR, "dir");
-  const archiveRoot = join(root, "archive");
+  const archiveRoot = operatorDir(root, "archive");
   const archiveDirs = groupBy(meter, archiveRoot, await listDir(archiveRoot), PR_DIR, "dir");
   const flat: LiveListing["flat"] = [];
   const listing = async (
@@ -212,17 +216,19 @@ export async function listLiveTree(
   await listing("session_files", join(stateDir, "session-prompts"), SESSION_PROMPT);
   await listing("session_files", join(stateDir, "sessions"), SESSION_STATE);
   await listing("session_files", join(stateDir, "round-progress"), PROGRESS);
-  await listing("verdicts", join(root, "verdict", "processed"), VERDICT, "any");
-  await listing("verdicts", join(root, "verdict", "failed"), VERDICT, "any");
+  const verdictDir = operatorDir(root, "verdict");
+  await listing("verdicts", join(verdictDir, "processed"), VERDICT, "any");
+  await listing("verdicts", join(verdictDir, "failed"), VERDICT, "any");
   await listing("ledger", join(stateDir, "ledgers"), LEDGER);
   for (const [cls, tree] of LIVE_TREES) await listing(cls, join(stateDir, tree), PR_DIR, "dir");
   return { sessionDirs, injectDirs, archiveDirs, flat, unclassified };
 }
 
-/** `inject/pr-<n>/`, the PR session's drop-box. The archiver only LISTS it
- * (an undelivered top-level wake holds the PR) and archives what was
- * consumed; it never puts a wake there. */
-export const injectDirOf = (root: string, pr: number): string => join(root, "inject", `pr-${pr}`);
+/** `inject/pr-<n>/`, the PR session's drop-box, where the daemon keeps it
+ * (`operatorDir`). The archiver only LISTS it (an undelivered top-level wake
+ * holds the PR) and archives what was consumed; it never puts a wake there. */
+export const injectDirOf = (root: string, pr: number): string =>
+  join(operatorDir(root, "inject"), `pr-${pr}`);
 
 /** The top-level `*.md` files of a PR's inject dir — its undelivered wakes
  * (an eligibility input). [] when the dir is absent; throws when it cannot be
