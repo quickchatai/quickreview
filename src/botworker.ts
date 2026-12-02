@@ -143,7 +143,7 @@ import {
 } from "@quickchatai/pi-quickreview/src/engine/tooluid.js";
 import { connectFromEnv, type IpcClient } from "./ipc/client.js";
 import { brokerPermits } from "./ipc/permits.js";
-import { IpcError, POST_HANDED_OVER, type IpcEventKind } from "./ipc/protocol.js";
+import { IpcError, POST_LANDED, type IpcEventKind } from "./ipc/protocol.js";
 import { routeReportOf } from "./ipc/routereport.js";
 import {
   WAKES_ACK_OP,
@@ -471,11 +471,13 @@ export function jsonlAnswered(file: string, marker: string): boolean {
 const POST_RE = /(?:^|[\s/;&|(])(post-review|approve-pr|reply-thread)\.sh(?:\s|$)/;
 
 /** Whether `output` holds the line the post shim prints last on a post the
- * daemon took, for the script `name` (protocol.ts POST_HANDED_OVER), alone on
- * its line: a read of the script or of the shim shows no such line, and a post
- * the daemon only recorded in dry-run ends with another (POST_DRY_RUN). */
-function postHandedOver(name: string, output: string): boolean {
-  return output.split("\n").some((l) => l.trim() === `${name}: ${POST_HANDED_OVER}`);
+ * daemon sent to GitHub on that call, for the script `name` (protocol.ts
+ * POST_LANDED), alone on its line: a read of the script or of the shim shows
+ * no such line, and a post the daemon only recorded in dry-run, found already
+ * confirmed, deferred or holds in flight ends with another (POST_DRY_RUN,
+ * POST_HANDED_OVER). */
+function postLanded(name: string, output: string): boolean {
+  return output.split("\n").some((l) => l.trim() === `${name}: ${POST_LANDED}`);
 }
 
 /** The line scripts/commit-verdict.sh prints once it has published a verdict,
@@ -549,9 +551,9 @@ class RoundWatch {
       this.verdictWritten = true;
       this.report("verdict_written", {});
     }
-    // The same for a post: the script must have run and the daemon taken it.
+    // The same for a post: the script must have run and the daemon landed it.
     const post = POST_RE.exec(command);
-    if (post && postHandedOver(post[1]!, output)) {
+    if (post && postLanded(post[1]!, output)) {
       this.posted++;
       this.report("posted", { script: `${post[1]}.sh` });
     }
@@ -815,8 +817,9 @@ export async function runBotWorker(args: WorkerArgs, deps: WorkerDeps): Promise<
         : {}),
     });
     // What the round has cost, priced the way the transcript is (the core's
-    // pricing.ts): the session's assistant messages and the passes its lens tools
-    // reported, each run once, and, at the end, the lens ledger's warm-ups. The
+    // pricing.ts): the session's assistant messages, its compaction summary,
+    // and the passes its lens tools reported, each run once, and, at the end,
+    // the lens ledger's warm-ups. The
     // daemon's est_usd takes it in place of measuring the transcript. A round
     // with a call pi stamped at zero for its tokens (a model pi has no price
     // for) has no total: `total_usd` is null, which the daemon keeps nothing of,
@@ -827,6 +830,7 @@ export async function runBotWorker(args: WorkerArgs, deps: WorkerDeps): Promise<
         const type = event["type"];
         if (
           type === "message_end" ||
+          type === "compaction_end" ||
           type === "tool_execution_update" ||
           type === "tool_execution_end"
         )

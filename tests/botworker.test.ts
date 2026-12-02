@@ -429,7 +429,7 @@ describe("a round at birth", () => {
   // A read of a post script names it and succeeds; the post client says the
   // daemon took a post only when one ran.
   // MUTATION: report posted for any successful command that names a post
-  // script (drop the postHandedOver test in RoundWatch) — the reads below
+  // script (drop the postLanded test in RoundWatch) — the reads below
   // report posts nobody made, and this fails.
   it("a command that only reads a post script posts nothing, and none is reported", async () => {
     const { code } = await round(
@@ -452,7 +452,7 @@ describe("a round at birth", () => {
 
   // The client's last line for a post the daemon only recorded in dry-run is
   // not the hand-over line (src/ipc/postshim.ts; post-shim.test.ts pins it).
-  // MUTATION: count a post on any `<script>: ` last line in postHandedOver — the
+  // MUTATION: count a post on any `<script>: ` last line in postLanded — the
   // dry-run record below is reported as a post, and this fails.
   it("a post the daemon only recorded in dry-run is no post, and none is reported", async () => {
     const { code, spec } = await round(
@@ -463,6 +463,24 @@ describe("a round at birth", () => {
     expect(code).toBe(EXIT.ok);
     expect(spec.env["QCR_TEST_POST_STATUS"]).toBe("dryrun");
     // the client ran and the daemon had it: in dry-run
+    expect(world.posts()).toHaveLength(1);
+    expect(daemon.kinds()).not.toContain("posted");
+    expect(daemon.of("done")[0]!.body).toMatchObject({ posted: 0 });
+  });
+
+  // A post the daemon took over but has not landed (deferred, in flight, or
+  // a receipt already recorded) ends with the hand-over line, not the one the
+  // client prints for a post that reached GitHub (protocol.ts POST_LANDED).
+  // MUTATION: count a post on POST_HANDED_OVER too in RoundWatch — the
+  // hand-over below is reported as a post, and this fails.
+  it("a post the daemon only took over is no landed post, and none is reported", async () => {
+    const { code, spec } = await round(
+      "ROUND ORDER for PR 7\n",
+      script([bash(`scripts/post-review.sh 7 COMMENT ${world.dir}/body.md`), say("round done")]),
+      { env: { ...world.spec("probe", "x").env, QCR_TEST_POST_STATUS: "handed" } },
+    );
+    expect(code).toBe(EXIT.ok);
+    expect(spec.env["QCR_TEST_POST_STATUS"]).toBe("handed");
     expect(world.posts()).toHaveLength(1);
     expect(daemon.kinds()).not.toContain("posted");
     expect(daemon.of("done")[0]!.body).toMatchObject({ posted: 0 });
@@ -905,6 +923,36 @@ describe("compaction through ledger-pin", () => {
     expect(readFileSync(join(world.root, "state", "ledgers", "pr-7.md"), "utf8")).toContain(
       "off-by-one",
     );
+  });
+
+  // The summary is a paid request like a turn: the round's price is every
+  // call it made, the summary's included.
+  // MUTATION: drop the compaction_end case from EventCostMeter.add — the
+  // summary's call is missing from total_usd, and this fails.
+  it("what the summary cost is in the round's total_usd", async () => {
+    faux = pricedFaux(() => 0.25);
+    const filler = "word ".repeat(400);
+    const ledger = "LEDGER PR #7 @ aaaaaaa\n- [ ] src/a.ts:2 off-by-one\n";
+    const { code } = await round(
+      `ORDER ${filler}\n`,
+      script([bash("echo reading"), say(`ROUND DONE ${filler}\n\n${ledger}`)]),
+    );
+    expect(code).toBe(EXIT.ok);
+    expect(daemon.of("compacted")[0]!.body).toMatchObject({ status: "compacted" });
+    // Two answers of the main session, and at least one summary call.
+    const calls = faux.state.callCount;
+    expect(calls).toBeGreaterThan(2);
+    expect(daemon.of("done")[0]!.body["total_usd"]).toBeCloseTo(0.25 * calls, 9);
+    // The daemon's transcript measurement reads the same figure off the JSONL,
+    // where pi records the summary's usage on the compaction entry.
+    // MUTATION: drop the compaction entry from usage.ts assistantUsage — the
+    // measurement misses the summary, and this fails.
+    const measured = await new TranscriptIndex().measure({
+      sessionDir: world.sessionDir,
+      startedAt: "2000-01-01T00:00:00.000Z",
+      finishedAt: "2100-01-01T00:00:00.000Z",
+    });
+    expect(measured.usage?.cost_usd).toBeCloseTo(0.25 * calls, 9);
   });
 
   it("is skipped when the spec says so", async () => {

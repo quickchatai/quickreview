@@ -297,8 +297,9 @@ mid-write). This is the single surface the operator TUI polls and the status
 collector picks up.
 
 Top level: `written_at`, `heartbeat`, `dry_run`, `prs[]`, `running_rounds`,
-`max_concurrent_rounds`, `total_spend_usd`, `today_spend_usd`,
-`digest_headline`.
+`max_concurrent_rounds`, `total_spend_usd`, `today_spend_usd` and
+`month_spend_usd` (the operations day and month, `spend_day` in
+`spend_timezone`), `digest_headline`.
 
 Optional blocks, each absent rather than faked when its source has nothing to
 say — a reader must default rather than assume:

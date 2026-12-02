@@ -15,6 +15,7 @@ import {
   sandboxRoot,
   slackTokenPath,
   refusingProfile,
+  requireReviewedRepo,
   validateSlackConfig,
   withProfileOverlays,
   type Config,
@@ -102,6 +103,7 @@ import {
   renderImprovementHandoffSection,
   type FileOutcome,
 } from "./improvements.js";
+import { operatorStateDir, placeDaemonState } from "./homes.js";
 import { homeProfileLookup } from "./install.js";
 import { hostFacts, type HostFacts, type RunHostStatus } from "./runhost.js";
 import {
@@ -236,6 +238,9 @@ export function buildParts(
   // The profile's `[posting]` policy rides the same overlay (packages/pi-plugin/src/postingpolicy.ts).
   // A refusal there refuses the config: one line at the entry, never a stack.
   const overlaid = withProfileOverlays(root, loaded);
+  // The repository the daemon reviews: the parser lets the shipped example's
+  // empty `[github] repo` through, the daemon refuses it here, the same way.
+  requireReviewedRepo(overlaid);
   // A failed optional boot migration leaves its destination incomplete. No
   // client, raw session or supervisor may open it until the next clean boot.
   // Memory switched off for this host (no Docker outside the image) is the
@@ -252,7 +257,7 @@ export function buildParts(
   const minter = githubCredential(cfg.github);
   const gate: MutationGate = new MutationGate(
     cfg.dry_run,
-    join(root, "state", "dryrun"),
+    join(operatorStateDir(root), "dryrun"),
     (intent: MutationIntent) => adapter.executeMutation(intent),
   );
   const adapter: GitHubAdapter = new GitHubAdapter(cfg, minter, gate);
@@ -742,11 +747,17 @@ export function slackOriginStore(root: string, now?: () => Date): OriginStore {
 
 export function createProductionDaemon(parts: ProductionParts = buildParts()): Daemon {
   const { cfg, root, gate, adapter, sessions } = parts;
+  // The daemon's state, where every reader of it opens it (src/homes.ts
+  // operatorStateDir): put there first, before anything opens it. A
+  // package-manager install keeps it in the state home and reaches it from
+  // `<root>/state` too, where its sessions write; an install that cannot is
+  // refused in one line at the entry (src/configrefusal.ts).
+  const stateDir = placeDaemonState(root);
   const memoryBootAt = new Date();
   const log = (msg: string, extra?: unknown) => console.log(`[quickreviewd] ${msg}`, extra ?? "");
   // The last run's heartbeat, read before start() writes this boot's first
   // status.json over it: the Slack `daemon.up` downtime is measured from it.
-  const previousStatus = readPreviousStatus(join(root, "state", "status.json"));
+  const previousStatus = readPreviousStatus(join(stateDir, "status.json"));
 
   // The daemon's one memory store, built in onStart once secrets are readable.
   // Everything that needs it is late-bound through this holder: the round
@@ -795,7 +806,7 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
   });
   // The daemon's one store, built here so the worker world (the host the daemon's
   // state machine speaks to) can exist before the daemon does.
-  const store = new StateStore(join(root, "state", "state.db"));
+  const store = new StateStore(join(stateDir, "state.db"));
   // The bot login's single refresher (src/loginrefresh/), spawned by
   // path so this process imports neither pi nor src/engine/. Only built when
   // `[login_refresh] enabled`.
@@ -938,7 +949,7 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
   let publishedReembed: string | null = null;
   // Worker liveness: the archiver, the startup orphan sweep and operator
   // recovery read the supervisor's lease files, never a tmux listing.
-  const workerLive = createWorkerLiveness({ runDir: runDirOf(join(root, "state")) });
+  const workerLive = createWorkerLiveness({ runDir: runDirOf(stateDir) });
   // The webhook-URL self-heal. Only ever constructed when [ingress]
   // shape = "tunnel-file".
   let webhookHeal: WebhookHealer | null = null;
@@ -1073,7 +1084,7 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
           store: daemon.store,
           ledger: lessonLedger,
           adapter,
-          sidecarPath: (n, k) => priorSidecarPath(join(root, "state"), n, k),
+          sidecarPath: (n, k) => priorSidecarPath(stateDir, n, k),
           log,
         },
         target,
@@ -1113,7 +1124,7 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
     dependencySources: async (worktreePath, files) =>
       renderDependencyNote(
         await prepareDependencySources(worktreePath, files, {
-          cacheDir: join(root, "state", "depcache"),
+          cacheDir: join(stateDir, "depcache"),
           log: (line) => log(`deps: ${line}`),
         }),
       ),
@@ -1359,7 +1370,7 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
         (buildDay) => {
           const fb = feedbackDayAddendum(d.store.feedbackCommentsForDay(buildDay), buildDay);
           const lessonAdd = lessonAddendaFor(cfg.memory.delivery, lessonLedger);
-          const built = buildAgents(join(root, "agents"), join(root, "state", "agents"), {
+          const built = buildAgents(join(root, "agents"), join(stateDir, "agents"), {
             root,
             tiers: cfg.models.tiers,
             riskPasses: cfg.models.risk_passes,
@@ -1756,7 +1767,7 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
       const orphans = reconcileOrphanedRounds(d.store, inFlight, {
         log,
         postingOwed: orphanPostingOwed(
-          join(root, "state", "posting-receipts"),
+          join(stateDir, "posting-receipts"),
           cfg.dry_run,
           cfg.github.repo,
         ),
@@ -1841,7 +1852,7 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
           return resumeLever(leverDeps, pr, issuer, () => d.pump());
         },
         flagOwner(message) {
-          const flags = join(root, "state", "flags");
+          const flags = join(stateDir, "flags");
           mkdirSync(flags, { recursive: true });
           // owner.log; older entries live on in the legacy owner-legacy.log,
           // which nothing writes.

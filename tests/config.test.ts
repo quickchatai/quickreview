@@ -1063,6 +1063,30 @@ describe("[tui] memory_container", () => {
   });
 });
 
+// The memory sidecar and the daemon read the key files as named, joined onto
+// the secrets dir: a name that is not one plain file name there would reach
+// outside it, or be read as one name by one reader and another by the other.
+// The onboarding memory step refused such names already; the config does now
+// too, at load, so no reader ever sees one.
+describe("[openviking] key file names are bare file names in the secrets dir", () => {
+  const BAD = ["", "  ", "../outside", "sub/key", "sub\\key", ".", "..", " padded "];
+  // MUTATION: drop the reviewer_key_file / root_key_file check from
+  // parseOpenViking — every bad name below loads, and this fails.
+  it.each(["reviewer_key_file", "root_key_file", "embedding_key_file"])(
+    "%s: anything but one plain file name refuses the config",
+    (key) => {
+      for (const bad of BAD)
+        expect(
+          () => parseConfig(`[openviking]\n${key} = ${JSON.stringify(bad)}\n`),
+          `${key} = ${JSON.stringify(bad)}`,
+        ).toThrow(new RegExp(`\\[openviking\\] ${key} must be a bare file name`));
+      expect(parseConfig(`[openviking]\n${key} = "ov_key"\n`).openviking[key as never]).toBe(
+        "ov_key",
+      );
+    },
+  );
+});
+
 describe("the deleted overseer session's config knobs", () => {
   const withKeys = (toml: string): string =>
     toml

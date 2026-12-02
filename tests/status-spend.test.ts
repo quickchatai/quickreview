@@ -1,6 +1,7 @@
 // status.json's spend: today's (`today_spend_usd`) and, beside it, the
 // month's so far (`month_spend_usd`), both over the rounds started in the
-// snapshot's UTC day and month. The home's spend line (src/home/spend.ts)
+// operations day and month (`[ops] timezone`, UTC unless named), which the
+// snapshot names (`spend_timezone`, `spend_day`). The home's spend line (src/home/spend.ts)
 // reads auto-review's recorded costs from these two; a snapshot from an
 // older daemon has no month, and the home then says unknown.
 //
@@ -52,6 +53,34 @@ describe("the snapshot's spend", () => {
     const snap = buildStatusSnapshot(store, true, undefined, now);
     expect(snap.today_spend_usd).toBeCloseTo(0.75, 6);
     expect(snap.month_spend_usd).toBeCloseTo(2.5, 6);
+  });
+
+  // `qcr today` and `qcr spend` count the operations day (`[ops] timezone`);
+  // the snapshot's day and month are the same calendar's, and it names it.
+  // MUTATION: keep the UTC day (`at.toISOString().slice(0, 10)`) for the
+  // snapshot's spend — the round just after Tokyo's midnight drops out of
+  // today, and this fails.
+  it("with [ops] timezone, today and this month are the operations day's and month's, named on the snapshot", () => {
+    round(1, "2026-09-30T14:30:00.000Z", 5); // Sep 30 23:30 in Tokyo: last month there
+    round(2, "2026-09-30T15:30:00.000Z", 1.25); // Oct 1 00:30 in Tokyo: this month there
+    round(3, "2026-10-26T14:30:00.000Z", 0.5); // Oct 26 23:30 in Tokyo: yesterday there
+    round(4, "2026-10-26T15:30:00.000Z", 0.75); // Oct 27 00:30 in Tokyo: today there
+    clock = new Date("2026-10-27T03:00:00.000Z"); // Oct 27 12:00 in Tokyo
+    // prettier-ignore
+    const snap = buildStatusSnapshot(
+      store, true, undefined, now,
+      undefined, undefined, undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined, undefined,
+      "Asia/Tokyo",
+    );
+    expect(snap.today_spend_usd).toBeCloseTo(0.75, 6);
+    expect(snap.month_spend_usd).toBeCloseTo(2.5, 6);
+    expect(snap.spend_timezone).toBe("Asia/Tokyo");
+    expect(snap.spend_day).toBe("2026-10-27");
+    // With no zone named, the day is UTC's, and the snapshot says so.
+    const utc = buildStatusSnapshot(store, true, undefined, now);
+    expect(utc.spend_timezone).toBe("UTC");
+    expect(utc.today_spend_usd).toBeCloseTo(0, 6);
   });
 
   it("a month with no rounds yet spends nothing, said as a zero the daemon measured", () => {
@@ -116,6 +145,9 @@ describe("the snapshot's spend", () => {
     delete older.total_unknown_spend_rounds;
     delete older.today_unknown_spend_rounds;
     delete older.month_unknown_spend_rounds;
+    // ...and no zone: it counted the UTC day.
+    delete older.spend_timezone;
+    delete older.spend_day;
     expect(renderStatus(older)).toContain("total spend: $3.00");
     const read = snapshotSpend(JSON.stringify(older), clock.getTime());
     expect(read).toEqual({
@@ -125,7 +157,7 @@ describe("the snapshot's spend", () => {
     // The same snapshot with its counts is a measured none.
     expect(snapshotSpend(JSON.stringify(full), clock.getTime())).toEqual({
       kind: "known",
-      value: { today: 3, month: 3, todayUnknown: 0, monthUnknown: 0 },
+      value: { today: 3, month: 3, todayUnknown: 0, monthUnknown: 0, timeZone: "UTC" },
     });
   });
 });

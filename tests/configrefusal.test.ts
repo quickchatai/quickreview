@@ -8,6 +8,7 @@ import { join, resolve } from "node:path";
 import { ConfigError } from "@quickchatai/pi-quickreview/src/configerror.js";
 import { isConfigRefusal, runRefusingConfig } from "../src/configrefusal.js";
 import { MissingConfigError } from "../src/missingconfig.js";
+import { DaemonStateRefusal } from "../src/homes.js";
 import { parseConfig, withProfileOverlays } from "../src/config.js";
 
 const ROOT = resolve(import.meta.dirname, "..");
@@ -48,6 +49,20 @@ describe("runRefusingConfig", () => {
       t.io,
     );
     expect(t.said).toEqual(["qcr status: no config at /x"]);
+    expect(t.exits).toEqual([1]);
+  });
+
+  // MUTATION: drop the DaemonStateRefusal arm from isConfigRefusal — the
+  // daemon's entry dies with a stack on an install that cannot hold its
+  // state, and this fails.
+  it("and an install whose daemon state cannot be placed the same way", async () => {
+    const t = io();
+    await runRefusingConfig(
+      "[quickreviewd]",
+      () => Promise.reject(new DaemonStateRefusal("/pkg/state is a directory inside the package")),
+      t.io,
+    );
+    expect(t.said).toEqual(["[quickreviewd]: /pkg/state is a directory inside the package"]);
     expect(t.exits).toEqual([1]);
   });
 

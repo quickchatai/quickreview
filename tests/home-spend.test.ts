@@ -332,6 +332,39 @@ describe("auto-review's recorded costs", () => {
   it("unreadable text is unknown", () => {
     expect(snapshotSpend("{not json", NOW).kind).toBe("unknown");
   });
+
+  // The daemon counts its day and month in the operations zone and names it
+  // (`spend_timezone`): the snapshot's day is read in that zone, and the
+  // home's own runs are summed on the same calendar.
+  // MUTATION: ignore spend_timezone in snapshotSpend (read the UTC day) — a
+  // snapshot written at 23:59 Tokyo on the 27th reads as today's at 00:30 on
+  // the 28th, and this fails.
+  it("a snapshot that names its zone is read on that zone's calendar, the home's runs too", async () => {
+    const at = Date.parse("2026-10-27T15:30:00Z"); // Oct 28 00:30 in Tokyo
+    const s = snap({
+      written_at: "2026-10-27T14:59:30.000Z", // Oct 27 23:59 in Tokyo: yesterday there
+      today_spend_usd: 4,
+      month_spend_usd: 6,
+      today_unknown_spend_rounds: 1,
+      month_unknown_spend_rounds: 2,
+      spend_timezone: "Asia/Tokyo",
+    });
+    expect(snapshotSpend(s, at)).toEqual(
+      known({ today: 0, month: 6, todayUnknown: 0, monthUnknown: 2, timeZone: "Asia/Tokyo" }),
+    );
+    // The home's run at 15:10 UTC is Oct 28 00:10 in Tokyo: today on the
+    // daemon's calendar, though the UTC day is still the 27th.
+    const port = spendPort(
+      {
+        home: async () => known([{ at: Date.parse("2026-10-27T15:10:00Z"), usd: 1 }]),
+        auto: async (n) => snapshotSpend(s, n),
+      },
+      () => at,
+    );
+    expect(await port.totals()).toEqual(
+      known({ today: 1, month: 7, todayUnknown: 0, monthUnknown: 2 }),
+    );
+  });
 });
 
 /** A fake Docker: `ps` says whether the daemon runs, `exec cat` gives its

@@ -206,6 +206,20 @@ key name and a value spelling at once.
   `MutationKind`, and no wizard path posts a review, applies a label to a PR, or
   pushes a branch.
 
+## State layout
+
+The daemon's state (`state.db`, `status.json`, `dryrun/`, the posting
+receipts, the round files its sessions write) lives in one directory, which
+every reader of it opens (`operatorStateDir`, `src/homes.ts`): `<root>/state`
+in a checkout and the release image; for an app installed by a package
+manager, the state home (`$XDG_STATE_HOME/qcr/<install>/`), never inside the
+package, which an update replaces. A daemon started from such an install
+links `<root>/state` to the state home at boot (`placeDaemonState`), because
+its sessions write `state/…` relative to the app root. It refuses to start,
+in one line, when `<root>/state` is already a directory or a link elsewhere,
+or the package directory cannot be written. `qcr install where` names the
+state database.
+
 ## Secrets layout
 
 One directory, `0700`, files `0600`, found by the install locator
