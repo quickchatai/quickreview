@@ -2058,7 +2058,8 @@ export class ScanRunner {
       covered: (lens) => coveredBy(entries, lens, depth),
       partial: (lens) => partialRanges(entries, lens, depth),
       kinds: cfg.kinds,
-      price: (lens, tier, effort) => priceStage2Row(pricedUnder(entries, model.spec), cfg, lens, tier, effort, depth),
+      price: (lens, tier, effort) =>
+        priceStage2Row(pricedUnder(entries, model.spec), cfg, lens, tier, effort, depth),
       budgetUsd,
       ...(depth === "deep" ? { floor: cfg.deep_lenses } : {}),
       path,
