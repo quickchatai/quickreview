@@ -228,6 +228,44 @@ describe("(a) blocker parity", () => {
     expect(rows.map((r) => r.status)).toEqual(["missed-by-sandbox", "sandbox-only"]);
   });
 
+  // Two references are one file when they agree on every directory they both
+  // name: an inline comment's path is the full repository path, so two inline
+  // paths must be equal; a reviewer's shorter body reference (`handler.py`,
+  // `api/handler.py`) names the file it is the trailing segments of.
+  // MUTATION: make samePath compare basenames alone — this fails.
+  it("never treats two distinct repository paths as one file because their basenames match", () => {
+    const blockerAt = (source: "old-flow" | "sandbox", path: string): ReviewSnapshot => ({
+      source,
+      state: "REQUEST_CHANGES",
+      body: "",
+      comments: [
+        { path, line: 3, body: "BLOCKER: the default export swallows the rejection" },
+      ],
+    });
+    const distinct = blockerParity(
+      extractBlockers(blockerAt("old-flow", "src/a/index.ts")),
+      extractBlockers(blockerAt("sandbox", "src/b/index.ts")),
+    );
+    expect(distinct.map((r) => r.status)).toEqual(["missed-by-sandbox", "sandbox-only"]);
+    const nested = blockerParity(
+      extractBlockers(blockerAt("old-flow", "api/handler.py")),
+      extractBlockers(blockerAt("sandbox", "v2/api/handler.py")),
+    );
+    expect(nested.map((r) => r.status)).toEqual(["missed-by-sandbox", "sandbox-only"]);
+    // A shorter reference in a body still names the file it ends.
+    const abbreviated: ReviewSnapshot = {
+      source: "old-flow",
+      state: "REQUEST_CHANGES",
+      body: "- `index.ts:3` — blocker: the default export swallows the rejection",
+      comments: [],
+    };
+    const short = blockerParity(
+      extractBlockers(abbreviated),
+      extractBlockers(blockerAt("sandbox", "src/b/index.ts")),
+    );
+    expect(short.map((r) => r.status)).toEqual(["matched"]);
+  });
+
   it("theme words drop stopwords and short tokens; jaccard is symmetric", () => {
     expect(themeWords("The token validation is missing")).toEqual([
       "token",

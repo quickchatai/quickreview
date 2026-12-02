@@ -381,11 +381,24 @@ export function jaccard(a: string[], b: string[]): number {
   return inter / new Set([...a, ...b]).size;
 }
 
-function samePath(a: string, b: string): boolean {
+/** Do two file references name one file? Equal paths do. When both are full
+ * repository paths — an inline comment's path is always one — nothing else
+ * does: `src/a/index.ts` is not `src/b/index.ts`, and `api/handler.py` is not
+ * `v2/api/handler.py`. A reviewer's reference written in prose may be
+ * shorter, so it names the file whose trailing path segments it is
+ * (`handler.py`, `api/handler.py` for `src/api/handler.py`) — never one that
+ * merely shares its basename under another directory. */
+function samePath(a: string, b: string, bothFull: boolean): boolean {
   if (!a || !b) return false;
   if (a === b) return true;
-  const base = (p: string) => p.split("/").pop() ?? p;
-  return base(a) === base(b);
+  if (bothFull) return false;
+  return a.endsWith(`/${b}`) || b.endsWith(`/${a}`);
+}
+
+/** Are two findings about one file (or is either about no named file)? */
+function pathsAgree(a: { path: string; origin?: string }, b: { path: string; origin?: string }) {
+  if (!a.path || !b.path) return true;
+  return samePath(a.path, b.path, a.origin === "inline" && b.origin === "inline");
 }
 
 export interface ParityRow {
@@ -408,7 +421,7 @@ export function blockerParity(
     let bestScore = 0;
     sandboxFindings.forEach((s, i) => {
       if (takenSandbox.has(i)) return;
-      if (o.path && s.path && !samePath(o.path, s.path)) return;
+      if (!pathsAgree(o, s)) return;
       const score = jaccard(o.theme, s.theme);
       if (score > bestScore) {
         bestScore = score;
@@ -567,7 +580,8 @@ export function settledThreadViolations(
   const out: SettledViolation[] = [];
   for (const f of findings) {
     for (const s of settled) {
-      if (s.path && f.path && !samePath(s.path, f.path)) continue;
+      // A ledger row is prose, so its path may be a shorter reference.
+      if (!pathsAgree(s, f)) continue;
       const score = jaccard(f.theme, s.theme);
       if (score >= threshold) out.push({ settled: s, finding: f, score });
     }
