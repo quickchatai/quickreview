@@ -777,7 +777,8 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
 
   const timers: NodeJS.Timeout[] = [];
   let server: ReturnType<typeof createWebhookServer> | null = null;
-  let stopping = false;
+  /** The one shutdown, once begun: every later `stop()` waits for it. */
+  let stopped: Promise<void> | null = null;
 
   const onInterpretation = async (i: Interpretation, ctx?: { guid: string }): Promise<void> => {
     const ingressGuard = async (what: string, fn: () => Promise<unknown>): Promise<void> => {
@@ -1457,23 +1458,27 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
       await reconcile();
     },
 
-    async stop(reason?: string): Promise<void> {
-      if (stopping) return;
-      stopping = true;
-      log("stopping");
-      if (deps.onStop) await guard("onStop", async () => deps.onStop!(reason));
-      for (const t of timers) clearInterval(t);
-      timers.length = 0;
-      load.stop();
-      wakePolicy.stop();
-      verdicts.stop();
-      threadDecisions.stop();
-      rechecks.stop();
-      if (server) await new Promise<void>((resolve) => server!.close(() => resolve()));
-      server = null;
-      writeStatus();
-      store.logEvent("daemon_stop", null, {});
-      if (!deps.store) store.close();
+    // One shutdown runs, whoever asks: a second request (the other signal, a
+    // failed boot's stop) joins the one in progress and resolves only when its
+    // cleanup has finished, because its caller exits the process next.
+    stop(reason?: string): Promise<void> {
+      stopped ??= (async () => {
+        log("stopping");
+        if (deps.onStop) await guard("onStop", async () => deps.onStop!(reason));
+        for (const t of timers) clearInterval(t);
+        timers.length = 0;
+        load.stop();
+        wakePolicy.stop();
+        verdicts.stop();
+        threadDecisions.stop();
+        rechecks.stop();
+        if (server) await new Promise<void>((resolve) => server!.close(() => resolve()));
+        server = null;
+        writeStatus();
+        store.logEvent("daemon_stop", null, {});
+        if (!deps.store) store.close();
+      })();
+      return stopped;
     },
   };
 }

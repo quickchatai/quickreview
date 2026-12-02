@@ -1337,7 +1337,11 @@ async function dispatchUnlocked(deps: DispatchDeps): Promise<RoundOrder[]> {
     const lease = store.hostLease(row.number);
     if (lease && lease.kind !== "debug")
       return `skipped — under a ${lease.kind} lease (${lease.holder})`;
-    if (store.hasHeldWakes(row.number))
+    // Held wakes drain first, except under an armed debug lease: every wake is
+    // parked while a host lease stands (src/wakes.ts) and flushes at its release,
+    // and the lease was armed for exactly this round, so waiting for them would
+    // hold the round until the lease idled out. They follow the debug round.
+    if (store.hasHeldWakes(row.number) && !(lease?.kind === "debug" && lease.state === "held"))
       return "skipped — held conversational wakes must drain first";
     // A PR whose last dispatches failed waits out its backoff
     // (src/dispatchbackoff.ts) instead of repeating the attempt every tick.

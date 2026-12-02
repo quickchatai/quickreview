@@ -438,11 +438,24 @@ export class TakeoverManager {
         }
       }
       if (why === null) continue;
-      store.endHostLease(row.pr, row.token, this.iso(), why);
-      if (await this.finish(store.hostLease(row.pr) ?? row, why)) report.released.push(row.pr);
+      // The decision is this row's, made on a list read before the awaits above: a
+      // lease ended, freed and granted anew meanwhile (a takeover or a debug round) is
+      // another one, and is left alone.
+      const ended = this.endObserved(row, why);
+      if (ended === undefined) continue;
+      if (await this.finish(ended, why)) report.released.push(row.pr);
       else report.stuck.push(row.pr);
     }
     return report;
+  }
+
+  /** End the lease `row` names, by its token: the row as it now stands, or undefined
+   * when that lease is no longer the PR's. */
+  private endObserved(row: HostLeaseRow, why: string): HostLeaseRow | undefined {
+    const { store } = this.deps;
+    if (!store.endHostLease(row.pr, row.token, this.iso(), why)) return undefined;
+    const ended = store.hostLease(row.pr);
+    return ended?.token === row.token ? ended : undefined;
   }
 
   private async lastActivity(row: HostLeaseRow): Promise<number> {
@@ -471,8 +484,8 @@ export class TakeoverManager {
     const report: SweepReport = { released: [], stuck: [] };
     for (const row of this.deps.store.hostLeases()) {
       if (row.kind !== "takeover") continue;
-      this.deps.store.endHostLease(row.pr, row.token, this.iso(), "the daemon restarted");
-      const current = this.deps.store.hostLease(row.pr) ?? row;
+      const current = this.endObserved(row, "the daemon restarted");
+      if (current === undefined) continue;
       if (await this.finish(current, "the daemon restarted")) report.released.push(row.pr);
       else report.stuck.push(row.pr);
     }

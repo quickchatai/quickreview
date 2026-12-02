@@ -62,6 +62,12 @@ export const DISABLED_REFRESH = "bench-refresh-disabled";
  * refresher it does not have. The engine's preflight keeps clear of it. */
 export const PI_REFRESH_MARGIN_MS = 5 * 60_000;
 
+/** How long an interactive pi's lens session has before its borrowed login must
+ * not expire: the longest a round runs (packages/pi-plugin/extensions/lens.ts).
+ * Nothing renews that copy, so a pane that runs a round's lens passes admits only
+ * a login that lasts this long (src/debugroundpi.ts). */
+export const LENS_LOGIN_WINDOW_MS = 90 * 60_000;
+
 // ---- typed errors ---------------------------------------------------------------
 
 export type AuthErrorCode = "missing" | "expiring" | "unreadable" | "refresh-refused" | "rejected";

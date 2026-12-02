@@ -195,7 +195,10 @@ store; it starts nothing while a deploy drain is on.
 `daemon.max_concurrent_rounds - runningRounds()` (12 by default). A PR is
 skipped when it holds an open review failure, has a blocking session command, or
 has held wakes that must drain first — and one PR is one worktree, so a PR with
-a round already running never gets a second.
+a round already running never gets a second. Under an armed debug lease
+(`src/debuground.ts`) held wakes do not hold the round back: every wake is
+parked while a host lease stands and flushes at its release, and the lease was
+armed for exactly this round.
 
 **Two short-circuits, before spending anything.**
 

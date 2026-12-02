@@ -25,7 +25,12 @@
 //      model. The login route rides along with its prompt off, as in a takeover. The cwd's own context files are off
 //      and the reviewer stub is appended, so the dev instructions of the
 //      production tree never reach a reviewer;
-//   5. returns pi's exit code. The tmux session ends with this process, and the
+//   5. publishes the round's progress while pi runs: the debug extension writes the
+//      main session's events to the round's LiveEvent log (as a worker's session
+//      does), and this process projects it into `state/round-progress/pr-<n>.json`,
+//      the per-pass evidence the daemon reads before a post (src/requiredpasses.ts).
+//      It is this process's, the run uid's, because pi may run as the tool uid;
+//   6. returns pi's exit code. The tmux session ends with this process, and the
 //      daemon's sweep settles the round and frees the lease.
 //
 // The pi's bash hands the capability fd to each command it runs (the extension's
@@ -53,6 +58,9 @@ import {
 import { planLaunch } from "@quickchatai/pi-quickreview/src/engine/lens/launch-plan.js";
 import { engineLensSection } from "@quickchatai/pi-quickreview/src/engine/lens/section.js";
 import { CONTEXT_PACK_FILE } from "@quickchatai/pi-quickreview/src/contextpack.js";
+import { LIVE_MAIN_FILE, liveRoundDir } from "@quickchatai/pi-quickreview/src/live/events.js";
+import { RoundProgressPublisher, roundProgressPath } from "./live/publish.js";
+import { LENS_LOGIN_WINDOW_MS } from "@quickchatai/pi-quickreview/src/engine/auth.js";
 import { verifiedPayload } from "./session-command-payload.js";
 import { DEBUG_START_MESSAGE } from "./engine/debugpi.js";
 import { DEBUG_STATUS_NAME, debugSession, type DebugRoundSpec } from "./debuground.js";
@@ -70,6 +78,19 @@ export { DEBUG_START_MESSAGE };
 
 /** The order file's name inside the borrowed agent dir. */
 export const DEBUG_ORDER_NAME = "round-order.md";
+
+/** How often the pane publishes the round's progress while pi runs. */
+export const DEBUG_PUBLISH_EVERY_MS = 500;
+
+/** The round's LiveEvent dir and the session it is kept under: a worker's own,
+ * `<root>/state/live/pr-<n>/r<k>/`. Undefined for a command with no round. */
+export function debugLiveRound(
+  spec: Pick<DebugRoundSpec, "root" | "pr" | "round_no">,
+): { dir: string; session: string } | undefined {
+  if (spec.round_no === null) return undefined;
+  const session = `pr-${spec.pr}`;
+  return { dir: liveRoundDir(spec.root, session, spec.round_no), session };
+}
 
 /** Read the spec the daemon wrote and remove the file. Throws on anything that is
  * not a v1 debug-round spec. */
@@ -135,13 +156,23 @@ export function debugRoundOrder(spec: DebugRoundSpec, path = process.env["PATH"]
 
 /** Prepare the pi's own agent dir: the blanked login copy and models/settings (the
  * takeover's borrow), the built lens agents linked, the order file, and the lens
- * dir. Returns the order file. Nothing is written to the owner's dir. */
+ * dir. Returns the order file. Nothing is written to the owner's dir.
+ *
+ * The login must last the longer of the lease's idle window and a round's lens
+ * passes: the passes borrow the same copy for a whole round
+ * (`LENS_LOGIN_WINDOW_MS`) and leave out a login shorter than that, so admitting
+ * one on the idle window alone would start a round whose lenses have no
+ * credential. */
 export function prepareDebugAgent(
   spec: DebugRoundSpec,
   now?: () => number,
   keyed = false,
 ): { orderFile: string } {
-  prepareBorrowedAgent(spec, now, keyed);
+  prepareBorrowedAgent(
+    { ...spec, idle_ms: Math.max(spec.idle_ms, LENS_LOGIN_WINDOW_MS) },
+    now,
+    keyed,
+  );
   // The lens passes read the built agents from the pi's agent dir.
   const agents = join(spec.agent_dir, "agents");
   const link = join(spec.borrow_dir, "agents");
@@ -193,6 +224,10 @@ export function debugRoundEnv(
   if (spec.stub_file) env["QCR_DEBUG_STUB_FILE"] = spec.stub_file;
   if (spec.planned_wave) env["QCR_DEBUG_TASKS_DIR"] = spec.passes_dir;
   else delete env["QCR_DEBUG_TASKS_DIR"];
+  // The extension keeps the round's LiveEvent log (`debugLiveSink`), which this pane
+  // publishes as round-progress.
+  if (spec.round_no !== null) env["QCR_DEBUG_LIVE_ROUND"] = String(spec.round_no);
+  else delete env["QCR_DEBUG_LIVE_ROUND"];
   return env;
 }
 
@@ -209,6 +244,9 @@ export interface DebugPaneDeps {
     env: NodeJS.ProcessEnv;
   }) => Promise<number>;
   log?: (line: string) => void;
+  /** How often the round's progress is published while pi runs; default
+   * `DEBUG_PUBLISH_EVERY_MS`. */
+  publishEveryMs?: number;
 }
 
 /** Run the debug round the spec describes; resolves pi's exit code. A login that
@@ -250,8 +288,27 @@ export async function runDebugRoundPane(
     log(`debug round: ${launch.refused}`);
     return 3;
   }
+  // The round's LiveEvent log, which the pi's extension writes and this process reads.
+  // A log that cannot be made is a warning: the round runs, its evidence unknown.
+  const said = new Set<string>();
+  const warn = (line: string): void => {
+    if (said.has(line)) return;
+    said.add(line);
+    log(`debug round: ${line}`);
+  };
+  let live = debugLiveRound(spec);
+  if (live) {
+    try {
+      mkdirSync(live.dir, { recursive: true });
+    } catch (e) {
+      warn(
+        `the round's live log has no dir (${(e as Error).message}): its progress is not published`,
+      );
+      live = undefined;
+    }
+  }
   // The pi, as the tool uid, reads the agent dir the run uid made private, and writes
-  // the round's lens files.
+  // the round's lens files and its live log.
   // It also appends to the PR's JSONL (or births one in its session dir), which
   // the run uid's worker wrote; what it writes stays group-writable for
   // the worker of the next round.
@@ -260,14 +317,33 @@ export async function runDebugRoundPane(
     shareWithToolGroup(spec.borrow_dir);
     shareWithToolGroup(spec.lens_dir);
     shareWithToolGroup(spec.session_dir);
+    if (live) shareWithToolGroup(live.dir);
     process.umask(TOOL_UMASK);
   }
-  return (deps.run ?? onTerminal)({
-    bin: launch.bin,
-    args: launch.argv,
-    cwd: spec.cwd,
-    env: isolated ? toolUidEnv(env) : env,
-  });
+  const publisher = live
+    ? new RoundProgressPublisher({
+        logPath: join(live.dir, LIVE_MAIN_FILE),
+        snapshotPath: roundProgressPath(spec.root, spec.pr),
+        who: { pr: spec.pr, session: live.session },
+        warn,
+      })
+    : undefined;
+  const publishing = publisher
+    ? setInterval(() => publisher.catchUp(), deps.publishEveryMs ?? DEBUG_PUBLISH_EVERY_MS)
+    : undefined;
+  publishing?.unref();
+  try {
+    return await (deps.run ?? onTerminal)({
+      bin: launch.bin,
+      args: launch.argv,
+      cwd: spec.cwd,
+      env: isolated ? toolUidEnv(env) : env,
+    });
+  } finally {
+    if (publishing) clearInterval(publishing);
+    // What the pi wrote last (its settled turn, the log's close) is published too.
+    publisher?.catchUp();
+  }
 }
 
 // Run only as the entry point, not when a test imports runDebugRoundPane.
