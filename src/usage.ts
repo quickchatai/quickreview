@@ -398,9 +398,11 @@ const GITHUB_DIRECT_WRITE_RE =
 
 /** `git` verbs that write. Plain reads (`git diff`, `git log`, `git show`)
  * must NOT match — the audit runs on every round and a read-shaped false line
- * every time would train the operator to ignore the whole event. */
+ * every time would train the operator to ignore the whole event. A verb is
+ * matched WHOLE: git's verbs are hyphenated, so a word boundary would read
+ * `merge-base` (a read) as `merge`; the hyphenated writers are named. */
 const GIT_WRITE_RE =
-  /\bgit\s+(?:-\S+\s+|-[cC]\s+\S+\s+)*(?:push|send-pack|commit|merge|rebase|reset|revert|cherry-pick|am|apply|checkout|switch|restore|clean|stash|init|clone|update-ref|update-index|symbolic-ref|filter-branch|fast-import|gc|prune|notes|mv|rm|add)\b/;
+  /\bgit\s+(?:-\S+\s+|-[cC]\s+\S+\s+)*(?:push|send-pack|commit|commit-tree|commit-graph|merge|merge-file|merge-index|merge-one-file|merge-tree|rebase|reset|revert|cherry-pick|am|apply|checkout|checkout-index|switch|restore|clean|stash|init|init-db|clone|update-ref|update-index|symbolic-ref|filter-branch|fast-import|gc|prune|prune-packed|notes|mv|rm|add)(?![\w-])/;
 
 /** Anything that changes WHICH CONFIG GIT READS, or names a program for it to
  * run. Both the option forms and their environment-prefix twins: either one
@@ -702,6 +704,9 @@ const AUDIT_READERS: ReadonlySet<string> = new Set([
   "sed",
   "xargs",
   "test",
+  // The builtin's one argument is a directory: `cd packages/node-utils` ran
+  // no node.
+  "cd",
   // Not `awk`: it is off the guard's ALLOWED set, so an awk invocation in a
   // transcript is itself a policy violation, classified as the interpreter it
   // is.
@@ -873,9 +878,49 @@ function assignmentPrefix(segment: string): string {
   return out.join(" ");
 }
 
-/** Git search text is data. Parse only the invocation shape here; the
- * independent reader-mode and protected-target checks still run first. */
-function gitSearchReader(segment: string): boolean {
+/** The git verbs that only read, whose arguments are revisions, paths and
+ * patterns — data, like a grep's. Independent of the guard's allowlist on
+ * purpose. Not here: anything that writes, the subcommand namespaces that
+ * also write (`branch`, `tag`, `config`, …), and the network reads (`fetch`,
+ * `ls-remote`), whose argument is a URL and can name a transport program. */
+const GIT_READ_VERBS: ReadonlySet<string> = new Set([
+  "grep",
+  "log",
+  "show",
+  "diff",
+  "diff-tree",
+  "diff-files",
+  "diff-index",
+  "whatchanged",
+  "range-diff",
+  "status",
+  "blame",
+  "annotate",
+  "cat-file",
+  "rev-parse",
+  "rev-list",
+  "ls-files",
+  "ls-tree",
+  "merge-base",
+  "name-rev",
+  "describe",
+  "shortlog",
+  "show-ref",
+  "show-branch",
+  "for-each-ref",
+  "check-ignore",
+  "check-attr",
+  "count-objects",
+  "verify-commit",
+  "verify-tag",
+  "version",
+]);
+
+/** A read-only git invocation: its search text, paths and revisions are data,
+ * so `git show HEAD:src/node/x.ts` ran no node. Parse only the invocation
+ * shape here; the independent reader-mode and protected-target checks still
+ * run first. */
+function gitReader(segment: string): boolean {
   const words = sedWords(segment);
   if (words === null) return false;
   let i = 0;
@@ -890,7 +935,7 @@ function gitSearchReader(segment: string): boolean {
     )
       return false;
   }
-  if (!["grep", "log"].includes(words[i++] ?? "")) return false;
+  if (!GIT_READ_VERBS.has(words[i++] ?? "")) return false;
   // Program/config selectors are options wherever they occur, independently
   // of the guard's parser. A pattern containing these whole option words
   // stays conservatively visible, matching the existing reader-mode policy.
@@ -1069,7 +1114,7 @@ function segmentViolationKind(segment: string): ExecViolationKind | null {
     // A reader's ARGUMENTS are patterns, but an assignment PREFIX in front
     // of it is the environment it runs in — `LD_PRELOAD=… cat f` loads code
     // whatever cat then reads.
-    if (AUDIT_READERS.has(prog) || (prog === "git" && gitSearchReader(segment))) {
+    if (AUDIT_READERS.has(prog) || (prog === "git" && gitReader(segment))) {
       const prefix = assignmentPrefix(segment);
       if (POLICY_RELOCATION_RE.test(prefix)) return "policy_relocation";
       return GIT_CONFIG_INJECTION_RE.test(prefix) ? "git_config_injection" : null;

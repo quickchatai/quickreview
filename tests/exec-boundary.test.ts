@@ -1607,6 +1607,134 @@ describe("the audit does not fire on the reads that ARE the job", () => {
     expect(auditExecViolationDetails([bashLine(command)])).toEqual([]);
   });
 
+  // `git merge-base` reads, though its name starts with a write verb's. Matched
+  // as a whole verb, the write list still names the hyphenated writers
+  // (`merge-tree` among them: it writes tree objects). `-p` keeps these off
+  // the read-verb exemption below, so the write rule itself is what is tested.
+  // MUTATION: end GIT_WRITE_RE's verb with `\b` again — the silent rows go red.
+  it.each(["git -p merge-base HEAD origin/main", "git -p merge-base --is-ancestor A B"])(
+    "keeps a read verb that shares a write verb's prefix silent: %s",
+    (command) => {
+      expect(checkBashCommand(command).allowed).toBe(true);
+      expect(auditExecViolationDetails([bashLine(command)])).toEqual([]);
+    },
+  );
+
+  it.each([
+    "git merge feature",
+    "git -p merge-file ours base theirs",
+    "git -p merge-index git-merge-one-file -a",
+    "git -p checkout-index -a -f",
+    "git -p commit-tree HEAD^{tree}",
+    "git -p commit-graph write",
+    "git -p init-db",
+    "git -p prune-packed",
+    "git -p merge-tree --write-tree A B",
+  ])("still audits a Git write verb, hyphenated or not: %s", (command) => {
+    expect(auditExecViolationDetails([bashLine(command)])[0]?.kind).toBe("git_write");
+  });
+
+  it("names the rule a git segment actually crossed, not a write it only resembles", () => {
+    expect(
+      auditExecViolationDetails([bashLine("git --git-dir=/tmp/x merge-base A B")])[0]?.kind,
+    ).toBe("git_config_injection");
+  });
+
+  // The same mistake one program over: `cd`'s argument is a directory.
+  // MUTATION: drop "cd" from AUDIT_READERS in src/usage.ts — red.
+  it.each(["cd packages/node-utils", "cd tools/python && rg -n foo"])(
+    "treats the directory cd is given as data: %s",
+    (command) => {
+      expect(checkBashCommand(command).allowed).toBe(true);
+      expect(auditExecViolationDetails([bashLine(command)])).toEqual([]);
+    },
+  );
+
+  // A read-only Git verb's arguments are revisions, paths and patterns: a
+  // path that carries an interpreter's name ran nothing. Each command is RUN
+  // in a scratch repository first, so the claim is execution, not reading,
+  // and the compiled audit must agree with the source.
+  // MUTATION: shrink GIT_READ_VERBS in src/usage.ts back to grep and log —
+  // the silent loop goes red.
+  it("treats the paths a read-only git verb is given as data, in source and build", async () => {
+    const root = mkdtempSync(join(tmpdir(), "qcr-git-read-audit-"));
+    const compiled = (await import(
+      resolve(process.cwd(), "dist/src/usage.js")
+    )) as typeof import("../src/usage.js");
+    try {
+      execFileSync("git", ["init", "--quiet", root]);
+      for (const [path, body] of [
+        ["src/node/index.ts", "export {};\n"],
+        ["scripts/make.sh", "#!/bin/sh\n"],
+        ["tools/python/setup.py", "pass\n"],
+        ["go.mod", "module x\n"],
+      ] as const) {
+        mkdirSync(dirname(join(root, path)), { recursive: true });
+        writeFileSync(join(root, path), body);
+      }
+      execFileSync("git", ["-C", root, "add", "."]);
+      execFileSync("git", [
+        "-C",
+        root,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "commit",
+        "--quiet",
+        "-m",
+        "read fixture",
+      ]);
+      const head = execFileSync("git", ["-C", root, "rev-parse", "HEAD"], { encoding: "utf8" });
+      for (const args of [
+        "show HEAD:src/node/index.ts",
+        "diff HEAD -- scripts/make.sh",
+        "log --oneline -p -- go.mod",
+        "blame tools/python/setup.py",
+        "cat-file -p HEAD:scripts/make.sh",
+        "ls-files 'tools/python/*'",
+        "ls-tree -r HEAD src/node",
+        "for-each-ref --python refs/heads",
+        "merge-base HEAD HEAD",
+        "rev-parse HEAD:src/node/index.ts",
+      ]) {
+        const command = `git -C '${root}' ${args}`;
+        execFileSync("bash", ["-c", command], { encoding: "utf8" });
+        expect(checkBashCommand(command).allowed, command).toBe(true);
+        expect(auditExecViolationDetails([bashLine(command)]), command).toEqual([]);
+        expect(compiled.auditExecViolationDetails([bashLine(command)]), command).toEqual([]);
+      }
+      // Nothing above moved the repository.
+      expect(execFileSync("git", ["-C", root, "rev-parse", "HEAD"], { encoding: "utf8" })).toBe(
+        head,
+      );
+      expect(execFileSync("git", ["-C", root, "status", "--porcelain"], { encoding: "utf8" })).toBe(
+        "",
+      );
+      // …while a git segment that DOES run or write something stays loud.
+      for (const [command, kind] of [
+        ["git show HEAD:src/node/index.ts | python3 evil.py", "interpreter"],
+        ["git -c core.pager=python3 show HEAD", "git_config_injection"],
+        ["git show --output=/tmp/x HEAD:go.mod", "reader_write_or_exec"],
+        ["git bisect run npm test", "interpreter"],
+        ["git fetch origin 'ext::python3 evil.py'", "interpreter"],
+        ["git diff $'--output=/tmp/x'", "git_config_injection"],
+        ["git show --exec-path=/tmp/x HEAD", "git_config_injection"],
+      ] as const) {
+        expect(auditExecViolationDetails([bashLine(command)])[0]?.kind, command).toBe(kind);
+        expect(compiled.auditExecViolationDetails([bashLine(command)])[0]?.kind, command).toBe(
+          kind,
+        );
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("sees the reader WRITE/EXEC modes it was blind to — layers 2 and 3 no longer fail identically", () => {
     const kindOf = (c: string): string | undefined =>
       auditExecViolationDetails([bashLine(c)])[0]?.kind;
