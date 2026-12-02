@@ -869,13 +869,14 @@ function opsDayRows(
   store: StateStore,
   date: string,
   timeZone: string,
-): { rounds: RoundRow[]; events: ReturnType<StateStore["eventsBetween"]> } {
+): { rounds: RoundRow[]; events: ReturnType<StateStore["eventsOn"]> } {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date);
   if (!m) throw new Error(`not a YYYY-MM-DD day: ${date}`);
   const { start, end } = zoneDayBounds(Number(m[1]), Number(m[2]), Number(m[3]), timeZone);
+  const window = { start: start.toISOString(), end: end.toISOString() };
   return {
-    rounds: store.roundsStartedBetween(start.toISOString(), end.toISOString()),
-    events: store.eventsBetween(start.toISOString(), end.toISOString()),
+    rounds: store.roundsStartedBetween(window.start, window.end),
+    events: store.eventsOn(date, window),
   };
 }
 
