@@ -35,7 +35,10 @@
 // the host loads it, and a record of every file and folder the copy wrote
 // (`<data home>/plugins/<host>.copy.json`) is what update rewrites and
 // uninstall deletes: a path the record does not name is never written over
-// or removed, and an install that would land on one fails instead.
+// or removed, and an install that would land on one fails instead. Two
+// HOMEs that share a data home copy to two places: the one whose files the
+// record does not name keeps its own record and renders under
+// `host-profiles/<key of its destination>/`.
 //
 // A host is found by its executable on PATH; Cursor also by its config
 // directory, `~/.cursor`, since an editor install puts no CLI on PATH. A
@@ -328,7 +331,12 @@ const movedFrom = (dir: string | undefined, fallback: string): string | null =>
  * profile deletes what another loads. */
 function forProfile(ctx: Ctx, h: HostInstaller): Ctx {
   const home = h.profile?.(ctx.deps.env) ?? null;
-  if (home === null) return ctx;
+  return home === null ? ctx : inProfile(ctx, home);
+}
+
+/** The run with its renders and copy record under `host-profiles/<key of
+ * `home`>/`. */
+function inProfile(ctx: Ctx, home: string): Ctx {
   const key = createHash("sha256").update(home).digest("hex").slice(0, 16);
   return { ...ctx, root: join(ctx.root, "host-profiles", key) };
 }
@@ -1260,6 +1268,23 @@ function copyInstaller(c: CopyHost): HostInstaller {
     mkdirSync(ctx.root, { recursive: true });
     writeFileSync(recordPath(ctx), `${JSON.stringify(r, null, 2)}\n`);
   };
+  /** The run as this HOME's destination sees it. One data home can serve
+   * several HOMEs (an XDG_DATA_HOME they share), and a record names the
+   * files of one copy: a destination whose files another destination's
+   * record holds keeps its own record and renders under
+   * `host-profiles/<key of the destination>/`, so no verb run from one HOME
+   * rewrites, deletes or reports another's copy. A record that cannot be
+   * read throws, as `readRecord` does. */
+  const scoped = (ctx: Ctx): Ctx => {
+    const to = resolve(c.to(ctx.deps.env));
+    const own = inProfile(ctx, to);
+    if (existsSync(recordPath(own))) return own;
+    const shared = readRecord(ctx);
+    const under = [`${to}/`, `${real(to)}/`];
+    return shared === null || shared.files.every((f) => under.some((u) => f.startsWith(u)))
+      ? ctx
+      : own;
+  };
   /** Is the copy a record names still there? */
   const live = (r: CopyRecord | null): r is CopyRecord =>
     r !== null && r.files.some((f) => there(f));
@@ -1360,15 +1385,25 @@ function copyInstaller(c: CopyHost): HostInstaller {
       const cfg = c.configDir?.(ctx.deps.env);
       return cfg === undefined ? `${exes} on PATH` : `${exes} on PATH, and there is no ${cfg}`;
     },
-    recorded: (ctx) => (existsSync(recordPath(ctx)) ? recordPath(ctx) : null),
+    recorded(ctx) {
+      let at = ctx;
+      try {
+        at = scoped(ctx);
+      } catch {
+        // an unreadable record: the verb reads it again and fails on it
+      }
+      return existsSync(recordPath(at)) ? recordPath(at) : null;
+    },
     reload: c.reload,
     noProject: c.noProject,
-    install(ctx) {
+    install(run) {
+      const ctx = scoped(run);
       const before = readRecord(ctx);
       const updated = live(before) && before.version !== ctx.version;
       return land(ctx, before, updated ? "updated" : "installed");
     },
-    update(ctx) {
+    update(run) {
+      const ctx = scoped(run);
       const before = readRecord(ctx);
       if (!live(before)) {
         // a record whose copy is gone is no install: it and the renders go
@@ -1377,7 +1412,8 @@ function copyInstaller(c: CopyHost): HostInstaller {
       }
       return land(ctx, before, "updated");
     },
-    uninstall(ctx) {
+    uninstall(run) {
+      const ctx = scoped(run);
       const before = readRecord(ctx);
       const { files, renders } = clear(ctx, before);
       if (before === null && renders.length === 0)

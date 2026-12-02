@@ -367,6 +367,62 @@ describe.each(CASES)("qcr plugin for $label, by copy", (c) => {
     expect(existsSync(join(data, "qcr"))).toBe(false);
   });
 
+  // Two HOMEs can share one data home (an XDG_DATA_HOME set alike in both),
+  // and a copy record names the files of one HOME's copy: the other HOME
+  // keeps a record of its own, and no verb run from one touches, rewrites or
+  // reports the other's copy.
+  // MUTATION: return `ctx` from the copy host's scoped() whatever the record
+  // names — the second HOME's uninstall deletes the first one's copy and
+  // this fails.
+  it("a second HOME sharing the data home never touches the first one's copy", async () => {
+    const homeA = home;
+    expect(await qcr("plugin", "install", "--to", c.host)).toBe(0);
+    const destA = c.dest();
+    const installedA = tree(homeA);
+
+    home = join(dir, "home-b");
+    mkdirSync(home);
+    process.env.HOME = home;
+    process.env.XDG_CONFIG_HOME = join(home, ".config");
+    if (c.host === "cursor") mkdirSync(join(home, ".cursor"));
+    // nothing installed from B: update and uninstall skip, and A is as it was
+    for (const verb of [["update"], ["uninstall", "--from", c.host]]) {
+      const { code, rows } = await qcrJson("plugin", ...verb);
+      expect(code, verb[0]).toBe(0);
+      expect(rowOf(rows, c.host)?.outcome, verb[0]).toBe("skipped");
+      expect(tree(homeA), verb[0]).toEqual(installedA);
+    }
+    // B's own install, update and uninstall act on B's copy alone
+    expect(await qcr("plugin", "install", "--to", c.host)).toBe(0);
+    expectCopyAt(c);
+    expect(tree(homeA)).toEqual(installedA);
+    expect(rowOf((await qcrJson("plugin", "update")).rows, c.host)).toEqual(
+      expect.objectContaining({ outcome: "updated", dir: c.dest() }),
+    );
+    const removedB = await qcrJson("plugin", "uninstall", "--from", c.host);
+    expect(rowOf(removedB.rows, c.host)).toEqual(
+      expect.objectContaining({
+        outcome: "removed",
+        detail: `deleted ${copied(c).length} files from ${c.dest()}`,
+      }),
+    );
+    for (const [p] of copied(c)) expect(existsSync(c.target(p)), p).toBe(false);
+    expect(tree(homeA)).toEqual(installedA);
+
+    // A's own uninstall still finds its copy and removes it
+    home = homeA;
+    process.env.HOME = home;
+    process.env.XDG_CONFIG_HOME = join(home, ".config");
+    const removedA = await qcrJson("plugin", "uninstall", "--from", c.host);
+    expect(rowOf(removedA.rows, c.host)).toEqual(
+      expect.objectContaining({
+        outcome: "removed",
+        detail: `deleted ${copied(c).length} files from ${destA}`,
+      }),
+    );
+    for (const [p] of copied(c)) expect(existsSync(c.target(p)), p).toBe(false);
+  });
+
   it("a record it cannot read is a failed row, and nothing is deleted", async () => {
     expect(await qcr("plugin", "install", "--to", c.host)).toBe(0);
     const installed = tree(home);
