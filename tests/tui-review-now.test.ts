@@ -210,12 +210,12 @@ describe("R on the board", () => {
         (frame.zones as Zone<BoardAction>[]).some((z) => z.action.t === "pi-focus"),
         "an offered row's pane region is a click target",
       ).toBe(false);
-      press(`\x1b[<0;40;${frame.meta["piTop"]! + 3}M`); // inside the pane region
+      press(`\x1b[<0;40;${frame.meta["piTop"]! + 3}M\x1b[<0;40;${frame.meta["piTop"]! + 3}m`); // inside the pane region
       expect(app.piFocused()).toBe(false);
       const row = (frame.zones as Zone<BoardAction>[]).find(
         (z) => z.action.t === "select-pr" && z.action.pr === 12,
       )!;
-      const onTitle = `\x1b[<0;${row.x1 + 20};${row.y1}M`; // past the `#12` link
+      const onTitle = `\x1b[<0;${row.x1 + 20};${row.y1}M\x1b[<0;${row.x1 + 20};${row.y1}m`; // past the `#12` link
       press(onTitle);
       press(onTitle); // again: what ⏎ does
       expect(app.piFocused()).toBe(false);

@@ -72,7 +72,9 @@ Three rules hold everywhere:
   focus, the same on both.
 - **Drag selects, release copies.** Mouse reporting takes the terminal's own
   selection away, so the TUI gives one back: a rectangular block of exactly
-  what is on screen, as plain text, into the clipboard on release.
+  what is on screen, as plain text, into the clipboard on release. A click
+  acts at release, where it was pressed, so a drag that starts on a button,
+  a row or a link copies and acts on nothing.
 
 ### everywhere
 
@@ -246,7 +248,7 @@ companion is down shows as interrupted, never as "no scan".
 | `t` | step the tier filter: all → confirmed → likely → needs-review → doubtful → unknown → all |
 | `F` | clear the filter the FINDINGS title is advertising |
 | `P` | swap the right pane to the stage 2 plan: rows, their cost, the kept total that is the hard stop, the budget — a deep proposal's title splits the companion's rows from the floor's (`floor-<n>`, each with its `deep floor: <lens> over <unit>` reason) |
-| `⏎` | in the plan: approve — the companion starts exactly the kept rows, stopped hard at their total |
+| `⏎` | in the plan: approve — the companion starts exactly the kept rows, stopped hard at their total. While an alert in the top bar owns `⏎` (on every tab, as on the board), `⏎` opens the companion instead and the button says `⏎ companion` |
 | ` ` | in the plan (space): toggle the selected row off / on |
 | `Esc` | in the plan: back to the findings |
 | `x` | stop the running scan — in-flight cases abort, the ledger resumes the rest |
@@ -261,7 +263,9 @@ starts or stops that was not on screen.
 
 Click a PR row to select it, again to focus its pi pane (a tracked PR's: an
 offered row has no session, and the mouse refuses it as `⏎` does); click a `[button]`
-to press its key; click a list row on any surface to select it. Wheel over
+to press its key — except while an input box is open, when a button would only
+type its key into the draft, so it answers nothing until `⏎` or Esc closes the
+box; click a list row on any surface to select it. Wheel over
 the companion column or the pi pane scrolls that surface's scrollback; over
 the board's detail, while it is longer than the pane, it scrolls the detail;
 elsewhere it moves the selection. Drag the companion column's left border to

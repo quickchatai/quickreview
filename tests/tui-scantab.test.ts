@@ -516,6 +516,31 @@ describe("the stage 2 plan", () => {
     });
   });
 
+  // A live alert owns ⏎ from wherever you are, until it is followed or
+  // dismissed: the plan's ⏎ waits, and its button names where ⏎ goes now.
+  // MUTATION: let the tab's key hook see ⏎ before the alert does — red, the
+  // start request is written.
+  it("⏎ while an alert owns it opens the companion and writes no start request", async () => {
+    const { app, s, type } = rig({ running: false });
+    let ensured = 0;
+    app.hooks.companionEnsure = async () => void ensured++;
+    await driving(app, () => {
+      type("P");
+      app.setAlertBadge({
+        count: 1,
+        folds: 0,
+        latest: { tier: "alert", title: "t", cause: "c", pr: null, ts: "x" },
+      });
+      expect(barLabels(app)).toContain("⏎ companion");
+      expect(barLabels(app)).not.toContain("⏎ approve");
+      type("\r");
+      expect(existsSync(join(s.home, STAGE2_START_FILE))).toBe(false);
+      expect(ensured).toBe(1); // ⏎ followed the alert to the companion
+      expect(app.view.alertFocus).toBe(false);
+      expect(barLabels(app)).toContain("⏎ approve"); // followed: ⏎ is the plan's again
+    });
+  });
+
   it("space toggles a row off; ⏎ asks the companion to start exactly the kept rows, at their total", async () => {
     const { app, s, type, screen } = rig({ running: false });
     await driving(app, () => {

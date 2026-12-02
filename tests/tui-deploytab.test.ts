@@ -1473,7 +1473,7 @@ describe("deploy tab keys", () => {
     await new Promise((r) => setTimeout(r, 0)); // render → buttonZone measured
     expect(st.buttonZone).toBeDefined();
     const { x1, y1 } = st.buttonZone!;
-    const click = (x: number, y: number) => streams.type(`\x1b[<0;${x};${y}M`);
+    const click = (x: number, y: number) => streams.type(`\x1b[<0;${x};${y}M\x1b[<0;${x};${y}m`);
 
     click(x1, y1); // arms
     expect(st.armedAt).toBe(1000);
@@ -1672,7 +1672,7 @@ describe("power button (stop/start the VM app)", () => {
     const run = app.run();
     streams.type("5");
     await new Promise((r) => setTimeout(r, 0));
-    const click = (x: number, y: number) => streams.type(`\x1b[<0;${x};${y}M`);
+    const click = (x: number, y: number) => streams.type(`\x1b[<0;${x};${y}M\x1b[<0;${x};${y}m`);
 
     expect(st.powerZone).toBeDefined();
     click(st.powerZone!.x1, st.powerZone!.y1); // arms stop

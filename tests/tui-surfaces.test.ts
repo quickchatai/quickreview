@@ -230,8 +230,8 @@ describe("no hidden mode survives", () => {
       }
     ).lastFrame;
     const row = frame.zones.find((z) => z.action.t === "select-pr" && z.action.pr === 5012)!;
-    rig.streams.type(`\x1b[<0;${row.x1};${row.y1}M`);
-    rig.streams.type(`\x1b[<0;${row.x1};${row.y1}M`);
+    rig.streams.type(`\x1b[<0;${row.x1};${row.y1}M\x1b[<0;${row.x1};${row.y1}m`);
+    rig.streams.type(`\x1b[<0;${row.x1};${row.y1}M\x1b[<0;${row.x1};${row.y1}m`);
     expect(rig.app.piFocused()).toBe(true);
     expect(rig.app.tab).toBe("board");
     rig.app.quit();

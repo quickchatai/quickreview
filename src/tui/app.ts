@@ -216,7 +216,8 @@ export class App {
   private selectedPr: number | undefined;
   private detailSeq = 0;
   private progressSeq = 0;
-  private eventsSeq = 0;
+  /** An events read is in flight: a poll that finds one lets it answer. */
+  private eventsReading = false;
   /** Stale-while-revalidate detail cache: paint the last known payload
    * instantly on selection, refresh over ssh behind it. */
   private readonly detailCache = new Map<number, { payload: WhyPayload; fetched_at: number }>();
@@ -305,9 +306,10 @@ export class App {
     return pr !== undefined && this.surfaceOf(pr).kind === "viewer";
   }
 
-  /** Read the PR pane's source now: the transcript logs or the tmux capture. */
+  /** Read the PR pane's source now: the transcript logs or the tmux capture.
+   * An offered row has neither: nothing is read for it. */
   private refreshPane(pr: number | undefined): Promise<void> {
-    if (pr === undefined) return Promise.resolve();
+    if (pr === undefined || this.isOffered(pr)) return Promise.resolve();
     return this.viewerOn(pr) ? this.viewer.refresh(pr) : this.pi.refresh(pr);
   }
 
@@ -333,6 +335,11 @@ export class App {
   /** Whether that pane was the viewer when it took the keyboard: a PR whose
    * runtime flips surface under the operator's hands gets the keyboard back. */
   private piFocusViewer = false;
+  /** The pi terminal the pane mirrored when it took the keyboard (undefined
+   * for the viewer). Keys are typed into THAT session: a PR whose debug round
+   * became a takeover, or the reverse, has a different pi behind the same
+   * pane, and keys typed at one never reach the other. */
+  private piFocusSession: PiTerminalSession | undefined;
   /** While focused the capture runs far faster than the poll tick, so typing
    * echoes back at something close to terminal speed. */
   private piTimer: NodeJS.Timeout | undefined;
@@ -345,6 +352,7 @@ export class App {
     if (this.view.piFocus && this.piFocusPr === pr) return;
     this.piFocusPr = pr;
     this.piFocusViewer = this.viewerOn(pr);
+    this.piFocusSession = this.sessionFor(pr);
     this.view.piFocus = true;
     this.sidebar?.blur(); // one keyboard owner at a time
     this.syncPiPane();
@@ -367,6 +375,7 @@ export class App {
     if (!this.view.piFocus) return;
     this.view.piFocus = false;
     this.piFocusPr = undefined;
+    this.piFocusSession = undefined;
     this.syncPiPane();
     if (notice !== undefined) this.view.noticeLine = notice;
     this.selectPane(this.selectedPr); // follow resumes where the list is
@@ -385,6 +394,9 @@ export class App {
     if (pr === undefined) return;
     const groups = keysToTmux(buf);
     if (groups.length === 0) return;
+    // The terminal these keys were typed at, fixed now, not when their turn in
+    // the queue comes: by then the PR's runtime may name another pi.
+    const typedInto = this.piFocusSession;
     if (this.paneOffset(pr) !== 0) {
       this.setPaneOffset(pr, 0);
       this.syncPiPane();
@@ -402,12 +414,19 @@ export class App {
       .then(async () => {
         for (const parts of groups) {
           if (this.paneSendDropped) return;
-          // Only a pi terminal takes keys. A PR whose debug round or takeover
-          // ended under the operator's hands has none: drop, and say so.
+          // Only the pi terminal the keys were typed at takes them. A PR whose
+          // debug round or takeover ended under the operator's hands has none,
+          // and one whose debug round became a takeover (or the reverse) has
+          // a different pi behind the same pane: drop, and say so.
           const session = this.sessionFor(pr);
-          if (session === undefined) {
+          if (session === undefined || typedInto === undefined) {
             this.paneSendDropped = true;
             this.notice(`✖ #${pr}: no pi terminal any more — input dropped`);
+            return;
+          }
+          if (session !== typedInto) {
+            this.paneSendDropped = true;
+            this.notice(`✖ #${pr}: ${typedInto} is now ${session} — input typed at it dropped`);
             return;
           }
           const res = await this.ssh(this.cfg.ssh_host, sendKeysArgv(this.cfg, session, parts), {
@@ -639,11 +658,17 @@ export class App {
   /** True while something other than the board owns the terminal or holds
    * unsaved user input. Used to REFUSE a remote-driven action (index.ts), so
    * it never fights the operator for the keyboard. The hot reload deliberately
-   * does NOT consult it — every build reloads (see reload.ts). */
+   * does NOT consult it — every build reloads (see reload.ts).
+   *
+   * The help overlay and the quit prompt count: each owns the NEXT keystroke,
+   * so an action's synthesized key would only dismiss help or answer the
+   * prompt, and the action would read as done when nothing happened. */
   isBusy(): boolean {
     return (
       this.suspended ||
       this.view.inputBox !== undefined ||
+      this.view.help ||
+      this.view.confirmQuit === true ||
       this.view.piFocus === true ||
       this.sidebar?.focused === true
     );
@@ -676,7 +701,9 @@ export class App {
       this.view.dryRun = snap.dry_run;
       const sorted = visiblePrs(this.view);
       this.view.selected = reselect(sorted, this.selectedPr, this.view.selected);
-      this.selectedPr = sorted[this.view.selected]?.number;
+      // A selected PR that closed moves the selection to the next row: what
+      // belonged to it goes, as on every other route the selection moves by.
+      this.pointAt(sorted[this.view.selected]?.number);
     }
     this.view.health = this.poller.health();
     void this.refreshEvents();
@@ -686,11 +713,14 @@ export class App {
     if (this.tab === "board" && !this.suspended) void this.refreshProgress();
     // A PR whose runtime flipped the pane's surface under a focused keyboard
     // (a worker round ended, a debug round began) hands it back: the same
-    // keys would now mean something else.
+    // keys would now mean something else. So does one whose pi terminal is
+    // another session now (a debug round became a takeover, or the reverse):
+    // the keys would reach a pi the operator was not typing at.
     if (
       this.view.piFocus &&
       this.piFocusPr !== undefined &&
-      this.viewerOn(this.piFocusPr) !== this.piFocusViewer
+      (this.viewerOn(this.piFocusPr) !== this.piFocusViewer ||
+        this.sessionFor(this.piFocusPr) !== this.piFocusSession)
     )
       this.blurPiPane(
         `#${this.piFocusPr}'s pane changed what it shows — keyboard back on the board`,
@@ -707,9 +737,19 @@ export class App {
   }
 
   private async refreshEvents(): Promise<void> {
-    const seq = ++this.eventsSeq;
-    const res = await this.ssh(this.cfg.ssh_host, eventsArgv(this.cfg, 50));
-    if (this.stopped || !res.ok || seq !== this.eventsSeq) return; // a newer read superseded this one
+    // One read at a time. Starting one every tick and keeping only the newest
+    // answer discarded EVERY answer while a read took longer than a tick, and
+    // the strip never moved; with one in flight there is no newer read for an
+    // older answer to overwrite either.
+    if (this.eventsReading) return;
+    this.eventsReading = true;
+    let res: Awaited<ReturnType<SshRunner>>;
+    try {
+      res = await this.ssh(this.cfg.ssh_host, eventsArgv(this.cfg, 50));
+    } finally {
+      this.eventsReading = false;
+    }
+    if (this.stopped || !res.ok) return;
     try {
       const parsed = JSON.parse(res.stdout) as {
         events: Array<{ ts: string; kind: string; pr: number | null; payload: string | null }>;
@@ -752,10 +792,12 @@ export class App {
   }
 
   /** Read the selected PR's detail. Served from cache at once; the fetch is
-   * skipped while the cache is fresh, unless `force` (the operator's `r`). */
+   * skipped while the cache is fresh, unless `force` (the operator's `r`).
+   * An offered row has no detail to read — `why` would reach GitHub for a
+   * pane that shows the PR list's own fields. */
   async refreshDetail(opts: { force?: boolean } = {}): Promise<void> {
     const pr = this.selectedPr;
-    if (pr === undefined) return;
+    if (pr === undefined || this.isOffered(pr)) return;
     const cached = this.detailCache.get(pr);
     const now = Date.now();
     if (cached) {
@@ -790,7 +832,8 @@ export class App {
 
   private async refreshProgress(): Promise<void> {
     const pr = this.selectedPr;
-    if (pr === undefined) return;
+    // An offered row has no round to report on.
+    if (pr === undefined || this.isOffered(pr)) return;
     const seq = ++this.progressSeq;
     const res = await this.ssh(this.cfg.ssh_host, progressArgv(this.cfg, pr), { timeoutMs: 3_000 });
     if (seq !== this.progressSeq || pr !== this.selectedPr) return;
@@ -834,16 +877,24 @@ export class App {
     return true;
   }
 
+  /** Point the selection at `pr`, dropping what belonged to the PR it leaves.
+   * Every route that moves the selection runs this — a key, the mouse, a
+   * filter, the companion, and a poll that finds the selected PR gone. */
+  private pointAt(pr: number | undefined): void {
+    if (pr !== this.selectedPr) {
+      this.msgDraft = undefined; // a cancelled draft belongs to the PR it was typed for
+      this.view.detailScroll = 0; // another PR's detail starts at its top
+    }
+    this.selectedPr = pr;
+    // Another PR's progress is never shown, not even while this one's read is pending.
+    if (this.view.progress?.pr !== pr) this.view.progress = undefined;
+  }
+
   /** The selection now points at `pr`: everything that shows the selected PR
    * follows it — the progress panel (another PR's is never shown), the
    * detail, and the mirrored session. */
   private selectionMoved(pr: number | undefined): void {
-    if (pr !== this.selectedPr) {
-      this.msgDraft = ""; // a cancelled draft belongs to the PR it was typed for
-      this.view.detailScroll = 0; // another PR's detail starts at its top
-    }
-    this.selectedPr = pr;
-    if (this.view.progress?.pr !== pr) this.view.progress = undefined;
+    this.pointAt(pr);
     // An offered row (not tracked yet) has no detail, round or session to
     // read: its pane is the PR list's own fields and the way to review it.
     if (pr !== undefined && this.offeredSelected()) {
@@ -910,7 +961,9 @@ export class App {
 
   /** The session the open input box targets; draft survives Esc. */
   private msgSession: string | undefined;
-  private msgDraft = "";
+  /** The cancelled message and the session it was typed for: Esc keeps it,
+   * and only that session's box gets it back. */
+  private msgDraft: { session: string; text: string } | undefined;
   /** When set, the input box belongs to a tab prompt (memory edits,
    * proposal-reject reasons) — submit goes here, not to sendMessage. */
   private inputSubmit: ((text: string) => void) | undefined;
@@ -921,7 +974,7 @@ export class App {
     const pr = /^pr-(\d+)$/.exec(session)?.[1];
     this.view.inputBox = {
       target: pr ? `#${pr} (a message to its session)` : session,
-      text: this.msgDraft,
+      text: this.msgDraft?.session === session ? this.msgDraft.text : "",
     };
     this.repaint();
   }
@@ -941,7 +994,9 @@ export class App {
         box.text += key.ch;
         break;
       case "backspace":
-        box.text = box.text.slice(0, -1);
+        // By code point, as the viewer's input line does: a character outside
+        // the BMP is two code units, and half of one is a lone surrogate.
+        box.text = [...box.text].slice(0, -1).join("");
         break;
       case "alt-enter":
         box.text += "\n";
@@ -949,7 +1004,8 @@ export class App {
       case "escape":
         if (this.inputSubmit)
           this.inputSubmit = undefined; // tab prompts keep no draft
-        else this.msgDraft = box.text; // preserved until board navigation
+        else if (this.msgSession !== undefined)
+          this.msgDraft = { session: this.msgSession, text: box.text }; // preserved until board navigation
         this.view.inputBox = undefined;
         break;
       case "enter": {
@@ -962,7 +1018,7 @@ export class App {
           if (text.length > 0) submit(text);
           break;
         }
-        this.msgDraft = "";
+        this.msgDraft = undefined;
         if (text.length > 0 && session) {
           if (this.hooks.sendMessage) void this.hooks.sendMessage(session, text, this);
           else this.notice(`✖ msg ${session} undelivered (sender not wired)`);
@@ -997,6 +1053,13 @@ export class App {
     return visiblePrs(this.view)[this.view.selected]?.offered === true;
   }
 
+  /** Is `pr` an offered row? It has no detail, round or session to read, so
+   * the reads that follow the selection (the poll's, `r`'s, a resume's) skip
+   * it, as selecting it does. */
+  private isOffered(pr: number): boolean {
+    return visiblePrs(this.view).some((p) => p.number === pr && p.offered === true);
+  }
+
   /** A PR verb on an offered row: there is no session or round to act on. */
   private refuseOffered(): boolean {
     if (!this.offeredSelected()) return false;
@@ -1025,8 +1088,16 @@ export class App {
   }
 
   /** Synthesize a keypress through the normal input path — the command bar's
-   * buttons and any tab code that wants "exactly what the key would do". */
+   * buttons and any tab code that wants "exactly what the key would do".
+   *
+   * A synthesized key is a VERB, a button's. While an input box owns the
+   * keyboard the key would be typed into the draft (and `⏎` would submit
+   * it), so it is refused, and the notice says how to get the keyboard back. */
   pressKey(key: string): void {
+    if (this.view.inputBox) {
+      this.notice("an input is open — ⏎ submits, Esc cancels, then the button answers");
+      return;
+    }
     this.handleInput(Buffer.from(key, "utf8"));
   }
 
@@ -1043,7 +1114,14 @@ export class App {
    */
   liveKeys(): LiveKeys {
     if (this.tab === "board") return boardKeys(this.view);
-    return this.tabHooks()?.keys(this) ?? NO_LIVE_KEYS;
+    const live = this.tabHooks()?.keys(this) ?? NO_LIVE_KEYS;
+    // A live alert owns ⏎ on every tab (handleInput): a tab's own ⏎ button
+    // names where ⏎ goes now, as the board's does.
+    if (this.view.alertFocus !== true) return live;
+    return {
+      ...live,
+      bar: live.bar.map((b) => (b.key === "\r" ? { ...b, label: "⏎ companion" } : b)),
+    };
   }
 
   /** Every printable the current frame claims — the companion column gets
@@ -1054,7 +1132,7 @@ export class App {
 
   private handleMouse(ev: MouseEvent): void {
     // The quit prompt is modal for the mouse as it is for the keyboard: a
-    // click is its "any other key" (cancel), and nothing under the prompt —
+    // press is its "any other key" (cancel), and nothing under the prompt —
     // a PR row, a GitHub link, the pi pane, the companion column, a tab's
     // zones — ever sees it. Wheel, drag and release are swallowed.
     if (this.view.confirmQuit) {
@@ -1119,22 +1197,37 @@ export class App {
       return;
     }
     if (ev.kind === "release") {
-      // A press with no drag is a plain click and has already been handled;
-      // there is nothing to copy and the anchor just goes away.
+      // A press released with no drag between is a CLICK, and it acts now, at
+      // the cell it was pressed on. Acting on the press itself fired the
+      // [button] (or row, or link) a copy drag merely started from: the drag's
+      // first motion arrives after the press, too late to take it back.
+      const click = this.selection ? undefined : this.selAnchor;
       if (this.selection) this.copySelection();
       else this.selAnchor = undefined;
       this.selFrame = undefined;
       this.selPane = undefined;
+      if (click) this.handlePointer({ kind: "click", x: click.x, y: click.y });
       return;
     }
-    // A new press starts a possible selection and clears the last highlight.
+    // A press starts a possible selection and clears the last highlight. What
+    // it was — a click, or the start of a drag — is known only at release.
     if (ev.kind === "click") {
       this.selAnchor = { x: ev.x, y: ev.y };
       if (this.selection) {
         this.selection = undefined;
         this.repaint();
       }
+      return;
     }
+    this.handlePointer(ev);
+  }
+
+  /** A finished click (a press released in place — `handleMouse`) or a wheel
+   * notch: whatever it lands on answers. */
+  private handlePointer(
+    ev: Extract<MouseEvent, { kind: "click" | "wheel-up" | "wheel-down" }>,
+  ): void {
+    const cols = this.out.columns ?? 80;
     // The command bar answers first, on every tab: a click on one of its
     // buttons IS that keypress, wherever it lands. EXCEPT while an input box
     // is open — a synthesized key would be typed into the box, and [⏎]
@@ -1398,6 +1491,14 @@ export class App {
       this.repaint();
       return;
     }
+    // A live alert owns ⏎ until it is followed or dismissed, from wherever you
+    // are — before any tab's own ⏎ (the scan plan's would write a start
+    // request): the point of an alert is that the next thing you do is talk
+    // to the companion.
+    if (key.kind === "enter" && this.view.alertFocus) {
+      this.openCompanion();
+      return;
+    }
     // `\` is plain text for pi like any other unclaimed printable: the column
     // is always at its full width and the layout never changes shape.
     // The installed surface gets first crack at every key — including the
@@ -1429,14 +1530,8 @@ export class App {
     // back, and `u` would unwedge a PR nobody was looking at. A verb with no
     // meaning on the current surface must do nothing; the printable
     // spellings are unregistered off the board, so they reach the companion
-    // column instead of dying here. The one exception is a live
-    // alert, which owns ⏎ from wherever you are.
-    if (
-      this.tab !== "board" &&
-      BOARD_ONLY_VERBS.has(key.kind) &&
-      !(key.kind === "enter" && this.view.alertFocus)
-    )
-      return;
+    // column instead of dying here. (A live alert's ⏎ was answered above.)
+    if (this.tab !== "board" && BOARD_ONLY_VERBS.has(key.kind)) return;
 
     switch (key.kind) {
       case "quit":
@@ -1457,7 +1552,7 @@ export class App {
         }
         const sorted = visiblePrs(this.view);
         this.view.selected = moveSelection(this.view.selected, delta, sorted.length);
-        this.msgDraft = ""; // board navigation drops a cancelled draft
+        this.msgDraft = undefined; // board navigation drops a cancelled draft
         this.selectionMoved(sorted[this.view.selected]?.number);
         break;
       }
@@ -1481,12 +1576,7 @@ export class App {
         break;
       case "attach":
       case "enter": {
-        // A live alert owns ⏎ until it is followed or dismissed — the point of
-        // an alert is that the next thing you do is talk to the companion.
-        if (key.kind === "enter" && this.view.alertFocus) {
-          this.openCompanion();
-          return;
-        }
+        // (A live alert's ⏎ was answered before the tab saw it.)
         // ⏎ on a PR row focuses the board's EMBEDDED pane. Nothing may take
         // the whole TUI (AGENTS.md invariant 10, the fixed layout). With no PR
         // selected there is nothing to focus, and nothing else to open.

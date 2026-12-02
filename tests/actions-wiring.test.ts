@@ -430,6 +430,28 @@ describe("actions wiring: the watcher on a real App", () => {
     expect(rig.learning.store.digest.back).toBe(0);
   });
 
+  // The help overlay and the quit prompt each own the NEXT keystroke: the
+  // abort's `x` would only dismiss one, and the result would read as done.
+  // MUTATION: drop help and confirmQuit from App.isBusy — both red.
+  it.each([
+    ["the help overlay", (app: Rig["app"]) => void (app.view.help = true)],
+    ["the quit prompt", (app: Rig["app"]) => void (app.view.confirmQuit = true)],
+  ])(
+    "deploy_tab abort while %s is up is a FAILED result, and the run is untouched",
+    async (_what, open) => {
+      const { app, deployState, driver } = makeRig();
+      deployState.run = { kind: "deploy", lines: ["done"], partial: "", running: false };
+      open(app);
+      const dir = actionDir();
+      drop(dir, "x.json", { verb: "deploy_tab", params: { action: "abort" } });
+      const [r] = await processTuiActions(dir, driver);
+      expect(r!.ok).toBe(false);
+      expect(r!.message).toContain("action refused");
+      expect(deployState.run).toBeDefined(); // the finished log was not closed
+      expect(app.view.help || app.view.confirmQuit).toBe(true); // nor the modal answered
+    },
+  );
+
   it("actions are REFUSED while an operator input box is open — the draft is untouched", async () => {
     const { app, driver } = makeRig();
     app.openMessageBox("pr-5012");
