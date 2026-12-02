@@ -341,6 +341,21 @@ describe("ONE issue-tracker ticket per incident older than 2 h", () => {
     expect(readdirSync(dir)).toHaveLength(1);
   });
 
+  // Two TUIs share one tracker: the scan and the publish are one section
+  // under the effort's filing lock (src/tui/autofile.ts withFilingLock), so a
+  // filer that finds another inside it files nothing and re-checks next poll.
+  // MUTATION: drop the lock around the scan and the write — red.
+  it("files nothing while another filer holds the effort's filing lock", () => {
+    const paths = tracker();
+    mkdirSync(join(paths.root, ".locks"), { recursive: true });
+    writeFileSync(join(paths.root, ".locks", "review-sandbox.filing"), "qcr-tui other\n");
+    expect(maybeFileMemoryIncident(paths, block(), opts())).toEqual({ kind: "none" });
+    expect(readdirSync(join(paths.root, "efforts", "review-sandbox", "tickets"))).toEqual([]);
+    rmSync(join(paths.root, ".locks", "review-sandbox.filing"));
+    expect(maybeFileMemoryIncident(paths, block(), opts())).toMatchObject({ kind: "filed" });
+    expect(readdirSync(join(paths.root, ".locks"))).toEqual([]);
+  });
+
   it("a NEW incident (a new start) files a new ticket", () => {
     const paths = tracker();
     maybeFileMemoryIncident(paths, block(), opts());

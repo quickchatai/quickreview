@@ -16,14 +16,18 @@
 // ticket keyed under the earlier identity rule still matches
 // (`memoryKeysFiledAs`).
 import {
+  closeSync,
   existsSync,
   mkdirSync,
+  openSync,
   readFileSync,
   readdirSync,
   renameSync,
+  rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { EVENT_TAG_RE, parseEventTags } from "../memory/eventtags.js";
 import { earlierMemoryTextKey, memoryTextKey } from "../memory/textidentity.js";
 import { withHeaderTags, withoutHeaderTag } from "../memory/layout.js";
@@ -127,6 +131,61 @@ export function filedKeys(paths: TrackerPaths, marker = MEMORY_KEY_LINE): Set<st
   return keys;
 }
 
+/** How old a filing lock is before it counts as a dead filer's: the
+ * tracker's own edit-lock rule (10 minutes). The section it guards is
+ * synchronous and takes milliseconds. */
+export const FILING_LOCK_STALE_MS = 10 * 60_000;
+
+/** `.locks/<effort>.filing` — the tracker's edit-lock primitive (the
+ * `.locks/<effort>.map` shape) over one effort's auto-filing. */
+function filingLockPath(paths: TrackerPaths): string {
+  return join(paths.root, ".locks", `${paths.effort}.filing`);
+}
+
+/**
+ * Run `section` holding the effort's filing lock; undefined when another
+ * filer holds it. Every auto-filer on this side (the defect filer below, the
+ * memory and curation incident tickets) scans the tickets and publishes
+ * inside this section: the scan reads only published tickets, so two TUIs on
+ * one tracker could otherwise both scan before either publishes and file the
+ * same defect twice — the `.ids/` claim protects the number, not the key. A
+ * filer that finds the lock held stands down for this tick and re-checks
+ * against what the other published. A lock older than FILING_LOCK_STALE_MS is
+ * a dead filer's: removed and taken, the tracker's own rule. Throws what the
+ * tracker throws otherwise.
+ */
+export function withFilingLock<T>(paths: TrackerPaths, section: () => T): T | undefined {
+  const lock = filingLockPath(paths);
+  mkdirSync(dirname(lock), { recursive: true });
+  let fd: number | undefined;
+  for (let attempt = 0; attempt < 2 && fd === undefined; attempt++) {
+    try {
+      fd = openSync(lock, "wx");
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      let age: number;
+      try {
+        age = Date.now() - statSync(lock).mtimeMs;
+      } catch {
+        continue; // released between the two calls: try again
+      }
+      if (age < FILING_LOCK_STALE_MS) return undefined;
+      rmSync(lock, { force: true });
+    }
+  }
+  if (fd === undefined) return undefined;
+  try {
+    writeFileSync(fd, `qcr-tui ${process.pid} ${new Date().toISOString()}\n`);
+  } finally {
+    closeSync(fd);
+  }
+  try {
+    return section();
+  } finally {
+    rmSync(lock, { force: true });
+  }
+}
+
 /** Claim the next free FT id via exclusive-create of `.ids/<NNNN>` (the
  * tracker's claim-is-the-lock protocol). Returns the zero-padded number. */
 export function claimNextId(root: string, ticketRelPath: (n: string) => string): string {
@@ -209,7 +268,10 @@ ${e.text}
  * first — it survives a tracker that was rebuilt, and the tracker is scanned
  * only once an entry without one turns up), then the `Memory-key:` scan over
  * the effort's tickets. A ticket appears whole (written aside, then renamed),
- * so the scan never takes a torn one for a filing. Only after the ticket is
+ * so the scan never takes a torn one for a filing. The scan and the
+ * publish are one section under the effort's filing lock (`withFilingLock`),
+ * so a second TUI on the same tracker never files the same defect again; one
+ * that finds the lock held files nothing this tick. Only after the ticket is
  * on disk is the tag written back, so a crash between the two costs a
  * re-check, never a lost ticket.
  */
@@ -222,26 +284,28 @@ export async function autofileDefects(
   const filed: AutoFiled[] = [];
   const stamps: Array<{ entry: MemoryEntry; ticketId: string }> = [];
   try {
-    let seen: Set<string> | undefined;
+    const unfiled = defects.filter((e) => filedAs(e) === undefined);
     const ticketsDir = join(paths.root, ticketsRel(paths));
-    for (const e of defects) {
-      if (filedAs(e) !== undefined) continue;
-      seen ??= filedKeys(paths);
-      const key = memoryKey(e);
-      if (memoryKeysFiledAs(e).some((k) => seen!.has(k))) continue;
-      mkdirSync(ticketsDir, { recursive: true });
-      const id = claimNextId(
-        paths.root,
-        (n) => `${ticketsRel(paths)}/${ticketBody(n, e, paths, nowIso).name}`,
-      );
-      const { name, content } = ticketBody(id, e, paths, nowIso);
-      const tmp = join(ticketsDir, `.${name}.tmp`);
-      writeFileSync(tmp, content);
-      renameSync(tmp, join(ticketsDir, name));
-      seen.add(key);
-      filed.push({ ticketId: `FT-${id}`, file: name, key });
-      stamps.push({ entry: e, ticketId: `FT-${id}` });
-    }
+    if (unfiled.length > 0)
+      withFilingLock(paths, () => {
+        const seen = filedKeys(paths);
+        for (const e of unfiled) {
+          const key = memoryKey(e);
+          if (memoryKeysFiledAs(e).some((k) => seen.has(k))) continue;
+          mkdirSync(ticketsDir, { recursive: true });
+          const id = claimNextId(
+            paths.root,
+            (n) => `${ticketsRel(paths)}/${ticketBody(n, e, paths, nowIso).name}`,
+          );
+          const { name, content } = ticketBody(id, e, paths, nowIso);
+          const tmp = join(ticketsDir, `.${name}.tmp`);
+          writeFileSync(tmp, content);
+          renameSync(tmp, join(ticketsDir, name));
+          seen.add(key);
+          filed.push({ ticketId: `FT-${id}`, file: name, key });
+          stamps.push({ entry: e, ticketId: `FT-${id}` });
+        }
+      });
   } catch {
     /* tracker unavailable — quietly do nothing this tick */
   }
