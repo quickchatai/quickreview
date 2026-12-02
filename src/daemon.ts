@@ -48,6 +48,7 @@ import {
   ThreadDecisionWatcher,
   buildWakeMessage,
   type AuthorReplyEvent,
+  type ReviewRequestTriggers,
 } from "./pingpong.js";
 import { OutcomeCapture, type AnchorGit } from "./outcomes.js";
 import { reconcileOnce, type ReconcileAdapter } from "./reconcile.js";
@@ -383,6 +384,9 @@ export interface AuthorReplyDeps {
   inject: (pr: number, message: string) => Promise<void>;
   /** The sandbox root: the wake names the PR's worktree under it. */
   root: string;
+  /** The repository's review triggers, which a hold tells the author to use
+   * (`[github] trigger_label`, `[github] review_team`). */
+  reviewRequest: ReviewRequestTriggers;
   log: (msg: string, extra?: unknown) => void;
   /** The repo-fact lessons for the replied thread's file,
    * rendered — "" unless `[memory] delivery = "on"`. Must not reject (the
@@ -454,6 +458,7 @@ export async function serveAuthorReply(
         {
           head_sha: row?.head_sha,
           worktree: join(deps.root, prWorktreeRel(reply.pr)),
+          review_request: deps.reviewRequest,
         },
         pingpong.discipline(reply.in_reply_to_id),
       ),
@@ -793,6 +798,10 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
               inject: (pr, message) => hooks.inject(pr, message),
               root,
               log,
+              reviewRequest: {
+                label: cfg.github.trigger_label,
+                team: cfg.github.review_team,
+              },
               ...(deps.lessons?.repoFacts ? { repoFacts: repoFactsFor } : {}),
             },
             reply,

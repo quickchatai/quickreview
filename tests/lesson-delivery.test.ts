@@ -1616,9 +1616,28 @@ describe("serveAuthorReply: the ping-pong wake carries the replied file's repo f
         },
         root: "/sandbox",
         log: (m: string) => logs.push(m),
+        reviewRequest: { label: "AI review requested", team: "" },
       },
     };
   }
+
+  // MUTATION: build the wake without `review_request` in serveAuthorReply —
+  // the hold names no trigger, and this fails.
+  it("the wake's hold names the review triggers the daemon was configured with", async () => {
+    const w = world();
+    try {
+      await serveAuthorReply(
+        { ...w.deps, reviewRequest: { label: "bot please", team: "acme/qa" } },
+        reply,
+      );
+      expect(w.injected).toHaveLength(1);
+      expect(w.injected[0]).toContain(
+        "re-add the `bot please` label (or re-request the `acme/qa` team) when ready",
+      );
+    } finally {
+      w.store.close();
+    }
+  });
 
   it("does not consume an author-message claim when persisting its wake fails", async () => {
     const w = world();

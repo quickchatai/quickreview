@@ -18,7 +18,7 @@ import {
 } from "@quickchatai/pi-quickreview/src/guards.js";
 import type { GateResult } from "@quickchatai/pi-quickreview/src/gate.js";
 import { renderedFooter } from "@quickchatai/pi-quickreview/src/reviewrender.js";
-import type { PrFileEntry } from "../src/github.js";
+import { GitHubRequestError, type PrFileEntry } from "../src/github.js";
 import { StateStore } from "../src/state.js";
 import { applyEvent } from "../src/statemachine.js";
 import { applyInterpretation } from "../src/webhook.js";
@@ -62,6 +62,8 @@ class FakeGuardAdapter implements GuardAdapter {
   pr = { state: "open" as "open" | "closed", merged: false, head_sha: HEAD, author: "alice" };
   reviews: Array<{ id: number; user: string; state: string; commit_id: string }> = [];
   failGetPr = false;
+  /** Thrown by getPr when set: the read's own failure. */
+  getPrError: unknown = null;
   getPrCalls = 0;
 
   async getPr(): Promise<{
@@ -71,6 +73,7 @@ class FakeGuardAdapter implements GuardAdapter {
     author: string;
   }> {
     this.getPrCalls++;
+    if (this.getPrError) throw this.getPrError;
     if (this.failGetPr) throw new Error("GET /pulls/5180 → 502");
     return this.pr;
   }
@@ -692,6 +695,35 @@ describe("guard 3 — merged or closed state is re-checked immediately before po
     adapter.failGetPr = true;
     expect((await gate.execute(reviewIntent("COMMENT"))).blocked).toBe("pr-unreadable");
     expect(executor).not.toHaveBeenCalled();
+  });
+
+  // A rate limit behind the read must reach the caller as one, with GitHub's
+  // wait: a retry that reads it as an ordinary unreadable PR comes back
+  // inside the limit. MUTATION: drop `blockedBy` from guard 3's refusal, or
+  // from the gate's blocked result — this fails.
+  it("an unreadable PR's refusal carries the failed read, GitHub's requested wait included", async () => {
+    const { gate, adapter, executor } = harness();
+    adapter.getPrError = new GitHubRequestError(
+      "GET",
+      "/repos/o/r/pulls/5180",
+      429,
+      "Too Many Requests",
+      90_000,
+    );
+    const result = await gate.execute(reviewIntent("COMMENT"));
+    expect(result).toMatchObject({
+      executed: false,
+      blocked: "pr-unreadable",
+      blockedBy: { kind: "rate_limited", status: 429, retryAfterMs: 90_000 },
+    });
+    expect(executor).not.toHaveBeenCalled();
+    // A refusal no read forced carries nothing.
+    adapter.getPrError = null;
+    adapter.pr = { ...adapter.pr, merged: true, state: "closed" };
+    expect(await gate.execute(reviewIntent("COMMENT"))).toEqual({
+      executed: false,
+      blocked: "pr-merged",
+    });
   });
 
   it.each(["open", "merged", "closed", "unreadable"])(

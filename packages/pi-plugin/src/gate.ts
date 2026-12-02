@@ -9,6 +9,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { CiState } from "./cigate.js";
+import type { GitHubFailure } from "./githubcore.js";
 import { postingMarker } from "./postingkey.js";
 
 export type MutationKind =
@@ -170,6 +171,10 @@ export interface GateResult {
   /** Set when a guard refused the mutation. Nothing was executed and
    * nothing was recorded — the reason is a short tag ("pr-merged", …). */
   blocked?: string;
+  /** A refusal forced by a GitHub read that failed (`pr-unreadable`): that
+   * read's classification, GitHub's requested wait included, so the caller
+   * retries on GitHub's terms. Absent on every other refusal. */
+  blockedBy?: GitHubFailure;
 }
 
 export type MutationExecutor = (intent: MutationIntent) => Promise<unknown>;
@@ -207,6 +212,8 @@ export type GitPerformer = () => Promise<unknown>;
  * (GUARD_REWRITABLE_FIELDS); the gate refuses any other difference. */
 export interface GuardDecision {
   block?: string;
+  /** With `block`: the failed read that forced it (`GateResult.blockedBy`). */
+  blockedBy?: GitHubFailure;
   intent?: MutationIntent;
 }
 
@@ -463,7 +470,11 @@ export class MutationGate {
     if (this.guard) {
       const decision = await this.guard.before(intent);
       if (decision.block) {
-        const blocked: GateResult = { executed: false, blocked: decision.block };
+        const blocked: GateResult = {
+          executed: false,
+          blocked: decision.block,
+          ...(decision.blockedBy ? { blockedBy: decision.blockedBy } : {}),
+        };
         await this.guard.after?.(intent, blocked);
         return blocked;
       }
