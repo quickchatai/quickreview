@@ -749,6 +749,7 @@ const TIER_SAMPLES: Record<string, Record<string, unknown>> = {
   drain: { command: "drain", on: true },
   "retry-thread-decision": { command: "retry-thread-decision", comment_id: 3000000303 },
   "eod-curation-receipt": { command: "eod-curation-receipt", day: "2026-10-07", decisions: [] },
+  "eod-digest": { command: "eod-digest", day: "2026-10-07", text: "# Review sandbox — 2026-10-07" },
   steer: { command: "steer", pr: 5049, text: "look at the lock order" },
   "follow-up": { command: "follow-up", pr: 5049, text: "then the migration" },
   "abort-round": { command: "abort-round", pr: 5049 },

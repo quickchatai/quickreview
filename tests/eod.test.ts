@@ -3,6 +3,7 @@ import {
   localWallClockToInstant,
   nextEodFire,
   previousEodFire,
+  renderDigestDeliverySection,
   renderEodPrompt,
   startEodTimer,
   zoneDateString,
@@ -476,5 +477,51 @@ describe("a restart spanning the EOD hour", () => {
     expect(previousEodFire(new Date("2026-10-26T08:00:00Z"), "18:00", TZ).toISOString()).toBe(
       "2026-10-25T17:00:00.000Z",
     );
+  });
+});
+
+describe("the sweep says where its digest goes", () => {
+  async function fireWith(digestDelivery?: (date: string) => string): Promise<string> {
+    let clock = new Date("2026-10-07T15:00:00Z");
+    const timers: Array<() => void> = [];
+    const injected: string[] = [];
+    const timer = startEodTimer({
+      timeHHMM: "18:00",
+      timeZone: TZ,
+      now: () => clock,
+      readPrompt: () => "Write `digest/{{date}}.md`.",
+      writeInbox: async (m) => {
+        injected.push(m);
+      },
+      setTimer: (cb) => {
+        timers.push(cb);
+        return timers.length - 1;
+      },
+      clearTimer: () => {},
+      ...(digestDelivery ? { digestDelivery } : {}),
+    });
+    clock = new Date("2026-10-07T16:00:00Z");
+    timers[0]!();
+    await waitFor(() => injected.length === 1);
+    timer.stop();
+    return injected[0]!;
+  }
+
+  // MUTATION: drop `delivery` from the renderEodPrompt call in fire — the
+  // companion follows the seed's bare `digest/` path into its own checkout,
+  // and the dashboard never sees the digest.
+  it("renders the delivery section after the seed, naming the eod-digest command", async () => {
+    const out = await fireWith(renderDigestDeliverySection);
+    expect(out.startsWith("Write `digest/2026-10-07.md`.\n")).toBe(true);
+    const section = out.split("\n## Delivering the digest\n\n")[1] ?? "";
+    expect(section).toContain("`digest/2026-10-07.md`");
+    expect(section).toContain('"command":"eod-digest","day":"2026-10-07"');
+  });
+
+  it("a section that throws costs the section, never the sweep", async () => {
+    const out = await fireWith(() => {
+      throw new Error("boom");
+    });
+    expect(out).toBe("Write `digest/2026-10-07.md`.");
   });
 });

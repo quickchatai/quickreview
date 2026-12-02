@@ -25,9 +25,19 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
-import { COMMAND_WHITELIST, executeCommand, type CommandDeps } from "../src/commands.js";
-import { eodDigestContext } from "../src/digest.js";
-import { EOD_SECTIONS, renderEodPrompt, startEodTimer } from "../src/eod.js";
+import {
+  COMMAND_WHITELIST,
+  executeCommand,
+  validateCommand,
+  type CommandDeps,
+} from "../src/commands.js";
+import { digestWritten, eodDigestContext } from "../src/digest.js";
+import {
+  EOD_SECTIONS,
+  renderDigestDeliverySection,
+  renderEodPrompt,
+  startEodTimer,
+} from "../src/eod.js";
 import { Learner } from "../src/learner/learner.js";
 import {
   packetPointer,
@@ -48,7 +58,7 @@ import {
 import { LESSON_KINDS } from "../src/memory/lessons.js";
 import { OutcomeCapture } from "../src/outcomes.js";
 import { StateStore } from "../src/state.js";
-import { routeCurationReceipt } from "../src/wire.js";
+import { routeCurationReceipt, routeEodDigest } from "../src/wire.js";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const SEED_PATH = join(ROOT, "prompts", "eod-sweep.md");
@@ -157,21 +167,31 @@ function rendered(curation: string, day = DAY): string {
     undefined,
     MEMORY_LAYOUT_NOTE,
     curation,
+    renderDigestDeliverySection(day),
   );
 }
 
-/** The four parts of a rendered prompt, by the headings the daemon writes. */
-function parts(out: string): { seed: string; layout: string; curation: string; measured: string } {
+/** The five parts of a rendered prompt, by the headings the daemon writes. */
+function parts(out: string): {
+  seed: string;
+  layout: string;
+  curation: string;
+  digest: string;
+  measured: string;
+} {
   const layoutAt = out.indexOf(`\n## ${EOD_SECTIONS.layout}\n`);
   const curationAt = out.indexOf(`\n## ${EOD_SECTIONS.curation}\n`);
+  const digestAt = out.indexOf(`\n## ${EOD_SECTIONS.digest}\n`);
   const measuredAt = out.indexOf("\n## Daemon-measured context for ");
   expect(layoutAt).toBeGreaterThan(0);
   expect(curationAt).toBeGreaterThan(layoutAt);
-  expect(measuredAt).toBeGreaterThan(curationAt);
+  expect(digestAt).toBeGreaterThan(curationAt);
+  expect(measuredAt).toBeGreaterThan(digestAt);
   return {
     seed: out.slice(0, layoutAt),
     layout: out.slice(layoutAt, curationAt),
-    curation: out.slice(curationAt, measuredAt),
+    curation: out.slice(curationAt, digestAt),
+    digest: out.slice(digestAt, measuredAt),
     measured: out.slice(measuredAt),
   };
 }
@@ -516,6 +536,7 @@ describe("a sweep without a packet still has the section the seed points at", ()
       undefined,
       MEMORY_LAYOUT_NOTE,
       prep.curation,
+      renderDigestDeliverySection(DAY),
     );
     const { curation, measured } = parts(out);
     expect(curation).toContain(`\`${packetRelDir(DAY)}/outcomes.md\``);
@@ -601,6 +622,64 @@ describe("startEodTimer renders the fallback only where the curation is missing"
     );
     expect(wire).toMatch(
       /curationReceipt\(receipt\) \{\s*return routeCurationReceipt\(learner, receipt\);\s*\}/,
+    );
+  });
+});
+
+// §4 says "Write `digest/{{date}}.md`" — a path under the DAEMON's root, where
+// the dashboard, the status headline and the pin watch read it. The sweep runs
+// in the companion, whose working directory is its own checkout, so the
+// daemon's section says how the digest gets there: the `eod-digest` command.
+describe("the digest §4 writes reaches the file the daemon reads", () => {
+  const { seed, digest } = parts(rendered(renderCurationSection(packet())));
+
+  it("the section names the seed's digest file and the command that delivers it", () => {
+    expect(flat(seed)).toContain(`Write \`digest/${DAY}.md\``);
+    expect(digest).toContain(`\`digest/${DAY}.md\``);
+    expect(digest).toContain("`commands/`");
+    expect(COMMAND_WHITELIST).toContain("eod-digest");
+  });
+
+  // MUTATION: have routeEodDigest write under another directory (or not at
+  // all) — the section's promise that the daemon files it as that day's
+  // digest is false, and digestWritten never sees it.
+  it("its example, sent as the section says, is filed where digestWritten reads", async () => {
+    const json = /```json\n(.+)\n```/.exec(digest)?.[1];
+    const example = JSON.parse(json ?? "null") as Record<string, unknown>;
+    const valid = validateCommand({ ...example, text: "# Review sandbox — today\n\nQuiet day." });
+    expect(valid).toMatchObject({ ok: true, command: { command: "eod-digest", day: DAY } });
+    const dir = mkdtempSync(join(tmpdir(), "qcr-digest-"));
+    roots.push(dir);
+    const store = new StateStore(":memory:");
+    const unreachable = () => {
+      throw new Error("not the digest's handler");
+    };
+    const deps: CommandDeps = {
+      rerunRound: unreachable,
+      restartSession: unreachable,
+      resolveTerminalFailure: unreachable,
+      pausePr: unreachable,
+      resumePr: unreachable,
+      flagOwner: unreachable,
+      fileImprovementPr: unreachable,
+      fileIssue: unreachable,
+      eodDigest: (d) => routeEodDigest(dir, store, d),
+    };
+    expect(digestWritten(DAY, dir)).toBe(false);
+    if (!valid.ok) throw new Error(valid.reason);
+    expect(await executeCommand(valid.command, deps)).toMatchObject({ ok: true });
+    expect(digestWritten(DAY, dir)).toBe(true);
+    expect(readFileSync(join(dir, `${DAY}.md`), "utf8")).toBe(
+      "# Review sandbox — today\n\nQuiet day.\n",
+    );
+    store.close();
+  });
+
+  it("wire.ts hands the timer this section and routes the command to routeEodDigest under its root", () => {
+    const wire = readFileSync(join(ROOT, "src", "wire.ts"), "utf8");
+    expect(wire).toMatch(/digestDelivery: renderDigestDeliverySection,/);
+    expect(wire).toMatch(
+      /eodDigest\(digest\) \{\s*return routeEodDigest\(join\(root, DIGEST_DIR_NAME\), d\.store, digest\);\s*\}/,
     );
   });
 });

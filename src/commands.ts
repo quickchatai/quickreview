@@ -58,6 +58,7 @@ export const COMMAND_WHITELIST = [
   "drain",
   "retry-thread-decision",
   "eod-curation-receipt",
+  "eod-digest",
 ] as const;
 
 export type CommandName = (typeof COMMAND_WHITELIST)[number];
@@ -87,6 +88,10 @@ export type ControlCommandName = (typeof CONTROL_COMMANDS)[number];
 
 /** The longest `text` a steer, follow-up or message carries, in characters. */
 export const CONTROL_TEXT_MAX = 8000;
+
+/** The longest digest `eod-digest` files, in characters — a ceiling far above
+ * the sweep's "scannable in 60 seconds" document, not a target. */
+export const EOD_DIGEST_TEXT_MAX = 100_000;
 
 /**
  * The operator's commands: the lesson kill switch and the archiver's two
@@ -174,6 +179,10 @@ export type Command =
    * candidate, adopted / declined (with a reason) / refused (the write
    * failed). Schema in src/learner/receipt.ts. */
   | ({ command: "eod-curation-receipt" } & CurationReceipt)
+  /** The EOD sweep's digest for `day` (`YYYY-MM-DD`): the daemon files
+   * `text` as `digest/<day>.md` under its own root — the file the dashboard,
+   * the status headline and the pin watch read — wherever the curator ran. */
+  | { command: "eod-digest"; day: string; text: string }
   /** The operator's lesson kill switch (`OPERATOR_COMMANDS`):
    * never valid in a session's file. */
   | { command: "lessons-off" }
@@ -262,6 +271,12 @@ export interface CommandDeps {
   /** The learner's receipt handler. Optional like `drain`: a
    * daemon wired without the learner rejects the command with a reason. */
   curationReceipt?(receipt: CurationReceipt): Promise<FileOutcome | void> | FileOutcome | void;
+  /** Files the EOD sweep's digest as `digest/<day>.md` under the daemon's
+   * root. Optional like `drain`. */
+  eodDigest?(digest: {
+    day: string;
+    text: string;
+  }): Promise<FileOutcome | void> | FileOutcome | void;
   /** The operator's lesson kill switch (state.db). Reached only for an
    * operator-issued command; optional like `drain`. */
   lessonSwitch?(
@@ -570,6 +585,22 @@ export function validateCommand(raw: unknown, opts: ValidateOptions = {}): Valid
       if (!res.ok) return res;
       return { ok: true, command: { command: "eod-curation-receipt", ...res.receipt } };
     }
+    case "eod-digest": {
+      const err = fieldError(obj, ["day", "text"]);
+      if (err) return { ok: false, reason: err };
+      const day = obj["day"];
+      if (typeof day !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(day))
+        return { ok: false, reason: "'day' must be the swept day, YYYY-MM-DD" };
+      const text = obj["text"];
+      if (!isNonEmptyString(text))
+        return { ok: false, reason: "'text' must be the digest's markdown, non-empty" };
+      if (text.length > EOD_DIGEST_TEXT_MAX)
+        return {
+          ok: false,
+          reason: `'text' is ${text.length} characters; a digest is at most ${EOD_DIGEST_TEXT_MAX}`,
+        };
+      return { ok: true, command: { command: "eod-digest", day, text } };
+    }
     case "slack_reply": {
       const err = fieldError(obj, ["thread", "text"]);
       if (err) return { ok: false, reason: err };
@@ -744,6 +775,8 @@ const TIER_TABLE: Record<
   // The EOD curator's receipt — a daemon (system) turn's, or the
   // owner's; never a Slack author's or anyone's.
   "eod-curation-receipt": { anyone: false, author: false, owner: true, system: true },
+  // The EOD sweep's digest, delivered beside the receipt — the same rights.
+  "eod-digest": { anyone: false, author: false, owner: true, system: true },
   // The operator's round controls reach the daemon only from the sealed
   // operator channel (`validateCommand`), so this row never admits a Slack
   // turn; it is the verb set the owner and the companion share. A daemon turn
@@ -968,6 +1001,10 @@ export async function executeCommand(
       return normalize(
         await deps.curationReceipt({ day: command.day, decisions: command.decisions }),
       );
+    }
+    case "eod-digest": {
+      if (!deps.eodDigest) return { ok: false, reason: "eod-digest is not wired on this daemon" };
+      return normalize(await deps.eodDigest({ day: command.day, text: command.text }));
     }
     case "lessons-off":
     case "lessons-on":

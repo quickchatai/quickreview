@@ -249,7 +249,36 @@ export function previousEodFire(now: Date, timeHHMM: string, timeZone: string): 
 export const EOD_SECTIONS = Object.freeze({
   layout: "Reviewer memory layout",
   curation: "Outcomes to curate",
+  digest: "Delivering the digest",
 });
+
+/**
+ * The section that says how §4's digest reaches the daemon. The seed says
+ * "Write `digest/{{date}}.md`", a path under the DAEMON's root — where the
+ * dashboard (the TUI's digest tab), the status headline and the pinned-area
+ * watch read it — while the sweep runs in the companion, on the owner's
+ * machine, whose working directory is its own checkout: a file written there
+ * is read by nobody. So the digest rides the command channel the receipt
+ * already rides (`eod-digest`, src/commands.ts), and the daemon files it.
+ * tests/eod-seed-coherence.test.ts drives the example through the real
+ * handler.
+ */
+export function renderDigestDeliverySection(date: string): string {
+  const example = {
+    command: "eod-digest",
+    day: date,
+    text: `# Review sandbox — ${date}\n## Reviews      — …\n…the whole digest, as §4 lays it out…`,
+  };
+  return [
+    `§4's \`${DIGEST_DIR_NAME}/${date}.md\` is the daemon's digest file — the one its dashboard, its status headline and its pinned-area watch read — and this session may not be running where the daemon's root is. So deliver the digest through the daemon rather than as a file: write ONE command file into \`commands/\`, the directory §1's receipt goes to, and the daemon files its \`text\` as that day's \`${DIGEST_DIR_NAME}/${date}.md\`:`,
+    "",
+    "```json",
+    JSON.stringify(example),
+    "```",
+    "",
+    "`text` is the whole digest, exactly as §4 lays it out. A digest written to a file anywhere else is read by nobody.",
+  ].join("\n");
+}
 
 /** Render the eod-sweep template: `{{date}}` plus the identity
  * variables (`{{owner_name}}`/`{{repo}}`/`{{bot_login}}`), through the strict
@@ -265,6 +294,7 @@ export function renderEodPrompt(
   identity: Readonly<TemplateVars> = NEUTRAL_IDENTITY_VARS,
   memoryLayout?: string,
   curation?: string,
+  digestDelivery?: string,
 ): string {
   let out = render(stripModelDocs(template), { ...identity, date });
   // Where each kind of memory entry lives — the memory layout, which the
@@ -279,6 +309,10 @@ export function renderEodPrompt(
   // a contract with the seed (tests/eod-seed-coherence.test.ts).
   if (curation?.trim())
     out = `${out.replace(/\n*$/, "\n")}\n## ${EOD_SECTIONS.curation}\n\n${curation.trim()}\n`;
+  // Where §4's digest goes (`renderDigestDeliverySection`): instructions,
+  // not digest material, so its own section too.
+  if (digestDelivery?.trim())
+    out = `${out.replace(/\n*$/, "\n")}\n## ${EOD_SECTIONS.digest}\n\n${digestDelivery.trim()}\n`;
   if (!dayContext?.trim()) return out;
   return (
     `${out.replace(/\n*$/, "\n")}\n` +
@@ -375,6 +409,11 @@ export interface EodTimerDeps {
   /** The memory layout the curator writes into (`MEMORY_LAYOUT_NOTE`),
    * rendered after the seed in its own section. */
   memoryLayout?: string;
+  /** The `## Delivering the digest` section for a day
+   * (`renderDigestDeliverySection` in production): how §4's digest reaches
+   * the daemon from wherever the sweep runs. A throw costs the section,
+   * never the sweep. */
+  digestDelivery?: (date: string) => string;
   /** Deploy-window drain: when this returns true at fire time the sweep is
    * DEFERRED, never skipped:
    * `onHeld` fires, the day joins the `deferred` set, and it fires once this
@@ -585,6 +624,12 @@ export function startEodTimer(deps: EodTimerDeps): EodTimer {
       deps.noCuration,
       date,
     );
+    let delivery: string | undefined;
+    try {
+      delivery = deps.digestDelivery?.(date);
+    } catch {
+      delivery = undefined;
+    }
     let lastErr: unknown = null;
     for (let attempt = 0; attempt <= backoff.length; attempt += 1) {
       if (stopped) return "stopped";
@@ -597,6 +642,7 @@ export function startEodTimer(deps: EodTimerDeps): EodTimer {
             deps.identity,
             deps.memoryLayout,
             context.curation,
+            delivery,
           ),
           date,
         );
