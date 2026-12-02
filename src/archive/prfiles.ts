@@ -45,7 +45,7 @@ export type ArtifactClass = (typeof ARTIFACT_CLASSES)[number];
  * per-round workers. */
 export const OWN_GZIP_CLASSES: ReadonlySet<ArtifactClass> = new Set(["live_logs", "lens_sessions"]);
 
-/** The non-transcript classes; most are bundled, `OWN_GZIP_CLASSES` get standalone gzips. */
+/** The non-transcript classes: those not in `OWN_GZIP_CLASSES` are bundled, the others get standalone gzips. */
 export type SmallClass = Exclude<ArtifactClass, "transcripts">;
 
 /** Measures the synchronous spans it is handed. */
