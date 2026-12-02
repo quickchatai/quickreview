@@ -68,13 +68,7 @@ import {
 } from "./replay.js";
 import type { ReplaySide, SideRequest } from "./replaybuild.js";
 import type { ReplaySource } from "./replaysource.js";
-import {
-  drainLanes,
-  parseScanAnswer,
-  parseValidatorAnswer,
-  survivorSource,
-  type ScanCandidate,
-} from "./scan.js";
+import { drainLanes, parsePrFindings, parseValidatorAnswer, survivorSource } from "./scan.js";
 
 // ---- ports ---------------------------------------------------------------------
 
@@ -146,7 +140,7 @@ export interface ReplayCaseState {
   error: string | null;
   /** The lens's findings (null until it answered). */
   findings: ReplayFinding[] | null;
-  /** Items it wrote without a path, a claim or a line (unanchored ones too). */
+  /** Items it wrote without a path or a claim. */
   dropped: number;
   none: boolean;
   started_at: string | null;
@@ -1015,8 +1009,8 @@ export class ReplayRunner {
       }
     }
     if (c.kind === "lens") {
-      const answer = parseScanAnswer(outcome.output, { root: job.root, deepLenses: [] });
-      if (answer.candidates.length === 0 && !answer.none) {
+      const answer = parsePrFindings(outcome.output, { root: job.root });
+      if (answer.findings.length === 0 && !answer.none) {
         // Prose with neither findings nor NONE (a tool error told in
         // words, a broken grammar) is not "nothing found": the side is
         // incomplete, never shown as a clean review.
@@ -1024,7 +1018,7 @@ export class ReplayRunner {
         c.error = "the lens answered with no finding and no NONE line";
         return spent;
       }
-      c.findings = answer.candidates.map((f) => ({
+      c.findings = answer.findings.map((f) => ({
         ...f,
         lens: c.lens,
         doubt: null,
@@ -1098,17 +1092,32 @@ export function validated(
   killed: number;
   answered: boolean;
 } {
+  // The doubts and kills; the survivors are read in the PR grammar, so one
+  // with no line (a candidate about its whole file, kept so) survives too.
   const answer = parseValidatorAnswer(output, root);
-  const near = (
-    a: { path: string; start: number; end: number },
-    b: ScanCandidate | ReplayFinding,
-  ): boolean => a.path === b.path && a.start <= b.end && b.start <= a.end;
+  const survived = parsePrFindings(output, { root });
+  // A doubt line names a file and a line, or only a file: it meets a
+  // candidate on that file whose lines hold its line — and, as a candidate
+  // with no line has none to name, any line-less candidate there.
+  const near = (d: { path: string; line: number | null }, c: ReplayFinding): boolean =>
+    d.path === c.path &&
+    (d.line === null ||
+      c.start === null ||
+      c.end === null ||
+      (c.start <= d.line && d.line <= c.end));
   const used = new Set<ReplayFinding>();
   const findings: ReplayFinding[] = [];
-  for (const s of answer.survivors) {
+  for (const s of survived.findings) {
     const from = survivorSource(s, candidates, used);
     if (from) used.add(from);
-    findings.push({ ...s, lens: from?.lens ?? VALIDATE_PASS, doubt: null, validated: true });
+    findings.push({
+      ...s,
+      // A survivor that names no side is on its candidate's.
+      ...(s.side === undefined && from?.side !== undefined ? { side: from.side } : {}),
+      lens: from?.lens ?? VALIDATE_PASS,
+      doubt: null,
+      validated: true,
+    });
   }
   const kept = findings.length;
   let doubted = 0;
@@ -1116,21 +1125,21 @@ export function validated(
   // doubt, as the daemon's findings record reads it.
   const vetoes = answer.killed.filter((k) => DOUBT_WORDS.includes(k.word.trim().toLowerCase()));
   for (const d of [...answer.doubted, ...vetoes]) {
-    const at = { path: d.path, start: d.line ?? 1, end: d.line ?? Number.MAX_SAFE_INTEGER };
-    const open = candidates.filter((x) => !used.has(x) && near(at, x));
+    const open = candidates.filter((x) => !used.has(x) && near(d, x));
     const c = open.find((x) => x.lens === d.lens) ?? open[0];
     if (!c) continue;
     used.add(c);
     doubted++;
     findings.push({ ...c, doubt: { word: d.word, reason: d.reason }, validated: true });
   }
+  const answered = answer.answered || survived.findings.length > 0;
   return {
     findings,
-    dropped: answer.dropped,
+    dropped: survived.dropped,
     kept,
     doubted,
-    killed: answer.answered ? Math.max(0, candidates.length - used.size) : 0,
-    answered: answer.answered,
+    killed: answered ? Math.max(0, candidates.length - used.size) : 0,
+    answered,
   };
 }
 

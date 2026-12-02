@@ -48,6 +48,7 @@ import {
   type ReplayTree,
 } from "../src/setup/replay.js";
 import { REPLAY_AGENTS_DIR, REPLAY_HOME_DIR, replaySides } from "../src/setup/replaybuild.js";
+import { normalizeKind } from "../src/setup/scan.js";
 import {
   compareRun,
   ReplayRunner,
@@ -752,6 +753,67 @@ describe("replay: cost first, subagents, side by side", () => {
     expect(compared.findings.new.every((f) => !f.validated)).toBe(true);
   });
 
+  // The PR findings grammar lets a lens omit `line:` for a finding it cannot
+  // anchor to a changed line (prompts/pass-common.md): a finding about its
+  // whole file, read, validated and compared as one — never a dropped item.
+  // MUTATION: read the lens answer with parseScanAnswer in
+  // ReplayRunner.runCase — the line-less finding is dropped, and this fails.
+  it("a lens finding with no line is kept, validated and compared as one about its whole file", async () => {
+    const calls: Call[] = [];
+    const unanchored = `FINDINGS pass-baseline PR#7 @${HEAD}\n- path: ${FILE}\n  kind: design\n  severity: P2\n  claim: The module has no seam for a test.`;
+    const rr = runner(calls, undefined, (spec, outcome) =>
+      spec.agent.startsWith("pass-baseline--")
+        ? { ok: true, output: unanchored, cost_usd: 0.0001 }
+        : outcome,
+    );
+    const p = previewOf(await rr.preview({ prs: [7], old: "none" }));
+    const run = await ran(rr, p.key);
+    const lens = run.cases.find((c) => c.kind === "lens" && c.lens === "pass-baseline")!;
+    expect(lens.dropped).toBe(0);
+    expect(lens.findings).toMatchObject([{ path: FILE, start: null, end: null, kind: "design" }]);
+    // The validator reads it with no line, and keeps it so.
+    const task = calls.find((c) => c.spec.agent.startsWith(`${VALIDATE_PASS}--`))!.spec.prompt;
+    expect(task).toContain(`- path: ${FILE}\n  kind: design\n`);
+    const [c] = compareRun(run);
+    expect(c!.both.map((b) => [b.new!.lens, b.new!.start, b.new!.validated])).toContainEqual([
+      "pass-baseline",
+      null,
+      true,
+    ]);
+    expect(renderReplayStatus(rr.status())).toContain(
+      `${FILE} [whole file] (pass-baseline, design) The module has no seam for a test.`,
+    );
+  });
+
+  // `side: LEFT` puts a finding on the base side of the diff — a removed
+  // line, whose number counts in the base file, not the head.
+  // MUTATION: drop the side from the PR finding reader (parsePrFindings) —
+  // the finding reaches the validator and the comparison as a head-side
+  // line, and this fails.
+  it("a finding on the base side of the diff keeps its side through the validator to the comparison", async () => {
+    const calls: Call[] = [];
+    const left = `FINDINGS pass-baseline PR#7 @${HEAD}\n- path: ${FILE}\n  line: 2\n  side: LEFT\n  kind: correctness\n  severity: P2\n  claim: The removed return was the only exit for an empty token.`;
+    const rr = runner(calls, undefined, (spec, outcome) =>
+      spec.agent.startsWith("pass-baseline--")
+        ? { ok: true, output: left, cost_usd: 0.0001 }
+        : outcome,
+    );
+    const p = previewOf(await rr.preview({ prs: [7], old: "none" }));
+    const run = await ran(rr, p.key);
+    const lens = run.cases.find((c) => c.kind === "lens" && c.lens === "pass-baseline")!;
+    expect(lens.findings).toMatchObject([{ start: 2, end: 2, side: "LEFT" }]);
+    const task = calls.find((c) => c.spec.agent.startsWith(`${VALIDATE_PASS}--`))!.spec.prompt;
+    expect(task).toContain(`- path: ${FILE}\n  line: 2\n  side: LEFT\n`);
+    const [c] = compareRun(run);
+    expect(c!.both.find((b) => b.new!.lens === "pass-baseline")!.new).toMatchObject({
+      side: "LEFT",
+      validated: true,
+    });
+    expect(renderReplayStatus(rr.status())).toContain(
+      `${FILE}:2 [base side] (pass-baseline, correctness)`,
+    );
+  });
+
   it("a validator that judges nothing fails its case — the side keeps its lenses' candidates, never an empty review", async () => {
     const calls: Call[] = [];
     const inner = fakeRunner(calls);
@@ -1334,6 +1396,55 @@ describe("replay rules", () => {
     expect(r.both[0]!.new!.severity).toBe("P1");
     expect(r.old_only.map((x) => x.path)).toEqual(["b.py"]);
     expect(r.new_only.map((x) => x.path).sort()).toEqual(["a.py", "c.py"]);
+  });
+
+  // A lens that writes no `kind:` is read as `unclassified`: that names no
+  // class, so it pairs only within its own lens.
+  // MUTATION: compare kinds with `a.kind === b.kind` alone in sameFinding —
+  // two lenses' unclassified findings pair under "Both found", and this fails.
+  it("a finding with no kind shares a class with nothing: only its own lens pairs it", () => {
+    // The kind a finding with no `kind:` line is read with.
+    const unkinded = (lens: string, start: number): ReplayFinding =>
+      f({ kind: normalizeKind(undefined), lens, start, end: start });
+    expect(
+      compareFindings([unkinded("pass-security", 10)], [unkinded("pass-tests", 11)]).both,
+    ).toHaveLength(0);
+    expect(
+      compareFindings([unkinded("pass-security", 10)], [unkinded("pass-security", 11)]).both,
+    ).toHaveLength(1);
+    expect(
+      compareFindings([f({ lens: "pass-security" })], [f({ lens: "pass-tests" })]).both,
+    ).toHaveLength(1);
+  });
+
+  // MUTATION: drop the side check from sameFinding — a base-side line pairs
+  // with the head-side line of the same number, and this fails.
+  it("a base-side finding and a head-side one at the same line number are different code", () => {
+    expect(compareFindings([f({ side: "LEFT" })], [f({})]).both).toHaveLength(0);
+    expect(
+      compareFindings([f({ side: "LEFT" })], [f({ side: "LEFT", start: 11, end: 11 })]).both,
+    ).toHaveLength(1);
+    // No side written is the head side, the grammar's default.
+    expect(compareFindings([f({ side: "RIGHT" })], [f({})]).both).toHaveLength(1);
+  });
+
+  // MUTATION: drop the side check from survivorSource — the survivor naming
+  // RIGHT claims the base-side candidate on the same line, and this fails.
+  it("a survivor naming its side stands for the candidate on that side; one naming none keeps its candidate's", () => {
+    const cands = [
+      f({ side: "LEFT", start: 2, end: 2 }),
+      f({ lens: "pass-security", start: 2, end: 2 }),
+    ];
+    const v = validated(
+      "FINDINGS pass-validate PR#1 @x\n- path: a.py\n  line: 2\n  side: RIGHT\n  kind: bug\n  severity: P2\n  claim: one\n- path: a.py\n  line: 2\n  kind: bug\n  severity: P2\n  claim: two",
+      "/t",
+      cands,
+    );
+    expect(v.findings.map((x) => [x.claim, x.lens, x.side ?? null])).toEqual([
+      ["one", "pass-security", "RIGHT"],
+      ["two", "pass-baseline", "LEFT"],
+    ]);
+    expect([v.kept, v.killed]).toEqual([2, 0]);
   });
 
   it("a validator's answer keeps survivors under their lens, marks doubts, and counts the killed", () => {
