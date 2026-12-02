@@ -535,7 +535,7 @@ describe("digest tab", () => {
   it("an existing digest directory that cannot be listed is a failed read, not an empty one", () => {
     const script = digestListArgv(TUI_DEFAULTS).at(-1)!;
     expect(script).toBe(
-      "if [ -e '/opt/quickreview/sandbox/digest' ]; then ls '/opt/quickreview/sandbox/digest'; fi",
+      "[ -d '/opt/quickreview/sandbox/state' ] || exit 3; if [ -e '/opt/quickreview/sandbox/digest' ]; then ls '/opt/quickreview/sandbox/digest'; fi",
     );
     expect(script).not.toContain("|| true");
   });

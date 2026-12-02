@@ -19,6 +19,7 @@ import {
   fetchArgv,
   type WhyRound,
 } from "../src/tui/evidence.js";
+import { SshDigestFetcher } from "../src/tui/digesttab.js";
 import type { RemoteResult, SshRunner } from "../src/tui/remote.js";
 import { onArchiver, prFixture, put, type PrFixture } from "./helpers/archive-pr.js";
 
@@ -257,5 +258,24 @@ describe("the live listing, run under a real shell", () => {
     expect(store.has(LIVE_PR, 1)).toBe(true);
     const m = JSON.parse(readFileSync(join(store.roundDir(LIVE_PR, 1), MANIFEST_NAME), "utf8"));
     expect(m.missing).toEqual(["transcript"]);
+  });
+
+  // The digest tab's listing makes the same distinction: a digest/ dir not
+  // created yet is "none written", a root that is not there is a failed read
+  // (the tab says "could not read", never "none yet").
+  it("the digest listing fails on a root that does not exist, and reads an absent digest/ as empty", async () => {
+    const root = liveRoot();
+    const { ssh } = localShell();
+    const cfg = (r: string): TuiConfig => ({
+      ...TUI_DEFAULTS,
+      ssh_host: "local",
+      container: "c",
+      sudo_docker: false,
+      remote_sandbox_root: r,
+    });
+    expect(await new SshDigestFetcher(cfg(join(root, "no-such-root")), ssh).list()).toBeUndefined();
+    expect(await new SshDigestFetcher(cfg(root), ssh).list()).toEqual([]);
+    put(root, "digest/2026-10-21.md", "# day\n");
+    expect(await new SshDigestFetcher(cfg(root), ssh).list()).toEqual(["2026-10-21.md"]);
   });
 });

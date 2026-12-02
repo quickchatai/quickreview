@@ -26,9 +26,14 @@ export function digestListArgv(cfg: TuiConfig): string[] {
   // A directory that does not exist yet is an EMPTY digest, not a failed
   // read — the sweep creates it with the first file. One that exists but
   // cannot be listed fails the exec, like a failed ssh, and the fetcher
-  // reports both as undefined.
-  const dir = `${remoteSandboxRoot(cfg)}/${DIGEST_DIR_NAME}`;
-  return dockerShArgv(cfg, `if [ -e '${dir}' ]; then ls '${dir}'; fi`);
+  // reports both as undefined. So does a root that is not a sandbox root (no
+  // `state/`): its missing digest/ says nothing about what the sweep wrote.
+  const root = remoteSandboxRoot(cfg);
+  const dir = `${root}/${DIGEST_DIR_NAME}`;
+  return dockerShArgv(
+    cfg,
+    `[ -d '${root}/state' ] || exit 3; if [ -e '${dir}' ]; then ls '${dir}'; fi`,
+  );
 }
 
 export function digestCatArgv(cfg: TuiConfig, file: string): string[] {
