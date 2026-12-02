@@ -146,12 +146,9 @@ describe("parseUnifiedDiff", () => {
    */
   it("names a header-only change from its path even when the path holds ` b/`", () => {
     const { files } = parseUnifiedDiff(
-      [
-        "diff --git a/dir/x b/y.bin b/dir/x b/y.bin",
-        "old mode 100644",
-        "new mode 100755",
-        "",
-      ].join("\n"),
+      ["diff --git a/dir/x b/y.bin b/dir/x b/y.bin", "old mode 100644", "new mode 100755", ""].join(
+        "\n",
+      ),
     );
     expect(files.map((f) => f.filename)).toEqual(["dir/x b/y.bin"]);
   });
