@@ -272,6 +272,99 @@ describe("memory wiring on the container", () => {
     ).toBe(true);
   });
 
+  // The env is frozen at `docker run` like the mounts: a container created
+  // before the key file was usable (or on another forward port) keeps no
+  // keys (or the old endpoint) through every adopt and start. Same remedy
+  // as mount drift: recreate; the conversation is on the pihome volume.
+  describe("memory env frozen at creation", () => {
+    const KEYS = "/host/keys.env";
+    const keysText = KEY_NAMES.map((n) => `${n}=x`).join("\n");
+    /** A container whose mounts and DNS are current, created with `env`. */
+    function existing(
+      env: string[] | "unreadable",
+      running: boolean,
+      lcEnv: NodeJS.ProcessEnv = {},
+    ) {
+      let lc: CompanionLifecycle;
+      const { runner, calls } = docker([
+        networkUp(),
+        (argv) => {
+          if (argv[0] !== "inspect") return undefined;
+          const fmt = String(argv[2]);
+          if (fmt.includes(".HostConfig.Dns"))
+            return { ...OK, stdout: ["1.1.1.1", "8.8.8.8", ""].join("\n") };
+          if (fmt.includes(".Config.Env"))
+            return env === "unreadable"
+              ? { ok: false, stdout: "", stderr: "permission denied", code: 1 }
+              : { ...OK, stdout: [...env, ""].join("\n") };
+          return {
+            ...OK,
+            stdout: [
+              String(running),
+              ...[...lc.expectedMounts()].map(([d, src]) => `${d}=${src}`),
+              "",
+            ].join("\n"),
+          };
+        },
+        verb("network", "connect"),
+        verb("start"),
+        verb("rm"),
+        verb("image", "inspect"),
+        verb("run"),
+      ]);
+      lc = new CompanionLifecycle(
+        CFG,
+        runner,
+        { QCR_OPENVIKING_KEYS: KEYS, ...lcEnv },
+        () => {},
+        fakeFs({ [KEYS]: keysText }),
+      );
+      return { lc, calls };
+    }
+    const url = (port = MEMORY.port) => `OPENVIKING_URL=${memoryEndpoint(MEMORY.gateway, port)}`;
+
+    // MUTATION: drop the memory-env check from ensureUp — red (adopted, no
+    // run, the keys never reach the container).
+    it("a container created without the keys is recreated once the key file supplies them", async () => {
+      for (const running of [true, false]) {
+        const { lc, calls } = existing([url(), "OPENVIKING_USER", "PATH"], running);
+        expect(await lc.ensureUp(), `running ${running}`).toBe("recreated");
+        expect(calls.some((c) => c[0] === "rm")).toBe(true);
+        const run = calls.find((c) => c[0] === "run")!;
+        expect(run[run.indexOf("--env-file") + 1]).toBe(KEYS);
+      }
+    });
+
+    it("a container on another forward port is recreated onto the configured one", async () => {
+      const names = [...KEY_NAMES];
+      const { lc, calls } = existing([url(), ...names], true, { QCR_MEMORY_PORT: "21933" });
+      expect(await lc.ensureUp()).toBe("recreated");
+      expect(calls.find((c) => c[0] === "run")).toContain(url(21933));
+    });
+
+    it("a container that already carries them is adopted, untouched", async () => {
+      const { lc, calls } = existing([url(), ...KEY_NAMES, "PATH"], true);
+      expect(await lc.ensureUp()).toBe("adopted");
+      expect(calls.some((c) => c[0] === "rm" || c[0] === "run")).toBe(false);
+    });
+
+    it("asks for variable NAMES only — the one value read is the endpoint", async () => {
+      const { lc, calls } = existing([url(), ...KEY_NAMES], true);
+      await lc.ensureUp();
+      const fmt = String(
+        calls.find((c) => c[0] === "inspect" && String(c[2]).includes(".Config.Env"))![2],
+      );
+      expect(fmt).toContain('index (split . "=") 0');
+      expect(fmt).toContain('eq $n "OPENVIKING_URL"');
+    });
+
+    it("an unreadable env inspect is no opinion, never a recreate", async () => {
+      const { lc, calls } = existing("unreadable", true);
+      expect(await lc.ensureUp()).toBe("adopted");
+      expect(calls.some((c) => c[0] === "rm" || c[0] === "run")).toBe(false);
+    });
+  });
+
   it("connects a stopped container it starts to the bridge too", async () => {
     const { runner, calls } = docker([
       networkUp(),

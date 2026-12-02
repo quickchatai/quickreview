@@ -12,7 +12,8 @@
 //   concurrent TUI attaches to the same container, never spawns a twin:
 //   ensureUp() and spawnPi() are both idempotent. A container goes away only
 //   on the explicit `qcr companion down`, or when ensureUp() recreates one
-//   whose mounts or DNS drifted from runArgv() or that can no longer start —
+//   whose mounts, DNS or memory env drifted from runArgv() or that can no
+//   longer start —
 //   the conversation and the pi home survive both on their volumes.
 import { spawn } from "node:child_process";
 import {
@@ -1040,6 +1041,61 @@ export class CompanionLifecycle {
       .filter((s) => s !== "");
   }
 
+  /**
+   * The memory env the container was created with: the NAMES of its
+   * variables — never a value, the key file's values ride `--env-file` and
+   * stay out of this process — and the one non-secret value the drift check
+   * reads, its OPENVIKING_URL. Undefined when docker could not be asked (no
+   * opinion — never drift). Its own inspect, like `createdDns`.
+   */
+  async createdMemoryEnv(): Promise<{ names: Set<string>; endpoint?: string } | undefined> {
+    const res = await this.docker([
+      "inspect",
+      "--format",
+      '{{range .Config.Env}}{{$n := index (split . "=") 0}}{{if eq $n "OPENVIKING_URL"}}{{.}}{{else}}{{$n}}{{end}}\n{{end}}',
+      this.cfg.container_name,
+    ]);
+    if (!res.ok) return undefined;
+    const names = new Set<string>();
+    let endpoint: string | undefined;
+    for (const line of res.stdout.split("\n")) {
+      const t = line.trim();
+      if (t === "") continue;
+      const eq = t.indexOf("=");
+      const name = eq < 0 ? t : t.slice(0, eq);
+      names.add(name);
+      if (eq >= 0 && name === "OPENVIKING_URL") endpoint = t.slice(eq + 1);
+    }
+    return { names, endpoint };
+  }
+
+  /**
+   * The memory env is frozen at creation exactly like the mounts and DNS, so
+   * a container created before the key file was usable keeps no keys, and one
+   * created on another forward port dials it, through every adopt and start
+   * (`attachToMemoryNetwork` repairs the network, not the env). Drift against
+   * THIS start's wiring: its endpoint, and every key name the key file now
+   * defines. Memory-less now is never drift — a recreate must not take
+   * memory away.
+   */
+  memoryEnvDrift(created: { names: Set<string>; endpoint?: string }): string[] {
+    const drift: string[] = [];
+    if (this.wiring.endpoint !== "" && created.endpoint !== this.wiring.endpoint)
+      drift.push(
+        `memory endpoint is ${created.endpoint ?? "unset"}, expected ${this.wiring.endpoint}`,
+      );
+    if (this.wiring.keysFile !== undefined) {
+      const missing = keyNamesIn(this.fs.read(this.wiring.keysFile) ?? "").filter(
+        (n) => !created.names.has(n),
+      );
+      if (missing.length > 0)
+        drift.push(
+          `memory keys ${missing.join(", ")} are in ${this.wiring.keysFile} but not in the container`,
+        );
+    }
+    return drift;
+  }
+
   /** True when the companion tmux session is already live in the container. */
   async piRunning(): Promise<boolean> {
     const res = await this.docker([
@@ -1405,11 +1461,21 @@ export class CompanionLifecycle {
       // mounts, so an empty set means the answer was unreadable — no opinion,
       // never a recreate. An unreadable createdDns() is no opinion too.
       const mountIssues = this.mountDrift(st.mounts);
-      const dns =
-        mountIssues.length === 0 && st.mounts.size > 0 ? await this.createdDns() : undefined;
-      const drift = [...mountIssues, ...(dns === undefined ? [] : this.dnsDrift(dns))];
+      const readable = mountIssues.length === 0 && st.mounts.size > 0;
+      const dns = readable ? await this.createdDns() : undefined;
+      // The memory env, under the same "no opinion" rule, and only when this
+      // start wires memory at all.
+      const memoryEnv =
+        readable && (this.wiring.endpoint !== "" || this.wiring.keysFile !== undefined)
+          ? await this.createdMemoryEnv()
+          : undefined;
+      const drift = [
+        ...mountIssues,
+        ...(dns === undefined ? [] : this.dnsDrift(dns)),
+        ...(memoryEnv === undefined ? [] : this.memoryEnvDrift(memoryEnv)),
+      ];
       if (drift.length > 0) {
-        onProgress?.(`companion mounts drifted (${drift.join("; ")}) — recreating`);
+        onProgress?.(`companion drifted from its run argv (${drift.join("; ")}) — recreating`);
         await this.forceRemove();
         st = { exists: false, running: false, mounts: new Map() };
         recreating = true;
