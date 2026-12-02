@@ -1114,7 +1114,14 @@ export class App {
    */
   liveKeys(): LiveKeys {
     if (this.tab === "board") return boardKeys(this.view);
-    return this.tabHooks()?.keys(this) ?? NO_LIVE_KEYS;
+    const live = this.tabHooks()?.keys(this) ?? NO_LIVE_KEYS;
+    // A live alert owns ⏎ on every tab (handleInput): a tab's own ⏎ button
+    // names where ⏎ goes now, as the board's does.
+    if (this.view.alertFocus !== true) return live;
+    return {
+      ...live,
+      bar: live.bar.map((b) => (b.key === "\r" ? { ...b, label: "⏎ companion" } : b)),
+    };
   }
 
   /** Every printable the current frame claims — the companion column gets
@@ -1469,6 +1476,14 @@ export class App {
       this.repaint();
       return;
     }
+    // A live alert owns ⏎ until it is followed or dismissed, from wherever you
+    // are — before any tab's own ⏎ (the scan plan's would write a start
+    // request): the point of an alert is that the next thing you do is talk
+    // to the companion.
+    if (key.kind === "enter" && this.view.alertFocus) {
+      this.openCompanion();
+      return;
+    }
     // `\` is plain text for pi like any other unclaimed printable: the column
     // is always at its full width and the layout never changes shape.
     // The installed surface gets first crack at every key — including the
@@ -1500,14 +1515,8 @@ export class App {
     // back, and `u` would unwedge a PR nobody was looking at. A verb with no
     // meaning on the current surface must do nothing; the printable
     // spellings are unregistered off the board, so they reach the companion
-    // column instead of dying here. The one exception is a live
-    // alert, which owns ⏎ from wherever you are.
-    if (
-      this.tab !== "board" &&
-      BOARD_ONLY_VERBS.has(key.kind) &&
-      !(key.kind === "enter" && this.view.alertFocus)
-    )
-      return;
+    // column instead of dying here. (A live alert's ⏎ was answered above.)
+    if (this.tab !== "board" && BOARD_ONLY_VERBS.has(key.kind)) return;
 
     switch (key.kind) {
       case "quit":
@@ -1552,12 +1561,7 @@ export class App {
         break;
       case "attach":
       case "enter": {
-        // A live alert owns ⏎ until it is followed or dismissed — the point of
-        // an alert is that the next thing you do is talk to the companion.
-        if (key.kind === "enter" && this.view.alertFocus) {
-          this.openCompanion();
-          return;
-        }
+        // (A live alert's ⏎ was answered before the tab saw it.)
         // ⏎ on a PR row focuses the board's EMBEDDED pane. Nothing may take
         // the whole TUI (AGENTS.md invariant 10, the fixed layout). With no PR
         // selected there is nothing to focus, and nothing else to open.
