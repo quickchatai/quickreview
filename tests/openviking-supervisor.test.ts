@@ -895,6 +895,26 @@ describe("OpenVikingSupervisor", () => {
     expect(stuck.children[0]!.killed).toEqual(["SIGTERM", "SIGKILL"]);
   });
 
+  // A second stop() is the stop already in flight, not an early return.
+  // MUTATION: `if (this.stopping) return;` back at the top of stop() - this fails.
+  it("a second stop() resolves only once the first has finished", async () => {
+    const h = harness();
+    h.sup.start();
+    h.children[0]!.stubborn = true;
+    const first = h.sup.stop();
+    const second = h.sup.stop();
+    let secondDone = false;
+    void second.then(() => (secondDone = true));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(secondDone).toBe(false);
+    h.clock.fire(h.clock.delays.indexOf(5000));
+    await first;
+    await second;
+    expect(secondDone).toBe(true);
+    expect(h.children[0]!.killed).toEqual(["SIGTERM", "SIGKILL"]);
+  });
+
   it("stopping cancels a pending restart — shutdown never resurrects the server", async () => {
     const h = harness();
     h.sup.start();

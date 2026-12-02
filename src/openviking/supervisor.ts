@@ -189,6 +189,7 @@ export class OpenVikingSupervisor {
   private attempt = 0;
   private restarts = 0;
   private stopping = false;
+  private stopPromise: Promise<void> | null = null;
   private started = false;
   private unavailable = false;
 
@@ -536,8 +537,14 @@ export class OpenVikingSupervisor {
 
   /** SIGTERM, then SIGKILL after the grace window. Bounded, so daemon shutdown
    * can await it without risking a hang. */
-  async stop(): Promise<void> {
-    if (this.stopping) return;
+  stop(): Promise<void> {
+    // A second caller gets the stop already in flight, so it returns only once
+    // the child is gone, never before.
+    this.stopPromise ??= this.stopOnce();
+    return this.stopPromise;
+  }
+
+  private async stopOnce(): Promise<void> {
     this.stopping = true;
     this.cancelRestart?.();
     this.cancelRestart = null;

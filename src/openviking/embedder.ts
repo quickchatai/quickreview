@@ -254,6 +254,7 @@ export class LocalEmbedderSupervisor {
   private reason: string | undefined = "not started";
   private started = false;
   private stopping = false;
+  private stopPromise: Promise<void> | null = null;
   private child: SupervisedChild | null = null;
   private childPid: number | undefined;
   private startedAt: number | null = null;
@@ -506,8 +507,14 @@ export class LocalEmbedderSupervisor {
   }
 
   /** SIGTERM, then SIGKILL after the grace window. Bounded. */
-  async stop(): Promise<void> {
-    if (this.stopping) return;
+  stop(): Promise<void> {
+    // A second caller gets the stop already in flight, so it returns only once
+    // the child is gone, never before.
+    this.stopPromise ??= this.stopOnce();
+    return this.stopPromise;
+  }
+
+  private async stopOnce(): Promise<void> {
     this.stopping = true;
     this.cancelRestart?.();
     this.cancelRestart = null;
