@@ -1145,8 +1145,13 @@ export class SlackAnnouncer implements DispatchAnnouncer, VerdictAnnouncer {
       `Slack socket reports ${numConnections} connections outside a deploy window — ` +
       `a second consumer is receiving (and acking) our events. Check for a stray daemon or a duplicate container.`;
     this.log(`slack: ${message}`);
-    void Promise.resolve(this.deps.onAnomalySignal?.(message)).catch((err) =>
-      this.log("slack: anomaly signal failed", err),
+    // A signal that never landed must not be remembered as delivered: forget
+    // the count so the next hello with the same number raises it again.
+    void new Promise<unknown>((resolve) => resolve(this.deps.onAnomalySignal?.(message))).catch(
+      (err) => {
+        this.log("slack: anomaly signal failed", err);
+        if (this.lastConnections === numConnections) this.lastConnections = previous;
+      },
     );
   }
 }
