@@ -24,6 +24,8 @@ import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import {
   existsSync,
+  lstatSync,
+  readlinkSync,
   closeSync,
   copyFileSync,
   openSync,
@@ -197,8 +199,21 @@ function commitOne(
   const receipt = `QCR-Setup-Request: ${profileContentHash(req.id)}`;
   const prior = git(["log", "--all", "-1", "--format=%H", `--grep=^${receipt}$`], configHome);
   const priorSha = prior.stdout.trim();
-  if (prior.code === 0 && /^[a-f0-9]{40,64}$/.test(priorSha))
-    return { state: "committed", sha: priorSha, detail: `recovered committed request ${req.id}` };
+  if (prior.code === 0 && /^[a-f0-9]{40,64}$/.test(priorSha)) {
+    // The run that made this commit may have died before it refreshed the real
+    // index, which then still shows the profile as staged against the commit.
+    // Bringing the request's own paths to HEAD is idempotent when it did.
+    const refreshed = git(["reset", "-q", "HEAD", "--", ...req.paths], configHome);
+    const stale =
+      refreshed.code === 0
+        ? ""
+        : `; the index could not be refreshed: ${(refreshed.stderr || refreshed.stdout).trim()}`;
+    return {
+      state: "committed",
+      sha: priorSha,
+      detail: `recovered committed request ${req.id}${stale}`,
+    };
+  }
   if (req.hashes !== undefined) {
     const snapshot = new Map<string, string>();
     // A path whose bytes moved on was written again since: the later write's
@@ -289,9 +304,13 @@ function commitSnapshot(
     let n = 0;
     for (const [path, bytes] of snapshot) {
       const file = join(scratch, `blob-${n++}`);
-      writeFileSync(file, bytes, { mode: 0o600 });
+      const full = join(configHome, path);
+      // A symlink is recorded as one (mode 120000, the target as the blob),
+      // as `git add` does — never as a regular file holding what it points at.
+      const link = lstatSync(full).isSymbolicLink();
+      writeFileSync(file, link ? readlinkSync(full) : bytes, { mode: 0o600 });
       const blob = run(["hash-object", "-w", "--no-filters", file]);
-      const mode = statSync(join(configHome, path)).mode & 0o111 ? "100755" : "100644";
+      const mode = link ? "120000" : statSync(full).mode & 0o111 ? "100755" : "100644";
       run(["update-index", "--add", "--cacheinfo", `${mode},${blob},${path}`], privateEnv);
     }
     const tree = run(["write-tree"], privateEnv);

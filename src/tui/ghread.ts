@@ -245,6 +245,21 @@ interface HeldFile {
   source: string | undefined;
 }
 
+/** The token and the expiry an env file's text holds — the one parse both the
+ * host's refresher (`readHeld`) and the container's reader
+ * (`setup/adapters.ts`) use. The token is a whole line of non-whitespace, so a
+ * value with a space, quote or newline is no token at all; the expiry is
+ * epoch ms, or undefined when absent or unparseable. */
+export function parseTokenEnv(text: string): {
+  token: string | undefined;
+  expiresAt: number | undefined;
+} {
+  const token = new RegExp(`^${TOKEN_VAR}=(\\S+)$`, "m").exec(text)?.[1];
+  const raw = new RegExp(`^${EXPIRES_VAR}=(.*)$`, "m").exec(text)?.[1]?.trim();
+  const ms = Date.parse(raw ?? "");
+  return { token, expiresAt: Number.isFinite(ms) ? ms : undefined };
+}
+
 function readHeld(dir: string): HeldFile | undefined {
   let text: string;
   try {
@@ -254,10 +269,8 @@ function readHeld(dir: string): HeldFile | undefined {
   }
   const field = (name: string): string | undefined =>
     new RegExp(`^${name}=(.*)$`, "m").exec(text)?.[1]?.trim();
-  const ms = Date.parse(field(EXPIRES_VAR) ?? "");
   return {
-    token: field(TOKEN_VAR),
-    expiresAt: Number.isFinite(ms) ? ms : undefined,
+    ...parseTokenEnv(text),
     repo: field(REPO_VAR),
     source: field(SOURCE_VAR),
   };

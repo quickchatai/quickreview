@@ -222,10 +222,31 @@ export function configHomeFs(root: string): StateFs {
   return homeFs(root, "config home");
 }
 
+/** `p` with every symlink along its existing part resolved; the part that
+ * does not exist yet is appended as written. */
+function realish(p: string): string {
+  const tail: string[] = [];
+  let cur = p;
+  for (;;) {
+    try {
+      return join(realpathSync(cur), ...tail.reverse());
+    } catch {
+      const up = dirname(cur);
+      if (up === cur) return p;
+      tail.push(cur.slice(up.length).replace(/^[\\/]+/, ""));
+      cur = up;
+    }
+  }
+}
+
 function homeFs(root: string, what: string): StateFs {
   const resolve = (rel: string): string => {
     const full = inside(root, rel);
     if (full === null) throw new Error(`path ${JSON.stringify(rel)} leaves the ${what}`);
+    // The lexical check cannot see a symlink: a link (or a linked directory)
+    // under the home that points out of it would carry a read or a write out.
+    if (!inRoot(relative(realish(root), realish(full))))
+      throw new Error(`path ${JSON.stringify(rel)} leaves the ${what} through a symlink`);
     return full;
   };
   return {
