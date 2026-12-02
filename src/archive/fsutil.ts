@@ -1,4 +1,4 @@
-// The archiver's file primitives (docs/archiving.md §6, §9.3, §9.5):
+// The archiver's file primitives:
 // every one async — file I/O and fsync through `fs.promises` (the libuv
 // threadpool), gzip on node:zlib's async streams (also the threadpool), a
 // token-bucket rate cap, and the atomic tmp + fsync + rename +
@@ -19,7 +19,7 @@ import { createGunzip, createGzip } from "node:zlib";
 /** The suffix every in-progress archive file carries. */
 export const PARTIAL_SUFFIX = ".partial";
 
-/** Read chunks of 1 MiB (§7.3). */
+/** Read chunks of 1 MiB. */
 export const CHUNK_BYTES = 1024 * 1024;
 
 /** fsync one file (its data and metadata) on the threadpool. */

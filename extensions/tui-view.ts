@@ -439,7 +439,7 @@ export function daemonLoadLine(value: unknown): string {
 }
 
 /**
- * The archiver as one line (docs/archiving.md §11): the line the TUI
+ * The archiver as one line: the line the TUI
  * rendered from status.json, with what needs a person first. Absent (an older
  * TUI) or `null` (the TUI has no snapshot) is an explicit UNKNOWN — a dropped
  * line would read as "nothing to report".

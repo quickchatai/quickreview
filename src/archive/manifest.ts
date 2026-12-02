@@ -1,5 +1,5 @@
 import { isObj } from "./admission.js";
-// The per-PR archive MANIFEST (docs/archiving.md §6): plain JSON at
+// The per-PR archive MANIFEST: plain JSON at
 // `archive/pr-<n>/manifest.json`, readable with `jq`, and APPEND-ONLY.
 //
 // The writer only ever appends passes and entries. An existing entry is never
@@ -59,7 +59,7 @@ export interface FileEntry extends Omit<IdentityFields, "dev" | "ino"> {
   sha256: string;
   gz_bytes: number;
   verified_at: string;
-  /** For `file`: the §7.2 class. */
+  /** For `file`: its artifact class. */
   class?: string;
   /** Snapshot only: its live source is kept, never restored or counted as removed. */
   snapshot?: true;
@@ -68,7 +68,7 @@ export interface FileEntry extends Omit<IdentityFields, "dev" | "ino"> {
    * no recompress, the archive is that entry's. */
   reused?: true;
   /** The legacy `archive/pr-<n>/session.jsonl` copy, kept as a gzip because
-   * it matched no transcript (§7.5) — never restored to a live path. */
+   * it matched no transcript — never restored to a live path. */
   legacy?: true;
   /** A gzip found on disk with no entry (a crash between its rename and its
    * entry) whose bytes are not the live source's any more: an earlier

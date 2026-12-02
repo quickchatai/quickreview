@@ -905,7 +905,7 @@ CREATE TABLE IF NOT EXISTS bot_comments (
 );
 -- The per-PR count of the bot's comments (qcr why, the outcome capture's
 -- signature) read the whole table; closed-PR history stays live here, so it
--- must stop costing a scan (docs/archiving.md §9.7).
+-- must stop costing a scan.
 CREATE INDEX IF NOT EXISTS bot_comments_pr ON bot_comments(pr);
 CREATE TABLE IF NOT EXISTS backfill_pr_meta (
   pr INTEGER PRIMARY KEY,
@@ -1444,7 +1444,7 @@ CREATE TABLE IF NOT EXISTS slack_cooldowns (
   fold_count    INTEGER NOT NULL DEFAULT 0,
   bypassed      INTEGER NOT NULL DEFAULT 0
 );
--- Archiving (docs/archiving.md §8.1): one row per PR the archiver
+-- Archiving: one row per PR the archiver
 -- has started on. The row is committed BEFORE the first byte of a PR leaves,
 -- with the newest original mtime among the transcripts it is about to move
 -- (max_mtime_ms) — that arms the receipt guard (an archived receipt reads
@@ -1465,14 +1465,14 @@ CREATE TABLE IF NOT EXISTS archive_prs (
   last_error       TEXT,
   updated_at       TEXT NOT NULL
 );
--- The DB mover's watermarks (docs/archiving.md §9.2): 'events.last_id',
+-- The DB mover's watermarks: 'events.last_id',
 -- 'deliveries.last_rowid'. Absent = nothing moved yet.
 CREATE TABLE IF NOT EXISTS archive_marks (
   name  TEXT PRIMARY KEY,
   value NOT NULL
 );
 -- Event rows moved to the archive DB, per (kind, UTC day), updated in the
--- same transaction as the live delete (docs/archiving.md §9.4): what keeps the
+-- same transaction as the live delete: what keeps the
 -- all-time window of qcr metrics continuous.
 CREATE TABLE IF NOT EXISTS archived_event_counts (
   kind TEXT NOT NULL,
@@ -6875,7 +6875,7 @@ export class StateStore {
       .run(pr, advance.branch, advance.before, advance.after);
   }
 
-  /** The receipt guard's read (docs/archiving.md §8.1): the PR's
+  /** The receipt guard's read: the PR's
    * archive row — its state and the newest original mtime among the
    * transcripts the archiver moved — or null when the PR was never archived.
    * One primary-key read; `sessions.wakeReceiptPresent` turns a live `false`
@@ -9361,8 +9361,8 @@ function pipelineFrom(
 
 /**
  * The heartbeat's per-PR round count and latest verdict — every 30 s over the
- * whole `rounds` table, closed-PR history included, which stays live
- * (docs/archiving.md §4). Exported so the index that keeps it a walk of
+ * whole `rounds` table, closed-PR history included, which stays live.
+ * Exported so the index that keeps it a walk of
  * `rounds_pr_round` rather than a scan per PR is pinned against THIS text
  * (tests/archive-schema.test.ts).
  */

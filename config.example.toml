@@ -1101,7 +1101,7 @@ session_drain_budget_min_per_day = 90      # total session-drain minutes per day
 session_pause_max_min = 240                # longest single session pause of one PR
 session_pause_budget_min_per_day = 480     # total session-pause minutes per PR per day (>= the cap)
 
-# Archiving (docs/archiving.md): closed-PR history leaves every live
+# Archiving: closed-PR history leaves every live
 # path for a compressed archive under <root>/archive/ — nothing of analysis
 # value is deleted, only proven duplicates. The archiver runs on its own timer,
 # never before the first healthy reconcile + start_delay_min, and holds while

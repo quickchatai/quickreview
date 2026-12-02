@@ -1,4 +1,4 @@
-// Archive eligibility (docs/archiving.md §7.1) — one function,
+// Archive eligibility — one function,
 // `prEligibility`, the rule every archive pass and the synchronous re-check
 // right before an unlink apply. A PR's files may leave the live tree
 // only when EVERY clause holds:
@@ -18,7 +18,7 @@
 //   - no `session_commands` row is pending or running;
 //   - no `review_failures` row owes work (`work_owed = 1`) — clearing that on
 //     a closed PR is the owner's `resolve-terminal-failure`, never the
-//     archiver's (docs/archiving.md §0);
+//     archiver's;
 //   - no wake is held for it;
 //   - no top-level `inject/pr-<n>/*.md` whose command row is non-terminal or
 //     missing (an undelivered wake a reborn session would receive; a dir we

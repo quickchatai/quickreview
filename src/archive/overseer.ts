@@ -1,4 +1,4 @@
-// The OVERSEER store (docs/archiving.md §5, §7.5): the overseer's
+// The OVERSEER store: the overseer's
 // transcripts that are no longer current, out of
 // `<[pi] session_dir>/overseer/` into `archive/overseer/transcripts/`, and
 // the legacy uncompressed `archive/overseer/<date>/session.jsonl` rotation
@@ -90,7 +90,7 @@ async function listOverseer(
   return live;
 }
 
-/** The files a pass may move (§5): never the newest, never one written
+/** The files a pass may move: never the newest, never one written
  * within CURRENT_SLACK_MS of the current birth or after it. `live` is oldest
  * first (as `listOverseer` gives it): its last element is the newest. */
 export function overseerMovable<T extends { path: string; id: FileIdentity }>(
@@ -192,7 +192,7 @@ export async function archiveOverseer(deps: OverseerPassDeps): Promise<StorePass
   let waits = 0;
   const unlinks: StoreUnlink[] = [...pass.unlinks];
 
-  // The legacy copies (§7.5): proven duplicates removed, the rest kept as
+  // The legacy copies: proven duplicates removed, the rest kept as
   // gzips and then removed.
   const duplicates: Array<{
     path: string;

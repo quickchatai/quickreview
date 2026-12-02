@@ -1,4 +1,4 @@
-// The DB MOVER (docs/archiving.md §9.1–§9.4): the reader-less event
+// The DB MOVER: the reader-less event
 // kinds older than `events_after_days` and the webhook deliveries older than
 // `after_days` leave the live state.db for the month's archive database.
 // Nothing is deleted that is not first proven present, byte for byte, in the
@@ -51,7 +51,7 @@
 // state.db or a failed fsync stops the run. A live column the archive file
 // lacks (a later migration) is added to it before the batch, never a wedge.
 // The scan stops after the first window that holds a row younger than the
-// cut-off (§9.2); the watermark never passes such a row, so it is read again
+// cut-off; the watermark never passes such a row, so it is read again
 // once it has aged. An undatable row is passed over and kept live (never
 // archived on a guess, never a wedge). A delivery that holds the table's
 // highest rowid is never moved: without AUTOINCREMENT SQLite would hand its
@@ -80,11 +80,11 @@ import { bumpMark, markNumber } from "./rows.js";
 
 const DAY_MS = 86_400_000;
 
-/** Every synchronous call is kept at or under this (§9.2). */
+/** Every synchronous call is kept at or under this. */
 export const SPAN_TARGET_MS = 25;
 export const MIN_BATCH_ROWS = 100;
 export const MAX_BATCH_ROWS = 2000;
-/** Synchronous time a run may spend, in total (§9.2, §10). */
+/** Synchronous time a run may spend, in total. */
 export const DB_SYNC_BUDGET_MS = 2000;
 /** The pause after every batch. */
 export const BATCH_PAUSE_MS = 100;
@@ -406,7 +406,7 @@ export class DbMover {
 
   /**
    * Before a run's first live delete: the checkpointer up, then the daemon
-   * connection's automatic checkpoint off (§9.3, Build notes). A checkpointer
+   * connection's automatic checkpoint off. A checkpointer
    * that cannot start stops the run before anything is deleted.
    */
   private async armLive(): Promise<void> {
@@ -624,7 +624,7 @@ export class DbMover {
       const rows = meter.measure(() => select.all(cursor, this.batchRows) as unknown[][]);
       // ---- classify the window ------------------------------------------------
       // The scan stops after the first window holding a row younger than the
-      // cut-off (§9.2) — or the table's highest rowid, with `keepNewest`. Old
+      // cut-off — or the table's highest rowid, with `keepNewest`. Old
       // rows of an archivable kind move wherever they sit in the window; an
       // undatable row is passed over and kept live.
       let sawYoung = false;

@@ -1,4 +1,4 @@
-// ONE PR'S ARCHIVE PASS (docs/archiving.md §7): its live files into
+// ONE PR'S ARCHIVE PASS: its live files into
 // `archive/pr-<n>/`, verified, then — and only then — out of the live tree.
 //
 //   1. The ONE eligibility rule, fresh (the plan may be minutes old).
@@ -7,7 +7,7 @@
 //   3. The `archive_prs` row is committed — `archiving`, with the newest
 //      original mtime among the transcripts about to move — BEFORE the first
 //      byte leaves: from here the receipt guard reads an archived receipt as
-//      UNKNOWN, never as absent (§8.1).
+//      UNKNOWN, never as absent.
 //   4. Each transcript through the per-file protocol (`gzfile.ts`), one at a
 //      time, its manifest entry appended after its rename. A source the
 //      manifest already holds with the SAME identity is not read again (a
@@ -20,7 +20,7 @@
 //   6. The legacy `archive/pr-<n>/session.jsonl`: a verified duplicate (whole,
 //      or a byte-prefix) of the transcript `meta.json` names is removed, its
 //      `duplicate_removed` entry committed BEFORE the unlink; anything else is
-//      gzipped and kept (§7.5).
+//      gzipped and kept.
 //   7. Eligibility again, in two steps: the async worker-liveness probe and inject
 //      listing, then — synchronously, before EACH unlink — the registry, the
 //      births and every database clause. A reopen at any point stops the
@@ -36,7 +36,7 @@
 // a restore waiting for the mutex, `stop()` — between two unlinks only the
 // last two, as a store pass does); a stopped PR stays `archiving`
 // and the next pass resumes it — every step is idempotent. Disk is checked
-// before each file (§7.7). Nothing here spawns, injects, wakes or kills a
+// before each file. Nothing here spawns, injects, wakes or kills a
 // session (rule 9), and nothing reads or writes memory.
 import {
   prepareDuplicateCount,
@@ -361,13 +361,13 @@ export async function archivePr(deps: PrPassDeps, pr: number): Promise<PrPassRes
   let incomplete = false;
 
   // The legacy copy compares against ONE transcript: meta.json's
-  // session_file, else the newest (§7.5).
+  // session_file, else the newest.
   const legacyCmp = inv.legacy ? await legacySource(dir, root, transcripts, index) : null;
   let legacySrc: { bytes: number; sha256: string; prefixSha256: string | null } | null = null;
 
   /**
    * One file through the protocol (`placeArchive`): its base name while no
-   * entry references that, else the first `.v<k>` no entry references (§7.6)
+   * entry references that, else the first `.v<k>` no entry references
    * — a name that EXISTS on disk unreferenced is an orphan a crash left
    * between a rename and its entry, adopted, kept under its own entry
    * (`entryOf`) or redone there, never skipped.
@@ -677,7 +677,7 @@ export async function archivePr(deps: PrPassDeps, pr: number): Promise<PrPassRes
     }
   }
 
-  // 6. The legacy copy (§7.5).
+  // 6. The legacy copy.
   let duplicate: {
     match: "exact" | "prefix";
     of: string;
@@ -977,7 +977,7 @@ function bundleRemovals(m: Manifest): Map<string, Set<string>> {
 }
 
 /**
- * Which transcript the legacy copy is checked against (§7.5): the one
+ * Which transcript the legacy copy is checked against: the one
  * `meta.json`'s `session_file` names (by path under this root, else by name),
  * else the newest of the PR's transcripts, live or archived. Only `*.jsonl`
  * names are candidates: a rotated-aside transcript never is.

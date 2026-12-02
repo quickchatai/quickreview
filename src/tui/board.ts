@@ -472,7 +472,7 @@ export function curationSegment(snapshot: StatusSnapshot | undefined): string | 
 }
 
 /**
- * The board's archive banner (docs/archiving.md §11), from
+ * The board's archive banner, from
  * status.json `archive` alone, through its total reader: loud only for what
  * needs a person (`archiveAttention`) — held for disk, a restore that failed,
  * a reopened PR no tick or birth will restore (mode not `on`: its archived

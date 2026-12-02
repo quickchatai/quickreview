@@ -1,4 +1,4 @@
-// The per-PR INVENTORY (docs/archiving.md §7.2): which live files
+// The per-PR INVENTORY: which live files
 // belong to a closed PR, found without a synchronous walk.
 //
 //   - One async `readdir` of each live directory the per-PR artifacts sit in,
@@ -12,7 +12,7 @@
 //     by PR).
 //
 // The plan (`plan.ts`) tallies this inventory; an archive pass
-// (`prarchive.ts`) moves it. One definition of §7.2, two readers.
+// (`prarchive.ts`) moves it. One definition, two readers.
 import type { Dirent } from "node:fs";
 import { lstat, readdir } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
@@ -21,7 +21,7 @@ import { operatorDir, operatorStateDir } from "../homes.js";
 import { isSessionTranscript } from "../sessionjsonl.js";
 import type { StateStore } from "../state.js";
 
-/** The per-PR artifact classes that LEAVE the live tree (§7.2). */
+/** The per-PR artifact classes that LEAVE the live tree. */
 export const ARTIFACT_CLASSES = [
   "transcripts",
   "round_prompts",
@@ -151,7 +151,7 @@ const LEDGER = /^pr-(\d+)\.md$/;
 const VERDICT = /(?:^|-)pr-(\d+)-/;
 const INJECT_RECOVERY = /\.operator-recovery-/;
 
-/** Session-command statuses whose payload may leave (§7.2): terminal only. */
+/** Session-command statuses whose payload may leave: terminal only. */
 export const TERMINAL_COMMAND_STATUSES = ["acked", "cancelled", "failed"] as const;
 
 /** The live directories, each listed ONCE and grouped by PR. */
@@ -260,7 +260,7 @@ export interface SmallFile extends InventoryFile {
   command?: PayloadCommand;
 }
 
-/** What one PR has in the live tree (§7.2). */
+/** What one PR has in the live tree. */
 export interface PrInventory {
   pr: number;
   /** Every `*.jsonl` under `<sessionsRoot>/pr-<n>/` (not only the newest),
@@ -270,7 +270,7 @@ export interface PrInventory {
   small: SmallFile[];
   /** `state/ledgers/pr-<n>.md` — snapshotted into the bundle, KEPT live. */
   ledger: InventoryFile | null;
-  /** `archive/pr-<n>/session.jsonl`, the legacy uncompressed copy (§7.5). */
+  /** `archive/pr-<n>/session.jsonl`, the legacy uncompressed copy. */
   legacy: InventoryFile | null;
   /** `archive/pr-<n>/` — where the PR's archive lives (absent until made). */
   archiveDir: string;
@@ -282,7 +282,7 @@ export interface PrInventory {
 /**
  * One PR's live files, from the pass's listing. `staleInjects` are the
  * top-level inject files the eligibility rule found TERMINAL (leftovers of a
- * failed round command, §7.2). Throws when a dir of the PR cannot be walked.
+ * failed round command). Throws when a dir of the PR cannot be walked.
  */
 export async function prInventory(
   listing: LiveListing,

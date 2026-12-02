@@ -1,5 +1,5 @@
 import { isObj } from "./admission.js";
-// The archive DATABASES (docs/archiving.md §6, §9.3): one SQLite
+// The archive DATABASES: one SQLite
 // file per UTC month under `<root>/archive/db/`, opened by the archiver's OWN
 // connections only — never `ATTACH`ed to the live one (cross-database commits
 // are not atomic in WAL, and it would widen who can read the archive).
