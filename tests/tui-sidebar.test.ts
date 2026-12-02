@@ -158,6 +158,39 @@ describe("paintSidebar geometry", () => {
     const out = paintSidebar(VIEW({ available: false }), WIDE, 16).map(stripAnsi);
     expect(out[14]).toContain("companion off");
   });
+
+  // The checklist stays on screen after a failed start (its ✗ line is the
+  // diagnosis), so the checklist alone cannot be what says "starting up".
+  // MUTATION: drop the `starting === false` branch in sidebar.ts hintContent
+  // (or have view() ignore the `starting` option) — this fails.
+  it("says the companion is down, not starting, once its start failed and nothing is running", () => {
+    const failed = ["✓ memory forward · adopted", "✗ companion container · docker is not running"];
+    const sb = new CompanionSidebar(CFG, fakeDocker().runner, {
+      available: () => false,
+      starting: () => false,
+    });
+    sb.setStartup(failed);
+    const down = paintSidebar(sb.view(), WIDE, 16).map(stripAnsi);
+    expect(down.join("\n")).toContain("docker is not running"); // the diagnosis stays
+    expect(down[14]).toContain("companion down — the ✗ above says why");
+    expect(down.join("\n")).not.toContain("starting up");
+    expect(down[3]).not.toContain("starting");
+
+    // A retry is a start again: while it runs, the column says so.
+    let running = true;
+    const retry = new CompanionSidebar(CFG, fakeDocker().runner, {
+      available: () => false,
+      starting: () => running,
+    });
+    retry.setStartup(["⟳ companion container · 2s"]);
+    expect(paintSidebar(retry.view(), WIDE, 16).map(stripAnsi)[14]).toContain(
+      "starting up — progress above",
+    );
+    running = false;
+    expect(paintSidebar(retry.view(), WIDE, 16).map(stripAnsi)[14]).toContain("companion down");
+    sb.stop();
+    retry.stop();
+  });
 });
 
 describe("paintSidebar content", () => {
