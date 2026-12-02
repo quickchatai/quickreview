@@ -192,6 +192,8 @@ describe("the native spawn loads the container's guards", () => {
     );
     expect(argv[argv.indexOf("--system-prompt") + 1]).toBe(`${APP}/prompts/companion.md`);
     expect(argv[argv.indexOf("--session-dir") + 1]).toBe(`${AGENT}/sessions/${CFG.session}`);
+    // The container's resume rule, inherited: the conversation is reopened.
+    expect(argv[argv.indexOf("--session-dir") + 2]).toBe("--continue");
     expect(argv).toContain("--approve");
   });
 

@@ -38,6 +38,7 @@ import type { StatusSnapshot } from "../state.js";
 import { parseAlert, readPolicyState } from "./alerts.js";
 import {
   CONTAINER,
+  DAY_OPEN_SUFFIX,
   companionSessionDir,
   dockerFailureLine as execReason,
   type DockerRunner,
@@ -464,7 +465,10 @@ export function renderDayOpen(template: string, sources: DayOpenSources): string
 
 /** The inject file the bridge will deliver as the first user message. */
 export function dayOpenFileName(date: string): string {
-  return `${date}-day-open.md`;
+  // The suffix is how the companion's spawn knows the day rolled
+  // (CompanionLifecycle.dayOpenPending): a waiting day-open opens a NEW
+  // conversation, everything else resumes the saved one.
+  return `${date}${DAY_OPEN_SUFFIX}`;
 }
 
 // ---- first-run interview ----------------------------------------------------

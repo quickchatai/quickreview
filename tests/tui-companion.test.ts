@@ -36,7 +36,9 @@ import {
   realCompanionFs,
   releaseContextPaths,
   CompanionLifecycle,
+  companionInjectDir,
   CONTAINER,
+  DAY_OPEN_SUFFIX,
   MEMORY,
   mirrorConfigFile,
   PUBLIC_DNS,
@@ -51,6 +53,7 @@ import {
 import { lensRunConfigFromEnv } from "@quickchatai/pi-quickreview/extensions/lens.js";
 import type { PiHost } from "@quickchatai/pi-quickreview/src/engine/pisdk.js";
 import { RETIRED_FILE_ENV } from "../extensions/vendor/openviking-pi/qcr-recall.js";
+import { dayOpenFileName } from "../src/tui/rollover.js";
 import { HEAVY_TIMEOUT_MS } from "./helpers/suite-timeouts.js";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -434,6 +437,8 @@ describe("CompanionLifecycle argv", () => {
       // own choice for the login it has.
       "--session-dir",
       `${CONTAINER.piHome}/agent/sessions/companion`,
+      // The saved conversation is reopened (no day-open is waiting).
+      "--continue",
       "--system-prompt",
       `${app}/prompts/companion.md`,
       "--name",
@@ -1872,6 +1877,55 @@ it("mounts supported profiles beside an explicit config override", () => {
   );
   expect(lc.expectedMounts().get(`${CONTAINER.configLive}/profiles`)).toBe("/custom/profiles");
   expect(lc.expectedMounts().get(CONTAINER.profiles)).toBe(HOMES.profiles);
+});
+
+describe("a restart resumes the conversation; only a rolled day starts a fresh one", () => {
+  /** A lifecycle whose host inject dir lists `pending`. */
+  function withInject(pending: string[]) {
+    const fs: CompanionFs = {
+      exists: () => false,
+      read: () => undefined,
+      mode: () => undefined,
+      list: (dir) => (dir === companionInjectDir(CFG) ? pending : undefined),
+    };
+    return new CompanionLifecycle(CFG, async () => OK, HOST_ENV, noDirs, fs);
+  }
+  const continues = (argv: string[]): boolean =>
+    argv[argv.indexOf("--session-dir") + 2] === "--continue";
+
+  // A clean quit stops the container and its pi; the transcript stays on the
+  // pihome volume, and pi reopens it only when asked to. MUTATION: drop
+  // `--continue` from piArgv — red.
+  it("a same-day restart asks pi to continue the newest conversation", () => {
+    expect(continues(withInject([]).piArgv())).toBe(true);
+    // Another wake waiting (a setup request, a delivered day-open) is no new day.
+    expect(continues(withInject(["2026-12-02T10-00-00-setup.md", ".done"]).piArgv())).toBe(true);
+    expect(continues(withInject([]).spawnArgv())).toBe(true);
+  });
+
+  // The rollover kills yesterday's session and queues the day-open; the pi
+  // that drains it must be a NEW conversation — and stays so on a retry
+  // after a failed spawn, because the day-open is still waiting. MUTATION:
+  // pass `--continue` unconditionally — red.
+  it("a day-open still waiting means the day rolled: pi starts a fresh conversation", () => {
+    const pending = [dayOpenFileName("2026-12-02"), ".done"];
+    expect(dayOpenFileName("2026-12-02").endsWith(DAY_OPEN_SUFFIX)).toBe(true);
+    const lc = withInject(pending);
+    expect(lc.piArgv()).not.toContain("--continue");
+    expect(lc.spawnArgv()).not.toContain("--continue");
+  });
+
+  it("an inject dir that cannot be listed is no new day — the conversation resumes", () => {
+    expect(
+      continues(
+        new CompanionLifecycle(CFG, async () => OK, HOST_ENV, noDirs, {
+          exists: () => false,
+          read: () => undefined,
+          mode: () => undefined,
+        }).piArgv(),
+      ),
+    ).toBe(true);
+  });
 });
 
 describe("releaseContextPaths — the release image's context, from its own ignore file", () => {

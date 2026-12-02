@@ -22,6 +22,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   statSync,
 } from "node:fs";
@@ -96,6 +97,9 @@ export interface CompanionFs {
   read(path: string): string | undefined;
   /** Unix mode bits of a file, or undefined. */
   mode(path: string): number | undefined;
+  /** A directory's entry names, or undefined when it cannot be listed.
+   * Optional: a seam without it lists nothing. */
+  list?(dir: string): string[] | undefined;
 }
 
 export const realCompanionFs: CompanionFs = {
@@ -110,6 +114,13 @@ export const realCompanionFs: CompanionFs = {
   mode: (p) => {
     try {
       return statSync(p).mode & 0o777;
+    } catch {
+      return undefined;
+    }
+  },
+  list: (dir) => {
+    try {
+      return readdirSync(dir);
     } catch {
       return undefined;
     }
@@ -451,6 +462,12 @@ export function companionInjectDir(cfg: Pick<CompanionConfig, "repo_dir" | "sess
   return `${cfg.repo_dir}/inject/${cfg.session}`;
 }
 
+/** The rollover's day-open message lands in the inject dir as
+ * `<date>-day-open.md` (src/tui/rollover.ts `dayOpenFileName`). While one is
+ * waiting there, the day has rolled and its fresh conversation is not born
+ * yet (the inject bridge moves a delivered file into `.done/`). */
+export const DAY_OPEN_SUFFIX = "-day-open.md";
+
 /** Set on the companion's pi: code that runs there (the setup belt, a
  * `qcr scan` the companion runs) knows it is inside the companion container. */
 export const IN_COMPANION_ENV = "QCR_IN_COMPANION";
@@ -778,8 +795,13 @@ export class CompanionLifecycle {
    * pihome volume without an image rebuild.
    *
    * The session dir lives on the pihome volume so the conversation survives
-   * `docker stop` (that is what makes quit-then-restart a resume rather than a
-   * fresh start), and so daily rollover can archive "the newest .jsonl".
+   * `docker stop`, and so daily rollover can archive "the newest .jsonl".
+   * Surviving is not reopening: `--continue` is what makes quit-then-restart
+   * a resume — pi opens the newest conversation in the session dir — except
+   * while a day-open is waiting (`dayOpenPending`): then the rollover has
+   * rolled the day and killed yesterday's session, and pi starts the fresh
+   * conversation that drains the day-open. A retry after a failed spawn finds
+   * it still waiting, so it is fresh too.
    */
   piArgv(): string[] {
     const ext = `${CONTAINER.app}/extensions`;
@@ -856,11 +878,19 @@ export class CompanionLifecycle {
       ...piModelFlags(this.cfg.model),
       "--session-dir",
       companionSessionDir(this.cfg.session),
+      ...(this.dayOpenPending() ? [] : ["--continue"]),
       "--system-prompt",
       `${CONTAINER.app}/prompts/companion.md`,
       "--name",
       this.cfg.session,
     ];
+  }
+
+  /** Is a rollover's day-open still waiting in the host inject dir — the day
+   * rolled and its fresh conversation is not born yet? An inject dir that
+   * cannot be listed is no new day: the conversation resumes. */
+  dayOpenPending(): boolean {
+    return (this.fs.list?.(this.hostInjectDir()) ?? []).some((n) => n.endsWith(DAY_OPEN_SUFFIX));
   }
 
   /** QCR_* routing vars. They ride the pi command line, never the client env:
