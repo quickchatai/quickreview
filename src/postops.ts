@@ -342,16 +342,16 @@ interface ReviewPost {
 
 /** The round's posting identity, or null for a command with no round. A request
  * may restate the round, head and key (the shim passes its env); each must be
- * the command's own. */
+ * the command's own. A command with no round keys nothing, so it may claim no
+ * round and no key — but it may pin the head it examined (`pinnedHead`). */
 function keyedRound(
   deps: PostOpsDeps,
   ctx: RequestContext,
   b: Record<string, unknown>,
 ): Keyed | null {
   const rd = deps.roundOf(ctx.commandId, ctx.pr);
-  const claims = [b.round_no, b.expected_head, b.posting_key];
   if (rd === null) {
-    if (claims.some((c) => c !== undefined))
+    if (b.round_no !== undefined || b.posting_key !== undefined)
       throw new IpcError("bad_request", "this command has no posting round to key a post by");
     return null;
   }
@@ -367,6 +367,20 @@ function keyedRound(
   if (b.posting_key !== undefined && b.posting_key !== key)
     throw new IpcError("bad_request", `posting_key mismatch (expected ${key})`);
   return { round: rd.round_no, head, key };
+}
+
+/**
+ * The head a command with no round pinned for its post (`QCR_EXPECTED_HEAD`,
+ * which a recheck's prompt sets to the head it examined): the review's commit,
+ * so guard 5 refuses it when the PR has moved on, instead of the post landing
+ * on a head nobody examined. A full sha only: a prefix is not a commit GitHub
+ * posts at. Undefined when none was given.
+ */
+function pinnedHead(b: Record<string, unknown>): string | undefined {
+  if (b.expected_head === undefined) return undefined;
+  if (typeof b.expected_head !== "string" || !/^[0-9a-f]{40}$/i.test(b.expected_head))
+    throw new IpcError("bad_request", "expected_head must be the full sha of the head examined");
+  return b.expected_head.toLowerCase();
 }
 
 const gateRefusal = (err: unknown): boolean =>
@@ -531,9 +545,16 @@ class PostOps {
     return f;
   }
 
-  /** The head the review is about: the round's, else the PR's live head. */
-  private async commitHead(pr: number, keyed: Keyed | null): Promise<string> {
+  /** The head the review is about: the round's, else the head a command with
+   * no round pinned, else the PR's live head. */
+  private async commitHead(
+    pr: number,
+    keyed: Keyed | null,
+    b: Record<string, unknown>,
+  ): Promise<string> {
     if (keyed) return keyed.head;
+    const pinned = pinnedHead(b);
+    if (pinned) return pinned;
     try {
       return (await this.within(this.d.adapter.getPr(pr), "the PR read")).head_sha.toLowerCase();
     } catch (err) {
@@ -591,7 +612,7 @@ class PostOps {
         ? undefined
         : parseComments(readResultFile(this.d, ctx, b.comments_file));
     const keyed = keyedRound(this.d, ctx, b);
-    const head = await this.commitHead(ctx.pr, keyed);
+    const head = await this.commitHead(ctx.pr, keyed, b);
     const out = await this.postReview(ctx, "post.review", { keyed, head, event, text, comments });
     return out;
   }
@@ -609,7 +630,7 @@ class PostOps {
         ? undefined
         : parseComments(readResultFile(this.d, ctx, b.comments_file));
     const keyed = keyedRound(this.d, ctx, b);
-    const head = await this.commitHead(ctx.pr, keyed);
+    const head = await this.commitHead(ctx.pr, keyed, b);
     const out = await this.postReview(ctx, "post.approval", {
       keyed,
       head,
