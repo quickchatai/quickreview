@@ -420,9 +420,12 @@ AI approval must never count as yours). What the step does, one ✓/✗ line eac
 - **the refresh** — a user crontab entry every 20 minutes, marked
   `# qcr github-token sync` (a re-run replaces it; each secrets dir, so each
   install, keeps its own), running absolute `node` and the built `cli.js`
-  with `--gh <the gh this wizard found>` and `--secrets-dir`, because
-  cron's `PATH` is not yours (on Boxes the signed-in gh is the broker wrapper
-  in `/usr/local/bin`, and the `/usr/bin/gh` beside it has no login). Boxes'
+  with `--gh <the gh this wizard found>`, `--login <your login>` and
+  `--secrets-dir`, because cron's `PATH` is not yours (on Boxes the signed-in
+  gh is the broker wrapper in `/usr/local/bin`, and the `/usr/bin/gh` beside
+  it has no login). The refresh writes that login's token or nothing: if gh is
+  later switched to another account, the reviewer keeps its own token and the
+  refresh says which account it found. Boxes'
   gh hands out an 8-hour `ghu_` token, so there the refresh is what keeps the
   reviewer signed in; a `gho_`/`ghp_` token does not expire. A machine with no
   `crontab` gets the manual command and a plain statement of what lapses, and

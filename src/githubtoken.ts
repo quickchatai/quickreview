@@ -15,7 +15,10 @@
 //      is not the wizard's: on a Boxes VM the signed-in gh is the broker
 //      wrapper in /usr/local/bin, and a /usr/bin/gh beside it has no login) —
 //      or, when there is no gh at all, from GH_TOKEN / GITHUB_TOKEN;
-//   2. `GET /user` with it proves it works and names the login;
+//   2. `GET /user` with it proves it works and names the login — and, for a
+//      refresh pinned to its reviewer (`--login <login>`, recorded at
+//      onboarding), that it is THAT account: a gh switched to another account
+//      never hands the reviewer someone else's credential;
 //   3. only then is the file rewritten (tmp + rename, 0600 under a 0700 dir).
 //
 // It prints the login and the token's KIND (ghu_/gho_/ghp_/github_pat_), and
@@ -278,17 +281,30 @@ export function writeProvenToken(
 }
 
 /** The whole refresh: read the person's token, prove it with `GET /user`, and
- * only then rewrite the file. A token GitHub refuses never reaches the file. */
+ * only then rewrite the file. A token GitHub refuses never reaches the file,
+ * and neither does one for another account than `login`, the reviewer this
+ * install signed in as (GitHub's logins are case-insensitive). */
 export async function syncGithubToken(o: {
   runner: TokenRunner;
   env: Readonly<Record<string, string | undefined>>;
   fetch: typeof fetch;
   secretsDir: string;
   gh?: string | null;
+  login?: string | null;
   apiBase?: string;
 }): Promise<SyncResult> {
   const proven = await proveGithubToken(o);
-  return proven.ok ? writeProvenToken(o.secretsDir, proven) : proven;
+  if (!proven.ok) return proven;
+  const want = o.login?.trim() ?? "";
+  if (want !== "" && proven.login.toLowerCase() !== want.toLowerCase())
+    return {
+      ok: false,
+      problem:
+        `the token from ${proven.source} signs in as ${proven.login}, but this install's reviewer is ${want}; ` +
+        `the token file was left as it was — switch gh back (\`gh auth switch --user ${want}\`), or run the ` +
+        `onboarding step again to make ${proven.login} the reviewer`,
+    };
+  return writeProvenToken(o.secretsDir, proven);
 }
 
 export type TokenFileCheck =
@@ -374,12 +390,15 @@ export function defaultCliPath(moduleUrl: string = import.meta.url): string {
 }
 
 /** The command a refresh runs: absolute node, absolute cli.js, the gh the
- * wizard resolved and the secrets dir it wrote to — cron's environment knows
- * none of them. */
+ * wizard resolved, the login it signed in as (the refresh writes that
+ * account's token or nothing) and the secrets dir it wrote to — cron's
+ * environment knows none of them. `--secrets-dir` stays last: a marked line
+ * is told from another install's by it. */
 export function syncCommandWords(o: {
   node: string;
   cli: string;
   gh: string | null;
+  login: string | null;
   secretsDir: string;
 }): string[] {
   return [
@@ -388,6 +407,7 @@ export function syncCommandWords(o: {
     "github-token",
     "sync",
     ...(o.gh ? ["--gh", o.gh] : []),
+    ...(o.login ? ["--login", o.login] : []),
     "--secrets-dir",
     o.secretsDir,
   ];
@@ -475,12 +495,15 @@ function cronComment(line: string): boolean {
 }
 
 /** Does the user crontab carry the marked entry for THIS secrets dir, and
- * does it run THIS gh? Another install's entry is not this one's, and a
- * commented-out line is no entry at all: cron never runs it. */
+ * does it run THIS gh, pinned to THIS login? Another install's entry is not
+ * this one's, and a commented-out line is no entry at all: cron never runs
+ * it. An entry without the pin (one installed before the refresh was pinned
+ * to its reviewer) is stale: it writes whatever account gh is on. */
 export async function cronEntryState(
   runner: TokenRunner,
   gh: string | null,
   secretsDir: string,
+  login: string | null,
 ): Promise<"present" | "stale" | "absent" | "no-crontab"> {
   const which = await runner.run("sh", ["-c", "command -v crontab"]);
   if (which.code !== 0 || which.stdout.trim() === "") return "no-crontab";
@@ -491,36 +514,41 @@ export async function cronEntryState(
     .find((l) => !cronComment(l) && l.includes(CRON_MARKER) && cronInstallWords(l) === mine);
   if (!line) return "absent";
   if (gh && !line.includes(` --gh ${shq(gh)} `)) return "stale";
+  if (login && !line.includes(` --login ${shq(login)} `)) return "stale";
   return "present";
 }
 
 // ---- the CLI verb ------------------------------------------------------------
 
 export const GITHUB_TOKEN_USAGE =
-  "usage: qcr github-token sync [--gh <path to gh>] [--secrets-dir <dir>]\n" +
+  "usage: qcr github-token sync [--gh <path to gh>] [--login <login>] [--secrets-dir <dir>]\n" +
   "       qcr github-token check [--secrets-dir <dir>]";
 
 export function parseGithubTokenArgs(rest: readonly string[]): {
   verb: "sync" | "check";
   gh: string | null;
+  login: string | null;
   secretsDir: string | null;
 } {
   const verb = rest[0];
   if (verb !== "sync" && verb !== "check") throw new Error(GITHUB_TOKEN_USAGE);
   let gh: string | null = null;
+  let login: string | null = null;
   let secretsDir: string | null = null;
   for (let i = 1; i < rest.length; i++) {
     const a = rest[i]!;
     const v = rest[i + 1];
-    // `check` reads the file and runs no gh, so it takes no --gh.
-    const known = a === "--secrets-dir" || (a === "--gh" && verb === "sync");
+    // `check` reads the file and runs no gh, so it takes no --gh or --login.
+    const known =
+      a === "--secrets-dir" || ((a === "--gh" || a === "--login") && verb === "sync");
     if (known && v !== undefined && v.trim() !== "") {
       if (a === "--gh") gh = v;
+      else if (a === "--login") login = v;
       else secretsDir = v;
       i++;
     } else throw new Error(GITHUB_TOKEN_USAGE);
   }
-  return { verb, gh, secretsDir };
+  return { verb, gh, login, secretsDir };
 }
 
 /** A real runner for the CLI: execFile, never a shell, never a throw. */
@@ -569,6 +597,7 @@ export async function cmdGithubToken(
     fetch: deps.fetch ?? fetch,
     secretsDir: args.secretsDir ?? deps.secretsDir(),
     gh: args.gh,
+    login: args.login,
   });
   log(renderSync(result));
   return result.ok ? 0 : 1;

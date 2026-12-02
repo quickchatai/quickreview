@@ -214,6 +214,50 @@ describe("the sync", () => {
     expect(renderSync(r)).not.toContain(TOKEN);
   });
 
+  // MUTATION: drop the login check in syncGithubToken — gh switched to
+  // another account, and the refresh hands this install's reviewer that
+  // account's credential.
+  it("a refresh pinned to a login refuses a token for another account, and leaves the file", async () => {
+    writeFileSync(join(dir, GITHUB_TOKEN_FILE), "gho_reviewerstoken0000000000000", { mode: 0o600 });
+    const r = await syncGithubToken({
+      runner: host().runner,
+      env: {},
+      fetch: github(200, "someone-else"),
+      secretsDir: dir,
+      gh: BROKER_GH,
+      login: "dana-op",
+    });
+    expect(r.ok).toBe(false);
+    if (!r.ok) {
+      expect(r.problem).toMatch(/signs in as someone-else.*dana-op/);
+      expect(r.problem).toMatch(/left as it was/);
+    }
+    expect(readFileSync(join(dir, GITHUB_TOKEN_FILE), "utf8")).toBe(
+      "gho_reviewerstoken0000000000000",
+    );
+    // GitHub's logins are case-insensitive: the same account, however spelt.
+    const same = await syncGithubToken({
+      runner: host().runner,
+      env: {},
+      fetch: github(200, "Dana-Op"),
+      secretsDir: dir,
+      gh: BROKER_GH,
+      login: "dana-op",
+    });
+    expect(same).toMatchObject({ ok: true, login: "Dana-Op" });
+    expect(readFileSync(join(dir, GITHUB_TOKEN_FILE), "utf8")).toBe(TOKEN);
+  });
+
+  it("the CLI verb carries --login through to the sync", async () => {
+    const lines: string[] = [];
+    const args = ["sync", "--gh", BROKER_GH, "--login", "dana-op", "--secrets-dir", dir];
+    const deps = { runner: host().runner, env: {}, log: (l: string) => lines.push(l) };
+    expect(await cmdGithubToken(args, { ...deps, fetch: github(200, "someone-else") })).toBe(1);
+    expect(() => readFileSync(join(dir, GITHUB_TOKEN_FILE))).toThrow(/ENOENT/);
+    expect(await cmdGithubToken(args, { ...deps, fetch: github(200, "dana-op") })).toBe(0);
+    expect(lines.join("\n")).not.toContain(TOKEN);
+  });
+
   it("the CLI verb prints one line with no token in it, and exits by the outcome", async () => {
     const lines: string[] = [];
     const ok = await cmdGithubToken(["sync", "--gh", BROKER_GH, "--secrets-dir", dir], {
@@ -238,23 +282,34 @@ describe("the sync", () => {
   });
 
   it("parses its arguments strictly", () => {
-    expect(parseGithubTokenArgs(["sync"])).toEqual({ verb: "sync", gh: null, secretsDir: null });
-    expect(parseGithubTokenArgs(["sync", "--gh", "/x/gh", "--secrets-dir", "/s"])).toEqual({
+    expect(parseGithubTokenArgs(["sync"])).toEqual({
+      verb: "sync",
+      gh: null,
+      login: null,
+      secretsDir: null,
+    });
+    expect(
+      parseGithubTokenArgs(["sync", "--gh", "/x/gh", "--login", "dana-op", "--secrets-dir", "/s"]),
+    ).toEqual({
       verb: "sync",
       gh: "/x/gh",
+      login: "dana-op",
       secretsDir: "/s",
     });
     expect(parseGithubTokenArgs(["check", "--secrets-dir", "/s"])).toEqual({
       verb: "check",
       gh: null,
+      login: null,
       secretsDir: "/s",
     });
     for (const bad of [
       [],
       ["sync", "--gh"],
+      ["sync", "--login"],
       ["sync", "--token", "x"],
       ["refresh"],
       ["check", "--gh", "/x/gh"],
+      ["check", "--login", "dana-op"],
     ])
       expect(() => parseGithubTokenArgs(bad)).toThrow(/usage/);
   });
@@ -284,6 +339,7 @@ describe("the crontab entry", () => {
     node: "/usr/bin/node",
     cli: "/opt/qcr app/dist/src/cli.js",
     gh: BROKER_GH,
+    login: "dana-op",
     secretsDir: "/home/dana/.config/qcr/default/secrets",
   };
 
@@ -291,8 +347,21 @@ describe("the crontab entry", () => {
     const line = cronLine(words);
     expect(line).toBe(
       "*/20 * * * * /usr/bin/node '/opt/qcr app/dist/src/cli.js' github-token sync --gh /usr/local/bin/gh " +
-        `--secrets-dir /home/dana/.config/qcr/default/secrets >/dev/null 2>&1 ${CRON_MARKER}`,
+        `--login dana-op --secrets-dir /home/dana/.config/qcr/default/secrets >/dev/null 2>&1 ${CRON_MARKER}`,
     );
+  });
+
+  // MUTATION: drop the login check in cronEntryState — an entry installed
+  // before the refresh was pinned to its reviewer, which writes whatever
+  // account gh is on, verifies as present.
+  it("an entry not pinned to this install's login is stale", async () => {
+    const h = host();
+    h.crontab.text = `${cronLine({ ...words, login: null })}\n`;
+    expect(await cronEntryState(h.runner, BROKER_GH, words.secretsDir, "dana-op")).toBe("stale");
+    h.crontab.text = `${cronLine({ ...words, login: "someone-else" })}\n`;
+    expect(await cronEntryState(h.runner, BROKER_GH, words.secretsDir, "dana-op")).toBe("stale");
+    h.crontab.text = `${cronLine(words)}\n`;
+    expect(await cronEntryState(h.runner, BROKER_GH, words.secretsDir, "dana-op")).toBe("present");
   });
 
   it("runs the built cli.js, also when this module was loaded from source", () => {
@@ -328,8 +397,8 @@ describe("the crontab entry", () => {
     // Only the other install's entry is there: this one's is absent.
     const h = host();
     h.crontab.text = `${cronLine(other)}\n`;
-    expect(await cronEntryState(h.runner, BROKER_GH, words.secretsDir)).toBe("absent");
-    expect(await cronEntryState(h.runner, BROKER_GH, other.secretsDir)).toBe("present");
+    expect(await cronEntryState(h.runner, BROKER_GH, words.secretsDir, words.login)).toBe("absent");
+    expect(await cronEntryState(h.runner, BROKER_GH, other.secretsDir, words.login)).toBe("present");
   });
 
   it("installs through `crontab <file>` (an empty crontab included), then reports unchanged", async () => {
@@ -346,8 +415,8 @@ describe("the crontab entry", () => {
     });
     // The scratch file never outlives the install.
     expect(readdirSync(dir)).toEqual([]);
-    expect(await cronEntryState(h.runner, BROKER_GH, words.secretsDir)).toBe("present");
-    expect(await cronEntryState(h.runner, "/usr/bin/gh", words.secretsDir)).toBe("stale");
+    expect(await cronEntryState(h.runner, BROKER_GH, words.secretsDir, words.login)).toBe("present");
+    expect(await cronEntryState(h.runner, "/usr/bin/gh", words.secretsDir, words.login)).toBe("stale");
   });
 
   // MUTATION: drop the comment check in cronEntryState — the disabled line
@@ -358,11 +427,11 @@ describe("the crontab entry", () => {
     const line = cronLine(words);
     for (const disabled of [`#${line}`, `# ${line}`, `  #${line}`]) {
       h.crontab.text = `MAILTO=x\n${disabled}\n`;
-      expect(await cronEntryState(h.runner, BROKER_GH, words.secretsDir), disabled).toBe("absent");
+      expect(await cronEntryState(h.runner, BROKER_GH, words.secretsDir, words.login), disabled).toBe("absent");
     }
     // ...and an active line beside a disabled one is what is verified.
     h.crontab.text = `#${cronLine({ ...words, gh: "/opt/gh" })}\n${line}\n`;
-    expect(await cronEntryState(h.runner, BROKER_GH, words.secretsDir)).toBe("present");
+    expect(await cronEntryState(h.runner, BROKER_GH, words.secretsDir, words.login)).toBe("present");
   });
 
   it("a machine without crontab is reported as such, never an error", async () => {
@@ -370,7 +439,7 @@ describe("the crontab entry", () => {
     expect((await installCronEntry({ runner: h.runner, line: "x", scratchDir: dir })).kind).toBe(
       "no-crontab",
     );
-    expect(await cronEntryState(h.runner, BROKER_GH, words.secretsDir)).toBe("no-crontab");
+    expect(await cronEntryState(h.runner, BROKER_GH, words.secretsDir, words.login)).toBe("no-crontab");
   });
 });
 
