@@ -79,15 +79,18 @@ export interface RateKey {
 }
 
 /** The rows a scan under `model` may price from: the rows written on that
- * model — a rate measured on another model is that model's price, not this
- * one's, and a row that kept no model proves nothing about it. Every row
+ * model, and those that kept none (written before the model was kept, or by a
+ * host that named none — nothing says they are another model's). A rate
+ * measured on ANOTHER model is that model's price, not this one's. Every row
  * when the scan's host names no model. Coverage never goes through this: a
  * file read is read whichever model read it. */
 export function pricedUnder(
   entries: readonly LedgerEntry[],
   model: string | null | undefined,
 ): readonly LedgerEntry[] {
-  return model == null ? entries : entries.filter((e) => e.model === model);
+  return model == null
+    ? entries
+    : entries.filter((e) => e.model === undefined || e.model === model);
 }
 
 /** The depth a row was read at. */

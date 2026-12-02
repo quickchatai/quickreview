@@ -1047,7 +1047,13 @@ describe("--model and the scan's route on the verbs", () => {
 
   it("stage 2 is proposed and started under one model, and says which", async () => {
     const h = routedHarness();
-    await calibrate(h);
+    // Stage 2 is priced from stage 1 measured on its own model.
+    const first = await h.run(["preview", "--model", "p/m"], true);
+    const calibrated = await h.run(
+      ["start", "--key", first.json.preview.key, "--model", "p/m", "--foreground"],
+      true,
+    );
+    expect(calibrated.code).toBe(0);
     const rowsFile = join(dir, "rows.json");
     writeFileSync(
       rowsFile,
@@ -1065,7 +1071,10 @@ describe("--model and the scan's route on the verbs", () => {
       true,
     );
     expect(other.code).toBe(1);
-    expect(other.json.errors[0]).toMatch(/the plan changed since the proposal/);
+    // The default route has no stage-1 price of its own: refused either way.
+    expect(other.json.errors[0]).toMatch(
+      /the plan changed since the proposal|no measured price for any scan lens/,
+    );
     const s = await h.run(
       ["stage2", "start", "--key", p.json.proposal.key, "--model", "p/m", "--foreground"],
       true,
