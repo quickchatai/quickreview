@@ -383,12 +383,7 @@ export class OpenVikingSupervisor {
         // and leaves `pid` unset. An error on a child that HAS a pid (a failed
         // kill) is not an exit: the live process stays tracked.
         if (this.child !== child || child.pid !== undefined) return;
-        this.child = null;
-        this.childPid = undefined;
-        this.startedAt = null;
-        this.sampler.reset();
-        this.proc = undefined;
-        this.health = null;
+        this.clearChildState();
         this.scheduleRestart();
       });
       child.on("exit", (code, signal) => this.onExit(code, signal));
@@ -410,8 +405,10 @@ export class OpenVikingSupervisor {
     foldChildLines(child, (line) => this.log(`openviking: ${line}`));
   }
 
-  private onExit(code: number | null, signal: NodeJS.Signals | null): void {
-    const upMs = this.startedAt !== null ? this.now().getTime() - this.startedAt : 0;
+  /** Drop everything cached about the tracked child: one place, so a new
+   * piece of per-child state is cleared on the spawn-error and exit paths
+   * alike. */
+  private clearChildState(): void {
     this.child = null;
     this.childPid = undefined;
     this.startedAt = null;
@@ -419,6 +416,11 @@ export class OpenVikingSupervisor {
     this.proc = undefined;
     this.health = null;
     this.notReadyPolls = 0;
+  }
+
+  private onExit(code: number | null, signal: NodeJS.Signals | null): void {
+    const upMs = this.startedAt !== null ? this.now().getTime() - this.startedAt : 0;
+    this.clearChildState();
     this.lastExit = { code, signal, at: this.now().toISOString() };
     if (this.stopping) return;
     this.backoff.exited(upMs);
@@ -487,7 +489,12 @@ export class OpenVikingSupervisor {
     this.proc = this.childPid !== undefined ? this.sampler.sample(this.childPid) : undefined;
     if (this.health.ready && !wasReady) {
       try {
-        this.onReady?.();
+        // An async callback type-checks against `() => void`: its rejection
+        // is logged here too, never an unhandled rejection.
+        const out: unknown = this.onReady?.();
+        if (out instanceof Promise) {
+          out.catch((err: unknown) => this.log("openviking: onReady callback rejected", err));
+        }
       } catch (err) {
         this.log("openviking: onReady callback threw", err);
       }

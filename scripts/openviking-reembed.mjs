@@ -148,10 +148,9 @@ export const DEFAULTS = {
 // The shapes below are JSDoc-typed so `allowJs` callers (src/openviking/
 // reembed.ts declares the same contract structurally; the tests drive this
 // real module through it) see the literal unions rather than `string`.
-/** @typedef {{ provider: string, model: string, dimension: number }} Embedder */
-/** @typedef {"pending" | "failed" | "completed" | "operator"} NamespaceState */
-/** @typedef {{ state: NamespaceState, at?: string, attempts?: number, detail?: string, task_id?: string, scanned_records?: number, rebuilt_records?: number, failed_records?: number, unsupported_records?: number, settled_by?: string }} NamespaceRow */
-/** @typedef {{ state: "none" | "pending" | "failed" | "completed" | "unreadable", embedder?: Embedder, previous?: Embedder | null, reset_at?: string, moved_to?: string, awaiting_operator?: string[], namespaces?: Record<string, NamespaceRow> }} JournalStatus */
+/** @typedef {import("../dist/src/openviking/types.js").Embedder} Embedder */
+/** @typedef {import("../dist/src/openviking/types.js").ReembedNamespace} NamespaceRow */
+/** @typedef {import("../dist/src/openviking/types.js").ReembedJournalStatus} JournalStatus */
 /** @typedef {{ scanned_records: number, rebuilt_records: number, failed_records: number, unsupported_records: number }} ReindexCounts */
 /** @typedef {{ uri: string, detail?: string, task_id?: string } & (({ status: "completed" } & ReindexCounts) | ({ status: "failed" | "busy" | "timeout" } & Partial<ReindexCounts>))} ReindexResult */
 /** @typedef {(line: string) => void} Log */
