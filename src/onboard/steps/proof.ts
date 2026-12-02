@@ -36,6 +36,7 @@ import { join } from "node:path";
 import { mintAppJwt, USER_TOKEN_FILE } from "@quickchatai/pi-quickreview/src/githubAuth.js";
 import { loadConfig } from "../../config.js";
 import { operatorCommandWriteScriptAt } from "../../operatorwrite.js";
+import { commandWriteFailure, noReceiptReason } from "../../tui/unwedge.js";
 import { CHOICE_KEYS, userAuthRecorded } from "../choices.js";
 import { readTextOrNull } from "../engine.js";
 import type {
@@ -556,18 +557,26 @@ export function proofRoundStep(opts: ProofStepOptions = {}): OnboardingStep {
 
   /** Send `review-now` for `pr` and wait for the daemon's receipt. `refused`
    * means the daemon read the command and said no (its reason is the answer);
-   * otherwise a failure is the channel itself (write or no receipt). */
+   * otherwise a failure is the channel itself (write or no receipt).
+   * `unknown`: the write was never confirmed and no receipt came, so whether
+   * the review was asked for is not known either way. */
   async function requestReview(
     ctx: StepContext,
     transport: StackTransport,
     pr: number,
-  ): Promise<{ ok: boolean; refused: boolean; detail: string }> {
+  ): Promise<{ ok: boolean; refused: boolean; unknown: boolean; detail: string }> {
     const name = reviewNowFileName(ctx.adapters.clock(), pr);
     const write = await transport.execAsRoot(reviewNowWriteArgv(name, pr));
-    if (write.code !== 0)
+    // The write script's own refusal is definite: nothing was published. A
+    // dropped ssh (exit 255) can land after the remote rename published the
+    // file, so the receipt is still read (commandWriteFailure, the rule every
+    // operator command sender shares).
+    const failed = commandWriteFailure({ ...write, ok: write.code === 0 });
+    if (failed?.definite)
       return {
         ok: false,
         refused: false,
+        unknown: false,
         detail: `the command write failed: ${(write.stderr || write.stdout).trim().slice(0, 200) || `exit ${write.code}`}`,
       };
     for (let attempt = 1; attempt <= resultAttempts; attempt += 1) {
@@ -585,11 +594,13 @@ export function proofRoundStep(opts: ProofStepOptions = {}): OnboardingStep {
         return {
           ok: true,
           refused: false,
+          unknown: false,
           detail: `queued${typeof v.state === "string" ? `, state ${v.state}` : ""}`,
         };
       return {
         ok: false,
         refused: true,
+        unknown: false,
         detail:
           typeof v.reason === "string"
             ? v.reason.replace(/\s+/g, " ").slice(0, 300)
@@ -599,7 +610,11 @@ export function proofRoundStep(opts: ProofStepOptions = {}): OnboardingStep {
     return {
       ok: false,
       refused: false,
-      detail: `no answer to ${name} after ${resultAttempts} reads — the daemon may still be starting`,
+      unknown: failed !== undefined,
+      detail: noReceiptReason(
+        failed,
+        `no answer to ${name} after ${resultAttempts} reads — the daemon may still be starting`,
+      ),
     };
   }
 
@@ -776,10 +791,13 @@ export function proofRoundStep(opts: ProofStepOptions = {}): OnboardingStep {
       // Ask for the review — unless one is already under way, or this is a
       // re-run that only has to show the round it already recorded.
       let requested = false;
+      // The request may have reached the daemon: whether it did is unknown.
+      let unconfirmed = false;
       let requestNote = "";
       if (!resumable && !inFlight) {
         const sent = await requestReview(ctx, transport, pr);
         requested = sent.ok;
+        unconfirmed = sent.unknown;
         requestNote = sent.detail;
         if (!sent.ok && sent.refused)
           return {
@@ -799,13 +817,17 @@ export function proofRoundStep(opts: ProofStepOptions = {}): OnboardingStep {
           ctx,
           sent.ok
             ? `asked the daemon to review #${pr} now (${sent.detail}) — no label needed`
-            : `could not ask the daemon directly (${sent.detail}); following #${pr} in case it is labelled "${label}"`,
+            : sent.unknown
+              ? `asked the daemon to review #${pr} now, ${sent.detail}; following #${pr} for a round newer than the last one, or for the label "${label}"`
+              : `could not ask the daemon directly (${sent.detail}); following #${pr} in case it is labelled "${label}"`,
         );
       }
       // Only a round NEWER than the ones before the request answers it — and
       // when the PR was already queued, the newest round on record is the
-      // review before the one it waits for, never that one.
-      const owed = requested || (!resumable && first.obs.state === "queued");
+      // review before the one it waits for, never that one. A request whose
+      // outcome is unknown may have queued that newer round, so an older one
+      // is not its answer either.
+      const owed = requested || unconfirmed || (!resumable && first.obs.state === "queued");
       const floor = owed ? (before?.round_no ?? 0) : -Infinity;
 
       log(
