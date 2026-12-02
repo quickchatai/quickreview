@@ -905,16 +905,27 @@ export function writeProvisionReport(path, body, log = console.log) {
 
 // ---- cli --------------------------------------------------------------------
 
-export function parseArgs(argv, env = process.env) {
+/** The one flag tokenizer of the maintenance CLIs: `--name=v`, `--name v`,
+ * bare `--name` (= "true"); everything else is positional. */
+export function parseFlagTokens(argv) {
+  const positional = [];
   const flags = new Map();
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (!a.startsWith("--")) continue;
+    if (!a.startsWith("--")) {
+      positional.push(a);
+      continue;
+    }
     const [name, inline] = a.slice(2).split("=", 2);
     if (inline !== undefined) flags.set(name, inline);
     else if (argv[i + 1] && !argv[i + 1].startsWith("--")) flags.set(name, argv[++i]);
     else flags.set(name, "true");
   }
+  return { positional, flags };
+}
+
+export function parseArgs(argv, env = process.env) {
+  const { flags } = parseFlagTokens(argv);
   const port = Number(flags.get("port") ?? 1933);
   return {
     base: flags.get("base") ?? env.QCR_OV_BASE ?? DEFAULTS.base,
