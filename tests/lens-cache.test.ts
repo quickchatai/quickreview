@@ -797,6 +797,25 @@ describe("[cache groups] the warm-up", () => {
     expect(lines.find((l) => l.kind === "warmup")).toMatchObject({ exitCode: 0 });
   });
 
+  // The warm-up is a paid request no lens result reports; the host that holds
+  // the round to a dollar cap hears its ledger line.
+  // MUTATION: drop the `config.onWarmup?.(line)` call in record (runlens.ts) -
+  // nothing is heard and this fails.
+  it("tells the host its ledger line, once, so the round's cap can count it", async () => {
+    const seen: Seen[] = [];
+    respondWith(3, codexLike(seen, new FakeTransport()));
+    const heard: Array<{ kind: string; id: string }> = [];
+    const runner = createLensRunner(
+      config({
+        cache: { size: 2, staggerMs: 0, pack: PACK, warmupWaitMs: 5_000 },
+        onWarmup: (line) => heard.push({ kind: line.kind, id: line.id }),
+      }),
+    );
+    await Promise.all(["pass-a", "pass-b"].map((agent) => runner.run({ agent, task: agent })));
+    expect(heard.map((h) => h.kind)).toEqual(["warmup"]);
+    expect(ledger().find((l) => l.kind === "warmup")!.id).toBe(heard[0]!.id);
+  });
+
   it("a later group of the same model warms again; passes of one group never start a second warm-up", async () => {
     const seen: Seen[] = [];
     respondWith(5, codexLike(seen, new FakeTransport()));

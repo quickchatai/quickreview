@@ -46,6 +46,7 @@ import {
 } from "./helpers/port-contract.js";
 import { pricedFaux } from "./helpers/priced-faux.js";
 import { EventCostMeter } from "@quickchatai/pi-quickreview/src/pricing.js";
+import { ledgerLineOf } from "@quickchatai/pi-quickreview/src/lensresult.js";
 
 useOfflineGuard({ loopback: true });
 
@@ -182,6 +183,35 @@ describe("[sdkRuntime] what is its own", () => {
         expect(types, t).toContain(t);
       expect(types).not.toContain("message_update");
       expect(types).not.toContain("tool_execution_update");
+    });
+
+    // Spend charged before a turn is in flight (a warm-up that settled ahead of
+    // the first prompt) is the turn's, not lost.
+    // MUTATION: make `charge` a no-op when no budget exists - the turn's
+    // spentUsd is 0 and this fails.
+    it("counts spend charged before the first prompt against that turn's budget", async () => {
+      const limits = { timeoutMs: 20_000, capUsd: 5 };
+      const plain = await open("echo", { limits });
+      const base = (await plain.prompt("go")).spentUsd ?? 0;
+      await plain.dispose();
+      const s = await open("echo", { limits });
+      s.charge!(
+        ledgerLineOf(
+          "warmup",
+          "w1",
+          {
+            agent: "warmup",
+            model: "m",
+            usage: { input: 1, output: 1, cacheRead: 0, cost: 0.4 },
+            messages: [],
+            exitCode: 0,
+          },
+          { endedAtMs: 0 },
+        ) as unknown as SessionEvent,
+      );
+      const r = await s.prompt("go");
+      await s.dispose();
+      expect((r.spentUsd ?? 0) - base).toBeCloseTo(0.4);
     });
 
     it("writes the header once for the session, not once per turn", async () => {
