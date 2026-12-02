@@ -31,6 +31,7 @@ import {
   credentialRefusedText,
 } from "@quickchatai/pi-quickreview/src/authwatch.js";
 import { zoneDateString } from "../eod.js";
+import { writePrivateAtomic } from "./ghread.js";
 import {
   parseRouteRecord,
   routeChangeText,
@@ -175,9 +176,7 @@ export function filePolicyStore(path: string): PolicyStore {
     save: (state) => {
       try {
         mkdirSync(dirname(path), { recursive: true });
-        const tmp = `${path}.tmp`;
-        writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`);
-        renameSync(tmp, path);
+        writePrivateAtomic(path, `${JSON.stringify(state, null, 2)}\n`);
       } catch {
         /* the cooldown is a courtesy, not a correctness property */
       }
@@ -540,6 +539,12 @@ function nameStamp(iso: string): string {
   return iso.replace(/[^0-9A-Za-z-]/g, "-");
 }
 
+/** The one alert file name every bridge uses: `<stamp>-<cause>[-<pr>].json`,
+ * the stamp being the moment (an ISO instant) the file speaks for. */
+function alertFileName(iso: string, cause: string, pr: number | null = null): string {
+  return `${nameStamp(iso)}-${cause}${pr === null ? "" : `-${pr}`}.json`;
+}
+
 // ---- a model credential the daemon saw refused → the same alert pipeline ----
 
 /** The cause a refused model credential is filed under — by the bridge below,
@@ -569,7 +574,7 @@ export function maybeWritePiAuthAlert(
   if (mem.lastWritten === flag.last_at) return undefined;
   // Stale flags (e.g. a TUI opening hours later) are history, not an alert.
   if (now().getTime() - new Date(flag.last_at).getTime() > AUTH_FLAG_FRESH_MS) return undefined;
-  const name = `${now().toISOString().replace(/[:.]/g, "-")}-${PI_AUTH_CAUSE}.json`;
+  const name = alertFileName(now().toISOString(), PI_AUTH_CAUSE);
   publishAlert(alertsDir, name, {
     tier: "alert",
     cause: PI_AUTH_CAUSE,
@@ -623,7 +628,7 @@ export function maybeWriteMemoryAlert(
   if (mem.lastWritten === key) return undefined;
   const auth = memory.state === "auth_failed";
   const cause = auth ? MEMORY_AUTH_CAUSE : MEMORY_DOWN_CAUSE;
-  const name = `${now().toISOString().replace(/[:.]/g, "-")}-${cause}.json`;
+  const name = alertFileName(now().toISOString(), cause);
   // A refused credential costs what that credential is used for (the wake's
   // own words); a block that names none cannot say what is lost.
   const effects = auth ? refusedCredentialEffects(refusedCredentials(memory.credentials)) : [];
@@ -682,7 +687,7 @@ export function maybeWriteCurationAlert(
   if (mem.lastWritten === key) return undefined;
   const missing = c.state === "missing";
   const cause = missing ? CURATION_MISSING_CAUSE : LESSONS_NOT_PERSISTED_CAUSE;
-  const name = `${now().toISOString().replace(/[:.]/g, "-")}-${cause}.json`;
+  const name = alertFileName(now().toISOString(), cause);
   publishAlert(alertsDir, name, {
     tier: "alert",
     cause,
@@ -743,7 +748,7 @@ export function maybeWriteWorkerCrashAlerts(
     body: string,
   ): void => {
     if (mem.written.has(key)) return;
-    const name = `${nameStamp(began ?? now().toISOString())}-${cause}${pr === null ? "" : `-${pr}`}.json`;
+    const name = alertFileName(began ?? now().toISOString(), cause, pr);
     const record = { tier: "alert", cause, pr, title, body, ts: now().toISOString() };
     const published = publishAlertOnce(alertsDir, name, record);
     mem.written.add(key);
@@ -761,7 +766,9 @@ export function maybeWriteWorkerCrashAlerts(
       `${crash.failures} consecutive worker failures; no worker starts for it until rerun-round or restart-session. Last error: ${crash.last_error ?? "unknown"}`,
     );
   }
-  if (snapshot.draining && snapshot.draining_reason === "worker_failures")
+  if (snapshot.draining && snapshot.draining_reason === "worker_failures") {
+    const lim = DEFAULT_BREAKER_LIMITS;
+    const drainTrip = `Workers failed on ${lim.drainAfterPrs} PRs within ${lim.windowMs / 60_000} minutes with no success,`;
     write(
       `drain@${snapshot.draining_since ?? ""}`,
       snapshot.draining_since || undefined,
@@ -769,9 +776,10 @@ export function maybeWriteWorkerCrashAlerts(
       null,
       "workers failing on several PRs: the bot is draining",
       snapshot.draining_until
-        ? `Workers failed on three PRs within 15 minutes with no success, so the bot drains: no round, answer or debug worker starts. It lifts itself at ${snapshot.draining_until} and the queue retries; if workers fail again it drains again, each time waiting twice as long (up to ${DEFAULT_BREAKER_LIMITS.healMaxMs / 3_600_000} h). Run drain off to retry now.`
-        : "Workers failed on three PRs within 15 minutes with no success, so the bot drains: no round, answer or debug worker starts. Fix the cause, then run drain off.",
+        ? `${drainTrip} so the bot drains: no round, answer or debug worker starts. It lifts itself at ${snapshot.draining_until} and the queue retries; if workers fail again it drains again, each time waiting twice as long (up to ${DEFAULT_BREAKER_LIMITS.healMaxMs / 3_600_000} h). Run drain off to retry now.`
+        : `${drainTrip} so the bot drains: no round, answer or debug worker starts. Fix the cause, then run drain off.`,
     );
+  }
   return names;
 }
 
@@ -813,7 +821,7 @@ export function maybeWriteModelRouteAlert(
     mem.last = route;
     return undefined;
   }
-  const name = `${now().toISOString().replace(/[:.]/g, "-")}-model-route-changed.json`;
+  const name = alertFileName(now().toISOString(), MODEL_ROUTE_CAUSE);
   publishAlert(alertsDir, name, {
     tier: "alert",
     cause: MODEL_ROUTE_CAUSE,

@@ -385,6 +385,13 @@ export const WINDOW_LABELS: Array<{ key: MetricsWindowKey; label: string; hotkey
   { key: "all", label: "all", hotkey: "a" },
 ];
 
+/** The key of the window a label names (`7d`, `30d`, `all`) — how the
+ * companion's `metrics` action reaches the switcher above; undefined for a
+ * label that is no window. */
+export function windowKeyForLabel(label: string): MetricsWindowKey | undefined {
+  return WINDOW_LABELS.find((w) => w.label === label)?.key;
+}
+
 export type MetricsAction = { t: "window"; window: MetricsWindowKey };
 
 export interface MetricsView {

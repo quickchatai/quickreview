@@ -14,7 +14,7 @@ import type { TuiDriver } from "./actions.js";
 import { App } from "./app.js";
 import { deployHost, powerActionFor, type DeployState } from "./deploytab.js";
 import type { LearningTabs } from "./learning.js";
-import type { MetricsView } from "./metricstab.js";
+import { windowKeyForLabel, type MetricsView } from "./metricstab.js";
 import { ensureSshMaster } from "./connect.js";
 import { MOUSE_OFF, MOUSE_ON } from "./mouse.js";
 import { isFreshHealth } from "./poll.js";
@@ -266,7 +266,7 @@ export function buildTuiDriver(
       prep();
       app.tab = "metrics";
       metricsView.drill = undefined;
-      metricsView.window = w === "7d" ? "d7" : w === "30d" ? "d30" : "all";
+      metricsView.window = windowKeyForLabel(w) ?? "all";
       metricsView.scroll = 0;
       app.repaint();
     },
