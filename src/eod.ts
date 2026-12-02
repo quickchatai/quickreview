@@ -214,6 +214,34 @@ export function nextEodFire(now: Date, timeHHMM: string, timeZone: string): Date
   return candidate;
 }
 
+/**
+ * The latest instant at or before `now` whose wall clock in `timeZone` reads
+ * `timeHHMM` — the last EOD hour that has already come. Pure, the mirror of
+ * `nextEodFire`.
+ */
+export function previousEodFire(now: Date, timeHHMM: string, timeZone: string): Date {
+  const { hour, minute } = parseHHMM(timeHHMM);
+  const today = zonedParts(now, timeZone);
+  const candidate = localWallClockToInstant(
+    today.year,
+    today.month,
+    today.day,
+    hour,
+    minute,
+    timeZone,
+  );
+  if (candidate.getTime() <= now.getTime()) return candidate;
+  const prev = new Date(Date.UTC(today.year, today.month - 1, today.day) - DAY_MS);
+  return localWallClockToInstant(
+    prev.getUTCFullYear(),
+    prev.getUTCMonth() + 1,
+    prev.getUTCDate(),
+    hour,
+    minute,
+    timeZone,
+  );
+}
+
 /** The headings of the sections the daemon renders after the seed. The
  * frozen eod-sweep seed sends the curator to "Outcomes to curate" by name, so
  * a rename here contradicts the seed — tests/eod-seed-coherence.test.ts holds
@@ -366,8 +394,15 @@ export interface EodTimerDeps {
   onHeld?: (date: string, why: EodHoldReason) => void;
   /** Where the owed days — deferred, or firing and not yet settled — survive
    * a restart (wire.ts: state.db). Without it they live as long as this
-   * timer. */
-  deferred?: { load(): string[]; save(dates: string[]): void };
+   * timer. `lastOwed` is the newest day the store ever held: every day whose
+   * hour a running timer reached is owed first, so a boot finding the last
+   * passed hour's day newer than it knows that no daemon was running at that
+   * hour (a restart spanning it) and owes the day. Without `lastOwed`, or
+   * when it answers null (no day was ever owed), a boot owes nothing. */
+  deferred?: { load(): string[]; save(dates: string[]): void; lastOwed?(): string | null };
+  /** A boot owed the last passed hour's day because no daemon was running
+   * at that hour; it fires like a deferred day. */
+  onMissed?: (date: string) => void;
   /** `deferred` threw: on `load` (`dates` null — what was owed is unknown) or
    * on `save` (the set it was writing). Scheduling carries on in memory; only
    * a restart could lose or repeat those days. */
@@ -446,7 +481,9 @@ function safely(fn: () => void): void {
  * that fails is retried (`retryBackoffMs`) before `onInjectFailed` says the
  * day's curation did not happen; every firing day — its own hour's or a
  * deferred one — sits in the persisted set until its fire has finished, so a
- * restart mid-retry fires it again rather than never.
+ * restart mid-retry fires it again rather than never. And a restart spanning
+ * the hour (no daemon running when it came) owes that day at the next boot
+ * (`deferred.lastOwed`), so it fires late rather than never.
  */
 export function startEodTimer(deps: EodTimerDeps): EodTimer {
   const now = deps.now ?? (() => new Date());
@@ -649,7 +686,30 @@ export function startEodTimer(deps: EodTimerDeps): EodTimer {
     void fireSettled(date).then((outcome) => settle(date, outcome));
   };
 
+  /** The day whose hour passed while no timer ran: the last passed hour's
+   * day, when it is newer than every day ever owed. Only that one day,
+   * never a backlog of a long outage. */
+  const catchUp = (): void => {
+    let last: string | null;
+    try {
+      if (!deps.deferred?.lastOwed) return;
+      last = deps.deferred.lastOwed();
+    } catch (err) {
+      safely(() => deps.onDeferredStoreFailed?.("load", null, err));
+      return;
+    }
+    if (last === null) return;
+    const missed = zoneDateString(
+      previousEodFire(now(), deps.timeHHMM, deps.timeZone),
+      deps.timeZone,
+    );
+    if (missed <= last || deferred.includes(missed)) return;
+    owe(missed);
+    safely(() => deps.onMissed?.(missed));
+  };
+
   arm();
+  catchUp();
   // A day a drain deferred before a restart still fires once it lifts.
   armPoll();
   return {

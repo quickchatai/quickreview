@@ -1840,7 +1840,7 @@ describe("the two S2 wake kinds", () => {
 function eodHarness(opts: {
   draining: () => boolean;
   inject?: (m: string, date: string) => Promise<void>;
-  deferred?: { load(): string[]; save(d: string[]): void };
+  deferred?: { load(): string[]; save(d: string[]): void; lastOwed?(): string | null };
   clock: { now: Date };
   sweepInFlight?: () => boolean;
   retryBackoffMs?: readonly number[];
@@ -1915,6 +1915,36 @@ describe("a drain DEFERS the EOD sweep — it fires once the drain lifts", () =>
     // No poll left armed: it fires once.
     expect(h.timers.filter((t) => !t.cleared && t.ms === EOD_DEFAULTS.deferPollMs)).toHaveLength(0);
     h.timer.stop();
+    s.close();
+  });
+
+  // MUTATION: make eodLastOwedDate answer only the LATEST eod_deferred row
+  // (empty once a day settles) — the mark is lost with every settled sweep
+  // and the restart below owes nothing.
+  it("a restart spanning the hour: the store's last owed day makes the next boot owe it", async () => {
+    const s = new StateStore(":memory:");
+    const store = {
+      load: () => s.eodDeferredDates(),
+      save: (d: string[]) => s.recordEodDeferred(d),
+      lastOwed: () => s.eodLastOwedDate(),
+    };
+    // The old daemon was there for 08-24's hour: owed, fired, settled.
+    const clock = { now: new Date("2026-08-24T15:00:00Z") };
+    const before = eodHarness({ draining: () => false, clock, deferred: store });
+    clock.now = new Date("2026-08-24T16:00:00Z");
+    await before.fire(); // the daily timer
+    expect(before.injected).toEqual(["sweep 2026-08-24"]);
+    expect(s.eodDeferredDates()).toEqual([]);
+    expect(s.eodLastOwedDate()).toBe("2026-08-24");
+    before.timer.stop(); // the deploy stops it at 17:55 on 08-25…
+    // …and the new daemon boots at 18:05: 08-25's hour came with no daemon up.
+    clock.now = new Date("2026-08-25T16:05:00Z");
+    const after = eodHarness({ draining: () => false, clock, deferred: store });
+    expect(after.timer.deferredDates()).toEqual(["2026-08-25"]);
+    await after.fire(EOD_DEFAULTS.deferPollMs);
+    expect(after.injected).toEqual(["sweep 2026-08-25"]);
+    expect(s.eodDeferredDates()).toEqual([]);
+    after.timer.stop();
     s.close();
   });
 

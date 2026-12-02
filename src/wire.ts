@@ -2018,6 +2018,13 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
         deferred: {
           load: () => d.store.eodDeferredDates(),
           save: (dates) => d.store.recordEodDeferred(dates),
+          lastOwed: () => d.store.eodLastOwedDate(),
+        },
+        // A restart spanning the EOD hour: no daemon was there for it, so
+        // this boot owes the day, and it fires like a deferred one.
+        onMissed: (date) => {
+          d.store.logEvent("eod_missed_while_down", null, { date });
+          log(`EOD sweep for ${date} owed — no daemon was running at its hour; it fires now`);
         },
         onDeferredStoreFailed: (op, dates, err) =>
           log(

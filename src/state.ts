@@ -7736,6 +7736,31 @@ export class StateStore {
     this.logEvent("eod_deferred", null, { dates: [...new Set(dates)].sort() });
   }
 
+  /** The newest ops day any `eod_deferred` record ever held, or null when
+   * none did. Every day whose hour a running EOD timer reached is owed — and
+   * so recorded — before it fires, so this is the last hour a daemon was
+   * there for: the boot catch-up's mark (eod.ts `deferred.lastOwed`). A row
+   * that cannot be read names no day. */
+  eodLastOwedDate(): string | null {
+    const rows = this.db
+      .prepare("SELECT payload FROM events WHERE kind = 'eod_deferred'")
+      .all() as Array<{ payload: string | null }>;
+    let last: string | null = null;
+    for (const row of rows) {
+      let dates: unknown;
+      try {
+        dates = (JSON.parse(row.payload ?? "null") as { dates?: unknown } | null)?.dates;
+      } catch {
+        continue;
+      }
+      if (!Array.isArray(dates)) continue;
+      for (const d of dates)
+        if (typeof d === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d) && (last === null || d > last))
+          last = d;
+    }
+    return last;
+  }
+
   // ---- overseer heartbeat -----------------------------------------------
 
   /** Record that the daily heartbeat fired for `date` (local "YYYY-MM-DD"). */
