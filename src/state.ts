@@ -8238,7 +8238,9 @@ export class StateStore {
   /**
    * Requeues of one mode that only a finished round's evidence can raise
    * (`round_self_requeued` with mode `posting_unconfirmed`: its review never
-   * reached GitHub; or `required_pass_missing`: a required pass failed) at a
+   * reached GitHub; `required_pass_missing`: a required pass failed; or the
+   * infrastructure stage `passes_incomplete`, stamped `persistent_stage`: the
+   * round's passes never all finished) at a
    * head, since the last verdict applied there. A planned fanout does NOT
    * start a fresh count, as it does for `selfRequeueSpend`: a replacement
    * that starts its passes has not shown that posting, or the provider that
@@ -8249,7 +8251,7 @@ export class StateStore {
   persistentRequeueCount(
     pr: number,
     headSha: string,
-    mode: "posting_unconfirmed" | "required_pass_missing",
+    mode: "posting_unconfirmed" | "required_pass_missing" | "passes_incomplete",
   ): number {
     const rows = this.db
       .prepare(
@@ -8262,7 +8264,12 @@ export class StateStore {
     for (const row of rows) {
       if (readStringField(row.payload, "head_sha") !== headSha) continue;
       if (row.kind === "verdict_applied") count = 0;
-      else if (readStringField(row.payload, "mode") === mode) count += 1;
+      else if (
+        mode === "passes_incomplete"
+          ? readStringField(row.payload, "persistent_stage") === mode
+          : readStringField(row.payload, "mode") === mode
+      )
+        count += 1;
     }
     return count;
   }
@@ -9429,6 +9436,7 @@ export function buildStatusSnapshot(
       (row) => [row.pr, row],
     ),
   );
+  const headByPr = new Map(store.allPrs().map((p) => [p.number, p.head_sha]));
   const retrySpend = store.db.prepare(
     "SELECT ts, payload FROM events WHERE pr = ? AND kind = 'approval_retry_dispatched' ORDER BY id DESC LIMIT 1",
   );
@@ -9438,7 +9446,7 @@ export function buildStatusSnapshot(
     const running = runningByPr.get(pr);
     // A retry round whose APPROVE is confirmed posted owes nothing any more,
     // though it keeps running while its verdict and ledger are written.
-    if (!running || (running.posted_event ?? "").toUpperCase() === "APPROVE") return null;
+    if (running && (running.posted_event ?? "").toUpperCase() === "APPROVE") return null;
     const spend = retrySpend.get(pr) as { ts: string; payload: string | null } | undefined;
     if (!spend?.payload) return null;
     try {
@@ -9447,12 +9455,34 @@ export function buildStatusSnapshot(
         head_sha?: unknown;
         ci_state?: unknown;
       };
-      if (p.round_id !== running.id || typeof p.head_sha !== "string") return null;
+      if (typeof p.head_sha !== "string") return null;
+      if (running) {
+        if (p.round_id !== running.id) return null;
+        return {
+          head_sha: p.head_sha,
+          ci_state: typeof p.ci_state === "string" ? p.ci_state : null,
+          since: spend.ts,
+          retry_round: running.round_no,
+        };
+      }
+      // No round runs: the retry round ended without deciding anything
+      // (cancelled, or held failed) and the PR waits to be redispatched, which
+      // restores the mark (dispatch.ts `restoreInterruptedApprovalRetry`). GitHub
+      // still holds only the withheld review's COMMENT, so the approval is
+      // still owed — never shown as an ordinary APPROVE.
+      const head = headByPr.get(pr);
+      if (head !== p.head_sha || typeof p.round_id !== "number") return null;
+      const round = store.roundsFor(pr).find((r) => r.id === p.round_id);
+      if (!round || round.status === "running" || round.status === "done") return null;
+      if (round.status === "cancelled" && round.cancel_cause === "no_new_evidence") return null;
+      if (round.posted_event || round.gh_review_id !== null) return null;
+      if (store.hasLaterRound(pr, round.round_no)) return null;
+      const mark = store.reviewedHead(pr);
+      if (mark && mark.reviewed_at >= round.started_at) return null;
       return {
         head_sha: p.head_sha,
         ci_state: typeof p.ci_state === "string" ? p.ci_state : null,
         since: spend.ts,
-        retry_round: running.round_no,
       };
     } catch {
       return null;

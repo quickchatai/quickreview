@@ -2528,14 +2528,18 @@ async function dispatchUnlocked(deps: DispatchDeps): Promise<RoundOrder[]> {
       // trigger, so it is owed as successor work, exactly as a push during
       // the running round is.
       const handedOff = store.getPr(row.number);
+      const movedDuringHandoff = handedOff ? headMovedOff(handedOff, row, order.head_sha) : null;
+      // The row takes the head the round reviews, unless a push moved it
+      // since the queue snapshot: a row left at an older queued head would
+      // read, when the verdict lands, as a head that advanced mid-round, and
+      // settlement would owe a successor review of a head the PR no longer has.
       applyEvent(
         store,
         row.number,
         { type: "dispatched" },
-        {},
+        handedOff && movedDuringHandoff === null ? { head_sha: order.head_sha } : {},
         { botLogin: botAccountLogin(cfg.github), now },
       );
-      const movedDuringHandoff = handedOff ? headMovedOff(handedOff, row, order.head_sha) : null;
       if (movedDuringHandoff !== null)
         store.recordSuccessor({
           pr: row.number,

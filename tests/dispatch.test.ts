@@ -3410,6 +3410,36 @@ describe("the worktree is prepared at the head GitHub just reported", () => {
   );
 });
 
+describe("the row names the head the round reviews", () => {
+  // MUTATION: apply `dispatched` with no head — the row keeps the older queued
+  // head, and the verdict's settlement owes a successor for a head the PR left.
+  it(
+    "a round dispatched at a fresher fetched head leaves the row at that head",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      queue(305, "2026-08-13T09:00:00Z", { head: "a".repeat(40) });
+      const reporting = new Reporting();
+      reporting.heads.set(305, "b".repeat(40));
+      const { hooks } = recordingHooks();
+
+      await dispatchOnce({
+        cfg: baseCfg,
+        store,
+        adapter: reporting,
+        hooks,
+        prepareWorktree: async (_pr, baseRef, expectedHead) => ({
+          head_sha: expectedHead,
+          base_ref: baseRef,
+          base_sha: "b",
+          merge_base: "m",
+        }),
+      });
+
+      expect(store.getPr(305)).toMatchObject({ state: "reviewing", head_sha: "b".repeat(40) });
+    },
+  );
+});
+
 describe("the files list must describe the prepared head", () => {
   // MUTATION: drop the head re-read after listPrFiles — a push landing after
   // the fetch has the plan, the migration gate and the pre-check describe the
