@@ -50,11 +50,8 @@ export const CONTEXT_PACK_FILE = "context-pack.md";
  * the token budget into a character cap. */
 export const CHARS_PER_TOKEN = 4;
 
-/** Test files whose full text never rides the pack — beside the shared
- * `isTestFile` (which adds fixtures and conftest), the pack's own spelling,
- * an RSpec-style `spec/` tree included. */
-const TEST_PATH_RE =
-  /(^|\/)(tests?|__tests__|spec)\/|(^|\/)test_[^/]*$|_test\.[a-z]+$|\.(test|spec)\.[a-z]+$/i;
+/** An RSpec-style `spec/` tree: the one test spelling `isTestFile` lacks. */
+const TEST_PATH_RE = /(^|\/)spec\//i;
 /** Lockfiles, minified/binary assets, numbered migrations, and generated or
  * vendored trees. */
 const LOCK_OR_GENERATED_RE =
