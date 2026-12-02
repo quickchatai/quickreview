@@ -2,8 +2,8 @@
 //
 // The companion boundary is partly structural: no GitHub
 // WRITE credential (its token is read-only), no App key, no gh binary in the
-// image. It does hold the owner's full ssh to the VM and may deploy, and this
-// guard cannot see inside a remote shell. Three
+// image, no ssh agent, no ~/.ssh and no docker.sock (docs/host-wrapper.md). This
+// guard cannot see inside a shell command string. Three
 // bright lines would otherwise be held by PROMPT alone; this extension turns
 // them into tool_call vetoes the model cannot talk itself past:
 //
