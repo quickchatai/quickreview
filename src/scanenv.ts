@@ -7,7 +7,7 @@ import { spawnSync } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { join } from "node:path";
 import { loadConfig, sandboxRoot, type CompanionConfig } from "./config.js";
-import { repoScanHome, stateHome } from "./install.js";
+import { namedStateHome, repoScanHome, stateHome } from "./install.js";
 import { IN_COMPANION_ENV } from "./tui/companion.js";
 import { SCAN_TRANSCRIPTS_DIR } from "@quickchatai/pi-quickreview/src/scan/scanrun.js";
 
@@ -93,7 +93,10 @@ export function scanEnv(
   const own = (repo: string): NodeJS.ProcessEnv => ({
     ...out,
     QCR_REVIEWED_REPO: repo,
-    ...(env.QCR_STATE_HOME?.trim() ? {} : { QCR_STATE_HOME: repoScanHome(env, repo) }),
+    // A state home the person named, as the locator reads it: a relative
+    // QCR_STATE_HOME names none, and would otherwise put every repo's scan in
+    // the one global home the locator falls back to.
+    ...(namedStateHome(env) !== undefined ? {} : { QCR_STATE_HOME: repoScanHome(env, repo) }),
   });
   const top = env[IN_COMPANION_ENV]?.trim() ? null : here();
   if (top !== null) {

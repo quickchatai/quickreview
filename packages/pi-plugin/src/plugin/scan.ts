@@ -35,7 +35,13 @@
 import { appendFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { assetRoot } from "../assetroot.js";
-import { homeProfileLookup, loadOneShotConfig, repoScanHome, stateHome } from "../homes.js";
+import {
+  homeProfileLookup,
+  loadOneShotConfig,
+  namedStateHome,
+  repoScanHome,
+  stateHome,
+} from "../homes.js";
 import { refusalText, type ModelChoice, type RouteInput } from "../modelroute.js";
 import { isPinned, splitModelSpec, stripPins, tierSpec, type CoreConfig } from "../reviewconfig.js";
 import { PASS_TIER_ORDER, type PassTier } from "../types.js";
@@ -188,9 +194,10 @@ export function parseScanCommand(
 export { repoScanHome };
 
 /** Where this repo's scan keeps its state: `QCR_STATE_HOME` when the person
- * set one, else the repo's own home under the qcr state home. */
+ * named one (as the locator reads it: a relative value names none), else the
+ * repo's own home under the qcr state home. */
 export function scanStateHome(host: Pick<PluginHost, "env" | "cwd">): string {
-  return host.env["QCR_STATE_HOME"]?.trim()
+  return namedStateHome(host.env) !== undefined
     ? stateHome(host.env)
     : repoScanHome(host.env, host.cwd);
 }

@@ -93,6 +93,7 @@ import {
   guidedScanLine,
   parseScanCommand,
   PLUGIN_SCAN_VERBS,
+  repoScanHome,
   runScanCommand,
   SCAN_COMMAND_USAGE,
   scanStateHome,
@@ -2084,6 +2085,19 @@ function recordingRunner(): Runner & { asked: string[] } {
 // real engine runs over a scratch repo and a temp state home; only the case
 // runner, the model's side, is fake.
 describe("/qcr-scan (the plugin's own engine)", () => {
+  // The locator ignores a relative QCR_STATE_HOME (it would resolve against
+  // whatever the cwd is), so it names no state home and the repo keeps its own.
+  // MUTATION: test `host.env["QCR_STATE_HOME"]?.trim()` again in scanStateHome
+  // — the scan lands in the shared global home and this fails.
+  it("a relative QCR_STATE_HOME names no state home: the repo's own is kept", () => {
+    const env = { HOME: "/home/u", XDG_STATE_HOME: "/home/u/.state" };
+    const cwd = "/work/repo";
+    expect(scanStateHome({ env: { ...env, QCR_STATE_HOME: "rel/state" }, cwd })).toBe(
+      repoScanHome(env, cwd),
+    );
+    expect(scanStateHome({ env: { ...env, QCR_STATE_HOME: "/mine" }, cwd })).toBe("/mine");
+  });
+
   // The cases are held until the command has returned: the return comes
   // before any finding. MUTATION: make runScanCommand await the run before
   // it returns — the command is still pending when the race settles, and

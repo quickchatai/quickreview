@@ -1577,6 +1577,16 @@ describe("the driver inside the sandbox", () => {
     // a state home the person named is kept
     const named = scanEnv({ ...host, QCR_STATE_HOME: "/mine" }, "/reviewed-repo", noConfig, here);
     expect(named.QCR_STATE_HOME).toBe("/mine");
+    // a relative one names nothing (the locator ignores it): the repo's own
+    // MUTATION: test `env.QCR_STATE_HOME?.trim()` again in scanEnv's `own` —
+    // this fails.
+    const relative = scanEnv(
+      { ...host, QCR_STATE_HOME: "rel/state" },
+      "/reviewed-repo",
+      noConfig,
+      here,
+    );
+    expect(relative.QCR_STATE_HOME).toBe(repoScanHome(host, top));
     // a checkout the env names wins, over the global home
     const set = scanEnv(
       { ...host, QCR_REVIEWED_REPO: "/host/app" },
