@@ -43,9 +43,11 @@ import {
   BOT_RETRY,
   EXIT,
   continuationText,
+  jsonlAnswered,
   jsonlHasMarker,
   parseWorkerArgs,
   runBotWorker,
+  wakeContinuationText,
   wakeMarker,
   workerRoute,
   type WorkerDeps,
@@ -724,6 +726,84 @@ describe("held wakes", () => {
     expect(after).toBe(taken);
   });
 
+  // MUTATION: ack a batch whose marker is in the JSONL without checking
+  // jsonlAnswered (the old `if (!hasMarker) deliver; ack`) — the reply the dead
+  // worker never finished is acked unanswered, and this fails.
+  it("a batch an earlier worker delivered and died before the reply was finished is continued, then acked", async () => {
+    // Round one takes w1 and the daemon goes away while the model answers it.
+    daemon.wakes.push([{ id: "w1", message: "AUTHOR REPLY one\n" }]);
+    const dies: Step = async () => {
+      await daemon.stop();
+      await new Promise((r) => setTimeout(r, 200));
+      return fauxAssistantMessage("never read");
+    };
+    const first = await round("ORDER ONE\n", script([say("one"), dies]), {}, "cmd-a");
+    expect(first.code).toBe(EXIT.lost);
+    expect(daemon.acked).toEqual([]);
+    const file = newestSessionFile(world.sessionDir)!;
+    expect(jsonlHasMarker(file, wakeMarker("w1"))).toBe(true);
+    expect(jsonlAnswered(file, wakeMarker("w1"))).toBe(false);
+
+    // The next worker is handed w1 again: it is not sent twice, it is finished.
+    await daemon.start();
+    daemon.wakes.push([{ id: "w1", message: "AUTHOR REPLY one\n" }]);
+    const again = await round(
+      "ORDER TWO\n",
+      script([say("two"), say("the reply to the author, finished")]),
+      {},
+      "cmd-b",
+    );
+    expect(again.code).toBe(EXIT.ok);
+    expect(daemon.acked).toEqual(["w1"]);
+    const text = readFileSync(file, "utf8");
+    expect(text.split("AUTHOR REPLY one").length - 1).toBe(1);
+    const at = (needle: string): number => text.indexOf(needle);
+    const told = wakeContinuationText(wakeMarker("w1")).split("\n")[0]!;
+    expect(at("ORDER TWO")).toBeLessThan(at(told));
+    expect(at(told)).toBeLessThan(at("the reply to the author, finished"));
+    expect(jsonlAnswered(file, wakeMarker("w1"))).toBe(true);
+  });
+
+  it("a reply is finished only by an assistant message that ends the turn, before any other message", () => {
+    const mark = wakeMarker("w9");
+    const user = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
+    const said = (stopReason: string) => ({
+      role: "assistant",
+      content: [{ type: "text", text: "x" }],
+      stopReason,
+    });
+    const file = join(world.dir, "answered.jsonl");
+    const write = (...messages: object[]): string => {
+      writeFileSync(
+        file,
+        [{ type: "session", id: "s" }, ...messages.map((message) => ({ type: "message", message }))]
+          .map((e) => JSON.stringify(e))
+          .join("\n") + "\n",
+      );
+      return file;
+    };
+    // tool calls on the way, then a closing answer
+    expect(jsonlAnswered(write(user(`hi ${mark}`), said("toolUse"), said("stop")), mark)).toBe(
+      true,
+    );
+    // received, and the turn ended in an error or an abort, or not at all
+    expect(jsonlAnswered(write(user(`hi ${mark}`), said("error")), mark)).toBe(false);
+    expect(jsonlAnswered(write(user(`hi ${mark}`), said("aborted")), mark)).toBe(false);
+    expect(jsonlAnswered(write(user(`hi ${mark}`), said("toolUse")), mark)).toBe(false);
+    // the next message's answer is not this one's
+    expect(jsonlAnswered(write(user(`hi ${mark}`), user("ORDER"), said("stop")), mark)).toBe(false);
+    // a later continuation under the same mark is what counts
+    expect(
+      jsonlAnswered(write(user(`hi ${mark}`), said("stop"), user(`finish ${mark}`)), mark),
+    ).toBe(false);
+    // an answered message stays answered past later turns
+    expect(
+      jsonlAnswered(write(user(`hi ${mark}`), said("stop"), user("ORDER"), said("stop")), mark),
+    ).toBe(true);
+    expect(jsonlAnswered(write(user("no mark"), said("stop")), mark)).toBe(false);
+    expect(jsonlAnswered(join(world.dir, "missing.jsonl"), mark)).toBe(false);
+  });
+
   it("a daemon that drops while wakes.take is in flight is a lost daemon, not a failed turn", async () => {
     daemon.onTake = async () => {
       // stop() hangs up every connection before it returns, so the reply that follows
@@ -740,6 +820,61 @@ describe("held wakes", () => {
     const { code } = await round("ORDER\n", script([say("ok")]));
     expect(code).toBe(EXIT.ok);
     expect(daemon.acked).toEqual([]);
+  });
+});
+
+describe("a wake outside a round", () => {
+  // MUTATION: append engineLensSection to a command with no round (drop the
+  // `round_no === null` branch in runBotWorker) — the wake is told to launch the
+  // planned rows of round 0's task directory, and this fails.
+  it("is sent as the message alone: no lens section and no wave for a round that does not exist", async () => {
+    expect((await round("ORDER ONE\n", script([say("one")]), {}, "cmd-r1")).code).toBe(EXIT.ok);
+    // Even a task directory where round 0's would be starts nothing.
+    writeTasks(world, 0, ["pass-a"]);
+    const { code, id, spec } = await round(
+      "AUTHOR REPLY on the lock order\n",
+      script([say("answered the author")]),
+      { round_no: null, planned_wave: true },
+      "cmd-w",
+    );
+    expect(code).toBe(EXIT.ok);
+    expect(daemon.progress("wave_started")).toEqual([]);
+    const text = readFileSync(newestSessionFile(world.sessionDir)!, "utf8");
+    const wake = text.slice(text.indexOf("AUTHOR REPLY on the lock order"));
+    expect(wake).not.toContain("ENGINE LENS ROUTE");
+    expect(wake).not.toContain("lens_wave");
+    expect(wake).not.toContain("round-0-passes");
+    expect(wake).toContain(sessionCommandMarker(id, spec.payload_sha256));
+    expect(wake).toContain("answered the author");
+  });
+
+  // MUTATION: continue a command with no round with continuationText — the wake
+  // is told a round order stopped and to relaunch its lenses, and this fails.
+  it("a wake whose worker died is continued as a wake, never as a round", async () => {
+    expect((await round("ORDER ONE\n", script([say("one")]), {}, "cmd-r1")).code).toBe(EXIT.ok);
+    const dies: Step = async () => {
+      await daemon.stop();
+      await new Promise((r) => setTimeout(r, 200));
+      return fauxAssistantMessage("never read");
+    };
+    const first = await round(
+      "AUTHOR REPLY on the lock order\n",
+      script([dies]),
+      { round_no: null },
+      "cmd-w",
+    );
+    expect(first.code).toBe(EXIT.lost);
+    await daemon.start();
+    daemon.events.length = 0;
+    daemon.command(first.spec);
+    dispatching(faux, script([say("answered the author")]));
+    expect(await work("cmd-w")).toBe(EXIT.ok);
+    expect(daemon.of("ready")[0]!.body).toMatchObject({ resumed: true, continued: true });
+    const text = readFileSync(newestSessionFile(world.sessionDir)!, "utf8");
+    const marker = sessionCommandMarker("cmd-w", first.spec.payload_sha256);
+    expect(text).toContain(wakeContinuationText(marker).split("\n")[0]!);
+    expect(text).not.toContain(continuationText(marker).split("\n")[0]!);
+    expect(text.split("AUTHOR REPLY on the lock order").length - 1).toBe(1);
   });
 });
 
