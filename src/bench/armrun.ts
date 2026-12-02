@@ -9,6 +9,7 @@ import { CASE_FILES } from "./artifacts.js";
 import { existsSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { readJsonObject } from "./publication.js";
+import { AuthExpiring } from "./auth.js";
 import { safeId, type BenchCase, type PrefetchMeta } from "./aacr.js";
 import type { ExecOptions, ExecResult } from "./exec.js";
 import {
@@ -226,4 +227,71 @@ export async function checkMergeBase(
 export function caseWarningsSection(cases: readonly CaseDiagnostics[]): string[] {
   const lines = caseWarningLines(cases);
   return lines.length ? ["", "## Warnings (case errors)", "", ...lines] : [];
+}
+
+/** The sequential case loop the OpenCode, pi-review, PR-Agent and Claude Code
+ * arms share: resume admission (a prior ok summary is kept unless `reuse`
+ * refuses it), the auth refresh whose expiry stops the whole run, the prepared
+ * metrics drop, the missing-prefetch record, and the review. One policy
+ * change is made here, not in four loops. */
+export async function runArmCases<S extends { status: string }>(o: {
+  cases: readonly BenchCase[];
+  resume: boolean;
+  /** The arm's label in log lines ("opencode", "claude", ...). */
+  arm: string;
+  log: (line: string) => void;
+  readPrior: (c: BenchCase) => S | null | undefined;
+  /** False when a prior ok summary must be reviewed again (it logs why). */
+  reuse?: (c: BenchCase, prior: S) => boolean;
+  /** Re-take the refresh-disabled login before a case; throws AuthExpiring to
+   * stop the run. Omitted for an arm with no bridge login. */
+  syncAuth?: () => void;
+  beforeReview: () => void;
+  readMeta: (c: BenchCase) => PrefetchMeta;
+  unprefetched: (c: BenchCase, error: string) => S;
+  review: (c: BenchCase, meta: PrefetchMeta) => Promise<S>;
+  /** After a review: a message ends the run early (an arm that learns its
+   * login is dead from the case's own outcome). */
+  stopAfter?: (s: S) => string | null;
+}): Promise<{ summaries: S[]; stopped: string | null }> {
+  const summaries: S[] = [];
+  let stopped: string | null = null;
+  for (const c of o.cases) {
+    const prior = o.readPrior(c);
+    // (a prior summary here carries this run's fingerprint — the others went earlier)
+    if (o.resume && prior && prior.status === "ok") {
+      if (o.reuse === undefined || o.reuse(c, prior)) {
+        o.log(`${o.arm}: ${c.instance_id} already done — skipped (--resume)`);
+        summaries.push(prior);
+        continue;
+      }
+    }
+    try {
+      o.syncAuth?.();
+    } catch (err) {
+      if (!(err instanceof AuthExpiring)) throw err;
+      stopped = err.message;
+      o.log(`${o.arm}: STOPPED — ${err.message}`);
+      break;
+    }
+    o.beforeReview();
+    let meta: PrefetchMeta;
+    try {
+      meta = o.readMeta(c);
+    } catch (err) {
+      const error = String(err instanceof Error ? err.message : err);
+      o.log(error);
+      summaries.push(o.unprefetched(c, error));
+      continue;
+    }
+    const s = await o.review(c, meta);
+    summaries.push(s);
+    const stop = o.stopAfter?.(s) ?? null;
+    if (stop !== null) {
+      stopped = stop;
+      o.log(stop);
+      break;
+    }
+  }
+  return { summaries, stopped };
 }

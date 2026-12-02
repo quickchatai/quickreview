@@ -190,8 +190,9 @@ export interface RunnerOptions {
   agentDir: string;
   timeoutMs: number;
   /** Hosts the review session: the SDK runtime. Required to review a case in
-   * this process (a pooled run hosts each case in a process of its own). */
-  runtime?: Runtime;
+   * this process (a pooled run hosts each case in a process of its own, and
+   * builds no RunnerOptions of its own). */
+  runtime: Runtime;
   keepTree?: boolean;
   log?: (line: string) => void;
 }
@@ -793,10 +794,9 @@ export async function runJudgeSession(
     env: NodeJS.ProcessEnv;
     eventsPath: string;
     timeoutMs: number;
-    runtime?: Runtime;
+    runtime: Runtime;
   },
 ): Promise<PiRun> {
-  if (o.runtime === undefined) throw new Error("the defect judge needs a runtime");
   const session = await o.runtime.create(
     judgeSessionSpec(o.root, o.model, {
       cwd: o.cwd,
@@ -849,7 +849,6 @@ export async function reviewCase(
   },
 ): Promise<CaseSummary> {
   const log = o.log ?? (() => {});
-  if (o.runtime === undefined) throw new Error("reviewCase needs a runtime");
   const runtime = o.runtime;
   const safe = safeId(c.instance_id);
   const caseDir = join(o.outDir, "cases", safe);
@@ -1146,7 +1145,8 @@ function caseFiles(outDir: string, c: BenchCase): [string, ...string[]] {
 /** What a resumed review run finds of one case: its summary when it can be
  * read (a write cut short leaves a truncated file, which proves nothing and is
  * `null`, never a throw that ends the case before it reaches the review), and
- * whether the summary's every variant result file is there to be scored. */
+ * whether the summary's every variant result file is there AND readable (a
+ * truncated file is not a result to score). */
 export function priorCaseSummary(
   outDir: string,
   c: BenchCase,
@@ -1155,7 +1155,7 @@ export function priorCaseSummary(
   const read = readJsonObject(summaryFile);
   return {
     summary: read === undefined ? null : (read as unknown as CaseSummary),
-    resultsPresent: results.every((f) => existsSync(f)),
+    resultsPresent: results.every((f) => readJsonObject(f) !== undefined),
   };
 }
 

@@ -31,8 +31,8 @@ export interface JudgePiOptions {
   env: NodeJS.ProcessEnv;
   eventsPath: string;
   timeoutMs: number;
-  /** Hosts the judge session. Required in practice: omitted, the run throws. */
-  runtime?: Runtime;
+  /** Hosts the judge session. */
+  runtime: Runtime;
 }
 
 export interface JudgePiResult {
