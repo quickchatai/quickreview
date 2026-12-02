@@ -603,7 +603,21 @@ snapshot, and the alert knobs in force. The day-open text is delivered as an
 **inject file**, not a CLI flag: the inject bridge drains its directory on
 `session_start` before it starts watching, so writing the file before spawning
 pi is race-free. `SessionFileLookup` and `ConversationRead` keep "there is no
-previous conversation" and "we could not read it" as separate answers.
+previous conversation" and "we could not read it" as separate answers. The
+summary keeps three more facts:
+
+- A user-role turn that carries the inject bridge's marker
+  (`injectMarker`, `src/session-bridge.ts`) is labelled automated. That
+  covers the day-open, alerts and the TUI's asks, so none of them is
+  attributed to the owner.
+- A conversation longer than the bounded read is summarised as partial,
+  never as the whole day.
+- The board is the newer of the TUI's own polled snapshot and the feed's
+  copy. A snapshot from another ops day is labelled stale. The date is
+  named in the configured `[ops] timezone`.
+
+The re-read, the kill and the record run under `rollover.json.lock`, so two
+starts on the same morning never kill each other's fresh conversation.
 
 ## What the companion may and may not do
 
