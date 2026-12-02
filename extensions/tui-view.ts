@@ -319,7 +319,8 @@ export function memoryLine(value: unknown): string {
     incident?: { kind?: unknown; since?: unknown } | null;
     credentials?: Record<string, { result?: unknown; status?: unknown; code?: unknown } | null>;
     last_error?: { op?: unknown; code?: unknown; message?: unknown } | null;
-    serving?: { ok?: unknown; since?: unknown; reason?: unknown } | null;
+    serving?: unknown;
+    serving_phrase?: unknown;
     curation?: {
       state?: unknown;
       day?: unknown;
@@ -349,10 +350,14 @@ export function memoryLine(value: unknown): string {
       ? `; last error ${txt(m.last_error.op)}: ${txt(m.last_error.code)} ${txt(m.last_error.message, "").slice(0, 120)}`
       : "";
   // Memory that authenticates but cannot search says so.
+  // The TUI publishes the phrase src/memory/health.ts servingPhrase composes;
+  // a view without it (an older TUI build) cannot say, and says so.
   const serving =
-    m.serving && (m.serving.ok === false || typeof m.serving.since === "string")
-      ? `; NOT serving search${typeof m.serving.since === "string" ? ` since ${m.serving.since}` : ""}${typeof m.serving.reason === "string" ? ` — ${m.serving.reason.slice(0, 160)}` : ""}`
-      : "";
+    typeof m.serving_phrase === "string"
+      ? m.serving_phrase
+      : m.serving
+        ? "; serving search UNKNOWN (this TUI build publishes no serving phrase)"
+        : "";
   // The day's EOD curation — loud when it did not reach memory,
   // UNKNOWN when the daemon could not read its ledger; the lessons' balance.
   const c = m.curation;
@@ -434,6 +439,13 @@ export function daemonLoadLine(value: unknown): string {
       : "";
   if (e.state === "stalled")
     return `daemon event loop: STALLED since ${typeof e.since === "string" ? e.since : "?"} — ${e.stall && typeof e.stall.detail === "string" ? e.stall.detail.slice(0, 400) : figures}${longest}`;
+  // An "ok" is only as good as its figures: a block missing any of them is
+  // reported UNKNOWN, as the daemon's own validation does, never ok.
+  const complete = [e.p50_ms, e.p99_ms, e.max_ms, e.covered_s].every(
+    (v) => typeof v === "number" && Number.isFinite(v),
+  );
+  if (e.state === "ok" && !complete)
+    return `daemon event loop: UNKNOWN (the block says ok but its figures are incomplete)${longest}; ${cpu}`;
   if (e.state === "ok") return `daemon event loop: ok — ${figures}${longest}; ${cpu}`;
   return `daemon event loop: UNKNOWN (not measured yet)${longest}; ${cpu}`;
 }

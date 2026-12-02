@@ -144,10 +144,17 @@ const tierName = (tier: string): string => foldTier(tier) ?? tier;
 const unpricedEstimate = (p: Pick<ScanPreview, "rate" | "estimate_usd">): boolean =>
   p.rate !== null && p.rate.cases > 0 && p.rate.usd_per_kline === 0 && (p.estimate_usd ?? 0) === 0;
 
+/** The estimate of the rows that will run: the one inclusion policy (only
+ * `status === "run"` rows count) shared by the proposal text and its details. */
+const sumUsd = (rows: readonly { estimate_usd: number }[]): number =>
+  rows.reduce((n, r) => n + r.estimate_usd, 0);
+const runnableUsd = (rows: readonly { status: string; estimate_usd: number }[]): number =>
+  sumUsd(rows.filter((r) => r.status === "run"));
+
 /** Stage-2 rows to run as an estimate: `~$X`, or — rows priced at zero, on
  * readings pi stamped at 0 — "no price", which is not "~$0.00". */
 const runEstimate = (rows: readonly { estimate_usd: number }[]): string => {
-  const sum = rows.reduce((n, r) => n + r.estimate_usd, 0);
+  const sum = sumUsd(rows);
   return rows.length > 0 && !(sum > 0) ? "no price" : `~${usd(sum)}`;
 };
 
@@ -839,7 +846,7 @@ export function proposalDetails(p: StoredStage2Proposal): {
     rows: p.rows.length,
     depth: p.depth ?? "standard",
     floor_rows: floor.length,
-    floor_usd: floor.filter((x) => x.status === "run").reduce((n, x) => n + x.estimate_usd, 0),
+    floor_usd: runnableUsd(floor),
   };
 }
 

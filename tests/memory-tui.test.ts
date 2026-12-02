@@ -13,6 +13,7 @@ import {
   MEMORY_KEYS_DOC,
   MemoryHealthMonitor,
   memoryStatusLine,
+  servingPhrase,
   type MemoryStatus,
 } from "../src/memory/health.js";
 import { StateStore, type StatusSnapshot } from "../src/state.js";
@@ -661,8 +662,9 @@ describe("memory that answers but does not serve search reaches every surface", 
   });
 
   it("the companion's line and the alert body carry the reason", () => {
-    const line = memoryLine(notServing());
-    expect(line).toContain("NOT serving search since 2026-10-06T13:45:00.000Z");
+    const nsBlock = notServing();
+    const line = memoryLine({ ...nsBlock, serving_phrase: servingPhrase(nsBlock.serving) });
+    expect(line).toContain("NOT SERVING search since 2026-10-06T13:45:00.000Z");
     expect(line).toContain("the local embedder is unavailable");
     const dir = tempDir("qcr-memalert-");
     const name = maybeWriteMemoryAlert(dir, notServing(), true, { lastWritten: "" }, () => NOW)!;

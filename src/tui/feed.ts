@@ -41,7 +41,7 @@ import { join } from "node:path";
 import { archiveAttention, archiveStatusLine, readArchiveStatus } from "../archive/status.js";
 import type { StatusSnapshot } from "../state.js";
 import type { DaemonLoadStatus } from "../eventloop.js";
-import type { MemoryStatus, RequestCounter } from "../memory/health.js";
+import { servingPhrase, type MemoryStatus, type RequestCounter } from "../memory/health.js";
 import { offeredPrs, onBoard } from "./model.js";
 import { stripAnsi } from "./paint.js";
 import { configDrift, configDriftText, type ConfigRead } from "./confighome.js";
@@ -200,7 +200,7 @@ export interface TuiView {
    * TUI last read it. `null` when the TUI has no snapshot or the daemon
    * reported no block — the companion renders that as unknown, never as
    * healthy. */
-  memory: MemoryStatus | null;
+  memory: (MemoryStatus & { serving_phrase: string }) | null;
   /** The TUI's own OpenViking requests since it started, per `user/op` — so
    * the load the TUI puts on memory is attributed from this side (the server
    * logs no caller). Absent when no store is wired. */
@@ -416,7 +416,11 @@ export function buildTuiView(src: ViewSource): TuiView {
       ? { pane: { pr: src.panePr, focused: src.paneFocused === true } }
       : {}),
     ...(src.notice ? { notice: src.notice.slice(0, 400) } : {}),
-    memory: src.snapshot?.memory ?? null,
+    // The companion reads the phrase the daemon-side code composes
+    // (servingPhrase) rather than re-deriving the not-serving rule.
+    memory: src.snapshot?.memory
+      ? { ...src.snapshot.memory, serving_phrase: servingPhrase(src.snapshot.memory.serving) }
+      : null,
     daemon: src.snapshot?.daemon ?? null,
     archive: src.snapshot ? archiveView(src.snapshot.archive) : null,
     ...(src.tuiMemoryRequests ? { memory_tui_requests: src.tuiMemoryRequests } : {}),
