@@ -37,13 +37,14 @@
 // (agent socket, ssh config, known_hosts), mounted read-only by the plan. What
 // the plan never contains: ~/.ssh whole, a private key, docker.sock.
 import { createHash } from "node:crypto";
-import { dirname, isAbsolute, join } from "node:path";
+import { dirname, join } from "node:path";
 import { COMPANION_DEFAULTS, type CompanionConfig } from "../config.js";
 import { operatorStateHome } from "../install.js";
 import {
   CompanionLifecycle,
   CONTAINER,
   HOST_SSH_ENV,
+  hostPath,
   companionInjectDir,
   tmuxVolume,
   type CompanionFs,
@@ -66,8 +67,8 @@ export const LAPTOP_COMPANION = {
 } as const;
 
 function absolute(name: string, value: string | undefined): string {
-  const v = (value ?? "").trim();
-  if (v === "" || !isAbsolute(v) || /[\n\r]/.test(v))
+  const v = hostPath(value);
+  if (v === undefined)
     throw new Error(`${name} must be an absolute path on one line (got ${JSON.stringify(value)})`);
   return v;
 }
@@ -186,18 +187,7 @@ export function companionPlan(
   const homes = lc.hostHomes();
   const cfg = lc.cfg;
   const inject = dirname(companionInjectDir(cfg));
-  const mkdirs = [
-    cfg.repo_dir,
-    inject,
-    cfg.feed_dir,
-    cfg.alerts_dir,
-    cfg.evidence_dir,
-    homes.profiles,
-    homes.portrait,
-    homes.configMirror,
-    homes.state,
-    homes.github,
-  ];
+  const mkdirs = [cfg.repo_dir, inject, ...lc.coldStartDirs()];
   // What the TUI reads or writes of the companion's files, at the host's paths.
   const tuiMounts = [
     cfg.feed_dir,

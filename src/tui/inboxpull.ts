@@ -25,7 +25,7 @@
 // GitHub and no session: delivery is a file, and what the companion does with
 // it is the companion's.
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   compareInboxItems,
@@ -139,7 +139,16 @@ function writeOnce(
   mkdirSync(dir, { recursive: true });
   const tmp = join(dir, `.${name}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`);
   writeFileSync(tmp, text);
-  renameSync(tmp, join(dir, name));
+  // link(), not rename(): it fails EEXIST when another process published the
+  // name between the check above and now, so two TUIs never both deliver.
+  try {
+    linkSync(tmp, join(dir, name));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "EEXIST") return false;
+    throw err;
+  } finally {
+    rmSync(tmp, { force: true });
+  }
   return true;
 }
 

@@ -316,7 +316,7 @@ export interface SshSources {
 }
 
 /** An absolute single-line path, else undefined. */
-function hostPath(v: string | undefined): string | undefined {
+export function hostPath(v: string | undefined): string | undefined {
   const t = (v ?? "").trim();
   return t !== "" && isAbsolute(t) && !/[\n\r]/.test(t) ? t : undefined;
 }
@@ -1008,6 +1008,22 @@ export class CompanionLifecycle {
       `QCR_OV_RETIRED_FILE=${CONTAINER.stateHome}/${MEMORY.retiredFile}`,
       // What a `qcr scan` run here reads to default its sandbox to the host.
       `${IN_COMPANION_ENV}=1`,
+    ];
+  }
+
+  /** The host directories a cold start creates as the user before docker
+   * binds them (one list for the lifecycle and the wrapper's plan). */
+  coldStartDirs(): string[] {
+    const homes = this.hostHomes();
+    return [
+      this.cfg.feed_dir,
+      this.cfg.alerts_dir,
+      this.cfg.evidence_dir,
+      homes.profiles,
+      homes.portrait,
+      homes.configMirror,
+      homes.state,
+      homes.github,
     ];
   }
 
@@ -1747,17 +1763,7 @@ export class CompanionLifecycle {
       if (isReleaseImage(this.image)) await this.pullImage(onProgress);
       else await this.buildImage(onProgress);
     }
-    const homes = this.hostHomes();
-    this.ensureDirs([
-      this.cfg.feed_dir,
-      this.cfg.alerts_dir,
-      this.cfg.evidence_dir,
-      homes.profiles,
-      homes.portrait,
-      homes.configMirror,
-      homes.state,
-      homes.github,
-    ]);
+    this.ensureDirs(this.coldStartDirs());
     // The companion's own channels inside a covered daemon dir, made as the user
     // before docker binds them (docker would invent a missing source
     // root-owned). After the dirs above, which may hold one.

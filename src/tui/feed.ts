@@ -43,7 +43,7 @@ import type { StatusSnapshot } from "../state.js";
 import type { DaemonLoadStatus } from "../eventloop.js";
 import { servingPhrase, type MemoryStatus, type RequestCounter } from "../memory/health.js";
 import { offeredPrs, onBoard } from "./model.js";
-import { stripAnsi } from "./paint.js";
+import { stripAllEscapes } from "./paint.js";
 import { configDrift, configDriftText, type ConfigRead } from "./confighome.js";
 
 /** A daemon event row as `qcr events --json` emits it. */
@@ -288,11 +288,7 @@ export function clampScreen(text: string): { body: string; truncated: boolean } 
   // Anything that could re-enter the terminal is removed here, not downstream:
   // OSC strings first, then CSI sequences, then any surviving C0 control (tab
   // and newline are kept — they are layout, not control).
-  const plain = stripAnsi(text)
-    .replace(/\u001b\][\s\S]*?(?:\u0007|\u001b\\)/g, "")
-    .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "")
-    .replace(/\u001b[@-Z\\-_]/g, "")
-    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "");
+  const plain = stripAllEscapes(text);
   if (plain.length <= SCREEN_MAX_CHARS) return { body: plain, truncated: false };
   return {
     body: `${plain.slice(0, SCREEN_MAX_CHARS)}\n… screen truncated at ${SCREEN_MAX_CHARS} chars`,
