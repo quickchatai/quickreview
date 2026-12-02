@@ -805,7 +805,8 @@ describe("qcr regression", () => {
       outPath: "/o.md",
       json: true,
     });
-    expect(parseRegressionArgs([], false).changeUnderTest).toBe("(unnamed change)");
+    // The "(unnamed change)" default is applied where the run is built (regression.ts).
+    expect(parseRegressionArgs([], false).changeUnderTest).toBeUndefined();
     expect(() => parseRegressionArgs(["--limit", "0"], false)).toThrow(/usage/);
   });
 

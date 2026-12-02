@@ -25,7 +25,7 @@ import {
 } from "@quickchatai/pi-quickreview/src/identity.js";
 import type { Config } from "./config.js";
 import type { SearchIssueItem } from "./github.js";
-import { isFeedbackBody } from "./feedback.js";
+import { isFeedbackBody } from "./feedbackprefix.js";
 import { mapPool } from "./mappool.js";
 import type { FeedbackSignalRow, RoundRow } from "./state.js";
 

@@ -67,7 +67,7 @@ export async function postAssembled(o: {
   const res: PostResult = !id.ok
     ? id
     : o.skipped > 0 && o.review.comments.length === 0 && !o.review.bodyFindings
-      ? { ok: true, posted: 0, skipped: o.skipped, url: null }
+      ? { ok: true, posted: 0, skipped: o.skipped, url: null, nothing: true }
       : await postReviewToPr({
           repo: o.repo,
           number: o.pr,

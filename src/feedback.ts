@@ -39,6 +39,7 @@
 // from the LEDGER (`feedbackCommentsForDay`), never from memory — it therefore
 // survives a memory outage untouched.
 import { opsDay } from "./eod.js";
+import { FEEDBACK_PREFIX_RE, isFeedbackBody } from "./feedbackprefix.js";
 import { withinBudget } from "@quickchatai/pi-quickreview/src/budget.js";
 import {
   FEEDBACK_DAY_ADDENDUM_ID,
@@ -51,12 +52,7 @@ import { EVENTS_AREA } from "./memory/layout.js";
 import type { MemoryEntry, MemoryStore } from "./memory/store.js";
 import type { FeedbackSignalRow, StateStore } from "./state.js";
 
-/** A comment opts into the loop by STARTING with the tag (case-insensitive). */
-export const FEEDBACK_PREFIX_RE = /^\s*\[feedback\]/i;
-
-export function isFeedbackBody(body: string | null | undefined): boolean {
-  return typeof body === "string" && FEEDBACK_PREFIX_RE.test(body);
-}
+export { FEEDBACK_PREFIX_RE, isFeedbackBody };
 
 /** Everything the loop ingests. Kinds match the webhook's interpretation
  * names one-to-one so the daemon forwards without translation. */
