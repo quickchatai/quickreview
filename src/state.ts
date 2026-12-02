@@ -4910,9 +4910,19 @@ export class StateStore {
    * Stamp the head this system reviewed. Moving to a NEW head replaces the
    * whole row — the author-reply memory belongs to the head it was seen at, so
    * carrying it forward would make the next round look like it already had new
-   * evidence. Re-stamping the SAME head only fills in the fields given and
-   * refreshes `reviewed_at`, which is what retires a reply that has now been
-   * answered.
+   * evidence. At the SAME head:
+   *   - a post (`posted_event` given: the gate's after-step) is a review of its
+   *     own. It keeps none of an earlier review's `verdict` or `round_no` —
+   *     until the verdict watcher records this round's, the mark reads what
+   *     was just posted — and it refreshes `reviewed_at`, which is what retires
+   *     a reply the post has now answered;
+   *   - a stamp without one (the verdict watcher, applying the decision of a
+   *     review already posted at this head) only fills in the fields given.
+   *     It keeps `reviewed_at` and the reply stamp: a reply the author left
+   *     on the posted review before its verdict was applied is new evidence
+   *     nothing has answered. With no post at this head (dry-run, or the
+   *     verdict's stamp is the first), the stamp is the review, and refreshes
+   *     both as a post does.
    */
   recordReviewedHead(
     pr: number,
@@ -4925,6 +4935,13 @@ export class StateStore {
   ): void {
     const prev = this.reviewedHead(pr);
     const same = prev?.head_sha === mark.head_sha;
+    const post = mark.posted_event !== undefined && mark.posted_event !== null;
+    // The fields of the review this stamp belongs to: an earlier review's at
+    // this head only when this stamp is no post of its own.
+    const carry = same && !post;
+    // Enriching a review already posted at this head: its time and the
+    // replies since stand.
+    const enrich = carry && prev.posted_event !== null;
     this.db
       .prepare(
         `INSERT INTO reviewed_heads (pr, head_sha, reviewed_at, verdict, posted_event, round_no, last_author_reply_at)
@@ -4936,11 +4953,11 @@ export class StateStore {
       .run({
         pr,
         head_sha: mark.head_sha,
-        reviewed_at: this.ts(),
-        verdict: mark.verdict ?? (same ? prev.verdict : null),
+        reviewed_at: enrich ? prev.reviewed_at : this.ts(),
+        verdict: mark.verdict ?? (carry ? prev.verdict : null),
         posted_event: mark.posted_event ?? (same ? prev.posted_event : null),
-        round_no: mark.round_no ?? (same ? prev.round_no : null),
-        last_author_reply_at: null,
+        round_no: mark.round_no ?? (carry ? prev.round_no : null),
+        last_author_reply_at: enrich ? prev.last_author_reply_at : null,
       });
   }
 
