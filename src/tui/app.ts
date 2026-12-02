@@ -36,6 +36,7 @@ import {
   cleanCopiedBlock,
   cloneFrame,
   composeColumn,
+  dropLastGrapheme,
   fit,
   sliceDisplay,
   spliceDisplay,
@@ -1060,9 +1061,10 @@ export class App {
         box.text += key.ch;
         break;
       case "backspace":
-        // By code point, as the viewer's input line does: a character outside
-        // the BMP is two code units, and half of one is a lone surrogate.
-        box.text = [...box.text].slice(0, -1).join("");
+        // One character as the operator sees it, as the viewer's input line
+        // does: a grapheme cluster — never half a surrogate pair, a lone
+        // skin-tone modifier or half a flag.
+        box.text = dropLastGrapheme(box.text);
         break;
       case "alt-enter":
         box.text += "\n";

@@ -277,6 +277,28 @@ describe("quick-message input box", () => {
     expect(app.view.inputBox?.text).toBe("lesson");
   });
 
+  // One character as the operator sees it can be several code points (a
+  // skin tone, a flag, a ZWJ sequence, a combining mark): Backspace takes the
+  // whole cluster, in a message and in a tab prompt. MUTATION: drop one code
+  // point on Backspace in App.handleMessageBoxKey — a lone modifier or half a
+  // flag is left, and this fails.
+  it("Backspace deletes a whole grapheme cluster, never part of one", () => {
+    const streams = fakeStreams();
+    const app = new App(TUI_DEFAULTS, async () => fail(), streams.out, streams.input);
+    const key = (s: string): void =>
+      (app as unknown as { handleInput(b: Buffer): void }).handleInput(Buffer.from(s));
+    for (const cluster of ["👍🏽", "🇵🇱", "👨‍👩‍👧", "é"]) {
+      app.openMessageBox("pr-1");
+      key(`ok ${cluster}`);
+      key("\x7f");
+      expect(app.view.inputBox?.text, cluster).toBe("ok ");
+      app.view.inputBox = undefined; // closed without a draft: the next box opens empty
+    }
+    app.promptInput("edit memory", "lesson 🇵🇱", () => {});
+    key("\b");
+    expect(app.view.inputBox?.text).toBe("lesson ");
+  });
+
   // MUTATION: restore the draft into whichever session's box opens next — red.
   it("a cancelled draft reopens only in the box of the session it was typed for", () => {
     const streams = fakeStreams();

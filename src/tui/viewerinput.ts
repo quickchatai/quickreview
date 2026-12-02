@@ -24,7 +24,7 @@
 // `[ ] < >` step the viewer's streams and rounds only while the draft is empty:
 // once there is text they are text, so a message can contain brackets.
 import { CONTROL_TEXT_MAX } from "../commands.js";
-import { displayWidth, sanitizeText, truncate } from "./paint.js";
+import { displayWidth, dropLastGrapheme, sanitizeText, truncate } from "./paint.js";
 import { FG, RESET } from "./theme.js";
 
 export interface ViewerInput {
@@ -124,7 +124,8 @@ export function viewerInputKey(
     if (text === "") return done({});
     return done({ text: "", mayPost: false }, { t: "send", kind: "follow-up", text });
   }
-  if (raw === "\x7f" || raw === "\b") return done({ text: [...state.text].slice(0, -1).join("") });
+  // One character as the operator sees it: a grapheme cluster, not a code point.
+  if (raw === "\x7f" || raw === "\b") return done({ text: dropLastGrapheme(state.text) });
   if (state.text === "" && NAV_KEYS.has(raw))
     return { state, effect: { t: "none" }, handled: false };
   // Text: one key or a paste. Newlines become spaces (the line is one line);
