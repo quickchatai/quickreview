@@ -96,9 +96,7 @@ export async function refresherRuns(
 function statusOf(statusPath: string): { paused?: unknown; checked_at?: unknown } | null {
   try {
     const v = JSON.parse(readFileSync(statusPath, "utf8")) as unknown;
-    return typeof v === "object" && v !== null
-      ? (v as { paused?: unknown; checked_at?: unknown })
-      : null;
+    return typeof v === "object" && v !== null ? v : null;
   } catch {
     return null;
   }
