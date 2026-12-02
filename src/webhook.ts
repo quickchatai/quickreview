@@ -968,6 +968,10 @@ export async function applyInterpretation(
     cfg: Config;
     store: StateStore;
     deliveryGuid?: string;
+    /** Whether a [feedback] signal ledgered here is owed a memory entry:
+     * memory configured on, even in a boot that cannot open it (its rows wait
+     * `pending` for a later clean boot). Default `cfg.openviking.enabled`. */
+    feedbackMemoryOwed?: boolean;
     onPrTouched?: (pr: number) => void | Promise<void>;
     onAuthorReply?: (i: Extract<Interpretation, { kind: "author_reply" }>) => void | Promise<void>;
     onAuthorPrComment?: (
@@ -1072,7 +1076,7 @@ export async function applyInterpretation(
             { kind: "merged_over_block", pr: i.pr },
             {
               timezone: cfg.ops.timezone,
-              memoryEnabled: cfg.openviking.enabled,
+              memoryEnabled: deps.feedbackMemoryOwed ?? cfg.openviking.enabled,
             },
           );
       });

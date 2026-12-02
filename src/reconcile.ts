@@ -103,6 +103,10 @@ export const COMMENT_SWEEP_CLOSED_WINDOW_MS = 24 * 60 * 60 * 1000;
 export interface ReconcileDeps {
   cfg: Config;
   store: StateStore;
+  /** Whether a [feedback] signal ledgered here is owed a memory entry:
+   * memory configured on, even in a boot that cannot open it (its rows wait
+   * `pending` for a later clean boot). Default `cfg.openviking.enabled`. */
+  feedbackMemoryOwed?: boolean;
   adapter: ReconcileAdapter;
   hooks: SessionHooks;
   now?: () => Date;
@@ -862,7 +866,7 @@ export async function reconcileOnce(deps: ReconcileDeps): Promise<ReconcileRepor
             {
               timezone: cfg.ops.timezone,
               now: now(),
-              memoryEnabled: cfg.openviking.enabled,
+              memoryEnabled: deps.feedbackMemoryOwed ?? cfg.openviking.enabled,
             },
           );
       })();

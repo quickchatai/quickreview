@@ -1108,6 +1108,11 @@ export interface FeedbackEngineDeps {
   /** False when memory is switched off (`[openviking] enabled = false`): rows
    * are ledgered `skipped` and nothing is written. Default true. */
   memoryEnabled?: boolean;
+  /** False when memory is configured on but cannot be opened this boot (a
+   * failed boot migration): rows are still ledgered `pending` — owed, never
+   * `skipped` — and this engine writes none of them; a later clean boot's
+   * backfill pump does. Default true. */
+  memoryWritable?: boolean;
   /** Told when a row is given up on (the pump's wake). */
   onGaveUp?: (row: FeedbackSignalRow, error: string) => void;
   log?: (msg: string, extra?: unknown) => void;
@@ -1145,7 +1150,7 @@ export class FeedbackEngine {
     });
     if (result !== "recorded" || !row) return result;
 
-    if (row.memory_state === "pending") {
+    if (row.memory_state === "pending" && this.deps.memoryWritable !== false) {
       await writeFeedbackMemory(
         {
           store: this.deps.store,

@@ -303,6 +303,12 @@ export interface DaemonDeps {
    * FeedbackEngine's ingest here. Absent (tests, stub daemons) ⇒ signals are
    * interpreted but go nowhere. */
   onFeedback?: (e: FeedbackEvent) => Promise<void> | void;
+  /** Whether a [feedback] signal is owed a reviewer-memory entry: memory
+   * configured on, even in a boot that cannot open it (a failed boot
+   * migration — its rows wait `pending` for a later clean boot's pump).
+   * Default `cfg.openviking.enabled`; false is the operator's off, whose rows
+   * are `skipped`. Handed to the close paths that ledger a signal themselves. */
+  feedbackMemoryOwed?: boolean;
   /** Extra periodic work (EOD timer arm, command watcher)
    * started after the core loops; wired by src/wire.ts. */
   onStart?: (daemon: Daemon) => Promise<void> | void;
@@ -801,6 +807,9 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
         cfg,
         store,
         deliveryGuid: ctx?.guid,
+        ...(deps.feedbackMemoryOwed !== undefined
+          ? { feedbackMemoryOwed: deps.feedbackMemoryOwed }
+          : {}),
         onPrTouched: async () => {
           await pump();
         },
@@ -983,6 +992,9 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
       const report = await reconcileOnce({
         cfg,
         store,
+        ...(deps.feedbackMemoryOwed !== undefined
+          ? { feedbackMemoryOwed: deps.feedbackMemoryOwed }
+          : {}),
         adapter: gh,
         hooks,
         log,

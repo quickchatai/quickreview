@@ -371,6 +371,27 @@ describe("reconcileOnce", () => {
     ).toEqual({ n: 1 });
   });
 
+  // A boot that cannot open memory (a failed boot migration) still owes the
+  // signal its entry; only the operator's off is `skipped`.
+  // MUTATION: ledger the close's signal with `cfg.openviking.enabled` in place
+  // of `feedbackMemoryOwed` in reconcile.ts — this fails.
+  it("a merge over a block seen in a boot whose memory cannot open is ledgered OWED", async () => {
+    const { hooks } = recordingHooks();
+    seed(43, "awaiting_author");
+    gh.closedPrs.set(43, ref(43, { state: "closed", merged: true }));
+    const unopenable = { ...cfg, openviking: { ...cfg.openviking, enabled: false } };
+    await reconcileOnce({
+      cfg: unopenable,
+      store,
+      adapter: gh,
+      hooks,
+      feedbackMemoryOwed: true,
+    } as Parameters<typeof reconcileOnce>[0]);
+    expect(store.feedbackSignalsFor(43)).toMatchObject([
+      { kind: "merged_over_block", memory_state: "pending" },
+    ]);
+  });
+
   // The close's own transaction is the signal's one record, under the day of
   // the pass that applied it; a later pass, on any day, adds nothing.
   it("records merged-over-block feedback with the closure, once", async () => {
