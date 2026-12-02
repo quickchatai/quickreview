@@ -146,6 +146,37 @@ describe("qcr setup validate — the direct edit's check", () => {
   });
 });
 
+// `commit` carries out profile commits in the config repo, so a stray token
+// (`--help`, a typo) must be refused before anything runs, never ignored.
+// MUTATION: drop the argument check on `commit` — this fails.
+describe("qcr setup refuses arguments its verbs do not take", () => {
+  it("`commit` with any further token is a usage error, and commits nothing", async () => {
+    vi.stubEnv("QCR_CONFIG_HOME", join(dir, "config"));
+    vi.stubEnv("QCR_STATE_HOME", join(dir, "state"));
+    vi.stubEnv("QCR_CONFIG", "");
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      for (const rest of [
+        ["commit", "--help"],
+        ["commit", "-h"],
+        ["commit", "now"],
+      ])
+        await expect(cmdSetup(rest), rest.join(" ")).rejects.toThrow(/usage: qcr setup/);
+      expect(log).not.toHaveBeenCalled();
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it("`validate` takes one profile name at most, never a flag", async () => {
+    for (const rest of [
+      ["validate", "--help"],
+      ["validate", "acme", "extra"],
+    ])
+      await expect(cmdSetup(rest), rest.join(" ")).rejects.toThrow(/usage: qcr setup/);
+  });
+});
+
 describe("the memory tab marks what setup proposes to pin", () => {
   it("☆ on a proposed entry, ● still on a pinned one", () => {
     const e: MemoryEntry = {

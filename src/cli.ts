@@ -1910,6 +1910,12 @@ const SETUP_USAGE = "usage: qcr setup [validate [<profile>] | commit]";
  */
 export async function cmdSetup(rest: string[]): Promise<number> {
   const sub = rest[0];
+  // Every verb is refused with a token it does not take, before anything
+  // runs: `commit` writes the config repo, so `commit --help` must never
+  // read as `commit`.
+  if (sub === "commit" && rest.length !== 1) throw new Error(SETUP_USAGE);
+  if (sub === "validate" && (rest.length > 2 || rest[1]?.startsWith("-")))
+    throw new Error(SETUP_USAGE);
   if (sub === "validate") {
     const { checkProfile, describeCheck, readProfileTarget } = await import("./setup/profile.js");
     const home = { root: sandboxRoot(), env: process.env };
