@@ -1080,16 +1080,6 @@ describe("pass tiers: the older names are read forever", () => {
     const bad = plan("sol-ultra");
     expect(!bad.ok && bad.errors.join("; ")).toContain('cannot run at "sol-ultra" here');
   });
-
-  it("the posting route's Python mirror strips both spellings", () => {
-    // tests/required-passes.test.ts runs the script; this holds the list.
-    const src = readFileSync(
-      join(import.meta.dirname, "..", "scripts", "required-passes.py"),
-      "utf8",
-    );
-    const alt = /TIER_SUFFIX = re\.compile\(r"--\(\?:([^)]*)\)\$"\)/.exec(src)?.[1]?.split("|");
-    expect(alt?.sort()).toEqual([...OLDER, ...NEWER].sort());
-  });
 });
 
 // ---- fold 5: the [models] keys ---------------------------------------------
