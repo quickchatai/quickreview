@@ -560,9 +560,22 @@ export interface CaseRunnerOf<S, O> {
 /** A case the copy refused: it never started, so it spent nothing. */
 export type CaseRefused = { ok: false; reason: string; cost_usd: number };
 
-/** Set in the scan container: where the companion's agent dir is mounted
- * read-only. Its presence is what makes the driver copy before each case. */
+/** Set in a scan sandbox: where a login is mounted read-only (the
+ * companion's agent dir in the clone route's scan container, the release
+ * wrapper's `qcr-login` volume in its per-call container). Its presence is
+ * what makes the driver copy before each case. */
 export const SCAN_AUTH_SRC_ENV = "QCR_SCAN_AUTH_SRC";
+
+/** Set to "1" beside `SCAN_AUTH_SRC_ENV` where the mounted login is the
+ * companion's (src/scanbox.ts `loginEnvArgv`): only then does a refusal
+ * speak of the companion and send the person to `qcr scan login`. A mounted
+ * login without it (the release wrapper's) is signed in with `qcr login`. */
+export const SCAN_COMPANION_LOGIN_ENV = "QCR_SCAN_COMPANION_LOGIN";
+
+/** Whether the login a scan borrows is the companion's, mounted read-only. */
+export function scanLoginIsCompanions(env: Readonly<Record<string, string | undefined>>): boolean {
+  return Boolean(env[SCAN_AUTH_SRC_ENV]?.trim()) && env[SCAN_COMPANION_LOGIN_ENV]?.trim() === "1";
+}
 
 /** The env name that carries the providers the probe's copy judges: a JSON
  * list of provider ids (the route's, `scanProviders`). Unset, every login in
@@ -611,6 +624,21 @@ export function scanAuthExpiring(o: {
 
 const SCAN_AUTH_WORDS: AuthCopyWords = { missing: scanAuthMissing, expiring: scanAuthExpiring };
 
+/** A scan's refusals over a mounted login that is not the companion's (the
+ * release wrapper's `qcr-login` volume): `qcr login` signs it in, and pi
+ * renews it when it is used. */
+const SCAN_MOUNTED_LOGIN_WORDS: AuthCopyWords = {
+  missing: (src) => `no pi login at ${src} — run \`qcr login\` to log pi in`,
+  expiring: ({ provider, expiresAt, needMs }) =>
+    `the ${provider ?? "pi"} access token expires at ${expiryText(expiresAt)}, inside a scan case's ${Math.round(needMs / 60_000)}-minute budget. ` +
+    "A scan never refreshes it (that would rotate the login pi itself holds) — use pi once (`qcr login`) so it refreshes its own login, then start the scan again.",
+};
+
+/** The words a scan's copy refuses in over `env`'s mounted login. */
+export function scanAuthWordsFor(env: Readonly<Record<string, string | undefined>>): AuthCopyWords {
+  return scanLoginIsCompanions(env) ? SCAN_AUTH_WORDS : SCAN_MOUNTED_LOGIN_WORDS;
+}
+
 /** The provider a model spec names (`provider/model[:level]`), or null when
  * it names none: a spec that pins no model runs on the route's. */
 export function specProvider(spec: string): string | null {
@@ -658,23 +686,25 @@ export function syncScanAuth(o: {
   needMs: number;
   now?: () => number;
   providers?: readonly string[];
+  /** Whose login it is, in its refusals: the companion's by default. */
+  words?: AuthCopyWords;
 }): { expiresAt: number | null } {
-  const { providers, ...copy } = o;
-  if (providers === undefined) return copyPiAuth({ ...copy, words: SCAN_AUTH_WORDS });
+  const { providers, words = SCAN_AUTH_WORDS, ...copy } = o;
+  if (providers === undefined) return copyPiAuth({ ...copy, words });
   const src = join(o.srcDir, "auth.json");
-  if (!existsSync(src)) throw new AuthExpiring(scanAuthMissing(src), { code: "missing" });
+  if (!existsSync(src)) throw new AuthExpiring(words.missing(src), { code: "missing" });
   const judged = authCopyFrom(readOwnerAuth(src), providers);
   checkAuth(
     { expiresAt: judged.expiresAt, provider: judged.provider },
     {
       needMs: o.needMs,
       marginMs: 0,
-      words: SCAN_AUTH_WORDS,
+      words,
       ...(o.now ? { now: o.now } : {}),
     },
   );
   // The whole login, with no window of its own: what had to be judged was.
-  copyPiAuth({ ...copy, needMs: Number.NEGATIVE_INFINITY, words: SCAN_AUTH_WORDS });
+  copyPiAuth({ ...copy, needMs: Number.NEGATIVE_INFINITY, words });
   return { expiresAt: judged.expiresAt };
 }
 
@@ -692,6 +722,8 @@ export function scanAuthCases<S, O>(
     /** The providers the scan's models are on, asked per case: the only
      * logins the copy then judges. Omitted, or answering nothing: all. */
     providers?: () => readonly string[] | undefined;
+    /** Whose login it is, in its refusals (`syncScanAuth`). */
+    words?: AuthCopyWords;
   },
 ): CaseRunnerOf<S, O | CaseRefused> {
   return {
@@ -704,6 +736,7 @@ export function scanAuthCases<S, O>(
           needMs: o.needMs,
           ...(o.now ? { now: o.now } : {}),
           ...(providers !== undefined ? { providers } : {}),
+          ...(o.words ? { words: o.words } : {}),
         });
       } catch (err) {
         const reason = err instanceof Error ? err.message : String(err);
@@ -757,5 +790,6 @@ export function scanCasesForEnv<S, O>(
     needMs: SCAN_CASE_AUTH_BUDGET_MS,
     onExpired,
     ...(providers ? { providers } : {}),
+    words: scanAuthWordsFor(env),
   });
 }

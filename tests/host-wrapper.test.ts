@@ -889,6 +889,9 @@ describe("the other verbs", () => {
     expect(envs(start!)).toContain(`${IN_SANDBOX_ENV}=1`);
     expect(envs(start!)).toContain("QCR_REVIEWED_REPO=/repo");
     expect(envs(start!)).toContain("QCR_SCAN_AUTH_SRC=/qcr-login");
+    // the login is the wrapper's own, which `qcr login` signs in: never
+    // marked as the companion's, whose refusals name `qcr scan login`
+    expect(envs(start!).filter((e) => e.startsWith("QCR_SCAN_COMPANION_LOGIN"))).toEqual([]);
     // the scan's own pi home is the container's, not the read-only login source
     expect(envs(start!).filter((e) => e.startsWith("PI_CODING_AGENT_DIR"))).toEqual([]);
     expect(envs(status!)).toContain(`${IN_SANDBOX_ENV}=1`);

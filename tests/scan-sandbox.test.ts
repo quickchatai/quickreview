@@ -52,10 +52,12 @@ import {
   buildScanImage,
   effectiveSandbox,
   hostPiProbe,
+  hostProbeCommand,
   loginProblem,
   renderDoctor,
   scanDoctor,
   SCAN_AUTH_COPY_SCRIPT,
+  LOGIN_SUMMARY_SCRIPT,
   loginInPi,
   scanLoginRoute,
   scanMounts,
@@ -69,6 +71,7 @@ import {
   SCAN_AUTH_PROVIDERS_ENV,
   SCAN_AUTH_SRC_ENV,
   SCAN_CASE_AUTH_BUDGET_MS,
+  SCAN_COMPANION_LOGIN_ENV,
   scanProviders,
 } from "@quickchatai/pi-quickreview/src/engine/auth.js";
 import {
@@ -81,6 +84,8 @@ import {
   scanTranscriptsDir,
 } from "../src/scancli.js";
 import { repoScanHome, stateHome } from "../src/install.js";
+import { CATALOG_FILES } from "@quickchatai/pi-quickreview/src/reviewhost.js";
+import { piCliPath } from "../src/picli.js";
 import {
   CompanionLifecycle,
   imageBuildProblem,
@@ -480,6 +485,9 @@ describe("the scan container's argv", () => {
       `${SCAN_AUTH_SRC_ENV}=/pi-agent-src`,
       "--env",
       "PI_CODING_AGENT_DIR=/home/companion/.pi/agent",
+      // the login is the companion's: its refusals name `qcr scan login`
+      "--env",
+      `${SCAN_COMPANION_LOGIN_ENV}=1`,
       "--env",
       "OPENVIKING_URL=http://198.51.100.1:1933",
       "--env",
@@ -770,6 +778,7 @@ describe("asking the scan image over the companion's login", () => {
     expect(envs).toEqual([
       `${SCAN_AUTH_SRC_ENV}=/pi-agent-src`,
       "PI_CODING_AGENT_DIR=/home/companion/.pi/agent",
+      `${SCAN_COMPANION_LOGIN_ENV}=1`,
     ]);
     // The script's own arguments follow it, empty ones kept in place.
     expect(argv.slice(argv.indexOf("img"))).toEqual([
@@ -1048,6 +1057,108 @@ describe("the sandboxed launch", () => {
     expect(calls.at(-1)).toEqual(["rm", "-f", "qcr-scan-default-tok1"]);
   });
 
+  // The deadline is judged after an inspect, which takes time of its own: the
+  // driver may say it started while docker is being asked whether it runs.
+  // MUTATION: remove the read before `rm -f` at the deadline — the driver
+  // that answered in time has its container removed and this fails.
+  it("a driver whose outcome landed while the last inspect ran is not removed: its outcome stands", async () => {
+    const { home, calls, detach } = setup([
+      stamped("s1"),
+      (a) => (a[0] === "run" ? OK : undefined),
+      (a) => {
+        if (a[0] !== "inspect") return undefined;
+        // This inspect crosses the deadline; the driver answers during it.
+        clock.t += 10_000;
+        writeStartedFile(join(home, "scan/started/tok1.json"), {
+          ok: true,
+          run: RUN as never,
+          log: "/qcr-state/scan/driver.log",
+        });
+        return { ...OK, stdout: "true\n" };
+      },
+      (a) => (a[0] === "rm" ? OK : undefined),
+    ]);
+    expect(await detach(["start", "--key", "K"])).toEqual({
+      ok: true,
+      run: RUN,
+      log: join(home, "scan/driver.log"),
+      container: "qcr-scan-default-tok1",
+    });
+    expect(calls.some((c) => c[0] === "rm")).toBe(false);
+  });
+
+  // Honest-unknown: a removal docker did not confirm is not reported as one.
+  // MUTATION: ignore the `rm -f` result at the deadline — the refusal says
+  // "its container was removed" over a failed removal and this fails.
+  it("a container the deadline could not remove is said to be possibly still running, with the command", async () => {
+    const { calls, detach } = setup([
+      stamped("s1"),
+      (a) => (a[0] === "run" ? OK : undefined),
+      (a) => (a[0] === "inspect" ? { ...OK, stdout: "true\n" } : undefined),
+      (a) =>
+        a[0] === "rm" ? fail("Error response from daemon: cannot remove: device busy") : undefined,
+    ]);
+    const r = await detach(["start", "--key", "K"]);
+    expect(r).toMatchObject({ ok: false });
+    const why = (r as { errors: string[] }).errors[0]!;
+    expect(why).toMatch(/did not say it started within 10s/);
+    expect(why).not.toMatch(/was removed/);
+    expect(why).toMatch(
+      /could not be removed \(Error response from daemon: cannot remove: device busy\)/,
+    );
+    expect(why).toMatch(/may still be running/);
+    expect(why).toMatch(/docker rm -f qcr-scan-default-tok1/);
+    expect(calls.at(-1)).toEqual(["rm", "-f", "qcr-scan-default-tok1"]);
+  });
+
+  // A removal that failed leaves a driver that said it started in the
+  // meantime running: its run is the outcome, not a refusal.
+  it("a driver that says it started while its removal failed is the outcome", async () => {
+    const { home, detach } = setup([
+      stamped("s1"),
+      (a) => (a[0] === "run" ? OK : undefined),
+      (a) => (a[0] === "inspect" ? { ...OK, stdout: "true\n" } : undefined),
+      (a) => {
+        if (a[0] !== "rm") return undefined;
+        writeStartedFile(join(home, "scan/started/tok1.json"), {
+          ok: true,
+          run: RUN as never,
+          log: "/qcr-state/scan/driver.log",
+        });
+        return fail("docker timed out after 20000 ms");
+      },
+    ]);
+    expect(await detach(["start", "--key", "K"])).toMatchObject({ ok: true, run: RUN });
+  });
+
+  // Sibling of the deadline: a `docker run` that failed may still have made
+  // its container, and a removal docker refused leaves it there.
+  // MUTATION: ignore the `rm -f` result after a failed `docker run` — the
+  // refusal never says a container may be left, and this fails.
+  it("a failed docker run whose container could not be removed says so; one that made none does not", async () => {
+    const left = setup([
+      stamped("s1"),
+      (a) =>
+        a[0] === "run" && a.includes("--detach")
+          ? fail("docker timed out after 10000 ms")
+          : undefined,
+      (a) => (a[0] === "rm" ? fail("Cannot connect to the Docker daemon") : undefined),
+    ]);
+    const r = await left.detach(["start", "--key", "K"]);
+    expect((r as { errors: string[] }).errors[0]).toMatch(
+      /could not start: docker timed out .*qcr-scan-default-tok1 could not be removed \(Cannot connect to the Docker daemon\).*docker rm -f qcr-scan-default-tok1/,
+    );
+    const none = setup([
+      stamped("s1"),
+      (a) => (a[0] === "run" && a.includes("--detach") ? fail("invalid mount config") : undefined),
+      (a) => (a[0] === "rm" ? fail("Error: No such container: qcr-scan-default-tok1") : undefined),
+    ]);
+    expect(await none.detach(["start", "--key", "K"])).toEqual({
+      ok: false,
+      errors: ["the scan container could not start: invalid mount config"],
+    });
+  });
+
   it("refuses an image built from other code, and says how to rebuild it", async () => {
     const { calls, detach } = setup([stamped("old0")]);
     const r = await detach(["start", "--key", "K"]);
@@ -1114,6 +1225,8 @@ describe("the sandboxed launch", () => {
     const { detach } = setup([
       stamped("s1"),
       (a) => (a[0] === "run" ? fail("docker: Error response from daemon: Conflict.") : undefined),
+      // A refused run made no container: docker's answer to its removal.
+      (a) => (a[0] === "rm" ? fail("Error: No such container: qcr-scan-default-tok1") : undefined),
     ]);
     expect(await detach(["start", "--key", "K"])).toEqual({
       ok: false,
@@ -1197,7 +1310,50 @@ describe("the sandboxed launch", () => {
     expect(calls.some(isDriverRun)).toBe(false);
   });
 
-  it("the doctor's probe copy brings the login's models.json along, as the SDK runner does", () => {
+  // Honest-unknown: only a login file that is not there is no login. One that
+  // is there and cannot be read is an error, which the launch and the doctor
+  // report as "cannot be read", never as "no pi login — run qcr scan login".
+  // MUTATION: swallow every read error in LOGIN_SUMMARY_SCRIPT (`catch {}`)
+  // — the unreadable file prints `{}` and this fails.
+  it("the login summary script reads a missing auth.json as no login, an unreadable one as an error", () => {
+    const stub = join(dir, "app");
+    mkdirSync(join(stub, "dist/src"), { recursive: true });
+    writeFileSync(
+      join(stub, "dist/src/piauthcopy.js"),
+      "export function loginSummary(raw) { return JSON.parse(raw); }\n",
+    );
+    const script = LOGIN_SUMMARY_SCRIPT.replace(SCANBOX.app, stub);
+    const summary = (agentDir: string) => {
+      try {
+        const stdout = execFileSync("node", ["--input-type=module", "-e", script, agentDir], {
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        return { ok: true, stdout: stdout.trim(), stderr: "" };
+      } catch (err) {
+        const e = err as { stdout?: string; stderr?: string };
+        return { ok: false, stdout: String(e.stdout ?? "").trim(), stderr: String(e.stderr ?? "") };
+      }
+    };
+    const none = join(dir, "no-login");
+    mkdirSync(none);
+    expect(summary(none)).toEqual({ ok: true, stdout: "{}", stderr: "" });
+    // A file that is there and cannot be read (here: a directory by its name).
+    const unreadable = join(dir, "unreadable");
+    mkdirSync(join(unreadable, "auth.json"), { recursive: true });
+    const r = summary(unreadable);
+    expect(r.ok).toBe(false);
+    expect(r.stdout).toBe("");
+    expect(r.stderr.trim().split("\n").at(-1)).toMatch(/auth\.json cannot be read: .*EISDIR/);
+  });
+
+  // The route the probe asks was resolved over the login's whole catalog
+  // (packages/pi-plugin/src/reviewhost.ts `CATALOG_FILES`, the person's own
+  // providers and the models pi learned since its build): the probe's pi reads
+  // the same one, or it may not know the model the route named.
+  // MUTATION: copy only models.json in SCAN_AUTH_COPY_SCRIPT — the learned
+  // models' overlay is missing from the probe's agent dir and this fails.
+  it("the doctor's probe copy brings the login's whole catalog along, as the route and the SDK runner read it", () => {
     const stub = join(dir, "app");
     mkdirSync(join(stub, "dist/src"), { recursive: true });
     writeFileSync(join(stub, "dist/src/scanauth.js"), "export function syncScanAuthFromEnv() {}\n");
@@ -1205,12 +1361,23 @@ describe("the sandboxed launch", () => {
     const dst = join(dir, "login-dst");
     mkdirSync(src);
     mkdirSync(dst);
-    writeFileSync(join(src, "models.json"), '{"providers":{}}');
+    expect(CATALOG_FILES.length).toBeGreaterThan(1);
+    for (const name of CATALOG_FILES) writeFileSync(join(src, name), `{"from":"${name}"}`);
     const script = SCAN_AUTH_COPY_SCRIPT.replace(SCANBOX.app, stub);
     execFileSync("node", ["--input-type=module", "-e", script], {
       env: { ...process.env, [SCAN_AUTH_SRC_ENV]: src, PI_CODING_AGENT_DIR: dst },
     });
-    expect(readFileSync(join(dst, "models.json"), "utf8")).toBe('{"providers":{}}');
+    for (const name of CATALOG_FILES)
+      expect(readFileSync(join(dst, name), "utf8"), name).toBe(`{"from":"${name}"}`);
+    // A catalog file the login does not have is simply not there.
+    const bare = join(dir, "login-bare");
+    const bareDst = join(dir, "login-bare-dst");
+    mkdirSync(bare);
+    mkdirSync(bareDst);
+    execFileSync("node", ["--input-type=module", "-e", script], {
+      env: { ...process.env, [SCAN_AUTH_SRC_ENV]: bare, PI_CODING_AGENT_DIR: bareDst },
+    });
+    expect(readdirSync(bareDst)).toEqual([]);
   });
 
   it("mounts the profiles beside an explicit QCR_CONFIG where the container's config looks for them", async () => {
@@ -1761,6 +1928,20 @@ describe("qcr scan doctor", () => {
     (a: string[]) => (a[0] === "run" ? { ...OK, stdout: "OK\n" } : undefined),
   ];
   const probeOf = (calls: string[][]) => calls.find((c) => c[0] === "run" && !isLoginRead(c));
+  // The probe's pi reads nothing but its one line: no session, extension,
+  // tool, context file, skill, prompt template or MCP server.
+  // MUTATION: drop `--no-context-files` from probeArgv — an AGENTS.md beside
+  // the probe would reach the model, and both probe argv pins fail.
+  const PROBE_ISOLATION = [
+    "-p",
+    "--no-session",
+    "--no-extensions",
+    "--no-tools",
+    "--no-context-files",
+    "--no-skills",
+    "--no-prompt-templates",
+    "--no-mcp",
+  ];
 
   it("passes every check on a ready machine, and says what it probed", async () => {
     const { report, calls, repo } = doctor(all);
@@ -1801,6 +1982,9 @@ describe("qcr scan doctor", () => {
       `${SCAN_AUTH_SRC_ENV}=/pi-agent-src`,
       "--env",
       "PI_CODING_AGENT_DIR=/home/companion/.pi/agent",
+      // the login is the companion's: its refusals name `qcr scan login`
+      "--env",
+      `${SCAN_COMPANION_LOGIN_ENV}=1`,
       // the copy judges the route's logins only, as the check before it does
       "--env",
       `${SCAN_AUTH_PROVIDERS_ENV}=["made-up"]`,
@@ -1809,9 +1993,7 @@ describe("qcr scan doctor", () => {
       "-c",
       'node --input-type=module -e "$0" && exec pi "$@"',
       SCAN_AUTH_COPY_SCRIPT,
-      "-p",
-      "--no-session",
-      "--no-extensions",
+      ...PROBE_ISOLATION,
       "--model",
       "made-up/large-3:medium",
       "Reply with the single word OK.",
@@ -1846,6 +2028,30 @@ describe("qcr scan doctor", () => {
       ok: false,
       fix: "qcr scan login",
     });
+    expect(calls.some((c) => c[0] === "run")).toBe(false);
+  });
+
+  // Honest-unknown: an inspect that failed for another reason (docker's
+  // permissions, a daemon that timed out) says nothing of whether the volume
+  // exists, so it is never "never logged in" with the login fix.
+  // MUTATION: report every failed `volume inspect` in pihomeCheck as a
+  // missing volume — this fails.
+  it("a volume docker could not inspect is said so, never read as never logged in", async () => {
+    const { report, calls } = doctor([
+      all[0]!,
+      all[1]!,
+      (a) =>
+        a[0] === "volume"
+          ? fail("permission denied while trying to connect to the Docker daemon socket")
+          : undefined,
+    ]);
+    const pihome = (await report).checks.find((c) => c.check === "pihome")!;
+    expect(pihome.ok).toBe(false);
+    expect(pihome.detail).toMatch(
+      /companion-pihome cannot be inspected: permission denied while trying to connect/,
+    );
+    expect(pihome.detail).not.toMatch(/never logged in|does not exist/);
+    expect(pihome.fix).not.toBe("qcr scan login");
     expect(calls.some((c) => c[0] === "run")).toBe(false);
   });
 
@@ -2019,9 +2225,7 @@ describe("qcr scan doctor", () => {
     expect(r.checks.map((c) => c.check)).toEqual(["pi", "reviewed_repo", "unit_cut"]);
     expect(r.ok).toBe(true);
     expect(pis[0]).toEqual([
-      "-p",
-      "--no-session",
-      "--no-extensions",
+      ...PROBE_ISOLATION,
       "--model",
       "made-up/large-3:medium",
       "Reply with the single word OK.",
@@ -2043,6 +2247,57 @@ describe("qcr scan doctor", () => {
     // with none handed, the child has this process's own
     const plain = hostPiProbe(undefined, process.execPath);
     expect((await plain(print, { timeoutMs: 20_000 })).stdout).toBe("unset");
+  });
+
+  // The scan runs the pinned pi (src/picli.ts: the SDK it imports, and that
+  // package's own bin for a child): the probe asks that pi, never one that
+  // happens to be on the PATH (none at all in the release image).
+  // MUTATION: default hostPiProbe's command to `pi` (a PATH lookup) — the
+  // PATH's stand-in answers "path-pi" and this fails.
+  it("the host probe runs the pinned pi under this node, never a pi on the PATH", async () => {
+    expect(hostProbeCommand()).toEqual({ command: process.execPath, prefix: [piCliPath()] });
+    const bin = join(dir, "bin");
+    mkdirSync(bin);
+    writeFileSync(join(bin, "pi"), "#!/bin/sh\necho path-pi\n", { mode: 0o755 });
+    const pinned = join(dir, "pinned-cli.mjs");
+    writeFileSync(pinned, 'process.stdout.write("pinned " + process.argv.slice(2).join(" "));\n');
+    const probe = hostPiProbe(
+      { PATH: `${bin}:${process.env.PATH ?? ""}` },
+      undefined,
+      () => pinned,
+    );
+    const r = await probe(["--version"], { timeoutMs: 20_000 });
+    expect(r).toMatchObject({ ok: true, stdout: "pinned --version" });
+    // Not installed: an answer naming why, never a throw.
+    const missing = hostPiProbe(undefined, undefined, () => {
+      throw new Error("pi SDK package not found");
+    });
+    expect(await missing(["--version"], { timeoutMs: 20_000 })).toMatchObject({
+      ok: false,
+      stderr: expect.stringMatching(/the pinned pi cannot be found: pi SDK package not found/),
+    });
+  });
+
+  // The probe sends a model one fixed line: nothing of the checkout the
+  // doctor was typed in (its AGENTS.md, .pi/ settings, skills, prompts) may
+  // reach that model, and it gets no tool to act with.
+  // MUTATION: drop `cwd` from hostPiProbe's runCommand call — the child runs
+  // in this process's cwd and this fails.
+  it("the host probe's pi runs in an empty private directory, removed after", async () => {
+    const script = join(dir, "where.mjs");
+    writeFileSync(
+      script,
+      'import { readdirSync } from "node:fs";\n' +
+        "process.stdout.write(JSON.stringify({ cwd: process.cwd(), entries: readdirSync(process.cwd()) }));\n",
+    );
+    const probe = hostPiProbe(undefined, undefined, () => script);
+    const r = await probe([], { timeoutMs: 20_000 });
+    expect(r.ok).toBe(true);
+    const seen = JSON.parse(r.stdout) as { cwd: string; entries: string[] };
+    expect(seen.entries).toEqual([]);
+    expect(seen.cwd).not.toBe(process.cwd());
+    expect(seen.cwd).toMatch(/qcr-scan-probe-[^/]+$/);
+    expect(existsSync(seen.cwd)).toBe(false);
   });
 
   it("with sandbox = host and no route: the check fails with the reason, and pi is not run", async () => {
