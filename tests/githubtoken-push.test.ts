@@ -72,7 +72,14 @@ describe("the server's half of the token push", () => {
   // the per-line grep and is written: this fails.
   it("refuses stdin that is not exactly one token, and leaves the file as it was", () => {
     writeFileSync(deployed(), OLD, { mode: 0o400 });
-    for (const bad of ["", "short", `${TOKEN}\n`, `${TOKEN}\njunk`, `${TOKEN} x`, "x".repeat(400)]) {
+    for (const bad of [
+      "",
+      "short",
+      `${TOKEN}\n`,
+      `${TOKEN}\njunk`,
+      `${TOKEN} x`,
+      "x".repeat(400),
+    ]) {
       const r = ship(bad);
       expect(r.code, JSON.stringify(bad)).not.toBe(0);
       expect(r.err).toMatch(/not one token/);
@@ -83,7 +90,11 @@ describe("the server's half of the token push", () => {
 
   it("refuses a run spec with no usable SANDBOX_ROOT", () => {
     writeFileSync(deployed(), OLD, { mode: 0o400 });
-    for (const text of ["RUNSPEC_VERSION=3\n", "SANDBOX_ROOT=relative/path\n", `SANDBOX_ROOT=${root} x\n`]) {
+    for (const text of [
+      "RUNSPEC_VERSION=3\n",
+      "SANDBOX_ROOT=relative/path\n",
+      `SANDBOX_ROOT=${root} x\n`,
+    ]) {
       writeFileSync(conf, text);
       const r = ship(TOKEN);
       expect(r.code, text).not.toBe(0);

@@ -241,8 +241,7 @@ export type SyncResult =
 
 /** What a push to the server's copy did. `changed` false: it held this token. */
 export type PushResult =
-  | { ok: true; to: string; changed: boolean }
-  | { ok: false; to: string; problem: string };
+  { ok: true; to: string; changed: boolean } | { ok: false; to: string; problem: string };
 
 export type ProvenToken =
   | {

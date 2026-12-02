@@ -481,7 +481,15 @@ describe("the push to the server", () => {
   // "-oProxyCommand=…" alias becomes an ssh option the cron line runs: this fails.
   it("the verb takes --push <ssh alias>, never one ssh would read as an option", () => {
     expect(
-      parseGithubTokenArgs(["sync", "--login", "dana-op", "--push", "review-box", "--secrets-dir", "/s"]),
+      parseGithubTokenArgs([
+        "sync",
+        "--login",
+        "dana-op",
+        "--push",
+        "review-box",
+        "--secrets-dir",
+        "/s",
+      ]),
     ).toEqual({ verb: "sync", gh: null, login: "dana-op", push: "review-box", secretsDir: "/s" });
     for (const bad of [
       ["sync", "--push"],
