@@ -72,7 +72,9 @@ Three rules hold everywhere:
   focus, the same on both.
 - **Drag selects, release copies.** Mouse reporting takes the terminal's own
   selection away, so the TUI gives one back: a rectangular block of exactly
-  what is on screen, as plain text, into the clipboard on release.
+  what is on screen, as plain text, into the clipboard on release. A click
+  acts at release, where it was pressed, so a drag that starts on a button,
+  a row or a link copies and acts on nothing.
 
 ### everywhere
 

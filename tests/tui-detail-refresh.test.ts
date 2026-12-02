@@ -235,7 +235,8 @@ describe("the operator's `r` and the help overlay", () => {
     mouse.handleMouse({ kind: "wheel-down", x: 10, y: 5 });
     expect(h.app.currentPr()).toBe(5012);
     expect(h.app.view.help).toBe(true);
-    mouse.handleMouse({ kind: "click", x: 10, y: 5 });
+    mouse.handleMouse({ kind: "click", x: 10, y: 5 }); // the press…
+    mouse.handleMouse({ kind: "release", x: 10, y: 5 }); // …released in place is the click
     expect(h.app.view.help).toBe(false); // a click dismisses it, as any key does
     expect(h.app.currentPr()).toBe(5012);
   });

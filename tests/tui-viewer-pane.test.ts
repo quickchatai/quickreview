@@ -412,7 +412,7 @@ describe("the viewer is not a terminal", () => {
         (z) => z.action.t === "viewer-lens" && z.action.lens === "pass-security",
       );
       expect(zone, "the pass-security row is a click target").toBeDefined();
-      h.streams.type(`\x1b[<0;${zone!.x1 + 2};${zone!.y1}M`);
+      h.streams.type(`\x1b[<0;${zone!.x1 + 2};${zone!.y1}M\x1b[<0;${zone!.x1 + 2};${zone!.y1}m`);
       await vi.advanceTimersByTimeAsync(5);
       expect(h.app.view.pi?.viewer?.stream).toBe("pass-security--deep");
       expect(stripAnsi(h.app.view.pi!.lines.join("\n"))).toContain("lens words for #5049");
@@ -422,7 +422,7 @@ describe("the viewer is not a terminal", () => {
       const base = (renderBoard(h.app.view, 100, 50).zones as Zone<BoardAction>[]).find(
         (z) => z.action.t === "viewer-lens" && z.action.lens === "pass-baseline",
       )!;
-      h.streams.type(`\x1b[<0;${base.x1 + 2};${base.y1}M`);
+      h.streams.type(`\x1b[<0;${base.x1 + 2};${base.y1}M\x1b[<0;${base.x1 + 2};${base.y1}m`);
       await vi.advanceTimersByTimeAsync(5);
       expect(h.app.view.pi?.viewer?.stream).toBe("pass-security--deep");
       expect(h.app.view.noticeLine ?? "").toMatch(/pass-baseline: no transcript yet/);

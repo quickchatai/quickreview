@@ -1045,7 +1045,7 @@ describe("metrics tab wiring", () => {
     const run = app.run();
     streams.type("6");
     await new Promise((r) => setTimeout(r, 0));
-    streams.type("\x1b[<0;19;2M"); // left press on `[ all ]`
+    streams.type("\x1b[<0;19;2M\x1b[<0;19;2m"); // left press on `[ all ]`
     expect(view.window).toBe("all");
     app.quit();
     await run;

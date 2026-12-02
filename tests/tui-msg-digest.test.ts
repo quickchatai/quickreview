@@ -802,11 +802,11 @@ describe("? help on a non-board tab", () => {
     };
     rig.streams.type("?");
     expect(framePlain(rig.app)).toContain("KEYS");
-    rig.streams.type("\x1b[<0;10;6M");
+    rig.streams.type("\x1b[<0;10;6M\x1b[<0;10;6m");
     expect(clicks).toBe(0);
     expect(rig.app.view.help).toBe(false);
     expect(framePlain(rig.app)).not.toContain("KEYS");
-    rig.streams.type("\x1b[<0;10;6M");
+    rig.streams.type("\x1b[<0;10;6M\x1b[<0;10;6m");
     expect(clicks).toBe(1);
     rig.app.quit();
     await running;
@@ -875,13 +875,13 @@ describe("input box mouse occlusion on a tab", () => {
         const target = frame.lines.findIndex((line) => stripAnsi(line).includes("MSG →"));
         expect(target).toBeGreaterThan(0);
         for (const y of [target, target + 1, target + 2, target + 3]) {
-          rig.streams.type(`\x1b[<0;10;${y}M`);
+          rig.streams.type(`\x1b[<0;10;${y}M\x1b[<0;10;${y}m`);
           rig.streams.type(`\x1b[<65;10;${y}M`);
         }
         expect(clicks).toBe(0);
         expect(wheels).toBe(0);
         expect(rig.app.view.inputBox?.text).toBe("preserve");
-        rig.streams.type("\x1b[<0;10;6M");
+        rig.streams.type("\x1b[<0;10;6M\x1b[<0;10;6m");
         expect(clicks).toBe(1); // visible tab content still answers
       } finally {
         rig.app.quit();

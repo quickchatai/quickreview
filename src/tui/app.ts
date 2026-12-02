@@ -1132,7 +1132,7 @@ export class App {
 
   private handleMouse(ev: MouseEvent): void {
     // The quit prompt is modal for the mouse as it is for the keyboard: a
-    // click is its "any other key" (cancel), and nothing under the prompt —
+    // press is its "any other key" (cancel), and nothing under the prompt —
     // a PR row, a GitHub link, the pi pane, the companion column, a tab's
     // zones — ever sees it. Wheel, drag and release are swallowed.
     if (this.view.confirmQuit) {
@@ -1197,22 +1197,37 @@ export class App {
       return;
     }
     if (ev.kind === "release") {
-      // A press with no drag is a plain click and has already been handled;
-      // there is nothing to copy and the anchor just goes away.
+      // A press released with no drag between is a CLICK, and it acts now, at
+      // the cell it was pressed on. Acting on the press itself fired the
+      // [button] (or row, or link) a copy drag merely started from: the drag's
+      // first motion arrives after the press, too late to take it back.
+      const click = this.selection ? undefined : this.selAnchor;
       if (this.selection) this.copySelection();
       else this.selAnchor = undefined;
       this.selFrame = undefined;
       this.selPane = undefined;
+      if (click) this.handlePointer({ kind: "click", x: click.x, y: click.y });
       return;
     }
-    // A new press starts a possible selection and clears the last highlight.
+    // A press starts a possible selection and clears the last highlight. What
+    // it was — a click, or the start of a drag — is known only at release.
     if (ev.kind === "click") {
       this.selAnchor = { x: ev.x, y: ev.y };
       if (this.selection) {
         this.selection = undefined;
         this.repaint();
       }
+      return;
     }
+    this.handlePointer(ev);
+  }
+
+  /** A finished click (a press released in place — `handleMouse`) or a wheel
+   * notch: whatever it lands on answers. */
+  private handlePointer(
+    ev: Extract<MouseEvent, { kind: "click" | "wheel-up" | "wheel-down" }>,
+  ): void {
+    const cols = this.out.columns ?? 80;
     // The command bar answers first, on every tab: a click on one of its
     // buttons IS that keypress, wherever it lands. EXCEPT while an input box
     // is open — a synthesized key would be typed into the box, and [⏎]

@@ -529,8 +529,8 @@ const settle = async (): Promise<void> => {
 };
 
 /** A click inside the pane region of a 100x24 board (piTop 12, rows 13–22). */
-const CLICK_IN_PANE = "\x1b[<0;40;18M";
-const CLICK_ON_ROW = "\x1b[<0;20;3M";
+const CLICK_IN_PANE = "\x1b[<0;40;18M\x1b[<0;40;18m";
+const CLICK_ON_ROW = "\x1b[<0;20;3M\x1b[<0;20;3m";
 
 describe("App ↔ pi mirror", () => {
   it("follows the selection through a debounce and caches per PR", async () => {
