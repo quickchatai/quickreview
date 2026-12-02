@@ -392,6 +392,48 @@ describe("the linker", () => {
     });
   });
 
+  it("the first round recorded after the comment is its round even with no finding at its anchor", () => {
+    // The comment is round 2's; round 2's record holds nothing at its anchor,
+    // and a LATER round's does. It stays unmatched rather than reaching ahead.
+    const h = harness();
+    h.round(H1, [posted({ key: "F1", line: 10 })], { review_id: null });
+    h.tick();
+    const posted2 = new Date(Date.parse(h.at()) + 30_000).toISOString();
+    h.round(H2, [posted({ key: "G1", line: 99 })], { review_id: null }); // recorded after posted2
+    h.round(H3, [posted({ key: "K1" })], { review_id: null }); // line 42, the comment's
+    h.capture.observeBotComments(PR, [
+      botComment({ id: 914, pull_request_review_id: null, created_at: posted2 }),
+    ]);
+    expect(h.capture.linkComments(PR)).toEqual({ linked: 0, unmatched: 1 });
+    expect(h.capture.commentsFor(PR)[0]).toMatchObject({ comment_id: 914, finding_key: null });
+  });
+
+  it("a record naming another PR's bot comment links nothing here, and the comment's own read puts it on its PR", () => {
+    const h = harness();
+    const OTHER = PR + 1;
+    h.round(H1, [posted({ key: "F1", thread_id: 990 })]);
+    h.store.registerBotComment(990, OTHER, "review_comment", 1);
+    h.capture.linkComments(PR);
+    expect(h.capture.commentsFor(PR)).toEqual([]);
+    // A row an earlier capture placed on the wrong PR (and linked there) is
+    // moved, unlinked, by the authoritative read of the comment on its own PR.
+    h.store.db
+      .prepare(
+        `INSERT INTO finding_comments (comment_id, pr, path, line, source, round_no, finding_key, via, linked_at, seen_at)
+         VALUES (991, ?, 'workers/ingest.py', 42, 'record', 1, 'F1', 'thread_id', ?, ?)`,
+      )
+      .run(PR, h.at(), h.at());
+    h.store.registerBotComment(991, OTHER, "review_comment", 1);
+    // Until it is read, the registry already keeps it from linking here.
+    h.capture.linkComments(PR);
+    expect(h.capture.commentsFor(PR)).toMatchObject([{ comment_id: 991, finding_key: null }]);
+    h.capture.observeBotComments(OTHER, [botComment({ id: 991 })]);
+    expect(h.capture.commentsFor(PR)).toEqual([]);
+    expect(h.capture.commentsFor(OTHER)).toMatchObject([
+      { comment_id: 991, pr: OTHER, source: "github", finding_key: null, via: null },
+    ]);
+  });
+
   it("a link guessed from a reply's drifted line is re-opened when the bot's own comment says where it was posted", async () => {
     const h = harness({ git: fakeGit({}, { "3f2a9c1": true }) });
     h.round(H1, [
