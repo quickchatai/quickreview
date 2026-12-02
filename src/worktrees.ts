@@ -179,7 +179,6 @@ export function reviewedHeadRef(pr: number, sha: string): string {
 export function isPlainBranchName(name: string): boolean {
   if (name.length === 0 || name.length > 255) return false;
   if (name.startsWith("-") || name === "@") return false;
-  // eslint-disable-next-line no-control-regex
   if (/[\u0000-\u0020\u007f~^:?*[\\]/.test(name)) return false;
   if (name.includes("..") || name.includes("@{") || name.includes("//")) return false;
   if (name.endsWith("/") || name.endsWith(".")) return false;
