@@ -18,6 +18,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { RELEASE_IMAGE_REPO } from "../onboard/steps/compose.js";
 import { stateHome } from "../install.js";
+import { RELEASE_VERSION_RE } from "./deploy-process.js";
 import { parseRetunes, RETUNES_FILE, type RetunesRead } from "../setup/retunelog.js";
 import type { TuiConfig } from "../config.js";
 import type { App } from "./app.js";
@@ -137,7 +138,7 @@ export function parseUpdateStatus(stdout: string): UpdateStatus | undefined {
 
 /** The release version spelling deploy.sh accepts: X.Y.Z, optionally
  * -prerelease. It names an image tag; "latest" is not one. */
-export const VERSION_RE = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$/;
+export const VERSION_RE = RELEASE_VERSION_RE;
 
 /** The package the releases are published as: the daemon image's ghcr
  * repository (`ghcr.io/<org>/<name>`), the one the compose route pulls. */
@@ -314,7 +315,9 @@ export function realLocalRunner(cwd: string): LocalRunner {
         resolvePromise({
           ok: err === null,
           stdout: String(stdout),
-          stderr: String(stderr),
+          // A spawn failure (no such binary, timeout) writes nothing to
+          // stderr: keep its cause so the failure explains itself.
+          stderr: String(stderr) !== "" || err === null ? String(stderr) : err.message,
           code: err === null ? 0 : 1,
         });
       });
@@ -330,7 +333,7 @@ export function parseBuildSha(
   stdout: string,
 ): { sha: string; at?: string; mode?: string } | undefined {
   const [sha, at, mode] = stdout.trim().split(/\s+/);
-  if (!sha || !/^[0-9a-f]{7,40}$/.test(sha)) return undefined;
+  if (!sha || !REVISION_RE.test(sha)) return undefined;
   return { sha, at, mode };
 }
 

@@ -19,7 +19,8 @@ import { join } from "node:path";
 import { spawn } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 
-const RELEASE_VERSION_RE = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$/;
+/** The one release-version grammar: deploy.sh's X.Y.Z, optionally -prerelease. */
+export const RELEASE_VERSION_RE = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$/;
 /** An ssh destination deploy.sh can be handed as QC_VM_HOST: printable, no
  * space, and never an option (a leading `-` would reach ssh as a flag). */
 const VM_HOST_RE = /^(?!-)[\x21-\x7e]+$/;
