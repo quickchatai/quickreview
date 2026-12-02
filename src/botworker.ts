@@ -126,6 +126,7 @@ import {
 } from "@quickchatai/pi-quickreview/src/modelroute.js";
 import { isPinned } from "@quickchatai/pi-quickreview/src/reviewconfig.js";
 import type {
+  Runtime,
   RuntimeSession,
   SessionSpec,
   TurnOptions,
@@ -1246,13 +1247,24 @@ async function openSession(
     const born = await runtime.create({ ...sessionSpec, sessionDir: spec.session_dir });
     return { session: born, tools, resumed: false, file: undefined, continuing: false };
   }
+  const resumed = await resumeUnderOwnId(runtime, file, sessionSpec);
+  return { session: resumed, tools, resumed: true, file, continuing: jsonlHasMarker(file, marker) };
+}
+
+/** Resume a session JSONL and refuse a session that came back under another id:
+ * a worker's resume must continue the PR's conversation, never fork it. */
+export async function resumeUnderOwnId(
+  runtime: Pick<Runtime, "resume">,
+  file: string,
+  spec: SessionSpec,
+): Promise<RuntimeSession> {
   const id = headerId(file);
-  const resumed = await runtime.resume(file, sessionSpec);
+  const resumed = await runtime.resume(file, spec);
   if (id !== null && resumed.id !== id) {
     await resumed.dispose();
     throw new Error(`the resumed session id ${resumed.id} is not the JSONL's ${id}`);
   }
-  return { session: resumed, tools, resumed: true, file, continuing: jsonlHasMarker(file, marker) };
+  return resumed;
 }
 
 /** An answer worker's session: the PR's newest JSONL resumed under its own id (an
@@ -1280,12 +1292,7 @@ async function openAnswerSession(
     warn: (m) => log(`botworker: ${m}`),
     ...(deps.openViking ? { openViking: deps.openViking } : {}),
   });
-  const id = headerId(file);
-  const resumed = await runtime.resume(file, sessionSpecOf(spec, env, answer));
-  if (id !== null && resumed.id !== id) {
-    await resumed.dispose();
-    throw new Error(`the resumed session id ${resumed.id} is not the JSONL's ${id}`);
-  }
+  const resumed = await resumeUnderOwnId(runtime, file, sessionSpecOf(spec, env, answer));
   return {
     session: resumed,
     tools: undefined,

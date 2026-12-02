@@ -25,6 +25,7 @@ import {
 } from "@quickchatai/pi-quickreview/src/identity.js";
 import type { Config } from "./config.js";
 import type { SearchIssueItem } from "./github.js";
+import { mapPool } from "./mappool.js";
 import type { FeedbackSignalRow, RoundRow } from "./state.js";
 
 /** How far back the human half looks, by default. */
@@ -227,24 +228,6 @@ export function humanCommentsOf(pr: PrReviews, cfg: Config): HumanComment[] {
       });
     }
   }
-  return out;
-}
-
-async function mapPool<T, R>(
-  items: T[],
-  workers: number,
-  fn: (item: T) => Promise<R>,
-): Promise<R[]> {
-  const out = new Array<R>(items.length);
-  let next = 0;
-  const worker = async (): Promise<void> => {
-    for (;;) {
-      const i = next++;
-      if (i >= items.length) return;
-      out[i] = await fn(items[i]!);
-    }
-  };
-  await Promise.all(Array.from({ length: Math.max(1, Math.min(workers, items.length)) }, worker));
   return out;
 }
 
