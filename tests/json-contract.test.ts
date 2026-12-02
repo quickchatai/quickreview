@@ -41,6 +41,7 @@ import { runDetachedVerb, type DetachDeps } from "../src/reviewdetach.js";
 import {
   REVIEW_SCHEMA_VERSION,
   SCAN_SCHEMA_VERSION,
+  V2_PREVIEW_FIELDS,
   VERSION_SCHEMA_VERSION,
   withSchemaVersion,
 } from "@quickchatai/pi-quickreview/src/contract.js";
@@ -182,6 +183,21 @@ describe("the committed golden outputs", () => {
         .map((f) => f.replace(/\.json$/, ""))
         .sort(),
     ).toEqual([...REVIEW_GOLDENS, ...REVIEW_V1_GOLDENS, ...SCAN_GOLDENS, "version"].sort());
+  });
+
+  // A result stored under version 1 is restamped as version 2 only when its
+  // preview carries what version 2 added to a preview's required fields.
+  // MUTATION: drop "tiers" from V2_PREVIEW_FIELDS
+  // (packages/pi-plugin/src/contract.ts) — a stored result with no tiers is
+  // restamped into a payload its schema refuses, and this fails.
+  it("the preview fields a version-1 result needs to be restamped are those version 2 added", () => {
+    const required = (s: Json): string[] =>
+      ((s["$defs"] as Record<string, Json>)["preview"]!["required"] as string[]) ?? [];
+    expect([...V2_PREVIEW_FIELDS].sort()).toEqual(
+      required(review)
+        .filter((f) => !required(reviewV1).includes(f))
+        .sort(),
+    );
   });
 
   it("the schema files pin the version the code prints", () => {

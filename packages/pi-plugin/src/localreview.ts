@@ -37,7 +37,7 @@ import { splitModelSpec, TIER_LEVELS, type ModelsConfig } from "./reviewconfig.j
 import { foldTier, PASS_TIER_ORDER, type PassTier } from "./types.js";
 import { parseUnifiedDiff } from "./diffinput.js";
 import { nodeExec, runOrThrow } from "./execfn.js";
-import { reviewVersionFor, toReviewNative, toReviewV1 } from "./contract.js";
+import { REVIEW_SCHEMA_VERSION, reviewVersionFor, toReviewNative, toReviewV1 } from "./contract.js";
 import { MEASURED } from "./measured.js";
 
 /** A git command's stdout, trimmed; throws with git's own words. */
@@ -716,6 +716,13 @@ export function contractOneNoPrice(spec: string, measured: string | null): strin
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 
+/** What a version-2 reader is told of a result an older qcr stored under
+ * version 1, whose preview lacks what version 2 states (`toReviewNative`). */
+export const OLDER_RESULT_REFUSAL =
+  "this review's result was written by an older qcr in review schema 1, and its preview " +
+  "names no model, alternatives, tiers or price_basis, which version 2 states: read it " +
+  "with `qcr --schema 1`";
+
 /**
  * A review payload as the caller's contract reads it (contract.ts): under the
  * code's own version for a caller that named none or the current one; for
@@ -726,17 +733,32 @@ const isRecord = (v: unknown): v is Record<string, unknown> =>
  * its own fields and loses the result), and `refused` holds the words. With
  * no model route behind the preview the words are the login refusal, which
  * the host skills key on; otherwise they say the review has no measured
- * price.
+ * price. The same holds the other way round: a result an older qcr stored
+ * under version 1 is never restamped into a version 2 its preview does not
+ * satisfy (`toReviewNative`); its version-2 reader is refused in version 2's
+ * shape, with `OLDER_RESULT_REFUSAL`.
  */
 export function reviewForContract(
   contract: number | undefined,
   payload: Record<string, unknown>,
   surface: RouteSurface = "app",
 ): { data: Record<string, unknown>; refused: string | null } {
-  if (reviewVersionFor(contract) !== 1) return { data: toReviewNative(payload), refused: null };
+  const wrapped = isRecord(payload["result"]) ? payload["result"] : payload;
+  /** The refusal in the payload's place: a status keeps what it says of the
+   * run, a review's own payload keeps nothing. */
+  const refusing = (version: number, refused: string) => {
+    const { schema_version: _was, result: _result, preview: _preview, ...own } = payload;
+    const kept = wrapped === payload ? {} : own;
+    return { data: { schema_version: version, ...kept, ok: false, errors: [refused] }, refused };
+  };
+  if (reviewVersionFor(contract) !== 1) {
+    const native = toReviewNative(payload);
+    return native !== null
+      ? { data: native, refused: null }
+      : refusing(REVIEW_SCHEMA_VERSION, OLDER_RESULT_REFUSAL);
+  }
   const projected = toReviewV1(payload);
   if (projected !== null) return { data: projected, refused: null };
-  const wrapped = isRecord(payload["result"]) ? payload["result"] : payload;
   const preview = isRecord(wrapped["preview"]) ? wrapped["preview"] : {};
   const model = preview["model"];
   const spec = isRecord(model) && typeof model["spec"] === "string" ? model["spec"] : "";
@@ -745,10 +767,7 @@ export function reviewForContract(
     preview["price_basis"] === "unknown"
       ? refusalText({ code: "no-credential" }, surface)
       : contractOneNoPrice(spec, null);
-  const { schema_version: _was, result: _result, preview: _preview, ...own } = payload;
-  // A status keeps what it says of the run; a review's own payload keeps nothing.
-  const kept = wrapped === payload ? {} : own;
-  return { data: { schema_version: 1, ...kept, ok: false, errors: [refused] }, refused };
+  return refusing(1, refused);
 }
 
 // ---- the findings in a terminal ------------------------------------------------------

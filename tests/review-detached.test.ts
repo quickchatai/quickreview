@@ -310,16 +310,33 @@ describe("status", () => {
 describe("the contract a caller names", () => {
   // What a review printed is kept as it printed it (version 2); each verb
   // prints for the contract its own caller named (`DetachDeps.contract`).
+  /** What version 2 added to a preview, as a review of this build prints it. */
+  const V2_FIELDS = {
+    alternatives: [],
+    tiers: { light: ":low", standard: ":medium", deep: ":high" },
+  };
   const MEASURED_RESULT = {
     schema_version: 2,
     ok: true,
-    preview: { price_basis: "measured", estimate_usd: 1.5, cap_usd: 3, model: { spec: "a/m" } },
+    preview: {
+      price_basis: "measured",
+      estimate_usd: 1.5,
+      cap_usd: 3,
+      model: { spec: "a/m" },
+      ...V2_FIELDS,
+    },
     findings: {},
   };
   const UNMEASURED_RESULT = {
     schema_version: 2,
     ok: true,
-    preview: { price_basis: "unmeasured", estimate_usd: null, cap_usd: 15, model: { spec: "b/o" } },
+    preview: {
+      price_basis: "unmeasured",
+      estimate_usd: null,
+      cap_usd: 15,
+      model: { spec: "b/o" },
+      ...V2_FIELDS,
+    },
     findings: {},
   };
 
@@ -356,12 +373,40 @@ describe("the contract a caller names", () => {
       state: "done",
       result: { ...MEASURED_RESULT, schema_version: 1 },
     });
-    // and a result an older qcr stored under version 1 reads as version 2 for a reader on 2
+    // and a result stored under version 1 by a run on contract 1 (a projection
+    // of version 2) reads as version 2 for a reader on 2
     const old = harness();
     await runDetachedVerb("start", [], true, old.deps);
     finish(old, "run1", 0, { ...MEASURED_RESULT, schema_version: 1 });
     expect(await runDetachedVerb("status", [], true, { ...old.deps, contract: 2 })).toBe(0);
     expect(json(old)).toMatchObject({ schema_version: 2, result: { schema_version: 2 } });
+  });
+
+  // MUTATION: restamp every stored result in toReviewNative
+  // (packages/pi-plugin/src/contract.ts) — an older qcr's result goes out as
+  // version 2 with no model, tiers or price basis in its preview, and this fails.
+  it("a result an older qcr stored under version 1 is refused for a version-2 reader, and read under contract 1", async () => {
+    const h = harness();
+    await runDetachedVerb("start", [], true, h.deps);
+    const older = {
+      schema_version: 1,
+      ok: true,
+      preview: { lenses: ["pass-a"], estimate_usd: 1.5, cap_usd: 3, key: "0123456789abcdef" },
+      findings: { P1: [{ title: "x" }] },
+    };
+    finish(h, "run1", 0, older);
+    for (const contract of [undefined, 2]) {
+      h.lines.length = 0;
+      const deps = contract === undefined ? h.deps : { ...h.deps, contract };
+      expect(await runDetachedVerb("status", [], true, deps)).toBe(1);
+      const j = json(h);
+      expect(j).toMatchObject({ schema_version: 2, ok: false, run_id: "run1", state: "done" });
+      expect(j.errors[0]).toMatch(/older qcr in review schema 1.*`qcr --schema 1`/);
+      expect(j).not.toHaveProperty("result");
+    }
+    h.lines.length = 0;
+    expect(await runDetachedVerb("status", [], true, { ...h.deps, contract: 1 })).toBe(0);
+    expect(json(h)).toMatchObject({ schema_version: 1, state: "done", result: older });
   });
 
   // MUTATION: return the v1 projection for an unmeasured preview (print
