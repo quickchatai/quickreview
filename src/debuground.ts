@@ -56,6 +56,8 @@ import { killHostPane, leaseLastActivity, writePrivateSpec } from "./takeover.js
 import type { Tmux } from "./tmux.js";
 import {
   WorkerLeases,
+  panePendingLease,
+  recordPaneProcess,
   judgeLease,
   leaseStillRuns,
   realProc,
@@ -500,12 +502,7 @@ export class DebugRoundManager {
       );
       const pid = await tmux.panePid(session);
       if (pid === undefined) throw new Error("the debug pi did not start (no tmux pane)");
-      const identity = this.proc.identity(pid);
-      this.leases.update(session, lease.token, {
-        pid,
-        pgid: identity?.pgid ?? pid,
-        start_time: identity?.start ?? null,
-      });
+      recordPaneProcess(this.leases, this.proc, session, lease.token, pid);
       this.running.set(pr, {
         commandId: claimed.id,
         roundNo: claimed.round_no,
@@ -573,20 +570,15 @@ export class DebugRoundManager {
   }
 
   private processLease(token: string, row: SessionCommandRow, session: string): WorkerLease {
-    return {
-      v: 1,
-      owner_token: token,
-      command_id: row.id,
+    return panePendingLease(this.proc, {
+      token,
+      commandId: row.id,
       session,
       pr: row.pr,
       generation: row.attempt,
-      pid: null,
-      pgid: null,
-      start_time: null,
-      boot_id: this.proc.bootId(),
       command: `debugroundpi --pr ${row.pr}`,
-      created_at: this.iso(),
-    };
+      createdAt: this.iso(),
+    });
   }
 
   private planFor(

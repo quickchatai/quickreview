@@ -32,9 +32,9 @@
 // Linter and formatter configs are NOT a style guide here: what a tool
 // enforces is CI's job, and the review reads CI, it never re-runs it.
 // Total: an unreadable tree is "no guide", never an error.
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
-import { resolveInsideCheckout } from "./lintconfig.js";
+import { realCheckoutRoot, resolveInsideCheckout } from "./lintconfig.js";
 
 export const GUIDE_MIN_LINES = 15;
 export const SECTION_MIN_LINES = 8;
@@ -246,12 +246,8 @@ export function findStyleGuide(root: string): string[] {
   // PR's, and a guide symlinked (or reached through a symlinked docs/) to a
   // file outside it — a secret the container can read — would be named in
   // the plan and read in full by pass-style. A link that stays inside is fine.
-  let realRoot: string;
-  try {
-    realRoot = realpathSync(root);
-  } catch {
-    return [];
-  }
+  const realRoot = realCheckoutRoot(root);
+  if (realRoot === null) return [];
   const inside = (rel: string): string | null => resolveInsideCheckout(root, realRoot, rel);
   const listing: string[] = [];
   for (const d of ["", "docs", "doc", ".github", ".github/instructions"]) {
