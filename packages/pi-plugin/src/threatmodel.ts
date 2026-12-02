@@ -191,15 +191,30 @@ export function threatModelHits(
   tm: ThreatModel,
   files: readonly string[],
 ): { entry: string[]; control: string[]; sink: string[] } {
-  const hits = (entries: readonly string[]): string[] => {
-    const out: string[] = [];
+  const h = threatModelHitFiles(tm, files);
+  return { entry: h.entry.globs, control: h.control.globs, sink: h.sink.globs };
+}
+
+/** `threatModelHits` with the changed files that fired each kind (the files
+ * matching any of its hit globs, in the order given, without repeats). */
+export function threatModelHitFiles(
+  tm: ThreatModel,
+  files: readonly string[],
+): Record<"entry" | "control" | "sink", { globs: string[]; files: string[] }> {
+  const hits = (entries: readonly string[]): { globs: string[]; files: string[] } => {
+    const globs: string[] = [];
+    const matched = new Set<string>();
     for (const entry of entries) {
       const glob = threatModelEntryGlob(entry);
-      if (glob === null || out.includes(glob)) continue;
+      if (glob === null || globs.includes(glob)) continue;
       const match = globMatcherOrNothing([glob]);
-      if (files.some(match)) out.push(glob);
+      const fired = files.filter(match);
+      if (fired.length > 0) {
+        globs.push(glob);
+        for (const f of fired) matched.add(f);
+      }
     }
-    return out;
+    return { globs, files: files.filter((f) => matched.has(f)).filter((f, i, a) => a.indexOf(f) === i) };
   };
   return { entry: hits(tm.entryPoints), control: hits(tm.controls), sink: hits(tm.sinks) };
 }
