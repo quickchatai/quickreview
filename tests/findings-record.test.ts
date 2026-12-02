@@ -701,6 +701,19 @@ describe("RecheckWatcher findings record", () => {
     return name;
   }
 
+  /** The post route's record of the recheck's change request (src/postops.ts
+   * `audit`): what the watcher takes as proof that it reached GitHub. */
+  function changeRequestPosted(pr: number): void {
+    store.logEvent("ipc_post", pr, {
+      op: "post.review",
+      command_id: "c-wake",
+      lease: "none",
+      outcome: "posted",
+      event: "REQUEST_CHANGES",
+      head_sha: HEAD,
+    });
+  }
+
   function watcher(): RecheckWatcher {
     return new RecheckWatcher({
       cfg,
@@ -736,12 +749,26 @@ describe("RecheckWatcher findings record", () => {
         },
       ],
     });
+    changeRequestPosted(55);
     await watcher().handleFile(decision(55, "request_changes"));
     const rows = store.findingsForRound(55, 4);
     expect(rows).toHaveLength(1);
     // Prefixed so a recheck's rows can never collide with the round's own.
     expect(rows[0]?.finding_key).toBe(`recheck:${HEAD.slice(0, 12)}:r1`);
     expect(rows[0]?.round_id).toBeNull();
+  });
+
+  // The approval did not back down when its change request never reached
+  // GitHub, so "how often the review backs down" must not count it.
+  it("a change request that never posted records no findings", async () => {
+    store.recordReviewedHead(57, { head_sha: HEAD, verdict: "APPROVE", round_no: 4 });
+    writeRecord(`pr-57-recheck-${HEAD.slice(0, 12)}.json`, {
+      pr: 57,
+      head_sha: HEAD,
+      findings: [{ id: "r1", lens: "recheck", severity: "P1", disposition: "posted", reason: "r" }],
+    });
+    await watcher().handleFile(decision(57, "request_changes"));
+    expect(store.findingsForRound(57, 4)).toEqual([]);
   });
 
   it("an absent recheck record is logged and nothing else — no anomaly, no nudge", async () => {
@@ -755,6 +782,7 @@ describe("RecheckWatcher findings record", () => {
       stale_recheck: 0,
       migration_gate: 0,
     });
+    changeRequestPosted(56);
     await watcher().handleFile(decision(56, "request_changes"));
     expect(anomalyKinds()).toEqual([]);
     expect(store.roundFindings(56)).toEqual([]);

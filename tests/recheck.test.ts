@@ -1599,6 +1599,18 @@ describe("recheck decisions", () => {
     (
       store.db.prepare("SELECT kind FROM events WHERE pr = ?").all(PR) as Array<{ kind: string }>
     ).map((e) => e.kind);
+  /** The post route's record of a review it sent (src/postops.ts `audit`). */
+  const posted = (event: string, outcome = "posted", head = HEAD, op = "post.review"): void =>
+    store.logEvent("ipc_post", PR, {
+      op,
+      command_id: "c-wake",
+      lease: "none",
+      outcome,
+      event,
+      head_sha: head,
+    });
+  /** The recheck's own change request, sent at the decision's head. */
+  const changeRequestPosted = (head = HEAD): void => posted("REQUEST_CHANGES", "posted", head);
 
   it.each(["APPROVE", "REQUEST_CHANGES"])(
     "a superseded decision preserves a newer %s review lifecycle and withheld mark",
@@ -1609,6 +1621,7 @@ describe("recheck decisions", () => {
         .run(newer, PR);
       store.recordReviewedHead(PR, { head_sha: newer, verdict, round_no: 2 });
       store.recordApprovalWithheld(PR, { head_sha: newer, ci_state: "red", reason: "red-ci" });
+      changeRequestPosted();
       write({ pr: PR, head_sha: HEAD, outcome: "request_changes", reason: "old result" });
       await watcher.sweep();
       expect(store.getPr(PR)?.state).toBe("tracked");
@@ -1683,12 +1696,81 @@ describe("recheck decisions", () => {
 
   it("request_changes clears the withheld mark — approval is off the table", async () => {
     store.recordApprovalWithheld(PR, { head_sha: OLD, ci_state: "red", reason: "red-ci" });
+    changeRequestPosted();
     write({ pr: PR, head_sha: HEAD, outcome: "request_changes", reason: "regression" });
     await watcher.sweep();
     expect(store.approvalWithheld(PR)).toBeUndefined();
   });
 
+  // A recheck held behind a round is delivered on that round's own worker, so
+  // its post carries the round's key. When the round had already approved,
+  // the journal answered the change request with the approval's receipt and
+  // nothing was sent. What stands on GitHub is the approval (or, withheld for
+  // CI or in person mode, its COMMENT), so the lifecycle stays where that
+  // review left it.
+  // MUTATION: drop the changeRequestLanded check in RecheckWatcher.handleFile — this fails.
+  it.each(["APPROVE", "COMMENT"])(
+    "a change request answered by the round's %s receipt never moves the PR",
+    async (postedEvent) => {
+      store.recordReviewedHead(PR, { head_sha: HEAD, verdict: "APPROVE", round_no: 2 });
+      store.recordReviewedHead(PR, { head_sha: HEAD, posted_event: postedEvent });
+      store.recordApprovalWithheld(PR, { head_sha: HEAD, ci_state: "red", reason: "red-ci" });
+      expect(store.claimRecheck(PR, "fp-ci", { head_sha: HEAD, trigger: "ci" })).toBe(true);
+      // The round's own approval, posted after the question was asked.
+      posted("APPROVE", "posted", HEAD, "post.approval");
+      write({
+        pr: PR,
+        head_sha: HEAD,
+        outcome: "request_changes",
+        reason: "CI shows a regression",
+      });
+      await watcher.sweep();
+      expect(store.getPr(PR)?.state).toBe("tracked");
+      expect(standingVerdict(store.reviewedHead(PR))).toBe("APPROVE");
+      expect(store.approvalWithheld(PR)?.head_sha).toBe(HEAD);
+      expect(kinds()).toContain("recheck_change_request_unposted");
+      expect(kinds()).not.toContain("recheck_request_changes");
+    },
+  );
+
+  it("a change request posted before the question was asked is no proof of this one", async () => {
+    changeRequestPosted();
+    store.db
+      .prepare("UPDATE events SET ts = '2020-01-01T00:00:00.000Z' WHERE kind = 'ipc_post'")
+      .run();
+    expect(store.claimRecheck(PR, "fp-push", { head_sha: HEAD, trigger: "push" })).toBe(true);
+    write({ pr: PR, head_sha: HEAD, outcome: "request_changes", reason: "regression" });
+    await watcher.sweep();
+    expect(store.getPr(PR)?.state).toBe("tracked");
+    expect(kinds()).toContain("recheck_change_request_unposted");
+  });
+
+  it.each([
+    ["at another head", () => changeRequestPosted(OLD)],
+    ["refused by a guard", () => posted("REQUEST_CHANGES", "blocked:no-new-evidence")],
+    ["as a COMMENT", () => posted("COMMENT")],
+  ])("a change request %s is no proof", async (_name, record) => {
+    record();
+    write({ pr: PR, head_sha: HEAD, outcome: "request_changes", reason: "regression" });
+    await watcher.sweep();
+    expect(store.getPr(PR)?.state).toBe("tracked");
+    expect(kinds()).toContain("recheck_change_request_unposted");
+  });
+
+  it.each(["posted", "posted-unconfirmed", "posted-from-marker", "dryrun"])(
+    "a change request the post route recorded as %s moves the PR",
+    async (outcome) => {
+      expect(store.claimRecheck(PR, "fp-push", { head_sha: HEAD, trigger: "push" })).toBe(true);
+      posted("REQUEST_CHANGES", outcome);
+      write({ pr: PR, head_sha: HEAD, outcome: "request_changes", reason: "regression" });
+      await watcher.sweep();
+      expect(store.getPr(PR)?.state).toBe("awaiting_author");
+      expect(kinds()).toContain("recheck_request_changes");
+    },
+  );
+
   it("moves APPROVE → REQUEST_CHANGES when the session found a regression", async () => {
+    changeRequestPosted();
     write({
       pr: PR,
       head_sha: HEAD,
@@ -1707,6 +1789,7 @@ describe("recheck decisions", () => {
     store.recordReviewedHead(PR, { head_sha: HEAD, verdict: "APPROVE", round_no: 1 });
     store.recordReviewedHead(PR, { head_sha: HEAD, posted_event: "REQUEST_CHANGES" });
     expect(standingVerdict(store.reviewedHead(PR))).toBe("APPROVE");
+    changeRequestPosted();
     write({ pr: PR, head_sha: HEAD, outcome: "request_changes", reason: "CI shows a regression" });
     await watcher.sweep();
     expect(standingVerdict(store.reviewedHead(PR))).toBe("REQUEST_CHANGES");
@@ -1718,6 +1801,7 @@ describe("recheck decisions", () => {
   it("a change request softened to a COMMENT still becomes the standing verdict", async () => {
     store.recordReviewedHead(PR, { head_sha: HEAD, verdict: "APPROVE", round_no: 1 });
     store.recordReviewedHead(PR, { head_sha: HEAD, posted_event: "COMMENT" });
+    changeRequestPosted();
     write({ pr: PR, head_sha: HEAD, outcome: "request_changes", reason: "CI shows a regression" });
     await watcher.sweep();
     expect(standingVerdict(store.reviewedHead(PR))).toBe("REQUEST_CHANGES");
@@ -1736,6 +1820,7 @@ describe("recheck decisions", () => {
       stale_recheck: 0,
       migration_gate: 0,
     });
+    changeRequestPosted();
     write({ pr: PR, head_sha: HEAD, outcome: "request_changes", reason: "regression" });
     await watcher.sweep();
     const row = store.getPr(PR);
@@ -1758,6 +1843,7 @@ describe("recheck decisions", () => {
       stale_recheck: 0,
       migration_gate: 0,
     });
+    changeRequestPosted();
     write({ pr: PR, head_sha: HEAD, outcome: "request_changes", reason: "regression" });
     await watcher.sweep();
     expect(store.getPr(PR)?.head_sha).toBe(NEWER);

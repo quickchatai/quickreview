@@ -439,13 +439,22 @@ class PostOps {
 
   /** The daemon's record of every post op. Its `posted` and `posted-from-marker`
    * outcomes are what a lost worker's posts are counted by
-   * (StateStore.commandPostsLanded). */
-  private audit(ctx: RequestContext, op: string, outcome: string): void {
+   * (StateStore.commandPostsLanded). A review that went out (or, in dry-run,
+   * was recorded) also names the event the session asked for and the head it
+   * landed at: the recheck watcher's proof that a change request reached
+   * GitHub (StateStore.reviewPostLanded). */
+  private audit(
+    ctx: RequestContext,
+    op: string,
+    outcome: string,
+    review?: { event: ReviewEvent; head_sha: string },
+  ): void {
     this.d.store.logEvent("ipc_post", ctx.pr, {
       op,
       command_id: ctx.commandId,
       lease: ctx.lease,
       outcome,
+      ...(review ? { event: review.event, head_sha: review.head_sha.toLowerCase() } : {}),
     });
   }
 
@@ -689,6 +698,23 @@ class PostOps {
     const dry = this.d.adapter.gate.isDryRun;
     return j.locked(ctx.pr, keyed.round, keyed.key, async () => {
       const slot = j.check(ctx.pr, keyed.round, keyed.key);
+      // A receipt answers only a request for the review it was made for. A
+      // recheck held behind the round is delivered on the round's own worker
+      // after its turns and posts under the round's key; its change request is
+      // a different review, which one round's key cannot carry. Refused, and
+      // never answered "already confirmed" by the round's approval with
+      // nothing sent.
+      const owner =
+        slot === "confirmed" || slot === "deferred" || (slot === "dryrun" && dry)
+          ? j.intendedEvent(ctx.pr, keyed.round, keyed.key)
+          : undefined;
+      if (owner !== undefined && owner !== event) {
+        this.audit(ctx, op, "blocked:other-review");
+        throw new IpcError(
+          "blocked",
+          `posting for ${keyed.key} already holds this round's ${owner} review at ${head.slice(0, 7)}, and one round posts one review: this ${event} is a different one. Nothing was posted — do not report it as posted.`,
+        );
+      }
       switch (slot) {
         case "confirmed":
           return alreadyConfirmed(keyed.key);
@@ -949,7 +975,7 @@ class PostOps {
         const actual = actualEventOf(res.dryRunFile) ?? event;
         j.dryrun({ ...ident, intended: event, actual, payload: jobPayload });
       }
-      this.audit(ctx, op, "dryrun");
+      this.audit(ctx, op, "dryrun", { event, head_sha: r.head });
       return {
         status: "dryrun",
         dryrun_file: res.dryRunFile,
@@ -965,14 +991,14 @@ class PostOps {
       } catch (e) {
         // The review IS on GitHub. Leave the receipt `prepared`: the verdict
         // watcher and the outbox reconcile it from the marker.
-        this.audit(ctx, op, "posted-unconfirmed");
+        this.audit(ctx, op, "posted-unconfirmed", { event, head_sha: r.head });
         throw new IpcError(
           "post_failed",
           `the review was posted but its receipt could not be confirmed (${this.describe(e)}); the daemon reconciles it`,
         );
       }
     }
-    this.audit(ctx, op, "posted");
+    this.audit(ctx, op, "posted", { event, head_sha: r.head });
     return {
       status: "posted",
       ...(response?.html_url ? { review_url: response.html_url } : {}),
@@ -1029,7 +1055,7 @@ class PostOps {
       };
     }
     j.confirm({ ...ident, intended: event, payload: jobPayload, response: marker });
-    this.audit(ctx, "post", "posted-from-marker");
+    this.audit(ctx, "post", "posted-from-marker", { event, head_sha: ident.head });
     return {
       status: "posted",
       review_id: marker.id,

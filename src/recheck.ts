@@ -1638,7 +1638,9 @@ export interface RecheckWatcherDeps {
  * Consumes `verdict/pr-<n>-recheck-<head12>.json`. It touches GitHub not at
  * all: on `uphold` there is nothing to say, and on `request_changes` the
  * session has already posted the review through the gated scripts — the daemon
- * only moves the lifecycle state.
+ * only moves the lifecycle state, and only on the post route's record that
+ * this change request went out (`changeRequestLanded`): a decision whose
+ * review never reached GitHub moves nothing.
  *
  * Neither outcome moves the reviewed-head mark to a new head. The mark
  * records what was really REVIEWED and posted; an upheld recheck posted
@@ -1796,6 +1798,28 @@ export class RecheckWatcher {
     );
   }
 
+  /**
+   * Whether this decision's change request reached GitHub (or, in a dry-run
+   * install, the gate's record): a REQUEST_CHANGES the daemon's post route
+   * sent at the decision's head after the question at that head was first
+   * asked. A post at the same head is not enough. A recheck held behind a
+   * round is delivered on that round's own worker and posts under the
+   * round's key, so once the round had posted, the round's receipt answered
+   * the change request and nothing was sent; a guard's refusal sends nothing
+   * either. Neither leaves this record.
+   */
+  private changeRequestLanded(pr: number, head: string): boolean {
+    const { store } = this.deps;
+    const asked = store
+      .rechecksFor(pr)
+      .find((claim) => claim.head_sha.toLowerCase() === head.toLowerCase());
+    return store.reviewPostLanded(pr, {
+      event: "REQUEST_CHANGES",
+      head_sha: head,
+      since: asked?.created_at ?? null,
+    });
+  }
+
   private superseded(pr: number, head: string): boolean {
     const { store } = this.deps;
     const mark = store.reviewedHead(pr);
@@ -1861,6 +1885,22 @@ export class RecheckWatcher {
           file: name,
           head_sha: d.head_sha,
         });
+        this.archive(name);
+        return true;
+      }
+      if (d.outcome === "request_changes" && !this.changeRequestLanded(pr, d.head_sha)) {
+        // Nothing of this decision reached GitHub, so nothing of it applies:
+        // what stands there is the review that stood before, and the
+        // lifecycle, the mark, the withheld approval and the findings rows
+        // all stay as that review left them.
+        this.deps.store.logEvent("recheck_change_request_unposted", pr, {
+          file: name,
+          head_sha: d.head_sha,
+          reason: d.reason ?? null,
+        });
+        this.deps.log?.(
+          `recheck: #${pr} request_changes at ${d.head_sha.slice(0, 7)} has no posted change request — the PR stays where its posted review left it`,
+        );
         this.archive(name);
         return true;
       }

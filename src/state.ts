@@ -4585,6 +4585,35 @@ export class StateStore {
     ).n;
   }
 
+  /**
+   * Whether the daemon's post route sent a review the session asked for as
+   * `event` at `headSha` on `pr`, at or after `sinceIso` (null: any time): an
+   * `ipc_post` audit row (src/postops.ts `audit`) whose outcome says it is on
+   * GitHub, or, in a dry-run install, that the gate recorded it. The event is
+   * the one asked for, so a change request guard 1 softened to a COMMENT
+   * still counts as a change request. A refusal, a failure, a deferral and a
+   * post answered by an earlier receipt write no such row.
+   */
+  reviewPostLanded(
+    pr: number,
+    q: { event: string; head_sha: string; since: string | null },
+  ): boolean {
+    return (
+      this.db
+        .prepare(
+          `SELECT 1 FROM events
+            WHERE kind = 'ipc_post' AND pr = ? AND json_valid(payload)
+              AND json_extract(payload, '$.outcome') IN
+                ('posted', 'posted-from-marker', 'posted-unconfirmed', 'dryrun')
+              AND json_extract(payload, '$.event') = ?
+              AND lower(json_extract(payload, '$.head_sha')) = lower(?)
+              AND (? IS NULL OR ts >= ?)
+            LIMIT 1`,
+        )
+        .get(pr, q.event, q.head_sha, q.since, q.since) !== undefined
+    );
+  }
+
   /** Lowest round_no on a PR (null when it has no rounds) — the importer
    * numbers historical rounds *below* it so live numbering is never disturbed. */
   minRoundNo(pr: number): number | null {
