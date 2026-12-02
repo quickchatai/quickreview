@@ -523,7 +523,8 @@ export class HomeSetup {
     // the session ended while the reads were out: their answer lands into nothing
     if (this.closed) return;
     this.synced = true;
-    if (this.isPending(HOME_STEPS.repo)) void this.recent();
+    // the list is gh's: read ahead only once gh is signed in
+    if (this.isPending(HOME_STEPS.repo) && this.isDone(HOME_STEPS.github)) void this.recent();
     this.phased();
     this.maybeStartLogin();
     this.changed();
@@ -552,6 +553,10 @@ export class HomeSetup {
     return this.checklist.list().find((l) => l.id === id)?.status === "pending";
   }
 
+  private isDone(id: string): boolean {
+    return this.checklist.list().find((l) => l.id === id)?.status === "done";
+  }
+
   /** The steps a read showed to be missing, in order: the setup checklist's
    * gaps. An Unknown is none. Empty before the first read. */
   gaps(): SetupGap[] {
@@ -574,15 +579,17 @@ export class HomeSetup {
     return this.signing !== null || this.stepping > 0;
   }
 
-  /** The first pending step: what alt+n runs. A sign-in whose state could
-   * not be read is never it: an unknown is no gap, and nothing to act on
-   * (invariant 9, both halves). */
+  /** What alt+n runs: the first pending step a read showed to be missing.
+   * A step whose source could not be read is no gap, so it comes after every
+   * one that is (its run only reads it again); a sign-in whose state could
+   * not be read is never it, for its run opens pi's menu (invariant 9, both
+   * halves). */
   private nextId(): string | undefined {
-    return this.checklist
-      .list()
-      .find(
-        (l) => l.status === "pending" && !(l.id === HOME_STEPS.login && this.unknownWhy.has(l.id)),
-      )?.id;
+    const pending = this.checklist.list().filter((l) => l.status === "pending");
+    return (
+      pending.find((l) => !this.unknownWhy.has(l.id))?.id ??
+      pending.find((l) => l.id !== HOME_STEPS.login)?.id
+    );
   }
 
   /** Read everything again after a step changed it. A read already in
@@ -746,16 +753,23 @@ export class HomeSetup {
     return why;
   }
 
-  /** The person's recently pushed repositories, read once. */
+  /** The person's recently pushed repositories. A list read once is kept; an
+   * answer that could not be read (gh signed out, a call that failed) is not,
+   * so the next ask, after a sign-in, reads them again. */
   recent(): Promise<Known<readonly string[]>> {
     const repos = this.o.ports.repos;
     if (repos === undefined)
       return Promise.resolve({ kind: "unknown", why: "this home cannot list them" });
-    this.recentRepos ??= repos.recent().catch((err: unknown) => ({
-      kind: "unknown" as const,
-      why: message(err),
-    }));
-    return this.recentRepos;
+    if (this.recentRepos !== null) return this.recentRepos;
+    const read: Promise<Known<readonly string[]>> = repos
+      .recent()
+      .catch((err: unknown) => ({ kind: "unknown" as const, why: message(err) }))
+      .then((r) => {
+        if (r.kind !== "known" && this.recentRepos === read) this.recentRepos = null;
+        return r;
+      });
+    this.recentRepos = read;
+    return read;
   }
 
   /** Choose the repository: `repo` as given (owner/name or a URL), or, with
@@ -786,9 +800,21 @@ export class HomeSetup {
     }
     await this.reread();
     const name = this.m.repo() ?? "the repository";
-    const open = this.m.ordered().length;
-    if (this.phase() === "home")
-      this.m.say(`You're set. ${open} open pull request${open === 1 ? "" : "s"} in ${name}.`, "ok");
+    if (this.phase() === "home") {
+      // a list that could not be read is no count: never "0 open"
+      const pulls = this.m.state.pulls;
+      if (pulls.kind === "known") {
+        const open = this.m.ordered().length;
+        this.m.say(
+          `You're set. ${open} open pull request${open === 1 ? "" : "s"} in ${name}.`,
+          "ok",
+        );
+      } else
+        this.m.say(
+          `You're set, but ${name}'s open pull requests are unknown: ${pulls.kind === "unknown" ? pulls.why : "they are still being read"}.`,
+          "warn",
+        );
+    }
     return r.checks[0]?.detail ?? `repository set to ${name}`;
   }
 

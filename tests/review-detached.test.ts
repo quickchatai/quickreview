@@ -298,6 +298,15 @@ describe("status", () => {
     expect(await runDetachedVerb("status", ["nope"], true, h.deps)).toBe(1);
   });
 
+  it("a registry whose runs can't be read says so, never that there is no run", async () => {
+    const h = harness();
+    mkdirSync(h.deps.home, { recursive: true });
+    writeFileSync(join(h.deps.home, "runs"), "not a directory");
+    expect(await runDetachedVerb("status", [], true, h.deps)).toBe(1);
+    expect(json(h).errors.join(" ")).toMatch(/^can't read the review runs in .*ENOTDIR/);
+    expect(json(h).errors.join(" ")).not.toMatch(/no review run/);
+  });
+
   it("selects a run by id", async () => {
     const h = harness();
     await runDetachedVerb("start", [], true, h.deps);

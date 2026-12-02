@@ -271,6 +271,48 @@ describe("running switch-on", () => {
     expect(out.steps).toContain("memory: kept off");
   });
 
+  // MUTATION: answer `started: false` for every failed walk in runSwitchOn
+  // (or set it before the bring-up) — this fails.
+  it("says whether the daemon came up: a step after the bring-up failing is not a start that failed", async () => {
+    const run = (o: { fail?: string; dry?: boolean | null }) =>
+      runSwitchOn({
+        checklist: checklistOver(fakeSteps([], o.fail ? { fail: o.fail } : {})),
+        answers: { memory: null, confirmed: true },
+        repo: null,
+        dryRun: () => (o.dry === undefined ? true : o.dry),
+        stopMemory: stopped,
+      });
+    const after = await run({ fail: "verify_stack" });
+    expect(after).toMatchObject({ ok: false, started: true });
+    expect(after.detail).toBe(
+      "Auto-review started, but a step after it did not finish: step verify_stack: verify_stack: it broke",
+    );
+    for (const fail of ["daemon_start", "bringup", "login_share"])
+      expect(await run({ fail }), fail).toMatchObject({ ok: false, started: false });
+    const unread = await run({ dry: null });
+    expect(unread).toMatchObject({ ok: false, started: true, live: null });
+    expect(unread.detail).toMatch(/^Auto-review started, but whether it posts live is unknown/);
+    expect(await run({})).toMatchObject({ ok: true, started: true });
+  });
+
+  it("memory's phase B failing after the bring-up is after the start too", async () => {
+    const out = await runSwitchOn({
+      checklist: checklistOver(
+        fakeSteps([], {
+          memory: (n) =>
+            n === 1
+              ? PHASE_A
+              : { ok: false, checks: [{ name: "user-keys", ok: false, detail: "refused" }] },
+        }),
+      ),
+      answers: { memory: true, confirmed: true },
+      repo: null,
+      dryRun: () => true,
+      stopMemory: stopped,
+    });
+    expect(out).toMatchObject({ ok: false, started: true });
+  });
+
   it("an already-live config skips the go-live: nothing to move", async () => {
     const ran: Ran[] = [];
     const out = await runSwitchOn({
@@ -606,6 +648,57 @@ describe("the daemon start", () => {
     const r = await checklistWith(calls, false, false).runStep(DAEMON_START_STEP_ID);
     expect(r.ok).toBe(true);
     expect(calls).toEqual([]);
+  });
+
+  /** A stack brought up before whose containers `docker compose down`
+   * removed: nothing is left to start, the volumes (its data) are kept. */
+  const downed = (calls: string[][], up: ProcessResult) => {
+    const c = new SetupChecklist(
+      new StepRegistry([daemonStartStep()]),
+      adaptersOver(
+        (args) =>
+          args.includes("ps")
+            ? ok("")
+            : args.includes("start")
+              ? { code: 1, stdout: "", stderr: 'service "daemon" has no container to start' }
+              : args.includes("up")
+                ? up
+                : ok(),
+        calls,
+      ),
+      { file: null },
+    );
+    (c.choices() as Record<string, unknown>)[BROUGHT_UP_CHOICE_KEY] = "2026-10-01T00:00:00Z";
+    return c;
+  };
+
+  // MUTATION: drop the `up -d` fallback from daemonStartStep — the start
+  // fails on the missing container, and this fails.
+  it("a stack whose containers were removed is created again over its volumes", async () => {
+    const calls: string[][] = [];
+    const r = await downed(calls, ok()).runStep(DAEMON_START_STEP_ID);
+    expect(r.ok, r.failures.join()).toBe(true);
+    const compose = calls.filter((c) => c.includes("compose") && !c.includes("ps"));
+    expect(compose.map((c) => c.slice(c.indexOf("--project-directory") + 2))).toEqual([
+      ["start", "daemon"],
+      ["up", "-d", "daemon"],
+    ]);
+    expect(r.checks[0]!.detail).toMatch(/created again .* its data as it was/);
+    expect(calls.some((c) => c.includes("down") || c.includes("rm") || c.includes("-v"))).toBe(
+      false,
+    );
+  });
+
+  it("a recreate that fails too says both what the start and the recreate said", async () => {
+    const calls: string[][] = [];
+    const r = await downed(calls, {
+      code: 1,
+      stdout: "",
+      stderr: "Error response from daemon: pull access denied",
+    }).runStep(DAEMON_START_STEP_ID);
+    expect(r.ok).toBe(false);
+    expect(r.failures.join()).toMatch(/has no container to start/);
+    expect(r.failures.join()).toMatch(/up -d daemon` exited 1: Error response from daemon/);
   });
 });
 

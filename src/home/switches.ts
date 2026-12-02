@@ -25,6 +25,7 @@ import type {
   MemoryControl,
   MemoryState,
   Slot,
+  SwitchOnOutcome,
 } from "./ports.js";
 import { known, unknown } from "./ports.js";
 import { EVERY_OPEN_PR, runningWarning } from "./autoreview.js";
@@ -65,7 +66,12 @@ export interface SwitchHost {
   hold(slot: "memory", v: Known<MemoryState>): void;
   release(slot: "autoReview" | "memory"): void;
   refresh(): Promise<string>;
+  /** The chat, for a proof round's whole review; absent: the home has none. */
+  show?: ShowProof;
 }
+
+/** Put a proof round's whole review in the chat, for the person to read. */
+export type ShowProof = (proof: { pr: number; review: string }) => void;
 
 const NEEDS_PERSON =
   "this switch asks the person in the home, and no one can answer here; nothing changed";
@@ -97,9 +103,15 @@ export async function postsUnder(control: AutoReviewControl): Promise<string> {
   return who.value === "user" ? "under your name" : "as your GitHub App's bot";
 }
 
-/** Is auto-review, as last read, something to switch off? */
-function isOn(s: Slot<AutoReviewStatus>): boolean {
-  return s.kind === "known" && s.value.state !== "off";
+/** A switch whose state was not read (unknown, or still being read):
+ * neither way is offered, for either could be the wrong one (invariant 9). */
+function notKnown(host: Pick<SwitchHost, "say">, what: string, s: Slot<unknown>): string {
+  const why = s.kind === "unknown" ? s.why : "it is still being read";
+  host.say(
+    `Whether ${what} is on is unknown (${why}): nothing was switched. alt+u reads it again.`,
+    "warn",
+  );
+  return `${what}'s state is unknown (${why}): nothing was switched either way; home_refresh reads it again`;
 }
 
 export async function switchAutoReview(
@@ -110,7 +122,9 @@ export async function switchAutoReview(
   const control = adapters.autoReview.control;
   if (!control) return "auto-review can't be switched from this home";
   if (!ask) return NEEDS_PERSON;
-  return isOn(host.autoReview())
+  const s = host.autoReview();
+  if (s.kind !== "known") return notKnown(host, "auto-review", s);
+  return s.value.state !== "off"
     ? switchOff(host, control, ask)
     : switchOn(host, adapters, control, ask);
 }
@@ -171,21 +185,32 @@ async function switchOn(
   host.hold("autoReview", known({ state: "starting" }));
   if (memory === true) host.hold("memory", known("starting"));
   host.say("Starting auto-review…");
-  let outcome;
+  let outcome: SwitchOnOutcome;
   try {
     outcome = await control.switchOn({ memory, confirmed: true }, (l) => host.say(l));
   } catch (err) {
-    outcome = { ok: false, live: null, detail: String(err), steps: [] as string[] };
+    // it stopped partway: whether the daemon came up is not known
+    outcome = { ok: false, started: null, live: null, detail: String(err), steps: [] };
   } finally {
     host.release("autoReview");
     host.release("memory");
   }
   await host.refresh();
-  if (outcome.ok) host.say(`${outcome.detail} ${pickUpLine(host.trigger())}`, "ok");
-  else host.say(`Auto-review did not start: ${outcome.detail}`, "warn");
-  return outcome.ok
-    ? `${outcome.detail}\n${outcome.steps.join("\n")}`
-    : `auto-review did not start: ${outcome.detail}\n${outcome.steps.join("\n")}`;
+  if (outcome.ok) {
+    host.say(`${outcome.detail} ${pickUpLine(host.trigger())}`, "ok");
+    return `${outcome.detail}\n${outcome.steps.join("\n")}`;
+  }
+  const said = notFinished(outcome);
+  host.say(said, "warn");
+  return `${said[0]!.toLowerCase()}${said.slice(1)}\n${outcome.steps.join("\n")}`;
+}
+
+/** What a switch-on that did not finish says: whether the daemon came up is
+ * the outcome's own word, never "did not start" for one that did. */
+function notFinished(o: SwitchOnOutcome): string {
+  if (o.started === true) return o.detail;
+  if (o.started === false) return `Auto-review did not start: ${o.detail}`;
+  return `Whether auto-review started is unknown: ${o.detail}`;
 }
 
 async function switchOff(host: SwitchHost, control: AutoReviewControl, ask: Ask): Promise<string> {
@@ -214,14 +239,18 @@ export interface GoLiveHost {
   refresh(): Promise<string>;
   /** The selected pull request, for a proof round. */
   selected(): number | null;
+  /** The chat: a proof round's review is read there whole, for a notice
+   * holds only a few rows of it. Absent: no proof round is run here. */
+  show?: ShowProof;
 }
 
 /**
  * Go live, from dry-run: a proof round first, then one more confirm, then
  * the go-live step (which re-checks the proof against the daemon's own
  * state). The proof round is the wizard's: the daemon reviews one real pull
- * request now, in dry-run, and the person reads what it would have posted.
- * A proof already recorded stands; the go-live step judges it.
+ * request now, in dry-run, and the person reads what it would have posted,
+ * whole, in the chat, before the confirm that says they read it. A proof
+ * already recorded stands; the go-live step judges it.
  */
 export async function goLive(
   host: GoLiveHost,
@@ -236,6 +265,14 @@ export async function goLive(
         "Going live needs a proof round first: one pull request reviewed in dry-run, which you read before anything posts. Select a pull request, then choose Go live again.";
       host.say(said, "warn");
       return "not live: no proof round yet, and no pull request is selected";
+    }
+    // a review the person cannot read whole is no proof they read it
+    if (host.show === undefined) {
+      host.say(
+        "Going live needs a proof round's review you read in full, and this home has no chat to show it in. Nothing changed.",
+        "warn",
+      );
+      return "not live: the proof round's review can't be shown in full here, so no proof round was run";
     }
     const run = await ask.select(
       `Going live needs a proof round first: auto-review reviews #${pr} now, in dry-run, and shows you what it would post. Nothing is posted.`,
@@ -253,7 +290,8 @@ export async function goLive(
       host.say(`The proof round did not finish: ${r.detail}`, "warn");
       return `not live: the proof round did not finish: ${r.detail}`;
     }
-    host.say(r.detail, "ok");
+    host.show({ pr, review: r.detail });
+    host.say(`The proof round's review of #${pr} is in the chat: read it, then answer.`, "ok");
     proven = pr;
   }
   const go = await ask.select(
@@ -281,7 +319,8 @@ export async function switchMemory(
   if (!control) return "memory can't be switched from this home";
   if (!ask) return NEEDS_PERSON;
   const s = host.memory();
-  if (s.kind === "known" && s.value !== "off") {
+  if (s.kind !== "known") return notKnown(host, "memory", s);
+  if (s.value !== "off") {
     // a daemon that runs is told memory is off by a restart (src/home/memory.ts)
     const auto = host.autoReview();
     const autoControl = adapters.autoReview.control;
