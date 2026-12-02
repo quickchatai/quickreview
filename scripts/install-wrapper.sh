@@ -29,18 +29,13 @@ template="$APP/scripts/qcr-host.sh"
 
 image="${QCR_IMAGE:-}"
 if [ -z "$image" ]; then
-  image="$(node -e '
-    const pkg = require(process.argv[1]);
-    const m = /github\.com[/:]([^/]+)\/([^/]+?)(?:\.git)?$/.exec(pkg.repository?.url ?? "");
-    if (!m || !pkg.version) process.exit(1);
-    console.log("ghcr.io/" + m[1].toLowerCase() + "/" + m[2].toLowerCase() + ":" + pkg.version);
-  ' "$APP/package.json" 2>/dev/null)" ||
+  image="$(node "$APP/scripts/image-from-package.mjs" "$APP/package.json" 2>/dev/null)" ||
     die "cannot tell the image from $APP/package.json (repository url, version): name it with -e QCR_IMAGE=<ref>"
 fi
 # One option-safe token, and nothing the substitution below could misread.
-case "$image" in
-  '' | -* | *[!A-Za-z0-9._/:@-]*) die "QCR_IMAGE \"$image\" is not an image reference" ;;
-esac
+# shellcheck source=launcher-common.sh
+. "$APP/scripts/launcher-common.sh"
+qcr_valid_image_ref "$image" || die "QCR_IMAGE \"$image\" is not an image reference"
 
 grep -q '@@QCR_IMAGE@@' "$template" || die "the wrapper template has no image placeholder"
 wrapper="$(sed "s|@@QCR_IMAGE@@|$image|" "$template")"

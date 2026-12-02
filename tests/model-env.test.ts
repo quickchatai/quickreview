@@ -29,6 +29,10 @@ import {
   renderBlock,
   withBlock,
 } from "../scripts/model-env-names.mjs";
+import {
+  blockOf as launcherBlockOf,
+  renderBlock as renderLauncherBlock,
+} from "../scripts/launcher-common-sync.mjs";
 
 /** The names the installed pi reads a model credential from, by the
  * generator. Asked once, here, so no test's clock pays for pi's catalog. */
@@ -436,5 +440,14 @@ describe("the env-name blocks are pi's (fence 10)", () => {
       expect(refusals, rel).toHaveLength(1);
       expect(refusals[0]!.trim().startsWith(`${want})`), rel).toBe(true);
     }
+  });
+
+  // The wrapper is installed on its own, so it carries a copy of the shared
+  // launcher rules (login gid, image-reference admission).
+  // MUTATION: change LOGIN_GID in scripts/qcr-host.sh's block - this fails.
+  it("the wrapper's launcher block is scripts/launcher-common.sh", () => {
+    expect(launcherBlockOf(script("scripts/qcr-host.sh"))).toBe(
+      renderLauncherBlock(script("scripts/launcher-common.sh")),
+    );
   });
 });
