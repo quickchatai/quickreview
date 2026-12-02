@@ -17,6 +17,8 @@
 import { execFileSync } from "node:child_process";
 import { mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { REPO_THREAT_MODEL_PATH } from "@quickchatai/pi-quickreview/src/threatmodel.js";
+import { THREAT_MODEL_READ_MAX_BYTES } from "../securityrequest.js";
 import type { GitHubReader } from "./engine.js";
 import { parseUnifiedDiff, type ReplayPr, type ReplayTree } from "./replay.js";
 import { gitScanSource, isFullSha } from "./scantree.js";
@@ -98,6 +100,15 @@ export function gitReplaySource(opts: {
   };
   const has = (sha: string | null): boolean =>
     sha !== null && git(["cat-file", "-e", `${sha}^{commit}`]) !== null;
+  // The repository's threat model at `base`, read as a round reads it
+  // (securityrequest.ts `readRepoThreatModel`): a blob of at most
+  // THREAT_MODEL_READ_MAX_BYTES, else none.
+  const threatModelAt = (base: string): string | null => {
+    const spec = `${base}:${REPO_THREAT_MODEL_PATH}`;
+    const size = git(["cat-file", "-s", spec]);
+    if (size === null || !(Number(size.trim()) <= THREAT_MODEL_READ_MAX_BYTES)) return null;
+    return git(["cat-file", "blob", spec]);
+  };
   const trees = gitScanSource(opts.repoRoot, opts.stateRoot, { treesDir: REPLAY_TREES_DIR });
   const diffsDir = join(opts.stateRoot, REPLAY_DIFFS_DIR);
   return {
@@ -196,6 +207,7 @@ export function gitReplaySource(opts: {
           diffLines: diff === "" ? 0 : diff.split("\n").length - (diff.endsWith("\n") ? 1 : 0),
           files: parseUnifiedDiff(diff),
           lines: (p) => tree.lines(p),
+          threatModel: threatModelAt(base),
         },
       };
     },

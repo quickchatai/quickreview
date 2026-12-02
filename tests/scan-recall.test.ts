@@ -135,6 +135,54 @@ describe("the case runner keeps the event stream", () => {
     });
   });
 
+  it("a character split across two pipe chunks reaches the answer, the transcript and the failure reason whole", async () => {
+    const answer = "Ünïcode — résumé ✓ 漢字 🙂";
+    const stream = Buffer.from(
+      `${JSON.stringify({
+        type: "message_end",
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: answer }],
+          usage: { cost: { total: 0.01 } },
+        },
+      })}\n`,
+    );
+    const why = Buffer.from("FATAL: ✓ 漢字 🙂\n");
+    /** Writes `bytes` one byte at a time, so every multi-byte character is
+     * cut between two chunks, as a pipe may deliver it. */
+    const spawnBytes =
+      (out: Buffer, err: Buffer, code: number): SpawnFn =>
+      () => {
+        const child = new EventEmitter() as EventEmitter & ReturnType<SpawnFn>;
+        const stdout = new PassThrough();
+        const stderr = new PassThrough();
+        Object.assign(child, { stdout, stderr, kill: () => true });
+        setTimeout(() => {
+          for (let i = 0; i < out.length; i++) stdout.write(out.subarray(i, i + 1));
+          for (let i = 0; i < err.length; i++) stderr.write(err.subarray(i, i + 1));
+          setTimeout(() => child.emit("close", code), 5);
+        }, 0);
+        return child;
+      };
+    const tdir = join(dir, "transcripts");
+    const out = await piCaseRunner({
+      agentsDir: COMPANION_AGENTS_DIR,
+      cwd: "/workspace",
+      transcriptDir: tdir,
+      spawn: spawnBytes(stream, Buffer.alloc(0), 0),
+      invocation: { command: "pi", prefix: [] },
+    }).run(spec("r1/row-1"), new AbortController().signal);
+    expect(out).toMatchObject({ ok: true, output: answer, transcript: "r1/row-1.jsonl" });
+    expect(readFileSync(join(tdir, "r1/row-1.jsonl"))).toEqual(stream);
+    const failed = await piCaseRunner({
+      agentsDir: COMPANION_AGENTS_DIR,
+      cwd: "/workspace",
+      spawn: spawnBytes(Buffer.alloc(0), why, 1),
+      invocation: { command: "pi", prefix: [] },
+    }).run(spec("r1/row-2"), new AbortController().signal);
+    expect(failed).toMatchObject({ ok: false, reason: "pi exited 1: FATAL: ✓ 漢字 🙂" });
+  });
+
   it("keeps none without a dir, and a dir it cannot write never fails the case", async () => {
     const plain = await run("r1/row-1");
     expect(plain.ok).toBe(true);

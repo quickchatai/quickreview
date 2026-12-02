@@ -22,6 +22,7 @@ import {
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { PI_PACKAGE, piCliPath } from "../picli.js";
 import {
   STDERR_TAIL_CHARS,
@@ -368,17 +369,26 @@ export function piCaseRunner(opts: {
             setTimeout(() => child.kill("SIGKILL"), CASE_STOP_GRACE_MS).unref();
           };
           signal.addEventListener("abort", kill, { once: true });
-          child.stdout.on("data", (d: Buffer | string) => {
-            keep(d.toString());
-            buffer += d.toString();
+          // Each stream through its own UTF-8 decoder: a pipe chunk may end
+          // inside a multi-byte character, whose bytes the decoder holds
+          // until the next chunk completes it.
+          const outText = new StringDecoder("utf8");
+          const errText = new StringDecoder("utf8");
+          const decode = (dec: StringDecoder, d: Buffer | string): string =>
+            typeof d === "string" ? d : dec.write(d);
+          const onStdout = (text: string): void => {
+            keep(text);
+            buffer += text;
             const lines = buffer.split("\n");
             buffer = lines.pop() ?? "";
             for (const l of lines) if (l.trim() !== "") onLine(l);
-          });
+          };
+          child.stdout.on("data", (d: Buffer | string) => onStdout(decode(outText, d)));
           // The TAIL is kept: the cause of a failure is what pi printed last.
-          child.stderr.on("data", (d: Buffer | string) => {
-            stderr = (stderr + d.toString()).slice(-STDERR_TAIL_CHARS);
-          });
+          const onStderr = (text: string): void => {
+            stderr = (stderr + text).slice(-STDERR_TAIL_CHARS);
+          };
+          child.stderr.on("data", (d: Buffer | string) => onStderr(decode(errText, d)));
           let settled = false;
           const finish = (outcome: CaseOutcome): void => {
             if (settled) return;
@@ -393,6 +403,12 @@ export function piCaseRunner(opts: {
             finish({ ok: false, reason: `pi failed to run: ${err.message}`, cost_usd: spent() }),
           );
           child.on("close", (code) => {
+            // Whatever bytes a stream ended on that never completed a
+            // character come out as U+FFFD, as a whole-stream decode gives.
+            const outTail = outText.end();
+            if (outTail !== "") onStdout(outTail);
+            const errTail = errText.end();
+            if (errTail !== "") onStderr(errTail);
             if (buffer.trim() !== "") onLine(buffer);
             if (signal.aborted) return finish({ ok: false, reason: "stopped", cost_usd: spent() });
             if (code !== 0) {

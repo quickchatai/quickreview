@@ -34,6 +34,7 @@
 // and request), the current run, and the rates measured from finished cases
 // (what later previews price with).
 import { buildPassPlan } from "@quickchatai/pi-quickreview/src/planner.js";
+import { resolveThreatModel } from "@quickchatai/pi-quickreview/src/threatmodel.js";
 import { DOUBT_WORDS } from "@quickchatai/pi-quickreview/src/doubtwords.js";
 import { VALIDATE_PASS } from "@quickchatai/pi-quickreview/src/include.js";
 import { findStyleGuide } from "@quickchatai/pi-quickreview/src/styleguide.js";
@@ -463,6 +464,12 @@ export class ReplayRunner {
         {};
       for (const side of SIDES) {
         const s = sides[side];
+        // The threat model a round of this side plans by: the repository's
+        // at the base, else the side's profile's (threatmodel.ts).
+        const threatModel = resolveThreatModel({
+          readRepo: () => tree.threatModel ?? null,
+          readProfile: () => s.threatModel,
+        });
         const { pass_plan } = buildPassPlan(
           s.cfg,
           tree.files,
@@ -471,6 +478,7 @@ export class ReplayRunner {
           s.heuristics,
           guides,
           findCiLinters(tree.root),
+          { threatModel },
         );
         for (const row of pass_plan) {
           const text = s.agentText(row.agent);

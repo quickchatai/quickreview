@@ -201,23 +201,36 @@ function commitOne(
     return { state: "committed", sha: priorSha, detail: `recovered committed request ${req.id}` };
   if (req.hashes !== undefined) {
     const snapshot = new Map<string, string>();
+    // A path whose bytes moved on was written again since: the later write's
+    // own request commits it, never under this one's message. The request's
+    // other paths are still this version and are committed here — left out,
+    // a later commit's profile would name a file Git never got.
+    const superseded: string[] = [];
     for (const path of req.paths) {
+      let bytes: string;
       try {
-        const bytes = readFileSync(join(configHome, path), "utf8");
-        if (profileContentHash(bytes) !== req.hashes[path])
-          return {
-            state: "refused",
-            detail: `${path} no longer matches this request's profile version — newer bytes were not committed under its message`,
-          };
-        snapshot.set(path, bytes);
+        bytes = readFileSync(join(configHome, path), "utf8");
       } catch (err) {
         return {
           state: "failed",
           detail: `the requested profile version cannot be read: ${String(err)}`,
         };
       }
+      if (profileContentHash(bytes) === req.hashes[path]) snapshot.set(path, bytes);
+      else superseded.push(path);
     }
-    return commitSnapshot(req, configHome, git, snapshot, receipt);
+    if (snapshot.size === 0)
+      return {
+        state: "refused",
+        detail: `${superseded.join(", ")} no longer match${superseded.length === 1 ? "es" : ""} this request's profile version — newer bytes were not committed under its message`,
+      };
+    const done = commitSnapshot(req, configHome, git, snapshot, receipt);
+    return superseded.length === 0 || done.state === "failed"
+      ? done
+      : {
+          ...done,
+          detail: `${done.detail}; left out ${superseded.join(", ")}: changed since this request, so a later write's request commits it`,
+        };
   }
   const add = git(["add", "-A", "--", ...req.paths], configHome);
   if (add.code !== 0)
@@ -237,7 +250,10 @@ function commitOne(
 
 /** Build a commit from stable requested bytes, with a private index. The
  * real index is locked and preserved, including unrelated staged paths;
- * updating HEAD is conditional on its original value. */
+ * updating HEAD is conditional on its original value. The refreshed real
+ * index is written into the held lock and renamed over the index — git's own
+ * protocol, in one directory, so the rename never crosses a filesystem (the
+ * scratch dir under the temp dir may be on another). */
 function commitSnapshot(
   req: CommitRequest,
   configHome: string,
@@ -266,7 +282,7 @@ function commitSnapshot(
     const parentResult = git(["rev-parse", "--verify", "HEAD"], configHome);
     const parent = parentResult.code === 0 ? parentResult.stdout.trim() : null;
     const privateEnv = { GIT_INDEX_FILE: join(scratch, "index") };
-    const savedEnv = { GIT_INDEX_FILE: join(scratch, "original-index") };
+    const savedEnv = { GIT_INDEX_FILE: held };
     run(["read-tree", parent ?? "--empty"], privateEnv);
     if (existsSync(index)) copyFileSync(index, savedEnv.GIT_INDEX_FILE);
     else run(["read-tree", parent ?? "--empty"], savedEnv);
@@ -303,9 +319,12 @@ function commitSnapshot(
       parent ?? "0".repeat(sha.length),
     ]);
     committed = sha;
-    run(["reset", "-q", sha, "--", ...req.paths], savedEnv);
-    renameSync(savedEnv.GIT_INDEX_FILE, index);
-    return { state: "committed", sha, detail: `committed ${req.paths.join(", ")}` };
+    const paths = [...snapshot.keys()];
+    run(["reset", "-q", sha, "--", ...paths], savedEnv);
+    renameSync(held, index);
+    // The lock is the index now: whatever holds `index.lock` next is not ours.
+    lock = null;
+    return { state: "committed", sha, detail: `committed ${paths.join(", ")}` };
   } catch (err) {
     return committed === null
       ? { state: "failed", detail: String(err) }

@@ -71,6 +71,7 @@ import type { ProfileCheck } from "./profile.js";
 import {
   DEFAULT_CASE_BUDGET,
   assign,
+  unassignedProblem,
   type CaseBudget,
   type CasePlan,
   type UnitCut,
@@ -432,10 +433,13 @@ export class SetupEngine {
     if (error !== null) problems.push(error);
     const cut: UnitCut = file.saved ?? candidateCut(repo.unit_candidates, files);
     const view = this.view(cut, files, this.lineCounter());
-    problems.push(...view.errors, ...view.blocking_save);
-    const unassigned = view.unassigned?.length;
-    if (unassigned !== undefined && unassigned > 0)
-      problems.push(`${unassigned} file(s) are unassigned by the saved unit cut`);
+    // The cut's diagnoses, by what they are: how many files are unassigned,
+    // and which, move with every commit, and the facts' key is over their
+    // shape. The unit cut's own view lists them.
+    const unassigned = view.unassigned ?? [];
+    const listed = unassigned.length > 0 ? unassignedProblem(unassigned) : null;
+    problems.push(...view.errors, ...view.blocking_save.filter((b) => b !== listed));
+    if (unassigned.length > 0) problems.push("files are unassigned by the saved unit cut");
     const themes = historyThemesState(this.ports.state);
     if (themes.state === "unreadable") problems.push(themes.error);
     const survey = this.surveyRun.status();

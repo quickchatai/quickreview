@@ -23,7 +23,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parseConfig, type Config } from "../src/config.js";
 import { ALL_PASSES, buildPassPlan } from "../src/dispatch.js";
 import { NONE_ECOSYSTEM } from "@quickchatai/pi-quickreview/src/ecosystem.js";
@@ -42,7 +42,12 @@ import {
 } from "@quickchatai/pi-quickreview/src/profiles.js";
 import { DIGEST_KIND, DIGEST_VERSION, type ReviewHistoryDigest } from "../src/reviewhistory.js";
 import { notYetTrackerSink, stateHomeFs } from "../src/setup/adapters.js";
-import { processProfileCommits, refusePath, type GitRun } from "../src/setup/configcommit.js";
+import {
+  processProfileCommits,
+  profileContentHash,
+  refusePath,
+  type GitRun,
+} from "../src/setup/configcommit.js";
 import { SetupEngine, type Refusal } from "../src/setup/engine.js";
 import {
   CONCERNS,
@@ -56,6 +61,26 @@ import { HISTORY_DIGEST_FILE } from "../src/setup/history.js";
 import { describeSummary, editLensTables } from "../src/setup/profile.js";
 import { PIN_PROPOSALS_FILE, parsePinProposals } from "../src/setup/pins.js";
 import { INTERVIEW_FILE, type ApplyResult } from "../src/setup/tuning.js";
+
+// A rename between two directories fails as it does across filesystems
+// (EXDEV) while `crossDevice.on`: the scratch dir under the temp dir and the
+// config home's `.git` need not share one. Everything else is the real fs.
+const crossDevice = vi.hoisted(() => ({ on: false }));
+vi.mock("node:fs", async (importOriginal) => {
+  const real = await importOriginal<typeof import("node:fs")>();
+  const path = await import("node:path");
+  return {
+    ...real,
+    renameSync: (from: string, to: string): void => {
+      if (crossDevice.on && path.dirname(String(from)) !== path.dirname(String(to)))
+        throw Object.assign(
+          new Error(`EXDEV: cross-device link not permitted, rename '${from}' -> '${to}'`),
+          { code: "EXDEV" },
+        );
+      real.renameSync(from, to);
+    },
+  };
+});
 
 const sandbox = join(import.meta.dirname, "..");
 const fixture: Config = parseConfig(
@@ -815,6 +840,70 @@ describe("the commit hand-off (processProfileCommits)", () => {
     });
     expect(results.map((r) => r.state)).toEqual(["refused", "committed"]);
     expect(git(home(), "log", "-1", "--format=%s")).toContain("security important");
+  });
+
+  it("a path a later request wrote again is left to it — the request's still-current paths are committed", () => {
+    const stateHome = join(dir, "state");
+    const commits = join(stateHome, "setup", "commits");
+    const toml = "profiles/acme/profile.toml";
+    const guide = "profiles/acme/style-guide.md";
+    // Request 1 wrote both files; request 2 wrote the profile again, and its
+    // profile names the guide only request 1 wrote.
+    write(join(home(), toml), "v2 — see style-guide.md\n");
+    write(join(home(), guide), "guide v1\n");
+    const request = (id: string, message: string, files: Record<string, string>) =>
+      write(
+        join(commits, `${id}.request.json`),
+        JSON.stringify({
+          id,
+          message,
+          paths: Object.keys(files),
+          hashes: Object.fromEntries(
+            Object.entries(files).map(([p, t]) => [p, profileContentHash(t)]),
+          ),
+        }),
+      );
+    request("1", "first", { [toml]: "v1\n", [guide]: "guide v1\n" });
+    request("2", "second", { [toml]: "v2 — see style-guide.md\n" });
+    git(home(), "init", "-q");
+    const results = processProfileCommits({ stateHome, configHome: home(), git: identityGit });
+    expect(results.map((r) => [r.id, r.state])).toEqual([
+      ["1", "committed"],
+      ["2", "committed"],
+    ]);
+    expect(results[0]!.detail).toContain(`left out ${toml}`);
+    expect(git(home(), "show", "--name-only", "--format=%s", "HEAD~1").trim().split("\n")).toEqual([
+      "first",
+      "",
+      guide,
+    ]);
+    expect(git(home(), "show", `HEAD:${guide}`)).toBe("guide v1\n");
+    expect(git(home(), "show", `HEAD:${toml}`)).toBe("v2 — see style-guide.md\n");
+    expect(git(home(), "status", "--porcelain", "--", "profiles").trim()).toBe("");
+  });
+
+  it("the real index is refreshed even when the scratch dir is on another filesystem than the home's .git", () => {
+    const id = requestOne();
+    git(home(), "init", "-q");
+    crossDevice.on = true;
+    const [res] = (() => {
+      try {
+        return processProfileCommits({
+          stateHome: join(dir, "state"),
+          configHome: home(),
+          git: identityGit,
+        });
+      } finally {
+        crossDevice.on = false;
+      }
+    })();
+    expect(res).toMatchObject({ id, state: "committed" });
+    expect(res!.detail).not.toMatch(/index could not be refreshed/);
+    // The commit is the index too: nothing is left staged against it — the
+    // operator's next commit would otherwise take the profile back out.
+    expect(git(home(), "diff", "--cached", "--name-only").trim()).toBe("");
+    expect(git(home(), "status", "--porcelain", "--", "profiles").trim()).toBe("");
+    expect(existsSync(join(home(), ".git", "index.lock"))).toBe(false);
   });
 
   it("commits the requested bytes even when the worktree changes during git staging", () => {
