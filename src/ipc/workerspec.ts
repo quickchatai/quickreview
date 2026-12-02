@@ -9,7 +9,7 @@
 // wakes through HeldWakeHandoff (src/wakes.ts); the worker treats a daemon
 // that does not know `wakes.take` as one holding no wakes.
 import { join } from "node:path";
-import { IpcError, isRecord } from "./protocol.js";
+import { IpcError, isRecord, nat } from "./protocol.js";
 
 export const WORKER_SPEC_OP = "worker.spec";
 export const WAKES_TAKE_OP = "wakes.take";
@@ -132,13 +132,6 @@ function text(o: Record<string, unknown>, key: string): string {
 function abs(o: Record<string, unknown>, key: string): string {
   const x = str(o, key);
   if (!x.startsWith("/")) return bad(`\`${key}\` must be an absolute path`);
-  return x;
-}
-
-function nat(o: Record<string, unknown>, key: string): number {
-  const x = o[key];
-  if (typeof x !== "number" || !Number.isSafeInteger(x) || x < 0)
-    return bad(`\`${key}\` must be a non-negative integer`);
   return x;
 }
 
