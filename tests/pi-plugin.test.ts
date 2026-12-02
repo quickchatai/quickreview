@@ -2468,6 +2468,26 @@ describe("/qcr-scan (the plugin's own engine)", () => {
     expect(verb.shown.at(-1)).toContain("model: beta/b-3 (pinned by --model)");
   });
 
+  // `--model` supersedes `[models] model`: the config the run reads keeps its
+  // level only, so no login check reads the superseded provider.
+  // MUTATION: return `stripped.cfg` unchanged under `flag.model` in
+  // buildRepoScan's config() - models.model keeps gamma/g-9 and this fails.
+  it("--model drops the config's own [models] model from the config the scan reads", () => {
+    const host = scanHost({}, { alpha: {}, beta: { models: ["m-2", "b-3"] } });
+    const file = join(host.home, "qcr-config-model.toml");
+    writeFileSync(file, '[models]\nmodel = "gamma/g-9:high"\n');
+    host.env["QCR_CONFIG"] = file;
+    const engine = new ScanSessions().engine(host, fakeScan(host));
+    const before = engine.config();
+    expect(before.ok && before.cfg.models.model).toBe("gamma/g-9:high");
+    engine.flag.model = "beta/b-3";
+    const under = engine.config();
+    expect(under.ok && under.cfg.models.model).toBe(":high");
+    engine.flag.model = "beta/b-3:low";
+    const named = engine.config();
+    expect(named.ok && named.cfg.models.model).toBe("");
+  });
+
   // MUTATION: pass the plan no model in priceAndStart (drop `...planned`) —
   // a scan with no credential is priced and offered, and this fails.
   it("with no model credential, says pi's /login and starts nothing", async () => {
