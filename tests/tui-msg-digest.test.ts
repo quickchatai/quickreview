@@ -595,7 +595,7 @@ describe("digest tab", () => {
     expect(unread).toContain("not read yet — listing digest/ on the VM");
     const failed = stripAnsi(
       renderDigestTab(
-        { back: 0, scroll: 0, listError: "the digest directory could not be listed over ssh" },
+        { back: 0, scroll: 0, listError: "the digest directory could not be listed" },
         false,
         "2026-08-13",
         100,
@@ -603,7 +603,7 @@ describe("digest tab", () => {
       ).lines.join("\n"),
     );
     expect(failed).toContain(
-      "could not read — the digest directory could not be listed over ssh · r retries",
+      "could not read — the digest directory could not be listed · r retries",
     );
     expect(failed).not.toContain("none yet");
     const none = stripAnsi(
@@ -768,7 +768,7 @@ describe("digest tab", () => {
     await settle();
     let screen = stripAnsi(tab.screen(rig.app, 100, 24).render());
     expect(screen).not.toContain("loading 2026-08-20.md");
-    expect(screen).toContain("could not read — 2026-08-20.md could not be read over ssh");
+    expect(screen).toContain("could not read — 2026-08-20.md could not be read");
     dead = false;
     tab.key(rig.app, { kind: "refresh" });
     await settle();

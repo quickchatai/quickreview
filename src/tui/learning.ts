@@ -492,7 +492,7 @@ export class LearningStore {
     if (listed === undefined) {
       // The ls itself failed — "no digest has been written" and "I could not
       // look" must never look alike.
-      this.digest.listError = "the digest directory could not be listed over ssh";
+      this.digest.listError = "the digest directory could not be listed";
       this.digest.files = undefined;
     } else {
       this.digest.listError = undefined;
@@ -526,7 +526,7 @@ export class LearningStore {
     this.digestContentFile = file;
     this.digest.content = content;
     if (file && content === undefined)
-      this.digest.contentError = `${file} could not be read over ssh`;
+      this.digest.contentError = `${file} could not be read`;
   }
 
   /** Page the digest by `dir` days (+1 older, −1 newer). False at a boundary. */
