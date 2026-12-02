@@ -10,11 +10,6 @@
     "note": "deferred; reads via activityOf; writes via .run"
   },
   {
-    "file": "src/commandeffects.ts",
-    "fn": "atomicCommandEffect",
-    "note": "deferred; reads via commandEffectReceipt; writes via reserveCommandEffect, settleCommandEffect"
-  },
-  {
     "file": "src/dispatch.ts",
     "fn": "dispatchUnlocked",
     "note": "deferred; reads via approvalWithheld; writes via clearApprovalWithheld, logEvent"
