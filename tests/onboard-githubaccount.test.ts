@@ -443,6 +443,11 @@ describe("verify re-checks reality", () => {
     expect((await engineFor(w).verifyAll()).results[0]!.failures.join(" ")).toMatch(
       /crontab refresh entry is gone/,
     );
+    // Disabled by commenting it out: cron runs none of it.
+    w.crontab = (saved ?? "").replace(/^/gm, "#");
+    expect((await engineFor(w).verifyAll()).results[0]!.failures.join(" ")).toMatch(
+      /crontab refresh entry is gone/,
+    );
     w.crontab = saved;
 
     writeFileSync(join(root, "config.toml"), setTomlKey(configText(), "github", "auth", "app")!);

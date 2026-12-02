@@ -469,8 +469,14 @@ export async function installCronEntry(o: {
   return { kind: "installed", line: o.line };
 }
 
+/** Is this crontab line a comment? cron runs none of it, whatever it says. */
+function cronComment(line: string): boolean {
+  return line.trimStart().startsWith("#");
+}
+
 /** Does the user crontab carry the marked entry for THIS secrets dir, and
- * does it run THIS gh? Another install's entry is not this one's. */
+ * does it run THIS gh? Another install's entry is not this one's, and a
+ * commented-out line is no entry at all: cron never runs it. */
 export async function cronEntryState(
   runner: TokenRunner,
   gh: string | null,
@@ -482,7 +488,7 @@ export async function cronEntryState(
   const mine = ` --secrets-dir ${shq(secretsDir)}`;
   const line = (current.code === 0 ? current.stdout : "")
     .split("\n")
-    .find((l) => l.includes(CRON_MARKER) && cronInstallWords(l) === mine);
+    .find((l) => !cronComment(l) && l.includes(CRON_MARKER) && cronInstallWords(l) === mine);
   if (!line) return "absent";
   if (gh && !line.includes(` --gh ${shq(gh)} `)) return "stale";
   return "present";
