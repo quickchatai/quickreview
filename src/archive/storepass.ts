@@ -194,7 +194,7 @@ export async function settleStore(deps: StorePassDeps): Promise<StorePassResult>
   const writer = await StoreWriter.open(deps);
   if (!writer) return emptyStoreResult("held", "manifest_unreadable");
   const res = emptyStoreResult("none");
-  res.unsettled = !(await writer.finish(new Set(), []));
+  res.unsettled = !(await writer.finish(new Set()));
   return res;
 }
 
@@ -560,16 +560,13 @@ export class StoreWriter {
 
   /**
    * Stamp what left (and every earlier entry whose source is gone — nothing
-   * at all at its path, a crash between an unlink and its stamp), append the
-   * duplicate removals, finish the pass. Only the shards that change are
-   * rewritten. The walk for earlier removals stops at a stop or a restore
+   * at all at its path, a crash between an unlink and its stamp), finish the
+   * pass (duplicates are recorded by `removeDuplicate`, before their unlink).
+   * Only the shards that change are rewritten. The walk for earlier removals stops at a stop or a restore
    * waiting for the mutex (`unlinkStopOf`); what this pass removed is stamped
    * all the same. Returns whether the walk went through every shard.
    */
-  async finish(
-    removed: ReadonlySet<string>,
-    duplicates: ReadonlyArray<Omit<DuplicateEntry, "pass" | "removed_at">>,
-  ): Promise<boolean> {
+  async finish(removed: ReadonlySet<string>): Promise<boolean> {
     const at = this.deps.now().toISOString();
     const gone = new Set(removed);
     let walked = true;
@@ -589,7 +586,6 @@ export class StoreWriter {
           gone.add(e.source);
       await yieldToLoop();
     }
-    await this.append(...duplicates.map((d) => ({ ...d, pass: this.passId, removed_at: at })));
     const unstamped = (e: ManifestEntry): boolean =>
       fileish(e) && e.source_removed_at === undefined && gone.has(e.source);
     for (let k = 0; k < this.shards.length; k++) {
