@@ -235,6 +235,13 @@ function parseUserLine(line) {
   return m ? { id: m[1] ?? m[2] ?? m[3], login: m[4] ?? m[5] } : null;
 }
 
+/** Publish `text` at `path` through a pid-named temp file and a rename. */
+export function writeFileAtomic(path, text, options) {
+  const tmp = `${path}.tmp-${process.pid}`;
+  writeFileSync(tmp, text, options);
+  renameSync(tmp, path);
+}
+
 /** Locate a TOML table: everything between its header line and the next `[`. */
 function sectionHeaderMatches(line, header) {
   return line.replace(/#.*$/, "").trim() === header;
@@ -348,13 +355,7 @@ export function patchConfigToml(text, values) {
         .filter((l) => l !== "");
       out.splice(sliceSection(out.join("\n"), "[slack]").end, 0, "[slack.users]", ...entries, "");
     } else {
-      let uEnd = out.length;
-      for (let i = uStart + 1; i < out.length; i++) {
-        if (/^\s*\[/.test(out[i])) {
-          uEnd = i;
-          break;
-        }
-      }
+      const uEnd = sliceSection(out.join("\n"), "[slack.users]").end;
       const section = out.slice(uStart + 1, uEnd);
       // An entry whose login is unchanged keeps its original line, quoting
       // and trailing comment included; a new or changed one is rendered.
@@ -1163,9 +1164,7 @@ async function main() {
     para("`enabled` are untouched.");
     if (await confirm("apply this patch?", true)) {
       backupConfigOnce();
-      const tmp = `${CONFIG_PATH}.tmp-${process.pid}`;
-      writeFileSync(tmp, patched);
-      renameSync(tmp, CONFIG_PATH);
+      writeFileAtomic(CONFIG_PATH, patched);
       ok(`config.toml written (backup: ${CONFIG_PATH}.bak)`);
     } else {
       info("config.toml left alone");
@@ -1184,9 +1183,7 @@ async function main() {
   } else if (await confirm("set enabled = true now?", false)) {
     const flipped = enableSlack(nowText);
     backupConfigOnce();
-    const tmp = `${CONFIG_PATH}.tmp-${process.pid}`;
-    writeFileSync(tmp, flipped);
-    renameSync(tmp, CONFIG_PATH);
+    writeFileAtomic(CONFIG_PATH, flipped);
     ok("enabled = true");
   } else {
     info("left disabled — re-run this wizard (or edit the one line) when you are ready");
