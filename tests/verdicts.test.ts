@@ -18,7 +18,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { parseConfig, parseEscalation, type Config } from "../src/config.js";
 import type { GateResult } from "@quickchatai/pi-quickreview/src/gate.js";
 import { StateStore, roundUsage, type ReviewedHeadRow } from "../src/state.js";
-import { fingerprintRoundIntegrity } from "../src/execboundary.js";
+import { fingerprintRoundIntegrity, roundIntegrityOpts } from "../src/execboundary.js";
 import { githubCloneDir } from "../src/config.js";
 import { postingMarker, roundPostingKey } from "../src/posting-receipt.js";
 import { PostingJournal } from "../src/posting-journal.js";
@@ -815,12 +815,9 @@ describe("measured round usage", () => {
     // The baseline the daemon itself would compute over this very tree.
     store.recordRoundGitConfig(
       roundId,
-      await fingerprintRoundIntegrity({
-        clonePath: githubCloneDir(cfg.github),
-        worktreePath: resolve(dir, "wt/pr-110"),
-        piHome: join(dir, "pihome"),
-        sandboxRoot: dir,
-      }),
+      await fingerprintRoundIntegrity(
+        roundIntegrityOpts(githubCloneDir(cfg.github), dir, "wt/pr-110"),
+      ),
     );
     await watcher({}).handleFile(write(110, 1, verdictFile({ pr: 110 })));
     expect(
@@ -878,12 +875,9 @@ describe("measured round usage", () => {
       writeSessionJsonl(113, [modelLine(), jsonlLine(10, 1)]);
       store.recordRoundGitConfig(
         roundId,
-        await fingerprintRoundIntegrity({
-          clonePath: githubCloneDir(cfg.github),
-          worktreePath: resolve(dir, "wt/pr-113"),
-          piHome: join(dir, "pihome"),
-          sandboxRoot: dir,
-        }),
+        await fingerprintRoundIntegrity(
+          roundIntegrityOpts(githubCloneDir(cfg.github), dir, "wt/pr-113"),
+        ),
       );
       writeFileSync(located, "dry_run = false\n"); // the session's write
       await watcher({}).handleFile(write(113, 1, verdictFile({ pr: 113 })));

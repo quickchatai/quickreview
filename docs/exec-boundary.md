@@ -248,7 +248,13 @@ until runtime, was re-parsed as the empty string and allowed.
   policy. The write/edit tool veto and the shell
   redirection / `sed -i` scan both read it as a path SHAPE through
   `isProtectedWriteTarget`; layer 4 reads it as concrete paths under the sandbox
-  root through `policySurfaceWatchPaths`. A session cannot write through one
+  root through `policySurfaceWatchPaths`, and under the review core this
+  process actually loads through `loadedCoreWatchPaths` (the package directory
+  Node resolves `@quickchatai/pi-quickreview` to, its data root and its export
+  map): in a checkout that is the root's own `packages/pi-plugin`, in an npm
+  install a dependency under `node_modules/` that the app's tarball does not
+  carry under `packages/`. The write veto's shape does not cover that installed
+  copy's `package.json`; layer 4 does. A session cannot write through one
   channel what it is refused through another, and the integrity check cannot
   watch a different set than the veto refuses. It is git's own list one level
   out: the files that configure US, closed and listed here.
