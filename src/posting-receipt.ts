@@ -104,6 +104,19 @@ export function postingReceiptPath(dir: string, pr: number, roundNo: number): st
   return join(dir, `pr-${pr}-round-${roundNo}.json`);
 }
 
+/** The event a submitted GitHub review state says was posted; undefined for
+ * any other state (PENDING, DISMISSED) or none, which says nothing. */
+export function postedEventOf(state: unknown): PostingReceipt["actual_event"] | undefined {
+  const s = typeof state === "string" ? state.toUpperCase() : "";
+  return s === "APPROVED"
+    ? "APPROVE"
+    : s === "CHANGES_REQUESTED"
+      ? "REQUEST_CHANGES"
+      : s === "COMMENTED"
+        ? "COMMENT"
+        : undefined;
+}
+
 function event(value: unknown): PostingReceipt["actual_event"] | undefined {
   return value === "APPROVE" || value === "REQUEST_CHANGES" || value === "COMMENT"
     ? value

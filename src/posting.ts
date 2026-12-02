@@ -12,6 +12,7 @@
 import type { GitHubAdapter } from "./github.js";
 import type { GateResult } from "@quickchatai/pi-quickreview/src/gate.js";
 import type { StateStore } from "./state.js";
+import { postedEventOf } from "./posting-receipt.js";
 import {
   firstSentence,
   isDefaultPosting,
@@ -546,7 +547,8 @@ export async function submitReview(
     return { result, payload, registered, needs_backfill: true };
   }
 
-  const res = result.response as { id?: number; comments?: Array<{ id?: number }> } | undefined;
+  const res = result.response as
+    { id?: number; state?: unknown; comments?: Array<{ id?: number }> } | undefined;
   if (typeof res?.id === "number") {
     deps.store.registerBotComment(res.id, pr, "review", roundNo ?? null);
   }
@@ -557,7 +559,12 @@ export async function submitReview(
     }
   }
   deps.store.logEvent("review_posted", pr, {
-    event: payload.event,
+    // What GitHub received, from its answer: a guard may have softened the
+    // review on the gate (an APPROVE or a REQUEST_CHANGES posted as a
+    // COMMENT). Unknown (null) when the answer does not say, never the event
+    // that was asked for.
+    event: postedEventOf(res?.state) ?? null,
+    requested: payload.event,
     inline: payload.comments?.length ?? 0,
     registered: registered.length,
   });

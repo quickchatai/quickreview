@@ -30,6 +30,7 @@ import { inlineCommentFault } from "./posting.js";
 import type { PostingRetryRow } from "./state.js";
 import {
   postingMarker,
+  postedEventOf,
   postingReceiptPath,
   readPostingReceipt,
   roundPostingKey,
@@ -320,19 +321,6 @@ export interface PostingRetryLedger {
     detail: string | null,
     now: string,
   ): boolean;
-}
-
-/** The event a submitted GitHub review state says was posted; undefined for
- * any other state (PENDING, DISMISSED), which says nothing. */
-function postedEventOf(state: string): PostingReceipt["actual_event"] | undefined {
-  const s = state.toUpperCase();
-  return s === "APPROVED"
-    ? "APPROVE"
-    : s === "CHANGES_REQUESTED"
-      ? "REQUEST_CHANGES"
-      : s === "COMMENTED"
-        ? "COMMENT"
-        : undefined;
 }
 
 /** A POST response that names the review it created. */
