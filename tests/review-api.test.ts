@@ -392,6 +392,60 @@ describe("review(): the local review as a call", () => {
     expect(existsSync(nowhere)).toBe(false);
   });
 
+  // The plan the person authorizes is read off the target's own head, not off
+  // the checkout they stand in. MUTATION: plan over `gitDir` again in reviewapi.ts
+  // (`planTree = gitDir`) — the style lens is missing from the plan, and this fails.
+  it(
+    "preview() plans over the target's head, not the checkout the caller stands in",
+    { timeout: 30_000 },
+    async () => {
+      const faux = pricedFaux(() => 0.25, { provider: "faux", models: [{ id: "m" }] });
+      const { runtime } = fauxRuntime(faux);
+      const opts = options("plan-head", runtime);
+      // the feature branch writes a style guide; the checkout is back on main
+      writeFileSync(
+        join(opts.repoDir, "STYLE.md"),
+        Array.from({ length: 20 }, (_, i) => `- rule ${i}: keep names short`).join("\n") + "\n",
+      );
+      git(opts.repoDir, "add", "-A");
+      git(opts.repoDir, "commit", "-q", "-m", "style guide");
+      git(opts.repoDir, "checkout", "-q", "main");
+      withoutCallerContext();
+      const r = await preview({ kind: "branch", base: "main", head: "feature" }, opts);
+      vi.restoreAllMocks();
+      expect(r.exitCode, r.text).toBe(0);
+      const lenses = (r.data["preview"] as { lenses: string[] }).lenses;
+      expect(lenses.some((l) => l.startsWith("pass-style"))).toBe(true);
+    },
+  );
+
+  // MUTATION: `finished` ignores the record's shape (drop `recordUsable` in
+  // reviewapi.ts) — the run reports "No findings" and advances the checkpoint,
+  // and this fails.
+  it(
+    "a findings record with no findings list is an unfinished review, not an empty one",
+    { timeout: 60_000 },
+    async () => {
+      const faux = pricedFaux(() => 0.25, { provider: "faux", models: [{ id: "m" }] });
+      const { runtime } = fauxRuntime(faux);
+      const opts = options("bad-record", runtime);
+      faux.appendResponses([
+        async () => {
+          const out = outDirOf(opts.runsDir);
+          writeFileSync(join(out, "findings-record.json"), JSON.stringify({ verdict: "APPROVE" }));
+          writeFileSync(join(out, "outcome.json"), outcome);
+          return fauxAssistantMessage("done");
+        },
+      ]);
+      withoutCallerContext();
+      const r = await review({ kind: "branch" }, opts);
+      vi.restoreAllMocks();
+      expect(r.exitCode, r.text).toBe(1);
+      expect(r.text).toMatch(/did not finish: the review's findings record has no findings list/);
+      expect(r.text).not.toMatch(/No findings\./);
+    },
+  );
+
   // MUTATION: drop the securityRequest spread from planRound's inputs
   // (packages/pi-plugin/src/reviewapi.ts) — the request plans nothing, and
   // this fails.

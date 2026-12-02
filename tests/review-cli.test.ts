@@ -1178,6 +1178,7 @@ describe("qcr review <PR>", () => {
     path: "src/a.ts",
     line: 2,
     body: "**b is a magic number**\n\n<!-- qcr:f=1:f1 -->",
+    user: { login: "quickreview[bot]", type: "Bot" },
   };
 
   it("skips the findings the bot already posted on the PR, in every destination", async () => {
