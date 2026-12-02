@@ -36,6 +36,16 @@ const num = finiteNumber;
 /** The token fields of a pi `usage` object, a lens child's and a message's. */
 const TOKEN_FIELDS = ["input", "output", "cacheRead", "cacheWrite", "totalTokens"] as const;
 
+/** Did this `usage` object record any tokens, in any field pi reports them in
+ * (input, output, cacheRead, cacheWrite, totalTokens)? The one reading of
+ * "the call used tokens" the meter here and the daemon's transcript
+ * measurement (src/usage.ts) share. */
+export function usedTokens(usage: unknown): boolean {
+  if (typeof usage !== "object" || usage === null) return false;
+  const u = usage as Record<string, unknown>;
+  return TOKEN_FIELDS.some((k) => num(u[k]) > 0);
+}
+
 /** Is this `usage` object pi's stamp on a call it has no price for: tokens
  * used, at a cost of exactly 0? `cost` is a number (a lens child's sum) or an
  * assistant message's `{ total }`. A call with no tokens (one that failed
@@ -43,11 +53,10 @@ const TOKEN_FIELDS = ["input", "output", "cacheRead", "cacheWrite", "totalTokens
  * says nothing either way. */
 export function isUnpricedUsage(usage: unknown): boolean {
   if (typeof usage !== "object" || usage === null) return false;
-  const u = usage as Record<string, unknown>;
-  const raw = u["cost"];
+  const raw = (usage as Record<string, unknown>)["cost"];
   const cost = typeof raw === "object" && raw !== null ? (raw as { total?: unknown }).total : raw;
   if (cost !== 0) return false;
-  return TOKEN_FIELDS.some((k) => num(u[k]) > 0);
+  return usedTokens(usage);
 }
 
 /** A spend sum as every surface says it. `unknownRounds` is how many rounds

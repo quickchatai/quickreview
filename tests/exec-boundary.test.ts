@@ -620,6 +620,60 @@ describe("the post-hoc audit is not blind to the corpus", () => {
       expect(auditExecViolationDetails([bashLine(cmd)]), `false line on: ${cmd}`).toEqual([]);
     }
   });
+
+  const kindOf = (cmd: string): string | undefined =>
+    auditExecViolationDetails([bashLine(cmd)])[0]?.kind;
+
+  // A protected name is a whole file name, as the guard and the audit's own
+  // path rules read it: a sibling that only starts with one (a backup, an
+  // `.orig`) is no surface file. Run: `printf x > config.toml.bak` creates
+  // config.toml.bak and leaves config.toml as it was.
+  // MUTATION: drop the end-of-name lookahead from POLICY_SURFACE_TARGET — the
+  // backups of config.toml and AGENTS.md read as policy writes and this fails.
+  it("a file named after a protected one is not that file", () => {
+    for (const cmd of [
+      "printf x > config.toml.bak",
+      "cat config.toml > /tmp/config.toml.orig",
+      "echo x >> AGENTS.md.bak",
+      "printf x > packages/pi-plugin/package.json.bak",
+      // The same on git's surface.
+      "printf x > /tmp/.gitconfig.bak",
+      "printf x > .gitattributes.orig",
+    ]) {
+      expect(auditExecViolationDetails([bashLine(cmd)]), `false line on: ${cmd}`).toEqual([]);
+    }
+    // ...while the file itself still is.
+    expect(kindOf("printf x > config.toml")).toBe("policy_surface_write");
+    expect(kindOf("echo x >> AGENTS.md")).toBe("policy_surface_write");
+    expect(kindOf("printf x > /tmp/.gitconfig")).toBe("git_config_surface_write");
+    expect(kindOf("printf x > .gitattributes")).toBe("git_config_surface_write");
+  });
+
+  // A reader's quoted arguments are patterns: a `>` (or a blank) inside one,
+  // or an escaped one, is text and opens nothing. Run: `grep -n "> config.toml"
+  // f` and `echo a \> config.toml` write no file. A program that hands its
+  // quoted words to a shell is another matter, and keeps them as written.
+  // MUTATION: read a reader's segment with its quoting merely stripped again
+  // (`bare`) — each pattern below reads as a write and this fails.
+  it("a quoted search pattern naming a protected file is no write", () => {
+    for (const cmd of [
+      `rg -n "> config.toml" docs/`,
+      `grep -rn '>> AGENTS.md' .`,
+      `rg -n "printf x > .git/config" src/`,
+      `grep -n "sed -i s/a/b/ config.toml" notes.md`,
+      `rg -n '> recall-hints/pr-5.json' src/`,
+      "echo a \\> config.toml",
+    ]) {
+      expect(auditExecViolationDetails([bashLine(cmd)]), `false line on: ${cmd}`).toEqual([]);
+    }
+    expect(kindOf(`bash -c "printf x > config.toml"`)).toBe("policy_surface_write");
+    expect(kindOf(`sh -c 'cat p >> .git/config'`)).toBe("git_config_surface_write");
+    // A reader's own redirection, its target quoted, is the write it is.
+    expect(kindOf(`printf 'a b' > "config.toml"`)).toBe("policy_surface_write");
+    expect(kindOf(`sed -i 's/a b/c/' config.toml`)).toBe("policy_surface_write");
+    // A substitution inside double quotes still runs, in its own segment.
+    expect(kindOf(`echo "$(printf x > config.toml)"`)).toBe("policy_surface_write");
+  });
 });
 
 // The remembered model choice (`<pi agent dir>/qcr-model.json`) decides which

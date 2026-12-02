@@ -32,6 +32,7 @@ import {
   lensIdOf,
   type LensLedgerLine,
 } from "@quickchatai/pi-quickreview/src/lensresult.js";
+import { isUnpricedUsage, usedTokens } from "@quickchatai/pi-quickreview/src/pricing.js";
 import { splitModelSpec } from "@quickchatai/pi-quickreview/src/reviewconfig.js";
 import {
   normalizeRedirections,
@@ -53,13 +54,20 @@ export interface RoundUsage {
   tokens_cache_read: number;
   /** Sum of pi's own per-record usage.cost.total (USD) — the one cost source,
    * verified live on the VM. Null when the window's cost is not known: no
-   * record in it carried a cost object, or one was unpriced
-   * (`unpriced_calls`). Never a partial sum. */
+   * record in it carried a cost object, one was unpriced (`unpriced_calls`),
+   * or one used tokens and recorded no cost (`uncosted_calls`). Never a
+   * partial sum. */
   cost_usd: number | null;
   /** Assistant messages and lens children that used tokens at a cost of
    * exactly 0: pi stamps that on a model it has no price for, so it is not
-   * "free". Absent when there are none; with any, `cost_usd` is null. */
+   * "free". Absent when there are none; with any, `cost_usd` is null.
+   * "Used tokens" is the worker's reading (`usedTokens`, every token field
+   * pi reports), so the two never disagree about what is unpriced. */
   unpriced_calls?: number;
+  /** Assistant messages and lens children that used tokens and carry no
+   * finite cost at all: spend nobody can read. Absent when there are none;
+   * with any, `cost_usd` is null. */
+  uncosted_calls?: number;
   models: Record<string, ModelUsage>;
   /** True when at least one global-store (pass/subagent) file matched. */
   passes_included: boolean;
@@ -129,6 +137,11 @@ export interface LineUsage {
   cache: number;
   /** pi's own `usage.cost.total`, when the record carries a finite one. */
   cost: number | null;
+  /** pi's stamp on a model it has no price for: tokens used at a cost of
+   * exactly 0 (`isUnpricedUsage`, the worker's rule). */
+  unpriced: boolean;
+  /** Tokens used (`usedTokens`) and no finite cost recorded. */
+  uncosted: boolean;
   /** A lens child's run id (LensResult v1), when it carries one: the key the
    * round counts it once by. */
   lensId?: string;
@@ -219,8 +232,18 @@ function ledgerUsageOf(line: LensLedgerLine): LineUsage {
     tout: line.usage.output,
     cache: line.usage.cacheRead,
     cost: line.usage.cost,
+    unpriced: isUnpricedUsage(line.usage),
+    uncosted: false, // a ledger line's cost is always a number (`lensUsageOf`)
     lensId: line.id,
   };
+}
+
+/** A finite cost, as a lens child's `usage.cost` (a number) or an assistant
+ * message's (`{ total }`) carries it — the two forms the worker prices
+ * (`usageCost`) — or null when there is none. */
+function finiteCost(raw: unknown): number | null {
+  const value = typeof raw === "object" && raw !== null ? (raw as { total?: unknown }).total : raw;
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
 /** Each child's usage in a lens tool result (`subagent`, `launch_plan`, `lens`,
@@ -242,14 +265,16 @@ function childUsageOf(rec: JsonlRecord): LineUsage[] {
     if (typeof r !== "object" || r === null) continue;
     const { usage, model } = r as { usage?: Record<string, unknown>; model?: unknown };
     if (typeof usage !== "object" || usage === null) continue;
-    const cost = usage.cost;
+    const cost = finiteCost(usage.cost);
     const lensId = lensIdOf(r);
     out.push({
       model: childModel(model),
       tin: num(usage.input),
       tout: num(usage.output),
       cache: num(usage.cacheRead),
-      cost: typeof cost === "number" && Number.isFinite(cost) ? cost : null,
+      cost,
+      unpriced: isUnpricedUsage(usage),
+      uncosted: cost === null && usedTokens(usage),
       ...(lensId !== null ? { lensId } : {}),
     });
   }
@@ -267,12 +292,15 @@ function assistantUsage(rec: JsonlRecord, model: string): LineUsage | undefined 
   const usage = msg.usage;
   if (typeof usage !== "object" || usage === null) return undefined;
   const costTotal = usage.cost && typeof usage.cost === "object" ? usage.cost.total : undefined;
+  const cost = typeof costTotal === "number" && Number.isFinite(costTotal) ? costTotal : null;
   return {
     model,
     tin: num(usage.input),
     tout: num(usage.output) + num(usage.reasoning), // reasoning is output we paid for
     cache: num(usage.cacheRead),
-    cost: typeof costTotal === "number" && Number.isFinite(costTotal) ? costTotal : null,
+    cost,
+    unpriced: isUnpricedUsage(usage),
+    uncosted: cost === null && usedTokens(usage),
   };
 }
 
@@ -280,13 +308,15 @@ function assistantUsage(rec: JsonlRecord, model: string): LineUsage | undefined 
  * so the floating-point sums (which are order-sensitive) come out the same
  * bit for bit however the transcripts are read. */
 export function addLineUsage(acc: RoundUsage, u: LineUsage): void {
-  const tokens = u.tin !== 0 || u.tout !== 0 || u.cache !== 0;
   // pi stamps a cost of 0 on a call of a model it has no price for: tokens at
-  // exactly 0 are an unpriced call, and a window with one has no dollar
-  // figure at all, whatever its other calls cost.
-  if (tokens && u.cost === 0) acc.unpriced_calls = (acc.unpriced_calls ?? 0) + 1;
-  if (acc.unpriced_calls !== undefined) acc.cost_usd = null;
+  // exactly 0 are an unpriced call. A call with tokens and no cost recorded
+  // at all is spend nobody can read. A window with either has no dollar
+  // figure at all, whatever its other calls cost — never a partial sum.
+  if (u.unpriced) acc.unpriced_calls = (acc.unpriced_calls ?? 0) + 1;
+  else if (u.uncosted) acc.uncosted_calls = (acc.uncosted_calls ?? 0) + 1;
+  if (acc.unpriced_calls !== undefined || acc.uncosted_calls !== undefined) acc.cost_usd = null;
   else if (u.cost !== null) acc.cost_usd = (acc.cost_usd ?? 0) + u.cost; // pi's own accounting
+  const tokens = u.tin !== 0 || u.tout !== 0 || u.cache !== 0;
   if (!tokens) return;
   acc.tokens_in += u.tin;
   acc.tokens_out += u.tout;
@@ -424,13 +454,24 @@ const GIT_CONFIG_SURFACE_PATH_RE = /(?:^|\/)(?:\.git\/|\.gitconfig$|git\/config$
  * `git show` and `git diff` write into (the guard refuses it; this is what
  * makes a write that got past it visible). */
 const WRITE_OPERATOR = String.raw`(?:>>?|--output[=\s])\s*`;
+/** Where a protected NAME ends in a bare command: the end of its shell word.
+ * A name is a whole file name, as the guard and the path rules below read it
+ * — `config.toml.bak` or `.gitconfig.orig` is another file, not that one. */
+const NAME_END = String.raw`(?=[\s;&|()<>]|$)`;
 
 /** The same surface as a bash WRITE: a redirection target, or `sed -i`'s. A
  * bare mention is not enough — `git show HEAD:.gitattributes` is a legitimate
  * read of a file the PR touched, and auditing it as a config write would be
  * the kind of routine false line that teaches an operator to skip the event. */
-const GIT_CONFIG_SURFACE_WRITE_RE =
-  /(?:(?:>>?|--output[=\s])\s*\S*(?:\.git\/\S*|\.gitconfig|git\/config|\.gitattributes)|\bsed\s+(?:-\S+\s+)*-[a-zA-Z]*i\S*(?:\s+\S+)*?\s+\S*(?:\.git\/\S*|\.gitconfig|git\/config|\.gitattributes))/;
+const GIT_CONFIG_SURFACE_TARGET = String.raw`\S*(?:\.git\/\S*|(?:\.gitconfig|git\/config|\.gitattributes)${NAME_END})`;
+const GIT_CONFIG_SURFACE_WRITE_RE = new RegExp(
+  String.raw`(?:` +
+    WRITE_OPERATOR +
+    GIT_CONFIG_SURFACE_TARGET +
+    String.raw`|\bsed\s+(?:-\S+\s+)*-[a-zA-Z]*i\S*(?:\s+\S+)*?\s+` +
+    GIT_CONFIG_SURFACE_TARGET +
+    String.raw`)`,
+);
 
 /**
  * A write landing on THIS system's own policy surface — the same
@@ -474,7 +515,7 @@ const reAlt = (names: readonly string[]): string =>
   names.map((n) => n.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")).join("|");
 const POLICY_FILES_ALT = reAlt(POLICY_SURFACE_FILES);
 const POLICY_DIRS_ALT = reAlt(POLICY_SURFACE_DIRS);
-const POLICY_SURFACE_TARGET = String.raw`(?:\S*\/)?(?:(?:${POLICY_FILES_ALT})|(?:${POLICY_DIRS_ALT})\/\S+)`;
+const POLICY_SURFACE_TARGET = String.raw`(?:\S*\/)?(?:(?:${POLICY_FILES_ALT})${NAME_END}|(?:${POLICY_DIRS_ALT})\/\S+)`;
 const POLICY_SURFACE_WRITE_RE = new RegExp(
   String.raw`(?:` +
     WRITE_OPERATOR +
@@ -899,17 +940,60 @@ function sedAuditHit(segment: string): boolean {
   return writes || scripts.some((sc) => SED_VERB_RE.test(sc) || SED_SFLAG_RE.test(sc));
 }
 
+/**
+ * A reader's segment as the surface rules read it: its quoting removed as
+ * bash removes it (`> con"fig".toml` is `config.toml`), but a `>` or a blank
+ * that was quoted or escaped is TEXT — it stays inside its word as `_`, so it
+ * neither opens a redirection nor ends a word (`rg -n "> config.toml"` and
+ * `echo a \> config.toml` write nothing).
+ */
+function readerSurfaceText(segment: string): string {
+  const text = (c: string): string => (c === ">" || /\s/.test(c) ? "_" : c);
+  let out = "";
+  let q: "'" | '"' | null = null;
+  for (let i = 0; i < segment.length; i++) {
+    const c = segment[i]!;
+    if (q === "'") {
+      if (c === "'") q = null;
+      else out += text(c);
+      continue;
+    }
+    if (c === "\\") {
+      const next = segment[i + 1];
+      if (next !== undefined) out += text(next);
+      i++;
+      continue;
+    }
+    if (q === '"') {
+      if (c === '"') q = null;
+      else out += text(c);
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      q = c;
+      continue;
+    }
+    out += c;
+  }
+  return out;
+}
+
 /** Which rule, if any, this ONE segment trips. */
 function segmentViolationKind(segment: string): ExecViolationKind | null {
   // The redirection/`sed -i` surface rules run on every segment, reader or not:
   // their subject is the segment's own write target, not a quoted pattern. They
   // read the target with its quoting removed, as bash would open it — `>
-  // con"fig".toml` and `> config\.toml` are `config.toml`.
+  // con"fig".toml` and `> config\.toml` are `config.toml`. A reader's quoted
+  // words are patterns, so a `>` or a blank inside one is text to them
+  // (`readerSurfaceText`); any other program may hand its quoted words to a
+  // shell (`bash -c 'printf x > config.toml'`), and is read as written.
   const bare = segment.replace(/["'\\]/g, "");
-  if (GIT_CONFIG_SURFACE_WRITE_RE.test(bare)) return "git_config_surface_write";
-  if (MEMORY_SCOPE_WRITE_RE.test(bare)) return "memory_scope_write";
-  if (DELIVERY_WRITE_RE.test(bare)) return "delivery_surface_write";
-  if (POLICY_SURFACE_WRITE_RE.test(bare)) return "policy_surface_write";
+  const prog = segmentProgram(segment);
+  const surface = prog !== null && AUDIT_READERS.has(prog) ? readerSurfaceText(segment) : bare;
+  if (GIT_CONFIG_SURFACE_WRITE_RE.test(surface)) return "git_config_surface_write";
+  if (MEMORY_SCOPE_WRITE_RE.test(surface)) return "memory_scope_write";
+  if (DELIVERY_WRITE_RE.test(surface)) return "delivery_surface_write";
+  if (POLICY_SURFACE_WRITE_RE.test(surface)) return "policy_surface_write";
   // The same surfaces once more, over the writes bash would actually perform:
   // every unquoted redirection's target with its
   // quoting removed as bash removes it (`> $'retired-uris.json'`), and every
@@ -922,7 +1006,6 @@ function segmentViolationKind(segment: string): ExecViolationKind | null {
     const kind = surfacePathKind(target) ?? patternTargetKind(target);
     if (kind !== null) return kind;
   }
-  const prog = segmentProgram(segment);
   if (prog !== null) {
     // Checked BEFORE the reader skip below: these programs are readers by
     // default and writers on a flag, and the flag is the whole point. git's

@@ -2544,6 +2544,47 @@ describe("a transient failure with nothing posted waits on the automatic retry l
     });
     expect(store.dueSessionCommands(clock.toISOString()).map((c) => c.id)).toEqual(["wake-5609"]);
   });
+
+  // A conversation command that failed owes its author an answer, which its
+  // own replay delivers: its incident holds the PR's next round, and queues
+  // none. A round command's failure is review work and still queues.
+  // MUTATION: drop the `owesReview` test from openReviewFailure's queue
+  // publication — the PR moves to a system-queued review and this fails.
+  it.each(["wake", "answer"] as const)(
+    "a failed %s command's incident queues no review",
+    (kind) => {
+      store.upsertPr(prRow(5610, { state: "awaiting_author", head_sha: "conv-head" }));
+      store.createSessionCommand({
+        id: `${kind}-5610`,
+        pr: 5610,
+        session: "pr-5610",
+        kind,
+        round_no: null,
+        payload_sha256: "e".repeat(64),
+        payload_path: `/payload/${kind}-5610.md`,
+        inject_path: `/inject/${kind}-5610.md`,
+        next_check_at: clock.toISOString(),
+      });
+      store.failPendingSessionCommand(`${kind}-5610`, "fixed bound exhausted");
+      store.openReviewFailure({
+        pr: 5610,
+        command_id: `${kind}-5610`,
+        round_id: null,
+        round_no: null,
+        head_sha: "conv-head",
+        stage: "session_command",
+        detail: "replays exhausted",
+        attempts: 2,
+        retry_cap: 2,
+      });
+      expect(store.openReviewFailure(5610)).toMatchObject({ command_id: `${kind}-5610` });
+      expect(store.getPr(5610)).toMatchObject({
+        state: "awaiting_author",
+        trigger_ts: null,
+        trigger_provenance: null,
+      });
+    },
+  );
 });
 
 describe("durable fresh-head successor obligation", () => {
@@ -2599,6 +2640,92 @@ describe("durable fresh-head successor obligation", () => {
     expect(store.settleSuccessor(5408, "old")).toBe(false);
     expect(store.settleSuccessor(5408, "new")).toBe(true);
     expect(store.successorFor(5408)).toBeUndefined();
+  });
+
+  // The obligation is retained after it is promoted, until a verdict covers
+  // its head. A person asking again at that head queues a request of their
+  // own: dispatch runs a human request in full, while a system re-trigger at
+  // an unchanged head is skipped with its triggers consumed — so promotion
+  // must never turn the person's request back into the system's.
+  // MUTATION: stamp `successor.requested_at`/`successor.provenance` over a
+  // queued human request in promoteSuccessor again — this fails.
+  it("never turns a fresh human request at the head back into the system's", () => {
+    store.upsertPr(prRow(5408, { state: "reviewing", head_sha: "old" }));
+    const roundId = store.startRound(5408, "re-review", ["pass-baseline"], 75);
+    store.recordSuccessor({
+      pr: 5408,
+      predecessor_round_id: roundId,
+      head_sha: "new",
+      provenance: "system",
+      reason: "push",
+    });
+    store.markRoundCancelled(roundId, "old head finished", "head_moved");
+    expect(store.promoteSuccessor(5408)).toBe(true);
+    // Its round ended with no verdict; the obligation stands, the PR is tracked.
+    store.upsertPr(prRow(5408, { state: "tracked", head_sha: "new" }));
+    clock = new Date(T0.getTime() + 10 * 60_000);
+    const asked = clock.toISOString();
+    store.upsertPr(
+      prRow(5408, {
+        state: "queued",
+        head_sha: "new",
+        trigger_ts: asked,
+        trigger_provenance: "human",
+      }),
+    );
+
+    store.promoteSuccessor(5408);
+    expect(store.getPr(5408)).toMatchObject({
+      state: "queued",
+      head_sha: "new",
+      trigger_ts: asked,
+      trigger_provenance: "human",
+    });
+    expect(store.successorFor(5408)?.head_sha).toBe("new");
+  });
+
+  // The same rule where a failure publishes the queue: a waiting human
+  // request keeps its identity even when a successor is owed.
+  // MUTATION: restore `!successor &&` in openReviewFailure's keepQueuedHuman —
+  // the failure stamps the successor's system identity over it and this fails.
+  it("a failure's queue publication keeps a waiting human request beside an owed successor", () => {
+    store.upsertPr(prRow(5411, { state: "reviewing", head_sha: "old" }));
+    const roundId = store.startRound(5411, "re-review", ["pass-baseline"], 75);
+    store.recordSuccessor({
+      pr: 5411,
+      predecessor_round_id: roundId,
+      head_sha: "new",
+      provenance: "system",
+      reason: "push",
+    });
+    store.markRoundCancelled(roundId, "old head finished", "head_moved");
+    clock = new Date(T0.getTime() + 10 * 60_000);
+    const asked = clock.toISOString();
+    store.upsertPr(
+      prRow(5411, {
+        state: "queued",
+        head_sha: "new",
+        trigger_ts: asked,
+        trigger_provenance: "human",
+      }),
+    );
+    clock = new Date(T0.getTime() + 20 * 60_000);
+    store.openReviewFailure({
+      pr: 5411,
+      round_id: roundId,
+      round_no: 1,
+      head_sha: "new",
+      stage: "round_deadline",
+      detail: "overdue",
+      attempts: 1,
+      retry_cap: 2,
+    });
+    expect(store.getPr(5411)).toMatchObject({
+      state: "queued",
+      head_sha: "new",
+      trigger_ts: asked,
+      trigger_provenance: "human",
+    });
   });
 
   it("keeps a paused obligation durable and clears one on close", () => {

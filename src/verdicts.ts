@@ -3680,8 +3680,8 @@ export class VerdictWatcher {
       if (usage !== null) {
         // The dollars are pi's own per-record usage.cost.total (verified live
         // on the VM) and nothing else: no price table stands in for a window
-        // whose records carried no cost object, or whose model pi has no
-        // price for. Such a round's spend is recorded as NULL beside its
+        // with a call that used tokens and carried no cost, or whose model pi
+        // has no price for. Such a round's spend is recorded as NULL beside its
         // tokens, which every spend surface counts as unknown, never as $0.
         // The worker's own total (session, in-process lenses, warm-ups) when it closed
         // its report; the transcript's figure for a crashed or re-run worker and for
@@ -3697,7 +3697,7 @@ export class VerdictWatcher {
         });
         this.log(
           `verdicts: #${pr} round usage ${usage.tokens_in}in/${usage.tokens_out}out/${usage.tokens_cache_read}cache` +
-            ` est=${est === null ? `unknown${usage.unpriced_calls ? ` (${usage.unpriced_calls} unpriced call(s))` : ""}` : `$${est.toFixed(2)}`}${usage.passes_included ? " (+passes)" : ""}${usage.children_included ? " (+children)" : ""}`,
+            ` est=${est === null ? `unknown${usage.unpriced_calls ? ` (${usage.unpriced_calls} unpriced call(s))` : ""}${usage.uncosted_calls ? ` (${usage.uncosted_calls} call(s) with no cost recorded)` : ""}` : `$${est.toFixed(2)}`}${usage.passes_included ? " (+passes)" : ""}${usage.children_included ? " (+children)" : ""}`,
         );
       } else if (measured === "budget") {
         store.logEvent("round_usage_unknown", pr, {

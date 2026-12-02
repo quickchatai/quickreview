@@ -2125,13 +2125,13 @@ describe("recheck decisions", () => {
     expect(kinds()).toContain("recheck_request_changes");
   });
 
-  // The shell stamps a review posted at the head the mark already holds
-  // without touching its verdict; the change request is the standing
-  // decision there from now on.
+  // The gate stamps a change request posted at the head the mark already
+  // holds as the decision it is (it replaces the approval on GitHub); the
+  // watcher then records it as the standing verdict there from now on.
   it("a change request posted at the reviewed head becomes the standing verdict", async () => {
     store.recordReviewedHead(PR, { head_sha: HEAD, verdict: "APPROVE", round_no: 1 });
     store.recordReviewedHead(PR, { head_sha: HEAD, posted_event: "REQUEST_CHANGES" });
-    expect(standingVerdict(store.reviewedHead(PR))).toBe("APPROVE");
+    expect(standingVerdict(store.reviewedHead(PR))).toBe("REQUEST_CHANGES");
     changeRequestPosted();
     write({ pr: PR, head_sha: HEAD, outcome: "request_changes", reason: "CI shows a regression" });
     await watcher.sweep();

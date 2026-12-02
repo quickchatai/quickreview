@@ -7,7 +7,7 @@ import {
   roundStageDeadlines,
 } from "@quickchatai/pi-quickreview/src/round-stage-deadlines.js";
 import Database from "better-sqlite3";
-import { chmodSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { OpenVikingStatus } from "./openviking/types.js";
 import type { ArchiveStatus } from "./archive/status.js";
@@ -1816,21 +1816,35 @@ export interface RecheckClaimRow {
  * state.db and its WAL files are the daemon's alone: where the
  * model's tools run as another uid they share the state directory's group, and
  * the database holds every PR's records. SQLite creates the -wal and -shm files
- * with the database file's mode, so the three are set once here. Best effort: a
- * file another uid owns is left as it is.
+ * with the database file's mode, so the three are set once here. A file another
+ * uid owns cannot be changed and is left as it is, but never silently: each
+ * one that still grants its group or others any access — or whose mode cannot
+ * be read — is returned, and the store names them (`StateStore.notPrivate`).
  */
-function ownerOnly(path: string): void {
+function ownerOnly(path: string): string[] {
+  const exposed: string[] = [];
   for (const f of [path, `${path}-wal`, `${path}-shm`]) {
     try {
       chmodSync(f, 0o600);
     } catch {
-      // absent, or not ours to change
+      // absent, or not ours to change: its mode says which
+    }
+    try {
+      if ((statSync(f).mode & 0o077) !== 0) exposed.push(f);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") exposed.push(f);
     }
   }
+  return exposed;
 }
 
 export class StateStore {
   readonly db: Database.Database;
+  /** The store's files (the database, its -wal and -shm) that could not be
+   * made private: another uid owns them and their group or others keep some
+   * access. Empty when all of them are the daemon's alone. The daemon says
+   * each at start (wire.ts); nothing here refuses to open them. */
+  readonly notPrivate: readonly string[];
 
   constructor(
     readonly path: string,
@@ -1839,7 +1853,7 @@ export class StateStore {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     this.db = new Database(path);
     this.db.pragma("journal_mode = WAL");
-    if (path !== ":memory:") ownerOnly(path);
+    this.notPrivate = path !== ":memory:" ? ownerOnly(path) : [];
     // The inject bridge is a second WAL writer. A short daemon-side wait keeps
     // routine cross-process commits from turning into partial handoffs while
     // preserving a finite failure that supervisor health can expose. The wait
@@ -4910,9 +4924,22 @@ export class StateStore {
    * Stamp the head this system reviewed. Moving to a NEW head replaces the
    * whole row — the author-reply memory belongs to the head it was seen at, so
    * carrying it forward would make the next round look like it already had new
-   * evidence. Re-stamping the SAME head only fills in the fields given and
-   * refreshes `reviewed_at`, which is what retires a reply that has now been
-   * answered.
+   * evidence. At the SAME head:
+   *   - a post (`posted_event` given: the gate's after-step) refreshes
+   *     `reviewed_at`, which is what retires a reply the post has now
+   *     answered. An APPROVE or REQUEST_CHANGES post is a decision of its own,
+   *     as GitHub reads it: it keeps none of an earlier review's `verdict` or
+   *     `round_no`, and until the verdict watcher records this round's the
+   *     mark reads what was just posted (standing-review.ts rule 3). A COMMENT
+   *     post changes no reviewer's standing decision on GitHub, so the
+   *     earlier one stands on the mark too until a verdict replaces it;
+   *   - a stamp without one (the verdict watcher, applying the decision of a
+   *     review already posted at this head) only fills in the fields given.
+   *     It keeps `reviewed_at` and the reply stamp: a reply the author left
+   *     on the posted review before its verdict was applied is new evidence
+   *     nothing has answered. With no post at this head (dry-run, or the
+   *     verdict's stamp is the first), the stamp is the review, and refreshes
+   *     both as a post does.
    */
   recordReviewedHead(
     pr: number,
@@ -4925,6 +4952,15 @@ export class StateStore {
   ): void {
     const prev = this.reviewedHead(pr);
     const same = prev?.head_sha === mark.head_sha;
+    const post = mark.posted_event !== undefined && mark.posted_event !== null;
+    // The exact spellings standing-review.ts reads as a decision.
+    const decides = mark.posted_event === "APPROVE" || mark.posted_event === "REQUEST_CHANGES";
+    // An earlier review's decision at this head stands unless this stamp
+    // posts a decision of its own.
+    const carry = same && !decides;
+    // Enriching a review already posted at this head: its time and the
+    // replies since stand.
+    const enrich = same && !post && prev.posted_event !== null;
     this.db
       .prepare(
         `INSERT INTO reviewed_heads (pr, head_sha, reviewed_at, verdict, posted_event, round_no, last_author_reply_at)
@@ -4936,11 +4972,11 @@ export class StateStore {
       .run({
         pr,
         head_sha: mark.head_sha,
-        reviewed_at: this.ts(),
-        verdict: mark.verdict ?? (same ? prev.verdict : null),
+        reviewed_at: enrich ? prev.reviewed_at : this.ts(),
+        verdict: mark.verdict ?? (carry ? prev.verdict : null),
         posted_event: mark.posted_event ?? (same ? prev.posted_event : null),
-        round_no: mark.round_no ?? (same ? prev.round_no : null),
-        last_author_reply_at: null,
+        round_no: mark.round_no ?? (carry ? prev.round_no : null),
+        last_author_reply_at: enrich ? prev.last_author_reply_at : null,
       });
   }
 
@@ -5281,13 +5317,21 @@ export class StateStore {
       const row = this.getPr(arg.pr);
       const successor = this.successorFor(arg.pr);
       // A human request already waiting in the queue keeps its identity and FIFO
-      // position; only an absent or system one is stamped with the failure's.
+      // position, beside an owed successor too (its head is still published);
+      // only an absent or system one is stamped with the failure's or the
+      // successor's.
       const keepQueuedHuman =
-        !successor &&
-        row?.state === "queued" &&
-        row.trigger_provenance === "human" &&
-        row.trigger_ts !== null;
-      if (row && row.state !== "closed") {
+        row?.state === "queued" && row.trigger_provenance === "human" && row.trigger_ts !== null;
+      // A conversation command's failure (a wake's, an answer's: no round of
+      // its own) owes the author an answer, which the command's own replay
+      // delivers (`activateCommandRetry`). The incident holds the PR's next
+      // round; it queues none.
+      const owesReview = !(
+        (arg.round_id ?? null) === null &&
+        (arg.round_no ?? null) === null &&
+        (command?.kind === "wake" || command?.kind === "answer")
+      );
+      if (row && row.state !== "closed" && owesReview) {
         this.db
           .prepare(
             `UPDATE pr_state
@@ -5296,8 +5340,8 @@ export class StateStore {
           )
           .run(
             successor?.head_sha ?? arg.head_sha,
-            successor?.requested_at ?? (keepQueuedHuman ? row.trigger_ts : ts),
-            successor?.provenance ?? (keepQueuedHuman ? "human" : "system"),
+            keepQueuedHuman ? row.trigger_ts : (successor?.requested_at ?? ts),
+            keepQueuedHuman ? "human" : (successor?.provenance ?? "system"),
             ts,
             arg.pr,
           );
@@ -6514,18 +6558,28 @@ export class StateStore {
 
   /** Translate the obligation into ordinary queued work without deleting its
    * evidence. Queue publication + target head are one transaction; the row is
-   * cleared only when a verdict later covers that head. */
+   * cleared only when a verdict later covers that head.
+   *
+   * A human request already waiting in the queue keeps its identity: the
+   * obligation is retained after its first promotion, and stamping its older
+   * time and system provenance over a person's fresh request would have
+   * dispatch settle that request as a system re-trigger of an unchanged head
+   * (consumed, never run). Only the target head is published over it. */
   promoteSuccessor(pr: number): boolean {
     const promoted = this.db.transaction((): SuccessorObligationRow | undefined => {
       const successor = this.successorFor(pr);
       const row = this.getPr(pr);
       if (!successor || !row || row.state === "closed" || row.paused || this.hasRunningRound(pr))
         return undefined;
+      const queuedHuman =
+        row.state === "queued" && row.trigger_provenance === "human" && row.trigger_ts !== null;
+      const triggerTs = queuedHuman ? row.trigger_ts : successor.requested_at;
+      const provenance = queuedHuman ? "human" : successor.provenance;
       if (
         row.state === "queued" &&
         row.head_sha === successor.head_sha &&
-        row.trigger_ts === successor.requested_at &&
-        row.trigger_provenance === successor.provenance
+        row.trigger_ts === triggerTs &&
+        row.trigger_provenance === provenance
       )
         return undefined;
       this.db
@@ -6534,7 +6588,7 @@ export class StateStore {
             SET state='queued', head_sha=?, trigger_ts=?, trigger_provenance=?, updated_at=?
           WHERE number=? AND state!='closed'`,
         )
-        .run(successor.head_sha, successor.requested_at, successor.provenance, this.ts(), pr);
+        .run(successor.head_sha, triggerTs, provenance, this.ts(), pr);
       return successor;
     })();
     if (!promoted) return false;
