@@ -8013,7 +8013,12 @@ export class StateStore {
     if (window)
       return this.db
         .prepare("SELECT ts, kind, pr, payload FROM events WHERE ts >= ? AND ts < ? ORDER BY id")
-        .all(window.start, window.end) as any;
+        .all(window.start, window.end) as Array<{
+        ts: string;
+        kind: string;
+        pr: number | null;
+        payload: string | null;
+      }>;
     return this.db
       .prepare("SELECT ts, kind, pr, payload FROM events WHERE ts LIKE ? ORDER BY id")
       .all(`${dateIso}%`) as any;
