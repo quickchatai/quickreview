@@ -255,6 +255,10 @@ class SdkSession implements RuntimeSession {
     await this.session.abort().catch(() => {});
   }
 
+  charge(event: SessionEvent): void {
+    this.budget?.observe(event);
+  }
+
   subscribe(listener: (event: SessionEvent) => void, options?: SubscribeOptions): () => void {
     this.listeners.add(listener);
     if (options?.updates) this.updateListeners.add(listener);

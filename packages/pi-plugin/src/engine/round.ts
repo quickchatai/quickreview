@@ -40,6 +40,7 @@ import { openRoundSink, type RoundLive } from "./livewire.js";
 import type { LiveSink } from "../live/writer.js";
 import { planLaunch, type LaunchUnit } from "./lens/launch-plan.js";
 import {
+  chargeRows,
   launchWave,
   type EngineRoute,
   type EngineRouteRuntime,
@@ -504,6 +505,7 @@ export async function runRound(i: RoundSpec, runtime: Runtime): Promise<RoundRes
       if (waveUnits.length) {
         const stop = new AbortController();
         const rows: WaveRow[] = launchWave(route.wave, route.runner, waveUnits, stop.signal);
+        chargeRows(rows, session);
         log(`review: ${label} — engine wave: ${rows.length} lenses started`);
         // Ends what the session did not join, and waits for the rows to write
         // their ledger lines (the round's price counts them).
