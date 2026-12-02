@@ -145,6 +145,9 @@ export function loadState(path: string | null, target: string): ReviewState | nu
       !Array.isArray(s.rounds) ||
       !Array.isArray(s.rows) ||
       !Array.isArray(s.checks) ||
+      !s.rounds.every((r) => typeof r === "object" && r !== null) ||
+      !s.rows.every((r) => typeof r === "object" && r !== null) ||
+      !s.checks.every((c) => typeof c === "object" && c !== null) ||
       s.rounds.length === 0
     )
       return null;
