@@ -442,7 +442,7 @@ export class LearningStore {
   reloadDigest(): void {
     this.digest.files = undefined;
     this.digest.listError = undefined;
-    this.guard("digest", () => this.loadDigest());
+    this.guard("digest", () => this.loadDigest(), true);
   }
 
   private async loadDigest(): Promise<void> {
