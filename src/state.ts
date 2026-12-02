@@ -8238,7 +8238,9 @@ export class StateStore {
   /**
    * Requeues of one mode that only a finished round's evidence can raise
    * (`round_self_requeued` with mode `posting_unconfirmed`: its review never
-   * reached GitHub; or `required_pass_missing`: a required pass failed) at a
+   * reached GitHub; `required_pass_missing`: a required pass failed; or the
+   * infrastructure stage `passes_incomplete`, stamped `persistent_stage`: the
+   * round's passes never all finished) at a
    * head, since the last verdict applied there. A planned fanout does NOT
    * start a fresh count, as it does for `selfRequeueSpend`: a replacement
    * that starts its passes has not shown that posting, or the provider that
@@ -8249,7 +8251,7 @@ export class StateStore {
   persistentRequeueCount(
     pr: number,
     headSha: string,
-    mode: "posting_unconfirmed" | "required_pass_missing",
+    mode: "posting_unconfirmed" | "required_pass_missing" | "passes_incomplete",
   ): number {
     const rows = this.db
       .prepare(
@@ -8262,7 +8264,12 @@ export class StateStore {
     for (const row of rows) {
       if (readStringField(row.payload, "head_sha") !== headSha) continue;
       if (row.kind === "verdict_applied") count = 0;
-      else if (readStringField(row.payload, "mode") === mode) count += 1;
+      else if (
+        mode === "passes_incomplete"
+          ? readStringField(row.payload, "persistent_stage") === mode
+          : readStringField(row.payload, "mode") === mode
+      )
+        count += 1;
     }
     return count;
   }

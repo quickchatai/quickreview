@@ -492,6 +492,52 @@ describe("infrastructure recovery acts only for the round it read, and leaves no
   });
 });
 
+describe("a round whose passes never finish spends a budget its replacement's fanout does not renew", () => {
+  function seedFailedPassRequeues(pr: number): void {
+    for (let i = 0; i < DEFAULT_MAX_SELF_REQUEUES; i++) {
+      store.logEvent("round_self_requeued", pr, {
+        head_sha: "abc123",
+        mode: "infrastructure_active",
+        persistent_stage: "passes_incomplete",
+      });
+      // The replacement starts its passes — which fail again.
+      store.logEvent("round_fanout_started", pr, { head_sha: "abc123" });
+    }
+  }
+
+  // MUTATION: drop the persistent_stage count from selfRequeueSpent — every
+  // fanout renews the budget and a failing review reruns for ever.
+  it("repeated passes_incomplete stops at the cap, though each replacement started its passes", async () => {
+    reviewingRound(298);
+    commandForRound(298, 1);
+    seedFailedPassRequeues(298);
+    const { hooks } = hooksWith(true);
+    hooks.killSession = async () => {};
+
+    expect(
+      await watcher(hooks).recoverInfrastructureFailure(
+        298,
+        1,
+        "passes_incomplete",
+        "passes did not finish",
+      ),
+    ).toBe("exhausted");
+    expect(events("round_self_requeued")).toHaveLength(DEFAULT_MAX_SELF_REQUEUES);
+  });
+
+  it("the budget is the stage's own: another stage's failure still self-requeues", async () => {
+    reviewingRound(299);
+    commandForRound(299, 1);
+    seedFailedPassRequeues(299);
+    const { hooks } = hooksWith(true);
+    hooks.killSession = async () => {};
+
+    expect(
+      await watcher(hooks).recoverInfrastructureFailure(299, 1, "running_hard_bound", "bound"),
+    ).toBe("requeued");
+  });
+});
+
 describe("stuck-round detection + self-requeue", () => {
   it("requeues an overdue round with no verdict and a dead session — no restart needed", async () => {
     const roundId = reviewingRound(300);

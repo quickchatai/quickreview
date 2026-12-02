@@ -4285,7 +4285,7 @@ export class VerdictWatcher {
     });
     const head = this.deps.store.getPr(pr)?.head_sha ?? "";
     const cap = this.selfRequeueCap();
-    if (this.selfRequeueSpent(pr, head)) {
+    if (this.selfRequeueSpent(pr, head, stage === "passes_incomplete" ? stage : undefined)) {
       const mode =
         stage === "settled_without_verdict" ? "infrastructure_settled" : "infrastructure_active";
       if (mode === "infrastructure_active" && !this.deps.hooks.killSession) return "retryable";
@@ -4373,6 +4373,7 @@ export class VerdictWatcher {
       round,
       stage === "settled_without_verdict" ? "infrastructure_settled" : "infrastructure_active",
       this.preFanoutRecovery(round, stage),
+      stage === "passes_incomplete" ? "passes_incomplete" : undefined,
     );
     return recovered ? "requeued" : "retryable";
   }
@@ -4810,14 +4811,22 @@ export class VerdictWatcher {
   }
 
   /** True when the per-head self-requeue budget has no attempt left. */
-  private selfRequeueSpent(pr: number, head: string): boolean {
-    return this.deps.store.selfRequeueCount(pr, head) >= this.selfRequeueCap();
+  private selfRequeueSpent(pr: number, head: string, persistent?: "passes_incomplete"): boolean {
+    const { store } = this.deps;
+    const spent = Math.max(
+      store.selfRequeueCount(pr, head),
+      persistent ? store.persistentRequeueCount(pr, head, persistent) : 0,
+    );
+    return spent >= this.selfRequeueCap();
   }
 
   private async selfRequeue(
     round: RoundRow,
     mode: SelfRequeueMode = "dead",
     recovery?: { stage: "first_pass_start"; source_command_id: string; retry_epoch: number },
+    /** A stage failure only the round's own evidence can raise: its requeues
+     * keep a budget a replacement's fanout does not renew. */
+    persistentStage?: "passes_incomplete",
   ): Promise<boolean> {
     const { store } = this.deps;
     const row = store.getPr(round.pr);
@@ -4826,11 +4835,13 @@ export class VerdictWatcher {
     // A posting that never went out, or a required pass that failed, spends
     // a budget of its own too, one a replacement's fanout does not renew
     // (`persistentRequeueCount`).
+    const persistentKey =
+      mode === "posting_unconfirmed" || mode === "required_pass_missing"
+        ? mode
+        : persistentStage;
     const spent = Math.max(
       store.selfRequeueCount(round.pr, head),
-      mode === "posting_unconfirmed" || mode === "required_pass_missing"
-        ? store.persistentRequeueCount(round.pr, head, mode)
-        : 0,
+      persistentKey ? store.persistentRequeueCount(round.pr, head, persistentKey) : 0,
     );
     const attempt = spent + 1;
     const exhausted = spent >= cap;
@@ -4955,6 +4966,7 @@ export class VerdictWatcher {
       cap,
       mode,
       reason,
+      ...(persistentStage ? { persistent_stage: persistentStage } : {}),
       ...(notBefore && queued
         ? {
             not_before: notBefore,
