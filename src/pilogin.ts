@@ -22,15 +22,32 @@
  * scan image's CLI on its PATH by default; the release image's entrypoint and
  * `qcr scan login` into the running companion (a release image) pass its one
  * pi, node_modules/.bin/pi (src/picli.ts `piCliIn`), and `qcr login` the
- * pinned package's own bin (src/picli.ts `piCliPath`). */
-export function loginInPi(provider?: string, pi: string = "pi"): string[] {
+ * pinned package's own bin (src/picli.ts `piCliPath`). The path may hold any
+ * character a file name can (a home under "/Users/Jane Doe" included): it
+ * reaches tmux as one word.
+ *
+ * `agentDir`, when given, is pi's agent dir for this session, named on pi's
+ * own command line (`env PI_CODING_AGENT_DIR=…`): a tmux server that is
+ * already running starts every new session in the environment IT started
+ * with, not the caller's, so an agent dir carried only in the environment
+ * would sign pi in somewhere other than where `qcr login` paused the
+ * refresher and looks for the login. */
+export function loginInPi(provider?: string, pi: string = "pi", agentDir?: string): string[] {
   if (provider !== undefined && !/^[A-Za-z0-9._-]+$/.test(provider))
     throw new Error(
       `scan login: provider ${JSON.stringify(provider)} is not a plain provider name`,
     );
-  // `@` and `+` are plain in sh: an npm install's pi lives under @earendil-works/.
-  if (!/^[A-Za-z0-9._/@+-]+$/.test(pi))
-    throw new Error(`scan login: pi ${JSON.stringify(pi)} is not a plain path`);
+  usablePath("pi", pi);
+  if (agentDir !== undefined) usablePath("agent dir", agentDir);
+  // tmux runs a command given as several words directly, with no shell, so
+  // each word only has to survive this script's own sh.
+  const command = [
+    ...(agentDir !== undefined ? ["env", `PI_CODING_AGENT_DIR=${agentDir}`] : []),
+    pi,
+    "--no-approve",
+  ]
+    .map(shWord)
+    .join(" ");
   const keys = provider ? `/login ${provider}` : "/login";
   // The input box, its side padding (pi's editorPaddingX) trimmed and blank
   // lines dropped; awk fails while fewer than two borders are drawn (pi still
@@ -42,7 +59,7 @@ export function loginInPi(provider?: string, pi: string = "pi"): string[] {
   return [
     "sh",
     "-c",
-    `s=qcr-login-$$; tmux new-session -d -s "$s" ${pi} --no-approve || exit 1; i=0; ` +
+    `s=qcr-login-$$; tmux new-session -d -s "$s" ${command} || exit 1; i=0; ` +
       `while [ $i -lt 100 ]; do tmux has-session -t "$s" 2>/dev/null || break; ` +
       `if e=$(${box}); then ` +
       `if [ -z "$e" ]; then tmux send-keys -t "$s" -l '${keys}'; tmux send-keys -t "$s" Enter; sleep 1; i=$((i+3)); ` +
@@ -51,4 +68,20 @@ export function loginInPi(provider?: string, pi: string = "pi"): string[] {
       `sleep 0.3; i=$((i+1)); done; ` +
       `tmux attach -t "$s" || { tmux kill-session -t "$s" 2>/dev/null; exit 1; }`,
   ];
+}
+
+/** A path a terminal command can carry: not empty, and no control
+ * character (a newline would end the command it rides on). Anything else is
+ * quoted (`shWord`), never refused. */
+function usablePath(what: string, path: string): void {
+  // eslint-disable-next-line no-control-regex
+  if (path === "" || /[\u0000-\u001f\u007f]/.test(path))
+    throw new Error(`scan login: ${what} ${JSON.stringify(path)} is not a usable path`);
+}
+
+/** One sh word: as it is when every character is plain in sh (`@` and `+`
+ * are: an npm install's pi lives under @earendil-works/), else single-quoted,
+ * a quote inside written as '\''. */
+function shWord(word: string): string {
+  return /^[A-Za-z0-9._/@+-]+$/.test(word) ? word : `'${word.replace(/'/g, "'\\''")}'`;
 }

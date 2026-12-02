@@ -284,7 +284,10 @@ async function runLogin(
     const { loginInPi } = await import("./pilogin.js");
     let argv: string[];
     try {
-      argv = loginInPi(provider, pi);
+      // The agent dir rides pi's own command line: a tmux server already
+      // running would start pi in ITS environment, and pi would sign in
+      // somewhere other than the dir paused above and read below.
+      argv = loginInPi(provider, pi, agentDir);
     } catch (err) {
       deps.err(
         err instanceof Error ? err.message.replace(/^scan login/, "qcr login") : String(err),

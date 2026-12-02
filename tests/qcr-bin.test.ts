@@ -327,6 +327,10 @@ describe("qcr login", () => {
     expect(f.ran[0]!.args[1]).toContain("@earendil-works/pi-coding-agent/dist/bundle/cli.js");
     expect(f.ran[0]!.args[1]).toMatch(/\/login anthropic/);
     expect(f.ran[0]!.env?.["TMUX"]).toBeUndefined();
+    // A tmux server already running would start pi in ITS environment: the
+    // agent dir this verb paused and reads is named on pi's own command line.
+    // MUTATION: call `loginInPi(provider, pi)` without the agent dir — this fails.
+    expect(f.ran[0]!.args[1]).toContain(`PI_CODING_AGENT_DIR=${agentDir}`);
   });
 });
 
