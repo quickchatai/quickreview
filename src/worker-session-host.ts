@@ -541,12 +541,18 @@ export class WorkerSessionHost implements SessionHooks {
   /** The operator's restart-session, after the kill: rotate the PR's JSONLs aside
    * so the next worker births a fresh session (a worker resumes the newest JSONL,
    * where a killed tmux pi was simply born again). Refused while a worker of the
-   * session runs; returns the undo. The review ledger is not touched: the next
+   * session runs, or while a takeover or debug lease holds it; returns the undo. The review ledger is not touched: the next
    * round order re-hands it (packages/pi-plugin/src/ledgercarry.ts). */
   rotateSession(pr: number): () => void {
     const session = prSessionName(pr);
     if (this.supervisor.runs(session))
       throw new Error(`session ${session} has a worker; not rotating its JSONL beside it`);
+    // A takeover or debug pane appends to the JSONL with no worker beside it.
+    const lease = this.store.hostLease(pr);
+    if (lease)
+      throw new Error(
+        `session ${session} is under a ${lease.kind} lease; not rotating its JSONL beside its pane`,
+      );
     const stamp = this.now()
       .toISOString()
       .replace(/[-:]/g, "")

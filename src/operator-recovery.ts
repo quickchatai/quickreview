@@ -67,6 +67,17 @@ export async function recoverPrForOperator(
   );
 }
 
+/** Why a host lease (a takeover or a debug round, src/takeover.ts and
+ * src/debuground.ts) holds the PR's session, or null when none does. */
+function paneHolds(store: StateStore, pr: number): string | null {
+  const lease = store.hostLease(pr);
+  if (!lease) return null;
+  return (
+    `PR #${pr} is under a ${lease.kind} lease (${lease.holder}, ${lease.state}): its pane holds ` +
+    `the session; release it first (qcr release ${pr})`
+  );
+}
+
 async function recoverPrForOperatorNow(
   deps: OperatorRecoveryDeps,
   pr: number,
@@ -75,6 +86,15 @@ async function recoverPrForOperatorNow(
   const row = deps.store.getPr(pr);
   if (!row) return { ok: false, reason: `unknown PR #${pr}` };
   if (row.state === "closed") return { ok: false, reason: `PR #${pr} is closed` };
+
+  // A takeover or debug pane works in the PR's JSONL itself, beside no worker:
+  // the worker fence cannot end it, so a rotation would move the file from
+  // under a writer, and the release below would cancel a debug pane's round.
+  // The lease's own release ends the pane and proves it gone.
+  if (mode === "restart-session") {
+    const held = paneHolds(deps.store, pr);
+    if (held !== null) return { ok: false, reason: held };
+  }
 
   const blockers = deps.store.blockingSessionCommandsForPr(pr);
   if (mode === "rerun-round") {
@@ -159,6 +179,10 @@ async function recoverPrForOperatorNow(
         ok: false,
         reason: `PR #${pr}: a worker still runs after the fence; ownership unchanged`,
       };
+
+    // A pane granted while the kill was in flight holds the session now.
+    const held = paneHolds(deps.store, pr);
+    if (held !== null) return { ok: false, reason: `${held}; ownership unchanged` };
 
     // Keep the blocker in SQLite until the old session is rotated away; if
     // the exact blocker set changed while kill was in flight, the CAS below

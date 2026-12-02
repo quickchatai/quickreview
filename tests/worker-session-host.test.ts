@@ -683,6 +683,22 @@ describe("operator-recovery's restart-session on the worker host", () => {
     expect(existsSync(file)).toBe(true);
   });
 
+  it("will not rotate the JSONL a takeover or debug pane holds", async () => {
+    const file = seedSession();
+    expect(
+      rig.store.grantHostLease({
+        pr: PR,
+        kind: "takeover",
+        token: "t1",
+        commandId: "takeover-t1",
+        holder: "operator",
+        at: new Date().toISOString(),
+      }).ok,
+    ).toBe(true);
+    expect(() => rig.host.rotateSession(PR)).toThrow(/takeover lease/);
+    expect(existsSync(file)).toBe(true);
+  });
+
   it("an undone rotation brings the session back", async () => {
     const file = seedSession();
     const undo = rig.host.rotateSession(PR);
