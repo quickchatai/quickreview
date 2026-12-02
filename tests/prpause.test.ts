@@ -178,6 +178,24 @@ describe("qcr pause-pr / resume-pr (the operator's per-PR pause)", () => {
     expect(calls.filter((a) => a.some((w) => w.includes("result.json")))).toEqual([]);
   });
 
+  // MUTATION: drop the `queue` read in PrLeverSender — this fails.
+  it("review-now carries the daemon's word on whether a round was queued, nothing else", async () => {
+    const answer = (queue: unknown) =>
+      sender(
+        runner([
+          JSON.stringify({ ok: true, issuer: "operator", pr: 17, state: "reviewing", queue }),
+        ]).ssh,
+      ).send({ command: "review-now", pr: 17 });
+    const covered = await answer("covered");
+    expect(covered).toEqual({ ok: true, issuer: "operator", queue: "covered" });
+    expect(renderPrLever({ command: "review-now", pr: 17 }, covered).lines[0]).toContain(
+      "no new round queued",
+    );
+    expect(await answer("after-round")).toMatchObject({ queue: "after-round" });
+    // The result file sits in a session-writable dir: an unknown word is no word.
+    expect(await answer("queued\u001b[2J")).toEqual({ ok: true, issuer: "operator" });
+  });
+
   it("builds only payloads the daemon's own validator admits from the operator channel", () => {
     expect(() => prLeverPayload({ command: "pause-pr", pr: 0, reason: "r" })).toThrow();
     expect(() => prLeverPayload({ command: "pause-pr", pr: 3, reason: "" })).toThrow();

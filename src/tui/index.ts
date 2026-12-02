@@ -29,6 +29,7 @@ import {
   BUILD_STAMP,
   CORE_DIST,
   HotReloader,
+  initialSelection,
   parseResumeArg,
   readResumeState,
   realReexec,
@@ -1719,9 +1720,9 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
   // ---- the first frame ------------------------------------------------------
   //
   // Deep link: `qcr tui <pr>` is the board with that PR selected — nothing
-  // opens over it.
-  const initial = target.kind === "pr" ? target.pr : resumed?.pr;
-  const running = app.run(initial);
+  // opens over it. After a hot reload the snapshot's selection wins: the
+  // deep link rides the re-exec's argv but names only where the board began.
+  const running = app.run(initialSelection(target.kind === "pr" ? target.pr : undefined, resumed));
   // Only now: a recursive dist watcher walks the tree, and the bring-up talks
   // to ssh, docker and OpenViking. Neither may precede the frame above.
   reloader?.start();

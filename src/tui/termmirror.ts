@@ -3,7 +3,7 @@
 // argv, capture text -> painted lines, scrollback bounds, and raw stdin ->
 // `tmux send-keys`. Pure functions and constants only — no transport, no
 // state. The mirrors differ in how they run the argv, not in what it says.
-import { literalKeyGroups } from "../tmux.js";
+import { exactPaneTarget, literalKeyGroups } from "../tmux.js";
 import { closeSgr } from "./paint.js";
 import type { CaptureRange } from "./remote.js";
 
@@ -25,10 +25,11 @@ export function tmuxCaptureArgs(
     window.push("-S", `-${range.startBack}`);
     if (range.endBack !== undefined && range.endBack > 0) window.push("-E", `-${range.endBack}`);
   }
+  const target = exactPaneTarget(session);
   const resize: string[] = size
-    ? ["resize-window", "-t", session, "-x", String(size.cols), "-y", String(size.rows), ";"]
+    ? ["resize-window", "-t", target, "-x", String(size.cols), "-y", String(size.rows), ";"]
     : [];
-  return [...resize, "capture-pane", "-e", "-p", "-J", ...window, "-t", session];
+  return [...resize, "capture-pane", "-e", "-p", "-J", ...window, "-t", target];
 }
 
 /**

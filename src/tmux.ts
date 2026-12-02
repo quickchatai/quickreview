@@ -57,6 +57,27 @@ export function literalKeyGroups(text: string): string[][] {
   return groups;
 }
 
+/** The tmux target of exactly session `name`'s active pane. A bare name is
+ * resolved by prefix, then as a pattern, when no session has it exactly, so
+ * keys or a capture for a `debug-pr-12` that is gone would land in
+ * `debug-pr-123`. `=` makes the match exact; the trailing `:` makes it a
+ * target tmux 3.5 takes for a pane too (it rejects a bare `=name` there). */
+export function exactPaneTarget(name: string): string {
+  return `=${name}:`;
+}
+
+/**
+ * One `send-keys` invocation, its argv after `tmux`, typing one key group — a
+ * `literalKeyGroups` group or a run of tmux key names — into exactly session
+ * `name`. Every path that types into a tmux session builds its argv here: the
+ * daemon's `Tmux.send`, the board's pi pane (src/tui/remote.ts `sendKeysArgv`)
+ * and the companion column (src/tui/sidebar.ts), so a trailing `;` is handled
+ * once, by `literalKeyGroups`, for all three.
+ */
+export function sendKeysArgs(name: string, group: readonly string[]): string[] {
+  return ["send-keys", "-t", exactPaneTarget(name), ...group];
+}
+
 /** A successful listing's session names, one per non-blank line. */
 function sessionNames(stdout: string): string[] {
   return stdout
@@ -171,7 +192,7 @@ export class Tmux {
    * semantics and resolves to the active window's active pane. */
   async send(name: string, text: string, enter = true): Promise<void> {
     for (const group of literalKeyGroups(text))
-      await runOrThrow(this.exec, this.bin, ["send-keys", "-t", `=${name}:`, ...group]);
-    if (enter) await runOrThrow(this.exec, this.bin, ["send-keys", "-t", `=${name}:`, "Enter"]);
+      await runOrThrow(this.exec, this.bin, sendKeysArgs(name, group));
+    if (enter) await runOrThrow(this.exec, this.bin, sendKeysArgs(name, ["Enter"]));
   }
 }

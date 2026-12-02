@@ -1374,7 +1374,7 @@ describe("the mirrored pi session gets the board's real geometry", () => {
     expect(argv.slice(argv.indexOf("resize-window"))).toEqual([
       "resize-window",
       "-t",
-      "debug-pr-5012",
+      "=debug-pr-5012:",
       "-x",
       "96",
       "-y",
@@ -1385,7 +1385,7 @@ describe("the mirrored pi session gets the board's real geometry", () => {
       "-p",
       "-J",
       "-t",
-      "debug-pr-5012",
+      "=debug-pr-5012:",
     ]);
   });
 

@@ -28,7 +28,7 @@
 // (msg.ts) is the thing you actually want, and it is for sessions you are NOT
 // focused on.
 import type { CompanionConfig } from "../config.js";
-import { literalKeyGroups } from "../tmux.js";
+import { literalKeyGroups, sendKeysArgs } from "../tmux.js";
 import type { DockerRunner } from "./companion.js";
 import { ACCENT, BAD, MUTED, OK, RESET, SEP, WARN } from "./design.js";
 import { displayWidth, fit } from "./paint.js";
@@ -732,7 +732,7 @@ export class CompanionSidebar {
 
   private async tmux(args: string[]): Promise<void> {
     const res = await this.docker(
-      ["exec", this.cfg.container_name, "tmux", "send-keys", "-t", this.cfg.session, ...args],
+      ["exec", this.cfg.container_name, "tmux", ...sendKeysArgs(this.cfg.session, args)],
       {
         timeoutMs: 5_000,
       },

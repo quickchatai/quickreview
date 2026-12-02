@@ -119,7 +119,7 @@ describe("the argv", () => {
   });
 
   it("the list is bounded", () => {
-    expect(inboxListArgv(cfg)[6]).toContain(`-lt ${INBOX_PULL_MAX}`);
+    expect(inboxListArgv(cfg)[6]).toContain(`head -n ${INBOX_PULL_MAX}`);
   });
 });
 
@@ -243,6 +243,25 @@ describe("pullCompanionInbox", () => {
     expect(first.delivered).toHaveLength(INBOX_PULL_MAX);
     const second = await pullCompanionInbox(deps(ssh));
     expect(second.delivered).toHaveLength(5);
+  });
+
+  // The bound picks WHICH items a pull reads, so it must pick by age: ids are
+  // names like `anomaly-<hash>` and `eod-<date>`, whose order says nothing
+  // about when an item was written, and a backlog read by name lets a newer
+  // item jump an older alert.
+  // MUTATION: bound the listing in file-name order again — this fails.
+  it("a bounded pull reads the OLDEST items, whatever their file names", async () => {
+    const ids = Array.from(
+      { length: INBOX_PULL_MAX + 5 },
+      (_, i) => `z${String(99 - i).padStart(3, "0")}`,
+    );
+    // written oldest first, so the oldest has the name that sorts LAST
+    for (const id of ids) bot.add("anomaly", `[anomaly] ${id}`, { id });
+    const { ssh } = localRunner();
+    const first = await pullCompanionInbox(deps(ssh));
+    expect(first.delivered.map((i) => i.id)).toEqual(ids.slice(0, INBOX_PULL_MAX));
+    const second = await pullCompanionInbox(deps(ssh));
+    expect(second.delivered.map((i) => i.id)).toEqual(ids.slice(INBOX_PULL_MAX));
   });
 
   it("a listing that fails is an error and writes nothing", async () => {

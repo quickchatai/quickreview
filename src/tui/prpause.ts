@@ -26,6 +26,9 @@ import {
   resultReason,
 } from "./unwedge.js";
 import { resolveLayout } from "./layout.js";
+import type { ReviewNowQueue } from "../reviewnow.js";
+
+const REVIEW_NOW_QUEUES: readonly ReviewNowQueue[] = ["queued", "after-round", "covered"];
 
 /** The payloads, read from the daemon's own `Command`: the pause pair, and
  * `review-now` (one PR queued for a human-asked round), which rides the same
@@ -45,6 +48,10 @@ export interface PrLeverOutcome {
   outcome?: string;
   /** When a bounded pause lapses; absent for the operator's until-resumed one. */
   expires_at?: string;
+  /** review-now: whether a round was queued, or the round in flight already
+   * covers the request (src/reviewnow.ts `ReviewNowQueue`). Absent when the
+   * daemon did not say. */
+  queue?: ReviewNowQueue;
 }
 
 /** The exact daemon-validated payload; throws on a command the daemon's own
@@ -113,11 +120,13 @@ export class PrLeverSender {
       // Untrusted like the reason: the result sits in a session-writable dir.
       const outcome = typeof v["outcome"] === "string" ? resultReason(v["outcome"], "") : "";
       const expires = typeof v["expires_at"] === "string" ? resultReason(v["expires_at"], "") : "";
+      const queue = REVIEW_NOW_QUEUES.find((q) => q === v["queue"]);
       return {
         ok: true,
         ...(issuer ? { issuer } : {}),
         ...(outcome ? { outcome } : {}),
         ...(expires ? { expires_at: expires } : {}),
+        ...(queue ? { queue } : {}),
       };
     }
     // No receipt: whether the daemon ran it is not known — never a refusal.
@@ -151,13 +160,32 @@ export function renderPrLever(
     return { lines, code: 1 };
   }
   if (cmd.command === "resume-pr") return { lines: [`✓ ${pr} resumed`], code: 0 };
-  if (cmd.command === "review-now")
+  if (cmd.command === "review-now") {
+    const what =
+      cmd.security && cmd.state_machines
+        ? "a security and a state-machine review"
+        : cmd.security
+          ? "a security review"
+          : cmd.state_machines
+            ? "a state-machine review"
+            : "review";
+    // The daemon's word on the queue, never assumed: a PR whose round is in
+    // flight absorbs the ask without queueing anything new.
+    const head =
+      out.queue === "queued"
+        ? `✓ ${pr} queued for ${what}`
+        : out.queue === "after-round"
+          ? `✓ ${pr} queued for ${what} once the round in flight settles (it reviews an older head)`
+          : out.queue === "covered"
+            ? `✓ ${pr}: the round in flight already reviews this head — no new round queued`
+            : `✓ ${pr}: ${what} asked — the daemon did not say whether it queued a round`;
     return {
       lines: [
-        `✓ ${pr} queued for ${cmd.security && cmd.state_machines ? "a security and a state-machine review" : cmd.security ? "a security review" : cmd.state_machines ? "a state-machine review" : "review"}${out.outcome ? ` (${out.outcome})` : ""} — follow it with \`qcr why ${cmd.pr}\` or on the board`,
+        `${head}${out.outcome ? ` (${out.outcome})` : ""} — follow it with \`qcr why ${cmd.pr}\` or on the board`,
       ],
       code: 0,
     };
+  }
   if (out.issuer !== "operator") {
     return {
       lines: [
