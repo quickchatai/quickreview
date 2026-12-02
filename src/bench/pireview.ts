@@ -643,7 +643,7 @@ export async function reviewCasePireview(
   const home = join(scratch, "home");
   const tmpDir = join(scratch, "tmp");
   const diffFile = join(scratch, "pr.diff");
-  const progressLog = join(caseDir, "pi-events.jsonl");
+  const progressLog = join(caseDir, PIREVIEW_FILE.events);
   mkdirSync(caseDir, { recursive: true });
   clearAttempt(caseDir);
   const startedAt = new Date().toISOString();
@@ -690,7 +690,7 @@ export async function reviewCasePireview(
     });
     const cmd = pireviewCommand({ bin: o.pireviewBin, timeoutMin: o.timeoutMin, argv });
     writeFileSync(
-      join(caseDir, "pireview-argv.json"),
+      join(caseDir, PIREVIEW_FILE.argv),
       JSON.stringify([cmd.bin, ...cmd.args], null, 2) + "\n",
     );
     log(
@@ -767,10 +767,10 @@ export async function reviewCasePireview(
   summary.duration_seconds = Math.round((Date.now() - started) / 1000);
   summary.comments = comments.length;
   summary.left_side = left.length;
-  writeFileSync(join(caseDir, "pireview-stdout.txt"), stdout);
-  writeFileSync(join(caseDir, "pireview-stderr.log"), stderr);
+  writeFileSync(join(caseDir, PIREVIEW_FILE.stdout), stdout);
+  writeFileSync(join(caseDir, PIREVIEW_FILE.stderr), stderr);
   if (pmeta)
-    writeFileSync(join(caseDir, "pireview-meta.json"), JSON.stringify(pmeta, null, 2) + "\n");
+    writeFileSync(join(caseDir, PIREVIEW_FILE.meta), JSON.stringify(pmeta, null, 2) + "\n");
   // Base-side findings: the defect judge reads LEFT rows from comments.json.
   writeFileSync(join(caseDir, "comments.json"), JSON.stringify(left, null, 2) + "\n");
   writePireviewResult(
@@ -800,13 +800,14 @@ export async function reviewCasePireview(
 
 /** The files one pi-review attempt writes into its case dir (besides the
  * judge inputs and a panel's per-reviewer logs). */
-const ATTEMPT_FILES = [
-  "pi-events.jsonl",
-  "pireview-meta.json",
-  "pireview-argv.json",
-  "pireview-stdout.txt",
-  "pireview-stderr.log",
-] as const;
+const PIREVIEW_FILE = {
+  events: "pi-events.jsonl",
+  meta: "pireview-meta.json",
+  argv: "pireview-argv.json",
+  stdout: "pireview-stdout.txt",
+  stderr: "pireview-stderr.log",
+} as const;
+const ATTEMPT_FILES = Object.values(PIREVIEW_FILE);
 
 /** A panel's per-reviewer progress logs in a case dir (pi-events.r<id>.jsonl). */
 function reviewerLogs(caseDir: string): string[] {
