@@ -1200,6 +1200,37 @@ describe("the backfill pump", () => {
     expect(wake).toHaveBeenCalledTimes(2);
   });
 
+  // The sink is `store.logAnomaly`: an insert SQLite refuses throws, and no
+  // anomaly reaches the inbox policy. The cooldown runs from a wake that
+  // landed, never from one that did not.
+  // MUTATION: advance `lastBacklogWakeAt` (and record it) before the wake in
+  // FeedbackMemoryPump.checkBacklog — this fails.
+  it("a backlog wake the sink refused starts no cooldown — the next tick wakes", async () => {
+    ledgerFeedbackSignal(store, comment(1), { timezone: TZ, now: clock });
+    let refuse = true;
+    const landed: string[] = [];
+    const pump = new FeedbackMemoryPump({
+      store,
+      memory: new FakeMemory(),
+      healthy: () => false,
+      healthState: () => "down",
+      wake: (_kind, detail) => {
+        if (refuse) throw new Error("SQLITE_BUSY: database is locked");
+        landed.push(detail);
+      },
+      now: () => clock,
+    });
+    clock = new Date("2026-10-06T10:01:00Z");
+    await pump.tick();
+    expect(landed).toEqual([]);
+    expect(store.feedbackBacklogWokenAt()).toBeNull();
+    refuse = false;
+    clock = new Date("2026-10-06T10:02:00Z");
+    await pump.tick();
+    expect(landed).toHaveLength(1);
+    expect(store.feedbackBacklogWokenAt()).toBe("2026-10-06T10:02:00.000Z");
+  });
+
   it("gives a row up after the cap — failed, one wake for the tick", async () => {
     ledgerFeedbackSignal(store, comment(1), { timezone: TZ, now: clock });
     ledgerFeedbackSignal(store, comment(2), { timezone: TZ, now: clock });

@@ -1041,10 +1041,8 @@ export class FeedbackMemoryPump {
     if (!(age > this.backlogAfterMs)) return backlog.pending;
     if (this.lastBacklogWakeAt !== null && t - this.lastBacklogWakeAt < this.rewakeMs)
       return backlog.pending;
-    this.lastBacklogWakeAt = t;
-    this.recordWoken(new Date(t).toISOString());
     const detail = `${backlog.pending} feedback signal(s) owed to memory; oldest #${oldest.id} waited ${fmtAge(age)}`;
-    this.raise(
+    const woke = this.raise(
       detail,
       [
         `MEMORY WRITE BACKLOG — ${backlog.pending} [feedback] signal(s) are ledgered but not in reviewer memory${backlog.failed > 0 ? ` (and ${backlog.failed} given up on)` : ""}.`,
@@ -1055,6 +1053,13 @@ export class FeedbackMemoryPump {
         "Nothing is lost: every signal is in the feedback_signals ledger. `qcr status` shows the memory block.",
       ].join("\n"),
     );
+    // The cooldown runs from a wake that landed. One the sink refused (its
+    // anomaly insert failed, so nothing reached the inbox policy) starts
+    // none: the next tick tries again.
+    if (woke) {
+      this.lastBacklogWakeAt = t;
+      this.recordWoken(new Date(t).toISOString());
+    }
     return backlog.pending;
   }
 
@@ -1066,11 +1071,14 @@ export class FeedbackMemoryPump {
     }
   }
 
-  private raise(detail: string, message: string): void {
+  /** Raise the wake; false when the sink threw (nothing was raised). */
+  private raise(detail: string, message: string): boolean {
     try {
       this.deps.wake(MEMORY_WRITE_BACKLOG_KIND, detail, message);
+      return true;
     } catch (err) {
       this.log("feedback pump: wake sink threw", err);
+      return false;
     }
   }
 }
