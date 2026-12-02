@@ -27,6 +27,11 @@ export interface TurnLimits {
  * is left of the round's, not the session's). */
 export type TurnOptions = Partial<TurnLimits>;
 
+/** Turn options, or a function of them that is read when the turn STARTS: a
+ * turn queued behind another then runs under what is left once that one has
+ * settled, not under what was left when it was queued. */
+export type LateTurnOptions = TurnOptions | (() => TurnOptions);
+
 /** Everything a runtime needs to start a session. Plain data: no handles, no
  * closures, so a spec can be logged, compared and rebuilt. */
 export interface SessionSpec {
@@ -123,11 +128,11 @@ export interface RuntimeSession {
   /** Send the first message and run the turn to its end. */
   prompt(text: string, options?: TurnOptions): Promise<TurnResult>;
   /** A message for after the current work: on an idle session it runs the next
-   * turn now. */
-  followUp(text: string, options?: TurnOptions): Promise<Delivery>;
+   * turn now. `options` given as a function are read when its turn starts. */
+  followUp(text: string, options?: LateTurnOptions): Promise<Delivery>;
   /** A message into the turn in flight, if the runtime can reach it. On an idle
    * session it starts a turn, which runs under `options` like a follow-up's. */
-  steer(text: string, options?: TurnOptions): Promise<Delivery>;
+  steer(text: string, options?: LateTurnOptions): Promise<Delivery>;
   /** Stop the running turn (and everything it started). */
   abort(): Promise<void>;
   /** Hear each event as it is written; returns the unsubscribe. */

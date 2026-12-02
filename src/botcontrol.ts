@@ -35,7 +35,10 @@ const IDLE_POLL_MS = 20;
 export interface WorkerControlsDeps {
   /** The round's session; undefined until it is open. */
   session(): RuntimeSession | undefined;
-  /** The limits a turn started by a control runs under (what is left of the round's). */
+  /** The limits a turn started by a control runs under (what is left of the round's).
+   * Handed to the session as the function itself, so a follow-up queued behind
+   * the turn in flight reads them when its own turn starts, after that turn's
+   * spend and time are gone. */
   limits(): TurnOptions;
   /** Stop the whole worker (the session and the lens passes it started) and
    * resolve once they have stopped. The caller records why and with which exit. */
@@ -101,10 +104,11 @@ export class WorkerControls {
     if (!this.accepting)
       return this.say({ id: order.id, ack: "refused", reason: "the round is ending" });
     const text = order.text!;
+    // The limits are read as the turn starts, not now: a follow-up queued behind
+    // the turn in flight must not keep the allowance that turn has since spent.
+    const limits = (): TurnOptions => this.deps.limits();
     const sent: Promise<Delivery> =
-      order.kind === "steer"
-        ? live.steer(text, this.deps.limits())
-        : live.followUp(text, this.deps.limits());
+      order.kind === "steer" ? live.steer(text, limits) : live.followUp(text, limits);
     // Whatever the session does with it, the worker waits for the turn it starts.
     const tracked = sent.then(
       (d) => d,

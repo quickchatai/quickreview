@@ -882,7 +882,9 @@ export async function runBotWorker(args: WorkerArgs, deps: WorkerDeps): Promise<
         throw new Stop(EXIT.failed, `${what}: the turn failed${lastLineOf(spec.stderr_file)}`);
     };
     const deliver = async (text: string, what: string): Promise<void> => {
-      const d = await live.followUp(text, turnLimits());
+      // Read when the turn starts: queued behind an operator's turn, the message
+      // runs under what is left after it.
+      const d = await live.followUp(text, () => turnLimits());
       if (d.status === "queued") {
         // An operator's turn is in flight, and this message runs behind it: its
         // result is the session's last once nothing is queued.

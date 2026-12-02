@@ -137,11 +137,18 @@ class FakeSession implements Partial<RuntimeSession> {
     this.steerOptions.push(options);
     return this.delivery();
   }
-  followUp(text: string): Promise<Delivery> {
+  followOptions: unknown[] = [];
+  followUp(text: string, options?: unknown): Promise<Delivery> {
     this.followed.push(text);
+    this.followOptions.push(options);
     return this.delivery();
   }
 }
+
+/** The limits a turn runs under, read the way the runtime reads them: a
+ * function when the turn starts. */
+const limitsAtStart = (o: unknown): unknown =>
+  typeof o === "function" ? (o as () => unknown)() : o;
 
 function controls(session: FakeSession | undefined, over: Partial<WorkerControlsDeps> = {}) {
   const acks: ControlAck[] = [];
@@ -178,7 +185,23 @@ describe("the worker's control handler", () => {
     const { c } = controls(s);
     c.receive("steer", { id: "c1", text: "go left" });
     await c.flush();
-    expect(s.steerOptions).toEqual([{ timeoutMs: 1000 }]);
+    expect(s.steerOptions.map(limitsAtStart)).toEqual([{ timeoutMs: 1000 }]);
+  });
+
+  // MUTATION: hand the session `this.deps.limits()` (the value now) in
+  // WorkerControls.handle — the queued follow-up keeps the allowance it was
+  // queued with, before the running turn's spend, and this fails.
+  it("a queued follow-up runs under what is left when its turn starts, not when it was queued", async () => {
+    const s = new FakeSession();
+    s.busy = true;
+    let spent = 0.5;
+    const { c, acks } = controls(s, { limits: () => ({ timeoutMs: 1000, capUsd: 2 - spent }) });
+    c.receive("follow_up", { id: "c1", text: "and then" });
+    await c.flush();
+    expect(acks).toEqual([{ id: "c1", ack: "queued" }]);
+    // The turn in flight goes on spending before the follow-up's turn starts.
+    spent = 1.75;
+    expect(s.followOptions.map(limitsAtStart)).toEqual([{ timeoutMs: 1000, capUsd: 0.25 }]);
   });
 
   it("acks a follow-up on an idle session handled: the host acted", async () => {

@@ -324,6 +324,27 @@ export function portContract(h: PortHarness): void {
       await s.dispose();
     });
 
+    // MUTATION: read a function's limits when the follow-up is queued (call it
+    // in `followUp`, not when the turn starts) — the queued turn below reads the
+    // session before the first turn settled, and this fails.
+    it("reads a queued follow-up's limits when its turn starts, not when it is queued", async () => {
+      const s = await open("slow");
+      const first = s.prompt("first");
+      const seen: number[] = [];
+      const limits = () => {
+        seen.push(s.stats().turns);
+        return { timeoutMs: 20_000 };
+      };
+      expect(await s.followUp("second", limits)).toMatchObject({ status: "queued" });
+      expect(seen).toEqual([]);
+      await first;
+      await pollUntil(() => !s.stats().busy, "the queue to drain");
+      // read once, after the turn ahead of it had settled
+      expect(seen).toEqual([1]);
+      expect(h.delivered(dir)).toEqual(["first", "second"]);
+      await s.dispose();
+    });
+
     it("does not cap a turn that stays under it", async () => {
       const s = await open("stream", { limits: { timeoutMs: 20_000, capUsd: 100 } });
       const r = await s.prompt("p");
