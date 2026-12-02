@@ -1,9 +1,10 @@
 // Bounded daemon→Pi stage supervision.
 //
 // This is a reconciler over the ONE durable session-command slot, not another
-// scheduler. Delivery remains inject-bridge-owned; round recovery remains the
-// VerdictWatcher's existing self-requeue path. The supervisor only classifies
-// finite start/finish obligations from durable command state + JSONL receipts.
+// scheduler. Delivery remains worker-owned (the worker's ack is the delivery
+// receipt); round recovery remains the VerdictWatcher's existing self-requeue
+// path. The supervisor only classifies finite start/finish obligations from
+// durable command state + the wake receipt hooks.
 import {
   discoveryRowsOf,
   roundStageAllowanceMin,

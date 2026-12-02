@@ -947,9 +947,9 @@ export async function reconcileOnce(deps: ReconcileDeps): Promise<ReconcileRepor
   // The webhook is the fast path and GitHub never redelivers, so a comment
   // posted while the daemon was down would otherwise be permanent evidence
   // loss rather than a delayed signal. This is the backstop, and it
-  // is deliberately shaped like every other sweep here: READ-ONLY (three list
-  // calls per PR, no mutation anywhere in the path), bounded
-  // (COMMENT_SWEEP_MAX_PRS, freshest first, one API page per source), and
+  // is deliberately shaped like every other sweep here: READ-ONLY (three paged
+  // list reads per PR, each up to its own page cap, no mutation anywhere in
+  // the path), bounded (COMMENT_SWEEP_MAX_PRS, freshest first), and
   // idempotent — dedupe is GitHub's own `(source, comment_id)` identity in
   // `pr_comments`, so re-running captures nothing twice and an edited comment
   // is still the same comment.
@@ -1002,7 +1002,7 @@ export async function reconcileOnce(deps: ReconcileDeps): Promise<ReconcileRepor
             report.closed.includes(p.number) ||
             closedRecently(p.updated_at),
         )
-        // Change gating (without it every tracked PR costs three reads every
+        // Change gating (without it every tracked PR costs three paged reads every
         // pass): a PR whose row has not moved since the last successful sweep
         // of it has produced no webhook the sweep could have missed a
         // *newer* version of than last time — skip it. The watermark is the

@@ -13,7 +13,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { normalizeDisposition, recordString, type FindingDisposition } from "./findingkey.js";
-import { parseFindingsRecord, type FindingsRecordEntry } from "./findingsrecord.js";
+import { parseFindingsRecord, type FindingsRecordEntry, type PriorStatus } from "./findingsrecord.js";
 import { lensEnabled } from "./lenstuning.js";
 import { ALL_PASSES } from "./passes.js";
 import { computePriorFindings, type PriorFindingsList } from "./priorfindings.js";
@@ -118,7 +118,7 @@ export interface StoredCheck {
   checked_round: number;
   round_no: number;
   finding_key: string;
-  status: string;
+  status: PriorStatus;
   evidence: string | null;
 }
 
