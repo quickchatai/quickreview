@@ -27,6 +27,7 @@ import { performance } from "node:perf_hooks";
 import { operatorDir, operatorStateDir } from "../homes.js";
 import type { StateStore } from "../state.js";
 import { yieldToLoop } from "@quickchatai/pi-quickreview/src/yieldloop.js";
+import { retentionCutoffMs } from "./archivedb.js";
 import { prEligibility, type IneligibleReason } from "./eligibility.js";
 import { atNearestExisting } from "./fsutil.js";
 import {
@@ -51,8 +52,6 @@ import {
 } from "./prfiles.js";
 
 export { ARTIFACT_CLASSES, SpanMeter, type ArtifactClass };
-
-const DAY_MS = 86_400_000;
 
 /** Rows per counting window: three narrow columns, a few ms on the VM. */
 export const COUNT_WINDOW_ROWS = 2000;
@@ -366,8 +365,8 @@ export async function computePlan(deps: PlanDeps): Promise<ArchivePlan> {
   const meter = new SpanMeter();
   const { store, root, signal } = deps;
   const now = deps.now();
-  const filesCutoff = new Date(now.getTime() - deps.afterDays * DAY_MS).toISOString();
-  const eventsCutoff = new Date(now.getTime() - deps.eventsAfterDays * DAY_MS).toISOString();
+  const filesCutoff = new Date(retentionCutoffMs(now.getTime(), "deliveries", deps)).toISOString();
+  const eventsCutoff = new Date(retentionCutoffMs(now.getTime(), "events", deps)).toISOString();
   // Where the daemon keeps them (src/homes.ts), never reached through the
   // links a package-manager install's daemon makes into the package.
   const stateDir = operatorStateDir(root);

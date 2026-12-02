@@ -46,6 +46,7 @@ import { yieldToLoop } from "@quickchatai/pi-quickreview/src/yieldloop.js";
 import {
   existsOnDisk,
   isBusy,
+  retentionCutoffMs,
   sealEdgeMs,
   tsMs,
   type ArchiveDb,
@@ -68,8 +69,6 @@ import {
 } from "./fsutil.js";
 import { identityOrNull } from "./gzfile.js";
 import { markNumber, markValue } from "./rows.js";
-
-const DAY_MS = 86_400_000;
 
 /** Rows a counting window covers: a narrow scan, a few ms. */
 export const SEAL_COUNT_WINDOW = 5_000;
@@ -146,8 +145,8 @@ export function sealBlocker(input: {
   fileMaxIds: { events?: number | null; deliveries?: number | null };
 }): string | null {
   const edge = sealEdgeMs(input.month);
-  const eventsCut = input.nowMs - input.eventsAfterDays * DAY_MS;
-  const deliveriesCut = input.nowMs - input.afterDays * DAY_MS;
+  const eventsCut = retentionCutoffMs(input.nowMs, "events", input);
+  const deliveriesCut = retentionCutoffMs(input.nowMs, "deliveries", input);
   if (!(eventsCut > edge)) return "the events cut-off has not passed the month's end plus a day";
   if (!(deliveriesCut > edge))
     return "the deliveries cut-off has not passed the month's end plus a day";
