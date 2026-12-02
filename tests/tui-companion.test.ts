@@ -1,5 +1,6 @@
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
@@ -9,7 +10,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
 import {
@@ -30,6 +31,9 @@ import {
 } from "../src/install.js";
 import {
   appImageBuildArgv,
+  assembleReleaseContext,
+  imageBuildProblem,
+  realCompanionFs,
   releaseContextPaths,
   CompanionLifecycle,
   CONTAINER,
@@ -142,8 +146,13 @@ function withBuiltApp(
 ) {
   const { runner, calls } = fakeDocker(answers);
   const fs: CompanionFs = {
-    exists: (p) => p === resolve(CFG.build_context, "docker/Dockerfile"),
-    read: () => undefined,
+    // The build context is this checkout: every path its release context
+    // admits is there, and the ignore file is the real one.
+    exists: (p) => p.startsWith(`${CFG.build_context}/`) && existsSync(p),
+    read: (p) =>
+      p === resolve(CFG.build_context, "docker/Dockerfile.dockerignore")
+        ? readFileSync(p, "utf8")
+        : undefined,
     mode: () => undefined,
   };
   return {
@@ -1839,5 +1848,126 @@ describe("releaseContextPaths — the release image's context, from its own igno
   it("admits tsconfig.json from the real release ignore file", () => {
     const real = readFileSync(resolve(root, "docker", "Dockerfile.dockerignore"), "utf8");
     expect(releaseContextPaths(real)).toContain("tsconfig.json");
+  });
+});
+
+describe("the build preflight — only a qcr checkout can build the image", () => {
+  const IGNORE = readFileSync(resolve(root, "docker", "Dockerfile.dockerignore"), "utf8");
+
+  it("passes this checkout", () => {
+    expect(imageBuildProblem(root, realCompanionFs)).toBeNull();
+  });
+
+  // The default build context is the app's package root, and the published
+  // npm package ships docker/ but not every path the Dockerfile copies (the
+  // lockfile, the root tsconfig.json, packages/). `qcr companion rebuild`
+  // asks this preflight BEFORE it removes the working container (src/cli.ts
+  // rebuildCompanion), so a source that cannot build must be refused here.
+  // MUTATION: check only docker/Dockerfile — red.
+  it("refuses the published npm package, naming what it lacks, before anything is removed", async () => {
+    const files = (
+      JSON.parse(readFileSync(resolve(root, "package.json"), "utf8")) as { files: string[] }
+    ).files.filter((f) => !f.startsWith("!"));
+    const ships = (rel: string): boolean =>
+      rel === "package.json" ||
+      files.some((f) => {
+        const base = f.replace(/\/+$/, "");
+        return rel === base || rel.startsWith(`${base}/`);
+      });
+    const ctx = "/pkg/node_modules/@quickchatai/quickreview";
+    const npmPackage = {
+      exists: (p: string) => p.startsWith(`${ctx}/`) && ships(relative(ctx, p)),
+      read: (p: string) => (p === `${ctx}/docker/Dockerfile.dockerignore` ? IGNORE : undefined),
+      mode: () => undefined,
+    };
+    const problem = imageBuildProblem(ctx, npmPackage);
+    expect(problem).not.toBeNull();
+    for (const missing of ["package-lock.json", "tsconfig.json", "packages"])
+      expect(problem).toContain(missing);
+    expect(problem).not.toContain("src,"); // shipped paths are not named
+
+    const { runner, calls } = fakeDocker([]);
+    const lc = new CompanionLifecycle(
+      { ...CFG, build_context: ctx },
+      runner,
+      HOST_ENV,
+      noDirs,
+      npmPackage,
+    );
+    expect(() => lc.checkBuildable()).toThrow(/lacks .*tsconfig\.json/);
+    await expect(lc.buildImage()).rejects.toThrow(/lacks/);
+    expect(calls).toEqual([]);
+  });
+
+  it("refuses a context whose release ignore file is missing", () => {
+    const fs = {
+      exists: (p: string) => p === "/ctx/docker/Dockerfile",
+      read: () => undefined,
+      mode: () => undefined,
+    };
+    expect(imageBuildProblem("/ctx", fs)).toMatch(/Dockerfile\.dockerignore/);
+  });
+});
+
+describe("assembleReleaseContext — the same context the release ignore file gives BuildKit", () => {
+  const made: string[] = [];
+  afterAll(() => {
+    for (const d of made) rmSync(d, { recursive: true, force: true });
+  });
+
+  // The legacy builder gets no ignore file, so the assembly IS the filter: a
+  // nested path the release ignore file excludes (an agent instruction file,
+  // a package's stale build output, its packed assets) must not ride in.
+  // MUTATION: filter only node_modules/.git — red (scripts/CLAUDE.md and
+  // packages/pi-plugin/dist are staged).
+  it("admits the ignore file's paths and applies its exclusions below them", () => {
+    const ctx = mkdtempSync(join(tmpdir(), "qcr-ctx-src-"));
+    made.push(ctx);
+    const put = (rel: string, text = "x\n"): void => {
+      mkdirSync(dirname(join(ctx, rel)), { recursive: true });
+      writeFileSync(join(ctx, rel), text);
+    };
+    put("docker/Dockerfile", "FROM scratch\n");
+    put(
+      "docker/Dockerfile.dockerignore",
+      readFileSync(resolve(root, "docker/Dockerfile.dockerignore"), "utf8"),
+    );
+    put("docker/entrypoint.sh");
+    put("docker/scan/Dockerfile"); // under docker/, never admitted
+    put("scripts/verify-dist.mjs");
+    put("scripts/CLAUDE.md");
+    put("src/cli.ts");
+    put("src/tui/CLAUDE.md");
+    put("packages/pi-plugin/package.json");
+    put("packages/pi-plugin/src/gate.ts");
+    put("packages/pi-plugin/dist/gate.js");
+    put("packages/pi-plugin/assets/seed.md");
+    put("packages/pi-plugin/skills/x/SKILL.md");
+    put("packages/pi-plugin/node_modules/dep/index.js");
+    put("README.md");
+    const out = assembleReleaseContext(ctx);
+    made.push(out);
+    const staged = (rel: string): boolean => existsSync(join(out, rel));
+    for (const rel of [
+      "docker/Dockerfile",
+      "docker/Dockerfile.dockerignore",
+      "docker/entrypoint.sh",
+      "scripts/verify-dist.mjs",
+      "src/cli.ts",
+      "packages/pi-plugin/package.json",
+      "packages/pi-plugin/src/gate.ts",
+    ])
+      expect(staged(rel), rel).toBe(true);
+    for (const rel of [
+      "docker/scan/Dockerfile",
+      "scripts/CLAUDE.md",
+      "src/tui/CLAUDE.md",
+      "packages/pi-plugin/dist",
+      "packages/pi-plugin/assets",
+      "packages/pi-plugin/skills",
+      "packages/pi-plugin/node_modules",
+      "README.md",
+    ])
+      expect(staged(rel), rel).toBe(false);
   });
 });

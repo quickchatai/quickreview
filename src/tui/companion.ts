@@ -25,7 +25,7 @@ import {
   statSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
 import {
   companionConfigMirrorDir,
   CONFIG_FILE,
@@ -467,13 +467,39 @@ export function isReleaseImage(image: string): boolean {
  * (docker/entrypoint.sh): provision pi, start the tmux server, stay alive. */
 export const COMPANION_MODE = "companion";
 
-/** Why the companion image cannot be built from `ctx`, or null: the build
- * compiles the app itself, so all it needs is the release Dockerfile. */
-export function imageBuildProblem(ctx: string, exists: (p: string) => boolean): string | null {
+/** The release image's own ignore file (docker/Dockerfile), relative to the
+ * app root: the one list of what its build context admits. */
+const RELEASE_IGNORE = "docker/Dockerfile.dockerignore";
+
+/**
+ * Why the companion image cannot be built from `ctx`, or null. The build
+ * compiles the app itself, so what it needs is a qcr CHECKOUT: the release
+ * Dockerfile, its ignore file, and every path that file admits
+ * (`releaseContextPaths`) — each one is a COPY source, so a missing one fails
+ * `docker build` after a rebuild has already removed the working container.
+ * The published npm package is the case this catches: it ships docker/ but
+ * not the lockfile, the root tsconfig.json or packages/.
+ */
+export function imageBuildProblem(
+  ctx: string,
+  fs: Pick<CompanionFs, "exists" | "read">,
+): string | null {
   const dockerfile = join(ctx, "docker", "Dockerfile");
-  return exists(dockerfile)
-    ? null
-    : `the companion image is built from the release Dockerfile, and ${dockerfile} is not there — is ${ctx} a qcr checkout?`;
+  if (!fs.exists(dockerfile))
+    return `the companion image is built from the release Dockerfile, and ${dockerfile} is not there — is ${ctx} a qcr checkout?`;
+  const ignore = fs.read(join(ctx, RELEASE_IGNORE));
+  if (ignore === undefined)
+    return `the companion image's build context is read from ${join(ctx, RELEASE_IGNORE)}, and it is not there — is ${ctx} a qcr checkout?`;
+  const missing = releaseContextPaths(ignore).filter((rel) => !fs.exists(join(ctx, rel)));
+  if (missing.length === 0) return null;
+  const named =
+    missing.length > 4
+      ? `${missing.slice(0, 4).join(", ")} and ${missing.length - 4} more`
+      : missing.join(", ");
+  return (
+    `the companion image is built from a qcr checkout, and ${ctx} lacks ${named} — an installed package cannot build it; ` +
+    `set [companion] build_context to a checkout, or [companion] image to a release image`
+  );
 }
 
 /** `docker build` of the companion image: the release image
@@ -510,17 +536,90 @@ export function releaseContextPaths(ignoreText: string): string[] {
   return ["docker/Dockerfile", "docker/Dockerfile.dockerignore", ...admitted];
 }
 
-/** Copy the release image's context out of `ctx` into a fresh temp dir
- * (node_modules, .git and tsbuildinfo files left out); the caller removes it. */
+/** One rule of a .dockerignore: its pattern over a slash path, and whether
+ * it is an exception (`!`). */
+export interface IgnoreRule {
+  re: RegExp;
+  exception: boolean;
+}
+
+/** A pattern as docker reads it: `*` and `?` within one path segment,
+ * `**` across any number of them, `[…]` a character class. */
+function ignorePatternRegex(pattern: string): RegExp {
+  let re = "";
+  for (let i = 0; i < pattern.length; i++) {
+    const c = pattern[i]!;
+    if (c === "*") {
+      if (pattern[i + 1] === "*") {
+        i++;
+        if (pattern[i + 1] === "/") {
+          i++;
+          re += "(?:.*/)?";
+        } else re += ".*";
+      } else re += "[^/]*";
+    } else if (c === "?") re += "[^/]";
+    else if (c === "[" && pattern.indexOf("]", i + 1) > i + 1) {
+      const end = pattern.indexOf("]", i + 1);
+      re += pattern.slice(i, end + 1).replace(/^\[!/, "[^");
+      i = end;
+    } else re += c.replace(/[.+^${}()|[\]\\/]/g, "\\$&");
+  }
+  return new RegExp(`^${re}$`);
+}
+
+/** A .dockerignore's rules in order — comments and blanks skipped, a leading
+ * or trailing `/` dropped, as docker cleans them. */
+export function dockerignoreRules(text: string): IgnoreRule[] {
+  const rules: IgnoreRule[] = [];
+  for (const raw of text.split("\n")) {
+    let line = raw.trim();
+    if (line === "" || line.startsWith("#")) continue;
+    const exception = line.startsWith("!");
+    if (exception) line = line.slice(1).trim();
+    line = line.replace(/^\/+/, "").replace(/\/+$/, "");
+    if (line !== "") rules.push({ re: ignorePatternRegex(line), exception });
+  }
+  return rules;
+}
+
+/** Does the ignore file leave `rel` (a slash path under the context root)
+ * out? Docker's own order: the last rule that matches the path or one of
+ * its parent directories decides, an exception only once excluded and an
+ * exclusion only until. */
+export function contextExcluded(rel: string, rules: readonly IgnoreRule[]): boolean {
+  const parts = rel.split("/");
+  let excluded = false;
+  for (const rule of rules) {
+    if (rule.exception !== excluded) continue;
+    let match = rule.re.test(rel);
+    for (let i = 1; !match && i < parts.length; i++)
+      match = rule.re.test(parts.slice(0, i).join("/"));
+    if (match) excluded = !rule.exception;
+  }
+  return excluded;
+}
+
+/** Copy the release image's context out of `ctx` into a fresh temp dir; the
+ * caller removes it. The legacy builder reads no per-Dockerfile ignore file,
+ * so the copy applies that file whole — its `!` admissions and the exclusions
+ * below them (every CLAUDE.md, each package's dist and assets, node_modules,
+ * .git) — and either builder sees the same context. */
 export function assembleReleaseContext(ctx: string): string {
   const out = mkdtempSync(join(tmpdir(), "qcr-companion-ctx-"));
-  const ignore = readFileSync(join(ctx, "docker", "Dockerfile.dockerignore"), "utf8");
-  for (const rel of releaseContextPaths(ignore)) {
+  const ignore = readFileSync(join(ctx, RELEASE_IGNORE), "utf8");
+  const rules = dockerignoreRules(ignore);
+  const paths = releaseContextPaths(ignore);
+  // The Dockerfile and its ignore file ride outside the context's rules.
+  const always = new Set(paths.slice(0, 2));
+  for (const rel of paths) {
     const from = join(ctx, rel);
     if (!existsSync(from)) continue;
     cpSync(from, join(out, rel), {
       recursive: true,
-      filter: (src) => !/(^|\/)(node_modules|\.git)(\/|$)|\.tsbuildinfo$/.test(src),
+      filter: (src) => {
+        const r = relative(ctx, src).split(sep).join("/");
+        return always.has(r) || !contextExcluded(r, rules);
+      },
     });
   }
   return out;
@@ -1015,7 +1114,7 @@ export class CompanionLifecycle {
         `${this.image} is a published release image — it is pulled (docker pull ${this.image}), never built over; ` +
           `set [companion] image = "${COMPANION_IMAGE}" to build one from this checkout`,
       );
-    const problem = imageBuildProblem(this.cfg.build_context, (p) => this.fs.exists(p));
+    const problem = imageBuildProblem(this.cfg.build_context, this.fs);
     if (problem !== null) throw new Error(problem);
   }
 
