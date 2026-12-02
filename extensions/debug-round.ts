@@ -68,7 +68,6 @@ import {
   LENS_LEDGER_FILE,
   LENS_SESSIONS_DIR,
 } from "@quickchatai/pi-quickreview/src/engine/openable.js";
-import { HOST_CONTEXT_STUB } from "@quickchatai/pi-quickreview/src/reviewerstub.js";
 import { BASH_ENV_ALLOW } from "@quickchatai/pi-quickreview/src/engine/bashenv.js";
 import { launchWave, type WaveRow } from "@quickchatai/pi-quickreview/src/engine/lens/wave.js";
 import {
@@ -109,8 +108,9 @@ export { capabilityFdOf };
  * so it is read from the leaf). */
 export const DEBUG_BASH_ENV_ALLOW = BASH_ENV_ALLOW;
 
-/** The reviewer stub's name in the round's cwd, the one the core names. */
-const STUB_NAME = HOST_CONTEXT_STUB;
+/** The reviewer stub's name in the round's cwd (src/hostroute.ts names it; the
+ * context-files fences list the files that spell it). */
+const STUB_NAME = "AGENTS.override.md";
 
 export interface DebugRoundOptions {
   lens: InteractiveLens;
