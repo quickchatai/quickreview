@@ -65,26 +65,30 @@ export QCR_SECRETS_MOUNT="$SECRETS"
 OV_ENABLED="$(node --input-type=module -e \
   'const m = await import(process.argv[1]); process.stdout.write(m.loadConfig().openviking.enabled ? "1" : "0")' \
   "$APP/dist/src/config.js" 2>/dev/null || echo 1)"
-# The credential file names: the environment wins (the VM's run spec passes it),
-# else the same config.toml [openviking] the supervisor loads, else the knob
-# defaults above.
 ov_config_value() {
   node --input-type=module -e \
     'const m = await import(process.argv[1]); process.stdout.write(String(m.loadConfig().openviking[process.argv[2]] ?? ""))' \
     "$APP/dist/src/config.js" "$1" 2>/dev/null || true
 }
-OV_ROOT_KEY_FILE_FROM=QCR_OPENVIKING_ROOT_KEY_FILE
-OV_REVIEWER_KEY_FILE_FROM=QCR_OPENVIKING_REVIEWER_KEY_FILE
-if [[ -z "${QCR_OPENVIKING_ROOT_KEY_FILE:-}" ]]; then
-  OV_ROOT_KEY_FILE="$(ov_config_value root_key_file)"
-  OV_ROOT_KEY_FILE="${OV_ROOT_KEY_FILE:-openviking_root_key}"
-  OV_ROOT_KEY_FILE_FROM="config.toml [openviking] root_key_file"
-fi
-if [[ -z "${QCR_OPENVIKING_REVIEWER_KEY_FILE:-}" ]]; then
-  OV_REVIEWER_KEY_FILE="$(ov_config_value reviewer_key_file)"
-  OV_REVIEWER_KEY_FILE="${OV_REVIEWER_KEY_FILE:-openviking_reviewer_key}"
-  OV_REVIEWER_KEY_FILE_FROM="config.toml [openviking] reviewer_key_file"
-fi
+# The credential file names, all three by one rule: the environment when it
+# names one (the VM's run spec passes each), else the same config.toml
+# [openviking] the supervisor loads, else the knob default above. An empty
+# variable names none: compose passes the embedding key file's name through
+# with no default of its own, so a name set only in config.toml still wins
+# over the knob default. Sets <var> and <var>_FROM, where the name came from.
+ov_key_file() { # <var> <environment name> <config.toml key>
+  local value="${!2:-}" from="$2"
+  if [[ -z "$value" ]]; then
+    value="$(ov_config_value "$3")"
+    value="${value:-${!1}}"
+    from="config.toml [openviking] $3"
+  fi
+  printf -v "$1" '%s' "$value"
+  printf -v "${1}_FROM" '%s' "$from"
+}
+ov_key_file OV_ROOT_KEY_FILE QCR_OPENVIKING_ROOT_KEY_FILE root_key_file
+ov_key_file OV_REVIEWER_KEY_FILE QCR_OPENVIKING_REVIEWER_KEY_FILE reviewer_key_file
+ov_key_file OV_EMBEDDING_KEY_FILE QCR_OPENVIKING_EMBEDDING_KEY_FILE embedding_key_file
 # The users to provision, the same way: compose names none in the environment.
 if [[ -z "${QCR_OPENVIKING_PROVISION_USERS:-}" ]]; then
   OV_PROVISION_USERS="$(ov_config_value provision_users)"
@@ -157,7 +161,7 @@ ov_check_key_file() { # <where the name came from> <name>
 if [[ "$BOOT_OK" == 1 ]]; then
   ov_check_key_file "$OV_ROOT_KEY_FILE_FROM" "$OV_ROOT_KEY_FILE"
   ov_check_key_file "$OV_REVIEWER_KEY_FILE_FROM" "$OV_REVIEWER_KEY_FILE"
-  ov_check_key_file QCR_OPENVIKING_EMBEDDING_KEY_FILE "$OV_EMBEDDING_KEY_FILE"
+  ov_check_key_file "$OV_EMBEDDING_KEY_FILE_FROM" "$OV_EMBEDDING_KEY_FILE"
 fi
 
 if [[ "$BOOT_OK" == 1 ]]; then

@@ -1239,10 +1239,11 @@ describe("memory entrypoint — executed against a stub app root", () => {
     mkdirSync(join(app, "dist/src/openviking"), { recursive: true });
     const log = join(dir, "calls.log");
     for (const s of ["openviking-ov-conf", "openviking-reembed", "openviking-provision"]) {
-      // the renderer takes its target from the environment, the others from argv
+      // the renderer takes its target and its key file names from the
+      // environment, the others from argv
       writeFileSync(
         join(app, "scripts", `${s}.mjs`),
-        `import { appendFileSync } from "node:fs"; appendFileSync(${JSON.stringify(log)}, "${s} " + (process.env.OPENVIKING_CONF ? "OPENVIKING_CONF=" + process.env.OPENVIKING_CONF + " " : "") + process.argv.slice(2).join(" ") + "\\n");\n`,
+        `import { appendFileSync } from "node:fs"; const e = process.env; appendFileSync(${JSON.stringify(log)}, "${s} " + (e.OPENVIKING_CONF ? "OPENVIKING_CONF=" + e.OPENVIKING_CONF + " " : "") + (e.QCR_OV_ROOT_KEY_FILE ? "QCR_OV_ROOT_KEY_FILE=" + e.QCR_OV_ROOT_KEY_FILE + " " : "") + (e.QCR_OV_EMBEDDING_KEY_FILE ? "QCR_OV_EMBEDDING_KEY_FILE=" + e.QCR_OV_EMBEDDING_KEY_FILE + " " : "") + process.argv.slice(2).join(" ") + "\\n");\n`,
       );
     }
     writeFileSync(
@@ -1311,6 +1312,56 @@ describe("memory entrypoint — executed against a stub app root", () => {
       );
       expect(fromEnv).toContain(`--root-key-file ${secrets}/env_root`);
       expect(fromEnv).toContain(`--reviewer-key-file ${secrets}/custom_rev`);
+    },
+  );
+
+  // One rule names all three key files: the environment when it names one,
+  // else config.toml's [openviking] *_key_file, else the knob's default.
+  // Compose passes the embedding key file's name through with no default of
+  // its own, so a config-only `embedding_key_file` reaches the ov.conf render.
+  // MUTATION: read OV_EMBEDDING_KEY_FILE from the environment or the default
+  // only again (no config read) — the render gets openai_embeddings_api_key
+  // for a config that names custom_embed, and this fails.
+  // MUTATION: give docker-compose.yml's QCR_OPENVIKING_EMBEDDING_KEY_FILE its
+  // default back — this fails.
+  it(
+    "renders with the embedding and root key file names config.toml sets, unless the environment names them",
+    { timeout: PROCESS_TIMEOUT_MS },
+    () => {
+      const cfg = { embedding_key_file: "custom_embed", root_key_file: "custom_root" };
+      const render = (r: { calls: string[] }): string =>
+        r.calls.find((c) => c.startsWith("openviking-ov-conf")) ?? "";
+      const fromConfig = render(boot(true, { cfg }));
+      expect(fromConfig).toContain("QCR_OV_EMBEDDING_KEY_FILE=custom_embed ");
+      expect(fromConfig).toContain("QCR_OV_ROOT_KEY_FILE=custom_root ");
+      // an environment that names none (compose passes it through empty) is no name
+      const passedEmpty = render(
+        boot(true, {
+          cfg,
+          env: { QCR_OPENVIKING_EMBEDDING_KEY_FILE: "", QCR_OPENVIKING_ROOT_KEY_FILE: "" },
+        }),
+      );
+      expect(passedEmpty).toContain("QCR_OV_EMBEDDING_KEY_FILE=custom_embed ");
+      expect(passedEmpty).toContain("QCR_OV_ROOT_KEY_FILE=custom_root ");
+      // an environment that names one wins
+      const fromEnv = render(
+        boot(true, { cfg, env: { QCR_OPENVIKING_EMBEDDING_KEY_FILE: "env_embed" } }),
+      );
+      expect(fromEnv).toContain("QCR_OV_EMBEDDING_KEY_FILE=env_embed ");
+      expect(fromEnv).toContain("QCR_OV_ROOT_KEY_FILE=custom_root ");
+      // neither: the knob's default
+      expect(render(boot(true))).toContain(
+        `QCR_OV_EMBEDDING_KEY_FILE=${OPENVIKING_DEFAULTS.embedding_key_file} `,
+      );
+      // config.toml's embedding name is held to the key-file rule too, and named as its source
+      const bad = boot(true, { cfg: { embedding_key_file: "../embed" } });
+      expect(bad.calls).toEqual([]);
+      expect(bad.stderr).toContain("config.toml [openviking] embedding_key_file");
+      // compose passes the name through and names no default of its own
+      const compose = read("docker-compose.yml");
+      expect(compose).toMatch(
+        /^\s+QCR_OPENVIKING_EMBEDDING_KEY_FILE: \$\{QCR_OPENVIKING_EMBEDDING_KEY_FILE:-\}$/m,
+      );
     },
   );
 
