@@ -58,6 +58,7 @@ import { randomBytes } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readdirSync,
   readFileSync,
   renameSync,
@@ -65,10 +66,11 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { writeAtomic } from "./channelfs.js";
 import { loginInPi } from "./pilogin.js";
-import { piCliIn } from "./picli.js";
+import { piCliIn, piCliPath } from "./picli.js";
 import { IMAGE_APP_ROOT } from "./installkind.js";
 import { appStamp } from "./appstamp.js";
 import { isInside } from "@quickchatai/pi-quickreview/src/pathinside.js";
@@ -1062,7 +1064,8 @@ export interface DoctorDeps {
    * sandboxed scan, this machine's for a host one): the model the probe
    * asks, and the logins it needs. Asked once the image is known to match. */
   route: () => Promise<DoctorRoute>;
-  /** `pi …` on this machine (sandbox = "host"); default the PATH's. */
+  /** `pi …` on this machine (sandbox = "host"); default the pinned pi
+   * (`hostPiProbe`). */
   hostPi?: (argv: string[], opts: { timeoutMs: number }) => Promise<DockerResult>;
   /** The environment the default host probe's pi runs in: the one the route
    * was resolved over (this process's, with the secrets dir's model env), so
@@ -1072,19 +1075,81 @@ export interface DoctorDeps {
   now?: () => number;
 }
 
-/** The host probe: `bin argv…` (the PATH's pi) in `env` when one is given.
- * The model env reaches the probe's child alone, never this process's own
- * environment. */
-export function hostPiProbe(
-  env?: NodeJS.ProcessEnv,
-  bin = "pi",
-): NonNullable<DoctorDeps["hostPi"]> {
-  return (argv, o) => runCommand(bin, argv, { ...o, ...(env !== undefined ? { env } : {}) });
+/** The host probe's command: the pinned pi's own bin (src/picli.ts
+ * `piCliPath`, the pi a host scan runs) under this node, never a `pi` on the
+ * PATH, which may be another version or, in the release image, none. `bin`
+ * replaces it whole (a test's stand-in). */
+export function hostProbeCommand(
+  bin?: string,
+  cli: () => string = piCliPath,
+): { command: string; prefix: string[] } {
+  return bin !== undefined
+    ? { command: bin, prefix: [] }
+    : { command: process.execPath, prefix: [cli()] };
 }
 
-/** pi's one-shot probe arguments. */
+/** The host probe: the pinned pi (`hostProbeCommand`) with `argv…`, in `env`
+ * when one is given. The model env reaches the probe's child alone, never
+ * this process's own environment. It runs in an empty private directory,
+ * removed after: pi reads its context files, project settings, skills and
+ * prompts from its cwd, and the doctor is typed in the checkout it scans. */
+export function hostPiProbe(
+  env?: NodeJS.ProcessEnv,
+  bin?: string,
+  cli: () => string = piCliPath,
+): NonNullable<DoctorDeps["hostPi"]> {
+  return async (argv, o) => {
+    let cmd: { command: string; prefix: string[] };
+    try {
+      cmd = hostProbeCommand(bin, cli);
+    } catch (err) {
+      return {
+        ok: false,
+        stdout: "",
+        stderr: `the pinned pi cannot be found: ${err instanceof Error ? err.message : String(err)}`,
+        code: null,
+      };
+    }
+    let cwd: string;
+    try {
+      cwd = mkdtempSync(join(tmpdir(), "qcr-scan-probe-"));
+    } catch (err) {
+      return {
+        ok: false,
+        stdout: "",
+        stderr: `the probe's private directory cannot be made: ${err instanceof Error ? err.message : String(err)}`,
+        code: null,
+      };
+    }
+    try {
+      return await runCommand(cmd.command, [...cmd.prefix, ...argv], {
+        ...o,
+        cwd,
+        ...(env !== undefined ? { env } : {}),
+      });
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  };
+}
+
+/** pi's one-shot probe arguments: the one fixed line, and nothing else for
+ * the model to read or act with — no session, extension, tool, context file
+ * (AGENTS.md, CLAUDE.md), skill, prompt template or MCP server. */
 function probeArgv(model: string): string[] {
-  return ["-p", "--no-session", "--no-extensions", "--model", model, PI_PROBE_PROMPT];
+  return [
+    "-p",
+    "--no-session",
+    "--no-extensions",
+    "--no-tools",
+    "--no-context-files",
+    "--no-skills",
+    "--no-prompt-templates",
+    "--no-mcp",
+    "--model",
+    model,
+    PI_PROBE_PROMPT,
+  ];
 }
 
 /** `qcr scan doctor`: is this machine ready to run a scan where `[scan]
@@ -1142,7 +1207,7 @@ export async function scanDoctor(d: DoctorDeps): Promise<DoctorReport> {
               check: "pi",
               ok: false,
               detail: `pi on this machine did not answer on ${on}: ${dockerFailureLine(r)}`,
-              fix: "install pi on the PATH, run `pi` and /login",
+              fix: "qcr login, then qcr model",
             },
       );
     }

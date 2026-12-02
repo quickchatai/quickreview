@@ -1786,13 +1786,15 @@ export const realDockerRunner: DockerRunner = (argv, opts) => runCommand("docker
 export function runCommand(
   bin: string,
   argv: string[],
-  /** `env`: the child's whole environment, in place of this process's own. */
-  opts?: { timeoutMs?: number; env?: NodeJS.ProcessEnv },
+  /** `env`: the child's whole environment, in place of this process's own.
+   * `cwd`: the child's directory, in place of this process's own. */
+  opts?: { timeoutMs?: number; env?: NodeJS.ProcessEnv; cwd?: string },
 ): Promise<DockerResult> {
   return new Promise((resolvePromise) => {
     const child = spawn(bin, argv, {
       stdio: ["ignore", "pipe", "pipe"],
       ...(opts?.env !== undefined ? { env: opts.env } : {}),
+      ...(opts?.cwd !== undefined ? { cwd: opts.cwd } : {}),
     });
     let stdout = "";
     let stderr = "";

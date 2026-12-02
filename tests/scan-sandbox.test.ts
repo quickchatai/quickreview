@@ -52,6 +52,7 @@ import {
   buildScanImage,
   effectiveSandbox,
   hostPiProbe,
+  hostProbeCommand,
   loginProblem,
   renderDoctor,
   scanDoctor,
@@ -83,6 +84,7 @@ import {
 } from "../src/scancli.js";
 import { repoScanHome, stateHome } from "../src/install.js";
 import { CATALOG_FILES } from "@quickchatai/pi-quickreview/src/reviewhost.js";
+import { piCliPath } from "../src/picli.js";
 import {
   CompanionLifecycle,
   imageBuildProblem,
@@ -1898,6 +1900,20 @@ describe("qcr scan doctor", () => {
     (a: string[]) => (a[0] === "run" ? { ...OK, stdout: "OK\n" } : undefined),
   ];
   const probeOf = (calls: string[][]) => calls.find((c) => c[0] === "run" && !isLoginRead(c));
+  // The probe's pi reads nothing but its one line: no session, extension,
+  // tool, context file, skill, prompt template or MCP server.
+  // MUTATION: drop `--no-context-files` from probeArgv — an AGENTS.md beside
+  // the probe would reach the model, and both probe argv pins fail.
+  const PROBE_ISOLATION = [
+    "-p",
+    "--no-session",
+    "--no-extensions",
+    "--no-tools",
+    "--no-context-files",
+    "--no-skills",
+    "--no-prompt-templates",
+    "--no-mcp",
+  ];
 
   it("passes every check on a ready machine, and says what it probed", async () => {
     const { report, calls, repo } = doctor(all);
@@ -1946,9 +1962,7 @@ describe("qcr scan doctor", () => {
       "-c",
       'node --input-type=module -e "$0" && exec pi "$@"',
       SCAN_AUTH_COPY_SCRIPT,
-      "-p",
-      "--no-session",
-      "--no-extensions",
+      ...PROBE_ISOLATION,
       "--model",
       "made-up/large-3:medium",
       "Reply with the single word OK.",
@@ -2135,9 +2149,7 @@ describe("qcr scan doctor", () => {
     expect(r.checks.map((c) => c.check)).toEqual(["pi", "reviewed_repo", "unit_cut"]);
     expect(r.ok).toBe(true);
     expect(pis[0]).toEqual([
-      "-p",
-      "--no-session",
-      "--no-extensions",
+      ...PROBE_ISOLATION,
       "--model",
       "made-up/large-3:medium",
       "Reply with the single word OK.",
@@ -2159,6 +2171,57 @@ describe("qcr scan doctor", () => {
     // with none handed, the child has this process's own
     const plain = hostPiProbe(undefined, process.execPath);
     expect((await plain(print, { timeoutMs: 20_000 })).stdout).toBe("unset");
+  });
+
+  // The scan runs the pinned pi (src/picli.ts: the SDK it imports, and that
+  // package's own bin for a child): the probe asks that pi, never one that
+  // happens to be on the PATH (none at all in the release image).
+  // MUTATION: default hostPiProbe's command to `pi` (a PATH lookup) — the
+  // PATH's stand-in answers "path-pi" and this fails.
+  it("the host probe runs the pinned pi under this node, never a pi on the PATH", async () => {
+    expect(hostProbeCommand()).toEqual({ command: process.execPath, prefix: [piCliPath()] });
+    const bin = join(dir, "bin");
+    mkdirSync(bin);
+    writeFileSync(join(bin, "pi"), "#!/bin/sh\necho path-pi\n", { mode: 0o755 });
+    const pinned = join(dir, "pinned-cli.mjs");
+    writeFileSync(pinned, 'process.stdout.write("pinned " + process.argv.slice(2).join(" "));\n');
+    const probe = hostPiProbe(
+      { PATH: `${bin}:${process.env.PATH ?? ""}` },
+      undefined,
+      () => pinned,
+    );
+    const r = await probe(["--version"], { timeoutMs: 20_000 });
+    expect(r).toMatchObject({ ok: true, stdout: "pinned --version" });
+    // Not installed: an answer naming why, never a throw.
+    const missing = hostPiProbe(undefined, undefined, () => {
+      throw new Error("pi SDK package not found");
+    });
+    expect(await missing(["--version"], { timeoutMs: 20_000 })).toMatchObject({
+      ok: false,
+      stderr: expect.stringMatching(/the pinned pi cannot be found: pi SDK package not found/),
+    });
+  });
+
+  // The probe sends a model one fixed line: nothing of the checkout the
+  // doctor was typed in (its AGENTS.md, .pi/ settings, skills, prompts) may
+  // reach that model, and it gets no tool to act with.
+  // MUTATION: drop `cwd` from hostPiProbe's runCommand call — the child runs
+  // in this process's cwd and this fails.
+  it("the host probe's pi runs in an empty private directory, removed after", async () => {
+    const script = join(dir, "where.mjs");
+    writeFileSync(
+      script,
+      'import { readdirSync } from "node:fs";\n' +
+        "process.stdout.write(JSON.stringify({ cwd: process.cwd(), entries: readdirSync(process.cwd()) }));\n",
+    );
+    const probe = hostPiProbe(undefined, undefined, () => script);
+    const r = await probe([], { timeoutMs: 20_000 });
+    expect(r.ok).toBe(true);
+    const seen = JSON.parse(r.stdout) as { cwd: string; entries: string[] };
+    expect(seen.entries).toEqual([]);
+    expect(seen.cwd).not.toBe(process.cwd());
+    expect(seen.cwd).toMatch(/qcr-scan-probe-[^/]+$/);
+    expect(existsSync(seen.cwd)).toBe(false);
   });
 
   it("with sandbox = host and no route: the check fails with the reason, and pi is not run", async () => {
