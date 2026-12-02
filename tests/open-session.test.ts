@@ -465,6 +465,28 @@ describe("[open] finding the session", () => {
     expect(calls.spawned[0]!.args.slice(-2)).toEqual(["--session", file]);
   });
 
+  // MUTATION: pick a lens from the newest round alone — a run id kept in an
+  // older round of an extracted archive is "no lens session", and this fails.
+  it("an exact lens run id is found in whichever round of an extracted archive kept it", () => {
+    const arch = join(home, "extracted-multi");
+    const lensDir = join(arch, "files", "state", "lens", "pr-7");
+    const r1 = round(join(lensDir, "r1"), { lenses: [{ id: "old-run-1", agent: "pass-a" }] });
+    const r2 = round(join(lensDir, "r2"), { lenses: [{ id: "new-run-2", agent: "pass-a" }] });
+    const { d } = deps();
+    expect(findSession(arch, "old-run-1", d)).toMatchObject({
+      ok: true,
+      kind: "lens",
+      id: "old-run-1",
+      roundDir: r1,
+    });
+    // a name still means the newest round's pass
+    expect(findSession(arch, "pass-a", d)).toMatchObject({
+      ok: true,
+      id: "new-run-2",
+      roundDir: r2,
+    });
+  });
+
   it("refuses a run that kept nothing, and a --lens that is not a name", () => {
     mkdirSync(join(home, "runs", "empty", "out"), { recursive: true });
     const { d } = deps();

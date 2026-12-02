@@ -353,7 +353,8 @@ export function findSession(
     runs = bare.length > 0 ? bare : isDir(resolve(deps.cwd, arg)) ? [resolve(deps.cwd, arg)] : [];
   } else runs = [];
   let run = runs.find((r) => roundDirsOf(r).length > 0);
-  let roundDir = run === undefined ? undefined : roundDirsOf(run)[0];
+  const rounds = run === undefined ? [] : roundDirsOf(run);
+  let roundDir = rounds[0];
   // An extracted archive that kept only the main transcript has no worker round.
   if (run === undefined && lens === undefined) {
     run = runs.find((r) => extractedMainOf(r) !== null);
@@ -366,9 +367,12 @@ export function findSession(
         : `no run ${arg} kept a session to open (a run dir holds session/ or lens-sessions/)`,
     );
   if (lens !== undefined) {
-    const picked = pickLens(roundDir, lens);
+    // A lens run id names one pass wherever it ran: every round the run kept
+    // is looked in. A name or a prefix picks from the newest round.
+    const at = rounds.find((d) => lensSessionsOf(d).some((r) => r.id === lens)) ?? roundDir;
+    const picked = pickLens(at, lens);
     if (typeof picked === "string") return fail(picked);
-    return { ok: true, file: picked.file, kind: "lens", id: picked.id, roundDir };
+    return { ok: true, file: picked.file, kind: "lens", id: picked.id, roundDir: at };
   }
   // An extracted archive keeps the PR's main session as a transcript, not in the round.
   const main =
