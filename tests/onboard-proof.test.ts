@@ -391,7 +391,7 @@ describe("following the round to completion", () => {
     const result = await h.engine.runStep(PROOF_STEP_ID, { pr: 17 });
     const detail = result.checks.find((c) => c.name === "nothing-posted")!.detail;
     expect(detail).toMatch(/2 would-be GitHub calls for #17 were recorded/);
-    expect(detail).toMatch(/none was executed/);
+    expect(detail).toMatch(/reports no executed call/);
   });
 });
 
@@ -462,6 +462,7 @@ describe("the two paths that actually happen", () => {
       pr: 17,
       round_no: 1,
       review_shown: false,
+      posted_live: true,
     });
   });
 

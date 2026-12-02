@@ -141,6 +141,16 @@ export function newerFailure(
   return newest && newest.id > ping.id && !deliverySucceeded(newest) ? newest : undefined;
 }
 
+/** The one reading of a ping: its newer failure when the ping itself was
+ * accepted (undefined for a ping that failed, or none, or no failure since).
+ * A ping speaks for the path only when it was accepted AND this is undefined. */
+export function staleBehind(
+  deliveries: readonly HookDelivery[],
+  ping: HookDelivery | undefined,
+): HookDelivery | undefined {
+  return ping && deliverySucceeded(ping) ? newerFailure(deliveries, ping) : undefined;
+}
+
 // ---- the step ----------------------------------------------------------------
 
 interface ApiAnswer {
@@ -271,7 +281,7 @@ export function verifyStackStep(opts: VerifyStackStepOptions = {}): OnboardingSt
     }
     let candidates = pings(rows);
     const good = candidates[0];
-    const stale = good && deliverySucceeded(good) ? newerFailure(rows, good) : undefined;
+    const stale = staleBehind(rows, good);
     const pingDetail = (d: HookDelivery): string =>
       stale && deliverySucceeded(d) ? stalePingDetail(ctx, d, stale) : failedPingDetail(ctx, d);
     if (good && deliverySucceeded(good) && !stale) {
@@ -341,7 +351,7 @@ export function verifyStackStep(opts: VerifyStackStepOptions = {}): OnboardingSt
         good &&
         good.id > failed.id &&
         deliverySucceeded(good) &&
-        newerFailure(rows, good) === undefined
+        staleBehind(rows, good) === undefined
       ) {
         checks.push({
           name: "ping-delivery",
@@ -357,7 +367,7 @@ export function verifyStackStep(opts: VerifyStackStepOptions = {}): OnboardingSt
       );
     }
     const last = candidates[0] ?? failed;
-    const newer = deliverySucceeded(last) ? newerFailure(rows, last) : undefined;
+    const newer = staleBehind(rows, last);
     checks.push({
       name: "ping-delivery",
       ok: false,

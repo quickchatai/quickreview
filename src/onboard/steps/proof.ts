@@ -93,6 +93,9 @@ export interface ProofRecord {
   completed_at: string;
   /** The review was rendered to the operator out of the dry-run record. */
   review_shown: boolean;
+  /** No review was shown because the installation is live and the gate
+   * posted it to GitHub; the operator reads it there. */
+  posted_live?: boolean;
 }
 
 /** Total: anything that is not a complete proof record reads as "no proof". */
@@ -109,6 +112,7 @@ export function parseProofRecord(value: unknown): ProofRecord | null {
     verdict: r.verdict,
     completed_at: r.completed_at,
     review_shown: r.review_shown === true,
+    ...(r.posted_live === true ? { posted_live: true } : {}),
   };
 }
 
@@ -914,6 +918,22 @@ export function proofRoundStep(opts: ProofStepOptions = {}): OnboardingStep {
           ],
         };
       }
+      // A record that says the operator was never shown the review (and
+      // that none was posted live instead) is no proof of a watched review.
+      if (!proof.review_shown && proof.posted_live !== true) {
+        return {
+          ok: false,
+          checks: [
+            {
+              name: "proof",
+              ok: false,
+              detail:
+                `the recorded proof round on #${proof.pr} never showed you the review (review_shown is false) — Fix: run this ` +
+                "step again so you read the review before it counts as proof",
+            },
+          ],
+        };
+      }
       const { obs, detail } = await observe(stackTransportFor(ctx, opts.transport), proof.pr);
       if (obs === null) {
         return {
@@ -1004,7 +1024,7 @@ export function proofRoundStep(opts: ProofStepOptions = {}): OnboardingStep {
           `this installation is LIVE (${posture.why}), so the gate posted the review to GitHub instead of recording it ` +
           `to state/dryrun/ — read it on #${pr} in ${repo}`,
       });
-      return recordProof(ctx, pr, round, false, checks);
+      return recordProof(ctx, pr, round, false, checks, true);
     }
     if (!review) {
       const cause = [
@@ -1049,8 +1069,8 @@ export function proofRoundStep(opts: ProofStepOptions = {}): OnboardingStep {
       name: "nothing-posted",
       ok: true,
       detail:
-        `${records.length} would-be GitHub call${records.length === 1 ? "" : "s"} for #${pr} were recorded to state/dryrun/ and ` +
-        `none was executed — the review above plus ${other} other intent${other === 1 ? "" : "s"} (labels, comments). This is ` +
+        `${records.length} would-be GitHub call${records.length === 1 ? "" : "s"} for #${pr} were recorded to state/dryrun/; ` +
+        `this step read only those files, so it reports no executed call from them — the review above plus ${other} other intent${other === 1 ? "" : "s"} (labels, comments). This is ` +
         "what dry_run means: the reviewer does all the work and the gate writes the result to a file instead of to GitHub",
     });
     return recordProof(ctx, pr, round, true, checks);
@@ -1064,6 +1084,7 @@ function recordProof(
   round: ObservedRound,
   reviewShown: boolean,
   checks: CheckResult[],
+  postedLive = false,
 ): StepReport {
   const record: ProofRecord = {
     pr,
@@ -1071,6 +1092,7 @@ function recordProof(
     verdict: round.verdict ?? "",
     completed_at: ctx.adapters.clock().toISOString(),
     review_shown: reviewShown,
+    ...(postedLive ? { posted_live: true } : {}),
   };
   ctx.recordChoice(CHOICE_KEYS.proof, record);
   return { ok: true, checks, data: { proof: record } };

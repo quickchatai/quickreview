@@ -38,6 +38,7 @@ import type {
 import {
   configPath,
   ingressOptionOf,
+  parseWebhookPort,
   readConfigText,
   readTextOrNull,
   rootOf,
@@ -212,11 +213,10 @@ export interface VmDeployNames {
  * its first host line, else the tracked group_vars value. */
 export function vmDeployNamesOf(inventoryText: string): VmDeployNames {
   const vars = parseInventoryHostVars(inventoryText);
-  const port = vars.webhook_port ?? "";
   return {
     daemonContainer: vars.image_name || GROUP_VARS_IMAGE_NAME,
     memoryContainer: vars.memory_container_name || GROUP_VARS_MEMORY_CONTAINER,
-    webhookPort: /^[0-9]{1,5}$/.test(port) ? Number(port) : GROUP_VARS_WEBHOOK_PORT,
+    webhookPort: parseWebhookPort(vars.webhook_port, GROUP_VARS_WEBHOOK_PORT),
   };
 }
 
