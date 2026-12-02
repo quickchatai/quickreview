@@ -586,6 +586,14 @@ export const EMBEDDER_READY_PREFIX = "openviking-embedder: ready";
  * @typedef {{ python: string, script: string, model: string, file: string, sha256: string, port: number, threads: number }} EmbedderSpec
  */
 
+/** The files the embedder needs on disk, as `[what, path]` — one inventory
+ * (scripts/openviking-embedder-files.json) shared with the daemon's supervisor
+ * (src/openviking/embedder.ts). */
+export function requiredEmbedderFiles(spec) {
+  const inventory = JSON.parse(readFileSync(join(HERE, "openviking-embedder-files.json"), "utf8"));
+  return inventory.map((e) => [e.what, spec[e.key]]);
+}
+
 /** The service's argv after the interpreter — loopback, always. */
 export function embedderArgv(spec) {
   return [
@@ -723,11 +731,7 @@ export async function startEmbedder(
     sleep,
   } = {},
 ) {
-  for (const [what, path] of [
-    ["interpreter", spec.python],
-    ["service script", spec.script],
-    ["model file", spec.file],
-  ]) {
+  for (const [what, path] of requiredEmbedderFiles(spec)) {
     if (!exists(path)) {
       const detail = `the local embedder's ${what} ${path} does not exist${what === "model file" ? " — the memory image carries it and this one predates it: run a release whose image carries it (server: scripts/deploy.sh release <version>; laptop: QCR_VERSION in the project .env, then docker compose pull --ignore-buildable and docker compose up -d)" : ""}`;
       log(`openviking: ${detail}`);

@@ -35,6 +35,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { spawn as nodeSpawn } from "node:child_process";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { LOCAL_EMBEDDING, localEmbedderBaseUrl, type OpenVikingConfig } from "../config.js";
 import type { ServingAnswer } from "../memory/health.js";
 import type { FetchLike } from "./health.js";
@@ -76,6 +77,23 @@ export function localEmbedderSpec(cfg: OpenVikingConfig, repoRoot: string): Loca
     port: cfg.local_embedder_port,
     threads: cfg.local_embedder_threads,
   };
+}
+
+/** The files the embedder needs on disk, as `[what, path]`. The inventory is
+ * scripts/openviking-embedder-files.json, the same file the boot provisioning
+ * (scripts/openviking-provision.mjs) reads. */
+export function requiredEmbedderFiles(spec: LocalEmbedderSpec): [string, string][] {
+  let dir = dirname(fileURLToPath(import.meta.url));
+  for (let i = 0; i < 6; i++, dir = dirname(dir)) {
+    const file = join(dir, "scripts", "openviking-embedder-files.json");
+    if (!existsSync(file)) continue;
+    const inventory = JSON.parse(readFileSync(file, "utf8")) as {
+      what: string;
+      key: keyof LocalEmbedderSpec;
+    }[];
+    return inventory.map((e) => [e.what, String(spec[e.key])]);
+  }
+  throw new Error("scripts/openviking-embedder-files.json not found");
 }
 
 /** The service's argv after the interpreter — loopback, always. */
@@ -309,11 +327,7 @@ export class LocalEmbedderSupervisor {
         this.log(`openviking: local embedder NOT started — ${off}`);
       return;
     }
-    for (const [what, path] of [
-      ["interpreter", this.spec.python],
-      ["service script", this.spec.script],
-      ["model file", this.spec.file],
-    ] as const) {
+    for (const [what, path] of requiredEmbedderFiles(this.spec)) {
       if (!this.exists(path)) {
         this.state = "unavailable";
         this.reason =

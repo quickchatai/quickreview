@@ -1,0 +1,5 @@
+[
+  { "what": "interpreter", "key": "python" },
+  { "what": "service script", "key": "script" },
+  { "what": "model file", "key": "file" }
+]
