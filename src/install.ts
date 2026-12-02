@@ -843,6 +843,10 @@ export type SecretsMigration =
   /** The legacy path is a symlink (the container layout, or an operator's own
    * redirect) — never followed and emptied. */
   | { kind: "symlink"; from: string; to: string }
+  /** A compose `.env` (`file`) mounts the legacy dir, and the home's path is
+   * one Compose would not read literally from it (`composeReadsLiterally`):
+   * nothing moved, since the mount could never follow. */
+  | { kind: "unliteral"; from: string; to: string; file: string }
   | {
       kind: "done";
       from: string;
@@ -926,7 +930,13 @@ type SecretPlan =
  * re-run moves the rest.
  */
 export function migrateSecrets(
-  opts: { env?: InstallEnv & { QCR_OPENVIKING_KEYS?: string } } = {},
+  opts: {
+    env?: InstallEnv & { QCR_OPENVIKING_KEYS?: string };
+    /** The compose project whose `.env` may mount the legacy dir
+     * (`repointComposeSecrets`): a home it could not name is refused here,
+     * before anything leaves the mounted dir. */
+    root?: string;
+  } = {},
 ): SecretsMigration {
   const env = opts.env ?? process.env;
   const from = legacySecretsDir(env);
@@ -939,6 +949,9 @@ export function migrateSecrets(
   }
   if (st.isSymbolicLink()) return { kind: "symlink", from, to };
   if (!st.isDirectory()) return { kind: "nothing", from, to };
+  const mount = opts.root === undefined ? null : legacySecretsMount(opts.root, env);
+  if (mount !== null && !composeReadsLiterally(to))
+    return { kind: "unliteral", from, to, file: mount.file };
   const keysPinned = (env.QCR_OPENVIKING_KEYS ?? "").trim() !== "";
   const keysHome = locateKeysFile({ env }).home;
   const plan: SecretPlan[] = readdirSync(from)
@@ -1046,6 +1059,14 @@ export function secretsMigrateReport(m: SecretsMigration): { code: number; lines
         `secrets: ${m.from} is a symlink — left alone (point it, or [github] secrets_dir, at ${m.to} yourself)`,
       ],
     };
+  if (m.kind === "unliteral")
+    return {
+      code: 1,
+      lines: [
+        `secrets: refused — ${m.file} mounts ${m.from} (QCR_SECRETS_DIR), and ${m.to} cannot be written there: ${UNLITERAL_WHY}. ` +
+          "Nothing was moved. Put the install's config home (XDG_CONFIG_HOME, or QCR_CONFIG_HOME) on a path without them and re-run.",
+      ],
+    };
   const lines: string[] = [];
   let code = 0;
   for (const f of m.files) {
@@ -1096,29 +1117,83 @@ export function secretsMigrateReport(m: SecretsMigration): { code: number; lines
 // no credential. So migrate follows its own move into the one line that names
 // the old dir — and touches nothing else in the file.
 
+/** Whether Compose reads `value` from an unquoted `.env` line as written: it
+ * expands `$VAR` (`/srv/$TEAM` mounts `/srv/` with TEAM unset), treats
+ * whitespace followed by `#` as a comment, and a newline ends the line. The
+ * one rule bring-up (src/onboard/steps/bringup.ts) refuses a mount path by
+ * before it writes one, and migrate refuses a home by before it moves what a
+ * stack mounts. */
+export function composeReadsLiterally(value: string): boolean {
+  return !/[$\n]|\s#/.test(value);
+}
+
+const UNLITERAL_WHY =
+  "Compose expands `$` and treats whitespace followed by # as a comment in a .env value, so it would mount a different directory";
+
+/** `key`'s value on its line of a compose `.env` text, unquoted; null when
+ * no line sets it. */
+function composeEnvValue(text: string, key: string): string | null {
+  const line = new RegExp(`^${key}=(.*)$`, "m").exec(text);
+  return line ? (line[1] ?? "").trim().replace(/^(["'])(.*)\1$/, "$2") : null;
+}
+
+/** The project `.env` at `root`: its path and text, or null when there is none. */
+function composeEnvFile(root: string): { file: string; text: string } | null {
+  const file = join(root, ".env");
+  try {
+    return { file, text: readFileSync(file, "utf8") };
+  } catch {
+    return null;
+  }
+}
+
+/** Rewrite `key`'s one line of the `.env` to `value`, in place (mode kept,
+ * renamed over) — nothing else in the file changes. */
+function rewriteComposeEnvLine(
+  root: string,
+  env: { file: string; text: string },
+  key: string,
+  value: string,
+): void {
+  const next = env.text.replace(new RegExp(`^${key}=.*$`, "m"), () => `${key}=${value}`);
+  const mode = statSync(env.file).mode & 0o7777;
+  const tmp = join(root, ".env.qcr-migrate.tmp");
+  writeFileSync(tmp, next, { mode });
+  chmodSync(tmp, mode);
+  renameSync(tmp, env.file);
+}
+
+/** The `.env` at `root` when its `QCR_SECRETS_DIR` names the legacy dir. */
+function legacySecretsMount(
+  root: string,
+  env: InstallEnv,
+): { file: string; text: string; value: string } | null {
+  const found = composeEnvFile(root);
+  if (found === null) return null;
+  const value = composeEnvValue(found.text, "QCR_SECRETS_DIR");
+  if (value === null || value === "" || !isLegacySecretsSpelling(value, env)) return null;
+  return { ...found, value };
+}
+
 export type ComposeEnvRepoint =
   | { kind: "none" }
   | { kind: "repointed"; file: string; from: string; to: string }
   /** The legacy dir still holds files the home lacks (migrate moved nothing,
    * or not everything) or holds with different bytes (a conflict migrate
    * refused): the working mount is kept. */
-  | { kind: "held"; file: string; from: string; to: string; missing: string[]; differ: string[] };
+  | { kind: "held"; file: string; from: string; to: string; missing: string[]; differ: string[] }
+  /** The home's path is one Compose would not read literally
+   * (`composeReadsLiterally`): the line is never written with it. */
+  | { kind: "unliteral"; file: string; from: string; to: string };
 
 export function repointComposeSecrets(opts: { root: string; env?: InstallEnv }): ComposeEnvRepoint {
   const env = opts.env ?? process.env;
-  const file = join(opts.root, ".env");
-  let text: string;
-  try {
-    text = readFileSync(file, "utf8");
-  } catch {
-    return { kind: "none" };
-  }
-  const line = /^QCR_SECRETS_DIR=(.*)$/m.exec(text);
-  if (!line) return { kind: "none" };
-  const value = (line[1] ?? "").trim().replace(/^(["'])(.*)\1$/, "$2");
-  if (value === "" || !isLegacySecretsSpelling(value, env)) return { kind: "none" };
+  const mount = legacySecretsMount(opts.root, env);
+  if (mount === null) return { kind: "none" };
+  const { file, value } = mount;
   const to = secretsHome(env);
   if (!existsSync(to)) return { kind: "none" };
+  if (!composeReadsLiterally(to)) return { kind: "unliteral", file, from: value, to };
   // Repoint only onto a home that holds everything the mounted dir still
   // does, byte for byte — never swap a working mount for an empty, partial or
   // different one (a conflict migrate refused leaves the running copy in the
@@ -1138,12 +1213,7 @@ export function repointComposeSecrets(opts: { root: string; env?: InstallEnv }):
   );
   if (missing.length > 0 || differ.length > 0)
     return { kind: "held", file, from: value, to, missing, differ };
-  const next = text.replace(/^QCR_SECRETS_DIR=.*$/m, `QCR_SECRETS_DIR=${to}`);
-  const mode = statSync(file).mode & 0o7777;
-  const tmp = join(opts.root, ".env.qcr-migrate.tmp");
-  writeFileSync(tmp, next, { mode });
-  chmodSync(tmp, mode);
-  renameSync(tmp, file);
+  rewriteComposeEnvLine(opts.root, mount, "QCR_SECRETS_DIR", to);
   return { kind: "repointed", file, from: value, to };
 }
 
@@ -1173,6 +1243,11 @@ function standsIn(a: string, b: string, depth = 0): boolean {
 }
 
 export function composeRepointReport(r: ComposeEnvRepoint): string[] {
+  if (r.kind === "unliteral")
+    return [
+      `secrets: ${r.file} still mounts ${r.from} (QCR_SECRETS_DIR) — left as is: ${r.to} cannot be written there (${UNLITERAL_WHY}); ` +
+        "put the install's config home on a path without them, then re-run migrate",
+    ];
   if (r.kind === "held") {
     const why = [
       ...(r.missing.length > 0 ? [`${r.to} lacks ${r.missing.join(", ")}`] : []),

@@ -1463,6 +1463,37 @@ describe("migrate repoints the compose .env", () => {
     expect(repointComposeSecrets({ root, env }).kind).toBe("repointed");
   });
 
+  // Compose expands `$VAR` in an unquoted .env value, so a secrets home whose
+  // path holds one cannot be written as the mount: with TEAM unset,
+  // `/srv/$TEAM/…` mounts `/srv//…`. Bring-up refuses such a path before it
+  // writes; migrate refuses it before it moves a credential out of the dir
+  // the stack mounts.
+  // MUTATION: drop the literal-path check from migrateSecrets — the secrets
+  // move out of the mounted dir and the .env gets the `$` path.
+  it("refuses, before moving anything, a secrets home Compose would not read literally", async () => {
+    const { cmdInstall } = await import("../src/cli.js");
+    const teamEnv: InstallEnv = { ...env, XDG_CONFIG_HOME: join(dir, "srv", "$TEAM") };
+    mkdirSync(legacy(), { recursive: true });
+    writeFileSync(join(legacy(), "app.pem"), "PEM\n", { mode: 0o600 });
+    const envFile = join(root, ".env");
+    writeFileSync(envFile, `QCR_SECRETS_DIR=${legacy()}\n`);
+    const out: string[] = [];
+    expect(cmdInstall(["migrate"], { root, env: teamEnv, log: (l) => out.push(l) })).toBe(1);
+    expect(readFileSync(join(legacy(), "app.pem"), "utf8")).toBe("PEM\n");
+    expect(existsSync(join(secretsHome(teamEnv), "app.pem"))).toBe(false);
+    expect(readFileSync(envFile, "utf8")).toBe(`QCR_SECRETS_DIR=${legacy()}\n`);
+    expect(out.join("\n")).toMatch(/Compose/);
+    expect(out.join("\n")).not.toMatch(/docker compose up -d/);
+    // Without a stack mounting the legacy dir, there is no .env to break.
+    rmSync(envFile);
+    expect(migrateSecrets({ env: teamEnv, root }).kind).toBe("done");
+    expect(readFileSync(join(secretsHome(teamEnv), "app.pem"), "utf8")).toBe("PEM\n");
+    // And the .env line is never written with the `$` path, whatever reaches it.
+    writeFileSync(envFile, `QCR_SECRETS_DIR=${legacy()}\n`);
+    expect(repointComposeSecrets({ root, env: teamEnv }).kind).toBe("unliteral");
+    expect(readFileSync(envFile, "utf8")).toBe(`QCR_SECRETS_DIR=${legacy()}\n`);
+  });
+
   it("leaves the line while the home does not exist yet (nothing was moved)", () => {
     const envFile = join(root, ".env");
     mkdirSync(root, { recursive: true });

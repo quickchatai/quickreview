@@ -1588,7 +1588,7 @@ export function cmdInstall(
       // holds another back, and the exit code fails if any of them refused.
       const config = migrateReport(migrateConfig({ root, env }));
       const profiles = profileMigrateReport(migrateProfiles({ root, env }));
-      const secrets = secretsMigrateReport(migrateSecrets({ env }));
+      const secrets = secretsMigrateReport(migrateSecrets({ env, root }));
       const compose = composeRepointReport(repointComposeSecrets({ root, env }));
       for (const line of [...config.lines, ...profiles.lines, ...secrets.lines, ...compose])
         log(line);
