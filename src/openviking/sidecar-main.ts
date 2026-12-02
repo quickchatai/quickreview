@@ -13,7 +13,14 @@ const log = (msg: string, extra?: unknown): void => {
 };
 
 const cfg = loadConfig().openviking;
-if (!cfg.enabled) {
+if (process.env.QCR_OPENVIKING_BOOT_DISABLED === "1") {
+  // The entrypoint's state migration did not complete: the same refusal the
+  // daemon applies (src/wire.ts) — never serve a half-migrated store.
+  log(
+    "openviking: state migration is incomplete; the sidecar idles, original files were retained — correct storage and restart",
+  );
+  setInterval(() => undefined, 1 << 30);
+} else if (!cfg.enabled) {
   log("openviking: memory is disabled in config.toml — the sidecar idles");
   setInterval(() => undefined, 1 << 30);
 } else {

@@ -145,11 +145,13 @@ if [[ "$BOOT_OK" == 1 && -e "$HOME/.openviking" && ! -L "$HOME/.openviking" ]]; 
     :
   else
     BOOT_OK=0
+    export QCR_OPENVIKING_BOOT_DISABLED=1
     echo "openviking: migration failed; original memory retained, boot steps skipped" >&2
   fi
 fi
 if [[ "$BOOT_OK" == 1 ]] && ! { [[ -L "$HOME/.openviking" ]] || ln -sfn "$OV_HOME" "$HOME/.openviking"; }; then
   BOOT_OK=0
+  export QCR_OPENVIKING_BOOT_DISABLED=1
   echo "openviking: state link failed; boot steps skipped" >&2
 fi
 

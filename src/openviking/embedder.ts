@@ -35,6 +35,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { spawn as nodeSpawn } from "node:child_process";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { LOCAL_EMBEDDING, localEmbedderBaseUrl, type OpenVikingConfig } from "../config.js";
 import type { ServingAnswer } from "../memory/health.js";
 import type { FetchLike } from "./health.js";

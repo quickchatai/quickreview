@@ -402,6 +402,56 @@ export interface OpenVikingStoreOptions {
 
 const DEFAULT_READ_CONCURRENCY = 8;
 const DEFAULT_CACHE_TTL_MS = 15_000;
+
+/** The TTL + generation + single-flight policy both store sweeps share: a
+ * value stored within the TTL is served; a computation started under the
+ * current generation is joined rather than doubled; `clear()` forgets the
+ * value (the store bumps its generation beside it, so an older run neither
+ * fills the cache nor serves a later reader). */
+class TtlSingleFlight<T> {
+  private entry: { at: number; value: T } | null = null;
+  private flight: { gen: number; run: Promise<T> } | null = null;
+
+  constructor(
+    private readonly nowMs: () => number,
+    private readonly ttlMs: () => number,
+    private readonly generation: () => number,
+  ) {}
+
+  /** The stored value while it is younger than the TTL, else null. */
+  fresh(): T | null {
+    return this.entry !== null && this.nowMs() - this.entry.at < this.ttlMs()
+      ? this.entry.value
+      : null;
+  }
+
+  /** Is a computation under the current generation running? */
+  inFlight(): boolean {
+    return this.flight !== null && this.flight.gen === this.generation();
+  }
+
+  store(value: T): void {
+    this.entry = { at: this.nowMs(), value };
+  }
+
+  clear(): void {
+    this.entry = null;
+  }
+
+  /** The fresh value, the running computation, or a new one from `start`. */
+  get(start: (gen: number) => Promise<T>): Promise<T> {
+    const fresh = this.fresh();
+    if (fresh !== null) return Promise.resolve(fresh);
+    if (this.flight && this.flight.gen === this.generation()) return this.flight.run;
+    const gen = this.generation();
+    const run: Promise<T> = start(gen).finally(() => {
+      if (this.flight?.run === run) this.flight = null;
+    });
+    this.flight = { gen, run };
+    return run;
+  }
+}
+
 /** One full re-read an hour per store: the incremental sweeps in between
  * read only what changed. */
 export const DEFAULT_FULL_REFRESH_MS = 60 * 60_000;
@@ -440,12 +490,18 @@ export class OpenVikingStore implements MemoryStore {
    * `unknown` without one). Null until a sweep was adopted. */
   private listedByArea: { counts: Map<string, number>; unknown: Set<string> } | null = null;
 
-  private cache: { at: number; run: SweepRun } | null = null;
-  private inFlight: { gen: number; run: Promise<SweepRun> } | null = null;
+  private readonly sweepCache = new TtlSingleFlight<SweepRun>(
+    () => this.now().getTime(),
+    () => this.cacheTtlMs,
+    () => this.generation,
+  );
   /** The pinned area's own cache — same TTL and generation
-   * rules as the sweep's. */
-  private pinnedCache: { at: number; gen: number; sweep: PinnedSweep } | null = null;
-  private pinnedInFlight: { gen: number; run: Promise<PinnedSweep> } | null = null;
+   * rules as the sweep's (one shared policy, `TtlSingleFlight`). */
+  private readonly pinnedCache = new TtlSingleFlight<PinnedSweep>(
+    () => this.now().getTime(),
+    () => this.cacheTtlMs,
+    () => this.generation,
+  );
   /** Bumped by every write: a sweep started before it may have read the old
    * bytes, so it neither fills the cache nor serves a later reader. */
   private generation = 0;
@@ -532,8 +588,8 @@ export class OpenVikingStore implements MemoryStore {
    * what says which files changed; a write through THIS store also forgets
    * the file it wrote, so even a same-size edit inside one clock tick is read. */
   invalidate(): void {
-    this.cache = null;
-    this.pinnedCache = null;
+    this.sweepCache.clear();
+    this.pinnedCache.clear();
     this.generation += 1;
   }
 
@@ -579,6 +635,20 @@ export class OpenVikingStore implements MemoryStore {
     this.ensuredRoots.add(dir);
     this.log(`openviking: created the memory root ${dir}`);
     return true;
+  }
+
+  /** `batchWrite`, with the missing-area retry every write path shares: a
+   * NOT_FOUND on the request's root makes the area (`madeMissingArea`, once per
+   * store instance) and sends the same request again, once. Any other answer,
+   * and a failed mkdir, is returned as the server gave it. */
+  private async batchWriteMakingArea(
+    req: Parameters<OpenVikingClient["batchWrite"]>[0],
+  ): ReturnType<OpenVikingClient["batchWrite"]> {
+    const res = await this.client.batchWrite(req);
+    if (!res.ok && (await this.madeMissingArea(res.code, req.root_uri))) {
+      return this.client.batchWrite(req);
+    }
+    return res;
   }
 
   /**
@@ -636,24 +706,15 @@ export class OpenVikingStore implements MemoryStore {
    * sessions' recall reads) fresh, through this, off its critical path.
    */
   private refreshInBackground(): void {
-    if (this.inFlight && this.inFlight.gen === this.generation) return;
-    if (this.cache && this.now().getTime() - this.cache.at < this.cacheTtlMs) return;
+    if (this.sweepCache.inFlight() || this.sweepCache.fresh() !== null) return;
     void this.sweepRun().catch(() => {
       /* total by construction; a sweep that failed is retried next time */
     });
   }
 
   private async sweepRun(): Promise<SweepRun> {
-    const fresh = this.cache && this.now().getTime() - this.cache.at < this.cacheTtlMs;
-    if (fresh && this.cache) return this.cache.run;
     // One sweep at a time: the round path and the TUI poll can both land here.
-    if (this.inFlight && this.inFlight.gen === this.generation) return this.inFlight.run;
-    const gen = this.generation;
-    const run = this.runSweep(gen).finally(() => {
-      if (this.inFlight?.run === run) this.inFlight = null;
-    });
-    this.inFlight = { gen, run };
-    return run;
+    return this.sweepCache.get((gen) => this.runSweep(gen));
   }
 
   /**
@@ -787,7 +848,7 @@ export class OpenVikingStore implements MemoryStore {
     const run: SweepRun = { sweep: { entries, unread, retired: retiredEntries }, retired };
     this.stats = { full, listed: files.length, reread, reused };
     if (gen === this.generation) {
-      this.cache = { at: this.now().getTime(), run };
+      this.sweepCache.store(run);
       this.setKnownRetired([...retired]);
     }
     return run;
@@ -883,23 +944,11 @@ export class OpenVikingStore implements MemoryStore {
    * install's healthy answer. Retired entries are left out.
    */
   async pinnedSweep(): Promise<PinnedSweep> {
-    const fresh =
-      this.pinnedCache &&
-      this.pinnedCache.gen === this.generation &&
-      this.now().getTime() - this.pinnedCache.at < this.cacheTtlMs;
-    if (fresh && this.pinnedCache) return this.pinnedCache.sweep;
-    if (this.pinnedInFlight && this.pinnedInFlight.gen === this.generation)
-      return this.pinnedInFlight.run;
-    const gen = this.generation;
-    const run = this.readPinnedArea().then((sweep) => {
-      if (gen === this.generation) this.pinnedCache = { at: this.now().getTime(), gen, sweep };
+    return this.pinnedCache.get(async (gen) => {
+      const sweep = await this.readPinnedArea();
+      if (gen === this.generation) this.pinnedCache.store(sweep);
       return sweep;
     });
-    const tracked = run.finally(() => {
-      if (this.pinnedInFlight?.run === tracked) this.pinnedInFlight = null;
-    });
-    this.pinnedInFlight = { gen, run: tracked };
-    return tracked;
   }
 
   private async readPinnedArea(): Promise<PinnedSweep> {
@@ -1101,13 +1150,12 @@ export class OpenVikingStore implements MemoryStore {
     const dir = `${this.root}/${category}`;
     const ts = tsFromModTime(this.now().toISOString());
     const stamp = stampOf(ts);
-    let mkdirTried = false;
     for (let attempt = 0; attempt < 4; attempt += 1) {
       const suffix = createHash("sha256").update(`${body}#${attempt}`).digest("hex").slice(0, 8);
       const id =
         name !== undefined ? `${category}/${name}.md` : `${category}/${stamp}-${suffix}.md`;
       const uri = this.uriOf(id);
-      const res = await this.client.batchWrite({
+      const res = await this.batchWriteMakingArea({
         root_uri: dir,
         operations: [{ uri, content: body, precondition: { kind: "create_if_absent" } }],
         // The bytes are durable without waiting; only searchability lags, and
@@ -1153,14 +1201,6 @@ export class OpenVikingStore implements MemoryStore {
           ok: false,
           message: `memory write failed: the server accepted the batch without writing ${id}`,
         };
-      // A missing area is made here, once, and the loop retries — the
-      // alternative is a bootstrap step that a restart or a new category
-      // silently outlives. One attempt per call: a failed mkdir falls through
-      // to the refusal below.
-      if (!mkdirTried && res.code === "NOT_FOUND") {
-        mkdirTried = true;
-        if (await this.madeMissingArea(res.code, dir)) continue;
-      }
       if (!res.conflict) return { ok: false, message: `memory write failed: ${res.message}` };
       if (name !== undefined) {
         this.forget(id); // An external writer won; the cached destination may predate it.
@@ -1209,17 +1249,11 @@ export class OpenVikingStore implements MemoryStore {
     const dir = `${this.root}/${EXPERIENCES_AREA}/.import-identities`;
     const uri = `${dir}/${createHash("sha256").update(identity).digest("hex")}.json`;
     const content = JSON.stringify({ identity, category, name });
-    let result = await this.client.batchWrite({
+    const result = await this.batchWriteMakingArea({
       root_uri: dir,
       operations: [{ uri, content, precondition: { kind: "create_if_absent" } }],
       wait: false,
     });
-    if (!result.ok && result.code === "NOT_FOUND" && (await this.madeMissingArea(result.code, dir)))
-      result = await this.client.batchWrite({
-        root_uri: dir,
-        operations: [{ uri, content, precondition: { kind: "create_if_absent" } }],
-        wait: false,
-      });
     if (result.ok && !batchWriteLanded(result.result, uri))
       return { ok: false, message: "memory identity claim was not confirmed" };
     if (!result.ok && !result.conflict)
@@ -1437,19 +1471,13 @@ export class OpenVikingStore implements MemoryStore {
     const dir = parentOf(uri);
     let precondition: BatchWritePrecondition = { kind: "create_if_absent" };
     for (let attempt = 0; attempt < 3; attempt += 1) {
-      const res = await this.client.batchWrite({
+      const res = await this.batchWriteMakingArea({
         root_uri: dir,
         operations: [{ uri, content, precondition }],
         wait: false,
       });
       if (res.ok && batchWriteLanded(res.result, uri))
         return { ok: true, wrote: !res.result.unchanged.includes(uri) };
-      if (
-        !res.ok &&
-        precondition.kind === "create_if_absent" &&
-        (await this.madeMissingArea(res.code, dir))
-      )
-        continue;
       if (!res.ok && res.conflict && precondition.kind === "create_if_absent") {
         const there = await this.client.readContent(uri);
         if (there.ok && isMovedStub(there.result)) {
@@ -1934,8 +1962,8 @@ export class OpenVikingStore implements MemoryStore {
     landed: Set<string>;
     unchanged: Set<string>;
   }> {
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      const res = await this.client.batchWrite({ root_uri: root, operations, wait: false });
+    {
+      const res = await this.batchWriteMakingArea({ root_uri: root, operations, wait: false });
       if (res.ok) {
         const landed = new Set(
           operations.map((o) => o.uri).filter((uri) => batchWriteLanded(res.result, uri)),
@@ -1949,7 +1977,6 @@ export class OpenVikingStore implements MemoryStore {
           unchanged: new Set([...landed].filter((uri) => res.result.unchanged.includes(uri))),
         };
       }
-      if (attempt === 0 && (await this.madeMissingArea(res.code, root))) continue;
       return {
         ok: false,
         refused: provenUnwritten(res),

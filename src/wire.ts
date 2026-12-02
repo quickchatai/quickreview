@@ -108,7 +108,6 @@ import { operatorDir, operatorStateDir, placeDaemonState } from "./homes.js";
 import { homeProfileLookup } from "./install.js";
 import { hostFacts, type HostFacts, type RunHostStatus } from "./runhost.js";
 import {
-  EMBEDDER_GATE_MAX_WAIT_MS,
   LocalEmbedderSupervisor,
   OpenVikingClient,
   OpenVikingSupervisor,
@@ -141,6 +140,7 @@ import {
   type MemoryStatus,
 } from "./memory/health.js";
 import { credentialProbe } from "./openviking/probe.js";
+import { startOpenVikingPair } from "./openviking/stack.js";
 import {
   provisionReportPath,
   raiseProvisionWake,
@@ -1275,48 +1275,44 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
       // The local English embedder starts before it — the server's /ready
       // probes it — and the server's first start waits for it
       // to serve, bounded (EMBEDDER_GATE_MAX_WAIT_MS). Neither is awaited here.
-      localEmbedder = new LocalEmbedderSupervisor({ cfg: cfg.openviking, repoRoot: root, log });
-      localEmbedder.start();
-      const embedderForGate = localEmbedder;
-      openviking = new OpenVikingSupervisor({
+      const pair = startOpenVikingPair({
         cfg: cfg.openviking,
+        repoRoot: root,
         log,
-        startGate: {
-          open: () => embedderForGate.gateOpen(),
-          maxWaitMs: EMBEDDER_GATE_MAX_WAIT_MS,
-          what: "the local embedder",
-        },
-        // A running server that stopped answering is restarted; each one is a
-        // durable anomaly row (quiet: memory health carries the loud side).
-        onLivenessRestart: (detail) => {
-          try {
-            d.store.logAnomaly("openviking_liveness_restart", null, null, detail);
-          } catch (err) {
-            log("openviking: liveness restart anomaly not recorded", err);
-          }
-        },
-        // The reviewer's memory root does not exist on a fresh server until
-        // something creates it. The TUI does this for the companion's sake;
-        // the daemon does it here for its own, each time the server comes up,
-        // so the round path's first sweep lists a real (empty) tree instead
-        // of leaning on how the server spells a missing one.
-        onReady: () => {
-          // Memory health re-measures at once rather than at its next tick:
-          // a server that just came up should read healthy (or say why not)
-          // in seconds, not minutes.
-          void memoryHealth?.probeNow();
-          const store = memoryStore;
-          if (!store?.ensureWritable) return;
-          void store.ensureWritable().then(
-            (res) =>
-              log(
-                `openviking ready: memory root ${res.ok ? "ready" : "NOT ready"} — ${res.message}`,
-              ),
-            (err) => log("openviking ready: memory root check failed", err),
-          );
+        server: {
+          // A running server that stopped answering is restarted; each one is a
+          // durable anomaly row (quiet: memory health carries the loud side).
+          onLivenessRestart: (detail) => {
+            try {
+              d.store.logAnomaly("openviking_liveness_restart", null, null, detail);
+            } catch (err) {
+              log("openviking: liveness restart anomaly not recorded", err);
+            }
+          },
+          // The reviewer's memory root does not exist on a fresh server until
+          // something creates it. The TUI does this for the companion's sake;
+          // the daemon does it here for its own, each time the server comes up,
+          // so the round path's first sweep lists a real (empty) tree instead
+          // of leaning on how the server spells a missing one.
+          onReady: () => {
+            // Memory health re-measures at once rather than at its next tick:
+            // a server that just came up should read healthy (or say why not)
+            // in seconds, not minutes.
+            void memoryHealth?.probeNow();
+            const store = memoryStore;
+            if (!store?.ensureWritable) return;
+            void store.ensureWritable().then(
+              (res) =>
+                log(
+                  `openviking ready: memory root ${res.ok ? "ready" : "NOT ready"} — ${res.message}`,
+                ),
+              (err) => log("openviking ready: memory root check failed", err),
+            );
+          },
         },
       });
-      openviking.start();
+      localEmbedder = pair.embedder;
+      openviking = pair.server;
       const supervisor = openviking;
       // Under the memory sidecar (endpoint = remote) the store, its journal
       // and the re-embed migration live in the sidecar, which runs its own
