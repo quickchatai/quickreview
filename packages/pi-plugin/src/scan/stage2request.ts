@@ -36,6 +36,7 @@
 import { join } from "node:path";
 import { hardStopWords } from "../pricing.js";
 import { readTextIfPresent, writeAtomic } from "./channelfs.js";
+import { newRequestId } from "./scanreport.js";
 import type { ScanDepth } from "../reviewconfig.js";
 import type { RowPrice, Stage2Floor, Stage2Row, Stage2RowRequest } from "./stage2.js";
 
@@ -252,7 +253,7 @@ export function requestStage2Start(
   const kept = keptRows(p.rows, keep);
   if (!kept.ok) return kept;
   const request: Stage2StartRequest = {
-    id: `${now.toISOString()}-${Math.random().toString(36).slice(2, 8)}`,
+    id: newRequestId(now),
     key,
     at: now.toISOString(),
     by: "tui",
