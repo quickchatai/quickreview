@@ -495,6 +495,13 @@ function registerInjectBridge(pi: ExtensionAPI, config: InjectBridgeConfig): voi
         const name = String(filename);
         if (name.endsWith(".md")) drain();
       });
+      // An asynchronous watcher error (the dir removed or unreadable after
+      // registration) is an `error` event: unhandled, it would end the process.
+      watcher.on("error", (error) => {
+        watcher?.close();
+        watcher = undefined;
+        if (!closed && !bridgeFailed) failBridge("watch_error", String(error));
+      });
       stage = "initial_drain";
       drain(); // anything dropped before or during watch registration
       if (bridgeFailed) return;
