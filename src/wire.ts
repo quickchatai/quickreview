@@ -127,6 +127,7 @@ import {
   provisionReportPath,
   raiseProvisionWake,
   readProvisionReport,
+  acknowledgeProvisionReport,
 } from "./openviking/provisionreport.js";
 import { countedGapSink } from "./openviking/gapsink.js";
 import { recoverPrForOperator } from "./operator-recovery.js";
@@ -1541,6 +1542,7 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
         const prov = readProvisionReport(provisionReportPath(root));
         memoryHealth.setProvision(prov);
         raiseProvisionWake(d.store, prov);
+        acknowledgeProvisionReport(root, prov);
         memoryHealth.start();
 
         // The backfill pump. It writes owed [feedback] signals through the

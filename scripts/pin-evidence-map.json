@@ -93,8 +93,11 @@
       "signal": {
         "source": "session-jsonl",
         "kind": "jsonl",
-        "where": [{ "path": "message.usage.cacheRead", "gt": 0 }],
-        "says": "a request read from the provider cache under the session's own id"
+        "where": [
+          { "path": "message.role", "equals": "assistant" },
+          { "path": "message.usage.cacheRead", "gt": 0 }
+        ],
+        "says": "an assistant turn read from the provider cache; the line carries no cache key, so this shows caching works for the session, not which id keyed it — confirm the id in the session's own request log"
       }
     },
     {
@@ -104,8 +107,11 @@
       "signal": {
         "source": "session-jsonl",
         "kind": "jsonl",
-        "where": [{ "path": "message.usage.cacheRead", "gt": 0 }],
-        "says": "a lens request after the group's warm-up read from the cache"
+        "where": [
+          { "path": "message.role", "equals": "assistant" },
+          { "path": "message.usage.cacheRead", "gt": 0 }
+        ],
+        "says": "an assistant turn read from the provider cache; the line does not say it was a lens turn after the group's warm-up, so read it from a lens session's file"
       }
     },
     {

@@ -145,17 +145,17 @@ export const DEFAULTS = {
 
 // ---- the embedder record -------------------------------------------------------
 
-// The shapes below are JSDoc-typed so `allowJs` callers (src/openviking/
-// reembed.ts declares the same contract structurally; the tests drive this
-// real module through it) see the literal unions rather than `string`.
-/** @typedef {{ provider: string, model: string, dimension: number }} Embedder */
-/** @typedef {"pending" | "failed" | "completed" | "operator"} NamespaceState */
-/** @typedef {{ state: NamespaceState, at?: string, attempts?: number, detail?: string, task_id?: string, scanned_records?: number, rebuilt_records?: number, failed_records?: number, unsupported_records?: number, settled_by?: string }} NamespaceRow */
-/** @typedef {{ state: "none" | "pending" | "failed" | "completed" | "unreadable", embedder?: Embedder, previous?: Embedder | null, reset_at?: string, moved_to?: string, awaiting_operator?: string[], namespaces?: Record<string, NamespaceRow> }} JournalStatus */
-/** @typedef {{ scanned_records: number, rebuilt_records: number, failed_records: number, unsupported_records: number }} ReindexCounts */
-/** @typedef {{ uri: string, detail?: string, task_id?: string } & (({ status: "completed" } & ReindexCounts) | ({ status: "failed" | "busy" | "timeout" } & Partial<ReindexCounts>))} ReindexResult */
+// The journal and reindex shapes are declared ONCE, in TypeScript
+// (src/openviking/types.ts and src/openviking/reembed.ts); the typedefs below
+// only point at them, so a field or state added there is seen here.
+/** @typedef {import("../src/openviking/types.js").Embedder} Embedder */
+/** @typedef {import("../src/openviking/types.js").ReembedNamespace["state"]} NamespaceState */
+/** @typedef {import("../src/openviking/types.js").ReembedNamespace} NamespaceRow */
+/** @typedef {import("../src/openviking/types.js").ReembedJournalStatus} JournalStatus */
+/** @typedef {import("../src/openviking/reembed.js").ReindexCounts} ReindexCounts */
+/** @typedef {import("../src/openviking/reembed.js").ReindexOutcome} ReindexResult */
 /** @typedef {(line: string) => void} Log */
-/** @typedef {(url: string, init?: { method?: string, headers?: Record<string, string>, body?: string, signal?: AbortSignal }) => Promise<{ status: number, json?: () => Promise<unknown> }>} OvFetch */
+/** @typedef {import("../src/openviking/reembed.js").ReembedFetch} OvFetch */
 
 /** The embedder ov.conf configures, WITHOUT its credential: provider, model
  * and dimension — the three keys of the server's own compatibility check that
@@ -248,7 +248,8 @@ export function readJournal(home) {
   if (!existsSync(path)) return { journal: null, unreadable: false };
   try {
     const parsed = JSON.parse(readFileSync(path, "utf8"));
-    if (!parsed || typeof parsed !== "object" || typeof parsed.namespaces !== "object")
+    const ns = parsed?.namespaces;
+    if (!parsed || typeof parsed !== "object" || !ns || typeof ns !== "object" || Array.isArray(ns))
       return { journal: null, unreadable: true };
     return { journal: parsed, unreadable: false };
   } catch {

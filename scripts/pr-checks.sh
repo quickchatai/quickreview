@@ -243,6 +243,21 @@ for c in runs:
 latest = list(timed.values()) + list(untimed.values())
 current = set(id(c) for c in latest)
 passed = failed = pending = 0
+# One check's outcome, spelled as packages/pi-plugin/src/cigate.ts checkOutcome
+# spells it (same sets, same case folding): pending | success | inert | failed.
+# tests/pr-checks-why.test.ts holds the two together.
+UNFINISHED = {"queued", "in_progress", "waiting", "pending", "requested"}
+INERT = {"skipped", "neutral"}
+def outcome(c):
+    status = (c.get("status") or "").lower()
+    conclusion = (c.get("conclusion") or "").lower()
+    if status in UNFINISHED or (status != "completed" and conclusion == ""):
+        return "pending"
+    if conclusion == "success":
+        return "success"
+    if conclusion in INERT:
+        return "inert"
+    return "failed"
 for c in runs:
     concl = c.get("conclusion")
     state = f"{c['status']}/{concl or '-'}"
@@ -255,9 +270,10 @@ for c in runs:
     print(f"{c['name']}: {state}  {c.get('html_url') or '-'}{tag}")
     if dropped:
         continue
-    if c["status"] != "completed":
+    res = outcome(c)
+    if res == "pending":
         pending += 1
-    elif concl in ("success", "neutral", "skipped"):
+    elif res in ("success", "inert"):
         passed += 1
     else:
         failed += 1
@@ -291,7 +307,7 @@ elif failed:
 elif pending:
     print("CLASSIFIED: pending")
 else:
-    succeeded = any((c.get("conclusion") == "success") for c in latest) or any(
+    succeeded = any(outcome(c) == "success" for c in latest) or any(
         (s.get("state") == "success") for s in statuses
     )
     print("CLASSIFIED: green" if succeeded else "CLASSIFIED: red")

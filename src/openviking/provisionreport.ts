@@ -12,16 +12,42 @@
 // a recreated user is SURFACED, loudly, never repaired here.
 //
 // The report carries no key — the script never writes one anywhere.
-import { createHash } from "node:crypto";
-import { readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { readFileSync, statSync, writeFileSync } from "node:fs";
+import { loadScriptModule } from "./scriptmodule.js";
 import { MEMORY_WAKE, type ProvisionSummary } from "../memory/health.js";
 
 /** Where the script writes its report, relative to the sandbox root (the
  * script resolves the same path from its own location — see
  * `provisionReportPath` in `scripts/openviking-provision.mjs`). */
 export function provisionReportPath(root: string): string {
-  return join(root, "state", "openviking", "provision.json");
+  return reportModule().provisionReportPath(root);
+}
+
+/** Where the daemon leaves its receipt for the report it has read, so the
+ * next provisioning run knows what was never heard. */
+export function provisionAckPath(root: string): string {
+  return reportModule().provisionAckPath(provisionReportPath(root));
+}
+
+/** Record that the daemon has read (and, where due, woken on) this report.
+ * Total: a receipt that cannot be written costs only a repeated wake. */
+export function acknowledgeProvisionReport(root: string, s: ProvisionSummary): void {
+  if (s.id === undefined) return;
+  try {
+    writeFileSync(provisionAckPath(root), s.id);
+  } catch {
+    /* the next boot may repeat a wake; it never loses one */
+  }
+}
+
+interface ReportModule {
+  provisionReportPath(root: string): string;
+  provisionAckPath(reportPath: string): string;
+  provisionReportId(raw: string): string;
+}
+
+function reportModule(): ReportModule {
+  return loadScriptModule<ReportModule>("openviking-report.mjs");
 }
 
 function strings(v: unknown): string[] {
@@ -57,7 +83,7 @@ export function readProvisionReport(path: string): ProvisionSummary {
           errors: [String((err as Error).message ?? err)],
         };
   }
-  const id = `sha256:${createHash("sha256").update(raw).digest("hex").slice(0, 16)}`;
+  const id = reportModule().provisionReportId(raw);
   let body: Record<string, unknown>;
   try {
     const parsed: unknown = JSON.parse(raw);

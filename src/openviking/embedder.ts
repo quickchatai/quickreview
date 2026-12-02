@@ -40,6 +40,7 @@ import { LOCAL_EMBEDDING, localEmbedderBaseUrl, type OpenVikingConfig } from "..
 import type { ServingAnswer } from "../memory/health.js";
 import type { FetchLike } from "./health.js";
 import { ProcSampler } from "./proc.js";
+import { loadScriptModule } from "./scriptmodule.js";
 import {
   foldChildLines,
   restartDelayMs,
@@ -51,9 +52,8 @@ import {
 import type { LocalEmbedderStatus, OpenVikingStatus, ProcSample } from "./types.js";
 
 /** What the service is started with. The boot's provisioning step builds the
- * same argv from the same seven values (`embedderArgv` in
- * scripts/openviking-provision.mjs) — tests/openviking-embedder.test.ts holds
- * the two spellings together. */
+ * same argv from the same seven values through the same module
+ * (scripts/openviking-embedder-spec.mjs). */
 export interface LocalEmbedderSpec {
   python: string;
   script: string;
@@ -78,23 +78,19 @@ export function localEmbedderSpec(cfg: OpenVikingConfig, repoRoot: string): Loca
   };
 }
 
+interface EmbedderSpecModule {
+  embedderArgv(spec: LocalEmbedderSpec): string[];
+  embedderRequiredFiles(spec: LocalEmbedderSpec): Array<[string, string]>;
+  embedderMissingHint(what: string): string;
+}
+
+function embedderSpecModule(): EmbedderSpecModule {
+  return loadScriptModule<EmbedderSpecModule>("openviking-embedder-spec.mjs");
+}
+
 /** The service's argv after the interpreter — loopback, always. */
 export function localEmbedderArgv(spec: LocalEmbedderSpec): string[] {
-  return [
-    spec.script,
-    "--model-path",
-    spec.file,
-    "--model-name",
-    spec.model,
-    "--sha256",
-    spec.sha256,
-    "--host",
-    "127.0.0.1",
-    "--port",
-    String(spec.port),
-    "--threads",
-    String(spec.threads),
-  ];
+  return embedderSpecModule().embedderArgv(spec);
 }
 
 /**
@@ -304,18 +300,13 @@ export class LocalEmbedderSupervisor {
         this.log(`openviking: local embedder NOT started — ${off}`);
       return;
     }
-    for (const [what, path] of [
-      ["interpreter", this.spec.python],
-      ["service script", this.spec.script],
-      ["model file", this.spec.file],
-    ] as const) {
+    const specMod = embedderSpecModule();
+    for (const [what, path] of specMod.embedderRequiredFiles(this.spec)) {
       if (!this.exists(path)) {
         this.state = "unavailable";
         this.reason =
           `${what} not found: ${path}` +
-          (what === "model file"
-            ? " — the image carries it; this one predates it (scripts/deploy.sh rebuild)"
-            : "");
+          specMod.embedderMissingHint(what);
         this.log(
           `openviking: local embedder unavailable — ${this.reason} (memory search degrades)`,
         );
