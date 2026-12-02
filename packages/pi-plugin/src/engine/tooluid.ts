@@ -187,7 +187,7 @@ export const TOOL_UMASK = 0o002;
  * replaces itself with the shell on the command, so the command is still
  * `<shell> -c <command>` (one argument, the same $0) under the same pid, which
  * leads its process group. */
-const UMASK_THEN_RUN = `umask 002 && exec "$0" -c "$1"`;
+const UMASK_THEN_RUN = `umask ${TOOL_UMASK.toString(8).padStart(3, "0")} && exec "$0" -c "$1"`;
 
 /** Where setpriv is looked for: root-owned system dirs, never the model's PATH. */
 const SETPRIV_DIRS = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
