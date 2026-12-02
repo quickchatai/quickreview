@@ -582,7 +582,8 @@ describe("acceptProposal (local dirs, fake git)", () => {
         git: {
           run: (cmd, args) => {
             gitCalls.push([cmd, ...args]);
-            return Promise.resolve("");
+            // A deployment that tracks its config.toml (the commit path).
+            return Promise.resolve(args[0] === "ls-files" ? "config.toml\n" : "");
           },
         },
         repoRoot: root,
@@ -591,21 +592,22 @@ describe("acceptProposal (local dirs, fake git)", () => {
       "calibrate-mention",
     );
     expect(res.ok).toBe(true);
-    // --check, the shadow apply (post-image fences), the dirty-target status,
-    // the real apply, add, commit.
+    // --check, the shadow apply (post-image fences), whether the checkout
+    // tracks config.toml, the dirty-target status, the real apply, add, commit.
     expect(gitCalls.map((c) => c.slice(0, 2).join(" "))).toEqual([
       "git apply",
       "git apply",
+      "git ls-files",
       "git status",
       "git apply",
       "git add",
       "git commit",
     ]);
-    expect(gitCalls[4]).toContain("config.toml");
-    expect(gitCalls[4]).not.toContain("tests/fixtures/seed-manifest.json");
-    expect(gitCalls[5]!.join(" ")).toContain("config: accept 'calibrate-mention'");
+    expect(gitCalls[5]).toContain("config.toml");
+    expect(gitCalls[5]).not.toContain("tests/fixtures/seed-manifest.json");
+    expect(gitCalls[6]!.join(" ")).toContain("config: accept 'calibrate-mention'");
     // …and carries the register's key, so the change is listed and revertable.
-    const commit = gitCalls[5]!;
+    const commit = gitCalls[6]!;
     const messages = commit.flatMap((a, i) => (commit[i - 1] === "-m" ? [a] : []));
     expect(messageTrailers(messages.join("\n\n"))[TRAILER_RATIFIED]).toMatch(/calibrate-mention/);
     // config.toml is not a seed: the divergence registry is untouched.
@@ -925,6 +927,46 @@ describe("acceptProposal against a real scratch checkout (selfscan2)", () => {
     const res = await acceptProposal(deps(), "knob");
     expect(res.ok, res.message).toBe(true);
     expect(readFileSync(join(root, "config.toml"), "utf8")).toContain("x = 2");
+  });
+
+  // The public repo ignores /config.toml (an adopter's filled config is never
+  // committed), so a checkout config is usually untracked. `git add` refuses
+  // an ignored path — after `git apply` had already edited the live file, so
+  // the accept reported a failure over a changed config. An untracked config
+  // is applied in place, like the config home's, and nothing is committed.
+  // MUTATION: skip the ls-files question and always take the commit path —
+  // this fails.
+  it("an ignored, untracked checkout config is applied in place and not committed", async () => {
+    sh(["rm", "--cached", "-q", "config.toml"]);
+    writeFileSync(join(root, ".gitignore"), "state/\n/config.toml\n");
+    sh(["commit", "-q", "-am", "config is the adopter's"]);
+    propose(
+      "knob",
+      `--- a/config.toml\n+++ b/config.toml\n@@ -3,2 +3,2 @@\n [ops]\n-x = 1\n+x = 2\n`,
+    );
+    const res = await acceptProposal(deps(), "knob");
+    expect(res.ok, res.message).toBe(true);
+    expect(res.message).toMatch(/not committed/);
+    expect(readFileSync(join(root, "config.toml"), "utf8")).toBe(
+      "dry_run = true\n\n[ops]\nx = 2\n",
+    );
+    expect(sh(["log", "--format=%s"]).trim().split("\n")[0]).toBe("config is the adopter's");
+    expect(sh(["ls-files", "--", "config.toml"])).toBe("");
+    expect(existsSync(join(root, "state/rubric/knob"))).toBe(false);
+  });
+
+  it("a tracked checkout config is still applied and committed", async () => {
+    propose(
+      "knob",
+      `--- a/config.toml\n+++ b/config.toml\n@@ -3,2 +3,2 @@\n [ops]\n-x = 1\n+x = 2\n`,
+    );
+    const res = await acceptProposal(deps(), "knob");
+    expect(res.ok, res.message).toBe(true);
+    expect(sh(["show", "--name-only", "--format=%s", "HEAD"]).trim().split("\n")).toEqual([
+      "config: accept 'knob' — applied by the owner via TUI",
+      "",
+      "config.toml",
+    ]);
   });
 
   it("a binary section naming src/ only in its diff --git header is refused, nothing applied", async () => {

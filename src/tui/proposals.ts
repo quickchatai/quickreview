@@ -22,8 +22,12 @@
 // A second accepted kind sits alongside rubric proposals: config
 // proposals — same dirs, same surface, but changes.patch targets config.toml
 // (exactly that one file). Accept = apply + local commit (no ratification
-// bookkeeping: config is not a seed); the structural guard is that a config
-// patch may never touch `dry_run` (`configPatchViolation` — rule 1).
+// bookkeeping: config is not a seed) when the checkout tracks config.toml; a
+// config it does not track (the public repo ignores /config.toml) or the
+// install's config home is applied in place and never committed. The
+// structural guard is that a config patch may never touch `dry_run`
+// (`configPatchViolation` — rule 1), never deletes the file, and leaves a
+// config the daemon's loader takes (`postImageViolation`).
 //
 // Containment (the patch is LLM output; these are the walls):
 //   * targets — agents// prompts/ only (rubric) or config.toml alone
@@ -711,21 +715,38 @@ export async function acceptProposal(
     ok: false,
     message: "refused: a target changed while the patch was being judged — press A again",
   };
-  if (target.kind === "home") {
+  // A checkout config the repo does not track is the live file all the same,
+  // but it is never committed: the public repo ignores /config.toml (an
+  // adopter's filled config). Asked before anything is written — `git add`
+  // refuses an ignored path only after `git apply` has edited it.
+  let untracked = false;
+  if (kind === "config" && target.kind === "checkout") {
+    try {
+      untracked = (await deps.git.run("git", ["ls-files", "--", ...files])).trim() === "";
+    } catch (err) {
+      return {
+        ok: false,
+        message: `refused: cannot read whether the checkout tracks config.toml: ${String(err instanceof Error ? err.message : err).slice(0, 200)}`,
+      };
+    }
+  }
+  if (target.kind === "home" || untracked) {
+    const where = target.kind === "home" ? target.path : join(deps.repoRoot, "config.toml");
     if (!unchanged()) return changedSince;
-    // The config home is not this repo: applied in place, nothing to commit.
+    // The config home is not this repo, and an untracked config is not in
+    // it: applied in place, nothing to commit.
     try {
       await deps.git.run("git", [...applyArgs, "-"], patch);
     } catch (err) {
       return {
         ok: false,
-        message: `apply failed — ${target.path} may need manual attention: ${String(err instanceof Error ? err.message : err).slice(0, 200)}`,
+        message: `apply failed — ${where} may need manual attention: ${String(err instanceof Error ? err.message : err).slice(0, 200)}`,
       };
     }
     return finishAccept(
       deps.repoRoot,
       slug,
-      `accepted '${slug}': applied to ${target.path} (the install's config home — not committed)`,
+      `accepted '${slug}': applied to ${where} (${target.kind === "home" ? "the install's config home" : "untracked in this checkout"} — not committed)`,
     );
   }
   // The shared checkout is the companion's desk (rule 11): a target, or a
