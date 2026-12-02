@@ -71,7 +71,14 @@ import { ESCALATION_STEP_ID, escalationStep } from "../onboard/steps/escalation.
 import { GITHUB_ACCOUNT_STEP_ID, githubAccountStep } from "../onboard/steps/githubaccount.js";
 import { GO_LIVE_CONFIRMATION, GO_LIVE_STEP_ID, goLiveStep } from "../onboard/steps/golive.js";
 import { INGRESS_STEP_ID, isUp, readEnvKey, ingressStep } from "../onboard/steps/ingress.js";
-import { MEMORY_STEP_ID, memoryStep, waitsOnServer } from "../onboard/steps/memory.js";
+import { memberOf } from "../onboard/choices.js";
+import {
+  MEMORY_CHOICE_IDS,
+  MEMORY_CHOICE_KEY,
+  MEMORY_STEP_ID,
+  memoryStep,
+  waitsOnServer,
+} from "../onboard/steps/memory.js";
 import { MEMORY_KEYS_STEP_ID, memoryUserKeysStep } from "../onboard/steps/memorykeys.js";
 import { preflightStep } from "../onboard/steps/preflight.js";
 import {
@@ -81,7 +88,12 @@ import {
   proofRoundStep,
   type ProofRecord,
 } from "../onboard/steps/proof.js";
-import { TOPOLOGY_STEP_ID, topologyOf, topologyStep } from "../onboard/steps/topology.js";
+import {
+  TOPOLOGY_STEP_ID,
+  sshAliasOf,
+  topologyOf,
+  topologyStep,
+} from "../onboard/steps/topology.js";
 import { VERIFY_STACK_STEP_ID, verifyStackStep } from "../onboard/steps/verifyup.js";
 import {
   LOGIN_SHARE_STEP_ID,
@@ -353,6 +365,8 @@ export function switchOnInput(
     case INGRESS_STEP_ID:
       return { choice: "polling" };
     case MEMORY_STEP_ID:
+      // not offered: the answer on record stands (runSteps does not walk
+      // memory at all when there is none)
       return a.answers.memory === null
         ? {}
         : { choice: a.answers.memory ? "configure" : "declined" };
@@ -439,6 +453,27 @@ export async function runSteps<A extends ChecklistAdapters>(
     steps.push(line(id, `failed: ${why}`));
     return { ok: false, detail: `${title}: ${why}`, started };
   };
+  // Switch-on is this machine's: on a checklist that records the server
+  // route every step of this machine's is off its route, and a walk over
+  // them would say auto-review is on having started nothing here. Moving
+  // it back is the topology step's own act, with its own confirm.
+  const choices = r.checklist.choices();
+  if (topologyOf(choices) === "vm") {
+    const alias = sshAliasOf(choices);
+    return failed(
+      TOPOLOGY_STEP_ID,
+      "Where it runs",
+      `auto-review is set up to run on ${alias === "" ? "another server" : `the server ${alias}`}, not on this machine, so nothing was started here`,
+    );
+  }
+  // Memory not offered keeps the answer on record. With none, the person
+  // was never asked, and memory is left as it is: the memory steps' own
+  // default with nothing on record is a yes, which would set memory up
+  // unasked (its keys, and an engine that costs RAM).
+  const recorded = choices[MEMORY_CHOICE_KEY];
+  const memoryUnasked =
+    r.memory === null &&
+    (typeof recorded !== "string" || memberOf(MEMORY_CHOICE_IDS, recorded) === null);
   let memoryWaits = false;
   const phaseB = async (): Promise<Walked> => {
     memoryWaits = false;
@@ -456,6 +491,10 @@ export async function runSteps<A extends ChecklistAdapters>(
     }
     if (s.status === "disabled") {
       say(line(s.id, "not on this route"));
+      continue;
+    }
+    if (memoryUnasked && (s.id === MEMORY_STEP_ID || s.id === MEMORY_KEYS_STEP_ID)) {
+      say(line(s.id, "not offered, and no answer on record: left as it is"));
       continue;
     }
     // a memory answer given now runs even over a recorded one: a yes sets
