@@ -389,9 +389,12 @@ export function overrideReader(
  * run with no replacement returns at once, without reading the manifest.
  */
 export function assessOverrides(root: string, set: OverrideSet): Customisation {
-  const manifest = loadSeedManifest(root);
   const overrides: OverrideRecord[] = [];
-  for (const [path, w] of winners(set)) {
+  const all = winners(set);
+  if (![...all.keys()].some((path) => shipped(root, path)))
+    return { customised: false, overrides };
+  const manifest = loadSeedManifest(root);
+  for (const [path, w] of all) {
     if (!shipped(root, path)) continue;
     const mine = sha256(readFileSync(w.file));
     const seeded = manifest?.[path];

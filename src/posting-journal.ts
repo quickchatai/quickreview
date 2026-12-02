@@ -1,14 +1,13 @@
 // The posting journal: the daemon's own writer of a round's receipt and outbox
 // job, the TypeScript successor of scripts/posting-receipt.py (the script is deleted).
 //
-// The shell route records a round's posting in two files under
-// state/posting-receipts/: `pr-<n>-round-<k>.json` (the receipt, what the
-// verdict watcher proves a round's posting from) and
-// `pr-<n>-round-<k>.outbox.json` (the replayable job the outbox delivers if the
-// session dies mid-post). A post that reaches the daemon over IPC must leave
-// the SAME two files in the SAME shapes, because everything downstream
-// (`readPostingReceipt`, `readPostingJob`, the verdict watcher, the outbox, the
-// deferred retry) reads them and does not know which route wrote them.
+// A round's posting leaves two files under state/posting-receipts/:
+// `pr-<n>-round-<k>.json` (the receipt, what the verdict watcher proves a
+// round's posting from) and `pr-<n>-round-<k>.outbox.json` (the replayable job
+// the outbox delivers if the session dies mid-post). The session shims only hand
+// the daemon their result files, so this writer, reached over IPC, is the one
+// that writes them; every reader (`readPostingReceipt`, `readPostingJob`, the
+// verdict watcher, the outbox, the deferred retry) relies on those shapes.
 //
 // One hash: the receipt's and the job's `payload_sha256` are both the sha256 of
 // `JSON.stringify(payload)` (the job reader's own check), so a receipt always
