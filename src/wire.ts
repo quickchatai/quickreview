@@ -38,7 +38,7 @@ import { renderNoPacketSection } from "./learner/packet.js";
 import type { CurationReceipt } from "./learner/receipt.js";
 import { LessonLedger } from "./lessonledger.js";
 import { RoundLessonSelector, type RoundLessonHook } from "./lessonselect.js";
-import { lessonDeliveryStatus } from "./lessonshadow.js";
+import { lessonDeliveryStatus, lessonSelectorRuns } from "./lessonshadow.js";
 import { RoundMemoryActivity } from "./memory/roundactivity.js";
 import type { LessonDeliveryStatus } from "./memory/shadowstatus.js";
 import { lessonFindClient, openVikingLessonEngine } from "./openviking/lessonfind.js";
@@ -1453,7 +1453,7 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
       // (Built before the first agents build — the kill switch decides the
       // validator's lesson addendum; this keeps that same ledger.)
       lessonLedger = lessonLedger ?? new LessonLedger(d.store);
-      if (cfg.openviking.enabled && cfg.memory.delivery !== "off") {
+      if (lessonSelectorRuns(cfg)) {
         // Its own client — no health observer, no counted gap — so a find
         // the round's budget aborts never reads as memory failing (the
         // health window would otherwise call a slow-but-working server

@@ -41,6 +41,7 @@ import {
   bucketOf,
   lessonDeliveryStatus,
   lessonLabel,
+  lessonSelectorRuns,
   markRound,
   matchShadow,
   renderShadowReport,
@@ -61,7 +62,11 @@ import {
   type RoleSelection,
   type SelectedLesson,
 } from "../src/memory/selection.js";
-import { lessonDeliveryPhrase, type LessonDeliveryStatus } from "../src/memory/shadowstatus.js";
+import {
+  lessonDeliveryPhrase,
+  lessonTierLine,
+  type LessonDeliveryStatus,
+} from "../src/memory/shadowstatus.js";
 import { buildFindBody, OpenVikingClient, type HttpFetch } from "../src/openviking/client.js";
 import { lessonFindClient, openVikingLessonEngine } from "../src/openviking/lessonfind.js";
 import { OutcomeCapture } from "../src/outcomes.js";
@@ -1472,6 +1477,69 @@ describe("the shadow report over a fixture joined with fates", () => {
     expect(window()).toBe(0);
   });
 
+  // A P0 is never demoted, whatever a lesson says: the validator's license
+  // exempts it, so "would-demote" is the class tier less its P0s — in the
+  // report's headline and in the status tier line alike.
+  // MUTATION: label the whole class tier "would-demote" in renderShadowReport — this fails.
+  it("would-demote never counts a P0 the validator's license exempts", () => {
+    seed();
+    markRound(ledger, store, 100, 1);
+    clock = new Date("2026-10-07T10:00:00Z");
+    const r = shadowReport(ledger, { days: 7, mode: "shadow", now: () => clock });
+    expect(r.findings_by_tier.class).toMatchObject({ total: 6, exempt_p0: 1 });
+    expect(renderShadowReport(r)).toContain(
+      "marked: 7 mark(s) on 6 posted finding(s) — class tier 6 finding(s) (7 mark(s)): 5 would-demote, 1 P0 exempt; lens tier (evidence only) 0 finding(s) (0 mark(s))",
+    );
+    expect(lessonTierLine(lessonDeliveryStatus(ledger, "shadow", { now: () => clock }))).toBe(
+      "by tier: class 5 would-demote (harm 1, help 3, unknown 0) + 1 P0 exempt" +
+        " · lens 0 evidence only (harm 0, help 0, unknown 0)",
+    );
+  });
+
+  // Under `on` the report used to say lessons reach the review whatever
+  // stopped them. MUTATION: drop `r.delivering` from the `on` clause in
+  // renderShadowReport — this fails.
+  it("under `on` the report says lessons reach the review only while they do", () => {
+    seed();
+    markRound(ledger, store, 100, 1);
+    const report = (selecting?: boolean) =>
+      shadowReport(ledger, {
+        days: 7,
+        mode: "on",
+        now: () => clock,
+        ...(selecting === undefined ? {} : { selecting }),
+      });
+    const delivery = (selecting?: boolean) =>
+      renderShadowReport(report(selecting))
+        .split("\n")
+        .find((l) => l.startsWith("delivery:"))!;
+    expect(report().delivering).toBe(true);
+    expect(delivery()).toContain("(lessons reach the review;");
+
+    expect(report(false).delivering).toBe(false);
+    expect(delivery(false)).not.toContain("lessons reach the review");
+    expect(delivery(false)).toContain(
+      "(lessons do NOT reach the review now: memory is off, so nothing is selected",
+    );
+
+    ledger.apply({ action: "off" }, "test");
+    expect(report().delivering).toBe(false);
+    expect(delivery()).not.toContain("lessons reach the review");
+    expect(delivery()).toContain(
+      "(lessons do NOT reach the review now: the operator's kill switch is OFF",
+    );
+    // The status headline reads the same fact the report renders.
+    expect(lessonDeliveryStatus(ledger, "on", { now: () => clock }).delivering).toBe(false);
+
+    // `qcr lessons shadow-report` asks what the daemon's wiring asks: a
+    // selector runs only with memory on and delivery not off.
+    const cfgWith = (enabled: boolean, delivery: "off" | "shadow" | "on") =>
+      ({ openviking: { enabled }, memory: { delivery } }) as never;
+    expect(lessonSelectorRuns(cfgWith(true, "on"))).toBe(true);
+    expect(lessonSelectorRuns(cfgWith(false, "on"))).toBe(false);
+    expect(lessonSelectorRuns(cfgWith(true, "off"))).toBe(false);
+  });
+
   function candidate(id: number, source: string, cls: string, pr: number, at: string): void {
     store.db
       .prepare(
@@ -1651,8 +1719,8 @@ describe("the shadow report over a fixture joined with fates", () => {
     const s = lessonDeliveryStatus(ledger, "shadow", { now: () => clock });
     expect(s).toMatchObject({ rounds: 2, marks: 7, harm: 1, help: 3, unknown: 1 });
     expect(s.tiers).toEqual({
-      class: { marks: 7, harm: 1, help: 3, unknown: 1 },
-      lens: { marks: 0, harm: 0, help: 0, unknown: 0 },
+      class: { marks: 7, harm: 1, help: 3, unknown: 1, exempt_p0: 1 },
+      lens: { marks: 0, harm: 0, help: 0, unknown: 0, exempt_p0: 0 },
     });
   });
 
@@ -1707,7 +1775,7 @@ describe("the shadow report over a fixture joined with fates", () => {
     });
     expect(lessonDeliveryPhrase(s)).toBe(
       "; lessons shadow 7d: 1 rounds, 6 marked (harm 1, help 3, unknown 0)" +
-        " — by tier: class 6 would-demote (harm 1, help 3, unknown 0)" +
+        " — by tier: class 5 would-demote (harm 1, help 3, unknown 0) + 1 P0 exempt" +
         " · lens 0 evidence only (harm 0, help 0, unknown 0)",
     );
     // `on` delivers — unless there is nothing to select from.
@@ -1757,8 +1825,8 @@ describe("the [7] feedback tab's LESSONS line", () => {
     help: 2,
     unknown: 1,
     tiers: {
-      class: { marks: 1, harm: 0, help: 1, unknown: 0 },
-      lens: { marks: 3, harm: 1, help: 1, unknown: 1 },
+      class: { marks: 1, harm: 0, help: 1, unknown: 0, exempt_p0: 0 },
+      lens: { marks: 3, harm: 1, help: 1, unknown: 1, exempt_p0: 0 },
     },
     as_of: "2026-10-07T10:00:00.000Z",
   };

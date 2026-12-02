@@ -63,7 +63,7 @@
 // never the reviewer's own recheck reversals).
 //
 // Nothing here writes memory or GitHub, and nothing here is on a round's path.
-import type { MemoryDelivery } from "./config.js";
+import type { Config, MemoryDelivery } from "./config.js";
 import { globMatcherOrNothing } from "@quickchatai/pi-quickreview/src/glob.js";
 import { findingClass, lensIdsOf, tableExists } from "./learner/miner.js";
 import type {
@@ -290,6 +290,9 @@ export interface ShadowReport {
   since: string;
   until: string;
   mode: MemoryDelivery;
+  /** Whether lessons reach a prompt now: `on`, the operator's kill switch
+   * on, and a selector built (memory switched on). False under `shadow`. */
+  delivering: boolean;
   lessons_off: boolean;
   suppressed: number;
   /** False when the outcome capture's tables are missing (a fresh state.db):
@@ -397,6 +400,16 @@ export interface ReportOptions {
   days: number;
   mode: MemoryDelivery;
   now?: () => Date;
+  /** A selector is built (memory switched on): `lessonSelectorRuns`.
+   * Absent ⇒ assumed. */
+  selecting?: boolean;
+}
+
+/** Whether a round's lessons are selected at all: memory switched on and
+ * delivery not `off` — the condition the daemon builds its selector on
+ * (wire.ts), read the same way by `qcr lessons shadow-report`. */
+export function lessonSelectorRuns(cfg: Pick<Config, "openviking" | "memory">): boolean {
+  return cfg.openviking.enabled && cfg.memory.delivery !== "off";
 }
 
 /**
@@ -639,6 +652,9 @@ export function shadowReport(ledger: LessonLedger, opts: ReportOptions): ShadowR
     since,
     until: until.toISOString(),
     mode: opts.mode,
+    // Lessons reach a prompt only under `on`, with the kill switch on and
+    // something to select from.
+    delivering: opts.mode === "on" && !sw.lessons_off && opts.selecting !== false,
     lessons_off: sw.lessons_off,
     suppressed: sw.suppressed.length,
     outcomes_available: outcomesAvailable,
@@ -699,12 +715,24 @@ function tierLines(
   ];
 }
 
+/** The report's `delivery: on` clause: what the class tier means while
+ * lessons reach the review, and why they do not when they do not. */
+function deliveryClause(r: ShadowReport): string {
+  if (r.mode !== "on") return "";
+  if (r.delivering)
+    return " (lessons reach the review; the CLASS-tier marks below are the matches within the validator's license to demote — a selected lesson's lens, class and paths matched; whether the validator received it and what it did, its findings record says; the lens tier is outside that license)";
+  const why = r.lessons_off
+    ? "the operator's kill switch is OFF (qcr lessons on lifts it)"
+    : "memory is off, so nothing is selected";
+  return ` (lessons do NOT reach the review now: ${why}; the marks below are shadow evidence only)`;
+}
+
 /** What `qcr lessons shadow-report` prints. */
 export function renderShadowReport(r: ShadowReport): string {
   const out: string[] = [];
   out.push(
     `Lesson shadow report — the last ${r.days} day(s) (${r.since.slice(0, 16)}Z → ${r.until.slice(0, 16)}Z)`,
-    `delivery: ${r.mode}${r.mode === "on" ? " (lessons reach the review; the CLASS-tier marks below are the matches within the validator's license to demote — a selected lesson's lens, class and paths matched; whether the validator received it and what it did, its findings record says; the lens tier is outside that license)" : ""}; kill switch: ${r.lessons_off ? "LESSONS OFF" : "lessons on"}; ${r.suppressed} suppressed`,
+    `delivery: ${r.mode}${deliveryClause(r)}; kill switch: ${r.lessons_off ? "LESSONS OFF" : "lessons on"}; ${r.suppressed} suppressed`,
   );
   const rr = r.rounds;
   out.push(
@@ -721,9 +749,10 @@ export function renderShadowReport(r: ShadowReport): string {
   out.push(
     "",
     // The total holds lens-tier findings, which the validator's license
-    // never reaches: only the class tier is "would-demote".
+    // never reaches: only the class tier would demote, and of it never a P0.
     `marked: ${r.marks} mark(s) on ${r.findings.total} posted finding(s) — ` +
-      `class tier (would-demote) ${ft.class.total} finding(s) (${r.marks_by_tier.class} mark(s)), ` +
+      `class tier ${ft.class.total} finding(s) (${r.marks_by_tier.class} mark(s)): ` +
+      `${ft.class.total - ft.class.exempt_p0} would-demote, ${ft.class.exempt_p0} P0 exempt; ` +
       `lens tier (evidence only) ${ft.lens.total} finding(s) (${r.marks_by_tier.lens} mark(s))`,
     ...tierLines("  ", r.findings, ft),
     "  class = the lesson's lens, class and path all held — what the validator's lesson-shape license needs; lens = lens and path held, the class differs or the lesson names none (lens-level matching) — evidence only. A finding both tiers touched counts on the class tier.",
@@ -779,12 +808,15 @@ export function lessonDeliveryStatus(
 ): LessonDeliveryStatus {
   const days = opts.days ?? 7;
   const now = (opts.now ?? (() => new Date()))();
-  const r = shadowReport(ledger, { days, mode, now: () => now });
+  const r = shadowReport(ledger, {
+    days,
+    mode,
+    now: () => now,
+    ...(opts.selecting !== undefined ? { selecting: opts.selecting } : {}),
+  });
   return {
     delivery: mode,
-    // Lessons reach a prompt only under `on`, with the kill
-    // switch on and something to select from.
-    delivering: mode === "on" && !r.lessons_off && opts.selecting !== false,
+    delivering: r.delivering,
     lessons_off: r.lessons_off,
     suppressed: r.suppressed,
     window_days: days,
@@ -806,5 +838,6 @@ function tierCounts(b: BucketCounts & { total: number }): LessonTierCounts {
     harm: b.harm,
     help: helpOf(b),
     unknown: b.unknown,
+    exempt_p0: b.exempt_p0,
   };
 }

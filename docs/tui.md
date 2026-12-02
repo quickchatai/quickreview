@@ -246,13 +246,14 @@ dont-raise lesson marked, split into what humans then fixed (harm), refuted
 or set aside (help) and still unknown — and, on a second line, the same
 split by match tier: `class` (the lesson's class matched the
 finding's too — the would-demote tier, what the validator's license
-reaches) and `lens` (lens and path alone — evidence only), each finding on
-its strongest. It is the evidence to read before switching
+reaches, less the P0s it never demotes) and `lens` (lens and path alone —
+evidence only), each finding on its strongest. It is the evidence to read before switching
 delivery on; `qcr lessons shadow-report` has it per lesson, per lens and per
 tier. Honest-unknown: no status yet, a daemon that reports no memory or no
 lesson block, and a ledger the daemon could not read each say so — never a
 zero; a daemon that reports no tiers gets a second line that says
-"by tier: UNKNOWN".
+"by tier: UNKNOWN", and one whose class tier carries no P0 count says its
+P0 exemptions are UNKNOWN rather than calling the whole tier would-demote.
 
 | key | does |
 | --- | --- |
