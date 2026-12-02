@@ -814,6 +814,90 @@ describe("INVARIANT 1 — the reviewer still decides; escalation rides beside th
     rmSync(dir, { recursive: true, force: true });
   });
 
+  // A later round that is only started (no verdict yet, perhaps never one: a
+  // head move, a cancel) has no evaluation of its own. It must not settle the
+  // earlier round's deferred evaluation: that one stays owed.
+  // MUTATION: decide `later` from roundsFor() again — round 1's owed
+  // evaluation is finished with no evaluation at all; this fails.
+  it("a deferred evaluation is not settled by a later round that has no evaluation of its own", async () => {
+    const s = new StateStore(":memory:");
+    const dir = mkdtempSync(join(tmpdir(), "qcr-esc-later-none-"));
+    const adapter: VerdictAdapter = {
+      async addLabel() {
+        return { executed: true };
+      },
+      async removeLabel() {
+        return { executed: true };
+      },
+      async listPrFiles() {
+        return [{ filename: "a.py" }];
+      },
+      async getPr() {
+        throw new Error("GET /pulls/48 -> 502");
+      },
+      async createReview() {
+        return { executed: true };
+      },
+    };
+    const hooks: SessionHooks = {
+      async dispatchRound() {},
+      async inject() {},
+      async archiveAndClose() {},
+    };
+    s.setAnomalySink(() => {});
+    s.upsertPr({
+      number: 48,
+      state: "reviewing",
+      head_sha: HEAD,
+      title: "T",
+      author: "a",
+      trigger_ts: null,
+      stale_recheck: 0,
+      migration_gate: 0,
+    });
+    const w = new VerdictWatcher({
+      cfg: {
+        ...cfg,
+        escalation: on({
+          targets: ["teammate-one"],
+          rules: [{ name: "flagged", to: "teammate-one", why: "w", labels: ["needs-eyes"] }],
+        }),
+      },
+      store: s,
+      adapter,
+      hooks,
+      verdictDir: dir,
+      root: dir,
+      usage: {},
+      partialWrite: { windowMs: 0 },
+      ledgerCheckDelayMs: 0,
+      now: () => new Date("2026-08-31T12:00:00Z"),
+    });
+    s.startRound(48, "first", ["pass-baseline"], 30);
+    writeFileSync(
+      join(dir, "pr-48-round-1.json"),
+      JSON.stringify({
+        pr: 48,
+        round_no: 1,
+        verdict: "APPROVE",
+        head_sha: HEAD,
+        finished_at: "2026-08-31T12:00:00Z",
+      }),
+    );
+    // round 2 starts while round 1's verdict is still unread
+    s.startRound(48, "re-review", ["pass-baseline"], 30);
+    await w.sweep();
+    await w.idle();
+    const open = s.db
+      .prepare(
+        "SELECT round_no FROM round_work WHERE kind = 'escalations' AND completed_at IS NULL",
+      )
+      .all();
+    expect(open).toEqual([{ round_no: 1 }]);
+    s.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
   it("a malformed escalations array never rejects the verdict it rides on", () => {
     for (const bad of ["nonsense", 7, { target: "x" }, [1, 2, 3]]) {
       const parsed = normalizeSessionEscalations(bad);
