@@ -120,14 +120,41 @@ export const NOT_ALLOWED_MUTATION_KINDS: readonly MutationKind[] = MUTATION_KIND
 
 // ---- dry-run collection ------------------------------------------------------
 
-/** Decode one recorded mutation, preserving the malformed-file sentinel. */
+/** The fields every reader of a record relies on: a JSON object with a
+ * string `kind`, `method` and `path`, and a `pr` that is absent or an
+ * integer. Anything else is not a mutation record, however well-formed the
+ * JSON. */
+function isDryrunRecord(value: unknown): value is DryrunRecord {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const v = value as Record<string, unknown>;
+  return (
+    typeof v["kind"] === "string" &&
+    v["kind"] !== "" &&
+    typeof v["method"] === "string" &&
+    typeof v["path"] === "string" &&
+    (v["pr"] === undefined || (typeof v["pr"] === "number" && Number.isInteger(v["pr"])))
+  );
+}
+
+/** Decode one recorded mutation, preserving the malformed-file sentinel. A
+ * file that parses but is not a record keeps the sentinel too: it is
+ * malformed evidence, which no per-PR filter may drop for carrying no `pr`. */
 export function decodeDryrunRecord(text: string | null, file: string): DryrunRecord {
+  const malformed = (why: string): DryrunRecord => ({
+    kind: "unparseable",
+    method: "?",
+    path: "?",
+    note: `${why} ${file}`,
+    file,
+  });
+  let parsed: unknown;
   try {
     if (text === null) throw new Error("unreadable record");
-    return { ...(JSON.parse(text) as DryrunRecord), file };
+    parsed = JSON.parse(text);
   } catch {
-    return { kind: "unparseable", method: "?", path: "?", note: `could not parse ${file}`, file };
+    return malformed("could not parse");
   }
+  return isDryrunRecord(parsed) ? { ...parsed, file } : malformed("not a mutation record:");
 }
 
 /** Read state/dryrun/ into records (newest last). Tolerates junk files. */

@@ -128,6 +128,27 @@ describe("dry-run collection", () => {
     expect(readDryrunDir(join(dir, "missing"))).toEqual([]);
   });
 
+  // Valid JSON that is not a mutation record is malformed evidence, kept as
+  // the sentinel: spread as a record it carried no `kind` and no `pr`, so the
+  // per-PR filter dropped it without a trace.
+  // MUTATION: return `{ ...JSON.parse(text), file }` without the shape check — this fails.
+  it.each([
+    ["null", "null"],
+    ["an array", "[]"],
+    ["a number", "42"],
+    ["a string", '"create_review"'],
+    ["an object with no kind", '{"note":"x"}'],
+    ["a non-string kind", '{"kind":5,"method":"POST","path":"/x"}'],
+    ["no path", '{"kind":"create_review","method":"POST"}'],
+    ["a non-integer pr", '{"kind":"add_label","method":"POST","path":"/x","pr":"501"}'],
+  ])("keeps valid JSON that is not a record (%s) as malformed evidence", (_label, text) => {
+    const dir = scratch();
+    writeFileSync(join(dir, "odd.json"), text);
+    const [rec] = readDryrunDir(dir);
+    expect(rec).toMatchObject({ kind: "unparseable", path: "?", file: "odd.json" });
+    expect(rec!.note).toContain("odd.json");
+  });
+
   it("picks the last create_review as the would-be review", () => {
     const snap = sandboxReviewFrom(sandboxRecords, 501);
     expect(snap).not.toBeNull();
