@@ -454,6 +454,11 @@ export function opencodeXdgDataHome(home: string): string {
   return join(home, ".local", "share");
 }
 
+/** OpenCode's own data dir under a case HOME: its login store and logs. */
+function opencodeDataDir(home: string): string {
+  return join(opencodeXdgDataHome(home), "opencode");
+}
+
 /** The proxy OpenCode's process tree — the shell commands its `bash` tool
  * runs included — sends every non-exempt HTTP(S) request to: nothing listens
  * on port 9, so curl, wget, git, pip and the Python/Node HTTP clients that
@@ -916,7 +921,7 @@ export async function reviewCaseOpencode(
     if (native) {
       // OpenCode's own login store, in the per-case data dir (removed below).
       if (!o.benchAuthFile) throw new Error("the native provider needs the sandbox's token copy");
-      const dataDir = join(opencodeXdgDataHome(home), "opencode");
+      const dataDir = opencodeDataDir(home);
       mkdirSync(dataDir, { recursive: true, mode: 0o700 });
       writeFileSync(
         join(dataDir, "auth.json"),
@@ -1033,7 +1038,7 @@ export async function reviewCaseOpencode(
     if (events.resultText.trim())
       writeFileSync(join(caseDir, CASE_FILES.review), events.resultText.trim() + "\n");
     // OpenCode's own log (it writes one per process under its data dir).
-    const logDir = join(opencodeXdgDataHome(home), "opencode", "log");
+    const logDir = join(opencodeDataDir(home), "log");
     if (existsSync(logDir))
       for (const f of readdirSync(logDir)
         .filter((n) => n.endsWith(".log"))
@@ -1099,7 +1104,7 @@ const OPENCODE_FILE = {
 /** The files an attempt leaves in its case dir, cleared before every attempt:
  * one that fails early writes only some of them, and an earlier attempt's
  * must never stand beside this one's outcome. */
-const OPENCODE_ATTEMPT_FILES = Object.values(OPENCODE_FILE);
+const OPENCODE_ATTEMPT_FILES = [CASE_FILES.review, ...Object.values(OPENCODE_FILE)];
 
 function clearOpencodeAttempt(caseDir: string): void {
   for (const f of OPENCODE_ATTEMPT_FILES) rmSync(join(caseDir, f), { force: true });
