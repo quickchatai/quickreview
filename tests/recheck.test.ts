@@ -1283,7 +1283,9 @@ describe("runRecheck", () => {
     expect(h.store.rechecksFor(PR)).toHaveLength(0);
     expect(h.store.heldWakes(PR)).toHaveLength(0);
     expect(h.store.anomalies().map((a) => a.kind)).toContain("recheck_delta_failed");
-    expect(h.store.owedBaseRecheck(PR, "master", "b1")).toMatchObject({
+    expect(
+      h.store.owedBaseRecheck(PR, { branch: "master", before: "b0", after: "b1" }),
+    ).toMatchObject({
       branch: "master",
       before_sha: "b0",
       attempts: 1,
@@ -1700,7 +1702,7 @@ describe("owed base-advance rechecks", () => {
     };
     const out = await runBaseAdvance(h.deps, ADVANCE);
     expect(out.size).toBe(0);
-    expect(h.store.owedBaseRecheck(PR, "master", "b1")).toMatchObject({ attempts: 1 });
+    expect(h.store.owedBaseRecheck(PR, ADVANCE)).toMatchObject({ attempts: 1 });
 
     // Not due yet.
     expect(await retryOwedBaseRechecks(h.deps)).toBe(0);
@@ -1708,7 +1710,7 @@ describe("owed base-advance rechecks", () => {
     h.advance(baseRecheckRetryMs(1));
     expect(await retryOwedBaseRechecks(h.deps)).toBe(1);
     expect(h.injected).toHaveLength(1);
-    expect(h.store.owedBaseRecheck(PR, "master", "b1")).toBeUndefined();
+    expect(h.store.owedBaseRecheck(PR, ADVANCE)).toBeUndefined();
   });
 
   // MUTATION: settle the row unconditionally after runRecheck — a second
@@ -1721,7 +1723,7 @@ describe("owed base-advance rechecks", () => {
     await runRecheck(h.deps, { pr: PR, trigger: "base_advance", base: ADVANCE });
     h.advance(baseRecheckRetryMs(1));
     expect(await retryOwedBaseRechecks(h.deps)).toBe(0);
-    const owed = h.store.owedBaseRecheck(PR, "master", "b1")!;
+    const owed = h.store.owedBaseRecheck(PR, ADVANCE)!;
     expect(owed.attempts).toBe(2);
     expect(Date.parse(owed.next_attempt_at) - Date.parse("2026-08-17T09:00:00.000Z")).toBe(
       baseRecheckRetryMs(1) + baseRecheckRetryMs(2),
@@ -1734,7 +1736,7 @@ describe("owed base-advance rechecks", () => {
     h.adapter.own = [file({ filename: "src/app.ts" })];
     h.advance(baseRecheckRetryMs(2));
     await retryOwedBaseRechecks(h.deps);
-    expect(h.store.owedBaseRecheck(PR, "master", "b1")).toBeUndefined();
+    expect(h.store.owedBaseRecheck(PR, ADVANCE)).toBeUndefined();
     expect(h.injected).toHaveLength(0);
   });
 
@@ -1747,11 +1749,11 @@ describe("owed base-advance rechecks", () => {
     h.advance(baseRecheckRetryMs(1));
     h.store.engageDrain({ issuer: "operator", expires_at: null });
     await retryOwedBaseRechecks(h.deps);
-    expect(h.store.owedBaseRecheck(PR, "master", "b1")).toMatchObject({ attempts: 1 });
+    expect(h.store.owedBaseRecheck(PR, ADVANCE)).toMatchObject({ attempts: 1 });
     h.store.liftDrain("operator");
     h.adapter.base_ref = "release-2";
     await retryOwedBaseRechecks(h.deps);
-    expect(h.store.owedBaseRecheck(PR, "master", "b1")).toBeUndefined();
+    expect(h.store.owedBaseRecheck(PR, ADVANCE)).toBeUndefined();
     expect(h.injected).toHaveLength(0);
   });
 
@@ -1773,7 +1775,7 @@ describe("owed base-advance rechecks", () => {
     });
     expect(none).toMatchObject({ action: "noop", reason: "no-delta-source" });
     expect(none.owed).toBeUndefined();
-    expect(routeless.store.owedBaseRecheck(PR, "master", "b1")).toBeUndefined();
+    expect(routeless.store.owedBaseRecheck(PR, ADVANCE)).toBeUndefined();
   });
 
   // A retry the head moved under (a push landed during its reads) ended
@@ -1804,13 +1806,13 @@ describe("owed base-advance rechecks", () => {
     h.advance(baseRecheckRetryMs(1));
     expect(await retryOwedBaseRechecks(h.deps)).toBe(0);
     expect(h.injected).toHaveLength(0);
-    expect(h.store.owedBaseRecheck(PR, "master", "b1")).toMatchObject({ attempts: 2 });
+    expect(h.store.owedBaseRecheck(PR, ADVANCE)).toMatchObject({ attempts: 2 });
     // The reads settle at the new head: the question is asked there.
     h.adapter.compareFiles = async () => significant;
     h.advance(baseRecheckRetryMs(2));
     expect(await retryOwedBaseRechecks(h.deps)).toBe(1);
     expect(h.injected).toHaveLength(1);
-    expect(h.store.owedBaseRecheck(PR, "master", "b1")).toBeUndefined();
+    expect(h.store.owedBaseRecheck(PR, ADVANCE)).toBeUndefined();
   });
 
   // A run that failed before its question had a durable payload (the render
@@ -1828,20 +1830,20 @@ describe("owed base-advance rechecks", () => {
     expect(renders).toBe(1);
     expect(out).toMatchObject({ action: "noop", reason: "delivery-failed", owed: true });
     expect(h.store.rechecksFor(PR)).toHaveLength(0);
-    expect(h.store.owedBaseRecheck(PR, "master", "b1")).toMatchObject({ attempts: 1 });
+    expect(h.store.owedBaseRecheck(PR, ADVANCE)).toMatchObject({ attempts: 1 });
     delete h.deps.renderPrompt;
     h.advance(baseRecheckRetryMs(1));
     expect(await retryOwedBaseRechecks(h.deps)).toBe(1);
     expect(h.injected).toHaveLength(1);
-    expect(h.store.owedBaseRecheck(PR, "master", "b1")).toBeUndefined();
+    expect(h.store.owedBaseRecheck(PR, ADVANCE)).toBeUndefined();
   });
 
   // Two branches advanced to one commit while getPr was down: both are owed
   // before anyone knows which branch the PR targets. Keyed on the commit
   // alone, the second folded into the first, and the PR's real advance was
   // settled as `other-base` and never asked.
-  // MUTATION: key owed_base_rechecks on (pr, after_sha) again — the release-2
-  // row is lost to the master one; this fails.
+  // MUTATION: drop branch from OWED_BASE_RECHECK_KEY — the release-2 row is
+  // lost to the master one; this fails.
   it("two branches advanced to one commit are owed independently", async () => {
     const h = clocked();
     h.adapter.getPr = async () => {
@@ -1849,8 +1851,10 @@ describe("owed base-advance rechecks", () => {
     };
     await runBaseAdvance(h.deps, ADVANCE);
     await runBaseAdvance(h.deps, { branch: "release-2", before: "r0", after: "b1" });
-    expect(h.store.owedBaseRecheck(PR, "master", "b1")).toMatchObject({ before_sha: "b0" });
-    expect(h.store.owedBaseRecheck(PR, "release-2", "b1")).toMatchObject({ before_sha: "r0" });
+    expect(h.store.owedBaseRecheck(PR, ADVANCE)).toMatchObject({ before_sha: "b0" });
+    expect(
+      h.store.owedBaseRecheck(PR, { branch: "release-2", before: "r0", after: "b1" }),
+    ).toMatchObject({ before_sha: "r0" });
     const adapter = new FakeAdapter();
     adapter.base_ref = "release-2";
     h.deps.adapter = adapter;
@@ -1858,8 +1862,51 @@ describe("owed base-advance rechecks", () => {
     await retryOwedBaseRechecks(h.deps);
     expect(adapter.calls).toContain("compare:r0..b1");
     expect(h.injected).toHaveLength(1);
-    expect(h.store.owedBaseRecheck(PR, "master", "b1")).toBeUndefined();
-    expect(h.store.owedBaseRecheck(PR, "release-2", "b1")).toBeUndefined();
+    expect(h.store.owedBaseRecheck(PR, ADVANCE)).toBeUndefined();
+    expect(
+      h.store.owedBaseRecheck(PR, { branch: "release-2", before: "r0", after: "b1" }),
+    ).toBeUndefined();
+  });
+
+  // Two pushes on one branch can end at one commit (a push, a rewind, the
+  // same commit pushed again): two ranges, two questions. Keyed on the end
+  // commit alone, the second range folded into the first row and only the
+  // first range was ever asked, even when it was the second that mattered.
+  // The two ranges are two questions to the runaway guard too: a trivial
+  // answer claimed for b0..b1 does not answer a9..b1.
+  // MUTATION: drop before_sha from OWED_BASE_RECHECK_KEY — the a9 range is
+  // lost to the b0 one; or drop the range's start from recheckFingerprint —
+  // a9..b1 is "already-rechecked"; either fails this.
+  it("two ranges of one branch that end at one commit are owed and asked independently", async () => {
+    const h = clocked();
+    const realGetPr = h.adapter.getPr.bind(h.adapter);
+    h.adapter.getPr = async () => {
+      throw new Error("GitHub 502");
+    };
+    await runBaseAdvance(h.deps, ADVANCE);
+    await runBaseAdvance(h.deps, { branch: "master", before: "a9", after: "b1" });
+    expect(h.store.owedBaseRecheck(PR, ADVANCE)).toMatchObject({ attempts: 1 });
+    expect(
+      h.store.owedBaseRecheck(PR, { branch: "master", before: "a9", after: "b1" }),
+    ).toMatchObject({ attempts: 1 });
+    // The b0 range touches nothing the PR owns; the a9 range does.
+    h.adapter.getPr = realGetPr;
+    h.adapter.compareFiles = async (base, head) => {
+      h.adapter.calls.push(`compare:${base}..${head}`);
+      if (base === h.adapter.base_ref) return h.adapter.own;
+      return base === "a9"
+        ? [file({ filename: "src/app.ts", patch: "@@\n-x=1\n+x=2" })]
+        : [file({ filename: "unrelated/service.py", patch: "@@\n-x=1\n+x=2" })];
+    };
+    h.advance(baseRecheckRetryMs(1));
+    await retryOwedBaseRechecks(h.deps);
+    expect(h.adapter.calls).toContain("compare:b0..b1");
+    expect(h.adapter.calls).toContain("compare:a9..b1");
+    expect(h.injected).toHaveLength(1);
+    expect(h.store.owedBaseRecheck(PR, ADVANCE)).toBeUndefined();
+    expect(
+      h.store.owedBaseRecheck(PR, { branch: "master", before: "a9", after: "b1" }),
+    ).toBeUndefined();
   });
 
   // The fan-out and the retry share one eligibility decision, so an advance
@@ -1899,7 +1946,7 @@ describe("owed base-advance rechecks", () => {
       arrange(retry);
       retry.advance(baseRecheckRetryMs(1));
       await retryOwedBaseRechecks(retry.deps);
-      expect(retry.store.owedBaseRecheck(PR, "master", "b1"), name).toBeUndefined();
+      expect(retry.store.owedBaseRecheck(PR, ADVANCE), name).toBeUndefined();
       expect(retry.injected, name).toHaveLength(0);
       expect(await baseAdvanceEligibility(fan.deps, PR, "master"), name).toMatchObject({
         eligible: false,

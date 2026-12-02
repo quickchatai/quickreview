@@ -320,6 +320,45 @@ describe("usage-aware spend reporting", () => {
     }
   });
 
+  // A row keeps the tier names it was written with, so an older round's
+  // executed passes carry the retired spelling; the validator tier beside them
+  // was already folded, and the two disagreed in one round's JSON.
+  // MUTATION: return the parsed array unfolded from parseExecutedPasses — this fails.
+  it("whyJson gives the executed passes' tiers in the ladder's spelling, as it gives the validator's", () => {
+    const store = new StateStore(":memory:");
+    try {
+      const id = store.startRound(5409, "re-review", ["pass-baseline", "pass-validate"], 75, {
+        validate_tier: "sol-high",
+      });
+      store.db.prepare("UPDATE rounds SET executed_passes = ? WHERE id = ?").run(
+        JSON.stringify([
+          { name: "pass-baseline", tier: "terra-med", findings: 2 },
+          { name: "pass-validate", tier: "sol-high", survived: 1 },
+          { name: "pass-sweep", tier: null },
+          { name: "pass-odd", tier: "custom-tier" },
+        ]),
+        id,
+      );
+      const round = whyJson(store, 5409, "/nonexistent-archive").rounds[0]!;
+      expect(round.validate_tier).toBe("deep");
+      expect(round.executed_passes).toEqual([
+        { name: "pass-baseline", tier: "light", findings: 2 },
+        { name: "pass-validate", tier: "deep", survived: 1 },
+        { name: "pass-sweep", tier: null },
+        // a name that is no tier passes through
+        { name: "pass-odd", tier: "custom-tier" },
+      ]);
+      expect(store.executedPasses(id)?.map((p) => p.tier)).toEqual([
+        "light",
+        "deep",
+        null,
+        "custom-tier",
+      ]);
+    } finally {
+      store.close();
+    }
+  });
+
   it("todayJson sums est-preferred spend and tokens", () => {
     const store = seededStore();
     try {

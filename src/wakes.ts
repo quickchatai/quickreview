@@ -187,7 +187,10 @@ function hold(deps: WakeDeps, pr: number, message: string, reason: string): numb
         fingerprint: wake.released_recheck,
         re_raised_by: wake.re_raised_by_reconcile ? "reconcile_backstop" : null,
       });
-      // A ci or base-advance recheck has no sweep to ask it again: a
+      // A released recheck the push backstop does not re-raise: a ci or
+      // base-advance nudge keeps its claim and saved payload (the receipt
+      // sweep delivers it again) and is never released here, so this is one
+      // whose claim was already gone, with no saved payload behind it — a
       // post-approval audit that will now run only if the same webhook comes
       // back. Recorded where the daily heartbeat reads it (quiet grade —
       // `anomalies.ts` lists it nowhere), never silent.

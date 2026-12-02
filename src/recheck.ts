@@ -961,19 +961,28 @@ export function recheckDecisionFile(pr: number, headSha: string): string {
 export const RECHECK_FILE_RE = /^pr-(\d+)-recheck-([0-9a-f]{7,40})\.json$/i;
 
 /** The runaway-guard identity of one recheck question: (trigger, head, ci
- * conclusion, base target). Shared by runRecheck's claim and the reconcile
- * backstop's has-this-been-asked check. */
+ * conclusion, base range). Shared by runRecheck's claim and the reconcile
+ * backstop's has-this-been-asked check. A base advance's evidence is its
+ * range, `<before>..<after>`: two pushes that end at one commit (a push, a
+ * rewind, the same commit pushed again) are two questions, and a trivial
+ * answer for one range does not answer the other. A redelivered advance has
+ * the same range, so it is still asked once. */
 export function recheckFingerprint(
   req: {
     trigger: RecheckTrigger;
     head_sha?: string;
     ci?: { conclusion?: string | null } | null;
-    base?: { after?: string } | null;
+    base?: { before?: string; after?: string } | null;
   },
   headOverride?: string,
 ): string {
   const head = headOverride ?? req.head_sha ?? "";
-  return [req.trigger, head, req.ci?.conclusion ?? "", req.base?.after ?? ""].join(":");
+  const base = req.base
+    ? req.base.before
+      ? `${req.base.before}..${req.base.after ?? ""}`
+      : (req.base.after ?? "")
+    : "";
+  return [req.trigger, head, req.ci?.conclusion ?? "", base].join(":");
 }
 
 /** What a classified delta's file list does not show, over the range it was
@@ -1158,6 +1167,7 @@ export async function runRecheck(deps: RecheckDeps, req: RecheckRequest): Promis
     store.oweBaseRecheck(req.pr, req.base, cause, baseRecheckRetryMs);
     store.logEvent("recheck_base_owed", req.pr, {
       branch: req.base.branch,
+      before: req.base.before,
       after: req.base.after,
       reason: plan.action === "noop" ? plan.reason : plan.action,
       cause,
@@ -1242,8 +1252,7 @@ export async function runRecheck(deps: RecheckDeps, req: RecheckRequest): Promis
     const owed = req.trigger === "base_advance" && req.base !== undefined && !askUnread;
     if (owed && req.base) {
       store.oweBaseRecheck(req.pr, req.base, String(err), baseRecheckRetryMs);
-      owedAt =
-        store.owedBaseRecheck(req.pr, req.base.branch, req.base.after)?.next_attempt_at ?? "";
+      owedAt = store.owedBaseRecheck(req.pr, req.base)?.next_attempt_at ?? "";
     }
     store.logEvent("recheck_delta_failed", req.pr, {
       trigger: req.trigger,
@@ -1642,9 +1651,10 @@ export async function retryOwedBaseRechecks(deps: RecheckDeps): Promise<number> 
     if (store.drainState().draining) break;
     const advance = { branch: owed.branch, before: owed.before_sha, after: owed.after_sha };
     const settle = (why: string): void => {
-      store.settleBaseRecheck(owed.pr, owed.branch, owed.after_sha);
+      store.settleBaseRecheck(owed.pr, advance);
       store.logEvent("recheck_base_owed_settled", owed.pr, {
         branch: owed.branch,
+        before: owed.before_sha,
         after: owed.after_sha,
         attempts: owed.attempts,
         why,

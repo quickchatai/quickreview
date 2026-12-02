@@ -10,7 +10,8 @@
 //   - what the cap evicts goes PUSH recheck nudges first (oldest first) — the
 //     one class a sweep re-raises — then every other ordinary wake, oldest
 //     first, a ci or base-advance recheck among them (only the push recheck
-//     has a reconcile backstop);
+//     is re-raised from its trigger; a ci/base one keeps its saved payload,
+//     which the receipt sweep delivers again);
 //   - an evicted push releases its claim for the existing reconcile backstop;
 //     a CI/base question remains owed independently of its capped active wake;
 //   - a backlog of author replies is delivered in chunks, never one unbounded

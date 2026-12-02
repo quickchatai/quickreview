@@ -34,7 +34,7 @@ import {
   createDebugRound,
   lensAdjust,
 } from "../extensions/debug-round.js";
-import { jsonlHasMarker } from "../src/botworker.js";
+import { continuationText, jsonlHasMarker } from "../src/botworker.js";
 import type { DebugRoundSpec } from "../src/debuground.js";
 import { LOCK_FILE } from "../src/loginrefresh/refresher.js";
 import {
@@ -260,6 +260,62 @@ describe("the debug pi's login is a refresh-blanked borrowed copy", () => {
     expect(existsSync(join(dir, "run", "debug-pr-7.agent", "auth.json"))).toBe(false);
   });
 
+  // Split uid: the pi runs as the tool uid, which cannot read the sessions'
+  // ovcli.conf (0600, the run uid's), so the reviewer's memory credential is
+  // lent the way the login is: a copy in the borrowed agent dir, shared with the
+  // tool group, named by the env. In one uid the pi reads the file itself.
+  // MUTATION: drop the borrowMemoryCredential call from runDebugRoundPane - the
+  // isolated pi is pointed at a file it cannot read; this fails.
+  it("lends the isolated pi the reviewer's memory credential the way it lends the login", async () => {
+    ownerAgent();
+    const ovDir = join(dir, "pihome", ".openviking");
+    mkdirSync(ovDir, { recursive: true });
+    const ovcli = join(ovDir, "ovcli.conf");
+    const body = `${JSON.stringify({ url: "http://127.0.0.1:1933", user: "reviewer", api_key: "rk-1" })}\n`;
+    writeFileSync(ovcli, body, { mode: 0o600 });
+    const withMemory = (): string =>
+      specFile({ env: { ...specOf().env, OPENVIKING_CLI_CONFIG_FILE: ovcli } });
+    // The spec carries the path only, never the key.
+    expect(readFileSync(withMemory(), "utf8")).not.toContain("rk-1");
+    const borrowed = join(dir, "run", "debug-pr-7.agent", "ovcli.conf");
+    const gid = typeof process.getgid === "function" ? process.getgid() : 0;
+    const isolatedEnv = {
+      PATH: "/usr/bin",
+      QCR_TOOL_UID: "4242",
+      // This process's own gid where it has one, so the share needs no chown.
+      QCR_TOOL_GID: gid > 0 ? String(gid) : "4242",
+    };
+    const umask = process.umask();
+    try {
+      const seen: NodeJS.ProcessEnv[] = [];
+      const code = await runDebugRoundPane(withMemory(), {
+        env: isolatedEnv,
+        run: async (cmd) => {
+          seen.push(cmd.env);
+          return 0;
+        },
+      });
+      expect(code).toBe(0);
+      expect(seen[0]!["OPENVIKING_CLI_CONFIG_FILE"]).toBe(borrowed);
+      expect(readFileSync(borrowed, "utf8")).toBe(body);
+      // the tool group reads it, as it reads the login copy; nobody else does
+      expect(statSync(borrowed).mode & 0o777).toBe(0o660);
+      expect(statSync(ovcli).mode & 0o777).toBe(0o600);
+    } finally {
+      process.umask(umask);
+    }
+    // In one uid nothing is lent: the pi reads the sessions' file itself.
+    const shared: NodeJS.ProcessEnv[] = [];
+    await runDebugRoundPane(withMemory(), {
+      env: { PATH: "/usr/bin" },
+      run: async (cmd) => {
+        shared.push(cmd.env);
+        return 0;
+      },
+    });
+    expect(shared[0]!["OPENVIKING_CLI_CONFIG_FILE"]).toBe(ovcli);
+  });
+
   it("is refused, with no pi, when the saved order no longer verifies", async () => {
     ownerAgent();
     const spec = specOf();
@@ -340,6 +396,57 @@ describe("the round order the extension sends", () => {
     const spec = specOf();
     writeFileSync(spec.payload_path, "other\n");
     expect(() => debugRoundOrder(spec)).toThrow(/hash/);
+  });
+
+  // A pane can be handed a round whose order is already in the PR's JSONL: an
+  // earlier debug pi, or a worker, took it and stopped before the verdict, and
+  // the round went back to `pending`. The pane continues it, as a worker does.
+  // MUTATION: make debugRoundContinues return false - the pane sends the order
+  // again and its extension relaunches the planned wave; this fails.
+  it("continues a round whose marker the JSONL already holds: no second order, no second wave", async () => {
+    ownerAgent();
+    const spec = specOf({ planned_wave: true });
+    const tasks = join(spec.passes_dir, "tasks");
+    mkdirSync(tasks, { recursive: true });
+    writeFileSync(join(tasks, "01-pass-a.md"), "task\n");
+    const sessions = join(dir, "sessions");
+    mkdirSync(sessions, { recursive: true });
+    const jsonl = (file: string, text: string): string => {
+      const message = { role: "user", content: [{ type: "text", text }] };
+      writeFileSync(file, `${JSON.stringify({ type: "message", message })}\n`);
+      return file;
+    };
+    const taken = jsonl(join(sessions, "taken.jsonl"), `${ORDER_TEXT}\n\n${spec.marker}`);
+    const earlier = jsonl(join(sessions, "earlier.jsonl"), "ROUND ORDER: round 0");
+    const started = async (
+      sessionFile: string,
+    ): Promise<{ order: string; tasksDir: string | undefined }> => {
+      let seen: { order: string; tasksDir: string | undefined } | undefined;
+      const code = await runDebugRoundPane(
+        specFile({ planned_wave: true, session_file: sessionFile }),
+        {
+          env: { PATH: "/usr/bin" },
+          run: async (cmd) => {
+            seen = {
+              order: readFileSync(cmd.env["QCR_DEBUG_ORDER_FILE"]!, "utf8"),
+              tasksDir: cmd.env["QCR_DEBUG_TASKS_DIR"],
+            };
+            return 0;
+          },
+        },
+      );
+      expect(code).toBe(0);
+      return seen!;
+    };
+    const continued = await started(taken);
+    expect(continued.order.trimEnd()).toBe(continuationText(spec.marker));
+    expect(continued.order).not.toContain(ORDER_TEXT);
+    expect(continued.tasksDir).toBeUndefined();
+    // A JSONL without the marker: the order and the planned wave, as before.
+    const fresh = await started(earlier);
+    expect(fresh.order).toContain(ORDER_TEXT);
+    expect(fresh.order).toContain("The engine started the planned discovery wave");
+    expect(fresh.tasksDir).toBe(spec.passes_dir);
   });
 });
 

@@ -46,6 +46,7 @@ import {
   tallyCancellations,
   type CancellationTally,
   type RoundRow,
+  type RoundSpendFields,
   type StatusSnapshot,
 } from "./state.js";
 import {
@@ -665,7 +666,7 @@ function cmdSpend(): void {
 
 /** One round's spend as `qcr today` says it: its price, `unknown` when it
  * recorded tokens and no price, `—` when it was never measured. */
-export function roundSpendWord(r: Pick<RoundRow, "est_usd" | "tokens_in" | "tokens_out">): string {
+export function roundSpendWord(r: RoundSpendFields): string {
   if (r.est_usd !== null) return `$${r.est_usd.toFixed(2)}`;
   return spendIsUnknown(r) ? "unknown" : "—";
 }

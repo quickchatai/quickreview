@@ -275,6 +275,28 @@ describe("rounds", () => {
     expect(spendIsUnknown({ est_usd: 0, tokens_in: 10, tokens_out: 1 })).toBe(false);
   });
 
+  // Cache reads are measured tokens too: a round whose every recorded token
+  // was a cache read, with no price, spent something nobody priced. It read
+  // as never measured and dropped out of the count beside the sum.
+  // MUTATION: drop tokens_cache_read from spendIsUnknown (or from the SQL in
+  // totalUnknownSpendRounds) — this fails.
+  it("a round with only cache-read tokens and no price is unknown spend, not unmeasured", () => {
+    const cached = store.startRound(7, "initial", [], 45);
+    const unmeasured = store.startRound(8, "initial", [], 45);
+    store.recordRoundUsage(cached, {
+      tokens_in: 0,
+      tokens_out: 0,
+      tokens_cache_read: 40_000,
+      est_usd: null,
+    });
+    const rows = [cached, unmeasured].map(
+      (id) => store.db.prepare("SELECT * FROM rounds WHERE id = ?").get(id) as RoundRow,
+    );
+    expect(rows.map(spendIsUnknown)).toEqual([true, false]);
+    expect(roundUsage(rows).unknown_spend_rounds).toBe(1);
+    expect(store.totalUnknownSpendRounds()).toBe(1);
+  });
+
   it("the snapshot carries each sum's unknown-round count beside it", () => {
     const a = store.startRound(7, "initial", [], 45);
     const b = store.startRound(8, "initial", [], 45);
@@ -363,6 +385,53 @@ describe("additive schema migrations", () => {
       expect(() => new StateStore(path)).toThrow(
         /state\.db migration failed: ALTER TABLE rounds ADD COLUMN merge_base TEXT: .*readonly/,
       );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  // A store first made by a build that keyed owed_base_rechecks on (pr,
+  // after_sha) kept that key through every later boot (CREATE TABLE IF NOT
+  // EXISTS changes nothing), so the upsert's ON CONFLICT named a key the
+  // table did not have and every owed base recheck threw.
+  // MUTATION: drop the migrateOwedBaseRecheckKey call from the boot — this fails.
+  it("a store with the older owed-recheck key is rebuilt on the current one, its rows kept", () => {
+    const dir = mkdtempSync(join(tmpdir(), "qcr-state-migration-"));
+    try {
+      const path = join(dir, "state.db");
+      new StateStore(path).close();
+      const raw = new Database(path);
+      raw.exec(`DROP TABLE owed_base_rechecks;
+        CREATE TABLE owed_base_rechecks (
+          pr INTEGER NOT NULL, branch TEXT NOT NULL, before_sha TEXT NOT NULL,
+          after_sha TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+          next_attempt_at TEXT NOT NULL, last_error TEXT, created_at TEXT NOT NULL,
+          PRIMARY KEY (pr, after_sha));
+        INSERT INTO owed_base_rechecks VALUES
+          (7, 'master', 'b0', 'b1', 2, '2026-08-13T10:00:00.000Z', 'GitHub 502', '2026-08-13T09:00:00.000Z');`);
+      raw.close();
+      const s = new StateStore(path);
+      try {
+        expect(s.owedBaseRecheck(7, { branch: "master", before: "b0", after: "b1" })).toMatchObject(
+          {
+            before_sha: "b0",
+            attempts: 2,
+            last_error: "GitHub 502",
+          },
+        );
+        // A second branch that reached the same commit is its own question.
+        expect(
+          s.oweBaseRecheck(7, { branch: "release-2", before: "r0", after: "b1" }, "502", () => 1),
+        ).toBe(1);
+        expect(
+          s.oweBaseRecheck(7, { branch: "master", before: "b0", after: "b1" }, "502", () => 1),
+        ).toBe(3);
+        expect(
+          s.owedBaseRecheck(7, { branch: "release-2", before: "r0", after: "b1" }),
+        ).toMatchObject({ before_sha: "r0" });
+      } finally {
+        s.close();
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

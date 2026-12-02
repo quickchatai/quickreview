@@ -11,10 +11,14 @@
 //   2. makes the pi its OWN agent dir: the owner's login BORROWED as a
 //      refresh-blanked copy (packages/pi-plugin/src/engine/auth.ts, the takeover's copy), never the
 //      refresher's file and never a write to it, plus the model and settings files
-//      and a link to the built lens agents. The pi cannot refresh;
+//      and a link to the built lens agents. The pi cannot refresh. A pi that runs
+//      as the tool uid is lent the reviewer's memory key there too
+//      (`borrowMemoryCredential`): the sessions' ovcli.conf is the run uid's;
 //   3. writes the round order the extension sends as the first message: the round's
 //      saved order (verified against the sha256 recorded at dispatch), the engine's
-//      lens section, and the command's marker, exactly as a worker builds it;
+//      lens section, and the command's marker, exactly as a worker builds it. A
+//      JSONL that already holds the marker gets a worker's continuation instead,
+//      and no wave: an earlier pi took the order (marker idempotency);
 //   4. runs interactive pi on the PR's REAL session JSONL (`--session`, which
 //      appends: not a fork) in the production tree's root even when the JSONL's
 //      header names the legacy tree (src/picwd.ts: its scripts, state/ and verdict/
@@ -43,11 +47,12 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  rmSync,
   symlinkSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import {
   TOOL_UMASK,
   checkToolUid,
@@ -62,6 +67,7 @@ import { LIVE_MAIN_FILE, liveRoundDir } from "@quickchatai/pi-quickreview/src/li
 import { RoundProgressPublisher, roundProgressPath } from "./live/publish.js";
 import { LENS_LOGIN_WINDOW_MS } from "@quickchatai/pi-quickreview/src/engine/auth.js";
 import { verifiedPayload } from "./session-command-payload.js";
+import { continuationText, jsonlHasMarker } from "./botworker.js";
 import { DEBUG_START_MESSAGE } from "./engine/debugpi.js";
 import { DEBUG_STATUS_NAME, debugSession, type DebugRoundSpec } from "./debuground.js";
 import { piModelFlags } from "./config.js";
@@ -78,6 +84,9 @@ export { DEBUG_START_MESSAGE };
 
 /** The order file's name inside the borrowed agent dir. */
 export const DEBUG_ORDER_NAME = "round-order.md";
+
+/** The lent memory CLI config's name inside the borrowed agent dir. */
+export const DEBUG_OVCLI_NAME = "ovcli.conf";
 
 /** How often the pane publishes the round's progress while pi runs. */
 export const DEBUG_PUBLISH_EVERY_MS = 500;
@@ -131,14 +140,24 @@ export function readDebugSpec(file: string): DebugRoundSpec {
   return raw as DebugRoundSpec;
 }
 
+/** Does the PR's JSONL already hold this command's order? An earlier pi (a debug
+ * round's or a worker's) took it and stopped before the verdict, and the round came
+ * back to `pending`: the pane continues it, as a worker does (src/botworker.ts,
+ * marker idempotency), instead of sending the order and starting the wave again. */
+export function debugRoundContinues(spec: DebugRoundSpec): boolean {
+  return spec.session_file !== undefined && jsonlHasMarker(spec.session_file, spec.marker);
+}
+
 /** The round order as a worker sends it: the saved order, the engine lens section
- * (the wave the extension's command starts is named in it), and the marker. */
+ * (the wave the extension's command starts is named in it), and the marker. A round
+ * the JSONL already holds gets a worker's continuation in its place. */
 export function debugRoundOrder(spec: DebugRoundSpec, path = process.env["PATH"]): string {
   const payload = verifiedPayload(
     { payload_path: spec.payload_path, payload_sha256: spec.payload_sha256 },
     "the round's saved order",
   );
   if (!payload.ok) throw new Error(payload.why);
+  if (debugRoundContinues(spec)) return `${continuationText(spec.marker)}\n`;
   const tasks = join(spec.passes_dir, "tasks");
   let wave: { dir: string; agents: string[] } | null = null;
   if (spec.planned_wave && existsSync(tasks)) {
@@ -222,13 +241,45 @@ export function debugRoundEnv(
   env["QCR_DEBUG_LENS_DIR"] = spec.lens_dir;
   env["QCR_DEBUG_PACK_FILE"] = join(spec.passes_dir, CONTEXT_PACK_FILE);
   if (spec.stub_file) env["QCR_DEBUG_STUB_FILE"] = spec.stub_file;
-  if (spec.planned_wave) env["QCR_DEBUG_TASKS_DIR"] = spec.passes_dir;
+  // A continued round's wave ran in the pi that is gone: the continuation says to
+  // run `lens_wave` again for a row whose result was not read.
+  if (spec.planned_wave && !debugRoundContinues(spec)) env["QCR_DEBUG_TASKS_DIR"] = spec.passes_dir;
   else delete env["QCR_DEBUG_TASKS_DIR"];
   // The extension keeps the round's LiveEvent log (`debugLiveSink`), which this pane
   // publishes as round-progress.
   if (spec.round_no !== null) env["QCR_DEBUG_LIVE_ROUND"] = String(spec.round_no);
   else delete env["QCR_DEBUG_LIVE_ROUND"];
   return env;
+}
+
+/**
+ * Lend the reviewer's memory credential to a pi that runs as the tool uid, the way
+ * its login is lent. The sessions' ovcli.conf (OPENVIKING_CLI_CONFIG_FILE) is the
+ * run uid's, 0600, so the tool uid cannot read it and the round's memory extension
+ * would go unauthenticated. It is copied into the borrowed agent dir, which the
+ * pane then shares with the tool group, and the env names the copy. The copy sits
+ * in the agent dir and is the file OPENVIKING_CLI_CONFIG_FILE names, so the file
+ * tools' fence and the bash guard keep the model's tools off it as they keep them
+ * off the login copy. A file this process cannot read lends nothing (the extension
+ * reports memory unauthenticated), and an earlier round's copy never stands in.
+ */
+export function borrowMemoryCredential(
+  env: NodeJS.ProcessEnv,
+  borrowDir: string,
+): NodeJS.ProcessEnv {
+  const source = env["OPENVIKING_CLI_CONFIG_FILE"]?.trim();
+  if (source === undefined || !isAbsolute(source)) return env;
+  const copy = join(borrowDir, DEBUG_OVCLI_NAME);
+  rmSync(copy, { force: true });
+  let body: Buffer;
+  try {
+    body = readFileSync(source);
+  } catch {
+    return env;
+  }
+  writeFileSync(copy, body, { mode: 0o600 });
+  chmodSync(copy, 0o600);
+  return { ...env, OPENVIKING_CLI_CONFIG_FILE: copy };
 }
 
 export interface DebugPaneDeps {
@@ -281,7 +332,7 @@ export async function runDebugRoundPane(
     log(`debug round: ${(e as Error).message}`);
     return 3;
   }
-  const env = debugRoundEnv(procEnv, spec, modelEnv);
+  let env = debugRoundEnv(procEnv, spec, modelEnv);
   const pi = paneLaunch(debugRoundArgv(spec), deps.piBin ?? spec.pi_bin);
   const launch = toolIsolation(pi.bin, pi.argv, procEnv);
   if ("refused" in launch) {
@@ -312,8 +363,10 @@ export async function runDebugRoundPane(
   // It also appends to the PR's JSONL (or births one in its session dir), which
   // the run uid's worker wrote; what it writes stays group-writable for
   // the worker of the next round.
+  // The reviewer's memory key is lent into the agent dir before it is shared.
   const isolated = launch.isolated;
   if (isolated) {
+    env = borrowMemoryCredential(env, spec.borrow_dir);
     shareWithToolGroup(spec.borrow_dir);
     shareWithToolGroup(spec.lens_dir);
     shareWithToolGroup(spec.session_dir);

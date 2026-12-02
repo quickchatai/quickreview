@@ -232,7 +232,8 @@ it.each(["push", "ci", "base_advance"] as const)(
           trigger,
           head_sha: "abc",
           ci: trigger === "ci" ? { conclusion: "failure" } : undefined,
-          base: trigger === "base_advance" ? { after: "new" } : undefined,
+          // a base advance is fingerprinted by its range
+          base: trigger === "base_advance" ? { before: "old", after: "new" } : undefined,
         });
         f.store.claimRecheck(4242, fingerprint, {
           head_sha: "abc",

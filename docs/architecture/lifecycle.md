@@ -606,7 +606,8 @@ base-advance question a run cannot answer — the fan-out's `getPr` or the delta
 read fails, the head moves under the reads, or the run fails before its
 question is handed off durably — is never dropped: `runRecheck` says so in its
 outcome (`owed`), the question is owed in `owed_base_rechecks` (one row per PR,
-branch and commit), and every reconcile pass asks the due ones again
+branch and range: two pushes that end at one commit are two questions, to the
+runaway guard as well), and every reconcile pass asks the due ones again
 (`retryOwedBaseRechecks`, 2 min doubling to 1 h), settling each once it is
 answered or nothing is left to ask.
 
@@ -686,10 +687,13 @@ unanswered for good — nor an operator-recovered or leased row;
 author replies are not counted against it either. Push recheck nudges go
 first (oldest first) — the one class a sweep re-raises: the reconcile push
 backstop asks the question again once the claim is released; then every other
-ordinary wake, oldest first, ci and base-advance rechecks among them. Every
-evicted recheck releases its claim as it goes (`recheck_claim_released_evicted`,
-`re_raised_by` naming the backstop or null); a ci or base-advance recheck has
-no sweep — only an identical webhook asks it again — so its eviction also
+ordinary wake, oldest first, ci and base-advance rechecks among them. An
+evicted push recheck releases its claim as it goes
+(`recheck_claim_released_evicted`, `re_raised_by` naming the backstop). An
+evicted ci or base-advance recheck keeps its claim and its rendered question
+(`recheck_deliveries`, `recheck_wake_recovery_pending`), and the reconcile
+receipt sweep delivers that saved payload again once it finds the nudge never
+landed. A released recheck nothing re-raises (one whose claim was already gone)
 records the quiet anomaly `recheck_wake_dropped`. A dropped author reply,
 should a later change ever make one possible, is the WAKE anomaly
 `author_reply_wake_dropped`.

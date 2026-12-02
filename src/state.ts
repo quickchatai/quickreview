@@ -373,15 +373,23 @@ export function cancelCauseLabel(cause: string | null | undefined): string {
 
 /** A round's stored `executed_passes`, parsed; null = unknown (absent or
  * unparseable — an unparseable stored value reads as unknown, matching the
- * input side). */
+ * input side). Each pass's tier comes back in the ladder's spelling, as the
+ * round's `validate_tier` does (`shownTier`): the row keeps the name the
+ * session wrote, and a name that is no tier passes through. */
 export function parseExecutedPasses(raw: string | null | undefined): VerdictPassEntry[] | null {
   if (!raw) return null;
+  let parsed: unknown;
   try {
-    const parsed = JSON.parse(raw) as unknown;
-    return Array.isArray(parsed) ? (parsed as VerdictPassEntry[]) : null;
+    parsed = JSON.parse(raw) as unknown;
   } catch {
     return null;
   }
+  if (!Array.isArray(parsed)) return null;
+  return (parsed as VerdictPassEntry[]).map((p) =>
+    p !== null && typeof p === "object" && typeof p.tier === "string"
+      ? { ...p, tier: foldTier(p.tier) ?? p.tier }
+      : p,
+  );
 }
 
 /** One cause's tally, as every cancellation surface reports it. */
@@ -398,14 +406,24 @@ export function cancellationOrder(a: CancellationTally, b: CancellationTally): n
   return Number(b.loud) - Number(a.loud) || b.count - a.count || a.cause.localeCompare(b.cause);
 }
 
+/** What the spend rule reads of a round: its price and its measured tokens.
+ * Cache reads are measured tokens like the others; a row read before the
+ * column, or built without it, has none. */
+export type RoundSpendFields = Pick<RoundRow, "est_usd" | "tokens_in" | "tokens_out"> &
+  Partial<Pick<RoundRow, "tokens_cache_read">>;
+
 /** Is this round's spend unknown: tokens recorded and no price beside them?
  * A round on a model pi has no price for is one (its `est_usd` is NULL: pi
  * stamps such calls at 0, which is not free), and so is an older row whose
- * transcripts carried no cost object. The word for both is "unknown". A row
- * with no tokens was never measured and is not counted: nothing says it
- * spent anything. */
-export function spendIsUnknown(r: Pick<RoundRow, "est_usd" | "tokens_in" | "tokens_out">): boolean {
-  return r.est_usd === null && ((r.tokens_in ?? 0) > 0 || (r.tokens_out ?? 0) > 0);
+ * transcripts carried no cost object. The word for both is "unknown". Any
+ * measured token counts, a cache read included: a round whose every input
+ * was a cache hit still spent. A row with no tokens was never measured and is
+ * not counted: nothing says it spent anything. */
+export function spendIsUnknown(r: RoundSpendFields): boolean {
+  return (
+    r.est_usd === null &&
+    ((r.tokens_in ?? 0) > 0 || (r.tokens_out ?? 0) > 0 || (r.tokens_cache_read ?? 0) > 0)
+  );
 }
 
 /** Spend and measured tokens summed over `rounds`. Expired rounds count:
@@ -416,9 +434,7 @@ export function spendIsUnknown(r: Pick<RoundRow, "est_usd" | "tokens_in" | "toke
  * (`spendIsUnknown`) adds nothing to it and is counted in
  * `unknown_spend_rounds` instead, so a reader never takes a missing price
  * for $0. Say the two together (`spendText`). */
-export function roundUsage(
-  rounds: readonly Pick<RoundRow, "est_usd" | "tokens_in" | "tokens_out">[],
-): {
+export function roundUsage(rounds: readonly RoundSpendFields[]): {
   spend_usd: number;
   unknown_spend_rounds: number;
   tokens_in: number;
@@ -667,6 +683,24 @@ export type DrainState =
       hold: boolean;
     };
 
+/** The key of `owed_base_rechecks`: one row per PR and advance, and an advance
+ * is its branch and its range. Two branches can reach one commit, and so can two
+ * pushes on one branch (a push, a rewind, the same commit pushed again): each
+ * range is its own question. */
+const OWED_BASE_RECHECK_KEY = ["pr", "branch", "before_sha", "after_sha"] as const;
+
+const OWED_BASE_RECHECK_COLUMNS_SQL = `(
+  pr              INTEGER NOT NULL,
+  branch          TEXT NOT NULL,
+  before_sha      TEXT NOT NULL,
+  after_sha       TEXT NOT NULL,
+  attempts        INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at TEXT NOT NULL,
+  last_error      TEXT,
+  created_at      TEXT NOT NULL,
+  PRIMARY KEY (${OWED_BASE_RECHECK_KEY.join(", ")})
+)`;
+
 const SESSION_COMMAND_COLUMNS_SQL = `(
   id             TEXT PRIMARY KEY,
   pr             INTEGER NOT NULL,
@@ -779,6 +813,13 @@ export type EscalationRecoveryInput = Omit<
   EscalationRecoveryRow,
   "phase" | "last_error" | "next_attempt_at" | "updated_at"
 >;
+
+/** One base advance: the branch and the range it moved over. */
+export interface BaseAdvanceRange {
+  branch: string;
+  before: string;
+  after: string;
+}
 
 /** A base-advance recheck owed after a failed read (`owed_base_rechecks`). */
 export interface OwedBaseRecheckRow {
@@ -1076,18 +1117,8 @@ CREATE TABLE IF NOT EXISTS rechecks (
 -- A base-advance recheck question whose reads failed: owed, and asked again
 -- at next_attempt_at by the reconcile pass (retryOwedBaseRechecks), so a
 -- transient GitHub error never drops it. One row per PR and advance; the
--- branch is part of the advance, since two branches can reach one commit.
-CREATE TABLE IF NOT EXISTS owed_base_rechecks (
-  pr              INTEGER NOT NULL,
-  branch          TEXT NOT NULL,
-  before_sha      TEXT NOT NULL,
-  after_sha       TEXT NOT NULL,
-  attempts        INTEGER NOT NULL DEFAULT 0,
-  next_attempt_at TEXT NOT NULL,
-  last_error      TEXT,
-  created_at      TEXT NOT NULL,
-  PRIMARY KEY (pr, branch, after_sha)
-);
+-- branch and the range are the advance (OWED_BASE_RECHECK_KEY).
+CREATE TABLE IF NOT EXISTS owed_base_rechecks ${OWED_BASE_RECHECK_COLUMNS_SQL};
 -- Rendered non-push questions remain owed independently of capped active wakes.
 CREATE TABLE IF NOT EXISTS recheck_deliveries (
   pr INTEGER NOT NULL,
@@ -1733,11 +1764,13 @@ export function recheckWakeReason(trigger: string): string {
   return `${RECHECK_WAKE_PREFIX}${trigger}`;
 }
 
-/** The one held-wake reason a sweep raises again — the
+/** The one held-wake reason a sweep raises again from its trigger — the
  * reconcile push backstop (`reconcile.ts`) re-asks an APPROVE-standing PR's
  * delta at its current head whenever that push question is unclaimed. A
- * `recheck:ci` or `recheck:base_advance` nudge has no such sweep: once
- * evicted, only an identical webhook can ask it again. */
+ * `recheck:ci` or `recheck:base_advance` nudge has no such backstop; its claim
+ * is kept instead, with its rendered question saved in `recheck_deliveries`,
+ * and once evicted the reconcile receipt sweep delivers that saved payload
+ * again when it finds the nudge never landed. */
 export const RECHECK_WITH_BACKSTOP_WAKE_REASON = recheckWakeReason("push");
 
 /** The held-wake reason of an author reply in a bot thread. Each one is a
@@ -2019,6 +2052,11 @@ export class StateStore {
       // numbers the base's side, NULL on the default right side. A row from
       // before the column reads as the right side, as it always did.
       "ALTER TABLE round_findings ADD COLUMN side TEXT",
+      // A security candidate's outcome as the validator wrote it
+      // (`security_outcome`, the closed set): the one sign of a partial chain
+      // whose kind and word do not say so (`partialChainFindings`). NULL on a
+      // non-security entry and on a row recorded before the column.
+      "ALTER TABLE round_findings ADD COLUMN security_outcome TEXT",
       // The learner: the state a captured REVIEW was submitted
       // with (`approved` | `changes_requested` | `commented`, GitHub's own
       // word, lowercased). Nullable: inline and top-level comments have none,
@@ -2041,6 +2079,7 @@ export class StateStore {
     this.migrateDrainHold();
     this.migrateBreakerHeal();
     this.migrateSessionCommandCancelledStatus();
+    this.migrateOwedBaseRecheckKey();
     this.runDataMigrations();
   }
 
@@ -2203,6 +2242,31 @@ export class StateStore {
         DROP TABLE session_commands_before_cancelled;
         ${SESSION_COMMAND_INDEXES_SQL}
       `);
+    })();
+  }
+
+  /** A store first made by a build that keyed `owed_base_rechecks` another way
+   * keeps that key through every later boot (CREATE TABLE IF NOT EXISTS changes
+   * nothing), and `oweBaseRecheck`'s ON CONFLICT then names a key the table does
+   * not have: every owed base recheck throws. Rebuild the table on the current
+   * key, every row copied; an older key was coarser, so no two rows meet. */
+  private migrateOwedBaseRecheckKey(): void {
+    const keys = (
+      this.db.pragma("table_info(owed_base_rechecks)") as Array<{ name: string; pk: number }>
+    )
+      .filter((c) => c.pk > 0)
+      .sort((a, b) => a.pk - b.pk)
+      .map((c) => c.name);
+    if (keys.join(",") === OWED_BASE_RECHECK_KEY.join(",")) return;
+    const columns =
+      "pr, branch, before_sha, after_sha, attempts, next_attempt_at, last_error, created_at";
+    this.db.transaction(() => {
+      this.db.exec(`
+        CREATE TABLE owed_base_rechecks_key_upgrade ${OWED_BASE_RECHECK_COLUMNS_SQL};
+        INSERT INTO owed_base_rechecks_key_upgrade (${columns})
+          SELECT ${columns} FROM owed_base_rechecks;
+        DROP TABLE owed_base_rechecks;
+        ALTER TABLE owed_base_rechecks_key_upgrade RENAME TO owed_base_rechecks;`);
     })();
   }
 
@@ -3001,18 +3065,20 @@ export class StateStore {
       `INSERT INTO round_findings
          (pr, round_id, round_no, head_sha, finding_key, path, line, lens, tier, unplanned,
           severity, confidence, reachability, kind, disposition, axis, word, reason, evidence,
-          posted_as, raised_in_round, thread_id, recorded_at, title, lens_ids, side)
+          posted_as, raised_in_round, thread_id, recorded_at, title, lens_ids, side,
+          security_outcome)
        VALUES
          (@pr, @round_id, @round_no, @head_sha, @finding_key, @path, @line, @lens, @tier, @unplanned,
           @severity, @confidence, @reachability, @kind, @disposition, @axis, @word, @reason, @evidence,
-          @posted_as, @raised_in_round, @thread_id, @recorded_at, @title, @lens_ids, @side)
+          @posted_as, @raised_in_round, @thread_id, @recorded_at, @title, @lens_ids, @side,
+          @security_outcome)
        ON CONFLICT(pr, round_no, finding_key) DO UPDATE SET
          round_id=@round_id, head_sha=@head_sha, path=@path, line=@line, lens=@lens, tier=@tier,
          unplanned=@unplanned, severity=@severity, confidence=@confidence, reachability=@reachability,
          kind=@kind, disposition=@disposition, axis=@axis, word=@word, reason=@reason,
          evidence=@evidence, posted_as=@posted_as, raised_in_round=@raised_in_round,
          thread_id=@thread_id, recorded_at=@recorded_at, title=@title, lens_ids=@lens_ids,
-         side=@side`,
+         side=@side, security_outcome=@security_outcome`,
     );
     const write = this.db.transaction((rows: readonly RoundFindingInput[]) => {
       for (const f of rows) {
@@ -3096,15 +3162,16 @@ export class StateStore {
   /** The `partial-chain` records on a PR — exploit chains with more than
    * one unproven hop, never posted — newest round first, at most `limit`.
    * The chain's `delta` row reads them as unconfirmed leads. A partial chain
-   * is told by its kind (the lens judged it partial) or by the validator's
-   * DOUBTED word `partial-chain` on a chain the lens wrote `exploit-chain`,
-   * as secevidence.ts `isPartialChain` tells one; `security_outcome` has no
-   * column here. */
+   * is told by its kind (the lens judged it partial), by the validator's
+   * DOUBTED word `partial-chain` on a chain the lens wrote `exploit-chain`, or
+   * by the validator's written outcome alone (`security_outcome`, stored on
+   * the closed set), as secevidence.ts `isPartialChain` tells one. */
   partialChainFindings(pr: number, limit = 10): RoundFindingRow[] {
     return this.db
       .prepare(
         `SELECT * FROM round_findings WHERE pr = ?
-          AND (kind LIKE 'partial-chain%' OR lower(trim(coalesce(word, ''))) = 'partial-chain')
+          AND (kind LIKE 'partial-chain%' OR lower(trim(coalesce(word, ''))) = 'partial-chain'
+            OR security_outcome = 'partial-chain')
           ORDER BY round_no DESC, id DESC LIMIT ?`,
       )
       .all(pr, Math.max(0, limit)) as RoundFindingRow[];
@@ -4191,9 +4258,10 @@ export class StateStore {
    * goes, goes in this order: push recheck nudges, oldest first — the only
    * class a sweep re-raises (the reconcile push backstop asks the question
    * again once its claim is released); then every other ordinary wake,
-   * oldest first, a ci or base-advance recheck among them (nothing re-asks
-   * those, so they get no priority to go). Every evicted recheck's claim is
-   * released for pushes; CI/base questions retain their exact payload.
+   * oldest first, a ci or base-advance recheck among them (no backstop
+   * re-raises those from their trigger, so they get no priority to go). An
+   * evicted push recheck's claim is released; a CI/base question keeps its
+   * claim and its exact payload, which the receipt sweep delivers again.
    * Must run inside the caller's transaction with the capped-wake delete. */
   private trimHeldWakes(pr: number, cap = MAX_HELD_WAKES): EvictedWake[] {
     const protectedCount = (
@@ -4454,7 +4522,8 @@ export class StateStore {
       this.db
         .prepare(
           `SELECT COUNT(*) AS n FROM rounds
-            WHERE est_usd IS NULL AND (COALESCE(tokens_in, 0) > 0 OR COALESCE(tokens_out, 0) > 0)`,
+            WHERE est_usd IS NULL AND (COALESCE(tokens_in, 0) > 0 OR COALESCE(tokens_out, 0) > 0
+              OR COALESCE(tokens_cache_read, 0) > 0)`,
         )
         .get() as { n: number }
     ).n;
@@ -6745,13 +6814,13 @@ export class StateStore {
    * the attempts so far. */
   oweBaseRecheck(
     pr: number,
-    advance: { branch: string; before: string; after: string },
+    advance: BaseAdvanceRange,
     error: string,
     retryAfterMs: (attempts: number) => number,
   ): number {
     return this.db
       .transaction(() => {
-        const prior = this.owedBaseRecheck(pr, advance.branch, advance.after);
+        const prior = this.owedBaseRecheck(pr, advance);
         const attempts = (prior?.attempts ?? 0) + 1;
         const now = this.now().getTime();
         const due = new Date(now + retryAfterMs(attempts)).toISOString();
@@ -6760,7 +6829,7 @@ export class StateStore {
             `INSERT INTO owed_base_rechecks
                (pr, branch, before_sha, after_sha, attempts, next_attempt_at, last_error, created_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(pr, branch, after_sha) DO UPDATE SET
+             ON CONFLICT(${OWED_BASE_RECHECK_KEY.join(", ")}) DO UPDATE SET
                attempts = excluded.attempts, next_attempt_at = excluded.next_attempt_at,
                last_error = excluded.last_error`,
           )
@@ -6779,10 +6848,13 @@ export class StateStore {
       .immediate();
   }
 
-  owedBaseRecheck(pr: number, branch: string, after: string): OwedBaseRecheckRow | undefined {
+  /** The owed question for one advance (its branch and range), if one is owed. */
+  owedBaseRecheck(pr: number, advance: BaseAdvanceRange): OwedBaseRecheckRow | undefined {
     return this.db
-      .prepare("SELECT * FROM owed_base_rechecks WHERE pr = ? AND branch = ? AND after_sha = ?")
-      .get(pr, branch, after) as OwedBaseRecheckRow | undefined;
+      .prepare(
+        "SELECT * FROM owed_base_rechecks WHERE pr = ? AND branch = ? AND before_sha = ? AND after_sha = ?",
+      )
+      .get(pr, advance.branch, advance.before, advance.after) as OwedBaseRecheckRow | undefined;
   }
 
   /** Owed base-advance rechecks due at `now`, oldest first. */
@@ -6795,10 +6867,12 @@ export class StateStore {
   }
 
   /** The owed question is answered (asked, or nothing left to ask). */
-  settleBaseRecheck(pr: number, branch: string, after: string): void {
+  settleBaseRecheck(pr: number, advance: BaseAdvanceRange): void {
     this.db
-      .prepare("DELETE FROM owed_base_rechecks WHERE pr = ? AND branch = ? AND after_sha = ?")
-      .run(pr, branch, after);
+      .prepare(
+        "DELETE FROM owed_base_rechecks WHERE pr = ? AND branch = ? AND before_sha = ? AND after_sha = ?",
+      )
+      .run(pr, advance.branch, advance.before, advance.after);
   }
 
   /** The receipt guard's read (docs/archiving.md §8.1): the PR's
