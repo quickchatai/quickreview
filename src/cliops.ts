@@ -33,6 +33,7 @@ import type { RoundOrder } from "@quickchatai/pi-quickreview/src/types.js";
 import { createWorkerLiveness } from "./workerliveness.js";
 import { applyInterpretation, interpretEvent } from "./webhook.js";
 import { buildParts, type ProductionParts } from "./wire.js";
+import { APP_SECRET_FILES } from "./secretfiles.js";
 
 function dryGateResult(): GateResult {
   return { executed: false };
@@ -311,7 +312,10 @@ export function tunnelProbeDeps(
   let secret = "";
   if (!polling) {
     try {
-      secret = readFileSync(join(cfg.github.secrets_dir, "webhook_secret"), "utf8").trim();
+      secret = readFileSync(
+        join(cfg.github.secrets_dir, APP_SECRET_FILES.webhookSecret),
+        "utf8",
+      ).trim();
     } catch {
       // No secrets on this machine — the tunnel probe will fail with detail.
     }

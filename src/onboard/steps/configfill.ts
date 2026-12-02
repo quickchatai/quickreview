@@ -42,6 +42,7 @@
 // files live under the sandbox root derived from `adapters.paths.stateDir`.
 // Tests point both at a temp dir and fake the prompter — no network, no docker,
 // no real repo write.
+import { APP_SECRET_FILES } from "../../secretfiles.js";
 import { parse as parseToml } from "smol-toml";
 import { DRY_RUN_TOKEN, linesInMultilineValue, splitTail, tomlValueAt } from "../toml.js";
 export { splitTail } from "../toml.js";
@@ -963,11 +964,7 @@ export const DEFAULT_SECRETS_DIR = "";
 /** The secret files `deploy/collect-secrets.sh` requires, by deployment shape.
  * Read from ITS artefacts (the `deploy_shape` marker it writes) so this step
  * reports the same required set without duplicating the wizard's validators. */
-export const APP_SECRET_FILES = {
-  appId: "app_id",
-  pem: "app.pem",
-  webhookSecret: "webhook_secret",
-} as const;
+export { APP_SECRET_FILES };
 export const REQUIRED_SECRETS: readonly string[] = Object.values(APP_SECRET_FILES);
 /** The own-account route's one secret: the person's token, written by
  * `qcr github-token sync` (the github_account step runs it). */
@@ -1283,6 +1280,14 @@ function secretsReport(dir: string, userRoute: boolean): CheckResult {
   };
 }
 
+/** The `[github]` key each label role lives under — the one table the
+ * snapshot writer (here) and its reader (the App step) both go through. */
+export const LABEL_CONFIG_KEYS = {
+  trigger: "trigger_label",
+  in_progress: "in_progress_label",
+  reviewed: "reviewed_label",
+} as const;
+
 function recordChoices(
   ctx: StepContext,
   facts: FillFacts,
@@ -1303,9 +1308,9 @@ function recordChoices(
   // means rather than the shipped defaults (a customised label name would
   // otherwise be lost).
   ctx.recordChoice(CHOICE_KEYS.labels, {
-    trigger: parsed.github.trigger_label,
-    in_progress: parsed.github.in_progress_label,
-    reviewed: parsed.github.reviewed_label,
+    trigger: parsed.github[LABEL_CONFIG_KEYS.trigger],
+    in_progress: parsed.github[LABEL_CONFIG_KEYS.in_progress],
+    reviewed: parsed.github[LABEL_CONFIG_KEYS.reviewed],
   });
 }
 

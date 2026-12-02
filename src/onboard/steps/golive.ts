@@ -45,7 +45,7 @@ import {
   PROOF_CHOICE_KEY,
   PROOF_STEP_ID,
   parseProofRecord,
-  parseWhy,
+  observeRound,
   completedRound,
   type ProofRecord,
 } from "./proof.js";
@@ -244,21 +244,22 @@ export function goLiveStep(opts: GoLiveStepOptions = {}): OnboardingStep {
           `pull request reviewed end to end and read the result — run the ${PROOF_STEP_ID} step first.`,
       };
     }
-    const r = await transport.exec([
-      "node",
-      "dist/src/cli.js",
-      "why",
-      String(recorded.pr),
-      "--json",
-    ]);
-    const obs = r.code === 0 ? parseWhy(r.stdout) : null;
+    const { obs, detail: whyDetail } = await observeRound(transport, recorded.pr);
     if (obs === null) {
       return {
         proof: null,
         detail:
           `the proof round on #${recorded.pr} could not be re-checked against the daemon's own state ` +
-          `(${(r.stderr || r.stdout).trim().slice(0, 200) || `exit ${r.code}`}) — the flip is never made on the strength of the ` +
+          `(${whyDetail.slice(0, 200)}) — the flip is never made on the strength of the ` +
           "checklist file alone. Fix: make sure the daemon is running, then run this step again",
+      };
+    }
+    if (!recorded.review_shown) {
+      return {
+        proof: null,
+        detail:
+          `the proof round on #${recorded.pr} was recorded without the review being shown to you, so it is not evidence ` +
+          `that you read what the reviewer wrote. Fix: run the ${PROOF_STEP_ID} step again and read the review it shows`,
       };
     }
     // The daemon answered, so a missing round or another verdict disproves the

@@ -73,6 +73,7 @@ import {
   type StreamRunner,
 } from "./compose.js";
 import { assertNoDryRunEdit, patchToml, type TomlEdit } from "./configfill.js";
+import { deliverConfigChange } from "./configdelivery.js";
 import {
   declaredEmbedderOf,
   describeEmbedder,
@@ -401,7 +402,15 @@ export function bringUpStep(opts: BringUpStepOptions = {}): OnboardingStep {
       // reads it from on this route. config.toml is the truth; this is its
       // mirror, re-asserted on every bring-up so the two cannot drift apart.
       const embedder = declaredEmbedderOf(configText);
-      for (const [key, value] of embedderEnvEntries(embedder)) next = setEnvKey(next, key, value);
+      // An embedder CHANGE on an install that already had one recorded: the
+      // memory container is recreated by `up`, but the daemon reads config.toml
+      // too, so its reload is owed and delivered below.
+      let embedderChanged = false;
+      for (const [key, value] of embedderEnvEntries(embedder)) {
+        const before = readEnvKey(envText, key);
+        if (before !== null && before !== undefined && before !== value) embedderChanged = true;
+        next = setEnvKey(next, key, value);
+      }
       // And the local embedder's port and threads — the daemon
       // reads them from config.toml, the boot renders ov.conf from these.
       for (const [key, value] of localEmbedderEnvEntries(configText))
@@ -487,6 +496,15 @@ export function bringUpStep(opts: BringUpStepOptions = {}): OnboardingStep {
           memory: memoryOn(configText),
         }),
       );
+      if (embedderChanged && checks.every((c) => c.ok)) {
+        const delivery = await deliverConfigChange(
+          ctx,
+          opts.stream ? { stream: opts.stream } : {},
+          true,
+          BRINGUP_STEP_ID,
+        );
+        checks.push(...delivery.checks);
+      }
       const ok = checks.every((c) => c.ok);
       if (ok) ctx.recordChoice(CHOICE_KEYS.broughtUpAt, ctx.adapters.clock().toISOString());
       return { ok, checks, data: { profile, up_at: ctx.adapters.clock().toISOString() } };

@@ -43,14 +43,16 @@
 // step's own options — so the tests fake the whole flow and never bind a port
 // or touch the network.
 import { createPrivateKey, randomBytes, timingSafeEqual } from "node:crypto";
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { isAbsolute, join } from "node:path";
 import type { Socket } from "node:net";
 import { mintAppJwt } from "@quickchatai/pi-quickreview/src/githubAuth.js";
 import { sandboxRoot as appRoot } from "../../config.js";
 import { CHOICE_KEYS, REPO_SLUG_RE, botLoginFor, userAuthRecorded } from "../choices.js";
-import { APP_SECRET_FILES, CONFIG_FILL_STEP_ID } from "./configfill.js";
+import { CONFIG_FILL_STEP_ID, LABEL_CONFIG_KEYS } from "./configfill.js";
+import { APP_SECRET_FILES } from "../../secretfiles.js";
+import { DEFAULT_CHECKLIST_LABELS } from "../../checklist.js";
 import { readTomlKey, secretsDirFor } from "./ingress.js";
 import {
   sandboxRoot,
@@ -96,11 +98,7 @@ export const APP_HTML_URL_CHOICE_KEY = CHOICE_KEYS.appHtmlUrl;
 export const SECRET_FILES = APP_SECRET_FILES;
 
 /** config.example.toml's label defaults; a recorded choice overrides them. */
-export const DEFAULT_LABELS = {
-  trigger: "AI review requested",
-  in_progress: "AI review in progress",
-  reviewed: "Automatic Review",
-} as const;
+export const DEFAULT_LABELS = DEFAULT_CHECKLIST_LABELS;
 
 const LABEL_META: Array<{ key: keyof typeof DEFAULT_LABELS; color: string; description: string }> =
   [
@@ -338,16 +336,29 @@ export function writeCredentials(
 ): string[] {
   const problems = validateCredentialValues(v);
   if (problems.length > 0) return problems;
-  mkdirSync(secretsDir, { recursive: true, mode: 0o700 });
-  chmodSync(secretsDir, 0o700);
-  const put = (name: string, body: string): void => {
-    const path = join(secretsDir, name);
-    writeFileSync(path, body, { mode: 0o600 });
-    chmodSync(path, 0o600); // an existing file keeps its old mode otherwise
-  };
-  put(SECRET_FILES.appId, `${v.appId.trim()}\n`);
-  put(SECRET_FILES.pem, v.pem.endsWith("\n") ? v.pem : `${v.pem}\n`);
-  put(SECRET_FILES.webhookSecret, v.webhookSecret.trim());
+  // Stage every file beside its target first, then rename them into place: a
+  // write that fails halfway leaves the old set untouched and says so, instead
+  // of a half-landed credential set.
+  const files: Array<[string, string]> = [
+    [SECRET_FILES.appId, `${v.appId.trim()}\n`],
+    [SECRET_FILES.pem, v.pem.endsWith("\n") ? v.pem : `${v.pem}\n`],
+    [SECRET_FILES.webhookSecret, v.webhookSecret.trim()],
+  ];
+  const staged: Array<[string, string]> = [];
+  try {
+    mkdirSync(secretsDir, { recursive: true, mode: 0o700 });
+    chmodSync(secretsDir, 0o700);
+    for (const [name, body] of files) {
+      const tmp = join(secretsDir, `.${name}.${process.pid}.tmp`);
+      staged.push([tmp, join(secretsDir, name)]);
+      writeFileSync(tmp, body, { mode: 0o600 });
+      chmodSync(tmp, 0o600);
+    }
+    for (const [tmp, path] of staged) renameSync(tmp, path);
+  } catch (err) {
+    for (const [tmp] of staged) rmSync(tmp, { force: true });
+    return [`the credentials could not be written to ${secretsDir} (${String(err)})`];
+  }
   return [];
 }
 
@@ -1012,11 +1023,7 @@ export function labelSpecs(
     Record<keyof typeof DEFAULT_LABELS, unknown>
   >;
   return LABEL_META.map((meta) => {
-    const configKey = {
-      trigger: "trigger_label",
-      in_progress: "in_progress_label",
-      reviewed: "reviewed_label",
-    }[meta.key];
+    const configKey = LABEL_CONFIG_KEYS[meta.key];
     const override =
       (config !== null ? readTomlKey(config, "github", configKey) : null) ?? recorded[meta.key];
     return {

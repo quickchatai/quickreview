@@ -45,6 +45,7 @@ import { randomBytes } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { mintAppJwt, type FetchFn } from "@quickchatai/pi-quickreview/src/githubAuth.js";
+import { APP_SECRET_FILES } from "../secretfiles.js";
 
 /** The only permissions the companion's token is ever minted with. */
 export const COMPANION_GITHUB_PERMISSIONS: Readonly<Record<string, "read">> = Object.freeze({
@@ -371,8 +372,8 @@ export class CompanionGithubToken {
     let appId: string;
     let pem: string;
     try {
-      appId = readFileSync(join(this.opts.secretsDir, "app_id"), "utf8").trim();
-      pem = readFileSync(join(this.opts.secretsDir, "app.pem"), "utf8");
+      appId = readFileSync(join(this.opts.secretsDir, APP_SECRET_FILES.appId), "utf8").trim();
+      pem = readFileSync(join(this.opts.secretsDir, APP_SECRET_FILES.pem), "utf8");
     } catch {
       return {
         kind: "unavailable",
