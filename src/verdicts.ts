@@ -124,6 +124,7 @@ import {
 } from "@quickchatai/pi-quickreview/src/types.js";
 import {
   guardedNoopMatchesMark,
+  postedEventOf,
   postingKeyAnyHead,
   postingMarker,
   postingReceiptPath,
@@ -262,9 +263,50 @@ function selfRequeueBackoffMin(attempt: number): number {
 
 /** A failed posting proof, as far as the failure's class is concerned. */
 interface PostingProofFailure {
+  /** Why `failed`: `unconfirmed` (nothing says a review went out), `ambiguous`
+   * (a prepared receipt whose POST may have landed and whose marker reconcile
+   * did not complete), `contradicted` (evidence that disagrees with the round),
+   * `exhausted` (a deferred receipt whose daemon retry is over). Only the
+   * unposted `unconfirmed`/`exhausted` ones are transient. */
   failure?: "unconfirmed" | "ambiguous" | "contradicted" | "exhausted";
   unposted?: boolean;
 }
+
+/** What the posting proof found. The kind says which payload the caller may
+ * rely on: `confirmed` always carries the receipt, `skipped` always carries the
+ * guarded no-op record, and the failure classes only exist on `failed`. */
+type PostingProof =
+  | {
+      kind: "legacy" | "waiting";
+      detail?: string;
+      receipt?: undefined;
+      noop?: undefined;
+      failure?: undefined;
+      unposted?: undefined;
+    }
+  | {
+      kind: "confirmed";
+      detail?: string;
+      receipt: PostingReceipt;
+      noop?: undefined;
+      failure?: undefined;
+      unposted?: undefined;
+    }
+  | {
+      /** The guarded no-op record. */
+      kind: "skipped";
+      detail?: string;
+      receipt?: undefined;
+      noop: GuardedNoopReceipt;
+      failure?: undefined;
+      unposted?: undefined;
+    }
+  | ({
+      kind: "failed";
+      detail?: string;
+      receipt?: PostingReceipt;
+      noop?: undefined;
+    } & PostingProofFailure);
 
 /** The transient cause a failed posting proof proves, or undefined: only an
  * `unconfirmed` or `exhausted` failure whose evidence says nothing reached
@@ -1533,41 +1575,7 @@ export class VerdictWatcher {
   private async postingProof(
     round: RoundRow,
     verdict?: VerdictFile,
-  ): Promise<{
-    kind: "legacy" | "confirmed" | "waiting" | "failed" | "skipped";
-    detail?: string;
-    receipt?: PostingReceipt;
-    /** The guarded no-op record, when `kind` is `skipped`. */
-    noop?: GuardedNoopReceipt;
-    /** Why `failed`, for the one caller that may otherwise requeue — a
-     * stage limit:
-     *   - `unconfirmed`: nothing says a review went out — no receipt, or a
-     *     `prepared` one whose marker reconcile read GitHub and found nothing
-     *     (or a dry run, which never posts). Requeueing cannot post twice.
-     *   - `ambiguous`: a `prepared` receipt for exactly this round whose POST
-     *     may have landed, and the marker reconcile did not complete (the
-     *     read threw, or the adapter cannot read reviews). Unknown, never
-     *     read as "not posted".
-     *   - `contradicted`: evidence of a posting that disagrees with the round
-     *     (conflicting linkage, several matching reviews, a receipt or review
-     *     that does not match the verdict, a no-op record from the other
-     *     mode).
-     *   - `exhausted`: a `deferred` receipt whose daemon-owned
-     *     retry is over without a confirmed review — its window spent, a
-     *     guard refused it, or its handoff is unreadable. A POST may have
-     *     been sent (by the session, or by the retry after a deferral made
-     *     before any attempt), so never a requeue: every path fails it loud.
-     *     An ordinary delivery whose window ran out (its outbox job failed
-     *     with `exhausted_at`) is the same failure. */
-    failure?: "unconfirmed" | "ambiguous" | "contradicted" | "exhausted";
-    /** On an `unconfirmed` or `exhausted` failure: the evidence says nothing
-     * reached GitHub. `unconfirmed`: no posting receipt of any status exists
-     * for the round. `exhausted`: for a deferred receipt, GitHub was read and
-     * no review carries the marker; for an ordinary delivery, it sent no POST
-     * and no receipt of any status exists. Such a failure is transient (`TransientFailureCause`): it fails
-     * loud, and waits on the automatic retry rather than an operator. */
-    unposted?: boolean;
-  }> {
+  ): Promise<PostingProof> {
     if (!round.posting_key) return { kind: "legacy" };
     const expectedHead = verdict?.head_sha ?? postingKeyAnyHead(round.posting_key);
     const receipt = readPostingReceipt(this.postingReceiptDir(), round.pr, round.round_no);
@@ -1683,15 +1691,7 @@ export class VerdictWatcher {
           // it approved or blocked, or one still pending — is evidence the
           // round's posting cannot be read off, never a COMMENT (the posting
           // outbox reads them the same way).
-          const state = match.state.toUpperCase();
-          const actualEvent: PostingReceipt["actual_event"] | undefined =
-            state === "APPROVED"
-              ? "APPROVE"
-              : state === "CHANGES_REQUESTED"
-                ? "REQUEST_CHANGES"
-                : state === "COMMENTED"
-                  ? "COMMENT"
-                  : undefined;
+          const actualEvent = postedEventOf(match.state);
           if (!actualEvent)
             return {
               kind: "failed",
@@ -2504,7 +2504,7 @@ export class VerdictWatcher {
         // Guard 2 refused the post. The verdict in this file was never
         // published and is never applied — no label, no transition from it, no
         // reviewed-head mark, no escalation. The file is archived by the caller.
-        return (await this.settleGuardedNoop(round, proof.noop!, "verdict", v)) === "failed"
+        return (await this.settleGuardedNoop(round, proof.noop, "verdict", v)) === "failed"
           ? "failed"
           : "applied";
       }
@@ -2635,7 +2635,7 @@ export class VerdictWatcher {
       await stopLostLabelApply();
       return "applied";
     }
-    await this.safe(
+    await this.safeRetry(
       () => adapter.removeLabel(v.pr, cfg.github.in_progress_label),
       `remove ${cfg.github.in_progress_label} on #${v.pr}`,
     );
@@ -2643,7 +2643,7 @@ export class VerdictWatcher {
       await stopLostLabelApply();
       return "applied";
     }
-    await this.safe(
+    await this.safeRetry(
       () => adapter.addLabel(v.pr, cfg.github.reviewed_label),
       `add ${cfg.github.reviewed_label} on #${v.pr}`,
     );
@@ -4434,11 +4434,11 @@ export class VerdictWatcher {
           if (proof.kind === "skipped") {
             // Refused by guard 2 and no verdict file. The round is over
             // and nothing is owed; the delivered command stays as it is.
-            return (await this.settleGuardedNoop(round, proof.noop!, stage)) === "failed"
+            return (await this.settleGuardedNoop(round, proof.noop, stage)) === "failed"
               ? "failed_loud"
               : "settled";
           }
-          const receipt = proof.receipt!;
+          const receipt = proof.receipt;
           const why =
             stage === "settled_without_verdict"
               ? detail
@@ -5154,7 +5154,7 @@ export class VerdictWatcher {
         if (proof.kind === "skipped") {
           // Refused by guard 2, no verdict file by the deadline. Not
           // stuck, not failed — settled, and a late verdict file replays inertly.
-          await this.settleGuardedNoop(round, proof.noop!, "deadline");
+          await this.settleGuardedNoop(round, proof.noop, "deadline");
           continue;
         }
         if (proof.kind === "confirmed" && proof.receipt) {
@@ -5264,6 +5264,25 @@ export class VerdictWatcher {
       .catch((err: unknown) => this.log("verdicts: slack announcement failed", err))
       .finally(() => this.background.delete(job));
     this.background.add(job);
+  }
+
+  /** `safe` for a GitHub write whose failure leaves the PR's labels disagreeing
+   * with a completed review: a transient failure is retried (short backoff)
+   * before it is given up on and recorded. */
+  private async safeRetry<T>(
+    fn: () => Promise<T>,
+    what: string,
+    attempts = 3,
+  ): Promise<T | undefined> {
+    for (let i = 1; i < attempts; i++) {
+      try {
+        return await fn();
+      } catch (err) {
+        this.log(`verdicts: ${what} failed (attempt ${i}/${attempts}), retrying`, err);
+        await new Promise((resolve) => setTimeout(resolve, 100 * i * i));
+      }
+    }
+    return this.safe(fn, what);
   }
 
   private async safe<T>(fn: () => Promise<T>, what: string): Promise<T | undefined> {

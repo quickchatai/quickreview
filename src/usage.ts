@@ -453,7 +453,17 @@ const GIT_CONFIG_INJECTION_RE =
  * `writeTargetsIn`). This is the audit's only genuinely enumeration-free rule:
  * it keys on git's own documented config locations, not on an attack.
  */
-const GIT_CONFIG_SURFACE_PATH_RE = /(?:^|\/)(?:\.git\/|\.gitconfig$|git\/config$|\.gitattributes$)/;
+
+/** The pieces of regex alternation for a list of literal names. */
+const reAlt = (names: readonly string[]): string =>
+  names.map((n) => n.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")).join("|");
+/** Git's own config file names (besides anything under `.git/`) — the one
+ * vocabulary the path rule and the shell-write target below both read. */
+const GIT_CONFIG_SURFACE_NAMES = [".gitconfig", "git/config", ".gitattributes"] as const;
+const GIT_CONFIG_NAMES_ALT = reAlt(GIT_CONFIG_SURFACE_NAMES);
+const GIT_CONFIG_SURFACE_PATH_RE = new RegExp(
+  String.raw`(?:^|\/)(?:\.git\/|(?:${GIT_CONFIG_NAMES_ALT})$)`,
+);
 
 /** The operators that WRITE the word after them: a redirection (`>`, `>>`,
  * every other spelling folded onto those by `normalizeRedirections`) and the
@@ -461,6 +471,18 @@ const GIT_CONFIG_SURFACE_PATH_RE = /(?:^|\/)(?:\.git\/|\.gitconfig$|git\/config$
  * `git show` and `git diff` write into (the guard refuses it; this is what
  * makes a write that got past it visible). */
 const WRITE_OPERATOR = String.raw`(?:>>?|--output[=\s])\s*`;
+/** A bash WRITE to `target`: a redirection/`--output` target, or `sed -i`'s.
+ * The one grammar every protected-surface rule below shares. */
+const writeToTargetRe = (target: string): RegExp =>
+  new RegExp(
+    String.raw`(?:` +
+      WRITE_OPERATOR +
+      target +
+      String.raw`|\bsed\s+(?:-\S+\s+)*-[a-zA-Z]*i\S*(?:\s+\S+)*?\s+` +
+      target +
+      String.raw`)`,
+  );
+
 /** Where a protected NAME ends in a bare command: the end of its shell word.
  * A name is a whole file name, as the guard and the path rules below read it
  * — `config.toml.bak` or `.gitconfig.orig` is another file, not that one. */
@@ -470,15 +492,8 @@ const NAME_END = String.raw`(?=[\s;&|()<>]|$)`;
  * bare mention is not enough — `git show HEAD:.gitattributes` is a legitimate
  * read of a file the PR touched, and auditing it as a config write would be
  * the kind of routine false line that teaches an operator to skip the event. */
-const GIT_CONFIG_SURFACE_TARGET = String.raw`\S*(?:\.git\/\S*|(?:\.gitconfig|git\/config|\.gitattributes)${NAME_END})`;
-const GIT_CONFIG_SURFACE_WRITE_RE = new RegExp(
-  String.raw`(?:` +
-    WRITE_OPERATOR +
-    GIT_CONFIG_SURFACE_TARGET +
-    String.raw`|\bsed\s+(?:-\S+\s+)*-[a-zA-Z]*i\S*(?:\s+\S+)*?\s+` +
-    GIT_CONFIG_SURFACE_TARGET +
-    String.raw`)`,
-);
+const GIT_CONFIG_SURFACE_TARGET = String.raw`\S*(?:\.git\/\S*|(?:${GIT_CONFIG_NAMES_ALT})${NAME_END})`;
+const GIT_CONFIG_SURFACE_WRITE_RE = writeToTargetRe(GIT_CONFIG_SURFACE_TARGET);
 
 /**
  * A write landing on THIS system's own policy surface — the same
@@ -518,19 +533,10 @@ const POLICY_SURFACE_DIRS = [
 ] as const;
 /** The names above as one regex alternation — the one vocabulary the shell
  * rule, the write-tool path rule and the pattern expansion below all read. */
-const reAlt = (names: readonly string[]): string =>
-  names.map((n) => n.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")).join("|");
 const POLICY_FILES_ALT = reAlt(POLICY_SURFACE_FILES);
 const POLICY_DIRS_ALT = reAlt(POLICY_SURFACE_DIRS);
 const POLICY_SURFACE_TARGET = String.raw`(?:\S*\/)?(?:(?:${POLICY_FILES_ALT})${NAME_END}|(?:${POLICY_DIRS_ALT})\/\S+)`;
-const POLICY_SURFACE_WRITE_RE = new RegExp(
-  String.raw`(?:` +
-    WRITE_OPERATOR +
-    POLICY_SURFACE_TARGET +
-    String.raw`|\bsed\s+(?:-\S+\s+)*-[a-zA-Z]*i\S*(?:\s+\S+)*?\s+` +
-    POLICY_SURFACE_TARGET +
-    String.raw`)`,
-);
+const POLICY_SURFACE_WRITE_RE = writeToTargetRe(POLICY_SURFACE_TARGET);
 
 /** The same policy surface as a WRITE-TOOL target path: `config.toml`
  * or an agent-context file at any depth, or anything under scripts/dist/extensions/prompts/agents/seeds/.pi
@@ -548,14 +554,7 @@ const POLICY_SURFACE_PATH_RE = new RegExp(
  * purpose.
  */
 const MEMORY_SCOPE_TARGET = String.raw`(?:\S*\/)?(?:recall-hints(?:\/\S*)?|retired-uris\.json(?:\.tmp-\S*)?)(?=[\s;&|()<>]|$)`;
-const MEMORY_SCOPE_WRITE_RE = new RegExp(
-  String.raw`(?:` +
-    WRITE_OPERATOR +
-    MEMORY_SCOPE_TARGET +
-    String.raw`|\bsed\s+(?:-\S+\s+)*-[a-zA-Z]*i\S*(?:\s+\S+)*?\s+` +
-    MEMORY_SCOPE_TARGET +
-    String.raw`)`,
-);
+const MEMORY_SCOPE_WRITE_RE = writeToTargetRe(MEMORY_SCOPE_TARGET);
 
 /** The same memory-scope files as a WRITE-TOOL target path: the hint dir and
  * anything in it, the retired list and its atomic-write temp — the guard's
@@ -575,14 +574,7 @@ const DELIVERY_TARGET =
   String.raw`(?:\S*\/)?(?:inject(?:\/\S*)?|\.done(?:\/\S*)?|` +
   WAKE_FILE_NAME +
   String.raw`)(?=[\s;&|()<>]|$)`;
-const DELIVERY_WRITE_RE = new RegExp(
-  String.raw`(?:` +
-    WRITE_OPERATOR +
-    DELIVERY_TARGET +
-    String.raw`|\bsed\s+(?:-\S+\s+)*-[a-zA-Z]*i\S*(?:\s+\S+)*?\s+` +
-    DELIVERY_TARGET +
-    String.raw`)`,
-);
+const DELIVERY_WRITE_RE = writeToTargetRe(DELIVERY_TARGET);
 
 /** The same wake-delivery files as a WRITE-TOOL target path — the guard's
  * shapes. */
@@ -919,9 +911,7 @@ function segmentLaunch(segment: string): SegmentLaunch {
       }
       xargsOptions = false;
     }
-    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(t)) continue;
-    if (t === "env" || (t.startsWith("-") && t.length <= 3)) continue;
-    if (/^\d*[<>]/.test(t)) continue;
+    if (launchPrefixKind(t) !== null) continue;
     if (xargs !== null && t === "{}") continue;
     const base = t.slice(t.lastIndexOf("/") + 1);
     if (base === "xargs" && xargs === null) {
@@ -933,6 +923,17 @@ function segmentLaunch(segment: string): SegmentLaunch {
   }
   // A bare `xargs` runs echo over its input.
   return { program: xargs === null ? null : "echo", xargs };
+}
+
+/** How a token in front of a program reads: a `VAR=val` assignment, other
+ * skippable prefix (`env`, a short option, a redirection remnant), or null for
+ * the program itself. The one interpretation `segmentLaunch` and
+ * `assignmentPrefix` share. */
+function launchPrefixKind(t: string): "assign" | "skip" | null {
+  if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(t)) return "assign";
+  if (t === "env" || (t.startsWith("-") && t.length <= 3)) return "skip";
+  if (/^\d*[<>]/.test(t)) return "skip";
+  return null;
 }
 
 /** The program a segment runs (`segmentLaunch`). */
@@ -947,13 +948,9 @@ function assignmentPrefix(segment: string): string {
   for (const raw of segment.trim().split(/\s+/)) {
     const t = raw.replace(/^['"(]+|['")]+$/g, "");
     if (t.length === 0) continue;
-    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(t)) {
-      out.push(t);
-      continue;
-    }
-    if (t === "env" || (t.startsWith("-") && t.length <= 3)) continue;
-    if (/^\d*[<>]/.test(t)) continue; // a redirection remnant, as segmentProgram skips
-    break;
+    const kind = launchPrefixKind(t);
+    if (kind === "assign") out.push(t);
+    else if (kind === null) break;
   }
   return out.join(" ");
 }
