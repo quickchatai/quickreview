@@ -25,6 +25,13 @@ import { join } from "node:path";
 import { checkAnchor, runsByPath, type Side } from "@quickchatai/pi-quickreview/src/anchors.js";
 import { MUTATION_KINDS, type MutationKind } from "@quickchatai/pi-quickreview/src/gate.js";
 import { parseHunkHeader } from "@quickchatai/pi-quickreview/src/hunkheader.js";
+import {
+  CHECK_THIS_TAG,
+  DEFERRED_TAG,
+  POSTING_TAG_WORDS,
+  bareTag,
+  isSanctionedTag,
+} from "@quickchatai/pi-quickreview/src/severity.js";
 
 // ---- shapes ------------------------------------------------------------------
 
@@ -324,10 +331,50 @@ function pathFrom(text: string): { path: string; line?: number } {
   return m[2] ? { path: m[1], line: Number(m[2]) } : { path: m[1] };
 }
 
-/** Pull the blocker-grade findings out of a review: every inline comment that
- * carries a blocker marker, plus body bullets that do. Deliberately generous —
- * an over-collected row shows up as an unmatched flag for the human, which is
- * the safe direction. */
+/** The sanctioned tag words a posted comment or bullet opens with, after any
+ * markdown wrappers (`[deferred] [blocker] title` → ["deferred", "blocker"]). */
+function leadingTagWords(text: string): string[] {
+  const words: string[] = [];
+  let rest = text.replace(/^[\s*_`~>]+/, "");
+  for (;;) {
+    const m = /^\[([^\]\n]{1,40})\]\s*/.exec(rest);
+    if (!m || !isSanctionedTag(m[1])) return words;
+    words.push(bareTag(m[1]));
+    rest = rest.slice(m[0].length);
+  }
+}
+
+const NOT_HOLDING = new Set([bareTag(DEFERRED_TAG), bareTag(CHECK_THIS_TAG)]);
+
+/** What a finding's own tag says about blocking (the closed grammar,
+ * packages/pi-plugin/src/severity.ts): a `[blocker]` blocks, under
+ * `[ask your human]` too, which keeps a blocker's protection; `[deferred]` and
+ * `[check this]` never hold the merge, and a `[nit]` or `[question]` is no
+ * blocker whatever words it uses. Null when it carries no sanctioned tag. */
+function taggedBlocker(text: string): boolean | null {
+  const words = leadingTagWords(text);
+  if (words.some((w) => NOT_HOLDING.has(w))) return false;
+  const posting = words.find((w) => (POSTING_TAG_WORDS as readonly string[]).includes(w));
+  return posting === undefined ? null : posting === "blocker";
+}
+
+/** A body section the renderers fill with items the review did not block on:
+ * nits, questions, deferrals, the human double-check list. */
+const NON_BLOCKING_HEADING = /\b(nits?|questions?|deferred|double-check|non-blocking)\b/i;
+
+type Section = "blocker" | "non-blocking" | "other";
+
+function sectionOf(heading: string): Section {
+  if (BLOCKER_MARKERS.test(heading) && !/non-blocking/i.test(heading)) return "blocker";
+  return NON_BLOCKING_HEADING.test(heading) ? "non-blocking" : "other";
+}
+
+/** Pull the blocker-grade findings out of a review: what the review blocked
+ * on. A finding's own sanctioned tag decides first, then its body section; an
+ * untagged finding outside any classed section (a hand-written review) counts
+ * when it carries a blocker word. Generous there — an over-collected row
+ * shows up as an unmatched flag for the human — but never against the
+ * review's own word: a deferred or a nit finding is not a blocker. */
 export function extractBlockers(review: ReviewSnapshot): Finding[] {
   return extractFindingsWhere(review, true);
 }
@@ -342,7 +389,7 @@ export function extractAllFindings(review: ReviewSnapshot): Finding[] {
 function extractFindingsWhere(review: ReviewSnapshot, blockersOnly: boolean): Finding[] {
   const found: Finding[] = [];
   for (const c of review.comments) {
-    if (blockersOnly && !BLOCKER_MARKERS.test(c.body)) continue;
+    if (blockersOnly && !(taggedBlocker(c.body) ?? BLOCKER_MARKERS.test(c.body))) continue;
     found.push({
       path: c.path,
       line: c.line,
@@ -351,17 +398,22 @@ function extractFindingsWhere(review: ReviewSnapshot, blockersOnly: boolean): Fi
       origin: "inline",
     });
   }
-  let underBlockerHeading = false;
+  let section: Section = "other";
   for (const rawLine of review.body.split("\n")) {
     const line = rawLine.trim();
     if (/^#{1,6}\s/.test(line)) {
-      underBlockerHeading = BLOCKER_MARKERS.test(line);
+      section = sectionOf(line);
       continue;
     }
     const isBullet = /^([-*]|\d+\.)\s+/.test(line);
     if (!isBullet) continue;
-    if (blockersOnly && !underBlockerHeading && !BLOCKER_MARKERS.test(line)) continue;
     const text = line.replace(/^([-*]|\d+\.)\s+/, "");
+    if (blockersOnly) {
+      const blocks =
+        taggedBlocker(text) ??
+        (section === "blocker" ? true : section === "non-blocking" ? false : BLOCKER_MARKERS.test(line));
+      if (!blocks) continue;
+    }
     const { path, line: ln } = pathFrom(text);
     found.push({
       path,

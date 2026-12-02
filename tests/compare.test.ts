@@ -266,6 +266,52 @@ describe("(a) blocker parity", () => {
     expect(short.map((r) => r.status)).toEqual(["matched"]);
   });
 
+  // A blocker is what the review blocked on, and its own tag says so:
+  // `[deferred]` and `[check this]` never hold the merge, a `[nit]` or a
+  // `[question]` is not a blocker whatever words it uses, and
+  // `[ask your human] [blocker]` keeps a blocker's protection. The body's
+  // Deferred and double-check sections are the same items. Only an untagged
+  // comment (a hand-written review) falls back to the blocker words.
+  // MUTATION: test BLOCKER_MARKERS alone on every inline comment again — this fails.
+  it("counts a finding as a blocker only when the review blocked on it", () => {
+    const sandbox: ReviewSnapshot = {
+      source: "sandbox",
+      state: "COMMENT",
+      body: [
+        "### Deferred",
+        "",
+        "- `api/handler.py:44` — blocker: commit outside the retry wrapper _(P1/0.90, pass-x)_",
+        "",
+        "### For a human to double-check",
+        "",
+        "- `api/handler.py:11` — critical: token validation before the context build",
+      ].join("\n"),
+      comments: [
+        {
+          path: "api/handler.py",
+          line: 44,
+          body: "[deferred] [blocker] Transaction commit happens outside the retry wrapper\n\nFiled as #12.",
+        },
+        {
+          path: "api/handler.py",
+          line: 11,
+          body: "[check this] Critical: is the token validation before the context build?",
+        },
+        { path: "api/handler.py", line: 12, body: "[nit] Critical-path naming is unclear" },
+        { path: "api/handler.py", line: 13, body: "[question] Is this blocking the event loop?" },
+        {
+          path: "api/handler.py",
+          line: 14,
+          body: "[ask your human] [blocker] Token cache is shared across tenants",
+        },
+      ],
+    };
+    expect(extractBlockers(sandbox).map((f) => f.line)).toEqual([14]);
+    // So a deferred blocker never satisfies parity for an old-flow blocker.
+    const rows = blockerParity(extractBlockers(oldReview), extractBlockers(sandbox));
+    expect(rows.filter((r) => r.status === "missed-by-sandbox")).toHaveLength(2);
+  });
+
   it("theme words drop stopwords and short tokens; jaccard is symmetric", () => {
     expect(themeWords("The token validation is missing")).toEqual([
       "token",
