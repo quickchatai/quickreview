@@ -970,8 +970,7 @@ export function installFeedbackTab(
           st.armed = undefined; // any pointer move away from the armed row disarms
           break;
         case "url":
-          theApp.hooks.openUrl?.(action.url);
-          theApp.notice(`opened ${action.url}`);
+          theApp.openInBrowser(action.url);
           return true;
       }
       theApp.repaint();

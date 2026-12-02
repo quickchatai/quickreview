@@ -106,7 +106,7 @@ the PRS header says what to do: select a pull request, then `R`.
 | `[` / `]` | transcript viewer only: previous / next stream of the shown round — the main session, then each lens (a click on a started lens row of the progress panel picks that run of the lens, while the viewer shows the panel's round) |
 | `<` / `>` | transcript viewer only: an earlier / later round; the newest round is followed |
 | `m` | quick-message the selected PR's session |
-| `g` | open the PR on GitHub (PR numbers are Ctrl+clickable links) |
+| `g` | open the PR on GitHub (PR numbers are Ctrl+clickable links); a TUI running in the release container (the wrapper's `qcr tui`) cannot reach your browser, so it shows the URL instead |
 | `e` | the events overlay — j/k scroll, e/Esc close, click an event to jump to its PR |
 | `u` | unwedge: cancel the running round and re-queue it — nothing posted, no GitHub write |
 | `F` | clear the board filter the PRS title is advertising |

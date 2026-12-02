@@ -579,7 +579,7 @@ describe("memory forward on the tab", () => {
   it("W opens the studio URL through the app's browser hook", async () => {
     const rig = await loaded({ forward: stubForward(UP) });
     const opened: string[] = [];
-    rig.app.hooks.openUrl = (url) => opened.push(url);
+    rig.app.hooks.openUrl = (url) => void opened.push(url);
     key(rig, { kind: "char", ch: "W" });
     expect(opened).toEqual(["http://127.0.0.1:1933/studio"]);
   });
@@ -587,7 +587,7 @@ describe("memory forward on the tab", () => {
   it("W with the forward down opens nothing and says why", async () => {
     const rig = await loaded({ forward: stubForward(DOWN) });
     const opened: string[] = [];
-    rig.app.hooks.openUrl = (url) => opened.push(url);
+    rig.app.hooks.openUrl = (url) => void opened.push(url);
     key(rig, { kind: "char", ch: "W" });
     expect(opened).toEqual([]);
     expect(rig.learning.store.status).toContain("no web UI");
@@ -596,7 +596,7 @@ describe("memory forward on the tab", () => {
   it("clicking the studio row opens the same URL the key does", async () => {
     const rig = await loaded({ forward: stubForward(UP) });
     const opened: string[] = [];
-    rig.app.hooks.openUrl = (url) => opened.push(url);
+    rig.app.hooks.openUrl = (url) => void opened.push(url);
     const frame = rig.app.hooks.tabs.memory!.screen(rig.app, 110, 30);
     const zone = frame.zones.find(
       (z) =>

@@ -397,7 +397,7 @@ describe("the board's verbs are the board's", () => {
     let unwedged = 0;
     rig.app.hooks.unwedge = () => void (unwedged += 1);
     const opened: string[] = [];
-    rig.app.hooks.openUrl = (u) => opened.push(u);
+    rig.app.hooks.openUrl = (u) => void opened.push(u);
     rig.app.selectPr(5012);
     const running = rig.app.run();
     rig.streams.type("u");

@@ -498,8 +498,7 @@ export function installMemoryTab(app: App, store: LearningStore): MemoryTabState
           theApp.repaint();
           return true;
         case "url":
-          theApp.hooks.openUrl?.(action.url);
-          theApp.notice(`opened ${action.url}`);
+          theApp.openInBrowser(action.url);
           return true;
       }
     },
@@ -557,8 +556,7 @@ export function installMemoryTab(app: App, store: LearningStore): MemoryTabState
                 theApp.repaint();
                 return true;
               }
-              theApp.hooks.openUrl?.(fwd.studioUrl);
-              theApp.notice(`opened ${fwd.studioUrl}`);
+              theApp.openInBrowser(fwd.studioUrl);
               return true;
             }
             case "n":

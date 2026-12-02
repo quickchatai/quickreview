@@ -300,7 +300,7 @@ describe("[T1] every registered key is answerable", () => {
     // operator's browser and changes nothing on screen. Not recording it
     // would report the most obviously working key on the board as dead.
     const opened: string[] = [];
-    app.hooks.openUrl = (url) => opened.push(url);
+    app.hooks.openUrl = (url) => void opened.push(url);
 
     /**
      * The tabs' OWN view models, beside `app.view`.

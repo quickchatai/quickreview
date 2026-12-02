@@ -554,9 +554,11 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
     durableDeploy.startOrAttach(runId, version, onData, onExit);
   app.view.repo = full.github.repo;
   const { spawn } = await import("node:child_process");
-  const { openUrlDetached } = await import("./openurl.js");
+  const { browserOpenerFor } = await import("./openurl.js");
   const { existsSync, mkdirSync, readFileSync, writeFileSync } = await import("node:fs");
-  app.hooks.openUrl = (url) => openUrlDetached(url, (line) => app.notice(line));
+  // In the release image (the wrapper's `qcr tui`) no launcher reaches the
+  // operator's desktop: the opener says the URL instead of claiming it opened.
+  app.hooks.openUrl = browserOpenerFor(sandboxRoot(), process.env, (line) => app.notice(line));
   const marker = join(sandboxRoot(), "state", "tui-help-shown");
   app.hooks.helpSeen = {
     get: () => existsSync(marker),

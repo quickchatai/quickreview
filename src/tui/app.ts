@@ -124,8 +124,11 @@ export interface AppHooks {
   /** The board's `I` — ask the companion to run its setup skill
    * (an inject into its own column, src/tui/setupentry.ts) and focus it. */
   setup?: (app: App) => void;
-  /** Open a URL in the user's browser (default: xdg-open, detached). */
-  openUrl?: (url: string) => void;
+  /** Open a URL in the user's browser (default: xdg-open, detached). `false`
+   * means it did not open it and has said why on the notice line
+   * (src/tui/openurl.ts `browserOpenerFor`); callers go through
+   * `App.openInBrowser`, which then claims nothing. */
+  openUrl?: (url: string) => boolean | void;
   /** First-launch marker (read, write). Default: state/tui-help-shown. */
   helpSeen?: { get(): boolean; set(): void };
   /** Called after every poll and every events refresh — the ambient
@@ -981,8 +984,14 @@ export class App {
   private openGithub(pr?: number): void {
     const n = pr ?? this.selectedPrNumber();
     if (n === undefined || !this.view.repo) return;
-    this.hooks.openUrl?.(prUrl(this.view.repo, n));
-    this.notice(`opened #${n} on GitHub`);
+    this.openInBrowser(prUrl(this.view.repo, n), `opened #${n} on GitHub`);
+  }
+
+  /** Hand `url` to the operator's browser and say `opened` — unless the
+   * opener did not open it, in which case its own word on why stands. */
+  openInBrowser(url: string, opened = `opened ${url}`): void {
+    if (this.hooks.openUrl?.(url) === false) return;
+    this.notice(opened);
   }
 
   /** The selected row's PR number. Public because `selectedSession()` is the
