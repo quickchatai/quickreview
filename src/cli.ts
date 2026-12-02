@@ -50,6 +50,7 @@ import {
   renderTimeline,
 } from "./metrics.js";
 import { CommandDrainSender, drainPayload, droppedDeliveriesNote } from "./tui/deploy-drain.js";
+import { opsDay, zoneDayBounds } from "./eod.js";
 import {
   locateConfig,
   locateKeysFile,
@@ -588,12 +589,13 @@ function cmdStatus(): void {
   console.log(renderStatus(JSON.parse(readFileSync(path, "utf8")) as StatusSnapshot));
 }
 
-/** `qcr spend`, as its two lines: all time, and `today` (a UTC `YYYY-MM-DD`).
- * A sum is pi's list prices over the rounds that have one; the rounds that
- * recorded tokens and no price are said beside it, never inside it as $0. */
-export function spendLines(store: StateStore, today: string): string[] {
+/** `qcr spend`, as its two lines: all time, and `today` — the calendar day
+ * `today` in `timeZone` (`[ops] timezone`; UTC unless named), said with its
+ * zone. A sum is pi's list prices over the rounds that have one; the rounds
+ * that recorded tokens and no price are said beside it, never inside it as $0. */
+export function spendLines(store: StateStore, today: string, timeZone = "UTC"): string[] {
   // est_usd is the one spend field; expired rounds count (`roundUsage`).
-  const todayRounds = store.roundsOn(today);
+  const todayRounds = opsDayRows(store, today, timeZone).rounds;
   const day = roundUsage(todayRounds);
   const totals = store.db
     .prepare(
@@ -602,14 +604,15 @@ export function spendLines(store: StateStore, today: string): string[] {
     .get() as { tin: number; tout: number };
   return [
     `total spend: ${spendText(store.totalSpend(), store.totalUnknownSpendRounds(), "at list prices")} — ${totals.tin} in / ${totals.tout} out tokens`,
-    `today (${today}): ${spendText(day.spend_usd, day.unknown_spend_rounds)} across ${todayRounds.length} rounds — ${day.tokens_in} in / ${day.tokens_out} out tokens`,
+    `today (${today}, ${timeZone}): ${spendText(day.spend_usd, day.unknown_spend_rounds)} across ${todayRounds.length} rounds — ${day.tokens_in} in / ${day.tokens_out} out tokens`,
   ];
 }
 
 function cmdSpend(): void {
+  const timeZone = loadConfig().ops.timezone;
   const store = openStore();
   try {
-    for (const line of spendLines(store, new Date().toISOString().slice(0, 10))) console.log(line);
+    for (const line of spendLines(store, opsDay(timeZone), timeZone)) console.log(line);
   } finally {
     store.close();
   }
@@ -622,12 +625,13 @@ export function roundSpendWord(r: Pick<RoundRow, "est_usd" | "tokens_in" | "toke
   return spendIsUnknown(r) ? "unknown" : "—";
 }
 
-function cmdToday(): void {
+/** `qcr today`: the operations day (`[ops] timezone`), named with its zone. */
+function cmdToday(timeZone: string): void {
   const store = openStore();
   try {
-    const today = new Date().toISOString().slice(0, 10);
-    const rounds = store.roundsOn(today);
-    console.log(`rounds on ${today}: ${rounds.length}`);
+    const today = opsDay(timeZone);
+    const { rounds, events } = opsDayRows(store, today, timeZone);
+    console.log(`rounds on ${today} (${timeZone}): ${rounds.length}`);
     for (const r of rounds) {
       const tokens =
         r.tokens_in !== null || r.tokens_out !== null
@@ -639,8 +643,7 @@ function cmdToday(): void {
         `#${r.pr} round ${r.round_no} (${r.round_type}) [${r.status}]${why} verdict=${r.verdict ?? "—"} spend=${roundSpendWord(r)}${tokens} lenses=${r.lenses}`,
       );
     }
-    console.log(todayCancellationLine(cancellationsOn(store, today)));
-    const events = store.eventsOn(today);
+    console.log(todayCancellationLine(tallyCancellations(rounds)));
     console.log(`events: ${events.length}`);
     for (const e of events.slice(-40)) console.log(`  ${e.ts} ${e.kind}${e.pr ? ` #${e.pr}` : ""}`);
   } finally {
@@ -860,11 +863,32 @@ export function whyJson(store: StateStore, n: number, archiveDir: string): WhyPa
   return payload;
 }
 
+/** One operations day's rows: the rounds started and the events logged
+ * between that zone's midnights (`zoneDayBounds`, DST-correct). */
+function opsDayRows(
+  store: StateStore,
+  date: string,
+  timeZone: string,
+): { rounds: RoundRow[]; events: ReturnType<StateStore["eventsBetween"]> } {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date);
+  if (!m) throw new Error(`not a YYYY-MM-DD day: ${date}`);
+  const { start, end } = zoneDayBounds(Number(m[1]), Number(m[2]), Number(m[3]), timeZone);
+  return {
+    rounds: store.roundsStartedBetween(start.toISOString(), end.toISOString()),
+    events: store.eventsBetween(start.toISOString(), end.toISOString()),
+  };
+}
+
+/** `qcr today --json`: the operations day `today` in `timeZone` (`[ops]
+ * timezone`; UTC when a config names none), and the zone it was counted in. */
 export function todayJson(
   store: StateStore,
   today: string,
+  timeZone = "UTC",
 ): {
   date: string;
+  /** The IANA zone whose calendar day `date` is. */
+  timezone: string;
   rounds: unknown[];
   spend_usd: number;
   unknown_spend_rounds: number;
@@ -873,21 +897,26 @@ export function todayJson(
   events: unknown[];
   cancellations: CancellationTally[];
 } {
-  const rounds = store.roundsOn(today);
+  const { rounds, events } = opsDayRows(store, today, timeZone);
   return {
     date: today,
+    timezone: timeZone,
     rounds,
     ...roundUsage(rounds),
-    events: store.eventsOn(today),
-    cancellations: cancellationsOn(store, today),
+    events,
+    cancellations: tallyCancellations(rounds),
   };
 }
 
-/** Today's cancellations grouped by cause — the same tally the
- * metrics payload carries, scoped to one timezone-agnostic ISO date so `qcr
- * today` can print it beside the rounds it explains. */
-export function cancellationsOn(store: StateStore, date: string): CancellationTally[] {
-  return tallyCancellations(store.roundsOn(date));
+/** One day's cancellations grouped by cause — the same tally the metrics
+ * payload carries — for the calendar day `date` in `timeZone` (UTC unless
+ * named), so `qcr today` can print it beside the rounds it explains. */
+export function cancellationsOn(
+  store: StateStore,
+  date: string,
+  timeZone = "UTC",
+): CancellationTally[] {
+  return tallyCancellations(opsDayRows(store, date, timeZone).rounds);
 }
 
 /** `qcr today`'s one-line cancellation summary. Never silent: "none" is an
@@ -2185,16 +2214,18 @@ export async function main(rawArgv: string[]): Promise<void> {
     case "spend":
       return cmdSpend();
     case "today": {
+      // The operations day: [ops] timezone defines whose calendar day it is.
+      const timeZone = loadConfig().ops.timezone;
       if (json) {
         const store = openStore();
         try {
-          console.log(JSON.stringify(todayJson(store, new Date().toISOString().slice(0, 10))));
+          console.log(JSON.stringify(todayJson(store, opsDay(timeZone), timeZone)));
         } finally {
           store.close();
         }
         return;
       }
-      return cmdToday();
+      return cmdToday(timeZone);
     }
     case "why": {
       const n = Number(rest[0]);

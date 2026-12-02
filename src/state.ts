@@ -8002,6 +8002,23 @@ export class StateStore {
     }
   }
 
+  /** Events whose `ts` falls in [startIso, endIso) — both UTC ISO instants
+   * (every writer uses `toISOString()`), in log order. The zone-local-day
+   * reader: `eventsOn` buckets by the UTC date prefix. */
+  eventsBetween(
+    startIso: string,
+    endIso: string,
+  ): Array<{ ts: string; kind: string; pr: number | null; payload: string | null }> {
+    return this.db
+      .prepare("SELECT ts, kind, pr, payload FROM events WHERE ts >= ? AND ts < ? ORDER BY id")
+      .all(startIso, endIso) as Array<{
+      ts: string;
+      kind: string;
+      pr: number | null;
+      payload: string | null;
+    }>;
+  }
+
   eventsOn(
     dateIso: string,
   ): Array<{ ts: string; kind: string; pr: number | null; payload: string | null }> {

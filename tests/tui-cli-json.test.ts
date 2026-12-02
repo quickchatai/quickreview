@@ -120,6 +120,48 @@ describe("todayJson", () => {
   });
 });
 
+// [ops] timezone defines whose calendar day the system runs on: `qcr today`
+// counts the operations day, and its payload names the zone it counted in.
+// MUTATION: select the day's rows by the UTC date prefix again — this fails.
+describe("todayJson on the operations day", () => {
+  it("counts the rounds and events of the zone's calendar day, and says which zone", () => {
+    let t = new Date("2026-12-01T22:30:00Z"); // 23:30 on 1 Dec in Warsaw
+    const zoned = new StateStore(":memory:", () => t);
+    try {
+      zoned.upsertPr({
+        number: 7,
+        state: "reviewing",
+        head_sha: "a",
+        title: "x",
+        author: "someone",
+        trigger_ts: null,
+        stale_recheck: 0,
+        migration_gate: 0,
+      });
+      const late = zoned.startRound(7, "initial", ["pass-baseline"], 45);
+      zoned.finishRound(late, "APPROVE", 1);
+      zoned.logEvent("late_1dec", 7);
+      t = new Date("2026-12-01T23:30:00Z"); // 00:30 on 2 Dec in Warsaw, still 1 Dec in UTC
+      const early = zoned.startRound(7, "rework", ["pass-baseline"], 45);
+      zoned.finishRound(early, "APPROVE", 2);
+      zoned.logEvent("early_2dec", 7);
+
+      const warsaw = todayJson(zoned, "2026-12-02", "Europe/Warsaw");
+      expect(warsaw).toMatchObject({ date: "2026-12-02", timezone: "Europe/Warsaw" });
+      expect(warsaw.rounds).toHaveLength(1);
+      expect(warsaw.spend_usd).toBeCloseTo(2);
+      expect(warsaw.events.map((e) => (e as { kind: string }).kind)).toContain("early_2dec");
+      expect(warsaw.events.map((e) => (e as { kind: string }).kind)).not.toContain("late_1dec");
+      // UTC is the zone a config that names none runs on, and it says so.
+      const utc = todayJson(zoned, "2026-12-01");
+      expect(utc).toMatchObject({ date: "2026-12-01", timezone: "UTC" });
+      expect(utc.rounds).toHaveLength(2);
+    } finally {
+      zoned.close();
+    }
+  });
+});
+
 describe("recentEvents", () => {
   it("tails newest-last with the limit applied", () => {
     for (let i = 0; i < 5; i++) store.logEvent(`e${i}`, null);

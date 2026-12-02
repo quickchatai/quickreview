@@ -379,9 +379,26 @@ describe("spend where a round's cost is not known", () => {
         "total spend: $0.31 at list prices + 2 rounds unknown — 220000 in / 12000 out tokens",
       );
       expect(today).toBe(
-        `today (${TODAY}): $0.31 + 2 rounds unknown across 3 rounds — 220000 in / 12000 out tokens`,
+        `today (${TODAY}, UTC): $0.31 + 2 rounds unknown across 3 rounds — 220000 in / 12000 out tokens`,
       );
       expect(total).not.toContain("(est)");
+    } finally {
+      store.close();
+    }
+  });
+
+  // MUTATION: read today's rounds by the UTC date prefix — this fails.
+  it("qcr spend's today is the operations day, named with its zone", () => {
+    // 12:00 UTC on 1 Dec is 02:00 on 2 Dec on Kiritimati (UTC+14).
+    const store = new StateStore(":memory:", () => new Date("2026-12-01T12:00:00Z"));
+    try {
+      const r = store.startRound(7, "initial", [], 45);
+      store.recordRoundUsage(r, { tokens_in: 10, tokens_out: 1, est_usd: 0.5 });
+      const [, ahead] = spendLines(store, "2026-12-02", "Pacific/Kiritimati");
+      expect(ahead).toBe(
+        "today (2026-12-02, Pacific/Kiritimati): $0.50 across 1 rounds — 10 in / 1 out tokens",
+      );
+      expect(spendLines(store, "2026-12-01", "Pacific/Kiritimati")[1]).toContain("across 0 rounds");
     } finally {
       store.close();
     }
