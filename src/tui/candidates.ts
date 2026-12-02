@@ -41,7 +41,7 @@
 // does not come back through a write from the companion: it is read out of the
 // `#adjudication` memory entries `adjudicate` already mandates. One record, one
 // direction.
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { CapturedComment } from "../capture.js";
 import { readJsonFile, writeJsonFile } from "./jsonfile.js";
@@ -641,8 +641,7 @@ export function roundFactsFromEvidence(evidenceDir: string, pr: number): RoundFa
   const dir = join(evidenceDir, `pr-${pr}`);
   if (!existsSync(dir)) return [];
   const out: RoundFact[] = [];
-  for (const entry of readdirSync(dir)) {
-    if (!/^round-\d+$/.test(entry)) continue;
+  for (const entry of completedRoundDirs(dir)) {
     try {
       const m = JSON.parse(readFileSync(join(dir, entry, MANIFEST_NAME), "utf8")) as RoundManifest;
       const round = m.round as WhyRound | undefined;

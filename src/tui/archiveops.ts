@@ -33,12 +33,13 @@ import {
 } from "../archive/status.js";
 import type { SshRunner } from "./remote.js";
 import {
-  commandResultArgv,
   commandWriteArgv,
   commandWriteFailure,
   noReceiptReason,
   outcomeUnknownLine,
+  pollCommandReceipt,
   resultReason,
+  stampedCommandFileName,
 } from "./unwedge.js";
 import { resolveLayout } from "./layout.js";
 
@@ -67,8 +68,7 @@ export function archiveOpPayload(cmd: ArchiveOpCommand): string {
 }
 
 export function archiveOpFileName(now: Date, clientId: string, seq: number): string {
-  const ts = now.toISOString().replace(/[:.]/g, "-");
-  return `${ts}-cli-archive-${clientId}-${String(seq).padStart(4, "0")}.json`;
+  return stampedCommandFileName(now, "cli-archive", clientId, seq);
 }
 
 /** How long the client waits for the daemon's answer. */
@@ -107,24 +107,13 @@ export class ArchiveOpSender {
     // (commandWriteFailure, shared by every command sender).
     const failed = commandWriteFailure(write);
     if (failed?.definite) return { ok: false, reason: `command write failed (${failed.reason})` };
-    const deadline = this.now().getTime() + archiveOpTimeoutMs(this.cfg);
-    while (this.now().getTime() < deadline) {
-      await this.sleep(2000);
-      const probe = await this.ssh(this.cfg.ssh_host, commandResultArgv(this.cfg, name));
-      if (!probe.ok) continue;
-      const body = probe.stdout.trim();
-      if (body === "" || body === "pending") continue;
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(body);
-      } catch {
-        // A concurrent reader can see the daemon still writing its receipt.
-        continue;
-      }
-      // Valid JSON is not yet a receipt: anything but an object is unreadable.
-      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
-        return { ok: false, reason: "unreadable daemon result" };
-      const v = parsed as Record<string, unknown>;
+    const polled = await pollCommandReceipt(
+      { cfg: this.cfg, ssh: this.ssh, now: this.now, sleep: this.sleep },
+      name,
+      archiveOpTimeoutMs(this.cfg),
+    );
+    if (polled.receipt) {
+      const v = polled.receipt;
       const issuer =
         v["issuer"] === "operator" || v["issuer"] === "session" ? v["issuer"] : undefined;
       if (v["ok"] !== true)
@@ -136,6 +125,7 @@ export class ArchiveOpSender {
         };
       return { ok: true, ...(issuer ? { issuer } : {}), result: v };
     }
+    if (polled.unreadable) return { ok: false, reason: "unreadable daemon result" };
     return {
       ok: false,
       unknown: true,

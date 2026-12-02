@@ -14,7 +14,8 @@ import { validateCommand, type Command } from "../commands.js";
 import type { TuiConfig } from "../config.js";
 import type { SshRunner } from "./remote.js";
 import {
-  commandResultArgv,
+  pollCommandReceipt,
+  stampedCommandFileName,
   commandWriteArgv,
   commandWriteFailure,
   noReceiptReason,
@@ -55,8 +56,7 @@ export function lessonSwitchPayload(cmd: LessonSwitchCommand): string {
 }
 
 export function lessonSwitchFileName(now: Date, clientId: string, seq: number): string {
-  const ts = now.toISOString().replace(/[:.]/g, "-");
-  return `${ts}-cli-lessons-${clientId}-${String(seq).padStart(4, "0")}.json`;
+  return stampedCommandFileName(now, "cli-lessons", clientId, seq);
 }
 
 /** `experiences/x.md` → the reviewer's full URI; a full URI as given. */
@@ -109,21 +109,12 @@ export class LessonSwitchSender {
     // A dropped ssh may have published the file: the receipt decides.
     const failed = commandWriteFailure(write);
     if (failed?.definite) return { ok: false, reason: `command write failed (${failed.reason})` };
-    const deadline = this.now().getTime() + this.cfg.msg_timeout_s * 1000;
-    while (this.now().getTime() < deadline) {
-      await this.sleep(2000);
-      const probe = await this.ssh(this.cfg.ssh_host, commandResultArgv(this.cfg, name));
-      if (!probe.ok) continue;
-      const body = probe.stdout.trim();
-      if (body === "" || body === "pending") continue;
-      let v: Record<string, unknown>;
-      try {
-        v = JSON.parse(body) as Record<string, unknown>;
-      } catch {
-        // A concurrent reader can see the daemon still writing its receipt.
-        continue;
-      }
-      if (typeof v !== "object" || v === null || Array.isArray(v)) continue;
+    const polled = await pollCommandReceipt(
+      { cfg: this.cfg, ssh: this.ssh, now: this.now, sleep: this.sleep },
+      name,
+    );
+    if (polled.receipt) {
+      const v = polled.receipt;
       const issuer =
         v["issuer"] === "operator" || v["issuer"] === "session" ? v["issuer"] : undefined;
       if (v["ok"] !== true)

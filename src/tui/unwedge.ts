@@ -70,8 +70,64 @@ export function operatorCommandDirFor(cfg: TuiConfig): string {
  * shares the operator directory with another names itself: two commands in
  * one millisecond never land on one path (and never share one result). */
 export function commandFileName(now: Date, seq: number, client?: string): string {
+  return stampedCommandFileName(now, "tui", client, seq);
+}
+
+/** The one filename rule of every operator command client: the stamp, the
+ * client family, the sender's own id when it has one, then a 4-digit sequence. */
+export function stampedCommandFileName(
+  now: Date,
+  family: string,
+  client: string | undefined,
+  seq: number,
+): string {
   const ts = now.toISOString().replace(/[:.]/g, "-");
-  return `${ts}-tui-${client ? `${client}-` : ""}${String(seq).padStart(4, "0")}.json`;
+  return `${ts}-${family}-${client ? `${client}-` : ""}${String(seq).padStart(4, "0")}.json`;
+}
+
+/** What `pollCommandReceipt` hands back: the daemon's receipt object, or none
+ * at the deadline (`unreadable` says the last read was not a receipt). */
+export interface ReceiptPoll {
+  receipt?: Record<string, unknown>;
+  unreadable: boolean;
+}
+
+/** The one receipt loop of every operator command client. The daemon writes
+ * its result in place, so a read can land mid-write (or hold valid JSON that
+ * is not an object): an unreadable result is read again until the deadline. */
+export async function pollCommandReceipt(
+  deps: {
+    cfg: TuiConfig;
+    ssh: SshRunner;
+    now: () => Date;
+    sleep: (ms: number) => Promise<void>;
+  },
+  name: string,
+  timeoutMs: number = deps.cfg.msg_timeout_s * 1000,
+  pollMs = 2000,
+): Promise<ReceiptPoll> {
+  const deadline = deps.now().getTime() + timeoutMs;
+  let unreadable = false;
+  while (deps.now().getTime() < deadline) {
+    await deps.sleep(pollMs);
+    const probe = await deps.ssh(deps.cfg.ssh_host, commandResultArgv(deps.cfg, name));
+    if (!probe.ok) continue;
+    const body = probe.stdout.trim();
+    if (body === "pending" || body === "") continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(body);
+    } catch {
+      unreadable = true;
+      continue;
+    }
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      unreadable = true;
+      continue;
+    }
+    return { receipt: parsed as Record<string, unknown>, unreadable: false };
+  }
+  return { unreadable };
 }
 
 /**
@@ -201,29 +257,13 @@ export class CommandFileSender implements UnwedgeSender {
     // Read the daemon's own verdict on the request rather than assuming the
     // write was the outcome. A refusal (tier belt, unknown PR) is a real
     // answer and the operator must see it, not a silent success.
-    const deadline = this.now().getTime() + this.cfg.msg_timeout_s * 1000;
-    // The daemon writes its result in place, so a read can land mid-write: an
-    // unreadable result is read again until the deadline, and only then said.
-    let unreadable = false;
-    while (this.now().getTime() < deadline) {
-      await this.sleep(2000);
-      const probe = await this.ssh(this.cfg.ssh_host, commandResultArgv(this.cfg, name));
-      if (!probe.ok) continue;
-      const body = probe.stdout.trim();
-      if (body === "pending" || body === "") continue;
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(body);
-      } catch {
-        unreadable = true;
-        continue;
-      }
-      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-        unreadable = true;
-        continue;
-      }
-      unreadable = false;
-      const result = parsed as { ok?: unknown; reason?: unknown; cancelled_rounds?: unknown };
+    const polled = await pollCommandReceipt(
+      { cfg: this.cfg, ssh: this.ssh, now: this.now, sleep: this.sleep },
+      name,
+    );
+    const unreadable = polled.unreadable;
+    if (polled.receipt) {
+      const result = polled.receipt as { ok?: unknown; reason?: unknown; cancelled_rounds?: unknown };
       if (result.ok === true) {
         const cancelled = Array.isArray(result.cancelled_rounds)
           ? result.cancelled_rounds.length

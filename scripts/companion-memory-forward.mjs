@@ -75,20 +75,18 @@ import { createServer } from "node:net";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { MEMORY_BRIDGE } from "../src/plain/memory-bridge-defaults.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const ROOT = resolve(HERE, "..");
 
 // ---- defaults ---------------------------------------------------------------
-// These mirror src/tui/companion.ts MEMORY.* — the forward and the container
-// must agree on network, subnet and port or the companion talks to nothing.
-// tests/companion-memory.test.ts fails on drift.
+// Network, subnet, gateway and port come from src/plain/memory-bridge-defaults.mjs,
+// the one place src/tui/companion.ts MEMORY.* reads them too — the forward and
+// the container must agree or the companion talks to nothing.
 
 export const DEFAULTS = {
-  network: "qcr-memory",
-  subnet: "198.51.100.0/24",
-  gateway: "198.51.100.1",
-  port: 1933,
+  ...MEMORY_BRIDGE,
   sshHost: "my-vm",
   // The memory sidecar (deploy/ansible `memory_container_name`). Under
   // `[openviking] endpoint = "local"` OpenViking is the daemon container's
