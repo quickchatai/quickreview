@@ -30,12 +30,7 @@
 import { commentsEnvelope } from "./artifacts.js";
 import { postedSeverityTag } from "@quickchatai/pi-quickreview/src/reviewrender.js";
 import type { Usage } from "@quickchatai/pi-quickreview/src/engine/roundevents.js";
-import {
-  ASK_HUMAN_TAG,
-  CHECK_THIS_TAG,
-  DEFERRED_TAG,
-  POSTING_TAG_WORDS,
-} from "@quickchatai/pi-quickreview/src/severity.js";
+import { MARKER_TAGS, POSTING_TAG_WORDS } from "@quickchatai/pi-quickreview/src/severity.js";
 import type { PrFileEntry } from "../github.js";
 import { parseHunkHeader } from "@quickchatai/pi-quickreview/src/hunkheader.js";
 import {
@@ -834,10 +829,7 @@ export function reanchorLeftComments(
 /** The closed tag grammar (`severity.ts`), as the bench matches it. */
 const bare = (tag: string): string => tag.replace(/^\[|\]$/g, "");
 const TAG_RE = new RegExp(`\\[(${POSTING_TAG_WORDS.join("|")})\\]`, "i");
-const MARKER_RE = new RegExp(
-  `^\\s*\\[(${[CHECK_THIS_TAG, ASK_HUMAN_TAG, DEFERRED_TAG].map(bare).join("|")})\\]`,
-  "i",
-);
+const MARKER_RE = new RegExp(`^\\s*\\[(${MARKER_TAGS.map(bare).join("|")})\\]`, "i");
 
 /** The posting tag from a comment's first line (the closed grammar). */
 export function tagOf(body: string): { tag: PostTag; marker?: string } {
@@ -879,8 +871,7 @@ export function parseSessionComments(raw: unknown): { comments: BenchComment[]; 
       continue;
     }
     const start = posInt(r["start_line"]);
-    const side =
-      typeof r["side"] === "string" && r["side"].toUpperCase() === "LEFT" ? "LEFT" : "RIGHT";
+    const side = recordSide(r["side"]);
     comments.push({
       path,
       line,
