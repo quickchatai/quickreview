@@ -27,6 +27,13 @@ export const known = <T>(value: T): Known<T> => ({ kind: "known", value });
 export const unknown = (why: string): Known<never> => ({ kind: "unknown", why });
 export const PENDING: Pending = { kind: "pending" };
 
+/** Do two spellings name one repository? GitHub names one in any case, and a
+ * PR's review state is keyed so (core reviewstate.ts `prTargetKey`): the rule
+ * the home matches a detached run to its repository by, in the registry's
+ * listing (reviews.ts) and in the model's attach alike. */
+export const sameRepo = (a: string | null | undefined, b: string): boolean =>
+  typeof a === "string" && a.toLowerCase() === b.toLowerCase();
+
 /** One provider pi has a usable credential for, as the home shows it. The
  * home reads these from the running pi's own model registry (its inventory:
  * extensions/home.ts), so a key in the environment counts as a stored login

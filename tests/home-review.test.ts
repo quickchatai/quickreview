@@ -772,6 +772,24 @@ describe("runs survive the home", () => {
     );
     expect(rv.stops).toEqual(["r1"]);
   });
+
+  // GitHub names one repository in any case, and the registry lists a run of
+  // `Acme/Widgets` under `acme/widgets` (home/reviews.ts `sameRepo`, the rule
+  // prTargetKey keys a PR's state by). MUTATION: compare the run's repo with
+  // the home's exactly in HomeModel.attach — the run is listed but dropped,
+  // and this fails.
+  it("re-attaches to a run started under another spelling of the repository", async () => {
+    const rv = fakeReviewer({ instant: true });
+    const spelt = (s: ReviewRunStatus): ReviewRunStatus => ({ ...s, repo: "Acme/Widgets" });
+    rv.registry = [spelt(running("r1", 3))];
+    rv.statuses.set("r1", [spelt(running("r1", 3))]);
+    const h = await openHome(rv);
+    expect(rowOf(h.lines(), 3)).toMatch(/▱/);
+    expect(await h.pi.tool("home_stop_review", { pr: 3 })).toBe(
+      "stopped the review of #3 (run r1)",
+    );
+    expect(rv.stops).toEqual(["r1"]);
+  });
 });
 
 describe("a repository switch", () => {
