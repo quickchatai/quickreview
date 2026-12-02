@@ -67,13 +67,13 @@ import { basename, dirname, join, resolve } from "node:path";
 import { parse as parseToml } from "smol-toml";
 import { parseConfig, validateSlackConfig, type TuiConfig } from "../config.js";
 import { dockerShArgv, shellQuote } from "./remote.js";
+import { TRAILER_RATIFIED } from "./changelog-store.js";
+import { remoteSandboxRoot } from "./layout.js";
+import { DRY_RUN_TOKEN } from "../onboard/toml.js";
 
 /** A unified-diff hunk header; group 1 is the old side's first line. The one
  * grammar both proposal guards read. */
 const HUNK_HEADER_RE = /^@@ -(\d+)(?:,\d+)? /;
-import { TRAILER_RATIFIED } from "./changelog-store.js";
-import { remoteSandboxRoot } from "./layout.js";
-import { DRY_RUN_TOKEN } from "../onboard/toml.js";
 
 export interface RubricProposal {
   slug: string;
