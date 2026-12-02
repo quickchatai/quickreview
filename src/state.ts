@@ -683,6 +683,21 @@ export type DrainState =
       hold: boolean;
     };
 
+/** The key of `owed_base_rechecks`: one row per PR and advance. */
+const OWED_BASE_RECHECK_KEY = ["pr", "branch", "after_sha"] as const;
+
+const OWED_BASE_RECHECK_COLUMNS_SQL = `(
+  pr              INTEGER NOT NULL,
+  branch          TEXT NOT NULL,
+  before_sha      TEXT NOT NULL,
+  after_sha       TEXT NOT NULL,
+  attempts        INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at TEXT NOT NULL,
+  last_error      TEXT,
+  created_at      TEXT NOT NULL,
+  PRIMARY KEY (${OWED_BASE_RECHECK_KEY.join(", ")})
+)`;
+
 const SESSION_COMMAND_COLUMNS_SQL = `(
   id             TEXT PRIMARY KEY,
   pr             INTEGER NOT NULL,
@@ -1093,17 +1108,7 @@ CREATE TABLE IF NOT EXISTS rechecks (
 -- at next_attempt_at by the reconcile pass (retryOwedBaseRechecks), so a
 -- transient GitHub error never drops it. One row per PR and advance; the
 -- branch is part of the advance, since two branches can reach one commit.
-CREATE TABLE IF NOT EXISTS owed_base_rechecks (
-  pr              INTEGER NOT NULL,
-  branch          TEXT NOT NULL,
-  before_sha      TEXT NOT NULL,
-  after_sha       TEXT NOT NULL,
-  attempts        INTEGER NOT NULL DEFAULT 0,
-  next_attempt_at TEXT NOT NULL,
-  last_error      TEXT,
-  created_at      TEXT NOT NULL,
-  PRIMARY KEY (pr, branch, after_sha)
-);
+CREATE TABLE IF NOT EXISTS owed_base_rechecks ${OWED_BASE_RECHECK_COLUMNS_SQL};
 -- Rendered non-push questions remain owed independently of capped active wakes.
 CREATE TABLE IF NOT EXISTS recheck_deliveries (
   pr INTEGER NOT NULL,
@@ -2048,6 +2053,7 @@ export class StateStore {
     this.migrateDrainHold();
     this.migrateBreakerHeal();
     this.migrateSessionCommandCancelledStatus();
+    this.migrateOwedBaseRecheckKey();
     this.runDataMigrations();
   }
 
@@ -2210,6 +2216,31 @@ export class StateStore {
         DROP TABLE session_commands_before_cancelled;
         ${SESSION_COMMAND_INDEXES_SQL}
       `);
+    })();
+  }
+
+  /** A store first made by a build that keyed `owed_base_rechecks` another way
+   * keeps that key through every later boot (CREATE TABLE IF NOT EXISTS changes
+   * nothing), and `oweBaseRecheck`'s ON CONFLICT then names a key the table does
+   * not have: every owed base recheck throws. Rebuild the table on the current
+   * key, every row copied; an older key was coarser, so no two rows meet. */
+  private migrateOwedBaseRecheckKey(): void {
+    const keys = (
+      this.db.pragma("table_info(owed_base_rechecks)") as Array<{ name: string; pk: number }>
+    )
+      .filter((c) => c.pk > 0)
+      .sort((a, b) => a.pk - b.pk)
+      .map((c) => c.name);
+    if (keys.join(",") === OWED_BASE_RECHECK_KEY.join(",")) return;
+    const columns =
+      "pr, branch, before_sha, after_sha, attempts, next_attempt_at, last_error, created_at";
+    this.db.transaction(() => {
+      this.db.exec(`
+        CREATE TABLE owed_base_rechecks_key_upgrade ${OWED_BASE_RECHECK_COLUMNS_SQL};
+        INSERT INTO owed_base_rechecks_key_upgrade (${columns})
+          SELECT ${columns} FROM owed_base_rechecks;
+        DROP TABLE owed_base_rechecks;
+        ALTER TABLE owed_base_rechecks_key_upgrade RENAME TO owed_base_rechecks;`);
     })();
   }
 

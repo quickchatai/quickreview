@@ -390,6 +390,49 @@ describe("additive schema migrations", () => {
     }
   });
 
+  // A store first made by a build that keyed owed_base_rechecks on (pr,
+  // after_sha) kept that key through every later boot (CREATE TABLE IF NOT
+  // EXISTS changes nothing), so the upsert's ON CONFLICT named a key the
+  // table did not have and every owed base recheck threw.
+  // MUTATION: drop the migrateOwedBaseRecheckKey call from the boot — this fails.
+  it("a store with the older owed-recheck key is rebuilt on the current one, its rows kept", () => {
+    const dir = mkdtempSync(join(tmpdir(), "qcr-state-migration-"));
+    try {
+      const path = join(dir, "state.db");
+      new StateStore(path).close();
+      const raw = new Database(path);
+      raw.exec(`DROP TABLE owed_base_rechecks;
+        CREATE TABLE owed_base_rechecks (
+          pr INTEGER NOT NULL, branch TEXT NOT NULL, before_sha TEXT NOT NULL,
+          after_sha TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+          next_attempt_at TEXT NOT NULL, last_error TEXT, created_at TEXT NOT NULL,
+          PRIMARY KEY (pr, after_sha));
+        INSERT INTO owed_base_rechecks VALUES
+          (7, 'master', 'b0', 'b1', 2, '2026-08-13T10:00:00.000Z', 'GitHub 502', '2026-08-13T09:00:00.000Z');`);
+      raw.close();
+      const s = new StateStore(path);
+      try {
+        expect(s.owedBaseRecheck(7, "master", "b1")).toMatchObject({
+          before_sha: "b0",
+          attempts: 2,
+          last_error: "GitHub 502",
+        });
+        // A second branch that reached the same commit is its own question.
+        expect(
+          s.oweBaseRecheck(7, { branch: "release-2", before: "r0", after: "b1" }, "502", () => 1),
+        ).toBe(1);
+        expect(
+          s.oweBaseRecheck(7, { branch: "master", before: "b0", after: "b1" }, "502", () => 1),
+        ).toBe(3);
+        expect(s.owedBaseRecheck(7, "release-2", "b1")).toMatchObject({ before_sha: "r0" });
+      } finally {
+        s.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("re-opening a current store adds nothing and throws nothing", () => {
     const dir = mkdtempSync(join(tmpdir(), "qcr-state-migration-"));
     try {
