@@ -348,6 +348,12 @@ export function openTranscript(dir: string, id: string): { rel: string; at: stri
   }
 }
 
+/** What a case's agent name may look like: the one grammar every host admits
+ * (and refuses before it builds a path from the name). */
+export function isAgentName(name: string): boolean {
+  return /^[a-z][a-z0-9-]*$/.test(name);
+}
+
 /** The agent a case names, admitted the same way by every host: a plain agent
  * name, a readable file under `agentsDir` (each of `candidates`, in order, the
  * name itself when none are given), parsed, and named as the file it was read
@@ -357,7 +363,7 @@ export function admitAgent(
   agentName: string,
   candidates: readonly string[] = [agentName],
 ): { ok: true; agent: AgentFile; text: string; built: string } | { ok: false; reason: string } {
-  if (!/^[a-z][a-z0-9-]*$/.test(agentName))
+  if (!isAgentName(agentName))
     return { ok: false, reason: `not an agent name: ${JSON.stringify(agentName)}` };
   for (const built of new Set(candidates)) {
     let text: string;

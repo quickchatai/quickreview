@@ -24,7 +24,7 @@
 // than piles up (the survey's rule); a pinned, `#manual` or `source=manual` one is the
 // operator's and is left alone.
 import { dehash, parseEventTags, parseHashTags } from "../memory/eventtags.js";
-import { normalizeTag, refOf, type MemoryStore } from "../memory/store.js";
+import { normalizeTag, refOf, sweepIfAble, type MemoryStore } from "../memory/store.js";
 import { parseDigest, type ReviewHistoryDigest } from "../reviewhistory.js";
 import type { StateFs } from "./engine.js";
 
@@ -444,13 +444,7 @@ export async function saveHistoryThemes(
     // but only the HEADER says what an entry is: a feedback comment reading
     // "keep #history out of billing" is not an earlier theme to retire, and
     // a theme that mentions "#manual" is not the owner's own entry.
-    const sweeper = deps.memory as MemoryStore & {
-      sweep?: () => Promise<{
-        entries: Awaited<ReturnType<MemoryStore["read"]>>;
-        unread: string[];
-      }>;
-    };
-    const snapshot = typeof sweeper.sweep === "function" ? await sweeper.sweep() : null;
+    const snapshot = await sweepIfAble(deps.memory);
     const incomplete = snapshot !== null && snapshot.unread.length > 0;
     if (incomplete)
       memory.problems.push(

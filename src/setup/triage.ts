@@ -36,7 +36,7 @@
 // memory (spec, out of scope).
 import { createHash } from "node:crypto";
 import { dehash, formatEventTags } from "../memory/eventtags.js";
-import { refOf, type MemoryEntry, type MemoryStore } from "../memory/store.js";
+import { refOf, sweepIfAble, type MemoryStore } from "../memory/store.js";
 import type { Refusal, StateFs, TrackerSink, TrackerTicket } from "./engine.js";
 import { goneDismissal, settled, type FindingsStore, type ScanFinding } from "./findings.js";
 import { DISMISS_REASON_MAX, isDoubted, validityOf } from "./scanreport.js";
@@ -314,13 +314,7 @@ export class ScanTriage {
     const memory = this.ports.memory;
     if (memory === null) return { problem: "no reviewer memory in this assembly" };
     try {
-      const sweeper = memory as MemoryStore & {
-        sweep?: () => Promise<{ entries: MemoryEntry[]; unread: string[] }>;
-      };
-      const read =
-        typeof sweeper.sweep === "function"
-          ? await sweeper.sweep()
-          : { entries: await memory.read(), unread: [] };
+      const read = (await sweepIfAble(memory)) ?? { entries: await memory.read(), unread: [] };
       const live = read.entries.filter(
         (e) => e.text.startsWith(`#${SCAN_TAG} `) && noteName(e.text.trim()) === name,
       );

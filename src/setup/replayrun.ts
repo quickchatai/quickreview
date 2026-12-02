@@ -343,6 +343,40 @@ export function parseReplayRequest(raw: {
   };
 }
 
+/** A case as planned, before it runs: every lifecycle field at its starting
+ * value. The one place that default lives, whichever kind of case plans it. */
+export function pendingCase(
+  planned: Pick<
+    ReplayCaseState,
+    | "id"
+    | "pr"
+    | "lens"
+    | "tier"
+    | "agent"
+    | "model"
+    | "lines"
+    | "estimate_usd"
+    | "rate_basis"
+    | "kind"
+  > &
+    Pick<ReplayCaseState, "stage">,
+): ReplayCaseState {
+  const { stage, ...rest } = planned;
+  return {
+    ...rest,
+    sides: [],
+    status: "pending",
+    cost_usd: null,
+    error: null,
+    findings: null,
+    dropped: 0,
+    none: false,
+    started_at: null,
+    finished_at: null,
+    ...(stage === undefined ? {} : { stage }),
+  };
+}
+
 /** The spec a case on `agent` runs on, which is what its rate is keyed by:
  * the built agent's own `model:` line, else the run's route at the agent's
  * level (an unpinned tier's agent carries no `model:` line, only its
@@ -548,27 +582,18 @@ export class ReplayRunner {
             const lines = linesRead(tree, row.focus ?? allFiles);
             bases.add(rate.basis);
             job = {
-              state: {
+              state: pendingCase({
                 id: `c${++n}`,
                 pr: pr.number,
                 lens: row.lens,
                 tier: row.tier,
                 agent: row.agent,
-                sides: [],
                 model,
                 lines,
                 estimate_usd: usd(caseEstimate(lines, rate)),
                 rate_basis: rate.basis,
-                status: "pending",
-                cost_usd: null,
-                error: null,
-                findings: null,
-                dropped: 0,
-                none: false,
-                started_at: null,
-                finished_at: null,
                 kind: "lens",
-              },
+              }),
               agentsDir: s.agentsDir,
               prompt: () => prompt,
               root: tree.root,
@@ -616,28 +641,19 @@ export class ReplayRunner {
             const lines = linesRead(tree, allFiles);
             bases.add(rate.basis);
             job = {
-              state: {
+              state: pendingCase({
                 id: `c${++n}`,
                 pr: pr.number,
                 lens: row.lens,
                 tier: row.tier,
                 agent: row.agent,
-                sides: [],
                 model,
                 lines,
                 estimate_usd: usd(caseEstimate(lines, rate)),
                 rate_basis: rate.basis,
-                status: "pending",
-                cost_usd: null,
-                error: null,
-                findings: null,
-                dropped: 0,
-                none: false,
-                started_at: null,
-                finished_at: null,
                 kind: "lens",
                 stage: "post-discovery",
-              },
+              }),
               agentsDir: sides[side].agentsDir,
               prompt: (leads) => replayComposePrompt(task, leads),
               reads: discovery[side],
@@ -682,27 +698,18 @@ export class ReplayRunner {
           const lines = linesRead(tree, allFiles);
           bases.add(rate.basis);
           job = {
-            state: {
+            state: pendingCase({
               id: `v${++n}`,
               pr: pr.number,
               lens: VALIDATE_PASS,
               tier: v.tier,
               agent: v.agent,
-              sides: [],
               model,
               lines,
               estimate_usd: usd(caseEstimate(lines, rate)),
               rate_basis: rate.basis,
-              status: "pending",
-              cost_usd: null,
-              error: null,
-              findings: null,
-              dropped: 0,
-              none: false,
-              started_at: null,
-              finished_at: null,
               kind: "validate",
-            },
+            }),
             agentsDir: sides[side].agentsDir,
             prompt: (candidates) => replayValidatorPrompt(pr, tree, VALIDATE_PASS, candidates),
             reads: read[side],

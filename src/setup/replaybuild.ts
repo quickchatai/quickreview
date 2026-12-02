@@ -53,6 +53,7 @@ import {
 } from "@quickchatai/pi-quickreview/src/profiles.js";
 import { latestBaseline, readBaselines, type ProfileBaseline } from "./baselines.js";
 import type { Refusal, StateFs } from "./engine.js";
+import { isAgentName } from "@quickchatai/pi-quickreview/src/scan/caseread.js";
 import { checkProfile, copyTree, unlinkWritePath } from "./profile.js";
 import type { SideName } from "./replay.js";
 import { profileStatus, recoverProfileWrite } from "./tuning.js";
@@ -387,7 +388,7 @@ function buildSide(deps: SidesDeps, name: SideName, src: SideSource, parsed: Con
     threatModel,
     agentsDir: outDir,
     agentText: (agent) => {
-      if (!/^[a-z][a-z0-9-]*$/.test(agent)) return null;
+      if (!isAgentName(agent)) return null;
       try {
         return readFileSync(join(outDir, `${agent}.md`), "utf8");
       } catch (err) {

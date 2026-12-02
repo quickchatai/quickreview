@@ -236,6 +236,21 @@ export interface MemoryStore extends MemorySource {
   putDocuments?(docs: readonly DocumentPut[]): Promise<DocumentPutResult[]>;
 }
 
+/**
+ * One whole-store read that says what it could not read, for an engine that
+ * can (OpenViking's `sweep`); null for a store without it, whose caller falls
+ * back to `read()` / `search()` and has no `unread` to report. The one place
+ * the optional capability is named, so a caller never re-declares its shape.
+ */
+export async function sweepIfAble(
+  memory: MemorySource,
+): Promise<{ entries: MemoryEntry[]; unread: string[] } | null> {
+  const sweeper = memory as MemorySource & {
+    sweep?: () => Promise<{ entries: MemoryEntry[]; unread: string[] }>;
+  };
+  return typeof sweeper.sweep === "function" ? await sweeper.sweep() : null;
+}
+
 /** Normalize a tag for comparison: leading `#`s dropped, lowercased. */
 export function normalizeTag(tag: string): string {
   return tag.replace(/^#+/, "").toLowerCase();
