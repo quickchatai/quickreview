@@ -464,6 +464,7 @@ export class NativeCompanion {
     } catch (err) {
       throw new Error(
         `writing the companion's host system prompt failed: ${err instanceof Error ? err.message : String(err)}`,
+        { cause: err },
       );
     }
     const res = await this.runner(this.spawnArgv());
