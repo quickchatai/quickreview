@@ -52,6 +52,10 @@ export interface LedgerEntry {
   validator: boolean;
   /** `"deep"` for a deep scan's reading; absent = standard. */
   depth?: ScanDepth;
+  /** The model (`provider/id`) the scan's host ran the case on; absent when
+   * its host named none, and on rows written before it was kept. A price is
+   * only ever measured over rows of ONE model (`pricedUnder`). */
+  model?: string;
   sha: string;
   /** Lines read: the file's, or its range's. */
   lines: number;
@@ -72,6 +76,18 @@ export interface RateKey {
   effort: string;
   validator: boolean;
   depth?: ScanDepth;
+}
+
+/** The rows a scan under `model` may price from: the rows written on that
+ * model — a rate measured on another model is that model's price, not this
+ * one's, and a row that kept no model proves nothing about it. Every row
+ * when the scan's host names no model. Coverage never goes through this: a
+ * file read is read whichever model read it. */
+export function pricedUnder(
+  entries: readonly LedgerEntry[],
+  model: string | null | undefined,
+): readonly LedgerEntry[] {
+  return model == null ? entries : entries.filter((e) => e.model === model);
 }
 
 /** The depth a row was read at. */

@@ -1543,6 +1543,26 @@ describe("one model per scan: the route in the plan, the key and the record", ()
     expect((await preview(s, on({ source: "flag", pick: "pinned" }))).key).toBe(a);
   });
 
+  // MUTATION: drop `pricedUnder` from the rate lookup in ScanRunner.plan — a
+  // price measured on model A prices model B's plan, and this fails.
+  it("a price measured on one model never prices another: the rows keep their model", async () => {
+    const s = new ScanRunner(ports(runner(), { calibration_units: 1 }));
+    const first = await preview(s, on());
+    expect(first.mode).toBe("calibration");
+    const r = await s.start({ key: first.key, model: on() });
+    if (!r.ok) throw new Error(r.errors.join("; "));
+    await s.idle();
+    expect(ledger().entries.length).toBeGreaterThan(0);
+    for (const e of ledger().entries) expect(e.model).toBe("prov/model-a");
+    // Model A is calibrated by its own rows; model B has none of its own, and
+    // a host that names no model prices from any.
+    expect((await preview(s, on())).mode).toBe("stage1");
+    const b = await preview(s, on(B));
+    expect(b.mode).toBe("calibration");
+    expect(b.estimate_usd).toBeNull();
+    expect((await preview(s)).mode).toBe("stage1");
+  });
+
   it("a start runs under the model its preview showed, and the run records it", async () => {
     const s = new ScanRunner(ports(runner()));
     const p = await preview(s, on());
