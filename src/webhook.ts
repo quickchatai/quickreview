@@ -920,6 +920,9 @@ function interpretationPr(i: Interpretation): number | null {
   return i.pr;
 }
 
+/** Ledgered after a request's acknowledgement went out, keyed by delivery guid. */
+const SECURITY_ACK_EVENT = "security_ack_posted";
+
 /** The route the receiver listens on, and the one the webhook healer reads back, unless configured. */
 export const DEFAULT_WEBHOOK_PATH = "/webhook";
 
@@ -944,6 +947,13 @@ export function createWebhookServer(deps: WebhookDeps): Server {
       }
       if (req.method !== "POST" || (req.url ?? "").split("?")[0] !== path) {
         res.writeHead(404).end();
+        return;
+      }
+      // The polling shape takes no webhooks: refuse before buffering a body
+      // that handleDelivery would refuse unread.
+      if (deps.secret === "") {
+        res.writeHead(404, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: false, reason: "webhooks-disabled" }));
         return;
       }
       let raw: Buffer;
@@ -1041,6 +1051,9 @@ export async function applyInterpretation(
   switch (i.kind) {
     case "trigger":
       local(() => {
+        // A closed PR's row is the close's authoritative snapshot; a trigger
+        // delayed past the close must not overwrite its head and title.
+        if (store.getPr(i.pr)?.state === "closed") return;
         applyEventFor(
           store,
           i.pr,
@@ -1160,11 +1173,21 @@ export async function applyInterpretation(
           i.review === "state-machines" ? STATE_REQUEST_KIND : SECURITY_REQUEST_KIND,
         );
       });
+      // A replayed delivery re-reads the cached outcome, so the acknowledgement
+      // is keyed by the delivery: one that already went out is not posted again.
+      const ackOnce = async (): Promise<void> => {
+        if (!deps.onSecurityAck) return;
+        const guid = deps.deliveryGuid;
+        if (guid && store.prEvents(i.pr, [SECURITY_ACK_EVENT]).some((e) => e.payload.guid === guid))
+          return;
+        await deps.onSecurityAck(i);
+        if (guid) store.logEvent(SECURITY_ACK_EVENT, i.pr, { guid });
+      };
       if (!outcome.fresh) {
-        if (outcome.reason === "upgraded" && i.source === "comment") await deps.onSecurityAck?.(i);
+        if (outcome.reason === "upgraded" && i.source === "comment") await ackOnce();
         return;
       }
-      if (i.source === "comment") await deps.onSecurityAck?.(i);
+      if (i.source === "comment") await ackOnce();
       if (outcome.served) await deps.onPrTouched?.(i.pr);
       return;
     }
