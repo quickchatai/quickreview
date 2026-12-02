@@ -5,7 +5,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseConfig, type Config } from "../src/config.js";
 import { MutationGate } from "@quickchatai/pi-quickreview/src/gate.js";
-import { COMPARE_FILES_CAP, GitHubAdapter } from "../src/github.js";
+import { COMPARE_FILES_CAP, GitHubAdapter, reviewCommentLine } from "../src/github.js";
 import {
   GitHubRequestError,
   IncompleteReadError,
@@ -1795,5 +1795,21 @@ describe("listChecks on a moving snapshot", () => {
     expect(err).toBeInstanceOf(IncompleteReadError);
     expect(w.pages).toEqual([1, 2, 1, 2, 1, 2]);
     expect(w.sleeps).toEqual([2500, 2500]);
+  });
+});
+
+describe("reviewCommentLine", () => {
+  it("prefers the live line and falls back to the posted line once outdated", () => {
+    expect(reviewCommentLine(12, 9)).toBe(12);
+    expect(reviewCommentLine(null, 9)).toBe(9);
+    expect(reviewCommentLine(undefined, 9)).toBe(9);
+    expect(reviewCommentLine(null, null)).toBeNull();
+    expect(reviewCommentLine(undefined, undefined)).toBeNull();
+  });
+
+  it("is the one fallback rule: the webhook capture reads it, not its own", () => {
+    const capture = readFileSync(join(__dirname, "..", "src", "capture.ts"), "utf8");
+    expect(capture).toMatch(/reviewCommentLine\(num\(c\.line\)/);
+    expect(capture).not.toMatch(/num\(c\.line\) \?\? num\(c\.original_line\)/);
   });
 });
