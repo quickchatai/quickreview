@@ -42,7 +42,7 @@ import { REVIEW_SET_ASIDE_STALE_WINDOW_MS, type FeedbackEvent } from "./feedback
 import { enforceLedgerFreshness } from "./ledgercheck.js";
 import { readLedgerCarry } from "@quickchatai/pi-quickreview/src/ledgercarry.js";
 import type { RepoFactsQuery } from "./lessonselect.js";
-import { sweepExpiredLevers } from "./levers.js";
+import { bootDrainFate, sweepExpiredLevers } from "./levers.js";
 import {
   PingPongLedger,
   ThreadDecisionWatcher,
@@ -1000,7 +1000,8 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
       if (report.errors.length === 0 && firstHealthyReconcileAt === null)
         firstHealthyReconcileAt = deps.now ? deps.now() : new Date();
       const standing = store.drainState();
-      if (bootFirstPass && standing.draining && standing.hold) {
+      const fate = bootDrainFate(standing);
+      if (bootFirstPass && standing.draining && fate === "kept_hold") {
         // The operator's hold: the boot keeps it, and says so — a healthy
         // first pass is exactly where a plain drain would have lifted.
         if (report.errors.length === 0) {
@@ -1015,14 +1016,14 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
             "drain hold stands — first reconcile pass had errors; only an explicit drain off lifts it",
           );
         }
-      } else if (bootFirstPass && standing.draining && standing.reason !== null) {
+      } else if (bootFirstPass && standing.draining && fate === "kept_for_reason") {
         // A drain a system set for a reason (the worker crash-loop breaker,
         // `worker_failures`) is not a deploy window: a restart does not clear what
         // made it. It lapses at its own expiry, or an explicit `drain off` lifts it.
         log(
           `drain stands — held for ${standing.reason}; ${standing.expires_at ? `it lifts itself at ${standing.expires_at}, or` : "only"} an explicit drain off lifts it`,
         );
-      } else if (bootFirstPass && report.errors.length === 0 && standing.draining) {
+      } else if (bootFirstPass && report.errors.length === 0 && fate === "lifted") {
         // The operator's lift: this is the deploy flow's drain completing, so
         // it clears whatever hold stands — a session's included.
         const { dropped } = store.liftDrain("operator");
