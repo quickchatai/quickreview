@@ -570,7 +570,7 @@ describe("[sdkRuntime] a compaction runs inside the budget it is given", () => {
     const delivery = await s.followUp("three");
     expect(delivery.status).toBe("queued");
     await compacting;
-    await delivery.result;
+    if (delivery.status === "queued") await delivery.result;
     await s.dispose();
   });
 
