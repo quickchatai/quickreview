@@ -130,8 +130,11 @@ function writeLogs(root: string, pr: number): void {
     writeFileSync(path, body);
   };
   const rows = Array.from({ length: 40 }, (_, i) =>
-    line(i + 3, { type: "message_start", role: "user", text: `transcript row ${i + 1} of #${pr}` }),
+    line(i + 5, { type: "message_start", role: "user", text: `transcript row ${i + 1} of #${pr}` }),
   ).join("");
+  // The lens call as the worker logs it — its start names the execution, its
+  // update binds that slot's run — which the viewer reads a progress row's
+  // run from (RoundProgressProjection).
   put(
     "r1/main.jsonl",
     line(1, {
@@ -142,7 +145,14 @@ function writeLogs(root: string, pr: number): void {
       pr,
       session: "s",
     }) +
-      line(2, {
+      line(2, { type: "agent_start" }) +
+      line(3, {
+        type: "tool_start",
+        id: "t",
+        tool: "lens",
+        executions: [{ agent: "pass-security--deep" }],
+      }) +
+      line(4, {
         type: "tool_update",
         id: "t",
         tool: "lens",
