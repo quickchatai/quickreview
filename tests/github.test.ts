@@ -1284,6 +1284,28 @@ describe("filing command reconciliation", () => {
     const pr = build(() => [{ ...own, pull_request: {} }]);
     expect(await pr.adapter.findFiledItem("issue", marker)).toBeNull();
   });
+
+  // MUTATION: drop `creator=` from the issue listing — the read walks the
+  // whole repository's history, the 30-page bound ends it, and a filing
+  // whose marker sits on the first page is never recovered.
+  it("reads only our identity's issues, so other people's history cannot crowd the receipt out", async () => {
+    const unrelated = (page: number) =>
+      Array.from({ length: 100 }, (_, i) => ({
+        number: 10_000 - page * 100 - i,
+        user: { login: "someone-else" },
+        body: "an issue of the repository's own",
+      }));
+    const { adapter, calls } = build((url) => {
+      const q = new URL(url).searchParams;
+      if (q.get("creator") === cfg.github.bot_login) return [own];
+      const page = Number(q.get("page"));
+      return page === 1 ? [own, ...unrelated(page).slice(1)] : unrelated(page);
+    });
+    expect(await adapter.findFiledItem("issue", marker)).toBe(55);
+    const listed = new URL(calls[0]!.url).searchParams;
+    expect(listed.get("creator")).toBe(cfg.github.bot_login);
+    expect(listed.get("state")).toBe("all");
+  });
 });
 
 describe("complete GitHub evidence", () => {

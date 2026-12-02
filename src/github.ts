@@ -1677,21 +1677,27 @@ export class GitHubAdapter {
   }
 
   /** Recover only an exact daemon marker posted by our configured identity.
-   * Absence is not permission to repeat an uncertain creation. */
+   * Absence is not permission to repeat an uncertain creation. The listing
+   * GitHub is asked for is already narrowed to what can match: the issues
+   * our identity opened (newest first), or the PRs of the exact branch pair,
+   * so the rest of the repository's history never reaches the page bound. */
   async findFiledItem(
     kind: "issue" | "improvement_pr",
     marker: string,
     branch?: { head: string; base: string },
   ): Promise<number | null> {
+    const ours = this.cfg.github.bot_login;
+    // No configured identity: no item can be ours.
+    if (ours === "") return null;
     const path =
       kind === "issue"
-        ? `/repos/${this.owner}/${this.repo}/issues?state=all&per_page=100`
+        ? `/repos/${this.owner}/${this.repo}/issues?state=all&creator=${encodeURIComponent(ours)}&sort=created&direction=desc&per_page=100`
         : `/repos/${this.owner}/${this.repo}/pulls?state=all&per_page=100&head=${encodeURIComponent(`${this.owner}:${branch!.head}`)}&base=${encodeURIComponent(branch!.base)}`;
     const { rows, truncated } = await this.pagedArray<any>(path);
     if (truncated) throw new Error("filing reconciliation exceeded pagination bound");
     const matches = rows.filter(
       (row) =>
-        row.user?.login === this.cfg.github.bot_login &&
+        row.user?.login === ours &&
         typeof row.body === "string" &&
         row.body.split(/\r?\n/).includes(marker) &&
         (kind === "issue"
