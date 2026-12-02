@@ -134,6 +134,9 @@ export class MemoryDeployCeremonyStore implements DeployCeremonyStore {
   clear(): void {
     this.record = undefined;
   }
+  readProblem(): string | undefined {
+    return undefined;
+  }
 }
 
 function readRecord(

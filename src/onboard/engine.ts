@@ -44,7 +44,6 @@ export {
   type StepRunResult,
   type StepStatusLine,
   type VerifyAllResult,
-  writeOnce,
 } from "@quickchatai/pi-quickreview/src/setupchecklist.js";
 
 // ---- adapters ---------------------------------------------------------------
