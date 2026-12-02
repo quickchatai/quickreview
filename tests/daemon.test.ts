@@ -297,6 +297,41 @@ describe("daemon wiring", () => {
     expect(reasons).toEqual(["SIGTERM"]);
   });
 
+  // A second signal while the first stop still awaits its cleanup (workers
+  // being reaped in onStop) joins that stop: the process exits after `stop()`
+  // resolves, so a second call that resolved at once would exit before the
+  // final status write and the daemon_stop event.
+  // MUTATION: restore `if (stopping) return;` at the top of stop()
+  // (src/daemon.ts) — the second call resolves first and this fails.
+  it("a second stop() while the first is cleaning up waits for the same cleanup", async () => {
+    let release: () => void = () => {};
+    const cleanup = new Promise<void>((r) => (release = r));
+    const calls: string[] = [];
+    const daemon = createDaemon({
+      cfg: { ...loadConfig(join(process.cwd(), "tests/fixtures/config.toml")), dry_run: true },
+      root,
+      store,
+      adapter: fakeAdapter([], join(root, "state", "dryrun")),
+      listen: false,
+      log: () => {},
+      onStop: async (reason) => {
+        calls.push(`onStop:${reason}`);
+        await cleanup;
+      },
+    });
+    const order: string[] = [];
+    const first = daemon.stop("SIGTERM").then(() => order.push("first"));
+    // what the second caller (the signal handler about to exit) finds done
+    const stopped = (): boolean => store.recentEvents(50).some((e) => e.kind === "daemon_stop");
+    const second = daemon.stop("SIGINT").then(() => order.push(`second:${stopped()}`));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(order).toEqual([]);
+    release();
+    await Promise.all([first, second]);
+    expect(order).toEqual(["first", "second:true"]);
+    expect(calls).toEqual(["onStop:SIGTERM"]);
+  });
+
   // A throw in onStart (Slack auth.test refusing, a malformed profile pack,
   // tmux preflight) fails start(): if it were swallowed, reconcile and the
   // pump would run on while the command watchers and the EOD timer — built
