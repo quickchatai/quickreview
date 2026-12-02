@@ -23,11 +23,7 @@ import {
   type HomeAdapters,
   type Known,
 } from "../src/home/ports.js";
-import {
-  checklistPath,
-  type OnboardAdapters,
-  type ProcessResult,
-} from "../src/onboard/engine.js";
+import { checklistPath, type OnboardAdapters, type ProcessResult } from "../src/onboard/engine.js";
 import { PROOF_CHOICE_KEY } from "../src/onboard/steps/proof.js";
 import { fakePi } from "./helpers/fake-pi.js";
 import { idleReviews } from "./helpers/fake-reviews.js";

@@ -379,7 +379,10 @@ function earlierLayoutRefusal(
       (STATE_DB_FILES as readonly string[]).includes(name) ? STATE_DB_FILES : [real(name)],
     ),
   );
-  const aside = [...landing].map((name) => join(dh, name)).filter(present).map(spelled);
+  const aside = [...landing]
+    .map((name) => join(dh, name))
+    .filter(present)
+    .map(spelled);
   const steps = [
     ...(aside.length > 0
       ? [`first set aside ${aside.join(", ")}, which the daemon home already holds`]

@@ -502,7 +502,11 @@ describe("dry-run or live", () => {
   });
 
   it("Go live runs switch-on's go-live, after the proof round and one more confirm", async () => {
-    const c: Control = { dryRun: known(true), goLive: 0, proof: { pr: 7, verdict: "COMMENT", review_shown: true } };
+    const c: Control = {
+      dryRun: known(true),
+      goLive: 0,
+      proof: { pr: 7, verdict: "COMMENT", review_shown: true },
+    };
     const h = await openHome(
       recordingPort([]),
       { select: picking(ADVANCED.posting, () => GO_LIVE) },
@@ -590,7 +594,11 @@ describe("dry-run or live", () => {
 
   // MUTATION: say "under your name" whatever [github] auth is — this fails.
   it("going live names whose name the reviews post under: the App's bot, or yours", async () => {
-    const app: Control = { dryRun: known(true), goLive: 0, proof: { pr: 7, verdict: "COMMENT", review_shown: true } };
+    const app: Control = {
+      dryRun: known(true),
+      goLive: 0,
+      proof: { pr: 7, verdict: "COMMENT", review_shown: true },
+    };
     const a = await openHome(
       recordingPort([]),
       { select: picking(ADVANCED.posting, () => GO_LIVE) },

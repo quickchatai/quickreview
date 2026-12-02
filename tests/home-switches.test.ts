@@ -509,7 +509,9 @@ describe("switching auto-review off", () => {
       return inner(title, options);
     };
     expect(await h.pi.tool("home_auto_review")).toMatch(/posts live now/);
-    expect(h.asked[1]!.title).toMatch(/#7's proof round is on record, but its review was never shown/);
+    expect(h.asked[1]!.title).toMatch(
+      /#7's proof round is on record, but its review was never shown/,
+    );
     expect(h.asked[1]!.options).toEqual([CHOICE.cancel, CHOICE.showProof]);
     expect(h.asked[2]!.title).toMatch(/^Go live\? You have read the review of #7\./);
     expect(m.log).toEqual(["auto.running", "auto.proof", "auto.proofRound #7", "auto.goLive"]);
@@ -537,7 +539,10 @@ describe("switching auto-review off", () => {
     const m = machine({
       auto: "on-dry",
       proof: { pr: 7, verdict: "COMMENT", review_shown: false },
-      proofRound: { ok: false, detail: "no recorded review for #7 was found in the dry-run record" },
+      proofRound: {
+        ok: false,
+        detail: "no recorded review for #7 was found in the dry-run record",
+      },
     });
     const h = await home(m, [CHOICE.goLive, CHOICE.showProof]);
     expect(await h.pi.tool("home_auto_review")).toMatch(/^not live: .*dry-run record/);
