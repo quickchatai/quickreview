@@ -22,7 +22,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { CurationStatus } from "../learner/status.js";
 import { credentialPhrase, fmtDuration, type MemoryStatus } from "../memory/health.js";
-import { claimNextId, filedKeys, type TrackerPaths } from "./autofile.js";
+import { claimNextId, filedKeys, withFilingLock, type TrackerPaths } from "./autofile.js";
 
 export const MEMORY_INCIDENT_LINE = "Memory-incident:";
 
@@ -78,21 +78,25 @@ function fileIncidentOnce(
       opts.now.getTime() - opts.memo.failedAt < RETRY_AFTER_FAILURE_MS
     )
       return { kind: "none" };
-    if (filedKeys(paths, incident.marker).has(key)) {
-      opts.memo.filed.add(key);
-      return { kind: "already", key };
-    }
-    const ticketsDir = join(paths.root, "efforts", paths.effort, "tickets");
-    mkdirSync(ticketsDir, { recursive: true });
-    const id = claimNextId(
-      paths.root,
-      (n) => `efforts/${paths.effort}/tickets/${incident.body(n).name}`,
-    );
-    const { name, content } = incident.body(id);
-    writeFileSync(join(ticketsDir, name), content);
+    // The scan and the write are one section under the effort's filing lock
+    // (`withFilingLock`): two TUIs on one tracker never file one incident
+    // twice. Held by another filer: nothing this poll, re-checked next.
+    const outcome = withFilingLock(paths, (): IncidentFileOutcome => {
+      if (filedKeys(paths, incident.marker).has(key)) return { kind: "already", key };
+      const ticketsDir = join(paths.root, "efforts", paths.effort, "tickets");
+      mkdirSync(ticketsDir, { recursive: true });
+      const id = claimNextId(
+        paths.root,
+        (n) => `efforts/${paths.effort}/tickets/${incident.body(n).name}`,
+      );
+      const { name, content } = incident.body(id);
+      writeFileSync(join(ticketsDir, name), content);
+      return { kind: "filed", ticketId: `FT-${id}`, file: name };
+    });
+    if (outcome === undefined) return { kind: "none" };
     opts.memo.filed.add(key);
-    delete opts.memo.failedAt;
-    return { kind: "filed", ticketId: `FT-${id}`, file: name };
+    if (outcome.kind === "filed") delete opts.memo.failedAt;
+    return outcome;
   } catch (err) {
     opts.memo.failedAt = opts.now.getTime();
     return {

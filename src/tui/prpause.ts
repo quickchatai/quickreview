@@ -28,6 +28,9 @@ export type PrLeverCommand = Extract<Command, { command: "pause-pr" | "resume-pr
 export interface PrLeverOutcome {
   ok: boolean;
   reason?: string;
+  /** No receipt was read, so whether the daemon ran the command is not
+   * known — never a refusal. */
+  unknown?: true;
   /** Who the daemon decided the writer was. `session` means the operator
    * directory was not sealed: a pause was bounded like a session's. */
   issuer?: "operator" | "session";
@@ -74,11 +77,17 @@ export class PrLeverSender {
     const write = await this.ssh(this.cfg.ssh_host, commandWriteArgv(this.cfg, name), {
       stdin: payload,
     });
-    if (!write.ok)
-      return {
-        ok: false,
-        reason: `command write failed (${write.stderr.trim() || `exit ${write.code}`})`,
-      };
+    // A transport failure (ssh exit 255, a timeout or spawn error: no exit
+    // code) can land after the remote rename published the file, so the
+    // receipt is still read; the write script's own refusal (any other exit
+    // code) is definite (src/tui/archiveops.ts reads it the same way).
+    let unconfirmed: string | undefined;
+    if (!write.ok) {
+      const why = resultReason(write.stderr, `exit ${write.code ?? "?"}`);
+      if (write.code !== null && write.code !== 255)
+        return { ok: false, reason: `command write failed (${why})` };
+      unconfirmed = why;
+    }
     const deadline = this.now().getTime() + this.cfg.msg_timeout_s * 1000;
     while (this.now().getTime() < deadline) {
       await this.sleep(2000);
@@ -112,7 +121,14 @@ export class PrLeverSender {
         ...(expires ? { expires_at: expires } : {}),
       };
     }
-    return { ok: false, reason: "no result before timeout (daemon down?)" };
+    // No receipt: whether the daemon ran it is not known — never a refusal.
+    return unconfirmed !== undefined
+      ? {
+          ok: false,
+          unknown: true,
+          reason: `the command write was not confirmed (${unconfirmed}) and no daemon result came back`,
+        }
+      : { ok: false, unknown: true, reason: "no result before timeout (daemon down?)" };
   }
 }
 
@@ -125,6 +141,14 @@ export function renderPrLever(
   out: PrLeverOutcome,
 ): { lines: string[]; code: number } {
   const pr = `#${cmd.pr}`;
+  if (!out.ok && out.unknown)
+    return {
+      lines: [
+        `? ${cmd.command} ${pr} outcome unknown: ${out.reason ?? "no daemon result"}`,
+        `  the command may have run, or may still — check \`qcr why ${cmd.pr}\` before sending it again`,
+      ],
+      code: 1,
+    };
   if (!out.ok) {
     const lines = [`✖ ${cmd.command} ${pr} refused: ${out.reason ?? "no reason given"}`];
     if (out.issuer === "session")

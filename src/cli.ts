@@ -441,6 +441,13 @@ async function cmdLessonSwitch(
     `${cmd.command}${"uri" in cmd ? ` ${cmd.uri}` : ""} → ${cfg.tui.ssh_host}:${remoteSandboxRoot(cfg.tui)}/commands/operator/`,
   );
   const res = await new LessonSwitchSender(cfg.tui, runnerFor(cfg.tui)).send(cmd);
+  if (!res.ok && res.unknown) {
+    console.log(`? outcome unknown: ${res.reason ?? "no daemon result"}`);
+    console.log(
+      "  the command may have run, or may still — it is idempotent: send it again to read the daemon's answer",
+    );
+    return 1;
+  }
   if (!res.ok) {
     console.log(`✖ refused: ${res.reason ?? "no reason given"}`);
     if (res.issuer === "session")
@@ -1595,6 +1602,15 @@ async function startCompanion(
   return { outcome, born: await lc.spawnPi() };
 }
 
+/** `qcr companion down`: the operator's explicit stop — the companion goes
+ * down whoever still uses it, unlike a TUI's quit, which leaves it to another
+ * TUI (CompanionLifecycle.gracefulStop). */
+export async function companionDown(lc: {
+  gracefulStop(opts: { force?: boolean }): Promise<void>;
+}): Promise<void> {
+  await lc.gracefulStop({ force: true });
+}
+
 /** `qcr companion rebuild`: replace the container and image, then start the
  * new one exactly as `up` does. The pihome volume is untouched. To rebuild
  * the scan sandbox's image without touching the companion: `qcr scan
@@ -1662,7 +1678,7 @@ export async function cmdCompanion(sub: string | undefined): Promise<void> {
       return;
     }
     case "down":
-      await lc.gracefulStop();
+      await companionDown(lc);
       console.log(`companion ${cfg.container_name}: stopped (volumes and conversation kept)`);
       return;
     case "status": {

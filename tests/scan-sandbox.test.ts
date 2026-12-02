@@ -281,7 +281,14 @@ describe("the companion image build", () => {
       docker,
       { HOME: "/host/home" },
       () => {},
-      { exists: () => true, read: () => undefined, mode: () => undefined },
+      {
+        exists: () => true,
+        read: (p) =>
+          p === "/host/rs/docker/Dockerfile.dockerignore"
+            ? readFileSync(resolve(root, "docker/Dockerfile.dockerignore"), "utf8")
+            : undefined,
+        mode: () => undefined,
+      },
       () => "0123456789abcdef",
       "docker",
       // The assembled release context is the checkout itself here, so the
@@ -319,7 +326,14 @@ describe("the companion image build", () => {
   });
 
   it("needs no host build: the release image compiles the app itself", () => {
-    expect(imageBuildProblem("/ctx", (p) => p === "/ctx/docker/Dockerfile")).toBeNull();
+    // A checkout's context, nothing built: no dist/, no node_modules.
+    const ignore = readFileSync(resolve(root, "docker/Dockerfile.dockerignore"), "utf8");
+    expect(
+      imageBuildProblem("/ctx", {
+        exists: (p) => p.startsWith("/ctx/") && !/\/(dist|node_modules)(\/|$)/.test(p),
+        read: (p) => (p === "/ctx/docker/Dockerfile.dockerignore" ? ignore : undefined),
+      }),
+    ).toBeNull();
   });
 });
 
