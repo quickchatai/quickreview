@@ -1601,6 +1601,37 @@ describe("steer, follow-up and abort reach the running session", () => {
     expect(daemon.kinds().indexOf("compacted")).toBeLessThan(daemon.kinds().indexOf("done"));
   });
 
+  // MUTATION: settle only `live.stats().last` in settleControls — the first
+  // follow-up's failed turn hides behind the second's success, the round exits
+  // 0, and this fails.
+  it("a follow-up whose turn failed fails the round, even when a later follow-up's turn succeeded", async () => {
+    const first = held("run done");
+    const broken: Step = fauxAssistantMessage([], {
+      stopReason: "error",
+      errorMessage: "invalid request: unknown parameter",
+    });
+    const running = round(
+      "ORDER\n",
+      script([first.step, broken, say("migration checked")]),
+      {},
+      "cmd-ff",
+    );
+    await until(() => daemon.of("accepted").length > 0, "the turn to start");
+    daemon.control("cmd-ff", "follow_up", { id: "c1", text: "check the lock order" });
+    daemon.control("cmd-ff", "follow_up", { id: "c2", text: "also check the migration" });
+    await until(() => daemon.controlAcks.length === 2, "the follow-ups' acks");
+    expect(daemon.controlAcks.map((a) => a.ack)).toEqual(["queued", "queued"]);
+    first.release();
+
+    const { code } = await running;
+    expect(code).toBe(EXIT.failed);
+    expect(String(daemon.of("failed")[0]!.body["reason"])).toMatch(/^the operator's message: /);
+    expect(daemon.of("done")).toEqual([]);
+    // both ran: the later one did succeed
+    const text = readFileSync(newestSessionFile(world.sessionDir)!, "utf8");
+    expect(text).toContain("migration checked");
+  });
+
   it("an abort settles as aborted: acked handled, the exit is the aborted one, nothing is posted or compacted", async () => {
     const hang = held("never said");
     const running = round("ORDER\n", script([hang.step]), {}, "cmd-a");

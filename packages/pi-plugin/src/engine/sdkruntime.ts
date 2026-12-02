@@ -155,9 +155,10 @@ class SdkSession implements RuntimeSession {
     this.prompted = true;
     const run = this.turn(text, options);
     if (this.pending > 1) {
-      // A turn is in flight: this one runs behind it. Its result lands in stats().
+      // A turn is in flight: this one runs behind it, and `result` settles with it
+      // (a later turn replaces it as stats().last).
       run.catch(() => {});
-      return { status: "queued" };
+      return { status: "queued", result: run };
     }
     return { status: "handled", result: await run };
   }

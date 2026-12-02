@@ -24,6 +24,7 @@ import type {
   Delivery,
   RuntimeSession,
   TurnOptions,
+  TurnResult,
 } from "@quickchatai/pi-quickreview/src/engine/port.js";
 
 /** How long the ack waits for the session to say what it did with a message before
@@ -57,6 +58,9 @@ export class WorkerControls {
   private readonly inflight = new Set<Promise<unknown>>();
   /** Controls being acted on, until their ack has been sent. */
   private readonly acting = new Set<Promise<void>>();
+  /** The turn each steer or follow-up started, in the order they were taken,
+   * until `settledTurns` reports it: undefined for one that started none. */
+  private readonly turns: Array<Promise<TurnResult | undefined>> = [];
   private accepting = true;
   /** Controls acted on (queued or handled), by kind. */
   readonly counts: Record<ControlKind, number> = { steer: 0, follow_up: 0, abort: 0 };
@@ -116,6 +120,14 @@ export class WorkerControls {
     );
     this.inflight.add(tracked);
     void tracked.finally(() => this.inflight.delete(tracked));
+    // Its own turn's result: one that started now (handled), or one queued behind
+    // the work in flight. A steer that landed in the running turn has none; a
+    // turn that could not run is a failed one.
+    this.turns.push(
+      tracked
+        .then((d) => (d.status === "unsupported" ? undefined : d.result))
+        .catch((): TurnResult => ({ code: 1, timedOut: false, streamError: null })),
+    );
     const first = await Promise.race([
       tracked,
       sleep(this.deps.ackWaitMs ?? DEFAULT_ACK_WAIT_MS).then(() => undefined),
@@ -138,6 +150,14 @@ export class WorkerControls {
       // A daemon that went away fences the worker through its own handlers.
       this.deps.log(`botworker: control.ack ${ack.id} not sent: ${errText(e)}`);
     }
+  }
+
+  /** The results of the turns the controls started since the last call, in the
+   * order the controls were taken: every one of them, so a later turn's success
+   * never stands for an earlier one's failure. Call it after `drain`. */
+  async settledTurns(): Promise<TurnResult[]> {
+    const done = await Promise.all(this.turns.splice(0));
+    return done.filter((r): r is TurnResult => r !== undefined);
   }
 
   /** Resolve once the session has nothing in flight or queued: the turns a control

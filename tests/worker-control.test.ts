@@ -308,6 +308,30 @@ describe("the worker's control handler", () => {
     expect(drained).toBe(true);
   });
 
+  // MUTATION: report only the last turn from WorkerControls.settledTurns — the
+  // first follow-up's failed turn is hidden behind the second's success, and
+  // this fails.
+  it("reports every turn its controls started, in order: a later success does not hide an earlier failure", async () => {
+    const s = new FakeSession();
+    s.busy = true;
+    const failed = { code: 1, timedOut: false, streamError: null };
+    const ok = { code: 0, timedOut: false, streamError: null };
+    const results = [failed, ok];
+    s.answer = async () => ({ status: "queued", result: Promise.resolve(results.shift()!) });
+    const { c } = controls(s);
+    c.receive("follow_up", { id: "c1", text: "first" });
+    c.receive("follow_up", { id: "c2", text: "second" });
+    // a steer that landed in the turn in flight starts no turn of its own
+    s.answer = async () => ({ status: "queued" });
+    c.receive("steer", { id: "c3", text: "now" });
+    await c.flush();
+    s.busy = false;
+    await c.drain();
+    expect(await c.settledTurns()).toEqual([failed, ok]);
+    // each is reported once
+    expect(await c.settledTurns()).toEqual([]);
+  });
+
   it("logs a control it cannot read, and acks it refused only when it carries an id", async () => {
     const { c, acks, logs } = controls(new FakeSession());
     c.receive("steer", "not an object");

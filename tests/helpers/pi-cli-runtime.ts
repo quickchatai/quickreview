@@ -299,9 +299,9 @@ class ProcSession implements RuntimeSession {
     if (!this.prompted) throw new Error("followUp before the first prompt");
     const run = this.turn(["--continue", "-p", text], undefined, options);
     if (this.pending > 1) {
-      // A turn is in flight: this one runs behind it. Its result lands in stats().
+      // A turn is in flight: this one runs behind it, and `result` settles with it.
       run.catch(() => {});
-      return { status: "queued" };
+      return { status: "queued", result: run };
     }
     return { status: "handled", result: await run };
   }

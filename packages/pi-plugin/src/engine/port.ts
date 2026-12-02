@@ -106,11 +106,14 @@ export interface SessionStats {
 }
 
 /** What `followUp` and `steer` did with the message.
- *  - queued: it will be delivered; the session is busy now.
+ *  - queued: it will be delivered; the session is busy now. `result` settles
+ *    with the message's own turn when it runs as one behind the work in flight
+ *    (a follow-up); it is absent for a steer that landed in the running turn,
+ *    whose result is that turn's.
  *  - handled: it was delivered and its turn has settled (`result`).
  *  - unsupported: this runtime has no way to deliver it. */
 export type Delivery =
-  | { status: "queued" }
+  | { status: "queued"; result?: Promise<TurnResult> }
   | { status: "handled"; result: TurnResult }
   | { status: "unsupported"; reason: string };
 

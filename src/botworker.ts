@@ -887,26 +887,24 @@ export async function runBotWorker(args: WorkerArgs, deps: WorkerDeps): Promise<
       const d = await live.followUp(text, () => turnLimits());
       if (d.status === "queued") {
         // An operator's turn is in flight, and this message runs behind it: its
-        // result is the session's last once nothing is queued.
+        // result is its own turn's, never a later turn's that ran after it (the
+        // operator's turns are settled by settleControls).
         await controls.drain();
-        const last = live.stats().last;
-        if (last === null) throw new Stop(EXIT.failed, `${what}: the message was not run (queued)`);
-        settle(last, what);
+        const own = d.result !== undefined ? await d.result : null;
+        if (own === null) throw new Stop(EXIT.failed, `${what}: the message was not run (queued)`);
+        settle(own, what);
         return;
       }
       if (d.status !== "handled")
         throw new Stop(EXIT.failed, `${what}: the message was not run (${d.status})`);
       settle(d.result, what);
     };
-    // The turns an operator's control started: settled before the round goes on.
-    let controlsChecked = 0;
+    // The turns an operator's control started: settled before the round goes on,
+    // each of them, so a later one's success does not hide an earlier one's failure.
     const settleControls = async (close: boolean): Promise<void> => {
       await (close ? controls.drainAndClose() : controls.drain());
       checkpoint();
-      const taken = controls.counts.steer + controls.counts.follow_up;
-      const last = live.stats().last;
-      if (last !== null && taken > controlsChecked) settle(last, "the operator's message");
-      controlsChecked = taken;
+      for (const r of await controls.settledTurns()) settle(r, "the operator's message");
     };
 
     // The round's turn. The engine starts the planned wave first, so the lenses
