@@ -31,6 +31,8 @@ import {
   writeTokenFile,
   type TokenRunner,
 } from "../src/githubtoken.js";
+import { binRoute } from "../src/qcrbin.js";
+import { SQLITE_FREE_VERBS } from "../src/sqlitehint.js";
 import { resolveSpecifier, runtimeSpecifiers } from "./helpers/layers.js";
 import { HEAVY_TIMEOUT_MS } from "./helpers/suite-timeouts.js";
 
@@ -364,15 +366,21 @@ describe("the crontab entry", () => {
     expect(await cronEntryState(h.runner, BROKER_GH, words.secretsDir, "dana-op")).toBe("present");
   });
 
-  it("runs the built cli.js, also when this module was loaded from source", () => {
+  // MUTATION: point defaultCliPath at dist/src/cli.js again — the app's
+  // main loads the state store's optional SQLite driver before the verb
+  // runs, and the refresh dies where the driver cannot load.
+  it("runs the built bin's front door, a SQLite-free route, also when this module was loaded from source", () => {
     // pi loads the home's extension as TypeScript, so this module can be
-    // src/githubtoken.ts; src/ ships no cli.js, the build's is dist/src/cli.js.
+    // src/githubtoken.ts; src/ ships no .js, the build's is under dist/src/.
     expect(defaultCliPath(pathToFileURL("/opt/qcr/src/githubtoken.ts").href)).toBe(
-      "/opt/qcr/dist/src/cli.js",
+      "/opt/qcr/dist/src/qcrbin.js",
     );
     expect(defaultCliPath(pathToFileURL("/opt/qcr/dist/src/githubtoken.js").href)).toBe(
-      "/opt/qcr/dist/src/cli.js",
+      "/opt/qcr/dist/src/qcrbin.js",
     );
+    // the front door routes the refresh itself, never to the app's main
+    expect(SQLITE_FREE_VERBS).toContain("github-token");
+    expect(binRoute(["github-token", "sync", "--secrets-dir", "/s"]).route).toBe("github-token");
   });
 
   it("mergeCrontab replaces the marked line, keeps the rest, and is idempotent", () => {

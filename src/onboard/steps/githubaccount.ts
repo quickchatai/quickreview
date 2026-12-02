@@ -45,11 +45,13 @@
 //      replaced by the template;
 //   5. the token file, written;
 //   6. the refresher: an idempotent user crontab entry every 20 minutes,
-//      running absolute node + the built cli.js with `--gh <the resolved gh>`,
-//      `--login <the login>` (it writes that account's token or nothing, so
-//      a gh switched to another account never replaces the reviewer's
-//      credential) and the secrets dir (cron's PATH and env are not the
-//      wizard's), one entry per secrets dir so two installs keep one each. A
+//      running absolute node + the built bin's front door (dist/src/qcrbin.js,
+//      which runs the refresh without the state store's optional SQLite
+//      driver) with `--gh <the resolved gh>`, `--login <the login>` (it
+//      writes that account's token or nothing, so a gh switched to another
+//      account never replaces the reviewer's credential) and the secrets dir
+//      (cron's PATH and env are not the wizard's), one entry per secrets dir
+//      so two installs keep one each. A
 //      token read from GH_TOKEN / GITHUB_TOKEN gets no entry: a scheduled job
 //      does not see the variable, so it would have nothing to refresh from.
 //      No crontab ⇒ said plainly, with what lapses (a `ghu_` token in 8 h)
@@ -142,7 +144,8 @@ export interface GithubAccountStepOptions {
   env?: Readonly<Record<string, string | undefined>>;
   /** Secrets dir; default: the one resolution every step uses. */
   secretsDir?: string;
-  /** Absolute node and cli.js for the crontab entry. */
+  /** Absolute node and qcr entry for the crontab entry; default: this
+   * node and the built bin's front door (`defaultCliPath`). */
   nodePath?: string;
   cliPath?: string;
 }

@@ -2297,16 +2297,10 @@ export async function main(rawArgv: string[]): Promise<void> {
       // token → <secrets>/github_token, 0600. The crontab entry runs this.
       // `check` says whether that file signs in (the wizard asks a server's
       // daemon container).
+      // The bin's front door routes the verb itself (the crontab runs it
+      // there); this is the same verb for the image, whose `qcr` comes in here.
       const { cmdGithubToken } = await import("./githubtoken.js");
-      process.exitCode = await cmdGithubToken(rest, {
-        secretsDir: () => {
-          try {
-            return loadConfig().github.secrets_dir;
-          } catch {
-            return locateSecrets({}).path;
-          }
-        },
-      });
+      process.exitCode = await cmdGithubToken(rest);
       return;
     }
     case "message": {
