@@ -21,7 +21,13 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { CurationStatus } from "../learner/status.js";
-import { credentialPhrase, fmtDuration, type MemoryStatus } from "../memory/health.js";
+import {
+  credentialPhrase,
+  fmtDuration,
+  refusedCredentialEffects,
+  refusedCredentials,
+  type MemoryStatus,
+} from "../memory/health.js";
 import { claimNextId, filedKeys, withFilingLock, type TrackerPaths } from "./autofile.js";
 
 export const MEMORY_INCIDENT_LINE = "Memory-incident:";
@@ -150,13 +156,7 @@ Closed: —
 ## Question
 
 Reviewer memory (OpenViking) has been unusable since ${since} — ${age} when
-this was filed. ${
-    m.credentials.daemon?.result === "ok"
-      ? "The daemon key works: daemon memory reads and learning writes remain available. Review sessions cannot use memory until their credentials recover."
-      : m.credentials.sessions?.result === "ok"
-        ? "The daemon cannot use memory for its reads and learning writes. Review sessions still have a working memory credential."
-        : "Every round runs memory-less and nothing the reviewer learns is written until it is fixed."
-  } Auto-filed by the TUI from the
+this was filed. ${incidentCost(m)} Auto-filed by the TUI from the
 daemon's status.json \`memory\` block — not from memory, which is the thing
 that is down. Diagnose and fix the cause, then resolve with a note; the
 board banner clears on its own once memory answers again.
@@ -186,6 +186,24 @@ ${MEMORY_INCIDENT_LINE} ${since}
   and the daemon log
 `;
   return { name, content };
+}
+
+/**
+ * What the incident costs, by its cause — the daemon's own account in its
+ * wakes. A down memory costs every round its recall whatever an earlier
+ * probe said of the keys: it does not answer, or it answers and does not
+ * serve search. A refused key costs what that key is used for, in the words
+ * the wake and the desktop alert use (`refusedCredentialEffects`).
+ */
+function incidentCost(m: MemoryStatus): string {
+  if (m.state === "down")
+    return m.down_cause === "not_serving"
+      ? "It answers but has not served search: rounds are not blocked — they run memory-less — but no round recalls anything and nothing written is vectorized (findable) until it serves again."
+      : "It gives no authenticated answer: every round runs memory-less and nothing the reviewer learns is written until it answers again.";
+  const effects = refusedCredentialEffects(refusedCredentials(m.credentials));
+  return effects.length > 0
+    ? `A key is refused: ${effects.join("; and ")}, until it is fixed.`
+    : "The status block names no refused credential, so what is lost is unknown.";
 }
 
 /** The `serving` block as one phrase — unknown when unmeasured, never "yes". */
