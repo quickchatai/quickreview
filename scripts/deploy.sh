@@ -1410,7 +1410,7 @@ One or more post-deploy checks failed. Triage order (README §fallback):
   4. memory sidecar check failed -> docker logs quickreview-memory --tail 100
   5. wrong image / bad release    -> fix forward: cut a patch release and 'release <that version>'. The first boot of the
                                     new release has already migrated state.db, and an older image over it is not supported
-                                    (deploy/ansible/README.md, Rollback); the state is the new release's, not untouched
+                                    (deploy/ansible/README.md, Rollback); the state is the new release's
 While the sandbox is down, run manual laptop ticks (`/auto-review <n>`) —
 NEVER concurrently with a live sandbox.
 EOF
