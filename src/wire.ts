@@ -1002,19 +1002,29 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
       // without a second read there that fails open. The receipt says so
       // (`delivered_by: daemon_retry`) and the verdict apply reads it as
       // `approval_withheld`, so a red-CI approval never loops on a refusal.
-      createReview: (pr, payload) =>
-        withApprovalCiPrecheck(approvalPrecheck, pr, payload, (asked, ci) =>
-          adapter.createReview(pr, asked, ci ? { approvalCiWithheld: ci } : undefined),
+      // The outbox's `owed` is asked again right before the POST, after the
+      // pre-check's read: a round cancelled meanwhile is not posted for.
+      createReview: (pr, payload, owed) =>
+        withApprovalCiPrecheck(
+          { ...approvalPrecheck, ...(owed ? { owed } : {}) },
+          pr,
+          payload,
+          (asked, ci) =>
+            adapter.createReview(pr, asked, ci ? { approvalCiWithheld: ci } : undefined),
         ),
       listReviewsFull: (pr) => adapter.listReviewsFull(pr),
       // The deferred-posting retry: through the gate, whose guards bind as
       // on any review; only guard 5 is exempt, via `postingRetry`.
-      createDeferredReview: (pr, payload, postingKey) =>
-        withApprovalCiPrecheck(approvalPrecheck, pr, payload, (asked, ci) =>
-          adapter.createReview(pr, asked, {
-            postingRetry: postingKey,
-            ...(ci ? { approvalCiWithheld: ci } : {}),
-          }),
+      createDeferredReview: (pr, payload, postingKey, owed) =>
+        withApprovalCiPrecheck(
+          { ...approvalPrecheck, ...(owed ? { owed } : {}) },
+          pr,
+          payload,
+          (asked, ci) =>
+            adapter.createReview(pr, asked, {
+              postingRetry: postingKey,
+              ...(ci ? { approvalCiWithheld: ci } : {}),
+            }),
         ),
     },
     hooks: botHost,

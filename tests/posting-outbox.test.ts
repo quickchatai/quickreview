@@ -477,9 +477,44 @@ describe("an ordinary APPROVE delivery and its CI pre-check", () => {
         state: p.event === "APPROVE" && ci === undefined ? "APPROVED" : "COMMENTED",
       },
     }));
-    createReview.mockImplementation((pr: number, payload: PostingJob["payload"]) =>
-      withApprovalCiPrecheck({ listChecks, enabled: true }, pr, payload, gatePost),
+    createReview.mockImplementation(
+      (pr: number, payload: PostingJob["payload"], owed?: () => boolean) =>
+        withApprovalCiPrecheck(
+          { listChecks, enabled: true, ...(owed ? { owed } : {}) },
+          pr,
+          payload,
+          gatePost,
+        ),
     );
+  });
+
+  // The ordinary delivery checks the round is current before it starts; the
+  // CI read that follows can take a while, and a round cancelled or
+  // superseded meanwhile is not posted for.
+  // MUTATION: pass no owed check to createReview from the ordinary deliver —
+  // the superseded round's approval is posted and this fails.
+  it("a round that stops being current during the CI read is not posted for", async () => {
+    let current = true;
+    listChecks.mockImplementation(async () => {
+      current = false;
+      return [{ name: "ci", source: "check_run", status: "completed", conclusion: "success" }];
+    });
+    await new PostingOutbox({
+      dir,
+      repo: "org/repo",
+      dryRun: false,
+      botLogins: ["review[bot]"],
+      now: () => new Date(clock),
+      adapter: { createReview, listReviewsFull },
+      current: () => current,
+      log: () => {},
+    }).tick();
+    expect(listChecks).toHaveBeenCalledTimes(1);
+    expect(gatePost).not.toHaveBeenCalled();
+    const j = JSON.parse(readFileSync(join(dir, "pr-12-round-1.outbox.json"), "utf8"));
+    expect(j).toMatchObject({ status: "failed", last_error: expect.stringMatching(/superseded/) });
+    // the gate proved nothing was sent: no `prepared` receipt is left behind
+    expect(readPostingReceipt(dir, 12, 1)).toBeUndefined();
   });
 
   // The approval goes to the gate AS an approval (guard 2's exemption holds)

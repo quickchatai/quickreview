@@ -455,17 +455,33 @@ export class PingPongLedger {
     return { allowed: true, exchanges, final: exchanges === MAX_EXCHANGES_PER_FINDING - 1 };
   }
 
-  /** Record that the exchange cap blocked a reply in this thread. The row is
-   * created if the cap was reached without any reply ever being counted here
-   * (defensive — the counter is the same row `recordExchange` maintains). */
-  recordCapHit(threadId: number, pr: number): number {
-    this.db
-      .prepare(
-        `INSERT INTO pingpong_threads (thread_id, pr, exchanges, cap_hits, updated_at) VALUES (?, ?, 0, 1, ?)
-         ON CONFLICT(thread_id) DO UPDATE SET cap_hits = cap_hits + 1, updated_at = excluded.updated_at`,
-      )
-      .run(threadId, pr, this.ts());
-    return this.capHits(threadId);
+  /** Record that the exchange cap blocked a reply in this thread: an author
+   * message answered past the cap, whether the session replied anyway (and
+   * the daemon refused it) or, as the capped wake asks, wrote no reply. The
+   * row is created if the cap was reached without any reply ever being
+   * counted here (defensive — the counter is the same row `recordExchange`
+   * maintains). With a decision's comment id the hit closes that decision's
+   * reply step in the same transaction, so a retry never counts the same
+   * message twice. */
+  recordCapHit(threadId: number, pr: number, decisionCommentId?: number): number {
+    return this.db
+      .transaction(() => {
+        if (
+          decisionCommentId !== undefined &&
+          this.decisionProgress(decisionCommentId).reply_posted
+        )
+          return this.capHits(threadId);
+        this.db
+          .prepare(
+            `INSERT INTO pingpong_threads (thread_id, pr, exchanges, cap_hits, updated_at) VALUES (?, ?, 0, 1, ?)
+             ON CONFLICT(thread_id) DO UPDATE SET cap_hits = cap_hits + 1, updated_at = excluded.updated_at`,
+          )
+          .run(threadId, pr, this.ts());
+        if (decisionCommentId !== undefined)
+          this.markDecisionStep(decisionCommentId, "reply_posted");
+        return this.capHits(threadId);
+      })
+      .immediate();
   }
 
   capHits(threadId: number): number {
@@ -632,6 +648,23 @@ export interface ReplyResult {
   blocked?: string;
 }
 
+/** The exchange cap withheld a reply to one author message: one cap hit
+ * counted, and the event that says so. */
+function recordCapSuppression(
+  deps: Pick<ReplyDeps, "store" | "ledger">,
+  pr: number,
+  threadId: number,
+  discipline: ReplyDiscipline,
+  decisionCommentId: number | undefined,
+): void {
+  const capHits = deps.ledger.recordCapHit(threadId, pr, decisionCommentId);
+  deps.store.logEvent(CAP_HIT_EVENT, pr, {
+    thread_id: threadId,
+    reason: discipline.reason,
+    cap_hits: capHits,
+  });
+}
+
 /** Post one thread reply through the gate and register the posted comment id. */
 export async function postReply(
   deps: ReplyDeps,
@@ -642,12 +675,7 @@ export async function postReply(
     return { posted: true, exchanges: deps.ledger.exchanges(input.thread_id) };
   const discipline = deps.ledger.discipline(input.thread_id, decision);
   if (!discipline.allowed) {
-    const capHits = deps.ledger.recordCapHit(input.thread_id, input.pr);
-    deps.store.logEvent(CAP_HIT_EVENT, input.pr, {
-      thread_id: input.thread_id,
-      reason: discipline.reason,
-      cap_hits: capHits,
-    });
+    recordCapSuppression(deps, input.pr, input.thread_id, discipline, decision);
     return {
       posted: false,
       exchanges: discipline.exchanges,
@@ -1258,11 +1286,20 @@ export class ThreadDecisionWatcher {
         if (d.reply.trim()) this.startProbe(now);
         // A POST started before — a caught failure, or a process that died
         // before it could record the answer — may have landed: look first.
-        const landed =
-          d.reply.trim() &&
-          (retry.attempts > 0 || retry.transient_attempts > 0 || progress.reply_attempted)
-            ? await this.findLandedReply(d.pr, d.thread_id, d.comment_id, d.reply.trim())
-            : undefined;
+        const lookedUp =
+          d.reply.trim() !== "" &&
+          (retry.attempts > 0 || retry.transient_attempts > 0 || progress.reply_attempted);
+        const landed = lookedUp
+          ? await this.findLandedReply(d.pr, d.thread_id, d.comment_id, d.reply.trim())
+          : undefined;
+        // That lookup is a GitHub read: a drain acknowledged while it ran
+        // still stops the POST below. The probe it may have started goes back
+        // to open, charged nothing, as a sweep would put it back.
+        if (lookedUp && landed === undefined && this.deps.isDraining?.()) {
+          if (this.deps.ledger.breaker().state === "half_open")
+            this.deps.ledger.recoverHalfOpen(now);
+          return false;
+        }
         if (landed !== undefined) {
           // The earlier attempt's POST reached GitHub but its answer never
           // came back. Account for it exactly as a posted reply, and do NOT
@@ -1294,6 +1331,14 @@ export class ThreadDecisionWatcher {
               out.result?.blockedBy,
             );
           }
+        } else {
+          // No reply: the capped wake asks for exactly that, and the message
+          // is a cap hit all the same (postReply counts the one a session
+          // writes anyway). Below the cap an empty reply is the session's
+          // own choice, never a hit.
+          const discipline = this.deps.ledger.discipline(d.thread_id, d.comment_id);
+          if (!discipline.allowed)
+            recordCapSuppression(this.deps, d.pr, d.thread_id, discipline, d.comment_id);
         }
         if (!this.deps.ledger.decisionProgress(d.comment_id).reply_posted)
           this.deps.ledger.markDecisionStep(d.comment_id, "reply_posted");

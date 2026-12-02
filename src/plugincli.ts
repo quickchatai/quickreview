@@ -19,9 +19,10 @@
 // uninstall removes it through the host's own verb. Both, and install, then
 // delete the renders no host references any more. A re-point that removes
 // the working install first (Codex and Copilot drop the marketplace, Gemini
-// and Antigravity uninstall) and then fails puts the previous install back
-// from its render, which nothing has deleted yet; when that cannot be done,
-// the failed row says the host is left without QuickReview.
+// and Antigravity uninstall) and then fails, at the re-point or at the
+// plugin install that follows it, puts the previous install back from its
+// render, which nothing has deleted yet; when that cannot be done, the
+// failed row says the host is left without QuickReview.
 //
 // A host's own config-home variable names a profile of it (CLAUDE_CONFIG_DIR,
 // CODEX_HOME, COPILOT_HOME; opencode's XDG_CONFIG_HOME): a profile other than
@@ -34,7 +35,10 @@
 // the host loads it, and a record of every file and folder the copy wrote
 // (`<data home>/plugins/<host>.copy.json`) is what update rewrites and
 // uninstall deletes: a path the record does not name is never written over
-// or removed, and an install that would land on one fails instead.
+// or removed, and an install that would land on one fails instead. Two
+// HOMEs that share a data home copy to two places: the one whose files the
+// record does not name keeps its own record and renders under
+// `host-profiles/<key of its destination>/`.
 //
 // A host is found by its executable on PATH; Cursor also by its config
 // directory, `~/.cursor`, since an editor install puts no CLI on PATH. A
@@ -327,7 +331,12 @@ const movedFrom = (dir: string | undefined, fallback: string): string | null =>
  * profile deletes what another loads. */
 function forProfile(ctx: Ctx, h: HostInstaller): Ctx {
   const home = h.profile?.(ctx.deps.env) ?? null;
-  if (home === null) return ctx;
+  return home === null ? ctx : inProfile(ctx, home);
+}
+
+/** The run with its renders and copy record under `host-profiles/<key of
+ * `home`>/`. */
+function inProfile(ctx: Ctx, home: string): Ctx {
   const key = createHash("sha256").update(home).digest("hex").slice(0, 16);
   return { ...ctx, root: join(ctx.root, "host-profiles", key) };
 }
@@ -446,19 +455,24 @@ function renderFor(ctx: Ctx, host: string): string {
   return dir;
 }
 
-/** Delete `host`'s renders other than `keep`, the one the host references
+/** Delete `host`'s renders other than `keep`, the ones the host references
  * (null: none); nothing when the reference is unknown. After a verb pointed
  * the host at a render, that render is the reference: a host is never asked
  * again, so one that cannot list what it was just given keeps it. The
  * deleted paths. */
-function tidy(ctx: Ctx, host: string, keep: string | null | undefined): string[] {
+function tidy(
+  ctx: Ctx,
+  host: string,
+  keep: string | readonly string[] | null | undefined,
+): string[] {
   if (keep === undefined) return [];
+  const kept = new Set((keep === null ? [] : typeof keep === "string" ? [keep] : keep).map(real));
   const base = join(ctx.root, host);
   if (!existsSync(base)) return [];
   const removed: string[] = [];
   for (const name of readdirSync(base)) {
     const p = join(base, name);
-    if (keep !== null && real(p) === real(keep)) continue;
+    if (kept.has(real(p))) continue;
     rmSync(p, { recursive: true, force: true });
     removed.push(p);
   }
@@ -595,13 +609,20 @@ function claudeInstaller(): HostInstaller {
         detail = up.message;
       }
       const updated = prior !== undefined && prior.version !== ctx.version;
+      // Every other scope's install this one left alone still loads the
+      // render of its own release, so that render stays (an update moves
+      // them all); one whose release is unknown keeps every render.
+      const others = before.filter((e) => e !== prior);
+      const keep = others.some((e) => e.version === null)
+        ? undefined
+        : [dir, ...others.map((e) => join(ctx.root, host, e.version!))];
       return row(host, updated ? "updated" : "installed", detail, {
         scopes: [scope],
         version: ctx.version,
         dir,
         invoke: invokeOf(ctx, host),
         reload,
-        removed: tidy(ctx, host, dir),
+        removed: tidy(ctx, host, keep),
         notes,
       });
     },
@@ -763,23 +784,34 @@ function marketplaceInstaller(m: MarketplaceHost): HostInstaller {
     return listed === null ? undefined : m.declared(listed, ctx);
   };
   /** The marketplace on `dir`: left alone when it is there already, else
-   * added, after removing it from where it pointed. */
-  const point = (ctx: Ctx, exe: string, dir: string): HostAnswer => {
+   * added, after removing it from where it pointed. A move says where it
+   * pointed before (`from`, null when it was not declared). */
+  const point = (ctx: Ctx, exe: string, dir: string): HostAnswer & { from?: string | null } => {
     const at = referenced(ctx, exe);
     if (at === undefined)
       return { ok: false, json: null, message: noAnswer(m.exe, m.marketplaces) };
     if (at !== null && real(at) === real(dir)) return { ok: true, json: null, message: "" };
-    if (at === null) return ask(ctx, exe, m.addMarketplace(ctx, dir));
+    if (at === null) return { ...ask(ctx, exe, m.addMarketplace(ctx, dir)), from: null };
     const gone = ask(ctx, exe, m.removeMarketplace(ctx));
     if (!gone.ok) return gone;
     const added = ask(ctx, exe, m.addMarketplace(ctx, dir));
-    if (added.ok) return added;
+    if (added.ok) return { ...added, from: at };
     // the plugin's enablement outlives its marketplace, so adding the old
     // folder back restores the install
     return withMessage(
       added,
       afterRemoval(m, at, (prev) => ask(ctx, exe, m.addMarketplace(ctx, prev)).ok),
     );
+  };
+  /** The plugin install from the new render failed after `point` moved the
+   * marketplace from `from` (null: it was not declared): put it back, so a
+   * failed row leaves the host as it found it. What the row adds. */
+  const unpoint = (ctx: Ctx, exe: string, from: string | null): string => {
+    const gone = ask(ctx, exe, m.removeMarketplace(ctx));
+    if (!gone.ok)
+      return `; the marketplace it moved still points at this release's render (${gone.message})`;
+    if (from === null) return "";
+    return afterRemoval(m, from, (prev) => ask(ctx, exe, m.addMarketplace(ctx, prev)).ok);
   };
   const id = (ctx: Ctx): string => `${ctx.render.PLUGIN_NAME}@${ctx.render.MARKETPLACE_NAME}`;
   /** Point, then install: the row. `before` is what was installed. */
@@ -793,7 +825,10 @@ function marketplaceInstaller(m: MarketplaceHost): HostInstaller {
     const pointed = point(ctx, exe, dir);
     if (!pointed.ok) return row(host, "failed", pointed.message, { dir });
     const inst = ask(ctx, exe, m.installPlugin(ctx));
-    if (!inst.ok) return row(host, "failed", inst.message, { dir, scopes: ["user"] });
+    if (!inst.ok) {
+      const more = pointed.from === undefined ? "" : unpoint(ctx, exe, pointed.from);
+      return row(host, "failed", `${inst.message}${more}`, { dir, scopes: ["user"] });
+    }
     const was =
       before !== null && before.version !== null && before.version !== ctx.version
         ? ` (was ${before.version})`
@@ -1233,6 +1268,23 @@ function copyInstaller(c: CopyHost): HostInstaller {
     mkdirSync(ctx.root, { recursive: true });
     writeFileSync(recordPath(ctx), `${JSON.stringify(r, null, 2)}\n`);
   };
+  /** The run as this HOME's destination sees it. One data home can serve
+   * several HOMEs (an XDG_DATA_HOME they share), and a record names the
+   * files of one copy: a destination whose files another destination's
+   * record holds keeps its own record and renders under
+   * `host-profiles/<key of the destination>/`, so no verb run from one HOME
+   * rewrites, deletes or reports another's copy. A record that cannot be
+   * read throws, as `readRecord` does. */
+  const scoped = (ctx: Ctx): Ctx => {
+    const to = resolve(c.to(ctx.deps.env));
+    const own = inProfile(ctx, to);
+    if (existsSync(recordPath(own))) return own;
+    const shared = readRecord(ctx);
+    const under = [`${to}/`, `${real(to)}/`];
+    return shared === null || shared.files.every((f) => under.some((u) => f.startsWith(u)))
+      ? ctx
+      : own;
+  };
   /** Is the copy a record names still there? */
   const live = (r: CopyRecord | null): r is CopyRecord =>
     r !== null && r.files.some((f) => there(f));
@@ -1333,15 +1385,25 @@ function copyInstaller(c: CopyHost): HostInstaller {
       const cfg = c.configDir?.(ctx.deps.env);
       return cfg === undefined ? `${exes} on PATH` : `${exes} on PATH, and there is no ${cfg}`;
     },
-    recorded: (ctx) => (existsSync(recordPath(ctx)) ? recordPath(ctx) : null),
+    recorded(ctx) {
+      let at = ctx;
+      try {
+        at = scoped(ctx);
+      } catch {
+        // an unreadable record: the verb reads it again and fails on it
+      }
+      return existsSync(recordPath(at)) ? recordPath(at) : null;
+    },
     reload: c.reload,
     noProject: c.noProject,
-    install(ctx) {
+    install(run) {
+      const ctx = scoped(run);
       const before = readRecord(ctx);
       const updated = live(before) && before.version !== ctx.version;
       return land(ctx, before, updated ? "updated" : "installed");
     },
-    update(ctx) {
+    update(run) {
+      const ctx = scoped(run);
       const before = readRecord(ctx);
       if (!live(before)) {
         // a record whose copy is gone is no install: it and the renders go
@@ -1350,7 +1412,8 @@ function copyInstaller(c: CopyHost): HostInstaller {
       }
       return land(ctx, before, "updated");
     },
-    uninstall(ctx) {
+    uninstall(run) {
+      const ctx = scoped(run);
       const before = readRecord(ctx);
       const { files, renders } = clear(ctx, before);
       if (before === null && renders.length === 0)

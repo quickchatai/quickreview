@@ -97,8 +97,18 @@ export type DeliveryResult = GateResult & { retryAfterMs?: number };
 function requestedWaitMs(result: DeliveryResult): number | undefined {
   return result.retryAfterMs ?? result.blockedBy?.retryAfterMs;
 }
+/** A delivery's own refusal (`blocked`): the round stopped owing the posting
+ * while a read the delivery makes before its POST was in flight (an
+ * operator's `u` during an approval's CI read). Nothing was sent. */
+export const NOT_OWED = "round-not-owed";
 export interface PostingDeliveryAdapter {
-  createReview(pr: number, payload: PostingJob["payload"]): Promise<DeliveryResult>;
+  /** `owed`, when given, is asked again right before the POST, after every
+   * read the delivery makes first; false answers `NOT_OWED`, nothing sent. */
+  createReview(
+    pr: number,
+    payload: PostingJob["payload"],
+    owed?: () => boolean,
+  ): Promise<DeliveryResult>;
   /** The deferred-posting retry's POST — the adapter's createReview
    * through the ONE gate with `postingRetry` set, so guard 5 lets it post at
    * its original commit_id and every other guard (4's softening included)
@@ -107,6 +117,7 @@ export interface PostingDeliveryAdapter {
     pr: number,
     payload: PostingJob["payload"],
     postingKey: string,
+    owed?: () => boolean,
   ): Promise<DeliveryResult>;
   listReviewsFull(pr: number): Promise<
     Array<{
@@ -118,6 +129,55 @@ export interface PostingDeliveryAdapter {
       submitted_at: string | null;
     }>
   >;
+}
+
+/** `<pid> <start time> <boot id>`, the owner record a posting lock holds
+ * (the journal's and the outbox's alike): a reused pid after a container
+ * restart is not mistaken for the owner. Undefined where procfs cannot be
+ * read for `pid`. */
+export function ownerRecord(pid: number): string | undefined {
+  try {
+    const start = readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]!.split(" ")[19];
+    const boot = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+    return `${pid} ${start} ${boot}`;
+  } catch {
+    return undefined;
+  }
+}
+
+/** How a lock's owner is asked whether it lives: its owner record from
+ * procfs (undefined where procfs cannot be read for it), and signal 0 to its
+ * pid (throws ESRCH when there is no such process). */
+export interface OwnerProbe {
+  record(pid: number): string | undefined;
+  signal(pid: number): void;
+}
+
+export const PROC_PROBE: OwnerProbe = {
+  record: ownerRecord,
+  signal: (pid) => void process.kill(pid, 0),
+};
+
+/** Does the owner a lock's `pid` file records still live? False only once
+ * its death is established: a full record (`<pid> <start> <boot>`) whose
+ * pid procfs shows as another process (a reused pid), or a pid signal 0
+ * answers ESRCH. A pid-only record, or a full one procfs cannot read (a host
+ * with no /proc), is asked by signal 0 and never assumed dead; any other
+ * answer (EPERM: someone's live process) is a live owner. A record with no
+ * usable pid names no owner. */
+export function lockOwnerAlive(recorded: string, probe: OwnerProbe = PROC_PROBE): boolean {
+  const pid = Number(recorded.split(" ")[0]);
+  if (recorded === "" || !Number.isInteger(pid) || pid <= 0) return false;
+  if (recorded.includes(" ")) {
+    const live = probe.record(pid);
+    if (live !== undefined) return live === recorded;
+  }
+  try {
+    probe.signal(pid);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code !== "ESRCH";
+  }
 }
 
 // Same fsync + rename protocol as the posting journal. File and directory sync
@@ -240,6 +300,10 @@ export function deliverablePosting(
  *    approval (`daemon_retry`, `approval_withheld`), as for any guard 4
  *    softening;
  *  - CI is green: the APPROVE goes to the gate as asked.
+ *
+ * Whatever it read, `owed` (when given) is asked once more right before the
+ * POST: a round cancelled while the read was in flight answers `NOT_OWED`
+ * and nothing is sent.
  */
 export async function withApprovalCiPrecheck(
   o: {
@@ -250,14 +314,25 @@ export async function withApprovalCiPrecheck(
     /** `[guards] no_checks_is_red`, as guard 4 reads it. */
     noChecksIsRed?: boolean;
     log?: (msg: string) => void;
+    /** Does the round still owe this posting? Asked right before the POST. */
+    owed?: () => boolean;
   },
   pr: number,
   payload: PostingJob["payload"],
-  post: (
+  gatePost: (
     payload: PostingJob["payload"],
     approvalCiWithheld?: MutationIntent["approvalCiWithheld"],
   ) => Promise<GateResult>,
 ): Promise<DeliveryResult> {
+  const post: typeof gatePost = (p, ci) => {
+    if (o.owed && !o.owed()) {
+      o.log?.(
+        `#${pr}: delivery stopped — the round no longer owes this posting; nothing was posted`,
+      );
+      return Promise.resolve({ executed: false, blocked: NOT_OWED });
+    }
+    return ci === undefined ? gatePost(p) : gatePost(p, ci);
+  };
   if (payload.event !== "APPROVE" || !o.enabled) return post(payload);
   const at = payload.commit_id.slice(0, 7);
   let ci: ReturnType<typeof classifyCi>;
@@ -299,11 +374,13 @@ export interface DeferredPostingDeps {
   /** Every attempt lies inside this window from the first failure. */
   windowMs: number;
   /** The POST: the adapter's createReview through the ONE MutationGate with
-   * `postingRetry` set (guard 5 exempt, every other guard binding). */
+   * `postingRetry` set (guard 5 exempt, every other guard binding). `owed`
+   * is asked again right before it, after the delivery's own reads. */
   deliver: (
     pr: number,
     payload: PostingJob["payload"],
     postingKey: string,
+    owed: () => boolean,
   ) => Promise<DeliveryResult>;
   /** Does the round still owe this posting — running, same posting key? A
    * new push does NOT end the debt: the review posts at its original
@@ -409,8 +486,26 @@ export function uncertainPostStep(
   if (now < gapEnds) return { step: "gap", until: gapEnds };
   return { step: "post" };
 }
+/** The identity of a file's bytes as a stat sees them: a writer that
+ * replaces it by rename gives a new inode, one that rewrites it in place a new
+ * change time. Undefined when it cannot be stat'ed. */
+function fileIdentity(path: string): string | undefined {
+  try {
+    const s = statSync(path, { bigint: true });
+    return `${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`;
+  } catch {
+    return undefined;
+  }
+}
+
 export class PostingOutbox {
   private busy = false;
+  /** The job files this outbox will not process (done, failed, a dry-run
+   * snapshot, another repository's, or unreadable), by name, with the
+   * identity of the bytes that said so: each is skipped on a stat alone
+   * until it changes, so an idle tick does not read, parse and hash every
+   * job a finished round left behind. */
+  private readonly inert = new Map<string, string>();
   constructor(
     private readonly deps: {
       dir: string;
@@ -448,31 +543,34 @@ export class PostingOutbox {
       // Serial, bounded work per tick; a large outage backlog must not hold
       // the daemon's other loops. The schedule is on disk, not in this object.
       let processed = 0;
-      for (const name of readdirSync(this.deps.dir)) {
-        if (!/^pr-\d+-round-\d+\.outbox\.json$/.test(name)) continue;
-        const path = join(this.deps.dir, name),
-          job = readPostingJob(path);
-        if (
-          job &&
-          outboxProcesses(job, this.deps.repo) &&
-          job.deferred_at &&
-          !this.recoverDeferredHandoff(path, job)
-        ) {
+      const names = readdirSync(this.deps.dir).filter((name) =>
+        /^pr-\d+-round-\d+\.outbox\.json$/.test(name),
+      );
+      const present = new Set(names);
+      for (const name of this.inert.keys()) if (!present.has(name)) this.inert.delete(name);
+      for (const name of names) {
+        const path = join(this.deps.dir, name);
+        const identity = fileIdentity(path);
+        if (identity !== undefined && this.inert.get(name) === identity) continue;
+        const job = readPostingJob(path);
+        if (!job || !outboxProcesses(job, this.deps.repo)) {
+          if (identity === undefined) this.inert.delete(name);
+          else this.inert.set(name, identity);
+          continue;
+        }
+        this.inert.delete(name);
+        if (job.deferred_at && !this.recoverDeferredHandoff(path, job)) {
           this.deps.log("posting deferred handoff unconfirmed — ordinary replay withheld", job);
           continue;
         }
-        if (job && outboxProcesses(job, this.deps.repo) && deferredReceipt(this.deps.dir, job)) {
+        if (deferredReceipt(this.deps.dir, job)) {
           // A deferred job runs on its own bounded schedule and is
           // never touched by the open-ended path below.
           if (await this.deliverDeferred(path, job)) processed++;
           if (processed >= 8) break;
           continue;
         }
-        if (
-          !job ||
-          !outboxProcesses(job, this.deps.repo) ||
-          (Date.parse(job.next_attempt_at) > this.now().getTime() && !this.windowPassed(job))
-        )
+        if (Date.parse(job.next_attempt_at) > this.now().getTime() && !this.windowPassed(job))
           continue;
         await this.deliver(path, job);
         if (++processed >= 8) break;
@@ -529,7 +627,13 @@ export class PostingOutbox {
         );
         return true;
       }
-      if (!receiptMatchesJob(receipt, fresh) || !receipt) return false;
+      if (!receipt) return this.handoffUnproven(path, fresh, "its posting receipt cannot be read");
+      if (!receiptMatchesJob(receipt, fresh))
+        return this.handoffUnproven(
+          path,
+          fresh,
+          `its ${receipt.status} receipt contradicts the job`,
+        );
       if (receipt.status !== "prepared") return true;
       if (
         receipt.payload_sha256 !== fresh.payload_sha256 ||
@@ -537,7 +641,7 @@ export class PostingOutbox {
         receipt.intended_event !== fresh.intended_event ||
         receipt.actual_event !== fresh.payload.event
       )
-        return false;
+        return this.handoffUnproven(path, fresh, "its prepared receipt contradicts the job");
       writePostingFile(receiptPath, {
         ...receipt,
         status: "deferred",
@@ -548,6 +652,33 @@ export class PostingOutbox {
     } finally {
       rmSync(lock, { recursive: true, force: true });
     }
+  }
+  /**
+   * A deferred handoff whose receipt contradicts its job, or cannot be read,
+   * proves nothing and is never adopted. Past the deadline by which the
+   * deferred retry would have given up (its window's ceiling from
+   * `deferred_at`; without the retry, the ordinary delivery's window) nothing
+   * can deliver it any more, so it fails closed: the job `failed` with
+   * `exhausted_at`, the terminal proof the verdict watcher reads, and made
+   * loud. The receipt is left as it is. Under the posting lock; always false,
+   * the handoff being unconfirmed.
+   */
+  private handoffUnproven(path: string, j: PostingJob, why: string): false {
+    const d = this.deps.deferred;
+    const deadline = d
+      ? Date.parse(j.deferred_at ?? j.created_at) + d.windowMs * DEFERRED_READ_WINDOW_FACTOR
+      : this.deps.deliveryWindowMs !== undefined
+        ? Date.parse(j.created_at) + this.deps.deliveryWindowMs
+        : undefined;
+    if (deadline === undefined || this.now().getTime() < deadline) return false;
+    const detail = `the deferred handoff could not be confirmed by the retry deadline: ${why}`;
+    j.exhausted_at = this.now().toISOString();
+    this.fail(path, j, `deferred posting exhausted: ${detail}`);
+    if (d) {
+      d.ledger.settlePostingRetry(j.posting_key, "exhausted", detail, j.exhausted_at);
+      d.onExhausted(j, detail);
+    } else this.deps.onDeliveryExpired?.(j, detail);
+    return false;
   }
   /** The ordinary delivery's next attempt: after our own backoff, after
    * `minimumMs` (a wait of ours: the quiet window, the gap between negative
@@ -877,7 +1008,7 @@ export class PostingOutbox {
         return true;
       }
       // (3) The round must still owe it. An operator's `u` cancelled it.
-      if (!d.owed(j)) {
+      const abandon = (): void => {
         d.ledger.settlePostingRetry(
           j.posting_key,
           "abandoned",
@@ -885,6 +1016,9 @@ export class PostingOutbox {
           iso(),
         );
         this.fail(path, j, "deferred posting abandoned: round no longer running");
+      };
+      if (!d.owed(j)) {
+        abandon();
         return true;
       }
       // The window's end, read again after the marker read: a read that ran
@@ -897,14 +1031,17 @@ export class PostingOutbox {
       }
       // (4) Through the ONE gate.
       try {
+        // The delivery's own reads (an approval's CI) come first: the round
+        // is asked again right before the POST.
         const result = await this.postFolding(j, (payload) =>
-          d.deliver(j.pr, payload, j.posting_key),
+          d.deliver(j.pr, payload, j.posting_key, () => d.owed(j)),
         );
         if (result.blocked) {
           // `pr-unreadable`: the gate's PR read, or the approval's CI
           // pre-check, could not read GitHub. No POST was sent.
           if (result.blocked === "pr-unreadable")
             unsent(`posting guard: ${result.blocked}`, { retryAfterMs: requestedWaitMs(result) });
+          else if (result.blocked === NOT_OWED) abandon();
           else exhaust(`posting guard refused at retry time: ${result.blocked}`);
           return true;
         }
@@ -932,14 +1069,8 @@ export class PostingOutbox {
       rmSync(lock, { recursive: true, force: true });
     }
   }
-  private owner(pid: number): string | undefined {
-    try {
-      return `${pid} ${readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]!.split(" ")[19]} ${readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim()}`;
-    } catch {
-      return undefined;
-    }
-  }
   private acquire(lock: string): boolean {
+    const mine = ownerRecord(process.pid) ?? String(process.pid);
     try {
       mkdirSync(lock);
     } catch {
@@ -956,15 +1087,16 @@ export class PostingOutbox {
           const recorded = existsSync(join(reclaim, "pid"))
             ? readFileSync(join(reclaim, "pid"), "utf8").trim()
             : "";
-          const pid = Number(recorded.split(" ")[0]);
-          if (recorded && (!recorded.includes(" ") || this.owner(pid) === recorded)) return false;
+          // A pid-only reclaimer is never taken over; a full record only
+          // once its owner's death is established (lockOwnerAlive).
+          if (recorded && (!recorded.includes(" ") || lockOwnerAlive(recorded))) return false;
           rmSync(reclaim, { recursive: true });
           mkdirSync(reclaim);
         } catch {
           return false;
         }
       }
-      writeFileSync(join(reclaim, "pid"), this.owner(process.pid) ?? String(process.pid));
+      writeFileSync(join(reclaim, "pid"), mine);
       try {
         const age = this.now().getTime() - statSync(lock).mtimeMs;
         const recorded = existsSync(join(lock, "pid"))
@@ -976,28 +1108,12 @@ export class PostingOutbox {
           if (age < 600_000) return false;
           rmSync(lock, { recursive: true });
           mkdirSync(lock);
-          writeFileSync(join(lock, "pid"), this.owner(process.pid) ?? String(process.pid));
+          writeFileSync(join(lock, "pid"), mine);
           return true;
         }
         const pid = Number(recorded.split(" ")[0]);
         if (!Number.isInteger(pid) || pid <= 0 || age < QUIET_WINDOW_MS) return false;
-        const liveOwner = this.owner(pid);
-        if (recorded.includes(" ") && liveOwner === recorded) return false;
-        if (!recorded.includes(" ")) {
-          try {
-            process.kill(pid, 0);
-            return false;
-          } catch (e) {
-            if ((e as NodeJS.ErrnoException).code !== "ESRCH") return false;
-          }
-        } else if (!liveOwner) {
-          try {
-            process.kill(pid, 0);
-            return false;
-          } catch (e) {
-            if ((e as NodeJS.ErrnoException).code !== "ESRCH") return false;
-          }
-        }
+        if (lockOwnerAlive(recorded)) return false;
         rmSync(lock, { recursive: true });
         mkdirSync(lock);
       } catch {
@@ -1006,7 +1122,7 @@ export class PostingOutbox {
         rmSync(reclaim, { recursive: true, force: true });
       }
     }
-    writeFileSync(join(lock, "pid"), this.owner(process.pid) ?? String(process.pid));
+    writeFileSync(join(lock, "pid"), mine);
     return true;
   }
   private async deliver(path: string, j: PostingJob): Promise<void> {
@@ -1117,8 +1233,10 @@ export class PostingOutbox {
         ...(this.deps.personMode ? { person_mode: true as const } : {}),
       } satisfies PostingReceipt);
       try {
+        // The delivery's own reads (an approval's CI) come first: the round
+        // is asked again right before the POST.
         const result = await this.postFolding(j, (payload) =>
-          this.deps.adapter.createReview(j.pr, payload),
+          this.deps.adapter.createReview(j.pr, payload, () => this.deps.current(j)),
         );
         if (result.blocked) {
           delete j.attempted_at;
@@ -1128,6 +1246,8 @@ export class PostingOutbox {
           // not be read: retried, inside the delivery window.
           if (result.blocked === "pr-unreadable")
             this.schedule(path, j, result.blocked, 0, { retryAfterMs: requestedWaitMs(result) });
+          else if (result.blocked === NOT_OWED)
+            this.fail(path, j, "round superseded, head moved, or PR closed");
           else this.fail(path, j, `posting guard: ${result.blocked}`);
           return;
         }

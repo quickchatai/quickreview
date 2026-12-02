@@ -667,6 +667,51 @@ console.log("{}");
   });
 });
 
+// Codex and Copilot re-point by removing the marketplace first, then adding
+// the new render's: when the plugin install from that render then fails, the
+// marketplace goes back where it pointed, so a failed row leaves the host as
+// it was found.
+describe.each(HOSTS.filter((h) => h.host === "codex" || h.host === "copilot"))(
+  "a failed plugin install on $label",
+  (h) => {
+    // MUTATION: return the failed row without un-pointing the marketplace in
+    // the marketplace host's land — the host is left on the new render and
+    // this fails.
+    it("puts the marketplace back on the previous render", async () => {
+      const old = olderInstall(h);
+      failOnce(h, h.installVerb);
+      const { code, rows } = await qcrJson("plugin", "update");
+      expect(code).toBe(1);
+      expect(rowOf(rows, h)).toEqual(
+        expect.objectContaining({
+          outcome: "failed",
+          removed: [],
+          detail: expect.stringMatching(
+            new RegExp(`told to fail once; the previous install, from ${old}, was put back$`),
+          ) as unknown,
+        }),
+      );
+      expect(h.loads(fakeState(h))).toBe(old);
+      expect(existsSync(old)).toBe(true);
+      // …so the next update finds it where it was and moves it
+      const again = await qcrJson("plugin", "update");
+      expect(rowOf(again.rows, h)).toEqual(
+        expect.objectContaining({ outcome: "updated", removed: [old] }),
+      );
+      expect(h.loads(fakeState(h))).toBe(renderDir(h));
+    });
+
+    it("a fresh install that fails takes back the marketplace it added", async () => {
+      failAt(h, h.installVerb);
+      const { code, rows } = await qcrJson("plugin", "install", "--to", h.host);
+      expect(code).toBe(1);
+      expect(rowOf(rows, h)?.outcome).toBe("failed");
+      expect(fakeState(h)["marketplace"]).toBeNull();
+      expect(argvs(h).at(-1)).toMatch(/^plugin marketplace remove quickreview-local/);
+    });
+  },
+);
+
 describe("qcr plugin across these hosts", () => {
   const byHost = (host: string): HostCase => HOSTS.find((h) => h.host === host)!;
 

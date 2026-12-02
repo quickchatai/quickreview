@@ -340,6 +340,43 @@ describe("qcr plugin install --to claude", () => {
     expect(fakeState().installs).toEqual([{ id: ID, version: VERSION, scope: "user" }]);
     expect(existsSync(old)).toBe(false);
   });
+
+  // An install acts at one scope; another scope's install it left alone
+  // still loads its own release's render, so that render stays until an
+  // update moves every scope.
+  // MUTATION: tidy the install down to `dir` alone — the local scope's 1.0.0
+  // render is deleted and this fails.
+  it("a single-scope install keeps the render another scope still loads", async () => {
+    const old = olderInstall("1.0.0", ["user", "local"]);
+    const { code, rows } = await qcrJson("plugin", "install", "--to", "claude");
+    expect(code).toBe(0);
+    expect(rows[0]).toEqual(
+      expect.objectContaining({ outcome: "updated", scopes: ["user"], removed: [] }),
+    );
+    expect(fakeState().installs).toEqual([
+      { id: ID, version: VERSION, scope: "user" },
+      { id: ID, version: "1.0.0", scope: "local", projectPath: project },
+    ]);
+    expect(existsSync(old)).toBe(true);
+    // An update moves the local scope too, and only then is the render gone.
+    const updated = await qcrJson("plugin", "update");
+    expect(updated.rows.find((r) => r.host === "claude")).toEqual(
+      expect.objectContaining({ outcome: "updated", removed: [old] }),
+    );
+    expect(existsSync(old)).toBe(false);
+  });
+
+  it("a scope whose release it cannot tell keeps every older render", async () => {
+    const old = olderInstall("1.0.0", ["user", "local"]);
+    const state = fakeState();
+    // the fake lists a version only when it has one
+    delete (state.installs[1] as { version?: string }).version;
+    writeFileSync(process.env.FAKE_CLAUDE_STATE!, JSON.stringify(state));
+    const { code, rows } = await qcrJson("plugin", "install", "--to", "claude");
+    expect(code).toBe(0);
+    expect(rows[0]!.removed).toEqual([]);
+    expect(existsSync(old)).toBe(true);
+  });
 });
 
 describe("qcr plugin update", () => {

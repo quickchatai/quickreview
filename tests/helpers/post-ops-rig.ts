@@ -46,6 +46,8 @@ export class FakeGitHub {
   failReviewPost: number | "network" | null = null;
   /** The body a failed review POST answers with. */
   failReviewBody = "upstream trouble";
+  /** The failed review POST's `Retry-After`, in seconds. */
+  failReviewRetryAfterS: number | null = null;
   /** The PR's files (the files API rows); null answers the read with a 404. */
   files: Array<Record<string, unknown>> | null = null;
   /** When set, a review POST carrying any inline comment answers 422 with
@@ -120,7 +122,12 @@ export class FakeGitHub {
     if (method === "POST" && /^\/pulls\/\d+\/reviews$/.test(path)) {
       if (this.failReviewPost === "network") throw new TypeError("fetch failed");
       if (this.failReviewPost !== null)
-        return new Response(this.failReviewBody, { status: this.failReviewPost });
+        return new Response(this.failReviewBody, {
+          status: this.failReviewPost,
+          ...(this.failReviewRetryAfterS !== null
+            ? { headers: { "retry-after": String(this.failReviewRetryAfterS) } }
+            : {}),
+        });
       if (this.rejectInlineComments !== null && (body.comments ?? []).length > 0)
         return json({ message: "Unprocessable Entity", errors: [this.rejectInlineComments] }, 422);
       const state =

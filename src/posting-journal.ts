@@ -30,8 +30,12 @@ import {
 import { basename, dirname, join } from "node:path";
 import {
   jobPath as postingJobPath,
+  lockOwnerAlive,
+  ownerRecord,
+  PROC_PROBE,
   readPostingJob,
   writePostingFile,
+  type OwnerProbe,
   type PostingJob,
 } from "./posting-outbox.js";
 import {
@@ -82,17 +86,9 @@ export type JobPayload = PostingJob["payload"];
 export const payloadHash = (payload: unknown): string =>
   createHash("sha256").update(JSON.stringify(payload)).digest("hex");
 
-/** `<pid> <start time> <boot id>`, the owner record the journal
- * writes: a reused pid after a container restart is not mistaken for the owner. */
-export function ownerRecord(pid: number): string | undefined {
-  try {
-    const start = readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]!.split(" ")[19];
-    const boot = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
-    return `${pid} ${start} ${boot}`;
-  } catch {
-    return undefined;
-  }
-}
+// The lock's owner record and the one rule for whether its owner lives are
+// the outbox's too, which reclaims the same locks.
+export { lockOwnerAlive, ownerRecord, type OwnerProbe };
 
 function readObject(path: string, what: string): Record<string, unknown> | undefined {
   let text: string;
@@ -156,12 +152,16 @@ export interface JournalOptions {
    * guard 4's note (posting-receipt.ts `withheldApprovalPosted`). */
   personMode?: boolean;
   now?: () => Date;
+  /** How a lock's owner is probed; procfs and signal 0 by default. */
+  ownerProbe?: OwnerProbe;
 }
 
 export class PostingJournal {
   private readonly now: () => Date;
+  private readonly probe: OwnerProbe;
   constructor(private readonly o: JournalOptions) {
     this.now = o.now ?? (() => new Date());
+    this.probe = o.ownerProbe ?? PROC_PROBE;
   }
 
   receiptPath(pr: number, round: number): string {
@@ -195,7 +195,7 @@ export class PostingJournal {
   }
 
   private acquire(lock: string): boolean {
-    const mine = ownerRecord(process.pid) ?? String(process.pid);
+    const mine = this.probe.record(process.pid) ?? String(process.pid);
     try {
       mkdirSync(lock);
       writeFileSync(join(lock, "pid"), mine);
@@ -223,13 +223,9 @@ export class PostingJournal {
       const recorded = existsSync(join(lock, "pid"))
         ? readFileSync(join(lock, "pid"), "utf8").trim()
         : "";
-      const pid = Number(recorded.split(" ")[0]);
       const age = this.now().getTime() - statSync(lock).mtimeMs;
       if (age < LOCK_QUIET_MS) return false;
-      if (recorded !== "" && Number.isInteger(pid) && pid > 0) {
-        const live = ownerRecord(pid);
-        if (recorded.includes(" ") ? live === recorded : live !== undefined) return false;
-      }
+      if (lockOwnerAlive(recorded, this.probe)) return false;
       rmSync(lock, { recursive: true });
       mkdirSync(lock);
       writeFileSync(join(lock, "pid"), mine);
@@ -423,7 +419,9 @@ export class PostingJournal {
   }
 
   /** Hand an unanswered POST to the daemon's outbox: the job first, then the
-   * receipt, so a deferred receipt always has its handoff on disk. */
+   * receipt, so a deferred receipt always has its handoff on disk. A wait
+   * GitHub asked for (`retryAfterMs`, a rate limit's) is kept on the job
+   * (`waitFor`). */
   defer(o: {
     key: string;
     pr: number;
@@ -432,6 +430,7 @@ export class PostingJournal {
     intended: ReviewEvent;
     payload: JobPayload;
     reason: string;
+    retryAfterMs?: number;
   }): void {
     const path = this.receiptPath(o.pr, o.round);
     const value = readObject(path, "receipt");
@@ -461,6 +460,7 @@ export class PostingJournal {
       deferred_at: first,
       next_attempt_at: first,
       last_error: o.reason,
+      ...this.waitFor(first, o.retryAfterMs),
     });
     this.write(path, {
       ...value,
@@ -492,6 +492,7 @@ export class PostingJournal {
     intended: ReviewEvent;
     payload: JobPayload;
     reason: string;
+    retryAfterMs?: number;
   }): void {
     const path = this.receiptPath(o.pr, o.round);
     const hash = payloadHash(o.payload);
@@ -530,6 +531,7 @@ export class PostingJournal {
       deferred_at: now,
       next_attempt_at: now,
       last_error: o.reason,
+      ...this.waitFor(now, o.retryAfterMs),
     });
     this.write(path, {
       version: 1,
@@ -666,6 +668,22 @@ export class PostingJournal {
   }
 
   // ---- shared shape --------------------------------------------------------
+
+  /** A handoff's wait: GitHub asked for none before `retryAfterMs` from now
+   * is over, so the job carries it as `not_before`, which the deferred
+   * retry's schedule reads (no attempt, read or POST, runs before it), and
+   * as its next attempt when that is later than `due`. Nothing when it asked
+   * for no wait. */
+  private waitFor(
+    due: string,
+    retryAfterMs: number | undefined,
+  ): { not_before?: string; next_attempt_at?: string } {
+    if (retryAfterMs === undefined || !(retryAfterMs > 0)) return {};
+    const notBefore = new Date(this.now().getTime() + retryAfterMs).toISOString();
+    return Date.parse(notBefore) > Date.parse(due)
+      ? { not_before: notBefore, next_attempt_at: notBefore }
+      : { not_before: notBefore };
+  }
 
   private refuseForeign(value: Record<string, unknown>, key: string): void {
     if (Object.keys(value).length === 0) return;
