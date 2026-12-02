@@ -101,12 +101,14 @@ const NOWHERE = "http://127.0.0.1:9/v1";
 const UNPINNED: ModelCliDeps["models"] = {
   model: "",
   tiers: { light: ":medium", standard: ":medium", deep: ":high" },
+  pass_models: {},
 };
 /** The same config under `[models] effort` or a review preset: every spec
  * carries the level, and `[models] model` still names no model. */
 const UNPINNED_AT_A_LEVEL: ModelCliDeps["models"] = {
   model: ":high",
   tiers: { light: ":high", standard: ":high", deep: ":high" },
+  pass_models: {},
 };
 
 let dir: string;

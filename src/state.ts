@@ -8295,12 +8295,20 @@ export class StateStore {
     );
   }
 
+  /** The obligation to deliver `row`, as it now stands. An obligation still
+   * `prepared` for another head (it never reached GitHub) is superseded by this
+   * one, keeping only the wait GitHub gave it; one in any other phase is
+   * returned unchanged, since its comment may have landed. */
   prepareEscalationRecovery(row: EscalationRecoveryInput): EscalationRecoveryRow {
     this.db
       .prepare(
-        `INSERT OR IGNORE INTO escalation_recovery
+        `INSERT INTO escalation_recovery
       (pr,target,scope_key,head_sha,body,marker,shape,origin,rule,round_no,phase,updated_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?,'prepared',?)`,
+      VALUES (?,?,?,?,?,?,?,?,?,?,'prepared',?)
+      ON CONFLICT(pr,target,scope_key) DO UPDATE SET head_sha=excluded.head_sha,
+        body=excluded.body,marker=excluded.marker,shape=excluded.shape,origin=excluded.origin,
+        rule=excluded.rule,round_no=excluded.round_no,last_error=NULL,updated_at=excluded.updated_at
+      WHERE escalation_recovery.phase='prepared' AND escalation_recovery.head_sha<>excluded.head_sha`,
       )
       .run(
         row.pr,
@@ -8344,12 +8352,18 @@ export class StateStore {
       .run(error, nextAttemptAt, this.ts(), row.pr, row.target, row.scope_key);
   }
 
-  noteEscalationRecovery(row: EscalationRecoveryRow, error: string): void {
+  /** Why an obligation is still owed. `nextAttemptAt` is when GitHub said to
+   * come back; null leaves the row's own due time as it is. */
+  noteEscalationRecovery(
+    row: EscalationRecoveryRow,
+    error: string,
+    nextAttemptAt: string | null = null,
+  ): void {
     this.db
       .prepare(
-        "UPDATE escalation_recovery SET last_error=?,updated_at=? WHERE pr=? AND target=? AND scope_key=?",
+        "UPDATE escalation_recovery SET last_error=?,next_attempt_at=COALESCE(?,next_attempt_at),updated_at=? WHERE pr=? AND target=? AND scope_key=?",
       )
-      .run(error, this.ts(), row.pr, row.target, row.scope_key);
+      .run(error, nextAttemptAt, this.ts(), row.pr, row.target, row.scope_key);
   }
 
   /** The delivery receipt and remaining queue obligation advance atomically. */

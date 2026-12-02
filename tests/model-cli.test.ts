@@ -78,6 +78,7 @@ const NOWHERE = "http://127.0.0.1:9/v1";
 const UNPINNED: ModelCliDeps["models"] = {
   model: "",
   tiers: { light: ":medium", standard: ":medium", deep: ":high" },
+  pass_models: {},
 };
 const NOW = Date.UTC(2026, 0, 15, 12, 0, 0);
 
@@ -280,7 +281,7 @@ describe("qcr model: the route, and why", () => {
       );
       // the same model with one tier pinned elsewhere is not a measured review
       const mixed = await run([], {
-        models: { model: "", tiers: { ...UNPINNED.tiers, deep: "elsewhere/other-model:high" } },
+        models: { ...UNPINNED, tiers: { ...UNPINNED.tiers, deep: "elsewhere/other-model:high" } },
       });
       expect(priceOf(mixed)).toBe(
         "  price: no estimate for this model; a review stops at $15.00 unless --limit says otherwise",
@@ -300,10 +301,31 @@ describe("qcr model: the route, and why", () => {
     },
   );
 
+  // `[models.pass_models]` moves a lens onto a model of its own, install-wide:
+  // a review here runs that lens on it whatever the tiers say.
+  // MUTATION: leave `pass_models` out of priceLine's specs (src/modelcli.ts) —
+  // a review with a lens on an unmeasured model is promised the measured
+  // estimate, and this fails.
+  it("a lens the config moves onto another model takes the estimate away", async () => {
+    withModel({ id: MEASURED.model_id, api: MEASURED.apis[0], cost: { ...MEASURED.rates } });
+    expect(priceOf(await run([]))).toMatch(/^ {2}price: an estimate before each review/);
+    const moved = await run([], {
+      models: { ...UNPINNED, pass_models: { "pass-style": "elsewhere/other-model" } },
+    });
+    expect(priceOf(moved)).toBe(
+      "  price: no estimate for this model; a review stops at $15.00 unless --limit says otherwise",
+    );
+    // A lens moved onto the measured model itself keeps it.
+    const kept = await run([], {
+      models: { ...UNPINNED, pass_models: { "pass-style": `local/${MEASURED.model_id}:low` } },
+    });
+    expect(priceOf(kept)).toMatch(/^ {2}price: an estimate before each review/);
+  });
+
   it("a tier the config pins to a model of its own is shown whole", async () => {
     withLocal();
     const r = await run([], {
-      models: { model: "", tiers: { ...UNPINNED.tiers, deep: "local/m:high" } },
+      models: { ...UNPINNED, tiers: { ...UNPINNED.tiers, deep: "local/m:high" } },
     });
     expect(r.text).toContain("  levels: light medium, standard medium, deep local/m:high");
   });
@@ -973,6 +995,47 @@ describe("qcr model for a process: which directories its environment names", () 
     withRefresher(false);
     expect((await asProcess(envOf())).refusal?.code).toBe("login-too-short");
     // and the shipped defaults: no daemon runs on those
+    rmSync(config);
+    expect((await asProcess(envOf())).refusal?.code).toBe("login-too-short");
+  });
+
+  // A worker's login has to outlast its round (`[daemon] round_deadline_min`,
+  // the spec's `wall_clock_ms` in src/workerworld.ts), not a one-shot review's
+  // hour: the wizard's model step reads this answer as the daemon's.
+  // MUTATION: drop `needMs` from runModelCli's deps (src/modelcli.ts) — the
+  // verb measures the login against a review's hour, and this fails both ways.
+  it("a daemon's answer measures a login against its round deadline, not a review's hour", async () => {
+    const config = join(dir, "xdg-config", "qcr", "default", "config.toml");
+    const example = readFileSync(join(process.cwd(), "config.example.toml"), "utf8");
+    const shipped = "round_deadline_min = 75";
+    expect(example).toContain(shipped);
+    const withRounds = (min: number): void => {
+      mkdirSync(join(config, ".."), { recursive: true });
+      writeFileSync(config, example.replace(shipped, `round_deadline_min = ${min}`));
+    };
+    const loginFor = (min: number): void =>
+      writeFileSync(
+        join(agent, "auth.json"),
+        JSON.stringify({
+          [SIGN_IN]: {
+            type: "oauth",
+            access: "a",
+            refresh: "r",
+            expires: Date.now() + min * 60_000,
+          },
+        }),
+      );
+    // Two-hour rounds: a login with 100 minutes left runs out inside one.
+    withRounds(120);
+    loginFor(100);
+    expect((await asProcess(envOf())).refusal?.code).toBe("login-too-short");
+    // Twenty-minute rounds: one with 40 minutes left lasts a round.
+    withRounds(20);
+    loginFor(40);
+    const lasts = await asProcess(envOf());
+    expect(lasts.ok).toBe(true);
+    expect(lasts.route).toMatchObject({ provider: SIGN_IN });
+    // No config of its own, no daemon: a one-shot review's hour.
     rmSync(config);
     expect((await asProcess(envOf())).refusal?.code).toBe("login-too-short");
   });

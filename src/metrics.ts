@@ -16,6 +16,7 @@
 import { spendText } from "@quickchatai/pi-quickreview/src/pricing.js";
 import { zoneDateString } from "./eod.js";
 import { snapshotHeartbeat } from "./heartbeat.js";
+import { CAP_HIT_EVENT } from "./pingpong.js";
 import {
   cancelCauseLabel,
   tableExists,
@@ -232,13 +233,19 @@ export interface ParsedEvent extends EventRow {
 
 const METRIC_EVENT_KINDS = ["pr_transition", "verdict_applied", "head_push", "pr_closed"] as const;
 
-function readEvents(store: StateStore): ParsedEvent[] {
+/** The metric events, parsed: every PR's, or `pr`'s alone — selected in the
+ * query, on the `events_kind_pr` index's own columns, so a one-PR read never
+ * materializes or parses another PR's rows. One statement for both, so the
+ * kinds it reads are read at one site (tests/fences-archive-events.test.ts). */
+function readEvents(store: StateStore, pr?: number): ParsedEvent[] {
+  const only = pr ?? null;
   const rows = store.db
     .prepare(
       `SELECT id, ts, kind, pr, payload FROM events
-        WHERE kind IN (${METRIC_EVENT_KINDS.map(() => "?").join(",")}) ORDER BY id`,
+        WHERE kind IN (${METRIC_EVENT_KINDS.map(() => "?").join(",")}) AND (? IS NULL OR pr = ?)
+        ORDER BY id`,
     )
-    .all(...METRIC_EVENT_KINDS) as EventRow[];
+    .all(...METRIC_EVENT_KINDS, only, only) as EventRow[];
   return rows.map((r) => {
     let data: Record<string, unknown> = {};
     if (r.payload) {
@@ -567,12 +574,22 @@ export function computeWindow(input: WindowInput): MetricsWindow {
 
   // ---- ping-pong depth ----
   const threads = input.threads.filter((t) => within(t.updated_at, since));
+  // A thread's `cap_hits` is its lifetime count, and its `updated_at` moves on
+  // every hit, so a windowed sum over recent threads would carry their older
+  // hits in. A window counts the hits that happened in it — one event each
+  // (`CAP_HIT_EVENT`), never archived inside d30. All time is every thread's
+  // own count, which no archiving thins.
+  const capHits =
+    since === null
+      ? input.threads.reduce((n, t) => n + (t.cap_hits ?? 0), 0)
+      : (input.allEvents ?? []).filter((e) => e.kind === CAP_HIT_EVENT && within(e.ts, since))
+          .length;
   const pingpong = {
     ...dist(
       threads.filter((t) => t.exchanges > 0).map((t) => t.exchanges),
       COUNT_BUCKETS,
     ),
-    cap_hits: threads.reduce((n, t) => n + (t.cap_hits ?? 0), 0),
+    cap_hits: capHits,
   };
 
   // ---- aggregate event traffic (every kind, busiest first) ----
@@ -867,7 +884,7 @@ export function computeTimeline(store: StateStore, pr: number): TimelinePayload 
   const rounds = store.roundsFor(pr);
   const row = store.getPr(pr);
   const meta = store.backfillPrMeta(pr);
-  const events = readEvents(store).filter((e) => e.pr === pr);
+  const events = readEvents(store, pr);
 
   const items: TimelinePayload["items"] = [];
   const push = (ts: string, kind: string, label: string, detail?: string | null): void => {
