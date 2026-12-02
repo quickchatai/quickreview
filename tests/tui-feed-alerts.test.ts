@@ -935,6 +935,52 @@ describe("companion tab", () => {
     await running;
   });
 
+  it("the operator's alert pipeline is wired at the first start whatever its outcome — the companion's channels only once it is up", async () => {
+    // MUTATION: wire the alerts only after a start that leaves the companion up — this fails.
+    // The daemon inbox alerts (anomalies, heartbeat, login, EOD) reach the
+    // operator through the status line, the badge and a desktop
+    // notification; none of that needs the companion, so a companion whose
+    // boot start failed must not take them down with it.
+    let up = false;
+    let attempts = 0;
+    const order: string[] = [];
+    const start = companionStarter({
+      start: async () => {
+        attempts++;
+        order.push(`start ${attempts}`);
+        if (attempts > 1) up = true;
+      },
+      up: () => up,
+      wire: async () => {
+        order.push("wire");
+      },
+      wireAlerts: async () => {
+        order.push("alerts");
+      },
+    });
+    await start(); // the boot start fails
+    expect(order).toEqual(["alerts", "start 1"]);
+    await start(); // the retry heals it
+    await start(); // a later start wires nothing again
+    expect(order).toEqual(["alerts", "start 1", "start 2", "wire", "start 3"]);
+  });
+
+  it("a failing alert wiring never keeps the companion from starting", async () => {
+    let started = 0;
+    const start = companionStarter({
+      start: async () => {
+        started++;
+      },
+      up: () => true,
+      wire: async () => {},
+      wireAlerts: async () => {
+        throw new Error("alerts exploded");
+      },
+    });
+    await start();
+    expect(started).toBe(1);
+  });
+
   it("a retry while the boot start is still in flight JOINS it — never a second start", async () => {
     // Two overlapping starts each run the day rollover: the loser kills the
     // winner's fresh conversation and queues a second day-open. The retry
@@ -973,6 +1019,19 @@ describe("companion tab", () => {
     expect(src).not.toMatch(/retry:\s*companionOn\s*\?\s*startCompanion\b/);
     expect(src.match(/wireCompanionChannels\(\)/g)).toHaveLength(1); // only inside the starter
     expect(src).toMatch(/if \(companionOn\) \{\s*await startAndWire\(\);/);
+    // The operator's alert pipeline rides the starter's own once-only slot,
+    // and lives in its own wiring, not the companion's.
+    expect(src.match(/wireAlertChannels\(\)/g)).toHaveLength(1);
+    expect(src).toMatch(/wireAlerts:\s*\(\)\s*=>\s*wireAlertChannels\(\)/);
+    const alertsAt = src.indexOf("const wireAlertChannels = async");
+    const companionAt = src.indexOf("const wireCompanionChannels = async");
+    const alertsEnd = src.indexOf("\n  };\n", alertsAt);
+    for (const piece of ["new InboxPuller(", "new AlertConsumer(", "maybeWritePiAuthAlert("]) {
+      const at = src.indexOf(piece);
+      expect(at).toBeGreaterThan(alertsAt);
+      expect(at).toBeLessThan(alertsEnd);
+    }
+    expect(companionAt).toBeGreaterThan(0);
   });
 
   it("⏎ on a failed companion runs retry and focuses the column once it heals", async () => {
