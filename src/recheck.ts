@@ -624,7 +624,7 @@ export function classifyFile(file: DeltaFile, opts: ClassifyOpts = {}): FileClas
   });
 
   // A hand-resolved merge conflict is never trivial, wherever the file lives.
-  if (opts.resolvedFiles?.has(name))
+  if (opts.resolvedFiles && ownedBy(file, opts.resolvedFiles))
     return { filename: name, class: "significant", reason: "content" };
 
   if (opts.prFiles && !ownedBy(file, opts.prFiles)) return trivial("base-merge");
@@ -639,14 +639,20 @@ export function classifyFile(file: DeltaFile, opts: ClassifyOpts = {}): FileClas
       return trivial("migration-renumber");
     return { filename: name, class: "significant", reason: "content" };
   }
-  if (file.previous_filename && churn === 0) return trivial("pure-rename");
+  // A copy keeps its source and adds a file the reviewed head did not have:
+  // only a rename moves one.
+  if (file.previous_filename && file.status !== "copied" && churn === 0)
+    return trivial("pure-rename");
 
   if (LOCKFILES.has(baseName(name))) return trivial("version-bump");
   if (VERSION_MANIFESTS.has(baseName(name)) && patch && versionOnly(patch, name))
     return trivial("version-bump");
 
   if (patch && formattingOnly(patch, name)) return trivial("formatting");
-  if (!patch && churn === 0) return trivial("no-content-change");
+  // No patch and no line churn is also what GitHub reports for a replaced
+  // binary and for a mode change: only its own "unchanged" proves nothing
+  // changed.
+  if (!patch && churn === 0 && file.status === "unchanged") return trivial("no-content-change");
 
   return { filename: name, class: "significant", reason: "content" };
 }
@@ -685,10 +691,11 @@ export function classifyDelta(files: DeltaList, opts: ClassifyOpts = {}): DeltaC
     renumbered.add(partner.filename);
   }
 
+  const resolved = opts.resolvedFiles ?? new Set<string>();
   const classified = files.map((f): FileClass => {
     // A hand-resolved conflict beats every trivial rule, renumber included:
     // classifyFile alone decides it.
-    if (renumbered.has(f.filename) && !opts.resolvedFiles?.has(f.filename)) {
+    if (renumbered.has(f.filename) && !ownedBy(f, resolved)) {
       // Ownership still wins: a migration that arrived with the base is a
       // base-merge file whatever its number does.
       const owned = !opts.prFiles || opts.prFiles.has(f.filename);
@@ -700,6 +707,13 @@ export function classifyDelta(files: DeltaList, opts: ClassifyOpts = {}): DeltaC
     }
     return classifyFile(f, opts);
   });
+  // A resolution that kept the reviewed side whole leaves its file with no
+  // net change, so the compare does not list it — and the base change it
+  // dropped is exactly what that hides. Every resolved file is asked for.
+  const listed = new Set(files.flatMap((f) => [f.filename, f.previous_filename ?? f.filename]));
+  for (const name of resolved)
+    if (!listed.has(name))
+      classified.push({ filename: name, class: "significant", reason: "content" });
   const significant = classified.filter((f) => f.class === "significant");
   // A truncated delta is significant by construction: the files GitHub did not
   // return may be exactly the PR-owned edit, and "all visible files trivial"
@@ -1176,14 +1190,14 @@ export async function runRecheck(deps: RecheckDeps, req: RecheckRequest): Promis
   }
 
   // Conflict resolutions are never trivial: ask git which files in this
-  // delta's merges were hand-resolved.
-  const resolvedFiles = await verifyMerges(
-    store,
-    deps.resolvedFilesInMerges,
-    range.from,
-    range.to,
-    req.pr,
-  );
+  // delta's merges were hand-resolved. A base advance's merges are the base
+  // branch's own — none is a resolution of this PR's, and the files the
+  // advance changed that the PR owns are already judged on their content —
+  // so it asks nothing.
+  const resolvedFiles =
+    req.trigger === "base_advance"
+      ? []
+      : await verifyMerges(store, deps.resolvedFilesInMerges, range.from, range.to, req.pr);
 
   const plan = planRecheck({
     trigger: req.trigger,
@@ -1205,13 +1219,16 @@ export async function runRecheck(deps: RecheckDeps, req: RecheckRequest): Promis
   // When the delta itself upholds (empty/trivial), the never-posted approval
   // moves with the head, so green CI at the NEW head releases it. A
   // significant delta carries only after the session's explicit uphold
-  // (watcher below).
+  // (watcher below). Only a delta read over the reviewed head's range speaks
+  // for the head: a base advance compared two base commits, so its trivial
+  // answer leaves the PR's own unanswered push where it was.
   if (plan.action === "noop") {
     if (
       (plan.reason === "empty-delta" || plan.reason === "trivial-delta") &&
       head !== lastReviewed
     ) {
-      carryWithheldMark(store, req.pr, head, `recheck-noop:${plan.reason}`, log);
+      if (req.trigger !== "base_advance")
+        carryWithheldMark(store, req.pr, head, `recheck-noop:${plan.reason}`, log);
       // A trivial/empty answer is terminal for this head: claim it, so the
       // reconcile backstop (below in reconcile.ts) never re-classifies the
       // same question every sweep. No wake goes out, so no receipt token can
@@ -1302,6 +1319,14 @@ export async function runRecheck(deps: RecheckDeps, req: RecheckRequest): Promis
     // by the reconcile backstop once it lifts.
     if (req.trigger === "push" && store.getPr(req.pr)?.paused)
       return done({ action: "noop", reason: "paused", class: "empty" });
+    // A drain that began while the reads ran refuses the nudge exactly as one
+    // already standing did: nothing claimed, nothing published. The question
+    // comes back the way the early refusal's does — the reconcile backstop
+    // re-raises a push, an inbox delivery the drain interrupted is not
+    // completed and runs again after the lift, and an owed base advance stays
+    // owed. Read in the same synchronous stretch as the claim below.
+    if (store.drainState().draining)
+      return done({ action: "noop", reason: "draining", class: "empty" });
     claimed = store.db.transaction(() => {
       if (
         !store.claimRecheck(req.pr, fingerprint, {
