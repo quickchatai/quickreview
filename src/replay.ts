@@ -779,8 +779,7 @@ export const NO_DEFAULT_SET =
 
 /** Flag parsing, split out so it is testable without a config or a clone. */
 export function parseRegressionArgs(rest: string[], json: boolean): RegressionArgs {
-  const usage = (why?: string): Error =>
-    new Error(REGRESSION_USAGE + (why ? `\n(${why})` : ""));
+  const usage = (why?: string): Error => new Error(REGRESSION_USAGE + (why ? `\n(${why})` : ""));
   // Every token is a flag this verb knows, each value flag with its operand:
   // a bound the parser dropped (`--limit` last, `--limit --out x`, `--limt 3`)
   // would otherwise run the whole case set.
