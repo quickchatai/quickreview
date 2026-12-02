@@ -966,6 +966,9 @@ describe("the CLI client (`qcr archive run|restore <pr>`)", () => {
     expect(out.reason).not.toMatch(/[\u0000-\u001f\u007f-\u009f]/);
     const lines = renderArchiveOp({ command: "archive-run" }, out);
     expect(lines[0]).toMatch(/^\? outcome unknown: /);
+    // The shared no-receipt reason opens with the phrase too; it is said once.
+    // MUTATION: render `? outcome unknown: ${reason}` verbatim — this fails.
+    expect(lines[0]!.match(/outcome unknown/g)).toHaveLength(1);
     expect(lines.join("\n")).not.toContain("refused");
     expect(lines.join("\n")).toContain("qcr archive status");
   });

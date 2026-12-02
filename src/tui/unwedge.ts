@@ -27,7 +27,7 @@ import { randomUUID } from "node:crypto";
 import type { TuiConfig } from "../config.js";
 import type { App } from "./app.js";
 import { sanitizeText } from "./paint.js";
-import type { SshRunner } from "./remote.js";
+import type { RemoteResult, SshRunner } from "./remote.js";
 import { remoteSandboxRoot, resolveLayout } from "./layout.js";
 import { operatorCommandWriteScriptAt } from "../operatorwrite.js";
 
@@ -134,6 +134,46 @@ export function resultReason(value: unknown, fallback: string): string {
   return text === "" ? fallback : text;
 }
 
+/** What a failed command write proves. The write script's own refusal (any
+ * exit code but ssh's 255: no commands dir, a symlinked operator dir) is
+ * `definite` — nothing was published. A transport failure (ssh exit 255, a
+ * timeout or spawn error: no exit code) can land after the remote rename
+ * published the file, so it is no proof of non-delivery: the caller still
+ * reads the daemon's receipt, and says the outcome is unknown when none comes.
+ * Undefined for a write that succeeded. The reason is the last stderr line,
+ * made safe to paint. */
+export function commandWriteFailure(
+  write: RemoteResult,
+): { definite: boolean; reason: string } | undefined {
+  if (write.ok) return undefined;
+  const why = write.stderr.trim().split("\n").at(-1) ?? "";
+  return {
+    definite: write.code !== null && write.code !== 255,
+    reason: resultReason(why, `exit ${write.code ?? "?"}`),
+  };
+}
+
+const UNKNOWN_HEAD = "outcome unknown — ";
+
+/** Why a command has no answer at the deadline: the daemon's silence (the
+ * caller may word it for its channel), or — after a write that was never
+ * confirmed — an outcome nobody knows. */
+export function noReceiptReason(
+  unconfirmed: { reason: string } | undefined,
+  silence = "no result before timeout (daemon down?)",
+): string {
+  return unconfirmed === undefined
+    ? silence
+    : `${UNKNOWN_HEAD}the command write was not confirmed (${unconfirmed.reason}) and no result came before timeout`;
+}
+
+/** The headline a sender's `unknown` outcome renders as: `outcome unknown:
+ * <why>`, the phrase said once though noReceiptReason's own text opens with
+ * it. */
+export function outcomeUnknownLine(reason: string): string {
+  return `outcome unknown: ${reason.startsWith(UNKNOWN_HEAD) ? reason.slice(UNKNOWN_HEAD.length) : reason}`;
+}
+
 /** argv reading the daemon's result file for a command, or `pending`. */
 export function commandResultArgv(cfg: TuiConfig, name: string): string[] {
   const dir = commandDirFor(cfg);
@@ -195,19 +235,13 @@ export class CommandFileSender implements UnwedgeSender {
     // A transport failure (ssh exit 255, a timeout or spawn error: no exit
     // code) can land after the remote rename published the file, so it is not
     // proof of non-delivery: the result is still read, and the final notice
-    // says the write was unconfirmed. The write script's own refusal (any
-    // other exit code) is definite.
-    let unconfirmed: string | undefined;
-    if (!write.ok) {
-      // The write script's own refusal (no commands dir, a symlinked operator
-      // dir) or the transport's failure — the operator acts on which.
-      const why = write.stderr.trim().split("\n").at(-1) ?? "";
-      const reason = resultReason(why, `exit ${write.code ?? "?"}`);
-      if (write.code !== null && write.code !== 255) {
-        onState("failed", `✖ ${command} #${pr} failed (write failed: ${reason})`);
-        return;
-      }
-      unconfirmed = reason;
+    // says the write was unconfirmed. The write script's own refusal (no
+    // commands dir, a symlinked operator dir: any other exit code) is
+    // definite — the operator acts on which (commandWriteFailure).
+    const failed = commandWriteFailure(write);
+    if (failed?.definite) {
+      onState("failed", `✖ ${command} #${pr} failed (write failed: ${failed.reason})`);
+      return;
     }
     // Read the daemon's own verdict on the request rather than assuming the
     // write was the outcome. A refusal (tier belt, unknown PR) is a real
@@ -251,10 +285,10 @@ export class CommandFileSender implements UnwedgeSender {
       );
       return;
     }
-    if (unconfirmed !== undefined) {
+    if (failed !== undefined) {
       onState(
         "failed",
-        `✖ ${command} #${pr} outcome unknown (write failed: ${unconfirmed}; no result found)`,
+        `✖ ${command} #${pr} outcome unknown (write failed: ${failed.reason}; no result found)`,
       );
       return;
     }

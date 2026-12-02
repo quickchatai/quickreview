@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { liveConfigPath, loadConfig, sandboxRoot, type Config } from "../config.js";
 import type { TuiDriver } from "./actions.js";
 import { App } from "./app.js";
-import { powerActionFor, type DeployState } from "./deploytab.js";
+import { deployHost, powerActionFor, type DeployState } from "./deploytab.js";
 import type { LearningTabs } from "./learning.js";
 import type { MetricsView } from "./metricstab.js";
 import { ensureSshMaster } from "./connect.js";
@@ -347,6 +347,11 @@ export function buildTuiDriver(
           `deploy_tab ${action} refused — the container's state has not been read yet`,
         );
       }
+      if (deployState.containerStatus === "") {
+        throw new Error(
+          `deploy_tab ${action} refused — the VM has no app container (docker lists none); a release creates it`,
+        );
+      }
       const kind = powerActionFor(deployState.containerStatus);
       if (kind !== action)
         throw new Error(
@@ -554,8 +559,10 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
   };
   const { DurableDeployProcess } = await import("./deploy-process.js");
   const durableDeploy = new DurableDeployProcess(sandboxRoot());
-  app.hooks.deployRun = (_theApp, runId, version, onData, onExit) =>
-    durableDeploy.startOrAttach(runId, version, onData, onExit);
+  // The release goes to the VM this TUI reads and the tab drained; with none
+  // to name (the tab refuses first) the runner refuses rather than guess.
+  app.hooks.deployRun = (theApp, runId, version, onData, onExit) =>
+    durableDeploy.startOrAttach(runId, version, deployHost(theApp.cfg) ?? "", onData, onExit);
   app.view.repo = full.github.repo;
   const { spawn } = await import("node:child_process");
   const { openUrlDetached } = await import("./openurl.js");

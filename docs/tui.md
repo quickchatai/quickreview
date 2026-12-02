@@ -163,9 +163,9 @@ lists them. Search them through the companion or OpenViking Studio (`W`).
 
 | key | does |
 | --- | --- |
-| `D` | deploy the chosen version — twice inside the window, or click ▶ DEPLOY TO VM. Refused on a legacy-layout VM (its first release is `scripts/cutover.sh`) and while the VM's layout is unread |
+| `D` | deploy the chosen version — twice inside the window, or click ▶ DEPLOY TO VM. Refused, before any drain, on a legacy-layout VM (its first release is `scripts/cutover.sh`), while the VM's layout is unread, while `deploy.sh --dry-run` refuses the release, and on the local route (a release goes to the VM the tab reads over ssh, named to deploy.sh as `QC_VM_HOST`) |
 | `V` | choose the version (a prompt: type `X.Y.Z`; the newest published one is the default) |
-| `S` | power the VM app container — stop or start, twice; absent until its state has been read |
+| `S` | power the VM app container — stop or start, twice; absent until its state has been read, and while docker lists no container by that name |
 | `x` | abort the running deploy / power run, or close its finished log |
 
 Every deploy is a release: the tag and the two-arch build with its smoke
@@ -173,11 +173,12 @@ already happened in CI. The DEPLOYED line is the VM's running
 version and revision (`ssh <vm> sudo qcr-update status --json`), VERSION the
 chosen one (published versions come from a read-only `gh api` packages listing;
 `V` types one), PENDING the commits between the two revisions in the local
-checkout, PLAN `deploy.sh --dry-run release <version>` verbatim. An empty
-PENDING is "nothing to ship" only when the two trees match: a chosen release
-older than the deployed revision is said to roll the VM back. The ceremony
-is drain, wait for zero rounds, `deploy.sh release <version>`, then watch the
-new boot's first reconcile lift the drain.
+checkout, PLAN `deploy.sh --dry-run release <version>` verbatim, run for the
+VM the tab reads. An empty PENDING is "nothing to ship" only when the two
+trees match: a chosen release older than the deployed revision is said to roll
+the VM back. The ceremony is drain, wait for zero rounds,
+`deploy.sh release <version>` on that same VM, then watch the new boot's first
+reconcile lift the drain.
 
 - **An empty VM** (the updater's `layout none`: no daemon container) has
   nothing to drain and nothing to answer a drain command: its first release

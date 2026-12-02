@@ -13,7 +13,13 @@ import { randomUUID } from "node:crypto";
 import { validateCommand, type Command } from "../commands.js";
 import type { TuiConfig } from "../config.js";
 import type { SshRunner } from "./remote.js";
-import { commandResultArgv, commandWriteArgv, resultReason } from "./unwedge.js";
+import {
+  commandResultArgv,
+  commandWriteArgv,
+  commandWriteFailure,
+  noReceiptReason,
+  resultReason,
+} from "./unwedge.js";
 import { resolveLayout } from "./layout.js";
 
 /** The kill switch's four payloads, read from the daemon's own `Command`. */
@@ -80,17 +86,9 @@ export class LessonSwitchSender {
     const write = await this.ssh(this.cfg.ssh_host, commandWriteArgv(this.cfg, name), {
       stdin: payload,
     });
-    // A transport failure (ssh exit 255, a timeout or spawn error: no exit
-    // code) can land after the remote rename published the file, so the
-    // receipt is still read; the write script's own refusal (any other exit
-    // code) is definite (src/tui/archiveops.ts reads it the same way).
-    let unconfirmed: string | undefined;
-    if (!write.ok) {
-      const why = resultReason(write.stderr, `exit ${write.code ?? "?"}`);
-      if (write.code !== null && write.code !== 255)
-        return { ok: false, reason: `command write failed (${why})` };
-      unconfirmed = why;
-    }
+    // A dropped ssh may have published the file: the receipt decides.
+    const failed = commandWriteFailure(write);
+    if (failed?.definite) return { ok: false, reason: `command write failed (${failed.reason})` };
     const deadline = this.now().getTime() + this.cfg.msg_timeout_s * 1000;
     while (this.now().getTime() < deadline) {
       await this.sleep(2000);
@@ -123,12 +121,6 @@ export class LessonSwitchSender {
       };
     }
     // No receipt: whether the daemon ran it is not known — never a refusal.
-    return unconfirmed !== undefined
-      ? {
-          ok: false,
-          unknown: true,
-          reason: `the command write was not confirmed (${unconfirmed}) and no daemon result came back`,
-        }
-      : { ok: false, unknown: true, reason: "no result before timeout (daemon down?)" };
+    return { ok: false, unknown: true, reason: noReceiptReason(failed) };
   }
 }

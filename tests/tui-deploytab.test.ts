@@ -16,8 +16,11 @@ import {
   RealDeployFetcher,
   UPDATE_STATUS_ARGV,
   configFingerprintArgv,
+  containerStatusArgv,
+  deployHost,
   deployKeys,
   deployLines,
+  parseContainerStatus,
   diffStatArgv,
   installDeployHooks,
   logArgv,
@@ -133,6 +136,19 @@ describe("deploy tab argv + parsing", () => {
     expect(parseUpdateStatus('{"layout":"legacy","daemon":null,"last_run":null}')).toEqual({
       layout: "legacy",
     });
+    // the updater's own spelling (deploy/qcr-update.sh `TS`, compact ISO
+    // basic) reaches the tab as the extended form every comparison reads;
+    // a time that is neither is no time
+    // MUTATION: keep `l.at` as written — this fails.
+    const compact = JSON.parse(RELEASE_REPORT);
+    compact.last_run.at = "20260814T120000Z";
+    expect(parseUpdateStatus(JSON.stringify(compact))?.at).toBe("2026-08-14T12:00:00Z");
+    compact.last_run.at = "yesterday";
+    expect(parseUpdateStatus(JSON.stringify(compact))).toEqual({
+      layout: "release",
+      revision: "aaa1111",
+      version: "1.0.0",
+    });
     expect(parseUpdateStatus("not json")).toBeUndefined();
     expect(parseUpdateStatus('{"layout":"weird"}')).toBeUndefined();
     expect(parseUpdateStatus("[]")).toBeUndefined();
@@ -221,7 +237,7 @@ describe("deploy tab argv + parsing", () => {
 });
 
 describe("RealDeployFetcher", () => {
-  const PLAN_121 = planArgv("1.2.1").join(" ");
+  const PLAN_121 = planArgv("1.2.1", TUI_DEFAULTS.ssh_host).join(" ");
   function fetcherWith(
     report: RemoteResult,
     local: Record<string, RemoteResult>,
@@ -293,11 +309,13 @@ describe("RealDeployFetcher", () => {
     const { f, localCalls } = fetcherWith(ok(RELEASE_REPORT), {
       [HEAD_ARGV.join(" ")]: ok("bbb2222\n"),
       [DIRTY_ARGV.join(" ")]: ok(""),
-      [planArgv("9.9.9").join(" ")]: ok("plan 9.9.9\n"),
+      [planArgv("9.9.9", TUI_DEFAULTS.ssh_host).join(" ")]: ok("plan 9.9.9\n"),
     });
     const st = await f.load("9.9.9");
     expect(st.version).toBe("9.9.9");
-    expect(localCalls.some((c) => c.join(" ") === planArgv("9.9.9").join(" "))).toBe(true);
+    expect(
+      localCalls.some((c) => c.join(" ") === planArgv("9.9.9", TUI_DEFAULTS.ssh_host).join(" ")),
+    ).toBe(true);
     // its tag is not in the checkout: the commits are unknown, not zero
     expect(st.versionRev).toBeUndefined();
     expect(st.commits).toBeUndefined();
@@ -1683,7 +1701,7 @@ describe("power button (stop/start the VM app)", () => {
       "--filter",
       "name=quickreview-sandbox",
       "--format",
-      "{{.Status}}",
+      "{{.Names}} {{.Status}}",
     ]);
     expect(powerCommand(TUI_DEFAULTS, "stop")).toBe("sudo docker stop quickreview-sandbox");
     expect(powerCommand(TUI_DEFAULTS, "start")).toBe("sudo docker start quickreview-sandbox");
@@ -2331,4 +2349,210 @@ describe("the deploy ceremony — what it may claim, and whose daemon it drives"
       await run;
     }
   });
+});
+
+// ---- what a deploy may act on ---------------------------------------------------
+
+describe("the VM a release ships to is the one the tab reads and drains", () => {
+  // MUTATION: drop the QC_VM_HOST prefix from planArgv — this fails.
+  it("names the tab's own VM to deploy.sh, and has none on the local route", () => {
+    expect(planArgv("1.2.3", "vm-a")).toEqual([
+      "env",
+      "QC_VM_HOST=vm-a",
+      "bash",
+      "scripts/deploy.sh",
+      "--dry-run",
+      "release",
+      "1.2.3",
+    ]);
+    expect(deployHost(TUI_DEFAULTS)).toBe("my-vm");
+    expect(deployHost({ ...TUI_DEFAULTS, target: "local" })).toBeUndefined();
+    expect(deployHost({ ...TUI_DEFAULTS, ssh_host: "" })).toBeUndefined();
+    expect(deployHost({ ...TUI_DEFAULTS, ssh_host: "-oProxyCommand=sh" })).toBeUndefined();
+  });
+
+  it("the real fetcher's plan is deploy.sh's plan for that VM", async () => {
+    const localCalls: string[] = [];
+    const f = new RealDeployFetcher(
+      { ...TUI_DEFAULTS, ssh_host: "vm-shown" },
+      async (_h, argv) =>
+        argv.join(" ") === UPDATE_STATUS_ARGV.join(" ") ? ok(RELEASE_REPORT) : ok(""),
+      async (argv) => (localCalls.push(argv.join(" ")), ok("")),
+    );
+    await f.load("1.2.3");
+    expect(localCalls).toContain(planArgv("1.2.3", "vm-shown").join(" "));
+  });
+
+  // MUTATION: drop the deployHost check from deployRefusal — this fails.
+  it("D D on the local route engages no drain: deploy.sh would ship to another machine", async () => {
+    const streams = fakeStreams();
+    const app = new App(
+      { ...TUI_DEFAULTS, target: "local" },
+      async () => ok(""),
+      streams.out,
+      streams.input,
+    );
+    const drained: boolean[] = [];
+    installDeployHooks(
+      app,
+      {
+        load: async () => ({
+          dirty: [],
+          plan: [],
+          head: "abc1234",
+          layout: "release" as const,
+          version: "1.2.3",
+        }),
+      },
+      () => 1000,
+      { set: async (on) => (drained.push(on), { ok: true, draining: on, running_rounds: 0 }) },
+    );
+    const run = app.run();
+    streams.type("5");
+    await settle();
+    streams.type("D");
+    streams.type("D");
+    await settle();
+    expect(drained).toEqual([]);
+    expect(app.view.noticeLine).toContain("ssh");
+    app.quit();
+    await run;
+  });
+});
+
+describe("a refused deploy.sh plan stops D D before any drain", () => {
+  const releaseLoad = (over: Partial<DeployState> = {}) => ({
+    dirty: [],
+    plan: ["deploy.sh: refusing to deploy — the working tree is dirty:"],
+    head: "abc1234",
+    layout: "release" as const,
+    version: "1.2.3",
+    ...over,
+  });
+
+  it("the real fetcher reads a dry run that exits non-zero as a refusal, and a clean one as none", async () => {
+    const f = (plan: RemoteResult) =>
+      new RealDeployFetcher(
+        TUI_DEFAULTS,
+        async (_h, argv) =>
+          argv.join(" ") === UPDATE_STATUS_ARGV.join(" ") ? ok(RELEASE_REPORT) : ok(""),
+        async (argv) => (argv.includes("--dry-run") ? plan : ok("")),
+      );
+    const refused = await f(fail("deploy.sh: pi version mismatch — refusing to deploy.\n")).load(
+      "1.2.3",
+    );
+    expect(refused.planRefusal).toMatch(/refused this release/);
+    expect(refused.plan.join("\n")).toContain("pi version mismatch");
+    const clean = await f(ok("plan — deploy.sh release 1.2.3\n")).load("1.2.3");
+    expect("planRefusal" in clean).toBe(true); // present, so a load clears an old one
+    expect(clean.planRefusal).toBeUndefined();
+  });
+
+  // MUTATION: drop the planRefusal check from deployRefusal — this fails.
+  it("D D under a refused plan engages no drain, says why, and the tab shows it", async () => {
+    const streams = fakeStreams();
+    const app = new App(TUI_DEFAULTS, async () => ok(""), streams.out, streams.input);
+    const drained: boolean[] = [];
+    const refusal = "deploy.sh --dry-run refused this release (exit 1) — its PLAN says why";
+    const st = installDeployHooks(
+      app,
+      { load: async () => releaseLoad({ planRefusal: refusal }) },
+      () => 1000,
+      { set: async (on) => (drained.push(on), { ok: true, draining: on, running_rounds: 0 }) },
+    );
+    const run = app.run();
+    streams.type("5");
+    await settle();
+    streams.type("D");
+    streams.type("D");
+    await settle();
+    expect(drained).toEqual([]);
+    expect(st.run).toBeUndefined();
+    expect(app.view.noticeLine).toContain("refused this release");
+    expect(stripAnsi(deployLines(st, 200).join("\n"))).toContain(`✖ ${refusal}`);
+    expect(stripAnsi(deployLines(st, 200).join("\n"))).not.toContain("to deploy: press D twice");
+    app.quit();
+    await run;
+  });
+
+  it("a plan that refuses at the post-drain preflight starts no release", async () => {
+    const streams = fakeStreams();
+    const app = new App(TUI_DEFAULTS, async () => ok(""), streams.out, streams.input);
+    let loads = 0;
+    let deploys = 0;
+    app.hooks.deployRun = () => (deploys++, { kill: () => {} });
+    const st = installDeployHooks(
+      app,
+      {
+        load: async () =>
+          ++loads === 1
+            ? releaseLoad()
+            : releaseLoad({ planRefusal: "deploy.sh --dry-run refused this release (exit 1)" }),
+      },
+      () => 1000,
+      quietDrain(0),
+    );
+    const run = app.run();
+    streams.type("5");
+    await settle();
+    streams.type("D");
+    streams.type("D");
+    await settle();
+    publishStatus(app, 0);
+    await settle();
+    await settle();
+    expect(loads).toBeGreaterThanOrEqual(2);
+    expect(deploys).toBe(0);
+    expect(st.deployPhase).toBe("deploy-failed");
+    expect(st.run?.lines.join("\n")).toContain("refused this release");
+    app.quit();
+    await run;
+  });
+});
+
+describe("the power button acts on the live container only", () => {
+  // MUTATION: return docker's whole output again — this fails.
+  it("picks the configured container's line out of docker's name match", () => {
+    expect(containerStatusArgv(TUI_DEFAULTS).at(-1)).toBe("{{.Names}} {{.Status}}");
+    const both =
+      "quickreview-sandbox-prev Up 3 days\nquickreview-sandbox Exited (0) 5 minutes ago\n";
+    expect(parseContainerStatus(both, "quickreview-sandbox")).toBe("Exited (0) 5 minutes ago");
+    expect(
+      parseContainerStatus("quickreview-sandbox-prev Up 3 days\n", "quickreview-sandbox"),
+    ).toBe("");
+    expect(parseContainerStatus("", "quickreview-sandbox")).toBe("");
+  });
+
+  it("the fetcher publishes the live daemon's status, never the rollback container's", async () => {
+    const f = new RealDeployFetcher(
+      TUI_DEFAULTS,
+      async (_h, argv) =>
+        argv.join(" ") === containerStatusArgv(TUI_DEFAULTS).join(" ")
+          ? ok("quickreview-sandbox-prev Up 3 days\nquickreview-sandbox Exited (0) 5 minutes ago\n")
+          : ok(""),
+      async () => ok(""),
+    );
+    const st = await f.load("1.2.3");
+    expect(st.containerStatus).toBe("Exited (0) 5 minutes ago");
+  });
+
+  // MUTATION: let powerActionFor("") answer "start" again — this fails.
+  it(
+    "no container: no power button, no S, and the companion's start is refused",
+    {
+      timeout: HEAVY_TIMEOUT_MS,
+    },
+    async () => {
+      const st = emptyState({ containerStatus: "" });
+      const text = stripAnsi(renderDeployTab(st, false, 120, 20).lines.join("\n"));
+      expect(st.powerZone).toBeUndefined();
+      expect(text).not.toContain("START VM APP");
+      expect(text).toContain("VM: no container");
+      expect(deployKeys(st).bar.map((b) => b.key)).not.toContain("S");
+      const { buildTuiDriver } = await import("../src/tui/index.js");
+      const app = new App(TUI_DEFAULTS, async () => ok(""));
+      const driver = buildTuiDriver(app, {} as never, {} as never, st as never);
+      expect(() => driver.deployTab("start")).toThrow(/no app container/);
+    },
+  );
 });

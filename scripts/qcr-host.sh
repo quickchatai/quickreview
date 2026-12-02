@@ -221,6 +221,19 @@ mountable() {
 
 state_dir() { printf '%s\n' "${XDG_STATE_HOME:-$HOME/.local/state}/qcr/wrapper"; }
 
+# The install's own config.toml, or nothing when it has none: the install
+# locator's order — $QCR_CONFIG, an absolute $QCR_CONFIG_HOME, else the XDG
+# install home. The TUI reads it, and so does the companion's planner, so the
+# two agree on its [companion].
+install_config() {
+  case "${QCR_CONFIG_HOME:-}" in
+    /*) cfghome="${QCR_CONFIG_HOME%/}" ;;
+    *) cfghome="${XDG_CONFIG_HOME:-$HOME/.config}/qcr/${QCR_INSTALL:-default}" ;;
+  esac
+  f="${QCR_CONFIG:-$cfghome/config.toml}"
+  if [ -f "$f" ]; then printf '%s\n' "$f"; fi
+}
+
 # ---- the newest release ---------------------------------------------------------
 
 # The newest release's version (X.Y.Z): GitHub's latest release of the
@@ -570,10 +583,22 @@ host_ssh_agent() {
 
 # Start, adopt or recreate the companion container from `qcr companion plan`.
 # Sets companion_name, tui_mounts, tui_volumes and tui_env (newline lists) for
-# the TUI container. Returns non-zero when the companion cannot be run.
+# the TUI container. Returns 2 when the install's config turns the companion
+# off (the plan's `off` line), other non-zero when it cannot be run.
 ensure_companion() {
-  # The companion's ssh sources (rule 8): the planner sees none of the host's
-  # files, so the present ones are named to it and it mounts them read-only.
+  # The planner reads the install's config, the one file the TUI reads too
+  # (read-only, never the config home), so it plans the [companion] the TUI
+  # will drive: the same session socket, model and `enabled`.
+  plan_cfg=/opt/qcr/config.example.toml
+  plan_mount=''
+  cfg="$(install_config)"
+  if [ -n "$cfg" ]; then
+    mountable "$cfg"
+    plan_cfg=/qcr-config/config.toml
+    plan_mount="type=bind,src=$cfg,dst=$plan_cfg,readonly"
+  fi
+  # The companion's ssh sources (rule 8): the planner sees no other file of the
+  # host's, so the present ones are named to it and it mounts them read-only.
   ssh_agent="$(host_ssh_agent)"
   ssh_cfg=''
   ssh_kh=''
@@ -587,6 +612,7 @@ ensure_companion() {
   fi
   plan="$(docker run --rm --init --user "$uid:$gid" --cap-drop ALL \
     --security-opt no-new-privileges -e "QCR_IMAGE=$IMAGE" -e "QCR_HOST_HOME=$HOME" \
+    ${plan_mount:+--mount "$plan_mount"} -e "QCR_CONFIG=$plan_cfg" \
     -e "QCR_HOST_XDG_CONFIG_HOME=${XDG_CONFIG_HOME:-$HOME/.config}" \
     -e "QCR_HOST_XDG_STATE_HOME=${XDG_STATE_HOME:-$HOME/.local/state}" \
     ${QCR_INSTALL:+-e "QCR_INSTALL=$QCR_INSTALL"} \
@@ -595,6 +621,12 @@ ensure_companion() {
     ${ssh_kh:+-e "QCR_HOST_SSH_KNOWN_HOSTS=$ssh_kh"} \
     "$IMAGE" cli companion plan)" || return 1
   [ -n "$plan" ] || return 1
+  case "$plan" in
+    off\ *)
+      say "the companion is off: ${plan#off }"
+      return 2
+      ;;
+  esac
   name=''
   hash=''
   tui_mounts=''
@@ -666,7 +698,12 @@ tui_mounts=''
 tui_volumes=''
 tui_env=''
 if [ "$companion" = 1 ]; then
-  if ! ensure_companion; then
+  rc=0
+  ensure_companion || rc=$?
+  if [ "$rc" = 2 ]; then
+    # Off by the install's config, which the TUI reads too: it starts none.
+    companion=0
+  elif [ "$rc" != 0 ]; then
     say "the companion could not be started — the TUI runs without it"
     companion=0
     set -- "$@" --no-companion
@@ -809,16 +846,7 @@ else
   # alone reads the install's own config.toml when there is one (its [tui]
   # target and ssh_host), the one file, read-only, never the config home.
   cfgfile=''
-  if [ "$mode" = tui ]; then
-    # The install locator's order: $QCR_CONFIG, an absolute $QCR_CONFIG_HOME,
-    # else the XDG install home.
-    case "${QCR_CONFIG_HOME:-}" in
-      /*) cfghome="${QCR_CONFIG_HOME%/}" ;;
-      *) cfghome="${XDG_CONFIG_HOME:-$HOME/.config}/qcr/${QCR_INSTALL:-default}" ;;
-    esac
-    cfgfile="${QCR_CONFIG:-$cfghome/config.toml}"
-    [ -f "$cfgfile" ] || cfgfile=''
-  fi
+  if [ "$mode" = tui ]; then cfgfile="$(install_config)"; fi
   if [ -n "$cfgfile" ]; then
     mountable "$cfgfile"
     set -- "$@" --mount "type=bind,src=$cfgfile,dst=/qcr-config/config.toml,readonly"

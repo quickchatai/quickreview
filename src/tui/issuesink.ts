@@ -38,7 +38,14 @@ import {
 import type { MemoryEntry, MemoryStore } from "./memory.js";
 import { resolveLayout } from "./layout.js";
 import type { SshRunner } from "./remote.js";
-import { commandFileName, commandResultArgv, commandWriteArgv, resultReason } from "./unwedge.js";
+import {
+  commandFileName,
+  commandResultArgv,
+  commandWriteArgv,
+  commandWriteFailure,
+  noReceiptReason,
+  resultReason,
+} from "./unwedge.js";
 
 /** One filing the sink performed: `id` is the human handle ("FT-0123",
  * "#456", "dry-run intent"), `key` the entry's stable dedup key. */
@@ -168,11 +175,10 @@ export class GithubIssueSink implements IssueSink {
     const write = await this.ssh(this.cfg.ssh_host, commandWriteArgv(this.cfg, name), {
       stdin: `${JSON.stringify(payload, null, 2)}\n`,
     });
-    if (!write.ok)
-      return {
-        ok: false,
-        reason: `command write failed (${resultReason(write.stderr, `exit ${write.code}`).slice(0, 200)})`,
-      };
+    // A dropped ssh may have published the file: the receipt decides.
+    const failed = commandWriteFailure(write);
+    if (failed?.definite)
+      return { ok: false, reason: `command write failed (${failed.reason.slice(0, 200)})` };
     // Read the daemon's verdict, not the write's: a cap or dedup refusal is a
     // real answer, and only a receipt may stamp the entry as filed.
     const deadline = this.now().getTime() + this.cfg.msg_timeout_s * 1000;
@@ -208,7 +214,13 @@ export class GithubIssueSink implements IssueSink {
         ? { ok: true, id: `#${issue}`, stamp: `#${issue}` }
         : { ok: true, id: "dry-run intent", stamp: "dry-run" };
     }
-    return { ok: false, reason: "no daemon result before the deadline" };
+    return {
+      ok: false,
+      reason:
+        failed === undefined
+          ? "no daemon result before the deadline"
+          : noReceiptReason({ reason: failed.reason.slice(0, 200) }),
+    };
   }
 }
 

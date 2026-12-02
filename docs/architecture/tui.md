@@ -434,7 +434,8 @@ container, which has no `docker.sock`, mounts that volume and runs
 `tmux -S <socket>` (`src/tui/tmuxsocket.ts`, a `DockerRunner` that turns the
 same `exec` argv into local tmux calls). The host wrapper runs the container
 from the argv `qcr companion plan` prints (`src/tui/companionplan.ts`, the same
-`runArgv()` plus a plan hash as a label, so a drifted container is recreated),
+`runArgv()` over the install's own `[companion]`, plus a plan hash as a label,
+so a drifted container is recreated; `off` for a disabled companion),
 and `ensureUp()` in that mode only waits for the server; `gracefulStop()` does
 nothing, because the wrapper stops what it started. [`host-wrapper.md`](../host-wrapper.md)
 has the whole picture. `tests/tui-tmux-socket.test.ts` pins the lifecycle, the

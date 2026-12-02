@@ -142,7 +142,8 @@ export interface AppHooks {
    * that startup (build/up/rollover/spawn) and focus the column on success. */
   companionEnsure?: (app: App) => Promise<void>;
   /** Start ./scripts/deploy.sh release <version> after the deploy tab has
-   * engaged the daemon drain and observed a fresh zero-running-round snapshot.
+   * engaged the daemon drain and observed a fresh zero-running-round snapshot,
+   * on the VM this app reads (`deployHost(app.cfg)`, the one it drained).
    * Streams output back into the tab; the handle aborts a stuck release. */
   deployRun?: (
     app: App,

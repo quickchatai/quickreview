@@ -32,7 +32,14 @@ import {
   storePhrase,
 } from "../archive/status.js";
 import type { SshRunner } from "./remote.js";
-import { commandResultArgv, commandWriteArgv, resultReason } from "./unwedge.js";
+import {
+  commandResultArgv,
+  commandWriteArgv,
+  commandWriteFailure,
+  noReceiptReason,
+  outcomeUnknownLine,
+  resultReason,
+} from "./unwedge.js";
 import { resolveLayout } from "./layout.js";
 
 /** The archive verbs' payloads, read from the daemon's own `Command`. */
@@ -96,14 +103,10 @@ export class ArchiveOpSender {
     // A transport failure (ssh exit 255, a timeout or spawn error: no exit
     // code) can land after the remote rename published the file, so it is not
     // proof of non-delivery: the receipt is still read. The write script's
-    // own refusal (any other exit code) is definite — nothing was published.
-    let unconfirmed: string | undefined;
-    if (!write.ok) {
-      const why = resultReason(write.stderr, `exit ${write.code ?? "?"}`);
-      if (write.code !== null && write.code !== 255)
-        return { ok: false, reason: `command write failed (${why})` };
-      unconfirmed = why;
-    }
+    // own refusal (any other exit code) is definite — nothing was published
+    // (commandWriteFailure, shared by every command sender).
+    const failed = commandWriteFailure(write);
+    if (failed?.definite) return { ok: false, reason: `command write failed (${failed.reason})` };
     const deadline = this.now().getTime() + archiveOpTimeoutMs(this.cfg);
     while (this.now().getTime() < deadline) {
       await this.sleep(2000);
@@ -133,17 +136,14 @@ export class ArchiveOpSender {
         };
       return { ok: true, ...(issuer ? { issuer } : {}), result: v };
     }
-    return unconfirmed !== undefined
-      ? {
-          ok: false,
-          unknown: true,
-          reason: `the command write was not confirmed (${unconfirmed}) and no daemon result came back`,
-        }
-      : {
-          ok: false,
-          unknown: true,
-          reason: "no result before timeout (daemon down, or the operator channel busy?)",
-        };
+    return {
+      ok: false,
+      unknown: true,
+      reason: noReceiptReason(
+        failed,
+        "no result before timeout (daemon down, or the operator channel busy?)",
+      ),
+    };
   }
 }
 
@@ -185,7 +185,7 @@ export function renderArchiveOp(cmd: ArchiveOpCommand, out: ArchiveOpOutcome): s
   if (!out.ok) {
     const reason = out.reason ?? "no reason given";
     if (out.unknown) {
-      lines.push(`? outcome unknown: ${reason}`);
+      lines.push(`? ${outcomeUnknownLine(reason)}`);
       lines.push(
         "  the command may have run, or may still — see `qcr archive status` before sending it again",
       );

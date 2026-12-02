@@ -45,6 +45,7 @@ import {
   configDrift,
   pendingRetuneLines,
   pendingRetunes,
+  instantMs,
   type ConfigRead,
 } from "../src/tui/confighome.js";
 import { deployLines, RealDeployFetcher, type DeployState } from "../src/tui/deploytab.js";
@@ -893,6 +894,57 @@ describe("the deploy tab shows the pending re-tune", () => {
     expect(pendingRetunes(log(before), configDrift(FP_B, FP_A), DEPLOYED)).toEqual({
       state: "none",
     });
+  });
+
+  // MUTATION: compare with `Date.parse(deployedAt)` again — this fails (the
+  // updater's compact stamp is NaN to it, so every re-tune reads as unknown).
+  it("reads the updater's own compact stamp (qcr-update.sh `TS`) as the deploy time", () => {
+    const old = record("2026-09-29T07:59:59.999Z");
+    const fresh = record("2026-09-29T08:00:00.500Z");
+    expect(pendingRetunes(log(old, fresh), configDrift(FP_B, FP_A), "20260929T080000Z")).toEqual({
+      state: "pending",
+      retunes: [fresh],
+    });
+    expect(instantMs("20260929T080000Z")).toBe(Date.parse(DEPLOYED));
+    expect(instantMs(DEPLOYED)).toBe(Date.parse(DEPLOYED));
+    for (const bad of ["20260929T0800Z", "2026092T080000Z", "not-a-time", ""])
+      expect(instantMs(bad), bad).toBeNaN();
+  });
+
+  it("the tab, fed the updater's real report, says which re-tune a release ships", async () => {
+    const old = record("2026-09-29T07:00:00.000Z");
+    const fresh = record("2026-09-29T09:50:00.000Z");
+    const ok = (stdout: string) => ({ ok: true, stdout, stderr: "", code: 0 });
+    const ssh = async (_h: string, argv: string[]) => {
+      const cmd = argv.join(" ");
+      if (cmd.includes("config-fingerprint.sh"))
+        return ok(`config=${"a".repeat(64)} profiles=${"b".repeat(64)}\n`);
+      if (cmd.includes("qcr-update"))
+        return ok(
+          JSON.stringify({
+            layout: "release",
+            daemon: { build_sha: "aaa1111" },
+            // deploy/qcr-update.sh record_last_run: `date -u +%Y%m%dT%H%M%SZ`
+            last_run: { version: "1.0.0", at: "20260929T080000Z", result: "ok" },
+          }),
+        );
+      return ok("");
+    };
+    const f = new RealDeployFetcher(
+      TUI_DEFAULTS,
+      ssh,
+      async (argv) =>
+        argv.join(" ").includes("config-fingerprint.sh")
+          ? ok(`config=${"a".repeat(64)} profiles=${"c".repeat(64)}\n`)
+          : ok(""),
+      () => log(old, fresh),
+    );
+    const st = { loaded: true, loading: false, scroll: 0, ...(await f.load()) } as DeployState;
+    const text = stripAnsi(deployLines(st, 200).join("\n"));
+    expect(text).toContain("1 post-scan re-tune not deployed — a release ships it:");
+    expect(text).not.toContain("unknown — when the VM was last deployed");
+    // the DEPLOYED line says the time in the one spelling the tab uses
+    expect(text).toContain("2026-09-29T08:00:00Z");
   });
 
   it("the tab paints the re-tune, its changes and why, under the CONFIG line", async () => {

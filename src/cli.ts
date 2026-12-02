@@ -17,7 +17,7 @@ import { randomUUID } from "node:crypto";
 import { takeHandoffToken } from "@quickchatai/pi-quickreview/src/ghcred.js";
 import { isEntryModule } from "./entrymodule.js";
 import { runRefusingConfig } from "./configrefusal.js";
-import { loadConfig, sandboxRoot, type Config, type TuiConfig } from "./config.js";
+import { liveConfigPath, loadConfig, sandboxRoot, type Config, type TuiConfig } from "./config.js";
 import { daemonLoadLine } from "./eventloop.js";
 import { parseSchemaFlag } from "./schemaflag.js";
 import {
@@ -72,7 +72,7 @@ import {
   type InstallEnv,
 } from "./install.js";
 import { sanitizeText } from "./tui/paint.js";
-import { operatorCommandWriteScript } from "./tui/unwedge.js";
+import { operatorCommandWriteScript, outcomeUnknownLine } from "./tui/unwedge.js";
 import { shellQuote, transportOf } from "./tui/remote.js";
 import { MutationGate } from "@quickchatai/pi-quickreview/src/gate.js";
 import { foldTier } from "@quickchatai/pi-quickreview/src/types.js";
@@ -442,7 +442,7 @@ async function cmdLessonSwitch(
   );
   const res = await new LessonSwitchSender(cfg.tui, runnerFor(cfg.tui)).send(cmd);
   if (!res.ok && res.unknown) {
-    console.log(`? outcome unknown: ${res.reason ?? "no daemon result"}`);
+    console.log(`? ${outcomeUnknownLine(res.reason ?? "no daemon result")}`);
     console.log(
       "  the command may have run, or may still — it is idempotent: send it again to read the daemon's answer",
     );
@@ -1252,7 +1252,9 @@ export async function runDrain(on: boolean, deps: DrainRunDeps, hold = false): P
     }
     return 0;
   }
-  deps.log(`✖ drain refused: ${result.reason ?? "no reason given"}`);
+  deps.log(
+    `✖ drain ${result.unconfirmed ? "not confirmed" : "refused"}: ${result.reason ?? "no reason given"}`,
+  );
   deps.log("manual fallback — run:");
   deps.log(`  ${drainManualCommand(tui, on, (deps.now ?? (() => new Date()))(), hold)}`);
   return 1;
@@ -1640,9 +1642,14 @@ export async function rebuildCompanion(
 export async function cmdCompanion(sub: string | undefined): Promise<void> {
   if (sub === "plan") {
     // For the host wrapper: the docker run it makes for the containerised TUI's
-    // companion. Needs no config and runs no docker.
-    const { companionPlan, renderPlan } = await import("./tui/companionplan.js");
-    process.stdout.write(renderPlan(companionPlan(process.env)));
+    // companion, over the install's [companion] — the config the wrapper hands
+    // the TUI, handed to the planner too — so both sides name one tmux socket
+    // and a disabled companion is not started. Runs no docker. Read afresh
+    // from the located file (never a cached load), as the TUI will read it.
+    const { companionPlanText } = await import("./tui/companionplan.js");
+    const path = liveConfigPath();
+    const companion = (existsSync(path) ? loadConfig(path) : loadConfig()).companion;
+    process.stdout.write(companionPlanText(process.env, companion));
     return;
   }
   const { CompanionLifecycle, companionStateWord, realDockerRunner } =

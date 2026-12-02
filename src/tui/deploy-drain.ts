@@ -4,7 +4,13 @@
 // successful ssh write and it cannot produce any command except drain on/off.
 import { randomUUID } from "node:crypto";
 import type { TuiConfig } from "../config.js";
-import { commandResultArgv, commandWriteArgv, resultReason } from "./unwedge.js";
+import {
+  commandResultArgv,
+  commandWriteArgv,
+  commandWriteFailure,
+  noReceiptReason,
+  resultReason,
+} from "./unwedge.js";
 import type { SshRunner } from "./remote.js";
 import { resolveLayout } from "./layout.js";
 
@@ -25,6 +31,10 @@ export interface DrainCommandOutcome {
   /** The daemon's word on the no-auto-lift HOLD: true = no boot lifts
    * it. Absent when the daemon said nothing (an older daemon). */
   hold?: boolean;
+  /** Set on a failure that is not a refusal: the write was never confirmed
+   * (the transport died) and no receipt came, so the daemon may or may not
+   * have taken the command. */
+  unconfirmed?: true;
 }
 
 export interface DeployDrainSender {
@@ -61,11 +71,10 @@ export class CommandDrainSender implements DeployDrainSender {
     const write = await this.ssh(this.cfg.ssh_host, commandWriteArgv(this.cfg, name), {
       stdin: drainPayload(on, hold),
     });
-    if (!write.ok)
-      return {
-        ok: false,
-        reason: `command write failed (${write.stderr.trim() || `exit ${write.code}`})`,
-      };
+    // A dropped ssh may have published the file: the receipt decides, and a
+    // drain the daemon accepted is never reported as failed (unwedge.ts).
+    const failed = commandWriteFailure(write);
+    if (failed?.definite) return { ok: false, reason: `command write failed (${failed.reason})` };
 
     const deadline = this.now().getTime() + this.cfg.msg_timeout_s * 1000;
     while (this.now().getTime() < deadline) {
@@ -124,6 +133,10 @@ export class CommandDrainSender implements DeployDrainSender {
           : 0;
       return { ok: true, draining: false, dropped_deliveries: dropped };
     }
-    return { ok: false, reason: "no result before timeout (daemon down?)" };
+    return {
+      ok: false,
+      reason: noReceiptReason(failed),
+      ...(failed !== undefined ? { unconfirmed: true as const } : {}),
+    };
   }
 }

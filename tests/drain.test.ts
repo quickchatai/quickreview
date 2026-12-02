@@ -722,16 +722,22 @@ describe("qcr drain over the unwedge command channel", () => {
       stderr: "no route",
       code: 255,
     });
-    const now = new Date("2026-08-31T12:00:00Z");
+    // A dead transport may have published the file before it died, so the
+    // receipt is read until the deadline (the clock moves) before the fallback.
+    let clock = Date.parse("2026-08-31T12:00:00Z");
+    let now = new Date(clock);
     expect(
       await runDrain(true, {
         cfg,
         ssh,
         log: (l) => lines.push(l),
         sleep: async () => {},
-        now: () => now,
+        now: () => (now = new Date((clock += 5_000))),
       }),
     ).toBe(1);
+    // not a refusal: nobody knows whether the daemon took it
+    expect(lines.join("\n")).toContain("✖ drain not confirmed: outcome unknown");
+    expect(lines.join("\n")).toContain("no route");
     const manual = drainManualCommand(cfg.tui, true, now);
     expect(lines.join("\n")).toContain(manual);
     expect(manual).toContain(`ssh ${cfg.tui.ssh_host}`);
