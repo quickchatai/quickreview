@@ -27,13 +27,13 @@ import {
 } from "./config.js";
 import {
   OV_DEFAULT_BASE_URL,
-  OV_REVIEWER_KEY_SECRET,
   OV_REVIEWER_USER,
   openVikingSessionEnv,
   ovSessionIdForPr,
   ovcliConfPathIn,
   ovRecallHintPathIn,
   ovRetiredPathIn,
+  reviewerKeyPath,
   writeOvcliConf,
   type OvSessionLifecycle,
   type OvcliWriteResult,
@@ -394,7 +394,7 @@ export class PiSessionManager {
       this.ovcliConfPath(),
       {
         url: this.ovBaseUrl(),
-        apiKey: this.secret(OV_REVIEWER_KEY_SECRET) ?? "",
+        apiKey: this.secretAt(reviewerKeyPath(this.cfg)) ?? "",
         user: this.ovUser(),
       },
       {
@@ -406,9 +406,9 @@ export class PiSessionManager {
 
   // ---- environment -------------------------------------------------------
 
-  /** Read a secret file from the app's secrets dir (never from process.env). */
-  private secret(name: string): string | undefined {
-    const p = join(this.cfg.github.secrets_dir, name);
+  /** Read a secret file at `p` (under the app's secrets dir, never
+   * process.env), trimmed; undefined when absent or empty. */
+  private secretAt(p: string): string | undefined {
     try {
       const v = readFileSync(p, "utf8").trim();
       return v.length > 0 ? v : undefined;

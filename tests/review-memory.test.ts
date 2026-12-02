@@ -133,4 +133,19 @@ describe("openReviewMemory", () => {
     writeFileSync(join(secrets, "openviking_reviewer_key"), "k\n");
     expect(openReviewMemory(base)?.assembler).not.toBeNull();
   });
+
+  // MUTATION: read OV_REVIEWER_KEY_SECRET in openReviewMemory again — this fails.
+  it("reads the reviewer key under the configured [openviking] reviewer_key_file", () => {
+    const cfg = loadConfig();
+    const secrets = mkdtempSync(join(tmpdir(), "rm-secrets-"));
+    const named = {
+      ...cfg,
+      github: { ...cfg.github, secrets_dir: secrets },
+      openviking: { ...cfg.openviking, reviewer_key_file: "ov_rev" },
+    };
+    writeFileSync(join(secrets, "openviking_reviewer_key"), "k\n");
+    expect(openReviewMemory(named)).toBeNull(); // only the default name holds a key
+    writeFileSync(join(secrets, "ov_rev"), "k\n");
+    expect(openReviewMemory(named)?.assembler).not.toBeNull();
+  });
 });

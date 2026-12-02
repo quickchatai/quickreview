@@ -72,21 +72,32 @@ export function parseLedgerCarry(
 
 const EMPTY_ITEM = /^(?:-+|—|–|none|\(none\)|n\/a|nothing(?: yet)?)$/i;
 
-/** The ledger's `SETTLED:` items, one `- item` line each: the items within
- * `max` characters, then — when some did not fit — one short line counting
- * the rest (that line is beyond `max`); "" when the ledger settles nothing.
- * Items are split on the ledger format's ` | ` separator
- * (conversation-system.md). */
-export function settledFromLedger(text: string, max: number = SETTLED_DIGEST_MAX_CHARS): string {
+/** The ledger format's settled line (conversation-system.md):
+ * `SETTLED: <thread-id>: <one-line reason> | ...`. */
+export const SETTLED_LINE_RE = /^\s*SETTLED\s*:\s*(.*)$/i;
+
+/** Every item the text's `SETTLED:` lines settle, one per thread: each line
+ * split on the format's ` | ` separator, the empty spellings (`none`, `—`)
+ * dropped. The one reader of the grammar — the round digest below and the
+ * compare harness's settled-thread gate both read it. */
+export function settledItems(text: string): string[] {
   const items: string[] = [];
   for (const line of text.split("\n")) {
-    const m = /^\s*SETTLED\s*:\s*(.*)$/i.exec(line);
+    const m = SETTLED_LINE_RE.exec(line);
     if (!m) continue;
     for (const raw of (m[1] ?? "").split(/\s+\|\s+/)) {
       const item = raw.trim();
       if (item && !EMPTY_ITEM.test(item)) items.push(item);
     }
   }
+  return items;
+}
+
+/** The ledger's `SETTLED:` items, one `- item` line each: the items within
+ * `max` characters, then — when some did not fit — one short line counting
+ * the rest (that line is beyond `max`); "" when the ledger settles nothing. */
+export function settledFromLedger(text: string, max: number = SETTLED_DIGEST_MAX_CHARS): string {
+  const items = settledItems(text);
   const out: string[] = [];
   let used = 0;
   for (let i = 0; i < items.length; i++) {

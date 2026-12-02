@@ -71,7 +71,7 @@ import { buildPassPlan } from "./dispatch.js";
 import { ecosystemFor, type Ecosystem } from "@quickchatai/pi-quickreview/src/ecosystem.js";
 import type { HeuristicsExtension } from "@quickchatai/pi-quickreview/src/heuristics.js";
 import { homeProfileLookup } from "./install.js";
-import { detectInstall } from "./installkind.js";
+import { operatorReportsDir } from "./homes.js";
 import { findCiLinters, type CiLinter } from "@quickchatai/pi-quickreview/src/lintconfig.js";
 import {
   loadProfileEcosystem,
@@ -764,8 +764,10 @@ export function regressionReportPath(
   ranAt: string,
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): string {
-  const dir = detectInstall(root, env).kind === "checkout" ? root : stateDir;
-  return join(dir, "reports", `regression-${ranAt.replace(/[:.]/g, "-")}.md`);
+  return join(
+    operatorReportsDir(root, stateDir, env),
+    `regression-${ranAt.replace(/[:.]/g, "-")}.md`,
+  );
 }
 
 /**

@@ -99,8 +99,13 @@ describe("wire.ts: the memory phase is actually connected", () => {
     expect(wire).toMatch(/new OpenVikingSupervisor\(\{[\s\S]*?onReady:[\s\S]*?ensureWritable\(\)/);
   });
 
-  it("only the reviewer USER key is ever read — never ADMIN or ROOT", () => {
-    expect(wire).toContain("OV_REVIEWER_KEY_SECRET");
+  // The daemon reads the reviewer key where provisioning put it, under
+  // `[openviking] reviewer_key_file` (memory/ovsession.ts `reviewerKeyPath`),
+  // never under the default file name alone.
+  // MUTATION: read join(cfg.github.secrets_dir, OV_REVIEWER_KEY_SECRET) in wire.ts again — this fails.
+  it("only the reviewer USER key is ever read — never ADMIN or ROOT — under its configured name", () => {
+    expect(wire).toMatch(/keyFromFile\(reviewerKeyPath\(cfg\)\)/);
+    expect(wire).not.toContain("OV_REVIEWER_KEY_SECRET");
     expect(wire).not.toMatch(/root_api_key|admin_key|ROOT_KEY/i);
   });
   it("the EOD pin-watch waits for the digest where the sweep WRITES it — the sandbox root's digest/, the same dir the headline reads", () => {

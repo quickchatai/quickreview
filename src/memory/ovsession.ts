@@ -44,6 +44,20 @@ export const OV_REVIEWER_USER = "reviewer";
  * process.env. */
 export const OV_REVIEWER_KEY_SECRET = "openviking_reviewer_key";
 
+/** Where the reviewer USER key is: `[openviking] reviewer_key_file` under the
+ * secrets dir, the name provisioning writes it under (the onboarding memory
+ * step, the memory sidecar, scripts/deploy.sh). Every reader — the daemon,
+ * its round workers' sessions, `qcr review` — takes it from here, so a
+ * configured name is read where the key was put. `OV_REVIEWER_KEY_SECRET`
+ * stands in only for a config with no `[openviking]` block. */
+export function reviewerKeyPath(cfg: {
+  github: { secrets_dir: string };
+  openviking?: { reviewer_key_file?: string };
+}): string {
+  const name = cfg.openviking?.reviewer_key_file?.trim();
+  return join(cfg.github.secrets_dir, name ? name : OV_REVIEWER_KEY_SECRET);
+}
+
 /** Fallback endpoint when no `[openviking]` block is configured (a hand-rolled
  * test config); the real one comes from `openVikingBaseUrl(config.openviking)`. */
 export const OV_DEFAULT_BASE_URL = "http://127.0.0.1:1933";
@@ -343,7 +357,7 @@ export function writeOvcliConf(
   let reason = "";
   if (apiKey === "") {
     reason = "no-key";
-    log(`openviking: no ${OV_REVIEWER_KEY_SECRET} in the secrets mount — sessions start memory-less`);
+    log("openviking: no reviewer key in the secrets mount — sessions start memory-less");
   } else if (apiKey === readServerRootKey(opts.serverConfigPath)) {
     apiKey = "";
     reason = "root-key-refused";

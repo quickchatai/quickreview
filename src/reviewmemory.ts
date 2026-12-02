@@ -3,7 +3,6 @@
 // daemon seeds a round (assembleRoundMemory: the pinned head plus one budgeted
 // context block). Memory is a seasoning, never a precondition: not set up,
 // unreachable, slow or throwing, the review runs without it and says so once.
-import { join } from "node:path";
 import { loadConfig, openVikingBaseUrl, type Config } from "./config.js";
 import {
   MEMORY_LESS,
@@ -18,7 +17,7 @@ import {
   type ReviewMemory,
   type ReviewMemoryPort,
 } from "@quickchatai/pi-quickreview/src/memoryport.js";
-import { OV_REVIEWER_KEY_SECRET } from "./memory/ovsession.js";
+import { reviewerKeyPath } from "./memory/ovsession.js";
 import { OpenVikingClient, keyFromFile } from "./openviking/client.js";
 import { openVikingContextAssembler } from "./openviking/context.js";
 import { openVikingStore } from "./openviking/store.js";
@@ -40,7 +39,7 @@ export type { ReviewMemory };
  * reviewer key on disk. Constructing it touches no network. */
 export function openReviewMemory(cfg: Config): ReviewMemorySource | null {
   if (!cfg.openviking.enabled) return null;
-  const apiKey = keyFromFile(join(cfg.github.secrets_dir, OV_REVIEWER_KEY_SECRET));
+  const apiKey = keyFromFile(reviewerKeyPath(cfg));
   if (apiKey() === null) return null;
   const timeoutMs = Math.min(REVIEW_MEMORY_TIMEOUT_MS, cfg.memory.context_timeout_ms);
   const client = new OpenVikingClient({
