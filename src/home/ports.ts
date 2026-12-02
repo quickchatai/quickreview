@@ -269,6 +269,9 @@ export interface ReviewsPort {
   post(postFile: string): Promise<Outcome<{ line: string }>>;
   /** The install keeps dry_run on: a post is recorded, not sent. */
   dryRun(): Promise<Known<boolean>>;
+  /** The home's session ended: let go of what the port holds for it (the
+   * memory forward its reviews were pointed at). Runs go on. */
+  close?(): void;
 }
 
 /** Auto-review's label: Unknown is the port answering unknown. */

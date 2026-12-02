@@ -130,6 +130,8 @@ function fakeReviewer(o: { instant?: boolean; dryRun?: Known<boolean> } = {}) {
     stops,
     posts,
     statuses,
+    /** How often the home let go of what the port held for it. */
+    closes: 0,
     registry: [] as ReviewRunStatus[],
     latest: known(new Map<number, PrReview>()) as Known<ReadonlyMap<number, PrReview>>,
     /** The install's dry_run, as the next read answers it. */
@@ -186,6 +188,9 @@ function fakeReviewer(o: { instant?: boolean; dryRun?: Known<boolean> } = {}) {
       return r.postAnswer;
     },
     dryRun: async () => r.dry,
+    close: () => {
+      r.closes++;
+    },
   };
   return Object.assign(r, { asked });
 }
@@ -721,9 +726,13 @@ describe("runs survive the home", () => {
     const rv = fakeReviewer({ instant: true });
     const first = await reviewing({ posting: "ask" }, rv);
     rv.statuses.set("r1", [running("r1", 3)]);
+    expect(rv.closes).toBe(0);
     await first.pi.emit("session_shutdown");
-    // the session's end never stops a review
+    // the session's end never stops a review; it lets go of the memory
+    // forward the port held for the home's reviews.
+    // MUTATION: drop the reviews.close call in HomeModel.dispose — this fails.
     expect(rv.stops).toEqual([]);
+    expect(rv.closes).toBe(1);
     expect(first.timers.every((t) => t.cancelled)).toBe(true);
 
     rv.registry = [done("r0", 2), running("r1", 3)];

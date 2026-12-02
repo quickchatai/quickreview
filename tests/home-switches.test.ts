@@ -647,6 +647,9 @@ describe("the memory switch, on its own", () => {
     expect(h.text()).toMatch(/○ Memory off · up to 4 GB of RAM · alt\+m/);
     await h.pi.tool("home_memory");
     expect(h.asked[0]!.title).toMatch(/It uses up to 4 GB of RAM\.$/);
+    // whose reviews use it: auto-review's, and the ones started here, which
+    // reach it through the forward the home holds open while they run
+    expect(h.asked[0]!.title).toMatch(/auto-review's and the ones you start here/);
     expect(m.log).toEqual(["memory.switchOn"]);
     expect(h.text()).toMatch(/● Memory on/);
   });

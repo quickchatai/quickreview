@@ -16,14 +16,29 @@
 // (`[openviking] enabled = false`, a running daemon restarted on it), then
 // stops the engine.
 //
-// Memory on is auto-review's: the engine runs inside the stack's own
-// network, and a review the home starts runs outside it (MEMORY_ON).
+// Memory on serves auto-review and the reviews the home starts (MEMORY_ON).
+// The engine runs inside the stack's own network, where the daemon reaches it
+// by its service name; a review the home starts runs on this machine, outside
+// that network. So the home holds a memory forward open while its reviews run
+// (`reviewMemoryHold`): the memory step's own forward for this install
+// (`homeForwardRequest`, over src/onboard/stepforward.ts and the forward
+// script), with each review pointed at its listener (QCR_REVIEW_MEMORY_URL).
+// It is opened beside a review's start and never waited for, adopted when one
+// already listens (the TUI's, the systemd unit), and closed once none of its
+// reviews runs, or with the home. A forward that cannot open costs the review
+// nothing but memory: it runs without, and says so, as it always has.
 import type {
   ChecklistAdapters,
   SetupChecklist,
   StepRegistry,
 } from "@quickchatai/pi-quickreview/src/setupchecklist.js";
-import { OnboardingEngine, type OnboardAdapters, type ProcessRunner } from "../onboard/engine.js";
+import {
+  OnboardingEngine,
+  readChecklist,
+  type OnboardAdapters,
+  type ProcessRunner,
+} from "../onboard/engine.js";
+import type { StepForward, StepForwardRequest } from "../onboard/stepforward.js";
 import { BROUGHT_UP_CHOICE_KEY } from "../onboard/steps/bringup.js";
 import {
   DAEMON_SERVICE,
@@ -32,9 +47,16 @@ import {
   readEnvText,
 } from "../onboard/steps/compose.js";
 import { readEnvKey } from "../onboard/steps/ingress.js";
-import { MEMORY_CHOICE_KEY, MEMORY_STEP_ID, waitsOnServer } from "../onboard/steps/memory.js";
+import {
+  MEMORY_CHOICE_KEY,
+  MEMORY_STEP_ID,
+  memoryForwardRequest,
+  waitsOnServer,
+} from "../onboard/steps/memory.js";
+import { REVIEW_MEMORY_URL_ENV } from "../tui/memoryurl.js";
 import { MEMORY_KEYS_STEP_ID } from "../onboard/steps/memorykeys.js";
 import { serviceState } from "./autoreview.js";
+import type { ReviewMemoryHold } from "./reviews.js";
 import {
   known,
   type Known,
@@ -99,9 +121,105 @@ const MEMORY_NO = switchOnInput(MEMORY_STEP_ID, {
 
 /** What the switch says once memory is on. The engine runs inside the
  * stack's own network, where the daemon reaches it by its service name; a
- * review the home starts runs outside it and goes without (it says so). */
+ * review the home starts runs outside it and reaches it through the forward
+ * the home holds open while it runs (`reviewMemoryHold`). */
 export const MEMORY_ON =
-  "Memory is on for auto-review. Reviews you start here run without it: the memory engine runs inside auto-review's stack, out of their reach.";
+  "Memory is on for auto-review and for the reviews you start here: while they run, the home holds a forward to the memory engine open for them.";
+
+/** The memory forward the reviews the home starts are pointed at: the memory
+ * step's own request for this install (`memoryForwardRequest`: the memory
+ * container, the docker privilege, the engine's port and, on the server
+ * route, the ssh alias), over the stack's adapters and its recorded choices.
+ * Null: nowhere to forward to. */
+export function homeForwardRequest(
+  adapters: OnboardAdapters,
+  baseUrl: string,
+): StepForwardRequest | null {
+  const choices = readChecklist(adapters.paths.stateDir)?.choices ?? {};
+  return memoryForwardRequest({ adapters, choices }, baseUrl);
+}
+
+/**
+ * The memory forward the home holds open while the reviews it starts run.
+ *
+ * `begin` (a review is starting) begins opening it when none is open or
+ * opening, and returns at once with the env that points the review at its
+ * listener: the review's own seeding has a deadline and goes without memory
+ * when nothing answers, so the start never waits on the forward. Each run
+ * that started is held; `settle` lets the runs that ended go and closes the
+ * forward once none runs and no start is pending. A forward that could not
+ * open is tried again by the next review. A new one opens only after the
+ * previous one closed, so it never adopts a listener about to go away.
+ * `stop()` closes only a forward this opened: an adopted one is left alone.
+ */
+const NO_ENV: Readonly<Record<string, string>> = Object.freeze({});
+
+export function reviewMemoryHold(o: {
+  /** Is memory on for the home's reviews? A throw reads as off. */
+  on: () => boolean;
+  /** Where the forward listens: what a review is pointed at. */
+  baseUrl: string;
+  /** Open (or adopt) the forward; null when nothing answers through it. */
+  open: () => Promise<StepForward | null>;
+}): ReviewMemoryHold {
+  let forward: Promise<StepForward | null> | null = null;
+  let closing: Promise<unknown> = Promise.resolve();
+  let pending = 0;
+  let closed = false;
+  const held = new Set<string>();
+  const shut = (): void => {
+    const f = forward;
+    forward = null;
+    if (f === null) return;
+    closing = f.then(
+      (x) => x?.stop(),
+      () => undefined,
+    );
+  };
+  const idle = (): void => {
+    if (held.size === 0 && pending === 0) shut();
+  };
+  return {
+    begin() {
+      let on = false;
+      try {
+        on = !closed && o.on();
+      } catch {
+        on = false;
+      }
+      if (!on) return { env: NO_ENV, started: () => {} };
+      pending++;
+      if (forward === null) {
+        const opening = closing.then(() => o.open()).catch(() => null);
+        forward = opening;
+        void opening.then((f) => {
+          if (f === null && forward === opening) forward = null;
+        });
+      }
+      let done = false;
+      return {
+        env: { [REVIEW_MEMORY_URL_ENV]: o.baseUrl },
+        started(runId) {
+          if (done || closed) return;
+          done = true;
+          pending--;
+          if (runId !== null) held.add(runId);
+          else idle();
+        },
+      };
+    },
+    settle(running) {
+      for (const id of [...held]) if (!running(id)) held.delete(id);
+      idle();
+    },
+    close() {
+      closed = true;
+      held.clear();
+      pending = 0;
+      shut();
+    },
+  };
+}
 
 /**
  * Memory on, on a stack brought up before. Set up when it never was (or was

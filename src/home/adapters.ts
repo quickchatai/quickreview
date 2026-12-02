@@ -16,7 +16,9 @@
 //   clock      Date.now.
 //   reviews    the app's detached review runs, its review state and the
 //              daemon's status (src/home/reviews.ts), as the person: their
-//              environment, so the run uses their own pi login.
+//              environment, so the run uses their own pi login. With memory
+//              on, each run is pointed at the memory forward the home holds
+//              open while its reviews run (src/home/memory.ts).
 //
 //   auto-review, memory
 //              this machine's compose stack (src/home/autoreview.ts,
@@ -42,7 +44,7 @@ import { parse } from "smol-toml";
 import { loginSummary } from "@quickchatai/pi-quickreview/src/engine/auth.js";
 import { assetRoot } from "@quickchatai/pi-quickreview/src/assetroot.js";
 import { postSavedReview } from "@quickchatai/pi-quickreview/src/savedpost.js";
-import { HOME_DEFAULTS, sandboxRoot, type HomeToolSet } from "../config.js";
+import { HOME_DEFAULTS, loadConfig, sandboxRoot, type HomeToolSet } from "../config.js";
 import { loadOneShotConfig, locateConfig, stackRoot, stateHome } from "../homes.js";
 import type { OnboardAdapters, ProcessRunner } from "../onboard/engine.js";
 import { openStepMemoryForward } from "../onboard/stepforward.js";
@@ -50,7 +52,9 @@ import { composeAutoReview, serviceState } from "./autoreview.js";
 import { hostLoginOwner } from "./loginowner.js";
 import { DAEMON_SERVICE } from "../onboard/steps/compose.js";
 import { daemonSnapshot } from "./daemonstatus.js";
-import { composeMemory } from "./memory.js";
+import { composeMemory, homeForwardRequest, reviewMemoryHold } from "./memory.js";
+import { reviewerKeyPath } from "../memory/ovsession.js";
+import { tuiMemoryBaseUrl } from "../tui/memoryurl.js";
 import { realSpendPort } from "./spend.js";
 import { composeAdvanced, type AdvancedPort } from "./advanced.js";
 import { checkoutTune, type TunePort } from "./tune.js";
@@ -325,16 +329,44 @@ export function homeReviewConfig(env: Readonly<Record<string, string | undefined
   return loadOneShotConfig({ root: assetRoot(), env, secretsOverride: env["QC_SECRETS_DIR"] }).cfg;
 }
 
+/** The memory forward the home's reviews are pointed at: on when the
+ * install's config (read whole, as `qcr review` reads its memory sections:
+ * src/reviewmemory.ts) has memory on and a reviewer key to reach it with, at the forward's
+ * loopback listener (`tuiMemoryBaseUrl`, where the TUI's forward listens
+ * too), opened as the memory step opens it for this install. */
+export function homeReviewMemory(
+  env: Readonly<Record<string, string | undefined>>,
+  stack: { root: string; configPath: () => string },
+) {
+  const baseUrl = tuiMemoryBaseUrl({ ...env });
+  return reviewMemoryHold({
+    on: () => {
+      const cfg = loadConfig(stack.configPath());
+      return cfg.openviking.enabled && existsSync(reviewerKeyPath(cfg));
+    },
+    baseUrl,
+    open: async () => {
+      const req = homeForwardRequest(
+        stepAdapters(stack.root, stack.configPath)(() => {}),
+        baseUrl,
+      );
+      return req === null ? null : openStepMemoryForward(req, { ...env });
+    },
+  });
+}
+
 export function realReviewsPort(
   env: Readonly<Record<string, string | undefined>>,
-  stack: { root: string; runner: ProcessRunner },
+  stack: { root: string; runner: ProcessRunner; configPath?: () => string },
 ): ReviewsPort {
   const state = stateHome(env);
   // the home's own working directory (src/home/launch.ts `homePaths`)
   const cwd = join(state, "home");
   const proc = reviewCli(env, cwd);
   const config = () => homeReviewConfig(env);
+  const configPath = stack.configPath ?? ((): string => locateConfig({ env }).path);
   return reviewsPort({
+    memory: homeReviewMemory(env, { root: stack.root, configPath }),
     registry: join(state, "review", "detached"),
     reportsDir: join(cwd, "reviews"),
     reviewHome: join(state, "review"),
@@ -490,7 +522,7 @@ export function homeOptionsFromEnv(env: Readonly<Record<string, string | undefin
     adapters: realHomeAdapters({
       agentDir,
       configPath,
-      reviews: realReviewsPort(env, { root, runner: stepRunner }),
+      reviews: realReviewsPort(env, { root, runner: stepRunner, configPath }),
       root,
       spend: realSpendPort({
         registry: join(stateHome(env), "review", "detached"),

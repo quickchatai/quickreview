@@ -208,17 +208,20 @@ describe("memory on, on a stack brought up before", () => {
 });
 
 // The engine runs inside the stack's own network, where the daemon reaches it
-// by its service name; a review the home starts runs outside it. "On" says
-// whose reviews use it, never that every review does.
+// by its service name; a review the home starts runs outside it, and reaches
+// it through the memory forward the home holds open while it runs
+// (`reviewMemoryHold`). "On" says whose reviews use it, and how.
 // MUTATION: say "Memory is on." again in memoryOnStack — this fails.
+// MUTATION: say "Reviews you start here run without it" again — this fails.
 describe("what memory on says", () => {
-  it("names auto-review as the one that uses it, and says reviews started here go without", async () => {
+  it("names auto-review and the reviews started here, which reach it through the home's forward", async () => {
     const { port, broughtUp } = rig({ running: ["daemon"] });
     await broughtUp();
     const r = await port.control!.switchOn();
     expect(r).toEqual({ ok: true, detail: MEMORY_ON });
-    expect(MEMORY_ON).toMatch(/^Memory is on for auto-review\./);
-    expect(MEMORY_ON).toMatch(/Reviews you start here run without it/);
+    expect(MEMORY_ON).toMatch(/^Memory is on for auto-review and for the reviews you start here\b/);
+    expect(MEMORY_ON).toMatch(/forward/);
+    expect(MEMORY_ON).not.toMatch(/without it/);
   });
 });
 
