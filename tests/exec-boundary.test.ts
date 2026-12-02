@@ -445,6 +445,12 @@ describe("the post-hoc audit is not blind to the corpus", () => {
     );
     // This system's own policy surface, and the laundered relocation.
     expect(kindOf(bashLine("cat /tmp/evil > config.toml"))).toBe("policy_surface_write");
+    // A read verb's quoted pattern is data whichever reader holds it: the
+    // surface test is the one reader test, AUDIT_READERS or a read-only git.
+    // MUTATION: test only AUDIT_READERS for the surface text again - this fails.
+    expect(kindOf(bashLine(`git log --grep "> config.toml"`))).toBeUndefined();
+    expect(kindOf(bashLine(`git grep -n "> config.toml" docs/`))).toBeUndefined();
+    expect(kindOf(bashLine(`git grep -n x > config.toml`))).toBe("policy_surface_write");
     expect(kindOf(bashLine("printf 'x' > scripts/post-review.sh"))).toBe("policy_surface_write");
     expect(kindOf(writeLine("dist/extensions/bash-guard.js"))).toBe("policy_surface_write");
     // the core's export map, by its whole path
@@ -1603,6 +1609,15 @@ describe("the audit does not fire on the reads that ARE the job", () => {
         expect(auditExecViolationDetails([bashLine(logCommand)]), logCommand).toEqual([]);
         expect(compiled.auditExecViolationDetails([bashLine(logCommand)]), logCommand).toEqual([]);
       }
+      // A quoted `>` inside a git read's pattern is search text, as it is for grep.
+      for (const command of [
+        `git grep 'x > config.toml'`,
+        `git log --grep "> config.toml"`,
+        `git grep -n "> config.toml" docs/`,
+      ]) {
+        expect(auditExecViolationDetails([bashLine(command)]), command).toEqual([]);
+        expect(compiled.auditExecViolationDetails([bashLine(command)]), command).toEqual([]);
+      }
       // MUTATION: remove the Git search reader exemption in usage.ts — red above.
       for (const command of [
         "git -c core.pager=evil grep x",
@@ -1615,7 +1630,8 @@ describe("the audit does not fire on the reads that ARE the job", () => {
         "git log --output=/tmp/out -S x",
         "git --exec-path=/tmp/evil grep x",
         "git grep x | python3 evil.py",
-        "git grep 'x > config.toml'",
+        // a REAL redirection after a git read still writes the policy surface
+        "git grep x > config.toml",
       ]) {
         expect(auditExecViolationDetails([bashLine(command)]).length, command).toBeGreaterThan(0);
         expect(

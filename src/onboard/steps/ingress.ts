@@ -492,10 +492,19 @@ export function recommendedIngressFor(_topology: string): IngressChoice {
  * (`pollIntervalS`: the shipped default when the config does not set a
  * usable one). */
 export function pollMinutes(configText: string | null): number {
-  const raw = configText ? readTomlKey(configText, "daemon", "poll_interval_s") : null;
-  const seconds = pollIntervalS({
-    poll_interval_s: raw !== null && raw.trim() !== "" ? Number(raw.trim()) : Number.NaN,
-  });
+  // The value as the daemon's loader types it: a quoted number is a string
+  // there, which `pollIntervalS` reads as unusable.
+  let value: unknown = Number.NaN;
+  if (configText) {
+    try {
+      value = tomlValueAt(parseToml(configText), "daemon", "poll_interval_s");
+    } catch {
+      // Incomplete interview templates still use the tolerant scalar reader.
+      const raw = readTomlKey(configText, "daemon", "poll_interval_s");
+      value = raw !== null && raw.trim() !== "" ? Number(raw.trim()) : Number.NaN;
+    }
+  }
+  const seconds = pollIntervalS({ poll_interval_s: value as number });
   return Math.max(1, Math.round(seconds / 60));
 }
 

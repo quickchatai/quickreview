@@ -711,4 +711,17 @@ describe("memoryServing — does memory serve search?", () => {
     expect(down.ok).toBe(false);
     expect(down.reason).not.toMatch(/local embedder/);
   });
+
+  // MUTATION: `if (this.stopping) return;` back at the top of stop() - this fails.
+  it("a second stop() resolves only once the first has finished", async () => {
+    const h = harness();
+    h.sup.start();
+    const child = h.children[0]!;
+    const first = h.sup.stop();
+    const second = h.sup.stop();
+    expect(second).toBe(first);
+    await second;
+    expect(child.killed).toEqual(["SIGTERM"]);
+    expect(h.sup.status().running).toBe(false);
+  });
 });

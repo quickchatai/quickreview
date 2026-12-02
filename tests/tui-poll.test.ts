@@ -119,6 +119,24 @@ describe("Poller", () => {
     expect(p.nextDelayMs()).toBe(3000);
   });
 
+  // A `[tui] poll_interval_s` that is not a usable number is a 1 ms timer
+  // (`Math.max(1, NaN)` is NaN); it reads through the daemon's rule: fall back,
+  // then clamp. MUTATION: use `cfg.poll_interval_s` raw in nextDelayMs - this fails.
+  it("an unusable poll_interval_s is the default cadence, never a 1 ms timer", () => {
+    const delay = (v: unknown): number =>
+      new Poller(
+        { ...EXPLICIT, poll_interval_s: v as number },
+        async () => fail(),
+        () => {},
+      ).nextDelayMs();
+    expect(delay(Number.NaN)).toBe(3000);
+    expect(delay("fast")).toBe(3000);
+    expect(delay(0)).toBe(3000);
+    expect(delay(-4)).toBe(3000);
+    expect(delay(0.01)).toBe(1000);
+    expect(delay(10)).toBe(10_000);
+  });
+
   it("backs off linearly on failures, capped at 5×", async () => {
     const ssh: SshRunner = async () => fail();
     const p = new Poller(EXPLICIT, ssh, () => {});
