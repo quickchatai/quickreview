@@ -95,6 +95,29 @@ export function restartDelayMs(ladder: readonly number[], attempt: number): numb
   return rungs[Math.min(attempt, rungs.length - 1)]!;
 }
 
+/** The restart accounting both supervisors share: the ladder position, the
+ * reset once a child outlived the reset window, and the restart count. */
+export class RestartBackoff {
+  private attempt = 0;
+  restarts = 0;
+  constructor(
+    private readonly ladder: readonly number[],
+    private readonly resetAfterMs: number,
+  ) {}
+  /** A child that survived the reset window is not crash-looping: start the
+   * ladder over, so an unrelated crash months later retries in a second. */
+  exited(upMs: number): void {
+    if (upMs >= this.resetAfterMs) this.attempt = 0;
+  }
+  /** The delay before the next restart, counting it. */
+  next(): { delay: number; attempt: number } {
+    const delay = restartDelayMs(this.ladder, this.attempt);
+    this.attempt += 1;
+    this.restarts += 1;
+    return { delay, attempt: this.attempt };
+  }
+}
+
 /** Stop a child: SIGTERM, then SIGKILL after `STOP_GRACE_MS`; resolves at its
  * exit, at the kill, or at once when the signal cannot be sent (already
  * gone). Never rejects. */
@@ -186,8 +209,7 @@ export class OpenVikingSupervisor {
   private child: SupervisedChild | null = null;
   private childPid: number | undefined;
   private startedAt: number | null = null;
-  private attempt = 0;
-  private restarts = 0;
+  private readonly backoff: RestartBackoff;
   private stopping = false;
   private stopPromise: Promise<void> | null = null;
   private started = false;
@@ -216,6 +238,10 @@ export class OpenVikingSupervisor {
 
   constructor(deps: SupervisorDeps) {
     this.cfg = deps.cfg;
+    this.backoff = new RestartBackoff(
+      deps.cfg.restart_backoff_ms,
+      deps.cfg.restart_reset_after_s * 1000,
+    );
     this.log = deps.log;
     this.spawnFn = deps.spawn ?? ((cmd, args, opts) => nodeSpawn(cmd, args, opts));
     this.fetchFn = deps.fetchFn;
@@ -376,9 +402,7 @@ export class OpenVikingSupervisor {
     this.notReadyPolls = 0;
     this.lastExit = { code, signal, at: this.now().toISOString() };
     if (this.stopping) return;
-    // A child that survived the reset window is not crash-looping: start the
-    // ladder over, so an unrelated crash months later retries in a second.
-    if (upMs >= this.cfg.restart_reset_after_s * 1000) this.attempt = 0;
+    this.backoff.exited(upMs);
     this.log(
       `openviking: server exited (code=${code ?? "null"} signal=${signal ?? "null"}) after ${Math.round(upMs / 1000)}s`,
     );
@@ -387,10 +411,8 @@ export class OpenVikingSupervisor {
 
   private scheduleRestart(): void {
     if (this.stopping) return;
-    const delay = restartDelayMs(this.cfg.restart_backoff_ms, this.attempt);
-    this.attempt += 1;
-    this.restarts += 1;
-    this.log(`openviking: restarting in ${delay}ms (attempt ${this.attempt})`);
+    const { delay, attempt } = this.backoff.next();
+    this.log(`openviking: restarting in ${delay}ms (attempt ${attempt})`);
     this.cancelRestart = this.schedule(() => this.spawnChild(), delay);
   }
 
@@ -500,7 +522,7 @@ export class OpenVikingSupervisor {
         ready: this.health?.ready ?? false,
         not_ready_polls: this.notReadyPolls,
         pinned_version: this.cfg.version,
-        restarts: this.restarts,
+        restarts: this.backoff.restarts,
       };
       const version = this.health?.version;
       if (this.livenessRestarts > 0) base.liveness_restarts = this.livenessRestarts;
@@ -530,7 +552,7 @@ export class OpenVikingSupervisor {
         reachable: false,
         ready: false,
         pinned_version: this.cfg.version,
-        restarts: this.restarts,
+        restarts: this.backoff.restarts,
       };
     }
   }

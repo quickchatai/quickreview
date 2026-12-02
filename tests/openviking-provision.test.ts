@@ -19,6 +19,7 @@ import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   PROVISION_WOKEN_EVENT,
+  provisionReportPath as daemonReportPath,
   provisionWake,
   raiseProvisionWake,
   readProvisionReport,
@@ -782,6 +783,12 @@ describe("the provisioning report", () => {
       errors: [expect.stringContaining("does NOT authenticate")],
     });
     expect(JSON.stringify(body)).not.toContain("secret-value");
+  });
+
+  it("the script writes the report where the daemon's reader looks, for any root", () => {
+    for (const root of ["/opt/qcr", "/tmp/some/root"]) {
+      expect(prov.provisionReportPath(root)).toBe(daemonReportPath(root));
+    }
   });
 
   it("is written atomically where the DAEMON reads it, and reads back as the same verdict", () => {
