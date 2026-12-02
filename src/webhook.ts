@@ -11,13 +11,9 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { captureFromEvent, recordCapturedComment } from "./capture.js";
 import { reviewTeamSlug, type Config } from "./config.js";
 import { botAccountLogin } from "@quickchatai/pi-quickreview/src/identity.js";
-import {
-  interpretReviewEvent,
-  isBotUser,
-  isFeedbackBody,
-  ledgerFeedbackSignal,
-} from "./feedback.js";
-import { applyEvent as applyEventFor, mergedOverBlock } from "./statemachine.js";
+import { interpretReviewEvent, isBotUser, isFeedbackBody } from "./feedback.js";
+import { applyEvent as applyEventFor } from "./statemachine.js";
+import { applyPrClosure, refreshPrHead } from "./prsync.js";
 import { WORKER_FAILURES_DRAIN_REASON, type StateStore, type StatusSnapshot } from "./state.js";
 import { blockedPrAuthor } from "./pr-conversation.js";
 import {
@@ -746,12 +742,18 @@ function foreignRepository(deps: WebhookDeps, payload: any): boolean {
   return typeof repo === "string" && repo.toLowerCase() !== deps.cfg.github.repo.toLowerCase();
 }
 
+/** The bot login every webhook decision reads — routing, capture and the
+ * inline-root check — from one place. */
+function webhookBotLogin(deps: WebhookDeps): string {
+  return deps.cfg.github.bot_login;
+}
+
 /** What the interpreter reads off the daemon's config and store. */
 function interpretDepsOf(deps: WebhookDeps): InterpretDeps {
   const security = deps.cfg.security ?? SECURITY_DEFAULTS;
   const stateMachines = deps.cfg.state_machines ?? STATE_MACHINES_DEFAULTS;
   return {
-    botLogin: deps.cfg.github.bot_login,
+    botLogin: webhookBotLogin(deps),
     triggerLabel: deps.cfg.github.trigger_label,
     reviewTeam: deps.cfg.github.review_team,
     botCommentPr: (id) => deps.store.botCommentPr(id, "review_comment"),
@@ -853,7 +855,7 @@ export function resumeWebhookDeliveries(
               if (stopping() || deps.store.drainState().draining) return;
               const found = comments.find((comment) => comment.id === root);
               if (!found) throw new Error("inline root evidence missing");
-              if (found.user.toLowerCase() !== deps.cfg.github.bot_login.toLowerCase()) {
+              if (found.user.toLowerCase() !== webhookBotLogin(deps).toLowerCase()) {
                 deps.store.completeWebhookDelivery(row.guid);
                 continue;
               }
@@ -908,7 +910,7 @@ function captureComment(
   payload: any,
 ): void {
   const outcome = captureFromEvent(event, action, payload, {
-    botLogin: deps.cfg.github.bot_login,
+    botLogin: webhookBotLogin(deps),
     isTrackedPr: (pr) => deps.store.getPr(pr) !== undefined,
   });
   if (!("captured" in outcome)) return;
@@ -1071,13 +1073,10 @@ export async function applyInterpretation(
       if (!store.getPr(i.pr)) return;
       // The refreshed head and its author-response fact commit together.
       local(() => {
-        const before = store.getPr(i.pr);
         // A closed PR's row is the close's authoritative snapshot; a push that was
         // still in flight when it closed is history, not the head.
-        if (before?.state === "closed") return;
-        const result = applyEventFor(store, i.pr, { type: "synchronize" }, i.meta, opts);
-        if (!result.skipped && before && i.meta.head_sha && before.head_sha !== i.meta.head_sha)
-          store.logEvent("head_push", i.pr, { head_sha: i.meta.head_sha, source: "webhook" });
+        if (store.getPr(i.pr)?.state === "closed") return;
+        refreshPrHead(store, i.pr, { type: "synchronize" }, i.meta, opts, "webhook");
       });
       // Still not a review trigger. It is the post-approval delta recheck's
       // core trigger, which the daemon decides on separately.
@@ -1093,37 +1092,23 @@ export async function applyInterpretation(
       // after the transaction ledgers it again: a retried delivery replays
       // this transaction's cached answer, possibly on a later ops day, and a
       // second ledger call then would key the same signal under that day.
-      local(() => {
-        const priorState = store.getPr(i.pr)?.state;
-        if (priorState === "closed") {
-          // Legacy interrupted closes can still owe local cleanup. Preserve
-          // authoritative metadata while replaying that idempotent work.
-          applyEventFor(store, i.pr, { type: "closed" }, {}, opts);
-          return;
-        }
-        const result = applyEventFor(store, i.pr, { type: "closed" }, i.meta, opts);
-        if (result.skipped) return;
-        // A merge carries GitHub's own time: the learner's post-merge window
-        // starts at the merge, not when the daemon observed the close.
-        store.logEvent("pr_closed", i.pr, {
-          merged: i.merged,
-          ...(i.merged && i.merged_at ? { merged_at: i.merged_at } : {}),
-          source: "webhook",
-        });
-        store.clearReviewRequests(i.pr, "pr-closed");
-        if (mergedOverBlock(i.merged, priorState))
-          ledgerFeedbackSignal(
-            store,
-            { kind: "merged_over_block", pr: i.pr },
-            {
-              timezone: cfg.ops.timezone,
-              memoryEnabled: deps.feedbackMemoryOwed ?? cfg.openviking.enabled,
-              ...(deps.feedbackMemoryOffNote !== undefined
-                ? { memoryOffNote: deps.feedbackMemoryOffNote }
-                : {}),
-            },
-          );
-      });
+      local(() =>
+        applyPrClosure(
+          store,
+          i.pr,
+          { meta: i.meta, merged: i.merged, mergedAt: i.merged_at, clearRequests: true },
+          opts,
+          "webhook",
+          {
+            timezone: cfg.ops.timezone,
+            memoryEnabled: deps.feedbackMemoryOwed ?? cfg.openviking.enabled,
+            ...(deps.feedbackMemoryOffNote !== undefined
+              ? { memoryOffNote: deps.feedbackMemoryOffNote }
+              : {}),
+          },
+          true,
+        ),
+      );
       await deps.onClosed?.(i.pr);
       return;
     }

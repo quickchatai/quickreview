@@ -55,8 +55,10 @@ describe("the supervisor stays out of src/engine/", () => {
     },
   );
 
-  it("takes the GitHub credential names from the core's src/envstrip.ts", () => {
-    const text = stripComments(readFileSync(join(ROOT, "src/workersupervisor.ts"), "utf8"));
+  it("takes the GitHub credential names from the core's src/envstrip.ts, through the one spec-env policy", () => {
+    const supervisor = stripComments(readFileSync(join(ROOT, "src/workersupervisor.ts"), "utf8"));
+    expect(supervisor).toMatch(/import \{ sanitizedSpecEnv \} from "\.\/specenv\.js"/);
+    const text = stripComments(readFileSync(join(ROOT, "src/specenv.ts"), "utf8"));
     expect(text).toMatch(
       new RegExp(
         `import \\{ GITHUB_TOKEN_ENVS \\} from "${escapeRe(CORE_NAME)}/src/envstrip\\.js"`,
