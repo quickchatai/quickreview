@@ -29,6 +29,7 @@ import {
   syncGithubToken,
   tokenKind,
   writeTokenFile,
+  type TokenPipe,
   type TokenRunner,
 } from "../src/githubtoken.js";
 import { binRoute } from "../src/qcrbin.js";
@@ -85,6 +86,32 @@ function host(
           return { code: 0, stdout: "", stderr: "" };
         }
         return { code: 127, stdout: "", stderr: `${cmd}: not found` };
+      },
+    },
+  };
+}
+
+interface FakePipe {
+  pipe: TokenPipe;
+  calls: Array<{ cmd: string; args: string[]; input: string }>;
+}
+
+/** The ssh the push runs: records what it was handed and answers as the
+ * server's half would. */
+function server(
+  answer: { code: number; stdout: string; stderr: string } = {
+    code: 0,
+    stdout: "replaced\n",
+    stderr: "",
+  },
+): FakePipe {
+  const calls: FakePipe["calls"] = [];
+  return {
+    calls,
+    pipe: {
+      pipe: async (cmd, args, input) => {
+        calls.push({ cmd, args: [...args], input });
+        return answer;
       },
     },
   };
@@ -288,6 +315,7 @@ describe("the sync", () => {
       verb: "sync",
       gh: null,
       login: null,
+      push: null,
       secretsDir: null,
     });
     expect(
@@ -296,12 +324,14 @@ describe("the sync", () => {
       verb: "sync",
       gh: "/x/gh",
       login: "dana-op",
+      push: null,
       secretsDir: "/s",
     });
     expect(parseGithubTokenArgs(["check", "--secrets-dir", "/s"])).toEqual({
       verb: "check",
       gh: null,
       login: null,
+      push: null,
       secretsDir: "/s",
     });
     for (const bad of [
@@ -336,6 +366,133 @@ describe("the sync", () => {
   });
 });
 
+// The server route: the daemon there reads its own copy of the token file,
+// which the deploy shipped. The refresh that renews this machine's copy also
+// ships the proven token to it, over the same ssh alias, on stdin.
+describe("the push to the server", () => {
+  const sync = (o: { fetch?: typeof fetch; login?: string | null; pipe: TokenPipe }) =>
+    syncGithubToken({
+      runner: host().runner,
+      env: {},
+      fetch: o.fetch ?? github(),
+      secretsDir: dir,
+      gh: BROKER_GH,
+      login: o.login === undefined ? "dana-op" : o.login,
+      push: "review-box",
+      pipe: o.pipe,
+    });
+
+  // MUTATION: hand the token to the push as an argument of the ssh command
+  // (or drop `input`) — the token is on a command line, or never arrives:
+  // this fails.
+  it("ships the proven token to the server's copy over ssh, on stdin, never on its command line", async () => {
+    const s = server();
+    const r = await sync({ pipe: s.pipe });
+    expect(r).toMatchObject({ ok: true, pushed: { ok: true, to: "review-box", changed: true } });
+    expect(readFileSync(join(dir, GITHUB_TOKEN_FILE), "utf8")).toBe(TOKEN);
+    expect(s.calls).toHaveLength(1);
+    const call = s.calls[0]!;
+    expect(call.cmd).toBe("ssh");
+    // The onboarding ssh options: a prompt would be a hang, so none is allowed.
+    expect(call.args.slice(0, 5)).toEqual([
+      "-o",
+      "BatchMode=yes",
+      "-o",
+      "ConnectTimeout=10",
+      "review-box",
+    ]);
+    // root on the server without a password prompt (stdin is the token's)
+    expect(call.args.at(-1)).toMatch(/^sudo -n sh -c '/);
+    expect(call.args.join(" ")).not.toContain(TOKEN);
+    expect(call.input).toBe(TOKEN);
+    const line = renderSync(r);
+    expect(line).toMatch(/^✓/);
+    expect(line).toContain("review-box");
+    expect(line).not.toContain(TOKEN);
+    // A server that already holds this token says so.
+    const same = await sync({ pipe: server({ code: 0, stdout: "unchanged\n", stderr: "" }).pipe });
+    expect(same).toMatchObject({ ok: true, pushed: { ok: true, changed: false } });
+  });
+
+  // MUTATION: push before the GET /user proof (or before the login pin) in
+  // syncGithubToken — a token GitHub refuses, or another account's, reaches
+  // the server's daemon: this fails.
+  it("ships nothing the proof refused: a token GitHub rejects, or another account's", async () => {
+    const s = server();
+    expect((await sync({ fetch: github(401), pipe: s.pipe })).ok).toBe(false);
+    expect((await sync({ fetch: github(200, "someone-else"), pipe: s.pipe })).ok).toBe(false);
+    expect(s.calls).toEqual([]);
+  });
+
+  // MUTATION: return 0 from cmdGithubToken whenever the local file was
+  // written — a server whose copy lapses reads as a good refresh: this fails.
+  it("a failed push is said, with no token in it, and exits 1; this machine's file is written all the same", async () => {
+    const s = server({
+      code: 4,
+      stdout: "",
+      stderr:
+        "/opt/quickreview/secrets/github_token is not there: provision ships the first copy\n",
+    });
+    const lines: string[] = [];
+    const args = [
+      "sync",
+      "--gh",
+      BROKER_GH,
+      "--login",
+      "dana-op",
+      "--push",
+      "review-box",
+      "--secrets-dir",
+      dir,
+    ];
+    const code = await cmdGithubToken(args, {
+      runner: host().runner,
+      env: {},
+      fetch: github(),
+      pipe: s.pipe,
+      log: (l) => lines.push(l),
+    });
+    expect(code).toBe(1);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/^✗/);
+    expect(lines[0]).toContain("review-box");
+    expect(lines[0]).toContain("provision ships the first copy");
+    expect(lines[0]).not.toContain(TOKEN);
+    expect(readFileSync(join(dir, GITHUB_TOKEN_FILE), "utf8")).toBe(TOKEN);
+    // A server whose answer echoed the token would still not print it.
+    const echo = server({ code: 1, stdout: "", stderr: `bad: ${TOKEN}\n` });
+    const r = await sync({ pipe: echo.pipe });
+    expect(renderSync(r)).not.toContain(TOKEN);
+    // No --push: no ssh at all.
+    const none = server();
+    expect(
+      await cmdGithubToken(["sync", "--gh", BROKER_GH, "--secrets-dir", dir], {
+        runner: host().runner,
+        env: {},
+        fetch: github(),
+        pipe: none.pipe,
+        log: () => {},
+      }),
+    ).toBe(0);
+    expect(none.calls).toEqual([]);
+  });
+
+  // MUTATION: drop the SSH_ALIAS_RE check in parseGithubTokenArgs — a
+  // "-oProxyCommand=…" alias becomes an ssh option the cron line runs: this fails.
+  it("the verb takes --push <ssh alias>, never one ssh would read as an option", () => {
+    expect(
+      parseGithubTokenArgs(["sync", "--login", "dana-op", "--push", "review-box", "--secrets-dir", "/s"]),
+    ).toEqual({ verb: "sync", gh: null, login: "dana-op", push: "review-box", secretsDir: "/s" });
+    for (const bad of [
+      ["sync", "--push"],
+      ["sync", "--push", "-oProxyCommand=touch /tmp/x"],
+      ["sync", "--push", "user@host:22"],
+      ["check", "--push", "review-box"],
+    ])
+      expect(() => parseGithubTokenArgs(bad), bad.join(" ")).toThrow(/usage/);
+  });
+});
+
 describe("the crontab entry", () => {
   const words = {
     node: "/usr/bin/node",
@@ -364,6 +521,41 @@ describe("the crontab entry", () => {
     expect(await cronEntryState(h.runner, BROKER_GH, words.secretsDir, "dana-op")).toBe("stale");
     h.crontab.text = `${cronLine(words)}\n`;
     expect(await cronEntryState(h.runner, BROKER_GH, words.secretsDir, "dana-op")).toBe("present");
+  });
+
+  it("on the server route it also ships the token: --push <alias>, with --secrets-dir still last", () => {
+    expect(cronLine({ ...words, push: "review-box" })).toBe(
+      "*/20 * * * * /usr/bin/node '/opt/qcr app/dist/src/cli.js' github-token sync --gh /usr/local/bin/gh " +
+        `--login dana-op --push review-box --secrets-dir /home/dana/.config/qcr/default/secrets >/dev/null 2>&1 ${CRON_MARKER}`,
+    );
+    // Still one line per install: the push replaces the entry without it.
+    const merged = mergeCrontab(`${cronLine(words)}\n`, cronLine({ ...words, push: "review-box" }));
+    expect(merged.text.split("\n").filter((l) => l.includes(CRON_MARKER))).toEqual([
+      cronLine({ ...words, push: "review-box" }),
+    ]);
+  });
+
+  // MUTATION: drop the push check in cronEntryState — an entry installed
+  // before the refresh shipped to the server, which lets the server's copy
+  // lapse, verifies as present: this fails.
+  it("an entry that does not ship to this install's server, or ships where there is none, is stale", async () => {
+    const h = host();
+    h.crontab.text = `${cronLine(words)}\n`;
+    expect(
+      await cronEntryState(h.runner, BROKER_GH, words.secretsDir, "dana-op", "review-box"),
+    ).toBe("stale");
+    h.crontab.text = `${cronLine({ ...words, push: "old-box" })}\n`;
+    expect(
+      await cronEntryState(h.runner, BROKER_GH, words.secretsDir, "dana-op", "review-box"),
+    ).toBe("stale");
+    h.crontab.text = `${cronLine({ ...words, push: "review-box" })}\n`;
+    expect(
+      await cronEntryState(h.runner, BROKER_GH, words.secretsDir, "dana-op", "review-box"),
+    ).toBe("present");
+    // An install with no server: an entry that still ships to one is stale.
+    expect(await cronEntryState(h.runner, BROKER_GH, words.secretsDir, "dana-op", null)).toBe(
+      "stale",
+    );
   });
 
   // MUTATION: point defaultCliPath at dist/src/cli.js again — the app's

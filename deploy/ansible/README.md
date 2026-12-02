@@ -60,7 +60,8 @@ yours either way — the wizard never creates a machine.
    an old `~/.config/quickreview-bot/` is never read — `qcr install migrate`
    moves it) contains:
    `app_id`, `app.pem`, `webhook_secret` (under `[github] auth = "user"`,
-   `github_token` instead of those three; plus, optional, a model provider's
+   `github_token` instead of those three, which the host's token refresh
+   then keeps current on the VM; plus, optional, a model provider's
    key for pi as `model-env/<ENV_NAME>`, one file per environment variable,
    the older `openai_api_key` still read; and `tunnel_token` when the tunnel
    is enabled), and

@@ -107,6 +107,7 @@ export const PROCESS_SUITES: readonly string[] = [
   "tests/fences-provenance.test.ts",
   "tests/gh-read.test.ts", // the helper scripts read through the built shim and a real socket
   "tests/ghcred-handoff.test.ts",
+  "tests/githubtoken-push.test.ts", // the server's half of the token push, under `sh`
   "tests/golden-prompts.test.ts",
   "tests/guards.test.ts", // the guard cases drive the real gate over a loopback GitHub stub
   "tests/hf-card.test.ts",
