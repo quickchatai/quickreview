@@ -265,7 +265,14 @@ const STOPWORDS = new Set([
 
 const BLOCKER_MARKERS =
   /(^|[^a-z])(blockers?|blocking|must[- ]fix|severity:\s*blocker|critical)([^a-z]|$)/i;
+/** A repository path in plain text: a directory and an extension, so prose
+ * like "and/or" is not one. */
 const PATH_RE = /(?:^|[\s`(])((?:[\w.-]+\/)+[\w.-]+\.[\w]+)(?::(\d+))?/;
+/** A backticked span with no whitespace inside — a candidate file reference. */
+const TICKED_RE = /`([^`\s]+)`/g;
+/** The renderers' leading reference (`- \`path:line\` — title`): a backticked
+ * span that opens the text and is followed by a dash. */
+const LEADING_REF_RE = /^`([^`\s]+)`\s+[—–-]\s/;
 
 export function themeWords(text: string): string[] {
   return [
@@ -280,8 +287,39 @@ export function themeWords(text: string): string[] {
   ];
 }
 
+/** The file a backticked span names, or null when it names none. A file
+ * reference is explicit by its shape, not by its extension: a `path:line`, a
+ * path with a directory, or the span in the renderers' leading reference
+ * position — so a root-level `Dockerfile:12` or an extensionless
+ * `scripts/deploy` is that file. A bare identifier (`request.headers`), a URL
+ * or an absolute route is not a repository path. */
+function tickedPath(
+  span: string,
+  leading: boolean,
+): { path: string; line?: number } | null {
+  if (span.includes("://") || span.startsWith("/")) return null;
+  const lined = /^(.+?):(\d+)$/.exec(span);
+  if (lined && lined[1]) return { path: lined[1], line: Number(lined[2]) };
+  // (The renderers' `(no file)` has a space in it, so it is never a span.)
+  if (span.includes("/") || leading) return { path: span };
+  return null;
+}
+
 function pathFrom(text: string): { path: string; line?: number } {
+  // The first explicit reference wins, in text order — a backticked one or a
+  // plain-text path, whichever comes first.
+  let ticked: { at: number; ref: { path: string; line?: number } } | null = null;
+  const leading = LEADING_REF_RE.exec(text);
+  for (const m of text.matchAll(TICKED_RE)) {
+    const ref = tickedPath(m[1]!, leading !== null && m.index === 0);
+    if (ref) {
+      ticked = { at: m.index, ref };
+      break;
+    }
+  }
   const m = PATH_RE.exec(text);
+  const plainAt = m && m[1] ? m.index + m[0].indexOf(m[1]) : -1;
+  if (ticked && (plainAt < 0 || ticked.at < plainAt)) return ticked.ref;
   if (!m || !m[1]) return { path: "" };
   return m[2] ? { path: m[1], line: Number(m[2]) } : { path: m[1] };
 }

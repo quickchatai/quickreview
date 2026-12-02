@@ -187,6 +187,47 @@ describe("(a) blocker parity", () => {
     expect(rows).toEqual([expect.objectContaining({ status: "sandbox-only" })]);
   });
 
+  // A bullet names its file by an explicit reference — a backticked
+  // `path:line`, the renderers' leading `ref`, a backticked path — whatever
+  // the file's shape: a root-level file, or one with no extension, is still
+  // that file, and a finding about it is file-specific. A code identifier in
+  // backticks is not a file.
+  // MUTATION: make pathFrom read PATH_RE alone (a slash and an extension) — this fails.
+  it("reads a body bullet's explicit file reference, root-level and extensionless alike", () => {
+    const review: ReviewSnapshot = {
+      source: "old-flow",
+      state: "REQUEST_CHANGES",
+      body: [
+        "### Blockers",
+        "",
+        "- `Dockerfile:12` — the image runs every service as root",
+        "- `scripts/deploy` — the deploy script ignores a failed migration",
+        "- `README.md` — the install command names a package that does not exist",
+        "- `package.json:3` the version range admits the vulnerable release",
+        "- `request.headers` is read without a default value",
+      ].join("\n"),
+      comments: [],
+    };
+    expect(extractBlockers(review).map((f) => [f.path, f.line])).toEqual([
+      ["Dockerfile", 12],
+      ["scripts/deploy", undefined],
+      ["README.md", undefined],
+      ["package.json", 3],
+      ["", undefined],
+    ]);
+    // File-specific: a sandbox blocker on another file is not the same one.
+    const sandbox: ReviewSnapshot = {
+      source: "sandbox",
+      state: "REQUEST_CHANGES",
+      body: "",
+      comments: [
+        { path: "compose.yml", line: 4, body: "BLOCKER: the image runs every service as root" },
+      ],
+    };
+    const rows = blockerParity(extractBlockers(review).slice(0, 1), extractBlockers(sandbox));
+    expect(rows.map((r) => r.status)).toEqual(["missed-by-sandbox", "sandbox-only"]);
+  });
+
   it("theme words drop stopwords and short tokens; jaccard is symmetric", () => {
     expect(themeWords("The token validation is missing")).toEqual([
       "token",
