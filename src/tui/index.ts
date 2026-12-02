@@ -708,7 +708,11 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
   const { companionInjectDir } = await import("./companion.js");
   app.hooks.setup = (theApp) => {
     try {
-      requestSetup({ injectDir: companionInjectDir(full.companion) });
+      requestSetup({
+        injectDir: companionInjectDir(full.companion),
+        repoDir: full.companion.repo_dir,
+        timeZone: full.ops.timezone,
+      });
     } catch (err) {
       theApp.notice(`setup: the request could not be written — ${String(err)}`);
       return;
@@ -889,6 +893,7 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
           injectDir: companionInjectDir(full.companion),
           suffix: `scan-${verb}`,
           text,
+          timeZone: full.ops.timezone,
         });
       } catch (err) {
         return { ok: false, line: `✖ scan ${verb}: the ask could not be written — ${String(err)}` };

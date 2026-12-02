@@ -1945,7 +1945,11 @@ export async function cmdSetup(rest: string[]): Promise<number> {
   const { companionInjectDir } = await import("./tui/companion.js");
   const cfg = loadConfig();
   for (const r of commitRequestedProfiles()) console.log(commitLine(r));
-  const file = requestSetup({ injectDir: companionInjectDir(cfg.companion) });
+  const file = requestSetup({
+    injectDir: companionInjectDir(cfg.companion),
+    repoDir: cfg.companion.repo_dir,
+    timeZone: cfg.ops.timezone,
+  });
   if (!cfg.companion.enabled) {
     console.log(
       `the request is queued (${file}), but [companion] enabled = false — the companion never starts, so nothing ` +
