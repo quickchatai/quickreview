@@ -6,16 +6,15 @@
 // through the production renderer), the pass plan (buildRoundOrder →
 // buildPassPlan), the built lens + validator agents (buildAgents with
 // PASS_ADDENDA and, if chosen, a profile's addenda), the models and tiers
-// (config.toml [models]) and the pi extensions a PR session loads for its
-// review work (subagents glue + ledger-pin; bash-guard globally, as the VM
-// registers it).
+// (config.toml [models]) and the SDK session's extensions for its review work
+// (the same factories a PR session loads; bash-guard is the CLI-run bash guard).
 //
 // What is NOT, and why:
 //   - memory: off. A benchmark of a foreign repo must not read the deployed
 //     repo's memory, and a PR session's memory extension would also WRITE its turns
 //     into reviewer memory (vendor/openviking-pi syncTurns).
-//   - inject-bridge / tmux: a benchmark round is one `pi -p` process that
-//     exits when the agent settles; there is no daemon to deliver wakes.
+//   - inject-bridge / tmux: a benchmark round is one SDK session that
+//     ends when the agent settles; there is no daemon to deliver wakes.
 //   - GitHub/CI/posting: replaced by `benchAppendix` (see aacr.ts header).
 //   - profile: generic ("") by default — the deployed profile's Django house
 //     rules would be noise on a Rust PR. `--profile <config.toml [review]

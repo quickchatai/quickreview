@@ -425,7 +425,8 @@ export const LINK_MAX_LINE_DELTA = { sameLens: 12, otherLens: 3 } as const;
 
 /**
  * Give every record row its raw candidate — one-to-one, best pairs first. A
- * pair needs the same file; then the same lens beats another lens, a nearer
+ * line-anchored pair needs the same file (a row left unplaced may still link
+ * across files by same-lens word overlap, `lens+text`); then the same lens beats another lens, a nearer
  * line beats a farther one, an equal severity breaks a tie, and word overlap
  * between the record's evidence and the candidate's text breaks the rest.
  * The record's `reason` is never used: for a dropped row it says why it was
