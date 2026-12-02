@@ -474,7 +474,7 @@ export class SetupChecklist<A extends ChecklistAdapters = ChecklistAdapters> {
         report.results.push({ id: step.id, found: found.found });
       } else {
         rec.note = found.missing;
-        this.reopen();
+        if (!step.optional) this.reopen();
         report.results.push({ id: step.id, missing: found.missing });
       }
     }
@@ -494,8 +494,10 @@ export class SetupChecklist<A extends ChecklistAdapters = ChecklistAdapters> {
     for (const step of this.registry) {
       if (!this.enabled(step)) continue;
       const rec = this.checklist.steps[step.id];
+      // An optional step never holds the completion (verifyAll), so its
+      // pending or demoted state does not withdraw it either.
       if (!rec || rec.status !== "done") {
-        this.reopen();
+        if (!step.optional) this.reopen();
         continue;
       }
       const outcome = await this.safeVerify(step);
@@ -506,7 +508,7 @@ export class SetupChecklist<A extends ChecklistAdapters = ChecklistAdapters> {
         const fails = failures(outcome.checks);
         rec.status = "pending";
         rec.note = `re-verification failed: ${fails.join("; ") || "unknown"}`;
-        this.reopen();
+        if (!step.optional) this.reopen();
         report.demoted.push({ id: step.id, failures: fails });
       }
     }

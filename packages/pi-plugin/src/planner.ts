@@ -1047,6 +1047,16 @@ export function planFollowUp(
     (cfg.review.follow_up_sweep ?? REVIEW_DEFAULTS.follow_up_sweep) &&
     args.fullPlan.pass_plan.length > 0 &&
     args.sweepOwed(delta.lines);
+  // The owed sweep runs the whole PR's security rows even when the delta
+  // plans none: their leads still need the chain's `compose` after the wave,
+  // so the full plan's post-discovery rows ride the delta plan.
+  if (
+    sweepOwed &&
+    (plan.post_plan?.length ?? 0) === 0 &&
+    (args.fullPlan.post_plan?.length ?? 0) > 0 &&
+    args.fullPlan.pass_plan.some((p) => SECURITY_FAMILY.includes(p.lens))
+  )
+    plan = { ...plan, post_plan: args.fullPlan.post_plan! };
   return {
     kind: "delta",
     decision: {

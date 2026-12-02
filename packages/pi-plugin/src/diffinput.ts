@@ -98,6 +98,16 @@ function entryOf(s: Section): PrFileEntry | null {
   };
 }
 
+/** An unquoted `a/P b/P` header: P even when it holds ` b/`, which the lazy
+ * split would cut at. Null when the two halves are not the same path (a
+ * rename, where git names both sides on their own lines). */
+function sameUnquotedHeaderPath(rest: string): string | null {
+  const n = (rest.length - 5) / 2;
+  if (!Number.isInteger(n) || n < 1 || !rest.startsWith("a/")) return null;
+  const path = rest.slice(2, 2 + n);
+  return rest.slice(2 + n) === ` b/${path}` ? path : null;
+}
+
 /** The files a unified diff changes. Text that holds no file section gives an
  * empty list. */
 export function parseUnifiedDiff(text: string): ParsedDiff {
@@ -113,8 +123,10 @@ export function parseUnifiedDiff(text: string): ParsedDiff {
     const line = lines[i]!;
     if (line.startsWith("diff --git ")) {
       cur = open(line);
+      const same = sameUnquotedHeaderPath(line.slice("diff --git ".length));
       const m = /^diff --git (?:"?a\/.+?"?) ("?b\/.+"?)$/.exec(line);
-      if (m) cur.headerNew = unquote(m[1]!);
+      if (same !== null) cur.headerNew = same;
+      else if (m) cur.headerNew = unquote(m[1]!);
       continue;
     }
     // a plain `diff -u` section starts at its `---` line, when `+++` follows
