@@ -4,10 +4,14 @@ import {
   parsePostingReceipt,
   postingMarker,
   receiptMatchesVerdict,
+  retrySoftenedApproval,
   roundPostingKey,
+  withheldApprovalPosted,
   type GuardedNoopReceipt,
   type PostingReceipt,
 } from "../src/posting-receipt.js";
+import { withheldApprovalNote } from "@quickchatai/pi-quickreview/src/cigate.js";
+import { personModeNote } from "@quickchatai/pi-quickreview/src/guards.js";
 import type { ReviewedHeadRow } from "../src/state.js";
 
 const HEAD = "AbC123";
@@ -181,6 +185,70 @@ describe("receiptMatchesVerdict reads a known intent", () => {
     expect(receiptMatchesVerdict(reconciled, verdict("REQUEST_CHANGES"))).toBe(true);
     expect(receiptMatchesVerdict(reconciled, verdict("NEEDS_HUMAN"))).toBe(true);
     expect(receiptMatchesVerdict(reconciled, verdict("APPROVE", true))).toBe(true);
+  });
+});
+
+describe("withheldApprovalPosted", () => {
+  const head = "d".repeat(40);
+  it("outside person mode, any APPROVE held as a COMMENT", () => {
+    expect(withheldApprovalPosted("APPROVE", "COMMENT", false)).toBe(true);
+    expect(withheldApprovalPosted("APPROVE", "APPROVE", false)).toBe(false);
+    expect(withheldApprovalPosted("REQUEST_CHANGES", "COMMENT", false)).toBe(false);
+  });
+
+  // Person mode: only guard 4's note, for this head, in the posted review.
+  it("in person mode, only a review carrying guard 4's note for this head", () => {
+    for (const state of ["red", "pending", "none"] as const)
+      expect(
+        withheldApprovalPosted("APPROVE", "COMMENT", true, {
+          body: `Review\n\n${withheldApprovalNote(state, head)}`,
+          head,
+        }),
+      ).toBe(true);
+    expect(withheldApprovalPosted("APPROVE", "COMMENT", true)).toBe(false);
+    expect(
+      withheldApprovalPosted("APPROVE", "COMMENT", true, {
+        body: `Review\n\n${personModeNote("APPROVE")}`,
+        head,
+      }),
+    ).toBe(false);
+    expect(
+      withheldApprovalPosted("APPROVE", "COMMENT", true, {
+        body: `Review\n\n${withheldApprovalNote("red", "e".repeat(40))}`,
+        head,
+      }),
+    ).toBe(false);
+    expect(withheldApprovalPosted("APPROVE", "COMMENT", true, { body: null, head })).toBe(false);
+  });
+
+  it("parses approval_withheld only as true", () => {
+    const key = roundPostingKey(1, 1, head);
+    const receipt = {
+      version: 1,
+      posting_key: key,
+      marker: postingMarker(key),
+      pr: 1,
+      round_no: 1,
+      head_sha: head,
+      intended_event: "APPROVE",
+      actual_event: "COMMENT",
+      status: "confirmed",
+      payload_sha256: "a".repeat(64),
+      prepared_at: "2026-08-28T10:00:00Z",
+      confirmed_at: "2026-08-28T10:00:01Z",
+      gh_review_id: 1,
+      gh_commit_id: head,
+      gh_state: "COMMENTED",
+      person_mode: true,
+    };
+    const parsed = parsePostingReceipt(JSON.stringify({ ...receipt, approval_withheld: true }));
+    expect(parsed && retrySoftenedApproval(parsed as PostingReceipt)).toBe(true);
+    expect(
+      retrySoftenedApproval(parsePostingReceipt(JSON.stringify(receipt)) as PostingReceipt),
+    ).toBe(false);
+    expect(
+      parsePostingReceipt(JSON.stringify({ ...receipt, approval_withheld: "yes" })),
+    ).toBeUndefined();
   });
 });
 

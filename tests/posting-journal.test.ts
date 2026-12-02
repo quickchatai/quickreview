@@ -35,6 +35,7 @@ import {
 } from "../src/posting-receipt.js";
 import type { StandingMarkSnapshot } from "@quickchatai/pi-quickreview/src/standing-review.js";
 import { decidedVerdictFromReceipt } from "../src/verdicts.js";
+import { withheldApprovalNote } from "@quickchatai/pi-quickreview/src/cigate.js";
 
 const PR = 12;
 const ROUND = 2;
@@ -437,6 +438,48 @@ describe("the journal writes the receipt and job files the readers expect", () =
     // the same receipt without person mode is the withheld shape it always was
     const { person_mode: _p, ...app } = receipt;
     expect(receiptMatchesVerdict({ ...app }, { ...verdict, verdict: "APPROVE" })).toBe(false);
+  });
+
+  // Guard 4 runs before the person-mode step: on red CI it withholds the
+  // approval itself, and the posted review carries its note. That COMMENT is
+  // a withheld approval in person mode too, or the green-CI retry is lost.
+  // MUTATION: never mark a person-mode receipt approval_withheld in confirm — this fails.
+  it("person mode: an APPROVE guard 4 withheld (its note in the posted review) reads as withheld", () => {
+    journal = new PostingJournal({ dir: tsDir, repo: REPO, personMode: true });
+    enqueue("APPROVE");
+    prepare("APPROVE");
+    journal.confirm({
+      key: KEY,
+      pr: PR,
+      round: ROUND,
+      head: HEAD,
+      intended: "APPROVE",
+      payload: payload("APPROVE"),
+      response: {
+        id: 81,
+        commit_id: HEAD,
+        state: "COMMENTED",
+        body: `${payload("APPROVE").body}\n\n${withheldApprovalNote("red", HEAD)}`,
+      },
+    });
+    const receipt = readPostingReceipt(tsDir, PR, ROUND) as PostingReceipt;
+    expect(receipt).toMatchObject({ person_mode: true, approval_withheld: true });
+    expect(retrySoftenedApproval(receipt)).toBe(true);
+    expect(decidedVerdictFromReceipt(receipt)).toEqual({
+      verdict: "APPROVE",
+      approval_withheld: true,
+    });
+    const verdict = {
+      pr: PR,
+      round_no: ROUND,
+      head_sha: HEAD,
+      finished_at: "2026-10-24T10:00:00Z",
+    };
+    expect(receiptMatchesVerdict(receipt, { ...verdict, verdict: "APPROVE" })).toBe(true);
+    expect(
+      receiptMatchesVerdict(receipt, { ...verdict, verdict: "APPROVE", approval_withheld: true }),
+    ).toBe(true);
+    expect(receiptMatchesVerdict(receipt, { ...verdict, verdict: "REQUEST_CHANGES" })).toBe(false);
   });
 
   it("person mode: a REQUEST_CHANGES posted as a COMMENT still settles as REQUEST_CHANGES", () => {

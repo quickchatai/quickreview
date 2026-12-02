@@ -7,6 +7,7 @@ import {
   type StandingMarkSnapshot,
 } from "@quickchatai/pi-quickreview/src/standing-review.js";
 import { postingMarker } from "@quickchatai/pi-quickreview/src/postingkey.js";
+import { withheldApprovalNote } from "@quickchatai/pi-quickreview/src/cigate.js";
 import type { VerdictFile } from "@quickchatai/pi-quickreview/src/types.js";
 
 export {
@@ -56,8 +57,14 @@ export interface PostingReceipt {
   /** Written by a person-mode install (`[github] auth = "user"`): the posting
    * guard posts EVERY review as a COMMENT there, so `actual_event` COMMENT
    * proves nothing about the decision — `intended_event` carries it, and an
-   * APPROVE posted as a COMMENT is not a withheld approval. */
+   * APPROVE posted as a COMMENT is a withheld approval only when
+   * `approval_withheld` says so. */
   person_mode?: true;
+  /** Person mode only: guard 4 withheld this APPROVE for CI. It runs before
+   * the person-mode step, and the posted review carries its note
+   * (`withheldApprovalPosted`), which is what tells it from the person-mode
+   * rule's COMMENT. Outside person mode `delivered_by` records it. */
+  approval_withheld?: true;
   /** In memory only, never written by the posting scripts: the
    * daemon SYNTHESISED this receipt from a bot review carrying the round's
    * marker, because the shell never persisted its own. `intended_event` is
@@ -229,6 +236,7 @@ export function parsePostingReceipt(raw: string): PostingOutcome | undefined {
       (value.status === "deferred" && !isoDate(value.deferred_at)) ||
       (value.delivered_by !== undefined && value.delivered_by !== "daemon_retry") ||
       (value.person_mode !== undefined && value.person_mode !== true) ||
+      (value.approval_withheld !== undefined && value.approval_withheld !== true) ||
       typeof value.payload_sha256 !== "string" ||
       !/^[a-f0-9]{64}$/.test(value.payload_sha256) ||
       !isoDate(value.prepared_at)
@@ -257,34 +265,65 @@ export function parsePostingReceipt(raw: string): PostingOutcome | undefined {
   }
 }
 
-/** An APPROVE that GitHub holds as a COMMENT, outside person mode, is a
- * withheld approval: guard 4 softened it on the gate (on its own CI read, or
- * on the state a daemon delivery's CI pre-check carried there), the one path
- * that posts an approval as a COMMENT. Read the same way wherever the posted
- * review is found: the outbox's confirmation and the verdict watcher's
- * marker reconciliation both mark it `delivered_by: "daemon_retry"`. */
+/** Does a posted review's body carry guard 4's withheld-approval note for
+ * this head (`withheldApprovalNote`, for any CI state that withholds)? */
+function carriesWithheldNote(body: string | null | undefined, head: string): boolean {
+  if (!body) return false;
+  return (["red", "pending", "none"] as const).some(
+    (state) =>
+      body.includes(withheldApprovalNote(state, head)) ||
+      body.includes(withheldApprovalNote(state, head.toLowerCase())),
+  );
+}
+
+/** An APPROVE that GitHub holds as a COMMENT is a withheld approval: guard 4
+ * softened it on the gate (on its own CI read, or on the state a daemon
+ * delivery's CI pre-check carried there). Outside person mode that is the one
+ * path that posts an approval as a COMMENT. In person mode every review is a
+ * COMMENT, so only guard 4's own note in the posted review (`posted`) tells
+ * it apart: guard 4 runs before the person-mode step, which leaves a COMMENT
+ * as it is. Read the same way wherever the posted review is found: the
+ * journal's and the outbox's confirmations and the verdict watcher's marker
+ * reconciliation (`withheldApprovalFields`). */
 export function withheldApprovalPosted(
   intended: PostingReceipt["intended_event"],
   actual: PostingReceipt["actual_event"],
   personMode: boolean,
+  posted?: { body?: string | null; head: string },
 ): boolean {
-  return intended === "APPROVE" && actual === "COMMENT" && !personMode;
+  if (intended !== "APPROVE" || actual !== "COMMENT") return false;
+  return !personMode || (posted !== undefined && carriesWithheldNote(posted.body, posted.head));
 }
 
-/** An approval the daemon's delivery (the deferred-posting retry, or the
- * outbox's ordinary delivery) posted as a COMMENT: CI was not green at the
- * head, so guard 4 withheld it on the gate, on the state the delivery's CI
- * pre-check carried there or on its own read. The session that wrote the
- * verdict file had finished
- * long before, so its verdict says APPROVE without `approval_withheld` — and
- * the receipt is the evidence that the approval was withheld. */
+/** What a confirmed receipt records of a withheld approval
+ * (`withheldApprovalPosted`): `delivered_by` outside person mode, as it
+ * always did; `approval_withheld` in person mode, where `delivered_by` says
+ * nothing of it (every deferred delivery carries it). */
+export function withheldApprovalFields(
+  intended: PostingReceipt["intended_event"],
+  actual: PostingReceipt["actual_event"],
+  personMode: boolean,
+  posted: { body?: string | null; head: string },
+): Pick<PostingReceipt, "delivered_by" | "approval_withheld"> {
+  if (!withheldApprovalPosted(intended, actual, personMode, posted)) return {};
+  return personMode ? { approval_withheld: true } : { delivered_by: "daemon_retry" };
+}
+
+/** An approval guard 4 withheld on the gate and GitHub holds as a COMMENT:
+ * CI was not green at the head, on the state the daemon delivery's CI
+ * pre-check carried there or on guard 4's own read. The session that wrote
+ * the verdict file had finished long before (or posted before the softening),
+ * so its verdict says APPROVE without `approval_withheld` — and the receipt
+ * is the evidence that the approval was withheld: `delivered_by`, or in
+ * person mode `approval_withheld` (`withheldApprovalFields`). */
 export function retrySoftenedApproval(receipt: PostingReceipt): boolean {
   return (
-    receipt.person_mode !== true &&
-    receipt.delivered_by === "daemon_retry" &&
     receipt.status === "confirmed" &&
     receipt.intended_event === "APPROVE" &&
-    receipt.actual_event === "COMMENT"
+    receipt.actual_event === "COMMENT" &&
+    (receipt.person_mode === true
+      ? receipt.approval_withheld === true
+      : receipt.delivered_by === "daemon_retry")
   );
 }
 
@@ -311,12 +350,18 @@ export function receiptMatchesVerdict(receipt: PostingReceipt, verdict: VerdictF
     return false;
   // Person mode posts every review as a COMMENT. A receipt synthesised from
   // GitHub knows nothing more than that; any other one is matched on what
-  // the session asked for, as if it had been posted as asked.
-  if (receipt.person_mode === true && receipt.actual_event === "COMMENT") {
+  // the session asked for, as if it had been posted as asked — unless guard 4
+  // withheld the approval, a COMMENT read as it is everywhere else.
+  if (
+    receipt.person_mode === true &&
+    receipt.actual_event === "COMMENT" &&
+    !retrySoftenedApproval(receipt)
+  ) {
     if (receipt.reconciled === true) return true;
     const asAsked: PostingReceipt = { ...receipt, actual_event: receipt.intended_event };
     delete asAsked.person_mode;
     delete asAsked.delivered_by;
+    delete asAsked.approval_withheld;
     return receiptMatchesVerdict(asAsked, verdict);
   }
   // What the session asked for, when the receipt knows it, must be what the

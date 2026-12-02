@@ -34,7 +34,7 @@ import {
   postingReceiptPath,
   readPostingReceipt,
   roundPostingKey,
-  withheldApprovalPosted,
+  withheldApprovalFields,
   type PostingReceipt,
 } from "./posting-receipt.js";
 
@@ -323,8 +323,9 @@ export interface PostingRetryLedger {
   ): boolean;
 }
 
-/** A POST response that names the review it created. */
-type ReviewIdentity = { id: number; commit_id: string; state: string };
+/** A POST response that names the review it created (GitHub's answer
+ * carries its body too, read for guard 4's note in person mode). */
+type ReviewIdentity = { id: number; commit_id: string; state: string; body?: unknown };
 function reviewIdentityOf(response: unknown): ReviewIdentity | undefined {
   const r = response as Partial<ReviewIdentity> | undefined;
   return r && typeof r.commit_id === "string" && typeof r.state === "string"
@@ -408,7 +409,8 @@ export class PostingOutbox {
       botLogins: string[];
       /** `[github] auth = "user"`: receipts say `person_mode`, and an APPROVE
        * delivered as a COMMENT is the person-mode rule, not a guard-4
-       * softening (posting-receipt.ts). */
+       * softening, unless the posted review carries guard 4's note
+       * (posting-receipt.ts `withheldApprovalPosted`). */
       personMode?: boolean;
       adapter: PostingDeliveryAdapter;
       current: (job: PostingJob) => boolean;
@@ -608,7 +610,13 @@ export class PostingOutbox {
   private confirm(
     path: string,
     j: PostingJob,
-    review: { id: number; commit_id: string; state: string; submitted_at?: string | null },
+    review: {
+      id: number;
+      commit_id: string;
+      state: string;
+      submitted_at?: string | null;
+      body?: unknown;
+    },
     deliveredBy?: "daemon_retry",
   ): boolean {
     const state = review.state.toUpperCase();
@@ -639,12 +647,14 @@ export class PostingOutbox {
       gh_review_id: review.id,
       gh_commit_id: review.commit_id,
       gh_state: state,
+      ...(deliveredBy ? { delivered_by: deliveredBy } : {}),
       // An APPROVE that GitHub holds as a COMMENT was withheld for CI on the
-      // gate (posting-receipt.ts `withheldApprovalPosted`).
-      ...(deliveredBy ||
-      withheldApprovalPosted(j.intended_event, event, this.deps.personMode === true)
-        ? { delivered_by: "daemon_retry" as const }
-        : {}),
+      // gate (posting-receipt.ts `withheldApprovalPosted`); in person mode
+      // the posted review's own note says so.
+      ...withheldApprovalFields(j.intended_event, event, this.deps.personMode === true, {
+        body: typeof review.body === "string" ? review.body : null,
+        head: j.head_sha,
+      }),
       ...(this.deps.personMode ? { person_mode: true as const } : {}),
     } satisfies PostingReceipt);
     j.status = "done";

@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { GitHubRequestError } from "@quickchatai/pi-quickreview/src/githubcore.js";
+import { withheldApprovalNote } from "@quickchatai/pi-quickreview/src/cigate.js";
 import {
   PostingOutbox,
   pendingPosting,
@@ -145,6 +146,32 @@ describe("durable review delivery", () => {
     });
     expect(receipt.delivered_by).toBeUndefined();
     expect(retrySoftenedApproval(receipt)).toBe(false);
+  });
+  // Guard 4 runs before the person-mode step: an APPROVE it withheld posts
+  // with its note, and that COMMENT is a withheld approval in person mode too.
+  // MUTATION: never mark a person-mode receipt approval_withheld in confirm — this fails.
+  it("person mode: an APPROVE guard 4 withheld confirms as a withheld approval", async () => {
+    job.intended_event = "APPROVE";
+    job.payload = { ...job.payload, event: "APPROVE" };
+    save();
+    createReview.mockResolvedValue({
+      executed: true,
+      response: {
+        id: 77,
+        commit_id: head,
+        state: "COMMENTED",
+        body: `${job.payload.body}\n\n${withheldApprovalNote("none", head)}`,
+      },
+    });
+    await worker(true).tick();
+    const receipt = readPostingReceipt(dir, 12, 1) as PostingReceipt;
+    expect(receipt).toMatchObject({
+      status: "confirmed",
+      actual_event: "COMMENT",
+      person_mode: true,
+      approval_withheld: true,
+    });
+    expect(retrySoftenedApproval(receipt)).toBe(true);
   });
   it("a delivered COMMENT that was asked for carries no delivery provenance", async () => {
     await worker().tick();
