@@ -18,9 +18,9 @@ A row that runs one strategy of its lens (the exploit chain's `delta`, ...)
 is its own obligation, `<lens>:<strategy>`, answered only by executions
 launched for that strategy; a row with no strategy counts every execution of
 its lens. When the lens also ran executions with no recorded strategy, which
-row each ran cannot be told, so such a row is judged over the lens as a
-whole (every execution against every row the phase plans for it), failing
-toward blocking.
+row each ran cannot be told, so such a row, unless its own executions
+completed it, is judged over the lens as a whole (every execution against
+every row the phase plans for it), failing toward blocking.
 tests/required-passes.test.ts runs this against the TypeScript rule.
 """
 import json
@@ -105,11 +105,16 @@ def gap(plan, progress, round_no, sweep_plan=None):
             if isinstance(a, dict) and isinstance(a.get("agent"), str) and lens_for_agent(a["agent"]) == lens
             and (a.get("phase") == "sweep" if phase == "sweep" else a.get("phase") in (None, "plan"))
         ]
+        own = [a for a in lens_runs if strategy is None or a.get("strategy") == strategy]
+        # The row's own executions completed it: an untagged execution of its
+        # lens, which could have run any row, cannot undo that.
+        if sum(1 for a in own if a.get("status") == "completed") >= rows:
+            continue
         if strategy is not None and any(a.get("strategy") is None for a in lens_runs):
             runs = lens_runs
             rows = max(rows, lens_rows.get((phase, lens), 0))
         else:
-            runs = [a for a in lens_runs if strategy is None or a.get("strategy") == strategy]
+            runs = own
         completed = sum(1 for a in runs if a.get("status") == "completed")
         failed = [a for a in runs if a.get("status") == "failed"]
         if failed and completed < rows:
