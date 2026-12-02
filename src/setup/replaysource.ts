@@ -113,7 +113,17 @@ export function gitReplaySource(opts: {
   const diffsDir = join(opts.stateRoot, REPLAY_DIFFS_DIR);
   return {
     pr: async (n) => {
-      const repo = typeof opts.repo === "function" ? opts.repo() : opts.repo;
+      let repo: string;
+      try {
+        repo = typeof opts.repo === "function" ? opts.repo() : opts.repo;
+      } catch (err) {
+        // An unreadable or unparsable config is its own refusal: naming the
+        // cause points at the config, not at a repository name.
+        return {
+          ok: false,
+          reason: `the live config could not be read for its [github] repo: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
       if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
         return {
           ok: false,

@@ -1995,6 +1995,21 @@ describe("gitReplaySource (a scratch git repo — git is the thing under test)",
     expect((await bad.pr(5)).ok).toBe(false);
   });
 
+  it("refuses with the cause when the config cannot be read, not a bad repo name", async () => {
+    const src = gitReplaySource({
+      github: github({}),
+      repo: () => {
+        throw new Error("ENOENT: no config");
+      },
+      repoRoot: repo,
+      stateRoot: stateRoot(),
+    });
+    const r = await src.pr(5);
+    expect(r.ok).toBe(false);
+    expect(r.ok ? "" : r.reason).toContain("ENOENT: no config");
+    expect(r.ok ? "" : r.reason).not.toContain("is not owner/name");
+  });
+
   it("materialises the head's tree and writes the diff against the merge base", () => {
     const base = git("rev-parse", "HEAD");
     git("checkout", "-qb", "feature");
