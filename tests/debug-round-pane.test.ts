@@ -232,6 +232,62 @@ describe("the debug pi's login is a refresh-blanked borrowed copy", () => {
     expect(existsSync(join(dir, "run", "debug-pr-7.agent", "auth.json"))).toBe(false);
   });
 
+  // Split uid: the pi runs as the tool uid, which cannot read the sessions'
+  // ovcli.conf (0600, the run uid's), so the reviewer's memory credential is
+  // lent the way the login is: a copy in the borrowed agent dir, shared with the
+  // tool group, named by the env. In one uid the pi reads the file itself.
+  // MUTATION: drop the borrowMemoryCredential call from runDebugRoundPane - the
+  // isolated pi is pointed at a file it cannot read; this fails.
+  it("lends the isolated pi the reviewer's memory credential the way it lends the login", async () => {
+    ownerAgent();
+    const ovDir = join(dir, "pihome", ".openviking");
+    mkdirSync(ovDir, { recursive: true });
+    const ovcli = join(ovDir, "ovcli.conf");
+    const body = `${JSON.stringify({ url: "http://127.0.0.1:1933", user: "reviewer", api_key: "rk-1" })}\n`;
+    writeFileSync(ovcli, body, { mode: 0o600 });
+    const withMemory = (): string =>
+      specFile({ env: { ...specOf().env, OPENVIKING_CLI_CONFIG_FILE: ovcli } });
+    // The spec carries the path only, never the key.
+    expect(readFileSync(withMemory(), "utf8")).not.toContain("rk-1");
+    const borrowed = join(dir, "run", "debug-pr-7.agent", "ovcli.conf");
+    const gid = typeof process.getgid === "function" ? process.getgid() : 0;
+    const isolatedEnv = {
+      PATH: "/usr/bin",
+      QCR_TOOL_UID: "4242",
+      // This process's own gid where it has one, so the share needs no chown.
+      QCR_TOOL_GID: gid > 0 ? String(gid) : "4242",
+    };
+    const umask = process.umask();
+    try {
+      const seen: NodeJS.ProcessEnv[] = [];
+      const code = await runDebugRoundPane(withMemory(), {
+        env: isolatedEnv,
+        run: async (cmd) => {
+          seen.push(cmd.env);
+          return 0;
+        },
+      });
+      expect(code).toBe(0);
+      expect(seen[0]!["OPENVIKING_CLI_CONFIG_FILE"]).toBe(borrowed);
+      expect(readFileSync(borrowed, "utf8")).toBe(body);
+      // the tool group reads it, as it reads the login copy; nobody else does
+      expect(statSync(borrowed).mode & 0o777).toBe(0o660);
+      expect(statSync(ovcli).mode & 0o777).toBe(0o600);
+    } finally {
+      process.umask(umask);
+    }
+    // In one uid nothing is lent: the pi reads the sessions' file itself.
+    const shared: NodeJS.ProcessEnv[] = [];
+    await runDebugRoundPane(withMemory(), {
+      env: { PATH: "/usr/bin" },
+      run: async (cmd) => {
+        shared.push(cmd.env);
+        return 0;
+      },
+    });
+    expect(shared[0]!["OPENVIKING_CLI_CONFIG_FILE"]).toBe(ovcli);
+  });
+
   it("is refused, with no pi, when the saved order no longer verifies", async () => {
     ownerAgent();
     const spec = specOf();

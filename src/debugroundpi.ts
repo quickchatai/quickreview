@@ -11,7 +11,9 @@
 //   2. makes the pi its OWN agent dir: the owner's login BORROWED as a
 //      refresh-blanked copy (packages/pi-plugin/src/engine/auth.ts, the takeover's copy), never the
 //      refresher's file and never a write to it, plus the model and settings files
-//      and a link to the built lens agents. The pi cannot refresh;
+//      and a link to the built lens agents. The pi cannot refresh. A pi that runs
+//      as the tool uid is lent the reviewer's memory key there too
+//      (`borrowMemoryCredential`): the sessions' ovcli.conf is the run uid's;
 //   3. writes the round order the extension sends as the first message: the round's
 //      saved order (verified against the sha256 recorded at dispatch), the engine's
 //      lens section, and the command's marker, exactly as a worker builds it. A
@@ -40,11 +42,12 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  rmSync,
   symlinkSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import {
   TOOL_UMASK,
   checkToolUid,
@@ -73,6 +76,9 @@ export { DEBUG_START_MESSAGE };
 
 /** The order file's name inside the borrowed agent dir. */
 export const DEBUG_ORDER_NAME = "round-order.md";
+
+/** The lent memory CLI config's name inside the borrowed agent dir. */
+export const DEBUG_OVCLI_NAME = "ovcli.conf";
 
 /** Read the spec the daemon wrote and remove the file. Throws on anything that is
  * not a v1 debug-round spec. */
@@ -211,6 +217,36 @@ export function debugRoundEnv(
   return env;
 }
 
+/**
+ * Lend the reviewer's memory credential to a pi that runs as the tool uid, the way
+ * its login is lent. The sessions' ovcli.conf (OPENVIKING_CLI_CONFIG_FILE) is the
+ * run uid's, 0600, so the tool uid cannot read it and the round's memory extension
+ * would go unauthenticated. It is copied into the borrowed agent dir, which the
+ * pane then shares with the tool group, and the env names the copy. The copy sits
+ * in the agent dir and is the file OPENVIKING_CLI_CONFIG_FILE names, so the file
+ * tools' fence and the bash guard keep the model's tools off it as they keep them
+ * off the login copy. A file this process cannot read lends nothing (the extension
+ * reports memory unauthenticated), and an earlier round's copy never stands in.
+ */
+export function borrowMemoryCredential(
+  env: NodeJS.ProcessEnv,
+  borrowDir: string,
+): NodeJS.ProcessEnv {
+  const source = env["OPENVIKING_CLI_CONFIG_FILE"]?.trim();
+  if (source === undefined || !isAbsolute(source)) return env;
+  const copy = join(borrowDir, DEBUG_OVCLI_NAME);
+  rmSync(copy, { force: true });
+  let body: Buffer;
+  try {
+    body = readFileSync(source);
+  } catch {
+    return env;
+  }
+  writeFileSync(copy, body, { mode: 0o600 });
+  chmodSync(copy, 0o600);
+  return { ...env, OPENVIKING_CLI_CONFIG_FILE: copy };
+}
+
 export interface DebugPaneDeps {
   piBin?: string;
   env?: Readonly<Record<string, string | undefined>>;
@@ -258,7 +294,7 @@ export async function runDebugRoundPane(
     log(`debug round: ${(e as Error).message}`);
     return 3;
   }
-  const env = debugRoundEnv(procEnv, spec, modelEnv);
+  let env = debugRoundEnv(procEnv, spec, modelEnv);
   const pi = paneLaunch(debugRoundArgv(spec), deps.piBin ?? spec.pi_bin);
   const launch = toolIsolation(pi.bin, pi.argv, procEnv);
   if ("refused" in launch) {
@@ -270,8 +306,10 @@ export async function runDebugRoundPane(
   // It also appends to the PR's JSONL (or births one in its session dir), which
   // the run uid's worker wrote; what it writes stays group-writable for
   // the worker of the next round.
+  // The reviewer's memory key is lent into the agent dir before it is shared.
   const isolated = launch.isolated;
   if (isolated) {
+    env = borrowMemoryCredential(env, spec.borrow_dir);
     shareWithToolGroup(spec.borrow_dir);
     shareWithToolGroup(spec.lens_dir);
     shareWithToolGroup(spec.session_dir);
