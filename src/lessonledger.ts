@@ -430,7 +430,7 @@ export class LessonLedger {
       .prepare("SELECT lessons_off, changed_at FROM lesson_switch WHERE id = 1")
       .get() as { lessons_off: number; changed_at: string | null } | undefined;
     return {
-      lessons_off: (row?.lessons_off ?? 0) === 1,
+      lessons_off: row !== undefined && row.lessons_off === 1,
       changed_at: row?.changed_at ?? null,
       suppressed: this.suppressedUris(),
     };
