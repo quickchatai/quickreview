@@ -110,9 +110,12 @@ export type Delivery =
   | { status: "unsupported"; reason: string };
 
 /** What a compaction did. A compaction is an optimisation, never owed work: a
- * failure is reported, not thrown. */
+ * failure is reported, not thrown, and one the budget cannot hold is
+ * `skipped` before anything is asked of the model. */
 export type CompactOutcome =
-  { status: "compacted"; tokensBefore: number } | { status: "failed"; reason: string };
+  | { status: "compacted"; tokensBefore: number }
+  | { status: "failed"; reason: string }
+  | { status: "skipped"; reason: string };
 
 export interface RuntimeSession {
   /** The session's id. */
@@ -135,8 +138,11 @@ export interface RuntimeSession {
   /** Compact the conversation once nothing is in flight, through pi's own
    * `compact()` (so the session's `session_before_compact` extensions, ledger-pin
    * among them, run). Only a runtime that hosts the session in this process can:
-   * absent elsewhere. */
-  compact?(): Promise<CompactOutcome>;
+   * absent elsewhere. The summary is a paid model request, so `limits` holds
+   * it as they hold a turn: `timeoutMs` cuts it off (none left: skipped), and
+   * `capUsd` skips a summary whose most (the context it reads and the model's
+   * whole output, at the model's catalog price) the cap cannot cover. */
+  compact?(limits?: TurnOptions): Promise<CompactOutcome>;
   stats(): SessionStats;
   /** Release the session; aborts a running turn. Idempotent. */
   dispose(): Promise<void>;

@@ -27,6 +27,7 @@ import {
   readFileSync,
 } from "node:fs";
 import type { WriteStream } from "node:fs";
+import { calculateCost } from "@earendil-works/pi-ai";
 import type { AgentSession, AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import { splitModelSpec, type ThinkingLevel } from "../reviewconfig.js";
 import { TurnBudget, type BudgetReason } from "./budget.js";
@@ -168,19 +169,78 @@ class SdkSession implements RuntimeSession {
     return { status: "queued" };
   }
 
-  async compact(): Promise<CompactOutcome> {
+  async compact(limits?: TurnOptions): Promise<CompactOutcome> {
     if (this.disposed) return { status: "failed", reason: "session disposed" };
     // Behind the turn in flight and everything queued after it: pi refuses a
     // prompt while it compacts, and a compaction under a running turn is not
     // what a caller means.
     await this.tail.catch(() => {});
     if (this.disposed) return { status: "failed", reason: "session disposed" };
+    // The summary is a paid request: inside the caller's budget, never past it.
+    const timeoutMs = limits?.timeoutMs;
+    if (timeoutMs !== undefined && timeoutMs <= 0)
+      return { status: "skipped", reason: "no wall clock is left for a summary" };
+    if (limits?.capUsd !== undefined) {
+      const left = Math.max(0, limits.capUsd);
+      const most = this.summaryCeilingUsd();
+      if (most === null)
+        return {
+          status: "skipped",
+          reason: "the summary's cost cannot be bounded (no priced model or context size)",
+        };
+      if (left <= 0 || most > left)
+        return {
+          status: "skipped",
+          reason: `the summary may cost up to $${most.toFixed(2)}, and $${left.toFixed(2)} left of the cap cannot cover it`,
+        };
+    }
+    let timedOut = false;
+    const timer =
+      timeoutMs === undefined
+        ? undefined
+        : setTimeout(() => {
+            timedOut = true;
+            this.session.abortCompaction();
+          }, timeoutMs);
+    timer?.unref?.();
     try {
       const result = await this.session.compact();
       return { status: "compacted", tokensBefore: result.tokensBefore };
     } catch (e) {
-      return { status: "failed", reason: e instanceof Error ? e.message : String(e) };
+      return {
+        status: "failed",
+        reason: timedOut
+          ? "the wall clock ran out during the summary"
+          : e instanceof Error
+            ? e.message
+            : String(e),
+      };
+    } finally {
+      clearTimeout(timer);
     }
+  }
+
+  /** The most a summary can cost, before it is asked: the context it reads
+   * (pi's estimate; the model's window when pi has none) and the model's whole
+   * output limit (pi asks the summary with no lower one), at the model's
+   * catalog price, tiers included (pi-ai's own pricing). Null when there is no
+   * model or no size to price. */
+  private summaryCeilingUsd(): number | null {
+    const model = this.session.model;
+    if (!model) return null;
+    const input = this.session.getContextUsage()?.tokens ?? model.contextWindow;
+    const output = model.maxTokens;
+    if (!Number.isFinite(input) || !(input >= 0) || !Number.isFinite(output) || !(output > 0))
+      return null;
+    const cost = calculateCost(model, {
+      input,
+      output,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: input + output,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    });
+    return Number.isFinite(cost.total) ? cost.total : null;
   }
 
   async abort(): Promise<void> {

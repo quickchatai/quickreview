@@ -11,8 +11,9 @@
 // and no wave, wake or permit: the daemon's own wakes stay held for the round.
 // Only a message the operator marked may-post also gets bash, for the post
 // scripts, and the capability they read; the daemon refuses any other post in any
-// case. It compacts before it exits like a round, and the daemon bounds it by
-// `[daemon] answer_timeout_s` and `answer_cap_usd`. The numbered round below is the
+// case. It compacts before it exits like a round, inside what is left of its
+// budget, and the daemon bounds it by `[daemon] answer_timeout_s` and
+// `answer_cap_usd`. The numbered round below is the
 // round mode's; an answer runs 1 to 3, the one turn, then 6 and 7.
 //
 // The daemon starts it with the command's capability on an inherited fd
@@ -51,7 +52,9 @@
 //      earlier worker took the order: this worker continues instead of sending
 //      it again (marker idempotency, as the inject bridge's receipt works);
 //   5. deliver the wakes held while the round ran, in arrival order;
-//   6. compact (ledger-pin pins the review ledger through pi's own compact());
+//   6. compact (ledger-pin pins the review ledger through pi's own compact()),
+//      inside what is left of the wall clock and the dollar cap: the summary is
+//      a paid request, skipped when the budget cannot hold it;
 //   7. report usage and done, and exit.
 //
 // Throughout, the daemon may push the operator's controls (src/botcontrol.ts):
@@ -213,6 +216,9 @@ const WAVE_SETTLE_MS = 15_000;
 const DEFAULT_HEARTBEAT_MS = 15_000;
 /** A turn is never given less than this, so a nearly spent cap still runs it. */
 const MIN_TURN_MS = 1_000;
+/** A summary is not started with less than this left of the wall clock: cut
+ * off at the deadline, it would be paid for and never written. */
+const MIN_COMPACT_MS = 30_000;
 /** The names of the worker's own env the main session's bash needs for the post
  * shims (src/ipc/postshim.ts). Never given to a lens pass. */
 const IPC_ENV = [
@@ -929,12 +935,29 @@ export async function runBotWorker(args: WorkerArgs, deps: WorkerDeps): Promise<
 
     // Compaction through ledger-pin: pi's own compact() fires the session's
     // session_before_compact. An optimisation, so a failure is reported and not fatal.
+    // The summary is a paid request like a turn, so it runs inside what the
+    // command has left of its wall clock and its dollar cap, never after
+    // them: too little time left skips it here, and the runtime cuts it off at
+    // the deadline and skips one whose most the cap cannot cover.
     let compacted = "skipped";
     if (spec.compact !== false && live.compact) {
-      report("progress", { stage: "compacting" });
-      const outcome = await live.compact();
-      compacted = outcome.status;
-      report("compacted", outcome);
+      const left = deadline - now();
+      if (left < MIN_COMPACT_MS) {
+        report("compacted", {
+          status: "skipped",
+          reason: `${Math.max(0, Math.round(left / 1000))} s of the wall clock left, under the ${MIN_COMPACT_MS / 1000} s a summary is given`,
+        });
+      } else {
+        report("progress", { stage: "compacting" });
+        const outcome = await live.compact({
+          timeoutMs: left,
+          ...(spec.cap_usd !== undefined
+            ? { capUsd: Math.max(0, spec.cap_usd - live.stats().spentUsd) }
+            : {}),
+        });
+        compacted = outcome.status;
+        report("compacted", outcome);
+      }
     }
 
     checkpoint();
