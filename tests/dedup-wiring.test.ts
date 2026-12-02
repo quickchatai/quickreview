@@ -104,6 +104,23 @@ describe("cluster_findings on both routes", () => {
     expect(t).toContain("3 candidate(s) → 1 group(s), 1 alone.");
     expect(t).toContain("CANDIDATE GROUPS");
     expect(t).toContain("**G1**");
+    // the side rides the tool's input: a LEFT and a RIGHT line are not close
+    const sides = await CLUSTER_TOOL.execute("t2", {
+      candidates: [
+        { id: "L", path: "a.ts", line: 3, side: "LEFT", title: "removed guard" },
+        { id: "R", path: "a.ts", line: 4, side: "RIGHT", title: "new loop" },
+      ],
+    });
+    expect(sides.content[0]!.text).toContain("2 candidate(s) → 0 group(s), 2 alone.");
+    expect(
+      readCandidates([
+        { id: "L", side: "LEFT" },
+        { id: "N", side: 7 },
+      ]).candidates,
+    ).toEqual([
+      expect.objectContaining({ id: "L", side: "LEFT" }),
+      expect.objectContaining({ id: "N", side: null }),
+    ]);
     const dup = readCandidates([
       { id: "F1", path: "a.ts", line: 10, title: "first" },
       { id: "F1", path: "a.ts", line: 12, title: "second" },

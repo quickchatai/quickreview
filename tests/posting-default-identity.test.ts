@@ -277,17 +277,23 @@ const GOLDEN_ORDERS_NO_DEDUP: Record<string, string> = {
 // `[posting] repeat_sites = false` (the escalation line carries the
 // posting-policy note), and `[review] coverage_check` on (the fixture PR
 // changes source files, so step 2 ends with the `{{coverage_note}}`).
+//
+// The dedup note moved the three pins that carry it (these, NO_COVERAGE and
+// QUIET), and nothing else: it asks the session to give `cluster_findings`
+// each candidate's `side`, because the close-lines signal groups only lines
+// on the same side of the diff. NO_DEDUP and UNRENDERED, which carry no dedup
+// note, did not move. Nothing about `[posting]` moved them.
 const GOLDEN_ORDERS: Record<string, string> = {
-  first: "3234acfe8872b9c3cd124bb82dc9ddca1ff3aeaeb38f6e830f48c0505b9b9ee0",
-  "re-review": "684bdfc91d91ddae97b44c0e56975d4b6934c55352a8c6dec73916b91867c86f",
-  staleness: "2cbb4883b943062be9bf4defed20230035def5a560809ccdea1abd0f4005af47",
+  first: "611ec173b1c8be8e71ed2257b3e050454b571377030aae37b05bc088859ebf5b",
+  "re-review": "21208e75306190d40fbcf59f4245d923cf4a7679f0c229ba57e497e91714522f",
+  staleness: "9abb8d9f94c11f7345e515727bec71bc1c3fa483027bc9ca74cd804ab55d3760",
 };
 // `[review] coverage_check = false`: the default orders without the
 // `{{coverage_note}}`.
 const GOLDEN_ORDERS_NO_COVERAGE: Record<string, string> = {
-  first: "f7354157cb0406141d8d0d71a929a356293bd0c2df7b4ab21507c02d86a75ae9",
-  "re-review": "282587694ee6e9eede79e6e572470e3c8126941063d745bec3058747a887944e",
-  staleness: "b360059534fd29902d56693eb2827b028a827642a12c7a4d9ae23741e2bd7cbc",
+  first: "af5f5f9ff022a03d485958e04493382c0e0f73e9ffd3e0411f013d72df31f1cd",
+  "re-review": "fa3816f953fe4487c82d3baf2499c1d03fd5dbf7d77b14f7d68df18d6534423c",
+  staleness: "4e88c36816162a0beaaf3727f9c43a9f5e52d69fc104585f8726d87339f792b5",
 };
 // `[review] render_outputs = false`, `dedup_merge = false`, `coverage_check =
 // false` and no posting policy: the orders without any of those levers.
@@ -321,8 +327,8 @@ const GOLDEN_AGENTS = "352c0390d941fc4b31676a0de5654e491d685f2a72151d6b04de09f30
 // addenda in the agents. Pinned when quiet became the
 // default; re-pin deliberately, never to make `[posting]` pass.
 const GOLDEN_ORDERS_QUIET: Record<string, string> = {
-  first: "f133f833843773dd74320e87388cf1ecc193b4244216b6bb5cb25fee22078275",
-  "re-review": "001e9cf86e93201289bfa12253e83fd522ba114f5dad9970575117e4f714b57b",
-  staleness: "a0d55c74d84d4c5bb040a3d55c83adf291e0beee81d27a50875f3e3e522539f7",
+  first: "a52983eef0f9fda8b755a4881624e6acf1ed3b3d3ea9b6eae079fbddf731c9a4",
+  "re-review": "645c453bc358d41a79fb773cb29334efae780fab8230e2386c4cca6ec6b443f0",
+  staleness: "67764794283e25184eeac1cefe9e112dc612b31f2f0444462b2790c33f7b113c",
 };
 const GOLDEN_AGENTS_QUIET = "f1c4b03e0b4330bd77635272105ca936b06fd29d47e592f45e8a6bad869acf72";
