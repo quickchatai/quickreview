@@ -37,7 +37,7 @@ import {
 } from "./findingsrecord.js";
 import { canonicalLensIds, storedLensIds } from "./lensids.js";
 import { fenceAsData } from "./datafence.js";
-import { isPostedRow, predecessorOf } from "./finding-chain.js";
+import { isPostedRow, postedTag, predecessorOf } from "./finding-chain.js";
 import { priorFindingFields } from "./priortasks.js";
 import { bareTag, ordinaryPostTag } from "./severity.js";
 import type {
@@ -304,7 +304,7 @@ export function computePriorFindings(input: ComputePriorInput): PriorFindingsLis
       head_sha: latest.head_sha,
       path: latest.path,
       line: latest.line,
-      posted_as: latest.posted_as!.trim(),
+      posted_as: postedTag(latest),
       severity: latest.severity,
       lens: latest.lens,
       lens_ids: idsOf(latest),
@@ -315,9 +315,9 @@ export function computePriorFindings(input: ComputePriorInput): PriorFindingsLis
           .filter((t) => t !== null)
           .pop() ?? null,
       blocking:
-        bareTag(latest.posted_as) !== "deferred" &&
+        bareTag(postedTag(latest)) !== "deferred" &&
         ordinaryPostTag(
-          bareTag(latest.posted_as),
+          bareTag(postedTag(latest)),
           latest.severity,
           latest.confidence,
           latest.reachability,

@@ -7,6 +7,7 @@ export function findingRowFields(f: RoundFindingInput) {
     finding_key: f.key,
     path: f.path ?? null,
     line: f.line ?? null,
+    side: f.side === "LEFT" ? "LEFT" : null,
     lens: f.lens ?? "",
     tier: f.tier ?? null,
     severity: f.severity ?? null,

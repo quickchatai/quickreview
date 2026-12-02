@@ -13,6 +13,7 @@ import {
   PingPongLedger,
   postReply,
   replyMarker,
+  ReplyPrUnreadable,
   ThreadDecisionWatcher,
   threadIdOf,
   validateThreadDecision,
@@ -159,6 +160,33 @@ describe("buildWakeMessage", () => {
     const msg = buildWakeMessage(event, {}, ledger.discipline(4000));
     expect(msg).toContain("exchange 3/3");
     expect(msg).toContain("Concede or hold in this reply");
+  });
+
+  // MUTATION: put the fixed "re-add the `AI review requested` label (or
+  // re-request the `review` team)" back into the hold line — this fails.
+  it("the hold names the repository's own review triggers, and none it does not have", () => {
+    const both = buildWakeMessage(
+      event,
+      { review_request: { label: "needs-bot-review", team: "acme/reviewers" } },
+      ledger.discipline(4000),
+    );
+    expect(both).toContain(
+      "re-add the `needs-bot-review` label (or re-request the `acme/reviewers` team) when ready",
+    );
+    expect(both).not.toContain("AI review requested");
+    // No [github] review_team: there is no team to re-request.
+    const labelOnly = buildWakeMessage(
+      event,
+      { review_request: { label: "needs-bot-review", team: "" } },
+      ledger.discipline(4000),
+    );
+    expect(labelOnly).toContain("re-add the `needs-bot-review` label when ready");
+    expect(labelOnly).not.toContain("re-request the `");
+    // Nothing known about the triggers: no trigger is named at all.
+    const unknown = buildWakeMessage(event, {}, ledger.discipline(4000));
+    expect(unknown).toContain("re-request a review when ready");
+    expect(unknown).not.toContain("AI review requested");
+    expect(unknown).not.toContain("`review` team");
   });
 
   it("tells the session not to reply at all once the cap is reached", () => {
@@ -1182,6 +1210,199 @@ describe("structured thread decision", () => {
     watcher.stop();
   });
 
+  const decisionFile = (comment: number, reply: string, thread = 4000): string => {
+    const name = `pr-77-thread-${thread}-comment-${comment}.json`;
+    writeFileSync(
+      join(root, name),
+      JSON.stringify({
+        pr: 77,
+        thread_id: thread,
+        comment_id: comment,
+        resolution: "keep_open",
+        reply,
+      }),
+    );
+    return name;
+  };
+
+  // A POST whose answer was lost may be on the thread: until its retry finds
+  // it (or posts it), its slot is taken. MUTATION: make `discipline` count
+  // only receipted exchanges (drop `unconfirmedReplies`) — the second
+  // decision posts a fourth reply, and this fails.
+  it("a reply that may have landed holds its exchange slot: no other decision takes it", async () => {
+    ledger.claimAuthorMessage(event);
+    ledger.claimAuthorMessage({ ...event, comment_id: 5002 });
+    ledger.recordExchange(4000, 77);
+    ledger.recordExchange(4000, 77);
+    let now = new Date("2026-08-26T09:00:00Z");
+    const createReviewCommentReply = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("fetch failed: socket hang up"))
+      .mockResolvedValue({ executed: true, response: { id: 6002 } });
+    const listRecentReviewComments = vi.fn().mockResolvedValue([
+      {
+        id: 6001,
+        user: "qc-bot[bot]",
+        body: `That addresses it.\n\n${replyMarker(5001)}`,
+        in_reply_to_id: 4000,
+      },
+    ]);
+    const store = { registerBotComment: vi.fn(), logEvent: vi.fn(), logAnomaly: vi.fn() };
+    const watcher = new ThreadDecisionWatcher({
+      adapter: {
+        createReviewCommentReply,
+        resolveOwnReviewThread: vi.fn(),
+        listRecentReviewComments,
+      },
+      botLogin: "qc-bot[bot]",
+      store,
+      ledger,
+      verdictDir: root,
+      now: () => now,
+    });
+    const first = decisionFile(5001, "That addresses it.");
+    const second = decisionFile(5002, "And this one is fine too.");
+
+    // The first decision's POST reached GitHub; its answer did not.
+    expect(await watcher.handleFile(first)).toBe(false);
+    expect(ledger.discipline(4000)).toMatchObject({ allowed: false, exchanges: 3 });
+    now = new Date("2026-08-26T09:00:06Z");
+    // The second decision finds the cap taken: no POST, the decision applies.
+    expect(await watcher.handleFile(second)).toBe(true);
+    expect(createReviewCommentReply).toHaveBeenCalledTimes(1);
+    expect(store.logEvent).toHaveBeenCalledWith(
+      "pingpong_reply_suppressed",
+      77,
+      expect.objectContaining({ thread_id: 4000, reason: "exchange-cap-reached" }),
+    );
+    // The first decision's retry finds its reply on the thread: three in all.
+    now = new Date("2026-08-26T09:01:10Z");
+    expect(await watcher.handleFile(first)).toBe(true);
+    expect(createReviewCommentReply).toHaveBeenCalledTimes(1);
+    expect(ledger.exchanges(4000)).toBe(3);
+    expect(ledger.discipline(4000)).toMatchObject({ allowed: false, exchanges: 3 });
+  });
+
+  // MUTATION: drop the clear of a first attempt the gate refused — the
+  // refused decision keeps the slot, the other decision's reply is
+  // suppressed, and this fails.
+  it("a reply the gate proved unsent holds no slot", async () => {
+    ledger.claimAuthorMessage(event);
+    ledger.claimAuthorMessage({ ...event, comment_id: 5002 });
+    ledger.recordExchange(4000, 77);
+    ledger.recordExchange(4000, 77);
+    let now = new Date("2026-08-26T09:00:00Z");
+    const createReviewCommentReply = vi
+      .fn()
+      .mockResolvedValueOnce({ executed: false, blocked: "pr-unreadable" })
+      .mockResolvedValue({ executed: true, response: { id: 6003 } });
+    const store = { registerBotComment: vi.fn(), logEvent: vi.fn(), logAnomaly: vi.fn() };
+    const watcher = new ThreadDecisionWatcher({
+      adapter: { createReviewCommentReply, resolveOwnReviewThread: vi.fn() },
+      store,
+      ledger,
+      verdictDir: root,
+      now: () => now,
+    });
+    const refused = decisionFile(5002, "Second.");
+    const other = decisionFile(5001, "First.");
+    expect(await watcher.handleFile(refused)).toBe(false);
+    expect(ledger.discipline(4000)).toMatchObject({ allowed: true, exchanges: 2 });
+    now = new Date("2026-08-26T09:00:06Z");
+    expect(await watcher.handleFile(other)).toBe(true);
+    expect(createReviewCommentReply).toHaveBeenCalledTimes(2);
+    expect(createReviewCommentReply.mock.calls[1]![2]).toContain(replyMarker(5001));
+    expect(ledger.exchanges(4000)).toBe(3);
+  });
+
+  // MUTATION: classify every ReplyPrUnreadable as transient again — the
+  // breaker stays closed, the other decision posts, and this fails.
+  it("a rate limit behind the reply guard's PR read opens the breaker for GitHub's wait", async () => {
+    ledger.claimAuthorMessage(event);
+    ledger.claimAuthorMessage({ ...event, comment_id: 5002, in_reply_to_id: 4100 });
+    let now = new Date("2026-08-26T09:00:00Z");
+    const createReviewCommentReply = vi
+      .fn()
+      .mockResolvedValueOnce({
+        executed: false,
+        blocked: "pr-unreadable",
+        blockedBy: {
+          kind: "rate_limited",
+          status: 403,
+          retryAfterMs: 600_000,
+          detail: "API rate limit exceeded",
+        },
+      })
+      .mockResolvedValue({ executed: true, response: { id: 6004 } });
+    const store = { registerBotComment: vi.fn(), logEvent: vi.fn(), logAnomaly: vi.fn() };
+    const watcher = new ThreadDecisionWatcher({
+      adapter: { createReviewCommentReply, resolveOwnReviewThread: vi.fn() },
+      store,
+      ledger,
+      verdictDir: root,
+      now: () => now,
+    });
+    decisionFile(5001, "First.");
+    decisionFile(5002, "Other thread.", 4100);
+    try {
+      await watcher.sweep();
+      expect(ledger.breaker()).toMatchObject({
+        state: "open",
+        open_until: "2026-08-26T09:10:00.000Z",
+      });
+      // Past the ordinary transient wait, inside GitHub's: nothing is eligible.
+      now = new Date("2026-08-26T09:02:00Z");
+      await watcher.sweep();
+      await watcher.sweep();
+      expect(createReviewCommentReply).toHaveBeenCalledTimes(1);
+      now = new Date("2026-08-26T09:10:01Z");
+      await watcher.sweep();
+      expect(createReviewCommentReply).toHaveBeenCalledTimes(2);
+    } finally {
+      watcher.stop();
+    }
+  });
+
+  // The sweep's fairness cursor names a decision, not a position: archiving
+  // the one it handled must not shift the next one past it. MUTATION: keep
+  // the cursor as `files.indexOf(name) + 1` — the later message in thread
+  // 4000 is handled first, takes the last slot, and this fails.
+  it("archiving a decision does not skip the next: an earlier message keeps its thread's slot", async () => {
+    ledger.claimAuthorMessage({ ...event, comment_id: 5000, in_reply_to_id: 3000 });
+    ledger.claimAuthorMessage(event);
+    ledger.claimAuthorMessage({ ...event, comment_id: 5002 });
+    ledger.recordExchange(4000, 77);
+    ledger.recordExchange(4000, 77);
+    let now = new Date("2026-08-26T09:00:00Z");
+    const createReviewCommentReply = vi
+      .fn()
+      .mockResolvedValue({ executed: true, response: { id: 6005 } });
+    const store = { registerBotComment: vi.fn(), logEvent: vi.fn(), logAnomaly: vi.fn() };
+    const watcher = new ThreadDecisionWatcher({
+      adapter: { createReviewCommentReply, resolveOwnReviewThread: vi.fn() },
+      store,
+      ledger,
+      verdictDir: root,
+      now: () => now,
+    });
+    decisionFile(5000, "Other thread.", 3000);
+    decisionFile(5001, "First in 4000.");
+    decisionFile(5002, "Second in 4000.");
+    try {
+      for (const at of ["09:00:00", "09:00:06", "09:00:12"]) {
+        now = new Date(`2026-08-26T${at}Z`);
+        await watcher.sweep();
+      }
+      expect(watcher.status().pending).toBe(0);
+      expect(createReviewCommentReply.mock.calls.map((c) => [c[1], c[2]])).toEqual([
+        [3000, expect.stringContaining(replyMarker(5000))],
+        [4000, expect.stringContaining(replyMarker(5001))],
+      ]);
+    } finally {
+      watcher.stop();
+    }
+  });
+
   it("pauses pending decisions during deployment drain", async () => {
     ledger.claimAuthorMessage(event);
     let draining = true;
@@ -1256,6 +1477,19 @@ describe("thread decision failure classification", () => {
         new GitHubRequestError("POST", "/repos/o/r/pulls/77/comments/4000/replies", 422, "nope"),
       ),
     ).toBe("non_rate");
+  });
+  it("a reply refused because its PR read was rate limited is a rate limit, any other unreadable PR transient", () => {
+    expect(
+      classifyThreadDecisionError(
+        new ReplyPrUnreadable("refused", { kind: "rate_limited", status: 429, detail: "x" }),
+      ),
+    ).toBe("rate_limit");
+    expect(
+      classifyThreadDecisionError(
+        new ReplyPrUnreadable("refused", { kind: "rejected", status: 404, detail: "x" }),
+      ),
+    ).toBe("transient");
+    expect(classifyThreadDecisionError(new ReplyPrUnreadable("refused"))).toBe("transient");
   });
   it.each([
     ["graphql → 429", "rate_limit"],

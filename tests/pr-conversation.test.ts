@@ -301,6 +301,27 @@ describe("blocked author's PR conversation", () => {
     expect(conversation.context(77)).toContain("answered");
   });
 
+  // MUTATION: throw the guard's unreadable refusal without its `blockedBy`
+  // again — the answer is retried a minute later, inside GitHub's wait, and
+  // this fails.
+  it("an unreadable PR state behind a rate limit waits out GitHub's requested wait", async () => {
+    await conversation.accept(objection);
+    answer();
+    post.mockResolvedValueOnce({
+      executed: false,
+      blocked: "pr-unreadable",
+      blockedBy: { kind: "rate_limited", status: 429, retryAfterMs: 10 * 60_000, detail: "x" },
+    });
+    await conversation.sweep();
+    advance();
+    await conversation.sweep();
+    expect(post).toHaveBeenCalledTimes(1);
+    advance(9 * 60_000 + 1_000);
+    await conversation.sweep();
+    expect(post).toHaveBeenCalledTimes(2);
+    expect(conversation.context(77)).toContain("answered");
+  });
+
   it("does not answer after a PR closes, and dry-run records one intent", async () => {
     await conversation.accept(objection);
     answer();

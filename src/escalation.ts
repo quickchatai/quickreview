@@ -1030,11 +1030,14 @@ async function continueEscalation(
       if (result.blocked) {
         // pr-unreadable is a failed GitHub read inside the guard, not a
         // decision about the PR: the obligation stays owed and is retried.
+        // A rate limit behind that read is retried on GitHub's terms.
         if (journal && result.blocked === "pr-unreadable")
           store.retryEscalationComment(
             row,
             `comment blocked: ${result.blocked}`,
-            new Date(Date.now() + MIN_RETRY_MS).toISOString(),
+            new Date(
+              Date.now() + Math.max(MIN_RETRY_MS, result.blockedBy?.retryAfterMs ?? 0),
+            ).toISOString(),
           );
         else finish();
         store.logEvent("escalation_blocked", row.pr, {

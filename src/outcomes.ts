@@ -182,7 +182,7 @@ export interface AnchorGit {
 }
 
 /** Bump when a rule changes, so every PR is re-captured once. */
-export const OUTCOME_RULES_VERSION = 5;
+export const OUTCOME_RULES_VERSION = 6;
 /** PRs captured per reconcile pass. */
 export const OUTCOME_SWEEP_MAX_PRS = 25;
 /** How long after a close a PR is still captured — the close is evidence. */
@@ -537,6 +537,29 @@ function resolveCounts(skipped: string | null): boolean {
   return skipped === null || skipped === "already-resolved";
 }
 
+/** The round a missing-record nudge names by its key (`round-<n>`), for a
+ * mark written before it carried `round_no`. */
+function nudgedRound(key: unknown): number | null {
+  const m = typeof key === "string" ? /^round-(\d+)$/.exec(key) : null;
+  return m ? Number(m[1]) : null;
+}
+
+/** Of `rounds` (ascending), the one whose record was due first at or after
+ * `created`; the lower round on a tie. Undefined when none was. */
+function firstRecordedAfter(
+  rounds: readonly number[],
+  recorded: ReadonlyMap<number, { at: number }>,
+  created: number,
+): number | undefined {
+  let best: number | undefined;
+  for (const r of rounds) {
+    const at = recorded.get(r)?.at;
+    if (at === undefined || at < created) continue;
+    if (best === undefined || at < recorded.get(best)!.at) best = r;
+  }
+  return best;
+}
+
 function intOf(v: unknown): number | null {
   if (typeof v === "number" && Number.isInteger(v)) return v;
   if (typeof v === "string" && /^\d+$/.test(v)) return Number(v);
@@ -687,7 +710,16 @@ export class OutcomeCapture {
 
   // ---- linking ------------------------------------------------------------------
 
-  /** The rounds of a PR that have a parsed findings record. */
+  /**
+   * The rounds of a PR that have a parsed findings record: when the record
+   * was DUE, and at which head. A record lands after its round posted, but
+   * the time it lands is not the round's: a re-recording rewrites its rows'
+   * time, and a record that only arrived after its nudge (the repair, up to
+   * days later) lands after later rounds. So a round's time is the earliest
+   * of its rows', its first `findings_recorded` and its missing-record
+   * nudge (the round's own tail) — still after the round's comments, and in
+   * round order.
+   */
   private recordedRounds(pr: number, rows: readonly RoundFindingRow[]) {
     const out = new Map<number, { at: number; head: string | null }>();
     for (const r of rows) {
@@ -698,12 +730,27 @@ export class OutcomeCapture {
         head: prev?.head || r.head_sha || null,
       });
     }
-    // A record with no entries leaves no rows — its event is the evidence
-    // the round was recorded at all.
+    const due = new Map<number, number>();
+    const dueAt = (round: number | null, ts: string | null | undefined): void => {
+      const at = ms(ts);
+      if (round !== null && at !== null) due.set(round, Math.min(due.get(round) ?? at, at));
+    };
+    const recordedEvent = new Set<number>();
     for (const e of this.store.prEvents(pr, ["findings_recorded"])) {
       const round = intOf(e.payload.round_no);
-      if (round === null || out.has(round)) continue;
-      out.set(round, { at: ms(e.ts) ?? 0, head: null });
+      if (round !== null) recordedEvent.add(round);
+      dueAt(round, e.ts);
+    }
+    for (const e of this.store.prEvents(pr, ["findings_record_nudged"]))
+      dueAt(intOf(e.payload.round_no) ?? nudgedRound(e.payload.key), e.ts);
+    // A record with no entries leaves no rows — its event is the evidence
+    // the round was recorded at all. A nudge alone is not: that record never
+    // landed.
+    for (const round of recordedEvent)
+      if (!out.has(round)) out.set(round, { at: due.get(round) ?? 0, head: null });
+    for (const [round, rec] of out) {
+      const at = due.get(round);
+      if (at !== undefined && at < rec.at) rec.at = at;
     }
     // A head the rows do not carry: the round's posted review's commit.
     for (const r of this.store.roundsFor(pr)) {
@@ -778,8 +825,9 @@ export class OutcomeCapture {
       let pool: RoundFindingRow[];
       if (named !== undefined) pool = here.filter((f) => f.round_no === named);
       else {
-        // The comment's round is the first whose record was parsed after the
-        // comment was posted (a record is written after posting) — of EVERY
+        // The comment's round is the first whose record was due after the
+        // comment was posted (a record is written after posting): the
+        // earliest such time, not the lowest-numbered such round — of EVERY
         // recorded round, so a round with nothing at this anchor leaves the
         // comment unmatched rather than reaching on to a later round's.
         const created = ms(c.created_at);
@@ -789,9 +837,11 @@ export class OutcomeCapture {
             ? anchored.length === 1
               ? anchored[0]
               : undefined
-            : [...recorded.keys()]
-                .sort((a, b) => a - b)
-                .find((r) => recorded.get(r)!.at >= created);
+            : firstRecordedAfter(
+                [...recorded.keys()].sort((a, b) => a - b),
+                recorded,
+                created,
+              );
         pool = round === undefined ? [] : here.filter((f) => f.round_no === round);
       }
       if (pool.length === 1) return { f: pool[0]!, via: "path_line" };
@@ -968,6 +1018,10 @@ export class OutcomeCapture {
   }
 
   private async touched(f: RoundFindingRow, to: string | null): Promise<boolean | null> {
+    // A LEFT-side anchor numbers the base's lines — the code the PR removed
+    // or replaced — which `f.head_sha` does not hold: git's answer about that
+    // line number in the head would be about other code. Unknown.
+    if (f.side === "LEFT") return null;
     if (!this.deps.git || !f.path || !f.head_sha || !to) return null;
     try {
       return await this.deps.git.anchorTouched(f.path, f.line, f.head_sha, to);
@@ -977,8 +1031,10 @@ export class OutcomeCapture {
   }
 
   /** The heads a fix of `f` can live in: the PR's head now, the heads of the
-   * rounds after `f`'s, and every pushed head, newest first — never `f`'s own. */
-  private laterHeads(f: RoundFindingRow, facts: PrFacts): string[] {
+   * rounds after `f`'s, and every head pushed after `f` was posted
+   * (`postedAt`), newest first — never `f`'s own. A head pushed before the
+   * review, a force-pushed-away one included, holds no commit made after it. */
+  private laterHeads(f: RoundFindingRow, facts: PrFacts, postedAt: number): string[] {
     const out: string[] = [];
     const add = (h: string | null | undefined) => {
       if (h && h !== f.head_sha && !out.includes(h)) out.push(h);
@@ -986,7 +1042,7 @@ export class OutcomeCapture {
     add(facts.currentHead);
     for (const r of [...facts.recorded.keys()].sort((a, b) => b - a))
       if (r > f.round_no) add(facts.recorded.get(r)?.head);
-    for (const p of [...facts.pushes].reverse()) add(p.head_sha);
+    for (const p of [...facts.pushes].reverse()) if (p.at > postedAt) add(p.head_sha);
     return out.slice(0, MAX_LATER_HEADS);
   }
 
@@ -996,8 +1052,9 @@ export class OutcomeCapture {
     f: RoundFindingRow,
     facts: PrFacts,
     replies: readonly PrCommentRow[],
+    postedAt: number,
   ): Promise<CitedFixes> {
-    const heads = this.laterHeads(f, facts);
+    const heads = this.laterHeads(f, facts, postedAt);
     const byReply = new Map<number, CitedFix["state"]>();
     let latest: Extract<CitedFix, { state: "verified" }> | null = null;
     let unverified = false;
@@ -1077,7 +1134,7 @@ export class OutcomeCapture {
     // 1. A human reply that cites a commit made after the review — "Fixed in
     //    3f2a9c1", checked in git. One git cannot check is no evidence, and no
     //    "nothing was cited" either.
-    const cites = await this.citedFix(f, facts, replies);
+    const cites = await this.citedFix(f, facts, replies, postedAt);
     const cited = cites.overall;
     const fixCited = cited.state === "verified";
     if (cited.state === "verified")

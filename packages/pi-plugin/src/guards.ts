@@ -48,6 +48,7 @@ import {
   type CiReviewBody,
   type CiState,
 } from "./cigate.js";
+import { classifyGitHubFailure, type GitHubFailure } from "./githubcore.js";
 import { renderedFooter } from "./reviewrender.js";
 import { standingReview, standingVerdict } from "./standing-review.js";
 import type { GuardsConfig } from "./reviewconfig.js";
@@ -333,10 +334,11 @@ function makeAppPostingGuard(deps: GuardDeps): MutationGuard {
     pr: number,
     reason: BlockReason,
     extra: Record<string, unknown> = {},
-  ) => {
+    blockedBy?: GitHubFailure,
+  ): GuardDecision => {
     log(`guard: refused ${intent.kind} on #${pr} — ${reason}`);
     deps.store.logEvent("posting_guard_blocked", pr, { kind: intent.kind, reason, ...extra });
-    return { block: reason };
+    return { block: reason, ...(blockedBy ? { blockedBy } : {}) };
   };
 
   return {
@@ -354,8 +356,15 @@ function makeAppPostingGuard(deps: GuardDeps): MutationGuard {
         } catch (err) {
           // Fail closed: an unverifiable PR state is exactly when a post-merge
           // review could land. The session retries; reconcile re-derives the
-          // truth.
-          return refuse(intent, pr, "pr-unreadable", { error: String(err) });
+          // truth. The failed read rides the refusal (`blockedBy`), so a
+          // rate limit behind it is retried on GitHub's terms.
+          return refuse(
+            intent,
+            pr,
+            "pr-unreadable",
+            { error: String(err) },
+            classifyGitHubFailure(err),
+          );
         }
         if (ref.merged) return refuse(intent, pr, "pr-merged");
         if (ref.state === "closed") return refuse(intent, pr, "pr-closed");

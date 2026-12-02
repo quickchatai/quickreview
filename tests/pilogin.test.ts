@@ -36,7 +36,7 @@ border() { echo "─────────────────────
 cmd="$1"; shift
 case "$cmd" in
   new-session)
-    shift 3; log "start $*"; echo 0 > "$D/polls"
+    shift 3; log "start $*"; printf '%s\\n' "$@" > "$D/argv"; echo 0 > "$D/polls"
     if [ -n "$DEAD" ]; then echo dead > "$D/state"; else echo start > "$D/state"; fi;;
   has-session) [ "$(cat "$D/state")" != dead ];;
   capture-pane)
@@ -77,7 +77,8 @@ async function runLogin(
   provider: string | undefined,
   menu: string,
   env: Record<string, string> = {},
-): Promise<{ log: string[]; captures: number; code: number }> {
+  opts: { pi?: string; agentDir?: string } = {},
+): Promise<{ log: string[]; captures: number; code: number; argv: string[] }> {
   // Each run removes its own scratch dir: the cases run concurrently, so an
   // afterEach sweep would pull a sibling's fake tmux from under it.
   const dir = mkdtempSync(join(tmpdir(), "qcr-pilogin-"));
@@ -86,7 +87,8 @@ async function runLogin(
     chmodSync(join(dir, "tmux"), 0o755);
     writeFileSync(join(dir, "log"), "");
     writeFileSync(join(dir, "captures"), "");
-    const [sh, c, script] = loginInPi(provider, PI);
+    writeFileSync(join(dir, "argv"), "");
+    const [sh, c, script] = loginInPi(provider, opts.pi ?? PI, opts.agentDir);
     let code = 0;
     try {
       await exec(sh!, [c!, script!], {
@@ -97,7 +99,12 @@ async function runLogin(
     }
     const lines = (f: string): string[] =>
       readFileSync(join(dir, f), "utf8").split("\n").filter(Boolean);
-    return { log: lines("log"), captures: lines("captures").length, code };
+    return {
+      log: lines("log"),
+      captures: lines("captures").length,
+      code,
+      argv: lines("argv"),
+    };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -175,4 +182,52 @@ describe("loginInPi: keys go in until pi takes them, never on a menu", () => {
     expect(r.captures).toBe(0);
     expect(r.code).toBe(1);
   });
+});
+
+describe("loginInPi: the pi it starts, and where pi keeps the login", () => {
+  // MUTATION: restore the plain-path refusal (`/^[A-Za-z0-9._/@+-]+$/` on
+  // `pi`, a throw otherwise) — the spaced and quoted paths throw before pi
+  // starts, and this fails.
+  // MUTATION: put `${pi}` back into the new-session line unquoted — the
+  // spaced path reaches tmux as two words, and the argv check fails.
+  it.concurrent.each([
+    ["a space", "/home/Jane Doe/.npm-global/lib/node_modules/.bin/pi"],
+    ["a quote", "/opt/it's here/node_modules/.bin/pi"],
+    ["shell words, kept inert", "/opt/pi; touch pwned"],
+  ])("a pi installed under a path with %s starts as that one path", async (_what, pi) => {
+    const r = await runLogin("openai-codex", "Select OpenAI Codex login method:", {}, { pi });
+    expect(r.argv).toEqual([pi, "--no-approve"]);
+    expect(r.log.slice(1)).toEqual(["type /login openai-codex", "enter", "enter", "attach"]);
+    expect(r.code).toBe(0);
+  });
+
+  it("a path no terminal could carry is still refused", () => {
+    expect(() => loginInPi(undefined, "/opt/pi\n--no-approve")).toThrow(
+      /pi .* is not a usable path/,
+    );
+    expect(() => loginInPi(undefined, "")).toThrow(/pi .* is not a usable path/);
+    expect(() => loginInPi(undefined, PI, "/home/x\u0007/.pi/agent")).toThrow(
+      /agent dir .* is not a usable path/,
+    );
+  });
+
+  // A tmux server that is already running starts every new session in the
+  // environment IT started with, not the caller's: the agent dir rides the
+  // command itself, so pi signs in where qcr pauses the refresher and looks.
+  // MUTATION: drop the `env PI_CODING_AGENT_DIR=…` words from loginInPi —
+  // this fails.
+  it.concurrent(
+    "names pi's agent dir on pi's own command line, whatever tmux's environment",
+    async () => {
+      const agentDir = "/home/Jane Doe/.pi/agent";
+      const r = await runLogin(
+        undefined,
+        "Select provider to configure:",
+        { PI_CODING_AGENT_DIR: "/somewhere/else" },
+        { agentDir },
+      );
+      expect(r.argv).toEqual(["env", `PI_CODING_AGENT_DIR=${agentDir}`, PI, "--no-approve"]);
+      expect(r.code).toBe(0);
+    },
+  );
 });

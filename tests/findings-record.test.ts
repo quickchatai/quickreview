@@ -136,6 +136,30 @@ describe("parseFindingsRecord", () => {
     },
   );
 
+  // The side an anchor counts on, as the renderer reads it (`recordSide`):
+  // the outcome capture must not read a LEFT line in the head.
+  // MUTATION: drop `side` from the parsed entry — this fails.
+  it("keeps a LEFT-side anchor, in any case, and nothing for the default right side", () => {
+    const parsed = parseFindingsRecord(
+      {
+        pr: 7,
+        round_no: 2,
+        findings: [
+          { id: "f1", lens: "pass-baseline", disposition: "posted", side: "left" },
+          { id: "f2", lens: "pass-baseline", disposition: "posted", side: "RIGHT" },
+          { id: "f3", lens: "pass-baseline", disposition: "posted" },
+        ],
+      },
+      7,
+      2,
+    );
+    expect(parsed.record?.findings.map((f) => [f.key, f.side])).toEqual([
+      ["f1", "LEFT"],
+      ["f2", undefined],
+      ["f3", undefined],
+    ]);
+  });
+
   it("is tolerant of model output: digit-strings, aliases, partial entries", () => {
     const parsed = parseFindingsRecord(
       {

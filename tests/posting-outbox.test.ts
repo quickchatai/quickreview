@@ -214,6 +214,25 @@ describe("durable review delivery", () => {
     await worker().tick();
     expect(createReview).toHaveBeenCalledTimes(2);
   });
+  // A rate limit behind the guard's PR read rides the refusal
+  // (`GateResult.blockedBy`). MUTATION: schedule a guard-refused delivery on
+  // `result.retryAfterMs` alone again — the retry comes inside GitHub's wait,
+  // and this fails.
+  it("waits out GitHub's requested wait when the guard's PR read was rate limited", async () => {
+    createReview.mockResolvedValueOnce({
+      executed: false,
+      blocked: "pr-unreadable",
+      blockedBy: { kind: "rate_limited", status: 429, retryAfterMs: 600_000, detail: "x" },
+    });
+    const w = worker();
+    await w.tick();
+    advance(300_000);
+    await w.tick();
+    expect(createReview).toHaveBeenCalledTimes(1);
+    advance(301_000);
+    await w.tick();
+    expect(createReview).toHaveBeenCalledTimes(2);
+  });
   it("never sends a stale or superseded job", async () => {
     await new PostingOutbox({
       dir,

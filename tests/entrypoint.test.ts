@@ -335,7 +335,10 @@ describe("dispatch", () => {
     expect(loginInPi(undefined, "/opt/qcr/node_modules/.bin/pi")[2]).toContain(
       'tmux new-session -d -s "$s" /opt/qcr/node_modules/.bin/pi --no-approve ||',
     );
-    expect(() => loginInPi(undefined, "pi; rm -rf /")).toThrow(/plain path/);
+    // …and a pi path that is not plain is one quoted word: its shell words stay inert
+    expect(loginInPi(undefined, "pi; rm -rf /")[2]).toContain(
+      `tmux new-session -d -s "$s" 'pi; rm -rf /' --no-approve ||`,
+    );
   });
 });
 

@@ -90,6 +90,13 @@ export interface PostingJob {
 /** A delivery's answer: the gate's, plus the wait GitHub asked for when a read
  * the delivery depends on was refused for now (`pr-unreadable`). */
 export type DeliveryResult = GateResult & { retryAfterMs?: number };
+
+/** The wait GitHub asked for behind a `pr-unreadable` delivery: the CI
+ * pre-check's (`retryAfterMs`), else the posting guard's own failed PR read
+ * (`blockedBy`). */
+function requestedWaitMs(result: DeliveryResult): number | undefined {
+  return result.retryAfterMs ?? result.blockedBy?.retryAfterMs;
+}
 export interface PostingDeliveryAdapter {
   createReview(pr: number, payload: PostingJob["payload"]): Promise<DeliveryResult>;
   /** The deferred-posting retry's POST — the adapter's createReview
@@ -897,7 +904,7 @@ export class PostingOutbox {
           // `pr-unreadable`: the gate's PR read, or the approval's CI
           // pre-check, could not read GitHub. No POST was sent.
           if (result.blocked === "pr-unreadable")
-            unsent(`posting guard: ${result.blocked}`, result);
+            unsent(`posting guard: ${result.blocked}`, { retryAfterMs: requestedWaitMs(result) });
           else exhaust(`posting guard refused at retry time: ${result.blocked}`);
           return true;
         }
@@ -1119,7 +1126,8 @@ export class PostingOutbox {
           j.unposted_attempts = (j.unposted_attempts ?? 0) + 1;
           // A read the delivery depends on (the PR, an approval's CI) could
           // not be read: retried, inside the delivery window.
-          if (result.blocked === "pr-unreadable") this.schedule(path, j, result.blocked, 0, result);
+          if (result.blocked === "pr-unreadable")
+            this.schedule(path, j, result.blocked, 0, { retryAfterMs: requestedWaitMs(result) });
           else this.fail(path, j, `posting guard: ${result.blocked}`);
           return;
         }

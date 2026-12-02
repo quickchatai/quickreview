@@ -2000,6 +2000,10 @@ export class StateStore {
       // recorded before the column (`fillLensIds`).
       "ALTER TABLE round_findings ADD COLUMN title TEXT",
       "ALTER TABLE round_findings ADD COLUMN lens_ids TEXT",
+      // The diff side a finding's anchor counts on: 'LEFT' when its line
+      // numbers the base's side, NULL on the default right side. A row from
+      // before the column reads as the right side, as it always did.
+      "ALTER TABLE round_findings ADD COLUMN side TEXT",
       // The learner: the state a captured REVIEW was submitted
       // with (`approved` | `changes_requested` | `commented`, GitHub's own
       // word, lowercased). Nullable: inline and top-level comments have none,
@@ -2978,17 +2982,18 @@ export class StateStore {
       `INSERT INTO round_findings
          (pr, round_id, round_no, head_sha, finding_key, path, line, lens, tier, unplanned,
           severity, confidence, reachability, kind, disposition, axis, word, reason, evidence,
-          posted_as, raised_in_round, thread_id, recorded_at, title, lens_ids)
+          posted_as, raised_in_round, thread_id, recorded_at, title, lens_ids, side)
        VALUES
          (@pr, @round_id, @round_no, @head_sha, @finding_key, @path, @line, @lens, @tier, @unplanned,
           @severity, @confidence, @reachability, @kind, @disposition, @axis, @word, @reason, @evidence,
-          @posted_as, @raised_in_round, @thread_id, @recorded_at, @title, @lens_ids)
+          @posted_as, @raised_in_round, @thread_id, @recorded_at, @title, @lens_ids, @side)
        ON CONFLICT(pr, round_no, finding_key) DO UPDATE SET
          round_id=@round_id, head_sha=@head_sha, path=@path, line=@line, lens=@lens, tier=@tier,
          unplanned=@unplanned, severity=@severity, confidence=@confidence, reachability=@reachability,
          kind=@kind, disposition=@disposition, axis=@axis, word=@word, reason=@reason,
          evidence=@evidence, posted_as=@posted_as, raised_in_round=@raised_in_round,
-         thread_id=@thread_id, recorded_at=@recorded_at, title=@title, lens_ids=@lens_ids`,
+         thread_id=@thread_id, recorded_at=@recorded_at, title=@title, lens_ids=@lens_ids,
+         side=@side`,
     );
     const write = this.db.transaction((rows: readonly RoundFindingInput[]) => {
       for (const f of rows) {
