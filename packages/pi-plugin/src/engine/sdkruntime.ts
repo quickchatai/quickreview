@@ -104,6 +104,9 @@ class SdkSession implements RuntimeSession {
   private spentUsd = 0;
   private last: TurnResult | null = null;
   private budget: TurnBudget | null = null;
+  /** Spend charged while no turn was in flight (a warm-up that finished before
+   * the first prompt): the next turn's budget counts it from its start. */
+  private charged: SessionEvent[] = [];
   private stopped = false;
   private streamError: string | null = null;
   /** The error text of the turn's last assistant message when the provider
@@ -256,7 +259,8 @@ class SdkSession implements RuntimeSession {
   }
 
   charge(event: SessionEvent): void {
-    this.budget?.observe(event);
+    if (this.budget) this.budget.observe(event);
+    else this.charged.push(event);
   }
 
   subscribe(listener: (event: SessionEvent) => void, options?: SubscribeOptions): () => void {
@@ -332,6 +336,7 @@ class SdkSession implements RuntimeSession {
       { timeoutMs, capUsd, graceMs: GRACE_MS, backstop: this.backstop },
     );
     this.budget = budget;
+    for (const event of this.charged.splice(0)) budget.observe(event);
     this.writeHeader();
     let failure: string | null = null;
     try {

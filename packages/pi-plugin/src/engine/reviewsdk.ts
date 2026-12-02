@@ -63,6 +63,7 @@ import { PiHost, type PiHostOptions } from "./pisdk.js";
 import { credentialPaths, loginSourceDirs } from "./toolfence.js";
 import { checkToolUid, toolIdsOf } from "./tooluid.js";
 import type { BudgetReason } from "./budget.js";
+import type { LensLedgerLine } from "../lensresult.js";
 import type { Runtime, RuntimeSession, SessionSpec } from "./port.js";
 import { BASH_ENV_ALLOW, reviewerStub, roundSdkExtras, type RoundLensTools } from "./roundsdk.js";
 import { sdkRuntime, type SessionExtras } from "./sdkruntime.js";
@@ -285,6 +286,22 @@ export function reviewSdkRuntime(options: ReviewSdkOptions = {}): ReviewSdkRunti
     };
   }
 
+  /** Where a cache warm-up's price goes: the round's session, once it exists,
+   * which counts it against its dollar cap. A warm-up is a paid request no lens
+   * result reports; before the session exists the line is dropped, and no
+   * warm-up runs before a pass of that session asks for one. */
+  let charge: ((line: LensLedgerLine) => void) | undefined;
+  function withCharge(config: LensRunConfig): LensRunConfig {
+    const own = config.onWarmup;
+    return {
+      ...config,
+      onWarmup: (line) => {
+        own?.(line);
+        charge?.(line);
+      },
+    };
+  }
+
   /** The runner's config with a LiveEvent log per pass beside the run's main
    * log, unless it has a sink of its own. A log that cannot be started is a
    * debug line in the run's log: it never costs the pass. */
@@ -326,9 +343,11 @@ export function reviewSdkRuntime(options: ReviewSdkOptions = {}): ReviewSdkRunti
           ));
         const tools = engine
           ? engineLensTools(
-              withLive(
-                withWarn((engine.config ?? engineLensConfig)(host, spec), spec.stderrFile),
-                spec,
+              withCharge(
+                withLive(
+                  withWarn((engine.config ?? engineLensConfig)(host, spec), spec.stderrFile),
+                  spec,
+                ),
               ),
               wave,
             )
@@ -369,7 +388,9 @@ export function reviewSdkRuntime(options: ReviewSdkOptions = {}): ReviewSdkRunti
     // Every session is ours and runs its tools as the tool uid.
     checkToolUid(procEnv, { what: "the SDK runtime", instead: "", isolated: true });
     const rt = await runtimeFor(spec);
-    return start(rt);
+    const session = await start(rt);
+    charge = (line) => session.charge?.({ ...line });
+    return session;
   }
 
   const route: EngineRoute | undefined = engine && {

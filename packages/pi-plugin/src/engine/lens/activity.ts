@@ -25,6 +25,13 @@ export interface LensActivity {
   target?: string;
   /** `tool` is still running. */
   toolRunning: boolean;
+  /** The run this activity is of (a LensResult v1 `id`), when the runner told
+   * the tracker: a running slot names its run, so a dollar cap that counts
+   * each run once (pricing.ts EventCostMeter) cannot count it twice. */
+  runId?: string;
+  /** What the pass's model calls that have ended cost so far, every attempt
+   * summed. Absent until one has ended. */
+  usage?: { input: number; output: number; cacheRead: number; cost: number };
 }
 
 type Bag = Record<string, unknown>;
@@ -61,11 +68,13 @@ export class LensActivityTracker {
   /** Calls started and not yet ended, in start order. */
   private readonly open = new Map<string, Call>();
   private last: Call | undefined;
+  private usage: NonNullable<LensActivity["usage"]> | undefined;
 
   constructor(
     private readonly startedAtMs: number,
     private readonly now: () => number,
     private readonly cwd?: string,
+    private readonly runId?: string,
   ) {}
 
   /** Hear one session event; true when the activity changed. */
@@ -73,6 +82,25 @@ export class LensActivityTracker {
     const e = record(event);
     if (e === undefined) return false;
     const id = text(e["toolCallId"]) ?? text(e["id"]);
+    if (e["type"] === "message_end") {
+      // A model call that ended is spent whatever the pass does next: the
+      // running slot reports it, so the round's dollar cap sees a lens before
+      // the lens is done.
+      const message = record(e["message"]);
+      const usage = record(message?.["usage"]);
+      if (message?.["role"] !== "assistant" || usage === undefined) return false;
+      const n = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+      const held = this.usage ?? { input: 0, output: 0, cacheRead: 0, cost: 0 };
+      this.usage = {
+        input: held.input + n(usage["input"]),
+        output: held.output + n(usage["output"]),
+        cacheRead: held.cacheRead + n(usage["cacheRead"]),
+        cost: held.cost + n(record(usage["cost"])?.["total"]),
+      };
+      // Not a change worth an update of its own: the next tool call tells it,
+      // and a call that asks for a tool is always followed by one.
+      return false;
+    }
     if (e["type"] === "tool_execution_start") {
       const tool = text(e["toolName"]) ?? text(e["name"]) ?? "tool";
       const args = record(e["args"]) ?? record(e["input"]) ?? record(e["arguments"]) ?? {};
@@ -111,6 +139,8 @@ export class LensActivityTracker {
       ...(current?.args !== undefined ? { args: current.args } : {}),
       ...(current?.target !== undefined ? { target: current.target } : {}),
       toolRunning: running !== undefined,
+      ...(this.runId !== undefined ? { runId: this.runId } : {}),
+      ...(this.usage !== undefined ? { usage: { ...this.usage } } : {}),
     };
   }
 }

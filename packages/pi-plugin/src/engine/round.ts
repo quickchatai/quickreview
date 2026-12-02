@@ -47,7 +47,13 @@ import {
   type EngineRouteRuntime,
   type WaveRow,
 } from "./lens/wave.js";
-import { LENS_SESSIONS_DIR, MAIN_SESSION_DIR, openEnvOf, writeOpenMeta } from "./openable.js";
+import {
+  LENS_LEDGER_FILE,
+  LENS_SESSIONS_DIR,
+  MAIN_SESSION_DIR,
+  openEnvOf,
+  writeOpenMeta,
+} from "./openable.js";
 import {
   engineLensSection,
   renderOneShotPrompts,
@@ -289,7 +295,14 @@ export function prepareRound(
   const tmpDir = i.tmpDir ?? join(outDir, "tmp");
   mkdirSync(outDir, { recursive: true });
   // What an earlier attempt wrote here is not this attempt's review.
-  for (const f of [...Object.values(CASE_FILES), ...POLICED_ORIGINALS, ...PI_RUN_FILES])
+  // The lens ledger too: eventsCost prices it with the stream, so a stale one
+  // would bill this attempt for the last attempt's lenses.
+  for (const f of [
+    ...Object.values(CASE_FILES),
+    ...POLICED_ORIGINALS,
+    ...PI_RUN_FILES,
+    LENS_LEDGER_FILE,
+  ])
     rmSync(join(outDir, f), { force: true });
   rmSync(tmpDir, { recursive: true, force: true });
   mkdirSync(tmpDir, { recursive: true });

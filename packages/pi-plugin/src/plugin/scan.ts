@@ -297,7 +297,22 @@ function buildRepoScan(host: PluginHost, home: string, deps: ScanCommandDeps): R
       const cfg = scanConfigOf(loaded.cfg, root, profiles);
       if (flag.model === undefined) return { ok: true, cfg, replaced: 0, path: loaded.path };
       const stripped = stripPins(cfg);
-      return { ok: true, cfg: stripped.cfg, replaced: stripped.replaced, path: loaded.path };
+      // `[models] model` is the superseded pin: under `--model` the run keeps
+      // only its level (as /qcr-review does), so the login check never reads
+      // the config's own provider.
+      const level =
+        splitModelSpec(flag.model).thinking !== null
+          ? null
+          : splitModelSpec(cfg.models.model).thinking;
+      return {
+        ok: true,
+        cfg: {
+          ...stripped.cfg,
+          models: { ...stripped.cfg.models, model: level !== null ? `:${level}` : "" },
+        },
+        replaced: stripped.replaced,
+        path: loaded.path,
+      };
     } catch (err) {
       return {
         ok: false,
