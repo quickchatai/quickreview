@@ -98,14 +98,15 @@ export interface LedgerCheckTarget {
   headSha: string;
 }
 
-export type LedgerCheckResult = "fresh" | "nudged" | "already_nudged" | "superseded";
+export type LedgerCheckResult = "fresh" | "nudged" | "already_nudged" | "superseded" | "closed";
 
 /**
  * The enforcement step. Fresh ⇒ nothing. Otherwise: logAnomaly("ledger_stale")
  * every time, plus at most ONE nudge per round (per head on the round-less
  * recheck path). A check that newer work has already overtaken — a later
  * round, or (round-less) a newer PR head — is "superseded": the anomaly is
- * still recorded, but no nudge.
+ * still recorded, but no nudge. A closed PR is "closed": its worker refuses
+ * every wake, so the miss is recorded and nothing is nudged or marked.
  * Read failures are treated as "missing" — enforcement, not
  * crash — and the caller additionally wraps this in its own safe().
  */
@@ -135,6 +136,17 @@ export async function enforceLedgerFreshness(
     path,
     head_sha: headSha,
   });
+
+  // Closed: the worker refuses every wake into a closed PR's session
+  // (worker-session-host.ts), so there is no one to rewrite the ledger. The
+  // round tail is owed work, retried until it returns: checked BEFORE the
+  // once-mark, so a nudge the close refused — the PR closed between the mark
+  // and the inject — never reads, on that retry, as one the session ignored.
+  if (store.getPr(pr)?.state === "closed") {
+    store.logAnomaly("ledger_stale", pr, roundNo, detail);
+    store.logEvent("ledger_check_closed", pr, { round_no: roundNo, head_sha: headSha, freshness });
+    return "closed";
+  }
 
   // Superseded: the check runs on a settle delay, and by then the PR's next
   // round may already have started (a fresh-head successor is promoted at

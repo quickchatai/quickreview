@@ -281,6 +281,59 @@ describe("enforceLedgerFreshness", () => {
     expect(anomalyKinds().filter((k) => k === "ledger_stale_unresolved")).toHaveLength(2);
   });
 
+  // A closed PR's worker refuses every wake (worker-session-host.ts inject).
+  // The round tail is owed work, retried until it returns: a refused nudge
+  // must never read, on that retry, as a nudge the session ignored.
+  // MUTATION: drop the closed-PR branch in enforceLedgerFreshness — this fails.
+  it("a closed PR is nudged nothing, and a retry after a refused nudge raises no ignored-nudge anomaly", async () => {
+    const pr = (state: "reviewing" | "closed") =>
+      store.upsertPr({
+        number: 7,
+        state,
+        head_sha: HEAD,
+        title: "t",
+        author: "alice",
+        trigger_ts: null,
+        stale_recheck: 0,
+        migration_gate: 0,
+      });
+    const refusing: LedgerCheckDeps = {
+      ...deps([]),
+      inject: async (n) => {
+        if (store.getPr(n)?.state === "closed") throw new Error(`PR #${n} is closed — refusing`);
+      },
+    };
+    pr("closed");
+    expect(await enforceLedgerFreshness(refusing, { pr: 7, roundNo: 1, headSha: HEAD })).toBe(
+      "closed",
+    );
+    expect(await enforceLedgerFreshness(refusing, { pr: 7, roundNo: 1, headSha: HEAD })).toBe(
+      "closed",
+    );
+    expect(store.ledgerNudgeSent(7, "round-1")).toBe(false);
+    expect(store.heldWakes(7)).toEqual([]);
+    // The miss stays on the quiet record; nothing claims the session ignored a nudge.
+    expect(anomalyKinds()).toEqual(["ledger_stale", "ledger_stale"]);
+
+    // The close lands between the once-mark and the inject: the worker refuses
+    // that one nudge, and the tail's retry finds the PR closed.
+    pr("reviewing");
+    const closing: LedgerCheckDeps = {
+      ...refusing,
+      inject: async (n) => {
+        pr("closed");
+        return refusing.inject(n, "");
+      },
+    };
+    await expect(
+      enforceLedgerFreshness(closing, { pr: 7, roundNo: 2, headSha: HEAD }),
+    ).rejects.toThrow("is closed");
+    expect(await enforceLedgerFreshness(refusing, { pr: 7, roundNo: 2, headSha: HEAD })).toBe(
+      "closed",
+    );
+    expect(anomalyKinds()).not.toContain("ledger_stale_unresolved");
+  });
+
   it("the wake text is bookkeeping-only: rewrite the ledger, nothing else", () => {
     const wake = ledgerRewriteWake(7, HEAD);
     expect(wake).toContain(`LEDGER PR #7 @ ${HEAD}`);
