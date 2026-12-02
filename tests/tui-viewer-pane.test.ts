@@ -18,6 +18,7 @@ import type { Zone } from "../src/tui/mouse.js";
 import { stripAnsi } from "../src/tui/paint.js";
 import type { ControlRequest } from "../src/tui/livecontrol.js";
 import type { RemoteResult, SshRunner } from "../src/tui/remote.js";
+import { CompanionSidebar } from "../src/tui/sidebar.js";
 import { stateDirRunner } from "./helpers/live-state-runner.js";
 
 const tmp = mkdtempSync(join(tmpdir(), "tui-viewer-pane-"));
@@ -750,6 +751,39 @@ describe("the viewer's input line (worker, answer and idle panes only)", () => {
       expect(sent).toEqual([]);
     });
   });
+
+  // The prompt says "any other key cancels": a click that hands the keyboard
+  // to the companion column is another key, whichever way it gets there.
+  // MUTATION: drop the `releaseViewerInput` call from App.blurPiPane — the
+  // prompt survives the click, and the `y` after coming back aborts, red.
+  it.each(["a click on the column", "the alert badge's ⏎"])(
+    "an abort prompt dies when the companion takes the keyboard (%s): back, y aborts nothing",
+    async (how) => {
+      await withApp(async (h) => {
+        h.app.sidebar = new CompanionSidebar(
+          { container_name: "c", session: "s" },
+          () => Promise.resolve({ ok: true, stdout: "", stderr: "", code: 0 }),
+          { available: () => true },
+        );
+        const sent = await focused(h, 5049);
+        await type(h, "\x03");
+        expect(screen(h)).toContain("abort the running round of #5049");
+        if (how === "a click on the column")
+          await type(h, "\x1b[<0;99;12M\x1b[<0;99;12m"); // the column is the right edge
+        else h.app.openCompanion();
+        expect(h.app.sidebar.focused).toBe(true);
+        expect(h.app.piFocused()).toBe(false);
+        await type(h, "\x11"); // Ctrl-q: back from the column
+        expect(h.app.sidebar.focused).toBe(false);
+        await type(h, "\r"); // ⏎ refocuses the pane
+        expect(h.app.piFocused()).toBe(true);
+        expect(screen(h)).not.toContain("abort the running round");
+        await type(h, "y");
+        expect(sent).toEqual([]);
+        h.app.sidebar.stop();
+      });
+    },
+  );
 
   it("an abort confirmed after a later round replaced the asked one aborts nothing", async () => {
     await withApp(async (h) => {
