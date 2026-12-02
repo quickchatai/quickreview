@@ -38,7 +38,7 @@ import {
   rmSync,
   statSync,
 } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import Database from "better-sqlite3";
 import {
@@ -67,6 +67,7 @@ import { routeHost } from "@quickchatai/pi-quickreview/src/reviewhost.js";
 import { ensurePrivateDir, runDirOf, socketPathOf } from "./ipc/capability.js";
 import { locateConfig, locateSecrets } from "./install.js";
 import { loginDirOf } from "./loginrefresh/supervisor.js";
+import { piAgentDir } from "./piagentdir.js";
 import { modelEnvFrom } from "./modelenv.js";
 import { inspectSessionJsonl } from "./resumecheck.js";
 import { StateStore } from "./state.js";
@@ -641,8 +642,7 @@ export async function preflightMain(
   } catch {
     /* the config check names it */
   }
-  const agentDir =
-    env["PI_CODING_AGENT_DIR"]?.trim() || join(env["HOME"]?.trim() || homedir(), ".pi", "agent");
+  const agentDir = piAgentDir(env);
   const report = await runPreflight({
     stateDir,
     ...(sessionsDir ? { sessionsDir } : {}),
