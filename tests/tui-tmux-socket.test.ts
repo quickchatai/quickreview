@@ -13,7 +13,7 @@
 //   - the plan the host wrapper reads (`qcr companion plan`): the companion's
 //     run, the dirs the TUI shares, no ssh, no agent, no docker.sock.
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it, vi } from "vitest";
@@ -30,6 +30,7 @@ import {
 } from "../src/tui/companion.js";
 import {
   companionPlan,
+  companionPlanText,
   laptopCompanionConfig,
   laptopInstallEnv,
   laptopLifecycle,
@@ -567,31 +568,82 @@ describe("qcr companion plan", () => {
     });
   });
 
-  it("the TUI and the planner derive the same config from the same env", () => {
-    const planned = companionPlan(ENV);
-    const lc = laptopLifecycle(ENV, async () => FAIL);
-    expect(lc.cfg).toEqual(laptopCompanionConfig(ENV));
-    expect(lc.runArgv().slice(1)).toEqual(
-      planned.run.filter((_, i) => i !== 2 && i !== 3).slice(1),
-    );
+  it("the TUI and the planner derive the same config from the same env and [companion]", () => {
+    // The TUI builds its lifecycle over the install's `[companion]`
+    // (src/tui/index.ts); the planner must build the same one.
+    const base: CompanionConfig = { ...COMPANION_DEFAULTS, session: "pair", model: "p/m" };
+    for (const b of [COMPANION_DEFAULTS, base]) {
+      const planned = companionPlan(ENV, b);
+      const lc = laptopLifecycle(ENV, async () => FAIL, b);
+      expect(lc.cfg).toEqual(laptopCompanionConfig(ENV, b));
+      expect(lc.runArgv().slice(1)).toEqual(
+        planned.run.filter((_, i) => i !== 2 && i !== 3).slice(1),
+      );
+    }
   });
 
-  it("`qcr companion plan` prints the plan and runs nothing", async () => {
-    const { cmdCompanion } = await import("../src/cli.js");
-    const saved = { ...process.env };
-    Object.assign(process.env, ENV);
-    const write = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
-    try {
-      await cmdCompanion("plan");
-      expect(write.mock.calls.map((c) => String(c[0])).join("")).toBe(
-        renderPlan(companionPlan(ENV)),
-      );
-    } finally {
-      write.mockRestore();
-      for (const k of Object.keys(ENV)) {
-        if (saved[k] === undefined) delete process.env[k];
-        else process.env[k] = saved[k];
+  // MUTATION: plan over COMPANION_DEFAULTS again (drop `base` from
+  // `laptopLifecycle(env, noDocker, base)`) — this fails.
+  it("a configured [companion] session is the socket the companion listens on and the TUI dials", () => {
+    const base: CompanionConfig = { ...COMPANION_DEFAULTS, session: "pair" };
+    const plan = companionPlan(ENV, base);
+    // what the containerised TUI dials: tmuxSocketPath over its laptop config
+    const dialled = tmuxSocketPath(laptopCompanionConfig(ENV, base));
+    expect(dialled).toBe(`${CONTAINER.tmuxDir}/pair.sock`);
+    const envs = plan.run.flatMap((a, i) => (plan.run[i - 1] === "--env" ? [a] : []));
+    expect(envs).toContain(`${TMUX_SOCKET_ENV}=${dialled}`);
+    // a pinned model is the companion's too, not only the TUI's idea of it
+    expect(companionPlan(ENV, { ...base, model: "p/m" }).run).toContain("QCR_PI_DEFAULT_MODEL=p/m");
+    expect(companionPlan(ENV, base).hash).not.toBe(companionPlan(ENV).hash);
+  });
+
+  // MUTATION: render the plan whatever `enabled` says — this fails.
+  it("an install whose [companion] is disabled gets one `off` line and no run", () => {
+    const text = companionPlanText(ENV, { ...COMPANION_DEFAULTS, enabled: false });
+    const by = parse(text);
+    expect(Object.keys(by)).toEqual(["off"]);
+    expect(by["off"]![0]).toMatch(/\[companion\] enabled = false/);
+    expect(companionPlanText(ENV, COMPANION_DEFAULTS)).toBe(renderPlan(companionPlan(ENV)));
+  });
+
+  describe("`qcr companion plan`", () => {
+    const dir = mkdtempSync(join(tmpdir(), "qcr-plan-config-"));
+    afterAll(() => rmSync(dir, { recursive: true, force: true }));
+    const run = async (config: string): Promise<[string, NodeJS.ProcessEnv]> => {
+      const { cmdCompanion } = await import("../src/cli.js");
+      const file = join(dir, `config-${Math.random().toString(36).slice(2)}.toml`);
+      writeFileSync(file, config);
+      const env = { ...ENV, QCR_CONFIG: file };
+      const saved = { ...process.env };
+      Object.assign(process.env, env);
+      const write = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+      try {
+        await cmdCompanion("plan");
+        return [write.mock.calls.map((c) => String(c[0])).join(""), env];
+      } finally {
+        write.mockRestore();
+        for (const k of Object.keys(env)) {
+          if (saved[k] === undefined) delete process.env[k];
+          else process.env[k] = saved[k];
+        }
       }
-    }
+    };
+
+    it("prints the plan over the install's own [companion], and runs nothing", async () => {
+      const example = readFileSync(new URL("../config.example.toml", import.meta.url), "utf8");
+      const [out, env] = await run(
+        example.replace(/^\[companion\]$/m, '[companion]\nsession = "pair"'),
+      );
+      const base = { ...COMPANION_DEFAULTS, session: "pair" };
+      expect(out).toBe(renderPlan(companionPlan(env, base)));
+      expect(out).toContain(`${TMUX_SOCKET_ENV}=${CONTAINER.tmuxDir}/pair.sock`);
+    });
+
+    it("prints `off` for an install that turned the companion off", async () => {
+      const example = readFileSync(new URL("../config.example.toml", import.meta.url), "utf8");
+      const [out] = await run(example.replace(/^\[companion\]$/m, "[companion]\nenabled = false"));
+      expect(out).toMatch(/^off /);
+      expect(out).not.toMatch(/^run /m);
+    });
   });
 });

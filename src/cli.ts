@@ -17,7 +17,7 @@ import { randomUUID } from "node:crypto";
 import { takeHandoffToken } from "@quickchatai/pi-quickreview/src/ghcred.js";
 import { isEntryModule } from "./entrymodule.js";
 import { runRefusingConfig } from "./configrefusal.js";
-import { loadConfig, sandboxRoot, type Config, type TuiConfig } from "./config.js";
+import { liveConfigPath, loadConfig, sandboxRoot, type Config, type TuiConfig } from "./config.js";
 import { daemonLoadLine } from "./eventloop.js";
 import { parseSchemaFlag } from "./schemaflag.js";
 import {
@@ -1624,9 +1624,14 @@ export async function rebuildCompanion(
 export async function cmdCompanion(sub: string | undefined): Promise<void> {
   if (sub === "plan") {
     // For the host wrapper: the docker run it makes for the containerised TUI's
-    // companion. Needs no config and runs no docker.
-    const { companionPlan, renderPlan } = await import("./tui/companionplan.js");
-    process.stdout.write(renderPlan(companionPlan(process.env)));
+    // companion, over the install's [companion] — the config the wrapper hands
+    // the TUI, handed to the planner too — so both sides name one tmux socket
+    // and a disabled companion is not started. Runs no docker. Read afresh
+    // from the located file (never a cached load), as the TUI will read it.
+    const { companionPlanText } = await import("./tui/companionplan.js");
+    const path = liveConfigPath();
+    const companion = (existsSync(path) ? loadConfig(path) : loadConfig()).companion;
+    process.stdout.write(companionPlanText(process.env, companion));
     return;
   }
   const { CompanionLifecycle, companionStateWord, realDockerRunner } =

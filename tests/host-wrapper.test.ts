@@ -1014,8 +1014,8 @@ describe("the TUI and its companion", () => {
     );
     expect(envs(tui)).toContain(`QCR_STATE_HOME=${state}/qcr/home`);
     expect(envs(tui)).toContain(`QCR_HOST_HOME=${r.home}`);
-    // the companion's ssh (rule 8: full ssh): the planner sees none of the
-    // host's files, so the wrapper names the three present sources to it — by
+    // the companion's ssh (rule 8: full ssh): the planner sees no host file
+    // but the install's config, so the wrapper names the three present sources to it — by
     // env, never by a mount — and the plan mounts them read-only
     const [plan] = r.calls(true);
     expect(mounts(plan!)).toEqual([]);
@@ -1189,6 +1189,52 @@ describe("the TUI and its companion", () => {
     expect(mounts(tui!)).toContain(
       `type=bind,src=${join(home, "config.toml")},dst=/qcr-config/config.toml,readonly`,
     );
+  });
+
+  // MUTATION: drop the config mount from the planner's `docker run` — this
+  // fails (the planner would plan over the shipped defaults, not the
+  // [companion] the TUI reads).
+  it("hands the planner the install's own config, read-only — the one file the TUI reads", () => {
+    const r = rig();
+    const cfg = join(r.home, ".config", "qcr", "default", "config.toml");
+    mkdirSync(dirname(cfg), { recursive: true });
+    writeFileSync(cfg, '[companion]\nsession = "pair"\n');
+    r.run(["tui"], { env: withCompanion });
+    const [plan] = r.calls(true);
+    expect(plan!.slice(plan!.indexOf(IMAGE))).toEqual([IMAGE, "cli", "companion", "plan"]);
+    expect(mounts(plan!)).toEqual([`type=bind,src=${cfg},dst=/qcr-config/config.toml,readonly`]);
+    expect(envs(plan!)).toContain("QCR_CONFIG=/qcr-config/config.toml");
+    // the TUI reads that same file
+    expect(mounts(tuiCall(r))).toContain(
+      `type=bind,src=${cfg},dst=/qcr-config/config.toml,readonly`,
+    );
+    // with no install config both read the baked example, and the planner mounts nothing
+    const bare = rig();
+    bare.run(["tui"], { env: withCompanion });
+    const [plan2] = bare.calls(true);
+    expect(mounts(plan2!)).toEqual([]);
+    expect(envs(plan2!)).toContain("QCR_CONFIG=/opt/qcr/config.example.toml");
+  });
+
+  // MUTATION: ignore the plan's `off` line — this fails (the companion is
+  // created although the install's config turned it off).
+  it("runs no companion when the plan says the install's config turned it off", () => {
+    const r = rig();
+    writeFileSync(
+      join(r.dir, "plan.txt"),
+      "off [companion] enabled = false in this install's config\n",
+    );
+    const out = r.run(["tui"], { env: withCompanion });
+    expect(out.status, out.stderr).toBe(0);
+    // the plan, then the TUI: no inspect, no create, no stop
+    expect(verbs(r)).toEqual(["run", "run"]);
+    expect(out.stderr).toContain("enabled = false");
+    expect(out.stderr).not.toContain("could not be started");
+    const tui = tuiCall(r);
+    expect(envs(tui)).not.toContain("QCR_TUI_COMPANION=tmux-socket");
+    expect(mounts(tui).join("\n")).not.toContain(TMUX_VOLUME);
+    // the TUI keeps its own state volume as the state home, as with --no-companion
+    expect(envs(tui)).toContain("QCR_STATE_HOME=/opt/qcr/state/home");
   });
 
   it("has no secrets, config home or ssh dir in what the companion is run with", () => {

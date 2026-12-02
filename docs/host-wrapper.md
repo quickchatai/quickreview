@@ -76,8 +76,13 @@ and the two containers meet in a named volume.
    own pi home volume `qcr-companion-pihome`, so it never adopts or recreates a
    clone-route companion on the same machine. It has no ssh agent, no `~/.ssh`
    and no `docker.sock` (the companion boundary), and no memory (the sidecar is opt-in on a
-   laptop). Its tmux server listens on `/run/qcr-tmux/companion.sock`, inside
-   the `qcr-tui-companion-tmux` volume.
+   laptop). Its tmux server listens on `/run/qcr-tmux/<session>.sock` (the
+   shipped session is `companion`), inside the `qcr-tui-companion-tmux` volume.
+   The planner is handed the install's own `config.toml`, read-only — the one
+   file the TUI container reads, never the config home — so it plans the
+   `[companion]` the TUI will drive: the same session socket and pinned model.
+   An install whose `[companion] enabled = false` gets one `off` line instead
+   of a plan, and the wrapper starts no companion.
 2. **The TUI container.** It mounts that volume and drives the companion with
    `tmux -S <socket>` where the clone route runs `docker exec`
    (`src/tui/tmuxsocket.ts`; a `sh -c` script goes through `tmux run-shell`, so
