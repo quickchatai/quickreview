@@ -311,6 +311,10 @@ describe("the offer", () => {
     expect(at("-60")).toBe(5);
     expect(at("90")).toBe(2);
     expect(pollMinutes(null)).toBe(5);
+    // A quoted value is a string to the daemon, which then runs the default:
+    // the line must not read it as a number. MUTATION: Number() the string again.
+    expect(at('"600"')).toBe(5);
+    expect(at("'90'")).toBe(5);
   });
 
   it("every option states what it costs, not only what it gives", () => {
