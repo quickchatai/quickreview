@@ -2,7 +2,7 @@
 // number opens the board with that PR selected.
 import { dirname, join } from "node:path";
 import { liveConfigPath, loadConfig, sandboxRoot, type Config } from "../config.js";
-import { operatorStateDir } from "../homes.js";
+import { operatorStateDir, stackRoot } from "../homes.js";
 import type { TuiDriver } from "./actions.js";
 import { App } from "./app.js";
 import { deployHost, powerActionFor, type DeployState } from "./deploytab.js";
@@ -135,6 +135,39 @@ export function tuiHelpMarker(
   env: Parameters<typeof operatorStateDir>[1] = process.env,
 ): string {
   return join(operatorStateDir(root, env), "tui-help-shown");
+}
+
+/**
+ * Where the TUI keeps state of its own — the change register, the deploy
+ * ceremony journal and run logs, the evidence sweep's progress, the
+ * companion's rollover and alert-policy files: the operator state dir, as for the key-map marker
+ * (`tuiHelpMarker`). `<root>/state` for a checkout and the image, where it
+ * always was; the state home for an installed package, never inside a
+ * package that a root-owned prefix refuses to write and an update replaces
+ * (which is also why nothing written there before can be read back: the
+ * update that brings this code replaced that directory).
+ *
+ * The onboarding wizard's first-run marker is the wizard's, not the TUI's:
+ * it is read where the wizard writes it (src/onboard/engine.ts
+ * `firstRunMarkerPath`), under the compose stack's state (`stackRoot`) — the
+ * checkout itself unless `QCR_ROOT` names another, the state home's `stack/`
+ * for an installed package.
+ */
+export function tuiStatePaths(
+  root: string = sandboxRoot(),
+  env: Parameters<typeof operatorStateDir>[1] = process.env,
+): { stateDir: string; companionDir: string; firstRunMarker: string } {
+  const stateDir = operatorStateDir(root, env);
+  return {
+    stateDir,
+    companionDir: join(stateDir, "companion"),
+    firstRunMarker: join(
+      stackRoot(env as Readonly<Record<string, string | undefined>>, root),
+      "state",
+      "companion",
+      "first-run.json",
+    ),
+  };
 }
 
 /** Flags the TUI owns; everything else is the (optional) deep-link target. */
@@ -596,8 +629,13 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
       app.resume();
     }
   };
+  // The TUI's own state files: the operator state dir (tuiStatePaths).
+  const tuiState = tuiStatePaths();
   const { DurableDeployProcess } = await import("./deploy-process.js");
-  const durableDeploy = new DurableDeployProcess(sandboxRoot());
+  const durableDeploy = new DurableDeployProcess(
+    sandboxRoot(),
+    join(tuiState.stateDir, "tui-deploy-runs"),
+  );
   // The release goes to the VM this TUI reads and the tab drained; with none
   // to name (the tab refuses first) the runner refuses rather than guess.
   app.hooks.deployRun = (theApp, runId, version, onData, onExit) =>
@@ -874,7 +912,7 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
     issueLabel: full.github.issue_label,
     eod: { time: full.eod.time, timezone: full.eod.timezone },
     changes: new ChangeLog(
-      new ChangeRegisterStore(join(sandboxRoot(), "state", "changes")),
+      new ChangeRegisterStore(join(tuiState.stateDir, "changes")),
       localRunner,
     ),
     ...(projection
@@ -916,7 +954,7 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
     // The journal is the polled daemon's own: another TUI on this checkout
     // aimed at another daemon (another install, another VM) keeps its own,
     // and neither restores, clears or overwrites the other's.
-    new FileDeployCeremonyStore(join(sandboxRoot(), "state"), deployTargetId(cfg)),
+    new FileDeployCeremonyStore(tuiState.stateDir, deployTargetId(cfg)),
   );
   const { installMetricsHooks, localHeadProbe } = await import("./metricstab.js");
   // The metrics OPERATIONS card answers "deploy needed?" through the same
@@ -1017,7 +1055,7 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
     sessionDir: full.pi.session_dir,
     timeoutMs: Math.max(5, cfg.evidence_timeout_s) * 1000,
     whyIntervalMs: evidenceWhyIntervalMs(cfg),
-    progress: new SweepProgressFile(join(sandboxRoot(), "state", SWEEP_PROGRESS_FILE)),
+    progress: new SweepProgressFile(join(tuiState.stateDir, SWEEP_PROGRESS_FILE)),
     onNotice: (text) => app.notice(text),
   });
   chainOnPoll(app, (a) => {
@@ -1255,7 +1293,7 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
       const { CompanionRollover } = await import("./rollover.js");
       const { latestDigestHeadline } = await import("../digest.js");
       const rollover = new CompanionRollover(full.companion, companionDocker, {
-        statePath: join(companionStateDir, "rollover.json"),
+        statePath: join(tuiState.companionDir, "rollover.json"),
         policyStatePath,
         templatePath: join(sandboxRoot(), "prompts", "companion-day-open.md"),
         injectDir: companion.hostInjectDir(),
@@ -1265,7 +1303,7 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
         // The first-run interview — the marker path is the setup wizard's
         // contract; the template makes it work without the wizard too.
         firstRunTemplatePath: join(sandboxRoot(), "prompts", "companion-first-run.md"),
-        firstRunMarkerPath: join(companionStateDir, "first-run.json"),
+        firstRunMarkerPath: tuiState.firstRunMarker,
         // The native companion reads what the rollover delivers on the host:
         // its container paths are rewritten to the host's.
         hostText: (text) => companion.hostText?.(text) ?? text,
@@ -1318,8 +1356,7 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
       app.repaint();
     }
   };
-  const companionStateDir = join(sandboxRoot(), "state", "companion");
-  const policyStatePath = join(companionStateDir, "alert-policy.json");
+  const policyStatePath = join(tuiState.companionDir, "alert-policy.json");
 
   // Boot and retry share ONE start: the channels below are wired after the
   // first start that leaves the companion up, whichever path that was.

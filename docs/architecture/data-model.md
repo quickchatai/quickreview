@@ -249,6 +249,15 @@ losing the review record, except `state.db` itself.
 | `state/tui-evidence-sweep.json`                                                                                            | JSON                                                       | `SweepProgressFile` (`src/tui/evidence.ts`)                                    | the evidence sweep's per-PR progress: the signature each PR was last cleanly reconciled at and whether the store then held its evidence (`{sig, stored}`), and the evidence store it describes; written temp + rename. Unreadable or another store's ⇒ treated as empty, with a notice                                                                                                                                                            |
 | `state/tsc-watch.log`                                                                                                      | text                                                       | `npm run dev`                                                                  | the TypeScript watcher's output, kept off-screen so a stray compiler line cannot corrupt the alt-screen frame                                                                                                                                                                                                                                                                                                                                     |
 
+The TUI's own files in this table — `state/changes/`, `state/tui-deploy-runs/`,
+the deploy ceremony journal, `state/tui-help-shown`, `state/tui-evidence-sweep.json`,
+and `state/companion/rollover.json` and `alert-policy.json` — are in the
+operator state dir (`tuiStatePaths` and `tuiHelpMarker`, src/tui/index.ts):
+`<root>/state` for a checkout and the image, the state home for a
+package-manager install, never inside the package. The onboarding first-run
+marker `state/companion/first-run.json` is the wizard's, and the TUI reads it
+where the wizard writes it: under the compose stack's `state/` (`stackRoot`).
+
 ---
 
 ## 4. The JSON contracts

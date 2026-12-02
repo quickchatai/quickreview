@@ -1,8 +1,10 @@
 import { EventEmitter } from "node:events";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { stateHome } from "../src/homes.js";
-import { tuiHelpMarker } from "../src/tui/index.js";
+import { stackRoot, stateHome } from "../src/homes.js";
+import { firstRunMarkerPath } from "../src/onboard/engine.js";
+import { tuiHelpMarker, tuiStatePaths } from "../src/tui/index.js";
 import { TUI_DEFAULTS } from "../src/config.js";
 import { App } from "../src/tui/app.js";
 import {
@@ -983,6 +985,49 @@ describe("the first-launch key map", () => {
     expect(tuiHelpMarker("/src/checkout", env)).toBe(
       join("/src/checkout", "state", "tui-help-shown"),
     );
+  });
+});
+
+// The TUI's own state files — the change register, the deploy ceremony
+// journal and run logs, the evidence sweep's progress, the companion's rollover and
+// alert-policy files — follow the key-map marker into the operator state
+// dir: unchanged for a checkout and the image, the state home for an
+// installed package, whose own directory a root-owned prefix refuses and an
+// update replaces. The onboarding wizard's first-run marker is the wizard's,
+// read where the wizard writes it: under the compose stack's state.
+describe("the TUI's own state", () => {
+  const env = { HOME: "/h", XDG_STATE_HOME: "/h/st" };
+  const global = "/usr/lib/node_modules/@quickchatai/quickreview";
+
+  it("lives in the state home for an installed package, and in <root>/state for a checkout", () => {
+    const pkg = tuiStatePaths(global, env);
+    expect(pkg.stateDir).toBe(stateHome(env));
+    expect(pkg.companionDir).toBe(join(stateHome(env), "companion"));
+    for (const p of Object.values(pkg)) expect(p.startsWith(global), p).toBe(false);
+    expect(pkg.firstRunMarker).toBe(firstRunMarkerPath(join(stackRoot(env, global), "state")));
+    expect(tuiStatePaths("/src/checkout", env)).toEqual({
+      stateDir: join("/src/checkout", "state"),
+      companionDir: join("/src/checkout", "state", "companion"),
+      firstRunMarker: firstRunMarkerPath(join("/src/checkout", "state")),
+    });
+  });
+
+  // MUTATION: build any of them as `join(sandboxRoot(), "state", …)` again in
+  // src/tui/index.ts, or give DurableDeployProcess no state dir of its own
+  // (its default is `<root>/state`) — an installed package writes inside
+  // itself, red.
+  it("every writer in the TUI's wiring takes its path from there", () => {
+    const src = readFileSync(join(process.cwd(), "src", "tui", "index.ts"), "utf8");
+    expect(src).not.toMatch(/join\(sandboxRoot\(\),\s*"state"/);
+    expect(src).toMatch(/new ChangeRegisterStore\(join\(tuiState\.stateDir, "changes"\)\)/);
+    expect(src).toMatch(
+      /new DurableDeployProcess\(\s*sandboxRoot\(\),\s*join\(tuiState\.stateDir, "tui-deploy-runs"\),?\s*\)/,
+    );
+    expect(src).toMatch(/new FileDeployCeremonyStore\(tuiState\.stateDir, deployTargetId\(cfg\)\)/);
+    expect(src).toMatch(/new SweepProgressFile\(join\(tuiState\.stateDir, SWEEP_PROGRESS_FILE\)\)/);
+    expect(src).toMatch(/statePath: join\(tuiState\.companionDir, "rollover\.json"\)/);
+    expect(src).toMatch(/policyStatePath = join\(tuiState\.companionDir, "alert-policy\.json"\)/);
+    expect(src).toMatch(/firstRunMarkerPath: tuiState\.firstRunMarker/);
   });
 });
 
