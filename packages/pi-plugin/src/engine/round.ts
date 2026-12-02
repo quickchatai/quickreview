@@ -323,10 +323,11 @@ export function prepareRound(
         ...i.security,
       });
     // An earlier attempt's task files never leak into this one: launch_plan
-    // launches every task file the dir holds. The post-discovery rows' task
-    // files (`tasks-post`, written among the extra files) go with them.
-    rmSync(join(outDir, "tasks"), { recursive: true, force: true });
-    rmSync(join(outDir, "tasks-post"), { recursive: true, force: true });
+    // launches every task file the dir holds. The optional, sweep and
+    // post-discovery rows' task files (written among the extra files) go
+    // with them: every dir the round sanctions for launch_plan.
+    for (const dir of ["tasks", "tasks-optional", "tasks-sweep", "tasks-post"])
+      rmSync(join(outDir, dir), { recursive: true, force: true });
     rmSync(join(outDir, CONTEXT_PACK_FILE), { force: true });
     for (const f of rendered.extraFiles ?? []) {
       mkdirSync(dirname(f.path), { recursive: true });
