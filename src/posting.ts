@@ -493,7 +493,7 @@ export function renderBody(
 
 export interface SubmitDeps {
   adapter: Pick<GitHubAdapter, "createReview">;
-  store: Pick<StateStore, "registerBotComment" | "logEvent">;
+  store: Pick<StateStore, "registerGatedBotComment" | "logEvent">;
 }
 
 export interface SubmitResult {
@@ -550,11 +550,11 @@ export async function submitReview(
   const res = result.response as
     { id?: number; state?: unknown; comments?: Array<{ id?: number }> } | undefined;
   if (typeof res?.id === "number") {
-    deps.store.registerBotComment(res.id, pr, "review", roundNo ?? null);
+    deps.store.registerGatedBotComment(res.id, pr, "review", roundNo ?? null);
   }
   for (const c of res?.comments ?? []) {
     if (typeof c?.id === "number") {
-      deps.store.registerBotComment(c.id, pr, "review_comment", roundNo ?? null);
+      deps.store.registerGatedBotComment(c.id, pr, "review_comment", roundNo ?? null);
       registered.push(c.id);
     }
   }

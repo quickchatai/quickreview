@@ -62,8 +62,11 @@
 // A replay READS. It checks out a tree and reads it; it runs no tests, no
 // migrations and no application code, exactly as a review round does not. The
 // git commands here are the same read-only set `worktrees.ts` uses (fetch,
-// cat-file, worktree add/remove, merge-base, diff) and nothing pushes: the
+// cat-file, worktree add/remove, merge-base, diff), under the same pins
+// (`DAEMON_GIT_PINS`: no hook, no fsmonitor, no `ext::`), so the clone a case
+// is checked out of runs nothing of its own; and nothing pushes: the
 // upstream repo is only ever fetched from.
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { githubCloneDir, type Config } from "./config.js";
@@ -81,8 +84,10 @@ import { findStyleGuide } from "@quickchatai/pi-quickreview/src/styleguide.js";
 // Type-only, erased at build: `buildPassPlan` takes the file list shape the
 // files API returns, and this module builds one out of a local `git diff`.
 import type { PrFileEntry } from "./github.js";
+import { ENGINE_VOCAB } from "@quickchatai/pi-quickreview/src/launchvocab.js";
 import { renderPassPlan } from "@quickchatai/pi-quickreview/src/templates.js";
 import type { ExecFn } from "./tmux.js";
+import { pinnedGitEnv } from "./worktrees.js";
 import type { PassPlanEntry } from "@quickchatai/pi-quickreview/src/types.js";
 import { parseUnifiedDiff } from "@quickchatai/pi-quickreview/src/unifieddiff.js";
 import {
@@ -304,14 +309,20 @@ export function replayOrder(a: ReplayOrderArgs): string {
       : `Diff base: \`${a.baseSha}\` — \`git diff ${a.baseSha} ${a.c.headSha}\` is this PR's change (${a.changedFiles} file(s)).`,
   );
   L.push("");
+  // The replay session's pi loads the lens tools (`extensions/cli/lens.ts`,
+  // `nodeReplayIo`), not the retired `subagent`: the order names the tools it has.
   L.push(
-    "Run these lens passes as subagents against that tree, exactly as a review round would — each row's subagent, over its row's files when it names some:",
+    `Run these lens passes against that tree with the \`${ENGINE_VOCAB.lens}\` tool, exactly as a review round would — each row's lens, over its row's files when it names some:`,
   );
   L.push("");
   // `sweep`: a replay carries no prior findings, so the split note says
   // nothing about where one goes.
   L.push(
-    renderPassPlan(a.plan, a.unswept ?? [], { sweep: true, behaviourUnread: a.behaviourUnread }),
+    renderPassPlan(a.plan, a.unswept ?? [], {
+      sweep: true,
+      behaviourUnread: a.behaviourUnread,
+      vocab: ENGINE_VOCAB,
+    }),
   );
   L.push("");
   L.push("Then write the surviving findings — the ones that would actually have been posted — to:");
@@ -359,14 +370,25 @@ export class ScratchReplay {
     };
   }
 
-  /** Per RUN as well as per PR: two `qcr regression` invocations over one
-   * case set must not clear each other's findings or remove each other's tree. */
-  caseDir(pr: number): string {
-    return join(this.o.scratchRoot, `run-${this.o.runId}`, `pr-${pr}`);
+  /** Per RUN and per CASE: two `qcr regression` invocations over one case set
+   * must not clear each other's findings or remove each other's tree, and a
+   * case is one review, so two reviews of one PR (two reviewers, or one
+   * reviewer twice) keep their own order and findings for the audit. Under
+   * the PR's own directory, keyed by the case's id and a short hash of what
+   * tells two reviews apart. */
+  caseDir(c: Pick<RegressionCase, "pr" | "id" | "reviewer" | "submittedAt" | "headSha">): string {
+    const hash = createHash("sha256")
+      .update(JSON.stringify([c.id, c.reviewer, c.submittedAt, c.headSha]))
+      .digest("hex")
+      .slice(0, 10);
+    const slug = String(c.id)
+      .replace(/[^A-Za-z0-9._-]+/g, "_")
+      .slice(0, 80);
+    return join(this.o.scratchRoot, `run-${this.o.runId}`, `pr-${c.pr}`, `case-${slug}-${hash}`);
   }
 
-  treePath(pr: number): string {
-    return join(this.caseDir(pr), "tree");
+  treePath(c: Parameters<ScratchReplay["caseDir"]>[0]): string {
+    return join(this.caseDir(c), "tree");
   }
 
   sessionName(pr: number): string {
@@ -437,7 +459,7 @@ export class ScratchReplay {
           `Replaying a different tree than the human reviewed would score the reviewer against a diff nobody ever saw.`,
       );
     }
-    const tree = this.treePath(c.pr);
+    const tree = this.treePath(c);
     io.mkdirp(dirname(tree));
     await this.git(["worktree", "remove", "--force", tree], baseClone);
     const added = await this.git(["worktree", "add", "--detach", tree, c.headSha], baseClone);
@@ -488,7 +510,7 @@ export class ScratchReplay {
       // A session that is already gone is the outcome we wanted.
     }
     try {
-      await this.git(["worktree", "remove", "--force", this.treePath(c.pr)], this.o.baseClone);
+      await this.git(["worktree", "remove", "--force", this.treePath(c)], this.o.baseClone);
     } catch {
       // Leaving a scratch tree behind costs disk and nothing else; the order
       // and the findings file stay on purpose, so a run can be audited.
@@ -503,7 +525,7 @@ export class ScratchReplay {
     assertReplaySafe([c], this.o.gate);
     this.ensureLayout();
     const { io, log } = this.o;
-    const dir = this.caseDir(c.pr);
+    const dir = this.caseDir(c);
     io.mkdirp(dir);
     const findingsPath = join(dir, FINDINGS_FILE);
     io.rm(findingsPath);
@@ -650,7 +672,12 @@ export async function nodeReplayIo(opts: {
     tmux: new Tmux({ exec: run }),
   });
   return {
-    exec: (bin, args, o) => run(bin, args, o),
+    // Every git the replay runs carries the daemon's pins (worktrees.ts
+    // `DAEMON_GIT_PINS`), whatever runner it was handed: `worktree add` runs
+    // the clone's post-checkout hook, and a fetch or diff its fsmonitor, as
+    // the CLI user, before any guarded session exists.
+    exec: (bin, args, o) =>
+      run(bin, args, bin === "git" ? { ...o, env: pinnedGitEnv(process.env) } : o),
     spawnSession: async (name, prompt, model) => {
       // Layer 4: under QCR_REPLAY the exec guard sanctions no sandbox script.
       await mgr.spawnSession(name, prompt, model, { QCR_REPLAY: "1" });
@@ -758,17 +785,19 @@ export interface RegressionCliDeps {
   gate: ReplayGate;
   /** Build the replay. Async so the caller can probe for pi/tmux first and
    * throw `ReplayUnavailable` with a useful message. `log` is where the
-   * replay's progress goes (`runRegressionCli` picks it). */
+   * replay's own progress goes: stdout, or stderr under `--json`
+   * (`runRegressionCli` picks it). */
   makeReplay: (
     gate: ReplayGate,
     log: (line: string) => void,
   ) => Promise<(c: RegressionCase) => Promise<SandboxFinding[]>>;
   reportPath: (ranAt: string) => string;
   writeReport: (path: string, body: string) => void;
-  /** stdout: the result — and, without --json, progress and refusals too. */
+  /** stdout: the run's answer — and, without `--json`, progress and refusals
+   * too. Under `--json` it carries the one JSON document and nothing else. */
   log: (line: string) => void;
-  /** stderr: under --json, progress and refusals, so stdout carries the one
-   * JSON document. */
+  /** stderr: under `--json`, every line that is not the JSON document — the
+   * replay's progress, a refusal, an unavailable replay. */
   logErr: (line: string) => void;
   run?: typeof runRegression;
 }
@@ -801,6 +830,8 @@ export async function runRegressionCli(
   args: RegressionArgs,
   deps: RegressionCliDeps,
 ): Promise<number> {
+  // A consumer parses stdout under --json: one document, so every other line
+  // goes to stderr.
   const note = args.json ? deps.logErr : deps.log;
   if (args.setPath === undefined) {
     note(NO_DEFAULT_SET);

@@ -31,6 +31,7 @@ import {
   type SandboxFinding,
 } from "../src/regression.js";
 import { isSandboxSession, prOfSession } from "../src/sessions.js";
+import { DAEMON_GIT_PINS } from "../src/worktrees.js";
 import {
   FINDINGS_FILE,
   ReplayUnavailable,
@@ -126,7 +127,7 @@ function fakeIo(
       // The session "answers" the moment it is spawned, if it answers at all.
       if (opts.answer !== undefined)
         files.set(
-          join(SCRATCH, "run-t1", `pr-${set.cases[0]!.pr}`, FINDINGS_FILE),
+          join(replayer(io).caseDir(set.cases[0]!), FINDINGS_FILE),
           JSON.stringify(opts.answer),
         );
     },
@@ -175,6 +176,10 @@ function replayer(
 
 // Clone availability comes from the injected I/O, never this checkout.
 const REPO = "/fake/reviewed-clone";
+
+/** The order a replay wrote for a case (the first one by default). */
+const orderOf = (io: FakeIo, kase: RegressionCase = set.cases[0]!): string =>
+  io.files.get(join(replayer(io).caseDir(kase), "order.md"))!;
 
 /** The module's source with every comment removed. The bans below are about
  * what the CODE can do; the header prose has to be free to NAME the things it
@@ -323,10 +328,10 @@ describe("one case, end to end", () => {
     const io = fakeIo({ answer: { findings: [] } });
     const r = replayer(io, { baseClone: REPO });
     await r.replay(c());
-    expect(r.treePath(c().pr)).toContain("state/regression");
-    expect(r.treePath(c().pr)).not.toContain("/wt/");
+    expect(r.treePath(c())).toContain("state/regression");
+    expect(r.treePath(c())).not.toContain("/wt/");
     expect(
-      io.calls.some((k) => k === `git worktree add --detach ${r.treePath(c().pr)} ${c().headSha}`),
+      io.calls.some((k) => k === `git worktree add --detach ${r.treePath(c())} ${c().headSha}`),
     ).toBe(true);
   });
 
@@ -355,7 +360,7 @@ describe("one case, end to end", () => {
       ],
     });
     await replayer(io, { baseClone: REPO }).replay(c());
-    const order = io.files.get(join(SCRATCH, "run-t1", `pr-${c().pr}`, "order.md"))!;
+    const order = orderOf(io);
     const inputs = io.planningInputs("tree");
     const plan = buildPassPlan(
       cfg,
@@ -374,7 +379,7 @@ describe("one case, end to end", () => {
   it("marks the diff degraded when the recorded head is already merged into today's base", async () => {
     const io = fakeIo({ answer: { findings: [] }, mergeBase: c().headSha, diff: "" });
     await replayer(io, { baseClone: REPO }).replay(c());
-    const order = io.files.get(join(SCRATCH, "run-t1", `pr-${c().pr}`, "order.md"))!;
+    const order = orderOf(io);
     expect(order).toContain("could not be resolved");
     expect(order).not.toContain("0 file(s)");
   });
@@ -384,11 +389,24 @@ describe("one case, end to end", () => {
   it("hands the session each plan row's agent variant", async () => {
     const io = fakeIo({ answer: { findings: [] } });
     await replayer(io, { baseClone: REPO }).replay(c());
-    const order = io.files.get(join(SCRATCH, "run-t1", `pr-${c().pr}`, "order.md"))!;
+    const order = orderOf(io);
     const plan = buildPassPlan(cfg, parseUnifiedDiff(HANDLER_DIFF)).pass_plan;
     expect(plan.length).toBeGreaterThan(0);
     for (const row of plan) expect(order).toContain(`\`${row.agent}\``);
     expect(order).toContain("1 file(s)");
+  });
+
+  // The replay session loads the lens tools (`extensions/cli/lens.ts`), and
+  // pi's native `subagent` is retired: an order naming it sends the session
+  // looking for a tool it does not have.
+  // MUTATION: drop `vocab: ENGINE_VOCAB` from replayOrder's renderPassPlan — this fails.
+  it("names the lens tool the replay session loads, never the retired subagent", async () => {
+    const io = fakeIo({ answer: { findings: [] } });
+    await replayer(io, { baseClone: REPO }).replay(c());
+    const order = orderOf(io);
+    expect(order).toContain("| lens | lens to call |");
+    expect(order).toContain("`lens`");
+    expect(order).not.toMatch(/subagent/i);
   });
 
   // Lens selection reads each file's status and hunks: an added code file is
@@ -406,7 +424,7 @@ describe("one case, end to end", () => {
     ].join("\n");
     const io = fakeIo({ answer: { findings: [] }, diff: added });
     await replayer(io, { baseClone: REPO }).replay(c());
-    const order = io.files.get(join(SCRATCH, "run-t1", `pr-${c().pr}`, "order.md"))!;
+    const order = orderOf(io);
     expect(order).toContain("pass-placement");
   });
 
@@ -447,7 +465,7 @@ describe("one case, end to end", () => {
   });
 
   it("reads a path written under the scratch tree as the repo file it names", async () => {
-    const tree = join(SCRATCH, "run-t1", `pr-${set.cases[0]!.pr}`, "tree");
+    const tree = replayer(fakeIo()).treePath(c());
     const io = fakeIo({
       answer: [{ path: `${tree}/app/handler.py`, line: 42, text: "token may be None" }],
     });
@@ -519,9 +537,66 @@ describe("selfscan2: replay harness faults and isolation", () => {
   it("two runs never share a case's tree, order or findings file", () => {
     const a = replayer(fakeIo(), { runId: "a" });
     const b = replayer(fakeIo(), { runId: "b" });
-    expect(a.caseDir(c().pr)).not.toBe(b.caseDir(c().pr));
-    expect(a.treePath(c().pr)).not.toBe(b.treePath(c().pr));
-    expect(a.caseDir(c().pr).startsWith(`${SCRATCH}/`)).toBe(true);
+    expect(a.caseDir(c())).not.toBe(b.caseDir(c()));
+    expect(a.treePath(c())).not.toBe(b.treePath(c()));
+    expect(a.caseDir(c()).startsWith(`${SCRATCH}/`)).toBe(true);
+  });
+
+  // A case is one review, and two reviewers (or one reviewer twice) can each
+  // review the same PR: keyed by the PR alone, the second case cleared the
+  // first's findings and overwrote its order, which the run keeps for audit.
+  // MUTATION: key caseDir by the PR alone again — this fails.
+  it("two reviews of one PR each keep their own order and findings for the audit", async () => {
+    const first = c();
+    const second: RegressionCase = { ...first, id: `${first.id}-again`, reviewer: "another" };
+    const twice: RegressionCase = { ...first, submittedAt: "2026-01-02T00:00:00Z" };
+    const io = fakeIo();
+    // Each session answers into the findings file its own order names.
+    io.injectOrder = async (_name, body) => {
+      const path = /`([^`]+\/findings\.json)`/.exec(body)![1]!;
+      io.files.set(path, JSON.stringify({ findings: [{ path: "a.py", text: path }] }));
+    };
+    const r = replayer(io, { baseClone: REPO });
+    for (const kase of [first, second, twice]) await r.replay(kase);
+    const dirs = [first, second, twice].map((kase) => r.caseDir(kase));
+    expect(new Set(dirs).size).toBe(3);
+    for (const dir of dirs) {
+      expect(io.files.has(join(dir, FINDINGS_FILE)), dir).toBe(true);
+      expect(io.files.has(join(dir, "order.md")), dir).toBe(true);
+      expect(dir.startsWith(join(SCRATCH, "run-t1", `pr-${first.pr}`))).toBe(true);
+    }
+  });
+
+  // `git worktree add` runs the clone's post-checkout hook, and a fetch or a
+  // diff can reach its fsmonitor: the replay is read-only, so every git it
+  // starts carries the daemon's pins, whatever runner it was handed.
+  // MUTATION: pass the caller's opts to git unchanged in nodeReplayIo's exec — this fails.
+  it("runs every git with the daemon's git pins, through any runner", async () => {
+    const base = mkdtempSync(join(tmpdir(), "qcr-replay-pins-"));
+    try {
+      const seen: Array<{ cmd: string; env: NodeJS.ProcessEnv | undefined }> = [];
+      const io = await nodeReplayIo({
+        cfg,
+        sandboxRoot: join(base, "sandbox"),
+        scratchRoot: join(base, "scratch"),
+        exec: async (cmd, _args, o) => {
+          seen.push({ cmd, env: o?.env });
+          return { code: 0, stdout: "", stderr: "" };
+        },
+      });
+      await io.exec("git", ["worktree", "add", "--detach", "/x", "abc"], { cwd: "/clone" });
+      await io.exec("git", ["fetch", "--force", "origin"], { cwd: "/clone" });
+      expect(seen.map((s) => s.cmd)).toEqual(["git", "git"]);
+      for (const { env } of seen) {
+        expect(env?.GIT_CONFIG_COUNT).toBe(String(DAEMON_GIT_PINS.length));
+        DAEMON_GIT_PINS.forEach(([k, v], i) => {
+          expect(env?.[`GIT_CONFIG_KEY_${i}`]).toBe(k);
+          expect(env?.[`GIT_CONFIG_VALUE_${i}`]).toBe(v);
+        });
+      }
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
   });
 
   it("the replay's pi loads no memory extension and runs with QCR_REPLAY=1", async () => {
@@ -754,6 +829,9 @@ describe("qcr regression", () => {
           return async () => [];
         },
         log: (l: string) => plain.push(l),
+        logErr: () => {
+          throw new Error("nothing goes to stderr without --json");
+        },
       }) as never,
     );
     expect(plain[0]).toBe("replay: building the scratch tree");
@@ -780,6 +858,47 @@ describe("qcr regression", () => {
         {},
       ),
     ).toBe(`/home/u/.local/state/qcr/reports/${file}`);
+  });
+
+  // A consumer parses stdout: with --json it carries the one JSON document and
+  // nothing else, and every progress or refusal line goes to stderr.
+  // MUTATION: hand makeReplay deps.log as its progress channel under --json — this fails.
+  it("--json writes one JSON document on stdout and every progress line on stderr", async () => {
+    const out: string[] = [];
+    const err: string[] = [];
+    const code = await runRegressionCli(
+      parseRegressionArgs([...SET, "--limit", "1"], true),
+      baseDeps({
+        makeReplay: async (g: typeof DRY, progress: (line: string) => void) =>
+          replayer(fakeIo({ answer: { findings: [{ path: "a.py", text: "x" }] } }), {
+            gate: g,
+            baseClone: REPO,
+            log: progress,
+          }).replay,
+        log: (l: string) => out.push(l),
+        logErr: (l: string) => err.push(l),
+      }) as never,
+    );
+    expect(code).toBe(0);
+    expect(out).toHaveLength(1);
+    expect(JSON.parse(out[0]!)).toMatchObject({ cases: 1 });
+    expect(err.join("\n")).toContain("produced 1 finding(s)");
+
+    // A refusal under --json is a stderr line and an exit code, never stdout.
+    out.length = 0;
+    err.length = 0;
+    expect(
+      await runRegressionCli(
+        parseRegressionArgs(SET, true),
+        baseDeps({
+          gate: LIVE,
+          log: (l: string) => out.push(l),
+          logErr: (l: string) => err.push(l),
+        }) as never,
+      ),
+    ).toBe(2);
+    expect(out).toEqual([]);
+    expect(err.join("\n")).toContain("refused");
   });
 
   it("hands runRegression the same gate it asserted against", async () => {
@@ -812,7 +931,7 @@ it("carries behaviour-delta omissions from the replay planner to the injected or
   const planned = buildPassPlan(config, parseUnifiedDiff(diff));
   expect(planned.behaviour_unread).toHaveLength(1);
   await replayer(io, { cfg: config, baseClone: REPO }).replay(set.cases[0]!);
-  const order = io.files.get(join(SCRATCH, "run-t1", `pr-${set.cases[0]!.pr}`, "order.md"))!;
+  const order = orderOf(io);
   expect(order).toContain("Base behaviour not compared");
   expect(order).toContain(planned.behaviour_unread![0]!);
 });

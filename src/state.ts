@@ -2017,6 +2017,10 @@ export class StateStore {
     ])
       this.addColumn(ddl);
     this.migrateBotCommentNamespaces();
+    // How a registered bot comment is known (`registerGatedBotComment`): 1 the
+    // gate posted it, 0 only its author is known, NULL registered before this
+    // was recorded. After the namespace rebuild, which copies named columns.
+    this.addColumn("ALTER TABLE bot_comments ADD COLUMN gated INTEGER");
     this.db.exec("CREATE INDEX IF NOT EXISTS bot_comments_id ON bot_comments(comment_id)");
     this.migrateRecheckReceipts();
     this.migrateDrainHold();
@@ -4561,12 +4565,18 @@ export class StateStore {
    * per-review ledger, read as a trace by the ungated-review audit.
    * Scoped per PR (unlike `importedReviewIds`) because the audit asks a
    * per-PR question and a global set would let one PR's row vouch for another. */
-  /** Every inline review-comment id the daemon registered as its own on this PR
-   * (`bot_comments`, kind `review_comment`): an issue comment may share the
-   * number and is a different comment. */
-  botCommentIds(pr: number): Set<number> {
+  /** Every inline review-comment id the gate posted on this PR
+   * (`bot_comments`, kind `review_comment`, `registerGatedBotComment`): an
+   * issue comment may share the number and is a different comment, and a
+   * comment known only by its author (`registerBotComment`) is not the gate's.
+   * A row registered before that was recorded (`gated` NULL) counts, as every
+   * registration did then. */
+  gatedCommentIds(pr: number): Set<number> {
     const rows = this.db
-      .prepare("SELECT comment_id AS id FROM bot_comments WHERE pr = ? AND kind = 'review_comment'")
+      .prepare(
+        `SELECT comment_id AS id FROM bot_comments
+          WHERE pr = ? AND kind = 'review_comment' AND (gated IS NULL OR gated = 1)`,
+      )
       .all(pr) as Array<{ id: number }>;
     return new Set(rows.map((r) => r.id));
   }
@@ -4606,6 +4616,35 @@ export class StateStore {
         )
         .get(pr, commandId) as { n: number }
     ).n;
+  }
+
+  /**
+   * Whether the daemon's post route sent a review the session asked for as
+   * `event` at `headSha` on `pr`, at or after `sinceIso` (null: any time): an
+   * `ipc_post` audit row (src/postops.ts `audit`) whose outcome says it is on
+   * GitHub, or, in a dry-run install, that the gate recorded it. The event is
+   * the one asked for, so a change request guard 1 softened to a COMMENT
+   * still counts as a change request. A refusal, a failure, a deferral and a
+   * post answered by an earlier receipt write no such row.
+   */
+  reviewPostLanded(
+    pr: number,
+    q: { event: string; head_sha: string; since: string | null },
+  ): boolean {
+    return (
+      this.db
+        .prepare(
+          `SELECT 1 FROM events
+            WHERE kind = 'ipc_post' AND pr = ? AND json_valid(payload)
+              AND json_extract(payload, '$.outcome') IN
+                ('posted', 'posted-from-marker', 'posted-unconfirmed', 'dryrun')
+              AND json_extract(payload, '$.event') = ?
+              AND lower(json_extract(payload, '$.head_sha')) = lower(?)
+              AND (? IS NULL OR ts >= ?)
+            LIMIT 1`,
+        )
+        .get(pr, q.event, q.head_sha, q.since, q.since) !== undefined
+    );
   }
 
   /** Lowest round_no on a PR (null when it has no rounds) — the importer
@@ -4758,6 +4797,13 @@ export class StateStore {
    * (`botThreadCount`). The first registration keeps its round and time; a
    * later one only fills in a reply target the row did not know yet — the
    * webhook echo can register the daemon's own reply before the daemon does.
+   *
+   * This registers a comment the bot AUTHORED (`gated = 0`): the registry
+   * backfill and a webhook know a comment by its author, which says nothing
+   * of how it was written. A post the gate made is registered with
+   * `registerGatedBotComment` instead, and only that is evidence the
+   * ungated-review audit accepts (`gatedCommentIds`). A later authorship
+   * registration never takes that evidence away.
    */
   registerBotComment(
     commentId: number,
@@ -4765,6 +4811,35 @@ export class StateStore {
     kind = "review_comment",
     roundNo?: number | null,
     inReplyTo?: number | null,
+  ): void {
+    this.insertBotComment(commentId, pr, kind, roundNo, inReplyTo, false);
+  }
+
+  /**
+   * Register a comment the gate posted (or whose gated attempt a marker read
+   * confirmed landed): the same row as `registerBotComment`, marked as the
+   * gate's (`gated = 1`). A row its author's registration made first — the
+   * webhook or the backfill can see the comment before the post returns — is
+   * upgraded, keeping its round unless it had none. `inReplyTo` is as for
+   * `registerBotComment`.
+   */
+  registerGatedBotComment(
+    commentId: number,
+    pr: number,
+    kind = "review_comment",
+    roundNo?: number | null,
+    inReplyTo?: number | null,
+  ): void {
+    this.insertBotComment(commentId, pr, kind, roundNo, inReplyTo, true);
+  }
+
+  private insertBotComment(
+    commentId: number,
+    pr: number,
+    kind: string,
+    roundNo: number | null | undefined,
+    inReplyTo: number | null | undefined,
+    gated: boolean,
   ): void {
     const pick = (sql: string): number | null =>
       (this.db.prepare(sql).get(pr) as { round_no: number } | undefined)?.round_no ?? null;
@@ -4779,9 +4854,16 @@ export class StateStore {
       pick("SELECT round_no FROM rounds WHERE pr = ? ORDER BY id DESC LIMIT 1");
     this.db
       .prepare(
-        `INSERT INTO bot_comments (comment_id, pr, kind, posted_at, round_no, in_reply_to) VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT(kind, comment_id) DO UPDATE SET
-           in_reply_to = COALESCE(bot_comments.in_reply_to, excluded.in_reply_to)`,
+        gated
+          ? `INSERT INTO bot_comments (comment_id, pr, kind, posted_at, round_no, in_reply_to, gated)
+               VALUES (?, ?, ?, ?, ?, ?, 1)
+             ON CONFLICT(kind, comment_id) DO UPDATE SET
+               gated = 1, round_no = COALESCE(bot_comments.round_no, excluded.round_no),
+               in_reply_to = COALESCE(bot_comments.in_reply_to, excluded.in_reply_to)`
+          : `INSERT INTO bot_comments (comment_id, pr, kind, posted_at, round_no, in_reply_to, gated)
+               VALUES (?, ?, ?, ?, ?, ?, 0)
+             ON CONFLICT(kind, comment_id) DO UPDATE SET
+               in_reply_to = COALESCE(bot_comments.in_reply_to, excluded.in_reply_to)`,
       )
       .run(commentId, pr, kind, this.ts(), linked, inReplyTo ?? null);
   }

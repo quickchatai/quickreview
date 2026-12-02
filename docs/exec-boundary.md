@@ -534,6 +534,10 @@ poll.** A bot-authored `APPROVED` review at a PR's current head with no local
 trace (a posting marker carrying a key the daemon issued for that PR at
 that head, `rounds.gh_review_id`, the `reviewed_heads` mark,
 or a migration-precheck event) raises an `ungated_approval` anomaly.
+The body-less COMMENTED review GitHub files a thread reply under is accounted
+for only when every comment in it is one the gate posted
+(`registerGatedBotComment`): a comment the registry backfill or a webhook knows
+only by its author is the bot's, not a trace of the gate.
 *Falsify it by* posting a bot review at the current head that acquires one of
 those traces without going through the gate or the sanctioned scripts.
 

@@ -451,7 +451,7 @@ export class PrConversation {
             const id = (result.response as { id?: number } | undefined)?.id;
             if (!Number.isSafeInteger(id) || !id)
               throw new Error("POST response has no comment ID");
-            this.deps.store.registerBotComment(id, o.pr, "issue_comment");
+            this.deps.store.registerGatedBotComment(id, o.pr, "issue_comment");
           }
           this.update(o.comment_id, "state = 'answered'");
           this.deps.store.logEvent("pr_conversation_answered", o.pr, {

@@ -248,6 +248,18 @@ export class PostingJournal {
     return typeof status === "string" && status !== "" ? (status as ReceiptSlot) : "invalid";
   }
 
+  /** The event the round's receipt for this key was made for: what the session
+   * asked to post, before any guard softened it. Undefined when the slot holds
+   * no receipt for this key, or one that does not name a known event. */
+  intendedEvent(pr: number, round: number, key: string): ReviewEvent | undefined {
+    const value = readObject(this.receiptPath(pr, round), "receipt");
+    if (!value || value.posting_key !== key) return undefined;
+    const intended = value.intended_event;
+    return typeof intended === "string" && EVENTS.includes(intended)
+      ? (intended as ReviewEvent)
+      : undefined;
+  }
+
   // ---- the outbox snapshot -------------------------------------------------
 
   /** Snapshot the replayable input before the first GitHub read. Idempotent

@@ -81,6 +81,35 @@ export const OFF_PR =
  * cannot be separated. */
 export const CONTAMINATION_CUTOFF = "2026-03-01T00:00:00Z";
 
+/** An ISO-8601 date-time that names its zone (`Z` or `±hh:mm`), as GitHub writes
+ * them. A spelling without one is a local time on whoever reads it. */
+const INSTANT_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/i;
+
+/** A timestamp as an instant, in ms since the epoch; NaN when it names none. */
+export function instantOf(ts: unknown): number {
+  if (typeof ts !== "string" || !INSTANT_RE.test(ts.trim())) return NaN;
+  return Date.parse(ts.trim());
+}
+
+/** Whether a review was submitted before the cutoff, compared as instants:
+ * the same instant has many spellings, and they do not sort as their times
+ * do. A side that names no instant is never before anything. */
+export function beforeCutoff(submittedAt: unknown, cutoff: string): boolean {
+  const at = instantOf(submittedAt);
+  const cut = instantOf(cutoff);
+  return Number.isFinite(at) && Number.isFinite(cut) && at < cut;
+}
+
+/** The PR states a case may be replayed in: the PR is finished. GitHub's
+ * GraphQL spells them in capitals; anything else — open, a draft, empty,
+ * missing — is not a PR this harness can see closed. */
+const CLOSED_PR_STATES: readonly string[] = ["MERGED", "CLOSED"];
+
+/** Whether a PR state says the PR is finished. */
+export function prIsClosed(prState: unknown): boolean {
+  return typeof prState === "string" && CLOSED_PR_STATES.includes(prState.trim().toUpperCase());
+}
+
 export interface Substance {
   /** 0–4. */
   rung: number;
@@ -310,8 +339,16 @@ export function selectCases(
       drop("PR still open — never replayed");
       continue;
     }
-    if (!(r.submittedAt < cutoff)) {
-      drop(`at or after the contamination cutoff (${cutoff})`);
+    if (!prIsClosed(r.prState)) {
+      drop(`PR state ${JSON.stringify(r.prState ?? null)} is not a closed one — never replayed`);
+      continue;
+    }
+    if (!beforeCutoff(r.submittedAt, cutoff)) {
+      drop(
+        Number.isFinite(instantOf(r.submittedAt))
+          ? `at or after the contamination cutoff (${cutoff})`
+          : `submitted ${JSON.stringify(r.submittedAt ?? null)}, which names no instant: not before the contamination cutoff (${cutoff})`,
+      );
       continue;
     }
     if (r.changedFiles > maxChangedFiles || r.churn > maxChurn) {
@@ -621,16 +658,19 @@ export function assertReplaySafe(
       "regression replay refused: the gate it was handed does not report dry-run. A replay posts real reviews to real authors otherwise, and `dry_run` is the owner's alone to change (rule 1).",
     );
   }
-  const open = cases.filter((c) => c.prState === "OPEN");
+  // Admission needs the PR seen closed: a missing or unknown state is no
+  // evidence it ever was.
+  const open = cases.filter((c) => !prIsClosed(c.prState));
   if (open.length) {
     throw new ReplayRefused(
-      `regression replay refused: ${open.length} case(s) are still-open PRs (${open.map((c) => `#${c.pr}`).join(", ")}) — never replay one.`,
+      `regression replay refused: ${open.length} case(s) are not PRs this run can see closed — still-open, or a missing or unknown state (${open.map((c) => `#${c.pr} ${JSON.stringify(c.prState ?? null)}`).join(", ")}) — never replay one.`,
     );
   }
-  const late = cases.filter((c) => !(c.submittedAt < cutoff));
+  // Instants, not spellings; a timestamp that names no instant is not before.
+  const late = cases.filter((c) => !beforeCutoff(c.submittedAt, cutoff));
   if (late.length) {
     throw new ReplayRefused(
-      `regression replay refused: ${late.length} case(s) are at or after the contamination cutoff ${cutoff} (${late.map((c) => `#${c.pr}`).join(", ")}) — those rows are the reviewer's own output, so the run would score it against itself.`,
+      `regression replay refused: ${late.length} case(s) are at or after the contamination cutoff ${cutoff}, or carry a submission time that names no instant (${late.map((c) => `#${c.pr}`).join(", ")}) — those rows may be the reviewer's own output, so the run would score it against itself.`,
     );
   }
 }

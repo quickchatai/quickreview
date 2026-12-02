@@ -496,11 +496,12 @@ export interface PostingTraces {
    * already got past layer 2 can type. */
   postingKeys: ReadonlySet<string>;
   /** The PR's inline comments, by the review GitHub filed each under (the
-   * sweep's own read), and the comment ids the daemon registered as its own
-   * gated posts (`bot_comments`). GitHub files every thread reply under a
+   * sweep's own read), and the comment ids the gate posted
+   * (`StateStore.gatedCommentIds`). GitHub files every thread reply under a
    * COMMENTED review of its own with no body; such a review is accounted for
-   * only when EVERY comment in it is one the daemon registered, so an ungated
-   * reply is still reported. */
+   * only when EVERY comment in it is one the gate posted, so an ungated reply
+   * is still reported. A comment known only by its author (the registry
+   * backfill, a webhook) is the bot's, not evidence of the gate. */
   reviewComments?: ReadonlyMap<number, readonly number[]>;
   gatedCommentIds?: ReadonlySet<number>;
 }

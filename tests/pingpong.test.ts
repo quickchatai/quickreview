@@ -204,7 +204,7 @@ describe("postReply", () => {
         .fn()
         .mockResolvedValue({ executed: true, response: { id: 6001 } }),
     };
-    const store = { registerBotComment: vi.fn(), logEvent: vi.fn() };
+    const store = { registerGatedBotComment: vi.fn(), logEvent: vi.fn() };
     const input = { pr: 77, thread_id: 4000, body: "Thanks.", decision_comment_id: 5001 };
     expect((await postReply({ adapter, store, ledger }, input)).posted).toBe(true);
     expect((await postReply({ adapter, store, ledger }, input)).posted).toBe(true);
@@ -217,7 +217,7 @@ describe("postReply", () => {
   ) {
     return {
       adapter: { createReviewCommentReply },
-      store: { registerBotComment: vi.fn(), logEvent: vi.fn() },
+      store: { registerGatedBotComment: vi.fn(), logEvent: vi.fn() },
       ledger,
     };
   }
@@ -230,7 +230,13 @@ describe("postReply", () => {
     expect(fn).toHaveBeenCalledWith(77, 4000, "Holding this one.");
     expect(out).toMatchObject({ posted: true, exchanges: 1, registered: 6001 });
     // A reply in thread 4000, never a thread of its own (`qcr why`).
-    expect(d.store.registerBotComment).toHaveBeenCalledWith(6001, 77, "review_comment", null, 4000);
+    expect(d.store.registerGatedBotComment).toHaveBeenCalledWith(
+      6001,
+      77,
+      "review_comment",
+      null,
+      4000,
+    );
   });
 
   it("counts the exchange in dry-run too, without registering an id", async () => {
@@ -240,7 +246,7 @@ describe("postReply", () => {
 
     expect(out.posted).toBe(true);
     expect(out.registered).toBeUndefined();
-    expect(d.store.registerBotComment).not.toHaveBeenCalled();
+    expect(d.store.registerGatedBotComment).not.toHaveBeenCalled();
     expect(d.store.logEvent).toHaveBeenCalledWith(
       "pingpong_reply_intent",
       77,
@@ -290,7 +296,7 @@ describe("structured thread decision", () => {
     const resolveOwnReviewThread = vi
       .fn()
       .mockResolvedValue({ skipped: null, result: { executed: true } });
-    const store = { registerBotComment: vi.fn(), logEvent: vi.fn() };
+    const store = { registerGatedBotComment: vi.fn(), logEvent: vi.fn() };
     const watcher = new ThreadDecisionWatcher({
       adapter: { createReviewCommentReply, resolveOwnReviewThread },
       store,
@@ -330,7 +336,7 @@ describe("structured thread decision", () => {
 
   it("archives a genuinely malformed body only once it sat unchanged for the settle window", async () => {
     let now = new Date("2026-08-26T09:00:00Z");
-    const store = { registerBotComment: vi.fn(), logEvent: vi.fn() };
+    const store = { registerGatedBotComment: vi.fn(), logEvent: vi.fn() };
     const watcher = new ThreadDecisionWatcher({
       adapter: { createReviewCommentReply: vi.fn(), resolveOwnReviewThread: vi.fn() },
       store,
@@ -453,7 +459,7 @@ describe("structured thread decision", () => {
       .mockResolvedValueOnce({ executed: false, blocked: "pr-unreadable" })
       .mockResolvedValueOnce({ executed: true, response: { id: 6001 } });
     const resolveOwnReviewThread = vi.fn().mockResolvedValue({ skipped: null });
-    const store = { registerBotComment: vi.fn(), logEvent: vi.fn(), logAnomaly: vi.fn() };
+    const store = { registerGatedBotComment: vi.fn(), logEvent: vi.fn(), logAnomaly: vi.fn() };
     const watcher = new ThreadDecisionWatcher({
       adapter: { createReviewCommentReply, resolveOwnReviewThread },
       store,
@@ -515,7 +521,7 @@ describe("structured thread decision", () => {
         ]),
       },
       botLogin: "qc-bot[bot]",
-      store: { registerBotComment: vi.fn(), logEvent: vi.fn() },
+      store: { registerGatedBotComment: vi.fn(), logEvent: vi.fn() },
       ledger,
       verdictDir: root,
       now: () => now,
@@ -598,7 +604,7 @@ describe("structured thread decision", () => {
       { id: 6001, user: "qc-bot[bot]", body: "That addresses it.", in_reply_to_id: 4000 },
       { id: 5001, user: "some-dev", body: event.body, in_reply_to_id: 4000 },
     ]);
-    const store = { registerBotComment: vi.fn(), logEvent: vi.fn(), logAnomaly: vi.fn() };
+    const store = { registerGatedBotComment: vi.fn(), logEvent: vi.fn(), logAnomaly: vi.fn() };
     const watcher = new ThreadDecisionWatcher({
       adapter: { createReviewCommentReply, resolveOwnReviewThread, listRecentReviewComments },
       botLogin: "qc-bot[bot]",
@@ -627,7 +633,13 @@ describe("structured thread decision", () => {
     expect(await watcher.handleFile(name)).toBe(true);
     expect(createReviewCommentReply).toHaveBeenCalledTimes(1);
     expect(ledger.discipline(4000).exchanges).toBe(3);
-    expect(store.registerBotComment).toHaveBeenCalledWith(6001, 77, "review_comment", null, 4000);
+    expect(store.registerGatedBotComment).toHaveBeenCalledWith(
+      6001,
+      77,
+      "review_comment",
+      null,
+      4000,
+    );
     expect(resolveOwnReviewThread).toHaveBeenCalledTimes(1);
   });
 
@@ -643,7 +655,7 @@ describe("structured thread decision", () => {
       // Same body, but it answers an earlier author message (id < 5001).
       { id: 4500, user: "qc-bot[bot]", body: "That addresses it.", in_reply_to_id: 4000 },
     ]);
-    const store = { registerBotComment: vi.fn(), logEvent: vi.fn(), logAnomaly: vi.fn() };
+    const store = { registerGatedBotComment: vi.fn(), logEvent: vi.fn(), logAnomaly: vi.fn() };
     const watcher = new ThreadDecisionWatcher({
       adapter: { createReviewCommentReply, resolveOwnReviewThread, listRecentReviewComments },
       botLogin: "qc-bot[bot]",
@@ -679,7 +691,7 @@ describe("structured thread decision", () => {
       .fn()
       .mockResolvedValue({ executed: true, response: { id: 6009 } });
     const resolveOwnReviewThread = vi.fn().mockResolvedValue({ skipped: null });
-    const store = { registerBotComment: vi.fn(), logEvent: vi.fn(), logAnomaly: vi.fn() };
+    const store = { registerGatedBotComment: vi.fn(), logEvent: vi.fn(), logAnomaly: vi.fn() };
     const watcher = new ThreadDecisionWatcher({
       adapter: {
         createReviewCommentReply,
@@ -770,7 +782,7 @@ describe("structured thread decision", () => {
       .fn()
       .mockRejectedValueOnce(new Error("graphql timeout"))
       .mockResolvedValueOnce({ skipped: null });
-    const store = { registerBotComment: vi.fn(), logEvent: vi.fn(), logAnomaly: vi.fn() };
+    const store = { registerGatedBotComment: vi.fn(), logEvent: vi.fn(), logAnomaly: vi.fn() };
     const watcher = new ThreadDecisionWatcher({
       adapter: { createReviewCommentReply, resolveOwnReviewThread },
       store,
@@ -802,7 +814,7 @@ describe("structured thread decision", () => {
     const resolveOwnReviewThread = vi
       .fn()
       .mockRejectedValue(new Error('graphql errors: [{"code":"graphql_rate_limit"}]'));
-    const store = { registerBotComment: vi.fn(), logEvent: vi.fn(), logAnomaly: vi.fn() };
+    const store = { registerGatedBotComment: vi.fn(), logEvent: vi.fn(), logAnomaly: vi.fn() };
     const watcher = new ThreadDecisionWatcher({
       adapter: { createReviewCommentReply: vi.fn(), resolveOwnReviewThread },
       store,
@@ -841,7 +853,7 @@ describe("structured thread decision", () => {
       .mockRejectedValueOnce(new Error('graphql errors: [{"code":"graphql_rate_limit"}]'))
       .mockRejectedValueOnce(new Error("refusing to resolve thread: root author is example-review"))
       .mockResolvedValue({ skipped: null });
-    const store = { registerBotComment: vi.fn(), logEvent: vi.fn(), logAnomaly: vi.fn() };
+    const store = { registerGatedBotComment: vi.fn(), logEvent: vi.fn(), logAnomaly: vi.fn() };
     const watcher = new ThreadDecisionWatcher({
       adapter: { createReviewCommentReply: vi.fn(), resolveOwnReviewThread },
       store,
@@ -886,7 +898,7 @@ describe("structured thread decision", () => {
     const resolveOwnReviewThread = vi
       .fn()
       .mockRejectedValue(new Error('graphql errors: [{"code":"graphql_rate_limit"}]'));
-    const store = { registerBotComment: vi.fn(), logEvent: vi.fn(), logAnomaly: vi.fn() };
+    const store = { registerGatedBotComment: vi.fn(), logEvent: vi.fn(), logAnomaly: vi.fn() };
     const watcher = new ThreadDecisionWatcher({
       adapter: { createReviewCommentReply: vi.fn(), resolveOwnReviewThread },
       store,
@@ -919,7 +931,7 @@ describe("structured thread decision", () => {
   it("a replayed decision does not repeat the human-request callback", async () => {
     ledger.claimAuthorMessage(event);
     const onHumanRequested = vi.fn();
-    const store = { registerBotComment: vi.fn(), logEvent: vi.fn(), logAnomaly: vi.fn() };
+    const store = { registerGatedBotComment: vi.fn(), logEvent: vi.fn(), logAnomaly: vi.fn() };
     const watcher = new ThreadDecisionWatcher({
       adapter: { createReviewCommentReply: vi.fn(), resolveOwnReviewThread: vi.fn() },
       store,
@@ -948,7 +960,7 @@ describe("structured thread decision", () => {
     ledger.claimAuthorMessage(event);
     let now = new Date("2026-08-26T09:00:00Z");
     const resolveOwnReviewThread = vi.fn().mockRejectedValue(new Error("graphql timeout"));
-    const store = { registerBotComment: vi.fn(), logEvent: vi.fn(), logAnomaly: vi.fn() };
+    const store = { registerGatedBotComment: vi.fn(), logEvent: vi.fn(), logAnomaly: vi.fn() };
     const watcher = new ThreadDecisionWatcher({
       adapter: { createReviewCommentReply: vi.fn(), resolveOwnReviewThread },
       store,
@@ -994,7 +1006,7 @@ describe("structured thread decision", () => {
     const resolveOwnReviewThread = vi
       .fn()
       .mockRejectedValue(new GitHubRequestError("POST", "/graphql", 502, "Bad Gateway"));
-    const store = { registerBotComment: vi.fn(), logEvent: vi.fn(), logAnomaly: vi.fn() };
+    const store = { registerGatedBotComment: vi.fn(), logEvent: vi.fn(), logAnomaly: vi.fn() };
     const watcher = new ThreadDecisionWatcher({
       adapter: { createReviewCommentReply: vi.fn(), resolveOwnReviewThread },
       store,
@@ -1063,7 +1075,7 @@ describe("structured thread decision", () => {
       .mockImplementationOnce(
         slowly(new GitHubRequestError("POST", "/graphql", 429, "rate limit", 10 * 60_000)),
       );
-    const store = { registerBotComment: vi.fn(), logEvent: vi.fn(), logAnomaly: vi.fn() };
+    const store = { registerGatedBotComment: vi.fn(), logEvent: vi.fn(), logAnomaly: vi.fn() };
     const watcher = new ThreadDecisionWatcher({
       adapter: { createReviewCommentReply: vi.fn(), resolveOwnReviewThread },
       store,
@@ -1100,7 +1112,7 @@ describe("structured thread decision", () => {
       .mockRejectedValueOnce(new GitHubRequestError("POST", "/graphql", 422, "Unprocessable"))
       .mockRejectedValueOnce(new GitHubRequestError("POST", "/graphql", 503, "Unavailable"))
       .mockRejectedValueOnce(new GitHubRequestError("POST", "/graphql", 422, "Unprocessable"));
-    const store = { registerBotComment: vi.fn(), logEvent: vi.fn(), logAnomaly: vi.fn() };
+    const store = { registerGatedBotComment: vi.fn(), logEvent: vi.fn(), logAnomaly: vi.fn() };
     const watcher = new ThreadDecisionWatcher({
       adapter: { createReviewCommentReply: vi.fn(), resolveOwnReviewThread },
       store,
@@ -1195,7 +1207,7 @@ describe("structured thread decision", () => {
         "Error: refusing to resolve thread 4000 on #77: root author is example-review",
       );
     }
-    const store = { registerBotComment: vi.fn(), logEvent: vi.fn(), logAnomaly: vi.fn() };
+    const store = { registerGatedBotComment: vi.fn(), logEvent: vi.fn(), logAnomaly: vi.fn() };
     const watcher = new ThreadDecisionWatcher({
       adapter: { createReviewCommentReply: vi.fn(), resolveOwnReviewThread: vi.fn() },
       store,
@@ -1247,7 +1259,7 @@ describe("structured thread decision", () => {
         in_reply_to_id: 4000,
       },
     ]);
-    const store = { registerBotComment: vi.fn(), logEvent: vi.fn(), logAnomaly: vi.fn() };
+    const store = { registerGatedBotComment: vi.fn(), logEvent: vi.fn(), logAnomaly: vi.fn() };
     const watcher = new ThreadDecisionWatcher({
       adapter: {
         createReviewCommentReply,
@@ -1296,7 +1308,7 @@ describe("structured thread decision", () => {
       .fn()
       .mockResolvedValueOnce({ executed: false, blocked: "pr-unreadable" })
       .mockResolvedValue({ executed: true, response: { id: 6003 } });
-    const store = { registerBotComment: vi.fn(), logEvent: vi.fn(), logAnomaly: vi.fn() };
+    const store = { registerGatedBotComment: vi.fn(), logEvent: vi.fn(), logAnomaly: vi.fn() };
     const watcher = new ThreadDecisionWatcher({
       adapter: { createReviewCommentReply, resolveOwnReviewThread: vi.fn() },
       store,
@@ -1334,7 +1346,7 @@ describe("structured thread decision", () => {
         },
       })
       .mockResolvedValue({ executed: true, response: { id: 6004 } });
-    const store = { registerBotComment: vi.fn(), logEvent: vi.fn(), logAnomaly: vi.fn() };
+    const store = { registerGatedBotComment: vi.fn(), logEvent: vi.fn(), logAnomaly: vi.fn() };
     const watcher = new ThreadDecisionWatcher({
       adapter: { createReviewCommentReply, resolveOwnReviewThread: vi.fn() },
       store,
@@ -1377,7 +1389,7 @@ describe("structured thread decision", () => {
     const createReviewCommentReply = vi
       .fn()
       .mockResolvedValue({ executed: true, response: { id: 6005 } });
-    const store = { registerBotComment: vi.fn(), logEvent: vi.fn(), logAnomaly: vi.fn() };
+    const store = { registerGatedBotComment: vi.fn(), logEvent: vi.fn(), logAnomaly: vi.fn() };
     const watcher = new ThreadDecisionWatcher({
       adapter: { createReviewCommentReply, resolveOwnReviewThread: vi.fn() },
       store,
@@ -1457,7 +1469,7 @@ describe("structured thread decision", () => {
         return [];
       })
       .mockResolvedValue([]);
-    const store = { registerBotComment: vi.fn(), logEvent: vi.fn(), logAnomaly: vi.fn() };
+    const store = { registerGatedBotComment: vi.fn(), logEvent: vi.fn(), logAnomaly: vi.fn() };
     const watcher = new ThreadDecisionWatcher({
       adapter: { createReviewCommentReply, resolveOwnReviewThread, listRecentReviewComments },
       botLogin: "qc-bot[bot]",
@@ -1506,7 +1518,7 @@ describe("structured thread decision", () => {
       .fn()
       .mockRejectedValueOnce(new GitHubRequestError("POST", "/graphql", 502, "upstream"))
       .mockResolvedValue({ skipped: null });
-    const store = { registerBotComment: vi.fn(), logEvent: vi.fn() };
+    const store = { registerGatedBotComment: vi.fn(), logEvent: vi.fn() };
     const watcher = new ThreadDecisionWatcher({
       adapter: { createReviewCommentReply, resolveOwnReviewThread },
       store,

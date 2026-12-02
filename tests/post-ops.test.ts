@@ -1063,6 +1063,36 @@ describe("post.approval live: the CI pre-check", () => {
     expect(out.status).toBe("posted");
     expect(receipt()).toMatchObject({ status: "confirmed", actual_event: "APPROVE" });
     expect(rig.gh.posts()[0]!.body).toMatchObject({ event: "APPROVE", commit_id: HEAD });
+    // The audit row names what went out and where: the recheck watcher's proof.
+    expect(rig.store.reviewPostLanded(PR, { event: "APPROVE", head_sha: HEAD, since: null })).toBe(
+      true,
+    );
+  });
+
+  // A recheck held behind the round is delivered on the round's own worker
+  // after its turns, so its change request carries the round's key. The
+  // round's approval receipt is not a receipt for it: answering it
+  // "already confirmed" told the session a change request had been posted
+  // that never was.
+  // MUTATION: drop the intendedEvent check in postReview — this fails.
+  it("a change request under the key of the round's posted approval is refused, never confirmed by it", async () => {
+    expect((await approve()).status).toBe("posted");
+    const body = rig.write(`pr-${PR}-recheck-review.md`, "the delta broke the parser");
+    const c = await rig.connect("c-round");
+    const err = await c
+      .request<PostOutcome>(
+        "post.review",
+        { pr: PR, event: "REQUEST_CHANGES", body_file: body, expected_head: HEAD },
+        { pr: PR },
+      )
+      .catch((e: unknown) => e);
+    expect(err).toMatchObject({ code: "blocked" });
+    expect((err as Error).message).toMatch(/APPROVE review[\s\S]*nothing was posted/i);
+    expect(rig.gh.posts().filter((p) => /\/reviews$/.test(p.path))).toHaveLength(1);
+    expect(receipt()).toMatchObject({ status: "confirmed", intended_event: "APPROVE" });
+    expect(
+      rig.store.reviewPostLanded(PR, { event: "REQUEST_CHANGES", head_sha: HEAD, since: null }),
+    ).toBe(false);
   });
 
   // MUTATION: restore the `throw` in approval()'s trigger-step catch — this fails.
@@ -1171,6 +1201,18 @@ describe("post.approval", () => {
     await c.request("post.approval", { pr: PR }, { pr: PR });
     expect(dryrunRecords()[0]!.body.body).toContain("Automated review: approved.");
   });
+
+  it("a change request under the key of the round's recorded approval is refused in dry-run too", async () => {
+    const c = await rig.connect("c-round");
+    expect((await c.request<PostOutcome>("post.approval", { pr: PR }, { pr: PR })).status).toBe(
+      "dryrun",
+    );
+    const body = rig.write(`pr-${PR}-recheck-review.md`, "the delta broke the parser");
+    await expect(
+      c.request("post.review", { pr: PR, event: "REQUEST_CHANGES", body_file: body }, { pr: PR }),
+    ).rejects.toMatchObject({ code: "blocked" });
+    expect(dryrunRecords().filter((r) => r.kind === "create_review")).toHaveLength(1);
+  });
 });
 
 describe("post.reply", () => {
@@ -1237,7 +1279,7 @@ describe("post.reply live", () => {
     // the reconcile's ungated-review audit reads this to excuse the reply's
     // wrapper review (execboundary.ts isGatedReplyWrapper)
     expect(rig.store.isBotComment(9100, "review_comment")).toBe(true);
-    expect(rig.store.botCommentIds(PR)).toContain(9100);
+    expect(rig.store.gatedCommentIds(PR)).toContain(9100);
     // …as a reply in thread 9001, never a thread of its own (`qcr why`).
     // MUTATION: register the reply without its target — this fails.
     expect(rig.store.botThreadCount(PR)).toBe(0);
@@ -1411,7 +1453,7 @@ describe("post.reply: one owner per reply", () => {
         root,
         adapter,
         store: {
-          registerBotComment: () => {},
+          registerGatedBotComment: () => {},
           logEvent: () => {},
           reviewedHead: () => undefined,
           roundsFor: () => [],

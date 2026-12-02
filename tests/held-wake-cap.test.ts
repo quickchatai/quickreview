@@ -331,6 +331,67 @@ describe("an evicted recheck is asked again by the reconcile backstop (#5362 ④
     await pass();
     expect(pushes).toEqual([PR]); // asked again — never silently dropped
   });
+
+  // A recheck held behind a round goes out on that round's own worker after its
+  // turns (`wakes.take`), which acks it once the session took it. No command
+  // carries its marker, so the receipt sweep's command read answers "never
+  // delivered": the ack itself must count as the delivery.
+  // MUTATION: drop the markRecheckReceipt in HeldWakeHandoff.ack — this fails.
+  it("a recheck the round's own worker delivered and acked is not asked again", async () => {
+    store.recordReviewedHead(PR, { head_sha: NEW, verdict: "APPROVE", round_no: 4 });
+    store.upsertPr({ ...store.getPr(PR)!, head_sha: NEW });
+    const req = { trigger: "ci" as const, head_sha: NEW, ci: { conclusion: "failure" } };
+    const fp = recheckFingerprint(req, NEW);
+    const payload = stampPrompt(`recheck ci at ${NEW}`, recheckPromptMarker(PR, fp));
+    expect(
+      store.claimRecheck(PR, fp, {
+        head_sha: NEW,
+        trigger: "ci",
+        delivery: { payload, reason: "recheck:ci" },
+      }),
+    ).toBe(true);
+    expect(
+      await wakeOrHold(deps(), PR, payload, "recheck:ci", {
+        holdOnFailure: true,
+        deferWhilePaused: true,
+      }),
+    ).toBe("held");
+
+    const handoff = new HeldWakeHandoff(store);
+    const [batch] = handoff.take(PR);
+    expect(batch?.message).toContain(recheckPromptMarker(PR, fp));
+    handoff.ack(PR, batch!.id);
+    store.finishRound(store.roundsFor(PR)[0]!.id, "APPROVE", null);
+    store.db.prepare("UPDATE rechecks SET created_at = '2020-01-01T00:00:00.000Z'").run();
+
+    const asked: string[] = [];
+    await reconcileOnce({
+      cfg,
+      store,
+      adapter: adapter(),
+      hooks: {
+        ...hooks,
+        inject: async (_pr, message) => {
+          asked.push(message);
+        },
+        // The worker took it inside the round's command: no command carries it.
+        wakeReceiptPresent: async () => false,
+      },
+    });
+    expect(asked).toEqual([]);
+    expect(store.heldWakes(PR)).toEqual([]);
+    expect(store.hasRecheck(PR, fp)).toBe(true);
+    expect(store.rechecksFor(PR)[0]?.receipt_at).toBeTruthy();
+  });
+
+  // The injecting flush hands a wake to a session-command slot, which may yet
+  // fail: there the ack is not a delivery, and the sweep still reads the command.
+  it("a recheck the daemon's flush handed to a command is still proven by that command", async () => {
+    const fp = await recheckNudge("ci", NEW, "failure");
+    store.finishRound(store.roundsFor(PR)[0]!.id, "APPROVE", null);
+    expect(await flushHeldWakes(deps(), PR)).toBe(1);
+    expect(store.rechecksFor(PR).find((c) => c.fingerprint === fp)?.receipt_at).toBeNull();
+  });
 });
 
 it("operator recovery keeps a recheck deferred while its PR is paused", async () => {
