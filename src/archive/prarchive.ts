@@ -49,6 +49,7 @@ import type { StateStore } from "../state.js";
 import { yieldToLoop } from "@quickchatai/pi-quickreview/src/yieldloop.js";
 import {
   BUNDLE_RECORD_MAX_BYTES,
+  bundleCommandOf,
   readBundleRecords,
   writeBundle,
   type BundleSource,
@@ -93,6 +94,7 @@ import {
 } from "./gzfile.js";
 import {
   ManifestUnreadable,
+  duplicateKey,
   cloneManifest,
   readManifest,
   referencedArchives,
@@ -588,15 +590,7 @@ export async function archivePr(deps: PrPassDeps, pr: number): Promise<PrPassRes
           class: cls,
           ...(f.snapshot ? { snapshot: true as const } : {}),
           ...("command" in f && f.command
-            ? {
-                session_command: {
-                  id: f.command.id,
-                  kind: f.command.kind,
-                  round_no: f.command.round_no,
-                  status: f.command.status,
-                  payload_sha256_ok: f.command.payload_sha256 === p.sha256,
-                },
-              }
+            ? { session_command: bundleCommandOf(f.command, p.sha256) }
             : {}),
         });
         const out = await archiveOne(f.path, rel, id, `files/${rel}.gz`, undefined, entryOf);
@@ -835,12 +829,9 @@ export async function archivePr(deps: PrPassDeps, pr: number): Promise<PrPassRes
           duplicate_of: dup.of,
           match: dup.match,
         };
+        const key = duplicateKey(entry);
         const recorded = manifest.entries.some(
-          (e) =>
-            e.kind === "duplicate_removed" &&
-            e.path === entry.path &&
-            e.bytes === entry.bytes &&
-            e.sha256 === entry.sha256,
+          (e) => e.kind === "duplicate_removed" && duplicateKey(e) === key,
         );
         if (!recorded) {
           await commit((next) => next.entries.push({ pass: passId, ...entry, removed_at: now() }));

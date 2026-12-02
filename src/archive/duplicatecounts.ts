@@ -24,6 +24,13 @@ const SCOPE_OF_KEY = new RegExp(
   `^${NAMESPACE.replaceAll(".", "\\.")}([1-9][0-9]*|${OVERSEER_STORE})\\.`,
 );
 const prefix = (scope: DuplicateScope): string => `${NAMESPACE}${scope}.`;
+/** The inverse of `prefix`: the scope a receipt key belongs to, or null. */
+function scopeOfKey(name: string): DuplicateScope | null {
+  const match = SCOPE_OF_KEY.exec(name)?.[1];
+  if (match === OVERSEER_STORE) return OVERSEER_STORE;
+  if (match !== undefined && Number.isSafeInteger(Number(match))) return Number(match);
+  return null;
+}
 
 export function prepareDuplicateCount(
   store: StateStore,
@@ -108,9 +115,8 @@ export async function recoverAllDuplicateCounts(
     .all(`${NAMESPACE}*`) as Array<{ name: string }>;
   const scopes = new Set<DuplicateScope>();
   for (const row of rows) {
-    const match = SCOPE_OF_KEY.exec(row.name)?.[1];
-    if (match === OVERSEER_STORE) scopes.add(OVERSEER_STORE);
-    else if (match !== undefined && Number.isSafeInteger(Number(match))) scopes.add(Number(match));
+    const scope = scopeOfKey(row.name);
+    if (scope !== null) scopes.add(scope);
   }
   let recovered = 0;
   for (const scope of scopes) {
