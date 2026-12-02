@@ -330,10 +330,16 @@ function slashSpans(lines: string[]): string {
 
 /** The class of a character for token joining: two characters of one class
  * that whitespace separates would read as ONE token once it is dropped —
- * `const n` → `constn`, `a + ++b` → `a+++b` (the same as `a++ + b`). Null for
- * a character no neighbour joins with (brackets, separators, quotes). */
-function joinClass(ch: string): "word" | "op" | null {
-  if (/[\w$]/.test(ch) || ch.charCodeAt(0) > 127) return "word";
+ * `const n` → `constn`, `a + ++b` → `a+++b` (the same as `a++ + b`). A quote
+ * joins with a word: a string prefix is one token with its literal (`b"x"`
+ * is bytes, `b "x"` a name beside a string). In a shell script every
+ * character but a metacharacter is a word, quotes included, so every blank
+ * between two of them is an argument boundary (`rm "$d" x` against
+ * `rm "$d"x`, `a=1` against `a = 1`). Null for a character no neighbour joins
+ * with (brackets, separators; in a shell, `|&;()`). */
+function joinClass(ch: string, shell: boolean): "word" | "op" | null {
+  if (shell) return /[\s|&;()]/.test(ch) ? null : "word";
+  if (/[\w$"'`]/.test(ch) || ch.charCodeAt(0) > 127) return "word";
   if (/[+\-*/%&|^!~<>=?:.@#]/.test(ch)) return "op";
   return null;
 }
@@ -355,7 +361,8 @@ const RESTRICTED_WORD_END = /(?:^|[^\w$])(?:return|throw|break|continue|yield|as
  * holds nowhere else, so compared beside `squash` this form can only make a
  * delta less trivial, never more.
  */
-function tokenSeams(lines: string[]): string {
+function tokenSeams(lines: string[], path: string | undefined): string {
+  const shell = path !== undefined && isShellFile(baseName(path));
   let out = "";
   let gap = false;
   let lineBreak = false;
@@ -366,8 +373,8 @@ function tokenSeams(lines: string[]): string {
     if (text === "") return;
     const prev = out.slice(-1);
     if (gap && prev !== "") {
-      const cls = joinClass(prev);
-      const seam = cls !== null && cls === joinClass(text.charAt(0));
+      const cls = joinClass(prev, shell);
+      const seam = cls !== null && cls === joinClass(text.charAt(0), shell);
       const ends =
         lineBreak &&
         (seam ||
@@ -461,7 +468,7 @@ function mayTouchMultilineLiteral(hunk: Hunk, path: string | undefined): boolean
  * list both `formattingOnly` and `digitsOnly` compare.
  */
 function whitespaceForms(lines: string[], path: string | undefined): string[] {
-  const forms = [squash(lines, path), slashSpans(lines), tokenSeams(lines)];
+  const forms = [squash(lines, path), slashSpans(lines), tokenSeams(lines, path)];
   if (selectorWhitespace(path)) forms.push(collapsed(lines));
   return forms;
 }
