@@ -50,7 +50,7 @@ import { lensDirOf, roundPassesDir, type WorkerSpec } from "./ipc/workerspec.js"
 import { sessionCommandMarker } from "@quickchatai/pi-quickreview/src/session-command.js";
 import { findReviewerStub } from "@quickchatai/pi-quickreview/src/reviewerstub.js";
 import type { SpawnVerdict } from "./workerbreaker.js";
-import { verifiedPayload } from "./session-command-payload.js";
+import { specIsForCommand, verifiedPayload } from "./session-command-payload.js";
 import type { HostLeaseRow, SessionCommandRow, StateStore } from "./state.js";
 import { killHostPane, leaseLastActivity, writePrivateSpec } from "./takeover.js";
 import type { Tmux } from "./tmux.js";
@@ -552,13 +552,7 @@ export class DebugRoundManager {
    * another command, no GitHub token, no IPC name (those are the manager's). */
   private checkedSpec(row: SessionCommandRow): WorkerSpec {
     const built = this.deps.buildSpec(row);
-    if (
-      built.command_id !== row.id ||
-      built.pr !== row.pr ||
-      built.session !== row.session ||
-      built.payload_path !== row.payload_path ||
-      built.payload_sha256 !== row.payload_sha256
-    )
+    if (!specIsForCommand(built, row))
       throw new Error("the spec is not for this command");
     const env = sanitizedSpecEnv(built.env, "manager", (m) => {
       throw new Error(m);

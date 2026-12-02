@@ -96,10 +96,10 @@ import {
   type WorkerMode,
   type WorkerSpec,
 } from "./ipc/workerspec.js";
-import { DEFAULT_ANSWER_CAP_USD, DEFAULT_ANSWER_TIMEOUT_S } from "./config.js";
+import { answerCapsOf } from "./config.js";
 import { operatorMayPost } from "./operatormessage.js";
 import { postOps, type PostOpsDeps } from "./postops.js";
-import { messagePayload, verifiedPayload } from "./session-command-payload.js";
+import { messagePayload, specIsForCommand, verifiedPayload } from "./session-command-payload.js";
 import {
   DEFAULT_WORKER_LOG_LIMITS,
   rotateWorkerLogs,
@@ -915,12 +915,12 @@ export class WorkerSupervisor {
     // An answer is a short worker with caps of its own: the builder's round budget,
     // its planned wave and its lens dir do not apply, and the may-post mark is the
     // daemon's own reading of the payload, whatever the builder put.
+    const answerCaps = this.deps.answer ?? answerCapsOf({});
     const answer =
       mode === "answer"
         ? {
-            wall_clock_ms:
-              this.deps.answer?.timeoutMs ?? Math.round(DEFAULT_ANSWER_TIMEOUT_S * 1000),
-            cap_usd: this.deps.answer?.capUsd ?? DEFAULT_ANSWER_CAP_USD,
+            wall_clock_ms: answerCaps.timeoutMs,
+            cap_usd: answerCaps.capUsd,
             planned_wave: false,
             may_post: mayPost,
             // The newest round's live log is where a viewer following the PR looks.
@@ -939,14 +939,7 @@ export class WorkerSupervisor {
         }),
       ),
     );
-    if (
-      spec.command_id !== row.id ||
-      spec.pr !== row.pr ||
-      spec.session !== row.session ||
-      spec.mode !== mode ||
-      spec.payload_path !== row.payload_path ||
-      spec.payload_sha256 !== row.payload_sha256
-    )
+    if (!specIsForCommand(spec, row) || spec.mode !== mode)
       throw new WorkerLaunchError("the spec is not for this command");
     return spec;
   }
@@ -998,11 +991,18 @@ export class WorkerSupervisor {
     const row = store.getSessionCommand(commandId);
     if (!row || row.status !== "running" || row.owner_token !== ownerToken) return "gone";
     if (outcome.served) {
-      store.markSessionCommandStarted(commandId, ownerToken, this.iso(this.now()));
-      if (store.finishSessionCommand(commandId, ownerToken, "acked")) return "acked";
+      if (this.ackServed(commandId, ownerToken)) return "acked";
     }
     const reason = outcome.served ? "the round could not be marked served" : outcome.reason;
     return this.requeueOrFail(commandId, ownerToken, reason) ? "requeued" : "failed";
+  }
+
+  /** A served command's receipt: the start mark, then the ack. True when the row
+   * took the ack. Hosted and child-worker settlement both go through here. */
+  private ackServed(commandId: string, ownerToken: string): boolean {
+    const { store } = this.deps;
+    store.markSessionCommandStarted(commandId, ownerToken, this.iso(this.now()));
+    return store.finishSessionCommand(commandId, ownerToken, "acked");
   }
 
   // ---- watching ------------------------------------------------------------
@@ -1190,8 +1190,7 @@ export class WorkerSupervisor {
     if (outcome.kind === "leave") return outcome;
     if (outcome.kind === "acked") {
       // An exit 0 is the round served, whether or not `accepted` got through.
-      store.markSessionCommandStarted(id, rec.token, this.iso(this.now()));
-      store.finishSessionCommand(id, rec.token, "acked");
+      this.ackServed(id, rec.token);
     } else if (outcome.kind === "failed") {
       this.finishFailed(id, rec.token, outcome.reason);
     } else if (!this.requeueOrFail(id, rec.token, outcome.reason, outcome.backoff === "provider")) {

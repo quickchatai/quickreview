@@ -30,7 +30,7 @@
 import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { ControlCommand } from "./commands.js";
-import { DEFAULT_ANSWER_CAP_USD, DEFAULT_ANSWER_TIMEOUT_S, type Config } from "./config.js";
+import { answerCapsOf } from "./config.js";
 import type { FileOutcome } from "./improvements.js";
 import { MAX_REPLY_CHARS, operatorMessagePayload } from "./operatormessage.js";
 import { prSessionName } from "./pr-session-lifecycle.js";
@@ -65,19 +65,7 @@ export interface AnswerHostDeps {
   log?: (msg: string) => void;
 }
 
-/** The supervisor's `answer` dep from the config: `[daemon] answer_timeout_s` and
- * `answer_cap_usd`. */
-export function answerCapsOf(
-  daemon: Pick<Config["daemon"], "answer_timeout_s" | "answer_cap_usd">,
-): {
-  timeoutMs: number;
-  capUsd: number;
-} {
-  return {
-    timeoutMs: Math.round((daemon.answer_timeout_s ?? DEFAULT_ANSWER_TIMEOUT_S) * 1000),
-    capUsd: daemon.answer_cap_usd ?? DEFAULT_ANSWER_CAP_USD,
-  };
-}
+export { answerCapsOf };
 
 /** `<root>/state/commands/<id>/result.json`: the command's result file. */
 export const answerResultFile = (root: string, commandId: string): string =>

@@ -8,6 +8,22 @@ export function messagePayload(message: string): string {
   return message.endsWith("\n") ? message : `${message}\n`;
 }
 
+/** Whether a worker spec is for this command: same id, PR, session and payload
+ * bytes. A spec for another command is a bug, not a request; the supervisor and
+ * the debug host both check it here. */
+export function specIsForCommand(
+  spec: { command_id: string; pr: number; session: string; payload_path: string; payload_sha256: string },
+  row: { id: string; pr: number; session: string; payload_path: string; payload_sha256: string },
+): boolean {
+  return (
+    spec.command_id === row.id &&
+    spec.pr === row.pr &&
+    spec.session === row.session &&
+    spec.payload_path === row.payload_path &&
+    spec.payload_sha256 === row.payload_sha256
+  );
+}
+
 /** A session command's saved payload, checked against the sha256 recorded at
  * dispatch — or why it cannot be replayed (unreadable, or not the bytes that
  * were dispatched). Every recovery route reads its payload through here and
