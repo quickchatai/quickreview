@@ -744,6 +744,11 @@ const COMMAND_INJECTING_ENV = new Set([
   "PYTHONSTARTUP",
   "NODE_OPTIONS",
   "PERL5OPT",
+  // rg's config file is read as extra arguments, so it can carry the `--pre`
+  // and `--hostname-bin` the reader-mode rules refuse on the command line.
+  // VERIFIED (ripgrep 15.2.0): RIPGREP_CONFIG_PATH=<file holding
+  // --pre=<cmd>> rg x f ran <cmd>.
+  "RIPGREP_CONFIG_PATH",
 ]);
 /** `GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0=!cmd` is `-c` by another name. */
 const COMMAND_INJECTING_ENV_RE = /^GIT_CONFIG_(KEY|VALUE)_\d+$/;
@@ -1171,9 +1176,7 @@ function checkProgram(
       );
     }
     if (["sed", "sort", "git", "gh", "rg"].includes(reader)) {
-      const replaces = args
-        .slice(0, at)
-        .some((a) => /^(?:-[a-zA-Z]*[Ii]|--replace)/.test(dequote(a)));
+      const replaces = args.slice(0, at).some((a) => xargsAsksReplacement(dequote(a)));
       if (replaces || dequote(args[args.length - 1] ?? "") !== "--") {
         return block(
           `exec policy: 'xargs ${reader}' without a closing '--' or with replacement — stdin must only supply file operands after all checked options`,
@@ -1194,6 +1197,22 @@ function checkProgram(
   const interpreter = INTERPRETER_REASONS[base];
   if (interpreter !== undefined) return block(interpreter);
   return block(`exec policy: '${base}' is not an allowed read-only command`);
+}
+
+/**
+ * Does this xargs option word ask for replacement, which puts stdin text
+ * ANYWHERE in the program's argv — before a closing `--` too? `-I`/`-i`
+ * anywhere in a short cluster, digits included (`-0I{}` is `-0 -I{}`), and
+ * `--replace` under any prefix getopt accepts (`--repl`, `--re`: no other
+ * xargs long option starts with `r`). VERIFIED (GNU findutils 4.11):
+ * `xargs -0I{} sort {} --` and `xargs --repl sort {} --` each wrote the file
+ * stdin named through `sort -o`. Fails closed: `-nI` (n's value) is read as
+ * replacement too.
+ */
+function xargsAsksReplacement(option: string): boolean {
+  const long = /^--([a-z-]+)(?:=|$)/.exec(option);
+  if (long) return "replace".startsWith(long[1]!);
+  return /^-[a-zA-Z0-9]*[Ii]/.test(option);
 }
 
 /** Quote/substitution-aware segment splitter (a quote-blind split shreds

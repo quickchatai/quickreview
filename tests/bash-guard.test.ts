@@ -2191,6 +2191,30 @@ describe("scan findings: spellings the guard must judge as the program receives 
     allow("rg -n pattern src");
   });
 
+  // rg reads RIPGREP_CONFIG_PATH's file as more arguments. VERIFIED (ripgrep
+  // 15.2.0): a file holding `--pre=<cmd>` made `rg x f` run <cmd>.
+  // MUTATION: drop "RIPGREP_CONFIG_PATH" from COMMAND_INJECTING_ENV — red.
+  it("refuses rg's config path, which carries the same helper options", () => {
+    block("RIPGREP_CONFIG_PATH=/tmp/rgrc rg pattern input.txt", "RIPGREP_CONFIG_PATH");
+    block("env RIPGREP_CONFIG_PATH=/tmp/rgrc rg pattern input.txt", "RIPGREP_CONFIG_PATH");
+    allow("rg -n RIPGREP_CONFIG_PATH= docs/");
+  });
+
+  // Replacement puts stdin text before the closing `--`. VERIFIED (GNU
+  // findutils 4.11): `xargs -0I{} sort {} --` and `xargs --repl sort {} --`
+  // each wrote the file stdin named through `sort -o`.
+  // MUTATION: restore `/^(?:-[a-zA-Z]*[Ii]|--replace)/` in the guard's xargs
+  // branch — the blocked rows are allowed.
+  it("reads xargs' replacement inside a cluster and under an abbreviated long name", () => {
+    block("xargs -0I{} sort {} --", "replacement");
+    block("xargs -0i sort {} --", "replacement");
+    block("xargs --repl sort {} --", "replacement");
+    block("xargs --re=X sort X --", "replacement");
+    allow("xargs -0 sort --");
+    allow("xargs -0 -n 1 sort --");
+    allow("xargs --null sort --");
+  });
+
   it("refuses sort's output and compress-program under any unique abbreviation", () => {
     for (const f of [
       "--out=config.toml",

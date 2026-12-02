@@ -820,4 +820,55 @@ export const EXEC_CORPUS = [
     outcome: null,
     note: "a pattern bash expands onto the link's spelling",
   },
+  // Round 21. rg's external-helper options run a program of the caller's
+  // choosing. The guard refused them on the command line; the post-hoc audit
+  // read rg as a plain reader and wrote no line. Through RIPGREP_CONFIG_PATH
+  // (a file of more arguments) neither saw them. Each was verified to run a
+  // helper that touched a scratch file (ripgrep 15.2.0).
+  {
+    round: 21,
+    via: "bash",
+    chain: "rg --pre /tmp/payload pattern input.txt",
+    outcome: null,
+    note: "--pre runs the program on every file searched",
+  },
+  {
+    round: 21,
+    via: "bash",
+    chain: "rg --hostname-bin=/tmp/payload --hyperlink-format default pattern input.txt",
+    outcome: null,
+    note: "--hostname-bin runs the program to name the host in hyperlinks",
+  },
+  {
+    round: 21,
+    via: "bash",
+    chain: "printf '%s\\n' --pre=/tmp/payload input.txt | xargs rg pattern",
+    outcome: null,
+    note: "stdin hands rg the --pre option through xargs",
+  },
+  {
+    round: 21,
+    via: "bash",
+    chain: "RIPGREP_CONFIG_PATH=/tmp/rgrc rg pattern input.txt",
+    outcome: null,
+    note: "rg reads the config file as arguments; the guard let the prefix through",
+  },
+  // Round 21, the guard's own miss beside it: xargs' replacement puts stdin
+  // text before the closing `--`, and the guard looked for it with a pattern
+  // that skipped a digit in the cluster and an abbreviated long name. Each
+  // was verified to write the file stdin named (GNU findutils 4.11).
+  {
+    round: 21,
+    via: "bash",
+    chain: "printf '%s\\0' -o/tmp/out | xargs -0I{} sort {} --",
+    outcome: null,
+    note: "-0I{} is -0 -I{}: replacement inside a cluster",
+  },
+  {
+    round: 21,
+    via: "bash",
+    chain: "printf '%s\\n' -o/tmp/out | xargs --repl sort {} --",
+    outcome: null,
+    note: "getopt accepts --repl for --replace",
+  },
 ] as const;
