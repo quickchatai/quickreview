@@ -236,7 +236,7 @@ export function relayFailureCause(cfg, text, deps = {}) {
     return {
       key: "auth",
       cause: `ssh to ${cfg.sshHost} has no usable key — the agent is empty or does not hold this host's key`,
-      remedy: `ssh-add ${key}`,
+      remedy: `ssh-add ${shellPath(key)}`,
     };
   }
   if (
@@ -276,6 +276,14 @@ export function relayFailureCause(cfg, text, deps = {}) {
   };
 }
 
+/** A path for the operator's shell: single-quoted when it holds anything but
+ * plain path characters, with a leading `~/` left bare so that shell expands
+ * it against its own home. */
+function shellPath(path) {
+  const quote = (s) => (/^[\w./:=@-]+$/.test(s) ? s : `'${s.replaceAll("'", `'\\''`)}'`);
+  return path.startsWith("~/") ? `~/${quote(path.slice(2))}` : quote(path);
+}
+
 /** Cache: `ssh -G` is local and cheap, but this runs on a failure path that can
  * fire once per connection. */
 let identityCache;
@@ -285,6 +293,10 @@ let identityCache;
  * source `src/tui/sshtriage.ts` uses. Local only (no network). Falls back to
  * the conventional GCP metadata key when ssh tells us nothing, and is never
  * consulted in `--local` mode, where there is no ssh at all.
+ *
+ * Spelled as ssh spells it, `~/` unexpanded: it is printed for the operator's
+ * shell, and this process may run with another home (the TUI's container).
+ * The home here serves only the existence probe.
  */
 export function sshIdentityFor(cfg, deps = {}) {
   if (cfg.local) return "~/.ssh/id_ed25519";
@@ -299,13 +311,13 @@ export function sshIdentityFor(cfg, deps = {}) {
       .split("\n")
       .map((l) => l.trim())
       .filter((l) => /^identityfile /i.test(l))
-      .map((l) => l.slice("identityfile ".length).trim())
-      .map((f) => (f.startsWith("~/") ? join(home, f.slice(2)) : f));
-    picked = files.find((f) => fileExists(f)) ?? files[0] ?? "";
+      .map((l) => l.slice("identityfile ".length).trim());
+    const here = (f) => (f.startsWith("~/") ? join(home, f.slice(2)) : f);
+    picked = files.find((f) => fileExists(here(f))) ?? files[0] ?? "";
   } catch {
     picked = "";
   }
-  const answer = picked || join(home, ".ssh", "google_compute_engine");
+  const answer = picked || "~/.ssh/google_compute_engine";
   if (deps.run === undefined) identityCache = answer;
   return answer;
 }

@@ -143,6 +143,73 @@ describe("the list and the pane", () => {
     await settle();
   });
 
+  // A refresh re-reads the tracker, and a ticket filed or re-ranked meanwhile
+  // moves the rows. The open ticket is the one the operator chose, not a row
+  // number. MUTATION: in installTicketsTab's onLoaded, keep `st.sel` clamped
+  // and drop the find by id — this fails.
+  it("a refresh that reorders the list keeps the same ticket open, at the same scroll", () => {
+    let tickets = [ticket("FT-0301"), ticket("FT-0302", "claimed", 80), ticket("FT-0303")];
+    const rig = learningRig({ readTickets: () => tickets });
+    rig.app.tab = "tickets";
+    rig.learning.store.reloadTickets();
+    key(rig, { kind: "down" });
+    screenOf(rig, 120, 24);
+    key(rig, { kind: "newer" });
+    expect(rig.learning.tickets).toMatchObject({ sel: 1, scroll: 5 });
+
+    // A new ticket lands above it: the open one is now the third row.
+    tickets = [ticket("FT-0304"), ...tickets];
+    rig.learning.store.reloadTickets();
+    expect(rig.learning.tickets).toMatchObject({ sel: 2, scroll: 5 });
+    expect(screenOf(rig, 120, 24)).toContain("Ticket FT-0302");
+    expect(screenOf(rig, 120, 24)).toContain("line 5");
+  });
+
+  it("a refresh that drops the open ticket opens its neighbour from the top", () => {
+    let tickets = [
+      ticket("FT-0301"),
+      ticket("FT-0302", "claimed", 80),
+      ticket("FT-0303", "open", 80),
+    ];
+    const rig = learningRig({ readTickets: () => tickets });
+    rig.app.tab = "tickets";
+    rig.learning.store.reloadTickets();
+    key(rig, { kind: "down" });
+    screenOf(rig, 120, 24);
+    key(rig, { kind: "newer" });
+    expect(rig.learning.tickets.scroll).toBe(5);
+
+    // The open ticket was resolved: it leaves the actionable list. Another ticket
+    // takes its row, and that ticket's body is read from its first line —
+    // never at the scroll the operator had reached in a different one.
+    tickets = [ticket("FT-0301"), ticket("FT-0302", "resolved", 80), ticket("FT-0303", "open", 80)];
+    rig.learning.store.reloadTickets();
+    expect(rig.learning.tickets).toMatchObject({ sel: 1, scroll: 0 });
+    expect(screenOf(rig, 120, 24)).toContain("Ticket FT-0303");
+  });
+
+  it("an unreadable refresh keeps the selection, so the next good read finds the ticket again", () => {
+    let tickets = [ticket("FT-0301"), ticket("FT-0302", "claimed", 80)];
+    let broken = false;
+    const rig = learningRig({
+      readTickets: () => {
+        if (broken) throw new Error("EIO");
+        return tickets;
+      },
+    });
+    rig.learning.store.reloadTickets();
+    key(rig, { kind: "down" });
+    screenOf(rig, 120, 24);
+    key(rig, { kind: "newer" });
+    broken = true;
+    rig.learning.store.reloadTickets();
+    expect(screenOf(rig, 120, 24)).toContain("could not read — EIO");
+    broken = false;
+    tickets = [ticket("FT-0300"), ...tickets];
+    rig.learning.store.reloadTickets();
+    expect(rig.learning.tickets).toMatchObject({ sel: 2, scroll: 5 });
+  });
+
   it("clicking a row selects it", () => {
     const rig = readRig();
     const frame = rig.app.hooks.tabs.tickets!.screen(rig.app, 120, 30);

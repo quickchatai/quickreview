@@ -35,6 +35,7 @@ import {
   laptopLifecycle,
   renderPlan,
 } from "../src/tui/companionplan.js";
+import { keysToTmux } from "../src/tui/termmirror.js";
 import { tmuxSocketRunner } from "../src/tui/tmuxsocket.js";
 
 const OK: DockerResult = { ok: true, stdout: "", stderr: "", code: 0 };
@@ -349,20 +350,36 @@ describe("tmuxSocketRunner: docker exec argv, run on the shared socket", () => {
     expect(res).toEqual(FAIL);
   });
 
+  // A probe by an EARLIER client proves nothing about the moment the command
+  // runs: a companion that stops in between lets the command birth a server
+  // here, in the TUI container. `-N` makes the command itself refuse.
+  // MUTATION: drop the "-N" tmuxSocketRunner puts on a server-starting
+  // command — this fails.
   it.each(["new-session", "new", "start-server"])(
-    "%s runs only after a server proved it is answering, so no server is born here",
+    "%s carries -N itself, so no server is born here even if the companion stops mid-call",
     async (word) => {
-      const down = rig((argv) => (argv.includes("show-options") ? FAIL : OK));
+      const down = rig(() => FAIL);
       const res = await down.runner(["exec", "qcr-companion", "tmux", word, "-d", "-s", "x", "pi"]);
       expect(res.ok).toBe(false);
       expect(res.stderr).toMatch(/tmux server is not up/);
-      expect(down.ran.map((a) => a[2])).toEqual(["show-options"]);
+      expect(res.stderr).toContain("no server running");
+      expect(down.ran).toEqual([["-S", "/run/qcr-tmux/c.sock", "-N", word, "-d", "-s", "x", "pi"]]);
 
       const up = rig();
       await up.runner(["exec", "qcr-companion", "tmux", word, "-d", "-s", "x", "pi"]);
-      expect(up.ran.map((a) => a[2])).toEqual(["show-options", word]);
+      expect(up.ran).toEqual([["-S", "/run/qcr-tmux/c.sock", "-N", word, "-d", "-s", "x", "pi"]]);
+      // …and a -S the caller chose keeps the guard too.
+      const chosen = rig();
+      await chosen.runner(["exec", "qcr-companion", "tmux", "-S", "/run/qcr-tmux/c.sock", word]);
+      expect(chosen.ran).toEqual([["-S", "/run/qcr-tmux/c.sock", "-N", word]]);
     },
   );
+
+  it("passes on a server-starting command's other failures as tmux said them", async () => {
+    const dup: DockerResult = { ok: false, stdout: "", stderr: "duplicate session: x", code: 1 };
+    const { runner } = rig(() => dup);
+    expect(await runner(["exec", "qcr-companion", "tmux", "new-session", "-s", "x"])).toEqual(dup);
+  });
 
   it("does not probe for a command that cannot start a server", async () => {
     const { runner, ran } = rig();
@@ -441,6 +458,30 @@ describe.skipIf(spawnSync("tmux", ["-V"]).status !== 0)(
       expect(killed.ok).toBe(true);
       // the server stays up with no session (exit-empty off): the TUI can still find it
       expect((await exec("tmux", "show-options", "-s", "exit-empty")).ok).toBe(true);
+    });
+
+    // tmux reads an argument ending in `;` as its command separator, so the
+    // groups keysToTmux builds are typed into a real pane here and read back.
+    // MUTATION: push the literal whole in termmirror's flushLiteral — this fails.
+    it("types semicolons — alone, trailing, inside a run, with Alt — into the pane", async () => {
+      spawnSync("tmux", ["-S", socket, "start-server", ";", "set", "-s", "exit-empty", "off"]);
+      const born = await exec("tmux", "new-session", "-d", "-s", "semi", "cat -v");
+      expect(born.ok, born.stderr).toBe(true);
+      for (const typed of [";", "let x = 1;", "a;b", "p;;", "\x1b;", "\r"])
+        for (const g of keysToTmux(Buffer.from(typed, "utf8"))) {
+          const sent = await exec("tmux", "send-keys", "-t", "semi", ...g);
+          expect(sent.ok, `${JSON.stringify(g)}: ${sent.stderr}`).toBe(true);
+        }
+      // `cat -v` prints what it read after the Enter; the tty echo shows it too.
+      const deadline = Date.now() + 5_000;
+      let shot = "";
+      while (Date.now() < deadline) {
+        shot = (await exec("tmux", "capture-pane", "-p", "-t", "semi")).stdout;
+        if (shot.split("\n").filter((l) => l.trim() !== "").length >= 2) break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      expect(shot.split("\n")[0]).toBe(";let x = 1;a;bp;;^[;");
+      await exec("tmux", "kill-session", "-t", "semi");
     });
   },
 );

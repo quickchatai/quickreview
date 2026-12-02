@@ -270,8 +270,8 @@ export function scrolledRange(offset: number): CaptureRange | undefined {
 /**
  * Type into a live pi session without attaching to it — the board's mirror pane
  * is an embedded terminal, not a photograph. `parts` comes from `keysToTmux`
- * (termmirror.ts): either `["-l", "--", "<literal text>"]` or a run of tmux key names
- * (`Enter`, `Up`, `C-c`, …).
+ * (termmirror.ts): `["-l", "--", "<literal text>"]`, a run of tmux key names
+ * (`Enter`, `Up`, `C-c`, …), or `["-H", …]` key codes for a trailing `;`.
  *
  * This is the one write the TUI makes against a VM tmux session. It touches
  * no GitHub state, so it does not go near the mutation gate — it is the same

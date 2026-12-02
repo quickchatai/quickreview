@@ -646,11 +646,16 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
    * whether or not the rollover and pi spawn behind it ever finish. */
   let companionContainerStarted = false;
   let companionError: string | undefined;
+  /** A companion start is ahead (the boot runs one behind the first frame)
+   * or in flight (the boot's, or a retry's). False once one has ended and
+   * none runs: the column then says "down", not "starting up". */
+  let companionStarting = companionOn;
   // The column exists in every configuration: `--no-companion` and
   // `[companion] enabled = false` decide what runs and what the column says,
   // never whether the right half of the screen is there.
   app.sidebar = new CompanionSidebar(full.companion, companionDocker, {
     available: () => companionUp,
+    starting: () => companionStarting,
     onUpdate: () => app.repaint(),
     // pi's `/copy` inside the container lands in a tmux paste buffer; the
     // column forwards it here, to the host clipboard.
@@ -1127,6 +1132,7 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
   // ---- the bring-up: everything external, behind the first frame ------------
 
   const startCompanion = async (): Promise<void> => {
+    companionStarting = true;
     try {
       // Before the container, never after: the companion's pi extension picks
       // the user namespace it writes into by listing `viking://user/`, and
@@ -1242,6 +1248,9 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
         else if (step?.state === "pending") progress.skip(key, "companion unavailable");
       }
       app.notice(`companion unavailable: ${companionError}`);
+    } finally {
+      companionStarting = false;
+      app.repaint();
     }
   };
   const companionStateDir = join(sandboxRoot(), "state", "companion");

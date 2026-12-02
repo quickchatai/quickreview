@@ -80,9 +80,12 @@ export interface ConnectionProbes {
   controlPath?: string;
   /** That path exists on disk (a socket is there, live or not). */
   controlSocketExists: boolean;
-  /** Identity files ssh would offer for this host (`ssh -G`), expanded. */
+  /** Identity files ssh would offer for this host, as `ssh -G` spells them:
+   * a `~/` stays unexpanded, because they are printed for the operator's
+   * shell, whose home this process may not share (a containerised TUI). */
   identityFiles: string[];
-  /** The key we name in the remedy — the first identity that exists on disk. */
+  /** The key we name in the remedy — the first identity that exists on disk
+   * (probed at its local path), spelled as in `identityFiles`. */
   identity?: string;
   /** Fingerprint of `<identity>.pub`, when readable. */
   identityFingerprint?: string;
@@ -186,10 +189,14 @@ export function agentHoldsIdentity(p: ConnectionProbes): "yes" | "no" | "unknown
  * sshAddFollowUp says what comes after. */
 export function sshAddRemedy(p: ConnectionProbes): string {
   const named = p.identity ?? p.identityFiles[0];
-  // A resolved path is quoted so a space in it stays one argument; the generic
-  // fallback is left bare so the shell expands its `~`.
-  const add = `ssh-add ${named === undefined ? "~/.ssh/id_ed25519" : shellQuote(named)}`;
+  const add = `ssh-add ${shellPath(named ?? "~/.ssh/id_ed25519")}`;
   return p.agent.reachable ? add : `eval "$(ssh-agent -s)" && ${add}`;
+}
+
+/** A path for the operator's shell: quoted so a space stays one argument,
+ * with a leading `~/` left bare so that shell expands it against its home. */
+function shellPath(path: string): string {
+  return path.startsWith("~/") ? `~/${shellQuote(path.slice(2))}` : shellQuote(path);
 }
 
 /** After an sshAddRemedy that starts an agent: that agent lives in the
@@ -248,6 +255,19 @@ export function classifyConnection(p: ConnectionProbes): ConnectionDiagnosis {
     return {
       kind: "unknown",
       cause: `${p.host} refused the non-interactive probe with something a key cannot fix — ${evidence || "an interactive authentication step"}`,
+      remedy: `ssh -v ${p.host} true`,
+      ...(evidence ? { detail: evidence } : {}),
+    };
+  }
+  if (keyIsRelevant && holdsKey === "yes") {
+    // The agent offered the very key ssh names (its fingerprint is listed), so
+    // an `ssh-add` of it again cannot change the answer: the host does not
+    // take that key, or gave up before reaching it. Say that, and give the
+    // verbose run that shows which keys were offered and refused.
+    const key = p.identity ?? p.identityFiles[0] ?? "the key";
+    return {
+      kind: "unknown",
+      cause: `ssh to ${p.host} was refused although the agent already holds ${key} — loading it again cannot help: ${p.host} does not take that key for this user, or gave up before reaching it`,
       remedy: `ssh -v ${p.host} true`,
       ...(evidence ? { detail: evidence } : {}),
     };
@@ -467,11 +487,27 @@ export function localDaemonProbeArgv(cfg: TuiConfig): { cmd: string; argv: strin
     : { cmd: "docker", argv: inspect };
 }
 
-/** How to bring the stack up from here. */
-export function composeUpRemedy(projectDir: string | undefined, container: string): string {
-  return projectDir
-    ? `docker compose --project-directory ${shellQuote(projectDir)} up -d`
-    : `docker start ${shellQuote(container)}`;
+/** `docker` as this user runs it in their own shell: under sudo when [tui]
+ * sudo_docker says Docker needs it (the probe ran `sudo -n docker`). No `-n`
+ * here — that shell can answer a password prompt. */
+function dockerCommand(cfg: Pick<TuiConfig, "sudo_docker">): string {
+  return cfg.sudo_docker ? "sudo docker" : "docker";
+}
+
+/** How to bring the daemon container up from the operator's shell. Compose
+ * creates the container whether or not it exists; `docker start` only starts
+ * one that does, so it answers only for a container that is `present` when
+ * no project directory is known. */
+export function composeUpRemedy(
+  cfg: Pick<TuiConfig, "container" | "sudo_docker">,
+  projectDir: string | undefined,
+  present: boolean,
+): string {
+  const docker = dockerCommand(cfg);
+  if (projectDir) return `${docker} compose --project-directory ${shellQuote(projectDir)} up -d`;
+  return present
+    ? `${docker} start ${shellQuote(cfg.container)}`
+    : `${docker} compose up -d   # in the directory that holds the stack's compose file`;
 }
 
 /** Pure: the local route's diagnosis from one `docker inspect`. */
@@ -495,14 +531,14 @@ export function classifyLocal(
     return {
       kind: "local-down",
       cause: `the daemon container ${c} is ${out || "not running"} — start it`,
-      remedy: composeUpRemedy(projectDir, c),
+      remedy: composeUpRemedy(cfg, projectDir, true),
     };
   }
   if (res.timedOut) {
     return {
       kind: "local-docker",
       cause: "local Docker did not answer in time",
-      remedy: "docker info",
+      remedy: `${dockerCommand(cfg)} info`,
       ...detail,
     };
   }
@@ -512,7 +548,7 @@ ${res.stdout}`;
     return {
       kind: "local-down",
       cause: `no daemon container ${c} on this machine — the compose stack is not up (it starts at onboarding's bring-up step)`,
-      remedy: composeUpRemedy(projectDir, c),
+      remedy: composeUpRemedy(cfg, projectDir, false),
     };
   }
   if (/a password is required|a terminal is required/i.test(text)) {
@@ -543,7 +579,7 @@ ${res.stdout}`;
   return {
     kind: "local-docker",
     cause: `local Docker is not answering — ${evidence || "no error text"}`,
-    remedy: "docker info",
+    remedy: `${dockerCommand(cfg)} info`,
     ...detail,
   };
 }
@@ -610,8 +646,13 @@ export async function triageConnection(
   const host = cfg.ssh_host;
 
   const dump = parseSshConfigDump((await run("ssh", ["-G", host], CONFIG_TIMEOUT_MS)).stdout);
-  const identityFiles = dump.identityFiles.map((p) => expandHome(p, home));
-  const identity = identityFiles.find((p) => exists(p)) ?? identityFiles[0];
+  // The identities keep ssh's own spelling, `~/` unexpanded: the remedy is
+  // pasted into the operator's shell, which expands it against ITS home. This
+  // process's home can be another one (the TUI in the host wrapper's
+  // container), so it serves only the local probes — exists, the .pub.
+  const identityFiles = dump.identityFiles;
+  const here = (p: string): string => expandHome(p, home);
+  const identity = identityFiles.find((p) => exists(here(p))) ?? identityFiles[0];
   const controlPath = expandControlPath(dump.controlPath, dump, home);
 
   // `connect.ts` already owns this argv — one spelling of "is the master
@@ -621,8 +662,8 @@ export async function triageConnection(
 
   const agent = parseAgentList(await run("ssh-add", ["-l"], CONFIG_TIMEOUT_MS));
   let identityFingerprint: string | undefined;
-  if (identity && exists(`${identity}.pub`)) {
-    const fp = await run("ssh-keygen", ["-lf", `${identity}.pub`], CONFIG_TIMEOUT_MS);
+  if (identity && exists(`${here(identity)}.pub`)) {
+    const fp = await run("ssh-keygen", ["-lf", `${here(identity)}.pub`], CONFIG_TIMEOUT_MS);
     identityFingerprint = fp.stdout.split(/\s+/).find((t) => t.includes(":"));
   }
 
