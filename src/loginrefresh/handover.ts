@@ -30,7 +30,7 @@
 import { randomBytes } from "node:crypto";
 import { readFileSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { loginLockHeld } from "./lock.js";
+import { LOGIN_FILE_MODE, loginLockHeld } from "./lock.js";
 import {
   LOCK_FILE,
   PAUSE_FILE,
@@ -162,12 +162,12 @@ export async function holdRefresher(agentDir: string, o: HoldOptions = {}): Prom
     why: `can't write ${path}: ${err instanceof Error ? err.message : String(err)}`,
   });
   try {
-    writeFileSync(mark, "", { mode: 0o660, flag: "wx" });
+    writeFileSync(mark, "", { mode: LOGIN_FILE_MODE, flag: "wx" });
   } catch (err) {
     return cantWrite(mark, err);
   }
   try {
-    writeFileSync(pause, "", { mode: 0o660 });
+    writeFileSync(pause, "", { mode: LOGIN_FILE_MODE });
   } catch (err) {
     // Only this hold's own mark goes: the other logins' files stay as they were.
     removeQuietly(mark);

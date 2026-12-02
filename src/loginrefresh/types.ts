@@ -1,6 +1,10 @@
 // The refresher's published state. Its own module, so `src/state.ts` can type
 // the heartbeat block without importing the supervisor.
 
+/** The refresh margin beyond pi's window, in minutes, when none is configured
+ * (`[login_refresh] margin_min` and the refresher's own env default). */
+export const DEFAULT_LOGIN_MARGIN_MIN = 90;
+
 /** An OAuth entry the refresher left alone, and why. */
 export interface LoginRefreshSkip {
   provider: string;

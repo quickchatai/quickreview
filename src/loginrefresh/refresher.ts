@@ -88,7 +88,10 @@ export const PAUSE_POLL_MS = 2_000;
 /** A pause file older than this was left behind and is lifted. */
 export const PAUSE_STALE_MS = 15 * 60_000;
 /** pi refreshes an OAuth token with less than this left (pi-ai auth/resolve.js
- * DEFAULT_OAUTH_MINIMUM_VALIDITY_MS). VERIFY-ON-PIN. */
+ * DEFAULT_OAUTH_MINIMUM_VALIDITY_MS). VERIFY-ON-PIN. This process may not
+ * import src/engine/, so the borrower admission's `PI_REFRESH_MARGIN_MS` is the
+ * same number declared there; tests/loginrefresh-single-source.test.ts pins
+ * the two equal. */
 export const PI_REFRESH_WINDOW_MS = 5 * 60_000;
 /** A refresh request is abandoned after this (pi's own bound). */
 export const REFRESH_TIMEOUT_MS = 15_000;
@@ -112,7 +115,18 @@ export type RefreshFn = (
   provider: string,
   credential: OAuthEntry,
   signal: AbortSignal,
-) => Promise<Omit<OAuthEntry, "type"> & { type?: "oauth" }>;
+) => Promise<RefreshedCredential>;
+
+/** What a refresh returns: the credential's required fields, whole, so an
+ * adapter that drops one fails to compile. (`Omit` on `OAuthEntry` would not:
+ * its index signature collapses the named fields.) */
+export interface RefreshedCredential {
+  type?: "oauth";
+  access: string;
+  refresh: string;
+  expires: number;
+  [key: string]: unknown;
+}
 
 /** Why an entry with no flow is left alone, as the status file says it. */
 export const NO_OAUTH_FLOW = "pi has no OAuth flow for it";
