@@ -779,6 +779,34 @@ describe("[lens] extensions/lens.ts in an interactive pi", () => {
     ).toThrow(/QCR_LENS_AGENTS_DIR is not an absolute path/);
   });
 
+  // A host with no round names where the lens ledger goes (the native
+  // companion: its agent dir is the user's own, shared by every install).
+  // MUTATION: ignore QCR_LENS_LEDGER_FILE — the ledger lands in the agent dir and this fails.
+  it("keeps its lens ledger where QCR_LENS_LEDGER_FILE names, beside a round's ledger first, and refuses a relative one", () => {
+    const { QCR_LEDGER_FILE: _round, ...noRound } = shimEnv();
+    const agentDir = noRound["PI_CODING_AGENT_DIR"]!;
+    const named = join(dir, "install", "lens-ledger.jsonl");
+    // no round, nothing named: the agent dir (a container companion's own)
+    expect(lensRunConfigFromEnv(noRound, rig.host, dir).ledgerPath).toBe(
+      join(agentDir, "lens-ledger.jsonl"),
+    );
+    const cfg = lensRunConfigFromEnv({ ...noRound, QCR_LENS_LEDGER_FILE: named }, rig.host, dir);
+    expect(cfg.ledgerPath).toBe(named);
+    // the sessions do not follow it: an interactive pi with no round keeps none
+    expect(cfg.sessionsDir).toBeUndefined();
+    // a round's ledger wins, and its sessions sit beside it as before
+    const round = lensRunConfigFromEnv(
+      { ...shimEnv(), QCR_LENS_LEDGER_FILE: named },
+      rig.host,
+      dir,
+    );
+    expect(round.ledgerPath).toBe(join(dir, "round", "lens-ledger.jsonl"));
+    expect(round.sessionsDir).toBe(join(dir, "round", "lens-sessions"));
+    expect(() =>
+      lensRunConfigFromEnv({ ...noRound, QCR_LENS_LEDGER_FILE: "lens.jsonl" }, rig.host, dir),
+    ).toThrow(/QCR_LENS_LEDGER_FILE is not an absolute path/);
+  });
+
   /** A session's model and pi's registry over it, by shape: `logins` are the
    * providers pi has a credential for. The providers are made up. */
   const sessionModel = (provider: string, id: string) => ({

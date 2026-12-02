@@ -173,6 +173,11 @@ export const EXTENSION_ENV: Readonly<Record<string, ExtensionEnvEntry>> = {
     readers: ["lens.ts"],
     note: "where an interactive pi's lens agents are, when not its agent dir's own agents/ (the native companion names the shipped set)",
   },
+  QCR_LENS_LEDGER_FILE: {
+    kind: "extension-config",
+    readers: ["lens.ts"],
+    note: "where an interactive pi with no round (no QCR_LEDGER_FILE) appends its lens ledger, when not its agent dir (the native companion names its per-install dir; its lens sessions do not move)",
+  },
   QCR_SUBAGENT_MAX_CONCURRENCY: {
     kind: "extension-config",
     readers: ["setup.ts"],
