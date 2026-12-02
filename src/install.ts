@@ -216,15 +216,20 @@ export type ProfileMigrateOutcome =
   /** `$QCR_CONFIG` is set: nothing moves (see migrateProfiles). */
   | { kind: "override"; name: string; path: string };
 
-/** Relative path → bytes, for every file under `dir` (sorted). */
-function treeFiles(dir: string): Map<string, Buffer> {
-  const out = new Map<string, Buffer>();
+/** Relative path → bytes for every file under `dir`, and → null for every
+ * directory: an empty directory is part of a profile too (a non-inheriting
+ * profile's `addenda/` must exist to load, profiles.ts `mustBeDir`), so two
+ * trees that differ only in one are different profiles. */
+function treeFiles(dir: string): Map<string, Buffer | null> {
+  const out = new Map<string, Buffer | null>();
   const walk = (rel: string): void => {
     for (const entry of readdirSync(join(dir, rel), { withFileTypes: true })) {
       const path = rel === "" ? entry.name : join(rel, entry.name);
       // A symlinked directory is walked like a real one (never read as a file).
-      if (entry.isDirectory() || isDirectory(join(dir, path))) walk(path);
-      else out.set(path, readFileSync(join(dir, path)));
+      if (entry.isDirectory() || isDirectory(join(dir, path))) {
+        out.set(path, null);
+        walk(path);
+      } else out.set(path, readFileSync(join(dir, path)));
     }
   };
   walk("");
@@ -270,7 +275,10 @@ function sameTree(a: string, b: string): boolean {
   if (left.size !== right.size) return false;
   for (const [path, bytes] of left) {
     const other = right.get(path);
-    if (other === undefined || !bytes.equals(other)) return false;
+    if (other === undefined) return false;
+    if (bytes === null || other === null) {
+      if (bytes !== other) return false;
+    } else if (!bytes.equals(other)) return false;
   }
   return true;
 }

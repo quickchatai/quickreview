@@ -498,6 +498,26 @@ describe("migrateProfiles", () => {
     expect(migrateProfiles({ root, env }).map((o) => o.kind)).toEqual(["conflict"]);
   });
 
+  // A profile's empty directory is part of what makes it load: a
+  // non-inheriting profile needs its `addenda/` even when it is empty
+  // (profiles.ts `mustBeDir`). Two copies whose files agree but whose
+  // directories do not are different profiles.
+  // MUTATION: record no entry for a directory in treeFiles — the checkout's
+  // loadable copy is "deduplicated" away and only the home's remains.
+  it("an empty directory one copy lacks is a difference, never a duplicate", () => {
+    const from = join(root, "profiles", "house");
+    const to = join(configHome(env), "profiles", "house");
+    put(join(from, "profile.toml"), "inherit = false\n");
+    mkdirSync(join(from, "addenda"));
+    put(join(to, "profile.toml"), "inherit = false\n");
+    expect(migrateProfiles({ root, env }).map((o) => o.kind)).toEqual(["conflict"]);
+    expect(statSync(join(from, "addenda")).isDirectory()).toBe(true);
+    // Once the home holds the directory too, the pair is a duplicate.
+    mkdirSync(join(to, "addenda"));
+    expect(migrateProfiles({ root, env }).map((o) => o.kind)).toEqual(["deduplicated"]);
+    expect(existsSync(from)).toBe(false);
+  });
+
   it("a home profile that is a link to the checkout's is never 'deduplicated' away (selfscan)", () => {
     const from = putProfile(root, "house", "only copy\n");
     mkdirSync(join(configHome(env), "profiles"), { recursive: true });
