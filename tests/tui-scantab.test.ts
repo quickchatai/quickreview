@@ -654,6 +654,53 @@ describe("the stage 2 plan", () => {
     });
   });
 
+  // A run record that could not be read is not "no scan is running": the
+  // approval it would gate stays unoffered, and the plan says why.
+  // MUTATION: gate ⏎ on `!isRunning(deps)` again — this fails.
+  it("an unreadable run record offers no approval and writes no start request", async () => {
+    const { app, s, type, screen } = rig({ running: false });
+    writeFileSync(join(s.home, "scan", "run.json"), "{torn");
+    s.store.reload();
+    await driving(app, () => {
+      type("P");
+      expect(barLabels(app)).not.toContain("⏎ approve");
+      expect(screen()).toContain("could not read whether a scan is running");
+      type("\r");
+      expect(existsSync(join(s.home, STAGE2_START_FILE))).toBe(false);
+    });
+  });
+
+  // ⏎ approves the kept total — the hard stop. A frame too short for it must
+  // not offer the button: the list gives up rows first, and when even that
+  // cannot fit the total, ⏎ is withheld.
+  // MUTATION: restore the list's floor of four rows and the ungated ⏎ — red.
+  it("a short terminal never offers ⏎ approve without the total it approves on screen", async () => {
+    const { app, s, type } = rig({ running: false });
+    await driving(app, () => {
+      type("P");
+      const seen: number[] = [];
+      for (let rows = 5; rows <= 24; rows++) {
+        const text = app.hooks.tabs.scan!.screen(app, COLS, rows).lines.map(stripAnsi).join("\n");
+        const total = text.includes("2/2 row(s) · $10.90 — the hard stop");
+        const painted = text.includes("⏎ approve");
+        const offered = barLabels(app).includes("⏎ approve");
+        expect(painted, `rows=${rows}: the bar paints what the keys answer`).toBe(offered);
+        expect(offered && !total, `rows=${rows}: ⏎ offered with the total off screen`).toBe(false);
+        if (offered) seen.push(rows);
+        if (!offered) {
+          type("\r");
+          expect(existsSync(join(s.home, STAGE2_START_FILE)), `rows=${rows}`).toBe(false);
+        }
+      }
+      // Not a gate that never opens: the list gives up its rows before the
+      // total, so a pane of four rows (title, one plan row, rule, total)
+      // already carries both — here the 10-row terminal, under the two-row
+      // header and the bar.
+      expect(seen.length).toBeGreaterThan(0);
+      expect(Math.min(...seen)).toBeLessThanOrEqual(10);
+    });
+  });
+
   it("no proposal yet: the plan says so and offers nothing to approve", async () => {
     const { app, type, screen } = rig({ running: false, proposal: false });
     await driving(app, () => {

@@ -513,6 +513,10 @@ export interface ScanTabState {
   scroll: number;
   /** The furthest `scroll` the last paint could use — written by the frame. */
   scrollMax: number;
+  /** Whether the last paint of the plan showed its kept total — written by
+   * the frame. ⏎ approves that total, the hard stop, so it is offered only
+   * while the total is on screen. */
+  planTotalShown: boolean;
 }
 
 export interface ScanTabDeps {
@@ -568,10 +572,17 @@ function runDisplay(run: ScanRun, deps: ScanTabDeps): ScanRun["state"] | "interr
   return interruption(run, deps) !== null ? "interrupted" : run.state;
 }
 
-const isRunning = (deps: ScanTabDeps): ScanRun | null => {
+/** The run that is running, `null` when the record says none is, and
+ * `undefined` when the record was not read (not yet, or it could not be): an
+ * unknown, which offers nothing that needs "none is running". */
+const runningRun = (deps: ScanTabDeps): ScanRun | null | undefined => {
+  const runs = deps.store.runs;
+  if (runs === undefined || runs.kind === "unreadable") return undefined;
   const run = deps.store.current();
   return run !== null && runDisplay(run, deps) === "running" ? run : null;
 };
+
+const isRunning = (deps: ScanTabDeps): ScanRun | null => runningRun(deps) ?? null;
 
 function proposalOf(deps: ScanTabDeps): StoredStage2Proposal | null {
   return deps.store.proposal?.kind === "read" ? deps.store.proposal.proposal : null;
@@ -592,7 +603,10 @@ export function scanKeys(deps: ScanTabDeps, st: ScanTabState): LiveKeys {
   const running = isRunning(deps);
   if (st.pane === "plan") {
     const p = proposalOf(deps);
-    if (p && !running && keptIds(st, p).length > 0) bar.push({ key: "\r", label: "⏎ approve" });
+    // Approve needs a run record that says none is running (not one that
+    // could not be read) and the total it approves on screen.
+    if (p && runningRun(deps) === null && st.planTotalShown && keptIds(st, p).length > 0)
+      bar.push({ key: "\r", label: "⏎ approve" });
     if (p && p.rows[st.planSel]?.status === "run") bar.push({ key: " ", label: "space toggle" });
     if (running) bar.push({ key: "x", label: "x stop" });
     bar.push({ key: "\x1b", label: "Esc back" });
@@ -829,12 +843,14 @@ function detailLines(i: ReportItem | undefined, width: number): string[] {
   return out;
 }
 
+/** The plan pane's rows, and the index of its kept-total row (-1 when
+ * there is no proposal to total). */
 function planRows(
   deps: ScanTabDeps,
   st: ScanTabState,
   rightW: number,
   bodyRows: number,
-): Array<ZonedRow<ScanAction>> {
+): { right: Array<ZonedRow<ScanAction>>; totalAt: number } {
   const right: Array<ZonedRow<ScanAction>> = [];
   const row = (chunks: Array<RowChunk<ScanAction>>): void => void right.push(zonedRow(chunks));
   // What this frame shows is what ⏎ and space may act on (`ScanTabState.shown`).
@@ -846,7 +862,7 @@ function planRows(
         text: `${sectionTitle("STAGE 2 PLAN")} ${emptyLine({ kind: "unread", how: "r reads it" })}`,
       },
     ]);
-    return right;
+    return { right, totalAt: -1 };
   }
   if (read.kind === "unreadable") {
     row([
@@ -854,7 +870,7 @@ function planRows(
         text: `${sectionTitle("STAGE 2 PLAN")} ${emptyLine({ kind: "unreadable", why: read.why })}`,
       },
     ]);
-    return right;
+    return { right, totalAt: -1 };
   }
   const p = read.proposal;
   if (p === null) {
@@ -863,7 +879,7 @@ function planRows(
         text: `${sectionTitle("STAGE 2 PLAN")} ${emptyLine({ kind: "none", what: "ask the companion to propose stage 2 (after stage 1)" })}`,
       },
     ]);
-    return right;
+    return { right, totalAt: -1 };
   }
   // A deep proposal: the companion's rows, then the floor (`floor-<n>`).
   const floorN = p.rows.filter((r) => r.floor).length;
@@ -876,7 +892,12 @@ function planRows(
   ]);
   st.shown = p.key;
   const off = st.planOff.key === p.key ? st.planOff.rows : [];
-  const cap = Math.max(4, bodyRows - 9);
+  const running = runningRun(deps);
+  // Below the list: the rule, the kept total, the budget and, when it is
+  // there, the running/unknown note. The list keeps four rows while the
+  // pane has room, and gives them up before the total does.
+  const after = 3 + (running !== null ? 1 : 0);
+  const cap = Math.max(1, Math.min(Math.max(4, bodyRows - 9), bodyRows - 1 - after));
   const start = windowStart(st.planSel, p.rows.length, cap);
   p.rows.slice(start, start + cap).forEach((r, k) => {
     const i = start + k;
@@ -901,14 +922,21 @@ function planRows(
   });
   row([{ text: `${MUTED}${"─".repeat(Math.max(0, rightW - 3))}${RESET}` }]);
   const kept = keptRows(p.rows, off.length > 0 ? keptIds(st, p) : undefined);
+  const totalAt = right.length;
   row([{ text: keptLine(kept, p) }]);
   row([
     {
       text: `${MUTED}${p.budget_usd === null ? "no budget" : `budget ${usd(p.budget_usd)}`}${p.over_budget_usd > 0 ? ` · ${usd(p.over_budget_usd)} over it, left out` : ""}${p.validator ? " · validator on" : ""}${RESET}`,
     },
   ]);
-  if (isRunning(deps))
+  if (running)
     row([{ text: `${WARN}a scan is running — approve when it ends (x stops it)${RESET}` }]);
+  else if (running === undefined)
+    row([
+      {
+        text: `${WARN}could not read whether a scan is running — nothing to approve until it can (r reads again)${RESET}`,
+      },
+    ]);
   const sel = p.rows[st.planSel];
   if (sel) {
     row([{ text: "" }]);
@@ -920,7 +948,7 @@ function planRows(
     const names = [...sel.files, ...sel.tests].map((f) => asText(f.path));
     row([{ text: truncate(`${MUTED}${names.join(", ")}${RESET}`, rightW - 3) }]);
   }
-  return right;
+  return { right, totalAt };
 }
 
 /** The plan's total line: the kept rows and the stop they run under — their
@@ -948,14 +976,24 @@ export function renderScanTab(
     0,
     rule(cols, "┌", "┐", [`${HEADING}quickreview${RESET}`, modeBadge(app.dryRun), "scan"]),
   );
-  const live = scanKeys(deps, st);
   const header = headerLines(deps, app.repo);
   header.forEach((h, k) =>
     frame.boxRow(1 + k, [{ text: ` ${truncate(h, cols - 3)}`, width: cols - 2 }]),
   );
   const top = 1 + header.length;
-  const bodyRows = rows - 1 - top - barHeight("scan", cols, live.bar);
   const { leftW, rightW } = splitWidths(cols);
+  if (st.pane === "plan") {
+    // Is the kept total on this frame? Decided at the bar that carries ⏎ —
+    // the tallest this pane paints — so a bar without it, never taller, can
+    // only leave the total where the decision saw it or lower the pane's
+    // floor; ⏎ never appears beside a total pushed off screen.
+    const tallest = scanKeys(deps, { ...st, planTotalShown: true }).bar;
+    const room = rows - 1 - top - barHeight("scan", cols, tallest);
+    const { totalAt } = planRows(deps, st, rightW, room);
+    st.planTotalShown = totalAt >= 0 && totalAt < room;
+  }
+  const live = scanKeys(deps, st);
+  const bodyRows = rows - 1 - top - barHeight("scan", cols, live.bar);
   const v = view(deps, st);
   st.unit = Math.min(st.unit, v.units.length - 1);
   st.item = Math.min(st.item, Math.max(0, v.items.length - 1));
@@ -1000,7 +1038,7 @@ export function renderScanTab(
     });
 
   let right: Array<ZonedRow<ScanAction>>;
-  if (st.pane === "plan") right = planRows(deps, st, rightW, bodyRows);
+  if (st.pane === "plan") right = planRows(deps, st, rightW, bodyRows).right;
   else {
     // No plan on screen: nothing it showed may be acted on.
     st.shown = null;
@@ -1101,6 +1139,7 @@ export function installScanTab(app: App, deps: ScanTabDeps): ScanTabState {
     pending: [],
     scroll: 0,
     scrollMax: 0,
+    planTotalShown: false,
   };
   const now = (): Date => deps.now?.() ?? new Date();
   let lastZones: Zone<ScanAction>[] = [];

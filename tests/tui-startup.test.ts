@@ -174,9 +174,11 @@ function fakeTerminal(): {
       // The first frame is the first write that carries the LAYOUT (its top
       // bar), not the alt-screen switch alone: a cleared screen with nothing
       // on it is not a frame, and everything external must be behind the
-      // real one.
+      // real one. The bar itself, not the word: a pre-start notice line can
+      // name a `quickreview-…` container, and marking the paint there would
+      // count everything between it and the real frame as behind the frame.
       const log = startupLog();
-      if (log.paintedAt === undefined && stripAnsi(s).includes("quickreview")) {
+      if (log.paintedAt === undefined && /┌ quickreview/.test(stripAnsi(s))) {
         log.paintedAt = log.entries.length;
         log.entries.push("FIRST PAINT");
         resolvePainted();
