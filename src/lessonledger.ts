@@ -434,7 +434,10 @@ export class LessonLedger {
    * Apply one OPERATOR change. The caller (wire.ts's command handler) is only
    * ever reached from the sealed operator channel — `executeCommand` refuses
    * every other issuer — so this does not ask who is calling. Idempotent: a
-   * second `lessons-off` is a no-op that still answers with the state.
+   * second `lessons-off` is a no-op that still answers with the state. One
+   * IMMEDIATE transaction: it reads the standing switch before it writes, and
+   * a deferred one would throw SQLITE_BUSY at once beside a second writer
+   * instead of waiting inside busy_timeout.
    */
   apply(change: LessonSwitchChange, file: string): LessonSwitchState & { changed: boolean } {
     const at = this.ts();
@@ -476,7 +479,7 @@ export class LessonLedger {
         }
       }
     });
-    tx();
+    tx.immediate();
     const state = this.switchState();
     this.store.logEvent("lesson_switch_changed", null, {
       action: change.action,
