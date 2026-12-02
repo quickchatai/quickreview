@@ -450,7 +450,7 @@ export class WorktreeManager {
   constructor(opts: WorktreeManagerOptions) {
     this.root = opts.root;
     // Never inside a package-manager install's package, which an update
-    // replaces: the state home keeps it (src/homes.ts `baseCloneDir`).
+    // replaces: the daemon home keeps it (src/homes.ts `baseCloneDir`).
     this.basePath = baseCloneDir(opts.root, opts.cloneDir ?? repoCloneDirName(opts.repo));
     this.wtRoot = join(opts.root, "wt");
     this.cloneUrl = opts.cloneUrl ?? cloneUrlFor(opts.repo);

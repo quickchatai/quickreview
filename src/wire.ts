@@ -749,12 +749,13 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
   const { cfg, root, gate, adapter, sessions } = parts;
   // The daemon's state, where every reader of it opens it (src/homes.ts
   // operatorStateDir): put there first, before anything opens it. A
-  // package-manager install keeps it in the state home and reaches it from
-  // `<root>/state` too, where its sessions write; an install that cannot is
-  // refused in one line at the entry (src/configrefusal.ts).
+  // package-manager install keeps it in its daemon home and reaches it from
+  // `<root>/state` too, where its sessions write; an install that cannot, or
+  // whose state home still holds an earlier build's, is refused in one line
+  // at the entry (src/configrefusal.ts).
   const stateDir = placeDaemonState(root);
   // The end-of-day digests, where the rule keeps them beside the state (the
-  // state home for a package-manager install, never inside the package).
+  // daemon home for a package-manager install, never inside the package).
   const digestDir = operatorDir(root, "digest");
   const memoryBootAt = new Date();
   const log = (msg: string, extra?: unknown) => console.log(`[quickreviewd] ${msg}`, extra ?? "");

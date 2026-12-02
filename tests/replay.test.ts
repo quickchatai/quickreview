@@ -30,6 +30,7 @@ import {
   type RegressionCase,
   type SandboxFinding,
 } from "../src/regression.js";
+import { daemonHome } from "../src/homes.js";
 import { isSandboxSession, prOfSession } from "../src/sessions.js";
 import { DAEMON_GIT_PINS } from "../src/worktrees.js";
 import {
@@ -305,16 +306,17 @@ describe("the safety assertions bind per case", () => {
     expect(() => assertScratchIsolation(SCRATCH, SANDBOX)).not.toThrow();
   });
 
-  // A package-manager install's daemon keeps its worktrees in the state home
+  // A package-manager install's daemon keeps its worktrees in its daemon home
   // (src/homes.ts operatorDir), reached from <root>/wt only through a link.
   // MUTATION: guard only join(root, "wt") in assertScratchIsolation — a
   // scratch root among the live worktrees passes, and this fails.
-  it("refuses a scratch root among a package-manager install's worktrees, where the state home keeps them", () => {
+  it("refuses a scratch root among a package-manager install's worktrees, where the daemon home keeps them", () => {
     const tmp = mkdtempSync(join(tmpdir(), "qcr-replay-installed-"));
     try {
       const pkg = join(tmp, "prefix", "lib", "node_modules", "@quickchatai", "quickreview");
-      const home = join(tmp, "state-home");
-      vi.stubEnv("QCR_STATE_HOME", home);
+      vi.stubEnv("QCR_STATE_HOME", join(tmp, "state-home"));
+      vi.stubEnv("XDG_STATE_HOME", join(tmp, "xdg-state"));
+      const home = daemonHome();
       expect(() => assertScratchIsolation(join(home, "wt", "pr-5362"), pkg)).toThrow(
         /worktree area/,
       );
@@ -328,16 +330,17 @@ describe("the safety assertions bind per case", () => {
 
   // The replay reads the live base clone and runs on the live pi home (where
   // the model login lives): in a package-manager install both are where the
-  // daemon keeps them, in the state home (src/homes.ts baseCloneDir,
+  // daemon keeps them, in its daemon home (src/homes.ts baseCloneDir,
   // operatorDir), never inside the package.
   // MUTATION: default ScratchReplay's baseClone to join(sandboxRoot, cloneDir)
   // again, or root nodeReplayIo's pi home at join(sandboxRoot, "pihome") — this fails.
-  it("reads a package-manager install's base clone and pi home where the state home keeps them", async () => {
+  it("reads a package-manager install's base clone and pi home where the daemon home keeps them", async () => {
     const tmp = mkdtempSync(join(tmpdir(), "qcr-replay-installed-"));
     try {
       const pkg = join(tmp, "prefix", "lib", "node_modules", "@quickchatai", "quickreview");
-      const home = join(tmp, "state-home");
-      vi.stubEnv("QCR_STATE_HOME", home);
+      vi.stubEnv("QCR_STATE_HOME", join(tmp, "state-home"));
+      vi.stubEnv("XDG_STATE_HOME", join(tmp, "xdg-state"));
+      const home = daemonHome();
       const r = replayer(fakeIo(), { sandboxRoot: pkg, scratchRoot: join(tmp, "scratch") });
       expect((r as unknown as { o: { baseClone: string } }).o.baseClone).toBe(
         join(home, "clones", githubCloneDir(cfg.github)),

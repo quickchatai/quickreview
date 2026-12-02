@@ -186,7 +186,7 @@ const DEFAULTS = {
  * silently move the tree under a live lens pass — so the scratch root may be
  * neither the sandbox root itself nor anything under `wt/`: the one under the
  * root, nor the one the daemon really keeps, which for a package-manager
- * install is in the state home (src/homes.ts `operatorDir`).
+ * install is in its daemon home (src/homes.ts `operatorDir`).
  */
 export function assertScratchIsolation(scratchRoot: string, sandboxRoot: string): void {
   const scratch = resolve(scratchRoot);

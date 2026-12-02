@@ -104,7 +104,7 @@ import type { SshRunner } from "./tui/remote.js";
 export { drainPayload } from "./tui/deploy-drain.js";
 
 /** Where the operator verbs keep the state database (src/homes.ts
- * `operatorStateDir`): the state home for a package-manager install, the
+ * `operatorStateDir`): the daemon home for a package-manager install, the
  * checkout's or the image's `state/` otherwise. */
 function stateDir(): string {
   return operatorStateDir(sandboxRoot());
@@ -1349,7 +1349,7 @@ export async function runDrain(on: boolean, deps: DrainRunDeps, hold = false): P
 /** `--local`: same command file, written straight into this machine's
  * sandbox commands/operator/ dir as the current user (in-container use; no
  * ssh), where the daemon serves it (src/homes.ts `operatorDir`: a
- * package-manager install's is in the state home). Fire-and-forget — the
+ * package-manager install's is in its daemon home). Fire-and-forget — the
  * local watcher's result lands in commands/results/. */
 function runDrainLocal(on: boolean, hold: boolean): number {
   const dir = join(operatorDir(sandboxRoot(), "commands"), "operator");

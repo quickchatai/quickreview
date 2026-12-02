@@ -321,7 +321,7 @@ export interface RoundIntegrityOpts {
  * from, and the pi home whose `.gitconfig` a session's config-scope pin names
  * (src/sessions.ts). A relative name would be read from the daemon's cwd,
  * which only the image keeps at the root, and a package-manager install keeps
- * both in the state home.
+ * both in its daemon home.
  */
 export function roundIntegrityOpts(
   cloneDir: string,

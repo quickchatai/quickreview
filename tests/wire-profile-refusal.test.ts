@@ -19,11 +19,11 @@ import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ConfigError } from "@quickchatai/pi-quickreview/src/configerror.js";
 import { parseConfig } from "../src/config.js";
-import { DaemonStateRefusal } from "../src/homes.js";
+import { DaemonStateRefusal, daemonHome } from "../src/homes.js";
 import { buildParts, createProductionDaemon, type ProductionParts } from "../src/wire.js";
 
 const FIXTURE = readFileSync(resolve(import.meta.dirname, "fixtures", "config.toml"), "utf8");
-const ENV_KEYS = ["QCR_CONFIG", "QCR_CONFIG_HOME", "QCR_STATE_HOME"] as const;
+const ENV_KEYS = ["QCR_CONFIG", "QCR_CONFIG_HOME", "QCR_STATE_HOME", "XDG_STATE_HOME"] as const;
 
 let dir: string;
 let saved: Record<string, string | undefined>;
@@ -133,14 +133,15 @@ describe("the daemon's assembly refuses an unusable [github] repo as a config re
 // The daemon's state lives where the operator verbs, the TUI and compare read
 // it (src/homes.ts operatorStateDir): the production assembly puts it there
 // before it opens anything (placeDaemonState), so a daemon run from a
-// package-manager install keeps its state.db in the state home.
+// package-manager install keeps its state.db in its daemon home.
 describe("the daemon's assembly keeps its state where its readers open it", () => {
-  /** A package-manager install's app root, and the state home it keeps. */
+  /** A package-manager install's app root, and the daemon home it keeps. */
   function installed(): { root: string; home: string; parts: ProductionParts } {
     const root = join(dir, "prefix", "lib", "node_modules", "@quickchatai", "quickreview");
     mkdirSync(root, { recursive: true });
-    const home = join(dir, "state-home");
-    process.env["QCR_STATE_HOME"] = home;
+    process.env["QCR_STATE_HOME"] = join(dir, "state-home");
+    process.env["XDG_STATE_HOME"] = join(dir, "xdg-state");
+    const home = daemonHome();
     const parts = {
       cfg: parseConfig(FIXTURE),
       root,
@@ -154,7 +155,7 @@ describe("the daemon's assembly keeps its state where its readers open it", () =
 
   // MUTATION: drop the placeDaemonState call from createProductionDaemon —
   // the store opens state.db inside the package, and this fails.
-  it("its state.db is opened in the state home, reached from <root>/state as well", () => {
+  it("its state.db is opened in the daemon home, reached from <root>/state as well", () => {
     const { root, home, parts } = installed();
     try {
       createProductionDaemon(parts);

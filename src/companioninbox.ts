@@ -81,7 +81,7 @@ export const INBOX_REL_DIR = "inject/companion-inbox";
 /** The inbox directory under a root — the TUI's runner reads the same path.
  * Among the daemon's wake drop-boxes, where it keeps them (src/homes.ts
  * `operatorDir`): `<root>/${INBOX_REL_DIR}` for a checkout and the image, the
- * state home's for a package-manager install, never inside the package. */
+ * daemon home's for a package-manager install, never inside the package. */
 export function companionInboxDir(root: string): string {
   return join(operatorDir(root, "inject"), "companion-inbox");
 }

@@ -330,7 +330,7 @@ export async function cmdChecklist(parts?: ProductionParts): Promise<number> {
   const cfg = loadConfig();
   const p = parts ?? buildParts(root, cfg);
   // The state the operator verbs open (`qcr install where` names it): the
-  // state home for a package-manager install, `<root>/state` otherwise.
+  // daemon home for a package-manager install, `<root>/state` otherwise.
   const stateDir = operatorStateDir(root);
   const store = new StateStore(join(stateDir, "state.db"));
   const deps: ChecklistDeps = {

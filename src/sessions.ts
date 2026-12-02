@@ -224,8 +224,9 @@ export interface PiSessionManagerOptions {
   piBin?: string;
   /** HOME for the pi process. Omitted: `pihome` by the rule (src/homes.ts
    * `operatorDir`) — the container's pihome volume at `<root>/pihome`, and
-   * the state home's `pihome/` for a package-manager install, never inside
-   * the package. The config-scope pin (`sessionGitConfigPins`) names its
+   * the daemon home's `pihome/` for a package-manager install, never inside
+   * the package nor in the state home a model-facing container mounts. The
+   * config-scope pin (`sessionGitConfigPins`) names its
    * `.gitconfig`, which the round-integrity check watches at the same path
    * (src/execboundary.ts `roundIntegrityOpts`). */
   piHome?: string;

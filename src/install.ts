@@ -74,6 +74,7 @@ import {
   installName,
   isLegacySecretsSpelling,
   legacySecretsDir,
+  operatorStateHome,
   PROFILES_DIR,
   secretsHome,
   xdgBase,
@@ -753,17 +754,6 @@ export function strandedLegacySecrets(env: InstallEnv = process.env): string | n
  * that must never reach a container (see the header of this section). */
 export function operatorHome(env: InstallEnv = process.env): string {
   return join(xdgBase(env.XDG_CONFIG_HOME, env, ".config"), "qcr-operator", installName(env));
-}
-
-/** `$XDG_STATE_HOME/qcr-operator/<install>` — operator-side runtime state
- * that belongs in neither home: not the state home (the companion mounts it
- * read-write) and not the config home (shipped to the VM). */
-export function operatorStateHome(env: InstallEnv = process.env): string {
-  return join(
-    xdgBase(env.XDG_STATE_HOME, env, join(".local", "state")),
-    "qcr-operator",
-    installName(env),
-  );
 }
 
 /** The companion's `commands/` directory under the state home it mounts rw

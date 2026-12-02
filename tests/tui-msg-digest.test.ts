@@ -2,7 +2,7 @@ import { EventEmitter } from "node:events";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { stackRoot, stateHome } from "../src/homes.js";
+import { daemonHome, stackRoot, stateHome } from "../src/homes.js";
 import { firstRunMarkerPath } from "../src/onboard/engine.js";
 import { tuiHelpMarker, tuiStatePaths } from "../src/tui/index.js";
 import { TUI_DEFAULTS } from "../src/config.js";
@@ -977,10 +977,10 @@ describe("the first-launch key map", () => {
   // MUTATION: build the marker as `join(sandboxRoot(), "state", …)` again in
   // src/tui/index.ts — an installed package's marker lands inside the
   // package (a root-owned prefix refuses it), and this fails.
-  it("the marker lives in the operator state dir: the state home for an installed package", () => {
+  it("the marker lives in the operator state dir: the daemon home for an installed package", () => {
     const env = { HOME: "/h", XDG_STATE_HOME: "/h/st" };
     const global = "/usr/lib/node_modules/@quickchatai/quickreview";
-    expect(tuiHelpMarker(global, env)).toBe(join(stateHome(env), "tui-help-shown"));
+    expect(tuiHelpMarker(global, env)).toBe(join(daemonHome(env), "tui-help-shown"));
     expect(tuiHelpMarker(global, env).startsWith(global)).toBe(false);
     expect(tuiHelpMarker("/src/checkout", env)).toBe(
       join("/src/checkout", "state", "tui-help-shown"),
@@ -991,18 +991,21 @@ describe("the first-launch key map", () => {
 // The TUI's own state files — the change register, the deploy ceremony
 // journal and run logs, the evidence sweep's progress, the companion's rollover and
 // alert-policy files — follow the key-map marker into the operator state
-// dir: unchanged for a checkout and the image, the state home for an
+// dir: unchanged for a checkout and the image, the daemon home for an
 // installed package, whose own directory a root-owned prefix refuses and an
-// update replaces. The onboarding wizard's first-run marker is the wizard's,
-// read where the wizard writes it: under the compose stack's state.
+// update replaces. Only the TUI reads them, so they are never in the state
+// home, which the companion and the scan sandbox mount. The onboarding
+// wizard's first-run marker is the wizard's, read where the wizard writes it:
+// under the compose stack's state.
 describe("the TUI's own state", () => {
   const env = { HOME: "/h", XDG_STATE_HOME: "/h/st" };
   const global = "/usr/lib/node_modules/@quickchatai/quickreview";
 
-  it("lives in the state home for an installed package, and in <root>/state for a checkout", () => {
+  it("lives in the daemon home for an installed package, and in <root>/state for a checkout", () => {
     const pkg = tuiStatePaths(global, env);
-    expect(pkg.stateDir).toBe(stateHome(env));
-    expect(pkg.companionDir).toBe(join(stateHome(env), "companion"));
+    expect(pkg.stateDir).toBe(daemonHome(env));
+    expect(pkg.companionDir).toBe(join(daemonHome(env), "companion"));
+    expect(pkg.stateDir.startsWith(stateHome(env))).toBe(false);
     for (const p of Object.values(pkg)) expect(p.startsWith(global), p).toBe(false);
     expect(pkg.firstRunMarker).toBe(firstRunMarkerPath(join(stackRoot(env, global), "state")));
     expect(tuiStatePaths("/src/checkout", env)).toEqual({

@@ -166,11 +166,12 @@ keeps `rg`, `grep`, `jq`, `cut`, `sort`, `uniq`, `head`, `tail`, `wc`, `nl`,
    CONTENT (a rewritten `scripts/guards.sh` keeps the listing identical). It
    watches the base clone and the pi home by their full paths, where the
    install keeps them and the sessions use them (`roundIntegrityOpts`:
-   `<root>/<clone>` and `<root>/pihome` in a checkout or the image, the state
-   home's `clones/<clone>` and `pihome/` in a package-manager install,
-   src/homes.ts `baseCloneDir` / `operatorDir`) — the clone the worktree
-   manager makes the round's worktree from, and the `.gitconfig` layer 1 pins
-   git to — never by a name the daemon's cwd would resolve. It
+   `<root>/<clone>` and `<root>/pihome` in a checkout or the image, the daemon
+   home's `clones/<clone>` and `pihome/` in a package-manager install, in
+   `$XDG_STATE_HOME/qcr-operator/<install>/daemon/`, which no model-facing
+   container mounts; src/homes.ts `baseCloneDir` / `operatorDir`) — the clone
+   the worktree manager makes the round's worktree from, and the `.gitconfig`
+   layer 1 pins git to — never by a name the daemon's cwd would resolve. It
    enumerates no write primitive, so variable indirection is irrelevant to it.
    Both hashes are async, with an event-loop turn after every file; the value is the synchronous one, byte for byte, so a baseline taken
    before a deploy still compares with a re-check after it. Each is bounded by
