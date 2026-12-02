@@ -659,7 +659,9 @@ export class TranscriptIndex {
     } catch (error) {
       throw new PartialTranscriptRead({ records, n: records.length, pending: [] }, error);
     } finally {
-      await fh.close();
+      // A read-only handle: a failed close loses nothing, and must not
+      // replace the parsed result or the partial read's evidence.
+      await fh.close().catch(() => undefined);
     }
   }
 }
