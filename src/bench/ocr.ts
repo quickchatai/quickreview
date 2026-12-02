@@ -246,10 +246,38 @@ export interface OcrFingerprint {
   model: string;
   effort: string;
   flags: OcrFlags;
+  /** The bridge's text verbosity; present only when the bridge reports one. */
+  verbosity?: string;
   /** Present only when the PR text was handed over (QCR_BENCH_PR_TEXT=1). */
   pr_text?: true;
   /** Present only on the API-key route (src/bench/auth.ts authFingerprint). */
   auth?: "api-key";
+}
+
+/** The run's fingerprint: everything that changes what OCR's review is, so a
+ * resume never keeps a review made under another setting. The bridge's text
+ * verbosity is part of it (it shapes the model's output) and absent when the
+ * bridge reports none. */
+export function ocrFingerprint(p: {
+  qcrCommit: string;
+  ocrVersion: string;
+  model: string;
+  effort: string;
+  verbosity: unknown;
+  flags: OcrFlags;
+  prText: boolean;
+  auth?: Pick<OcrFingerprint, "auth">;
+}): OcrFingerprint {
+  return {
+    qcr_commit: p.qcrCommit,
+    ocr_version: p.ocrVersion,
+    model: p.model,
+    effort: p.effort,
+    ...(typeof p.verbosity === "string" ? { verbosity: p.verbosity } : {}),
+    flags: p.flags,
+    ...(p.prText ? { pr_text: true as const } : {}),
+    ...p.auth,
+  };
 }
 
 export interface OcrCaseSummary {

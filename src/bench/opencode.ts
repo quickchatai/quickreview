@@ -100,6 +100,7 @@ import {
   authFingerprint,
   AuthExpiring,
   benchAuthMode,
+  bridgeEndpoint,
   DISABLED_REFRESH,
   syncBenchAuth,
 } from "./auth.js";
@@ -1211,9 +1212,7 @@ export async function runOpencodeReview(r: OpencodeReviewRun): Promise<number> {
     variant: r.flags.variant,
     endpoint: native
       ? "ChatGPT Codex backend through OpenCode's own ChatGPT login (provider openai, refresh-disabled token copy)"
-      : benchAuthMode() === "api-key"
-        ? "the public OpenAI API (API key) via the loopback bridge (bench/aacr/codex_bridge.py)"
-        : "ChatGPT Codex backend via the loopback bridge (bench/aacr/codex_bridge.py)",
+      : bridgeEndpoint(),
     provider: native ? "native" : "bridge",
     // Native only, and only for a model OpenCode's bundled catalog lacks: the
     // entry declared on its `openai` provider (NATIVE_MODEL_ENTRIES).

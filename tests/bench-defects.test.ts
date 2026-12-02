@@ -12,6 +12,7 @@ import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { parseCaseSet, type BenchCase } from "../src/bench/aacr.js";
 import { join } from "node:path";
+import { MARKER_TAGS } from "@quickchatai/pi-quickreview/src/severity.js";
 import { describe, expect, it } from "vitest";
 import {
   JUDGE_REVIEW_BOUNDARY,
@@ -102,6 +103,42 @@ it("a deleted-line comment whose body carries padding is judged once, not again 
     JSON.stringify([{ path: "./a.py", line: "12", side: "LEFT", body: `  ${body}\n\n` }]),
   );
   expect(reviewForJudge(run, id).comments).toHaveLength(1);
+});
+
+// MUTATION: return an empty review for an unparseable results/all file in reviewForJudge — this fails
+it("a results file that is there but unreadable is corruption, not an empty review", () => {
+  const run = mkdtempSync(join(tmpdir(), "bench-corrupt-"));
+  const id = "o__r@1234567";
+  mkdirSync(join(run, "results/all"), { recursive: true });
+  mkdirSync(join(run, "cases", id), { recursive: true });
+  expect(reviewForJudge(run, id).comments).toEqual([]); // absent: nothing produced
+  writeFileSync(join(run, "results/all", `${id}.json`), '{"review": {"comm');
+  expect(() => reviewForJudge(run, id)).toThrow(/unreadable/);
+});
+
+// MUTATION: spell a marker out again in defects.ts instead of reading MARKER_TAGS — this fails
+it("the routing markers the judge strips are the production grammar's, every one", () => {
+  const run = mkdtempSync(join(tmpdir(), "bench-markers-"));
+  const id = "o__r@1234567";
+  mkdirSync(join(run, "results/all"), { recursive: true });
+  writeFileSync(
+    join(run, "results/all", `${id}.json`),
+    JSON.stringify({
+      review: {
+        comments: MARKER_TAGS.map((m, i) => ({
+          path: "a.py",
+          start_line: i + 1,
+          content: `${m} [blocker] t${i}`,
+        })),
+      },
+    }),
+  );
+  const got = reviewForJudge(run, id).comments;
+  expect(got.map((c) => c.text)).toEqual(MARKER_TAGS.map((_, i) => `t${i}`));
+  expect(got.every((c) => c.tag === "blocker")).toBe(true);
+  expect(readFileSync(new URL("../src/bench/defects.ts", import.meta.url), "utf8")).not.toMatch(
+    /ask your human/,
+  );
 });
 
 // MUTATION: drop any one of the three refuseOmitted calls in reviewForJudge — this fails
@@ -290,6 +327,14 @@ describe("defect sets", () => {
       parseDefectSet({ ...SET, cases: { x: { defects: [{ ...D("D1"), sites: [] }] } } }),
     ).toThrow(/no site/);
     expect(() => parseDefectSet({ ...SET, version: "" })).toThrow(/version/);
+  });
+
+  // MUTATION: read `defects` as `Array.isArray(..) ? .. : []` again in parseDefectSet — this fails
+  it("a malformed defect list is refused, not read as a defect-free PR", () => {
+    expect(() => parseDefectSet({ ...SET, cases: { x: { defects: { D1: D("D1") } } } })).toThrow(
+      /defects must be an array/,
+    );
+    expect(parseDefectSet({ ...SET, cases: { x: {} } }).cases["x"]!.defects).toEqual([]);
   });
 });
 
