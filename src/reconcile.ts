@@ -20,7 +20,7 @@ import {
   hasUngatedApproval,
   ungatedReviewMessage,
 } from "./execboundary.js";
-import { ledgerFeedbackSignal } from "./feedback.js";
+import { applyPrClosure, refreshPrHead } from "./prsync.js";
 import { wakeOrHold } from "./wakes.js";
 import { recheckFingerprint, triggerEnabled } from "./recheck.js";
 import { recheckPromptMarker } from "@quickchatai/pi-quickreview/src/types.js";
@@ -28,7 +28,7 @@ import { standingVerdict } from "@quickchatai/pi-quickreview/src/standing-review
 import { DEFAULT_ROUND_STALL_GRACE_MIN, type Config } from "./config.js";
 import type { IssueCommentFull, PrRef, ReviewCommentFull, ReviewFull } from "./github.js";
 import type { OutcomeCapture, OutcomeSweepReport } from "./outcomes.js";
-import { applyEvent, isBotAuthor, mergedOverBlock } from "./statemachine.js";
+import { applyEvent, isBotAuthor } from "./statemachine.js";
 import {
   botAccountLogin,
   isOwnContent,
@@ -343,21 +343,16 @@ export async function reconcileOnce(deps: ReconcileDeps): Promise<ReconcileRepor
       const local = store.getPr(pr.number);
       if (!local) continue; // untriggered PRs are not tracked (no sweeps)
       if (local.head_sha !== pr.head_sha || local.title !== pr.title) {
-        const pushed = store.db.transaction(() => {
-          const before = store.getPr(pr.number);
-          const result = applyEvent(
+        const pushed = store.db.transaction(() =>
+          refreshPrHead(
             store,
             pr.number,
             { type: "track" },
             { title: pr.title, head_sha: pr.head_sha, author: pr.author },
             { botLogin, now },
-          );
-          const changed =
-            !result.skipped && before !== undefined && before.head_sha !== pr.head_sha;
-          if (changed)
-            store.logEvent("head_push", pr.number, { head_sha: pr.head_sha, source: "reconcile" });
-          return changed;
-        })();
+            "reconcile",
+          ),
+        )();
         if (pushed && deps.onHeadPush) {
           // After the track so the recheck reads the updated row. Errors are
           // contained: a failed recheck must not abort the reconcile pass.
@@ -844,39 +839,29 @@ export async function reconcileOnce(deps: ReconcileDeps): Promise<ReconcileRepor
       // pass, before anything can fail or the process can stop. It is its one
       // record — the backfill pump writes its memory entry — and nothing
       // after the transaction ledgers it again under another clock.
-      store.db.transaction(() => {
-        const priorState = store.getPr(local.number)?.state;
-        if (priorState === "closed") return;
-        const result = applyEvent(
+      store.db.transaction(() =>
+        applyPrClosure(
           store,
           local.number,
-          { type: "closed" },
-          { title: ref.title, head_sha: ref.head_sha, author: ref.author },
+          {
+            meta: { title: ref.title, head_sha: ref.head_sha, author: ref.author },
+            merged: ref.merged,
+            mergedAt: ref.merged_at,
+            clearRequests: false,
+          },
           { botLogin, now },
-        );
-        if (result.skipped) return;
-        // A merge carries GitHub's own time: the poll may observe the close
-        // long after it happened (the learner's post-merge window starts at
-        // the merge).
-        store.logEvent("pr_closed", local.number, {
-          merged: ref.merged,
-          ...(ref.merged && ref.merged_at ? { merged_at: ref.merged_at } : {}),
-          source: "reconcile",
-        });
-        if (mergedOverBlock(ref.merged, priorState))
-          ledgerFeedbackSignal(
-            store,
-            { kind: "merged_over_block", pr: local.number },
-            {
-              timezone: cfg.ops.timezone,
-              now: now(),
-              memoryEnabled: deps.feedbackMemoryOwed ?? cfg.openviking.enabled,
-              ...(deps.feedbackMemoryOffNote !== undefined
-                ? { memoryOffNote: deps.feedbackMemoryOffNote }
-                : {}),
-            },
-          );
-      })();
+          "reconcile",
+          {
+            timezone: cfg.ops.timezone,
+            now: now(),
+            memoryEnabled: deps.feedbackMemoryOwed ?? cfg.openviking.enabled,
+            ...(deps.feedbackMemoryOffNote !== undefined
+              ? { memoryOffNote: deps.feedbackMemoryOffNote }
+              : {}),
+          },
+          false,
+        ),
+      )();
       report.closed.push(local.number);
       try {
         await deps.hooks.archiveAndClose(local.number);

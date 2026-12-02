@@ -43,7 +43,7 @@
 import { existsSync, readdirSync, readFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { FINDING_CLUSTERS_ENTRY, extensionFile } from "./coreext.js";
-import { GITHUB_TOKEN_ENVS } from "@quickchatai/pi-quickreview/src/envstrip.js";
+import { sanitizedSpecEnv } from "./specenv.js";
 import { type CapabilityStore, type LaunchFiles, toolUidSplit, ipcEnv } from "./ipc/capability.js";
 import type { CommandLookup } from "./ipc/protocol.js";
 import { lensDirOf, roundPassesDir, type WorkerSpec } from "./ipc/workerspec.js";
@@ -560,12 +560,9 @@ export class DebugRoundManager {
       built.payload_sha256 !== row.payload_sha256
     )
       throw new Error("the spec is not for this command");
-    const env: Record<string, string> = {};
-    for (const [name, value] of Object.entries(built.env)) {
-      if (name.startsWith("QCR_IPC_"))
-        throw new Error(`the spec's env names ${name}: the IPC names are the manager's`);
-      if (!(GITHUB_TOKEN_ENVS as readonly string[]).includes(name)) env[name] = value;
-    }
+    const env = sanitizedSpecEnv(built.env, "manager", (m) => {
+      throw new Error(m);
+    });
     return { ...built, env };
   }
 

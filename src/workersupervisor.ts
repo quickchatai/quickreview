@@ -63,7 +63,7 @@ import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, mkdirSync, openSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { GITHUB_TOKEN_ENVS } from "@quickchatai/pi-quickreview/src/envstrip.js";
+import { sanitizedSpecEnv } from "./specenv.js";
 import {
   type CapabilityStore,
   createCapabilityFd,
@@ -645,11 +645,8 @@ export class WorkerSupervisor {
     const blocking = store.blockingSessionCommand(session);
     if (blocking) throw new Error(`session command ${blocking.id} is ${blocking.status}`);
     if (input.kind === "round" && input.round_no !== null) {
-      const status = store.roundStatus(input.pr, input.round_no);
-      if (status !== undefined && status !== "running")
-        throw new Error(
-          `round ${input.round_no} of #${input.pr} is ${status}; not submitting its order`,
-        );
+      const refusal = this.roundRefusal(input.pr, input.round_no);
+      if (refusal) throw new Error(`${refusal}; not submitting its order`);
     }
     const id = randomUUID();
     const payload = messagePayload(input.payload);
@@ -745,6 +742,16 @@ export class WorkerSupervisor {
     const row = store.getSessionCommand(commandId);
     if (!row || row.status !== "pending" || row.kind === "legacy")
       throw new WorkerLaunchError(`command ${commandId} is not a pending worker command`);
+    // The round the order is for must still be running, as at submission: a
+    // deferred launch (login wait, drain) can outlive its round.
+    if (row.kind === "round" && row.round_no !== null) {
+      const refusal = this.roundRefusal(row.pr, row.round_no);
+      if (refusal) {
+        const why = `${refusal}; not starting its worker`;
+        store.failPendingSessionCommand(row.id, why);
+        throw new WorkerLaunchError(why);
+      }
+    }
     this.mayStart(row); // a login wait or a failing neighbour may have drained the bot meanwhile
 
     // A lease still held by a live worker of ours (another daemon, a worker the
@@ -888,19 +895,23 @@ export class WorkerSupervisor {
     return { command_id: row.id, session, pid: pid ?? -1, generation };
   }
 
+  /** Why a round's order may no longer run: its round has settled. Undefined
+   * while the round is running (or unknown to the store). */
+  private roundRefusal(pr: number, roundNo: number): string | undefined {
+    const status = this.deps.store.roundStatus(pr, roundNo);
+    return status !== undefined && status !== "running"
+      ? `round ${roundNo} of #${pr} is ${status}`
+      : undefined;
+  }
+
   /** The spec as the worker will read it: from the builder, checked against the
    * row (a spec for another command, PR or payload is a bug, not a request), with
    * no GitHub credential, no IPC name, and the beat interval filled in. */
   private checkedSpec(row: SessionCommandRow, mode: WorkerMode, mayPost: boolean): WorkerSpec {
     const built = this.deps.buildSpec(row, mode);
-    const env: Record<string, string> = {};
-    for (const [name, value] of Object.entries(built.env)) {
-      if (name.startsWith("QCR_IPC_"))
-        throw new WorkerLaunchError(
-          `the spec's env names ${name}: the IPC names are the supervisor's`,
-        );
-      if (!(GITHUB_TOKEN_ENVS as readonly string[]).includes(name)) env[name] = value;
-    }
+    const env = sanitizedSpecEnv(built.env, "supervisor", (m) => {
+      throw new WorkerLaunchError(m);
+    });
     // An answer is a short worker with caps of its own: the builder's round budget,
     // its planned wave and its lens dir do not apply, and the may-post mark is the
     // daemon's own reading of the payload, whatever the builder put.

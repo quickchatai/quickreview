@@ -5133,15 +5133,24 @@ export class VerdictWatcher {
         continue;
       }
       if (store.hasLaterRound(round.pr, round.round_no)) {
-        store.markRoundCancelled(
-          round.id,
-          `superseded — round ${round.round_no} outlived by a newer round`,
-          "superseded",
-        );
-        store.logEvent("round_superseded", round.pr, {
-          round_id: round.id,
-          round_no: round.round_no,
-        });
+        // The superseded round burned tokens too: its measurement is owed
+        // durably, in the same turn as the cancel, over its own window (it
+        // ended at its deadline, never now — a newer round's transcript is
+        // not this one's), and run in the background below.
+        const owed = store.db
+          .transaction(() => {
+            store.markRoundCancelled(
+              round.id,
+              `superseded — round ${round.round_no} outlived by a newer round`,
+              "superseded",
+            );
+            store.logEvent("round_superseded", round.pr, {
+              round_id: round.id,
+              round_no: round.round_no,
+            });
+            return this.oweMeasurement(round, round.deadline_at);
+          })
+          .immediate();
         // Slack: "read the newest one" — no existing review is touched, ever
         // (AGENTS.md invariant 2); the wording invariant lives in messages.ts.
         const newest = store
@@ -5159,6 +5168,7 @@ export class VerdictWatcher {
           }),
         );
         this.log(`verdicts: #${round.pr} round ${round.round_no} cancelled (superseded)`);
+        await this.closeMeasurement(owed, "background");
         continue;
       }
       if (round.posting_key && !this.verdictFilePresent(round.pr, round.round_no)) {
