@@ -237,6 +237,17 @@ describe("an idle message resumes the PR's session and is answered", () => {
     expect(daemon.of("usage").length).toBeGreaterThan(0);
   });
 
+  // MUTATION: send `reply: (watch.replyText ?? "")` in the answer's done again —
+  // the closing report below carries an empty reply, and this fails.
+  it("a last message with no text sends no reply: the daemon is not handed an empty answer", async () => {
+    await birthed();
+    const { code } = await answer("Is the null check on line 12 enough?", [say("")]);
+    expect(code).toBe(EXIT.ok);
+    const done = daemon.of("done")[0]!.body;
+    expect(done).toMatchObject({ mode: "answer", may_post: false });
+    expect(done).not.toHaveProperty("reply");
+  });
+
   it("offers no lens tool, no verdict or write tool, and no bash without the mark", async () => {
     await birthed();
     const { code } = await answer("anything?", [say("no")]);

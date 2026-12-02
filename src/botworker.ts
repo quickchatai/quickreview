@@ -945,8 +945,11 @@ export async function runBotWorker(args: WorkerArgs, deps: WorkerDeps): Promise<
       ...(answering
         ? {
             // What the model said last, for the operator: the daemon writes it to the
-            // command's result file.
-            reply: (watch.replyText ?? "").slice(0, MAX_REPLY_CHARS),
+            // command's result file. A last message with no text is no reply, and
+            // none is sent (the daemon says the worker ended without one).
+            ...(watch.replyText !== undefined && watch.replyText.trim() !== ""
+              ? { reply: watch.replyText.slice(0, MAX_REPLY_CHARS) }
+              : {}),
             may_post: mayPost,
           }
         : {}),
