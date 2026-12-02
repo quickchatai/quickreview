@@ -74,6 +74,8 @@ function fakeRun(answer: (bin: string, argv: string[]) => DockerResult = () => O
   return { run, calls };
 }
 
+const PROMPT = readFileSync(join(process.cwd(), "prompts", "companion.md"), "utf8");
+
 function native(
   answer?: (bin: string, argv: string[]) => DockerResult,
   over: { stateDir?: string } = {},
@@ -81,7 +83,13 @@ function native(
   const lc = containerLc();
   const { run, calls } = fakeRun(answer);
   const made: string[][] = [];
+  const written = new Map<string, string>();
   const nc = new NativeCompanion(lc, {
+    readText: (p) => {
+      if (p !== `${APP}/prompts/companion.md`) throw new Error(`ENOENT ${p}`);
+      return PROMPT;
+    },
+    writeText: (p, text) => void written.set(p, text),
     appRoot: APP,
     agentDir: AGENT,
     configHome: CONFIG_HOME,
@@ -91,7 +99,7 @@ function native(
     ensureDirs: (ps) => made.push(ps),
     exists: (p) => p === `${APP}/docker/vm/tmux.conf`,
   });
-  return { lc, nc, calls, made };
+  return { lc, nc, calls, made, written };
 }
 
 /** Every `--extension <path>` value in an argv. */
@@ -193,13 +201,13 @@ describe("the native spawn loads the container's guards", () => {
     expect(host).toContain(`${APP}/extensions/cli/tui-view.ts`);
   });
 
-  it("runs the pinned pi, the image's system prompt, and its own session dir", () => {
+  it("runs the pinned pi, its own system prompt, and its own session dir", () => {
     const { nc } = native();
     const argv = nc.piArgv();
     expect(argv[0]).toBe(
       "/host/app/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
     );
-    expect(argv[argv.indexOf("--system-prompt") + 1]).toBe(`${APP}/prompts/companion.md`);
+    expect(argv[argv.indexOf("--system-prompt") + 1]).toBe(`${NATIVE}/companion.md`);
     expect(argv[argv.indexOf("--session-dir") + 1]).toBe(`${NATIVE}/sessions/${CFG.session}`);
     expect(argv).toContain("--approve");
   });
@@ -272,6 +280,38 @@ describe("the native spawn loads the container's guards", () => {
     );
     // pi's login, settings and models are still the user's own.
     expect(a.nc.piEnvPrefix()).toContain(`PI_CODING_AGENT_DIR=${AGENT}`);
+  });
+
+  // The image's prompt sends the companion to /feed, /workspace, /qcr-state…:
+  // mount points that do not exist on the host. MUTATION: point
+  // --system-prompt at the app's prompts/companion.md again, or write the
+  // prompt without rewriting its paths — this fails.
+  it("is told the host's paths, in the prompt it is spawned with", async () => {
+    const { nc, written } = native((bin, argv) =>
+      bin === "tmux" && argv.includes("has-session") ? FAIL : OK,
+    );
+    expect(await nc.spawnPi()).toBe(true);
+    const prompt = written.get(`${NATIVE}/companion.md`);
+    expect(prompt, "the prompt is written before pi is spawned on it").toBeDefined();
+    const [note, body] = [
+      prompt!.slice(0, prompt!.indexOf("# Companion")),
+      prompt!.slice(prompt!.indexOf("# Companion")),
+    ];
+    expect(body).toContain(`\`${CFG.feed_dir}/snapshot.json\``);
+    expect(body).toContain(`\`${CFG.repo_dir}/CONTEXT.md\``);
+    expect(body).toContain(`\`${CFG.reviewed_repo_dir}\``);
+    for (const p of [
+      CONTAINER.feed,
+      CONTAINER.workspace,
+      CONTAINER.stateHome,
+      CONTAINER.reviewedRepo,
+    ])
+      expect(body, p).not.toMatch(new RegExp(`\`${p}[\`/]`));
+    // What it reads elsewhere (a skill, an agent definition, the day-open)
+    // still names container paths: the note before the prompt maps them.
+    expect(note).toMatch(/not in the companion container/);
+    expect(note).toContain(`\`${CONTAINER.workspace}\` → \`${CFG.repo_dir}\``);
+    expect(note).toContain(`\`${CONTAINER.app}\` → \`${APP}\``);
   });
 
   it("adopts a live session instead of spawning a twin", async () => {

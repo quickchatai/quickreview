@@ -19,7 +19,7 @@
 // shell scripts are rewritten through it as they run (`nativeRunner`), so the
 // sidebar, the rollover and the lifecycle keep speaking the one
 // `docker exec <container> tmux …` dialect they already speak.
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { piCliPath } from "../picli.js";
@@ -200,6 +200,36 @@ export function toHostPathsInScript(script: string, map: Array<[string, string]>
   });
 }
 
+/** `toHostPaths` for prose (a system prompt): a path also stands as one
+ * after a backtick or an opening parenthesis, and ends at a backtick, a
+ * closing parenthesis or a comma too. */
+export function toHostProse(text: string, map: Array<[string, string]>): string {
+  if (map.length === 0) return text;
+  const alt = map.map(([dest]) => escapeRe(dest)).join("|");
+  const re = new RegExp(`(^|[\\s='":\`(])(${alt})(?=$|[/\\s'":;\`),])`, "gm");
+  const lookup = new Map(map);
+  return text.replace(re, (_m, lead: string, dest: string) => `${lead}${lookup.get(dest) ?? dest}`);
+}
+
+/** What the native pi is told before its prompt: where it runs, and the host
+ * path of every container path it may still meet — in a skill, an agent
+ * definition, a delivered message — which no rewrite of its own prompt
+ * reaches. */
+export function nativePathNote(map: Array<[string, string]>): string {
+  const rows = [...map]
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([dest, host]) => `- \`${dest}\` → \`${host}\``);
+  return [
+    "## Where you run",
+    "",
+    "This start is native: you run as a pi on the owner's own host, as their user, not in the companion container — no container walls you in. The prompt below names this host's paths. Anything else you read (a skill, an agent definition, a delivered message, a file) may name a container path: on this host it is the path beside it here.",
+    "",
+    ...rows,
+    "",
+    "",
+  ].join("\n");
+}
+
 /** tmux commands that start a server when none is listening. */
 const SERVER_STARTING = new Set(["new-session", "new", "start-server", "start"]);
 
@@ -270,6 +300,17 @@ export interface NativeCompanionDeps {
   /** Creates host dirs before the spawn. */
   ensureDirs?: (paths: string[]) => void;
   exists?: (path: string) => boolean;
+  /** Reads a text file (the image's system prompt); default fs. */
+  readText?: (path: string) => string;
+  /** Writes a text file, its dir made first; default fs, tmp + rename. */
+  writeText?: (path: string, text: string) => void;
+}
+
+function writeTextAtomic(path: string, text: string): void {
+  mkdirSync(dirname(path), { recursive: true });
+  const tmp = `${path}.tmp-${process.pid}`;
+  writeFileSync(tmp, text);
+  renameSync(tmp, path);
 }
 
 /** The companion on the host. The same surface the TUI drives the container
@@ -298,11 +339,30 @@ export class NativeCompanion {
 
   /** The container pi's argv, on the host: the pinned pi's own CLI in place
    * of the image's, every other path rewritten. Same extensions, same
-   * order — the guards are in it because they are in the container's. */
+   * order — the guards are in it because they are in the container's. The
+   * system prompt is this companion's own (`promptPath`), written by
+   * `spawnPi`: the image's names the container's mount points. */
   piArgv(): string[] {
     const [, ...rest] = this.lc.piArgv();
     const bin = (this.deps.piBin ?? piCliPath)();
-    return [bin, ...rest.map((a) => toHostPaths(a, this.map))];
+    const argv = rest.map((a) => toHostPaths(a, this.map));
+    const at = argv.indexOf("--system-prompt");
+    if (at >= 0) argv[at + 1] = this.promptPath();
+    return [bin, ...argv];
+  }
+
+  /** The native pi's system prompt: the image's, rendered for this host. */
+  promptPath(): string {
+    return join(this.deps.stateDir, "companion.md");
+  }
+
+  /** Render the image's system prompt for this host — its container paths
+   * rewritten, and the path note before it — where `piArgv` points pi. */
+  private writePrompt(): void {
+    const read = this.deps.readText ?? ((p: string): string => readFileSync(p, "utf8"));
+    const source = read(join(this.deps.appRoot, "prompts", "companion.md"));
+    const text = nativePathNote(this.map) + toHostProse(source, this.map);
+    (this.deps.writeText ?? writeTextAtomic)(this.promptPath(), text);
   }
 
   /** The container pi's `env QCR_…` prefix, its paths rewritten. */
@@ -379,6 +439,13 @@ export class NativeCompanion {
   /** Idempotent like the container's: a live session is adopted. */
   async spawnPi(): Promise<boolean> {
     if (await this.piRunning()) return false;
+    try {
+      this.writePrompt();
+    } catch (err) {
+      throw new Error(
+        `writing the companion's host system prompt failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
     const res = await this.runner(this.spawnArgv());
     if (!res.ok && (await this.piRunning())) return false;
     if (!res.ok)
