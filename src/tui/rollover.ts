@@ -41,6 +41,7 @@ import { zoneDateString } from "../eod.js";
 import { splitInjectMarker } from "../session-bridge.js";
 import type { StatusSnapshot } from "../state.js";
 import { parseAlert, readPolicyState } from "./alerts.js";
+import { errText, readJsonFile, writeJsonFile } from "./jsonfile.js";
 import {
   CONTAINER,
   DAY_OPEN_SUFFIX,
@@ -60,10 +61,6 @@ export type SessionFileLookup =
  * than the bounded read, so `text` is its tail and its opening was not read. */
 export type ConversationRead =
   { state: "read"; text: string; partial: boolean } | { state: "unreadable"; reason: string };
-
-function errText(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
-}
 
 /** Bounds for the compacted summary and the raw tail — the opening message is
  * a briefing, not a transcript. */
@@ -117,20 +114,9 @@ export type RolloverStateRead =
  * not absent — the file is there, we simply cannot understand it.
  */
 export function readRolloverStateFile(path: string): RolloverStateRead {
-  let text: string;
-  try {
-    text = readFileSync(path, "utf8");
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException | undefined)?.code;
-    if (code === "ENOENT") return { state: "absent" };
-    return { state: "unreadable", reason: code ?? errText(err) };
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch (err) {
-    return { state: "unreadable", reason: errText(err) };
-  }
+  const read = readJsonFile(path);
+  if (read.state !== "parsed") return read;
+  const parsed = read.value;
   // `null`, a number, an array: valid JSON, still not a state row. Without
   // this the property read below throws past the catch above.
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
@@ -162,10 +148,7 @@ export function readRolloverState(path: string): RolloverState | undefined {
 }
 
 export function writeRolloverState(path: string, state: RolloverState): void {
-  mkdirSync(dirname(path), { recursive: true });
-  const tmp = `${path}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`);
-  renameSync(tmp, path);
+  writeJsonFile(path, state);
 }
 
 /**
@@ -1016,13 +999,13 @@ export class CompanionRollover {
     let interview: string;
     try {
       interview = this.buildInterview(today);
-    } catch {
+    } catch (err) {
       // Still owed: the no-state fallback that found it due is gone once the
       // state exists, so the obligation is written down for the next start.
       if (!state.first_run_owed)
         writeRolloverState(this.opts.statePath, { ...state, first_run_owed: today });
       steps.push(
-        "first-run interview template unreadable — skipped (system unaffected); still owed, retried on the next start",
+        `first-run interview template unreadable (${errText(err)}) — skipped (system unaffected); still owed, retried on the next start`,
       );
       return {};
     }
