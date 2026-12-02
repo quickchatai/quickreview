@@ -1214,6 +1214,150 @@ describe("structured thread decision", () => {
     expect(h.resolveOwnReviewThread).toHaveBeenCalledTimes(1);
   });
 
+  // The landed-reply lookup is a GitHub read that can take a while: a drain
+  // acknowledged during it must still stop the POST that would follow.
+  // MUTATION: drop the drain re-check after findLandedReply — the retry POSTs
+  // during the drain and this fails.
+  it("a retry re-checks the drain after its landed-reply lookup, before it POSTs", async () => {
+    ledger.claimAuthorMessage(event);
+    let now = new Date("2026-08-26T09:00:00Z");
+    let draining = false;
+    const createReviewCommentReply = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("fetch failed: socket hang up"))
+      .mockResolvedValue({ executed: true, response: { id: 6002 } });
+    const resolveOwnReviewThread = vi.fn().mockResolvedValue({ skipped: null });
+    // The operator starts the drain while the lookup is in flight.
+    const listRecentReviewComments = vi
+      .fn()
+      .mockImplementationOnce(async () => {
+        draining = true;
+        return [];
+      })
+      .mockResolvedValue([]);
+    const store = { registerBotComment: vi.fn(), logEvent: vi.fn(), logAnomaly: vi.fn() };
+    const watcher = new ThreadDecisionWatcher({
+      adapter: { createReviewCommentReply, resolveOwnReviewThread, listRecentReviewComments },
+      botLogin: "qc-bot[bot]",
+      store,
+      ledger,
+      verdictDir: root,
+      now: () => now,
+      isDraining: () => draining,
+    });
+    const name = "pr-77-thread-4000-comment-5001.json";
+    writeFileSync(
+      join(root, name),
+      JSON.stringify({
+        pr: 77,
+        thread_id: 4000,
+        comment_id: 5001,
+        resolution: "keep_open",
+        reply: "That addresses it.",
+      }),
+    );
+    expect(await watcher.handleFile(name)).toBe(false);
+    now = new Date("2026-08-26T09:01:01Z");
+    expect(await watcher.handleFile(name)).toBe(false);
+    expect(listRecentReviewComments).toHaveBeenCalledTimes(1);
+    expect(createReviewCommentReply).toHaveBeenCalledTimes(1);
+    expect(ledger.decisionProgress(5001).reply_posted).toBe(false);
+    // Once the drain is over the decision proceeds, looking again first.
+    draining = false;
+    expect(await watcher.handleFile(name)).toBe(true);
+    expect(listRecentReviewComments).toHaveBeenCalledTimes(2);
+    expect(createReviewCommentReply).toHaveBeenCalledTimes(2);
+    expect(ledger.discipline(4000).exchanges).toBe(1);
+  });
+
+  // The capped wake tells the session to write `reply: ""`: that author
+  // message is a cap hit as much as a reply the daemon refuses, and the
+  // ping-pong depth metric (`cap_hits`) counts both, once per message.
+  // MUTATION: record the cap hit only inside postReply (skip it for an empty
+  // reply) — the correctly silent decision counts nothing and this fails.
+  it("an author message in a capped thread counts one cap hit when the session writes no reply", async () => {
+    for (let i = 0; i < MAX_EXCHANGES_PER_FINDING; i++) ledger.recordExchange(4000, 77);
+    ledger.claimAuthorMessage(event);
+    let now = new Date("2026-08-26T09:00:00Z");
+    const createReviewCommentReply = vi.fn();
+    const resolveOwnReviewThread = vi
+      .fn()
+      .mockRejectedValueOnce(new GitHubRequestError("POST", "/graphql", 502, "upstream"))
+      .mockResolvedValue({ skipped: null });
+    const store = { registerBotComment: vi.fn(), logEvent: vi.fn() };
+    const watcher = new ThreadDecisionWatcher({
+      adapter: { createReviewCommentReply, resolveOwnReviewThread },
+      store,
+      ledger,
+      verdictDir: root,
+      now: () => now,
+    });
+    const name = "pr-77-thread-4000-comment-5001.json";
+    writeFileSync(
+      join(root, name),
+      JSON.stringify({
+        pr: 77,
+        thread_id: 4000,
+        comment_id: 5001,
+        resolution: "resolve",
+        reply: "",
+      }),
+    );
+    // The resolve fails once: the retry must not count the same message twice.
+    expect(await watcher.handleFile(name)).toBe(false);
+    now = new Date("2026-08-26T09:01:01Z");
+    expect(await watcher.handleFile(name)).toBe(true);
+    expect(createReviewCommentReply).not.toHaveBeenCalled();
+    expect(ledger.capHits(4000)).toBe(1);
+    expect(store.logEvent).toHaveBeenCalledWith(
+      "pingpong_reply_suppressed",
+      77,
+      expect.objectContaining({ thread_id: 4000, reason: "exchange-cap-reached", cap_hits: 1 }),
+    );
+
+    // A second message whose session replies anyway is refused and counted once.
+    const second = { ...event, comment_id: 5002 };
+    ledger.claimAuthorMessage(second);
+    const name2 = "pr-77-thread-4000-comment-5002.json";
+    writeFileSync(
+      join(root, name2),
+      JSON.stringify({
+        pr: 77,
+        thread_id: 4000,
+        comment_id: 5002,
+        resolution: "keep_open",
+        reply: "One more thing.",
+      }),
+    );
+    now = new Date("2026-08-26T09:02:00Z");
+    expect(await watcher.handleFile(name2)).toBe(true);
+    expect(createReviewCommentReply).not.toHaveBeenCalled();
+    expect(ledger.capHits(4000)).toBe(2);
+  });
+
+  it("an empty reply in a thread below the cap is the session's choice, not a cap hit", async () => {
+    ledger.claimAuthorMessage(event);
+    const h = harness();
+    const name = "pr-77-thread-4000-comment-5001.json";
+    writeFileSync(
+      join(root, name),
+      JSON.stringify({
+        pr: 77,
+        thread_id: 4000,
+        comment_id: 5001,
+        resolution: "keep_open",
+        reply: "",
+      }),
+    );
+    expect(await h.watcher.handleFile(name)).toBe(true);
+    expect(ledger.capHits(4000)).toBe(0);
+    expect(h.store.logEvent).not.toHaveBeenCalledWith(
+      "pingpong_reply_suppressed",
+      expect.anything(),
+      expect.anything(),
+    );
+  });
+
   it("rejects a session file that does not match a claimed author message", async () => {
     const h = harness();
     const name = "pr-77-thread-4000-comment-9999.json";
