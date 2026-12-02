@@ -287,13 +287,17 @@ export class LaunchFiles {
         continue; // claimed: the launcher unlinked it
       }
       if (this.now() < entry.deadline) continue;
+      let claimed = false;
       try {
         unlinkSync(path);
-      } catch {
-        /* claimed in the meantime */
+      } catch (e) {
+        // The unlink is the claim: ENOENT means the launcher won the race
+        // between the check above and here, and its fd must stay valid.
+        claimed = (e as NodeJS.ErrnoException).code === "ENOENT";
       }
       clearTimeout(entry.timer);
       this.pending.delete(path);
+      if (claimed) continue;
       this.opts.store.revoke(entry.commandId);
       revoked.push(entry.commandId);
     }

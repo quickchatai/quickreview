@@ -21,6 +21,7 @@
 // engine's lens runner reaches the broker through its `Permits` port
 // (packages/pi-plugin/src/engine/lens/permits.ts); `brokerPermits` below is the adapter the worker
 // builds over its IPC client.
+import { normalizePermitWeight } from "@quickchatai/pi-quickreview/src/engine/lens/semaphore.js";
 import { type CommandLookup, IpcError, type IpcRole } from "./protocol.js";
 
 export const PERMITS_ACQUIRE_OP = "permits.acquire";
@@ -110,7 +111,7 @@ export class PermitBroker {
     const key = keyOf(who.commandId, lensId);
     if (this.held.has(key) || this.queue.some((w) => keyOf(w.commandId, w.lensId) === key))
       return Promise.reject(new IpcError("bad_request", `lens ${lensId} already has a permit`));
-    const w = Math.max(1, Math.min(Math.trunc(weight) || 1, this.ceiling));
+    const w = normalizePermitWeight(weight, this.ceiling);
     return new Promise<void>((resolve, reject) => {
       this.queue.push({ ...who, lensId, weight: w, resolve, reject });
       this.pump();

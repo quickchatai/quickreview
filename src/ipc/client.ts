@@ -72,7 +72,12 @@ export class IpcClient {
       const fail = (e: unknown) => {
         clearTimeout(timer);
         socket.destroy();
-        reject(e instanceof IpcError ? e : new IpcError("closed", "could not connect"));
+        const code = (e as NodeJS.ErrnoException | undefined)?.code;
+        reject(
+          e instanceof IpcError
+            ? e
+            : new IpcError("closed", `could not connect${code ? ` (${code})` : ""}`),
+        );
       };
       socket.once("error", fail);
       socket.once("close", () => fail(new IpcError("closed", "closed before hello_ok")));

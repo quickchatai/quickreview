@@ -9,7 +9,7 @@
 // wakes through HeldWakeHandoff (src/wakes.ts); the worker treats a daemon
 // that does not know `wakes.take` as one holding no wakes.
 import { join } from "node:path";
-import { IpcError } from "./protocol.js";
+import { IpcError, isRecord } from "./protocol.js";
 
 export const WORKER_SPEC_OP = "worker.spec";
 export const WAKES_TAKE_OP = "wakes.take";
@@ -110,10 +110,6 @@ export interface WakeBatch {
 
 export interface WakesTaken {
   batches: WakeBatch[];
-}
-
-function isRecord(x: unknown): x is Record<string, unknown> {
-  return typeof x === "object" && x !== null && !Array.isArray(x);
 }
 
 function bad(why: string): never {

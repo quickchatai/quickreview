@@ -652,3 +652,13 @@ describe("the lens runner's Permits port", () => {
 function w(id: string): number {
   return Number(id.split("-")[1] ?? 0);
 }
+
+describe("[selfimprove] one weight rule", () => {
+  it("the broker and the local semaphore charge the same permits for a fractional weight", async () => {
+    const sem = new WeightedSemaphore(4);
+    await sem.acquire(2.7);
+    const broker = new PermitBroker({ ceiling: 4, staggerMs: 0 });
+    await broker.acquire({ commandId: "c", generation: 1 }, "l", 2.7);
+    expect(broker.status().in_use).toBe(sem.held);
+  });
+});
