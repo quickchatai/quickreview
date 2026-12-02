@@ -50,7 +50,7 @@ import {
 } from "./cigate.js";
 import { classifyGitHubFailure, type GitHubFailure } from "./githubcore.js";
 import { renderedFooter } from "./reviewrender.js";
-import { standingReview, standingVerdict } from "./standing-review.js";
+import { authorRepliedSinceReview, standingReview, standingVerdict } from "./standing-review.js";
 import type { GuardsConfig } from "./reviewconfig.js";
 import type { GateResult, GuardDecision, MutationGuard, MutationIntent } from "./gate.js";
 import type { ReviewedHeadRow } from "./storerows.js";
@@ -194,10 +194,7 @@ export function hasNewEvidence(mark: ReviewedHeadRow | undefined, headSha: strin
   // never disagree about what the mark says.
   if (standingReview(mark).kind === "undecided") return true;
   if (mark.head_sha !== headSha) return true;
-  // `>=`, not `>`: a reply stamped in the same millisecond as the review is
-  // ambiguous, and the safe reading of an ambiguous reply is "new evidence".
-  // Re-stamping the mark clears the reply, so this cannot loop.
-  if (mark.last_author_reply_at && mark.last_author_reply_at >= mark.reviewed_at) return true;
+  if (authorRepliedSinceReview(mark)) return true;
   return false;
 }
 

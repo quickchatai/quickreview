@@ -46,7 +46,7 @@ import {
   type PostingReceipt,
   type PostingReceiptStatus,
 } from "./posting-receipt.js";
-import type { StandingMarkSnapshot } from "@quickchatai/pi-quickreview/src/standing-review.js";
+import { authorRepliedSinceReview, type StandingMarkSnapshot } from "@quickchatai/pi-quickreview/src/standing-review.js";
 
 export type ReviewEvent = PostingReceipt["intended_event"];
 
@@ -581,7 +581,7 @@ export class PostingJournal {
     if (
       m.head_sha.toLowerCase() !== o.head.toLowerCase() ||
       !m.reviewed_at ||
-      (m.last_author_reply_at !== null && m.last_author_reply_at >= m.reviewed_at) ||
+      authorRepliedSinceReview(m) ||
       ["NEEDS_HUMAN", "ESCALATE"].includes((m.verdict ?? "").trim().toUpperCase())
     )
       return false;

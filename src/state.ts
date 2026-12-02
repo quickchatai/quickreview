@@ -59,6 +59,7 @@ import {
   type VerdictPassEntry,
 } from "@quickchatai/pi-quickreview/src/types.js";
 import {
+  authorRepliedSinceReview,
   standingLifecycleState,
   standingVerdict as standingReviewVerdict,
 } from "@quickchatai/pi-quickreview/src/standing-review.js";
@@ -1880,6 +1881,19 @@ function ownerOnly(path: string): string[] {
   return exposed;
 }
 
+/** The field assignments that retire a review failure's debt (named `@ts`
+ * and `@recovery`): one text for every recovery route. */
+const RETIRE_FAILURE_SET = `work_owed=0, recovered_at=@ts, recovery=@recovery,
+                next_action='closed', next_retry_at=NULL, updated_at=@ts`;
+
+/** The round-liveness admission of a command replay: a round prompt is only
+ * (re)offered while its round is still running. Spliced into every replay
+ * UPDATE on `session_commands`, so the rule has one text. */
+const ROUND_LIVE_SQL = `(kind != 'round' OR EXISTS (
+              SELECT 1 FROM rounds r
+               WHERE r.pr = session_commands.pr AND r.round_no = session_commands.round_no
+                 AND r.status = 'running'))`;
+
 export class StateStore {
   readonly db: Database.Database;
   /** The store's files (the database, its -wal and -shm) that could not be
@@ -2591,22 +2605,11 @@ export class StateStore {
     const started = this.now();
     const deadline = new Date(started.getTime() + deadlineMin * 60_000);
     const nextNo = this.nextRoundNo(pr);
-    const {
-      additions,
-      deletions,
-      changed_files,
-      trigger_ts,
-      validate_tier,
-      pass_plan,
-      addable_passes,
-      ...followUp
-    } = meta;
     const info = this.db
       .prepare(
         `INSERT INTO rounds (pr, round_no, round_type, lenses, started_at, deadline_at, status,
-                             additions, deletions, changed_files, trigger_ts, validate_tier, pass_plan, addable_passes,
                              preflight_posting_state)
-         VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, 'none')`,
+         VALUES (?, ?, ?, ?, ?, ?, 'running', 'none')`,
       )
       .run(
         pr,
@@ -2615,18 +2618,16 @@ export class StateStore {
         lenses.join(","),
         started.toISOString(),
         deadline.toISOString(),
-        additions ?? null,
-        deletions ?? null,
-        changed_files ?? null,
-        trigger_ts ?? null,
-        validate_tier ?? null,
-        pass_plan ? JSON.stringify(pass_plan) : null,
-        addable_passes ? JSON.stringify(addable_passes) : null,
       );
     const id = Number(info.lastInsertRowid);
-    // The follow-up columns ride the same meta, written only when
-    // given, so a round started without them keeps them NULL.
-    this.setRoundMeta(id, followUp);
+    // Every meta column rides the one serializer (`setRoundMeta`), written
+    // only when given, so a round started without them keeps them NULL. A null
+    // plan stays NULL (not the JSON text "null").
+    this.setRoundMeta(id, {
+      ...meta,
+      pass_plan: meta.pass_plan ?? undefined,
+      addable_passes: meta.addable_passes ?? undefined,
+    });
     return id;
   }
 
@@ -4086,10 +4087,7 @@ export class StateStore {
             AND next_check_at=@observed_next
             -- A round prompt is only ever re-offered while its round is still
             -- running (the rule queuePrCommand applies at birth).
-            AND (kind != 'round' OR EXISTS (
-              SELECT 1 FROM rounds r
-               WHERE r.pr = session_commands.pr AND r.round_no = session_commands.round_no
-                 AND r.status = 'running'))`,
+            AND ${ROUND_LIVE_SQL}`,
         )
         .run({
           id,
@@ -4166,10 +4164,7 @@ export class StateStore {
               updated_at=@ts, next_check_at=@next_check_at, unknown_checks=0, redeliveries=0,
               started_at=NULL, settled_at=NULL, failed_at=NULL, failure=NULL
         WHERE id=@id AND status IN ('acked', 'failed')
-          AND (kind != 'round' OR EXISTS (
-            SELECT 1 FROM rounds r
-             WHERE r.pr = session_commands.pr AND r.round_no = session_commands.round_no
-               AND r.status = 'running'))
+          AND ${ROUND_LIVE_SQL}
           AND NOT EXISTS (
             SELECT 1 FROM session_commands active
              WHERE active.session=session_commands.session
@@ -4208,10 +4203,7 @@ export class StateStore {
                 recovery_attempts=recovery_attempts+1, not_before=@not_before
           WHERE id=@id AND status='running'
             AND (@owner IS NULL OR owner_token=@owner)
-            AND (kind != 'round' OR EXISTS (
-              SELECT 1 FROM rounds r
-               WHERE r.pr = session_commands.pr AND r.round_no = session_commands.round_no
-                 AND r.status = 'running'))`,
+            AND ${ROUND_LIVE_SQL}`,
         )
         .run({ id, owner: ownerToken, ts, next: nextCheckAt, not_before: notBefore }).changes === 1
     );
@@ -5829,8 +5821,7 @@ export class StateStore {
     const changed = this.db
       .prepare(
         `UPDATE review_failures
-          SET work_owed=0, recovered_at=@ts, recovery=@recovery,
-              next_action='closed', next_retry_at=NULL, updated_at=@ts
+          SET ${RETIRE_FAILURE_SET}
         WHERE incident_id=@incident_id AND work_owed=1
           AND next_action='retry_wait' AND retry_epoch=@expected_epoch
           AND next_retry_at IS NOT NULL AND next_retry_at<=@at`,
@@ -6168,7 +6159,7 @@ export class StateStore {
         !mark ||
         mark.head_sha !== input.head_sha ||
         standingVerdict === null ||
-        (mark.last_author_reply_at !== null && mark.last_author_reply_at >= mark.reviewed_at)
+        authorRepliedSinceReview(mark)
       )
         return { kind: "not_applicable" };
 
@@ -6262,8 +6253,7 @@ export class StateStore {
       const failureChanged = this.db
         .prepare(
           `UPDATE review_failures
-            SET work_owed=0, recovered_at=@ts, recovery=@recovery,
-                next_action='closed', next_retry_at=NULL, updated_at=@ts
+            SET ${RETIRE_FAILURE_SET}
           WHERE incident_id=@incident_id AND pr=@pr AND command_id=@command_id
             AND round_id=@round_id AND round_no=@round_no AND head_sha=@head_sha
             AND stage='posting_receipt' AND work_owed=1`,
@@ -6472,8 +6462,7 @@ export class StateStore {
       const failureChanged = this.db
         .prepare(
           `UPDATE review_failures
-            SET work_owed=0, recovered_at=@ts, recovery=@recovery,
-                next_action='closed', next_retry_at=NULL, updated_at=@ts
+            SET ${RETIRE_FAILURE_SET}
           WHERE incident_id=@incident_id AND pr=@pr AND command_id=@command_id
             AND head_sha=@head_sha AND work_owed=1`,
         )
