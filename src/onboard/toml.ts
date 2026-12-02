@@ -50,14 +50,19 @@ export function tomlValueAt(document: unknown, section: string, key: string): un
 }
 
 /** For each line of a TOML text, whether it begins inside a multi-line
- * string (`"""…"""` or `'''…'''`). Such a line is string content: a `[` that
- * leads it opens no table. Comments and one-line strings are skipped, so a
- * `"""` inside either opens nothing. */
-export function linesInMultilineString(lines: readonly string[]): boolean[] {
+ * value: a multi-line string (`"""…"""` or `'''…'''`), or an array or inline
+ * table opened on an earlier line and not yet closed. Such a line is value
+ * content: a `[` that leads it opens no table. A line that starts with `[`
+ * outside any value is a table header, and its brackets open nothing.
+ * Comments and one-line strings are skipped, so a quote or a bracket inside
+ * either opens nothing. */
+export function linesInMultilineValue(lines: readonly string[]): boolean[] {
   const out: boolean[] = [];
   let quote: string | null = null;
+  let depth = 0;
   for (const line of lines) {
-    out.push(quote !== null);
+    out.push(quote !== null || depth > 0);
+    if (quote === null && depth === 0 && /^\s*\[/.test(line)) continue;
     let i = 0;
     while (i < line.length) {
       if (quote !== null) {
@@ -79,7 +84,8 @@ export function linesInMultilineString(lines: readonly string[]): boolean[] {
           continue;
         }
         for (i++; i < line.length && line[i] !== ch; i++) if (ch === '"' && line[i] === "\\") i++;
-      }
+      } else if (ch === "[" || ch === "{") depth++;
+      else if ((ch === "]" || ch === "}") && depth > 0) depth--;
       i++;
     }
   }

@@ -34,7 +34,7 @@ import {
   ESCALATION_SEVERITY_FLOORS as SEVERITIES,
   parseConfig,
 } from "../../config.js";
-import { linesInMultilineString } from "../toml.js";
+import { linesInMultilineValue } from "../toml.js";
 import { interviewConfigPath, writeAtomic } from "./compose.js";
 
 export const ESCALATION_STEP_ID = "escalation";
@@ -142,14 +142,15 @@ function isRuleHeader(line: string): boolean {
 }
 
 /** Each line of `toml` with its offset, leaving out the lines inside a
- * multi-line string: their text is string content, never a table header. */
+ * multi-line value (a string, an array): their text is value content, never a
+ * table header. */
 function codeLines(toml: string): Array<{ line: string; offset: number }> {
   const lines = toml.split("\n");
-  const inString = linesInMultilineString(lines);
+  const inValue = linesInMultilineValue(lines);
   const out: Array<{ line: string; offset: number }> = [];
   let offset = 0;
   lines.forEach((line, n) => {
-    if (!inString[n]) out.push({ line, offset });
+    if (!inValue[n]) out.push({ line, offset });
     offset += line.length + 1;
   });
   return out;

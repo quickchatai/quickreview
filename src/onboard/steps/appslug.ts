@@ -203,8 +203,10 @@ export function appSlugStep(opts: AppSlugStepOptions = {}): OnboardingStep {
       });
       return { ok: false, checks };
     } else {
+      // Patched first: a patch that cannot land throws before anything is written.
+      const patched = patchToml(configText, edits);
       writeAtomic(restartOwedMarker(ctx.adapters.paths.stateDir), `${identity.slug}\n`);
-      writeAtomic(configPath(ctx.adapters), patchToml(configText, edits));
+      writeAtomic(configPath(ctx.adapters), patched);
       checks.push({
         name: "config",
         ok: true,

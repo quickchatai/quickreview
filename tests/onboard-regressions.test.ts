@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parse } from "smol-toml";
 import { type StepContext, OnboardingEngine, checklistComplete } from "../src/onboard/engine.js";
-import { configFillStep, patchToml } from "../src/onboard/steps/configfill.js";
+import { TomlPatchError, configFillStep, patchToml } from "../src/onboard/steps/configfill.js";
+import { linesInMultilineValue } from "../src/onboard/toml.js";
 import { escalationStep } from "../src/onboard/steps/escalation.js";
 import { llmAuthStep } from "../src/onboard/steps/llmauth.js";
 import { normalizeHostname } from "../src/onboard/steps/ingress.js";
@@ -109,6 +110,70 @@ describe("onboarding regression seams", () => {
       github: { repo: "a/b", note: "x\n\n", base_branch: "develop" },
       ops: { timezone: "UTC" },
     });
+  });
+  // MUTATION: stop counting [ and { in linesInMultilineValue (src/onboard/toml.ts) — this fails.
+  it("a bracket line inside a multi-line array opens no table", () => {
+    // The last element, `["github"]` alone on its line, reads as a [github] header.
+    const text =
+      '[github]\nrepo = "a/b"\n[review]\nmatrix = [\n  [1, 2],\n  ["github"]\n]\nk = 1\n';
+    const patched = patchToml(text, [
+      { section: "github", key: "base_branch", value: '"develop"' },
+    ]);
+    expect(parse(patched)).toEqual({
+      github: { repo: "a/b", base_branch: "develop" },
+      review: { matrix: [[1, 2], ["github"]], k: 1 },
+    });
+  });
+  it("marks the lines that begin inside a multi-line value, and only those", () => {
+    const lines = [
+      '[a] # ["x"',
+      "k = [ # [",
+      '  "]", { b = 1 },',
+      '  ["[s]"]',
+      "]",
+      's = """',
+      "[t]",
+      '"""',
+      "m = [ [1,",
+      "2] ]",
+      "[b]",
+    ];
+    expect(linesInMultilineValue(lines)).toEqual([
+      false,
+      false,
+      true,
+      true,
+      true,
+      false,
+      true,
+      true,
+      false,
+      true,
+      false,
+    ]);
+  });
+  // MUTATION: return the patched text without assertEditsLanded in patchToml — this fails.
+  it("refuses a patch whose output does not parse, or does not read back where the edit was aimed", () => {
+    // [github] defined by dotted keys at the root: an appended [github] header redefines it.
+    expect(() =>
+      patchToml('github.repo = "a/b"\n', [
+        { section: "github", key: "base_branch", value: '"develop"' },
+      ]),
+    ).toThrow(TomlPatchError);
+    // A dotted key is written as one and parses as a nested table, not as the key aimed at.
+    expect(() =>
+      patchToml('[github]\nrepo = "a/b"\n', [{ section: "github", key: "a.b", value: "1" }]),
+    ).toThrow(/\[github\] a\.b/);
+    // The last edit of a key is the one that must land.
+    const text = '[github]\nrepo = "a/b"\n';
+    expect(
+      parse(
+        patchToml(text, [
+          { section: "github", key: "base_branch", value: '"x"' },
+          { section: "github", key: "base_branch", value: '"y"' },
+        ]),
+      ),
+    ).toEqual({ github: { repo: "a/b", base_branch: "y" } });
   });
   it.each(["review-.example.com", "review.example-.com"])("rejects invalid hostname %s", (name) => {
     expect(normalizeHostname(name)).toBeNull();

@@ -1049,14 +1049,13 @@ describe("the repository write (setupadapters.ts)", () => {
     );
   });
 
-  // MUTATION: check only [github] repo after the patch again — this fails.
-  it("refuses an edit the patch did not land where the config reads it", () => {
-    // A line of a multi-line array that reads as a `[github]` header: the
-    // line patcher appends the branch after the array, in [review].
-    const wrongTable = '[github]\nrepo = "acme/widgets"\n[review]\nmatrix = [\n  ["github"]\n]\n';
-    const r = renderRepoConfig(wrongTable, "", choice);
+  // MUTATION: drop the TomlPatchError catch in renderRepoConfig — this fails (it throws).
+  it("refuses, with nothing written, an edit the patch cannot land where the config reads it", () => {
+    // [github] defined by dotted keys at the root: the branch cannot be added
+    // under a [github] header without redefining the table.
+    const r = renderRepoConfig('dry_run = true\ngithub.repo = "acme/widgets"\n', "", choice);
     expect(r).toMatchObject({ ok: false });
-    expect(r.ok ? "" : r.why).toMatch(/\[github\] base_branch/);
+    expect(r.ok ? "" : r.why).toMatch(/does not parse.*nothing was written/);
   });
 
   it("a config that is not TOML is refused, and the template that dropped dry_run too", () => {
