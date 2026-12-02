@@ -658,6 +658,18 @@ describe("the Reviewed list's sources", () => {
     });
   });
 
+  // GitHub names one repository in any case: a run the person started as
+  // `--repo Acme/Widgets` reviewed this repository's PR.
+  // MUTATION: compare the run's repo case-sensitively in reviewsPort's `views`
+  // (src/home/reviews.ts) — this fails.
+  it("a run of the repository under another spelling is this repository's", async () => {
+    const r = rig();
+    seedRun(r, "a", { repo: "Acme/Widgets", pr: 3, exit: { code: 0, at: NOW }, result: RESULT });
+    seedRun(r, "o", { repo: "other/repo", pr: 4, exit: { code: 0, at: NOW }, result: RESULT });
+    const m = value(await reviewsPort(r.deps).latest("acme/widgets"));
+    expect([...m.keys()]).toEqual([3]);
+  });
+
   it("auto-review's half: the daemon's reviewed PRs, Unknown when its status cannot be read", async () => {
     const r = rig();
     const port = reviewsPort(r.deps);

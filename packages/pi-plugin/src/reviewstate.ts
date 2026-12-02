@@ -27,9 +27,22 @@ export function branchTargetKey(repo: string, branch: string): string {
   return `branch:${repo}@${branch}`;
 }
 
-/** A PR's key: the repo and the PR number, apart from any branch of the repo. */
+/** A PR's key: the repo and the PR number, apart from any branch of the
+ * repo. GitHub names one repository in any case, and the PR target's own
+ * check compares the spellings so (prtarget.ts `parsePrTarget`): the key
+ * keeps the repo in lower case, so `Owner/Repo#5` and `owner/repo#5` are one
+ * state. */
 export function prTargetKey(repo: string, number: number): string {
-  return `pr:${repo}#${number}`;
+  return `pr:${repo.toLowerCase()}#${number}`;
+}
+
+/** The keys a PR's state may sit under from before its key folded the
+ * repo's case: the repo as the person spelled it. Read, never written (a
+ * legacy fold, tests/legacy-acceptance.test.ts); none when the spelling is
+ * the folded one. */
+export function legacyPrTargetKeys(repo: string, number: number): string[] {
+  const older = `pr:${repo}#${number}`;
+  return older === prTargetKey(repo, number) ? [] : [older];
 }
 
 /** The key a target's state is kept under for the profile a run reviews
@@ -173,6 +186,25 @@ export function loadProfileState(
   if (own !== null || sharedPath === null || sharedPath === ownPath) return own;
   const shared = loadState(sharedPath, target);
   return shared !== null && lastRound(shared).coverage?.profile === profile ? shared : null;
+}
+
+/**
+ * The state a run under `profile` builds on (`loadProfileState`): under the
+ * target's key, else under each key the target's state was kept under before
+ * (`olderKeys`, in order). A state read under an older key is re-keyed to
+ * `target`, so the run's save keeps it under the key it is read by now.
+ */
+export function loadTargetState(
+  pathOf: (key: string) => string | null,
+  target: string,
+  olderKeys: readonly string[],
+  profile: string,
+): ReviewState | null {
+  for (const key of [target, ...olderKeys]) {
+    const s = loadProfileState(pathOf(profileStateKey(key, profile)), pathOf(key), key, profile);
+    if (s !== null) return key === target ? s : { ...s, target };
+  }
+  return null;
 }
 
 /** Atomic: a crash never leaves half a state. Best-effort by contract — a

@@ -89,6 +89,15 @@
 //      the companion's inject dir or consumed in its `.done/`, and delivers
 //      nothing twice (legacyInboxInjectName, src/tui/inboxpull.ts). The bot
 //      keeps an item until a pull acks it.
+//  12. a PR's local review state under the repository as it was spelled:
+//      a PR's state key names the repository in lower case (prTargetKey,
+//      packages/pi-plugin/src/reviewstate.ts), as GitHub names one
+//      repository in any case. A build before that kept the spelling the
+//      person gave, `pr:Owner/Repo#5`; a review of that spelling still
+//      builds on it when the folded key has no state (legacyPrTargetKeys,
+//      loadTargetState), and the home's Reviewed list reads a state of any
+//      spelling (reviewsPort.latest, src/home/reviews.ts). Every PR reviewed
+//      from a checkout before the fold has that file.
 // Not a fold: regression.ts's Recommendation "ask-owner-legacy" → "ask-owner" —
 // that value is produced and rendered only, never parsed back, so there is no
 // input side to keep.
@@ -193,10 +202,14 @@ import {
   type SessionHooks,
 } from "@quickchatai/pi-quickreview/src/types.js";
 import {
+  legacyPrTargetKeys,
   loadProfileState,
+  loadTargetState,
+  prTargetKey,
   profileStateKey,
   type ReviewState,
 } from "@quickchatai/pi-quickreview/src/reviewstate.js";
+import { reviewsPort, type ReviewsPortDeps } from "../src/home/reviews.js";
 import { HEAVY_TIMEOUT_MS } from "./helpers/suite-timeouts.js";
 import { fakeStreams, installScanRig, okSsh } from "./helpers/tui-rig.js";
 
@@ -1784,6 +1797,87 @@ describe("an inbox item's inject file under its older name: never delivered twic
       if (sub !== "") expect(readdirSync(injectDir).filter((f) => f.endsWith(".md"))).toEqual([]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+// ---- fold 12: a PR's review state under the repository as it was spelled ----
+
+describe("a PR's review state kept under the repository as the person spelled it", () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "legacy-pr-state-"));
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+  const pathOf = (key: string): string =>
+    join(dir, `${createHash("sha256").update(key).digest("hex").slice(0, 20)}.json`);
+  const stateAt = (target: string, head: string): ReviewState => ({
+    version: 1,
+    target,
+    rounds: [
+      {
+        round_no: 1,
+        head_sha: head,
+        base_sha: "b",
+        merge_base: "m",
+        reviewed_at: "2026-11-01T00:00:00Z",
+        verdict: null,
+        scope: "full",
+        cost_usd: 0.5,
+      },
+    ],
+    rows: [],
+    checks: [],
+  });
+  const save = (s: ReviewState, profile = ""): void =>
+    writeFileSync(pathOf(profileStateKey(s.target, profile)), JSON.stringify(s));
+
+  // MUTATION: read only the folded key in loadTargetState — this fails.
+  it("a state an older build kept under `Acme/Widgets` is still built on, as the folded key's", () => {
+    save(stateAt("pr:Acme/Widgets#5", "aaa"));
+    const key = prTargetKey("Acme/Widgets", 5);
+    expect(key).toBe("pr:acme/widgets#5");
+    expect(legacyPrTargetKeys("Acme/Widgets", 5)).toEqual(["pr:Acme/Widgets#5"]);
+    const got = loadTargetState(pathOf, key, legacyPrTargetKeys("Acme/Widgets", 5), "");
+    expect(got?.rounds[0]?.head_sha).toBe("aaa");
+    // re-keyed: the run's save keeps it under the key it is read by now
+    expect(got?.target).toBe(key);
+    // a named profile reads the older spelling's own file by the same rule
+    save(stateAt("pr:Acme/Widgets#5", "bbb"), "security");
+    expect(
+      loadTargetState(pathOf, key, legacyPrTargetKeys("Acme/Widgets", 5), "security")?.rounds[0]
+        ?.head_sha,
+    ).toBe("bbb");
+  });
+
+  it("the folded key's own state wins over the older spelling's; a folded spelling has no older key", () => {
+    save(stateAt("pr:Acme/Widgets#5", "aaa"));
+    save(stateAt("pr:acme/widgets#5", "ccc"));
+    const key = prTargetKey("Acme/Widgets", 5);
+    expect(
+      loadTargetState(pathOf, key, legacyPrTargetKeys("Acme/Widgets", 5), "")?.rounds[0]?.head_sha,
+    ).toBe("ccc");
+    expect(legacyPrTargetKeys("acme/widgets", 5)).toEqual([]);
+  });
+
+  // MUTATION: match the `pr:<repo>#` prefix case-sensitively in reviewsPort's
+  // `latest` (src/home/reviews.ts) — this fails.
+  it("the home's Reviewed list reads a PR's state under any spelling of the repository", async () => {
+    const state = join(dir, "review", "acme--widgets--abc", "state");
+    mkdirSync(state, { recursive: true });
+    writeFileSync(join(state, "older.json"), JSON.stringify(stateAt("pr:Acme/Widgets#5", "aaa")));
+    writeFileSync(join(state, "folded.json"), JSON.stringify(stateAt("pr:acme/widgets#6", "bbb")));
+    const deps = {
+      registry: join(dir, "review", "detached"),
+      reportsDir: join(dir, "home", "reviews"),
+      reviewHome: join(dir, "review"),
+      detach: { alive: () => false },
+      now: () => Date.parse("2026-11-02T00:00:00Z"),
+    } as unknown as ReviewsPortDeps;
+    for (const repo of ["acme/widgets", "Acme/Widgets"]) {
+      const got = await reviewsPort(deps).latest(repo);
+      expect(got.kind).toBe("known");
+      if (got.kind === "known") expect([...got.value.keys()].sort()).toEqual([5, 6]);
     }
   });
 });

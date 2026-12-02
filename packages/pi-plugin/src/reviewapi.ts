@@ -156,9 +156,10 @@ import {
   coverageOf,
   covers,
   coversRound,
+  legacyPrTargetKeys,
   prTargetKey,
   lastRound,
-  loadProfileState,
+  loadTargetState,
   openFindings,
   profileStateKey,
   recordRound,
@@ -900,11 +901,13 @@ async function runPipeline(
     reviewStore?.statePath(profileStateKey(targetKey, lensCoverage.profile)) ?? null;
   const postsToPr = prInfo !== null && sends("pr");
   const asked = opts.securityRequest !== undefined || opts.stateRequest !== undefined;
+  // A PR's state an older build kept under the repo as it was spelled is
+  // still built on (legacyPrTargetKeys).
   const stored = keepsState
-    ? loadProfileState(
-        statePath,
-        reviewStore?.statePath(targetKey) ?? null,
+    ? loadTargetState(
+        (key) => reviewStore?.statePath(key) ?? null,
         targetKey,
+        prInfo ? legacyPrTargetKeys(prInfo.repo, prInfo.number) : [],
         lensCoverage.profile,
       )
     : null;
