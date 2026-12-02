@@ -29,6 +29,7 @@ import {
   refusedCredentials,
   type MemoryStatus,
 } from "../memory/health.js";
+import { effortTicketsRel, ticketHeaderLines } from "../trackerid.js";
 import { claimNextId, filedKeys, withFilingLock, type TrackerPaths } from "./autofile.js";
 
 export const MEMORY_INCIDENT_LINE = "Memory-incident:";
@@ -90,11 +91,11 @@ function fileIncidentOnce(
     // twice. Held by another filer: nothing this poll, re-checked next.
     const outcome = withFilingLock(paths, (): IncidentFileOutcome => {
       if (filedKeys(paths, incident.marker).has(key)) return { kind: "already", key };
-      const ticketsDir = join(paths.root, "efforts", paths.effort, "tickets");
+      const ticketsDir = join(paths.root, effortTicketsRel(paths.effort));
       mkdirSync(ticketsDir, { recursive: true });
       const id = claimNextId(
         paths.root,
-        (n) => `efforts/${paths.effort}/tickets/${incident.body(n).name}`,
+        (n) => `${effortTicketsRel(paths.effort)}/${incident.body(n).name}`,
       );
       const { name, content } = incident.body(id);
       writeFileSync(join(ticketsDir, name), content);
@@ -136,23 +137,7 @@ export function incidentTicketBody(
     .join("; ");
   const content = `# Reviewer memory ${kind} for ${age}
 
-Id: FT-${id}
-Effort: ${paths.effort}
-Type: impl
-Status: open
-Role: —
-Category: —
-Labels: review-ops, auto-filed, memory
-Assignee: —
-Blocked-by: —
-Parent: ${paths.parent}
-Spec: —
-Branch: —
-PR: —
-Created: ${nowIso} by qcr-tui
-Updated: ${nowIso}
-Claimed: —
-Closed: —
+${ticketHeaderLines({ id, effort: paths.effort, category: "—", labels: "review-ops, auto-filed, memory", parent: paths.parent, actor: "qcr-tui", nowIso }).join("\n")}
 
 ## Question
 
@@ -309,23 +294,7 @@ export function curationTicketBody(
     .join("; ");
   const content = `# EOD curation ${missing ? `missing since ${i.day}` : `lessons not persisted (${i.day})`}
 
-Id: FT-${id}
-Effort: ${paths.effort}
-Type: impl
-Status: open
-Role: —
-Category: —
-Labels: review-ops, auto-filed, memory, learner
-Assignee: —
-Blocked-by: —
-Parent: ${paths.parent}
-Spec: —
-Branch: —
-PR: —
-Created: ${nowIso} by qcr-tui
-Updated: ${nowIso}
-Claimed: —
-Closed: —
+${ticketHeaderLines({ id, effort: paths.effort, category: "—", labels: "review-ops, auto-filed, memory, learner", parent: paths.parent, actor: "qcr-tui", nowIso }).join("\n")}
 
 ## Question
 

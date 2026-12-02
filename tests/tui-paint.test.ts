@@ -13,6 +13,7 @@ import {
   sliceDisplay,
   spliceDisplay,
   stripAnsi,
+  tailCells,
   truncate,
 } from "../src/tui/paint.js";
 
@@ -335,5 +336,14 @@ describe("width safety under selection", () => {
     const out = spliceDisplay(line, 3, `${SGR.inverse}X${SGR.reset}`); // cuts 日 in half
     expect(displayWidth(out)).toBe(displayWidth(line));
     expect(stripAnsi(out)).toBe("ab Xcd"); // left sliver becomes a space
+  });
+});
+
+describe("tailCells", () => {
+  it("keeps the end of the text within the cell budget, counting wide glyphs as two", () => {
+    expect(tailCells("abcdef", 3)).toBe("def");
+    expect(tailCells("日本語", 5)).toBe("本語");
+    expect(tailCells("ab", 9)).toBe("ab");
+    expect(tailCells("abc", 0)).toBe("");
   });
 });

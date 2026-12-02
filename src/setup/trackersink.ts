@@ -37,7 +37,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { claimTrackerId } from "../trackerid.js";
+import { claimTrackerId, effortTicketsRel, ticketHeaderLines } from "../trackerid.js";
 import type { SinkResult, StateFs, TrackerSink, TrackerTicket } from "./engine.js";
 
 /** The stamp line — one per fingerprint the finding has carried. */
@@ -303,30 +303,22 @@ export function issueTrackerSink(opts: IssueTrackerOptions): TrackerSink {
           };
         }
         const slug = slugify(t.title);
-        const rel = (n: string): string => `efforts/${t.effort}/tickets/FT-${n}-${slug}.md`;
+        const rel = (n: string): string => `${effortTicketsRel(t.effort)}/FT-${n}-${slug}.md`;
         const n = claimTrackerId(root, rel);
         const ts = now();
         const content = [
           `# ${titleLine(t.title)}`,
           "",
-          `Id: FT-${n}`,
-          `Effort: ${t.effort}`,
-          "Type: impl",
-          "Status: open",
-          "Role: —",
-          `Category: ${t.category ?? "bug"}`,
-          "Labels: scan-finding",
-          "Assignee: —",
-          "Blocked-by: —",
-          `Parent: ${parent ?? "—"}`,
-          "Spec: —",
-          "Dispatch: —",
-          "Branch: —",
-          "PR: —",
-          `Created: ${ts} by ${actor}`,
-          `Updated: ${ts}`,
-          "Claimed: —",
-          "Closed: —",
+          ...ticketHeaderLines({
+            id: n,
+            effort: t.effort,
+            category: t.category ?? "bug",
+            labels: "scan-finding",
+            parent: parent ?? null,
+            actor,
+            nowIso: ts,
+            dispatch: true,
+          }),
           "",
           safeBody(t.body),
           "",
@@ -337,7 +329,7 @@ export function issueTrackerSink(opts: IssueTrackerOptions): TrackerSink {
         ].join("\n");
         // An effort may have a map and no ticket yet: its tickets/ is made
         // here, or the claimed id would point at a file never written.
-        mkdirSync(join(root, "efforts", t.effort, "tickets"), { recursive: true });
+        mkdirSync(join(root, effortTicketsRel(t.effort)), { recursive: true });
         const target = join(root, rel(n));
         const tmp = `${target}.tmp-${randomUUID()}`;
         let fd: number | undefined;

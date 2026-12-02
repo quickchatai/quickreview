@@ -32,7 +32,7 @@ import { basename, dirname, join } from "node:path";
 import { EVENT_TAG_RE, parseEventTags } from "../memory/eventtags.js";
 import { earlierMemoryTextKey, memoryTextKey } from "../memory/textidentity.js";
 import { withHeaderTags, withoutHeaderTag } from "../memory/layout.js";
-import { claimTrackerId } from "../trackerid.js";
+import { claimTrackerId, effortTicketsRel, ticketHeaderLines } from "../trackerid.js";
 import { refOf, type MemoryEntry, type MemoryStore } from "./memory.js";
 
 export const MEMORY_KEY_LINE = "Memory-key:";
@@ -114,7 +114,7 @@ export interface TrackerPaths {
 
 /** The effort's tickets directory, relative to the tracker root. */
 function ticketsRel(paths: TrackerPaths): string {
-  return `efforts/${paths.effort}/tickets`;
+  return effortTicketsRel(paths.effort);
 }
 
 /** Keys already present in the effort's tickets — the dedup set. */
@@ -307,23 +307,7 @@ export function ticketBody(
   const name = `FT-${id}-${slug}.md`;
   const content = `# Auto-filed defect: ${slugify(firstSentence).replace(/-/g, " ")}
 
-Id: FT-${id}
-Effort: ${paths.effort}
-Type: impl
-Status: open
-Role: —
-Category: —
-Labels: review-ops, auto-filed
-Assignee: —
-Blocked-by: —
-Parent: ${paths.parent}
-Spec: —
-Branch: —
-PR: —
-Created: ${nowIso} by qcr-tui
-Updated: ${nowIso}
-Claimed: —
-Closed: —
+${ticketHeaderLines({ id, effort: paths.effort, category: "—", labels: "review-ops, auto-filed", parent: paths.parent, actor: "qcr-tui", nowIso }).join("\n")}
 
 ## Question
 

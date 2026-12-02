@@ -34,6 +34,7 @@ import {
   RULE_SEGMENT_SEP,
   sanitizeText,
   stripAnsi,
+  tailCells,
   truncate,
   wrap,
 } from "./paint.js";
@@ -168,20 +169,26 @@ function rowTitle(pr: SnapshotPr): string {
   return oneLine(pr.title);
 }
 
+/** The fields of a PR row in the order both the row and its measurement
+ * paint them; `meta` is what follows the number, empties dropped by the
+ * caller. `chip` carries its styling. */
+function rowFields(pr: SnapshotPr, now: Date) {
+  return {
+    glyph: glyphFor(pr),
+    num: `#${pr.number}`,
+    author: pr.author ?? "",
+    age: fmtAge(pr.updated_at, now),
+    rounds: pr.rounds ? `r${pr.rounds}` : "",
+    chip: rowChip(pr),
+    paused: pr.paused ? pauseChip(pr) : "",
+  };
+}
+
 /** A PR row as `styledRow` paints it, without its styling — what the list
  * is sized to. */
 function rowPlain(pr: SnapshotPr, now: Date): string {
-  const rounds = pr.rounds ? `r${pr.rounds}` : "";
-  return [
-    glyphFor(pr),
-    `#${pr.number}`,
-    pr.author ?? "",
-    fmtAge(pr.updated_at, now),
-    rounds,
-    stripAnsi(rowChip(pr)),
-    pauseChip(pr),
-    rowTitle(pr),
-  ]
+  const f = rowFields(pr, now);
+  return [f.glyph, f.num, f.author, f.age, f.rounds, stripAnsi(f.chip), f.paused, rowTitle(pr)]
     .filter((s) => s !== "")
     .join(" ");
 }
@@ -247,6 +254,10 @@ export function boardBarHeight(
   return barHeight("board", cols, boardKeys(view).bar);
 }
 
+/** Rows of the pi region that are chrome (divider + header); the rest is
+ * session tail. The one number the paint and `piPaneSize` both read. */
+export const PI_CHROME_ROWS = 2;
+
 /**
  * The live pi mirror owns the bottom half of the board. Two rows are chrome
  * (divider + header), the rest is session tail.
@@ -272,7 +283,7 @@ export function piPaneSize(
   rows: number,
   barRows: number,
 ): { cols: number; rows: number } | undefined {
-  const lines = piRows(rows, barRows) - 2;
+  const lines = piRows(rows, barRows) - PI_CHROME_ROWS;
   const width = cols - 4;
   if (lines <= 0 || width <= 0) return undefined;
   return { cols: width, rows: lines };
@@ -670,23 +681,21 @@ function styledRow(
   repo: string | undefined,
 ): string {
   const color = stateColor(pr.stale_recheck ? "reviewing" : pr.state);
-  const chip = rowChip(pr);
-  const rounds = pr.rounds ? `${FG.dim}r${pr.rounds}${RESET}` : "";
-  const paused = pr.paused ? `${WARN}${pauseChip(pr)}${DRESET}` : "";
-  const head = `${color}${glyphFor(pr)} ${STRONG}#${pr.number}${RESET}`;
+  const f = rowFields(pr, now);
+  const head = `${color}${f.glyph} ${STRONG}${f.num}${RESET}`;
   const meta = [
-    `${FG.author}${pr.author ?? ""}${RESET}`,
-    `${FG.dim}${fmtAge(pr.updated_at, now)}${RESET}`,
-    rounds,
-    chip,
-    paused,
+    `${FG.author}${f.author}${RESET}`,
+    `${FG.dim}${f.age}${RESET}`,
+    f.rounds ? `${FG.dim}${f.rounds}${RESET}` : "",
+    f.chip,
+    f.paused ? `${WARN}${f.paused}${DRESET}` : "",
   ]
     .filter((s) => stripAnsi(s) !== "")
     .join(" ");
   const used = displayWidth(`${stripAnsi(head)} ${stripAnsi(meta)} `);
   const title = truncate(rowTitle(pr), Math.max(4, width - used - 1));
   const numLinked = repo
-    ? `${color}${glyphFor(pr)} ${STRONG}${osc8(prUrl(repo, pr.number), `#${pr.number}`)}${RESET}`
+    ? `${color}${f.glyph} ${STRONG}${osc8(prUrl(repo, pr.number), f.num)}${RESET}`
     : head;
   const body = `${numLinked} ${meta} ${title}`;
   const pad = " ".repeat(Math.max(0, width - displayWidth(body) - 1));
@@ -1407,16 +1416,7 @@ function renderEventsOverlay(
 function draftLine(text: string, width: number): string {
   const full = `${sanitizeText(text).replace(/\n/g, "⏎")}▁`;
   if (displayWidth(full) <= width) return full;
-  const chars = Array.from(full);
-  let tail = "";
-  let w = 0;
-  for (let i = chars.length - 1; i >= 0; i--) {
-    const cw = charWidth(chars[i]!.codePointAt(0) ?? 0);
-    if (w + cw > width - 1) break;
-    tail = chars[i] + tail;
-    w += cw;
-  }
-  return `…${tail}`;
+  return `…${tailCells(full, width - 1)}`;
 }
 
 /** The input box's three rows: its target, the text being typed, its keys. */
@@ -1606,7 +1606,7 @@ export function renderBoard(view: BoardView, cols: number, rows: number): Frame 
 
   // Live pi mirror (or the quick-message input box) — the lower region.
   const piTop = 1 + bodyRows;
-  const piLines = Math.max(0, pRows - 2); // the region is divider + header + lines
+  const piLines = Math.max(0, pRows - PI_CHROME_ROWS); // the region is divider + header + lines
   const panePr = view.piPr ?? selectedPr?.number;
   const piFocused = view.piFocus === true && panePr !== undefined;
   if (pRows > 0) {
