@@ -1453,6 +1453,23 @@ describe("duplicate socket consumers", () => {
     expect(seen).toHaveLength(1);
   });
 
+  it("re-raises an unchanged count after the anomaly signal failed (655c56866ef4)", async () => {
+    let calls = 0;
+    const a = announcer({
+      onAnomalySignal: () => {
+        calls += 1;
+        if (calls === 1) throw new Error("inject failed");
+      },
+    });
+    a.noteConnections(2);
+    await new Promise<void>((r) => setTimeout(r, 0));
+    a.noteConnections(2); // same count, but the first signal never landed
+    expect(calls).toBe(2);
+    await new Promise<void>((r) => setTimeout(r, 0));
+    a.noteConnections(2); // delivered now: quiet again
+    expect(calls).toBe(2);
+  });
+
   it("says nothing during a deploy window or for a single connection", () => {
     const seen: string[] = [];
     const a = announcer({ onAnomalySignal: (m) => void seen.push(m) });
