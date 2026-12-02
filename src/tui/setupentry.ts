@@ -8,7 +8,7 @@
 // runs, at its next start when it does not). It is the operator's act, taken
 // with a key or a command, exactly like typing the request into the column:
 // never ambient, never a synthetic turn the TUI decides to send on its own.
-import { readdirSync } from "node:fs";
+import { mkdirSync, readdirSync } from "node:fs";
 import { join, posix } from "node:path";
 import { configHome, stateHome, type InstallEnv } from "../install.js";
 import { writeAtomic } from "../channelfs.js";

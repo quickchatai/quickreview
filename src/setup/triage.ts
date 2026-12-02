@@ -160,7 +160,9 @@ export function findingTicket(
 // ---- the scan memory ledger -------------------------------------------------------
 
 /** Patterns counted against the cap: the written ones plus a pending reservation. */
-function patternsReserved(rec: { patterns: unknown[]; pending?: { kind: string } } | undefined): number {
+function patternsReserved(
+  rec: { patterns: unknown[]; pending?: { kind: string } } | undefined,
+): number {
   return (rec?.patterns.length ?? 0) + (rec?.pending?.kind === "pattern" ? 1 : 0);
 }
 
@@ -169,7 +171,10 @@ function hotspotReserved(
   rec: { hotspots: Record<string, unknown>; pending?: { kind: string; unit?: string } },
   unit: string,
 ): boolean {
-  return Object.hasOwn(rec.hotspots, unit) || (rec.pending?.kind === "hotspot" && rec.pending.unit === unit);
+  return (
+    Object.hasOwn(rec.hotspots, unit) ||
+    (rec.pending?.kind === "hotspot" && rec.pending.unit === unit)
+  );
 }
 
 type PendingScanNote =
@@ -542,7 +547,15 @@ export class ScanTriage {
           "Closed at once: the finding settled (fixed or no longer reported) while this ticket was being filed.",
         );
         if (closed.ok) {
-          return { ok: false, errors: saved.errors.map((e) => e.replace(/ — .* was filed; close it by hand$/, ` — ${filed.ref} was filed and closed again`)) };
+          return {
+            ok: false,
+            errors: saved.errors.map((e) =>
+              e.replace(
+                / — .* was filed; close it by hand$/,
+                ` — ${filed.ref} was filed and closed again`,
+              ),
+            ),
+          };
         }
       }
       return saved;
@@ -897,7 +910,8 @@ export class ScanTriage {
       problems,
       left: {
         patterns: MAX_PATTERNS_PER_SCAN - patternsReserved(rec),
-        units_without_hotspot: units === null ? null : units.filter((u) => !hotspotReserved(rec, u)),
+        units_without_hotspot:
+          units === null ? null : units.filter((u) => !hotspotReserved(rec, u)),
       },
     };
   }

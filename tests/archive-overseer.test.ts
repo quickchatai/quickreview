@@ -1060,7 +1060,7 @@ describe("the walk for removals a crash left unstamped", () => {
     expect(await settleStore(waiting)).toMatchObject({ outcome: "none", unsettled: true });
     expect(await stamps(waiting.dir)).toEqual({ "d/crashed.jsonl": null, "d/mine.jsonl": null });
     const w = (await StoreWriter.open(waiting))!;
-    expect(await w.finish(new Set(["d/mine.jsonl"]), [])).toBe(false);
+    expect(await w.finish(new Set(["d/mine.jsonl"]))).toBe(false);
     expect(await stamps(waiting.dir)).toEqual({
       "d/crashed.jsonl": null,
       "d/mine.jsonl": expect.any(String),
@@ -1111,7 +1111,7 @@ describe("the walk for removals a crash left unstamped", () => {
     const w = (await StoreWriter.open(storeDeps(f, { meter })))!;
     meter.spans = 0;
     // Nothing to stamp, nothing written: only the walk and the search per shard.
-    expect(await w.finish(new Set(), [])).toBe(true);
+    expect(await w.finish(new Set())).toBe(true);
     expect(meter.spans).toBe(2 * 3);
   });
 });

@@ -2517,9 +2517,7 @@ export class StateStore {
     if (!hold) return { changed: false };
     if (!mayLift(hold, by)) return { changed: false, refused: "held-by-operator" };
     this.db
-      .prepare(
-        `UPDATE pr_state SET ${CLEAR_PAUSE_SQL}, updated_at = ? WHERE number = ?`,
-      )
+      .prepare(`UPDATE pr_state SET ${CLEAR_PAUSE_SQL}, updated_at = ? WHERE number = ?`)
       .run(this.ts(), n);
     return { changed: true };
   }

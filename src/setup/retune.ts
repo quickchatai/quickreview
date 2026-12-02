@@ -42,8 +42,8 @@ import {
   profileApply,
   readRecord,
   recoverProfileWrite,
-  recoverProfileWrite,
   styleGuideInput,
+  type ApplyResult,
   type TuningDeps,
 } from "./tuning.js";
 
@@ -126,11 +126,7 @@ export function retune(deps: RetuneDeps, input: RetuneInput): RetuneResult | Ref
     const saved = parseRetunes(deps.state.read(RETUNES_FILE));
     if (saved.state === "ok") {
       const last = saved.retunes.at(-1);
-      if (
-        last?.portrait &&
-        "error" in last.portrait &&
-        last.portrait.error === PORTRAIT_PENDING
-      ) {
+      if (last?.portrait && "error" in last.portrait && last.portrait.error === PORTRAIT_PENDING) {
         last.portrait = portrait.ok ? { key: portrait.key } : { error: portrait.errors.join("; ") };
         deps.state.write(RETUNES_FILE, serializeRetunes(saved.retunes));
       }

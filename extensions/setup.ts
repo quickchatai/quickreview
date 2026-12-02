@@ -609,7 +609,8 @@ export function renderRetune(r: RetuneResult): string {
         )
         .join("\n"),
   );
-  for (const d of r.diff) out.push(`${d.file}:\n${d.lines.map((l) => `  ${l}`).join("\n")}`);
+  for (const d of r.diff)
+    out.push(`${d.file}:\n${d.lines.map((l: string) => `  ${l}`).join("\n")}`);
   if (r.config_names !== null && r.config_names !== r.profile) {
     out.push(
       `The live config names ${r.config_names === "" ? "no profile" : `"${r.config_names}"`} — PR rounds do not use "${r.profile}" even once deployed.`,

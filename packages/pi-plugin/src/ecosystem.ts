@@ -41,10 +41,7 @@
 import { classifyGitHubFailure, GitHubRequestError } from "./githubcore.js";
 import { codePath } from "./codespan.js";
 import type { GateResult } from "./gate.js";
-import {
-  migrationGate as djangoMigrationGate,
-  type PrFile,
-} from "./heuristics.js";
+import { migrationGate as djangoMigrationGate } from "./heuristics.js";
 import type { CollisionCommentRecord } from "./storerows.js";
 import {
   collisionFingerprint,
@@ -156,7 +153,7 @@ export interface Ecosystem {
   /** The tier-forcing gate (heuristics: forces standard and flags the round's
    * `migration_gate`). Pure and total; `none` is constantly false. A list
    * flagged `truncated` (`filesTruncated`) cannot rule a migration out. */
-  migrationGate(files: PrFile[]): boolean;
+  migrationGate<F extends { filename: string }>(files: readonly F[]): boolean;
   /**
    * The round's pre-check, run by dispatch after the worktree is prepared and
    * BEFORE the session hears about the round. Total: resolves with an outcome

@@ -307,6 +307,7 @@ function shellOperations(plan: ShellPlan, inherit: readonly number[]): BashOpera
           code === "ENOENT" || code === "ENOTDIR"
             ? `Working directory does not exist: ${cwd}\nCannot execute bash commands.`
             : `Working directory is not accessible (${code ?? "unknown error"}): ${cwd}\nCannot execute bash commands.`,
+          { cause: e },
         );
       }
       // cancelled while the directory was checked: do not start the command

@@ -27,7 +27,6 @@ import {
 } from "./design.js";
 import {
   Frame,
-  charWidth,
   displayWidth,
   fit,
   rule,

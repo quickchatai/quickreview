@@ -576,9 +576,7 @@ export function scopeForRule(rule: EscalationRule, facts: EscalationFacts): Esca
   if (rule.paths.length > 0) {
     const hit = facts.changed_paths.find((p) => pathHits(rule, p));
     if (hit)
-      return isMigrationPath(hit)
-        ? { kind: "migration", path: hit }
-        : { kind: "code", path: hit };
+      return isMigrationPath(hit) ? { kind: "migration", path: hit } : { kind: "code", path: hit };
   }
   if (rule.min_severity) {
     // The first matching finding that yields a scope the PR admits (an anchor

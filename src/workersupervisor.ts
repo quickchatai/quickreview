@@ -1183,9 +1183,7 @@ export class WorkerSupervisor {
       store.finishSessionCommand(id, rec.token, "acked");
     } else if (outcome.kind === "failed") {
       this.finishFailed(id, rec.token, outcome.reason);
-    } else if (
-      !this.requeueOrFail(id, rec.token, outcome.reason, outcome.backoff === "provider")
-    ) {
+    } else if (!this.requeueOrFail(id, rec.token, outcome.reason, outcome.backoff === "provider")) {
       return { kind: "failed", reason: outcome.reason };
     }
     return outcome;

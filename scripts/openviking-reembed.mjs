@@ -645,7 +645,8 @@ function completedReport(uri, taskId, result) {
       status: "failed",
       uri,
       ...(taskId ? { task_id: taskId } : {}),
-      detail: "the reindex finished but reported no record counts — cannot tell whether every record made it",
+      detail:
+        "the reindex finished but reported no record counts — cannot tell whether every record made it",
     };
   return { status: "completed", uri, ...(taskId ? { task_id: taskId } : {}), ...countsOf(result) };
 }
@@ -795,8 +796,7 @@ export async function reindexNamespace({
     }
     if (task.status >= 200 && task.status < 300 && !envelopeError(task.body)) {
       const t = task.body?.result && typeof task.body.result === "object" ? task.body.result : {};
-      if (t.status === "completed")
-        return completedReport(uri, taskId, t.result);
+      if (t.status === "completed") return completedReport(uri, taskId, t.result);
       if (t.status === "failed" || t.status === "cancelled") {
         return {
           status: "failed",

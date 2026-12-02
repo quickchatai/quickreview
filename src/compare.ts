@@ -201,10 +201,7 @@ export function recordForPr(r: DryrunRecord, pr: number): boolean {
 
 export function sandboxReviewFrom(records: DryrunRecord[], pr: number): ReviewSnapshot | null {
   const reviews = records.filter(
-    (r) =>
-      r.kind === "create_review" &&
-      r.reviewPurpose === undefined &&
-      recordForPr(r, pr),
+    (r) => r.kind === "create_review" && r.reviewPurpose === undefined && recordForPr(r, pr),
   );
   const last = reviews[reviews.length - 1];
   if (!last) return null;
@@ -1026,11 +1023,7 @@ export function comparePr(input: ComparePrInput): CompareResult {
     L.push("| --- | --- | --- | --- |");
     for (const r of parity) {
       const flag =
-        r.status === "matched"
-          ? "matched"
-          : isMissedBlocker(r)
-            ? "**MISSED**"
-            : "sandbox-only";
+        r.status === "matched" ? "matched" : isMissedBlocker(r) ? "**MISSED**" : "sandbox-only";
       L.push(
         `| ${flag} | ${r.old ? `\`${r.old.path || "—"}\` ${esc(r.old.text)}` : "—"} | ${
           r.sandbox ? `\`${r.sandbox.path || "—"}\` ${esc(r.sandbox.text)}` : "—"

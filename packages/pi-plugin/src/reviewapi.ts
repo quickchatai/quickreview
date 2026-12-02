@@ -1325,7 +1325,9 @@ async function runPipeline(
     scope === "delta"
       ? `  delta since ${short(since!)}: ${previewData.files} file${previewData.files === 1 ? "" : "s"}, ${priceLines} changed line${priceLines === 1 ? "" : "s"}; ${priorCount} earlier finding${priorCount === 1 ? "" : "s"} to verify`
       : `  ${t.files.length} file${t.files.length === 1 ? "" : "s"}, ${t.lines} changed line${t.lines === 1 ? "" : "s"}` +
-        (fallback !== null ? ` — full review, not a delta: ${fallbackWords(fallback.reason, fallback.detail)}` : ""),
+        (fallback !== null
+          ? ` — full review, not a delta: ${fallbackWords(fallback.reason, fallback.detail)}`
+          : ""),
     `  lenses: ${lenses.join(", ")}`,
     // The run's notice about its model: said here, once.
     ...(routed !== null ? modelLines(routed) : []),

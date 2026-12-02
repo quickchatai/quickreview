@@ -1,4 +1,8 @@
-import { deliverConfigChange, configDeliveryChecks, markConfigDeliveryOwed } from "./configdelivery.js";
+import {
+  deliverConfigChange,
+  configDeliveryChecks,
+  markConfigDeliveryOwed,
+} from "./configdelivery.js";
 import type { TransportOptions } from "./transport.js";
 // The escalation interview — the step that turns the optional,
 // off-by-default escalation feature on, and the only place a new operator is

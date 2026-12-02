@@ -76,7 +76,11 @@ import {
   type StepContext,
   type StepReport,
 } from "../engine.js";
-import { deliverConfigChange, configDeliveryChecks, markConfigDeliveryOwed } from "./configdelivery.js";
+import {
+  deliverConfigChange,
+  configDeliveryChecks,
+  markConfigDeliveryOwed,
+} from "./configdelivery.js";
 import type { TransportOptions } from "./transport.js";
 import { vmDeployNames, vmDeployNamesOf, type VmDeployNames } from "./inventory.js";
 import { BARE_HOSTNAME_RE, CONTAINER_STATE_DIR, readTomlKey, secretsDirFor } from "./ingress.js";

@@ -1802,9 +1802,7 @@ function pickLocked(
 }
 
 function lockPool(entries: LockEntry[], relInLockDir: string): LockEntry[] {
-  const inScope = entries.filter(
-    (e) => e.scope && inWorkspace(relInLockDir, e.scope),
-  );
+  const inScope = entries.filter((e) => e.scope && inWorkspace(relInLockDir, e.scope));
   // Node resolves from the NEAREST node_modules: only the deepest enclosing
   // workspace's copies count, never a max across its ancestors.
   const depth = Math.max(0, ...inScope.map((e) => e.scope?.length ?? 0));

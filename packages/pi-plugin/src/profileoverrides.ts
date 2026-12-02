@@ -386,8 +386,7 @@ export function overrideReader(
 export function assessOverrides(root: string, set: OverrideSet): Customisation {
   const overrides: OverrideRecord[] = [];
   const all = winners(set);
-  if (![...all.keys()].some((path) => shipped(root, path)))
-    return { customised: false, overrides };
+  if (![...all.keys()].some((path) => shipped(root, path))) return { customised: false, overrides };
   const manifest = loadSeedManifest(root);
   for (const [path, w] of all) {
     if (!shipped(root, path)) continue;

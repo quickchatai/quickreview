@@ -663,9 +663,7 @@ export function profileApply(
       version: 1,
       profile,
       files,
-      before: Object.fromEntries(
-        Object.keys(files).map((file) => [file, priorBytes(file)]),
-      ),
+      before: Object.fromEntries(Object.keys(files).map((file) => [file, priorBytes(file)])),
       state: stateWrites,
     };
     try {

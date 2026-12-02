@@ -526,8 +526,7 @@ export class LearningStore {
     if (seq !== this.digestReadSeq || currentDigestFile(this.digest) !== file) return;
     this.digestContentFile = file;
     this.digest.content = content;
-    if (file && content === undefined)
-      this.digest.contentError = `${file} could not be read`;
+    if (file && content === undefined) this.digest.contentError = `${file} could not be read`;
   }
 
   /** Page the digest by `dir` days (+1 older, −1 newer). False at a boundary. */

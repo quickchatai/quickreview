@@ -40,21 +40,11 @@
 // Neutral by design (node builtins, the state store, the ipc capability module and
 // src/workerlease.ts): the daemon imports it without reaching src/engine/. The
 // pane's side (src/debugroundpi.ts) is the part that touches the login and pi.
-import {
-  existsSync,
-  readdirSync,
-  readFileSync,
-  unlinkSync,
-} from "node:fs";
+import { existsSync, readdirSync, readFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { FINDING_CLUSTERS_ENTRY, extensionFile } from "./coreext.js";
 import { GITHUB_TOKEN_ENVS } from "@quickchatai/pi-quickreview/src/envstrip.js";
-import {
-  type CapabilityStore,
-  type LaunchFiles,
-  toolUidSplit,
-  ipcEnv,
-} from "./ipc/capability.js";
+import { type CapabilityStore, type LaunchFiles, toolUidSplit, ipcEnv } from "./ipc/capability.js";
 import type { CommandLookup } from "./ipc/protocol.js";
 import { lensDirOf, roundPassesDir, type WorkerSpec } from "./ipc/workerspec.js";
 import { sessionCommandMarker } from "@quickchatai/pi-quickreview/src/session-command.js";

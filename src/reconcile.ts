@@ -717,8 +717,7 @@ export async function reconcileOnce(deps: ReconcileDeps): Promise<ReconcileRepor
         continue;
       }
       if (claim.trigger === "ci" || claim.trigger === "base_advance") {
-        const enabled =
-          cfg.recheck.enabled && triggerEnabled(cfg, claim.trigger);
+        const enabled = cfg.recheck.enabled && triggerEnabled(cfg, claim.trigger);
         if (!enabled || store.drainState().draining) {
           store.markRecheckReceiptChecked(claim.pr, claim.fingerprint);
           continue;

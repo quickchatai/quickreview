@@ -125,11 +125,7 @@ function stateExecPrefix(cfg: TuiConfig): string[] {
 }
 
 function stateReadArgv(cfg: TuiConfig, path: string): string[] {
-  return [
-    ...stateExecPrefix(cfg),
-    "cat",
-    `${cfg.remote_state_dir}/${path}`,
-  ];
+  return [...stateExecPrefix(cfg), "cat", `${cfg.remote_state_dir}/${path}`];
 }
 
 /** In-container `qcr why <n> --json`. */

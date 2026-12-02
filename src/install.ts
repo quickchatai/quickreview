@@ -555,12 +555,7 @@ export function migrateProfiles(opts: { root: string; env?: InstallEnv }): Profi
   for (const name of names) {
     const from = join(fromBase, name),
       to = join(toBase, name);
-    if (
-      !isDirectory(from) ||
-      !existsSync(to) ||
-      isAliased(from, to)
-    )
-      continue;
+    if (!isDirectory(from) || !existsSync(to) || isAliased(from, to)) continue;
     const equal = isDirectory(to) && sameTree(from, to);
     equalTrees.set(name, equal);
     if (!equal) conflicts.add(name);
