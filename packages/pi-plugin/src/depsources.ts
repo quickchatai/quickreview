@@ -313,9 +313,10 @@ const NODE_BUILTINS = new Set([
 
 // `import … from 'x'` / `export … from 'x'`, `import 'x'`, `require('x')`,
 // `import('x')`. Deliberately a regex scan, not a parser: a false positive
-// costs nothing (an npm import must still be DECLARED in a manifest or
-// lockfile to be requested, except in a tree with neither, where Resolver.npm
-// asks the registry for the bare name), a missed import costs one library.
+// costs at most one extra package request (the importer scan does not filter
+// by manifest: Resolver.npm resolves the bare name, from a declaring manifest
+// or lockfile when there is one and from the registry otherwise), a missed
+// import costs one library.
 //
 // The `… from 'x'` form is NOT one regex: an `import … from` pattern needs an
 // unbounded gap, and a lazy gap re-scans the whole suffix at every `import`
@@ -2866,8 +2867,10 @@ export function unpackEntries(
       rejected++;
       continue;
     }
+    const added: string[] = [];
     for (let d = posix.dirname(rel); d !== "." && !dirs.has(d); d = posix.dirname(d)) {
       dirs.add(d);
+      added.push(d);
       if (dirs.size > maxDirs)
         throw new SkipError(`archive creates more than ${maxDirs} directories`);
     }
@@ -2877,6 +2880,8 @@ export function unpackEntries(
       mkdirSync(dirname(dest), { recursive: true });
     } catch (err) {
       if (!isNameClash(err)) throw err;
+      // Nothing was created: the allowance counts created directories only.
+      for (const d of added) dirs.delete(d);
       continue; // a file/dir name clash inside the archive: that one entry is lost
     }
     for (let d = posix.dirname(rel); d !== "." && !created.has(d); d = posix.dirname(d))

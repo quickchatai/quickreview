@@ -21,7 +21,7 @@
 //     DIFFERENT groups are one root cause posted twice. Findings it judged in
 //     one group, or that carry no group, are never merged here — not through
 //     a chain of merges either: the validator's split stands. The
-//     higher severity leads; the follower is recorded `merged` (word
+//     lower `rank` leads (ordinary posting tag first, then severity); the follower is recorded `merged` (word
 //     `post-check`, `merged_into` the lead) and its site is listed in the
 //     lead's body. Nothing is deleted: the record keeps every entry.
 
