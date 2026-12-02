@@ -324,7 +324,8 @@ function without(store: LoginStore, hidden: ReadonlySet<string>): LoginStore {
  * with no refresh token of its own (nothing can renew it) that does not last
  * the work window plus pi's refresh margin. A login with a refresh token is
  * the refresher's to renew, whatever its access token's age. No login file is
- * no login. Throws when the file is there and is not the object pi writes.
+ * no login. Throws when the file is there and is not the object pi writes, or
+ * holds an entry that is not a usable oauth or api_key login.
  */
 function shortLogins(file: string, now: number, needMs: number): SkippedLogin[] {
   let raw: string;
@@ -345,9 +346,19 @@ function shortLogins(file: string, now: number, needMs: number): SkippedLogin[] 
     throw new Error(`${file} is not a JSON object`);
   const short: SkippedLogin[] = [];
   for (const [provider, entry] of Object.entries(parsed as Record<string, unknown>)) {
-    if (typeof entry !== "object" || entry === null) continue;
+    // An entry that is neither an oauth nor an api_key login, or an api_key
+    // login with no key, is no usable login: refuse loudly, never count it.
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry))
+      throw new Error(`${file}: the ${provider} entry is not a login object`);
     const cred = entry as Record<string, unknown>;
-    if (cred["type"] !== "oauth") continue;
+    if (cred["type"] === "api_key") {
+      const key = cred["key"];
+      if (typeof key !== "string" || key === "")
+        throw new Error(`${file}: the ${provider} api_key login holds no key`);
+      continue;
+    }
+    if (cred["type"] !== "oauth")
+      throw new Error(`${file}: the ${provider} login has an unknown type`);
     const refresh = cred["refresh"];
     const refreshable =
       typeof refresh === "string" && refresh !== "" && refresh !== DISABLED_REFRESH;

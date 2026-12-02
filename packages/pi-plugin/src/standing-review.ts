@@ -32,7 +32,6 @@
 //      nothing about what was decided: an approval withheld for red CI, a
 //      REQUEST_CHANGES softened by guard 1, or a legacy mechanical comment
 //      all look identical here. It is never guessed into a verdict.
-import type { ReviewedHeadRow } from "./storerows.js";
 import { normalizeVerdict } from "./types.js";
 
 export type StandingDecidedVerdict = "APPROVE" | "REQUEST_CHANGES";
@@ -48,7 +47,7 @@ export type StandingReview =
    * off the row without guessing. */
   | { kind: "unknown"; posted_event: string | null };
 
-export function standingReview(mark: ReviewedHeadRow | undefined | null): StandingReview {
+export function standingReview(mark: StandingMarkSnapshot | undefined | null): StandingReview {
   if (!mark) return { kind: "none" };
   const decided = normalizeVerdict(mark.verdict);
   if (decided === "NEEDS_HUMAN") return { kind: "undecided" };
@@ -67,7 +66,7 @@ export function standingReview(mark: ReviewedHeadRow | undefined | null): Standi
 /** The decided standing verdict, or null when none stands (no mark, an
  * undecided legacy mark, or a COMMENT-only / bare mark). */
 export function standingVerdict(
-  mark: ReviewedHeadRow | undefined | null,
+  mark: StandingMarkSnapshot | undefined | null,
 ): StandingDecidedVerdict | null {
   const standing = standingReview(mark);
   return standing.kind === "decided" ? standing.verdict : null;
@@ -95,7 +94,7 @@ export interface StandingMarkSnapshot {
   last_author_reply_at: string | null;
 }
 
-export function snapshotMark(mark: ReviewedHeadRow): StandingMarkSnapshot {
+export function snapshotMark(mark: StandingMarkSnapshot): StandingMarkSnapshot {
   return {
     head_sha: mark.head_sha,
     reviewed_at: mark.reviewed_at,

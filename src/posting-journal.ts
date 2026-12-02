@@ -46,7 +46,8 @@ import {
   type PostingReceipt,
   type PostingReceiptStatus,
 } from "./posting-receipt.js";
-import type { StandingMarkSnapshot } from "@quickchatai/pi-quickreview/src/standing-review.js";
+import { snapshotMark, type StandingMarkSnapshot } from "@quickchatai/pi-quickreview/src/standing-review.js";
+import { hasNewEvidence } from "@quickchatai/pi-quickreview/src/guards.js";
 
 export type ReviewEvent = PostingReceipt["intended_event"];
 
@@ -531,12 +532,9 @@ export class PostingJournal {
     mark: StandingMarkSnapshot;
   }): boolean {
     const m = o.mark;
-    if (
-      m.head_sha.toLowerCase() !== o.head.toLowerCase() ||
-      !m.reviewed_at ||
-      (m.last_author_reply_at !== null && m.last_author_reply_at >= m.reviewed_at) ||
-      ["NEEDS_HUMAN", "ESCALATE"].includes((m.verdict ?? "").trim().toUpperCase())
-    )
+    // Guard 2's own reading of the mark (hasNewEvidence), so the journal never
+    // records a skip the gate would not have refused; head compared case-blind.
+    if (!m.reviewed_at || hasNewEvidence(m, m.head_sha.toLowerCase() === o.head.toLowerCase() ? m.head_sha : o.head))
       return false;
     const path = this.receiptPath(o.pr, o.round);
     const existing = readObject(path, "receipt");
@@ -558,14 +556,7 @@ export class PostingJournal {
       intended_event: o.intended,
       mode: o.mode,
       skipped_at: this.iso(),
-      standing_mark: {
-        head_sha: m.head_sha,
-        reviewed_at: m.reviewed_at,
-        verdict: m.verdict,
-        posted_event: m.posted_event,
-        round_no: m.round_no,
-        last_author_reply_at: m.last_author_reply_at,
-      },
+      standing_mark: snapshotMark(m),
     });
     return true;
   }
