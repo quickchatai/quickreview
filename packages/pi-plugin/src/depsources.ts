@@ -1072,6 +1072,9 @@ export function parsePnpmLock(
  * it, instead of fetching PyPI's same-named release and calling it the lock. */
 const PY_FOREIGN_PIN_PREFIX = "@ ";
 
+/** The distribution-name grammar every Python declaration reader shares (regex source). */
+const PY_DIST_NAME = "[A-Za-z0-9][A-Za-z0-9._-]*";
+
 /**
  * uv.lock / poetry.lock: `[[package]]` blocks with `name` and `version`. A
  * line scanner, not a TOML parser — only the block's own top-level keys are
@@ -1210,7 +1213,7 @@ export interface PyReq {
 /** One PEP 508 requirement string → normalised name + spec. */
 function parsePep508(line: string): ({ name: string } & PyReq) | null {
   const s = (line.split(";")[0] ?? "").replace(/\s--hash[=\s]\S+/g, "").trim();
-  const m = /^([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*(.*)$/.exec(s);
+  const m = new RegExp(`^(${PY_DIST_NAME})\\s*(?:\\[[^\\]]*\\])?\\s*(.*)$`).exec(s);
   if (!m) return null;
   const name = normPy(m[1] ?? "");
   let spec = (m[2] ?? "").trim();
@@ -1329,7 +1332,7 @@ export function parsePyprojectDeps(text: string, publicSources?: Set<string>): M
       table === "tool.poetry.dev-dependencies" ||
       /^tool\.poetry\.group\.[^.]+\.dependencies$/.test(table);
     if (!poetry) continue;
-    const kv = /^([A-Za-z0-9][A-Za-z0-9._-]*)\s*=\s*(.+)$/.exec(line);
+    const kv = new RegExp(`^(${PY_DIST_NAME})\\s*=\\s*(.+)$`).exec(line);
     if (!kv) continue;
     const name = normPy(kv[1] ?? "");
     if (name === "python" || out.has(name)) continue;
@@ -1519,7 +1522,7 @@ export function pythonManifestEdits(
       const r = parsePep508(s);
       if (r) found.push({ name: r.name, range: r.range, spec: r.range });
     }
-    const kv = /^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*=(.*)$/.exec(body);
+    const kv = new RegExp(`^\\s*(${PY_DIST_NAME})\\s*=(.*)$`).exec(body);
     if (kv?.[1])
       found.push({
         name: normPy(kv[1]),
@@ -2065,6 +2068,8 @@ interface DirInfo {
   npmLocks: NpmLock[];
   npmDefaultForeign: boolean;
   npmScopeForeign: Map<string, boolean>;
+  /** Whether the registry in force here for this package (scope first, then default) is foreign. */
+  registryForeign: (name: string) => boolean;
   pkg: PackageJsonInfo | null;
   pyPins: Map<string, string>;
   /** Distributions a Python lockfile here records as local (first-party). */
@@ -2188,6 +2193,7 @@ class Resolver {
       npmLocks,
       npmDefaultForeign,
       npmScopeForeign,
+      registryForeign,
       pkg,
       pyPins,
       pyLocal,
@@ -2218,7 +2224,7 @@ class Resolver {
         if (info.pkg.name === name) return "first-party";
         if (range === undefined && info.pkg.deps.has(name)) {
           range = info.pkg.deps.get(name);
-          defaultForeign = info.npmScopeForeign.get(name.split("/")[0]!) ?? info.npmDefaultForeign;
+          defaultForeign = info.registryForeign(name);
         }
       }
       for (const l of info.npmLocks) {
