@@ -960,8 +960,8 @@ export class OpenVikingStore implements MemoryStore {
    *
    * Resolves for every outcome, per the seam's contract: a stale hash is
    * `{ok:false}` with a sentence an operator can act on, and so is a dead
-   * server. A caller must never have to tell a refusal from an outage to know
-   * whether memory changed — in both cases it did not.
+   * server. A refusal or an outage is reported the same way: the write did not
+   * land, though a multi-step op may have changed part of memory before it failed.
    */
   async apply(op: MemoryOp): Promise<MemoryWriteResult> {
     try {
