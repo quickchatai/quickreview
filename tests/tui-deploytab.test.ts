@@ -34,7 +34,13 @@ import {
 } from "../src/tui/deploytab.js";
 import { stripAnsi } from "../src/tui/paint.js";
 import { layoutProbeArgv, resetLayoutCache } from "../src/tui/layout.js";
-import { MemoryDeployCeremonyStore } from "../src/tui/deploy-ceremony.js";
+import {
+  MemoryDeployCeremonyStore,
+  ceremonyJournalPath,
+  deployTargetId,
+  type DeployCeremonyStore,
+} from "../src/tui/deploy-ceremony.js";
+import type { DrainCommandOutcome } from "../src/tui/deploy-drain.js";
 import { configDrift, configDriftText, parseConfigFingerprint } from "../src/tui/confighome.js";
 import type { RemoteResult } from "../src/tui/remote.js";
 import { HEAVY_TIMEOUT_MS } from "./helpers/suite-timeouts.js";
@@ -1259,7 +1265,9 @@ describe("deploy tab drain orchestration", () => {
     await settle();
     expect(st.deployPhase).toBe("deploy-failed");
     expect(calls).toEqual([true]);
-    expect(stripAnsi(streams.written())).toContain("drain remains ON");
+    // The tab leaves the drain alone; it does not claim the drain is still on
+    // (a release that got as far as the new boot may have had it lifted).
+    expect(st.run?.lines.join("\n")).toContain("does not lift the drain");
     expect(store.read()?.phase).toBe("deploy-failed");
     streams.type("x");
     expect(store.read()).toBeUndefined();
@@ -1911,4 +1919,369 @@ it("sanitizes a live partial deployment progress line", async () => {
   const text = renderDeployTab(st, true, 100, 24).lines.join("\n");
   expect(text).not.toContain("\r");
   expect(text).not.toContain("\x1b[2J");
+});
+
+describe("the deploy ceremony — what it may claim, and whose daemon it drives", () => {
+  const releaseLoad = (over: Record<string, unknown> = {}) => ({
+    load: async () => ({
+      dirty: [],
+      plan: [],
+      head: "abc1234",
+      layout: "release" as const,
+      version: "1.2.3",
+      ...over,
+    }),
+  });
+  const heldDrain = (calls: boolean[]): DeployDrainSender => ({
+    set: async (on) => (
+      calls.push(on),
+      on
+        ? { ok: true, draining: true, running_rounds: 2, hold: true }
+        : { ok: true, draining: false, dropped_deliveries: 0 }
+    ),
+  });
+  function newApp() {
+    const streams = fakeStreams();
+    const app = new App(TUI_DEFAULTS, async () => ok(""), streams.out, streams.input);
+    return { streams, app };
+  }
+
+  it("a failed release never claims the drain is still on — the daemon's next fresh status says which", async () => {
+    // deploy.sh fails in its post-deploy checks AFTER qcr-update recreated the
+    // daemon, whose first healthy reconcile lifts the drain. MUTATION: put
+    // "drain remains ON" back on a non-zero exit — the first expectation fails.
+    const { streams, app } = newApp();
+    app.hooks.deployRun = (_a, _id, _v, data, exit) => {
+      data("--- memory sidecar ready\nCHECK FAILED: memory sidecar ready\n");
+      exit(1);
+      return { kill: () => {} };
+    };
+    const st = installDeployHooks(app, releaseLoad(), () => 1000, quietDrain(0));
+    const run = app.run();
+    streams.type("5");
+    await settle();
+    streams.type("D");
+    streams.type("D");
+    await settle();
+    publishStatus(app, 0);
+    await settle();
+    expect(st.deployPhase).toBe("deploy-failed");
+    const said = () => (st.run?.lines ?? []).join("\n");
+    expect(said()).not.toMatch(/drain remains on/i);
+    expect(app.view.noticeLine).not.toMatch(/drain remains on/i);
+    expect(said()).toContain("does not lift the drain");
+    publishStatus(app, 0, false); // the new boot's reconcile lifted it
+    expect(said()).toContain("drain OFF");
+    expect(said()).toContain("review work has resumed");
+    publishStatus(app, 0, true);
+    expect(said()).toContain("drain ON");
+    app.quit();
+    await run;
+  });
+
+  it("aborting a deploy that rode the operator's HOLD leaves the HOLD on", async () => {
+    // A HOLD stands until `qcr drain off`; the deploy's own drain-on merges
+    // into it, so the deploy's abort must not be the drain off. MUTATION: drop
+    // the hold check in liftDrainAfterAbort — calls become [true, false].
+    for (const when of ["engaging", "waiting", "status"] as const) {
+      const calls: boolean[] = [];
+      let answer!: (v: DrainCommandOutcome) => void;
+      const drain: DeployDrainSender = {
+        set: (on) => {
+          calls.push(on);
+          if (on && when === "engaging") return new Promise((r) => (answer = r));
+          if (!on) return Promise.resolve({ ok: true, draining: false, dropped_deliveries: 0 });
+          // "status": the receipt names no hold; the status file does.
+          return Promise.resolve({
+            ok: true,
+            draining: true,
+            running_rounds: 2,
+            ...(when === "status" ? {} : { hold: true }),
+          });
+        },
+      };
+      const store = new MemoryDeployCeremonyStore();
+      const { streams, app } = newApp();
+      const st = installDeployHooks(app, releaseLoad(), () => 1000, drain, store);
+      const run = app.run();
+      streams.type("5");
+      await settle();
+      streams.type("D");
+      streams.type("D");
+      await settle();
+      if (when === "engaging") {
+        streams.type("x");
+        answer({ ok: true, draining: true, running_rounds: 2, hold: true });
+      } else {
+        if (when === "status") {
+          app.view.snapshot = { ...freshStatus(2), draining_hold: true };
+          app.view.health = { kind: "ok", heartbeatAgeS: 0 };
+          app.hooks.onPoll?.(app);
+        } else publishStatus(app, 2);
+        streams.type("x");
+      }
+      await settle();
+      expect(calls, when).toEqual([true]);
+      expect(st.deployPhase, when).toBe("aborted");
+      expect(st.run?.lines.join("\n"), when).toContain("HOLD");
+      expect(store.read(), when).toBeUndefined();
+      expect(stripAnsi(streams.written()), when).toContain("HOLD STAYS ON");
+      app.quit();
+      await run;
+    }
+  });
+
+  it("a release that rode the operator's HOLD does not wait for an auto-lift no boot will do", async () => {
+    // MUTATION: drop the held branch on exit 0 — the phase stays awaiting-lift
+    // and the log can never be closed.
+    const calls: boolean[] = [];
+    const store = new MemoryDeployCeremonyStore();
+    const { streams, app } = newApp();
+    app.hooks.deployRun = (_a, _id, _v, _d, exit) => (exit(0), { kill: () => {} });
+    const st = installDeployHooks(app, releaseLoad(), () => 1000, heldDrain(calls), store);
+    const run = app.run();
+    streams.type("5");
+    await settle();
+    streams.type("D");
+    streams.type("D");
+    await settle();
+    publishStatus(app, 0);
+    await settle();
+    expect(st.deployPhase).toBe("done");
+    expect(store.read()).toBeUndefined();
+    expect(st.run?.lines.join("\n")).toContain("qcr drain off");
+    expect(deployKeys(st).bar.map((b) => b.label)).toEqual(["x close log"]);
+    expect(stripAnsi(streams.written())).toContain("HOLD STAYS ON");
+    expect(calls).toEqual([true]);
+    app.quit();
+    await run;
+  });
+
+  it("a first release on an empty VM runs without asking the absent daemon for a drain", async () => {
+    // Layout none is a VM with no daemon container: nothing answers the
+    // command channel, and qcr-update needs no drain on a fresh install.
+    // MUTATION: drop the layout-none branch in startDrain — the drain is
+    // asked for and nothing ships.
+    const calls: boolean[] = [];
+    const shipped: string[] = [];
+    let finish!: (code: number | null) => void;
+    const store = new MemoryDeployCeremonyStore();
+    const { streams, app } = newApp();
+    app.hooks.deployRun = (_a, _id, version, _d, exit) => {
+      shipped.push(version);
+      finish = exit;
+      return { kill: () => {} };
+    };
+    const st = installDeployHooks(
+      app,
+      releaseLoad({ layout: "none" as const, deployed: "absent" as const }),
+      () => 1000,
+      { set: async (on) => (calls.push(on), { ok: false, reason: "no result before timeout" }) },
+      store,
+    );
+    const run = app.run();
+    streams.type("5");
+    await settle();
+    streams.type("D");
+    streams.type("D");
+    await settle();
+    expect(calls).toEqual([]);
+    expect(shipped).toEqual(["1.2.3"]);
+    expect(store.read()?.phase).toBe("syncing");
+    expect(store.read()?.drainless).toBe(true);
+    finish(0);
+    expect(st.deployPhase).toBe("done");
+    expect(store.read()).toBeUndefined();
+    expect(stripAnsi(streams.written())).toContain("FIRST RELEASE OK");
+    app.quit();
+    await run;
+  });
+
+  it("a saved ceremony for another deploy target is never replayed here", async () => {
+    // Two installs share one checkout. MUTATION: drop the target check in the
+    // restore — the other install's pending drain-on is sent to this daemon.
+    const store = new MemoryDeployCeremonyStore();
+    store.write({
+      version: 1,
+      phase: "engaging-drain",
+      target: "ssh:other-vm/quickreview-sandbox",
+      target_version: "1.2.3",
+      deploy_run_id: "other-run-0001",
+      updated_at: "2026-08-28T12:00:01Z",
+    });
+    const calls: boolean[] = [];
+    const { streams, app } = newApp();
+    let deploys = 0;
+    app.hooks.deployRun = () => (deploys++, { kill: () => {} });
+    const st = installDeployHooks(app, releaseLoad(), () => 1000, heldDrain(calls), store);
+    const run = app.run();
+    streams.type("5");
+    await settle();
+    publishStatus(app, 0);
+    await settle();
+    expect(calls).toEqual([]);
+    expect(deploys).toBe(0);
+    expect(st.run).toBeUndefined();
+    expect(store.read()?.target).toBe("ssh:other-vm/quickreview-sandbox"); // left alone
+    app.quit();
+    await run;
+  });
+
+  it("each deploy target journals to its own file, and stamps its ceremonies with itself", async () => {
+    const a = deployTargetId({ ...TUI_DEFAULTS, ssh_host: "vm-a" });
+    const b = deployTargetId({ ...TUI_DEFAULTS, ssh_host: "vm-b" });
+    expect(a).not.toBe(b);
+    expect(deployTargetId({ ...TUI_DEFAULTS, target: "local", ssh_host: "x" })).toBe(
+      deployTargetId({ ...TUI_DEFAULTS, target: "local", ssh_host: "y" }),
+    );
+    expect(ceremonyJournalPath("/s/state", a)).not.toBe(ceremonyJournalPath("/s/state", b));
+    expect(ceremonyJournalPath("/s/state", a)).toBe(ceremonyJournalPath("/s/state", a));
+    expect(dirname(ceremonyJournalPath("/s/state", a))).toBe("/s/state");
+    const store = new MemoryDeployCeremonyStore();
+    const { streams, app } = newApp();
+    installDeployHooks(app, releaseLoad(), () => 1000, quietDrain(2), store);
+    const run = app.run();
+    streams.type("5");
+    await settle();
+    streams.type("D");
+    streams.type("D");
+    await settle();
+    expect(store.read()?.target).toBe(deployTargetId(TUI_DEFAULTS));
+    app.quit();
+    await run;
+  });
+
+  it("two TUIs following one waiting ceremony start one release between them and never rewind each other", async () => {
+    // Both restore the same waiting ceremony and both reach zero rounds.
+    // MUTATION: mint the run id at the launch instead of at the ceremony's
+    // start — two detached releases start.
+    const store = new MemoryDeployCeremonyStore();
+    const started: string[] = [];
+    const runner = (_a: App, id: string) => (started.push(id), { kill: () => {} });
+    const A = newApp();
+    A.app.hooks.deployRun = runner;
+    installDeployHooks(A.app, releaseLoad(), () => 1000, quietDrain(2), store);
+    const runA = A.app.run();
+    A.streams.type("5");
+    await settle();
+    A.streams.type("D");
+    A.streams.type("D");
+    await settle();
+    expect(store.read()?.phase).toBe("waiting-rounds");
+    const B = newApp();
+    B.app.hooks.deployRun = runner;
+    const stB = installDeployHooks(B.app, releaseLoad(), () => 2000, quietDrain(2), store);
+    const runB = B.app.run();
+    B.streams.type("5");
+    await settle();
+    expect(stB.deployPhase).toBe("waiting-rounds");
+    publishStatus(A.app, 2);
+    publishStatus(A.app, 0);
+    await settle();
+    expect(store.read()?.phase).toBe("syncing");
+    publishStatus(B.app, 2); // B's view lags behind A's
+    await settle();
+    expect(store.read()?.phase).toBe("syncing");
+    publishStatus(B.app, 0);
+    await settle();
+    expect(new Set(started).size).toBe(1);
+    expect(stB.deployPhase).toBe("syncing");
+    A.app.quit();
+    B.app.quit();
+    await Promise.all([runA, runB]);
+  });
+
+  it("reopening a failed release shows its saved output and its real exit status", async () => {
+    // MUTATION: restore deploy-failed with a fixed `code: 1` and no saved
+    // lines — both expectations on the second TUI fail.
+    const store = new MemoryDeployCeremonyStore();
+    const first = newApp();
+    first.app.hooks.deployRun = (_a, _id, _v, data, exit) => {
+      data("step pull\nERROR: could not pull ghcr.io/quickchatai/quickreview@sha256:abc\n");
+      exit(2);
+      return { kill: () => {} };
+    };
+    installDeployHooks(first.app, releaseLoad(), () => 1000, quietDrain(0), store);
+    const firstRun = first.app.run();
+    first.streams.type("5");
+    await settle();
+    first.streams.type("D");
+    first.streams.type("D");
+    await settle();
+    publishStatus(first.app, 0);
+    await settle();
+    expect(store.read()?.phase).toBe("deploy-failed");
+    first.app.quit();
+    await firstRun;
+
+    const second = newApp();
+    const restored = installDeployHooks(
+      second.app,
+      releaseLoad(),
+      () => 2000,
+      quietDrain(0),
+      store,
+    );
+    const secondRun = second.app.run();
+    second.streams.type("5");
+    await settle();
+    expect(restored.deployPhase).toBe("deploy-failed");
+    expect(restored.run?.code).toBe(2);
+    expect(restored.run?.lines.join("\n")).toContain("could not pull");
+    expect(stripAnsi(second.streams.written())).toContain("DEPLOY FAILED (exit 2)");
+    second.app.quit();
+    await secondRun;
+  });
+
+  it("restoring a saved ceremony starts nothing external before the first frame", async () => {
+    // The journal read, the drain command, the detached run's attach and the
+    // target reload all wait for the first frame. MUTATION: run the restore
+    // inside installDeployHooks again — the calls before run() are not empty.
+    for (const phase of [
+      "engaging-drain",
+      "abort-requested",
+      "waiting-rounds",
+      "syncing",
+      "lifting-after-abort",
+      "awaiting-lift",
+    ] as const) {
+      const inner = new MemoryDeployCeremonyStore();
+      inner.write({
+        version: 1,
+        phase,
+        target_version: "1.2.3",
+        deploy_run_id: "deploy-run-5678",
+        pre_deploy_snapshot_at: "2026-08-28T12:00:00Z",
+        updated_at: "2026-08-28T12:00:01Z",
+      });
+      const calls: string[] = [];
+      const store: DeployCeremonyStore = {
+        read: () => (calls.push("journal"), inner.read()),
+        write: (r) => inner.write(r),
+        clear: () => inner.clear(),
+      };
+      const { app } = newApp();
+      app.hooks.deployRun = () => (calls.push("deployRun"), { kill: () => {} });
+      installDeployHooks(
+        app,
+        { load: async () => (calls.push("load"), releaseLoad().load()) },
+        () => 1000,
+        {
+          set: async (on) => (
+            calls.push(`drain ${on}`),
+            on
+              ? { ok: true, draining: true, running_rounds: 0 }
+              : { ok: true, draining: false, dropped_deliveries: 0 }
+          ),
+        },
+        store,
+      );
+      expect(calls, phase).toEqual([]);
+      const run = app.run(); // paints the first frame, synchronously
+      await settle();
+      expect(calls.length, phase).toBeGreaterThan(0); // the restore ran behind it
+      app.quit();
+      await run;
+    }
+  });
 });

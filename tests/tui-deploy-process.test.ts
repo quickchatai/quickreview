@@ -144,6 +144,10 @@ describe("DurableDeployProcess", () => {
     });
     expect(code).toBe(1);
     expect(output.join("")).toContain("exited without a result");
+    // A runner that died after the new boot may already have had the drain
+    // lifted: the message never claims the drain is still on.
+    expect(output.join("")).not.toMatch(/drain remains on/i);
+    expect(output.join("")).toContain("does not lift the drain");
     // The failure is durable: the next generation reads it without polling.
     expect(JSON.parse(readFileSync(join(state, "dead-run-1234.result.json"), "utf8")).code).toBe(1);
   });
