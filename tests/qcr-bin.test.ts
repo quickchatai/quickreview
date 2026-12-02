@@ -400,6 +400,29 @@ describe("qcr update", () => {
     expect(local.err.join("\n")).toMatch(/dependency of a project/);
     expect([...co.ran, ...local.ran]).toEqual([]);
   });
+
+  // MUTATION: name `install.root` in cmdUpdate's local line again — the
+  // person is sent into node_modules/@quickchatai/quickreview to run the
+  // update, and this fails.
+  it("names the project a local install belongs to, never the dependency's own dir", () => {
+    const at = (pkgRoot: string, env: Record<string, string> = {}): string => {
+      const f = fakeDeps({ pkgRoot, env });
+      expect(cmdUpdate([], f.deps)).toBe(1);
+      return f.err.join("\n");
+    };
+    const npm = at("/work/app/node_modules/@quickchatai/quickreview");
+    expect(npm).toContain("update it there (in /work/app)");
+    expect(npm).not.toContain("node_modules");
+    // pnpm's store sits inside the project's node_modules too
+    const pnpm = at(
+      "/work/app/node_modules/.pnpm/@quickchatai+quickreview@1.7.1/node_modules/@quickchatai/quickreview",
+    );
+    expect(pnpm).toContain("update it there (in /work/app)");
+    expect(pnpm).toContain("pnpm add @quickchatai/quickreview@latest");
+    expect(
+      detectInstall("/work/app/node_modules/dep/node_modules/@quickchatai/quickreview", {}),
+    ).toMatchObject({ kind: "local", project: "/work/app" });
+  });
 });
 
 describe("the SQLite hint", () => {

@@ -364,7 +364,7 @@ export function cmdUpdate(args: readonly string[], deps: NpmVerbDeps): number {
       return 1;
     case "local":
       deps.err(
-        `qcr update: this qcr is a dependency of a project (${install.root}): update it there, with ${install.installer} (${updateCommand(install.installer).join(" ").replace(" -g", "")}).`,
+        `qcr update: this qcr is a dependency of a project: update it there (in ${install.project}), with ${install.installer} (${updateCommand(install.installer).join(" ").replace(" -g", "")}).`,
       );
       return 1;
     case "global": {
