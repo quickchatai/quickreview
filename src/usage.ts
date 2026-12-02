@@ -1318,7 +1318,7 @@ function segmentViolationKind(spelled: string): ExecViolationKind | null {
   // (`> retired-uri[s].json`).
   for (const target of [
     ...redirectTargets(segment),
-    ...[...bare.matchAll(OUTPUT_TARGET_RE)].map((m) => m[1]!),
+    ...[...surface.matchAll(OUTPUT_TARGET_RE)].map((m) => m[1]!),
   ]) {
     const kind = surfacePathKind(target) ?? patternTargetKind(target);
     if (kind !== null) return kind;
