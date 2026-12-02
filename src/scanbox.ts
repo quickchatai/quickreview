@@ -953,7 +953,9 @@ export function dockerDetach<R = unknown>(
     for (;;) {
       const o = read();
       if (o) return o;
-      const st = await deps.docker(["inspect", "--format", "{{.State.Running}}", plan.name]);
+      const st = await deps.docker(["inspect", "--format", "{{.State.Running}}", plan.name], {
+        timeoutMs: Math.max(1, left()),
+      });
       // An inspect that failed for any reason but a missing container says
       // nothing about the driver: keep waiting, bounded by the timeout below.
       const gone = st.ok
