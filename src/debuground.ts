@@ -424,6 +424,18 @@ export class DebugRoundManager {
     const waiting = store.activeSessionCommand(`pr-${pr}`);
     let delivered: DebugDelivery | undefined;
     if (waiting && this.claims(waiting)) delivered = await this.deliver(waiting);
+    // A launch that failed ended the lease it was given (and freed it once its pi was
+    // confirmed gone): nothing is armed any more, and the operator is told so. A
+    // delivery held back before any launch (a gate, a retry delay) leaves it armed.
+    const standing = store.hostLease(pr);
+    if (delivered && !delivered.ok && (standing?.token !== token || standing.state !== "held"))
+      return refuse(
+        `${delivered.reason}: no debug round is armed` +
+          (standing?.token === token
+            ? " (the lease stays, and no worker starts, until its pi is confirmed gone)"
+            : ""),
+        "failed",
+      );
     const session = debugSession(pr);
     return {
       ok: true,
@@ -459,6 +471,11 @@ export class DebugRoundManager {
     // park, holds the order until it lifts, as it holds any worker.
     const verdict = this.deps.gate(pr);
     if (!verdict.ok) return fail(verdict.reason);
+    // A command requeued after a transient provider failure waits out its retry delay
+    // whichever host takes it: a worker's launch skips it until then
+    // (WorkerSupervisor.launchPending), and so does the pane. The sweep delivers it after.
+    if (command.not_before !== null && command.not_before > this.iso())
+      return fail(`the round waits out its provider retry delay until ${command.not_before}`);
     const payload = verifiedPayload(command, "the round's saved order");
     if (!payload.ok) return fail(payload.why);
 
@@ -520,14 +537,18 @@ export class DebugRoundManager {
       const why = e instanceof Error ? e.message : String(e);
       this.deps.capabilities.revoke(command.id);
       const held = store.hostLease(pr);
+      let gone = true;
       if (held && held.token === lease.token) {
         // The pi, if it began, is stopped and confirmed gone before the row is handed
         // back, so a half-started round never leaves a writer behind.
         store.endHostLease(pr, lease.token, this.iso(), `the round could not start: ${why}`);
-        const gone = await this.finish(store.hostLease(pr) ?? held, "could not start", "requeue");
+        gone = await this.finish(store.hostLease(pr) ?? held, "could not start", "requeue");
         if (!gone) this.log(`debug: #${pr} pi still alive after a failed start; the lease stands`);
       }
-      if (claimed)
+      // Only a pane confirmed gone hands the round back (and spends a requeue on it):
+      // a lease left `ending` keeps the row its own, and the sweep that confirms the
+      // pi gone settles it then.
+      if (claimed && gone)
         this.deps.commands.settleHosted(claimed.id, lease.token, {
           served: false,
           reason: `the debug pi could not start: ${why}`,
@@ -710,12 +731,21 @@ export class DebugRoundManager {
     this.undelivered.delete(row.pr);
     store.releaseHostLease(row.pr, row.token);
     this.log(`debug: #${row.pr} released (${why})`);
-    try {
-      await this.deps.afterRelease?.(row.pr);
-    } catch (e) {
-      this.log(`debug: afterRelease for #${row.pr} failed: ${String(e)}`);
-    }
+    this.released(row.pr);
     return true;
+  }
+
+  /** Tell `afterRelease`, and never wait for it: the daemon's hook runs the dispatch
+   * pump, one per store, and a failed launch is released from inside a pump's own
+   * delivery, which that pump would then wait on for ever. */
+  private released(pr: number): void {
+    const failed = (e: unknown): void =>
+      this.log(`debug: afterRelease for #${pr} failed: ${String(e)}`);
+    try {
+      void Promise.resolve(this.deps.afterRelease?.(pr)).catch(failed);
+    } catch (e) {
+      failed(e);
+    }
   }
 
   /** The round's verdict is committed: seen by a sweep (latched), or still there to see. */
@@ -809,11 +839,23 @@ export class DebugRoundManager {
         }
       }
       if (why === null) continue;
-      store.endHostLease(row.pr, row.token, this.iso(), why);
-      if (await this.finish(store.hostLease(row.pr) ?? row, why)) report.released.push(row.pr);
+      // The decision is this row's, made on a list read before the awaits above: a
+      // lease ended, freed and granted anew meanwhile is another one, and is left alone.
+      const ended = this.endObserved(row, why);
+      if (ended === undefined) continue;
+      if (await this.finish(ended, why)) report.released.push(row.pr);
       else report.stuck.push(row.pr);
     }
     return report;
+  }
+
+  /** End the lease `row` names, by its token: the row as it now stands, or undefined
+   * when that lease is no longer the PR's. */
+  private endObserved(row: HostLeaseRow, why: string): HostLeaseRow | undefined {
+    const { store } = this.deps;
+    if (!store.endHostLease(row.pr, row.token, this.iso(), why)) return undefined;
+    const ended = store.hostLease(row.pr);
+    return ended?.token === row.token ? ended : undefined;
   }
 
   /** The round is started (the order reached the session) once the extension wrote
@@ -872,8 +914,8 @@ export class DebugRoundManager {
     const report: DebugSweepReport = { released: [], stuck: [], delivered: [] };
     for (const row of this.deps.store.hostLeases()) {
       if (row.kind !== "debug") continue;
-      this.deps.store.endHostLease(row.pr, row.token, this.iso(), "the daemon restarted");
-      const current = this.deps.store.hostLease(row.pr) ?? row;
+      const current = this.endObserved(row, "the daemon restarted");
+      if (current === undefined) continue;
       if (await this.finish(current, "the daemon restarted", "requeue"))
         report.released.push(row.pr);
       else report.stuck.push(row.pr);
