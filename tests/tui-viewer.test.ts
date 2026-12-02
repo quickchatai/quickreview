@@ -663,7 +663,7 @@ describe("TranscriptViewer — selfimprove b5-p12", () => {
   }
 
   /** The executions the board's progress panel numbers, in its order. */
-  const panelOrder = (root: string): string[] =>
+  const panelOrder = (root: string): Array<string | undefined> =>
     projectRoundProgress(
       readLiveEvents(join(root, "state/live/pr-7/r1/main.jsonl")).events,
     )!.snapshot!.agents.map((a) => a.execution_id);
