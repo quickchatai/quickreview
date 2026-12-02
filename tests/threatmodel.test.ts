@@ -100,6 +100,37 @@ describe("parseThreatModel", () => {
     expect(tm.tokenLifetimes).toEqual(["refresh: 30 days"]);
   });
 
+  it("keeps a section whose heading has a parenthetical and then trailing punctuation", () => {
+    const tm = parseThreatModel(
+      "## Sinks (raw SQL):\n- `a.py`\n## Controls (auth).\n- `b.py`\n",
+      "repo",
+    );
+    expect(tm.sinks).toEqual(["`a.py`"]);
+    expect(tm.controls).toEqual(["`b.py`"]);
+  });
+
+  it("closes a fence only on a fence at least as long, of the same character", () => {
+    const text = [
+      "## Sinks",
+      "- `a.py`",
+      "````markdown",
+      "```",
+      "## Controls",
+      "```",
+      "- `inside.py`",
+      "````",
+      "~~~",
+      "````",
+      "- `tilde.py`",
+      "~~~",
+      "## Controls",
+      "- `b.py`",
+    ].join("\n");
+    const tm = parseThreatModel(text, "repo");
+    expect(tm.sinks).toEqual(["`a.py`"]);
+    expect(tm.controls).toEqual(["`b.py`"]);
+  });
+
   it("hashes the text as read with sha256", () => {
     const tm = parseThreatModel(MODEL, "repo");
     expect(tm.hash).toBe(createHash("sha256").update(MODEL).digest("hex"));

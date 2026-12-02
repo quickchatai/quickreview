@@ -375,6 +375,25 @@ describe("honest unknown", () => {
     expect(comment.lines[1]!.kind).toBe("comment");
   });
 
+  it("an unterminated ordinary string has no structure, in a brace language and in Python", () => {
+    const c = shapeOf("a.c", lines("int f() {", '  puts("never closed);', "}"));
+    expect(c.structure).toBeNull();
+    expect(c.unknown).toMatch(/string does not close/);
+    const py = shapeOf("a.py", lines("def f():", "    x = 'never closed", "    return x"));
+    expect(py.structure).toBeNull();
+    expect(py.unknown).toMatch(/string does not close/);
+    // A backslash continues the string, and a closed one is fine.
+    expect(shapeOf("a.c", lines("int f() {", '  puts("a\\', 'b");', "}")).structure).not.toBeNull();
+  });
+
+  it("a Python `#[` line is a comment; a PHP `#[` is an attribute", () => {
+    const py = shapeOf("a.py", lines("def f():", "    #[old] state.x = 1", "    return 1"));
+    expect(py.lines[1]!.kind).toBe("comment");
+    expect(py.lines[1]!.code.trim()).toBe("");
+    const php = shapeOf("a.php", lines("<?php", "#[Route('/x')]", "function f() {", "}"));
+    expect(php.lines[1]!.code).toContain("#[");
+  });
+
   it("an unknown structure yields no function and no exits", () => {
     const s = shapeOf("a.ts", lines("function f() {", "  return 1;"));
     expect(functionAt(s, 2)).toBeNull();
