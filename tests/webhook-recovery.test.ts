@@ -547,3 +547,43 @@ it("capture-only persistence failure cannot divert an otherwise usable inline re
     s.db.prepare("SELECT COUNT(*) AS n FROM events WHERE kind='comment_capture_failed'").get(),
   ).toEqual({ n: 1 });
 });
+
+// A reply on a PR the store holds closed is ignored whoever wrote its root, so a
+// root that cannot be found is no reason to keep the delivery owed or to read again.
+// MUTATION: drop the closed-PR early return before the root read in
+// resumeWebhookDeliveries (src/webhook.ts) — red (the read runs, the delivery stays).
+it("completes an inline reply with a missing root once its PR is closed, without reading", async () => {
+  const s = store();
+  s.upsertPr({
+    number: 4,
+    state: "closed",
+    head_sha: "a",
+    title: "Review",
+    author: "human",
+    trigger_ts: null,
+    stale_recheck: 0,
+    migration_gate: 0,
+  });
+  const value = {
+    action: "created",
+    comment: {
+      id: 90,
+      in_reply_to_id: 80,
+      body: "answer",
+      user: { login: "human", type: "User" },
+    },
+    pull_request: { number: 4, user: { login: "human" }, head: { sha: "a" } },
+    sender: { login: "human", type: "User" },
+  };
+  const f = accepted(s, "closed-root", value, "pull_request_review_comment");
+  const read = vi.fn(async () => []);
+  const callback = vi.fn(async () => {});
+  await resumeWebhookDeliveries({
+    ...f.deps,
+    listReviewCommentsFull: read,
+    onInterpretation: callback,
+  });
+  expect(read).not.toHaveBeenCalled();
+  expect(callback).not.toHaveBeenCalled();
+  expect(s.webhookInbox("closed-root")).toBeUndefined();
+});

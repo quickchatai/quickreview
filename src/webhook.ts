@@ -821,6 +821,16 @@ export function resumeWebhookDeliveries(
             root > 0
           ) {
             const known = deps.store.botCommentPr(root, "review_comment");
+            // A reply on a PR this store holds closed is ignored whoever wrote
+            // the root (`author_reply`, below), so a root that is missing is
+            // not worth another read: the delivery is done, not retried.
+            if (known === undefined && deps.store.getPr(pr)?.state === "closed") {
+              deps.store.logEvent("author_reply_ignored_closed", pr, {
+                comment_id: payload?.comment?.id ?? null,
+              });
+              deps.store.completeWebhookDelivery(row.guid);
+              continue;
+            }
             if (known === undefined) {
               if (!deps.listReviewCommentsFull) throw new Error("inline root read unavailable");
               const comments = await deps.listReviewCommentsFull(pr);
