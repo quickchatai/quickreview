@@ -428,6 +428,9 @@ function missingCuration(
   );
 }
 
+/** Attempts a day's mine gets while a source keeps failing. */
+const MINE_MAX_TRIES = 3;
+
 export class Learner {
   private readonly store: StateStore;
   private readonly cfg: LearnerConfig;
@@ -476,6 +479,19 @@ export class Learner {
         "INSERT INTO learner_marks (key, value, at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, at = excluded.at",
       )
       .run(key, value, this.ts());
+  }
+
+  /** Settle the day's mine marker. A mine with source errors leaves the marker
+   * unset (the next tick retries, so a failed source is not skipped for the
+   * day) until MINE_MAX_TRIES attempts have run; then the day is closed. */
+  private settleMine(day: string, errors: readonly string[]): void {
+    const triesKey = `mine-tries:${day}`;
+    const tries = Number(this.mark(triesKey) ?? "0") + 1;
+    if (errors.length === 0 || tries >= MINE_MAX_TRIES) {
+      this.setMark(`mined:${day}`, this.ts());
+    } else {
+      this.setMark(triesKey, String(tries));
+    }
   }
 
   // ---- 1. mine ---------------------------------------------------------------
@@ -1174,7 +1190,10 @@ export class Learner {
       const r = await withTimeout(this.mine(), PREPARE_MINE_BUDGET_MS, (err) =>
         this.log("learner: the EOD mine failed", err),
       );
-      if (r !== "timeout") this.setMark(`mined:${day}`, this.ts());
+      if (r !== "timeout") {
+        if (r && typeof r === "object" && "errors" in r) this.settleMine(day, r.errors);
+        else this.setMark(`mined:${day}`, this.ts());
+      }
     }
     const packet = await this.buildPacket(day);
     return { lines: packetPointer(packet), curation: renderCurationSection(packet), packet };
@@ -1400,7 +1419,7 @@ export class Learner {
       if (this.now().getTime() >= this.mineDueAt() && this.mark(`mined:${day}`) === null) {
         try {
           const r = await this.mine();
-          this.setMark(`mined:${day}`, this.ts());
+          this.settleMine(day, r.errors);
           this.log(
             `learner: mined ${r.added} new lesson candidate(s) for ${day}${r.errors.length ? ` (${r.errors.length} source error(s))` : ""}`,
           );
