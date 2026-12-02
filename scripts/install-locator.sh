@@ -110,6 +110,15 @@ qcr_ghcr_expiry_file() {
   printf '%s\n' "$home/ghcr-token-expiry"
 }
 
+# The registry-expiry reading both deploy.sh (verify/release) and cutover.sh
+# (preconditions) apply, so the two cannot drift apart. The epoch of an ISO UTC
+# timestamp (GNU date, then BSD date), empty when it is not a date; and the
+# renewal-warning window, in whole days: at or inside it, warn.
+QCR_GHCR_WARN_DAYS=14
+qcr_ghcr_expiry_epoch() { # qcr_ghcr_expiry_epoch <iso>
+  date -u -d "$1" +%s 2>/dev/null || date -u -j -f '%Y-%m-%dT%H:%M:%SZ' "$1" +%s 2>/dev/null || true
+}
+
 qcr_locate_config() { # qcr_locate_config [checkout-root]
   local override="${QCR_CONFIG:-}" home
   override="${override#"${override%%[![:space:]]*}"}"
