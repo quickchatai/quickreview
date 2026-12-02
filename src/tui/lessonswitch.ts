@@ -13,7 +13,13 @@ import { randomUUID } from "node:crypto";
 import { validateCommand, type Command } from "../commands.js";
 import type { TuiConfig } from "../config.js";
 import type { SshRunner } from "./remote.js";
-import { commandResultArgv, commandWriteArgv, resultReason } from "./unwedge.js";
+import {
+  commandResultArgv,
+  commandWriteArgv,
+  commandWriteFailure,
+  noReceiptReason,
+  resultReason,
+} from "./unwedge.js";
 import { resolveLayout } from "./layout.js";
 
 /** The kill switch's four payloads, read from the daemon's own `Command`. */
@@ -77,11 +83,9 @@ export class LessonSwitchSender {
     const write = await this.ssh(this.cfg.ssh_host, commandWriteArgv(this.cfg, name), {
       stdin: payload,
     });
-    if (!write.ok)
-      return {
-        ok: false,
-        reason: `command write failed (${write.stderr.trim() || `exit ${write.code}`})`,
-      };
+    // A dropped ssh may have published the file: the receipt decides.
+    const failed = commandWriteFailure(write);
+    if (failed?.definite) return { ok: false, reason: `command write failed (${failed.reason})` };
     const deadline = this.now().getTime() + this.cfg.msg_timeout_s * 1000;
     while (this.now().getTime() < deadline) {
       await this.sleep(2000);
@@ -113,6 +117,6 @@ export class LessonSwitchSender {
         ...(issuer ? { issuer } : {}),
       };
     }
-    return { ok: false, reason: "no result before timeout (daemon down?)" };
+    return { ok: false, reason: noReceiptReason(failed) };
   }
 }

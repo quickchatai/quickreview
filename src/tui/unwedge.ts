@@ -24,7 +24,7 @@ import { randomUUID } from "node:crypto";
 import type { TuiConfig } from "../config.js";
 import type { App } from "./app.js";
 import { sanitizeText } from "./paint.js";
-import type { SshRunner } from "./remote.js";
+import type { RemoteResult, SshRunner } from "./remote.js";
 import { remoteSandboxRoot, resolveLayout } from "./layout.js";
 import { operatorCommandWriteScriptAt } from "../operatorwrite.js";
 
@@ -129,6 +129,33 @@ export function resultReason(value: unknown, fallback: string): string {
     .replace(/\s+/g, " ")
     .trim();
   return text === "" ? fallback : text;
+}
+
+/** What a failed command write proves. The write script's own refusal (any
+ * exit code but ssh's 255: no commands dir, a symlinked operator dir) is
+ * `definite` — nothing was published. A transport failure (ssh exit 255, a
+ * timeout or spawn error: no exit code) can land after the remote rename
+ * published the file, so it is no proof of non-delivery: the caller still
+ * reads the daemon's receipt, and says the outcome is unknown when none comes.
+ * Undefined for a write that succeeded. The reason is the last stderr line,
+ * made safe to paint. */
+export function commandWriteFailure(
+  write: RemoteResult,
+): { definite: boolean; reason: string } | undefined {
+  if (write.ok) return undefined;
+  const why = write.stderr.trim().split("\n").at(-1) ?? "";
+  return {
+    definite: write.code !== null && write.code !== 255,
+    reason: resultReason(why, `exit ${write.code ?? "?"}`),
+  };
+}
+
+/** Why a command has no answer at the deadline: the daemon's silence, or —
+ * after a write that was never confirmed — an outcome nobody knows. */
+export function noReceiptReason(unconfirmed: { reason: string } | undefined): string {
+  return unconfirmed === undefined
+    ? "no result before timeout (daemon down?)"
+    : `outcome unknown — the command write was not confirmed (${unconfirmed.reason}) and no result came before timeout`;
 }
 
 /** argv reading the daemon's result file for a command, or `pending`. */
