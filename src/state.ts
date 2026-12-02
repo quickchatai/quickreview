@@ -9429,6 +9429,7 @@ export function buildStatusSnapshot(
       (row) => [row.pr, row],
     ),
   );
+  const headByPr = new Map(store.allPrs().map((p) => [p.number, p.head_sha]));
   const retrySpend = store.db.prepare(
     "SELECT ts, payload FROM events WHERE pr = ? AND kind = 'approval_retry_dispatched' ORDER BY id DESC LIMIT 1",
   );
@@ -9438,7 +9439,7 @@ export function buildStatusSnapshot(
     const running = runningByPr.get(pr);
     // A retry round whose APPROVE is confirmed posted owes nothing any more,
     // though it keeps running while its verdict and ledger are written.
-    if (!running || (running.posted_event ?? "").toUpperCase() === "APPROVE") return null;
+    if (running && (running.posted_event ?? "").toUpperCase() === "APPROVE") return null;
     const spend = retrySpend.get(pr) as { ts: string; payload: string | null } | undefined;
     if (!spend?.payload) return null;
     try {
@@ -9447,12 +9448,34 @@ export function buildStatusSnapshot(
         head_sha?: unknown;
         ci_state?: unknown;
       };
-      if (p.round_id !== running.id || typeof p.head_sha !== "string") return null;
+      if (typeof p.head_sha !== "string") return null;
+      if (running) {
+        if (p.round_id !== running.id) return null;
+        return {
+          head_sha: p.head_sha,
+          ci_state: typeof p.ci_state === "string" ? p.ci_state : null,
+          since: spend.ts,
+          retry_round: running.round_no,
+        };
+      }
+      // No round runs: the retry round ended without deciding anything
+      // (cancelled, or held failed) and the PR waits to be redispatched, which
+      // restores the mark (dispatch.ts `restoreInterruptedApprovalRetry`). GitHub
+      // still holds only the withheld review's COMMENT, so the approval is
+      // still owed — never shown as an ordinary APPROVE.
+      const head = headByPr.get(pr);
+      if (head !== p.head_sha || typeof p.round_id !== "number") return null;
+      const round = store.roundsFor(pr).find((r) => r.id === p.round_id);
+      if (!round || round.status === "running" || round.status === "done") return null;
+      if (round.status === "cancelled" && round.cancel_cause === "no_new_evidence") return null;
+      if (round.posted_event || round.gh_review_id !== null) return null;
+      if (store.hasLaterRound(pr, round.round_no)) return null;
+      const mark = store.reviewedHead(pr);
+      if (mark && mark.reviewed_at >= round.started_at) return null;
       return {
         head_sha: p.head_sha,
         ci_state: typeof p.ci_state === "string" ? p.ci_state : null,
         since: spend.ts,
-        retry_round: running.round_no,
       };
     } catch {
       return null;

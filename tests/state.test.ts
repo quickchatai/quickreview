@@ -779,6 +779,32 @@ describe("status.json", () => {
     expect(noHeadline.dry_run).toBe(false);
   });
 
+  it("a cancelled approval retry still shows the approval as owed while the PR waits to be redispatched", () => {
+    store.upsertPr(prRow(7, { state: "queued" }));
+    const first = store.startRound(7, "initial", [], 45);
+    store.finishRound(first, "APPROVE", 2);
+    const retry = store.startRound(7, "re-review", [], 45);
+    store.logEvent("approval_retry_dispatched", 7, {
+      head_sha: "abc1234567",
+      round_id: retry,
+      ci_state: "red",
+      reason: "red-ci",
+    });
+    store.markRoundCancelled(retry, "self-requeue", "deadline_overrun");
+    // MUTATION: return null when no round is running — this fails (an ordinary APPROVE).
+    expect(buildStatusSnapshot(store, false, undefined, now).prs[0]).toMatchObject({
+      last_verdict: "APPROVE",
+      approval_withheld: { head_sha: "abc1234567", ci_state: "red" },
+    });
+    expect(
+      buildStatusSnapshot(store, false, undefined, now).prs[0]?.approval_withheld,
+    ).not.toHaveProperty("retry_round");
+    // A round that came after the cancelled retry decides it afresh.
+    const later = store.startRound(7, "re-review", [], 45);
+    store.finishRound(later, "APPROVE", 1);
+    expect(buildStatusSnapshot(store, false, undefined, now).prs[0]?.approval_withheld).toBeNull();
+  });
+
   it("carries correctness-supervisor health separately from the process heartbeat", () => {
     const health = {
       healthy: false,
