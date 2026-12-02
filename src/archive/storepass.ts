@@ -37,7 +37,6 @@ import {
   unlinkStopOf,
   type Packed,
 } from "./archivewrite.js";
-import { duplicateKey } from "./manifest.js";
 import { pathAbsent, sameIdentity, writeTextAtomic, type FileIdentity } from "./fsutil.js";
 import {
   identityOrNull,
@@ -61,6 +60,7 @@ import {
   type Manifest,
   type ManifestEntry,
   type SettledRecord,
+  duplicateKey,
 } from "./manifest.js";
 import { SpanMeter } from "./prfiles.js";
 
