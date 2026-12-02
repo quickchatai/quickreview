@@ -1078,7 +1078,10 @@ describe("companion mode", () => {
     const log = join(r.dir, "tmux.log");
     for (let i = 0; i < 200 && !existsSync(log); i++) await new Promise((r2) => setTimeout(r2, 50));
     expect(existsSync(log), stderr).toBe(true);
-    expect(readFileSync(log, "utf8")).toContain("tmux start-server");
+    // The default-socket server stays up with no session, as the socket one does: the
+    // companion e2e (scripts/companion-e2e.sh) and `tmux` over `docker exec` need it answering.
+    // MUTATION: drop `\; set -s exit-empty off` from the default-socket branch — this fails.
+    expect(readFileSync(log, "utf8")).toContain("tmux start-server ; set -s exit-empty off");
     const s = settings(r) as {
       extensions: string[];
       defaultModel?: string;

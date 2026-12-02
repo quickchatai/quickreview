@@ -652,7 +652,8 @@ mode_companion() {
     rm -f "$QCR_TMUX_SOCKET"
     tmux -S "$QCR_TMUX_SOCKET" start-server \; set -s exit-empty off
   else
-    tmux start-server
+    # Kept up with no session too: a server with none exits at once by default.
+    tmux start-server \; set -s exit-empty off
   fi
 
   sleep infinity &
