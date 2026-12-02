@@ -247,3 +247,36 @@ it.each(["push", "ci", "base_advance"] as const)(
     }
   },
 );
+
+// A review command's acknowledgement refused because the posting guard could
+// not read the PR sent nothing; the delivery must stay owed so a retry posts it.
+// MUTATION: drop the pr-unreadable throw in ackSecurityRequest (src/daemon.ts) — red.
+it(
+  "keeps a security command's delivery owed when its acknowledgement was refused for an unreadable PR",
+  { timeout: HEAVY_TIMEOUT_MS },
+  async () => {
+    const f = await fixture();
+    try {
+      const createIssueComment = vi
+        .fn()
+        .mockResolvedValueOnce({ executed: false, blocked: "pr-unreadable" })
+        .mockResolvedValue({ executed: true, response: { id: 1 } });
+      (f.adapter as unknown as { createIssueComment: unknown }).createIssueComment =
+        createIssueComment;
+      f.store.acceptWebhookDelivery("ack-guid", "issue_comment", "created", "{}");
+      const i: webhook.Interpretation = {
+        kind: "security_requested",
+        pr: 4242,
+        by: "maya-dev",
+        source: "comment",
+        comment_id: 777,
+      };
+      const ctx = { guid: "ack-guid", event: "issue_comment", action: "created" };
+      await expect(f.deps.onInterpretation(i, ctx)).rejects.toThrow(/unreadable/);
+      await f.deps.onInterpretation(i, ctx);
+      expect(createIssueComment).toHaveBeenCalledTimes(2);
+    } finally {
+      await f.close();
+    }
+  },
+);
