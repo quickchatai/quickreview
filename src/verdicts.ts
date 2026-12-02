@@ -501,6 +501,9 @@ export function decidedVerdictFromReceipt(receipt: PostingReceipt): ReceiptDecis
   return null;
 }
 
+/** The round-end work kinds the verdict watcher owns, in run order. */
+const ROUND_WORK_KINDS = ["tail", "escalations"] as const;
+
 /** The planned lens set the round-end findings check stamps against:
  * the round's plan, plus the sweep's lenses when the sweep RAN —
  * their findings are planned work, never `unplanned`. */
@@ -2663,12 +2666,7 @@ export class VerdictWatcher {
     // sweep queued, a promoted successor). Re-asked here, in the claim's own
     // turn: a later round owns the PR, and the old verdict is not applied over it.
     if (round && claimedStatus !== "running" && store.hasLaterRound(v.pr, v.round_no)) {
-      if (claimedStatus === "done")
-        await this.closeMeasurement(this.settleSupersededResume(round, name), measure);
-      else
-        this.ignoreAfterCancel(round, name, {
-          reason: "a later round started while the verdict was applied",
-        });
+      await stopLostLabelApply();
       return "applied";
     }
     if (round && !store.finishRound(round.id, v.verdict, null, v.summary ?? null, claimedStatus)) {
@@ -2911,7 +2909,7 @@ export class VerdictWatcher {
   }
 
   private async runRoundWorkKey(key: string): Promise<void> {
-    for (const kind of ["tail", "escalations"] as const) {
+    for (const kind of ROUND_WORK_KINDS) {
       const work = pendingRoundWork(this.deps.store, kind, this.now().toISOString()).find(
         (row) => row.key === key,
       );
@@ -2973,7 +2971,7 @@ export class VerdictWatcher {
   }
 
   private resumeRoundWork(): void {
-    for (const kind of ["tail", "escalations"] as const)
+    for (const kind of ROUND_WORK_KINDS)
       for (const work of pendingRoundWork(this.deps.store, kind, this.now().toISOString()))
         this.detach(() => this.runRoundWork(work), `owed ${kind} ${work.key}`);
   }
@@ -3486,7 +3484,7 @@ export class VerdictWatcher {
         main.missing = main.missing.filter((name) => name !== VALIDATE_PASS);
       let sweep: PlanComparison | null = null;
       if (sweepPasses.length > 0 || sweepStatus === "ran") {
-        const sweepPlan = round.sweep_plan ? (JSON.parse(round.sweep_plan) as PlanRow[]) : [];
+        const sweepPlan = (parsePlan(round.sweep_plan) as PlanRow[] | null) ?? [];
         // What the sweep may add: the round's addable set and the delta's own
         // plan rows, minus what the sweep already plans.
         const inSweep = new Set(sweepPlan.map((p) => p.lens));
