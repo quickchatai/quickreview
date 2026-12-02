@@ -68,7 +68,7 @@ describe("captureArgv", () => {
       "-p",
       "-J",
       "-t",
-      "debug-pr-5012",
+      "=debug-pr-5012:",
     ]);
   });
 
@@ -76,7 +76,7 @@ describe("captureArgv", () => {
     const argv = captureArgv({ ...TUI_DEFAULTS, sudo_docker: false }, "takeover-pr-5012");
     expect(argv[0]).toBe("docker");
     expect(argv).not.toContain("-it");
-    expect(argv[argv.length - 1]).toBe("takeover-pr-5012");
+    expect(argv[argv.length - 1]).toBe("=takeover-pr-5012:");
   });
 
   it("asks for scrollback with tmux's negative line numbers (-S above the visible top)", () => {
@@ -93,7 +93,7 @@ describe("captureArgv", () => {
       "-S",
       "-212",
       "-t",
-      "debug-pr-5012",
+      "=debug-pr-5012:",
     ]);
     // Both edges when a caller knows them; `-E` is omitted by the mirror so the
     // capture always runs through the bottom of the visible pane.
@@ -114,10 +114,49 @@ describe("sendKeysArgv", () => {
       "tmux",
       "send-keys",
       "-t",
-      "debug-pr-5012",
+      "=debug-pr-5012:",
       "-l",
       "hi",
     ]);
+  });
+
+  // tmux resolves a bare `-t name` by prefix, then as a pattern, when no
+  // session has that exact name: keys for a `debug-pr-12` that has ended
+  // would be typed into `debug-pr-123`'s pi. `=name:` is that session or an
+  // error (verified against tmux 3.5/3.7; tui-tmux-keys.test.ts drives it).
+  // MUTATION: target `session` bare in tmuxSendKeysArgs — this fails.
+  it("aims at exactly the PR's session, never one whose name it prefixes", () => {
+    const argv = sendKeysArgv(TUI_DEFAULTS, "debug-pr-12", ["-l", "--", "x"]);
+    expect(argv[argv.indexOf("-t") + 1]).toBe("=debug-pr-12:");
+    // MUTATION: target `session` bare in tmuxCaptureArgs — this fails.
+    const capture = captureArgv(TUI_DEFAULTS, "debug-pr-12", undefined, { cols: 80, rows: 9 });
+    const targets = capture.flatMap((a, i) => (capture[i - 1] === "-t" ? [a] : []));
+    expect(targets).toEqual(["=debug-pr-12:", "=debug-pr-12:"]); // resize and capture
+  });
+
+  // tmux reads an argument ENDING in `;` as its command separator and drops
+  // the `;`: a typed `;` never reached pi, `x;` arrived as `x`, and Alt-;
+  // as `M-`. No argument but a bare separator may end in `;`.
+  // MUTATION: pass the parts through unchanged in tmuxSendKeysArgs — this fails.
+  it.each([
+    [";", ["send-keys", "-t", "=s:", "-H", "3b"]],
+    [";;", ["send-keys", "-t", "=s:", "-H", "3b", "3b"]],
+    ["x;", ["send-keys", "-t", "=s:", "-l", "--", "x", ";", "send-keys", "-t", "=s:", "-H", "3b"]],
+    [
+      "a\\;",
+      ["send-keys", "-t", "=s:", "-l", "--", "a\\", ";", "send-keys", "-t", "=s:", "-H", "3b"],
+    ],
+    ["a;b", ["send-keys", "-t", "=s:", "-l", "--", "a;b"]],
+    ["\x1b;", ["send-keys", "-t", "=s:", "M-\\;"]],
+  ])("a typed %j reaches pi as typed", (typed, args) => {
+    const groups = keysToTmux(Buffer.from(typed, "utf8"));
+    const argvs = groups.map((g) =>
+      sendKeysArgv(TUI_DEFAULTS, "debug-pr-5" as PiTerminalSession, g),
+    );
+    expect(argvs).toHaveLength(1);
+    const tmux = argvs[0]!.slice(argvs[0]!.indexOf("tmux") + 1);
+    expect(tmux).toEqual(args.map((a) => (a === "=s:" ? "=debug-pr-5:" : a)));
+    expect(tmux.filter((a) => a !== ";" && a.endsWith(";") && !a.endsWith("\\;"))).toEqual([]);
   });
 
   it("drops sudo when configured off and passes key names through", () => {
@@ -130,7 +169,7 @@ describe("sendKeysArgv", () => {
       "tmux",
       "send-keys",
       "-t",
-      "takeover-pr-5012",
+      "=takeover-pr-5012:",
       "Enter",
     ]);
   });
@@ -341,7 +380,7 @@ describe("PiMirror", () => {
       expect(calls).toHaveLength(0);
       await vi.advanceTimersByTimeAsync(300);
       expect(calls).toHaveLength(1);
-      expect(calls[0]).toContain("debug-pr-5049");
+      expect(calls[0]).toContain("=debug-pr-5049:");
       mirror.stop();
     } finally {
       vi.useRealTimers();
@@ -668,7 +707,7 @@ describe("focused pi pane — keys go to the session", () => {
         "tmux",
         "send-keys",
         "-t",
-        "debug-pr-5012",
+        "=debug-pr-5012:",
         "-l",
         "--",
         "hello",
@@ -836,7 +875,7 @@ describe("pi pane scrollback (wheel)", () => {
       "tmux",
       "resize-window",
       "-t",
-      "debug-pr-5012",
+      "=debug-pr-5012:",
       "-x",
       "96",
       "-y",
@@ -849,7 +888,7 @@ describe("pi pane scrollback (wheel)", () => {
       "-S",
       "-203",
       "-t",
-      "debug-pr-5012",
+      "=debug-pr-5012:",
     ]);
     expect(stripAnsi(piHeader(5012, app.view.pi, true))).toContain("↑ 3 lines back · End live");
 

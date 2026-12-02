@@ -139,7 +139,9 @@ describe("the board over a faux one-shot's state dir", () => {
     const captured: string[] = [];
     const fallback: SshRunner = async (_h, argv) => {
       if (argv.includes("capture-pane")) {
-        captured.push(argv[argv.indexOf("-t") + 1]!);
+        // tmux reads `-t =<name>:` as exactly that session
+        const raw = argv[argv.indexOf("-t") + 1]!;
+        captured.push(/^=(.+):$/.exec(raw)?.[1] ?? `(not an exact target: ${raw})`);
         return { ok: true, stdout: "takeover pi pane", stderr: "", code: 0 };
       }
       if (argv[0] === "cat")

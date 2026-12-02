@@ -35,6 +35,7 @@ import { scrolledRange } from "./remote.js";
 import {
   clampScrollback,
   keysToTmux,
+  tmuxSendKeysArgs,
   SCROLL_STEP,
   splitCapture,
   tmuxCaptureArgs,
@@ -713,7 +714,7 @@ export class CompanionSidebar {
 
   private async tmux(args: string[]): Promise<void> {
     const res = await this.docker(
-      ["exec", this.cfg.container_name, "tmux", "send-keys", "-t", this.cfg.session, ...args],
+      ["exec", this.cfg.container_name, "tmux", ...tmuxSendKeysArgs(this.cfg.session, args)],
       {
         timeoutMs: 5_000,
       },

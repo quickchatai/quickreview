@@ -167,6 +167,14 @@ function fakeStreams() {
   return { out, input, type: (s: string | Buffer) => input.emit("data", Buffer.from(s)) };
 }
 
+/** The session a tmux argv aims at, read the way tmux reads `-t =<name>:`
+ * (exactly that session). A bare name — which tmux would prefix-match — reads
+ * as no session the fake knows. */
+function exactTarget(argv: readonly string[]): string {
+  const raw = argv[argv.indexOf("-t") + 1] ?? "";
+  return /^=(.+):$/.exec(raw)?.[1] ?? `(not an exact target: ${raw})`;
+}
+
 function rig() {
   const root = mkdtempSync(join(tmp, "state-"));
   for (const [pr, rt] of PRS) if (rt !== "debug" && rt !== "takeover") writeLogs(root, pr);
@@ -174,7 +182,7 @@ function rig() {
   const captured: string[] = []; // the tmux session of each capture-pane
   const sent: string[][] = []; // each send-keys argv
   const fallback: SshRunner = async (_h, argv) => {
-    const target = argv[argv.indexOf("-t") + 1] ?? "";
+    const target = exactTarget(argv);
     if (argv.includes("capture-pane")) {
       captured.push(target);
       return ok(`pane of ${target}`);
@@ -203,7 +211,7 @@ async function show(h: ReturnType<typeof rig>, pr: number): Promise<void> {
   await vi.advanceTimersByTimeAsync(400);
 }
 
-const sessionsOf = (sent: string[][]): string[] => sent.map((a) => a[a.indexOf("-t") + 1]!);
+const sessionsOf = (sent: string[][]): string[] => sent.map(exactTarget);
 const liveReads = (calls: string[][]): string[] =>
   calls.filter((c) => c.some((w) => w.includes("/live/"))).map((c) => c.at(-1)!);
 

@@ -7,6 +7,17 @@ import { closeSgr } from "./paint.js";
 import type { CaptureRange } from "./remote.js";
 
 /**
+ * The tmux target of exactly one session. A bare name is resolved by prefix
+ * and then as a pattern when no session has it exactly, so a capture or a
+ * keystroke for a `debug-pr-12` that is gone would land in `debug-pr-123`.
+ * `=` makes the match exact; the trailing `:` makes the target one tmux 3.5
+ * takes for a pane too (the session's active pane), as src/tmux.ts does.
+ */
+export function exactSession(session: string): string {
+  return `=${session}:`;
+}
+
+/**
  * The tmux arguments of one embedded-terminal capture, after `tmux` and
  * before any transport: an optional `resize-window` to the painted rectangle,
  * then `capture-pane -e -p -J` over `range`. Both embedded terminals build
@@ -24,10 +35,42 @@ export function tmuxCaptureArgs(
     window.push("-S", `-${range.startBack}`);
     if (range.endBack !== undefined && range.endBack > 0) window.push("-E", `-${range.endBack}`);
   }
+  const target = exactSession(session);
   const resize: string[] = size
-    ? ["resize-window", "-t", session, "-x", String(size.cols), "-y", String(size.rows), ";"]
+    ? ["resize-window", "-t", target, "-x", String(size.cols), "-y", String(size.rows), ";"]
     : [];
-  return [...resize, "capture-pane", "-e", "-p", "-J", ...window, "-t", session];
+  return [...resize, "capture-pane", "-e", "-p", "-J", ...window, "-t", target];
+}
+
+/** `;` as tmux's hexadecimal key for `send-keys -H`. */
+const SEMICOLON_HEX = "3b";
+
+/**
+ * The tmux arguments of one `send-keys`, after `tmux` and before any
+ * transport, for one `keysToTmux` group (`["-l", "--", text]` or key names),
+ * into exactly `session` (`exactSession`). Both embedded terminals type
+ * through this.
+ *
+ * tmux reads ANY argument that ends in `;` as its command separator and drops
+ * the `;`, so a typed `;` — alone, or ending a run like `x;` — never reached
+ * pi, and `M-;` (Alt-;) arrived as `M-`. A key name ending in `;` is escaped
+ * as `\;`, which tmux turns back into `;` (key names hold no other
+ * backslash). A literal's trailing `;`s travel as hex keys (`send-keys -H
+ * 3b`) in a second command of the same invocation, because a literal that
+ * itself ends in `\;` would read differently across tmux versions under the
+ * escape. Every other argument is passed as it is.
+ */
+export function tmuxSendKeysArgs(session: string, parts: readonly string[]): string[] {
+  const send = ["send-keys", "-t", exactSession(session)];
+  if (parts[0] === "-l" && parts[1] === "--" && parts.length === 3) {
+    const text = parts[2]!;
+    const tail = /;+$/.exec(text);
+    if (tail === null) return [...send, "-l", "--", text];
+    const head = text.slice(0, tail.index);
+    const semicolons = [...send, "-H", ...Array.from(tail[0], () => SEMICOLON_HEX)];
+    return head === "" ? semicolons : [...send, "-l", "--", head, ";", ...semicolons];
+  }
+  return [...send, ...parts.map((p) => (p.endsWith(";") ? `${p.slice(0, -1)}\\;` : p))];
 }
 
 /**

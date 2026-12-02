@@ -246,7 +246,7 @@ describe("CompanionSidebar", () => {
       "-p",
       "-J",
       "-t",
-      "companion",
+      "=companion:",
     ]);
     expect(sb.lines).toEqual(["alpha", "beta"]);
     expect(sb.view().header.piUp).toBe(true);
@@ -270,7 +270,7 @@ describe("CompanionSidebar", () => {
       "tmux",
       "resize-window",
       "-t",
-      "companion",
+      "=companion:",
       "-x",
       "97",
       "-y",
@@ -281,7 +281,7 @@ describe("CompanionSidebar", () => {
       "-p",
       "-J",
       "-t",
-      "companion",
+      "=companion:",
     ]);
     expect(sb.lines).toEqual(["wide"]);
     sb.stop();
@@ -312,8 +312,46 @@ describe("CompanionSidebar", () => {
     await sb.send("hello there");
     const sends = calls.filter((c) => c[3] === "send-keys");
     expect(sends).toEqual([
-      ["exec", "qcr-companion", "tmux", "send-keys", "-t", "companion", "-l", "--", "hello there"],
-      ["exec", "qcr-companion", "tmux", "send-keys", "-t", "companion", "Enter"],
+      [
+        "exec",
+        "qcr-companion",
+        "tmux",
+        "send-keys",
+        "-t",
+        "=companion:",
+        "-l",
+        "--",
+        "hello there",
+      ],
+      ["exec", "qcr-companion", "tmux", "send-keys", "-t", "=companion:", "Enter"],
+    ]);
+    sb.stop();
+  });
+
+  // The column types through the board's own send-keys builder: exactly the
+  // companion's session, and a `;` that reaches pi as text.
+  // MUTATION: build the column's send-keys argv by hand again — this fails.
+  it("a message ending in ';' keeps it, aimed at exactly the companion's session", async () => {
+    const { runner, calls } = fakeDocker();
+    const sb = new CompanionSidebar(CFG, runner);
+    await sb.send("run it;");
+    const sends = calls.filter((c) => c[3] === "send-keys");
+    expect(sends[0]).toEqual([
+      "exec",
+      "qcr-companion",
+      "tmux",
+      "send-keys",
+      "-t",
+      "=companion:",
+      "-l",
+      "--",
+      "run it",
+      ";",
+      "send-keys",
+      "-t",
+      "=companion:",
+      "-H",
+      "3b",
     ]);
     sb.stop();
   });

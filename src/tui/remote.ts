@@ -17,7 +17,7 @@
 import { spawn } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 import type { TuiConfig } from "../config.js";
-import { tmuxCaptureArgs } from "./termmirror.js";
+import { tmuxCaptureArgs, tmuxSendKeysArgs } from "./termmirror.js";
 import { INBOX_ID_RE, INBOX_REL_DIR } from "../companioninbox.js";
 import { remoteSandboxRoot } from "./layout.js";
 
@@ -277,7 +277,10 @@ export function scrolledRange(offset: number): CaptureRange | undefined {
  * Type into a live pi session without attaching to it — the board's mirror pane
  * is an embedded terminal, not a photograph. `parts` comes from `keysToTmux`
  * (termmirror.ts): either `["-l", "--", "<literal text>"]` or a run of tmux key names
- * (`Enter`, `Up`, `C-c`, …).
+ * (`Enter`, `Up`, `C-c`, …). `tmuxSendKeysArgs` aims them at exactly this
+ * session (never a prefix match: `debug-pr-12` is not `debug-pr-123`) and
+ * keeps a typed `;` from reading as tmux's command separator; like
+ * `captureArgv`, the argv may carry a bare `;` and rides the quoting runner.
  *
  * This is the one write the TUI makes against a VM tmux session. It touches
  * no GitHub state, so it does not go near the mutation gate — it is the same
@@ -288,7 +291,7 @@ export function sendKeysArgv(
   session: PiTerminalSession,
   parts: string[],
 ): string[] {
-  return [...dockerPrefix(cfg), cfg.container, "tmux", "send-keys", "-t", session, ...parts];
+  return [...dockerPrefix(cfg), cfg.container, "tmux", ...tmuxSendKeysArgs(session, parts)];
 }
 
 /**

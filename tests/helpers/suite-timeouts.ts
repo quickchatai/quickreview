@@ -199,6 +199,7 @@ export const PROCESS_SUITES: readonly string[] = [
   "tests/tui-socket-mode.test.ts",
   "tests/tui-sshtriage-probe.test.ts",
   "tests/tui-startup.test.ts",
+  "tests/tui-tmux-keys.test.ts", // the board's send-keys and capture argvs against a real tmux on a scratch socket
   "tests/tui-tmux-socket.test.ts",
   "tests/vm-postcutover-cleanup.test.ts", // the cleanup and the real updater's status against a fake docker
   "tests/worker-rehearsal-tooling.test.ts", // the rehearsal's node scripts (report, patch-toml) as children
