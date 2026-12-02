@@ -100,6 +100,17 @@ describe("collectPriorFindings — what is still open", () => {
     expect(task).toContain("why human");
     expect(task).toContain("evidence human");
   });
+  // A plain posted entry with no `posted_as` went out as a question
+  // (reviewrender readPosted). MUTATION: require a `posted_as` in
+  // isPostedRow again — the finding drops off the list, and this fails.
+  it("lists a posted finding the record gave no tag, as the question it was posted as", () => {
+    const r1 = deliveredRound(7);
+    ingest(7, r1, [blocker("untagged", 10, { posted_as: null, severity: "P3" })]);
+    const list = collectPriorFindings({ store, findingsDir: findingsDir() }, 7, r1 + 1);
+    expect(list.findings.map((f) => [f.finding_key, f.posted_as, f.blocking])).toEqual([
+      ["untagged", "question", false],
+    ]);
+  });
   it("carries the original rationale and evidence into a blank-slate task", () => {
     const r1 = deliveredRound(7);
     ingest(7, r1, [blocker("context", 10)]);

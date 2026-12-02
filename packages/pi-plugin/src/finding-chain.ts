@@ -38,10 +38,20 @@ export function findingChains<T extends CarriedFinding>(
     .map((root) => ({ root, end: walkFindingChain(rows, root).at(-1)! }));
 }
 
-/** Was this row posted on the PR? `posted` with a tag — a downgraded, killed,
- * doubted or withheld entry never reached the author as itself. */
+/** Was this row posted on the PR? `posted` — a downgraded, killed, doubted
+ * or withheld entry never reached the author as itself. A `posted` entry the
+ * record gave no tag went out all the same, as a question (reviewrender.ts
+ * `readPosted`); a downgrade survivor reads `posted` only with its tag
+ * (findingkey.ts `entryDisposition`). */
 export function isPostedRow(r: RoundFindingRow): boolean {
-  return r.disposition === "posted" && r.posted_as !== null && r.posted_as.trim() !== "";
+  return r.disposition === "posted";
+}
+
+/** The tag a posted row went out under: its `posted_as`, or `question` when
+ * the record gave none (the renderer's own fallback). */
+export function postedTag(r: Pick<RoundFindingRow, "posted_as">): string {
+  const tag = r.posted_as?.trim() ?? "";
+  return tag === "" ? "question" : tag;
 }
 
 /** How far a later round's entry may sit from a finding's line and still be

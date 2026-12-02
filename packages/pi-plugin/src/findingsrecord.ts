@@ -32,6 +32,7 @@ import {
   normalizeDisposition,
   recordEntries,
   recordNumber,
+  recordSide,
   recordString,
   type FindingDisposition,
 } from "./findingkey.js";
@@ -134,6 +135,10 @@ export interface FindingsRecordEntry {
   key: string;
   path: string | null;
   line: number | null;
+  /** `LEFT` when the anchor counts on the diff's left side (`recordSide`):
+   * `line` then numbers the base's lines, not the reviewed head's. Absent on
+   * the default right side. */
+  side?: "LEFT";
   /** WHICH LENS RAISED IT. The one field with no tolerable default. */
   lens: string;
   tier: string | null;
@@ -532,6 +537,7 @@ export function parseFindingsRecord(
         const t = str(e.title);
         return t === null ? null : t.replace(/\s+/g, " ").slice(0, TITLE_CAP);
       })(),
+      ...(recordSide(e.side) === "LEFT" ? { side: "LEFT" as const } : {}),
       // Telemetry keeps the lens verbatim, a chain's `:strategy` included
       // (`pass-sec-exploit-chain:delta`): the strategy is what a chain row ran.
       ...(outcome !== null ? { security_outcome: outcome } : {}),
