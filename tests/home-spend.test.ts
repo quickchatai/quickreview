@@ -273,6 +273,19 @@ describe("the home's runs", () => {
       known([]),
     );
   });
+
+  // MUTATION: return [] from allRuns (src/reviewdetach.ts) on any readdir
+  // error — an unreadable registry is a known nothing, and this fails.
+  it("a runs directory that can't be read is unknown, never a known nothing", async () => {
+    const home = registry();
+    // in the way of the runs directory: reading it fails, and not as absent
+    writeFileSync(join(home, "runs"), "not a directory");
+    const costs = await registryCosts(home, { now: () => NOW })();
+    expect(costs.kind).toBe("unknown");
+    expect(costs.kind === "unknown" ? costs.why : "").toMatch(
+      /^can't read the review runs in .*ENOTDIR/,
+    );
+  });
 });
 
 // ---- auto-review's half: the daemon's status ------------------------------

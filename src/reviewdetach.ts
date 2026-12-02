@@ -496,12 +496,16 @@ function observe(home: string, runId: string, deps: Liveness): Observed | null {
   return { run, dir, state, exitCode: exit?.code ?? null, endedAt, result };
 }
 
+/** Every run in the registry, oldest first. No runs directory is a registry
+ * that never started one: none. A runs directory that cannot be read is not
+ * an empty one: that throws, with why. */
 function allRuns(home: string, deps: Liveness): Observed[] {
-  let ids: string[] = [];
+  let ids: string[];
   try {
     ids = readdirSync(runsDir(home));
-  } catch {
-    return [];
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw err;
   }
   return ids
     .map((id) => observe(home, id, deps))
@@ -628,7 +632,8 @@ export interface RunView {
 }
 
 /** Every run in the registry at `home`, oldest first, each as `status`
- * reports it: what a host re-attaches to after a restart. */
+ * reports it: what a host re-attaches to after a restart. Throws when the
+ * registry's runs cannot be read (allRuns). */
 export function listRunViews(home: string, deps: Liveness): RunView[] {
   return allRuns(home, deps).map((o) => ({ view: view(o, deps.now()), argv: o.run.argv }));
 }
@@ -682,8 +687,15 @@ export async function runDetachedVerb(
   }
   if (timeout !== undefined && !wait) return usage("--timeout needs --wait");
 
-  const o =
-    id !== undefined ? observe(deps.home, id, deps) : (allRuns(deps.home, deps).at(-1) ?? null);
+  let o: Observed | null;
+  try {
+    o = id !== undefined ? observe(deps.home, id, deps) : (allRuns(deps.home, deps).at(-1) ?? null);
+  } catch (err) {
+    // a registry that cannot be read is never one with no run in it
+    return refuse([
+      `can't read the review runs in ${deps.home}: ${err instanceof Error ? err.message : String(err)}`,
+    ]);
+  }
   if (o === null) return refuse([id ? `no review run ${id}` : "no review run to report on"]);
 
   if (verb === "stop") {
