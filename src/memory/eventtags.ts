@@ -22,6 +22,14 @@ export const HASH_TOKEN_RE = /^#([^\s#]+)$/;
  * grammar every header reader and editor (layout.ts, relayout.ts) uses. */
 export const EVENT_TAG_RE = /^([a-z][a-z0-9_-]*)=([^\s]+)$/;
 
+/** Every "where the feedback sat" label a [feedback] comment's entry sentence
+ * may carry (`whereLabel`, src/feedback.ts), as a regex alternation for its
+ * readers — the pump's legacy match and the TUI's feedback tab. It includes
+ * the older `reply to bot comment <id>`: entries stay in reviewer memory for
+ * good (tests/legacy-acceptance.test.ts, fold 14). */
+export const FEEDBACK_WHERE_LABEL =
+  "top-level|review body|inline thread|reply to (?:bot )?comment \\d+";
+
 /**
  * `#word` → `word` in text that follows an engine-written header: the store
  * reads `#tags` off an entry's text, so a body saying "#retired" or "#pinned"

@@ -23,7 +23,7 @@
 // lives in `changelog-store.ts`.
 import { proposalKey } from "../setup/pins.js";
 import { FEEDBACK_FULL_TEXT_LABEL, readFencedData } from "../memory/datafence.js";
-import { parseEventTags, parseHashTags } from "../memory/eventtags.js";
+import { FEEDBACK_WHERE_LABEL, parseEventTags, parseHashTags } from "../memory/eventtags.js";
 import { lessonHeadline, lessonSectionTitle, lessonTierLine } from "../memory/shadowstatus.js";
 import type { StatusSnapshot } from "../state.js";
 import type { App } from "./app.js";
@@ -152,8 +152,7 @@ function feedbackRaw(text: string): string {
 function feedbackCommentRef(
   text: string,
 ): { id: string; scope: "review_comment" | "issue_comment" | "review" } | undefined {
-  const labelled =
-    /\((top-level|review body|inline thread|reply to bot comment \d+), comment (\d+)\)/.exec(text);
+  const labelled = new RegExp(`\\((${FEEDBACK_WHERE_LABEL}), comment (\\d+)\\)`).exec(text);
   if (labelled)
     return {
       id: labelled[2]!,

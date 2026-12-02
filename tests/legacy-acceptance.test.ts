@@ -105,6 +105,12 @@
 //      across an update, and the older file still holds its target while
 //      that run is running: a start of it is refused, never a second review
 //      beside it. The older build's own run frees the file.
+//  14. a [feedback] reply's older where-label: an inline reply's memory entry
+//      read `reply to bot comment <id>` whatever the parent's author was. It
+//      reads `reply to comment <id>` now (whereLabel, src/feedback.ts), and
+//      both readers take either: the pump's legacy match (legacyFeedbackEntry,
+//      src/feedback.ts) and the feedback tab (feedbackCommentRef,
+//      src/tui/feedbacktab.ts). The entries live in reviewer memory for good.
 // Not a fold: regression.ts's Recommendation "ask-owner-legacy" → "ask-owner" —
 // that value is produced and rendered only, never parsed back, so there is no
 // input side to keep.
@@ -127,7 +133,7 @@ import {
   type CommandDeps,
 } from "../src/commands.js";
 import { whyJson } from "../src/cli.js";
-import { memoryEntryFor } from "../src/feedback.js";
+import { legacyFeedbackEntry, memoryEntryFor } from "../src/feedback.js";
 import type { MemoryEntry } from "../src/memory/store.js";
 import { parseConfig, TUI_DEFAULTS } from "../src/config.js";
 import {
@@ -1945,6 +1951,67 @@ describe("a detached review's target claim an older build made: one file naming 
     } finally {
       rmSync(home, { recursive: true, force: true });
     }
+  });
+});
+
+// ---- fold 14: a [feedback] reply's older where-label -----------------------
+
+describe("a [feedback] reply's entry under its older label: `reply to bot comment <id>`", () => {
+  // Written before the label stopped naming the parent's author. The memory
+  // entries live in reviewer memory for good, read back by the pump's legacy
+  // match and by the TUI's feedback tab.
+  const OLDER =
+    '#feedback kind=feedback pr=7 day=2026-09-02 signal=feedback_comment human [feedback] by bob on PR #7 (reply to bot comment 44, comment 55): "too picky" — a review comment judged wrong';
+  const older: MemoryEntry = {
+    id: "experiences/older.md",
+    ts: "2026-09-02 09:00:00",
+    day: "2026-09-02",
+    block: 0,
+    text: OLDER,
+    tags: ["feedback"],
+    links: [],
+    pinned: false,
+    hash: "hash-older",
+  };
+
+  // MUTATION: drop `(?:bot )?` from FEEDBACK_WHERE_LABEL
+  // (src/memory/eventtags.ts) — this fails: the pump would write the signal
+  // a second time.
+  it("the pump's legacy match still finds it for its inline signal", () => {
+    const state = new StateStore(":memory:");
+    try {
+      const row = state.recordFeedbackSignalRow({
+        kind: "feedback_comment",
+        pr: 7,
+        comment_id: 55,
+        in_reply_to_id: 44,
+        scope: "review_comment",
+        author: "bob",
+        body: "[feedback] too picky",
+        day: "2026-09-02",
+      })!;
+      expect(legacyFeedbackEntry(row, [older])?.id).toBe(older.id);
+    } finally {
+      state.close();
+    }
+  });
+
+  // The tab reads it through the label or, failing that, its unlabelled
+  // fallback; either way the inline comment's episode is `comment-<id>`.
+  // MUTATION: drop both from feedbackCommentRef (src/tui/feedbacktab.ts) —
+  // this fails.
+  it("the feedback tab still reads its comment and settles it by its receipt", () => {
+    const receipt: MemoryEntry = {
+      ...older,
+      id: "experiences/receipt.md",
+      ts: "2026-09-02 12:00:00",
+      text: "#adjudication #feedback pr=7 episode=comment-55 attribution=review-defect changed=no adjudicated=2026-09-02\nAttribution: review-defect",
+      tags: ["adjudication", "feedback"],
+    };
+    expect(feedbackPresentation(older, [older, receipt])).toMatchObject({
+      processed: true,
+      status: "settled",
+    });
   });
 });
 

@@ -46,7 +46,7 @@ import {
   type PassAddendum,
 } from "@quickchatai/pi-quickreview/src/include.js";
 import { FEEDBACK_FULL_TEXT_LABEL, cleanQuotedText, fenceAsData } from "./memory/datafence.js";
-import { formatEventTags, parseEventTags } from "./memory/eventtags.js";
+import { FEEDBACK_WHERE_LABEL, formatEventTags, parseEventTags } from "./memory/eventtags.js";
 import { EVENTS_AREA } from "./memory/layout.js";
 import type { MemoryEntry, MemoryStore } from "./memory/store.js";
 import type { FeedbackSignalRow, StateStore } from "./state.js";
@@ -165,11 +165,15 @@ export function sanitizeFeedbackText(body: string, max = 280): string {
 }
 
 /** One phrasing for "where the feedback sat", shared by the memory entry and
- * the day addendum. */
+ * the day addendum. A reply names the comment it answered and nothing about
+ * that comment's author: a [feedback] reply is taken under any comment, a
+ * teammate's too, and the parent's id alone does not say whose it is. An
+ * older build wrote `reply to bot comment <id>` whatever the parent was; the
+ * readers take both (`FEEDBACK_WHERE_LABEL`). */
 function whereLabel(scope: string | null, inReplyTo: number | null): string {
   if (scope === "issue_comment") return "top-level";
   if (scope === "review") return "review body";
-  return inReplyTo !== null ? `reply to bot comment ${inReplyTo}` : "inline thread";
+  return inReplyTo !== null ? `reply to comment ${inReplyTo}` : "inline thread";
 }
 
 // ---- the memory entry -------------------------------------------------------
@@ -470,10 +474,9 @@ export function legacyFeedbackEntry(
       continue;
     if (spelling !== null && !beforeQuote(e.text).includes(spelling)) continue;
     if (row.kind === "feedback_comment") {
-      const ownScope =
-        /\((top-level|review body|inline thread|reply to bot comment \d+), comment \d+\): "/.exec(
-          beforeQuote(e.text),
-        )?.[1];
+      const ownScope = new RegExp(`\\((${FEEDBACK_WHERE_LABEL}), comment \\d+\\): "`).exec(
+        beforeQuote(e.text),
+      )?.[1];
       const scope =
         ownScope === "top-level"
           ? "issue_comment"

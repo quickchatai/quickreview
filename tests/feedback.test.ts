@@ -205,7 +205,32 @@ describe("memoryEntryFor", () => {
       expect(line).not.toContain("\n");
     }
     expect(memoryEntryFor(events[0]!, "2026-08-20")).toContain('"over-specific"');
-    expect(memoryEntryFor(events[0]!, "2026-08-20")).toContain("reply to bot comment 7");
+    expect(memoryEntryFor(events[0]!, "2026-08-20")).toContain("reply to comment 7");
+  });
+
+  // A [feedback] reply is accepted under ANY comment, a teammate's too
+  // (webhook.ts takes the tag before the bot-thread check), and the parent's
+  // id says nothing of its author: the label names the comment, never "bot".
+  // MUTATION: put `bot ` back into whereLabel's reply label — both fail.
+  it("a reply's label names the comment it answered, never claims the bot wrote it", () => {
+    const reply: FeedbackEvent = {
+      kind: "feedback_comment",
+      pr: 5325,
+      comment_id: 9,
+      in_reply_to_id: 7,
+      author: "pmercier",
+      body: "[feedback] the teammate's ask is over-specific",
+      scope: "review_comment",
+    };
+    const entry = memoryEntryFor(reply, "2026-08-20");
+    expect(entry).toContain("(reply to comment 7, comment 9)");
+    expect(entry).not.toContain("bot comment 7");
+    const a = feedbackDayAddendum(
+      [row({ scope: "review_comment", in_reply_to_id: 7 })],
+      "2026-08-20",
+    )!;
+    expect(a.text).toContain("- PR #5325 (reply to comment 7):");
+    expect(a.text).not.toContain("bot comment 7");
   });
 
   it("every kind is a TAGGED EVENT entry: kind/pr/day/signal as k=v", () => {
