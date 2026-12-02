@@ -576,7 +576,7 @@ describe("[debug-round] the extension command", () => {
       tasksDir: null,
       env: {},
       statusFile: join(tmp, "allow-status.json"),
-      bashAllowlist: true,
+      bashAllow: DEBUG_BASH_ENV_ALLOW,
     })(f.pi);
     const bash = f.tools.get("bash");
     expect(bash).toBeDefined();

@@ -732,19 +732,30 @@ compiled `dist/` guard.
   a tool's reach like the rest. Three limits, stated: the image's entrypoint
   still exports the older `openai_api_key` as `OPENAI_API_KEY`, as it always
   did, so on an install with that file the daemon, the tmux server and the
-  login refresher hold that one key; the operator's takeover and debug panes
-  are a CLI pi whose own process environment carries the model env (the
-  pane's spec file holds the secrets dir's path and never a value; the
-  pane's process reads the loader there), as does a CLI pi session the
-  session manager starts in tmux (`PiSessionManager.buildEnv`); and a
-  credential *file* that an environment variable names (a cloud provider's
-  key file, a web identity token) gets no tool fence of its own. The
-  one-shot `qcr review --debug-pi` pi is a CLI pi started on the model env
-  too (`src/engine/debugpi.ts`), and is not one of those limits: the debug
-  extension replaces pi's bash with one whose environment is the round's
-  allowlist of pi's (`DEBUG_BASH_ALLOWLIST`, the same rule as the engine
-  host's, `packages/pi-plugin/src/engine/bashenv.ts`), and bash-guard refuses
-  `/proc/<pid>/environ` by its spelling. In the
+  login refresher hold that one key; a CLI pi session the session manager
+  starts in tmux (`PiSessionManager.buildEnv`) carries the model env in its
+  own process environment, and pi's own bash hands it on; and a credential
+  *file* that an environment variable names (a cloud provider's key file, a
+  web identity token) gets no tool fence of its own. Three CLI pis are
+  started on the model env and are not among those limits: the operator's
+  takeover and debug panes (the pane's spec file holds the secrets dir's path
+  and never a value; the pane's process reads the loader there) and the
+  one-shot `qcr review --debug-pi` (`src/engine/debugpi.ts`). In each an
+  extension replaces pi's bash with one whose environment is an allowlist of
+  pi's (`extensions/pane-bash.ts`, over the engine host's rule,
+  `packages/pi-plugin/src/engine/bashenv.ts`), named by
+  `QCR_DEBUG_BASH_ALLOWLIST`: in the two panes the reviewer's,
+  `BOT_BASH_ENV_ALLOW`, the very list the bot's main session's bash has (the
+  routing, git's pins and the `OPENVIKING_*` memory identity, which holds no
+  secret and which the loader refuses as a model name); in the one-shot a
+  round's, `BASH_ENV_ALLOW`, as an engine round's main session has it. A
+  takeover loads it as its own extension (`paneBashExtension`), a debug
+  round's extension builds it with the capability fd;
+  `tests/pane-bash-env.test.ts` runs each pane's entry with the real pi CLI
+  and shows a command printing nothing of the key pi authenticates with. And
+  bash-guard refuses `/proc/<pid>/environ` by its spelling. A command the
+  PERSON runs in a pane with pi's `!` is theirs: pi runs it in its own shell
+  on the whole env, and its output joins the conversation. In the
   image the tool uid
   cannot read the secrets mount; on a laptop the model's bash runs as the
   person and can read what they can.

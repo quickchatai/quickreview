@@ -24,7 +24,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { SessionManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
@@ -34,6 +34,8 @@ import {
   createDebugRound,
   lensAdjust,
 } from "../extensions/debug-round.js";
+import { bashAllowOf } from "../extensions/pane-bash.js";
+import { BOT_BASH_ENV_ALLOW } from "@quickchatai/pi-quickreview/src/engine/bashenv.js";
 import { continuationText, jsonlHasMarker } from "../src/botworker.js";
 import type { DebugRoundSpec } from "../src/debuground.js";
 import { LOCK_FILE } from "../src/loginrefresh/refresher.js";
@@ -529,6 +531,8 @@ describe("the pi the pane starts", () => {
       QCR_LOGIN_OPEN: "none",
       // the extension keeps the round's LiveEvent log under this round
       QCR_DEBUG_LIVE_ROUND: "1",
+      // the model's bash gets the reviewer's allowlist of this env
+      QCR_DEBUG_BASH_ALLOWLIST: "bot",
     });
     // a round with no planned wave names no task dir
     expect(debugRoundEnv({}, specOf())["QCR_DEBUG_TASKS_DIR"]).toBeUndefined();
@@ -599,6 +603,54 @@ describe("the extension hands the capability fd to the model's commands", () => 
       expect(await run(`head -c 32 /proc/self/fd/${fd}`)).toContain(cap);
       expect(await run(`sh -c 'head -c 32 /proc/self/fd/${fd}'`)).toContain(cap);
     } finally {
+      closeSync(fd);
+    }
+  });
+
+  // The pane's pi is started on the install's model env; its commands get the
+  // reviewer's allowlist of it (the bot main session's), and still the fd.
+  // MUTATION: drop PANE_BASH_ALLOWLIST from takeoverEnv (src/takeoverpi.ts),
+  // which debugRoundEnv builds on — the extension is asked for no allowlist,
+  // the command prints the key, and this fails.
+  it("with the pane's env its commands inherit the fd and get the reviewer's allowlist, never a model key", async () => {
+    const cap = "c".repeat(32);
+    const fd = createCapabilityFd(dir, cap);
+    const f = fakePi();
+    const env = debugRoundEnv({ PATH: "/usr/bin" }, specOf(), { PANE_PROVIDER_KEY: "key-x" });
+    expect(bashAllowOf(env)).toBe(BOT_BASH_ENV_ALLOW);
+    // what pi's own env holds as the commands start: the pane's, the key included
+    vi.stubEnv("PANE_PROVIDER_KEY", "key-x");
+    vi.stubEnv("QCR_PR", "7");
+    vi.stubEnv("OPENVIKING_PEER_ID", "pr-7");
+    try {
+      const bashAllow = bashAllowOf(env);
+      void createDebugRound({
+        lens,
+        order: "ORDER",
+        tasksDir: null,
+        env: {},
+        statusFile: join(dir, "status.json"),
+        capFd: fd,
+        ...(bashAllow !== undefined ? { bashAllow } : {}),
+        cwd: dir,
+      })(f.pi);
+      const bash = f.tools.find((t) => t.name === "bash");
+      expect(bash).toBeDefined();
+      const ctx = { sessionManager: { getSessionId: () => "s", getSessionFile: () => undefined } };
+      const out = (await bash!.execute(
+        "1",
+        {
+          command: `echo "key=[$PANE_PROVIDER_KEY] pr=[$QCR_PR] ov=[$OPENVIKING_PEER_ID]"; head -c 32 /proc/self/fd/${fd}`,
+        },
+        undefined,
+        undefined,
+        ctx,
+      )) as { content: Array<{ type: string; text?: string }> };
+      const text = out.content.map((c) => c.text ?? "").join("");
+      expect(text).toContain("key=[] pr=[7] ov=[pr-7]");
+      expect(text).toContain(cap);
+    } finally {
+      vi.unstubAllEnvs();
       closeSync(fd);
     }
   });
