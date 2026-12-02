@@ -1277,9 +1277,18 @@ export class CompanionLifecycle {
     return new Map(this.mountSpec().map((m) => [m.dest, m.source]));
   }
 
-  /** Idempotent: running → adopt; stopped → start; absent → run. */
-  async ensureUp(onProgress?: (line: string) => void): Promise<EnsureOutcome> {
-    if (this.socketPath !== undefined) return this.adoptWrapperRun(onProgress);
+  /** Idempotent: running → adopt; stopped → start; absent → run.
+   *
+   * `onRunning` is told the moment docker has the container running on this
+   * start's account (adopted, started or created) — before the memory-network
+   * attach behind it, which can still be in flight (or fail) when a quit
+   * lands: a clean quit stops what this start put up, so it must not wait
+   * for this to return to know. */
+  async ensureUp(
+    onProgress?: (line: string) => void,
+    onRunning?: () => void,
+  ): Promise<EnsureOutcome> {
+    if (this.socketPath !== undefined) return this.adoptWrapperRun(onProgress, onRunning);
     await this.resolveMemoryWiring(onProgress);
     // Say which of the two worlds this start is in, either way. A missing
     // checkout is a normal, non-fatal state — but a companion silently reading
@@ -1312,6 +1321,7 @@ export class CompanionLifecycle {
       }
     }
     if (st.running) {
+      onRunning?.();
       // A container created before the memory forward existed is still on the
       // old network; connecting is live and needs no recreate.
       await this.attachToMemoryNetwork();
@@ -1320,6 +1330,7 @@ export class CompanionLifecycle {
     if (st.exists) {
       const started = await this.docker(["start", this.cfg.container_name]);
       if (started.ok) {
+        onRunning?.();
         // Same repair as adopting a running container: one created before
         // the memory network existed joins it now.
         await this.attachToMemoryNetwork();
@@ -1353,6 +1364,7 @@ export class CompanionLifecycle {
     ]);
     const created = await this.docker(this.runArgv(), { timeoutMs: 120_000 });
     if (!created.ok) throw new Error(`docker run ${this.image} failed: ${errText(created)}`);
+    onRunning?.();
     return st.exists || recreating ? "recreated" : "created";
   }
 
@@ -1363,9 +1375,15 @@ export class CompanionLifecycle {
    * A server that never answers is the wrapper's failure to report, not ours
    * to repair.
    */
-  private async adoptWrapperRun(onProgress?: (line: string) => void): Promise<EnsureOutcome> {
+  private async adoptWrapperRun(
+    onProgress?: (line: string) => void,
+    onRunning?: () => void,
+  ): Promise<EnsureOutcome> {
     onProgress?.(`companion container run by the qcr wrapper — tmux socket ${this.socketPath}`);
-    if (await this.waitRunning(this.wrapperStartWaitMs, 250)) return "adopted";
+    if (await this.waitRunning(this.wrapperStartWaitMs, 250)) {
+      onRunning?.();
+      return "adopted";
+    }
     throw new Error(
       `the companion's tmux server is not answering on ${this.socketPath} — the qcr wrapper starts the companion container before the TUI (is ${this.cfg.container_name} running?)`,
     );

@@ -397,10 +397,12 @@ async function settledWithin(p: Promise<unknown>, ms: number): Promise<boolean> 
 /**
  * Clean quit stops the container (conversation + auth survive on volumes).
  * The question is whether THIS start put a container up — true from the
- * moment `ensureUp` returns, not only once the rollover and the pi spawn
- * behind it finished: a quit whose bring-up grace ran out mid-rollover would
- * otherwise leave a freshly started container running. A failed stop is
- * swallowed — leaving it running is harmless, the next start adopts it.
+ * moment docker has it running (`ensureUp`'s onRunning, before the
+ * memory-network attach behind it), not only once `ensureUp`, the rollover
+ * and the pi spawn finished: a quit whose bring-up grace ran out in any of
+ * them would otherwise leave a freshly started container running. A failed
+ * stop is swallowed — leaving it running is harmless, the next start adopts
+ * it.
  */
 export async function stopCompanionOnQuit(opts: {
   containerStarted: boolean;
@@ -639,8 +641,9 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
   const CONFIG_MIRROR_EVERY_MS = 30_000;
   const companionOn = args.companion && full.companion.enabled;
   let companionUp = false;
-  /** `ensureUp` returned: a container is running on this start's account,
-   * whether or not the rollover and pi spawn behind it ever finish. */
+  /** Docker has a container running on this start's account (`ensureUp`'s
+   * onRunning), whether or not the network attach, the rollover and the pi
+   * spawn behind it ever finish. */
   let companionContainerStarted = false;
   let companionError: string | undefined;
   // The column exists in every configuration: `--no-companion` and
@@ -1162,10 +1165,15 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
       syncConfig();
       configMirrorTimer ??= setInterval(syncConfig, CONFIG_MIRROR_EVERY_MS);
       configMirrorTimer.unref();
-      await companion.ensureUp((line) => {
-        progress.note("container", line);
-        app.notice(`companion: ${line}`);
-      });
+      await companion.ensureUp(
+        (line) => {
+          progress.note("container", line);
+          app.notice(`companion: ${line}`);
+        },
+        () => {
+          companionContainerStarted = true;
+        },
+      );
       companionContainerStarted = true;
       progress.done("container");
       // The container's memory network exists now: a forward we started
