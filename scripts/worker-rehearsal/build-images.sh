@@ -27,11 +27,11 @@ stage() { # <dockerignore> <dest>
 }
 
 stage "$ROOT/docker/Dockerfile.dockerignore" "$WORK/release"
-cp "$ROOT/docker/Dockerfile" "$WORK/release/Dockerfile"
+git -C "$ROOT" show HEAD:docker/Dockerfile >"$WORK/release/Dockerfile"
 echo "== release image $REL_TAG from $SHA" >&2
 docker build --build-arg "BUILD_SHA=$SHA" -t "$REL_TAG" "$WORK/release"
 
 stage "$ROOT/docker/memory/Dockerfile.dockerignore" "$WORK/memory"
-cp "$ROOT/docker/memory/Dockerfile" "$WORK/memory/Dockerfile"
+git -C "$ROOT" show HEAD:docker/memory/Dockerfile >"$WORK/memory/Dockerfile"
 echo "== memory image $MEM_TAG from $SHA" >&2
 docker build --build-arg "BUILD_SHA=$SHA" -t "$MEM_TAG" "$WORK/memory"

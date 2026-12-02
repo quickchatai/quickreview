@@ -236,6 +236,11 @@ describe.skipIf(!hasOpenssl)("the scripted stub", () => {
     expect(verdict.args.path).toBe("verdict/pr-7-round-3.json.tmp");
     const body = JSON.parse(verdict.args.content);
     expect(body).toMatchObject({ pr: 7, round_no: 3, verdict: "REQUEST_CHANGES", head_sha: HEAD });
+    // the live head moves on: the verdict still names the round's expected head, like the post and ledger
+    await post("/admin/github", { triggered: true, head: "f".repeat(40) });
+    const moved = await next(`${ORDER}\nQCR_EXPECTED_HEAD=${HEAD}`, 3);
+    expect(JSON.parse(moved.args.content).head_sha).toBe(HEAD);
+    await post("/admin/github", { triggered: true, head: HEAD });
     expect(body.passes.map((p: { name: string }) => p.name)).toEqual([
       "pass-baseline",
       "pass-tests",
@@ -387,6 +392,24 @@ describe.skipIf(!hasOpenssl)("the scripted stub", () => {
     const log = readFileSync(join(dir, "log.jsonl"), "utf8");
     expect(log.match(/"kind":"github-mutation"/g)).toHaveLength(2);
   });
+
+  it("refuses a GraphQL mutation as it refuses a REST one, and still answers a query", async () => {
+    const before =
+      readFileSync(join(dir, "log.jsonl"), "utf8").match(/"kind":"github-mutation"/g)?.length ?? 0;
+    const q = await gh("POST", "/graphql", {
+      body: JSON.stringify({ query: "query { repository { id } }" }),
+    });
+    expect(q.status).toBe(200);
+    const m = await gh("POST", "/graphql", {
+      body: JSON.stringify({
+        query: 'mutation { resolveReviewThread(input:{threadId:"x"}) { clientMutationId } }',
+      }),
+    });
+    expect(m.status).toBe(403);
+    const after =
+      readFileSync(join(dir, "log.jsonl"), "utf8").match(/"kind":"github-mutation"/g)?.length ?? 0;
+    expect(after - before).toBe(1);
+  });
 });
 
 describe("the rehearsal's scripts and report", () => {
@@ -428,16 +451,20 @@ describe("the rehearsal's scripts and report", () => {
       // A fake docker that records the staged file of each build context.
       writeFileSync(
         join(dir, "bin/docker"),
-        `#!/usr/bin/env bash\nctx="\${@: -1}"; cat "$ctx/src/a.txt" >> "${join(dir, "out/seen")}"\n`,
+        `#!/usr/bin/env bash\nctx="\${@: -1}"; cat "$ctx/src/a.txt" "$ctx/Dockerfile" >> "${join(dir, "out/seen")}"\n`,
         { mode: 0o755 },
       );
       sh("git add -A && git commit -qm init");
       writeFileSync(join(dir, "src/a.txt"), "dirty\n");
+      for (const d of ["docker", "docker/memory"])
+        writeFileSync(join(dir, d, "Dockerfile"), "FROM dirty\n");
       execFileSync("bash", [join(dir, "scripts/worker-rehearsal/build-images.sh"), "r:t", "m:t"], {
         env: { ...process.env, PATH: `${join(dir, "bin")}:${process.env.PATH}` },
         stdio: "ignore",
       });
-      expect(readFileSync(join(dir, "out/seen"), "utf8")).toBe("committed\ncommitted\n");
+      expect(readFileSync(join(dir, "out/seen"), "utf8")).toBe(
+        "committed\nFROM scratch\ncommitted\nFROM scratch\n",
+      );
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
