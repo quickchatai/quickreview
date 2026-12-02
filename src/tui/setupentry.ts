@@ -8,9 +8,10 @@
 // runs, at its next start when it does not). It is the operator's act, taken
 // with a key or a command, exactly like typing the request into the column:
 // never ambient, never a synthetic turn the TUI decides to send on its own.
-import { mkdirSync, readdirSync, renameSync, writeFileSync } from "node:fs";
+import { readdirSync } from "node:fs";
 import { join, posix } from "node:path";
 import { configHome, stateHome, type InstallEnv } from "../install.js";
+import { writeAtomic } from "../channelfs.js";
 import { processProfileCommits, type CommitResult } from "../setup/configcommit.js";
 import { CONTAINER } from "./companion.js";
 import { todayDate } from "./rollover.js";
@@ -111,11 +112,8 @@ export function writeCompanionAsk(opts: {
   env?: NodeJS.ProcessEnv | undefined;
 }): string {
   const name = companionAskName(opts.now ?? new Date(), opts.suffix, opts.timeZone, opts.env);
-  mkdirSync(opts.injectDir, { recursive: true });
   const target = join(opts.injectDir, name);
-  const tmp = join(opts.injectDir, `.${name}.tmp`);
-  writeFileSync(tmp, `${opts.text}\n`);
-  renameSync(tmp, target);
+  writeAtomic(target, `${opts.text}\n`);
   return target;
 }
 

@@ -95,6 +95,7 @@ import {
   validityOf,
 } from "../setup/scanreport.js";
 import { currentLease, leaseIsLive, type LeaseRecord } from "../setup/scanlease.js";
+import { usd } from "./metricstab.js";
 import {
   clickStartStage2,
   keptRows,
@@ -642,7 +643,6 @@ export function scanKeys(deps: ScanTabDeps, st: ScanTabState): LiveKeys {
 
 // ---- rendering ---------------------------------------------------------------------
 
-const usd = (n: number): string => `$${n.toFixed(2)}`;
 const short = (sha: string): string => sha.slice(0, 7);
 
 const STATE_GLYPH: Record<FindingState, string> = {
@@ -1361,6 +1361,10 @@ export function installScanTab(app: App, deps: ScanTabDeps): ScanTabState {
             `dismiss ${targets.length} finding(s) — the reason (it becomes reviewer memory)`,
             "",
             (reason) => {
+              if (reason.trim() === "") {
+                theApp.notice("✖ a dismissal needs a reason — nothing asked");
+                return;
+              }
               if (reason.length > DISMISS_REASON_MAX) {
                 theApp.notice(
                   `✖ the reason is at most ${DISMISS_REASON_MAX} characters (got ${reason.length}) — nothing asked`,
