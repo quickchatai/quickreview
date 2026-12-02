@@ -15,6 +15,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { strings } from "./client.js";
 import { MEMORY_WAKE, type ProvisionSummary } from "../memory/health.js";
 
 /** Where the script writes its report, relative to the sandbox root (the
@@ -22,10 +23,6 @@ import { MEMORY_WAKE, type ProvisionSummary } from "../memory/health.js";
  * `provisionReportPath` in `scripts/openviking-provision.mjs`). */
 export function provisionReportPath(root: string): string {
   return join(root, "state", "openviking", "provision.json");
-}
-
-function strings(v: unknown): string[] {
-  return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
 }
 
 /** A file that could not be READ still has an identity: what stat says, or
