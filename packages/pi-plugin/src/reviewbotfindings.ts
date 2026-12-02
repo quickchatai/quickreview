@@ -40,6 +40,7 @@ export async function fetchBotFindings(req: {
   const apiBase = req.apiBase ?? "https://api.github.com";
   const findings: PostedFinding[] = [];
   const seen = new Set<string>();
+  let capped = false;
   const marked: Array<{ c: Record<string, unknown>; login: string; bot: boolean }> = [];
   const skipWarning = (why: string): BotFindings => ({
     findings: [],
@@ -79,6 +80,7 @@ export async function fetchBotFindings(req: {
         marked.push({ c, login, bot });
       }
       if (body.length < 100) break;
+      if (page === MAX_PAGES) capped = true;
     }
     // A human author counts only when it is the credential's own account.
     let viewer: string | null | undefined;
@@ -103,7 +105,12 @@ export async function fetchBotFindings(req: {
   } catch (err) {
     return skipWarning(String(err).slice(0, 160));
   }
-  return { findings };
+  return capped
+    ? {
+        findings,
+        warning: `read only the first ${MAX_PAGES * 100} review comments on PR #${req.number}; findings the bot posted beyond them may be raised again`,
+      }
+    : { findings };
 }
 
 /** The login the credential belongs to; null when it has none (an App

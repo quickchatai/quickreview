@@ -550,7 +550,7 @@ function shortcutMarkdown(title: string, lines: readonly string[]): string {
 }
 
 /** Why a re-review is a full one, in words. */
-function fallbackWords(reason: string): string {
+function fallbackWords(reason: string, detail?: string): string {
   switch (reason) {
     case "history-rewritten":
       return "the branch was rewritten since the last reviewed head";
@@ -559,8 +559,15 @@ function fallbackWords(reason: string): string {
     case "follow_up_full":
       return "follow-up reviews are off in this repo's config";
     default:
-      return `the change since the last review could not be trusted (${reason})`;
+      return `the change since the last review could not be trusted (${reason}${detail ? `: ${detail}` : ""})`;
   }
+}
+
+/** The lens agents a stage record's calls started. */
+export function lensesInStages(stages: {
+  calls?: Array<{ agents?: string[]; kind?: string }>;
+}): string[] {
+  return (stages.calls ?? []).filter((c) => c.kind === "lens").flatMap((c) => c.agents ?? []);
 }
 
 /** The lenses that started, from the run's stage record. */
@@ -569,11 +576,7 @@ function startedLenses(outDir: string): string[] {
     const stages = JSON.parse(readFileSync(join(outDir, "stages.json"), "utf8")) as {
       calls?: Array<{ agents?: string[]; kind?: string }>;
     };
-    return [
-      ...new Set(
-        (stages.calls ?? []).filter((c) => c.kind === "lens").flatMap((c) => c.agents ?? []),
-      ),
-    ];
+    return [...new Set(lensesInStages(stages))];
   } catch {
     return [];
   }
@@ -1322,7 +1325,7 @@ async function runPipeline(
     scope === "delta"
       ? `  delta since ${short(since!)}: ${previewData.files} file${previewData.files === 1 ? "" : "s"}, ${priceLines} changed line${priceLines === 1 ? "" : "s"}; ${priorCount} earlier finding${priorCount === 1 ? "" : "s"} to verify`
       : `  ${t.files.length} file${t.files.length === 1 ? "" : "s"}, ${t.lines} changed line${t.lines === 1 ? "" : "s"}` +
-        (fallback !== null ? ` — full review, not a delta: ${fallbackWords(fallback.reason)}` : ""),
+        (fallback !== null ? ` — full review, not a delta: ${fallbackWords(fallback.reason, fallback.detail)}` : ""),
     `  lenses: ${lenses.join(", ")}`,
     // The run's notice about its model: said here, once.
     ...(routed !== null ? modelLines(routed) : []),
