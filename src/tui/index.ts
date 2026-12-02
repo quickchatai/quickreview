@@ -233,16 +233,17 @@ export function buildTuiDriver(
       prep();
       app.tab = "digest";
       app.repaint();
-      // Page to the day through the tab's own [ / ] keys so content loads.
-      // files are date-named ASCENDING (parseDigestList sorts); back counts
-      // BACK from the newest file. An unlisted digest is a failed result —
-      // including when the listing itself has not happened or failed.
+      // A JUMP to the day: the store lands on it and reads that one digest —
+      // never a `[` per day crossed, each of which would start its own read
+      // over ssh. Files are date-named ASCENDING (parseDigestList sorts); back
+      // counts BACK from the newest file. An unlisted digest is a failed
+      // result — including when the listing itself has not happened or failed.
       const files = learning.store.digest.files ?? [];
       const i = files.findIndex((f) => f.startsWith(date));
       if (i < 0) throw new Error(`no digest for ${date}`);
       const target = files.length - 1 - i;
-      const delta = target - learning.store.digest.back;
-      for (let k = 0; k < Math.abs(delta); k++) app.pressKey(delta > 0 ? "[" : "]");
+      if (target !== learning.store.digest.back) learning.store.showDigest(target);
+      app.repaint();
     },
     memoryView: (opts) => {
       prep();
@@ -255,10 +256,26 @@ export function buildTuiDriver(
         // result, not a silent no-op.
         const ordered = memoryOrder(learning.store.entries, mem.filter);
         const i = ordered.findIndex((e) => e.day === opts.day);
-        if (i < 0)
+        if (i < 0) {
+          // "No entries that day" is a fact only from a read that saw
+          // everything: before the timeline has been read, or from a read a
+          // namespace did not answer, the day may well hold entries.
+          if (!learning.store.memLoaded) {
+            learning.store.ensureMemory(); // start the read the answer waits on
+            app.repaint();
+            throw new Error(
+              `memory has not been read yet — nothing to say about ${opts.day}; ask again once the memory tab has loaded`,
+            );
+          }
+          const gap = learning.store.memError ?? learning.store.memWarn;
+          if (gap !== undefined)
+            throw new Error(
+              `memory not fully readable — ${opts.day} may hold entries nobody could see: ${gap}`,
+            );
           throw new Error(
             `no memory entries on ${opts.day}${mem.filter ? ` under #${mem.filter}` : ""}`,
           );
+        }
         mem.sel = i;
         mem.selKey = entryKey(ordered[i]!);
       }
@@ -325,8 +342,14 @@ export function buildTuiDriver(
       app.tab = "deploy";
       app.repaint();
       if (action === "abort") {
-        if (!deployState.run) throw new Error("deploy_tab abort refused — no run in flight");
-        app.pressKey("x"); // kills a running run (closes a finished log otherwise)
+        // Only a RUNNING run is abortable. On a finished one the tab's `x`
+        // closes the result the operator is reading — and on a failed deploy
+        // acknowledges it, clearing its ceremony — none of which is an abort.
+        if (!deployState.run?.running)
+          throw new Error(
+            `deploy_tab abort refused — no run in flight${deployState.run ? " (the finished result stays on screen)" : ""}`,
+          );
+        app.pressKey("x"); // kills a running run
         return;
       }
       if (action === "deploy") {

@@ -637,15 +637,20 @@ export class App {
   }
 
   /** True while something other than the board owns the terminal or holds
-   * unsaved user input. Used to REFUSE a remote-driven action (index.ts), so
-   * it never fights the operator for the keyboard. The hot reload deliberately
-   * does NOT consult it — every build reloads (see reload.ts). */
+   * unsaved user input — or a modal (the quit prompt, the key map) is open,
+   * which takes the next key as its answer. Used to REFUSE a remote-driven
+   * action (index.ts), so it never fights the operator for the keyboard: a
+   * synthesized key would dismiss the modal instead of reaching the tab. The
+   * hot reload deliberately does NOT consult it — every build reloads (see
+   * reload.ts). */
   isBusy(): boolean {
     return (
       this.suspended ||
       this.view.inputBox !== undefined ||
       this.view.piFocus === true ||
-      this.sidebar?.focused === true
+      this.sidebar?.focused === true ||
+      this.view.confirmQuit === true ||
+      this.view.help
     );
   }
 
