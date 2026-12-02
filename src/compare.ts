@@ -193,12 +193,18 @@ export function readDryrunDir(dir: string): DryrunRecord[] {
 /** The would-be review for a PR: the last substantive create_review record it
  * produced. A mechanically authored COMMENT (`reviewPurpose`) is not the
  * round's review, so it is never the one compared. */
+/** Does this dry-run record belong to PR `pr`? The one definition: the record's
+ * own `pr`, else the PR in its API path. */
+export function recordForPr(r: DryrunRecord, pr: number): boolean {
+  return r.pr === pr || new RegExp(`/(pulls|issues)/${pr}(/|$)`).test(r.path);
+}
+
 export function sandboxReviewFrom(records: DryrunRecord[], pr: number): ReviewSnapshot | null {
   const reviews = records.filter(
     (r) =>
       r.kind === "create_review" &&
       r.reviewPurpose === undefined &&
-      (r.pr === pr || r.path.includes(`/pulls/${pr}/`)),
+      recordForPr(r, pr),
   );
   const last = reviews[reviews.length - 1];
   if (!last) return null;
