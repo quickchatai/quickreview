@@ -173,6 +173,19 @@ export function reviewedHeadRef(pr: number, sha: string): string {
   return `${reviewedHeadPrefix(pr)}${sha.slice(0, 12).toLowerCase()}`;
 }
 
+/** Whether `name` is a branch name git itself accepts (`git check-ref-format`),
+ * so the names a PR can target all are: only what could not be a ref, or could
+ * read as an option, is refused. */
+export function isPlainBranchName(name: string): boolean {
+  if (name.length === 0 || name.length > 255) return false;
+  if (name.startsWith("-") || name === "@") return false;
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u0020\u007f~^:?*[\\]/.test(name)) return false;
+  if (name.includes("..") || name.includes("@{") || name.includes("//")) return false;
+  if (name.endsWith("/") || name.endsWith(".")) return false;
+  return !name.split("/").some((part) => part.startsWith(".") || part.endsWith(".lock"));
+}
+
 /** The commits `git blame --porcelain` attributes lines to (each line's
  * header carries the full sha). */
 export function parseBlameShas(porcelain: string): Set<string> {
@@ -180,6 +193,17 @@ export function parseBlameShas(porcelain: string): Set<string> {
   for (const line of porcelain.split("\n")) {
     const m = /^([0-9a-f]{40}) \d+ \d+(?: \d+)?$/.exec(line);
     if (m) out.add(m[1]!);
+  }
+  return out;
+}
+
+/** `git blame --porcelain`'s attribution line by line: the final line number
+ * (in the blamed file) to the commit it is attributed to. */
+export function parseBlameLines(porcelain: string): Map<number, string> {
+  const out = new Map<number, string>();
+  for (const line of porcelain.split("\n")) {
+    const m = /^([0-9a-f]{40}) \d+ (\d+)(?: \d+)?$/.exec(line);
+    if (m) out.set(Number(m[2]), m[1]!);
   }
   return out;
 }
@@ -977,12 +1001,7 @@ export class WorktreeManager {
   }): Promise<PostMergeScan | null> {
     const mergedMs = Date.parse(q.mergedAt);
     if (!Number.isInteger(q.pr) || q.pr <= 0 || !Number.isFinite(mergedMs)) return null;
-    if (
-      !/^[A-Za-z0-9._/-]+$/.test(q.baseRef) ||
-      q.baseRef.startsWith("-") ||
-      q.baseRef.includes("..")
-    )
-      return null;
+    if (!isPlainBranchName(q.baseRef)) return null;
     const ref = this.baseRef(q.baseRef);
     const day = 86_400_000;
     try {
@@ -1115,11 +1134,13 @@ export class WorktreeManager {
               scan.unread = true;
               continue;
             }
-            const shas = parseBlameShas(blame.stdout);
-            if ([...shas].some((sha) => prCommits.has(sha))) {
-              lo = Math.min(lo, h.old_start);
-              hi = Math.max(hi, end);
-            }
+            // Only the lines blame gives to the PR: a hunk that also spans
+            // lines of other commits is not wholly the PR's.
+            for (const [n, sha] of parseBlameLines(blame.stdout))
+              if (n >= h.old_start && n <= end && prCommits.has(sha)) {
+                lo = Math.min(lo, n);
+                hi = Math.max(hi, n);
+              }
           }
           if (lo !== Infinity)
             scan.touches.push({

@@ -1423,6 +1423,58 @@ describe("postMergeTouches (the learner's recall source)", () => {
     expect(scan!.tip_at).toContain("2026-10-20");
   });
 
+  // MUTATION: attribute the whole hunk (`lo = h.old_start; hi = end`) once any
+  // line of it is blamed on the PR — the touch spans lines 10-12; this fails.
+  it("names only the lines blame gives to the PR when one hunk spans lines of other commits", async () => {
+    commitAt({ "app/a.py": lines(20, "base") }, "seed", "2026-09-01T10:00:00Z");
+    const a = lines(20, "base").split("\n");
+    a[9] = "pr line 10";
+    commitAt({ "app/a.py": a.join("\n") }, "Add the thing (#7)", "2026-09-10T12:00:00Z");
+    // one change rewrites lines 10-12: only 10 is the PR's, 11 and 12 are the seed's
+    a[9] = "fixed line 10";
+    a[10] = "fixed line 11";
+    a[11] = "fixed line 12";
+    const fix = commitAt({ "app/a.py": a.join("\n") }, "Rewrite (#9)", "2026-09-12T12:00:00Z");
+    const m = await fetched();
+    const scan = await m.postMergeTouches({
+      pr: 7,
+      baseRef: "master",
+      mergedAt: "2026-09-10T12:00:05Z",
+      windowDays: 14,
+    });
+    expect(scan!.touches).toMatchObject([{ commit: fix, path: "app/a.py", start: 10, end: 10 }]);
+  });
+
+  // MUTATION: restore the `[A-Za-z0-9._/-]` allowlist on baseRef — a branch such as
+  // `release+1@hotfix` (which round preparation fetched) reads as unknown; this fails.
+  it("reads a base branch whose name has characters beyond letters, digits and ._/-", async () => {
+    commitAt({ "app/a.py": lines(20, "base") }, "seed", "2026-09-01T10:00:00Z");
+    const a = lines(20, "base").split("\n");
+    a[9] = "pr line 10";
+    commitAt({ "app/a.py": a.join("\n") }, "Add the thing (#7)", "2026-09-10T12:00:00Z");
+    git(origin, "branch", "release+1@hotfix");
+    const m = mgr();
+    await m.ensureBaseClone();
+    git(
+      m.basePath,
+      "fetch",
+      "-q",
+      "origin",
+      "+refs/heads/release+1@hotfix:refs/remotes/origin/release+1@hotfix",
+    );
+    const scan = await m.postMergeTouches({
+      pr: 7,
+      baseRef: "release+1@hotfix",
+      mergedAt: "2026-09-10T12:00:05Z",
+      windowDays: 14,
+    });
+    expect(scan).not.toBeNull();
+    expect(scan!.shape).toBe("squash");
+    // names git refuses, or that could read as an option, stay refused
+    for (const bad of ["-x", "a..b", "a b", "a~1", "a:b", "x.lock", "a//b", "@{u}"])
+      expect(await m.postMergeTouches({ pr: 7, baseRef: bad, mergedAt: "2026-09-10T12:00:05Z", windowDays: 14 })).toBeNull();
+  });
+
   it("finds the later fix of a non-ASCII file's lines — git's quoted spelling never loses it", async () => {
     commitAt({ "app/café.py": lines(20, "base") }, "seed", "2026-09-01T10:00:00Z");
     const a = lines(20, "base").split("\n");
