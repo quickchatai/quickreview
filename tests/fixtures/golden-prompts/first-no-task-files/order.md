@@ -313,10 +313,11 @@ Its **DOUBTED** block — candidates it could not stand behind (`refuted`,
 **Group before you validate — one comment per root cause.** After step 3's
 merge-stage log and BEFORE dispatching `pass-validate`, call the
 `cluster_findings` tool ONCE with every surviving candidate from every lens:
-`{ id, path, line, title, body, lens, severity, fix_target }` (`fix_target`:
-the `path:line` or symbol a fix would change, when the lens names one). It
-returns candidate GROUPS — the same file within 10 lines, a shared named
-identifier, or the same fix target. Put its output verbatim in the
+`{ id, path, line, side, title, body, lens, severity, fix_target }` (`side`:
+the lens's `RIGHT`/`LEFT`; `fix_target`: the `path:line` or symbol a fix
+would change, when the lens names one). It returns candidate GROUPS — the
+same file within 10 lines on the same side, a shared named identifier, or
+the same fix target. Put its output verbatim in the
 validate task string under the heading `CANDIDATE GROUPS`; the validator
 judges each group as one unit and returns one finding per root cause.
 This supersedes step 3's one-row-per-site rule: a root cause found at
