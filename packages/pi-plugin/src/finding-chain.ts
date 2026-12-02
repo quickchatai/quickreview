@@ -64,7 +64,8 @@ function lensIdsOf(row: RoundFindingRow): string[] {
 
 /**
  * Which entry of the round `e` names in `raised_in_round` is `e` again? Only
- * an entry on the same path, sharing a lens, within `CONTINUATION_LINES`:
+ * an entry on the same path, sharing a lens, within `CONTINUATION_LINES` on
+ * the same side of the diff (`sameSite`):
  * the one carrying `e`'s key when it is such an entry, else the single
  * nearest such entry (a file-level line counts as the farthest near one). A
  * tie is nobody's: two findings a few lines apart in one file and one lens
@@ -89,14 +90,24 @@ export function predecessorOf(
   return nearest.length === 1 ? nearest[0]!.finding_key : null;
 }
 
+/** Is `r` anchored on the diff's LEFT side, where `line` numbers the base's
+ * lines? Anything else (the default, and a row recorded before the side was)
+ * numbers the reviewed head's. */
+const onLeft = (r: Pick<RoundFindingRow, "side">): boolean => r.side === "LEFT";
+
 /** Could `b` be `a` again? The same path, a shared lens, within
- * `CONTINUATION_LINES` (an entry without a line is near). The one eligibility
- * rule of predecessor ownership and of the weak next-round match; who wins
- * among the eligible is each caller's own rule. */
+ * `CONTINUATION_LINES` on the same side of the diff (an entry without a line
+ * is near). Line numbers on different sides count different files' lines —
+ * the base's and the head's — so two lines across sides are never near, however
+ * close their numbers. The one eligibility rule of predecessor ownership and of
+ * the weak next-round match; who wins among the eligible is each caller's own
+ * rule. */
 export function sameSite(a: RoundFindingRow, b: RoundFindingRow): boolean {
   if (!a.path || a.path !== b.path) return false;
-  if (a.line !== null && b.line !== null && Math.abs(a.line - b.line) > CONTINUATION_LINES)
-    return false;
+  if (a.line !== null && b.line !== null) {
+    if (onLeft(a) !== onLeft(b)) return false;
+    if (Math.abs(a.line - b.line) > CONTINUATION_LINES) return false;
+  }
   const ids = lensIdsOf(a);
   return lensIdsOf(b).some((id) => ids.includes(id));
 }
