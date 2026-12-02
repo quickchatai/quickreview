@@ -3,7 +3,7 @@
 // outbox job; the daemon retries it on a bounded schedule (state.db row),
 // reading the marker before every attempt and posting through the gate.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -732,5 +732,33 @@ it.each(["prepared-mismatch", "deferred-mismatch", "deferred-event"])(
     expect(createReview).not.toHaveBeenCalled();
     expect(deliver).not.toHaveBeenCalled();
     expect(store.postingRetry(key)).toBeUndefined();
+    expect(jobFile().status).toBe("pending");
+    expect(onExhausted).not.toHaveBeenCalled();
+
+    // Past the deferred retry's ceiling nothing could deliver it any more: it
+    // fails closed, loud, with the terminal proof the verdict watcher reads —
+    // never while another attempt holds the posting lock.
+    // MUTATION: leave a contradictory handoff pending past the deadline (drop
+    // handoffExpired) — the job stays pending for ever and this fails.
+    const receiptBefore = readFileSync(path, "utf8");
+    const lock = `${path}.lock`;
+    mkdirSync(lock);
+    writeFileSync(join(lock, "pid"), String(process.pid));
+    at(180);
+    await worker().tick();
+    expect(jobFile().status).toBe("pending");
+    rmSync(lock, { recursive: true });
+    await worker().tick();
+    expect(jobFile()).toMatchObject({
+      status: "failed",
+      exhausted_at: new Date(clock).toISOString(),
+    });
+    expect(onExhausted).toHaveBeenCalledTimes(1);
+    expect(onExhausted.mock.calls[0]![1]).toMatch(/handoff could not be confirmed/);
+    expect(readFileSync(path, "utf8")).toBe(receiptBefore);
+    await worker().tick();
+    expect(onExhausted).toHaveBeenCalledTimes(1);
+    expect(createReview).not.toHaveBeenCalled();
+    expect(deliver).not.toHaveBeenCalled();
   },
 );

@@ -627,7 +627,13 @@ export class PostingOutbox {
         );
         return true;
       }
-      if (!receiptMatchesJob(receipt, fresh) || !receipt) return false;
+      if (!receipt) return this.handoffUnproven(path, fresh, "its posting receipt cannot be read");
+      if (!receiptMatchesJob(receipt, fresh))
+        return this.handoffUnproven(
+          path,
+          fresh,
+          `its ${receipt.status} receipt contradicts the job`,
+        );
       if (receipt.status !== "prepared") return true;
       if (
         receipt.payload_sha256 !== fresh.payload_sha256 ||
@@ -635,7 +641,7 @@ export class PostingOutbox {
         receipt.intended_event !== fresh.intended_event ||
         receipt.actual_event !== fresh.payload.event
       )
-        return false;
+        return this.handoffUnproven(path, fresh, "its prepared receipt contradicts the job");
       writePostingFile(receiptPath, {
         ...receipt,
         status: "deferred",
@@ -646,6 +652,33 @@ export class PostingOutbox {
     } finally {
       rmSync(lock, { recursive: true, force: true });
     }
+  }
+  /**
+   * A deferred handoff whose receipt contradicts its job, or cannot be read,
+   * proves nothing and is never adopted. Past the deadline by which the
+   * deferred retry would have given up (its window's ceiling from
+   * `deferred_at`; without the retry, the ordinary delivery's window) nothing
+   * can deliver it any more, so it fails closed: the job `failed` with
+   * `exhausted_at`, the terminal proof the verdict watcher reads, and made
+   * loud. The receipt is left as it is. Under the posting lock; always false,
+   * the handoff being unconfirmed.
+   */
+  private handoffUnproven(path: string, j: PostingJob, why: string): false {
+    const d = this.deps.deferred;
+    const deadline = d
+      ? Date.parse(j.deferred_at ?? j.created_at) + d.windowMs * DEFERRED_READ_WINDOW_FACTOR
+      : this.deps.deliveryWindowMs !== undefined
+        ? Date.parse(j.created_at) + this.deps.deliveryWindowMs
+        : undefined;
+    if (deadline === undefined || this.now().getTime() < deadline) return false;
+    const detail = `the deferred handoff could not be confirmed by the retry deadline: ${why}`;
+    j.exhausted_at = this.now().toISOString();
+    this.fail(path, j, `deferred posting exhausted: ${detail}`);
+    if (d) {
+      d.ledger.settlePostingRetry(j.posting_key, "exhausted", detail, j.exhausted_at);
+      d.onExhausted(j, detail);
+    } else this.deps.onDeliveryExpired?.(j, detail);
+    return false;
   }
   private schedule(path: string, j: PostingJob, error: string, minimumMs = 0): void {
     j.last_error = error;
