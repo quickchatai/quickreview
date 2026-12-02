@@ -98,6 +98,8 @@ function rig(base = tmpdir()): Rig {
   for (const f of [
     "scripts/install-locator.sh",
     "scripts/install-wrapper.sh",
+    "scripts/launcher-common.sh",
+    "scripts/image-from-package.mjs",
     "scripts/qcr-host.sh",
     "config.example.toml",
     "docker/vm/tmux.conf",

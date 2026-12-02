@@ -42,10 +42,13 @@ describe("scripts/companion-e2e.sh", () => {
 
   // The two launchers each define the login group; the entrypoint's default
   // is the third copy (tests/entrypoint.test.ts), so the scripts must agree.
-  it("action.sh and qcr-host.sh use the same login group id", () => {
+  it("action.sh (through launcher-common.sh) and qcr-host.sh use the same login group id", () => {
     const gid = (f: string) =>
       /^LOGIN_GID=(\d+)$/m.exec(readFileSync(join(root, "scripts", f), "utf8"))?.[1];
-    expect(gid("action.sh")).toBeDefined();
-    expect(gid("action.sh")).toBe(gid("qcr-host.sh"));
+    expect(readFileSync(join(root, "scripts", "action.sh"), "utf8")).toContain(
+      '. "$SELF_DIR/launcher-common.sh"',
+    );
+    expect(gid("launcher-common.sh")).toBeDefined();
+    expect(gid("launcher-common.sh")).toBe(gid("qcr-host.sh"));
   });
 });

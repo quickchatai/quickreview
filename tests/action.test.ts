@@ -805,7 +805,7 @@ describe("scripts/action.sh run — the docker run line", () => {
         "bash",
         [
           "-c",
-          `set -euo pipefail; source <(sed '/^case "\${1:-}" in$/,$d' "${SCRIPT}"); assert_argv "$@"`,
+          `set -euo pipefail; source <(sed -e '/^case "\${1:-}" in$/,$d' -e 's|^SELF_DIR=.*|SELF_DIR="${dirname(SCRIPT)}"|' "${SCRIPT}"); assert_argv "$@"`,
           "x",
           TOKEN,
           "IMG:1",

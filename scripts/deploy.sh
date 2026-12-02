@@ -499,7 +499,7 @@ fi
 
 check_pin "pi" \
   'config.toml   [pi] version' "$CFG_PI" \
-  'group_vars    pi_version' "$GV_PI" \
+  'group_vars    pi_version  ' "$GV_PI" \
   "pi version"
 
 # 2b. the OpenViking pins must agree too. Same discipline as pi: the
