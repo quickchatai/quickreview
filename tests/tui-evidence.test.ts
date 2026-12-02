@@ -125,10 +125,11 @@ describe("evidence argv", () => {
     const argv = manifestArgv(CFG, "state/pi-sessions", 5306, 2);
     expect(argv.slice(0, 5)).toEqual(["sudo", "docker", "exec", "quickreview-sandbox", "sh"]);
     const script = argv[argv.length - 1]!;
-    // "newest JSONL in the session dir" and "verdict/ OR verdict/processed/"
+    // "the JSONL the worker resumes" and "verdict/ OR verdict/processed/"
     // are facts only the VM has; guessing either one client-side produces a
-    // copier that works until the watcher moves a file.
-    expect(script).toContain(`ls -1t "$r/state/pi-sessions/pr-5306"/*.jsonl`);
+    // copier that works until the watcher moves a file. (The pick itself is
+    // run under a real shell in archive-evidence-shell.test.ts.)
+    expect(script).toContain(`t=$(find "$r/state/pi-sessions/pr-5306" -type f -name '*.jsonl'`);
     expect(script).toContain(`$r/verdict/pr-5306-round-2.json`);
     expect(script).toContain(`verdict/processed/*pr-5306-round-2.json`);
     // A trailing `[ -f … ] && echo` that finds nothing exits non-zero and would
@@ -1382,9 +1383,9 @@ describe("the archive fallback", () => {
   it("the listing falls back to the newest archived transcript, never a legacy copy, and names the manifest", () => {
     const script = manifestArgv(CFG, "state/pi-sessions", PR, 1).at(-1)!;
     // Live first; only with no live JSONL, the archive.
-    expect(script).toContain(`t=$(ls -1t "$r/state/pi-sessions/pr-${PR}"/*.jsonl`);
+    expect(script).toContain(`t=$(find "$r/state/pi-sessions/pr-${PR}" -type f -name '*.jsonl'`);
     expect(script).toContain(
-      `[ -z "$t" ] && t=$(ls -1t "$r/archive/pr-${PR}/transcripts"/*.gz 2>/dev/null | grep -v '/session-at-close-' | head -1)`,
+      `[ -z "$t" ] && t=$(find "$r/archive/pr-${PR}/transcripts" -type f -name '*.gz' ! -name 'session-at-close-*'`,
     );
     expect(script).toContain(
       `[ -f "$r/archive/pr-${PR}/manifest.json" ] && echo "archive-manifest $r/archive/pr-${PR}/manifest.json"`,
@@ -1514,6 +1515,26 @@ describe("the archive fallback", () => {
     expect(archivedRole(m, "verdict", 54, 1, "state/pi-sessions")).toBeNull();
     expect(archivedRole(m, "ledger", PR, 1, "state/pi-sessions")).toBeNull();
     expect(parseArchiveManifest('{"format":2,"passes":[],"entries":[]}')).toBeNull();
+  });
+
+  it("archivedRole: of two transcripts archived with one mtime, the greater file name — the live listing's rule", () => {
+    const a = archiveManifest.entries[0]!;
+    const tie = {
+      ...a,
+      source: `state/pi-sessions/pr-${PR}/nested/2026-10-03T10-00-00_c.jsonl`,
+      archive: "transcripts/nested/2026-10-03T10-00-00_c.jsonl.gz",
+      ino: 9,
+    };
+    for (const entries of [
+      [a, tie],
+      [tie, a],
+    ]) {
+      const m = parseArchiveManifest(JSON.stringify({ ...archiveManifest, entries }))!;
+      expect(archivedRole(m, "transcript", PR, 1, "state/pi-sessions")).toEqual({
+        pointer: `archive/pr-${PR}/transcripts/nested/2026-10-03T10-00-00_c.jsonl.gz`,
+        path: `state/pi-sessions/pr-${PR}/nested/2026-10-03T10-00-00_c.jsonl`,
+      });
+    }
   });
 
   it("archivedRole: a legacy session-at-close copy is never the round's transcript — even the newest, wherever its source says it was", () => {

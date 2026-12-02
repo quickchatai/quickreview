@@ -35,7 +35,7 @@
 // role whose file sits only inside a bundle is recorded as `archived`
 // with its pointer — the bundle and the path in it — never as `missing`.
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { TUI_DEFAULTS, type TuiConfig } from "../config.js";
 import type { StatusSnapshot } from "../state.js";
 import {
@@ -153,14 +153,18 @@ export function completedRoundDirs(prDir: string): string[] {
  * Locate a round's artefacts on the VM in ONE call, printing `role<space>path`
  * for each that exists.
  *
- * Resolution is done remotely on purpose: the transcript is "the newest JSONL in
- * the session dir" and the verdict may be either still in `verdict/` or already
- * moved to `verdict/processed/<ts>-…` by the watcher. Guessing either one
- * client-side would produce a copier that works until the daemon moves a file.
+ * Resolution is done remotely on purpose: the transcript is the JSONL the
+ * worker resumes — `newestSessionFile`'s rule (src/sessionjsonl.ts): the
+ * newest `*.jsonl` anywhere under the PR's session dir, a tie going to the
+ * greater file name — and the verdict may be either still in `verdict/` or
+ * already moved to `verdict/processed/<ts>-…` by the watcher. Guessing either
+ * one client-side would produce a copier that works until the daemon moves a
+ * file.
  *
- * The archive fallback: with no live transcript, the newest archived
- * one — `archive/pr-<n>/transcripts/*.gz`, whose mtime the archiver keeps at
- * the original's; never a `session-at-close-*` legacy copy. And when the PR
+ * The archive fallback: with no live transcript, the newest archived one by
+ * the same rule — under `archive/pr-<n>/transcripts/`, whose mtimes the
+ * archiver keeps at the originals'; never a `session-at-close-*` legacy
+ * copy. And when the PR
  * has an archive manifest it is listed (`archive-manifest <path>`), so a role
  * found nowhere live can be looked up in it instead of read as missing.
  *
@@ -183,8 +187,8 @@ export function manifestArgv(
   const script = [
     `r="${root}"`,
     `[ -d "$r/state" ] || { echo "no state/ under the sandbox root $r" >&2; exit 3; }`,
-    `t=$(ls -1t "$r/${sessionDir}/pr-${pr}"/*.jsonl 2>/dev/null | head -1)`,
-    `[ -z "$t" ] && t=$(ls -1t "$r/archive/pr-${pr}/transcripts"/*.gz 2>/dev/null | grep -v '/session-at-close-' | head -1)`,
+    `t=$(${newestUnder(`$r/${sessionDir}/pr-${pr}`, `-name '*.jsonl'`)})`,
+    `[ -z "$t" ] && t=$(${newestUnder(`$r/archive/pr-${pr}/transcripts`, `-name '*.gz' ! -name 'session-at-close-*'`)})`,
     `[ -n "$t" ] && echo "transcript $t"`,
     `[ -f "$r/${ledgerSource(pr)}" ] && echo "ledger $r/${ledgerSource(pr)}"`,
     `[ -f "$r/${promptSource(pr, round)}" ] && echo "prompt $r/${promptSource(pr, round)}"`,
@@ -194,6 +198,14 @@ export function manifestArgv(
     `exit 0`,
   ].join("\n");
   return dockerShArgv(cfg, script);
+}
+
+/** A shell pipeline printing the newest regular file at any depth under `dir`
+ * that the find predicates `filter` admit, a tie in mtime going to the
+ * greater file name: `newestSessionFile`'s rule, run on the VM (GNU find and
+ * sort — the image is Debian). Prints nothing when there is none. */
+function newestUnder(dir: string, filter: string): string {
+  return `find "${dir}" -type f ${filter} -printf '%T@ %f %p\\n' 2>/dev/null | LC_ALL=C sort -k1,1gr -k2,2r | head -1 | cut -d' ' -f3-`;
 }
 
 /** The listing line naming the PR's archive manifest. */
@@ -312,9 +324,16 @@ export function archivedRole(
         );
     }
   };
+  // Newest wins, a tie to the greater file name — the live listing's rule.
   let best: SettledRecord | null = null;
   for (const r of settledIndex(manifest).values())
-    if (match(r) && (!best || r.mtime_ms > best.mtime_ms)) best = r;
+    if (
+      match(r) &&
+      (!best ||
+        r.mtime_ms > best.mtime_ms ||
+        (r.mtime_ms === best.mtime_ms && basename(r.source) > basename(best.source)))
+    )
+      best = r;
   return best ? { pointer: `archive/pr-${pr}/${best.archive}`, path: best.source } : null;
 }
 

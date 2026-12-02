@@ -1,10 +1,11 @@
-// The evidence copier's archive fallback, run for real
-// (acceptance 5): the listing and fetch scripts the copier sends to the VM run
-// under `sh` here, against a PR the real archiver archived — so `ls -1t` on
-// the archived gzips (their mtimes kept at the originals'), the `grep -v` that
-// skips a legacy session-at-close copy, and `zcat -t && zcat | head -c` are
-// all exercised, not just their argv. Only the `qcr why` answer is faked (it
-// would need the container's node and state.db).
+// The evidence copier's listings, run for real (acceptance 5): the listing
+// and fetch scripts the copier sends to the VM run under `sh` here — against
+// a PR the real archiver archived (the newest-file pick over the archived
+// gzips, their mtimes kept at the originals'; the exclusion of a legacy
+// session-at-close copy; `zcat -t && zcat | head -c`), and against a live
+// sandbox root (the root check, the transcript the worker resumes, the
+// round's order). Only the `qcr why` answer is faked (it would need the
+// container's node and state.db).
 import { execFile } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -19,6 +20,7 @@ import {
   fetchArgv,
   type WhyRound,
 } from "../src/tui/evidence.js";
+import { newestSessionFile } from "../src/sessionjsonl.js";
 import { SshDigestFetcher } from "../src/tui/digesttab.js";
 import type { RemoteResult, SshRunner } from "../src/tui/remote.js";
 import { onArchiver, prFixture, put, type PrFixture } from "./helpers/archive-pr.js";
@@ -116,11 +118,12 @@ describe("the archive fallback, run under a real shell", () => {
     expect(report.failures).toEqual([]);
     expect(report.copied).toEqual([`evidence: pr-${f.pr} round 1 copied (2 files, 2 archived)`]);
     const rd = store.roundDir(f.pr, 1);
-    // The newest top-level transcript (b), decompressed byte for byte — not
-    // the newer-dated legacy copy, and not the nested one the live glob would
-    // not have read either.
-    const b = f.transcripts[1]!;
-    expect(readFileSync(join(rd, "session.jsonl")).equals(f.bytes.get(b)!)).toBe(true);
+    // The newest transcript anywhere under the PR's session dir — the nested
+    // one (c), as the worker's newestSessionFile would have resumed it —
+    // decompressed byte for byte; not the newer-dated legacy copy.
+    const c = f.transcripts[2]!;
+    expect(c).toContain("/nested/");
+    expect(readFileSync(join(rd, "session.jsonl")).equals(f.bytes.get(c)!)).toBe(true);
     const m = JSON.parse(readFileSync(join(rd, MANIFEST_NAME), "utf8"));
     expect(m.files).toEqual(
       expect.arrayContaining([
@@ -132,7 +135,8 @@ describe("the archive fallback, run under a real shell", () => {
             "archive",
             `pr-${f.pr}`,
             "transcripts",
-            `${b.split("/").pop()}.gz`,
+            "nested",
+            `${c.split("/").pop()}.gz`,
           ),
         }),
         expect.objectContaining({ role: "ledger", from: "live" }),
@@ -297,6 +301,38 @@ describe("the live listing, run under a real shell", () => {
       // the PR's current ledger is skipped, the round's own order is not.
       expect(m.skipped_stale).toEqual(firstSeen.startsWith("2026-10-21T13") ? ["ledger"] : []);
     }
+  });
+
+  // The transcript is the file the worker resumes (`newestSessionFile`,
+  // src/sessionjsonl.ts): the newest JSONL anywhere under the PR's session
+  // dir, a tie going to the greater file name — not the newest top-level one.
+  it("the transcript is the JSONL the worker resumes: newest anywhere under the session dir, a tie to the greater name", async () => {
+    const root = liveRoot();
+    const sdir = join(root, `state/pi-sessions/pr-${LIVE_PR}`);
+    const t = Date.parse("2026-10-21T10:00:00.000Z");
+    put(root, `state/pi-sessions/pr-${LIVE_PR}/2026-10-21T09-00-00_a.jsonl`, "TOP\n", t);
+    put(
+      root,
+      `state/pi-sessions/pr-${LIVE_PR}/nested/2026-10-21T08-00-00_c.jsonl`,
+      "NESTED\n",
+      t + 60_000,
+    );
+    const { ssh } = localShell();
+    const copy = async (): Promise<string> => {
+      const dir = mkdtempSync(join(tmpdir(), "qcr-evidence-store-"));
+      dirs.push(dir);
+      const store = new EvidenceStore(dir);
+      const report = await liveCopier(root, store, ssh).sweep(liveSnap);
+      expect(report.failures).toEqual([]);
+      const m = JSON.parse(readFileSync(join(store.roundDir(LIVE_PR, 1), MANIFEST_NAME), "utf8"));
+      return m.files.find((f: { role: string }) => f.role === "transcript").remote_path;
+    };
+    expect(await copy()).toBe(newestSessionFile(sdir));
+    expect(await copy()).toBe(join(sdir, "nested/2026-10-21T08-00-00_c.jsonl"));
+    // Same mtime: the greater name wins, wherever it sits.
+    put(root, `state/pi-sessions/pr-${LIVE_PR}/2026-10-21T09-30-00_d.jsonl`, "TIE\n", t + 60_000);
+    expect(await copy()).toBe(newestSessionFile(sdir));
+    expect(await copy()).toBe(join(sdir, "2026-10-21T09-30-00_d.jsonl"));
   });
 
   // The digest tab's listing makes the same distinction: a digest/ dir not
