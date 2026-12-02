@@ -29,21 +29,21 @@ vi.mock("node:fs", async (importOriginal) => {
   };
   return {
     ...fs,
-    rmSync(p: string, o?: Parameters<typeof fs.rmSync>[1]) {
-      if (underLocks(p)) once("beforeLockRemoval");
-      return fs.rmSync(p, o);
+    rmSync(...a: Parameters<typeof fs.rmSync>) {
+      if (underLocks(a[0])) once("beforeLockRemoval");
+      return fs.rmSync(...a);
     },
-    unlinkSync(p: string) {
-      if (underLocks(p)) once("beforeLockRemoval");
-      return fs.unlinkSync(p);
+    unlinkSync(...a: Parameters<typeof fs.unlinkSync>) {
+      if (underLocks(a[0])) once("beforeLockRemoval");
+      return fs.unlinkSync(...a);
     },
-    rmdirSync(p: string, o?: Parameters<typeof fs.rmdirSync>[1]) {
-      if (underLocks(p)) once("beforeLockRemoval");
-      return fs.rmdirSync(p, o);
+    rmdirSync(...a: Parameters<typeof fs.rmdirSync>) {
+      if (underLocks(a[0])) once("beforeLockRemoval");
+      return fs.rmdirSync(...a);
     },
-    writeFileSync(p: string, d: string, o?: Parameters<typeof fs.writeFileSync>[2]) {
-      if (typeof p === "string" && p.endsWith(`${sep}stopped.json`)) once("beforeStopMark");
-      return fs.writeFileSync(p, d, o);
+    writeFileSync(...a: Parameters<typeof fs.writeFileSync>) {
+      if (typeof a[0] === "string" && a[0].endsWith(`${sep}stopped.json`)) once("beforeStopMark");
+      return fs.writeFileSync(...a);
     },
   };
 });
