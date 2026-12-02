@@ -350,20 +350,38 @@ describe("tmuxSocketRunner: docker exec argv, run on the shared socket", () => {
     expect(res).toEqual(FAIL);
   });
 
+  // A probe by an EARLIER client proves nothing about the moment the command
+  // runs: a companion that stops in between lets the command birth a server
+  // here, in the TUI container. `-N` makes the command itself refuse.
+  // MUTATION: drop the "-N" tmuxSocketRunner puts on a server-starting
+  // command — this fails.
   it.each(["new-session", "new", "start-server"])(
-    "%s runs only after a server proved it is answering, so no server is born here",
+    "%s carries -N itself, so no server is born here even if the companion stops mid-call",
     async (word) => {
-      const down = rig((argv) => (argv.includes("show-options") ? FAIL : OK));
+      const down = rig(() => FAIL);
       const res = await down.runner(["exec", "qcr-companion", "tmux", word, "-d", "-s", "x", "pi"]);
       expect(res.ok).toBe(false);
       expect(res.stderr).toMatch(/tmux server is not up/);
-      expect(down.ran.map((a) => a[2])).toEqual(["show-options"]);
+      expect(res.stderr).toContain("no server running");
+      expect(down.ran).toEqual([
+        ["-N", "-S", "/run/qcr-tmux/c.sock", word, "-d", "-s", "x", "pi"],
+      ]);
 
       const up = rig();
       await up.runner(["exec", "qcr-companion", "tmux", word, "-d", "-s", "x", "pi"]);
-      expect(up.ran.map((a) => a[2])).toEqual(["show-options", word]);
+      expect(up.ran).toEqual([["-N", "-S", "/run/qcr-tmux/c.sock", word, "-d", "-s", "x", "pi"]]);
+      // …and a -S the caller chose keeps the guard too.
+      const chosen = rig();
+      await chosen.runner(["exec", "qcr-companion", "tmux", "-S", "/run/qcr-tmux/c.sock", word]);
+      expect(chosen.ran).toEqual([["-N", "-S", "/run/qcr-tmux/c.sock", word]]);
     },
   );
+
+  it("passes on a server-starting command's other failures as tmux said them", async () => {
+    const dup: DockerResult = { ok: false, stdout: "", stderr: "duplicate session: x", code: 1 };
+    const { runner } = rig(() => dup);
+    expect(await runner(["exec", "qcr-companion", "tmux", "new-session", "-s", "x"])).toEqual(dup);
+  });
 
   it("does not probe for a command that cannot start a server", async () => {
     const { runner, ran } = rig();
