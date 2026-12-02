@@ -135,6 +135,10 @@ export type Interpretation =
        * state-machine request (src/staterequest.ts) rides the same
        * interpretation, with its own label and command. */
       review?: "state-machines";
+      /** The payload itself says the PR is open now. A request on a PR this
+       * store still holds closed (a reopen the poll has not observed) is then
+       * heard as a reopen, not dropped with the delivery. */
+      open?: true;
     }
   /** The `[security] label` came off the PR: a request standing on the label
    * alone is withdrawn, so putting it back asks again (src/securityrequest.ts
@@ -276,6 +280,12 @@ function interpretPullRequest(
   if (isBotUser(pr.user, deps.botLogin))
     return { kind: "ignored", reason: "bot-authored PR", pr: meta.number };
 
+  // A request on a PR the payload itself says is closed asks for no review: for
+  // a PR not tracked here nothing would hold it back (the lifecycle's closed
+  // state exists only on a tracked row), so it would be queued as new work.
+  if ((action === "labeled" || action === "review_requested") && pr.state === "closed")
+    return { kind: "ignored", reason: "review request on a closed PR", pr: meta.number };
+
   switch (action) {
     case "labeled": {
       const name = payload?.label?.name;
@@ -291,6 +301,7 @@ function interpretPullRequest(
           by: payload?.sender?.login ?? "",
           source: "label",
           meta,
+          ...(pr.state === "open" ? { open: true as const } : {}),
         };
       }
       if (deps.stateLabel && name === deps.stateLabel)
@@ -301,6 +312,7 @@ function interpretPullRequest(
           by: payload?.sender?.login ?? "",
           source: "label",
           meta,
+          ...(pr.state === "open" ? { open: true as const } : {}),
         };
       return { kind: "ignored", reason: `non-trigger label: ${name}`, pr: meta.number };
     }
@@ -501,6 +513,7 @@ function interpretIssueComment(
       by: comment.user?.login ?? "",
       source: "comment",
       comment_id: comment.id,
+      ...(issue.state === "open" ? { open: true as const } : {}),
     };
   }
 
@@ -524,6 +537,7 @@ function interpretIssueComment(
       by: comment.user?.login ?? "",
       source: "comment",
       comment_id: comment.id,
+      ...(issue.state === "open" ? { open: true as const } : {}),
     };
   }
 
@@ -821,6 +835,16 @@ export function resumeWebhookDeliveries(
             root > 0
           ) {
             const known = deps.store.botCommentPr(root, "review_comment");
+            // A reply on a PR this store holds closed is ignored whoever wrote
+            // the root (`author_reply`, below), so a root that is missing is
+            // not worth another read: the delivery is done, not retried.
+            if (known === undefined && deps.store.getPr(pr)?.state === "closed") {
+              deps.store.logEvent("author_reply_ignored_closed", pr, {
+                comment_id: payload?.comment?.id ?? null,
+              });
+              deps.store.completeWebhookDelivery(row.guid);
+              continue;
+            }
             if (known === undefined) {
               if (!deps.listReviewCommentsFull) throw new Error("inline root read unavailable");
               const comments = await deps.listReviewCommentsFull(pr);
@@ -1115,8 +1139,16 @@ export async function applyInterpretation(
       // (src/securityrequest.ts). A request that already stands changes
       // nothing and is not acknowledged twice — except a comment taking over
       // a label request, which now stands on its word and is acknowledged.
-      const outcome = local(() =>
-        applySecurityRequest(
+      const outcome = local(() => {
+        // The delivery says the PR is open and the row says closed: the reopen
+        // reached us through this request before the poll saw it. GitHub wins,
+        // as the poll's own correction would; otherwise the request is dropped
+        // as "closed" and its delivery completes with the command unheard.
+        if (i.open && store.getPr(i.pr)?.state === "closed") {
+          store.logEvent("pr_reopened_by_request", i.pr, { by: i.by, source: i.source });
+          applyEventFor(store, i.pr, { type: "reopened" }, i.meta ?? {}, opts);
+        }
+        return applySecurityRequest(
           store,
           {
             pr: i.pr,
@@ -1126,8 +1158,8 @@ export async function applyInterpretation(
           },
           { botLogin: opts.botLogin, ...(i.meta ? { meta: i.meta } : {}) },
           i.review === "state-machines" ? STATE_REQUEST_KIND : SECURITY_REQUEST_KIND,
-        ),
-      );
+        );
+      });
       if (!outcome.fresh) {
         if (outcome.reason === "upgraded" && i.source === "comment") await deps.onSecurityAck?.(i);
         return;

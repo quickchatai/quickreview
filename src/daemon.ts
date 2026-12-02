@@ -525,11 +525,18 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
     kind: ReviewRequestKind = SECURITY_REQUEST,
   ): Promise<void> => {
     if (!gh.createIssueComment) return;
-    await gh.createIssueComment(
+    const result = await gh.createIssueComment(
       pr,
       securityAckBody(by, kind),
       `acknowledge the ${kind.commandName} review requested on #${pr}`,
     );
+    // A failed GitHub read inside the posting guard sent nothing, and the
+    // request records fresh only once: the webhook delivery stays owed (its
+    // retry replays that answer) rather than ending with no acknowledgement.
+    if (result.blocked === "pr-unreadable")
+      throw new Error(
+        `#${pr}: the ${kind.commandName} acknowledgement could not be sent: PR unreadable`,
+      );
   };
 
   // The daemon measures its own event loop and the container's CPU
@@ -820,8 +827,12 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
         ...(deps.feedbackMemoryOffNote !== undefined
           ? { feedbackMemoryOffNote: deps.feedbackMemoryOffNote }
           : {}),
-        onPrTouched: async () => {
-          await pump();
+        // The row is queued durably; the pump is a kick, not part of the
+        // delivery. Awaited here, one slow dispatch would hold every later
+        // delivery of the inbox behind it, a close among them, which dispatch's
+        // own closed-PR checks read from the store.
+        onPrTouched: () => {
+          void pump();
         },
         onAuthorPrComment: async (comment) => {
           await prConversation.accept(comment);

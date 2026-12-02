@@ -363,6 +363,37 @@ describe("a request is new evidence, served once", () => {
     );
     expect(store.reviewRequest(42, "security")).toBeUndefined();
   });
+  // MUTATION: drop the `i.open` reopen in applyInterpretation's security_requested
+  // case (src/webhook.ts) — the command meets the stale closed row and is lost.
+  it("a command on a PR GitHub says is open is heard though the row still says closed", async () => {
+    const store = new StateStore(":memory:");
+    tracked(store, 42, "closed");
+    const ack = vi.fn();
+    const touched = vi.fn();
+    const open = commentPayload(`${MENTION} security`, "COLLABORATOR");
+    const i = interpretEvent(
+      "issue_comment",
+      "created",
+      { ...open, issue: { ...open.issue, state: "open" } },
+      interpretDeps(),
+    );
+    await applyInterpretation({ cfg, store, onSecurityAck: ack, onPrTouched: touched }, i);
+    expect(store.getPr(42)?.state).toBe("queued");
+    expect(store.reviewRequest(42, "security")).toMatchObject({ requested_by: "maya-dev" });
+    expect(ack).toHaveBeenCalledOnce();
+    // A payload that says closed (or says nothing) still changes nothing.
+    tracked(store, 43, "closed");
+    const shut = interpretEvent(
+      "issue_comment",
+      "created",
+      { ...open, issue: { number: 43, pull_request: {}, state: "closed" } },
+      interpretDeps(),
+    );
+    await applyInterpretation({ cfg, store, onSecurityAck: ack }, shut);
+    expect(store.getPr(43)?.state).toBe("closed");
+    expect(store.reviewRequest(43, "security")).toBeUndefined();
+  });
+
   // MUTATION: drop the security branch of interpretPullRequest's `unlabeled`
   // (or the `security_withdrawn` case of applyInterpretation) — this fails:
   // the old served row stands, and the label put back asks for nothing.
