@@ -27,7 +27,6 @@
 !docker-compose.yml
 !docker/tunnel
 !tests/fixtures/seed-manifest.json
-!tests/fixtures/regression-cases.json
 !deploy/reviewer/AGENTS.override.md
 **/node_modules
 **/.git

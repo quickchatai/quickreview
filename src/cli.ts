@@ -1118,7 +1118,6 @@ export async function cmdRegression(rest: string[], json: boolean): Promise<numb
     runRegressionCli,
     ScratchReplay,
   } = await import("./replay.js");
-  const { DEFAULT_CASE_SET } = await import("./regression.js");
   const root = sandboxRoot();
   // The replay plans rounds with `buildPassPlan`, so it must see the
   // profile's overlays exactly as the daemon does (wire.ts buildParts, the
@@ -1130,9 +1129,9 @@ export async function cmdRegression(rest: string[], json: boolean): Promise<numb
   const gate = recordOnlyGate(join(stateDir(), "dryrun"), "qcr regression");
   const scratchRoot = join(stateDir(), "regression");
   return runRegressionCli(args, {
-    loadCaseSet: (p) => readCaseSet(p ?? join(root, DEFAULT_CASE_SET)),
+    loadCaseSet: readCaseSet,
     gate,
-    makeReplay: async (g) => {
+    makeReplay: async (g, log) => {
       const io = await nodeReplayIo({ cfg, sandboxRoot: root, scratchRoot });
       return new ScratchReplay({
         gate: g,
@@ -1141,7 +1140,7 @@ export async function cmdRegression(rest: string[], json: boolean): Promise<numb
         scratchRoot,
         io,
         ...(args.clonePath !== undefined ? { baseClone: args.clonePath } : {}),
-        log: (l) => console.log(l),
+        log,
       }).replay;
     },
     reportPath: (ranAt) => regressionReportPath(root, stateDir(), ranAt),
@@ -1150,6 +1149,7 @@ export async function cmdRegression(rest: string[], json: boolean): Promise<numb
       writeFileSync(p, body);
     },
     log: (line) => console.log(line),
+    logErr: (line) => process.stderr.write(`${line}\n`),
   });
 }
 
@@ -2352,7 +2352,7 @@ export async function main(rawArgv: string[]): Promise<void> {
       console.log(
         "usage: qcr <version|model [use <provider[/model]>|reset]|config check [--config-home <dir>]|home|setup [validate [<profile>]|commit]|status|spend|today|why <n>|metrics [--pr <n>]|events|takeover <n>|debug-round <n>|release <n>|tui [pr|overseer]|drain <on [--hold]|off>|pause-pr <pr> [--reason <text>]|resume-pr <pr>|review-now <pr> [--security]|github-token sync [--gh <path>] [--secrets-dir <dir>]|message <pr> [--may-post] <text...>|archive <status [--plan]|run|restore <pr>|extract <pr> --to <dir>>|install <where|migrate>|" +
           "companion <up|down|status|rebuild>|review [start|status|stop|branch|--uncommitted|--diff FILE|-|<PR number|URL>] [--repo OWNER/NAME] [--base REF] [--preview] [--key K] [--limit USD] [--model PROVIDER/MODEL] [--security] [--json]|live [RUN_ID|DIR] [--lens ID] [--round N] [--follow] [--json]|open [RUN_ID|DIR|FILE.jsonl|scan[:RUN]|pr N [--round R]] [--lens ID] [--write] [--print]|scan <preview|start|status|stop|findings|matches|match|suggestions|stage2 propose|stage2 start|threat-model propose|threat-model start|dismiss|units show|units propose|units adjust|units save|login|doctor|rebuild> [--model PROVIDER/MODEL]|memory reembed [--user <name>]|memory relayout [--plan|--apply]|backfill [--dry-run] [--limit <n>]|history <digest|pull>|outcomes [--days <n>] [--capture [--read-github]]|lessons [mine|shadow-report [--days <n>]|off|on|suppress <id>|unsuppress <id>]|checklist|compare <pr...>|" +
-          "regression [--set <path>] [--clone <path>] [--change <name>] [--limit <n>] [--out <path>]>",
+          "regression --set <path> [--clone <path>] [--change <name>] [--limit <n>] [--out <path>]>",
       );
       // A bare `qcr` (or an explicit help) is a usage request; anything else
       // here is an unknown command, which must not look like success.
