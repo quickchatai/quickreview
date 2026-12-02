@@ -66,8 +66,17 @@ case "$cmd" in
         submitting|menu) log picked; echo picked > "$D/state";;
       esac
     fi;;
-  attach) log attach; exit "\${ATTACH_RC:-0}";;
-  kill-session) log kill;;
+  attach)
+    log attach
+    # DETACH=n: the first n attaches end in a detach (Ctrl-b d), pi still
+    # running; then pi quits while attached and its session ends.
+    # REATTACH_RC: what an attach after the first exits with.
+    n=$(($(cat "$D/attaches" 2>/dev/null || echo 0) + 1)); echo $n > "$D/attaches"
+    rc="\${ATTACH_RC:-0}"; [ "$n" -gt 1 ] && rc="\${REATTACH_RC:-$rc}"
+    [ "$rc" = 0 ] || exit "$rc"
+    if [ "$n" -le "\${DETACH:-0}" ]; then log detached; else echo dead > "$D/state"; log quit; fi
+    exit 0;;
+  kill-session) log kill; echo dead > "$D/state";;
 esac
 `;
 
@@ -77,7 +86,7 @@ async function runLogin(
   provider: string | undefined,
   menu: string,
   env: Record<string, string> = {},
-): Promise<{ log: string[]; captures: number; code: number }> {
+): Promise<{ log: string[]; captures: number; code: number; ended: boolean }> {
   // Each run removes its own scratch dir: the cases run concurrently, so an
   // afterEach sweep would pull a sibling's fake tmux from under it.
   const dir = mkdtempSync(join(tmpdir(), "qcr-pilogin-"));
@@ -97,7 +106,10 @@ async function runLogin(
     }
     const lines = (f: string): string[] =>
       readFileSync(join(dir, f), "utf8").split("\n").filter(Boolean);
-    return { log: lines("log"), captures: lines("captures").length, code };
+    // Is pi's session gone at the moment the script returned? Read before
+    // anything else can change it.
+    const ended = readFileSync(join(dir, "state"), "utf8").trim() === "dead";
+    return { log: lines("log"), captures: lines("captures").length, code, ended };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -121,7 +133,14 @@ describe("loginInPi: keys go in until pi takes them, never on a menu", () => {
   ])("/login %s stops at %j", async (provider, menu) => {
     const keys = provider ? `/login ${provider}` : "/login";
     const r = await runLogin(provider, menu);
-    expect(r.log).toEqual([`start ${PI} --no-approve`, `type ${keys}`, "enter", "enter", "attach"]);
+    expect(r.log).toEqual([
+      `start ${PI} --no-approve`,
+      `type ${keys}`,
+      "enter",
+      "enter",
+      "attach",
+      "quit",
+    ]);
     expect(r.code).toBe(0);
   });
 
@@ -136,6 +155,7 @@ describe("loginInPi: keys go in until pi takes them, never on a menu", () => {
       "enter",
       "enter",
       "attach",
+      "quit",
     ]);
   });
 
@@ -150,7 +170,7 @@ describe("loginInPi: keys go in until pi takes them, never on a menu", () => {
       // 100 polls, four for each Enter (its own and its second's three)
       expect(enters).toBe(25);
       expect(r.log.filter((l) => l.startsWith("type"))).toHaveLength(1);
-      expect(r.log.at(-1)).toBe("attach");
+      expect(r.log.slice(-2)).toEqual(["attach", "quit"]);
     },
   );
 
@@ -173,6 +193,35 @@ describe("loginInPi: keys go in until pi takes them, never on a menu", () => {
     });
     expect(r.log).toEqual([`start ${PI} --no-approve`, "attach", "kill"]);
     expect(r.captures).toBe(0);
+    expect(r.code).toBe(1);
+  });
+});
+
+// A detach (Ctrl-b d) ends `tmux attach` with 0 while pi runs on in its
+// session. The script's end is what `qcr login` and `qcr scan login` take for
+// pi's: the refresher's hold is released and the login store read then, so
+// the script ends only when pi's session has.
+describe("loginInPi: the script ends when pi does, never at a detach", () => {
+  // MUTATION: end the script at the first `tmux attach` again (drop the
+  // re-attach loop) — the log stops at "detached" and pi is still running.
+  it.concurrent("a detach puts the terminal back on pi until pi quits", async () => {
+    const r = await runLogin("openai-codex", "Select OpenAI Codex login method:", {
+      DETACH: "2",
+    });
+    expect(r.log.slice(4)).toEqual(["attach", "detached", "attach", "detached", "attach", "quit"]);
+    expect(r.ended).toBe(true);
+    expect(r.code).toBe(0);
+  });
+
+  // MUTATION: leave the session be when a re-attach fails — the log has no
+  // "kill" and pi runs on where nobody can reach it.
+  it.concurrent("a detached pi with no terminal to come back to is ended", async () => {
+    const r = await runLogin("openai-codex", "Select OpenAI Codex login method:", {
+      DETACH: "1",
+      REATTACH_RC: "1",
+    });
+    expect(r.log.slice(4)).toEqual(["attach", "detached", "attach", "kill"]);
+    expect(r.ended).toBe(true);
     expect(r.code).toBe(1);
   });
 });
