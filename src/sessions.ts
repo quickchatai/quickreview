@@ -38,6 +38,7 @@ import {
   type OvSessionLifecycle,
   type OvcliWriteResult,
 } from "./memory/ovsession.js";
+import { operatorDir } from "./homes.js";
 import { modelEnvFrom } from "./modelenv.js";
 import { waitForSessionBridgeReady, writeSessionBridgeState } from "./session-bridge.js";
 import { messagePayload } from "./session-command-payload.js";
@@ -285,8 +286,11 @@ export class PiSessionManager {
 
   // ---- paths -------------------------------------------------------------
 
+  /** The session's wake drop-box, where the daemon keeps them (src/homes.ts
+   * `operatorDir`): `<root>/inject/` for a checkout and the image, the state
+   * home's for a package-manager install, never inside the package. */
   injectDir(session: string): string {
-    return join(this.root, "inject", session);
+    return join(operatorDir(this.root, "inject"), session);
   }
 
   promptPath(session: string): string {

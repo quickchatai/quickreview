@@ -220,6 +220,18 @@ in one line, when `<root>/state` is already a directory or a link elsewhere,
 or the package directory cannot be written. `qcr install where` names the
 state database.
 
+The daemon's other runtime dirs follow the same rule (`operatorDir`): the
+verdict drop-box `verdict/`, the end-of-day digests `digest/`, the closed-PR
+archive `archive/`, the PR worktrees `wt/` and the wake drop-boxes `inject/`
+are `<root>/<name>` in a checkout and the image, and `<name>` in the state
+home for a package-manager install. The first four are addressed as
+`<root>/<name>` by the sessions or the daemon's modules, so the daemon links
+each to its dir at boot, as it links `state/`, and refuses to start the same
+way when one is already a directory inside the package. The wake drop-boxes
+get no link: the modules that build one (a session's, the companion inbox)
+open it by the rule. The operator verbs that read them (`qcr archive`,
+`qcr checklist`, `qcr compare`) open them by the rule too, link or no link.
+
 ## Secrets layout
 
 One directory, `0700`, files `0600`, found by the install locator

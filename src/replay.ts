@@ -74,7 +74,7 @@ import { buildPassPlan } from "./dispatch.js";
 import { ecosystemFor, type Ecosystem } from "@quickchatai/pi-quickreview/src/ecosystem.js";
 import type { HeuristicsExtension } from "@quickchatai/pi-quickreview/src/heuristics.js";
 import { homeProfileLookup } from "./install.js";
-import { operatorReportsDir } from "./homes.js";
+import { operatorDir, operatorReportsDir } from "./homes.js";
 import { findCiLinters, type CiLinter } from "@quickchatai/pi-quickreview/src/lintconfig.js";
 import {
   loadProfileEcosystem,
@@ -184,21 +184,24 @@ const DEFAULTS = {
  * The daemon's worktrees are `<root>/wt/pr-<n>` and a round in flight is
  * reading one. A replay that checked an old sha out into that path would
  * silently move the tree under a live lens pass — so the scratch root may be
- * neither the sandbox root itself nor anything under `wt/`.
+ * neither the sandbox root itself nor anything under `wt/`: the one under the
+ * root, nor the one the daemon really keeps, which for a package-manager
+ * install is in the state home (src/homes.ts `operatorDir`).
  */
 export function assertScratchIsolation(scratchRoot: string, sandboxRoot: string): void {
   const scratch = resolve(scratchRoot);
   const root = resolve(sandboxRoot);
-  const wt = join(root, "wt");
   if (scratch === root) {
     throw new ReplayRefused(
       "regression replay refused: the scratch root is the sandbox root — a replay never writes into the daemon's own tree.",
     );
   }
-  if (scratch === wt || scratch.startsWith(`${wt}/`)) {
-    throw new ReplayRefused(
-      `regression replay refused: the scratch root ${scratch} is inside the daemon's worktree area ${wt} — a live round is reading those trees.`,
-    );
+  for (const wt of new Set([join(root, "wt"), resolve(operatorDir(root, "wt"))])) {
+    if (scratch === wt || scratch.startsWith(`${wt}/`)) {
+      throw new ReplayRefused(
+        `regression replay refused: the scratch root ${scratch} is inside the daemon's worktree area ${wt} — a live round is reading those trees.`,
+      );
+    }
   }
 }
 

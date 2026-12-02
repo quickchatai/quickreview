@@ -13,7 +13,7 @@
 //   4. a case whose recorded head is unreachable is REFUSED, never replayed
 //      against whatever the PR ref points at today;
 //   5. the session is always killed and the scratch tree always removed.
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { existsSync, mkdtempSync, readFileSync, rmSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -303,6 +303,27 @@ describe("the safety assertions bind per case", () => {
       /worktree area/,
     );
     expect(() => assertScratchIsolation(SCRATCH, SANDBOX)).not.toThrow();
+  });
+
+  // A package-manager install's daemon keeps its worktrees in the state home
+  // (src/homes.ts operatorDir), reached from <root>/wt only through a link.
+  // MUTATION: guard only join(root, "wt") in assertScratchIsolation — a
+  // scratch root among the live worktrees passes, and this fails.
+  it("refuses a scratch root among a package-manager install's worktrees, where the state home keeps them", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "qcr-replay-installed-"));
+    try {
+      const pkg = join(tmp, "prefix", "lib", "node_modules", "@quickchatai", "quickreview");
+      const home = join(tmp, "state-home");
+      vi.stubEnv("QCR_STATE_HOME", home);
+      expect(() => assertScratchIsolation(join(home, "wt", "pr-5362"), pkg)).toThrow(
+        /worktree area/,
+      );
+      expect(() => assertScratchIsolation(join(pkg, "wt", "pr-1"), pkg)).toThrow(/worktree area/);
+      expect(() => assertScratchIsolation(join(tmp, "scratch"), pkg)).not.toThrow();
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 
   it("refuses a case whose recorded head is not reachable, rather than replaying today's head", async () => {

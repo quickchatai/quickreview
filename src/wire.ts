@@ -103,7 +103,7 @@ import {
   renderImprovementHandoffSection,
   type FileOutcome,
 } from "./improvements.js";
-import { operatorStateDir, placeDaemonState } from "./homes.js";
+import { operatorDir, operatorStateDir, placeDaemonState } from "./homes.js";
 import { homeProfileLookup } from "./install.js";
 import { hostFacts, type HostFacts, type RunHostStatus } from "./runhost.js";
 import {
@@ -753,6 +753,9 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
   // `<root>/state` too, where its sessions write; an install that cannot is
   // refused in one line at the entry (src/configrefusal.ts).
   const stateDir = placeDaemonState(root);
+  // The end-of-day digests, where the rule keeps them beside the state (the
+  // state home for a package-manager install, never inside the package).
+  const digestDir = operatorDir(root, "digest");
   const memoryBootAt = new Date();
   const log = (msg: string, extra?: unknown) => console.log(`[quickreviewd] ${msg}`, extra ?? "");
   // The last run's heartbeat, read before start() writes this boot's first
@@ -1150,7 +1153,7 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
     // store exists. Off ⇒ this resolves undefined forever and dispatch/verdicts
     // never see an announcer.
     announce: () => slack?.announcer,
-    digestHeadline: () => latestDigestHeadline(join(root, "digest")),
+    digestHeadline: () => latestDigestHeadline(digestDir),
     // Passive pi auth-failure watch: the JSONLs pi actually writes.
     piSessionsDir: piAuthWatchDirs(sessions),
     // The memory engine's heartbeat block — a cached, synchronous
@@ -1941,7 +1944,7 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
         // headline and the pin watch read it: the sweep runs in the
         // companion, which may be on another host than this root.
         eodDigest(digest) {
-          return routeEodDigest(join(root, "digest"), d.store, digest);
+          return routeEodDigest(digestDir, d.store, digest);
         },
         // Deploy-window drain. On = the webhook answers 200 and drops, the
         // pump starts nothing, recheck/ping-pong/EOD hold — in-flight rounds
@@ -2032,7 +2035,7 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
               logAnomaly: (kind, pr, reason, detail, injectMessage) =>
                 d.store.logAnomaly(kind, pr, reason, detail, injectMessage),
               timeZone: cfg.eod.timezone,
-              digestReady: (date) => digestWritten(date, join(root, "digest")),
+              digestReady: (date) => digestWritten(date, digestDir),
               // The window is the curator's: it does not run while the sweep
               // still waits in the companion inbox for the TUI to take it.
               sweepPending: (date) => inbox.eodPending(date),

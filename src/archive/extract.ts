@@ -50,6 +50,7 @@ import {
   readManifestSnapshot,
   type Manifest,
 } from "./manifest.js";
+import { operatorDir, operatorStateDir } from "../homes.js";
 import { injectDirOf } from "./prfiles.js";
 import type { StepFn } from "./gzfile.js";
 import { holdsArchiveFiles } from "./restore.js";
@@ -129,11 +130,13 @@ export async function liveTreeRefusal(
 ): Promise<string | null> {
   const target = await realish(to);
   // The most specific tree first, so the refusal names it; the root last.
+  // Each where the daemon keeps it (src/homes.ts): a package-manager install
+  // keeps them in the state home, the drop-box and archive inside its state.
   const trees: Array<[string, string]> = [
     ["the pi sessions root", sessionsRoot],
-    ["state/", join(root, "state")],
     ["the wake drop-box root", dirname(injectDirOf(root, 0))],
-    ["archive/", join(root, "archive")],
+    ["archive/", operatorDir(root, "archive")],
+    ["state/", operatorStateDir(root)],
     ["the sandbox root", root],
   ];
   for (const [label, path] of trees) {
@@ -237,7 +240,7 @@ export async function extractPr(opts: ExtractOptions): Promise<ExtractResult> {
   const { root, pr, bytesPerS, signal } = opts;
   const refusal = await liveTreeRefusal(opts.to, root, opts.sessionsRoot);
   if (refusal) return { ok: false, reason: refusal };
-  const dir = join(root, "archive", `pr-${pr}`);
+  const dir = join(operatorDir(root, "archive"), `pr-${pr}`);
   let snapshot: { manifest: Manifest; bytes: Buffer } | null;
   try {
     snapshot = await readManifestSnapshot(dir);

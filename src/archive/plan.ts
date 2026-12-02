@@ -22,8 +22,9 @@
 // them, and the longest is measured. Plan mode writes nothing: no file, no
 // directory, no row.
 import { stat } from "node:fs/promises";
-import { join, relative } from "node:path";
+import { relative } from "node:path";
 import { performance } from "node:perf_hooks";
+import { operatorDir, operatorStateDir } from "../homes.js";
 import type { StateStore } from "../state.js";
 import { yieldToLoop } from "@quickchatai/pi-quickreview/src/yieldloop.js";
 import { prEligibility, type IneligibleReason } from "./eligibility.js";
@@ -367,7 +368,9 @@ export async function computePlan(deps: PlanDeps): Promise<ArchivePlan> {
   const now = deps.now();
   const filesCutoff = new Date(now.getTime() - deps.afterDays * DAY_MS).toISOString();
   const eventsCutoff = new Date(now.getTime() - deps.eventsAfterDays * DAY_MS).toISOString();
-  const stateDir = join(root, "state");
+  // Where the daemon keeps them (src/homes.ts), never reached through the
+  // links a package-manager install's daemon makes into the package.
+  const stateDir = operatorStateDir(root);
 
   // ---- the registry, and which workers run ---------------------------
   const registry = meter.measure(
@@ -558,7 +561,7 @@ export async function computePlan(deps: PlanDeps): Promise<ArchivePlan> {
   }
 
   const [archiveDev, stateDev] = await Promise.all([
-    deviceOf(join(root, "archive")),
+    deviceOf(operatorDir(root, "archive")),
     deviceOf(stateDir),
   ]);
   // The stores that belong to no PR: listings and lstats only.

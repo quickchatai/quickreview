@@ -21,7 +21,7 @@ import { zoneDateString } from "./eod.js";
 import type { GateResult } from "@quickchatai/pi-quickreview/src/gate.js";
 import type { FileList, GitHubAdapter, PrRef } from "./github.js";
 import { readDryrunDir, runCompare, type CompareDeps, type ReviewSnapshot } from "./compare.js";
-import { operatorReportsDir, operatorStateDir } from "./homes.js";
+import { operatorDir, operatorReportsDir, operatorStateDir } from "./homes.js";
 import { runDirOf } from "./ipc/capability.js";
 import { recheckFingerprint, runRecheck } from "./recheck.js";
 import { reconcileOnce } from "./reconcile.js";
@@ -168,8 +168,11 @@ function pingPongSimulation(cfg: Config, root: string) {
     },
     sender: { login: "someone", type: "User" },
   };
+  // The wake drop-boxes where the daemon keeps them (src/homes.ts): a probe
+  // never makes `<root>/inject` inside an installed package.
+  const injectDir = operatorDir(root, "inject");
   return {
-    injectDir: join(root, "inject"),
+    injectDir,
     event,
     pr,
     interpret: async (payload: unknown) => {
@@ -184,7 +187,7 @@ function pingPongSimulation(cfg: Config, root: string) {
           cfg,
           store,
           onAuthorReply: async (reply) => {
-            const dir = join(root, "inject", `pr-${reply.pr}`);
+            const dir = join(injectDir, `pr-${reply.pr}`);
             mkdirSync(dir, { recursive: true });
             const { writeFileSync } = await import("node:fs");
             writeFileSync(join(dir, `${Date.now()}-pingpong-probe.md`), reply.body);
@@ -366,7 +369,7 @@ export async function cmdChecklist(parts?: ProductionParts): Promise<number> {
     staleness: stalenessSimulation(cfg, join(stateDir, "checklist-sim")),
     pingPong: pingPongSimulation(cfg, root),
     digest: {
-      digestDir: join(root, "digest"),
+      digestDir: operatorDir(root, "digest"),
       statusPath: join(stateDir, "status.json"),
       today: zoneDateString(new Date(), cfg.eod.timezone),
     },
@@ -502,7 +505,7 @@ export async function cmdCompare(prs: number[], parts?: ProductionParts): Promis
     },
     readLedger: (pr) => {
       for (const candidate of [
-        join(root, "archive", `pr-${pr}`, "ledger.md"),
+        join(operatorDir(root, "archive"), `pr-${pr}`, "ledger.md"),
         join(stateDir, "ledgers", `pr-${pr}.md`),
       ]) {
         if (existsSync(candidate)) return readFileSync(candidate, "utf8");

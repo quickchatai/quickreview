@@ -125,8 +125,46 @@ export function operatorStateDir(
   root: string,
   env: InstallEnv & { readonly QCR_IMAGE_TOOL_UID?: string } = process.env,
 ): string {
+  return packageInstall(root, env) ? stateHome(env) : join(root, "state");
+}
+
+/** Is the app at `root` installed by a package manager (global or local)? */
+function packageInstall(
+  root: string,
+  env: InstallEnv & { readonly QCR_IMAGE_TOOL_UID?: string },
+): boolean {
   const kind = detectInstall(root, env as Readonly<Record<string, string | undefined>>).kind;
-  return kind === "global" || kind === "local" ? stateHome(env) : join(root, "state");
+  return kind === "global" || kind === "local";
+}
+
+/**
+ * The app root's other runtime dirs, beside `state/`, that the daemon's
+ * modules and its sessions address as `<root>/<name>`: the verdict drop-box
+ * and the end-of-day digests (sessions write them relative to their cwd, the
+ * app root), the closed-PR archive, and the PR worktrees (a round order names
+ * `wt/pr-<n>` relative to it). `placeDaemonState` links each. The wake
+ * drop-boxes are not among them: no session addresses them by a relative
+ * path, and the modules that build one open it by the rule (`operatorDir`).
+ */
+export const DAEMON_RUNTIME_DIRS = ["verdict", "digest", "archive", "wt"] as const;
+
+/**
+ * Where one of the daemon's top-level runtime dirs lives, by the rule that
+ * places its state (`operatorStateDir`): `<root>/<name>` for a checkout and
+ * the image; `<name>` in the state home for a package-manager install, never
+ * inside the package, which an update replaces with everything in it. Each
+ * keeps its name, so a write boundary that matches a dir by its name (the
+ * wake drop-boxes, bash-guard `isDeliverySurface`) matches its real path too.
+ * A daemon run from such an install reaches the `DAEMON_RUNTIME_DIRS` through
+ * the links `placeDaemonState` makes as well; every other reader opens them
+ * here.
+ */
+export function operatorDir(
+  root: string,
+  name: string,
+  env: InstallEnv & { readonly QCR_IMAGE_TOOL_UID?: string } = process.env,
+): string {
+  return packageInstall(root, env) ? join(stateHome(env), name) : join(root, name);
 }
 
 const errCode = (e: unknown): string =>
@@ -134,15 +172,17 @@ const errCode = (e: unknown): string =>
 
 /**
  * Put the daemon's state where every reader opens it (`operatorStateDir`),
- * and return that directory. A checkout and the image keep `<root>/state`,
- * untouched here. A package-manager install keeps it in the state home; but
- * its sessions write `state/…` relative to their cwd, the app root (the
- * frozen round prompts name those paths), and the daemon's own modules
- * address it as `<root>/state` too, so `<root>/state` is made a link to the
- * state home: one directory under both names. An update replaces the package
- * directory and the link with it, never the state; the next boot links it
- * again. Refused, never worked around and nothing moved: a `<root>/state`
- * that is a directory (state a daemon wrote inside the package before), a
+ * and its runtime dirs where theirs do (`operatorDir`), and return the state
+ * directory. A checkout and the image keep `<root>/state` and the rest,
+ * untouched here. A package-manager install keeps them in the state home;
+ * but its sessions write `state/…`, `verdict/…` and `digest/…` and read
+ * `wt/…` relative to their cwd, the app root (the frozen prompts name those
+ * paths), and the daemon's own modules address each as `<root>/<name>` too,
+ * so each `<root>/<name>` is made a link to its dir in the state home: one
+ * directory under both names. An update replaces the package directory and
+ * the links with it, never what they lead to; the next boot links them
+ * again. Refused, never worked around and nothing moved: a `<root>/<name>`
+ * that is a directory (what a daemon wrote inside the package before), a
  * link to anywhere else, or a package directory the daemon may not write.
  */
 export function placeDaemonState(
@@ -150,8 +190,16 @@ export function placeDaemonState(
   env: InstallEnv & { readonly QCR_IMAGE_TOOL_UID?: string } = process.env,
 ): string {
   const dir = operatorStateDir(root, env);
-  const link = join(root, "state");
-  if (dir === link) return dir;
+  if (dir === join(root, "state")) return dir;
+  linkIntoPackage(root, "state", dir);
+  for (const name of DAEMON_RUNTIME_DIRS) linkIntoPackage(root, name, operatorDir(root, name, env));
+  return dir;
+}
+
+/** Make `<root>/<name>` a link to `dir` (made first), or find it one already;
+ * anything else is a DaemonStateRefusal, and nothing is moved. */
+function linkIntoPackage(root: string, name: string, dir: string): void {
+  const link = join(root, name);
   mkdirSync(dir, { recursive: true });
   let found: Stats | null = null;
   try {
@@ -165,10 +213,10 @@ export function placeDaemonState(
       symlinkSync(dir, link, "dir");
     } catch (e) {
       throw new DaemonStateRefusal(
-        `${link}: can't link this package's state/ to ${dir}, where this install keeps the daemon's state (${errCode(e) || String(e)}) — run the daemon from the release image or a checkout, or from an install this user owns`,
+        `${link}: can't link this package's ${name}/ to ${dir}, where this install keeps the daemon's ${name}/ (${errCode(e) || String(e)}) — run the daemon from the release image or a checkout, or from an install this user owns`,
       );
     }
-    return dir;
+    return;
   }
   if (found.isSymbolicLink()) {
     let target: string | null = null;
@@ -177,13 +225,13 @@ export function placeDaemonState(
     } catch {
       // a dangling link: not the state home
     }
-    if (target !== null && target === realpathSync(dir)) return dir;
+    if (target !== null && target === realpathSync(dir)) return;
     throw new DaemonStateRefusal(
-      `${link} links to ${readlinkSync(link)}, not to ${dir}, where this install keeps the daemon's state — move what is there into ${dir}, remove the link, and start again`,
+      `${link} links to ${readlinkSync(link)}, not to ${dir}, where this install keeps the daemon's ${name}/ — move what is there into ${dir}, remove the link, and start again`,
     );
   }
   throw new DaemonStateRefusal(
-    `${link} is a directory inside the package, holding state a daemon wrote there before; this install keeps the daemon's state in ${dir} — move what it holds there, remove it, and start again`,
+    `${link} is a directory inside the package, holding what a daemon wrote there before; this install keeps the daemon's ${name}/ in ${dir} — move what it holds there, remove it, and start again`,
   );
 }
 
