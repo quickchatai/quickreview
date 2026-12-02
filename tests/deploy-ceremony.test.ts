@@ -101,8 +101,9 @@ describe("the deploy ceremony journal is the target daemon's own", () => {
 
   it("runTui keys the journal on the daemon it polls", () => {
     const src = readFileSync(new URL("../src/tui/index.ts", import.meta.url), "utf8");
-    expect(src).toMatch(
-      /new FileDeployCeremonyStore\(join\(sandboxRoot\(\), "state"\), deployTargetId\(cfg\)\)/,
-    );
+    // The journal sits in the TUI's own state dir (tuiStatePaths), keyed on the
+    // daemon this TUI polls.
+    expect(src).toMatch(/const tuiState = tuiStatePaths\(/);
+    expect(src).toMatch(/new FileDeployCeremonyStore\(tuiState\.stateDir, deployTargetId\(cfg\)\)/);
   });
 });

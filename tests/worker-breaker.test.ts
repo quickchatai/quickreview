@@ -395,10 +395,16 @@ describe("the TUI alert", () => {
     b.failure(7, "c3", "x");
     expect(b.failure(8, "c4", "x").drained).toBe(true);
     const alerts = join(dir, "alerts");
-    expect(pullInboxAlerts(wake.inbox, alerts).map((i) => i.anomaly)).toEqual([
-      { kind: "worker_crash_loop", pr: 9 },
-      { kind: "worker_crash_loop", pr: null },
-    ]);
+    // The park and the drain are written in the same millisecond, so the pull
+    // may list them in either order; which two it lists is what matters.
+    const pulled = pullInboxAlerts(wake.inbox, alerts).map((i) => i.anomaly);
+    expect(pulled).toHaveLength(2);
+    expect(pulled).toEqual(
+      expect.arrayContaining([
+        { kind: "worker_crash_loop", pr: 9 },
+        { kind: "worker_crash_loop", pr: null },
+      ]),
+    );
     const snapshot = buildStatusSnapshot(store, true);
     expect(
       maybeWriteWorkerCrashAlerts(alerts, snapshot, true, { written: new Set() }),
