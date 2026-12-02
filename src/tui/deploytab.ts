@@ -1023,8 +1023,10 @@ export function installDeployHooks(
   };
   const mintRunId = (): string =>
     `${new Date(now()).toISOString().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 12)}`;
-  /** The journal is this deploy target's (one that names none was written
-   * into this target's own file before targets were recorded). */
+  /** The journal is this deploy target's. The file store keys its file on the
+   * target and stamps every record it writes or takes over (deploy-ceremony.ts),
+   * so a record that names none comes from a store that keeps one journal
+   * only — the in-memory one — and is this target's. */
   const owned = (rec: DeployCeremonyRecord | undefined): rec is DeployCeremonyRecord =>
     rec !== undefined && (rec.target === undefined || rec.target === target);
   /** The journal still holds the ceremony this TUI is running. */

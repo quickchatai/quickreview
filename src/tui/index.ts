@@ -265,7 +265,7 @@ export function buildTuiDriver(
       prep();
       app.tab = "memory";
       const mem = learning.memory;
-      if (opts.tag !== undefined) setTimelineFilter(mem, opts.tag);
+      if (opts.tag !== undefined) setTimelineFilter(mem, opts.tag, learning.store.entries);
       if (opts.day !== undefined) {
         // The day is a JUMP in the day-grouped timeline: land on its first
         // entry. A day with no entry under the current filter is a failed
@@ -294,6 +294,7 @@ export function buildTuiDriver(
         }
         mem.sel = i;
         mem.selKey = entryKey(ordered[i]!);
+        mem.scroll = 0;
       }
       app.repaint();
     },
@@ -339,7 +340,7 @@ export function buildTuiDriver(
     setMemoryFilter: (tag) => {
       prep();
       app.tab = "memory";
-      setTimelineFilter(learning.memory, tag);
+      setTimelineFilter(learning.memory, tag, learning.store.entries);
       app.repaint();
     },
     msgSession: (session, text) => deliverMessage(app, session, text),
@@ -440,10 +441,12 @@ async function settledWithin(p: Promise<unknown>, ms: number): Promise<boolean> 
 /**
  * Clean quit stops the container (conversation + auth survive on volumes).
  * The question is whether THIS start put a container up — true from the
- * moment `ensureUp` returns, not only once the rollover and the pi spawn
- * behind it finished: a quit whose bring-up grace ran out mid-rollover would
- * otherwise leave a freshly started container running. A failed stop is
- * swallowed — leaving it running is harmless, the next start adopts it.
+ * moment docker has it running (`ensureUp`'s onRunning, before the
+ * memory-network attach behind it), not only once `ensureUp`, the rollover
+ * and the pi spawn finished: a quit whose bring-up grace ran out in any of
+ * them would otherwise leave a freshly started container running. A failed
+ * stop is swallowed — leaving it running is harmless, the next start adopts
+ * it.
  */
 export async function stopCompanionOnQuit(opts: {
   containerStarted: boolean;
@@ -684,8 +687,9 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
   const CONFIG_MIRROR_EVERY_MS = 30_000;
   const companionOn = args.companion && full.companion.enabled;
   let companionUp = false;
-  /** `ensureUp` returned: a container is running on this start's account,
-   * whether or not the rollover and pi spawn behind it ever finish. */
+  /** Docker has a container running on this start's account (`ensureUp`'s
+   * onRunning), whether or not the network attach, the rollover and the pi
+   * spawn behind it ever finish. */
   let companionContainerStarted = false;
   let companionError: string | undefined;
   /** A companion start is ahead (the boot runs one behind the first frame)
@@ -835,8 +839,7 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
   const projection = ticketProjection(full);
   const { RealDeployFetcher, installDeployHooks, powerSpawnArgv, realLocalRunner } =
     await import("./deploytab.js");
-  const { FileDeployCeremonyStore, ceremonyJournalPath, deployTargetId } =
-    await import("./deploy-ceremony.js");
+  const { FileDeployCeremonyStore, deployTargetId } = await import("./deploy-ceremony.js");
   const localRunner = realLocalRunner(sandboxRoot());
   // The change register — every feedback-derived commit (identified by its
   // `Ratified-in-session:` trailer), newest first, with a one-key revert on
@@ -906,11 +909,10 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
     new RealDeployFetcher(cfg, runner, localRunner),
     undefined,
     undefined,
-    // One journal per deploy target: another install's ceremony, run from
-    // this same checkout, is never restored against this install's daemon.
-    new FileDeployCeremonyStore(
-      ceremonyJournalPath(join(sandboxRoot(), "state"), deployTargetId(cfg)),
-    ),
+    // The journal is the polled daemon's own: another TUI on this checkout
+    // aimed at another daemon (another install, another VM) keeps its own,
+    // and neither restores, clears or overwrites the other's.
+    new FileDeployCeremonyStore(join(sandboxRoot(), "state"), deployTargetId(cfg)),
   );
   const { installMetricsHooks, localHeadProbe } = await import("./metricstab.js");
   // The metrics OPERATIONS card answers "deploy needed?" through the same
@@ -957,7 +959,9 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
     SweepProgressFile,
     evidenceWhyIntervalMs,
   } = await import("./evidence.js");
-  const evidence = new EvidenceStore(full.companion.evidence_dir);
+  // The store is this repository's: one holding another's rounds is refused
+  // (said once), never read as this one's.
+  const evidence = new EvidenceStore(full.companion.evidence_dir, full.github.repo);
 
   // Ambient feed + alert pipeline + startup healing. All of it hangs
   // off companionOn, so --no-companion really means "none of this runs" —
@@ -1047,6 +1051,8 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
     },
   });
   chainOnPoll(app, (a) => {
+    // Never into another repository's store (the copier says why, once).
+    if (!evidence.claimable()) return;
     void candidateSweeper.sweep(a.view.snapshot).catch(() => {
       /* best-effort — the survey is rebuilt from scratch on the next poll */
     });
@@ -1223,10 +1229,15 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
       syncConfig();
       configMirrorTimer ??= setInterval(syncConfig, CONFIG_MIRROR_EVERY_MS);
       configMirrorTimer.unref();
-      await companion.ensureUp((line) => {
-        progress.note("container", line);
-        app.notice(`companion: ${line}`);
-      });
+      await companion.ensureUp(
+        (line) => {
+          progress.note("container", line);
+          app.notice(`companion: ${line}`);
+        },
+        () => {
+          companionContainerStarted = true;
+        },
+      );
       companionContainerStarted = true;
       progress.done("container");
       // The container's memory network exists now: a forward we started
@@ -1309,6 +1320,7 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
     start: startCompanion,
     up: () => companionUp,
     wire: () => wireCompanionChannels(),
+    wireAlerts: () => wireAlertChannels(),
   });
   installCompanionTabHooks(app, {
     available: () => companionUp,
@@ -1316,7 +1328,153 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
     retry: companionOn ? startAndWire : undefined,
   });
 
-  /** Everything the companion feed / alert pipeline needs, once it is up. */
+  /**
+   * The operator's alert pipeline: the daemon's companion inbox and the
+   * status-derived alerts, surfaced as the status line, the badge and a
+   * desktop notification. None of it needs the companion, so it is wired at
+   * the first start whatever that start's outcome (companionStarter) — a
+   * companion that failed to start must not take the daemon's alerts down
+   * with it. Still off with the companion off: it hangs off companionOn.
+   */
+  const wireAlertChannels = async (): Promise<void> => {
+    try {
+      const { AlertConsumer, AlertPolicy, filePolicyStore, notifySendRunner } =
+        await import("./alerts.js");
+      // Persisted per-cause memory: "already told you" survives a TUI restart
+      // inside the same ops day, and resets with the day.
+      const policy = new AlertPolicy(
+        full.companion.cooldown_min,
+        () => new Date(),
+        filePolicyStore(policyStatePath),
+        full.ops.timezone,
+      );
+      // No overseer inject: the overseer is retired (rule 8). An alert is the
+      // status line, the badge and the desktop notification.
+      const consumer = new AlertConsumer(full.companion.alerts_dir, policy, {
+        notice: (text) => app.notice(text),
+        badge: (badge) => app.setAlertBadge(badge),
+        notify: notifySendRunner,
+      });
+      consumer.start(Math.max(1, cfg.poll_interval_s) * 1000);
+      alerts = consumer;
+
+      // The bot's companion inbox (anomalies, heartbeat, login alerts, the EOD
+      // sweep): pulled over the TUI's one runner into the companion's inject dir
+      // and the alerts feed above, then acked back. Rule 8, src/tui/inboxpull.ts.
+      const { InboxPuller } = await import("./inboxpull.js");
+      const { companionInjectDir: injectDirOf } = await import("./companion.js");
+      const inboxPuller = new InboxPuller(
+        {
+          cfg,
+          ssh: runner,
+          injectDir: injectDirOf(full.companion),
+          alertsDir: full.companion.alerts_dir,
+        },
+        (line) => app.notice(line),
+      );
+      chainOnPoll(app, () => {
+        void inboxPuller.tick().catch(() => {
+          /* best-effort — never break the poll loop */
+        });
+      });
+
+      // Daemon-detected pi auth failures (status.json `pi_auth_expired`) ride
+      // the same pipeline: on each poll, bridge a fresh flag into one alert
+      // file; the consumer above does badge + notify + cooldown.
+      const {
+        maybeWritePiAuthAlert,
+        maybeWriteMemoryAlert,
+        maybeWriteCurationAlert,
+        maybeWriteWorkerCrashAlerts,
+        maybeWriteModelRouteAlert,
+      } = await import("./alerts.js");
+      const piAuthMem = { lastWritten: "" };
+      chainOnPoll(app, (a) => {
+        try {
+          maybeWritePiAuthAlert(
+            full.companion.alerts_dir,
+            a.view.snapshot?.pi_auth_expired,
+            piAuthMem,
+          );
+        } catch {
+          // alerting is best-effort; never break the poll loop
+        }
+      });
+      // Reviewer memory refusing a key or down — one desktop notification per
+      // transition, from status.json `memory` (never from OpenViking), and only
+      // from a fresh snapshot.
+      const memoryAlertMem = { lastWritten: "" };
+      chainOnPoll(app, (a) => {
+        try {
+          maybeWriteMemoryAlert(
+            full.companion.alerts_dir,
+            a.view.snapshot?.memory,
+            isFreshHealth(a.view.health),
+            memoryAlertMem,
+          );
+        } catch {
+          // alerting is best-effort; never break the poll loop
+        }
+      });
+
+      // The day's EOD curation did not reach memory (no receipt,
+      // or a lesson refused / not found) — one notification per (state, day),
+      // from status.json `memory.curation`, fresh snapshots only.
+      const curationAlertMem = { lastWritten: "" };
+      chainOnPoll(app, (a) => {
+        try {
+          maybeWriteCurationAlert(
+            full.companion.alerts_dir,
+            a.view.snapshot?.memory,
+            isFreshHealth(a.view.health),
+            curationAlertMem,
+          );
+        } catch {
+          // alerting is best-effort; never break the poll loop
+        }
+      });
+
+      // A PR parked by the worker crash-loop breaker, or the bot drained by it
+      // — one notification per park / per drain, from a fresh snapshot.
+      const workerCrashMem = { written: new Set<string>() };
+      chainOnPoll(app, (a) => {
+        try {
+          maybeWriteWorkerCrashAlerts(
+            full.companion.alerts_dir,
+            a.view.snapshot,
+            isFreshHealth(a.view.health),
+            workerCrashMem,
+          );
+        } catch {
+          // alerting is best-effort; never break the poll loop
+        }
+      });
+
+      // Reviews run on another model, or on a credential from somewhere else,
+      // than the snapshot before said (status.json `model_route`, the workers'
+      // own report): one notification per change, from a fresh snapshot.
+      const modelRouteMem: import("./alerts.js").ModelRouteAlertMemory = { last: undefined };
+      chainOnPoll(app, (a) => {
+        try {
+          maybeWriteModelRouteAlert(
+            full.companion.alerts_dir,
+            a.view.snapshot?.model_route,
+            isFreshHealth(a.view.health),
+            modelRouteMem,
+          );
+        } catch {
+          // alerting is best-effort; never break the poll loop
+        }
+      });
+    } catch (err) {
+      app.notice(
+        `✖ alerts not wired: ${String(err instanceof Error ? err.message : err)} — restart the TUI`,
+      );
+    }
+  };
+
+  /** Everything the companion's own channels need (its view feed, the
+   * events feed, the action channel), once it is up. */
   const wireCompanionChannels = async (): Promise<void> => {
     const { FeedWriter, buildTuiView } = await import("./feed.js");
     const feed = new FeedWriter(full.companion.feed_dir);
@@ -1363,135 +1521,6 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
         feed.write(snap, a.rawEvents, a.view.health.kind);
       } catch (err) {
         a.notice(`✖ feed write failed: ${String(err instanceof Error ? err.message : err)}`);
-      }
-    });
-
-    const { AlertConsumer, AlertPolicy, filePolicyStore, notifySendRunner } =
-      await import("./alerts.js");
-    // Persisted per-cause memory: "already told you" survives a TUI restart
-    // inside the same ops day, and resets with the day.
-    const policy = new AlertPolicy(
-      full.companion.cooldown_min,
-      () => new Date(),
-      filePolicyStore(policyStatePath),
-      full.ops.timezone,
-    );
-    // No overseer inject: the overseer is retired (rule 8). An alert is the
-    // status line, the badge and the desktop notification.
-    const consumer = new AlertConsumer(full.companion.alerts_dir, policy, {
-      notice: (text) => app.notice(text),
-      badge: (badge) => app.setAlertBadge(badge),
-      notify: notifySendRunner,
-    });
-    consumer.start(Math.max(1, cfg.poll_interval_s) * 1000);
-    alerts = consumer;
-
-    // The bot's companion inbox (anomalies, heartbeat, login alerts, the EOD
-    // sweep): pulled over the TUI's one runner into the companion's inject dir
-    // and the alerts feed above, then acked back. Rule 8, src/tui/inboxpull.ts.
-    const { InboxPuller } = await import("./inboxpull.js");
-    const { companionInjectDir: injectDirOf } = await import("./companion.js");
-    const inboxPuller = new InboxPuller(
-      {
-        cfg,
-        ssh: runner,
-        injectDir: injectDirOf(full.companion),
-        alertsDir: full.companion.alerts_dir,
-      },
-      (line) => app.notice(line),
-    );
-    chainOnPoll(app, () => {
-      void inboxPuller.tick().catch(() => {
-        /* best-effort — never break the poll loop */
-      });
-    });
-
-    // Daemon-detected pi auth failures (status.json `pi_auth_expired`) ride
-    // the same pipeline: on each poll, bridge a fresh flag into one alert
-    // file; the consumer above does badge + notify + cooldown.
-    const {
-      maybeWritePiAuthAlert,
-      maybeWriteMemoryAlert,
-      maybeWriteCurationAlert,
-      maybeWriteWorkerCrashAlerts,
-      maybeWriteModelRouteAlert,
-    } = await import("./alerts.js");
-    const piAuthMem = { lastWritten: "" };
-    chainOnPoll(app, (a) => {
-      try {
-        maybeWritePiAuthAlert(
-          full.companion.alerts_dir,
-          a.view.snapshot?.pi_auth_expired,
-          piAuthMem,
-        );
-      } catch {
-        // alerting is best-effort; never break the poll loop
-      }
-    });
-    // Reviewer memory refusing a key or down — one desktop notification per
-    // transition, from status.json `memory` (never from OpenViking), and only
-    // from a fresh snapshot.
-    const memoryAlertMem = { lastWritten: "" };
-    chainOnPoll(app, (a) => {
-      try {
-        maybeWriteMemoryAlert(
-          full.companion.alerts_dir,
-          a.view.snapshot?.memory,
-          isFreshHealth(a.view.health),
-          memoryAlertMem,
-        );
-      } catch {
-        // alerting is best-effort; never break the poll loop
-      }
-    });
-
-    // The day's EOD curation did not reach memory (no receipt,
-    // or a lesson refused / not found) — one notification per (state, day),
-    // from status.json `memory.curation`, fresh snapshots only.
-    const curationAlertMem = { lastWritten: "" };
-    chainOnPoll(app, (a) => {
-      try {
-        maybeWriteCurationAlert(
-          full.companion.alerts_dir,
-          a.view.snapshot?.memory,
-          isFreshHealth(a.view.health),
-          curationAlertMem,
-        );
-      } catch {
-        // alerting is best-effort; never break the poll loop
-      }
-    });
-
-    // A PR parked by the worker crash-loop breaker, or the bot drained by it
-    // — one notification per park / per drain, from a fresh snapshot.
-    const workerCrashMem = { written: new Set<string>() };
-    chainOnPoll(app, (a) => {
-      try {
-        maybeWriteWorkerCrashAlerts(
-          full.companion.alerts_dir,
-          a.view.snapshot,
-          isFreshHealth(a.view.health),
-          workerCrashMem,
-        );
-      } catch {
-        // alerting is best-effort; never break the poll loop
-      }
-    });
-
-    // Reviews run on another model, or on a credential from somewhere else,
-    // than the snapshot before said (status.json `model_route`, the workers'
-    // own report): one notification per change, from a fresh snapshot.
-    const modelRouteMem: import("./alerts.js").ModelRouteAlertMemory = { last: undefined };
-    chainOnPoll(app, (a) => {
-      try {
-        maybeWriteModelRouteAlert(
-          full.companion.alerts_dir,
-          a.view.snapshot?.model_route,
-          isFreshHealth(a.view.health),
-          modelRouteMem,
-        );
-      } catch {
-        // alerting is best-effort; never break the poll loop
       }
     });
 

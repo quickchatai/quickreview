@@ -336,7 +336,9 @@ export class NativeCompanion {
 
 /** What the TUI drives a companion through, whichever kind runs. */
 export interface CompanionHost {
-  ensureUp(onProgress?: (line: string) => void): Promise<string>;
+  /** `onRunning`: told the moment a container is running on this start's
+   * account, before the steps behind it (CompanionLifecycle.ensureUp). */
+  ensureUp(onProgress?: (line: string) => void, onRunning?: () => void): Promise<string>;
   spawnPi(): Promise<boolean>;
   gracefulStop(): Promise<void>;
   syncConfigMirror(): ConfigMirrorOutcome;
@@ -393,9 +395,9 @@ export class SelectingCompanion implements CompanionHost {
     return this.native ?? this.container;
   }
 
-  async ensureUp(onProgress?: (line: string) => void): Promise<string> {
+  async ensureUp(onProgress?: (line: string) => void, onRunning?: () => void): Promise<string> {
     await this.select();
-    return this.host.ensureUp(onProgress);
+    return this.host.ensureUp(onProgress, onRunning);
   }
 
   async spawnPi(): Promise<boolean> {

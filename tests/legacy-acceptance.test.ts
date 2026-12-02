@@ -78,6 +78,10 @@
 //      still settles its signal while no other signal on the PR claims the
 //      old name (feedbackPresentation, src/tui/feedbacktab.ts). The receipts
 //      live in reviewer memory for good.
+//  10. the PR timeline's merge: an older daemon's `qcr metrics --pr` named a
+//      merged close kind `close`, labelled "merged"; the current one names it
+//      `merge`. The TUI may read either build's payload, so `close` +
+//      "merged" is drawn as a merge (timelineKind, src/tui/metricstab.ts).
 // Not a fold: regression.ts's Recommendation "ask-owner-legacy" → "ask-owner" —
 // that value is produced and rendered only, never parsed back, so there is no
 // input side to keep.
@@ -125,6 +129,7 @@ import { App } from "../src/tui/app.js";
 import { detailLines } from "../src/tui/board.js";
 import { feedbackInbox, feedbackPresentation } from "../src/tui/feedbacktab.js";
 import { inboxAlert } from "../src/tui/inboxpull.js";
+import { timelineKind } from "../src/tui/metricstab.js";
 import { stripAnsi } from "../src/tui/paint.js";
 import { VerdictWatcher, type VerdictAdapter } from "../src/verdicts.js";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -1602,6 +1607,44 @@ describe("feedback receipts: an unscoped comment-<id> episode is read forever", 
     // The review comment owns comment-77 now; whose the old receipt was cannot be told.
     expect(feedbackPresentation(inline, [top, inline, oldReceipt])?.status).toBe("acted-on");
     expect(feedbackPresentation(top, [top, inline, oldReceipt])?.status).toBe("unprocessed");
+  });
+});
+
+// ---- not a fold: the plugin's dropped command names (ADR 0001) ------------
+
+describe("the pi plugin's unprefixed commands are dropped, not folded", () => {
+  // MUTATION: register "review" as an alias of "qcr-review" — this fails.
+  it("registers /qcr-review and /qcr-scan, and no /review, /scan or /selfimprove", () => {
+    const names: string[] = [];
+    const pi = {
+      registerCommand: (name: string) => names.push(name),
+      registerTool: () => {},
+      on: () => () => {},
+      sendMessage: () => {},
+      sendUserMessage: () => {},
+      getSettings: () => ({}),
+    } as unknown as ExtensionAPI;
+    createQuickReview({
+      env: {},
+      home: tmpdir(),
+      runner: { which: () => null, run: async () => ({ code: 127, stdout: "", stderr: "" }) },
+      print: () => {},
+      piVersion: "1.4.0",
+      range: "^1.4.0",
+    })(pi);
+    expect(names).toEqual(expect.arrayContaining(["qcr-review", "qcr-scan"]));
+    for (const gone of ["review", "scan", "selfimprove"]) expect(names).not.toContain(gone);
+  });
+});
+
+// ---- fold 10: the PR timeline's merged close --------------------------------
+
+describe("an older daemon's merged close is drawn as a merge", () => {
+  // MUTATION: make timelineKind return item.kind unchanged — this fails.
+  it("folds kind close + label merged to merge, and leaves a plain close alone", () => {
+    expect(timelineKind({ kind: "close", label: "merged" })).toBe("merge");
+    expect(timelineKind({ kind: "merge", label: "merged" })).toBe("merge");
+    expect(timelineKind({ kind: "close", label: "closed" })).toBe("close");
   });
 });
 

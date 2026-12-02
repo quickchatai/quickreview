@@ -383,6 +383,37 @@ describe("memory wiring on the container", () => {
     expect(connect).toBeGreaterThan(start);
   });
 
+  it("says the container is running the moment docker start succeeds — before the bridge attach returns", async () => {
+    // MUTATION: call onRunning after attachToMemoryNetwork in ensureUp — this fails.
+    // A clean quit stops what this start put up; a quit landing while the
+    // network connect is still in flight must already count the container.
+    for (const running of ["false", "true"]) {
+      let releaseConnect!: (r: DockerResult) => void;
+      const connectGate = new Promise<DockerResult>((r) => (releaseConnect = r));
+      const calls: string[][] = [];
+      let release = false;
+      const runner: DockerRunner = async (argv) => {
+        calls.push(argv);
+        if (argv[0] === "network" && argv[1] === "inspect")
+          return { ...OK, stdout: `${MEMORY.gateway}\n` };
+        if (argv[0] === "inspect") return { ...OK, stdout: `${running}\n` };
+        if (argv[0] === "start") return OK;
+        if (argv[0] === "network" && argv[1] === "connect") {
+          release = true;
+          return connectGate;
+        }
+        return FAIL;
+      };
+      const lc = new CompanionLifecycle(CFG, runner, {}, () => {}, fakeFs({}));
+      let up = false;
+      const ensured = lc.ensureUp(undefined, () => (up = true));
+      await vi.waitFor(() => expect(release).toBe(true));
+      expect(up).toBe(true);
+      releaseConnect(OK);
+      expect(await ensured).toBe(running === "true" ? "adopted" : "started");
+    }
+  });
+
   it("loads the vendored patched extension from the image, whatever the checkout holds", async () => {
     const { runner } = docker([networkUp()]);
     // The extension rides the image, so the host checkout is not asked.

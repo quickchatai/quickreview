@@ -136,6 +136,11 @@ finding cases are derived from state.db, number in the
 hundreds, and are rewritten by the daemon alone, so the store's sweep never
 lists them. Search them through the companion or OpenViking Studio (`W`).
 
+The reading pane shows the selected entry; one longer than the pane says how
+many lines are left, and the mouse wheel scrolls it in place (j/k and the
+arrows choose the entry). When part of memory did not answer, every count
+reads `N+?` and no empty line says the store, or the filter, holds nothing.
+
 | key | does |
 | --- | --- |
 | `[` / `]` | jump to the older / newer day |
@@ -298,6 +303,7 @@ type its key into the draft, so it answers nothing until `⏎` or Esc closes the
 box; click a list row on any surface to select it. Wheel over
 the companion column or the pi pane scrolls that surface's scrollback; over
 the board's detail, while it is longer than the pane, it scrolls the detail;
+on the memory, tickets and scan tabs it scrolls the selected item's text;
 elsewhere it moves the selection. Drag the companion column's left border to
 resize it — the only drag that is chrome rather than selection.
 

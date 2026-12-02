@@ -258,6 +258,25 @@ describe("actions wiring: the watcher on a real App", () => {
     expect(rig.learning.memory.sel).toBe(0);
   });
 
+  it("a companion filter binds the entry it highlights: a reload that reorders keeps p on it", async () => {
+    // MUTATION: leave selKey unset in setTimelineFilter — this fails.
+    const rig = makeRig();
+    rig.app.tab = "memory";
+    memoryScreen(rig);
+    await settle();
+    rig.driver.setMemoryFilter("false-positive");
+    const highlighted = applyMemoryFilter(timelineOrder(parseMemory(SAMPLE)), "false-positive")[0]!;
+    // A newer entry under the same tag lands: ordinal 0 of the filter is now it.
+    rig.mem.md = `<!-- 2026-08-21 10:00:00 [cc] -->\n#false-positive newest of all.\n\n${SAMPLE}`;
+    rig.learning.store.reloadMemory();
+    await settle();
+    memoryKey(rig, "p");
+    await settle();
+    const op = rig.mem.applied[0]! as Extract<MemoryOp, { op: "pin" }>;
+    expect(op.op).toBe("pin");
+    expect(op.expect).toBe(blockHash(highlighted.text));
+  });
+
   it("x x retires the filtered selection too", async () => {
     const rig = makeRig();
     rig.app.tab = "memory";
