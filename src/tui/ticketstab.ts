@@ -36,6 +36,10 @@ import { isActionableTicket, type TrackerTicket } from "./trackertickets.js";
 
 export interface TicketsTabState {
   sel: number;
+  /** The id of the ticket `sel` opened. A refresh re-reads the tracker, and a
+   * ticket filed or re-ranked meanwhile moves the rows, so the refresh finds
+   * the open ticket again by this, never by its old row number. */
+  selKey?: string;
   /** Lines scrolled into the selected ticket's body. */
   scroll: number;
   /** The furthest `scroll` the LAST PAINT could use — body lines minus the
@@ -107,8 +111,10 @@ export function renderTicketsTab(
     body = ticketsBody(read, tickets, sel, selected, st, leftW, rightW, rows - 2 - height);
     st.scrollMax = body.scrollMax;
     // Stored and painted offsets agree: a body that now fits (a resize) is
-    // scrolled back to where it is painted, never left above it.
-    st.scroll = Math.min(st.scroll, st.scrollMax);
+    // scrolled back to where it is painted, never left above it. With no
+    // ticket on screen (an unreadable refresh) there is no body to agree
+    // with, and the open ticket keeps its place for the next good read.
+    if (selected) st.scroll = Math.min(st.scroll, st.scrollMax);
     live = ticketsKeys(store, st);
   } while (barHeight("tickets", cols, live.bar) !== height && ++pass < 3);
   const { left, leftActions, right, bodyRows } = body;
@@ -244,10 +250,22 @@ export function installTicketsTab(
     st.sel = Math.max(0, Math.min(i, Math.max(0, list.length - 1)));
     st.scroll = 0;
     const ticket = list[st.sel];
+    st.selKey = ticket?.id;
     if (ticket) app.notice(sanitizeText(`ticket open → ${ticket.id} ${ticket.title}`));
   };
   store.onLoaded((part) => {
-    if (part === "tickets") st.sel = Math.min(st.sel, Math.max(0, visible().length - 1));
+    // A failed read says nothing about the list: the open ticket stays chosen.
+    if (part !== "tickets" || store.tickets.kind !== "read") return;
+    const list = visible();
+    const at = st.selKey === undefined ? -1 : list.findIndex((t) => t.id === st.selKey);
+    if (at >= 0) st.sel = at;
+    else {
+      st.sel = Math.min(st.sel, Math.max(0, list.length - 1));
+      // The open ticket is gone: whatever took its row is another ticket,
+      // read from its first line, not at the scroll reached in this one.
+      if (st.selKey !== undefined) st.scroll = 0;
+    }
+    st.selKey = list[st.sel]?.id;
   });
   let lastZones: Zone<TicketsAction>[] = [];
 
