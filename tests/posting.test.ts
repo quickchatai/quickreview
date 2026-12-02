@@ -415,7 +415,7 @@ describe("the closed tag grammar", () => {
           createReview: async () => ({ executed: true, response: { id: 1, comments: [] } }),
         } as never,
         store: {
-          registerBotComment: () => {},
+          registerGatedBotComment: () => {},
           logEvent: (kind: string, _pr: number | null, payload: unknown) =>
             events.push({ kind, payload }),
         } as never,
@@ -529,7 +529,7 @@ describe("submitReview", () => {
     });
 
   function fakeStore() {
-    return { registerBotComment: vi.fn(), logEvent: vi.fn() };
+    return { registerGatedBotComment: vi.fn(), logEvent: vi.fn() };
   }
 
   it("registers every posted comment id when the call executed", async () => {
@@ -542,8 +542,8 @@ describe("submitReview", () => {
     const out = await submitReview({ adapter, store }, review());
 
     expect(out.registered).toEqual([901]);
-    expect(store.registerBotComment).toHaveBeenCalledWith(900, 11, "review", null);
-    expect(store.registerBotComment).toHaveBeenCalledWith(901, 11, "review_comment", null);
+    expect(store.registerGatedBotComment).toHaveBeenCalledWith(900, 11, "review", null);
+    expect(store.registerGatedBotComment).toHaveBeenCalledWith(901, 11, "review_comment", null);
     expect(out.needs_backfill).toBe(false);
   });
 
@@ -556,8 +556,8 @@ describe("submitReview", () => {
     };
     await submitReview({ adapter, store }, review(), 3);
 
-    expect(store.registerBotComment).toHaveBeenCalledWith(900, 11, "review", 3);
-    expect(store.registerBotComment).toHaveBeenCalledWith(901, 11, "review_comment", 3);
+    expect(store.registerGatedBotComment).toHaveBeenCalledWith(900, 11, "review", 3);
+    expect(store.registerGatedBotComment).toHaveBeenCalledWith(901, 11, "review_comment", 3);
   });
 
   it("records the intent only in dry-run and asks for a registry backfill", async () => {
@@ -569,7 +569,7 @@ describe("submitReview", () => {
 
     expect(out.registered).toEqual([]);
     expect(out.needs_backfill).toBe(true);
-    expect(store.registerBotComment).not.toHaveBeenCalled();
+    expect(store.registerGatedBotComment).not.toHaveBeenCalled();
     expect(store.logEvent).toHaveBeenCalledWith(
       "review_post_intent",
       11,

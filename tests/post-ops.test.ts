@@ -1230,7 +1230,7 @@ describe("post.reply live", () => {
     // the reconcile's ungated-review audit reads this to excuse the reply's
     // wrapper review (execboundary.ts isGatedReplyWrapper)
     expect(rig.store.isBotComment(9100, "review_comment")).toBe(true);
-    expect(rig.store.botCommentIds(PR)).toContain(9100);
+    expect(rig.store.gatedCommentIds(PR)).toContain(9100);
     // the daemon's durable count of what the command landed (a lost worker's)
     expect(rig.store.commandPostsLanded(PR, "c-answer")).toBe(1);
   });
@@ -1400,7 +1400,7 @@ describe("post.reply: one owner per reply", () => {
         root,
         adapter,
         store: {
-          registerBotComment: () => {},
+          registerGatedBotComment: () => {},
           logEvent: () => {},
           reviewedHead: () => undefined,
           roundsFor: () => [],

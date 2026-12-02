@@ -119,7 +119,7 @@ export const POSTING_READ_DEADLINE_MS = 20_000;
 
 export type PostStore = Pick<
   StateStore,
-  "registerBotComment" | "logEvent" | "reviewedHead" | "roundsFor"
+  "registerGatedBotComment" | "logEvent" | "reviewedHead" | "roundsFor"
 >;
 
 /** A directory a PR's result files may live in. With `prefix`, only files whose
@@ -1092,7 +1092,7 @@ class PostOps {
     commentId: number,
     found: { id: number },
   ): PostOutcome {
-    this.d.store.registerBotComment(found.id, ctx.pr, "review_comment");
+    this.d.store.registerGatedBotComment(found.id, ctx.pr, "review_comment");
     this.audit(ctx, "post.reply", "already-posted");
     return alreadyConfirmedReply(ctx.pr, commentId);
   }
@@ -1287,7 +1287,7 @@ class PostOps {
     // The reply is the daemon's own gated comment: registered, so the reconcile's
     // ungated-review audit accounts for the review GitHub files it under.
     if (res.executed && typeof posted?.id === "number")
-      this.d.store.registerBotComment(posted.id, ctx.pr, "review_comment");
+      this.d.store.registerGatedBotComment(posted.id, ctx.pr, "review_comment");
     j.clearReplyAttempt(ctx.pr, marker);
     this.audit(ctx, "post.reply", "posted");
     return {

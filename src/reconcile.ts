@@ -922,6 +922,9 @@ export async function reconcileOnce(deps: ReconcileDeps): Promise<ReconcileRepor
   }
 
   // ---- 5. bot-comment registry backfill ----------------------------------
+  // What the bot AUTHORED, by its identity, however it was written: registered
+  // as authored, never as the gate's (`registerBotComment`), so the
+  // ungated-review audit below never takes a backfilled reply as gated.
   if (deps.backfillRegistry !== false) {
     await step("registry-backfill", async () => {
       for (const local of store.allPrs()) {
@@ -1182,7 +1185,7 @@ export async function reconcileOnce(deps: ReconcileDeps): Promise<ReconcileRepor
                 store.roundsFor(n).flatMap((r) => (r.posting_key ? [r.posting_key] : [])),
               ),
               reviewComments: commentsByReview(inlineFetched),
-              gatedCommentIds: store.botCommentIds(n),
+              gatedCommentIds: store.gatedCommentIds(n),
             },
             {
               botLogin: cfg.github.bot_login,
