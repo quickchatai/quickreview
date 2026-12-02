@@ -30,7 +30,15 @@ import { verifySignature } from "../src/webhook.js";
 // Static, not `await import()` inside the tests: cliops pulls in a large
 // graph, and a mid-test import puts its transform on the test's clock — the
 // one step that stretches without bound when the machine is loaded.
-import { derivedQueueOf, manualQueueOf, stalenessSimulation } from "../src/cliops.js";
+import {
+  derivedQueueOf,
+  manualQueueOf,
+  stalenessSimulation,
+  standsOnTriggerRequest,
+  tunnelProbeDeps,
+} from "../src/cliops.js";
+import { recheckFingerprint } from "../src/recheck.js";
+import { applyEvent } from "../src/statemachine.js";
 import { parseConfig } from "../src/config.js";
 import type { PrRef } from "../src/github.js";
 import {
@@ -107,6 +115,19 @@ describe("① tunnel + HMAC probe", () => {
     expect(r.detail).toContain("signed -> 502");
   });
 
+  // MUTATION: print "(want 401/403)" again while the predicate still takes 400 — this fails.
+  it("prints every forged-delivery status it accepts: a 400 passes, so the detail names 400", async () => {
+    const r = await probeTunnelHmac({
+      url: "u",
+      webhookSecret: SECRET,
+      post: async (_u, h) => ({
+        status: h["x-hub-signature-256"]!.endsWith("0".repeat(8)) ? 400 : 200,
+      }),
+    });
+    expect(r.pass).toBe(true);
+    expect(r.detail).toContain("forged -> 400 (want 400/401/403)");
+  });
+
   it("signs as the daemon verifies: its signed delivery passes the webhook's own check", async () => {
     const sent: Array<{ sig: string; body: string }> = [];
     await probeTunnelHmac({
@@ -122,6 +143,66 @@ describe("① tunnel + HMAC probe", () => {
     expect(first.sig).toBe(
       `sha256=${createHmac("sha256", SECRET).update(first.body).digest("hex")}`,
     );
+  });
+});
+
+describe("① under the polling shape: no webhook to sign, a route that refuses", () => {
+  /** The daemon's own route under `[ingress] shape = "polling"`: no secret,
+   * every delivery refused unread (webhook.ts `handleDelivery`). */
+  const pollingRoute: HttpPost = async () => ({ status: 404 });
+
+  // MUTATION: drop the `polling` branch from probeTunnelHmac — the signed
+  // delivery a polling route refuses fails a healthy install, and this fails.
+  it("passes a healthy polling-only install: one delivery, refused with 404, and nothing signed", async () => {
+    const seen: Array<Record<string, string>> = [];
+    const r = await probeTunnelHmac({
+      url: "http://127.0.0.1:8787/webhook",
+      webhookSecret: "",
+      polling: true,
+      post: async (u, h, b) => {
+        seen.push(h);
+        return pollingRoute(u, h, b);
+      },
+    });
+    expect(r.pass).toBe(true);
+    expect(r.detail).toContain("polling");
+    expect(r.detail).toContain("-> 404 (want 404");
+    expect(seen).toHaveLength(1);
+  });
+
+  it("fails a polling-only install whose route takes a delivery", async () => {
+    const r = await probeTunnelHmac({
+      url: "u",
+      webhookSecret: "",
+      polling: true,
+      post: async () => ({ status: 200 }),
+    });
+    expect(r.pass).toBe(false);
+    expect(r.detail).toContain("-> 200");
+  });
+
+  // MUTATION: build the tunnel deps without `polling: !webhooksEnabled(cfg)`
+  // in cliops — a polling install's ① signs with a secret it never had, and this fails.
+  it("the checklist's wiring: the polling shape reads no webhook secret and probes the refusal", async () => {
+    const secretsDir = scratch();
+    const polling = {
+      ...checklistCfg,
+      ingress: { ...checklistCfg.ingress, shape: "polling" as const },
+      github: { ...checklistCfg.github, secrets_dir: secretsDir },
+    };
+    const deps = tunnelProbeDeps(polling, pollingRoute);
+    expect(deps).toMatchObject({ polling: true, webhookSecret: "" });
+    expect((await probeTunnelHmac(deps)).pass).toBe(true);
+    // An App install reads its secret and signs with it.
+    writeFileSync(join(secretsDir, "webhook_secret"), `${SECRET}\n`);
+    const app = {
+      ...checklistCfg,
+      ingress: { ...checklistCfg.ingress, shape: "none" as const },
+      github: { ...checklistCfg.github, secrets_dir: secretsDir },
+    };
+    const appDeps = tunnelProbeDeps(app, fakeReceiver);
+    expect(appDeps).toMatchObject({ polling: false, webhookSecret: SECRET });
+    expect((await probeTunnelHmac(appDeps)).pass).toBe(true);
   });
 });
 
@@ -222,6 +303,61 @@ describe("④ push does not review — any unsolicited round, and a REAL fixture
   );
 });
 
+describe('④ under trigger = "all": the simulation runs production\'s push path (selfscan)', () => {
+  const allCfg = (onPush: boolean) => ({
+    ...checklistCfg,
+    github: { ...checklistCfg.github, trigger: "all" as const },
+    recheck: { ...checklistCfg.recheck, enabled: true, on_push: onPush },
+  });
+
+  // MUTATION: drop `onHeadPush` from stalenessSimulation's reconcile — the
+  // push recheck production asks never claims the pushed head, "all" queues a
+  // full round there, and this fails.
+  it(
+    "the pushed head of an approved PR goes to the push recheck production asks, so no round is issued",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const sim = stalenessSimulation(allCfg(true), scratch());
+      const r = await probeStalenessWake(sim);
+      expect(r.detail).toContain("push stayed quiet");
+      expect(r.pass).toBe(true);
+      expect(
+        sim.store.hasRecheck(
+          sim.fixture.number,
+          recheckFingerprint({ trigger: "push" }, sim.fixture.head_sha),
+        ),
+      ).toBe(true);
+    },
+  );
+
+  // MUTATION: drop the `everyHeadAsked` branch from probeStalenessWake — the
+  // round "all" asks for at every head reads as unsolicited, and this fails.
+  it(
+    'with the push recheck off, "all" asks a review of every head: the round at the pushed head is that ask, never unsolicited',
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const sim = stalenessSimulation(allCfg(false), scratch());
+      const r = await probeStalenessWake(sim);
+      expect(sim.issuedOrders().map((o) => o.pr)).toEqual([sim.fixture.number]);
+      expect(r.detail).not.toContain("unsolicited");
+      expect(r.detail).toContain('trigger = "all"');
+      expect(r.pass).toBe(true);
+    },
+  );
+
+  it("label mode with the push recheck off still fails any round the push produced", async () => {
+    const r = await probeStalenessWake({
+      fixture: { number: 4242, head_sha: "beef0000", approved_sha: "cafe1111" },
+      injectStalePr: () => {},
+      runStalenessReconcile: async () => {},
+      issuedOrders: () => [{ pr: 4242, round_type: "first" }],
+      everyHeadAsked: false,
+    });
+    expect(r.pass).toBe(false);
+    expect(r.detail).toContain("unsolicited first round");
+  });
+});
+
 describe("② derived queue (selfscan)", () => {
   it("live: a reviewing PR already had its trigger consumed, so it is not owed; dry-run keeps it", async () => {
     const rows = [
@@ -229,8 +365,8 @@ describe("② derived queue (selfscan)", () => {
       { number: 2, state: "reviewing" },
       { number: 3, state: "tracked" },
     ] as const;
-    expect(derivedQueueOf(rows, false)).toEqual([1]);
-    expect(derivedQueueOf(rows, true)).toEqual([1, 2]);
+    expect(derivedQueueOf(rows, false, () => true)).toEqual([1]);
+    expect(derivedQueueOf(rows, true, () => true)).toEqual([1, 2]);
   });
 
   it("dry-run: a PR reviewed at its current head keeps a trigger reconcile suppresses — dropped from the manual side; a withdrawn trigger counts nowhere", async () => {
@@ -246,7 +382,7 @@ describe("② derived queue (selfscan)", () => {
     const verdictHeads: Record<number, string> = { 2: "h2", 3: "h3", 4: "h4", 5: "h5-old" };
     for (const [n, head] of Object.entries(verdictHeads))
       store.logEvent("verdict_applied", Number(n), { head_sha: head, verdict: "COMMENT" });
-    const derived = derivedQueueOf(store.allPrs(), true);
+    const derived = derivedQueueOf(store.allPrs(), true, (pr) => standsOnTriggerRequest(store, pr));
     expect(derived).toEqual([1, 2]);
     const manual = (found: number[], dryRun = true) =>
       manualQueueOf(
@@ -314,13 +450,92 @@ describe("② derived queue (selfscan)", () => {
       // so 14 is owed and the pass then queues it.
       const before = manualQueueOf(label, "label", dryRun, BOT, store);
       await reconcileOnce({ cfg: runCfg, store, adapter, hooks });
-      const derived = derivedQueueOf(store.allPrs(), dryRun);
+      const derived = derivedQueueOf(store.allPrs(), dryRun, (pr) =>
+        standsOnTriggerRequest(store, pr),
+      );
       expect(before.sort((a, b) => a - b)).toEqual(derived);
       const after = manualQueueOf(label, "label", dryRun, BOT, store);
       expect(after.sort((a, b) => a - b)).toEqual(derived);
       expect(derived).toEqual(dryRun ? [10, 14] : [10, 14, 15]);
     });
   }
+});
+
+describe("② work queued without a label or team request (selfscan)", () => {
+  // MUTATION: count every queued row in derivedQueueOf again (drop the
+  // `standsOnRequest` filter) — the PR `trigger = "all"` queued, and the
+  // operator's review-now, read as extra, and this fails.
+  it(
+    'a PR queued by trigger = "all", or by a request that is no label or team request, is not extra; a label that arrived after the pass still counts',
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const store = new StateStore(":memory:");
+      const runCfg = {
+        ...checklistCfg,
+        dry_run: false,
+        github: { ...checklistCfg.github, trigger: "all" as const },
+      };
+      const label = [hit(10)];
+      const open = [10, 20, 30, 40].map((n) => openRef(n, `h${n}`));
+      const adapter: ReconcileAdapter = {
+        searchLabelTriggered: async () => label,
+        searchTeamTriggered: async () => [],
+        listOpenPrs: async () => open,
+        getPr: async (n) => open.find((r) => r.number === n) ?? openRef(n, `h${n}`, "closed"),
+        listBotReviewComments: async () => [],
+      };
+      const hooks: SessionHooks = {
+        async dispatchRound() {},
+        async inject() {},
+        async archiveAndClose() {},
+      };
+      // 30 and 40 are tracked and quiet at the pass; "all" queues 20 (and the
+      // tracked ones it has not reviewed yet), the label queues 10.
+      for (const n of [30, 40]) {
+        seedPr(store, n, "tracked", `h${n}`);
+        // A finished round at the head: "all" has this head handled.
+        const id = store.startRound(n, "first", [], 60);
+        store.db.prepare("UPDATE rounds SET head_sha = ? WHERE id = ?").run(`h${n}`, id);
+        store.finishRound(id, "COMMENT", null);
+      }
+      await reconcileOnce({ cfg: runCfg, store, adapter, hooks });
+      expect(store.getPr(20)?.state).toBe("queued");
+      // After the pass: the operator's review-now on 30, and a label on 40
+      // whose webhook queued it before the next pass observed the label.
+      applyEvent(store, 30, { type: "trigger", source: "manual" }, {}, { botLogin: BOT });
+      applyEvent(store, 40, { type: "trigger", source: "label" }, {}, { botLogin: BOT });
+      const queued = store
+        .allPrs()
+        .filter((r) => r.state === "queued")
+        .map((r) => r.number);
+      expect(queued).toEqual(expect.arrayContaining([10, 20, 30, 40]));
+      const derived = derivedQueueOf(store.allPrs(), false, (pr) =>
+        standsOnTriggerRequest(store, pr),
+      );
+      expect(derived).toEqual([10, 40]);
+      const r = await probeQueueDiff({
+        labelTriggered: async () =>
+          manualQueueOf(label.concat(hit(40)), "label", false, BOT, store),
+        teamTriggered: async () => [],
+        derivedQueue: () => derived,
+      });
+      expect(r.detail).not.toContain("extra");
+      expect(r.pass).toBe(true);
+    },
+  );
+
+  it("a PR the passes never observed is counted: its backing is unknown, never assumed absent", () => {
+    const store = new StateStore(":memory:");
+    seedPr(store, 7, "queued", "h7");
+    expect(standsOnTriggerRequest(store, 7)).toBe(true);
+    store.observeTriggerLevel(7, "label", false);
+    // One kind observed is not both: still unknown.
+    expect(standsOnTriggerRequest(store, 7)).toBe(true);
+    store.observeTriggerLevel(7, "team_request", false);
+    expect(standsOnTriggerRequest(store, 7)).toBe(false);
+    store.observeTriggerLevel(7, "team_request", true);
+    expect(standsOnTriggerRequest(store, 7)).toBe(true);
+  });
 });
 
 const BOT = "example-review[bot]";
@@ -434,6 +649,16 @@ describe("⑦ digest presence", () => {
     const r = probeDigest(digestFixture({ digest: "# EOD", headline: null }));
     expect(r.pass).toBe(false);
     expect(r.detail).toContain("no digest_headline");
+  });
+
+  // MUTATION: skip the comparison when today's digest yields no headline
+  // (`expected !== undefined &&` again) — yesterday's headline passes, and this fails.
+  it("fails when today's digest has no headline line to match: a standing headline proves nothing about today", () => {
+    const r = probeDigest(
+      digestFixture({ digest: "# EOD\n\n## Rounds\n---\n", headline: "yesterday: 1 round" }),
+    );
+    expect(r.pass).toBe(false);
+    expect(r.detail).toContain("no headline");
   });
 
   it("fails on an empty digest", () => {
