@@ -1219,12 +1219,14 @@ export function toolDefinitions(engine: SetupEngine): QcrTool[] {
     execute: async (_id, params) => {
       const r = await engine.proposePins((params as { entries?: unknown } | undefined)?.entries);
       if (!r.ok) return refused("Pin proposals", r);
-      const over = r.projected_chars > r.budget_chars;
+      const over = r.projected_chars !== null && r.projected_chars > r.budget_chars;
       return text(
         [
           `Proposed ${r.proposed.length} entr${r.proposed.length === 1 ? "y" : "ies"} for the owner to pin${r.replaced > 0 ? ` (replacing ${r.replaced} earlier proposals)` : ""}:`,
           ...r.proposed.map((p) => `  ☆ ${p.ts} [${p.id}#${p.block}] ${p.excerpt} — ${p.why}`),
-          `Pinned head: ${r.pinned_chars} characters now, ${r.projected_chars} if he pins them all (budget ~${r.budget_chars})${over ? " — OVER: propose fewer, or shorter entries" : ""}.`,
+          r.budget_unknown !== null
+            ? `Pinned head: size UNKNOWN — ${r.budget_unknown} (budget ~${r.budget_chars}).`
+            : `Pinned head: ${r.pinned_chars} characters now, ${r.projected_chars} if he pins them all (budget ~${r.budget_chars})${over ? " — OVER: propose fewer, or shorter entries" : ""}.`,
           "Tell him they are marked ☆ on the TUI's memory tab ([2]); he pins with p. You do not pin them.",
         ].join("\n"),
         { proposed: r.proposed.length, projected_chars: r.projected_chars },

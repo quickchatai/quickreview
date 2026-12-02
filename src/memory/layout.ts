@@ -118,6 +118,26 @@ export function pinnedIdFor(id: string): string {
   return `${PINNED_AREA}/${nameOfId(id)}`;
 }
 
+/**
+ * The text entry `id` carries once pinned — what the pinned head then
+ * delivers for it: `from=<area>` in its header, recording the area it is
+ * pinned from NOW (where an unpin returns it): a `from=` already there is
+ * replaced, and an entry at the root (no area to name) carries none, so an
+ * unpin never moves it somewhere it did not live; and `#pinned` at its front
+ * unless the header already has it, trimmed, with one trailing newline. The
+ * store's pin writes exactly these bytes (src/openviking/store.ts), and
+ * setup's pin proposals price them (src/setup/tuning.ts).
+ */
+export function pinnedText(id: string, text: string): string {
+  const area = areaOfId(id);
+  const tagged =
+    area === ""
+      ? withoutHeaderTag(text, FROM_TAG)
+      : withHeaderTagValues(text, { [FROM_TAG]: area });
+  if (tagged === "") return "";
+  return `${parseHashTags(tagged).includes(PINNED_TAG) ? tagged : `#${PINNED_TAG} ${tagged}`}\n`;
+}
+
 /** One or two lowercase segments — an area this layout can spell. */
 const AREA_RE = /^[a-z][a-z0-9_-]*(?:\/[a-z][a-z0-9_-]*)?$/;
 

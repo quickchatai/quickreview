@@ -460,6 +460,31 @@ describe("profile write tools: validate, diff, commit", () => {
     expect(existsSync(join(dir, "state", INTERVIEW_FILE))).toBe(false);
   });
 
+  // MUTATION: always seed an absent profile.toml with
+  // newProfileText(DEFAULT_BASE) in profileApply — this fails.
+  it("a profile that loads with no profile.toml keeps its base: the write adds no extends", () => {
+    liveConfig("acme");
+    write(join(profileDir("acme"), "addenda", ".gitkeep"), "");
+    const before = engine().profileValidate();
+    if (!("check" in before) || !before.check.ok) throw new Error("expected a loading profile");
+    expect(before.check.summary.chain.map((l) => l.name)).toEqual(["acme"]);
+    const r = applied(
+      engine().profileApply({
+        priorities: answers({ security: "critical" }),
+        goals: "g",
+        write: true,
+      }),
+    );
+    expect(r.created).toBe(false);
+    const text = readFileSync(join(profileDir("acme"), "profile.toml"), "utf8");
+    expect(text).not.toMatch(/^extends/m);
+    expect(text).toContain("[lenses.pass-security]");
+    const after = engine().profileValidate();
+    if (!("check" in after) || !after.check.ok) throw new Error("expected a loading profile");
+    expect(after.check.summary.chain.map((l) => l.name)).toEqual(["acme"]);
+    expect(after.check.summary.posting).toEqual(before.check.summary.posting);
+  });
+
   it("a write is refused until the four points are covered: every concern and the goals", () => {
     liveConfig("acme");
     const r = engine().profileApply({ priorities: { security: "critical" }, write: true });
@@ -1211,11 +1236,15 @@ describe("pin proposals go to the operator", () => {
     ]);
     if (!r.ok) throw new Error(r.errors.join("; "));
     expect(r.proposed.map((p) => p.id)).toEqual(["a", "b"]);
-    // The head as delivered: the pinned texts joined by one blank line.
+    // The head as delivered: the pinned texts joined by one blank line —
+    // each proposal as pinning writes it, `#pinned` at its front.
     expect(r.pinned_chars).toBe("pinned one".length);
     expect(r.projected_chars).toBe(
-      ["pinned one", "#survey Views are thin.", "#survey Money in cents."].join("\n\n").length,
+      ["pinned one", "#pinned #survey Views are thin.", "#pinned #survey Money in cents."].join(
+        "\n\n",
+      ).length,
     );
+    expect(r.budget_unknown).toBeNull();
     expect(applied).toEqual([]);
     const file = JSON.parse(readFileSync(join(dir, "state", PIN_PROPOSALS_FILE), "utf8"));
     expect(file.entries[0]).toMatchObject({
@@ -1231,6 +1260,77 @@ describe("pin proposals go to the operator", () => {
     expect(
       parsePinProposals(JSON.stringify({ ...file, entries: [file.entries[0], hashless] })),
     ).toMatchObject({ state: "unreadable", error: expect.stringMatching(/entries\[1\]/) });
+  });
+
+  // MUTATION: price the projection with `{ ...e, pinned: true }` (the
+  // entry's current text) in proposePins — this fails.
+  it("prices a proposal as the longer text pinning puts in the head", async () => {
+    const mem = fakeMemory([
+      entry("experiences/a.md", "#survey Views are thin."),
+      entry("preferences/pinned/c.md", "pinned one", true),
+    ]);
+    const r = await engine(mem).proposePins([
+      { id: "experiences/a.md", ts: "2026-09-29 09:00:00", block: 0, why: "every view PR" },
+    ]);
+    if (!r.ok) throw new Error(r.errors.join("; "));
+    // The pin moves it out of experiences/: `from=` says where an unpin returns it.
+    expect(r.projected_chars).toBe(
+      ["pinned one", "#pinned #survey from=experiences Views are thin."].join("\n\n").length,
+    );
+  });
+
+  // The pin's own rule for `from=` (memory/layout.ts `pinnedText`): it names
+  // where the entry lives NOW — a stale one is replaced, and an entry at the
+  // root carries none.
+  // MUTATION: add `from=` in pinnedText only when the header lacks one, and
+  // keep a root entry's text as it is — the price counts bytes the pin never
+  // writes, and this fails.
+  it("prices a proposal by the from= the pin writes: a stale one replaced, none at the root", async () => {
+    const mem = fakeMemory([
+      entry("experiences/b.md", "#survey from=cases Views are thin."),
+      entry("z.md", "#survey from=cases Root note."),
+    ]);
+    const r = await engine(mem).proposePins([
+      { id: "experiences/b.md", ts: "2026-09-29 09:00:00", block: 0, why: "every view PR" },
+      { id: "z.md", ts: "2026-09-29 09:00:00", block: 0, why: "every view PR" },
+    ]);
+    if (!r.ok) throw new Error(r.errors.join("; "));
+    expect(r.projected_chars).toBe(
+      ["#pinned #survey from=experiences Views are thin.", "#pinned #survey Root note."].join(
+        "\n\n",
+      ).length,
+    );
+  });
+
+  // MUTATION: read memory with `read()` alone in proposePins (no sweep) —
+  // this fails.
+  it("a memory read that skipped files leaves the pinned head's size unknown, never a number", async () => {
+    const entries = [entry("a", "#survey Views are thin."), entry("c", "pinned one", true)];
+    const mem = Object.assign(fakeMemory(entries), {
+      sweep: async () => ({ entries, unread: ["read viking://x/preferences/pinned/d.md: 500"] }),
+    });
+    const r = await engine(mem).proposePins([
+      { id: "a", ts: "2026-09-29 09:00:00", block: 0, why: "every view PR trips on this" },
+    ]);
+    if (!r.ok) throw new Error(r.errors.join("; "));
+    expect(r.proposed.map((p) => p.id)).toEqual(["a"]);
+    expect(r.pinned_chars).toBeNull();
+    expect(r.projected_chars).toBeNull();
+    expect(r.budget_unknown).toMatch(/could not be read.*pinned\/d\.md/);
+  });
+
+  // MUTATION: drop the `prior.state === "unreadable"` refusal in proposePins
+  // — this fails.
+  it("refuses to replace a prior proposals file that is not a proposals file", async () => {
+    const mem = fakeMemory([entry("a", "#survey Views are thin.")]);
+    const path = join(dir, "state", PIN_PROPOSALS_FILE);
+    write(path, '{"proposed_at": "2026-09-28T10:00:00Z"}\n');
+    const r = await engine(mem).proposePins([
+      { id: "a", ts: "2026-09-29 09:00:00", block: 0, why: "every view PR trips on this" },
+    ]);
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.errors.join("\n")).toMatch(/not a proposals file.*move it aside/);
+    expect(readFileSync(path, "utf8")).toBe('{"proposed_at": "2026-09-28T10:00:00Z"}\n');
   });
 
   it("refuses an unknown or already-pinned entry, a missing reason, and more than a handful", async () => {

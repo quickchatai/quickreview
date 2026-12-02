@@ -165,8 +165,10 @@ export function plainTuning(t: LensTuning): Record<string, string | boolean> {
 }
 
 /** The config the boot applies a profile's family overlays to: the live
- * config.toml, or the shipped defaults while there is none yet. A live config
- * that does not load is the answer itself: the daemon boots on no profile. */
+ * config.toml as the daemon parses it, or the shipped defaults while there is
+ * none yet. Its `[security]`, `[state_machines]` and `[models]` are what the
+ * profile's family tables meet at boot. A live config that does not load is
+ * the answer itself: the daemon boots on no profile. */
 export function bootConfig(
   env: InstallEnv,
 ): { ok: true; cfg: Config } | { ok: false; error: string } {
@@ -223,8 +225,9 @@ export function checkProfile(
     loadProfileStateMachines(home.root, name, lookup);
     loadProfileThreatModel(home.root, name, lookup);
     // The family overlays the boot applies to the resolved config refuse what
-    // no single loader sees (two one-family reviews at once, a risk pass the
-    // config's tiers pin): applied here over the live config, as at boot.
+    // no single loader sees (two one-family reviews at once — one of them
+    // set in config.toml — or a risk pass the config's tiers pin): applied
+    // here over the live config, as the boot applies them.
     if (!base.ok) return { ok: false, errors: [base.error] };
     applyProfileOverlays(
       home.root,
@@ -355,13 +358,14 @@ const sameTables = (a: Record<string, RawLensTable>, b: Record<string, RawLensTa
   return norm(a) === norm(b);
 };
 
-/** A new profile.toml: extends a base, says why it exists. */
-export function newProfileText(base: string): string {
+/** A new profile.toml: says why it exists, and extends `base` — or nothing,
+ * for a profile that already loads as a base of its own. */
+export function newProfileText(base: string | null): string {
   return (
     "# The repo profile setup writes. The [lenses.<pass>] tables are\n" +
     "# kept in step with the setup interview by `setup_profile_apply`; edit\n" +
     "# anything by hand too, then check it with `qcr setup validate`.\n" +
-    `extends = ${JSON.stringify(base)}\n`
+    (base === null ? "" : `extends = ${JSON.stringify(base)}\n`)
   );
 }
 
