@@ -27,7 +27,7 @@ import {
 } from "../src/tui/digesttab.js";
 import { stripAnsi } from "../src/tui/paint.js";
 import type { ControlRequest, ControlSender } from "../src/tui/livecontrol.js";
-import type { PrRuntime } from "../src/state.js";
+import type { PrRuntime, StatusSnapshot } from "../src/state.js";
 import type { RemoteResult, SshRunner } from "../src/tui/remote.js";
 import { learningRig, settle } from "./helpers/tui-rig.js";
 
@@ -345,6 +345,82 @@ describe("quick-message input box", () => {
     streams.type("q");
     streams.type("y"); // q asks before it quits
     await running;
+  });
+
+  const twoPrs = (numbers: number[]): StatusSnapshot => ({
+    written_at: "",
+    dry_run: true,
+    prs: numbers.map((number) => ({
+      number,
+      state: "reviewing",
+      title: `pr ${number}`,
+      head_sha: "x",
+      stale_recheck: 0,
+    })),
+    running_rounds: 0,
+    total_spend_usd: 0,
+    heartbeat: "",
+  });
+
+  // The poll moves the selection too: the selected PR closed, the board lands
+  // on the next row, and nothing typed for the closed PR may follow it there.
+  it("a poll that moves the selection off a closed PR never carries its draft into the next PR's box", async () => {
+    const streams = fakeStreams();
+    const app = new App(TUI_DEFAULTS, async () => fail(), streams.out, streams.input);
+    installMessageHooks(app, { send: async () => {} });
+    const poll = (s: StatusSnapshot): void => {
+      app.poller.state.snapshot = s;
+      (app as unknown as { onPoll(): void }).onPoll();
+    };
+    const running = app.run();
+    app.poller.stop(); // only these polls
+    poll(twoPrs([1, 2]));
+    expect(app.currentPr()).toBe(1);
+    streams.type("m");
+    streams.type("for #1 only");
+    streams.type(Buffer.from("\x1b")); // Esc keeps the draft
+    poll(twoPrs([2])); // #1 closed
+    expect(app.currentPr()).toBe(2);
+    streams.type("m");
+    expect(app.view.inputBox?.target).toBe("#2 (a message to its session)");
+    expect(app.view.inputBox?.text).toBe("");
+    streams.type(Buffer.from("\x1b"));
+    app.quit();
+    await running;
+  });
+
+  // MUTATION: restore the draft into whichever session's box opens next — red.
+  it("a cancelled draft reopens only in the box of the session it was typed for", () => {
+    const streams = fakeStreams();
+    const app = new App(TUI_DEFAULTS, async () => fail(), streams.out, streams.input);
+    const key = (s: string): void =>
+      (app as unknown as { handleInput(b: Buffer): void }).handleInput(Buffer.from(s));
+    app.openMessageBox("pr-1");
+    key("for #1 only");
+    key("\x1b");
+    app.openMessageBox("pr-2");
+    expect(app.view.inputBox?.text).toBe("");
+    app.openMessageBox("pr-1"); // straight back, no Esc on #2's empty box
+    expect(app.view.inputBox?.text).toBe("for #1 only");
+  });
+
+  // Sibling: another PR's detail starts at its top on every route the
+  // selection moves by, the poll's included. MUTATION: set selectedPr in
+  // onPoll without the selection bookkeeping — red.
+  it("a poll that moves the selection starts the next PR's detail at its top", () => {
+    const streams = fakeStreams();
+    const app = new App(TUI_DEFAULTS, async () => fail(), streams.out, streams.input);
+    const poll = (s: StatusSnapshot): void => {
+      app.poller.state.snapshot = s;
+      (app as unknown as { onPoll(): void }).onPoll();
+    };
+    poll(twoPrs([1, 2]));
+    app.view.detailScroll = 12;
+    poll(twoPrs([1, 2])); // the same PR stays selected: the operator's scroll stays
+    expect(app.view.detailScroll).toBe(12);
+    poll(twoPrs([2]));
+    expect(app.currentPr()).toBe(2);
+    expect(app.view.detailScroll).toBe(0);
   });
 });
 

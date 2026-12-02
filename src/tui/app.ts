@@ -699,7 +699,9 @@ export class App {
       this.view.dryRun = snap.dry_run;
       const sorted = visiblePrs(this.view);
       this.view.selected = reselect(sorted, this.selectedPr, this.view.selected);
-      this.selectedPr = sorted[this.view.selected]?.number;
+      // A selected PR that closed moves the selection to the next row: what
+      // belonged to it goes, as on every other route the selection moves by.
+      this.pointAt(sorted[this.view.selected]?.number);
     }
     this.view.health = this.poller.health();
     void this.refreshEvents();
@@ -860,16 +862,24 @@ export class App {
     return true;
   }
 
+  /** Point the selection at `pr`, dropping what belonged to the PR it leaves.
+   * Every route that moves the selection runs this — a key, the mouse, a
+   * filter, the companion, and a poll that finds the selected PR gone. */
+  private pointAt(pr: number | undefined): void {
+    if (pr !== this.selectedPr) {
+      this.msgDraft = undefined; // a cancelled draft belongs to the PR it was typed for
+      this.view.detailScroll = 0; // another PR's detail starts at its top
+    }
+    this.selectedPr = pr;
+    // Another PR's progress is never shown, not even while this one's read is pending.
+    if (this.view.progress?.pr !== pr) this.view.progress = undefined;
+  }
+
   /** The selection now points at `pr`: everything that shows the selected PR
    * follows it — the progress panel (another PR's is never shown), the
    * detail, and the mirrored session. */
   private selectionMoved(pr: number | undefined): void {
-    if (pr !== this.selectedPr) {
-      this.msgDraft = ""; // a cancelled draft belongs to the PR it was typed for
-      this.view.detailScroll = 0; // another PR's detail starts at its top
-    }
-    this.selectedPr = pr;
-    if (this.view.progress?.pr !== pr) this.view.progress = undefined;
+    this.pointAt(pr);
     // An offered row (not tracked yet) has no detail, round or session to
     // read: its pane is the PR list's own fields and the way to review it.
     if (pr !== undefined && this.offeredSelected()) {
@@ -936,7 +946,9 @@ export class App {
 
   /** The session the open input box targets; draft survives Esc. */
   private msgSession: string | undefined;
-  private msgDraft = "";
+  /** The cancelled message and the session it was typed for: Esc keeps it,
+   * and only that session's box gets it back. */
+  private msgDraft: { session: string; text: string } | undefined;
   /** When set, the input box belongs to a tab prompt (memory edits,
    * proposal-reject reasons) — submit goes here, not to sendMessage. */
   private inputSubmit: ((text: string) => void) | undefined;
@@ -947,7 +959,7 @@ export class App {
     const pr = /^pr-(\d+)$/.exec(session)?.[1];
     this.view.inputBox = {
       target: pr ? `#${pr} (a message to its session)` : session,
-      text: this.msgDraft,
+      text: this.msgDraft?.session === session ? this.msgDraft.text : "",
     };
     this.repaint();
   }
@@ -975,7 +987,8 @@ export class App {
       case "escape":
         if (this.inputSubmit)
           this.inputSubmit = undefined; // tab prompts keep no draft
-        else this.msgDraft = box.text; // preserved until board navigation
+        else if (this.msgSession !== undefined)
+          this.msgDraft = { session: this.msgSession, text: box.text }; // preserved until board navigation
         this.view.inputBox = undefined;
         break;
       case "enter": {
@@ -988,7 +1001,7 @@ export class App {
           if (text.length > 0) submit(text);
           break;
         }
-        this.msgDraft = "";
+        this.msgDraft = undefined;
         if (text.length > 0 && session) {
           if (this.hooks.sendMessage) void this.hooks.sendMessage(session, text, this);
           else this.notice(`✖ msg ${session} undelivered (sender not wired)`);
@@ -1483,7 +1496,7 @@ export class App {
         }
         const sorted = visiblePrs(this.view);
         this.view.selected = moveSelection(this.view.selected, delta, sorted.length);
-        this.msgDraft = ""; // board navigation drops a cancelled draft
+        this.msgDraft = undefined; // board navigation drops a cancelled draft
         this.selectionMoved(sorted[this.view.selected]?.number);
         break;
       }

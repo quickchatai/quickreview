@@ -243,10 +243,15 @@ it("an older events response finishing late never replaces a newer one", async (
 it("selecting another PR (click, wheel, deep link) drops a cancelled message draft like j/k does", () => {
   const h = harness();
   h.poll(snap("aaa"));
-  const app = h.app as unknown as { msgDraft: string };
-  app.msgDraft = "cancelled text for 5012";
+  const key = (s: string): void =>
+    (h.app as unknown as { handleInput(b: Buffer): void }).handleInput(Buffer.from(s));
+  h.app.openMessageBox("pr-5012");
+  key("cancelled text for 5012");
+  key("\x1b"); // Esc keeps the draft
   expect(h.app.selectPr(5013)).toBe(true);
-  expect(app.msgDraft).toBe("");
+  expect(h.app.selectPr(5012)).toBe(true);
+  h.app.openMessageBox("pr-5012");
+  expect(h.app.view.inputBox?.text).toBe("");
 });
 
 it("the quit prompt paints on a terminal narrower than its box", async () => {
