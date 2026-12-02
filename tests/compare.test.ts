@@ -12,6 +12,7 @@ import {
   blockerParity,
   checkAnchors,
   comparePr,
+  extractAllFindings,
   extractBlockers,
   hunkLineNumbers,
   invariantScan,
@@ -654,6 +655,37 @@ describe("(d) settled threads", () => {
       ],
     })[0]!;
     expect(settledThreadViolations([finding], parseSettledThreads(ledger))).toHaveLength(0);
+  });
+
+  // The ledger's canonical line settles several threads at once
+  // (`SETTLED: <thread-id>: <reason> | ...`, prompts/conversation-system.md):
+  // each item is its own thread, with its own file and theme, read by the one
+  // parser the round digest uses (ledgercarry.ts `settledItems`).
+  // MUTATION: push the whole `SETTLED:` line as one entry again — this fails.
+  it("reads each item of a canonical multi-thread SETTLED line as its own thread", () => {
+    const canonical = [
+      "LEDGER PR #501 @ abc1234",
+      "F1 [P1/0.9][delivery] api/handler.py:11 — token validation → open thread:9",
+      "SETTLED: T3: `web/ui.tsx` memoization concern benchmarked as irrelevant | T5: `api/handler.py` helper naming conceded | T7: `api/retry.py` retry ceiling of five attempts is intended",
+    ].join("\n");
+    const s = parseSettledThreads(canonical);
+    expect(s.map((e) => e.path)).toEqual(["web/ui.tsx", "api/handler.py", "api/retry.py"]);
+    const findings = extractAllFindings({
+      source: "sandbox",
+      state: "COMMENT",
+      body: "",
+      comments: [
+        {
+          path: "api/retry.py",
+          line: 8,
+          body: "[question] Is a retry ceiling of five attempts intended?",
+        },
+      ],
+    });
+    const v = settledThreadViolations(findings, s);
+    expect(v).toHaveLength(1);
+    expect(v[0]!.settled.text).toContain("T7");
+    expect(parseSettledThreads("SETTLED: none")).toEqual([]);
   });
 
   // Gate (d) is about ANY finding, not only blockers: a question or a nit that

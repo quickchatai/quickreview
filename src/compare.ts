@@ -25,6 +25,7 @@ import { join } from "node:path";
 import { checkAnchor, runsByPath, type Side } from "@quickchatai/pi-quickreview/src/anchors.js";
 import { MUTATION_KINDS, type MutationKind } from "@quickchatai/pi-quickreview/src/gate.js";
 import { parseHunkHeader } from "@quickchatai/pi-quickreview/src/hunkheader.js";
+import { SETTLED_LINE_RE, settledItems } from "@quickchatai/pi-quickreview/src/ledgercarry.js";
 import {
   CHECK_THIS_TAG,
   DEFERRED_TAG,
@@ -678,22 +679,38 @@ export interface SettledEntry {
   theme: string[];
 }
 
+function settledEntry(text: string): SettledEntry {
+  return {
+    path: pathFrom(text).path,
+    text: text.slice(0, 200),
+    theme: themeWords(text.replace(/\bSETTLED\b/g, " ")),
+  };
+}
+
 /** Parse SETTLED rows out of an archived ledger (`archive/pr-<n>/ledger.md`).
- * A row is any line that carries the SETTLED marker. */
+ * The ledger format's own line, `SETTLED: <thread-id>: <reason> | ...`,
+ * settles one thread per item (ledgercarry.ts `settledItems`, the digest's
+ * reader), so each item is an entry with its own file and theme; folded
+ * together, one thread's re-raise is diluted by the others' words and judged
+ * against the first item's file. Any other line carrying the marker (a table
+ * row, a prose bullet) is one entry. */
 export function parseSettledThreads(ledgerMd: string): SettledEntry[] {
   const out: SettledEntry[] = [];
   for (const raw of ledgerMd.split("\n")) {
-    const line = raw.trim();
+    const line = raw.trim().replace(/^[-*]\s+/, "");
+    if (SETTLED_LINE_RE.test(line)) {
+      for (const item of settledItems(line)) out.push(settledEntry(item));
+      continue;
+    }
     if (!/\bSETTLED\b/.test(line)) continue;
-    const text = line
-      .replace(/^[-*|]\s*/, "")
-      .replace(/\|/g, " ")
-      .trim();
-    out.push({
-      path: pathFrom(text).path,
-      text: text.slice(0, 200),
-      theme: themeWords(text.replace(/\bSETTLED\b/g, " ")),
-    });
+    out.push(
+      settledEntry(
+        line
+          .replace(/^[-*|]\s*/, "")
+          .replace(/\|/g, " ")
+          .trim(),
+      ),
+    );
   }
   return out;
 }
