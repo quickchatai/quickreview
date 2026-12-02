@@ -33,6 +33,11 @@ import type { RemoteResult, SshRunner } from "../src/tui/remote.js";
 import { learningRig, settle } from "./helpers/tui-rig.js";
 
 const ok = (stdout: string): RemoteResult => ({ ok: true, stdout, stderr: "", code: 0 });
+/** `n` numbered document lines, `line 01 …` onward. */
+const longDigestBody = (n: number): string =>
+  Array.from({ length: n }, (_, i) => `- line ${String(i + 1).padStart(2, "0")} of the day`).join(
+    "\n",
+  );
 const fail = (): RemoteResult => ({ ok: false, stdout: "", stderr: "", code: 1 });
 
 function fakeStreams() {
@@ -536,7 +541,13 @@ describe("digest tab", () => {
   });
 
   it("the installed tab pages with [ / ] and scrolls with j/k — and a boundary key is neither consumed nor offered", async () => {
-    const rig = learningRig();
+    // A document taller than the body, so j/k have somewhere to go.
+    const rig = learningRig({
+      digestFetcher: {
+        list: async () => ["2026-08-19.md", "2026-08-20.md"],
+        read: async (f) => `# digest ${f}\n${longDigestBody(60)}`,
+      },
+    });
     rig.app.tab = "digest";
     const tab = rig.app.hooks.tabs.digest!;
     tab.screen(rig.app, 100, 24);
@@ -556,6 +567,43 @@ describe("digest tab", () => {
     expect(rig.learning.store.digest.scroll).toBe(2);
     tab.key(rig.app, { kind: "up" });
     expect(rig.learning.store.digest.scroll).toBe(1);
+  });
+
+  // Scrolling past the last page must not bank presses the frame cannot
+  // show: the first ↑ after a run of ↓ at the bottom moves the page.
+  it("j at the bottom of the document stops there, so the next k scrolls back at once", async () => {
+    const rig = learningRig({
+      digestFetcher: {
+        list: async () => ["2026-08-20.md"],
+        read: async () => longDigestBody(60),
+      },
+    });
+    rig.app.tab = "digest";
+    const tab = rig.app.hooks.tabs.digest!;
+    tab.screen(rig.app, 100, 24);
+    await settle();
+    const top = stripAnsi(tab.screen(rig.app, 100, 24).render());
+    expect(top).toContain("line 01 ");
+    for (let i = 0; i < 200; i++) tab.key(rig.app, { kind: "down" });
+    const bottom = stripAnsi(tab.screen(rig.app, 100, 24).render());
+    expect(bottom).toContain("line 60 ");
+    const max = rig.learning.store.digest.scroll;
+    expect(max).toBeLessThan(60);
+    expect(max).toBeGreaterThan(0);
+    // One more ↓ at the bottom changes nothing; one ↑ moves the page.
+    tab.key(rig.app, { kind: "down" });
+    expect(rig.learning.store.digest.scroll).toBe(max);
+    tab.key(rig.app, { kind: "up" });
+    expect(rig.learning.store.digest.scroll).toBe(max - 1);
+    const up = stripAnsi(tab.screen(rig.app, 100, 24).render());
+    expect(up).not.toEqual(bottom);
+    expect(up).not.toContain("line 60 ");
+    // A taller frame that holds the whole document scrolls back to its top:
+    // the stored offset follows what is painted.
+    const all = stripAnsi(tab.screen(rig.app, 100, 80).render());
+    expect(rig.learning.store.digest.scroll).toBe(0);
+    expect(all).toContain("line 01 ");
+    expect(all).toContain("line 60 ");
   });
 
   it("a failed CONTENT read is unreadable, never 'loading' forever — and r asks again", async () => {

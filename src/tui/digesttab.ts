@@ -109,6 +109,12 @@ export interface DigestState {
    * failed, which is not "still loading". */
   contentError?: string;
   scroll: number;
+  /** The furthest `scroll` the LAST PAINT of the document could use — its
+   * rows minus the rows it had. Written by the render (a property of the
+   * painted frame), read by the keys, so a press past the last page is not
+   * banked into a `scroll` the frame silently clamps (the next ↑ would then
+   * move nothing). Undefined until the document has been painted. */
+  scrollMax?: number;
 }
 
 export function currentDigestFile(st: DigestState): string | undefined {
@@ -176,9 +182,16 @@ export function renderDigestTab(
   else if (st.contentError !== undefined)
     body.push(emptyLine({ kind: "unreadable", why: `${st.contentError} · r retries` }));
   else if (st.content === undefined) body.push(`${MUTED}loading ${file}…${RESET}`);
-  else
+  else {
     for (const line of sanitizeText(st.content).split("\n"))
       body.push(...digestRows(line, cols - 3)); // the box's two borders and the leading space
+    // Stored and painted offsets agree: a document that now needs fewer rows
+    // (a wider frame) is scrolled back to where it is painted. Only the
+    // document sets them — a status line in its place (a refresh's re-list)
+    // leaves the reader's place alone.
+    st.scrollMax = Math.max(0, body.length - bodyRows);
+    st.scroll = Math.min(st.scroll, st.scrollMax);
+  }
 
   const from = Math.max(0, Math.min(st.scroll, body.length - bodyRows));
   for (let r = 0; r < bodyRows; r++) {
@@ -209,11 +222,15 @@ export function installDigestTab(app: App, store: LearningStore, eod?: EodSchedu
         // j/k AND the arrows scroll the document — there is nothing on this
         // surface to select.
         case "down":
-        case "up":
-          if (key.kind === "down") store.digest.scroll += 1;
-          else store.digest.scroll = Math.max(0, store.digest.scroll - 1);
+        case "up": {
+          // Bounded by the last paint, so ↓ at the bottom banks nothing.
+          const st = store.digest;
+          if (key.kind === "down")
+            st.scroll = Math.min(st.scroll + 1, st.scrollMax ?? Number.POSITIVE_INFINITY);
+          else st.scroll = Math.max(0, st.scroll - 1);
           theApp.repaint();
           return true;
+        }
         case "older":
         case "newer":
           if (!store.pageDigest(key.kind === "older" ? 1 : -1)) return false;
