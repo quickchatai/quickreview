@@ -31,6 +31,7 @@ import {
   type SupervisedChild,
 } from "../openviking/supervisor.js";
 import { LOCK_HELD_EXIT } from "./lock.js";
+import { LOGIN_STATUS_FILE } from "./owner.js";
 import type { LoginRefreshFileStatus, LoginRefreshStatus } from "./types.js";
 
 /** Names the login's dir when it is not pi's agent dir. The single box's
@@ -124,7 +125,7 @@ export class LoginRefreshSupervisor {
       deps.readStatusFile ??
       (() => {
         try {
-          return readFileSync(join(deps.agentDir, "loginrefresh.status.json"), "utf8");
+          return readFileSync(join(deps.agentDir, LOGIN_STATUS_FILE), "utf8");
         } catch {
           return null;
         }
