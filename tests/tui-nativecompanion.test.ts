@@ -26,6 +26,7 @@ import {
   probeDocker,
   SelectingCompanion,
   toHostPaths,
+  toHostPathsInScript,
   UNSANDBOXED_WARNING,
 } from "../src/tui/nativecompanion.js";
 import { CompanionSidebar, paintSidebar, type SidebarView } from "../src/tui/sidebar.js";
@@ -334,6 +335,23 @@ describe("the native runner", () => {
     expect((await r(["inspect", CFG.container_name])).ok).toBe(false);
     expect((await r(["exec", CFG.container_name, "cat", "/etc/passwd"])).ok).toBe(false);
     expect(calls).toEqual([]);
+  });
+
+  // A host path goes into a script quoted for where its container path stood.
+  // MUTATION: drop the quoting from toHostPathsInScript — this fails.
+  it("quotes a host path for the shell context it lands in", () => {
+    const odd: Array<[string, string]> = [[CONTAINER.workspace, `/h/o'b "x" $y`]];
+    expect(toHostPathsInScript(`cat '/workspace/a'`, odd)).toBe(`cat '/h/o'\\''b "x" $y/a'`);
+    expect(toHostPathsInScript(`cat "/workspace/a"`, odd)).toBe(`cat "/h/o'b \\"x\\" \\$y/a"`);
+    expect(toHostPathsInScript(`cat /workspace/a`, odd)).toBe(`cat '/h/o'\\''b "x" $y'/a`);
+    // An apostrophe earlier in the script still leaves the quoting known.
+    expect(toHostPathsInScript(`echo 'it'\\''s'; d='/workspace'`, odd)).toBe(
+      `echo 'it'\\''s'; d='/h/o'\\''b "x" $y'`,
+    );
+    // A plain host path stays exactly as it was written.
+    expect(toHostPathsInScript(`d='/workspace/x' /workspace`, map)).toBe(
+      `d='/host/checkout/x' /host/checkout`,
+    );
   });
 
   it("rewrites a container path only where it stands as a path", () => {

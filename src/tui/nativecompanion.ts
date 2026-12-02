@@ -131,10 +131,62 @@ const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
  * is never rewritten again. */
 export function toHostPaths(text: string, map: Array<[string, string]>): string {
   if (map.length === 0) return text;
-  const alt = map.map(([dest]) => escapeRe(dest)).join("|");
-  const re = new RegExp(`(^|[\\s='":])(${alt})(?=$|[/\\s'":;])`, "g");
   const lookup = new Map(map);
-  return text.replace(re, (_m, lead: string, dest: string) => `${lead}${lookup.get(dest) ?? dest}`);
+  return text.replace(
+    hostPathRe(map),
+    (_m, lead: string, dest: string) => `${lead}${lookup.get(dest) ?? dest}`,
+  );
+}
+
+/** A container path standing as a path: group 1 the lead, group 2 the path. */
+function hostPathRe(map: Array<[string, string]>): RegExp {
+  const alt = map.map(([dest]) => escapeRe(dest)).join("|");
+  return new RegExp(`(^|[\\s='":])(${alt})(?=$|[/\\s'":;])`, "g");
+}
+
+/** Where a shell word is being read: bare, inside '…', or inside "…". */
+type ShellQuoting = "bare" | "single" | "double";
+
+/** `host` written so the shell reads it back verbatim in `quoting`. */
+function quotedFor(quoting: ShellQuoting, host: string): string {
+  if (quoting === "single") return host.replaceAll("'", `'\\''`);
+  if (quoting === "double") return host.replace(/[\\"$`]/g, "\\$&");
+  return /^[\w./:=@+-]*$/.test(host) ? host : `'${host.replaceAll("'", `'\\''`)}'`;
+}
+
+/**
+ * `toHostPaths` for a `sh -c` script. A host path is quoted for the shell
+ * context its container path stood in — inside '…' an apostrophe becomes
+ * `'\''`, inside "…" a backslash, quote, dollar or backtick is escaped, and
+ * a bare one is single-quoted
+ * — so a host path holding a quote, a space or a `$` stays one word and the
+ * script still parses (a home dir named o'brien must not break the
+ * rollover). The quoting is tracked from the start of the script; a container
+ * path holds no quote of its own, so it never changes it.
+ */
+export function toHostPathsInScript(script: string, map: Array<[string, string]>): string {
+  if (map.length === 0) return script;
+  const lookup = new Map(map);
+  let quoting: ShellQuoting = "bare";
+  let pos = 0;
+  const advance = (to: number): void => {
+    while (pos < to) {
+      const c = script[pos];
+      if (quoting === "single") {
+        if (c === "'") quoting = "bare";
+      } else if (c === "\\")
+        pos++; // the next character is escaped
+      else if (quoting === "double") {
+        if (c === '"') quoting = "bare";
+      } else if (c === "'") quoting = "single";
+      else if (c === '"') quoting = "double";
+      pos++;
+    }
+  };
+  return script.replace(hostPathRe(map), (_m, lead: string, dest: string, offset: number) => {
+    advance(offset + lead.length);
+    return `${lead}${quotedFor(quoting, lookup.get(dest) ?? dest)}`;
+  });
 }
 
 /** tmux commands that start a server when none is listening. */
@@ -183,7 +235,7 @@ export function nativeRunner(
       return run("tmux", ["-L", label, ...conf, ...rest], opts);
     }
     if (bin === "sh" && rest[0] === "-c" && rest.length === 2)
-      return run("sh", ["-c", toHostPaths(rest[1]!, map)], opts);
+      return run("sh", ["-c", toHostPathsInScript(rest[1]!, map)], opts);
     return refuse(
       `exec ${bin ?? ""} is not available on the native companion — only tmux and sh -c reach it`,
     );

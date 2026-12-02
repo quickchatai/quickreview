@@ -23,7 +23,8 @@ import {
   readPolicyState,
   type AlertRecord,
 } from "../src/tui/alerts.js";
-import type { DockerResult, DockerRunner } from "../src/tui/companion.js";
+import { CONTAINER, type DockerResult, type DockerRunner } from "../src/tui/companion.js";
+import { nativeRunner } from "../src/tui/nativecompanion.js";
 import {
   CompanionRollover,
   alertKnobs,
@@ -160,6 +161,45 @@ describe("the newest-conversation listing, run by a real shell", () => {
       }
     },
   );
+});
+
+// The native companion runs the rollover's scripts on the host, its container
+// paths rewritten to host paths — and a host path may hold an apostrophe
+// (a home named o'brien). MUTATION: substitute the host path verbatim in
+// nativeRunner's `sh -c` rewrite, or interpolate a path into the rollover's
+// scripts as '${path}' — the listing, the copy or the read breaks and this fails.
+describe("the native rollover over a host path with an apostrophe, run by a real shell", () => {
+  it("lists, archives and reads the conversation", async () => {
+    const pi = join(dir, "o'brien home", ".pi");
+    const sessions = join(pi, "agent", "sessions", "companion");
+    mkdirSync(sessions, { recursive: true });
+    writeFileSync(join(sessions, "abc.jsonl"), '{"role":"user","content":"hi"}\n');
+    const runner = nativeRunner(
+      "qcr-companion",
+      [
+        [`${CONTAINER.piHome}/agent`, join(pi, "agent")],
+        [CONTAINER.piHome, pi],
+      ],
+      {
+        run: async (bin, argv) => {
+          const r = spawnSync(bin, argv, { encoding: "utf8" });
+          return { ok: r.status === 0, stdout: r.stdout, stderr: r.stderr, code: r.status };
+        },
+      },
+    );
+    const ro = rollover(runner);
+    const found = await ro.newestSessionFile();
+    expect(found).toEqual({ state: "found", file: join(sessions, "abc.jsonl") });
+    const file = (found as { file: string }).file;
+    expect((await ro.archive(file, "2026-08-13")).ok).toBe(true);
+    expect(
+      readFileSync(join(pi, "archive", "companion", "2026-08-13", "session.jsonl"), "utf8"),
+    ).toBe('{"role":"user","content":"hi"}\n');
+    expect(await ro.readConversation(file)).toEqual({
+      state: "read",
+      text: '{"role":"user","content":"hi"}\n',
+    });
+  });
 });
 
 describe("ops-day derivation", () => {
