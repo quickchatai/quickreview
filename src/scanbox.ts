@@ -378,12 +378,19 @@ export async function scanLoginRoute(
 /** Prints the login summary of the agent dir named by its argument
  * (`loginSummary`: providers and expiries, never a token). Both scripts import
  * the container's built dist by path: src/piauthcopy.js and src/scanauth.js are
- * re-exports of packages/pi-plugin/src/engine/auth.js until the companion image is rebuilt. */
+ * re-exports of packages/pi-plugin/src/engine/auth.js until the companion image is rebuilt.
+ * Only an auth.json that is not there is no login: one that is there and
+ * cannot be read exits non-zero with the reason on its last stderr line, so
+ * the reader reports it as unreadable, never as "never logged in". */
 export const LOGIN_SUMMARY_SCRIPT =
   `const { readFileSync } = await import("node:fs");` +
   `const { loginSummary } = await import("${SCANBOX.app}/dist/src/piauthcopy.js");` +
+  `const file = process.argv[1] + "/auth.json";` +
   `let raw = "{}";` +
-  `try { raw = readFileSync(process.argv[1] + "/auth.json", "utf8"); } catch {}` +
+  `try { raw = readFileSync(file, "utf8"); } catch (e) {` +
+  ` if (e?.code !== "ENOENT") {` +
+  ` console.error(file + " cannot be read: " + (e instanceof Error ? e.message : String(e)));` +
+  ` process.exit(1); } }` +
   `console.log(JSON.stringify(loginSummary(raw)));`;
 
 /** Makes the refresh-disabled copy where the env says (`syncScanAuthFromEnv`),

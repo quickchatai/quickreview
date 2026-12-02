@@ -56,6 +56,7 @@ import {
   renderDoctor,
   scanDoctor,
   SCAN_AUTH_COPY_SCRIPT,
+  LOGIN_SUMMARY_SCRIPT,
   loginInPi,
   scanLoginRoute,
   scanMounts,
@@ -1195,6 +1196,43 @@ describe("the sandboxed launch", () => {
     expect(why).toMatch(/open the companion/i);
     expect(why).toMatch(/qcr scan login/);
     expect(calls.some(isDriverRun)).toBe(false);
+  });
+
+  // Honest-unknown: only a login file that is not there is no login. One that
+  // is there and cannot be read is an error, which the launch and the doctor
+  // report as "cannot be read", never as "no pi login — run qcr scan login".
+  // MUTATION: swallow every read error in LOGIN_SUMMARY_SCRIPT (`catch {}`)
+  // — the unreadable file prints `{}` and this fails.
+  it("the login summary script reads a missing auth.json as no login, an unreadable one as an error", () => {
+    const stub = join(dir, "app");
+    mkdirSync(join(stub, "dist/src"), { recursive: true });
+    writeFileSync(
+      join(stub, "dist/src/piauthcopy.js"),
+      "export function loginSummary(raw) { return JSON.parse(raw); }\n",
+    );
+    const script = LOGIN_SUMMARY_SCRIPT.replace(SCANBOX.app, stub);
+    const summary = (agentDir: string) => {
+      try {
+        const stdout = execFileSync("node", ["--input-type=module", "-e", script, agentDir], {
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        return { ok: true, stdout: stdout.trim(), stderr: "" };
+      } catch (err) {
+        const e = err as { stdout?: string; stderr?: string };
+        return { ok: false, stdout: String(e.stdout ?? "").trim(), stderr: String(e.stderr ?? "") };
+      }
+    };
+    const none = join(dir, "no-login");
+    mkdirSync(none);
+    expect(summary(none)).toEqual({ ok: true, stdout: "{}", stderr: "" });
+    // A file that is there and cannot be read (here: a directory by its name).
+    const unreadable = join(dir, "unreadable");
+    mkdirSync(join(unreadable, "auth.json"), { recursive: true });
+    const r = summary(unreadable);
+    expect(r.ok).toBe(false);
+    expect(r.stdout).toBe("");
+    expect(r.stderr.trim().split("\n").at(-1)).toMatch(/auth\.json cannot be read: .*EISDIR/);
   });
 
   it("the doctor's probe copy brings the login's models.json along, as the SDK runner does", () => {
