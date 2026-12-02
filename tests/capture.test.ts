@@ -450,7 +450,7 @@ class SweepGitHub implements ReconcileAdapter {
     if (!found) throw new Error(`no such PR ${n}`);
     return found;
   }
-  async listBotReviewComments() {
+  async listBotReviewComments(): Promise<number[]> {
     return [];
   }
   async getRequestedReviewers() {
