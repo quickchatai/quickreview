@@ -22,7 +22,7 @@
 // parameter (default `process.env`), so tests drive it with temp XDG homes.
 import { lstatSync, mkdirSync, readlinkSync, realpathSync, symlinkSync, type Stats } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import * as core from "@quickchatai/pi-quickreview/src/homes.js";
 import type {
   InstallEnv,
