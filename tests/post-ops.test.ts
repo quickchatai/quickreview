@@ -151,6 +151,33 @@ describe("post.review in dry-run", () => {
     expect(readPostingJob(rig.journal.jobPath(PR, 1))).toBeDefined();
   });
 
+  // The gate's record holds what would have been sent, a guard's softening
+  // included: the dry-run line names that event.
+  // MUTATION: name `event` in submit()'s dry-run line again — this fails.
+  it("a softened change request is reported as the COMMENT the dry-run record holds", async () => {
+    rig.gh.reviews = [
+      {
+        id: 1,
+        user: { login: "bob" },
+        state: "APPROVED",
+        commit_id: HEAD,
+        body: "",
+        submitted_at: null,
+      },
+    ];
+    const body = rig.write(`pr-${PR}-round-1-review.md`, "findings");
+    const c = await rig.connect("c-round");
+    const out = await c.request<PostOutcome>(
+      "post.review",
+      { pr: PR, event: "REQUEST_CHANGES", body_file: body },
+      { pr: PR },
+    );
+    expect(out.status).toBe("dryrun");
+    expect(dryrunRecords()[0]!.body.event).toBe("COMMENT");
+    expect(out.lines[0]).toMatch(new RegExp(`^dry-run: post COMMENT review on #${PR}`));
+    expect(out.lines[0]).toMatch(/REQUEST_CHANGES was asked for/);
+  });
+
   it("answers a repeat with the recorded receipt and records nothing twice", async () => {
     const body = rig.write(`pr-${PR}-round-1-review.md`, "same");
     const c = await rig.connect("c-round");
@@ -666,6 +693,92 @@ describe("post.review live", () => {
       intended_event: "REQUEST_CHANGES",
       actual_event: "COMMENT",
     });
+  });
+
+  // The session reads the success line as what is on the PR: it names the
+  // event GitHub confirmed, never the one asked for.
+  // MUTATION: name `event` in submit()'s posted line again — this fails.
+  it("a softened change request is reported as the COMMENT GitHub confirmed", async () => {
+    rig.gh.reviews = [
+      {
+        id: 1,
+        user: { login: "bob" },
+        state: "APPROVED",
+        commit_id: HEAD,
+        body: "",
+        submitted_at: null,
+      },
+    ];
+    const body = rig.write(`pr-${PR}-round-1-review.md`, "findings");
+    const c = await rig.connect("c-round");
+    const out = await c.request<PostOutcome>(
+      "post.review",
+      { pr: PR, event: "REQUEST_CHANGES", body_file: body },
+      { pr: PR },
+    );
+    expect(out.status).toBe("posted");
+    expect(out.lines[0]).toMatch(new RegExp(`-> COMMENT review posted on #${PR}`));
+    expect(out.lines[0]).toMatch(/REQUEST_CHANGES was asked for/);
+    expect(out.lines.join("\n")).not.toMatch(/REQUEST_CHANGES review posted/);
+  });
+
+  // MUTATION: drop the event from posted-from-marker's line in handoff() — this fails.
+  it("a softened review found by its marker after an unanswered POST is reported as GitHub holds it", async () => {
+    rig.gh.failReviewPost = "network";
+    rig.gh.reviews = [
+      {
+        id: 777,
+        user: { login: BOT },
+        state: "COMMENTED",
+        commit_id: HEAD,
+        body: `landed\n\n${postingMarker(KEY)}`,
+        submitted_at: null,
+      },
+    ];
+    const body = rig.write(`pr-${PR}-round-1-review.md`, "landed");
+    const c = await rig.connect("c-round");
+    const out = await c.request<PostOutcome>(
+      "post.review",
+      { pr: PR, event: "REQUEST_CHANGES", body_file: body },
+      { pr: PR },
+    );
+    expect(out).toMatchObject({ status: "posted", review_id: 777 });
+    expect(out.lines[0]).toMatch(/GitHub holds a COMMENT review \(REQUEST_CHANGES was asked for\)/);
+  });
+
+  // A failed marker read proves nothing about the POST GitHub did not
+  // answer: the session is told delivery is unknown, never "not on GitHub".
+  // MUTATION: say "the review is not on GitHub" for marker "unreadable" in handoff() — this fails.
+  it("an unanswered POST whose marker read fails is deferred with its delivery unknown", async () => {
+    rig.gh.failReviewPost = 502;
+    rig.gh.failReviews = 500;
+    const body = rig.write(`pr-${PR}-round-1-review.md`, "will defer");
+    const c = await rig.connect("c-round");
+    const out = await c.request<PostOutcome>(
+      "post.review",
+      { pr: PR, event: "COMMENT", body_file: body },
+      { pr: PR },
+    );
+    expect(out.status).toBe("deferred");
+    const text = out.lines.join("\n");
+    expect(text).not.toMatch(/not on GitHub/);
+    expect(text).toMatch(/whether the review landed is unknown/);
+    expect(text).toMatch(/Do NOT post again/);
+    expect(receipt()).toMatchObject({ status: "deferred", defer_reason: /marker read: unreadable/ });
+  });
+
+  // The control beside it: a marker read that answered, and found nothing,
+  // may say so.
+  it("an unanswered POST whose marker read finds nothing says the review is not on GitHub", async () => {
+    rig.gh.failReviewPost = 502;
+    const body = rig.write(`pr-${PR}-round-1-review.md`, "will defer");
+    const c = await rig.connect("c-round");
+    const out = await c.request<PostOutcome>(
+      "post.review",
+      { pr: PR, event: "COMMENT", body_file: body },
+      { pr: PR },
+    );
+    expect(out.lines[0]).toMatch(/the review is not on GitHub \(marker read: none\)/);
   });
 
   it("refuses a head that moved since the round reviewed it (guard 5) and may post again after", async () => {
@@ -1775,6 +1888,31 @@ describe("a command with no round pins the head it examined", () => {
     });
     // No round: no receipt is keyed for it.
     expect(existsSync(receiptsDir())).toBe(false);
+  });
+
+  // With no receipt to confirm, the event comes from GitHub's own answer.
+  // MUTATION: name `event` in submit()'s posted line again — this fails.
+  it("a softened change request with no round is reported as the COMMENT GitHub holds", async () => {
+    rig.gh.reviews = [
+      {
+        id: 1,
+        user: { login: "bob" },
+        state: "APPROVED",
+        commit_id: HEAD,
+        body: "",
+        submitted_at: null,
+      },
+    ];
+    const body = rig.write(`pr-${PR}-recheck-review.md`, "regression");
+    const c = await rig.connect("c-wake");
+    const out = await c.request<PostOutcome>(
+      "post.review",
+      { pr: PR, event: "REQUEST_CHANGES", body_file: body, expected_head: HEAD },
+      { pr: PR },
+    );
+    expect(rig.gh.posts()[0]!.body.event).toBe("COMMENT");
+    expect(out.lines[0]).toMatch(new RegExp(`-> COMMENT review posted on #${PR}`));
+    expect(out.lines[0]).toMatch(/REQUEST_CHANGES was asked for/);
   });
 
   it("is refused by guard 5 when the PR moved past the pinned head", async () => {
