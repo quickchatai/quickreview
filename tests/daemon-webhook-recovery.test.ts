@@ -302,9 +302,13 @@ it(
         meta: { number: 4243, title: "Review", author: "human", head_sha: "abc" },
       };
       const settled = await Promise.race([
-        f.deps
-          .onInterpretation(i, { guid: "slow-dispatch", event: "pull_request", action: "labeled" })
-          .then(() => "settled"),
+        Promise.resolve(
+          f.deps.onInterpretation(i, {
+            guid: "slow-dispatch",
+            event: "pull_request",
+            action: "labeled",
+          }),
+        ).then(() => "settled"),
         new Promise((resolve) => setTimeout(() => resolve("held"), 500)),
       ]);
       expect(settled).toBe("settled");
