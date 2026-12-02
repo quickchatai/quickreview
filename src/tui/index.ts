@@ -1,7 +1,13 @@
 // `qcr tui [pr]` entry point. Wires the real ssh runner; the optional PR
 // number opens the board with that PR selected.
 import { dirname, join } from "node:path";
-import { liveConfigPath, loadConfig, sandboxRoot, type Config } from "../config.js";
+import {
+  liveConfigPath,
+  loadConfig,
+  sandboxRoot,
+  tuiPollIntervalS,
+  type Config,
+} from "../config.js";
 import { operatorStateDir, stackRoot } from "../homes.js";
 import type { TuiDriver } from "./actions.js";
 import { App } from "./app.js";
@@ -1415,7 +1421,7 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
         badge: (badge) => app.setAlertBadge(badge),
         notify: notifySendRunner,
       });
-      consumer.start(Math.max(1, cfg.poll_interval_s) * 1000);
+      consumer.start(tuiPollIntervalS(cfg) * 1000);
       alerts = consumer;
 
       // The bot's companion inbox (anomalies, heartbeat, login alerts, the EOD

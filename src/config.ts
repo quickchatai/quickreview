@@ -1768,6 +1768,17 @@ export function pollIntervalS(daemon: Pick<Config["daemon"], "poll_interval_s">)
   return Math.max(POLL_INTERVAL_BOUNDS_S.min, Math.min(POLL_INTERVAL_BOUNDS_S.max, v));
 }
 
+/** `[tui] poll_interval_s` when it is unset or unusable: the shipped value. */
+export const DEFAULT_TUI_POLL_INTERVAL_S = 3;
+/** The TUI's fetch cadence in seconds, by the daemon's rule (`pollIntervalS`):
+ * zero, negative, missing or not a finite number is the default (a NaN would
+ * arm a timer at one millisecond), the rest clamped to `POLL_INTERVAL_BOUNDS_S`. */
+export function tuiPollIntervalS(tui: Pick<TuiConfig, "poll_interval_s">): number {
+  const v: unknown = tui.poll_interval_s;
+  if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) return DEFAULT_TUI_POLL_INTERVAL_S;
+  return Math.max(POLL_INTERVAL_BOUNDS_S.min, Math.min(POLL_INTERVAL_BOUNDS_S.max, v));
+}
+
 /** The round stage bounds in minutes, each with its code default: the one
  * resolution status publication and the stage supervisor both use. */
 export function resolveRoundStageBounds(daemon: Config["daemon"]): {
