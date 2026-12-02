@@ -22,6 +22,7 @@ import { installMetricsHooks } from "../src/tui/metricstab.js";
 import { installMessageHooks } from "../src/tui/msg.js";
 import { TABS, tabDigit } from "../src/tui/tabs.js";
 import { FakeChanges, changeEntry, installScanRig, learningRig } from "./helpers/tui-rig.js";
+import { EXTENSION_DIRS, SRC_DIRS } from "./helpers/source-trees.js";
 import { HEAVY_TIMEOUT_MS } from "./helpers/suite-timeouts.js";
 
 const ROOT = join(import.meta.dirname, "..");
@@ -512,6 +513,65 @@ describe("[T2] every click-zone action variant is constructed", () => {
       ).toEqual([]);
     });
   }
+});
+
+// ---------------------------------------------------------------------------
+// [T10] Every command the transport builds is run by something
+// ---------------------------------------------------------------------------
+
+describe("[T10] every argv builder in src/tui/remote.ts has a caller", () => {
+  /**
+   * src/tui/remote.ts is the single place that reaches the daemon, and each
+   * `…Argv` it exports is one command the TUI can send. A builder nothing
+   * calls is a command the docs list and no surface runs. A reader is a
+   * call, `name(`, in the production sources (the transport itself
+   * included) with comments stripped: an import, a doc mention or the
+   * declaration names the builder without running it.
+   *
+   * MUTATION: put back `export function todayArgv(cfg) { return cliArgv(cfg,
+   * "today", "--json"); }` with no caller — this fails naming it.
+   */
+  const TRANSPORT = "src/tui/remote.ts";
+
+  function tsFiles(dir: string): string[] {
+    return readdirSync(join(ROOT, dir), { withFileTypes: true }).flatMap((e) =>
+      e.isDirectory()
+        ? e.name === "node_modules" || e.name === "dist"
+          ? []
+          : tsFiles(join(dir, e.name))
+        : e.name.endsWith(".ts")
+          ? [join(dir, e.name)]
+          : [],
+    );
+  }
+
+  /** The code without its comments, so a mention in prose is no caller. */
+  const code = (text: string): string =>
+    text
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .split("\n")
+      .map((l) => l.replace(/(^|[^:"'`])\/\/.*$/, "$1"))
+      .join("\n");
+
+  it("no builder is uncalled", () => {
+    const builders = [
+      ...readFileSync(join(ROOT, TRANSPORT), "utf8").matchAll(/^export function (\w+Argv)\(/gm),
+    ].map((m) => m[1]!);
+    expect(
+      builders.length,
+      `${TRANSPORT} parsed to no builders — this fence is vacuous`,
+    ).toBeGreaterThan(0);
+    const sources = [...SRC_DIRS, ...EXTENSION_DIRS]
+      .flatMap(tsFiles)
+      .map((f) => code(readFileSync(join(ROOT, f), "utf8")));
+    const uncalled = builders.filter(
+      (b) => !sources.some((s) => new RegExp(`(?<!function )\\b${b}\\(`).test(s)),
+    );
+    expect(
+      uncalled,
+      "a command builder nothing runs — delete it, and its line in docs/architecture/tui.md",
+    ).toEqual([]);
+  });
 });
 
 // ---------------------------------------------------------------------------
