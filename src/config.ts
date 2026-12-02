@@ -1002,6 +1002,10 @@ export interface OpsConfig {
 /** `[eod] pinned_watchdog_window_min`'s default, and the watchdog's own. */
 export const EOD_PINNED_WATCHDOG_WINDOW_MIN = 90;
 
+/** `[daemon] round_deadline_min` where a reader must assume one: the shipped
+ * config's value. */
+export const DEFAULT_ROUND_DEADLINE_MIN = 75;
+
 /** Neutral default — a config that never names a zone runs on UTC days. */
 export const OPS_DEFAULTS: OpsConfig = { timezone: "UTC" };
 
@@ -1927,7 +1931,10 @@ export function parseConfig(toml: string, shipped: string = appShippedConfigText
     archive: parseArchive((raw.archive ?? {}) as Record<string, unknown>),
     login_refresh: parseLoginRefresh(
       (raw.login_refresh ?? {}) as Record<string, unknown>,
-      Number((req(raw, "daemon") as { round_deadline_min?: number }).round_deadline_min ?? 75),
+      Number(
+        (req(raw, "daemon") as { round_deadline_min?: number }).round_deadline_min ??
+          DEFAULT_ROUND_DEADLINE_MIN,
+      ),
     ),
     home: parseHomeSection(raw.home),
   };
