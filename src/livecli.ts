@@ -156,6 +156,9 @@ function renderEvent(e: LiveEvent, state: RenderState): string[] {
             : "") +
           ((r.progress?.last_message ?? r.native?.last_text)
             ? ` ${oneLine((r.progress?.last_message ?? r.native?.last_text)!, 80)}`
+            : "") +
+          ((r.progress?.error ?? r.error_message)
+            ? ` error: ${oneLine((r.progress?.error ?? r.error_message)!, 100)}`
             : ""),
       );
     case "tool_end": {

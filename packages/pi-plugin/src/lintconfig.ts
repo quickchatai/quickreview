@@ -146,6 +146,11 @@ const CI_FILES = [
 const WRAPPERS = ["package.json", "Makefile", "justfile", "tox.ini", "noxfile.py", "Taskfile.yml"];
 const MAX_READ = 512 * 1024;
 
+/** What the calling side of a run reads: the CI text and every non-package wrapper. */
+function callerTextOf(ciText: string, wrappers: readonly { f: string; text: string }[]): string {
+  return [ciText, ...wrappers.filter((w) => w.f !== "package.json").map((w) => w.text)].join("\n");
+}
+
 /**
  * The real path of `rel` under `root` when it resolves inside `realRoot` (the
  * checkout's own real path), else null: a link that leaves the checkout, a
@@ -312,6 +317,9 @@ const EXPANDED = /[$`]/;
 /** A runner a variable names: `$(NPM)`, `${PNPM}`, `$npm_execpath`. */
 const VARIABLE_WORD = /^\$[({]?([A-Za-z_]\w*)[)}]?$/;
 
+/** concurrently's runner shorthand: `npm:lint:*`, `pnpm:check` → the script name. */
+const RUNNER_SHORTHAND = /^(?:npm|pnpm|yarn|bun):(\S+)/;
+
 /** A command word's program: `./node_modules/.bin/run-s` → `run-s`; a Makefile's `@npm` → `npm`. */
 const base = (word: string): string => word.slice(word.lastIndexOf("/") + 1).replace(/^[@+-]+/, "");
 
@@ -335,7 +343,7 @@ function scriptCalls(text: string): string[] | null {
       const w = cmd[i]!;
       const b = base(w);
       // concurrently's shorthand: `npm:lint:*`, `pnpm:check`.
-      const short = /^(?:npm|pnpm|yarn|bun):(\S+)/.exec(w);
+      const short = RUNNER_SHORTHAND.exec(w);
       if (short) {
         if (EXPANDED.test(short[1]!)) return null;
         out.push(short[1]!);
@@ -379,7 +387,7 @@ function scriptCalls(text: string): string[] | null {
         const name = t.trim().split(/\s+/)[0]!;
         if (EXPANDED.test(name)) return null;
         if (name) out.push(name);
-        const inner = /^(?:npm|pnpm|yarn|bun):(\S+)/.exec(name);
+        const inner = RUNNER_SHORTHAND.exec(name);
         if (inner) out.push(inner[1]!);
       }
       break;
@@ -497,10 +505,7 @@ export function findCiLinters(
   // Follow only wrappers reached from CI. An unrelated readable Makefile
   // cannot lend its linter to an npm-only job; reached wrappers may call one another.
   for (;;) {
-    const callers = [
-      ciText,
-      ...wrappers.filter((w) => w.f !== "package.json").map((w) => w.text),
-    ].join("\n");
+    const callers = callerTextOf(ciText, wrappers);
     const pkg = wrappers.find((w) => w.f === "package.json");
     const reachableText = pkg ? `${callers}\n${calledScripts(pkg.text, callers)}` : callers;
     const next = candidates.filter(
@@ -513,10 +518,7 @@ export function findCiLinters(
   // wrapper CI calls (a Makefile's `lint:` running `npm run lint`), calls —
   // and the scripts those call: its other scripts and its dependency list run
   // in no CI job. What cannot be resolved to named scripts is read whole.
-  const callerText = [
-    ciText,
-    ...wrappers.filter((w) => w.f !== "package.json").map((w) => w.text),
-  ].join("\n");
+  const callerText = callerTextOf(ciText, wrappers);
   if (packageJson === "called")
     for (const w of wrappers)
       if (w.f === "package.json") w.text = calledScripts(w.text, callerText);
