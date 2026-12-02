@@ -36,6 +36,7 @@ import {
   stalenessSimulation,
   standsOnTriggerRequest,
   tunnelProbeDeps,
+  untriggeredQueueOf,
 } from "../src/cliops.js";
 import { recheckFingerprint } from "../src/recheck.js";
 import { applyEvent } from "../src/statemachine.js";
@@ -365,8 +366,8 @@ describe("② derived queue (selfscan)", () => {
       { number: 2, state: "reviewing" },
       { number: 3, state: "tracked" },
     ] as const;
-    expect(derivedQueueOf(rows, false, () => true)).toEqual([1]);
-    expect(derivedQueueOf(rows, true, () => true)).toEqual([1, 2]);
+    expect(derivedQueueOf(rows, false)).toEqual([1]);
+    expect(derivedQueueOf(rows, true)).toEqual([1, 2]);
   });
 
   it("dry-run: a PR reviewed at its current head keeps a trigger reconcile suppresses — dropped from the manual side; a withdrawn trigger counts nowhere", async () => {
@@ -382,7 +383,7 @@ describe("② derived queue (selfscan)", () => {
     const verdictHeads: Record<number, string> = { 2: "h2", 3: "h3", 4: "h4", 5: "h5-old" };
     for (const [n, head] of Object.entries(verdictHeads))
       store.logEvent("verdict_applied", Number(n), { head_sha: head, verdict: "COMMENT" });
-    const derived = derivedQueueOf(store.allPrs(), true, (pr) => standsOnTriggerRequest(store, pr));
+    const derived = derivedQueueOf(store.allPrs(), true);
     expect(derived).toEqual([1, 2]);
     const manual = (found: number[], dryRun = true) =>
       manualQueueOf(
@@ -450,9 +451,7 @@ describe("② derived queue (selfscan)", () => {
       // so 14 is owed and the pass then queues it.
       const before = manualQueueOf(label, "label", dryRun, BOT, store);
       await reconcileOnce({ cfg: runCfg, store, adapter, hooks });
-      const derived = derivedQueueOf(store.allPrs(), dryRun, (pr) =>
-        standsOnTriggerRequest(store, pr),
-      );
+      const derived = derivedQueueOf(store.allPrs(), dryRun);
       expect(before.sort((a, b) => a - b)).toEqual(derived);
       const after = manualQueueOf(label, "label", dryRun, BOT, store);
       expect(after.sort((a, b) => a - b)).toEqual(derived);
@@ -462,9 +461,10 @@ describe("② derived queue (selfscan)", () => {
 });
 
 describe("② work queued without a label or team request (selfscan)", () => {
-  // MUTATION: count every queued row in derivedQueueOf again (drop the
-  // `standsOnRequest` filter) — the PR `trigger = "all"` queued, and the
-  // operator's review-now, read as extra, and this fails.
+  // MUTATION: return `true` from standsOnTriggerRequest whenever both levels
+  // were observed absent (drop the events read) — the label whose webhook
+  // queued 40 after the pass reads as queued otherwise, and this fails; drop
+  // untriggeredQueue from the probe's deps — 20 and 30 read as extra.
   it(
     'a PR queued by trigger = "all", or by a request that is no label or team request, is not extra; a label that arrived after the pass still counts',
     { timeout: HEAVY_TIMEOUT_MS },
@@ -509,17 +509,18 @@ describe("② work queued without a label or team request (selfscan)", () => {
         .filter((r) => r.state === "queued")
         .map((r) => r.number);
       expect(queued).toEqual(expect.arrayContaining([10, 20, 30, 40]));
-      const derived = derivedQueueOf(store.allPrs(), false, (pr) =>
-        standsOnTriggerRequest(store, pr),
-      );
-      expect(derived).toEqual([10, 40]);
+      const derived = derivedQueueOf(store.allPrs(), false);
+      expect(derived).toEqual([10, 20, 30, 40]);
+      expect(untriggeredQueueOf(store.allPrs(), false, store)).toEqual([20, 30]);
       const r = await probeQueueDiff({
         labelTriggered: async () =>
           manualQueueOf(label.concat(hit(40)), "label", false, BOT, store),
         teamTriggered: async () => [],
         derivedQueue: () => derived,
+        untriggeredQueue: () => untriggeredQueueOf(store.allPrs(), false, store),
       });
       expect(r.detail).not.toContain("extra");
+      expect(r.detail).toContain("queued-otherwise=[20,30]");
       expect(r.pass).toBe(true);
     },
   );
@@ -535,6 +536,80 @@ describe("② work queued without a label or team request (selfscan)", () => {
     expect(standsOnTriggerRequest(store, 7)).toBe(false);
     store.observeTriggerLevel(7, "team_request", true);
     expect(standsOnTriggerRequest(store, 7)).toBe(true);
+  });
+});
+
+// Work no label or team request produced — `[github] trigger = "all"`, a
+// CI-green retry, a staleness recheck, a pushed-head successor, review-now —
+// is owed and queued, and no trigger search lists it: never "extra". A row
+// the store holds a label on, or never observed, still is.
+// MUTATION: drop untriggeredQueue from the probe's diff — this fails.
+describe("② queue work no trigger search lists", () => {
+  for (const dryRun of [true, false]) {
+    it(
+      `a reconcile pass under trigger = "all" queues work the probe accepts (${dryRun ? "dry-run" : "live"})`,
+      { timeout: HEAVY_TIMEOUT_MS },
+      async () => {
+        const store = new StateStore(":memory:");
+        const runCfg = {
+          ...checklistCfg,
+          dry_run: dryRun,
+          github: { ...checklistCfg.github, trigger: "all" as const },
+        };
+        const open = [openRef(20, "h20"), openRef(21, "h21")];
+        const label = [hit(21)];
+        const adapter: ReconcileAdapter = {
+          searchLabelTriggered: async () => label,
+          searchTeamTriggered: async () => [],
+          listOpenPrs: async () => open,
+          getPr: async (n) => open.find((r) => r.number === n) ?? openRef(n, `h${n}`, "closed"),
+          listBotReviewComments: async () => [],
+        };
+        const hooks: SessionHooks = {
+          async dispatchRound() {},
+          async inject() {},
+          async archiveAndClose() {},
+        };
+        await reconcileOnce({ cfg: runCfg, store, adapter, hooks });
+        const derived = derivedQueueOf(store.allPrs(), dryRun);
+        expect(derived).toEqual([20, 21]);
+        expect(untriggeredQueueOf(store.allPrs(), dryRun, store)).toEqual([20]);
+        const r = await probeQueueDiff({
+          labelTriggered: async () => manualQueueOf(label, "label", dryRun, BOT, store),
+          teamTriggered: async () => [],
+          derivedQueue: () => derived,
+          untriggeredQueue: () => untriggeredQueueOf(store.allPrs(), dryRun, store),
+        });
+        expect(r.pass, r.detail).toBe(true);
+        expect(r.detail).toContain("queued-otherwise=[20]");
+        expect(r.detail).not.toContain("extra=");
+      },
+    );
+  }
+
+  it("a queued row the store holds a label on, or never observed, is still extra", async () => {
+    const store = new StateStore(":memory:");
+    seedPr(store, 30, "queued", "h30"); // label still recorded present
+    store.observeTriggerLevel(30, "label", true);
+    store.observeTriggerLevel(30, "team_request", false);
+    seedPr(store, 31, "queued", "h31"); // no level observed: unknown, never absence
+    seedPr(store, 32, "queued", "h32"); // both observed absent: queued otherwise
+    store.observeTriggerLevel(32, "label", false);
+    store.observeTriggerLevel(32, "team_request", false);
+    expect(untriggeredQueueOf(store.allPrs(), false, store)).toEqual([32]);
+    const r = await probeQueueDiff({
+      labelTriggered: async () => [],
+      teamTriggered: async () => [],
+      derivedQueue: () => derivedQueueOf(store.allPrs(), false),
+      untriggeredQueue: () => untriggeredQueueOf(store.allPrs(), false, store),
+    });
+    expect(r.pass).toBe(false);
+    expect(r.detail).toContain("extra=[30,31]");
+    expect(r.detail).toContain("queued-otherwise=[32]");
+  });
+
+  it("a row both searches list is never set aside as queued otherwise", () => {
+    expect(diffQueues([5], [5, 6], [5, 6])).toMatchObject({ extra: [], otherwise: [6] });
   });
 });
 

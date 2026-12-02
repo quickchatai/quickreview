@@ -192,21 +192,17 @@ function pingPongSimulation(cfg: Config, root: string) {
   };
 }
 
-/** ② The daemon's side of the queue comparison: the PRs still OWED a trigger
- * consumption. Live, dispatch consumes the label and team request as the round
- * starts, so a `reviewing` row no longer shows in the manual searches; in
- * dry-run nothing is consumed, so it still does. A row whose round stands on
- * no label or team request (`standsOnRequest`: queued by `trigger = "all"`, a
- * system requeue, a request by comment or by the operator) owes no
- * consumption and is in no search, so it is not counted. */
+/** ② The daemon's side of the queue comparison: the PRs still OWED work.
+ * Live, dispatch consumes the label and team request as the round starts, so
+ * a `reviewing` row no longer shows in the manual searches; in dry-run nothing
+ * is consumed, so it still does. The rows among them no label or team request
+ * produced are `untriggeredQueueOf`'s, which the probe reports apart. */
 export function derivedQueueOf(
   rows: ReadonlyArray<{ number: number; state: string }>,
   dryRun: boolean,
-  standsOnRequest: (pr: number) => boolean,
 ): number[] {
   return rows
     .filter((r) => r.state === "queued" || (dryRun && r.state === "reviewing"))
-    .filter((r) => standsOnRequest(r.number))
     .map((r) => r.number);
 }
 
@@ -236,6 +232,20 @@ export function standsOnTriggerRequest(store: Pick<StateStore, "db">, pr: number
       )
       .get(pr, since) !== undefined
   );
+}
+
+/** ② The derived rows no label or team request produced: owed work queued by
+ * `[github] trigger = "all"`, a CI-green retry, a staleness recheck, a
+ * pushed-head successor, a request by comment or `qcr review-now`. No trigger
+ * search lists them, so the probe reports them as queued otherwise and never
+ * counts them as extra. Which rows they are is `standsOnTriggerRequest`'s one
+ * answer: a row whose backing is unknown stays in the comparison. */
+export function untriggeredQueueOf(
+  rows: ReadonlyArray<{ number: number; state: string }>,
+  dryRun: boolean,
+  store: Pick<StateStore, "db">,
+): number[] {
+  return derivedQueueOf(rows, dryRun).filter((pr) => !standsOnTriggerRequest(store, pr));
 }
 
 /** What the manual side reads to judge a search hit the way reconcile does. */
@@ -342,8 +352,8 @@ export async function cmdChecklist(parts?: ProductionParts): Promise<number> {
           botAccountLogin(cfg.github),
           store,
         ),
-      derivedQueue: () =>
-        derivedQueueOf(store.allPrs(), cfg.dry_run, (pr) => standsOnTriggerRequest(store, pr)),
+      derivedQueue: () => derivedQueueOf(store.allPrs(), cfg.dry_run),
+      untriggeredQueue: () => untriggeredQueueOf(store.allPrs(), cfg.dry_run, store),
     },
     staleness: stalenessSimulation(cfg),
     pingPong: pingPongSimulation(cfg, root),

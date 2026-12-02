@@ -201,7 +201,8 @@ describe("postReply", () => {
 
     expect(fn).toHaveBeenCalledWith(77, 4000, "Holding this one.");
     expect(out).toMatchObject({ posted: true, exchanges: 1, registered: 6001 });
-    expect(d.store.registerBotComment).toHaveBeenCalledWith(6001, 77, "review_comment");
+    // A reply in thread 4000, never a thread of its own (`qcr why`).
+    expect(d.store.registerBotComment).toHaveBeenCalledWith(6001, 77, "review_comment", null, 4000);
   });
 
   it("counts the exchange in dry-run too, without registering an id", async () => {
@@ -598,7 +599,7 @@ describe("structured thread decision", () => {
     expect(await watcher.handleFile(name)).toBe(true);
     expect(createReviewCommentReply).toHaveBeenCalledTimes(1);
     expect(ledger.discipline(4000).exchanges).toBe(3);
-    expect(store.registerBotComment).toHaveBeenCalledWith(6001, 77, "review_comment");
+    expect(store.registerBotComment).toHaveBeenCalledWith(6001, 77, "review_comment", null, 4000);
     expect(resolveOwnReviewThread).toHaveBeenCalledTimes(1);
   });
 

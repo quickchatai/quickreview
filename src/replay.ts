@@ -705,6 +705,7 @@ export async function nodeReplayIo(opts: {
 // ---- `qcr regression` ---------------------------------------------------------
 
 export interface RegressionArgs {
+  /** The case set to replay. Required: there is no default (`runRegressionCli`). */
   setPath?: string;
   /** Base clone to take the case trees out of. Defaults to the sandbox's own
    * reviewed-repo clone — named here so a machine without one can still run
@@ -716,6 +717,18 @@ export interface RegressionArgs {
   json: boolean;
 }
 
+const REGRESSION_USAGE =
+  "usage: qcr regression --set <path> [--clone <path>] [--change <name>] [--limit <n>] [--out <path>] [--json]";
+
+/** Why `qcr regression` takes no default set: the one committed set
+ * (tests/fixtures/regression-cases.json) is SYNTHETIC — invented PRs and heads
+ * that exist in no repository, there to exercise the instrument — so a run
+ * over it could only fetch the reviewed repo's unrelated PRs and refuse. */
+export const NO_DEFAULT_SET =
+  "qcr regression needs --set <path>: a case set built from the reviewed repository's own past reviews " +
+  "(scripts/build-regression-set.mjs, in a checkout). The committed tests/fixtures/regression-cases.json is " +
+  "a synthetic fixture whose PRs and heads exist in no repository, so it can never replay.";
+
 /** Flag parsing, split out so it is testable without a config or a clone. */
 export function parseRegressionArgs(rest: string[], json: boolean): RegressionArgs {
   const flag = (name: string): string | undefined => {
@@ -725,9 +738,7 @@ export function parseRegressionArgs(rest: string[], json: boolean): RegressionAr
   const limitRaw = flag("--limit");
   const limit = limitRaw === undefined ? undefined : Number(limitRaw);
   if (limit !== undefined && (!Number.isInteger(limit) || limit <= 0)) {
-    throw new Error(
-      "usage: qcr regression [--set <path>] [--clone <path>] [--change <name>] [--limit <n>] [--out <path>] [--json]",
-    );
+    throw new Error(REGRESSION_USAGE);
   }
   return {
     ...(flag("--set") !== undefined ? { setPath: flag("--set") } : {}),
@@ -740,17 +751,25 @@ export function parseRegressionArgs(rest: string[], json: boolean): RegressionAr
 }
 
 export interface RegressionCliDeps {
-  /** Read + validate the committed case set. */
-  loadCaseSet: (path: string | undefined) => CaseSet;
+  /** Read + validate the case set `--set` names. */
+  loadCaseSet: (path: string) => CaseSet;
   /** The gate this run is judged against. Built by the CALLER so the safety
    * assertion is about a real object rather than a sentence in a config. */
   gate: ReplayGate;
   /** Build the replay. Async so the caller can probe for pi/tmux first and
-   * throw `ReplayUnavailable` with a useful message. */
-  makeReplay: (gate: ReplayGate) => Promise<(c: RegressionCase) => Promise<SandboxFinding[]>>;
+   * throw `ReplayUnavailable` with a useful message. `log` is where the
+   * replay's progress goes (`runRegressionCli` picks it). */
+  makeReplay: (
+    gate: ReplayGate,
+    log: (line: string) => void,
+  ) => Promise<(c: RegressionCase) => Promise<SandboxFinding[]>>;
   reportPath: (ranAt: string) => string;
   writeReport: (path: string, body: string) => void;
+  /** stdout: the result — and, without --json, progress and refusals too. */
   log: (line: string) => void;
+  /** stderr: under --json, progress and refusals, so stdout carries the one
+   * JSON document. */
+  logErr: (line: string) => void;
   run?: typeof runRegression;
 }
 
@@ -782,6 +801,11 @@ export async function runRegressionCli(
   args: RegressionArgs,
   deps: RegressionCliDeps,
 ): Promise<number> {
+  const note = args.json ? deps.logErr : deps.log;
+  if (args.setPath === undefined) {
+    note(NO_DEFAULT_SET);
+    return 2;
+  }
   let run: RegressionRun;
   try {
     const set = deps.loadCaseSet(args.setPath);
@@ -789,7 +813,7 @@ export async function runRegressionCli(
     // Before building anything expensive — a clone fetch, a pi session — check
     // that this run is allowed to happen at all.
     assertReplaySafe(cases, deps.gate);
-    const replay = await deps.makeReplay(deps.gate);
+    const replay = await deps.makeReplay(deps.gate, note);
     run = await (deps.run ?? runRegression)(cases, {
       replay,
       gate: deps.gate,
@@ -797,11 +821,11 @@ export async function runRegressionCli(
     });
   } catch (err) {
     if (err instanceof ReplayRefused) {
-      deps.log(String(err.message));
+      note(String(err.message));
       return 2;
     }
     if (err instanceof ReplayUnavailable) {
-      deps.log(String(err.message));
+      note(String(err.message));
       return 3;
     }
     throw err;
@@ -826,7 +850,7 @@ export async function runRegressionCli(
   return run.exitCode;
 }
 
-/** Read the committed set from disk. Refuses an unreadable or malformed file
+/** Read a case set from disk. Refuses an unreadable or malformed file
  * loudly — `parseCaseSet` already refuses an empty one. */
 export function readCaseSet(path: string): CaseSet {
   return parseCaseSet(JSON.parse(readFileSync(path, "utf8")));

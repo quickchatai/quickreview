@@ -1871,6 +1871,11 @@ export class StateStore {
       // (config.toml, scripts/, dist/, …) despite the column's name.
       "ALTER TABLE rounds ADD COLUMN git_config_fingerprint TEXT",
       "ALTER TABLE bot_comments ADD COLUMN round_no INTEGER",
+      // The comment an inline reply answered (GitHub's in_reply_to_id, the
+      // thread's root). NULL for a thread's root — and for a row registered
+      // before the column, or by a write that did not know: those read as
+      // roots, so `qcr why`'s thread count can only be high for old rows.
+      "ALTER TABLE bot_comments ADD COLUMN in_reply_to INTEGER",
       // Measured usage — nullable, additive.
       "ALTER TABLE rounds ADD COLUMN tokens_in INTEGER",
       "ALTER TABLE rounds ADD COLUMN tokens_out INTEGER",
@@ -2043,8 +2048,8 @@ export class StateStore {
     this.db.transaction(() => {
       this.db.exec(`CREATE TABLE bot_comments_namespace_upgrade (
         comment_id INTEGER NOT NULL,pr INTEGER NOT NULL,kind TEXT NOT NULL DEFAULT 'review_comment',
-        posted_at TEXT NOT NULL,round_no INTEGER,PRIMARY KEY(kind,comment_id));
-        INSERT INTO bot_comments_namespace_upgrade SELECT comment_id,pr,kind,posted_at,round_no FROM bot_comments;
+        posted_at TEXT NOT NULL,round_no INTEGER,in_reply_to INTEGER,PRIMARY KEY(kind,comment_id));
+        INSERT INTO bot_comments_namespace_upgrade SELECT comment_id,pr,kind,posted_at,round_no,in_reply_to FROM bot_comments;
         DROP TABLE bot_comments;
         ALTER TABLE bot_comments_namespace_upgrade RENAME TO bot_comments;
         CREATE INDEX bot_comments_pr ON bot_comments(pr);`);
@@ -4561,6 +4566,19 @@ export class StateStore {
     return new Set(rows.map((r) => r.id));
   }
 
+  /** The bot's inline review threads on one PR: its root inline comments.
+   * A reply it posted in a thread (`in_reply_to` set) and a submitted
+   * review's own body are registry rows, not threads. */
+  botThreadCount(pr: number): number {
+    return (
+      this.db
+        .prepare(
+          "SELECT COUNT(*) AS c FROM bot_comments WHERE pr = ? AND kind = 'review_comment' AND in_reply_to IS NULL",
+        )
+        .get(pr) as { c: number }
+    ).c;
+  }
+
   postedReviewIds(pr: number): Set<number> {
     const rows = this.db
       .prepare("SELECT gh_review_id AS id FROM rounds WHERE pr = ? AND gh_review_id IS NOT NULL")
@@ -4729,12 +4747,19 @@ export class StateStore {
    * round is a worse attribution than a live one and a far better one than
    * null. A RUNNING round wins over both — a comment arriving while a
    * round is in flight came out of that round, not the one before it.
+   *
+   * `inReplyTo` is the comment an inline reply answered (GitHub's
+   * `in_reply_to_id`, the thread's root): a reply is not a thread of its own
+   * (`botThreadCount`). The first registration keeps its round and time; a
+   * later one only fills in a reply target the row did not know yet — the
+   * webhook echo can register the daemon's own reply before the daemon does.
    */
   registerBotComment(
     commentId: number,
     pr: number,
     kind = "review_comment",
     roundNo?: number | null,
+    inReplyTo?: number | null,
   ): void {
     const pick = (sql: string): number | null =>
       (this.db.prepare(sql).get(pr) as { round_no: number } | undefined)?.round_no ?? null;
@@ -4749,9 +4774,11 @@ export class StateStore {
       pick("SELECT round_no FROM rounds WHERE pr = ? ORDER BY id DESC LIMIT 1");
     this.db
       .prepare(
-        "INSERT OR IGNORE INTO bot_comments (comment_id, pr, kind, posted_at, round_no) VALUES (?, ?, ?, ?, ?)",
+        `INSERT INTO bot_comments (comment_id, pr, kind, posted_at, round_no, in_reply_to) VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(kind, comment_id) DO UPDATE SET
+           in_reply_to = COALESCE(bot_comments.in_reply_to, excluded.in_reply_to)`,
       )
-      .run(commentId, pr, kind, this.ts(), linked);
+      .run(commentId, pr, kind, this.ts(), linked, inReplyTo ?? null);
   }
 
   /** Legacy unqualified reads answer only when the numeric ID is unambiguous. */
@@ -8042,9 +8069,23 @@ export class StateStore {
     }
   }
 
+  /** One calendar day's events, in log order: the UTC day by its date
+   * prefix, or — given `window`, that day's [start, end) as UTC ISO instants
+   * in a zone (`zoneDayBounds`; every writer uses `toISOString()`, so they
+   * compare as strings) — the zone's midnight to midnight. */
   eventsOn(
     dateIso: string,
+    window?: { start: string; end: string },
   ): Array<{ ts: string; kind: string; pr: number | null; payload: string | null }> {
+    if (window)
+      return this.db
+        .prepare("SELECT ts, kind, pr, payload FROM events WHERE ts >= ? AND ts < ? ORDER BY id")
+        .all(window.start, window.end) as Array<{
+        ts: string;
+        kind: string;
+        pr: number | null;
+        payload: string | null;
+      }>;
     return this.db
       .prepare("SELECT ts, kind, pr, payload FROM events WHERE ts LIKE ? ORDER BY id")
       .all(`${dateIso}%`) as any;

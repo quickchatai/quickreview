@@ -42,11 +42,6 @@
 // this reads code, review text and CI results off disk. It never executes
 // reviewed code.
 
-/** The committed case set `qcr regression` reads unless `--set` names another,
- * relative to the app root. The release image carries it at the same path
- * (docker/Dockerfile). */
-export const DEFAULT_CASE_SET = "tests/fixtures/regression-cases.json";
-
 // ---- the substance ladder ----------------------------------------------------
 //
 // The regexes that grade a finding's substance. They are written out here, not

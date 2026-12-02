@@ -24,7 +24,6 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseConfig } from "../src/config.js";
-import { DEFAULT_CASE_SET } from "../src/regression.js";
 import { readInventory } from "./helpers/context-files.js";
 import { copiedBeforeTsc, outOfTreeTypeInputs } from "./helpers/out-of-tree-imports.js";
 
@@ -235,11 +234,12 @@ describe("release image — any uid, a root-owned tree", () => {
     expect(lines).toContain("COPY --from=build /src/packages ./packages");
   });
 
-  // `qcr regression` reads its case set relative to the app root unless
-  // `--set` names one.
-  // MUTATION: drop the case set's COPY line — this fails.
-  it("carries the case set `qcr regression` reads by default, at its repo path", () => {
-    expect(lines).toContain(`COPY ${DEFAULT_CASE_SET} ./${DEFAULT_CASE_SET}`);
+  // `qcr regression` has no default case set: the committed one is a
+  // synthetic fixture whose heads exist in no repository, so the image has
+  // nothing to carry it for (src/replay.ts NO_DEFAULT_SET).
+  // MUTATION: copy tests/fixtures/regression-cases.json into the image — this fails.
+  it("carries no regression case set: `qcr regression` takes the one --set names", () => {
+    expect(lines.filter((l) => l.includes("regression-cases"))).toEqual([]);
   });
 
   it("every host path the Dockerfile copies is admitted by its own .dockerignore", () => {

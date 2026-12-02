@@ -40,7 +40,11 @@ import {
 } from "./design.js";
 import { Frame, displayWidth, rule, stripAnsi, truncate } from "./paint.js";
 import { dockerShArgv, transportOf, type RemoteResult, type SshRunner } from "./remote.js";
-import { CommandDrainSender, type DeployDrainSender } from "./deploy-drain.js";
+import {
+  CommandDrainSender,
+  droppedDeliveriesNote,
+  type DeployDrainSender,
+} from "./deploy-drain.js";
 import { isFreshHealth } from "./poll.js";
 import { chainOnPoll } from "./poll-hooks.js";
 import {
@@ -1402,7 +1406,11 @@ export function installDeployHooks(
         st.deployPhase = "done";
         clearOwn();
         line(run, "✓ drain auto-lifted by the new boot's first healthy reconcile");
-        theApp.notice("deploy complete — drain lifted; reconcile is recovering dropped deliveries");
+        // The reconcile poll re-derives what the drain dropped, except the
+        // replies and [feedback] only a redelivery serves (droppedDeliveriesNote).
+        theApp.notice(
+          "deploy complete — drain lifted; reconcile re-derives the dropped deliveries, except replies and [feedback] (redeliver those)",
+        );
         theApp.repaint();
         return;
       }
@@ -1523,10 +1531,7 @@ export function installDeployHooks(
           st.deployPhase = "aborted";
           st.abortDrain = "off";
           clearOwn();
-          line(
-            run,
-            `✓ drain lifted — ${result.dropped_deliveries ?? 0} dropped delivery(ies) will be recovered by reconcile`,
-          );
+          line(run, `✓ drain lifted — ${droppedDeliveriesNote(result.dropped_deliveries)}`);
           theApp.notice("deploy aborted — drain lifted; review work resumed");
         } else {
           st.deployPhase = "drain-failed";

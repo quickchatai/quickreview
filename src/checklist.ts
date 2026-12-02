@@ -148,11 +148,13 @@ export interface QueueDiffDeps {
   /** The two triggered-set searches, through the adapter (reads only). */
   labelTriggered: () => Promise<number[]>;
   teamTriggered: () => Promise<number[]>;
-  /** The daemon's derived queue — pr_state rows owed work on a label or team
-   * request. Work queued without one (`trigger = "all"`, a system requeue, a
-   * request by comment or by the operator) is no search's to find, so it is
-   * not on this side either. */
+  /** The daemon's derived queue — pr_state rows the reconcile poll owes work. */
   derivedQueue: () => Promise<number[]> | number[];
+  /** The derived rows no label or team request produced (`untriggeredQueueOf`:
+   * `trigger = "all"`, a system requeue, a request by comment or by the
+   * operator): owed, and listed by no search, so never extra. Absent = none
+   * known. */
+  untriggeredQueue?: () => Promise<number[]> | number[];
 }
 
 export interface QueueDiff {
@@ -160,28 +162,43 @@ export interface QueueDiff {
   derived: number[];
   missing: number[];
   extra: number[];
+  /** Derived rows no search lists that something other than a label or team
+   * request queued: reported, never a failure. */
+  otherwise: number[];
 }
 
-export function diffQueues(manual: number[], derived: number[]): QueueDiff {
+export function diffQueues(
+  manual: number[],
+  derived: number[],
+  untriggered: readonly number[] = [],
+): QueueDiff {
   const m = [...new Set(manual)].sort((a, b) => a - b);
   const d = [...new Set(derived)].sort((a, b) => a - b);
+  const unlisted = d.filter((n) => !m.includes(n));
   return {
     manual: m,
     derived: d,
     missing: m.filter((n) => !d.includes(n)),
-    extra: d.filter((n) => !m.includes(n)),
+    extra: unlisted.filter((n) => !untriggered.includes(n)),
+    otherwise: unlisted.filter((n) => untriggered.includes(n)),
   };
 }
 
-/** ② The derived queue must match the union of the two trigger searches exactly. */
+/** ② The derived queue must match the union of the two trigger searches
+ * exactly, but for the owed work no trigger produced. */
 export async function probeQueueDiff(deps: QueueDiffDeps): Promise<ProbeResult> {
   const { item, name } = PROBE_META.queue;
   const manual = [...(await deps.labelTriggered()), ...(await deps.teamTriggered())];
-  const diff = diffQueues(manual, await deps.derivedQueue());
+  const diff = diffQueues(
+    manual,
+    await deps.derivedQueue(),
+    deps.untriggeredQueue ? await deps.untriggeredQueue() : [],
+  );
   const detail =
     `manual=[${diff.manual.join(",")}] derived=[${diff.derived.join(",")}]` +
     (diff.missing.length ? ` missing=[${diff.missing.join(",")}]` : "") +
-    (diff.extra.length ? ` extra=[${diff.extra.join(",")}]` : "");
+    (diff.extra.length ? ` extra=[${diff.extra.join(",")}]` : "") +
+    (diff.otherwise.length ? ` queued-otherwise=[${diff.otherwise.join(",")}]` : "");
   return diff.missing.length === 0 && diff.extra.length === 0
     ? ok(item, name, detail)
     : bad(item, name, detail);

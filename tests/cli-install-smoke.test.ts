@@ -222,10 +222,9 @@ describe.skipIf(!BUILT)("the packed CLI (needs `npm run build`)", () => {
   // The bench's SDK runtimes live under src/engine/ but only the bench CLI
   // imports them.
   const BENCH_ONLY_ENGINE = /^package\/(src\/engine\/benchsdk\.ts|dist\/src\/engine\/benchsdk\.)/;
-  const SHIPPED_FIXTURES = [
-    "package/tests/fixtures/seed-manifest.json",
-    "package/tests/fixtures/regression-cases.json",
-  ];
+  // Not the regression case set: `qcr regression` has no default, and the
+  // committed set is a synthetic fixture nothing at runtime reads.
+  const SHIPPED_FIXTURES = ["package/tests/fixtures/seed-manifest.json"];
   // MUTATION: drop the `files` allowlist — tests/, bench/ and docs/ ship.
   it("carries what the app reads at runtime, and none of the repo's tests, bench, docs or state", () => {
     for (const want of [

@@ -90,6 +90,9 @@ export type Interpretation =
       pr: number;
       comment_id: number;
       scope: "review_comment" | "issue_comment";
+      /** The comment an inline reply of the bot's answered (the thread's
+       * root); absent for a root and for a top-level comment. */
+      in_reply_to?: number;
     }
   /** The [feedback] tuning loop — meta-signal about the review itself,
    * deliberately diverted before author_reply so it never reaches
@@ -211,8 +214,18 @@ function nonHumanComment(
   scope: "review_comment" | "issue_comment",
   botLogin: string,
 ): Interpretation | null {
-  if (comment.user?.login === botLogin)
-    return { kind: "bot_comment", pr, comment_id: comment.id, scope };
+  if (comment.user?.login === botLogin) {
+    const root = comment.in_reply_to_id;
+    return {
+      kind: "bot_comment",
+      pr,
+      comment_id: comment.id,
+      scope,
+      ...(scope === "review_comment" && Number.isSafeInteger(root) && root > 0
+        ? { in_reply_to: root as number }
+        : {}),
+    };
+  }
   if (comment.user?.type === "Bot") return { kind: "ignored", reason: "other-bot comment", pr };
   if (payload?.sender?.login === botLogin)
     return { kind: "ignored", reason: "sender is the bot", pr };
@@ -1085,7 +1098,7 @@ export async function applyInterpretation(
       return;
     }
     case "bot_comment":
-      local(() => store.registerBotComment(i.comment_id, i.pr, i.scope));
+      local(() => store.registerBotComment(i.comment_id, i.pr, i.scope, null, i.in_reply_to));
       return;
     case "security_requested": {
       // An explicit maintainer request is new evidence: a PR reviewed at

@@ -49,7 +49,8 @@ import {
   renderMetrics,
   renderTimeline,
 } from "./metrics.js";
-import { CommandDrainSender, drainPayload } from "./tui/deploy-drain.js";
+import { CommandDrainSender, drainPayload, droppedDeliveriesNote } from "./tui/deploy-drain.js";
+import { opsDay, zoneDayBounds } from "./eod.js";
 import {
   locateConfig,
   locateKeysFile,
@@ -462,7 +463,8 @@ async function cmdLessonSwitch(
 ): Promise<number> {
   const cfg = await operatorConfig(loadConfig());
   const { runnerFor } = await import("./tui/remote.js");
-  const { LessonSwitchSender, lessonUriOf } = await import("./tui/lessonswitch.js");
+  const { LessonSwitchSender, lessonSwitchReport, lessonUriOf } =
+    await import("./tui/lessonswitch.js");
   const cmd: import("./tui/lessonswitch.js").LessonSwitchCommand =
     "target" in sub
       ? { command: sub.command, uri: lessonUriOf(sub.target, cfg.openviking.user) }
@@ -487,10 +489,9 @@ async function cmdLessonSwitch(
       );
     return 1;
   }
-  console.log(
-    `✓ ${res.changed === false ? "already so" : "done"} — lessons ${res.lessons_off ? "OFF (kill switch)" : "on"}; ${res.suppressed ?? "?"} suppressed`,
-  );
-  return 0;
+  const report = lessonSwitchReport(res);
+  for (const line of report.lines) console.log(line);
+  return report.code;
 }
 
 /** Foreign free text (a PR title, a session's pause reason) headed for the
@@ -619,12 +620,13 @@ function cmdStatus(): void {
   console.log(renderStatus(JSON.parse(readFileSync(path, "utf8")) as StatusSnapshot));
 }
 
-/** `qcr spend`, as its two lines: all time, and `today` (a UTC `YYYY-MM-DD`).
- * A sum is pi's list prices over the rounds that have one; the rounds that
- * recorded tokens and no price are said beside it, never inside it as $0. */
-export function spendLines(store: StateStore, today: string): string[] {
+/** `qcr spend`, as its two lines: all time, and `today` — the calendar day
+ * `today` in `timeZone` (`[ops] timezone`; UTC unless named), said with its
+ * zone. A sum is pi's list prices over the rounds that have one; the rounds
+ * that recorded tokens and no price are said beside it, never inside it as $0. */
+export function spendLines(store: StateStore, today: string, timeZone = "UTC"): string[] {
   // est_usd is the one spend field; expired rounds count (`roundUsage`).
-  const todayRounds = store.roundsOn(today);
+  const todayRounds = opsDayRows(store, today, timeZone).rounds;
   const day = roundUsage(todayRounds);
   const totals = store.db
     .prepare(
@@ -633,14 +635,15 @@ export function spendLines(store: StateStore, today: string): string[] {
     .get() as { tin: number; tout: number };
   return [
     `total spend: ${spendText(store.totalSpend(), store.totalUnknownSpendRounds(), "at list prices")} — ${totals.tin} in / ${totals.tout} out tokens`,
-    `today (${today}): ${spendText(day.spend_usd, day.unknown_spend_rounds)} across ${todayRounds.length} rounds — ${day.tokens_in} in / ${day.tokens_out} out tokens`,
+    `today (${today}, ${timeZone}): ${spendText(day.spend_usd, day.unknown_spend_rounds)} across ${todayRounds.length} rounds — ${day.tokens_in} in / ${day.tokens_out} out tokens`,
   ];
 }
 
 function cmdSpend(): void {
+  const timeZone = loadConfig().ops.timezone;
   const store = openStore();
   try {
-    for (const line of spendLines(store, new Date().toISOString().slice(0, 10))) console.log(line);
+    for (const line of spendLines(store, opsDay(timeZone), timeZone)) console.log(line);
   } finally {
     store.close();
   }
@@ -653,12 +656,13 @@ export function roundSpendWord(r: Pick<RoundRow, "est_usd" | "tokens_in" | "toke
   return spendIsUnknown(r) ? "unknown" : "—";
 }
 
-function cmdToday(): void {
+/** `qcr today`: the operations day (`[ops] timezone`), named with its zone. */
+function cmdToday(timeZone: string): void {
   const store = openStore();
   try {
-    const today = new Date().toISOString().slice(0, 10);
-    const rounds = store.roundsOn(today);
-    console.log(`rounds on ${today}: ${rounds.length}`);
+    const today = opsDay(timeZone);
+    const { rounds, events } = opsDayRows(store, today, timeZone);
+    console.log(`rounds on ${today} (${timeZone}): ${rounds.length}`);
     for (const r of rounds) {
       const tokens =
         r.tokens_in !== null || r.tokens_out !== null
@@ -670,8 +674,7 @@ function cmdToday(): void {
         `#${r.pr} round ${r.round_no} (${r.round_type}) [${r.status}]${why} verdict=${r.verdict ?? "—"} spend=${roundSpendWord(r)}${tokens} lenses=${r.lenses}`,
       );
     }
-    console.log(todayCancellationLine(cancellationsOn(store, today)));
-    const events = store.eventsOn(today);
+    console.log(todayCancellationLine(tallyCancellations(rounds)));
     console.log(`events: ${events.length}`);
     for (const e of events.slice(-40)) console.log(`  ${e.ts} ${e.kind}${e.pr ? ` #${e.pr}` : ""}`);
   } finally {
@@ -837,9 +840,6 @@ function keptFinding(f: DoubtedFinding): DoubtedFinding {
 export function whyJson(store: StateStore, n: number, archiveDir: string): WhyPayload {
   const pr = store.getPr(n);
   const rounds = store.roundsFor(n);
-  const threadTotal = store.db
-    .prepare("SELECT COUNT(*) AS c FROM bot_comments WHERE pr = ?")
-    .get(n) as { c: number };
   const payload: WhyPayload = {
     pr: n,
     known: pr !== undefined || rounds.length > 0,
@@ -871,7 +871,7 @@ export function whyJson(store: StateStore, n: number, archiveDir: string): WhyPa
     })),
     // The registry knows every bot thread; "open" needs GitHub truth the
     // daemon doesn't mirror, so it is UNKNOWN (null) — never the total.
-    threads: { open: null, total: threadTotal.c },
+    threads: { open: null, total: store.botThreadCount(n) },
     doubted: store.doubtedFindings(n).map(keptFinding),
     withheld: store.withheldFindings(n).map(keptFinding),
   };
@@ -894,11 +894,33 @@ export function whyJson(store: StateStore, n: number, archiveDir: string): WhyPa
   return payload;
 }
 
+/** One operations day's rows: the rounds started and the events logged
+ * between that zone's midnights (`zoneDayBounds`, DST-correct). */
+function opsDayRows(
+  store: StateStore,
+  date: string,
+  timeZone: string,
+): { rounds: RoundRow[]; events: ReturnType<StateStore["eventsOn"]> } {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date);
+  if (!m) throw new Error(`not a YYYY-MM-DD day: ${date}`);
+  const { start, end } = zoneDayBounds(Number(m[1]), Number(m[2]), Number(m[3]), timeZone);
+  const window = { start: start.toISOString(), end: end.toISOString() };
+  return {
+    rounds: store.roundsStartedBetween(window.start, window.end),
+    events: store.eventsOn(date, window),
+  };
+}
+
+/** `qcr today --json`: the operations day `today` in `timeZone` (`[ops]
+ * timezone`; UTC when a config names none), and the zone it was counted in. */
 export function todayJson(
   store: StateStore,
   today: string,
+  timeZone = "UTC",
 ): {
   date: string;
+  /** The IANA zone whose calendar day `date` is. */
+  timezone: string;
   rounds: unknown[];
   spend_usd: number;
   unknown_spend_rounds: number;
@@ -907,21 +929,26 @@ export function todayJson(
   events: unknown[];
   cancellations: CancellationTally[];
 } {
-  const rounds = store.roundsOn(today);
+  const { rounds, events } = opsDayRows(store, today, timeZone);
   return {
     date: today,
+    timezone: timeZone,
     rounds,
     ...roundUsage(rounds),
-    events: store.eventsOn(today),
-    cancellations: cancellationsOn(store, today),
+    events,
+    cancellations: tallyCancellations(rounds),
   };
 }
 
-/** Today's cancellations grouped by cause — the same tally the
- * metrics payload carries, scoped to one timezone-agnostic ISO date so `qcr
- * today` can print it beside the rounds it explains. */
-export function cancellationsOn(store: StateStore, date: string): CancellationTally[] {
-  return tallyCancellations(store.roundsOn(date));
+/** One day's cancellations grouped by cause — the same tally the metrics
+ * payload carries — for the calendar day `date` in `timeZone` (UTC unless
+ * named), so `qcr today` can print it beside the rounds it explains. */
+export function cancellationsOn(
+  store: StateStore,
+  date: string,
+  timeZone = "UTC",
+): CancellationTally[] {
+  return tallyCancellations(opsDayRows(store, date, timeZone).rounds);
 }
 
 /** `qcr today`'s one-line cancellation summary. Never silent: "none" is an
@@ -1167,7 +1194,6 @@ export async function cmdRegression(rest: string[], json: boolean): Promise<numb
     runRegressionCli,
     ScratchReplay,
   } = await import("./replay.js");
-  const { DEFAULT_CASE_SET } = await import("./regression.js");
   const root = sandboxRoot();
   // The replay plans rounds with `buildPassPlan`, so it must see the
   // profile's overlays exactly as the daemon does (wire.ts buildParts, the
@@ -1179,9 +1205,9 @@ export async function cmdRegression(rest: string[], json: boolean): Promise<numb
   const gate = recordOnlyGate(join(stateDir(), "dryrun"), "qcr regression");
   const scratchRoot = join(stateDir(), "regression");
   return runRegressionCli(args, {
-    loadCaseSet: (p) => readCaseSet(p ?? join(root, DEFAULT_CASE_SET)),
+    loadCaseSet: readCaseSet,
     gate,
-    makeReplay: async (g) => {
+    makeReplay: async (g, log) => {
       const io = await nodeReplayIo({ cfg, sandboxRoot: root, scratchRoot });
       return new ScratchReplay({
         gate: g,
@@ -1190,7 +1216,7 @@ export async function cmdRegression(rest: string[], json: boolean): Promise<numb
         scratchRoot,
         io,
         ...(args.clonePath !== undefined ? { baseClone: args.clonePath } : {}),
-        log: (l) => console.log(l),
+        log,
       }).replay;
     },
     reportPath: (ranAt) => regressionReportPath(root, stateDir(), ranAt),
@@ -1199,6 +1225,7 @@ export async function cmdRegression(rest: string[], json: boolean): Promise<numb
       writeFileSync(p, body);
     },
     log: (line) => console.log(line),
+    logErr: (line) => process.stderr.write(`${line}\n`),
   });
 }
 
@@ -1286,15 +1313,15 @@ export async function runDrain(on: boolean, deps: DrainRunDeps, hold = false): P
           "    check the directory is root-owned and 0755 in the container before deploying",
         );
       }
+      // The daemon's word on the drain that now stands, never the flag this
+      // invocation sent: a plain `on` over an operator's HOLD leaves the hold.
       deps.log(
-        hold
+        result.hold === true
           ? "  HOLD: no boot lifts it — only `qcr drain off` does"
           : "  (auto-lifts on the new boot's first healthy reconcile — re-drain before each step of a multi-deploy window)",
       );
     } else {
-      deps.log(
-        `✓ drain lifted — ${result.dropped_deliveries ?? 0} webhook delivery(ies) were dropped; the reconcile poll recovers them`,
-      );
+      deps.log(`✓ drain lifted — ${droppedDeliveriesNote(result.dropped_deliveries)}`);
     }
     return 0;
   }
@@ -1659,10 +1686,10 @@ export async function companionDown(lc: {
   await lc.gracefulStop({ force: true });
 }
 
-/** `qcr companion rebuild`: replace the container and image, then start the
- * new one exactly as `up` does. The pihome volume is untouched. To rebuild
- * the scan sandbox's image without touching the companion: `qcr scan
- * rebuild`. */
+/** `qcr companion rebuild`: build the new image, then replace the container
+ * and start the new one exactly as `up` does. The pihome volume is untouched.
+ * To rebuild the scan sandbox's image without touching the companion: `qcr
+ * scan rebuild`. */
 export async function rebuildCompanion(
   lc: CompanionStarter & {
     checkBuildable(): void;
@@ -1673,11 +1700,12 @@ export async function rebuildCompanion(
   refreshInputs: () => Promise<void>,
   log: (line: string) => void,
 ): Promise<void> {
-  // Refused before the running container goes: a rebuild that cannot build
-  // must leave the companion as it was.
+  // The running container goes only once its replacement image is built: a
+  // rebuild that is refused, or whose build fails, leaves the companion as it
+  // was. (The build retags the image; the running container keeps the old one.)
   lc.checkBuildable();
-  await lc.removeContainer();
   await lc.buildImage(log);
+  await lc.removeContainer();
   const { outcome, born } = await startCompanion(lc, refreshInputs, log);
   log(
     `companion ${name}: image rebuilt, ${outcome}; pi session ${born ? "spawned" : "already running"}`,
@@ -1966,6 +1994,12 @@ const SETUP_USAGE = "usage: qcr setup [validate [<profile>] | commit]";
  */
 export async function cmdSetup(rest: string[]): Promise<number> {
   const sub = rest[0];
+  // Every verb is refused with a token it does not take, before anything
+  // runs: `commit` writes the config repo, so `commit --help` must never
+  // read as `commit`.
+  if (sub === "commit" && rest.length !== 1) throw new Error(SETUP_USAGE);
+  if (sub === "validate" && (rest.length > 2 || rest[1]?.startsWith("-")))
+    throw new Error(SETUP_USAGE);
   if (sub === "validate") {
     const { checkProfile, describeCheck, readProfileTarget } = await import("./setup/profile.js");
     const home = { root: sandboxRoot(), env: process.env };
@@ -2240,16 +2274,18 @@ export async function main(rawArgv: string[]): Promise<void> {
     case "spend":
       return cmdSpend();
     case "today": {
+      // The operations day: [ops] timezone defines whose calendar day it is.
+      const timeZone = loadConfig().ops.timezone;
       if (json) {
         const store = openStore();
         try {
-          console.log(JSON.stringify(todayJson(store, new Date().toISOString().slice(0, 10))));
+          console.log(JSON.stringify(todayJson(store, opsDay(timeZone), timeZone)));
         } finally {
           store.close();
         }
         return;
       }
-      return cmdToday();
+      return cmdToday(timeZone);
     }
     case "why": {
       const n = Number(rest[0]);
@@ -2414,7 +2450,7 @@ export async function main(rawArgv: string[]): Promise<void> {
       console.log(
         "usage: qcr <version|model [use <provider[/model]>|reset]|config check [--config-home <dir>]|home|setup [validate [<profile>]|commit]|status|spend|today|why <n>|metrics [--pr <n>]|events|takeover <n>|debug-round <n>|release <n>|tui [pr|overseer]|drain <on [--hold]|off>|pause-pr <pr> [--reason <text>]|resume-pr <pr>|review-now <pr> [--security]|github-token sync [--gh <path>] [--secrets-dir <dir>]|message <pr> [--may-post] <text...>|archive <status [--plan]|run|restore <pr>|extract <pr> --to <dir>>|install <where|migrate>|" +
           "companion <up|down|status|rebuild>|review [start|status|stop|branch|--uncommitted|--diff FILE|-|<PR number|URL>] [--repo OWNER/NAME] [--base REF] [--preview] [--key K] [--limit USD] [--model PROVIDER/MODEL] [--security] [--json]|live [RUN_ID|DIR] [--lens ID] [--round N] [--follow] [--json]|open [RUN_ID|DIR|FILE.jsonl|scan[:RUN]|pr N [--round R]] [--lens ID] [--write] [--print]|scan <preview|start|status|stop|findings|matches|match|suggestions|stage2 propose|stage2 start|threat-model propose|threat-model start|dismiss|units show|units propose|units adjust|units save|login|doctor|rebuild> [--model PROVIDER/MODEL]|memory reembed [--user <name>]|memory relayout [--plan|--apply]|backfill [--dry-run] [--limit <n>]|history <digest|pull>|outcomes [--days <n>] [--capture [--read-github]]|lessons [mine|shadow-report [--days <n>]|off|on|suppress <id>|unsuppress <id>]|checklist|compare <pr...>|" +
-          "regression [--set <path>] [--clone <path>] [--change <name>] [--limit <n>] [--out <path>]>",
+          "regression --set <path> [--clone <path>] [--change <name>] [--limit <n>] [--out <path>]>",
       );
       // A bare `qcr` (or an explicit help) is a usage request; anything else
       // here is an unknown command, which must not look like success.

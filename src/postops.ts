@@ -1066,7 +1066,7 @@ class PostOps {
     commentId: number,
     found: { id: number },
   ): PostOutcome {
-    this.d.store.registerBotComment(found.id, ctx.pr, "review_comment");
+    this.d.store.registerBotComment(found.id, ctx.pr, "review_comment", null, commentId);
     this.audit(ctx, "post.reply", "already-posted");
     return alreadyConfirmedReply(ctx.pr, commentId);
   }
@@ -1261,7 +1261,7 @@ class PostOps {
     // The reply is the daemon's own gated comment: registered, so the reconcile's
     // ungated-review audit accounts for the review GitHub files it under.
     if (res.executed && typeof posted?.id === "number")
-      this.d.store.registerBotComment(posted.id, ctx.pr, "review_comment");
+      this.d.store.registerBotComment(posted.id, ctx.pr, "review_comment", null, id);
     j.clearReplyAttempt(ctx.pr, marker);
     this.audit(ctx, "post.reply", "posted");
     return {

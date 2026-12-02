@@ -24,7 +24,6 @@ import { coreExtensionPath } from "../src/coreext.js";
 import { DJANGO_ECOSYSTEM, NONE_ECOSYSTEM } from "@quickchatai/pi-quickreview/src/ecosystem.js";
 import { parseUnifiedDiff } from "@quickchatai/pi-quickreview/src/unifieddiff.js";
 import {
-  DEFAULT_CASE_SET,
   ReplayRefused,
   parseCaseSet,
   runRegression,
@@ -594,8 +593,10 @@ describe("qcr regression", () => {
     reportPath: (ranAt: string) => `/reports/regression-${ranAt}.md`,
     writeReport: () => {},
     log: () => {},
+    logErr: () => {},
     ...over,
   });
+  const SET = ["--set", "/cases.json"];
 
   it("parses its flags", () => {
     const a = parseRegressionArgs(
@@ -628,7 +629,7 @@ describe("qcr regression", () => {
   it("writes the investigation and exits 0 even when everything was missed", async () => {
     let written = "";
     const code = await runRegressionCli(
-      parseRegressionArgs(["--change", "x"], false),
+      parseRegressionArgs([...SET, "--change", "x"], false),
       baseDeps({ writeReport: (_: string, b: string) => (written = b) }) as never,
     );
     expect(code).toBe(0);
@@ -638,7 +639,7 @@ describe("qcr regression", () => {
   it("exits 2 on a safety refusal and never builds a replay", async () => {
     let built = false;
     const code = await runRegressionCli(
-      parseRegressionArgs([], false),
+      parseRegressionArgs(SET, false),
       baseDeps({
         gate: LIVE,
         makeReplay: async () => {
@@ -654,7 +655,7 @@ describe("qcr regression", () => {
   it("exits 3 with an actionable message when pi is not on this machine", async () => {
     const lines: string[] = [];
     const code = await runRegressionCli(
-      parseRegressionArgs([], false),
+      parseRegressionArgs(SET, false),
       baseDeps({
         makeReplay: async () => {
           throw new ReplayUnavailable(
@@ -671,7 +672,7 @@ describe("qcr regression", () => {
   it("honours --limit so a first run is cheap", async () => {
     const seen: RegressionCase[] = [];
     await runRegressionCli(
-      parseRegressionArgs(["--limit", "2"], false),
+      parseRegressionArgs([...SET, "--limit", "2"], false),
       baseDeps({
         makeReplay: async () => async (c: RegressionCase) => {
           seen.push(c);
@@ -682,8 +683,81 @@ describe("qcr regression", () => {
     expect(seen).toHaveLength(2);
   });
 
-  it("reads a committed, valid case set by default", () => {
-    expect(readCaseSet(join(REPO_ROOT, DEFAULT_CASE_SET)).cases.length).toBeGreaterThan(0);
+  it("the committed case set is a valid fixture for the instrument", () => {
+    const committed = readCaseSet(join(REPO_ROOT, "tests/fixtures/regression-cases.json"));
+    expect(committed.cases.length).toBeGreaterThan(0);
+    // Its PRs and heads are invented, so no repository holds them: it can
+    // exercise the instrument and can never replay — never a default.
+    expect(committed.provenance).toMatch(/^SYNTHETIC/);
+  });
+
+  // The committed set's heads exist in no repository, so a default that read
+  // it could only ever fetch the reviewed repo's unrelated PRs and refuse.
+  // MUTATION: fall back to the committed set when --set is absent — this fails.
+  it("refuses to run without --set, before it reads a set or builds a replay", async () => {
+    const lines: string[] = [];
+    let loaded = false;
+    let built = false;
+    const code = await runRegressionCli(
+      parseRegressionArgs(["--change", "x"], false),
+      baseDeps({
+        loadCaseSet: () => {
+          loaded = true;
+          return set;
+        },
+        makeReplay: async () => {
+          built = true;
+          return async () => [];
+        },
+        log: (l: string) => lines.push(l),
+      }) as never,
+    );
+    expect(code).toBe(2);
+    expect(loaded).toBe(false);
+    expect(built).toBe(false);
+    expect(lines.join("\n")).toMatch(/--set <path>/);
+    expect(lines.join("\n")).toMatch(/synthetic/i);
+  });
+
+  // stdout under --json is one JSON document; the replay's progress and a
+  // refusal go to stderr. MUTATION: hand makeReplay deps.log under --json —
+  // this fails.
+  it("--json writes only the JSON result to stdout; progress goes to stderr", async () => {
+    const out: string[] = [];
+    const err: string[] = [];
+    const code = await runRegressionCli(
+      parseRegressionArgs([...SET, "--limit", "1"], true),
+      baseDeps({
+        makeReplay: async (_g: unknown, log: (l: string) => void) => {
+          log("replay: building the scratch tree");
+          return async (c: RegressionCase) => {
+            log(`replay: ${c.id} produced 0 finding(s)`);
+            return [];
+          };
+        },
+        log: (l: string) => out.push(l),
+        logErr: (l: string) => err.push(l),
+      }) as never,
+    );
+    expect(code).toBe(0);
+    expect(out).toHaveLength(1);
+    expect(JSON.parse(out[0]!)).toMatchObject({ cases: 1 });
+    expect(err.join("\n")).toMatch(/replay: building the scratch tree/);
+    expect(err.join("\n")).toMatch(/produced 0 finding/);
+    // Without --json the same progress is the terminal's, on stdout.
+    const plain: string[] = [];
+    await runRegressionCli(
+      parseRegressionArgs([...SET, "--limit", "1"], false),
+      baseDeps({
+        makeReplay: async (_g: unknown, log: (l: string) => void) => {
+          log("replay: building the scratch tree");
+          return async () => [];
+        },
+        log: (l: string) => plain.push(l),
+      }) as never,
+    );
+    expect(plain[0]).toBe("replay: building the scratch tree");
+    expect(plain.some((l) => l.startsWith("regression: "))).toBe(true);
   });
 
   // The release image's app root and an installed package are read-only at
@@ -711,7 +785,7 @@ describe("qcr regression", () => {
   it("hands runRegression the same gate it asserted against", async () => {
     let handed: unknown;
     await runRegressionCli(
-      parseRegressionArgs([], false),
+      parseRegressionArgs(SET, false),
       baseDeps({
         run: async (cases: RegressionCase[], deps: { gate: unknown }) => {
           handed = deps.gate;
