@@ -652,6 +652,57 @@ describe("[debug-round] the extension command", () => {
     expect(r.notices.at(-1)).toMatch(/already started/);
   });
 
+  // MUTATION: drop the try/catch around pi.sendUserMessage in createDebugRound —
+  // the throw escapes the handler with the round marked started and the order
+  // never sent, a second /qcr-round says "already started", and this fails.
+  it("a refused order submission can be retried: the second /qcr-round sends the order and launches no second wave", async () => {
+    const id = `retry-${Math.random().toString(36).slice(2, 8)}`;
+    const tasks = taskDir(id, ["01-pass-a.md"]);
+    const wave = new LensWave();
+    let attempts = 0;
+    const f = fakePi(() => {
+      attempts += 1;
+      if (attempts === 1) throw new Error("pi refused the message");
+      return "";
+    });
+    let launched = 0;
+    const runner = {
+      run: async (request: { agent: string }) => {
+        launched += 1;
+        return {
+          text: "nothing",
+          result: {
+            agent: request.agent,
+            model: "m",
+            usage: { input: 0, output: 0, cacheRead: 0, cost: 0 },
+            messages: [],
+            exitCode: 0,
+          },
+        };
+      },
+    };
+    const statusFile = join(tmp, id, "debug-round.json");
+    void createDebugRound({
+      lens: { factory: () => {}, runner, wave },
+      order: "ROUND ORDER: review the PR.",
+      tasksDir: tasks,
+      env: { QCR_SANDBOX_ROOT: ROOT, QCR_LAUNCH_PLAN_DIRS: tasks },
+      statusFile,
+    })(f.pi);
+    const command = f.commands.get(DEBUG_ROUND_COMMAND)!;
+    await command("", f.ctx);
+    expect(f.log).toEqual([]);
+    expect(f.notices.at(-1)).toMatch(/order was not sent/);
+    expect(JSON.parse(readFileSync(statusFile, "utf8")).order_sent_at).toBeUndefined();
+    await command("", f.ctx);
+    expect(f.log).toEqual(["message:ROUND ORDER: review "]);
+    expect(launched).toBe(1);
+    expect(JSON.parse(readFileSync(statusFile, "utf8")).order_sent_at).toBeTruthy();
+    await command("", f.ctx);
+    expect(f.notices.at(-1)).toMatch(/already started/);
+    expect(f.log).toHaveLength(1);
+  });
+
   it("ends the lenses it started when pi shuts down", async () => {
     const r = rig(["01-pass-a.md"]);
     await r.commands.get(DEBUG_ROUND_COMMAND)!("", r.ctx);

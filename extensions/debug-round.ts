@@ -68,6 +68,7 @@ import {
   LENS_LEDGER_FILE,
   LENS_SESSIONS_DIR,
 } from "@quickchatai/pi-quickreview/src/engine/openable.js";
+import { HOST_CONTEXT_STUB } from "@quickchatai/pi-quickreview/src/reviewerstub.js";
 import { BASH_ENV_ALLOW } from "@quickchatai/pi-quickreview/src/engine/bashenv.js";
 import { launchWave, type WaveRow } from "@quickchatai/pi-quickreview/src/engine/lens/wave.js";
 import {
@@ -108,9 +109,8 @@ export { capabilityFdOf };
  * so it is read from the leaf). */
 export const DEBUG_BASH_ENV_ALLOW = BASH_ENV_ALLOW;
 
-/** The reviewer stub's name in the round's cwd (src/hostroute.ts names it; the
- * context-files fences list the files that spell it). */
-const STUB_NAME = "AGENTS.override.md";
+/** The reviewer stub's name in the round's cwd, the one the core names. */
+const STUB_NAME = HOST_CONTEXT_STUB;
 
 export interface DebugRoundOptions {
   lens: InteractiveLens;
@@ -222,36 +222,49 @@ export function createDebugRound(o: DebugRoundOptions): ExtensionFactory {
       description:
         "Start this debug round: launch the planned lens wave, then send the round order",
       handler: async (_args, ctx) => {
-        if (status.state === "started") {
+        if (status.state === "started" && status.order_sent_at !== undefined) {
           ctx.ui.notify("The round has already started.", "info");
           return;
         }
-        status.state = "started";
-        status.started_at = now().toISOString();
-        o.lens.wave.clear();
-        let rows: WaveRow[] = [];
-        if (o.tasksDir !== null) {
-          const plan = planLaunch({ dirs: [o.tasksDir] }, { ...o.env }, o.cwd);
-          if (plan.ok) {
-            const units: LaunchUnit[] = plan.units;
-            rows = launchWave(o.lens.wave, o.lens.runner, units, stop.signal);
-            status.wave = units.map((u) => u.agent);
-          } else status.wave_error = plan.error.slice(0, 300);
+        if (status.state !== "started") {
+          status.state = "started";
+          status.started_at = now().toISOString();
+          o.lens.wave.clear();
+          let rows: WaveRow[] = [];
+          if (o.tasksDir !== null) {
+            const plan = planLaunch({ dirs: [o.tasksDir] }, { ...o.env }, o.cwd);
+            if (plan.ok) {
+              const units: LaunchUnit[] = plan.units;
+              rows = launchWave(o.lens.wave, o.lens.runner, units, stop.signal);
+              status.wave = units.map((u) => u.agent);
+            } else status.wave_error = plan.error.slice(0, 300);
+          }
+          for (const row of rows)
+            void row.done.then(() => {
+              status.wave_settled += 1;
+              write();
+            });
+          ctx.ui.notify(
+            rows.length > 0
+              ? `Round started: ${rows.length} lenses launched (${status.wave.join(", ")}).`
+              : `Round started${status.wave_error ? ` (wave not planned: ${status.wave_error})` : ""}.`,
+            status.wave_error ? "warning" : "info",
+          );
         }
-        for (const row of rows)
-          void row.done.then(() => {
-            status.wave_settled += 1;
-            write();
-          });
+        // The wave is out once; a refused order is the one step a second
+        // /qcr-round repeats (the status keeps no order_sent_at until pi took it).
+        try {
+          pi.sendUserMessage(o.order);
+        } catch (err) {
+          write();
+          ctx.ui.notify(
+            `The round order was not sent (${String(err)}); run /${DEBUG_ROUND_COMMAND} again to retry it.`,
+            "error",
+          );
+          return;
+        }
         status.order_sent_at = now().toISOString();
         write();
-        ctx.ui.notify(
-          rows.length > 0
-            ? `Round started: ${rows.length} lenses launched (${status.wave.join(", ")}).`
-            : `Round started${status.wave_error ? ` (wave not planned: ${status.wave_error})` : ""}.`,
-          status.wave_error ? "warning" : "info",
-        );
-        pi.sendUserMessage(o.order);
       },
     });
   };
