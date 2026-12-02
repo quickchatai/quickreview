@@ -590,7 +590,14 @@ export function scanCasePrompt(
 
 /** The parts of a threat model a scan case may quote. */
 export type ThreatModelPart =
-  "entryPoints" | "controls" | "sinks" | "personas" | "crownJewels" | "network";
+  | "entryPoints"
+  | "controls"
+  | "sinks"
+  | "personas"
+  | "crownJewels"
+  | "network"
+  | "dataIsolation"
+  | "tokenLifetimes";
 
 const PART_TITLE: Readonly<Record<ThreatModelPart, string>> = {
   entryPoints: "Entry points",
@@ -599,6 +606,8 @@ const PART_TITLE: Readonly<Record<ThreatModelPart, string>> = {
   personas: "Personas",
   crownJewels: "Crown jewels",
   network: "Network controls",
+  dataIsolation: "Data isolation",
+  tokenLifetimes: "Token lifetimes",
 };
 
 /** Where a scan's threat model came from, as a case names it. A scan reads

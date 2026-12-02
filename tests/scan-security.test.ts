@@ -1131,9 +1131,15 @@ describe("stage 0 quotes every section it asks for back to the lens that revises
       ].join("\n"),
       "repo",
     );
-    const prompt = threatModelCasePrompt({ root: "/t", sha: "a".repeat(40), caseId: "r/tm" }, "", tm);
+    const prompt = threatModelCasePrompt(
+      { root: "/t", sha: "a".repeat(40), caseId: "r/tm" },
+      "",
+      tm,
+    );
     expect(prompt).toContain("every query is scoped by tenant_id");
     expect(prompt).toContain("access tokens live 15 minutes");
+    expect(prompt).toContain("Data isolation:\n");
+    expect(prompt).toContain("Token lifetimes:\n");
   });
 });
 
