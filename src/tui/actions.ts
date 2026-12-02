@@ -479,6 +479,10 @@ function writeResult(path: string, text: string): void {
   }
 }
 
+/** Requests already reported as unreadable or unarchivable, so a persistent
+ * failure is surfaced once rather than on every sweep. */
+const unreadable = new Set<string>();
+
 /** One sweep of `<alerts_dir>/tui-actions/`. Serialized by the caller's poll
  * cadence (busy flag at the wiring site — see docs/tui-actions-wiring.md).
  * Archive-BEFORE-execute per the module header; a driver throw records a
@@ -516,8 +520,19 @@ export async function processTuiActions(
       )
         continue;
       renameSync(join(dir, file), join(doneDir, file));
-    } catch {
-      continue; // vanished mid-sweep (companion rewrote it?) — next sweep sees the survivor
+    } catch (err) {
+      // Vanished mid-sweep (companion rewrote it?): the next sweep sees the
+      // survivor. Anything else is a request that cannot be read or archived,
+      // and would otherwise be skipped forever without a word.
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT" && !unreadable.has(`${dir}/${file}`)) {
+        unreadable.add(`${dir}/${file}`);
+        out.push({
+          file,
+          ok: false,
+          message: `skipped: cannot read or archive the request (${String(err instanceof Error ? err.message : err)})`,
+        });
+      }
+      continue;
     }
     let ok = false;
     let message: string;
