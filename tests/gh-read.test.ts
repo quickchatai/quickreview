@@ -107,9 +107,9 @@ describe("what the daemon reads", () => {
     const threads = readFileSync(join(SANDBOX, "scripts", "pr-threads.sh"), "utf8");
     const t = /GQL='([^']*)'/.exec(threads)?.[1];
     expect(t && norm(t)).toBe(norm(GH_READ_QUERIES["pr-threads"].text));
-    const context = readFileSync(join(SANDBOX, "scripts", "pr-context.py"), "utf8");
-    const c = /query = '''([\s\S]*?)'''/.exec(context)?.[1];
-    expect(c && norm(c)).toBe(norm(GH_READ_QUERIES["pr-context"].text));
+    const c = readFileSync(join(SANDBOX, "scripts", "pr-context.graphql"), "utf8");
+    expect(norm(c)).toBe(norm(GH_READ_QUERIES["pr-context"].text));
+    expect(readFileSync(join(SANDBOX, "scripts", "pr-context.py"), "utf8")).toContain("pr-context.graphql");
   });
 
   it("a job log keeps its tail; everything else its head", async () => {

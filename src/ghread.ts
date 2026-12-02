@@ -21,11 +21,26 @@
 // GitHub's answer comes back as it is: the status and the body as text, capped
 // (a job log keeps its tail). Nothing here writes, and nothing goes near the
 // MutationGate: there is no mutation to gate.
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { packageRootFrom } from "@quickchatai/pi-quickreview/src/assetroot.js";
 import type { RawReadAnswer, RawReadOptions } from "./github.js";
 import type { OpHandler, RequestContext } from "./ipc/server.js";
 import { GH_READ_OP, IpcError } from "./ipc/protocol.js";
 
 export { GH_READ_OP };
+
+/** The pr-context query, read from the one file scripts/pr-context.py reads too
+ * (scripts/pr-context.graphql), so the two never drift. */
+const PR_CONTEXT_QUERY = readFileSync(
+  join(
+    packageRootFrom(dirname(fileURLToPath(import.meta.url)), "app package root"),
+    "scripts",
+    "pr-context.graphql",
+  ),
+  "utf8",
+).trim();
 
 /** The most of a body a read hands back, and of a job log's tail. */
 export const GH_READ_MAX_BYTES = 4 * 1024 * 1024;
@@ -45,14 +60,7 @@ export const GH_READ_QUERIES = {
     cursors: ["after"],
   },
   "pr-context": {
-    text: `query($owner:String!,$name:String!,$number:Int!,$filesCursor:String,$threadsCursor:String){
-      repository(owner:$owner,name:$name){pullRequest(number:$number){
-        title state headRefOid baseRefName author{login}
-        files(first:100,after:$filesCursor){nodes{path additions deletions} pageInfo{hasNextPage endCursor}}
-        reviews(last:10){nodes{author{login} state submittedAt}}
-        reviewThreads(first:100,after:$threadsCursor){nodes{id isResolved isOutdated path line
-          comments(last:2){nodes{author{login} body}}} pageInfo{hasNextPage endCursor}}
-      }}}`,
+    text: PR_CONTEXT_QUERY,
     cursors: ["filesCursor", "threadsCursor"],
   },
 } as const satisfies Record<string, { text: string; cursors: readonly string[] }>;
