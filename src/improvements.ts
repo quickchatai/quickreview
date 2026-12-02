@@ -15,12 +15,23 @@
 // a cwd (a call without one does not compile) and the context carries the
 // clone locator.
 //
+// Hand-over: the branch may be prepared where the daemon's clone is not — the
+// EOD sweep runs in the companion, whose own scratch clone the daemon never
+// sees. Such a command carries the branch as `bundle`, the base64 of a git
+// bundle of exactly that branch; the daemon fetches it into its clone's
+// `refs/heads/<branch>` after the base fetch, and every check below then runs
+// on it unchanged (the local-ref pin, the diffstat, the gated push). A
+// session that prepared the branch in the clone itself sends no bundle.
+//
 // The channel never checks anything out. A diffstat and a push both read refs,
 // so no scratch worktree is needed (one left behind by a killed daemon would
 // wedge every later filing). The clone's own working tree is never touched
 // either — the base fetch lands in `refs/remotes/`, and the branch is
 // addressed by ref, never checked out.
 import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { IMPROVEMENT_DENY_PREFIXES_DEFAULT, type Config } from "./config.js";
 import { zoneDayBounds, zonedParts } from "./eod.js";
 import { GitHubRequestError, type GitHubAdapter } from "./github.js";
@@ -35,9 +46,11 @@ export type Run = (args: string[], cwd: string) => Promise<string>;
 
 /** The production `Run` over an `ExecFn` (`nodeExec` in wire.ts). A failing
  * git step throws instead of returning its stdout, so a refused fetch or push
- * never reads as success. Its base fetch is bounded like every daemon fetch
- * (`networkGitExec`): a hung one fails instead of holding the filing. The
- * end-to-end test drives this same runner against real git. */
+ * never reads as success. Its base fetch and its branch push are bounded like
+ * every daemon network git (`networkGitExec`): a hung one fails instead of
+ * holding the filing — and every filing queued behind it
+ * (`oneFilingAtATime`). The end-to-end test drives this same runner against
+ * real git. */
 export function gitRunner(exec: ExecFn): Run {
   const bounded = networkGitExec(exec);
   return async (args, cwd) => (await runOrThrow(bounded, "git", args, { cwd })).stdout;
@@ -55,6 +68,10 @@ export interface ImprovementPayload {
   title: string;
   body: string;
   slug: string;
+  /** The branch handed over from a clone the daemon cannot see: the base64 of
+   * a git bundle holding `refs/heads/<branch>` (`isImprovementBundle`).
+   * Absent: the branch is already a local branch of the daemon's clone. */
+  bundle?: string;
 }
 
 export interface IssuePayload {
@@ -400,6 +417,86 @@ export function botBranchFor(slug: string): string {
   return `bot/improve-${slug}`;
 }
 
+/** The longest `bundle` a `file-improvement-pr` carries, in base64
+ * characters (192 KiB of bundle). A change inside the line and file caps
+ * bundles to a few KiB; the ceiling only bounds the command file. */
+export const IMPROVEMENT_BUNDLE_MAX = 262_144;
+
+/** Whether `value` is a `bundle` the channel takes: non-empty canonical
+ * base64 (padded, no whitespace) within `IMPROVEMENT_BUNDLE_MAX`. */
+export function isImprovementBundle(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= IMPROVEMENT_BUNDLE_MAX &&
+    value.length % 4 === 0 &&
+    /^[A-Za-z0-9+/]+={0,2}$/.test(value)
+  );
+}
+
+/**
+ * Fetch `branch` out of a handed-over bundle into the clone's
+ * `refs/heads/<branch>`. The bundle is session-authored bytes: it lands in a
+ * private temp file the daemon names (never a path the command chose), and
+ * the fetch names exactly the one ref — a bundle without it, or one whose
+ * prerequisite commits the reviewed repo lacks, fails the fetch. Forced, so
+ * a re-filing replaces the branch an earlier attempt left; the base branch
+ * is refused before this is reached, and git itself refuses a branch that is
+ * checked out.
+ */
+async function fetchHandedOverBranch(
+  run: Run,
+  repoDir: string,
+  branch: string,
+  bundle: string,
+): Promise<void> {
+  const dir = mkdtempSync(join(tmpdir(), "qcr-improve-"));
+  try {
+    const file = join(dir, "branch.bundle");
+    writeFileSync(file, Buffer.from(bundle, "base64"), { mode: 0o600 });
+    await run(["fetch", file, `+refs/heads/${branch}:refs/heads/${branch}`], repoDir);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * The EOD sweep's section on handing the improvement branch over (rendered
+ * after the frozen seed, like the digest's delivery section in eod.ts). The
+ * seed's §3 prepares the change "in a scratch worktree" and writes the
+ * `file-improvement-pr` command; the sweep runs in the companion, and the
+ * daemon validates and pushes from its own clone — so the branch rides the
+ * command as `bundle`. tests/eod-seed-coherence.test.ts drives the example
+ * through the real schema and executor, and tests/improvements-e2e.test.ts the
+ * hand-over itself through real git.
+ */
+export function renderImprovementHandoffSection(base: string): string {
+  const example = {
+    command: "file-improvement-pr",
+    branch: "bot/improve-<slug>",
+    title: "<title>",
+    body: "<rationale + origin-PR evidence>",
+    slug: "<slug>",
+    bundle: "<the base64 of the bundle, one line>",
+  };
+  return [
+    `§3's scratch worktree is this session's, and the daemon validates and pushes the branch from its OWN clone of the reviewed repo — which may not be on this machine, and never sees a branch made here. So hand the branch over inside the command. Cut it from \`${base}\` as the reviewed repo has it (the daemon fetches the latest \`${base}\` before it checks anything), commit the change, then bundle exactly that branch and encode it:`,
+    "",
+    "```sh",
+    `git bundle create /tmp/improve.bundle ${base}..bot/improve-<slug>`,
+    "base64 -w0 /tmp/improve.bundle",
+    "```",
+    "",
+    "Put that one line in the command's `bundle` field, with `branch` naming the same branch, and write the command file into `commands/` as §3 says:",
+    "",
+    "```json",
+    JSON.stringify(example),
+    "```",
+    "",
+    `The daemon fetches \`branch\` out of the bundle into its clone, then diffstat-validates and pushes exactly that commit as \`bot/improve-<slug>\`. A bundle that does not hold \`branch\`, one cut from a commit the reviewed repo does not have, one naming \`${base}\` itself, or one over ${IMPROVEMENT_BUNDLE_MAX} characters is refused, and nothing is filed.`,
+  ].join("\n");
+}
+
 // ---- the improvement-PR pipeline ------------------------------------------
 
 /**
@@ -455,6 +552,16 @@ async function fileImprovementPrNow(
   if (!SLUG_RE.test(payload.slug)) return reject(`bad slug '${payload.slug}'`);
   if (!isBranchName(payload.branch))
     return reject(`bad branch name '${payload.branch}' (a plain local branch name is required)`);
+  if (payload.bundle !== undefined) {
+    if (!isImprovementBundle(payload.bundle))
+      return reject(
+        `bad bundle (the base64 of a git bundle, at most ${IMPROVEMENT_BUNDLE_MAX} characters, is required)`,
+      );
+    // A handed-over branch is fetched into the clone's refs/heads: never the
+    // base branch's own ref, which this channel only ever fetches.
+    if (payload.branch === base)
+      return reject(`branch '${payload.branch}' is the base branch — a bundle never replaces it`);
+  }
 
   const deliveryKey = ctx.deliveryKey
     ? createHash("sha256")
@@ -521,6 +628,16 @@ async function fileImprovementPrNow(
     // worktrees.ts: a rewritten base must not wedge the channel), never
     // pushed, never checked out for writing.
     await ctx.run(["fetch", "origin", `+refs/heads/${base}:${baseRef}`], repoDir);
+    // A branch prepared where this clone is not arrives in the command.
+    if (payload.bundle !== undefined) {
+      try {
+        await fetchHandedOverBranch(ctx.run, repoDir, payload.branch, payload.bundle);
+      } catch (err) {
+        return reject(
+          `the bundle did not give the reviewed repo's clone branch '${payload.branch}': ${(err as Error).message}`,
+        );
+      }
+    }
     // `for-each-ref` with an exact ref prints that ref or nothing (a branch
     // cannot coexist with a branch nested under its name) — total, no exit
     // code to interpret. It also PINS the branch: the commit it names now is

@@ -84,6 +84,24 @@ function prepareBranch(branch: string, file: string, lines: number): string {
   return sha;
 }
 
+/** What the EOD sweep does where the companion runs: a scratch clone of its
+ * own — never the daemon's — a branch off the base with one commit, handed
+ * over as the base64 of a git bundle of exactly that branch. */
+function bundledBranch(
+  branch: string,
+  file: string,
+  lines: number,
+): { sha: string; bundle: string; scratch: string } {
+  const scratch = join(tmp, "companion-scratch");
+  if (!existsSync(scratch)) git(tmp, "clone", "-q", remote, scratch);
+  git(scratch, "fetch", "-q", "origin", `+refs/heads/${BASE}:refs/remotes/origin/${BASE}`);
+  git(scratch, "checkout", "-q", "-B", branch, `origin/${BASE}`);
+  const sha = commitLines(scratch, file, lines, `improve ${file}`);
+  const out = join(tmp, `${branch.replace(/\//g, "-")}.bundle`);
+  git(scratch, "bundle", "create", "-q", out, `origin/${BASE}..${branch}`);
+  return { sha, bundle: readFileSync(out).toString("base64"), scratch };
+}
+
 function remoteHeads(): Record<string, string> {
   const heads: Record<string, string> = {};
   for (const line of git(remote, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/")
@@ -527,6 +545,92 @@ describe("improvement channel end to end — real git, a repo with a remote", ()
     expect(out.reason).toContain(`branch 'origin/${BASE}' does not exist`);
     expect(dryRunIntents(dryrun)).toEqual([]);
     expect(remoteHeads()).toEqual(before);
+  });
+
+  // The EOD sweep runs in the companion, whose scratch clone the daemon cannot
+  // see (the reviewed checkout it reads is mounted read-only, and the
+  // daemon's clone may be on another machine). The branch therefore travels
+  // inside the command, as a bundle the daemon fetches into its own clone —
+  // where the local-ref check, the diffstat and the gated push then run
+  // exactly as for a branch a session made there.
+  // MUTATION: ignore payload.bundle — the branch never reaches the clone and
+  // the filing is refused as "the session never prepared it".
+  it("LIVE: a branch made in another clone arrives as a bundle, and its commit is the one pushed", async () => {
+    const gate = new MutationGate(false, join(tmp, "state", "dryrun"), async () => ({
+      number: 81,
+    }));
+    const adapter = new GitHubAdapter(cfg, fakeMinter, gate, (async () => {
+      throw new Error("no direct fetch expected");
+    }) as unknown as typeof fetch);
+    const before = remoteHeads();
+    const shape = cloneShape();
+    const { sha, bundle } = bundledBranch("bot/improve-handed", "docs/handed.md", 6);
+    // Nothing of it is in the daemon's clone yet.
+    expect(() => git(clone, "cat-file", "-e", sha)).toThrow();
+
+    const out = await fileImprovementPr(
+      { branch: "bot/improve-handed", title: "t", body: "b", slug: "handed", bundle },
+      context(gate, adapter),
+    );
+
+    expect(out).toMatchObject({ ok: true, pushed: true, files: 1, lines: 6, pr: 81 });
+    expect(remoteHeads()).toEqual({ ...before, "refs/heads/bot/improve-handed": sha });
+    // The clone's checkout and worktrees are untouched; the branch is a ref.
+    expect(cloneShape()).toEqual(shape);
+    expect(git(clone, "rev-parse", "refs/heads/bot/improve-handed").trim()).toBe(sha);
+  });
+
+  it("a bundle is held to the same checks: a missing branch, a foreign base or the base branch itself is refused, nothing pushed", async () => {
+    const dryrun = join(tmp, "state", "dryrun");
+    const gate = new MutationGate(true, dryrun, async () => {
+      throw new Error("executor must not run in dry-run");
+    });
+    const adapter = new GitHubAdapter(cfg, fakeMinter, gate, (async () => {
+      throw new Error("no direct fetch expected");
+    }) as unknown as typeof fetch);
+    const before = remoteHeads();
+    const baseTip = git(clone, "rev-parse", `refs/heads/${BASE}`).trim();
+    const { bundle, scratch } = bundledBranch("wip/one", "docs/one.md", 2);
+
+    // The bundle does not carry the branch the command names.
+    const other = await fileImprovementPr(
+      { branch: "wip/other", title: "t", body: "b", slug: "other", bundle },
+      context(gate, adapter),
+    );
+    expect(other.ok).toBe(false);
+    expect(other.reason).toContain("bundle");
+
+    // A branch cut from history the reviewed repo never had.
+    git(scratch, "checkout", "-q", "--orphan", "wip/foreign");
+    commitLines(scratch, "docs/foreign.md", 2, "foreign root");
+    const base2 = commitLines(scratch, "docs/foreign2.md", 2, "on foreign");
+    const out2 = join(tmp, "foreign.bundle");
+    git(scratch, "bundle", "create", "-q", out2, `${base2}~1..wip/foreign`);
+    const foreign = await fileImprovementPr(
+      {
+        branch: "wip/foreign",
+        title: "t",
+        body: "b",
+        slug: "foreign",
+        bundle: readFileSync(out2).toString("base64"),
+      },
+      context(gate, adapter),
+    );
+    expect(foreign.ok).toBe(false);
+    expect(foreign.reason).toContain("bundle");
+
+    // The base branch is never a handed-over branch.
+    const baseHanded = await fileImprovementPr(
+      { branch: BASE, title: "t", body: "b", slug: "base", bundle },
+      context(gate, adapter),
+    );
+    expect(baseHanded.ok).toBe(false);
+    expect(baseHanded.reason).toContain("base branch");
+    expect(git(clone, "rev-parse", `refs/heads/${BASE}`).trim()).toBe(baseTip);
+
+    expect(dryRunIntents(dryrun)).toEqual([]);
+    expect(remoteHeads()).toEqual(before);
+    expect(store.filedSince("improvement_pr", "1970-01-01T00:00:00.000Z")).toBe(0);
   });
 
   it("an option-shaped branch name never reaches git: refused before the first git call, the clone and the remote untouched", async () => {

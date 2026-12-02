@@ -20,6 +20,7 @@ import {
   validateCommand,
   type Command,
 } from "../src/commands.js";
+import { IMPROVEMENT_BUNDLE_MAX } from "../src/improvements.js";
 import type { OriginRecord } from "../src/slack/origin.js";
 import { StateStore } from "../src/state.js";
 import { waitFor } from "./helpers/wait-for.js";
@@ -293,6 +294,34 @@ describe("validateCommand — whitelist", () => {
       if (bad.ok) throw new Error(`branch ${JSON.stringify(branch)} must be refused`);
       expect(bad.reason, branch).toMatch(/'branch' must be a plain local branch name/);
     }
+    // A branch prepared outside the daemon's clone rides the command as the
+    // base64 of a git bundle: one line of canonical base64, bounded.
+    // MUTATION: drop `bundle` from the allowed fields — the EOD sweep's
+    // hand-over is refused as an unknown field.
+    const improvement = {
+      command: "file-improvement-pr",
+      branch: "wip/x",
+      title: "t",
+      body: "y",
+      slug: "ok",
+    };
+    expect(validateCommand({ ...improvement, bundle: "QUJD" })).toEqual({
+      ok: true,
+      command: { ...improvement, bundle: "QUJD" },
+    });
+    for (const bundle of [
+      "",
+      "QUJ",
+      "QU JD",
+      "QUJD\n",
+      "-QUJ",
+      7,
+      "A".repeat(IMPROVEMENT_BUNDLE_MAX + 4),
+    ]) {
+      const bad = validateCommand({ ...improvement, bundle });
+      if (bad.ok) throw new Error(`bundle ${JSON.stringify(bundle).slice(0, 20)} must be refused`);
+      expect(bad.reason).toMatch(/'bundle' must be the base64 of a git bundle/);
+    }
     expect(validateCommand({ command: "retry-thread-decision", comment_id: "5001" }).ok).toBe(
       false,
     );
@@ -347,6 +376,26 @@ describe("executeCommand", () => {
       title: "t",
       body: "b",
       slug: "x",
+    });
+    // MUTATION: drop `bundle` from the executor's payload — the branch the
+    // command carries never reaches the improvement channel.
+    await executeCommand(
+      {
+        command: "file-improvement-pr",
+        branch: "wip/x",
+        title: "t",
+        body: "b",
+        slug: "x",
+        bundle: "QUJD",
+      },
+      deps,
+    );
+    expect(deps.fileImprovementPr).toHaveBeenLastCalledWith({
+      branch: "wip/x",
+      title: "t",
+      body: "b",
+      slug: "x",
+      bundle: "QUJD",
     });
     await executeCommand({ command: "file-issue", title: "t", body: "b" }, deps);
     expect(deps.fileIssue).toHaveBeenCalledWith({ title: "t", body: "b" });

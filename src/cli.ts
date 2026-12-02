@@ -69,7 +69,9 @@ import {
   profileSearchDirs,
   migrateSecrets,
   operatorStateDir,
+  repointComposeConfig,
   repointComposeSecrets,
+  composeConfigRepointReport,
   composeRepointReport,
   secretsMigrateReport,
   stateHome,
@@ -1585,7 +1587,8 @@ export async function cmdMessage(
  * (without the configured `[github] secrets_dir`, which only a parsed config
  * knows), and `migrate` moves `~/.config/quickreview-bot/` into
  * `<config home>/secrets/` — and repoints a compose `.env` whose
- * `QCR_SECRETS_DIR` still names it. Nothing else reads those old
+ * `QCR_SECRETS_DIR` still names it, or whose `QCR_CONFIG_HOME` names the
+ * checkout the config moved out of. Nothing else reads those old
  * places, so `where` lists whatever is still STRANDED there, and
  * `migrate` is the one command that opens them.
  */
@@ -1637,12 +1640,21 @@ export function cmdInstall(
       // then the secrets — independent moves, so one refusal never
       // holds another back, and the exit code fails if any of them refused.
       const config = migrateReport(migrateConfig({ root, env }));
+      // A compose stack that mounted the checkout as its config home follows
+      // the config's move.
+      const configMount = composeConfigRepointReport(repointComposeConfig({ root, env }));
       const profiles = profileMigrateReport(migrateProfiles({ root, env }));
-      const secrets = secretsMigrateReport(migrateSecrets({ env }));
+      const secrets = secretsMigrateReport(migrateSecrets({ env, root }));
       const compose = composeRepointReport(repointComposeSecrets({ root, env }));
-      for (const line of [...config.lines, ...profiles.lines, ...secrets.lines, ...compose])
+      for (const line of [
+        ...config.lines,
+        ...configMount.lines,
+        ...profiles.lines,
+        ...secrets.lines,
+        ...compose,
+      ])
         log(line);
-      return Math.max(config.code, profiles.code, secrets.code);
+      return Math.max(config.code, configMount.code, profiles.code, secrets.code);
     }
     default:
       throw new Error("usage: qcr install <where|migrate>");

@@ -47,7 +47,7 @@
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import { githubCloneDir, parseConfig } from "../../config.js";
-import { installName } from "../../install.js";
+import { composeReadsLiterally, installName } from "../../install.js";
 import type { CheckResult, OnboardingStep, StepContext, StepReport } from "../engine.js";
 import {
   composeArgs,
@@ -311,7 +311,9 @@ export function bringUpStep(opts: BringUpStepOptions = {}): OnboardingStep {
       // is created or written.
       const mount = configMountOf(ctx.adapters.paths.configPath);
       const secretsDir = secretsDirFor(ctx.adapters, ctx.choices);
-      const uninterpolable = [mount.dir, mount.name, secretsDir].filter((p) => /[$\n]|\s#/.test(p));
+      const uninterpolable = [mount.dir, mount.name, secretsDir].filter(
+        (p) => !composeReadsLiterally(p),
+      );
       if (uninterpolable.length > 0) {
         checks.push({
           name: "mount-paths",

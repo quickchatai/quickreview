@@ -188,6 +188,51 @@ describe("enforceLedgerFreshness", () => {
     ]);
   });
 
+  // A push at idle after round 1 approved head A is a recheck at head B, not a
+  // round: no later round row exists. When that recheck rewrites the ledger
+  // at B before round 1's delayed check fires, the check must not demand A's
+  // header back over it.
+  // MUTATION: drop the newer-ledger branch of the numbered supersession — the
+  // check nudges a rewrite to the older head.
+  it("a delayed check for round N never rewrites a ledger a recheck since has moved to a newer head", async () => {
+    const B = "b".repeat(40);
+    const C = "c".repeat(40);
+    store.upsertPr({
+      number: 7,
+      state: "tracked",
+      head_sha: B,
+      title: "t",
+      author: "alice",
+      trigger_ts: null,
+      stale_recheck: 0,
+      migration_gate: 0,
+    });
+    const id = store.startRound(7, "first", ["pass-baseline"], 60, { head_sha: HEAD });
+    store.finishRound(id, "APPROVE", null);
+    const injects: string[] = [];
+    const d = deps(injects);
+
+    // The recheck at B (the PR's head now) rewrote the ledger.
+    writeLedger(7, `LEDGER PR #7 @ ${B.slice(0, 12)}\n- upheld`);
+    expect(await enforceLedgerFreshness(d, { pr: 7, roundNo: 1, headSha: HEAD })).toBe(
+      "superseded",
+    );
+    // A head a recheck upheld since the round, after the PR moved on again.
+    store.logEvent("recheck_upheld", 7, { file: "f", head_sha: B, reason: null });
+    store.upsertPr({ ...store.getPr(7)!, head_sha: C });
+    expect(await enforceLedgerFreshness(d, { pr: 7, roundNo: 1, headSha: HEAD })).toBe(
+      "superseded",
+    );
+    expect(injects).toEqual([]);
+    expect(store.heldWakes(7)).toEqual([]);
+    expect(store.ledgerNudgeSent(7, "round-1")).toBe(false);
+
+    // A ledger naming no newer work is still the round's to fix.
+    writeLedger(7, `LEDGER PR #7 @ ${"0".repeat(40)}`);
+    expect(await enforceLedgerFreshness(d, { pr: 7, roundNo: 1, headSha: HEAD })).toBe("nudged");
+    expect(injects).toEqual([`7:${ledgerRewriteWake(7, HEAD)}`]);
+  });
+
   it("a round-less (recheck) check for a head the PR has moved past never queues a rewrite", async () => {
     store.upsertPr({
       number: 7,
