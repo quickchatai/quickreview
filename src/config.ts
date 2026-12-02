@@ -846,6 +846,21 @@ export const OPENVIKING_DEFAULTS: OpenVikingConfig = {
  * the local embedder's, or a local model-file pin that does not name that
  * model are all config errors here.
  */
+/** Is `name` one plain file name inside a directory: not blank, not padded
+ * with whitespace, no path separator, not `.` or `..`? The rule for a key
+ * file named under the secrets dir (`[openviking] *_key_file`), which the
+ * config load and the onboarding memory step both apply. */
+export function isBareFileName(name: unknown): name is string {
+  return (
+    typeof name === "string" &&
+    name.trim() !== "" &&
+    name === name.trim() &&
+    !/[/\\]/.test(name) &&
+    name !== "." &&
+    name !== ".."
+  );
+}
+
 export function parseOpenViking(raw: Record<string, unknown>): OpenVikingConfig {
   const merged = { ...OPENVIKING_DEFAULTS, ...(raw as Partial<OpenVikingConfig>) };
   if (!(OPENVIKING_ENDPOINTS as readonly string[]).includes(merged.endpoint)) {
@@ -926,14 +941,14 @@ export function parseOpenViking(raw: Record<string, unknown>): OpenVikingConfig 
         `the only local model the image pins; set embedding_model/embedding_dimension to it, or opt into a hosted provider`,
     );
   }
-  if (
-    typeof merged.embedding_key_file !== "string" ||
-    merged.embedding_key_file.trim() === "" ||
-    merged.embedding_key_file.includes("/")
-  ) {
-    throw new Error(
-      "config.toml: [openviking] embedding_key_file must be a bare file name inside the secrets dir",
-    );
+  // Every key file is read as named, joined onto the secrets dir, by the
+  // daemon and by the memory sidecar alike: one plain file name there, or the
+  // config does not load (the onboarding memory step refuses the same names).
+  for (const key of ["reviewer_key_file", "root_key_file", "embedding_key_file"] as const) {
+    if (!isBareFileName(merged[key]))
+      throw new Error(
+        `config.toml: [openviking] ${key} must be a bare file name inside the secrets dir (got ${JSON.stringify(merged[key])})`,
+      );
   }
   checkLocalEmbedderPin(merged);
   return resolveOpenVikingPaths(merged);

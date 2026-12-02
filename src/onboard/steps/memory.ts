@@ -77,7 +77,12 @@ import {
 import { homedir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
-import { OPENVIKING_DEFAULTS, parseConfig, sandboxRoot as appRoot } from "../../config.js";
+import {
+  OPENVIKING_DEFAULTS,
+  isBareFileName,
+  parseConfig,
+  sandboxRoot as appRoot,
+} from "../../config.js";
 import { configHome, locateKeysFile, locateSecrets } from "../../install.js";
 import { tuiMemoryBaseUrl } from "../../tui/memoryurl.js";
 import { shellQuote } from "../../tui/remote.js";
@@ -158,22 +163,28 @@ export interface KeyFileNames {
 
 /** The names the memory sidecar's entrypoint and the daemon's loader read:
  * config.toml's `[openviking] root_key_file` / `reviewer_key_file`, else the
- * defaults (a missing config, or one that does not load, reads as the
- * defaults there too). */
+ * defaults (a missing config reads as the defaults there too). A config that
+ * does not load gives the names as written, when it writes them: the config
+ * refuses a name that is not bare (`isBareFileName`), and this step must say
+ * which, never write the keys under the defaults it does not name. */
 export function keyFileNames(configText: string | null): KeyFileNames {
   if (configText !== null) {
     try {
       const ov = parseConfig(configText).openviking;
       return { root: ov.root_key_file, reviewer: ov.reviewer_key_file };
     } catch {
-      // the defaults below
+      return {
+        root: readTomlKey(configText, "openviking", "root_key_file") ?? ROOT_KEY_FILE,
+        reviewer: readTomlKey(configText, "openviking", "reviewer_key_file") ?? REVIEWER_KEY_FILE,
+      };
     }
   }
   return { root: ROOT_KEY_FILE, reviewer: REVIEWER_KEY_FILE };
 }
 
 /** The configured names that are not one plain file name inside the secrets
- * dir, as `key = "value"` for a check detail. */
+ * dir (the config's own rule, `isBareFileName`), as `key = "value"` for a
+ * check detail. */
 function nonBareKeyFileNames(names: KeyFileNames): string[] {
   return (
     [
@@ -181,7 +192,7 @@ function nonBareKeyFileNames(names: KeyFileNames): string[] {
       ["reviewer_key_file", names.reviewer],
     ] as const
   )
-    .filter(([, v]) => v.trim() === "" || /[/\\]/.test(v) || v === "." || v === "..")
+    .filter(([, v]) => !isBareFileName(v))
     .map(([k, v]) => `${k} = ${JSON.stringify(v)}`);
 }
 
