@@ -1310,7 +1310,12 @@ export class WorktreeManager {
       });
     const path = this.worktreePath(pr);
     if (existsSync(path)) {
-      await this.run("git", ["worktree", "remove", "--force", path], { cwd: this.basePath });
+      // Twice `--force`: a locked worktree (a crashed `git worktree add`, an
+      // operator's lock) is removed only then, and a registration left locked
+      // is one `worktree prune` skips and the directory sweep cannot see.
+      await this.run("git", ["worktree", "remove", "--force", "--force", path], {
+        cwd: this.basePath,
+      });
       // Registry drift (or a path git never knew about): make sure it is gone.
       rmSync(path, { recursive: true, force: true });
     }

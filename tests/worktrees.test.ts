@@ -686,6 +686,19 @@ describe("WorktreeManager", () => {
     await m.remove(7); // idempotent
   });
 
+  // MUTATION: pass a single `--force` to `git worktree remove` — a locked
+  // worktree stays registered after the directory is gone; this fails.
+  it("close leaves no registration behind for a locked worktree", async () => {
+    publishPullHead(7, commit("a.txt", "x\n"));
+    const m = mgr();
+    await m.ensureWorktree(7);
+    git(m.basePath, "worktree", "lock", "--reason", "operator", join(root, "wt", "pr-7"));
+    await m.remove(7);
+    expect(existsSync(join(root, "wt", "pr-7"))).toBe(false);
+    expect(git(m.basePath, "worktree", "list", "--porcelain")).not.toContain("pr-7");
+    expect(existsSync(join(m.basePath, ".git", "worktrees", "pr-7"))).toBe(false);
+  });
+
   it("sweeps stale worktrees at daemon start and keeps active ones", async () => {
     publishPullHead(7, commit("a.txt", "x\n"));
     publishPullHead(8, commit("b.txt", "y\n"));
