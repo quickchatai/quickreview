@@ -152,6 +152,33 @@ describe("the handler queues one human-asked round", () => {
     expect(moved.successorFor(17)?.head_sha).toBe("abc123");
   });
 
+  // GitHub says open and the row says closed: the reopen has not reached us
+  // yet. GitHub wins, as reconcile's closed-sync does, or the ask is absorbed
+  // by the terminal state and reported as served.
+  // MUTATION: drop the reopened event in reviewNow — this fails.
+  it("reviews a reopened PR whose row still says closed (d85ef912b96f)", async () => {
+    for (const security of [false, true]) {
+      const store = new StateStore(":memory:");
+      store.upsertPr({
+        number: 17,
+        state: "closed",
+        head_sha: "abc123",
+        title: "Add the tenant filter",
+        author: "dana-op",
+        trigger_ts: null,
+        stale_recheck: 0,
+        migration_gate: 0,
+      });
+      const out = await reviewNow(
+        { store, getPr: async () => pr(), pump: async () => {} },
+        17,
+        security ? { security: true } : {},
+      );
+      expect(out, String(security)).toMatchObject({ ok: true, state: "queued" });
+      expect(store.getPr(17)?.state).toBe("queued");
+    }
+  });
+
   it("unparks a PR the worker breaker parked: the person's ask is the operator's word", async () => {
     // A first install with no model login parks the PR after two worker
     // failures; a review-now after the login must be able to run.

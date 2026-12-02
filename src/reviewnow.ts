@@ -91,6 +91,17 @@ export async function reviewNow(
   if (deps.store.clearWorkerBreaker(pr))
     deps.store.logEvent("worker_unparked", pr, { by: "review-now" });
   const meta = { title: ref.title, head_sha: ref.head_sha, author: ref.author };
+  // GitHub says open: a row still saying closed is a reopen the poll has not
+  // seen yet. GitHub wins, as reconcile's closed-sync does; closed is terminal
+  // for every event but `reopened`, so the ask would otherwise be absorbed.
+  if (local?.state === "closed") {
+    deps.store.logEvent("pr_reopened_by_request", pr, { by: "review-now" });
+    applyEvent(deps.store, pr, { type: "reopened" }, meta, {
+      ...(deps.botLogin ? { botLogin: deps.botLogin } : {}),
+      ...(deps.now ? { now: deps.now } : {}),
+      reason: "operator:review-now",
+    });
+  }
   // The reviews asked for with the round: `--security`, `--state-machines`
   // (src/staterequest.ts), or both — one request row per kind.
   const asked: Array<{ kind: string; what: string }> = [
