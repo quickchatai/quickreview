@@ -370,8 +370,8 @@ export class WorkerSessionHost implements SessionHooks {
    * SessionHooks: put a round's order in front of a worker again: the same
    * command, the same bytes, no round cancelled, no GitHub state touched. Cheap
    * recovery: a pending command gets its worker; a failed one is replayed under
-   * its own id; one a worker already has is a no-op, which is never reported as a
-   * redelivery. False when there is no command, its bytes no longer verify, or
+   * its own id; one a worker already has (running and started) is held and reports true;
+   * nothing is sent again. False when there is no command, its bytes no longer verify, or
    * its round has ended.
    */
   async redeliverRound(pr: number, roundNo: number): Promise<boolean> {

@@ -364,7 +364,6 @@ interface LiveWorker {
   lastSeen: number;
   readyAt: number | undefined;
   acceptedAt: number | undefined;
-  sessionId: string | undefined;
   verdictWritten: boolean;
   posted: number;
   failedReason: string | undefined;
@@ -566,7 +565,6 @@ export class WorkerSupervisor {
     switch (kind) {
       case "ready":
         rec.readyAt = t;
-        if (typeof b["session_id"] === "string") rec.sessionId = b["session_id"];
         this.recordRoute(rec, b["route"]);
         break;
       case "accepted":
@@ -858,7 +856,6 @@ export class WorkerSupervisor {
       lastSeen: t0,
       readyAt: undefined,
       acceptedAt: undefined,
-      sessionId: undefined,
       verdictWritten: false,
       posted: 0,
       failedReason: undefined,

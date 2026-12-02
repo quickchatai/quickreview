@@ -437,7 +437,7 @@ export function buildWorkerWorld(o: WorkerWorldOptions): WorkerWorld {
     supervisor,
     store,
     root,
-    lease: (pr) => takeover.leaseOf(pr) ?? debug.leaseOf(pr),
+    lease: (pr) => takeover.leaseOf(pr),
     hasSession: (pr) => host.lifecycle.newestSessionFile(prSessionName(pr)) !== undefined,
     log: (m) => log(m),
   });
@@ -453,7 +453,7 @@ export function buildWorkerWorld(o: WorkerWorldOptions): WorkerWorld {
   const runtimeOf = (pr: number): PrRuntime =>
     runtimeOfPr(pr, {
       workers: () => supervisor.workers(),
-      lease: (n) => takeover.leaseOf(n) ?? debug.leaseOf(n),
+      lease: (n) => takeover.leaseOf(n),
     });
 
   let pending: NodeJS.Timeout | null = null;

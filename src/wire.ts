@@ -1,6 +1,6 @@
 // Production assembly of quickreviewd: createDaemon() with the real pi session
 // manager, the round-template renderer, the agents build step, the EOD timer,
-// the overseer command executor, and the weekly overseer rotation. `npm run
+// and the command executor. `npm run
 // daemon` runs this; createDaemon() alone (src/daemon.ts) stays the
 // stub-wired, test-friendly core.
 import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
@@ -371,8 +371,7 @@ export interface SlackWiringOptions {
   previousStatus?: string;
   /**
    * The origin store, when the caller already owns one. `createProductionDaemon`
-   * builds it before the daemon so the belt reads the overseer's accepted
-   * wakes. Omitted ⇒ built here (tests).
+   * builds it before the daemon so the belt and the Slack runtime share it. Omitted ⇒ built here (tests).
    */
   origins?: OriginStore;
 }
@@ -548,7 +547,7 @@ export async function startSlack(opts: SlackWiringOptions): Promise<SlackRuntime
  * The local Slack belt both daemon-side watchers install (`commands/` and
  * `commands/operator/`): with Slack live, a file is refused while the turn
  * being served was caused by a non-owner Slack message — read through
- * `latestAny()`, which only a daemon wake's `local` origin supersedes, and
+ * `latestAny()` (Slack inbound turns are retired, so no origin is stamped), and
  * `slack_reply` is executable there. Slack off ⇒ no tier gate at all and the
  * handlers as given.
  */
@@ -879,7 +878,7 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
   let commands: CommandWatcher | null = null;
   let operatorCommands: CommandWatcher | null = null;
   let slack: SlackRuntime | null = null;
-  // onStart's own intervals (the overseer rotation, the agents day check),
+  // onStart's own intervals (the agents day check),
   // cleared at stop like every other timer.
   const intervals: Array<ReturnType<typeof setInterval>> = [];
   // The [feedback] engine, built in onStart (it needs the memory store). A
