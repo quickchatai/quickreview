@@ -1547,6 +1547,66 @@ describe("the audit does not fire on the reads that ARE the job", () => {
     },
   );
 
+  // `xargs` launches a program only where a command starts. The word in a
+  // search, and the launched program's own options (`git grep -i`), are not
+  // xargs' — the guard reads xargs' argv the same way, value-taking options
+  // (`-n 1`) included.
+  // MUTATION: in segmentViolationKind, test the dequoted segment for an
+  // `xargs` word again instead of segmentLaunch's `xargs` — the git grep, git
+  // log and find rows go red.
+  // MUTATION: empty XARGS_SHORT_REQUIRED in src/usage.ts — the `-n 1`, `-L 1`
+  // and `-I {}` launch rows go silent.
+  it.each([
+    "git grep -n xargs src/",
+    "git log --oneline -S xargs",
+    "find . -name xargs",
+    "git diff --name-only | xargs git grep -i foo --",
+    "git diff --name-only | xargs -n 1 grep -l 'npm run' --",
+    "git diff --name-only | xargs -d '\\n' grep -n foo",
+  ])("keeps a word that only names xargs silent: %s", (command) => {
+    expect(checkBashCommand(command).allowed).toBe(true);
+    expect(auditExecViolationDetails([bashLine(command)])).toEqual([]);
+  });
+
+  it.each([
+    "git diff --name-only | xargs -n 1 sed -i s/a/b/",
+    "git diff --name-only | xargs -L 1 sort",
+    "git diff --name-only | xargs -I {} sort {} --",
+    "git diff --name-only | xargs git grep foo",
+    "git diff --name-only | xargs -n 1 find",
+  ])("audits what xargs launches: %s", (command) => {
+    expect(checkBashCommand(command).allowed).toBe(false);
+    expect(auditExecViolationDetails([bashLine(command)])[0]?.kind).toBe("reader_write_or_exec");
+  });
+
+  // rg RUNS a program for `--pre` (on every file it searches) and for
+  // `--hostname-bin` (to name the host in hyperlinks) — VERIFIED by execution
+  // (ripgrep 15.2.0: each helper touched a scratch file). The guard refuses
+  // both, and stdin options through `xargs rg` without a closing `--`; a
+  // transcript holding one is a line, as for sort's and find's modes.
+  // MUTATION: drop the rg rule from segmentViolationKind — the first rows go
+  // silent; drop "rg" from the xargs list — the last row does.
+  it.each([
+    "rg --pre ./pre.sh hello src/",
+    "rg -n --pre=cat hello src/",
+    `rg --p"re"=cat hello src/`,
+    "rg --hostname-bin=/tmp/h --hyperlink-format default hello src/",
+    "rg --hostname-bin ./h.sh hello src/",
+    "git diff --name-only | xargs rg -n hello",
+  ])("audits rg's external-helper modes: %s", (command) => {
+    expect(checkBashCommand(command).allowed).toBe(false);
+    expect(auditExecViolationDetails([bashLine(command)])[0]?.kind).toBe("reader_write_or_exec");
+  });
+
+  it.each([
+    "rg -n 'rg --pre' src/",
+    "rg --pre-glob '*.gz' -n hello src/",
+    "git diff --name-only | xargs rg -n hello --",
+  ])("keeps rg's read forms silent: %s", (command) => {
+    expect(checkBashCommand(command).allowed).toBe(true);
+    expect(auditExecViolationDetails([bashLine(command)])).toEqual([]);
+  });
+
   it("sees the reader WRITE/EXEC modes it was blind to — layers 2 and 3 no longer fail identically", () => {
     const kindOf = (c: string): string | undefined =>
       auditExecViolationDetails([bashLine(c)])[0]?.kind;

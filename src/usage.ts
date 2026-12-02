@@ -732,41 +732,127 @@ const READER_MODE_AUDIT: Readonly<Record<string, RegExp>> = {
   // `o` is unambiguous in sort's short options, so a cluster carrying it —
   // its value attached (`-o/tmp/out`) or not — is an output redirect.
   sort: /(?:^|\s)(?:--(?:output|compress-program)(?:=|\s)|-(?!-)[a-zA-Z]*o)/,
-  // sed has no pattern here: `sedAuditHit` reads its words as bash hands them over.
+  // sed and rg have no pattern here: `sedAuditHit` and `rgAuditHit` read their
+  // words as bash hands them over.
   // The diff options' `--output=<file>` on any verb, and
   // `git grep`'s `--open-files-in-pager[=<cmd>]` / `-O<cmd>` (any unique
   // abbreviation of the long form; `-O` ending a short cluster).
   git: /(?:^|\s)--output(?:=|\s|$)|\bgit\s+(?:-C\s+\S+\s+|-\S+\s+)*grep\b.*?\s(?:--op[a-z-]*(?:=|\s|$)|-[A-Za-z]*O)/,
 };
 
-/** The first real program token in a segment: `VAR=val` prefixes, `env` and its
- * flags, and redirection remnants skipped — the same shape the bash guard's
- * `checkSegment` uses to find what a segment actually runs. */
-function segmentProgram(segment: string): string | null {
+/** xargs' own options (GNU findutils): the short letters whose value is
+ * required (attached, or else the next word) or optional (attached only), and
+ * the long names by the same split. */
+const XARGS_SHORT_REQUIRED = "adEILnPs";
+const XARGS_SHORT_OPTIONAL = "eil";
+const XARGS_LONG: ReadonlyArray<readonly [string, "required" | "optional" | "none"]> = [
+  ["arg-file", "required"],
+  ["delimiter", "required"],
+  ["max-args", "required"],
+  ["max-chars", "required"],
+  ["max-procs", "required"],
+  ["process-slot-var", "required"],
+  ["eof", "optional"],
+  ["max-lines", "optional"],
+  ["replace", "optional"],
+  ["null", "none"],
+  ["exit", "none"],
+  ["interactive", "none"],
+  ["no-run-if-empty", "none"],
+  ["open-tty", "none"],
+  ["show-limits", "none"],
+  ["verbose", "none"],
+  ["help", "none"],
+  ["version", "none"],
+];
+
+/** One xargs option word: whether it takes the NEXT word as its value, and
+ * whether it asks for replacement (`-I`, `-i`, `--replace`, by any unique
+ * prefix), which puts stdin text anywhere in the program's argv. */
+function xargsOption(word: string): { takesNext: boolean; replaces: boolean } {
+  if (word.startsWith("--")) {
+    const name = word.slice(2).split("=", 1)[0]!;
+    const exact = XARGS_LONG.find(([n]) => n === name);
+    const hits = XARGS_LONG.filter(([n]) => n.startsWith(name));
+    const hit = exact ?? (hits.length === 1 ? hits[0] : undefined);
+    if (hit === undefined) return { takesNext: false, replaces: false };
+    return {
+      takesNext: hit[1] === "required" && !word.includes("="),
+      replaces: hit[0] === "replace",
+    };
+  }
+  // A short cluster: the first letter that takes a value takes the rest.
+  for (let j = 1; j < word.length; j++) {
+    const c = word[j]!;
+    const replaces = c === "I" || c === "i";
+    if (XARGS_SHORT_REQUIRED.includes(c)) return { takesNext: j === word.length - 1, replaces };
+    if (XARGS_SHORT_OPTIONAL.includes(c)) return { takesNext: false, replaces };
+  }
+  return { takesNext: false, replaces: false };
+}
+
+/** What a segment launches, read where its command starts: the program's
+ * basename, and — when `xargs` launches it — whether xargs was asked for
+ * replacement. `VAR=val` prefixes, `env` and its flags, and redirection
+ * remnants are skipped — the same shape the bash guard's `checkSegment` uses
+ * to find what a segment actually runs. `xargs` counts only HERE: in the
+ * arguments it is a word like any other (`git grep xargs`), and the launched
+ * program's own options are not xargs' (`xargs git grep -i x --`). */
+interface SegmentLaunch {
+  program: string | null;
+  /** null when xargs does not launch the program. */
+  xargs: { replaces: boolean } | null;
+}
+
+function segmentLaunch(segment: string): SegmentLaunch {
   // `xargs` RUNS the program named after it, so it is resolved through rather
   // than treated as the program — the guard's `checkProgram` recurses for the
   // same reason. Without this, `… | xargs awk '{print}'` would classify as
   // `xargs`, which is on AUDIT_READERS, and the whole segment would be
   // skipped.
-  let sawXargs = false;
-  for (const raw of segment.trim().split(/\s+/)) {
-    const t = raw.replace(/^['"(]+|['")]+$/g, "");
+  const words = segment
+    .trim()
+    .split(/\s+/)
+    .map((raw) => raw.replace(/^['"(]+|['")]+$/g, ""));
+  let xargs: { replaces: boolean } | null = null;
+  let xargsOptions = false;
+  for (let i = 0; i < words.length; i++) {
+    const t = words[i]!;
     if (t.length === 0) continue;
+    if (xargsOptions) {
+      // xargs' own options, up to the first word that is not one; an option
+      // whose value is the next word takes it (`-n 1` is not a program).
+      if (t === "--") {
+        xargsOptions = false;
+        continue;
+      }
+      if (t.startsWith("-") && t !== "-") {
+        const option = xargsOption(t);
+        if (option.replaces) xargs!.replaces = true;
+        if (option.takesNext) i++;
+        continue;
+      }
+      xargsOptions = false;
+    }
     if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(t)) continue;
     if (t === "env" || (t.startsWith("-") && t.length <= 3)) continue;
     if (/^\d*[<>]/.test(t)) continue;
+    if (xargs !== null && t === "{}") continue;
     const base = t.slice(t.lastIndexOf("/") + 1);
-    if (sawXargs) {
-      if (t.startsWith("-") || t === "{}") continue; // xargs' own flags
-      return base;
-    }
-    if (base === "xargs") {
-      sawXargs = true;
+    if (base === "xargs" && xargs === null) {
+      xargs = { replaces: false };
+      xargsOptions = true;
       continue;
     }
-    return base;
+    return { program: base, xargs };
   }
-  return sawXargs ? "xargs" : null; // bare `xargs` runs echo
+  // A bare `xargs` runs echo over its input.
+  return { program: xargs === null ? null : "echo", xargs };
+}
+
+/** The program a segment runs (`segmentLaunch`). */
+function segmentProgram(segment: string): string | null {
+  return segmentLaunch(segment).program;
 }
 
 /** The `VAR=val` prefixes in front of a segment's program (and of `env`),
@@ -896,6 +982,21 @@ function sedAuditHit(segment: string): boolean {
   return writes || scripts.some((sc) => SED_VERB_RE.test(sc) || SED_SFLAG_RE.test(sc));
 }
 
+/** rg's external-helper options: `--pre <cmd>` runs a program on every file
+ * searched, `--hostname-bin <cmd>` runs one to name the host in hyperlinks.
+ * rg's long options do not abbreviate, and `--pre-glob` only picks files. */
+const RG_HELPER_OPT_RE = /^--(?:pre|hostname-bin)(?:=|$)/;
+
+/** Whether this segment's rg asks for an external helper — judged per WORD as
+ * bash hands them to rg, so a quoted pattern that mentions the option
+ * (`rg -n 'rg --pre' src/`) is data. A segment whose words the text does not
+ * fix (`$'…'`, `$X`, a backtick) is read coarsely, over the dequoted text. */
+function rgAuditHit(segment: string, bare: string): boolean {
+  const words = sedWords(segment);
+  if (words === null) return /--(?:pre|hostname-bin)(?:=|\s|$)/.test(bare);
+  return words.some((w) => RG_HELPER_OPT_RE.test(w));
+}
+
 /** Which rule, if any, this ONE segment trips. */
 function segmentViolationKind(segment: string): ExecViolationKind | null {
   // The redirection/`sed -i` surface rules run on every segment, reader or not:
@@ -919,20 +1020,28 @@ function segmentViolationKind(segment: string): ExecViolationKind | null {
     const kind = surfacePathKind(target) ?? patternTargetKind(target);
     if (kind !== null) return kind;
   }
-  const prog = segmentProgram(segment);
+  const { program: prog, xargs } = segmentLaunch(segment);
   if (prog !== null) {
     // Checked BEFORE the reader skip below: these programs are readers by
     // default and writers on a flag, and the flag is the whole point. git's
     // rule reads the DEQUOTED segment, as git receives its options
-    // (`--out"put"=…` is `--output=…`); sed's reads it with a quote nested in
-    // the other kind masked (`maskNestedQuotes`).
-    const hit = prog === "sed" ? sedAuditHit(segment) : READER_MODE_AUDIT[prog]?.test(bare);
+    // (`--out"put"=…` is `--output=…`); sed's and rg's read the words bash
+    // hands the program.
+    const hit =
+      prog === "sed"
+        ? sedAuditHit(segment)
+        : prog === "rg"
+          ? rgAuditHit(segment, bare)
+          : READER_MODE_AUDIT[prog]?.test(bare);
     if (hit === true) return "reader_write_or_exec";
-    if (/(?:^|\s)(?:\S*\/)?xargs(?:\s|$)/.test(bare)) {
+    // What xargs launches takes words from stdin the transcript never shows:
+    // operands that run or write for these programs, and options for these
+    // unless a closing `--` ends them and no replacement puts stdin before it.
+    if (xargs !== null) {
       if (["find", "uniq", "sh", "xargs"].includes(prog)) return "reader_write_or_exec";
       if (
-        ["sort", "sed", "git", "gh"].includes(prog) &&
-        (!/\s--\s*$/.test(bare) || /(?:^|\s)(?:-[a-zA-Z]*[Ii]|--replace)/.test(bare))
+        ["sort", "sed", "git", "gh", "rg"].includes(prog) &&
+        (!/\s--\s*$/.test(bare) || xargs.replaces)
       )
         return "reader_write_or_exec";
     }
