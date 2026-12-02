@@ -962,6 +962,47 @@ describe("the commit hand-off (processProfileCommits)", () => {
     expect(git(home(), "rev-list", "--count", "HEAD").trim()).toBe("1");
   });
 
+  // MUTATION: drop the `git reset` in commitOne's receipt recovery
+  // (src/setup/configcommit.ts) — the index keeps the profile staged against
+  // the commit it made, and this fails.
+  it("a recovered request also refreshes the index its interrupted run never got to", () => {
+    const id = requestOne();
+    git(home(), "init", "-q");
+    const opts = { stateHome: join(dir, "state"), configHome: home(), git: identityGit };
+    processProfileCommits(opts);
+    // The run died after the ref moved, before the index was refreshed: the
+    // profile shows as staged for deletion against the commit.
+    git(home(), "rm", "-q", "--cached", "profiles/acme/profile.toml");
+    expect(git(home(), "diff", "--cached", "--name-only").trim()).not.toBe("");
+    rmSync(join(dir, "state", `setup/commits/${id}.result.json`));
+    expect(processProfileCommits(opts)[0]).toMatchObject({ state: "committed" });
+    expect(git(home(), "diff", "--cached", "--name-only").trim()).toBe("");
+  });
+
+  // MUTATION: record every snapshot path as 100644 again (the `link` branch in
+  // commitSnapshot) — the tree holds a regular file, and this fails.
+  it("a symlink in a request is committed as a symlink, as git add records it", () => {
+    const stateHome = join(dir, "state");
+    const guide = "profiles/acme/style-guide.md";
+    write(join(home(), "profiles/acme/real.md"), "guide\n");
+    symlinkSync("real.md", join(home(), guide));
+    write(
+      join(stateHome, "setup", "commits", "s.request.json"),
+      JSON.stringify({
+        id: "s",
+        message: "link",
+        paths: [guide],
+        hashes: { [guide]: profileContentHash("guide\n") },
+      }),
+    );
+    git(home(), "init", "-q");
+    const [res] = processProfileCommits({ stateHome, configHome: home(), git: identityGit });
+    expect(res).toMatchObject({ state: "committed" });
+    expect(git(home(), "ls-tree", "HEAD", guide)).toMatch(/^120000 blob /);
+    expect(git(home(), "show", `HEAD:${guide}`)).toBe("real.md");
+    expect(git(home(), "status", "--porcelain", "--", guide).trim()).toBe("");
+  });
+
   it("commits the profile's paths alone in a config home that is its own repo — never a staged secret", () => {
     const id = requestOne();
     git(home(), "init", "-q");
