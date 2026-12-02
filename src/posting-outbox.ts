@@ -487,8 +487,26 @@ export function uncertainPostStep(
   if (now < gapEnds) return { step: "gap", until: gapEnds };
   return { step: "post" };
 }
+/** The identity of a file's bytes as a stat sees them: a writer that
+ * replaces it by rename gives a new inode, one that rewrites it in place a new
+ * change time. Undefined when it cannot be stat'ed. */
+function fileIdentity(path: string): string | undefined {
+  try {
+    const s = statSync(path, { bigint: true });
+    return `${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`;
+  } catch {
+    return undefined;
+  }
+}
+
 export class PostingOutbox {
   private busy = false;
+  /** The job files this outbox will not process (done, failed, a dry-run
+   * snapshot, another repository's, or unreadable), by name, with the
+   * identity of the bytes that said so: each is skipped on a stat alone
+   * until it changes, so an idle tick does not read, parse and hash every
+   * job a finished round left behind. */
+  private readonly inert = new Map<string, string>();
   constructor(
     private readonly deps: {
       dir: string;
@@ -525,31 +543,34 @@ export class PostingOutbox {
       // Serial, bounded work per tick; a large outage backlog must not hold
       // the daemon's other loops. The schedule is on disk, not in this object.
       let processed = 0;
-      for (const name of readdirSync(this.deps.dir)) {
-        if (!/^pr-\d+-round-\d+\.outbox\.json$/.test(name)) continue;
-        const path = join(this.deps.dir, name),
-          job = readPostingJob(path);
-        if (
-          job &&
-          outboxProcesses(job, this.deps.repo) &&
-          job.deferred_at &&
-          !this.recoverDeferredHandoff(path, job)
-        ) {
+      const names = readdirSync(this.deps.dir).filter((name) =>
+        /^pr-\d+-round-\d+\.outbox\.json$/.test(name),
+      );
+      const present = new Set(names);
+      for (const name of this.inert.keys()) if (!present.has(name)) this.inert.delete(name);
+      for (const name of names) {
+        const path = join(this.deps.dir, name);
+        const identity = fileIdentity(path);
+        if (identity !== undefined && this.inert.get(name) === identity) continue;
+        const job = readPostingJob(path);
+        if (!job || !outboxProcesses(job, this.deps.repo)) {
+          if (identity === undefined) this.inert.delete(name);
+          else this.inert.set(name, identity);
+          continue;
+        }
+        this.inert.delete(name);
+        if (job.deferred_at && !this.recoverDeferredHandoff(path, job)) {
           this.deps.log("posting deferred handoff unconfirmed — ordinary replay withheld", job);
           continue;
         }
-        if (job && outboxProcesses(job, this.deps.repo) && deferredReceipt(this.deps.dir, job)) {
+        if (deferredReceipt(this.deps.dir, job)) {
           // A deferred job runs on its own bounded schedule and is
           // never touched by the open-ended path below.
           if (await this.deliverDeferred(path, job)) processed++;
           if (processed >= 8) break;
           continue;
         }
-        if (
-          !job ||
-          !outboxProcesses(job, this.deps.repo) ||
-          (Date.parse(job.next_attempt_at) > this.now().getTime() && !this.windowPassed(job))
-        )
+        if (Date.parse(job.next_attempt_at) > this.now().getTime() && !this.windowPassed(job))
           continue;
         await this.deliver(path, job);
         if (++processed >= 8) break;
