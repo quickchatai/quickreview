@@ -4636,6 +4636,31 @@ export class StateStore {
     })();
   }
 
+  /** The GitHub review ids of the imported (backfilled) rounds that have no
+   * trigger time: what a rerun may repair. */
+  untriggeredBackfilledReviewIds(): Set<number> {
+    const rows = this.db
+      .prepare(
+        "SELECT gh_review_id AS id FROM rounds WHERE backfilled = 1 AND gh_review_id IS NOT NULL AND trigger_ts IS NULL",
+      )
+      .all() as Array<{ id: number }>;
+    return new Set(rows.map((r) => r.id));
+  }
+
+  /** Give an imported round that has no trigger time the one a rerun found; its
+   * start is the trigger, as an import with one sets it. A trigger time already
+   * recorded is never overwritten. Returns whether the round changed. */
+  repairBackfilledTrigger(ghReviewId: number, triggerTs: string): boolean {
+    return (
+      this.db
+        .prepare(
+          `UPDATE rounds SET trigger_ts = @t, started_at = @t
+            WHERE gh_review_id = @id AND backfilled = 1 AND trigger_ts IS NULL`,
+        )
+        .run({ t: triggerTs, id: ghReviewId }).changes === 1
+    );
+  }
+
   /** Insert one imported historical round. Returns false when the review was
    * already imported (INSERT ... WHERE NOT EXISTS on gh_review_id). */
   insertBackfilledRound(row: {
