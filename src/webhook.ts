@@ -276,6 +276,12 @@ function interpretPullRequest(
   if (isBotUser(pr.user, deps.botLogin))
     return { kind: "ignored", reason: "bot-authored PR", pr: meta.number };
 
+  // A request on a PR the payload itself says is closed asks for no review: for
+  // a PR not tracked here nothing would hold it back (the lifecycle's closed
+  // state exists only on a tracked row), so it would be queued as new work.
+  if ((action === "labeled" || action === "review_requested") && pr.state === "closed")
+    return { kind: "ignored", reason: "review request on a closed PR", pr: meta.number };
+
   switch (action) {
     case "labeled": {
       const name = payload?.label?.name;

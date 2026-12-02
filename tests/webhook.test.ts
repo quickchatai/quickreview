@@ -346,6 +346,27 @@ describe("interpretEvent — pull_request", () => {
     );
   });
 
+  // MUTATION: drop the closed-PR early return in interpretPullRequest
+  // (src/webhook.ts) — a request on a closed, untracked PR becomes a trigger.
+  it("never turns a request on a PR the payload says is closed into a trigger", () => {
+    const teamSlug = cfg.github.review_team.split("/")[1]!;
+    const label = {
+      ...labeledPayload(cfg.github.trigger_label),
+      pull_request: prBody({ state: "closed" }),
+    };
+    const team = { ...reviewRequestedPayload(teamSlug), pull_request: prBody({ state: "closed" }) };
+    expect(interpretEvent("pull_request", "labeled", label, deps())).toMatchObject({
+      kind: "ignored",
+      pr: 4242,
+    });
+    expect(interpretEvent("pull_request", "review_requested", team, deps())).toMatchObject({
+      kind: "ignored",
+      pr: 4242,
+    });
+    const open = { ...label, pull_request: prBody({ state: "open" }) };
+    expect(interpretEvent("pull_request", "labeled", open, deps()).kind).toBe("trigger");
+  });
+
   it("triggers only on the configured review team", () => {
     const teamSlug = cfg.github.review_team.split("/")[1]!;
     expect(
