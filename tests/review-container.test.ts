@@ -406,6 +406,12 @@ describe.skipIf(!hasDist)("the built cli in the env the wrapper gives a containe
     const dir = join(state, "review", "detached", "runs", id);
     expect(existsSync(join(dir, "exit.json")), driver.stderr).toBe(true);
     expect(existsSync(join(dir, "output.jsonl"))).toBe(true);
+    // the review ran on the claimed arguments: whatever ended it, not their parse.
+    // MUTATION: hand the driver's review `[...claimed.argv, "--json"]` again
+    // (src/reviewcli.ts `--container-run`) — the parser refuses `--json`, every
+    // container run ends in a usage error, and this fails.
+    const said = readFileSync(join(dir, "output.jsonl"), "utf8").trim().split("\n").at(-1)!;
+    expect(said).not.toMatch(/usage: qcr review|unknown argument/);
     // what a container's stdout would have lost is in the run
     expect(existsSync(join(dir, "driver.log"))).toBe(true);
     expect(driver.stdout).toBe("");

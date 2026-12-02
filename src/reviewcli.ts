@@ -971,7 +971,9 @@ export async function cmdReview(
       dir: claimed.dir,
       key: claimed.key,
       run: async (out) => {
-        code = await cmdReview([...claimed.argv, "--json"], true, {
+        // JSON is this call's `json`: the review's own parser refuses a `--json`
+        // among its arguments, which the front door takes off everywhere else.
+        code = await cmdReview([...claimed.argv], true, {
           out,
           runsDir: join(claimed.dir, "work"),
           ...(io.memory ? { memory: io.memory } : {}),
