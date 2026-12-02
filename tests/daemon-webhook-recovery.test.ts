@@ -5,6 +5,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { createDaemon, type DaemonAdapter } from "../src/daemon.js";
 import { parseConfig } from "../src/config.js";
 import { StateStore } from "../src/state.js";
+import * as dispatch from "../src/dispatch.js";
 import * as recheck from "../src/recheck.js";
 import * as webhook from "../src/webhook.js";
 import { HEAVY_TIMEOUT_MS } from "./helpers/suite-timeouts.js";
@@ -275,6 +276,39 @@ it(
       await expect(f.deps.onInterpretation(i, ctx)).rejects.toThrow(/unreadable/);
       await f.deps.onInterpretation(i, ctx);
       expect(createIssueComment).toHaveBeenCalledTimes(2);
+    } finally {
+      await f.close();
+    }
+  },
+);
+
+// A trigger's dispatch must not hold the inbox: a close delivered behind it is
+// what dispatch's own closed-PR checks read from the store.
+// MUTATION: make onPrTouched await pump() in src/daemon.ts — red (the delivery never settles).
+it(
+  "a trigger delivery settles while its dispatch is still running",
+  { timeout: HEAVY_TIMEOUT_MS },
+  async () => {
+    const f = await fixture();
+    try {
+      const dispatching = vi
+        .spyOn(dispatch, "dispatchOnce")
+        .mockImplementation(() => new Promise<never>(() => {}));
+      f.store.acceptWebhookDelivery("slow-dispatch", "pull_request", "labeled", "{}");
+      const i: webhook.Interpretation = {
+        kind: "trigger",
+        pr: 4243,
+        source: "label",
+        meta: { number: 4243, title: "Review", author: "human", head_sha: "abc" },
+      };
+      const settled = await Promise.race([
+        f.deps
+          .onInterpretation(i, { guid: "slow-dispatch", event: "pull_request", action: "labeled" })
+          .then(() => "settled"),
+        new Promise((resolve) => setTimeout(() => resolve("held"), 500)),
+      ]);
+      expect(settled).toBe("settled");
+      expect(dispatching).toHaveBeenCalled();
     } finally {
       await f.close();
     }
