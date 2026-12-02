@@ -100,6 +100,7 @@ import { classifyGitHubFailure } from "@quickchatai/pi-quickreview/src/githubcor
 import type { EscalationRecoveryRow, StateStore } from "./state.js";
 import type { EscalationConfig, EscalationRule, EscalationSeverityFloor } from "./config.js";
 import { codePath } from "@quickchatai/pi-quickreview/src/codespan.js";
+import { isMigrationPath } from "@quickchatai/pi-quickreview/src/heuristics.js";
 import { globBody } from "@quickchatai/pi-quickreview/src/glob.js";
 import { severityRank } from "@quickchatai/pi-quickreview/src/severityrank.js";
 import type { GateResult } from "@quickchatai/pi-quickreview/src/gate.js";
@@ -575,7 +576,7 @@ export function scopeForRule(rule: EscalationRule, facts: EscalationFacts): Esca
   if (rule.paths.length > 0) {
     const hit = facts.changed_paths.find((p) => pathHits(rule, p));
     if (hit)
-      return /(^|\/)migrations?\//i.test(hit)
+      return isMigrationPath(hit)
         ? { kind: "migration", path: hit }
         : { kind: "code", path: hit };
   }
