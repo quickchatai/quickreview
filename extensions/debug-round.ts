@@ -29,6 +29,11 @@
 //   QCR_DEBUG_LENS_DIR   where the lens ledger and the lens JSONLs are kept
 //   QCR_DEBUG_STUB_FILE  the reviewer stub the lens passes carry, when the cwd
 //                     (the production tree) holds none of its own
+//   QCR_DEBUG_LIVE_ROUND  the round's number. The main session's events then go to
+//                     the round's LiveEvent log, `<QCR_SANDBOX_ROOT>/state/live/
+//                     pr-<QCR_PR>/r<k>/main.jsonl`, the one a worker's round keeps,
+//                     and the pane's entry projects it into the round-progress
+//                     snapshot the daemon reads before a post (src/requiredpasses.ts)
 //   QCR_IPC_CAP_FD    the fd of the round's capability. pi's own bash tool starts each
 //                     command with nothing but stdio, so the extension registers a bash
 //                     tool in its place that hands the fd on: the post shims read the
@@ -56,6 +61,8 @@ import {
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import type { DispatcherOutcome } from "@quickchatai/pi-quickreview/src/engine/pisdk.js";
+import { openRoundSink } from "@quickchatai/pi-quickreview/src/engine/livewire.js";
+import type { LiveSink } from "@quickchatai/pi-quickreview/src/live/writer.js";
 import { capabilityFdOf } from "@quickchatai/pi-quickreview/src/engine/capfd.js";
 import { CONTEXT_PACK_FILE } from "@quickchatai/pi-quickreview/src/contextpack.js";
 import {
@@ -88,6 +95,7 @@ export const DEBUG_STATUS_ENV = "QCR_DEBUG_STATUS_FILE";
 export const DEBUG_PACK_ENV = "QCR_DEBUG_PACK_FILE";
 export const DEBUG_LENS_DIR_ENV = "QCR_DEBUG_LENS_DIR";
 export const DEBUG_STUB_ENV = "QCR_DEBUG_STUB_FILE";
+export const DEBUG_LIVE_ROUND_ENV = "QCR_DEBUG_LIVE_ROUND";
 /** `1`: the model's bash draws its env from the round's allowlist (`bashAllowlist`). */
 export const DEBUG_BASH_ALLOWLIST_ENV = "QCR_DEBUG_BASH_ALLOWLIST";
 
@@ -123,6 +131,9 @@ export interface DebugRoundOptions {
    * planned wave falls back to when `env` names none. Default: the process's own
    * (".", resolved when a command starts); no wave fallback. */
   cwd?: string;
+  /** The round's LiveEvent log: every event of the main session is fed to it, and it
+   * is closed with the session. Omitted: the round keeps none. */
+  live?: LiveSink;
   now?: () => Date;
 }
 
@@ -189,9 +200,27 @@ export function createDebugRound(o: DebugRoundOptions): ExtensionFactory {
     const write = (): void => patchStatus(o.statusFile, status);
     const stop = new AbortController();
     write();
+    const live = o.live;
+    if (live !== undefined) {
+      // The events a worker's session feeds its round's log (src/engine/botsdk.ts),
+      // which the round-progress projection reads.
+      const feed = (event: unknown): void => live.feed(event);
+      pi.on("agent_start", feed);
+      pi.on("agent_end", feed);
+      pi.on("agent_settled", feed);
+      pi.on("turn_start", feed);
+      pi.on("turn_end", feed);
+      pi.on("message_start", feed);
+      pi.on("message_update", feed);
+      pi.on("message_end", feed);
+      pi.on("tool_execution_start", feed);
+      pi.on("tool_execution_update", feed);
+      pi.on("tool_execution_end", feed);
+    }
     pi.on("session_shutdown", () => {
       // The pi is going: whatever the wave still runs goes with it.
       stop.abort();
+      live?.close();
     });
     pi.registerCommand(DEBUG_ROUND_COMMAND, {
       description:
@@ -258,6 +287,33 @@ export function lensAdjust(o: {
   });
 }
 
+/** A bot debug round's main-session LiveEvent log, the one a worker's round keeps
+ * (`openRoundSink` under `pr-<n>`, round `k`), when the env names the round
+ * (`QCR_DEBUG_LIVE_ROUND`), the PR (`QCR_PR`) and the root (`QCR_SANDBOX_ROOT`).
+ * Undefined on any other debug round (the one-shot route keeps its own). */
+export function debugLiveSink(
+  env: Readonly<Record<string, string | undefined>>,
+): LiveSink | undefined {
+  const round = env[DEBUG_LIVE_ROUND_ENV];
+  const pr = env["QCR_PR"];
+  const root = env["QCR_SANDBOX_ROOT"];
+  if (round === undefined || !/^\d+$/.test(round) || pr === undefined || !/^[1-9]\d*$/.test(pr))
+    return undefined;
+  if (root === undefined || root === "") return undefined;
+  const key = `pr-${pr}`;
+  try {
+    return openRoundSink(
+      { root, key, round: Number(round) },
+      { pr: Number(pr), session: key },
+      env,
+      (m) => console.error(`debug-round: ${m}`),
+    );
+  } catch (err) {
+    console.error(`debug-round: the round's live log was not opened: ${String(err)}`);
+    return undefined;
+  }
+}
+
 /** The debug round a pi loaded by path runs: the order, stub, pack, status file,
  * lens dir and capability fd all come from `env`, the cwd from `cwd`, the home
  * from `homeDir`. The env
@@ -305,12 +361,14 @@ export function activateDebugRound(
     (config) =>
       lensWarnTo((line) => console.error(line))(lensAdjust({ cwd, lensDir, stub, pack })(config)),
   );
+  const live = debugLiveSink(env);
   void createDebugRound({
     lens,
     order: readFileSync(orderFile, "utf8"),
     tasksDir: env[DEBUG_TASKS_ENV] ?? null,
     env,
     statusFile,
+    ...(live !== undefined ? { live } : {}),
     ...(capFd !== null ? { capFd } : {}),
     ...(env[DEBUG_BASH_ALLOWLIST_ENV] === "1" ? { bashAllowlist: true } : {}),
     cwd,

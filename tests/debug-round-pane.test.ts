@@ -29,6 +29,7 @@ import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { SessionManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
   DEBUG_BASH_ENV_ALLOW,
+  activateDebugRound,
   capabilityFdOf,
   createDebugRound,
   lensAdjust,
@@ -48,9 +49,13 @@ import {
 import { DISABLED_REFRESH } from "@quickchatai/pi-quickreview/src/engine/auth.js";
 import { LensWave } from "@quickchatai/pi-quickreview/src/engine/lens/wave.js";
 import { createCapabilityFd } from "../src/ipc/capability.js";
+import { readRoundProgress, requiredPassGap } from "../src/requiredpasses.js";
+import { parseRoundProgress } from "@quickchatai/pi-quickreview/src/round-progress.js";
+import type { PassPlanEntry } from "@quickchatai/pi-quickreview/src/types.js";
 import { sessionCommandMarker } from "@quickchatai/pi-quickreview/src/session-command.js";
 import { useOfflineGuard } from "./pi-canary/harness.js";
 import { bornReference, rehearseFile, type RequestShape } from "./helpers/resume-rehearsal.js";
+import { eventsFromSession } from "./helpers/live-replay.js";
 import { HEAVY_TIMEOUT_MS } from "./helpers/suite-timeouts.js";
 
 useOfflineGuard();
@@ -415,6 +420,8 @@ describe("the pi the pane starts", () => {
       QCR_DEBUG_TASKS_DIR: spec.passes_dir,
       // the login is a borrowed copy: the login route offers no /login there
       QCR_LOGIN_OPEN: "none",
+      // the extension keeps the round's LiveEvent log under this round
+      QCR_DEBUG_LIVE_ROUND: "1",
     });
     // a round with no planned wave names no task dir
     expect(debugRoundEnv({}, specOf())["QCR_DEBUG_TASKS_DIR"]).toBeUndefined();
@@ -591,4 +598,114 @@ describe("the resume reads what the debug pi wrote", () => {
       expect(row.replayed).toBeGreaterThanOrEqual(4);
     },
   );
+});
+
+describe("the round's per-pass evidence", () => {
+  const PR = 5409;
+  const SESSION = readFileSync(
+    join(import.meta.dirname, "fixtures", "live-events", "pr-session.jsonl"),
+    "utf8",
+  );
+
+  /** A fake pi that keeps every handler an extension registers, to emit pi's events. */
+  const recordingPi = () => {
+    const handlers = new Map<string, Array<(event: unknown, ctx: unknown) => unknown>>();
+    const pi = {
+      registerCommand: () => {},
+      registerTool: () => {},
+      on: (name: string, handler: (event: unknown, ctx: unknown) => unknown) => {
+        handlers.set(name, [...(handlers.get(name) ?? []), handler]);
+        return () => {};
+      },
+      sendUserMessage: () => {},
+    } as unknown as ExtensionAPI;
+    const emit = (event: Record<string, unknown>): void => {
+      for (const h of handlers.get(String(event["type"])) ?? []) void h(event, {});
+    };
+    return { pi, emit };
+  };
+
+  // The daemon qualifies or refuses a round's post on the round-progress snapshot
+  // (src/requiredpasses.ts, read by src/postops.ts). A worker's session publishes it;
+  // the debug pane must too, or every debug round posts on evidence that reads unknown.
+  // MUTATION: drop the event feed from createDebugRound (extensions/debug-round.ts),
+  // or the publisher from runDebugRoundPane (src/debugroundpi.ts) — no snapshot is
+  // published and this fails.
+  it(
+    "publishes the round's round-progress while the pi runs, as a worker's session does",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      ownerAgent();
+      const root = join(dir, "root");
+      // the plan's task files, which the recorded launch_plan call resolves
+      const tasks = join(root, "state", `pr-${PR}-round-1-passes`, "tasks");
+      mkdirSync(tasks, { recursive: true });
+      for (const f of [
+        "01-pass-baseline--sol-high.md",
+        "02-pass-security--sol-high.md",
+        "03-pass-data-safety--sol-high.md",
+      ])
+        writeFileSync(join(tasks, f), "task");
+      const file = specFile({
+        pr: PR,
+        session: `debug-pr-${PR}`,
+        round_no: 2,
+        env: { ...specOf().env, QCR_PR: String(PR) },
+      });
+      let published: string | undefined;
+      const code = await runDebugRoundPane(file, {
+        env: { PATH: "/usr/bin" },
+        publishEveryMs: 10,
+        run: async (cmd) => {
+          // the pi loads the debug extension by path, from the env it was started on;
+          // the capability fd is the launcher's, which this test does not hold
+          const f = recordingPi();
+          activateDebugRound(f.pi, { ...cmd.env, QCR_IPC_CAP_FD: undefined }, cmd.cwd);
+          for (const { event } of eventsFromSession(SESSION, root)) f.emit(event);
+          // published while the pi still runs, not only once it is gone
+          const deadline = Date.now() + 3_000;
+          while (published === undefined && Date.now() < deadline) {
+            await new Promise((res) => setTimeout(res, 10));
+            const snap = readRoundProgress(root, PR);
+            if (snap?.parent_status === "settled") published = JSON.stringify(snap);
+          }
+          f.emit({ type: "session_shutdown" });
+          return 0;
+        },
+      });
+      expect(code).toBe(0);
+      expect(published).toBeDefined();
+      const snapshot = readRoundProgress(root, PR)!;
+      expect(snapshot).toMatchObject({
+        pr: PR,
+        session: `pr-${PR}`,
+        round_no: 2,
+        command_id: "cmd-5409-2",
+      });
+      // the passes, as the reference publisher recorded them from the same events
+      const golden = parseRoundProgress(
+        readFileSync(
+          join(import.meta.dirname, "fixtures", "live-events", "golden", "session.json"),
+          "utf8",
+        ),
+      )!;
+      const rows = (agents: typeof snapshot.agents) =>
+        agents.map((a) => [a.agent, a.phase, a.status, a.error ?? null]);
+      expect(rows(snapshot.agents)).toEqual(rows(golden.agents));
+      // and the check a post goes through reads it: a required pass that failed is missing
+      const plan = [
+        { lens: "pass-baseline", agent: "pass-baseline", tier: "standard", required: true },
+        { lens: "pass-data-safety", agent: "pass-data-safety", tier: "standard", required: true },
+      ] as unknown as PassPlanEntry[];
+      expect(requiredPassGap(plan, snapshot, 2)).toMatchObject({
+        state: "missing",
+        missing: [{ lens: "pass-data-safety", failed: 1 }],
+      });
+    },
+  );
+
+  it("keeps no log for a command with no round", () => {
+    const env = debugRoundEnv({}, specOf({ round_no: null }));
+    expect(env["QCR_DEBUG_LIVE_ROUND"]).toBeUndefined();
+  });
 });

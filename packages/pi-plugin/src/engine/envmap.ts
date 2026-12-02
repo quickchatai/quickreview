@@ -35,7 +35,7 @@ export const EXTENSION_ENV: Readonly<Record<string, ExtensionEnvEntry>> = {
   // ---- QCR_*: the session's identity and where it lives
   QCR_PR: {
     kind: "extension-config",
-    readers: ["ledger-pin.ts"],
+    readers: ["debug-round.ts", "ledger-pin.ts"],
     note: "the session's own PR number; absent outside a PR session",
   },
   QCR_PR_META: {
@@ -53,6 +53,7 @@ export const EXTENSION_ENV: Readonly<Record<string, ExtensionEnvEntry>> = {
     readers: [
       "bash-guard.ts",
       "cli/bash-guard-ambient.ts",
+      "debug-round.ts",
       "inject-bridge.ts",
       "ledger-pin.ts",
       "lens.ts",
@@ -150,6 +151,11 @@ export const EXTENSION_ENV: Readonly<Record<string, ExtensionEnvEntry>> = {
     kind: "extension-config",
     readers: ["debug-round.ts"],
     note: "where a bot debug round keeps its lens ledger and lens JSONLs",
+  },
+  QCR_DEBUG_LIVE_ROUND: {
+    kind: "extension-config",
+    readers: ["debug-round.ts"],
+    note: "a bot debug round's number: its main session's events go to the round's LiveEvent log, which the pane's entry projects into the round-progress snapshot",
   },
   QCR_DEBUG_BASH_ALLOWLIST: {
     kind: "extension-config",
