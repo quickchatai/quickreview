@@ -1553,6 +1553,25 @@ describe("the repository reads", () => {
     };
   };
 
+  // A caller whose deadline has passed has stopped waiting: not even the
+  // listing is started. MUTATION: drop the `late()` guard on the listing in
+  // securityFactsAt — the listing is issued, and this fails.
+  it("an expired deadline issues no read at all, the listing included (db85c1c6b647)", async () => {
+    let calls = 0;
+    const reader: RepoGitReader = {
+      listFiles: async () => (calls++, []),
+      readFile: async () => (calls++, null),
+    };
+    const facts = await securityFactsAt(
+      files,
+      reader,
+      { head: "H", base: "B" },
+      { deadline: 5, now: () => 10 },
+    );
+    expect(calls).toBe(0);
+    expect(facts.find((f) => f.check === "route-inventory")?.status).not.toBe("clear");
+  });
+
   it("the facts over git equal the facts over a synchronous reader of the same commits", async () => {
     const sync = computeSecurityFacts(files, {
       readHead: (p) => repo.head.get(p) ?? null,

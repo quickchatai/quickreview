@@ -253,14 +253,15 @@ export class SessionCommandSupervisor {
         // A round its verdict file ended is the session's own finished work:
         // the file is its last action, and its run settles moments later.
         // That tail is left alone for the finalize grace — killing it would
-        // cost a healthy conversation — unless the run already settled (the
-        // bridge died before its ack) or the round was settled from its
-        // receipt because no verdict came.
+        // cost a healthy conversation — unless the round was settled from its
+        // receipt because no verdict came. The model's turn settling does not
+        // end the tail: the worker compacts after it and its exit is the
+        // command's completion, so a settled snapshot alone is no reason to
+        // fence it; the grace bounds a worker that never finishes.
         if (
           command.status === "running" &&
           (round.status === "done" ||
             (round.status === "cancelled" && round.cancel_cause === "no_new_evidence")) &&
-          !settled &&
           this.inVerdictTail(round)
         )
           return;

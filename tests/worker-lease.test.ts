@@ -60,7 +60,7 @@ describe("parseStat", () => {
   it("reads the start time and group past a command name with spaces and parens", () => {
     const raw =
       "812 (node (worker) x) S 1 812 812 0 -1 4194560 100 0 0 0 5 1 0 0 20 0 11 0 987654 1 2";
-    expect(parseStat(raw)).toEqual({ state: "S", pgid: 812, start: "987654" });
+    expect(parseStat(raw)).toEqual({ state: "S", pgid: 812, sid: 812, start: "987654" });
   });
 
   it("reads the real /proc of this process", () => {
@@ -109,6 +109,28 @@ describe("judgeLease: a signal is sent only to what the lease really names", () 
       502: { start: "900", pgid: 500 }, // older than the leader: not its child
     });
     expect(judgeLease(lease(), m)).toEqual({ kind: "members", pids: [501] });
+  });
+
+  // A stranger that took the group number once the group emptied started after
+  // the leader too, but in a session of its own.
+  // MUTATION: drop the session test from the members filter in judgeLease — the
+  // stranger is named for a signal, and this fails.
+  it("does not name a later process of another session in a reused group number (d7ecb3077281)", () => {
+    const table = new Map([
+      [501, { start: "1100", pgid: 500, sid: 500 }], // the worker's own session
+      [900, { start: "1500", pgid: 500, sid: 77 }], // a stranger's group, same number
+    ]);
+    const m: ProcView = {
+      identity: () => undefined,
+      members: (pgid) =>
+        [...table]
+          .filter(([, p]) => p.pgid === pgid)
+          .map(([pid, p]) => ({ pid, start: p.start, sid: p.sid })),
+      bootId: () => BOOT,
+    };
+    expect(judgeLease(lease(), m)).toEqual({ kind: "members", pids: [501] });
+    table.delete(501);
+    expect(judgeLease(lease(), m).kind).toBe("dead");
   });
 
   it("is unstarted while the lease has no process", () => {
