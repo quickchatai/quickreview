@@ -610,6 +610,75 @@ repository and a directory inside the worktree, and shows that each of
 `GIT_NO_LAZY_FETCH` and `protocol.allow=never` alone keeps a partial clone's
 promisor from running. It is the regression test for these rules.
 
+## Round 22 — twenty scan findings against the command guard
+
+A scan of `bash-guard.ts` produced twenty findings; each below was reproduced
+by running the command (git 2.55, GNU sed 4.10, GNU findutils 4.11) before the
+fix, and the chains that cross the boundary are in the corpus as round 22.
+The rules they changed, now part of layer 2 and layer 3:
+
+- **A repository the pull request carries is not the daemon's.** A directory
+  holding `HEAD`, `objects/`, `refs/` and a `config` is a bare repository under
+  any name, and `git -C <dir> diff` ran the `diff.external` that config named.
+  `-C` stays allowed (the agents read with `git -C <worktree>`), so `checkGit`
+  walks from where git starts — the cwd, moved by every `-C` and every `cd`
+  to a word the guard can read — up to the first `.git`, and refuses a
+  bare-repository shape on the way. A `cd` or `-C` through an expansion makes
+  the start unknown, and git is refused from there.
+- **A display modifier authorises nothing behind it.** `git branch -v -D x`,
+  `-vv -m`, `--all -m a b`, `git remote -v add|set-url|rm` each wrote
+  (verified) because the first token was on the read list. `git branch` is now
+  refused for any delete/move/copy/force/upstream option, by any prefix git
+  accepts, and for a bare word without a list-mode option (`git branch -v x`
+  creates `x`); `git remote -v` must be followed by nothing, `show` or
+  `get-url`.
+- **git and gh are judged on the argv the shell builds.** The words come from
+  `shellWords` over the segment text, not from a whitespace split:
+  `git -C "x log" push` is verb `push`, not `log"`.
+- **`gh api` body flags are letters of the flag cluster only.** `-HAccept:…diff`
+  is a header; the `f` of its value is not `-f`.
+- **A program word with a slash is judged by its directory.** The allowlists
+  are keyed by basename, so `./cat`, `node_modules/.bin/rg` or `/tmp/x/git`
+  was the system's reader to the guard and a file the PR supplied to the shell.
+  Only `/bin`, `/sbin`, `/usr/bin`, `/usr/sbin` and `/usr/local/bin` may
+  qualify one.
+- **A substitution keeps its outer command.** The text after a closing `)` (or
+  closing backtick) continues the command it was inside, with `$__SUBST__`
+  standing where the substitution was (`splitShellSegments`): `cat $(x) file`
+  has a file operand, `$(echo ls) -la` is a command named by a substitution,
+  and `sed -n $(echo 'e cmd')` is a sed whose script the guard cannot read.
+  The consequence, stated: `sed … $(…)`, `rg … $(…)` and `find|sort|uniq … $(…)`
+  are refused ("spell it out").
+- **`xargs sed` needs an explicit `-e`.** Without one the first operand is the
+  script and xargs hands stdin's text in after the closing `--`
+  (`printf 'e touch /tmp/x\0README.md\0' | xargs -0 sed -n --` ran the command).
+- **`rg` is refused where an expansion can spell an option** (a word that starts
+  with, or is, an expansion): `--pre` and `--hostname-bin` run programs.
+  `--` ends the options for `rg` and `sort`, so a search for the literal text
+  `--pre` is allowed.
+- **`uniq`: a pattern or brace operand is refused** (bash expands it into the
+  input and the output operand), and a spaced input redirection (`uniq < in`)
+  is no operand.
+- **`sedWords` joins a backslash-newline inside double quotes**, as bash does
+  (`sort "-\⏎o"` is `-o`).
+- **sed regexes skip bracket expressions** (`s/[/]/e/` is a replacement of `e`,
+  as GNU sed reads it), for `s` and for addresses.
+- **`sed -i` is judged per pipeline stage**, not across the command
+  (`grep -i x config.toml | sed -n p` is no in-place edit).
+- **One protected path, one decision.** `protectedPathSpelling` folds `//`,
+  `/./` and `x/../` lexically before any shape is matched, so the export map
+  and every other protected path are refused under each equivalent spelling,
+  at both write boundaries. A redirection pattern is also tried against the
+  retired list's temp family by its literal prefix
+  (`possibleRetiredTempPattern`), not by one representative name.
+- **File tools.** The secret veto reads `find`'s `pattern` (a glob that selects
+  a name) and judges every spelling the tool would open — a `file://` URL
+  decoded, the `@` prefix dropped — not only the one it was given.
+
+The usage audit (`src/usage.ts`) shares the segment tokeniser, so it now sees a
+command's continuation after a substitution with its outer words; it imports no
+rule of the guard.
+
 ## The guarantees, stated so they can be falsified
 
 **G1 — the set of files git reads configuration from is fixed at spawn, small,
@@ -699,6 +768,13 @@ compiled `dist/` guard.
 - **G4's window starts at worktree preparation.** Anything planted BEFORE that
   — a hook, a config line — is baselined as legitimate and will never be
   reported. G4 says "unchanged during the round", not "clean".
+- **A `cd` the guard cannot read, and symlinks, defeat the bare-repository
+  walk.** `cd "$X" && git log` is refused (git has no known start), but a
+  bare-repository shape reached through a symlink the PR commits, or a `cd` in a
+  subshell that leaks forward, is judged by the lexical path the guard read. The
+  config-scope pin does not cover the repo scope, so the true floor for a
+  PR-carried repository is `safe.bareRepository=explicit` in the pi home's
+  `.gitconfig`, a deploy change this map does not make.
 - **The write veto is not a sandbox.** The session runs as the same uid as the
   daemon. Nothing here revokes filesystem permission; every layer above is a
   refusal or a detection.
