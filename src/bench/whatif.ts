@@ -46,6 +46,7 @@ import {
   entryDisposition,
   findingRecordKey,
   recordSide,
+  recordString,
 } from "@quickchatai/pi-quickreview/src/findingkey.js";
 import { DOUBT_WORDS } from "@quickchatai/pi-quickreview/src/doubtwords.js";
 import { canonicalLensIds } from "@quickchatai/pi-quickreview/src/lensids.js";
@@ -362,10 +363,7 @@ export function parseFindingsRecord(raw: unknown): RecordFinding[] {
   const out: RecordFinding[] = [];
   rows.forEach((row, i) => {
     const r = (typeof row === "object" && row !== null ? row : {}) as Record<string, unknown>;
-    const str = (k: string): string | undefined => {
-      const v = r[k];
-      return typeof v === "string" && v.trim() ? v.trim() : undefined;
-    };
+    const str = (k: string): string | undefined => recordString(r[k]) ?? undefined;
     // `name` is the production reader's older spelling of `lens`.
     const lensRaw = Array.isArray(r["lens"])
       ? (r["lens"] as unknown[]).filter((x): x is string => typeof x === "string").join(",")

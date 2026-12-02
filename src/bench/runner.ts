@@ -42,6 +42,7 @@ import {
   boundBody,
   renderFollowUpOneShotPrompts,
   renderOneShotPrompts,
+  type FollowUpReport,
   type OneShotPrompts,
 } from "@quickchatai/pi-quickreview/src/engine/prompts.js";
 import { renderBenchOutputs } from "@quickchatai/pi-quickreview/src/engine/render.js";
@@ -594,6 +595,21 @@ export async function changedFiles(tree: string, meta: PrefetchMeta): Promise<Pr
   return filesFromGitDiff(nameStatus, numstat, patches);
 }
 
+/** The review target a case runs as: the one place PrefetchMeta maps onto it. */
+function benchTarget(c: BenchCase, meta: PrefetchMeta, withFallbackTitle = false) {
+  return {
+    repo: c.repo,
+    number: c.pr,
+    title: meta.title,
+    body: meta.body,
+    headSha: c.head_commit,
+    baseRef: meta.base_ref,
+    baseSha: meta.base_commit,
+    mergeBase: meta.merge_base,
+    ...(withFallbackTitle ? { fallbackTitle: `AACR-Bench ${c.repo}#${c.pr}` } : {}),
+  };
+}
+
 /** The round order + system prompt this case runs — production renderers. */
 export function renderCasePrompts(args: {
   root: string;
@@ -620,17 +636,7 @@ export function renderCasePrompts(args: {
     profileLookup: homeProfileLookup(),
     cfg: args.cfg,
     ecosystem: args.ecosystem,
-    target: {
-      repo: c.repo,
-      number: c.pr,
-      title: meta.title,
-      body: meta.body,
-      headSha: c.head_commit,
-      baseRef: meta.base_ref,
-      baseSha: meta.base_commit,
-      mergeBase: meta.merge_base,
-      fallbackTitle: `AACR-Bench ${c.repo}#${c.pr}`,
-    },
+    target: benchTarget(c, meta, true),
     tree: args.tree,
     caseDir: args.caseDir,
     files: args.files,
@@ -648,19 +654,7 @@ export interface CasePrompts extends OneShotPrompts {
 }
 
 /** What a follow-up case ran as (CaseSummary.follow_up). */
-export interface CaseFollowUp {
-  round_no: number;
-  review_no: number;
-  /** `delta`: the follow-up round; `full`: a full re-review. */
-  scope: "delta" | "full";
-  /** Why the round runs in full (dispatch's `followup_full_round` reasons). */
-  reason?: string;
-  detail?: Record<string, unknown>;
-  delta_lines?: number;
-  delta_files?: number;
-  conflicted?: string[];
-  sweep_owed?: boolean;
-  prior_findings: number;
+export interface CaseFollowUp extends FollowUpReport {
   /** What the session reported: each executed pass's phase, and
    * the sweep — its claim and the status production's `sweepStatusOf` gives
    * it (an APPROVE with the sweep owed and not `ran` is what production flags
@@ -738,17 +732,7 @@ function renderFollowUpPrompts(args: Parameters<typeof renderCasePrompts>[0]): C
     ...(args.readFile ? { readFile: args.readFile } : {}),
     cfg: args.cfg,
     ecosystem: args.ecosystem,
-    target: {
-      repo: c.repo,
-      number: c.pr,
-      title: meta.title,
-      body: meta.body,
-      headSha: c.head_commit,
-      baseRef: meta.base_ref,
-      baseSha: meta.base_commit,
-      mergeBase: meta.merge_base,
-      fallbackTitle: `AACR-Bench ${c.repo}#${c.pr}`,
-    },
+    target: benchTarget(c, meta, true),
     tree: args.tree,
     caseDir: args.caseDir,
     files: args.files,
@@ -966,16 +950,7 @@ export async function reviewCase(
       agentDir: o.agentDir,
       tree,
       files,
-      target: {
-        repo: c.repo,
-        number: c.pr,
-        title: meta.title,
-        body: meta.body,
-        headSha: c.head_commit,
-        baseRef: meta.base_ref,
-        baseSha: meta.base_commit,
-        mergeBase: meta.merge_base,
-      },
+      target: benchTarget(c, meta),
       outDir: caseDir,
       cfg: ctx.cfg,
       ecosystem: ctx.ecosystem,
