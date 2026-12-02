@@ -131,7 +131,7 @@ export async function liveTreeRefusal(
   const target = await realish(to);
   // The most specific tree first, so the refusal names it; the root last.
   // Each where the daemon keeps it (src/homes.ts): a package-manager install
-  // keeps them in the state home, the drop-box and archive inside its state.
+  // keeps them in its daemon home, the drop-box and archive inside its state.
   const trees: Array<[string, string]> = [
     ["the pi sessions root", sessionsRoot],
     ["the wake drop-box root", dirname(injectDirOf(root, 0))],

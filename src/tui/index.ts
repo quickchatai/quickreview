@@ -128,7 +128,7 @@ troubleshooting:
 
 /** The first-launch key map's marker: in the operator state dir
  * (src/homes.ts `operatorStateDir`) — `<root>/state` for a checkout and the
- * image, the state home for an installed package, never inside a package a
+ * image, the daemon home for an installed package, never inside a package a
  * root-owned prefix refuses to write and an update replaces. */
 export function tuiHelpMarker(
   root: string = sandboxRoot(),
@@ -142,10 +142,12 @@ export function tuiHelpMarker(
  * ceremony journal and run logs, the evidence sweep's progress, the
  * companion's rollover and alert-policy files: the operator state dir, as
  * for the key-map marker (`tuiHelpMarker`). `<root>/state` for a checkout
- * and the image, where it always was; the state home for an installed
+ * and the image, where it always was; the daemon home for an installed
  * package, never inside a package that a root-owned prefix refuses to write
  * and an update replaces (which is also why nothing written there before can
  * be read back: the update that brings this code replaced that directory).
+ * Only the TUI reads them, on the host, so no container need reach them, and
+ * none does: they are never in the state home the companion mounts.
  *
  * The onboarding wizard's first-run marker is the wizard's, not the TUI's:
  * it is read where the wizard writes it (src/onboard/engine.ts

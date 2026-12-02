@@ -74,7 +74,7 @@ import { buildPassPlan } from "./dispatch.js";
 import { ecosystemFor, type Ecosystem } from "@quickchatai/pi-quickreview/src/ecosystem.js";
 import type { HeuristicsExtension } from "@quickchatai/pi-quickreview/src/heuristics.js";
 import { homeProfileLookup } from "./install.js";
-import { operatorDir, operatorReportsDir } from "./homes.js";
+import { baseCloneDir, operatorDir, operatorReportsDir } from "./homes.js";
 import { findCiLinters, type CiLinter } from "@quickchatai/pi-quickreview/src/lintconfig.js";
 import {
   loadProfileEcosystem,
@@ -153,9 +153,9 @@ export interface ScratchReplayOptions {
   /** Where the replay's trees, prompts and findings live. */
   scratchRoot: string;
   io: ReplayIo;
-  /** The base clone the worktrees hang off. Defaults to
-   * `<sandboxRoot>/<githubCloneDir(cfg.github)>`, the same clone
-   * `worktrees.ts` maintains. */
+  /** The base clone the worktrees hang off. Defaults to the same clone
+   * `worktrees.ts` maintains: `<sandboxRoot>/<githubCloneDir(cfg.github)>`, or
+   * where a package-manager install keeps it (src/homes.ts `baseCloneDir`). */
   baseClone?: string;
   /** The branch PRs of this era targeted, for the diff base. Defaults to
    * `[github] base_branch`. */
@@ -186,7 +186,7 @@ const DEFAULTS = {
  * silently move the tree under a live lens pass — so the scratch root may be
  * neither the sandbox root itself nor anything under `wt/`: the one under the
  * root, nor the one the daemon really keeps, which for a package-manager
- * install is in the state home (src/homes.ts `operatorDir`).
+ * install is in its daemon home (src/homes.ts `operatorDir`).
  */
 export function assertScratchIsolation(scratchRoot: string, sandboxRoot: string): void {
   const scratch = resolve(scratchRoot);
@@ -363,7 +363,7 @@ export class ScratchReplay {
       // Both derive from [github] — the clone dir from the repo slug
       // (githubCloneDir), the branch from base_branch — so the replay reads
       // the same clone worktrees.ts maintains, whatever the repo is called.
-      baseClone: opts.baseClone ?? join(opts.sandboxRoot, githubCloneDir(opts.cfg.github)),
+      baseClone: opts.baseClone ?? baseCloneDir(opts.sandboxRoot, githubCloneDir(opts.cfg.github)),
       baseBranch: opts.baseBranch ?? opts.cfg.github.base_branch,
       model: opts.model ?? opts.cfg.models.model,
       timeoutMs: opts.timeoutMs ?? DEFAULTS.timeoutMs,
@@ -615,8 +615,9 @@ export class ScratchReplay {
  *
  * `PiSessionManager` is rooted at the SCRATCH root so the session's cwd, inject
  * dir, prompts and session JSONLs are all scratch — but `piHome` stays the real
- * one, because that volume is where the model login lives and a replay must
- * not cost the login.
+ * one (src/homes.ts `operatorDir`, where the daemon's sessions have it),
+ * because that volume is where the model login lives and a replay must not
+ * cost the login.
  */
 export async function nodeReplayIo(opts: {
   cfg: Config;
@@ -697,7 +698,7 @@ export async function nodeReplayIo(opts: {
   const mgr = new ReplaySessionManager({
     cfg: opts.cfg,
     root: opts.scratchRoot,
-    piHome: join(opts.sandboxRoot, "pihome"),
+    piHome: operatorDir(opts.sandboxRoot, "pihome"),
     tmux: new Tmux({ exec: run }),
   });
   return {

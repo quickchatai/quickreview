@@ -1,8 +1,8 @@
 // The homes the CLI resolves for an install: the review core's locator
 // (packages/pi-plugin/src/homes.ts), over this process's environment and the
 // OS's idea of the user's home when `HOME` is unset. The install locator
-// (src/install.ts) re-exports all of it and keeps the migrate and
-// operator-only parts.
+// (src/install.ts) re-exports all of it and keeps migrate, the operator's
+// credentials and the companion's dirs in the operator state home.
 //
 // Two homes, split by kind:
 //   config home  $XDG_CONFIG_HOME/qcr/<install>/  config.toml, profiles/, secrets/,
@@ -13,12 +13,16 @@
 // and one data home per user, $XDG_DATA_HOME/qcr/, for what the App hands the
 // user's other tools: the host plugins `qcr plugin` renders (src/plugincli.ts).
 //
+// Beside them, the operator state home $XDG_STATE_HOME/qcr-operator/<install>/
+// holds what belongs in neither: no container mounts it whole. A
+// package-manager install's daemon lives in it, in `daemon/` (`daemonHome`).
+//
 // `<install>` is `$QCR_INSTALL`, default `default`. `$QCR_CONFIG` overrides
 // the config FILE outright (not the home). Every locator takes the env as a
 // parameter (default `process.env`), so tests drive it with temp XDG homes.
 import { lstatSync, mkdirSync, readlinkSync, realpathSync, symlinkSync, type Stats } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import * as core from "@quickchatai/pi-quickreview/src/homes.js";
 import type {
   InstallEnv,
@@ -112,21 +116,54 @@ export function dataHome(env: InstallEnv & { XDG_DATA_HOME?: string } = process.
   return join(core.xdgBase(env.XDG_DATA_HOME, withHome(env), join(".local", "share")), "qcr");
 }
 
+/** `$XDG_STATE_HOME/qcr-operator/<install>` — operator-side runtime state
+ * that belongs in neither home: not the state home (the companion and the
+ * scan sandbox mount it read-write) and not the config home (shipped to the
+ * VM). No container mounts it whole: a container is given named dirs of it
+ * (the companion's read-only token and config mirror, the scan's config
+ * mirror, the host wrapper's companion channels), and nothing else. */
+export function operatorStateHome(env: InstallEnv = process.env): string {
+  return join(
+    xdgBase(env.XDG_STATE_HOME, env, join(".local", "state")),
+    "qcr-operator",
+    installName(env),
+  );
+}
+
+/**
+ * A package-manager install's daemon home, `<operator state home>/daemon`
+ * (`$XDG_STATE_HOME/qcr-operator/<install>/daemon`): the daemon's state and
+ * runtime dirs (`operatorStateDir`, `operatorDir`), the sessions' pi home with
+ * the reviewer's model login in it, and the base clone (`baseCloneDir`). Never
+ * the state home, nor inside it: the companion and the scan sandbox, whose
+ * models' tools reach whatever they mount, mount that read-write, and a model
+ * must never read the login nor write what the daemon trusts. The operator
+ * state home is a sibling tree no container mounts whole, and none of the
+ * dirs of it that one does mount holds this one. Not under the data home
+ * either: that is one per user, not per install, and its `evidence/` is the
+ * companion's default evidence mount. Ignores `QCR_STATE_HOME`, as the
+ * operator state home does: that names the state home a container is given.
+ */
+export function daemonHome(env: InstallEnv = process.env): string {
+  return join(operatorStateHome(env), "daemon");
+}
+
 /**
  * Where the daemon's state lives, and the one directory every reader of it
  * opens: `state.db`, `status.json`, the record-only gate's `dryrun/`, and
  * the operator verbs, the TUI and `qcr compare` beside them. A checkout and
  * the release image keep it at `<root>/state`. An app installed by a package
- * manager keeps it in the state home instead, never inside the package: a
- * root-owned global prefix refuses the write, and an update replaces the
- * package directory with everything in it. A daemon run from such an install
- * reaches it through the link `placeDaemonState` makes.
+ * manager keeps it in its daemon home instead (`daemonHome`), never inside
+ * the package, where a root-owned global prefix refuses the write and an
+ * update replaces the package directory with everything in it, and never in
+ * the state home, which model-facing containers mount. A daemon run from such
+ * an install reaches it through the link `placeDaemonState` makes.
  */
 export function operatorStateDir(
   root: string,
   env: InstallEnv & { readonly QCR_IMAGE_TOOL_UID?: string } = process.env,
 ): string {
-  return packageInstall(root, env) ? stateHome(env) : join(root, "state");
+  return packageInstall(root, env) ? daemonHome(env) : join(root, "state");
 }
 
 /** Is the app at `root` installed by a package manager (global or local)? */
@@ -142,22 +179,38 @@ function packageInstall(
  * The app root's other runtime dirs, beside `state/`, that the daemon's
  * modules and its sessions address as `<root>/<name>`: the verdict drop-box
  * and the end-of-day digests (sessions write them relative to their cwd, the
- * app root), the closed-PR archive, and the PR worktrees (a round order names
- * `wt/pr-<n>` relative to it). `placeDaemonState` links each. The wake
- * drop-boxes are not among them: no session addresses them by a relative
- * path, and the modules that build one open it by the rule (`operatorDir`).
+ * app root), the closed-PR archive, the PR worktrees (a round order names
+ * `wt/pr-<n>` relative to it), and the command channel (sessions write
+ * `commands/<file>` and read `commands/results/` relative to it).
+ * `placeDaemonState` links each. The wake drop-boxes, the sessions' pi home
+ * and the base clone are not among them: no session addresses them by a
+ * relative path (a session's HOME is the pi home's full path, and a
+ * worktree's `.git` names the clone's), and the modules that build them open
+ * them by the rule (`operatorDir`, `baseCloneDir`).
  */
-export const DAEMON_RUNTIME_DIRS = ["verdict", "digest", "archive", "wt"] as const;
+export const DAEMON_RUNTIME_DIRS = ["verdict", "digest", "archive", "wt", "commands"] as const;
+
+/**
+ * A runtime dir's name in the daemon home, where its name under the root is
+ * already taken there. The daemon home is the daemon's state dir too, whose
+ * own `commands/` holds the answer worker's results (`state/commands/<id>/`),
+ * so the daemon's command channel, which its sessions write, is
+ * `daemon-commands/` there. No write boundary matches the command channel by
+ * its name.
+ */
+const DAEMON_HOME_NAMES: Readonly<Record<string, string>> = { commands: "daemon-commands" };
 
 /**
  * Where one of the daemon's top-level runtime dirs lives, by the rule that
  * places its state (`operatorStateDir`): `<root>/<name>` for a checkout and
- * the image; `<name>` in the state home for a package-manager install, never
- * inside the package, which an update replaces with everything in it. Each
- * keeps its name, so a write boundary that matches a dir by its name (the
- * wake drop-boxes, bash-guard `isDeliverySurface`) matches its real path too.
- * A daemon run from such an install reaches the `DAEMON_RUNTIME_DIRS` through
- * the links `placeDaemonState` makes as well; every other reader opens them
+ * the image; `<name>` in the daemon home for a package-manager install, never
+ * inside the package, which an update replaces with everything in it, and
+ * never in the state home. Each keeps its name there (but `commands`,
+ * `DAEMON_HOME_NAMES`), so a write boundary that matches a dir by its name
+ * (the wake drop-boxes, bash-guard `isDeliverySurface`) matches its real path
+ * too. A daemon run from such an install reaches the `DAEMON_RUNTIME_DIRS`
+ * through the links `placeDaemonState` makes as well; every other reader
+ * opens them here, and the sessions' pi home (`pihome`) is only ever opened
  * here.
  */
 export function operatorDir(
@@ -165,7 +218,30 @@ export function operatorDir(
   name: string,
   env: InstallEnv & { readonly QCR_IMAGE_TOOL_UID?: string } = process.env,
 ): string {
-  return packageInstall(root, env) ? join(stateHome(env), name) : join(root, name);
+  return packageInstall(root, env)
+    ? join(daemonHome(env), DAEMON_HOME_NAMES[name] ?? name)
+    : join(root, name);
+}
+
+/**
+ * Where the daemon's base clone of the reviewed repository lives, by the same
+ * rule: `<root>/<cloneDir>` for a checkout and the image (the compose file
+ * mounts it there), and `clones/<cloneDir>` in the daemon home for a
+ * package-manager install, never inside the package. In a directory of its
+ * own there, because the clone is named after the repository: one named like
+ * a dir the daemon home already holds (`wt`, `verdict`, `commands`, …) would
+ * otherwise take that dir. The worktree manager clones here, and the
+ * round-integrity check (src/execboundary.ts `roundIntegrityOpts`) watches the
+ * git config it reads here.
+ */
+export function baseCloneDir(
+  root: string,
+  cloneDir: string,
+  env: InstallEnv & { readonly QCR_IMAGE_TOOL_UID?: string } = process.env,
+): string {
+  return packageInstall(root, env)
+    ? join(daemonHome(env), "clones", cloneDir)
+    : join(root, cloneDir);
 }
 
 const errCode = (e: unknown): string =>
@@ -175,16 +251,18 @@ const errCode = (e: unknown): string =>
  * Put the daemon's state where every reader opens it (`operatorStateDir`),
  * and its runtime dirs where theirs do (`operatorDir`), and return the state
  * directory. A checkout and the image keep `<root>/state` and the rest,
- * untouched here. A package-manager install keeps them in the state home;
- * but its sessions write `state/…`, `verdict/…` and `digest/…` and read
- * `wt/…` relative to their cwd, the app root (the frozen prompts name those
- * paths), and the daemon's own modules address each as `<root>/<name>` too,
- * so each `<root>/<name>` is made a link to its dir in the state home: one
- * directory under both names. An update replaces the package directory and
- * the links with it, never what they lead to; the next boot links them
- * again. Refused, never worked around and nothing moved: a `<root>/<name>`
- * that is a directory (what a daemon wrote inside the package before), a
- * link to anywhere else, or a package directory the daemon may not write.
+ * untouched here. A package-manager install keeps them in its daemon home
+ * (`daemonHome`); but its sessions write `state/…`, `verdict/…`, `digest/…`
+ * and `commands/…` and read `wt/…` relative to their cwd, the app root (the
+ * frozen prompts name those paths), and the daemon's own modules address each
+ * as `<root>/<name>` too, so each `<root>/<name>` is made a link to its dir in
+ * the daemon home: one directory under both names. An update replaces the
+ * package directory and the links with it, never what they lead to; the next
+ * boot links them again. Refused, never worked around and nothing moved: what
+ * an earlier build left in the state home (`earlierLayoutRefusal`), a
+ * `<root>/<name>` that is a directory (what a daemon wrote inside the package
+ * before), a link to anywhere else, or a package directory the daemon may not
+ * write.
  */
 export function placeDaemonState(
   root: string,
@@ -192,9 +270,88 @@ export function placeDaemonState(
 ): string {
   const dir = operatorStateDir(root, env);
   if (dir === join(root, "state")) return dir;
+  const earlier = earlierLayoutRefusal(root, env);
+  if (earlier !== null) throw new DaemonStateRefusal(earlier);
   linkIntoPackage(root, "state", dir);
   for (const name of DAEMON_RUNTIME_DIRS) linkIntoPackage(root, name, operatorDir(root, name, env));
   return dir;
+}
+
+/** Does anything (a dangling link too) sit at `path`? */
+function present(path: string): boolean {
+  try {
+    lstatSync(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The one line a package-manager install's daemon refuses to start with while
+ * the state home holds what an earlier build of it kept there, or null. That
+ * build put the daemon's state in the state home itself (`state.db`,
+ * `status.json`, `dryrun/`) and its runtime dirs beside it, under the names
+ * they keep in the daemon home, and linked `<root>/state` and the
+ * `DAEMON_RUNTIME_DIRS` there. The companion and the scan sandbox mount the
+ * state home read-write, so the daemon never starts over them, and nothing is
+ * moved for the operator: the line names each, where it goes, and each such
+ * link to remove (a link is named here, never left to `linkIntoPackage`,
+ * whose answer to a link elsewhere is to move what it leads to, here the
+ * state home itself). The state home's own dirs (the companion's `commands/`,
+ * the scan's) are not among them. Nor are two of that build's: `digest/`,
+ * which the companion's end-of-day sweep writes in the state home too, so it
+ * cannot tell that a daemon ran there; and the wake drop-boxes, which only
+ * the daemon reads, in its own home now, so a wake left queued there is never
+ * delivered. Neither holds a credential or a record the daemon trusts, and a
+ * build that ran made its state and its pi home besides, which this line
+ * names.
+ */
+function earlierLayoutRefusal(
+  root: string,
+  env: InstallEnv & { readonly QCR_IMAGE_TOOL_UID?: string },
+): string | null {
+  const home = stateHome(env);
+  const at = (name: string): string => join(home, DAEMON_HOME_NAMES[name] ?? name);
+  const kept = [
+    "state.db",
+    "status.json",
+    "dryrun",
+    "verdict",
+    "archive",
+    "wt",
+    "commands",
+    "pihome",
+    "clones",
+  ].filter((name) => present(at(name)));
+  const linked: Array<[string, string]> = [
+    ["state", home],
+    ...DAEMON_RUNTIME_DIRS.map((name): [string, string] => [name, at(name)]),
+  ];
+  const links = linked
+    .map(([name, old]) => [join(root, name), old] as const)
+    .filter(([link, old]) => {
+      try {
+        return resolve(dirname(link), readlinkSync(link)) === old;
+      } catch {
+        return false;
+      }
+    })
+    .map(([link]) => link);
+  if (kept.length === 0 && links.length === 0) return null;
+  const named = kept.map((name) => {
+    const real = basename(at(name));
+    return lstatSync(at(name)).isDirectory() ? `${real}/` : real;
+  });
+  const steps = [
+    ...(named.length > 0 ? [`move ${named.join(", ")} from ${home} into ${daemonHome(env)}`] : []),
+    ...(links.length > 0 ? [`remove the links ${links.join(", ")}`] : []),
+  ];
+  return (
+    `an earlier build of this install kept the daemon's files in the state home ${home}, ` +
+    `which the companion and the scan sandbox mount read-write; this install keeps them in ` +
+    `${daemonHome(env)} — ${steps.join(", and ")}, then start again`
+  );
 }
 
 /** Make `<root>/<name>` a link to `dir` (made first), or find it one already;

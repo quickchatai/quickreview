@@ -19,6 +19,7 @@ import { parseConfig, type Config, type SecretReader } from "../src/config.js";
 import { createDaemon, type DaemonAdapter } from "../src/daemon.js";
 import { CommandWatcher, type CommandDeps } from "../src/commands.js";
 import { StateStore } from "../src/state.js";
+import { daemonHome } from "../src/homes.js";
 import { OriginStore } from "../src/slack/origin.js";
 import type { SlackInboundHandler, SlackTransport } from "../src/slack/types.js";
 import {
@@ -335,6 +336,49 @@ describe("slack on — the two command watchers", () => {
     expect(opts.dir).toBe(join(dir, "commands", "operator"));
     expect(opts.tier.dir).toBe("local");
     expect(opts.deps.slackReply).toBe(runtime.slackReply);
+  });
+
+  // A package-manager install keeps the daemon's command channel in its
+  // daemon home (src/homes.ts operatorDir), where <root>/commands links: the
+  // watchers serve it there, and never the state home's own commands/, which
+  // is the companion's channel.
+  // MUTATION: serve join(root, "commands", …) in startSlack or either
+  // builder again — this fails.
+  it("in a package-manager install, serves the daemon's channel in the daemon home", async () => {
+    const pkg = join(dir, "prefix", "lib", "node_modules", "@quickchatai", "quickreview");
+    vi.stubEnv("QCR_STATE_HOME", join(dir, "state-home"));
+    vi.stubEnv("XDG_STATE_HOME", join(dir, "xdg-state"));
+    const home = daemonHome();
+    try {
+      const dirOf = (w: unknown): string => (w as { opts: { dir: string } }).opts.dir;
+      const channel = join(home, "daemon-commands");
+      const local = buildLocalCommandWatcher({
+        root: pkg,
+        deps: noopCommandDeps,
+        store,
+        slack: runtime,
+        log: () => {},
+      });
+      const operator = buildOperatorCommandWatcher({
+        root: pkg,
+        deps: noopCommandDeps,
+        store,
+        slack: runtime,
+        log: () => {},
+      });
+      operator.stop();
+      expect(dirOf(local)).toBe(channel);
+      expect(dirOf(operator)).toBe(join(channel, "operator"));
+      const installed = (await startSlack(wiring({ root: pkg })))!;
+      try {
+        expect(dirOf(installed.commands)).toBe(join(channel, "slack"));
+      } finally {
+        await installed.stop("test");
+      }
+      expect(existsSync(join(pkg, "commands"))).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("subscribes to the socket — the only inbound transport", () => {

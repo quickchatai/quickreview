@@ -51,6 +51,7 @@ import {
 import type { DaemonSnapshot } from "./daemonstatus.js";
 import {
   known,
+  sameRepo,
   unknown,
   type Known,
   type LiveLens,
@@ -231,10 +232,6 @@ export function parseStillOpen(list: unknown): ReviewFinding[] {
     ];
   });
 }
-
-/** Do two spellings name one repository? GitHub names one in any case. */
-const sameRepo = (a: string | undefined, b: string): boolean =>
-  a !== undefined && a.toLowerCase() === b.toLowerCase();
 
 /** The PR a run reviews, from its target label (`PR owner/name#12`). */
 export function prOfTarget(target: string | undefined): { repo: string; pr: number } | null {

@@ -61,6 +61,7 @@ export function readCandidates(raw: unknown): {
       id,
       path: str(o.path),
       line,
+      side: str(o.side),
       title: str(o.title),
       body: str(o.body),
       lens: str(o.lens),
@@ -83,7 +84,7 @@ function safeParse(s: string, problems: string[]): unknown {
 export const CLUSTER_TOOL: QcrTool = {
   name: "cluster_findings",
   label: "Cluster findings",
-  description: `Group this round's candidate findings before pass-validate: candidates in the same file within ${CLOSE_LINES} lines, naming a shared identifier, or with the same fix target form one group. Returns the groups to paste verbatim into the validate task string under CANDIDATE GROUPS.`,
+  description: `Group this round's candidate findings before pass-validate: candidates in the same file within ${CLOSE_LINES} lines on the same side of the diff, naming a shared identifier, or with the same fix target form one group. Returns the groups to paste verbatim into the validate task string under CANDIDATE GROUPS.`,
   parameters: {
     type: "object",
     properties: {
@@ -96,6 +97,10 @@ export const CLUSTER_TOOL: QcrTool = {
             id: { type: "string" },
             path: { type: "string" },
             line: { type: "number" },
+            side: {
+              type: "string",
+              description: "RIGHT (the default) or LEFT, as the lens gave it.",
+            },
             title: { type: "string" },
             body: { type: "string" },
             lens: { type: "string" },

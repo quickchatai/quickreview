@@ -8,6 +8,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import type { ChecklistDeps } from "../src/checklist.js";
 import { cmdChecklist } from "../src/cliops.js";
 import type { Config } from "../src/config.js";
+import { daemonHome } from "../src/homes.js";
 import { StateStore } from "../src/state.js";
 import type { ProductionParts } from "../src/wire.js";
 
@@ -67,16 +68,17 @@ function queuedPr(path: string, pr: number): void {
 }
 
 // `qcr install where` advertises the operator verbs' state database — the
-// state home for a package-manager install. The checklist opened
+// daemon home for a package-manager install. The checklist opened
 // `<root>/state/state.db` inside the package instead.
 // MUTATION: open `join(root, "state", "state.db")` in cmdChecklist again — this fails.
 it("in a package-manager install, opens the state database the operator verbs advertise", async () => {
   tmp = mkdtempSync(join(tmpdir(), "qcr-checklist-installed-"));
   const pkg = join(tmp, "prefix", "lib", "node_modules", "@quickchatai", "quickreview");
-  const home = join(tmp, "state-home");
   mkdirSync(join(pkg, "state"), { recursive: true });
+  vi.stubEnv("QCR_STATE_HOME", join(tmp, "state-home"));
+  vi.stubEnv("XDG_STATE_HOME", join(tmp, "xdg-state"));
+  const home = daemonHome();
   mkdirSync(home, { recursive: true });
-  vi.stubEnv("QCR_STATE_HOME", home);
   queuedPr(join(home, "state.db"), 4711);
   fixture.root = pkg;
   fixture.cfg = baseCfg;

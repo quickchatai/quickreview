@@ -13,6 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cmdCompare } from "../src/cliops.js";
+import { daemonHome } from "../src/homes.js";
 
 const fixture = vi.hoisted(() => ({
   root: "",
@@ -403,15 +404,16 @@ it.each([
 
 // A package-manager install's tree is read-only under a root-owned prefix and
 // replaced by an update: `qcr compare` reads the dry-run records and writes
-// its reports where the other operator verbs keep their state (the state
+// its reports where the other operator verbs keep their state (the daemon
 // home), as `qcr regression` does — never inside the package.
 // MUTATION: put `outDir: join(root, "reports")` back in cmdCompare — this fails.
-it("in a package-manager install, reads and writes under the state home, never the package", async () => {
+it("in a package-manager install, reads and writes under the daemon home, never the package", async () => {
   fixture.root = mkdtempSync(join(tmpdir(), "qcr-compare-installed-"));
   const pkg = join(fixture.root, "prefix", "lib", "node_modules", "@quickchatai", "quickreview");
-  const home = join(fixture.root, "state-home");
   mkdirSync(pkg, { recursive: true });
-  vi.stubEnv("QCR_STATE_HOME", home);
+  vi.stubEnv("QCR_STATE_HOME", join(fixture.root, "state-home"));
+  vi.stubEnv("XDG_STATE_HOME", join(fixture.root, "xdg-state"));
+  const home = daemonHome();
   vi.spyOn(console, "log").mockImplementation(() => {});
   // The old flow's baseline: with none, gate (a) is unknown, never a pass.
   fixture.reviews = [

@@ -24,6 +24,7 @@ import type { PostingRule } from "@quickchatai/pi-quickreview/src/plugin/setting
 import {
   PENDING,
   known,
+  sameRepo,
   unknown,
   type AutoReviewStatus,
   type HomeAdapters,
@@ -1028,15 +1029,17 @@ export class HomeModel {
    * asked about a run that ended while the home was closed. Another
    * repository's runs go on, out of this one's view: none of them is shown,
    * stopped or asked about under it. A registry that could not be read is
-   * read again on the next refresh. */
+   * read again on the next refresh. A repository is one in any spelling
+   * (`sameRepo`): a run started as `--repo Acme/Widgets` is this
+   * `acme/widgets` home's, as the registry lists it. */
   private async attach(repo: string): Promise<void> {
     if (this.attachedTo === repo) return;
-    for (const [pr, run] of this.runs) if (run.repo !== repo) this.runs.delete(pr);
+    for (const [pr, run] of this.runs) if (!sameRepo(run.repo, repo)) this.runs.delete(pr);
     const r = await safe(() => this.o.adapters.reviews.runs(repo));
     if (r.kind === "unknown" || this.disposed) return;
     this.attachedTo = repo;
     const latest = new Map<number, ReviewRunStatus>();
-    for (const s of r.value) if (s.pr !== null && s.repo === repo) latest.set(s.pr, s);
+    for (const s of r.value) if (s.pr !== null && sameRepo(s.repo, repo)) latest.set(s.pr, s);
     for (const [pr, s] of latest) {
       if (this.runs.has(pr)) continue;
       const run = attachedRun(repo, s);

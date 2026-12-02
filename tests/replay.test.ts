@@ -18,7 +18,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, mkdirSync, writeFileSync
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { dirname, join, relative, resolve } from "node:path";
-import { parseConfig, type Config } from "../src/config.js";
+import { githubCloneDir, parseConfig, type Config } from "../src/config.js";
 import { buildPassPlan } from "../src/dispatch.js";
 import { coreExtensionPath } from "../src/coreext.js";
 import { DJANGO_ECOSYSTEM, NONE_ECOSYSTEM } from "@quickchatai/pi-quickreview/src/ecosystem.js";
@@ -30,6 +30,7 @@ import {
   type RegressionCase,
   type SandboxFinding,
 } from "../src/regression.js";
+import { daemonHome } from "../src/homes.js";
 import { isSandboxSession, prOfSession } from "../src/sessions.js";
 import { DAEMON_GIT_PINS } from "../src/worktrees.js";
 import {
@@ -305,21 +306,57 @@ describe("the safety assertions bind per case", () => {
     expect(() => assertScratchIsolation(SCRATCH, SANDBOX)).not.toThrow();
   });
 
-  // A package-manager install's daemon keeps its worktrees in the state home
+  // A package-manager install's daemon keeps its worktrees in its daemon home
   // (src/homes.ts operatorDir), reached from <root>/wt only through a link.
   // MUTATION: guard only join(root, "wt") in assertScratchIsolation — a
   // scratch root among the live worktrees passes, and this fails.
-  it("refuses a scratch root among a package-manager install's worktrees, where the state home keeps them", () => {
+  it("refuses a scratch root among a package-manager install's worktrees, where the daemon home keeps them", () => {
     const tmp = mkdtempSync(join(tmpdir(), "qcr-replay-installed-"));
     try {
       const pkg = join(tmp, "prefix", "lib", "node_modules", "@quickchatai", "quickreview");
-      const home = join(tmp, "state-home");
-      vi.stubEnv("QCR_STATE_HOME", home);
+      vi.stubEnv("QCR_STATE_HOME", join(tmp, "state-home"));
+      vi.stubEnv("XDG_STATE_HOME", join(tmp, "xdg-state"));
+      const home = daemonHome();
       expect(() => assertScratchIsolation(join(home, "wt", "pr-5362"), pkg)).toThrow(
         /worktree area/,
       );
       expect(() => assertScratchIsolation(join(pkg, "wt", "pr-1"), pkg)).toThrow(/worktree area/);
       expect(() => assertScratchIsolation(join(tmp, "scratch"), pkg)).not.toThrow();
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  // The replay reads the live base clone and runs on the live pi home (where
+  // the model login lives): in a package-manager install both are where the
+  // daemon keeps them, in its daemon home (src/homes.ts baseCloneDir,
+  // operatorDir), never inside the package.
+  // MUTATION: default ScratchReplay's baseClone to join(sandboxRoot, cloneDir)
+  // again, or root nodeReplayIo's pi home at join(sandboxRoot, "pihome") — this fails.
+  it("reads a package-manager install's base clone and pi home where the daemon home keeps them", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "qcr-replay-installed-"));
+    try {
+      const pkg = join(tmp, "prefix", "lib", "node_modules", "@quickchatai", "quickreview");
+      vi.stubEnv("QCR_STATE_HOME", join(tmp, "state-home"));
+      vi.stubEnv("XDG_STATE_HOME", join(tmp, "xdg-state"));
+      const home = daemonHome();
+      const r = replayer(fakeIo(), { sandboxRoot: pkg, scratchRoot: join(tmp, "scratch") });
+      expect((r as unknown as { o: { baseClone: string } }).o.baseClone).toBe(
+        join(home, "clones", githubCloneDir(cfg.github)),
+      );
+      const argvs: string[][] = [];
+      const io = await nodeReplayIo({
+        cfg,
+        sandboxRoot: pkg,
+        scratchRoot: join(tmp, "scratch"),
+        exec: async (cmd, args) => {
+          if (cmd === "tmux" && args[0] === "new-session") argvs.push(args);
+          return { code: 0, stdout: "", stderr: "" };
+        },
+      });
+      await io.spawnSession("replay-t1-pr-1", "prompt", "m");
+      expect(argvs[0]).toContain(`GIT_CONFIG_GLOBAL=${join(home, "pihome", ".gitconfig")}`);
     } finally {
       vi.unstubAllEnvs();
       rmSync(tmp, { recursive: true, force: true });

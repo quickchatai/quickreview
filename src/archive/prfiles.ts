@@ -178,7 +178,7 @@ export const LIVE_TREES = [
 /** List every live directory once. Throws when one cannot be listed (an
  * unreadable listing is never "nothing there"). Each is opened where the
  * daemon keeps it (src/homes.ts `operatorStateDir`, `operatorDir`), so an
- * operator's plan reads a package-manager install's dirs in the state home,
+ * operator's plan reads a package-manager install's dirs in its daemon home,
  * whether or not a daemon has linked them into the package yet. */
 export async function listLiveTree(
   root: string,

@@ -268,13 +268,16 @@ services:
       # the model call leaves the machine. A hosted opt-in is these four in the
       # project .env (the onboarding bring-up step mirrors them from config.toml
       # [openviking] embedding_*) plus <secrets>/<key file> -- its OWN file,
-      # never pi's openai_api_key. Defaults mirror config.toml. Under local the
-      # entrypoint runs the image's pinned model whatever model/dimension say
-      # here.
+      # never pi's openai_api_key. Defaults mirror config.toml. The key file's
+      # name has no default here: unset, it passes through empty and the
+      # entrypoint reads config.toml's embedding_key_file (else its own
+      # default), as it does for the root and reviewer key files. Under local
+      # the entrypoint runs the image's pinned model whatever model/dimension
+      # say here.
       QCR_OPENVIKING_EMBEDDING_PROVIDER: ${QCR_OPENVIKING_EMBEDDING_PROVIDER:-local}
       QCR_OPENVIKING_EMBEDDING_MODEL: ${QCR_OPENVIKING_EMBEDDING_MODEL:-bge-small-en-v1.5-f16}
       QCR_OPENVIKING_EMBEDDING_DIMENSION: ${QCR_OPENVIKING_EMBEDDING_DIMENSION:-384}
-      QCR_OPENVIKING_EMBEDDING_KEY_FILE: ${QCR_OPENVIKING_EMBEDDING_KEY_FILE:-openai_embeddings_api_key}
+      QCR_OPENVIKING_EMBEDDING_KEY_FILE: ${QCR_OPENVIKING_EMBEDDING_KEY_FILE:-}
       # The local embedder's runtime knobs: the port the rendered ov.conf routes
       # embeddings to and the provisioning step serves on, and its thread count.
       # The daemon reads the SAME two from config.toml [openviking]

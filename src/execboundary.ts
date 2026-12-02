@@ -41,13 +41,14 @@ import { carriesOwnMarker } from "@quickchatai/pi-quickreview/src/identity.js";
 import { createHash } from "node:crypto";
 import { readFile, readdir } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { dirname, join, resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { assetRoot } from "@quickchatai/pi-quickreview/src/assetroot.js";
 import {
   POLICY_SURFACE_DIRS,
   POLICY_SURFACE_FILES,
   POLICY_SURFACE_PATHS,
 } from "@quickchatai/pi-quickreview/extensions/bash-guard.js";
+import { baseCloneDir, operatorDir } from "./homes.js";
 import { homeProfileDirs, locateConfig, type InstallEnv } from "./install.js";
 import { postingKeyAnyHead } from "./posting-receipt.js";
 import { yieldToLoop } from "@quickchatai/pi-quickreview/src/yieldloop.js";
@@ -371,24 +372,26 @@ export interface RoundIntegrityOpts {
 }
 
 /**
- * The round's watched surface, from the base clone, the sandbox root and the
- * round's worktree (relative to the root, or absolute) — the one assembly the
- * dispatch baseline and the round-end re-hash both hand
- * `fingerprintRoundIntegrity`. The clone is `[github] clone_dir` (a name such
- * as `webapp`) placed under the root exactly as the worktree manager places it
- * (`join(root, cloneDir)`, src/worktrees.ts) — never read against the
- * daemon's launch directory, where every path would be absent at both ends
- * and a rewrite of the real clone's config would read as no change.
+ * The round's watched surface, from the base clone's directory name, the
+ * sandbox root and the round's worktree (relative to the root, or absolute) —
+ * the one assembly the dispatch baseline and the round-end re-hash both hand
+ * `fingerprintRoundIntegrity`. The clone and the pi home are watched by their
+ * full paths, where the install keeps them (src/homes.ts `baseCloneDir`,
+ * `operatorDir`): the clone the worktree manager makes the round's worktree
+ * from, and the pi home whose `.gitconfig` a session's config-scope pin names
+ * (src/sessions.ts). A relative name would be read from the daemon's cwd,
+ * which only the image keeps at the root, and a package-manager install keeps
+ * both in its daemon home.
  */
 export function roundIntegrityOpts(
-  clonePath: string,
+  cloneDir: string,
   root: string,
   worktree: string,
 ): RoundIntegrityOpts {
   return {
-    clonePath: join(root, clonePath),
+    clonePath: baseCloneDir(root, cloneDir),
     worktreePath: resolve(root, worktree),
-    piHome: join(root, "pihome"),
+    piHome: operatorDir(root, "pihome"),
     sandboxRoot: root,
   };
 }

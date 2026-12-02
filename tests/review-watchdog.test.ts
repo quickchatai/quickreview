@@ -74,6 +74,7 @@ describe("runWatchdog", () => {
   it("kills the driver's group and the beat's pi groups once the deadline plus grace has passed with a stale beat", async () => {
     const { dir } = runDir();
     const f = fake();
+    f.alive.add(501).add(502);
     const deadline = f.clock.t + 60_000;
     writeBeat(dir, { at: f.clock.t, deadline_at: deadline, pgids: [501, 502] });
     const r = await runWatchdog({ dir, key: "k", pid: 77 }, f.deps);
@@ -163,6 +164,7 @@ describe("runWatchdog", () => {
   it("kills a stopped driver that is still there once the stop's grace has passed", async () => {
     const { dir } = runDir();
     const f = fake({ stopGraceMs: 10_000 });
+    f.alive.add(501);
     // a beat that is fresh and far from its deadline: only the stop applies
     writeBeat(dir, { at: f.clock.t, deadline_at: f.clock.t + 3_600_000, pgids: [501] });
     const t0 = f.clock.t;
@@ -199,6 +201,43 @@ describe("runWatchdog", () => {
     );
     expect(f.killed).toEqual([]);
     expect(existsSync(join(dir, "exit.json"))).toBe(false);
+  });
+
+  // A pgid is a pid: once a pi child's group is gone, the system may hand its
+  // number to a later process, which then leads a group of its own. The beat
+  // records each group's leader start (`pgid_starts`), and the watchdog
+  // signals a group only while its leader is the process that started then,
+  // as `alive(pid, pid_start)` decides for the driver; a group the beat names
+  // without a start (an older driver's beat) stands by its number alone.
+  // MUTATION: SIGKILL every pgid the beat lists without asking
+  // `deps.alive(pgid, start)` in runWatchdog — the recycled 501 and the gone
+  // 503 are signalled and this fails.
+  it("kills a beat's pi group only while its leader is the process that started then", async () => {
+    const { dir } = runDir();
+    const f = fake();
+    const starts = new Map<number, string>([
+      [77, "driver"],
+      [501, "started-later"],
+      [502, "then-502"],
+      [504, "any"],
+    ]);
+    for (const p of [501, 502, 504]) f.alive.add(p);
+    const deps: WatchdogDeps = {
+      ...f.deps,
+      alive: (p, start) => f.alive.has(p) && (start === undefined || starts.get(p) === start),
+    };
+    writeBeat(dir, {
+      at: f.clock.t,
+      deadline_at: f.clock.t,
+      pgids: [501, 502, 503, 504],
+      pgid_starts: { "501": "then-501", "502": "then-502", "503": "then-503" },
+    });
+    expect(await runWatchdog({ dir, key: "k", pid: 77, start: "driver" }, deps)).toBe("killed");
+    expect(f.killed).toEqual([
+      { pgid: 502, sig: "SIGKILL" },
+      { pgid: 504, sig: "SIGKILL" },
+      { pgid: 77, sig: "SIGKILL" },
+    ]);
   });
 
   it("frees the target the run held", async () => {
