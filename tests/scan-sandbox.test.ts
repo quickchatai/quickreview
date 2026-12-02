@@ -32,7 +32,7 @@ import {
   resolveCompanionPaths,
   type ScanSandboxConfig,
 } from "../src/config.js";
-import { appStamp, BAKED_PATHS } from "../src/appstamp.js";
+import { appStamp, BAKED_PATHS, scanDockerignoreRules } from "../src/appstamp.js";
 import {
   agentModelFlags,
   parseAgentFile,
@@ -244,12 +244,8 @@ describe("the build stamp", () => {
       .split("\n")
       .map((l) => l.trim())
       .filter((l) => l !== "" && !l.startsWith("#"));
-    expect(ignore[0]).toBe("*");
-    expect(ignore.filter((l) => l.startsWith("!")).sort()).toEqual(
-      BAKED_PATHS.map((p) => `!${p}`).sort(),
-    );
-    // What the stamp never descends, the image never copies.
-    expect(ignore.slice(-2)).toEqual(["**/node_modules", "**/.git"]);
+    // One source: the ignore file is the rules derived from BAKED_PATHS, in order.
+    expect(ignore).toEqual(scanDockerignoreRules());
     const dockerfile = readFileSync(resolve(root, "docker/companion/Dockerfile"), "utf8");
     for (const p of BAKED_PATHS.filter((x) => x !== "docker/companion"))
       expect(dockerfile, p).toMatch(new RegExp(`^COPY [^\\n]*\\b${p}\\b`, "m"));
