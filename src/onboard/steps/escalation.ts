@@ -1,4 +1,4 @@
-import { deliverConfigChange, configDeliveryChecks } from "./configdelivery.js";
+import { deliverConfigChange, configDeliveryChecks, markConfigDeliveryOwed } from "./configdelivery.js";
 import type { TransportOptions } from "./transport.js";
 // The escalation interview — the step that turns the optional,
 // off-by-default escalation feature on, and the only place a new operator is
@@ -107,8 +107,9 @@ export function offerCheck(): CheckResult {
       "What it is NOT: it never asks anyone to review the pull request, never holds the review open,",
       "and never makes the PR wait for a person. There is no way to configure it to do those.",
       "",
-      'enable = "no"  → nothing changes; the system behaves exactly as it does today. This is the',
-      "                 right answer unless the team already knows a class of change one specific",
+      'enable = "no"  → escalation is switched OFF: a first run writes the off section, and re-running',
+      "                 it on an install that has escalation on turns it off and removes the rules this",
+      "                 interview wrote (hand-written rules stay). This is the right answer unless the team already knows a class of change one specific",
       "                 person always wants to see.",
       'enable = "yes" → then you must also give `targets` (the logins escalation may reach — one rule is',
       "                 written per login, so naming two people means BOTH are told), `why`",
@@ -547,6 +548,7 @@ export function escalationStep(opts: { transport?: TransportOptions } = {}): Onb
           ],
         };
       }
+      if (patched !== toml) markConfigDeliveryOwed(ctx, ESCALATION_STEP_ID);
       writeAtomic(path, patched);
       const delivery = await deliverConfigChange(
         ctx,
