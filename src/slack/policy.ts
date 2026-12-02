@@ -125,11 +125,7 @@ export type ReplyCap = "daily_posts" | "thread_replies_per_day" | "idempotent";
 
 /**
  * Successful `kind = 'reply'` posts into one thread inside the window — the
- * per-thread conversational cap.
- *
- * StateStore.slackThreadPostsBetween cannot express the kind filter (and
- * src/state.ts is owned elsewhere), so this reads the same table directly, the
- * way slack/reply.ts's `threadIsKnown` already does. It stays a pure read.
+ * per-thread conversational cap. One predicate, owned by the store.
  */
 export function threadReplyCount(
   store: StateStore,
@@ -137,13 +133,7 @@ export function threadReplyCount(
   sinceIso: string,
   untilIso: string,
 ): number {
-  return (
-    store.db
-      .prepare(
-        "SELECT COUNT(*) AS c FROM slack_posts WHERE ok = 1 AND kind = 'reply' AND thread_ts = ? AND posted_at >= ? AND posted_at < ?",
-      )
-      .get(threadTs, sinceIso, untilIso) as { c: number }
-  ).c;
+  return store.slackThreadPostsBetween(threadTs, sinceIso, untilIso, "reply");
 }
 
 export interface ReplyDecision {

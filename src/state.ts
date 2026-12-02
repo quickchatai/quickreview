@@ -8894,14 +8894,19 @@ export class StateStore {
   }
 
   /** Successful posts into one thread in [since, until) — the per-thread cap. */
-  slackThreadPostsBetween(threadTs: string, sinceIso: string, untilIso: string): number {
-    return (
-      this.db
-        .prepare(
-          "SELECT COUNT(*) AS c FROM slack_posts WHERE ok = 1 AND thread_ts = ? AND posted_at >= ? AND posted_at < ?",
-        )
-        .get(threadTs, sinceIso, untilIso) as { c: number }
-    ).c;
+  slackThreadPostsBetween(
+    threadTs: string,
+    sinceIso: string,
+    untilIso: string,
+    kind?: SlackPostKind,
+  ): number {
+    const sql =
+      "SELECT COUNT(*) AS c FROM slack_posts WHERE ok = 1 AND thread_ts = ? AND posted_at >= ? AND posted_at < ?" +
+      (kind ? " AND kind = ?" : "");
+    const args: Array<string> = kind
+      ? [threadTs, sinceIso, untilIso, kind]
+      : [threadTs, sinceIso, untilIso];
+    return (this.db.prepare(sql).get(...args) as { c: number }).c;
   }
 
   /** Announcements posted since an instant — the per-hour limiter's window is

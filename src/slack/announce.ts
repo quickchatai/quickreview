@@ -272,6 +272,22 @@ function incidentEpisodeKey(failure: Pick<ReviewFailureRow, "incident_id" | "reo
   return `${failure.incident_id}@${failure.reopen_epoch ?? 0}`;
 }
 
+/**
+ * Run `fn` after everything previously chained under `key` settled (success or
+ * failure), and return its own result. The map holds each key's tail and drops
+ * it once it is the newest and has settled. One protocol for every keyed lane.
+ */
+function chainKeyed<K, T>(map: Map<K, Promise<unknown>>, key: K, fn: () => Promise<T>): Promise<T> {
+  const prev = map.get(key) ?? Promise.resolve();
+  const run = prev.then(fn);
+  const tail = run.catch(() => undefined);
+  map.set(key, tail);
+  void tail.then(() => {
+    if (map.get(key) === tail) map.delete(key);
+  });
+  return run;
+}
+
 export class SlackAnnouncer implements DispatchAnnouncer, VerdictAnnouncer {
   private heartbeatTimer: unknown = null;
   private lastConnections = 1;
@@ -342,14 +358,7 @@ export class SlackAnnouncer implements DispatchAnnouncer, VerdictAnnouncer {
     // row (heartbeat ticks are unawaited) cannot both deliver. Every Slack call
     // is bounded (api.ts), so a lane cannot wedge.
     const lane = req.pr === undefined ? `key:${req.idemKey}` : `pr:${req.pr}`;
-    const prev = this.lanes.get(lane) ?? Promise.resolve();
-    const run = prev.then(() => this.postNow(req));
-    const tail = run.catch(() => undefined);
-    this.lanes.set(lane, tail);
-    void tail.then(() => {
-      if (this.lanes.get(lane) === tail) this.lanes.delete(lane);
-    });
-    return run;
+    return chainKeyed(this.lanes, lane, () => this.postNow(req));
   }
 
   private async postNow(req: PostRequest): Promise<string | undefined> {
@@ -437,14 +446,7 @@ export class SlackAnnouncer implements DispatchAnnouncer, VerdictAnnouncer {
    * incident's edit included, not just its post.
    */
   private inPrOrder(pr: number, fn: () => Promise<void>): Promise<void> {
-    const prev = this.announcements.get(pr) ?? Promise.resolve();
-    const run = prev.then(fn);
-    const tail = run.catch(() => undefined);
-    this.announcements.set(pr, tail);
-    void tail.then(() => {
-      if (this.announcements.get(pr) === tail) this.announcements.delete(pr);
-    });
-    return run;
+    return chainKeyed(this.announcements, pr, fn);
   }
 
   /** A PR's round by its number (`round_no` is unique per PR). */
@@ -764,8 +766,7 @@ export class SlackAnnouncer implements DispatchAnnouncer, VerdictAnnouncer {
     isCurrent: () => boolean,
     channel?: string,
   ): Promise<boolean> {
-    const prior = this.incidentEdits.get(incidentId) ?? Promise.resolve();
-    const run = prior.then(async () => {
+    return chainKeyed(this.incidentEdits, incidentId, async () => {
       // State can change while an earlier Slack request is in flight. An
       // obsolete correction must not overwrite the current episode's message.
       if (!this.enabled || !isCurrent()) return false;
@@ -780,12 +781,6 @@ export class SlackAnnouncer implements DispatchAnnouncer, VerdictAnnouncer {
         return false;
       }
     });
-    const tail = run.catch(() => undefined);
-    this.incidentEdits.set(incidentId, tail);
-    void tail.then(() => {
-      if (this.incidentEdits.get(incidentId) === tail) this.incidentEdits.delete(incidentId);
-    });
-    return run;
   }
 
   /** A PR still waiting for a slot. This may be the FIRST event on the PR, in
