@@ -441,7 +441,7 @@ describe("a restart spanning the EOD hour", () => {
     expect(t.timer.nextFire().toISOString()).toBe("2026-08-14T16:00:00.000Z");
     // The poll fires it like a deferred day.
     t.timers.find((x) => x.ms === 1000)!.cb();
-    await waitFor(() => t.injected.length === 1);
+    await waitFor(() => t.injected.length === 1, "the owed day's sweep");
     expect(t.injected).toEqual(["2026-08-13"]);
     t.timer.stop();
   });
@@ -502,7 +502,7 @@ describe("the sweep says where its digest goes", () => {
     });
     clock = new Date("2026-10-07T16:00:00Z");
     timers[0]!();
-    await waitFor(() => injected.length === 1);
+    await waitFor(() => injected.length === 1, "the sweep");
     timer.stop();
     return injected[0]!;
   }
