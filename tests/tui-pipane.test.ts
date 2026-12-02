@@ -424,6 +424,58 @@ describe("PiMirror", () => {
     expect(mirror.view(8)?.lines).toEqual([]);
   });
 
+  // A capture answers for the terminal it set out to read. The board can move
+  // the PR's pane to another terminal (a debug round ends and a takeover
+  // starts) while the capture is in flight; landing it then would paint the
+  // old terminal's text, or its "no session" flag, under the new one.
+  // MUTATION: apply the result without re-checking the session — this fails.
+  it("a capture that lands after the PR's terminal changed is dropped, output and missing flag alike", async () => {
+    const pending: Array<(r: RemoteResult) => void> = [];
+    const ssh: SshRunner = () => new Promise<RemoteResult>((res) => pending.push(res));
+    let session: PiTerminalSession = "debug-pr-8";
+    const mirror = new PiMirror(
+      TUI_DEFAULTS,
+      ssh,
+      () => {},
+      0,
+      () => session,
+    );
+    const fresh = {
+      pr: 8,
+      lines: [],
+      missing: false,
+      stale: false,
+      offset: 0,
+      session: "takeover-pr-8",
+    };
+
+    const first = mirror.refresh(8);
+    session = "takeover-pr-8";
+    expect(mirror.view(8)).toEqual(fresh); // the board repaints on the new terminal
+    pending.shift()!(ok("the debug round's last words"));
+    await first;
+    expect(mirror.view(8)).toEqual(fresh);
+
+    session = "debug-pr-8";
+    const second = mirror.refresh(8);
+    session = "takeover-pr-8";
+    mirror.view(8);
+    pending.shift()!(fail()); // the debug session is gone — not the takeover
+    await second;
+    expect(mirror.view(8)).toEqual(fresh);
+  });
+
+  it("a capture in flight when the mirror is dropped does not bring it back", async () => {
+    const pending: Array<(r: RemoteResult) => void> = [];
+    const ssh: SshRunner = () => new Promise<RemoteResult>((res) => pending.push(res));
+    const mirror = new PiMirror(TUI_DEFAULTS, ssh, () => {}, 0, debugOf);
+    const first = mirror.refresh(4);
+    mirror.invalidate(4);
+    pending.shift()!(ok("before the drop"));
+    await first;
+    expect(mirror.view(4)?.lines).toEqual([]);
+  });
+
   it("invalidate drops a PR's mirror", async () => {
     const { mirror } = mirrorWith({ 4: ok("y") });
     await mirror.refresh(4);

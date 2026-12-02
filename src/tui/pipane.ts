@@ -80,6 +80,11 @@ export class PiMirror {
   /** The tmux session each cached capture is of. */
   private readonly sessions = new Map<number, PiTerminalSession>();
 
+  /** Bumped each time a PR's mirror is dropped (`invalidate`, which a session
+   * change goes through). A capture that set out before the bump read a
+   * terminal the pane no longer shows, so it lands nowhere. */
+  private readonly epochs = new Map<number, number>();
+
   /** `sessionOf` names the pi terminal a PR's pane mirrors — its debug round's
    * or its takeover's (viewer.ts `paneSurface`) — and undefined when the PR has
    * none: then nothing is captured, because there is nothing to capture. */
@@ -178,6 +183,7 @@ export class PiMirror {
     const session = this.follow(pr);
     if (session === undefined) return;
     this.inFlight.add(pr);
+    const epoch = this.epochs.get(pr) ?? 0;
     try {
       const offset = this.offsetFor(pr);
       // Live tail = the plain visible-pane capture; scrolled back = the same
@@ -188,9 +194,15 @@ export class PiMirror {
         captureArgv(this.cfg, session, range, this.paneSize),
         { timeoutMs: 5_000 },
       );
-      if (!res.ok) {
+      // The answer is about `session` as it was when the capture set out. If
+      // the PR's pane moved to another terminal meanwhile (a debug round ended
+      // and a takeover began), or its mirror was dropped, the output — and a
+      // "no such session" — describe nothing on screen now: dropped, and the
+      // next capture is of the terminal the pane shows.
+      const stillShown = this.follow(pr) === session && (this.epochs.get(pr) ?? 0) === epoch;
+      if (stillShown && !res.ok) {
         this.missing.add(pr);
-      } else {
+      } else if (stillShown) {
         this.missing.delete(pr);
         const lines = splitCapture(res.stdout, offset);
         this.cache.set(pr, lines);
@@ -210,6 +222,7 @@ export class PiMirror {
     this.cache.delete(pr);
     this.missing.delete(pr);
     this.offsets.delete(pr);
+    this.epochs.set(pr, (this.epochs.get(pr) ?? 0) + 1);
   }
 
   stop(): void {
