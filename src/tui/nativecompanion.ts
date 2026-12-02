@@ -283,6 +283,14 @@ export function nativeRunner(
   };
 }
 
+/** The skill dirs the companion container's pi settings register — the
+ * entrypoint's `provision_companion_settings` (docker/entrypoint.sh), each
+ * only when it is there. */
+const COMPANION_SKILL_DIRS = [
+  `${CONTAINER.workspace}/.claude/skills`,
+  `${CONTAINER.workspace}/skills/companion`,
+] as const;
+
 export interface NativeCompanionDeps {
   /** The app root: where extensions/, prompts/ and docker/ live. */
   appRoot: string;
@@ -348,7 +356,12 @@ export class NativeCompanion {
     const argv = rest.map((a) => toHostPaths(a, this.map));
     const at = argv.indexOf("--system-prompt");
     if (at >= 0) argv[at + 1] = this.promptPath();
-    return [bin, ...argv];
+    // The skill dirs the container's entrypoint registers in its pi home's
+    // settings; the user's own settings name none of them.
+    const skills = COMPANION_SKILL_DIRS.map((d) => toHostPaths(d, this.map)).filter((d) =>
+      this.exists(d),
+    );
+    return [bin, ...argv, ...skills.flatMap((d) => ["--skill", d])];
   }
 
   /** The native pi's system prompt: the image's, rendered for this host. */

@@ -346,6 +346,27 @@ describe("the native spawn loads the container's guards", () => {
     }
   });
 
+  // The same gap for skills: the container's entrypoint registers the
+  // checkout's skill dirs in the pi home's settings; the user's own settings
+  // name none, so the native pi gets them on its command line, the ones that
+  // exist. MUTATION: drop the --skill flags from NativeCompanion.piArgv — this fails.
+  it("loads the checkout's skill dirs the container's settings register, when they exist", () => {
+    const lc = containerLc();
+    const present = new Set([`${CFG.repo_dir}/skills/companion`]);
+    const nc = new NativeCompanion(lc, {
+      appRoot: APP,
+      agentDir: AGENT,
+      configHome: CONFIG_HOME,
+      stateDir: NATIVE,
+      piBin: () => "/pi",
+      exists: (p) => present.has(p),
+    });
+    const skills = nc.piArgv().flatMap((a, i, all) => (all[i - 1] === "--skill" ? [a] : []));
+    expect(skills).toEqual([`${CFG.repo_dir}/skills/companion`]);
+    present.add(`${CFG.repo_dir}/.claude/skills`);
+    expect(nc.piArgv().filter((a) => a === "--skill")).toHaveLength(2);
+  });
+
   it("adopts a live session instead of spawning a twin", async () => {
     const { nc, calls } = native();
     expect(await nc.spawnPi()).toBe(false);
