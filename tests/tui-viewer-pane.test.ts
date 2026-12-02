@@ -675,6 +675,73 @@ describe("the viewer's input line (worker, answer and idle panes only)", () => {
       h.streams.type("\r");
       await type(h, "hello", "\r");
       expect(h.app.view.noticeLine).toContain("not sent (no control route wired)");
+      expect(h.app.view.viewerInput?.text).toBe("hello"); // nothing left: nothing lost
+    });
+  });
+
+  // 7cc4fcc003e8: ⏎ clears the draft at once; a send that definitively did
+  // not land gives it back to retry. One that may have landed does not.
+  it("a refused or failed send gives the draft back; an unconfirmed one does not", async () => {
+    await withApp(async (h) => {
+      await focused(h, 5049);
+      for (const [state, back] of [
+        ["refused", true],
+        ["failed", true],
+        ["unacked", false],
+        ["queued", false],
+      ] as const) {
+        h.app.hooks.liveControl = vi.fn(async (req: ControlRequest) => ({
+          state,
+          label: `${state} ${req.kind}`,
+        }));
+        await type(h, `look again (${state})`, "\r");
+        await vi.advanceTimersByTimeAsync(5);
+        expect(h.app.view.viewerInput?.text, state).toBe(back ? `look again (${state})` : "");
+        await type(h, "\x15");
+      }
+    });
+  });
+
+  it("a refusal that lands after a new draft was typed leaves the new draft alone", async () => {
+    await withApp(async (h) => {
+      await focused(h, 5050);
+      let answer: (o: { state: "refused"; label: string }) => void = () => {};
+      h.app.hooks.liveControl = vi.fn(
+        () => new Promise<{ state: "refused"; label: string }>((r) => (answer = r)),
+      );
+      await type(h, "first", "\r");
+      await type(h, "second");
+      answer({ state: "refused", label: "✖ message #5050 refused" });
+      await vi.advanceTimersByTimeAsync(5);
+      expect(h.app.view.viewerInput?.text).toBe("second");
+    });
+  });
+
+  // 91fde824518a: the abort prompt belonged to the keyboard that asked it.
+  it("an abort prompt dies when the keyboard is released: refocused, y aborts nothing", async () => {
+    await withApp(async (h) => {
+      const sent = await focused(h, 5049);
+      await type(h, "\x03");
+      expect(screen(h)).toContain("abort the running round of #5049");
+      await type(h, "\x11");
+      expect(h.app.piFocused()).toBe(false);
+      await type(h, "\r");
+      expect(h.app.piFocused()).toBe(true);
+      expect(screen(h)).not.toContain("abort the running round");
+      await type(h, "y");
+      expect(sent).toEqual([]);
+    });
+  });
+
+  it("an abort confirmed after a later round replaced the asked one aborts nothing", async () => {
+    await withApp(async (h) => {
+      const sent = await focused(h, 5049);
+      await type(h, "\x03");
+      const row = h.app.view.snapshot!.prs.find((p) => p.number === 5049)!;
+      row.current_round = { ...ROUND, round_no: 2, started_at: "2026-10-19T12:10:00Z" };
+      await type(h, "y");
+      expect(sent).toEqual([]);
+      expect(h.app.view.noticeLine).toContain("nothing was aborted");
     });
   });
 

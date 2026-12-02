@@ -15,7 +15,10 @@
 //            sends a `message` (which carries `may_post` when the toggle is on)
 //   Alt-⏎    queues a follow-up behind the running turn (a round must be running)
 //   Alt-p    toggles `may_post` for the next message; shown, and reset on send
-//   Ctrl-c   asks to abort the round; `y` confirms, any other key cancels
+//   Ctrl-c   asks to abort the round; `y` confirms, any other key cancels. The
+//            prompt is for the round it was asked about: a yes once that round
+//            ended or another replaced it aborts nothing, and releasing the
+//            keyboard (`releaseViewerInput`) drops the prompt
 //   Ctrl-u   clears the draft; Esc clears it too, or leaves an empty line alone
 //
 // `[ ] < >` step the viewer's streams and rounds only while the draft is empty:
@@ -30,6 +33,8 @@ export interface ViewerInput {
   mayPost: boolean;
   /** The abort prompt is up: the next key answers it. */
   confirmAbort: boolean;
+  /** The running round the prompt asked about (the caller's token for it). */
+  abortRound?: string | undefined;
 }
 
 export const newViewerInput = (): ViewerInput => ({
@@ -56,14 +61,20 @@ export interface ViewerInputResult {
 /** The viewer's navigation keys: text once there is a draft. */
 const NAV_KEYS = new Set(["[", "]", "<", ">"]);
 
+/** A byte that is not text: C0, DEL and C1 controls. */
+const PRINTABLE = /[^\x00-\x1f\x7f-\x9f]/;
+
 /**
  * One stdin chunk against the line. `running` is whether a round (or an answer)
  * is running for the PR, which decides what ⏎ is: a steer, or a message.
+ * `round` names what is running (any token that changes when another round
+ * starts): the abort prompt is answered for the round it was asked about.
  */
 export function viewerInputKey(
   state: ViewerInput,
   raw: string,
   running: boolean,
+  round?: string,
 ): ViewerInputResult {
   const done = (
     next: Partial<ViewerInput>,
@@ -71,15 +82,23 @@ export function viewerInputKey(
   ): ViewerInputResult => ({ state: { ...state, ...next }, effect, handled: true });
 
   // The abort prompt owns the next key: `y` confirms, anything else is "no".
-  if (state.confirmAbort)
-    return raw === "y" || raw === "Y"
-      ? done({ confirmAbort: false }, { t: "abort" })
-      : done({ confirmAbort: false });
+  // A yes reaches only the round that was asked about: one that ended, or was
+  // replaced by a later round, is not the one the operator chose to abort.
+  if (state.confirmAbort) {
+    const closed = { confirmAbort: false, abortRound: undefined };
+    if (raw !== "y" && raw !== "Y") return done(closed);
+    if (!running || state.abortRound !== round)
+      return done(closed, {
+        t: "notice",
+        text: "the round you asked to abort is no longer running — nothing was aborted",
+      });
+    return done(closed, { t: "abort" });
+  }
 
   if (raw === "\x03") {
     if (!running)
       return done({}, { t: "notice", text: "no round is running — there is nothing to abort" });
-    return done({ confirmAbort: true });
+    return done({ confirmAbort: true, abortRound: round });
   }
   if (raw === "\x1bp") return done({ mayPost: !state.mayPost });
   if (raw === "\x15" || (raw === "\x1b" && state.text !== "")) return done({ text: "" });
@@ -109,13 +128,28 @@ export function viewerInputKey(
   if (state.text === "" && NAV_KEYS.has(raw))
     return { state, effect: { t: "none" }, handled: false };
   // Text: one key or a paste. Newlines become spaces (the line is one line);
-  // every other control byte, and any escape sequence, is not text.
-  if (raw !== "" && !raw.includes("\x1b") && raw >= " ") {
+  // every other control byte, and any escape sequence, is not text. A chunk is
+  // text when it holds anything printable, wherever that starts: a paste may
+  // open with a tab or a newline. A lone control key is not text.
+  if (!raw.includes("\x1b") && PRINTABLE.test(raw)) {
     const add = sanitizeText(raw).replace(/\n/g, " ");
     return done({ text: (state.text + add).slice(0, CONTROL_TEXT_MAX) });
   }
   return { state, effect: { t: "none" }, handled: false };
 }
+
+/** The keyboard left the line (Ctrl-q, a click elsewhere, a surface that
+ * flipped): a pending abort prompt goes with it — it was asked of the
+ * keyboard that held the pane, and a later `y` must not answer it. The draft
+ * and the toggle stay, as they do across PRs. */
+export const releaseViewerInput = (state: ViewerInput): ViewerInput =>
+  state.confirmAbort ? { ...state, confirmAbort: false, abortRound: undefined } : state;
+
+/** A send that definitively did not land (refused, failed, no route) gives
+ * its text back to retry — unless the operator has typed a new draft since,
+ * which is never overwritten. */
+export const restoreDraft = (state: ViewerInput, text: string): ViewerInput =>
+  state.text === "" ? { ...state, text } : state;
 
 /** What the board paints for the line. */
 export interface ViewerInputView extends ViewerInput {
@@ -160,8 +194,18 @@ export function viewerInputRow(view: ViewerInputView, width: number): string {
   const rightW = displayWidth(toggle);
   const prompt = `${view.running ? "steer" : "msg"} › `;
   const room = w - displayWidth(prompt) - rightW - 2;
-  // Too narrow for the toggle: the end of the line, cursor included, and no more.
-  if (room < 4) return tail(`${prompt}${view.text}▌`, w);
+  // Too narrow for the toggle: the end of the line, cursor included — and,
+  // while posting is on, that first, since a posting message is never a
+  // surprise. Off is the safe state, so the draft keeps the room.
+  if (room < 4) {
+    const line = `${prompt}${view.text}▌`;
+    if (!view.mayPost) return tail(line, w);
+    const on = mayPostLabel(true);
+    const onW = displayWidth(on) + 1;
+    // Narrower still: as much of the label as fits, never an ellipsis in its place.
+    if (w <= onW) return `${FG.anomaly}${on.slice(0, w)}${RESET}`;
+    return `${FG.anomaly}${on}${RESET} ${tail(line, w - onW)}`;
+  }
   const hint = (view.running ? "⏎ steer · Alt-⏎ queue · Ctrl-c abort" : "⏎ send a message").slice(
     0,
     room,
