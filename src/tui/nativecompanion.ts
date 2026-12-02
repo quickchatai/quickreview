@@ -22,6 +22,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { LENS_LEDGER_FILE } from "@quickchatai/pi-quickreview/src/engine/openable.js";
 import { piCliPath } from "../picli.js";
 import {
   companionSessionDir,
@@ -382,11 +383,13 @@ export class NativeCompanion {
    * the lens tool's agents are: the container's entrypoint links the user
    * agents dir at the image's set, and the native pi's agent dir is the
    * user's own, where nothing links it (and a real `agents/` of theirs is
-   * never touched). */
+   * never touched). And where the lens tool keeps its ledger: this install's
+   * own dir, not that agent dir, which every install on the machine shares. */
   piEnvPrefix(): string[] {
     return [
       ...this.lc.piEnvPrefix().map((a) => toHostPaths(a, this.map)),
       `QCR_LENS_AGENTS_DIR=${join(this.deps.appRoot, "docker", "companion", "agents")}`,
+      `QCR_LENS_LEDGER_FILE=${join(this.deps.stateDir, LENS_LEDGER_FILE)}`,
     ];
   }
 

@@ -333,6 +333,79 @@ describe("the review starts immediately", () => {
     expect(r.failures.join(" ")).toMatch(/no finished round for #17/);
   });
 
+  // A dropped ssh (exit 255) can land after the remote rename published the
+  // command file, so it is no proof of non-delivery (commandWriteFailure).
+  // MUTATION: `if (failed !== undefined) return …` in requestReview (any failed write definite) — this fails.
+  it("a write whose ssh dropped (exit 255) still reads the receipt, and a queued review is followed as asked for", async () => {
+    const old = {
+      round_no: 1,
+      status: "done",
+      verdict: "APPROVE",
+      started_at: "2026-10-01T00:00:00Z",
+    };
+    const h = harness({
+      writeCode: 255,
+      whyRounds: [
+        [old],
+        [
+          old,
+          { round_no: 2, status: "running", verdict: null, started_at: "2026-10-24T12:00:10Z" },
+        ],
+        [
+          old,
+          {
+            round_no: 2,
+            status: "done",
+            verdict: "REQUEST_CHANGES",
+            started_at: "2026-10-24T12:00:10Z",
+          },
+        ],
+      ],
+      whyState: ["tracked", "reviewing", "tracked"],
+    });
+    const r = await h.engine.runStep(PROOF_STEP_ID, { pr: 17 });
+    expect(r.ok, r.failures.join("; ")).toBe(true);
+    expect(h.calls.some((c) => (c.at(-1) ?? "").includes("/results/"))).toBe(true);
+    expect(
+      h.logs.some((l) => /asked the daemon to review #17 now \(queued.* no label needed/.test(l)),
+    ).toBe(true);
+    expect(h.engine.choices()[PROOF_CHOICE_KEY]).toMatchObject({
+      round_no: 2,
+      verdict: "REQUEST_CHANGES",
+    });
+  });
+
+  // MUTATION: drop `unconfirmed` from `owed` in run — the old round is shown as the answer, and this fails.
+  it("a dropped write with no receipt is an unknown outcome: never 'failed', and an old round is not its answer", async () => {
+    const old = {
+      round_no: 1,
+      status: "done",
+      verdict: "APPROVE",
+      started_at: "2026-10-01T00:00:00Z",
+    };
+    const h = harness({ writeCode: 255, receipt: null, whyRounds: [[old]], pollAttempts: 2 });
+    const r = await h.engine.runStep(PROOF_STEP_ID, { pr: 17 });
+    expect(r.ok).toBe(false);
+    const said = h.logs.join("\n");
+    expect(said).toMatch(/outcome unknown — the command write was not confirmed/);
+    expect(said).not.toMatch(/the command write failed/);
+    expect(said).not.toMatch(/could not ask the daemon directly/);
+    expect(h.engine.choices()[PROOF_CHOICE_KEY]).toBeUndefined();
+    expect(r.failures.join(" ")).toMatch(/no finished round for #17/);
+  });
+
+  it("a write the script itself refused is definite: no receipt is read, and the label is followed", async () => {
+    const h = harness({ writeCode: 1, whyRounds: [[]], pollAttempts: 2 });
+    const r = await h.engine.runStep(PROOF_STEP_ID, { pr: 17 });
+    expect(r.ok).toBe(false);
+    expect(h.calls.some((c) => (c.at(-1) ?? "").includes("/results/"))).toBe(false);
+    expect(
+      h.logs.some((l) =>
+        /could not ask the daemon directly \(the command write failed: permission denied\)/.test(l),
+      ),
+    ).toBe(true);
+  });
+
   it("a PR already queued or reviewing is followed, not asked for twice", async () => {
     const h = harness({
       whyRounds: [

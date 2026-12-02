@@ -78,9 +78,15 @@ export interface UpdateStatus {
   revision?: string;
   /** The version of the last successful `qcr-update` run. */
   version?: string;
-  /** That run's stamp (the updater takes it as the run starts), ISO 8601
-   * extended (`2026-09-29T08:00:00Z`) whatever spelling the updater wrote. */
+  /** When that run ended, ISO 8601 extended (`2026-09-29T08:00:00Z`)
+   * whatever spelling the updater wrote. */
   at?: string;
+  /** When the config that run shipped was staged (deploy.sh's copy, before
+   * the run started), in the same spelling. The instant a re-tune is compared
+   * against: one written after it is not on the VM, however soon the run
+   * ended. Undefined when the updater recorded none (one provisioned before it
+   * did) — unknown, never `at`. */
+  configAt?: string;
 }
 
 const REVISION_RE = /^[0-9a-f]{7,40}$/;
@@ -112,8 +118,14 @@ export function parseUpdateStatus(stdout: string): UpdateStatus | undefined {
       // The updater writes its compact stamp (`20260929T080000Z`); the tab
       // and the re-tune comparison read one spelling, the extended one. A time
       // that is neither is left out — unknown, never a guess.
-      const at = typeof l.at === "string" ? instantMs(l.at) : Number.NaN;
-      if (Number.isFinite(at)) out.at = new Date(at).toISOString().replace(".000Z", "Z");
+      const extended = (v: unknown): string | undefined => {
+        const ms = typeof v === "string" ? instantMs(v) : Number.NaN;
+        return Number.isFinite(ms) ? new Date(ms).toISOString().replace(".000Z", "Z") : undefined;
+      };
+      const at = extended(l.at);
+      if (at !== undefined) out.at = at;
+      const configAt = extended(l.config_at);
+      if (configAt !== undefined) out.configAt = configAt;
     }
   }
   return out;
@@ -319,11 +331,12 @@ export function parseBuildSha(
 }
 
 /** What the VM runs: the CI build stamp and, once a `qcr-update` run has
- * finished ok, the version and when. */
+ * finished ok, the version, when, and when the config it shipped was staged. */
 export interface DeployedMarker {
   sha: string;
   version?: string;
   at?: string;
+  configAt?: string;
 }
 
 export interface DeployState {
@@ -547,6 +560,7 @@ export class RealDeployFetcher implements DeployFetcher {
               sha: reported.revision,
               ...(reported.version ? { version: reported.version } : {}),
               ...(reported.at ? { at: reported.at } : {}),
+              ...(reported.configAt ? { configAt: reported.configAt } : {}),
             }
           : reported.layout === "release"
             ? "unparseable"
@@ -663,7 +677,9 @@ export function deployLines(st: DeployState, width: number): string[] {
     ),
   );
   // Which post-scan re-tune that profile change is, and why.
-  const retunes = pendingRetunes(st.retunes, drift, dep?.at);
+  // Against the staging, never the run's end: a re-tune written between the
+  // two is not in what the run shipped.
+  const retunes = pendingRetunes(st.retunes, drift, dep?.configAt);
   const retuneInk = retunes.state === "pending" ? BAD : WARN;
   for (const [i, l] of pendingRetuneLines(retunes).entries()) {
     lines.push(

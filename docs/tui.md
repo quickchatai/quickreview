@@ -211,9 +211,11 @@ its profiles/) with the one the VM was shipped, both fingerprinted by
 `scripts/config-fingerprint.sh`: "profile changed, not deployed" until a
 sync, "unknown" when either end could not be read. Under it, while
 the profiles are behind, the post-scan re-tunes the companion wrote since the
-last deploy (`<state home>/setup/retunes.json`), each change with its reason
-— which re-tune a release would ship; "unknown" when the VM end, the
-deploy time or the log could not be read.
+last deploy staged its config (`<state home>/setup/retunes.json`, against the
+updater's `config_at`: deploy.sh's copy of the config home, taken before the
+run, so a re-tune written while it ran is still pending), each change with its
+reason — which re-tune a release would ship; "unknown" when the VM end, the
+staging time (an updater that records none) or the log could not be read.
 
 ### metrics
 

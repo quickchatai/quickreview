@@ -16,6 +16,16 @@ export interface RoundLive {
   round: number;
 }
 
+/** A round's LiveEvent logs as a runtime is handed them before the round
+ * starts: where they go, and the main session's identity, which each lens
+ * pass's log carries too (`lensLiveSinks`). */
+export interface RunLive extends RoundLive {
+  /** The PR the main log names (`RoundSpec.target.number`). */
+  pr: number | null;
+  /** The main session's name. */
+  session: string;
+}
+
 /** The writer for one round. `env` is the session's environment: a launch plan
  * resolves its task dirs against it, as the lens tool does. */
 export function roundLiveWriter(

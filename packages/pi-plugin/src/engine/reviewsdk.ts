@@ -37,7 +37,9 @@
 //                hands neither has no lens tool and gets no session. The
 //                `engine` option carries the round's `engineLens` (wave.ts),
 //                which the round reads: its board and runner, and whether the
-//                engine starts the planned wave (`[pi] engine_wave`).
+//                engine starts the planned wave (`[pi] engine_wave`). With the
+//                run's `live` handed in, each pass logs to its own
+//                `lens-<id>.jsonl` beside the round's main log.
 //
 // Stopping: every session is in the live registry (livesessions.ts), which the
 // detached driver's signal handler aborts and disposes before it exits.
@@ -56,6 +58,7 @@ import { engineLensTools, type EngineLensTools } from "./lens/engine-tools.js";
 import { withRoundPack } from "./lens/round-lens.js";
 import type { LensRunConfig } from "./lens/runlens.js";
 import { LensWave, type EngineRoute, type EngineRouteRuntime } from "./lens/wave.js";
+import { lensLiveSinks, type RunLive } from "./livewire.js";
 import { PiHost, type PiHostOptions } from "./pisdk.js";
 import { credentialPaths, loginSourceDirs } from "./toolfence.js";
 import { checkToolUid, toolIdsOf } from "./tooluid.js";
@@ -132,6 +135,12 @@ export interface ReviewSdkOptions {
    * is built. Undefined for a dir it has no host for. The runtime disposes it
    * with the hosts it built itself. */
   prebuilt?: (agentDir: string) => PiHost | undefined;
+  /** The run's LiveEvent logs (ReviewOptions.runtime's request): with the
+   * `engine` option, each lens pass logs to its own `lens-<id>.jsonl` beside
+   * the round's main log, under the main session's identity, as a bot round's
+   * passes do. Omitted: the passes log nothing (the main log is the round's
+   * own, `RoundSpec.live`). */
+  live?: RunLive;
 }
 
 /** The review SDK runtime: a runtime, carrying the engine route when it has one.
@@ -276,6 +285,21 @@ export function reviewSdkRuntime(options: ReviewSdkOptions = {}): ReviewSdkRunti
     };
   }
 
+  /** The runner's config with a LiveEvent log per pass beside the run's main
+   * log, unless it has a sink of its own. A log that cannot be started is a
+   * debug line in the run's log: it never costs the pass. */
+  function withLive(config: LensRunConfig, spec: SessionSpec): LensRunConfig {
+    const live = options.live;
+    if (live === undefined || config.live !== undefined) return config;
+    const toLog = runLog(spec.stderrFile);
+    return {
+      ...config,
+      live: lensLiveSinks(live, { pr: live.pr, session: live.session }, spec.env, (m) =>
+        toLog(`[lens] ${m}`),
+      ),
+    };
+  }
+
   function lensOf(spec: SessionSpec, host: PiHost): RoundLensTools {
     if (options.lens === undefined)
       throw new Error("the review runtime has no lens tool: pass `engine`, `lens` or `extras`");
@@ -302,7 +326,10 @@ export function reviewSdkRuntime(options: ReviewSdkOptions = {}): ReviewSdkRunti
           ));
         const tools = engine
           ? engineLensTools(
-              withWarn((engine.config ?? engineLensConfig)(host, spec), spec.stderrFile),
+              withLive(
+                withWarn((engine.config ?? engineLensConfig)(host, spec), spec.stderrFile),
+                spec,
+              ),
               wave,
             )
           : undefined;

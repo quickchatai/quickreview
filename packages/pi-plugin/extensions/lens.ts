@@ -166,6 +166,24 @@ function lensAgentsDir(
   return named;
 }
 
+/** Where an interactive pi's lens ledger goes: beside a round's ledger
+ * (`QCR_LEDGER_FILE`), else the file `QCR_LENS_LEDGER_FILE` names (the native
+ * companion's per-install dir: its agent dir is the user's own, which every
+ * install on the machine shares), else the agent dir (a container's own).
+ * Anything but an absolute path is refused, as the agent dir is. */
+function lensLedgerPath(
+  env: Readonly<Record<string, string | undefined>>,
+  agentDir: string,
+): string {
+  const round = env["QCR_LEDGER_FILE"];
+  if (round) return join(dirname(round), LENS_LEDGER_FILE);
+  const named = env["QCR_LENS_LEDGER_FILE"];
+  if (named === undefined || named === "") return join(agentDir, LENS_LEDGER_FILE);
+  if (!isAbsolute(named))
+    throw new Error(`lens: QCR_LENS_LEDGER_FILE is not an absolute path (${named})`);
+  return named;
+}
+
 /** The runner of an interactive pi, from its environment. Exported so the shim's
  * wiring can be tested with a host of its own, and so an engine route (the bench)
  * can build its round's runner the same way over agents it keeps elsewhere
@@ -189,9 +207,9 @@ export function lensRunConfigFromEnv(
     bashEnv: { allow: LENS_BASH_ENV_ALLOW },
     bashGuard: createBashGuard(bashGuardConfigFromEnv(env, cwd)),
     leafTools: stateLeafTools(cwd, env["PATH"] ?? "", env["QCR_WORKTREE"]),
-    ledgerPath: join(ledger ? dirname(ledger) : agentDir, LENS_LEDGER_FILE),
+    ledgerPath: lensLedgerPath(env, agentDir),
     // A round's lens sessions are kept beside its ledger; an interactive pi
-    // with no round keeps none, and never writes into its own agent dir.
+    // with no round keeps none, and never writes them into its agent dir.
     ...(ledger ? { sessionsDir: join(dirname(ledger), LENS_SESSIONS_DIR) } : {}),
     ...(deadlineMs !== undefined ? { deadlineMs } : {}),
     // The round's context pack belongs to a wave the engine launches; an

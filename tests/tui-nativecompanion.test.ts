@@ -319,6 +319,42 @@ describe("the native spawn loads the container's guards", () => {
     expect(note).toContain(`\`${CONTAINER.app}\` → \`${APP}\``);
   });
 
+  // The native pi's agent dir is the user's own, shared by every install on
+  // the machine: a lens pass with no round ledger would append its cost rows
+  // there, each install's into the one file. MUTATION: drop
+  // QCR_LENS_LEDGER_FILE from NativeCompanion.piEnvPrefix (or stop reading it
+  // in lensRunConfigFromEnv) — the ledger lands in the agent dir and this fails.
+  it("its lens ledger is this install's own, never the user's shared agent dir; sessions stay put", () => {
+    const fresh = mkdtempSync(join(tmpdir(), "qcr-native-agentdir-"));
+    try {
+      const configOf = (stateDir: string) => {
+        const nc = new NativeCompanion(containerLc(), {
+          appRoot: process.cwd(),
+          agentDir: fresh,
+          configHome: CONFIG_HOME,
+          stateDir,
+        });
+        const env = Object.fromEntries(
+          nc
+            .piEnvPrefix()
+            .slice(1)
+            .map((kv) => [kv.slice(0, kv.indexOf("=")), kv.slice(kv.indexOf("=") + 1)]),
+        );
+        expect(env["QCR_LEDGER_FILE"]).toBeUndefined(); // no round: the companion's own passes
+        return lensRunConfigFromEnv(env, {} as PiHost, CFG.repo_dir);
+      };
+      const a = configOf("/host/state/a/companion-native");
+      const b = configOf("/host/state/b/companion-native");
+      expect(a.ledgerPath).toBe("/host/state/a/companion-native/lens-ledger.jsonl");
+      expect(b.ledgerPath).toBe("/host/state/b/companion-native/lens-ledger.jsonl");
+      expect(a.ledgerPath.startsWith(fresh)).toBe(false);
+      // only the ledger moves: an interactive pi with no round keeps no lens session
+      expect(a.sessionsDir).toBeUndefined();
+    } finally {
+      rmSync(fresh, { recursive: true, force: true });
+    }
+  });
+
   // The container's entrypoint links <agent dir>/agents at the image's agent
   // set; the native pi runs over the user's own agent dir, where nothing
   // links it, so its lens tool would find no agent at all. MUTATION: drop

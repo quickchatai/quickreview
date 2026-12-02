@@ -23,7 +23,8 @@
 #   pull            pull both images BY DIGEST, check the digests and the labels
 #   runspec         refuse an image whose qcr.runspec label is newer than
 #                   update.conf's: "re-run provision"
-#   stage-config    unpack the tar into config-home.next
+#   stage-config    unpack the tar into config-home.next, and take when the
+#                   controller staged it (the last run's config_at)
 #   config-check    the NEW image's `qcr config check --json` on it, with the
 #                   VM's secrets mounted read-only where the daemon has them
 #   redrain         the drain step's check again: a drain can lapse during the pulls
@@ -305,7 +306,12 @@ load_conf
 
 # ---- state of this run -----------------------------------------------------------
 
-TS="$(date -u +%Y%m%dT%H%M%SZ)"
+START_S="$(date -u +%s)"
+TS="$(date -u -d "@$START_S" +%Y%m%dT%H%M%SZ)"
+# When the controller staged the config this run ships (set at stage-config;
+# empty until then). The deploy tab reads it, not the run's own stamps, to say
+# whether a re-tune is on the VM.
+CONFIG_AT=""
 mkdir -p "${C[UPDATE_STATE_DIR]}"
 LOG_FILE="${C[UPDATE_STATE_DIR]}/update.log"
 STEP="start"
@@ -341,10 +347,13 @@ step() {
   [[ -z "$FAIL_AT" || "$FAIL_AT" != "$1" ]] || die "injected failure at step '$1' (test seam)"
 }
 
+# `at` is when the run ended (ok or not), `config_at` when the config it
+# shipped was staged (null for a run that ended before stage-config).
 record_last_run() {
-  local result="$1" detail="$2"
-  printf '{"version":%s,"at":%s,"result":%s,"step":%s,"detail":%s}\n' \
-    "$(json_str "$VERSION")" "$(json_str "$TS")" "$(json_str "$result")" "$(json_str "$STEP")" "$(json_str "$detail")" \
+  local result="$1" detail="$2" config_at=null
+  [[ -z "$CONFIG_AT" ]] || config_at="$(json_str "$CONFIG_AT")"
+  printf '{"version":%s,"at":%s,"config_at":%s,"result":%s,"step":%s,"detail":%s}\n' \
+    "$(json_str "$VERSION")" "$(json_str "$(date -u +%Y%m%dT%H%M%SZ)")" "$config_at" "$(json_str "$result")" "$(json_str "$STEP")" "$(json_str "$detail")" \
     >"${C[UPDATE_STATE_DIR]}/last-run.json" 2>/dev/null || true
 }
 
@@ -656,6 +665,16 @@ rm -rf "$CFG.next"
 mkdir -p "$CFG.next"
 tar -xf "$WORK/config.tar" --no-same-owner --no-same-permissions -C "$CFG.next"
 [[ -f "$CFG.next/config.toml" ]] || die "the config tar holds no config.toml"
+# When the controller staged this config: its newest mtime, which tar keeps.
+# deploy.sh stages by copying the config home, so each copy carries the
+# instant it was made; a tar made by hand carries its files' own edit times,
+# older still. Floored to the second, and never after this run started (a
+# file dated in the future is no staging time): an early stamp only reads a
+# re-tune as not yet shipped, a late one would read it as shipped.
+staged_s="$(find "$CFG.next" -type f -printf '%T@\n' | sort -n | tail -1)"
+staged_s="${staged_s%%.*}"
+[[ "$staged_s" =~ ^[0-9]+$ ]] && (( staged_s <= START_S )) || staged_s="$START_S"
+CONFIG_AT="$(date -u -d "@$staged_s" +%Y%m%dT%H%M%SZ)"
 chmod -R u+rwX,go+rX,go-w "$CFG.next"
 if [[ $TEST_MODE -eq 0 ]]; then chown -R "$UID_GID" "$CFG.next"; fi
 

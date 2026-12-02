@@ -86,8 +86,9 @@ export function configDriftText(d: ConfigDrift): string {
  * An instant, as ms since the epoch, from either spelling the deploy tab
  * meets: ISO 8601 extended (`2026-09-29T08:00:00Z`, `…:00.123Z` — the re-tune
  * log, deploy.sh's markers) or the compact basic form the VM's updater writes
- * (`20260929T080000Z`, deploy/qcr-update.sh `TS`), which `Date.parse` reads as
- * NaN. NaN for anything else: an unreadable time is no time.
+ * (`20260929T080000Z`, deploy/qcr-update.sh's `at` and `config_at`), which
+ * `Date.parse` reads as NaN. NaN for anything else: an unreadable time is no
+ * time.
  */
 export function instantMs(text: string): number {
   const basic = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/.exec(text);
@@ -108,9 +109,10 @@ export function instantMs(text: string): number {
  *   - drift `same`, `no-home`, or only config.toml changed → none: the VM runs
  *     these profiles (or nothing could ship them);
  *   - `never-shipped` → every logged re-tune that wrote a file is pending;
- *   - profiles `changed` → those written after the VM's last deploy (the
- *     BUILD_SHA marker's time, written on this machine by deploy.sh); with no
- *     readable deploy time, the latest re-tune, as unknown;
+ *   - profiles `changed` → those written after the VM's last deploy staged
+ *     its config (the updater's `config_at`: deploy.sh's copy of the config
+ *     home, before the run started — never the run's own stamps, which come
+ *     later); with no readable deploy time, the latest re-tune, as unknown;
  *   - drift `unknown` → the re-tunes since the last deploy, as unknown (with
  *     no readable deploy time either, the latest re-tune, as unknown).
  *
