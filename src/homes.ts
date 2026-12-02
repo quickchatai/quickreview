@@ -194,35 +194,15 @@ function packageInstall(
 export const DAEMON_RUNTIME_DIRS = ["verdict", "digest", "archive", "wt", "commands"] as const;
 
 /**
- * The daemon's other dirs beside its state, which no session addresses by a
- * relative path and `placeDaemonState` links nowhere: the sessions' pi home,
- * which holds the reviewer's model login, and the wake drop-boxes. Opened by
- * the rule alone (`operatorDir`).
+ * The sessions' pi home's name, which `operatorDir` places like a runtime dir
+ * but which no session addresses by a relative path, so `placeDaemonState`
+ * links it nowhere: it holds the reviewer's model login. Beside it the
+ * daemon keeps its wake drop-boxes, named by their writers
+ * (tests/single-shepherd.test.ts S4). A model-facing container that mounts a
+ * daemon's root hides these and the `DAEMON_RUNTIME_DIRS`, the state dir and
+ * the base clone (src/tui/companion.ts `daemonDirNames`).
  */
-export const DAEMON_PRIVATE_DIRS = ["pihome", "inject"] as const;
-
-/** A dir `operatorDir` places: a runtime dir or a private one. A new dir of the
- * daemon's joins one of the two lists, and with it `daemonRootDirs`. */
-export type DaemonDirName =
-  (typeof DAEMON_RUNTIME_DIRS)[number] | (typeof DAEMON_PRIVATE_DIRS)[number];
-
-/**
- * Every dir a daemon keeps under its root when it runs from a checkout or the
- * image, by its name there: its state (`operatorStateDir`, state.db among it),
- * the `DAEMON_RUNTIME_DIRS` and the `DAEMON_PRIVATE_DIRS` (`operatorDir`), and,
- * named `cloneDir`, the base clone of the reviewed repository (`baseCloneDir`).
- * A model-facing container that mounts such a root hides each
- * (src/tui/companion.ts `daemonCovers`): the pi home holds a credential, and the
- * rest is what the daemon trusts as its own record or runs its sessions on.
- */
-export function daemonRootDirs(cloneDir?: string): string[] {
-  return [
-    DAEMON_STATE_DIR,
-    ...DAEMON_RUNTIME_DIRS,
-    ...DAEMON_PRIVATE_DIRS,
-    ...(cloneDir ? [cloneDir] : []),
-  ];
-}
+export const DAEMON_PIHOME_DIR = "pihome";
 
 /**
  * A runtime dir's name in the daemon home, where its name under the root is
@@ -249,7 +229,7 @@ const DAEMON_HOME_NAMES: Readonly<Record<string, string>> = { commands: "daemon-
  */
 export function operatorDir(
   root: string,
-  name: DaemonDirName,
+  name: string,
   env: InstallEnv & { readonly QCR_IMAGE_TOOL_UID?: string } = process.env,
 ): string {
   return packageInstall(root, env)
@@ -266,8 +246,8 @@ export function operatorDir(
  * a dir the daemon home already holds (`wt`, `verdict`, `commands`, …) would
  * otherwise take that dir. The worktree manager clones here, and the
  * round-integrity check (src/execboundary.ts `roundIntegrityOpts`) watches the
- * git config it reads here. Under a root it is one of the daemon's dirs
- * (`daemonRootDirs`).
+ * git config it reads here. Under a root it is one of the daemon's dirs a
+ * model-facing container hides (src/tui/companion.ts `daemonDirNames`).
  */
 export function baseCloneDir(
   root: string,

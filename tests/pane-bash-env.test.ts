@@ -43,7 +43,7 @@ const tmp = mkdtempSync(join(tmpdir(), "pane-bash-env-"));
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
 
 /** The key the install keeps in its secrets dir, under a name the provider reads. */
-const KEY = "sk-model-env-key-not-for-a-pane-bash";
+const KEY = "model-env-key-not-for-a-pane-bash";
 const KEY_NAME = "SMOKE_PROVIDER_KEY";
 
 /** What the model's command prints: the key, a routing name, the memory

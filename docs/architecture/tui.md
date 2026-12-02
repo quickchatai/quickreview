@@ -463,8 +463,8 @@ host side of each is configured under `[companion]`:
 **The daemon's dirs under `/workspace` are hidden.** A daemon run from a
 checkout keeps its state (`state.db`), the sessions' pi home (the reviewer's
 model login), its wake drop-boxes, verdicts, worktrees, command channel,
-archive, digests and the base clone under that checkout (`src/homes.ts`
-`daemonRootDirs`, the daemon's own list), and `/workspace` is that checkout by
+archive, digests and the base clone under that checkout (`daemonDirNames`, from
+the names `src/homes.ts` places them by), and `/workspace` is that checkout by
 default. Each of them that is a directory there gets an empty tmpfs over it
 (`daemonCovers`; docker makes it root's, 0755, so the companion can neither read
 what is beneath nor write in it), and the companion's own channels inside one

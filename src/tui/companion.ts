@@ -36,7 +36,9 @@ import {
   CONFIG_FILE,
   companionGithubDir,
   configHome,
-  daemonRootDirs,
+  DAEMON_PIHOME_DIR,
+  DAEMON_RUNTIME_DIRS,
+  DAEMON_STATE_DIR,
   KEYS_FILE,
   homeProfileDirs,
   legacySecretsDir,
@@ -515,10 +517,15 @@ export function parseGateway(stdout: string): string {
   return /^\d{1,3}(\.\d{1,3}){3}$/.test(line.trim()) ? line.trim() : "";
 }
 
+/** The dir the daemon keeps its sessions' wake drop-boxes in under its root
+ * (src/sessions.ts `injectDir`, placed by src/homes.ts `operatorDir`), which the
+ * companion's own inject dir sits in: under the workspace, `<repo_dir>/inject/`. */
+export const INJECT_DIR = "inject";
+
 /** Host side of the companion's inject dir (`/workspace/inject/<session>`):
  * the rollover's day-open and `qcr setup`'s request land here. */
 export function companionInjectDir(cfg: Pick<CompanionConfig, "repo_dir" | "session">): string {
-  return `${cfg.repo_dir}/inject/${cfg.session}`;
+  return `${cfg.repo_dir}/${INJECT_DIR}/${cfg.session}`;
 }
 
 /** The rollover's day-open message lands in the inject dir as
@@ -1519,8 +1526,8 @@ export class CompanionLifecycle {
    * A daemon run from a checkout keeps its state (state.db), the sessions' pi
    * home (the reviewer's model login), its wake drop-boxes, verdicts,
    * worktrees, command channel, archive, digests and base clone under that
-   * checkout (src/homes.ts `daemonRootDirs`, the daemon's own list), and the
-   * companion's workspace is that checkout by default, read-write. Covered:
+   * checkout (`daemonDirNames`, the daemon's own names), and the companion's
+   * workspace is that checkout by default, read-write. Covered:
    * each of them that is a directory there. Not one that is absent: docker
    * makes a missing mount point on the host, root-owned, and in a package
    * install `<root>/<name>` must stay the link `placeDaemonState` makes, which
@@ -1533,9 +1540,28 @@ export class CompanionLifecycle {
   daemonCovers(): CompanionMount[] {
     const isDir = this.fs.isDir;
     if (isDir === undefined) return [];
-    return daemonRootDirs(this.daemonCloneDir)
+    return this.daemonDirNames()
       .filter((name) => isDir(join(this.cfg.repo_dir, name)))
       .map((name) => ({ dest: `${CONTAINER.workspace}/${name}`, source: "", tmpfs: true }));
+  }
+
+  /**
+   * Every dir a daemon keeps under its root when it runs from a checkout, by its
+   * name there, from the names the daemon places them by (src/homes.ts): its
+   * state (`operatorStateDir`), the `DAEMON_RUNTIME_DIRS` and the sessions' pi
+   * home (`operatorDir`), its wake drop-boxes (`INJECT_DIR`, the dir the
+   * companion's own inject dir sits in), and the base clone (`baseCloneDir`,
+   * `daemonCloneDir`). A new runtime dir of the daemon's is covered with no
+   * change here.
+   */
+  daemonDirNames(): string[] {
+    return [
+      DAEMON_STATE_DIR,
+      ...DAEMON_RUNTIME_DIRS,
+      DAEMON_PIHOME_DIR,
+      INJECT_DIR,
+      ...(this.daemonCloneDir ? [this.daemonCloneDir] : []),
+    ];
   }
 
   /**

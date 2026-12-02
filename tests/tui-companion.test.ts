@@ -2206,7 +2206,7 @@ describe("the daemon's dirs under the workspace", () => {
   it("covers each one that is a directory with an empty tmpfs, and binds the companion's channels back", () => {
     const ws = checkout("ws1", ["state", "pihome", "inject/pr-7", "verdict", "widget-app/.git"]);
     const argv = over(ws).lc.runArgv();
-    // in the daemon's own order (src/homes.ts daemonRootDirs); docker makes a
+    // in the daemon's own order (daemonDirNames); docker makes a
     // tmpfs root's, 0755: only root can write it
     expect(tmpfsOf(argv)).toEqual(
       ["state", "verdict", "pihome", "inject", "widget-app"].map(

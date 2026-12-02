@@ -74,7 +74,7 @@ import { buildPassPlan } from "./dispatch.js";
 import { ecosystemFor, type Ecosystem } from "@quickchatai/pi-quickreview/src/ecosystem.js";
 import type { HeuristicsExtension } from "@quickchatai/pi-quickreview/src/heuristics.js";
 import { homeProfileLookup } from "./install.js";
-import { baseCloneDir, operatorDir, operatorReportsDir } from "./homes.js";
+import { DAEMON_PIHOME_DIR, baseCloneDir, operatorDir, operatorReportsDir } from "./homes.js";
 import { findCiLinters, type CiLinter } from "@quickchatai/pi-quickreview/src/lintconfig.js";
 import {
   loadProfileEcosystem,
@@ -698,7 +698,7 @@ export async function nodeReplayIo(opts: {
   const mgr = new ReplaySessionManager({
     cfg: opts.cfg,
     root: opts.scratchRoot,
-    piHome: operatorDir(opts.sandboxRoot, "pihome"),
+    piHome: operatorDir(opts.sandboxRoot, DAEMON_PIHOME_DIR),
     tmux: new Tmux({ exec: run }),
   });
   return {

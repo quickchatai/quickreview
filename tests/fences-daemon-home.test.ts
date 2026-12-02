@@ -23,7 +23,8 @@
 // itself (`<root>/pihome`, `<root>/state/state.db`), and the companion's
 // default workspace IS that checkout, read-write. So the companion covers each
 // of the daemon's dirs it finds there with an empty tmpfs (src/tui/companion.ts
-// `daemonCovers`, over src/homes.ts `daemonRootDirs`). A mount is judged the way
+// `daemonCovers`, over the names the daemon places them by, `daemonDirNames`).
+// A mount is judged the way
 // docker stacks them: the deepest mount over a container path decides what is
 // there, so a tmpfs over `/workspace/pihome` hides what the bind of the
 // checkout at `/workspace` holds beneath it.
@@ -34,9 +35,10 @@ import { afterAll, describe, expect, it } from "vitest";
 import { isInside } from "@quickchatai/pi-quickreview/src/pathinside.js";
 import { COMPANION_DEFAULTS, githubCloneDir, resolveCompanionPaths } from "../src/config.js";
 import {
+  DAEMON_PIHOME_DIR,
+  DAEMON_RUNTIME_DIRS,
   baseCloneDir,
   daemonHome,
-  daemonRootDirs,
   operatorDir,
   operatorStateDir,
   placeDaemonState,
@@ -249,7 +251,7 @@ describe("a daemon run from a checkout", () => {
     mkdirSync(state, { recursive: true });
     const db = join(state, "state.db");
     writeFileSync(db, "");
-    const pihome = operatorDir(checkout, "pihome", env);
+    const pihome = operatorDir(checkout, DAEMON_PIHOME_DIR, env);
     expect(pihome).toBe(join(checkout, "pihome"));
     const login = join(pihome, ".pi", "agent", "auth.json");
     mkdirSync(dirname(login), { recursive: true });
@@ -283,8 +285,9 @@ describe("a daemon run from a checkout", () => {
 
   // MUTATION: return [] from CompanionLifecycle.daemonCovers (src/tui/companion.ts)
   // — /workspace shows the checkout's pi home and state.db, and this fails.
-  // MUTATION: drop "pihome" from DAEMON_PRIVATE_DIRS (src/homes.ts) — the pi
-  // home is no daemon dir to cover, its login shows, and this fails.
+  // MUTATION: drop DAEMON_PIHOME_DIR from CompanionLifecycle.daemonDirNames
+  // (src/tui/companion.ts) — the pi home is no daemon dir to cover, its login
+  // shows, and this fails.
   it("shows its pi home and state.db through no companion mount", () => {
     const daemon = bootCheckoutDaemon();
     mkdirSync(repo, { recursive: true });
@@ -304,9 +307,15 @@ describe("a daemon run from a checkout", () => {
       showing(mounts, g).map((at) => `${g} at ${at}`),
     );
     expect(exposed).toEqual([]);
-    // The covers are the daemon's own list (src/homes.ts), clone included.
-    expect(daemonRootDirs(githubCloneDir(github))).toEqual(
-      expect.arrayContaining(["state", "pihome", "inject", "widget-app"]),
+    // The covers are named by the daemon's own names (src/homes.ts), clone included.
+    expect(checkoutCompanion().daemonDirNames()).toEqual(
+      expect.arrayContaining([
+        "state",
+        DAEMON_PIHOME_DIR,
+        "inject",
+        "widget-app",
+        ...DAEMON_RUNTIME_DIRS,
+      ]),
     );
   });
 });

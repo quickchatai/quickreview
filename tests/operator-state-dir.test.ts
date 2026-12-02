@@ -29,7 +29,6 @@ import { gitConfigWatchPaths, roundIntegrityOpts } from "../src/execboundary.js"
 import { PiSessionManager } from "../src/sessions.js";
 import { fsDeniedLine } from "../src/fsdenied.js";
 import {
-  DAEMON_PRIVATE_DIRS,
   DAEMON_RUNTIME_DIRS,
   DaemonStateRefusal,
   baseCloneDir,
@@ -185,8 +184,7 @@ describe("operatorDir", () => {
     const local = join(tmp, "proj", "node_modules", "@quickchatai", "quickreview");
     const checkout = join(tmp, "checkout");
     expect(DAEMON_RUNTIME_DIRS).toEqual(["verdict", "digest", "archive", "wt", "commands"]);
-    expect(DAEMON_PRIVATE_DIRS).toEqual(["pihome", "inject"]);
-    for (const name of [...DAEMON_RUNTIME_DIRS, ...DAEMON_PRIVATE_DIRS]) {
+    for (const name of [...DAEMON_RUNTIME_DIRS, "inject", "pihome"]) {
       const home = name === "commands" ? "daemon-commands" : name;
       expect(operatorDir(global, name, env)).toBe(join(daemonHome(env), home));
       expect(operatorDir(local, name, env)).toBe(join(daemonHome(env), home));
