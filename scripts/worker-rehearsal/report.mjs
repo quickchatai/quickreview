@@ -5,26 +5,14 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { checkRow, readFacts, readResults } from "./report-lib.mjs";
 
 const [resultsPath, factsPath, out, sha] = process.argv.slice(2);
 const here = dirname(fileURLToPath(import.meta.url));
-const rows = readFileSync(resultsPath, "utf8")
-  .split("\n")
-  .filter(Boolean)
-  .map((l) => l.split("\t"));
-const facts = new Map(
-  readFileSync(factsPath, "utf8")
-    .split("\n")
-    .filter(Boolean)
-    .map((l) => l.split("\t"))
-    .map(([k, ...v]) => [k, v.join("\t")]),
-);
+const rows = readResults(resultsPath);
+const facts = readFacts(factsPath);
 const passed = rows.filter((r) => r[1] === "pass").length;
 const failed = rows.length - passed;
-const cell = (s) =>
-  String(s ?? "")
-    .replace(/\|/g, "\\|")
-    .replace(/\n/g, " ");
 const date = new Date().toISOString().slice(0, 10);
 const [imgId, imgSize] = (facts.get("release_image") ?? "? 0").split(" ");
 const [memId, memSize] = (facts.get("memory_image") ?? "? 0").split(" ");
@@ -53,10 +41,7 @@ md.push(
   "| | check | result | evidence |",
   "|---|---|---|---|",
 );
-for (const [id, status, title, detail] of rows)
-  md.push(
-    `| ${id} | ${cell(title)} | ${status === "pass" ? "pass" : "**FAIL**"} | ${cell(detail)} |`,
-  );
+for (const row of rows) md.push(checkRow(row));
 md.push("");
 md.push("## The capture", "");
 md.push(`- Stub: ${facts.get("capture") ?? "?"}`);
