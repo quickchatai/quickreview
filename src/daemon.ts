@@ -41,6 +41,7 @@ import {
 } from "@quickchatai/pi-quickreview/src/identity.js";
 import { REVIEW_SET_ASIDE_STALE_WINDOW_MS, type FeedbackEvent } from "./feedback.js";
 import { enforceLedgerFreshness } from "./ledgercheck.js";
+import { ledgerFilePath } from "./sessionpaths.js";
 import { readLedgerCarry } from "@quickchatai/pi-quickreview/src/ledgercarry.js";
 import type { RepoFactsQuery } from "./lessonselect.js";
 import { bootDrainFate, sweepExpiredLevers } from "./levers.js";
@@ -768,7 +769,7 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
       await enforceLedgerFreshness(
         {
           store,
-          ledgerPathFor: (n) => join(root, "state", "ledgers", `pr-${n}.md`),
+          ledgerPathFor: (n) => ledgerFilePath(root, `pr-${n}`),
           inject: (n, message) => hooks.inject(n, message),
           log,
         },
