@@ -363,7 +363,7 @@ export function composeAutoReview(o: ComposeAutoReviewOptions): AutoReviewPort {
     },
     proof: async () => {
       const p = recordedProof(engine(() => {}));
-      return p ? { pr: p.pr, verdict: p.verdict } : null;
+      return p ? { pr: p.pr, verdict: p.verdict, review_shown: p.review_shown } : null;
     },
     proofRound: (pr, progress) =>
       runProofRound(

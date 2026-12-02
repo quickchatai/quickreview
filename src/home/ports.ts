@@ -327,6 +327,10 @@ export interface SwitchOnAnswers {
 export interface ProofRound {
   pr: number;
   verdict: string;
+  /** Its review was shown to the person when it was recorded. False for a
+   * record an earlier build made (it said nothing of it) and for a review
+   * that went to GitHub instead of the dry-run record. */
+  review_shown: boolean;
 }
 
 export interface SwitchOnOutcome {
