@@ -149,6 +149,9 @@ export interface NamespaceHealth {
   reason?: string;
   /** Entries listed but not readable — a narrowing, not an outage. */
   unreadable: number;
+  /** Folders under the root whose listing failed while the root answered —
+   * their entries are unknown: a narrowing, not an outage. Absent = none. */
+  unlisted?: number;
 }
 
 /**
@@ -243,6 +246,12 @@ interface Namespace {
    * reset. */
   busy: number;
   health: NamespaceHealth;
+  /** Whether this sweep's root listing answered (an absent root is an
+   * answer: known-empty). Set by the sweep of a store this class built,
+   * cleared with `gaps` by the first concurrent arrival; undefined for an
+   * injected store or a sweep that threw — then any failed listing or lost
+   * connection is judged an outage, as nothing says the root answered. */
+  rootAnswered?: boolean;
   /** The key this namespace's client would send, read the same lazy way.
    * The client reports `no_key` only once per lifetime, while every sweep
    * clears `gaps` — so without this a second read of a keyless namespace
@@ -374,9 +383,13 @@ export class TuiMemoryStore implements HealthyMemoryStore {
     });
     // Client gaps cover failed requests. A sweep can also reject a successful
     // listing whose files all vanished; preserve that diagnostic at the TUI seam.
+    // The sweep also says whether the ROOT answered — a client gap does not
+    // carry its uri, and only the root's failure makes the namespace down.
+    const root = client.memoriesRoot().replace(/\/+$/, "");
     store.read = async () => {
       const sweep = await store.sweep();
       const slot = this.ns.find((n) => n.user === user);
+      if (slot) slot.rootAnswered = !sweep.unread.some((m) => m.startsWith(`ls ${root}:`));
       if (slot && slot.gaps.length === 0)
         for (const message of sweep.unread)
           slot.gaps.push({
@@ -501,7 +514,10 @@ export class TuiMemoryStore implements HealthyMemoryStore {
   /** Start one operation on a namespace: the first concurrent one clears the
    * previous gaps, a keyless namespace is noted, and the busy count rises. */
   private enter(n: Namespace, op: string): void {
-    if (n.busy === 0) n.gaps = [];
+    if (n.busy === 0) {
+      n.gaps = [];
+      n.rootAnswered = undefined;
+    }
     this.noteMissingKey(n, op);
     n.busy += 1;
   }
@@ -514,23 +530,40 @@ export class TuiMemoryStore implements HealthyMemoryStore {
     n.gaps.push({ op, status: 0, code: "no_key", message: "no OpenViking key configured" });
   }
 
-  /** Classify this namespace's sweep: down, degraded, or clean. */
+  /**
+   * Classify this namespace's sweep: down, degraded, or clean. Down is no key
+   * to ask with, or a root that did not answer its listing — nothing of the
+   * namespace is known. A folder under an answering root whose listing
+   * failed, or a file that could not be read (an HTTP error or a connection
+   * lost on that one request), narrows the read: what its siblings gave is
+   * still read, and is shown and filed from, beside a warning.
+   */
   private settle(n: Namespace, listed: number): void {
-    const fatal = n.gaps.find(
-      (g) => g.op === "ls" || g.code === "no_key" || g.code === "transport",
-    );
+    const fatal =
+      n.gaps.find((g) => g.code === "no_key") ??
+      (n.rootAnswered === true
+        ? undefined
+        : n.gaps.find((g) => g.op === "ls" || g.code === "transport"));
     if (fatal) {
       n.health = { user: n.user, ok: false, reason: this.describe(n.user, fatal), unreadable: 0 };
       return;
     }
     const unreadable = n.gaps.filter((g) => g.op === "read").length;
+    const unlisted = n.gaps.filter((g) => g.op === "ls").length;
+    const narrowed = [
+      ...(unlisted > 0
+        ? [`${unlisted} ${n.user} memory folder${unlisted === 1 ? "" : "s"} could not be listed`]
+        : []),
+      ...(unreadable > 0
+        ? [`${unreadable} of ${listed + unreadable} ${n.user} entries could not be read`]
+        : []),
+    ];
     n.health = {
       user: n.user,
       ok: true,
       unreadable,
-      ...(unreadable > 0
-        ? { reason: `${unreadable} of ${listed + unreadable} ${n.user} entries could not be read` }
-        : {}),
+      ...(unlisted > 0 ? { unlisted } : {}),
+      ...(narrowed.length > 0 ? { reason: narrowed.join("; ") } : {}),
     };
   }
 
@@ -587,7 +620,9 @@ export class TuiMemoryStore implements HealthyMemoryStore {
     }
     const notes = [
       ...down.map((h) => `${h.user} memory unreachable — ${h.reason ?? "no answer"}`),
-      ...namespaces.filter((h) => h.ok && h.unreadable > 0).map((h) => h.reason!),
+      ...namespaces
+        .filter((h) => h.ok && (h.unreadable > 0 || (h.unlisted ?? 0) > 0))
+        .map((h) => h.reason!),
     ];
     return {
       ok: down.length === 0,

@@ -121,7 +121,7 @@ export function memoryRefUnread(health: MemoryHealth | undefined, ref: string): 
   const relevant =
     user === "" ? health.namespaces : health.namespaces.filter((h) => h.user === user);
   const gaps = relevant
-    .filter((h) => !h.ok || h.unreadable > 0)
+    .filter((h) => !h.ok || h.unreadable > 0 || (h.unlisted ?? 0) > 0)
     .map((h) => `${h.user}: ${h.reason ?? (h.ok ? "entries unreadable" : "unreachable")}`);
   return gaps.length === 0 ? null : gaps.join(" · ");
 }
