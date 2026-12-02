@@ -24,5 +24,6 @@ export function findingRowFields(f: RoundFindingInput) {
     thread_id: f.thread_id ?? null,
     title: f.title ?? null,
     lens_ids: JSON.stringify(canonicalLensIds(f.lens ?? "")),
+    security_outcome: f.security_outcome ?? null,
   };
 }

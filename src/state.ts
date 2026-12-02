@@ -2021,6 +2021,11 @@ export class StateStore {
       // numbers the base's side, NULL on the default right side. A row from
       // before the column reads as the right side, as it always did.
       "ALTER TABLE round_findings ADD COLUMN side TEXT",
+      // A security candidate's outcome as the validator wrote it
+      // (`security_outcome`, the closed set): the one sign of a partial chain
+      // whose kind and word do not say so (`partialChainFindings`). NULL on a
+      // non-security entry and on a row recorded before the column.
+      "ALTER TABLE round_findings ADD COLUMN security_outcome TEXT",
       // The learner: the state a captured REVIEW was submitted
       // with (`approved` | `changes_requested` | `commented`, GitHub's own
       // word, lowercased). Nullable: inline and top-level comments have none,
@@ -3003,18 +3008,20 @@ export class StateStore {
       `INSERT INTO round_findings
          (pr, round_id, round_no, head_sha, finding_key, path, line, lens, tier, unplanned,
           severity, confidence, reachability, kind, disposition, axis, word, reason, evidence,
-          posted_as, raised_in_round, thread_id, recorded_at, title, lens_ids, side)
+          posted_as, raised_in_round, thread_id, recorded_at, title, lens_ids, side,
+          security_outcome)
        VALUES
          (@pr, @round_id, @round_no, @head_sha, @finding_key, @path, @line, @lens, @tier, @unplanned,
           @severity, @confidence, @reachability, @kind, @disposition, @axis, @word, @reason, @evidence,
-          @posted_as, @raised_in_round, @thread_id, @recorded_at, @title, @lens_ids, @side)
+          @posted_as, @raised_in_round, @thread_id, @recorded_at, @title, @lens_ids, @side,
+          @security_outcome)
        ON CONFLICT(pr, round_no, finding_key) DO UPDATE SET
          round_id=@round_id, head_sha=@head_sha, path=@path, line=@line, lens=@lens, tier=@tier,
          unplanned=@unplanned, severity=@severity, confidence=@confidence, reachability=@reachability,
          kind=@kind, disposition=@disposition, axis=@axis, word=@word, reason=@reason,
          evidence=@evidence, posted_as=@posted_as, raised_in_round=@raised_in_round,
          thread_id=@thread_id, recorded_at=@recorded_at, title=@title, lens_ids=@lens_ids,
-         side=@side`,
+         side=@side, security_outcome=@security_outcome`,
     );
     const write = this.db.transaction((rows: readonly RoundFindingInput[]) => {
       for (const f of rows) {
@@ -3098,15 +3105,16 @@ export class StateStore {
   /** The `partial-chain` records on a PR — exploit chains with more than
    * one unproven hop, never posted — newest round first, at most `limit`.
    * The chain's `delta` row reads them as unconfirmed leads. A partial chain
-   * is told by its kind (the lens judged it partial) or by the validator's
-   * DOUBTED word `partial-chain` on a chain the lens wrote `exploit-chain`,
-   * as secevidence.ts `isPartialChain` tells one; `security_outcome` has no
-   * column here. */
+   * is told by its kind (the lens judged it partial), by the validator's
+   * DOUBTED word `partial-chain` on a chain the lens wrote `exploit-chain`, or
+   * by the validator's written outcome alone (`security_outcome`, stored on
+   * the closed set), as secevidence.ts `isPartialChain` tells one. */
   partialChainFindings(pr: number, limit = 10): RoundFindingRow[] {
     return this.db
       .prepare(
         `SELECT * FROM round_findings WHERE pr = ?
-          AND (kind LIKE 'partial-chain%' OR lower(trim(coalesce(word, ''))) = 'partial-chain')
+          AND (kind LIKE 'partial-chain%' OR lower(trim(coalesce(word, ''))) = 'partial-chain'
+            OR security_outcome = 'partial-chain')
           ORDER BY round_no DESC, id DESC LIMIT ?`,
       )
       .all(pr, Math.max(0, limit)) as RoundFindingRow[];

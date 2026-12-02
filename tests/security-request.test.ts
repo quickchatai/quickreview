@@ -56,6 +56,8 @@ import type { ExecFn } from "@quickchatai/pi-quickreview/src/execfn.js";
 import { SECURITY_FAMILY } from "@quickchatai/pi-quickreview/src/passes.js";
 import { computeSecurityFacts } from "@quickchatai/pi-quickreview/src/secfacts.js";
 import type { RoundFindingRow } from "@quickchatai/pi-quickreview/src/storerows.js";
+import { parseFindingsRecord } from "@quickchatai/pi-quickreview/src/findingsrecord.js";
+import { isPartialChain } from "@quickchatai/pi-quickreview/src/secevidence.js";
 import type { RoundOrder, SessionHooks } from "@quickchatai/pi-quickreview/src/types.js";
 import { HEAVY_TIMEOUT_MS } from "./helpers/suite-timeouts.js";
 
@@ -1436,6 +1438,55 @@ describe("earlier rounds' partial chains", () => {
         .sort(),
     ).toEqual(["lens-partial", "validator-partial"]);
     expect(partialChainLeads(store.partialChainFindings(9))).toHaveLength(2);
+    store.close();
+  });
+
+  // The validator may say a chain is partial only in its outcome
+  // (`security_outcome: partial-chain`), beside a kind of `exploit-chain` and
+  // a word that is not `partial-chain`: isPartialChain reads it as one, and so
+  // must the store, or the next round's `delta` row never sees the lead.
+  // MUTATION: drop the `OR security_outcome = 'partial-chain'` clause from
+  // StateStore.partialChainFindings (or stop storing the outcome) — this fails.
+  it("the store hands back a partial chain told only by its outcome", () => {
+    const store = new StateStore(":memory:");
+    const parsed = parseFindingsRecord(
+      {
+        pr: 9,
+        round: 1,
+        findings: [
+          {
+            key: "outcome-partial",
+            path: "app/export.py",
+            line: 12,
+            lens: "pass-sec-exploit-chain:forward",
+            kind: "exploit-chain",
+            disposition: "doubted",
+            word: "unverifiable",
+            security_outcome: "partial-chain",
+            title: "export reads any tenant",
+          },
+          {
+            key: "outcome-question",
+            path: "app/export.py",
+            line: 20,
+            lens: "pass-sec-exploit-chain:forward",
+            kind: "exploit-chain",
+            disposition: "doubted",
+            word: "unverifiable",
+            security_outcome: "question",
+            title: "one hop to check",
+          },
+        ],
+      },
+      9,
+      1,
+    );
+    const findings = parsed.record?.findings ?? [];
+    expect(findings).toHaveLength(2);
+    const outcomePartial = findings.find((f) => f.key === "outcome-partial")!;
+    expect(isPartialChain(outcomePartial)).toBe(true);
+    store.recordRoundFindings({ pr: 9, round_id: null, round_no: 1, head_sha: "h1" }, findings);
+    expect(store.partialChainFindings(9).map((r) => r.finding_key)).toEqual(["outcome-partial"]);
     store.close();
   });
 });

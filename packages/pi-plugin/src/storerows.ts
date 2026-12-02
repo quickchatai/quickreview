@@ -170,6 +170,10 @@ export interface RoundFindingRow {
   /** Canonical lens ids, a JSON array (`packages/pi-plugin/src/lensids.ts`). Null
    * only on a row the boot migration has not reached yet. */
   lens_ids: string | null;
+  /** A security candidate's outcome as the validator wrote it, on the closed
+   * set (`packages/pi-plugin/src/secevidence.ts`); null when the entry carried
+   * none, and on a row recorded before the column. */
+  security_outcome?: string | null;
 }
 
 /** One prior finding a follow-up round was handed, or reported on
@@ -215,6 +219,7 @@ export interface RoundFindingInput {
   raised_in_round?: number | null;
   thread_id?: number | null;
   title?: string | null;
+  security_outcome?: string | null;
 }
 
 /**
