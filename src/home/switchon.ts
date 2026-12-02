@@ -234,7 +234,9 @@ export function machineChecksStep(o: MachineCheckOptions = {}): OnboardingStep {
 
 /** Start a stack that was brought up before and switched off since: its
  * containers and volumes are all there, so this is the whole of a second
- * switch-on. Before the first bring-up there is nothing to start. */
+ * switch-on. A stack whose containers were removed since (`docker compose
+ * down`) has its daemon created again over the same volumes. Before the
+ * first bring-up there is nothing to start. */
 export function daemonStartStep(): OnboardingStep {
   const state = async (ctx: Parameters<OnboardingStep["run"]>[0]): Promise<StepReport> => {
     const ps = await composePs(ctx.adapters.runner, rootOf(ctx.adapters));
@@ -267,14 +269,34 @@ export function daemonStartStep(): OnboardingStep {
       const now = await state(ctx);
       if (now.ok) return now;
       const root = rootOf(ctx.adapters);
+      const said = (r: { stdout: string; stderr: string }): string =>
+        (r.stderr || r.stdout).trim().slice(0, 300) || "no output";
       const r = await ctx.adapters.runner.run(
         "docker",
         composeArgs(root, ["start", DAEMON_SERVICE]),
       );
-      return r.code === 0
+      if (r.code === 0)
+        return {
+          ok: true,
+          checks: [{ name: "daemon", ok: true, detail: "started, with its data as it was" }],
+        };
+      // `docker compose down` removes the containers and keeps the volumes:
+      // the record says brought up, and there is nothing left to start. The
+      // daemon is created again from the compose file, over the same volumes.
+      const up = await ctx.adapters.runner.run(
+        "docker",
+        composeArgs(root, ["up", "-d", DAEMON_SERVICE]),
+      );
+      return up.code === 0
         ? {
             ok: true,
-            checks: [{ name: "daemon", ok: true, detail: "started, with its data as it was" }],
+            checks: [
+              {
+                name: "daemon",
+                ok: true,
+                detail: `created again from the compose file (its container could not be started: ${said(r)}), with its data as it was`,
+              },
+            ],
           }
         : {
             ok: false,
@@ -282,7 +304,7 @@ export function daemonStartStep(): OnboardingStep {
               {
                 name: "daemon",
                 ok: false,
-                detail: `\`docker compose start ${DAEMON_SERVICE}\` exited ${r.code}: ${(r.stderr || r.stdout).trim().slice(0, 300) || "no output"}`,
+                detail: `\`docker compose start ${DAEMON_SERVICE}\` exited ${r.code}: ${said(r)}; \`docker compose up -d ${DAEMON_SERVICE}\` exited ${up.code}: ${said(up)}`,
               },
             ],
           };
