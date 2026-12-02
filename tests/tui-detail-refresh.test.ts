@@ -258,30 +258,54 @@ it("drops an events response after the app stopped", async () => {
   expect(callbacks).toBe(0);
 });
 
-it("an older events response finishing late never replaces a newer one", async () => {
-  const h = harness();
-  const finishes: Array<(r: RemoteResult) => void> = [];
-  (h.app as unknown as { ssh: SshRunner }).ssh = (() =>
-    new Promise<RemoteResult>((r) => finishes.push(r))) as SshRunner;
-  const app = h.app as unknown as { refreshEvents(): Promise<void>; rawEvents: unknown[] };
-  const older = app.refreshEvents();
-  const newer = app.refreshEvents();
+describe("the events strip", () => {
   const ev = (kind: string) => ({ ts: "2026-10-22T10:00:00Z", kind, pr: null, payload: null });
-  finishes[1]!({
+  const answer = (events: unknown[]): RemoteResult => ({
     ok: true,
-    stdout: JSON.stringify({ events: [ev("newer")] }),
+    stdout: JSON.stringify({ events }),
     stderr: "",
     code: 0,
   });
-  await newer;
-  finishes[0]!({
-    ok: true,
-    stdout: JSON.stringify({ events: [ev("older")] }),
-    stderr: "",
-    code: 0,
+
+  // One read at a time, so an older response can never land after a newer
+  // one: there is no newer one while it is in flight.
+  it("a refresh while an events read is in flight starts no second read, and the first lands", async () => {
+    const h = harness();
+    const finishes: Array<(r: RemoteResult) => void> = [];
+    (h.app as unknown as { ssh: SshRunner }).ssh = (() =>
+      new Promise<RemoteResult>((r) => finishes.push(r))) as SshRunner;
+    const app = h.app as unknown as { refreshEvents(): Promise<void>; rawEvents: unknown[] };
+    const first = app.refreshEvents();
+    const second = app.refreshEvents();
+    expect(finishes).toHaveLength(1);
+    await second;
+    finishes[0]!(answer([ev("first")]));
+    await first;
+    expect(app.rawEvents).toEqual([ev("first")]);
+    void app.refreshEvents(); // settled: the next refresh reads again
+    expect(finishes).toHaveLength(2);
   });
-  await older;
-  expect(app.rawEvents).toEqual([ev("newer")]);
+
+  // A read slower than the poll used to be superseded by the next tick's read
+  // every time, so no response ever landed. MUTATION: start a read every tick
+  // and keep only the newest response — red.
+  it("events reads slower than the poll still land", async () => {
+    const finishes: Array<(r: RemoteResult) => void> = [];
+    const h = harness((_host, argv) =>
+      argv.includes("events")
+        ? new Promise<RemoteResult>((r) => finishes.push(r))
+        : Promise.resolve({ ok: false, stdout: "", stderr: "", code: 1 }),
+    );
+    // Three ticks while the first read is still out: its answer arrives
+    // after the later ticks fired, as every answer does at that latency.
+    h.poll(snap("aaa"));
+    h.poll(snap("aaa"));
+    h.poll(snap("aaa"));
+    finishes[0]!(answer([ev("slow")]));
+    await flush();
+    expect(h.app.rawEvents).toEqual([ev("slow")]);
+    expect(finishes).toHaveLength(1); // the later ticks stacked no reads
+  });
 });
 
 it("selecting another PR (click, wheel, deep link) drops a cancelled message draft like j/k does", () => {

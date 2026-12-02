@@ -216,7 +216,8 @@ export class App {
   private selectedPr: number | undefined;
   private detailSeq = 0;
   private progressSeq = 0;
-  private eventsSeq = 0;
+  /** An events read is in flight: a poll that finds one lets it answer. */
+  private eventsReading = false;
   /** Stale-while-revalidate detail cache: paint the last known payload
    * instantly on selection, refresh over ssh behind it. */
   private readonly detailCache = new Map<number, { payload: WhyPayload; fetched_at: number }>();
@@ -736,9 +737,19 @@ export class App {
   }
 
   private async refreshEvents(): Promise<void> {
-    const seq = ++this.eventsSeq;
-    const res = await this.ssh(this.cfg.ssh_host, eventsArgv(this.cfg, 50));
-    if (this.stopped || !res.ok || seq !== this.eventsSeq) return; // a newer read superseded this one
+    // One read at a time. Starting one every tick and keeping only the newest
+    // answer discarded EVERY answer while a read took longer than a tick, and
+    // the strip never moved; with one in flight there is no newer read for an
+    // older answer to overwrite either.
+    if (this.eventsReading) return;
+    this.eventsReading = true;
+    let res: Awaited<ReturnType<SshRunner>>;
+    try {
+      res = await this.ssh(this.cfg.ssh_host, eventsArgv(this.cfg, 50));
+    } finally {
+      this.eventsReading = false;
+    }
+    if (this.stopped || !res.ok) return;
     try {
       const parsed = JSON.parse(res.stdout) as {
         events: Array<{ ts: string; kind: string; pr: number | null; payload: string | null }>;
