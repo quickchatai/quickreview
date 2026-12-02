@@ -36,7 +36,7 @@ import { join } from "node:path";
 import { mintAppJwt, USER_TOKEN_FILE } from "@quickchatai/pi-quickreview/src/githubAuth.js";
 import { loadConfig } from "../../config.js";
 import { operatorCommandWriteScriptAt } from "../../operatorwrite.js";
-import { commandWriteFailure, noReceiptReason } from "../../commandoutcome.js";
+import { commandWriteFailure, noReceiptReason, outcomeUnknownLine } from "../../commandoutcome.js";
 import { CHOICE_KEYS, userAuthRecorded } from "../choices.js";
 import { readTextOrNull } from "../engine.js";
 import type {
@@ -557,9 +557,11 @@ export function proofRoundStep(opts: ProofStepOptions = {}): OnboardingStep {
 
   /** Send `review-now` for `pr` and wait for the daemon's receipt. `refused`
    * means the daemon read the command and said no (its reason is the answer);
-   * otherwise a failure is the channel itself (write or no receipt).
-   * `unknown`: the write was never confirmed and no receipt came, so whether
-   * the review was asked for is not known either way. */
+   * otherwise a failure is the write itself, refused by its own script.
+   * `unknown`: no receipt came, so whether the daemon takes the request is not
+   * known either way — a confirmed write sits in its command directory waiting
+   * to be read, an unconfirmed one may. Never a refusal, and never "not asked":
+   * the caller is owed a round newer than the last one. */
   async function requestReview(
     ctx: StepContext,
     transport: StackTransport,
@@ -607,10 +609,12 @@ export function proofRoundStep(opts: ProofStepOptions = {}): OnboardingStep {
             : "no reason given",
       };
     }
+    // No receipt: the daemon has not answered, which proves nothing about the
+    // request — the same rule every operator command sender keeps.
     return {
       ok: false,
       refused: false,
-      unknown: failed !== undefined,
+      unknown: true,
       detail: noReceiptReason(
         failed,
         `no answer to ${name} after ${resultAttempts} reads — the daemon may still be starting`,
@@ -791,13 +795,13 @@ export function proofRoundStep(opts: ProofStepOptions = {}): OnboardingStep {
       // Ask for the review — unless one is already under way, or this is a
       // re-run that only has to show the round it already recorded.
       let requested = false;
-      // The request may have reached the daemon: whether it did is unknown.
-      let unconfirmed = false;
+      // Asked, with no answer: whether the daemon takes the request is unknown.
+      let unanswered = false;
       let requestNote = "";
       if (!resumable && !inFlight) {
         const sent = await requestReview(ctx, transport, pr);
         requested = sent.ok;
-        unconfirmed = sent.unknown;
+        unanswered = sent.unknown;
         requestNote = sent.detail;
         if (!sent.ok && sent.refused)
           return {
@@ -818,7 +822,7 @@ export function proofRoundStep(opts: ProofStepOptions = {}): OnboardingStep {
           sent.ok
             ? `asked the daemon to review #${pr} now (${sent.detail}) — no label needed`
             : sent.unknown
-              ? `asked the daemon to review #${pr} now, ${sent.detail}; following #${pr} for a round newer than the last one, or for the label "${label}"`
+              ? `asked the daemon to review #${pr} now, ${outcomeUnknownLine(sent.detail)}; following #${pr} for a round newer than the last one, or for the label "${label}"`
               : `could not ask the daemon directly (${sent.detail}); following #${pr} in case it is labelled "${label}"`,
         );
       }
@@ -827,7 +831,7 @@ export function proofRoundStep(opts: ProofStepOptions = {}): OnboardingStep {
       // review before the one it waits for, never that one. A request whose
       // outcome is unknown may have queued that newer round, so an older one
       // is not its answer either.
-      const owed = requested || unconfirmed || (!resumable && first.obs.state === "queued");
+      const owed = requested || unanswered || (!resumable && first.obs.state === "queued");
       const floor = owed ? (before?.round_no ?? 0) : -Infinity;
 
       log(
@@ -886,7 +890,7 @@ export function proofRoundStep(opts: ProofStepOptions = {}): OnboardingStep {
             pollAttempts,
             pollIntervalMs,
             transport,
-            requested ? requestNote : null,
+            requested || unanswered ? { answered: requested, note: requestNote } : null,
           ),
         ],
       };
@@ -1125,8 +1129,9 @@ function timeoutCheck(
   attempts: number,
   intervalMs: number,
   transport: StackTransport,
-  /** Set when the review was asked for directly (review-now): its receipt. */
-  requested: string | null = null,
+  /** Set when the review was asked for directly (review-now): the daemon's
+   * receipt, or — when none came — why its outcome is unknown. */
+  asked: { answered: boolean; note: string } | null = null,
 ): CheckResult {
   const minutes = Math.round((attempts * intervalMs) / 60_000);
   return {
@@ -1135,11 +1140,15 @@ function timeoutCheck(
     detail:
       `no finished round for #${pr} after ${minutes} minutes of watching (last seen: ${last || "nothing at all"}). ` +
       "Nothing is broken by this — the wizard simply stopped waiting, and running this step again picks the watch back up.\n" +
-      (requested !== null
-        ? `The review WAS asked for directly (the daemon answered: ${requested}), so no label is needed. A first round on a ` +
-          "big PR can take a while; `qcr tui " +
-          `${pr}\` shows the round's own live log. If it never started:\n`
-        : "") +
+      (asked === null
+        ? ""
+        : asked.answered
+          ? `The review WAS asked for directly (the daemon answered: ${asked.note}), so no label is needed. A first round on a ` +
+            "big PR can take a while; `qcr tui " +
+            `${pr}\` shows the round's own live log. If it never started:\n`
+          : `The review was asked for directly, ${outcomeUnknownLine(asked.note)}. The daemon may still take it; ` +
+            "`qcr tui " +
+            `${pr}\` shows whether a round started. If none ever does:\n`) +
       "What to check, in the order that actually finds it:\n" +
       `① the label on #${pr} must be exactly "${label}" — the daemon matches the name from [github] trigger_label, and a ` +
       "near-miss looks like nothing happening;\n" +
