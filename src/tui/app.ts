@@ -47,7 +47,13 @@ import { PiMirror } from "./pipane.js";
 import { TranscriptViewer, paneSurface, surfaceSession, type PaneSurface } from "./viewer.js";
 import type { ControlOutcome, ControlRequest } from "./livecontrol.js";
 import type { Command } from "../commands.js";
-import { newViewerInput, viewerInputKey, type ViewerInput } from "./viewerinput.js";
+import {
+  newViewerInput,
+  releaseViewerInput,
+  restoreDraft,
+  viewerInputKey,
+  type ViewerInput,
+} from "./viewerinput.js";
 import { PANE_ESCAPE, isEndKey, keysToTmux } from "./termmirror.js";
 import { Poller } from "./poll.js";
 import { parseRoundProgress } from "@quickchatai/pi-quickreview/src/round-progress.js";
@@ -303,8 +309,18 @@ export class App {
 
   /** A round (or an answer) is running for the PR: the viewer's ⏎ steers it. */
   private roundRunning(pr: number): boolean {
-    const runtime = this.runtimeOf(pr);
-    return runtime === "worker" || runtime === "answer";
+    return this.runningRound(pr) !== undefined;
+  }
+
+  /** What is running for the PR, as a token that changes when another round
+   * starts — an abort confirmed for one round must never reach the next.
+   * Undefined: nothing runs. An answer carries no round, so its token is the
+   * runtime alone. */
+  private runningRound(pr: number): string | undefined {
+    const row = this.view.snapshot?.prs.find((p) => p.number === pr);
+    if (row?.runtime !== "worker" && row?.runtime !== "answer") return undefined;
+    const round = row.current_round;
+    return round ? `${row.runtime}:r${round.round_no}@${round.started_at}` : row.runtime;
   }
 
   /** The viewer's input line per PR: a draft survives moving to another PR. */
@@ -385,6 +401,10 @@ export class App {
     if (this.piTimer) clearInterval(this.piTimer);
     this.piTimer = undefined;
     if (!this.view.piFocus) return;
+    // A pending abort prompt was asked of this keyboard: it goes with it.
+    const held = this.piFocusPr;
+    const line = held !== undefined ? this.viewerInputs.get(held) : undefined;
+    if (held !== undefined && line) this.viewerInputs.set(held, releaseViewerInput(line));
     this.view.piFocus = false;
     this.piFocusPr = undefined;
     this.piFocusSession = undefined;
@@ -1724,12 +1744,24 @@ export class App {
         : effect.kind === "message"
           ? { kind: "message", pr, text: effect.text, may_post: effect.may_post }
           : { kind: effect.kind, pr, text: effect.text };
+    // ⏎ cleared the draft at once; a send that definitively did not land
+    // gives it back to retry. One that may have landed (queued, unacked)
+    // does not: a retry could deliver it twice.
+    const giveBack = (): void => {
+      if (effect.t !== "send") return;
+      this.viewerInputs.set(pr, restoreDraft(this.viewerInputOf(pr), effect.text));
+      this.syncPiPane();
+    };
     const send = this.hooks.liveControl;
     if (!send) {
       this.view.noticeLine = `✖ ${req.kind} #${pr} not sent (no control route wired)`;
+      giveBack();
       return;
     }
-    void send(req, this).then(() => this.repaint());
+    void send(req, this).then((outcome) => {
+      if (outcome?.state === "refused" || outcome?.state === "failed") giveBack();
+      this.repaint();
+    });
   }
 
   /** Step the viewer's stream (`[ ]`) or round (`< >`) and read what it now shows. */
@@ -1750,7 +1782,8 @@ export class App {
     const raw = buf.toString("utf8");
     // The input line first: it takes text, ⏎, Alt-⏎, Alt-p and the abort
     // prompt. The navigation keys below are the line's only when it is empty.
-    const typed = viewerInputKey(this.viewerInputOf(pr), raw, this.roundRunning(pr));
+    const round = this.runningRound(pr);
+    const typed = viewerInputKey(this.viewerInputOf(pr), raw, round !== undefined, round);
     if (typed.handled) {
       this.viewerInputs.set(pr, typed.state);
       this.applyViewerEffect(pr, typed.effect);

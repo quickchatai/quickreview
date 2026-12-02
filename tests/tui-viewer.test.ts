@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { TUI_DEFAULTS, type TuiConfig } from "../src/config.js";
+import { piHeader } from "../src/tui/board.js";
 import { stripAnsi } from "../src/tui/paint.js";
 import { liveListArgv, liveReadArgv } from "../src/tui/remote.js";
 import { TranscriptViewer, paneSurface, surfaceSession, wrapRow } from "../src/tui/viewer.js";
@@ -579,6 +580,94 @@ describe("TranscriptViewer — selfimprove src-tui-9", () => {
     appendFileSync(path, rows(4001, 4001));
     await v.refresh(7);
     expect(shown(v.view(7))).toEqual(parked);
+  });
+
+  // d8a14a7a127d: an empty listing used to count as "never listed", so a PR
+  // with no transcript (or a round with no logs yet) listed the box on every
+  // refresh instead of every few seconds.
+  it("a PR with no transcript, or a round with no logs, is listed on the throttle too", async () => {
+    const roots = {
+      "no directory": ROOT("no-dir"),
+      "no round": ROOT("no-round"),
+      "an empty round": ROOT("empty-round"),
+    };
+    mkdirSync(join(roots["no round"], "state", "live", "pr-7"), { recursive: true });
+    mkdirSync(join(roots["an empty round"], "state", "live", "pr-7", "r1"), { recursive: true });
+    for (const [what, root] of Object.entries(roots)) {
+      const { v, runner } = viewerOver(root);
+      await v.refresh(7);
+      const first = lists(runner.calls).length;
+      await v.refresh(7);
+      await v.refresh(7);
+      expect(lists(runner.calls).length, what).toBe(first);
+      clock += 4_000;
+      await v.refresh(7);
+      expect(lists(runner.calls).length, what).toBe(first * 2);
+    }
+  });
+
+  it("stepping onto another round lists it at once, whatever the clock says", async () => {
+    const root = fixture("step-lists");
+    put(root, "pr-7/r2/main.jsonl", mainLog(2));
+    const { v, runner } = viewerOver(root);
+    await v.refresh(7);
+    v.stepRound(7, -1);
+    runner.calls.length = 0;
+    await v.refresh(7);
+    expect(lists(runner.calls).map((c) => c.at(-1)!.split("/").at(-1))).toEqual(["pr-7", "r1"]);
+    expect(v.view(7)!.viewer).toMatchObject({ round: 1, streams: 3 });
+  });
+
+  // 589df815763d: a round whose log listing failed showed `main` alone (or the
+  // previous round's lenses) as a known inventory. Unread is unknown.
+  it("a round whose log listing failed shows an unknown stream count, never a guessed one", async () => {
+    const root = fixture("files-unread");
+    const inner = stateDirRunner(root);
+    let down = true;
+    const v = new TranscriptViewer(
+      TUI_DEFAULTS,
+      async (h, a, o) =>
+        down && a[0] === "ls" && /\/r\d+$/.test(a.at(-1)!)
+          ? { ok: false, stdout: "", stderr: "ls: Permission denied", code: 2 }
+          : inner.ssh(h, a, o),
+      () => {},
+      0,
+      () => clock,
+    );
+    v.setViewport({ cols: 60, rows: 6 });
+    await v.refresh(7);
+    expect(v.view(7)!.viewer).toMatchObject({ round: 1, stream: "main", streamIndex: 1 });
+    expect(v.view(7)!.viewer?.streams).toBeUndefined();
+    expect(stripAnsi(piHeader(7, v.view(7)))).toContain("main (1/?)");
+    // `]` has no inventory to step through: it stays on main.
+    v.stepStream(7, 1);
+    expect(v.view(7)!.viewer?.stream).toBe("main");
+
+    down = false;
+    clock += 4_000;
+    await v.refresh(7);
+    expect(v.view(7)!.viewer?.streams).toBe(3);
+    v.stepStream(7, 1);
+    expect(v.view(7)!.viewer?.stream).toBe("pass-security--deep");
+
+    // A later failure keeps the last names it read, but not the claim that
+    // they are current.
+    down = true;
+    clock += 4_000;
+    await v.refresh(7);
+    expect(v.view(7)!.viewer).toMatchObject({ stream: "pass-security--deep", streamIndex: 2 });
+    expect(v.view(7)!.viewer?.streams).toBeUndefined();
+    expect(stripAnsi(piHeader(7, v.view(7)))).toContain("(2/?)");
+
+    // A newly followed round whose listing failed never borrows the old
+    // round's lenses (its main log names L1 and L2 as well).
+    put(root, "pr-7/r2/main.jsonl", mainLog(2));
+    clock += 4_000;
+    await v.refresh(7);
+    expect(v.view(7)!.viewer).toMatchObject({ round: 2, stream: "main" });
+    expect(v.view(7)!.viewer?.streams).toBeUndefined();
+    v.stepStream(7, 1);
+    expect(v.view(7)!.viewer?.stream).toBe("main");
   });
 
   it("the log cache stays bounded across visited rounds, main logs included", async () => {

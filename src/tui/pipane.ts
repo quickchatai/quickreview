@@ -56,7 +56,9 @@ export interface ViewerInfo {
   stream: string;
   /** The stream's place among `main` and the round's lenses (1-based). */
   streamIndex: number;
-  streams: number;
+  /** How many streams the round has; undefined while its logs are unlisted
+   * (not read yet, or the last listing failed) — unknown, never `main` alone. */
+  streams: number | undefined;
   /** An agent turn is running in the shown stream; undefined when unknown. */
   live: boolean | undefined;
 }

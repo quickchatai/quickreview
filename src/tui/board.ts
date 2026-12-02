@@ -1237,7 +1237,14 @@ function viewerHeaderTail(
 ): string {
   if (viewer.round === undefined) return `${FG.dim} · no round log yet${RESET}`;
   const round = `r${viewer.round}${viewer.rounds > 1 ? ` (${viewer.roundIndex}/${viewer.rounds})` : ""}${viewer.atLatest ? "" : " · past"}`;
-  const stream = `${viewer.stream}${viewer.streams > 1 ? ` (${viewer.streamIndex}/${viewer.streams})` : ""}`;
+  // An unlisted round's stream count is unknown: `?`, never a guessed total.
+  const of =
+    viewer.streams === undefined
+      ? ` (${viewer.streamIndex}/?)`
+      : viewer.streams > 1
+        ? ` (${viewer.streamIndex}/${viewer.streams})`
+        : "";
+  const stream = `${viewer.stream}${of}`;
   const state = pane.stale
     ? "stale — refresh failing"
     : viewer.live === true
