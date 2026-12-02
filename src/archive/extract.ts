@@ -251,7 +251,7 @@ export async function extractPr(opts: ExtractOptions): Promise<ExtractResult> {
     return {
       ok: false,
       reason: (await holdsArchiveFiles(dir))
-        ? `${join(dir, "manifest.json")} is missing beside archived files — what they hold cannot be verified`
+        ? `${join(dir, MANIFEST_FILE)} is missing beside archived files — what they hold cannot be verified`
         : `pr-${pr} has no archive manifest — nothing of it was archived`,
     };
   }
@@ -354,7 +354,11 @@ export async function extractPr(opts: ExtractOptions): Promise<ExtractResult> {
     const src = join(dir, name);
     try {
       if (!(await lstat(src)).isFile()) continue;
-    } catch {
+    } catch (err) {
+      // Absent is a record the archive never had; any other failure is an
+      // incomplete extraction the operator must see.
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
+      errors.push({ path: name, error: (err as Error).message });
       continue;
     }
     const target = join(to, name);
