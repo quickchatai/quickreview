@@ -32,6 +32,10 @@ legacy_sandbox_root: /opt/quickreview/sandbox
 node_major: "26"
 # pi CLI npm package + exact version pin (registry-verified). The image never
 # floats — bumping is a deliberate edit and a new release (CI builds the image).
+# This literal must equal package.json (pi-coding-agent dependency, qcrPi.version),
+# config.example.toml [pi] version and docker/Dockerfile ARG PI_VERSION: it stays a
+# plain literal because scripts/deploy.sh and the fences read it textually, and
+# tests/fences.test.ts (publicPins) fails the build if any spelling drifts.
 pi_npm_package: "@earendil-works/pi-coding-agent"
 pi_version: "1.7.0"
 
