@@ -2202,10 +2202,11 @@ export function loadConfig(path?: string): Config {
       missingConfigMessage(locateConfig(), strandedCheckoutConfig({ root: sandboxRoot() })),
     );
   }
-  const text = readFileSync(p, "utf8");
   let cfg: Config;
   try {
-    cfg = parseConfig(text);
+    // A file that is there and cannot be read refuses the config as one that
+    // does not parse does.
+    cfg = parseConfig(readFileSync(p, "utf8"));
     validateSlackConfig(cfg);
   } catch (err) {
     // One line naming the file and the key, never a stack (src/qcrbin.ts).

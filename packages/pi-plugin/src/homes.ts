@@ -404,9 +404,12 @@ export function loadOneShotConfig(opts: {
 }): OneShotConfig {
   const env = opts.env;
   const { path, file } = oneShotConfigFile({ root: opts.root, env });
-  const toml = path === null ? "" : readFileSync(file, "utf8");
+  let toml: string;
   let cfg: CoreConfig;
   try {
+    // A file that is there and cannot be read refuses the config as one that
+    // does not parse does.
+    toml = path === null ? "" : readFileSync(file, "utf8");
     cfg = parseCoreConfig(toml, opts.warn ? { warn: opts.warn } : {});
   } catch (err) {
     throw configErrorAt(file, err);

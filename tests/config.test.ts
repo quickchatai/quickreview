@@ -1,8 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
-import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { dirname, resolve } from "node:path";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isConfigRefusal } from "../src/configrefusal.js";
 import {
   IMPROVEMENT_DENY_PREFIXES_DEFAULT,
   MODELS_TIER_DEFAULTS,
@@ -945,6 +946,28 @@ describe("the tracked configs (fixture + example)", () => {
 
   it("the fixture every test parses is dry-run — a test config never mutates GitHub", () => {
     expect(loadConfig(configPath).dry_run).toBe(true);
+  });
+
+  // A config file that is there and cannot be read refuses the config as one
+  // that does not parse does: a `ConfigError` naming it, which the daemon's
+  // direct entry prints as one line (src/configrefusal.ts), never a stack.
+  // MUTATION: read the file before the try in loadConfig — the EISDIR escapes
+  // as a plain Error and this fails.
+  it("a config path that cannot be read is a config refusal naming it", () => {
+    const dir = mkdtempSync(join(tmpdir(), "qcr-unreadable-config-"));
+    try {
+      let err: unknown;
+      try {
+        loadConfig(dir);
+      } catch (e) {
+        err = e;
+      }
+      expect(isConfigRefusal(err)).toBe(true);
+      expect((err as Error).message).toContain(dir);
+      expect((err as Error).message).toContain("EISDIR");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

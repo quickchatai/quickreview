@@ -16,6 +16,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { assetRoot, assetRootFrom } from "@quickchatai/pi-quickreview/src/assetroot.js";
+import { ConfigError } from "@quickchatai/pi-quickreview/src/configerror.js";
 import { loadConfig, parseConfig, sandboxRoot } from "../src/config.js";
 import { contextFrom } from "@quickchatai/pi-quickreview/src/engine/context.js";
 import {
@@ -112,6 +113,25 @@ describe("zero-config", () => {
   it("a QCR_CONFIG naming a missing file is still an error, not the defaults", () => {
     env["QCR_CONFIG"] = join(dir, "nowhere.toml");
     expect(() => loadOneShotConfig({ root: ROOT, env })).toThrow(/named by QCR_CONFIG/);
+  });
+
+  // A config that is there and cannot be read is refused as one that does not
+  // parse is: a ConfigError naming it, one line at every entry.
+  // MUTATION: read the file before the try in loadOneShotConfig — the EISDIR
+  // escapes as a plain Error and this fails.
+  it("a config that cannot be read is a config refusal naming it", () => {
+    const unreadable = join(dir, "a-directory.toml");
+    mkdirSync(unreadable);
+    env["QCR_CONFIG"] = unreadable;
+    let err: unknown;
+    try {
+      loadOneShotConfig({ root: ROOT, env });
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(ConfigError);
+    expect((err as Error).message).toContain(unreadable);
+    expect((err as Error).message).toContain("EISDIR");
   });
 
   it("a config stranded in the checkout is named, not reviewed around", () => {
