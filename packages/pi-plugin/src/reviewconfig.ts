@@ -1703,6 +1703,15 @@ export function modelsTable(raw: Record<string, any>): Record<string, any> {
   return models as Record<string, any>;
 }
 
+/** A per-lens table as written: absent is empty, and anything but a table is
+ * refused here, where a default would hide it from the shape checks. */
+function lensTable(raw: unknown, name: string, shape: string): Record<string, unknown> {
+  if (raw === undefined) return {};
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw))
+    throw new Error(`config.toml [models.${name}] must be a table of ${shape}`);
+  return raw as Record<string, unknown>;
+}
+
 export function parseModels(
   raw: Record<string, any>,
   presetEffort: ReviewEffort = "",
@@ -1717,8 +1726,13 @@ export function parseModels(
     validate_tier: tierValue(raw.validate_tier ?? MODELS_TIER_DEFAULTS.validate_tier) as PassTier,
     small_diff_lines: Number(raw.small_diff_lines ?? MODELS_TIER_DEFAULTS.small_diff_lines),
     pricing: (raw.pricing ?? {}) as Record<string, ModelPricing>,
-    pass_tiers: { ...DEFAULT_PASS_TIERS, ...parsePassTiers(raw.pass_tiers) },
-    pass_models: { ...((raw.pass_models ?? {}) as Record<string, string>) },
+    pass_tiers: {
+      ...DEFAULT_PASS_TIERS,
+      ...parsePassTiers(lensTable(raw.pass_tiers, "pass_tiers", "pass = tier")),
+    },
+    pass_models: {
+      ...(lensTable(raw.pass_models, "pass_models", "pass = model spec") as Record<string, string>),
+    },
   });
 }
 
