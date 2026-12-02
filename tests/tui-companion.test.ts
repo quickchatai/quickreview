@@ -1491,7 +1491,7 @@ describe("companion image", () => {
     for (const k of ["defaultProvider", "defaultModel", "defaultThinkingLevel"])
       expect(entrypoint).toContain(`cfg.${k} =`);
     // Registered before the file is written.
-    expect(entrypoint.indexOf("fs.writeFileSync(file,")).toBeGreaterThan(
+    expect(entrypoint.indexOf("atomicJsonWrite(file, cfg)")).toBeGreaterThan(
       entrypoint.indexOf("cfg.skills.push(d)"),
     );
   });

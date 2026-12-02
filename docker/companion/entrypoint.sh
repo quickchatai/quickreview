@@ -164,6 +164,16 @@ const fs = require("fs");
 // are the companion's alone, and are left untouched there.
 const oneshot = process.env.QCR_ENTRY_MODE === "oneshot";
 const path = process.env.HOME + "/.pi/agent/settings.json";
+// Published by rename: a start cut off mid-write leaves the old file, never
+// truncated JSON that stops every later start (mirrors the VM entrypoint).
+function atomicJsonWrite(target, value) {
+  const tmp = `${target}.tmp-${process.pid}-${require("node:crypto").randomUUID()}`;
+  try {
+    const mode = fs.existsSync(target) ? fs.statSync(target).mode & 0o777 : 0o600;
+    fs.writeFileSync(tmp, JSON.stringify(value, null, 2) + "\n", { mode });
+    fs.renameSync(tmp, target);
+  } finally { fs.rmSync(tmp, { force: true }); }
+}
 let cfg = {};
 try { cfg = JSON.parse(fs.readFileSync(path, "utf8")); } catch {}
 if (!Array.isArray(cfg.extensions)) cfg.extensions = [];
@@ -248,7 +258,7 @@ if (defSlash > 0 && defSlash < defNamed.length - 1 && !/\s/.test(defNamed)) {
   if (defLevel) cfg.defaultThinkingLevel = defLevel;
 }
 
-fs.writeFileSync(path, JSON.stringify(cfg, null, 2) + "\n");
+atomicJsonWrite(path, cfg);
 console.log("pi settings merged (extensions: " + (cfg.extensions.join(", ") || "none registered globally") + ")");
 if (!oneshot) {
 console.log(
@@ -273,7 +283,7 @@ let trust = {};
 try { trust = JSON.parse(fs.readFileSync(trustFile, "utf8")); } catch {}
 if (trust["/workspace"] !== true) {
   trust["/workspace"] = true;
-  fs.writeFileSync(trustFile, JSON.stringify(trust, null, 2) + "\n");
+  atomicJsonWrite(trustFile, trust);
 }
 console.log("pi project trust: defaultProjectTrust=always, /workspace pre-trusted");
 }
