@@ -805,9 +805,11 @@ describe("anchors: fixes from the offline replay", () => {
   it("a changed file that was not read leaves every kind unknown, never silent", async () => {
     const w = world([save], {}, { readHead: async () => null });
     const out = await run({ action: "anchors" }, w);
-    for (const k of ANCHOR_KINDS.filter((k) => k !== "persisted-shape"))
-      expect(out, k).toContain(`[${k}] unknown: src/save.ts: not read`);
-    expect(out).not.toMatch(/no anchor: [^\n]*(?:moved-call|cowrite-gap|new-writer|call-to-cache)/);
+    // persisted-shape reads the head too: an unread head is unknown, not silent.
+    for (const k of ANCHOR_KINDS) expect(out, k).toContain(`[${k}] unknown: src/save.ts: not read`);
+    expect(out).not.toMatch(
+      /no anchor: [^\n]*(?:moved-call|cowrite-gap|new-writer|call-to-cache|persisted-shape)/,
+    );
   });
 
   // MUTATIONS, each fails this: drop the added-exit loop from exitGaps (the
@@ -2975,6 +2977,21 @@ describe("persisted-shape: protobuf fields by message, reservations by number", 
       src("message A {", "  reserved 1;", "}", "message B {", "  int64 b = 1;", "}"),
     );
     expect(reused).toEqual([]);
+  });
+
+  // MUTATION: read the scope header from the brace's own line only again —
+  // both sides fold to file level and the removal pairs with the other
+  // message's addition (no anchor); this fails.
+  it("a message whose opening brace is on the next line keeps its identity", async () => {
+    const out = await protoAnchors(
+      src("message A", "{", "  string legacy = 1;", "  string id = 2;", "}", "message B", "{", "}"),
+      src("message A", "{", "  string id = 2;", "}", "message B", "{", "  string legacy = 1;", "}"),
+    );
+    expect(out).toContainEqual(
+      expect.stringContaining(
+        "protobuf field `string legacy` = 1 removed and its number not reserved",
+      ),
+    );
   });
 
   it("a reservation in another message does not cover a removal", async () => {
