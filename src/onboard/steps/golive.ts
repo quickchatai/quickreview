@@ -318,6 +318,30 @@ export function goLiveStep(opts: GoLiveStepOptions = {}): OnboardingStep {
       const transport = stackTransportFor(ctx, transportOpts);
       const decision = goLiveDecisionOf(ctx.input);
 
+      // A flip whose restart did not complete is retried without the daemon
+      // being up: the flag is already on disk (the proof gated that write), so
+      // only the delivery is owed, and asking the daemon for the proof again
+      // would make the advertised retry impossible exactly when it is needed.
+      if (
+        decision === "go_live" &&
+        isGoLiveConfirmation(ctx.input.confirm) &&
+        (ctx.data[RESTART_OWED_KEY] === true || existsSync(restartOwedMarker(ctx.adapters))) &&
+        currentDryRun(ctx.adapters) === false
+      ) {
+        const retry = await deliverConfigChange(ctx, transportOpts, true, GO_LIVE_STEP_ID);
+        if (!retry.restartOwed) rmSync(restartOwedMarker(ctx.adapters), { force: true });
+        const checks: CheckResult[] = [...retry.checks];
+        if (checks.every((c) => c.ok)) {
+          ctx.recordChoice(GO_LIVE_CHOICE_KEY, "live");
+          checks.push({ name: "next", ok: true, detail: SETUP_RECOMMENDATION });
+        }
+        return {
+          ok: checks.every((c) => c.ok),
+          checks,
+          data: { decision: "live", [RESTART_OWED_KEY]: retry.restartOwed },
+        };
+      }
+
       // The proof gate comes FIRST, before the offer is even made: an
       // installation that has not proven itself is not offered a flip at all.
       const { proof, detail } = await provenProof(ctx, transport);

@@ -40,6 +40,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { INGRESS_DEFAULTS, pollIntervalS } from "../../config.js";
 import { locateSecrets } from "../../install.js";
+import { DEFAULT_WEBHOOK_PATH } from "../../webhook.js";
 import {
   CHOICE_KEYS,
   INGRESS_CHOICES,
@@ -69,7 +70,7 @@ export const CONTAINER_HOSTNAME_FILE = `${CONTAINER_STATE_DIR}/ingress/hostname`
 /** Recorded choice keys later steps (and verify) read. */
 /** The daemon's webhook route — the same default `src/webhook.ts` serves and
  * `src/webhookheal.ts` re-points the App to. */
-export const WEBHOOK_PATH = "/webhook";
+export const WEBHOOK_PATH = DEFAULT_WEBHOOK_PATH;
 export const INGRESS_CHOICE_KEY = CHOICE_KEYS.ingress;
 export const INGRESS_HOSTNAME_KEY = CHOICE_KEYS.ingressHostname;
 
