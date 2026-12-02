@@ -18,7 +18,7 @@
 // Acts only on fresh data (the caller passes the poller's verdict): a stale
 // snapshot may describe an outage that already ended. Never throws — a broken
 // tracker must not take down the TUI poll loop.
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { CurationStatus } from "../learner/status.js";
 import {
@@ -98,7 +98,10 @@ function fileIncidentOnce(
         (n) => `${effortTicketsRel(paths.effort)}/${incident.body(n).name}`,
       );
       const { name, content } = incident.body(id);
-      writeFileSync(join(ticketsDir, name), content);
+      // Publish atomically: a truncated ticket would pass the dedup scan.
+      const tmp = join(ticketsDir, `.${name}.tmp`);
+      writeFileSync(tmp, content);
+      renameSync(tmp, join(ticketsDir, name));
       return { kind: "filed", ticketId: `FT-${id}`, file: name };
     });
     if (outcome === undefined) return { kind: "none" };
