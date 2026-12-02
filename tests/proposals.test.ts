@@ -1042,6 +1042,19 @@ describe("acceptProposal against a real scratch checkout (selfscan2)", () => {
     expect(sh(["status", "--porcelain"])).toBe("");
   });
 
+  // git removes the directories a deletion empties — the shadow's root among
+  // them — so the shadow walk must read a vanished root as empty.
+  // MUTATION: let walkFiles throw on a missing root — this fails.
+  it("a deletion of a non-seeded prompt is judged and lands, never a crash", async () => {
+    propose(
+      "drop-prompt",
+      `diff --git a/prompts/round-next.md b/prompts/round-next.md\ndeleted file mode 100644\n--- a/prompts/round-next.md\n+++ /dev/null\n@@ -1,5 +0,0 @@\n-alpha\n-beta\n-gamma\n-delta\n-epsilon\n`,
+    );
+    const res = await acceptProposal(deps(), "drop-prompt");
+    expect(res.ok, res.message).toBe(true);
+    expect(existsSync(join(root, "prompts/round-next.md"))).toBe(false);
+  });
+
   it("a clean rubric patch still lands: applied, ratified, committed, dir removed", async () => {
     propose("seed-edit", PATCH);
     const res = await acceptProposal(deps(), "seed-edit");
