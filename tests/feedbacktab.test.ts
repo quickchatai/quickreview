@@ -807,7 +807,8 @@ describe("the revert, armed and confirmed", () => {
       key(rig, { kind: "char", ch: "R" });
       expect(rig.learning.feedback.armed).toBe("a".repeat(40));
       if (how === "the / key") rig.app.pressKey("/");
-      else rig.app.pressKey("\x1b[<0;109;12M"); // the column is the terminal's right edge
+      // A click acts on its release (app.ts handlePointer), as a terminal sends it.
+      else rig.app.pressKey("\x1b[<0;109;12M\x1b[<0;109;12m"); // the column is the terminal's right edge
       expect(rig.app.sidebar.focused).toBe(true);
       expect(rig.learning.feedback.armed).toBeUndefined();
       rig.app.pressKey("\x11"); // Ctrl-q: the keyboard back on the tab
