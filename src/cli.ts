@@ -85,6 +85,8 @@ import {
 import { sanitizeText } from "./tui/paint.js";
 import { operatorCommandWriteScript, outcomeUnknownLine } from "./tui/unwedge.js";
 import { shellQuote, transportOf } from "./tui/remote.js";
+import { debugSession } from "./debuground.js";
+import { takeoverSession } from "./takeover.js";
 import { MutationGate } from "@quickchatai/pi-quickreview/src/gate.js";
 import { foldTier } from "@quickchatai/pi-quickreview/src/types.js";
 import { spendText } from "@quickchatai/pi-quickreview/src/pricing.js";
@@ -1494,7 +1496,7 @@ const DEFAULT_ATTACH_CONTAINER = "quickreview-sandbox";
 /** The lines that follow a granted debug round: the lease is armed for the
  * PR's next round, which a worker would otherwise take. */
 export function debugRoundAttachLines(pr: number, container = DEFAULT_ATTACH_CONTAINER): string[] {
-  const session = `debug-pr-${pr}`;
+  const session = debugSession(pr);
   return [
     `the PR's next round runs in interactive pi: tmux attach -t ${session}`,
     `(on the VM: docker exec -it ${container} tmux attach -t ${session})`,
@@ -1504,7 +1506,7 @@ export function debugRoundAttachLines(pr: number, container = DEFAULT_ATTACH_CON
 
 /** The lines that follow a granted takeover: how to reach the pi. */
 export function takeoverAttachLines(pr: number, container = DEFAULT_ATTACH_CONTAINER): string[] {
-  const session = `takeover-pr-${pr}`;
+  const session = takeoverSession(pr);
   return [
     `attach: tmux attach -t ${session}`,
     `(on the VM: docker exec -it ${container} tmux attach -t ${session})`,
