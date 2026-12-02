@@ -78,6 +78,9 @@ import {
   type LaunchUnit,
 } from "@quickchatai/pi-quickreview/src/engine/lens/launch-plan.js";
 import type { LensRunConfig } from "@quickchatai/pi-quickreview/src/engine/lens/runlens.js";
+import type { Permits } from "@quickchatai/pi-quickreview/src/engine/lens/permits.js";
+import { connectFromEnv, hasIpcEnv } from "../src/ipc/client.js";
+import { brokerPermits, type PermitRequester } from "../src/ipc/permits.js";
 import {
   interactiveHostFor,
   interactiveLensBoard,
@@ -318,12 +321,37 @@ export function debugLiveSink(
  * lens dir and capability fd all come from `env`, the cwd from `cwd`, the home
  * from `homeDir`. The env
  * shim is extensions/cli/debug-round.ts. */
+/** The lens passes' permit port on the bot's debug round: the daemon's broker,
+ * so a debug round counts against the one global ceiling and waits for the same
+ * grant stagger as a worker's lenses. The connection is made on the first
+ * pass, as the command's worker (the pane's pi is the round's host, so the
+ * capability's worker hello is its own). A round with no IPC env (the one-shot
+ * route) has no daemon and keeps its local semaphore; a connection the daemon
+ * refuses fails the pass that asked, loudly, rather than running it uncounted. */
+export function debugPermitPort(
+  env: Readonly<Record<string, string | undefined>>,
+  warn: (line: string) => void,
+  connect: (env: Readonly<Record<string, string | undefined>>) => Promise<PermitRequester> = (e) =>
+    connectFromEnv("worker", e),
+): Permits | undefined {
+  if (!hasIpcEnv(env)) return undefined;
+  let port: Promise<Permits> | undefined;
+  return {
+    async acquire(lensId, weight, signal) {
+      port ??= connect(env).then((client) => brokerPermits(client, warn));
+      return (await port).acquire(lensId, weight, signal);
+    },
+  };
+}
+
 export function activateDebugRound(
   pi: ExtensionAPI,
   env: Readonly<Record<string, string | undefined>>,
   cwd: string,
   /** The user's home (the lens host's tool fence keeps its `.pi` out). */
   homeDir?: string,
+  /** How the daemon's permit broker is reached (tests hand a fake). */
+  connectIpc?: (env: Readonly<Record<string, string | undefined>>) => Promise<PermitRequester>,
 ): void {
   const orderFile = env[DEBUG_ORDER_ENV];
   if (orderFile === undefined || typeof pi.registerCommand !== "function") {
@@ -358,8 +386,12 @@ export function activateDebugRound(
       patchStatus(statusFile, { dispatcher: host.dispatcher });
       return host;
     },
-    (config) =>
-      lensWarnTo((line) => console.error(line))(lensAdjust({ cwd, lensDir, stub, pack })(config)),
+    (config) => {
+      const warn = (line: string): void => console.error(line);
+      const permitPort = debugPermitPort(env, warn, connectIpc);
+      const adjusted = lensWarnTo(warn)(lensAdjust({ cwd, lensDir, stub, pack })(config));
+      return permitPort === undefined ? adjusted : { ...adjusted, permitPort };
+    },
   );
   const live = debugLiveSink(env);
   void createDebugRound({
