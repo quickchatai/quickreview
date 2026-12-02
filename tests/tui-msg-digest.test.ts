@@ -814,6 +814,39 @@ describe("? help on a non-board tab", () => {
 });
 
 describe("input box mouse occlusion on a tab", () => {
+  // A [button] on the tab is the press of its key, and while a prompt owns
+  // the keyboard that key would be draft text: the edit grows a stray "p" and
+  // the pin never happens. The button refuses instead, and says why.
+  // MUTATION: let App.pressKey reach an open input box — red.
+  it("a visible inline button clicked while a prompt is open never types into it", async () => {
+    const rig = learningRig();
+    const running = rig.app.run();
+    try {
+      rig.app.tab = "memory";
+      rig.app.repaint();
+      await settle(); // the store's first read
+      rig.app.repaint();
+      rig.streams.type("e"); // the real edit prompt, over the selected entry
+      const draft = rig.app.view.inputBox?.text;
+      expect(draft).toBeDefined();
+      const frame = (
+        rig.app as unknown as {
+          lastFrame: { zones: Array<{ x1: number; y1: number; action: { t: string; key?: string } }> };
+        }
+      ).lastFrame;
+      const pin = frame.zones.find((z) => z.action.t === "key" && z.action.key === "p");
+      expect(pin, "the [p pin] button is painted").toBeDefined();
+      rig.streams.type(`\x1b[<0;${pin!.x1};${pin!.y1}M\x1b[<0;${pin!.x1};${pin!.y1}m`);
+      expect(rig.app.view.inputBox?.text).toBe(draft);
+      expect(rig.mem.applied).toEqual([]);
+      expect(rig.app.view.noticeLine).toMatch(/⏎ submits, Esc cancels/);
+      rig.streams.type("\x1b");
+    } finally {
+      rig.app.quit();
+      await running;
+    }
+  });
+
   it.each([18, 30])(
     "does not dispatch clicks or wheels under the painted box at %s rows",
     async (rows) => {

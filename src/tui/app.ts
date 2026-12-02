@@ -1088,8 +1088,16 @@ export class App {
   }
 
   /** Synthesize a keypress through the normal input path — the command bar's
-   * buttons and any tab code that wants "exactly what the key would do". */
+   * buttons and any tab code that wants "exactly what the key would do".
+   *
+   * A synthesized key is a VERB, a button's. While an input box owns the
+   * keyboard the key would be typed into the draft (and `⏎` would submit
+   * it), so it is refused, and the notice says how to get the keyboard back. */
   pressKey(key: string): void {
+    if (this.view.inputBox) {
+      this.notice("an input is open — ⏎ submits, Esc cancels, then the button answers");
+      return;
+    }
     this.handleInput(Buffer.from(key, "utf8"));
   }
 

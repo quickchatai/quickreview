@@ -261,7 +261,9 @@ starts or stops that was not on screen.
 
 Click a PR row to select it, again to focus its pi pane (a tracked PR's: an
 offered row has no session, and the mouse refuses it as `⏎` does); click a `[button]`
-to press its key; click a list row on any surface to select it. Wheel over
+to press its key — except while an input box is open, when a button would only
+type its key into the draft, so it answers nothing until `⏎` or Esc closes the
+box; click a list row on any surface to select it. Wheel over
 the companion column or the pi pane scrolls that surface's scrollback; over
 the board's detail, while it is longer than the pane, it scrolls the detail;
 elsewhere it moves the selection. Drag the companion column's left border to
