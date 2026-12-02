@@ -93,6 +93,15 @@ export const CONTROL_COMMANDS = [
 
 export type ControlCommandName = (typeof CONTROL_COMMANDS)[number];
 
+/** The controls whose payload carries a `text` body (steer, follow-up,
+ * message): the one list the validator's `text` cases and the live-control
+ * client's payload builder both follow. */
+export const TEXT_CONTROL_COMMANDS: readonly ControlCommandName[] = [
+  "steer",
+  "follow-up",
+  "message",
+];
+
 /** The longest `text` a steer, follow-up or message carries, in characters. */
 export const CONTROL_TEXT_MAX = 8000;
 

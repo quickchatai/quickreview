@@ -39,6 +39,7 @@ import {
   noReceiptReason,
   outcomeUnknownLine,
   resultReason,
+  stampedCommandFileName,
 } from "./unwedge.js";
 import { resolveLayout } from "./layout.js";
 
@@ -67,8 +68,7 @@ export function archiveOpPayload(cmd: ArchiveOpCommand): string {
 }
 
 export function archiveOpFileName(now: Date, clientId: string, seq: number): string {
-  const ts = now.toISOString().replace(/[:.]/g, "-");
-  return `${ts}-cli-archive-${clientId}-${String(seq).padStart(4, "0")}.json`;
+  return stampedCommandFileName(now, "cli-archive", seq, clientId);
 }
 
 /** How long the client waits for the daemon's answer. */

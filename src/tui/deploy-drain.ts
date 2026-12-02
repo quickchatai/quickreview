@@ -10,6 +10,7 @@ import {
   commandWriteFailure,
   noReceiptReason,
   resultReason,
+  stampedCommandFileName,
 } from "./unwedge.js";
 import type { SshRunner } from "./remote.js";
 import { resolveLayout } from "./layout.js";
@@ -64,8 +65,7 @@ export function droppedDeliveriesNote(dropped: number | undefined): string {
 }
 
 export function drainCommandFileName(now: Date, clientId: string, seq: number): string {
-  const ts = now.toISOString().replace(/[:.]/g, "-");
-  return `${ts}-tui-deploy-drain-${clientId}-${String(seq).padStart(4, "0")}.json`;
+  return stampedCommandFileName(now, "tui-deploy-drain", seq, clientId);
 }
 
 export class CommandDrainSender implements DeployDrainSender {

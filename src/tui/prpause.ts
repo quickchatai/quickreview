@@ -24,6 +24,7 @@ import {
   noReceiptReason,
   outcomeUnknownLine,
   resultReason,
+  stampedCommandFileName,
 } from "./unwedge.js";
 import { resolveLayout } from "./layout.js";
 import type { ReviewNowQueue } from "../reviewnow.js";
@@ -63,8 +64,7 @@ export function prLeverPayload(cmd: PrLeverCommand): string {
 }
 
 export function prLeverFileName(now: Date, clientId: string, seq: number): string {
-  const ts = now.toISOString().replace(/[:.]/g, "-");
-  return `${ts}-cli-prlever-${clientId}-${String(seq).padStart(4, "0")}.json`;
+  return stampedCommandFileName(now, "cli-prlever", seq, clientId);
 }
 
 export class PrLeverSender {

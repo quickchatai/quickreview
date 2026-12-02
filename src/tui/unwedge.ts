@@ -70,8 +70,20 @@ export function operatorCommandDirFor(cfg: TuiConfig): string {
  * shares the operator directory with another names itself: two commands in
  * one millisecond never land on one path (and never share one result). */
 export function commandFileName(now: Date, seq: number, client?: string): string {
+  return stampedCommandFileName(now, "tui", seq, client);
+}
+
+/** The one command-file naming convention: a filesystem-safe timestamp, a
+ * source tag, an optional client id and a zero-padded sequence. Every
+ * operator-command file name is built here. */
+export function stampedCommandFileName(
+  now: Date,
+  tag: string,
+  seq: number,
+  client?: string,
+): string {
   const ts = now.toISOString().replace(/[:.]/g, "-");
-  return `${ts}-tui-${client ? `${client}-` : ""}${String(seq).padStart(4, "0")}.json`;
+  return `${ts}-${tag}-${client ? `${client}-` : ""}${String(seq).padStart(4, "0")}.json`;
 }
 
 /**

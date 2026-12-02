@@ -19,6 +19,7 @@ import {
   commandWriteFailure,
   noReceiptReason,
   resultReason,
+  stampedCommandFileName,
 } from "./unwedge.js";
 import { resolveLayout } from "./layout.js";
 
@@ -55,8 +56,7 @@ export function lessonSwitchPayload(cmd: LessonSwitchCommand): string {
 }
 
 export function lessonSwitchFileName(now: Date, clientId: string, seq: number): string {
-  const ts = now.toISOString().replace(/[:.]/g, "-");
-  return `${ts}-cli-lessons-${clientId}-${String(seq).padStart(4, "0")}.json`;
+  return stampedCommandFileName(now, "cli-lessons", seq, clientId);
 }
 
 /** `experiences/x.md` → the reviewer's full URI; a full URI as given. */
