@@ -98,6 +98,7 @@ function runBot(): { status: number | null; stderr: string; out: string } {
     "scripts/mint-token.sh",
     "config.example.toml",
     "docker/vm/tmux.conf",
+    "docker/pi-settings-lib.cjs",
     "docker/setid/qcr-setid.c",
   ])
     put(f, readFileSync(join(root, f), "utf8"));

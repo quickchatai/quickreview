@@ -163,6 +163,7 @@ COPY scripts ./scripts
 COPY config.example.toml ./config.example.toml
 # The entrypoint and the tmux config the daemon and companion modes start from.
 COPY docker/entrypoint.sh ./docker/entrypoint.sh
+COPY docker/pi-settings-lib.cjs ./docker/pi-settings-lib.cjs
 COPY docker/vm/tmux.conf ./docker/vm/tmux.conf
 # The companion mode's own files: its agent set (the lens tool's agents dir,
 # linked into pi's user scope) and the memory health watcher. They ride the

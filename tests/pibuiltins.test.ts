@@ -47,7 +47,13 @@ function runMerge(
   const script = bootstrap + "\n" + heredoc(file).split(VM_GUARD).join(guard);
   execFileSync(process.execPath, ["-"], {
     input: script,
-    env: { PATH: process.env.PATH ?? "", HOME: home, QCR_PI_TRUST_DIR: "/opt/quickreview", ...env },
+    env: {
+      PATH: process.env.PATH ?? "",
+      HOME: home,
+      QCR_PI_TRUST_DIR: "/opt/quickreview",
+      QCR_PI_SETTINGS_LIB: resolve(root, "docker/pi-settings-lib.cjs"),
+      ...env,
+    },
     stdio: ["pipe", "pipe", "pipe"],
   });
   return JSON.parse(readFileSync(join(home, ".pi", "agent", "settings.json"), "utf8")) as Record<
