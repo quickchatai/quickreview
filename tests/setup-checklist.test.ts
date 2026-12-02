@@ -149,3 +149,29 @@ describe("detect", () => {
     expect(checklist.list()[0]).not.toHaveProperty("found");
   });
 });
+
+describe("reconcile and optional steps", () => {
+  /**
+   * MUTATION: drop the `optional` exemption in reconcile's reopen — this
+   * fails: a completion that finish() granted, which an optional step does
+   * not hold, is withdrawn on the next resume.
+   */
+  it("an optional step that is pending or fails re-verification does not reopen a completed checklist", async () => {
+    const file = join(dir, "checklist.json");
+    const real = { ok: false };
+    const opt = (): SetupStep => ({ ...step("extra", 2, null, real), optional: true });
+    const first = new SetupChecklist([step("core", 1, null), opt()], adapters, { file });
+    await first.runStep("core");
+    expect((await first.finish()).ok).toBe(true);
+    const pendingOnly = new SetupChecklist([step("core", 1, null), opt()], adapters, { file });
+    await pendingOnly.reconcile();
+    expect(readChecklistFile(file)!.reopened_at ?? null).toBeNull();
+    real.ok = true;
+    await pendingOnly.runStep("extra");
+    expect((await pendingOnly.finish()).ok).toBe(true);
+    real.ok = false;
+    const demoted = new SetupChecklist([step("core", 1, null), opt()], adapters, { file });
+    expect((await demoted.reconcile()).demoted.map((d) => d.id)).toEqual(["extra"]);
+    expect(readChecklistFile(file)!.reopened_at ?? null).toBeNull();
+  });
+});
