@@ -4568,6 +4568,23 @@ export class StateStore {
     return new Set(rows.map((r) => r.id));
   }
 
+  /** How many posts the daemon's post ops landed for one command on `pr`: its
+   * `ipc_post` audit rows (src/postops.ts `audit`) whose outcome says the post
+   * is on GitHub. A dry-run record, a refusal or a failure is none. What a
+   * worker's own count stands for once the daemon that heard it is gone. */
+  commandPostsLanded(pr: number, commandId: string): number {
+    return (
+      this.db
+        .prepare(
+          `SELECT COUNT(*) AS n FROM events
+            WHERE kind = 'ipc_post' AND pr = ? AND json_valid(payload)
+              AND json_extract(payload, '$.command_id') = ?
+              AND json_extract(payload, '$.outcome') IN ('posted', 'posted-from-marker')`,
+        )
+        .get(pr, commandId) as { n: number }
+    ).n;
+  }
+
   /** Lowest round_no on a PR (null when it has no rounds) — the importer
    * numbers historical rounds *below* it so live numbering is never disturbed. */
   minRoundNo(pr: number): number | null {

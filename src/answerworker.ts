@@ -90,8 +90,9 @@ export interface AnswerResult {
   /** Why there is no reply, when there is none. */
   error?: string;
   may_post: boolean;
-  /** Posts the worker made (through the one gate). */
-  posted: number;
+  /** Posts the worker made (through the one gate); null when they could not be
+   * counted (a worker a restart lost, from a record that could not be read). */
+  posted: number | null;
   est_usd: number | null;
   /** Whether `est_usd` is the worker's closing report. False when the worker
    * ended before it closed one: the figure is then what it had reported so far,
