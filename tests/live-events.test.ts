@@ -18,6 +18,7 @@ import {
   liveRoundDir,
   readLiveEvents,
   resumePoint,
+  taskDirPhase,
   type LiveEvent,
 } from "@quickchatai/pi-quickreview/src/live/events.js";
 import { createLiveWriter, slimResult } from "@quickchatai/pi-quickreview/src/live/writer.js";
@@ -388,6 +389,46 @@ describe("coalescing", () => {
     if (end.type !== "tool_end") throw new Error("unreachable");
     expect(end.n).toBe(1);
     expect(end.results).toHaveLength(1); // it changed: -1 running -> 0 completed
+  });
+});
+
+describe("taskDirPhase", () => {
+  it("names the phase of each task directory, the plan for any other", () => {
+    expect(["tasks", "tasks-sweep", "tasks-optional", "tasks-post", "x"].map(taskDirPhase)).toEqual(
+      ["plan", "sweep", "optional", "post", "plan"],
+    );
+  });
+});
+
+describe("a line whose append failed", () => {
+  it("does not move the changed-children baseline, so the next line repeats the child", () => {
+    const dir = roundDir();
+    const sink = createLiveWriter({ dir, warn: () => {} }).main(META);
+    const file = join(dir, LIVE_MAIN_FILE);
+    const result = (code: number) => ({
+      details: { results: [{ agent: "pass-a", exitCode: code }] },
+    });
+    // The file is gone and a directory sits in its place: the update cannot land.
+    rmSync(file);
+    mkdirSync(file);
+    sink.feed({
+      type: "tool_execution_update",
+      toolCallId: "c",
+      toolName: "subagent",
+      partialResult: result(-1),
+    });
+    sink.flush();
+    rmSync(file, { recursive: true });
+    sink.feed({
+      type: "tool_execution_end",
+      toolCallId: "c",
+      toolName: "subagent",
+      result: result(-1),
+      isError: false,
+    });
+    const end = read(dir).find((e) => e.type === "tool_end");
+    if (end?.type !== "tool_end") throw new Error("no tool_end");
+    expect(end.results.map((r) => r.agent)).toEqual(["pass-a"]);
   });
 });
 

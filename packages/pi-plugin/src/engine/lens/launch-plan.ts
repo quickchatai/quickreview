@@ -6,6 +6,7 @@
 import { lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { foldAgentName } from "../../types.js";
+import { taskDirPhase } from "../../live/events.js";
 
 /** Env var naming EXTRA sanctioned task dirs, exactly, separated by the
  * platform path delimiter — the bench's `<case>/tasks` and `<case>/tasks-sweep`
@@ -136,14 +137,6 @@ export function resolveTaskDir(
   const name = basename(real);
   // `tasks-optional` — a follow-up round's optional rows; `tasks-post` — the
   // rows the session launches once the discovery wave has returned.
-  const phaseOf = (n: string): LaunchPhase =>
-    n === "tasks-sweep"
-      ? "sweep"
-      : n === "tasks-optional"
-        ? "optional"
-        : n === "tasks-post"
-          ? "post"
-          : "plan";
   if (
     (name === "tasks" ||
       name === "tasks-sweep" ||
@@ -152,8 +145,8 @@ export function resolveTaskDir(
     dirname(dirname(real)) === state &&
     ownPasses(basename(dirname(real)))
   )
-    return { dir: real, phase: phaseOf(name), passes: dirname(real) };
-  if (extras.has(real)) return { dir: real, phase: phaseOf(name), passes: undefined };
+    return { dir: real, phase: taskDirPhase(name), passes: dirname(real) };
+  if (extras.has(real)) return { dir: real, phase: taskDirPhase(name), passes: undefined };
   return {
     error: `${input}: not a round's task directory (only state/pr-<n>-round-<k>-passes/tasks, …/tasks-sweep, …/tasks-optional or …/tasks-post)`,
   };
