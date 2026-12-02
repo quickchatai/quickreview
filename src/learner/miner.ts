@@ -1210,7 +1210,10 @@ export function parseDigestLearnings(md: string): string[] {
  * own spellings (`LEGACY_TYPES`), so the two never drift; a repo fact says
  * nothing about which way to lean. */
 const DIGEST_TYPES: Readonly<Record<string, Polarity>> = Object.fromEntries(
-  Object.entries(LEGACY_TYPES).map(([t, kind]) => [t, kind === "repo-fact" ? "either" : kind]),
+  Object.entries(LEGACY_TYPES).map(([t, kind]): [string, Polarity] => [
+    t,
+    kind === "look-for" || kind === "dont-raise" ? kind : "either",
+  ]),
 );
 
 /** A bullet's `type` word: any key of DIGEST_TYPES, the longer spelling first

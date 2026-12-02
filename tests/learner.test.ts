@@ -3066,7 +3066,7 @@ describe("learner: rebuild, diagnostics and shared spellings", () => {
   it("digest type words take their polarity from the lesson reader's own spellings", () => {
     for (const [type, kind] of Object.entries(LEGACY_TYPES))
       expect(digestBulletClass(`${type} pass-baseline: x`).polarity).toBe(
-        kind === "repo-fact" ? "either" : kind,
+        kind === "look-for" || kind === "dont-raise" ? kind : "either",
       );
   });
 });
