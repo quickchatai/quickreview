@@ -101,15 +101,23 @@ export function resolveTuiRoute(file: TuiConfig, facts: RouteFacts): TuiRoute {
     const topology = recordedTopology(facts.checklist);
     const composeProject = pinnedVersion(facts.projectEnv) !== "";
     if (topology === "local" || (topology === null && composeProject)) {
-      cfg = {
-        ...cfg,
+      // Every key the inference changes, and so every key the advice names:
+      // a file that sets them reads this same daemon with nothing inferred.
+      // Naming the target alone would leave the default container in the
+      // file, and the next start would poll that one.
+      const explicit: Pick<TuiConfig, "target"> & Partial<Pick<TuiConfig, "container">> = {
         target: "local",
-        container:
-          cfg.container === TUI_DEFAULTS.container ? COMPOSE_DAEMON_CONTAINER : cfg.container,
+        ...(cfg.container === TUI_DEFAULTS.container
+          ? { container: COMPOSE_DAEMON_CONTAINER }
+          : {}),
       };
+      cfg = { ...cfg, ...explicit };
+      const advice = Object.entries(explicit)
+        .map(([key, value]) => `${key} = "${value}"`)
+        .join(" and ");
       notes.push(
         `[tui] target is "ssh" with no ssh_host — reading the local compose stack in ${facts.projectDir} instead ` +
-          '(set [tui] target = "local" to make it explicit)',
+          `(set [tui] ${advice} to make it explicit)`,
       );
     } else {
       return {
