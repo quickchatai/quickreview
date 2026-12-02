@@ -292,7 +292,7 @@ interface PrView {
 const LIST_EVERY_MS = 3_000;
 const MAX_LOGS = 8;
 
-const lastLine = (s: string): string => s.trim().split("\n").at(-1) ?? "";
+const lastLine = (s: string): string => sanitizeText(s.trim().split("\n").at(-1) ?? "");
 
 export class TranscriptViewer {
   private readonly prs = new Map<number, PrView>();
