@@ -603,9 +603,11 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
     durableDeploy.startOrAttach(runId, version, deployHost(theApp.cfg) ?? "", onData, onExit);
   app.view.repo = full.github.repo;
   const { spawn } = await import("node:child_process");
-  const { openUrlDetached } = await import("./openurl.js");
+  const { browserOpenerFor } = await import("./openurl.js");
   const { existsSync, mkdirSync, readFileSync, writeFileSync } = await import("node:fs");
-  app.hooks.openUrl = (url) => openUrlDetached(url, (line) => app.notice(line));
+  // In the release image (the wrapper's `qcr tui`) no launcher reaches the
+  // operator's desktop: the opener says the URL instead of claiming it opened.
+  app.hooks.openUrl = browserOpenerFor(sandboxRoot(), process.env, (line) => app.notice(line));
   const marker = tuiHelpMarker();
   app.hooks.helpSeen = {
     get: () => existsSync(marker),
@@ -625,7 +627,7 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
     await import("./companion.js");
   const { NativeCompanion, SelectingCompanion, nativeAgentDir, probeDocker, UNSANDBOXED_WARNING } =
     await import("./nativecompanion.js");
-  const { configHome: companionConfigHome } = await import("../install.js");
+  const { configHome: companionConfigHome, companionNativeDir } = await import("../install.js");
   const { MEMORY_OFF_NO_DOCKER } = await import("../memory/health.js");
   // Is Docker answering here? Asked once, in the bring-up — never before the
   // first frame — and shared by the companion's choice and the memory forward.
@@ -657,6 +659,7 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
             appRoot: sandboxRoot(),
             agentDir: nativeAgentDir(),
             configHome: companionConfigHome(),
+            stateDir: companionNativeDir(),
           }),
         onNative: () => {
           app.sidebar?.setHeader({ unsandboxed: true });
@@ -741,10 +744,10 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
   // No attach hooks: the TUI never attaches to a VM session — see AppHooks.
   const { installMessageHooks } = await import("./msg.js");
   const { LiveControlSender, installLiveControlHooks } = await import("./livecontrol.js");
-  // One control sender for the viewer's input line and for `m` on a worker PR.
+  // One control sender for the viewer's input line and for `m` on a PR.
   const control = new LiveControlSender(app.cfg, app.ssh);
   installLiveControlHooks(app, control);
-  installMessageHooks(app, undefined, control);
+  installMessageHooks(app, control);
   const { installUnwedgeHooks } = await import("./unwedge.js");
   installUnwedgeHooks(app);
   // `I` asks the companion to run its setup skill — one inject into

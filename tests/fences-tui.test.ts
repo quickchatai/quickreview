@@ -299,14 +299,14 @@ describe("[T1] every registered key is answerable", () => {
         }
       ),
     } as never);
-    installMessageHooks(app, { send: async () => {} });
+    installMessageHooks(app, { send: async () => ({ state: "handled", label: "✓ rig" }) });
     const scan = installScanRig(app);
 
     // An effect that leaves the process entirely — `g` hands a URL to the
     // operator's browser and changes nothing on screen. Not recording it
     // would report the most obviously working key on the board as dead.
     const opened: string[] = [];
-    app.hooks.openUrl = (url) => opened.push(url);
+    app.hooks.openUrl = (url) => void opened.push(url);
 
     /**
      * The tabs' OWN view models, beside `app.view`.

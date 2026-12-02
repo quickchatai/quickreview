@@ -131,8 +131,11 @@ export interface AppHooks {
   /** The board's `I` — ask the companion to run its setup skill
    * (an inject into its own column, src/tui/setupentry.ts) and focus it. */
   setup?: (app: App) => void;
-  /** Open a URL in the user's browser (default: xdg-open, detached). */
-  openUrl?: (url: string) => void;
+  /** Open a URL in the user's browser (default: xdg-open, detached). `false`
+   * means it did not open it and has said why on the notice line
+   * (src/tui/openurl.ts `browserOpenerFor`); callers go through
+   * `App.openInBrowser`, which then claims nothing. */
+  openUrl?: (url: string) => boolean | void;
   /** First-launch marker (read, write); `index.ts` keeps it at
    * `tuiHelpMarker()`. A throw from either is absorbed by run(). */
   helpSeen?: { get(): boolean; set(): void };
@@ -1080,8 +1083,14 @@ export class App {
   private openGithub(pr?: number): void {
     const n = pr ?? this.selectedPrNumber();
     if (n === undefined || !this.view.repo) return;
-    this.hooks.openUrl?.(prUrl(this.view.repo, n));
-    this.notice(`opened #${n} on GitHub`);
+    this.openInBrowser(prUrl(this.view.repo, n), `opened #${n} on GitHub`);
+  }
+
+  /** Hand `url` to the operator's browser and say `opened` — unless the
+   * opener did not open it, in which case its own word on why stands. */
+  openInBrowser(url: string, opened = `opened ${url}`): void {
+    if (this.hooks.openUrl?.(url) === false) return;
+    this.notice(opened);
   }
 
   /** The selected row's PR number. Public because `selectedSession()` is the
@@ -1463,10 +1472,17 @@ export class App {
       return;
     }
     if (this.suspended) return;
-    const { events, rest } = this.mouse.feed(buf);
-    for (const ev of events) this.handleMouse(ev);
-    if (rest.length === 0) return;
-    buf = rest;
+    // In the order typed: a key that came before a click in the same read
+    // acts on what was selected when it was typed, never on the clicked row.
+    for (const part of this.mouse.feed(buf).parts) {
+      if (this.suspended || this.stopped) return;
+      if (part.kind === "mouse") this.handleMouse(part.event);
+      else this.handleKeys(part.bytes);
+    }
+  }
+
+  /** The key bytes of one read, mouse reports already taken out. */
+  private handleKeys(buf: Buffer): void {
     if (this.view.inputBox) {
       this.handleMessageBoxKey(buf);
       return;

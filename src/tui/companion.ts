@@ -344,7 +344,9 @@ export const MEMORY = {
  * an SDK session of the companion's own pi process, over its own login and
  * reusing pi's HTTP dispatcher, and read their agents from the agents dir
  * under pi's agent dir, which the entrypoint links at the companion agent set
- * (explore/evidence/study, docker/companion/agents in the image). A lens
+ * (explore/evidence/study, docker/companion/agents in the image); the native
+ * companion, whose agent dir is the user's own, names the set with
+ * `QCR_LENS_AGENTS_DIR` instead (src/tui/nativecompanion.ts). A lens
  * session is never given a lens tool (leaves, rule 9), and there is no cwd or
  * scope knob to pin: the tool takes `{agent, task}` and nothing else. */
 export const LENS = {

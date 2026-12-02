@@ -99,7 +99,7 @@ function fullRig(): Rig & { docker: string[][] } {
   installDeployHooks(rig.app, {
     load: async () => ({ dirty: [], plan: [], containerStatus: "Up 2 hours" }),
   } as never);
-  installMessageHooks(rig.app, { send: async () => {} });
+  installMessageHooks(rig.app, { send: async () => ({ state: "handled", label: "✓ rig" }) });
   installScanRig(rig.app);
   const docker: string[][] = [];
   rig.app.sidebar = new CompanionSidebar(
@@ -397,7 +397,7 @@ describe("the board's verbs are the board's", () => {
     let unwedged = 0;
     rig.app.hooks.unwedge = () => void (unwedged += 1);
     const opened: string[] = [];
-    rig.app.hooks.openUrl = (u) => opened.push(u);
+    rig.app.hooks.openUrl = (u) => void opened.push(u);
     rig.app.selectPr(5012);
     const running = rig.app.run();
     rig.streams.type("u");

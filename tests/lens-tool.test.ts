@@ -765,6 +765,20 @@ describe("[lens] extensions/lens.ts in an interactive pi", () => {
     );
   });
 
+  // The native companion's agent dir is the user's own: it names the shipped
+  // set instead. MUTATION: ignore QCR_LENS_AGENTS_DIR — the agent dir's own
+  // pass-a/pass-b load instead and this fails.
+  it("reads its agents from QCR_LENS_AGENTS_DIR when named, and refuses a relative one", () => {
+    const named = join(dir, "shipped");
+    mkdirSync(named, { recursive: true });
+    writeFileSync(join(named, "only.md"), agentFile("only"));
+    const e = { ...shimEnv(), QCR_LENS_AGENTS_DIR: named };
+    expect(lensRunConfigFromEnv(e, rig.host, dir).registry.names()).toEqual(["only"]);
+    expect(() =>
+      lensRunConfigFromEnv({ ...e, QCR_LENS_AGENTS_DIR: "shipped" }, rig.host, dir),
+    ).toThrow(/QCR_LENS_AGENTS_DIR is not an absolute path/);
+  });
+
   /** A session's model and pi's registry over it, by shape: `logins` are the
    * providers pi has a credential for. The providers are made up. */
   const sessionModel = (provider: string, id: string) => ({

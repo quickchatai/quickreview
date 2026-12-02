@@ -250,6 +250,24 @@ describe("R on the board", () => {
     });
   });
 
+  // One read can carry a key and a click: the key was typed first, so it acts
+  // on the row selected when it was typed, and the click moves the selection
+  // after. MUTATION: dispatch every mouse event of a chunk before its keys
+  // (the old App.handleInput) — R goes to #12, the clicked row, and this fails.
+  it("a key and a click in one read act in the order they were typed", async () => {
+    await withApp(0, async (app, press, sent) => {
+      const frame = renderBoard(app.view, 140, 30);
+      const row = (frame.zones as Zone<BoardAction>[]).find(
+        (z) => z.action.t === "select-pr" && z.action.pr === 12,
+      )!;
+      // The click is a press and its release (a click acts on release).
+      press(`R\x1b[<0;${row.x1 + 20};${row.y1}M\x1b[<0;${row.x1 + 20};${row.y1}m`);
+      await Promise.resolve();
+      expect(sent).toEqual([{ command: "review-now", pr: 7 }]);
+      expect(app.view.selected).toBe(1); // then the click took the selection to #12
+    });
+  });
+
   it("m and u on an offered row act on nothing and say R reviews it", async () => {
     await withApp(1, async (app, press, sent) => {
       let unwedged = 0;

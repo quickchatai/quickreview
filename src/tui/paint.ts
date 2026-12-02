@@ -249,9 +249,13 @@ export class Frame {
     // pointer. ALT_SCREEN_ON also turns autowrap off, so such a row is
     // clipped rather than wrapped. The `\r\n` stays for readers of the bytes
     // (the tests split on it); the CUP after it makes it harmless.
+    // The erase comes BEFORE the row, from column 1 and in default colours:
+    // with autowrap off a terminal may leave the cursor ON the last column
+    // after drawing it, and an erase-to-end after the row would start there
+    // and wipe the right border just drawn.
     let out = "";
     this.lines.forEach((line, r) => {
-      out += `${ESC}${r + 1};1H${line}${ESC}0m${ESC}K\r\n`;
+      out += `${ESC}${r + 1};1H${ESC}0m${ESC}2K${line}${ESC}0m\r\n`;
     });
     return out.slice(0, -2); // no trailing newline: the last row must not scroll
   }
@@ -333,12 +337,26 @@ export function composeColumn(
 export function sliceDisplay(line: string, from: number, to: number): string {
   let out = "";
   let col = 0;
+  // A zero-width character (a combining mark, ZWJ, a variation selector) has
+  // no cell of its own: it goes with the cell before it, in or out. The last
+  // selected cell's mark sits AT `to`, so it is looked at before the stop.
+  let lastKept = false;
   for (const ch of stripAnsi(line)) {
     const w = charWidth(ch.codePointAt(0) ?? 0);
+    if (w === 0) {
+      if (lastKept) out += ch;
+      continue;
+    }
     if (col >= to) break;
-    if (col + w > from)
-      out +=
-        col < from || col + w > to ? " ".repeat(Math.min(to, col + w) - Math.max(from, col)) : ch;
+    lastKept = false;
+    if (col + w > from) {
+      if (col < from || col + w > to)
+        out += " ".repeat(Math.min(to, col + w) - Math.max(from, col));
+      else {
+        out += ch;
+        lastKept = true;
+      }
+    }
     col += w;
   }
   return out;
@@ -358,6 +376,8 @@ export function spliceDisplay(line: string, at: number, overlay: string): string
   let i = 0;
   let placed = false;
   let restored = false;
+  /** The last cell walked was under the overlay. */
+  let lastCovered = false;
   /** Cells of a wide character left visible on the far side of the span. */
   let tailSliver = 0;
   const place = (): void => {
@@ -384,6 +404,15 @@ export function spliceDisplay(line: string, at: number, overlay: string): string
     }
     const ch = String.fromCodePoint(line.codePointAt(i)!);
     const w = displayWidth(ch);
+    // A zero-width character belongs to the cell before it: covered with it
+    // (the overlay brings its own), visible with it otherwise — never
+    // re-attached to whatever the overlay ends with.
+    if (w === 0) {
+      if (!lastCovered) out += ch;
+      i += ch.length;
+      continue;
+    }
+    lastCovered = col < end && col + w > at;
     // A double-width character can straddle either edge of the span: half of
     // it covered, half still visible. Emitting the whole glyph would make the
     // row one cell wider than it was — and a row wider than the frame wraps,

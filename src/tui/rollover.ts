@@ -546,9 +546,16 @@ export function firstRunFileName(date: string): string {
  * but unreadable is not the same answer, and `ls`'s own status decides, not
  * the status of a `head` after it.
  */
+/** `s` as one single-quoted shell word, whatever it holds: the paths below
+ * are host paths on the native companion, and a host path may hold an
+ * apostrophe. */
+function sq(s: string): string {
+  return `'${s.replaceAll("'", `'\\''`)}'`;
+}
+
 export function newestSessionScript(dir: string): string {
   return (
-    `d='${dir}'; [ -e "$d" ] || exit 0; ` +
+    `d=${sq(dir)}; [ -e "$d" ] || exit 0; ` +
     `[ -d "$d" ] && [ -r "$d" ] && [ -x "$d" ] || { echo "cannot list $d" >&2; exit 1; }; ` +
     `set -- "$d"/*.jsonl; [ -e "$1" ] || exit 0; ` +
     `out=$(ls -1t -- "$@") || exit 1; printf '%s\n' "$out" | head -1`
@@ -684,7 +691,7 @@ export class CompanionRollover {
       this.cfg.container_name,
       "sh",
       "-c",
-      `mkdir -p '${this.archiveDir(date)}' && cp '${file}' '${dest}'`,
+      `mkdir -p ${sq(this.archiveDir(date))} && cp ${sq(file)} ${sq(dest)}`,
     ]);
     return res.ok ? { ok: true, dest } : { ok: false, reason: execReason(res) };
   }
@@ -700,7 +707,7 @@ export class CompanionRollover {
       this.cfg.container_name,
       "sh",
       "-c",
-      `tail -c 400000 '${file}'`,
+      `tail -c 400000 ${sq(file)}`,
     ]);
     return res.ok
       ? { state: "read", text: res.stdout }

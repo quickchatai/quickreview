@@ -688,6 +688,14 @@ export function companionGithubDir(env: InstallEnv = process.env): string {
   return join(operatorStateHome(env), "companion-github");
 }
 
+/** The native companion's own dir (src/tui/nativecompanion.ts): its
+ * conversation and the rollover's archive of it, which the container keeps on
+ * its pihome volume. Per install — the user's pi agent dir is per login, and
+ * one install's conversation must never become another's. */
+export function companionNativeDir(env: InstallEnv = process.env): string {
+  return join(operatorStateHome(env), "companion-native");
+}
+
 /** Where the host keeps the companion's read-only mirror of the live config
  * (`CompanionLifecycle.syncConfigMirror`): a copy refreshed while the
  * TUI runs, mounted as a directory so a rename-replaced config.toml is seen.
