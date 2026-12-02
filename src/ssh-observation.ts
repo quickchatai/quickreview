@@ -1,15 +1,22 @@
 /** Raw OpenSSH observations, shared by onboarding and operator diagnostics. */
+
+/** ssh-add's own line for an agent that holds nothing: the whole line, never
+ * a phrase inside one — a key's comment is free text and may say anything. */
+export const SSH_AGENT_EMPTY_LINE = /^the agent has no identities\.?$/i;
+
+/** The keys `ssh-add -l` listed, one line each, without its empty-agent line. */
 export function sshIdentityLines(stdout: string): string[] {
   return stdout
     .split("\n")
     .map((line) => line.trim())
-    .filter((line) => line !== "" && !/has no identities/i.test(line));
+    .filter((line) => line !== "" && !SSH_AGENT_EMPTY_LINE.test(line));
 }
 
+/** No agent answered at all: exit 2, or ssh-add's words for a socket it could
+ * not reach. An agent that answered and refused (`agent refused operation`)
+ * is there — what it holds is unknown, and that is not this. */
 export function sshAgentUnavailable(code: number | null, text: string): boolean {
-  return (
-    code === 2 || /could not open a connection|error connecting to agent|agent refused/i.test(text)
-  );
+  return code === 2 || /could not open a connection|error connecting to agent/i.test(text);
 }
 
 /** Every `key value` row of the output, lowercased key, in order and unmerged.
