@@ -235,8 +235,11 @@ export interface CaseWritesStatus {
   failed: number;
   /** Since when the longest-owed case has been owed; null when none is. */
   oldest_owed_at: string | null;
-  /** The 60-day backfill: PRs covered, PRs left; null when it is off. */
-  backfill: { days: number; done: number; remaining: number } | null;
+  /** The 60-day backfill; null when it is off. `done` counts the PRs it
+   * covered, `given_up` the ones it took off its queue without covering them
+   * (comments never read — re-queued daily — or a capture that kept
+   * throwing), `remaining` the PRs still owed. */
+  backfill: { days: number; done: number; given_up: number; remaining: number } | null;
 }
 
 /** The [feedback] ledger's memory backlog, as the status block carries it. */

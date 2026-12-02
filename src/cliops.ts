@@ -4,8 +4,13 @@
 import { botAccountLogin } from "@quickchatai/pi-quickreview/src/identity.js";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { runChecklist, type ChecklistDeps } from "./checklist.js";
-import { loadConfig, sandboxRoot, type Config } from "./config.js";
+import {
+  runChecklist,
+  type ChecklistDeps,
+  type HttpPost,
+  type TunnelProbeDeps,
+} from "./checklist.js";
+import { loadConfig, sandboxRoot, webhooksEnabled, type Config } from "./config.js";
 import { dispatchOnce } from "./dispatch.js";
 import { isMechanicalReviewBody } from "./mechanicalreview.js";
 import { zoneDateString } from "./eod.js";
@@ -14,7 +19,7 @@ import type { FileList, GitHubAdapter, PrRef } from "./github.js";
 import { readDryrunDir, runCompare, type CompareDeps, type ReviewSnapshot } from "./compare.js";
 import { operatorReportsDir, operatorStateDir } from "./homes.js";
 import { runDirOf } from "./ipc/capability.js";
-import { recheckFingerprint } from "./recheck.js";
+import { recheckFingerprint, runRecheck } from "./recheck.js";
 import { reconcileOnce } from "./reconcile.js";
 import { standingVerdict } from "@quickchatai/pi-quickreview/src/standing-review.js";
 import { isBotAuthor } from "./statemachine.js";
@@ -33,7 +38,11 @@ function dryGateResult(): GateResult {
  * paths run against a moved head and must stay quiet without an explicit
  * label/team review re-request. The fixture is a TRACKED PR whose approved
  * head is the old sha — an untracked PR is skipped by reconcile outright, and
- * a probe over one would pass without exercising anything. */
+ * a probe over one would pass without exercising anything. The pass asks the
+ * push recheck at the moved head as the daemon's does (`onHeadPush` →
+ * `runRecheck`, over an offline delta): under `trigger = "all"` that claim is
+ * what keeps the pushed head from a full round, so a pass without it would
+ * issue a round production never does. */
 export function stalenessSimulation(
   cfg: Config,
   hooksRoot: string = join(sandboxRoot(), "state", "checklist-sim"),
@@ -57,15 +66,16 @@ export function stalenessSimulation(
     merged: false,
     labels: [],
   };
+  // The push: one code line the PR owns, changed since the approval.
+  const delta = [{ filename: "src/x.ts", additions: 1, deletions: 0, status: "modified" }];
   const adapter = {
     searchLabelTriggered: async () => [],
     searchTeamTriggered: async () => [],
     listOpenPrs: async () => [prRef],
     getPr: async () => prRef,
     listBotReviewComments: async () => [],
-    listPrFiles: async () => [
-      { filename: "src/x.ts", additions: 1, deletions: 0, status: "modified" },
-    ],
+    listPrFiles: async () => delta,
+    compareFiles: async () => delta,
     addLabel: async () => dryGateResult(),
     removeLabel: async () => dryGateResult(),
     deleteTeamReviewRequest: async () => dryGateResult(),
@@ -80,6 +90,8 @@ export function stalenessSimulation(
   return {
     fixture,
     store,
+    // Nothing owns a pushed head but "all" itself: a round there is its ask.
+    everyHeadAsked: cfg.github.trigger === "all" && !(cfg.recheck.enabled && cfg.recheck.on_push),
     injectStalePr: (f: typeof fixture) => {
       // Reviewed and approved at the old head, one finished round behind it.
       store.upsertPr({
@@ -105,7 +117,21 @@ export function stalenessSimulation(
       // reconcileOnce contains a failed step in its report rather than
       // throwing; a step that failed did not exercise the push, so "no round
       // issued" would be a pass for the wrong reason.
-      const report = await reconcileOnce({ cfg, store, adapter, hooks, log: () => {} });
+      const report = await reconcileOnce({
+        cfg,
+        store,
+        adapter,
+        hooks,
+        log: () => {},
+        onHeadPush: async (pr, head_sha) => {
+          // The stub's inject seam, handed over as the daemon's is: the
+          // recheck wakes through wakeOrHold (src/wakes.ts), never around it.
+          await runRecheck(
+            { cfg, store, adapter, inject: hooks.inject },
+            { pr, trigger: "push", head_sha },
+          );
+        },
+      });
       if (report.errors.length > 0)
         throw new Error(`reconcile failed in the simulation: ${report.errors.join("; ")}`);
       await dispatchOnce({ cfg, store, adapter, hooks, log: () => {} });
@@ -169,14 +195,47 @@ function pingPongSimulation(cfg: Config, root: string) {
 /** ② The daemon's side of the queue comparison: the PRs still OWED a trigger
  * consumption. Live, dispatch consumes the label and team request as the round
  * starts, so a `reviewing` row no longer shows in the manual searches; in
- * dry-run nothing is consumed, so it still does. */
+ * dry-run nothing is consumed, so it still does. A row whose round stands on
+ * no label or team request (`standsOnRequest`: queued by `trigger = "all"`, a
+ * system requeue, a request by comment or by the operator) owes no
+ * consumption and is in no search, so it is not counted. */
 export function derivedQueueOf(
   rows: ReadonlyArray<{ number: number; state: string }>,
   dryRun: boolean,
+  standsOnRequest: (pr: number) => boolean,
 ): number[] {
   return rows
     .filter((r) => r.state === "queued" || (dryRun && r.state === "reviewing"))
+    .filter((r) => standsOnRequest(r.number))
     .map((r) => r.number);
+}
+
+/** ② Does this PR's owed round stand on a label or team request, as far as
+ * the store can tell? False only when it provably does not: the reconcile
+ * passes observed both levels and found neither present, and no label or
+ * team request has queued it since that observation (a webhook's, which
+ * records no level). A PR whose levels were never both observed is counted:
+ * unknown, never assumed absent. */
+export function standsOnTriggerRequest(store: Pick<StateStore, "db">, pr: number): boolean {
+  const levels = store.db
+    .prepare("SELECT kind, present, observed_at FROM trigger_levels WHERE pr = ?")
+    .all(pr) as Array<{ kind: string; present: number; observed_at: string }>;
+  const label = levels.find((l) => l.kind === "label");
+  const team = levels.find((l) => l.kind === "team_request");
+  if (!label || !team) return true;
+  if (label.present === 1 || team.present === 1) return true;
+  const since = label.observed_at < team.observed_at ? label.observed_at : team.observed_at;
+  return (
+    store.db
+      .prepare(
+        `SELECT 1 FROM events
+          WHERE pr = ? AND kind = 'pr_transition' AND ts >= ?
+            AND json_valid(payload) AND json_extract(payload, '$.event') = 'trigger'
+            AND json_extract(payload, '$.source') IN ('label', 'team_request')
+          LIMIT 1`,
+      )
+      .get(pr, since) !== undefined
+  );
 }
 
 /** What the manual side reads to judge a search hit the way reconcile does. */
@@ -224,34 +283,48 @@ export function manualQueueOf(
     .map((item) => item.number);
 }
 
+/** ① What the tunnel probe is given: the daemon's own port, and — unless the
+ * install takes no webhooks (`[ingress] shape = "polling"`), which has no
+ * secret and whose route refuses every delivery — the webhook secret. */
+export function tunnelProbeDeps(
+  cfg: Pick<Config, "server" | "ingress" | "github">,
+  post: HttpPost,
+): TunnelProbeDeps {
+  const polling = !webhooksEnabled(cfg);
+  let secret = "";
+  if (!polling) {
+    try {
+      secret = readFileSync(join(cfg.github.secrets_dir, "webhook_secret"), "utf8").trim();
+    } catch {
+      // No secrets on this machine — the tunnel probe will fail with detail.
+    }
+  }
+  return {
+    url: `http://127.0.0.1:${cfg.server.port}/webhook`,
+    webhookSecret: secret,
+    hostname: cfg.server.hostname,
+    polling,
+    post,
+  };
+}
+
 export async function cmdChecklist(parts?: ProductionParts): Promise<number> {
   const root = sandboxRoot();
   const cfg = loadConfig();
   const p = parts ?? buildParts(root, cfg);
   const store = new StateStore(join(root, "state", "state.db"));
-  let secret = "";
-  try {
-    secret = readFileSync(join(cfg.github.secrets_dir, "webhook_secret"), "utf8").trim();
-  } catch {
-    // No secrets on this machine — the tunnel probe will fail with detail.
-  }
   const deps: ChecklistDeps = {
-    tunnel: {
-      url: `http://127.0.0.1:${cfg.server.port}/webhook`,
-      webhookSecret: secret,
-      hostname: cfg.server.hostname,
-      post: async (url, headers, body) => {
-        // Bounded: a tunnel that accepts the connection and never answers
-        // must not hang the checklist.
-        const res = await fetch(url, {
-          method: "POST",
-          headers,
-          body,
-          signal: AbortSignal.timeout(10_000),
-        });
-        return { status: res.status, text: await res.text() };
-      },
-    },
+    tunnel: tunnelProbeDeps(cfg, async (url, headers, body) => {
+      // Bounded: a tunnel that accepts the connection and never answers
+      // must not hang the checklist.
+      const res = await fetch(url, {
+        method: "POST",
+        headers,
+        body,
+        signal: AbortSignal.timeout(10_000),
+      });
+      return { status: res.status, text: await res.text() };
+    }),
     queue: {
       labelTriggered: async () =>
         manualQueueOf(
@@ -269,7 +342,8 @@ export async function cmdChecklist(parts?: ProductionParts): Promise<number> {
           botAccountLogin(cfg.github),
           store,
         ),
-      derivedQueue: () => derivedQueueOf(store.allPrs(), cfg.dry_run),
+      derivedQueue: () =>
+        derivedQueueOf(store.allPrs(), cfg.dry_run, (pr) => standsOnTriggerRequest(store, pr)),
     },
     staleness: stalenessSimulation(cfg),
     pingPong: pingPongSimulation(cfg, root),

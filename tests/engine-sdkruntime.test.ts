@@ -15,7 +15,12 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { fauxAssistantMessage, fauxToolCall, type TranscriptContext } from "@earendil-works/pi-ai";
+import {
+  fauxAssistantMessage,
+  fauxProvider,
+  fauxToolCall,
+  type TranscriptContext,
+} from "@earendil-works/pi-ai";
 import { stagesFromEvents, usageFromEvents } from "../src/bench/aacr.js";
 import { PiHost } from "@quickchatai/pi-quickreview/src/engine/pisdk.js";
 import {
@@ -383,6 +388,125 @@ describe("[sdkRuntime] what is its own", () => {
 
 const ROOT = resolve(import.meta.dirname, "..");
 const PI_BIN = join(ROOT, "node_modules", ".bin", "pi");
+
+describe("[sdkRuntime] a compaction runs inside the budget it is given", () => {
+  let dir: string;
+  let host: PiHost | undefined;
+  let summaries: number;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "sdk-compact-"));
+    summaries = 0;
+  });
+  afterEach(() => {
+    host?.dispose();
+    host = undefined;
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  /** A file-backed session two turns long on a model whose catalog prices
+   * output at `output` dollars a million, its summary request answered at
+   * once (`ok`) or never until aborted (`hang`). */
+  async function twoTurns(summary: "ok" | "hang", output = 0) {
+    const faux = fauxProvider({
+      provider: "faux",
+      models: [
+        {
+          id: "m",
+          maxTokens: 16_384,
+          contextWindow: 200_000,
+          cost: { input: 0, output, cacheRead: 0, cacheWrite: 0 },
+        },
+      ],
+    });
+    faux.setResponses(
+      Array.from(
+        { length: 10 },
+        () => async (context: TranscriptContext, options: { signal?: AbortSignal } | undefined) => {
+          if (!JSON.stringify(context.messages).includes("<conversation>"))
+            return fauxAssistantMessage("x".repeat(400));
+          summaries++;
+          if (summary === "hang")
+            await new Promise<void>((resolve) => {
+              const signal = options?.signal;
+              if (!signal || signal.aborted) return resolve();
+              signal.addEventListener("abort", () => resolve(), { once: true });
+            });
+          return fauxAssistantMessage("the summary");
+        },
+      ),
+    );
+    host = await PiHost.create({
+      agentDir: join(dir, "agent"),
+      settings: { compaction: { enabled: false, keepRecentTokens: 1 }, retry: { enabled: false } },
+      configureModels: (r) => {
+        r.registerNativeProvider(faux.provider);
+      },
+    });
+    const s = await sdkRuntime(host).create({
+      cwd: dir,
+      env: { PATH: process.env["PATH"] },
+      model: "faux/m",
+      eventsFile: join(dir, "events.jsonl"),
+      stderrFile: join(dir, "stderr.log"),
+      sessionFile: join(dir, "session.jsonl"),
+      limits: { timeoutMs: 20_000 },
+    });
+    await s.prompt(`one ${"y".repeat(400)}`);
+    await s.followUp(`two ${"z".repeat(400)}`);
+    return s;
+  }
+
+  it("with no limits it compacts as before", async () => {
+    const s = await twoTurns("ok");
+    expect(await s.compact!()).toMatchObject({ status: "compacted" });
+    expect(summaries).toBe(1);
+    await s.dispose();
+  });
+
+  // MUTATION: ignore `limits` in SdkSession.compact — a summary with no time
+  // or dollars left is asked of the model, and this fails.
+  it("no time or no dollars left: skipped, and the model is never asked", async () => {
+    const s = await twoTurns("ok");
+    expect(await s.compact!({ timeoutMs: 0 })).toMatchObject({ status: "skipped" });
+    expect(await s.compact!({ timeoutMs: 20_000, capUsd: 0 })).toMatchObject({
+      status: "skipped",
+    });
+    expect(summaries).toBe(0);
+    await s.dispose();
+  });
+
+  // MUTATION: drop the abortCompaction timer from SdkSession.compact — the
+  // summary that never answers holds the caller past its wall clock, and this
+  // fails on the test's own timeout.
+  it("a summary still running when the wall clock runs out is cut off", async () => {
+    const s = await twoTurns("hang");
+    const started = Date.now();
+    const outcome = await s.compact!({ timeoutMs: 300 });
+    expect(outcome).toMatchObject({
+      status: "failed",
+      reason: expect.stringMatching(/wall clock/),
+    });
+    expect(summaries).toBe(1);
+    expect(Date.now() - started).toBeLessThan(4_000);
+    await s.dispose();
+  });
+
+  // MUTATION: drop the ceiling check (summaryCeilingUsd) — a summary whose
+  // output alone may cost $1.64 is asked under a $1 cap, and this fails.
+  it("a cap below the summary's most — the model's whole output at its price — skips it; a cap above lets it run", async () => {
+    const s = await twoTurns("ok", 100);
+    expect(await s.compact!({ timeoutMs: 20_000, capUsd: 1 })).toMatchObject({
+      status: "skipped",
+      reason: expect.stringMatching(/up to \$1\.64/),
+    });
+    expect(summaries).toBe(0);
+    expect(await s.compact!({ timeoutMs: 20_000, capUsd: 5 })).toMatchObject({
+      status: "compacted",
+    });
+    expect(summaries).toBe(1);
+    await s.dispose();
+  });
+});
 
 describe("[sdkRuntime] against a real pi CLI on a local endpoint", () => {
   let server: FakeOpenAI;

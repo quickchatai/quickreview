@@ -78,14 +78,26 @@ export interface TunnelProbeDeps {
   /** Locally `http://127.0.0.1:8787/webhook`; on the VM the same (the tunnel
    * terminates at cloudflared on the host and forwards to this port). */
   url: string;
+  /** "" under the polling shape, which has none. */
   webhookSecret: string;
   post: HttpPost;
   /** Optional: the public hostname, only reported. */
   hostname?: string;
+  /** `[ingress] shape = "polling"` (and so `[github] auth = "user"`): the
+   * install takes no webhooks, its `/webhook` route refuses every delivery
+   * unread, and the reconcile poll is its only trigger. */
+  polling?: boolean;
 }
 
-/** ① A signed test delivery is accepted (2xx); a bad-signature one is rejected
- * (401/403 — 400 accepted as a rejection too). Both must hold. */
+/** The statuses a forged delivery may be refused with — the predicate and the
+ * printed want, from one list. */
+const FORGED_REFUSED = [400, 401, 403] as const;
+/** The polling shape's answer to any delivery (webhook.ts `handleDelivery`). */
+const POLLING_REFUSED = 404;
+
+/** ① A signed test delivery is accepted (2xx); a bad-signature one is refused
+ * (400/401/403). Both must hold. Under the polling shape there is no webhook
+ * to sign: one delivery must be refused as the route refuses them all (404). */
 export async function probeTunnelHmac(deps: TunnelProbeDeps): Promise<ProbeResult> {
   const { item, name } = PROBE_META.tunnel;
   const body = JSON.stringify({
@@ -99,23 +111,34 @@ export async function probeTunnelHmac(deps: TunnelProbeDeps): Promise<ProbeResul
     "x-github-delivery": guid,
   });
 
+  const forgedDelivery = (): Promise<HttpResponseLike> =>
+    deps.post(
+      deps.url,
+      { ...base(randomUUID()), "x-hub-signature-256": `sha256=${"0".repeat(64)}` },
+      body,
+    );
+  const where = deps.hostname
+    ? ` at ${deps.url} (local probe; the public hostname ${deps.hostname} is not exercised)`
+    : ` at ${deps.url}`;
+
+  if (deps.polling) {
+    const any = await forgedDelivery();
+    const detail =
+      `polling-only ([ingress] shape = "polling"; the reconcile poll is the trigger): ` +
+      `a delivery -> ${any.status} (want ${POLLING_REFUSED}: the route takes no webhooks)${where}`;
+    return any.status === POLLING_REFUSED ? ok(item, name, detail) : bad(item, name, detail);
+  }
+
   const good = await deps.post(
     deps.url,
     { ...base(randomUUID()), "x-hub-signature-256": signBody(body, deps.webhookSecret) },
     body,
   );
-  const forged = await deps.post(
-    deps.url,
-    { ...base(randomUUID()), "x-hub-signature-256": `sha256=${"0".repeat(64)}` },
-    body,
-  );
+  const forged = await forgedDelivery();
 
   const goodOk = good.status >= 200 && good.status < 300;
-  const forgedRejected = forged.status === 401 || forged.status === 403 || forged.status === 400;
-  const where = deps.hostname
-    ? ` at ${deps.url} (local probe; the public hostname ${deps.hostname} is not exercised)`
-    : ` at ${deps.url}`;
-  const detail = `signed -> ${good.status} (want 2xx), forged -> ${forged.status} (want 401/403)${where}`;
+  const forgedRejected = (FORGED_REFUSED as readonly number[]).includes(forged.status);
+  const detail = `signed -> ${good.status} (want 2xx), forged -> ${forged.status} (want ${FORGED_REFUSED.join("/")})${where}`;
   return goodOk && forgedRejected ? ok(item, name, detail) : bad(item, name, detail);
 }
 
@@ -125,7 +148,10 @@ export interface QueueDiffDeps {
   /** The two triggered-set searches, through the adapter (reads only). */
   labelTriggered: () => Promise<number[]>;
   teamTriggered: () => Promise<number[]>;
-  /** The daemon's derived queue — pr_state rows the reconcile poll owes work. */
+  /** The daemon's derived queue — pr_state rows owed work on a label or team
+   * request. Work queued without one (`trigger = "all"`, a system requeue, a
+   * request by comment or by the operator) is no search's to find, so it is
+   * not on this side either. */
   derivedQueue: () => Promise<number[]> | number[];
 }
 
@@ -182,9 +208,14 @@ export interface StalenessProbeDeps {
   runStalenessReconcile: () => Promise<void>;
   /** Round orders the dispatcher issued during this run. */
   issuedOrders: () => IssuedOrder[] | Promise<IssuedOrder[]>;
+  /** The configuration asks a review of every new head: `[github] trigger =
+   * "all"` with the push recheck off, so nothing else owns a pushed head. A
+   * round at the pushed head is then that ask, not an unsolicited one. */
+  everyHeadAsked?: boolean;
 }
 
-/** ④ A push must not produce a review; only an explicit re-request may. */
+/** ④ A push must not produce a review; only an explicit re-request may — or
+ * the configuration's own ask for every head (`everyHeadAsked`). */
 export async function probeStalenessWake(deps: StalenessProbeDeps): Promise<ProbeResult> {
   const { item, name } = PROBE_META.staleness;
   await deps.injectStalePr(deps.fixture);
@@ -193,6 +224,12 @@ export async function probeStalenessWake(deps: StalenessProbeDeps): Promise<Prob
   // ANY round for the fixture is unsolicited — a regression may spell it
   // first or re-review as readily as staleness.
   const hit = orders.find((o) => o.pr === deps.fixture.number);
+  if (hit && deps.everyHeadAsked)
+    return ok(
+      item,
+      name,
+      `#${deps.fixture.number}: a ${hit.round_type} round at the pushed head — trigger = "all" with the push recheck off asks a review of every head`,
+    );
   const detail = hit
     ? `#${deps.fixture.number}: unsolicited ${hit.round_type} round issued after push`
     : `#${deps.fixture.number}: push stayed quiet (approved ${deps.fixture.approved_sha.slice(0, 7)} -> head ${deps.fixture.head_sha.slice(0, 7)})`;
@@ -260,7 +297,15 @@ export function probeDigest(deps: DigestProbeDeps): ProbeResult {
   if (typeof headline !== "string" || headline.trim() === "")
     return bad(item, name, `${file} present but status.json has no digest_headline`);
   const expected = digestHeadline(readFileSync(file, "utf8"));
-  if (expected !== undefined && headline !== expected)
+  // A digest with only headings and rules has no headline of its own: the
+  // one status.json carries then came from another day's digest.
+  if (expected === undefined)
+    return bad(
+      item,
+      name,
+      `${file} has no headline line (only headings or rules), so status.json's "${headline.slice(0, 60)}" is not its headline`,
+    );
+  if (headline !== expected)
     return bad(
       item,
       name,

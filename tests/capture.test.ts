@@ -13,6 +13,7 @@ import {
   isHumanCapture,
   capturedFromReview,
   capturedFromReviewComment,
+  recordHumanReviewComments,
 } from "../src/capture.js";
 import { parseConfig, type Config } from "../src/config.js";
 import type { IssueCommentFull, PrRef, ReviewCommentFull, ReviewFull } from "../src/github.js";
@@ -956,4 +957,66 @@ it("rolls back a captured comment if its required audit event cannot persist", (
   } finally {
     store.close();
   }
+});
+
+describe("the human comments of a read made for the bot's roots", () => {
+  const comment = (
+    id: number,
+    user: string,
+    body: string,
+    user_type = "User",
+  ): ReviewCommentFull => ({
+    id,
+    user,
+    user_type,
+    body,
+    path: "src/a.ts",
+    line: 3,
+    original_line: 3,
+    pull_request_review_id: null,
+    in_reply_to_id: id === 1 ? null : 1,
+    created_at: "2026-10-01T10:00:00.000Z",
+  });
+
+  // MUTATION: drop the isOwnContent check from recordHumanReviewComments — the
+  // reviewer's own marked reply under the person's login is recorded as a
+  // human's, and this fails.
+  it("person mode: the person's own words are a human's, the reviewer's marked ones under the same login are not", () => {
+    const store = trackedStore();
+    const person = { auth: "user" as const, bot_login: "someone", app_slug: "" };
+    const added = recordHumanReviewComments(
+      store,
+      PR,
+      [
+        comment(1, "someone", "[blocker] t\n\n<!-- qcr:f=1:F1 -->"),
+        comment(2, "someone", "I'll fix it tomorrow."),
+        comment(3, "someone", "Answered. <!-- qcr-reply:abc -->"),
+        comment(4, "dependabot[bot]", "Bumped.", "Bot"),
+        comment(5, "carol", "   "),
+      ],
+      person,
+      "backfill",
+    );
+    expect(added).toBe(1);
+    expect(store.prComments(PR).map((c) => [c.comment_id, c.captured_via])).toEqual([
+      [2, "backfill"],
+    ]);
+    // Recording is idempotent: the same read again adds nothing.
+    expect(
+      recordHumanReviewComments(store, PR, [comment(2, "someone", "x")], person, "backfill"),
+    ).toBe(0);
+  });
+
+  it("app mode: the App's login is never a human's", () => {
+    const store = trackedStore();
+    const added = recordHumanReviewComments(
+      store,
+      PR,
+      [comment(1, BOT, "[blocker] t", "Bot"), comment(2, "carol", "Not reachable.")],
+      cfg.github,
+      "backfill",
+    );
+    expect(added).toBe(1);
+    expect(store.prComments(PR).map((c) => c.author)).toEqual(["carol"]);
+  });
 });
