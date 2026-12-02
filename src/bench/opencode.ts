@@ -95,10 +95,10 @@ import {
   harnessProcessTimeoutMs,
   prepareArmCases,
   runLifecycle,
+  runArmCases,
 } from "./armrun.js";
 import {
   authFingerprint,
-  AuthExpiring,
   benchAuthMode,
   bridgeEndpoint,
   DISABLED_REFRESH,
@@ -1240,42 +1240,25 @@ export async function runOpencodeReview(r: OpencodeReviewRun): Promise<number> {
     finished_at: null as string | null,
   };
   writeFileSync(runFile, JSON.stringify(runRecord, null, 2) + "\n");
-  const summaries: OpencodeCaseSummary[] = [];
-  let stopped: string | null = null;
-  for (const c of r.cases) {
-    const prior = readOpencodeSummary(r.outDir, c);
-    // (a prior summary here carries this run's fingerprint — the others went above)
-    if (r.resume && prior && prior.status === "ok") {
-      r.log(`opencode: ${c.instance_id} already done — skipped (--resume)`);
-      summaries.push(prior);
-      continue;
-    }
-    try {
-      // The bridge reads this refresh-disabled copy on every call.
+  const { summaries, stopped } = await runArmCases<OpencodeCaseSummary>({
+    cases: r.cases,
+    resume: r.resume,
+    arm: "opencode",
+    log: r.log,
+    readPrior: (c) => readOpencodeSummary(r.outDir, c),
+    // The bridge reads this refresh-disabled copy on every call.
+    syncAuth: () =>
       syncBenchAuth({
         srcDir: r.authSrc,
         dstDir: r.agentDir,
         root: r.root,
         needMs: opencodeProcessTimeoutMs(r.flags.timeoutMin) + 5 * 60_000,
-      });
-    } catch (err) {
-      if (!(err instanceof AuthExpiring)) throw err;
-      stopped = err.message;
-      r.log(`opencode: STOPPED — ${err.message}`);
-      break;
-    }
-    prep.beforeReview();
-    let meta: PrefetchMeta;
-    try {
-      meta = r.readMeta(c);
-    } catch (err) {
-      const error = String(err instanceof Error ? err.message : err);
-      r.log(error);
-      summaries.push(unprefetchedOpencodeCase(r.outDir, c, fingerprint, error));
-      continue;
-    }
-    summaries.push(
-      await reviewCaseOpencode(c, meta, {
+      }),
+    beforeReview: () => prep.beforeReview(),
+    readMeta: r.readMeta,
+    unprefetched: (c, error) => unprefetchedOpencodeCase(r.outDir, c, fingerprint, error),
+    review: (c, meta) =>
+      reviewCaseOpencode(c, meta, {
         root: r.root,
         store: r.store,
         outDir: r.outDir,
@@ -1291,8 +1274,7 @@ export async function runOpencodeReview(r: OpencodeReviewRun): Promise<number> {
         benchAuthFile: join(r.agentDir, "auth.json"),
         prText: r.prText === true,
       }),
-    );
-  }
+  });
   runRecord.finished_at = new Date().toISOString();
   writeFileSync(runFile, JSON.stringify(runRecord, null, 2) + "\n");
   const ok = summaries.filter((s) => s.status === "ok").length;

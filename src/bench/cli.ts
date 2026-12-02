@@ -191,6 +191,13 @@ function flags(argv: string[]): {
   };
 }
 
+/** The runtime this process hosts a session on; absent only when a pool hosts
+ * each case in a process of its own, which never reaches a session here. */
+function needRuntime<T>(runtime: T | undefined, what: string): T {
+  if (runtime === undefined) throw new Error(`${what}: no session runtime in a pool process`);
+  return runtime;
+}
+
 /** The runtime kind a bench command hosts pi on: the config's `[engine]
  * runtime`, which a `--config` lever may have set to anything: it is checked
  * here (a lever is not parsed by the config loader). */
@@ -569,7 +576,7 @@ async function main(): Promise<number> {
               outDir,
               agentDir,
               timeoutMs,
-              ...(runtime !== undefined ? { runtime } : {}),
+              runtime: needRuntime(runtime, "review"),
               keepTree: f.has("--keep-tree"),
               log,
             },
@@ -1157,7 +1164,7 @@ async function main(): Promise<number> {
               cwd: tree,
               model,
               timeoutMs,
-              ...(runtime !== undefined ? { runtime } : {}),
+              runtime: needRuntime(runtime, "judge"),
               env: {
                 PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
                 HOME: process.env.HOME ?? "/tmp",

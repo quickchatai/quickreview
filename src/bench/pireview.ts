@@ -82,8 +82,9 @@ import {
   JUDGE_INPUT_FILES,
   prepareArmCases,
   runLifecycle,
+  runArmCases,
 } from "./armrun.js";
-import { apiKeyEnv, authFingerprint, AuthExpiring, benchAuthMode, syncBenchAuth } from "./auth.js";
+import { apiKeyEnv, authFingerprint, benchAuthMode, syncBenchAuth } from "./auth.js";
 import { GIT_ISOLATION_ENV, run } from "./exec.js";
 import type { OcrShapedComment } from "./opencode.js";
 import { PI_DISABLED_BUILTINS } from "@quickchatai/pi-quickreview/src/pibuiltins.js";
@@ -1000,23 +1001,21 @@ export async function runPireviewReview(r: PireviewReviewRun): Promise<number> {
     finished_at: null as string | null,
   };
   writeFileSync(runFile, JSON.stringify(runRecord, null, 2) + "\n");
-  const summaries: PireviewCaseSummary[] = [];
-  let stopped: string | null = null;
-  for (const c of r.cases) {
-    const prior = readPireviewSummary(r.outDir, c);
-    // (a prior summary here carries this run's fingerprint — the others went above)
-    if (r.resume && prior && prior.status === "ok") {
-      if (!prTextRecovered(r, c, prior)) {
-        r.log(`pireview: ${c.instance_id} already done — skipped (--resume)`);
-        summaries.push(prior);
-        continue;
-      }
+  const { summaries, stopped } = await runArmCases<PireviewCaseSummary>({
+    cases: r.cases,
+    resume: r.resume,
+    arm: "pireview",
+    log: r.log,
+    readPrior: (c) => readPireviewSummary(r.outDir, c),
+    reuse: (c, prior) => {
+      if (!prTextRecovered(r, c, prior)) return true;
       r.log(
         `pireview: ${c.instance_id} was reviewed without the PR title/description, which prefetch now has — reviewed again`,
       );
-    }
-    try {
-      // The child pi reads this refresh-disabled copy; re-taken before every case.
+      return false;
+    },
+    // The child pi reads this refresh-disabled copy; re-taken before every case.
+    syncAuth: () => {
       syncBenchAuth({
         srcDir: r.authSrc,
         dstDir: r.agentDir,
@@ -1026,24 +1025,12 @@ export async function runPireviewReview(r: PireviewReviewRun): Promise<number> {
       // …and pi-review's child gets pi's defaults, not the QuickReview sandbox's
       // global settings (bash-guard registered for OUR sessions).
       writeFileSync(join(r.agentDir, "settings.json"), JSON.stringify(piSettings, null, 2) + "\n");
-    } catch (err) {
-      if (!(err instanceof AuthExpiring)) throw err;
-      stopped = err.message;
-      r.log(`pireview: STOPPED — ${err.message}`);
-      break;
-    }
-    prep.beforeReview();
-    let meta: PrefetchMeta;
-    try {
-      meta = r.readMeta(c);
-    } catch (err) {
-      const error = String(err instanceof Error ? err.message : err);
-      r.log(error);
-      summaries.push(unprefetchedPireviewCase(r.outDir, c, fingerprint, error));
-      continue;
-    }
-    summaries.push(
-      await reviewCasePireview(c, meta, {
+    },
+    beforeReview: () => prep.beforeReview(),
+    readMeta: r.readMeta,
+    unprefetched: (c, error) => unprefetchedPireviewCase(r.outDir, c, fingerprint, error),
+    review: (c, meta) =>
+      reviewCasePireview(c, meta, {
         work: r.work,
         store: r.store,
         outDir: r.outDir,
@@ -1059,8 +1046,7 @@ export async function runPireviewReview(r: PireviewReviewRun): Promise<number> {
         panel: r.panel ?? null,
         prText: r.prText === true,
       }),
-    );
-  }
+  });
   runRecord.finished_at = new Date().toISOString();
   writeFileSync(runFile, JSON.stringify(runRecord, null, 2) + "\n");
   const ok = summaries.filter((s) => s.status === "ok").length;

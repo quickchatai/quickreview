@@ -59,8 +59,9 @@ import {
   harnessProcessTimeoutMs,
   prepareArmCases,
   runLifecycle,
+  runArmCases,
 } from "./armrun.js";
-import { authFingerprint, AuthExpiring, bridgeEndpoint, syncBenchAuth } from "./auth.js";
+import { authFingerprint, bridgeEndpoint, syncBenchAuth } from "./auth.js";
 import { piUsageFromInclusive } from "./cost.js";
 import { GIT_ISOLATION_ENV, run } from "./exec.js";
 import { bridgeCall, bridgeDelta, type BridgeStats, type BridgeUsage } from "./ocr.js";
@@ -858,47 +859,32 @@ export async function runPragentReview(r: PragentReviewRun): Promise<number> {
     finished_at: null as string | null,
   };
   publishText(runFile, JSON.stringify(runRecord, null, 2) + "\n");
-  const summaries: PragentCaseSummary[] = [];
-  let stopped: string | null = null;
-  for (const c of r.cases) {
-    const prior = readPragentSummary(r.outDir, c);
-    if (r.resume && prior && prior.status === "ok") {
-      if (reviewedSameInputs(prior, c, r)) {
-        r.log(`pragent: ${c.instance_id} already done — skipped (--resume)`);
-        summaries.push(prior);
-        continue;
-      }
+  const { summaries, stopped } = await runArmCases<PragentCaseSummary>({
+    cases: r.cases,
+    resume: r.resume,
+    arm: "pragent",
+    log: r.log,
+    readPrior: (c) => readPragentSummary(r.outDir, c),
+    reuse: (c, prior) => {
+      if (reviewedSameInputs(prior, c, r)) return true;
       r.log(
         `pragent: ${c.instance_id} was reviewed from another base/head commit or PR text (or records none) — reviewed again`,
       );
-    }
-    try {
-      // The bridge reads this refresh-disabled copy on every call.
+      return false;
+    },
+    // The bridge reads this refresh-disabled copy on every call.
+    syncAuth: () =>
       syncBenchAuth({
         srcDir: r.authSrc,
         dstDir: r.agentDir,
         root: r.root,
         needMs: PRAGENT_COMMANDS.length * pragentProcessTimeoutMs(r.timeoutMin) + 5 * 60_000,
-      });
-    } catch (err) {
-      if (!(err instanceof AuthExpiring)) throw err;
-      stopped = err.message;
-      r.log(`pragent: STOPPED — ${err.message}`);
-      break;
-    }
-    // This case's result is about to be rewritten.
-    prep.beforeReview();
-    let meta: PrefetchMeta;
-    try {
-      meta = r.readMeta(c);
-    } catch (err) {
-      const error = String(err instanceof Error ? err.message : err);
-      r.log(error);
-      summaries.push(unprefetchedPragentCase(r.outDir, c, fingerprint, error));
-      continue;
-    }
-    summaries.push(
-      await reviewCasePragent(c, meta, {
+      }),
+    beforeReview: () => prep.beforeReview(),
+    readMeta: r.readMeta,
+    unprefetched: (c, error) => unprefetchedPragentCase(r.outDir, c, fingerprint, error),
+    review: (c, meta) =>
+      reviewCasePragent(c, meta, {
         root: r.root,
         store: r.store,
         outDir: r.outDir,
@@ -914,8 +900,7 @@ export async function runPragentReview(r: PragentReviewRun): Promise<number> {
         ...(r.fetchImpl ? { fetchImpl: r.fetchImpl } : {}),
         ...(r.runImpl ? { runImpl: r.runImpl } : {}),
       }),
-    );
-  }
+  });
   runRecord.finished_at = new Date().toISOString();
   publishText(runFile, JSON.stringify(runRecord, null, 2) + "\n");
   const ok = summaries.filter((s) => s.status === "ok").length;
