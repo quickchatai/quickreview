@@ -155,6 +155,20 @@ export function omittedNote(paths: readonly string[], max: number): string {
  * fixed section headings ride regardless, and the config's smallest budget
  * holds them many times over.
  */
+/** Whether a round gets a context pack: task files on, `pack-first`, and
+ * children that share a cache key. One policy for the daemon's dispatch and
+ * the engine's one-shot prompts. */
+export function contextPackWanted(cfg: {
+  review: { task_files: boolean; context_pack: string };
+  engine: { lens_cache_group: number };
+}): boolean {
+  return (
+    cfg.review.task_files &&
+    cfg.review.context_pack === "pack-first" &&
+    cfg.engine.lens_cache_group > 0
+  );
+}
+
 export function renderContextPack(input: ContextPackInput): ContextPack {
   const cap = Math.max(0, input.maxTokens) * CHARS_PER_TOKEN;
   const out: string[] = [];

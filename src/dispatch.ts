@@ -93,6 +93,7 @@ import { writeLessonFiles, writePassTasks } from "@quickchatai/pi-quickreview/sr
 import {
   CONTEXT_PACK_FILE,
   readWorktreeFileForPack,
+  contextPackWanted,
   renderContextPack,
 } from "@quickchatai/pi-quickreview/src/contextpack.js";
 import { renderGateNotes } from "@quickchatai/pi-quickreview/src/templates.js";
@@ -2297,11 +2298,7 @@ async function dispatchUnlocked(deps: DispatchDeps): Promise<RoundOrder[]> {
         }
       };
       let packed: RoundOrder = built;
-      if (
-        cfg.review.task_files &&
-        cfg.review.context_pack === "pack-first" &&
-        cfg.engine.lens_cache_group > 0
-      ) {
+      if (contextPackWanted(cfg)) {
         try {
           const pack = renderContextPack({
             pr: row.number,
