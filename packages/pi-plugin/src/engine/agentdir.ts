@@ -18,7 +18,13 @@ export function agentDirSettings(agentDir: string): PiHostOptions["settings"] {
         ? { httpIdleTimeoutMs: s["httpIdleTimeoutMs"] }
         : {}),
     } as PiHostOptions["settings"];
-  } catch {
-    return {};
+  } catch (e) {
+    // A missing settings.json is the normal case: defaults. One that exists and
+    // cannot be read or parsed would silently drop the configured retry and
+    // timeout values, so it is a refusal naming the file.
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return {};
+    throw new Error(
+      `${join(agentDir, "settings.json")} is unreadable or not valid JSON: ${e instanceof Error ? e.message : String(e)}`,
+    );
   }
 }

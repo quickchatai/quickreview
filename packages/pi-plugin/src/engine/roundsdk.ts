@@ -71,6 +71,18 @@ export function reviewerStub(root: string, cwd: string): { path: string; content
   };
 }
 
+/** The core extensions of a normal round, in the proc route's `--extension`
+ * order (bash-guard, ledger-pin, the lens tool, finding-clusters). The one
+ * roster: the SDK factories above are built in exactly this order, and the
+ * tool list in the request follows it. */
+export const ROUND_EXTENSION_ORDER = [
+  "bash-guard",
+  "ledger-pin",
+  "lens",
+  "finding-clusters",
+] as const;
+type RoundExtension = (typeof ROUND_EXTENSION_ORDER)[number];
+
 /** The per-session pieces of a round's main session on the SDK runtime. */
 export function roundSdkExtras(
   options: RoundSdkOptions = {},
@@ -80,22 +92,25 @@ export function roundSdkExtras(
     if (root === undefined)
       throw new Error("a round's spec names its production tree (QCR_SANDBOX_ROOT)");
     const lens = options.lens;
-    return {
-      // The proc route's `--extension` order: bash-guard, ledger-pin, the lens
-      // tool, finding-clusters. The tool list in the request follows it.
-      extensions: [
-        createBashGuard(bashGuardConfigFromEnv(spec.env, spec.cwd)),
-        // The snapshot lands under the production tree (QCR_SANDBOX_ROOT),
-        // which a round's spec always names.
+    const parts: Record<RoundExtension, ExtensionFactory[]> = {
+      "bash-guard": [createBashGuard(bashGuardConfigFromEnv(spec.env, spec.cwd))],
+      // The snapshot lands under the production tree (QCR_SANDBOX_ROOT),
+      // which a round's spec always names.
+      "ledger-pin": [
         createLedgerPin(
           ledgerPinConfigFromEnv(spec.env, root, {
             ...(options.log ? { log: options.log } : {}),
             ...(options.debug ? { debug: options.debug } : {}),
           }),
         ),
-        ...(lens?.factories ?? []),
-        createFindingClusters(),
       ],
+      lens: [...(lens?.factories ?? [])],
+      "finding-clusters": [createFindingClusters()],
+    };
+    return {
+      // The proc route's `--extension` order: bash-guard, ledger-pin, the lens
+      // tool, finding-clusters. The tool list in the request follows it.
+      extensions: ROUND_EXTENSION_ORDER.flatMap((name) => parts[name]),
       tools: [
         ...DEFAULT_TOOLS,
         ...(lens?.toolNames ?? []),
