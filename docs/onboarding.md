@@ -96,7 +96,8 @@ host's login is never copied there.
 - **The spend line** shows today's and this month's review cost: the home's
   own reviews (each finished run's cost, on the day it ended) and
   auto-review's recorded costs (its status snapshot's `today_spend_usd` and
-  `month_spend_usd`), over UTC days and months as `qcr spend` counts them. It
+  `month_spend_usd`), over the operations days and months (`[ops] timezone`,
+  named on the snapshot as `spend_timezone`) as `qcr spend` counts them. It
   reads unknown when either cannot be read, for instance while auto-review is
   switched off with its data kept, never a zero.
 - **Tune to this repo** (`t`, `alt+t`, `home_tune`) runs Setup: the chat's

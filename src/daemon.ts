@@ -1211,6 +1211,7 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
         loginRefresh,
         permits,
         deps.runtimeOf && runtimeReader(deps.runtimeOf),
+        cfg.ops.timezone,
       );
       if (postingOutbox)
         for (const pr of snapshot.prs) {

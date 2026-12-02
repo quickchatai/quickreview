@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../src/config.js";
 import { createDaemon, type DaemonAdapter } from "../src/daemon.js";
+import { opsDay } from "../src/eod.js";
 import type { GateResult } from "@quickchatai/pi-quickreview/src/gate.js";
 import type { PrRef } from "../src/github.js";
 import { PingPongLedger } from "../src/pingpong.js";
@@ -301,6 +302,30 @@ describe("daemon wiring", () => {
   // pump would run on while the command watchers and the EOD timer — built
   // later in the same onStart — never existed. A half-assembled daemon must
   // not start.
+  // The snapshot's day and month are the operations zone's, as `qcr today`
+  // and `qcr spend` count them (src/state.ts buildStatusSnapshot).
+  // MUTATION: drop cfg.ops.timezone from the daemon's buildStatusSnapshot
+  // call — the snapshot counts the UTC day, and this fails.
+  it("status.json counts the day's spend in [ops] timezone and names it", async () => {
+    const fixture = loadConfig(join(process.cwd(), "tests/fixtures/config.toml"));
+    const daemon = createDaemon({
+      cfg: { ...fixture, dry_run: true, ops: { ...fixture.ops, timezone: "Asia/Tokyo" } },
+      root,
+      store,
+      adapter: fakeAdapter([], join(root, "state", "dryrun")),
+      listen: false,
+      log: () => {},
+    });
+    try {
+      await daemon.start();
+      const status = JSON.parse(readFileSync(join(root, "state", "status.json"), "utf8"));
+      expect(status.spend_timezone).toBe("Asia/Tokyo");
+      expect(status.spend_day).toBe(opsDay("Asia/Tokyo"));
+    } finally {
+      await daemon.stop();
+    }
+  });
+
   it("an onStart failure fails start() — no reconcile, no half-assembled daemon", async () => {
     const order: string[] = [];
     const recorded: string[] = [];

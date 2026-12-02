@@ -64,6 +64,7 @@ import {
 } from "@quickchatai/pi-quickreview/src/standing-review.js";
 import { canonicalLensIds } from "@quickchatai/pi-quickreview/src/lensids.js";
 import { postingKeyHead } from "./posting-receipt.js";
+import { opsDay, zoneDayBounds } from "./eod.js";
 import { WITHHOLD_WORDS } from "@quickchatai/pi-quickreview/src/postingpolicy.js";
 
 /** The lifecycle states a PR can occupy. There is no "awaiting human" member:
@@ -8908,9 +8909,16 @@ export interface StatusSnapshot {
   /** Absent in snapshots written before the TUI additions — readers default. */
   max_concurrent_rounds?: number;
   total_spend_usd: number;
+  /** The zone `today_spend_usd` and `month_spend_usd` are counted in: the
+   * operations zone (`[ops] timezone`), `qcr today`'s and `qcr spend`'s.
+   * Absent in snapshots from an older daemon, which counted the UTC day. */
+  spend_timezone?: string;
+  /** The operations day (`YYYY-MM-DD` in `spend_timezone`) the day's spend is. */
+  spend_day?: string;
+  /** Every round started on the operations day (expired rounds included). */
   today_spend_usd?: number;
-  /** The month's spend so far: every round started in the snapshot's UTC
-   * month (the same rule as `today_spend_usd`, expired rounds included).
+  /** The month's spend so far: every round started in the operations month
+   * (the same rule as `today_spend_usd`, expired rounds included).
    * Absent in snapshots from an older daemon: the home's spend line then
    * reads unknown, never a zero. */
   month_spend_usd?: number;
@@ -9165,9 +9173,12 @@ export function buildStatusSnapshot(
   loginRefresh?: LoginRefreshStatus,
   permits?: PermitStatus,
   runtimeOf?: (pr: number) => PrRuntime | undefined,
+  /** The operations zone (`[ops] timezone`) the day's and month's spend are
+   * counted in, as `qcr today` and `qcr spend` count them. */
+  opsTimeZone = "UTC",
 ): StatusSnapshot {
   const at = now();
-  const today = at.toISOString().slice(0, 10);
+  const today = opsDay(opsTimeZone, at);
   const drain = store.drainState();
   // Expired zombie rounds stay out of the per-PR round COUNTS — but they DO
   // count in every spend aggregate (below).
@@ -9344,10 +9355,22 @@ export function buildStatusSnapshot(
     total_spend_usd: store.totalSpend(),
     total_unknown_spend_rounds: store.totalUnknownSpendRounds(),
     ...(() => {
-      const day = roundUsage(store.roundsOn(today));
-      // roundsOn matches by prefix: the month's `YYYY-MM` is every day of it
-      const month = roundUsage(store.roundsOn(today.slice(0, 7)));
+      // The operations day and month: the rounds started between the zone's
+      // midnights (DST-correct), never the UTC day's.
+      const [y, m, d] = today.split("-").map(Number) as [number, number, number];
+      const dayWindow = zoneDayBounds(y, m, d, opsTimeZone);
+      const monthStart = zoneDayBounds(y, m, 1, opsTimeZone).start;
+      const monthEnd = zoneDayBounds(m === 12 ? y + 1 : y, m === 12 ? 1 : m + 1, 1, opsTimeZone)
+        .start;
+      const day = roundUsage(
+        store.roundsStartedBetween(dayWindow.start.toISOString(), dayWindow.end.toISOString()),
+      );
+      const month = roundUsage(
+        store.roundsStartedBetween(monthStart.toISOString(), monthEnd.toISOString()),
+      );
       return {
+        spend_timezone: opsTimeZone,
+        spend_day: today,
         today_spend_usd: day.spend_usd,
         today_unknown_spend_rounds: day.unknown_spend_rounds,
         month_spend_usd: month.spend_usd,
