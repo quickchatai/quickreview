@@ -491,6 +491,11 @@ export class WorkerSessionHost implements SessionHooks {
     return "retried";
   }
 
+  /** True while the PR's round row exists and is still running. */
+  private roundRunning(pr: number, roundNo: number): boolean {
+    return this.store.roundsFor(pr).find((row) => row.round_no === roundNo)?.status === "running";
+  }
+
   /** The merits lifecycle first, then the atomic hand-back to `pending`. A
    * settlement that won during the fence is success, never grounds for a replay. */
   private prepareReplay(command: SessionCommandRow): SessionCommandRetryResult | undefined {
@@ -498,8 +503,7 @@ export class WorkerSessionHost implements SessionHooks {
     if (command.kind === "round" && command.round_no !== null) {
       if (existsSync(join(this.root, "verdict", `pr-${command.pr}-round-${command.round_no}.json`)))
         return "round_finished";
-      const round = store.roundsFor(command.pr).find((row) => row.round_no === command.round_no);
-      if (!round || round.status !== "running") return "round_finished";
+      if (!this.roundRunning(command.pr, command.round_no)) return "round_finished";
     }
     if (this.supervisor.replay(command.id, command.attempt)) return undefined;
     const current = store.getSessionCommand(command.id);
@@ -511,8 +515,7 @@ export class WorkerSessionHost implements SessionHooks {
     )
       return "accepted_race";
     if (command.kind === "round" && command.round_no !== null) {
-      const round = store.roundsFor(command.pr).find((row) => row.round_no === command.round_no);
-      if (!round || round.status !== "running") return "round_finished";
+      if (!this.roundRunning(command.pr, command.round_no)) return "round_finished";
     }
     return "retry_failed";
   }
