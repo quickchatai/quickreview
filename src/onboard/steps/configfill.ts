@@ -43,7 +43,7 @@
 // Tests point both at a temp dir and fake the prompter — no network, no docker,
 // no real repo write.
 import { parse as parseToml } from "smol-toml";
-import { linesInMultilineValue, splitTail, tomlValueAt } from "../toml.js";
+import { DRY_RUN_TOKEN, linesInMultilineValue, splitTail, tomlValueAt } from "../toml.js";
 export { splitTail } from "../toml.js";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
@@ -318,8 +318,6 @@ function patchLines(text: string, edits: readonly TomlEdit[]): string {
 /** Rule 1's structural belt on the edit list: `dry_run` is not a key this step
  * may write, however it is spelled. Same spirit as `configPatchViolation` in
  * src/tui/proposals.ts — a refusal before anything reaches the file. */
-const DRY_RUN_TOKEN = /(^|[^0-9A-Za-z_])dry_run([^0-9A-Za-z_]|$)/;
-
 export function assertNoDryRunEdit(edits: readonly TomlEdit[]): void {
   for (const e of edits) {
     if (DRY_RUN_TOKEN.test(e.key) || DRY_RUN_TOKEN.test(e.section)) {

@@ -91,3 +91,10 @@ export function linesInMultilineValue(lines: readonly string[]): boolean[] {
   }
   return out;
 }
+
+/** Matches `dry_run` as a whole word — assignments, inline tables, whatever
+ * shape a patch smuggles it in. The one definition the wizard's edit guard
+ * (steps/configfill.ts) and the TUI's proposal guard (tui/proposals.ts) share.
+ * A comment merely mentioning dry_run also trips it; that false positive is
+ * safe, the false negative is not. */
+export const DRY_RUN_TOKEN = /(^|[^0-9A-Za-z_])dry_run([^0-9A-Za-z_]|$)/;

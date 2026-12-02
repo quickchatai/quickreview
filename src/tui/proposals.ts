@@ -69,6 +69,7 @@ import { parseConfig, validateSlackConfig, type TuiConfig } from "../config.js";
 import { dockerShArgv, shellQuote } from "./remote.js";
 import { TRAILER_RATIFIED } from "./changelog-store.js";
 import { remoteSandboxRoot } from "./layout.js";
+import { DRY_RUN_TOKEN } from "../onboard/toml.js";
 
 export interface RubricProposal {
   slug: string;
@@ -306,12 +307,6 @@ export function proposalKind(files: string[]): ProposalKind | null {
   if (files.length === 1 && files[0] === "config.toml") return "config";
   return null;
 }
-
-/** Matches `dry_run` as a whole word — assignments, inline tables, whatever
- * shape a patch smuggles it in. A comment merely mentioning dry_run also
- * trips this; that false positive is safe (the operator edits config by
- * hand), the false negative is not. */
-const DRY_RUN_TOKEN = /(^|[^0-9A-Za-z_])dry_run([^0-9A-Za-z_]|$)/;
 
 /**
  * Rule 1's structural half of the config-proposal path: a changes.patch may

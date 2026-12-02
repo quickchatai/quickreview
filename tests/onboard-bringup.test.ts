@@ -560,6 +560,15 @@ describe("no Docker where the wizard runs", () => {
     expect(detail).toMatch(/XDG_CONFIG_HOME/);
   });
 
+  it("does not tell the operator that running the step again confirms a host stack it cannot see", async () => {
+    seedChoices({ [UID_CHOICE_KEY]: 1234, [INGRESS_CHOICE_KEY]: "quick" });
+    const h = harness({ noDocker: true });
+    const result = await h.engine.runStep(BRINGUP_STEP_ID);
+    const detail = result.checks.find((c) => c.name === "host-commands")!.detail;
+    expect(detail).not.toMatch(/run this step again to confirm/i);
+    expect(detail).toContain("docker compose ps");
+  });
+
   it("carries the ngrok reserved domain from the project .env into the host .env", async () => {
     seedChoices({ [UID_CHOICE_KEY]: 1234, [INGRESS_CHOICE_KEY]: "ngrok" });
     writeFileSync(
