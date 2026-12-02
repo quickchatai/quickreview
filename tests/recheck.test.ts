@@ -509,6 +509,48 @@ describe("trivial-delta classifier", () => {
     expect(d.files.every((f) => f.reason === "migration-renumber")).toBe(true);
   });
 
+  // A migration's directory is its app: the same name and a new number in
+  // ANOTHER app is a migration moved between apps — the schema of both
+  // changes — never a renumber.
+  // MUTATION: drop the directory comparison from isMigrationRenumber — this fails.
+  it("keeps a migration moved to another app significant — as a rename", () => {
+    expect(
+      isMigrationRenumber("billing/migrations/0042_add_col.py", "users/migrations/0043_add_col.py"),
+    ).toBe(false);
+    const d = classifyDelta([
+      file({
+        filename: "users/migrations/0043_add_col.py",
+        previous_filename: "billing/migrations/0042_add_col.py",
+        status: "renamed",
+        patch:
+          '@@\n-    dependencies = [("billing", "0041_prev")]\n+    dependencies = [("billing", "0042_prev")]',
+      }),
+    ]);
+    expect(d.class).toBe("significant");
+  });
+
+  // MUTATION: key the delete + add pairing on the name alone again — this fails.
+  it("keeps a migration moved to another app significant — as a delete + add pair", () => {
+    const d = classifyDelta([
+      file({
+        filename: "billing/migrations/0042_add_col.py",
+        status: "removed",
+        additions: 0,
+        deletions: 2,
+        patch: '@@\n-class Migration:\n-    dependencies = [("billing", "0041_prev")]',
+      }),
+      file({
+        filename: "users/migrations/0043_add_col.py",
+        status: "added",
+        additions: 2,
+        deletions: 0,
+        patch: '@@\n+class Migration:\n+    dependencies = [("billing", "0042_prev")]',
+      }),
+    ]);
+    expect(d.class).toBe("significant");
+    expect(d.files.some((f) => f.reason === "migration-renumber")).toBe(false);
+  });
+
   it("keeps a delete + add migration pair significant when the DDL changed", () => {
     // The filenames alone must not make the pair trivial. GitHub reports a
     // rename as delete + add exactly when similarity is LOW — i.e. when the content changed most.

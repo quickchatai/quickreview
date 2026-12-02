@@ -131,6 +131,12 @@ function baseName(path: string): string {
   return path.split("/").pop() ?? path;
 }
 
+/** The directory a path sits in ("" at the root). */
+function dirName(path: string): string {
+  const i = path.lastIndexOf("/");
+  return i < 0 ? "" : path.slice(0, i);
+}
+
 /**
  * Split a migration filename into its number and the rest: `0042_add_foo.py`
  * → `{ num: "0042", rest: "add_foo.py" }`. Null when the file is not a
@@ -142,11 +148,26 @@ export function migrationName(path: string): { num: string; rest: string } | nul
   return { num: m[1] as string, rest: m[2] as string };
 }
 
-/** A rename that only moves a migration's number: `0042_x.py` → `0043_x.py`. */
+/** A rename that only moves a migration's number: `0042_x.py` → `0043_x.py`,
+ * in the same directory. The directory is the migration's app: the same name
+ * under another one is a migration moved between apps, never a renumber. */
 export function isMigrationRenumber(from: string, to: string): boolean {
   const a = migrationName(from);
   const b = migrationName(to);
-  return a !== null && b !== null && a.rest === b.rest && a.num !== b.num;
+  return (
+    a !== null &&
+    b !== null &&
+    a.rest === b.rest &&
+    a.num !== b.num &&
+    dirName(from) === dirName(to)
+  );
+}
+
+/** What a renumber keeps: the migration's directory (its app) and its name
+ * without the number. A delete and an add pair up only on the same one. */
+function renumberKey(path: string): string | null {
+  const m = migrationName(path);
+  return m ? `${dirName(path)}/${m.rest}` : null;
 }
 
 /** One hunk of a unified diff: the text git prints after its `@@ … @@`
@@ -661,16 +682,15 @@ export function classifyDelta(files: DeltaList, opts: ClassifyOpts = {}): DeltaC
   const removedMigrations = new Map<string, DeltaFile>();
   for (const f of files) {
     if (f.status !== "removed") continue;
-    const m = migrationName(f.filename);
-    if (m) removedMigrations.set(m.rest, f);
+    const k = renumberKey(f.filename);
+    if (k !== null) removedMigrations.set(k, f);
   }
   const renumbered = new Set<string>();
   for (const f of files) {
     if (f.status !== "added") continue;
-    const m = migrationName(f.filename);
-    const partner = m ? removedMigrations.get(m.rest) : undefined;
-    if (!m || !partner) continue;
-    if (migrationName(partner.filename)?.num === m.num) continue;
+    const k = renumberKey(f.filename);
+    const partner = k !== null ? removedMigrations.get(k) : undefined;
+    if (!partner || !isMigrationRenumber(partner.filename, f.filename)) continue;
     // The names only say it MIGHT be a renumber; the content must say it is.
     // GitHub reports a rename as delete + add exactly when similarity is low,
     // so the pair is trivial only when the removed file's text and the added
