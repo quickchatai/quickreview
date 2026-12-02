@@ -27,6 +27,11 @@ import {
 import type { GateResult } from "@quickchatai/pi-quickreview/src/gate.js";
 import type { StateStore } from "./state.js";
 
+/** The event every exchange-cap hit logs, with the thread and the reason:
+ * the one record of WHEN a hit happened (the thread row keeps a lifetime
+ * count), which the metrics' windows count by. */
+export const CAP_HIT_EVENT = "pingpong_reply_suppressed";
+
 /** Three exchanges per finding, then concede or hold. */
 export const MAX_EXCHANGES_PER_FINDING = 3;
 
@@ -588,7 +593,7 @@ export async function postReply(
   const discipline = deps.ledger.discipline(input.thread_id);
   if (!discipline.allowed) {
     const capHits = deps.ledger.recordCapHit(input.thread_id, input.pr);
-    deps.store.logEvent("pingpong_reply_suppressed", input.pr, {
+    deps.store.logEvent(CAP_HIT_EVENT, input.pr, {
       thread_id: input.thread_id,
       reason: discipline.reason,
       cap_hits: capHits,
