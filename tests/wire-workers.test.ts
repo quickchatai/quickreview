@@ -23,7 +23,7 @@ import { PiSessionManager } from "../src/sessions.js";
 import { StateStore } from "../src/state.js";
 import { PermitBroker } from "../src/ipc/permits.js";
 import { CapabilityStore, capsDirOf, socketPathOf } from "../src/ipc/capability.js";
-import { IpcServer } from "../src/ipc/server.js";
+import { IpcServer, type RequestContext } from "../src/ipc/server.js";
 import { WorkerSessionHost } from "../src/worker-session-host.js";
 import { CHECK_EVERY_MS, STATUS_FILE } from "../src/loginrefresh/refresher.js";
 import type { LoginRefreshFileStatus } from "../src/loginrefresh/types.js";
@@ -40,7 +40,7 @@ import {
 import { MODEL_ENV_DIR, modelEnvFrom } from "../src/modelenv.js";
 import { workerProcessEnv } from "../src/workersupervisor.js";
 import type { ExecFn } from "../src/tmux.js";
-import { parseWorkerSpec, type WorkerSpec } from "../src/ipc/workerspec.js";
+import { WAKES_TAKE_OP, parseWorkerSpec, type WorkerSpec } from "../src/ipc/workerspec.js";
 import { MODELS_TIER_DEFAULTS } from "@quickchatai/pi-quickreview/src/reviewconfig.js";
 import type { SessionCommandRow } from "../src/state.js";
 
@@ -106,7 +106,13 @@ afterEach(async () => {
 function rig(
   over: Partial<Config["openviking"]> = {},
   models: Partial<Config["models"]> = {},
-  more: { loginRefresh?: boolean; loginDir?: string; now?: () => number } = {},
+  more: {
+    loginRefresh?: boolean;
+    loginDir?: string;
+    now?: () => number;
+    /** The git the rig's worktree manager runs answers for this checkout. */
+    checkout?: { head: () => string };
+  } = {},
 ) {
   const root = join(dir, "root");
   mkdirSync(join(root, "state"), { recursive: true });
@@ -124,11 +130,31 @@ function rig(
     login_refresh: { ...base.login_refresh, enabled: more.loginRefresh === true },
   };
   const tmuxCalls: string[][] = [];
+  let sessionsRef: PiSessionManager | undefined;
   const exec: ExecFn = async (cmd, args) => {
-    tmuxCalls.push([cmd, ...args.map(String)]);
+    const a = args.map(String);
+    const wt = sessionsRef?.worktrees;
+    if (more.checkout && cmd === "git" && wt) {
+      // The PR's checkout: this clone's own worktree, at the head the test names.
+      if (a.join(" ") === "rev-parse --show-toplevel --git-common-dir")
+        return {
+          code: 0,
+          stdout: `${wt.worktreePath(7)}\n${join(wt.basePath, ".git")}\n`,
+          stderr: "",
+        };
+      if (a[0] === "rev-parse" && a.includes("HEAD^{commit}"))
+        return { code: 0, stdout: `${more.checkout.head()}\n`, stderr: "" };
+    }
+    tmuxCalls.push([cmd, ...a]);
     return { code: 1, stdout: "", stderr: "" };
   };
   const sessions = new PiSessionManager({ cfg, root, exec, configPath: join(dir, "config.toml") });
+  sessionsRef = sessions;
+  if (more.checkout) {
+    mkdirSync(join(sessions.worktrees.basePath, ".git"), { recursive: true });
+    mkdirSync(sessions.worktrees.worktreePath(7), { recursive: true });
+    writeFileSync(join(sessions.worktrees.worktreePath(7), ".git"), "gitdir: elsewhere\n");
+  }
   const world = buildWorkerWorld({
     cfg,
     root,
@@ -419,6 +445,28 @@ describe("the worker world", () => {
     const spec = r.specOf(command);
     expect(Object.keys(spec.env).filter((k) => /^(OPENVIKING_|QCR_OV_)/.test(k))).toEqual([]);
     expect(spec.env).not.toHaveProperty("QCR_ROUND_NO");
+  });
+
+  // A held wake is about the head the PR row holds (the host revives a wake's checkout at
+  // it); the worker that takes held wakes after its own turn reads the checkout that turn
+  // read. The world gives the handoff the PR checkout's own head, so a push that landed
+  // meanwhile keeps them held until the worker has exited and the host's wake path revives
+  // the checkout.
+  // MUTATION: build the world's HeldWakeHandoff with no checkout reader — the wake goes out
+  // into the checkout at the old head, and this fails.
+  it("hands a worker its PR's held wakes only while the PR's checkout is at the row's head", async () => {
+    let head = "b".repeat(40); // a push landed: the row holds a…a, the checkout is at b…b
+    const r = rig({}, {}, { checkout: { head: () => head } });
+    store.holdWakeWithIdentity(7, "author replied", "author_reply");
+    const take = r.world.supervisor.ops()[WAKES_TAKE_OP]!;
+    const ctx = { commandId: "c1", pr: 7 } as unknown as RequestContext;
+
+    expect(await take.handle(ctx, {})).toEqual({ batches: [] });
+    expect(store.heldWakes(7)).toHaveLength(1);
+
+    head = "a".repeat(40);
+    const taken = (await take.handle(ctx, {})) as { batches: Array<{ message: string }> };
+    expect(taken.batches.map((b) => b.message)).toEqual(["author replied"]);
   });
 
   it("every name it drops is one the tmux route really sets (the list cannot go stale)", () => {

@@ -449,6 +449,26 @@ describe("WorktreeManager", () => {
     expect(await m.headSha(7)).toBe(second);
   });
 
+  // The held-wake handoff asks it before a worker takes a wake (src/wakes.ts):
+  // an answer is a commit this clone's own checkout is at, never one a git
+  // run elsewhere found by looking.
+  // MUTATION: drop the isOwnWorktree check from checkoutHead — the stray
+  // directory below answers with the enclosing repository's HEAD, and this fails.
+  it("reads the commit a PR's checkout is at, and null for no checkout or a stray directory", async () => {
+    const sha = commit("feature.txt", "v1\n");
+    publishPullHead(7, sha);
+    const m = mgr();
+    expect(await m.checkoutHead(7)).toBeNull();
+    await m.ensureWorktree(7);
+    expect(await m.checkoutHead(7)).toBe(sha);
+    // A repository of its own where pr-8's checkout would be: not this clone's.
+    const stray = join(root, "wt", "pr-8");
+    mkdirSync(stray, { recursive: true });
+    git(stray, "init", "-q");
+    git(stray, "commit", "-q", "--allow-empty", "-m", "stray");
+    expect(await m.checkoutHead(8)).toBeNull();
+  });
+
   // ---- base-branch freshness ----------------------------------------------
   // The base branch is fetched alongside the PR head: a clone that only ever
   // fetched refs/pull/<n>/head would keep origin/master frozen at clone time

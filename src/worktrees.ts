@@ -1149,6 +1149,24 @@ export class WorktreeManager {
     return this.ensureWorktree(pr, opts);
   }
 
+  /** The commit the PR's checkout is at now, or null when that cannot be read:
+   * no checkout, a directory that is not this clone's worktree (git run there
+   * would answer for whatever repository encloses it), or a git that cannot
+   * say. Local: nothing is fetched. */
+  async checkoutHead(pr: number): Promise<string | null> {
+    const path = this.worktreePath(pr);
+    try {
+      if (!(await this.isOwnWorktree(path))) return null;
+      const res = await this.run("git", ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], {
+        cwd: path,
+      });
+      const sha = res.stdout.trim().toLowerCase();
+      return res.code === 0 && /^[0-9a-f]{40}$/.test(sha) ? sha : null;
+    } catch {
+      return null;
+    }
+  }
+
   async headSha(pr: number): Promise<string> {
     const res = await this.git(["rev-parse", "HEAD"], this.worktreePath(pr));
     return res.stdout.trim();
