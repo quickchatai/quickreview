@@ -55,6 +55,8 @@ export class FakeGitHub {
   rejectInlineComments: string | null = null;
   /** When set, the PR read answers with this status. */
   failPr: number | null = null;
+  /** The failed PR read's `Retry-After`, in seconds. */
+  failPrRetryAfterS: number | null = null;
   /** When set, every DELETE (the approval's trigger steps) answers with this status. */
   failDeletes: number | null = null;
   /** When set, the check-runs read answers with this status (or no answer,
@@ -87,7 +89,12 @@ export class FakeGitHub {
     const json = (x: unknown, status = 200) => new Response(JSON.stringify(x), { status });
     let m: RegExpExecArray | null;
     if (method === "GET" && this.failPr !== null && /^\/pulls\/\d+$/.test(path))
-      return new Response("pr unavailable", { status: this.failPr });
+      return new Response("pr unavailable", {
+        status: this.failPr,
+        ...(this.failPrRetryAfterS !== null
+          ? { headers: { "retry-after": String(this.failPrRetryAfterS) } }
+          : {}),
+      });
     if (method === "GET" && (m = /^\/pulls\/(\d+)$/.exec(path)))
       return json({
         number: Number(m[1]),

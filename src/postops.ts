@@ -30,7 +30,9 @@
 // (`classifyGitHubFailure`) and the answer follows from it: a transient or
 // rate-limited read on a keyed round hands the queued post to the daemon's
 // deferred retry (`deferUnattempted`, nothing sent, nothing that may have
-// landed), a permanent refusal blocks with a next step. Every read here has
+// landed), a permanent refusal blocks with a next step. A wait GitHub asked
+// for, with a failed read or a failed POST, goes with the handoff, and
+// nothing more is read from GitHub during it. Every read here has
 // its own deadline (`POSTING_READ_DEADLINE_MS`), so a post op cannot sit on
 // one read for the adapter's whole retry budget.
 import { createHash } from "node:crypto";
@@ -952,11 +954,20 @@ class PostOps {
           j.clearPrepared(ident.pr, ident.round, ident.key),
         );
         // The gate could not read the PR: nothing was sent, and the queued
-        // job is handed to the daemon's deferred retry, which reads again.
+        // job is handed to the daemon's deferred retry, which reads again —
+        // not before the wait GitHub asked for with the failed read
+        // (`blockedBy`).
         if (res.blocked === "pr-unreadable" && !this.d.adapter.gate.isDryRun) {
           const reason = "pr-unreadable: the posting guard could not read the PR";
+          const retryAfterMs = res.blockedBy?.retryAfterMs;
           const handed = this.tryJournal("defer the post", () => {
-            j.deferUnattempted({ ...ident, intended: event, payload: jobPayload, reason });
+            j.deferUnattempted({
+              ...ident,
+              intended: event,
+              payload: jobPayload,
+              reason,
+              ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+            });
             return true;
           });
           if (handed) {
@@ -1037,8 +1048,13 @@ class PostOps {
     };
   }
 
-  /** GitHub answered 5xx, or not at all. Ask it whether the review landed; if
-   * so confirm from it, otherwise hand the exact payload to the outbox. */
+  /** GitHub answered 5xx, rate-limited the POST, or did not answer. Ask it
+   * whether the review landed; if so confirm from it, otherwise hand the
+   * exact payload to the outbox. When GitHub asked for a wait with the
+   * failure, nothing is read during it: the payload goes to the outbox
+   * unread, and the deferred retry reads the marker first once the wait is
+   * over (the verdict watcher's own marker read still finds a review that
+   * landed). */
   private async handoff(
     ctx: RequestContext,
     ident: { key: string; pr: number; round: number; head: string },
@@ -1051,39 +1067,53 @@ class PostOps {
     // The longest wait GitHub asked for, the POST's or the marker read's:
     // the deferred retry's first attempt keeps it.
     let retryAfterMs = classifyGitHubFailure(cause).retryAfterMs;
+    const waiting = retryAfterMs !== undefined && retryAfterMs > 0;
     let marker:
-      "none" | "unreadable" | "multiple" | { id: number; commit_id: string; state: string };
-    try {
-      const found = markedReviewsOf(
-        await this.within(this.d.adapter.listReviewsFull(ctx.pr), "the marker read"),
-        this.d.botLogins,
-        ident.head,
-        ident.key,
-      );
-      marker = found.length > 1 ? "multiple" : (found[0] ?? "none");
-    } catch (err) {
-      const f = this.readFailure(ctx.pr, `marker read for ${ident.key}`, err);
-      if (f.retryAfterMs !== undefined) retryAfterMs = Math.max(retryAfterMs ?? 0, f.retryAfterMs);
-      marker = "unreadable";
-    }
+      | "none"
+      | "unreadable"
+      | "multiple"
+      | "waiting"
+      | { id: number; commit_id: string; state: string };
+    if (waiting) marker = "waiting";
+    else
+      try {
+        const found = markedReviewsOf(
+          await this.within(this.d.adapter.listReviewsFull(ctx.pr), "the marker read"),
+          this.d.botLogins,
+          ident.head,
+          ident.key,
+        );
+        marker = found.length > 1 ? "multiple" : (found[0] ?? "none");
+      } catch (err) {
+        const f = this.readFailure(ctx.pr, `marker read for ${ident.key}`, err);
+        if (f.retryAfterMs !== undefined)
+          retryAfterMs = Math.max(retryAfterMs ?? 0, f.retryAfterMs);
+        marker = "unreadable";
+      }
     if (marker === "multiple")
       throw new IpcError(
         "post_failed",
         `${why} and more than one bot review carries ${ident.key} — refusing to guess; the daemon reconciles this loud`,
       );
-    if (marker === "none" || marker === "unreadable") {
+    if (marker === "none" || marker === "unreadable" || marker === "waiting") {
+      const wait = `${Math.ceil((retryAfterMs ?? 0) / 1000)} s`;
       j.defer({
         ...ident,
         intended: event,
         payload: jobPayload,
-        reason: `${why}; marker read: ${marker}`,
+        reason:
+          marker === "waiting"
+            ? `${why}; marker read: not before GitHub's requested wait ends (${wait})`
+            : `${why}; marker read: ${marker}`,
         ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
       });
       this.audit(ctx, "post", "deferred");
       return {
         status: "deferred",
         lines: [
-          `posting deferred: ${why} and the review is not on GitHub (marker read: ${marker}).`,
+          marker === "waiting"
+            ? `posting deferred: ${why}, and GitHub asked for a wait of ${wait} before anything more is sent or read; whether the review landed is read after that wait.`
+            : `posting deferred: ${why} and the review is not on GitHub (marker read: ${marker}).`,
           "The daemon now owns its delivery: it retries this exact review through the gate on its schedule and confirms it from GitHub before every attempt.",
           "Do NOT post again for this round — finish the round normally (verdict file, ledger).",
         ],
