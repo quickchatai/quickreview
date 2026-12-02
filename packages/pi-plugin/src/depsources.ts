@@ -663,7 +663,7 @@ export interface NpmLock {
    * workspace's own node_modules; pnpm: the importer that resolves the name
    * to a local path): name → the workspace dirs, relative to the lock. A file
    * outside them resolves the name like any other package. */
-  scopedLinks: Map<string, string[]>;
+  scopedLinks: Map<string, Set<string>>;
 }
 
 function emptyLock(): NpmLock {
@@ -676,8 +676,10 @@ function addLink(lock: NpmLock, name: string, scope: string): void {
     lock.links.add(name);
     return;
   }
-  const scopes = lock.scopedLinks.get(name) ?? [];
-  if (!scopes.includes(scope)) scopes.push(scope);
+  // A Set: a lockfile is PR-controlled, and a linear `includes` per link made
+  // one name linked from many workspaces a quadratic daemon stall.
+  const scopes = lock.scopedLinks.get(name) ?? new Set<string>();
+  scopes.add(scope);
   lock.scopedLinks.set(name, scopes);
 }
 
@@ -689,7 +691,7 @@ function isLinked(lock: NpmLock, name: string, relInLockDir: string): boolean {
   // when no installed copy sits in a deeper workspace that also holds the file.
   const linkDepth = Math.max(
     lock.links.has(name) ? 0 : -1,
-    ...(lock.scopedLinks.get(name) ?? []).filter(covers).map((scope) => scope.length),
+    ...[...(lock.scopedLinks.get(name) ?? [])].filter(covers).map((scope) => scope.length),
   );
   if (linkDepth < 0) return false;
   const copyDepth = Math.max(
@@ -835,7 +837,10 @@ function addYarnBlock(
       lock.links.add(s.name);
       continue;
     }
-    ranges.set(s.name, [...(ranges.get(s.name) ?? []), range]);
+    // Pushed, never re-spread: one header can list a name thousands of times.
+    const have = ranges.get(s.name);
+    if (have) have.push(range);
+    else ranges.set(s.name, [range]);
   }
   if (!VERSION_LIKE.test(version)) return;
   const foreign = isForeignResolved(resolved) ? { foreign: true as const } : {};
