@@ -17,7 +17,13 @@ import { randomUUID } from "node:crypto";
 import { takeHandoffToken } from "@quickchatai/pi-quickreview/src/ghcred.js";
 import { isEntryModule } from "./entrymodule.js";
 import { runRefusingConfig } from "./configrefusal.js";
-import { loadConfig, sandboxRoot, type Config, type TuiConfig } from "./config.js";
+import {
+  loadConfig,
+  sandboxRoot,
+  withProfileOverlays,
+  type Config,
+  type TuiConfig,
+} from "./config.js";
 import { daemonLoadLine } from "./eventloop.js";
 import { parseSchemaFlag } from "./schemaflag.js";
 import {
@@ -63,7 +69,6 @@ import {
   operatorStateDir,
   repointComposeSecrets,
   composeRepointReport,
-  homeProfileLookup,
   secretsMigrateReport,
   stateHome,
   strandedCheckoutConfig,
@@ -1126,9 +1131,8 @@ export async function cmdRegression(rest: string[], json: boolean): Promise<numb
   // The replay plans rounds with `buildPassPlan`, so it must see the
   // profile's overlays exactly as the daemon does (wire.ts buildParts, the
   // same function) — otherwise a lens the profile switched off would be
-  // replayed.
-  const { applyProfileOverlays } = await import("@quickchatai/pi-quickreview/src/profiles.js");
-  const cfg = applyProfileOverlays(root, loadConfig(), homeProfileLookup());
+  // replayed. A profile that refuses refuses the config, in one line.
+  const cfg = withProfileOverlays(root, loadConfig());
   const args = parseRegressionArgs(rest, json);
   const gate = recordOnlyGate(join(stateDir(), "dryrun"), "qcr regression");
   const scratchRoot = join(stateDir(), "regression");

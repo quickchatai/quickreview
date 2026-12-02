@@ -8,6 +8,7 @@ import { homedir } from "node:os";
 import { resolve, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  homeProfileLookup,
   locateConfig,
   locateSecrets,
   missingConfigMessage,
@@ -17,6 +18,10 @@ import { packageRootFrom } from "@quickchatai/pi-quickreview/src/assetroot.js";
 import { repoCloneDirName } from "./clonedir.js";
 import { MissingConfigError } from "./missingconfig.js";
 import { configErrorAt } from "@quickchatai/pi-quickreview/src/configerror.js";
+import {
+  applyProfileOverlays,
+  type ProfileLookup,
+} from "@quickchatai/pi-quickreview/src/profiles.js";
 import { parseHHMM } from "./hhmm.js";
 import { readConfigToml } from "@quickchatai/pi-quickreview/src/shippedconfig.js";
 import { appShippedConfigText } from "./shippeddefaults.js";
@@ -2214,4 +2219,25 @@ export function loadConfig(path?: string): Config {
   }
   if (!path) cached = cfg;
   return cfg;
+}
+
+/**
+ * `cfg` with its profile's overlays applied (packages/pi-plugin/src/profiles.ts
+ * `applyProfileOverlays`), as an entry booting on the live config resolves it:
+ * the daemon (wire.ts buildParts) and the regression replay (cli.ts). A
+ * profile that refuses — named and found nowhere, malformed, or a second
+ * one-family review beside config.toml's — refuses the config that named it,
+ * so the refusal is a `ConfigError` naming `file`, which every entry prints as
+ * one line (src/configrefusal.ts) and `qcr config check` reports as an error.
+ */
+export function withProfileOverlays(
+  root: string,
+  cfg: Config,
+  opts: { lookup?: ProfileLookup; file?: string } = {},
+): Config {
+  try {
+    return applyProfileOverlays(root, cfg, opts.lookup ?? homeProfileLookup());
+  } catch (err) {
+    throw configErrorAt(opts.file ?? liveConfigPath(), err);
+  }
 }

@@ -15,6 +15,7 @@ import {
   sandboxRoot,
   slackTokenPath,
   validateSlackConfig,
+  withProfileOverlays,
   type Config,
   type SecretReader,
 } from "./config.js";
@@ -77,7 +78,6 @@ import {
 import { ecosystemFor } from "@quickchatai/pi-quickreview/src/ecosystem.js";
 import { lensTuningAddenda, roundAgentModels } from "@quickchatai/pi-quickreview/src/lenstuning.js";
 import {
-  applyProfileOverlays,
   loadProfileAddenda,
   loadProfileEcosystem,
   loadProfileHeuristics,
@@ -221,7 +221,8 @@ export function buildParts(
   // config.toml, the preset and the defaults. A malformed `[lenses]` table
   // fails the boot loudly, like every other profile loader.
   // The profile's `[posting]` policy rides the same overlay (packages/pi-plugin/src/postingpolicy.ts).
-  const overlaid = applyProfileOverlays(root, loaded, homeProfileLookup());
+  // A refusal there refuses the config: one line at the entry, never a stack.
+  const overlaid = withProfileOverlays(root, loaded);
   // A failed optional boot migration leaves its destination incomplete. No
   // client, raw session or supervisor may open it until the next clean boot.
   // Memory switched off for this host (no Docker outside the image) is the
