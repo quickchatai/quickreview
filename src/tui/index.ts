@@ -2,6 +2,7 @@
 // number opens the board with that PR selected.
 import { dirname, join } from "node:path";
 import {
+  githubCloneDir,
   liveConfigPath,
   loadConfig,
   sandboxRoot,
@@ -690,6 +691,9 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
   // (nativecompanion.ts). The containerised TUI keeps its wrapper-run
   // container: it has no Docker of its own to ask.
   const containerLifecycle = new CompanionLifecycle(full.companion, realDockerRunner);
+  // A daemon run from the workspace's checkout keeps its base clone there: one of
+  // the dirs the companion hides (CompanionLifecycle.daemonCovers).
+  containerLifecycle.daemonCloneDir = githubCloneDir(full.github);
   // On a compose box the release image is already pulled (QCR_VERSION in the
   // project .env): a first start uses it rather than building one from this
   // checkout. An explicit [companion] image, or a local build already

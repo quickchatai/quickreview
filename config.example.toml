@@ -728,7 +728,9 @@ local_embedder_threads = 1
 # model = "provider/id:medium"    # shipped: none named, so the companion's pi runs on its own
 #                                 # choice for the login it has; uncomment to pin one
 # repo_dir = ""                   # host review-sandbox repo → /workspace (rw);
-#                                 # empty = this sandbox root
+#                                 # empty = this sandbox root. A daemon's dirs
+#                                 # in it (state/, pihome/, inject/, …) are
+#                                 # hidden under an empty tmpfs
 # tracker_dir = "~/projects/your-tracker"                  # → /tracker (rw)
 # tracker_docs_dir = "~/projects/your-tracker-docs"
 #                                 # → /tracker-docs (READ-ONLY): the tracker

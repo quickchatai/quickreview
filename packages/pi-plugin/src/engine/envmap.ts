@@ -159,8 +159,8 @@ export const EXTENSION_ENV: Readonly<Record<string, ExtensionEnvEntry>> = {
   },
   QCR_DEBUG_BASH_ALLOWLIST: {
     kind: "extension-config",
-    readers: ["debug-round.ts"],
-    note: "=1 on a one-shot debug pi's own env: the model's bash draws its env from the round's allowlist, never this pi's whole env (a provider key in it reaches no command)",
+    readers: ["debug-round.ts", "pane-bash.ts"],
+    note: "on an interactive review pi's own env: the model's bash draws its env from an allowlist of it, never this pi's whole env (a provider key in it reaches no command). =1 a round's (the one-shot debug pi); =bot the reviewer's, the bot main session's (the daemon's takeover and debug panes)",
   },
   QCR_SESSION_BRIDGE_GENERATION: {
     kind: "extension-config",

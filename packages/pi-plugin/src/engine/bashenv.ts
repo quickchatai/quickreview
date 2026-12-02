@@ -20,6 +20,22 @@ export const DEFAULT_BASH_ENV_ALLOW: readonly string[] = [
   "TMPDIR",
 ];
 
+/** What a review round's bash draws from the spec's env besides the defaults:
+ * the git isolation pins and the QCR_* names the round's scripts read. An engine
+ * round's main session and every lens pass have it (roundsdk.ts,
+ * lens/round-lens.ts), and so does the one-shot debug pi that stands in for that
+ * main session (extensions/debug-round.ts). The proc route's bash saw the whole
+ * env; the API keys in it are not carried. */
+export const BASH_ENV_ALLOW = ["GIT_*", "QCR_*"] as const;
+
+/** The reviewer's: what the bot's main session's bash draws (src/engine/botsdk.ts),
+ * a round's names and the session's memory identity (OPENVIKING_*, none of it a
+ * secret: the key rides a 0600 file, and the model env's loader refuses the
+ * prefix, src/modelenv.ts). The daemon's debug and takeover panes run that
+ * session in interactive pi, and their model's bash gets the same
+ * (extensions/pane-bash.ts). */
+export const BOT_BASH_ENV_ALLOW = [...BASH_ENV_ALLOW, "OPENVIKING_*"] as const;
+
 /** The session identity pi itself puts in the bash env (bash.js:137-153); the
  * tool's prompt text promises them, so they pass. */
 const PI_SESSION_ENV = [

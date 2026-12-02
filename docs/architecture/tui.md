@@ -460,6 +460,25 @@ host side of each is configured under `[companion]`:
 | `/feed` | TUI → companion ambient state | rw |
 | `/alerts` | companion → TUI files | rw |
 
+**The daemon's dirs under `/workspace` are hidden.** A daemon run from a
+checkout keeps its state (`state.db`), the sessions' pi home (the reviewer's
+model login), its wake drop-boxes, verdicts, worktrees, command channel,
+archive, digests and the base clone under that checkout (`daemonDirNames`, from
+the names `src/homes.ts` places them by), and `/workspace` is that checkout by
+default. Each of them that is a directory there gets an empty tmpfs over it
+(`daemonCovers`; docker makes it root's, 0755, so the companion can neither read
+what is beneath nor write in it), and the companion's own channels inside one
+are bound back read-write (`companionChannels`): its inject dir
+`/workspace/inject/<session>` and the rubric proposal store
+`/workspace/state/rubric`. Absent dirs and links are not covered: docker would
+make a missing mount point on the host, root-owned, and mounts a tmpfs at a
+link's target rather than over the link, so a package install's `<root>/<name>`
+links stay in view. A dir that appears after the container was made is mount
+drift, and the next start recreates the container with its cover.
+`tests/fences-daemon-home.test.ts` fails if a checkout-run daemon's pi home or
+`state.db` shows through any companion mount. The host wrapper's companion
+needs none: its `/workspace` is a dir of its own under the operator state home.
+
 There is **no ssh mount and no agent socket**. Bind mounts freeze at container
 creation, so a mount-set change only reaches a container that is recreated:
 `ensureUp` compares the created mount set against `runArgv()` (`mountDrift`)

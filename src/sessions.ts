@@ -38,7 +38,7 @@ import {
   type OvSessionLifecycle,
   type OvcliWriteResult,
 } from "./memory/ovsession.js";
-import { operatorDir } from "./homes.js";
+import { DAEMON_PIHOME_DIR, operatorDir } from "./homes.js";
 import { modelEnvFrom } from "./modelenv.js";
 import { waitForSessionBridgeReady, writeSessionBridgeState } from "./session-bridge.js";
 import { messagePayload } from "./session-command-payload.js";
@@ -275,7 +275,7 @@ export class PiSessionManager {
         run: opts.exec,
       });
     this.piBin = opts.piBin ?? piCliPath();
-    this.piHome = opts.piHome ?? operatorDir(opts.root, "pihome");
+    this.piHome = opts.piHome ?? operatorDir(opts.root, DAEMON_PIHOME_DIR);
     this.now = opts.now ?? (() => new Date());
     this.commandStore = opts.commandStore;
     this.configPath = opts.configPath;

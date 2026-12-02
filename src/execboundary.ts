@@ -48,7 +48,7 @@ import {
   POLICY_SURFACE_FILES,
   POLICY_SURFACE_PATHS,
 } from "@quickchatai/pi-quickreview/extensions/bash-guard.js";
-import { baseCloneDir, operatorDir } from "./homes.js";
+import { DAEMON_PIHOME_DIR, baseCloneDir, operatorDir } from "./homes.js";
 import { homeProfileDirs, locateConfig, type InstallEnv } from "./install.js";
 import { postingKeyAnyHead } from "./posting-receipt.js";
 import { yieldToLoop } from "@quickchatai/pi-quickreview/src/yieldloop.js";
@@ -391,7 +391,7 @@ export function roundIntegrityOpts(
   return {
     clonePath: baseCloneDir(root, cloneDir),
     worktreePath: resolve(root, worktree),
-    piHome: operatorDir(root, "pihome"),
+    piHome: operatorDir(root, DAEMON_PIHOME_DIR),
     sandboxRoot: root,
   };
 }

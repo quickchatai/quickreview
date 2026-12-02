@@ -85,8 +85,8 @@ import type {
   RuntimeSession,
   SessionSpec,
 } from "@quickchatai/pi-quickreview/src/engine/port.js";
+import { BOT_BASH_ENV_ALLOW } from "@quickchatai/pi-quickreview/src/engine/bashenv.js";
 import {
-  BASH_ENV_ALLOW,
   reviewerStub,
   type RoundLensTools,
 } from "@quickchatai/pi-quickreview/src/engine/roundsdk.js";
@@ -101,9 +101,10 @@ import { BUDGET_EXIT_CODE } from "@quickchatai/pi-quickreview/src/engine/budget.
 const STDERR_LOG = { log: (m: string): void => console.error(m) };
 
 /** What the model's bash draws from the spec's env on the bot: a round's names
- * and the session's memory identity (OPENVIKING_*, none of it a secret: the key
- * rides a 0600 file). */
-export const BOT_BASH_ENV_ALLOW = [...BASH_ENV_ALLOW, "OPENVIKING_*"] as const;
+ * and the session's memory identity. Defined in the leaf the daemon's panes read
+ * too (packages/pi-plugin/src/engine/bashenv.ts), so the reviewer's bash and a
+ * pane's apply one list. */
+export { BOT_BASH_ENV_ALLOW };
 
 /** The three names of the config-scope pin (`sessionGitConfigPins`). A bot
  * session is refused without them. */

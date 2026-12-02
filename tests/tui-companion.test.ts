@@ -2166,3 +2166,101 @@ describe("assembleReleaseContext — the same context the release ignore file gi
       expect(staged(rel), rel).toBe(false);
   });
 });
+
+// A daemon run from a checkout keeps its state, the sessions' pi home (the
+// reviewer's login), its wake drop-boxes and the rest under that checkout, and
+// the companion's workspace is the checkout by default, read-write. Each of the
+// daemon's dirs that is a directory there is covered by an empty tmpfs; the
+// companion's own channels inside one are bound back over the cover.
+describe("the daemon's dirs under the workspace", () => {
+  const base = mkdtempSync(join(tmpdir(), "companion-covers-"));
+  afterAll(() => rmSync(base, { recursive: true, force: true }));
+  /** The host's files, read-only, telling a directory from a link. */
+  const FS: CompanionFs = { ...READ_ONLY_FS, isDir: realCompanionFs.isDir! };
+
+  /** A checkout a daemon ran from: `dirs` made, `wt` a link (a dev's big disk). */
+  function checkout(name: string, dirs: string[]): string {
+    const ws = join(base, name);
+    for (const d of dirs) mkdirSync(join(ws, d), { recursive: true });
+    mkdirSync(join(base, `${name}-elsewhere`), { recursive: true });
+    symlinkSync(join(base, `${name}-elsewhere`), join(ws, "wt"));
+    return ws;
+  }
+
+  function over(
+    ws: string,
+    answers: Parameters<typeof fakeDocker>[0] = [],
+    ensureDirs: (paths: string[]) => void = noDirs,
+  ) {
+    const { runner, calls } = fakeDocker(answers);
+    const lc = new CompanionLifecycle({ ...CFG, repo_dir: ws }, runner, HOST_ENV, ensureDirs, FS);
+    lc.daemonCloneDir = "widget-app";
+    return { lc, calls };
+  }
+
+  const tmpfsOf = (argv: string[]): string[] => argv.filter((_, i) => argv[i - 1] === "--mount");
+  const volumesOf = (argv: string[]): string[] => argv.filter((_, i) => argv[i - 1] === "--volume");
+
+  // MUTATION: render a cover as `--volume :<dest>` in runArgv (drop the tmpfs
+  // branch) — docker would read an empty source as a volume name, and this fails.
+  it("covers each one that is a directory with an empty tmpfs, and binds the companion's channels back", () => {
+    const ws = checkout("ws1", ["state", "pihome", "inject/pr-7", "verdict", "widget-app/.git"]);
+    const argv = over(ws).lc.runArgv();
+    // in the daemon's own order (daemonDirNames); docker makes a
+    // tmpfs root's, 0755: only root can write it
+    expect(tmpfsOf(argv)).toEqual(
+      ["state", "verdict", "pihome", "inject", "widget-app"].map(
+        (n) => `type=tmpfs,dst=${CONTAINER.workspace}/${n}`,
+      ),
+    );
+    // its inject dir (the TUI's day-open and inbox items) and the rubric
+    // proposal store (its `land` skill writes, the TUI's feedback tab reads)
+    expect(volumesOf(argv)).toEqual(
+      expect.arrayContaining([
+        `${ws}/inject/${CFG.session}:${CONTAINER.workspace}/inject/${CFG.session}:rw`,
+        `${ws}/state/rubric:${CONTAINER.workspace}/state/rubric:rw`,
+      ]),
+    );
+    // the checkout itself is still the workspace, read-write
+    expect(volumesOf(argv)).toContain(`${ws}:${CONTAINER.workspace}:rw`);
+  });
+
+  // Docker makes a missing mount point on the host, root-owned (verified), and
+  // a package install's `<root>/<name>` must stay a link: placeDaemonState
+  // refuses a directory there. A tmpfs over a link lands on the link's target
+  // inside the container and leaves the link in view (verified), so a link is
+  // no cover either.
+  it("covers nothing that is absent or a link, and binds back no channel of an uncovered dir", () => {
+    const ws = checkout("ws2", ["pihome"]);
+    const argv = over(ws).lc.runArgv();
+    expect(tmpfsOf(argv)).toEqual([`type=tmpfs,dst=${CONTAINER.workspace}/pihome`]);
+    expect(volumesOf(argv).filter((v) => v.includes(`${CONTAINER.workspace}/`))).toEqual([]);
+    // a workspace no daemon ran in (the default lifecycle's) gets no cover at all
+    expect(tmpfsOf(lifecycle([]).lc.runArgv())).toEqual([]);
+  });
+
+  it("makes the channels it binds back as the user before a cold run, never leaving them to docker", async () => {
+    const ws = checkout("ws3", ["state", "inject"]);
+    const made: string[] = [];
+    const { lc, calls } = over(ws, [inspect("absent"), okFor("image"), okFor("run")], (p) =>
+      made.push(...p),
+    );
+    expect(await lc.ensureUp()).toBe("created");
+    const run = calls.find((c) => c[0] === "run")!;
+    expect(made).toEqual(
+      expect.arrayContaining([`${ws}/inject/${CFG.session}`, `${ws}/state/rubric`]),
+    );
+    expect(volumesOf(run)).toContain(`${ws}/state/rubric:${CONTAINER.workspace}/state/rubric:rw`);
+  });
+
+  // Bind mounts freeze at creation: a daemon dir made after the container was is
+  // in view until a recreate, so it counts as drift and the next start recreates.
+  it("treats a daemon dir that appeared after the container was made as mount drift", () => {
+    const ws = checkout("ws4", ["state"]);
+    const { lc } = over(ws);
+    const created = new Map(lc.expectedMounts());
+    expect(lc.mountDrift(created)).toEqual([]);
+    mkdirSync(join(ws, "pihome"));
+    expect(lc.mountDrift(created)).toEqual([`missing ${CONTAINER.workspace}/pihome`]);
+  });
+});

@@ -41,7 +41,10 @@
 // bash tool), so the post shims read it for every post and send the daemon the
 // post request: the pi holds no GitHub credential and the post goes through the
 // one gate. The env it gets is an allowlist plus the round's own: no GitHub token of
-// any name. The pi runs as the separate tool uid where the image has one.
+// any name. Its commands get less: the reviewer's allowlist of it (the takeover's
+// `PANE_BASH_ALLOWLIST`, which the debug extension reads), as the bot's own
+// session's bash has, so the model env the pi is started on reaches no command.
+// The pi runs as the separate tool uid where the image has one.
 import {
   chmodSync,
   existsSync,
@@ -230,7 +233,8 @@ export function debugRoundArgv(spec: DebugRoundSpec): string[] {
 
 /** The env the pi is started with: the takeover's (the allowlisted part of the
  * pane's env, the daemon's spec env, the agent dir, the login route's word that
- * the login is borrowed, no GitHub token), then the names the debug extension reads. */
+ * the login is borrowed, the reviewer's bash allowlist, no GitHub token), then the
+ * names the debug extension reads. */
 export function debugRoundEnv(
   base: Readonly<Record<string, string | undefined>>,
   spec: DebugRoundSpec,

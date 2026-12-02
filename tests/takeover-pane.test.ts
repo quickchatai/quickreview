@@ -24,6 +24,7 @@ import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { DISABLED_REFRESH } from "@quickchatai/pi-quickreview/src/engine/auth.js";
 import {
+  PANE_BASH_ALLOWLIST,
   paneLogins,
   prepareBorrowedAgent,
   readTakeoverSpec,
@@ -33,6 +34,8 @@ import {
 } from "../src/takeoverpi.js";
 import { TAKEOVER_TOOLS, type TakeoverSpec } from "../src/takeover.js";
 import { loginRouteConfigFromEnv } from "../extensions/login-route.js";
+import { DEBUG_BASH_ALLOWLIST_ENV, bashAllowOf, paneBashEnv } from "../extensions/pane-bash.js";
+import { BOT_BASH_ENV_ALLOW } from "@quickchatai/pi-quickreview/src/engine/bashenv.js";
 import { LOCK_FILE } from "../src/loginrefresh/refresher.js";
 import { useOfflineGuard } from "./pi-canary/harness.js";
 import { bornReference, rehearseFile, type RequestShape } from "./helpers/resume-rehearsal.js";
@@ -430,7 +433,7 @@ describe("the takeover's login is a refresh-blanked borrowed copy", () => {
 });
 
 describe("the pi the pane starts", () => {
-  it("resumes the real session (not a fork) with the read tools, bash-guard and the login route", () => {
+  it("resumes the real session (not a fork) with the read tools, bash-guard, the pane's bash and the login route", () => {
     const spec = JSON.parse(readFileSync(specFile(), "utf8")) as TakeoverSpec;
     const argv = takeoverArgv(spec);
     expect(argv).toEqual(
@@ -449,10 +452,11 @@ describe("the pi the pane starts", () => {
     );
     expect(argv).not.toContain("--fork");
     expect(argv).not.toContain("--continue");
-    // extensions: the guard first, then the login route, and nothing else (no
-    // inject bridge, no lens, no memory)
+    // extensions: the guard first, then the pane's bash in pi's own bash's place,
+    // then the login route, and nothing else (no inject bridge, no lens, no memory)
     expect(argv.flatMap((a, i) => (a === "--extension" ? [argv[i + 1]] : []))).toEqual([
       spec.extensions[0]!,
+      join(dir, "root", "extensions", "cli", "pane-bash.ts"),
       join(dir, "root", "extensions", "cli", "login-route.ts"),
     ]);
     expect(argv.join(" ")).not.toMatch(/inject-bridge|subagents|lens|ledger-pin|openviking/);
@@ -498,6 +502,48 @@ describe("the pi the pane starts", () => {
     ).toBe("none");
   });
 
+  // The pi is started on the install's model env, which its credential lookup
+  // reads; the model's bash must not read it too. The pane's bash gets the
+  // reviewer's allowlist of the pi's env, the bot main session's.
+  // MUTATION: drop PANE_BASH_ALLOWLIST from takeoverEnv (src/takeoverpi.ts) — the
+  // pane's bash is told no allowlist and this fails.
+  it("asks the pane's bash for the reviewer's allowlist: a key of the model env reaches no command", () => {
+    const spec = JSON.parse(readFileSync(specFile(), "utf8")) as TakeoverSpec;
+    const env = takeoverEnv(
+      { PATH: "/usr/bin", HOME: "/home/qcr" },
+      // even a spec that names another list (it must not) does not choose it
+      {
+        ...spec,
+        env: {
+          ...spec.env,
+          QCR_PR: "7",
+          OPENVIKING_PEER_ID: "pr-7",
+          GIT_CONFIG_NOSYSTEM: "1",
+          [DEBUG_BASH_ALLOWLIST_ENV]: "1",
+        },
+      },
+      { NORTH_API_KEY: "north-key-value" },
+    );
+    expect(env[DEBUG_BASH_ALLOWLIST_ENV]).toBe(PANE_BASH_ALLOWLIST[DEBUG_BASH_ALLOWLIST_ENV]);
+    // the reviewer's list, the one the bot's main session's bash has
+    expect(bashAllowOf(env)).toBe(BOT_BASH_ENV_ALLOW);
+    // pi's credential lookup reads the key from the pi's env...
+    expect(env["NORTH_API_KEY"]).toBe("north-key-value");
+    // ...and a command gets the allowlist of it: the routing, the memory identity,
+    // git's pins, the basics and pi's session names
+    const bash = paneBashEnv({ ...env, PI_SESSION_ID: "s1" }, bashAllowOf(env)!);
+    expect(bash["NORTH_API_KEY"]).toBeUndefined();
+    expect(bash).toMatchObject({
+      PATH: "/usr/bin",
+      HOME: "/home/qcr",
+      QCR_PR: "7",
+      QCR_TAKEOVER: "1",
+      OPENVIKING_PEER_ID: "pr-7",
+      GIT_CONFIG_NOSYSTEM: "1",
+      PI_SESSION_ID: "s1",
+    });
+  });
+
   it("gets an env with no GitHub token of any name and nothing it was not given", () => {
     const spec = JSON.parse(readFileSync(specFile(), "utf8")) as TakeoverSpec;
     const env = takeoverEnv(
@@ -518,6 +564,7 @@ describe("the pi the pane starts", () => {
         "HOME",
         "PATH",
         "PI_CODING_AGENT_DIR",
+        "QCR_DEBUG_BASH_ALLOWLIST",
         "QCR_IPC_CAP_FD",
         "QCR_IPC_COMMAND_ID",
         "QCR_LOGIN_OPEN",

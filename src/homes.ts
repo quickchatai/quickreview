@@ -148,6 +148,9 @@ export function daemonHome(env: InstallEnv = process.env): string {
   return join(operatorStateHome(env), "daemon");
 }
 
+/** The state dir's name under a checkout's or the image's root (`operatorStateDir`). */
+export const DAEMON_STATE_DIR = "state";
+
 /**
  * Where the daemon's state lives, and the one directory every reader of it
  * opens: `state.db`, `status.json`, the record-only gate's `dryrun/`, and
@@ -163,7 +166,7 @@ export function operatorStateDir(
   root: string,
   env: InstallEnv & { readonly QCR_IMAGE_TOOL_UID?: string } = process.env,
 ): string {
-  return packageInstall(root, env) ? daemonHome(env) : join(root, "state");
+  return packageInstall(root, env) ? daemonHome(env) : join(root, DAEMON_STATE_DIR);
 }
 
 /** Is the app at `root` installed by a package manager (global or local)? */
@@ -189,6 +192,17 @@ function packageInstall(
  * them by the rule (`operatorDir`, `baseCloneDir`).
  */
 export const DAEMON_RUNTIME_DIRS = ["verdict", "digest", "archive", "wt", "commands"] as const;
+
+/**
+ * The sessions' pi home's name, which `operatorDir` places like a runtime dir
+ * but which no session addresses by a relative path, so `placeDaemonState`
+ * links it nowhere: it holds the reviewer's model login. Beside it the
+ * daemon keeps its wake drop-boxes, named by their writers
+ * (tests/single-shepherd.test.ts S4). A model-facing container that mounts a
+ * daemon's root hides these and the `DAEMON_RUNTIME_DIRS`, the state dir and
+ * the base clone (src/tui/companion.ts `daemonDirNames`).
+ */
+export const DAEMON_PIHOME_DIR = "pihome";
 
 /**
  * A runtime dir's name in the daemon home, where its name under the root is
@@ -232,7 +246,8 @@ export function operatorDir(
  * a dir the daemon home already holds (`wt`, `verdict`, `commands`, …) would
  * otherwise take that dir. The worktree manager clones here, and the
  * round-integrity check (src/execboundary.ts `roundIntegrityOpts`) watches the
- * git config it reads here.
+ * git config it reads here. Under a root it is one of the daemon's dirs a
+ * model-facing container hides (src/tui/companion.ts `daemonDirNames`).
  */
 export function baseCloneDir(
   root: string,

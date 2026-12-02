@@ -1755,8 +1755,12 @@ export async function cmdCompanion(sub: string | undefined): Promise<void> {
   }
   const { CompanionLifecycle, companionStateWord, realDockerRunner } =
     await import("./tui/companion.js");
-  const cfg = loadConfig().companion;
+  const loaded = loadConfig();
+  const cfg = loaded.companion;
   const lc = new CompanionLifecycle(cfg, realDockerRunner);
+  // A daemon run from the workspace's checkout keeps its base clone there.
+  const { githubCloneDir } = await import("./config.js");
+  lc.daemonCloneDir = githubCloneDir(loaded.github);
   // What every start publishes before pi spawns: the read-only GitHub token
   // and the config mirror. Both are one-shot — nothing refreshes them after
   // this command exits (the TUI does, while it runs).

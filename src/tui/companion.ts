@@ -20,6 +20,7 @@ import { spawn } from "node:child_process";
 import {
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -35,6 +36,9 @@ import {
   CONFIG_FILE,
   companionGithubDir,
   configHome,
+  DAEMON_PIHOME_DIR,
+  DAEMON_RUNTIME_DIRS,
+  DAEMON_STATE_DIR,
   KEYS_FILE,
   homeProfileDirs,
   legacySecretsDir,
@@ -52,6 +56,7 @@ import { appStamp } from "../appstamp.js";
 import { TOKEN_FILE } from "./ghread.js";
 import { MEMORY_KEYS_DOC } from "../memory/health.js";
 import { MEMORY_PORT, memoryForwardPort } from "./memoryurl.js";
+import { rubricDir } from "./proposals.js";
 
 export interface DockerResult {
   ok: boolean;
@@ -104,6 +109,9 @@ export interface CompanionFs {
   /** A directory's entry names, or undefined when it cannot be listed.
    * Optional: a seam without it lists nothing. */
   list?(dir: string): string[] | undefined;
+  /** Is `path` a directory itself, never through a link? Optional: a seam
+   * without it has none, and covers none of the daemon's dirs (`daemonCovers`). */
+  isDir?(path: string): boolean;
   /** Write a small file, its directory made first; total. Optional, with
    * `remove`: the client leases (`joinClients`) — a seam without them holds
    * none, and a quit then stops the companion as it always did. */
@@ -134,6 +142,13 @@ export const realCompanionFs: CompanionFs = {
       return undefined;
     }
   },
+  isDir: (p) => {
+    try {
+      return lstatSync(p).isDirectory();
+    } catch {
+      return false;
+    }
+  },
   write: (p, text) => {
     try {
       mkdirSync(dirname(p), { recursive: true });
@@ -159,6 +174,16 @@ function processAlive(pid: number): boolean {
   } catch (err) {
     return (err as NodeJS.ErrnoException).code === "EPERM";
   }
+}
+
+/** One mount of the companion container: a host path or a named volume at
+ * `dest`, or, with `tmpfs`, an empty tmpfs there (`source` "", as docker
+ * reports it back). */
+export interface CompanionMount {
+  dest: string;
+  source: string;
+  mode?: "ro" | "rw";
+  tmpfs?: true;
 }
 
 /** In-container paths. Fixed by the image (docker/Dockerfile, run in its
@@ -492,10 +517,15 @@ export function parseGateway(stdout: string): string {
   return /^\d{1,3}(\.\d{1,3}){3}$/.test(line.trim()) ? line.trim() : "";
 }
 
+/** The dir the daemon keeps its sessions' wake drop-boxes in under its root
+ * (src/sessions.ts `injectDir`, placed by src/homes.ts `operatorDir`), which the
+ * companion's own inject dir sits in: under the workspace, `<repo_dir>/inject/`. */
+export const INJECT_DIR = "inject";
+
 /** Host side of the companion's inject dir (`/workspace/inject/<session>`):
  * the rollover's day-open and `qcr setup`'s request land here. */
 export function companionInjectDir(cfg: Pick<CompanionConfig, "repo_dir" | "session">): string {
-  return `${cfg.repo_dir}/inject/${cfg.session}`;
+  return `${cfg.repo_dir}/${INJECT_DIR}/${cfg.session}`;
 }
 
 /** The rollover's day-open message lands in the inject dir as
@@ -739,6 +769,13 @@ export class CompanionLifecycle {
    * contributor's `qcr companion rebuild` both keep winning. */
   preferredImage: string | undefined;
 
+  /** The name of the daemon's base clone under its root: `[github] clone_dir`,
+   * else the reviewed repository's name (src/config.ts `githubCloneDir`). One of
+   * the daemon's dirs a workspace that is a daemon's checkout holds
+   * (`daemonCovers`); the TUI and `qcr companion` set it from the install's
+   * config. Unset, no dir is covered by that name. */
+  daemonCloneDir: string | undefined;
+
   /** The image this instance runs: `[companion] image`, until a cold create
    * adopts `preferredImage`. */
   private imageInUse: string | undefined;
@@ -800,7 +837,8 @@ export class CompanionLifecycle {
     if (this.socketPath !== undefined)
       argv.push("--init", "--cap-drop", "ALL", "--security-opt", "no-new-privileges");
     for (const m of this.mountSpec())
-      argv.push("--volume", `${m.source}:${m.dest}${m.mode ? `:${m.mode}` : ""}`);
+      if (m.tmpfs) argv.push("--mount", `type=tmpfs,dst=${m.dest}`);
+      else argv.push("--volume", `${m.source}:${m.dest}${m.mode ? `:${m.mode}` : ""}`);
     argv.push(...this.memoryEnvArgv());
     // A pinned `[companion] model` is pi's default, set by the entrypoint on
     // every start. With none pinned the name is not passed at all: the
@@ -1419,10 +1457,14 @@ export class CompanionLifecycle {
    * one list `runArgv()` turns into `--volume` flags and `expectedMounts()`
    * (the drift check) reads, so the two can never disagree.
    */
-  mountSpec(): Array<{ dest: string; source: string; mode?: "ro" | "rw" }> {
-    const spec: Array<{ dest: string; source: string; mode?: "ro" | "rw" }> = [
+  mountSpec(): CompanionMount[] {
+    const spec: CompanionMount[] = [
       { dest: CONTAINER.piHome, source: this.cfg.pihome_volume },
       { dest: CONTAINER.workspace, source: this.cfg.repo_dir, mode: "rw" },
+      // A daemon run from that checkout keeps its dirs in it: each is hidden,
+      // and the companion's own channels among them are bound back.
+      ...this.daemonCovers(),
+      ...this.companionChannels(),
     ];
     // The tmux socket volume, shared with the containerised TUI. The only
     // thing in it is the socket; it is no ssh agent and no docker.sock.
@@ -1474,6 +1516,75 @@ export class CompanionLifecycle {
     if (ssh.knownHosts !== undefined)
       spec.push({ dest: SSH.knownHosts, source: ssh.knownHosts, mode: "ro" });
     return spec;
+  }
+
+  /**
+   * The daemon's dirs under the workspace, each covered by an empty tmpfs only
+   * root can write (docker makes a tmpfs root's, 0755), the way the scan
+   * sandbox covers the companion's `commands/` (src/scanbox.ts `scanMounts`).
+   *
+   * A daemon run from a checkout keeps its state (state.db), the sessions' pi
+   * home (the reviewer's model login), its wake drop-boxes, verdicts,
+   * worktrees, command channel, archive, digests and base clone under that
+   * checkout (`daemonDirNames`, the daemon's own names), and the companion's
+   * workspace is that checkout by default, read-write. Covered:
+   * each of them that is a directory there. Not one that is absent: docker
+   * makes a missing mount point on the host, root-owned, and in a package
+   * install `<root>/<name>` must stay the link `placeDaemonState` makes, which
+   * refuses a directory there. Not a link either: docker mounts a tmpfs at a
+   * link's target inside the container and leaves the link in view (both
+   * verified on docker 29), so a package install's links stay visible, and
+   * replaceable, through the workspace. A dir made after the container was is
+   * mount drift: the next start recreates the container with its cover.
+   */
+  daemonCovers(): CompanionMount[] {
+    const isDir = this.fs.isDir;
+    if (isDir === undefined) return [];
+    return this.daemonDirNames()
+      .filter((name) => isDir(join(this.cfg.repo_dir, name)))
+      .map((name) => ({ dest: `${CONTAINER.workspace}/${name}`, source: "", tmpfs: true }));
+  }
+
+  /**
+   * Every dir a daemon keeps under its root when it runs from a checkout, by its
+   * name there, from the names the daemon places them by (src/homes.ts): its
+   * state (`operatorStateDir`), the `DAEMON_RUNTIME_DIRS` and the sessions' pi
+   * home (`operatorDir`), its wake drop-boxes (`INJECT_DIR`, the dir the
+   * companion's own inject dir sits in), and the base clone (`baseCloneDir`,
+   * `daemonCloneDir`). A new runtime dir of the daemon's is covered with no
+   * change here.
+   */
+  daemonDirNames(): string[] {
+    return [
+      DAEMON_STATE_DIR,
+      ...DAEMON_RUNTIME_DIRS,
+      DAEMON_PIHOME_DIR,
+      INJECT_DIR,
+      ...(this.daemonCloneDir ? [this.daemonCloneDir] : []),
+    ];
+  }
+
+  /**
+   * The companion's own channels that sit inside a covered daemon dir, bound
+   * back over the cover, read-write: its inject dir (`companionInjectDir`,
+   * which the TUI drops its day-open and inbox items into) and the rubric
+   * proposal store (src/tui/proposals.ts `rubricDir`, which its `land` skill
+   * writes and the TUI's feedback tab reads). One whose dir is not covered is
+   * reached through the workspace as before.
+   */
+  companionChannels(): CompanionMount[] {
+    const covered = this.daemonCovers().map((m) => m.dest);
+    const at = (repo: string): string[] => [
+      companionInjectDir({ repo_dir: repo, session: this.cfg.session }),
+      rubricDir(repo),
+    ];
+    const inside = at(CONTAINER.workspace);
+    return at(this.cfg.repo_dir).flatMap((source, i) => {
+      const dest = inside[i]!;
+      return covered.some((d) => dest.startsWith(`${d}/`))
+        ? [{ dest, source, mode: "rw" as const }]
+        : [];
+    });
   }
 
   /**
@@ -1646,6 +1757,10 @@ export class CompanionLifecycle {
       homes.state,
       homes.github,
     ]);
+    // The companion's own channels inside a covered daemon dir, made as the user
+    // before docker binds them (docker would invent a missing source
+    // root-owned). After the dirs above, which may hold one.
+    this.ensureDirs(this.companionChannels().map((m) => m.source));
     const created = await this.docker(this.runArgv(), { timeoutMs: 120_000 });
     if (!created.ok) {
       // Another start (a second TUI, `qcr companion up`) saw the same absence

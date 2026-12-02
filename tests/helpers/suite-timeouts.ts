@@ -133,6 +133,7 @@ export const PROCESS_SUITES: readonly string[] = [
   "tests/openviking-embedder.test.ts",
   "tests/openviking-reembed-lock.test.ts",
   "tests/openviking.test.ts",
+  "tests/pane-bash-env.test.ts", // each pane's entry and the real pi CLI in a pty, on a loopback endpoint
   "tests/pi-canary/canary-10-bot-request.test.ts", // a real pi child per PR session, against a loopback endpoint
   "tests/pi-canary/canary-10-oneshot-request.test.ts", // a real pi child per round, against a loopback endpoint
   "tests/pi-canary/canary-3-abort-cpu-load.test.ts", // bash children spawned by pi's own bash tool

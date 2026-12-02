@@ -32,6 +32,7 @@ import {
 } from "../../extensions/finding-clusters.js";
 import { createLedgerPin, ledgerPinConfigFromEnv } from "../../extensions/ledger-pin.js";
 import { HOST_CONTEXT_STUB, reviewerStubSource } from "../reviewerstub.js";
+import { BASH_ENV_ALLOW } from "./bashenv.js";
 import { DEFAULT_TOOLS } from "./pisdk.js";
 import type { SessionSpec } from "./port.js";
 import type { SessionExtras } from "./sdkruntime.js";
@@ -55,9 +56,8 @@ export interface RoundSdkOptions {
 }
 
 /** The names the model's bash may draw from the spec's env besides the host
- * defaults: the git isolation pins and the QCR_* names the round's scripts read.
- * The proc route's bash saw the whole env; the API keys in it are not carried. */
-export const BASH_ENV_ALLOW = ["GIT_*", "QCR_*"] as const;
+ * defaults, defined in the leaf every bash route reads (bashenv.ts). */
+export { BASH_ENV_ALLOW };
 
 /** The reviewer stub as a context file at `<cwd>/AGENTS.override.md`. A
  * checkout keeps it at `deploy/reviewer/`; the release and bench images install

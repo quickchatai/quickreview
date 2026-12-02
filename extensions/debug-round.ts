@@ -39,27 +39,25 @@
 //                     tool in its place that hands the fd on: the post shims read the
 //                     capability from it for every post
 //
-// The one-shot route (src/engine/debugpi.ts) sets
+// Both routes set
 //
-//   QCR_DEBUG_BASH_ALLOWLIST=1   the model's bash gets its env from the round's
-//                     allowlist over this pi's own (engine/bashenv.ts, with
-//                     DEBUG_BASH_ENV_ALLOW), as an engine round's main session has it,
-//                     in place of pi's own bash, which hands a command this pi's whole
-//                     env. That pi is started on the model env of the install's secrets
-//                     dir, which its credential lookup reads: a provider key there
-//                     reaches no command (and bash-guard refuses /proc/<pid>/environ)
+//   QCR_DEBUG_BASH_ALLOWLIST     the model's bash gets its env from an allowlist over
+//                     this pi's own (extensions/pane-bash.ts), in place of pi's own
+//                     bash, which hands a command this pi's whole env. `=1` on the
+//                     one-shot route (src/engine/debugpi.ts): a round's, as an engine
+//                     round's main session has it. `=bot` in the daemon's pane (the
+//                     takeover's env, src/takeoverpi.ts, which src/debugroundpi.ts
+//                     builds on): the reviewer's, the bot main session's. Either pi
+//                     is started on the model env of the install's secrets dir, which
+//                     its credential lookup reads: a provider key there reaches no
+//                     command (and bash-guard refuses /proc/<pid>/environ)
 //
 // Not loaded by the tmux bot or by `qcr open`. VERIFY-ON-PIN: registerCommand,
 // sendUserMessage, registerTool replacing the built-in bash, and the session_shutdown
 // event, as in extensions/inject-bridge.ts.
 import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import {
-  createBashToolDefinition,
-  type ExtensionAPI,
-  type ExtensionFactory,
-  type ToolDefinition,
-} from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import type { DispatcherOutcome } from "@quickchatai/pi-quickreview/src/engine/pisdk.js";
 import { openRoundSink } from "@quickchatai/pi-quickreview/src/engine/livewire.js";
 import type { LiveSink } from "@quickchatai/pi-quickreview/src/live/writer.js";
@@ -70,8 +68,7 @@ import {
   LENS_LEDGER_FILE,
   LENS_SESSIONS_DIR,
 } from "@quickchatai/pi-quickreview/src/engine/openable.js";
-import { inheritingBashOperations } from "@quickchatai/pi-quickreview/src/engine/tooluid.js";
-import { buildBashEnv } from "@quickchatai/pi-quickreview/src/engine/bashenv.js";
+import { BASH_ENV_ALLOW } from "@quickchatai/pi-quickreview/src/engine/bashenv.js";
 import { launchWave, type WaveRow } from "@quickchatai/pi-quickreview/src/engine/lens/wave.js";
 import {
   planLaunch,
@@ -87,6 +84,7 @@ import {
   lensWarnTo,
   type InteractiveLens,
 } from "@quickchatai/pi-quickreview/extensions/lens.js";
+import { DEBUG_BASH_ALLOWLIST_ENV, bashAllowOf, paneBashEnv, paneBashTool } from "./pane-bash.js";
 
 /** The command that starts the round. */
 export const DEBUG_ROUND_COMMAND = "qcr-round";
@@ -99,15 +97,16 @@ export const DEBUG_PACK_ENV = "QCR_DEBUG_PACK_FILE";
 export const DEBUG_LENS_DIR_ENV = "QCR_DEBUG_LENS_DIR";
 export const DEBUG_STUB_ENV = "QCR_DEBUG_STUB_FILE";
 export const DEBUG_LIVE_ROUND_ENV = "QCR_DEBUG_LIVE_ROUND";
-/** `1`: the model's bash draws its env from the round's allowlist (`bashAllowlist`). */
-export const DEBUG_BASH_ALLOWLIST_ENV = "QCR_DEBUG_BASH_ALLOWLIST";
+/** Names the allowlist the model's bash draws its env from (`bashAllow`). */
+export { DEBUG_BASH_ALLOWLIST_ENV };
 
 export { capabilityFdOf };
 
-/** What the model's bash may draw from the env on a round (the same allowlist
- * as packages/pi-plugin/src/engine/roundsdk.ts BASH_ENV_ALLOW; tests/debug-pi.test.ts pins them equal.
- * An extension may not import the SDK host, so the list is spelled here). */
-export const DEBUG_BASH_ENV_ALLOW = ["GIT_*", "QCR_*"] as const;
+/** What a lens pass's bash may draw from the env on a round, and the one-shot main
+ * session's: a round's (packages/pi-plugin/src/engine/bashenv.ts BASH_ENV_ALLOW,
+ * the list the SDK host's rounds read; an extension may not import the SDK host,
+ * so it is read from the leaf). */
+export const DEBUG_BASH_ENV_ALLOW = BASH_ENV_ALLOW;
 
 /** The reviewer stub's name in the round's cwd (src/hostroute.ts names it; the
  * context-files fences list the files that spell it). */
@@ -125,11 +124,11 @@ export interface DebugRoundOptions {
   /** The capability fd the model's commands inherit (a round that posts through the
    * daemon). Omitted: pi's own bash tool, which hands a command nothing but stdio. */
   capFd?: number;
-  /** The model's bash gets its env from the round's allowlist over this pi's own
+  /** The allowlist the model's bash draws its env from over this pi's own
    * (`debugBashEnv`), never the whole of it: a provider key in this pi's env, which
    * its credential lookup reads, reaches no command. Omitted: the env pi's own bash
    * hands a command, this pi's whole env. */
-  bashAllowlist?: boolean;
+  bashAllow?: readonly string[];
   /** The cwd the replacement bash tool runs commands in, and the sandbox root the
    * planned wave falls back to when `env` names none. Default: the process's own
    * (".", resolved when a command starts); no wave fallback. */
@@ -171,13 +170,14 @@ export function patchStatus(file: string, patch: Partial<DebugStatus>): void {
   }
 }
 
-/** The env of one of the model's bash commands under `bashAllowlist`: what pi
- * would hand it (this pi's env and its session names), filtered by the round's
- * allowlist, as an engine round's main session gets it (pisdk.ts). */
+/** The env of one of the model's bash commands under `bashAllow`: what pi would
+ * hand it (this pi's env and its session names), filtered by `allow` (a round's
+ * when not named, as an engine round's main session gets it, pisdk.ts). */
 export function debugBashEnv(
   piEnv: Readonly<Record<string, string | undefined>>,
+  allow: readonly string[] = DEBUG_BASH_ENV_ALLOW,
 ): Record<string, string> {
-  return buildBashEnv(piEnv, piEnv, { allow: DEBUG_BASH_ENV_ALLOW });
+  return paneBashEnv(piEnv, allow);
 }
 
 /** The factory: the lens tools, the command and the shutdown that ends the wave. */
@@ -187,17 +187,10 @@ export function createDebugRound(o: DebugRoundOptions): ExtensionFactory {
     void o.lens.factory(pi);
     // pi's own bash in its place, when the round asks for more than it gives.
     if (
-      (o.capFd !== undefined || o.bashAllowlist === true) &&
+      (o.capFd !== undefined || o.bashAllow !== undefined) &&
       typeof pi.registerTool === "function"
     )
-      pi.registerTool(
-        createBashToolDefinition(o.cwd ?? ".", {
-          ...(o.capFd !== undefined ? { operations: inheritingBashOperations([o.capFd]) } : {}),
-          ...(o.bashAllowlist === true
-            ? { spawnHook: (ctx) => ({ ...ctx, env: debugBashEnv(ctx.env) }) }
-            : {}),
-        }) as unknown as ToolDefinition,
-      );
+      pi.registerTool(paneBashTool({ cwd: o.cwd ?? ".", allow: o.bashAllow, capFd: o.capFd }));
     const now = o.now ?? ((): Date => new Date());
     const status: DebugStatus = { version: 1, state: "waiting", wave: [], wave_settled: 0 };
     const write = (): void => patchStatus(o.statusFile, status);
@@ -394,6 +387,7 @@ export function activateDebugRound(
     },
   );
   const live = debugLiveSink(env);
+  const bashAllow = bashAllowOf(env);
   void createDebugRound({
     lens,
     order: readFileSync(orderFile, "utf8"),
@@ -402,7 +396,7 @@ export function activateDebugRound(
     statusFile,
     ...(live !== undefined ? { live } : {}),
     ...(capFd !== null ? { capFd } : {}),
-    ...(env[DEBUG_BASH_ALLOWLIST_ENV] === "1" ? { bashAllowlist: true } : {}),
+    ...(bashAllow !== undefined ? { bashAllow } : {}),
     cwd,
   })(pi);
 }
