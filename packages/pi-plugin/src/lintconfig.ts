@@ -151,6 +151,15 @@ function callerTextOf(ciText: string, wrappers: readonly { f: string; text: stri
   return [ciText, ...wrappers.filter((w) => w.f !== "package.json").map((w) => w.text)].join("\n");
 }
 
+/** The checkout root's own real path, or null when it cannot be resolved. */
+export function realCheckoutRoot(root: string): string | null {
+  try {
+    return realpathSync(root);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * The real path of `rel` under `root` when it resolves inside `realRoot` (the
  * checkout's own real path), else null: a link that leaves the checkout, a
@@ -472,12 +481,8 @@ export function findCiLinters(
   packageJson: "called" | "whole" = "called",
 ): CiLinter[] {
   if (!existsSync(root)) return [];
-  let realRoot: string;
-  try {
-    realRoot = realpathSync(root);
-  } catch {
-    return [];
-  }
+  const realRoot = realCheckoutRoot(root);
+  if (realRoot === null) return [];
   const ciFiles = [
     ...CI_DIRS.flatMap((d) => listDir(root, d).filter((p) => /\.(ya?ml|json)$/i.test(p))),
     ...CI_FILES.filter((f) => existsSync(join(root, f))),

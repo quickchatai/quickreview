@@ -381,6 +381,52 @@ function parseLease(text: string, session: string): WorkerLease | null {
   };
 }
 
+/** The lease of a pane-hosted pi (takeover, debug round) before its process
+ * exists: pid, pgid and start time are filled by `recordPaneProcess`. */
+export function panePendingLease(
+  proc: ProcView,
+  f: {
+    token: string;
+    commandId: string;
+    session: string;
+    pr: number;
+    generation: number;
+    command: string;
+    createdAt: string;
+  },
+): WorkerLease {
+  return {
+    v: 1,
+    owner_token: f.token,
+    command_id: f.commandId,
+    session: f.session,
+    pr: f.pr,
+    generation: f.generation,
+    pid: null,
+    pgid: null,
+    start_time: null,
+    boot_id: proc.bootId(),
+    command: f.command,
+    created_at: f.createdAt,
+  };
+}
+
+/** Writes the pane leader's process identity into its lease. */
+export function recordPaneProcess(
+  leases: WorkerLeases,
+  proc: ProcView,
+  session: string,
+  token: string,
+  pid: number,
+): void {
+  const identity = proc.identity(pid);
+  leases.update(session, token, {
+    pid,
+    pgid: identity?.pgid ?? pid,
+    start_time: identity?.start ?? null,
+  });
+}
+
 /** Signals a group (`-pgid`) or one pid; ESRCH is not an error, EPERM is
  * reported (a tool-uid process the run uid may not signal). */
 export type SignalFn = (target: number, signal: NodeJS.Signals) => "sent" | "gone" | "denied";

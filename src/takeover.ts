@@ -46,6 +46,8 @@ import type { HostLeaseKind, HostLeaseRow, StateStore } from "./state.js";
 import { type Tmux } from "./tmux.js";
 import {
   WorkerLeases,
+  panePendingLease,
+  recordPaneProcess,
   judgeLease,
   leaseStillRuns,
   killLease,
@@ -309,12 +311,7 @@ export class TakeoverManager {
       );
       const pid = await this.deps.tmux.panePid(session);
       if (pid === undefined) throw new Error("the takeover pi did not start (no tmux pane)");
-      const identity = this.proc.identity(pid);
-      this.leases.update(session, token, {
-        pid,
-        pgid: identity?.pgid ?? pid,
-        start_time: identity?.start ?? null,
-      });
+      recordPaneProcess(this.leases, this.proc, session, token, pid);
     } catch (e) {
       // Nothing of this grant stays: the pi (if it began) is stopped and confirmed gone
       // before the row goes, so a half-started takeover never blocks a worker for ever
@@ -339,20 +336,15 @@ export class TakeoverManager {
   }
 
   private processLease(token: string, commandId: string, pr: number, session: string): WorkerLease {
-    return {
-      v: 1,
-      owner_token: token,
-      command_id: commandId,
+    return panePendingLease(this.proc, {
+      token,
+      commandId,
       session,
       pr,
       generation: 1,
-      pid: null,
-      pgid: null,
-      start_time: null,
-      boot_id: this.proc.bootId(),
       command: `takeoverpi --pr ${pr}`,
-      created_at: this.iso(),
-    };
+      createdAt: this.iso(),
+    });
   }
 
   private writeSpec(pr: number, session: string, plan: TakeoverPlan, commandId: string): string {
@@ -454,7 +446,11 @@ export class TakeoverManager {
       if (row.state === "ending") why = row.ending_why ?? "ending";
       else {
         const names = await tmux.listSessionsKnown();
-        if (names === null) continue; // could not ask: nothing is decided on a failed look
+        if (names === null) {
+          // could not ask: nothing is decided on a failed look, but say so
+          this.log(`takeover: #${row.pr} sweep skipped: tmux could not be asked`);
+          continue;
+        }
         if (!names.includes(takeoverSession(row.pr))) why = "the takeover pi exited";
         else {
           const last = await this.lastActivity(row);

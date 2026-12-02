@@ -165,6 +165,9 @@ export function renderRecheckPrompt(
 // `{{migration_gate_note}}` renders whatever the round's ecosystem says —
 // empty for `none` (a none round carries no migration-gate prose at all).
 
+/** The review number from which the nit-scope rule is armed (the one place it is encoded). */
+export const NIT_SCOPE_FIRST_REVIEW = 3;
+
 /**
  * The NIT SCOPE note: the stopping rule on nit generation, against the "nit
  * treadmill" — each re-review minting fresh style points on code already
@@ -181,7 +184,7 @@ export function renderRecheckPrompt(
  * findings are exempt throughout — the blocker bar does not move.
  */
 export function renderNitScopeNote(roundNo: number): string {
-  if (roundNo < 3) return "";
+  if (roundNo < NIT_SCOPE_FIRST_REVIEW) return "";
   return [
     "",
     `**NIT SCOPE — review ${roundNo}, the stopping rule on nits is armed.** Copy the`,
@@ -191,7 +194,7 @@ export function renderNitScopeNote(roundNo: number): string {
     "",
     "```",
     `NIT SCOPE: this is review ${roundNo} of this PR (only rounds that posted a`,
-    `review count — cancelled rounds do not). From review 3 onward, a`,
+    `review count — cancelled rounds do not). From review ${NIT_SCOPE_FIRST_REVIEW} onward, a`,
     "NEW nit (any finding that would post as `[nit]`) is only raisable on lines",
     "inside the current delta — the commits since the last reviewed head. Do not",
     "raise a new nit on a surface that did not change since the last round, however",
@@ -229,7 +232,7 @@ export function renderNitPolicyNote(policy: "open" | "quiet" | undefined, review
   // the volume limits, never the treadmill rule, so the posting order defers
   // to it rather than contradicting it.
   const posting =
-    reviewNo >= 3
+    reviewNo >= NIT_SCOPE_FIRST_REVIEW
       ? [
           "validator keeps — do not trim nits to keep the review short. Where and",
           "which nits post is the NIT SCOPE rule's: the NIT SCOPE rule below still binds",
@@ -266,7 +269,7 @@ function renderQuietNote(reviewNo: number): string {
     "lower a severity to change what posts. Everything else stands: blockers, `P2`",
     "questions (the reachability gate's), `[check this]` items and security",
     "questions post as before, and the blocker bar does not move.",
-    ...(reviewNo >= 3
+    ...(reviewNo >= NIT_SCOPE_FIRST_REVIEW
       ? [
           "The NIT SCOPE block below is still copied into the task strings; it binds",
           "nothing this round, since no nit is raised.",
@@ -733,8 +736,13 @@ export function renderSecurityFoldNote(order: Pick<RoundOrder, "security_fold">)
  * Rendered into `{{dedup_note}}` at the end of step 4; "" when the order does
  * not carry the flag, so a round order without it is byte-identical.
  */
-export function renderDedupNote(order: Pick<RoundOrder, "dedup_merge">): string {
+export function renderDedupNote(
+  order: Pick<RoundOrder, "dedup_merge"> & Partial<Pick<RoundOrder, "pass_plan">>,
+): string {
   if (!order.dedup_merge) return "";
+  // The groups exist to feed the validator; a round whose plan has none (the
+  // NO-VALIDATOR note forbids launching it) has nothing to hand them to.
+  if (order.pass_plan && !order.pass_plan.some((p) => p.lens === "pass-validate")) return "";
   return [
     "",
     "**Group before you validate — one comment per root cause.** After step 3's",

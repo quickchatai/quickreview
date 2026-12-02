@@ -5670,7 +5670,7 @@ export class StateStore {
       const row = this.getPr(input.pr);
       if (!row) throw new Error(`cannot publish recovery for missing PR #${input.pr}`);
       const successor = this.successorFor(input.pr);
-      const targetHead = successor?.head_sha ?? input.fallback_head_sha;
+      const targetHead = this.recoveryTargetHead(successor, input.fallback_head_sha);
       const targetRoundNo = this.nextRoundNo(input.pr);
       const ts = this.ts();
       const cancelled = this.db
@@ -5992,7 +5992,7 @@ export class StateStore {
         }
 
         const successor = this.successorFor(failure.pr);
-        const targetHead = successor?.head_sha || pr.head_sha || failure.head_sha;
+        const targetHead = this.recoveryTargetHead(successor, pr.head_sha, failure.head_sha);
         const targetRoundNo = this.nextRoundNo(failure.pr);
         // A new authoritative head is new work and gets its own fast-retry /
         // backoff generation. The delayed wake still carries the predecessor
@@ -6524,7 +6524,7 @@ export class StateStore {
       // The newest known head owes the review: a successor, else the PR's
       // own head (a push seen while it sat queued records no successor),
       // else the failed round's.
-      const targetHead = successor?.head_sha || row?.head_sha || current.head_sha;
+      const targetHead = this.recoveryTargetHead(successor, row?.head_sha, current.head_sha);
       const command = current.command_id ? this.getSessionCommand(current.command_id) : undefined;
       const round =
         current.round_id === null
@@ -6584,6 +6584,15 @@ export class StateStore {
   }
 
   // ---- durable fresh-head successor ------------------------------------
+
+  /** The one head precedence automatic retry and operator recovery share: the
+   * owed successor's head, else the first non-empty fallback in order. */
+  private recoveryTargetHead(
+    successor: SuccessorObligationRow | undefined,
+    ...fallbacks: Array<string | undefined>
+  ): string {
+    return successor?.head_sha || fallbacks.find((h) => !!h) || "";
+  }
 
   successorFor(pr: number): SuccessorObligationRow | undefined {
     return this.db.prepare("SELECT * FROM successor_obligations WHERE pr = ?").get(pr) as
@@ -8976,14 +8985,7 @@ export class StateStore {
 
 // ---- status.json ---------------------------------------------------------
 
-export interface RoundStageBounds {
-  first_pass_max_min: number;
-  passes_max_min: number;
-  running_max_min: number;
-  /** Added to the passes limit and the hard cap of a round whose
-   * pre-approval sweep is owed — the supervisor's own reading. */
-  follow_up_sweep_extra_min?: number;
-}
+export type RoundStageBounds = Parameters<typeof roundStageDeadlines>[1];
 
 /** What hosts a PR's session, as status.json reports it per PR. Absent means
  * `tmux` (a daemon that predates the field). The TUI's PR pane picks its
