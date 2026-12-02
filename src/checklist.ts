@@ -67,6 +67,9 @@ export async function safeProbe(
 
 export interface HttpResponseLike {
   status: number;
+  /** The response body, when the caller read it. The polling shape's refusal
+   * is told apart from any other 404 by it. */
+  text?: string;
 }
 export type HttpPost = (
   url: string,
@@ -82,10 +85,27 @@ export interface TunnelProbeDeps {
   post: HttpPost;
   /** Optional: the public hostname, only reported. */
   hostname?: string;
+  /** The install takes no webhooks (`[ingress] shape = "polling"`, and so
+   * every own-account install): there is no secret, and the healthy answer
+   * to any delivery is the route's refusal, `404 webhooks-disabled`. */
+  polling?: boolean;
+}
+
+/** The daemon's refusal of a delivery under the polling shape (webhook.ts
+ * `handleDelivery`): 404 with `reason: "webhooks-disabled"` in the body. */
+function webhooksDisabledAnswer(res: HttpResponseLike): boolean {
+  if (res.status !== 404 || typeof res.text !== "string") return false;
+  try {
+    return (JSON.parse(res.text) as { reason?: unknown }).reason === "webhooks-disabled";
+  } catch {
+    return false;
+  }
 }
 
 /** ① A signed test delivery is accepted (2xx); a bad-signature one is rejected
- * (401/403 — 400 accepted as a rejection too). Both must hold. */
+ * (401/403 — 400 accepted as a rejection too). Both must hold. Under the
+ * polling shape there is nothing to sign with and nothing to accept: the probe
+ * holds when the route refuses a delivery as `webhooks-disabled`. */
 export async function probeTunnelHmac(deps: TunnelProbeDeps): Promise<ProbeResult> {
   const { item, name } = PROBE_META.tunnel;
   const body = JSON.stringify({
@@ -98,6 +118,19 @@ export async function probeTunnelHmac(deps: TunnelProbeDeps): Promise<ProbeResul
     "x-github-event": "ping",
     "x-github-delivery": guid,
   });
+
+  if (deps.polling === true) {
+    const res = await deps.post(
+      deps.url,
+      { ...base(randomUUID()), "x-hub-signature-256": `sha256=${"0".repeat(64)}` },
+      body,
+    );
+    const refused = webhooksDisabledAnswer(res);
+    const detail =
+      `polling-only ([ingress] shape = "polling"): delivery -> ${res.status}` +
+      `${refused ? " webhooks-disabled" : ""} (want 404 webhooks-disabled) at ${deps.url}`;
+    return refused ? ok(item, name, detail) : bad(item, name, detail);
+  }
 
   const good = await deps.post(
     deps.url,

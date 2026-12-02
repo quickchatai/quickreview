@@ -125,6 +125,49 @@ describe("① tunnel + HMAC probe", () => {
   });
 });
 
+// A polling-only install (`[ingress] shape = "polling"`, and so every
+// own-account install) takes no webhooks: its `/webhook` route refuses every
+// delivery as `webhooks-disabled` and no secret exists. Demanding a 2xx for a
+// signed delivery failed every healthy one; the probe checks the refusal.
+// MUTATION: ignore `polling` in probeTunnelHmac — the first case fails.
+describe("① under the polling shape", () => {
+  const disabled: HttpPost = async () => ({
+    status: 404,
+    text: JSON.stringify({ ok: false, reason: "webhooks-disabled" }),
+  });
+
+  it("passes when the route refuses a delivery as webhooks-disabled", async () => {
+    const seen: string[] = [];
+    const r = await probeTunnelHmac({
+      url: "http://127.0.0.1:8787/webhook",
+      webhookSecret: "",
+      polling: true,
+      post: async (u, h, b) => {
+        seen.push(h["x-github-event"] ?? "");
+        return disabled(u, h, b);
+      },
+    });
+    expect(r.pass).toBe(true);
+    expect(r.detail).toContain("polling");
+    expect(r.detail).toContain("404 webhooks-disabled");
+    expect(seen).toEqual(["ping"]);
+  });
+
+  it.each([
+    ["accepts the delivery", { status: 200, text: '{"ok":true}' }],
+    ["answers a 404 that is not the daemon's refusal", { status: 404, text: "" }],
+    ["rejects it for its signature instead", { status: 403, text: '{"reason":"bad-signature"}' }],
+  ])("fails when the route %s", async (_label, answer) => {
+    const r = await probeTunnelHmac({
+      url: "u",
+      webhookSecret: "",
+      polling: true,
+      post: async () => answer,
+    });
+    expect(r.pass).toBe(false);
+  });
+});
+
 describe("② reconcile queue diff", () => {
   it("diffs the union of both trigger searches against the derived queue", () => {
     const d = diffQueues([1, 2, 2, 3], [3, 1, 4]);

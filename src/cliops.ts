@@ -9,7 +9,7 @@ import {
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { runChecklist, type ChecklistDeps } from "./checklist.js";
-import { loadConfig, sandboxRoot, type Config } from "./config.js";
+import { loadConfig, sandboxRoot, webhooksEnabled, type Config } from "./config.js";
 import { dispatchOnce } from "./dispatch.js";
 import { ESCALATION_TAG } from "./escalation.js";
 import {
@@ -44,7 +44,7 @@ function dryGateResult(): GateResult {
  * a probe over one would pass without exercising anything. */
 export function stalenessSimulation(
   cfg: Config,
-  hooksRoot: string = join(sandboxRoot(), "state", "checklist-sim"),
+  hooksRoot: string = join(operatorStateDir(sandboxRoot()), "checklist-sim"),
 ) {
   const store = new StateStore(":memory:");
   const issued: RoundOrder[] = [];
@@ -236,21 +236,30 @@ export async function cmdChecklist(parts?: ProductionParts): Promise<number> {
   const root = sandboxRoot();
   const cfg = loadConfig();
   const p = parts ?? buildParts(root, cfg);
-  const store = new StateStore(join(root, "state", "state.db"));
+  // The state the operator verbs open (`qcr install where` names it): the
+  // state home for a package-manager install, `<root>/state` otherwise.
+  const stateDir = operatorStateDir(root);
+  const store = new StateStore(join(stateDir, "state.db"));
+  // The polling shape takes no webhooks and has no secret to read.
+  const polling = !webhooksEnabled(cfg);
   let secret = "";
-  try {
-    secret = readFileSync(join(cfg.github.secrets_dir, "webhook_secret"), "utf8").trim();
-  } catch {
-    // No secrets on this machine — the tunnel probe will fail with detail.
+  if (!polling) {
+    try {
+      secret = readFileSync(join(cfg.github.secrets_dir, "webhook_secret"), "utf8").trim();
+    } catch {
+      // No secrets on this machine — the tunnel probe will fail with detail.
+    }
   }
   const deps: ChecklistDeps = {
     tunnel: {
       url: `http://127.0.0.1:${cfg.server.port}/webhook`,
       webhookSecret: secret,
       hostname: cfg.server.hostname,
+      polling,
       post: async (url, headers, body) => {
         // Bounded: a tunnel that accepts the connection and never answers
-        // must not hang the checklist.
+        // must not hang the checklist. The body is read: the polling shape's
+        // refusal is told apart from any other 404 by it.
         const res = await fetch(url, {
           method: "POST",
           headers,
@@ -279,11 +288,11 @@ export async function cmdChecklist(parts?: ProductionParts): Promise<number> {
         ),
       derivedQueue: () => derivedQueueOf(store.allPrs(), cfg.dry_run),
     },
-    staleness: stalenessSimulation(cfg),
+    staleness: stalenessSimulation(cfg, join(stateDir, "checklist-sim")),
     pingPong: pingPongSimulation(cfg, root),
     digest: {
       digestDir: join(root, "digest"),
-      statusPath: join(root, "state", "status.json"),
+      statusPath: join(stateDir, "status.json"),
       today: zoneDateString(new Date(), cfg.eod.timezone),
     },
     tmux: {
@@ -294,7 +303,7 @@ export async function cmdChecklist(parts?: ProductionParts): Promise<number> {
       requirePrSession: false,
     },
     restart: {
-      statusPath: join(root, "state", "status.json"),
+      statusPath: join(stateDir, "status.json"),
       // Dry pass: the workers a restarted daemon would find (their leases).
       adoptExistingSessions: () => liveWorkerSessions(runDirOf(join(root, "state"))),
     },
