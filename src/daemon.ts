@@ -98,6 +98,7 @@ import {
   jobPath as postingJobPath,
   outboxProcesses,
   readPostingJob,
+  type DeferredPostingDeps,
   type PostingDeliveryAdapter,
   type PostingJob,
 } from "./posting-outbox.js";
@@ -599,12 +600,10 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
                 windowMs:
                   (cfg.daemon.posting_retry_window_min ?? DEFAULT_POSTING_RETRY_WINDOW_MIN) *
                   60_000,
-                deliver: (
-                  pr: number,
-                  payload: PostingJob["payload"],
-                  key: string,
-                  owed: () => boolean,
-                ) => deps.postingDelivery!.createDeferredReview!(pr, payload, key, owed),
+                // Every argument goes on as given: `owed` and the window's
+                // end (the gate's deadline for the POST) included.
+                deliver: (...args: Parameters<DeferredPostingDeps["deliver"]>) =>
+                  deps.postingDelivery!.createDeferredReview!(...args),
                 // A new push does not end the debt (the review posts at its
                 // original commit_id); a cancelled round — an operator's `u`
                 // — does.

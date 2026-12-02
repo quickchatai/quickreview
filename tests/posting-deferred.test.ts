@@ -148,7 +148,14 @@ describe("deferred review posting", () => {
     at(4);
     await worker().tick();
     expect(listReviewsFull).toHaveBeenCalledTimes(1);
-    expect(deliver).toHaveBeenCalledWith(12, jobFile().payload, key, expect.any(Function));
+    // The window's end (first failure + 60 min) goes on as the POST's deadline.
+    expect(deliver).toHaveBeenCalledWith(
+      12,
+      jobFile().payload,
+      key,
+      expect.any(Function),
+      t0 + 60 * MIN,
+    );
     expect(createReview).not.toHaveBeenCalled(); // never the open-ended route
     expect(readPostingReceipt(dir, 12, 1)).toMatchObject({
       status: "confirmed",

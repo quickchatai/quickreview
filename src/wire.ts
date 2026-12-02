@@ -162,7 +162,7 @@ import { SlackRouter } from "./slack/router.js";
 import { SlackSocketClient } from "./slack/socket.js";
 import type { SlackTransport } from "./slack/types.js";
 import { StateStore, type RoundRow } from "./state.js";
-import { deliverablePosting, withApprovalCiPrecheck } from "./posting-outbox.js";
+import { deliverablePosting, gatedPostingDelivery } from "./posting-outbox.js";
 import { readPostingReceipt } from "./posting-receipt.js";
 import type { RecheckOrder } from "./recheck.js";
 import {
@@ -992,52 +992,21 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
   // daemon log; the default console fallback covers any unwired gate.
   gate.setLog(log);
 
-  const approvalPrecheck = {
-    listChecks: (head: string) => adapter.listChecks(head),
-    enabled: cfg.guards.block_approve_on_red_ci,
-    noChecksIsRed: cfg.guards.no_checks_is_red,
-    log,
-  };
   const daemon = createDaemon({
     cfg,
     root,
     store,
     adapter,
     ...(parts.runHost ? { runHost: parts.runHost } : {}),
-    postingDelivery: {
-      // Every daemon delivery of an APPROVE carries the CI pre-check: CI
-      // that cannot be read holds the delivery (`pr-unreadable`, no POST,
-      // retried), so an approval is never posted over unknown CI. CI that
-      // the pre-check reads red is carried forward: the APPROVE goes to the
-      // gate with that state (`approvalCiWithheld`), and guard 4 withholds it
-      // without a second read there that fails open. The receipt says so
-      // (`delivered_by: daemon_retry`) and the verdict apply reads it as
-      // `approval_withheld`, so a red-CI approval never loops on a refusal.
-      // The outbox's `owed` is asked again right before the POST, after the
-      // pre-check's read: a round cancelled meanwhile is not posted for.
-      createReview: (pr, payload, owed) =>
-        withApprovalCiPrecheck(
-          { ...approvalPrecheck, ...(owed ? { owed } : {}) },
-          pr,
-          payload,
-          (asked, ci) =>
-            adapter.createReview(pr, asked, ci ? { approvalCiWithheld: ci } : undefined),
-        ),
-      listReviewsFull: (pr) => adapter.listReviewsFull(pr),
-      // The deferred-posting retry: through the gate, whose guards bind as
-      // on any review; only guard 5 is exempt, via `postingRetry`.
-      createDeferredReview: (pr, payload, postingKey, owed) =>
-        withApprovalCiPrecheck(
-          { ...approvalPrecheck, ...(owed ? { owed } : {}) },
-          pr,
-          payload,
-          (asked, ci) =>
-            adapter.createReview(pr, asked, {
-              postingRetry: postingKey,
-              ...(ci ? { approvalCiWithheld: ci } : {}),
-            }),
-        ),
-    },
+    // Every daemon delivery goes through the gated adapter, an APPROVE with
+    // the CI pre-check; a red-CI approval the gate withholds is confirmed as
+    // such (`delivered_by: daemon_retry`, `approval_withheld`), so it never
+    // loops on a refusal. The deferred retry is exempt from guard 5 alone.
+    postingDelivery: gatedPostingDelivery(adapter, {
+      enabled: cfg.guards.block_approve_on_red_ci,
+      noChecksIsRed: cfg.guards.no_checks_is_red,
+      log,
+    }),
     hooks: botHost,
     writeInbox,
     renderPrompt,

@@ -938,6 +938,72 @@ describe("post.review live", () => {
     });
   });
 
+  // GitHub asked for a wait with the failed POST (a rate limit, a 5xx with
+  // `Retry-After`): nothing is read during it. The deferred retry reads the
+  // marker first, once the wait is over.
+  // MUTATION: read the marker in handoff() whatever wait GitHub asked for — this fails.
+  it.each([429, 503])(
+    "a POST answered %s with a requested wait reads nothing from GitHub during that wait",
+    async (status) => {
+      await rig.server.stop();
+      rig.store.close();
+      rmSync(rig.root, { recursive: true, force: true });
+      const t = new Date("2026-10-14T10:00:00.000Z");
+      rig = await buildRig(false, clients, { now: () => t });
+      roundCommand();
+      rig.gh.failReviewPost = status;
+      rig.gh.failReviewRetryAfterS = 600;
+      const body = rig.write(`pr-${PR}-round-1-review.md`, "later");
+      const c = await rig.connect("c-round");
+      const out = await c.request<PostOutcome>(
+        "post.review",
+        { pr: PR, event: "COMMENT", body_file: body },
+        { pr: PR },
+      );
+      expect(out.status).toBe("deferred");
+      const posted = rig.gh.calls.findIndex((x) => x.method === "POST");
+      expect(posted).toBeGreaterThanOrEqual(0);
+      expect(rig.gh.calls.slice(posted + 1)).toEqual([]);
+      expect(out.lines.join("\n")).toMatch(/GitHub asked for a wait of 600 s/);
+      expect(out.lines.join("\n")).toMatch(/Do NOT post again/);
+      expect(receipt()).toMatchObject({
+        status: "deferred",
+        defer_reason: /marker read: not before GitHub's requested wait ends/,
+      });
+      expect(rig.journal.readJob(PR, 1)).toMatchObject({
+        status: "pending",
+        not_before: "2026-10-14T10:10:00.000Z",
+      });
+    },
+  );
+
+  // MUTATION: drop the retryAfterMs the pr-unreadable deferral hands the journal — this fails.
+  it("a gate whose PR read was rate-limited hands GitHub's wait to the deferred retry", async () => {
+    await rig.server.stop();
+    rig.store.close();
+    rmSync(rig.root, { recursive: true, force: true });
+    const t = new Date("2026-10-14T10:00:00.000Z");
+    rig = await buildRig(false, clients, { now: () => t });
+    roundCommand();
+    rig.gh.failPr = 429;
+    rig.gh.failPrRetryAfterS = 300;
+    const body = rig.write(`pr-${PR}-round-1-review.md`, "x");
+    const c = await rig.connect("c-round");
+    const out = await c.request<PostOutcome>(
+      "post.review",
+      { pr: PR, event: "COMMENT", body_file: body },
+      { pr: PR },
+    );
+    expect(out.status).toBe("deferred");
+    expect(rig.gh.posts()).toEqual([]);
+    expect(receipt()).toMatchObject({ status: "deferred", defer_reason: /^pr-unreadable/ });
+    expect(rig.journal.readJob(PR, 1)).toMatchObject({
+      status: "pending",
+      not_before: "2026-10-14T10:05:00.000Z",
+      next_attempt_at: "2026-10-14T10:05:00.000Z",
+    });
+  });
+
   // MUTATION: drop the `res.blocked === "pr-unreadable"` deferral in submit — this fails.
   it("a gate that cannot read the PR defers the post: nothing sent, the outbox owns it", async () => {
     rig.gh.failPr = 502;

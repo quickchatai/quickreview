@@ -16,7 +16,8 @@ a name no outbox reader picks up.
 `src/posting-outbox.ts` processes due obligations independently of reconcile,
 round dispatch and model sessions. `src/daemon.ts` ticks it on startup and every
 15 seconds; `src/wire.ts` supplies the existing `GitHubAdapter.createReview`
-route through `MutationGate`. No new mutation kind, guard exemption, session,
+route through `MutationGate` (`gatedPostingDelivery` in
+`src/posting-outbox.ts`). No new mutation kind, guard exemption, session,
 or GitHub write path exists. Every daemon delivery of an APPROVE carries a CI
 pre-check (`withApprovalCiPrecheck` in `src/posting-outbox.ts`): CI that cannot
 be read holds the delivery (`pr-unreadable`, no POST, retried after any wait
@@ -46,7 +47,11 @@ automatically promote old dry-run obligations to live ones.
   incident stays the operator's. An attempt held before any POST
   (`pr-unreadable`: the PR or the approval's CI could not be read) counts in
   the job's `unposted_attempts`, so the failure says a POST was attempted only
-  when one was. Only a job that sent no POST and left no receipt of any status
+  when one was. The reads between the outbox's own window check and the POST
+  (the approval's CI pre-check, the gate's guard reads) cannot carry a POST
+  past the window: its end goes to the gate as the intent's `deadlineMs`, and
+  the gate reads its clock again after the guards and refuses
+  (`deadline-passed`, nothing sent) once it has passed, which expires the job. Only a job that sent no POST and left no receipt of any status
   proves nothing posted, and that incident waits on the automatic retry ladder
   (`posting_exhausted_unposted`).
 - Rate limits respect `Retry-After` / rate-limit reset when the adapter can
@@ -94,7 +99,8 @@ retries, its cause is classified once (`classifyGitHubFailure`):
   withdrawn, and the message names the next step.
 
 A gate that refuses `pr-unreadable` (guard 3 could not read the PR) on a keyed
-round is deferred the same way. Refusals that end the round's posting
+round is deferred the same way, with the wait GitHub asked for on that read
+(the refusal's `blockedBy`) kept on the job as `not_before`. Refusals that end the round's posting
 (`pr-merged`, `pr-closed`, `head-drift`) withdraw the queued job, so no
 orphaned pending job keeps the round's posting proof waiting. A 4xx rejection
 of the POST itself is a known outcome: the receipt and the job are taken back
@@ -117,6 +123,11 @@ marker at the expected head (`guard_marker_review` in `scripts/guards.sh`):
   a message telling the session to finish its round normally; a second run of
   the script sees `deferred` and exits 0 without a POST. `approve-pr.sh` also
   skips its trigger cleanup (dispatch already consumed both triggers).
+- **GitHub asked for a wait** with the failure (a rate limit, `Retry-After` on
+  a 5xx) — nothing is read during it: the POST is handed to the daemon
+  without the marker read, the wait kept on the job as `not_before`, and the
+  deferred retry reads the marker first once the wait is over (`handoff` in
+  `src/postops.ts`).
 
 The daemon's outbox runs a deferred job on its own, bounded schedule, never on
 the open-ended path above. The schedule is a state.db row
@@ -138,7 +149,10 @@ the row before its first GitHub call (a crash never repeats one), then:
    and guard 4 withholds it on that state with no read of its own, posting the
    COMMENT. The confirmed receipt (`delivered_by: "daemon_retry"`) makes the
    verdict apply as a withheld approval. Dry-run suppresses it like anything
-   else.
+   else. The window's end goes with it as the intent's `deadlineMs`: a CI
+   pre-check or guard read that answers past it leaves the gate refusing
+   (`deadline-passed`, no POST), which exhausts the row like a due time past
+   the window.
 
 An attempt that sends no POST — a failed marker read, a delivery whose own
 reads could not read the PR or its CI (`pr-unreadable`), a rate-limited POST —

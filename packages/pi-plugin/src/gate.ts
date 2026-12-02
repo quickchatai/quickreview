@@ -158,6 +158,14 @@ export interface MutationIntent {
    * reads the APPROVE as asked. Admission confines it to a substantive
    * `create_review` (`approvalCiCheck`). It never enters the GitHub body. */
   readonly approvalCiWithheld?: Exclude<CiState, "green">;
+  /** The last moment (epoch ms, the gate's clock) this mutation may run: a
+   * caller's send window, such as the posting outbox's. The gate reads its
+   * clock at entry and again after the guards, whose own GitHub reads may
+   * run past it; past it, nothing executes and nothing is recorded
+   * (`DEADLINE_PASSED`). It can only refuse, never admit, and like every
+   * field outside GUARD_REWRITABLE_FIELDS a guard cannot drop or move it.
+   * Admission requires a finite number. It never enters the GitHub body. */
+  readonly deadlineMs?: number;
   /** Execute even in dry-run. Only `supersede_own_review` may set this: the
    * session-side posting leakage is accepted, so the cleanup of that leakage
    * must be real too. Noise-reducing only. */
@@ -176,6 +184,10 @@ export interface GateResult {
    * retries on GitHub's terms. Absent on every other refusal. */
   blockedBy?: GitHubFailure;
 }
+
+/** The gate's own refusal of an intent whose `deadlineMs` passed before it
+ * could run: nothing was executed and nothing was recorded. */
+export const DEADLINE_PASSED = "deadline-passed";
 
 export type MutationExecutor = (intent: MutationIntent) => Promise<unknown>;
 
@@ -374,6 +386,18 @@ function approvalCiCheck(intent: MutationIntent): void {
   }
 }
 
+/** See MutationIntent.deadlineMs: a finite epoch time, or it is refused. A
+ * deadline that is not one (NaN above all) would never pass, which is no
+ * deadline at all. */
+function deadlineCheck(intent: MutationIntent): void {
+  if (intent.deadlineMs === undefined) return;
+  if (typeof intent.deadlineMs !== "number" || !Number.isFinite(intent.deadlineMs)) {
+    throw new Error(
+      `gate: deadlineMs must be a finite epoch time in ms (${intent.kind}: ${JSON.stringify(intent.deadlineMs)})`,
+    );
+  }
+}
+
 /**
  * Admission: what the gate demands of ANY intent before it may execute or be
  * recorded. It runs on the entry `snapshot` of the caller's intent — never on
@@ -422,6 +446,7 @@ function admit(intent: MutationIntent, perform: GitPerformer | undefined): void 
   reviewPurposeCheck(intent);
   postingRetryCheck(intent);
   approvalCiCheck(intent);
+  deadlineCheck(intent);
 }
 
 let seq = 0;
@@ -464,6 +489,8 @@ export class MutationGate {
     // lands on the snapshot's copy, never the caller's.
     let intent: MutationIntent = snapshot(intentIn);
     admit(intent, perform);
+    // A deadline that has already passed: no guard reads GitHub for it.
+    if (this.pastDeadline(intent)) return this.refuseLate(intent);
     // Posting-time guards run BEFORE the dry-run branch: a mutation a guard
     // refuses is neither executed nor recorded, so the dry-run evidence shows
     // the same behaviour the live path would have had.
@@ -501,6 +528,10 @@ export class MutationGate {
       admit(post, perform);
       intent = post;
     }
+    // The clock again, after the guards' own reads, right before anything
+    // executes or is recorded: a read that answered past the deadline is
+    // never followed by the mutation.
+    if (this.pastDeadline(intent)) return this.refuseLate(intent);
     // The app-self-config class (see APP_SELF_CONFIG_KINDS): executes for real
     // even in dry-run (AGENTS.md invariant 6), and every execution is loud. The
     // intent's `note` names old and new URL, so the line does too.
@@ -538,5 +569,18 @@ export class MutationGate {
     const executed: GateResult = { executed: true, response };
     await this.guard?.after?.(intent, executed);
     return executed;
+  }
+
+  /** See MutationIntent.deadlineMs: read on the gate's own clock. */
+  private pastDeadline(intent: MutationIntent): boolean {
+    return intent.deadlineMs !== undefined && this.now().getTime() >= intent.deadlineMs;
+  }
+
+  /** The deadline passed: nothing executed and nothing recorded. The guard's
+   * `after` sees it as it sees a guard's refusal. */
+  private async refuseLate(intent: MutationIntent): Promise<GateResult> {
+    const late: GateResult = { executed: false, blocked: DEADLINE_PASSED };
+    await this.guard?.after?.(intent, late);
+    return late;
   }
 }

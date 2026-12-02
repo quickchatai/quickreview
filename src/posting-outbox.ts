@@ -20,7 +20,11 @@ import {
   classifyCi,
   type CheckSummary,
 } from "@quickchatai/pi-quickreview/src/cigate.js";
-import type { GateResult, MutationIntent } from "@quickchatai/pi-quickreview/src/gate.js";
+import {
+  DEADLINE_PASSED,
+  type GateResult,
+  type MutationIntent,
+} from "@quickchatai/pi-quickreview/src/gate.js";
 import {
   classifyGitHubFailure,
   type GitHubFailure,
@@ -103,11 +107,15 @@ function requestedWaitMs(result: DeliveryResult): number | undefined {
 export const NOT_OWED = "round-not-owed";
 export interface PostingDeliveryAdapter {
   /** `owed`, when given, is asked again right before the POST, after every
-   * read the delivery makes first; false answers `NOT_OWED`, nothing sent. */
+   * read the delivery makes first; false answers `NOT_OWED`, nothing sent.
+   * `deadlineMs`, when given, is the send window's end, carried to the gate
+   * (MutationIntent.deadlineMs): a POST whose reads — the CI pre-check, the
+   * gate's own guard reads — ran past it is not sent (`DEADLINE_PASSED`). */
   createReview(
     pr: number,
     payload: PostingJob["payload"],
     owed?: () => boolean,
+    deadlineMs?: number,
   ): Promise<DeliveryResult>;
   /** The deferred-posting retry's POST — the adapter's createReview
    * through the ONE gate with `postingRetry` set, so guard 5 lets it post at
@@ -118,6 +126,7 @@ export interface PostingDeliveryAdapter {
     payload: PostingJob["payload"],
     postingKey: string,
     owed?: () => boolean,
+    deadlineMs?: number,
   ): Promise<DeliveryResult>;
   listReviewsFull(pr: number): Promise<
     Array<{
@@ -356,6 +365,68 @@ export async function withApprovalCiPrecheck(
   return post(payload);
 }
 
+/** What the daemon's delivery route needs of the GitHub adapter: its gated
+ * review POST (`GitHubAdapter.createReview`, through the ONE gate), its
+ * checks read and its reviews read. */
+export interface GatedReviewPoster {
+  createReview(
+    pr: number,
+    payload: PostingJob["payload"],
+    options?: {
+      postingRetry?: string;
+      approvalCiWithheld?: MutationIntent["approvalCiWithheld"];
+      deadlineMs?: number;
+    },
+  ): Promise<GateResult>;
+  listChecks(head: string): Promise<readonly CheckSummary[]>;
+  listReviewsFull: PostingDeliveryAdapter["listReviewsFull"];
+}
+
+/**
+ * The daemon's delivery route over the gated adapter (src/wire.ts). Every
+ * delivery of an APPROVE carries the CI pre-check (`withApprovalCiPrecheck`):
+ * CI that cannot be read holds the delivery (`pr-unreadable`, no POST,
+ * retried), so an approval is never posted over unknown CI, and CI the
+ * pre-check reads red is carried to the gate with the approval
+ * (`approvalCiWithheld`), where guard 4 withholds it with no second read that
+ * could fail open. The outbox's `owed` is asked again right before the POST,
+ * after the pre-check's read: a round cancelled meanwhile is not posted for.
+ * The deferred retry's POST carries `postingRetry`, so guard 5 lets it post
+ * at its original commit_id and every other guard binds. The send window's
+ * end goes to the gate as the intent's deadline: the reads between the
+ * outbox's own window check and the POST cannot carry it past the window.
+ */
+export function gatedPostingDelivery(
+  adapter: GatedReviewPoster,
+  precheck: { enabled: boolean; noChecksIsRed?: boolean; log?: (msg: string) => void },
+): PostingDeliveryAdapter & Required<Pick<PostingDeliveryAdapter, "createDeferredReview">> {
+  const deliver = (
+    pr: number,
+    payload: PostingJob["payload"],
+    owed: (() => boolean) | undefined,
+    gated: { postingRetry?: string; deadlineMs?: number },
+  ): Promise<DeliveryResult> =>
+    withApprovalCiPrecheck(
+      {
+        listChecks: (head) => adapter.listChecks(head),
+        ...precheck,
+        ...(owed ? { owed } : {}),
+      },
+      pr,
+      payload,
+      (asked, ci) =>
+        adapter.createReview(pr, asked, { ...gated, ...(ci ? { approvalCiWithheld: ci } : {}) }),
+    );
+  const within = (deadlineMs: number | undefined) =>
+    deadlineMs !== undefined ? { deadlineMs } : {};
+  return {
+    createReview: (pr, payload, owed, deadlineMs) => deliver(pr, payload, owed, within(deadlineMs)),
+    createDeferredReview: (pr, payload, postingKey, owed, deadlineMs) =>
+      deliver(pr, payload, owed, { postingRetry: postingKey, ...within(deadlineMs) }),
+    listReviewsFull: (pr) => adapter.listReviewsFull(pr),
+  };
+}
+
 /** The deferred retry's window stretches to this many times
  * `posting_retry_window_min` while its attempts end with no POST sent: a
  * GitHub that cannot be read is not a posting that failed. A hard ceiling. */
@@ -375,12 +446,15 @@ export interface DeferredPostingDeps {
   windowMs: number;
   /** The POST: the adapter's createReview through the ONE MutationGate with
    * `postingRetry` set (guard 5 exempt, every other guard binding). `owed`
-   * is asked again right before it, after the delivery's own reads. */
+   * is asked again right before it, after the delivery's own reads, and
+   * `deadlineMs` (the retry window's end) goes to the gate, which sends
+   * nothing once it has passed (`DEADLINE_PASSED`). */
   deliver: (
     pr: number,
     payload: PostingJob["payload"],
     postingKey: string,
     owed: () => boolean,
+    deadlineMs: number,
   ) => Promise<DeliveryResult>;
   /** Does the round still owe this posting — running, same posting key? A
    * new push does NOT end the debt: the review posts at its original
@@ -754,8 +828,15 @@ export class PostingOutbox {
    * when its next attempt is due: a wait GitHub asked for that runs past the
    * window never stretches it. */
   private windowPassed(j: PostingJob): boolean {
+    const end = this.windowEnd(j);
+    return end !== undefined && this.now().getTime() >= end;
+  }
+  /** The ordinary delivery's window end for this job (epoch ms), undefined
+   * with no window: the same bound `windowPassed` reads, and the deadline the
+   * delivery's POST carries to the gate. */
+  private windowEnd(j: PostingJob): number | undefined {
     const windowMs = this.deps.deliveryWindowMs;
-    return windowMs !== undefined && this.now().getTime() - Date.parse(j.created_at) >= windowMs;
+    return windowMs === undefined ? undefined : Date.parse(j.created_at) + windowMs;
   }
   /** The bot's reviews at the job's head that carry its posting marker. */
   private markedReviews<T extends { user: string; commit_id: string; body: string }>(
@@ -1031,16 +1112,21 @@ export class PostingOutbox {
       }
       // (4) Through the ONE gate.
       try {
-        // The delivery's own reads (an approval's CI) come first: the round
-        // is asked again right before the POST.
+        // The delivery's own reads (an approval's CI, the gate's guard
+        // reads) come first: the round is asked again right before the POST,
+        // and the window's end goes to the gate as the POST's deadline.
         const result = await this.postFolding(j, (payload) =>
-          d.deliver(j.pr, payload, j.posting_key, () => d.owed(j)),
+          d.deliver(j.pr, payload, j.posting_key, () => d.owed(j), windowEnd),
         );
         if (result.blocked) {
           // `pr-unreadable`: the gate's PR read, or the approval's CI
           // pre-check, could not read GitHub. No POST was sent.
           if (result.blocked === "pr-unreadable")
             unsent(`posting guard: ${result.blocked}`, { retryAfterMs: requestedWaitMs(result) });
+          else if (result.blocked === DEADLINE_PASSED)
+            exhaust(
+              "the retry window passed during the delivery's own reads (no POST past the window)",
+            );
           else if (result.blocked === NOT_OWED) abandon();
           else exhaust(`posting guard refused at retry time: ${result.blocked}`);
           return true;
@@ -1233,10 +1319,12 @@ export class PostingOutbox {
         ...(this.deps.personMode ? { person_mode: true as const } : {}),
       } satisfies PostingReceipt);
       try {
-        // The delivery's own reads (an approval's CI) come first: the round
-        // is asked again right before the POST.
+        // The delivery's own reads (an approval's CI, the gate's guard
+        // reads) come first: the round is asked again right before the POST,
+        // and the window's end goes to the gate as the POST's deadline.
+        const deadline = this.windowEnd(j);
         const result = await this.postFolding(j, (payload) =>
-          this.deps.adapter.createReview(j.pr, payload, () => this.deps.current(j)),
+          this.deps.adapter.createReview(j.pr, payload, () => this.deps.current(j), deadline),
         );
         if (result.blocked) {
           delete j.attempted_at;
@@ -1246,7 +1334,10 @@ export class PostingOutbox {
           // not be read: retried, inside the delivery window.
           if (result.blocked === "pr-unreadable")
             this.schedule(path, j, result.blocked, 0, { retryAfterMs: requestedWaitMs(result) });
-          else if (result.blocked === NOT_OWED)
+          else if (result.blocked === DEADLINE_PASSED) {
+            const last = "the delivery window passed during the delivery's own reads; no POST sent";
+            if (!this.deliveryExpired(path, j, last)) this.schedule(path, j, last);
+          } else if (result.blocked === NOT_OWED)
             this.fail(path, j, "round superseded, head moved, or PR closed");
           else this.fail(path, j, `posting guard: ${result.blocked}`);
           return;
