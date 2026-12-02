@@ -266,6 +266,15 @@ export function mountSpec(m: ScanMount): string {
   ].join(",");
 }
 
+/** The reviewed checkout a launch mounts and the doctor checks: the
+ * configured path, absolute. `--mount` reads a source that is not absolute
+ * as a volume name (`mountSpec`), so a relative path the host found would
+ * reach the container as a volume docker makes by that name, not as the
+ * checkout; it is resolved where the host looked for it, the cwd. */
+function hostCheckout(configured: string): string {
+  return resolve(configured.trim());
+}
+
 /** A path `--mount` cannot take, or null. */
 function commaProblem(paths: readonly string[]): string | null {
   const bad = paths.find((p) => p.includes(","));
@@ -747,11 +756,11 @@ export function dockerDetach<R = unknown>(
   const pollMs = deps.pollMs ?? STARTED_POLL_MS;
   const refuse = (...errors: string[]): StartOutcome<R> => ({ ok: false, errors });
   return async (argv) => {
-    const repo = deps.reviewedRepo.trim();
-    if (repo === "")
+    if (deps.reviewedRepo.trim() === "")
       return refuse(
         "no reviewed repo is set — set [companion] reviewed_repo_dir (or QCR_REVIEWED_REPO) to the checkout to scan",
       );
+    const repo = hostCheckout(deps.reviewedRepo);
     // `docker run` would invent an empty directory for a missing source,
     // and a scan of an empty tree reads as a clean repo.
     if (!existsSync(repo))
@@ -798,8 +807,9 @@ export function dockerDetach<R = unknown>(
     const log = prepareDriverLog(home, deps.logMax);
     if (!log.ok) return refuse(log.error);
     const profiles = join(configHome(deps.env), PROFILES_DIR);
+    // Absolute, as every bind source must be (`mountSpec`).
     const adjacentDir = (deps.env.QCR_CONFIG ?? "").trim()
-      ? join(dirname(source), PROFILES_DIR)
+      ? resolve(dirname(source), PROFILES_DIR)
       : "";
     const adjacentProfiles =
       adjacentDir !== "" && adjacentDir !== profiles && existsSync(adjacentDir) ? adjacentDir : "";
@@ -1126,7 +1136,7 @@ export async function scanDoctor(d: DoctorDeps): Promise<DoctorReport> {
     ok: checks.every((c) => c.ok),
     sandbox: d.sandbox.sandbox,
     ...(d.note ? { note: d.note } : {}),
-    reviewed_repo: d.reviewedRepo,
+    reviewed_repo: d.reviewedRepo.trim() === "" ? d.reviewedRepo : hostCheckout(d.reviewedRepo),
     checks,
   };
 }
@@ -1236,10 +1246,10 @@ async function pihomeCheck(
 }
 
 function repoCheck(d: DoctorDeps): DoctorCheck {
-  const repo = d.reviewedRepo.trim();
   const fix = "set [companion] reviewed_repo_dir (or QCR_REVIEWED_REPO) to the checkout to scan";
-  if (repo === "")
+  if (d.reviewedRepo.trim() === "")
     return { check: "reviewed_repo", ok: false, detail: "no reviewed repo is set", fix };
+  const repo = hostCheckout(d.reviewedRepo);
   if (!existsSync(repo))
     return { check: "reviewed_repo", ok: false, detail: `no checkout at ${repo}`, fix };
   const git = (d.gitDirs ?? hostGitDirs)(repo);

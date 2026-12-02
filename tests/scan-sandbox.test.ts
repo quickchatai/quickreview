@@ -21,7 +21,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
@@ -1501,6 +1501,29 @@ describe("the sandboxed launch", () => {
     expect(calls.at(-1)).toEqual(["rm", "-f", "qcr-scan-default-tok1"]);
   });
 
+  // `--mount` reads a source that is not absolute as a volume name: a
+  // relative checkout the host found must reach the container as a bind of
+  // that same checkout, never a volume docker invents by that name.
+  // MUTATION: take `deps.reviewedRepo.trim()` as given in dockerDetach — this fails.
+  it("binds a relative checkout path as the absolute checkout it names", async () => {
+    const asked: string[] = [];
+    const repo = join(dir, "app");
+    const rel = relative(process.cwd(), repo);
+    const { calls, detach } = setup([stamped("s1"), (a) => (a[0] === "run" ? OK : undefined)], {
+      reviewedRepo: rel,
+      gitDirs: (r) => {
+        asked.push(r);
+        return { ok: true, mounts: [] };
+      },
+      timeoutMs: 1_000,
+    });
+    await detach(["start", "--key", "K"]);
+    const run = calls.find(isDriverRun)!;
+    expect(run).toContain(`type=bind,src=${repo},dst=/reviewed-repo,readonly`);
+    expect(run.some((a) => a.startsWith("type=volume,src=") && a.includes(rel))).toBe(false);
+    expect(asked).toEqual([repo]);
+  });
+
   it("refuses a host path docker's --mount cannot spell", async () => {
     const repo = join(dir, "a,b");
     mkdirSync(repo, { recursive: true });
@@ -1945,6 +1968,27 @@ describe("qcr scan doctor", () => {
       ["unit_cut", true],
     ]);
     expect(r.checks[1]!.detail).toMatch(/not checked/);
+  });
+
+  // The doctor checks, and names, the checkout a launch would mount.
+  // MUTATION: take `d.reviewedRepo.trim()` as given in repoCheck — this fails.
+  it("checks a relative checkout path as the absolute checkout it names", async () => {
+    const asked: string[] = [];
+    const repo = join(dir, "app");
+    mkdirSync(repo, { recursive: true });
+    const r = await doctor(all, {
+      reviewedRepo: relative(process.cwd(), repo),
+      gitDirs: (p) => {
+        asked.push(p);
+        return { ok: true, mounts: [] };
+      },
+    }).report;
+    expect(asked).toEqual([repo]);
+    expect(r.reviewed_repo).toBe(repo);
+    expect(r.checks.find((c) => c.check === "reviewed_repo")).toMatchObject({
+      ok: true,
+      detail: repo,
+    });
   });
 
   it("no reviewed repo, a repo git cannot read, and no saved cut each fail with their fix", async () => {
