@@ -107,7 +107,7 @@ the PRS header says what to do: select a pull request, then `R`.
 | key | does |
 | --- | --- |
 | `R` | review the selected PR now — any open PR of the repo, tracked or not: the daemon queues one round (the `review-now` operator command, as `qcr review-now <n>`), and in dry-run nothing is posted |
-| `⏎` / `a` | focus the selected PR's pane (embedded below the list; Ctrl-q back); while an alert in the top bar owns `⏎`, `⏎` opens the companion instead and its button says `⏎ companion` |
+| `⏎` / `a` | focus the selected PR's pane (embedded below the list; Ctrl-q back); while an alert in the top bar owns `⏎`, `⏎` opens the companion instead and its button says `⏎ companion`. `Esc` acknowledges the alert and gives `⏎` back, in one press on every tab — a tab's own `Esc` still acts in the same press |
 | `[` / `]` | transcript viewer only: previous / next stream of the shown round — the main session, then each lens (a click on a started lens row of the progress panel picks that run of the lens, while the viewer shows the panel's round) |
 | `<` / `>` | transcript viewer only: an earlier / later round; the newest round is followed |
 | `m` | quick-message the selected PR's session |
@@ -285,7 +285,7 @@ companion is down shows as interrupted, never as "no scan".
 | `P` | swap the right pane to the stage 2 plan: rows, their cost, the kept total that is the hard stop, the budget — a deep proposal's title splits the companion's rows from the floor's (`floor-<n>`, each with its `deep floor: <lens> over <unit>` reason) |
 | `⏎` | in the plan: approve — the companion starts exactly the kept rows, stopped hard at their total. While an alert in the top bar owns `⏎` (on every tab, as on the board), `⏎` opens the companion instead and the button says `⏎ companion` |
 | ` ` | in the plan (space): toggle the selected row off / on |
-| `Esc` | in the plan: back to the findings |
+| `Esc` | in the plan: back to the findings — and, in the same press, acknowledges a live alert |
 | `x` | stop the running scan — in-flight cases abort, the ledger resumes the rest |
 | `D` | ask the companion for a delta re-scan — it shows what changed and the price, and starts it on your word |
 

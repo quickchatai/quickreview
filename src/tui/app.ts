@@ -1580,6 +1580,11 @@ export class App {
       this.openCompanion();
       return;
     }
+    // Esc acknowledges a live alert from wherever you are, in one press —
+    // before a tab's own Esc (the scan plan's "back") can take the key. The
+    // key still goes on: the tab's Esc acts too, as the board's closes the
+    // events overlay in the same press.
+    if (key.kind === "escape" && this.view.alertFocus) this.view.alertFocus = false;
     // `\` is plain text for pi like any other unclaimed printable: the column
     // is always at its full width and the layout never changes shape.
     // The installed surface gets first crack at every key — including the
