@@ -8,6 +8,13 @@
 // before the sweep prompt goes in, fingerprint it again once the sweep has had
 // its window, and raise an anomaly on any difference.
 //
+// The window is the curator's, so it does not run while the sweep still waits
+// in the companion inbox (`sweepPending`: the TUI is closed, nobody has the
+// prompt): its length counts from the poll that finds the sweep taken. Judged
+// on idle time alone, "unchanged across the sweep" would be said of a sweep
+// that had not run yet. The window stays open meanwhile, and with it the EOD
+// timer's `sweepInFlight`, so a later day waits behind this one.
+//
 // Three properties are structural here, not conventions:
 //
 //   * THE WATCHDOG NEVER DELAYS OR BLOCKS THE SWEEP. `wrapInject` issues the
@@ -306,6 +313,12 @@ export interface EodPinWatchDeps {
    * which closes the window early. Omitted ⇒ the window always runs its full
    * length. */
   digestReady?: ((date: string) => boolean) | undefined;
+  /** True while the sweep of `date` still waits in the companion inbox —
+   * written, not yet taken by the TUI's pull (`CompanionInbox.eodPending`).
+   * The window's length counts from the first poll that finds it taken. A
+   * throwing check counts as taken, so the window timer runs. Omitted ⇒
+   * taken the moment it was written. */
+  sweepPending?: ((date: string) => boolean) | undefined;
   windowMin?: number | undefined;
   pollMs?: number | undefined;
   readTimeoutMs?: number | undefined;
@@ -346,6 +359,11 @@ interface OpenWindow {
   /** The digest for this date was ALREADY on disk when the window opened, so
    * its presence says nothing about THIS sweep and cannot close the window. */
   digestPreexisting: boolean;
+  /** When the sweep was seen taken from the companion inbox: the window's
+   * length counts from here. Null while it still waits. */
+  taken: number | null;
+  /** The "still waiting" line has been logged for this window. */
+  waitSaid: boolean;
   timer: TimerHandle | null;
 }
 
@@ -479,11 +497,34 @@ export function startEodPinWatch(deps: EodPinWatchDeps): EodPinWatch {
       close(w, "digest");
       return;
     }
-    if (now().getTime() - w.opened >= windowMs) {
+    const t = now().getTime();
+    if (w.taken === null && !stillWaiting(w)) {
+      w.taken = t;
+      log(`eod pin watch: the ${w.date} sweep left the companion inbox — its window runs from now`);
+    }
+    if (w.taken !== null && t - w.taken >= windowMs) {
       close(w, "window");
       return;
     }
+    if (w.taken === null && !w.waitSaid && t - w.opened >= windowMs) {
+      w.waitSaid = true;
+      log(
+        `eod pin watch: the ${w.date} sweep is still waiting in the companion inbox ${Math.round((t - w.opened) / 60_000)} min after it was written — its window stays open until the companion takes it`,
+      );
+    }
     w.timer = setT(() => poll(w), pollMs);
+  };
+
+  /** The sweep still waits in the companion inbox. A throwing check counts as
+   * taken: the window timer runs, as it would with no check at all. */
+  const stillWaiting = (w: OpenWindow): boolean => {
+    if (!deps.sweepPending) return false;
+    try {
+      return deps.sweepPending(w.date) === true;
+    } catch (err) {
+      log("eod pin watch: inbox check failed — falling back to the window timer", err);
+      return false;
+    }
   };
 
   const open = (forDate?: string): void => {
@@ -516,14 +557,18 @@ export function startEodPinWatch(deps: EodPinWatchDeps): EodPinWatch {
       // "before" snapshot and go unseen.
       before: readSnapshot(),
       digestPreexisting,
+      // With an inbox check, the sweep is taken when a poll sees it gone (it
+      // is not even written yet: the inject runs after this).
+      taken: deps.sweepPending ? null : at.getTime(),
+      waitSaid: false,
       timer: null,
     };
     win = w;
-    if (windowMs === 0) {
+    if (windowMs === 0 && w.taken !== null) {
       close(w, "window");
       return;
     }
-    w.timer = setT(() => poll(w), Math.min(pollMs, windowMs));
+    w.timer = setT(() => poll(w), windowMs === 0 ? pollMs : Math.min(pollMs, windowMs));
   };
 
   return {

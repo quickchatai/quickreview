@@ -390,6 +390,48 @@ describe("every source writes exactly one item", () => {
     store.close();
   });
 
+  // MUTATION: drop `sweepPending` from the pin watch in wire.ts, or have
+  // `eodPending` answer false (src/companioninbox.ts) — the window closes
+  // while the sweep still sits in the inbox, and this fails.
+  it("the pinned-area watch: a sweep still in the inbox is not judged; its window runs from the TUI's ack", async () => {
+    const pin: PinnedEntryView = { id: "b1", ts: "2026-08-20 09:00:00", block: 0, hash: "h1" };
+    let wall = new Date("2026-08-20T16:00:00Z");
+    const timers: Array<() => void> = [];
+    const said: string[] = [];
+    let reads = 0;
+    const watch = startEodPinWatch({
+      readPinned: async () => (reads++, [pin]),
+      logAnomaly: () => {},
+      timeZone: "Europe/Warsaw",
+      windowMin: 90,
+      now: () => wall,
+      setTimer: (cb) => (timers.push(cb), timers.length),
+      clearTimer: () => {},
+      sweepPending: (date) => inbox.eodPending(date),
+      log: (m) => void said.push(m),
+    });
+    const later = (ms: number): void => {
+      wall = new Date(wall.getTime() + ms);
+      for (const cb of timers.splice(0)) cb();
+    };
+    await watch.wrapInject(inbox.eodWriter())("sweep", "2026-08-20");
+    expect(inbox.eodPending("2026-08-20")).toBe(true);
+    later(3 * 60 * 60_000);
+    await watch.settled();
+    expect(watch.isOpen()).toBe(true);
+    expect(reads).toBe(1);
+    // The TUI's pull acks it: the curator has it from here.
+    expect(inbox.ack("eod-2026-08-20")).toBe(true);
+    expect(inbox.eodPending("2026-08-20")).toBe(false);
+    later(60_000);
+    later(91 * 60_000);
+    await watch.settled();
+    expect(watch.isOpen()).toBe(false);
+    expect(reads).toBe(2);
+    expect(said.some((l) => l.includes("unchanged across the 2026-08-20 sweep"))).toBe(true);
+    watch.stop();
+  });
+
   it("writes only inbox files: no other directory under inject/ appears", async () => {
     const { store, policy } = wireSink();
     store.logAnomaly("overdue", 7, 1, "deadline blown", "ANOMALY (overdue) — #7");

@@ -92,6 +92,11 @@ export function inboxClassForAnomaly(kind: string): InboxClass {
   return LOGIN_KINDS.has(kind) ? "login" : "anomaly";
 }
 
+/** The one item a day's EOD sweep is. */
+function eodItemId(date: string): string {
+  return `eod-${date}`;
+}
+
 function defaultId(cls: InboxClass, text: string): string {
   return `${cls}-${createHash("sha256").update(`${cls}\n${text}`).digest("hex").slice(0, 16)}`;
 }
@@ -178,8 +183,15 @@ export class CompanionInbox {
   eodWriter(): (message: string, date?: string) => Promise<void> {
     return async (message, date) => {
       if (date === undefined) throw new Error("the EOD sweep needs its date to name its item");
-      this.add("eod", message, { id: `eod-${date}` });
+      this.add("eod", message, { id: eodItemId(date) });
     };
+  }
+
+  /** The sweep of `date` is still waiting for the companion: written, and not
+   * yet acked by the TUI's pull — so nobody has started curating it. The pin
+   * watch holds its window on this (src/eodpinwatch.ts `sweepPending`). */
+  eodPending(date: string): boolean {
+    return this.read(eodItemId(date)) !== null;
   }
 
   /** The heartbeat's seam: class `heartbeat`, id `heartbeat-<date>`. */

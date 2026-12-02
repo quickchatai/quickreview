@@ -1967,6 +1967,9 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
                 d.store.logAnomaly(kind, pr, reason, detail, injectMessage),
               timeZone: cfg.eod.timezone,
               digestReady: (date) => digestWritten(date, join(root, "digest")),
+              // The window is the curator's: it does not run while the sweep
+              // still waits in the companion inbox for the TUI to take it.
+              sweepPending: (date) => inbox.eodPending(date),
               windowMin: cfg.eod.pinned_watchdog_window_min,
               log,
             })
@@ -2011,9 +2014,10 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
         // state.db and fires once the drain lifts, across a restart too.
         shouldHold: () => d.store.drainState().draining,
         // One sweep at a time: while the pinned-area watch window of the
-        // last sweep is open, the next day (a deferred one above all — they
-        // queue back to back after a drain) waits behind it, so each window
-        // judges its own day's work under its own date.
+        // last sweep is open — that sweep still waiting in the companion inbox
+        // included — the next day (a deferred one above all — they queue back
+        // to back after a drain) waits behind it, so each window judges its
+        // own day's work under its own date.
         sweepInFlight: () => pinWatch?.isOpen() === true,
         deferred: {
           load: () => d.store.eodDeferredDates(),
