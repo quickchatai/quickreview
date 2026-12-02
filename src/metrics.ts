@@ -234,23 +234,18 @@ export interface ParsedEvent extends EventRow {
 const METRIC_EVENT_KINDS = ["pr_transition", "verdict_applied", "head_push", "pr_closed"] as const;
 
 /** The metric events, parsed: every PR's, or `pr`'s alone — selected in the
- * query (`events_kind_pr` covers it), so a one-PR read never materializes or
- * parses another PR's rows. */
+ * query, on the `events_kind_pr` index's own columns, so a one-PR read never
+ * materializes or parses another PR's rows. One statement for both, so the
+ * kinds it reads are read at one site (tests/fences-archive-events.test.ts). */
 function readEvents(store: StateStore, pr?: number): ParsedEvent[] {
-  const kinds = METRIC_EVENT_KINDS.map(() => "?").join(",");
-  const rows = (
-    pr === undefined
-      ? store.db
-          .prepare(
-            `SELECT id, ts, kind, pr, payload FROM events WHERE kind IN (${kinds}) ORDER BY id`,
-          )
-          .all(...METRIC_EVENT_KINDS)
-      : store.db
-          .prepare(
-            `SELECT id, ts, kind, pr, payload FROM events WHERE kind IN (${kinds}) AND pr = ? ORDER BY id`,
-          )
-          .all(...METRIC_EVENT_KINDS, pr)
-  ) as EventRow[];
+  const only = pr ?? null;
+  const rows = store.db
+    .prepare(
+      `SELECT id, ts, kind, pr, payload FROM events
+        WHERE kind IN (${METRIC_EVENT_KINDS.map(() => "?").join(",")}) AND (? IS NULL OR pr = ?)
+        ORDER BY id`,
+    )
+    .all(...METRIC_EVENT_KINDS, only, only) as EventRow[];
   return rows.map((r) => {
     let data: Record<string, unknown> = {};
     if (r.payload) {
