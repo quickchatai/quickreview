@@ -56,7 +56,7 @@ import type {
   ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { agentDirSettings } from "../src/engine/agentdir.js";
-import { borrowedCredentials } from "../src/engine/auth.js";
+import { LENS_LOGIN_WINDOW_MS, borrowedCredentials } from "../src/engine/auth.js";
 import { LENS_LEDGER_FILE, LENS_SESSIONS_DIR } from "../src/engine/openable.js";
 import { resolvePassDeadlineMs } from "../src/engine/lens/deadline.js";
 import {
@@ -133,10 +133,6 @@ export function stateLeafTools(
       ? [createStateExplore({ cwd, path, ...(worktree ? { worktree } : {}) })]
       : [];
 }
-
-/** How long a lens session has before its login must not expire: the
- * longest a round runs. */
-const LOGIN_WINDOW_MS = 90 * 60_000;
 
 /** The names a pass's bash takes from the pi's env beside the host defaults:
  * the git config-scope pins the pi itself runs under. */
@@ -367,7 +363,7 @@ async function interactiveHost(
 ): Promise<PiHost> {
   const borrowed = borrowedCredentials({
     srcDir: agentDir,
-    needMs: LOGIN_WINDOW_MS,
+    needMs: LENS_LOGIN_WINDOW_MS,
     owner: false,
   });
   const hostRoute = lensHostRoute(route, borrowed.skipped);

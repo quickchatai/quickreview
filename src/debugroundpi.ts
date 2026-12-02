@@ -53,6 +53,7 @@ import {
 import { planLaunch } from "@quickchatai/pi-quickreview/src/engine/lens/launch-plan.js";
 import { engineLensSection } from "@quickchatai/pi-quickreview/src/engine/lens/section.js";
 import { CONTEXT_PACK_FILE } from "@quickchatai/pi-quickreview/src/contextpack.js";
+import { LENS_LOGIN_WINDOW_MS } from "@quickchatai/pi-quickreview/src/engine/auth.js";
 import { verifiedPayload } from "./session-command-payload.js";
 import { DEBUG_START_MESSAGE } from "./engine/debugpi.js";
 import { DEBUG_STATUS_NAME, debugSession, type DebugRoundSpec } from "./debuground.js";
@@ -135,13 +136,23 @@ export function debugRoundOrder(spec: DebugRoundSpec, path = process.env["PATH"]
 
 /** Prepare the pi's own agent dir: the blanked login copy and models/settings (the
  * takeover's borrow), the built lens agents linked, the order file, and the lens
- * dir. Returns the order file. Nothing is written to the owner's dir. */
+ * dir. Returns the order file. Nothing is written to the owner's dir.
+ *
+ * The login must last the longer of the lease's idle window and a round's lens
+ * passes: the passes borrow the same copy for a whole round
+ * (`LENS_LOGIN_WINDOW_MS`) and leave out a login shorter than that, so admitting
+ * one on the idle window alone would start a round whose lenses have no
+ * credential. */
 export function prepareDebugAgent(
   spec: DebugRoundSpec,
   now?: () => number,
   keyed = false,
 ): { orderFile: string } {
-  prepareBorrowedAgent(spec, now, keyed);
+  prepareBorrowedAgent(
+    { ...spec, idle_ms: Math.max(spec.idle_ms, LENS_LOGIN_WINDOW_MS) },
+    now,
+    keyed,
+  );
   // The lens passes read the built agents from the pi's agent dir.
   const agents = join(spec.agent_dir, "agents");
   const link = join(spec.borrow_dir, "agents");

@@ -206,6 +206,29 @@ describe("the debug pi's login is a refresh-blanked borrowed copy", () => {
     expect(lines.join("\n")).toMatch(/expires at/);
   });
 
+  // The round's lens passes borrow the same copy for a whole round
+  // (LENS_LOGIN_WINDOW_MS, packages/pi-plugin/extensions/lens.ts) and leave out
+  // a login shorter than that: a login that outlasts the lease's idle window but
+  // not a round would start a main session whose lenses have no credential.
+  // MUTATION: admit the pane's login on `spec.idle_ms` alone in
+  // prepareDebugAgent (src/debugroundpi.ts) — the pi starts and this fails.
+  it("is refused, with no pi, when the token outlasts the idle window but not a round's lens passes", async () => {
+    ownerAgent(60 * 60_000);
+    const lines: string[] = [];
+    let ran = false;
+    const code = await runDebugRoundPane(specFile(), {
+      env: { PATH: "/usr/bin" },
+      log: (l) => lines.push(l),
+      run: async () => {
+        ran = true;
+        return 0;
+      },
+    });
+    expect(code).toBe(3);
+    expect(ran).toBe(false);
+    expect(lines.join("\n")).toMatch(/expires at/);
+  });
+
   // MUTATION: call prepareDebugAgent without `keyed`, or debugRoundEnv without
   // the model env, in runDebugRoundPane - the pane dies at the login copy, or
   // its pi holds no key; this fails.
