@@ -138,7 +138,11 @@ read the run on the state volume; since the image cannot see docker, the wrapper
 lists the review containers that are up in `QCR_LIVE_REVIEWS` (for `start`,
 `status`, `stop` and `live`), and a run is alive while its container is listed
 (a run claimed less than 30 s ago is taken to be starting). A run whose container
-is gone without a result is `failed`.
+is gone without a result is `failed`. The list is taken once, when the call
+starts, so a call that keeps polling (`status --wait`, `live --follow`) cannot
+see a container go: it holds a run as going only while the run's driver keeps
+writing its heartbeat on the state volume, and gives up after a minute without
+one (`status --wait` exits 3), for a fresh call with a fresh list to ask again.
 
 `qcr review stop [RUN_ID]` has the image mark the run stopped and free its
 target, then `docker stop -t <grace>` and `docker kill`: the driver gets the grace

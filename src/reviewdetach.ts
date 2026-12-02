@@ -6,7 +6,8 @@
 // reports progress and, when the run is over, the findings JSON the review
 // printed; `stop` cancels. Exit codes match `qcr scan`: 0 done, 1 refused
 // (failed, stopped, no such run, a target already under review), 2 usage,
-// 3 `status --wait` gave up at its `--timeout`.
+// 3 `status --wait` gave up: at its `--timeout`, or when it lost sight of a
+// container run (`CONTAINER_BEAT_STALE_MS`).
 //
 // The registry lives under `home`: `runs/<id>/` holds run.json (what was
 // asked), output.jsonl (what the review printed), exit.json (written by the
@@ -144,6 +145,23 @@ const POLL_MS = 2000;
 /** The wrapper starts a run's container after the call that claimed the run
  * returns; until then the run is claimed and its container is not up. */
 export const CONTAINER_START_GRACE_MS = 30_000;
+
+/** The wrapper lists the review containers that are up once, when it starts a
+ * call (QCR_LIVE_REVIEWS): a call that keeps polling (`status --wait`,
+ * `qcr live --follow`) cannot see a container go after that. The driver's
+ * heartbeat, on the run's own volume, is what it can see: a container run
+ * whose beat has not advanced for this long since the poll began is no
+ * longer known to be going. The beat is written every 2 s; the margin is for
+ * a driver busy in a synchronous step. */
+export const CONTAINER_BEAT_STALE_MS = 60_000;
+
+/** Whether a poll begun at `since` has lost sight of a container run: its
+ * driver has written no heartbeat for `CONTAINER_BEAT_STALE_MS` (counted from
+ * no earlier than `since`, when the call's listing was fresh). */
+export function containerBeatStale(runDir: string, since: number, now: number): boolean {
+  const beat = readBeat(join(runDir, HEARTBEAT_FILE));
+  return now - Math.max(since, beat?.at ?? 0) > CONTAINER_BEAT_STALE_MS;
+}
 
 /** The names of the review containers that are up, as the wrapper lists them
  * (space or newline separated) in QCR_LIVE_REVIEWS; null when it did not. */
@@ -532,6 +550,18 @@ export async function runDetachedVerb(
     if (timeout !== undefined && deps.now() - t0 >= timeout * 1000) {
       const v = view(cur, deps.now());
       return emit(3, `${text(v)}\nstill running after ${timeout}s`, { ...v, timed_out: true });
+    }
+    // A container run's listing is as old as this call: once its driver has
+    // stopped beating, the wait cannot tell a container that is gone from one
+    // that is busy, and gives up for a fresh call, with a fresh list, to ask.
+    if (cur.run.container !== undefined && containerBeatStale(cur.dir, t0, deps.now())) {
+      const v = view(cur, deps.now());
+      return emit(
+        3,
+        `${text(v)}\nstopped waiting: its driver has written no heartbeat for ${CONTAINER_BEAT_STALE_MS / 1000}s, ` +
+          `and this call cannot see whether its container is still up; \`qcr review status ${cur.run.run_id}\` asks again`,
+        { ...v, timed_out: true },
+      );
     }
     await deps.sleep(POLL_MS);
     cur = observe(deps.home, cur.run.run_id, deps) ?? cur;

@@ -28,6 +28,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  CONTAINER_BEAT_STALE_MS,
   CONTAINER_START_GRACE_MS,
   liveContainersFromEnv,
   readContainerRun,
@@ -93,6 +94,13 @@ function harness(known = true): Harness {
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const json = (h: Harness): Record<string, any> => JSON.parse(h.lines[h.lines.length - 1]!);
+
+/** The driver's heartbeat in a run's directory, as written at `at`. */
+const writeBeat = (dir: string, at: number): void =>
+  writeFileSync(
+    join(dir, HEARTBEAT_FILE),
+    JSON.stringify({ seq: 1, at, pid: 1, deadline_at: null, pgids: [] }),
+  );
 
 describe("a run that is a container", () => {
   it("start records the container and no pid, starts no watchdog, and is running while it is listed", async () => {
@@ -160,6 +168,53 @@ describe("a run that is a container", () => {
     h.lines.length = 0;
     expect(await runDetachedVerb("status", [], true, h.deps)).toBe(0);
     expect(json(h).state).toBe("running");
+  });
+
+  // The wrapper lists the containers once, when it starts a call
+  // (QCR_LIVE_REVIEWS): a wait that polls past that moment keeps reading the
+  // same list and cannot see the container go. What it can see is the
+  // driver's heartbeat on the run's volume. Once that stops, the wait can no
+  // longer tell, and ends as a wait that gave up (exit 3), for a fresh call
+  // with a fresh listing to ask again.
+  // MUTATION: drop the heartbeat check from the status --wait loop — the wait
+  // polls the stale listing to its --timeout and this fails.
+  it("status --wait stops trusting the call's listing once the driver's heartbeat stops", async () => {
+    const h = harness();
+    await runDetachedVerb("start", [], true, h.deps);
+    const dir = join(h.home, "runs", "run1");
+    // listed when the call started, and the list is never taken again
+    h.live.add("qcr-review-run1");
+    writeBeat(dir, h.clock.t);
+    const t0 = h.clock.t;
+    h.lines.length = 0;
+    expect(await runDetachedVerb("status", ["--wait", "--timeout", "3600"], true, h.deps)).toBe(3);
+    expect(h.clock.t - t0).toBeGreaterThan(CONTAINER_BEAT_STALE_MS);
+    expect(h.clock.t - t0).toBeLessThan(CONTAINER_BEAT_STALE_MS + 10_000);
+    expect(json(h)).toMatchObject({ run_id: "run1", state: "running", timed_out: true });
+
+    h.lines.length = 0;
+    await runDetachedVerb("status", ["--wait", "--timeout", "3600"], false, h.deps);
+    expect(h.lines.join("\n")).toMatch(/no heartbeat for \d+s.*qcr review status run1/s);
+  });
+
+  it("status --wait follows a driver that keeps beating to its end", async () => {
+    const h = harness();
+    await runDetachedVerb("start", [], true, h.deps);
+    const dir = join(h.home, "runs", "run1");
+    h.live.add("qcr-review-run1");
+    const t0 = h.clock.t;
+    writeBeat(dir, t0);
+    h.deps.sleep = async (ms) => {
+      h.clock.t += ms;
+      writeBeat(dir, h.clock.t);
+      if (h.clock.t - t0 > 3 * CONTAINER_BEAT_STALE_MS) {
+        writeFileSync(join(dir, "output.jsonl"), `${JSON.stringify({ ok: true, findings: [] })}\n`);
+        writeFileSync(join(dir, "exit.json"), JSON.stringify({ code: 0 }));
+      }
+    };
+    h.lines.length = 0;
+    expect(await runDetachedVerb("status", ["--wait"], true, h.deps)).toBe(0);
+    expect(json(h)).toMatchObject({ state: "done", result: { ok: true } });
   });
 
   it("stop marks the run stopped and frees its target, and signals no pid: the wrapper ends the container", async () => {

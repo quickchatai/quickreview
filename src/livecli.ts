@@ -15,6 +15,7 @@ import {
   readLiveEvents,
   type LiveEvent,
 } from "@quickchatai/pi-quickreview/src/live/events.js";
+import { CONTAINER_BEAT_STALE_MS, containerBeatStale } from "./reviewdetach.js";
 import {
   latestLiveRound,
   lensLogIds,
@@ -34,6 +35,9 @@ export interface LiveCliDeps {
   alive: (pid: number) => boolean;
   /** The review containers that are up, for runs that are one (null: not told). */
   liveContainers?: () => ReadonlySet<string> | null;
+  /** The clock a follow reads a container run's heartbeat against (default
+   * `Date.now`). */
+  now?: () => number;
 }
 
 const POLL_MS = 500;
@@ -294,6 +298,8 @@ export async function runLive(
   const state = newRenderState();
   let offset = 0;
   let announced = false;
+  const now = deps.now ?? Date.now;
+  const since = now();
   for (;;) {
     const read = readLiveEvents(file, offset);
     offset = read.nextOffset;
@@ -315,6 +321,21 @@ export async function runLive(
       const last = readLiveEvents(file, offset);
       if (last.events.length === 0) return 0;
       continue;
+    }
+    // A container run's listing is as old as this call: once its driver has
+    // stopped beating, this follow can no longer see whether it is going.
+    if (
+      target.runDir !== undefined &&
+      target.container !== undefined &&
+      containerBeatStale(target.runDir, since, now())
+    ) {
+      const last = readLiveEvents(file, offset);
+      if (last.events.length > 0) continue;
+      if (!json)
+        deps.out(
+          `(stopped following: the run's driver has written no heartbeat for ${CONTAINER_BEAT_STALE_MS / 1000}s, and this call cannot see whether its container is still up)`,
+        );
+      return 0;
     }
     await deps.sleep(POLL_MS);
   }
