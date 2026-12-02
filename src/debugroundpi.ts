@@ -64,14 +64,13 @@ import {
   toolIsolation,
   toolUidEnv,
 } from "@quickchatai/pi-quickreview/src/engine/tooluid.js";
-import { planLaunch } from "@quickchatai/pi-quickreview/src/engine/lens/launch-plan.js";
 import { engineLensSection } from "@quickchatai/pi-quickreview/src/engine/lens/section.js";
 import { CONTEXT_PACK_FILE } from "@quickchatai/pi-quickreview/src/contextpack.js";
 import { LIVE_MAIN_FILE, liveRoundDir } from "@quickchatai/pi-quickreview/src/live/events.js";
 import { RoundProgressPublisher, roundProgressPath } from "./live/publish.js";
 import { LENS_LOGIN_WINDOW_MS } from "@quickchatai/pi-quickreview/src/engine/auth.js";
 import { verifiedPayload } from "./session-command-payload.js";
-import { continuationText, jsonlHasMarker } from "./botworker.js";
+import { continuationText, jsonlHasMarker, planTaskWave } from "./botworker.js";
 import { DEBUG_START_MESSAGE } from "./engine/debugpi.js";
 import { DEBUG_STATUS_NAME, debugSession, type DebugRoundSpec } from "./debuground.js";
 import { piModelFlags } from "./config.js";
@@ -172,15 +171,10 @@ export function debugRoundOrder(spec: DebugRoundSpec, path = process.env["PATH"]
   if (!payload.ok) throw new Error(payload.why);
   if (debugRoundContinues(spec)) return `${continuationText(spec.marker)}\n`;
   const tasks = join(spec.passes_dir, "tasks");
-  let wave: { dir: string; agents: string[] } | null = null;
-  if (spec.planned_wave && existsSync(tasks)) {
-    const plan = planLaunch(
-      { dirs: [spec.passes_dir] },
-      { QCR_SANDBOX_ROOT: spec.root, QCR_PR: String(spec.pr), PATH: path },
-    );
-    if (plan.ok && plan.units.length > 0)
-      wave = { dir: tasks, agents: plan.units.map((u) => u.agent) };
-  }
+  const units = spec.planned_wave
+    ? planTaskWave(spec.passes_dir, spec.root, spec.pr, path).units
+    : [];
+  const wave = units.length > 0 ? { dir: tasks, agents: units.map((u) => u.agent) } : null;
   const section = engineLensSection(tasks, wave);
   const order = `${payload.payload.toString("utf8").trimEnd()}\n\n${section}`;
   return `${order}${order.endsWith("\n") ? "" : "\n"}\n${spec.marker}\n`;

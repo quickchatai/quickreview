@@ -1792,18 +1792,30 @@ export function validateLensKnobs(cfg: Pick<CoreConfig, "review" | "models">): v
     throw new Error(
       "config.toml [models] risk_passes may not name pass-validate — use validate_tier",
     );
+  // Which passes may carry a tier pin or a model override: one rule for both tables.
+  const refusal = (pass: string): "unknown" | "validate" | "security" | "risk" | null =>
+    !known.has(pass)
+      ? "unknown"
+      : pass === "pass-validate"
+        ? "validate"
+        : SECURITY_FAMILY.includes(pass)
+          ? "security"
+          : risk.has(pass)
+            ? "risk"
+            : null;
   for (const [pass, tier] of Object.entries(pins as Record<string, unknown>)) {
-    if (!known.has(pass))
+    const no = refusal(pass);
+    if (no === "unknown")
       throw new Error(`config.toml [models.pass_tiers]: unknown pass "${pass}"`);
-    if (pass === "pass-validate")
+    if (no === "validate")
       throw new Error(
         "config.toml [models.pass_tiers] may not pin pass-validate — use [models] validate_tier",
       );
-    if (SECURITY_FAMILY.includes(pass))
+    if (no === "security")
       throw new Error(
         `config.toml [models.pass_tiers]: ${pass} is a security-family lens — the family always runs at the risk tier (${RISK_TIER}), so it takes no pin`,
       );
-    if (risk.has(pass))
+    if (no === "risk")
       throw new Error(
         `config.toml [models.pass_tiers]: ${pass} is a risk pass (always ${RISK_TIER}) — remove it from [models] risk_passes first`,
       );
@@ -1816,13 +1828,14 @@ export function validateLensKnobs(cfg: Pick<CoreConfig, "review" | "models">): v
   if (typeof moved !== "object" || moved === null || Array.isArray(moved))
     throw new Error("config.toml [models.pass_models] must be a table of pass = model spec");
   for (const [pass, model] of Object.entries(moved as Record<string, unknown>)) {
-    if (!known.has(pass))
+    const no = refusal(pass);
+    if (no === "unknown")
       throw new Error(`config.toml [models.pass_models]: unknown pass "${pass}"`);
-    if (pass === "pass-validate")
+    if (no === "validate")
       throw new Error(
         "config.toml [models.pass_models] may not move pass-validate — the validator's model is its tier's",
       );
-    if (risk.has(pass) || SECURITY_FAMILY.includes(pass))
+    if (no === "security" || no === "risk")
       throw new Error(
         `config.toml [models.pass_models]: ${pass} is a risk pass — it always runs on the ${RISK_TIER} tier's model`,
       );

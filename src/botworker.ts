@@ -1121,21 +1121,31 @@ async function handshake(client: IpcClient, args: WorkerArgs): Promise<WorkerSpe
   return spec;
 }
 
+/** The task directory of a round's pass dir and the discovery wave planned over
+ * it. The worker and the debug round plan the wave through this one recipe. */
+export function planTaskWave(
+  passes: string,
+  root: string,
+  pr: number,
+  path: string | undefined,
+): { dir: string; units: LaunchUnit[]; note?: string } {
+  const dir = join(passes, "tasks");
+  if (!existsSync(dir)) return { dir, units: [] };
+  const plan = planLaunch(
+    { dirs: [passes] },
+    { QCR_SANDBOX_ROOT: root, QCR_PR: String(pr), PATH: path },
+  );
+  return plan.ok
+    ? { dir, units: plan.units }
+    : { dir, units: [], note: `engine wave not planned: ${plan.error}`.slice(0, 300) };
+}
+
 /** The planned discovery wave's task files: the round's own pass dir. */
 function plannedWave(
   spec: WorkerSpec,
   env: NodeJS.ProcessEnv,
 ): { dir: string; units: LaunchUnit[]; note?: string } {
-  const passes = roundPassesDir(spec, spec.round_no ?? 0);
-  const dir = join(passes, "tasks");
-  if (!existsSync(dir)) return { dir, units: [] };
-  const plan = planLaunch(
-    { dirs: [passes] },
-    { QCR_SANDBOX_ROOT: spec.root, QCR_PR: String(spec.pr), PATH: env["PATH"] },
-  );
-  return plan.ok
-    ? { dir, units: plan.units }
-    : { dir, units: [], note: `engine wave not planned: ${plan.error}`.slice(0, 300) };
+  return planTaskWave(roundPassesDir(spec, spec.round_no ?? 0), spec.root, spec.pr, env["PATH"]);
 }
 
 /** The main session's spec: the daemon's env, plus the IPC names the post shims

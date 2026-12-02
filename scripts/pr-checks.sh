@@ -180,46 +180,22 @@ print(len(rows))' "$STATUSES" "$OUT")" || die "statuses page $page unreadable"
 done
 ((n < 100)) || die "incomplete statuses: page limit reached"
 
-python3 - "$RUNS" "$FAILING" "$STATUSES" "$WORKFLOWS" "$HEAD_SHA" <<'PY'
+# Unreadable helper (no built core): nothing is superseded, every check-run counts.
+SUPERSEDED="$(node "$ROOT/scripts/superseded-suites.mjs" "$RUNS" "$WORKFLOWS" "$HEAD_SHA" 2>/dev/null)" \
+  || { SUPERSEDED="{}"; echo "pr-checks: superseded-run rule unavailable; every check-run counts" >&2; }
+
+python3 - "$RUNS" "$FAILING" "$STATUSES" "$WORKFLOWS" "$HEAD_SHA" "$SUPERSEDED" <<'PY'
 import json, re, sys
 runs = json.load(open(sys.argv[1])).get("check_runs", [])
 statuses = json.load(open(sys.argv[3])).get("statuses", [])
-workflows = json.load(open(sys.argv[4])).get("workflow_runs", [])
-head_sha = sys.argv[5].lower()
-# Superseded workflow runs (mirrors packages/pi-plugin/src/cigate.ts
-# supersededSuites): runs group by workflow AND event; the newest of a group
-# (latest created_at, then higher id) supersedes the others only once it has
-# completed with `success` and its own check-runs are in the read, and only an
-# older run that concluded `cancelled` is superseded.
-present = set(
-    (c.get("check_suite") or {}).get("id")
-    for c in runs
-    if isinstance((c.get("check_suite") or {}).get("id"), int)
-)
-wf = [
-    w for w in workflows
-    if isinstance(w, dict) and isinstance(w.get("id"), int) and isinstance(w.get("workflow_id"), int)
-    and isinstance(w.get("created_at"), str)
-    and (not isinstance(w.get("head_sha"), str) or w["head_sha"].lower() == head_sha)
-]
-newest = {}
-for w in wf:
-    k = (w["workflow_id"], w.get("event") or "")
-    p = newest.get(k)
-    if p is None or (w["created_at"], w["id"]) > (p["created_at"], p["id"]):
-        newest[k] = w
+# Superseded workflow runs: scripts/superseded-suites.mjs applies the one rule
+# (packages/pi-plugin/src/cigate.ts supersededSuites) and the bash side hands
+# its answer in as argv[6]; JSON keys are strings.
 superseded = {}
-for w in wf:
-    top = newest[(w["workflow_id"], w.get("event") or "")]
-    if top is w or not isinstance(w.get("check_suite_id"), int):
-        continue
-    if (top.get("status") or "").lower() != "completed" or (w.get("status") or "").lower() != "completed":
-        continue
-    if (top.get("conclusion") or "").lower() != "success" or top.get("check_suite_id") not in present:
-        continue
-    if (w.get("conclusion") or "").lower() != "cancelled":
-        continue
-    superseded[w["check_suite_id"]] = top["id"]
+try:
+    superseded = {int(k): v for k, v in json.loads(sys.argv[6] or "{}").items()}
+except ValueError:
+    pass
 def husk(c):
     suite = (c.get("check_suite") or {}).get("id")
     return isinstance(suite, int) and suite in superseded

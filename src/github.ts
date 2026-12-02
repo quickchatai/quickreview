@@ -14,6 +14,7 @@ import {
 import { ThreadResolutionRefusal } from "./thread-resolution-refusal.js";
 import {
   supersededSuites,
+  workflowRunsFromRows,
   type CheckSummary,
   type WorkflowRunSummary,
 } from "@quickchatai/pi-quickreview/src/cigate.js";
@@ -1133,23 +1134,7 @@ export class GitHubAdapter {
     } catch {
       return [];
     }
-    const runs: WorkflowRunSummary[] = [];
-    for (const r of rows) {
-      if (typeof r?.id !== "number" || typeof r.workflow_id !== "number") continue;
-      if (typeof r.created_at !== "string") continue;
-      // A run of another commit is never this head's evidence.
-      if (typeof r.head_sha === "string" && r.head_sha.toLowerCase() !== ref.toLowerCase())
-        continue;
-      runs.push({
-        id: r.id,
-        workflow_id: r.workflow_id,
-        event: typeof r.event === "string" ? r.event : "",
-        check_suite_id: typeof r.check_suite_id === "number" ? r.check_suite_id : null,
-        status: typeof r.status === "string" ? r.status : "",
-        conclusion: typeof r.conclusion === "string" ? r.conclusion : null,
-        created_at: r.created_at,
-      });
-    }
+    const runs = workflowRunsFromRows(rows, ref);
     return runs;
   }
 
