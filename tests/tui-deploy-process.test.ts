@@ -266,6 +266,11 @@ describe("DurableDeployProcess", () => {
       join(import.meta.dirname, "..", "scripts", "tui-deploy-runner.mjs"),
       join(root, "scripts", "tui-deploy-runner.mjs"),
     );
+    // The runner takes the release grammar from its sibling, as it does in a checkout.
+    copyFileSync(
+      join(import.meta.dirname, "..", "scripts", "deploy-manifest.mjs"),
+      join(root, "scripts", "deploy-manifest.mjs"),
+    );
     writeFileSync(
       join(root, "scripts", "deploy.sh"),
       'echo "deploy.sh $* -> ${QC_VM_HOST:-<inventory>}"\n',

@@ -5,6 +5,7 @@
 // 10s budget, then interpret asynchronously. GitHub never retries a failed
 // delivery — the reconcile poll (reconcile.ts) is the correctness backbone;
 // this path is only the fast one.
+import { DEFAULT_WEBHOOK_PATH } from "./webhookpath.js";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { captureFromEvent, recordCapturedComment } from "./capture.js";
@@ -924,8 +925,7 @@ function interpretationPr(i: Interpretation): number | null {
 /** Ledgered after a request's acknowledgement went out, keyed by delivery guid. */
 const SECURITY_ACK_EVENT = "security_ack_posted";
 
-/** The route the receiver listens on, and the one the webhook healer reads back, unless configured. */
-export const DEFAULT_WEBHOOK_PATH = "/webhook";
+export { DEFAULT_WEBHOOK_PATH };
 
 export function createWebhookServer(deps: WebhookDeps): Server {
   const path = deps.path ?? DEFAULT_WEBHOOK_PATH;

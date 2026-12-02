@@ -41,7 +41,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { INGRESS_DEFAULTS, pollIntervalS } from "../../config.js";
 import { locateSecrets } from "../../install.js";
-import { DEFAULT_WEBHOOK_PATH } from "../../webhook.js";
+import { DEFAULT_WEBHOOK_PATH } from "../../webhookpath.js";
 import {
   CHOICE_KEYS,
   INGRESS_CHOICES,
