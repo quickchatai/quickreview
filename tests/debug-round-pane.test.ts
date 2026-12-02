@@ -304,6 +304,29 @@ describe("the debug pi's login is a refresh-blanked borrowed copy", () => {
     } finally {
       process.umask(umask);
     }
+    // The daemon rewrites the sessions' ovcli.conf mid-round (the key rotates):
+    // the lent copy follows while the pi runs, not at the next round.
+    // MUTATION: drop the refresh interval from runDebugRoundPane - this fails.
+    const rotated = `${JSON.stringify({ url: "http://127.0.0.1:1933", user: "reviewer", api_key: "rk-2" })}\n`;
+    try {
+      let seenAfter = "";
+      await runDebugRoundPane(withMemory(), {
+        env: isolatedEnv,
+        publishEveryMs: 5,
+        run: async () => {
+          writeFileSync(ovcli, rotated, { mode: 0o600 });
+          for (let i = 0; i < 200 && readFileSync(borrowed, "utf8") !== rotated; i++)
+            await new Promise((r) => setTimeout(r, 10));
+          seenAfter = readFileSync(borrowed, "utf8");
+          return 0;
+        },
+      });
+      expect(seenAfter).toBe(rotated);
+      expect(statSync(borrowed).mode & 0o777).toBe(0o660);
+    } finally {
+      process.umask(umask);
+      writeFileSync(ovcli, body, { mode: 0o600 });
+    }
     // In one uid nothing is lent: the pi reads the sessions' file itself.
     const shared: NodeJS.ProcessEnv[] = [];
     await runDebugRoundPane(withMemory(), {

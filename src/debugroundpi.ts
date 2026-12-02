@@ -47,6 +47,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   symlinkSync,
   unlinkSync,
@@ -282,6 +283,38 @@ export function borrowMemoryCredential(
   return { ...env, OPENVIKING_CLI_CONFIG_FILE: copy };
 }
 
+/**
+ * Bring the lent copy up to the sessions' ovcli.conf when the daemon has
+ * rewritten it (the reviewer's memory key rotated mid-round): a copy made at
+ * launch would go stale until the round ends. The new body replaces the copy by
+ * rename, owner-only, then shared with the tool group as at launch. A source
+ * this process cannot read leaves the copy as it was. True when it changed.
+ */
+export function refreshMemoryCredential(source: string, copy: string): boolean {
+  let body: Buffer;
+  try {
+    body = readFileSync(source);
+  } catch {
+    return false;
+  }
+  try {
+    if (readFileSync(copy).equals(body)) return false;
+  } catch {
+    // no copy yet: write it
+  }
+  const staged = `${copy}.new`;
+  try {
+    writeFileSync(staged, body, { mode: 0o600 });
+    chmodSync(staged, 0o600);
+    renameSync(staged, copy);
+    shareWithToolGroup(copy);
+    return true;
+  } catch {
+    rmSync(staged, { force: true });
+    return false;
+  }
+}
+
 export interface DebugPaneDeps {
   piBin?: string;
   env?: Readonly<Record<string, string | undefined>>;
@@ -365,6 +398,7 @@ export async function runDebugRoundPane(
   // the worker of the next round.
   // The reviewer's memory key is lent into the agent dir before it is shared.
   const isolated = launch.isolated;
+  const memorySource = env["OPENVIKING_CLI_CONFIG_FILE"]?.trim();
   if (isolated) {
     env = borrowMemoryCredential(env, spec.borrow_dir);
     shareWithToolGroup(spec.borrow_dir);
@@ -385,6 +419,20 @@ export async function runDebugRoundPane(
     ? setInterval(() => publisher.catchUp(), deps.publishEveryMs ?? DEBUG_PUBLISH_EVERY_MS)
     : undefined;
   publishing?.unref();
+  // The lent key follows the daemon's rewrite of the sessions' ovcli.conf.
+  const lent = env["OPENVIKING_CLI_CONFIG_FILE"];
+  const refreshing =
+    isolated &&
+    memorySource !== undefined &&
+    isAbsolute(memorySource) &&
+    lent !== memorySource &&
+    lent
+      ? setInterval(
+          () => refreshMemoryCredential(memorySource, lent),
+          deps.publishEveryMs ?? DEBUG_PUBLISH_EVERY_MS,
+        )
+      : undefined;
+  refreshing?.unref();
   try {
     return await (deps.run ?? onTerminal)({
       bin: launch.bin,
@@ -394,6 +442,7 @@ export async function runDebugRoundPane(
     });
   } finally {
     if (publishing) clearInterval(publishing);
+    if (refreshing) clearInterval(refreshing);
     // What the pi wrote last (its settled turn, the log's close) is published too.
     publisher?.catchUp();
   }
