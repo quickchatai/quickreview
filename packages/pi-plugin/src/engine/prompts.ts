@@ -309,7 +309,7 @@ export function renderOneShotPrompts(
   } & OneShotSecurity,
 ): OneShotPrompts {
   const { root, cfg, target, tree } = args;
-  const { readPrompt, identity, title, body, directiveFiles, row, systemOf } = targetBasics(args);
+  const { readPrompt, identity, body, directiveFiles, row, systemOf } = targetBasics(args);
   const threatModel = oneShotThreatModel(root, cfg, args, args.profileLookup);
   const built = buildRoundOrder({
     cfg,
