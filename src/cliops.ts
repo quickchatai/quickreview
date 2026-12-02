@@ -1,7 +1,11 @@
 // qcr checklist / qcr compare — production wiring of the cutover harnesses. Local
 // runs exercise the offline halves; the live halves (tunnel, real searches,
 // live rounds) light up on the VM where the daemon and pi are running.
-import { botAccountLogin } from "@quickchatai/pi-quickreview/src/identity.js";
+import {
+  botAccountLogin,
+  isOwnContent,
+  type GithubIdentity,
+} from "@quickchatai/pi-quickreview/src/identity.js";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -45,7 +49,7 @@ function dryGateResult(): GateResult {
  * issue a round production never does. */
 export function stalenessSimulation(
   cfg: Config,
-  hooksRoot: string = join(sandboxRoot(), "state", "checklist-sim"),
+  hooksRoot: string = join(operatorStateDir(sandboxRoot()), "checklist-sim"),
 ) {
   const store = new StateStore(":memory:");
   const issued: RoundOrder[] = [];
@@ -322,11 +326,15 @@ export async function cmdChecklist(parts?: ProductionParts): Promise<number> {
   const root = sandboxRoot();
   const cfg = loadConfig();
   const p = parts ?? buildParts(root, cfg);
-  const store = new StateStore(join(root, "state", "state.db"));
+  // The state the operator verbs open (`qcr install where` names it): the
+  // state home for a package-manager install, `<root>/state` otherwise.
+  const stateDir = operatorStateDir(root);
+  const store = new StateStore(join(stateDir, "state.db"));
   const deps: ChecklistDeps = {
     tunnel: tunnelProbeDeps(cfg, async (url, headers, body) => {
       // Bounded: a tunnel that accepts the connection and never answers
-      // must not hang the checklist.
+      // must not hang the checklist. The body is read: the polling shape's
+      // refusal is told apart from any other 404 by it.
       const res = await fetch(url, {
         method: "POST",
         headers,
@@ -355,11 +363,11 @@ export async function cmdChecklist(parts?: ProductionParts): Promise<number> {
       derivedQueue: () => derivedQueueOf(store.allPrs(), cfg.dry_run),
       untriggeredQueue: () => untriggeredQueueOf(store.allPrs(), cfg.dry_run, store),
     },
-    staleness: stalenessSimulation(cfg),
+    staleness: stalenessSimulation(cfg, join(stateDir, "checklist-sim")),
     pingPong: pingPongSimulation(cfg, root),
     digest: {
       digestDir: join(root, "digest"),
-      statusPath: join(root, "state", "status.json"),
+      statusPath: join(stateDir, "status.json"),
       today: zoneDateString(new Date(), cfg.eod.timezone),
     },
     tmux: {
@@ -370,7 +378,7 @@ export async function cmdChecklist(parts?: ProductionParts): Promise<number> {
       requirePrSession: false,
     },
     restart: {
-      statusPath: join(root, "state", "status.json"),
+      statusPath: join(stateDir, "status.json"),
       // Dry pass: the workers a restarted daemon would find (their leases).
       adoptExistingSessions: () => liveWorkerSessions(runDirOf(join(root, "state"))),
     },
@@ -398,19 +406,38 @@ export function liveWorkerSessions(runDir: string): string[] {
   return names;
 }
 
-function oldReviewFetcher(adapter: GitHubAdapter, botLogin: string) {
+/** GitHub files every thread reply under a COMMENTED review of its own with
+ * no body. Such a wrapper (no body, no comment that opens a thread) is a
+ * reply, never a round's review. */
+function replyWrapper(
+  review: { id: number; state: string; body: string },
+  comments: readonly { pull_request_review_id: number | null; in_reply_to_id: number | null }[],
+): boolean {
+  return (
+    review.state === "COMMENTED" &&
+    review.body.trim() === "" &&
+    !comments.some((c) => c.pull_request_review_id === review.id && c.in_reply_to_id === null)
+  );
+}
+
+/** The old flow's latest substantive review. "Ours" is the identity rule's
+ * answer (`isOwnContent`): by login in app mode, and in own-account mode by
+ * the person's login AND the reviewer's marker or footer, so the person's own
+ * reviews are never taken for the reviewer's. */
+function oldReviewFetcher(adapter: GitHubAdapter, github: GithubIdentity) {
   return async (pr: number): Promise<ReviewSnapshot | null> => {
-    const reviews = (await adapter.listReviewsFull(pr)).filter(
+    const all = await adapter.listReviewsFull(pr);
+    const prComments = await adapter.listReviewCommentsFull(pr);
+    const reviews = all.filter(
       (r) =>
-        r.user === botLogin &&
+        isOwnContent(github, r.user, r.body) &&
         ["APPROVED", "CHANGES_REQUESTED", "COMMENTED"].includes(r.state) &&
-        !(r.state === "COMMENTED" && isMechanicalReviewBody(r.body)),
+        !(r.state === "COMMENTED" && isMechanicalReviewBody(r.body)) &&
+        !replyWrapper(r, prComments),
     );
     const latest = reviews[reviews.length - 1];
     if (!latest) return null;
-    const comments = (await adapter.listReviewCommentsFull(pr)).filter(
-      (c) => c.pull_request_review_id === latest.id,
-    );
+    const comments = prComments.filter((c) => c.pull_request_review_id === latest.id);
     return {
       source: "old-flow",
       state: latest.state,
@@ -422,31 +449,36 @@ function oldReviewFetcher(adapter: GitHubAdapter, botLogin: string) {
   };
 }
 
-/** The changed files of the revision a round reviewed, for gate (c): the PR's
- * own files while its head is still that commit (or when the record names
- * none), else `compare/<base>...<commit>`, the merge-base diff the PR showed
- * when the round read it. Reads only. */
+/** The changed files of the revision a round reviewed, for gate (c), and the
+ * revision they are the diff of. While the PR's head is still that commit (or
+ * the record names none), the PR's own files, with the head read on both
+ * sides of them, so a push landing in between pins nothing (null). Once the
+ * PR moved on, `compare/<base>...<commit>`, the merge-base diff the PR showed
+ * when the round read it, which a later push cannot change. Reads only. */
 async function reviewedRevisionFiles(
   adapter: GitHubAdapter,
   pr: number,
   commitId: string | null,
-): Promise<FileList> {
-  if (commitId === null) return adapter.listPrFiles(pr);
-  const ref = await adapter.getPr(pr);
-  return ref.head_sha === commitId
-    ? adapter.listPrFiles(pr)
-    : adapter.compareFiles(ref.base_ref, commitId);
+): Promise<{ head_sha: string | null; files: FileList }> {
+  const before = await adapter.getPr(pr);
+  if (commitId !== null && before.head_sha !== commitId)
+    return { head_sha: commitId, files: await adapter.compareFiles(before.base_ref, commitId) };
+  const files = await adapter.listPrFiles(pr);
+  const after = (await adapter.getPr(pr)).head_sha;
+  return { head_sha: before.head_sha !== "" && before.head_sha === after ? after : null, files };
 }
 
 export async function cmdCompare(prs: number[], parts?: ProductionParts): Promise<number> {
   const root = sandboxRoot();
-  // A checkout writes its reports beside the code; the release image's app
-  // root is read-only, so it (and an installed package) writes them under the
-  // operator state dir, as `qcr regression` does.
-  const outDir = operatorReportsDir(root, operatorStateDir(root));
+  // The operator verbs' state dir and reports dir (src/homes.ts): `<root>/state`
+  // and `<root>/reports` in a checkout, never the tree of an installed package.
+  // The release image's app root is read-only, so it (and an installed
+  // package) writes its reports under the state dir, as `qcr regression` does.
+  const stateDir = operatorStateDir(root);
+  const outDir = operatorReportsDir(root, stateDir);
   const cfg = loadConfig();
   const p = parts ?? buildParts(root, cfg);
-  const dryrunDir = join(root, "state", "dryrun");
+  const dryrunDir = join(stateDir, "dryrun");
   const deps: CompareDeps = {
     // Locally the pi session can't execute a round; the harness collects
     // whatever dry-run records prior rounds produced. On the VM, trigger the
@@ -458,15 +490,20 @@ export async function cmdCompare(prs: number[], parts?: ProductionParts): Promis
     },
     readRecords: (pr) =>
       readDryrunDir(dryrunDir).filter((r) => r.pr === pr || r.kind === "unparseable"),
-    fetchOldReview: oldReviewFetcher(p.adapter, cfg.github.bot_login),
-    fetchPatches: async (pr, commitId) =>
-      (await reviewedRevisionFiles(p.adapter, pr, commitId))
-        .filter((f) => typeof f.patch === "string")
-        .map((f) => ({ path: f.filename, patch: f.patch! })),
+    fetchOldReview: oldReviewFetcher(p.adapter, cfg.github),
+    fetchPatches: async (pr, commitId) => {
+      const read = await reviewedRevisionFiles(p.adapter, pr, commitId);
+      return {
+        head_sha: read.head_sha,
+        patches: read.files
+          .filter((f) => typeof f.patch === "string")
+          .map((f) => ({ path: f.filename, patch: f.patch! })),
+      };
+    },
     readLedger: (pr) => {
       for (const candidate of [
         join(root, "archive", `pr-${pr}`, "ledger.md"),
-        join(root, "state", "ledgers", `pr-${pr}.md`),
+        join(stateDir, "ledgers", `pr-${pr}.md`),
       ]) {
         if (existsSync(candidate)) return readFileSync(candidate, "utf8");
       }

@@ -67,6 +67,9 @@ export async function safeProbe(
 
 export interface HttpResponseLike {
   status: number;
+  /** The response body, when the caller read it. The polling shape's refusal
+   * is told apart from any other 404 by it. */
+  text?: string;
 }
 export type HttpPost = (
   url: string,
@@ -83,21 +86,34 @@ export interface TunnelProbeDeps {
   post: HttpPost;
   /** Optional: the public hostname, only reported. */
   hostname?: string;
-  /** `[ingress] shape = "polling"` (and so `[github] auth = "user"`): the
-   * install takes no webhooks, its `/webhook` route refuses every delivery
-   * unread, and the reconcile poll is its only trigger. */
+  /** `[ingress] shape = "polling"` (and so every own-account install,
+   * `[github] auth = "user"`): the install takes no webhooks and has no
+   * secret, its `/webhook` route refuses every delivery unread, and the
+   * reconcile poll is its only trigger. The healthy answer to any delivery is
+   * the route's refusal, `404 webhooks-disabled`. */
   polling?: boolean;
 }
 
 /** The statuses a forged delivery may be refused with — the predicate and the
  * printed want, from one list. */
 const FORGED_REFUSED = [400, 401, 403] as const;
-/** The polling shape's answer to any delivery (webhook.ts `handleDelivery`). */
-const POLLING_REFUSED = 404;
+
+/** The daemon's refusal of a delivery under the polling shape (webhook.ts
+ * `handleDelivery`): 404 with `reason: "webhooks-disabled"` in the body, told
+ * apart from any other 404 by that body. */
+function webhooksDisabledAnswer(res: HttpResponseLike): boolean {
+  if (res.status !== 404 || typeof res.text !== "string") return false;
+  try {
+    return (JSON.parse(res.text) as { reason?: unknown }).reason === "webhooks-disabled";
+  } catch {
+    return false;
+  }
+}
 
 /** ① A signed test delivery is accepted (2xx); a bad-signature one is refused
  * (400/401/403). Both must hold. Under the polling shape there is no webhook
- * to sign: one delivery must be refused as the route refuses them all (404). */
+ * to sign: one delivery must be refused as the route refuses them all
+ * (`404 webhooks-disabled`). */
 export async function probeTunnelHmac(deps: TunnelProbeDeps): Promise<ProbeResult> {
   const { item, name } = PROBE_META.tunnel;
   const body = JSON.stringify({
@@ -123,10 +139,12 @@ export async function probeTunnelHmac(deps: TunnelProbeDeps): Promise<ProbeResul
 
   if (deps.polling) {
     const any = await forgedDelivery();
+    const refused = webhooksDisabledAnswer(any);
     const detail =
       `polling-only ([ingress] shape = "polling"; the reconcile poll is the trigger): ` +
-      `a delivery -> ${any.status} (want ${POLLING_REFUSED}: the route takes no webhooks)${where}`;
-    return any.status === POLLING_REFUSED ? ok(item, name, detail) : bad(item, name, detail);
+      `a delivery -> ${any.status}${refused ? " webhooks-disabled" : ""} ` +
+      `(want 404 webhooks-disabled: the route takes no webhooks)${where}`;
+    return refused ? ok(item, name, detail) : bad(item, name, detail);
   }
 
   const good = await deps.post(

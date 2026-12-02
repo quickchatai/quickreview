@@ -92,6 +92,24 @@ export function inboxClassForAnomaly(kind: string): InboxClass {
   return LOGIN_KINDS.has(kind) ? "login" : "anomaly";
 }
 
+/** `text` cut to at most `max` characters, the cut notice included: the
+ * notice's length depends on how much is cut, which depends on its length,
+ * so the kept length is settled at that fixed point (the count only grows as
+ * the kept part shrinks, so it settles in a pass or two). A cap too small to
+ * hold the notice keeps the first `max` characters, unmarked. */
+export function capInboxText(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const notice = (kept: number) => `\n\n[truncated: ${text.length - kept} more characters]`;
+  let kept = max;
+  for (;;) {
+    const next = max - notice(kept).length;
+    if (next < 0) return text.slice(0, max);
+    if (next === kept) break;
+    kept = next;
+  }
+  return `${text.slice(0, kept)}${notice(kept)}`;
+}
+
 function defaultId(cls: InboxClass, text: string): string {
   return `${cls}-${createHash("sha256").update(`${cls}\n${text}`).digest("hex").slice(0, 16)}`;
 }
@@ -205,10 +223,7 @@ export class CompanionInbox {
     if (!ID_RE.test(id)) throw new Error(`companion inbox: invalid item id ${JSON.stringify(id)}`);
     const existing = this.read(id);
     if (existing) return existing;
-    const body =
-      text.length > this.maxTextChars
-        ? `${text.slice(0, this.maxTextChars)}\n\n[truncated: ${text.length - this.maxTextChars} more characters]`
-        : text;
+    const body = capInboxText(text, this.maxTextChars);
     const item: InboxItem = {
       id,
       class: cls,

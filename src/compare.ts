@@ -11,6 +11,7 @@
 //   (b) invariant scan      zero dry-run records of any kind outside the known
 //                           allowlist
 //   (c) anchor validity     every sandbox inline anchor lands on a changed line
+//                           of the diff at the head the sandbox reviewed
 //   (d) settled threads     no finding re-raises a thread the archived ledger
 //                           lists as SETTLED
 //   (e) tone / format       NOT judged here — both summaries are reproduced
@@ -80,6 +81,13 @@ export interface ChangedFilePatch {
   patch: string;
 }
 
+/** A PR's changed files and the head they are the diff of. `head_sha` is null
+ * when the reader could not pin it (the head moved while it read). */
+export interface PatchSet {
+  head_sha: string | null;
+  patches: ChangedFilePatch[];
+}
+
 export interface Finding {
   path: string;
   text: string;
@@ -128,14 +136,41 @@ export const NOT_ALLOWED_MUTATION_KINDS: readonly MutationKind[] = MUTATION_KIND
 
 // ---- dry-run collection ------------------------------------------------------
 
-/** Decode one recorded mutation, preserving the malformed-file sentinel. */
+/** The fields every reader of a record relies on: a JSON object with a
+ * string `kind`, `method` and `path`, and a `pr` that is absent or an
+ * integer. Anything else is not a mutation record, however well-formed the
+ * JSON. */
+function isDryrunRecord(value: unknown): value is DryrunRecord {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const v = value as Record<string, unknown>;
+  return (
+    typeof v["kind"] === "string" &&
+    v["kind"] !== "" &&
+    typeof v["method"] === "string" &&
+    typeof v["path"] === "string" &&
+    (v["pr"] === undefined || (typeof v["pr"] === "number" && Number.isInteger(v["pr"])))
+  );
+}
+
+/** Decode one recorded mutation, preserving the malformed-file sentinel. A
+ * file that parses but is not a record keeps the sentinel too: it is
+ * malformed evidence, which no per-PR filter may drop for carrying no `pr`. */
 export function decodeDryrunRecord(text: string | null, file: string): DryrunRecord {
+  const malformed = (why: string): DryrunRecord => ({
+    kind: "unparseable",
+    method: "?",
+    path: "?",
+    note: `${why} ${file}`,
+    file,
+  });
+  let parsed: unknown;
   try {
     if (text === null) throw new Error("unreadable record");
-    return { ...(JSON.parse(text) as DryrunRecord), file };
+    parsed = JSON.parse(text);
   } catch {
-    return { kind: "unparseable", method: "?", path: "?", note: `could not parse ${file}`, file };
+    return malformed("could not parse");
   }
+  return isDryrunRecord(parsed) ? { ...parsed, file } : malformed("not a mutation record:");
 }
 
 /** Read state/dryrun/ into records (newest last). Tolerates junk files. */
@@ -637,7 +672,21 @@ export function hunkLineNumbers(patch: string, side: Side = "RIGHT"): Set<number
 export interface AnchorCheck {
   path: string;
   line: number;
-  status: "on-changed-line" | "context-only" | "outside-diff" | "unknown-file";
+  status: "on-changed-line" | "context-only" | "outside-diff" | "unknown-file" | "unverified-diff";
+}
+
+/** Is the diff in hand the one the sandbox reviewed? Only when the review
+ * names its head and the diff was read at that same head. */
+export function diffIsReviewed(
+  reviewedHead: string | undefined,
+  patchesHead: string | null,
+): boolean {
+  return (
+    typeof reviewedHead === "string" &&
+    reviewedHead !== "" &&
+    patchesHead !== null &&
+    reviewedHead.toLowerCase() === patchesHead.toLowerCase()
+  );
 }
 
 /** Provenance line for the report: which module judged the anchors. */
@@ -845,11 +894,11 @@ export interface ComparePrInput {
   sandboxReview: ReviewSnapshot | null;
   records: DryrunRecord[];
   patches: ChangedFilePatch[];
+  /** The revision `patches` is the diff of; null when it could not be
+   * pinned. The anchors are graded only when it is the revision the sandbox
+   * reviewed (its review's `commit_id`). */
+  patchesHead: string | null;
   ledgerMd: string;
-  /** The revision `patches` is the diff of: the reviewed one (the sandbox
-   * review's `commit_id`), or null when the recorded review names none and
-   * the patches are the PR's current diff. Omitted: not stated. */
-  patchesAt?: string | null;
   /** Omitted = nothing observed = the claim is not made (`unobserved`). */
   dryRun?: DryRunObservation;
 }
@@ -888,7 +937,15 @@ export function comparePr(input: ComparePrInput): CompareResult {
   const sandboxFindings = input.sandboxReview ? extractBlockers(input.sandboxReview) : [];
   const parity = blockerParity(oldFindings, sandboxFindings);
   const violations = invariantScan(input.records, input.pr);
-  const anchors = checkAnchors(input.sandboxReview?.comments ?? [], input.patches);
+  // Gate (c) grades against a diff, so only against the diff the sandbox
+  // reviewed: the PR's diff at another head (or at one nobody pinned) says
+  // nothing about these anchors, and "not established" is never a pass.
+  const reviewedHead = input.sandboxReview?.commit_id;
+  const sandboxComments = input.sandboxReview?.comments ?? [];
+  const reviewedDiff = diffIsReviewed(reviewedHead, input.patchesHead);
+  const anchors: AnchorCheck[] = reviewedDiff
+    ? checkAnchors(sandboxComments, input.patches)
+    : sandboxComments.map((c) => ({ path: c.path, line: c.line, status: "unverified-diff" }));
   const settled = settledThreadViolations(
     input.sandboxReview ? extractAllFindings(input.sandboxReview) : [],
     parseSettledThreads(input.ledgerMd),
@@ -917,11 +974,11 @@ export function comparePr(input: ComparePrInput): CompareResult {
   L.push("");
   L.push(`Generated by \`qcr compare\`. Gates (a)–(d) are mechanical; (e) tone/format is yours.`);
   L.push(`Anchor verdicts from ${ANCHOR_SOURCE}.`);
-  if (typeof input.patchesAt === "string")
-    L.push(`Anchors judged against the diff of the reviewed revision \`${input.patchesAt}\`.`);
-  else if (input.patchesAt === null)
+  if (reviewedDiff)
+    L.push(`Anchors judged against the diff of the reviewed revision \`${input.patchesHead}\`.`);
+  else if (input.sandboxReview !== null && !reviewedHead)
     L.push(
-      "⚠ The recorded review names no commit, so its anchors were judged against the PR's current diff, which may not be the revision reviewed.",
+      "⚠ The recorded review names no commit, so the diff in hand may not be the revision reviewed: its anchors are not graded.",
     );
   L.push("");
   L.push(`| verdict | old flow | sandbox (dry run) |`);
@@ -1000,6 +1057,13 @@ export function comparePr(input: ComparePrInput): CompareResult {
   if (anchors.length === 0) {
     L.push("No inline anchors.");
   } else {
+    if (!reviewedDiff) {
+      L.push(
+        `Not graded: the sandbox reviewed head \`${reviewedHead || "unrecorded"}\`, and the diff in hand is ` +
+          `${input.patchesHead === null ? "at a head that could not be pinned" : `at \`${input.patchesHead}\``}.`,
+      );
+      L.push("");
+    }
     L.push("| file | line | status |");
     L.push("| --- | --- | --- |");
     for (const a of anchors)
@@ -1071,9 +1135,11 @@ export interface CompareDeps {
   fetchOldReview: (pr: number) => Promise<ReviewSnapshot | null>;
   /** Changed files with patches, for anchor validation: the diff of the
    * revision the round reviewed (`commitId`, the recorded review's
-   * `commit_id`), which may be behind the PR's head now; the PR's current
-   * diff when `commitId` is null (no review, or none named). */
-  fetchPatches: (pr: number, commitId: string | null) => Promise<ChangedFilePatch[]>;
+   * `commit_id`), which may be behind the PR's head now, or the PR's current
+   * diff when `commitId` is null (no review, or none named). With them, the
+   * revision they are the diff of, null when it could not be pinned (the
+   * head moved while they were read). */
+  fetchPatches: (pr: number, commitId: string | null) => Promise<PatchSet>;
   /** Archived ledger markdown for the PR ("" when there is none). */
   readLedger: (pr: number) => Promise<string> | string;
   /** What the gate that ran this PR's round reported. Omitted = the caller
@@ -1156,10 +1222,10 @@ export async function runCompare(
     const sandboxReview = sandboxReviewFrom(records, pr);
     // Gate (c) judges the anchors against the revision they were written
     // for, not whatever the PR's head is by now.
-    const patchesAt = sandboxReview?.commit_id ?? null;
-    const [oldReview, patches, ledgerMd] = [
+    const reviewedAt = sandboxReview?.commit_id ?? null;
+    const [oldReview, patchSet, ledgerMd] = [
       await deps.fetchOldReview(pr),
-      await deps.fetchPatches(pr, patchesAt),
+      await deps.fetchPatches(pr, reviewedAt),
       await deps.readLedger(pr),
     ];
     const dryRun = (await deps.observeDryRun?.(pr)) ?? {
@@ -1171,8 +1237,8 @@ export async function runCompare(
       oldReview,
       sandboxReview,
       records,
-      patches,
-      patchesAt,
+      patches: patchSet.patches,
+      patchesHead: patchSet.head_sha,
       ledgerMd,
       dryRun,
     });

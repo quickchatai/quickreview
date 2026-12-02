@@ -129,6 +129,27 @@ describe("dry-run collection", () => {
     expect(readDryrunDir(join(dir, "missing"))).toEqual([]);
   });
 
+  // Valid JSON that is not a mutation record is malformed evidence, kept as
+  // the sentinel: spread as a record it carried no `kind` and no `pr`, so the
+  // per-PR filter dropped it without a trace.
+  // MUTATION: return `{ ...JSON.parse(text), file }` without the shape check — this fails.
+  it.each([
+    ["null", "null"],
+    ["an array", "[]"],
+    ["a number", "42"],
+    ["a string", '"create_review"'],
+    ["an object with no kind", '{"note":"x"}'],
+    ["a non-string kind", '{"kind":5,"method":"POST","path":"/x"}'],
+    ["no path", '{"kind":"create_review","method":"POST"}'],
+    ["a non-integer pr", '{"kind":"add_label","method":"POST","path":"/x","pr":"501"}'],
+  ])("keeps valid JSON that is not a record (%s) as malformed evidence", (_label, text) => {
+    const dir = scratch();
+    writeFileSync(join(dir, "odd.json"), text);
+    const [rec] = readDryrunDir(dir);
+    expect(rec).toMatchObject({ kind: "unparseable", path: "?", file: "odd.json" });
+    expect(rec!.note).toContain("odd.json");
+  });
+
   it("picks the last create_review as the would-be review", () => {
     const snap = sandboxReviewFrom(sandboxRecords, 501);
     expect(snap).not.toBeNull();
@@ -602,9 +623,9 @@ describe("(c) anchor validity", () => {
   });
 
   // A recorded review that names no commit cannot say which revision its
-  // anchors were for: the report says they were judged against the PR's
-  // current diff rather than implying the reviewed one.
-  // MUTATION: drop the patchesAt line from the report — this fails.
+  // anchors were for: the report says the diff in hand may not be the one
+  // reviewed rather than implying it is.
+  // MUTATION: drop the reviewed-revision lines from the report — this fails.
   it("names the revision the anchors were judged against, or says it is not known", () => {
     const base = {
       pr: 501,
@@ -616,16 +637,17 @@ describe("(c) anchor validity", () => {
     const at = comparePr({
       ...base,
       sandboxReview: sandboxReviewFrom(sandboxRecords, 501),
-      patchesAt: "deadbeef",
+      patchesHead: "deadbeef",
     });
     expect(at.markdown).toContain("against the diff of the reviewed revision `deadbeef`");
     const unknown = comparePr({
       ...base,
       sandboxReview: { ...sandboxReviewFrom(sandboxRecords, 501)!, commit_id: undefined },
-      patchesAt: null,
+      patchesHead: "deadbeef",
     });
     expect(unknown.markdown).toContain("names no commit");
     expect(unknown.markdown).toContain("may not be the revision reviewed");
+    expect(unknown.markdown).not.toContain("against the diff of the reviewed revision");
   });
 
   it("accepts every anchor of the fixture sandbox review", () => {
@@ -733,6 +755,7 @@ describe("(d) settled threads", () => {
       },
       records: [],
       patches: [],
+      patchesHead: null,
       ledgerMd: ledger,
     });
     expect(r.settled).toHaveLength(1);
@@ -748,8 +771,38 @@ describe("report rendering", () => {
     sandboxReview: sandboxReviewFrom(sandboxRecords, 501),
     records: sandboxRecords,
     patches,
+    patchesHead: "deadbeef",
     ledgerMd: "- `api/handler.py` naming — SETTLED",
   };
+
+  // Gate (c) grades anchors against a diff, so it must be the diff the
+  // sandbox reviewed: the PR's diff now, at a head that moved since the
+  // round, is someone else's. Unestablished is not a pass.
+  // MUTATION: grade with `checkAnchors(...)` whatever `patchesHead` says — this fails.
+  it.each([
+    ["a moved head", "cafebabe"],
+    ["an unknown head", null],
+  ])("never grades anchors against the diff at %s", (_label, head) => {
+    const r = comparePr({ ...input, patchesHead: head });
+    expect(r.anchors.map((a) => a.status)).toEqual(["unverified-diff", "unverified-diff"]);
+    expect(r.gatesPass).toBe(false);
+    expect(r.markdown).toContain("(c) Anchor validity — FAIL (2)");
+    expect(r.markdown).toContain("deadbeef");
+  });
+
+  it("grades anchors when the diff in hand is at the reviewed head", () => {
+    const r = comparePr({ ...input, patchesHead: "DEADBEEF" });
+    expect(r.anchors.every((a) => a.status === "on-changed-line")).toBe(true);
+    expect(r.gatesPass).toBe(true);
+  });
+
+  it("a review recorded without its head cannot have its anchors graded", () => {
+    const sandboxReview = { ...sandboxReviewFrom(sandboxRecords, 501)! };
+    delete sandboxReview.commit_id;
+    const r = comparePr({ ...input, sandboxReview });
+    expect(r.anchors.every((a) => a.status === "unverified-diff")).toBe(true);
+    expect(r.gatesPass).toBe(false);
+  });
 
   it("renders all five rubric sections and reproduces both bodies verbatim", () => {
     const r = comparePr(input);
@@ -911,7 +964,7 @@ describe("runCompare", () => {
         fetchOldReview: async () => oldReview,
         fetchPatches: async (pr, commit) => {
           fetched.push([pr, commit]);
-          return patches;
+          return { head_sha: commit, patches };
         },
         readLedger: () => "",
         outDir,
@@ -946,7 +999,7 @@ describe("runCompare", () => {
         dispatchDryRun: async () => {},
         readRecords: () => sandboxRecords,
         fetchOldReview: async () => oldReview,
-        fetchPatches: async () => patches,
+        fetchPatches: async () => ({ head_sha: "deadbeef", patches }),
         readLedger: () => "",
         observeDryRun: () => ({ gateIsDryRun: false, executedMutations: 1 }),
         outDir,
@@ -959,6 +1012,27 @@ describe("runCompare", () => {
     expect(readFileSync(run.indexPath, "utf8")).toContain("Dry run NOT substantiated on 1 PR(s)");
   });
 
+  it("hands the diff's head to the anchor gate", async () => {
+    const outDir = join(scratch(), "reports");
+    const run = await runCompare(
+      [501],
+      {
+        dispatchDryRun: async () => {},
+        readRecords: () => sandboxRecords,
+        fetchOldReview: async () => oldReview,
+        fetchPatches: async () => ({ head_sha: "cafebabe", patches }),
+        readLedger: () => "",
+        outDir,
+      },
+      () => {},
+    );
+    expect(run.results[0]!.anchors.map((a) => a.status)).toEqual([
+      "unverified-diff",
+      "unverified-diff",
+    ]);
+    expect(run.exitCode).toBe(1);
+  });
+
   it("creates the output directory when missing", async () => {
     const base = scratch();
     const outDir = join(base, "nested", "reports");
@@ -969,7 +1043,7 @@ describe("runCompare", () => {
         dispatchDryRun: async () => {},
         readRecords: () => [],
         fetchOldReview: async () => null,
-        fetchPatches: async () => [],
+        fetchPatches: async () => ({ head_sha: null, patches: [] }),
         readLedger: () => "",
         outDir,
       },

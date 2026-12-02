@@ -773,10 +773,10 @@ export interface RegressionCliDeps {
   run?: typeof runRegression;
 }
 
-/** Where `qcr regression` writes its report when `--out` names no file: a
- * checkout's reports/, beside the code. The release image's app root and an
- * installed package are read-only at run time, so those write under the
- * operator state dir (`stateDir`), the image's on its state volume. */
+/** Where `qcr regression` writes its report when `--out` names no file: the
+ * operator reports dir (src/homes.ts `operatorReportsDir`), a checkout's
+ * reports/ or the operator state dir's (`stateDir`) for the read-only image
+ * and an installed package. */
 export function regressionReportPath(
   root: string,
   stateDir: string,

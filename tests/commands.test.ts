@@ -583,6 +583,48 @@ describe("CommandWatcher", () => {
     },
   );
 
+  // The lesson switches keep no receipt of their own: skipping the watcher's
+  // journal let a replayed `lessons-on` (the file re-read after an
+  // interrupted delivery) undo a `lessons-off` given since.
+  // MUTATION: put the four lesson commands back in HANDLER_RECOVERY_COMMANDS — this fails.
+  it.each([
+    { command: "lessons-on" },
+    { command: "lessons-off" },
+    { command: "suppress-lesson", uri: "viking://user/alice/memories/lessons/a.md" },
+    { command: "unsuppress-lesson", uri: "viking://user/alice/memories/lessons/a.md" },
+  ])("does not repeat $command after result publication fails", async (cmd) => {
+    const dir = join(cmdDir(), "operator");
+    mkdirSync(dir, { recursive: true });
+    const path = join(dir, "lesson.json");
+    writeFileSync(path, JSON.stringify(cmd));
+    const blocked = join(cmdDir(), "results", "lesson.result.json");
+    const lessonSwitch = vi.fn(async () => ({ ok: true }));
+    lessonSwitch.mockImplementationOnce(async () => {
+      mkdirSync(blocked);
+      return { ok: true };
+    });
+    const deps = { ...makeDeps(), lessonSwitch };
+    const create = () =>
+      new CommandWatcher({
+        dir,
+        deps,
+        store,
+        operator: {
+          euid: 1001,
+          gids: [1001],
+          stat: (p) =>
+            p.endsWith(".json")
+              ? { uid: 0, gid: 0, mode: 0o644, kind: "file" }
+              : { uid: 0, gid: 0, mode: 0o755, kind: "dir" },
+        },
+      });
+    await expect(create().handleFile(path)).rejects.toThrow();
+    rmSync(blocked, { recursive: true });
+    await create().handleFile(path);
+    expect(lessonSwitch).toHaveBeenCalledTimes(1);
+    expect(result("lesson")).toMatchObject({ ok: true });
+  });
+
   it("withholds an interrupted effect rather than repeating it on replay", async () => {
     const path = join(cmdDir(), "uncertain.json");
     writeFileSync(path, JSON.stringify({ command: "rerun-round", pr: 12 }));
