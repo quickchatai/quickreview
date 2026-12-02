@@ -669,9 +669,10 @@ describe("the foreground driver", () => {
 
 describe("the detached driver launch", () => {
   class FakeChild extends EventEmitter {
+    pid = 4242;
     disconnect = vi.fn();
     unref = vi.fn();
-    kill = vi.fn(() => true);
+    kill = vi.fn((): boolean => true);
   }
 
   function launch(opts: { timeoutMs?: number; logMax?: number } = {}) {
@@ -736,6 +737,20 @@ describe("the detached driver launch", () => {
       ok: false,
       errors: [expect.stringMatching(/did not say it started within/)],
     });
+  });
+
+  // Honest-unknown, as the sandboxed launch says of its container: a driver
+  // the timeout could not signal is not reported as stopped.
+  // MUTATION: ignore `child.kill`'s answer in detachDriver's timer — the
+  // refusal says "it was stopped" over a signal that never went, and this fails.
+  it("a silent driver the timeout could not signal is said to be possibly still running", async () => {
+    const { child, detach } = launch({ timeoutMs: 5 });
+    child.kill.mockReturnValue(false);
+    const r = await detach(["start", "--key", "k"]);
+    const why = (r as { errors: string[] }).errors[0]!;
+    expect(why).toMatch(/did not say it started within/);
+    expect(why).not.toMatch(/it was stopped/);
+    expect(why).toMatch(/could not be signalled to stop, and may still be running \(pid 4242\)/);
   });
 
   it("a driver log past its bound is rotated before the next driver appends", async () => {

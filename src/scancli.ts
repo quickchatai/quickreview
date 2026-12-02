@@ -485,6 +485,7 @@ export { checkoutOf, mountedCheckout, scanEnv, scanTranscriptsDir, toplevelOf } 
 
 /** The child the launch needs — `child_process.spawn`'s, narrowed. */
 interface DriverChild {
+  readonly pid?: number | undefined;
   on(event: "message", f: (m: unknown) => void): unknown;
   on(event: "error", f: (err: Error) => void): unknown;
   on(event: "exit", f: (code: number | null) => void): unknown;
@@ -577,11 +578,16 @@ export function detachDriver(
         resolve(o);
       };
       const timer = setTimeout(() => {
-        child.kill("SIGTERM");
+        // A signal that did not go is said, never taken for a stop.
+        const signalled = child.kill("SIGTERM");
         done({
           ok: false,
           errors: [
-            `the scan driver did not say it started within ${Math.round(timeoutMs / 1000)}s — it was stopped; see ${log}`,
+            `the scan driver did not say it started within ${Math.round(timeoutMs / 1000)}s — ` +
+              (signalled
+                ? "it was stopped"
+                : `it could not be signalled to stop, and may still be running (pid ${child.pid ?? "?"})`) +
+              `; see ${log}`,
           ],
         });
       }, timeoutMs);

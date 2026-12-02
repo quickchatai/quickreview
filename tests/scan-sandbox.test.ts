@@ -1050,6 +1050,108 @@ describe("the sandboxed launch", () => {
     expect(calls.at(-1)).toEqual(["rm", "-f", "qcr-scan-default-tok1"]);
   });
 
+  // The deadline is judged after an inspect, which takes time of its own: the
+  // driver may say it started while docker is being asked whether it runs.
+  // MUTATION: remove the read before `rm -f` at the deadline — the driver
+  // that answered in time has its container removed and this fails.
+  it("a driver whose outcome landed while the last inspect ran is not removed: its outcome stands", async () => {
+    const { home, calls, detach } = setup([
+      stamped("s1"),
+      (a) => (a[0] === "run" ? OK : undefined),
+      (a) => {
+        if (a[0] !== "inspect") return undefined;
+        // This inspect crosses the deadline; the driver answers during it.
+        clock.t += 10_000;
+        writeStartedFile(join(home, "scan/started/tok1.json"), {
+          ok: true,
+          run: RUN as never,
+          log: "/qcr-state/scan/driver.log",
+        });
+        return { ...OK, stdout: "true\n" };
+      },
+      (a) => (a[0] === "rm" ? OK : undefined),
+    ]);
+    expect(await detach(["start", "--key", "K"])).toEqual({
+      ok: true,
+      run: RUN,
+      log: join(home, "scan/driver.log"),
+      container: "qcr-scan-default-tok1",
+    });
+    expect(calls.some((c) => c[0] === "rm")).toBe(false);
+  });
+
+  // Honest-unknown: a removal docker did not confirm is not reported as one.
+  // MUTATION: ignore the `rm -f` result at the deadline — the refusal says
+  // "its container was removed" over a failed removal and this fails.
+  it("a container the deadline could not remove is said to be possibly still running, with the command", async () => {
+    const { calls, detach } = setup([
+      stamped("s1"),
+      (a) => (a[0] === "run" ? OK : undefined),
+      (a) => (a[0] === "inspect" ? { ...OK, stdout: "true\n" } : undefined),
+      (a) =>
+        a[0] === "rm" ? fail("Error response from daemon: cannot remove: device busy") : undefined,
+    ]);
+    const r = await detach(["start", "--key", "K"]);
+    expect(r).toMatchObject({ ok: false });
+    const why = (r as { errors: string[] }).errors[0]!;
+    expect(why).toMatch(/did not say it started within 10s/);
+    expect(why).not.toMatch(/was removed/);
+    expect(why).toMatch(
+      /could not be removed \(Error response from daemon: cannot remove: device busy\)/,
+    );
+    expect(why).toMatch(/may still be running/);
+    expect(why).toMatch(/docker rm -f qcr-scan-default-tok1/);
+    expect(calls.at(-1)).toEqual(["rm", "-f", "qcr-scan-default-tok1"]);
+  });
+
+  // A removal that failed leaves a driver that said it started in the
+  // meantime running: its run is the outcome, not a refusal.
+  it("a driver that says it started while its removal failed is the outcome", async () => {
+    const { home, detach } = setup([
+      stamped("s1"),
+      (a) => (a[0] === "run" ? OK : undefined),
+      (a) => (a[0] === "inspect" ? { ...OK, stdout: "true\n" } : undefined),
+      (a) => {
+        if (a[0] !== "rm") return undefined;
+        writeStartedFile(join(home, "scan/started/tok1.json"), {
+          ok: true,
+          run: RUN as never,
+          log: "/qcr-state/scan/driver.log",
+        });
+        return fail("docker timed out after 20000 ms");
+      },
+    ]);
+    expect(await detach(["start", "--key", "K"])).toMatchObject({ ok: true, run: RUN });
+  });
+
+  // Sibling of the deadline: a `docker run` that failed may still have made
+  // its container, and a removal docker refused leaves it there.
+  // MUTATION: ignore the `rm -f` result after a failed `docker run` — the
+  // refusal never says a container may be left, and this fails.
+  it("a failed docker run whose container could not be removed says so; one that made none does not", async () => {
+    const left = setup([
+      stamped("s1"),
+      (a) =>
+        a[0] === "run" && a.includes("--detach")
+          ? fail("docker timed out after 10000 ms")
+          : undefined,
+      (a) => (a[0] === "rm" ? fail("Cannot connect to the Docker daemon") : undefined),
+    ]);
+    const r = await left.detach(["start", "--key", "K"]);
+    expect((r as { errors: string[] }).errors[0]).toMatch(
+      /could not start: docker timed out .*qcr-scan-default-tok1 could not be removed \(Cannot connect to the Docker daemon\).*docker rm -f qcr-scan-default-tok1/,
+    );
+    const none = setup([
+      stamped("s1"),
+      (a) => (a[0] === "run" && a.includes("--detach") ? fail("invalid mount config") : undefined),
+      (a) => (a[0] === "rm" ? fail("Error: No such container: qcr-scan-default-tok1") : undefined),
+    ]);
+    expect(await none.detach(["start", "--key", "K"])).toEqual({
+      ok: false,
+      errors: ["the scan container could not start: invalid mount config"],
+    });
+  });
+
   it("refuses an image built from other code, and says how to rebuild it", async () => {
     const { calls, detach } = setup([stamped("old0")]);
     const r = await detach(["start", "--key", "K"]);
@@ -1116,6 +1218,8 @@ describe("the sandboxed launch", () => {
     const { detach } = setup([
       stamped("s1"),
       (a) => (a[0] === "run" ? fail("docker: Error response from daemon: Conflict.") : undefined),
+      // A refused run made no container: docker's answer to its removal.
+      (a) => (a[0] === "rm" ? fail("Error: No such container: qcr-scan-default-tok1") : undefined),
     ]);
     expect(await detach(["start", "--key", "K"])).toEqual({
       ok: false,

@@ -741,6 +741,23 @@ function sweepStarted(dir: string, olderThanMs: number): void {
   }
 }
 
+/** `docker rm -f` of a launch's container, and what is left when docker did
+ * not confirm it: a container that is not there is gone; any other failure
+ * may have left it running, and says how to remove it. */
+async function removeContainer(
+  docker: DockerRunner,
+  name: string,
+): Promise<{ ok: true } | { ok: false; left: string }> {
+  const r = await docker(["rm", "-f", name]);
+  if (r.ok) return { ok: true };
+  const why = dockerFailureLine(r);
+  if (/no such container/i.test(why)) return { ok: true };
+  return {
+    ok: false,
+    left: `its container ${name} could not be removed (${why}) and may still be running — remove it with \`docker rm -f ${name}\``,
+  };
+}
+
 /** A container name docker accepts, unique per launch. */
 export function scanContainerName(install: string, token: string): string {
   return `qcr-scan-${install}-${token}`;
@@ -859,9 +876,13 @@ export function dockerDetach<R = unknown>(
     const left = (): number => Math.max(0, timeoutMs - (now() - t0));
     const run = await deps.docker(scanRunArgv(plan, argv), { timeoutMs: Math.max(1, left()) });
     if (!run.ok) {
-      // A run that timed out may still have made its container.
-      await deps.docker(["rm", "-f", plan.name]);
-      return refuse(`the scan container could not start: ${dockerFailureLine(run)}`);
+      // A run that timed out may still have made its container: removed, and
+      // a removal docker did not confirm is said, never assumed.
+      const removed = await removeContainer(deps.docker, plan.name);
+      return refuse(
+        `the scan container could not start: ${dockerFailureLine(run)}` +
+          (removed.ok ? "" : ` — ${removed.left}`),
+      );
     }
     const read = (): StartOutcome<R> | null => {
       let text: string;
@@ -896,12 +917,20 @@ export function dockerDetach<R = unknown>(
         );
       }
       if (left() <= 0) {
-        await deps.docker(["rm", "-f", plan.name]);
-        // It may have answered while it was being removed.
+        // It may have answered while the inspect above ran: an answer on disk
+        // is the outcome, and a driver that gave one is never removed.
+        const answered = read();
+        if (answered) return answered;
+        const removed = await removeContainer(deps.docker, plan.name);
+        // It may have answered while it was being removed. A refusal stands
+        // either way; a start stands only when the removal failed, since the
+        // driver that said it may then still be running.
         const late = read();
-        if (late && !late.ok) return late;
+        if (late && (!late.ok || !removed.ok)) return late;
         return refuse(
-          `the scan driver did not say it started within ${Math.round(timeoutMs / 1000)}s — its container was removed; see ${log.path}`,
+          `the scan driver did not say it started within ${Math.round(timeoutMs / 1000)}s — ` +
+            (removed.ok ? "its container was removed" : removed.left) +
+            `; see ${log.path}`,
         );
       }
       await sleep(Math.min(pollMs, Math.max(1, left())));
