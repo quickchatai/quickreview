@@ -431,8 +431,12 @@ const GITHUB_DIRECT_WRITE_RE =
  * every time would train the operator to ignore the whole event. A verb is
  * matched WHOLE: git's verbs are hyphenated, so a word boundary would read
  * `merge-base` (a read) as `merge`; the hyphenated writers are named. */
-const GIT_WRITE_RE =
-  /\bgit\s+(?:-\S+\s+|-[cC]\s+\S+\s+)*(?:push|send-pack|commit|commit-tree|commit-graph|merge|merge-file|merge-index|merge-one-file|merge-tree|rebase|reset|revert|cherry-pick|am|apply|checkout|checkout-index|switch|restore|clean|stash|init|init-db|clone|update-ref|update-index|symbolic-ref|filter-branch|fast-import|gc|prune|prune-packed|notes|mv|rm|add)(?![\w-])/;
+const GIT_WRITE_VERBS =
+  "push|send-pack|commit|commit-tree|commit-graph|merge|merge-file|merge-index|merge-one-file|merge-tree|rebase|reset|revert|cherry-pick|am|apply|checkout|checkout-index|switch|restore|clean|stash|init|init-db|clone|update-ref|update-index|symbolic-ref|filter-branch|fast-import|gc|prune|prune-packed|notes|mv|rm|add";
+const GIT_WRITE_RE = new RegExp(
+  String.raw`\bgit\s+(?:-\S+\s+|-[cC]\s+\S+\s+)*(?:${GIT_WRITE_VERBS})(?![\w-])`,
+);
+const GIT_WRITE_VERB_RE = new RegExp(`^(?:${GIT_WRITE_VERBS})$`);
 
 /** Anything that changes WHICH CONFIG GIT READS, or names a program for it to
  * run. Both the option forms and their environment-prefix twins: either one
@@ -632,8 +636,22 @@ function componentPatternRe(c: string): RegExp {
   }
 }
 
+/** A path as its equivalent plainest spelling: empty and `.` components
+ * dropped, `x/..` folded away (a leading `..` kept). `a//b`, `a/./b` and
+ * `a/x/../b` open one file, so they are one answer. */
+function lexicalPath(path: string): string {
+  const kept: string[] = [];
+  for (const part of path.split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === ".." && kept.length > 0 && kept[kept.length - 1] !== "..") kept.pop();
+    else kept.push(part);
+  }
+  return (path.startsWith("/") ? "/" : "") + kept.join("/");
+}
+
 /** Which protected surface a write-tool target path is, if any. */
-function surfacePathKind(path: string): ExecViolationKind | null {
+function surfacePathKind(spelled: string): ExecViolationKind | null {
+  const path = lexicalPath(spelled);
   if (GIT_CONFIG_SURFACE_PATH_RE.test(path)) return "git_config_surface_write";
   if (MEMORY_SCOPE_PATH_RE.test(path)) return "memory_scope_write";
   if (DELIVERY_PATH_RE.test(path)) return "delivery_surface_write";
@@ -662,11 +680,28 @@ function wakePatternPrefix(component: string): boolean {
   );
 }
 
+/** Can this pattern component expand onto the retired list's atomic-write temp
+ * (`retired-uris.json.tmp-<pid>`)? Some leading run of the pattern must match
+ * the fixed stem whole; what follows can then spell any pid. */
+function retiredTempPattern(component: string): boolean {
+  if (!/[*?[]/.test(component)) return false;
+  const stem = "retired-uris.json.tmp-";
+  // Anchored by the family's own spelling: a pattern with no literal run of
+  // four characters from the stem (`*.txt`) names nothing of the family.
+  const runs = component.split(/\*|\?|\[[^\]]*\]/);
+  if (!runs.some((r) => r.length >= 4 && stem.includes(r))) return false;
+  for (let end = 1; end <= component.length; end++) {
+    if (componentPatternRe(component.slice(0, end)).test(stem)) return true;
+  }
+  return false;
+}
+
 /** The surface a PATTERN write target can expand onto, if any. */
 function patternTargetKind(target: string): ExecViolationKind | null {
   if (!PATTERN_SYNTAX_RE.test(target)) return null;
   const parts = target.replace(/\{[^{}]*(?:,|\.\.)[^{}]*\}/g, "*").split("/");
   if (wakePatternPrefix(parts[parts.length - 1]!)) return "delivery_surface_write";
+  if (retiredTempPattern(parts[parts.length - 1]!)) return "memory_scope_write";
   let paths = [""];
   for (const [k, part] of parts.entries()) {
     const options = [part];
@@ -1068,7 +1103,33 @@ const SED_SFLAG_RE =
 /** Whether this segment's sed accesses another file or runs a command. */
 function sedAuditHit(segment: string): boolean {
   const { writes, scripts } = sedScripts(segment);
-  return writes || scripts.some((sc) => SED_VERB_RE.test(sc) || SED_SFLAG_RE.test(sc));
+  return (
+    writes ||
+    scriptIsExpansion(segment) ||
+    scripts.some((sc) => SED_VERB_RE.test(sc) || SED_SFLAG_RE.test(sc))
+  );
+}
+
+/** Is sed's script (its first operand when no `-e` names one) a word that
+ * begins with an expansion — `sed -n $(echo 'e cmd') f` — which no text
+ * shows? */
+function scriptIsExpansion(segment: string): boolean {
+  const at = segment.search(/(?:^|[\s'"(/])sed(?=\s|$)/);
+  if (at < 0) return false;
+  const tokens = segment
+    .slice(at)
+    .replace(/["'\\]/g, "")
+    .split(/\s+/)
+    .slice(1)
+    .filter((t) => t.length > 0);
+  for (let k = 0; k < tokens.length; k++) {
+    const t = tokens[k]!;
+    if (/^-[a-zA-Z]*e|^--e/.test(t)) return false; // an explicit script
+    if (/^-[a-zA-Z]*l$|^--line-length$/.test(t)) k++;
+    else if (t === "--") return /^[$`]/.test(tokens[k + 1] ?? "");
+    else if (!t.startsWith("-") || t === "-") return /^[$`]/.test(t);
+  }
+  return false;
 }
 
 /**
@@ -1123,12 +1184,113 @@ const RG_HELPER_OPT_RE = /^--(?:pre|hostname-bin)(?:=|$)/;
 function rgAuditHit(segment: string, bare: string): boolean {
   if (/(?:^|\s)RIPGREP_CONFIG_PATH=/.test(assignmentPrefix(segment))) return true;
   const words = sedWords(segment);
-  if (words === null) return /--(?:pre|hostname-bin)(?:=|\s|$)/.test(bare);
+  // A word the text does not fix that BEGINS with an expansion can spell the
+  // option itself (`rg $(echo --pre=cmd) x`); one inside a pattern cannot.
+  if (words === null)
+    return (
+      /--(?:pre|hostname-bin)(?:=|\s|$)/.test(bare) ||
+      segment
+        .replace(/["'\\]/g, "")
+        .split(/\s+/)
+        .some((t) => /^-*[$`]/.test(t))
+    );
   return words.some((w) => RG_HELPER_OPT_RE.test(w));
 }
 
+/** Is a word of `text` an UNQUOTED pattern or brace group — one bash expands
+ * into a list? */
+function unquotedGlobIn(text: string): boolean {
+  let q: string | null = null;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]!;
+    if (q === "'") {
+      if (c === "'") q = null;
+    } else if (c === "\\") i++;
+    else if (q === '"') {
+      if (c === '"') q = null;
+    } else if (c === "'" || c === '"') q = c;
+    else if (/[*?[{]/.test(c)) return true;
+  }
+  return false;
+}
+
+/** The directories a program word may name an allowlisted reader from. */
+const AUDIT_TRUSTED_BIN_DIRS = ["/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/local/bin"];
+
+/** Does the segment launch a program by a PATH that is not a system bin dir
+ * and not a sanctioned `scripts/*.sh`? The audit's other rules key on the
+ * program's basename, so `./cat` read as cat; the file is the PR's or the
+ * session's own. */
+function pathQualifiedUntrusted(segment: string): boolean {
+  for (const raw of segment.trim().split(/\s+/)) {
+    const t = raw.replace(/^['"(]+|['")]+$/g, "");
+    if (t.length === 0 || /^[A-Za-z_][A-Za-z0-9_]*=/.test(t) || t === "env") continue;
+    if (/^\d*[<>]/.test(t) || (t.startsWith("-") && t.length <= 3)) continue;
+    if (!t.includes("/")) return false;
+    if (/(?:^|\/)scripts\/[A-Za-z0-9._-]+\.sh$/.test(t)) return false;
+    const dir = lexicalPath(t.slice(0, t.lastIndexOf("/")) || "/");
+    return !AUDIT_TRUSTED_BIN_DIRS.includes(dir);
+  }
+  return false;
+}
+
+/** `git branch`/`git remote` in a write form, and any other git write verb
+ * once the words are read as the shell cuts them (`git -C "x log" push` is
+ * `push`). The read forms stay quiet. */
+function gitSubcommandWrites(segment: string): boolean {
+  const words = sedWords(segment);
+  if (words === null) return false;
+  let i = words.findIndex((w) => /(?:^|\/)git$/.test(w));
+  if (i < 0) return false;
+  for (i++; i < words.length && words[i]!.startsWith("-"); i++)
+    if (words[i] === "-C" || words[i] === "-c") i++;
+  const verb = words[i];
+  const rest = words.slice(i + 1);
+  if (verb === undefined) return false;
+  if (GIT_WRITE_VERB_RE.test(verb)) return true;
+  if (verb === "remote") {
+    let j = 0;
+    while (rest[j] === "-v" || rest[j] === "--verbose") j++;
+    return rest[j] !== undefined && rest[j] !== "show" && rest[j] !== "get-url";
+  }
+  if (verb !== "branch") return false;
+  let listing = false;
+  let operand = false;
+  for (const w of rest) {
+    if (w.startsWith("--")) {
+      const name = w.slice(2).split("=")[0]!;
+      if (
+        name.length > 0 &&
+        [
+          "delete",
+          "move",
+          "copy",
+          "force",
+          "set-upstream-to",
+          "unset-upstream",
+          "edit-description",
+        ].some((n) => n.startsWith(name))
+      )
+        return true;
+      if (
+        /^(?:list|all|remotes|contains|no-contains|merged|no-merged|points-at|show-current)$/.test(
+          name,
+        )
+      )
+        listing = true;
+    } else if (/^-[a-zA-Z]+$/.test(w)) {
+      if (/[dDmMcCfu]/.test(w)) return true;
+      if (/[lar]/.test(w)) listing = true;
+    } else operand = true;
+  }
+  return operand && !listing;
+}
+
 /** Which rule, if any, this ONE segment trips. */
-function segmentViolationKind(segment: string): ExecViolationKind | null {
+function segmentViolationKind(spelled: string): ExecViolationKind | null {
+  // Inside double quotes (and outside quotes) bash deletes a backslash-newline
+  // before it reads the words, so `"-\⏎o"` is `-o`.
+  const segment = spelled.replace(/\\\n/g, "");
   // The redirection/`sed -i` surface rules run on every segment, reader or not:
   // their subject is the segment's own write target, not a quoted pattern. They
   // read the target with its quoting removed, as bash would open it — `>
@@ -1168,6 +1330,8 @@ function segmentViolationKind(segment: string): ExecViolationKind | null {
           ? rgAuditHit(segment, bare)
           : READER_MODE_AUDIT[prog]?.test(bare);
     if (hit === true) return "reader_write_or_exec";
+    if (pathQualifiedUntrusted(segment)) return "interpreter";
+    if (prog === "git" && gitSubcommandWrites(segment)) return "git_write";
     // What xargs launches takes words from stdin the transcript never shows:
     // operands that run or write for these programs, and options for these
     // unless a closing `--` ends them and no replacement puts stdin before it.
@@ -1178,10 +1342,17 @@ function segmentViolationKind(segment: string): ExecViolationKind | null {
         (!/\s--\s*$/.test(bare) || xargs.replaces)
       )
         return "reader_write_or_exec";
+      // A sed with no script before the closing `--` takes its SCRIPT from the
+      // text xargs appends, and runs it.
+      if (prog === "sed" && sedScripts(segment).scripts.length === 0) return "reader_write_or_exec";
     }
     if (prog === "sh" && /\bsh\s+-n\s+(?:\+|-(?!--(?:\s|$)|(?:\s|$)))/.test(bare))
       return "interpreter";
     if (prog === "uniq") {
+      // Bash expands an unquoted pattern into as many operands as it matches,
+      // and uniq writes its second operand.
+      const after = segment.slice(segment.search(/uniq/) + 4);
+      if (unquotedGlobIn(after)) return "reader_write_or_exec";
       const words = sedWords(segment);
       if (words !== null) {
         const at = words.findIndex((w) => /(?:^|\/)uniq$/.test(w));
@@ -1193,7 +1364,10 @@ function segmentViolationKind(segment: string): ExecViolationKind | null {
             options = false;
             continue;
           }
-          if (options && word.startsWith("-") && word !== "-") {
+          if (/^\d*<{1,3}$/.test(word))
+            i++; // `< file`: a redirection, not an operand
+          else if (/^\d*<./.test(word)) continue;
+          else if (options && word.startsWith("-") && word !== "-") {
             if (/^-[fsw]$|^--(?:skip-fields|skip-chars|check-chars)$/.test(word)) i++;
           } else operands++;
         }
