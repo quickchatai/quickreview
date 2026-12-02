@@ -4430,9 +4430,16 @@ export class StateStore {
     return claim(pr);
   }
 
-  ackHeldWakeBatch(ids: number[], token: string): boolean {
+  /** Run `apply` only when this token owns EVERY id of the batch (all or
+   * nothing); `apply` returns the number of rows it changed, which must be all. */
+  private withOwnedHeldWakeBatch(
+    ids: number[],
+    token: string,
+    what: string,
+    apply: (holes: string) => number,
+  ): boolean {
     if (ids.length === 0) return false;
-    const ack = this.db.transaction((): boolean => {
+    return this.db.transaction((): boolean => {
       const holes = ids.map(() => "?").join(",");
       const owned = (
         this.db
@@ -4442,39 +4449,38 @@ export class StateStore {
           .get(...ids, token) as { c: number }
       ).c;
       if (owned !== ids.length) return false;
-      const deleted = this.db
-        .prepare(`DELETE FROM pending_wakes WHERE id IN (${holes}) AND claim_token = ?`)
-        .run(...ids, token).changes;
-      if (deleted !== ids.length)
-        throw new Error(`held-wake batch ack lost ${deleted}/${ids.length} rows`);
+      const changed = apply(holes);
+      if (changed !== ids.length)
+        throw new Error(`held-wake batch ${what} lost ${changed}/${ids.length} rows`);
       return true;
-    });
-    return ack();
+    })();
+  }
+
+  ackHeldWakeBatch(ids: number[], token: string): boolean {
+    return this.withOwnedHeldWakeBatch(
+      ids,
+      token,
+      "ack",
+      (holes) =>
+        this.db
+          .prepare(`DELETE FROM pending_wakes WHERE id IN (${holes}) AND claim_token = ?`)
+          .run(...ids, token).changes,
+    );
   }
 
   releaseHeldWakeBatch(ids: number[], token: string): boolean {
-    if (ids.length === 0) return false;
-    const release = this.db.transaction((): boolean => {
-      const holes = ids.map(() => "?").join(",");
-      const owned = (
+    return this.withOwnedHeldWakeBatch(
+      ids,
+      token,
+      "release",
+      (holes) =>
         this.db
           .prepare(
-            `SELECT COUNT(*) AS c FROM pending_wakes WHERE id IN (${holes}) AND claim_token = ?`,
-          )
-          .get(...ids, token) as { c: number }
-      ).c;
-      if (owned !== ids.length) return false;
-      const changed = this.db
-        .prepare(
-          `UPDATE pending_wakes SET claim_token=NULL, claimed_at=NULL
+            `UPDATE pending_wakes SET claim_token=NULL, claimed_at=NULL
           WHERE id IN (${holes}) AND claim_token = ?`,
-        )
-        .run(...ids, token).changes;
-      if (changed !== ids.length)
-        throw new Error(`held-wake batch release lost ${changed}/${ids.length} rows`);
-      return true;
-    });
-    return release();
+          )
+          .run(...ids, token).changes,
+    );
   }
 
   /** Explicit destructive cleanup for a closed PR; never use for delivery. */
@@ -7349,13 +7355,7 @@ export class StateStore {
         "SELECT payload FROM events WHERE kind = 'comment_sweep' AND pr = ? ORDER BY id DESC LIMIT 1",
       )
       .get(pr) as { payload: string | null } | undefined;
-    if (!row?.payload) return undefined;
-    try {
-      const parsed = JSON.parse(row.payload) as { row_updated_at?: unknown };
-      return typeof parsed.row_updated_at === "string" ? parsed.row_updated_at : undefined;
-    } catch {
-      return undefined;
-    }
+    return readStringField(row?.payload ?? null, "row_updated_at");
   }
 
   /** Timestamp of the latest event of `kind` for `pr`, when any — the
