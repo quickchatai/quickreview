@@ -11,7 +11,12 @@ import { PI_REFRESH_MARGIN_MS } from "@quickchatai/pi-quickreview/src/engine/aut
 import { parseLoginRefresh, LOGIN_REFRESH_DEFAULTS } from "../src/config.js";
 import { LOGIN_FILE_MODE as ATOMIC_MODE } from "../src/loginrefresh/atomic.js";
 import { LOGIN_FILE_MODE, acquireLoginLock } from "../src/loginrefresh/lock.js";
-import { PI_REFRESH_WINDOW_MS, type RefreshFn } from "../src/loginrefresh/refresher.js";
+import { LOGIN_STATUS_FILE } from "../src/loginrefresh/owner.js";
+import {
+  PI_REFRESH_WINDOW_MS,
+  STATUS_FILE,
+  type RefreshFn,
+} from "../src/loginrefresh/refresher.js";
 import { DEFAULT_LOGIN_MARGIN_MIN } from "../src/loginrefresh/types.js";
 
 const dirs: string[] = [];
@@ -53,5 +58,12 @@ describe("login refresher single-source policy", () => {
     const bad: RefreshFn = async () => ({ refresh: "r", expires: 1 });
     const ok: RefreshFn = async () => ({ access: "a", refresh: "r", expires: 1 });
     expect([bad, ok]).toHaveLength(2);
+  });
+  it("the supervisor names the status file through the shared constant, not a literal", () => {
+    // MUTATION: put "loginrefresh.status.json" back as a literal in supervisor.ts - this fails.
+    expect(LOGIN_STATUS_FILE).toBe(STATUS_FILE);
+    const sup = readFileSync(new URL("../src/loginrefresh/supervisor.ts", import.meta.url), "utf8");
+    expect(sup).toContain("LOGIN_STATUS_FILE");
+    expect(sup.replace(/^\s*\/\/.*$/gm, "")).not.toContain("loginrefresh.status.json");
   });
 });
