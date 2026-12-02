@@ -622,7 +622,20 @@ export function deployLines(st: DeployState, width: number): string[] {
         ),
       );
       for (const c of st.commits) lines.push(truncate(`  ${c}`, width));
-      if (st.commits.length === 0) lines.push(`  ${MUTED}none yet — nothing to ship${DRESET}`);
+      // No commit ahead is not "nothing to ship": `deployed..chosen` is empty
+      // too when the chosen release is OLDER than what runs. The tree diff
+      // decides, and an unread diff decides nothing.
+      if (st.commits.length === 0)
+        lines.push(
+          truncate(
+            st.diffstat === undefined
+              ? `  ${WARN}no commits ahead — whether the tree differs is unknown (git diff failed)${DRESET}`
+              : st.diffstat.length === 0
+                ? `  ${MUTED}none yet — nothing to ship${DRESET}`
+                : `  ${WARN}none ahead — ${st.version} is behind the deployed revision: a deploy rolls the VM back (DIFFSTAT below)${DRESET}`,
+            width,
+          ),
+        );
       if (st.diffstat && st.diffstat.length > 0) {
         lines.push(
           truncate(section("DIFFSTAT", `${dep.sha}..${st.versionRev ?? st.version}`), width),

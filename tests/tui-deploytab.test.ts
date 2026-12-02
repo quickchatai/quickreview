@@ -566,6 +566,30 @@ describe("deployLines", () => {
     expect(corrupt).not.toContain("nothing to deploy");
   });
 
+  it("an empty forward range is 'nothing to ship' only when the trees match — a release behind the VM is a rollback", () => {
+    // `git log deployed..chosen` is empty both when the chosen release IS the
+    // deployed tree and when it is an older one: the diff decides. MUTATION:
+    // push "nothing to ship" whenever commits is empty — the first two fail.
+    const base = {
+      deployed: { sha: "ccc3333", version: "1.3.0" },
+      version: "1.2.0",
+      versionRev: "aaa1111",
+      layout: "release" as const,
+      commits: [] as string[],
+    };
+    const text = (over: Partial<DeployState>) =>
+      stripAnsi(deployLines(emptyState({ ...base, ...over }), 160).join("\n"));
+    const rollback = text({ diffstat: [" 3 files changed, 10 insertions(+), 2 deletions(-)"] });
+    expect(rollback).not.toContain("nothing to ship");
+    expect(rollback).toContain("1.2.0 is behind the deployed revision");
+    expect(rollback).toContain("rolls the VM back");
+    expect(rollback).toContain("DIFFSTAT");
+    const unread = text({ diffstat: undefined });
+    expect(unread).not.toContain("nothing to ship");
+    expect(unread).toContain("whether the tree differs is unknown");
+    expect(text({ diffstat: [] })).toContain("nothing to ship");
+  });
+
   it("flags a deployed sha unknown to local git instead of pretending 0 pending", () => {
     const text = stripAnsi(
       deployLines(
