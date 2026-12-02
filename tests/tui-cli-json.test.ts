@@ -64,6 +64,29 @@ describe("whyJson", () => {
     expect(payload.ledger).toBeUndefined();
   });
 
+  // A thread is a root inline comment. The bot's reply in a thread it already
+  // has, and a submitted review's own body, are registry rows and no thread.
+  // MUTATION: count every bot_comments row of the PR again — this fails.
+  it("counts a thread once, however often the bot replies in it", () => {
+    seedPr(5013);
+    store.startRound(5013, "initial", ["pass-baseline"], 45);
+    store.registerBotComment(9001, 5013, "review");
+    store.registerBotComment(1001, 5013, "review_comment");
+    store.registerBotComment(1002, 5013, "review_comment");
+    store.registerBotComment(1003, 5013, "review_comment", null, 1001);
+    store.registerBotComment(1004, 5013, "review_comment", null, 1001);
+    expect(whyJson(store, 5013, join(tmp, "none")).threads).toEqual({ open: null, total: 2 });
+    // A reply first registered without its target (the webhook echo, the
+    // registry backfill) is filled in when the daemon's own write names it.
+    store.registerBotComment(1005, 5013, "review_comment");
+    expect(whyJson(store, 5013, join(tmp, "none")).threads.total).toBe(3);
+    store.registerBotComment(1005, 5013, "review_comment", null, 1002);
+    expect(whyJson(store, 5013, join(tmp, "none")).threads.total).toBe(2);
+    // …and a target once known is never cleared by a later bare write.
+    store.registerBotComment(1005, 5013, "review_comment");
+    expect(whyJson(store, 5013, join(tmp, "none")).threads.total).toBe(2);
+  });
+
   it("includes the archived ledger when present", () => {
     seedPr(7);
     const archive = join(tmp, "pr-7");

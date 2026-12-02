@@ -806,9 +806,6 @@ function keptFinding(f: DoubtedFinding): DoubtedFinding {
 export function whyJson(store: StateStore, n: number, archiveDir: string): WhyPayload {
   const pr = store.getPr(n);
   const rounds = store.roundsFor(n);
-  const threadTotal = store.db
-    .prepare("SELECT COUNT(*) AS c FROM bot_comments WHERE pr = ?")
-    .get(n) as { c: number };
   const payload: WhyPayload = {
     pr: n,
     known: pr !== undefined || rounds.length > 0,
@@ -840,7 +837,7 @@ export function whyJson(store: StateStore, n: number, archiveDir: string): WhyPa
     })),
     // The registry knows every bot thread; "open" needs GitHub truth the
     // daemon doesn't mirror, so it is UNKNOWN (null) — never the total.
-    threads: { open: null, total: threadTotal.c },
+    threads: { open: null, total: store.botThreadCount(n) },
     doubted: store.doubtedFindings(n).map(keptFinding),
     withheld: store.withheldFindings(n).map(keptFinding),
   };

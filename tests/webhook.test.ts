@@ -476,6 +476,32 @@ describe("interpretEvent — review comments", () => {
     });
   });
 
+  // The echo of the bot's own reply in a thread can register it before the
+  // daemon's write does: it must say which thread, or the reply counts as a
+  // thread of its own (`qcr why`). MUTATION: drop in_reply_to from the
+  // bot_comment interpretation — this fails.
+  it("registers the bot's own reply as a reply in its thread, never a thread of its own", async () => {
+    const payload = reviewCommentPayload({
+      comment: { id: 800003, in_reply_to_id: 800002, user: { login: BOT, type: "Bot" } },
+      sender: { login: BOT, type: "Bot" },
+    });
+    const i = interpretEvent(
+      "pull_request_review_comment",
+      "created",
+      payload,
+      deps(() => 4242),
+    );
+    expect(i).toMatchObject({ kind: "bot_comment", comment_id: 800003, in_reply_to: 800002 });
+    const store = new StateStore(":memory:");
+    try {
+      await applyInterpretation({ cfg, store }, i);
+      expect(store.isBotComment(800003, "review_comment")).toBe(true);
+      expect(store.botThreadCount((i as { pr: number }).pr)).toBe(0);
+    } finally {
+      store.close();
+    }
+  });
+
   it("ignores other bots", () => {
     const payload = reviewCommentPayload({
       comment: { user: { login: "coderabbit[bot]", type: "Bot" } },

@@ -1187,6 +1187,9 @@ describe("post.reply live", () => {
     // wrapper review (execboundary.ts isGatedReplyWrapper)
     expect(rig.store.isBotComment(9100, "review_comment")).toBe(true);
     expect(rig.store.botCommentIds(PR)).toContain(9100);
+    // …as a reply in thread 9001, never a thread of its own (`qcr why`).
+    // MUTATION: register the reply without its target — this fails.
+    expect(rig.store.botThreadCount(PR)).toBe(0);
   });
 
   const reply = async () => {
@@ -1216,6 +1219,7 @@ describe("post.reply live", () => {
     const out = await reply();
     expect(out.status).toBe("already_confirmed");
     expect(rig.store.isBotComment(9100, "review_comment")).toBe(true);
+    expect(rig.store.botThreadCount(PR)).toBe(0);
     expect(replyPosts()).toHaveLength(1);
   });
 

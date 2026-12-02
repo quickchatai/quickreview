@@ -618,7 +618,8 @@ export async function postReply(
       if (result.executed) {
         const res = result.response as { id?: number } | undefined;
         if (typeof res?.id === "number") {
-          deps.store.registerBotComment(res.id, input.pr, "review_comment");
+          // A reply in the thread, never a thread of its own.
+          deps.store.registerBotComment(res.id, input.pr, "review_comment", null, input.thread_id);
           registered = res.id;
         }
         deps.store.logEvent("pingpong_reply_posted", input.pr, {
@@ -1185,7 +1186,7 @@ export class ThreadDecisionWatcher {
           // post it again: a second copy is a duplicate on the thread and one
           // reply past the exchange cap.
           this.deps.ledger.recordReply(d.thread_id, d.pr, d.comment_id, (exchanges) => {
-            this.deps.store.registerBotComment(landed, d.pr, "review_comment");
+            this.deps.store.registerBotComment(landed, d.pr, "review_comment", null, d.thread_id);
             this.deps.store.logEvent("pingpong_reply_recovered", d.pr, {
               thread_id: d.thread_id,
               comment_id: d.comment_id,
