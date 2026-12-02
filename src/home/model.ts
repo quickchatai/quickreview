@@ -54,6 +54,7 @@ import {
   switchAutoReview,
   switchMemory,
   type Ask,
+  type ShowProof,
   type SwitchHost,
 } from "./switches.js";
 import { money, plural } from "./words.js";
@@ -1082,6 +1083,22 @@ export class HomeModel {
         this.held.delete(slot);
       },
       refresh: () => this.refresh(),
+      ...this.proofChat(),
+    };
+  }
+
+  /** The chat a proof round's whole review is put in, for going live (which
+   * asks the person to confirm they read it); none when the home has no
+   * chat. Advanced's go-live takes the same. */
+  proofChat(): { show?: ShowProof } {
+    const send = this.o.send;
+    if (!send) return {};
+    return {
+      show: ({ pr, review }) =>
+        send({
+          content: `**Proof round on #${pr}**: the review auto-review would post, in dry-run (nothing was posted).\n\n${review}`,
+          details: { repo: this.repo(), pr, proof: true },
+        }),
     };
   }
 

@@ -5,7 +5,7 @@
 // order, what was asked of the outside world, and what the panel shows.
 import { describe, expect, it } from "vitest";
 import { createHome } from "../extensions/home.js";
-import { CHOICE } from "../src/home/switches.js";
+import { CHOICE, goLive, type GoLiveHost } from "../src/home/switches.js";
 import {
   known,
   unknown,
@@ -482,6 +482,56 @@ describe("switching auto-review off", () => {
     expect(h.asked[2]!.options).toEqual([CHOICE.cancel, CHOICE.goLive]);
     expect(m.log).toEqual(["auto.running", "auto.proof", "auto.proofRound #12", "auto.goLive"]);
     expect(said).toMatch(/posts live now/);
+  });
+
+  // The notice holds three rows: the proof review is read whole, in the chat.
+  // MUTATION: drop host.show from goLive (the review said only as a notice)
+  // — the confirm is asked with nothing in the chat, and this fails.
+  it("the proof round's whole review is in the chat before the confirm that says it was read", async () => {
+    const review = Array.from({ length: 12 }, (_, i) => `line ${i + 1} of the review of #12`).join(
+      "\n",
+    );
+    const m = machine({ auto: "on-dry", pulls: [12], proofRound: { ok: true, detail: review } });
+    const h = await home(m, [CHOICE.goLive, CHOICE.proofRound, CHOICE.goLive]);
+    const ui = h.pi.ctx.ui as unknown as {
+      select: (t: string, o: string[]) => Promise<string | undefined>;
+    };
+    const inner = ui.select;
+    const inChat: string[] = [];
+    ui.select = async (title, options) => {
+      if (title.startsWith("Go live?"))
+        inChat.push(...h.pi.sent.map((x) => String((x as { content?: unknown }).content)));
+      return inner(title, options);
+    };
+    expect(await h.pi.tool("home_auto_review")).toMatch(/posts live now/);
+    expect(inChat).toHaveLength(1);
+    expect(inChat[0]).toContain(review);
+    expect(inChat[0]).toMatch(/proof round.*#12/i);
+    expect(h.pi.sentOptions.at(-1)).toMatchObject({ triggerTurn: false });
+  });
+
+  // MUTATION: run the proof round when the host has no chat to show it in —
+  // control.proofRound is called, and this fails.
+  it("with no chat to show the review in, no proof round runs and nothing goes live", async () => {
+    const m = machine({ auto: "on-dry", pulls: [12] });
+    const control = adaptersOver(m).autoReview.control!;
+    const said: string[] = [];
+    const host: GoLiveHost = {
+      say: (t) => void said.push(t),
+      refresh: async () => "",
+      selected: () => 12,
+    };
+    const asked: string[] = [];
+    const r = await goLive(host, control, {
+      select: async (t) => {
+        asked.push(t);
+        return CHOICE.proofRound;
+      },
+    });
+    expect(r).toMatch(/^not live: .*can't be shown/);
+    expect(asked).toEqual([]);
+    expect(m.log).toEqual(["auto.proof"]);
+    expect(said.join(" ")).toMatch(/read in full.*no chat/);
   });
 
   it("the second confirm is the person's: cancelling it after the proof round goes nowhere", async () => {

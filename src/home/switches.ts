@@ -66,7 +66,12 @@ export interface SwitchHost {
   hold(slot: "memory", v: Known<MemoryState>): void;
   release(slot: "autoReview" | "memory"): void;
   refresh(): Promise<string>;
+  /** The chat, for a proof round's whole review; absent: the home has none. */
+  show?: ShowProof;
 }
+
+/** Put a proof round's whole review in the chat, for the person to read. */
+export type ShowProof = (proof: { pr: number; review: string }) => void;
 
 const NEEDS_PERSON =
   "this switch asks the person in the home, and no one can answer here; nothing changed";
@@ -234,14 +239,18 @@ export interface GoLiveHost {
   refresh(): Promise<string>;
   /** The selected pull request, for a proof round. */
   selected(): number | null;
+  /** The chat: a proof round's review is read there whole, for a notice
+   * holds only a few rows of it. Absent: no proof round is run here. */
+  show?: ShowProof;
 }
 
 /**
  * Go live, from dry-run: a proof round first, then one more confirm, then
  * the go-live step (which re-checks the proof against the daemon's own
  * state). The proof round is the wizard's: the daemon reviews one real pull
- * request now, in dry-run, and the person reads what it would have posted.
- * A proof already recorded stands; the go-live step judges it.
+ * request now, in dry-run, and the person reads what it would have posted,
+ * whole, in the chat, before the confirm that says they read it. A proof
+ * already recorded stands; the go-live step judges it.
  */
 export async function goLive(
   host: GoLiveHost,
@@ -256,6 +265,14 @@ export async function goLive(
         "Going live needs a proof round first: one pull request reviewed in dry-run, which you read before anything posts. Select a pull request, then choose Go live again.";
       host.say(said, "warn");
       return "not live: no proof round yet, and no pull request is selected";
+    }
+    // a review the person cannot read whole is no proof they read it
+    if (host.show === undefined) {
+      host.say(
+        "Going live needs a proof round's review you read in full, and this home has no chat to show it in. Nothing changed.",
+        "warn",
+      );
+      return "not live: the proof round's review can't be shown in full here, so no proof round was run";
     }
     const run = await ask.select(
       `Going live needs a proof round first: auto-review reviews #${pr} now, in dry-run, and shows you what it would post. Nothing is posted.`,
@@ -273,7 +290,8 @@ export async function goLive(
       host.say(`The proof round did not finish: ${r.detail}`, "warn");
       return `not live: the proof round did not finish: ${r.detail}`;
     }
-    host.say(r.detail, "ok");
+    host.show({ pr, review: r.detail });
+    host.say(`The proof round's review of #${pr} is in the chat: read it, then answer.`, "ok");
     proven = pr;
   }
   const go = await ask.select(

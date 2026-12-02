@@ -37,6 +37,7 @@ import {
   type Known,
 } from "../src/home/ports.js";
 import { switchOnRegistry, SWITCH_ON_ORDER } from "../src/home/switchon.js";
+import { CHOICE } from "../src/home/switches.js";
 import {
   OnboardingEngine,
   type OnboardAdapters,
@@ -133,6 +134,8 @@ interface Control {
   proof?: { pr: number; verdict: string };
   /** `[github] auth`: whose name a live post goes out under (default: the App). */
   postsAs?: Known<"user" | "app">;
+  /** What a proof round comes to (default: no daemon here to run one). */
+  proofRound?: { ok: true; detail: string };
 }
 
 function control(c: Control): AutoReviewControl {
@@ -142,7 +145,7 @@ function control(c: Control): AutoReviewControl {
     postsAs: async () => c.postsAs ?? known("app"),
     switchOn: async () => ({ ok: true, started: true, live: false, detail: "on", steps: [] }),
     proof: async () => c.proof ?? null,
-    proofRound: async () => ({ ok: false, detail: "no daemon here" }),
+    proofRound: async () => c.proofRound ?? { ok: false, detail: "no daemon here" },
     goLive: async () => {
       c.goLive++;
       return { ok: true, detail: "Auto-review posts live now." };
@@ -155,12 +158,27 @@ function control(c: Control): AutoReviewControl {
 function adapters(
   ctl?: AutoReviewControl,
   state: AutoReviewStatus["state"] = "on-dry",
+  pulls: number[] = [],
 ): HomeAdapters {
   return {
     login: { providers: async () => known(["openai-codex"]) },
     github: {
       user: async () => known("octo"),
-      openPulls: async () => known([]),
+      openPulls: async () =>
+        known(
+          pulls.map((n) => ({
+            number: n,
+            title: `PR ${n}`,
+            author: "octo",
+            updatedAt: new Date(NOW - n * 60_000).toISOString(),
+            isDraft: false,
+            additions: 1,
+            deletions: 1,
+            changedFiles: 1,
+            headRefName: `b${n}`,
+            headSha: `sha${n}`,
+          })),
+        ),
       openInBrowser: async () => ({ ok: true }),
     },
     repo: { repo: async () => known("acme/widgets") },
@@ -193,6 +211,8 @@ async function openHome(
   ctl?: AutoReviewControl,
   /** What the running daemon's own status says. */
   state?: AutoReviewStatus["state"],
+  /** The open pull requests the home lists (the first is selected). */
+  pulls?: number[],
 ): Promise<Home> {
   const pi = fakePi({ select: person.select });
   const answers = [...(person.inputs ?? [])];
@@ -205,7 +225,7 @@ async function openHome(
     },
   });
   await createHome({
-    adapters: adapters(ctl, state),
+    adapters: adapters(ctl, state, pulls),
     model: "openai-codex/gpt-6.1-sol",
     tools: "reviewer",
     every: () => () => {},
@@ -492,6 +512,30 @@ describe("dry-run or live", () => {
     expect(h.pi.selects[2]?.title).toMatch(/^Go live\? You have read the review of #7\./);
     expect(c.goLive).toBe(1);
     expect(h.text()).toMatch(/Auto-review posts live now/);
+  });
+
+  // MUTATION: drop `show` from the go-live host HomeAdvanced.posting builds
+  // — no proof round runs from Advanced, and this fails.
+  it("Go live runs the proof round on the selected PR, its whole review in the chat before the confirm", async () => {
+    const review = Array.from({ length: 12 }, (_, i) => `line ${i + 1} of the review`).join("\n");
+    const c: Control = { dryRun: known(true), goLive: 0, proofRound: { ok: true, detail: review } };
+    let atConfirm: unknown[] | null = null;
+    let h: Home | null = null;
+    h = await openHome(
+      recordingPort([]),
+      {
+        select: picking(ADVANCED.posting, (title, options) => {
+          if (title.startsWith("Go live?")) atConfirm = [...(h?.pi.sent ?? [])];
+          return options.includes(CHOICE.proofRound) ? CHOICE.proofRound : GO_LIVE;
+        }),
+      },
+      control(c),
+      "on-dry",
+      [12],
+    );
+    expect(await h.pi.tool("home_advanced")).toMatch(/posts live now/);
+    expect(c.goLive).toBe(1);
+    expect(JSON.stringify(atConfirm)).toContain(JSON.stringify(review).slice(1, -1));
   });
 
   // MUTATION: run control.goLive from the posting choice without the proof flow — this fails.

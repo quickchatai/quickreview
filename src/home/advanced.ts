@@ -62,7 +62,7 @@ import {
 import { VM_DEPLOY_STEP_ID, vmDeployStep } from "../onboard/steps/vmdeploy.js";
 import type { AutoReviewControl, AutoReviewStatus, Known } from "./ports.js";
 import { switchOnRegistry, type SwitchOnStepOptions } from "./switchon.js";
-import { goLive, postsUnder, type Ask } from "./switches.js";
+import { goLive, postsUnder, type Ask, type ShowProof } from "./switches.js";
 
 /** The choices, in the person's words. */
 export const ADVANCED = {
@@ -130,6 +130,9 @@ export interface HomeAdvancedOptions {
   refresh: () => Promise<string>;
   /** The selected pull request: going live's proof round reviews it. */
   selected?: () => number | null;
+  /** The chat, where going live's proof round shows its whole review.
+   * Absent: no proof round is run from here. */
+  show?: ShowProof;
 }
 
 const NEEDS_PERSON =
@@ -373,6 +376,7 @@ export class HomeAdvanced {
         say: (text, kind) => this.o.say(text, kind),
         refresh: () => this.o.refresh(),
         selected: () => this.o.selected?.() ?? null,
+        ...(this.o.show ? { show: this.o.show } : {}),
       },
       control,
       ask,
