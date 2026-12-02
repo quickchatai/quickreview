@@ -117,15 +117,13 @@ describe("a wake's checkout", () => {
     trackPr(rig.store, PR);
     const head = "c".repeat(40);
     rig.store.upsertPr({ ...rig.store.getPr(PR)!, head_sha: head });
-    const ensure = vi
-      .spyOn(rig.host.lifecycle.worktrees, "ensureWorktree")
-      .mockResolvedValue({
-        path: "wt",
-        head_sha: head,
-        base_ref: "",
-        base_sha: "",
-        merge_base: "",
-      });
+    const ensure = vi.spyOn(rig.host.lifecycle.worktrees, "ensureWorktree").mockResolvedValue({
+      path: "wt",
+      head_sha: head,
+      base_ref: "",
+      base_sha: "",
+      merge_base: "",
+    });
     await rig.hooks.inject(PR, "recheck: the head moved");
     expect(ensure).toHaveBeenCalledWith(PR, { expectedHead: head });
   });
