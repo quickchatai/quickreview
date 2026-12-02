@@ -7960,10 +7960,15 @@ export class StateStore {
     return someMarkHasKey(rows, key);
   }
 
-  /** The heads a recheck upheld on `pr` at or after `since` (every one when null). */
-  recheckUpheldHeads(pr: number, since: string | null): string[] {
+  /** The heads a recheck decided on `pr` at or after `since` (every one when
+   * null), whichever way it decided: an uphold, or a request_changes — which
+   * re-opened a finding, so its session rewrote the ledger at that head
+   * (prompts/round-recheck.md), and which opens no round either. */
+  recheckHeads(pr: number, since: string | null): string[] {
     const rows = this.db
-      .prepare("SELECT payload FROM events WHERE kind = 'recheck_upheld' AND pr = ? AND ts >= ?")
+      .prepare(
+        "SELECT payload FROM events WHERE kind IN ('recheck_upheld', 'recheck_request_changes') AND pr = ? AND ts >= ?",
+      )
       .all(pr, since ?? "") as Array<{ payload: string | null }>;
     // An unreadable mark names no head.
     return rows

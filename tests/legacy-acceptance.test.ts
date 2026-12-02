@@ -89,6 +89,22 @@
 //      the companion's inject dir or consumed in its `.done/`, and delivers
 //      nothing twice (legacyInboxInjectName, src/tui/inboxpull.ts). The bot
 //      keeps an item until a pull acks it.
+//  12. a PR's local review state under the repository as it was spelled:
+//      a PR's state key names the repository in lower case (prTargetKey,
+//      packages/pi-plugin/src/reviewstate.ts), as GitHub names one
+//      repository in any case. A build before that kept the spelling the
+//      person gave, `pr:Owner/Repo#5`; a review of that spelling still
+//      builds on it when the folded key has no state (legacyPrTargetKeys,
+//      loadTargetState), and the home's Reviewed list reads a state of any
+//      spelling (reviewsPort.latest, src/home/reviews.ts). Every PR reviewed
+//      from a checkout before the fold has that file.
+//  13. a detached review's target claim as an older build made it: one file,
+//      `locks/<hash>.json`, naming its run. A claim is a directory now (its
+//      one entry named after the run, so it is freed by ownership; `start`
+//      in src/reviewdetach.ts). A run an older qcr started keeps running
+//      across an update, and the older file still holds its target while
+//      that run is running: a start of it is refused, never a second review
+//      beside it. The older build's own run frees the file.
 // Not a fold: regression.ts's Recommendation "ask-owner-legacy" → "ask-owner" —
 // that value is produced and rendered only, never parsed back, so there is no
 // input side to keep.
@@ -193,10 +209,15 @@ import {
   type SessionHooks,
 } from "@quickchatai/pi-quickreview/src/types.js";
 import {
+  legacyPrTargetKeys,
   loadProfileState,
+  loadTargetState,
+  prTargetKey,
   profileStateKey,
   type ReviewState,
 } from "@quickchatai/pi-quickreview/src/reviewstate.js";
+import { reviewsPort, type ReviewsPortDeps } from "../src/home/reviews.js";
+import { runDetachedVerb, type DetachDeps } from "../src/reviewdetach.js";
 import { HEAVY_TIMEOUT_MS } from "./helpers/suite-timeouts.js";
 import { fakeStreams, installScanRig, okSsh } from "./helpers/tui-rig.js";
 
@@ -1784,6 +1805,145 @@ describe("an inbox item's inject file under its older name: never delivered twic
       if (sub !== "") expect(readdirSync(injectDir).filter((f) => f.endsWith(".md"))).toEqual([]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+// ---- fold 12: a PR's review state under the repository as it was spelled ----
+
+describe("a PR's review state kept under the repository as the person spelled it", () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "legacy-pr-state-"));
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+  const pathOf = (key: string): string =>
+    join(dir, `${createHash("sha256").update(key).digest("hex").slice(0, 20)}.json`);
+  const stateAt = (target: string, head: string): ReviewState => ({
+    version: 1,
+    target,
+    rounds: [
+      {
+        round_no: 1,
+        head_sha: head,
+        base_sha: "b",
+        merge_base: "m",
+        reviewed_at: "2026-11-01T00:00:00Z",
+        verdict: null,
+        scope: "full",
+        cost_usd: 0.5,
+      },
+    ],
+    rows: [],
+    checks: [],
+  });
+  const save = (s: ReviewState, profile = ""): void =>
+    writeFileSync(pathOf(profileStateKey(s.target, profile)), JSON.stringify(s));
+
+  // MUTATION: read only the folded key in loadTargetState — this fails.
+  it("a state an older build kept under `Acme/Widgets` is still built on, as the folded key's", () => {
+    save(stateAt("pr:Acme/Widgets#5", "aaa"));
+    const key = prTargetKey("Acme/Widgets", 5);
+    expect(key).toBe("pr:acme/widgets#5");
+    expect(legacyPrTargetKeys("Acme/Widgets", 5)).toEqual(["pr:Acme/Widgets#5"]);
+    const got = loadTargetState(pathOf, key, legacyPrTargetKeys("Acme/Widgets", 5), "");
+    expect(got?.rounds[0]?.head_sha).toBe("aaa");
+    // re-keyed: the run's save keeps it under the key it is read by now
+    expect(got?.target).toBe(key);
+    // a named profile reads the older spelling's own file by the same rule
+    save(stateAt("pr:Acme/Widgets#5", "bbb"), "security");
+    expect(
+      loadTargetState(pathOf, key, legacyPrTargetKeys("Acme/Widgets", 5), "security")?.rounds[0]
+        ?.head_sha,
+    ).toBe("bbb");
+  });
+
+  it("the folded key's own state wins over the older spelling's; a folded spelling has no older key", () => {
+    save(stateAt("pr:Acme/Widgets#5", "aaa"));
+    save(stateAt("pr:acme/widgets#5", "ccc"));
+    const key = prTargetKey("Acme/Widgets", 5);
+    expect(
+      loadTargetState(pathOf, key, legacyPrTargetKeys("Acme/Widgets", 5), "")?.rounds[0]?.head_sha,
+    ).toBe("ccc");
+    expect(legacyPrTargetKeys("acme/widgets", 5)).toEqual([]);
+  });
+
+  // MUTATION: match the `pr:<repo>#` prefix case-sensitively in reviewsPort's
+  // `latest` (src/home/reviews.ts) — this fails.
+  it("the home's Reviewed list reads a PR's state under any spelling of the repository", async () => {
+    const state = join(dir, "review", "acme--widgets--abc", "state");
+    mkdirSync(state, { recursive: true });
+    writeFileSync(join(state, "older.json"), JSON.stringify(stateAt("pr:Acme/Widgets#5", "aaa")));
+    writeFileSync(join(state, "folded.json"), JSON.stringify(stateAt("pr:acme/widgets#6", "bbb")));
+    const deps = {
+      registry: join(dir, "review", "detached"),
+      reportsDir: join(dir, "home", "reviews"),
+      reviewHome: join(dir, "review"),
+      detach: { alive: () => false },
+      now: () => Date.parse("2026-11-02T00:00:00Z"),
+    } as unknown as ReviewsPortDeps;
+    for (const repo of ["acme/widgets", "Acme/Widgets"]) {
+      const got = await reviewsPort(deps).latest(repo);
+      expect(got.kind).toBe("known");
+      if (got.kind === "known") expect([...got.value.keys()].sort()).toEqual([5, 6]);
+    }
+  });
+});
+
+// ---- fold 13: a detached review's claim as an older build made it ------------
+
+describe("a detached review's target claim an older build made: one file naming its run", () => {
+  // MUTATION: drop the older claim's read from `start` (src/reviewdetach.ts)
+  // — a second review of the target starts beside the older build's, and
+  // this fails.
+  it("holds the target while its run is running, and not after", async () => {
+    const home = mkdtempSync(join(tmpdir(), "legacy-detached-claim-"));
+    try {
+      const key = "branch:o/r@feature";
+      const alive = new Set([4242]);
+      const lines: string[] = [];
+      const launched: string[] = [];
+      const deps: DetachDeps = {
+        home,
+        out: (l) => lines.push(l),
+        now: () => 1_000_000,
+        sleep: async () => {},
+        newId: () => `new${launched.length}`,
+        alive: (p) => alive.has(p),
+        kill: () => {},
+        identify: () => ({ ok: true, key, label: "feature" }),
+        launch: (l) => {
+          launched.push(l.runId);
+          return { ok: true, pid: 5000 + launched.length };
+        },
+      };
+      // what an older build left: its run's record and the one-file claim
+      mkdirSync(join(home, "runs", "older"), { recursive: true });
+      writeFileSync(
+        join(home, "runs", "older", "run.json"),
+        JSON.stringify({
+          run_id: "older",
+          key,
+          label: "feature",
+          argv: [],
+          pid: 4242,
+          started_at: 900_000,
+        }),
+      );
+      mkdirSync(join(home, "locks"), { recursive: true });
+      writeFileSync(
+        join(home, "locks", `${createHash("sha256").update(key).digest("hex").slice(0, 20)}.json`),
+        JSON.stringify({ run_id: "older", at: 900_000 }),
+      );
+      expect(await runDetachedVerb("start", [], true, deps)).toBe(1);
+      expect(JSON.parse(lines.at(-1)!).errors[0]).toMatch(/already running \(run older\)/);
+      expect(launched).toEqual([]);
+      // its run is over: the older file holds nothing
+      alive.clear();
+      expect(await runDetachedVerb("start", [], true, deps)).toBe(0);
+      expect(launched).toEqual(["new0"]);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
     }
   });
 });

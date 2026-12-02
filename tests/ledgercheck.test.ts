@@ -233,6 +233,63 @@ describe("enforceLedgerFreshness", () => {
     expect(injects).toEqual([`7:${ledgerRewriteWake(7, HEAD)}`]);
   });
 
+  // A recheck that decides request_changes re-opened a finding, so it rewrote
+  // the ledger at its head (prompts/round-recheck.md) — and it opens no round
+  // either. A push to C before round 1's delayed check leaves that head
+  // neither the PR's head nor an upheld one, yet it is newer work all the same.
+  // MUTATION: read only `recheck_upheld` events in StateStore.recheckHeads —
+  // both of these fail.
+  it("a delayed check for round N never rewrites a ledger a request-changes recheck since moved", async () => {
+    const B = "b".repeat(40);
+    const C = "c".repeat(40);
+    store.upsertPr({
+      number: 7,
+      state: "tracked",
+      head_sha: C,
+      title: "t",
+      author: "alice",
+      trigger_ts: null,
+      stale_recheck: 0,
+      migration_gate: 0,
+    });
+    const id = store.startRound(7, "first", ["pass-baseline"], 60, { head_sha: HEAD });
+    store.finishRound(id, "APPROVE", null);
+    store.logEvent("recheck_request_changes", 7, { file: "f", head_sha: B, reason: "regressed" });
+    writeLedger(7, `LEDGER PR #7 @ ${B.slice(0, 12)}\n- re-opened`);
+    const injects: string[] = [];
+    expect(await enforceLedgerFreshness(deps(injects), { pr: 7, roundNo: 1, headSha: HEAD })).toBe(
+      "superseded",
+    );
+    expect(injects).toEqual([]);
+    expect(store.heldWakes(7)).toEqual([]);
+    expect(store.ledgerNudgeSent(7, "round-1")).toBe(false);
+  });
+
+  it("a recheck uphold accepts the ledger a request-changes recheck since wrote", async () => {
+    const B = "b".repeat(40);
+    store.upsertPr({
+      number: 7,
+      state: "tracked",
+      head_sha: HEAD,
+      title: "t",
+      author: "alice",
+      trigger_ts: null,
+      stale_recheck: 0,
+      migration_gate: 0,
+    });
+    const id = store.startRound(7, "first", ["pass-baseline"], 60, { head_sha: "0".repeat(40) });
+    store.finishRound(id, "APPROVE", null);
+    store.logEvent("recheck_request_changes", 7, { file: "f", head_sha: B, reason: "regressed" });
+    // The uphold at HEAD changed nothing, so the ledger still names B.
+    writeLedger(7, `LEDGER PR #7 @ ${B}`);
+    const injects: string[] = [];
+    expect(
+      await enforceLedgerFreshness(deps(injects), { pr: 7, roundNo: null, headSha: HEAD }),
+    ).toBe("fresh");
+    expect(injects).toEqual([]);
+    expect(anomalyKinds()).toEqual([]);
+  });
+
   it("a round-less (recheck) check for a head the PR has moved past never queues a rewrite", async () => {
     store.upsertPr({
       number: 7,

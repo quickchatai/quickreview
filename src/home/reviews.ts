@@ -232,6 +232,10 @@ export function parseStillOpen(list: unknown): ReviewFinding[] {
   });
 }
 
+/** Do two spellings name one repository? GitHub names one in any case. */
+const sameRepo = (a: string | undefined, b: string): boolean =>
+  a !== undefined && a.toLowerCase() === b.toLowerCase();
+
 /** The PR a run reviews, from its target label (`PR owner/name#12`). */
 export function prOfTarget(target: string | undefined): { repo: string; pr: number } | null {
   const m = /^PR ([\w.-]+\/[\w.-]+)#(\d+)$/.exec(target ?? "");
@@ -362,8 +366,8 @@ export function reviewsPort(d: ReviewsPortDeps): ReviewsPort {
   const views = (repo: string): Known<RunView[]> => {
     try {
       return known(
-        listRunViews(d.registry, liveness).filter(
-          (r) => prOfTarget(str(r.view["target"]))?.repo === repo,
+        listRunViews(d.registry, liveness).filter((r) =>
+          sameRepo(prOfTarget(str(r.view["target"]))?.repo, repo),
         ),
       );
     } catch (err) {
@@ -455,7 +459,10 @@ export function reviewsPort(d: ReviewsPortDeps): ReviewsPort {
       } catch (err) {
         return unknown(`can't read the review state in ${d.reviewHome}: ${message(err)}`);
       }
-      const prefix = `pr:${repo}#`;
+      // A state's key names the repo in lower case (prTargetKey); one an
+      // older build saved keeps the spelling it was given. Either is this
+      // repo's.
+      const prefix = `pr:${repo.toLowerCase()}#`;
       for (const store of stores) {
         const dir = join(d.reviewHome, store, "state");
         let files: string[];
@@ -472,7 +479,7 @@ export function reviewsPort(d: ReviewsPortDeps): ReviewsPort {
           } catch {
             continue; // unreadable state is no state (reviewstate.ts)
           }
-          if (typeof s.target !== "string" || !s.target.startsWith(prefix)) continue;
+          if (typeof s.target !== "string" || !s.target.toLowerCase().startsWith(prefix)) continue;
           const pr = Number(s.target.slice(prefix.length));
           const last = Array.isArray(s.rounds) ? s.rounds[s.rounds.length - 1] : undefined;
           const at = last ? Date.parse(last.reviewed_at) : NaN;

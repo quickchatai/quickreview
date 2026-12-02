@@ -1249,6 +1249,37 @@ describe("the fate table", () => {
     expect(await fate(h)).toEqual([["F1", "unknown", null]]);
   });
 
+  // A LEFT anchor numbers the base's lines and a right-side one the head's:
+  // line numbers on different sides of the diff are not comparable, so
+  // nearness across sides proves nothing.
+  // MUTATION: drop the side check from `sameSite` (core finding-chain.ts) —
+  // both of these fail.
+  it("a next-round entry on the other side of the diff is not near it: gone after a change reads fixed", async () => {
+    const git = fakeGit({ "workers/ingest.py@a1..b2": true });
+    const h = threaded(git);
+    h.tick();
+    // Three lines down, but in the base's numbering: another place entirely.
+    h.round(H2, [posted({ key: "N1", line: 45, side: "LEFT" })]);
+    const out = await fate(h);
+    expect(out[0]).toEqual(["F1", "fixed", "gone_after_change"]);
+  });
+
+  it("a round naming it continues the entry on its own side, never the one across the diff", async () => {
+    const h = harness();
+    const r1 = h.round(H1, [
+      posted({ key: "L1", line: 42, side: "LEFT" }),
+      posted({ key: "R1", line: 44 }),
+    ]);
+    h.tick();
+    // One line from each by number; only R1 shares its side.
+    h.round(H2, [posted({ key: "N1", line: 43, raised_in_round: r1 })]);
+    await h.capture.capturePr(PR);
+    const carried = Object.fromEntries(
+      h.capture.outcomesFor(PR).map((o) => [o.finding_key, o.carried_to]),
+    );
+    expect(carried).toMatchObject({ L1: null, R1: "2:N1" });
+  });
+
   it("a human reply the bot held is upheld_after_reply — kept open, or posted again", async () => {
     const h = threaded();
     humanReply(h.store, { id: 808, root: 800, body: "I disagree.", at: h.tick() });

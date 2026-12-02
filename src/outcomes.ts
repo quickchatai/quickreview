@@ -81,11 +81,12 @@ import { prActivity, type PrActivity } from "./pr-activity.js";
 // A later round's entry is this finding only when that is provable: it names
 // this finding's thread or `settled:` it, or it names this finding's round in
 // `raised_in_round` and either carries this finding's key or — same path,
-// shared lens, within `CONTINUATION_LINES` — is nearer to this finding than
-// to any other entry of that round. Only such a STRONG match carries
-// evidence. A WEAK one (the next round, same path and lens, nearby, any
-// round named or none) may be a different finding, so it only keeps this one
-// from reading "gone", erring to `unknown`.
+// shared lens, within `CONTINUATION_LINES` on the same side of the diff — is
+// nearer to this finding than to any other entry of that round. Only such a
+// STRONG match carries evidence. A WEAK one (the next round, same path and
+// lens, nearby on the same side, any round named or none) may be a different
+// finding, so it only keeps this one from reading "gone", erring to
+// `unknown`.
 //
 // A finding the next round posted again is CARRIED: the earlier row inherits
 // the later one's evidence, so one finding raised in three rounds reads one
@@ -991,7 +992,7 @@ export class OutcomeCapture {
    * names its round in `raised_in_round` with the same path and is THIS
    * finding's by key, else by being the one nearest same-lens entry of that
    * round. Weak — the NEXT round only — the same path and lens near the same
-   * line, whoever it belongs to. */
+   * line on the same side of the diff (`sameSite`), whoever it belongs to. */
   private continuations(
     f: RoundFindingRow,
     facts: PrFacts,

@@ -17,6 +17,7 @@ import {
 import { HEARTBEAT_FILE, readBeat, type Beat } from "@quickchatai/pi-quickreview/src/heartbeat.js";
 import { sdkStubArgs, writeSdkDriverStub } from "./helpers/sdk-driver-stub.js";
 import { waitFor } from "./helpers/wait-for.js";
+import { claimHolders, seedClaim } from "./helpers/detached-claims.js";
 
 const tmp = mkdtempSync(join(tmpdir(), "review-watchdog-"));
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
@@ -203,16 +204,10 @@ describe("runWatchdog", () => {
   it("frees the target the run held", async () => {
     const { home, dir } = runDir();
     const f = fake();
-    const { createHash } = await import("node:crypto");
-    const lock = join(
-      home,
-      "locks",
-      `${createHash("sha256").update("the-key").digest("hex").slice(0, 20)}.json`,
-    );
-    writeFileSync(lock, JSON.stringify({ run_id: "run1" }));
+    seedClaim(home, "the-key", "run1");
     writeBeat(dir, { at: f.clock.t, deadline_at: f.clock.t });
     expect(await runWatchdog({ dir, key: "the-key", pid: 77 }, f.deps)).toBe("killed");
-    expect(existsSync(lock)).toBe(false);
+    expect(claimHolders(home, "the-key")).toEqual([]);
   });
 
   // Once the watchdog's kill has landed, the run reads as over (its driver is
@@ -222,25 +217,19 @@ describe("runWatchdog", () => {
   // target can start, and this fails.
   it("leaves a target lock that a newer run claimed after the kill", async () => {
     const { home, dir } = runDir();
-    const { createHash } = await import("node:crypto");
-    const lock = join(
-      home,
-      "locks",
-      `${createHash("sha256").update("the-key").digest("hex").slice(0, 20)}.json`,
-    );
-    writeFileSync(lock, JSON.stringify({ run_id: "run1" }));
+    seedClaim(home, "the-key", "run1");
     const f = fake();
     const deps: WatchdogDeps = {
       ...f.deps,
       kill: (pgid, sig) => {
         f.deps.kill(pgid, sig);
         // the driver is dead: a start reads run1 as failed and claims its target
-        if (pgid === 77) writeFileSync(lock, JSON.stringify({ run_id: "run2" }));
+        if (pgid === 77) seedClaim(home, "the-key", "run2");
       },
     };
     writeBeat(dir, { at: f.clock.t, deadline_at: f.clock.t });
     expect(await runWatchdog({ dir, key: "the-key", pid: 77 }, deps)).toBe("killed");
-    expect(JSON.parse(readFileSync(lock, "utf8"))).toEqual({ run_id: "run2" });
+    expect(claimHolders(home, "the-key")).toEqual(["run2"]);
   });
 });
 

@@ -15,6 +15,7 @@ import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { sdkStubArgs, writeSdkDriverStub, type SdkStubMode } from "./helpers/sdk-driver-stub.js";
+import { claimHolders, seedClaim } from "./helpers/detached-claims.js";
 import { waitFor } from "./helpers/wait-for.js";
 import { validate } from "./helpers/json-schema-lite.js";
 import type { LensActivity } from "@quickchatai/pi-quickreview/src/engine/lens/activity.js";
@@ -171,9 +172,8 @@ describe("start", () => {
   it("does not reclaim a lock whose starter has not yet published its run", async () => {
     const h = harness();
     await runDetachedVerb("start", [], true, h.deps);
-    const lock = join(h.deps.home, "locks", readdirSync(join(h.deps.home, "locks"))[0]!);
-    // the starter wrote the lock a moment ago and has no run.json yet
-    writeFileSync(lock, JSON.stringify({ run_id: "unpublished", at: h.clock.t }));
+    // the starter claimed a moment ago and has no run.json yet
+    seedClaim(h.deps.home, "branch:o/r@feature", "unpublished", h.clock.t);
     expect(await runDetachedVerb("start", [], true, h.deps)).toBe(1);
     expect(h.launched).toHaveLength(1);
     // once the claim is old, it is a dead starter's and is replaced
@@ -874,20 +874,14 @@ describe("runDetachedChild", () => {
     const home = join(tmp, "child2");
     const dir = join(home, "runs", "old");
     mkdirSync(dir, { recursive: true });
-    mkdirSync(join(home, "locks"), { recursive: true });
-    const { createHash } = await import("node:crypto");
     const key = "k2";
-    const real = join(
-      home,
-      "locks",
-      `${createHash("sha256").update(key).digest("hex").slice(0, 20)}.json`,
-    );
-    writeFileSync(real, JSON.stringify({ run_id: "new" }));
+    seedClaim(home, key, "new");
     await runDetachedChild({ dir, key, run: async () => 0 });
-    expect(JSON.parse(readFileSync(real, "utf8")).run_id).toBe("new");
-    writeFileSync(real, JSON.stringify({ run_id: "old" }));
+    expect(claimHolders(home, key)).toEqual(["new"]);
+    seedClaim(home, key, "old");
     await runDetachedChild({ dir, key, run: async () => 0 });
-    expect(() => readFileSync(real, "utf8")).toThrow();
+    expect(claimHolders(home, key)).toEqual([]);
+    expect(readdirSync(join(home, "locks"))).toEqual([]);
   });
 
   it("records exit code 1 and the error when the run throws", async () => {
