@@ -14,7 +14,7 @@
 //   held wakes       the round's own worker takes them (src/wakes.ts)
 import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readLedgerCarry } from "@quickchatai/pi-quickreview/src/ledgercarry.js";
 import { recoverPrForOperator } from "../src/operator-recovery.js";
 import { newestSessionFile } from "../src/sessionjsonl.js";
@@ -104,6 +104,30 @@ describe("what the worker host offers", () => {
     expect(await rig.hooks.sessionAlive(PR)).toBe(true);
     await rig.exit(SESSION, 0);
     expect(await rig.hooks.sessionAlive(PR)).toBe(false);
+  });
+});
+
+// A wake's order (a recheck's above all) names the head it is about, and the
+// session reads the checkout it is handed. GitHub's pull ref can lag the head
+// the API reported, so reviving the checkout from the ref alone can land on
+// an older commit than the order names: the revive asks for the PR's head.
+// MUTATION: revive a wake's worktree with no expected head again — red.
+describe("a wake's checkout", () => {
+  it("is revived at the head the PR row holds", async () => {
+    trackPr(rig.store, PR);
+    const head = "c".repeat(40);
+    rig.store.upsertPr({ ...rig.store.getPr(PR)!, head_sha: head });
+    const ensure = vi
+      .spyOn(rig.host.lifecycle.worktrees, "ensureWorktree")
+      .mockResolvedValue({
+        path: "wt",
+        head_sha: head,
+        base_ref: "",
+        base_sha: "",
+        merge_base: "",
+      });
+    await rig.hooks.inject(PR, "recheck: the head moved");
+    expect(ensure).toHaveBeenCalledWith(PR, { expectedHead: head });
   });
 });
 

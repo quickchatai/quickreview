@@ -185,11 +185,14 @@ export class PrSessionLifecycle {
 
   /** The PR's worktree path, re-ensured best-effort (a wake's message cites
    * it): an unfetchable worktree must not lose the wake — the session can
-   * re-derive state from the message + GitHub reads. */
-  async reviveWorktree(pr: number): Promise<string> {
+   * re-derive state from the message + GitHub reads. `expectedHead` is the
+   * head the wake is about (the PR's head as the daemon last read it): a pull
+   * ref GitHub has not caught up yet is corrected to it, so the checkout the
+   * message cites is that head, not an older commit. */
+  async reviveWorktree(pr: number, expectedHead?: string): Promise<string> {
     const worktree = this.worktrees.worktreePath(pr);
     try {
-      await this.worktrees.ensureWorktree(pr);
+      await this.worktrees.ensureWorktree(pr, expectedHead ? { expectedHead } : {});
     } catch {
       /* best-effort, see above */
     }
