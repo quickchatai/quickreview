@@ -19,7 +19,8 @@
 // watchdog, a second small process of its own group: it reads the driver's
 // heartbeat (packages/pi-plugin/src/heartbeat.ts) and kills the driver's group, and the pi groups
 // the beat names, once the deadline plus a grace has passed and the beat has
-// stopped advancing.
+// stopped advancing, or once a `stop` has had its grace and the driver is
+// still there (the stop's SIGTERM is never heard by a frozen loop).
 //
 // In the release image a run is a container of its own, started by the
 // host wrapper (scripts/qcr-host.sh): `start` is a short call that only claims
@@ -249,6 +250,14 @@ function readJson<T>(path: string): T | null {
   } catch {
     return null;
   }
+}
+
+/** Free a target's claim, but only while it is this run's: once a run reads
+ * as over (stopped, or its driver gone) a new start may claim its target, and
+ * that claim is the newer run's to free. */
+function releaseLock(home: string, key: string, runId: string): void {
+  const lock = lockPath(home, key);
+  if (readJson<{ run_id?: string }>(lock)?.run_id === runId) rmSync(lock, { force: true });
 }
 
 /** A PR's lock key. GitHub names one repository in any case, and the PR
@@ -581,7 +590,7 @@ export async function runDetachedVerb(
     } catch {
       // already gone
     }
-    rmSync(lockPath(deps.home, o.run.key), { force: true });
+    releaseLock(deps.home, o.run.key, o.run.run_id);
     return emit(0, `Stopped review ${o.run.run_id}.`, {
       ok: true,
       run_id: o.run.run_id,
@@ -843,9 +852,7 @@ export async function runDetachedChild(o: {
   }
   writeFileSync(join(o.dir, "exit.json"), JSON.stringify({ code, at: Date.now() }));
   // only this run's own claim: a stop frees the lock for a newer run
-  const lock = lockPath(dirname(dirname(o.dir)), o.key);
-  if (readJson<{ run_id?: string }>(lock)?.run_id === basename(o.dir))
-    rmSync(lock, { force: true });
+  releaseLock(dirname(dirname(o.dir)), o.key, basename(o.dir));
 }
 
 // ---- the watchdog ----------------------------------------------------------------
@@ -855,6 +862,10 @@ export async function runDetachedChild(o: {
 export const WATCHDOG_GRACE_MS = 30_000;
 /** A beat older than this has stopped advancing (the driver writes every 2 s). */
 export const WATCHDOG_STALE_MS = 15_000;
+/** How long a driver has to end once `stop` asked it to (its SIGTERM aborts
+ * and disposes the sessions, then exits): a driver still there after it did
+ * not hear the stop, as a frozen loop never runs its signal handler. */
+export const WATCHDOG_STOP_GRACE_MS = 15_000;
 /** Exit code the watchdog records for a run it killed: `timeout(1)`'s. */
 export const WATCHDOG_EXIT_CODE = 124;
 
@@ -869,13 +880,17 @@ export interface WatchdogDeps {
   pollMs?: number;
   graceMs?: number;
   staleMs?: number;
+  stopGraceMs?: number;
 }
 
-/** Watch one detached run until it ends. Resolves "killed" after it SIGKILLs a
- * driver that is past its deadline plus the grace with a heartbeat that has
- * stopped advancing, and records that as the run's end (exit.json, an output
- * line, the target freed). Resolves "ended" when the run ends on its own. A
- * driver that is past its deadline but still beating is the in-process
+/** Watch one detached run until its driver is gone. Resolves "killed" after
+ * it SIGKILLs a driver that is past its deadline plus the grace with a
+ * heartbeat that has stopped advancing, or one still there the stop grace
+ * after `stop` marked the run (a stop is a request the driver must hear, and
+ * a frozen one never does), and records that as the run's end (exit.json, an
+ * output line, the target freed while it is still this run's). Resolves
+ * "ended" when the driver records its exit or is gone. A driver that is past
+ * its deadline but still beating, and was not stopped, is the in-process
  * budget's to stop, not this one's. */
 export async function runWatchdog(
   w: { dir: string; key: string; pid: number; start?: string },
@@ -883,22 +898,23 @@ export async function runWatchdog(
 ): Promise<"ended" | "killed"> {
   const graceMs = deps.graceMs ?? WATCHDOG_GRACE_MS;
   const staleMs = deps.staleMs ?? WATCHDOG_STALE_MS;
+  const stopGraceMs = deps.stopGraceMs ?? WATCHDOG_STOP_GRACE_MS;
+  // When this watchdog first saw the run stopped: the stop's SIGTERM has had
+  // since then to be heard.
+  let stopSeenAt: number | null = null;
   for (;;) {
-    if (
-      existsSync(join(w.dir, "exit.json")) ||
-      existsSync(join(w.dir, "stopped.json")) ||
-      !deps.alive(w.pid, w.start)
-    )
-      return "ended";
+    if (existsSync(join(w.dir, "exit.json")) || !deps.alive(w.pid, w.start)) return "ended";
     const beat = readBeat(join(w.dir, HEARTBEAT_FILE));
     const now = deps.now();
-    if (
+    if (stopSeenAt === null && existsSync(join(w.dir, "stopped.json"))) stopSeenAt = now;
+    const overdue =
       beat !== null &&
       beat.deadline_at !== null &&
       now > beat.deadline_at + graceMs &&
-      now - beat.at > staleMs
-    ) {
-      for (const pgid of [...beat.pgids, w.pid]) {
+      now - beat.at > staleMs;
+    const unheard = stopSeenAt !== null && now - stopSeenAt >= stopGraceMs;
+    if (overdue || unheard) {
+      for (const pgid of [...(beat?.pgids ?? []), w.pid]) {
         try {
           deps.kill(pgid, "SIGKILL");
         } catch {
@@ -911,7 +927,9 @@ export async function runWatchdog(
           withSchemaVersion(REVIEW_SCHEMA_VERSION, {
             ok: false,
             errors: [
-              `the review stopped responding past its deadline and was killed by its watchdog`,
+              overdue
+                ? "the review stopped responding past its deadline and was killed by its watchdog"
+                : "the review did not stop when asked and was killed by its watchdog",
             ],
           }),
         )}\n`,
@@ -920,7 +938,7 @@ export async function runWatchdog(
         join(w.dir, "exit.json"),
         JSON.stringify({ code: WATCHDOG_EXIT_CODE, at: deps.now() }),
       );
-      rmSync(lockPath(dirname(dirname(w.dir)), w.key), { force: true });
+      releaseLock(dirname(dirname(w.dir)), w.key, basename(w.dir));
       return "killed";
     }
     await deps.sleep(deps.pollMs ?? 2_000);
