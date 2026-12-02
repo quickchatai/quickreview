@@ -27,6 +27,7 @@
 // project's context files and work in its tree, so they go to the open's own
 // place instead. A context file above pi's cwd that pi loads anyway is named to
 // the operator. A failed preparation leaves neither dir behind.
+import { newestSessionFile } from "./sessionjsonl.js";
 import { copyFileSync, existsSync, readdirSync, rmSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { FINDING_CLUSTERS_ENTRY, extensionFile } from "./coreext.js";
@@ -247,26 +248,7 @@ function extractedRoundsOf(path: string): string[] {
 /** The newest transcript of an extracted archive (a spawn's file can sit in a
  * subdirectory): the PR's main session. */
 function extractedMainOf(path: string): string | null {
-  const base = join(path, "transcripts");
-  let best: { file: string; m: number } | null = null;
-  const walk = (dir: string): void => {
-    let names: string[];
-    try {
-      names = readdirSync(dir);
-    } catch {
-      return;
-    }
-    for (const n of names) {
-      const p = join(dir, n);
-      if (isDir(p)) walk(p);
-      else if (n.endsWith(".jsonl")) {
-        const m = mtime(p);
-        if (!best || m > best.m || (m === best.m && p > best.file)) best = { file: p, m };
-      }
-    }
-  };
-  walk(base);
-  return (best as { file: string } | null)?.file ?? null;
+  return newestSessionFile(join(path, "transcripts")) ?? null;
 }
 
 /** The round dirs a run holds, newest first: the dir itself, its `out`, or the

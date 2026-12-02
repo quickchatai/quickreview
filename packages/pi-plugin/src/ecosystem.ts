@@ -47,7 +47,7 @@ import {
   collisionFingerprint,
   detectMigrationCollisions,
   collisionDependencyAdvice,
-  renamedDependencyReplacement,
+  renamedDependencyAdvice,
   renderMigrationCollisionComment,
   type MigrationCollision,
 } from "./migrations.js";
@@ -238,7 +238,7 @@ export function renderMigrationCollisionsNote(
     if (c.kind === "renamed-dependency") {
       const stale = c.stale_dependency ?? "";
       lines.push(
-        `- ${codePath(c.pr_path)} references renamed ${codePath(`"${stale}"`)} → in its dependencies ${renamedDependencyReplacement(c)}, keeping every other entry` +
+        `- ${codePath(c.pr_path)} references renamed ${codePath(`"${stale}"`)} → in its dependencies ${renamedDependencyAdvice(c)}` +
           (c.renumber ? `; rename to ${codePath(c.target_path)}` : ""),
       );
       continue;
