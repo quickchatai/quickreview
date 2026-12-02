@@ -482,6 +482,39 @@ describe("prepareRound", () => {
   });
 });
 
+describe("prepareRound and an earlier attempt", () => {
+  // MUTATION: drop LENS_LEDGER_FILE from the cleared files in prepareRound -
+  // the stale ledger stays and this fails.
+  it("clears the earlier attempt's lens ledger so its cost is not this attempt's", () => {
+    const outDir = join(tmp, "out-ledger");
+    mkdirSync(outDir, { recursive: true });
+    writeFileSync(join(outDir, "lens-ledger.jsonl"), '{"stale":true}\n');
+    prepareRound(
+      {
+        root: mkRoot(tmp, "root-ledger"),
+        agentDir: join(tmp, "agent"),
+        tree: mkTree(tmp, "tree-ledger"),
+        files: FILES,
+        target: TARGET,
+        outDir,
+        cfg: benchConfig(""),
+        ecosystem: ecosystemFor("none"),
+        timeoutMs: 10 * 60_000,
+        prompts: {
+          system: "system",
+          order: "order",
+          plannedLenses: [],
+          passPlan: [],
+          taskFiles: [],
+          extraFiles: [],
+        },
+      },
+      undefined,
+    );
+    expect(existsSync(join(outDir, "lens-ledger.jsonl"))).toBe(false);
+  });
+});
+
 describe("runRound and a stop", () => {
   /** A round spec under `id`, stopped by `signal`. */
   const stopSpec = (id: string, signal: AbortSignal): RoundSpec => {
