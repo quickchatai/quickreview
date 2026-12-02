@@ -113,7 +113,7 @@ export interface TrackerPaths {
 }
 
 /** The effort's tickets directory, relative to the tracker root. */
-function ticketsRel(paths: TrackerPaths): string {
+export function ticketsRel(paths: TrackerPaths): string {
   return `efforts/${paths.effort}/tickets`;
 }
 

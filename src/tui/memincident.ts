@@ -18,7 +18,7 @@
 // Acts only on fresh data (the caller passes the poller's verdict): a stale
 // snapshot may describe an outage that already ended. Never throws — a broken
 // tracker must not take down the TUI poll loop.
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { CurationStatus } from "../learner/status.js";
 import {
@@ -29,7 +29,7 @@ import {
   refusedCredentials,
   type MemoryStatus,
 } from "../memory/health.js";
-import { claimNextId, filedKeys, withFilingLock, type TrackerPaths } from "./autofile.js";
+import { claimNextId, filedKeys, ticketsRel, withFilingLock, type TrackerPaths } from "./autofile.js";
 
 export const MEMORY_INCIDENT_LINE = "Memory-incident:";
 
@@ -90,14 +90,17 @@ function fileIncidentOnce(
     // twice. Held by another filer: nothing this poll, re-checked next.
     const outcome = withFilingLock(paths, (): IncidentFileOutcome => {
       if (filedKeys(paths, incident.marker).has(key)) return { kind: "already", key };
-      const ticketsDir = join(paths.root, "efforts", paths.effort, "tickets");
+      const ticketsDir = join(paths.root, ticketsRel(paths));
       mkdirSync(ticketsDir, { recursive: true });
       const id = claimNextId(
         paths.root,
-        (n) => `efforts/${paths.effort}/tickets/${incident.body(n).name}`,
+        (n) => `${ticketsRel(paths)}/${incident.body(n).name}`,
       );
       const { name, content } = incident.body(id);
-      writeFileSync(join(ticketsDir, name), content);
+      // Publish atomically: a truncated ticket would pass the dedup scan.
+      const tmp = join(ticketsDir, `.${name}.tmp`);
+      writeFileSync(tmp, content);
+      renameSync(tmp, join(ticketsDir, name));
       return { kind: "filed", ticketId: `FT-${id}`, file: name };
     });
     if (outcome === undefined) return { kind: "none" };
