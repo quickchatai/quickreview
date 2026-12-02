@@ -14,7 +14,7 @@ import {
 } from "@quickchatai/pi-quickreview/src/migrations.js";
 import { zoneDateString } from "./eod.js";
 import type { GateResult } from "@quickchatai/pi-quickreview/src/gate.js";
-import type { GitHubAdapter, PrRef } from "./github.js";
+import type { FileList, GitHubAdapter, PrRef } from "./github.js";
 import { readDryrunDir, runCompare, type CompareDeps, type ReviewSnapshot } from "./compare.js";
 import { operatorReportsDir, operatorStateDir } from "./homes.js";
 import { runDirOf } from "./ipc/capability.js";
@@ -350,6 +350,22 @@ function oldReviewFetcher(adapter: GitHubAdapter, botLogin: string) {
   };
 }
 
+/** The changed files of the revision a round reviewed, for gate (c): the PR's
+ * own files while its head is still that commit (or when the record names
+ * none), else `compare/<base>...<commit>`, the merge-base diff the PR showed
+ * when the round read it. Reads only. */
+async function reviewedRevisionFiles(
+  adapter: GitHubAdapter,
+  pr: number,
+  commitId: string | null,
+): Promise<FileList> {
+  if (commitId === null) return adapter.listPrFiles(pr);
+  const ref = await adapter.getPr(pr);
+  return ref.head_sha === commitId
+    ? adapter.listPrFiles(pr)
+    : adapter.compareFiles(ref.base_ref, commitId);
+}
+
 export async function cmdCompare(prs: number[], parts?: ProductionParts): Promise<number> {
   const root = sandboxRoot();
   // A checkout writes its reports beside the code; the release image's app
@@ -371,8 +387,8 @@ export async function cmdCompare(prs: number[], parts?: ProductionParts): Promis
     readRecords: (pr) =>
       readDryrunDir(dryrunDir).filter((r) => r.pr === pr || r.kind === "unparseable"),
     fetchOldReview: oldReviewFetcher(p.adapter, cfg.github.bot_login),
-    fetchPatches: async (pr) =>
-      (await p.adapter.listPrFiles(pr))
+    fetchPatches: async (pr, commitId) =>
+      (await reviewedRevisionFiles(p.adapter, pr, commitId))
         .filter((f) => typeof f.patch === "string")
         .map((f) => ({ path: f.filename, patch: f.patch! })),
     readLedger: (pr) => {

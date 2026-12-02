@@ -29,6 +29,12 @@ const fixture = vi.hoisted(() => ({
     line: number;
     body: string;
   }>,
+  /** The PR as it is now: its head and the branch it targets. */
+  head: "abc",
+  prFiles: [] as Array<{ filename: string; patch?: string }>,
+  /** Files of `compare/<base>...<head>`, keyed `base...head`. */
+  compared: {} as Record<string, Array<{ filename: string; patch?: string }>>,
+  compareCalls: [] as string[],
 }));
 vi.mock("../src/config.js", async (original) => ({
   ...(await original<typeof import("../src/config.js")>()),
@@ -40,7 +46,12 @@ vi.mock("../src/wire.js", () => ({
     adapter: {
       listReviewsFull: async () => fixture.reviews,
       listReviewCommentsFull: async () => fixture.comments,
-      listPrFiles: async () => [],
+      listPrFiles: async () => fixture.prFiles,
+      getPr: async (n: number) => ({ number: n, head_sha: fixture.head, base_ref: "main" }),
+      compareFiles: async (base: string, head: string) => {
+        fixture.compareCalls.push(`${base}...${head}`);
+        return fixture.compared[`${base}...${head}`] ?? [];
+      },
     },
   }),
 }));
@@ -50,6 +61,10 @@ afterEach(() => {
   vi.unstubAllEnvs();
   fixture.reviews = [];
   fixture.comments = [];
+  fixture.head = "abc";
+  fixture.prFiles = [];
+  fixture.compared = {};
+  fixture.compareCalls = [];
   if (fixture.root) rmSync(fixture.root, { recursive: true, force: true });
 });
 
@@ -183,4 +198,51 @@ it("writes its reports under the state dir in the release image, whose app root 
     "PR #501",
   );
   expect(existsSync(join(fixture.root, "reports"))).toBe(false);
+});
+
+// Gate (c) judges each recorded anchor against the diff of the revision the
+// round reviewed (the record's `commit_id`), not the PR's head now: a PR
+// that moved on since would otherwise pass a stale anchor or fail a good one.
+// MUTATION: make fetchPatches read listPrFiles whatever the commit — this fails.
+it("judges the recorded anchors against the reviewed revision's diff, not the PR's head now", async () => {
+  fixture.root = mkdtempSync(join(tmpdir(), "qcr-compare-revision-"));
+  vi.spyOn(console, "log").mockImplementation(() => {});
+  fixture.reviews = [
+    { id: 1, user: "review-bot", body: "Looks good", state: "APPROVED", commit_id: "old1" },
+  ];
+  fixture.head = "new2";
+  // The head now: line 2 of a.ts is context, the change moved to line 9.
+  fixture.prFiles = [{ filename: "a.ts", patch: "@@ -1,3 +1,4 @@\n one\n two\n three\n+nine" }];
+  // The reviewed revision: line 2 of a.ts was the added line.
+  fixture.compared = {
+    "main...old1": [{ filename: "a.ts", patch: "@@ -1,2 +1,3 @@\n one\n+two\n three" }],
+  };
+  const dir = join(fixture.root, "state", "dryrun");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(
+    join(dir, "review.json"),
+    JSON.stringify({
+      kind: "create_review",
+      method: "POST",
+      path: "/repos/test/repo/pulls/501/reviews",
+      pr: 501,
+      body: {
+        event: "COMMENT",
+        commit_id: "old1",
+        body: "One question.",
+        comments: [{ path: "a.ts", line: 2, side: "RIGHT", body: "[question] Why two?" }],
+      },
+    }),
+  );
+  expect(await cmdCompare([501])).toBe(0);
+  expect(fixture.compareCalls).toEqual(["main...old1"]);
+  const report = readFileSync(join(fixture.root, "reports", "501-compare.md"), "utf8");
+  expect(report).toContain("## (c) Anchor validity — PASS");
+  expect(report).toContain("`old1`");
+  // At the head the PR has now, the same anchor is read from the PR's files.
+  fixture.head = "old1";
+  fixture.compareCalls = [];
+  fixture.prFiles = fixture.compared["main...old1"]!;
+  expect(await cmdCompare([501])).toBe(0);
+  expect(fixture.compareCalls).toEqual([]);
 });

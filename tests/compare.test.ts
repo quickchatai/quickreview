@@ -603,6 +603,33 @@ describe("(c) anchor validity", () => {
     ]);
   });
 
+  // A recorded review that names no commit cannot say which revision its
+  // anchors were for: the report says they were judged against the PR's
+  // current diff rather than implying the reviewed one.
+  // MUTATION: drop the patchesAt line from the report — this fails.
+  it("names the revision the anchors were judged against, or says it is not known", () => {
+    const base = {
+      pr: 501,
+      oldReview,
+      records: sandboxRecords,
+      patches,
+      ledgerMd: "",
+    };
+    const at = comparePr({
+      ...base,
+      sandboxReview: sandboxReviewFrom(sandboxRecords, 501),
+      patchesAt: "deadbeef",
+    });
+    expect(at.markdown).toContain("against the diff of the reviewed revision `deadbeef`");
+    const unknown = comparePr({
+      ...base,
+      sandboxReview: { ...sandboxReviewFrom(sandboxRecords, 501)!, commit_id: undefined },
+      patchesAt: null,
+    });
+    expect(unknown.markdown).toContain("names no commit");
+    expect(unknown.markdown).toContain("may not be the revision reviewed");
+  });
+
   it("accepts every anchor of the fixture sandbox review", () => {
     const snap = sandboxReviewFrom(sandboxRecords, 501)!;
     expect(checkAnchors(snap.comments, patches).every((c) => c.status === "on-changed-line")).toBe(
@@ -876,6 +903,7 @@ describe("runCompare", () => {
   it("dry-runs each PR, writes a report per PR plus an index, and exits on the gates", async () => {
     const outDir = join(scratch(), "reports");
     const dispatched: number[] = [];
+    const fetched: Array<[number, string | null]> = [];
     const out: string[] = [];
     const run = await runCompare(
       [501, 502],
@@ -883,13 +911,25 @@ describe("runCompare", () => {
         dispatchDryRun: async (pr) => void dispatched.push(pr),
         readRecords: (pr) => (pr === 501 ? sandboxRecords : []),
         fetchOldReview: async () => oldReview,
-        fetchPatches: async () => patches,
+        fetchPatches: async (pr, commit) => {
+          fetched.push([pr, commit]);
+          return patches;
+        },
         readLedger: () => "",
         outDir,
       },
       (s) => out.push(s),
     );
     expect(dispatched).toEqual([501, 502]);
+    // Each PR's anchors are judged against the revision its round reviewed;
+    // with no recorded review there is none to name.
+    expect(fetched).toEqual([
+      [501, "deadbeef"],
+      [502, null],
+    ]);
+    expect(readFileSync(join(outDir, "501-compare.md"), "utf8")).toContain(
+      "against the diff of the reviewed revision `deadbeef`",
+    );
     expect(run.results.map((r) => r.pr)).toEqual([501, 502]);
     expect(run.results[0]!.gatesPass).toBe(true);
     expect(run.results[1]!.gatesPass).toBe(false); // no create_review record at all
