@@ -14,7 +14,9 @@ import {
   openVikingBaseUrl,
   sandboxRoot,
   slackTokenPath,
+  refusingProfile,
   validateSlackConfig,
+  withProfileOverlays,
   type Config,
   type SecretReader,
 } from "./config.js";
@@ -83,7 +85,6 @@ import {
 import { ecosystemFor } from "@quickchatai/pi-quickreview/src/ecosystem.js";
 import { lensTuningAddenda, roundAgentModels } from "@quickchatai/pi-quickreview/src/lenstuning.js";
 import {
-  applyProfileOverlays,
   loadProfileAddenda,
   loadProfileEcosystem,
   loadProfileHeuristics,
@@ -227,7 +228,8 @@ export function buildParts(
   // config.toml, the preset and the defaults. A malformed `[lenses]` table
   // fails the boot loudly, like every other profile loader.
   // The profile's `[posting]` policy rides the same overlay (packages/pi-plugin/src/postingpolicy.ts).
-  const overlaid = applyProfileOverlays(root, loaded, homeProfileLookup());
+  // A refusal there refuses the config: one line at the entry, never a stack.
+  const overlaid = withProfileOverlays(root, loaded);
   // A failed optional boot migration leaves its destination incomplete. No
   // client, raw session or supervisor may open it until the next clean boot.
   // Memory switched off for this host (no Docker outside the image) is the
@@ -765,7 +767,7 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
   // migration gate, the round pre-check and the prompt's migration-gate prose;
   // "none" (no profile, no file, no key) runs none of that machinery.
   const ecosystem = ecosystemFor(
-    loadProfileEcosystem(root, cfg.review.profile, homeProfileLookup()),
+    refusingProfile(() => loadProfileEcosystem(root, cfg.review.profile, homeProfileLookup())),
   );
   log(`profile ${cfg.review.profile || "(none)"}: ecosystem ${ecosystem.name}`);
 
@@ -957,11 +959,17 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
   // The profile's lens-heuristics extension, loaded once here so a
   // malformed heuristics.toml fails the assembly loudly (same contract as the
   // addenda pack below) and every dispatch selects with the same predicates.
-  const profileHeuristics = loadProfileHeuristics(root, cfg.review.profile, homeProfileLookup());
+  // A refusal here, or of the threat model below, refuses the config: one
+  // line at the entry, never a stack.
+  const profileHeuristics = refusingProfile(() =>
+    loadProfileHeuristics(root, cfg.review.profile, homeProfileLookup()),
+  );
   // The profile's threat model, read once here for the same reason: an
   // unreadable file fails the assembly loudly. The reviewed repository's own
   // (`.qcr/threat-model.md` at each round's base) wins over it.
-  const profileThreatModel = loadProfileThreatModel(root, cfg.review.profile, homeProfileLookup());
+  const profileThreatModel = refusingProfile(() =>
+    loadProfileThreatModel(root, cfg.review.profile, homeProfileLookup()),
+  );
 
   // The gate's loud line (app-self-config executions) goes to the
   // daemon log; the default console fallback covers any unwired gate.

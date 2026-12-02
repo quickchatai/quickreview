@@ -277,6 +277,33 @@ describe("daemon --preflight", () => {
     expect(failed(r)).toEqual(["config"]);
   });
 
+  // The daemon reads the file `$QCR_CONFIG` names, whatever it is called; the
+  // check reads that file too, not a config.toml that sits beside it.
+  // MUTATION: check `join(configHome, "config.toml")` in preflight's config
+  // check (drop `file: opts.configPath`) — the good config.toml passes and this fails.
+  it(
+    "the entry checks the config file $QCR_CONFIG names",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const live = join(opts.configHome, "live.toml");
+      writeFileSync(live, "this is = not [valid");
+      let printed = "";
+      await preflightMain(
+        {
+          QCR_CONFIG: live,
+          PI_CODING_AGENT_DIR: opts.agentDir,
+          HOME: dir,
+          QCR_SECRETS_MOUNT: join(dir, "no-secrets"),
+        },
+        (s) => (printed = s),
+        dir,
+      );
+      const r = JSON.parse(printed) as PreflightReport;
+      expect(failed(r)).toContain("config");
+      expect(reason(r, "config")).toContain(live);
+    },
+  );
+
   it("reaches no network: the module imports no http client", () => {
     const src = readFileSync(join(root, "src", "preflight.ts"), "utf8");
     expect(src).not.toMatch(/node:(http|https|net|dns)|fetch\(/);
@@ -508,6 +535,9 @@ describe("daemon --preflight: a model route resolves", () => {
     { timeout: HEAVY_TIMEOUT_MS },
     async () => {
       const located = join(dir, "elsewhere", "custom.toml");
+      // the located file is the one the config check reads too
+      mkdirSync(dirname(located), { recursive: true });
+      writeFileSync(located, GOOD_CONFIG);
       const r = await login({ model: `${BUILTIN}/some-model`, configPath: located });
       expect(failed(r)).toEqual(["login"]);
       expect(reason(r, "login")).toContain(`[models] model in ${located}`);

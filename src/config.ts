@@ -9,6 +9,7 @@ import { homedir } from "node:os";
 import { resolve, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  homeProfileLookup,
   locateConfig,
   locateSecrets,
   missingConfigMessage,
@@ -18,6 +19,11 @@ import { packageRootFrom } from "@quickchatai/pi-quickreview/src/assetroot.js";
 import { repoCloneDirName } from "./clonedir.js";
 import { MissingConfigError } from "./missingconfig.js";
 import { configErrorAt } from "@quickchatai/pi-quickreview/src/configerror.js";
+import {
+  applyProfileOverlays,
+  type ProfileLookup,
+} from "@quickchatai/pi-quickreview/src/profiles.js";
+import { parseHHMM } from "./hhmm.js";
 import { readConfigToml } from "@quickchatai/pi-quickreview/src/shippedconfig.js";
 import { appShippedConfigText } from "./shippeddefaults.js";
 import { DEFAULT_LENS_GRANT_STAGGER_MS, DEFAULT_LENS_PERMITS } from "./ipc/permits.js";
@@ -26,6 +32,7 @@ import {
   foldLegacyOwnerSlackId,
   MEMORY_DELIVERY_MODES,
   modelsTable,
+  parseDryRun,
   parseEngine,
   parseEscalation,
   parseGithubSection,
@@ -1028,6 +1035,21 @@ function checkSectionTimeZone<T extends { timezone: string }>(section: T, where:
   return section;
 }
 
+/** An `[eod]` wall time: a "HH:MM" string the timers' own parser takes. */
+function checkEodClock(value: unknown, key: "time" | "heartbeat_time"): void {
+  if (typeof value === "string") {
+    try {
+      parseHHMM(value);
+      return;
+    } catch {
+      // refused below, naming the key
+    }
+  }
+  throw new Error(
+    `config.toml [eod]: ${key} must be a 24-hour "HH:MM" wall time, e.g. "18:00" (got ${typeof value === "bigint" ? String(value) : JSON.stringify(value)})`,
+  );
+}
+
 /**
  * [ingress] — the webhook ingress shape. `tunnel-file` turns on the
  * hostname-file watcher: a tunnel sidecar writes its assigned bare
@@ -1895,7 +1917,7 @@ export function parseConfig(
     );
   }
   const cfg: Config = {
-    dry_run: Boolean(req(raw, "dry_run")),
+    dry_run: parseDryRun(raw),
     ops,
     ingress,
     github,
@@ -2051,6 +2073,20 @@ export function parseConfig(
   if (!(typeof compactionMax === "number" && Number.isFinite(compactionMax) && compactionMax > 0)) {
     throw new Error("config.toml: require session_compaction_max_s > 0");
   }
+  // Every round worker's wall clock is this deadline in whole milliseconds
+  // (src/workerworld.ts), and a worker refuses a spec whose wall clock is not a
+  // positive one (src/ipc/workerspec.ts): a deadline that rounds to none would
+  // launch no round at all.
+  const roundDeadline: unknown = cfg.daemon.round_deadline_min;
+  const roundDeadlineMs =
+    typeof roundDeadline === "number" ? Math.round(roundDeadline * 60_000) : Number.NaN;
+  if (!(Number.isSafeInteger(roundDeadlineMs) && roundDeadlineMs > 0)) {
+    throw new Error("config.toml: require a finite number [daemon] round_deadline_min > 0");
+  }
+  // The EOD sweep and the heartbeat arm on these wall times when the daemon
+  // starts (wire.ts, src/eod.ts): a value their timers refuse is refused here,
+  // so `qcr config check` refuses what the start would.
+  for (const key of ["time", "heartbeat_time"] as const) checkEodClock(cfg.eod[key], key);
   // Shape checks are pure, so they fire on every parse (tests included);
   // the token-file check is I/O and lives in validateSlackConfig.
   checkSlackShape(cfg.slack, cfg.owner);
@@ -2206,10 +2242,11 @@ export function loadConfig(path?: string): Config {
       missingConfigMessage(locateConfig(), strandedCheckoutConfig({ root: sandboxRoot() })),
     );
   }
-  const text = readFileSync(p, "utf8");
   let cfg: Config;
   try {
-    cfg = parseConfig(text);
+    // A file that is there and cannot be read refuses the config as one that
+    // does not parse does.
+    cfg = parseConfig(readFileSync(p, "utf8"));
     validateSlackConfig(cfg);
   } catch (err) {
     // One line naming the file and the key, never a stack (src/qcrbin.ts).
@@ -2217,4 +2254,35 @@ export function loadConfig(path?: string): Config {
   }
   if (!path) cached = cfg;
   return cfg;
+}
+
+/**
+ * A profile loader run at an entry's boot over the profile the config at
+ * `file` names (packages/pi-plugin/src/profiles.ts). A profile that refuses —
+ * named and found nowhere, malformed, or a second one-family review beside
+ * config.toml's — refuses the config that named it: the refusal is a
+ * `ConfigError` naming `file`, which every entry prints as one line
+ * (src/configrefusal.ts), as `qcr config check` reports it.
+ */
+export function refusingProfile<T>(load: () => T, file: string = liveConfigPath()): T {
+  try {
+    return load();
+  } catch (err) {
+    throw configErrorAt(file, err);
+  }
+}
+
+/** `cfg` with its profile's overlays applied (`applyProfileOverlays`), as an
+ * entry booting on the live config resolves it: the daemon (wire.ts
+ * buildParts) and the regression replay (cli.ts). Refuses as
+ * `refusingProfile` does. */
+export function withProfileOverlays(
+  root: string,
+  cfg: Config,
+  opts: { lookup?: ProfileLookup; file?: string } = {},
+): Config {
+  return refusingProfile(
+    () => applyProfileOverlays(root, cfg, opts.lookup ?? homeProfileLookup()),
+    opts.file,
+  );
 }

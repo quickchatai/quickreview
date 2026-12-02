@@ -1,8 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
-import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { dirname, resolve } from "node:path";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isConfigRefusal } from "../src/configrefusal.js";
 import {
   COMPANION_DEFAULTS,
   IMPROVEMENT_DENY_PREFIXES_DEFAULT,
@@ -217,11 +218,69 @@ describe("parseConfig", () => {
     expect(parseConfig(trimmed).github.issue_label).toBe("bot-filed");
   });
 
-  it("coerces dry_run to a boolean", () => {
+  it("reads an explicit dry_run = false as written", () => {
     const cfg2 = parseConfig(
       readFileSync(configPath, "utf8").replace("dry_run = true", "dry_run = false"),
     );
     expect(cfg2.dry_run).toBe(false);
+  });
+
+  // Only an explicit `false` turns the record-only gate live: read by its
+  // truthiness, a `0` or an empty string would do it too. Both parsers (the
+  // whole file's and the core's review sections) refuse the value instead.
+  // MUTATION: go back to `Boolean(req(raw, "dry_run"))` in either parser — this fails.
+  it("refuses a dry_run that is not true or false, in both parsers", () => {
+    const shipped = readFileSync(configPath, "utf8");
+    for (const value of ["0", "1", '""', '"false"', '"true"', "[]"]) {
+      const bad = shipped.replace("dry_run = true", `dry_run = ${value}`);
+      expect(bad, value).not.toBe(shipped);
+      expect(() => parseConfig(bad), value).toThrow(/dry_run must be true or false/);
+      expect(() => parseCoreConfig(bad), value).toThrow(/dry_run must be true or false/);
+    }
+  });
+
+  // Every round worker's wall clock is this deadline in milliseconds
+  // (src/workerworld.ts), and a worker refuses a spec whose wall clock is not
+  // a positive whole number (src/ipc/workerspec.ts): a deadline of zero, or
+  // one that rounds to no millisecond, would launch no round at all.
+  // MUTATION: drop the round_deadline_min check from parseConfig — this fails.
+  it("refuses a round deadline no round worker could be launched with", () => {
+    const shipped = readFileSync(configPath, "utf8");
+    const line = "round_deadline_min = 75";
+    for (const value of ["0", "-5", "0.000001", "inf", "nan", '"75"']) {
+      const bad = shipped.replace(line, `round_deadline_min = ${value}`);
+      expect(bad, value).not.toBe(shipped);
+      expect(() => parseConfig(bad), value).toThrow(
+        /require a finite number \[daemon\] round_deadline_min > 0/,
+      );
+    }
+    expect(
+      parseConfig(shipped.replace(line, "round_deadline_min = 0.5")).daemon.round_deadline_min,
+    ).toBe(0.5);
+  });
+
+  // The EOD sweep and the morning heartbeat arm on these wall times when the
+  // daemon starts (wire.ts → src/eod.ts parseHHMM), so a value their timers
+  // refuse is refused by the parse: `qcr config check` then refuses what the
+  // daemon's start would.
+  // MUTATION: drop the [eod] clock check from parseConfig — this fails.
+  it("refuses an [eod] time or heartbeat_time the timers cannot arm on", () => {
+    const shipped = readFileSync(configPath, "utf8");
+    const lines = { time: /^time = "18:00"$/m, heartbeat_time: /^heartbeat_time = "09:00"$/m };
+    for (const [key, line] of Object.entries(lines))
+      for (const value of ['"9:00"', '"24:00"', '"18:60"', '""', "1800", "18:00:00", "true"]) {
+        const bad = shipped.replace(line, `${key} = ${value}`);
+        expect(bad, `${key} = ${value}`).not.toBe(shipped);
+        expect(() => parseConfig(bad), `${key} = ${value}`).toThrow(
+          new RegExp(`\\[eod\\]: ${key} must be`),
+        );
+      }
+    const ok = parseConfig(
+      shipped
+        .replace(lines.time, 'time = "23:59"')
+        .replace(lines.heartbeat_time, 'heartbeat_time = "00:00"'),
+    );
+    expect([ok.eod.time, ok.eod.heartbeat_time]).toEqual(["23:59", "00:00"]);
   });
 });
 
@@ -913,6 +972,28 @@ describe("the tracked configs (fixture + example)", () => {
 
   it("the fixture every test parses is dry-run — a test config never mutates GitHub", () => {
     expect(loadConfig(configPath).dry_run).toBe(true);
+  });
+
+  // A config file that is there and cannot be read refuses the config as one
+  // that does not parse does: a `ConfigError` naming it, which the daemon's
+  // direct entry prints as one line (src/configrefusal.ts), never a stack.
+  // MUTATION: read the file before the try in loadConfig — the EISDIR escapes
+  // as a plain Error and this fails.
+  it("a config path that cannot be read is a config refusal naming it", () => {
+    const dir = mkdtempSync(join(tmpdir(), "qcr-unreadable-config-"));
+    try {
+      let err: unknown;
+      try {
+        loadConfig(dir);
+      } catch (e) {
+        err = e;
+      }
+      expect(isConfigRefusal(err)).toBe(true);
+      expect((err as Error).message).toContain(dir);
+      expect((err as Error).message).toContain("EISDIR");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

@@ -3,9 +3,14 @@
 // a stack; anything else propagates unchanged. tests/cli-bin.test.ts runs the
 // two built entries on a bad config.
 import { describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { ConfigError } from "@quickchatai/pi-quickreview/src/configerror.js";
 import { isConfigRefusal, runRefusingConfig } from "../src/configrefusal.js";
 import { MissingConfigError } from "../src/missingconfig.js";
+import { parseConfig, withProfileOverlays } from "../src/config.js";
+
+const ROOT = resolve(import.meta.dirname, "..");
 
 function io() {
   const said: string[] = [];
@@ -61,5 +66,40 @@ describe("runRefusingConfig", () => {
     expect(t.said).toEqual([]);
     expect(t.exits).toEqual([]);
     expect(isConfigRefusal(new Error("x"))).toBe(false);
+  });
+});
+
+// The daemon's boot applies the profile's overlays to the config it loaded
+// (wire.ts buildParts), and so does the regression replay (cli.ts). A refusal
+// there — two one-family reviews at once — refuses that config: the entry
+// prints it as one line, as `qcr config check` reports it, never a stack.
+describe("withProfileOverlays", () => {
+  const EXAMPLE = readFileSync(join(ROOT, "config.example.toml"), "utf8");
+  const both = EXAMPLE.replace(/^(\[security\][\s\S]*?^)only = false/m, "$1only = true").replace(
+    /^(\[state_machines\][\s\S]*?^)only = false/m,
+    "$1only = true",
+  );
+
+  // MUTATION: return applyProfileOverlays(...) unwrapped in withProfileOverlays — this fails.
+  it("turns a profile refusal of the loaded config into a config refusal naming the file", async () => {
+    expect(both).not.toBe(EXAMPLE);
+    const cfg = parseConfig(both);
+    const t = io();
+    await runRefusingConfig(
+      "[quickreviewd]",
+      async () => void withProfileOverlays(ROOT, cfg, { file: "/c.toml", lookup: {} }),
+      t.io,
+    );
+    expect(t.said).toEqual([
+      '[quickreviewd]: /c.toml: [review] profile "": [security] only and [state_machines] only are both true — a review can keep one family alone, never two; set one of them false',
+    ]);
+    expect(t.exits).toEqual([1]);
+  });
+
+  it("returns the overlaid config when the profile has nothing to refuse", () => {
+    const cfg = parseConfig(EXAMPLE);
+    expect(withProfileOverlays(ROOT, cfg, { file: "/c.toml", lookup: {} }).review).toEqual(
+      cfg.review,
+    );
   });
 });

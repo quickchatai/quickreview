@@ -17,7 +17,14 @@ import { randomUUID } from "node:crypto";
 import { takeHandoffToken } from "@quickchatai/pi-quickreview/src/ghcred.js";
 import { isEntryModule } from "./entrymodule.js";
 import { runRefusingConfig } from "./configrefusal.js";
-import { liveConfigPath, loadConfig, sandboxRoot, type Config, type TuiConfig } from "./config.js";
+import {
+  liveConfigPath,
+  loadConfig,
+  sandboxRoot,
+  withProfileOverlays,
+  type Config,
+  type TuiConfig,
+} from "./config.js";
 import { daemonLoadLine } from "./eventloop.js";
 import { parseSchemaFlag } from "./schemaflag.js";
 import {
@@ -64,7 +71,6 @@ import {
   operatorStateDir,
   repointComposeSecrets,
   composeRepointReport,
-  homeProfileLookup,
   secretsMigrateReport,
   stateHome,
   strandedCheckoutConfig,
@@ -1198,9 +1204,8 @@ export async function cmdRegression(rest: string[], json: boolean): Promise<numb
   // The replay plans rounds with `buildPassPlan`, so it must see the
   // profile's overlays exactly as the daemon does (wire.ts buildParts, the
   // same function) — otherwise a lens the profile switched off would be
-  // replayed.
-  const { applyProfileOverlays } = await import("@quickchatai/pi-quickreview/src/profiles.js");
-  const cfg = applyProfileOverlays(root, loadConfig(), homeProfileLookup());
+  // replayed. A profile that refuses refuses the config, in one line.
+  const cfg = withProfileOverlays(root, loadConfig());
   const args = parseRegressionArgs(rest, json);
   const gate = recordOnlyGate(join(stateDir(), "dryrun"), "qcr regression");
   const scratchRoot = join(stateDir(), "regression");
@@ -2437,7 +2442,12 @@ export async function main(rawArgv: string[]): Promise<void> {
       // Load a config home the way the daemon boots, print every error
       // (src/configcheck.ts); the VM updater runs it on the staged home.
       const { cmdConfig } = await import("./configcheck.js");
-      process.exitCode = cmdConfig(rest, json, { defaultHome: () => locateConfig().home });
+      process.exitCode = cmdConfig(rest, json, {
+        defaultConfig: () => {
+          const located = locateConfig();
+          return { home: located.home, file: located.path };
+        },
+      });
       return;
     }
     case "takeover":
