@@ -1,17 +1,23 @@
 # Durable review delivery
 
 A finished review is a delivery obligation, not a reason to run its lenses
-again. `scripts/post-review.sh` and `scripts/approve-pr.sh` snapshot their
-receipt-keyed review input **before the first GitHub read**. The snapshot lives
-next to its receipt at `state/posting-receipts/pr-<n>-round-<k>.outbox.json`.
-`scripts/posting-receipt.py` fsyncs the file, atomically renames it, and fsyncs
-the directory. Body and inline comments survive loss of session scratch files.
-Legacy unkeyed calls cannot be recovered automatically. A guard-4 refusal
-(APPROVE unavailable on red or pending CI) withdraws `approve-pr.sh`'s snapshot
-before the script exits — `posting-receipt.py withdraw`, only while no receipt
-exists — because the session answers it with a COMMENT under the same round
-key; the job is kept beside the receipts as `….outbox.json.withdrawn-<stamp>`,
-a name no outbox reader picks up.
+again. A session posts through its shims (`scripts/post-review.sh`,
+`scripts/approve-pr.sh`), which only hand the daemon the paths of the result
+files over the worker socket (`scripts/AGENTS.md`). The daemon's `post.review`
+and `post.approval` ops (`src/postops.ts`) assemble the review and, for a
+keyed round, snapshot it under the round's lock **before the first GitHub
+read** (`PostingJournal.enqueue`, `src/posting-journal.ts`). The snapshot
+lives next to its receipt at
+`state/posting-receipts/pr-<n>-round-<k>.outbox.json`. Every journal write
+fsyncs the file, renames it into place and fsyncs the directory
+(`writePostingFile`), so the body and inline comments survive the loss of the
+session's own files. A post with no round (a recheck's wake) claims no key and
+queues no snapshot, so it cannot be recovered automatically. An approval
+refused before any POST because CI reads red, or cannot be read and will not
+be retried, withdraws its snapshot (`PostingJournal.withdraw`, only while no
+receipt exists), because the session answers it with a COMMENT under the same
+round key; the job is kept beside the receipts as
+`….outbox.json.withdrawn-<stamp>`, a name no outbox reader picks up.
 
 `src/posting-outbox.ts` processes due obligations independently of reconcile,
 round dispatch and model sessions. `src/daemon.ts` ticks it on startup and every
@@ -107,27 +113,35 @@ of the POST itself is a known outcome: the receipt and the job are taken back
 and the session is answered `post_rejected` with GitHub's validation text, so
 the corrected review posts under the same key.
 
-## Deferred postings: a 5xx on the session's own POST
+## Deferred postings: GitHub did not answer the session's own POST
 
-When GitHub answers a receipt-keyed review POST from `post-review.sh` or
-`approve-pr.sh` with a 5xx, or does not answer at all (curl's `000`), the
-script first reads the PR's reviews for the round's `<!-- qcr-post:KEY -->`
-marker at the expected head (`guard_marker_review` in `scripts/guards.sh`):
+When the gated POST of a keyed round's review (`post.review` or
+`post.approval`) fails with a 5xx, with no answer at all, or with a rate
+limit, the review may or may not have landed. `handoff` in `src/postops.ts`
+answers it, still under the round's lock:
 
-- **Found** — the review landed; the receipt is confirmed from it exactly as
-  from a 2xx, and the script goes on as usual.
-- **Not found, or unreadable** — the script hands the POST to the daemon:
-  `posting-receipt.py defer` marks the outbox job (which already holds the
-  exact payload) pending with `deferred_at` = the first failure, then sets the
-  receipt to `deferred`. It stamps nothing (no review exists) and exits 0 with
-  a message telling the session to finish its round normally; a second run of
-  the script sees `deferred` and exits 0 without a POST. `approve-pr.sh` also
-  skips its trigger cleanup (dispatch already consumed both triggers).
 - **GitHub asked for a wait** with the failure (a rate limit, `Retry-After` on
   a 5xx) — nothing is read during it: the POST is handed to the daemon
-  without the marker read, the wait kept on the job as `not_before`, and the
-  deferred retry reads the marker first once the wait is over (`handoff` in
-  `src/postops.ts`).
+  without a marker read, the wait kept on the job as `not_before`, and the
+  deferred retry reads the marker first once the wait is over.
+- **Otherwise** it reads the PR's complete review list for the round's
+  `<!-- qcr-post:KEY -->` marker at the round's head, on a review by one of
+  the bot's own logins (`markedReviewsOf` in `src/posting-outbox.ts`):
+  - **found once** — the review landed; the receipt is confirmed from it
+    exactly as from a 2xx, and the session is answered `posted`;
+  - **found more than once** — refused (`post_failed`): the daemon does not
+    guess which review is the round's;
+  - **not found, or the read failed** — the POST is handed to the daemon.
+
+A handoff is `PostingJournal.defer`: it marks the outbox job (which already
+holds the exact payload) pending with `deferred_at` = the first failure, then
+sets the receipt to `deferred` with the reason (`defer_reason`, naming the
+marker read's result or the wait). The session is answered `deferred`: the
+daemon now delivers this exact review, and the session must not post again
+but finish its round normally. A shim run again for the same key finds the
+receipt `deferred` and gets the same answer, with no POST. A deferred approval
+also skips the approval's trigger cleanup (dispatch already consumed both
+triggers when it started the round).
 
 The daemon's outbox runs a deferred job on its own, bounded schedule, never on
 the open-ended path above. The schedule is a state.db row
@@ -237,8 +251,11 @@ replayable payload was retained for them.
 - `tests/posting-outbox.test.ts`: 503 recovery, response-loss reconciliation,
   outage beyond deadline, persisted rate-limit backoff, ownership, stale input,
   corrupt receipts/payload, permanent errors and mode isolation.
-- `tests/guards-shell-receipts.test.ts`: snapshot before guard reads, receipt
-  checks under lock, dry-run completion and confirmed replay.
+- `tests/post-ops.test.ts` ("post.review live"): the session's POST through
+  the daemon's op, the handoff of an unanswered or rate-limited POST to the
+  outbox, and its confirmation from the marker when it had landed.
+- `tests/posting-journal.test.ts`: the snapshot, receipt and handoff files the
+  readers expect, the withdrawal, and the posting lock.
 - `tests/receipt-aware-finalize.test.ts`: real supervisor and verdict watcher
   keep pending delivery alive beyond stage limits/deadline, then settle without
   another round.
