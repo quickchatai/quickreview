@@ -88,3 +88,8 @@ export function benchSettings(_root: string): { settings: string; trust: string 
     trust: JSON.stringify({ "/opt/quickreview": true }, null, 2) + "\n",
   };
 }
+
+/** The idle timeout the production routes run pi with (bench/aacr/Dockerfile's
+ * project settings). pi's own default is five minutes. The one spelling: the
+ * SDK host's default and the host route's settings both read it. */
+export const DEFAULT_HTTP_IDLE_TIMEOUT_MS = 120_000;
