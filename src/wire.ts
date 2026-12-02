@@ -995,11 +995,19 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
   // daemon log; the default console fallback covers any unwired gate.
   gate.setLog(log);
 
+  // A [feedback] signal is owed its reviewer-memory entry whenever memory is
+  // configured on — even in a boot whose memory cannot be opened (a failed
+  // boot migration folds `enabled` off for this boot only): its row waits
+  // `pending` for a later clean boot's backfill pump, never `skipped` as the
+  // operator's off is. Nothing writes memory this boot (`memoryWritable`).
+  const feedbackMemoryOwed = cfg.openviking.enabled || parts.memoryBootFailure !== undefined;
+
   const daemon = createDaemon({
     cfg,
     root,
     store,
     adapter,
+    feedbackMemoryOwed,
     ...(parts.runHost ? { runHost: parts.runHost } : {}),
     // Every daemon delivery goes through the gated adapter, an APPROVE with
     // the CI pre-check; a red-CI approval the gate withholds is confirmed as
@@ -1229,7 +1237,7 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
         // row waits `pending` for the backfill pump.
         const res = ledgerFeedbackSignal(daemon.store, e, {
           timezone: cfg.ops.timezone,
-          memoryEnabled: cfg.openviking.enabled,
+          memoryEnabled: feedbackMemoryOwed,
         });
         if (res.result === "recorded") feedbackLedgeredEarly = true;
         log(
@@ -1423,7 +1431,9 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
         rebuildAgents,
         memory,
         // Memory switched off: signals are ledgered `skipped`, never owed.
-        memoryEnabled: cfg.openviking.enabled,
+        // Unavailable for this boot: owed, and written by a later boot.
+        memoryEnabled: feedbackMemoryOwed,
+        memoryWritable: cfg.openviking.enabled,
         log,
       });
       // Same-day [feedback] comments ledgered in the boot gap reach the

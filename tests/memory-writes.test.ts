@@ -936,6 +936,31 @@ describe("feedback_signals records the memory write (memory_state/attempts/last_
     expect(store.feedbackMemoryBacklog().pending).toBe(0);
   });
 
+  // Memory configured on but not openable this boot (a failed boot
+  // migration) is an outage, not the operator's off: the signal stays OWED
+  // for a later clean boot's pump, and nothing touches the store now.
+  // MUTATION: drop the `memoryWritable` check in FeedbackEngine.ingest —
+  // the store is written this boot and this fails.
+  it("memory unavailable for this boot ledgers the row OWED and writes nothing now — a clean boot's pump writes it", async () => {
+    const memory = new FakeMemory();
+    const engine = new FeedbackEngine({
+      store,
+      timezone: TZ,
+      rebuildAgents: vi.fn(),
+      memory,
+      memoryEnabled: true,
+      memoryWritable: false,
+    });
+    await engine.ingest(comment(9));
+    expect(memory.applied).toEqual([]);
+    expect(store.feedbackSignalsSince("")[0]).toMatchObject({
+      memory_state: "pending",
+      memory_attempts: 0,
+    });
+    const pump = new FeedbackMemoryPump({ store, memory, healthy: () => true, wake: vi.fn() });
+    expect(await pump.tick()).toMatchObject({ written: 1, pending: 0 });
+  });
+
   it("only a PENDING row moves — a late answer cannot undo a settled one", () => {
     const row = store.recordFeedbackSignalRow({
       kind: "merged_over_block",
@@ -1095,10 +1120,22 @@ describe("a signal received before the engine is ready ends up written", () => {
     expect(wire).not.toContain("signal before engine ready — dropped");
     expect(wire).toMatch(/if \(!feedback\) \{[\s\S]*?ledgerFeedbackSignal\(daemon\.store, e,/);
     // Memory switched off: the boot-gap row is `skipped`, never owed to a
-    // pump that does not exist.
+    // pump that does not exist. Memory configured on but unavailable for this
+    // boot (a failed boot migration folds `enabled` off) still owes it.
+    // MUTATION: compute feedbackMemoryOwed from `cfg.openviking.enabled`
+    // alone — the first expectation fails.
     expect(wire).toMatch(
-      /ledgerFeedbackSignal\(daemon\.store, e, \{[^}]*memoryEnabled: cfg\.openviking\.enabled,/,
+      /const feedbackMemoryOwed = cfg\.openviking\.enabled \|\| parts\.memoryBootFailure !== undefined;/,
     );
+    expect(wire).toMatch(
+      /ledgerFeedbackSignal\(daemon\.store, e, \{[^}]*memoryEnabled: feedbackMemoryOwed,/,
+    );
+    // The engine: owed as the ledger says, written only by a boot that can
+    // open memory; and the close paths ledger by the same answer.
+    expect(wire).toMatch(
+      /new FeedbackEngine\(\{[^}]*memoryEnabled: feedbackMemoryOwed,\s*memoryWritable: cfg\.openviking\.enabled,/,
+    );
+    expect(wire).toMatch(/createDaemon\(\{[^}]*?feedbackMemoryOwed,/);
     // A boot-gap signal reaches the same-day addendum: it is remembered…
     expect(wire).toMatch(/if \(res\.result === "recorded"\) feedbackLedgeredEarly = true;/);
     // …and the agents are rebuilt once the engine exists.
@@ -1198,6 +1235,37 @@ describe("the backfill pump", () => {
     healthy = true;
     expect(await pump.tick()).toMatchObject({ written: 1, pending: 0 });
     expect(wake).toHaveBeenCalledTimes(2);
+  });
+
+  // The sink is `store.logAnomaly`: an insert SQLite refuses throws, and no
+  // anomaly reaches the inbox policy. The cooldown runs from a wake that
+  // landed, never from one that did not.
+  // MUTATION: advance `lastBacklogWakeAt` (and record it) before the wake in
+  // FeedbackMemoryPump.checkBacklog — this fails.
+  it("a backlog wake the sink refused starts no cooldown — the next tick wakes", async () => {
+    ledgerFeedbackSignal(store, comment(1), { timezone: TZ, now: clock });
+    let refuse = true;
+    const landed: string[] = [];
+    const pump = new FeedbackMemoryPump({
+      store,
+      memory: new FakeMemory(),
+      healthy: () => false,
+      healthState: () => "down",
+      wake: (_kind, detail) => {
+        if (refuse) throw new Error("SQLITE_BUSY: database is locked");
+        landed.push(detail);
+      },
+      now: () => clock,
+    });
+    clock = new Date("2026-10-06T10:01:00Z");
+    await pump.tick();
+    expect(landed).toEqual([]);
+    expect(store.feedbackBacklogWokenAt()).toBeNull();
+    refuse = false;
+    clock = new Date("2026-10-06T10:02:00Z");
+    await pump.tick();
+    expect(landed).toHaveLength(1);
+    expect(store.feedbackBacklogWokenAt()).toBe("2026-10-06T10:02:00.000Z");
   });
 
   it("gives a row up after the cap — failed, one wake for the tick", async () => {

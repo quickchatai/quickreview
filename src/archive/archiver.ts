@@ -77,7 +77,7 @@ import { performance } from "node:perf_hooks";
 import type { ArchiveConfig } from "../config.js";
 import type { FileOutcome } from "../improvements.js";
 import type { DaemonLoadStatus } from "../eventloop.js";
-import { DEFAULT_EVENT_LOOP_STARVED_THROTTLE_RATIO } from "../eventloop.js";
+import { DEFAULT_EVENT_LOOP_STARVED_THROTTLE_RATIO, throttledPast } from "../eventloop.js";
 import type { StateStore } from "../state.js";
 import { withinBudget } from "@quickchatai/pi-quickreview/src/budget.js";
 import { yieldToLoop } from "@quickchatai/pi-quickreview/src/yieldloop.js";
@@ -272,8 +272,7 @@ export function loadHold(input: {
   if (input.draining) return "draining";
   const l = input.load;
   if (l?.event_loop?.state === "stalled") return "loop_stalled";
-  if (l?.cpu?.state === "measured" && l.cpu.throttled_ratio >= input.starvedRatio)
-    return "cpu_starved";
+  if (l?.cpu !== undefined && throttledPast(l.cpu, input.starvedRatio)) return "cpu_starved";
   return null;
 }
 

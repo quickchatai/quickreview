@@ -46,7 +46,7 @@ import {
   type PassAddendum,
 } from "@quickchatai/pi-quickreview/src/include.js";
 import { FEEDBACK_FULL_TEXT_LABEL, cleanQuotedText, fenceAsData } from "./memory/datafence.js";
-import { formatEventTags, parseEventTags } from "./memory/eventtags.js";
+import { FEEDBACK_WHERE_LABEL, formatEventTags, parseEventTags } from "./memory/eventtags.js";
 import { EVENTS_AREA } from "./memory/layout.js";
 import type { MemoryEntry, MemoryStore } from "./memory/store.js";
 import type { FeedbackSignalRow, StateStore } from "./state.js";
@@ -165,11 +165,15 @@ export function sanitizeFeedbackText(body: string, max = 280): string {
 }
 
 /** One phrasing for "where the feedback sat", shared by the memory entry and
- * the day addendum. */
+ * the day addendum. A reply names the comment it answered and nothing about
+ * that comment's author: a [feedback] reply is taken under any comment, a
+ * teammate's too, and the parent's id alone does not say whose it is. An
+ * older build wrote `reply to bot comment <id>` whatever the parent was; the
+ * readers take both (`FEEDBACK_WHERE_LABEL`). */
 function whereLabel(scope: string | null, inReplyTo: number | null): string {
   if (scope === "issue_comment") return "top-level";
   if (scope === "review") return "review body";
-  return inReplyTo !== null ? `reply to bot comment ${inReplyTo}` : "inline thread";
+  return inReplyTo !== null ? `reply to comment ${inReplyTo}` : "inline thread";
 }
 
 // ---- the memory entry -------------------------------------------------------
@@ -470,10 +474,9 @@ export function legacyFeedbackEntry(
       continue;
     if (spelling !== null && !beforeQuote(e.text).includes(spelling)) continue;
     if (row.kind === "feedback_comment") {
-      const ownScope =
-        /\((top-level|review body|inline thread|reply to bot comment \d+), comment \d+\): "/.exec(
-          beforeQuote(e.text),
-        )?.[1];
+      const ownScope = new RegExp(`\\((${FEEDBACK_WHERE_LABEL}), comment \\d+\\): "`).exec(
+        beforeQuote(e.text),
+      )?.[1];
       const scope =
         ownScope === "top-level"
           ? "issue_comment"
@@ -1038,10 +1041,8 @@ export class FeedbackMemoryPump {
     if (!(age > this.backlogAfterMs)) return backlog.pending;
     if (this.lastBacklogWakeAt !== null && t - this.lastBacklogWakeAt < this.rewakeMs)
       return backlog.pending;
-    this.lastBacklogWakeAt = t;
-    this.recordWoken(new Date(t).toISOString());
     const detail = `${backlog.pending} feedback signal(s) owed to memory; oldest #${oldest.id} waited ${fmtAge(age)}`;
-    this.raise(
+    const woke = this.raise(
       detail,
       [
         `MEMORY WRITE BACKLOG — ${backlog.pending} [feedback] signal(s) are ledgered but not in reviewer memory${backlog.failed > 0 ? ` (and ${backlog.failed} given up on)` : ""}.`,
@@ -1052,6 +1053,13 @@ export class FeedbackMemoryPump {
         "Nothing is lost: every signal is in the feedback_signals ledger. `qcr status` shows the memory block.",
       ].join("\n"),
     );
+    // The cooldown runs from a wake that landed. One the sink refused (its
+    // anomaly insert failed, so nothing reached the inbox policy) starts
+    // none: the next tick tries again.
+    if (woke) {
+      this.lastBacklogWakeAt = t;
+      this.recordWoken(new Date(t).toISOString());
+    }
     return backlog.pending;
   }
 
@@ -1063,11 +1071,14 @@ export class FeedbackMemoryPump {
     }
   }
 
-  private raise(detail: string, message: string): void {
+  /** Raise the wake; false when the sink threw (nothing was raised). */
+  private raise(detail: string, message: string): boolean {
     try {
       this.deps.wake(MEMORY_WRITE_BACKLOG_KIND, detail, message);
+      return true;
     } catch (err) {
       this.log("feedback pump: wake sink threw", err);
+      return false;
     }
   }
 }
@@ -1097,6 +1108,11 @@ export interface FeedbackEngineDeps {
   /** False when memory is switched off (`[openviking] enabled = false`): rows
    * are ledgered `skipped` and nothing is written. Default true. */
   memoryEnabled?: boolean;
+  /** False when memory is configured on but cannot be opened this boot (a
+   * failed boot migration): rows are still ledgered `pending` — owed, never
+   * `skipped` — and this engine writes none of them; a later clean boot's
+   * backfill pump does. Default true. */
+  memoryWritable?: boolean;
   /** Told when a row is given up on (the pump's wake). */
   onGaveUp?: (row: FeedbackSignalRow, error: string) => void;
   log?: (msg: string, extra?: unknown) => void;
@@ -1134,7 +1150,7 @@ export class FeedbackEngine {
     });
     if (result !== "recorded" || !row) return result;
 
-    if (row.memory_state === "pending") {
+    if (row.memory_state === "pending" && this.deps.memoryWritable !== false) {
       await writeFeedbackMemory(
         {
           store: this.deps.store,

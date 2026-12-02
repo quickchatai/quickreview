@@ -968,6 +968,10 @@ export async function applyInterpretation(
     cfg: Config;
     store: StateStore;
     deliveryGuid?: string;
+    /** Whether a [feedback] signal ledgered here is owed a memory entry:
+     * memory configured on, even in a boot that cannot open it (its rows wait
+     * `pending` for a later clean boot). Default `cfg.openviking.enabled`. */
+    feedbackMemoryOwed?: boolean;
     onPrTouched?: (pr: number) => void | Promise<void>;
     onAuthorReply?: (i: Extract<Interpretation, { kind: "author_reply" }>) => void | Promise<void>;
     onAuthorPrComment?: (
@@ -986,22 +990,18 @@ export async function applyInterpretation(
     onBaseAdvanced?: (
       i: Extract<Interpretation, { kind: "base_advanced" }>,
     ) => void | Promise<void>;
-    /** The [feedback] tuning loop — explicit comments and
-     * behavioral signals, incl. the merged-over-block signal derived in the
-     * `closed` case below. Never touches lifecycle. */
+    /** The [feedback] tuning loop — explicit comments and behavioral
+     * signals. Never touches lifecycle. The merged-over-block signal is not
+     * among them: the `closed` case below ledgers it inside the close's own
+     * transaction, the one record of it (see there). */
     onFeedbackSignal?: (
-      e:
-        | Extract<
-            Interpretation,
-            {
-              kind:
-                | "feedback_comment"
-                | "review_set_aside"
-                | "bot_comment_deleted"
-                | "trigger_withdrawn";
-            }
-          >
-        | { kind: "merged_over_block"; pr: number },
+      e: Extract<
+        Interpretation,
+        {
+          kind:
+            "feedback_comment" | "review_set_aside" | "bot_comment_deleted" | "trigger_withdrawn";
+        }
+      >,
     ) => void | Promise<void>;
   },
   i: Interpretation,
@@ -1046,16 +1046,22 @@ export async function applyInterpretation(
       // A close already observed by reconcile still owes idempotent cleanup,
       // but cannot publish another lifecycle fact or erase its prior evidence.
       if (!store.getPr(i.pr)) return;
-      const overBlock = local(() => {
+      // A merge over the bot's standing REQUEST_CHANGES is ledgered here, in
+      // the close's own transaction, under the day the close was applied —
+      // its one record (the backfill pump writes its memory entry). Nothing
+      // after the transaction ledgers it again: a retried delivery replays
+      // this transaction's cached answer, possibly on a later ops day, and a
+      // second ledger call then would key the same signal under that day.
+      local(() => {
         const priorState = store.getPr(i.pr)?.state;
         if (priorState === "closed") {
           // Legacy interrupted closes can still owe local cleanup. Preserve
           // authoritative metadata while replaying that idempotent work.
           applyEventFor(store, i.pr, { type: "closed" }, {}, opts);
-          return false;
+          return;
         }
         const result = applyEventFor(store, i.pr, { type: "closed" }, i.meta, opts);
-        if (result.skipped) return false;
+        if (result.skipped) return;
         // A merge carries GitHub's own time: the learner's post-merge window
         // starts at the merge, not when the daemon observed the close.
         store.logEvent("pr_closed", i.pr, {
@@ -1064,19 +1070,16 @@ export async function applyInterpretation(
           source: "webhook",
         });
         store.clearReviewRequests(i.pr, "pr-closed");
-        const over = mergedOverBlock(i.merged, priorState);
-        if (over)
+        if (mergedOverBlock(i.merged, priorState))
           ledgerFeedbackSignal(
             store,
             { kind: "merged_over_block", pr: i.pr },
             {
               timezone: cfg.ops.timezone,
-              memoryEnabled: cfg.openviking.enabled,
+              memoryEnabled: deps.feedbackMemoryOwed ?? cfg.openviking.enabled,
             },
           );
-        return over;
       });
-      if (overBlock) await deps.onFeedbackSignal?.({ kind: "merged_over_block", pr: i.pr });
       await deps.onClosed?.(i.pr);
       return;
     }

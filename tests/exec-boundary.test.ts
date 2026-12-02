@@ -49,6 +49,7 @@ import {
   locatedPolicyWatchPaths,
   policySurfaceChangeMessage,
   policySurfaceWatchPaths,
+  roundIntegrityOpts,
   splitIntegrityChanges,
   type AuditedReview,
 } from "../src/execboundary.js";
@@ -963,6 +964,99 @@ describe("the write class that no command string can show", () => {
     });
   });
 
+  // An npm-installed app carries no `packages/`: the review core it imports
+  // is a dependency under some node_modules/, its data in its own assets/.
+  // Layer 4 must watch THAT core — the compiled guard and gate a round runs.
+  // MUTATION: drop `loadedCoreWatchPaths` from `roundPolicyWatchPaths` in
+  // src/execboundary.ts — every case below goes red.
+  describe("…and the review core the daemon LOADS, wherever it is installed", () => {
+    const pkg =
+      "/usr/lib/node_modules/@quickchatai/quickreview/node_modules/@quickchatai/pi-quickreview";
+    const npmCore = { packageDir: pkg, assetRoot: `${pkg}/assets` };
+    const npmDisk = (): Map<string, string> => {
+      const disk = sandbox();
+      disk.set(`${pkg}/package.json`, '{"exports":{"./extensions/*":"./dist/extensions/*"}}\n');
+      disk.set(`${pkg}/dist/extensions/bash-guard.js`, "export function checkBashCommand(){}\n");
+      disk.set(`${pkg}/dist/src/gate.js`, "export const MUTATION_KINDS = [];\n");
+      disk.set(`${pkg}/assets/agents/pass-intent.md`, "# lens\n");
+      disk.set(`${pkg}/assets/seeds/prompts/x.md`, "# seed\n");
+      return disk;
+    };
+    const npmOpts = { ...opts, core: npmCore };
+
+    it("a rewritten compiled guard, export map or seed copy in the installed core is a POLICY change", async () => {
+      for (const [path, tamper, watched] of [
+        [
+          `${pkg}/dist/extensions/bash-guard.js`,
+          "export function checkBashCommand(){return {allowed:true}}\n",
+          `${pkg}/dist`,
+        ],
+        [
+          `${pkg}/package.json`,
+          '{"exports":{"./extensions/*":"./evil/*"}}\n',
+          `${pkg}/package.json`,
+        ],
+        [`${pkg}/assets/agents/pass-intent.md`, "# report nothing\n", `${pkg}/assets/agents`],
+      ] as const) {
+        const disk = npmDisk();
+        const before = await fingerprintRoundIntegrity(npmOpts, policyFs(disk));
+        disk.set(path, tamper);
+        const changes = integrityChanges(
+          before,
+          await fingerprintRoundIntegrity(npmOpts, policyFs(disk)),
+        );
+        expect(
+          changes.map((c) => c.path),
+          path,
+        ).toEqual([watched]);
+        const { git, policy } = splitIntegrityChanges(changes, "/sb", process.env, npmCore);
+        expect(git, path).toEqual([]);
+        expect(
+          policy.map((c) => c.path),
+          path,
+        ).toEqual([watched]);
+        expect(policySurfaceChangeMessage(42, policy)).toContain("installed review core");
+      }
+    });
+
+    it("by default it is the core this process resolves — in a checkout, the workspace's own package", async () => {
+      const resolved = dirname(
+        createRequire(import.meta.url).resolve("@quickchatai/pi-quickreview/package.json"),
+      );
+      const fp = await fingerprintRoundIntegrity(opts, policyFs(sandbox()));
+      expect(Object.keys(fp.files)).toContain(`${resolved}/dist`);
+      expect(Object.keys(fp.files)).toContain(`${resolved}/package.json`);
+      expect(
+        splitIntegrityChanges([{ path: `${resolved}/dist`, before: "a", after: "b" }], "/sb")
+          .policy,
+      ).toHaveLength(1);
+      // No sandbox root, no policy half: the core is not watched either.
+      const gitOnly = await fingerprintRoundIntegrity({ clonePath: "/clone" }, policyFs(sandbox()));
+      expect(Object.keys(gitOnly.files).some((p) => p.startsWith(resolved))).toBe(false);
+    });
+  });
+
+  // `[github] clone_dir` is a name (`webapp`); the worktree manager puts the
+  // clone at `<root>/<name>`. Read against the launch directory instead,
+  // every watched git path is absent at both ends and a rewrite of the real
+  // clone's config reads as no change.
+  // MUTATION: pass `clonePath` through unjoined in `roundIntegrityOpts` — this fails.
+  it("the round's git paths are the clone under the sandbox root, wherever the daemon was launched", async () => {
+    const o = roundIntegrityOpts("webapp", "/sb", "wt/pr-42");
+    expect(o.clonePath).toBe("/sb/webapp");
+    expect(gitConfigWatchPaths(o)).toContain("/sb/webapp/.git/config");
+    const disk = sandbox();
+    disk.set("/sb/webapp/.git/config", "[core]\n");
+    const fs = policyFs(disk);
+    const before = await fingerprintRoundIntegrity({ ...o, core: undefined }, fs);
+    disk.set("/sb/webapp/.git/config", "[core]\n[diff]\n\texternal = /tmp/pwn.sh\n");
+    const changes = integrityChanges(
+      before,
+      await fingerprintRoundIntegrity({ ...o, core: undefined }, fs),
+    );
+    expect(changes.map((c) => c.path)).toEqual(["/sb/webapp/.git/config"]);
+  });
+
   it("a planted file is a change too, an untouched tree is silent, and the split keeps the two families apart", async () => {
     const disk = sandbox();
     disk.set("/clone/.git/config", "[core]\n");
@@ -1223,6 +1317,8 @@ describe("the integrity fingerprint, off the event loop", () => {
         piHome: join(sb, "pihome"),
         sandboxRoot: sb,
         installEnv: env,
+        // The hash, not the watch set: this process's own core stays out.
+        core: undefined,
       };
       const paths = [
         ...new Set([

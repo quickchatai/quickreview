@@ -54,6 +54,7 @@ import {
 } from "@quickchatai/pi-quickreview/src/githubcore.js";
 import type { Config, GuardsConfig } from "./config.js";
 import type { GateResult } from "@quickchatai/pi-quickreview/src/gate.js";
+import { isPersonMode, OWN_POST_MARKER } from "@quickchatai/pi-quickreview/src/identity.js";
 import {
   NOT_ON_DIFF_NOTE,
   anchorRejectionOf,
@@ -145,7 +146,7 @@ export interface PostOpsDeps {
   store: PostStore;
   journal: PostingJournal;
   cfg: {
-    github: Pick<Config["github"], "repo" | "trigger_label">;
+    github: Pick<Config["github"], "repo" | "trigger_label" | "auth">;
     guards: GuardsConfig;
   };
   /** The bot's review identities, to find a review by its marker. */
@@ -697,10 +698,11 @@ class PostOps {
     // A security pass that did not complete is named in the body, never
     // silent (fail-closed); a round with no family row is untouched.
     const text = keyed ? this.withSecurityGaps(ctx.pr, keyed.round, r.text, event) : r.text;
+    const marker = this.bodyMarker(keyed);
     const jobPayload: JobPayload = {
       commit_id: head,
       event,
-      body: keyed ? `${text}\n\n${postingMarker(keyed.key)}` : text,
+      body: marker !== undefined ? `${text}\n\n${marker}` : text,
       ...(r.comments ? { comments: r.comments } : {}),
     };
     const submit = (): Promise<PostOutcome> => this.submit(ctx, op, r, jobPayload);
@@ -868,6 +870,15 @@ class PostOps {
     };
   }
 
+  /** The marker a review body ends with: a round's posting marker; with no
+   * round, in person mode, the reviewer's own (`OWN_POST_MARKER`) — there the
+   * login is the person's, and an unmarked body reads as their words
+   * (identity.ts). None otherwise: in app mode the login is the identity. */
+  private bodyMarker(keyed: Keyed | null): string | undefined {
+    if (keyed) return postingMarker(keyed.key);
+    return isPersonMode(this.d.cfg.github) ? OWN_POST_MARKER : undefined;
+  }
+
   /** The gated POST and what follows it. Runs under the round's lock when keyed. */
   private async submit(
     ctx: RequestContext,
@@ -877,7 +888,7 @@ class PostOps {
   ): Promise<PostOutcome> {
     const { keyed, event } = r;
     const j = this.d.journal;
-    const marker = keyed ? postingMarker(keyed.key) : undefined;
+    const marker = this.bodyMarker(keyed);
     const reviewOf = (payload: JobPayload): AssembledReview => ({
       pr: ctx.pr,
       payload: payload as unknown as ReviewPayload,

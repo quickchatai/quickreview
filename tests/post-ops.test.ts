@@ -40,6 +40,7 @@ import {
   type PostOutcome,
 } from "../src/postops.js";
 import { validationText } from "../src/diffplacement.js";
+import { isOwnContent } from "@quickchatai/pi-quickreview/src/identity.js";
 import type { RequestContext } from "../src/ipc/server.js";
 import {
   SECURITY_PASSES_UNKNOWN_LINE,
@@ -1801,6 +1802,64 @@ describe("a command with no round pins the head it examined", () => {
     await refusedWith(ask({ expected_head: "68b8040" }), "bad_request");
     await refusedWith(ask({ expected_head: 7 }), "bad_request");
     expectNoTrace();
+  });
+});
+
+// Person mode posts on the person's own account, so the login proves nothing:
+// only a marker or the footer tells the reviewer's review from the person's
+// (packages/pi-plugin/src/identity.ts), and capture files anything else as a
+// human's words. A round's post carries its posting marker; one with no round
+// (an operator-authorized answer, a wake) carries the reviewer's own.
+// MUTATION: post the unkeyed body as given in PostOps.postReview — the two
+// person-mode cases fail.
+describe("person mode: a post with no round still carries the reviewer's marker", () => {
+  const person = { auth: "user" as const, bot_login: BOT, app_slug: "" };
+  const personRig = async (): Promise<void> => {
+    rig = await buildRig(false, clients, { personMode: true });
+    plainCommand("c-wake");
+  };
+
+  it("an approval with the default body", async () => {
+    await personRig();
+    const c = await rig.connect("c-wake");
+    const out = await c.request<PostOutcome>(
+      "post.approval",
+      { pr: PR, expected_head: HEAD },
+      { pr: PR },
+    );
+    expect(out.status).toBe("posted");
+    const body = String(rig.gh.posts()[0]!.body.body);
+    expect(body).toContain("Automated review: approved.");
+    expect(rig.gh.posts()[0]!.body.event).toBe("COMMENT"); // the person-mode guard's
+    expect(isOwnContent(person, BOT, body)).toBe(true);
+    expect(isOwnContent(person, BOT, "Automated review: approved.")).toBe(false);
+  });
+
+  it("a review", async () => {
+    await personRig();
+    const body = rig.write(`pr-${PR}-recheck-review.md`, "regression");
+    const c = await rig.connect("c-wake");
+    await c.request<PostOutcome>(
+      "post.review",
+      { pr: PR, event: "COMMENT", body_file: body, expected_head: HEAD },
+      { pr: PR },
+    );
+    const posted = String(rig.gh.posts()[0]!.body.body);
+    expect(posted.startsWith("regression")).toBe(true);
+    expect(isOwnContent(person, BOT, posted)).toBe(true);
+  });
+
+  it("app mode posts the body exactly as given: the login is the identity there", async () => {
+    rig = await build(false);
+    plainCommand("c-wake");
+    const body = rig.write(`pr-${PR}-recheck-review.md`, "regression");
+    const c = await rig.connect("c-wake");
+    await c.request<PostOutcome>(
+      "post.review",
+      { pr: PR, event: "COMMENT", body_file: body, expected_head: HEAD },
+      { pr: PR },
+    );
+    expect(rig.gh.posts()[0]!.body.body).toBe("regression");
   });
 });
 

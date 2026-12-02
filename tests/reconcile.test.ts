@@ -371,19 +371,38 @@ describe("reconcileOnce", () => {
     ).toEqual({ n: 1 });
   });
 
-  it("records merged-over-block feedback before a fallible close callback", async () => {
+  // A boot that cannot open memory (a failed boot migration) still owes the
+  // signal its entry; only the operator's off is `skipped`.
+  // MUTATION: ledger the close's signal with `cfg.openviking.enabled` in place
+  // of `feedbackMemoryOwed` in reconcile.ts — this fails.
+  it("a merge over a block seen in a boot whose memory cannot open is ledgered OWED", async () => {
     const { hooks } = recordingHooks();
     seed(43, "awaiting_author");
     gh.closedPrs.set(43, ref(43, { state: "closed", merged: true }));
-    const feedback = vi.fn(async () => {
-      throw new Error("feedback callback failed");
-    });
-    await reconcileOnce({ cfg, store, adapter: gh, hooks, onMergedOverBlock: feedback });
+    const unopenable = { ...cfg, openviking: { ...cfg.openviking, enabled: false } };
+    await reconcileOnce({
+      cfg: unopenable,
+      store,
+      adapter: gh,
+      hooks,
+      feedbackMemoryOwed: true,
+    } as Parameters<typeof reconcileOnce>[0]);
+    expect(store.feedbackSignalsFor(43)).toMatchObject([
+      { kind: "merged_over_block", memory_state: "pending" },
+    ]);
+  });
+
+  // The close's own transaction is the signal's one record, under the day of
+  // the pass that applied it; a later pass, on any day, adds nothing.
+  it("records merged-over-block feedback with the closure, once", async () => {
+    const { hooks } = recordingHooks();
+    seed(43, "awaiting_author");
+    gh.closedPrs.set(43, ref(43, { state: "closed", merged: true }));
+    await reconcileOnce({ cfg, store, adapter: gh, hooks });
     expect(store.getPr(43)?.state).toBe("closed");
     expect(store.feedbackSignalsFor(43)).toMatchObject([{ kind: "merged_over_block" }]);
-    await reconcileOnce({ cfg, store, adapter: gh, hooks, onMergedOverBlock: feedback });
+    await reconcileOnce({ cfg, store, adapter: gh, hooks });
     expect(store.feedbackSignalsFor(43)).toHaveLength(1);
-    expect(feedback).toHaveBeenCalledTimes(1);
   });
 
   it("still treats a newly appearing trigger as a human full-review request", async () => {
@@ -502,18 +521,9 @@ describe("reconcileOnce", () => {
     gh.open = [];
     gh.labelTriggered = [item(44)];
     gh.closedPrs.set(44, ref(44, { state: "closed", merged: true }));
-    const overBlock: number[] = [];
-    await reconcileOnce({
-      cfg,
-      store,
-      adapter: gh,
-      hooks,
-      onMergedOverBlock: async (pr) => {
-        overBlock.push(pr);
-      },
-    });
+    await reconcileOnce({ cfg, store, adapter: gh, hooks });
     expect(corrections(store).map((c) => c.what)).toEqual(["pr-closed"]);
-    expect(overBlock).toEqual([44]);
+    expect(store.feedbackSignalsFor(44).map((r) => r.kind)).toEqual(["merged_over_block"]);
     expect(store.getPr(44)!.state).toBe("closed");
   });
 

@@ -381,7 +381,9 @@ export type CpuThrottleStatus =
       window_s: number;
       periods: number;
       throttled_periods: number;
-      /** throttled_periods / periods (0 when no period elapsed). */
+      /** throttled_periods / periods (0 when no period elapsed), rounded to
+       * three places — for display only: a comparison with the policy reads
+       * the counts (`throttledPast`). */
       throttled_ratio: number;
       throttled_s: number;
       /** CPU seconds the whole container used across the window. */
@@ -447,6 +449,22 @@ export function fmtMs(ms: number): string {
 const pct = (r: number): string => `${Math.round(r * 100)}%`;
 
 /**
+ * Was the container throttled in at least `starvedRatio` of its CFS periods?
+ * Judged on the counted periods, never on `throttled_ratio`: that field is
+ * rounded to three places for display, and a rounded share can cross a
+ * threshold the counted one does not reach (599 of 3000 periods, 0.1997,
+ * reads 0.2) or fall short of one it does. Every comparison with the policy
+ * — the stall's cause, its wording, the archiver's hold — asks here.
+ */
+export function throttledPast(cpu: CpuThrottleStatus, starvedRatio: number): boolean {
+  return (
+    cpu.state === "measured" &&
+    cpu.periods > 0 &&
+    cpu.throttled_periods / cpu.periods >= starvedRatio
+  );
+}
+
+/**
  * The cause half of a stall sentence — each cause from its evidence, and an
  * unknown one saying what was and was not seen. `busyShare` is the daemon's
  * own CPU time across the stall as a share of its wall time (null: not
@@ -472,7 +490,7 @@ export function causePhrase(
     const beside =
       cpu.state !== "measured"
         ? `container throttling unknown: ${cpu.reason}`
-        : cpu.throttled_ratio >= starvedRatio
+        : throttledPast(cpu, starvedRatio)
           ? `the container was also throttled in ${pct(cpu.throttled_ratio)} of its CFS periods (${cpu.throttled_s.toFixed(1)}s throttled) ${over} — a throttle lasts only until the next CFS period, so that is not what held the loop`
           : throttle;
     return `the loop itself blocked: the daemon was on CPU for ${pct(busyShare)} of ${span}, so its own synchronous work held the loop (${beside})`;
@@ -702,7 +720,7 @@ export class DaemonLoadMonitor {
         // a throttle lasts only until the next CFS period (~100 ms) — a
         // daemon on CPU for most of a 30 s delay held the loop itself, however
         // throttled the container was.
-        const starved = cpu.state === "measured" && cpu.throttled_ratio >= p.starvedRatio;
+        const starved = throttledPast(cpu, p.starvedRatio);
         const cause: StallCause =
           busyShare !== null && busyShare >= LOOP_BUSY_SHARE
             ? "loop_blocked"

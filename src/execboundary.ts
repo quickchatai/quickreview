@@ -40,7 +40,9 @@
 import { carriesOwnMarker } from "@quickchatai/pi-quickreview/src/identity.js";
 import { createHash } from "node:crypto";
 import { readFile, readdir } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { createRequire } from "node:module";
+import { dirname, join, resolve } from "node:path";
+import { assetRoot } from "@quickchatai/pi-quickreview/src/assetroot.js";
 import {
   POLICY_SURFACE_DIRS,
   POLICY_SURFACE_FILES,
@@ -186,6 +188,49 @@ export function policySurfaceWatchPaths(sandboxRoot: string): string[] {
   ];
 }
 
+/** The review core as this process LOADS it: the package directory Node
+ * resolves `@quickchatai/pi-quickreview` to (symlinks followed), and the data
+ * root the core reads its prompts, agents and seeds from (`assetRoot`). */
+export interface LoadedCore {
+  packageDir: string;
+  assetRoot: string;
+}
+
+/**
+ * Where the review core this daemon runs is installed. In a checkout that is
+ * `<root>/packages/pi-plugin` (the workspace link resolves to it) reading the
+ * repo root's data, both already watched under the root. An npm-installed app
+ * carries no `packages/`: its core is a dependency under some `node_modules/`
+ * with its data in its own `assets/`, and only this resolution — the same one
+ * every `@quickchatai/pi-quickreview/...` import makes — finds the compiled
+ * guard, the gate and the export map a round actually runs. Undefined when the
+ * package cannot be resolved, and then nothing here could have loaded it.
+ */
+export function loadedCore(): LoadedCore | undefined {
+  try {
+    const manifest = createRequire(import.meta.url).resolve(
+      "@quickchatai/pi-quickreview/package.json",
+    );
+    return { packageDir: dirname(manifest), assetRoot: assetRoot() };
+  } catch {
+    return undefined;
+  }
+}
+
+/** The loaded core's policy surface: the guard's own names under its package
+ * directory and under its data root, and its export map (`package.json`,
+ * which picks the compiled guard and gate an import loads). Empty without a
+ * resolved core. */
+export function loadedCoreWatchPaths(core: LoadedCore | undefined): string[] {
+  if (core === undefined) return [];
+  const names = [...POLICY_SURFACE_FILES, ...POLICY_SURFACE_DIRS];
+  const bases = [core.packageDir, core.assetRoot].map((b) => b.replace(/\/+$/, ""));
+  return [
+    ...bases.flatMap((base) => names.map((name) => `${base}/${name}`)),
+    `${bases[0]!}/package.json`,
+  ];
+}
+
 /**
  * The policy surface that lives OUTSIDE the sandbox root: the LIVE config,
  * wherever the install locator finds it (`$QCR_CONFIG` — on the VM the
@@ -209,12 +254,24 @@ export function locatedPolicyWatchPaths(env: InstallEnv = process.env): string[]
   return [...new Set([locateConfig({ env }).path, ...homeProfileDirs(env)])];
 }
 
-/** The whole policy half of a round's watch set: the sandbox's own surface and
- * the located config's, deduplicated (`$QCR_CONFIG` may name the sandbox's own
- * `config.toml`). ONE function for both the fingerprint and the split, so the
- * two can never disagree about which paths are policy. */
-function roundPolicyWatchPaths(sandboxRoot: string, env: InstallEnv): string[] {
-  return [...new Set([...policySurfaceWatchPaths(sandboxRoot), ...locatedPolicyWatchPaths(env)])];
+/** The whole policy half of a round's watch set: the sandbox's own surface,
+ * the review core the process loads and the located config's, deduplicated
+ * (`$QCR_CONFIG` may name the sandbox's own `config.toml`, and a checkout's
+ * core is the sandbox's own `packages/pi-plugin`). ONE function for both the
+ * fingerprint and the split, so the two can never disagree about which paths
+ * are policy. */
+function roundPolicyWatchPaths(
+  sandboxRoot: string,
+  env: InstallEnv,
+  core: LoadedCore | undefined,
+): string[] {
+  return [
+    ...new Set([
+      ...policySurfaceWatchPaths(sandboxRoot),
+      ...loadedCoreWatchPaths(core),
+      ...locatedPolicyWatchPaths(env),
+    ]),
+  ];
 }
 
 /** Deepest directory nesting the recursive hash follows — a bound against a
@@ -308,13 +365,20 @@ export interface RoundIntegrityOpts {
    * `process.env`. Only read when `sandboxRoot` is given — the located config
    * is part of the policy half. */
   installEnv?: InstallEnv | undefined;
+  /** The review core whose surface is watched; default `loadedCore()`, the
+   * one this process imports. Only read when `sandboxRoot` is given. */
+  core?: LoadedCore | undefined;
 }
 
 /**
  * The round's watched surface, from the base clone, the sandbox root and the
  * round's worktree (relative to the root, or absolute) — the one assembly the
  * dispatch baseline and the round-end re-hash both hand
- * `fingerprintRoundIntegrity`.
+ * `fingerprintRoundIntegrity`. The clone is `[github] clone_dir` (a name such
+ * as `webapp`) placed under the root exactly as the worktree manager places it
+ * (`join(root, cloneDir)`, src/worktrees.ts) — never read against the
+ * daemon's launch directory, where every path would be absent at both ends
+ * and a rewrite of the real clone's config would read as no change.
  */
 export function roundIntegrityOpts(
   clonePath: string,
@@ -322,7 +386,7 @@ export function roundIntegrityOpts(
   worktree: string,
 ): RoundIntegrityOpts {
   return {
-    clonePath,
+    clonePath: join(root, clonePath),
     worktreePath: resolve(root, worktree),
     piHome: join(root, "pihome"),
     sandboxRoot: root,
@@ -350,7 +414,13 @@ export function fingerprintRoundIntegrity(
 ): Promise<IntegrityFingerprint> {
   const paths = gitConfigWatchPaths(opts);
   if (opts.sandboxRoot !== undefined && opts.sandboxRoot.length > 0)
-    paths.push(...roundPolicyWatchPaths(opts.sandboxRoot, opts.installEnv ?? process.env));
+    paths.push(
+      ...roundPolicyWatchPaths(
+        opts.sandboxRoot,
+        opts.installEnv ?? process.env,
+        "core" in opts ? opts.core : loadedCore(),
+      ),
+    );
   return integrityFingerprint([...new Set(paths)], fs);
 }
 
@@ -401,8 +471,11 @@ export function splitIntegrityChanges(
   changes: readonly IntegrityChange[],
   sandboxRoot: string | undefined,
   installEnv: InstallEnv = process.env,
+  core: LoadedCore | undefined = loadedCore(),
 ): { git: IntegrityChange[]; policy: IntegrityChange[] } {
-  const policyPaths = new Set(sandboxRoot ? roundPolicyWatchPaths(sandboxRoot, installEnv) : []);
+  const policyPaths = new Set(
+    sandboxRoot ? roundPolicyWatchPaths(sandboxRoot, installEnv, core) : [],
+  );
   const git: IntegrityChange[] = [];
   const policy: IntegrityChange[] = [];
   for (const c of changes) (policyPaths.has(c.path) ? policy : git).push(c);
@@ -443,8 +516,8 @@ export function policySurfaceChangeMessage(
     "scripts/ is the mutation gate's shell mirror and dist/ is the compiled guard itself — so treat this round's",
     "output as untrusted AND assume every later round in this container runs under a rewritten boundary.",
     "Restore the tree from the deployed revision (`git status` / `git diff` in the sandbox names the file;",
-    "a path outside the sandbox is the located config or a config-home profile — restore it from the operator's",
-    "config home and redeploy), then read the session transcript for the write.",
+    "a path outside the sandbox is the located config, a config-home profile or the installed review core — restore",
+    "it from the operator's config home or reinstall the release, and redeploy), then read the session transcript for the write.",
   ].join("\n");
 }
 

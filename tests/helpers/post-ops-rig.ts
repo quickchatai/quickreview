@@ -207,7 +207,12 @@ export interface Rig {
 export async function buildRig(
   dryRun: boolean,
   clients: IpcClient[],
-  opts: { readDeadlineMs?: number; now?: () => Date } = {},
+  opts: {
+    readDeadlineMs?: number;
+    now?: () => Date;
+    /** `[github] auth = "user"`: the posting guard posts every review as a COMMENT. */
+    personMode?: boolean;
+  } = {},
 ): Promise<Rig> {
   const root = mkdtempSync(join(tmpdir(), "po-"));
   mkdirSync(join(root, "state"), { recursive: true });
@@ -215,6 +220,7 @@ export async function buildRig(
   const state = join(root, "state");
   const cfg = { ...loadConfig(join(SANDBOX, "tests/fixtures/config.toml")), dry_run: dryRun };
   cfg.github.repo = REPO;
+  if (opts.personMode) cfg.github.auth = "user";
   const store = new StateStore(":memory:");
   const gh = new FakeGitHub();
   const minter = {
@@ -241,7 +247,13 @@ export async function buildRig(
     },
   );
   gate.setGuard(
-    makePostingGuard({ store, adapter, botLogin: cfg.github.bot_login, guards: cfg.guards }),
+    makePostingGuard({
+      store,
+      adapter,
+      botLogin: cfg.github.bot_login,
+      guards: cfg.guards,
+      ...(opts.personMode ? { personMode: true } : {}),
+    }),
   );
   const logs: string[] = [];
   const caps = new CapabilityStore();
