@@ -111,7 +111,10 @@ function anchorLabel(c: InlineComment): string {
 /**
  * The review body with `folded` appended: one section naming why, then each
  * comment's place and its full text. The section stops before the body
- * would pass `max`, and says how many were left out.
+ * would pass `max`, and says how many were left out; the last comment needs
+ * no such count after it. Folding never takes the body past `max`: with no
+ * room for the section and its count, the body says only how many did not
+ * fit, and with no room even for that it is returned as it was.
  */
 export function foldIntoBody(
   text: string,
@@ -120,12 +123,20 @@ export function foldIntoBody(
   max = FOLDED_BODY_MAX,
 ): string {
   if (folded.length === 0) return text;
+  const tail = (left: number): string =>
+    `\n\n_${left} more comment(s) did not fit in the review body._`;
   let out = `${text.trimEnd()}\n\n### Comments given here instead of inline\n\n${note}`;
+  if (out.length + tail(folded.length).length > max) {
+    const count = `${text.trimEnd()}\n\n_${folded.length} inline comment(s) did not fit in the review body._`;
+    return count.length <= max ? count : text;
+  }
+  // Each step leaves room for the count of what is still to come, so the
+  // count always fits where the section stops.
   for (const [i, c] of folded.entries()) {
     const item = `\n\n---\n\n**${anchorLabel(c)}**\n\n${c.body.trim()}`;
-    const left = folded.length - i;
-    const tail = `\n\n_${left} more comment(s) did not fit in the review body._`;
-    if (out.length + item.length + tail.length > max) return out + tail;
+    const after = folded.length - i - 1;
+    if (out.length + item.length + (after > 0 ? tail(after).length : 0) > max)
+      return out + tail(folded.length - i);
     out += item;
   }
   return out;
