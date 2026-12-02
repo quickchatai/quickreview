@@ -63,6 +63,10 @@
 //      named profile reviews that target in full once rather than take
 //      another profile's round as its own. `covers` keeps taking a
 //      no-coverage round for the profile whose own file it is.
+//   8. the PR timeline's merge: an older daemon's `qcr metrics --pr` named a
+//      merged close kind `close`, labelled "merged"; the current one names it
+//      `merge`. The TUI may read either build's payload, so `close` +
+//      "merged" is drawn as a merge (timelineKind, src/tui/metricstab.ts).
 // Not a fold: regression.ts's Recommendation "ask-owner-legacy" → "ask-owner" —
 // that value is produced and rendered only, never parsed back, so there is no
 // input side to keep.
@@ -105,6 +109,7 @@ import { OriginStore, parseOriginRecord } from "../src/slack/origin.js";
 import { buildStatusSnapshot, foldSlackTier, StateStore } from "../src/state.js";
 import { App } from "../src/tui/app.js";
 import { detailLines } from "../src/tui/board.js";
+import { timelineKind } from "../src/tui/metricstab.js";
 import { stripAnsi } from "../src/tui/paint.js";
 import { VerdictWatcher, type VerdictAdapter } from "../src/verdicts.js";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -1465,6 +1470,17 @@ describe("a profile's review state: the shared file of a build before per-profil
     const shared = write("shared.json", stateAt("aaa", "security"));
     const own = write("own.json", stateAt("bbb", "security"));
     expect(loadProfileState(own, shared, target, "security")?.rounds[0]?.head_sha).toBe("bbb");
+  });
+});
+
+// ---- fold 8: the PR timeline's merged close ---------------------------------
+
+describe("an older daemon's merged close is drawn as a merge", () => {
+  // MUTATION: make timelineKind return item.kind unchanged — this fails.
+  it("folds kind close + label merged to merge, and leaves a plain close alone", () => {
+    expect(timelineKind({ kind: "close", label: "merged" })).toBe("merge");
+    expect(timelineKind({ kind: "merge", label: "merged" })).toBe("merge");
+    expect(timelineKind({ kind: "close", label: "closed" })).toBe("close");
   });
 });
 

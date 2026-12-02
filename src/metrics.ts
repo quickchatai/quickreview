@@ -899,7 +899,9 @@ export function computeTimeline(store: StateStore, pr: number): TimelinePayload 
         );
         break;
       case "pr_closed":
-        push(e.ts, "close", e.data.merged ? "merged" : "closed", null);
+        // A merge is its own kind: a reader that keys on the kind (the TUI's
+        // glyph) must never file a merge under "closed without merging".
+        push(e.ts, e.data.merged ? "merge" : "close", e.data.merged ? "merged" : "closed", null);
         break;
       default:
         break;

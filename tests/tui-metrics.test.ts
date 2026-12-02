@@ -868,6 +868,28 @@ describe("per-PR timeline", () => {
     expect(kindGlyph("whatever")).toBe("·");
   });
 
+  it("a merged close carries the merge glyph, never the closed-without-merge one", () => {
+    // The daemon names a merge `merge`; an older one sent `close` + "merged",
+    // and that shape is folded the same way (a container may run either).
+    const items = [
+      { ts: "2026-08-14T09:00:00.000Z", kind: "merge", label: "merged" },
+      { ts: "2026-08-14T10:00:00.000Z", kind: "close", label: "merged" },
+      { ts: "2026-08-14T11:00:00.000Z", kind: "close", label: "closed" },
+    ];
+    const lines = timelineLines(
+      { pr: 7, known: true, title: "t", items, backfilled_rounds: [] } as never,
+      100,
+      NOW,
+    ).map(stripAnsi);
+    const merged = lines.filter((l) => l.endsWith(" merged"));
+    expect(merged).toHaveLength(2);
+    for (const l of merged) {
+      expect(l).toContain("⇢");
+      expect(l).not.toContain("✖");
+    }
+    expect(lines.find((l) => l.endsWith(" closed"))).toContain("✖");
+  });
+
   it("says so when the daemon has no record of the PR", () => {
     const text = timelineLines(
       { pr: 42, known: false, items: [], backfilled_rounds: [] } as never,

@@ -814,6 +814,13 @@ export function kindColor(kind: string): string {
   return FG.dim;
 }
 
+/** The kind an item is drawn as. An older daemon sent a merge as kind
+ * `close` labelled "merged" (the TUI may face either build); that shape is a
+ * merge, never the closed-without-merge glyph beside the word "merged". */
+export function timelineKind(item: { kind: string; label: string }): string {
+  return item.kind === "close" && item.label === "merged" ? "merge" : item.kind;
+}
+
 export function timelineLines(tl: TimelinePayload, width: number, now: Date): string[] {
   const lines: string[] = [];
   const title = tl.title ? sanitizeText(tl.title) : "(unknown PR)";
@@ -829,9 +836,10 @@ export function timelineLines(tl: TimelinePayload, width: number, now: Date): st
   }
   lines.push(truncate(section("TIMELINE", `${tl.items.length} events, oldest first`), width));
   for (const item of tl.items) {
+    const kind = timelineKind(item);
     lines.push(
       truncate(
-        `${FG.dim}${fit(fmtAge(item.ts, now), 5)}${RESET} ${kindColor(item.kind)}${kindGlyph(item.kind)}${RESET} ${item.label}`,
+        `${FG.dim}${fit(fmtAge(item.ts, now), 5)}${RESET} ${kindColor(kind)}${kindGlyph(kind)}${RESET} ${item.label}`,
         width,
       ),
     );

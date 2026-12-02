@@ -706,6 +706,16 @@ describe("computeTimeline", () => {
     expect(tl.items.every((i) => i.kind !== "round_start")).toBe(true);
   });
 
+  it("names a merged close a merge, and a close without one a close", () => {
+    insertEvent(store, "2026-08-14T11:30:00.000Z", "pr_closed", 100, { merged: true });
+    insertEvent(store, "2026-08-14T11:40:00.000Z", "pr_closed", 100, { merged: false });
+    const ends = computeTimeline(store, 100).items.filter((i) => i.ts >= "2026-08-14T11:30");
+    expect(ends.map((i) => [i.kind, i.label])).toEqual([
+      ["merge", "merged"],
+      ["close", "closed"],
+    ]);
+  });
+
   it("says so when nothing is known", () => {
     const tl = computeTimeline(store, 999);
     expect(tl.known).toBe(false);
