@@ -3270,7 +3270,11 @@ function encodeNpmName(name: string): string {
   return name.startsWith("@") ? `@${encodeURIComponent(name.slice(1))}` : encodeURIComponent(name);
 }
 
-async function prepareNpm(req: DepRequest, ctx: PrepCtx): Promise<Outcome> {
+async function prepareNpm(
+  req: DepRequest,
+  ctx: PrepCtx,
+  trace: { resolved?: string } = {},
+): Promise<Outcome> {
   const name = req.name;
   if (!NPM_NAME_RE.test(name)) throw new SkipError("not a valid npm package name");
   rejectUnfetchable(req);
@@ -3306,6 +3310,7 @@ async function prepareNpm(req: DepRequest, ctx: PrepCtx): Promise<Outcome> {
       );
       if (!picked) throw new SkipError(`no published version matches ${clip(range, 40)}`);
       version = picked;
+      trace.resolved = picked;
       resolvedFrom = range;
       const hit = fromCache(ctx, req, name, version, resolvedFrom);
       if (hit) return hit;
@@ -3363,7 +3368,11 @@ function choosePyFile(files: PyFile[]): PyFile | null {
   );
 }
 
-async function preparePypi(req: DepRequest, ctx: PrepCtx): Promise<Outcome> {
+async function preparePypi(
+  req: DepRequest,
+  ctx: PrepCtx,
+  trace: { resolved?: string } = {},
+): Promise<Outcome> {
   const name = normPy(req.name);
   if (!/^[a-z0-9][a-z0-9.-]*$/.test(name)) throw new SkipError("not a valid PyPI project name");
   rejectUnfetchable(req);
@@ -3400,6 +3409,7 @@ async function preparePypi(req: DepRequest, ctx: PrepCtx): Promise<Outcome> {
       version = picked;
       files = pyFiles(releases[picked]);
     }
+    trace.resolved = version;
     resolvedFrom = range;
     const hit = fromCache(ctx, req, name, version, resolvedFrom);
     if (hit) return hit;
@@ -3444,10 +3454,16 @@ function requestIdentity(req: DepRequest): { version?: string; range?: string } 
 
 async function prepareOne(req: DepRequest, ctx: PrepCtx): Promise<Outcome> {
   let out: Outcome;
+  const trace: { resolved?: string } = {};
   try {
-    out = req.ecosystem === "npm" ? await prepareNpm(req, ctx) : await preparePypi(req, ctx);
+    out =
+      req.ecosystem === "npm"
+        ? await prepareNpm(req, ctx, trace)
+        : await preparePypi(req, ctx, trace);
   } catch (e) {
-    const reason = e instanceof SkipError ? e.message : `unpack failed: ${short(e)}`;
+    const base = e instanceof SkipError ? e.message : `unpack failed: ${short(e)}`;
+    // An unlocked range names the release it resolved to, so the failure can be traced.
+    const reason = trace.resolved !== undefined ? `${base} [resolved ${trace.resolved}]` : base;
     out = {
       ok: false,
       skip: { ecosystem: req.ecosystem, name: req.name, ...requestIdentity(req), reason },
