@@ -36,7 +36,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { claimTrackerId, effortTicketsRel, ticketHeaderLines } from "../trackerid.js";
 import type { SinkResult, StateFs, TrackerSink, TrackerTicket } from "./engine.js";
 
@@ -262,9 +262,7 @@ export function issueTrackerSink(opts: IssueTrackerOptions): TrackerSink {
     return { ok: false, reason: `could not take the edit lock for FT-${id}` };
   };
 
-  return {
-    kind: "tracker",
-    file: async (t) => {
+  const fileUnlocked = async (t: TrackerTicket): Promise<SinkResult> => {
       try {
         if (!isIssueTracker(root)) return { ok: false, reason: `no issue tracker at ${root}` };
         const known = efforts();
@@ -347,7 +345,45 @@ export function issueTrackerSink(opts: IssueTrackerOptions): TrackerSink {
       } catch (err) {
         return { ok: false, reason: `the tracker refused the ticket: ${clean(err)}` };
       }
-    },
+  };
+
+  /** Lookup and publication are one critical section per fingerprint, so two
+   * writers cannot both find nothing and each file a ticket for it. */
+  const fileLocked = async (t: TrackerTicket): Promise<SinkResult> => {
+    const key = createHash("sha256")
+      .update(stamps(t)[0] ?? t.title)
+      .digest("hex")
+      .slice(0, 16);
+    const lock = join(root, ".locks", `scan-file-${key}`);
+    let held = false;
+    try {
+      mkdirSync(join(root, ".locks"), { recursive: true });
+      for (let attempt = 0; attempt < 100 && !held; attempt++) {
+        try {
+          closeSync(openSync(lock, "wx"));
+          held = true;
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== "EEXIST")
+            return { ok: false, reason: `cannot take the filing lock: ${clean(err)}` };
+          try {
+            if (Date.now() - statSync(lock).mtimeMs > STALE_LOCK_MS) rmSync(lock, { force: true });
+          } catch {
+            // released between the two calls
+          }
+          await new Promise((r) => setTimeout(r, 50));
+        }
+      }
+      if (!held)
+        return { ok: false, reason: "another writer is filing this finding — the next close retries" };
+      return await fileUnlocked(t);
+    } finally {
+      if (held) rmSync(lock, { force: true });
+    }
+  };
+
+  return {
+    kind: "tracker",
+    file: fileLocked,
     close: async (ref, note) => {
       try {
         const path = findTicket(ref);

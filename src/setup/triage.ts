@@ -215,6 +215,20 @@ export function readScanMemory(state: StateFs): { file: ScanMemoryFile; error: s
     ) {
       throw new Error("not a version-1 scan memory record");
     }
+    for (const [sha, r] of Object.entries(raw.scans)) {
+      const rec = r as Partial<ScanMemoryRecord> | null;
+      if (
+        typeof rec !== "object" ||
+        rec === null ||
+        typeof rec.run !== "string" ||
+        !Array.isArray(rec.patterns) ||
+        typeof rec.hotspots !== "object" ||
+        rec.hotspots === null ||
+        Array.isArray(rec.hotspots)
+      ) {
+        throw new Error(`the record for scan ${sha.slice(0, 12)} is malformed`);
+      }
+    }
     return {
       file: { version: SCAN_MEMORY_VERSION, scans: raw.scans },
       error: null,
@@ -839,10 +853,13 @@ export class ScanTriage {
           `patterns[${i}].occurrences must be an integer ≥ 2 — a pattern recurs; one occurrence is a finding`,
         );
       }
-      if (
-        !rec.patterns.some((p) => p.text === text && p.occurrences === occ) &&
-        !patterns.some((p) => p.text === text && p.occurrences === occ)
-      )
+      // One note per text (its memory name is derived from the text): a repeat
+      // within the request or against the record takes no second cap slot.
+      const same = patterns.find((p) => p.text === text);
+      if (same !== undefined) {
+        if (same.occurrences !== occ)
+          errors.push(`patterns[${i}]: the same text is given twice with different occurrences`);
+      } else if (!rec.patterns.some((p) => p.text === text && p.occurrences === occ))
         patterns.push({ text, occurrences: occ as number });
     }
     const seenUnits = new Set<string>();
