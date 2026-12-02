@@ -46,7 +46,6 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
-  statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -66,7 +65,7 @@ import { sessionCommandMarker } from "@quickchatai/pi-quickreview/src/session-co
 import { findReviewerStub } from "@quickchatai/pi-quickreview/src/reviewerstub.js";
 import { verifiedPayload } from "./session-command-payload.js";
 import type { HostLeaseRow, SessionCommandRow, StateStore } from "./state.js";
-import { killHostPane } from "./takeover.js";
+import { killHostPane, leaseLastActivity } from "./takeover.js";
 import type { Tmux } from "./tmux.js";
 import {
   WorkerLeases,
@@ -818,7 +817,9 @@ export class DebugRoundManager {
               this.undelivered.set(row.pr, delivery.reason);
               this.log(`debug: #${row.pr} waiting order not delivered: ${delivery.reason}`);
             }
-            continue;
+            // A delivered order is the round's now; an undelivered one does not keep
+            // the lease for ever: it falls through to the idle expiry below.
+            if (delivery.ok) continue;
           }
           // A launch in flight has claimed its command but not yet registered its pi.
           if (this.delivering.has(row.pr)) continue;
@@ -886,23 +887,15 @@ export class DebugRoundManager {
   }
 
   private async lastActivity(row: HostLeaseRow, run: Running | undefined): Promise<number> {
-    let last = Date.parse(row.touched_at);
-    const seen = [await this.deps.tmux.lastActivityMs(debugSession(row.pr)).catch(() => undefined)];
-    const file =
-      run?.sessionFile ?? (run ? this.deps.newestSessionFile(run.sessionDir) : undefined);
-    if (file) {
-      try {
-        seen.push(statSync(file).mtimeMs);
-      } catch {
-        /* the file is not there to read */
-      }
-    }
-    for (const t of seen) if (t !== undefined && t > last) last = t;
-    // At most now: a clock skewed ahead must not keep a lease for ever.
-    last = Math.min(last, this.now());
-    if (last > Date.parse(row.touched_at))
-      this.deps.store.touchHostLease(row.pr, row.token, this.iso(last));
-    return last;
+    return leaseLastActivity({
+      store: this.deps.store,
+      tmux: this.deps.tmux,
+      row,
+      session: debugSession(row.pr),
+      files: [run?.sessionFile ?? (run ? this.deps.newestSessionFile(run.sessionDir) : undefined)],
+      now: this.now(),
+      iso: (ms) => this.iso(ms),
+    });
   }
 
   /** The daemon's boot: no debug round of a previous daemon is wanted (its capability
