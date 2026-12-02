@@ -98,18 +98,19 @@ describe("what the daemon reads", () => {
   });
 
   it("the queries are reads, and the scripts carry the same text for a host without the daemon", () => {
-    const norm = (s: string): string => s.replace(/\s+/g, "");
     for (const q of Object.values(GH_READ_QUERIES)) {
       expect(q.text.trimStart().startsWith("query(")).toBe(true);
       expect(q.text).not.toMatch(/\b(mutation|subscription)\b/);
       expect(q.text).toContain("repository(owner:$owner,name:$name)");
     }
     const threads = readFileSync(join(SANDBOX, "scripts", "pr-threads.sh"), "utf8");
-    const t = /GQL='([^']*)'/.exec(threads)?.[1];
-    expect(t && norm(t)).toBe(norm(GH_READ_QUERIES["pr-threads"].text));
+    expect(threads).toContain("gh-queries/pr-threads.graphql");
     const context = readFileSync(join(SANDBOX, "scripts", "pr-context.py"), "utf8");
-    const c = /query = '''([\s\S]*?)'''/.exec(context)?.[1];
-    expect(c && norm(c)).toBe(norm(GH_READ_QUERIES["pr-context"].text));
+    expect(context).toContain("pr-context.graphql");
+    for (const name of Object.keys(GH_READ_QUERIES))
+      expect(readFileSync(join(SANDBOX, "scripts", "gh-queries", `${name}.graphql`), "utf8")).toBe(
+        GH_READ_QUERIES[name as keyof typeof GH_READ_QUERIES].text,
+      );
   });
 
   it("a job log keeps its tail; everything else its head", async () => {
