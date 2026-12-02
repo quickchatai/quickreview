@@ -406,12 +406,8 @@ export class PiSessionManager {
 
   // ---- environment -------------------------------------------------------
 
-  /** Read a secret file from the app's secrets dir (never from process.env). */
-  private secret(name: string): string | undefined {
-    return this.secretAt(join(this.cfg.github.secrets_dir, name));
-  }
-
-  /** Read a secret file at `p`, trimmed; undefined when absent or empty. */
+  /** Read a secret file at `p` (under the app's secrets dir, never
+   * process.env), trimmed; undefined when absent or empty. */
   private secretAt(p: string): string | undefined {
     try {
       const v = readFileSync(p, "utf8").trim();

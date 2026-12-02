@@ -239,9 +239,7 @@ describe("(a) blocker parity", () => {
       source,
       state: "REQUEST_CHANGES",
       body: "",
-      comments: [
-        { path, line: 3, body: "BLOCKER: the default export swallows the rejection" },
-      ],
+      comments: [{ path, line: 3, body: "BLOCKER: the default export swallows the rejection" }],
     });
     const distinct = blockerParity(
       extractBlockers(blockerAt("old-flow", "src/a/index.ts")),
