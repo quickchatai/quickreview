@@ -273,9 +273,14 @@ export function maybeFileMemoryIncident(
 export const CURATION_INCIDENT_LINE = "Curation-incident:";
 
 /** The dedup key: the oldest unresolved failure's state and day. */
+/** The one spelling of a curation incident's dedup value: the lookup key and
+ * the ticket's persisted marker line both come from it. */
+function curationMarkerValue(i: { state: string; day: string }): string {
+  return `${i.state} ${i.day}`;
+}
+
 export function curationIncidentKey(c: CurationStatus | null | undefined): string | undefined {
-  const i = c?.incident;
-  return i ? `${i.state} ${i.day}` : undefined;
+  return c?.incident ? curationMarkerValue(c.incident) : undefined;
 }
 
 export function curationTicketBody(
@@ -309,7 +314,7 @@ not land, make it good (curate the packet and write the receipt, or get the
 lessons written), then resolve with a note; the board banner clears on its
 own once nothing is unresolved.
 
-${CURATION_INCIDENT_LINE} ${i.state} ${i.day}
+${CURATION_INCIDENT_LINE} ${curationMarkerValue(i)}
 
 ## What status.json said
 

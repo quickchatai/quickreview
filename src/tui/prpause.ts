@@ -25,6 +25,7 @@ import {
   noReceiptReason,
   outcomeUnknownLine,
   resultReason,
+  stampedCommandFileName,
 } from "./unwedge.js";
 import { resolveLayout } from "./layout.js";
 import type { ReviewNowQueue } from "../reviewnow.js";

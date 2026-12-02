@@ -59,6 +59,7 @@ import {
 import { OpenVikingStore } from "../openviking/store.js";
 import { readRetiredUrisFile, writeRetiredUris } from "../memory/ovsession.js";
 import { keysFilePath } from "./companion.js";
+import { errText } from "./jsonfile.js";
 
 export { matchesQuery, normalizeTag, refOf } from "../memory/store.js";
 export type {
@@ -615,6 +616,3 @@ export function tuiMemoryStore(opts: TuiMemoryOptions = {}): TuiMemoryStore {
   return new TuiMemoryStore(opts);
 }
 
-function errText(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
-}

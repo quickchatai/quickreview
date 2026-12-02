@@ -20,6 +20,7 @@ import {
   commandWriteFailure,
   noReceiptReason,
   resultReason,
+  stampedCommandFileName,
 } from "./unwedge.js";
 import { resolveLayout } from "./layout.js";
 

@@ -1618,7 +1618,7 @@ export function readKeys(path) {
     return out;
   }
   for (const line of text.split("\n")) {
-    const m = /^\s*(?:export\s+)?([A-Z0-9_]+)\s*=\s*(.*)$/.exec(line);
+    const m = /^\s*(?:export\s+)?([A-Za-z0-9_]+)\s*=\s*(.*)$/.exec(line);
     if (!m) continue;
     // The TUI's parseKeysEnv policy (src/tui/memory.ts): only a matching quote
     // pair is stripped, and an empty assignment is ignored.

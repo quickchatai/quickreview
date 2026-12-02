@@ -17,7 +17,7 @@
 // `ok: false` with a reason. No result by the deadline is `unacked`, and the
 // operator is told so rather than shown a success.
 import { randomUUID } from "node:crypto";
-import type { Command, ControlCommandName } from "../commands.js";
+import { TEXT_CONTROL_COMMANDS, type Command, type ControlCommandName } from "../commands.js";
 import type { TuiConfig } from "../config.js";
 import type { App } from "./app.js";
 import type { SshRunner } from "./remote.js";
@@ -46,7 +46,7 @@ export function liveControlArgv(cfg: TuiConfig, name: string): string[] {
   return commandWriteArgv(cfg, name);
 }
 
-const TEXT_KINDS: readonly ControlCommandName[] = ["steer", "follow-up", "message"];
+const TEXT_KINDS: readonly ControlCommandName[] = TEXT_CONTROL_COMMANDS;
 
 /** The command payload, built from the request's fixed shape — never from a
  * caller's JSON — so a malformed control cannot be produced here. */

@@ -41,6 +41,7 @@
 import { pathToFileURL } from "node:url";
 import { join } from "node:path";
 import type { TuiConfig } from "../config.js";
+import { errText } from "./jsonfile.js";
 import { shellQuote } from "./remote.js";
 import type { ProbeRunner } from "./sshtriage.js";
 
@@ -502,6 +503,3 @@ export class MemoryForward {
   }
 }
 
-function errText(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
-}
