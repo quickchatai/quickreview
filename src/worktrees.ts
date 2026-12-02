@@ -723,7 +723,12 @@ export class WorktreeManager {
       const gone = await this.fetchMissing([from, to], pr);
       if (gone.length)
         return { files: [], degraded: true, reason: `not in the clone: ${gone.join(", ")}` };
-      const merges = (await this.git(["rev-list", "--merges", `${from}..${to}`])).stdout
+      // The PR's own merges only: the first-parent chain of `to`. A merge of the
+      // base branch brings the base's history in by its second parent, and a
+      // conflict resolved there was resolved upstream, not in this push.
+      const merges = (
+        await this.git(["rev-list", "--merges", "--first-parent", `${from}..${to}`])
+      ).stdout
         .split("\n")
         .map((l) => l.trim())
         .filter(Boolean);
@@ -741,17 +746,28 @@ export class WorktreeManager {
           continue;
         }
         // merge-tree exits 1 on conflicts while still printing the tree oid —
-        // run unchecked and read the first line.
-        const mt = await this.run("git", ["merge-tree", "--write-tree", parents[0]!, parents[1]!], {
-          cwd: this.basePath,
-        });
-        const tree = (mt.stdout.split("\n")[0] ?? "").trim();
+        // run unchecked. `-z --name-only`: the tree oid, then each conflicted
+        // path, NUL-terminated, then an empty field and git's messages.
+        const mt = await this.run(
+          "git",
+          ["merge-tree", "--write-tree", "-z", "--name-only", parents[0]!, parents[1]!],
+          { cwd: this.basePath },
+        );
+        const fields = mt.stdout.split("\0");
+        const tree = (fields[0] ?? "").trim();
         if (!/^[0-9a-f]{40,64}$/.test(tree))
           return {
             files: [...files],
             degraded: true,
             reason: `merge-tree gave no tree for ${m} (exit ${mt.code}): ${mt.stderr.trim().slice(0, 200)}`,
           };
+        // A path git itself could not merge is a hand resolution whatever the
+        // author committed: one that equals the provisional tree (the conflict
+        // markers kept, say) differs from nothing below.
+        for (const f of fields.slice(1)) {
+          if (f === "") break;
+          files.add(f);
+        }
         // NUL-separated: the names GitHub reports, never git's quoted display.
         const diff = await this.git(["diff", "-z", "--name-only", tree, `${m}^{tree}`]);
         for (const f of diff.stdout.split("\0").filter(Boolean)) files.add(f);

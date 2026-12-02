@@ -885,6 +885,84 @@ describe("resolvedFilesInMerges", () => {
     expect(res.files).toEqual(["shared.txt"]);
   });
 
+  // MUTATION: drop `--first-parent` from the merge listing — the merge master's
+  // own history made (a conflict resolved upstream) is named as this push's.
+  it("a clean merge of a base branch that carries an upstream conflict resolution names no files", async () => {
+    writeFileSync(join(origin, "shared.txt"), "line1\nline2\nline3\n");
+    git(origin, "add", "-A");
+    git(origin, "commit", "-q", "-m", "base");
+    const from = git(origin, "rev-parse", "HEAD").trim();
+    git(origin, "checkout", "-q", "-b", "side");
+    writeFileSync(join(origin, "other.txt"), "side\n");
+    git(origin, "add", "-A");
+    git(origin, "commit", "-q", "-m", "side edit");
+    git(origin, "checkout", "-q", "master");
+    git(origin, "checkout", "-q", "-b", "topic");
+    writeFileSync(join(origin, "shared.txt"), "line1 TOPIC\nline2\nline3\n");
+    git(origin, "commit", "-q", "-am", "topic edit");
+    git(origin, "checkout", "-q", "master");
+    writeFileSync(join(origin, "shared.txt"), "line1 MASTER\nline2\nline3\n");
+    git(origin, "commit", "-q", "-am", "master edit");
+    try {
+      git(origin, "merge", "-q", "topic");
+    } catch {
+      writeFileSync(join(origin, "shared.txt"), "line1 RESOLVED\nline2\nline3\n");
+      git(origin, "add", "-A");
+      git(origin, "commit", "-q", "-m", "upstream resolve");
+    }
+    git(origin, "checkout", "-q", "side");
+    git(origin, "merge", "-q", "--no-edit", "master");
+    const to = git(origin, "rev-parse", "HEAD").trim();
+    const m = mgr();
+    await m.ensureBaseClone();
+    git(join(root, "example-app"), "fetch", "-q", "origin", "side", "master");
+    expect(await m.resolvedFilesInMerges(from, to)).toEqual({ files: [], degraded: false });
+  });
+
+  // MUTATION: read only the tree oid of merge-tree's output (drop `--name-only`
+  // and the conflicted-path loop) — a resolution equal to the provisional tree
+  // diffs against nothing and escapes; this fails.
+  it("names a conflicted file whose committed content equals git's own provisional merge", async () => {
+    writeFileSync(join(origin, "shared.txt"), "line1\nline2\nline3\n");
+    git(origin, "add", "-A");
+    git(origin, "commit", "-q", "-m", "base");
+    const from = git(origin, "rev-parse", "HEAD").trim();
+    git(origin, "checkout", "-q", "-b", "side");
+    writeFileSync(join(origin, "shared.txt"), "line1 SIDE\nline2\nline3\n");
+    git(origin, "commit", "-q", "-am", "side edit");
+    git(origin, "checkout", "-q", "master");
+    writeFileSync(join(origin, "shared.txt"), "line1 MASTER\nline2\nline3\n");
+    git(origin, "commit", "-q", "-am", "master edit");
+    git(origin, "checkout", "-q", "side");
+    // The provisional merge as the reader itself computes it: in the clone, over the shas.
+    const m = mgr();
+    await m.ensureBaseClone();
+    const clone = join(root, "example-app");
+    git(clone, "fetch", "-q", "origin", "side", "master");
+    const sides = [git(origin, "rev-parse", "side").trim(), git(origin, "rev-parse", "master").trim()];
+    let out = "";
+    try {
+      out = git(clone, "merge-tree", "--write-tree", sides[0]!, sides[1]!);
+    } catch (err) {
+      // exits 1 on the conflict, and still prints the tree oid
+      out = String((err as { stdout?: unknown }).stdout ?? "");
+    }
+    const tree = out.split("\n")[0]!.trim();
+    const provisional = git(clone, "cat-file", "-p", `${tree}:shared.txt`);
+    expect(provisional).toContain("<<<<<<<");
+    try {
+      git(origin, "merge", "-q", "master");
+    } catch {
+      writeFileSync(join(origin, "shared.txt"), provisional);
+      git(origin, "add", "-A");
+      git(origin, "commit", "-q", "-m", "committed as-is");
+    }
+    const to = git(origin, "rev-parse", "HEAD").trim();
+    git(clone, "fetch", "-q", "origin", "side", "master");
+    const res = await m.resolvedFilesInMerges(from, to);
+    expect(res).toEqual({ files: ["shared.txt"], degraded: false });
+  });
+
   it("names a hand-resolved non-ASCII file as GitHub spells it, never git's quoted display", async () => {
     const { from, to } = mergeScenario({ conflicting: true, file: "café.txt" });
     const m = mgr();
