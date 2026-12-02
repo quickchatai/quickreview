@@ -231,15 +231,17 @@ the first frame.
 Everything else the TUI does against the deployment host is a read. Exactly
 two paths write, both user-initiated:
 
-**1. Quick message (`m`) — `src/tui/msg.ts`.** Writes
-`inject/<session>/<iso-ts>-tui-NNNN.md` inside the container with an atomic
-tmp+rename, matching the daemon's own writes, and then polls for the inject
-bridge's `.done/<name>` archive as the delivery confirmation. The message
-rides stdin, so nothing from the text ever reaches a shell command line.
-`isValidSessionName` is a closed set — `overseer`, `main`, `pr-<digits>` — and
-it is the only thing a remote path is ever built from. Delivery is never
-silent: pending → `✓ delivered` / `✖ undelivered` on the notice line, with
-`[tui] msg_timeout_s` as the bound.
+**1. Quick message (`m`) — `src/tui/msg.ts`.** A message to a PR's session
+goes down the operator control route (`src/tui/livecontrol.ts`): one
+`message` command, validated by the daemon like every other operator command,
+whose answer — handled, queued or refused — is the delivery state. A PR whose
+pane is a pi terminal (a debug round, a takeover) gets none, and the operator
+is told to focus it. `isValidSessionName` admits `pr-<digits>` alone: no other
+session reads a message (the overseer is retired, and `main` is the daemon
+container's empty shell), so one addressed elsewhere is refused as
+undelivered and nothing is written. Delivery is never silent: pending →
+`✓ delivered` / `⧗ queued` / `? unconfirmed` / `✖ undelivered` on the notice
+line, with `[tui] msg_timeout_s` as the bound.
 
 **2. Unwedge (`u`) — `src/tui/unwedge.ts`.** Writes ONE validated command file
 into the daemon's existing `commands/` tree and reads back the result the

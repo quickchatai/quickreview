@@ -4,14 +4,9 @@ import { TUI_DEFAULTS } from "../src/config.js";
 import { App } from "../src/tui/app.js";
 import {
   deliverMessage,
-  InjectSender,
-  injectFileName,
-  injectProbeArgv,
-  injectWriteArgv,
   installMessageHooks,
   isValidSessionName,
   messageRoute,
-  type DeliveryState,
 } from "../src/tui/msg.js";
 import {
   currentDigestFile,
@@ -53,126 +48,63 @@ function fakeStreams() {
   };
 }
 
-// ---- inject path construction / escaping -----------------------------------
+// ---- which sessions read a message --------------------------------------------
 
-describe("quick-message inject writes", () => {
-  it("accepts only the daemon's session names", () => {
+/** A control sender that records each request and answers `state`. */
+function recordingControl(state: "handled" | "queued" | "refused" = "handled") {
+  const sent: ControlRequest[] = [];
+  const control: ControlSender = {
+    async send(req, onState) {
+      sent.push(req);
+      onState("pending", `→ ${req.kind} #${req.pr} pending…`);
+      const label =
+        state === "handled"
+          ? `✓ ${req.kind} #${req.pr} delivered`
+          : state === "queued"
+            ? `⧗ ${req.kind} #${req.pr} queued — do not re-send`
+            : `✖ ${req.kind} #${req.pr} refused (x)`;
+      return { state, label };
+    },
+  };
+  return { sent, control };
+}
+
+// `main` is the daemon container's empty shell and the overseer is retired:
+// no pi and no inject bridge reads either, so a message to them would sit in
+// a mailbox nobody empties. MUTATION: accept "main" in isValidSessionName, or
+// route a non-PR session anywhere but a refusal — this fails.
+describe("quick-message targets", () => {
+  it("a PR's session is the only one that reads a message", () => {
     expect(isValidSessionName("pr-5012")).toBe(true);
-    expect(isValidSessionName("overseer")).toBe(false);
-    expect(isValidSessionName("main")).toBe(true);
-    expect(isValidSessionName("pr-5012; rm -rf /")).toBe(false);
-    expect(isValidSessionName("../overseer")).toBe(false);
+    for (const name of ["main", "overseer", "pr-5012; rm -rf /", "../overseer", "pr-", ""])
+      expect(isValidSessionName(name), name).toBe(false);
   });
 
-  it("builds an atomic tmp+mv write with the text riding stdin only", () => {
-    const argv = injectWriteArgv(TUI_DEFAULTS, "pr-5012", "f.md");
-    expect(argv.slice(0, 5)).toEqual(["sudo", "docker", "exec", "-i", "quickreview-sandbox"]);
-    const script = argv[argv.length - 1]!;
-    expect(script).toContain("cat > /opt/quickreview/sandbox/inject/pr-5012/.f.md.tmp");
-    expect(script).toContain(
-      "mv /opt/quickreview/sandbox/inject/pr-5012/.f.md.tmp /opt/quickreview/sandbox/inject/pr-5012/f.md",
-    );
-  });
-
-  it("probes the bridge's .done archive for consumption", () => {
-    const script = injectProbeArgv(TUI_DEFAULTS, "pr-7", "f.md")[
-      injectProbeArgv(TUI_DEFAULTS, "pr-7", "f.md").length - 1
-    ]!;
-    expect(script).toContain("/opt/quickreview/sandbox/inject/pr-7/.done/f.md");
-    expect(script).toContain("echo consumed");
-  });
-
-  it("names inject files with a sortable timestamp and .md suffix", () => {
-    const name = injectFileName(new Date("2026-08-13T21:30:00.123Z"), 3);
-    expect(name).toBe("2026-08-13T21-30-00-123Z-tui-0003.md");
-  });
-});
-
-// ---- delivery confirmation lifecycle ---------------------------------------
-
-describe("InjectSender", () => {
-  function senderWith(sshResponses: Array<RemoteResult>, timeoutS = 30) {
-    const calls: string[][] = [];
-    const ssh: SshRunner = async (_h, argv) => {
-      calls.push(argv);
-      return sshResponses.shift() ?? fail();
-    };
-    let clock = 0;
-    const states: Array<[DeliveryState, string]> = [];
-    const sender = new InjectSender(
-      { ...TUI_DEFAULTS, remote_sandbox_root: "/opt/quickreview/sandbox", msg_timeout_s: timeoutS },
-      ssh,
-      () => new Date(clock),
-      async (ms) => {
-        clock += ms;
+  it("a message to any other session is undelivered, says why, and writes nothing", async () => {
+    const streams = fakeStreams();
+    const ssh: string[][] = [];
+    const app = new App(
+      TUI_DEFAULTS,
+      async (_h, argv) => {
+        ssh.push(argv);
+        return ok("");
       },
+      streams.out,
+      streams.input,
     );
-    return { sender, calls, states, record: (s: DeliveryState, l: string) => states.push([s, l]) };
-  }
-
-  it("goes pending → delivered when the bridge consumes the file", async () => {
-    const { sender, states, record } = senderWith([ok(""), ok("pending\n"), ok("consumed\n")]);
-    await sender.send("main", "check send_batch too", record);
-    expect(states.map(([s]) => s)).toEqual(["pending", "delivered"]);
-    expect(states[1]![1]).toBe("✓ msg main delivered");
-  });
-
-  it("reports undelivered when the write itself fails", async () => {
-    const { sender, states, record } = senderWith([fail()]);
-    await sender.send("main", "x", record);
-    expect(states.map(([s]) => s)).toEqual(["pending", "undelivered"]);
-    expect(states[1]![1]).toContain("write failed");
-    expect(states[1]![1]).toContain("exit 1"); // no stderr: the exit code
-  });
-
-  it("names the failed write's cause, one line, control bytes stripped", async () => {
-    const { sender, states, record } = senderWith([
-      {
-        ok: false,
-        stdout: "",
-        stderr: "Error: No such container\u001b[2J\nquickreview-sandbox",
-        code: 1,
-      },
-    ]);
-    await sender.send("main", "x", record);
-    expect(states[1]![1]).toBe(
-      "✖ msg main undelivered (write failed: Error: No such container[2J quickreview-sandbox)",
-    );
-  });
-
-  // The bridge consumes nothing while its session is busy, so a file still
-  // pending at the timeout will be delivered later: queued, never lost.
-  it("times out to queued while the file is still pending — never silent", async () => {
-    const probes = Array.from({ length: 20 }, () => ok("pending\n"));
-    const { sender, states, record } = senderWith([ok(""), ...probes], 10);
-    await sender.send("main", "x", record);
-    expect(states[states.length - 1]).toEqual([
-      "queued",
-      "⧗ msg main queued — will deliver when the session is idle; do not re-send",
-    ]);
-  });
-
-  it("times out to unconfirmed when no probe saw the file pending", async () => {
-    const { sender, states, record } = senderWith([ok(""), ok("missing\n")], 4);
-    await sender.send("main", "x", record);
-    expect(states[states.length - 1]![0]).toBe("unconfirmed");
-    expect(states[states.length - 1]![1]).toContain("check the session before re-sending");
-  });
-
-  it("refuses a PR session: nothing reads a PR's inject directory", async () => {
-    const { sender, states, calls, record } = senderWith([ok(""), ok("consumed\n")]);
-    await sender.send("pr-5012", "x", record);
-    expect(states).toEqual([
-      ["undelivered", "✖ msg pr-5012 undelivered (a PR's message goes by the control route)"],
-    ]);
-    expect(calls).toEqual([]); // nothing ever hit ssh
-  });
-
-  it("refuses to build paths from a bad session name", async () => {
-    const { sender, states, calls, record } = senderWith([]);
-    await sender.send("pr-1; whoami", "x", record);
-    expect(states).toEqual([["undelivered", "✖ msg pr-1; whoami undelivered (bad session name)"]]);
-    expect(calls).toEqual([]); // nothing ever hit ssh
+    const { sent, control } = recordingControl();
+    installMessageHooks(app, control);
+    for (const session of ["main", "overseer"]) {
+      const out = await app.hooks.sendMessage!(session, "look", app);
+      expect(out).toEqual({
+        state: "undelivered",
+        label: `✖ msg ${session} undelivered (no session there reads a message — only a PR's does, pr-<n>)`,
+      });
+      expect(app.view.noticeLine).toBe(out?.label);
+      await expect(deliverMessage(app, session, "look")).rejects.toThrow(/undelivered/);
+    }
+    expect(sent).toEqual([]);
+    expect(ssh).toEqual([]);
   });
 });
 
@@ -188,85 +120,22 @@ describe("deliverMessage — the outcome the action result carries", () => {
   it("resolves on delivered or queued, rejects on definite non-delivery", async () => {
     const streams = fakeStreams();
     const app = new App(TUI_DEFAULTS, async () => ok(""), streams.out, streams.input);
-    let final: DeliveryState = "delivered";
+    installMessageHooks(app, recordingControl("handled").control);
+    await expect(deliverMessage(app, "pr-7", "hi")).resolves.toBe("✓ message #7 delivered");
+    installMessageHooks(app, recordingControl("queued").control);
+    await expect(deliverMessage(app, "pr-7", "hi")).resolves.toMatch(/queued .* do not re-send/);
+    installMessageHooks(app, recordingControl("refused").control);
+    await expect(deliverMessage(app, "pr-7", "hi")).rejects.toThrow(/refused/);
     installMessageHooks(app, {
-      send: async (session, _text, onState) => {
-        onState("pending", `→ msg ${session} pending…`);
-        if (final === ("pending" as DeliveryState)) throw new Error("ssh died");
-        onState(
-          final,
-          final === "delivered"
-            ? `✓ msg ${session} delivered`
-            : final === "queued"
-              ? `⧗ msg ${session} queued — will deliver when the session is idle; do not re-send`
-              : `✖ msg ${session} undelivered (write failed)`,
-        );
+      send: async () => {
+        throw new Error("ssh died");
       },
     });
-    await expect(deliverMessage(app, "main", "hi")).resolves.toBe("✓ msg main delivered");
-    final = "queued";
-    await expect(deliverMessage(app, "overseer", "hi")).resolves.toMatch(
-      /overseer queued .* do not re-send/,
-    );
-    final = "undelivered";
-    await expect(deliverMessage(app, "overseer", "hi")).rejects.toThrow(
-      /overseer undelivered \(write failed/,
-    );
-    final = "pending";
-    await expect(deliverMessage(app, "main", "hi")).resolves.toMatch(/unconfirmed \(ssh died\)/);
-    expect(app.view.noticeLine).toContain("ssh died");
-    app.hooks.sendMessage = undefined;
-    await expect(deliverMessage(app, "main", "hi")).rejects.toThrow(/not wired/);
-  });
-});
-
-describe("message delivery after a transport exception", () => {
-  it("a successful write followed by a throwing probe remains unconfirmed and is not offered for resend", async () => {
-    const streams = fakeStreams();
-    let writes = 0;
-    const ssh: SshRunner = async (_host, _args, opts) => {
-      if (opts?.stdin !== undefined) {
-        writes++;
-        return ok("");
-      }
-      throw new Error("probe connection lost");
-    };
-    const app = new App(TUI_DEFAULTS, ssh, streams.out, streams.input);
-    installMessageHooks(
-      app,
-      new InjectSender(
-        TUI_DEFAULTS,
-        ssh,
-        () => new Date(0),
-        async () => {},
-      ),
-    );
-    await expect(deliverMessage(app, "main", "one author reply")).resolves.toMatch(
-      /unconfirmed.*probe connection lost/,
-    );
-    expect(writes).toBe(1);
+    await expect(deliverMessage(app, "pr-7", "hi")).resolves.toMatch(/unconfirmed \(ssh died\)/);
     expect(app.view.noticeLine).toContain("do not re-send");
+    app.hooks.sendMessage = undefined;
+    await expect(deliverMessage(app, "pr-7", "hi")).rejects.toThrow(/not wired/);
   });
-});
-
-describe("a receipt preceding a sender exception", () => {
-  it.each(["delivered", "queued", "undelivered"] as const)(
-    "preserves the known %s outcome",
-    async (state) => {
-      const streams = fakeStreams();
-      const app = new App(TUI_DEFAULTS, async () => ok(""), streams.out, streams.input);
-      installMessageHooks(app, {
-        send: async (_session, _text, report) => {
-          report(state, `known ${state}`);
-          throw new Error("late transport exception");
-        },
-      });
-      expect(await app.hooks.sendMessage!("main", "once", app)).toEqual({
-        state,
-        label: `known ${state}`,
-      });
-    },
-  );
 });
 
 describe("quick-message input box", () => {
@@ -274,22 +143,13 @@ describe("quick-message input box", () => {
     const streams = fakeStreams();
     const sshOk: SshRunner = async () => ok("");
     const app = new App(TUI_DEFAULTS, sshOk, streams.out, streams.input);
-    const injected: string[] = [];
     const sent: ControlRequest[] = [];
-    installMessageHooks(
-      app,
-      {
-        send: async (session) => {
-          injected.push(session);
-        },
+    installMessageHooks(app, {
+      async send(req) {
+        sent.push(req);
+        return { state: "handled", label: `✓ ${req.kind} #${req.pr} delivered` };
       },
-      {
-        async send(req) {
-          sent.push(req);
-          return { state: "handled", label: `✓ ${req.kind} #${req.pr} delivered` };
-        },
-      },
-    );
+    });
     app.view.snapshot = {
       written_at: "",
       dry_run: true,
@@ -307,7 +167,6 @@ describe("quick-message input box", () => {
     streams.type("\r");
     await settle();
     expect(sent).toEqual([{ kind: "message", pr: 5012, text: "hi\nthere" }]);
-    expect(injected).toEqual([]); // a PR's message is never an inject file
     expect(app.view.inputBox).toBeUndefined();
     expect(app.view.noticeLine).toBe("✓ message #5012 delivered");
     streams.type("q");
@@ -318,7 +177,7 @@ describe("quick-message input box", () => {
   it("Esc cancels and preserves the draft until board navigation", async () => {
     const streams = fakeStreams();
     const app = new App(TUI_DEFAULTS, async () => fail(), streams.out, streams.input);
-    installMessageHooks(app, { send: async () => {} });
+    installMessageHooks(app, recordingControl().control);
     app.view.snapshot = {
       written_at: "",
       dry_run: true,
@@ -775,28 +634,6 @@ it("keeps digest failures visible after scrolling a long document", () => {
   expect(st.scroll).toBe(900); // preserve document position through failed refreshes
 });
 
-it("quotes apostrophes in configured inject paths", () => {
-  const cfg = { ...TUI_DEFAULTS, remote_sandbox_root: "/opt/operator's sandbox" };
-  for (const argv of [injectWriteArgv(cfg, "main", "f.md"), injectProbeArgv(cfg, "main", "f.md")])
-    expect(argv.at(-1)).toContain("operator'\\''s sandbox");
-});
-
-it("probes consumption after a lost write acknowledgement", async () => {
-  let calls = 0;
-  const sender = new InjectSender(
-    { ...TUI_DEFAULTS, msg_timeout_s: 3 },
-    async () =>
-      ++calls === 1
-        ? { ok: false, stdout: "", stderr: "connection lost", code: 255 }
-        : ok("consumed"),
-    () => new Date(0),
-    async () => {},
-  );
-  const states: DeliveryState[] = [];
-  await sender.send("main", "hello", (state) => states.push(state));
-  expect(states.at(-1)).toBe("delivered");
-});
-
 // ---- which route a message to a PR takes, by its runtime -------------------
 
 describe("msg.ts routes a PR message by status.json runtime", () => {
@@ -807,7 +644,6 @@ describe("msg.ts routes a PR message by status.json runtime", () => {
   ) {
     const streams = fakeStreams();
     const app = new App(TUI_DEFAULTS, async () => ok(""), streams.out, streams.input);
-    const tmux: Array<[string, string]> = [];
     const control: ControlRequest[] = [];
     const controlSender: ControlSender = {
       async send(req, onState) {
@@ -821,16 +657,7 @@ describe("msg.ts routes a PR message by status.json runtime", () => {
         return { state: controlState, label };
       },
     };
-    installMessageHooks(
-      app,
-      {
-        send: async (session, text, onState) => {
-          tmux.push([session, text]);
-          onState("delivered", `✓ msg ${session} delivered`);
-        },
-      },
-      controlSender,
-    );
+    installMessageHooks(app, controlSender);
     app.view.snapshot = {
       written_at: "",
       dry_run: true,
@@ -846,7 +673,7 @@ describe("msg.ts routes a PR message by status.json runtime", () => {
       total_spend_usd: 0,
       heartbeat: "",
     };
-    return { app, tmux, control };
+    return { app, control };
   }
 
   it("the route is a function of the runtime alone, and there is no tmux route", () => {
@@ -858,18 +685,17 @@ describe("msg.ts routes a PR message by status.json runtime", () => {
   });
 
   it("a runtime=tmux PR, and one with no runtime at all, go by the control route: the daemon decides", async () => {
-    const { app, tmux, control } = routed({ 1: "tmux", 2: undefined });
+    const { app, control } = routed({ 1: "tmux", 2: undefined });
     expect((await app.hooks.sendMessage!("pr-1", "hello", app))?.state).toBe("delivered");
     expect((await app.hooks.sendMessage!("pr-2", "hello", app))?.state).toBe("delivered");
     expect(control).toEqual([
       { kind: "message", pr: 1, text: "hello" },
       { kind: "message", pr: 2, text: "hello" },
     ]);
-    expect(tmux).toEqual([]); // no inject file nothing would read
   });
 
   it("a runtime=worker, answer or idle PR gets `message` on the control route, not a tmux write", async () => {
-    const { app, tmux, control } = routed({ 3: "worker", 4: "answer", 5: "idle" });
+    const { app, control } = routed({ 3: "worker", 4: "answer", 5: "idle" });
     for (const n of [3, 4, 5]) {
       const out = await app.hooks.sendMessage!(`pr-${n}`, `to ${n}`, app);
       expect(out).toEqual({ state: "delivered", label: `✓ message #${n} delivered` });
@@ -880,7 +706,6 @@ describe("msg.ts routes a PR message by status.json runtime", () => {
       { kind: "message", pr: 5, text: "to 5" },
     ]);
     expect(control.every((c) => c.may_post === undefined)).toBe(true); // posting is the operator's explicit mark only
-    expect(tmux).toEqual([]);
   });
 
   it("a refusal on the control route is an undelivered message", async () => {
@@ -891,7 +716,7 @@ describe("msg.ts routes a PR message by status.json runtime", () => {
   });
 
   it("a runtime=debug or takeover PR gets no `message` and the pointer to its pi pane", async () => {
-    const { app, tmux, control } = routed({ 6: "debug", 7: "takeover" });
+    const { app, control } = routed({ 6: "debug", 7: "takeover" });
     for (const [n, rt] of [
       [6, "debug"],
       [7, "takeover"],
@@ -904,15 +729,13 @@ describe("msg.ts routes a PR message by status.json runtime", () => {
       expect(app.view.noticeLine).toBe(out?.label);
     }
     expect(control).toEqual([]);
-    expect(tmux).toEqual([]);
     await expect(deliverMessage(app, "pr-6", "hi")).rejects.toThrow(/focus its pane/);
   });
 
-  it("the overseer and main sessions are untouched: always the inject path", async () => {
-    const { app, tmux, control } = routed({ 3: "worker" });
-    await app.hooks.sendMessage!("overseer", "hi", app);
-    await app.hooks.sendMessage!("main", "hi", app);
-    expect(tmux.map(([s]) => s)).toEqual(["overseer", "main"]);
+  it("the overseer and main sessions get no route at all: nothing there reads a message", async () => {
+    const { app, control } = routed({ 3: "worker" });
+    for (const session of ["overseer", "main"])
+      expect((await app.hooks.sendMessage!(session, "hi", app))?.state).toBe("undelivered");
     expect(control).toEqual([]);
   });
 });

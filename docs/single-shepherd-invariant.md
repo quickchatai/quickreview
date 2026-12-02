@@ -119,15 +119,14 @@ and leaves a wake held while the round still runs; `tests/single-shepherd.test.t
 adds source-level guards that the author-reply path goes through `wakeOrHold`
 and that no other module opens a second wake channel to a PR session.
 
-One writer does reach a `pr-<n>` session from outside the daemon: the
-operator's quick-message box (`m`, `src/tui/msg.ts`), which writes the inject
-file itself over ssh and deliberately does **not** go through `wakeOrHold` — an
-operator asking a question mid-round is the operator's call. It is
-human-initiated, never automatic, and carries no verdict. It still cannot
-interrupt a turn: the inject-bridge delivers every message as a follow-up
-queued behind the running agent, never as a steer. `tests/single-shepherd.test.ts`
-names it in the exhaustive registry of modules allowed to construct an inject
-path, so a second such writer fails the suite.
+One operator path does reach a `pr-<n>` session outside `wakeOrHold`: the
+quick-message box (`m`, `src/tui/msg.ts`) — an operator asking a question
+mid-round is the operator's call. It writes no inject file: it hands the
+message to the daemon as the operator `message` command, the control route
+the amendment below describes. It is human-initiated, never automatic, and
+carries no verdict. `tests/single-shepherd.test.ts` keeps an exhaustive
+registry of the modules allowed to construct an inject path, so a module that
+writes a session's drop-box directly fails the suite.
 
 Known and accepted: the wake is *rendered* at claim time, so its ping-pong
 discipline counter reflects the moment the reply arrived. That counter only

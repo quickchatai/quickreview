@@ -293,7 +293,7 @@ describe("[T1] every registered key is answerable", () => {
         }
       ),
     } as never);
-    installMessageHooks(app, { send: async () => {} });
+    installMessageHooks(app, { send: async () => ({ state: "handled", label: "✓ rig" }) });
     const scan = installScanRig(app);
 
     // An effect that leaves the process entirely — `g` hands a URL to the

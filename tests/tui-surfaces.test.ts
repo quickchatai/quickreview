@@ -99,7 +99,7 @@ function fullRig(): Rig & { docker: string[][] } {
   installDeployHooks(rig.app, {
     load: async () => ({ dirty: [], plan: [], containerStatus: "Up 2 hours" }),
   } as never);
-  installMessageHooks(rig.app, { send: async () => {} });
+  installMessageHooks(rig.app, { send: async () => ({ state: "handled", label: "✓ rig" }) });
   installScanRig(rig.app);
   const docker: string[][] = [];
   rig.app.sidebar = new CompanionSidebar(

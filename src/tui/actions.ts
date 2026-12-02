@@ -278,10 +278,15 @@ export function parseTuiAction(
     }
     case "msg_session": {
       const session = p["session"];
-      // The overseer is retired (rule 8: the companion injects into no session
-      // of its own); a PR's session or the main one is all that is left to name.
-      if (typeof session !== "string" || session === "overseer" || !isValidSessionName(session))
-        return { ok: false, error: "msg_session session must be pr-<n> or main" };
+      // A PR's session is the only one that reads a message: the overseer is
+      // retired (rule 8: the companion injects into no session of its own),
+      // and `main` is the daemon container's empty shell, which nothing reads.
+      if (typeof session !== "string" || !isValidSessionName(session))
+        return {
+          ok: false,
+          error:
+            "msg_session session must be pr-<n>: a PR's session is the only one that reads a message",
+        };
       const text = boundedText(p["text"]);
       if (text === undefined)
         return { ok: false, error: `msg_session text must be 1..${ACTION_TEXT_MAX} chars` };

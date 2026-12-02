@@ -147,14 +147,12 @@ describe("parseTuiAction — valid requests, every verb", () => {
     });
   });
 
-  it("msg_session — the msg.ts session-name rule, less the retired overseer", () => {
-    for (const session of ["pr-5312", "main"]) {
-      expect(ok({ verb: "msg_session", params: { session, text: "hi" } })).toEqual({
-        verb: "msg_session",
-        session,
-        text: "hi",
-      });
-    }
+  it("msg_session — a PR's session, the one kind that reads a message", () => {
+    expect(ok({ verb: "msg_session", params: { session: "pr-5312", text: "hi" } })).toEqual({
+      verb: "msg_session",
+      session: "pr-5312",
+      text: "hi",
+    });
   });
 
   it("deploy_tab", () => {
@@ -168,14 +166,14 @@ describe("parseTuiAction — valid requests, every verb", () => {
 
   it("text at exactly the cap passes; trimming applies before the length check", () => {
     const text = "x".repeat(ACTION_TEXT_MAX);
-    expect(ok({ verb: "msg_session", params: { session: "main", text } })).toEqual({
+    expect(ok({ verb: "msg_session", params: { session: "pr-7", text } })).toEqual({
       verb: "msg_session",
-      session: "main",
+      session: "pr-7",
       text,
     });
-    expect(ok({ verb: "msg_session", params: { session: "main", text: `  hi  ` } })).toEqual({
+    expect(ok({ verb: "msg_session", params: { session: "pr-7", text: `  hi  ` } })).toEqual({
       verb: "msg_session",
-      session: "main",
+      session: "pr-7",
       text: "hi",
     });
   });
@@ -243,6 +241,15 @@ describe("parseTuiAction — refusals, never a throw", () => {
     expect(err({ verb: "memory_filter", params: { tag: "  " } })).toContain("tag");
   });
 
+  // `main` is the daemon container's empty shell: no pi, no inject bridge,
+  // nothing that would ever read the words. MUTATION: accept "main" in
+  // isValidSessionName again — this fails.
+  it("msg_session refuses main: no session there reads a message", () => {
+    expect(err({ verb: "msg_session", params: { session: "main", text: "hi" } })).toBe(
+      "msg_session session must be pr-<n>: a PR's session is the only one that reads a message",
+    );
+  });
+
   it("msg_session enforces the isValidSessionName rule", () => {
     for (const session of [
       "pr-x",
@@ -261,9 +268,9 @@ describe("parseTuiAction — refusals, never a throw", () => {
 
   it("text caps at 2000 chars, empty/whitespace refused", () => {
     const over = "x".repeat(ACTION_TEXT_MAX + 1);
-    expect(err({ verb: "msg_session", params: { session: "main", text: over } })).toContain("2000");
-    expect(err({ verb: "msg_session", params: { session: "main", text: "" } })).toContain("2000");
-    expect(err({ verb: "msg_session", params: { session: "main", text: "   " } })).toContain(
+    expect(err({ verb: "msg_session", params: { session: "pr-7", text: over } })).toContain("2000");
+    expect(err({ verb: "msg_session", params: { session: "pr-7", text: "" } })).toContain("2000");
+    expect(err({ verb: "msg_session", params: { session: "pr-7", text: "   " } })).toContain(
       "2000",
     );
   });
@@ -459,13 +466,13 @@ describe("msg_session — the result waits for delivery", () => {
       );
       writeFileSync(
         join(dir, "2026-10-07T10-00-01-ok.json"),
-        JSON.stringify({ verb: "msg_session", params: { session: "main", text: "look" } }),
+        JSON.stringify({ verb: "msg_session", params: { session: "pr-8", text: "look" } }),
       );
       const { driver } = mockDriver({
         msgSession: (session) =>
           session === "pr-7"
             ? Promise.reject(new Error("✖ msg pr-7 undelivered (write failed)"))
-            : Promise.resolve("✓ msg main delivered"),
+            : Promise.resolve("✓ message #8 delivered"),
       });
       const [msg, ov] = await processTuiActions(dir, driver);
       expect(msg).toMatchObject({ ok: false, message: expect.stringContaining("undelivered") });
