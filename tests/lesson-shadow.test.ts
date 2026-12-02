@@ -69,7 +69,12 @@ import { StateStore } from "../src/state.js";
 import type { RemoteResult, SshRunner } from "../src/tui/remote.js";
 import { lessonsHeadline } from "../src/tui/feedbacktab.js";
 import { stripAnsi } from "../src/tui/paint.js";
-import { LessonSwitchSender, lessonSwitchPayload, lessonUriOf } from "../src/tui/lessonswitch.js";
+import {
+  LessonSwitchSender,
+  lessonSwitchPayload,
+  lessonSwitchReport,
+  lessonUriOf,
+} from "../src/tui/lessonswitch.js";
 import type { RoundOrder, SessionHooks } from "@quickchatai/pi-quickreview/src/types.js";
 import { HEAVY_TIMEOUT_MS } from "./helpers/suite-timeouts.js";
 
@@ -1162,6 +1167,47 @@ describe("lessons-off / lessons-on / suppress-lesson / unsuppress-lesson — ope
         expect(lost).toMatchObject({ ok: false, unknown: true });
         expect(lost.reason).toContain("not confirmed");
       }
+    });
+
+    // The daemon applied the flip, but rebuilding the validator's agents
+    // threw: until the agents tick retries, rounds compose the lesson
+    // addendum as it was. MUTATION: drop `agents_rebuild` from the sender's
+    // outcome, or print the ✓ line whatever it says — this fails.
+    it("a flip whose validator rebuild failed is reported as not yet in force, never as a plain success", async () => {
+      const { ssh } = runner([
+        JSON.stringify({
+          ok: true,
+          issuer: "operator",
+          changed: true,
+          agents_rebuild: "failed — the 5-minute agents tick retries it",
+          lessons_off: true,
+          suppressed: 2,
+        }),
+      ]);
+      const out = await sender(ssh).send({ command: "lessons-off" });
+      expect(out).toMatchObject({
+        ok: true,
+        changed: true,
+        lessons_off: true,
+        agents_rebuild: "failed — the 5-minute agents tick retries it",
+      });
+      const report = lessonSwitchReport(out);
+      expect(report.code).toBe(1);
+      const text = report.lines.join("\n");
+      expect(text).not.toContain("✓");
+      expect(text).toMatch(/lessons OFF \(kill switch\); 2 suppressed/);
+      expect(text).toMatch(/agents were NOT rebuilt.*failed — the 5-minute agents tick retries it/);
+      // A flip the daemon rebuilt for is the plain success it always was.
+      const clean = lessonSwitchReport({
+        ok: true,
+        changed: true,
+        lessons_off: true,
+        suppressed: 2,
+      });
+      expect(clean).toEqual({
+        code: 0,
+        lines: ["✓ done — lessons OFF (kill switch); 2 suppressed"],
+      });
     });
 
     it("a command the daemon's validator would refuse is never written at all", async () => {

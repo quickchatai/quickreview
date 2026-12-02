@@ -431,7 +431,8 @@ async function cmdLessonSwitch(
 ): Promise<number> {
   const cfg = loadConfig();
   const { runnerFor } = await import("./tui/remote.js");
-  const { LessonSwitchSender, lessonUriOf } = await import("./tui/lessonswitch.js");
+  const { LessonSwitchSender, lessonSwitchReport, lessonUriOf } =
+    await import("./tui/lessonswitch.js");
   const cmd: import("./tui/lessonswitch.js").LessonSwitchCommand =
     "target" in sub
       ? { command: sub.command, uri: lessonUriOf(sub.target, cfg.openviking.user) }
@@ -456,10 +457,9 @@ async function cmdLessonSwitch(
       );
     return 1;
   }
-  console.log(
-    `✓ ${res.changed === false ? "already so" : "done"} — lessons ${res.lessons_off ? "OFF (kill switch)" : "on"}; ${res.suppressed ?? "?"} suppressed`,
-  );
-  return 0;
+  const report = lessonSwitchReport(res);
+  for (const line of report.lines) console.log(line);
+  return report.code;
 }
 
 /** Foreign free text (a PR title, a session's pause reason) headed for the

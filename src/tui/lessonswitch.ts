@@ -31,6 +31,10 @@ export interface LessonSwitchOutcome {
   changed?: boolean;
   lessons_off?: boolean;
   suppressed?: number;
+  /** Set when the daemon flipped the switch but rebuilding the validator's
+   * agents threw: the flip is recorded, and the validator keeps composing the
+   * lesson addendum as it was until the agents tick rebuilds it. */
+  agents_rebuild?: string;
   /** Who the daemon decided the writer was. `session` means the operator
    * directory was not sealed and the command was refused. */
   issuer?: "operator" | "session";
@@ -54,6 +58,22 @@ export function lessonUriOf(idOrUri: string, user: string): string {
   const t = idOrUri.trim();
   if (t.startsWith("viking://")) return t;
   return `viking://user/${user}/memories/${t.replace(/^\/+/, "")}`;
+}
+
+/** What `qcr lessons off|on|suppress|unsuppress` prints for a receipt the
+ * daemon answered `ok`, and its exit code. A flip whose validator rebuild
+ * failed is not in force yet, so it is never the plain ✓. */
+export function lessonSwitchReport(res: LessonSwitchOutcome): { lines: string[]; code: number } {
+  const state = `lessons ${res.lessons_off ? "OFF (kill switch)" : "on"}; ${res.suppressed ?? "?"} suppressed`;
+  if (res.agents_rebuild !== undefined)
+    return {
+      code: 1,
+      lines: [
+        `⚠ recorded — ${state}`,
+        `  the validator's agents were NOT rebuilt (${res.agents_rebuild}): until they are, rounds compose the lesson addendum as it was`,
+      ],
+    };
+  return { code: 0, lines: [`✓ ${res.changed === false ? "already so" : "done"} — ${state}`] };
 }
 
 export class LessonSwitchSender {
@@ -119,6 +139,10 @@ export class LessonSwitchSender {
         ...(typeof v["changed"] === "boolean" ? { changed: v["changed"] } : {}),
         ...(typeof v["lessons_off"] === "boolean" ? { lessons_off: v["lessons_off"] } : {}),
         ...(typeof v["suppressed"] === "number" ? { suppressed: v["suppressed"] } : {}),
+        // Untrusted like the reason: the result sits in a session-writable dir.
+        ...(v["agents_rebuild"] !== undefined
+          ? { agents_rebuild: resultReason(v["agents_rebuild"], "failed") }
+          : {}),
         ...(issuer ? { issuer } : {}),
       };
     }
