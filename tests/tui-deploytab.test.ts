@@ -639,6 +639,80 @@ describe("the deploy tab stamps its load", () => {
   });
 });
 
+describe("nothing external before the first frame", () => {
+  const loadedTarget = {
+    dirty: [],
+    plan: [],
+    head: "abc1234",
+    layout: "release" as const,
+    version: "1.2.3",
+  };
+
+  // MUTATION: run the saved ceremony's restore inline in installDeployHooks
+  // again (src/tui/deploytab.ts) — the drain command, the durable-deploy
+  // attach, the target load and the restore notices all happen at install,
+  // before the TUI owns the screen, and this fails.
+  it("a saved deploy ceremony is restored only after the first frame", async () => {
+    for (const phase of ["engaging-drain", "abort-requested", "syncing", "lifting-after-abort"] as const) {
+      const store = new MemoryDeployCeremonyStore();
+      store.write({
+        version: 1,
+        phase,
+        target_version: "1.2.3",
+        deploy_run_id: "deploy-run-1234",
+        updated_at: "2026-08-28T12:00:01Z",
+      });
+      const events: string[] = [];
+      const streams = fakeStreams();
+      const write = streams.out.write as (s: string) => boolean;
+      streams.out.write = (text: string) => {
+        events.push(text.includes("\x1b[?1049h") ? "alt-screen" : "write");
+        return write(text);
+      };
+      const app = new App(TUI_DEFAULTS, async () => ok(""), streams.out, streams.input);
+      app.hooks.deployRun = () => (events.push("attach"), { kill: () => {} });
+      const drain: DeployDrainSender = {
+        set: (on) => (events.push(`drain ${on ? "on" : "off"}`), new Promise(() => {})),
+      };
+      installDeployHooks(
+        app,
+        { load: async () => (events.push("load"), loadedTarget) },
+        () => 2000,
+        drain,
+        store,
+      );
+      expect(events, `${phase}: work before the TUI owns the screen`).toEqual([]);
+      const run = app.run();
+      await settle();
+      const firstFrame = events.indexOf("write");
+      const firstEffect = events.findIndex((e) => /^(attach|drain|load)/.test(e));
+      expect(events[0], phase).toBe("alt-screen");
+      expect(firstEffect, `${phase}: the restore never ran`).toBeGreaterThan(-1);
+      expect(firstFrame, phase).toBeGreaterThan(-1);
+      expect(firstFrame, `${phase}: ${events.join(", ")}`).toBeLessThan(firstEffect);
+      app.quit();
+      await run;
+    }
+  });
+
+  // MUTATION: call `load()` straight from the tab's screen() again
+  // (src/tui/deploytab.ts) — a TUI resumed on the deploy tab paints it as
+  // its first frame, and the paint starts ssh and git before that frame is
+  // written; this fails.
+  it("painting the deploy tab starts its load after the paint, never inside it", async () => {
+    const streams = fakeStreams();
+    const app = new App(TUI_DEFAULTS, async () => ok(""), streams.out, streams.input);
+    let loads = 0;
+    const st = installDeployHooks(app, { load: async () => (loads++, loadedTarget) });
+    app.hooks.tabs.deploy!.screen(app, 100, 24);
+    app.hooks.tabs.deploy!.screen(app, 100, 24);
+    expect(loads).toBe(0);
+    await settle();
+    expect(loads).toBe(1);
+    expect(st.loaded).toBe(true);
+  });
+});
+
 describe("deploy tab drain orchestration", () => {
   it(
     "engages drain, visibly waits through running rounds, then deploys exactly once at zero",

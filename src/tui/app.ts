@@ -523,9 +523,28 @@ export class App {
       }
     }
     this.repaint();
+    // Work that had to wait for the first frame, now that it is written.
+    for (const fn of this.firstFrameQueue.splice(0)) {
+      try {
+        fn();
+      } catch {
+        /* a deferred start reports itself; it never breaks the TUI's start */
+      }
+    }
     this.poller.start();
     await new Promise<void>((resolve) => (this.quitResolve = resolve));
     this.teardown();
+  }
+
+  private readonly firstFrameQueue: Array<() => void> = [];
+
+  /** Run `fn` right after run() paints the first frame — at once when that
+   * has happened. For work wired in phase 0 that is external (a command, a
+   * spawn, a remote read) or writes a notice: nothing of the kind may precede
+   * the first frame (AGENTS.md invariant 9; tests/tui-startup.test.ts). */
+  whenPainted(fn: () => void): void {
+    if (this.started) fn();
+    else this.firstFrameQueue.push(fn);
   }
 
   /** Set once teardown has restored the terminal. From then on nothing may

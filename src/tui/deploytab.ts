@@ -45,6 +45,7 @@ import { isFreshHealth } from "./poll.js";
 import { chainOnPoll } from "./poll-hooks.js";
 import {
   MemoryDeployCeremonyStore,
+  type DeployCeremonyRecord,
   type DeployCeremonyStore,
   type DurableDeployPhase,
 } from "./deploy-ceremony.js";
@@ -863,7 +864,11 @@ export function installDeployHooks(
   };
 
   const screen = (theApp: App, cols: number, rows: number): Frame => {
-    if (!st.loaded && !st.loading) void load();
+    // After the paint, never inside it: a TUI resumed on this tab paints it as
+    // its first frame, and nothing external may run before that frame is
+    // written (the load starts with ssh and git). `load` is single-flight, so
+    // the paints queued meanwhile start one load.
+    if (!st.loaded && !st.loading) queueMicrotask(() => void load());
     return renderDeployTab(st, theApp.view.dryRun, cols, rows);
   };
 
@@ -1296,22 +1301,27 @@ export function installDeployHooks(
     theApp.repaint();
   };
 
-  const savedCeremony = ceremony.read();
-  if (savedCeremony) {
-    st.targetVersion = savedCeremony.target_version;
-    st.version = savedCeremony.target_version;
-    st.preDeploySnapshotAt = savedCeremony.pre_deploy_snapshot_at;
-    st.drainObserved = savedCeremony.drain_observed === true;
-    st.firstUndrainedSnapshotAt = savedCeremony.first_undrained_snapshot_at;
-    st.deployRunId = savedCeremony.deploy_run_id;
-    if (savedCeremony.phase === "engaging-drain" || savedCeremony.phase === "abort-requested") {
+  // A ceremony a hot reload left behind is resumed — but not here: this runs
+  // while the TUI wires itself, before its first frame, and resuming is
+  // external work (the drain command, the durable deploy's attach, the target
+  // load) plus notices that would print onto the normal screen. It waits for
+  // the first frame; until then `press` still refuses a new deploy, because
+  // the journal says the drain is owned.
+  const restoreCeremony = (saved: DeployCeremonyRecord): void => {
+    st.targetVersion = saved.target_version;
+    st.version = saved.target_version;
+    st.preDeploySnapshotAt = saved.pre_deploy_snapshot_at;
+    st.drainObserved = saved.drain_observed === true;
+    st.firstUndrainedSnapshotAt = saved.first_undrained_snapshot_at;
+    st.deployRunId = saved.deploy_run_id;
+    if (saved.phase === "engaging-drain" || saved.phase === "abort-requested") {
       // Drain-on is idempotent. Reissuing is the only safe recovery from a
       // reload that may have landed before or after the daemon receipt. An
       // abort first proves ON, then sends OFF, so write/result races cannot
       // leave the later ON command standing.
-      startDrain(app, true, savedCeremony.phase === "abort-requested");
+      startDrain(app, true, saved.phase === "abort-requested");
     } else {
-      const phase = savedCeremony.phase;
+      const phase = saved.phase;
       const running =
         phase === "waiting-rounds" || phase === "lifting-after-abort" || phase === "syncing";
       const run: DeployRun = {
@@ -1337,9 +1347,11 @@ export function installDeployHooks(
         app.notice(`restored deploy ceremony — ${phase}`);
       }
     }
-  }
+    void load().then(() => observeDrain(app));
+  };
+  const savedCeremony = ceremony.read();
+  if (savedCeremony) app.whenPainted(() => restoreCeremony(savedCeremony));
 
-  if (savedCeremony) void load().then(() => observeDrain(app));
   chainOnPoll(app, observeDrain);
 
   // One press = arm; a second press of the same button inside the confirm

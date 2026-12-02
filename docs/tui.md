@@ -285,12 +285,18 @@ container's state is known; the board offers no `u` until a PR is selected).
 ## What the companion can drive
 
 `prompts/companion.md` documents the action channel: `switch_tab` takes the
-eight names above, `digest_day` pages the digest tab to a day, `memory_view`
-filters the memory timeline by tag and jumps to a day, `memory_filter` sets
+eight names above, `digest_day` jumps the digest tab to a day (one read, of
+that day's digest), `memory_view` filters the memory timeline by tag and
+jumps to a day — refused, never "no entries", while the timeline is unread or
+a namespace did not answer — `memory_filter` sets
 or clears the tag filter, and `memory_pin` pins or unpins one EXISTING entry
 through the TUI's memory store — the same move as `p`, answered in the result
 file (a refusal is a failed result). It is the channel's only memory verb and
 does nothing but pin and unpin (the companion boundary): pinning is a move the
 TUI's store makes, and the companion's own keys have no such verb. Every
 other memory write is the companion's own. The vocabulary there is this
-vocabulary.
+vocabulary. An action that drives the tabs is refused while the operator
+holds the keyboard — an input box, a focused pane or column, the quit prompt,
+the key map — because a synthesized key would answer that instead of the tab;
+and `deploy_tab abort` acts only on a run in flight, never on a finished
+result.
