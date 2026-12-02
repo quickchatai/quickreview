@@ -58,7 +58,6 @@ import {
   refOf,
   sweepIfAble,
   type MemoryEntry,
-  type MemoryStore,
 } from "../memory/store.js";
 
 export const SURVEY_FILE = "setup/survey.json";
