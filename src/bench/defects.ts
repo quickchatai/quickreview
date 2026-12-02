@@ -30,6 +30,7 @@ import { join } from "node:path";
 import { claudeRowsForJudge } from "./claudeshape.js";
 import { benchPath, posInt, reanchorLeftLine } from "./aacr.js";
 import { commentsEnvelope } from "./artifacts.js";
+import { readJsonValue as readJson } from "./publication.js";
 
 export const SEVERITIES = ["high", "medium", "low"] as const;
 export type Severity = (typeof SEVERITIES)[number];
@@ -211,14 +212,6 @@ function refuseOmitted(text: string, where: string): void {
         "tool's text first (bench/aacr/harvest_upstream.py --fetch, checked against the sha256 prefix); " +
         "a placeholder is never judged",
     );
-  }
-}
-
-function readJson(path: string): unknown {
-  try {
-    return JSON.parse(readFileSync(path, "utf8"));
-  } catch {
-    return undefined;
   }
 }
 

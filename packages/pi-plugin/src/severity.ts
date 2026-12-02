@@ -467,7 +467,7 @@ export type PostTag = (typeof POSTING_TAG_WORDS)[number];
 
 /** Every sanctioned tag, bracketed, in one list: the three posting tags plus
  * the marker prefixes. This is THE grammar — a tag not on it is not one. */
-const MARKER_TAGS = [CHECK_THIS_TAG, ASK_HUMAN_TAG, DEFERRED_TAG] as const;
+export const MARKER_TAGS = [CHECK_THIS_TAG, ASK_HUMAN_TAG, DEFERRED_TAG] as const;
 type BareMarker<T> = T extends `[${infer Word}]` ? Word : never;
 export type SanctionedTagWord = PostTag | BareMarker<(typeof MARKER_TAGS)[number]>;
 
