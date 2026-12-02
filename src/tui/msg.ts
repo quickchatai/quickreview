@@ -12,7 +12,13 @@ import { LiveControlSender, type ControlOutcome, type ControlSender } from "./li
 
 /** The only session names a message is ever addressed to: a PR's, `pr-<n>`. */
 export function isValidSessionName(name: string): boolean {
-  return /^pr-\d+$/.test(name);
+  return prOfSession(name) !== undefined;
+}
+
+/** The PR number of a `pr-<n>` session name; undefined for any other name. */
+export function prOfSession(name: string): number | undefined {
+  const m = /^pr-(\d+)$/.exec(name);
+  return m ? Number(m[1]) : undefined;
 }
 
 /** How a sent quick-message ended: the sender's last word on it.
@@ -87,7 +93,7 @@ async function sendMessage(
       state: "undelivered",
       label: `✖ msg ${session} undelivered (no session there reads a message — only a PR's does, pr-<n>)`,
     };
-  const pr = Number(session.slice("pr-".length));
+  const pr = prOfSession(session) as number;
   if (messageRoute(theApp.runtimeOf(pr)) === "terminal")
     return {
       state: "undelivered",
