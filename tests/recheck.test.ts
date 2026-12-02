@@ -910,9 +910,61 @@ describe("runRecheck", () => {
       head_sha: OLD,
       ci: { conclusion: "failure" },
     });
-    expect(result.action).toBe("noop");
-    expect(h.adapter.calls).toEqual([]);
+    expect(result).toMatchObject({ action: "noop", reason: "stale-head" });
+    // One head read — GitHub's live head is what proves OLD obsolete — and no
+    // delta read.
+    expect(h.adapter.calls).toEqual([`getPr:${PR}`]);
     expect(h.injected).toEqual([]);
+    // A benign result at another head carries nothing to keep: no read at all.
+    const green = harness();
+    await runRecheck(green.deps, {
+      pr: PR,
+      trigger: "ci",
+      head_sha: OLD,
+      ci: { conclusion: "success" },
+    });
+    expect(green.adapter.calls).toEqual([]);
+  });
+
+  // A failing CI result can reach the daemon before the push that made its
+  // head does (a missed synchronize, a poll not yet run). The row lagging is
+  // not the result being obsolete: GitHub's live head decides, and a result
+  // for the live head is kept (the inbox runs it again once the row has
+  // caught up), never dropped as stale — nothing else asks a CI question.
+  // MUTATION: refuse every head mismatch as stale again — red.
+  it("keeps an adverse CI result for the live head the row has not observed yet", async () => {
+    const h = harness();
+    h.store.db.prepare("UPDATE pr_state SET head_sha=? WHERE number=?").run(OLD, PR);
+    const out = await runRecheck(h.deps, {
+      pr: PR,
+      trigger: "ci",
+      head_sha: HEAD,
+      ci: { conclusion: "failure" },
+    });
+    expect(out).toMatchObject({ action: "noop", reason: "head-unobserved" });
+    expect(h.adapter.calls).toEqual([`getPr:${PR}`]);
+    expect(h.injected).toEqual([]);
+    expect(h.store.rechecksFor(PR)).toHaveLength(0);
+    // GitHub unreadable: whether the result is obsolete is unknown — kept too.
+    h.adapter.getPr = async () => {
+      throw new Error("GitHub 502");
+    };
+    const unknown = await runRecheck(h.deps, {
+      pr: PR,
+      trigger: "ci",
+      head_sha: HEAD,
+      ci: { conclusion: "failure" },
+    });
+    expect(unknown).toMatchObject({ action: "noop", reason: "head-unobserved" });
+    // Once the row has caught up, the same question is asked.
+    h.store.db.prepare("UPDATE pr_state SET head_sha=? WHERE number=?").run(HEAD, PR);
+    const asked = await runRecheck(h.deps, {
+      pr: PR,
+      trigger: "ci",
+      head_sha: HEAD,
+      ci: { conclusion: "failure" },
+    });
+    expect(asked).toMatchObject({ action: "recheck", delivered: "injected" });
   });
 
   it(

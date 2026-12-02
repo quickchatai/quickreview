@@ -753,6 +753,11 @@ export type NoopReason =
   | "stale-head"
   | "pr-not-open"
   | "unchanged-head"
+  /** An adverse CI result for a head the PR row has not observed yet, which
+   * GitHub says is (or may be) the live head: not obsolete, so it is kept,
+   * never settled — the caller hands it back to be asked once the row has
+   * caught up. */
+  | "head-unobserved"
   | "empty-delta"
   | "trivial-delta"
   | "already-rechecked"
@@ -1152,7 +1157,11 @@ export async function runRecheck(deps: RecheckDeps, req: RecheckRequest): Promis
 
   const head = req.head_sha || row.head_sha;
   if (head.toLowerCase() !== row.head_sha.toLowerCase())
-    return done({ action: "noop", reason: "stale-head", class: "empty" });
+    return done({
+      action: "noop",
+      reason: (await rowLagsHead(deps, req, head)) ? "head-unobserved" : "stale-head",
+      class: "empty",
+    });
   const lastReviewed = mark!.head_sha;
   // Refuse before spending a single API call on a head we already decided.
   if (unchangedHeadNoop(req.trigger, head, lastReviewed, req.ci))
@@ -1451,6 +1460,24 @@ export async function runRecheck(deps: RecheckDeps, req: RecheckRequest): Promis
     `recheck: #${req.pr} nudged (${req.trigger}, ${plan.classification.significant.length} file(s)) — ${delivered}`,
   );
   return { ...plan, delivered, order };
+}
+
+/**
+ * Is a trigger's head, which the PR row does not hold, the PR's live head the
+ * row has not observed yet (rather than an obsolete one)? Asked only of an
+ * adverse CI result — nothing else asks that question again; a push and a
+ * benign result have the reconcile push backstop — and answered by GitHub's
+ * live head: the row lagging proves nothing. A head read that fails is
+ * "maybe", so the result is kept, not dropped.
+ */
+async function rowLagsHead(deps: RecheckDeps, req: RecheckRequest, head: string): Promise<boolean> {
+  if (req.trigger !== "ci" || !ciIsAdverse(req.ci?.conclusion) || !deps.adapter.getPr) return false;
+  try {
+    return (await deps.adapter.getPr(req.pr)).head_sha.toLowerCase() === head.toLowerCase();
+  } catch (err) {
+    (deps.log ?? ((): void => {}))(`recheck: #${req.pr} live head unreadable`, err);
+    return true;
+  }
 }
 
 function triggerEnabled(cfg: Config, trigger: RecheckTrigger): boolean {
