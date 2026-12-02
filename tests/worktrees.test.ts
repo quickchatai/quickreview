@@ -952,7 +952,10 @@ describe("resolvedFilesInMerges", () => {
     await m.ensureBaseClone();
     const clone = join(root, "example-app");
     git(clone, "fetch", "-q", "origin", "side", "master");
-    const sides = [git(origin, "rev-parse", "side").trim(), git(origin, "rev-parse", "master").trim()];
+    const sides = [
+      git(origin, "rev-parse", "side").trim(),
+      git(origin, "rev-parse", "master").trim(),
+    ];
     let out = "";
     try {
       out = git(clone, "merge-tree", "--write-tree", sides[0]!, sides[1]!);
@@ -1485,7 +1488,14 @@ describe("postMergeTouches (the learner's recall source)", () => {
     expect(scan!.shape).toBe("squash");
     // names git refuses, or that could read as an option, stay refused
     for (const bad of ["-x", "a..b", "a b", "a~1", "a:b", "x.lock", "a//b", "@{u}"])
-      expect(await m.postMergeTouches({ pr: 7, baseRef: bad, mergedAt: "2026-09-10T12:00:05Z", windowDays: 14 })).toBeNull();
+      expect(
+        await m.postMergeTouches({
+          pr: 7,
+          baseRef: bad,
+          mergedAt: "2026-09-10T12:00:05Z",
+          windowDays: 14,
+        }),
+      ).toBeNull();
   });
 
   it("finds the later fix of a non-ASCII file's lines — git's quoted spelling never loses it", async () => {

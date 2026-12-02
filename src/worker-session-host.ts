@@ -149,7 +149,8 @@ export class WorkerSessionHost implements SessionHooks {
             names.add(prSessionName(lease.pr));
         return [...names];
       },
-      provenGone: async (pr) => !supervisor.runs(prSessionName(pr)) && !debugHeld(pr) && !takeoverHeld(pr),
+      provenGone: async (pr) =>
+        !supervisor.runs(prSessionName(pr)) && !debugHeld(pr) && !takeoverHeld(pr),
       killConfirmed: async (pr) => {
         const fenced = await supervisor.fence(prSessionName(pr));
         const debugEnded = await endDebug(pr);
