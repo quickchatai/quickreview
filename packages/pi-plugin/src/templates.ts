@@ -24,7 +24,7 @@ import { isSplitBaselineRow } from "./heuristics.js";
 import { renderEscalationPromptNote } from "./escalationprompt.js";
 import { renderPostingPolicyNote } from "./postingpolicy.js";
 import { NEUTRAL_IDENTITY_VARS, substituteVariables, VARIABLE_RE } from "./include.js";
-import type { FileClass, RecheckOrder } from "./recheckorder.js";
+import type { DeltaGap, FileClass, RecheckOrder } from "./recheckorder.js";
 import type { PassPlanEntry, RoundOrder, RoundType } from "./types.js";
 
 export type TemplateVars = Record<string, string>;
@@ -81,16 +81,33 @@ export { codePath };
 export { promptTitle };
 
 /** Markdown list of the delta, trivial classifications included so the session
- * can see what the daemon already ruled out and why. */
-export function renderDeltaFiles(files: readonly FileClass[]): string {
-  if (files.length === 0) return "(no files changed)";
-  return files
-    .map((f) =>
-      f.class === "significant"
-        ? `- ${codePath(f.filename)} — **review this**`
-        : `- ${codePath(f.filename)} — trivial (${f.reason}), already ruled out`,
-    )
-    .join("\n");
+ * can see what the daemon already ruled out and why. A list that is not the
+ * whole delta (`gap`) ends with a line marking what it does not show for
+ * review: the template limits the session to the lines marked **review
+ * this**, so an unseen file must never be ruled out by its absence — nor an
+ * unread delta render as "no files changed". */
+export function renderDeltaFiles(files: readonly FileClass[], gap?: DeltaGap): string {
+  const lines = files.map((f) =>
+    f.class === "significant"
+      ? `- ${codePath(f.filename)} — **review this**`
+      : `- ${codePath(f.filename)} — trivial (${f.reason}), already ruled out`,
+  );
+  if (gap) lines.push(deltaGapLine(gap, files.length));
+  return lines.length === 0 ? "(no files changed)" : lines.join("\n");
+}
+
+function deltaGapLine(gap: DeltaGap, shown: number): string {
+  const from = codePath(gap.from);
+  const to = codePath(gap.to);
+  const list = `List them in the worktree: ${codePath(`git diff --name-only ${gap.from} ${gap.to}`)}.`;
+  switch (gap.why) {
+    case "truncated":
+      return `- **every changed file the list above does not show** — **review this**: GitHub cut the list at ${shown} file(s) of the change from ${from} to ${to}. ${list}`;
+    case "diverged":
+      return `- **every file changed between ${from} and ${to}** — **review this**: the range is not linear (a force push or a rebase), so GitHub listed the files against their merge base and the lines above do not rule this change out. ${list}`;
+    case "unread":
+      return `- **every file changed between ${from} and ${to}** — **review this**: GitHub could not list the delta's files. ${list}`;
+  }
 }
 
 /** The full variable set the recheck template may reference. `identity` is
@@ -110,7 +127,7 @@ export function recheckVars(
     last_reviewed_sha: order.last_reviewed_sha,
     head_sha: order.head_sha,
     evidence: order.evidence,
-    delta_files: renderDeltaFiles(order.files),
+    delta_files: renderDeltaFiles(order.files, order.delta_gap),
     conflict_audit_note: renderConflictAuditNote(order.resolved_files),
     decision_file: order.decision_file,
   };

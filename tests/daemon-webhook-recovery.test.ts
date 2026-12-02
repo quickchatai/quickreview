@@ -151,6 +151,38 @@ it(
   },
 );
 
+// A CI result for a head the row has not observed yet is not obsolete: the
+// recheck keeps it ("head-unobserved"), and the delivery must stay in the
+// inbox so it runs again once the row has caught up.
+// MUTATION: let requireRecheckHandoff accept "head-unobserved" — red.
+it(
+  "does not acknowledge a CI result whose head the row has not observed yet",
+  { timeout: HEAVY_TIMEOUT_MS },
+  async () => {
+    const f = await fixture();
+    try {
+      f.store.acceptWebhookDelivery("unobserved", "check_suite", null, "{}");
+      vi.spyOn(recheck, "runRecheck").mockResolvedValue({
+        action: "noop",
+        reason: "head-unobserved",
+        class: "empty",
+      });
+      const i: webhook.Interpretation = {
+        kind: "ci_completed",
+        pr: 4242,
+        prs: [4242],
+        head_sha: "abc",
+        conclusion: "failure",
+      };
+      await expect(
+        f.deps.onInterpretation(i, { guid: "unobserved", event: "check_suite", action: null }),
+      ).rejects.toThrow(/has not observed/);
+    } finally {
+      await f.close();
+    }
+  },
+);
+
 it.each(["push", "ci", "base_advance"] as const)(
   "does not acknowledge %s recheck failure before durable handoff",
   { timeout: HEAVY_TIMEOUT_MS },

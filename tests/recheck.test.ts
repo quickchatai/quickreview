@@ -19,6 +19,7 @@ import {
   baseAdvanceEligibility,
   baseRecheckRetryMs,
   classifyDelta,
+  classifyFile,
   ciIsAdverse,
   digitsOnly,
   formattingOnly,
@@ -30,6 +31,7 @@ import {
   runRecheck,
   validateRecheckDecision,
   type DeltaFile,
+  type DeltaList,
   type RecheckAdapter,
   type RecheckDeps,
 } from "../src/recheck.js";
@@ -665,6 +667,60 @@ describe("trivial-delta classifier", () => {
   it("classifies an empty delta as empty", () => {
     expect(classifyDelta([]).class).toBe("empty");
   });
+
+  // No patch and no line churn is what GitHub reports for a replaced binary
+  // and for a mode change (a script losing its executable bit) as well as for
+  // nothing at all: only GitHub's own "unchanged" rules a file out.
+  // MUTATION: drop the status check from the no-content-change rule — red.
+  it("keeps a patchless, churnless file significant unless GitHub says it is unchanged", () => {
+    const own = { prFiles: new Set(["bin/run.sh", "assets/logo.png", "app/copy.py"]) };
+    for (const status of ["modified", "changed", "added", "removed"])
+      for (const filename of ["bin/run.sh", "assets/logo.png"])
+        expect(
+          classifyFile(file({ filename, status, additions: 0, deletions: 0 }), own),
+          `${status} ${filename}`,
+        ).toMatchObject({ class: "significant", reason: "content" });
+    expect(
+      classifyFile(
+        file({ filename: "bin/run.sh", status: "unchanged", additions: 0, deletions: 0 }),
+        own,
+      ),
+    ).toMatchObject({ class: "trivial", reason: "no-content-change" });
+  });
+
+  // A copy keeps its source and adds a file the reviewed head did not have.
+  // MUTATION: let a "copied" entry reach the pure-rename rule — red.
+  it("never calls a copy a pure rename", () => {
+    const own = { prFiles: new Set(["app/copy.py"]) };
+    const entry = (status: string): DeltaFile =>
+      file({
+        filename: "app/copy.py",
+        previous_filename: "app/orig.py",
+        status,
+        additions: 0,
+        deletions: 0,
+      });
+    expect(classifyFile(entry("copied"), own)).toMatchObject({ class: "significant" });
+    expect(classifyFile(entry("renamed"), own)).toMatchObject({ reason: "pure-rename" });
+  });
+
+  // A merge that resolved a conflict by keeping the reviewed side leaves the
+  // file with no net change since the reviewed head, so it is absent from the
+  // compare — yet the resolution may have dropped the base branch's change.
+  // MUTATION: classify only the compare's entries again — red.
+  it("asks for a hand-resolved file the compare does not list", () => {
+    const d = classifyDelta([], { resolvedFiles: new Set(["src/handlers.py"]) });
+    expect(d.class).toBe("significant");
+    expect(d.significant).toEqual([
+      { filename: "src/handlers.py", class: "significant", reason: "content" },
+    ]);
+    // Listed once when the compare does carry it, under its new name or its old.
+    const listed = classifyDelta(
+      [file({ filename: "src/new.py", previous_filename: "src/old.py", patch: "@@\n-a\n+b" })],
+      { resolvedFiles: new Set(["src/new.py", "src/old.py"]) },
+    );
+    expect(listed.files.map((f) => f.filename)).toEqual(["src/new.py"]);
+  });
 });
 
 // ---- the plan -------------------------------------------------------------
@@ -776,8 +832,8 @@ class FakeAdapter implements RecheckAdapter {
   }
   /** What the PR owned at the reviewed head (`compare <base_ref>...<reviewed>`);
    * undefined ⇒ the same as it owns now. */
-  ownedAtReview: DeltaFile[] | undefined;
-  async compareFiles(base: string, head: string): Promise<DeltaFile[]> {
+  ownedAtReview: DeltaList | undefined;
+  async compareFiles(base: string, head: string): Promise<DeltaList> {
     this.calls.push(`compare:${base.slice(0, 4)}..${head.slice(0, 4)}`);
     if (base === this.base_ref) return this.ownedAtReview ?? this.own;
     return this.delta;
@@ -950,9 +1006,61 @@ describe("runRecheck", () => {
       head_sha: OLD,
       ci: { conclusion: "failure" },
     });
-    expect(result.action).toBe("noop");
-    expect(h.adapter.calls).toEqual([]);
+    expect(result).toMatchObject({ action: "noop", reason: "stale-head" });
+    // One head read — GitHub's live head is what proves OLD obsolete — and no
+    // delta read.
+    expect(h.adapter.calls).toEqual([`getPr:${PR}`]);
     expect(h.injected).toEqual([]);
+    // A benign result at another head carries nothing to keep: no read at all.
+    const green = harness();
+    await runRecheck(green.deps, {
+      pr: PR,
+      trigger: "ci",
+      head_sha: OLD,
+      ci: { conclusion: "success" },
+    });
+    expect(green.adapter.calls).toEqual([]);
+  });
+
+  // A failing CI result can reach the daemon before the push that made its
+  // head does (a missed synchronize, a poll not yet run). The row lagging is
+  // not the result being obsolete: GitHub's live head decides, and a result
+  // for the live head is kept (the inbox runs it again once the row has
+  // caught up), never dropped as stale — nothing else asks a CI question.
+  // MUTATION: refuse every head mismatch as stale again — red.
+  it("keeps an adverse CI result for the live head the row has not observed yet", async () => {
+    const h = harness();
+    h.store.db.prepare("UPDATE pr_state SET head_sha=? WHERE number=?").run(OLD, PR);
+    const out = await runRecheck(h.deps, {
+      pr: PR,
+      trigger: "ci",
+      head_sha: HEAD,
+      ci: { conclusion: "failure" },
+    });
+    expect(out).toMatchObject({ action: "noop", reason: "head-unobserved" });
+    expect(h.adapter.calls).toEqual([`getPr:${PR}`]);
+    expect(h.injected).toEqual([]);
+    expect(h.store.rechecksFor(PR)).toHaveLength(0);
+    // GitHub unreadable: whether the result is obsolete is unknown — kept too.
+    h.adapter.getPr = async () => {
+      throw new Error("GitHub 502");
+    };
+    const unknown = await runRecheck(h.deps, {
+      pr: PR,
+      trigger: "ci",
+      head_sha: HEAD,
+      ci: { conclusion: "failure" },
+    });
+    expect(unknown).toMatchObject({ action: "noop", reason: "head-unobserved" });
+    // Once the row has caught up, the same question is asked.
+    h.store.db.prepare("UPDATE pr_state SET head_sha=? WHERE number=?").run(HEAD, PR);
+    const asked = await runRecheck(h.deps, {
+      pr: PR,
+      trigger: "ci",
+      head_sha: HEAD,
+      ci: { conclusion: "failure" },
+    });
+    expect(asked).toMatchObject({ action: "recheck", delivered: "injected" });
   });
 
   it(
@@ -1035,6 +1143,32 @@ describe("runRecheck", () => {
     expect(h.store.rechecksFor(PR)).toHaveLength(0);
   });
 
+  // A drain that begins while the reads run is still a drain: the nudge it
+  // would publish wakes a session the deploy is about to kill, so none is
+  // claimed or published, as when the drain was already on.
+  // MUTATION: drop the drain check beside the final head/approval/pause checks — red.
+  it.each(["push", "ci"] as const)(
+    "publishes no %s nudge when a drain starts while its reads run",
+    async (trigger) => {
+      const h = harness({
+        repoFacts: async () => {
+          h.store.engageDrain({ issuer: "operator", expires_at: null }, "deploy");
+          return "facts";
+        },
+      });
+      const out = await runRecheck(h.deps, {
+        pr: PR,
+        trigger,
+        head_sha: HEAD,
+        ...(trigger === "ci" ? { ci: { conclusion: "failure" } } : {}),
+      });
+      expect(out).toMatchObject({ action: "noop", reason: "draining" });
+      expect(h.injected).toHaveLength(0);
+      expect(h.store.heldWakes(PR)).toHaveLength(0);
+      expect(h.store.rechecksFor(PR)).toHaveLength(0);
+    },
+  );
+
   // Nothing asks a CI question again, so a pause must defer it, not drop it:
   // held while paused, asked once the pause lifts.
   it("defers a CI recheck on a paused PR and asks it after the resume", async () => {
@@ -1104,8 +1238,28 @@ describe("runRecheck", () => {
     // The session is told the delta went unread, not shown an empty one.
     expect(out.order?.evidence).toContain("CI concluded failure");
     expect(out.order?.evidence).toContain("the delta's files could not be read");
+    // At the reviewed head the range is empty by construction: nothing to mark.
+    expect(out.order?.delta_gap).toBeUndefined();
     expect(h.injected).toHaveLength(1);
     expect(h.store.rechecksFor(PR)).toHaveLength(1);
+  });
+
+  // At a new head the unread delta is a real range the session must read
+  // itself: the order marks all of it for review rather than "no files".
+  it("marks the whole range of an unread delta at a new head for review", async () => {
+    const h = harness();
+    h.adapter.compareFiles = async () => {
+      throw new Error("GitHub 502");
+    };
+    const out = await runRecheck(h.deps, {
+      pr: PR,
+      trigger: "ci",
+      head_sha: HEAD,
+      ci: { conclusion: "failure" },
+    });
+    expect(out).toMatchObject({ action: "recheck", delivered: "injected" });
+    expect(out.order?.files).toEqual([]);
+    expect(out.order?.delta_gap).toEqual({ why: "unread", from: OLD, to: HEAD });
   });
 
   // A base advance nobody could classify is NOT asked: almost every one
@@ -1175,6 +1329,7 @@ describe("runRecheck", () => {
       decision_file: recheckDecisionFile(PR, HEAD),
     });
     expect(out.order?.files.map((f) => f.filename)).toEqual(["src/app.ts"]);
+    expect(out.order?.delta_gap).toBeUndefined();
   });
 
   it("holds the nudge while a round is in flight (single-shepherd S4)", async () => {
@@ -1224,6 +1379,10 @@ describe("runRecheck", () => {
     expect(h.store.rechecksFor(PR)[0]?.reason ?? "").not.toMatch(/^noop:/);
     // A real nudge: its receipt is the sweep's to look for.
     expect(h.store.rechecksFor(PR)[0]?.nudged).toBe(1);
+    // The order names what the list does not show, over the range it read,
+    // so the session's scope is not limited to the visible 300.
+    // MUTATION: build the order without its delta_gap — red.
+    expect(out.order?.delta_gap).toEqual({ why: "truncated", from: OLD, to: HEAD });
   });
 
   // An incomplete PR file list is not an ownership answer —
@@ -1251,6 +1410,47 @@ describe("runRecheck", () => {
     expect(out).toMatchObject({ action: "recheck" });
     expect(out.order?.resolved_files).toEqual(["src/base_only.py"]);
     expect(h.injected).toHaveLength(1);
+  });
+
+  // The resolution kept the reviewed side whole, so the compare shows nothing
+  // for the file — the dropped base change is exactly what is invisible there.
+  it("a resolved file with no net change still asks the session, never claims the head", async () => {
+    const h = harness({
+      resolvedFilesInMerges: async () => ({ files: ["src/app.ts"], degraded: false }),
+    });
+    h.adapter.delta = [];
+    const out = await runRecheck(h.deps, { pr: PR, trigger: "push", head_sha: HEAD });
+    expect(out).toMatchObject({ action: "recheck", delivered: "injected" });
+    expect(out.order?.resolved_files).toEqual(["src/app.ts"]);
+    expect(out.order?.files).toEqual([
+      { filename: "src/app.ts", class: "significant", reason: "content" },
+    ]);
+    expect(h.store.rechecksFor(PR)[0]?.reason ?? "").not.toMatch(/^noop:/);
+  });
+
+  // A base advance's merges are the base branch's own: a conflict resolved
+  // there is no resolution of this PR's, and must not wake the PRs that
+  // never touched the file.
+  // MUTATION: pass the base range's resolved files to the plan again — red.
+  it("a conflict resolved on the base branch wakes no PR that does not own the file", async () => {
+    const asked: Array<[string, string]> = [];
+    const h = harness({
+      resolvedFilesInMerges: async (from, to) => {
+        asked.push([from, to]);
+        return { files: ["unrelated/service.py"], degraded: false };
+      },
+    });
+    h.store.recordReviewedHead(PR, { head_sha: HEAD, verdict: "APPROVE", round_no: 1 });
+    h.adapter.delta = [file({ filename: "unrelated/service.py", patch: "@@\n-x=1\n+x=2" })];
+    const out = await runRecheck(h.deps, {
+      pr: PR,
+      trigger: "base_advance",
+      base: { branch: "master", before: "b".repeat(40), after: "c".repeat(40) },
+    });
+    expect(out).toMatchObject({ action: "noop", reason: "trivial-delta" });
+    expect(out.classification?.files[0]?.reason).toBe("base-merge");
+    expect(h.injected).toHaveLength(0);
+    expect(asked).toEqual([]);
   });
 
   it("a clean merge (detector finds nothing) stays a trivial no-op", async () => {
@@ -1293,6 +1493,23 @@ describe("runRecheck", () => {
     expect(h.store.approvalWithheld(PR)?.reason).toBe("red-ci");
   });
 
+  // A base advance compares two base commits, never the reviewed head with
+  // the PR's current one: its trivial answer says nothing about the PR's own
+  // unanswered push, so the withheld mark stays where the review left it.
+  // MUTATION: carry on any trivial noop whatever the trigger — red.
+  it("a trivial base advance never carries the withheld mark to an unreviewed head", async () => {
+    const h = harness();
+    h.store.recordApprovalWithheld(PR, { head_sha: OLD, ci_state: "red", reason: "red-ci" });
+    h.adapter.delta = [file({ filename: "unrelated/service.py", patch: "@@\n-x=1\n+x=2" })];
+    const out = await runRecheck(h.deps, {
+      pr: PR,
+      trigger: "base_advance",
+      base: { branch: "master", before: "b".repeat(40), after: "c".repeat(40) },
+    });
+    expect(out).toMatchObject({ action: "noop", reason: "trivial-delta" });
+    expect(h.store.approvalWithheld(PR)?.head_sha).toBe(OLD);
+  });
+
   it("a significant delta does NOT carry the mark — that waits for the session's uphold", async () => {
     const h = harness();
     h.store.recordApprovalWithheld(PR, { head_sha: OLD, ci_state: "red", reason: "red-ci" });
@@ -1316,6 +1533,36 @@ describe("runRecheck", () => {
     const out = await runRecheck(h.deps, { pr: PR, trigger: "push", head_sha: HEAD });
     expect(out).toMatchObject({ action: "recheck" });
     expect(h.injected).toHaveLength(1);
+  });
+
+  // Once both branches advanced, `<base>...<reviewed>` is diverged, and its
+  // merge-base diff is exactly the PR's own diff at the reviewed head: the
+  // ownership it gives is whole, so a clean merge of main stays a base merge.
+  it("a clean merge of an advanced base keeps the ownership a diverged compare gives", async () => {
+    const h = harness();
+    h.adapter.ownedAtReview = Object.assign([file({ filename: "src/app.ts" })], {
+      diverged: true,
+    });
+    h.adapter.own = [file({ filename: "src/app.ts" })];
+    h.adapter.delta = [file({ filename: "src/base_only.py", patch: "@@\n-x=1\n+x=2" })];
+    const out = await runRecheck(h.deps, { pr: PR, trigger: "push", head_sha: HEAD });
+    expect(out).toMatchObject({ action: "noop", reason: "trivial-delta" });
+    expect(out.classification?.files[0]?.reason).toBe("base-merge");
+    expect(h.injected).toHaveLength(0);
+  });
+
+  // A non-linear delta (a force push or a rebase since the reviewed head) is
+  // listed against the merge base: not the change since the review, so
+  // nothing — not even an empty list — is concluded from it.
+  // MUTATION: drop the diverged check from classifyDelta — red.
+  it("a diverged delta is significant, whatever the visible files say", async () => {
+    const h = harness();
+    h.adapter.delta = Object.assign([], { diverged: true });
+    const out = await runRecheck(h.deps, { pr: PR, trigger: "push", head_sha: HEAD });
+    expect(out).toMatchObject({ action: "recheck", class: "significant" });
+    expect(out.order?.evidence).toMatch(/not linear/);
+    expect(out.order?.delta_gap).toEqual({ why: "diverged", from: OLD, to: HEAD });
+    expect(h.store.rechecksFor(PR)[0]?.reason ?? "").not.toMatch(/^noop:/);
   });
 
   it("a file the PR never owned at either head stays a trivial base-merge", async () => {

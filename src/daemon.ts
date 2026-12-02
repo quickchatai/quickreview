@@ -765,7 +765,15 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
       }
     };
     const requireRecheckHandoff = (req: RecheckRequest, outcome: RecheckOutcome): void => {
-      if (!ctx?.guid || outcome.action !== "noop" || outcome.reason !== "delivery-failed") return;
+      if (!ctx?.guid || outcome.action !== "noop") return;
+      // A CI result for a head the row has not observed yet is kept by this
+      // delivery alone: left in the inbox, it is asked again on the backoff,
+      // by when the poll has caught the row up.
+      if (outcome.reason === "head-unobserved")
+        throw new Error(
+          `recheck #${req.pr}: the PR's row has not observed head ${(req.head_sha ?? "").slice(0, 7)} yet — the CI result is kept for the retry`,
+        );
+      if (outcome.reason !== "delivery-failed") return;
       const head = req.head_sha ?? store.getPr(req.pr)?.head_sha ?? "";
       if (!store.recheckDelivery(req.pr, recheckFingerprint(req, head))) {
         throw new Error(`recheck #${req.pr} failed before durable question handoff`);

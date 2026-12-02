@@ -237,10 +237,13 @@ export class WorkerSessionHost implements SessionHooks {
     await this.lifecycle.awaitBeforeBirth(pr);
     // A round's replay reads the checkout its dispatch pinned: refreshing it
     // from the PR ref could land on a different commit than the order names.
+    // A wake is revived at the head the row holds — the head its message is
+    // about (a recheck is claimed only while the row holds its head) — so a
+    // pull ref that lags it is corrected rather than checked out.
     const worktree =
       keepWorktree && existsSync(this.lifecycle.worktreePathOf(pr))
         ? this.lifecycle.worktreePathOf(pr)
-        : await this.lifecycle.reviveWorktree(pr);
+        : await this.lifecycle.reviveWorktree(pr, this.store.getPr(pr)?.head_sha || undefined);
     if (this.lifecycle.prClosed(pr)) {
       throw new Error(`PR #${pr} is closed — refusing to start a worker for ${session}`);
     }

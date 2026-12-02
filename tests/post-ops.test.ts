@@ -1595,6 +1595,64 @@ describe("what a post can never be", () => {
   });
 });
 
+// A command with no round — a recheck's wake above all — keys nothing, yet its
+// prompt pins the head it examined (`QCR_EXPECTED_HEAD=<head>` on the posting
+// call). That pin is the review's commit: posted against the head examined,
+// and refused by guard 5 when the PR moved — never refused for want of a
+// round, and never posted at whatever head the PR has moved on to.
+// MUTATION: refuse expected_head on a command with no round again — red.
+describe("a command with no round pins the head it examined", () => {
+  beforeEach(async () => {
+    rig = await build(false);
+    plainCommand("c-wake");
+  });
+
+  it("posts the change request against the pinned head", async () => {
+    const body = rig.write(`pr-${PR}-recheck-review.md`, "regression");
+    const c = await rig.connect("c-wake");
+    const out = await c.request<PostOutcome>(
+      "post.review",
+      { pr: PR, event: "REQUEST_CHANGES", body_file: body, expected_head: HEAD },
+      { pr: PR },
+    );
+    expect(out.status).toBe("posted");
+    expect(rig.gh.posts()).toHaveLength(1);
+    expect(rig.gh.posts()[0]!.body).toMatchObject({
+      commit_id: HEAD,
+      event: "REQUEST_CHANGES",
+      body: "regression",
+    });
+    // No round: no receipt is keyed for it.
+    expect(existsSync(receiptsDir())).toBe(false);
+  });
+
+  it("is refused by guard 5 when the PR moved past the pinned head", async () => {
+    rig.gh.pr.head = MOVED;
+    const body = rig.write(`pr-${PR}-recheck-review.md`, "stale");
+    const c = await rig.connect("c-wake");
+    await expect(
+      c.request(
+        "post.review",
+        { pr: PR, event: "REQUEST_CHANGES", body_file: body, expected_head: HEAD },
+        { pr: PR },
+      ),
+    ).rejects.toMatchObject({ code: "blocked", message: /head-drift/ });
+    expect(rig.gh.posts()).toEqual([]);
+  });
+
+  it("still may not claim a round or a key, and pins only a full sha", async () => {
+    const body = rig.write(`pr-${PR}-recheck-review.md`, "x");
+    const c = await rig.connect("c-wake");
+    const ask = (extra: Record<string, unknown>) =>
+      c.request("post.review", { pr: PR, event: "COMMENT", body_file: body, ...extra }, { pr: PR });
+    await refusedWith(ask({ expected_head: HEAD, round_no: 1 }), "bad_request");
+    await refusedWith(ask({ expected_head: HEAD, posting_key: KEY }), "bad_request");
+    await refusedWith(ask({ expected_head: "68b8040" }), "bad_request");
+    await refusedWith(ask({ expected_head: 7 }), "bad_request");
+    expectNoTrace();
+  });
+});
+
 describe("AGENTS.md invariant 2: no path here retracts a review", () => {
   it("registers exactly the three post ops and imports no dismissal", () => {
     const text = readFileSync(join(SANDBOX, "src", "postops.ts"), "utf8");
