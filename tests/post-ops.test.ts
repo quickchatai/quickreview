@@ -1041,11 +1041,17 @@ describe("post.approval live: the CI pre-check", () => {
   });
 
   // MUTATION: restore the `throw` in approval()'s trigger-step catch — this fails.
+  // MUTATION: `break` instead of `continue` after a failed step — this fails
+  // (approvalActions' documented contract: each cleanup step is tried).
   it("a trigger step that fails after the approval is a line, never a refusal", async () => {
     rig.gh.failDeletes = 500;
     const out = await approve();
     expect(out.status).toBe("posted");
     expect(out.lines.filter((l) => /the approval is posted, but/.test(l))).toHaveLength(2);
+    // The second cleanup step is tried although the first failed.
+    const deletes = rig.gh.calls.filter((c) => c.method === "DELETE").map((c) => c.path);
+    expect(deletes.some((p) => /\/labels\//.test(p))).toBe(true);
+    expect(deletes.some((p) => /\/requested_reviewers/.test(p))).toBe(true);
   });
 
   it("a checks read past the deadline is transient: deferred", async () => {

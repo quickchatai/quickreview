@@ -399,6 +399,56 @@ describe("deferred review posting", () => {
     expect(store.postingRetry(key)?.status).toBe("confirmed");
   });
 
+  // A 5xx may carry GitHub's wait too (`Retry-After` on a 503); the
+  // classifier keeps it, and the next attempt honours it like a rate limit's.
+  // MUTATION: drop the retryAfter argument from the transient POST failure's `failed` — this fails.
+  it("a POST that failed with a Retry-After waits it out before the next attempt", async () => {
+    deliver.mockRejectedValueOnce(
+      new GitHubRequestError("POST", "/x", 503, "GitHub unavailable", 20 * MIN),
+    );
+    at(4);
+    await worker().tick();
+    expect(store.postingRetry(key)).toMatchObject({ attempts: 1, status: "pending" });
+    expect(jobFile().not_before).toBe(new Date(t0 + 24 * MIN).toISOString());
+    expect(jobFile().next_attempt_at).toBe(new Date(t0 + 24 * MIN).toISOString());
+    // The offset at 12 min is not taken.
+    at(12);
+    await worker().tick();
+    expect(deliver).toHaveBeenCalledTimes(1);
+    at(24);
+    await worker().tick();
+    expect(deliver).toHaveBeenCalledTimes(2);
+    expect(store.postingRetry(key)?.status).toBe("confirmed");
+  });
+
+  // The window's end is checked after the marker read, not before it: a read
+  // that runs past the window must not be followed by a POST.
+  // MUTATION: test the stale `lastChance` before the POST again — this fails.
+  it("a marker read that ends past the window sends no POST", async () => {
+    listReviewsFull.mockImplementationOnce(async () => {
+      at(61); // the read was slow: the window ended while it ran
+      return reviews;
+    });
+    at(36);
+    // Attempts 1 and 2 used up earlier (counted durably), so attempt 3 is due at 36 min.
+    store.adoptPostingRetry({
+      posting_key: key,
+      pr: 12,
+      round_no: 1,
+      head_sha: head,
+      first_failed_at: new Date(t0).toISOString(),
+      now: new Date(t0).toISOString(),
+    });
+    store.beginPostingRetryAttempt(key, 0, new Date(t0 + 4 * MIN).toISOString());
+    store.beginPostingRetryAttempt(key, 1, new Date(t0 + 12 * MIN).toISOString());
+    await worker().tick();
+    expect(listReviewsFull).toHaveBeenCalledTimes(1);
+    expect(deliver).not.toHaveBeenCalled();
+    expect(store.postingRetry(key)?.status).toBe("exhausted");
+    expect(onExhausted).toHaveBeenCalledTimes(1);
+    expect(onExhausted.mock.calls[0]![1]).toMatch(/no POST past the window/);
+  });
+
   it("a marker read refused with a Retry-After waits it out too", async () => {
     listReviewsFull.mockRejectedValueOnce(
       new GitHubRequestError("GET", "/x", 429, "rate limit", 20 * MIN),

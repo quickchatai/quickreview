@@ -243,6 +243,36 @@ describe("trivial-delta classifier", () => {
     expect(formattingOnly("@@\n-  run x -y\n+    run  x -y", "scripts/x.sh")).toBe(true);
   });
 
+  // In a shell command every blank between two words is an argument
+  // boundary, a quoted word included: `rm "$dir" x` removes two paths,
+  // `rm "$dir"x` one. Only the shell's metacharacters stand on their own.
+  // MUTATION: give a quote no join class in a shell file again — this fails.
+  it("keeps a shell argument boundary next to a quote significant", () => {
+    expect(formattingOnly('@@\n-rm -rf "$dir" x\n+rm -rf "$dir"x', "scripts/x.sh")).toBe(false);
+    expect(formattingOnly('@@\n-echo "a"b\n+echo "a" b', "scripts/x.sh")).toBe(false);
+    expect(formattingOnly("@@\n-printf '%s' 'a' 'b'\n+printf '%s' 'a''b'", "scripts/x.sh")).toBe(
+      false,
+    );
+    expect(formattingOnly('@@\n-RUN echo "a" b\n+RUN echo "a"b', "Dockerfile")).toBe(false);
+    // `a=1` assigns; `a = 1` runs `a` with two arguments.
+    expect(formattingOnly("@@\n-a=1\n+a = 1", "scripts/x.sh")).toBe(false);
+    // `2>&1` redirects stderr; `2 >&1` passes `2` and redirects stdout.
+    expect(formattingOnly("@@\n-cmd 2>&1\n+cmd 2 >&1", "scripts/x.sh")).toBe(false);
+    // …while re-spacing around a metacharacter, and a re-indent, are formatting.
+    expect(formattingOnly('@@\n-a "x"|b\n+a "x" | b', "scripts/x.sh")).toBe(true);
+    expect(formattingOnly('@@\n-  rm -rf "$dir" x\n+    rm  -rf "$dir"  x', "scripts/x.sh")).toBe(
+      true,
+    );
+  });
+
+  // A string prefix is one token with its quote: `b"x"` is bytes, `b "x"`
+  // a name beside a string.
+  it("keeps the blank between a word and a quote significant in any language", () => {
+    expect(formattingOnly('@@\n-x = b"data"\n+x = b "data"', "app/x.py")).toBe(false);
+    expect(formattingOnly('@@\n-auto s = L"x";\n+auto s = L "x";', "src/x.cpp")).toBe(false);
+    expect(formattingOnly('@@\n-f( "x" )\n+f("x")', "src/x.ts")).toBe(true);
+  });
+
   it("does not call a reordering formatting", () => {
     expect(formattingOnly("@@\n-a()\n-b()\n+b()\n+a()")).toBe(false);
   });
@@ -382,6 +412,30 @@ describe("trivial-delta classifier", () => {
     }
   });
 
+  // A bump moves the release from one value to another. A version removed,
+  // or added where there was none, changes what the package is (npm refuses
+  // to publish a package.json with no version) and is not routine.
+  // MUTATION: drop the per-block removed/added count check from versionOnly — this fails.
+  it("keeps a release version removed or added significant", () => {
+    const cases: Array<[string, string]> = [
+      ["package.json", '@@ -1,4 +1,3 @@\n {\n   "name": "x",\n-  "version": "1.2.3",'],
+      ["package.json", '@@ -1,3 +1,4 @@\n {\n   "name": "x",\n+  "version": "1.2.3",'],
+      ["pyproject.toml", '@@\n [project]\n name = "x"\n-version = "0.4.1"'],
+      ["Cargo.toml", "@@\n [package]\n name = 'x'\n+version = '0.4.1'"],
+      // One version moved, another removed in the same block.
+      [
+        "pyproject.toml",
+        '@@\n [project]\n-version = "0.4.1"\n-version = "0.4.1"\n+version = "0.4.2"',
+      ],
+      ["VERSION", "@@ -1 +0,0 @@\n-1.2.3"],
+      ["nested/version.txt", "@@ -0,0 +1 @@\n+1.2.3"],
+    ];
+    for (const [filename, patch] of cases) {
+      const d = classifyDelta([file({ filename, patch })]);
+      expect(d.class, `${filename}: ${patch}`).toBe("significant");
+    }
+  });
+
   // A package.json `version` key is the release only at the top level; the
   // hunk proves that only when it starts at the file's first line.
   it("keeps a package.json version key not proven top-level significant", () => {
@@ -507,6 +561,48 @@ describe("trivial-delta classifier", () => {
     ]);
     expect(d.class).toBe("trivial");
     expect(d.files.every((f) => f.reason === "migration-renumber")).toBe(true);
+  });
+
+  // A migration's directory is its app: the same name and a new number in
+  // ANOTHER app is a migration moved between apps — the schema of both
+  // changes — never a renumber.
+  // MUTATION: drop the directory comparison from isMigrationRenumber — this fails.
+  it("keeps a migration moved to another app significant — as a rename", () => {
+    expect(
+      isMigrationRenumber("billing/migrations/0042_add_col.py", "users/migrations/0043_add_col.py"),
+    ).toBe(false);
+    const d = classifyDelta([
+      file({
+        filename: "users/migrations/0043_add_col.py",
+        previous_filename: "billing/migrations/0042_add_col.py",
+        status: "renamed",
+        patch:
+          '@@\n-    dependencies = [("billing", "0041_prev")]\n+    dependencies = [("billing", "0042_prev")]',
+      }),
+    ]);
+    expect(d.class).toBe("significant");
+  });
+
+  // MUTATION: key the delete + add pairing on the name alone again — this fails.
+  it("keeps a migration moved to another app significant — as a delete + add pair", () => {
+    const d = classifyDelta([
+      file({
+        filename: "billing/migrations/0042_add_col.py",
+        status: "removed",
+        additions: 0,
+        deletions: 2,
+        patch: '@@\n-class Migration:\n-    dependencies = [("billing", "0041_prev")]',
+      }),
+      file({
+        filename: "users/migrations/0043_add_col.py",
+        status: "added",
+        additions: 2,
+        deletions: 0,
+        patch: '@@\n+class Migration:\n+    dependencies = [("billing", "0042_prev")]',
+      }),
+    ]);
+    expect(d.class).toBe("significant");
+    expect(d.files.some((f) => f.reason === "migration-renumber")).toBe(false);
   });
 
   it("keeps a delete + add migration pair significant when the DDL changed", () => {

@@ -130,7 +130,7 @@ import {
   readPostingReceipt,
   receiptMatchesVerdict,
   retrySoftenedApproval,
-  withheldApprovalPosted,
+  withheldApprovalFields,
   type GuardedNoopReceipt,
   type PostingReceipt,
 } from "./posting-receipt.js";
@@ -471,9 +471,10 @@ export interface ReceiptDecision {
  * (standing-review.ts rule 4).
  */
 export function decidedVerdictFromReceipt(receipt: PostingReceipt): ReceiptDecision | null {
-  // The daemon's delivery posted the session's APPROVE as a COMMENT, the
-  // approval withheld for CI (its CI pre-check, or guard 4 on the gate) —
-  // the withheld-approval shape.
+  // Guard 4 posted the session's APPROVE as a COMMENT, the approval withheld
+  // for CI (on the daemon delivery's CI pre-check or its own read; in person
+  // mode, its note in the posted review says so) — the withheld-approval
+  // shape.
   if (retrySoftenedApproval(receipt)) return { verdict: "APPROVE", approval_withheld: true };
   if (
     receipt.intended_event === "REQUEST_CHANGES" &&
@@ -483,7 +484,7 @@ export function decidedVerdictFromReceipt(receipt: PostingReceipt): ReceiptDecis
   if (receipt.intended_event === "APPROVE" && receipt.actual_event === "APPROVE")
     return { verdict: "APPROVE" };
   // Person mode posts every review as a COMMENT: the approval the session
-  // asked for is the decision, and it was not withheld.
+  // asked for is the decision, and guard 4 did not withhold it (above).
   if (
     receipt.person_mode === true &&
     receipt.intended_event === "APPROVE" &&
@@ -1710,15 +1711,18 @@ export class VerdictWatcher {
             actual_event: actualEvent,
             // A deferred receipt is the daemon's delivery; an APPROVE found as
             // a COMMENT is a withheld approval, read as the outbox's own
-            // confirmation reads it, whichever delivery posted it.
-            ...(verifiedIntent &&
-            (verifiedIntent.status === "deferred" ||
-              withheldApprovalPosted(
-                verifiedIntent.intended_event,
-                actualEvent,
-                isPersonMode(this.deps.cfg.github),
-              ))
+            // confirmation reads it, whichever delivery posted it (in person
+            // mode, off guard 4's note in the review found).
+            ...(verifiedIntent?.status === "deferred"
               ? { delivered_by: "daemon_retry" as const }
+              : {}),
+            ...(verifiedIntent
+              ? withheldApprovalFields(
+                  verifiedIntent.intended_event,
+                  actualEvent,
+                  isPersonMode(this.deps.cfg.github),
+                  { body: match.body, head: expectedHead },
+                )
               : {}),
             status: "confirmed",
             payload_sha256: "0".repeat(64),

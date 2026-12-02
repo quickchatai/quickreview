@@ -37,6 +37,7 @@ import {
 import {
   postingMarker,
   postingReceiptPath,
+  withheldApprovalFields,
   type PostingReceipt,
   type PostingReceiptStatus,
 } from "./posting-receipt.js";
@@ -151,7 +152,8 @@ export interface JournalOptions {
   repo: string;
   /** `[github] auth = "user"`: every receipt says `person_mode`, the posting
    * guard posts every event as a COMMENT, and an APPROVE posted as a COMMENT
-   * is NOT the withheld-approval shape (posting-receipt.ts). */
+   * is NOT the withheld-approval shape unless the posted review carries
+   * guard 4's note (posting-receipt.ts `withheldApprovalPosted`). */
   personMode?: boolean;
   now?: () => Date;
 }
@@ -377,7 +379,12 @@ export class PostingJournal {
     payload: JobPayload;
     response: unknown;
   }): ReviewEvent {
-    const r = (o.response ?? {}) as { id?: unknown; commit_id?: unknown; state?: unknown };
+    const r = (o.response ?? {}) as {
+      id?: unknown;
+      commit_id?: unknown;
+      state?: unknown;
+      body?: unknown;
+    };
     if (typeof r.id !== "number" || !Number.isInteger(r.id) || typeof r.commit_id !== "string")
       throw new JournalError("GitHub response lacks returned id/commit_id");
     const state = typeof r.state === "string" ? r.state.toUpperCase() : "";
@@ -403,10 +410,12 @@ export class PostingJournal {
         gh_state: state,
         // An APPROVE that GitHub holds as a COMMENT was softened by guard 4 on
         // the gate after the CI preflight: the withheld-approval shape, which
-        // the outbox's confirmation stamps the same way.
-        ...(o.intended === "APPROVE" && actual === "COMMENT" && !this.o.personMode
-          ? { delivered_by: "daemon_retry" as const }
-          : {}),
+        // the outbox's confirmation stamps the same way (in person mode, read
+        // off guard 4's note in the posted review).
+        ...withheldApprovalFields(o.intended, actual, this.o.personMode === true, {
+          body: typeof r.body === "string" ? r.body : null,
+          head: o.head,
+        }),
       }),
     );
     this.touchJob(o, o.payload, "done");

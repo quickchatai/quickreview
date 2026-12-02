@@ -577,6 +577,41 @@ describe("submitReview", () => {
     );
   });
 
+  // A guard may soften the review on the gate (guard 1: REQUEST_CHANGES →
+  // COMMENT; guard 4 and person mode: APPROVE → COMMENT): the audit says what
+  // GitHub received, from its answer, and what was asked beside it.
+  // MUTATION: log `payload.event` as the posted event again — this fails.
+  it("logs the event GitHub received, not the one asked for", async () => {
+    const store = fakeStore();
+    const adapter = {
+      createReview: vi.fn().mockResolvedValue({
+        executed: true,
+        response: { id: 900, state: "COMMENTED", comments: [{ id: 901 }] },
+      }),
+    };
+    await submitReview({ adapter, store }, review());
+    expect(store.logEvent).toHaveBeenCalledWith(
+      "review_posted",
+      11,
+      expect.objectContaining({ event: "COMMENT", requested: "REQUEST_CHANGES" }),
+    );
+  });
+
+  // Honest unknown: an answer that does not say what was posted is null,
+  // never the event that was asked for.
+  it("logs the received event as unknown when GitHub's answer does not say", async () => {
+    const store = fakeStore();
+    const adapter = {
+      createReview: vi.fn().mockResolvedValue({ executed: true, response: { id: 900 } }),
+    };
+    await submitReview({ adapter, store }, review());
+    expect(store.logEvent).toHaveBeenCalledWith(
+      "review_posted",
+      11,
+      expect.objectContaining({ event: null, requested: "REQUEST_CHANGES" }),
+    );
+  });
+
   it("flags a backfill when the response carries no comment ids", async () => {
     const store = fakeStore();
     const adapter = {

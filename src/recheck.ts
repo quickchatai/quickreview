@@ -131,6 +131,12 @@ function baseName(path: string): string {
   return path.split("/").pop() ?? path;
 }
 
+/** The directory a path sits in ("" at the root). */
+function dirName(path: string): string {
+  const i = path.lastIndexOf("/");
+  return i < 0 ? "" : path.slice(0, i);
+}
+
 /**
  * Split a migration filename into its number and the rest: `0042_add_foo.py`
  * → `{ num: "0042", rest: "add_foo.py" }`. Null when the file is not a
@@ -142,11 +148,26 @@ export function migrationName(path: string): { num: string; rest: string } | nul
   return { num: m[1] as string, rest: m[2] as string };
 }
 
-/** A rename that only moves a migration's number: `0042_x.py` → `0043_x.py`. */
+/** A rename that only moves a migration's number: `0042_x.py` → `0043_x.py`,
+ * in the same directory. The directory is the migration's app: the same name
+ * under another one is a migration moved between apps, never a renumber. */
 export function isMigrationRenumber(from: string, to: string): boolean {
   const a = migrationName(from);
   const b = migrationName(to);
-  return a !== null && b !== null && a.rest === b.rest && a.num !== b.num;
+  return (
+    a !== null &&
+    b !== null &&
+    a.rest === b.rest &&
+    a.num !== b.num &&
+    dirName(from) === dirName(to)
+  );
+}
+
+/** What a renumber keeps: the migration's directory (its app) and its name
+ * without the number. A delete and an add pair up only on the same one. */
+function renumberKey(path: string): string | null {
+  const m = migrationName(path);
+  return m ? `${dirName(path)}/${m.rest}` : null;
 }
 
 /** One hunk of a unified diff: the text git prints after its `@@ … @@`
@@ -309,10 +330,16 @@ function slashSpans(lines: string[]): string {
 
 /** The class of a character for token joining: two characters of one class
  * that whitespace separates would read as ONE token once it is dropped —
- * `const n` → `constn`, `a + ++b` → `a+++b` (the same as `a++ + b`). Null for
- * a character no neighbour joins with (brackets, separators, quotes). */
-function joinClass(ch: string): "word" | "op" | null {
-  if (/[\w$]/.test(ch) || ch.charCodeAt(0) > 127) return "word";
+ * `const n` → `constn`, `a + ++b` → `a+++b` (the same as `a++ + b`). A quote
+ * joins with a word: a string prefix is one token with its literal (`b"x"`
+ * is bytes, `b "x"` a name beside a string). In a shell script every
+ * character but a metacharacter is a word, quotes included, so every blank
+ * between two of them is an argument boundary (`rm "$d" x` against
+ * `rm "$d"x`, `a=1` against `a = 1`). Null for a character no neighbour joins
+ * with (brackets, separators; in a shell, `|&;()`). */
+function joinClass(ch: string, shell: boolean): "word" | "op" | null {
+  if (shell) return /[\s|&;()]/.test(ch) ? null : "word";
+  if (/[\w$"'`]/.test(ch) || ch.charCodeAt(0) > 127) return "word";
   if (/[+\-*/%&|^!~<>=?:.@#]/.test(ch)) return "op";
   return null;
 }
@@ -334,7 +361,8 @@ const RESTRICTED_WORD_END = /(?:^|[^\w$])(?:return|throw|break|continue|yield|as
  * holds nowhere else, so compared beside `squash` this form can only make a
  * delta less trivial, never more.
  */
-function tokenSeams(lines: string[]): string {
+function tokenSeams(lines: string[], path: string | undefined): string {
+  const shell = path !== undefined && isShellFile(baseName(path));
   let out = "";
   let gap = false;
   let lineBreak = false;
@@ -345,8 +373,8 @@ function tokenSeams(lines: string[]): string {
     if (text === "") return;
     const prev = out.slice(-1);
     if (gap && prev !== "") {
-      const cls = joinClass(prev);
-      const seam = cls !== null && cls === joinClass(text.charAt(0));
+      const cls = joinClass(prev, shell);
+      const seam = cls !== null && cls === joinClass(text.charAt(0), shell);
       const ends =
         lineBreak &&
         (seam ||
@@ -440,7 +468,7 @@ function mayTouchMultilineLiteral(hunk: Hunk, path: string | undefined): boolean
  * list both `formattingOnly` and `digitsOnly` compare.
  */
 function whitespaceForms(lines: string[], path: string | undefined): string[] {
-  const forms = [squash(lines, path), slashSpans(lines), tokenSeams(lines)];
+  const forms = [squash(lines, path), slashSpans(lines), tokenSeams(lines, path)];
   if (selectorWhitespace(path)) forms.push(collapsed(lines));
   return forms;
 }
@@ -534,15 +562,26 @@ function jsonDepthDelta(text: string): number {
   return delta;
 }
 
+/** Every change block replaces as many lines as it adds — a value moved, not
+ * a line removed or added. A release bump has that shape; a version removed,
+ * or added where there was none, does not. */
+function replacesLineForLine(patch: string): boolean {
+  return parseHunks(patch)
+    .flatMap(changeBlocks)
+    .every((b) => b.removed.length === b.added.length);
+}
+
 /** Every changed line is the release-version key itself — the release-bump
- * shape. The key must also be the package's own, proven from what the hunk
- * shows: in a TOML manifest it sits in a release table (`RELEASE_TABLES`) —
+ * shape: each change block replaces version lines with as many version lines
+ * (`replacesLineForLine`). The key must also be the package's own, proven
+ * from what the hunk shows: in a TOML manifest it sits in a release table (`RELEASE_TABLES`) —
  * `version = "2"` under `[dependencies.serde]` is a dependency requirement —
  * and in a JSON manifest it is a key of the top-level object, which the hunk
  * proves only when it starts at the file's first line (`"version"` under
  * `"config"` is configuration, not the release). A line whose place the patch
  * does not show is not proven to be the release. */
 export function versionOnly(patch: string, path?: string): boolean {
+  if (!replacesLineForLine(patch)) return false;
   if (path !== undefined && ["VERSION", "version.txt"].includes(baseName(path))) {
     const lines = parseHunks(patch).flatMap((h) => h.lines);
     const version = /^v?\d+(?:\.\d+)*(?:[-+][0-9A-Za-z.-]+)?$/;
@@ -661,16 +700,15 @@ export function classifyDelta(files: DeltaList, opts: ClassifyOpts = {}): DeltaC
   const removedMigrations = new Map<string, DeltaFile>();
   for (const f of files) {
     if (f.status !== "removed") continue;
-    const m = migrationName(f.filename);
-    if (m) removedMigrations.set(m.rest, f);
+    const k = renumberKey(f.filename);
+    if (k !== null) removedMigrations.set(k, f);
   }
   const renumbered = new Set<string>();
   for (const f of files) {
     if (f.status !== "added") continue;
-    const m = migrationName(f.filename);
-    const partner = m ? removedMigrations.get(m.rest) : undefined;
-    if (!m || !partner) continue;
-    if (migrationName(partner.filename)?.num === m.num) continue;
+    const k = renumberKey(f.filename);
+    const partner = k !== null ? removedMigrations.get(k) : undefined;
+    if (!partner || !isMigrationRenumber(partner.filename, f.filename)) continue;
     // The names only say it MIGHT be a renumber; the content must say it is.
     // GitHub reports a rename as delete + add exactly when similarity is low,
     // so the pair is trivial only when the removed file's text and the added
