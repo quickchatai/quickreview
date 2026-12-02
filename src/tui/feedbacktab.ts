@@ -83,6 +83,11 @@ export interface FeedbackPresentation {
    * `null`: unknown (a partial read found no disposition). */
   processed: boolean | null;
   status: FeedbackStatus;
+  /** Memory answered in part, and a record in the part that did not could
+   * change `status`: nothing found (`unknown`), or a disposition that a later
+   * one supersedes (`settled`, `needs-attention`). False on a full read, and
+   * for `acted-on`, which nothing supersedes. */
+  partial: boolean;
   listTitle: string;
   title: string;
   summary: string;
@@ -336,6 +341,9 @@ export function feedbackPresentation(
     episode,
     processed: status === "unknown" ? null : status !== "unprocessed",
     status,
+    // Only an action receipt is final: an adjudication or an action receipt
+    // supersedes a needs-attention mark, and an action receipt an adjudication.
+    partial: !complete && status !== "acted-on",
     listTitle: `${pr ? `#${pr} · ` : ""}${title}`,
     title,
     summary,
@@ -356,18 +364,24 @@ const STATUS: Record<FeedbackStatus, { mark: string; line: string }> = {
   "acted-on": { mark: "◆", line: "ACTED ON · ARCHIVED" },
 };
 
-const statusLine = (status: FeedbackStatus): string =>
-  `${STATUS[status].mark} ${STATUS[status].line}`;
+/** The card's status line. A disposition read from part of memory is
+ * marked `?` and said to be as read so far: a later record that supersedes
+ * it may be in the part that did not answer. */
+const statusLine = (card: Pick<FeedbackPresentation, "status" | "partial">): string =>
+  card.partial && card.status !== "unknown"
+    ? `? ${STATUS[card.status].line} as read so far — memory answered in part; a later record may be in the part that did not`
+    : `${STATUS[card.status].mark} ${STATUS[card.status].line}`;
+
+/** The list row's glyph: `?` for any status a partial read leaves open. */
+const statusMark = (card: Pick<FeedbackPresentation, "status" | "partial">): string =>
+  card.partial ? "?" : STATUS[card.status].mark;
 
 export function feedbackEntryLine(
   e: MemoryEntry,
   presentation: FeedbackPresentation,
   width: number,
 ): string {
-  return truncate(
-    `  ${e.day} ${STATUS[presentation.status].mark} ${presentation.listTitle}`,
-    width,
-  );
+  return truncate(`  ${e.day} ${statusMark(presentation)} ${presentation.listTitle}`, width);
 }
 
 // ---- the change register, as rows -----------------------------------------------
@@ -588,7 +602,9 @@ export function renderFeedbackTab(
     row([
       { text: `${sectionTitle("SIGNAL")} ${selected.ts} ${MUTED}episode=${card.episode}${RESET}` },
     ]);
-    row([{ text: statusLine(card.status) }]);
+    // Wrapped like the rest of the card: the qualifier a partial read adds
+    // is the part a cut at the border would lose.
+    for (const l of wrap(statusLine(card), rightW - 3)) row([{ text: l }]);
     // The card is painted whole — the human's comment most of all. A short
     // terminal scrolls the pane (`[` / `]`) rather than cutting the card.
     const text = [

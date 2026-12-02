@@ -230,7 +230,12 @@ author takes: a keyword (`rare`, `prompt injection`, `small impact`) is a
 topic, quoted, and RAW FEEDBACK — the comment whole — carries the
 position. Each rubric proposal shows its pitch, the first three non-blank
 lines of its PROPOSAL.md. A BOT PRs / ISSUES count with one gh list
-unread reads `N+?`, like a partial inbox.
+unread reads `N+?`, like a partial inbox. When memory answered only in
+part, a signal is never shown as more settled than the read proves: with
+no disposition found it is `? DISPOSITION UNKNOWN`, and a found
+adjudication or needs-attention mark reads "as read so far" under a `?`,
+since a later record may sit in the part that did not answer. Only an
+action receipt, which nothing supersedes, stands as read.
 
 Under the loop, a LESSONS line: the lesson shadow ledger's 7-day headline
 from status.json `memory.lessons` — the `[memory] delivery`
