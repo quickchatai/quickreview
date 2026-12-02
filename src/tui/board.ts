@@ -10,7 +10,7 @@ import { fmtDuration, isAuthResult, MEMORY_OFF_NO_DOCKER } from "../memory/healt
 import { cancelCauseLabel, isLoudCancelCause, type StatusSnapshot } from "../state.js";
 import type { AlertBadge } from "./alerts.js";
 import { barHeight, paintCmdBar, type BarButton, type LiveKeys } from "./cmdbar.js";
-import { filterLabel, visiblePrs, type BoardFilter } from "./filters.js";
+import { filterLabel, isEmptyBoardFilter, visiblePrs, type BoardFilter } from "./filters.js";
 import { glyphFor, OFFERED_GLYPH, type EventLine, type SnapshotPr } from "./model.js";
 import { windowStart } from "./panes.js";
 import {
@@ -229,7 +229,7 @@ export function boardKeys(
   bar.push({ key: "I", label: "I setup" });
   const inline: string[] = [];
   if (tracked) inline.push("a");
-  if (view.boardFilter != null) inline.push("F");
+  if (!isEmptyBoardFilter(view.boardFilter)) inline.push("F");
   // A worker-hosted PR's pane is the transcript viewer: `[ ]` step its streams
   // and `< >` its rounds. They are the pane header's keys (painted there), so
   // they exist only while the selected PR's pane is the viewer.
@@ -622,7 +622,8 @@ export function reviewGuideLines(
   offered: number,
   width: number,
 ): string[] {
-  if (view.boardFilter != null || tracked > 0 || view.snapshot?.open_prs === undefined) return [];
+  if (!isEmptyBoardFilter(view.boardFilter) || tracked > 0 || view.snapshot?.open_prs === undefined)
+    return [];
   if (offered === 0)
     return [
       truncate(

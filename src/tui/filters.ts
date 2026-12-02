@@ -82,8 +82,11 @@ export function visiblePrs(view: {
 }): SnapshotPr[] {
   const tracked = applyBoardFilter(sortPrs(view.snapshot?.prs ?? []), view.boardFilter);
   // The repo's other open PRs follow, offered for review — under a filter the
-  // board shows only what the filter names.
-  return view.boardFilter != null ? tracked : [...tracked, ...offeredPrs(view.snapshot)];
+  // board shows only what the filter names. A filter that names nothing is no
+  // filter, here as in `applyBoardFilter` and `filterLabel`.
+  return isEmptyBoardFilter(view.boardFilter)
+    ? [...tracked, ...offeredPrs(view.snapshot)]
+    : tracked;
 }
 
 /** The memory view's indicator, same shape as the board's. */

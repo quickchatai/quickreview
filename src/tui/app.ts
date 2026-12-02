@@ -23,7 +23,7 @@ import {
 import { barHitKey, NO_LIVE_KEYS, registeredKeys, type LiveKeys } from "./cmdbar.js";
 import { decodeInputKey, decodeKey, type BoardKey } from "./keys.js";
 import type { Tab } from "./tabs.js";
-import { visiblePrs, type BoardFilter } from "./filters.js";
+import { isEmptyBoardFilter, visiblePrs, type BoardFilter } from "./filters.js";
 import { formatEvent, moveSelection, reselect, type EventLine } from "./model.js";
 import { TripleCtrlC } from "./chord.js";
 import { MOUSE_OFF, MOUSE_ON, MouseDecoder, hitTest, type MouseEvent, type Zone } from "./mouse.js";
@@ -1540,7 +1540,7 @@ export class App {
           return;
         }
         // F clears the board filter — the indicator promises it.
-        if (key.ch === "F" && this.tab === "board" && this.view.boardFilter != null) {
+        if (key.ch === "F" && this.tab === "board" && !isEmptyBoardFilter(this.view.boardFilter)) {
           this.setBoardFilter(null);
           break;
         }
