@@ -394,11 +394,21 @@ scripts/qcr memory reembed --user companion,reviewer   # explicit; the reviewer 
 ```
 
 It prints the counts per namespace and, on success, the `settle` command that
-receipts the journal on the VM so the heartbeat stops naming the namespace:
+receipts the journal so the heartbeat stops naming the namespace. The journal
+is the memory sidecar's: `reembed.json` beside its store, at
+`/opt/quickreview/state/openviking` inside the memory container (group_vars
+`openviking_home` on a server, the image's default on a laptop), and the
+script is the memory image's, under its app root `/opt/qcr`. Run it in that
+container, as its own user:
 
 ```sh
-ssh <host> sudo docker exec quickreview-sandbox \
-  node /opt/quickreview/sandbox/scripts/openviking-reembed.mjs settle \
+# a server: the sidecar container is quickreview-memory (the inventory's memory_container_name)
+ssh <host> sudo docker exec quickreview-memory \
+  node /opt/qcr/scripts/openviking-reembed.mjs settle \
+  --home /opt/quickreview/state/openviking --user companion
+# a laptop, in the compose project's directory: the `memory` service (container quickreview-memory-1)
+docker compose exec memory \
+  node /opt/qcr/scripts/openviking-reembed.mjs settle \
   --home /opt/quickreview/state/openviking --user companion
 ```
 
@@ -437,7 +447,7 @@ boot. In order:
      first.
    - Laptop: set `QCR_VERSION` in the project `.env` to that release, then
      `docker compose pull --ignore-buildable` and `docker compose up -d`.
-4. **Watch the memory sidecar's boot log**: `sudo docker logs -f quickreview-memory`
+4. **Watch the memory sidecar's boot log**: `ssh <host> sudo docker logs -f quickreview-memory`
    on a server (the inventory's `memory_container_name`), `docker compose logs -f memory`
    on a laptop.
    - The render: `openviking: ov.conf rendered … embedder
@@ -535,14 +545,19 @@ In order:
 temporary server of its own (and, under the local embedder, the service
 beside it), the reindex, then stop. It exits non-zero unless the namespace
 completed. It needs an `openviking-server` binary and, for the local
-embedder, the venv python with `llama-cpp-python` and the GGUF. The VM image
-has all three under `/opt/openviking/`. On a PC, a scratch venv works:
+embedder, the venv python with `llama-cpp-python` and the GGUF. The memory
+image has all three under `/opt/openviking/`. On a PC, a scratch venv works:
 `uv venv --python 3.12` + `uv pip install openviking==0.4.15
 llama-cpp-python==0.3.35`, plus the GGUF from the pinned URL.
 
 ```sh
-# 1. a COPY of the OpenViking home (ov.conf, workspace/, reembed.json if any)
-rsync -a <host>:/opt/quickreview/state/openviking/ /tmp/ov-rehearsal/
+# 1. a COPY of the OpenViking home (ov.conf, workspace/, reembed.json if any): the
+#    memory sidecar's store. On a server it is the host directory group_vars
+#    memory_state_dir names (/opt/quickreview/state/openviking on the host is the
+#    store from before the sidecar, kept as a rollback, not the live one):
+rsync -a --rsync-path="sudo rsync" <host>:/opt/quickreview/memory-state/ /tmp/ov-rehearsal/
+#    on a laptop, the qcr-memory volume, copied out of the `memory` service:
+docker compose cp memory:/opt/quickreview/state/openviking/. /tmp/ov-rehearsal/
 # 2. an ov.conf for the copy: the NEW embedder, a scratch port, the copy's workspace
 #    (edit /tmp/ov-rehearsal/ov.conf: embedding.dense → the dense block above with
 #     api_base http://127.0.0.1:19334/v1, server.port → 19333,
