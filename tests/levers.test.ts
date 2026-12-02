@@ -1572,6 +1572,35 @@ describe("durable lever delivery", () => {
       store.close();
     }
   });
+  // `drain` skips the watcher's delivery journal (its handler owns recovery),
+  // and the lift kept no receipt of its own: a `drain off` file replayed after
+  // an interrupted delivery lifted whatever drain stood by then.
+  // MUTATION: lift in drainLever's OFF branch outside atomicCommandEffect — this fails.
+  it("does not lift a newer drain when an accepted drain-off delivery is replayed", async () => {
+    const { store, now } = clocked();
+    try {
+      const d = (key: string) => ({ ...deps(store, now), deliveryKey: key });
+      let lifts = 0;
+      const afterLift = async () => void lifts++;
+      await drainLever(d("on-1"), true, "operator", undefined, async () => {});
+      const off = await drainLever(d("off-1"), false, "operator", undefined, afterLift);
+      expect(off).toMatchObject({ ok: true, draining: false });
+      await drainLever(d("on-2"), true, "operator", undefined, async () => {});
+      expect(await drainLever(d("off-1"), false, "operator", undefined, afterLift)).toEqual(off);
+      expect(store.drainState().draining).toBe(true);
+      expect(eventsOf(store, "drain_off")).toHaveLength(1);
+      expect(lifts).toBe(1);
+      // A fresh delivery of the same command still lifts.
+      expect(await drainLever(d("off-2"), false, "operator", undefined, afterLift)).toMatchObject({
+        ok: true,
+        draining: false,
+      });
+      expect(store.drainState().draining).toBe(false);
+      expect(lifts).toBe(2);
+    } finally {
+      store.close();
+    }
+  });
   it.each(["pause", "drain"])(
     "rolls back a %s hold when recording its budget charge fails",
     async (kind) => {

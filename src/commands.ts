@@ -1248,8 +1248,11 @@ export interface CommandResultFile extends FileOutcome {
 }
 
 // These handlers own richer durable recovery (filing reconciles exact GitHub
-// markers; lever/process handlers journal their effects; the remaining handlers
-// use their own delivery key). Pending recovery must reach those handlers.
+// markers; lever/process handlers journal their effects, both directions of
+// the drain included; a Slack reply dedupes on its own delivery key). Pending
+// recovery must reach those handlers. A handler that keeps no receipt of its
+// own (the lesson switches among them) stays on the watcher's journal: a
+// replayed delivery would otherwise repeat its effect over a newer command's.
 const HANDLER_RECOVERY_COMMANDS = new Set<Command["command"]>([
   "file-improvement-pr",
   "file-issue",
@@ -1257,10 +1260,6 @@ const HANDLER_RECOVERY_COMMANDS = new Set<Command["command"]>([
   "drain",
   "restart-session",
   "slack_reply",
-  "lessons-off",
-  "lessons-on",
-  "suppress-lesson",
-  "unsuppress-lesson",
 ]);
 
 export class CommandWatcher {

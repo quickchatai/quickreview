@@ -250,21 +250,34 @@ export async function drainLever(
 ): Promise<FileOutcome> {
   const { store } = deps;
   if (!on) {
-    const standing = store.drainState();
-    const res = store.liftDrain(issuer);
-    if (res.refused) {
-      return {
-        ok: false,
-        reason:
-          standing.draining && standing.hold
-            ? "drain is HELD by the operator (qcr drain on --hold); only the operator lifts it (qcr drain off) — no boot lifts a hold"
-            : "drain is held by the operator (qcr drain on); only the operator lifts it (qcr drain off), or the next boot's first reconcile pass if that pass is healthy",
-      };
-    }
-    if (res.changed)
-      store.logEvent("drain_off", null, { by: issuer, dropped_deliveries: res.dropped });
-    await afterLift();
-    return { ok: true, draining: false, issuer, dropped_deliveries: res.dropped };
+    // The lift keeps the delivery's receipt as the engage does: `drain` skips
+    // the watcher's journal, so without one a replayed `drain off` (the file
+    // re-read after an interrupted delivery) would lift whatever drain stands
+    // by then, a newer one included. A replay answers the recorded outcome.
+    let lifted = false;
+    const outcome = atomicCommandEffect(
+      store,
+      commandEffectKey("drain", deps.deliveryKey, { on, issuer }),
+      () => {
+        const standing = store.drainState();
+        const res = store.liftDrain(issuer);
+        if (res.refused) {
+          return {
+            ok: false,
+            reason:
+              standing.draining && standing.hold
+                ? "drain is HELD by the operator (qcr drain on --hold); only the operator lifts it (qcr drain off) — no boot lifts a hold"
+                : "drain is held by the operator (qcr drain on); only the operator lifts it (qcr drain off), or the next boot's first reconcile pass if that pass is healthy",
+          };
+        }
+        if (res.changed)
+          store.logEvent("drain_off", null, { by: issuer, dropped_deliveries: res.dropped });
+        lifted = true;
+        return { ok: true, draining: false, issuer, dropped_deliveries: res.dropped };
+      },
+    );
+    if (lifted) await afterLift();
+    return outcome;
   }
   return atomicCommandEffect(
     store,
