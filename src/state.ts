@@ -373,15 +373,23 @@ export function cancelCauseLabel(cause: string | null | undefined): string {
 
 /** A round's stored `executed_passes`, parsed; null = unknown (absent or
  * unparseable — an unparseable stored value reads as unknown, matching the
- * input side). */
+ * input side). Each pass's tier comes back in the ladder's spelling, as the
+ * round's `validate_tier` does (`shownTier`): the row keeps the name the
+ * session wrote, and a name that is no tier passes through. */
 export function parseExecutedPasses(raw: string | null | undefined): VerdictPassEntry[] | null {
   if (!raw) return null;
+  let parsed: unknown;
   try {
-    const parsed = JSON.parse(raw) as unknown;
-    return Array.isArray(parsed) ? (parsed as VerdictPassEntry[]) : null;
+    parsed = JSON.parse(raw) as unknown;
   } catch {
     return null;
   }
+  if (!Array.isArray(parsed)) return null;
+  return (parsed as VerdictPassEntry[]).map((p) =>
+    p !== null && typeof p === "object" && typeof p.tier === "string"
+      ? { ...p, tier: foldTier(p.tier) ?? p.tier }
+      : p,
+  );
 }
 
 /** One cause's tally, as every cancellation surface reports it. */
