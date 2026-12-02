@@ -961,7 +961,7 @@ describe("resolvedFilesInMerges", () => {
       out = git(clone, "merge-tree", "--write-tree", sides[0]!, sides[1]!);
     } catch (err) {
       // exits 1 on the conflict, and still prints the tree oid
-      out = String((err as { stdout?: unknown }).stdout ?? "");
+      out = (err as { stdout?: string }).stdout ?? "";
     }
     const tree = out.split("\n")[0]!.trim();
     const provisional = git(clone, "cat-file", "-p", `${tree}:shared.txt`);
