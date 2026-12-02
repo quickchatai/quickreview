@@ -224,13 +224,19 @@ interface PrView {
   rounds: number[];
   /** The round the operator stepped back to; undefined follows the newest. */
   pinned: number | undefined;
-  /** Log file names in the shown round. */
-  files: string[];
+  /** The log names of a round as its last listing read them; undefined
+   * before any listing of a round has been read. `current` is false when the
+   * latest attempt failed: the names are the last ones known, and how many
+   * streams the round has is unknown until a listing succeeds again. */
+  inventory: { round: number; files: string[]; current: boolean } | undefined;
   /** The lens log selected; undefined is the main session. */
   lens: string | undefined;
   /** Wrapped rows above the tail the pane is parked (0 follows it). */
   offset: number;
-  listedAt: number;
+  /** When the box was last listed, failed or not; undefined: a listing is due
+   * now (never listed, or the operator stepped onto another round). */
+  listedAt: number | undefined;
+  /** A listing has said what the PR has (rounds, or that it has none). */
   listed: boolean;
   /** Why the last listing or read failed, when it did. */
   error: string | undefined;
@@ -269,10 +275,10 @@ export class TranscriptViewer {
       s = {
         rounds: [],
         pinned: undefined,
-        files: [],
+        inventory: undefined,
         lens: undefined,
         offset: 0,
-        listedAt: 0,
+        listedAt: undefined,
         listed: false,
         error: undefined,
         logs: new Map(),
@@ -287,10 +293,18 @@ export class TranscriptViewer {
     return s.rounds.at(-1);
   }
 
+  /** The shown round's listing, when one of it has been read. */
+  private inventoryOf(s: PrView): PrView["inventory"] {
+    const round = this.roundOf(s);
+    return round !== undefined && s.inventory?.round === round ? s.inventory : undefined;
+  }
+
   /** The lens ids of the shown round: the ones the main log named first (in the
-   * order it started them), then any other log the directory holds. */
+   * order it started them), then any other log the directory holds. A round
+   * not listed yet has none — never another round's. */
   private lensIds(s: PrView, main: LogState | undefined): string[] {
-    const onDisk = s.files.flatMap((f) => /^lens-(.+)\.jsonl$/.exec(f)?.[1] ?? []).sort();
+    const files = this.inventoryOf(s)?.files ?? [];
+    const onDisk = files.flatMap((f) => /^lens-(.+)\.jsonl$/.exec(f)?.[1] ?? []).sort();
     const named = (main?.lensRuns ?? []).map((l) => l.id).filter((id) => onDisk.includes(id));
     return [...new Set([...named, ...onDisk])];
   }
@@ -321,6 +335,9 @@ export class TranscriptViewer {
       shown && !shown.empty ? shown.wrapped(cols) : this.placeholder(pr, s, round, lens);
     const streams = ["main", ...this.lensIds(s, main)];
     const streamAt = lens !== undefined ? streams.indexOf(lens) : 0;
+    // A round whose logs were not listed (or whose last listing failed) has
+    // an unknown number of streams — never `main` alone by default.
+    const counted = round === undefined || this.inventoryOf(s)?.current === true;
     return {
       pr,
       lines,
@@ -335,7 +352,7 @@ export class TranscriptViewer {
         atLatest: s.pinned === undefined || s.pinned === s.rounds.at(-1),
         stream: lens !== undefined ? this.labelOf(lens, main) : "main",
         streamIndex: streamAt + 1,
-        streams: streams.length,
+        streams: counted ? streams.length : undefined,
         live: shown?.running,
       },
     };
@@ -426,8 +443,7 @@ export class TranscriptViewer {
     s.pinned = next === s.rounds.at(-1) ? undefined : next;
     s.lens = undefined;
     s.offset = 0;
-    s.files = []; // the new round's listing is not this one's
-    s.listedAt = 0;
+    s.listedAt = undefined; // the new round's listing is not this one's: list it now
   }
 
   // ---- reading ----------------------------------------------------------------------
@@ -456,7 +472,10 @@ export class TranscriptViewer {
     this.inFlight.add(pr);
     try {
       const s = this.state(pr);
-      if (!s.listed || this.now() - s.listedAt >= LIST_EVERY_MS || s.files.length === 0)
+      // On the throttle whatever the last listing found: an empty one (a PR
+      // with no transcript, a round with no logs yet) is as listed as a full
+      // one, and a failed one is retried at the same pace.
+      if (s.listedAt === undefined || this.now() - s.listedAt >= LIST_EVERY_MS)
         await this.list(pr, s);
       const round = this.roundOf(s);
       if (round !== undefined) {
@@ -482,10 +501,13 @@ export class TranscriptViewer {
       // A PR the worker has not logged for is a missing directory, not a fault.
       if (/no such file/i.test(res.stderr)) {
         s.rounds = [];
-        s.files = [];
+        s.inventory = undefined;
         s.listed = true;
         s.error = undefined;
-      } else s.error = lastLine(res.stderr) || `exit ${res.code ?? "?"}`;
+      } else {
+        s.error = lastLine(res.stderr) || `exit ${res.code ?? "?"}`;
+        if (s.inventory) s.inventory.current = false; // not read this time
+      }
       return;
     }
     s.error = undefined;
@@ -503,17 +525,29 @@ export class TranscriptViewer {
     }
     const round = this.roundOf(s);
     if (round === undefined) {
-      s.files = [];
+      s.inventory = undefined;
       return;
     }
     const files = await this.ssh(this.cfg.ssh_host, liveListArgv(this.cfg, [key, `r${round}`]), {
       timeoutMs: 5_000,
     });
     if (files.ok)
-      s.files = files.stdout
-        .split("\n")
-        .map((n) => n.trim())
-        .filter((n) => n !== "");
+      s.inventory = {
+        round,
+        files: files.stdout
+          .split("\n")
+          .map((n) => n.trim())
+          .filter((n) => n !== ""),
+        current: true,
+      };
+    // Unread is unknown: the round keeps the names it last read (none, if
+    // this is its first listing), marked as not current.
+    else
+      s.inventory = {
+        round,
+        files: s.inventory?.round === round ? s.inventory.files : [],
+        current: false,
+      };
   }
 
   private async read(pr: number, s: PrView, round: number, file: string): Promise<void> {
