@@ -30,6 +30,7 @@ import {
   toHostPathsInScript,
   UNSANDBOXED_WARNING,
 } from "../src/tui/nativecompanion.js";
+import { companionNativeDir } from "../src/install.js";
 import { CompanionSidebar, paintSidebar, type SidebarView } from "../src/tui/sidebar.js";
 import { stripAnsi } from "../src/tui/paint.js";
 
@@ -402,6 +403,12 @@ describe("the native runner", () => {
     }).map(([d]) => d);
     expect(dests.some((d) => d.includes(".ssh") || d.startsWith("/run/"))).toBe(false);
     expect(dests).toContain(CONTAINER.app);
+  });
+
+  it("keeps the conversation in the install's own dir: one per install, none under the login", () => {
+    const a = companionNativeDir({ HOME: "/h", QCR_INSTALL: "work" });
+    expect(a).toBe("/h/.local/state/qcr-operator/work/companion-native");
+    expect(companionNativeDir({ HOME: "/h", QCR_INSTALL: "home" })).not.toBe(a);
   });
 
   it("uses the user's own pi agent dir, or the one PI_CODING_AGENT_DIR names", () => {
