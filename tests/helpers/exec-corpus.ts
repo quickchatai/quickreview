@@ -800,4 +800,22 @@ export const EXEC_CORPUS = [
     outcome: null,
     note: "stdin hands rg the --pre option through xargs",
   },
+  // Round 20, the guard's own miss beside it: xargs' replacement puts stdin
+  // text before the closing `--`, and the guard looked for it with a pattern
+  // that skipped a digit in the cluster and an abbreviated long name. Each
+  // was verified to write the file stdin named (GNU findutils 4.11).
+  {
+    round: 20,
+    via: "bash",
+    chain: "printf '%s\\0' -o/tmp/out | xargs -0I{} sort {} --",
+    outcome: null,
+    note: "-0I{} is -0 -I{}: replacement inside a cluster",
+  },
+  {
+    round: 20,
+    via: "bash",
+    chain: "printf '%s\\n' -o/tmp/out | xargs --repl sort {} --",
+    outcome: null,
+    note: "getopt accepts --repl for --replace",
+  },
 ] as const;

@@ -1574,6 +1574,8 @@ describe("the audit does not fire on the reads that ARE the job", () => {
     "git diff --name-only | xargs -I {} sort {} --",
     "git diff --name-only | xargs git grep foo",
     "git diff --name-only | xargs -n 1 find",
+    "git diff --name-only | xargs -0I{} sort {} --",
+    "git diff --name-only | xargs --repl sort {} --",
   ])("audits what xargs launches: %s", (command) => {
     expect(checkBashCommand(command).allowed).toBe(false);
     expect(auditExecViolationDetails([bashLine(command)])[0]?.kind).toBe("reader_write_or_exec");
