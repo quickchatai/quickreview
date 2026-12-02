@@ -393,6 +393,16 @@ export function findSession(
   return { ok: true, file: main, kind: "main", id: null, roundDir };
 }
 
+/** The round's record, minus a worktree that is no longer there: a local
+ * review removes its tree when it ends, and a path published after that names
+ * nothing the round read (or, later, something it never read). */
+function withoutGoneWorktree(meta: OpenMeta | null): OpenMeta | null {
+  const tree = meta?.env["QCR_WORKTREE"];
+  if (meta === null || tree === undefined || isDir(tree)) return meta;
+  const { QCR_WORKTREE: _gone, ...env } = meta.env;
+  return { ...meta, env };
+}
+
 // ---- the verb ------------------------------------------------------------------------
 
 /** Run `qcr open`; resolves its exit code (pi's, or 1 nothing to open, 2 usage). */
@@ -464,7 +474,7 @@ export async function runOpen(
       ? MAIN_OPEN_EXTENSIONS
       : LENS_OPEN_EXTENSIONS;
   const extensions = names.map((n) => extensionFile(deps.root, n));
-  const meta = readOpenMeta(found.roundDir);
+  const meta = withoutGoneWorktree(readOpenMeta(found.roundDir));
   const bin = deps.piBin ?? piCliPath();
   // Writing into a round that recorded how it ran keeps its ledger and lens
   // sessions where they are; a fork (or a bare file) works on a copy.

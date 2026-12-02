@@ -252,6 +252,33 @@ describe("[open] the environment", () => {
     expect(() => fence.check(join(source, "auth.json"))).toThrow(ToolFenceError);
   });
 
+  // A local review removes its tree when it ends (reviewapi.ts), so the path
+  // its record names is gone by the time anyone opens the round.
+  // MUTATION: pass readOpenMeta's record to openEnv as it is — the reopened
+  // session is told a worktree that no longer exists (or, later, something
+  // else at that path) is the round's, and this fails.
+  it("names the round's worktree only while it is there", async () => {
+    const tree = join(home, "run-tree");
+    const dir = round(join(home, "runs", "wt", "out"), { main: "M" });
+    writeOpenMeta(dir, {
+      version: 1,
+      sessionName: "s",
+      cwd: dir,
+      model: "m",
+      env: { QCR_PR: "7", QCR_WORKTREE: tree },
+    });
+    const gone = deps();
+    expect(await runOpen(["wt"], false, gone.d)).toBe(0);
+    expect(gone.calls.spawned[0]!.env["QCR_WORKTREE"]).toBeUndefined();
+    expect(gone.calls.spawned[0]!.env["QCR_PR"]).toBe("7");
+    expect(await runOpen(["wt", "--print"], false, gone.d)).toBe(0);
+    expect(gone.calls.out.join("\n")).not.toContain("QCR_WORKTREE");
+    mkdirSync(tree, { recursive: true });
+    const there = deps();
+    expect(await runOpen(["wt"], false, there.d)).toBe(0);
+    expect(there.calls.spawned[0]!.env["QCR_WORKTREE"]).toBe(tree);
+  });
+
   it("keeps only QCR_* names in the open record, and nothing that looks like a secret", () => {
     expect(
       openEnvOf({
