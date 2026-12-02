@@ -476,7 +476,7 @@ class PostOps {
   }
 
   /** A required pass that failed and never completed: post NOTHING (the same
-   * rule scripts/required-passes.py enforces on the shell route). */
+   * rule every posting route shares). */
   private requireWholeRound(pr: number, round: number): void {
     const row = this.d.store.roundsFor(pr).find((r) => r.round_no === round);
     if (!row) return;

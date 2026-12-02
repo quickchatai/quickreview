@@ -239,7 +239,10 @@ export function reconcileOrphanedRounds(
     try {
       owed = opts.postingOwed?.(round) === true;
     } catch (err) {
-      log(`startup: #${round.pr} round ${round.round_no} posting debt unreadable`, err);
+      // Unknown is not "nothing owed": a round whose posting debt cannot be
+      // read is kept, never cancelled on a guess; the next sweep reads it again.
+      owed = true;
+      log(`startup: #${round.pr} round ${round.round_no} posting debt unreadable — kept`, err);
     }
     if (owed) {
       store.logEvent("orphaned_round_posting_owed", round.pr, {

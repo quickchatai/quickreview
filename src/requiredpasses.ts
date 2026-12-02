@@ -10,13 +10,13 @@
  * unreadable or belongs to another round is UNKNOWN, never a gap, so broken
  * telemetry cannot wedge posting.
  *
- * Two readers, one rule:
- *  - the session's posting route (`scripts/required-passes.py`, called by
- *    post-review.sh and approve-pr.sh before anything is queued or sent)
- *    refuses to post while a required pass is missing;
+ * Two readers, one implementation:
+ *  - the daemon's posting op (`postops.ts`) refuses to post while a required
+ *    pass is missing;
  *  - the daemon's verdict apply (`verdicts.ts`) requeues such a round within
  *    `max_self_requeues` instead of applying its verdict.
- * `tests/required-passes.test.ts` runs the Python copy against this one.
+ * The session shims only hand the daemon their result files, so no second
+ * copy of the rule exists anywhere.
  *
  * Each task-directory phase owns its required rows independently. A sweep
  * completion cannot repair a plan failure, or vice versa; unclassified legacy

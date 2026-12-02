@@ -581,7 +581,15 @@ export class ScratchReplay {
       let parseError: unknown;
       while (io.now() < deadline) {
         await io.sleep(this.o.pollMs);
-        const raw = io.readFile(findingsPath);
+        let raw: string | null;
+        try {
+          raw = io.readFile(findingsPath);
+        } catch (err) {
+          // Unreadable is not absent: keep polling, but name the fault if it
+          // persists to the deadline.
+          parseError = err;
+          continue;
+        }
         if (raw === null) continue;
         try {
           // A path written with the scratch tree's own prefix is the repo file
@@ -601,7 +609,7 @@ export class ScratchReplay {
       }
       if (parseError !== undefined) {
         const detail = parseError instanceof Error ? parseError.message : "unknown parsing error";
-        log(`replay: ${c.id} invalid findings at ${findingsPath}: ${detail}`);
+        log(`replay: ${c.id} findings file unusable at ${findingsPath}: ${detail}`);
       }
       log(
         `replay: ${c.id} produced nothing within ${Math.round(this.o.timeoutMs / 1000)}s — scored VACUOUS`,
@@ -732,8 +740,11 @@ export async function nodeReplayIo(opts: {
     readFile: (p) => {
       try {
         return readFileSync(p, "utf8");
-      } catch {
-        return null;
+      } catch (err) {
+        // Only an absent file is "not written yet"; a permission or I/O
+        // failure is a filesystem fault the replay says so about.
+        if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return null;
+        throw err;
       }
     },
     writeFile: (p, body) => {

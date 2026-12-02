@@ -1186,6 +1186,17 @@ export async function runRecheck(deps: RecheckDeps, req: RecheckRequest): Promis
 
   if (!cfg.recheck.enabled || !triggerEnabled(cfg, req.trigger))
     return done({ action: "noop", reason: "disabled", class: "empty" });
+  // A base advance without its range cannot be compared: refuse it loudly
+  // rather than classify the wrong commits.
+  if (req.trigger === "base_advance" && !req.base) {
+    store.logAnomaly(
+      "recheck_base_range_missing",
+      req.pr,
+      null,
+      "base_advance recheck requested without its before/after range — refused",
+    );
+    return done({ action: "noop", reason: "no-delta-source", class: "empty" });
+  }
   // Cheapest refusal first: ping-pong owns the author reply.
   if (req.trigger === "author_reply")
     return done(planRecheck({ ...emptyPlanInput(req), standing: "APPROVE" }));
@@ -1413,8 +1424,12 @@ export async function runRecheck(deps: RecheckDeps, req: RecheckRequest): Promis
       );
     if (standingVerdict(store.reviewedHead(req.pr)) !== "APPROVE")
       return done({ action: "noop", reason: "no-standing-approval", class: "empty" });
+    // A close that landed while the reads ran: a closed PR is asked nothing.
+    if (store.getPr(req.pr)?.state === "closed")
+      return done({ action: "noop", reason: "pr-not-open", class: "empty" });
     // A pause that landed while the reads ran: a push question is asked again
-    // by the reconcile backstop once it lifts.
+    // by the reconcile backstop once it lifts; a CI or base-advance question
+    // is claimed and its nudge held until the resume (`deferWhilePaused`).
     if (req.trigger === "push" && store.getPr(req.pr)?.paused)
       return done({ action: "noop", reason: "paused", class: "empty" });
     // A drain that began while the reads ran refuses the nudge exactly as one
@@ -1965,8 +1980,13 @@ export class RecheckWatcher {
   private superseded(pr: number, head: string): boolean {
     const { store } = this.deps;
     const mark = store.reviewedHead(pr);
-    if (!mark || mark.head_sha.toLowerCase() === head.toLowerCase()) return false;
-    if (mark.head_sha.toLowerCase() === store.getPr(pr)?.head_sha.toLowerCase()) return true;
+    if (!mark) return false;
+    // A decision at the head the mark already stands on (an adverse CI result,
+    // a base advance) is superseded only by a review completed after its
+    // question was asked; below, the claim's age decides for every head.
+    const sameHead = mark.head_sha.toLowerCase() === head.toLowerCase();
+    if (!sameHead && mark.head_sha.toLowerCase() === store.getPr(pr)?.head_sha.toLowerCase())
+      return true;
     const claims = store
       .rechecksFor(pr)
       .filter((claim) => claim.head_sha.toLowerCase() === head.toLowerCase());
