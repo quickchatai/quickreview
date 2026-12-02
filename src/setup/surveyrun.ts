@@ -56,6 +56,7 @@ import {
   matchesQuery,
   normalizeTag,
   refOf,
+  sweepIfAble,
   type MemoryEntry,
   type MemoryStore,
 } from "../memory/store.js";
@@ -284,11 +285,8 @@ export class SurveyRunner {
       // the old notes live without a word. An engine that can tell an outage
       // from an empty store (OpenViking's sweep) is asked that way; any part
       // unread makes the answer UNKNOWN (null).
-      const sweeper = memory as MemoryStore & {
-        sweep?: () => Promise<{ entries: MemoryEntry[]; unread: string[] }>;
-      };
-      if (typeof sweeper.sweep === "function") {
-        const sweep = await sweeper.sweep();
+      const sweep = await sweepIfAble(memory);
+      if (sweep !== null) {
         if (sweep.unread.length > 0) return null;
         entries = sweep.entries.filter((e) => matchesQuery(e, "", { tag: SURVEY_TAG }));
       } else {

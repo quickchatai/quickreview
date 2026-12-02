@@ -23,6 +23,7 @@ import { EXAMPLE_PROFILES, PROFILES_DIR } from "../install.js";
 import { pinnedText } from "../memory/layout.js";
 import {
   PINNED_BUDGET_CHARS,
+  sweepIfAble,
   pinnedBudget,
   type MemoryEntry,
   type MemoryStore,
@@ -748,14 +749,9 @@ export async function proposePins(
     // The seam's read() skips a file it could not read, which would price a
     // head missing that file. An engine that can say what it skipped
     // (OpenViking's sweep) is asked that way.
-    const sweeper = deps.memory as MemoryStore & {
-      sweep?: () => Promise<{ entries: MemoryEntry[]; unread: string[] }>;
-    };
-    if (typeof sweeper.sweep === "function") {
-      ({ entries, unread } = await sweeper.sweep());
-    } else {
-      entries = await deps.memory.read();
-    }
+    const swept = await sweepIfAble(deps.memory);
+    if (swept !== null) ({ entries, unread } = swept);
+    else entries = await deps.memory.read();
   } catch (err) {
     return { ok: false, errors: [`reviewer memory could not be read: ${String(err)}`] };
   }
