@@ -321,7 +321,8 @@ describe("memory wiring on the container", () => {
       );
       return { lc, calls };
     }
-    const url = (port = MEMORY.port) => `OPENVIKING_URL=${memoryEndpoint(MEMORY.gateway, port)}`;
+    const url = (port: number = MEMORY.port) =>
+      `OPENVIKING_URL=${memoryEndpoint(MEMORY.gateway, port)}`;
 
     // MUTATION: drop the memory-env check from ensureUp — red (adopted, no
     // run, the keys never reach the container).
