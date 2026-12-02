@@ -40,6 +40,7 @@ import {
   improvementsArgv,
   listRubricProposals,
   parseImprovements,
+  proposalPresent,
   readRubricFile,
   removeRubricDir,
   rubricDir,
@@ -581,6 +582,15 @@ export class LearningStore {
 
   private async rejectOne(slug: string, reason: string): Promise<{ ok: boolean; message: string }> {
     if (this.deps.reject) return this.deps.reject(this.app, slug, reason);
+    // The row `x` was pressed on can be stale: an accept that answered while
+    // the reason was typed has removed the proposal already. A rejection on
+    // record then would contradict the change that landed — and the record
+    // is durable, the sweep's never-re-propose list.
+    if (!proposalPresent(this.repoRoot, slug))
+      return {
+        ok: false,
+        message: `'${slug}' is no longer proposed — accepted or removed since the list was read; nothing recorded`,
+      };
     // The sweep's never-re-propose contract rides this memory entry, so it
     // is written first: the proposal is removed only once the rejection is
     // on record, and a refused record leaves it in place to reject again.

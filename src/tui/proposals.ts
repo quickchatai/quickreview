@@ -48,7 +48,15 @@
 //     refused, and the commit is `--only` the proposal's paths, so neither
 //     the companion's in-flight edits nor its staged work ride along.
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { parse as parseToml } from "smol-toml";
@@ -117,6 +125,13 @@ export function readRubricFile(
   } catch {
     return null;
   }
+}
+
+/** Whether `slug` is still proposed — its directory is there. An accept
+ * removes it, so a row painted before the accept answered is not. */
+export function proposalPresent(repoRoot: string, slug: string): boolean {
+  if (!validSlug(slug)) return false;
+  return existsSync(join(rubricDir(repoRoot), slug));
 }
 
 /** The only dir mutation this module performs — removing a decided proposal
