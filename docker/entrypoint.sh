@@ -326,9 +326,10 @@ assert_state_writable() {
 # worker session as a factory, and the takeover and debug pi load it by path.
 # A global entry would arm every lens leaf with ambient extension work.
 provision_pi_settings() {
-  node <<'PI_EXT_MERGE'
+  QCR_PI_SETTINGS_LIB="${QCR_PI_SETTINGS_LIB:-$APP/docker/pi-settings-lib.cjs}" node <<'PI_EXT_MERGE'
 const fs = require("fs");
 const path = require("path");
+const lib = require(process.env.QCR_PI_SETTINGS_LIB);
 
 const file = path.join(process.env.HOME, ".pi", "agent", "settings.json");
 fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -348,7 +349,7 @@ if (retired.length) {
 // settings.json lives on a PERSISTENT pihome volume on the bot, so entries
 // written by an older image survive a rebuild. Prune anything that is not on
 // disk. A `builtin:` override (below) names no file, so it is never "stale".
-const isBuiltinEntry = (p) => /^[-+!]?builtin:/.test(p);
+const isBuiltinEntry = lib.isBuiltinEntry;
 const stale = settings.extensions.filter((p) => !isBuiltinEntry(p) && !fs.existsSync(p));
 if (stale.length) {
   settings.extensions = settings.extensions.filter((p) => isBuiltinEntry(p) || fs.existsSync(p));
@@ -358,26 +359,12 @@ if (stale.length) {
 // every project by default. Braces: pre-seed the trust store for the app root.
 // Third layer: sessions.ts passes --approve on every spawn.
 settings.defaultProjectTrust = "always";
-// pi 1.0 made the interactive TUI fullscreen by default. Sessions run under
-// tmux and the operator TUI mirrors and scrolls their panes, so keep the
-// terminal's normal scrollback (pi 0.99's default) — packages/pi-plugin/src/pibuiltins.ts PI_TUI_MODE.
-settings.tuiMode = "regular";
-// pi 0.99's built-in extensions (mcp, codemode, tool-search, llama.cpp) are
-// switched OFF, reasons per built-in in packages/pi-plugin/src/pibuiltins.ts, the list this
-// mirrors. Any other global `builtin:` entry is dropped first, so this list is
-// the only word the user settings say about built-ins.
-const DISABLED_BUILTINS = ["-builtin:mcp", "-builtin:codemode", "-builtin:tool-search", "-builtin:llama.cpp"];
-settings.extensions = settings.extensions.filter((p) => !isBuiltinEntry(p)).concat(DISABLED_BUILTINS);
+// Terminal mode and the disabled built-ins (mcp, codemode, tool-search,
+// llama.cpp): one policy for both entrypoints, docker/pi-settings-lib.cjs.
+// Any other global `builtin:` entry is dropped first.
+lib.applyTerminalPolicy(settings);
 
-function atomicJsonWrite(target, value) {
-  const tmp = `${target}.tmp-${process.pid}-${require("node:crypto").randomUUID()}`;
-  try {
-    const mode = fs.existsSync(target) ? fs.statSync(target).mode & 0o777 : 0o600;
-    fs.writeFileSync(tmp, JSON.stringify(value, null, 2) + "\n", { mode });
-    fs.renameSync(tmp, target);
-  } finally { fs.rmSync(tmp, { force: true }); }
-}
-atomicJsonWrite(file, settings);
+lib.atomicJsonWrite(file, settings);
 console.log("pi extensions registered: " + (settings.extensions.join(", ")));
 
 const trustDir = process.env.QCR_PI_TRUST_DIR || "";
@@ -387,7 +374,7 @@ if (trustDir) {
   if (fs.existsSync(trustFile)) trust = JSON.parse(fs.readFileSync(trustFile, "utf8"));
   if (trust[trustDir] !== true) {
     trust[trustDir] = true;
-    atomicJsonWrite(trustFile, trust);
+    lib.atomicJsonWrite(trustFile, trust);
   }
   console.log("pi project trust: defaultProjectTrust=always, " + trustDir + " pre-trusted");
 }
@@ -490,19 +477,11 @@ mode_daemon() {
 # image's (QCR_COMPANION_AGENTS, default $APP/docker/companion/agents): the
 # companion runs the image's code, not the checkout's.
 provision_companion_settings() {
+  QCR_PI_SETTINGS_LIB="${QCR_PI_SETTINGS_LIB:-$APP/docker/pi-settings-lib.cjs}" \
   QCR_COMPANION_AGENTS="${QCR_COMPANION_AGENTS:-$APP/docker/companion/agents}" node <<'PI_COMPANION_MERGE'
 const fs = require("fs");
 const path = require("path");
-// Published by rename, like the common merge: a boot cut off mid-write leaves
-// the old file, never truncated JSON that stops every later start.
-function atomicJsonWrite(target, value) {
-  const tmp = `${target}.tmp-${process.pid}-${require("node:crypto").randomUUID()}`;
-  try {
-    const mode = fs.existsSync(target) ? fs.statSync(target).mode & 0o777 : 0o600;
-    fs.writeFileSync(tmp, JSON.stringify(value, null, 2) + "\n", { mode });
-    fs.renameSync(tmp, target);
-  } finally { fs.rmSync(tmp, { force: true }); }
-}
+const lib = require(process.env.QCR_PI_SETTINGS_LIB);
 const home = process.env.HOME;
 const file = path.join(home, ".pi", "agent", "settings.json");
 let cfg = {};
@@ -510,15 +489,7 @@ try { cfg = JSON.parse(fs.readFileSync(file, "utf8")); } catch {}
 // Skills: the vendored set and our own, each registered only when really
 // there. An unmounted /workspace leaves the companion under-equipped, never
 // unable to start.
-if (!Array.isArray(cfg.skills)) cfg.skills = [];
-const skillDirs = ["/workspace/.claude/skills", "/workspace/skills/companion"];
-for (const d of skillDirs) {
-  if (fs.existsSync(d)) {
-    if (!cfg.skills.includes(d)) cfg.skills.push(d);
-  } else {
-    console.log("!! " + d + " is missing - its skills are not registered.");
-  }
-}
+lib.registerSkillDirs(cfg, ["/workspace/.claude/skills", "/workspace/skills/companion"], "its skills are not registered.");
 // `/skill:<name>` from pi's own input line.
 cfg.enableSkillCommands = true;
 // A pinned model ("provider/model[:level]", [companion] model) is pi's default
@@ -540,7 +511,7 @@ if (defSlash > 0 && defSlash < defNamed.length - 1 && !/\s/.test(defNamed)) {
   cfg.defaultModel = defNamed.slice(defSlash + 1);
   if (defLevel) cfg.defaultThinkingLevel = defLevel;
 }
-atomicJsonWrite(file, cfg);
+lib.atomicJsonWrite(file, cfg);
 console.log("pi skills registered: " + (cfg.skills.join(", ") || "none"));
 
 const trustFile = path.join(home, ".pi", "agent", "trust.json");
@@ -548,7 +519,7 @@ let trust = {};
 try { trust = JSON.parse(fs.readFileSync(trustFile, "utf8")); } catch {}
 if (trust["/workspace"] !== true) {
   trust["/workspace"] = true;
-  atomicJsonWrite(trustFile, trust);
+  lib.atomicJsonWrite(trustFile, trust);
 }
 console.log("pi project trust: /workspace pre-trusted");
 
@@ -558,18 +529,7 @@ console.log("pi project trust: /workspace pre-trusted");
 // never clobbered.
 const agentsLink = path.join(home, ".pi", "agent", "agents");
 const companionAgents = process.env.QCR_COMPANION_AGENTS;
-try {
-  const st = fs.lstatSync(agentsLink, { throwIfNoEntry: false });
-  if (st && !st.isSymbolicLink()) {
-    console.log("!! " + agentsLink + " exists and is not a symlink - NOT touching it; the companion agent set is not discoverable");
-  } else {
-    if (st) fs.unlinkSync(agentsLink);
-    fs.symlinkSync(companionAgents, agentsLink);
-    console.log("pi user agents dir -> " + companionAgents);
-  }
-} catch (e) {
-  console.log("!! could not link " + agentsLink + ": " + e.message);
-}
+lib.linkAgentsDir(agentsLink, companionAgents);
 PI_COMPANION_MERGE
 }
 

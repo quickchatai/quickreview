@@ -101,6 +101,7 @@ function rig(base = tmpdir()): Rig {
     "scripts/qcr-host.sh",
     "config.example.toml",
     "docker/vm/tmux.conf",
+    "docker/pi-settings-lib.cjs",
   ]) {
     mkdirSync(dirname(join(app, f)), { recursive: true });
     copyFileSync(join(root, f), join(app, f));
