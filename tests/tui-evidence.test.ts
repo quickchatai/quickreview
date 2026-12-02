@@ -110,7 +110,7 @@ function fakeVm(
         [
           `transcript ${ROOT}/state/pi-sessions/pr-${pr}/2026-08-25.jsonl`,
           `ledger ${ROOT}/state/ledgers/pr-${pr}.md`,
-          `prompt ${ROOT}/state/session-prompts/pr-${pr}.md`,
+          `prompt ${ROOT}/state/round-prompts/pr-${pr}-round-${k}.md`,
           `verdict ${ROOT}/verdict/processed/2026-08-25-pr-${pr}-round-${k}.json`,
         ].join("\n"),
       );
@@ -125,10 +125,11 @@ describe("evidence argv", () => {
     const argv = manifestArgv(CFG, "state/pi-sessions", 5306, 2);
     expect(argv.slice(0, 5)).toEqual(["sudo", "docker", "exec", "quickreview-sandbox", "sh"]);
     const script = argv[argv.length - 1]!;
-    // "newest JSONL in the session dir" and "verdict/ OR verdict/processed/"
+    // "the JSONL the worker resumes" and "verdict/ OR verdict/processed/"
     // are facts only the VM has; guessing either one client-side produces a
-    // copier that works until the watcher moves a file.
-    expect(script).toContain(`ls -1t "$r/state/pi-sessions/pr-5306"/*.jsonl`);
+    // copier that works until the watcher moves a file. (The pick itself is
+    // run under a real shell in archive-evidence-shell.test.ts.)
+    expect(script).toContain(`t=$(find "$r/state/pi-sessions/pr-5306" -type f -name '*.jsonl'`);
     expect(script).toContain(`$r/verdict/pr-5306-round-2.json`);
     expect(script).toContain(`verdict/processed/*pr-5306-round-2.json`);
     // A trailing `[ -f … ] && echo` that finds nothing exits non-zero and would
@@ -384,22 +385,30 @@ describe("EvidenceCopier", () => {
     expect(store.has(2, 1)).toBe(false);
   });
 
-  it("a backfilled round gets its verdict only — never today's ledger/prompt/transcript", async () => {
-    // Ledger, prompt and the newest transcript are the PR's CURRENT files. A
+  it("a backfilled round gets its round-scoped prompt and verdict only — never today's ledger/transcript", async () => {
+    // The ledger and the newest transcript are the PR's CURRENT files. A
     // backlog sweep that stamped them into an old round's dir would fabricate
-    // that round's adjudication evidence.
+    // that round's adjudication evidence. The prompt is the round's own
+    // dispatched order (state/round-prompts/pr-<n>-round-<k>.md).
     const { ssh } = fakeVm([round(1)]); // finished 09:00…
     const c = copier(ssh, [], () => new Date("2026-08-25T10:00:00Z")); // …first seen 10:00
     await c.sweep(snapshot([{ number: 5306, rounds: 1 }]));
 
     const rd = store.roundDir(5306, 1);
     expect(existsSync(join(rd, "verdict.json"))).toBe(true);
-    for (const f of ["session.jsonl", "ledger.md", "prompt.md"])
-      expect(existsSync(join(rd, f))).toBe(false);
+    expect(existsSync(join(rd, "prompt.md"))).toBe(true);
+    for (const f of ["session.jsonl", "ledger.md"]) expect(existsSync(join(rd, f))).toBe(false);
     const manifest = JSON.parse(readFileSync(join(rd, MANIFEST_NAME), "utf8"));
-    expect(manifest.skipped_stale.sort()).toEqual(["ledger", "prompt", "transcript"]);
+    expect(manifest.skipped_stale.sort()).toEqual(["ledger", "transcript"]);
     expect(manifest.missing).toEqual([]); // skipped is deliberate, not absent
-    expect(manifest.files).toEqual([expect.objectContaining({ role: "verdict", scope: "round" })]);
+    expect(manifest.files).toEqual([
+      expect.objectContaining({
+        role: "prompt",
+        scope: "round",
+        remote_path: `${ROOT}/state/round-prompts/pr-5306-round-1.md`,
+      }),
+      expect.objectContaining({ role: "verdict", scope: "round" }),
+    ]);
   });
 
   it("a byte-capped multibyte transcript is recorded truncated — the cap is BYTES, not code units", async () => {
@@ -432,7 +441,7 @@ describe("EvidenceCopier", () => {
     expect(scopes).toEqual({
       transcript: "pr-current",
       ledger: "pr-current",
-      prompt: "pr-current",
+      prompt: "round",
       verdict: "round",
     });
   });
@@ -1213,9 +1222,9 @@ describe("a round that finished during a hold is a backfill", () => {
     clock.advance(2 * 3600);
     await c.sweep(at([{ number: 5306, rounds: 1, last_verdict: "APPROVE" }]));
     const rd1 = store.roundDir(5306, 1);
-    expect(readdirSync(rd1).sort()).toEqual([MANIFEST_NAME, "verdict.json"]);
+    expect(readdirSync(rd1).sort()).toEqual([MANIFEST_NAME, "prompt.md", "verdict.json"]);
     const m1 = JSON.parse(readFileSync(join(rd1, MANIFEST_NAME), "utf8"));
-    expect(m1.skipped_stale.sort()).toEqual(["ledger", "prompt", "transcript"]);
+    expect(m1.skipped_stale.sort()).toEqual(["ledger", "transcript"]);
 
     // 12:01 — round 2 finishes with the copier watching: copied whole.
     rounds.push(done(2, "2026-08-25T12:01:00Z"));
@@ -1252,7 +1261,11 @@ describe("a round that finished during a hold is a backfill", () => {
       ...snapshot([{ number: 9, rounds: 1, last_verdict: "APPROVE" }]),
       heartbeat: clock.now().toISOString(),
     });
-    expect(readdirSync(store.roundDir(9, 1)).sort()).toEqual([MANIFEST_NAME, "verdict.json"]);
+    expect(readdirSync(store.roundDir(9, 1)).sort()).toEqual([
+      MANIFEST_NAME,
+      "prompt.md",
+      "verdict.json",
+    ]);
   });
 });
 
@@ -1302,13 +1315,13 @@ describe("the archive fallback", () => {
         verified_at: "2026-10-21T12:00:00Z",
         files: [
           {
-            path: `state/session-prompts/pr-${PR}.md`,
+            path: `state/round-prompts/pr-${PR}-round-1.md`,
             bytes: 10,
             mtime_ms: 1,
             dev: 1,
             ino: 2,
             sha256: "b".repeat(64),
-            class: "session_files",
+            class: "round_prompts",
           },
           {
             path: `verdict/processed/20261001T000000Z-pr-${PR}-round-1.json`,
@@ -1370,9 +1383,9 @@ describe("the archive fallback", () => {
   it("the listing falls back to the newest archived transcript, never a legacy copy, and names the manifest", () => {
     const script = manifestArgv(CFG, "state/pi-sessions", PR, 1).at(-1)!;
     // Live first; only with no live JSONL, the archive.
-    expect(script).toContain(`t=$(ls -1t "$r/state/pi-sessions/pr-${PR}"/*.jsonl`);
+    expect(script).toContain(`t=$(find "$r/state/pi-sessions/pr-${PR}" -type f -name '*.jsonl'`);
     expect(script).toContain(
-      `[ -z "$t" ] && t=$(ls -1t "$r/archive/pr-${PR}/transcripts"/*.gz 2>/dev/null | grep -v '/session-at-close-' | head -1)`,
+      `[ -z "$t" ] && t=$(find "$r/archive/pr-${PR}/transcripts" -type f -name '*.gz' ! -name 'session-at-close-*'`,
     );
     expect(script).toContain(
       `[ -f "$r/archive/pr-${PR}/manifest.json" ] && echo "archive-manifest $r/archive/pr-${PR}/manifest.json"`,
@@ -1426,7 +1439,7 @@ describe("the archive fallback", () => {
       {
         role: "prompt",
         pointer: `archive/pr-${PR}/state-20261021T120000Z.jsonl.gz`,
-        path: `state/session-prompts/pr-${PR}.md`,
+        path: `state/round-prompts/pr-${PR}-round-1.md`,
       },
       {
         role: "verdict",
@@ -1439,13 +1452,16 @@ describe("the archive fallback", () => {
     expect(existsSync(join(rd, "verdict.json"))).toBe(false);
   });
 
-  it("in a backfill an archived pr-current role is skipped as stale, its round-scoped verdict pointed at", async () => {
+  it("in a backfill an archived pr-current role is skipped as stale, its round-scoped prompt and verdict pointed at", async () => {
     const { ssh } = archivedVm();
     await copier(ssh, [], "2026-08-25T10:00:00Z").sweep(snapshot([{ number: PR, rounds: 1 }]));
     const m = manifestFor();
     expect(m.files).toEqual([]);
-    expect(m.skipped_stale.sort()).toEqual(["ledger", "prompt", "transcript"]);
-    expect(m.archived).toEqual([expect.objectContaining({ role: "verdict" })]);
+    expect(m.skipped_stale.sort()).toEqual(["ledger", "transcript"]);
+    expect(m.archived).toEqual([
+      expect.objectContaining({ role: "prompt" }),
+      expect.objectContaining({ role: "verdict" }),
+    ]);
     expect(m.missing).toEqual([]);
   });
 
@@ -1462,7 +1478,7 @@ describe("the archive fallback", () => {
       listing: [
         `transcript ${ROOT}/state/pi-sessions/pr-${PR}/x.jsonl`,
         `ledger ${ROOT}/state/ledgers/pr-${PR}.md`,
-        `prompt ${ROOT}/state/session-prompts/pr-${PR}.md`,
+        `prompt ${ROOT}/state/round-prompts/pr-${PR}-round-1.md`,
         `verdict ${ROOT}/verdict/processed/2026-pr-${PR}-round-1.json`,
         `archive-manifest ${MANIFEST}`,
       ],
@@ -1489,11 +1505,36 @@ describe("the archive fallback", () => {
       pointer: `archive/pr-${PR}/transcripts/2026-10-02T10-00-00_b.jsonl.gz`,
       path: `state/pi-sessions/pr-${PR}/2026-10-02T10-00-00_b.jsonl`,
     });
-    // Another round's verdict, or another PR's, is not this round's.
+    // Another round's verdict or order, or another PR's, is not this round's.
     expect(archivedRole(m, "verdict", PR, 2, "state/pi-sessions")).toBeNull();
+    expect(archivedRole(m, "prompt", PR, 1, "state/pi-sessions")).toEqual({
+      pointer: `archive/pr-${PR}/state-20261021T120000Z.jsonl.gz`,
+      path: `state/round-prompts/pr-${PR}-round-1.md`,
+    });
+    expect(archivedRole(m, "prompt", PR, 2, "state/pi-sessions")).toBeNull();
     expect(archivedRole(m, "verdict", 54, 1, "state/pi-sessions")).toBeNull();
     expect(archivedRole(m, "ledger", PR, 1, "state/pi-sessions")).toBeNull();
     expect(parseArchiveManifest('{"format":2,"passes":[],"entries":[]}')).toBeNull();
+  });
+
+  it("archivedRole: of two transcripts archived with one mtime, the greater file name — the live listing's rule", () => {
+    const a = archiveManifest.entries[0]!;
+    const tie = {
+      ...a,
+      source: `state/pi-sessions/pr-${PR}/nested/2026-10-03T10-00-00_c.jsonl`,
+      archive: "transcripts/nested/2026-10-03T10-00-00_c.jsonl.gz",
+      ino: 9,
+    };
+    for (const entries of [
+      [a, tie],
+      [tie, a],
+    ]) {
+      const m = parseArchiveManifest(JSON.stringify({ ...archiveManifest, entries }))!;
+      expect(archivedRole(m, "transcript", PR, 1, "state/pi-sessions")).toEqual({
+        pointer: `archive/pr-${PR}/transcripts/nested/2026-10-03T10-00-00_c.jsonl.gz`,
+        path: `state/pi-sessions/pr-${PR}/nested/2026-10-03T10-00-00_c.jsonl`,
+      });
+    }
   });
 
   it("archivedRole: a legacy session-at-close copy is never the round's transcript — even the newest, wherever its source says it was", () => {

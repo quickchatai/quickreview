@@ -310,7 +310,8 @@ Derived actions and published facts:
   direction does not match the observed state
   ([`tui-actions-wiring.md`](../tui-actions-wiring.md)).
 - Every companion-facing field the TUI could not read is `null` in
-  `view.json` — `dry_run`, `total`, `by_state`, `memory` and `daemon` are all
+  `view.json` — `dry_run`, `total`, `by_state`, `running_rounds`,
+  `max_concurrent_rounds`, the spend sums, `memory` and `daemon` are all
   `T | null` (`TuiView` in `src/tui/feed.ts`) — and `extensions/tui-view.ts` renders an
   explicit unknown rather than dropping the line, because a dropped line reads
   as "nothing to report".

@@ -71,13 +71,17 @@ import { isActionableTicket } from "./trackertickets.js";
 
 // ---- the signal, as a card ----------------------------------------------------
 
-export type FeedbackStatus = "unprocessed" | "settled" | "needs-attention" | "acted-on";
+/** `unknown`: memory answered only in part and no disposition was found in
+ * the part that did — it may be in the part that did not, so the signal is
+ * not known to be unprocessed. */
+export type FeedbackStatus = "unprocessed" | "settled" | "needs-attention" | "acted-on" | "unknown";
 
 export interface FeedbackPresentation {
   pr?: string;
   episode: string;
-  /** Looked-at is independent of whether the episode reached a verdict. */
-  processed: boolean;
+  /** Looked-at is independent of whether the episode reached a verdict.
+   * `null`: unknown (a partial read found no disposition). */
+  processed: boolean | null;
   status: FeedbackStatus;
   listTitle: string;
   title: string;
@@ -102,11 +106,28 @@ const isDisposition = (e: MemoryEntry): boolean =>
  * action receipt is the archive transition: the original signal remains
  * durable in memory but leaves the active inbox unless `showArchived`.
  */
-export function feedbackInbox(entries: MemoryEntry[], showArchived = false): MemoryEntry[] {
+export function feedbackInbox(
+  entries: MemoryEntry[],
+  showArchived = false,
+  complete = true,
+): MemoryEntry[] {
   return timelineOrder(entries).filter((e) => {
     if (!hasTag(e, "feedback") || isDisposition(e)) return false;
-    return showArchived || feedbackPresentation(e, entries)?.status !== "acted-on";
+    return showArchived || feedbackPresentation(e, entries, complete)?.status !== "acted-on";
   });
+}
+
+/** The PR a signal names: its `pr=` tag, else the sentence's `PR #<n>`. */
+function signalPr(e: MemoryEntry): string | undefined {
+  return parseEventTags(e.text)["pr"] ?? /\bPR\s+#?(\d+)\b/i.exec(e.text)?.[1];
+}
+
+/** Which signal an entry is: its `signal=` tag, else read off an older sentence. */
+function signalKind(e: MemoryEntry): string {
+  return (
+    parseEventTags(e.text)["signal"] ??
+    (e.text.includes("merged while") ? "merged_over_block" : "feedback")
+  );
 }
 
 function feedbackRaw(text: string): string {
@@ -119,10 +140,48 @@ function feedbackRaw(text: string): string {
   return text.replace(/^(?:#[^\s]+\s+)*(?:[a-z][a-z0-9_-]*=[^\s]+\s+)*/, "").trim();
 }
 
+/** A `[feedback]` comment's id and the GitHub object it numbers, read back
+ * off its sentence (`whereLabel` in src/feedback.ts): issue comments, review
+ * comments and reviews are numbered apart, so the id alone names none of
+ * them. A sentence without the label is the historical review-comment one. */
+function feedbackCommentRef(
+  text: string,
+): { id: string; scope: "review_comment" | "issue_comment" | "review" } | undefined {
+  const labelled =
+    /\((top-level|review body|inline thread|reply to bot comment \d+), comment (\d+)\)/.exec(text);
+  if (labelled)
+    return {
+      id: labelled[2]!,
+      scope:
+        labelled[1] === "top-level"
+          ? "issue_comment"
+          : labelled[1] === "review body"
+            ? "review"
+            : "review_comment",
+    };
+  const id = /\bcomment\s+(\d+)\)/.exec(text)?.[1];
+  return id ? { id, scope: "review_comment" } : undefined;
+}
+
+/** The episode a receipt written before episodes named the object type
+ * used for a top-level comment or a review body: `comment-<id>`, now the
+ * review comment's alone. Undefined for every other signal. */
+function legacyCommentEpisode(e: MemoryEntry, signal: string): string | undefined {
+  if (signal !== "feedback_comment") return undefined;
+  const ref = feedbackCommentRef(e.text);
+  return ref && ref.scope !== "review_comment" ? `comment-${ref.id}` : undefined;
+}
+
 function feedbackEpisode(e: MemoryEntry, signal: string): string {
   if (signal === "feedback_comment") {
-    const id = /\bcomment\s+(\d+)\)/.exec(e.text)?.[1];
-    if (id) return `comment-${id}`;
+    const ref = feedbackCommentRef(e.text);
+    // A review comment keeps the historical unscoped name.
+    if (ref)
+      return ref.scope === "issue_comment"
+        ? `issue-comment-${ref.id}`
+        : ref.scope === "review"
+          ? `review-body-${ref.id}`
+          : `comment-${ref.id}`;
   }
   if (signal === "review_set_aside") {
     const id = /\bbot review\s+(\d+)\b/.exec(e.text)?.[1];
@@ -142,12 +201,12 @@ function feedbackEpisode(e: MemoryEntry, signal: string): string {
 function dispositionFor(
   all: MemoryEntry[],
   pr: string | undefined,
-  episode: string,
-): { status: Exclude<FeedbackStatus, "unprocessed">; entry: MemoryEntry } | undefined {
+  episodes: readonly string[],
+): { status: Exclude<FeedbackStatus, "unprocessed" | "unknown">; entry: MemoryEntry } | undefined {
   if (!pr) return undefined;
   const exact = (candidate: MemoryEntry): boolean => {
     const tags = parseEventTags(candidate.text);
-    return tags["pr"] === pr && tags["episode"] === episode;
+    return tags["pr"] === pr && episodes.includes(tags["episode"] ?? "");
   };
   // An action receipt supersedes every intermediate disposition. A reached
   // verdict supersedes an earlier needs-attention marker.
@@ -171,17 +230,34 @@ function dispositionFor(
 export function feedbackPresentation(
   e: MemoryEntry,
   all: MemoryEntry[],
+  /** Memory answered in full. A partial read may have left the disposition
+   * unread, so a signal with none found is `unknown`, not `unprocessed`. */
+  complete = true,
 ): FeedbackPresentation | undefined {
   if (!hasTag(e, "feedback") || isDisposition(e)) return undefined;
-  const tags = parseEventTags(e.text);
-  const pr = tags["pr"] ?? /\bPR\s+#?(\d+)\b/i.exec(e.text)?.[1];
-  const signal =
-    tags["signal"] ?? (e.text.includes("merged while") ? "merged_over_block" : "feedback");
+  const pr = signalPr(e);
+  const signal = signalKind(e);
   const raw = feedbackRaw(e.text);
   const lower = raw.toLowerCase();
   const episode = feedbackEpisode(e, signal);
-  const disposition = dispositionFor(all, pr, episode);
-  const status: FeedbackStatus = disposition?.status ?? "unprocessed";
+  // A receipt written before episodes named the object type still counts —
+  // unless another signal on the PR claims that old name too, when it cannot
+  // be told whose it was (tests/legacy-acceptance.test.ts).
+  const legacy = legacyCommentEpisode(e, signal);
+  const legacyOwned =
+    legacy !== undefined &&
+    !all.some(
+      (o) =>
+        o !== e &&
+        hasTag(o, "feedback") &&
+        !isDisposition(o) &&
+        signalPr(o) === pr &&
+        signalKind(o) === "feedback_comment" &&
+        (feedbackEpisode(o, "feedback_comment") === legacy ||
+          legacyCommentEpisode(o, "feedback_comment") === legacy),
+    );
+  const disposition = dispositionFor(all, pr, legacyOwned ? [episode, legacy] : [episode]);
+  const status: FeedbackStatus = disposition?.status ?? (complete ? "unprocessed" : "unknown");
   const actor = /human \[feedback\] by ([^\s]+) on PR/i.exec(e.text)?.[1];
   // A keyword says what a comment is ABOUT, never which side its author
   // takes: "not rare at all" carries `rare` as surely as "too rare to fix"
@@ -258,7 +334,7 @@ export function feedbackPresentation(
   return {
     pr,
     episode,
-    processed: status !== "unprocessed",
+    processed: status === "unknown" ? null : status !== "unprocessed",
     status,
     listTitle: `${pr ? `#${pr} · ` : ""}${title}`,
     title,
@@ -271,6 +347,10 @@ export function feedbackPresentation(
 /** Each status's glyph and its card line — the list row shows the glyph. */
 const STATUS: Record<FeedbackStatus, { mark: string; line: string }> = {
   unprocessed: { mark: "○", line: "UNPROCESSED — needs review" },
+  unknown: {
+    mark: "?",
+    line: "DISPOSITION UNKNOWN — memory answered in part; its record may be in the part that did not",
+  },
   settled: { mark: "✓", line: "PROCESSED · SETTLED" },
   "needs-attention": { mark: "!", line: "PROCESSED · NEEDS ATTENTION" },
   "acted-on": { mark: "◆", line: "ACTED ON · ARCHIVED" },
@@ -430,10 +510,14 @@ export function renderFeedbackTab(
   snapshot?: StatusSnapshot,
 ): Frame {
   const frame = new Frame(cols, rows);
-  const inbox = feedbackInbox(store.entries, st.showArchived);
-  const unprocessed = inbox.filter(
-    (e) => feedbackPresentation(e, store.entries)?.status === "unprocessed",
-  ).length;
+  // A partial read cannot prove a signal unprocessed: its disposition may be
+  // in the part that did not answer (status `unknown`).
+  const complete = store.memWarn === undefined;
+  const inbox = feedbackInbox(store.entries, st.showArchived, complete);
+  const statusOf = (e: MemoryEntry): FeedbackStatus | undefined =>
+    feedbackPresentation(e, store.entries, complete)?.status;
+  const unprocessed = inbox.filter((e) => statusOf(e) === "unprocessed").length;
+  const undetermined = inbox.filter((e) => statusOf(e) === "unknown").length;
   frame.set(
     0,
     rule(cols, "┌", "┐", [
@@ -464,7 +548,7 @@ export function renderFeedbackTab(
     // read, and the inbox says so rather than passing for complete.
     const partial = store.memWarn !== undefined;
     left.push(
-      `${focusTitle(`INBOX (${inbox.length}${partial ? "+?" : ""})`, "inbox")} ${MUTED}${unprocessed}${partial ? "+?" : ""} unprocessed${RESET}`,
+      `${focusTitle(`INBOX (${inbox.length}${partial ? "+?" : ""})`, "inbox")} ${MUTED}${unprocessed}${partial ? `+${undetermined > 0 ? undetermined : ""}?` : ""} unprocessed${RESET}`,
     );
     if (partial)
       left.push(
@@ -499,7 +583,7 @@ export function renderFeedbackTab(
     focusTo = right.length - 1;
   };
   const selected = inbox[sel];
-  const card = selected ? feedbackPresentation(selected, store.entries) : undefined;
+  const card = selected ? feedbackPresentation(selected, store.entries, complete) : undefined;
   if (selected && card) {
     row([
       { text: `${sectionTitle("SIGNAL")} ${selected.ts} ${MUTED}episode=${card.episode}${RESET}` },
@@ -777,7 +861,7 @@ export function renderFeedbackTab(
   const start = windowStart(sel, inbox.length, visible);
   inbox.slice(start, start + visible).forEach((e, offset) => {
     const i = start + offset;
-    const entry = feedbackPresentation(e, store.entries)!;
+    const entry = feedbackPresentation(e, store.entries, complete)!;
     const line = feedbackEntryLine(e, entry, leftW - 3);
     left.push(st.focus === "inbox" && i === sel ? selectedLine(line) : line);
     leftActions.push({ t: "signal", i });
@@ -891,7 +975,8 @@ export function installFeedbackTab(
     scrollMin: 0,
     scrollMax: 0,
   };
-  const inbox = (): MemoryEntry[] => feedbackInbox(store.entries, st.showArchived);
+  const inbox = (): MemoryEntry[] =>
+    feedbackInbox(store.entries, st.showArchived, store.memWarn === undefined);
   const selectSignal = (i: number): void => {
     const list = inbox();
     const was = st.selKey;

@@ -154,10 +154,14 @@ export interface TuiView {
      * listing (no snapshot, not listed yet, or an older daemon). */
     offered: number | null;
     by_state: Record<string, number> | null;
-    running_rounds?: number;
-    max_concurrent_rounds?: number;
-    today_spend_usd?: number;
-    total_spend_usd?: number;
+    /** Round capacity and spend as status.json reports them; `null` when
+     * there is no snapshot yet, or the snapshot does not carry the field (an
+     * older daemon) — said as unknown, never a dropped line, which would read
+     * as nothing to report. */
+    running_rounds: number | null;
+    max_concurrent_rounds: number | null;
+    today_spend_usd: number | null;
+    total_spend_usd: number | null;
     /** Beside each sum, how many of its rounds recorded tokens and no price:
      * the sum counts none of them, so a sum alone would tell the companion a
      * day of unpriced rounds cost 0. `null` when the snapshot carries no count
@@ -168,9 +172,14 @@ export interface TuiView {
     pipeline_causes?: Array<{ key: string; pr: number | null }>;
     pipeline_recoveries?: Array<{ key: string; pr: number }>;
   };
-  /** The row the operator is pointing at — the shared referent for "this one". */
+  /** The row the operator is pointing at — the shared referent for "this one".
+   * An offered row (an open PR the daemon does not track, `offeredPrs`)
+   * carries what the PR list says of it and `offered: true`: not tracked,
+   * never reviewed — it has no state, rounds or verdict to report. */
   selected?: {
     number: number;
+    offered?: true;
+    updated_at?: string;
     title?: string;
     state?: string;
     head_sha?: string;
@@ -310,6 +319,12 @@ export function buildTuiView(src: ViewSource): TuiView {
   for (const pr of prs ?? []) by_state![pr.state] = (by_state![pr.state] ?? 0) + 1;
   const sel =
     src.selectedPr === undefined ? undefined : (prs ?? []).find((p) => p.number === src.selectedPr);
+  // Not a tracked row: it may be one the board offers for review, which the
+  // operator can select just the same.
+  const offered =
+    src.selectedPr === undefined || sel !== undefined
+      ? undefined
+      : offeredPrs(src.snapshot).find((p) => p.number === src.selectedPr);
   const screen = clampScreen(src.screen ?? "");
   return {
     written_at: src.now.toISOString(),
@@ -348,10 +363,10 @@ export function buildTuiView(src: ViewSource): TuiView {
       total: prs === undefined ? null : prs.filter(onBoard).length,
       offered: src.snapshot?.open_prs === undefined ? null : offeredPrs(src.snapshot).length,
       by_state,
-      running_rounds: src.snapshot?.running_rounds,
-      max_concurrent_rounds: src.snapshot?.max_concurrent_rounds,
-      today_spend_usd: src.snapshot?.today_spend_usd,
-      total_spend_usd: src.snapshot?.total_spend_usd,
+      running_rounds: src.snapshot?.running_rounds ?? null,
+      max_concurrent_rounds: src.snapshot?.max_concurrent_rounds ?? null,
+      today_spend_usd: src.snapshot?.today_spend_usd ?? null,
+      total_spend_usd: src.snapshot?.total_spend_usd ?? null,
       today_unknown_spend_rounds: src.snapshot?.today_unknown_spend_rounds ?? null,
       total_unknown_spend_rounds: src.snapshot?.total_unknown_spend_rounds ?? null,
       ...(src.snapshot?.pipeline
@@ -384,9 +399,19 @@ export function buildTuiView(src: ViewSource): TuiView {
             stale_recheck: Boolean(sel.stale_recheck),
           },
         }
-      : src.selectedPr !== undefined
-        ? { selected: { number: src.selectedPr } }
-        : {}),
+      : offered
+        ? {
+            selected: {
+              number: offered.number,
+              title: offered.title,
+              author: offered.author ?? null,
+              ...(offered.updated_at !== undefined ? { updated_at: offered.updated_at } : {}),
+              offered: true as const,
+            },
+          }
+        : src.selectedPr !== undefined
+          ? { selected: { number: src.selectedPr } }
+          : {}),
     ...(src.panePr !== undefined || src.paneFocused === true
       ? { pane: { pr: src.panePr, focused: src.paneFocused === true } }
       : {}),

@@ -184,6 +184,75 @@ describe("the signal, as a card", () => {
     expect(feedbackInbox([review, issue, receipt])).toEqual([issue]);
   });
 
+  // GitHub numbers issue comments, review comments and reviews in separate
+  // id spaces, so one number can name three objects on one PR. An episode
+  // that dropped the object type let one receipt archive all of them.
+  it("a top-level comment, a review body and an inline comment with one id are three episodes", () => {
+    const signal = (
+      scope: "review_comment" | "issue_comment" | "review",
+      ts: string,
+    ): MemoryEntry =>
+      memoryEntry(
+        memoryEntryFor(
+          {
+            kind: "feedback_comment",
+            pr: 5372,
+            comment_id: 77,
+            in_reply_to_id: scope === "review_comment" ? 76 : null,
+            author: "pmercier",
+            body: "[feedback] this is wrong",
+            scope,
+          },
+          "2026-08-25",
+        ),
+        ts,
+      );
+    const inline = signal("review_comment", "2026-08-25 09:00:00");
+    const top = signal("issue_comment", "2026-08-25 10:00:00");
+    const body = signal("review", "2026-08-25 11:00:00");
+    const all = [inline, top, body];
+    expect(feedbackPresentation(inline, all)!.episode).toBe("comment-77");
+    expect(feedbackPresentation(top, all)!.episode).toBe("issue-comment-77");
+    expect(feedbackPresentation(body, all)!.episode).toBe("review-body-77");
+    const receipt = (episode: string): MemoryEntry =>
+      memoryEntry(
+        `#feedback-action #feedback pr=5372 episode=${episode} action=landed acted=2026-08-25\nResult: noted.`,
+        "2026-08-25 12:00:00",
+      );
+    // Each receipt archives its own signal and no other.
+    expect(feedbackInbox([...all, receipt("comment-77")])).toEqual([body, top]);
+    expect(feedbackInbox([...all, receipt("issue-comment-77")])).toEqual([body, inline]);
+    expect(feedbackInbox([...all, receipt("review-body-77")])).toEqual([top, inline]);
+  });
+
+  // A memory read that answered only in part may have left a signal's
+  // disposition in the part that did not answer: its card cannot say
+  // UNPROCESSED, and the inbox cannot count it as such.
+  it("a partial read leaves a signal with no disposition found UNKNOWN, never UNPROCESSED", async () => {
+    expect(feedbackPresentation(raw, [raw], false)).toMatchObject({
+      status: "unknown",
+      processed: null,
+    });
+    // A disposition that WAS read still settles the card.
+    expect(feedbackPresentation(raw, [raw, adjudication], false)).toMatchObject({
+      status: "settled",
+      processed: true,
+    });
+    const half = memoryOf([raw]);
+    (half as unknown as { health: () => unknown }).health = () => ({
+      ok: true,
+      namespaces: [],
+      warning: "reviewer: no key file",
+    });
+    const rig = await loaded({ mem: half });
+    const screen = screenOf(rig);
+    expect(screen).not.toContain("UNPROCESSED");
+    expect(screen).toContain("? DISPOSITION UNKNOWN");
+    expect(screen).toContain("0+1? unprocessed");
+    expect(screen).toContain("2026-08-25 ? #5372");
+    rig.app.quit();
+  });
+
   it("RAW FEEDBACK is the comment's FULL text when the entry carries it — not the 280-character cut", async () => {
     const body = `[feedback] First line of the complaint.\nSECONDLINE says ${"why ".repeat(90)}and ends at TAILWORD.`;
     const full = memoryEntry(

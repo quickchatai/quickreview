@@ -375,8 +375,9 @@ describe("the always-zero metric is gone from the computation and from every sur
 
 function harness(
   tab: Tab = "memory",
+  over: Parameters<typeof learningRig>[0] = {},
 ): Rig & { sent: string[][]; type: (t: string) => void; running: Promise<void> } {
-  const rig = learningRig({ cols: 140, rows: 40 });
+  const rig = learningRig({ cols: 140, rows: 40, ...over });
   const sent: string[][] = [];
   const docker: DockerRunner = async (argv) => {
     if (argv.includes("send-keys")) sent.push(argv);
@@ -444,7 +445,12 @@ describe("the six keys the awaiting panel registered now reach the companion col
   // test, gutting `down`/`up` in the digest key handler leaves the whole
   // suite green.
   it("j/k AND the arrows scroll the digest, and up clamps at the top", async () => {
-    const h = harness("digest");
+    // A document taller than the tab: ↓ stops at its last page (digesttab
+    // scrollMax), so a short one would leave nothing to scroll.
+    const lines = Array.from({ length: 80 }, (_, i) => `- line ${i + 1}`).join("\n");
+    const h = harness("digest", {
+      digestFetcher: { list: async () => ["2026-08-20.md"], read: async () => lines },
+    });
     await settle();
     expect(h.learning.store.digest.scroll).toBe(0);
     h.type("k"); // already at the top

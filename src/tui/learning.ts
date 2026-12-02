@@ -494,6 +494,7 @@ export class LearningStore {
     if (next < 0 || next >= files.length) return false;
     this.digest.back = next;
     this.digest.scroll = 0;
+    this.digest.scrollMax = undefined; // the other day's rows bound nothing here
     this.digest.content = undefined;
     this.digest.contentError = undefined;
     this.digestContentFile = undefined;

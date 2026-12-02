@@ -35,9 +35,11 @@ about *now* or is a supplement.
      file: `scope: "round"` means the file belongs to this round;
      `scope: "pr-current"` means it is **the PR's file as it stood at copy
      time** — see the caution below.
-   - `prompt.md` — the order the session was given. What it was asked is half
-     of why it answered as it did. **PR-current at copy time**, not
-     round-scoped.
+   - `prompt.md` — the order the session was given: the round order the
+     daemon dispatched, byte for byte. What it was asked is half of why it
+     answered as it did. **Round-scoped** (`scope: "round"`). A manifest from
+     an older copier lists it `scope: "pr-current"`: that copy is the
+     session's system prompt as it stood at copy time, not the round's order.
    - `session.jsonl` — the transcript. **The lens passes are in here**: they run
      as subagent children inside the PR's one session (the single-shepherd invariant —
      passes are leaves), so there is no separate per-pass artefact and never was. This is
@@ -49,12 +51,12 @@ about *now* or is a supplement.
    - `verdict.json` — what it decided, in the daemon's own vocabulary. The one
      genuinely **round-scoped** artefact, always copied.
 
-   **The pr-current caution.** Transcript, ledger and prompt are honest records
+   **The pr-current caution.** Transcript and ledger are honest records
    of a round only when the copy happened while that round was fresh — for a
    round that finished before the copier first saw the PR, today's files would
    have been someone else's evidence, so the copier **does not copy them at
    all**: the manifest lists those roles under `skipped_stale` and copies only
-   `verdict.json`. Never read a backfilled round's transcript as that round's
+   the round-scoped `prompt.md` and `verdict.json`. Never read a backfilled round's transcript as that round's
    transcript — if a role is in `skipped_stale`, that round's session record
    simply does not exist locally, and the account must say so.
 2. **`/reviewed-repo`** (read-only) — the reviewed source. Reach for it the
@@ -90,8 +92,8 @@ it is the difference between a reconstruction and a guess.
 - **A `manifest.json` with a non-empty `skipped_stale`** — a backfilled round:
   it finished before the copier first saw the PR, so the pr-current roles were
   deliberately not copied (they would have been TODAY's files wearing an old
-  round's name). Only the verdict is on record; say "no session record of
-  round k (backfilled)".
+  round's name). Only the round's order and verdict are on record; say "no
+  session record of round k (backfilled)".
 - **No `manifest.json` but files present** — a half-copy. Trust nothing in that
   dir; it will be redone on a later sweep.
 - **`truncated: true`** — you are reading the first 32 MiB of that artefact. For
