@@ -127,8 +127,10 @@ export function stalenessSimulation(
         hooks,
         log: () => {},
         onHeadPush: async (pr, head_sha) => {
+          // The stub's inject seam, handed over as the daemon's is: the
+          // recheck wakes through wakeOrHold (src/wakes.ts), never around it.
           await runRecheck(
-            { cfg, store, adapter, inject: (n, message) => hooks.inject(n, message) },
+            { cfg, store, adapter, inject: hooks.inject },
             { pr, trigger: "push", head_sha },
           );
         },
