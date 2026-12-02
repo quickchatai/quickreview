@@ -70,6 +70,27 @@ export function upheldLedgerHeads(store: StateStore, pr: number): string[] {
   ];
 }
 
+/** Whether a numbered round's stale ledger already names work done after that
+ * round: the PR's current head, or a head a recheck upheld since the round
+ * finished, other than the round's own. A recheck at an idle push rewrites
+ * the ledger without opening a round, so no later round row says so. */
+function namesNewerWork(
+  content: string | null,
+  store: StateStore,
+  pr: number,
+  roundNo: number,
+  roundHead: string,
+): boolean {
+  const round = store.roundsFor(pr).find((r) => r.round_no === roundNo);
+  const since = round ? (round.finished_at ?? round.started_at) : null;
+  const current = store.getPr(pr)?.head_sha;
+  const newer = [
+    ...(typeof current === "string" && current !== "" ? [current] : []),
+    ...store.recheckUpheldHeads(pr, since),
+  ].filter((head) => head.toLowerCase() !== roundHead.toLowerCase());
+  return newer.some((head) => classifyLedger(content, pr, head) === "fresh");
+}
+
 /** The re-nudge wake. Explicitly bookkeeping-only: the rewrite arrives
  * OUTSIDE a round, and the session must not mistake it for review work. */
 export function ledgerRewriteWake(pr: number, headSha: string): string {
@@ -104,8 +125,9 @@ export type LedgerCheckResult = "fresh" | "nudged" | "already_nudged" | "superse
  * The enforcement step. Fresh ⇒ nothing. Otherwise: logAnomaly("ledger_stale")
  * every time, plus at most ONE nudge per round (per head on the round-less
  * recheck path). A check that newer work has already overtaken — a later
- * round, or (round-less) a newer PR head — is "superseded": the anomaly is
- * still recorded, but no nudge.
+ * round, a ledger a recheck since rewrote at a newer head, or (round-less) a
+ * newer PR head — is "superseded": the anomaly is still recorded, but no
+ * nudge.
  * Read failures are treated as "missing" — enforcement, not
  * crash — and the caller additionally wraps this in its own safe().
  */
@@ -140,14 +162,18 @@ export async function enforceLedgerFreshness(
   // round may already have started (a fresh-head successor is promoted at
   // verdict time). That round owns the ledger now and has its own check; a
   // rewrite wake for THIS round would be held behind it and delivered after
-  // it, demanding the older head's header over the newer snapshot. A
-  // round-less (recheck) check is overtaken the same way once the PR's head
-  // has moved past the one it names. Keep the miss on record (the same quiet
-  // anomaly), nudge nothing.
+  // it, demanding the older head's header over the newer snapshot. Newer work
+  // is not always a round: a push at idle is a recheck, with no round row,
+  // and a ledger it already rewrote at its head (the PR's head now, or one a
+  // recheck upheld since this round) is overtaken the same way. A
+  // round-less (recheck) check is overtaken once the PR's head has moved
+  // past the one it names. Keep the miss on record (the same quiet anomaly),
+  // nudge nothing.
   const currentHead = store.getPr(pr)?.head_sha;
   const superseded =
     roundNo !== null
-      ? store.roundsFor(pr).some((r) => r.round_no > roundNo)
+      ? store.roundsFor(pr).some((r) => r.round_no > roundNo) ||
+        namesNewerWork(content, store, pr, roundNo, headSha)
       : typeof currentHead === "string" &&
         currentHead !== "" &&
         currentHead.toLowerCase() !== headSha.toLowerCase();
