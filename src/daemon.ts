@@ -10,6 +10,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { AnomalyWakePolicy } from "./anomalies.js";
+import { APP_SECRET_FILES } from "./secretfiles.js";
 import { CompanionInbox, type InboxWriter } from "./companioninbox.js";
 import { retryWithheldApproval, type CiAdapter, type WithheldRetryDeps } from "./ciretry.js";
 import {
@@ -374,7 +375,7 @@ export interface Daemon {
  * delivery, webhook.ts). `[github] auth = "user"` is always polling. */
 function readWebhookSecret(cfg: Config): string {
   if (!webhooksEnabled(cfg)) return "";
-  return readFileSync(join(cfg.github.secrets_dir, "webhook_secret"), "utf8").trim();
+  return readFileSync(join(cfg.github.secrets_dir, APP_SECRET_FILES.webhookSecret), "utf8").trim();
 }
 
 /** The real adapter: credential (`[github] auth`) → mutation gate (dry-run

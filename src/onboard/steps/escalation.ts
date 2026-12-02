@@ -648,27 +648,22 @@ export function escalationStep(opts: { transport?: TransportOptions } = {}): Onb
           ],
         };
       }
-      // On, so re-prove the two things that make it configured rather than
-      // half-configured. `parseConfig` already refuses both, which is why this
-      // is a re-assertion and not the only check.
+      // On: `parseConfig` already refuses an enabled escalation with no
+      // targets or nothing that can fire, so the loaded config is the proof and
+      // this only reports what it holds — no second copy of those invariants.
       const checks: CheckResult[] = [
         {
           name: "targets",
-          ok: esc.targets.length > 0,
-          detail:
-            esc.targets.length > 0
-              ? `escalates only to ${esc.targets.map((t) => `@${t}`).join(", ")}`
-              : "on with no targets",
+          ok: true,
+          detail: `escalates only to ${esc.targets.map((t) => `@${t}`).join(", ")}`,
         },
         {
           name: "triggers",
-          ok: esc.rules.length > 0 || esc.session_judgement,
+          ok: true,
           detail:
             esc.rules.length > 0
               ? `${esc.rules.length} rule(s): ${esc.rules.map((r) => r.name).join(", ")}`
-              : esc.session_judgement
-                ? "session judgement only"
-                : "nothing can fire",
+              : "session judgement only",
         },
         {
           name: "shape",

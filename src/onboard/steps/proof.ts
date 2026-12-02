@@ -122,6 +122,26 @@ export interface ObservedRound {
   started_at: string;
 }
 
+/** Ask the daemon (`qcr why <pr> --json`) for its own record of a PR's rounds.
+ * Shared by the proof step and go-live's re-verification. */
+export async function observeRound(
+  transport: StackTransport,
+  pr: number,
+): Promise<{ obs: RoundObservation | null; detail: string }> {
+  const r = await transport.exec(["node", "dist/src/cli.js", "why", String(pr), "--json"]);
+  if (r.code !== 0) {
+    return {
+      obs: null,
+      detail:
+        (r.stderr || r.stdout).trim() || `\`qcr why\` in the daemon container exited ${r.code}`,
+    };
+  }
+  const obs = parseWhy(r.stdout);
+  return obs
+    ? { obs, detail: "" }
+    : { obs: null, detail: `\`qcr why\` did not answer JSON: ${r.stdout.slice(0, 200)}` };
+}
+
 /** A merits verdict on a completed round, shared with go-live admission. */
 export function completedRound(
   round: ObservedRound | undefined,
@@ -535,23 +555,7 @@ export function proofRoundStep(opts: ProofStepOptions = {}): OnboardingStep {
     ctx.adapters.log?.(`${PROOF_STEP_ID}: ${line}`);
   }
 
-  async function observe(
-    transport: StackTransport,
-    pr: number,
-  ): Promise<{ obs: RoundObservation | null; detail: string }> {
-    const r = await transport.exec(["node", "dist/src/cli.js", "why", String(pr), "--json"]);
-    if (r.code !== 0) {
-      return {
-        obs: null,
-        detail:
-          (r.stderr || r.stdout).trim() || `\`qcr why\` in the daemon container exited ${r.code}`,
-      };
-    }
-    const obs = parseWhy(r.stdout);
-    return obs
-      ? { obs, detail: "" }
-      : { obs: null, detail: `\`qcr why\` did not answer JSON: ${r.stdout.slice(0, 200)}` };
-  }
+  const observe = observeRound;
 
   /** Send `review-now` for `pr` and wait for the daemon's receipt. `refused`
    * means the daemon read the command and said no (its reason is the answer);
