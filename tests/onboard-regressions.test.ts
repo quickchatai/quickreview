@@ -482,6 +482,24 @@ describe("onboarding regression seams", () => {
       stream.run.mock.calls.some((call) => (call as unknown[])[1]?.toString().includes("1.2.0")),
     ).toBe(false);
   });
+  // A run interrupted after the config write loses its step data, so the retry's
+  // edit is a no-op: the owed delivery has to survive on disk.
+  //
+  // MUTATION: drop the markConfigDeliveryOwed call before writeAtomic in
+  // escalation.ts (or the marker check in deliverConfigChange) - this fails.
+  it("keeps an escalation delivery owed across a run whose step data was lost", async () => {
+    const input = { enable: "yes", targets: "alice", why: "owns schema", paths: "db/**" };
+    const c1 = ctx();
+    c1.input = input;
+    const failing = { run: vi.fn(async () => ({ code: 1, stdout: "", stderr: "restart failed" })) };
+    await escalationStep({ transport: { stream: failing } }).run(c1);
+    const c2 = ctx();
+    c2.input = input; // fresh data: the first run's report never reached the store
+    const ok = { run: vi.fn(async () => ({ code: 0, stdout: "", stderr: "" })) };
+    const retry = await escalationStep({ transport: { stream: ok } }).run(c2);
+    expect(ok.run).toHaveBeenCalledOnce();
+    expect(retry.data?.restart_owed).toBe(false);
+  });
   it("delivers changed escalation config and keeps a failed restart owed", async () => {
     const c = ctx();
     c.input = { enable: "yes", targets: "alice", why: "owns schema", paths: "db/**" };
