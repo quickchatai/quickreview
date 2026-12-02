@@ -487,7 +487,7 @@ describe("notices and staging", () => {
     mkdirSync(injectDir, { recursive: true });
     const item = bot.list()[0]!;
     // Another puller holding the old shared staging name must not block this one.
-    mkdirSync(join(injectDir, `.${inboxInjectName(item)}.tmp`));
+    mkdirSync(join(injectDir, `.${inboxInjectName(item, "UTC")}.tmp`));
     const res = await pullCompanionInbox(deps(localRunner().ssh));
     expect(res.error).toBeUndefined();
     expect(res.delivered).toHaveLength(1);
