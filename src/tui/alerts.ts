@@ -38,7 +38,9 @@ import {
   type RouteRecord,
 } from "../ipc/routereport.js";
 import { curationNeedsAttention } from "../learner/status.js";
+import type { InboxItem } from "../companioninbox.js";
 import {
+  MEMORY_WAKE,
   memoryStatusLine,
   refusedCredentialEffects,
   refusedCredentials,
@@ -540,6 +542,10 @@ function nameStamp(iso: string): string {
 
 // ---- a model credential the daemon saw refused → the same alert pipeline ----
 
+/** The cause a refused model credential is filed under — by the bridge below,
+ * and by the inbox's copy of the same incident (`bridgedAnomalyCause`). */
+const PI_AUTH_CAUSE = "pi-auth-expired";
+
 export interface PiAuthAlertMemory {
   /** `last_at` of the snapshot flag the last written file covered. */
   lastWritten: string;
@@ -563,10 +569,10 @@ export function maybeWritePiAuthAlert(
   if (mem.lastWritten === flag.last_at) return undefined;
   // Stale flags (e.g. a TUI opening hours later) are history, not an alert.
   if (now().getTime() - new Date(flag.last_at).getTime() > AUTH_FLAG_FRESH_MS) return undefined;
-  const name = `${now().toISOString().replace(/[:.]/g, "-")}-pi-auth-expired.json`;
+  const name = `${now().toISOString().replace(/[:.]/g, "-")}-${PI_AUTH_CAUSE}.json`;
   publishAlert(alertsDir, name, {
     tier: "alert",
-    cause: "pi-auth-expired",
+    cause: PI_AUTH_CAUSE,
     pr: null,
     title: "model credential refused",
     // The anomaly's own sentence; a flag that names no provider guesses none.
@@ -578,6 +584,10 @@ export function maybeWritePiAuthAlert(
 }
 
 // ---- reviewer memory unusable → the same alert pipeline ---------------------
+
+/** The causes a memory outage is filed under, likewise. */
+const MEMORY_AUTH_CAUSE = "memory-auth-failed";
+const MEMORY_DOWN_CAUSE = "memory-down";
 
 export interface MemoryAlertMemory {
   /** `<state>@<since>` of the transition the last written file covered. */
@@ -612,7 +622,8 @@ export function maybeWriteMemoryAlert(
   const key = `${memory.state}@${memory.since}`;
   if (mem.lastWritten === key) return undefined;
   const auth = memory.state === "auth_failed";
-  const name = `${now().toISOString().replace(/[:.]/g, "-")}-memory-${auth ? "auth-failed" : "down"}.json`;
+  const cause = auth ? MEMORY_AUTH_CAUSE : MEMORY_DOWN_CAUSE;
+  const name = `${now().toISOString().replace(/[:.]/g, "-")}-${cause}.json`;
   // A refused credential costs what that credential is used for (the wake's
   // own words); a block that names none cannot say what is lost.
   const effects = auth ? refusedCredentialEffects(refusedCredentials(memory.credentials)) : [];
@@ -623,7 +634,7 @@ export function maybeWriteMemoryAlert(
       : "the block names no refused credential, so what is lost is unknown";
   publishAlert(alertsDir, name, {
     tier: "alert",
-    cause: auth ? "memory-auth-failed" : "memory-down",
+    cause,
     pr: null,
     title: auth ? "reviewer memory: a key is refused" : "reviewer memory: down",
     body: `${memoryStatusLine(memory, now())} — ${cost} (the TUI board shows it; qcr status has the detail).`,
@@ -634,6 +645,10 @@ export function maybeWriteMemoryAlert(
 }
 
 // ---- the day's curation did not reach memory → the same pipeline ----------
+
+/** The causes a curation failure is filed under, likewise. */
+const CURATION_MISSING_CAUSE = "eod-curation-missing";
+const LESSONS_NOT_PERSISTED_CAUSE = "eod-lessons-not-persisted";
 
 export interface CurationAlertMemory {
   /** `<state>@<day>` the last written file covered. */
@@ -666,10 +681,11 @@ export function maybeWriteCurationAlert(
   const key = `${c.state}@${c.day ?? "?"}`;
   if (mem.lastWritten === key) return undefined;
   const missing = c.state === "missing";
-  const name = `${now().toISOString().replace(/[:.]/g, "-")}-eod-${missing ? "curation-missing" : "lessons-not-persisted"}.json`;
+  const cause = missing ? CURATION_MISSING_CAUSE : LESSONS_NOT_PERSISTED_CAUSE;
+  const name = `${now().toISOString().replace(/[:.]/g, "-")}-${cause}.json`;
   publishAlert(alertsDir, name, {
     tier: "alert",
-    cause: missing ? "eod-curation-missing" : "eod-lessons-not-persisted",
+    cause,
     pr: null,
     title: missing
       ? `EOD curation missing for ${c.day ?? "?"}`
@@ -685,11 +701,10 @@ export function maybeWriteCurationAlert(
 
 // ---- a PR parked by the worker crash-loop breaker → the same alert pipeline ----
 
-/** The cause a worker park is filed under — by the bridge below, and by the
- * inbox pull's copy of the same incident (`bridgedAnomalyCause`). */
-export const WORKER_PARK_CAUSE = "worker-crash-loop";
+/** The cause a worker park is filed under, likewise. */
+const WORKER_PARK_CAUSE = "worker-crash-loop";
 /** The cause a worker-failures drain is filed under, likewise. */
-export const WORKER_DRAIN_CAUSE = "worker-failures-drain";
+const WORKER_DRAIN_CAUSE = "worker-failures-drain";
 
 export interface WorkerCrashAlertMemory {
   /** `<pr>@<parked_at>` of every park a file was already written for. */
@@ -762,9 +777,8 @@ export function maybeWriteWorkerCrashAlerts(
 
 // ---- reviews run on another model or credential → the same alert pipeline ----
 
-/** The cause a route change is filed under — by the bridge below, and by the
- * inbox pull's copy of the same change (`bridgedAnomalyCause`). */
-export const MODEL_ROUTE_CAUSE = "model-route-changed";
+/** The cause a route change is filed under, likewise. */
+const MODEL_ROUTE_CAUSE = "model-route-changed";
 
 export interface ModelRouteAlertMemory {
   /** The route the last fresh snapshot carried; undefined until one did. */
@@ -817,19 +831,47 @@ export function maybeWriteModelRouteAlert(
 // ---- the inbox's copy of an incident a bridge above also reports ----------
 
 /**
- * The cause an anomaly item from the companion inbox is filed under when a
- * snapshot bridge above reports the same incident: the daemon raises the
- * anomaly into the inbox the TUI pulls AND carries the fact in status.json, so
- * both copies land in the alerts dir. Under the bridge's cause the later copy
- * folds into the cooldown instead of notifying again. Read from the item's
- * header line, `ANOMALY (<kind>)` and ` — PR #<n>` for a PR's, which both
- * kinds' items open with (the anomaly wake's generic text in
- * src/anomalies.ts, and the breaker's own in src/workerbreaker.ts).
- * Undefined for any other line: that item keeps its own cause.
+ * Anomaly kind → the cause the status.json bridge above files the same
+ * incident under. The daemon raises the anomaly into the companion inbox the
+ * TUI pulls AND carries the fact in status.json, so both copies land in the
+ * alerts dir; under one cause the later copy folds into the cooldown instead
+ * of notifying again. The PR tells a worker park (one PR) from the drain (none).
  */
-export function bridgedAnomalyCause(header: string): string | undefined {
-  const m = /^ANOMALY \(([a-z_]+)\)( — PR #\d+)?/.exec(header);
-  if (m?.[1] === "worker_crash_loop") return m[2] ? WORKER_PARK_CAUSE : WORKER_DRAIN_CAUSE;
-  if (m?.[1] === "model_route_changed") return MODEL_ROUTE_CAUSE;
-  return undefined;
+const BRIDGED_CAUSES: ReadonlyMap<string, (pr: number | null) => string> = new Map<
+  string,
+  (pr: number | null) => string
+>([
+  ["pi_auth_expired", () => PI_AUTH_CAUSE],
+  [MEMORY_WAKE.auth, () => MEMORY_AUTH_CAUSE],
+  [MEMORY_WAKE.down, () => MEMORY_DOWN_CAUSE],
+  ["eod_curation_missing", () => CURATION_MISSING_CAUSE],
+  ["eod_lessons_not_persisted", () => LESSONS_NOT_PERSISTED_CAUSE],
+  ["worker_crash_loop", (pr) => (pr === null ? WORKER_DRAIN_CAUSE : WORKER_PARK_CAUSE)],
+  ["model_route_changed", () => MODEL_ROUTE_CAUSE],
+]);
+
+/** An older daemon's item names no anomaly: its generic wake text opens
+ * `ANOMALY (<kind>)`, then ` — PR #<n>` for a PR's. Legacy input, accepted
+ * for as long as such a daemon may run. */
+const LEGACY_ANOMALY_HEADER = /^ANOMALY \(([a-z_]+)\)(?: — PR #(\d+))?/;
+
+/**
+ * The cause an inbox item's alert is filed under when a bridge above reports
+ * the same incident, from the anomaly the item names; an item that names none
+ * (an older daemon's) is read by its `ANOMALY (<kind>)` header line. Undefined
+ * for anything else: that item keeps its own cause.
+ */
+export function bridgedAnomalyCause(
+  item: Pick<InboxItem, "class" | "text" | "anomaly">,
+): string | undefined {
+  if (item.anomaly) return BRIDGED_CAUSES.get(item.anomaly.kind)?.(item.anomaly.pr);
+  if (item.class !== "anomaly") return undefined;
+  const header =
+    item.text
+      .split("\n")
+      .find((l) => l.trim() !== "")
+      ?.trim() ?? "";
+  const m = LEGACY_ANOMALY_HEADER.exec(header);
+  if (!m?.[1]) return undefined;
+  return BRIDGED_CAUSES.get(m[1])?.(m[2] === undefined ? null : Number(m[2]));
 }

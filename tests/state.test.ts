@@ -1,15 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import Database from "better-sqlite3";
-import {
-  chmodSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  readdirSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -22,16 +13,9 @@ import {
   type RoundRow,
   type StatusSnapshot,
 } from "../src/state.js";
-import { AnomalyWakePolicy } from "../src/anomalies.js";
-import { CompanionInbox } from "../src/companioninbox.js";
 import { routeChangeText, type RouteReport } from "../src/ipc/routereport.js";
-import {
-  AlertConsumer,
-  AlertPolicy,
-  maybeWriteModelRouteAlert,
-  type ModelRouteAlertMemory,
-} from "../src/tui/alerts.js";
-import { inboxAlert, inboxAlertName } from "../src/tui/inboxpull.js";
+import { maybeWriteModelRouteAlert, type ModelRouteAlertMemory } from "../src/tui/alerts.js";
+import { desktopPopups, pullInboxAlerts, wireWakePath } from "./helpers/inbox-alerts.js";
 import { HEAVY_TIMEOUT_MS } from "./helpers/suite-timeouts.js";
 
 const T0 = new Date("2026-08-13T09:00:00.000Z");
@@ -914,35 +898,25 @@ describe("the model route workers report", () => {
       expect(alerts()).toEqual([name]);
     });
 
-    // The daemon tells of a change twice: a `model_route_changed` anomaly in
-    // the companion inbox the TUI pulls into the alerts dir, and status.json
+    // The daemon tells of a change twice: the `model_route_changed` anomaly's
+    // wake in the companion inbox, which names the anomaly, and status.json
     // `model_route`. Filed under one cause, the second copy folds into the
-    // cooldown. MUTATION: give the inbox's copy its own `inbox:<id>` cause — red.
+    // cooldown. MUTATION: drop `model_route_changed` from BRIDGED_CAUSES
+    // (src/tui/alerts.ts) — red.
     it("the inbox's copy of a change folds into this one: one desktop notification", () => {
-      const bot = new CompanionInbox({ root: join(dir, "bot") });
-      const wakes = new AnomalyWakePolicy({ writeInbox: bot.writer() });
-      store.setAnomalySink((signal) => wakes.onAnomaly(signal));
+      const wake = wireWakePath(store, join(dir, "bot"));
       const alertsDir = join(dir, "alerts");
-      mkdirSync(alertsDir, { recursive: true });
       const m = mem();
       const route = () => buildStatusSnapshot(store, true, undefined, now).model_route;
       store.recordModelRoute(A, from(1));
       expect(maybeWriteModelRouteAlert(alertsDir, route(), true, m, now)).toBeUndefined();
       store.recordModelRoute({ ...A, credential_origin: "env-key" }, from(2));
       expect(maybeWriteModelRouteAlert(alertsDir, route(), true, m, now)).toBeDefined();
-      const items = bot.list();
-      expect(items).toHaveLength(1);
-      writeFileSync(
-        join(alertsDir, inboxAlertName(items[0]!)),
-        JSON.stringify(inboxAlert(items[0]!)),
-      );
-      const notified: string[] = [];
-      new AlertConsumer(alertsDir, new AlertPolicy(20, now), {
-        notice: () => {},
-        badge: () => {},
-        notify: (title) => notified.push(title),
-      }).scanOnce();
-      expect(notified).toHaveLength(1);
+      expect(pullInboxAlerts(wake.inbox, alertsDir).map((i) => i.anomaly)).toEqual([
+        { kind: "model_route_changed", pr: null },
+      ]);
+      expect(desktopPopups(alertsDir)).toHaveLength(1);
+      wake.stop();
     });
 
     // MUTATION: remember an unknown block as the last route (set `mem.last`

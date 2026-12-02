@@ -31,16 +31,32 @@ import { join } from "node:path";
 export const INBOX_CLASSES = ["anomaly", "heartbeat", "login", "eod"] as const;
 export type InboxClass = (typeof INBOX_CLASSES)[number];
 
+/** The anomaly an item is the wake of: its kind (src/anomalies.ts) and the PR
+ * it names. Machine-read: the TUI files the item's alert under the cause the
+ * same incident's status.json bridge uses, so one incident notifies once. */
+export interface InboxAnomaly {
+  kind: string;
+  pr: number | null;
+}
+
 export interface InboxItem {
   id: string;
   class: InboxClass;
   text: string;
   /** ISO-8601, the instant the item was first written. */
   created_at: string;
+  /** Present on an anomaly's wake; absent on every other item and on an item
+   * an older daemon wrote. */
+  anomaly?: InboxAnomaly;
 }
 
-/** The producers' view: write one item. Resolves once it is on disk. */
-export type InboxWriter = (message: string, cls: InboxClass) => Promise<void>;
+/** The producers' view: write one item, an anomaly's wake carrying its
+ * `anomaly`. Resolves once it is on disk. */
+export type InboxWriter = (
+  message: string,
+  cls: InboxClass,
+  anomaly?: InboxAnomaly,
+) => Promise<void>;
 
 /** Pending items kept at most; the daemon's own volume of alerts is far below. */
 export const INBOX_MAX_ITEMS = 200;
@@ -101,12 +117,26 @@ export function compareInboxItems(a: InboxItem, b: InboxItem): number {
       : 1;
 }
 
+function isInboxAnomaly(value: unknown): value is InboxAnomaly {
+  if (typeof value !== "object" || value === null) return false;
+  const v = value as Record<string, unknown>;
+  return (
+    typeof v.kind === "string" &&
+    /^[a-z][a-z0-9_]{0,63}$/.test(v.kind) &&
+    (v.pr === null || (typeof v.pr === "number" && Number.isInteger(v.pr)))
+  );
+}
+
 /** One item out of its file text (what the TUI's pull reads off the bot), or
- * null when it is not an item. The same check the bot's own reader applies. */
+ * null when it is not an item. The same check the bot's own reader applies.
+ * An `anomaly` that is not one is dropped: the item is still an item. */
 export function parseInboxItem(text: string): InboxItem | null {
   try {
     const parsed: unknown = JSON.parse(text);
-    return isItem(parsed) ? parsed : null;
+    if (!isItem(parsed)) return null;
+    if (parsed.anomaly === undefined || isInboxAnomaly(parsed.anomaly)) return parsed;
+    const { anomaly: _unreadable, ...item } = parsed;
+    return item;
   } catch {
     return null;
   }
@@ -137,8 +167,8 @@ export class CompanionInbox {
 
   /** The producers' seam: a function that writes one item of a class. */
   writer(): InboxWriter {
-    return async (message, cls) => {
-      this.add(cls, message);
+    return async (message, cls, anomaly) => {
+      this.add(cls, message, anomaly ? { anomaly } : {});
     };
   }
 
@@ -163,9 +193,14 @@ export class CompanionInbox {
    * Write one item. `opts.id` names it (a producer's natural key); without it
    * the id is a hash of class and text. An id already pending is NOT rewritten
    * — the existing item is returned, so a retried producer never doubles up.
-   * Throws only when the file cannot be written.
+   * `opts.anomaly` marks the item as that anomaly's wake. Throws only when the
+   * file cannot be written.
    */
-  add(cls: InboxClass, text: string, opts: { id?: string } = {}): InboxItem {
+  add(
+    cls: InboxClass,
+    text: string,
+    opts: { id?: string; anomaly?: InboxAnomaly } = {},
+  ): InboxItem {
     const id = opts.id ?? defaultId(cls, text);
     if (!ID_RE.test(id)) throw new Error(`companion inbox: invalid item id ${JSON.stringify(id)}`);
     const existing = this.read(id);
@@ -174,7 +209,13 @@ export class CompanionInbox {
       text.length > this.maxTextChars
         ? `${text.slice(0, this.maxTextChars)}\n\n[truncated: ${text.length - this.maxTextChars} more characters]`
         : text;
-    const item: InboxItem = { id, class: cls, text: body, created_at: this.now().toISOString() };
+    const item: InboxItem = {
+      id,
+      class: cls,
+      text: body,
+      created_at: this.now().toISOString(),
+      ...(opts.anomaly ? { anomaly: { kind: opts.anomaly.kind, pr: opts.anomaly.pr } } : {}),
+    };
     mkdirSync(this.dir, { recursive: true });
     const tmp = join(this.dir, `.${id}.${process.pid}.tmp`);
     writeFileSync(tmp, `${JSON.stringify(item)}\n`);

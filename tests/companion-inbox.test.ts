@@ -19,6 +19,7 @@ import {
   companionInboxDir,
   inboxClassForAnomaly,
   type InboxClass,
+  type InboxItem,
 } from "../src/companioninbox.js";
 import { startEodTimer } from "../src/eod.js";
 import { startEodPinWatch, type PinnedEntryView } from "../src/eodpinwatch.js";
@@ -184,6 +185,32 @@ describe("every source writes exactly one item", () => {
     await tick();
     expect(inbox.list().map((i) => [i.class, i.text])).toEqual([
       ["anomaly", "ANOMALY (malformed) — #42"],
+    ]);
+    policy.stop();
+    store.close();
+  });
+
+  // The item names the anomaly it is the wake of, kind and PR, on disk: the
+  // TUI files its alert by that, never by the wording. An item that is no
+  // anomaly's wake names none. MUTATION: write the item without `anomaly` in
+  // AnomalyWakePolicy.deliver — this fails.
+  it("an anomaly's item names its kind and PR; the EOD sweep and the heartbeat name none", async () => {
+    const { store, policy } = wireSink();
+    store.logAnomaly("malformed", 42, 1, "verdict file is malformed", "MALFORMED VERDICT — #42");
+    store.logAnomaly("pi_auth_expired", null, null, "refused", "MODEL CREDENTIAL REFUSED");
+    await inbox.eodWriter()("EOD sweep", "2026-10-19");
+    await inbox.heartbeatWriter()("HEARTBEAT", "2026-10-19");
+    await tick();
+    const onDisk = readdirSync(companionInboxDir(root))
+      .filter((f) => f.endsWith(".json"))
+      .map((f) => JSON.parse(readFileSync(join(companionInboxDir(root), f), "utf8")) as InboxItem)
+      .sort((a, b) => a.class.localeCompare(b.class))
+      .map((i) => [i.class, i.anomaly ?? null]);
+    expect(onDisk).toEqual([
+      ["anomaly", { kind: "malformed", pr: 42 }],
+      ["eod", null],
+      ["heartbeat", null],
+      ["login", { kind: "pi_auth_expired", pr: null }],
     ]);
     policy.stop();
     store.close();

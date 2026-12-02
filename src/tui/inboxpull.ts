@@ -88,10 +88,9 @@ export function inboxAlert(item: InboxItem): Record<string, unknown> {
   const title = (item.class === "eod" ? `${label} queued for the companion` : firstLine)
     .replace(/^\[[^\]]*\]\s*/, "")
     .trim();
-  const bridged = item.class === "anomaly" ? bridgedAnomalyCause(firstLine.trim()) : undefined;
   return {
     tier: ALERT_TIER[item.class],
-    cause: bridged ?? `inbox:${item.id}`,
+    cause: bridgedAnomalyCause(item) ?? `inbox:${item.id}`,
     pr: null,
     title: (title === "" ? label : title).slice(0, MAX_TITLE),
     body: item.class === "eod" ? "" : item.text.slice(0, 1500),

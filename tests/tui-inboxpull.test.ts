@@ -21,7 +21,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { pendingFiles } from "../extensions/inject-bridge.js";
-import { CompanionInbox, companionInboxDir } from "../src/companioninbox.js";
+import { CompanionInbox, companionInboxDir, parseInboxItem } from "../src/companioninbox.js";
 import type { TuiConfig } from "../src/config.js";
 import { AlertConsumer, AlertPolicy, parseAlert } from "../src/tui/alerts.js";
 import {
@@ -275,6 +275,38 @@ describe("the files an item becomes", () => {
     expect(inboxInjectText(item)).toBe(
       "[companion inbox · EOD sweep · eod-2026-10-19 · 2026-10-19T10:00:01.000Z]\n\nsweep\n",
     );
+  });
+
+  // An item that names its anomaly is filed by that alone: the header is
+  // read only on an item that names none (an older daemon's, pinned in
+  // tests/legacy-acceptance.test.ts). MUTATION: read the header when the item
+  // names an anomaly — this fails.
+  it("an item that names its anomaly files under that kind's bridge cause, never its header's", () => {
+    const named = (kind: string, pr: number | null, text = "MEMORY DOWN — no answer") =>
+      bot.add("anomaly", text, { anomaly: { kind, pr } });
+    expect(inboxAlert(named("memory_down", null))["cause"]).toBe("memory-down");
+    expect(inboxAlert(named("worker_crash_loop", 9, "x"))["cause"]).toBe("worker-crash-loop");
+    expect(inboxAlert(named("worker_crash_loop", null, "y"))["cause"]).toBe(
+      "worker-failures-drain",
+    );
+    const other = named("malformed", 42, "ANOMALY (worker_crash_loop) — PR #42");
+    expect(inboxAlert(other)["cause"]).toBe(`inbox:${other.id}`);
+    // A kind no bridge reports, whatever it is called, keeps the item's own cause.
+    const odd = named("constructor", null, "z");
+    expect(inboxAlert(odd)["cause"]).toBe(`inbox:${odd.id}`);
+  });
+
+  it("an `anomaly` that is not one is dropped on read; the item is still an item", () => {
+    const text = JSON.stringify({
+      id: "anomaly-0123456789abcdef",
+      class: "anomaly",
+      text: "ANOMALY (worker_crash_loop) — PR #9",
+      created_at: "2026-10-19T10:00:00.000Z",
+      anomaly: { kind: 7, pr: "9" },
+    });
+    const item = parseInboxItem(text)!;
+    expect(item).not.toHaveProperty("anomaly");
+    expect(inboxAlert(item)["cause"]).toBe("worker-crash-loop"); // the header, as for an older item
   });
 
   it("an alert's title fits the status line", () => {

@@ -15,14 +15,12 @@ import Database from "better-sqlite3";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { AnomalyWakePolicy } from "../src/anomalies.js";
-import { CompanionInbox } from "../src/companioninbox.js";
 import { StateStore, buildStatusSnapshot } from "../src/state.js";
 import { AlertConsumer, AlertPolicy, maybeWriteWorkerCrashAlerts } from "../src/tui/alerts.js";
-import { inboxAlert, inboxAlertName } from "../src/tui/inboxpull.js";
 import { stripAnsi } from "../src/tui/paint.js";
 import { topBar, type BoardView } from "../src/tui/board.js";
 import { WorkerBreaker } from "../src/workerbreaker.js";
+import { desktopPopups, pullInboxAlerts, wireWakePath } from "./helpers/inbox-alerts.js";
 import { DEFAULT_WORKER_LOG_LIMITS, rotateWorkerLogs, workerLogPath } from "../src/workerlog.js";
 
 let dir: string;
@@ -382,16 +380,14 @@ describe("the TUI alert", () => {
     ).toHaveLength(1);
   });
 
-  // The daemon tells of a park twice: a `worker_crash_loop` anomaly in the
-  // companion inbox the TUI pulls into the alerts dir, and the snapshot this
-  // bridge reads. Filed under one cause, the second copy folds into the
-  // cooldown — one desktop notification per park, and one per drain.
-  // MUTATION: give the inbox's copy its own `inbox:<id>` cause — red.
+  // The daemon tells of a park twice: the `worker_crash_loop` anomaly's wake
+  // in the companion inbox, which names the anomaly and its PR, and the
+  // snapshot this bridge reads. Filed under one cause, the second copy folds
+  // into the cooldown — one desktop notification per park, and one per drain.
+  // MUTATION: drop `worker_crash_loop` from BRIDGED_CAUSES (src/tui/alerts.ts) — red.
   it("a park and a drain reach the desktop once, though the inbox and the snapshot both report them", () => {
     const store = new StateStore(":memory:");
-    const bot = new CompanionInbox({ root: join(dir, "bot") });
-    const wakes = new AnomalyWakePolicy({ writeInbox: bot.writer() });
-    store.setAnomalySink((signal) => wakes.onAnomaly(signal));
+    const wake = wireWakePath(store, join(dir, "bot"));
     for (const n of [7, 8, 9]) upsert(store, n);
     const b = new WorkerBreaker(store);
     b.failure(9, "c1", "the provider refused");
@@ -399,22 +395,16 @@ describe("the TUI alert", () => {
     b.failure(7, "c3", "x");
     expect(b.failure(8, "c4", "x").drained).toBe(true);
     const alerts = join(dir, "alerts");
-    mkdirSync(alerts, { recursive: true });
-    const items = bot.list();
-    expect(items).toHaveLength(2);
-    for (const item of items)
-      writeFileSync(join(alerts, inboxAlertName(item)), JSON.stringify(inboxAlert(item)));
+    expect(pullInboxAlerts(wake.inbox, alerts).map((i) => i.anomaly)).toEqual([
+      { kind: "worker_crash_loop", pr: 9 },
+      { kind: "worker_crash_loop", pr: null },
+    ]);
     const snapshot = buildStatusSnapshot(store, true);
     expect(
       maybeWriteWorkerCrashAlerts(alerts, snapshot, true, { written: new Set() }),
     ).toHaveLength(2);
-    const notified: string[] = [];
-    new AlertConsumer(alerts, new AlertPolicy(20), {
-      notice: () => {},
-      badge: () => {},
-      notify: (title) => notified.push(title),
-    }).scanOnce();
-    expect(notified).toHaveLength(2);
+    expect(desktopPopups(alerts)).toHaveLength(2);
+    wake.stop();
   });
 
   it("the board shows the drain's cause", () => {

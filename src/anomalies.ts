@@ -20,7 +20,12 @@ import {
   zonedParts,
   zoneDateString,
 } from "./eod.js";
-import { inboxClassForAnomaly, type InboxClass, type InboxWriter } from "./companioninbox.js";
+import {
+  inboxClassForAnomaly,
+  type InboxAnomaly,
+  type InboxClass,
+  type InboxWriter,
+} from "./companioninbox.js";
 import type { AnomalyRecord } from "./state.js";
 
 export type AnomalySeverity = "wake" | "quiet";
@@ -345,7 +350,10 @@ export class AnomalyWakePolicy {
     }
     const chain = {};
     this.chains.set(key, chain);
-    this.deliver(key, message, inboxClassForAnomaly(signal.kind), 0, chain);
+    // The item carries the kind and PR it is the wake of: the TUI files its
+    // alert under the cause its status.json bridge gives the same incident.
+    const anomaly: InboxAnomaly = { kind: signal.kind, pr: signal.pr };
+    this.deliver(key, message, inboxClassForAnomaly(signal.kind), anomaly, 0, chain);
   }
 
   /** Disarm every pending retry (daemon shutdown). */
@@ -365,6 +373,7 @@ export class AnomalyWakePolicy {
     key: string,
     message: string,
     cls: InboxClass,
+    anomaly: InboxAnomaly,
     attempt: number,
     chain: { retry?: unknown },
   ): void {
@@ -373,7 +382,7 @@ export class AnomalyWakePolicy {
     this.lastInject.set(key, stampMs);
     let sent: Promise<void>;
     try {
-      sent = this.deps.writeInbox(message, cls);
+      sent = this.deps.writeInbox(message, cls, anomaly);
     } catch (err) {
       sent = Promise.reject(err instanceof Error ? err : new Error(String(err)));
     }
@@ -398,7 +407,7 @@ export class AnomalyWakePolicy {
           this.retries.delete(handle);
           delete chain.retry;
           if (this.stopped || this.chains.get(key) !== chain || this.lastInject.has(key)) return;
-          this.deliver(key, message, cls, attempt + 1, chain);
+          this.deliver(key, message, cls, anomaly, attempt + 1, chain);
         }, wait);
         chain.retry = handle;
         this.retries.add(handle);
