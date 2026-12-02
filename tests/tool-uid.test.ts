@@ -112,11 +112,20 @@ describe("where setpriv is looked for", () => {
 describe("toolIsolation and the switches", () => {
   it("is setpriv to the tool uid with no capability and no way to gain one", () => {
     expect(setprivSwitches({ uid: "65534", gid: "1000" })).toEqual(SWITCHES);
-    expect(toolIsolation("pi", ["-p"], SPLIT)).toEqual({
-      bin: "setpriv",
+    expect(toolIsolation("pi", ["-p"], SPLIT, (p) => p === "/usr/bin/setpriv")).toEqual({
+      bin: "/usr/bin/setpriv",
       argv: [...SWITCHES, "--", "pi", "-p"],
       isolated: true,
     });
+  });
+
+  it("runs setpriv by a system dir's absolute path, never by name through the PATH", () => {
+    // MUTATION: put bin: "setpriv" back in toolIsolation — this fails
+    const planted = { ...SPLIT, PATH: "/tmp/planted:/usr/bin" };
+    expect(toolIsolation("pi", [], planted, (p) => p === "/sbin/setpriv")).toMatchObject({
+      bin: "/sbin/setpriv",
+    });
+    expect(toolIsolation("pi", [], planted, () => false)).toHaveProperty("refused");
   });
 });
 
@@ -316,6 +325,31 @@ describe("the SDK bash tool as the tool uid", () => {
       ),
     ).rejects.toThrow("timeout");
     expect(() => statSync(mark)).toThrow();
+  });
+
+  it.skipIf(process.getuid?.() === 0)(
+    "names a working directory it cannot enter as inaccessible, not as missing",
+    async () => {
+      const locked = join(dir, "locked");
+      mkdirSync(join(locked, "in"), { recursive: true });
+      chmodSync(locked, 0o000);
+      try {
+        await expect(
+          ops().exec("true", join(locked, "in"), { onData: () => {}, env }),
+        ).rejects.toThrow(/not accessible \(EACCES\)/);
+      } finally {
+        chmodSync(locked, 0o755);
+      }
+    },
+  );
+
+  it("does not start a command cancelled while its working directory was checked", async () => {
+    // MUTATION: drop the abort recheck after access(cwd) in shellOperations — this fails
+    const ac = new AbortController();
+    const p = ops().exec("true", dir, { onData: () => {}, env, signal: ac.signal });
+    ac.abort();
+    await expect(p).rejects.toThrow("aborted");
+    expect(() => readFileSync(log, "utf8")).toThrow();
   });
 
   it("refuses a missing working directory and a bad timeout", async () => {
