@@ -3115,8 +3115,9 @@ function cachePairs(c: Changed): CachePair[] {
     for (const rl of removed)
       pairing: for (const al of added) {
         if (seen.has(al.line)) continue;
-        const was = rl.text.slice(0, LINE_MAX);
-        const now = al.text.slice(0, LINE_MAX);
+        // The code view: a commented-out call or read is no replacement.
+        const was = (c.base?.lines[rl.line - 1]?.code ?? rl.text).slice(0, LINE_MAX);
+        const now = (c.head?.lines[al.line - 1]?.code ?? al.text).slice(0, LINE_MAX);
         for (const { token, at } of tokensOf(was)) {
           if (
             was.charCodeAt(at + token.length) !== 40 &&
@@ -3459,7 +3460,7 @@ function writerCompanions(
         return sub === null || s === null || s === sub;
       });
       const local = others.filter((o) => o.path === path);
-      const key = `${unitCount(local) >= FILE_PEERS ? path : ""}\0${sub ?? ""}\0${strict ? "strict" : ""}`;
+      const key = `${unitCount(local) >= FILE_PEERS ? path : ""}\0${sub === null ? "\x01unknown" : `=${sub}`}\0${strict ? "strict" : ""}`;
       let known = rowsBy.get(key);
       if (!known) {
         const tree = key.startsWith("\0");
