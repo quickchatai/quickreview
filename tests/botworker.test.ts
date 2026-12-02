@@ -429,7 +429,7 @@ describe("a round at birth", () => {
   // A read of a post script names it and succeeds; the post client says the
   // daemon took a post only when one ran.
   // MUTATION: report posted for any successful command that names a post
-  // script (drop the postHandedOver test in RoundWatch) — the reads below
+  // script (drop the postLanded test in RoundWatch) — the reads below
   // report posts nobody made, and this fails.
   it("a command that only reads a post script posts nothing, and none is reported", async () => {
     const { code } = await round(
@@ -452,7 +452,7 @@ describe("a round at birth", () => {
 
   // The client's last line for a post the daemon only recorded in dry-run is
   // not the hand-over line (src/ipc/postshim.ts; post-shim.test.ts pins it).
-  // MUTATION: count a post on any `<script>: ` last line in postHandedOver — the
+  // MUTATION: count a post on any `<script>: ` last line in postLanded — the
   // dry-run record below is reported as a post, and this fails.
   it("a post the daemon only recorded in dry-run is no post, and none is reported", async () => {
     const { code, spec } = await round(
@@ -463,6 +463,24 @@ describe("a round at birth", () => {
     expect(code).toBe(EXIT.ok);
     expect(spec.env["QCR_TEST_POST_STATUS"]).toBe("dryrun");
     // the client ran and the daemon had it: in dry-run
+    expect(world.posts()).toHaveLength(1);
+    expect(daemon.kinds()).not.toContain("posted");
+    expect(daemon.of("done")[0]!.body).toMatchObject({ posted: 0 });
+  });
+
+  // A post the daemon took over but has not landed (deferred, in flight, or
+  // a receipt already recorded) ends with the hand-over line, not the one the
+  // client prints for a post that reached GitHub (protocol.ts POST_LANDED).
+  // MUTATION: count a post on POST_HANDED_OVER too in RoundWatch — the
+  // hand-over below is reported as a post, and this fails.
+  it("a post the daemon only took over is no landed post, and none is reported", async () => {
+    const { code, spec } = await round(
+      "ROUND ORDER for PR 7\n",
+      script([bash(`scripts/post-review.sh 7 COMMENT ${world.dir}/body.md`), say("round done")]),
+      { env: { ...world.spec("probe", "x").env, QCR_TEST_POST_STATUS: "handed" } },
+    );
+    expect(code).toBe(EXIT.ok);
+    expect(spec.env["QCR_TEST_POST_STATUS"]).toBe("handed");
     expect(world.posts()).toHaveLength(1);
     expect(daemon.kinds()).not.toContain("posted");
     expect(daemon.of("done")[0]!.body).toMatchObject({ posted: 0 });

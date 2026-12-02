@@ -16,11 +16,13 @@
 //
 // Exit code 0: the daemon posted, recorded the post in dry-run, found it
 // already confirmed, took the delivery over (deferred), or another attempt in
-// the daemon owns the round's posting right now (in flight). Every exit 0
-// but a dry-run record ends with `<script>: handed to the daemon` (protocol.ts
-// POST_HANDED_OVER), the line the worker counts a post by; a dry-run record
-// ends with `<script>: recorded by the daemon in dry-run, not posted`
-// (POST_DRY_RUN), which counts as none. A keyed round's
+// the daemon owns the round's posting right now (in flight). A post the
+// daemon sent to GitHub now ends with `<script>: posted by the daemon`
+// (protocol.ts POST_LANDED), the one line the worker counts a post by; one it
+// has and did not land on this call ends with `<script>: handed to the
+// daemon` (POST_HANDED_OVER), and a dry-run record with `<script>: recorded
+// by the daemon in dry-run, not posted` (POST_DRY_RUN): both count as none.
+// A keyed round's
 // review or approval this client stopped waiting for is in flight too: the
 // daemon goes on and records its outcome under the round's receipt, so the
 // session is told not to post again. An UNKEYED post (no round: an answer
@@ -29,7 +31,7 @@
 // daemon's typed refusal and exits 1.
 import { resolve } from "node:path";
 import { connectFromEnv, type IpcEnv } from "./client.js";
-import { IpcError, POST_DRY_RUN, POST_HANDED_OVER } from "./protocol.js";
+import { IpcError, POST_DRY_RUN, POST_HANDED_OVER, POST_LANDED } from "./protocol.js";
 
 const KINDS = {
   review: {
@@ -83,6 +85,12 @@ export const POST_TIMEOUT_MS = 100_000;
 /** What a review or an approval answers when this client stopped waiting. */
 const IN_FLIGHT =
   "a posting for this round is in flight in the daemon; do NOT post again — finish the round normally (verdict file as decided)";
+
+/** The line a post the daemon answered ends with, by its status. */
+function lastLine(status: string | undefined): string {
+  if (status === "posted") return POST_LANDED;
+  return status === "dryrun" ? POST_DRY_RUN : POST_HANDED_OVER;
+}
 
 /** The round identity a keyed round's host carries in env. */
 function roundClaims(env: IpcEnv): Record<string, unknown> {
@@ -173,8 +181,10 @@ export async function runPostShim(
     try {
       const out = await client.request<Outcome>(k.op, body, { pr });
       for (const line of Array.isArray(out?.lines) ? out.lines : []) io.stdout(`${String(line)}\n`);
-      // A dry-run record sent nothing to GitHub: the worker must not count it.
-      io.stdout(`${k.prefix}: ${out?.status === "dryrun" ? POST_DRY_RUN : POST_HANDED_OVER}\n`);
+      // Only a post sent to GitHub on this call is one the worker counts: a
+      // dry-run record sent nothing, and a confirmed, deferred or in-flight
+      // post is the daemon's, landed earlier or not yet.
+      io.stdout(`${k.prefix}: ${lastLine(out?.status)}\n`);
       return 0;
     } catch (e) {
       // The request reached the daemon and no answer came in time: the post

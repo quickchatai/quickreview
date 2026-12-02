@@ -19,10 +19,17 @@ export const IPC_VERSION = `${IPC_PROTOCOL_MAJOR}.${IPC_PROTOCOL_MINOR}`;
 export const GH_READ_OP = "github.read";
 
 /** What the post shim (postshim.ts) prints last, alone on its line after its
- * script's name (`post-review: handed to the daemon`), on an exit 0 for a post
- * the daemon has (posted, found confirmed, taken over, or in flight). The
- * worker counts a post from it (src/botworker.ts), never from a command that
- * only names a post script, as `cat` would. */
+ * script's name (`post-review: posted by the daemon`), on an exit 0 for a post
+ * the daemon sent to GitHub in answer to this call. The worker counts a post
+ * from it alone (src/botworker.ts), never from a command that only names a
+ * post script, as `cat` would. */
+export const POST_LANDED = "posted by the daemon";
+
+/** What the post shim prints last instead, the same way
+ * (`post-review: handed to the daemon`), on an exit 0 for a post the daemon
+ * has but this call did not land: found already confirmed, taken over
+ * (deferred), or in flight. The session reads it as "do not post again"; the
+ * worker counts no post from it, since nothing reached GitHub on this call. */
 export const POST_HANDED_OVER = "handed to the daemon";
 
 /** What the post shim prints last instead, the same way, on an exit 0 for a
