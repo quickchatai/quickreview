@@ -4568,6 +4568,23 @@ export class StateStore {
     return new Set(rows.map((r) => r.id));
   }
 
+  /** How many posts the daemon's post ops landed for one command on `pr`: its
+   * `ipc_post` audit rows (src/postops.ts `audit`) whose outcome says the post
+   * is on GitHub. A dry-run record, a refusal or a failure is none. What a
+   * worker's own count stands for once the daemon that heard it is gone. */
+  commandPostsLanded(pr: number, commandId: string): number {
+    return (
+      this.db
+        .prepare(
+          `SELECT COUNT(*) AS n FROM events
+            WHERE kind = 'ipc_post' AND pr = ? AND json_valid(payload)
+              AND json_extract(payload, '$.command_id') = ?
+              AND json_extract(payload, '$.outcome') IN ('posted', 'posted-from-marker')`,
+        )
+        .get(pr, commandId) as { n: number }
+    ).n;
+  }
+
   /** Lowest round_no on a PR (null when it has no rounds) — the importer
    * numbers historical rounds *below* it so live numbering is never disturbed. */
   minRoundNo(pr: number): number | null {
@@ -4617,6 +4634,31 @@ export class StateStore {
       const update = this.db.prepare("UPDATE rounds SET round_no=? WHERE id=? AND backfilled=1");
       rows.forEach((row, i) => update.run(base + i, row.id));
     })();
+  }
+
+  /** The GitHub review ids of the imported (backfilled) rounds that have no
+   * trigger time: what a rerun may repair. */
+  untriggeredBackfilledReviewIds(): Set<number> {
+    const rows = this.db
+      .prepare(
+        "SELECT gh_review_id AS id FROM rounds WHERE backfilled = 1 AND gh_review_id IS NOT NULL AND trigger_ts IS NULL",
+      )
+      .all() as Array<{ id: number }>;
+    return new Set(rows.map((r) => r.id));
+  }
+
+  /** Give an imported round that has no trigger time the one a rerun found; its
+   * start is the trigger, as an import with one sets it. A trigger time already
+   * recorded is never overwritten. Returns whether the round changed. */
+  repairBackfilledTrigger(ghReviewId: number, triggerTs: string): boolean {
+    return (
+      this.db
+        .prepare(
+          `UPDATE rounds SET trigger_ts = @t, started_at = @t
+            WHERE gh_review_id = @id AND backfilled = 1 AND trigger_ts IS NULL`,
+        )
+        .run({ t: triggerTs, id: ghReviewId }).changes === 1
+    );
   }
 
   /** Insert one imported historical round. Returns false when the review was

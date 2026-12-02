@@ -7,11 +7,7 @@ import { join } from "node:path";
 import { runChecklist, type ChecklistDeps } from "./checklist.js";
 import { loadConfig, sandboxRoot, type Config } from "./config.js";
 import { dispatchOnce } from "./dispatch.js";
-import { ESCALATION_TAG } from "./escalation.js";
-import {
-  MIGRATION_COMMENT_CLOSING,
-  MIGRATION_COMMENT_HEADING,
-} from "@quickchatai/pi-quickreview/src/migrations.js";
+import { isMechanicalReviewBody } from "./mechanicalreview.js";
 import { zoneDateString } from "./eod.js";
 import type { GateResult } from "@quickchatai/pi-quickreview/src/gate.js";
 import type { GitHubAdapter, PrRef } from "./github.js";
@@ -317,21 +313,13 @@ export function liveWorkerSessions(runDir: string): string[] {
   return names;
 }
 
-/** The known mechanically authored COMMENT bodies carry no round verdict. */
-function mechanicalReviewBody(body: string): boolean {
-  return (
-    body.startsWith(`${ESCALATION_TAG} @`) ||
-    (body.startsWith(`${MIGRATION_COMMENT_HEADING}\n`) && body.includes(MIGRATION_COMMENT_CLOSING))
-  );
-}
-
 function oldReviewFetcher(adapter: GitHubAdapter, botLogin: string) {
   return async (pr: number): Promise<ReviewSnapshot | null> => {
     const reviews = (await adapter.listReviewsFull(pr)).filter(
       (r) =>
         r.user === botLogin &&
         ["APPROVED", "CHANGES_REQUESTED", "COMMENTED"].includes(r.state) &&
-        !(r.state === "COMMENTED" && mechanicalReviewBody(r.body)),
+        !(r.state === "COMMENTED" && isMechanicalReviewBody(r.body)),
     );
     const latest = reviews[reviews.length - 1];
     if (!latest) return null;

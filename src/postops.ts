@@ -437,6 +437,9 @@ class PostOps {
     return describeFailure(err);
   }
 
+  /** The daemon's record of every post op. Its `posted` and `posted-from-marker`
+   * outcomes are what a lost worker's posts are counted by
+   * (StateStore.commandPostsLanded). */
   private audit(ctx: RequestContext, op: string, outcome: string): void {
     this.d.store.logEvent("ipc_post", ctx.pr, {
       op,

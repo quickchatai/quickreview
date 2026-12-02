@@ -43,9 +43,11 @@ import {
   BOT_RETRY,
   EXIT,
   continuationText,
+  jsonlAnswered,
   jsonlHasMarker,
   parseWorkerArgs,
   runBotWorker,
+  wakeContinuationText,
   wakeMarker,
   workerRoute,
   type WorkerDeps,
@@ -448,6 +450,24 @@ describe("a round at birth", () => {
     expect(world.posts()).toEqual([]);
   });
 
+  // The client's last line for a post the daemon only recorded in dry-run is
+  // not the hand-over line (src/ipc/postshim.ts; post-shim.test.ts pins it).
+  // MUTATION: count a post on any `<script>: ` last line in postHandedOver — the
+  // dry-run record below is reported as a post, and this fails.
+  it("a post the daemon only recorded in dry-run is no post, and none is reported", async () => {
+    const { code, spec } = await round(
+      "ROUND ORDER for PR 7\n",
+      script([bash(`scripts/post-review.sh 7 COMMENT ${world.dir}/body.md`), say("round done")]),
+      { env: { ...world.spec("probe", "x").env, QCR_TEST_POST_STATUS: "dryrun" } },
+    );
+    expect(code).toBe(EXIT.ok);
+    expect(spec.env["QCR_TEST_POST_STATUS"]).toBe("dryrun");
+    // the client ran and the daemon had it: in dry-run
+    expect(world.posts()).toHaveLength(1);
+    expect(daemon.kinds()).not.toContain("posted");
+    expect(daemon.of("done")[0]!.body).toMatchObject({ posted: 0 });
+  });
+
   it("hands the model's bash the post shims' IPC names, and nothing of a GitHub token", async () => {
     const { code } = await round(
       "ORDER\n",
@@ -706,6 +726,84 @@ describe("held wakes", () => {
     expect(after).toBe(taken);
   });
 
+  // MUTATION: ack a batch whose marker is in the JSONL without checking
+  // jsonlAnswered (the old `if (!hasMarker) deliver; ack`) — the reply the dead
+  // worker never finished is acked unanswered, and this fails.
+  it("a batch an earlier worker delivered and died before the reply was finished is continued, then acked", async () => {
+    // Round one takes w1 and the daemon goes away while the model answers it.
+    daemon.wakes.push([{ id: "w1", message: "AUTHOR REPLY one\n" }]);
+    const dies: Step = async () => {
+      await daemon.stop();
+      await new Promise((r) => setTimeout(r, 200));
+      return fauxAssistantMessage("never read");
+    };
+    const first = await round("ORDER ONE\n", script([say("one"), dies]), {}, "cmd-a");
+    expect(first.code).toBe(EXIT.lost);
+    expect(daemon.acked).toEqual([]);
+    const file = newestSessionFile(world.sessionDir)!;
+    expect(jsonlHasMarker(file, wakeMarker("w1"))).toBe(true);
+    expect(jsonlAnswered(file, wakeMarker("w1"))).toBe(false);
+
+    // The next worker is handed w1 again: it is not sent twice, it is finished.
+    await daemon.start();
+    daemon.wakes.push([{ id: "w1", message: "AUTHOR REPLY one\n" }]);
+    const again = await round(
+      "ORDER TWO\n",
+      script([say("two"), say("the reply to the author, finished")]),
+      {},
+      "cmd-b",
+    );
+    expect(again.code).toBe(EXIT.ok);
+    expect(daemon.acked).toEqual(["w1"]);
+    const text = readFileSync(file, "utf8");
+    expect(text.split("AUTHOR REPLY one").length - 1).toBe(1);
+    const at = (needle: string): number => text.indexOf(needle);
+    const told = wakeContinuationText(wakeMarker("w1")).split("\n")[0]!;
+    expect(at("ORDER TWO")).toBeLessThan(at(told));
+    expect(at(told)).toBeLessThan(at("the reply to the author, finished"));
+    expect(jsonlAnswered(file, wakeMarker("w1"))).toBe(true);
+  });
+
+  it("a reply is finished only by an assistant message that ends the turn, before any other message", () => {
+    const mark = wakeMarker("w9");
+    const user = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
+    const said = (stopReason: string) => ({
+      role: "assistant",
+      content: [{ type: "text", text: "x" }],
+      stopReason,
+    });
+    const file = join(world.dir, "answered.jsonl");
+    const write = (...messages: object[]): string => {
+      writeFileSync(
+        file,
+        [{ type: "session", id: "s" }, ...messages.map((message) => ({ type: "message", message }))]
+          .map((e) => JSON.stringify(e))
+          .join("\n") + "\n",
+      );
+      return file;
+    };
+    // tool calls on the way, then a closing answer
+    expect(jsonlAnswered(write(user(`hi ${mark}`), said("toolUse"), said("stop")), mark)).toBe(
+      true,
+    );
+    // received, and the turn ended in an error or an abort, or not at all
+    expect(jsonlAnswered(write(user(`hi ${mark}`), said("error")), mark)).toBe(false);
+    expect(jsonlAnswered(write(user(`hi ${mark}`), said("aborted")), mark)).toBe(false);
+    expect(jsonlAnswered(write(user(`hi ${mark}`), said("toolUse")), mark)).toBe(false);
+    // the next message's answer is not this one's
+    expect(jsonlAnswered(write(user(`hi ${mark}`), user("ORDER"), said("stop")), mark)).toBe(false);
+    // a later continuation under the same mark is what counts
+    expect(
+      jsonlAnswered(write(user(`hi ${mark}`), said("stop"), user(`finish ${mark}`)), mark),
+    ).toBe(false);
+    // an answered message stays answered past later turns
+    expect(
+      jsonlAnswered(write(user(`hi ${mark}`), said("stop"), user("ORDER"), said("stop")), mark),
+    ).toBe(true);
+    expect(jsonlAnswered(write(user("no mark"), said("stop")), mark)).toBe(false);
+    expect(jsonlAnswered(join(world.dir, "missing.jsonl"), mark)).toBe(false);
+  });
+
   it("a daemon that drops while wakes.take is in flight is a lost daemon, not a failed turn", async () => {
     daemon.onTake = async () => {
       // stop() hangs up every connection before it returns, so the reply that follows
@@ -722,6 +820,61 @@ describe("held wakes", () => {
     const { code } = await round("ORDER\n", script([say("ok")]));
     expect(code).toBe(EXIT.ok);
     expect(daemon.acked).toEqual([]);
+  });
+});
+
+describe("a wake outside a round", () => {
+  // MUTATION: append engineLensSection to a command with no round (drop the
+  // `round_no === null` branch in runBotWorker) — the wake is told to launch the
+  // planned rows of round 0's task directory, and this fails.
+  it("is sent as the message alone: no lens section and no wave for a round that does not exist", async () => {
+    expect((await round("ORDER ONE\n", script([say("one")]), {}, "cmd-r1")).code).toBe(EXIT.ok);
+    // Even a task directory where round 0's would be starts nothing.
+    writeTasks(world, 0, ["pass-a"]);
+    const { code, id, spec } = await round(
+      "AUTHOR REPLY on the lock order\n",
+      script([say("answered the author")]),
+      { round_no: null, planned_wave: true },
+      "cmd-w",
+    );
+    expect(code).toBe(EXIT.ok);
+    expect(daemon.progress("wave_started")).toEqual([]);
+    const text = readFileSync(newestSessionFile(world.sessionDir)!, "utf8");
+    const wake = text.slice(text.indexOf("AUTHOR REPLY on the lock order"));
+    expect(wake).not.toContain("ENGINE LENS ROUTE");
+    expect(wake).not.toContain("lens_wave");
+    expect(wake).not.toContain("round-0-passes");
+    expect(wake).toContain(sessionCommandMarker(id, spec.payload_sha256));
+    expect(wake).toContain("answered the author");
+  });
+
+  // MUTATION: continue a command with no round with continuationText — the wake
+  // is told a round order stopped and to relaunch its lenses, and this fails.
+  it("a wake whose worker died is continued as a wake, never as a round", async () => {
+    expect((await round("ORDER ONE\n", script([say("one")]), {}, "cmd-r1")).code).toBe(EXIT.ok);
+    const dies: Step = async () => {
+      await daemon.stop();
+      await new Promise((r) => setTimeout(r, 200));
+      return fauxAssistantMessage("never read");
+    };
+    const first = await round(
+      "AUTHOR REPLY on the lock order\n",
+      script([dies]),
+      { round_no: null },
+      "cmd-w",
+    );
+    expect(first.code).toBe(EXIT.lost);
+    await daemon.start();
+    daemon.events.length = 0;
+    daemon.command(first.spec);
+    dispatching(faux, script([say("answered the author")]));
+    expect(await work("cmd-w")).toBe(EXIT.ok);
+    expect(daemon.of("ready")[0]!.body).toMatchObject({ resumed: true, continued: true });
+    const text = readFileSync(newestSessionFile(world.sessionDir)!, "utf8");
+    const marker = sessionCommandMarker("cmd-w", first.spec.payload_sha256);
+    expect(text).toContain(wakeContinuationText(marker).split("\n")[0]!);
+    expect(text).not.toContain(continuationText(marker).split("\n")[0]!);
+    expect(text.split("AUTHOR REPLY on the lock order").length - 1).toBe(1);
   });
 });
 
@@ -1446,6 +1599,37 @@ describe("steer, follow-up and abort reach the running session", () => {
       turns: 2,
     });
     expect(daemon.kinds().indexOf("compacted")).toBeLessThan(daemon.kinds().indexOf("done"));
+  });
+
+  // MUTATION: settle only `live.stats().last` in settleControls — the first
+  // follow-up's failed turn hides behind the second's success, the round exits
+  // 0, and this fails.
+  it("a follow-up whose turn failed fails the round, even when a later follow-up's turn succeeded", async () => {
+    const first = held("run done");
+    const broken: Step = fauxAssistantMessage([], {
+      stopReason: "error",
+      errorMessage: "invalid request: unknown parameter",
+    });
+    const running = round(
+      "ORDER\n",
+      script([first.step, broken, say("migration checked")]),
+      {},
+      "cmd-ff",
+    );
+    await until(() => daemon.of("accepted").length > 0, "the turn to start");
+    daemon.control("cmd-ff", "follow_up", { id: "c1", text: "check the lock order" });
+    daemon.control("cmd-ff", "follow_up", { id: "c2", text: "also check the migration" });
+    await until(() => daemon.controlAcks.length === 2, "the follow-ups' acks");
+    expect(daemon.controlAcks.map((a) => a.ack)).toEqual(["queued", "queued"]);
+    first.release();
+
+    const { code } = await running;
+    expect(code).toBe(EXIT.failed);
+    expect(String(daemon.of("failed")[0]!.body["reason"])).toMatch(/^the operator's message: /);
+    expect(daemon.of("done")).toEqual([]);
+    // both ran: the later one did succeed
+    const text = readFileSync(newestSessionFile(world.sessionDir)!, "utf8");
+    expect(text).toContain("migration checked");
   });
 
   it("an abort settles as aborted: acked handled, the exit is the aborted one, nothing is posted or compacted", async () => {

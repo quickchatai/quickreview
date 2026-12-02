@@ -398,7 +398,10 @@ export interface WorkerSettled {
   signal: NodeJS.Signals | null;
   /** The body of the worker's `done` event, when it sent one. */
   report: Record<string, unknown> | undefined;
-  posted: number;
+  /** The posts the worker made: the ones it reported, or, for a worker a
+   * restart lost, the ones the daemon's post ops landed for the command. Null
+   * when that record could not be read. */
+  posted: number | null;
   verdict_written: boolean;
   /** An answer worker's mark from the operator's message; false for any other. */
   may_post: boolean;
@@ -1317,6 +1320,15 @@ export class WorkerSupervisor {
   private tellLostAnswer(row: SessionCommandRow, reason: string): void {
     if (row.kind !== "answer" || !this.deps.settled) return;
     const payload = verifiedPayload(row, "the command's payload");
+    // The count the lost worker heard died with the daemon that heard it; the
+    // post ops' own record of what landed for the command did not.
+    let posted: number | null;
+    try {
+      posted = this.deps.store.commandPostsLanded(row.pr, row.id);
+    } catch (e) {
+      this.log(`worker ${row.id}: its posts could not be counted: ${String(e)}`);
+      posted = null;
+    }
     try {
       this.deps.settled({
         command_id: row.id,
@@ -1329,7 +1341,7 @@ export class WorkerSupervisor {
         code: null,
         signal: null,
         report: undefined,
-        posted: 0,
+        posted,
         verdict_written: false,
         may_post: payload.ok && operatorMayPost(payload.payload.toString("utf8")),
       });

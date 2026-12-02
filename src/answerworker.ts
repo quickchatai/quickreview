@@ -90,9 +90,14 @@ export interface AnswerResult {
   /** Why there is no reply, when there is none. */
   error?: string;
   may_post: boolean;
-  /** Posts the worker made (through the one gate). */
-  posted: number;
+  /** Posts the worker made (through the one gate); null when they could not be
+   * counted (a worker a restart lost, from a record that could not be read). */
+  posted: number | null;
   est_usd: number | null;
+  /** Whether `est_usd` is the worker's closing report. False when the worker
+   * ended before it closed one: the figure is then what it had reported so far,
+   * a lower bound and never the answer's whole spend. */
+  est_usd_final: boolean;
   finished_at: string;
 }
 
@@ -211,9 +216,13 @@ export class AnswerHost {
    * commands are not this module's. */
   onSettled = (s: WorkerSettled): void => {
     if (s.kind !== "answer") return;
-    const reply = typeof s.report?.["reply"] === "string" ? s.report["reply"] : undefined;
+    // A reply with no visible text is no reply: the operator would read an empty
+    // answer as one the model gave.
+    const said = s.report?.["reply"];
+    const reply = typeof said === "string" && said.trim() !== "" ? said : undefined;
     const ok = s.outcome === "acked" && reply !== undefined;
     const row = this.deps.store.getSessionCommand(s.command_id);
+    const estUsd = row?.est_usd ?? null;
     const result: AnswerResult = {
       command_id: s.command_id,
       pr: s.pr,
@@ -230,7 +239,8 @@ export class AnswerHost {
           }),
       may_post: s.may_post,
       posted: s.posted,
-      est_usd: row?.est_usd ?? null,
+      est_usd: estUsd,
+      est_usd_final: estUsd !== null && row?.usage_final === 1,
       finished_at: this.now().toISOString(),
     };
     const file = answerResultFile(this.deps.root, s.command_id);

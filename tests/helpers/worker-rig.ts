@@ -23,7 +23,12 @@ import { CapabilityStore, socketPathOf } from "../../src/ipc/capability.js";
 import { CONTROL_ACK_OP, parseControlAck, type ControlAck } from "../../src/ipc/control.js";
 import { IpcClient } from "../../src/ipc/client.js";
 import { PermitBroker, permitOps } from "../../src/ipc/permits.js";
-import { POST_HANDED_OVER, type CommandState, type IpcEventKind } from "../../src/ipc/protocol.js";
+import {
+  POST_DRY_RUN,
+  POST_HANDED_OVER,
+  type CommandState,
+  type IpcEventKind,
+} from "../../src/ipc/protocol.js";
 import { IpcServer } from "../../src/ipc/server.js";
 import {
   WAKES_ACK_OP,
@@ -106,9 +111,11 @@ export function buildWorld(prefix = "botworker-"): World {
       "  argv: process.argv.slice(2), ipc: names, round: process.env.QCR_ROUND_NO ?? null, cap,",
       "}) + '\\n');",
       "console.log('recorded');",
-      "// The line the real client prints last on a post the daemon took (protocol.ts POST_HANDED_OVER).",
+      "// The line the real client prints last on a post the daemon took (protocol.ts POST_HANDED_OVER),",
+      "// or on one it only recorded in dry-run (POST_DRY_RUN) when the test says the daemon is dry.",
       "const script = { review: 'post-review', approval: 'approve-pr', reply: 'reply-thread' }[process.argv[2]];",
-      `console.log(script + ': ' + ${JSON.stringify(POST_HANDED_OVER)});`,
+      "const dry = process.env.QCR_TEST_POST_STATUS === 'dryrun';",
+      `console.log(script + ': ' + (dry ? ${JSON.stringify(POST_DRY_RUN)} : ${JSON.stringify(POST_HANDED_OVER)}));`,
       "",
     ].join("\n"),
   );

@@ -852,6 +852,36 @@ describe("[selfimprove] settlement and recovery keep their promises", () => {
   });
 });
 
+describe("[selfimprove] a lost answer's posts", () => {
+  // MUTATION: report `posted: 0` for a lost answer in tellLostAnswer again —
+  // the reply the daemon landed for the command reads as none, and this fails.
+  it("recovery tells the settled hook the posts the daemon landed for the command, not zero", async () => {
+    const r = await rig();
+    const row = r.sup.submit({ pr: 62, kind: "answer", round_no: null, payload: "hello" });
+    const other = r.sup.submit({ pr: 63, kind: "answer", round_no: null, payload: "hi" });
+    for (const c of [row, other])
+      r.store.claimSessionCommand(c.id, "tok", new Date().toISOString());
+    // The post ops' own audit (src/postops.ts): one reply landed for this
+    // command, one review was recorded in dry-run, one was refused, and another
+    // command posted on another PR.
+    const audit = (pr: number, command_id: string, op: string, outcome: string): void =>
+      r.store.logEvent("ipc_post", pr, { op, command_id, lease: "none", outcome });
+    audit(62, row.id, "post.reply", "posted");
+    audit(62, row.id, "post.review", "dryrun");
+    audit(62, row.id, "post.review", "blocked:head-moved");
+    audit(63, other.id, "post.reply", "posted");
+    const told: Array<{ command_id: string; posted: number | null }> = [];
+    const next = new WorkerSupervisor({
+      ...(r.sup["deps"] as ConstructorParameters<typeof WorkerSupervisor>[0]),
+      settled: (s) => told.push(s),
+    });
+    r.use(next);
+    await next.recover();
+    expect(told.find((t) => t.command_id === row.id)).toMatchObject({ posted: 1 });
+    expect(told.find((t) => t.command_id === other.id)).toMatchObject({ posted: 1 });
+  });
+});
+
 describe("what an exit means", () => {
   const base = {
     code: 0 as number | null,

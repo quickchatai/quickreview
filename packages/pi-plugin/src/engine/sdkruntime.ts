@@ -36,6 +36,7 @@ import {
   RuntimeUnsupportedError,
   type CompactOutcome,
   type Delivery,
+  type LateTurnOptions,
   type Runtime,
   type RuntimeSession,
   type SessionEvent,
@@ -149,19 +150,20 @@ class SdkSession implements RuntimeSession {
     return this.turn(text.trim(), options);
   }
 
-  async followUp(text: string, options?: TurnOptions): Promise<Delivery> {
+  async followUp(text: string, options?: LateTurnOptions): Promise<Delivery> {
     if (!this.prompted && !this.resumed) throw new Error("followUp before the first prompt");
     this.prompted = true;
     const run = this.turn(text, options);
     if (this.pending > 1) {
-      // A turn is in flight: this one runs behind it. Its result lands in stats().
+      // A turn is in flight: this one runs behind it, and `result` settles with it
+      // (a later turn replaces it as stats().last).
       run.catch(() => {});
-      return { status: "queued" };
+      return { status: "queued", result: run };
     }
     return { status: "handled", result: await run };
   }
 
-  async steer(text: string, options?: TurnOptions): Promise<Delivery> {
+  async steer(text: string, options?: LateTurnOptions): Promise<Delivery> {
     // Nothing running: there is no turn to steer, so the message starts one.
     if (this.pending === 0 || this.disposed) return this.followUp(text, options);
     await this.session.steer(text);
@@ -221,13 +223,15 @@ class SdkSession implements RuntimeSession {
     await new Promise<void>((resolve) => this.events.end(resolve));
   }
 
-  /** Queue one turn behind whatever is in flight. */
-  private turn(text: string, options: TurnOptions | undefined): Promise<TurnResult> {
+  /** Queue one turn behind whatever is in flight. Options given as a function
+   * are read when the turn starts, once everything ahead of it has settled. */
+  private turn(text: string, late: LateTurnOptions | undefined): Promise<TurnResult> {
     if (this.disposed) return Promise.reject(new Error("session disposed"));
     const spec = this.spec;
     this.pending++;
     const run = this.tail.then(async (): Promise<TurnResult> => {
       if (this.disposed) return { code: null, timedOut: false, streamError: "disposed" };
+      const options = typeof late === "function" ? late() : late;
       const r = await this.runTurn(
         text,
         options?.timeoutMs ?? spec.limits.timeoutMs,

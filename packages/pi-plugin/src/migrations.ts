@@ -434,11 +434,13 @@ export interface CollisionCommentInput {
   base_sha: string;
 }
 
-/** The collision comment's heading line; `cliops` recognises the comment by it. */
+/** The collision comment's heading line; the app recognises the comment by it
+ * (src/mechanicalreview.ts). */
 export const MIGRATION_COMMENT_HEADING =
   "### Migration numbering — renumber needed (mechanics, not a blocker)";
 
-/** The collision comment's closing sentence opener; `cliops` recognises the comment by it. */
+/** The collision comment's closing sentence opener; the app recognises the
+ * comment by it (src/mechanicalreview.ts). */
 export const MIGRATION_COMMENT_CLOSING = "This is posted as a comment on purpose:";
 
 /**

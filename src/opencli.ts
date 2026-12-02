@@ -22,6 +22,11 @@
 // (src/hostroute.ts prepareHostRun), so the open never rotates the login pi
 // itself holds, and with no GitHub token in its environment. Its env names the
 // dir the copy was taken from, which its lens hosts' file tools are fenced off.
+// The agent dir and pi's cwd sit beside the round, unless the round sits inside
+// a git checkout (a transcript kept in a project): pi would then load that
+// project's context files and work in its tree, so they go to the open's own
+// place instead. A context file above pi's cwd that pi loads anyway is named to
+// the operator. A failed preparation leaves neither dir behind.
 import { copyFileSync, existsSync, readdirSync, rmSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { FINDING_CLUSTERS_ENTRY, extensionFile } from "./coreext.js";
@@ -29,6 +34,7 @@ import { GIT_ISOLATION_ENV } from "./bench/exec.js";
 import { CONTEXT_PACK_FILE } from "@quickchatai/pi-quickreview/src/contextpack.js";
 import { GITHUB_TOKEN_ENVS } from "@quickchatai/pi-quickreview/src/envstrip.js";
 import { LOGIN_SOURCE_ENV } from "@quickchatai/pi-quickreview/src/engine/toolfence.js";
+import { enclosingCheckout } from "@quickchatai/pi-quickreview/src/reviewhost.js";
 import {
   hasSessions,
   lensAgentsOf,
@@ -163,11 +169,22 @@ export interface OpenDeps {
    * passes its pid), so two opens of one round never share or delete each
    * other's. Omitted: the plain names. */
   instance?: string;
-  /** Prepares the private agent dir and the cwd pi runs in; `cleanup` removes
-   * them (the login copy goes with the open). */
-  prepare: (o: { roundDir: string; copyRound: boolean; instance?: string }) => {
+  /** Where the scratch dirs go when the round sits inside a git checkout, so pi
+   * never starts in another project's tree (`openScratchDirs`). Omitted: beside
+   * the round, wherever it is. */
+  scratchAway?: string;
+  /** Prepares the private agent dir and the cwd pi runs in (`dirs`, from
+   * `openScratchDirs`); `cleanup` removes them (the login copy goes with the
+   * open). `strayContext` names the context files above the cwd pi loads too. */
+  prepare: (o: {
+    roundDir: string;
+    copyRound: boolean;
+    instance?: string;
+    dirs: { agentDir: string; cwd: string };
+  }) => {
     agentDir: string;
     cwd: string;
+    strayContext?: string[];
     cleanup: () => void;
   };
   /** `qcr open pr`: pulls the bot's session for a PR into a local run dir
@@ -274,14 +291,48 @@ function knownRuns(deps: OpenDeps, name?: string): string[] {
   return dirs.filter(isDir).sort((a, b) => mtime(b) - mtime(a));
 }
 
-/** The disposable agent dir and cwd an open uses inside `roundDir`; a tagged
- * pair belongs to one invocation. */
+/** The disposable agent dir and cwd an open uses: inside `roundDir`, or inside
+ * `away` when `roundDir` sits in a git checkout (pi started there would load
+ * that project's context files and work in its tree). A tagged pair belongs to
+ * one invocation. */
 export function openScratchDirs(
   roundDir: string,
   instance?: string,
+  away?: string,
 ): { agentDir: string; cwd: string } {
   const tag = instance === undefined ? "" : `-${instance}`;
-  return { agentDir: join(roundDir, `open-agent${tag}`), cwd: join(roundDir, `open-cwd${tag}`) };
+  const base = away !== undefined && enclosingCheckout(roundDir) !== null ? away : roundDir;
+  return { agentDir: join(base, `open-agent${tag}`), cwd: join(base, `open-cwd${tag}`) };
+}
+
+/**
+ * The terminal side's `prepare`: `host` makes the private agent dir (the login
+ * copy) and the cwd, and for a fork the round's ledger and context pack are
+ * copied into the cwd, so what the fork launches lands beside them. Nothing of
+ * a preparation that fails is left behind: the agent dir may already hold the
+ * login copy when a later step throws.
+ */
+export function prepareOpen(o: {
+  roundDir: string;
+  copyRound: boolean;
+  dirs: { agentDir: string; cwd: string };
+  host: (dirs: { agentDir: string; cwd: string }) => { strayContext: string[] };
+}): { agentDir: string; cwd: string; strayContext: string[]; cleanup: () => void } {
+  const { agentDir, cwd } = o.dirs;
+  const cleanup = (): void => {
+    rmSync(agentDir, { recursive: true, force: true });
+    rmSync(cwd, { recursive: true, force: true });
+  };
+  try {
+    const { strayContext } = o.host(o.dirs);
+    if (o.copyRound)
+      for (const f of ["ledger.md", CONTEXT_PACK_FILE])
+        if (existsSync(join(o.roundDir, f))) copyFileSync(join(o.roundDir, f), join(cwd, f));
+    return { agentDir, cwd, strayContext, cleanup };
+  } catch (e) {
+    cleanup();
+    throw e;
+  }
 }
 
 export type Found =
@@ -449,8 +500,9 @@ export async function runOpen(
   // sessions where they are; a fork (or a bare file) works on a copy.
   const inPlace = mode === "write" && meta !== null;
   const label = found.kind === "lens" ? `lens ${found.id}` : "the main session";
+  const dirs = openScratchDirs(found.roundDir, deps.instance, deps.scratchAway);
   if (print) {
-    const { agentDir, cwd: scratchCwd } = openScratchDirs(found.roundDir, deps.instance);
+    const { agentDir, cwd: scratchCwd } = dirs;
     const args = openArgv({ file: found.file, mode, extensions });
     const env = openEnv({
       base: {},
@@ -488,6 +540,7 @@ export async function runOpen(
       roundDir: found.roundDir,
       copyRound: !inPlace,
       ...(deps.instance !== undefined ? { instance: deps.instance } : {}),
+      dirs,
     });
   } catch (err) {
     const why = err instanceof Error ? err.message : String(err);
@@ -501,6 +554,11 @@ export async function runOpen(
           (mode === "write"
             ? "; what you type is appended to the session."
             : "; the finished session is not touched."),
+      );
+    // pi loads a context file above its cwd too: the operator is told which.
+    if (!json && host.strayContext !== undefined && host.strayContext.length > 0)
+      deps.out(
+        `note: pi also loads the context file${host.strayContext.length === 1 ? "" : "s"} above its directory: ${host.strayContext.join(", ")}`,
       );
     const env = openEnv({
       base: deps.env,
@@ -565,26 +623,28 @@ export async function cmdOpen(rest: string[], json: boolean): Promise<number> {
       });
     },
     instance: String(process.pid),
-    prepare: ({ roundDir, copyRound, instance }) => {
-      const cfg0 = loadConfig();
-      const { cfg } = contextFor(root, cfg0.review.profile);
-      const { agentDir, cwd } = openScratchDirs(roundDir, instance);
-      // An open lasts as long as someone looks: 30 minutes of login at least.
-      prepareHostRun({ root, srcAgentDir, agentDir, cwd, cfg, needMs: 30 * 60_000, checkouts: [] });
-      // A fork works on a copy of what the round's tools read from beside its
-      // ledger, so what it launches lands in a directory that goes with the open.
-      if (copyRound)
-        for (const f of ["ledger.md", CONTEXT_PACK_FILE])
-          if (existsSync(join(roundDir, f))) copyFileSync(join(roundDir, f), join(cwd, f));
-      return {
-        agentDir,
-        cwd,
-        cleanup: () => {
-          rmSync(agentDir, { recursive: true, force: true });
-          rmSync(cwd, { recursive: true, force: true });
+    // A round inside a git checkout opens from here instead (openScratchDirs).
+    scratchAway: join(home, "open"),
+    prepare: ({ roundDir, copyRound, dirs }) =>
+      prepareOpen({
+        roundDir,
+        copyRound,
+        dirs,
+        host: ({ agentDir, cwd }) => {
+          const cfg0 = loadConfig();
+          const { cfg } = contextFor(root, cfg0.review.profile);
+          // An open lasts as long as someone looks: 30 minutes of login at least.
+          return prepareHostRun({
+            root,
+            srcAgentDir,
+            agentDir,
+            cwd,
+            cfg,
+            needMs: 30 * 60_000,
+            checkouts: [],
+          });
         },
-      };
-    },
+      }),
     spawn: (cmd) =>
       new Promise<number>((resolveExit) => {
         const child = spawn(cmd.bin, cmd.args, { cwd: cmd.cwd, env: cmd.env, stdio: "inherit" });

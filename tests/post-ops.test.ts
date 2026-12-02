@@ -1139,6 +1139,8 @@ describe("post.reply", () => {
       { pr: PR },
     );
     expect(out.status).toBe("dryrun");
+    // a dry-run record is no post the command landed
+    expect(rig.store.commandPostsLanded(PR, "c-answer")).toBe(0);
     expect(dryrunRecords()).toEqual([
       expect.objectContaining({
         kind: "create_review_comment_reply",
@@ -1187,6 +1189,8 @@ describe("post.reply live", () => {
     // wrapper review (execboundary.ts isGatedReplyWrapper)
     expect(rig.store.isBotComment(9100, "review_comment")).toBe(true);
     expect(rig.store.botCommentIds(PR)).toContain(9100);
+    // the daemon's durable count of what the command landed (a lost worker's)
+    expect(rig.store.commandPostsLanded(PR, "c-answer")).toBe(1);
   });
 
   const reply = async () => {

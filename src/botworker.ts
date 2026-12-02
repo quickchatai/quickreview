@@ -49,8 +49,12 @@
 //   4. start the planned discovery wave (the engine, rule 9), then send the
 //      round order. A JSONL that already holds this command's marker means an
 //      earlier worker took the order: this worker continues instead of sending
-//      it again (marker idempotency, as the inject bridge's receipt works);
-//   5. deliver the wakes held while the round ran, in arrival order;
+//      it again (marker idempotency, as the inject bridge's receipt works). A
+//      wake outside a round (no round number) is sent as the message alone,
+//      with no wave and no lens section, and continued as a wake;
+//   5. deliver the wakes held while the round ran, in arrival order. One an
+//      earlier worker delivered is not sent again: it is acked once the
+//      session's reply to it is finished, and finished first when it is not;
 //   6. compact (ledger-pin pins the review ledger through pi's own compact());
 //   7. report usage and done, and exit.
 //
@@ -391,6 +395,17 @@ export function answerContinuationText(marker: string): string {
   ].join("\n");
 }
 
+/** What a worker tells the session when the message it continues is a wake: a
+ * held wake an earlier worker delivered and died answering, or a wake outside a
+ * round whose worker died. There is no round order and no lens wave to name. */
+export function wakeContinuationText(marker: string): string {
+  return [
+    `The worker that was delivering the message above that carries ${marker} stopped before your reply to it was finished; this conversation is intact. Finish that reply.`,
+    "",
+    "Before you repeat a step, check what is already done: a review or reply you posted stays posted (the post scripts tell you when it is). Never post the same thing twice.",
+  ].join("\n");
+}
+
 /** Does the session JSONL already hold `marker`? An unreadable file holds none. */
 export function jsonlHasMarker(file: string, marker: string): boolean {
   try {
@@ -400,11 +415,59 @@ export function jsonlHasMarker(file: string, marker: string): boolean {
   }
 }
 
+/** Did the session finish answering the user message that carries `marker`:
+ * after the LAST user message holding it, and before any other user message, an
+ * assistant message that ended its turn (not on a tool call, an error or an
+ * abort)? That the message is in the JSONL proves only that it was received. An
+ * unreadable file, or one without the marker, answered nothing; a reply a later
+ * message interrupted reads as unfinished, so it is finished again rather than
+ * lost. */
+export function jsonlAnswered(file: string, marker: string): boolean {
+  let lines: string[];
+  try {
+    lines = readFileSync(file, "utf8").split("\n");
+  } catch {
+    return false;
+  }
+  /** The marked message is the newest one asked, and no other has come since. */
+  let open = false;
+  let answered = false;
+  for (const line of lines) {
+    if (!line.includes('"message"')) continue;
+    let entry: {
+      type?: unknown;
+      message?: { role?: unknown; content?: unknown; stopReason?: unknown };
+    };
+    try {
+      entry = JSON.parse(line) as typeof entry;
+    } catch {
+      continue;
+    }
+    const m = entry.message;
+    if (entry.type !== "message" || typeof m !== "object" || m === null) continue;
+    if (m.role === "user") {
+      const marked = textOf(m.content).includes(marker);
+      if (marked) answered = false;
+      open = marked;
+    } else if (
+      open &&
+      m.role === "assistant" &&
+      typeof m.stopReason === "string" &&
+      !["toolUse", "error", "aborted"].includes(m.stopReason)
+    ) {
+      answered = true;
+      open = false;
+    }
+  }
+  return answered;
+}
+
 const POST_RE = /(?:^|[\s/;&|(])(post-review|approve-pr|reply-thread)\.sh(?:\s|$)/;
 
 /** Whether `output` holds the line the post shim prints last on a post the
  * daemon took, for the script `name` (protocol.ts POST_HANDED_OVER), alone on
- * its line: a read of the script or of the shim shows no such line. */
+ * its line: a read of the script or of the shim shows no such line, and a post
+ * the daemon only recorded in dry-run ends with another (POST_DRY_RUN). */
 function postHandedOver(name: string, output: string): boolean {
   return output.split("\n").some((l) => l.trim() === `${name}: ${POST_HANDED_OVER}`);
 }
@@ -819,29 +882,29 @@ export async function runBotWorker(args: WorkerArgs, deps: WorkerDeps): Promise<
         throw new Stop(EXIT.failed, `${what}: the turn failed${lastLineOf(spec.stderr_file)}`);
     };
     const deliver = async (text: string, what: string): Promise<void> => {
-      const d = await live.followUp(text, turnLimits());
+      // Read when the turn starts: queued behind an operator's turn, the message
+      // runs under what is left after it.
+      const d = await live.followUp(text, () => turnLimits());
       if (d.status === "queued") {
         // An operator's turn is in flight, and this message runs behind it: its
-        // result is the session's last once nothing is queued.
+        // result is its own turn's, never a later turn's that ran after it (the
+        // operator's turns are settled by settleControls).
         await controls.drain();
-        const last = live.stats().last;
-        if (last === null) throw new Stop(EXIT.failed, `${what}: the message was not run (queued)`);
-        settle(last, what);
+        const own = d.result !== undefined ? await d.result : null;
+        if (own === null) throw new Stop(EXIT.failed, `${what}: the message was not run (queued)`);
+        settle(own, what);
         return;
       }
       if (d.status !== "handled")
         throw new Stop(EXIT.failed, `${what}: the message was not run (${d.status})`);
       settle(d.result, what);
     };
-    // The turns an operator's control started: settled before the round goes on.
-    let controlsChecked = 0;
+    // The turns an operator's control started: settled before the round goes on,
+    // each of them, so a later one's success does not hide an earlier one's failure.
     const settleControls = async (close: boolean): Promise<void> => {
       await (close ? controls.drainAndClose() : controls.drain());
       checkpoint();
-      const taken = controls.counts.steer + controls.counts.follow_up;
-      const last = live.stats().last;
-      if (last !== null && taken > controlsChecked) settle(last, "the operator's message");
-      controlsChecked = taken;
+      for (const r of await controls.settledTurns()) settle(r, "the operator's message");
     };
 
     // The round's turn. The engine starts the planned wave first, so the lenses
@@ -860,9 +923,22 @@ export async function runBotWorker(args: WorkerArgs, deps: WorkerDeps): Promise<
         settle(await live.prompt(withMarker(message, marker), turnLimits()), "the answer");
       }
     } else {
+      // A wake outside a round (a command with no round) is a message, delivered
+      // as a held wake is: no lens section and no wave, for there is no round to
+      // plan one for.
+      const standaloneWake = spec.round_no === null;
       if (continuing) {
         report("progress", { stage: "continuing" });
-        await deliver(continuationText(marker), "the continuation");
+        await deliver(
+          standaloneWake ? wakeContinuationText(marker) : continuationText(marker),
+          "the continuation",
+        );
+      } else if (standaloneWake) {
+        report("progress", { stage: "wake_sent" });
+        settle(
+          await live.prompt(withMarker(verified.payload.toString("utf8"), marker), turnLimits()),
+          "the wake",
+        );
       } else {
         const planned = plannedWave(spec, env);
         if (planned.note) log(`botworker: ${planned.note}`);
@@ -914,9 +990,15 @@ export async function runBotWorker(args: WorkerArgs, deps: WorkerDeps): Promise<
         for (const batch of batches) {
           const mark = wakeMarker(batch.id);
           const file = live.sessionFile;
-          // A batch an earlier worker delivered and died before acking is acked, not sent again.
+          // A batch an earlier worker delivered and died before acking is not sent
+          // again. It is acked once the session's reply to it is finished: the
+          // marker in the JSONL proves only that the message was received, so a
+          // reply the dead worker left unfinished is finished first, under the
+          // same mark (the next worker looks after the newest one).
           if (!(file !== null && jsonlHasMarker(file, mark)))
             await deliver(withMarker(batch.message, mark), `wake ${batch.id}`);
+          else if (!jsonlAnswered(file, mark))
+            await deliver(withMarker(wakeContinuationText(mark), mark), `wake ${batch.id}`);
           await client.request(WAKES_ACK_OP, { id: batch.id });
           wakesDelivered++;
         }
@@ -945,8 +1027,11 @@ export async function runBotWorker(args: WorkerArgs, deps: WorkerDeps): Promise<
       ...(answering
         ? {
             // What the model said last, for the operator: the daemon writes it to the
-            // command's result file.
-            reply: (watch.replyText ?? "").slice(0, MAX_REPLY_CHARS),
+            // command's result file. A last message with no text is no reply, and
+            // none is sent (the daemon says the worker ended without one).
+            ...(watch.replyText !== undefined && watch.replyText.trim() !== ""
+              ? { reply: watch.replyText.slice(0, MAX_REPLY_CHARS) }
+              : {}),
             may_post: mayPost,
           }
         : {}),

@@ -155,15 +155,21 @@ export function ancestorContextFiles(dir: string): string[] {
   return hits;
 }
 
-/** The working tree `dir` stands in: its nearest ancestor with a `.git`. */
-function checkoutOf(dir: string): string {
+/** The git working tree `dir` sits in: its nearest ancestor (itself included)
+ * with a `.git`, or null when it sits in none. */
+export function enclosingCheckout(dir: string): string | null {
   let d = real(dir);
   for (;;) {
     if (existsSync(join(d, ".git"))) return d;
     const parent = dirname(d);
-    if (parent === d) return real(dir);
+    if (parent === d) return null;
     d = parent;
   }
+}
+
+/** The working tree `dir` stands in: its nearest ancestor with a `.git`. */
+function checkoutOf(dir: string): string {
+  return enclosingCheckout(dir) ?? real(dir);
 }
 
 /**
