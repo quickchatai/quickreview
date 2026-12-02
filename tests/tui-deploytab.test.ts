@@ -149,6 +149,16 @@ describe("deploy tab argv + parsing", () => {
       revision: "aaa1111",
       version: "1.0.0",
     });
+    // when the shipped config was staged: the instant re-tunes compare against,
+    // in the same spelling; a run that names none, or an unreadable one, has none
+    // MUTATION: drop the `config_at` read in parseUpdateStatus — this fails.
+    const staged = JSON.parse(RELEASE_REPORT);
+    staged.last_run.config_at = "20260814T115500Z";
+    expect(parseUpdateStatus(JSON.stringify(staged))?.configAt).toBe("2026-08-14T11:55:00Z");
+    staged.last_run.config_at = null;
+    expect(parseUpdateStatus(JSON.stringify(staged))).not.toHaveProperty("configAt");
+    staged.last_run.config_at = "soon";
+    expect(parseUpdateStatus(JSON.stringify(staged))).not.toHaveProperty("configAt");
     expect(parseUpdateStatus("not json")).toBeUndefined();
     expect(parseUpdateStatus('{"layout":"weird"}')).toBeUndefined();
     expect(parseUpdateStatus("[]")).toBeUndefined();

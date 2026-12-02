@@ -28,6 +28,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -363,11 +364,15 @@ function tarOf(
     "config.toml": "# NEW CONFIG\n",
     "profiles/p/profile.toml": "# new profile\n",
   },
-  opts: { symlinks?: Record<string, string>; absolute?: boolean } = {},
+  opts: { symlinks?: Record<string, string>; absolute?: boolean; mtime?: Date } = {},
 ): Buffer {
   const dir = mkdtempSync(join(tmpdir(), "qcr-tar-"));
   try {
     for (const [rel, body] of Object.entries(files)) write(join(dir, rel), body);
+    // deploy.sh stages the config home by copying it: every copy carries the
+    // instant it was made as its mtime, which the tar keeps
+    if (opts.mtime)
+      for (const rel of Object.keys(files)) utimesSync(join(dir, rel), opts.mtime, opts.mtime);
     for (const [rel, target] of Object.entries(opts.symlinks ?? {})) {
       mkdirSync(dirname(join(dir, rel)), { recursive: true });
       symlinkSync(target, join(dir, rel));
@@ -571,6 +576,65 @@ describe("qcr-update status", () => {
     };
     expect(after.last_run.result).toBe("ok");
     expect(after.last_run.version).toBe("1.2.3");
+  });
+
+  // A re-tune written after deploy.sh staged the config is not on the VM, so
+  // the instant the deploy tab compares re-tunes against is the staging, never
+  // the run: the run starts after it and finishes long after.
+  // MUTATION: drop `config_at` from record_last_run — this fails.
+  // MUTATION: stamp `at` with `$TS` again — this fails.
+  it("the last run says when the shipped config was staged (config_at) and when the run finished (at)", async () => {
+    sb = setup("release");
+    writeFileSync(join(sb.fake, "probe-sleep"), "1.2");
+    const staged = new Date("2026-01-02T03:04:05.700Z");
+    const r = await runUpdater(sb, GOOD, tarOf(undefined, { mtime: staged }));
+    expect(r.code, r.stderr).toBe(0);
+    const last = (
+      JSON.parse((await runUpdater(sb, ["status", "--json"], null)).stdout) as {
+        last_run: { at: string; config_at: string | null; result: string };
+      }
+    ).last_run;
+    expect(last.result).toBe("ok");
+    // the staging instant, floored to the second: never later than it was
+    expect(last.config_at).toBe("20260102T030405Z");
+    // the run's own start stamp names its backup; it finished after that
+    const started = readdirSync(sb.backups)[0]!.replace(/^1\.2\.3-/, "");
+    expect(started).toMatch(/^\d{8}T\d{6}Z$/);
+    expect(last.at > started, `${last.at} after ${started}`).toBe(true);
+  });
+
+  // MUTATION: drop the clamp to the run's start in stage-config — this fails.
+  it("a staged file dated after the run started is no staging time: config_at is the run's start", async () => {
+    sb = setup("release");
+    const r = await runUpdater(
+      sb,
+      GOOD,
+      tarOf(undefined, { mtime: new Date("2099-01-01T00:00:00Z") }),
+    );
+    expect(r.code, r.stderr).toBe(0);
+    const last = (
+      JSON.parse((await runUpdater(sb, ["status", "--json"], null)).stdout) as {
+        last_run: { config_at: string | null };
+      }
+    ).last_run;
+    expect(last.config_at).toBe(readdirSync(sb.backups)[0]!.replace(/^1\.2\.3-/, ""));
+  });
+
+  it("a run refused before the config was staged records no staging time", async () => {
+    sb = setup("release");
+    writeFileSync(
+      sb.status,
+      JSON.stringify({ written_at: "x", draining: false, running_rounds: 0 }),
+    );
+    const r = await runUpdater(sb, GOOD);
+    expect(r.code).not.toBe(0);
+    const last = (
+      JSON.parse((await runUpdater(sb, ["status", "--json"], null)).stdout) as {
+        last_run: { config_at: string | null; result: string } | null;
+      }
+    ).last_run;
+    expect(last?.result).toBe("refused");
+    expect(last?.config_at).toBeNull();
   });
 
   it("calls a legacy container legacy, a missing one none, and an unreadable heartbeat null", async () => {

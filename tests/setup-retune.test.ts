@@ -925,7 +925,12 @@ describe("the deploy tab shows the pending re-tune", () => {
             layout: "release",
             daemon: { build_sha: "aaa1111" },
             // deploy/qcr-update.sh record_last_run: `date -u +%Y%m%dT%H%M%SZ`
-            last_run: { version: "1.0.0", at: "20260929T080000Z", result: "ok" },
+            last_run: {
+              version: "1.0.0",
+              at: "20260929T080400Z",
+              config_at: "20260929T080000Z",
+              result: "ok",
+            },
           }),
         );
       return ok("");
@@ -944,7 +949,47 @@ describe("the deploy tab shows the pending re-tune", () => {
     expect(text).toContain("1 post-scan re-tune not deployed — a release ships it:");
     expect(text).not.toContain("unknown — when the VM was last deployed");
     // the DEPLOYED line says the time in the one spelling the tab uses
-    expect(text).toContain("2026-09-29T08:00:00Z");
+    expect(text).toContain("2026-09-29T08:04:00Z");
+  });
+
+  // The updater runs after deploy.sh staged the config and finishes minutes
+  // later: a re-tune written in between is not in what it shipped.
+  // MUTATION: feed pendingRetunes `dep?.at` again in deployLines — this fails.
+  it("a re-tune written after the config was staged is pending, though the run finished after it", async () => {
+    const between = record("2026-09-29T08:02:00.000Z");
+    const ok = (stdout: string) => ({ ok: true, stdout, stderr: "", code: 0 });
+    const report = (lastRun: Record<string, unknown>) => async (_h: string, argv: string[]) => {
+      const cmd = argv.join(" ");
+      if (cmd.includes("config-fingerprint.sh"))
+        return ok(`config=${"a".repeat(64)} profiles=${"b".repeat(64)}\n`);
+      if (cmd.includes("qcr-update"))
+        return ok(
+          JSON.stringify({
+            layout: "release",
+            daemon: { build_sha: "aaa1111" },
+            last_run: lastRun,
+          }),
+        );
+      return ok("");
+    };
+    const local = async (argv: string[]) =>
+      argv.join(" ").includes("config-fingerprint.sh")
+        ? ok(`config=${"a".repeat(64)} profiles=${"c".repeat(64)}\n`)
+        : ok("");
+    const tab = async (lastRun: Record<string, unknown>): Promise<string> => {
+      const f = new RealDeployFetcher(TUI_DEFAULTS, report(lastRun), local, () => log(between));
+      const st = { loaded: true, loading: false, scroll: 0, ...(await f.load()) } as DeployState;
+      return stripAnsi(deployLines(st, 200).join("\n"));
+    };
+    const run = { version: "1.0.0", result: "ok" };
+    expect(await tab({ ...run, at: "20260929T080500Z", config_at: "20260929T080000Z" })).toContain(
+      "1 post-scan re-tune not deployed — a release ships it:",
+    );
+    // an updater that records no staging time (one provisioned before it did)
+    // leaves the question open: its `at` is no staging time
+    expect(await tab({ ...run, at: "20260929T080500Z" })).toContain(
+      "whether these re-tunes are deployed is unknown — when the VM was last deployed is unknown",
+    );
   });
 
   it("the tab paints the re-tune, its changes and why, under the CONFIG line", async () => {
@@ -959,7 +1004,7 @@ describe("the deploy tab shows the pending re-tune", () => {
           JSON.stringify({
             layout: "release",
             daemon: { build_sha: "aaa1111" },
-            last_run: { version: "1.0.0", at: DEPLOYED, result: "ok" },
+            last_run: { version: "1.0.0", at: DEPLOYED, config_at: DEPLOYED, result: "ok" },
           }),
         );
       return ok("");
