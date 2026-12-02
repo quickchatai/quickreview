@@ -235,6 +235,39 @@ describe("buildTuiView — the derived state behind the frame", () => {
     expect(v.pane).toEqual({ pr: 5013, focused: true });
   });
 
+  // An offered row (an open PR the daemon does not track) is on the board
+  // with its title and author; the companion's "this one" must carry them,
+  // and say it is not tracked and never reviewed.
+  it("a selected offered PR carries its title, author and not-yet-reviewed status", () => {
+    const listed = snap({
+      open_prs: {
+        listed_at: "2026-08-25T10:00:00Z",
+        prs: [
+          { number: 7, title: "a", author: "x", updated_at: "2026-08-25T09:00:00Z", draft: false },
+          { number: 8, title: "b", author: "y", updated_at: "2026-08-25T09:30:00Z", draft: true },
+        ],
+      },
+    });
+    const v = buildTuiView({ now: NOW, tab: "board", snapshot: listed, selectedPr: 8 });
+    expect(v.selected).toEqual({
+      number: 8,
+      title: "[draft] b",
+      author: "y",
+      updated_at: "2026-08-25T09:30:00Z",
+      offered: true,
+    });
+    const answer = boardAnswer(publish(v), NOW);
+    expect(answer).toContain('"title":"[draft] b"');
+    expect(answer).toContain('"author":"y"');
+    expect(answer).toContain(
+      "selected PR is offered for review: open on GitHub, not tracked by the daemon, never reviewed",
+    );
+    // A tracked row says nothing of the kind.
+    const tracked = buildTuiView({ now: NOW, tab: "board", snapshot: listed, selectedPr: 5012 });
+    expect(tracked.selected).not.toHaveProperty("offered");
+    expect(boardAnswer(publish(tracked), NOW)).not.toContain("offered for review: open");
+  });
+
   it("a selection the snapshot no longer carries is still named, not silently dropped", () => {
     const v = buildTuiView({ now: NOW, tab: "board", snapshot: snap(), selectedPr: 9999 });
     expect(v.selected).toEqual({ number: 9999 });
@@ -575,10 +608,51 @@ describe("tui_* tools — the read surface", () => {
     expect(boardAnswer(publish(old), NOW)).toContain(
       "spend today (USD): 1.25 (rounds with no price: UNKNOWN",
     );
-    // no snapshot at all: no sum is published, and no count is claimed
+    // no snapshot at all: the sum is unknown — said, never a dropped line
+    // that reads as nothing to report — and no count is claimed
     const none = buildTuiView({ now: NOW, tab: "board" });
     expect(none.board.today_unknown_spend_rounds).toBeNull();
-    expect(boardAnswer(publish(none), NOW)).not.toContain("spend today");
+    expect(boardAnswer(publish(none), NOW)).toContain("spend today (USD): UNKNOWN");
+  });
+
+  // Before the first successful status read the TUI knows nothing of the
+  // rounds or the spend. Each is published null and said as UNKNOWN — an
+  // absent key renders as no line at all, which reads as nothing to report.
+  // The same holds for an older daemon's snapshot that does not carry one.
+  it("before the first status read, round capacity and spend are UNKNOWN in tui_board — never dropped", () => {
+    const none = buildTuiView({ now: NOW, tab: "board" });
+    expect(none.board.running_rounds).toBeNull();
+    expect(none.board.max_concurrent_rounds).toBeNull();
+    expect(none.board.today_spend_usd).toBeNull();
+    expect(none.board.total_spend_usd).toBeNull();
+    expect(Object.keys(JSON.parse(JSON.stringify(none.board)) as object)).toEqual(
+      expect.arrayContaining([
+        "running_rounds",
+        "max_concurrent_rounds",
+        "today_spend_usd",
+        "total_spend_usd",
+      ]),
+    );
+    const answer = boardAnswer(publish(none), NOW);
+    for (const label of [
+      "rounds running",
+      "max concurrent rounds",
+      "spend today (USD)",
+      "spend in total (USD)",
+    ])
+      expect(answer).toContain(`${label}: UNKNOWN`);
+    // An older daemon's snapshot without the cap or today's spend.
+    const older = snap();
+    delete (older as Partial<StatusSnapshot>).max_concurrent_rounds;
+    delete (older as Partial<StatusSnapshot>).today_spend_usd;
+    const old = buildTuiView({ now: NOW, tab: "board", snapshot: older });
+    expect(old.board.max_concurrent_rounds).toBeNull();
+    expect(old.board.today_spend_usd).toBeNull();
+    expect(old.board.running_rounds).toBe(1);
+    const said = boardAnswer(publish(old), NOW);
+    expect(said).toContain("max concurrent rounds: UNKNOWN");
+    expect(said).toContain("spend today (USD): UNKNOWN");
+    expect(said).toContain("rounds running: 1");
   });
 
   it("a stale view SAYS it is stale instead of presenting old state as current", () => {

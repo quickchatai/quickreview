@@ -498,6 +498,9 @@ export function boardAnswer(dir: string, now: Date): string {
     daemonLoadLine(view.daemon),
     archiveLine(view.archive),
     fmt("selected PR", view.selected),
+    view.selected?.["offered"] === true
+      ? "selected PR is offered for review: open on GitHub, not tracked by the daemon, never reviewed (R on the board starts a review)"
+      : undefined,
     fmt("pi pane", view.pane),
     fmt("notice line", view.notice),
   ].filter((l): l is string => l !== undefined);
