@@ -286,6 +286,21 @@ function hostCheckout(configured: string): string {
   return resolve(configured.trim());
 }
 
+/** The reviewed checkout's presence, one check for the launch and the doctor:
+ * a repo that is set and is there. `docker run` would invent an empty
+ * directory for a missing source, and a scan of an empty tree reads as a
+ * clean repo. */
+function reviewedRepoPresence(
+  configured: string,
+):
+  | { ok: true; repo: string }
+  | { ok: false; why: "unset" }
+  | { ok: false; why: "missing"; repo: string } {
+  if (configured.trim() === "") return { ok: false, why: "unset" };
+  const repo = hostCheckout(configured);
+  return existsSync(repo) ? { ok: true, repo } : { ok: false, why: "missing", repo };
+}
+
 /** A path `--mount` cannot take, or null. */
 function commaProblem(paths: readonly string[]): string | null {
   const bad = paths.find((p) => p.includes(","));
@@ -830,17 +845,14 @@ export function dockerDetach<R = unknown>(
   const pollMs = deps.pollMs ?? STARTED_POLL_MS;
   const refuse = (...errors: string[]): StartOutcome<R> => ({ ok: false, errors });
   return async (argv) => {
-    if (deps.reviewedRepo.trim() === "")
+    const present = reviewedRepoPresence(deps.reviewedRepo);
+    if (!present.ok)
       return refuse(
-        "no reviewed repo is set — set [companion] reviewed_repo_dir (or QCR_REVIEWED_REPO) to the checkout to scan",
+        present.why === "unset"
+          ? "no reviewed repo is set — set [companion] reviewed_repo_dir (or QCR_REVIEWED_REPO) to the checkout to scan"
+          : `no reviewed repo at ${present.repo} — set [companion] reviewed_repo_dir (or QCR_REVIEWED_REPO)`,
       );
-    const repo = hostCheckout(deps.reviewedRepo);
-    // `docker run` would invent an empty directory for a missing source,
-    // and a scan of an empty tree reads as a clean repo.
-    if (!existsSync(repo))
-      return refuse(
-        `no reviewed repo at ${repo} — set [companion] reviewed_repo_dir (or QCR_REVIEWED_REPO)`,
-      );
+    const repo = present.repo;
     const repoComma = commaProblem([repo]);
     if (repoComma !== null) return refuse(repoComma);
     const source = deps.configSource();
@@ -1401,11 +1413,16 @@ async function pihomeCheck(
 
 function repoCheck(d: DoctorDeps): DoctorCheck {
   const fix = "set [companion] reviewed_repo_dir (or QCR_REVIEWED_REPO) to the checkout to scan";
-  if (d.reviewedRepo.trim() === "")
-    return { check: "reviewed_repo", ok: false, detail: "no reviewed repo is set", fix };
-  const repo = hostCheckout(d.reviewedRepo);
-  if (!existsSync(repo))
-    return { check: "reviewed_repo", ok: false, detail: `no checkout at ${repo}`, fix };
+  const present = reviewedRepoPresence(d.reviewedRepo);
+  if (!present.ok)
+    return {
+      check: "reviewed_repo",
+      ok: false,
+      detail:
+        present.why === "unset" ? "no reviewed repo is set" : `no checkout at ${present.repo}`,
+      fix,
+    };
+  const repo = present.repo;
   const git = (d.gitDirs ?? hostGitDirs)(repo);
   if (!git.ok)
     return {

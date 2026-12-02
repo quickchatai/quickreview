@@ -89,7 +89,7 @@ import {
   type ProfilePlace,
 } from "@quickchatai/pi-quickreview/src/profilelookup.js";
 import { CONTAINER_BEAT_STALE_MS, containerBeatStale } from "./containerbeat.js";
-import { parseReviewArgs } from "./reviewargs.js";
+import { parseReviewArgs, type ReviewCommand } from "./reviewargs.js";
 import {
   REVIEW_SCHEMA_VERSION,
   withSchemaVersion,
@@ -376,29 +376,16 @@ export function confirmLocked(key: string): (resolved: ResolvedTargetId) => stri
 
 /** The target a review is of, from its arguments alone (git only; no network). */
 export function identifyTarget(rest: readonly string[], cwd: string): Identified {
-  let pr: string | undefined;
-  let repo: string | undefined;
-  let uncommitted = false;
-  let diff: string | undefined;
-  let base: string | undefined;
-  for (let i = 0; i < rest.length; i++) {
-    const a = rest[i]!;
-    if (a === "--repo") repo = rest[++i];
-    else if (a === "--base") base = rest[++i];
-    else if (a === "--uncommitted") uncommitted = true;
-    else if (a === "--diff") diff = rest[++i];
-    // A flag's value is never the target: `--model 5` names no pull request.
-    else if (
-      a === "--key" ||
-      a === "--limit" ||
-      a === "--to" ||
-      a === "--out" ||
-      a === "--model" ||
-      a === "--profile"
-    )
-      i++;
-    else if (/^#?\d+$/.test(a) || /^https?:\/\//.test(a)) pr = a;
+  // The foreground verb's own grammar (reviewargs.ts), so the two never
+  // disagree on which token is the target and which is a flag's value.
+  let cmd: ReviewCommand;
+  try {
+    cmd = parseReviewArgs(rest);
+  } catch (err) {
+    return { ok: false, error: (err instanceof Error ? err.message : String(err)).slice(0, 400) };
   }
+  if (cmd.help) return { ok: false, error: DETACHED_USAGE };
+  const { pr, repo, uncommitted, diff, base } = cmd;
   if (diff !== undefined) {
     // a detached child has no stdin to read the diff from
     if (diff === "-")

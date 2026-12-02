@@ -361,7 +361,14 @@ export function parsePlan(raw: string | null): PassPlanEntry[] | null {
   if (!raw) return null;
   try {
     const value = JSON.parse(raw) as unknown;
-    return Array.isArray(value) && value.every((r) => typeof r === "object" && r !== null)
+    return Array.isArray(value) &&
+      value.every(
+        (r) =>
+          typeof r === "object" &&
+          r !== null &&
+          typeof (r as { lens?: unknown }).lens === "string" &&
+          typeof (r as { agent?: unknown }).agent === "string",
+      )
       ? (value as PassPlanEntry[])
       : null;
   } catch {
