@@ -57,6 +57,15 @@ export type RetunesRead =
 
 /** The log's text (null = no file) → its records, oldest first. A file this
  * version cannot read is reported, never read as "no re-tunes". */
+/** The portrait field of a re-tune whose write landed but whose portrait
+ * refresh has not; recovery recognises exactly this. */
+export const PORTRAIT_PENDING = "portrait refresh pending";
+
+/** The log file's bytes: the one envelope every writer serialises. */
+export function serializeRetunes(retunes: RetuneRecord[]): string {
+  return `${JSON.stringify({ version: RETUNES_VERSION, retunes }, null, 2)}\n`;
+}
+
 export function parseRetunes(text: string | null): RetunesRead {
   if (text === null) return { state: "absent" };
   try {

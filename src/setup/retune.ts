@@ -29,7 +29,8 @@ import { checkProfile, DRAFTED_GUIDE_FILE, readProfileFile, writeTarget } from "
 import {
   RETUNES_FILE,
   RETUNES_KEPT,
-  RETUNES_VERSION,
+  PORTRAIT_PENDING,
+  serializeRetunes,
   parseRetunes,
   type RetuneChange,
   type RetuneRecord,
@@ -127,13 +128,10 @@ export function retune(deps: RetuneDeps, input: RetuneInput): RetuneResult | Ref
       if (
         last?.portrait &&
         "error" in last.portrait &&
-        last.portrait.error === "portrait refresh pending"
+        last.portrait.error === PORTRAIT_PENDING
       ) {
         last.portrait = portrait.ok ? { key: portrait.key } : { error: portrait.errors.join("; ") };
-        deps.state.write(
-          RETUNES_FILE,
-          `${JSON.stringify({ version: RETUNES_VERSION, retunes: saved.retunes }, null, 2)}\n`,
-        );
+        deps.state.write(RETUNES_FILE, serializeRetunes(saved.retunes));
       }
     }
   }
@@ -392,10 +390,10 @@ export function retune(deps: RetuneDeps, input: RetuneInput): RetuneResult | Ref
       changes: report,
       files: staged.diff.map((d) => `${PROFILES_DIR}/${profile}/${d.file}`),
       commit: commit?.id ?? null,
-      portrait: { error: "portrait refresh pending" },
+      portrait: { error: PORTRAIT_PENDING },
     };
     return {
-      [RETUNES_FILE]: `${JSON.stringify({ version: RETUNES_VERSION, retunes: [...prior, entry].slice(-RETUNES_KEPT) }, null, 2)}\n`,
+      [RETUNES_FILE]: serializeRetunes([...prior, entry].slice(-RETUNES_KEPT)),
     };
   };
   const applied = write
@@ -408,10 +406,11 @@ export function retune(deps: RetuneDeps, input: RetuneInput): RetuneResult | Ref
     // can fail without losing what changed or why.
     const recorded = entry as RetuneRecord;
     recorded.portrait = portrait.ok ? { key: portrait.key } : { error: portrait.errors.join("; ") };
-    deps.state.write(
-      RETUNES_FILE,
-      `${JSON.stringify({ version: RETUNES_VERSION, retunes: [...prior, recorded].slice(-RETUNES_KEPT) }, null, 2)}\n`,
-    );
+    try {
+      deps.state.write(RETUNES_FILE, serializeRetunes([...prior, recorded].slice(-RETUNES_KEPT)));
+    } catch {
+      // The pending marker stays in the log; the next re-tune recovers it.
+    }
   }
   return {
     ok: true,

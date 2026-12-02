@@ -59,6 +59,7 @@ export function parsePull(
       reason: `GitHub's answer for PR #${n} is not a pull request with a head and a base`,
     };
   }
+  const merged = typeof d.merged_at === "string" && d.merged_at !== "";
   return {
     ok: true,
     pr: {
@@ -66,11 +67,10 @@ export function parsePull(
       title: typeof d.title === "string" ? d.title : "",
       body: typeof d.body === "string" ? d.body : "",
       state: typeof d.state === "string" ? d.state : "unknown",
-      merged: typeof d.merged_at === "string" && d.merged_at !== "",
+      merged,
       head_sha: headSha,
       base_sha: baseSha,
-      merge_commit_sha:
-        typeof d.merged_at === "string" && d.merged_at !== "" ? sha(d.merge_commit_sha) : null,
+      merge_commit_sha: merged ? sha(d.merge_commit_sha) : null,
     },
   };
 }

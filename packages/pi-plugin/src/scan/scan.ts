@@ -31,6 +31,7 @@
 // never absolute and never above the root (`scanPath`).
 import type { Side } from "../anchors.js";
 import { planKey } from "../plankey.js";
+import { SEVERITIES } from "../severityrank.js";
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
 import { fenceAsData } from "../datafence.js";
@@ -870,7 +871,7 @@ export function scanValidatorPrompt(
 
 // ---- reading the answer ----------------------------------------------------------
 
-export const SEVERITIES = ["P0", "P1", "P2", "P3", "nit"] as const;
+export { SEVERITIES };
 export type ScanSeverity = (typeof SEVERITIES)[number];
 
 /** A finding's lines: a range, or none (a PR finding about its whole file). */
