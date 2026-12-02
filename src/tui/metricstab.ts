@@ -286,7 +286,7 @@ export function fmtDur(seconds: number | null | undefined): string {
   return `${(s / 86_400).toFixed(1)}d`;
 }
 
-function usd(v: number | null | undefined): string {
+export function usd(v: number | null | undefined): string {
   return v === null || v === undefined ? "—" : `$${v.toFixed(2)}`;
 }
 

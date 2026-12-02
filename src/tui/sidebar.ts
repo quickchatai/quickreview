@@ -601,13 +601,16 @@ export class CompanionSidebar {
     const onCopy = this.opts.onCopy;
     const seq = ++this.bufferReadStarted;
     this.bufferReading = newest;
+    const recordFailure = (): void => {
+      this.bufferFailures =
+        this.bufferFailures.buffer === newest
+          ? { buffer: newest, count: this.bufferFailures.count + 1 }
+          : { buffer: newest, count: 1 };
+    };
     const settle = (ok: boolean, text: string): void => {
       if (!ok) {
         if (this.bufferReading === newest) this.bufferReading = undefined;
-        this.bufferFailures =
-          this.bufferFailures.buffer === newest
-            ? { buffer: newest, count: this.bufferFailures.count + 1 }
-            : { buffer: newest, count: 1 };
+        recordFailure();
         return;
       }
       if (seq < this.bufferReadDelivered) {
@@ -625,11 +628,7 @@ export class CompanionSidebar {
           copied = false;
         }
         if (copied) this.lastBuffer = newest;
-        else
-          this.bufferFailures =
-            this.bufferFailures.buffer === newest
-              ? { buffer: newest, count: this.bufferFailures.count + 1 }
-              : { buffer: newest, count: 1 };
+        else recordFailure();
         if (this.bufferReading === newest) this.bufferReading = undefined;
       });
     };
