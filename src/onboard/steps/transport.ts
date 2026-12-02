@@ -33,6 +33,7 @@
 import { TUI_DEFAULTS } from "../../config.js";
 import type { CheckResult, OnboardAdapters, ProcessResult, StepContext } from "../engine.js";
 import {
+  CONTAINER_COMMANDS_DIR,
   CONTAINER_STATE_DIR,
   DAEMON_SERVICE,
   MEMORY_SERVICE,
@@ -59,6 +60,7 @@ import {
   recordedReleaseVersion,
   releaseVersionOf,
 } from "./deploysh.js";
+import { operatorCommandWriteScriptAt } from "../../operatorwrite.js";
 import { INGRESS_OPTIONS, readTomlKey, type IngressOption } from "./ingress.js";
 import { VM_INVENTORY_STEP_ID, inventoryTargetMismatch, vmDeployNames } from "./inventory.js";
 import { sshArgv, sshCommandLine } from "./ssh.js";
@@ -613,7 +615,8 @@ function sshTransport(ctx: StepContext, opts: TransportOptions): StackTransport 
             `Fix: \`${logsCommand(200)}\`. If curl is missing on that box, \`${sshCommandLine(facts.alias, ["sudo", "apt", "install", "-y", "curl"])}\``,
         };
       }
-      if (status !== 200) {
+      const answer = healthAnswer(status, body);
+      if (answer === "bad-status") {
         return {
           name: "health",
           ok: false,
@@ -622,7 +625,7 @@ function sshTransport(ctx: StepContext, opts: TransportOptions): StackTransport 
             "started but cannot serve is nearly always a config.toml the loader rejected; the log line says which key",
         };
       }
-      return healthPayloadOk(body)
+      return answer === "ok"
         ? {
             name: "health",
             ok: true,
@@ -735,6 +738,22 @@ function sshTransport(ctx: StepContext, opts: TransportOptions): StackTransport 
       log(
         `shipping the changed config to ${facts.alias} with \`${shipLine()}\` — on the server route the deploy IS the restart`,
       );
+      // deploy.sh refuses a board that is not drained: establish the drain
+      // here (the new daemon's first healthy reconcile lifts it) rather than
+      // leaving go-live delivery to fail on the first run.
+      const drained = await drainBoard(
+        (argv) => remote([...dockerPrefix, "exec", "-u", "0", facts.container, ...argv]),
+        ctx.adapters.clock(),
+      );
+      if (!drained.ok) {
+        return {
+          name: "daemon-restart",
+          ok: false,
+          detail:
+            `could not drain the bot before shipping (${drained.reason}) — the file on disk here is already correct; ` +
+            `run \`qcr drain on\`, wait for running_rounds 0, then \`${shipLine()}\``,
+        };
+      }
       const r = await stream.run("bash", deployArgv(root, "release", { version }), (line) =>
         log(line),
       );
@@ -843,6 +862,57 @@ export function healthPayloadOk(body: string): boolean {
   }
 }
 
+/** Send `drain on` through the root-sealed operator command directory (the
+ * way `qcr drain` does) and wait for the daemon's receipt. A busy board is
+ * not failed here: deploy.sh's own busy refusal says so with its own wording. */
+async function drainBoard(
+  execAsRoot: (argv: readonly string[]) => Promise<ProcessResult>,
+  now: Date,
+): Promise<{ ok: true } | { ok: false; reason: string }> {
+  const name = `${now.toISOString().replace(/[:.]/g, "-")}-onboard-drain.json`;
+  const payload = JSON.stringify({ command: "drain", on: true });
+  const write = await execAsRoot([
+    "sh",
+    "-c",
+    `printf '%s\\n' '${payload}' | ( ${operatorCommandWriteScriptAt(CONTAINER_COMMANDS_DIR, name)} )`,
+  ]);
+  if (write.code !== 0)
+    return {
+      ok: false,
+      reason: (write.stderr || write.stdout).trim().slice(0, 200) || `exit ${write.code}`,
+    };
+  const file = `${CONTAINER_COMMANDS_DIR}/results/${name.replace(/\.json$/, "")}.result.json`;
+  for (let i = 0; i < 15; i += 1) {
+    await new Promise<void>((r) => setTimeout(r, 2_000));
+    const got = await execAsRoot([
+      "sh",
+      "-c",
+      `if [ -f '${file}' ]; then cat '${file}'; else echo pending; fi`,
+    ]);
+    const body = got.stdout.trim();
+    if (got.code !== 0 || body === "" || body === "pending") continue;
+    try {
+      const v = JSON.parse(body) as { ok?: unknown; reason?: unknown; draining?: unknown };
+      if (v.ok !== true)
+        return {
+          ok: false,
+          reason: typeof v.reason === "string" ? v.reason : "the daemon refused",
+        };
+      if (v.draining === true) return { ok: true };
+    } catch {
+      continue;
+    }
+  }
+  return { ok: false, reason: "no receipt from the daemon" };
+}
+
+/** The one acceptance rule for a health answer, both transports: HTTP 200
+ * AND the health payload. */
+export function healthAnswer(status: number, body: string): "ok" | "bad-status" | "not-payload" {
+  if (status !== 200) return "bad-status";
+  return healthPayloadOk(body) ? "ok" : "not-payload";
+}
+
 /** The compose route's health probe: a plain fetch at the published port. */
 async function probeHealthOverHttp(
   adapters: OnboardAdapters,
@@ -853,14 +923,15 @@ async function probeHealthOverHttp(
   try {
     const res = await adapters.fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
     const text = await res.text();
-    if (res.status !== 200) {
+    const answer = healthAnswer(res.status, text);
+    if (answer === "bad-status") {
       return {
         name: "health",
         ok: false,
         detail: `${url} answered HTTP ${res.status} — ${fixes.badStatus}`,
       };
     }
-    return healthPayloadOk(text)
+    return answer === "ok"
       ? {
           name: "health",
           ok: true,

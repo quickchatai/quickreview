@@ -273,6 +273,14 @@ export const nodeStreamRunner: StreamRunner = {
 
 export const DEFAULT_WEBHOOK_PORT = 8787;
 
+/** The one webhook-port rule: a bare 1-5 digit number is the port, anything
+ * else (unset, empty, junk) falls back. Compose's `.env` and the VM's
+ * inventory both read their port through it. */
+export function parseWebhookPort(raw: string | undefined, fallback: number): number {
+  const text = (raw ?? "").trim();
+  return /^[0-9]{1,5}$/.test(text) ? Number(text) : fallback;
+}
+
 /**
  * Where the daemon's `GET /health` answers on this machine.
  *
@@ -283,8 +291,7 @@ export const DEFAULT_WEBHOOK_PORT = 8787;
  */
 export function healthUrl(root: string): string {
   const env = readEnvText(root);
-  const raw = (readEnvKey(env, "QCR_WEBHOOK_PORT") ?? "").trim();
-  const port = /^[0-9]{1,5}$/.test(raw) ? Number(raw) : DEFAULT_WEBHOOK_PORT;
+  const port = parseWebhookPort(readEnvKey(env, "QCR_WEBHOOK_PORT") ?? "", DEFAULT_WEBHOOK_PORT);
   return `http://127.0.0.1:${port}/health`;
 }
 
