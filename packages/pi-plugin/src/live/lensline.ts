@@ -10,6 +10,13 @@
 // no tool call yet says "starting", and a duration nobody measured is absent.
 import { lensForAgent, type LiveAgentProgress } from "../round-progress.js";
 
+/** The lens agents a stage record's calls started. */
+export function lensesInStages(stages: {
+  calls?: Array<{ agents?: string[]; kind?: string }>;
+}): string[] {
+  return (stages.calls ?? []).filter((c) => c.kind === "lens").flatMap((c) => c.agents ?? []);
+}
+
 /** The lens's short name: `pass-security--deep` is `security`. */
 export function lensShortName(agent: string): string {
   const lens = lensForAgent(agent);

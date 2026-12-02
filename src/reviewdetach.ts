@@ -77,8 +77,11 @@ import {
   reviewForContract,
 } from "@quickchatai/pi-quickreview/src/localreview.js";
 import { latestLiveRound, viewRound } from "@quickchatai/pi-quickreview/src/live/read.js";
-import { lensActivityLine, lensElapsedMs } from "@quickchatai/pi-quickreview/src/live/lensline.js";
-import { lensesInStages } from "@quickchatai/pi-quickreview/src/reviewapi.js";
+import {
+  lensActivityLine,
+  lensElapsedMs,
+  lensesInStages,
+} from "@quickchatai/pi-quickreview/src/live/lensline.js";
 import { parsePrTarget } from "@quickchatai/pi-quickreview/src/prtarget.js";
 import type { ResolvedTargetId } from "@quickchatai/pi-quickreview/src/reviewtarget.js";
 import {

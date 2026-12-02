@@ -175,6 +175,7 @@ import {
 } from "./reviewstate.js";
 import { openReviewStoreIn } from "./reviewstore.js";
 import { prepareReviewHost } from "./reviewhost.js";
+import { lensesInStages } from "./live/lensline.js";
 import { postAssembled, type PostGithub, SAVED_POST_FILE, type SavedPost } from "./savedpost.js";
 import type { ResolvedTargetId, ReviewTarget } from "./reviewtarget.js";
 
@@ -561,13 +562,6 @@ function fallbackWords(reason: string, detail?: string): string {
     default:
       return `the change since the last review could not be trusted (${reason}${detail ? `: ${detail}` : ""})`;
   }
-}
-
-/** The lens agents a stage record's calls started. */
-export function lensesInStages(stages: {
-  calls?: Array<{ agents?: string[]; kind?: string }>;
-}): string[] {
-  return (stages.calls ?? []).filter((c) => c.kind === "lens").flatMap((c) => c.agents ?? []);
 }
 
 /** The lenses that started, from the run's stage record. */

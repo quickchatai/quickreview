@@ -52,11 +52,6 @@
   },
   {
     "file": "src/state.ts",
-    "fn": "StateStore.ackHeldWakeBatch",
-    "note": "deferred; reads via .get; writes via .run"
-  },
-  {
-    "file": "src/state.ts",
     "fn": "StateStore.activateDueReviewFailureRetries",
     "note": "deferred; reads via .get, getPr, getSessionCommand; writes via .run, deferAutoRetry, insertRecoveryInstruction"
   },
@@ -99,11 +94,6 @@
     "file": "src/state.ts",
     "fn": "StateStore.recoverReviewFailure",
     "note": "deferred; reads via .get, getPr, getSessionCommand; writes via .run, insertRecoveryInstruction"
-  },
-  {
-    "file": "src/state.ts",
-    "fn": "StateStore.releaseHeldWakeBatch",
-    "note": "deferred; reads via .get; writes via .run"
   },
   {
     "file": "src/state.ts",
