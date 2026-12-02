@@ -17,8 +17,8 @@
 //
 // A recheck uphold (round-less) updates the ledger only "if the delta settled
 // or re-opened a finding" (prompts/round-recheck.md), so on that path a header
-// naming the head the PR was last reviewed at, or a head a recheck upheld
-// since, is fresh too.
+// naming the head the PR was last reviewed at, or a head a recheck decided
+// since (upheld, or requested changes at), is fresh too.
 import { readFileSync } from "node:fs";
 import type { StateStore } from "./state.js";
 import { wakeOrHold } from "./wakes.js";
@@ -57,23 +57,24 @@ export function classifyLedger(
 }
 
 /** The heads a recheck uphold may find in the header besides its own: the head
- * of the PR's last verdicted round and every head a recheck upheld since. */
+ * of the PR's last verdicted round and every head a recheck decided since —
+ * upheld, or requested changes at (that recheck re-opened a finding, so it
+ * rewrote the ledger). */
 export function upheldLedgerHeads(store: StateStore, pr: number): string[] {
   const reviewed = store
     .roundsFor(pr)
     .filter((r) => r.verdict !== null)
     .sort((a, b) => b.round_no - a.round_no)[0];
   const since = reviewed ? (reviewed.finished_at ?? reviewed.started_at) : null;
-  return [
-    ...(reviewed?.head_sha ? [reviewed.head_sha] : []),
-    ...store.recheckUpheldHeads(pr, since),
-  ];
+  return [...(reviewed?.head_sha ? [reviewed.head_sha] : []), ...store.recheckHeads(pr, since)];
 }
 
 /** Whether a numbered round's stale ledger already names work done after that
- * round: the PR's current head, or a head a recheck upheld since the round
- * finished, other than the round's own. A recheck at an idle push rewrites
- * the ledger without opening a round, so no later round row says so. */
+ * round: the PR's current head, or a head a recheck decided since the round
+ * finished (an uphold, or a request_changes), other than the round's own. A
+ * recheck at an idle push rewrites the ledger without opening a round, so no
+ * later round row says so — and the PR may have moved past that head again
+ * before the round's delayed check runs. */
 function namesNewerWork(
   content: string | null,
   store: StateStore,
@@ -86,7 +87,7 @@ function namesNewerWork(
   const current = store.getPr(pr)?.head_sha;
   const newer = [
     ...(typeof current === "string" && current !== "" ? [current] : []),
-    ...store.recheckUpheldHeads(pr, since),
+    ...store.recheckHeads(pr, since),
   ].filter((head) => head.toLowerCase() !== roundHead.toLowerCase());
   return newer.some((head) => classifyLedger(content, pr, head) === "fresh");
 }
@@ -177,7 +178,7 @@ export async function enforceLedgerFreshness(
   // it, demanding the older head's header over the newer snapshot. Newer work
   // is not always a round: a push at idle is a recheck, with no round row,
   // and a ledger it already rewrote at its head (the PR's head now, or one a
-  // recheck upheld since this round) is overtaken the same way. A
+  // recheck decided since this round) is overtaken the same way. A
   // round-less (recheck) check is overtaken once the PR's head has moved
   // past the one it names. Keep the miss on record (the same quiet anomaly),
   // nudge nothing.
