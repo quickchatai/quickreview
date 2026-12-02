@@ -502,6 +502,13 @@ export function buildWorkerWorld(o: WorkerWorldOptions): WorkerWorld {
       takeover.stopTimer();
       debug.stopTimer();
       await supervisor.stop();
+      // The capability of an operator's pi dies with this server: its lease is ended and its
+      // pane stopped now, as the next start would (a worker's end is the supervisor's, above).
+      for (const [what, reap] of [
+        ["takeover", () => takeover.recover()],
+        ["debug", () => debug.recover()],
+      ] as const)
+        await reap().catch((err) => log(`workers: ${what} leases not reaped at shutdown`, err));
       await server.stop();
       launchFiles.dispose();
     },
