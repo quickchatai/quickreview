@@ -363,15 +363,15 @@ describe("tmuxSocketRunner: docker exec argv, run on the shared socket", () => {
       expect(res.ok).toBe(false);
       expect(res.stderr).toMatch(/tmux server is not up/);
       expect(res.stderr).toContain("no server running");
-      expect(down.ran).toEqual([["-N", "-S", "/run/qcr-tmux/c.sock", word, "-d", "-s", "x", "pi"]]);
+      expect(down.ran).toEqual([["-S", "/run/qcr-tmux/c.sock", "-N", word, "-d", "-s", "x", "pi"]]);
 
       const up = rig();
       await up.runner(["exec", "qcr-companion", "tmux", word, "-d", "-s", "x", "pi"]);
-      expect(up.ran).toEqual([["-N", "-S", "/run/qcr-tmux/c.sock", word, "-d", "-s", "x", "pi"]]);
+      expect(up.ran).toEqual([["-S", "/run/qcr-tmux/c.sock", "-N", word, "-d", "-s", "x", "pi"]]);
       // …and a -S the caller chose keeps the guard too.
       const chosen = rig();
       await chosen.runner(["exec", "qcr-companion", "tmux", "-S", "/run/qcr-tmux/c.sock", word]);
-      expect(chosen.ran).toEqual([["-N", "-S", "/run/qcr-tmux/c.sock", word]]);
+      expect(chosen.ran).toEqual([["-S", "/run/qcr-tmux/c.sock", "-N", word]]);
     },
   );
 

@@ -97,7 +97,8 @@ export function tmuxSocketRunner(
       const args = rest[0] === "-S" ? rest : ["-S", socket, ...rest];
       const word = commandWord(args);
       if (word === undefined || !SERVER_STARTING.has(word)) return run(args, opts);
-      const res = await run(["-N", ...args], opts);
+      // `args` opens with `-S <socket>`; `-N` is a global flag beside it.
+      const res = await run([...args.slice(0, 2), "-N", ...args.slice(2)], opts);
       return !res.ok && isNoTmuxServer(res.stderr)
         ? refuse(
             `the companion's tmux server is not up on ${socket} (is not running) — the host wrapper starts the companion container (tmux: ${res.stderr.trim()})`,

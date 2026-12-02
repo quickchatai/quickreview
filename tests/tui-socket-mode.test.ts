@@ -232,6 +232,9 @@ describe("runTui with the companion behind a tmux socket", () => {
     expect(words.indexOf("show-options")).toBeLessThan(words.indexOf("new-session"));
     // the companion's pi, from the image's extensions
     const born = s.tmux.find((a) => a.includes("new-session"))!;
+    // …and the birth itself cannot start a server here if the companion's
+    // went away after it answered (tmux -N)
+    expect(born.slice(0, 4)).toEqual(["-S", "/run/qcr-tmux/companion.sock", "-N", "new-session"]);
     expect(born).toContain(`${CONTAINER.app}/node_modules/.bin/pi`);
     expect(born).toContain("/opt/qcr/extensions/cli/lens.ts");
     expect(born).toContain("QCR_FEED_DIR=/feed");
