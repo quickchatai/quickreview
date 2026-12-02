@@ -71,7 +71,7 @@ describe("worker drain alert text", () => {
         draining: true,
         draining_reason: "worker_failures",
         draining_since: "2026-12-02T10:00:00.000Z",
-        draining_until: null,
+        draining_until: undefined,
       },
       true,
       { written: new Set() },
