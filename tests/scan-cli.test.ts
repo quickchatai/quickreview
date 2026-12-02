@@ -1357,7 +1357,26 @@ describe("the scan's route, resolved where the login is (scanRoutePort)", () => 
     expect(await host.port({ run: true, ask: false })).not.toHaveProperty("login");
     // A driver inside the sandbox reads the mounted login in its own process.
     host.world.env["QCR_SCAN_AUTH_SRC"] = "/mnt/pi";
+    host.world.env["QCR_SCAN_COMPANION_LOGIN"] = "1";
     expect(await host.port({ run: true, ask: false })).toMatchObject({ login: "qcr scan login" });
+  });
+
+  // The release wrapper's container is a scan sandbox too, over a mounted
+  // login, but that login is the wrapper's own `qcr-login` volume, which
+  // `qcr login` signs in; its `qcr scan login` has no docker to reach a
+  // companion with. Only a launch over the companion's login says so.
+  // MUTATION: name SANDBOX_LOGIN whenever QCR_SCAN_AUTH_SRC is set (the
+  // marker unread) — the wrapper's plan says `qcr scan login` and this fails.
+  it("a refusal read in the release wrapper's container names its own way in, never `qcr scan login`", async () => {
+    const refused: ScanRouteAnswer = {
+      result: { ok: false, refusal: { code: "no-credential" } },
+      refusal: "pi has no model credential. Run `qcr login`.",
+    };
+    const wrapped = world({ answer: refused });
+    wrapped.world.env["QCR_IN_SCAN_SANDBOX"] = "1";
+    wrapped.world.env["QCR_SCAN_AUTH_SRC"] = "/qcr-login";
+    expect(await wrapped.port({ run: false, ask: false })).not.toHaveProperty("login");
+    expect(await wrapped.port({ run: true, ask: false })).not.toHaveProperty("login");
   });
 
   // Honest-unknown: a sandbox that does not answer is no route and no "no

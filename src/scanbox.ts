@@ -84,6 +84,7 @@ import {
   SCAN_AUTH_PROVIDERS_ENV,
   SCAN_AUTH_SRC_ENV,
   SCAN_CASE_AUTH_BUDGET_MS,
+  SCAN_COMPANION_LOGIN_ENV,
   expiryText,
   scanAuthExpiring,
   scanAuthMissing,
@@ -211,13 +212,16 @@ export function loginMounts(pihomeVolume: string): ScanMount[] {
   ];
 }
 
-/** The env that points the container's pi and driver at the copy. */
+/** The env that points the container's pi and driver at the copy, and says
+ * the login is the companion's: a refusal then names `qcr scan login`. */
 function loginEnvArgv(): string[] {
   return [
     "--env",
     `${SCAN_AUTH_SRC_ENV}=${SCANBOX.authSrc}`,
     "--env",
     `PI_CODING_AGENT_DIR=${SCANBOX.agentDir}`,
+    "--env",
+    `${SCAN_COMPANION_LOGIN_ENV}=1`,
   ];
 }
 

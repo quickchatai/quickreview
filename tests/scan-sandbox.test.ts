@@ -71,6 +71,7 @@ import {
   SCAN_AUTH_PROVIDERS_ENV,
   SCAN_AUTH_SRC_ENV,
   SCAN_CASE_AUTH_BUDGET_MS,
+  SCAN_COMPANION_LOGIN_ENV,
   scanProviders,
 } from "@quickchatai/pi-quickreview/src/engine/auth.js";
 import {
@@ -484,6 +485,9 @@ describe("the scan container's argv", () => {
       `${SCAN_AUTH_SRC_ENV}=/pi-agent-src`,
       "--env",
       "PI_CODING_AGENT_DIR=/home/companion/.pi/agent",
+      // the login is the companion's: its refusals name `qcr scan login`
+      "--env",
+      `${SCAN_COMPANION_LOGIN_ENV}=1`,
       "--env",
       "OPENVIKING_URL=http://198.51.100.1:1933",
       "--env",
@@ -774,6 +778,7 @@ describe("asking the scan image over the companion's login", () => {
     expect(envs).toEqual([
       `${SCAN_AUTH_SRC_ENV}=/pi-agent-src`,
       "PI_CODING_AGENT_DIR=/home/companion/.pi/agent",
+      `${SCAN_COMPANION_LOGIN_ENV}=1`,
     ]);
     // The script's own arguments follow it, empty ones kept in place.
     expect(argv.slice(argv.indexOf("img"))).toEqual([
@@ -1954,6 +1959,9 @@ describe("qcr scan doctor", () => {
       `${SCAN_AUTH_SRC_ENV}=/pi-agent-src`,
       "--env",
       "PI_CODING_AGENT_DIR=/home/companion/.pi/agent",
+      // the login is the companion's: its refusals name `qcr scan login`
+      "--env",
+      `${SCAN_COMPANION_LOGIN_ENV}=1`,
       // the copy judges the route's logins only, as the check before it does
       "--env",
       `${SCAN_AUTH_PROVIDERS_ENV}=["made-up"]`,

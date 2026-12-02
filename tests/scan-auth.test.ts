@@ -29,6 +29,7 @@ import {
   SCAN_AUTH_PROVIDERS_ENV,
   SCAN_AUTH_SRC_ENV,
   SCAN_CASE_AUTH_BUDGET_MS,
+  SCAN_COMPANION_LOGIN_ENV,
   syncScanAuth,
 } from "@quickchatai/pi-quickreview/src/engine/auth.js";
 import { syncScanAuthFromEnv } from "../src/scanauth.js";
@@ -316,6 +317,38 @@ describe("which case runner the driver uses", () => {
 
   it("on the host (no source in the env): the plain runner, on the host pi's own login", () => {
     expect(scanCasesForEnv(plain, {}, () => {})).toBe(plain);
+  });
+
+  // The copy refuses in the words of whose login it is: the companion's
+  // (the clone route's container says so) or the release wrapper's own,
+  // which `qcr login` signs in.
+  // MUTATION: hand scanAuthCases the companion's words whatever the env says
+  // in scanCasesForEnv — the wrapper's refusal names `qcr scan login` and
+  // this fails.
+  it("a refused copy names the companion's way in only over the companion's login", async () => {
+    writeFileSync(join(src, "auth.json"), login("tok-A", 1000));
+    const reasons: string[] = [];
+    for (const extra of [{ [SCAN_COMPANION_LOGIN_ENV]: "1" }, {}]) {
+      const cases = scanCasesForEnv(
+        plain,
+        { [SCAN_AUTH_SRC_ENV]: src, PI_CODING_AGENT_DIR: dst, ...extra },
+        () => {},
+      );
+      const o = await cases.run({ id: "c1" } as CaseSpec, new AbortController().signal);
+      reasons.push((o as { reason: string }).reason);
+    }
+    expect(reasons[0]).toMatch(/the companion's openai-codex access token .*qcr scan login/);
+    expect(reasons[1]).toMatch(/openai-codex access token .*never refreshes it/);
+    expect(reasons[1]).toMatch(/`qcr login`/);
+    expect(reasons[1]).not.toMatch(/companion|qcr scan login/);
+    rmSync(join(src, "auth.json"));
+    const none = scanCasesForEnv(
+      plain,
+      { [SCAN_AUTH_SRC_ENV]: src, PI_CODING_AGENT_DIR: dst },
+      () => {},
+    );
+    const missing = await none.run({ id: "c2" } as CaseSpec, new AbortController().signal);
+    expect((missing as { reason: string }).reason).toMatch(/no pi login at .*run `qcr login`/);
   });
 
   it("in the scan container: the runner over the copy, into the env's agent dir", async () => {

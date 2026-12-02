@@ -47,6 +47,7 @@ import {
   borrowedCredentials,
   scanAuthExpiring,
   scanAuthMissing,
+  scanLoginIsCompanions,
   type BorrowedAuth,
 } from "@quickchatai/pi-quickreview/src/engine/auth.js";
 import {
@@ -215,7 +216,9 @@ export function scanRefusalWords(
     /** The agent dir the login was looked for in. */
     src: string;
     needMs: number;
-    /** The login is the companion's, mounted read-only. */
+    /** The login is the companion's, mounted read-only
+     * (`scanLoginIsCompanions`); a scan sandbox over another login (the
+     * release wrapper's) speaks as a host scan does. */
     sandboxed: boolean;
     configPath?: string | null;
     nameOf?: (provider: string) => string;
@@ -363,7 +366,7 @@ export async function scanRoute(o: ScanRouteOptions): Promise<ScanRouteAnswer> {
       refusal: scanRefusalWords(refusal, {
         src,
         needMs,
-        sandboxed: Boolean(o.env[SCAN_AUTH_SRC_ENV]?.trim()),
+        sandboxed: scanLoginIsCompanions(o.env),
         configPath: o.configPath ?? null,
         nameOf: got.nameOf,
         ...(o.now ? { now: o.now } : {}),
@@ -396,7 +399,11 @@ export function scanSdkCases(o: ScanSdkCasesOptions): CaseRunner {
     env: o.env,
     runtime: async (extras) => {
       const src = scanAuthSource(o.env);
-      const sandboxed = Boolean(o.env[SCAN_AUTH_SRC_ENV]?.trim());
+      // A login mounted read-only (a scan sandbox's), and whether it is the
+      // companion's: the first decides what a case may start on, the second
+      // only whose login the refusals speak of.
+      const mounted = Boolean(o.env[SCAN_AUTH_SRC_ENV]?.trim());
+      const sandboxed = scanLoginIsCompanions(o.env);
       const needMs = scanAuthWindowMs(o.env);
       // The scan's one route, when its driver resolved one.
       const route = o.route?.();
@@ -437,7 +444,7 @@ export function scanSdkCases(o: ScanSdkCasesOptions): CaseRunner {
         // file, needs no login file at all.
         if (route.credential.origin === "stored" && borrowed.summary[route.provider] === undefined)
           stop(scanLoginGone(route, { src, sandboxed }), "missing");
-      } else if (sandboxed && Object.keys(borrowed.summary).length === 0) {
+      } else if (mounted && Object.keys(borrowed.summary).length === 0) {
         stop(scanRefusalWords({ code: "no-credential" }, { src, needMs, sandboxed }), "missing");
       }
       mkdirSync(o.agentDir, { recursive: true, mode: 0o700 });

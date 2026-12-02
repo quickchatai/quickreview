@@ -66,7 +66,7 @@ import { SCAN_MODEL_ENV, loadScanConfig } from "./setup/scanbuild.js";
 import type { DockerRunner } from "./tui/companion.js";
 import type { ScanRouteAnswer } from "./engine/caserunner-sdk.js";
 import {
-  SCAN_AUTH_SRC_ENV,
+  scanLoginIsCompanions,
   scanProviders,
   specProvider,
 } from "@quickchatai/pi-quickreview/src/engine/auth.js";
@@ -248,8 +248,8 @@ export interface ScanRouteWorld {
   say?: (line: string) => void;
 }
 
-/** How a sandboxed scan's login is signed in: the companion's pi, which is
- * the only login the scan sandbox reads. */
+/** How the companion's login, which the clone route's scan sandbox reads, is
+ * signed in. */
 const SANDBOX_LOGIN = "qcr scan login";
 
 /**
@@ -367,7 +367,9 @@ export function scanRoutePort(w: ScanRouteWorld): NonNullable<ScanCliDeps["route
     }
     // A driver's route is the one its cases are handed.
     if (ask.run && answer.result.ok) w.resolved.route = answer.result.route;
-    return routed(answer, Boolean(w.env[SCAN_AUTH_SRC_ENV]?.trim()));
+    // Read in this process over a mounted login: the companion's names its
+    // own way in; the release wrapper's is `qcr login`'s, as a host scan's.
+    return routed(answer, scanLoginIsCompanions(w.env));
   };
 }
 
