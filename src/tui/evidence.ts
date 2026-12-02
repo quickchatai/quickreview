@@ -162,6 +162,12 @@ export function completedRoundDirs(prDir: string): string[] {
  *
  * Ends `exit 0`: a trailing `[ -f … ] && echo` that finds nothing would
  * otherwise exit non-zero and make an entirely successful listing look failed.
+ *
+ * Opens by proving the root is a sandbox root (it holds `state/`): a root
+ * that is not there lists nothing, and "could not look" read as "every role
+ * missing" would write a manifest that marks the round copied — no later
+ * sweep would fetch it once the root is right. It fails the listing instead,
+ * so the round is retried.
  */
 export function manifestArgv(
   cfg: TuiConfig,
@@ -172,6 +178,7 @@ export function manifestArgv(
   const root = remoteSandboxRoot(cfg);
   const script = [
     `r="${root}"`,
+    `[ -d "$r/state" ] || { echo "no state/ under the sandbox root $r" >&2; exit 3; }`,
     `t=$(ls -1t "$r/${sessionDir}/pr-${pr}"/*.jsonl 2>/dev/null | head -1)`,
     `[ -z "$t" ] && t=$(ls -1t "$r/archive/pr-${pr}/transcripts"/*.gz 2>/dev/null | grep -v '/session-at-close-' | head -1)`,
     `[ -n "$t" ] && echo "transcript $t"`,

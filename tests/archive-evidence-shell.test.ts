@@ -20,7 +20,7 @@ import {
   type WhyRound,
 } from "../src/tui/evidence.js";
 import type { RemoteResult, SshRunner } from "../src/tui/remote.js";
-import { onArchiver, prFixture, type PrFixture } from "./helpers/archive-pr.js";
+import { onArchiver, prFixture, put, type PrFixture } from "./helpers/archive-pr.js";
 
 const open: PrFixture[] = [];
 const dirs: string[] = [];
@@ -170,5 +170,92 @@ describe("the archive fallback, run under a real shell", () => {
     };
     const r = await ssh("local", fetchArgv(cfg, gz));
     expect(r.ok).toBe(false);
+  });
+});
+
+// ---- the live listing, run for real ----------------------------------------
+
+const LIVE_PR = 41;
+
+/** A sandbox root holding one finished round of `LIVE_PR`, live. */
+function liveRoot(): string {
+  const root = mkdtempSync(join(tmpdir(), "qcr-evidence-live-"));
+  dirs.push(root);
+  put(root, `state/ledgers/pr-${LIVE_PR}.md`, "ledger\n");
+  put(root, `state/session-prompts/pr-${LIVE_PR}.md`, "SYSTEM PROMPT\n");
+  put(root, `state/round-prompts/pr-${LIVE_PR}-round-1.md`, "ROUND ORDER 1\n");
+  put(root, `verdict/pr-${LIVE_PR}-round-1.json`, '{"verdict":"APPROVE"}\n');
+  return root;
+}
+
+function liveCopier(root: string, store: EvidenceStore, ssh: SshRunner): EvidenceCopier {
+  const cfg: TuiConfig = {
+    ...TUI_DEFAULTS,
+    ssh_host: "local",
+    container: "c",
+    sudo_docker: false,
+    remote_sandbox_root: root,
+  };
+  const round: WhyRound = {
+    round_no: 1,
+    status: "done",
+    verdict: "APPROVE",
+    finished_at: "2026-10-21T12:00:00.000Z",
+  };
+  const why: SshRunner = (host, argv, o) =>
+    argv.includes("dist/src/cli.js")
+      ? Promise.resolve({
+          ok: true,
+          stdout: JSON.stringify({ pr: LIVE_PR, rounds: [round] }),
+          stderr: "",
+          code: 0,
+        })
+      : ssh(host, argv, o);
+  // First seen long before the round finished: a fresh round, every role copied.
+  return new EvidenceCopier(cfg, store, why, {
+    sessionDir: "state/pi-sessions",
+    timeoutMs: 30_000,
+    now: () => new Date("2026-10-21T11:00:00.000Z"),
+  });
+}
+
+const liveSnap = {
+  written_at: "2026-10-21T12:00:00.000Z",
+  dry_run: false,
+  prs: [
+    {
+      number: LIVE_PR,
+      state: "awaiting_author",
+      title: "t",
+      head_sha: "abc",
+      stale_recheck: false,
+      rounds: 1,
+      last_verdict: "APPROVE",
+    },
+  ],
+  running_rounds: 0,
+  total_spend_usd: 0,
+  heartbeat: "2026-10-21T12:00:00.000Z",
+} as unknown as StatusSnapshot;
+
+describe("the live listing, run under a real shell", () => {
+  // A root that is not there lists nothing — that is "could not look", not
+  // "looked and found every role missing". A manifest written from it would
+  // mark the round copied, and no later sweep would ever fetch it.
+  it("a sandbox root that does not exist fails the listing, and the round copies once the root is right", async () => {
+    const root = liveRoot();
+    const dir = mkdtempSync(join(tmpdir(), "qcr-evidence-store-"));
+    dirs.push(dir);
+    const store = new EvidenceStore(dir);
+    const { ssh } = localShell();
+    const wrong = await liveCopier(join(root, "no-such-root"), store, ssh).sweep(liveSnap);
+    expect(wrong.copied).toEqual([]);
+    expect(wrong.failures.join("\n")).toContain(`pr-${LIVE_PR} round 1 — could not list artefacts`);
+    expect(store.has(LIVE_PR, 1)).toBe(false);
+    const right = await liveCopier(root, store, ssh).sweep(liveSnap);
+    expect(right.failures).toEqual([]);
+    expect(store.has(LIVE_PR, 1)).toBe(true);
+    const m = JSON.parse(readFileSync(join(store.roundDir(LIVE_PR, 1), MANIFEST_NAME), "utf8"));
+    expect(m.missing).toEqual(["transcript"]);
   });
 });
