@@ -76,7 +76,8 @@ import {
   clickStopScan,
   DISMISS_REASON_MAX,
   dismissedLookalike,
-  goneDismissal,
+  canDismiss,
+  canPromote,
   isOpenFinding,
   lookalikeRank,
   readScanFindings,
@@ -116,6 +117,12 @@ const STATES = FINDING_STATES;
  * kind) on one line, as text: its terminal controls dropped, its whitespace
  * one space. A tracked file name may carry escape bytes. */
 const asText = (s: string): string => sanitizeText(s).replace(/\s+/g, " ");
+
+/** A lens as shown: the `pass-` prefix dropped, control bytes out. */
+const lensText = (lens: string): string => asText(lens.replace(/^pass-/, ""));
+
+/** A finding's `path:line` as shown, the one display policy for every surface. */
+const whereText = (f: ScanFinding): string => `${asText(f.path)}:${f.start}`;
 
 export interface ScanFilter {
   state?: FindingState;
@@ -360,9 +367,7 @@ export function unitRows(
  * members, in a state that verb takes (triage.ts's rules). */
 export function promotable(item: ReportItem | undefined): ScanFinding[] {
   // A dismissal a re-scan no longer reports is out of play (triage.ts refuses it).
-  return members(item).filter(
-    (f) => f.state === "new" || (f.state === "dismissed" && !goneDismissal(f)),
-  );
+  return members(item).filter(canPromote);
 }
 
 /** Promotion defaults to confirmed findings (triage.ts): `p` promotes the
@@ -379,7 +384,7 @@ export function promoteTargets(item: ReportItem | undefined): {
 }
 
 export function dismissable(item: ReportItem | undefined): ScanFinding[] {
-  return members(item).filter((f) => f.state === "new" || f.state === "dismissed");
+  return members(item).filter(canDismiss);
 }
 
 function members(item: ReportItem | undefined): ScanFinding[] {
@@ -393,7 +398,7 @@ const MAX_ASK_LINES = 40;
 
 function findingLine(f: ScanFinding): string {
   const claim = f.claim.replace(/\s+/g, " ").trim();
-  return `- ${f.fingerprint.slice(0, 12)} ${f.severity} ${(f.lenses?.length ?? 0) > 1 ? f.lenses!.join("+") : f.lens} ${asText(f.path)}:${f.start} — ${claim.length > 140 ? `${claim.slice(0, 139)}…` : claim}`;
+  return `- ${f.fingerprint.slice(0, 12)} ${f.severity} ${(f.lenses?.length ?? 0) > 1 ? f.lenses!.join("+") : f.lens} ${whereText(f)} — ${claim.length > 140 ? `${claim.slice(0, 139)}…` : claim}`;
 }
 
 function listed(fs: readonly ScanFinding[]): string[] {
@@ -732,7 +737,7 @@ function headerLines(deps: ScanTabDeps, repo: string | undefined): string[] {
 }
 
 function findingTitle(f: ScanFinding): string {
-  return `${STATE_GLYPH[f.state] ?? "?"} ${f.severity} ${asText(f.lens.replace(/^pass-/, ""))}  ${asText(f.path)}:${f.start}${isDoubted(f) ? "  ?" : ""}${f.not_reproduced ? "  ↺" : ""}${dismissedLookalike(f) ? "  ≈" : ""}`;
+  return `${STATE_GLYPH[f.state] ?? "?"} ${f.severity} ${lensText(f.lens)}  ${whereText(f)}${isDoubted(f) ? "  ?" : ""}${f.not_reproduced ? "  ↺" : ""}${dismissedLookalike(f) ? "  ≈" : ""}`;
 }
 
 const TIER_TITLE: Record<ValidityView, string> = {
@@ -795,7 +800,7 @@ function detailLines(i: ReportItem | undefined, width: number): string[] {
     out.push(`${MUTED}${states.map(([s, n]) => `${n} ${s}`).join(" · ")}${RESET}`);
     out.push(`${MUTED}examples:${RESET}`);
     for (const f of i.findings.slice(0, 5)) {
-      out.push(`${asText(f.path)}:${f.start}`);
+      out.push(whereText(f));
       out.push(...wrap(sanitizeText(f.claim), width - 2).map((l) => `  ${l}`));
     }
     if (i.findings.length > 5)
@@ -804,7 +809,7 @@ function detailLines(i: ReportItem | undefined, width: number): string[] {
   }
   const f = i.finding;
   out.push(
-    `${STRONG}${f.severity} ${asText(f.lens.replace(/^pass-/, ""))} · ${asText(f.path)}:${f.start}${f.end !== f.start ? `-${f.end}` : ""}${RESET}  ${MUTED}${asText(f.kind)} · ${f.fingerprint.slice(0, 12)}${RESET}`,
+    `${STRONG}${f.severity} ${lensText(f.lens)} · ${whereText(f)}${f.end !== f.start ? `-${f.end}` : ""}${RESET}  ${MUTED}${asText(f.kind)} · ${f.fingerprint.slice(0, 12)}${RESET}`,
   );
   out.push(...wrap(sanitizeText(f.claim), width));
   if (f.detail) out.push(...wrap(sanitizeText(`detail: ${f.detail}`), width));
@@ -925,7 +930,7 @@ function planRows(
     const files = [...r.files, ...r.tests].length;
     // The units are named from the reviewed tree: printed as text.
     const text = truncate(
-      `[${mark}] ${r.id} ${asText(r.lens.replace(/^pass-/, ""))}  ${foldTier(r.tier) ?? r.tier}${r.effort !== "tier" ? `/${r.effort}` : ""}  ${asText(r.units.join("+"))} (${files} files)  ${what}`,
+      `[${mark}] ${r.id} ${lensText(r.lens)}  ${foldTier(r.tier) ?? r.tier}${r.effort !== "tier" ? `/${r.effort}` : ""}  ${asText(r.units.join("+"))} (${files} files)  ${what}`,
       rightW - 3,
     );
     row([{ text: i === st.planSel ? selectedLine(text) : text, action: { t: "row", i } }]);

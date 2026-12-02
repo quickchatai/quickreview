@@ -112,20 +112,13 @@ export async function pollCommandReceipt(
     await deps.sleep(pollMs);
     const probe = await deps.ssh(deps.cfg.ssh_host, commandResultArgv(deps.cfg, name));
     if (!probe.ok) continue;
-    const body = probe.stdout.trim();
-    if (body === "pending" || body === "") continue;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(body);
-    } catch {
-      unreadable = true;
+    const read = readReceipt(probe.stdout);
+    if (read.t === "wait") continue;
+    if (read.t !== "receipt") {
+      unreadable = true; // the daemon writes in place: a read can land mid-write
       continue;
     }
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-      unreadable = true;
-      continue;
-    }
-    return { receipt: parsed as Record<string, unknown>, unreadable: false };
+    return { receipt: read.value, unreadable: false };
   }
   return { unreadable };
 }
@@ -198,6 +191,30 @@ export function commandResultArgv(cfg: TuiConfig, name: string): string[] {
     "-c",
     `if [ -f '${dir}/results/${base}.result.json' ]; then cat '${dir}/results/${base}.result.json'; else echo pending; fi`,
   ];
+}
+
+/** One reading of a command-result probe, shared by every command sender:
+ * `wait` (nothing there yet), `partial` (the daemon writes in place, so a
+ * read can land mid-write: not JSON yet), `malformed` (valid JSON that is not
+ * an object: no receipt), or the receipt object. */
+export type ReceiptRead =
+  | { t: "wait" }
+  | { t: "partial" }
+  | { t: "malformed" }
+  | { t: "receipt"; value: Record<string, unknown> };
+
+export function readReceipt(stdout: string): ReceiptRead {
+  const body = stdout.trim();
+  if (body === "" || body === "pending") return { t: "wait" };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    return { t: "partial" };
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
+    return { t: "malformed" };
+  return { t: "receipt", value: parsed as Record<string, unknown> };
 }
 
 /** The command payload. Built here rather than accepted from a caller, so a

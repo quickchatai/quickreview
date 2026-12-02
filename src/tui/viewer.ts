@@ -27,7 +27,7 @@ import { lensForAgent } from "@quickchatai/pi-quickreview/src/round-progress.js"
 import type { PiPaneView } from "./pipane.js";
 import { charWidth, displayWidth, sanitizeText } from "./paint.js";
 import { liveListArgv, liveReadArgv, type PiTerminalSession, type SshRunner } from "./remote.js";
-import { SCROLL_STEP } from "./termmirror.js";
+import { SCROLL_STEP, clampScrollback } from "./termmirror.js";
 import { FG, RESET } from "./theme.js";
 
 // ---- which surface ---------------------------------------------------------------
@@ -374,12 +374,6 @@ export class TranscriptViewer {
       : undefined;
   }
 
-  /** How far above the tail the pane can park over `total` wrapped rows: the
-   * top of the log is the limit, with the window still full. */
-  private room(total: number): number {
-    return Math.max(0, total - Math.max(1, this.size?.rows ?? 1));
-  }
-
   /** What the board paints for `pr` right now (never throws, never waits). */
   view(pr: number | undefined): PiPaneView | undefined {
     if (pr === undefined) return undefined;
@@ -405,7 +399,7 @@ export class TranscriptViewer {
       missing: false,
       // A failed refresh over rows already cached: the rows are older than the box.
       stale: s.error !== undefined && shown !== undefined && !shown.empty,
-      offset: Math.min(s.offset, this.room(lines.length)),
+      offset: clampScrollback(s.offset, lines.length, this.size?.rows),
       viewer: {
         round,
         rounds: s.rounds.length,
@@ -447,7 +441,7 @@ export class TranscriptViewer {
   setOffset(pr: number, n: number): number {
     const s = this.state(pr);
     const total = this.view(pr)?.lines.length ?? 0;
-    s.offset = Math.min(Math.max(0, Math.floor(n)), this.room(total));
+    s.offset = clampScrollback(Math.floor(n), total, this.size?.rows);
     return s.offset;
   }
 

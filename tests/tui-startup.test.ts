@@ -852,7 +852,9 @@ describe("connection triage", () => {
     // The socket itself cannot be stat'd, but its DIRECTORY answers the only
     // question that matters — is multiplexing configured here at all. Bailing
     // to "" would demote a wedged master to `unknown` and lose the remedy.
-    expect(controlSocketPresent(path, (p) => p === "/home/x/.ssh")).toBe(true);
+    expect(controlSocketPresent(path, (p) => p === "/home/x/.ssh", () => true)).toBe(true);
+    // A bare directory is not a control socket: no socket in it, no wedge.
+    expect(controlSocketPresent(path, (p) => p === "/home/x/.ssh", () => false)).toBe(false);
     const d = classifyConnection({
       ...base,
       controlPath: path,

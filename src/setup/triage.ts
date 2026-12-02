@@ -38,7 +38,7 @@ import { createHash } from "node:crypto";
 import { dehash, formatEventTags } from "../memory/eventtags.js";
 import { refOf, sweepIfAble, type MemoryStore } from "../memory/store.js";
 import type { Refusal, StateFs, TrackerSink, TrackerTicket } from "./engine.js";
-import { goneDismissal, settled, type FindingsStore, type ScanFinding } from "./findings.js";
+import { canDismiss, goneDismissal, settled, type FindingsStore, type ScanFinding } from "./findings.js";
 import { DISMISS_REASON_MAX, isDoubted, validityOf } from "./scanreport.js";
 import { findingLocation } from "./presentation.js";
 
@@ -420,7 +420,7 @@ export class ScanTriage {
       outcome === "written" ? outcome : { problem: outcome.problem };
     const at = this.ports.clock().toISOString();
     const saved = this.ports.findings.update(f.fingerprint, (cur) =>
-      cur.state === "new" || cur.state === "dismissed"
+      canDismiss(cur)
         ? { ...cur, state: "dismissed", dismissal: { reason, at, memory, note } }
         : `${cur.fingerprint.slice(0, 12)} became ${cur.state} meanwhile — list the findings again`,
     );
