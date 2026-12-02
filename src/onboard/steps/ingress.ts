@@ -46,6 +46,7 @@ import {
   ingressChoiceOf,
   userAuthRecorded,
   type IngressChoice,
+  trimmedString,
 } from "../choices.js";
 import { topologyOf } from "./topology.js";
 import {
@@ -390,8 +391,7 @@ export function secretsDirFor(
 ): string {
   const configText = readTextOrNull(adapters.paths.configPath);
   const fromConfig = (configText ? readTomlKey(configText, "github", "secrets_dir") : null)?.trim();
-  const raw = choices[CHOICE_KEYS.secretsDir];
-  const choice = typeof raw === "string" ? raw.trim() : "";
+  const choice = trimmedString(choices[CHOICE_KEYS.secretsDir]);
   const located = locateSecrets({
     configured: fromConfig || choice,
     override: env.QC_SECRETS_DIR,

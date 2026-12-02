@@ -2,6 +2,7 @@
 // the config fill's writer (configfill.ts) over the template or the
 // install's config, never touching dry_run.
 import { parse } from "smol-toml";
+import { trimmedString } from "../choices.js";
 import {
   TomlPatchError,
   assertEditsLanded,
@@ -26,8 +27,7 @@ export interface RepoConfigChoice {
 function valueIn(doc: Record<string, unknown> | null, section: string, key: string): string {
   const table = doc?.[section];
   if (typeof table !== "object" || table === null) return "";
-  const v = (table as Record<string, unknown>)[key];
-  return typeof v === "string" ? v.trim() : "";
+  return trimmedString((table as Record<string, unknown>)[key]);
 }
 
 /** The config text with the choice in it, from `existing` (null: none yet,

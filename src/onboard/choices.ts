@@ -232,9 +232,14 @@ export function botLoginFor(slug: string): string {
 // The few places a value vocabulary is tested. Each is total: an absent or
 // unrecognised value is the documented default, never a throw.
 
-function raw(choices: Readonly<Record<string, unknown>>, key: ChoiceKey): string {
-  const v = choices[key];
+/** A recorded value as trimmed text, "" when absent or not a string. The one
+ * normalisation every choice reader shares. */
+export function trimmedString(v: unknown): string {
   return typeof v === "string" ? v.trim() : "";
+}
+
+function raw(choices: Readonly<Record<string, unknown>>, key: ChoiceKey): string {
+  return trimmedString(choices[key]);
 }
 
 /** `value` when it is a member of `vocabulary`, else null. */
