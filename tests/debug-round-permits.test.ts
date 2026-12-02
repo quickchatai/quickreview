@@ -50,7 +50,11 @@ describe("debugPermitPort", () => {
   });
 
   it("fails the pass when the broker cannot be reached, never runs it uncounted", async () => {
-    const port = debugPermitPort(IPC_ENV, () => {}, () => Promise.reject(new Error("refused")));
+    const port = debugPermitPort(
+      IPC_ENV,
+      () => {},
+      () => Promise.reject(new Error("refused")),
+    );
     await expect(port!.acquire("lens-1", 1)).rejects.toThrow("refused");
   });
 });
