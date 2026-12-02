@@ -56,6 +56,7 @@ import { join } from "node:path";
 import type { ExtensionFactory, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { capabilityFdOf } from "@quickchatai/pi-quickreview/src/engine/capfd.js";
 import { prOfSession } from "../pr-session-lifecycle.js";
+import { sessionGitConfigPins } from "../sessions.js";
 import {
   createBashGuard,
   bashGuardConfigFromEnv,
@@ -106,13 +107,9 @@ const STDERR_LOG = { log: (m: string): void => console.error(m) };
  * pane's apply one list. */
 export { BOT_BASH_ENV_ALLOW };
 
-/** The three names of the config-scope pin (`sessionGitConfigPins`). A bot
- * session is refused without them. */
-export const GIT_CONFIG_PIN_NAMES = [
-  "GIT_CONFIG_GLOBAL",
-  "GIT_CONFIG_SYSTEM",
-  "GIT_CONFIG_NOSYSTEM",
-] as const;
+/** The names of the config-scope pin: the keys of `sessionGitConfigPins`
+ * (src/sessions.ts), the one producer. A bot session is refused without them. */
+export const GIT_CONFIG_PIN_NAMES: readonly string[] = Object.keys(sessionGitConfigPins(""));
 
 /** The memory tools the OpenViking extension registers (tools.ts), which join the
  * tool allowlist. A tool the session does not register is simply not there. */
@@ -129,12 +126,9 @@ export const ANSWER_READ_TOOLS = ["read", "grep", "find", "ls"] as const;
 
 /** The memory tools that only read: the answer worker looks things up and
  * writes nothing into the PR's notes. */
-export const ANSWER_MEMORY_TOOLS = [
-  "viking_search",
-  "viking_read",
-  "viking_browse",
-  "viking_archive_expand",
-] as const;
+export const ANSWER_MEMORY_TOOLS: readonly string[] = OPENVIKING_TOOL_NAMES.filter(
+  (name) => name !== "viking_write",
+);
 
 /** No lens tool, no factory: the answer worker's `lens` slot. */
 export const NO_LENS: RoundLensTools = { factories: [], toolNames: [] };

@@ -446,8 +446,12 @@ describe("the driver's host: a login per case, refused and read-only", () => {
     expect(scanAuthSource({ QCR_SCAN_AUTH_SRC: "/mnt/pi", PI_CODING_AGENT_DIR: "/x" })).toBe(
       "/mnt/pi",
     );
-    expect(scanAuthSource({ PI_CODING_AGENT_DIR: "/x" })).toBe("/x");
+    // The home fallback is piAgentDir's, the one rule. MUTATION: spell `".pi", "agent"` in src/engine/caserunner-sdk.ts — this fails.
     expect(scanAuthSource({ HOME: "/h" })).toBe("/h/.pi/agent");
+    expect(readFileSync(join(__dirname, "..", "src/engine/caserunner-sdk.ts"), "utf8")).not.toMatch(
+      /"\.pi",\s*"agent"/,
+    );
+    expect(scanAuthSource({ PI_CODING_AGENT_DIR: "/x" })).toBe("/x");
   });
 
   it("re-reads the login for every case and never writes it back", async () => {

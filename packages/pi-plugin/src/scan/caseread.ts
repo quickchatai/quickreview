@@ -3,8 +3,16 @@
 // cost, the files it opened), the env it may inherit and where its transcript
 // is kept. The pi child (caserunner.ts `piCaseRunner`) and the in-process SDK
 // session both read through these, so a case answers identically on either.
-import { readdirSync, rmSync, statSync } from "node:fs";
-import { join, posix } from "node:path";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import { GITHUB_TOKEN_ENVS } from "../envstrip.js";
 
@@ -291,4 +299,49 @@ export function pruneTranscripts(dir: string, keep: number, except: string): voi
   } catch {
     // Evidence only: nothing to undo.
   }
+}
+
+/** A transcript's path under `dir`, relative and absolute, with its run
+ * directory made (and the old runs pruned when it is new); null when it cannot
+ * be made. A transcript is evidence, never a reason to fail a case. */
+export function openTranscript(dir: string, id: string): { rel: string; at: string } | null {
+  try {
+    const rel = transcriptFile(id);
+    const at = join(dir, rel);
+    const runDir = rel.includes("/") ? rel.slice(0, rel.indexOf("/")) : null;
+    const fresh = runDir !== null && !existsSync(join(dir, runDir));
+    mkdirSync(dirname(at), { recursive: true });
+    if (fresh) pruneTranscripts(dir, TRANSCRIPT_RUNS_KEPT, runDir);
+    writeFileSync(at, "", { mode: 0o600 });
+    return { rel, at };
+  } catch {
+    return null;
+  }
+}
+
+/** The agent a case names, admitted the same way by every host: a plain agent
+ * name, a readable file under `agentsDir` (each of `candidates`, in order, the
+ * name itself when none are given), parsed, and named as the file it was read
+ * from. `text` is the file as read; `built` the name that was found. */
+export function admitAgent(
+  agentsDir: string,
+  agentName: string,
+  candidates: readonly string[] = [agentName],
+): { ok: true; agent: AgentFile; text: string; built: string } | { ok: false; reason: string } {
+  if (!/^[a-z][a-z0-9-]*$/.test(agentName))
+    return { ok: false, reason: `not an agent name: ${JSON.stringify(agentName)}` };
+  for (const built of new Set(candidates)) {
+    let text: string;
+    let agent: AgentFile | null;
+    try {
+      text = readFileSync(join(agentsDir, `${built}.md`), "utf8");
+      agent = parseAgentFile(text);
+    } catch {
+      continue;
+    }
+    if (agent === null || agent.name !== built)
+      return { ok: false, reason: `${built}.md is not an agent file` };
+    return { ok: true, agent, text, built };
+  }
+  return { ok: false, reason: `no agent ${agentName} in ${agentsDir}` };
 }

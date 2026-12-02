@@ -14,6 +14,7 @@ import { lensTools } from "@quickchatai/pi-quickreview/extensions/lens.js";
 import { toPiTool, textResult } from "@quickchatai/pi-quickreview/extensions/pi-tool.js";
 import {
   BOT_BASH_ENV_ALLOW,
+  ANSWER_MEMORY_TOOLS,
   GIT_CONFIG_PIN_NAMES,
   NO_LENS,
   OPENVIKING_TOOL_NAMES,
@@ -284,9 +285,21 @@ describe("[bot SDK] the model's bash environment (spawnHook)", () => {
     expect(env["GIT_CONFIG_GLOBAL"]).toBe(join(dir, "home", ".gitconfig"));
   });
 
-  it("names the three pin variables sessions.ts sets", () => {
+  it("names the pin variables from sessions.ts, not a copy of them", () => {
     expect([...GIT_CONFIG_PIN_NAMES].sort()).toEqual(
       Object.keys(sessionGitConfigPins("/h")).sort(),
+    );
+    // MUTATION: spell "GIT_CONFIG_SYSTEM" out in src/engine/botsdk.ts — this fails.
+    const src = readFileSync(join(__dirname, "..", "src/engine/botsdk.ts"), "utf8");
+    expect(src).not.toMatch(/["']GIT_CONFIG_(GLOBAL|SYSTEM|NOSYSTEM)["']/);
+  });
+
+  it("spells each memory tool once: the answer's lookups are the registered set minus the write", () => {
+    // MUTATION: list "viking_search" a second time in src/engine/botsdk.ts — this fails.
+    const src = readFileSync(join(__dirname, "..", "src/engine/botsdk.ts"), "utf8");
+    expect(src.match(/"viking_search"/g)).toHaveLength(1);
+    expect([...ANSWER_MEMORY_TOOLS].sort()).toEqual(
+      OPENVIKING_TOOL_NAMES.filter((n) => n !== "viking_write").sort(),
     );
   });
 

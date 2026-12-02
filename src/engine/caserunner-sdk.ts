@@ -39,6 +39,7 @@
 import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
+import { piAgentDir } from "../piagentdir.js";
 import {
   AuthError,
   AuthExpiring,
@@ -154,11 +155,7 @@ export function caseHostRoute(
 /** Where the borrowed login is read from: the scan container's read-only mount
  * of the companion's agent dir, else the process's own pi agent dir. */
 export function scanAuthSource(env: NodeJS.ProcessEnv): string {
-  return (
-    env[SCAN_AUTH_SRC_ENV]?.trim() ||
-    env["PI_CODING_AGENT_DIR"]?.trim() ||
-    join(env["HOME"]?.trim() || homedir(), ".pi", "agent")
-  );
+  return env[SCAN_AUTH_SRC_ENV]?.trim() || piAgentDir(env);
 }
 
 /** How long a login must last for one case. In the scan container the
