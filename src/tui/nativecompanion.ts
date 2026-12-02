@@ -37,9 +37,27 @@ import {
 /** Which companion this TUI runs. */
 export type CompanionKind = "docker" | "native";
 
-/** The tmux server label (`tmux -L`) of the native companion: a server of
- * its own, never the user's default one. */
+/** The tmux server label (`tmux -L`) of the native companion with the
+ * default container name: a server of its own, never the user's default one. */
 export const NATIVE_TMUX_LABEL = "qcr-companion";
+
+/**
+ * The tmux server label for `[companion] container_name`: one server per
+ * configured name, as the container route has one container per name. Two
+ * installs that both call their session `companion` would otherwise share
+ * one server, and the second would adopt, type into and kill the first one's
+ * pi. The default name keeps `NATIVE_TMUX_LABEL` (the server an earlier start
+ * left is still found); any other is prefixed with it — so never the user's
+ * default server — and escaped to a plain socket name, one label per name.
+ */
+export function nativeTmuxLabel(containerName: string): string {
+  if (containerName === NATIVE_TMUX_LABEL) return NATIVE_TMUX_LABEL;
+  const safe = containerName.replace(
+    /[^A-Za-z0-9_.-]/g,
+    (c) => `%${c.codePointAt(0)!.toString(16).padStart(2, "0")}`,
+  );
+  return `${NATIVE_TMUX_LABEL}-${safe}`;
+}
 
 /** What the column and the notices say about a native companion. */
 export const UNSANDBOXED_WARNING =
@@ -136,7 +154,7 @@ const refuse = (stderr: string): DockerResult => ({ ok: false, stdout: "", stder
  * The `DockerRunner` the sidebar, the rollover and the lifecycle drive the
  * native companion through:
  *
- *   exec <name> tmux <args…>    →  tmux -L <label> [-f <conf>] <args…>
+ *   exec <name> tmux <args…>    →  tmux -L <label of name> [-f <conf>] <args…>
  *   exec <name> sh -c <script>  →  sh -c <script, container paths rewritten>
  *
  * The tmux args are passed as they are (send-keys carries what the operator
@@ -149,6 +167,7 @@ export function nativeRunner(
   deps: NativeRunnerDeps = {},
 ): DockerRunner {
   const run = deps.run ?? runCommand;
+  const label = nativeTmuxLabel(containerName);
   return async (argv, opts) => {
     if (argv[0] !== "exec" || argv[1] !== containerName)
       return refuse(
@@ -161,7 +180,7 @@ export function nativeRunner(
         word !== undefined && SERVER_STARTING.has(word) && deps.tmuxConf
           ? ["-f", deps.tmuxConf]
           : [];
-      return run("tmux", ["-L", NATIVE_TMUX_LABEL, ...conf, ...rest], opts);
+      return run("tmux", ["-L", label, ...conf, ...rest], opts);
     }
     if (bin === "sh" && rest[0] === "-c" && rest.length === 2)
       return run("sh", ["-c", toHostPaths(rest[1]!, map)], opts);

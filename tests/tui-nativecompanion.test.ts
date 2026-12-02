@@ -22,6 +22,7 @@ import {
   nativeAgentDir,
   nativePathMap,
   nativeRunner,
+  nativeTmuxLabel,
   probeDocker,
   SelectingCompanion,
   toHostPaths,
@@ -298,6 +299,33 @@ describe("the native runner", () => {
       "cat /workspace/x",
     ]);
     expect(calls[1]![1]).toContain("cat /workspace/x");
+  });
+
+  // Two installs with their own container names may both name their session
+  // `companion`; one tmux server per label would make the second adopt, type
+  // into and kill the first one's pi. MUTATION: return NATIVE_TMUX_LABEL from
+  // nativeTmuxLabel whatever the name — this fails.
+  it("gives each configured container name a tmux server of its own", async () => {
+    const { run, calls } = fakeRun();
+    for (const name of ["qcr-companion", "qcr-companion-work", "acme"])
+      await nativeRunner(name, map, { run })([
+        "exec",
+        name,
+        "tmux",
+        "has-session",
+        "-t",
+        "companion",
+      ]);
+    expect(calls.map(([, a]) => a[1])).toEqual([
+      NATIVE_TMUX_LABEL, // the default name keeps the server an earlier start left
+      "qcr-companion-qcr-companion-work",
+      "qcr-companion-acme",
+    ]);
+    // Never the user's default server, and never a path: one name, one label.
+    expect(nativeTmuxLabel("default")).not.toBe("default");
+    expect(nativeTmuxLabel("a/b")).not.toContain("/");
+    expect(nativeTmuxLabel("a/b")).not.toBe(nativeTmuxLabel("a_b"));
+    expect(nativeTmuxLabel("a%2fb")).not.toBe(nativeTmuxLabel("a/b"));
   });
 
   it("refuses anything that wants a container", async () => {
