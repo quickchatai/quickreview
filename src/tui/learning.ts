@@ -145,6 +145,12 @@ export class LearningStore {
   /** Set when memory answered but partially: one of the two user trees is
    * down, or entries were listed and not readable. */
   memWarn?: string;
+  /** Set when the memory forward settled `off`: the route says memory is off
+   * on this host (no Docker for a local engine, no ssh host to forward to),
+   * with this reason. Nothing was read and nothing failed, so the tabs say
+   * memory is off — never MEMORY UNREACHABLE — and nothing is derived from
+   * the empty `entries` (no defect count, no auto-filing). */
+  memOff?: string;
   /** One-line status of the last verb (also mirrored to app.notice). */
   status?: string;
   filedTotal = 0;
@@ -281,25 +287,19 @@ export class LearningStore {
 
   /** Transport first, then the store. Every path that reads memory goes
    * through this — a read that skips the forward reports "unreachable" for a
-   * transport nobody tried to start. */
+   * transport nobody tried to start, and a read behind a forward the route
+   * settled `off` reports it for a transport that is off on purpose. */
   private async loadMemoryPart(): Promise<void> {
     if (this.deps.forward) {
-      await this.deps.forward.ensure();
+      const fwd = await this.deps.forward.ensure();
       this.app.repaint();
+      if (fwd.state === "off") {
+        this.settleMemoryOff(fwd.detail);
+        return;
+      }
     }
-    const wasError = this.memError;
-    this.entries = await this.memory.read();
-    this.memLoaded = true;
-    this.loadPinProposals();
-    // Reachability is a property of the read, not of the result: an empty
-    // array from a dead store and an empty array from an empty store are the
-    // same array. The store says which one it was.
-    const health = storeHealth(this.memory);
-    this.memError = health?.error;
-    this.memWarn = health?.warning;
-    if (this.memError && this.memError !== wasError)
-      this.app.notice(`✖ memory unreachable: ${this.memError}`);
-    else if (!this.memError && wasError) this.app.notice("memory reachable again");
+    this.memOff = undefined;
+    await this.readMemory();
     if (this.deps.sink && !this.memError) {
       // The sink holds the same store the verbs use (it stamps `filed=` back
       // onto each entry), so "already filed" stays a property of the memory.
@@ -310,8 +310,7 @@ export class LearningStore {
       if (report.filed.length > 0) {
         // The sink stamped `filed=` onto those entries: show them as the store
         // now holds them, so a verb's expected hash is the current one.
-        this.entries = await this.memory.read();
-        this.loadPinProposals();
+        await this.readMemory();
         const ids = report.filed.map((f) => f.id).join(", ");
         this.status = `auto-filed ${ids}`;
         this.app.notice(`memory: auto-filed ${report.filed.length} defect(s): ${ids}`);
@@ -320,7 +319,50 @@ export class LearningStore {
       // must see it — the wayfinder sink's quiet-skip simply never sets one.
       if (report.refused !== undefined) this.status = `issue sink: ${report.refused}`;
       this.filedTotal += report.filed.length;
+      this.app.repaint(); // the status line; each read re-bound as it landed
     }
+  }
+
+  /**
+   * One read, landed whole: the entries, the health of that same read, and
+   * the pin proposals matched to them — and the tabs re-bind their selections
+   * to the new list before anything else runs. Every read of a load lands
+   * here. A list published while a selection still indexes the previous one
+   * lets a verb keystroke in the next await (the defect filer, the reread
+   * after it) address whichever entry took the selected row, with that
+   * entry's own valid hash; entries kept beside an older read's health paint
+   * a dead store as an empty one.
+   */
+  private async readMemory(): Promise<void> {
+    const wasError = this.memError;
+    const entries = await this.memory.read();
+    // Reachability is a property of the read, not of the result: an empty
+    // array from a dead store and an empty array from an empty store are the
+    // same array. The store says which one it was.
+    const health = storeHealth(this.memory);
+    this.entries = entries;
+    this.memLoaded = true;
+    this.memError = health?.error;
+    this.memWarn = health?.warning;
+    this.loadPinProposals();
+    this.loaded("memory");
+    if (this.memError && this.memError !== wasError)
+      this.app.notice(`✖ memory unreachable: ${this.memError}`);
+    else if (!this.memError && wasError) this.app.notice("memory reachable again");
+  }
+
+  /** The forward settled `off`: memory is off on this host, by the route's
+   * own account (its row says so once, with the reason). Nothing is read —
+   * the read would dial a listener nobody started — and the last read's
+   * entries are not shown as if they were current. */
+  private settleMemoryOff(reason: string): void {
+    this.memOff = reason;
+    this.entries = [];
+    this.memLoaded = true;
+    this.memError = undefined;
+    this.memWarn = undefined;
+    this.pinProposals = new Map();
+    this.pinProposalsError = undefined;
     this.loaded("memory");
   }
 
@@ -442,7 +484,7 @@ export class LearningStore {
   reloadDigest(): void {
     this.digest.files = undefined;
     this.digest.listError = undefined;
-    this.guard("digest", () => this.loadDigest());
+    this.guard("digest", () => this.loadDigest(), true);
   }
 
   private async loadDigest(): Promise<void> {

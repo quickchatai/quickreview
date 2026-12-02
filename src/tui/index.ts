@@ -317,6 +317,10 @@ export function buildTuiDriver(
               `memory has not been read yet — nothing to say about ${opts.day}; ask again once the memory tab has loaded`,
             );
           }
+          if (learning.store.memOff !== undefined)
+            throw new Error(
+              `memory is off on this host (${learning.store.memOff}) — nothing to say about ${opts.day}`,
+            );
           const gap = learning.store.memError ?? learning.store.memWarn;
           if (gap !== undefined)
             throw new Error(
@@ -861,8 +865,10 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
     sudoDocker: cfg.sudo_docker,
     sshHost: cfg.ssh_host,
     // OpenViking's own container: the memory sidecar once the VM flips
-    // `[openviking] endpoint = "remote"`, else the daemon container.
+    // `[openviking] endpoint = "remote"`, else the daemon container — and the
+    // port the engine listens on inside it.
     container: tuiMemoryContainer(cfg),
+    remotePort: full.openviking.port,
     // A local engine runs in Docker; with none here, memory is off — said
     // once as the forward's state, never retried as a failure. With no ssh
     // host there is nowhere to forward to: off, with the one remedy, rather

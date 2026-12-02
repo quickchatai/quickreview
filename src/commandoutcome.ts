@@ -18,6 +18,9 @@ export interface CommandWrite {
    * ended with no exit code of its own. Either reads as a null `code`. */
   timedOut?: true;
   noExitCode?: true;
+  /** The runner refused before running the write at all (the TUI's runner
+   * with no ssh host): nothing was sent, whatever `code` says. */
+  notRun?: true;
 }
 
 /** The `reason` of a daemon result file, made safe to paint. Every result
@@ -36,7 +39,9 @@ export function resultReason(value: unknown, fallback: string): string {
 
 /** What a failed command write proves. The write script's own refusal (any
  * exit code but ssh's 255: no commands dir, a symlinked operator dir) is
- * `definite` — nothing was published. A transport failure (ssh exit 255, a
+ * `definite` — nothing was published — and so is the runner's refusal to run
+ * it at all (`notRun`: no ssh host), whose remedy is the setting its stderr
+ * names. A transport failure (ssh exit 255, a
  * timeout or spawn error: no exit code, or a runner's flag saying so) can
  * land after the remote rename published the file, so it is no proof of
  * non-delivery: the caller still reads the daemon's receipt, and says the
@@ -49,7 +54,7 @@ export function commandWriteFailure(
   const why = write.stderr.trim().split("\n").at(-1) ?? "";
   const code = write.timedOut === true || write.noExitCode === true ? null : write.code;
   return {
-    definite: code !== null && code !== 255,
+    definite: write.notRun === true || (code !== null && code !== 255),
     reason: resultReason(why, `exit ${code ?? "?"}`),
   };
 }

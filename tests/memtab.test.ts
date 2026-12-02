@@ -10,7 +10,7 @@ import {
   legacyBlockHash as blockHash,
   parseLegacyMemory as parseMemory,
 } from "../src/memory/legacy-file.js";
-import type { MemoryEntry, MemoryStore } from "../src/memory/store.js";
+import { refOf, type MemoryEntry, type MemoryStore } from "../src/memory/store.js";
 import { WayfinderIssueSink } from "../src/tui/issuesink.js";
 import type { MemoryHealth } from "../src/tui/memory.js";
 import {
@@ -421,6 +421,37 @@ describe("management verbs", () => {
       "lesson about External Apps",
     );
   });
+
+  // The load awaits the defect filer after the read that published the new
+  // timeline: a `p` pressed in that wait addresses the entry the operator
+  // chose, never whichever entry took its row — the neighbour's ref carries
+  // its own valid hash, so the store would pin it.
+  // MUTATION: re-bind the selection only when the whole load ends — red.
+  it("p pressed while the auto-filer runs pins the entry the operator chose", async () => {
+    const mem = new FakeMemory();
+    let filing = 0;
+    let release!: () => void;
+    const sink = {
+      kind: "wayfinder" as const,
+      file: () => {
+        filing += 1;
+        if (filing === 1) return Promise.resolve({ filed: [] });
+        return new Promise<{ filed: [] }>((r) => (release = () => r({ filed: [] })));
+      },
+    };
+    const rig = await loaded({ mem, sink });
+    key(rig, { kind: "down" });
+    const chosen = memoryOrder(rig.learning.store.entries, null)[1]!;
+    // A newer defect lands: the timeline reorders, and the filer is out.
+    mem.md = `<!-- 2026-08-21 10:00:00 [cc] -->\n#bug a newer defect lands.\n\n${SAMPLE}`;
+    rig.learning.store.reloadMemory();
+    await settle();
+    expect(filing).toBe(2);
+    key(rig, { kind: "char", ch: "p" });
+    expect(rig.mem.applied).toEqual([{ op: "pin", ...refOf(chosen) }]);
+    release();
+    await settle();
+  });
 });
 
 describe("a long entry in the reading pane", () => {
@@ -617,6 +648,33 @@ describe("memory unreachable", () => {
     }
   });
 
+  // The filer's reread replaces the entries: their health is that read's
+  // too. MUTATION: keep the first read's health after the reread — red.
+  it("a reread after filing that finds memory gone is UNREACHABLE, never 'holds no entries'", async () => {
+    let dead = false;
+    const memory = new (class extends UnhealthyMemory {
+      override read(): Promise<MemoryEntry[]> {
+        return Promise.resolve(dead ? [] : parseMemory(SAMPLE));
+      }
+      override health(): MemoryHealth {
+        return dead ? { ok: false, namespaces: [], error: DEAD } : { ok: true, namespaces: [] };
+      }
+    })({ ok: true, namespaces: [] });
+    const sink = {
+      kind: "wayfinder" as const,
+      file: () => {
+        dead = true; // the forward drops while the ticket is written
+        return Promise.resolve({ filed: [{ id: "FT-0999", key: "k" }] });
+      },
+    };
+    const rig = await loaded({ memory, sink });
+    expect(rig.learning.store.memError).toBe(DEAD);
+    const screen = screenOf(rig);
+    expect(screen).toContain("MEMORY UNREACHABLE");
+    expect(screen).not.toContain("memory holds no entries");
+    expect(screen).toContain("DEFECT FLAGS (—)");
+  });
+
   it("never auto-files off an unreachable store — an empty read is not 'no defects'", async () => {
     const root = mkdtempSync(join(tmpdir(), "memtab-dead-"));
     mkdirSync(join(root, ".ids"), { recursive: true });
@@ -719,6 +777,49 @@ describe("memory forward on the tab", () => {
     });
     expect(order[0]).toBe("ensure");
     expect(order).toContain("read");
+  });
+
+  // A forward the route settled `off` (no Docker for a local engine, no ssh
+  // host) is memory switched off on this host, said once with its reason. A
+  // read behind it dials a listener nobody started and would paint the store
+  // as broken. MUTATION: read memory whatever ensure() answered — red.
+  it("a forward settled OFF paints memory off with its reason — never MEMORY UNREACHABLE", async () => {
+    const OFF = { ...UP, state: "off" as const, detail: "memory off (no Docker)" };
+    let fwd: typeof UP | typeof OFF = OFF;
+    let reads = 0;
+    const memory = new (class extends UnhealthyMemory {
+      override read(): Promise<MemoryEntry[]> {
+        reads += 1;
+        return super.read();
+      }
+    })({ ok: true, namespaces: [] });
+    const rig = await loaded({
+      memory,
+      forward: { view: () => fwd, ensure: () => Promise.resolve(fwd) },
+    });
+    expect(reads).toBe(0);
+    expect(rig.learning.store.memError).toBeUndefined();
+    expect(rig.learning.store.memOff).toBe("memory off (no Docker)");
+    const screen = screenOf(rig);
+    expect(screen).not.toContain("UNREACHABLE");
+    expect(screen).toContain("MEMORY OFF");
+    expect(screen).toContain("memory off (no Docker)");
+    // Nothing was read, so nothing is counted from it.
+    expect(screen).not.toContain("memory holds no entries");
+    expect(screen).toContain("DEFECT FLAGS (—)");
+    expect(rig.streams.written()).not.toContain("memory unreachable");
+    // The feedback inbox lives in the same memory and says the same.
+    rig.app.tab = "feedback";
+    const feedback = stripAnsi(rig.app.hooks.tabs.feedback!.screen(rig.app, 140, 44).render());
+    expect(feedback).not.toContain("UNREACHABLE");
+    expect(feedback).toContain("MEMORY OFF");
+    // The route comes up (Docker started): r asks the forward again and reads.
+    fwd = UP;
+    rig.learning.store.reloadMemory();
+    await settle();
+    expect(reads).toBe(1);
+    expect(rig.learning.store.memOff).toBeUndefined();
+    expect(screenOf(rig)).toContain("memory holds no entries");
   });
 
   it("paints the forward as it stands at THIS paint — an owned forward's relay counts move between memory reloads", async () => {

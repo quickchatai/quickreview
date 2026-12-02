@@ -26,8 +26,12 @@ export interface StepForwardRequest {
   repoRoot: string;
   /** The memory sidecar's container. */
   container: string;
-  /** `[tui] sudo_docker`: dropped when this user can open the Docker socket. */
+  /** `[tui] sudo_docker`. On this machine's compose route it is dropped when
+   * this user can open the Docker socket; over ssh it is the server's own. */
   sudoDocker: boolean;
+  /** `[openviking] port`, when the config names one: where the engine listens
+   * inside its container. Absent = the forward script's default. */
+  remotePort?: number;
   /** The server route's ssh alias: the forward relays over ssh to that host.
    * Absent: the compose route, a local `docker exec`. */
   sshHost?: string;
@@ -63,12 +67,15 @@ export async function openStepMemoryForward(
     repoRoot: req.repoRoot,
     env,
     local: req.sshHost === undefined,
-    // Sudo is dropped when this user can open the Docker socket without it,
-    // as the TUI does: the relay runs with no terminal for a sudo password.
-    // (Over ssh the forward passes no sudo flag: the server's own stands.)
-    sudoDocker: req.sudoDocker && socketAccess() !== true,
+    // On this machine, sudo is dropped when this user can open the Docker
+    // socket without it, as the TUI does: the relay runs with no terminal for
+    // a sudo password. Over ssh this machine's socket says nothing about the
+    // server's: the route's own `[tui] sudo_docker` stands.
+    sudoDocker:
+      req.sshHost === undefined ? req.sudoDocker && socketAccess() !== true : req.sudoDocker,
     ...(req.sshHost !== undefined ? { sshHost: req.sshHost } : {}),
     container: req.container,
+    ...(req.remotePort !== undefined ? { remotePort: req.remotePort } : {}),
     ...(req.log ? { log: req.log } : {}),
     ...(seams.probe ? { probe: seams.probe } : {}),
     ...(seams.load ? { load: seams.load } : {}),

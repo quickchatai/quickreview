@@ -393,6 +393,12 @@ export function servingPhrase(s: ServingStatus | null | undefined): string {
   return `; NOT SERVING search${s.since ? ` since ${s.since}` : ""}${s.reason ? ` — ${s.reason.slice(0, 200)}` : ""}`;
 }
 
+/** Where a person reads how the memory keys work and are placed: the
+ * published "Keys and confinement" section. A link, not a docs/ path — an
+ * npm install and the release image ship no docs/. */
+export const MEMORY_KEYS_DOC =
+  "https://github.com/quickchatai/quickreview/blob/main/docs/architecture/memory.md#keys-and-confinement";
+
 /** Why memory is off on a host with no Docker outside the release image
  * (src/runhost.ts): the line every reader shows for it, as it stands. */
 export const MEMORY_OFF_NO_DOCKER = "memory off (no Docker)";
@@ -903,7 +909,7 @@ export class MemoryHealthMonitor {
       "MEMORY AUTH FAILED — reviewer memory is refusing a credential the review system uses.",
       ...lines,
       `Since ${this.incident?.since ?? new Date(this.stateSince).toISOString()}. Rounds are NOT blocked — but ${effects.join("; and ")}, until this is fixed.`,
-      "Fix the credential, not the symptom: the key in the secrets mount must be the reviewer USER key the server holds (docs/architecture/memory.md, \"Keys and confinement\"). Never mint or rotate a key from a session.",
+      `Fix the credential, not the symptom: the key in the secrets mount must be the reviewer USER key the server holds (${MEMORY_KEYS_DOC}). Never mint or rotate a key from a session.`,
       this.whoSees(),
     ].join("\n"));
     // An undelivered wake stays due: the next evaluation raises it again.

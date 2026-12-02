@@ -1486,6 +1486,39 @@ describe("the step-scoped memory forward (compose route)", () => {
     expect(await containerFor('[tui]\nmemory_container = "my-memory"\n')).toBe("my-memory");
   });
 
+  // The engine listens on `[openviking] port` inside its container; the
+  // forward the step opens, and the one it tells the operator to run, dial
+  // that port. MUTATION: drop remotePort from withForward's request — red.
+  it("dials the engine port the config names — the forward's default only for the default", async () => {
+    const path = join(dirname(stateDir), "config.toml");
+    const portFor = async (toml: string | null): Promise<number | undefined> => {
+      if (toml === null) rmSync(path, { force: true });
+      else writeFileSync(path, toml);
+      const asked: Array<number | undefined> = [];
+      const a: OnboardAdapters = {
+        ...adapters(fakeServer().fetchFn),
+        memoryForward: async (req) => {
+          asked.push(req.remotePort);
+          return { started: true, detail: "opened for the test", stop: () => {} };
+        },
+      };
+      await new OnboardingEngine([memoryStep(stepOptions())], a).runStep(MEMORY_STEP_ID);
+      return asked[0];
+    };
+    expect(await portFor(null)).toBeUndefined();
+    expect(await portFor("[openviking]\nport = 1933\n")).toBeUndefined();
+    expect(await portFor("[openviking]\nport = 2933\n")).toBe(2933);
+    const flags = forwardFlags({
+      adapters: adapters(fakeServer().fetchFn),
+      input: {},
+      choices: { topology: "vm", vm_ssh_alias: "review-box" },
+      data: {},
+      recordChoice: () => {},
+    });
+    expect(flags).toContain("--remote-port 2933");
+    rmSync(path, { force: true });
+  });
+
   // MUTATION: defaultLoaders(rootOf(ctx.adapters)) in the memory step's
   // loaders (src/onboard/steps/memory.ts) — an npm install's stack dir holds
   // no scripts/, the root key is never minted; this fails.

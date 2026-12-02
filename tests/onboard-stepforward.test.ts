@@ -13,6 +13,7 @@ import type { ForwarderHandle, ForwardModule } from "../src/tui/memforward.js";
 async function argvFor(
   socketAccess: boolean | undefined,
   sshHost?: string,
+  over: { sudoDocker?: boolean; remotePort?: number } = {},
 ): Promise<string[] | undefined> {
   let argv: string[] | undefined;
   const handle: ForwarderHandle = { listen: () => Promise.resolve(1), close: () => {} };
@@ -31,8 +32,9 @@ async function argvFor(
       baseUrl: "http://127.0.0.1:1933",
       repoRoot: "/app",
       container: "quickreview-memory-1",
-      sudoDocker: true,
+      sudoDocker: over.sudoDocker ?? true,
       ...(sshHost !== undefined ? { sshHost } : {}),
+      ...(over.remotePort !== undefined ? { remotePort: over.remotePort } : {}),
     },
     {},
     {
@@ -79,6 +81,34 @@ describe("the step's memory forward on the server route", () => {
       "review-box",
       "--container",
       "quickreview-memory-1",
+    ]);
+  });
+
+  // This machine's Docker socket says nothing about the server's: over ssh
+  // the relay's sudo is the server route's own `[tui] sudo_docker`.
+  // MUTATION: drop sudo over ssh whenever this machine's socket opens — the
+  // case above gains --no-sudo; MUTATION: keep sudo over ssh whatever
+  // sudo_docker says — this fails.
+  it("over ssh, sudo follows [tui] sudo_docker, never this machine's socket", async () => {
+    expect(await argvFor(false, "review-box", { sudoDocker: false })).toEqual([
+      "run",
+      "--ssh-host",
+      "review-box",
+      "--no-sudo",
+      "--container",
+      "quickreview-memory-1",
+    ]);
+  });
+
+  it("dials the engine port the config names", async () => {
+    expect(await argvFor(false, "review-box", { remotePort: 2933 })).toEqual([
+      "run",
+      "--ssh-host",
+      "review-box",
+      "--container",
+      "quickreview-memory-1",
+      "--remote-port",
+      "2933",
     ]);
   });
 });

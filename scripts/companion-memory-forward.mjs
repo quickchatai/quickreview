@@ -1682,7 +1682,7 @@ export async function runVerify({
   if (unclear > 0) {
     log("Inconclusive rows mean the request shape did not match this server — adjust");
     log(
-      'QCR_OV_READ_PATH / QCR_OV_READ_URI / QCR_OV_WRITE_PATH / QCR_OV_AUTH_HEADER (see docs/architecture/memory.md, "Keys and confinement").',
+      "QCR_OV_READ_PATH / QCR_OV_READ_URI / QCR_OV_WRITE_PATH / QCR_OV_AUTH_HEADER (see https://github.com/quickchatai/quickreview/blob/main/docs/architecture/memory.md#keys-and-confinement — the published page: an npm install ships no docs/).",
     );
   }
   return { rows, failed, unclear };

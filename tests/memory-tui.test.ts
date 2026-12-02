@@ -9,7 +9,12 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { boardAnswer, memoryLine } from "../extensions/tui-view.js";
 import type { CurationStatus } from "../src/learner/status.js";
-import { MemoryHealthMonitor, memoryStatusLine, type MemoryStatus } from "../src/memory/health.js";
+import {
+  MEMORY_KEYS_DOC,
+  MemoryHealthMonitor,
+  memoryStatusLine,
+  type MemoryStatus,
+} from "../src/memory/health.js";
 import { StateStore, type StatusSnapshot } from "../src/state.js";
 import {
   maybeWriteCurationAlert,
@@ -404,6 +409,8 @@ describe("ONE issue-tracker ticket per incident older than 2 h", () => {
     expect(body).toContain("daemon key: auth_failed (401 UNAUTHENTICATED: Invalid API Key)");
     expect(body).toContain("sessions' ovcli.conf: ok");
     expect(body).toContain("probe 0/63 ok, 63 auth");
+    // The runbook is the published page: an npm install ships no docs/.
+    expect(body.replace(/\s+/g, " ")).toContain(MEMORY_KEYS_DOC);
 
     // Every later poll: nothing new (this process remembers)…
     expect(maybeFileMemoryIncident(paths, block(), opts(memo))).toEqual({
@@ -603,6 +610,54 @@ describe("memory that answers but does not serve search reaches every surface", 
       "- serving search: NO since 2026-10-06T13:45:00.000Z — the local embedder is unavailable",
     );
     expect(body).toMatch(/its `embedder` block — the local English embedder/);
+  });
+
+  // The ticket's diagnosis follows the outage's cause, as the daemon's wake
+  // does: a refused credential is an auth incident, and a down incident is
+  // memory not answering or not serving — whatever an earlier probe said of
+  // the keys. MUTATION: pick the sentence from credentials.daemon alone — red.
+  it("the ticket's diagnosis names the cause — never a credential to recover when both work", () => {
+    const fileOne = (m: MemoryStatus): string => {
+      const root = tempDir("qcr-tracker-");
+      mkdirSync(join(root, ".ids"), { recursive: true });
+      writeFileSync(join(root, ".ids", "0545"), "x\n");
+      const paths = { root, effort: "review-sandbox", parent: "FT-0026" };
+      const out = maybeFileMemoryIncident(paths, m, {
+        fresh: true,
+        now: new Date(Date.parse("2026-10-06T13:55:00.000Z") + 3 * HOURS),
+        afterMs: 2 * HOURS,
+        memo: newIncidentFilerMemo(),
+      });
+      if (out.kind !== "filed") throw new Error(`not filed: ${out.kind}`);
+      const question = readFileSync(
+        join(root, "efforts", paths.effort, "tickets", out.file),
+        "utf8",
+      )
+        .split("## Question")[1]!
+        .split("## What status.json said")[0]!;
+      return question.replace(/\s+/g, " ");
+    };
+    const searchDown = fileOne(notServing());
+    expect(searchDown).not.toMatch(/credential/i);
+    expect(searchDown).toContain("answers but has not served search");
+    expect(searchDown).toContain("nothing written is vectorized");
+    // Silent, with both keys last seen working: memory does not answer.
+    const silent = fileOne(notServing({ down_cause: "unanswered" }));
+    expect(silent).not.toMatch(/credential/i);
+    expect(silent).toContain("no authenticated answer");
+    // A refused key is still said by which key, in the alert's own words.
+    const sessionsRefused = fileOne(
+      block({
+        state: "auth_failed",
+        incident: { kind: "auth_failed", since: "2026-10-06T13:55:00.000Z" },
+        credentials: {
+          daemon: { result: "ok", status: 200, code: "", ms: 3, at: SINCE, source: "probe" },
+          sessions: block().credentials.daemon,
+        },
+      }),
+    );
+    expect(sessionsRefused).toContain("with the sessions' ovcli.conf refused");
+    expect(sessionsRefused).not.toContain("with the daemon key refused");
   });
 
   it("the companion's line and the alert body carry the reason", () => {

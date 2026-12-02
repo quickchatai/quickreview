@@ -873,6 +873,8 @@ function loginMountOf(root: string, home: string): string | null {
 export function forwardFlags(ctx: StepContext): string {
   const facts = remoteFactsFor(ctx.adapters, ctx.choices);
   const sudo = facts.sudo ? [] : ["--no-sudo"];
+  const enginePort = configuredEnginePort(ctx);
+  const port = enginePort !== undefined ? ["--remote-port", String(enginePort)] : [];
   if (topologyOf(ctx.choices) === "vm") {
     return [
       "--ssh-host",
@@ -880,6 +882,7 @@ export function forwardFlags(ctx: StepContext): string {
       "--container",
       shellQuote(facts.memoryContainer),
       ...sudo,
+      ...port,
     ].join(" ");
   }
   // The memory sidecar's container NAME (stable across a recreate, unlike its
@@ -889,7 +892,25 @@ export function forwardFlags(ctx: StepContext): string {
     "--container",
     `"$(${facts.sudo ? "sudo " : ""}docker compose ps --format '{{.Name}}' ${MEMORY_SERVICE})"`,
     ...sudo,
+    ...port,
   ].join(" ");
+}
+
+/** `[openviking] port` when the live config names one other than the
+ * default: where the engine listens inside its container, which the forward
+ * dials (the script's `--remote-port`). Undefined for the default, a config
+ * not written yet or one that does not load — the script's default is the
+ * config's default. */
+function configuredEnginePort(ctx: StepContext): number | undefined {
+  const text = readTextOrNull(interviewConfigPath(ctx));
+  if (text === null) return undefined;
+  let port: number;
+  try {
+    port = parseConfig(text).openviking.port;
+  } catch {
+    return undefined;
+  }
+  return port === OPENVIKING_DEFAULTS.port ? undefined : port;
 }
 
 /** The container the step's own forward relays into: on the server route,
@@ -1510,12 +1531,14 @@ export function memoryStep(opts: MemoryStepOptions = {}): OnboardingStep {
     const facts = remoteFactsFor(ctx.adapters, ctx.choices);
     if (!open || declined || (vm && facts.alias === "")) return body();
     let forward: Awaited<ReturnType<typeof open>> = null;
+    const enginePort = configuredEnginePort(ctx);
     try {
       forward = await open({
         baseUrl: resolvePaths(opts, ctx).base,
         repoRoot: appRoot(),
         container: forwardMemoryContainer(ctx, facts),
         sudoDocker: facts.sudo,
+        ...(enginePort !== undefined ? { remotePort: enginePort } : {}),
         ...(vm ? { sshHost: facts.alias } : {}),
         log: (line) => ctx.adapters.log?.(line),
       });

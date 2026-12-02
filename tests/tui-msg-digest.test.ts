@@ -889,6 +889,34 @@ describe("digest tab", () => {
     await settle();
     expect(stripAnsi(tab.screen(rig.app, 100, 24).render())).toContain("digest 2026-08-20");
   });
+
+  // An explicit reload pressed while an earlier listing is in flight is owed
+  // its own listing once that one answers: the running one may predate what
+  // the operator refreshed for, and its failure would otherwise latch until
+  // the next `r`. MUTATION: drop `explicit` from reloadDigest's guard — red.
+  it("r during a listing in flight lists again once it answers — never dropped", async () => {
+    const answers: Array<(files: string[] | undefined) => void> = [];
+    const rig = learningRig({
+      digestFetcher: {
+        list: () => new Promise((res) => answers.push(res)),
+        read: async (f) => `# body of ${f}`,
+      },
+    });
+    rig.app.tab = "digest";
+    const tab = rig.app.hooks.tabs.digest!;
+    tab.screen(rig.app, 100, 24); // the paint starts listing A
+    await settle();
+    expect(answers).toHaveLength(1);
+    tab.key(rig.app, { kind: "refresh" }); // pressed while A is out
+    answers.shift()!(undefined); // A fails
+    await settle();
+    expect(answers, "the refresh's own listing").toHaveLength(1);
+    answers.shift()!(["2026-08-20.md"]);
+    await settle();
+    const screen = stripAnsi(tab.screen(rig.app, 100, 24).render());
+    expect(screen).toContain("body of 2026-08-20.md");
+    expect(screen).not.toContain("could not read");
+  });
 });
 
 // ---- `?` help on a non-board tab ---------------------------------------------

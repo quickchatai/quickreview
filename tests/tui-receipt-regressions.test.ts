@@ -5,7 +5,7 @@ import { CommandDrainSender } from "../src/tui/deploy-drain.js";
 import { PrLeverSender } from "../src/tui/prpause.js";
 import { LessonSwitchSender } from "../src/tui/lessonswitch.js";
 import { GithubIssueSink } from "../src/tui/issuesink.js";
-import { type SshRunner } from "../src/tui/remote.js";
+import { realSshRunner, type SshRunner } from "../src/tui/remote.js";
 import { FakeMemory } from "./helpers/tui-rig.js";
 
 const now = () => new Date("2026-08-13T12:00:00Z");
@@ -174,6 +174,25 @@ describe("an unconfirmed command write still reads the daemon's receipt", () => 
       expect(out.ok).toBe(false);
       expect(out.reason).toMatch(/outcome unknown/);
       expect(out.reason).toContain("Connection reset");
+    },
+  );
+
+  // The runner refused before running anything (an empty ssh host): nothing
+  // was sent, so the refusal is definite and names the missing setting.
+  // MUTATION: drop `notRun` from commandWriteFailure — this fails.
+  it.each(senders)(
+    "%s: an empty ssh host is a definite refusal — nothing was sent, no receipt is read",
+    async (_n, ask) => {
+      const probes: string[][] = [];
+      const ssh: SshRunner = (_host, argv, opts) => {
+        if (argv.some((a) => a.includes(".result.json"))) probes.push(argv);
+        return realSshRunner("", argv, opts);
+      };
+      const out = await ask(ssh)();
+      expect(out.ok).toBe(false);
+      expect(out.reason).toContain("ssh_host is empty");
+      expect(out.reason).not.toMatch(/outcome unknown/);
+      expect(probes).toEqual([]);
     },
   );
 
