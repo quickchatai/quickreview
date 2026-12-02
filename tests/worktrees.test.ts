@@ -372,6 +372,32 @@ describe("network git commands are bounded", () => {
     expect(existsSync(join(a, ".git"))).toBe(true);
     expect(existsSync(join(a, "README.md"))).toBe(true);
   });
+
+  // `git clone` makes its `.git` first and fills the tree after: a caller that
+  // arrives mid-clone saw a clone and returned into a half-populated directory.
+  // MUTATION: test existsSync(.git) before the BASE_CLONES lookup again — the
+  // late caller returns while the first is still checking out; this fails.
+  it("a caller arriving mid-clone waits for the clone, whatever the directory already shows", async () => {
+    let finished = false;
+    const run: ExecFn = async (cmd, args, opts) => {
+      if (args.includes("clone")) {
+        const res = await nodeExec(cmd, args, opts);
+        await new Promise((r) => setTimeout(r, 150));
+        finished = true;
+        return res;
+      }
+      return nodeExec(cmd, args, opts);
+    };
+    const make = () =>
+      new WorktreeManager({ root, repo: "exampleorg/example-app", cloneUrl: origin, run });
+    const first = make().ensureBaseClone();
+    await new Promise((r) => setTimeout(r, 60));
+    expect(existsSync(join(root, "example-app", ".git"))).toBe(true);
+    expect(finished).toBe(false);
+    await make().ensureBaseClone();
+    expect(finished).toBe(true);
+    await first;
+  });
 });
 
 describe("WorktreeManager", () => {

@@ -477,6 +477,11 @@ export class WorktreeManager {
     // anchored `/<name>/` rule describes.
     if (resolve(dirname(this.basePath)) === resolve(this.root))
       ensureLocallyIgnored(this.root, basename(this.basePath));
+    // A clone in flight has its `.git` before it has its tree: a caller that
+    // arrives meanwhile waits for it, whatever the directory already shows.
+    const key = resolve(this.basePath);
+    const inFlight = BASE_CLONES.get(key);
+    if (inFlight) return inFlight;
     if (existsSync(join(this.basePath, ".git"))) {
       if (!this.originChecked) {
         await this.retargetOrigin();
@@ -484,9 +489,6 @@ export class WorktreeManager {
       }
       return this.basePath;
     }
-    const key = resolve(this.basePath);
-    const inFlight = BASE_CLONES.get(key);
-    if (inFlight) return inFlight;
     const clone = this.cloneBase().finally(() => BASE_CLONES.delete(key));
     BASE_CLONES.set(key, clone);
     return clone;
