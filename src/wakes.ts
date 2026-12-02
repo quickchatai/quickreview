@@ -28,6 +28,7 @@ import { randomUUID } from "node:crypto";
 import { MAX_LINE_BYTES } from "./ipc/protocol.js";
 import type { WakeBatch } from "./ipc/workerspec.js";
 import { AUTHOR_REPLY_WAKE_HEADING } from "./pingpong.js";
+import { parseRecheckPromptMarker } from "@quickchatai/pi-quickreview/src/types.js";
 import {
   AUTHOR_REPLY_WAKE_REASON,
   OPERATOR_RECOVERED_WAKE_PREFIX,
@@ -368,9 +369,19 @@ function claimNextDelivery(
  * oldest unit first, never overtaken), the same lease, and a batch id that names its
  * wakes, so a worker that died after delivering a batch but before acking it does not
  * deliver it twice: its successor finds the id's marker in the session JSONL.
+ *
+ * The ack is the delivery of every recheck question in the batch, recorded on its
+ * claim with the ack itself: the question went out inside the round's command, so no
+ * command carries its marker for the receipt sweep to find, and without the record
+ * the sweep would read "never delivered" and ask it again (or release a push claim).
+ * The injecting flush records nothing of the kind: it hands a wake to a command
+ * slot that may yet fail, and the sweep reads that command.
  */
 export class HeldWakeHandoff {
-  private readonly out = new Map<string, { pr: number; ids: number[]; token: string }>();
+  private readonly out = new Map<
+    string,
+    { pr: number; ids: number[]; token: string; rechecks: string[] }
+  >();
 
   constructor(private readonly store: StateStore) {}
 
@@ -390,7 +401,14 @@ export class HeldWakeHandoff {
     const claimed = claimNextDelivery(this.store, pr);
     if (!claimed) return [];
     const id = `held.${claimed.ids.join(".")}`;
-    this.out.set(id, { pr, ids: claimed.ids, token: claimed.token });
+    // The recheck claims this delivery answers: a recheck nudge carries its
+    // claim's marker (`stampPrompt`), and only this PR's counts.
+    const rechecks = claimed.wakes.flatMap((wake) => {
+      if (!wake.reason.startsWith(RECHECK_WAKE_PREFIX)) return [];
+      const claim = parseRecheckPromptMarker(wake.payload);
+      return claim && claim.pr === pr ? [claim.fingerprint] : [];
+    });
+    this.out.set(id, { pr, ids: claimed.ids, token: claimed.token, rechecks });
     if (claimed.wakes.length > 1)
       this.store.logEvent("wakes_coalesced", pr, {
         ids: claimed.ids,
@@ -405,7 +423,12 @@ export class HeldWakeHandoff {
     const taken = this.out.get(id);
     if (!taken || taken.pr !== pr) throw new Error(`no wake delivery ${id} is out for #${pr}`);
     this.out.delete(id);
-    if (!this.store.ackHeldWakeBatch(taken.ids, taken.token)) {
+    const acked = this.store.db.transaction((): boolean => {
+      if (!this.store.ackHeldWakeBatch(taken.ids, taken.token)) return false;
+      for (const fingerprint of taken.rechecks) this.store.markRecheckReceipt(pr, fingerprint);
+      return true;
+    })();
+    if (!acked) {
       this.store.logEvent("wake_ack_lost", pr, { ids: taken.ids, via: "worker" });
       return;
     }
