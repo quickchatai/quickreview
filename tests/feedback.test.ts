@@ -689,6 +689,32 @@ describe("applyInterpretation — feedback routing", () => {
     ]);
   });
 
+  // A host with no Docker switched memory off while the config says on: the
+  // close's signal is skipped as the operator's off is, and says why.
+  // MUTATION: drop `memoryOffNote` from the close's ledgerFeedbackSignal call
+  // in webhook.ts — this fails.
+  it("a merge over a block on a host with memory off says the host's reason, not the config's", async () => {
+    const meta = { number: 4242, title: "t", author: "alice", head_sha: "s" };
+    const off = { ...cfg, openviking: { ...cfg.openviking, enabled: false } };
+    store.upsertPr(prRow("awaiting_author"));
+    await applyInterpretation(
+      {
+        cfg: off,
+        store,
+        feedbackMemoryOwed: false,
+        feedbackMemoryOffNote: "memory off (no Docker): the host's reason",
+      } as never,
+      { kind: "closed", pr: 4242, merged: true, meta },
+    );
+    expect(store.feedbackSignalsFor(4242)).toMatchObject([
+      {
+        kind: "merged_over_block",
+        memory_state: "skipped",
+        memory_last_error: "memory off (no Docker): the host's reason",
+      },
+    ]);
+  });
+
   // An accepted close whose cleanup failed is retried from the inbox, maybe
   // on a later ops day. Its close transaction ledgered the signal once, under
   // the day the close was applied; the retry replays the transaction's cached

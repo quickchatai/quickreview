@@ -972,6 +972,9 @@ export async function applyInterpretation(
      * memory configured on, even in a boot that cannot open it (its rows wait
      * `pending` for a later clean boot). Default `cfg.openviking.enabled`. */
     feedbackMemoryOwed?: boolean;
+    /** Why memory is off when it is not owed and not the operator's off (a
+     * host with no Docker): a skipped row's note. */
+    feedbackMemoryOffNote?: string;
     onPrTouched?: (pr: number) => void | Promise<void>;
     onAuthorReply?: (i: Extract<Interpretation, { kind: "author_reply" }>) => void | Promise<void>;
     onAuthorPrComment?: (
@@ -1077,6 +1080,9 @@ export async function applyInterpretation(
             {
               timezone: cfg.ops.timezone,
               memoryEnabled: deps.feedbackMemoryOwed ?? cfg.openviking.enabled,
+              ...(deps.feedbackMemoryOffNote !== undefined
+                ? { memoryOffNote: deps.feedbackMemoryOffNote }
+                : {}),
             },
           );
       });

@@ -310,6 +310,10 @@ export interface DaemonDeps {
    * Default `cfg.openviking.enabled`; false is the operator's off, whose rows
    * are `skipped`. Handed to the close paths that ledger a signal themselves. */
   feedbackMemoryOwed?: boolean;
+  /** Why memory is off when it is neither owed nor the operator's off (a
+   * host with no Docker, `hostMemoryOffNote`): the note a skipped row
+   * carries. Handed to the same close paths. */
+  feedbackMemoryOffNote?: string;
   /** Extra periodic work (EOD timer arm, command watcher)
    * started after the core loops; wired by src/wire.ts. */
   onStart?: (daemon: Daemon) => Promise<void> | void;
@@ -812,6 +816,9 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
         ...(deps.feedbackMemoryOwed !== undefined
           ? { feedbackMemoryOwed: deps.feedbackMemoryOwed }
           : {}),
+        ...(deps.feedbackMemoryOffNote !== undefined
+          ? { feedbackMemoryOffNote: deps.feedbackMemoryOffNote }
+          : {}),
         onPrTouched: async () => {
           await pump();
         },
@@ -998,6 +1005,9 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
         store,
         ...(deps.feedbackMemoryOwed !== undefined
           ? { feedbackMemoryOwed: deps.feedbackMemoryOwed }
+          : {}),
+        ...(deps.feedbackMemoryOffNote !== undefined
+          ? { feedbackMemoryOffNote: deps.feedbackMemoryOffNote }
           : {}),
         adapter: gh,
         hooks,
