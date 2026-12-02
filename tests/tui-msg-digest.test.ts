@@ -23,7 +23,7 @@ import {
   styleDigestLine,
   type DigestState,
 } from "../src/tui/digesttab.js";
-import { HEADING } from "../src/tui/design.js";
+import { HEADING, MUTED, WARN } from "../src/tui/design.js";
 import { displayWidth, stripAnsi } from "../src/tui/paint.js";
 import type { ControlRequest, ControlSender } from "../src/tui/livecontrol.js";
 import type { PrRuntime, StatusSnapshot } from "../src/state.js";
@@ -444,6 +444,56 @@ describe("digest tab", () => {
     expect(headRows.length).toBeGreaterThan(1);
     for (const r of headRows) expect(r).toContain(HEADING);
     for (const line of frame.lines) expect(displayWidth(line)).toBe(60);
+  });
+
+  // The status lines in the document's place are read whole too: a cause
+  // cut at the border is the part of it the operator needed. MUTATION: make
+  // digesttab.ts statusRows return the status as one row — the tail is cut, red.
+  it.each<[string, DigestState, string]>([
+    [
+      "could not list",
+      {
+        back: 0,
+        scroll: 0,
+        listError: "ssh: connect to host vm port 22: Connection timed out after 30 s LISTTAIL",
+      },
+      "could not read — ssh: connect to host vm port 22: Connection timed out after 30 s LISTTAIL · r retries",
+    ],
+    [
+      "could not read",
+      {
+        files: ["2026-08-12.md"],
+        back: 0,
+        scroll: 0,
+        contentError: "cat: permission denied while reading the digest file READTAIL",
+      },
+      "could not read — cat: permission denied while reading the digest file READTAIL · r retries",
+    ],
+    [
+      "loading",
+      { files: ["2026-08-12-with-a-long-name-LOADTAIL.md"], back: 0, scroll: 0 },
+      "loading 2026-08-12-with-a-long-name-LOADTAIL.md…",
+    ],
+    [
+      "none yet",
+      { files: [], back: 0, scroll: 0 },
+      "none yet — the EOD sweep writes digest/<date>.md once a day, at [eod] time",
+    ],
+  ])("a %s status wider than the tab wraps onto the rows below, never cut", (_k, st, whole) => {
+    const frame = renderDigestTab(st, false, "2026-08-13", 40, 24);
+    const words = (t: string): string => t.replace(/[│\s]/g, "");
+    const rows = frame.lines.slice(1, -1);
+    const first = rows.findIndex((l) => stripAnsi(l).includes(whole.split(" ")[0]!));
+    const painted: string[] = [];
+    for (let i = first; i >= 0 && i < rows.length && words(stripAnsi(rows[i]!)) !== ""; i++)
+      painted.push(rows[i]!);
+    expect(painted.length).toBeGreaterThan(1); // it took more than one row
+    // Every character of the status is on screen, in order: nothing was cut.
+    expect(words(painted.map(stripAnsi).join(""))).toBe(words(whole));
+    // Every row of it keeps the status's colour.
+    const style = whole.startsWith("could not read") ? WARN : MUTED;
+    for (const l of painted) expect(l).toContain(style);
+    for (const line of frame.lines) expect(displayWidth(line)).toBe(40);
   });
 
   it("paints no carriage return or terminal control from the document", () => {
