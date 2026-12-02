@@ -5,7 +5,7 @@
 // stub-wired, test-friendly core.
 import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   fsSecretReader,
   ingressHostnameFile,
@@ -96,9 +96,11 @@ import {
   LocalEmbedderSupervisor,
   OpenVikingClient,
   OpenVikingSupervisor,
+  REEMBED_STATUS_FILE,
   ReembedDriver,
   keyFromFile,
   memoryServing,
+  readPublishedReembedStatus,
   openVikingContextAssembler,
   openVikingStore,
   type OvRequestRecord,
@@ -900,6 +902,10 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
   // Timer-armed, never awaited; its block rides inside the heartbeat's
   // `openviking` entry.
   let reembed: ReembedDriver | null = null;
+  // Under the memory sidecar (endpoint = "remote") the driver and its journal
+  // are the sidecar's: the block it publishes in the directory the two share
+  // (REEMBED_STATUS_FILE, beside the provisioning report) rides instead.
+  let publishedReembed: string | null = null;
   // Worker liveness: the archiver, the startup orphan sweep and operator
   // recovery read the supervisor's lease files, never a tmux listing.
   const workerLive = createWorkerLiveness({ runDir: runDirOf(join(root, "state")) });
@@ -1092,14 +1098,19 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
     piSessionsDir: piAuthWatchDirs(sessions),
     // The memory engine's heartbeat block — a cached, synchronous
     // read of the supervisor's last health + /proc sample, plus the reembed
-    // journal (one small synchronous file read per heartbeat) and the local
-    // embedder's status.
+    // journal — this daemon's driver, or under the sidecar the block it
+    // published (one small synchronous file read per heartbeat either way) —
+    // and the local embedder's status.
     openvikingStatus: () => {
       const status = openviking?.status();
       if (!status) return status;
       return {
         ...status,
-        ...(reembed ? { reembed: reembed.status() } : {}),
+        ...(reembed
+          ? { reembed: reembed.status() }
+          : publishedReembed
+            ? { reembed: readPublishedReembedStatus(publishedReembed) }
+            : {}),
         ...(localEmbedder ? { embedder: localEmbedder.status() } : {}),
       };
     },
@@ -1255,7 +1266,8 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
       const supervisor = openviking;
       // Under the memory sidecar (endpoint = remote) the store, its journal
       // and the re-embed migration live in the sidecar, which runs its own
-      // driver at its boot: this daemon has neither the journal nor ov.conf.
+      // driver at its boot: this daemon has neither the journal nor ov.conf,
+      // and reads the block the sidecar publishes instead.
       if (cfg.openviking.endpoint === "local") {
         reembed = new ReembedDriver({
           cfg: cfg.openviking,
@@ -1265,6 +1277,8 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
           log,
         });
         reembed.start();
+      } else if (cfg.openviking.enabled) {
+        publishedReembed = join(dirname(provisionReportPath(root)), REEMBED_STATUS_FILE);
       }
 
       // Lens agents: expand {{include:...}} + per-pass model overrides into

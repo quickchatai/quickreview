@@ -17,12 +17,11 @@
 // ONLY WHEN IT IS THE EMBEDDER IN USE. The daemon starts it when config.toml
 // says `local` AND the ov.conf the entrypoint rendered routes embeddings to
 // this config's loopback URL. Anything else — a hosted opt-in, an ov.conf from
-// an entrypoint that predates the local embedder (a `sync` without the
-// `rebuild` the image needs) — is reported (`state: "off"`, with the reason) and nothing is
-// spawned: a service nobody calls would only burn a CPU of the two. A file it
-// needs that is missing is reported ONCE (`unavailable`), like the server's
-// binary on a dev PC — it will not appear without a rebuild, so retrying is
-// noise.
+// an entrypoint that predates the local embedder (an older memory image) — is
+// reported (`state: "off"`, with the reason) and nothing is spawned: a service
+// nobody calls would only burn a CPU of the two. A file it needs that is
+// missing is reported ONCE (`unavailable`), like the server's binary on a dev
+// PC — it will not appear without a newer image, so retrying is noise.
 //
 // UNDER THE MEMORY SIDECAR (`[openviking] endpoint = "remote"`) the sidecar
 // runs this service beside the server, with this same class: the daemon has
@@ -97,6 +96,13 @@ export function localEmbedderArgv(spec: LocalEmbedderSpec): string[] {
   ];
 }
 
+/** How an install gets a memory image that carries the local embedder: a
+ * release, pulled. `scripts/deploy.sh` builds nothing on the VM and refuses
+ * `rebuild`. */
+const NEWER_MEMORY_IMAGE =
+  "run a release whose memory image carries it (server: scripts/deploy.sh release <version>; " +
+  "laptop: QCR_VERSION in the project .env, then docker compose pull --ignore-buildable && docker compose up -d)";
+
 /**
  * Does the rendered ov.conf route embeddings to THIS config's local
  * embedder? `null` when it does, else why not — said in the heartbeat, because
@@ -127,7 +133,7 @@ export function localEmbedderOffReason(
   if (apiBase === "")
     return (
       `${head} — rendered by an entrypoint that predates the local English embedder? ` +
-      "It ships with the image: scripts/deploy.sh rebuild"
+      `It ships with the memory image: ${NEWER_MEMORY_IMAGE}`
     );
   if (/^http:\/\/127\.0\.0\.1:\d+\/v1$/.test(apiBase))
     return (
@@ -314,7 +320,7 @@ export class LocalEmbedderSupervisor {
         this.reason =
           `${what} not found: ${path}` +
           (what === "model file"
-            ? " — the image carries it; this one predates it (scripts/deploy.sh rebuild)"
+            ? ` — the memory image carries it and this one predates it: ${NEWER_MEMORY_IMAGE}`
             : "");
         this.log(
           `openviking: local embedder unavailable — ${this.reason} (memory search degrades)`,

@@ -2,7 +2,13 @@
 // the container, on loopback :1933, plus its health gate and heartbeat block.
 // Nothing here is on a review round's critical path — see supervisor.ts.
 export { probeHealth, type FetchLike, type ProbeOptions } from "./health.js";
-export { ProcSampler, parseProcStat, type ProcStat, type ProcSamplerDeps } from "./proc.js";
+export {
+  ProcSampler,
+  hostPageBytes,
+  parseProcStat,
+  type ProcStat,
+  type ProcSamplerDeps,
+} from "./proc.js";
 export {
   OpenVikingSupervisor,
   type Schedule,
@@ -39,9 +45,12 @@ export {
 export {
   REEMBED_POLL_MS,
   REEMBED_RETRY_MS,
+  REEMBED_STATUS_FILE,
   ReembedDriver,
   loadReembedModule,
+  readPublishedReembedStatus,
   reembedNamespaces,
+  writeReembedStatus,
   type OperatorReembedResult,
   type ReembedDriverDeps,
   type ReembedFetch,

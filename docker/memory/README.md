@@ -61,4 +61,6 @@ provisioning report, `provision.json`, goes to `/opt/quickreview/report`
 there and read-only at the daemon's `/opt/qcr/state/openviking`, where the
 daemon reads it at boot, as `docker-compose.yml` and `deploy/qcr-update.sh`
 do. The daemon no longer runs the re-embed driver under `remote`; the sidecar
-does.
+does, and publishes the driver's block beside the report
+(`reembed-status.json`), which the daemon's heartbeat carries as
+`openviking.reembed`.

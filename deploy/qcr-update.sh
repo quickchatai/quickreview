@@ -811,7 +811,8 @@ mem_args=(
   --network "${C[MEMORY_NETWORK]}"
   # no published port: OpenViking answers on the container network only
   -v "${C[MEMORY_STATE_DIR]}:${C[OPENVIKING_HOME]}"
-  # where its boot provisioning writes the report the daemon reads (provision.json)
+  # where its boot provisioning writes the report the daemon reads (provision.json),
+  # and the sidecar its re-embed block (reembed-status.json)
   -v "$ROOT/memory-report:/opt/quickreview/report"
   -v "$ROOT/secrets:/opt/quickreview/secrets:ro"
   -v "$ROOT/config-home:/opt/quickreview/config-home:ro"

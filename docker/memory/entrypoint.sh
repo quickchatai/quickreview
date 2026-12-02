@@ -86,6 +86,11 @@ if [[ -z "${QCR_OPENVIKING_PROVISION_USERS:-}" ]]; then
   OV_PROVISION_USERS="$(ov_config_value provision_users)"
   OV_PROVISION_USERS="${OV_PROVISION_USERS:-reviewer,companion}"
 fi
+# The namespace this host re-embeds: config.toml [openviking] user, the one the
+# re-embed driver in sidecar-main resumes with the reviewer key
+# (src/openviking/reembed.ts), so `prepare` journals that one as pending.
+OV_USER="$(ov_config_value user)"
+OV_USER="${OV_USER:-reviewer}"
 # The ov.conf the permanent server opens (config.toml [openviking] config_file,
 # by default <home>/ov.conf; src/openviking/supervisor.ts): the boot renders,
 # migrates and provisions against that same file. Without a readable config,
@@ -144,14 +149,14 @@ node "$APP/scripts/openviking-ov-conf.mjs" \
 # collection was built under a different embedder than ov.conf now names holds
 # vectors the new embedder cannot read, and the server refuses to start on it.
 # `prepare` moves that collection ASIDE (never deletes - the old vectors are
-# the rollback) and journals every provisioned namespace as pending in
-# reembed.json; the re-embed driver in sidecar-main rebuilds reviewer memory
+# the rollback) and journals every provisioned namespace in reembed.json,
+# $OV_USER's as pending; the re-embed driver in sidecar-main rebuilds that one
 # through the server's reindex API once /ready passes, and any other namespace
 # is its key holder's (docs/memory-embeddings.md). On a matching store this is
 # a no-op in milliseconds, every boot. Exit 0 by contract, `||` as belt.
 node "$APP/scripts/openviking-reembed.mjs" prepare \
   --home "$OV_HOME" --config "$OV_CONF" \
-  --users "$OV_PROVISION_USERS" --user reviewer \
+  --users "$OV_PROVISION_USERS" --user "$OV_USER" \
   || echo "openviking: embedder migration check did not complete - the server may refuse to start on a mismatched store until an operator looks (docs/memory-embeddings.md)" >&2
 
 # Boot provisioning - idempotent: it CREATES a missing user, LEAVES an existing
@@ -186,6 +191,8 @@ node "$APP/scripts/openviking-provision.mjs" \
 fi
 
 # PID 1 is the supervisor: it owns the server, the embedder and the re-embed
-# driver, and stops them on SIGTERM.
+# driver, and stops them on SIGTERM. It publishes the driver's block beside the
+# provisioning report, in the directory the daemon reads.
 export QCR_OPENVIKING_BIND_HOST="$OV_BIND_HOST"
+export QCR_OPENVIKING_PROVISION_REPORT="$OV_PROVISION_REPORT"
 exec node "$APP/dist/src/openviking/sidecar-main.js"

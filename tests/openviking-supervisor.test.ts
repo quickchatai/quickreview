@@ -7,7 +7,7 @@
 import { describe, expect, it } from "vitest";
 import { EventEmitter } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { endianness, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   OPENVIKING_DEFAULTS,
@@ -20,6 +20,7 @@ import { stubSessionHooks } from "../src/stubs.js";
 import {
   OpenVikingSupervisor,
   ProcSampler,
+  hostPageBytes,
   parseProcStat,
   probeHealth,
   type FetchLike,
@@ -179,6 +180,7 @@ describe("parseProcStat", () => {
     const sampler = new ProcSampler({
       readStat: () => line("ov", ticks, 0, 100_000),
       now: () => ms,
+      pageBytes: 4096,
     });
     const first = sampler.sample(7);
     expect(first?.rss_bytes).toBe(100_000 * 4096);
@@ -188,6 +190,60 @@ describe("parseProcStat", () => {
     ticks = 200;
     ms = 4000;
     expect(sampler.sample(7)?.cpu_pct).toBeCloseTo(50, 1);
+  });
+
+  // `rss` counts kernel pages, and a page is 16 KiB or 64 KiB on some arm64
+  // and ppc64 kernels.
+  // MUTATION: multiply rss by a fixed 4096 again — a 64 KiB-page host reads
+  // sixteen times low and this fails.
+  it("RSS is the page count times the kernel's page size, never an assumed 4 KiB", () => {
+    const sampler = new ProcSampler({ readStat: () => line("ov", 0, 0, 1000), pageBytes: 65_536 });
+    expect(sampler.sample(7)?.rss_bytes).toBe(1000 * 65_536);
+  });
+
+  it("the page size is the auxiliary vector's AT_PAGESZ; unreadable, 4 KiB", () => {
+    const le = endianness() === "LE";
+    const auxv = (pairs: Array<[number, number]>): Buffer => {
+      const b = Buffer.alloc(pairs.length * 16);
+      pairs.forEach(([type, value], i) => {
+        if (le) {
+          b.writeBigUInt64LE(BigInt(type), i * 16);
+          b.writeBigUInt64LE(BigInt(value), i * 16 + 8);
+        } else {
+          b.writeBigUInt64BE(BigInt(type), i * 16);
+          b.writeBigUInt64BE(BigInt(value), i * 16 + 8);
+        }
+      });
+      return b;
+    };
+    // AT_HWCAP (16), then AT_PAGESZ (6), then AT_NULL (0)
+    expect(
+      hostPageBytes(() =>
+        auxv([
+          [16, 0xff],
+          [6, 16_384],
+          [0, 0],
+        ]),
+      ),
+    ).toBe(16_384);
+    // nothing after AT_NULL counts
+    expect(
+      hostPageBytes(() =>
+        auxv([
+          [0, 0],
+          [6, 65_536],
+        ]),
+      ),
+    ).toBe(4096);
+    expect(hostPageBytes(() => Buffer.alloc(0))).toBe(4096);
+    expect(
+      hostPageBytes(() => {
+        throw new Error("ENOENT");
+      }),
+    ).toBe(4096);
+    // This host's own answer is a positive power of two.
+    const mine = hostPageBytes();
+    expect(mine > 0 && (mine & (mine - 1)) === 0).toBe(true);
   });
 
   it("does not attribute a dead process's ticks to its replacement", () => {

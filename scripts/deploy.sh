@@ -1390,8 +1390,15 @@ check_memory_sidecar() {
     done
   done
 }
+# Memory switched off in config.toml: the sidecar idles and serves no /ready
+# (src/openviking/sidecar-main.ts), so there is nothing to wait for — the
+# updater awaits none either (deploy/qcr-update.sh, sidecar-ready).
 if [[ "$OV_ENDPOINT" == remote ]]; then
-  check_memory_sidecar || FAILED=1
+  if [[ "$(config_table_key openviking enabled || true)" == false ]]; then
+    note "memory sidecar NOT checked: config.toml [openviking] enabled = false, so the sidecar idles and serves no /ready"
+  else
+    check_memory_sidecar || FAILED=1
+  fi
 fi
 
 if [[ $FAILED -ne 0 ]]; then

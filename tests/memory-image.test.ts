@@ -45,7 +45,12 @@ import {
 } from "../src/config.js";
 import { appShippedConfigText } from "../src/shippeddefaults.js";
 import { sidecarConfig, startSidecar } from "../src/openviking/sidecar.js";
-import type { SupervisedChild } from "../src/openviking/index.js";
+import {
+  REEMBED_STATUS_FILE,
+  readPublishedReembedStatus,
+  type ReembedModule,
+  type SupervisedChild,
+} from "../src/openviking/index.js";
 import { copiedBeforeTsc, outOfTreeTypeInputs } from "./helpers/out-of-tree-imports.js";
 import { PROCESS_TIMEOUT_MS } from "./helpers/suite-timeouts.js";
 import { waitFor } from "./helpers/wait-for.js";
@@ -889,6 +894,114 @@ describe("the sidecar's process tree", () => {
     await sidecar.stop();
     expect(children.map((c) => c.killed)).toEqual([["SIGTERM"], ["SIGTERM"]]);
   });
+
+  // A daemon under endpoint = remote has no journal: the sidecar publishes its
+  // re-embed block beside the provisioning report, in the directory the two
+  // share, and keeps it current.
+  // MUTATION: drop the publish from startSidecar — no block reaches the
+  // daemon and this fails.
+  it("publishes its re-embed block where the daemon reads it, and republishes on change", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sidecar-reembed-status-"));
+    const clock = new FakeClock();
+    const lines: string[] = [];
+    let journal: ReturnType<ReembedModule["journalStatus"]> = {
+      state: "completed",
+      awaiting_operator: ["companion"],
+      namespaces: { reviewer: { state: "completed" }, companion: { state: "operator" } },
+    };
+    const path = join(dir, REEMBED_STATUS_FILE);
+    const sidecar = startSidecar({
+      cfg: resolveOpenVikingPaths({ ...OPENVIKING_DEFAULTS }),
+      repoRoot: root,
+      secretsDir: "/nonexistent",
+      bindHost: "0.0.0.0",
+      log: (m) => lines.push(m),
+      spawn: () => {
+        throw new Error("nothing spawns: no binary is present");
+      },
+      exists: () => false,
+      schedule: clock.schedule,
+      readOvConf: () => RENDERED_LOCAL,
+      reembedLoad: async () => ({
+        journalStatus: () => journal,
+        configuredEmbedder: () => ({ provider: "openai", model: "m", dimension: 1 }),
+        sameEmbedder: () => true,
+        resume: async () => ({ action: "none", state: "none" }),
+        reindexNamespace: async () => ({ uri: "", status: "failed" }),
+      }),
+      reembedStatusPath: path,
+    });
+    try {
+      // At once: whatever the driver can say yet (it has not loaded the script).
+      expect(readPublishedReembedStatus(path).state).toBe("unknown");
+      await flush();
+      await clock.fire(cfg.openviking.health_interval_s * 1000);
+      expect(readPublishedReembedStatus(path)).toMatchObject({
+        state: "completed",
+        awaiting_operator: ["companion"],
+      });
+      // The operator settles the companion's namespace: the next tick says so.
+      journal = { ...journal, awaiting_operator: [] };
+      await clock.fire(cfg.openviking.health_interval_s * 1000);
+      expect(readPublishedReembedStatus(path).awaiting_operator).toBeUndefined();
+      expect(lines.filter((l) => /could not publish/.test(l))).toEqual([]);
+    } finally {
+      await sidecar.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+    // Stopped: no publish timer is left.
+    expect(clock.live()).toEqual([]);
+  });
+
+  // The server's first start waits for the embedder, so "serving" at boot
+  // would be said before anything listens.
+  // MUTATION: log the serving line in startSidecar (or sidecar-main) right
+  // after the supervisors start — it lands before the server spawns and this
+  // fails.
+  it("says it serves only once the server is ready, never at boot", async () => {
+    const clock = new FakeClock();
+    const lines: string[] = [];
+    let ready = false;
+    const sidecar = startSidecar({
+      cfg: resolveOpenVikingPaths({ ...OPENVIKING_DEFAULTS }),
+      repoRoot: root,
+      secretsDir: "/nonexistent",
+      bindHost: "0.0.0.0",
+      log: (m) => lines.push(m),
+      spawn: () => new FakeChild(4000 + lines.length),
+      fetchFn: async (url) => {
+        const ok = !url.endsWith("/ready") || ready;
+        return {
+          ok,
+          status: ok ? 200 : 503,
+          json: async () => ({ version: cfg.openviking.version }),
+        };
+      },
+      exists: () => true,
+      schedule: clock.schedule,
+      readOvConf: () => RENDERED_LOCAL,
+      reembedLoad: async () => {
+        throw new Error("no re-embed in this case");
+      },
+    });
+    const serving = (): string[] => lines.filter((l) => /memory sidecar serving/.test(l));
+    expect(lines.some((l) => /memory sidecar started/.test(l))).toBe(true);
+    expect(serving()).toEqual([]);
+    await clock.fire(500); // the embedder answers
+    await clock.fire(500); // the gate opens: the server spawns
+    await clock.fire(cfg.openviking.health_interval_s * 1000);
+    await clock.fire(cfg.openviking.health_interval_s * 1000);
+    expect(serving()).toEqual([]); // up, but /ready still fails
+    ready = true;
+    await clock.fire(cfg.openviking.health_interval_s * 1000);
+    await clock.fire(cfg.openviking.health_interval_s * 1000);
+    expect(serving()).toEqual(["openviking: memory sidecar serving :1933 on 0.0.0.0"]);
+    // The entry point cannot know when that is, so it never says it.
+    expect(readFileSync(join(root, "src/openviking/sidecar-main.ts"), "utf8")).not.toMatch(
+      /serving :/,
+    );
+    await sidecar.stop();
+  });
 });
 
 // ---- the sidecar-side boot re-embed, against a COPY of a store --------------
@@ -1117,7 +1230,7 @@ describe("memory entrypoint — executed against a stub app root", () => {
   function boot(
     enabled: boolean,
     extra: { cfg?: Record<string, unknown>; env?: Record<string, string> } = {},
-  ): { calls: string[]; mount: string } {
+  ): { calls: string[]; mount: string; report: string } {
     const app = join(dir, "app");
     mkdirSync(join(app, "scripts"), { recursive: true });
     mkdirSync(join(app, "dist/src/openviking"), { recursive: true });
@@ -1135,7 +1248,7 @@ describe("memory entrypoint — executed against a stub app root", () => {
     );
     writeFileSync(
       join(app, "dist/src/openviking/sidecar-main.js"),
-      `import { appendFileSync } from "node:fs"; appendFileSync(${JSON.stringify(log)}, "main:" + process.env.QCR_SECRETS_MOUNT + "\\n");\n`,
+      `import { appendFileSync } from "node:fs"; appendFileSync(${JSON.stringify(log)}, "main:" + process.env.QCR_SECRETS_MOUNT + "\\nreport:" + (process.env.QCR_OPENVIKING_PROVISION_REPORT ?? "") + "\\n");\n`,
     );
     writeFileSync(join(app, "package.json"), '{"type":"module"}\n');
     const home = join(dir, "home");
@@ -1155,7 +1268,12 @@ describe("memory entrypoint — executed against a stub app root", () => {
     expect(r.status, r.stderr).toBe(0);
     const calls = existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : [];
     const main = calls.find((c) => c.startsWith("main:")) ?? "";
-    return { calls: calls.filter((c) => !c.startsWith("main:")), mount: main.slice(5) };
+    const report = calls.find((c) => c.startsWith("report:")) ?? "";
+    return {
+      calls: calls.filter((c) => !c.startsWith("main:") && !c.startsWith("report:")),
+      mount: main.slice(5),
+      report: report.slice(7),
+    };
   }
 
   it(
@@ -1212,6 +1330,26 @@ describe("memory entrypoint — executed against a stub app root", () => {
     },
   );
 
+  // `prepare` journals the namespace this host re-embeds as pending; the
+  // sidecar's re-embed driver then resumes config.toml's [openviking] user
+  // (src/openviking/reembed.ts). The two must name the same namespace.
+  // MUTATION: pass `--user reviewer` to prepare again — a configured user
+  // other than reviewer is journalled as another key holder's and this fails.
+  it(
+    "journals as pending the namespace the re-embed driver resumes: config.toml's user",
+    { timeout: PROCESS_TIMEOUT_MS },
+    () => {
+      const own = (r: { calls: string[] }): string =>
+        /--user (\S+)/.exec(r.calls.find((c) => c.startsWith("openviking-reembed")) ?? "")?.[1] ??
+        "";
+      expect(own(boot(true, { cfg: { user: "ops", provision_users: ["ops", "companion"] } }))).toBe(
+        "ops",
+      );
+      // an unreadable config keeps the default user
+      expect(own(boot(true))).toBe("reviewer");
+    },
+  );
+
   // The permanent server opens config.toml's [openviking] config_file
   // (src/openviking/supervisor.ts); the boot renders, migrates and provisions
   // against that same file.
@@ -1249,6 +1387,14 @@ describe("memory entrypoint — executed against a stub app root", () => {
       expect(
         provision(boot(true, { env: { QCR_OPENVIKING_PROVISION_REPORT: elsewhere } })),
       ).toContain(`--report ${elsewhere}`);
+      // The supervisor is told the same path: it publishes the re-embed block
+      // beside the report (src/openviking/sidecar-main.ts).
+      // MUTATION: drop the QCR_OPENVIKING_PROVISION_REPORT export before the
+      // exec — this fails.
+      expect(boot(true).report).toBe("/opt/quickreview/report/provision.json");
+      expect(boot(true, { env: { QCR_OPENVIKING_PROVISION_REPORT: elsewhere } }).report).toBe(
+        elsewhere,
+      );
     },
   );
 
