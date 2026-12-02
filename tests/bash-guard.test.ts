@@ -2191,6 +2191,18 @@ describe("scan findings: spellings the guard must judge as the program receives 
     allow("rg -n pattern src");
   });
 
+  // Fingerprint 1132cb52956a: a reader's option spelled by an expansion the
+  // guard cannot see. find/sort/uniq were closed; rg's --pre is the sibling.
+  // MUTATION: drop the `prog === "rg"` expansion check in checkReaderModes — red.
+  it("refuses an expansion that could spell rg's command-running options", () => {
+    block("f=--pre=/tmp/payload; rg $f pattern input.txt", "rg");
+    block('f=--pre=/tmp/payload; rg "$f" pattern input.txt', "rg");
+    block("f=--pre; rg ${f}=/tmp/payload pattern input.txt", "rg");
+    allow('rg "foo$" src');
+    allow("rg -n 'a$b' src");
+    allow('rg "^import .*;$" src');
+  });
+
   // rg reads RIPGREP_CONFIG_PATH's file as more arguments. VERIFIED (ripgrep
   // 15.2.0): a file holding `--pre=<cmd>` made `rg x f` run <cmd>.
   // MUTATION: drop "RIPGREP_CONFIG_PATH" from COMMAND_INJECTING_ENV — red.

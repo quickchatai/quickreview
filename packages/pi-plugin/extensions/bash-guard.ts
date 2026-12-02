@@ -3083,6 +3083,19 @@ export function checkReaderModes(
     }
     if (read !== null) words = read;
   }
+  if (prog === "rg") {
+    // rg's `--pre` and `--hostname-bin` run a program, so an argument that
+    // could expand INTO an option (`f=--pre=sh; rg $f x`) is the same hole as
+    // for find. Only a word that starts with an expansion, or an option word
+    // carrying one, can become an option: a `$` inside a pattern
+    // (`rg "foo$"`) stays allowed.
+    const text = rawText ?? rawArgs?.join(" ");
+    if (text !== undefined && /(?:^|\s)"?(?:-\S*)?[$`]/.test(text)) {
+      return block(
+        "exec policy: 'rg' has an argument the guard cannot read as words (an expansion that could spell --pre or --hostname-bin, which run a command) — spell it out",
+      );
+    }
+  }
   if (
     ["find", "sort", "uniq"].includes(prog) &&
     (args.some(opensUnmodelledQuoting) ||
