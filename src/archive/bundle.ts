@@ -57,6 +57,18 @@ export interface BundleSource {
   command?: PayloadCommand;
 }
 
+/** The `session_command` metadata a payload's record and its manifest entry
+ * carry, whether the payload lands in a bundle or as its own gzip. */
+export function bundleCommandOf(command: PayloadCommand, sha256: string): BundleCommand {
+  return {
+    id: command.id,
+    kind: command.kind,
+    round_no: command.round_no,
+    status: command.status,
+    payload_sha256_ok: command.payload_sha256 === sha256,
+  };
+}
+
 /** One record as it sits in the bundle. */
 export interface BundleRecord {
   path: string;
@@ -144,13 +156,7 @@ export async function writeBundle(
       const rel = relative(root, s.path);
       const sha256 = createHash("sha256").update(buf).digest("hex");
       const command: BundleCommand | undefined = s.command
-        ? {
-            id: s.command.id,
-            kind: s.command.kind,
-            round_no: s.command.round_no,
-            status: s.command.status,
-            payload_sha256_ok: s.command.payload_sha256 === sha256,
-          }
+        ? bundleCommandOf(s.command, sha256)
         : undefined;
       // What the record and the manifest's entry both say of the source.
       const facts = {

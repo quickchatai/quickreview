@@ -154,6 +154,12 @@ export interface DuplicateEntry {
   removed_at: string;
 }
 
+/** A duplicate removal's identity: the replay-admission key shared by the PR
+ * pass and the store writer. */
+export function duplicateKey(e: { path: string; bytes: number; sha256: string }): string {
+  return JSON.stringify([e.path, e.bytes, e.sha256]);
+}
+
 export interface RestoredFile extends IdentityFields {
   source: string;
   archive: string;

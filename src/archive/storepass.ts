@@ -60,6 +60,7 @@ import {
   type Manifest,
   type ManifestEntry,
   type SettledRecord,
+  duplicateKey,
 } from "./manifest.js";
 import { SpanMeter } from "./prfiles.js";
 
@@ -335,7 +336,7 @@ export class StoreWriter {
     indexEntries(this.index, entries);
     for (const e of entries) {
       if (e.kind === "duplicate_removed")
-        this.duplicates.add(JSON.stringify([e.path, e.bytes, e.sha256]));
+        this.duplicates.add(duplicateKey(e));
       const a = placedArchive(e);
       if (a !== null) this.refs.add(a);
     }
@@ -542,7 +543,7 @@ export class StoreWriter {
     allowed: () => string | null,
   ): Promise<boolean> {
     if (!sameIdentity(id, await identityOrNull(path))) return false;
-    if (!this.duplicates.has(JSON.stringify([entry.path, entry.bytes, entry.sha256]))) {
+    if (!this.duplicates.has(duplicateKey(entry))) {
       await this.append({ ...entry, pass: this.passId, removed_at: this.deps.now().toISOString() });
       await this.deps.step?.("duplicate_recorded", { store: this.deps.subject, path });
     }
