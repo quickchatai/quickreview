@@ -673,6 +673,53 @@ describe("focused pi pane — keys go to the session", () => {
     await h.running;
   });
 
+  // The same PR in a takeover instead of its debug round: another pi, another
+  // tmux session, behind the same pane.
+  const takeover: StatusSnapshot = {
+    ...snapshot,
+    prs: snapshot.prs.map((p) =>
+      p.number === 5012 ? { ...p, runtime: "takeover" as PrRuntime } : p,
+    ),
+  };
+  const pollWith = (app: App, s: StatusSnapshot): void => {
+    app.poller.stop(); // only this poll moves the runtime
+    app.poller.state.snapshot = s;
+    (app as unknown as { onPoll(): void }).onPoll();
+  };
+
+  // A key queued behind a slow send belongs to the pi it was typed at.
+  // MUTATION: resolve the session when the queued send runs instead of when
+  // the key was typed — the ⏎ reaches takeover-pr-5012, red.
+  it("a key queued while the PR's pi terminal becomes another session never reaches the new one", async () => {
+    const h = appWith({ sendLatencyMs: (n) => (n === 0 ? 30 : 0) });
+    h.app.repaint();
+    h.streams.type(CLICK_IN_PANE);
+    await settle();
+    h.sendKeys.length = 0;
+    h.streams.type("a"); // in flight to debug-pr-5012 for 30 ms
+    h.streams.type("\r"); // queued behind it
+    await settle(); // the first send has reached its ssh
+    pollWith(h.app, takeover); // the debug round became a takeover meanwhile
+    const deadline = Date.now() + 4_000;
+    while (!h.app.view.noticeLine?.includes("dropped") && Date.now() < deadline)
+      await new Promise((r) => setTimeout(r, 10));
+    await settle();
+    expect(h.sendKeys.map((a) => a[7])).toEqual(["debug-pr-5012"]);
+    expect(h.app.view.noticeLine).toContain("debug-pr-5012 is now takeover-pr-5012");
+    h.app.quit();
+    await h.running;
+  });
+
+  // MUTATION: hand the keyboard back only on a viewer/terminal flip — red.
+  it("a PR whose pi terminal becomes another session hands the keyboard back", async () => {
+    const { app, running } = await focused();
+    pollWith(app, takeover);
+    expect(app.piFocused()).toBe(false);
+    expect(app.view.noticeLine).toContain("keyboard back on the board");
+    app.quit();
+    await running;
+  });
+
   it("board bindings are just text while focused — j/k/q/1-5 never act", async () => {
     const { app, streams, sendKeys, running } = await focused();
     const before = app.view.selected;

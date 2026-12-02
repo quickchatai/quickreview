@@ -333,6 +333,11 @@ export class App {
   /** Whether that pane was the viewer when it took the keyboard: a PR whose
    * runtime flips surface under the operator's hands gets the keyboard back. */
   private piFocusViewer = false;
+  /** The pi terminal the pane mirrored when it took the keyboard (undefined
+   * for the viewer). Keys are typed into THAT session: a PR whose debug round
+   * became a takeover, or the reverse, has a different pi behind the same
+   * pane, and keys typed at one never reach the other. */
+  private piFocusSession: PiTerminalSession | undefined;
   /** While focused the capture runs far faster than the poll tick, so typing
    * echoes back at something close to terminal speed. */
   private piTimer: NodeJS.Timeout | undefined;
@@ -345,6 +350,7 @@ export class App {
     if (this.view.piFocus && this.piFocusPr === pr) return;
     this.piFocusPr = pr;
     this.piFocusViewer = this.viewerOn(pr);
+    this.piFocusSession = this.sessionFor(pr);
     this.view.piFocus = true;
     this.sidebar?.blur(); // one keyboard owner at a time
     this.syncPiPane();
@@ -367,6 +373,7 @@ export class App {
     if (!this.view.piFocus) return;
     this.view.piFocus = false;
     this.piFocusPr = undefined;
+    this.piFocusSession = undefined;
     this.syncPiPane();
     if (notice !== undefined) this.view.noticeLine = notice;
     this.selectPane(this.selectedPr); // follow resumes where the list is
@@ -385,6 +392,9 @@ export class App {
     if (pr === undefined) return;
     const groups = keysToTmux(buf);
     if (groups.length === 0) return;
+    // The terminal these keys were typed at, fixed now, not when their turn in
+    // the queue comes: by then the PR's runtime may name another pi.
+    const typedInto = this.piFocusSession;
     if (this.paneOffset(pr) !== 0) {
       this.setPaneOffset(pr, 0);
       this.syncPiPane();
@@ -402,12 +412,19 @@ export class App {
       .then(async () => {
         for (const parts of groups) {
           if (this.paneSendDropped) return;
-          // Only a pi terminal takes keys. A PR whose debug round or takeover
-          // ended under the operator's hands has none: drop, and say so.
+          // Only the pi terminal the keys were typed at takes them. A PR whose
+          // debug round or takeover ended under the operator's hands has none,
+          // and one whose debug round became a takeover (or the reverse) has
+          // a different pi behind the same pane: drop, and say so.
           const session = this.sessionFor(pr);
-          if (session === undefined) {
+          if (session === undefined || typedInto === undefined) {
             this.paneSendDropped = true;
             this.notice(`✖ #${pr}: no pi terminal any more — input dropped`);
+            return;
+          }
+          if (session !== typedInto) {
+            this.paneSendDropped = true;
+            this.notice(`✖ #${pr}: ${typedInto} is now ${session} — input typed at it dropped`);
             return;
           }
           const res = await this.ssh(this.cfg.ssh_host, sendKeysArgv(this.cfg, session, parts), {
@@ -686,11 +703,14 @@ export class App {
     if (this.tab === "board" && !this.suspended) void this.refreshProgress();
     // A PR whose runtime flipped the pane's surface under a focused keyboard
     // (a worker round ended, a debug round began) hands it back: the same
-    // keys would now mean something else.
+    // keys would now mean something else. So does one whose pi terminal is
+    // another session now (a debug round became a takeover, or the reverse):
+    // the keys would reach a pi the operator was not typing at.
     if (
       this.view.piFocus &&
       this.piFocusPr !== undefined &&
-      this.viewerOn(this.piFocusPr) !== this.piFocusViewer
+      (this.viewerOn(this.piFocusPr) !== this.piFocusViewer ||
+        this.sessionFor(this.piFocusPr) !== this.piFocusSession)
     )
       this.blurPiPane(
         `#${this.piFocusPr}'s pane changed what it shows — keyboard back on the board`,
