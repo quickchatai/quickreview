@@ -737,7 +737,16 @@ class PostOps {
         // it. That retry re-reads CI before every attempt.
         const reason = `ci-unreadable: ${ci.failure.detail}`;
         const handed = this.tryJournal("defer the approval", () => {
-          j.deferUnattempted({ ...ident, intended: event, payload: jobPayload, reason });
+          j.deferUnattempted({
+            ...ident,
+            intended: event,
+            payload: jobPayload,
+            reason,
+            // GitHub's own wait, kept for the retry's first attempt
+            ...(ci.failure.retryAfterMs !== undefined
+              ? { retryAfterMs: ci.failure.retryAfterMs }
+              : {}),
+          });
           return true;
         });
         if (handed) {
@@ -992,6 +1001,9 @@ class PostOps {
   ): Promise<PostOutcome> {
     const j = this.d.journal;
     const why = this.describe(cause);
+    // The longest wait GitHub asked for, the POST's or the marker read's:
+    // the deferred retry's first attempt keeps it.
+    let retryAfterMs = classifyGitHubFailure(cause).retryAfterMs;
     let marker:
       "none" | "unreadable" | "multiple" | { id: number; commit_id: string; state: string };
     try {
@@ -1003,7 +1015,8 @@ class PostOps {
       );
       marker = found.length > 1 ? "multiple" : (found[0] ?? "none");
     } catch (err) {
-      this.readFailure(ctx.pr, `marker read for ${ident.key}`, err);
+      const f = this.readFailure(ctx.pr, `marker read for ${ident.key}`, err);
+      if (f.retryAfterMs !== undefined) retryAfterMs = Math.max(retryAfterMs ?? 0, f.retryAfterMs);
       marker = "unreadable";
     }
     if (marker === "multiple")
@@ -1017,6 +1030,7 @@ class PostOps {
         intended: event,
         payload: jobPayload,
         reason: `${why}; marker read: ${marker}`,
+        ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
       });
       this.audit(ctx, "post", "deferred");
       return {

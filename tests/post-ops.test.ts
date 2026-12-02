@@ -913,6 +913,31 @@ describe("post.review live", () => {
     expect(rig.journal.readJob(PR, 1)).toMatchObject({ status: "pending" });
   });
 
+  // MUTATION: drop the retryAfterMs handoff() hands the journal — this fails.
+  it("a rate-limited POST hands GitHub's requested wait to the deferred retry", async () => {
+    await rig.server.stop();
+    rig.store.close();
+    rmSync(rig.root, { recursive: true, force: true });
+    const t = new Date("2026-10-14T10:00:00.000Z");
+    rig = await buildRig(false, clients, { now: () => t });
+    roundCommand();
+    rig.gh.failReviewPost = 429;
+    rig.gh.failReviewRetryAfterS = 600;
+    const body = rig.write(`pr-${PR}-round-1-review.md`, "later");
+    const c = await rig.connect("c-round");
+    const out = await c.request<PostOutcome>(
+      "post.review",
+      { pr: PR, event: "COMMENT", body_file: body },
+      { pr: PR },
+    );
+    expect(out.status).toBe("deferred");
+    expect(rig.journal.readJob(PR, 1)).toMatchObject({
+      status: "pending",
+      not_before: "2026-10-14T10:10:00.000Z",
+      next_attempt_at: "2026-10-14T10:10:00.000Z",
+    });
+  });
+
   // MUTATION: drop the `res.blocked === "pr-unreadable"` deferral in submit — this fails.
   it("a gate that cannot read the PR defers the post: nothing sent, the outbox owns it", async () => {
     rig.gh.failPr = 502;
@@ -1058,6 +1083,24 @@ describe("post.approval live: the CI pre-check", () => {
     const out = await approve();
     expect(out.status).toBe("deferred");
     expect(receipt()).toMatchObject({ defer_reason: /^ci-unreadable: .*did not answer within/ });
+  });
+
+  // MUTATION: drop the retryAfterMs the CI deferral hands the journal — this fails.
+  it("a rate-limited checks read hands GitHub's requested wait to the deferred retry", async () => {
+    await rig.server.stop();
+    rig.store.close();
+    rmSync(rig.root, { recursive: true, force: true });
+    const t = new Date("2026-10-14T10:00:00.000Z");
+    rig = await buildRig(false, clients, { now: () => t });
+    roundCommand();
+    rig.gh.failChecks = new GitHubRequestError("GET", "/check-runs", 429, "rate limited", 300_000);
+    const out = await approve();
+    expect(out.status).toBe("deferred");
+    expect(rig.journal.readJob(PR, 1)).toMatchObject({
+      status: "pending",
+      not_before: "2026-10-14T10:05:00.000Z",
+      next_attempt_at: "2026-10-14T10:05:00.000Z",
+    });
   });
 });
 

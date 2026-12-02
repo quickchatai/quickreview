@@ -410,7 +410,9 @@ export class PostingJournal {
   }
 
   /** Hand an unanswered POST to the daemon's outbox: the job first, then the
-   * receipt, so a deferred receipt always has its handoff on disk. */
+   * receipt, so a deferred receipt always has its handoff on disk. A wait
+   * GitHub asked for (`retryAfterMs`, a rate limit's) is kept on the job
+   * (`waitFor`). */
   defer(o: {
     key: string;
     pr: number;
@@ -419,6 +421,7 @@ export class PostingJournal {
     intended: ReviewEvent;
     payload: JobPayload;
     reason: string;
+    retryAfterMs?: number;
   }): void {
     const path = this.receiptPath(o.pr, o.round);
     const value = readObject(path, "receipt");
@@ -448,6 +451,7 @@ export class PostingJournal {
       deferred_at: first,
       next_attempt_at: first,
       last_error: o.reason,
+      ...this.waitFor(first, o.retryAfterMs),
     });
     this.write(path, {
       ...value,
@@ -479,6 +483,7 @@ export class PostingJournal {
     intended: ReviewEvent;
     payload: JobPayload;
     reason: string;
+    retryAfterMs?: number;
   }): void {
     const path = this.receiptPath(o.pr, o.round);
     const hash = payloadHash(o.payload);
@@ -517,6 +522,7 @@ export class PostingJournal {
       deferred_at: now,
       next_attempt_at: now,
       last_error: o.reason,
+      ...this.waitFor(now, o.retryAfterMs),
     });
     this.write(path, {
       version: 1,
@@ -653,6 +659,22 @@ export class PostingJournal {
   }
 
   // ---- shared shape --------------------------------------------------------
+
+  /** A handoff's wait: GitHub asked for none before `retryAfterMs` from now
+   * is over, so the job carries it as `not_before`, which the deferred
+   * retry's schedule reads (no attempt, read or POST, runs before it), and
+   * as its next attempt when that is later than `due`. Nothing when it asked
+   * for no wait. */
+  private waitFor(
+    due: string,
+    retryAfterMs: number | undefined,
+  ): { not_before?: string; next_attempt_at?: string } {
+    if (retryAfterMs === undefined || !(retryAfterMs > 0)) return {};
+    const notBefore = new Date(this.now().getTime() + retryAfterMs).toISOString();
+    return Date.parse(notBefore) > Date.parse(due)
+      ? { not_before: notBefore, next_attempt_at: notBefore }
+      : { not_before: notBefore };
+  }
 
   private refuseForeign(value: Record<string, unknown>, key: string): void {
     if (Object.keys(value).length === 0) return;

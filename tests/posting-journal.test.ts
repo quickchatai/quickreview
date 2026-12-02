@@ -238,6 +238,40 @@ describe("the journal writes the receipt and job files the readers expect", () =
     },
   );
 
+  // A handoff GitHub answered with a wait (a rate limit's Retry-After) keeps
+  // that wait on the job: the deferred retry's schedule reads `not_before`,
+  // so its first attempt never calls GitHub inside the wait.
+  // MUTATION: drop the not_before the deferral writes — this fails.
+  it.each(["defer", "deferUnattempted"] as const)(
+    "%s keeps GitHub's requested wait on the job",
+    (how) => {
+      const t = new Date("2026-10-14T10:00:00.000Z");
+      journal = new PostingJournal({ dir: tsDir, repo: REPO, now: () => t });
+      enqueue();
+      const o = {
+        key: KEY,
+        pr: PR,
+        round: ROUND,
+        head: HEAD,
+        intended: "REQUEST_CHANGES" as const,
+        payload: payload(),
+        reason: "GitHub answered 429",
+        retryAfterMs: 90_000,
+      };
+      if (how === "defer") {
+        prepare();
+        journal.defer(o);
+      } else journal.deferUnattempted(o);
+      const job = readPostingJob(join(tsDir, jobName))!;
+      expect(job).toMatchObject({
+        status: "pending",
+        deferred_at: "2026-10-14T10:00:00.000Z",
+        not_before: "2026-10-14T10:01:30.000Z",
+        next_attempt_at: "2026-10-14T10:01:30.000Z",
+      });
+    },
+  );
+
   it("deferUnattempted never writes over an attempted receipt, and needs the queued job", () => {
     const defer = () =>
       journal.deferUnattempted({
