@@ -136,6 +136,7 @@ export function isItem(value: unknown): value is InboxItem {
     ID_RE.test(v.id) &&
     typeof v.text === "string" &&
     typeof v.created_at === "string" &&
+    CREATED_AT_RE.test(v.created_at) &&
     (INBOX_CLASSES as readonly unknown[]).includes(v.class)
   );
 }

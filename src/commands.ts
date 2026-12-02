@@ -920,6 +920,13 @@ export async function executeCommand(
   // default, and only the operator watcher ever stamps the other one.
   ctx: CommandContext = { file: "", issuer: "session" },
 ): Promise<FileOutcome> {
+  // The belt behind validation's brace: whoever reached this function, only an
+  // operator-stamped context may run an operator command.
+  if (isOperatorCommand(command.command) && ctx.issuer !== "operator")
+    return {
+      ok: false,
+      reason: `'${command.command}' is the operator's alone — refused for issuer '${ctx.issuer}'`,
+    };
   switch (command.command) {
     case "rerun-round":
       return normalize(await deps.rerunRound(command.pr));
@@ -1028,13 +1035,6 @@ export async function executeCommand(
     case "lessons-on":
     case "suppress-lesson":
     case "unsuppress-lesson": {
-      // The belt behind validation's brace: whoever reached this function,
-      // only an operator-stamped context may flip the kill switch.
-      if (ctx.issuer !== "operator")
-        return {
-          ok: false,
-          reason: `'${command.command}' is the operator's alone — refused for issuer '${ctx.issuer}'`,
-        };
       if (!deps.lessonSwitch)
         return { ok: false, reason: `${command.command} is not wired on this daemon` };
       const change: LessonSwitchChange =
@@ -1049,12 +1049,6 @@ export async function executeCommand(
     }
     case "archive-run":
     case "archive-restore": {
-      // The belt behind validation's brace, as for the kill switch.
-      if (ctx.issuer !== "operator")
-        return {
-          ok: false,
-          reason: `'${command.command}' is the operator's alone — refused for issuer '${ctx.issuer}'`,
-        };
       if (command.command === "archive-run") {
         if (!deps.archiveRun)
           return { ok: false, reason: "archive-run is not wired on this daemon" };
@@ -1065,12 +1059,6 @@ export async function executeCommand(
       return normalize(await deps.archiveRestore(command.pr, ctx.delivery_key ?? ctx.file));
     }
     case "review-now": {
-      // The belt behind validation's brace, as for the kill switch.
-      if (ctx.issuer !== "operator")
-        return {
-          ok: false,
-          reason: `'${command.command}' is the operator's alone — refused for issuer '${ctx.issuer}'`,
-        };
       if (!deps.reviewNow) return { ok: false, reason: "review-now is not wired on this daemon" };
       return normalize(
         await deps.reviewNow(command.pr, ctx.delivery_key ?? ctx.file, {
@@ -1086,12 +1074,6 @@ export async function executeCommand(
     case "takeover":
     case "release":
     case "debug-round": {
-      // The belt behind validation's brace, as for the kill switch.
-      if (ctx.issuer !== "operator")
-        return {
-          ok: false,
-          reason: `'${command.command}' is the operator's alone — refused for issuer '${ctx.issuer}'`,
-        };
       if (!deps.operatorControl)
         return { ok: false, reason: `${command.command} is not wired on this daemon` };
       return normalize(await deps.operatorControl(command, ctx.delivery_key ?? ctx.file));
