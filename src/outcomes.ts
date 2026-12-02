@@ -698,16 +698,18 @@ export class OutcomeCapture {
       });
     }
     const due = new Map<number, number>();
+    const dueAt = (round: number | null, ts: string | null | undefined): void => {
+      const at = ms(ts);
+      if (round !== null && at !== null) due.set(round, Math.min(due.get(round) ?? at, at));
+    };
     const recordedEvent = new Set<number>();
-    for (const e of this.store.prEvents(pr, ["findings_recorded", "findings_record_nudged"])) {
-      const round =
-        intOf(e.payload.round_no) ??
-        (e.kind === "findings_record_nudged" ? nudgedRound(e.payload.key) : null);
-      const at = ms(e.ts);
-      if (round === null) continue;
-      if (e.kind === "findings_recorded") recordedEvent.add(round);
-      if (at !== null) due.set(round, Math.min(due.get(round) ?? at, at));
+    for (const e of this.store.prEvents(pr, ["findings_recorded"])) {
+      const round = intOf(e.payload.round_no);
+      if (round !== null) recordedEvent.add(round);
+      dueAt(round, e.ts);
     }
+    for (const e of this.store.prEvents(pr, ["findings_record_nudged"]))
+      dueAt(intOf(e.payload.round_no) ?? nudgedRound(e.payload.key), e.ts);
     // A record with no entries leaves no rows — its event is the evidence
     // the round was recorded at all. A nudge alone is not: that record never
     // landed.

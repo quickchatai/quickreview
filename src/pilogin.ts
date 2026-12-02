@@ -32,12 +32,13 @@
  * with, not the caller's, so an agent dir carried only in the environment
  * would sign pi in somewhere other than where `qcr login` paused the
  * refresher and looks for the login. */
-export function loginInPi(provider?: string, pi: string = "pi", agentDir?: string): string[] {
+export function loginInPi(provider?: string, piPath?: string, agentDir?: string): string[] {
+  const pi = piPath ?? "pi";
   if (provider !== undefined && !/^[A-Za-z0-9._-]+$/.test(provider))
     throw new Error(
       `scan login: provider ${JSON.stringify(provider)} is not a plain provider name`,
     );
-  usablePath("pi", pi);
+  usablePath("pi binary", pi);
   if (agentDir !== undefined) usablePath("agent dir", agentDir);
   // tmux runs a command given as several words directly, with no shell, so
   // each word only has to survive this script's own sh.
