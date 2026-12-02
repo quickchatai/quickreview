@@ -536,7 +536,8 @@ export type EscalationShape = "comment" | "review_request";
 
 /** A severity threshold a rule may key on. Matches `packages/pi-plugin/src/severity.ts Severity`
  * minus "nit", which is never worth a person's attention by definition. */
-export type EscalationSeverityFloor = "P0" | "P1" | "P2" | "P3";
+export const ESCALATION_SEVERITY_FLOOR_LIST = ["P0", "P1", "P2", "P3"] as const;
+export type EscalationSeverityFloor = (typeof ESCALATION_SEVERITY_FLOOR_LIST)[number];
 
 /**
  * One operator-defined DETERMINISTIC trigger. No LLM judgement takes part in
@@ -611,7 +612,24 @@ export const ESCALATION_DEFAULTS: EscalationConfig = {
   rules: [],
 };
 
-export const ESCALATION_SEVERITY_FLOORS: readonly string[] = ["P0", "P1", "P2", "P3"];
+export const ESCALATION_SEVERITY_FLOORS: readonly string[] = ESCALATION_SEVERITY_FLOOR_LIST;
+
+/** The one spelling of an escalation login: trimmed, no leading `@`. */
+export function normalizeEscalationLogin(raw: unknown): string {
+  return String(raw ?? "")
+    .trim()
+    .replace(/^@/, "");
+}
+
+/** Does a rule carry at least one trigger? One definition for the loader and the wizard. */
+export function escalationRuleHasTrigger(r: {
+  paths: readonly unknown[];
+  labels: readonly unknown[];
+  failing_checks: readonly unknown[];
+  min_severity?: string;
+}): boolean {
+  return r.paths.length + r.labels.length + r.failing_checks.length > 0 || !!r.min_severity;
+}
 /** A GitHub login: letters, digits and single inner dashes, at most 39. */
 export const ESCALATION_LOGIN_RE = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/;
 
@@ -635,14 +653,12 @@ export function parseEscalation(raw: Record<string, any>): EscalationConfig {
     ...ESCALATION_DEFAULTS,
     ...(raw as Partial<EscalationConfig>),
     targets: (Array.isArray(raw.targets) ? raw.targets : [])
-      .map((t: unknown) => String(t).trim().replace(/^@/, ""))
+      .map((t: unknown) => normalizeEscalationLogin(t))
       .filter(Boolean),
     rules: rawRules.map((r) => ({
       ...ESCALATION_RULE_DEFAULTS,
       ...r,
-      to: String(r.to ?? "")
-        .trim()
-        .replace(/^@/, ""),
+      to: normalizeEscalationLogin(r.to),
       name: String(r.name ?? "").trim(),
       why: String(r.why ?? "").trim(),
       paths: (Array.isArray(r.paths) ? r.paths : [])
@@ -697,7 +713,7 @@ export function parseEscalation(raw: Record<string, any>): EscalationConfig {
         `config.toml [[escalation.rules]] ${r.name}: min_severity must be P0, P1, P2 or P3 (got ${JSON.stringify(r.min_severity)})`,
       );
     }
-    if (r.paths.length + r.labels.length + r.failing_checks.length === 0 && !r.min_severity) {
+    if (!escalationRuleHasTrigger(r)) {
       throw new Error(
         `config.toml [[escalation.rules]] ${r.name}: declares no condition — it could never fire`,
       );
@@ -1725,7 +1741,7 @@ export function parseModels(
     risk_passes: withSecurityFamily(parseRiskPasses(raw.risk_passes)),
     validate_tier: tierValue(raw.validate_tier ?? MODELS_TIER_DEFAULTS.validate_tier) as PassTier,
     small_diff_lines: Number(raw.small_diff_lines ?? MODELS_TIER_DEFAULTS.small_diff_lines),
-    pricing: (raw.pricing ?? {}) as Record<string, ModelPricing>,
+    pricing: (raw.pricing ?? MODELS_TIER_DEFAULTS.pricing) as Record<string, ModelPricing>,
     pass_tiers: {
       ...DEFAULT_PASS_TIERS,
       ...parsePassTiers(lensTable(raw.pass_tiers, "pass_tiers", "pass = tier")),

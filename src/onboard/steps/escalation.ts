@@ -32,6 +32,8 @@ import {
   ESCALATION_DEFAULTS,
   ESCALATION_LOGIN_RE as LOGIN_RE,
   ESCALATION_SEVERITY_FLOORS as SEVERITIES,
+  escalationRuleHasTrigger,
+  normalizeEscalationLogin,
   parseConfig,
 } from "../../config.js";
 import { linesInMultilineValue } from "../toml.js";
@@ -67,7 +69,7 @@ export function splitList(raw: unknown): string[] {
   if (Array.isArray(raw)) return raw.map((v) => String(v).trim()).filter(Boolean);
   return String(raw ?? "")
     .split(/[,\s]+/)
-    .map((s) => s.trim().replace(/^@/, ""))
+    .map((s) => normalizeEscalationLogin(s))
     .filter(Boolean);
 }
 
@@ -290,7 +292,7 @@ export function foreignRuleTargets(foreign: readonly string[]): string[] {
     // `@bob` is as valid a spelling as `to = "bob"`, and normalised the way
     // `parseConfig` normalises it, so the two never disagree on the login.
     const raw = ruleField(block, "to");
-    const to = typeof raw === "string" ? raw.trim().replace(/^@/, "") : "";
+    const to = typeof raw === "string" ? normalizeEscalationLogin(raw) : "";
     if (to && !out.includes(to)) out.push(to);
   }
   return out;
@@ -398,7 +400,7 @@ export function answerProblems(a: EscalationAnswers): string[] {
     if (!LOGIN_RE.test(t))
       bad.push(`"${t}" is not a GitHub login (letters, digits, single dashes; no @, no URL)`);
   if (!a.why) bad.push("`why` is empty — every escalation says why THIS person, in your words");
-  if (a.paths.length + a.labels.length + a.failing_checks.length === 0 && !a.min_severity) {
+  if (!escalationRuleHasTrigger(a)) {
     bad.push(
       "no trigger given — set at least one of `paths`, `labels`, `min_severity`, `failing_checks`, or a rule that can never fire is all this writes",
     );

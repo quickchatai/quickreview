@@ -1022,7 +1022,7 @@ export function comparePr(input: ComparePrInput): CompareResult {
       const flag =
         r.status === "matched"
           ? "matched"
-          : r.status === "missed-by-sandbox"
+          : isMissedBlocker(r)
             ? "**MISSED**"
             : "sandbox-only";
       L.push(
