@@ -52,18 +52,27 @@ interface Obligation extends PrAuthorComment {
 }
 
 /** The posting guard could not read the PR's state: nothing was posted, and
- * the next read may well succeed. */
+ * the next read may well succeed. `failure` is that read's own
+ * classification (`GateResult.blockedBy`), GitHub's wait included. */
 class PrStateUnreadable extends Error {
-  constructor() {
+  constructor(readonly failure?: GitHubFailure) {
     super("PR state unreadable");
     this.name = "PrStateUnreadable";
   }
 }
 
 /** One classification (`classifyGitHubFailure`), plus the guard's own
- * unreadable-state refusal, which is transient too. */
+ * unreadable-state refusal: transient (a rate limit when its failed read was
+ * one), never a strike, with the wait GitHub asked for on that read. */
 function postingFailure(err: unknown): GitHubFailure {
-  if (err instanceof PrStateUnreadable) return { kind: "transient", detail: err.message };
+  if (err instanceof PrStateUnreadable) {
+    const read = err.failure;
+    return {
+      kind: read?.kind === "rate_limited" ? "rate_limited" : "transient",
+      detail: read?.detail ?? err.message,
+      ...(read?.retryAfterMs !== undefined ? { retryAfterMs: read.retryAfterMs } : {}),
+    };
+  }
   return classifyGitHubFailure(err);
 }
 interface ConversationDeps {
@@ -430,7 +439,7 @@ export class PrConversation {
             ? { executed: true, response: { id: landed.id } }
             : await adapter.createIssueComment(o.pr, body);
           if (result.blocked) {
-            if (result.blocked === "pr-unreadable") throw new PrStateUnreadable();
+            if (result.blocked === "pr-unreadable") throw new PrStateUnreadable(result.blockedBy);
             this.update(o.comment_id, "state = 'closed'");
             this.deps.store.logEvent("pr_conversation_reply_blocked", o.pr, {
               comment_id: o.comment_id,

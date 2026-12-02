@@ -399,6 +399,20 @@ describe("deferred review posting", () => {
     expect(store.postingRetry(key)?.status).toBe("confirmed");
   });
 
+  // MUTATION: hand `unsent` the delivery result alone again (no
+  // `blockedBy`) — the guard's rate-limited read loses its wait, and this fails.
+  it("a guard refusal over a rate-limited PR read keeps GitHub's wait on the job", async () => {
+    deliver.mockResolvedValueOnce({
+      executed: false,
+      blocked: "pr-unreadable",
+      blockedBy: { kind: "rate_limited", status: 429, retryAfterMs: 30 * MIN, detail: "x" },
+    });
+    at(4);
+    await worker().tick();
+    expect(jobFile().not_before).toBe(new Date(t0 + 34 * MIN).toISOString());
+    expect(deliver).toHaveBeenCalledTimes(1);
+  });
+
   it("a marker read refused with a Retry-After waits it out too", async () => {
     listReviewsFull.mockRejectedValueOnce(
       new GitHubRequestError("GET", "/x", 429, "rate limit", 20 * MIN),

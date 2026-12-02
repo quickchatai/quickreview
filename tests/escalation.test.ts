@@ -2740,6 +2740,33 @@ describe("durable escalation delivery recovery", () => {
     }
   });
 
+  // MUTATION: retry the blocked comment 30 s later whatever the guard's read
+  // said — the obligation is due inside GitHub's wait, and this fails.
+  it("an unreadable PR behind a rate limit is retried after GitHub's requested wait", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-09-01T12:00:00Z"));
+    try {
+      const adapter = {
+        createReview: vi
+          .fn()
+          .mockResolvedValueOnce({
+            executed: false,
+            blocked: "pr-unreadable",
+            blockedBy: { kind: "rate_limited", status: 429, retryAfterMs: 600_000, detail: "x" },
+          })
+          .mockResolvedValue({ executed: true }),
+      };
+      const deps = { cfg: on(), store, adapter };
+      await deliverEscalations(deps, args);
+      vi.setSystemTime(new Date("2026-09-01T12:05:00Z"));
+      expect(store.pendingEscalationRecoveries()).toHaveLength(0);
+      vi.setSystemTime(new Date("2026-09-01T12:10:01Z"));
+      expect(store.pendingEscalationRecoveries()).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("a rule question for a very long path never loses its code-span delimiter", () => {
     const path = `dir/@outsider/${"a".repeat(200)}/migrations/${"b".repeat(150)}.py`;
     const [req] = evaluateEscalationRules(on(), facts({ changed_paths: [path] }));
