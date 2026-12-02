@@ -398,11 +398,21 @@ function extractFindingsWhere(review: ReviewSnapshot, blockersOnly: boolean): Fi
       origin: "inline",
     });
   }
+  const inlineBlockers = blockersOnly ? found.length : 0;
   let section: Section = "other";
+  /** The blockers a verdict line above this point counts; null outside the
+   * verdict format's list (before the line, or past a heading). */
+  let declared: number | null = null;
   for (const rawLine of review.body.split("\n")) {
     const line = rawLine.trim();
     if (/^#{1,6}\s/.test(line)) {
       section = sectionOf(line);
+      declared = null;
+      continue;
+    }
+    const counted = declaredBlockers(line);
+    if (counted !== null) {
+      declared = counted;
       continue;
     }
     const isBullet = /^([-*]|\d+\.)\s+/.test(line);
@@ -411,7 +421,13 @@ function extractFindingsWhere(review: ReviewSnapshot, blockersOnly: boolean): Fi
     if (blockersOnly) {
       const blocks =
         taggedBlocker(text) ??
-        (section === "blocker" ? true : section === "non-blocking" ? false : BLOCKER_MARKERS.test(line));
+        (section === "blocker"
+          ? true
+          : section === "non-blocking"
+            ? false
+            : declared !== null
+              ? verdictBulletBlocks(review.source, declared, inlineBlockers)
+              : BLOCKER_MARKERS.test(line));
       if (!blocks) continue;
     }
     const { path, line: ln } = pathFrom(text);
@@ -424,6 +440,33 @@ function extractFindingsWhere(review: ReviewSnapshot, blockersOnly: boolean): Fi
     });
   }
   return found;
+}
+
+/** The verdict line every renderer opens a verdict-format body with
+ * (postingpolicy.ts `verdictLineFor`): `**Verdict: <label>** — 2 blockers, 1 nit.` */
+const VERDICT_LINE_RE = /^\*\*Verdict:[^*\n]*\*\*\s*[—–-]\s*(.*)$/;
+
+/** How many blockers a verdict line counts; null for any other line. */
+function declaredBlockers(line: string): number | null {
+  const m = VERDICT_LINE_RE.exec(line);
+  if (!m) return null;
+  const n = /(\d+)\s+blockers?\b/.exec(m[1] ?? "");
+  return n ? Number(n[1]) : 0;
+}
+
+/** Is a bare bullet under a verdict line a blocker? A `body = "verdict"`
+ * review lists each finding it did not post inline as `- \`path:line\` —
+ * title`, with no severity of its own, so the review's own count decides.
+ * An old-flow bullet counts whenever the line counts any blocker: dropping
+ * one would let gate (a) pass without it. A sandbox bullet counts only when
+ * the line counts more blockers than the inline comments carry, so a sandbox
+ * nit cannot stand in for an old-flow blocker. */
+function verdictBulletBlocks(
+  source: ReviewSnapshot["source"],
+  declared: number,
+  inlineBlockers: number,
+): boolean {
+  return source === "old-flow" ? declared > 0 : declared > inlineBlockers;
 }
 
 export function jaccard(a: string[], b: string[]): number {

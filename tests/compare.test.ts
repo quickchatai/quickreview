@@ -312,6 +312,50 @@ describe("(a) blocker parity", () => {
     expect(rows.filter((r) => r.status === "missed-by-sandbox")).toHaveLength(2);
   });
 
+  // A `body = "verdict"` review lists each finding it did not post inline as
+  // one bare bullet under its verdict line (`- \`path:line\` — title`), with
+  // no severity of its own; the verdict line counts the blockers. An old-flow
+  // bullet is collected whenever that line counts a blocker (dropping one
+  // would pass the gate unseen); a sandbox bullet only when the line counts
+  // more blockers than its inline comments carry, so a sandbox nit never
+  // stands in for an old-flow blocker.
+  // MUTATION: drop every untagged bullet outside a blocker heading again — this fails.
+  it("collects a verdict-format review's body-only blockers that its verdict line counts", () => {
+    const verdictBody = (counts: string) =>
+      [
+        `**Verdict: Changes requested** — ${counts}.`,
+        "",
+        "The retry wrapper loses a transaction.",
+        "",
+        "- `api/handler.py:44` — Transaction commit happens outside the retry wrapper",
+        "",
+        "_Automated review by `review-bot` (quickreview sandbox)._",
+      ].join("\n");
+    const old: ReviewSnapshot = {
+      source: "old-flow",
+      state: "CHANGES_REQUESTED",
+      body: verdictBody("1 blocker"),
+      comments: [],
+    };
+    expect(extractBlockers(old).map((f) => [f.path, f.line])).toEqual([["api/handler.py", 44]]);
+    expect(extractBlockers({ ...old, body: verdictBody("1 nit") })).toEqual([]);
+    const sandbox: ReviewSnapshot = {
+      source: "sandbox",
+      state: "REQUEST_CHANGES",
+      body: verdictBody("2 blockers"),
+      comments: [
+        { path: "api/handler.py", line: 11, body: "[blocker] Token validation missing\n\nBody." },
+      ],
+    };
+    expect(extractBlockers(sandbox).map((f) => f.line)).toEqual([11, 44]);
+    // Every blocker the line counts is inline: the bullet is not one.
+    expect(
+      extractBlockers({ ...sandbox, body: verdictBody("1 blocker, 1 nit") }).map((f) => f.line),
+    ).toEqual([11]);
+    const rows = blockerParity(extractBlockers(old), extractBlockers(sandbox));
+    expect(rows.filter((r) => r.status === "missed-by-sandbox")).toEqual([]);
+  });
+
   it("theme words drop stopwords and short tokens; jaccard is symmetric", () => {
     expect(themeWords("The token validation is missing")).toEqual([
       "token",
