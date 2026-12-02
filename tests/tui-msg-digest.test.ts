@@ -391,6 +391,10 @@ describe("digest tab", () => {
     expect(digestKeys({ files, back: 1, scroll: 0 }).bar.map((b) => b.key)).toEqual(["]"]);
     expect(digestKeys({ files: [], back: 0, scroll: 0 }).bar).toEqual([]);
     expect(digestKeys({ back: 0, scroll: 0 }).bar).toEqual([]);
+    // No page list (a refresh in flight, or a failed listing) is no page,
+    // however far back the reader was.
+    expect(digestKeys({ back: 1, scroll: 0 }).bar).toEqual([]);
+    expect(digestKeys({ back: 2, scroll: 0, listError: "could not list" }).bar).toEqual([]);
   });
 
   it("tags only the immediately preceding day as yesterday", () => {
@@ -528,6 +532,42 @@ describe("digest tab", () => {
     expect(rig.learning.store.digest.scroll).toBe(2);
     tab.key(rig.app, { kind: "up" });
     expect(rig.learning.store.digest.scroll).toBe(1);
+  });
+
+  it("a refresh from an older day offers no ] while the days are unlisted, nor after the listing fails", async () => {
+    // `r` drops the page list but keeps how far back the reader was; a `]`
+    // registered from `back` alone is a key pageDigest refuses, and a refused
+    // printable must reach the companion column instead. MUTATION: drop the
+    // `files === undefined` early return in digestKeys — this fails.
+    let lists = 0;
+    let release!: (files: string[] | undefined) => void;
+    const rig = learningRig({
+      digestFetcher: {
+        list: () =>
+          ++lists === 1
+            ? Promise.resolve(["2026-08-19.md", "2026-08-20.md"])
+            : new Promise((r) => (release = r)),
+        read: async (f) => `# ${f}`,
+      },
+    });
+    rig.app.tab = "digest";
+    const tab = rig.app.hooks.tabs.digest!;
+    tab.screen(rig.app, 100, 24);
+    await settle();
+    expect(tab.key(rig.app, { kind: "older" })).toBe(true);
+    await settle();
+    expect(rig.app.registeredKeys().has("]")).toBe(true);
+    tab.key(rig.app, { kind: "refresh" });
+    await settle(); // the listing has started and is still out
+    expect(lists).toBe(2);
+    expect(rig.learning.store.digest.files).toBeUndefined();
+    expect(rig.learning.store.digest.back).toBe(1);
+    expect(rig.app.registeredKeys().has("]")).toBe(false);
+    expect(tab.key(rig.app, { kind: "newer" })).toBe(false);
+    release(undefined); // the listing fails: still no page list
+    await settle();
+    expect(rig.learning.store.digest.listError).toBeDefined();
+    expect(rig.app.registeredKeys().has("]")).toBe(false);
   });
 
   it("a failed CONTENT read is unreadable, never 'loading' forever — and r asks again", async () => {

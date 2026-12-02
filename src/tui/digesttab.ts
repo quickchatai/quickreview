@@ -102,9 +102,12 @@ export function currentDigestFile(st: DigestState): string | undefined {
   return files[files.length - 1 - st.back];
 }
 
-/** What the digest answers to: a page key only when there is a page that way. */
+/** What the digest answers to: a page key only when there is a page that way.
+ * Without a page list (a refresh still listing, or a listing that failed) there
+ * is no page either way, whatever `back` a reader paged to before it. */
 export function digestKeys(st: DigestState): LiveKeys {
-  const files = st.files ?? [];
+  const files = st.files;
+  if (files === undefined) return { bar: [], inline: [] };
   const bar = [];
   if (st.back < files.length - 1) bar.push({ key: "[", label: "[ older" });
   if (st.back > 0) bar.push({ key: "]", label: "] newer" });
