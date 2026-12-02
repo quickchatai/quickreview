@@ -559,7 +559,9 @@ export class EvidenceStore {
       text = readFileSync(join(this.dir, STORE_OWNER_FILE), "utf8");
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-      throw new Error(`its owner file ${STORE_OWNER_FILE} cannot be read: ${errText(err)}`);
+      throw new Error(`its owner file ${STORE_OWNER_FILE} cannot be read: ${errText(err)}`, {
+        cause: err,
+      });
     }
     let repo: unknown;
     try {

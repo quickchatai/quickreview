@@ -402,9 +402,7 @@ describe("management verbs", () => {
 });
 
 describe("a long entry in the reading pane", () => {
-  const long = Array.from({ length: 60 }, (_, i) => `line ${i + 1} of the long lesson.`).join(
-    "\n",
-  );
+  const long = Array.from({ length: 60 }, (_, i) => `line ${i + 1} of the long lesson.`).join("\n");
   const LONG = `<!-- 2026-08-21 10:00:00 [cc] -->\n#lesson ${long}\n\n${SAMPLE}`;
 
   it("the wheel reveals the lines past the pane, read-only; j/k still choose the entry", async () => {

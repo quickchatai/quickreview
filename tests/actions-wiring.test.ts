@@ -263,10 +263,7 @@ describe("actions wiring: the watcher on a real App", () => {
     memoryScreen(rig);
     await settle();
     rig.driver.setMemoryFilter("false-positive");
-    const highlighted = applyMemoryFilter(
-      timelineOrder(parseMemory(SAMPLE)),
-      "false-positive",
-    )[0]!;
+    const highlighted = applyMemoryFilter(timelineOrder(parseMemory(SAMPLE)), "false-positive")[0]!;
     // A newer entry under the same tag lands: ordinal 0 of the filter is now it.
     rig.mem.md = `<!-- 2026-08-21 10:00:00 [cc] -->\n#false-positive newest of all.\n\n${SAMPLE}`;
     rig.learning.store.reloadMemory();
