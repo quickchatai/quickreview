@@ -68,6 +68,14 @@ export function spendText(usd: number, unknownRounds?: number | null, basis = ""
  * it has no price for. */
 export const NO_PRICE_NO_STOP = "no price for this model: no dollar stop";
 
+/** The stop a scan run is held to, as every surface says it: its dollar cap,
+ * or — a cap of zero, the total of estimates measured on readings pi stamped
+ * at 0 — that there is none. The runner admits a zero-cap run's cases until it
+ * sees spend (scanrun.ts), so a zero is never offered as "$0.00". */
+export function hardStopWords(capUsd: number): string {
+  return capUsd > 0 ? `hard stop $${capUsd.toFixed(2)}` : NO_PRICE_NO_STOP;
+}
+
 /** Did this scan run read its cases on a model pi has no price for? Every
  * call of such a model is stamped at exactly 0, so the run spent nothing it
  * could count: a case finished its reading at a cost of exactly 0, or the

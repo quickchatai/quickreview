@@ -4,7 +4,7 @@
 // Each surface names its own next step (`ScanVerbs`); none carries a rule of
 // its own.
 import { usd, findingLocation } from "./presentation.js";
-import { NO_PRICE_NO_STOP, scanRanUnpriced } from "../pricing.js";
+import { hardStopWords, NO_PRICE_NO_STOP, scanRanUnpriced } from "../pricing.js";
 import { FINDING_STATES } from "./findings.js";
 import type {
   FindingsFilter,
@@ -143,11 +143,6 @@ const tierName = (tier: string): string => foldTier(tier) ?? tier;
  * out as zero. That zero is not a price: the preview says there is none. */
 const unpricedEstimate = (p: Pick<ScanPreview, "rate" | "estimate_usd">): boolean =>
   p.rate !== null && p.rate.cases > 0 && p.rate.usd_per_kline === 0 && (p.estimate_usd ?? 0) === 0;
-
-/** The stop a started run is held to, as its start line says it: the dollar
- * cap, or that there is none because the plan was priced at pi's zero. */
-const stopWords = (capUsd: number): string =>
-  capUsd > 0 ? `hard stop ${usd(capUsd)}` : NO_PRICE_NO_STOP;
 
 /** One case's cost in a status row: a finished case pi stamped at exactly 0
  * has no price, which is not "$0.00". */
@@ -622,7 +617,12 @@ export function renderProposal(
   const run = p.rows.filter((r) => r.status === "run");
   const deep = p.depth === "deep";
   out.push(
-    `STAGE 2 proposal ${deep ? "(deep) " : ""}${p.path ? `of ${p.path}/ ` : ""}at ${p.sha.slice(0, 12)} — ${run.length} row(s) to run, estimate ${usd(p.cap_usd)} (the run stops hard there)` +
+    `STAGE 2 proposal ${deep ? "(deep) " : ""}${p.path ? `of ${p.path}/ ` : ""}at ${p.sha.slice(0, 12)} — ${run.length} row(s) to run, ` +
+      // Rows to run priced at zero were measured on readings pi stamped at 0:
+      // no estimate, and no dollar stop (pricing.ts `hardStopWords`).
+      (run.length > 0 && !(p.cap_usd > 0)
+        ? `no estimate: ${NO_PRICE_NO_STOP}`
+        : `estimate ${usd(p.cap_usd)} (the run stops hard there)`) +
       (p.budget_usd !== null ? `, fitted to a ${usd(p.budget_usd)} budget` : "") +
       `; validator ${p.validator ? "on" : "off"}.`,
   );
@@ -849,7 +849,7 @@ export function stage2StartedLine(
       ? `${rows.length} row(s) of ${runnable} (${rows.join(", ")})`
       : `${rows.length} row(s)`;
   return (
-    `Stage 2 ${run.id} started at ${run.sha.slice(0, 12)}: ${count}, ${stopWords(run.cap_usd)}. ` +
+    `Stage 2 ${run.id} started at ${run.sha.slice(0, 12)}: ${count}, ${hardStopWords(run.cap_usd)}. ` +
     `It runs in the background — ${verbs.status} shows progress, ${verbs.stop} stops it.`
   );
 }
@@ -857,7 +857,7 @@ export function stage2StartedLine(
 /** The line a stage-1 start answers. */
 export function startedLine(run: ScanRun, verbs: ScanVerbs = TOOL_VERBS): string {
   return (
-    `Scan ${run.id} (${run.mode}) started${run.path ? ` over ${run.path}/` : ""} at ${run.sha.slice(0, 12)}: ${run.cases.length} case(s), ${stopWords(run.cap_usd)}. ` +
+    `Scan ${run.id} (${run.mode}) started${run.path ? ` over ${run.path}/` : ""} at ${run.sha.slice(0, 12)}: ${run.cases.length} case(s), ${hardStopWords(run.cap_usd)}. ` +
     `It runs in the background — ${verbs.status} shows progress, ${verbs.stop} stops it.`
   );
 }
