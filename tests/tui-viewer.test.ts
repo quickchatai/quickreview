@@ -747,6 +747,12 @@ describe("TranscriptViewer — selfimprove b5-p12", () => {
     expect(window).toHaveLength(6);
     expect(window[0]).toContain("row 11");
     expect(v.offsetFor(7)).toBe(4000 - 6);
+    // a scroll down from there moves at once: it starts from the painted offset
+    expect(v.scroll(7, -1)).toBe(4000 - 6 - 3);
+    // and a taller pane parked at the top is full as well
+    v.setOffset(7, 10_000);
+    v.setViewport({ cols: 60, rows: 10 });
+    expect(shown(v.view(7), 10)).toHaveLength(10);
   });
 
   // b273bcb68f05
@@ -775,7 +781,7 @@ describe("TranscriptViewer — selfimprove b5-p12", () => {
     const { v } = viewerOver(root);
     await v.refresh(7);
     expect(v.scroll(7, 1)).toBe(3);
-    // (MUTATION: drop the no-change return from stepStream — 0, red)
+    // (MUTATION: drop the shown-stream return from pickStream — 0, red)
     v.stepStream(7, -1); // `[` on main: there is no earlier stream
     expect(v.view(7)!.viewer?.stream).toBe("main");
     expect(v.offsetFor(7)).toBe(3);

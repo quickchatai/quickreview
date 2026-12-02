@@ -608,11 +608,10 @@ export class TranscriptViewer {
     log.offset += consumed;
     const dropped = log.ingest(events);
     if (s.offset > 0 && this.isShown(s, round, file)) {
-      // Rows dropped at the cap leave the log's top, so they count as well;
-      // a window that was at the top stays there, full.
+      // Rows dropped at the cap leave the log's top, so they count as well. A
+      // window parked above what is left paints at the top, full (`view`).
       const gone = dropped.reduce((n, r) => n + wrapRow(r.t, cols).length, 0);
-      const total = log.wrapped(cols).length;
-      s.offset = Math.min(s.offset + total - before + gone, this.room(total));
+      s.offset += log.wrapped(cols).length - before + gone;
     }
     log.final = s.rounds.length > 0 && round < s.rounds[s.rounds.length - 1]!;
   }
