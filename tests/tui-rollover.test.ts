@@ -1147,7 +1147,7 @@ describe("what the day-open says about time and the board", () => {
     heartbeat: "2026-08-14T08:00:00Z",
     ...over,
   });
-  const pr = (number: number) => ({
+  const pr = (number: number): StatusSnapshot["prs"][number] => ({
     number,
     state: "reviewing",
     title: `pr ${number}`,
