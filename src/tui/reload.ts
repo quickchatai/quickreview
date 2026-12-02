@@ -355,6 +355,20 @@ export function readResumeState(path: string, remove = true): ReloadState | unde
   }
 }
 
+/**
+ * The PR the board opens on. The re-exec keeps the launch argv, deep link
+ * included (`qcr tui <pr>`), but the deep link only says where the board
+ * started: a resumed snapshot is the live view at reload time and wins. The
+ * deep link stands when there is no snapshot, or the snapshot held no
+ * selection.
+ */
+export function initialSelection(
+  deepLink: number | undefined,
+  resumed: Pick<ReloadState, "pr"> | undefined,
+): number | undefined {
+  return resumed?.pr ?? deepLink;
+}
+
 /** The argv a re-exec should run: same entry point, same flags, one
  * `--resume-state <file>` (never duplicated across successive reloads). */
 export function reexecArgv(argv: string[], stateFile: string): string[] {

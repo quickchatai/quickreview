@@ -17,6 +17,7 @@ import {
   buildInfoClean,
   CORE_DIST,
   HotReloader,
+  initialSelection,
   isSupervised,
   parseResumeArg,
   readResumeState,
@@ -557,6 +558,31 @@ describe("resume state", () => {
       eventsFocus: false,
       saved_at: "",
     });
+  });
+});
+
+// The re-exec keeps the launch argv, deep link included (`qcr tui 5012`), so
+// the snapshot and the deep link both reach the new build. The snapshot is the
+// live view at reload time; the deep link only says where the board started.
+describe("the selection a reload restores", () => {
+  // MUTATION: let the deep link win over the snapshot again — this fails.
+  it("is the snapshot's, not the launch's deep link", () => {
+    expect(initialSelection(5012, { pr: 6001 })).toBe(6001);
+    expect(initialSelection(undefined, { pr: 6001 })).toBe(6001);
+  });
+
+  it("falls back to the deep link when there is no snapshot, or it held no selection", () => {
+    expect(initialSelection(5012, undefined)).toBe(5012);
+    expect(initialSelection(5012, { pr: undefined })).toBe(5012);
+    expect(initialSelection(undefined, undefined)).toBeUndefined();
+  });
+
+  it("is what the TUI's first frame selects", () => {
+    // A reader of the helper, not its name: the first frame's selection.
+    const src = readFileSync(join(process.cwd(), "src", "tui", "index.ts"), "utf8");
+    expect(src).toMatch(
+      /app\.run\(\s*initialSelection\(\s*target\.kind === "pr" \? target\.pr : undefined,\s*resumed\s*\)\s*\)/,
+    );
   });
 });
 
