@@ -4,6 +4,7 @@
 // that the kept JSONL resumes under the same id. Pure over temp dirs and
 // injected pi/agent-dir seams: no pi, no model, no network.
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -23,6 +24,7 @@ import {
   openArgv,
   openScratchDirs,
   openEnv,
+  prepareOpen,
   runOpen,
   type OpenDeps,
 } from "../src/opencli.js";
@@ -303,6 +305,117 @@ describe("[open] scratch dirs", () => {
     expect(base.calls.out.join("\n")).toContain(join(out, "open-agent-7"));
     expect(await runOpen(["s1"], false, d)).toBe(0);
     expect(seen).toEqual(["7"]);
+  });
+});
+
+describe("[open] preparing the open", () => {
+  // MUTATION: install the cleanup only after the host is prepared (drop the
+  // try/catch in prepareOpen) — the agent dir holding the login copy outlives
+  // the failed open, and this fails.
+  it("a preparation that fails leaves no agent dir (it may hold the login copy) and no cwd behind", () => {
+    const out = round(join(home, "runs", "p1", "out"), { main: "M" });
+    const dirs = openScratchDirs(out, "9");
+    const failing = () => {
+      mkdirSync(dirs.agentDir, { recursive: true });
+      writeFileSync(join(dirs.agentDir, "auth.json"), "{}");
+      mkdirSync(dirs.cwd, { recursive: true });
+      throw new Error("your pi login expires at 2026-10-19T00:10:00.000Z");
+    };
+    expect(() => prepareOpen({ roundDir: out, copyRound: true, dirs, host: failing })).toThrow(
+      /login expires/,
+    );
+    expect(existsSync(dirs.agentDir)).toBe(false);
+    expect(existsSync(dirs.cwd)).toBe(false);
+
+    // the same when copying the round's ledger into the fork's cwd fails
+    mkdirSync(join(out, "ledger.md"));
+    const host = () => {
+      mkdirSync(dirs.agentDir, { recursive: true });
+      mkdirSync(dirs.cwd, { recursive: true });
+      return { strayContext: [] };
+    };
+    expect(() => prepareOpen({ roundDir: out, copyRound: true, dirs, host })).toThrow();
+    expect(existsSync(dirs.agentDir)).toBe(false);
+    expect(existsSync(dirs.cwd)).toBe(false);
+  });
+
+  it("a prepared open copies the round's ledger for a fork, reports stray context, and cleans up", () => {
+    const out = round(join(home, "runs", "p2", "out"), { main: "M" });
+    writeFileSync(join(out, "ledger.md"), "the ledger");
+    const dirs = openScratchDirs(out, "9");
+    const host = () => {
+      mkdirSync(dirs.agentDir, { recursive: true });
+      mkdirSync(dirs.cwd, { recursive: true });
+      return { strayContext: ["/somewhere/AGENTS.md"] };
+    };
+    const prepared = prepareOpen({ roundDir: out, copyRound: true, dirs, host });
+    expect(prepared).toMatchObject({ ...dirs, strayContext: ["/somewhere/AGENTS.md"] });
+    expect(readFileSync(join(dirs.cwd, "ledger.md"), "utf8")).toBe("the ledger");
+    prepared.cleanup();
+    expect(existsSync(dirs.agentDir)).toBe(false);
+    expect(existsSync(dirs.cwd)).toBe(false);
+  });
+});
+
+describe("[open] a session inside another project's checkout", () => {
+  /** A project checkout keeping a transcript, with its own context file. */
+  function project(): { repo: string; file: string } {
+    const repo = join(home, "project");
+    mkdirSync(join(repo, ".git"), { recursive: true });
+    writeFileSync(join(repo, "AGENTS.md"), "this project's own instructions\n");
+    const file = join(repo, "notes", "2026-10-19T00-00-00-000Z_S.jsonl");
+    jsonl(file, "S");
+    return { repo, file };
+  }
+
+  // MUTATION: put the scratch dirs inside the round dir whatever holds it (drop
+  // the checkout test in openScratchDirs) — pi starts inside the project, and
+  // this fails.
+  it("starts pi outside the checkout: the scratch dirs go to the open's own place", async () => {
+    const { repo, file } = project();
+    const away = join(home, "open");
+    expect(openScratchDirs(join(repo, "notes"), "7", away)).toEqual({
+      agentDir: join(away, "open-agent-7"),
+      cwd: join(away, "open-cwd-7"),
+    });
+    // a round dir in no checkout keeps them beside it
+    const out = round(join(home, "runs", "c1", "out"), { main: "M" });
+    expect(openScratchDirs(out, "7", away)).toEqual(openScratchDirs(out, "7"));
+
+    const asked: Array<{ agentDir: string; cwd: string }> = [];
+    const base = deps();
+    const d: OpenDeps = {
+      ...base.d,
+      instance: "7",
+      scratchAway: away,
+      prepare: (o) => {
+        asked.push(o.dirs);
+        return { ...o.dirs, cleanup: () => {} };
+      },
+    };
+    expect(await runOpen([file], false, d)).toBe(0);
+    expect(asked).toEqual([
+      { agentDir: join(away, "open-agent-7"), cwd: join(away, "open-cwd-7") },
+    ]);
+    expect(base.calls.spawned[0]!.cwd).toBe(join(away, "open-cwd-7"));
+    expect(base.calls.spawned[0]!.cwd.startsWith(repo)).toBe(false);
+    // --print shows the dirs the open would use
+    base.calls.out.length = 0;
+    expect(await runOpen([file, "--print"], false, d)).toBe(0);
+    expect(base.calls.out.join("\n")).toContain(join(away, "open-agent-7"));
+  });
+
+  // MUTATION: drop the stray-context note in runOpen — the context file above
+  // pi's directory is loaded without a word, and this fails.
+  it("says which context files above pi's directory it will load too", async () => {
+    const out = round(join(home, "runs", "c2", "out"), { main: "M" });
+    const base = deps();
+    const d: OpenDeps = {
+      ...base.d,
+      prepare: (o) => ({ ...base.d.prepare(o), strayContext: ["/home/someone/AGENTS.md"] }),
+    };
+    expect(await runOpen([out], false, d)).toBe(0);
+    expect(base.calls.out.join("\n")).toMatch(/also loads .*\/home\/someone\/AGENTS\.md/);
   });
 });
 
