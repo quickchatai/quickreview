@@ -4925,11 +4925,14 @@ export class StateStore {
    * whole row — the author-reply memory belongs to the head it was seen at, so
    * carrying it forward would make the next round look like it already had new
    * evidence. At the SAME head:
-   *   - a post (`posted_event` given: the gate's after-step) is a review of its
-   *     own. It keeps none of an earlier review's `verdict` or `round_no` —
-   *     until the verdict watcher records this round's, the mark reads what
-   *     was just posted — and it refreshes `reviewed_at`, which is what retires
-   *     a reply the post has now answered;
+   *   - a post (`posted_event` given: the gate's after-step) refreshes
+   *     `reviewed_at`, which is what retires a reply the post has now
+   *     answered. An APPROVE or REQUEST_CHANGES post is a decision of its own,
+   *     as GitHub reads it: it keeps none of an earlier review's `verdict` or
+   *     `round_no`, and until the verdict watcher records this round's the
+   *     mark reads what was just posted (standing-review.ts rule 3). A COMMENT
+   *     post changes no reviewer's standing decision on GitHub, so the
+   *     earlier one stands on the mark too until a verdict replaces it;
    *   - a stamp without one (the verdict watcher, applying the decision of a
    *     review already posted at this head) only fills in the fields given.
    *     It keeps `reviewed_at` and the reply stamp: a reply the author left
@@ -4950,12 +4953,14 @@ export class StateStore {
     const prev = this.reviewedHead(pr);
     const same = prev?.head_sha === mark.head_sha;
     const post = mark.posted_event !== undefined && mark.posted_event !== null;
-    // The fields of the review this stamp belongs to: an earlier review's at
-    // this head only when this stamp is no post of its own.
-    const carry = same && !post;
+    // The exact spellings standing-review.ts reads as a decision.
+    const decides = mark.posted_event === "APPROVE" || mark.posted_event === "REQUEST_CHANGES";
+    // An earlier review's decision at this head stands unless this stamp
+    // posts a decision of its own.
+    const carry = same && !decides;
     // Enriching a review already posted at this head: its time and the
     // replies since stand.
-    const enrich = carry && prev.posted_event !== null;
+    const enrich = same && !post && prev.posted_event !== null;
     this.db
       .prepare(
         `INSERT INTO reviewed_heads (pr, head_sha, reviewed_at, verdict, posted_event, round_no, last_author_reply_at)

@@ -592,12 +592,13 @@ describe("the reviewed-head mark (state)", () => {
     });
   });
 
-  // A post is a review of its own: at a head reviewed before, the earlier
-  // review's verdict and round are not this one's, and the mark reads what
-  // was just posted until the verdict watcher records this round's verdict.
-  // MUTATION: carry `prev.verdict` into a post's stamp at the same head again
-  // — the APPROVE just posted reads as the old REQUEST_CHANGES and this fails.
-  it("a new post at the same head does not inherit the earlier review's verdict", () => {
+  // A decision posted at a head reviewed before replaces the earlier one, as
+  // on GitHub: the earlier review's verdict and round are not this one's, and
+  // the mark reads what was just posted until the verdict watcher records
+  // this round's verdict.
+  // MUTATION: carry `prev.verdict` into every post's stamp at the same head
+  // again — the APPROVE just posted reads as the old REQUEST_CHANGES and this fails.
+  it("a decision posted at the same head does not inherit the earlier review's verdict", () => {
     store.upsertPr({
       number: 7,
       state: "awaiting_author",
@@ -624,6 +625,24 @@ describe("the reviewed-head mark (state)", () => {
     });
     expect(standingVerdict(store.reviewedHead(7))).toBe("APPROVE");
     expect(blockedPrAuthor(store, 7)).toBeUndefined();
+  });
+
+  // A COMMENT changes no reviewer's standing decision on GitHub, so the
+  // earlier one still stands on the mark.
+  it("a COMMENT posted at the same head leaves the earlier decision standing", () => {
+    store.recordReviewedHead(7, {
+      head_sha: HEAD,
+      verdict: "REQUEST_CHANGES",
+      posted_event: "REQUEST_CHANGES",
+      round_no: 1,
+    });
+    store.recordReviewedHead(7, { head_sha: HEAD, posted_event: "COMMENT" });
+    expect(store.reviewedHead(7)).toMatchObject({
+      posted_event: "COMMENT",
+      verdict: "REQUEST_CHANGES",
+      round_no: 1,
+    });
+    expect(standingVerdict(store.reviewedHead(7))).toBe("REQUEST_CHANGES");
   });
 
   // The review reached GitHub before its verdict file was applied: a reply
@@ -1854,14 +1873,14 @@ describe("the posting guards over the Node route", () => {
   }
 
   describe("the reviewed-head stamp", () => {
-    // The gate's after-step stamps the mark on a posted review, which is a
-    // review of its own: at the same head it keeps none of the earlier
-    // review's verdict and round, and clears the author reply it answers; a
-    // new head replaces the row wholesale (reviewed_at aside, the stamp's own
-    // clock). Either way the row is the post's alone.
-    const stamps: Array<[string, Parameters<typeof seedMark>[1], string, string]> = [
+    // The gate's after-step stamps the mark on a posted review. At the same
+    // head a COMMENT keeps the verdict and round (it changes no standing
+    // decision on GitHub), a decision posted there replaces them, and either
+    // clears the author reply it answers; a new head replaces the row
+    // wholesale (reviewed_at aside, the stamp's own clock).
+    const stamps: Array<[string, Parameters<typeof seedMark>[1], string, string, boolean]> = [
       [
-        "the same head drops the earlier review's verdict and round, clears the author reply",
+        "a COMMENT at the same head keeps the verdict and round, clears the author reply",
         {
           head_sha: WORLD_HEAD,
           verdict: "REQUEST_CHANGES",
@@ -1870,16 +1889,30 @@ describe("the posting guards over the Node route", () => {
         },
         WORLD_HEAD,
         "COMMENT",
+        true,
+      ],
+      [
+        "a decision posted at the same head replaces the earlier one's verdict and round",
+        {
+          head_sha: WORLD_HEAD,
+          verdict: "REQUEST_CHANGES",
+          round_no: 2,
+          reply_at: "2099-01-01T00:00:00.000Z",
+        },
+        WORLD_HEAD,
+        "APPROVE",
+        false,
       ],
       [
         "a new head replaces the row wholesale",
         { head_sha: "0ldhead", verdict: "REQUEST_CHANGES", round_no: 1 },
         WORLD_HEAD,
         "REQUEST_CHANGES",
+        false,
       ],
     ];
 
-    it.each(stamps)("%s", async (_what, seed, head, event) => {
+    it.each(stamps)("%s", async (_what, seed, head, event, kept) => {
       const nodeDb = join(rig.dir, "node-state.db");
       seedMark(rig, seed, nodeDb);
       const nodeStore = new StateStore(nodeDb);
@@ -1895,8 +1928,9 @@ describe("the posting guards over the Node route", () => {
         head_sha: head,
         posted_event: event,
         last_author_reply_at: null,
-        verdict: null,
-        round_no: null,
+        ...(kept
+          ? { verdict: seed.verdict, round_no: seed.round_no }
+          : { verdict: null, round_no: null }),
       });
     });
   });
