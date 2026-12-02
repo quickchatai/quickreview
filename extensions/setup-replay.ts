@@ -360,14 +360,10 @@ export function buildReplay(
   const state = stateHomeFs(home);
   const clock = (): Date => new Date();
   // The repo the PRs belong to: the live config's `[github] repo`, read when
-  // a PR is (a config edited since is picked up; an unreadable one refuses).
-  const repo = (): string => {
-    try {
-      return parseConfig(readFileSync(locateConfig({ env }).path, "utf8")).github.repo;
-    } catch {
-      return "";
-    }
-  };
+  // a PR is (a config edited since is picked up; an unreadable one refuses,
+  // and the source says why).
+  const repo = (): string =>
+    parseConfig(readFileSync(locateConfig({ env }).path, "utf8")).github.repo;
   const github = tokenFileGitHubReader({
     envFile: env.QCR_GITHUB_READ_ENV,
     fetch: (input, init) => fetch(input, init),
