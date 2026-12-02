@@ -560,7 +560,7 @@ export function selectPosted<T>(
   const pass2: typeof pass1 = [];
   if (!p.repeat_sites) {
     // The site that posts is the finding's strongest occurrence — by class,
-    // then severity, then the session's order — so a blocker is never
+    // then severity, then a changed line, then the session's order — so a blocker is never
     // withheld behind a weaker site of itself.
     const best = new Map<string, (typeof pass1)[number]>();
     for (const e of pass1) {
@@ -569,7 +569,8 @@ export function selectPosted<T>(
       if (
         b === undefined ||
         (CLASS_RANK[e.v.cls] - CLASS_RANK[b.v.cls] ||
-          sevRank(e.v.severity) - sevRank(b.v.severity)) < 0
+          sevRank(e.v.severity) - sevRank(b.v.severity) ||
+          changedRank(e.v.changedLine) - changedRank(b.v.changedLine)) < 0
       )
         best.set(e.v.key, e);
     }

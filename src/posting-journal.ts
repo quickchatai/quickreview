@@ -34,6 +34,8 @@ import {
   ownerRecord,
   PROC_PROBE,
   readPostingJob,
+  payloadHash,
+  REVIEW_EVENTS,
   writePostingFile,
   type OwnerProbe,
   type PostingJob,
@@ -70,7 +72,7 @@ export class JournalError extends Error {
   }
 }
 
-const EVENTS: readonly string[] = ["APPROVE", "REQUEST_CHANGES", "COMMENT"];
+const EVENTS: readonly string[] = REVIEW_EVENTS;
 const ATTEMPTED: readonly string[] = ["prepared", "confirmed", "dryrun", "deferred"];
 /** The state GitHub reports for each review event it accepted. */
 const STATE_OF: Record<ReviewEvent, string> = {
@@ -83,8 +85,7 @@ const LOCK_QUIET_MS = 120_000;
 
 export type JobPayload = PostingJob["payload"];
 
-export const payloadHash = (payload: unknown): string =>
-  createHash("sha256").update(JSON.stringify(payload)).digest("hex");
+export { payloadHash };
 
 // The lock's owner record and the one rule for whether its owner lives are
 // the outbox's too, which reclaims the same locks.

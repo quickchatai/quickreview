@@ -42,6 +42,13 @@ import {
   type PostingReceipt,
 } from "./posting-receipt.js";
 
+/** The review events a posting may intend or land as: the one vocabulary the
+ * job reader, the journal and the confirmation share. */
+export const REVIEW_EVENTS: readonly string[] = ["APPROVE", "REQUEST_CHANGES", "COMMENT"];
+/** The sha256 of a payload as JSON: the one hash the job, journal and receipt agree on. */
+export const payloadHash = (payload: unknown): string =>
+  createHash("sha256").update(JSON.stringify(payload)).digest("hex");
+
 export interface PostingJob {
   version: 1;
   posting_key: string;
@@ -58,6 +65,8 @@ export interface PostingJob {
     comments?: unknown[];
   };
   payload_sha256: string;
+  /** The hash of the payload as first queued by the journal (immutable). */
+  source_sha256?: string;
   status: "pending" | "done" | "failed";
   attempts: number;
   created_at: string;
@@ -237,14 +246,14 @@ export function readPostingJob(path: string): PostingJob | undefined {
       (j.exhausted_at !== undefined && !Number.isFinite(Date.parse(j.exhausted_at))) ||
       (j.unposted_attempts !== undefined &&
         (!Number.isInteger(j.unposted_attempts) || j.unposted_attempts < 0)) ||
-      !["APPROVE", "REQUEST_CHANGES", "COMMENT"].includes(j.intended_event) ||
+      !REVIEW_EVENTS.includes(j.intended_event) ||
       !j.payload ||
       j.payload.commit_id !== j.head_sha ||
-      !["APPROVE", "REQUEST_CHANGES", "COMMENT"].includes(j.payload.event) ||
+      !REVIEW_EVENTS.includes(j.payload.event) ||
       typeof j.payload.body !== "string" ||
       !j.payload.body.includes(postingMarker(j.posting_key)) ||
       (j.payload.comments !== undefined && !Array.isArray(j.payload.comments)) ||
-      j.payload_sha256 !== createHash("sha256").update(JSON.stringify(j.payload)).digest("hex") ||
+      j.payload_sha256 !== payloadHash(j.payload) ||
       (j.payload.event !== j.intended_event && j.payload.event !== "COMMENT")
     )
       return undefined;
@@ -489,7 +498,11 @@ export interface PostingRetryLedger {
 type ReviewIdentity = { id: number; commit_id: string; state: string; body?: unknown };
 function reviewIdentityOf(response: unknown): ReviewIdentity | undefined {
   const r = response as Partial<ReviewIdentity> | undefined;
-  return r && typeof r.commit_id === "string" && typeof r.state === "string"
+  return r &&
+    typeof r.commit_id === "string" &&
+    typeof r.state === "string" &&
+    Number.isInteger(r.id) &&
+    (r.id as number) > 0
     ? (r as ReviewIdentity)
     : undefined;
 }
@@ -879,7 +892,7 @@ export class PostingOutbox {
       intended_event: j.intended_event,
       actual_event: event,
       status: "confirmed",
-      payload_sha256: createHash("sha256").update(JSON.stringify(j.payload)).digest("hex"),
+      payload_sha256: payloadHash(j.payload),
       prepared_at: j.created_at,
       confirmed_at: review.submitted_at ?? this.now().toISOString(),
       gh_review_id: review.id,
