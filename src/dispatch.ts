@@ -413,11 +413,20 @@ export function capacity(store: StateStore, cfg: Config): number {
   return Math.max(0, cfg.daemon.max_concurrent_rounds - store.runningRounds().length);
 }
 
+/** The 404 each trigger's own DELETE answers when its target is already
+ * gone, as GitHubRequestError spells it (`<method> <path> → <status>: …`). */
+const CONSUMED_404: Record<"label" | "team_request", RegExp> = {
+  label: /^DELETE \/repos\/[^/\s]+\/[^/\s]+\/issues\/\d+\/labels\/\S+ → 404\b/,
+  team_request: /^DELETE \/repos\/[^/\s]+\/[^/\s]+\/pulls\/\d+\/requested_reviewers → 404\b/,
+};
+
 /** A consume target that is already gone (label removed in an earlier round,
- * no pending team request) comes back as a 404 — that is consumption already
- * done, not a failure. */
-function alreadyConsumed(err: unknown): boolean {
-  return /→ 404\b|"status":\s*"404"/.test(String(err));
+ * no pending team request) comes back as its DELETE's 404 — that is
+ * consumption already done, not a failure. A 404 from anywhere else (minting
+ * the credential for an App whose installation is gone) comes before any
+ * DELETE was sent: a failure, and the trigger is still on GitHub. */
+function alreadyConsumed(which: "label" | "team_request", err: unknown): boolean {
+  return err instanceof Error && CONSUMED_404[which].test(err.message);
 }
 
 /** The quiet anomaly for a collision COMMENT withheld behind an unconfirmed
@@ -920,7 +929,7 @@ async function consumeTriggers(
       }
       consumed.push(which);
     } catch (err) {
-      if (alreadyConsumed(err)) {
+      if (alreadyConsumed(which, err)) {
         consumed.push(which);
         deps.store.logEvent("trigger_already_consumed", pr, { which });
       } else {

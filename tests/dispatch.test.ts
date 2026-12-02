@@ -3301,6 +3301,49 @@ describe("a live adapter's already-absent label is a consumed trigger", () => {
       expect(payload("trigger_consume_not_executed")).toEqual([]);
     },
   );
+
+  // MUTATION: let alreadyConsumed match any "→ 404" again — the credential's
+  // 404 (an App whose installation is gone), thrown before any DELETE was
+  // sent, reads as both triggers already consumed.
+  it(
+    "a 404 from getting the credential is a failed consumption, never an already-consumed trigger",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      queue(301, "2026-08-13T09:00:00Z");
+      const mintGone = () =>
+        new GitHubRequestError(
+          "POST",
+          "/app/installations/9/access_tokens",
+          404,
+          '{"message":"Not Found","status":"404"}',
+        );
+      class MintGone extends FakeAdapter {
+        override async removeLabel(n: number, label: string): Promise<GateResult> {
+          await super.removeLabel(n, label);
+          throw mintGone();
+        }
+        override async deleteTeamReviewRequest(n: number): Promise<GateResult> {
+          await super.deleteTeamReviewRequest(n);
+          throw mintGone();
+        }
+      }
+      const { hooks } = recordingHooks();
+      await dispatchOnce({ cfg: baseCfg, store, adapter: new MintGone(), hooks });
+
+      const payload = (kind: string) =>
+        (
+          store.db
+            .prepare("SELECT payload FROM events WHERE kind = ? AND pr = 301")
+            .all(kind) as Array<{ payload: string }>
+        ).map((r) => JSON.parse(r.payload) as Record<string, unknown>);
+      expect(payload("round_dispatched")[0]?.triggers_consumed).toEqual([]);
+      expect(payload("trigger_already_consumed")).toEqual([]);
+      expect(payload("trigger_consume_failed").map((p) => p.which)).toEqual([
+        "label",
+        "team_request",
+      ]);
+    },
+  );
 });
 
 describe("a PR GitHub reports closed is not dispatched", () => {

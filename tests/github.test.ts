@@ -433,6 +433,36 @@ describe("mutations in dry-run", () => {
     expect(out.response).toMatchObject({ already_absent: "AI review in progress" });
   });
 
+  // MUTATION: drop the method/path check in removeLabel's catch — the
+  // credential's 404 (an App whose installation is gone) reads as a label
+  // already off the PR, and nothing was ever sent.
+  it("a 404 from minting the credential is a failure, not an absent label: no DELETE was sent", async () => {
+    const calls: string[] = [];
+    const fetchFn = (async (url: string | URL) => {
+      calls.push(String(url));
+      return { ok: true, status: 204, json: async () => ({}), text: async () => "" } as Response;
+    }) as unknown as FetchFn;
+    const goneInstall = {
+      appJwt: () => "jwt.fake.token",
+      installationToken: async () => {
+        throw new GitHubRequestError(
+          "POST",
+          "/app/installations/9/access_tokens",
+          404,
+          '{"message":"Not Found","status":"404"}',
+        );
+      },
+      invalidate: () => {},
+    } as unknown as TokenMinter;
+    let adapter!: GitHubAdapter;
+    const gate = new MutationGate(false, dryrunDir, (intent) => adapter.executeMutation(intent));
+    adapter = new GitHubAdapter(cfg, goneInstall, gate, fetchFn, "https://api.github.com", INSTANT);
+    await expect(adapter.removeLabel(3, "AI review in progress")).rejects.toThrow(
+      /access_tokens → 404/,
+    );
+    expect(calls).toEqual([]);
+  });
+
   it("still throws non-404 remove_label failures (live mode)", async () => {
     const { adapter } = build(() => {
       throw new Error("DELETE .../labels/x → 500: upstream broke");
