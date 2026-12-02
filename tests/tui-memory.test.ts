@@ -483,9 +483,10 @@ describe("TuiMemoryStore — unreachable is not empty", () => {
   // the branch is a file here, and the anchor is the slug of one of its
   // headings. MUTATION: rename the "Keys and confinement" heading — red.
   it("the keys runbook link names a page and a heading that exist", () => {
-    const m = /^https:\/\/github\.com\/quickchatai\/quickreview\/blob\/main\/(docs\/[\w./-]+\.md)#([a-z0-9-]+)$/.exec(
-      MEMORY_KEYS_DOC,
-    );
+    const m =
+      /^https:\/\/github\.com\/quickchatai\/quickreview\/blob\/main\/(docs\/[\w./-]+\.md)#([a-z0-9-]+)$/.exec(
+        MEMORY_KEYS_DOC,
+      );
     expect(m, MEMORY_KEYS_DOC).not.toBeNull();
     const page = readFileSync(join(import.meta.dirname, "..", m![1]!), "utf8");
     const slugs = [...page.matchAll(/^#+ (.+)$/gm)].map((h) =>
@@ -546,9 +547,10 @@ describe("TuiMemoryStore — unreachable is not empty", () => {
         now: () => NOW,
       });
       const entries = await store.read();
-      expect(entries.map((e) => e.id), failure).toEqual([
-        "reviewer:experiences/20260820T090142-bbbb2222.md",
-      ]);
+      expect(
+        entries.map((e) => e.id),
+        failure,
+      ).toEqual(["reviewer:experiences/20260820T090142-bbbb2222.md"]);
       const health = store.health();
       expect(health.error, failure).toBeUndefined();
       expect(health.warning, failure).toContain("1 reviewer memory folder could not be listed");

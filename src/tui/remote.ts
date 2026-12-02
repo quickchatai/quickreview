@@ -374,7 +374,13 @@ export const realSshRunner: SshRunner = (host, argv, opts) =>
 export const realLocalCommandRunner: SshRunner = (_host, argv, opts) => {
   const [bin, ...rest] = argv;
   if (bin === undefined)
-    return Promise.resolve({ ok: false, stdout: "", stderr: "empty argv", code: null, notRun: true });
+    return Promise.resolve({
+      ok: false,
+      stdout: "",
+      stderr: "empty argv",
+      code: null,
+      notRun: true,
+    });
   return runChild(bin, rest, opts);
 };
 

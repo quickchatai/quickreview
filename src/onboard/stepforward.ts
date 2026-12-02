@@ -71,7 +71,8 @@ export async function openStepMemoryForward(
     // socket without it, as the TUI does: the relay runs with no terminal for
     // a sudo password. Over ssh this machine's socket says nothing about the
     // server's: the route's own `[tui] sudo_docker` stands.
-    sudoDocker: req.sshHost === undefined ? req.sudoDocker && socketAccess() !== true : req.sudoDocker,
+    sudoDocker:
+      req.sshHost === undefined ? req.sudoDocker && socketAccess() !== true : req.sudoDocker,
     ...(req.sshHost !== undefined ? { sshHost: req.sshHost } : {}),
     container: req.container,
     ...(req.remotePort !== undefined ? { remotePort: req.remotePort } : {}),

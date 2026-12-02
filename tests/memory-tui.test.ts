@@ -629,7 +629,10 @@ describe("memory that answers but does not serve search reaches every surface", 
         memo: newIncidentFilerMemo(),
       });
       if (out.kind !== "filed") throw new Error(`not filed: ${out.kind}`);
-      const question = readFileSync(join(root, "efforts", paths.effort, "tickets", out.file), "utf8")
+      const question = readFileSync(
+        join(root, "efforts", paths.effort, "tickets", out.file),
+        "utf8",
+      )
         .split("## Question")[1]!
         .split("## What status.json said")[0]!;
       return question.replace(/\s+/g, " ");
