@@ -797,6 +797,34 @@ describe("the viewer's input line (worker, answer and idle panes only)", () => {
     });
   });
 
+  // An answer is no round, so its prompt is answered for the answer it was
+  // asked about: status.json names the running answer (`current_answer`),
+  // and a second answer back to back — the same runtime, another command —
+  // is not the one the operator chose to abort. MUTATION: build the answer's
+  // token from `row.runtime` alone in App.runningRound — the y reaches the
+  // second answer, red.
+  it("an abort asked of one answer never reaches the next answer back to back", async () => {
+    await withApp(async (h) => {
+      h.runtimes.set(5050, "answer");
+      const answering = (id: string): void => {
+        const row = h.app.view.snapshot!.prs.find((p) => p.number === 5050)!;
+        row.runtime = "answer";
+        row.current_answer = { command_id: id, started_at: "2026-10-19T12:00:00Z" };
+      };
+      answering("answer-1");
+      const sent = await focused(h, 5050);
+      await type(h, "\x03");
+      expect(screen(h)).toContain("abort the running round of #5050");
+      answering("answer-2"); // the first answer ended; another started at once
+      await type(h, "y");
+      expect(sent).toEqual([]);
+      expect(h.app.view.noticeLine).toContain("nothing was aborted");
+      // The answer that was asked about is the one a y aborts.
+      await type(h, "\x03", "y");
+      expect(sent).toEqual([{ kind: "abort-round", pr: 5050 }]);
+    });
+  });
+
   it("a PR whose runtime flips to debug hands the keyboard back, the line gone", async () => {
     await withApp(async (h) => {
       await focused(h, 5049);

@@ -314,12 +314,15 @@ export class App {
   }
 
   /** What is running for the PR, as a token that changes when another round
-   * starts — an abort confirmed for one round must never reach the next.
-   * Undefined: nothing runs. An answer carries no round, so its token is the
-   * runtime alone. */
+   * or answer starts — an abort confirmed for one must never reach the next.
+   * Undefined: nothing runs. An answer carries no round: its token is the
+   * command it serves (status.json `current_answer`), or the runtime alone
+   * from an older daemon that does not name it. */
   private runningRound(pr: number): string | undefined {
     const row = this.view.snapshot?.prs.find((p) => p.number === pr);
-    if (row?.runtime !== "worker" && row?.runtime !== "answer") return undefined;
+    if (row?.runtime === "answer")
+      return row.current_answer ? `answer:${row.current_answer.command_id}` : "answer";
+    if (row?.runtime !== "worker") return undefined;
     const round = row.current_round;
     return round ? `${row.runtime}:r${round.round_no}@${round.started_at}` : row.runtime;
   }

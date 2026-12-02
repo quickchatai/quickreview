@@ -8739,6 +8739,11 @@ export interface StatusSnapshot {
             running_hard_bound: string;
           };
         };
+        /** The operator's message an idle-PR answer worker is serving
+         * (`runtime` "answer"): its command, so a reader can tell one answer
+         * from the next — an answer has no `current_round`. Absent when no
+         * answer command is active, and in snapshots from an older daemon. */
+        current_answer?: { command_id: string; started_at: string | null };
         /** Canonical failure obligation. Presence overrides
          * ordinary lifecycle; `retry_wait` carries its finite automatic exit,
          * while `operator_unwedge` keeps `u` as the required action. */
@@ -9052,6 +9057,12 @@ export function buildStatusSnapshot(
   }>;
   const byPr = new Map(roundStats.map((r) => [r.pr, r]));
   const runningByPr = new Map(store.runningRounds().map((r) => [r.pr, r]));
+  const answerByPr = new Map(
+    store
+      .activeSessionCommands()
+      .filter((c) => c.kind === "answer")
+      .map((c) => [c.pr, c]),
+  );
   const failures = store.openReviewFailures();
   const failureByPr = new Map(failures.map((failure) => [failure.pr, failure]));
   const pipeline = pipelineFrom(store, at, failures, roundStageSupervisor);
@@ -9149,6 +9160,12 @@ export function buildStatusSnapshot(
       ...(() => {
         const runtime = runtimeOf?.(p.number);
         return runtime === undefined ? {} : { runtime };
+      })(),
+      ...(() => {
+        const answer = answerByPr.get(p.number);
+        return answer
+          ? { current_answer: { command_id: answer.id, started_at: answer.started_at } }
+          : {};
       })(),
       number: p.number,
       state: p.state,
