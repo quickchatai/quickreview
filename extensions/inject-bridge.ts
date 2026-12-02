@@ -44,7 +44,11 @@ import type {
   ExtensionContext,
   ExtensionFactory,
 } from "@earendil-works/pi-coding-agent";
-import { writeSessionBridgeState, type SessionBridgeCompaction } from "../src/session-bridge.js";
+import {
+  injectMarker,
+  writeSessionBridgeState,
+  type SessionBridgeCompaction,
+} from "../src/session-bridge.js";
 
 /**
  * Session name resolution, in order:
@@ -406,7 +410,7 @@ function registerInjectBridge(pi: ExtensionAPI, config: InjectBridgeConfig): voi
 
       // Install the single-flight barrier BEFORE invoking Pi: a pinned-Pi
       // adapter may emit agent_start synchronously from inside this call.
-      const marker = `<!-- qcr-inject:${file} -->`;
+      const marker = injectMarker(file);
       const wake: SubmittedWake = {
         file,
         full,

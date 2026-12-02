@@ -1200,6 +1200,9 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
         localDigestHeadline: () => latestDigestHeadline(),
         ownerName: full.owner.name,
         timeZone: full.ops.timezone,
+        // The board as this TUI's own poll last read it: the feed's copy is
+        // written only once the companion is wired, after this rollover.
+        snapshot: () => app.view.snapshot,
         // The first-run interview — the marker path is the setup wizard's
         // contract; the template makes it work without the wizard too.
         firstRunTemplatePath: join(sandboxRoot(), "prompts", "companion-first-run.md"),
