@@ -42,7 +42,6 @@ import { classifyGitHubFailure, GitHubRequestError } from "./githubcore.js";
 import { codePath } from "./codespan.js";
 import type { GateResult } from "./gate.js";
 import {
-  isMigrationPath,
   migrationGate as djangoMigrationGate,
   type PrFile,
 } from "./heuristics.js";
@@ -340,7 +339,7 @@ async function djangoPreCheck(
     });
     return { status: "degraded" };
   }
-  const touchesMigrations = round.files.some((f) => isMigrationPath(f.filename));
+  const touchesMigrations = djangoMigrationGate(round.files);
   if (!io.listBaseMigrations || !round.base_sha) {
     // Not a silent pass: the check is ~15% of all blockers and nothing else in
     // the pipeline catches the class, so a round that could not run it says so.
