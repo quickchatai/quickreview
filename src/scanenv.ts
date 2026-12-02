@@ -4,10 +4,10 @@
 // `qcr open scan[:RUN]` (src/opencli.ts) reads the same answer, and only the
 // CLI's two doors may reach src/scancli.ts (tests/single-shepherd.test.ts).
 import { spawnSync } from "node:child_process";
-import { realpathSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { join } from "node:path";
-import { loadConfig, sandboxRoot, type CompanionConfig } from "./config.js";
-import { namedStateHome, repoScanHome, stateHome } from "./install.js";
+import { parseConfig, sandboxRoot, type CompanionConfig, type Config } from "./config.js";
+import { namedStateHome, oneShotConfigFile, repoScanHome, stateHome } from "./install.js";
 import { IN_COMPANION_ENV } from "./tui/companion.js";
 import { SCAN_TRANSCRIPTS_DIR } from "@quickchatai/pi-quickreview/src/scan/scanrun.js";
 
@@ -53,6 +53,22 @@ function repositoryOf(dir: string): string | null {
   }
 }
 
+/** The install's own config as a host-side scan reads it: the file a scan
+ * runs on (`oneShotConfigFile`, the one `loadScanConfig` reads), parsed. Null
+ * when the install has none (the shipped defaults stand in), or when it
+ * cannot be located or parsed: a plan or a start refuses that on its own.
+ * Never `loadConfig`: that also demands the Slack token files, which a scan
+ * never reads (and the companion does not mount), so a Slack set up halfway
+ * would put the scan's sandbox, login volume and checkout on the defaults. */
+export function scanOwnConfig(env: NodeJS.ProcessEnv, root: string): Config | null {
+  try {
+    const { path } = oneShotConfigFile({ root, env });
+    return path === null ? null : parseConfig(readFileSync(path, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
 /** The env a host-side `qcr scan` assembles under: which checkout it scans
  * and where its state lives.
  *
@@ -81,8 +97,8 @@ function repositoryOf(dir: string): string | null {
 export function scanEnv(
   env: NodeJS.ProcessEnv,
   defaultRepo: string,
-  companionOf: () => Pick<CompanionConfig, "reviewed_repo_dir" | "tracker_dir"> = () =>
-    loadConfig().companion,
+  companionOf: () => Pick<CompanionConfig, "reviewed_repo_dir" | "tracker_dir"> | null = () =>
+    scanOwnConfig(env, env.QCR_ROOT?.trim() || sandboxRoot())?.companion ?? null,
   here: () => string | null = () => toplevelOf(process.cwd()),
   cwd: () => string = () => process.cwd(),
 ): NodeJS.ProcessEnv {

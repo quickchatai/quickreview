@@ -26,6 +26,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   COMPANION_DEFAULTS,
+  loadConfig,
   parseConfig,
   SCAN_IMAGE_DEFAULT,
   resolveCompanionPaths,
@@ -71,7 +72,7 @@ import {
   SCAN_CASE_AUTH_BUDGET_MS,
   scanProviders,
 } from "@quickchatai/pi-quickreview/src/engine/auth.js";
-import { HOST_CHECKOUT_ENV } from "../src/scanenv.js";
+import { HOST_CHECKOUT_ENV, scanOwnConfig } from "../src/scanenv.js";
 import {
   SCAN_ROUTE_SCRIPT,
   checkoutOf,
@@ -1571,6 +1572,51 @@ describe("the driver inside the sandbox", () => {
         () => "/repo",
       ),
     ).toBe(join(a.QCR_STATE_HOME!, "scan", "transcripts"));
+  });
+
+  // A scan reads none of Slack: the Slack token files `loadConfig` demands
+  // must not put a valid config's scan sandbox, login volume and companion
+  // checkout on the defaults (the companion does not even mount them).
+  // MUTATION: read `loadConfig` again in scanOwnConfig (or as scanEnv's
+  // default companionOf) — Slack's missing token refuses the whole config,
+  // the defaults stand in, and this fails.
+  it("a Slack set up halfway leaves the scan's own config in force", () => {
+    const configHome = join(dir, "cfg");
+    mkdirSync(configHome, { recursive: true });
+    const theirs = join(dir, "repo-a");
+    mkdirSync(theirs);
+    writeFileSync(
+      join(configHome, "config.toml"),
+      [
+        "[owner]",
+        'slack_id = "U1"',
+        "[slack]",
+        "enabled = true",
+        'channel = "C1"',
+        "[slack.users]",
+        'U1 = "someone"',
+        "[scan]",
+        'sandbox = "host"',
+        'pihome_volume = "my-pihome"',
+        "[companion]",
+        `reviewed_repo_dir = ${JSON.stringify(theirs)}`,
+        "",
+      ].join("\n"),
+    );
+    const host = {
+      QCR_ROOT: root,
+      HOME: dir,
+      XDG_STATE_HOME: join(dir, "state"),
+      QCR_CONFIG_HOME: configHome,
+    };
+    // the daemon's loader refuses it: no Slack token file
+    expect(() => loadConfig(join(configHome, "config.toml"))).toThrow(/token file/);
+    const cfg = scanOwnConfig(host, root);
+    expect(cfg?.scan_sandbox).toMatchObject({ sandbox: "host", pihome_volume: "my-pihome" });
+    // scanEnv's own read of [companion]: outside any checkout, its checkout
+    expect(scanEnv(host, "/reviewed-repo", undefined, () => null).QCR_REVIEWED_REPO).toBe(theirs);
+    // no config of the install's own: none, and the shipped defaults stand in
+    expect(scanOwnConfig({ ...host, QCR_CONFIG_HOME: join(dir, "none") }, root)).toBeNull();
   });
 
   it("on the host outside any checkout the [companion] checkout and tracker still fill in", () => {

@@ -47,10 +47,10 @@
 import { spawn, spawnSync, type SpawnOptions } from "node:child_process";
 import { closeSync, existsSync, openSync } from "node:fs";
 import { join } from "node:path";
-import { loadConfig, sandboxRoot, type ScanSandboxConfig } from "./config.js";
+import { sandboxRoot, type ScanSandboxConfig } from "./config.js";
 import { stateHome } from "./install.js";
 import { oneShotConfigFile } from "./homes.js";
-import { mountedCheckout, scanEnv } from "./scanenv.js";
+import { mountedCheckout, scanEnv, scanOwnConfig } from "./scanenv.js";
 import {
   IN_SANDBOX_ENV,
   SCANBOX,
@@ -849,12 +849,11 @@ async function sandboxPorts(
     import("./install.js"),
     import("./config.js"),
   ]);
-  let cfg: ReturnType<typeof loadConfig> | null = null;
-  try {
-    cfg = loadConfig();
-  } catch {
-    // No readable config: the sandbox defaults; a start then refuses for it.
-  }
+  const appRoot = env.QCR_ROOT?.trim() || sandboxRoot();
+  // The install's own config, as the scan reads it (never the daemon's
+  // loader, whose Slack token check would put a valid config on the
+  // defaults). None: the sandbox defaults.
+  const cfg = scanOwnConfig(env, appRoot);
   const base = cfg?.scan_sandbox ?? {
     ...cfgMod.SCAN_SANDBOX_DEFAULTS,
     pihome_volume: cfgMod.COMPANION_DEFAULTS.pihome_volume,
@@ -873,7 +872,6 @@ async function sandboxPorts(
     exists: (p) => existsSync(p),
     docker,
   });
-  const appRoot = env.QCR_ROOT?.trim() || sandboxRoot();
   const reviewedRepo = mountedCheckout(env);
   // The route a scan here would run on, as a plan asks it: nobody is asked
   // anything, and nothing is remembered. Unknown when it cannot be asked.
