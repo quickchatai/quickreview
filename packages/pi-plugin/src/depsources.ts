@@ -683,10 +683,14 @@ function addLink(lock: NpmLock, name: string, scope: string): void {
   lock.scopedLinks.set(name, scopes);
 }
 
+/** Is a file at `relInLockDir` inside the workspace `scope`? */
+function inWorkspace(relInLockDir: string, scope: string): boolean {
+  return relInLockDir === scope || relInLockDir.startsWith(`${scope}/`);
+}
+
 /** Does `name` resolve to a local package for a file at `relInLockDir`? */
 function isLinked(lock: NpmLock, name: string, relInLockDir: string): boolean {
-  const covers = (scope: string): boolean =>
-    relInLockDir === scope || relInLockDir.startsWith(`${scope}/`);
+  const covers = (scope: string): boolean => inWorkspace(relInLockDir, scope);
   // Node resolves from the NEAREST node_modules: a link is the answer only
   // when no installed copy sits in a deeper workspace that also holds the file.
   const linkDepth = Math.max(
@@ -1795,7 +1799,7 @@ function pickLocked(
 
 function lockPool(entries: LockEntry[], relInLockDir: string): LockEntry[] {
   const inScope = entries.filter(
-    (e) => e.scope && (relInLockDir === e.scope || relInLockDir.startsWith(`${e.scope}/`)),
+    (e) => e.scope && inWorkspace(relInLockDir, e.scope),
   );
   // Node resolves from the NEAREST node_modules: only the deepest enclosing
   // workspace's copies count, never a max across its ancestors.

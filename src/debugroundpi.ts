@@ -76,6 +76,15 @@ import { DEBUG_START_MESSAGE } from "./engine/debugpi.js";
 import { DEBUG_STATUS_NAME, debugSession, type DebugRoundSpec } from "./debuground.js";
 import { piModelFlags } from "./config.js";
 import {
+  DEBUG_LENS_DIR_ENV,
+  DEBUG_LIVE_ROUND_ENV,
+  DEBUG_ORDER_ENV,
+  DEBUG_PACK_ENV,
+  DEBUG_STATUS_ENV,
+  DEBUG_STUB_ENV,
+  DEBUG_TASKS_ENV,
+} from "../extensions/debug-round.js";
+import {
   loginRouteExtension,
   onTerminal,
   paneLaunch,
@@ -241,19 +250,19 @@ export function debugRoundEnv(
   modelEnv: Readonly<Record<string, string>> = {},
 ): NodeJS.ProcessEnv {
   const env = takeoverEnv(base, spec, modelEnv);
-  env["QCR_DEBUG_ORDER_FILE"] = join(spec.borrow_dir, DEBUG_ORDER_NAME);
-  env["QCR_DEBUG_STATUS_FILE"] = join(spec.borrow_dir, DEBUG_STATUS_NAME);
-  env["QCR_DEBUG_LENS_DIR"] = spec.lens_dir;
-  env["QCR_DEBUG_PACK_FILE"] = join(spec.passes_dir, CONTEXT_PACK_FILE);
-  if (spec.stub_file) env["QCR_DEBUG_STUB_FILE"] = spec.stub_file;
+  env[DEBUG_ORDER_ENV] = join(spec.borrow_dir, DEBUG_ORDER_NAME);
+  env[DEBUG_STATUS_ENV] = join(spec.borrow_dir, DEBUG_STATUS_NAME);
+  env[DEBUG_LENS_DIR_ENV] = spec.lens_dir;
+  env[DEBUG_PACK_ENV] = join(spec.passes_dir, CONTEXT_PACK_FILE);
+  if (spec.stub_file) env[DEBUG_STUB_ENV] = spec.stub_file;
   // A continued round's wave ran in the pi that is gone: the continuation says to
   // run `lens_wave` again for a row whose result was not read.
-  if (spec.planned_wave && !debugRoundContinues(spec)) env["QCR_DEBUG_TASKS_DIR"] = spec.passes_dir;
-  else delete env["QCR_DEBUG_TASKS_DIR"];
+  if (spec.planned_wave && !debugRoundContinues(spec)) env[DEBUG_TASKS_ENV] = spec.passes_dir;
+  else delete env[DEBUG_TASKS_ENV];
   // The extension keeps the round's LiveEvent log (`debugLiveSink`), which this pane
   // publishes as round-progress.
-  if (spec.round_no !== null) env["QCR_DEBUG_LIVE_ROUND"] = String(spec.round_no);
-  else delete env["QCR_DEBUG_LIVE_ROUND"];
+  if (spec.round_no !== null) env[DEBUG_LIVE_ROUND_ENV] = String(spec.round_no);
+  else delete env[DEBUG_LIVE_ROUND_ENV];
   return env;
 }
 
