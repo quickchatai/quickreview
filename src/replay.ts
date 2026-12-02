@@ -445,7 +445,7 @@ export class ScratchReplay {
       );
     }
     const ref = `refs/qcr/replay-${c.pr}`;
-    await this.git(
+    const fetched = await this.git(
       [
         "fetch",
         "--force",
@@ -455,6 +455,11 @@ export class ScratchReplay {
       ],
       baseClone,
     );
+    if (fetched.code !== 0) {
+      this.o.log(
+        `replay: could not refresh ${baseClone} (git fetch exited ${fetched.code}); replaying from what the clone already holds`,
+      );
+    }
     const have = await this.git(["cat-file", "-e", `${c.headSha}^{commit}`], baseClone);
     if (have.code !== 0) {
       throw new ReplayRefused(
@@ -763,7 +768,7 @@ export interface RegressionArgs {
    * reviewed-repo clone — named here so a machine without one can still run
    * the harness against a clone it does have. */
   clonePath?: string;
-  changeUnderTest: string;
+  changeUnderTest?: string;
   limit?: number;
   outPath?: string;
   json: boolean;
@@ -804,7 +809,7 @@ export function parseRegressionArgs(rest: string[], json: boolean): RegressionAr
   return {
     ...(flag("--set") !== undefined ? { setPath: flag("--set") } : {}),
     ...(flag("--clone") !== undefined ? { clonePath: flag("--clone") } : {}),
-    changeUnderTest: flag("--change") ?? "(unnamed change)",
+    ...(flag("--change") !== undefined ? { changeUnderTest: flag("--change") } : {}),
     ...(limit !== undefined ? { limit } : {}),
     ...(flag("--out") !== undefined ? { outPath: flag("--out") } : {}),
     json,
@@ -882,7 +887,7 @@ export async function runRegressionCli(
     run = await (deps.run ?? runRegression)(cases, {
       replay,
       gate: deps.gate,
-      changeUnderTest: args.changeUnderTest,
+      ...(args.changeUnderTest !== undefined ? { changeUnderTest: args.changeUnderTest } : {}),
     });
   } catch (err) {
     if (err instanceof ReplayRefused) {
