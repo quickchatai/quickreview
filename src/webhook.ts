@@ -135,6 +135,10 @@ export type Interpretation =
        * state-machine request (src/staterequest.ts) rides the same
        * interpretation, with its own label and command. */
       review?: "state-machines";
+      /** The payload itself says the PR is open now. A request on a PR this
+       * store still holds closed (a reopen the poll has not observed) is then
+       * heard as a reopen, not dropped with the delivery. */
+      open?: true;
     }
   /** The `[security] label` came off the PR: a request standing on the label
    * alone is withdrawn, so putting it back asks again (src/securityrequest.ts
@@ -297,6 +301,7 @@ function interpretPullRequest(
           by: payload?.sender?.login ?? "",
           source: "label",
           meta,
+          ...(pr.state === "open" ? { open: true as const } : {}),
         };
       }
       if (deps.stateLabel && name === deps.stateLabel)
@@ -307,6 +312,7 @@ function interpretPullRequest(
           by: payload?.sender?.login ?? "",
           source: "label",
           meta,
+          ...(pr.state === "open" ? { open: true as const } : {}),
         };
       return { kind: "ignored", reason: `non-trigger label: ${name}`, pr: meta.number };
     }
@@ -507,6 +513,7 @@ function interpretIssueComment(
       by: comment.user?.login ?? "",
       source: "comment",
       comment_id: comment.id,
+      ...(issue.state === "open" ? { open: true as const } : {}),
     };
   }
 
@@ -530,6 +537,7 @@ function interpretIssueComment(
       by: comment.user?.login ?? "",
       source: "comment",
       comment_id: comment.id,
+      ...(issue.state === "open" ? { open: true as const } : {}),
     };
   }
 
@@ -1131,8 +1139,16 @@ export async function applyInterpretation(
       // (src/securityrequest.ts). A request that already stands changes
       // nothing and is not acknowledged twice — except a comment taking over
       // a label request, which now stands on its word and is acknowledged.
-      const outcome = local(() =>
-        applySecurityRequest(
+      const outcome = local(() => {
+        // The delivery says the PR is open and the row says closed: the reopen
+        // reached us through this request before the poll saw it. GitHub wins,
+        // as the poll's own correction would; otherwise the request is dropped
+        // as "closed" and its delivery completes with the command unheard.
+        if (i.open && store.getPr(i.pr)?.state === "closed") {
+          store.logEvent("pr_reopened_by_request", i.pr, { by: i.by, source: i.source });
+          applyEventFor(store, i.pr, { type: "reopened" }, i.meta ?? {}, opts);
+        }
+        return applySecurityRequest(
           store,
           {
             pr: i.pr,
@@ -1142,8 +1158,8 @@ export async function applyInterpretation(
           },
           { botLogin: opts.botLogin, ...(i.meta ? { meta: i.meta } : {}) },
           i.review === "state-machines" ? STATE_REQUEST_KIND : SECURITY_REQUEST_KIND,
-        ),
-      );
+        );
+      });
       if (!outcome.fresh) {
         if (outcome.reason === "upgraded" && i.source === "comment") await deps.onSecurityAck?.(i);
         return;
