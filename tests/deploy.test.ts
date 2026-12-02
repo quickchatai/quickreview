@@ -2234,6 +2234,26 @@ describe("deploy.sh — base clone name", () => {
     for (const d of copied) expect(list, d).toContain(d);
   });
 
+  // MUTATION: drop BUILD_SHA from BASE_CLONE_RESERVED in scripts/deploy.sh — this fails.
+  it("also reserves a file the image writes under the app root, not only its COPY lines", () => {
+    const reserved = /^BASE_CLONE_RESERVED=\(([^)]*)\)$/m.exec(readFileSync(deploySh, "utf8"))?.[1];
+    const list = reserved!.split(/\s+/).filter(Boolean);
+    const dockerfile = readFileSync(join(root, "docker", "Dockerfile"), "utf8");
+    const written = [...dockerfile.matchAll(/> \/opt\/qcr\/([A-Za-z0-9._-]+)\s*$/gm)].map((m) => m[1]!);
+    expect(written).toContain("BUILD_SHA");
+    for (const f of written) expect(list, f).toContain(f);
+  });
+
+  // MUTATION: put "'release <previous version>'" back in the post-deploy triage — this fails.
+  it("does not tell a failed post-deploy check to roll back over a migrated state", () => {
+    const sh = readFileSync(deploySh, "utf8");
+    const from = sh.indexOf("One or more post-deploy checks failed");
+    const triage = sh.slice(from, sh.indexOf("\nEOF\n", from));
+    expect(triage).not.toMatch(/release <previous version>/);
+    expect(triage).not.toMatch(/untouched/);
+    expect(triage).toMatch(/fix forward/);
+  });
+
   it("refuses a clone name that is a runtime/build dir of the sandbox root — the list names every directory the updater mounts", () => {
     const reserved = /^BASE_CLONE_RESERVED=\(([^)]*)\)$/m.exec(readFileSync(deploySh, "utf8"))?.[1];
     expect(reserved).toBeDefined();
