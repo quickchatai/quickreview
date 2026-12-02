@@ -47,6 +47,9 @@ export function readCandidates(raw: unknown): {
     if (seen.has(id)) {
       const base = id;
       id = `${base}#${i + 1}`;
+      // The repaired spelling can itself be taken (an earlier candidate was
+      // literally named `A#2`): keep suffixing until it is free.
+      while (seen.has(id)) id = `${id}#${i + 1}`;
       problems.push(`#${i + 1}: duplicate id ${base}, renamed ${id}`);
     }
     seen.add(id);

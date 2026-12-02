@@ -128,6 +128,14 @@ describe("cluster_findings on both routes", () => {
     expect(new Set(dup.candidates.map((c) => c.id)).size).toBe(2);
     expect(dup.candidates.map((c) => c.title)).toEqual(["first", "second"]);
     expect(dup.problems.join(";")).toMatch(/duplicate id/);
+    // The repaired id must not collide with a candidate literally named so.
+    const clash = readCandidates([
+      { id: "F1", title: "first" },
+      { id: "F1#3", title: "named" },
+      { id: "F1", title: "second" },
+    ]);
+    expect(new Set(clash.candidates.map((c) => c.id)).size).toBe(3);
+    expect(clash.candidates.map((c) => c.title)).toEqual(["first", "named", "second"]);
     expect(readCandidates("not json").problems[0]).toMatch(/not valid JSON/);
     expect(readCandidates({}).problems).toContain("candidates must be an array");
   });
