@@ -20,6 +20,7 @@ import type { LearningStore } from "./learning.js";
 import { Frame, rule, sanitizeText } from "./paint.js";
 import { dockerShArgv, type SshRunner } from "./remote.js";
 import { remoteSandboxRoot, resolveLayout } from "./layout.js";
+import { wrapRow } from "./viewer.js";
 
 export function digestListArgv(cfg: TuiConfig): string[] {
   // A directory that does not exist yet is an EMPTY digest, not a failed
@@ -39,10 +40,23 @@ export function parseDigestList(stdout: string): string[] {
   return digestFiles(stdout.split("\n").map((l) => l.trim()));
 }
 
+/** A markdown heading line, its text captured. */
+const DIGEST_HEADING = /^#{1,3} (.*)$/;
+
 /** Light markdown styling: headings accent, bullets kept, everything else raw. */
 export function styleDigestLine(line: string): string {
-  const heading = /^#{1,3} (.*)$/.exec(line);
+  const heading = DIGEST_HEADING.exec(line);
   return heading ? `${HEADING}${heading[1]}${RESET}` : line;
+}
+
+/** One document line as the rows it takes at `width` cells, styled. The tab
+ * only scrolls vertically, so a line wider than the body is wrapped onto the
+ * rows below it (continuations keep its indent) — a cut at the border would
+ * hide its tail where no key reaches it. */
+export function digestRows(line: string, width: number): string[] {
+  const heading = DIGEST_HEADING.exec(line);
+  if (heading) return wrapRow(heading[1]!, width).map((r) => `${HEADING}${r}${RESET}`);
+  return wrapRow(line, width);
 }
 
 /** When the EOD sweep runs (`[eod] time` / `timezone`) — the zone its digest
@@ -162,7 +176,9 @@ export function renderDigestTab(
   else if (st.contentError !== undefined)
     body.push(emptyLine({ kind: "unreadable", why: `${st.contentError} · r retries` }));
   else if (st.content === undefined) body.push(`${MUTED}loading ${file}…${RESET}`);
-  else for (const line of sanitizeText(st.content).split("\n")) body.push(styleDigestLine(line));
+  else
+    for (const line of sanitizeText(st.content).split("\n"))
+      body.push(...digestRows(line, cols - 3)); // the box's two borders and the leading space
 
   const from = Math.max(0, Math.min(st.scroll, body.length - bodyRows));
   for (let r = 0; r < bodyRows; r++) {

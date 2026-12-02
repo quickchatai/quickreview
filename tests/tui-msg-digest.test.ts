@@ -25,7 +25,8 @@ import {
   styleDigestLine,
   type DigestState,
 } from "../src/tui/digesttab.js";
-import { stripAnsi } from "../src/tui/paint.js";
+import { HEADING } from "../src/tui/design.js";
+import { displayWidth, stripAnsi } from "../src/tui/paint.js";
 import type { ControlRequest, ControlSender } from "../src/tui/livecontrol.js";
 import type { PrRuntime } from "../src/state.js";
 import type { RemoteResult, SshRunner } from "../src/tui/remote.js";
@@ -427,6 +428,33 @@ describe("digest tab", () => {
     // No interior divider: the body is one box row across the whole width.
     const body = frame.lines.map(stripAnsi)[2]!;
     expect(body.slice(1, -1)).not.toContain("│");
+  });
+
+  // A line wider than the tab is wrapped onto the rows below it, so its tail
+  // is reachable by j/k — a cut at the border would hide it for good, since
+  // the digest only scrolls vertically.
+  it("wraps a line wider than the tab, so its tail is on screen rather than cut off", () => {
+    const long = `- #5308 ${"word ".repeat(40)}TAILWORD`;
+    const st: DigestState = {
+      files: ["2026-08-12.md"],
+      back: 0,
+      scroll: 0,
+      content: `# ${"Heading ".repeat(15)}HEADTAIL\n${long}\n    indented ${"x ".repeat(50)}INDENTTAIL`,
+    };
+    const frame = renderDigestTab(st, true, "2026-08-13", 60, 24);
+    const text = frame.lines.map(stripAnsi).join("\n");
+    expect(text).toContain("TAILWORD");
+    expect(text).toContain("HEADTAIL");
+    expect(text).toContain("INDENTTAIL");
+    // Continuation rows keep the line's indent, and a heading stays a heading.
+    const rows = frame.lines.map(stripAnsi);
+    for (const r of rows.slice(1, -1)) expect(r).not.toContain("…"); // nothing cut at the border
+    const tail = rows.find((r) => r.includes("INDENTTAIL"))!;
+    expect(tail.startsWith("│     ")).toBe(true);
+    const headRows = frame.lines.filter((l) => stripAnsi(l).includes("Heading"));
+    expect(headRows.length).toBeGreaterThan(1);
+    for (const r of headRows) expect(r).toContain(HEADING);
+    for (const line of frame.lines) expect(displayWidth(line)).toBe(60);
   });
 
   it("paints no carriage return or terminal control from the document", () => {
