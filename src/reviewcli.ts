@@ -638,10 +638,12 @@ export async function runReviewCli(
 ): Promise<number> {
   // Before the run settles where results go, the flags say: JSON, else the fallback.
   const fallback: readonly Destination[] = json ? ["json"] : FALLBACK_DESTINATIONS;
+  // A file-only destination still tells the terminal what happened; JSON
+  // alone keeps stdout to the one object.
+  const textOut = (to: ReadonlySet<Destination>): boolean => to.has("terminal") || !to.has("json");
   const print = (r: Pick<ReviewResult, "text" | "data" | "destinations">): void => {
     const to = new Set(r.destinations ?? fallback);
-    // A file-only destination still tells the terminal what happened.
-    if (to.has("terminal") || !to.has("json")) deps.out(r.text);
+    if (textOut(to)) deps.out(r.text);
     if (to.has("json")) deps.out(JSON.stringify(r.data));
   };
   const refuse = (code: number, errors: string[]): number => {
@@ -804,10 +806,13 @@ export async function runReviewCli(
     ...(deps.contract !== undefined ? { contract: deps.contract } : {}),
     ...(deps.pr ? { github: deps.pr } : {}),
   };
+  // The preview and the memory notice go before the run, where the result's
+  // text goes: never ahead of a JSON object that is stdout's only output,
+  // whether `--json`, `--to json` or the repo's saved default made it so.
+  const progressOut = !json && textOut(new Set(destinations.length > 0 ? destinations : fallback));
   const io: ReviewIo = {
     confirm: deps.confirm,
-    // The preview and the memory notice go before the run, unless the output is JSON.
-    ...(json ? {} : { progress: deps.out }),
+    ...(progressOut ? { progress: deps.out } : {}),
     warn: deps.warn ?? ((l) => console.error(l)),
     ...(deps.log ? { log: deps.log } : {}),
     ...(deps.signal ? { signal: deps.signal } : {}),
