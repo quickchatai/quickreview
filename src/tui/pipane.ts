@@ -7,6 +7,7 @@
 // `tmux capture-pane -e -p -J` inside the container (poll tick, ~400ms while
 // focused, ~300ms after the selection moves); input goes back the other way as
 // `tmux send-keys` (see `keysToTmux` + `sendKeysArgv`).
+import { Debounce } from "./debounce.js";
 import type { TuiConfig } from "../config.js";
 import { captureArgv, scrolledRange, type PiTerminalSession, type SshRunner } from "./remote.js";
 import { SCROLL_STEP, clampScrollback, splitCapture } from "./termmirror.js";
@@ -73,7 +74,7 @@ export class PiMirror {
   private readonly missing = new Set<number>();
   private readonly inFlight = new Set<number>();
   private readonly offsets = new Map<number, number>();
-  private timer: NodeJS.Timeout | undefined;
+  private readonly debounce = new Debounce();
   /** The board's painted mirror rectangle, fed in by `App.repaint`. Undefined
    * until the board has been painted once — the first capture then rides the
    * session's own size rather than guessing one. */
@@ -162,15 +163,11 @@ export class PiMirror {
   /** Selection moved (j/k, click, wheel): debounce, then capture. Rapid
    * scrolling through the list must not fire an ssh per row. */
   select(pr: number | undefined): void {
-    if (this.timer) clearTimeout(this.timer);
-    this.timer = undefined;
-    if (pr === undefined) return;
-    const t = setTimeout(() => {
-      this.timer = undefined;
-      void this.fetch(pr);
-    }, this.debounceMs);
-    t.unref?.();
-    this.timer = t;
+    if (pr === undefined) {
+      this.debounce.cancel();
+      return;
+    }
+    this.debounce.schedule(this.debounceMs, () => void this.fetch(pr));
   }
 
   /** Poll tick: refresh the visible pane now, no debounce. */
@@ -228,7 +225,6 @@ export class PiMirror {
   }
 
   stop(): void {
-    if (this.timer) clearTimeout(this.timer);
-    this.timer = undefined;
+    this.debounce.cancel();
   }
 }

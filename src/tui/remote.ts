@@ -84,7 +84,8 @@ export const INBOX_PULL_MAX = 20;
  * the bound never lets a newer item jump an older alert. A file name says
  * nothing about age (`anomaly-<hash>`, `eod-<date>`). Each item's
  * `created_at` is read with one awk over the directory; a file without one
- * sorts after every item. An absent directory prints nothing: a bot that has
+ * cannot be an item (`parseInboxItem` needs it), so it is not listed and never
+ * counts against the bound. An absent directory prints nothing: a bot that has
  * not written an item yet is an empty inbox. Reads only.
  */
 export function inboxListArgv(cfg: TuiConfig): string[] {
@@ -92,7 +93,7 @@ export function inboxListArgv(cfg: TuiConfig): string[] {
   return dockerShArgv(
     cfg,
     `cd ${dir} 2>/dev/null || exit 0; ` +
-      `awk 'FNR == 1 { t = "~"; if (match($0, /"created_at":"[^"]*"/)) t = substr($0, RSTART + 14, RLENGTH - 15); print t "\t" FILENAME }' ./*.json 2>/dev/null | ` +
+      `awk 'FNR == 1 { if (match($0, /"created_at":"[^"]*"/)) print substr($0, RSTART + 14, RLENGTH - 15) "\t" FILENAME }' ./*.json 2>/dev/null | ` +
       `LC_ALL=C sort | head -n ${INBOX_PULL_MAX} | cut -f 2- | ` +
       `while IFS= read -r f; do [ -f "$f" ] || continue; { cat "$f" && echo; } 2>/dev/null; done; exit 0`,
   );

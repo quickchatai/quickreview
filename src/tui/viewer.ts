@@ -17,6 +17,7 @@
 // follows the tail, a positive offset parks that many wrapped rows above it and
 // stays put while the log grows. `[` `]` step through the round's streams (the
 // main session, then each lens), `<` `>` through its rounds.
+import { Debounce } from "./debounce.js";
 import type { TuiConfig } from "../config.js";
 import type { LiveEvent } from "@quickchatai/pi-quickreview/src/live/events.js";
 import { parseLiveLines } from "@quickchatai/pi-quickreview/src/live/events.js";
@@ -295,7 +296,7 @@ const lastLine = (s: string): string => sanitizeText(s.trim().split("\n").at(-1)
 export class TranscriptViewer {
   private readonly prs = new Map<number, PrView>();
   private readonly inFlight = new Set<number>();
-  private timer: NodeJS.Timeout | undefined;
+  private readonly debounce = new Debounce();
   private size: { cols: number; rows: number } | undefined;
 
   constructor(
@@ -511,15 +512,11 @@ export class TranscriptViewer {
 
   /** Selection moved (j/k, click, wheel): debounce, then read. */
   select(pr: number | undefined): void {
-    if (this.timer) clearTimeout(this.timer);
-    this.timer = undefined;
-    if (pr === undefined) return;
-    const t = setTimeout(() => {
-      this.timer = undefined;
-      void this.fetch(pr);
-    }, this.debounceMs);
-    t.unref?.();
-    this.timer = t;
+    if (pr === undefined) {
+      this.debounce.cancel();
+      return;
+    }
+    this.debounce.schedule(this.debounceMs, () => void this.fetch(pr));
   }
 
   /** Poll tick: read what was appended now, no debounce. */
@@ -668,7 +665,6 @@ export class TranscriptViewer {
   }
 
   stop(): void {
-    if (this.timer) clearTimeout(this.timer);
-    this.timer = undefined;
+    this.debounce.cancel();
   }
 }
