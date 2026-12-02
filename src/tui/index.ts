@@ -553,13 +553,13 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
   /** Suspend the TUI, run something on the real terminal, come back. */
   const onRealTerminal = (fn: () => void): void => {
     // Quit can land mid-flight (the operator presses `s`, then Ctrl-C twice
-    // while the probes run). The terminal is already restored by then, so
-    // going back into the alt screen would leave a blank alternate screen with
-    // no TUI behind it. Run the work plainly and leave the terminal alone.
-    if (app.isStopped()) {
-      fn();
-      return;
-    }
+    // while the probes run). Nothing is run then: the work is an interactive
+    // prompt the operator asked for from a TUI they have since left, and
+    // starting it on the shell they quit back to would be a prompt nobody
+    // asked that shell for (and the terminal is already restored, so going
+    // back into the alt screen would leave a blank screen with no TUI behind
+    // it either).
+    if (app.isStopped()) return;
     app.suspend();
     try {
       if (input.isTTY) input.setRawMode(false);
@@ -1131,6 +1131,9 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
     );
     pendingReconnect = (async () => {
       let d = await triageConnection(cfg, triageDeps);
+      // The operator quit while the probes ran: there is no one to prompt and
+      // no board to report to, so the check simply ends here.
+      if (app.isStopped()) return;
       // A missing key is the one class the operator can clear from here: `s`
       // is them asking for the single native passphrase prompt. A wedged
       // master or a dead host is reported with its command instead — prompting
@@ -1139,7 +1142,9 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
         onRealTerminal(() => {
           ensureSshMaster(cfg);
         });
+        if (app.isStopped()) return;
         d = await triageConnection(cfg, triageDeps);
+        if (app.isStopped()) return;
       }
       applyDiagnosis(d);
       // Awaited, not fired and forgotten: it is part of "re-run the check and

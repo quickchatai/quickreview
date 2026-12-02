@@ -533,6 +533,43 @@ describe("the first frame (structural, not timed)", () => {
   });
 });
 
+describe("`s` after quit", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "qcr-startup-quit-"));
+  const savedPort = process.env.QCR_MEMORY_PORT;
+  const savedGateway = process.env.QCR_MEMORY_GATEWAY;
+  const realFetch = globalThis.fetch;
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+    if (savedPort === undefined) delete process.env.QCR_MEMORY_PORT;
+    else process.env.QCR_MEMORY_PORT = savedPort;
+    if (savedGateway === undefined) delete process.env.QCR_MEMORY_GATEWAY;
+    else process.env.QCR_MEMORY_GATEWAY = savedGateway;
+  });
+  afterAll(() => {
+    rmSync(tmp, { recursive: true, force: true });
+  });
+
+  // MUTATION: run `fn()` on the quit path of onRealTerminal again, and drop
+  // the isStopped() checks in the reconnect chain (src/tui/index.ts) — the
+  // passphrase prompt (`ssh -M …` on the real terminal) starts on the shell
+  // the operator quit back to, and this fails.
+  it("a quit while `s` is still probing never starts the passphrase prompt afterwards", async () => {
+    const h = await startTui(tmp);
+    await board(h);
+    // The bring-up's own triage first: from here on, every probe is `s`'s.
+    await pollUntil(() => h.frame().includes("ssh-add"));
+    const before = h.log.entries.length;
+    h.input.emit("data", Buffer.from("s")); // re-check: the probes start…
+    await h.stop(); // …and the operator quits (Ctrl-C ×2) before they answer
+    const after = h.log.entries.slice(before);
+    expect(after.some((e) => e.startsWith("execFile ssh"))).toBe(true); // `s` did probe
+    expect(
+      after.filter((e) => e.startsWith("spawnSync ssh")),
+      "an interactive ssh ran after quit",
+    ).toEqual([]);
+  });
+});
+
 // ---- ssh triage: three classes, three causes, three remedies ----------------
 
 describe("connection triage", () => {
