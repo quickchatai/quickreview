@@ -24,10 +24,10 @@
 // Daemon bookkeeping only (rule 9): nothing here spawns, injects, wakes or
 // kills a session — the overseer session is never touched, only files it
 // stopped writing.
-import { basename, join, relative } from "node:path";
+import { join, relative } from "node:path";
 import { identityFields, legacyArchiveName, legacyMatch, readSessionMeta } from "./archivewrite.js";
 import { fileDigestWithPrefix, identityOrNull } from "./gzfile.js";
-import type { FileIdentity } from "./fsutil.js";
+import { findBySessionFile, type FileIdentity } from "./fsutil.js";
 import type { DuplicateEntry } from "./manifest.js";
 import { type SpanMeter, listDir, walkFiles } from "./prfiles.js";
 import {
@@ -301,15 +301,13 @@ function namedTranscript(
   const records = [...writer.records().values()].filter(
     (r) => r.via === "archive" && r.kind === "transcript" && !r.legacy,
   );
-  const rel = relative(root, sessionFile);
-  const name = basename(sessionFile);
-  const rec =
-    records.find((r) => r.source === rel) ?? records.find((r) => basename(r.source) === name);
+  const rec = findBySessionFile(records, (r) => r.source, root, sessionFile);
   // Archived (in an earlier pass, or in this one with its unlink still to
   // come): the verified gzip is what the copy is compared with.
   if (rec)
     return { source: rec.source, archive: rec.archive, bytes: rec.bytes, sha256: rec.sha256 };
-  const stillLive = live.some((f) => relative(root, f.path) === rel || basename(f.path) === name);
+  const stillLive =
+    findBySessionFile(live, (f) => relative(root, f.path), root, sessionFile) !== undefined;
   return stillLive ? "live" : null;
 }
 

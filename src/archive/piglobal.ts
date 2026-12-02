@@ -21,10 +21,9 @@
 //
 // Nothing is restored from here (nothing reads it live). Daemon bookkeeping
 // only (rule 9).
-import { rmdir } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { piAgentDir } from "../piagentdir.js";
-import type { FileIdentity } from "./fsutil.js";
+import { removeEmptyDir, type FileIdentity } from "./fsutil.js";
 import { identityOrNull } from "./gzfile.js";
 import { type SpanMeter, walkFiles } from "./prfiles.js";
 import {
@@ -122,11 +121,7 @@ export interface PiGlobalPassDeps extends Omit<StorePassDeps, "dir" | "subject" 
 /** Cleanup converges independently of whether this pass found old files. */
 async function removeEmptyDirs(dirs: string[]): Promise<void> {
   for (const dir of [...dirs].reverse()) {
-    try {
-      await rmdir(dir);
-    } catch {
-      /* nonempty, changed or gone: keep it */
-    }
+    await removeEmptyDir(dir);
   }
 }
 

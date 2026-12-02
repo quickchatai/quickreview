@@ -15,7 +15,7 @@ import { isObj } from "./admission.js";
 // whatever it held.
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { writeTextAtomic } from "./fsutil.js";
+import { jsonText, writeTextAtomic } from "./fsutil.js";
 
 export const MANIFEST_FORMAT = 1;
 export const MANIFEST_FILE = "manifest.json";
@@ -567,4 +567,4 @@ export function referencedArchives(m: Manifest): Set<string> {
 }
 
 /** The text a manifest is written as (what `writeManifest` writes). */
-export const manifestText = (m: Manifest): string => `${JSON.stringify(m, null, 1)}\n`;
+export const manifestText = (m: Manifest): string => jsonText(m);

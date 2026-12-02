@@ -44,6 +44,7 @@ import {
   renameNoReplace,
   sameIdentity,
   sameRecordedIdentity,
+  unchangedAfterRead,
   unlinkIfPresent,
   type FileIdentity,
 } from "./fsutil.js";
@@ -136,7 +137,7 @@ export async function archiveFile(
   }
   // Step 4: the source is still the file that was hashed.
   const now = await identityOrNull(src);
-  if (!sameIdentity(opts.identity, now) || bytes !== opts.identity.size) {
+  if (!unchangedAfterRead(opts.identity, now, bytes)) {
     await unlinkIfPresent(partial);
     return {
       kind: "changed",
@@ -223,7 +224,7 @@ export async function adoptOrphan(
     return { kind: "corrupt", detail: `${gz} does not decompress (${packed.message})` };
   }
   const now = await identityOrNull(src);
-  if (!sameIdentity(opts.identity, now) || live.bytes !== opts.identity.size)
+  if (!unchangedAfterRead(opts.identity, now, live.bytes))
     return {
       kind: "changed",
       detail: `${src} changed while its orphan gzip was checked (${describe(opts.identity)} → ${describe(now)})`,

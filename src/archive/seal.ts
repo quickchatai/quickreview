@@ -65,6 +65,7 @@ import {
   isZlibError,
   renameNoReplace,
   sameIdentity,
+  unchangedAfterRead,
   unlinkIfPresent,
 } from "./fsutil.js";
 import { identityOrNull } from "./gzfile.js";
@@ -376,7 +377,7 @@ export async function sealFile(deps: SealDeps, entry: DbFileEntry): Promise<Seal
     };
   }
   const after = await identityOf(path);
-  if (!sameIdentity(before, after) || gz.bytes !== before?.size) {
+  if (before === null || !unchangedAfterRead(before, after, gz.bytes)) {
     await unlinkIfPresent(partial);
     return { file: entry.file, outcome: "changed", detail: "the file changed while it was sealed" };
   }
