@@ -126,7 +126,8 @@ export interface AppHooks {
   setup?: (app: App) => void;
   /** Open a URL in the user's browser (default: xdg-open, detached). */
   openUrl?: (url: string) => void;
-  /** First-launch marker (read, write). Default: state/tui-help-shown. */
+  /** First-launch marker (read, write); `index.ts` keeps it at
+   * `tuiHelpMarker()`. A throw from either is absorbed by run(). */
   helpSeen?: { get(): boolean; set(): void };
   /** Called after every poll and every events refresh — the ambient
    * feed writer hangs off this (daemon-owned cadence). */
@@ -503,9 +504,23 @@ export class App {
     this.input.resume();
     this.input.on("data", this.onData);
     this.out.on("resize", this.onResize);
-    if (this.hooks.helpSeen && !this.hooks.helpSeen.get()) {
+    // The first-launch key map is a convenience, and its marker is a file:
+    // one that cannot be read shows the map, one that cannot be written shows
+    // it again next launch — neither is ever a TUI that does not open.
+    const helpSeen = this.hooks.helpSeen;
+    let seen = true;
+    try {
+      seen = helpSeen?.get() ?? true;
+    } catch {
+      seen = false;
+    }
+    if (!seen) {
       this.view.help = true;
-      this.hooks.helpSeen.set();
+      try {
+        helpSeen?.set();
+      } catch {
+        /* unwritable marker: the key map shows again next launch */
+      }
     }
     this.repaint();
     this.poller.start();

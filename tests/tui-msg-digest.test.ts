@@ -1,5 +1,8 @@
 import { EventEmitter } from "node:events";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { stateHome } from "../src/homes.js";
+import { tuiHelpMarker } from "../src/tui/index.js";
 import { TUI_DEFAULTS } from "../src/config.js";
 import { App } from "../src/tui/app.js";
 import {
@@ -714,6 +717,53 @@ describe("? help on a non-board tab", () => {
     expect(clicks).toBe(1);
     rig.app.quit();
     await running;
+  });
+});
+
+describe("the first-launch key map", () => {
+  const framePlain = (app: App): string =>
+    ((app as unknown as { lastFrame?: { lines: string[] } }).lastFrame?.lines ?? [])
+      .map(stripAnsi)
+      .join("\n");
+
+  // MUTATION: call `helpSeen.set()` bare in App.run (src/tui/app.ts) — the
+  // refused write rejects run() before its first frame, and this fails.
+  it("a marker that cannot be written never keeps the TUI from opening", async () => {
+    const rig = learningRig();
+    let sets = 0;
+    rig.app.hooks.helpSeen = {
+      get: () => false,
+      set: () => {
+        sets += 1;
+        throw Object.assign(
+          new Error(
+            "EACCES: permission denied, mkdir '/usr/lib/node_modules/@quickchatai/quickreview/state'",
+          ),
+          { code: "EACCES" },
+        );
+      },
+    };
+    const running = rig.app.run();
+    expect(sets).toBe(1);
+    expect(rig.app.view.help).toBe(true); // the key map is still shown
+    expect(framePlain(rig.app)).toContain("KEYS");
+    rig.streams.type("\x1b");
+    expect(rig.app.view.help).toBe(false);
+    rig.app.quit();
+    await running;
+  });
+
+  // MUTATION: build the marker as `join(sandboxRoot(), "state", …)` again in
+  // src/tui/index.ts — an installed package's marker lands inside the
+  // package (a root-owned prefix refuses it), and this fails.
+  it("the marker lives in the operator state dir: the state home for an installed package", () => {
+    const env = { HOME: "/h", XDG_STATE_HOME: "/h/st" };
+    const global = "/usr/lib/node_modules/@quickchatai/quickreview";
+    expect(tuiHelpMarker(global, env)).toBe(join(stateHome(env), "tui-help-shown"));
+    expect(tuiHelpMarker(global, env).startsWith(global)).toBe(false);
+    expect(tuiHelpMarker("/src/checkout", env)).toBe(
+      join("/src/checkout", "state", "tui-help-shown"),
+    );
   });
 });
 

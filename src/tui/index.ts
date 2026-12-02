@@ -1,7 +1,8 @@
 // `qcr tui [pr]` entry point. Wires the real ssh runner; the optional PR
 // number opens the board with that PR selected.
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { liveConfigPath, loadConfig, sandboxRoot, type Config } from "../config.js";
+import { operatorStateDir } from "../homes.js";
 import type { TuiDriver } from "./actions.js";
 import { App } from "./app.js";
 import { powerActionFor, type DeployState } from "./deploytab.js";
@@ -123,6 +124,17 @@ troubleshooting:
                      wezterm/iterm2); running inside an outer tmux needs
                      extended-keys passthrough there too
 `;
+
+/** The first-launch key map's marker: in the operator state dir
+ * (src/homes.ts `operatorStateDir`) — `<root>/state` for a checkout and the
+ * image, the state home for an installed package, never inside a package a
+ * root-owned prefix refuses to write and an update replaces. */
+export function tuiHelpMarker(
+  root: string = sandboxRoot(),
+  env: Parameters<typeof operatorStateDir>[1] = process.env,
+): string {
+  return join(operatorStateDir(root, env), "tui-help-shown");
+}
 
 /** Flags the TUI owns; everything else is the (optional) deep-link target. */
 export interface TuiArgs {
@@ -580,11 +592,11 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
   const { openUrlDetached } = await import("./openurl.js");
   const { existsSync, mkdirSync, readFileSync, writeFileSync } = await import("node:fs");
   app.hooks.openUrl = (url) => openUrlDetached(url, (line) => app.notice(line));
-  const marker = join(sandboxRoot(), "state", "tui-help-shown");
+  const marker = tuiHelpMarker();
   app.hooks.helpSeen = {
     get: () => existsSync(marker),
     set: () => {
-      mkdirSync(join(sandboxRoot(), "state"), { recursive: true });
+      mkdirSync(dirname(marker), { recursive: true });
       writeFileSync(marker, new Date().toISOString());
     },
   };
