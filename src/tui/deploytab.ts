@@ -386,7 +386,7 @@ export interface DeployState {
    * Not an empty array in that case: an unread tree rendered as a green
    * "clean" says "nothing to ship" when it does not know. */
   dirty: string[] | undefined;
-  /** `git log --oneline deployed..HEAD`; undefined when the range is unknown. */
+  /** `git log --oneline deployed..<selected release rev>`; undefined when the range is unknown. */
   commits?: string[];
   diffstat?: string[];
   /** deploy.sh --dry-run output — a refusal (dirty tree, pin drift) shows verbatim. */

@@ -844,7 +844,7 @@ export function renderFeedbackTab(
       },
     ]);
   else if (store.improvements.length === 0)
-    row([{ text: emptyLine({ kind: "none", what: "the overseer files them" }) }]);
+    row([{ text: emptyLine({ kind: "none", what: "the improvement worker files them" }) }]);
   for (const it of (store.improvements ?? []).slice(0, 4)) {
     const url = repo
       ? `https://github.com/${repo}/${it.kind === "pr" ? "pull" : "issues"}/${it.number}`

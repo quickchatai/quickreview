@@ -84,6 +84,7 @@ export interface DurableDeployHandle {
 interface Marker {
   pid: number;
   started_at: string;
+  /** Informational only: dispatch and validation key on `pid` (0 = not yet started). */
   state?: "starting" | "running";
 }
 interface Result {
