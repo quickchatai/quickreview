@@ -108,11 +108,11 @@ export async function postAssembled(o: {
       failed: false,
       post: { ok: true, posted: res.posted, skipped: res.skipped, url: res.url },
       line:
-        res.posted === 0 && res.url === null
+        res.posted === 0 && res.nothing === true
           ? `Nothing posted: ${res.skipped} comment${res.skipped === 1 ? " is" : "s are"} already on the PR.`
           : res.posted === 0
             ? `Posted the review body to PR #${o.pr} (comment-only review)` +
-              `${res.skipped ? `, ${res.skipped} comment${res.skipped === 1 ? " was" : "s were"} already there` : ""}: ${res.url}`
+              `${res.skipped ? `, ${res.skipped} comment${res.skipped === 1 ? " was" : "s were"} already there` : ""}${res.url ? `: ${res.url}` : ""}`
             : `Posted ${res.posted} comment${res.posted === 1 ? "" : "s"} to PR #${o.pr} (comment-only review)` +
               `${res.skipped ? `, ${res.skipped} already there` : ""}${res.url ? `: ${res.url}` : ""}`,
     };

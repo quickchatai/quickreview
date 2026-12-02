@@ -172,7 +172,15 @@ export interface PostRequest {
 }
 
 export type PostResult =
-  | { ok: true; posted: number; skipped: number; url: string | null; recorded?: undefined }
+  | {
+      ok: true;
+      posted: number;
+      skipped: number;
+      url: string | null;
+      /** True when nothing was sent: everything was already on the PR. */
+      nothing?: true;
+      recorded?: undefined;
+    }
   // Dry run: the gate recorded the review to `recorded` and sent nothing.
   | { ok: true; posted: 0; skipped: number; url: null; recorded: string; wouldPost: number }
   | { ok: false; error: string };
@@ -317,10 +325,10 @@ export async function postReviewToPr(req: PostRequest): Promise<PostResult> {
   // Everything was already there: a second review would only repeat the body,
   // unless the body carries findings of its own.
   if (fresh.length === 0 && req.review.comments.length > 0 && !req.review.bodyFindings)
-    return { ok: true, posted: 0, skipped, url: null };
+    return { ok: true, posted: 0, skipped, url: null, nothing: true };
   // Nothing inline to post: the same body already on the PR is the same review.
   if (fresh.length === 0 && (await bodyAlreadyPosted(fetchFn, api, headers, req)))
-    return { ok: true, posted: 0, skipped, url: null };
+    return { ok: true, posted: 0, skipped, url: null, nothing: true };
   const intent: MutationIntent = {
     kind: "create_review",
     method: "POST",
