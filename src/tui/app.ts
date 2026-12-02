@@ -656,11 +656,17 @@ export class App {
   /** True while something other than the board owns the terminal or holds
    * unsaved user input. Used to REFUSE a remote-driven action (index.ts), so
    * it never fights the operator for the keyboard. The hot reload deliberately
-   * does NOT consult it — every build reloads (see reload.ts). */
+   * does NOT consult it — every build reloads (see reload.ts).
+   *
+   * The help overlay and the quit prompt count: each owns the NEXT keystroke,
+   * so an action's synthesized key would only dismiss help or answer the
+   * prompt, and the action would read as done when nothing happened. */
   isBusy(): boolean {
     return (
       this.suspended ||
       this.view.inputBox !== undefined ||
+      this.view.help ||
+      this.view.confirmQuit === true ||
       this.view.piFocus === true ||
       this.sidebar?.focused === true
     );

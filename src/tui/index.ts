@@ -160,13 +160,17 @@ export function buildTuiDriver(
 ): TuiDriver {
   // One keyboard owner at a time: an action must never type into a focused
   // pi pane or companion column (same rule the mouse/tab handlers follow).
-  // A busy App (operator input box open, terminal lent to the `s` passphrase
-  // prompt) is refused: a synthesized keystroke would land in the operator's
-  // draft or nowhere.
+  // A busy App (operator input box, the help overlay or the quit prompt open,
+  // terminal lent to the `s` passphrase prompt) is refused: a synthesized
+  // keystroke would land in the operator's draft, answer a modal, or go
+  // nowhere.
   const prep = (): void => {
     if (app.piFocused()) app.blurPiPane();
     app.sidebar?.blur();
-    if (app.isBusy()) throw new Error("operator input open / terminal in use — action refused");
+    if (app.isBusy())
+      throw new Error(
+        "operator input, help or the quit prompt open / terminal in use — action refused",
+      );
   };
   /** Press a deploy-tab run key twice (arm + confirm) and answer whether a
    * run started: the tab refuses a press with a result on screen, a drain
