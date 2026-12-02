@@ -59,8 +59,9 @@ describe("the server's half of the token push", () => {
     expect(readdirSync(secrets)).toEqual([GITHUB_TOKEN_FILE]);
   });
 
-  // MUTATION: drop the "is not there" refusal in pushScript — the push makes
-  // a token file the deploy never placed: this fails.
+  // MUTATION: drop the "is not there" refusal in pushScript — the push dies
+  // on chown's error, never saying that provision ships the first copy:
+  // this fails.
   it("refuses a server the deploy never shipped a token file to, and writes nothing", () => {
     const r = ship(TOKEN);
     expect(r.code).not.toBe(0);
