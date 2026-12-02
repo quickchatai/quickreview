@@ -547,8 +547,7 @@ export function parseGithubTokenArgs(rest: readonly string[]): {
     const a = rest[i]!;
     const v = rest[i + 1];
     // `check` reads the file and runs no gh, so it takes no --gh or --login.
-    const known =
-      a === "--secrets-dir" || ((a === "--gh" || a === "--login") && verb === "sync");
+    const known = a === "--secrets-dir" || ((a === "--gh" || a === "--login") && verb === "sync");
     if (known && v !== undefined && v.trim() !== "") {
       if (a === "--gh") gh = v;
       else if (a === "--login") login = v;

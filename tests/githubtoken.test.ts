@@ -406,7 +406,9 @@ describe("the crontab entry", () => {
     const h = host();
     h.crontab.text = `${cronLine(other)}\n`;
     expect(await cronEntryState(h.runner, BROKER_GH, words.secretsDir, words.login)).toBe("absent");
-    expect(await cronEntryState(h.runner, BROKER_GH, other.secretsDir, words.login)).toBe("present");
+    expect(await cronEntryState(h.runner, BROKER_GH, other.secretsDir, words.login)).toBe(
+      "present",
+    );
   });
 
   it("installs through `crontab <file>` (an empty crontab included), then reports unchanged", async () => {
@@ -423,8 +425,12 @@ describe("the crontab entry", () => {
     });
     // The scratch file never outlives the install.
     expect(readdirSync(dir)).toEqual([]);
-    expect(await cronEntryState(h.runner, BROKER_GH, words.secretsDir, words.login)).toBe("present");
-    expect(await cronEntryState(h.runner, "/usr/bin/gh", words.secretsDir, words.login)).toBe("stale");
+    expect(await cronEntryState(h.runner, BROKER_GH, words.secretsDir, words.login)).toBe(
+      "present",
+    );
+    expect(await cronEntryState(h.runner, "/usr/bin/gh", words.secretsDir, words.login)).toBe(
+      "stale",
+    );
   });
 
   // MUTATION: drop the comment check in cronEntryState — the disabled line
@@ -435,11 +441,16 @@ describe("the crontab entry", () => {
     const line = cronLine(words);
     for (const disabled of [`#${line}`, `# ${line}`, `  #${line}`]) {
       h.crontab.text = `MAILTO=x\n${disabled}\n`;
-      expect(await cronEntryState(h.runner, BROKER_GH, words.secretsDir, words.login), disabled).toBe("absent");
+      expect(
+        await cronEntryState(h.runner, BROKER_GH, words.secretsDir, words.login),
+        disabled,
+      ).toBe("absent");
     }
     // ...and an active line beside a disabled one is what is verified.
     h.crontab.text = `#${cronLine({ ...words, gh: "/opt/gh" })}\n${line}\n`;
-    expect(await cronEntryState(h.runner, BROKER_GH, words.secretsDir, words.login)).toBe("present");
+    expect(await cronEntryState(h.runner, BROKER_GH, words.secretsDir, words.login)).toBe(
+      "present",
+    );
   });
 
   it("a machine without crontab is reported as such, never an error", async () => {
@@ -447,7 +458,9 @@ describe("the crontab entry", () => {
     expect((await installCronEntry({ runner: h.runner, line: "x", scratchDir: dir })).kind).toBe(
       "no-crontab",
     );
-    expect(await cronEntryState(h.runner, BROKER_GH, words.secretsDir, words.login)).toBe("no-crontab");
+    expect(await cronEntryState(h.runner, BROKER_GH, words.secretsDir, words.login)).toBe(
+      "no-crontab",
+    );
   });
 });
 

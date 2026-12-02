@@ -285,7 +285,16 @@ describe("the bin's front door where the SQLite driver cannot load", () => {
       out.length = 0;
       // no gh and no variable: said as itself, nothing sent anywhere
       const gh = join(dir, "no-gh", "gh");
-      await runBin(["github-token", "sync", "--gh", gh, "--login", "dana-op", "--secrets-dir", secrets]);
+      await runBin([
+        "github-token",
+        "sync",
+        "--gh",
+        gh,
+        "--login",
+        "dana-op",
+        "--secrets-dir",
+        secrets,
+      ]);
       expect(process.exitCode).toBe(1);
       expect(out.join("\n")).toMatch(/^✗ github-token sync: no GitHub sign-in found/);
     } finally {

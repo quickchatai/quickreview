@@ -216,9 +216,7 @@ function ingestFindingsRecord(
     // beside the listing the daemon made at order build; the next round's
     // list drops what a later report resolved.
     const priorReported =
-      record.prior.length > 0
-        ? store.recordPriorReports(pr, roundNo, headSha, record.prior)
-        : 0;
+      record.prior.length > 0 ? store.recordPriorReports(pr, roundNo, headSha, record.prior) : 0;
     if (deps.onRecorded)
       enqueueRoundWork(store, {
         key: `findings_hook:${roundId ?? `${pr}:${roundNo}`}`,

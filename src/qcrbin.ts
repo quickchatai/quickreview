@@ -75,14 +75,7 @@ export type BinRoute =
   | { route: "pi"; args: string[] }
   | {
       route:
-        | "version"
-        | "update"
-        | "login"
-        | "model"
-        | "review"
-        | "scan"
-        | "plugin"
-        | "github-token";
+        "version" | "update" | "login" | "model" | "review" | "scan" | "plugin" | "github-token";
       args: string[];
       json: boolean;
       /** The host-plugin contract a `--schema N` run asked for. */
