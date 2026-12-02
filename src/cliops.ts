@@ -16,6 +16,7 @@ import { zoneDateString } from "./eod.js";
 import type { GateResult } from "@quickchatai/pi-quickreview/src/gate.js";
 import type { GitHubAdapter, PrRef } from "./github.js";
 import { readDryrunDir, runCompare, type CompareDeps, type ReviewSnapshot } from "./compare.js";
+import { operatorReportsDir, operatorStateDir } from "./homes.js";
 import { runDirOf } from "./ipc/capability.js";
 import { recheckFingerprint } from "./recheck.js";
 import { reconcileOnce } from "./reconcile.js";
@@ -351,6 +352,10 @@ function oldReviewFetcher(adapter: GitHubAdapter, botLogin: string) {
 
 export async function cmdCompare(prs: number[], parts?: ProductionParts): Promise<number> {
   const root = sandboxRoot();
+  // A checkout writes its reports beside the code; the release image's app
+  // root is read-only, so it (and an installed package) writes them under the
+  // operator state dir, as `qcr regression` does.
+  const outDir = operatorReportsDir(root, operatorStateDir(root));
   const cfg = loadConfig();
   const p = parts ?? buildParts(root, cfg);
   const dryrunDir = join(root, "state", "dryrun");
@@ -385,7 +390,7 @@ export async function cmdCompare(prs: number[], parts?: ProductionParts): Promis
     // own gate would be a fabricated attestation about someone else's run.
     // The reports say the dry-run claim is UNVERIFIED, which is the truth.
     // observeDryRun: …
-    outDir: join(root, "reports"),
+    outDir,
   };
   const run = await runCompare(prs, deps);
   return run.exitCode;

@@ -124,6 +124,22 @@ export function operatorStateDir(
 }
 
 /**
+ * Where the operator verbs write their reports (`qcr compare`,
+ * `qcr regression`): a checkout's `reports/`, beside the code. The release
+ * image's app root is root-owned and read-only at run time (only `state/` is
+ * writable, docker/Dockerfile), and an installed package must not be written
+ * either, so everywhere else they go under the operator state dir
+ * (`operatorStateDir`), the image's on its state volume.
+ */
+export function operatorReportsDir(
+  root: string,
+  stateDir: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string {
+  return join(detectInstall(root, env).kind === "checkout" ? root : stateDir, "reports");
+}
+
+/**
  * The compose project the home's switches and the admin TUI share, with the
  * setup's state under it (`<root>/state`, `<root>/.env`): `QCR_ROOT` when
  * set; a checkout or the image is its own; an app installed by a package

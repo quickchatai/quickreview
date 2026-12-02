@@ -10,12 +10,33 @@ import { join, resolve } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { cmdInstall } from "../src/cli.js";
 import { fsDeniedLine } from "../src/fsdenied.js";
-import { operatorStateDir, stateHome } from "../src/homes.js";
+import { operatorReportsDir, operatorStateDir, stateHome } from "../src/homes.js";
 
 const tmp = mkdtempSync(join(tmpdir(), "qcr-opstate-"));
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
 
 const env = { HOME: join(tmp, "home"), XDG_STATE_HOME: join(tmp, "xdg-state") };
+
+// The operator verbs' reports (`qcr compare`, `qcr regression`): beside the
+// code in a checkout; under the operator state dir wherever the app root is
+// read-only at run time (the release image) or must not be written (an
+// installed package).
+describe("operatorReportsDir", () => {
+  // MUTATION: return join(root, "reports") for every kind — the image and the install fail.
+  it("is a checkout's reports/, else reports/ under the operator state dir", () => {
+    const checkout = join(tmp, "checkout");
+    expect(operatorReportsDir(checkout, join(checkout, "state"), env)).toBe(
+      join(checkout, "reports"),
+    );
+    expect(operatorReportsDir("/opt/qcr", operatorStateDir("/opt/qcr", env), env)).toBe(
+      join("/opt/qcr", "state", "reports"),
+    );
+    const global = join(tmp, "prefix", "lib", "node_modules", "@quickchatai", "quickreview");
+    expect(operatorReportsDir(global, operatorStateDir(global, env), env)).toBe(
+      join(stateHome(env), "reports"),
+    );
+  });
+});
 
 describe("operatorStateDir", () => {
   // MUTATION: return `join(root, "state")` for every kind — the global and
