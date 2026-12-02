@@ -22,7 +22,7 @@ import {
 } from "./execboundary.js";
 import { ledgerFeedbackSignal } from "./feedback.js";
 import { wakeOrHold } from "./wakes.js";
-import { recheckFingerprint } from "./recheck.js";
+import { recheckFingerprint, triggerEnabled } from "./recheck.js";
 import { recheckPromptMarker } from "@quickchatai/pi-quickreview/src/types.js";
 import { standingVerdict } from "@quickchatai/pi-quickreview/src/standing-review.js";
 import { DEFAULT_ROUND_STALL_GRACE_MIN, type Config } from "./config.js";
@@ -718,8 +718,7 @@ export async function reconcileOnce(deps: ReconcileDeps): Promise<ReconcileRepor
       }
       if (claim.trigger === "ci" || claim.trigger === "base_advance") {
         const enabled =
-          cfg.recheck.enabled &&
-          (claim.trigger === "ci" ? cfg.recheck.on_ci : cfg.recheck.on_base_advance);
+          cfg.recheck.enabled && triggerEnabled(cfg, claim.trigger);
         if (!enabled || store.drainState().draining) {
           store.markRecheckReceiptChecked(claim.pr, claim.fingerprint);
           continue;
