@@ -1498,6 +1498,9 @@ export class GitHubAdapter {
       purpose?: ReviewPurpose;
       postingRetry?: string;
       approvalCiWithheld?: MutationIntent["approvalCiWithheld"];
+      /** The send window's end (MutationIntent.deadlineMs): past it the
+       * gate sends nothing, however long its own reads took. */
+      deadlineMs?: number;
     },
   ): Promise<GateResult> {
     return this.gate.execute({
@@ -1512,6 +1515,7 @@ export class GitHubAdapter {
       ...(options?.approvalCiWithheld !== undefined
         ? { approvalCiWithheld: options.approvalCiWithheld }
         : {}),
+      ...(options?.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
     });
   }
 

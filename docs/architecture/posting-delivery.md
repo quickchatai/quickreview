@@ -16,7 +16,8 @@ a name no outbox reader picks up.
 `src/posting-outbox.ts` processes due obligations independently of reconcile,
 round dispatch and model sessions. `src/daemon.ts` ticks it on startup and every
 15 seconds; `src/wire.ts` supplies the existing `GitHubAdapter.createReview`
-route through `MutationGate`. No new mutation kind, guard exemption, session,
+route through `MutationGate` (`gatedPostingDelivery` in
+`src/posting-outbox.ts`). No new mutation kind, guard exemption, session,
 or GitHub write path exists. Every daemon delivery of an APPROVE carries a CI
 pre-check (`withApprovalCiPrecheck` in `src/posting-outbox.ts`): CI that cannot
 be read holds the delivery (`pr-unreadable`, no POST, retried after any wait
@@ -46,7 +47,11 @@ automatically promote old dry-run obligations to live ones.
   incident stays the operator's. An attempt held before any POST
   (`pr-unreadable`: the PR or the approval's CI could not be read) counts in
   the job's `unposted_attempts`, so the failure says a POST was attempted only
-  when one was. Only a job that sent no POST and left no receipt of any status
+  when one was. The reads between the outbox's own window check and the POST
+  (the approval's CI pre-check, the gate's guard reads) cannot carry a POST
+  past the window: its end goes to the gate as the intent's `deadlineMs`, and
+  the gate reads its clock again after the guards and refuses
+  (`deadline-passed`, nothing sent) once it has passed, which expires the job. Only a job that sent no POST and left no receipt of any status
   proves nothing posted, and that incident waits on the automatic retry ladder
   (`posting_exhausted_unposted`).
 - Rate limits respect `Retry-After` / rate-limit reset when the adapter can
@@ -144,7 +149,10 @@ the row before its first GitHub call (a crash never repeats one), then:
    and guard 4 withholds it on that state with no read of its own, posting the
    COMMENT. The confirmed receipt (`delivered_by: "daemon_retry"`) makes the
    verdict apply as a withheld approval. Dry-run suppresses it like anything
-   else.
+   else. The window's end goes with it as the intent's `deadlineMs`: a CI
+   pre-check or guard read that answers past it leaves the gate refusing
+   (`deadline-passed`, no POST), which exhausts the row like a due time past
+   the window.
 
 An attempt that sends no POST — a failed marker read, a delivery whose own
 reads could not read the PR or its CI (`pr-unreadable`), a rate-limited POST —
