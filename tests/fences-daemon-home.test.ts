@@ -18,14 +18,25 @@
 // MUTATION: put the daemon home back under stateHome (src/homes.ts
 // `daemonHome` returning `join(stateHome(env), "daemon")`) — the scan and the
 // companion mount it with the state home, and this fails.
+//
+// A daemon run from a checkout keeps the same two things under the checkout
+// itself (`<root>/pihome`, `<root>/state/state.db`), and the companion's
+// default workspace IS that checkout, read-write. So the companion covers each
+// of the daemon's dirs it finds there with an empty tmpfs (src/tui/companion.ts
+// `daemonCovers`, over src/homes.ts `daemonRootDirs`). A mount is judged the way
+// docker stacks them: the deepest mount over a container path decides what is
+// there, so a tmpfs over `/workspace/pihome` hides what the bind of the
+// checkout at `/workspace` holds beneath it.
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { isInside } from "@quickchatai/pi-quickreview/src/pathinside.js";
-import { COMPANION_DEFAULTS, resolveCompanionPaths } from "../src/config.js";
+import { COMPANION_DEFAULTS, githubCloneDir, resolveCompanionPaths } from "../src/config.js";
 import {
+  baseCloneDir,
   daemonHome,
+  daemonRootDirs,
   operatorDir,
   operatorStateDir,
   placeDaemonState,
@@ -34,7 +45,9 @@ import {
 import { SCANBOX, STARTED_FILE_ENV, dockerDetach, writeStartedFile } from "../src/scanbox.js";
 import {
   CompanionLifecycle,
+  realCompanionFs,
   type CompanionFs,
+  type CompanionMount,
   type DockerResult,
   type DockerRunner,
 } from "../src/tui/companion.js";
@@ -198,5 +211,102 @@ describe("a package-manager install's daemon home", () => {
         .map((g) => `${source} (${real(source)}) holds ${g}`),
     );
     expect(exposed).toEqual([]);
+  });
+});
+
+/** The container paths that show `target`: for each bind whose source holds it,
+ * the path it has under that bind's destination, when the deepest mount over
+ * that path shows the same file. Docker stacks mounts by destination, so a
+ * deeper tmpfs (or a bind of something else) is what the container sees there. */
+function showing(mounts: readonly CompanionMount[], target: string): string[] {
+  const t = real(target);
+  const bound = (m: CompanionMount): boolean => m.tmpfs !== true && m.source.startsWith("/");
+  const out: string[] = [];
+  for (const m of mounts.filter(bound)) {
+    const src = real(m.source);
+    if (!isInside(t, src)) continue;
+    const at = join(m.dest, relative(src, t));
+    const top = mounts
+      .filter((o) => isInside(at, o.dest))
+      .sort((a, b) => b.dest.length - a.dest.length)[0]!;
+    if (bound(top) && real(join(top.source, relative(top.dest, at))) === t)
+      out.push(`${at} (through ${m.dest})`);
+  }
+  return out;
+}
+
+describe("a daemon run from a checkout", () => {
+  const checkout = join(tmp, "checkout");
+  const github = { repo: "acme/widget-app", clone_dir: "" };
+
+  /** The daemon of a checkout, booted as wire.ts boots it: its state where every
+   * reader opens it (`<root>/state`), a state.db, a pi home holding a login, a
+   * PR session's wake and the base clone's git config. */
+  function bootCheckoutDaemon(): { pihome: string; login: string; db: string; others: string[] } {
+    mkdirSync(checkout, { recursive: true });
+    const state = placeDaemonState(checkout, env);
+    expect(state).toBe(join(checkout, "state"));
+    mkdirSync(state, { recursive: true });
+    const db = join(state, "state.db");
+    writeFileSync(db, "");
+    const pihome = operatorDir(checkout, "pihome", env);
+    expect(pihome).toBe(join(checkout, "pihome"));
+    const login = join(pihome, ".pi", "agent", "auth.json");
+    mkdirSync(dirname(login), { recursive: true });
+    writeFileSync(login, "{}");
+    const wake = join(operatorDir(checkout, "inject", env), "pr-7", "20261202T000000Z-1.md");
+    mkdirSync(dirname(wake), { recursive: true });
+    writeFileSync(wake, "a wake\n");
+    const gitConfig = join(baseCloneDir(checkout, githubCloneDir(github), env), ".git", "config");
+    mkdirSync(dirname(gitConfig), { recursive: true });
+    writeFileSync(gitConfig, "[core]\n");
+    for (const name of ["verdict", "wt", "commands", "digest", "archive"] as const)
+      mkdirSync(operatorDir(checkout, name, env), { recursive: true });
+    return { pihome, login, db, others: [wake, gitConfig] };
+  }
+
+  /** The clone route's companion over that checkout, as the TUI builds it: the
+   * `[companion]` defaults (the workspace is the checkout), the host's real files,
+   * and the daemon's clone name from the install's `[github]`. */
+  function checkoutCompanion(): CompanionLifecycle {
+    const cfg = resolveCompanionPaths(
+      { ...COMPANION_DEFAULTS, reviewed_repo_dir: repo },
+      checkout,
+      github.repo,
+    );
+    expect(cfg.repo_dir).toBe(checkout);
+    const noDocker: DockerRunner = async () => ({ ...OK, ok: false, code: 1 });
+    const lc = new CompanionLifecycle(cfg, noDocker, env, () => {}, realCompanionFs);
+    lc.daemonCloneDir = githubCloneDir(github);
+    return lc;
+  }
+
+  // MUTATION: return [] from CompanionLifecycle.daemonCovers (src/tui/companion.ts)
+  // — /workspace shows the checkout's pi home and state.db, and this fails.
+  // MUTATION: drop "pihome" from DAEMON_PRIVATE_DIRS (src/homes.ts) — the pi
+  // home is no daemon dir to cover, its login shows, and this fails.
+  it("shows its pi home and state.db through no companion mount", () => {
+    const daemon = bootCheckoutDaemon();
+    mkdirSync(repo, { recursive: true });
+    const wrapper = laptopLifecycle(
+      {
+        QCR_HOST_HOME: env.HOME,
+        QCR_HOST_XDG_CONFIG_HOME: env.XDG_CONFIG_HOME,
+        QCR_HOST_XDG_STATE_HOME: env.XDG_STATE_HOME,
+      },
+      async () => ({ ...OK, ok: false, code: 1 }),
+    );
+    const clone = checkoutCompanion().mountSpec();
+    // Not vacuous: the companion does mount the checkout, read-write.
+    expect(clone).toContainEqual({ dest: "/workspace", source: checkout, mode: "rw" });
+    const mounts = [...clone, ...wrapper.mountSpec()];
+    const exposed = [daemon.pihome, daemon.login, daemon.db, ...daemon.others].flatMap((g) =>
+      showing(mounts, g).map((at) => `${g} at ${at}`),
+    );
+    expect(exposed).toEqual([]);
+    // The covers are the daemon's own list (src/homes.ts), clone included.
+    expect(daemonRootDirs(githubCloneDir(github))).toEqual(
+      expect.arrayContaining(["state", "pihome", "inject", "widget-app"]),
+    );
   });
 });
