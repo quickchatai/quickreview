@@ -26,7 +26,7 @@
 // src/reviewcli.ts), and the model's bash never does: the debug extension
 // replaces pi's bash with one whose env is the round's allowlist over pi's
 // (DEBUG_BASH_ALLOWLIST), as an engine round's main session has it.
-import { spawn } from "node:child_process";
+import { runOnTerminal } from "../terminalchild.js";
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { FINDING_CLUSTERS_ENTRY, extensionFile } from "../coreext.js";
@@ -202,31 +202,6 @@ export interface DebugRoundDeps {
   }) => Promise<number>;
 }
 
-function onTerminal(cmd: {
-  bin: string;
-  args: string[];
-  cwd: string;
-  env: NodeJS.ProcessEnv;
-}): Promise<number> {
-  return new Promise((resolve) => {
-    const child = spawn(cmd.bin, cmd.args, { cwd: cmd.cwd, env: cmd.env, stdio: "inherit" });
-    // The terminal's ^C reaches pi and this process alike; pi decides what it means.
-    const ignore = (): void => {};
-    process.on("SIGINT", ignore);
-    process.on("SIGTERM", ignore);
-    const done = (code: number): void => {
-      process.off("SIGINT", ignore);
-      process.off("SIGTERM", ignore);
-      resolve(code);
-    };
-    child.on("error", (e) => {
-      console.error(`could not start ${cmd.bin}: ${e.message}`);
-      done(1);
-    });
-    child.on("close", (code) => done(code ?? 1));
-  });
-}
-
 /** Run one review round inside interactive pi. Resolves when pi exits, with the
  * round read from what it left in `outDir`. A round the person left early has no
  * outcome (`error` says what was missing, whatever else it had written); it is
@@ -272,7 +247,7 @@ export async function runDebugRound(i: RoundSpec, deps: DebugRoundDeps = {}): Pr
     // That pi reads the run's agent dir (its login copy, models, lens agents),
     // which the run uid made private.
     if (launch.isolated) shareWithToolGroup(i.agentDir);
-    const code = await (deps.run ?? onTerminal)({
+    const code = await (deps.run ?? runOnTerminal)({
       bin: launch.bin,
       args: launch.argv,
       cwd: i.cwd ?? i.root,

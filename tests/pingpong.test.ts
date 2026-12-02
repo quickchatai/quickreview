@@ -312,54 +312,45 @@ describe("structured thread decision", () => {
     const name = "pr-77-thread-4000-comment-5001.json";
     const path = join(root, name);
     writeFileSync(path, '{"pr":77');
-
-    expect(await h.watcher.handleFile(name)).toBe(false);
+    // The writer finishes while the settled reader is still waiting.
+    setTimeout(
+      () =>
+        writeFileSync(
+          path,
+          JSON.stringify({
+            pr: 77,
+            thread_id: 4000,
+            comment_id: 5001,
+            resolution: "resolve",
+            reply: "Addressed.",
+          }),
+        ),
+      30,
+    );
+    expect(await h.watcher.handleFile(name)).toBe(true);
     expect(h.store.logEvent).not.toHaveBeenCalledWith(
       "pingpong_decision_malformed",
       77,
       expect.anything(),
     );
-    writeFileSync(
-      path,
-      JSON.stringify({
-        pr: 77,
-        thread_id: 4000,
-        comment_id: 5001,
-        resolution: "resolve",
-        reply: "Addressed.",
-      }),
-    );
-    expect(await h.watcher.handleFile(name)).toBe(true);
     expect(h.createReviewCommentReply).toHaveBeenCalledTimes(1);
     expect(h.resolveOwnReviewThread).toHaveBeenCalledTimes(1);
   });
 
-  it("archives a genuinely malformed body only once it sat unchanged for the settle window", async () => {
-    let now = new Date("2026-08-26T09:00:00Z");
+  it("archives a genuinely malformed body once the settled reader gives up on it", async () => {
     const store = { registerGatedBotComment: vi.fn(), logEvent: vi.fn() };
     const watcher = new ThreadDecisionWatcher({
       adapter: { createReviewCommentReply: vi.fn(), resolveOwnReviewThread: vi.fn() },
       store,
       ledger,
       verdictDir: root,
-      now: () => now,
-      malformedSettleMs: 250,
+      partialWrite: { windowMs: 0 },
     });
     for (const [name, body] of [
       ["pr-77-thread-4000-comment-5001.json", '{"pr":77'],
       ["pr-77-thread-4000-comment-5002.json", '{"pr":77}'], // parses, wrong shape
     ] as const) {
       writeFileSync(join(root, name), body);
-      expect(await watcher.handleFile(name)).toBe(false);
-      // The same partial bytes seen again inside the window are still provisional.
-      now = new Date(now.getTime() + 100);
-      expect(await watcher.handleFile(name)).toBe(false);
-      expect(store.logEvent).not.toHaveBeenCalledWith(
-        "pingpong_decision_malformed",
-        77,
-        expect.objectContaining({ file: name }),
-      );
-      now = new Date(now.getTime() + 150);
       expect(await watcher.handleFile(name)).toBe(true);
       expect(store.logEvent).toHaveBeenCalledWith(
         "pingpong_decision_malformed",

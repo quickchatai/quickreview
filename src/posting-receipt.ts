@@ -111,17 +111,21 @@ export function postingReceiptPath(dir: string, pr: number, roundNo: number): st
   return join(dir, `pr-${pr}-round-${roundNo}.json`);
 }
 
+/** The state GitHub reports for each review event it accepted: the one
+ * mapping `postedEventOf` inverts and a confirmed receipt is checked against. */
+export const STATE_OF_EVENT: Record<PostingReceipt["actual_event"], string> = {
+  APPROVE: "APPROVED",
+  REQUEST_CHANGES: "CHANGES_REQUESTED",
+  COMMENT: "COMMENTED",
+};
+
 /** The event a submitted GitHub review state says was posted; undefined for
  * any other state (PENDING, DISMISSED) or none, which says nothing. */
 export function postedEventOf(state: unknown): PostingReceipt["actual_event"] | undefined {
   const s = typeof state === "string" ? state.toUpperCase() : "";
-  return s === "APPROVED"
-    ? "APPROVE"
-    : s === "CHANGES_REQUESTED"
-      ? "REQUEST_CHANGES"
-      : s === "COMMENTED"
-        ? "COMMENT"
-        : undefined;
+  return (Object.keys(STATE_OF_EVENT) as PostingReceipt["actual_event"][]).find(
+    (e) => STATE_OF_EVENT[e] === s,
+  );
 }
 
 function event(value: unknown): PostingReceipt["actual_event"] | undefined {
@@ -244,11 +248,8 @@ export function parsePostingReceipt(raw: string): PostingOutcome | undefined {
       return undefined;
     if (value.status === "confirmed") {
       const expectedState =
-        value.actual_event === "APPROVE"
-          ? "APPROVED"
-          : value.actual_event === "REQUEST_CHANGES"
-            ? "CHANGES_REQUESTED"
-            : "COMMENTED";
+        STATE_OF_EVENT[value.actual_event as PostingReceipt["actual_event"]] ??
+        STATE_OF_EVENT.COMMENT;
       if (
         typeof value.gh_review_id !== "number" ||
         !Number.isInteger(value.gh_review_id) ||
