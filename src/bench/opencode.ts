@@ -926,7 +926,7 @@ export async function reviewCaseOpencode(
         },
       );
     }
-    writeFileSync(join(caseDir, "opencode-config.json"), JSON.stringify(config, null, 2) + "\n");
+    writeFileSync(join(caseDir, OPENCODE_FILE.config), JSON.stringify(config, null, 2) + "\n");
     const env = opencodeEnv({
       path: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
       home,
@@ -948,7 +948,7 @@ export async function reviewCaseOpencode(
       provider: o.flags.provider ?? "bridge",
     });
     writeFileSync(
-      join(caseDir, "opencode-argv.json"),
+      join(caseDir, OPENCODE_FILE.argv),
       JSON.stringify([o.opencodeBin, ...argv], null, 2) + "\n",
     );
     // The bridge counts a request when the backend answers it, and a killed
@@ -1027,7 +1027,7 @@ export async function reviewCaseOpencode(
     summary.warnings.push(...events.errors.map((e) => `opencode error: ${e}`));
     if (summary.status !== "ok")
       summary.error = (events.errors.join(" | ") || stderr.trim() || stdout.trim()).slice(-1500);
-    writeFileSync(join(caseDir, "opencode-result.txt"), events.resultText);
+    writeFileSync(join(caseDir, OPENCODE_FILE.result), events.resultText);
     // The final answer is the review body the defect judge reads beside the
     // comments: a finding OpenCode wrote only in prose is judged too.
     if (events.resultText.trim())
@@ -1038,7 +1038,7 @@ export async function reviewCaseOpencode(
       for (const f of readdirSync(logDir)
         .filter((n) => n.endsWith(".log"))
         .slice(-1))
-        copyFileSync(join(logDir, f), join(caseDir, "opencode.log"));
+        copyFileSync(join(logDir, f), join(caseDir, OPENCODE_FILE.log));
   } catch (err) {
     summary.status = "failed";
     summary.error = String(err instanceof Error ? err.message : err).slice(0, 2000);
@@ -1050,8 +1050,8 @@ export async function reviewCaseOpencode(
   summary.duration_seconds = Math.round((Date.now() - started) / 1000);
   const b = summary.bridge;
   summary.usage = b ? piUsageFromInclusive(b.input_tokens, b.cached_tokens, b.output_tokens) : null;
-  writeFileSync(join(caseDir, "opencode-events.jsonl"), stdout);
-  writeFileSync(join(caseDir, "opencode-stderr.log"), stderr);
+  writeFileSync(join(caseDir, OPENCODE_FILE.events), stdout);
+  writeFileSync(join(caseDir, OPENCODE_FILE.stderr), stderr);
   const payload = opencodeResultPayload({
     c,
     model: o.model,
@@ -1085,18 +1085,21 @@ export async function reviewCaseOpencode(
   return summary;
 }
 
+/** Every file an attempt writes into its case dir: the one place the names
+ * live, so the writers and the pre-attempt cleanup cannot drift apart. */
+const OPENCODE_FILE = {
+  config: "opencode-config.json",
+  argv: "opencode-argv.json",
+  result: "opencode-result.txt",
+  log: "opencode.log",
+  events: "opencode-events.jsonl",
+  stderr: "opencode-stderr.log",
+} as const;
+
 /** The files an attempt leaves in its case dir, cleared before every attempt:
  * one that fails early writes only some of them, and an earlier attempt's
  * must never stand beside this one's outcome. */
-const OPENCODE_ATTEMPT_FILES = [
-  CASE_FILES.review,
-  "opencode-config.json",
-  "opencode-argv.json",
-  "opencode-result.txt",
-  "opencode.log",
-  "opencode-events.jsonl",
-  "opencode-stderr.log",
-] as const;
+const OPENCODE_ATTEMPT_FILES = Object.values(OPENCODE_FILE);
 
 function clearOpencodeAttempt(caseDir: string): void {
   for (const f of OPENCODE_ATTEMPT_FILES) rmSync(join(caseDir, f), { force: true });
