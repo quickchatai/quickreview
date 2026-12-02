@@ -683,8 +683,11 @@ export type DrainState =
       hold: boolean;
     };
 
-/** The key of `owed_base_rechecks`: one row per PR and advance. */
-const OWED_BASE_RECHECK_KEY = ["pr", "branch", "after_sha"] as const;
+/** The key of `owed_base_rechecks`: one row per PR and advance, and an advance
+ * is its branch and its range. Two branches can reach one commit, and so can two
+ * pushes on one branch (a push, a rewind, the same commit pushed again): each
+ * range is its own question. */
+const OWED_BASE_RECHECK_KEY = ["pr", "branch", "before_sha", "after_sha"] as const;
 
 const OWED_BASE_RECHECK_COLUMNS_SQL = `(
   pr              INTEGER NOT NULL,
@@ -810,6 +813,13 @@ export type EscalationRecoveryInput = Omit<
   EscalationRecoveryRow,
   "phase" | "last_error" | "next_attempt_at" | "updated_at"
 >;
+
+/** One base advance: the branch and the range it moved over. */
+export interface BaseAdvanceRange {
+  branch: string;
+  before: string;
+  after: string;
+}
 
 /** A base-advance recheck owed after a failed read (`owed_base_rechecks`). */
 export interface OwedBaseRecheckRow {
@@ -1107,7 +1117,7 @@ CREATE TABLE IF NOT EXISTS rechecks (
 -- A base-advance recheck question whose reads failed: owed, and asked again
 -- at next_attempt_at by the reconcile pass (retryOwedBaseRechecks), so a
 -- transient GitHub error never drops it. One row per PR and advance; the
--- branch is part of the advance, since two branches can reach one commit.
+-- branch and the range are the advance (OWED_BASE_RECHECK_KEY).
 CREATE TABLE IF NOT EXISTS owed_base_rechecks ${OWED_BASE_RECHECK_COLUMNS_SQL};
 -- Rendered non-push questions remain owed independently of capped active wakes.
 CREATE TABLE IF NOT EXISTS recheck_deliveries (
@@ -6747,13 +6757,13 @@ export class StateStore {
    * the attempts so far. */
   oweBaseRecheck(
     pr: number,
-    advance: { branch: string; before: string; after: string },
+    advance: BaseAdvanceRange,
     error: string,
     retryAfterMs: (attempts: number) => number,
   ): number {
     return this.db
       .transaction(() => {
-        const prior = this.owedBaseRecheck(pr, advance.branch, advance.after);
+        const prior = this.owedBaseRecheck(pr, advance);
         const attempts = (prior?.attempts ?? 0) + 1;
         const now = this.now().getTime();
         const due = new Date(now + retryAfterMs(attempts)).toISOString();
@@ -6762,7 +6772,7 @@ export class StateStore {
             `INSERT INTO owed_base_rechecks
                (pr, branch, before_sha, after_sha, attempts, next_attempt_at, last_error, created_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(pr, branch, after_sha) DO UPDATE SET
+             ON CONFLICT(${OWED_BASE_RECHECK_KEY.join(", ")}) DO UPDATE SET
                attempts = excluded.attempts, next_attempt_at = excluded.next_attempt_at,
                last_error = excluded.last_error`,
           )
@@ -6781,10 +6791,13 @@ export class StateStore {
       .immediate();
   }
 
-  owedBaseRecheck(pr: number, branch: string, after: string): OwedBaseRecheckRow | undefined {
+  /** The owed question for one advance (its branch and range), if one is owed. */
+  owedBaseRecheck(pr: number, advance: BaseAdvanceRange): OwedBaseRecheckRow | undefined {
     return this.db
-      .prepare("SELECT * FROM owed_base_rechecks WHERE pr = ? AND branch = ? AND after_sha = ?")
-      .get(pr, branch, after) as OwedBaseRecheckRow | undefined;
+      .prepare(
+        "SELECT * FROM owed_base_rechecks WHERE pr = ? AND branch = ? AND before_sha = ? AND after_sha = ?",
+      )
+      .get(pr, advance.branch, advance.before, advance.after) as OwedBaseRecheckRow | undefined;
   }
 
   /** Owed base-advance rechecks due at `now`, oldest first. */
@@ -6797,10 +6810,12 @@ export class StateStore {
   }
 
   /** The owed question is answered (asked, or nothing left to ask). */
-  settleBaseRecheck(pr: number, branch: string, after: string): void {
+  settleBaseRecheck(pr: number, advance: BaseAdvanceRange): void {
     this.db
-      .prepare("DELETE FROM owed_base_rechecks WHERE pr = ? AND branch = ? AND after_sha = ?")
-      .run(pr, branch, after);
+      .prepare(
+        "DELETE FROM owed_base_rechecks WHERE pr = ? AND branch = ? AND before_sha = ? AND after_sha = ?",
+      )
+      .run(pr, advance.branch, advance.before, advance.after);
   }
 
   /** The receipt guard's read (docs/archiving.md §8.1): the PR's

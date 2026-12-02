@@ -412,11 +412,13 @@ describe("additive schema migrations", () => {
       raw.close();
       const s = new StateStore(path);
       try {
-        expect(s.owedBaseRecheck(7, "master", "b1")).toMatchObject({
-          before_sha: "b0",
-          attempts: 2,
-          last_error: "GitHub 502",
-        });
+        expect(s.owedBaseRecheck(7, { branch: "master", before: "b0", after: "b1" })).toMatchObject(
+          {
+            before_sha: "b0",
+            attempts: 2,
+            last_error: "GitHub 502",
+          },
+        );
         // A second branch that reached the same commit is its own question.
         expect(
           s.oweBaseRecheck(7, { branch: "release-2", before: "r0", after: "b1" }, "502", () => 1),
@@ -424,7 +426,9 @@ describe("additive schema migrations", () => {
         expect(
           s.oweBaseRecheck(7, { branch: "master", before: "b0", after: "b1" }, "502", () => 1),
         ).toBe(3);
-        expect(s.owedBaseRecheck(7, "release-2", "b1")).toMatchObject({ before_sha: "r0" });
+        expect(
+          s.owedBaseRecheck(7, { branch: "release-2", before: "r0", after: "b1" }),
+        ).toMatchObject({ before_sha: "r0" });
       } finally {
         s.close();
       }

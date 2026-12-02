@@ -603,7 +603,8 @@ base-advance question a run cannot answer — the fan-out's `getPr` or the delta
 read fails, the head moves under the reads, or the run fails before its
 question is handed off durably — is never dropped: `runRecheck` says so in its
 outcome (`owed`), the question is owed in `owed_base_rechecks` (one row per PR,
-branch and commit), and every reconcile pass asks the due ones again
+branch and range: two pushes that end at one commit are two questions, to the
+runaway guard as well), and every reconcile pass asks the due ones again
 (`retryOwedBaseRechecks`, 2 min doubling to 1 h), settling each once it is
 answered or nothing is left to ask.
 
