@@ -14,7 +14,8 @@
 //     A reply for a PR with no root is PROMOTED to a root rather than dropped
 //     into the channel unthreaded.
 //  2. **Never block the daemon.** Slack is a side channel: every failure is
-//     recorded (`ok = 0`) and swallowed. No path here throws into dispatch or
+//     swallowed and logged; a definite refusal is recorded (`ok = 0`), an
+//     ambiguous one keeps its claim as delivery-unknown. No path here throws into dispatch or
 //     the verdict watcher, and none of them can delay a label, a verdict or a
 //     round.
 //  3. **Caps are daemon code.** Announcements bypass the model-turn caps (they
