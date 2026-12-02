@@ -648,7 +648,7 @@ home = "/opt/quickreview/state/openviking"
 # ov.conf is TEMPLATED at boot by the entrypoint — the interactive
 # `openviking-server init` wizard is never invoked in-container.
 workers = 1                       # ov.conf server.workers, 2-CPU cap
-queue_concurrency = 2             # accepted, unused: the entrypoint takes ov.conf's queue concurrency from the deploy (group_vars openviking_queue_concurrency)
+queue_concurrency = 2             # read by the memory image entrypoint for ov.conf's queue concurrency (the deploy's group_vars openviking_queue_concurrency overrides it)
 # Health gate is /ready, NEVER `doctor`: doctor makes live provider calls and
 # exits 1 when no `vlm` is configured, which is our normal state. /health is
 # unauthenticated and carries the version the drift check reads. The heartbeat

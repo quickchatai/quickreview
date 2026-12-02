@@ -60,7 +60,7 @@ export const STATE_FAMILY: readonly string[] = [
  * (`SECURITY_FAMILY`, `STATE_FAMILY` above) are held equal to their `pass-sec-*`
  * and `pass-sm-*` names in it by tests/security-family.test.ts and
  * tests/state-family.test.ts. */
-export const ALL_PASSES: readonly string[] = [...Object.keys(LENS_PLANNING), "pass-validate"];
+export const ALL_PASSES: readonly string[] = Object.keys(LENS_PLANNING);
 
 /** Named lens families — what a profile's `only`, an addendum scope or a
  * request names in place of a list of lenses that would go stale. */

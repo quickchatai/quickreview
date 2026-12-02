@@ -96,7 +96,7 @@ import {
   type WorkerMode,
   type WorkerSpec,
 } from "./ipc/workerspec.js";
-import { answerCapsOf } from "./config.js";
+import { answerCapsOf } from "./answercaps.js";
 import { operatorMayPost } from "./operatormessage.js";
 import { postOps, type PostOpsDeps } from "./postops.js";
 import { messagePayload, specIsForCommand, verifiedPayload } from "./session-command-payload.js";

@@ -30,7 +30,7 @@
 import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { ControlCommand } from "./commands.js";
-import { answerCapsOf } from "./config.js";
+import { answerCapsOf } from "./answercaps.js";
 import type { FileOutcome } from "./improvements.js";
 import { MAX_REPLY_CHARS, operatorMessagePayload } from "./operatormessage.js";
 import { prSessionName } from "./pr-session-lifecycle.js";

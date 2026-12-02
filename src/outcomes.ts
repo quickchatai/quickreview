@@ -184,17 +184,6 @@ export interface AnchorGit {
 
 /** Bump when a rule changes, so every PR is re-captured once. */
 export const OUTCOME_RULES_VERSION = 6;
-
-/** The event kinds the fact reader (`loadFacts`) consumes, and the one
- * `findings_recorded` the round-recording reader consumes: the signature
- * fingerprints exactly these, so a kind added to a reader moves it too. */
-const FACT_EVENT_KINDS = [
-  "pingpong_decision_applied",
-  "pingpong_thread_resolved",
-  "head_push",
-  "pr_closed",
-] as const;
-const RECORD_EVENT_KINDS = ["findings_recorded"] as const;
 /** PRs captured per reconcile pass. */
 export const OUTCOME_SWEEP_MAX_PRS = 25;
 /** How long after a close a PR is still captured — the close is evidence. */
@@ -748,7 +737,7 @@ export class OutcomeCapture {
       if (round !== null && at !== null) due.set(round, Math.min(due.get(round) ?? at, at));
     };
     const recordedEvent = new Set<number>();
-    for (const e of this.store.prEvents(pr, [...RECORD_EVENT_KINDS])) {
+    for (const e of this.store.prEvents(pr, ["findings_recorded"])) {
       const round = intOf(e.payload.round_no);
       if (round !== null) recordedEvent.add(round);
       dueAt(round, e.ts);
@@ -941,7 +930,12 @@ export class OutcomeCapture {
         continue;
       replies.set(c.in_reply_to_id, [...(replies.get(c.in_reply_to_id) ?? []), c]);
     }
-    const events = this.store.prEvents(pr, [...FACT_EVENT_KINDS]);
+    const events = this.store.prEvents(pr, [
+      "pingpong_decision_applied",
+      "pingpong_thread_resolved",
+      "head_push",
+      "pr_closed",
+    ]);
     const facts: PrFacts = {
       rows,
       priorReports: this.store.priorFindingChecks(pr),
@@ -1512,9 +1506,8 @@ export class OutcomeCapture {
       get("SELECT COUNT(*) c, MAX(id) m, MAX(recorded_at) r FROM round_findings WHERE pr = ?"),
       get("SELECT COUNT(*) c, MAX(id) m FROM pr_comments WHERE pr = ?"),
       get(
-        "SELECT MAX(id) m FROM events WHERE pr = ? AND kind IN (" +
-          [...FACT_EVENT_KINDS, ...RECORD_EVENT_KINDS].map((k) => `'${k}'`).join(",") +
-          ")",
+        "SELECT MAX(id) m FROM events WHERE pr = ? AND kind IN " +
+          "('pingpong_decision_applied','pingpong_thread_resolved','head_push','pr_closed','findings_recorded')",
       ),
       get("SELECT COUNT(*) c, MAX(id) m FROM feedback_signals WHERE pr = ?"),
       this.store.priorFindingChecks(pr),

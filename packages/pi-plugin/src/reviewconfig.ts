@@ -7,12 +7,6 @@
 // `parseCoreConfig` reads just these sections: what a one-shot review needs,
 // with no install home, no secrets lookup and no app section. Where a caller
 // wants the located secrets dir or a deprecation said, it does that itself.
-import {
-  DEFAULT_CACHE_STAGGER_MS,
-  DEFAULT_MAX_CONCURRENCY,
-  MAX_MAX_CONCURRENCY,
-  MIN_MAX_CONCURRENCY,
-} from "./engine/lens/env.js";
 import { globProblem } from "./glob.js";
 import {
   INTENT_MIN_SUBSTANCE_WORDS,
@@ -983,12 +977,13 @@ export const DEFAULT_PASS_TIERS: Readonly<Record<string, PassTier>> = Object.fre
 export const DEFAULT_LENS_PASS_DEADLINE_MIN = 8;
 
 /** `[engine] lens_cache_stagger_ms`'s default — every reader's fallback too
- * (`engine/lens/env.ts` owns the value). */
-export const DEFAULT_LENS_CACHE_STAGGER_MS = DEFAULT_CACHE_STAGGER_MS;
+ * (`packages/pi-plugin/src/engine/lens/env.ts` keeps the env reader's copy, pinned equal by a
+ * test). */
+export const DEFAULT_LENS_CACHE_STAGGER_MS = 2500;
 
 /** `[engine] lens_max_concurrency` when the file does not set it: the
  * companion's desktop number. */
-export const DEFAULT_LENS_MAX_CONCURRENCY = DEFAULT_MAX_CONCURRENCY;
+export const DEFAULT_LENS_MAX_CONCURRENCY = 4;
 
 /** `[engine] lens_cache_group` when the file does not set it: more than a
  * round has lenses on one model, tool list and thinking level, so each of
@@ -1082,7 +1077,7 @@ export function parseEngine(raw: Record<string, unknown>): EngineConfig {
   };
   return {
     runtime,
-    lens_max_concurrency: whole("lens_max_concurrency", MIN_MAX_CONCURRENCY, MAX_MAX_CONCURRENCY),
+    lens_max_concurrency: whole("lens_max_concurrency", 1, 64),
     lens_cache_group: whole("lens_cache_group", 0, 1000),
     lens_cache_stagger_ms: whole("lens_cache_stagger_ms", 0, 600_000),
     lens_pass_deadline_min: whole("lens_pass_deadline_min", 0, 240),
