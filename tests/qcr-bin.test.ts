@@ -400,6 +400,46 @@ describe("qcr update", () => {
     expect(local.err.join("\n")).toMatch(/dependency of a project/);
     expect([...co.ran, ...local.ran]).toEqual([]);
   });
+
+  // npm's global root is `<prefix>/lib/node_modules` (`<prefix>/node_modules`
+  // under an `npm` prefix on Windows), but a project may be named `lib` or
+  // `npm` too. A directory that holds a package.json is a project, never a
+  // global prefix: its dependency is updated by the project, not by `-g`.
+  // MUTATION: drop the package.json probe from detectInstall — the project
+  // named `lib` reads as global and `npm install -g` runs.
+  it("a project named lib (or npm) is a project, not npm's global prefix", () => {
+    const pkg = ["node_modules", "@quickchatai", "quickreview"];
+    for (const name of ["lib", "npm"]) {
+      const project = join(tmp, `work-${name}`, name);
+      const root = join(project, ...pkg);
+      mkdirSync(root, { recursive: true });
+      writeFileSync(join(project, "package.json"), '{"name":"app"}\n');
+      expect(detectInstall(root, {})).toMatchObject({ kind: "local", installer: "npm" });
+      const local = fakeDeps({ pkgRoot: root });
+      expect(cmdUpdate([], local.deps)).toBe(1);
+      expect(local.err.join("\n")).toMatch(/dependency of a project/);
+      expect(local.ran).toEqual([]);
+    }
+    // The real prefix: no package.json beside its node_modules.
+    const prefix = join(tmp, "prefix", "lib");
+    const globalRoot = join(prefix, ...pkg);
+    mkdirSync(globalRoot, { recursive: true });
+    expect(detectInstall(globalRoot, {})).toMatchObject({ kind: "global", installer: "npm" });
+    const global = fakeDeps({ pkgRoot: globalRoot });
+    expect(cmdUpdate([], global.deps)).toBe(0);
+    expect(global.ran).toEqual([
+      { cmd: "npm", args: ["install", "-g", "@quickchatai/quickreview@latest"] },
+    ]);
+  });
+
+  // A copy nested under another package is that package's dependency, even
+  // when the package it sits in was installed globally: `-g` would install a
+  // second copy and leave the one that ran where it was.
+  it("a dependency of a globally installed package is not the global install", () => {
+    expect(
+      detectInstall("/usr/lib/node_modules/some-tool/node_modules/@quickchatai/quickreview", {}),
+    ).toMatchObject({ kind: "local" });
+  });
 });
 
 describe("the SQLite hint", () => {
