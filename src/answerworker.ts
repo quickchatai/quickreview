@@ -41,6 +41,9 @@ import {
   type WorkerSupervisor,
 } from "./workersupervisor.js";
 
+/** Tries at writing the result file before it is given up. */
+const RESULT_WRITE_ATTEMPTS = 3;
+
 export type MessageCommand = Extract<ControlCommand, { command: "message" }>;
 
 export interface AnswerHostDeps {
@@ -244,13 +247,21 @@ export class AnswerHost {
       finished_at: this.now().toISOString(),
     };
     const file = answerResultFile(this.deps.root, s.command_id);
-    try {
-      mkdirSync(dirname(file), { recursive: true });
-      const tmp = `${file}.tmp-${process.pid}`;
-      writeFileSync(tmp, `${JSON.stringify(result, null, 2)}\n`);
-      renameSync(tmp, file);
-    } catch (e) {
-      this.log(`answer ${s.command_id}: result file not written: ${String(e)}`);
+    // A failed write is retried: the operator waits on this file, and settlement
+    // runs once, so a transient error would otherwise lose the result for good.
+    let written = false;
+    for (let attempt = 1; attempt <= RESULT_WRITE_ATTEMPTS && !written; attempt++) {
+      try {
+        mkdirSync(dirname(file), { recursive: true });
+        const tmp = `${file}.tmp-${process.pid}`;
+        writeFileSync(tmp, `${JSON.stringify(result, null, 2)}\n`);
+        renameSync(tmp, file);
+        written = true;
+      } catch (e) {
+        this.log(
+          `answer ${s.command_id}: result file not written (attempt ${attempt}/${RESULT_WRITE_ATTEMPTS}): ${String(e)}`,
+        );
+      }
     }
     this.deps.store.logEvent("answer_worker_settled", s.pr, {
       command_id: s.command_id,

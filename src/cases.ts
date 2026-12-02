@@ -114,6 +114,7 @@ import { ACTIVITY_SQL, prActivity } from "./pr-activity.js";
 // — never read as "none in flight".
 import { prAuthorOf as prAuthorOf } from "./pr-author.js";
 import { createHash } from "node:crypto";
+import { followChain } from "@quickchatai/pi-quickreview/src/finding-chain.js";
 import type { GithubIdentity } from "@quickchatai/pi-quickreview/src/identity.js";
 import { recordHumanReviewComments } from "./capture.js";
 import type { ReviewCommentFull } from "./github.js";
@@ -548,15 +549,12 @@ export function prCases(
   for (const root of roots) {
     const name = caseName(pr, root.round_no, root.finding_key);
     const members: CaseMember[] = [];
-    const seen = new Set<string>();
-    for (
-      let k: string | undefined = fkey(root.round_no, root.finding_key);
-      k !== undefined && !seen.has(k);
-      k = next.get(k)
-    ) {
-      seen.add(k);
-      const row = byKey.get(k);
-      if (!row) break;
+    for (const k of followChain(
+      fkey(root.round_no, root.finding_key),
+      (key) => next.get(key),
+      (key) => byKey.has(key),
+    )) {
+      const row = byKey.get(k)!;
       members.push({ row, outcome: fates.get(k) ?? null, comment: links.get(k) ?? null });
       caseOf.set(k, name);
     }
@@ -1345,6 +1343,9 @@ export class CaseWriter {
    * replies and deletions straight from it), which also moves the watermark
    * — a poisoned PR is not retried every tick.
    */
+  /** PRs whose late capture failed: not retried before this time (ms). */
+  private readonly lateRetryAt = new Map<number, number>();
+
   private async catchUpLate(out: CaseTick): Promise<void> {
     const moved = this.store.db
       .prepare(
@@ -1366,10 +1367,21 @@ export class CaseWriter {
       // The activity the capture is about to read: one arriving while it
       // runs is not in its fate, so it stays beyond the watermark and the
       // next tick catches it up.
-      const seen = this.activityOf(pr);
+      let seen = this.activityOf(pr);
+      const retryAt = this.lateRetryAt.get(pr);
+      if (retryAt !== undefined && nowMs < retryAt) continue;
       try {
         await this.deps.outcomes.capturePr(pr);
+        this.lateRetryAt.delete(pr);
       } catch (err) {
+        // The fate was not recaptured, so the watermark stays where it was: the
+        // recapture is still owed. The retry waits `backfillRetryMs`, so a PR
+        // whose capture always fails is not retried on every tick.
+        const prior = this.store.db
+          .prepare("SELECT comments_max, signals_max FROM case_activity_marks WHERE pr = ?")
+          .get(pr) as { comments_max: number; signals_max: number } | undefined;
+        if (prior) seen = { comments: prior.comments_max, signals: prior.signals_max };
+        this.lateRetryAt.set(pr, nowMs + this.cfg.backfillRetryMs);
         this.log(`cases: late capture of #${pr} failed — synced from state.db`, err);
       }
       try {
@@ -1497,7 +1509,8 @@ export class CaseWriter {
         mark.run({
           pr,
           done: giveUp ? 1 : 0,
-          unread: giveUp && unreadNote !== null ? 1 : 0,
+          // A PR given up on after a failed capture is re-queued daily too.
+          unread: giveUp ? 1 : 0,
           outcome: `error${giveUp ? " (given up)" : ""}: ${String(err).slice(0, 300)}`,
           at: this.ts(),
         });

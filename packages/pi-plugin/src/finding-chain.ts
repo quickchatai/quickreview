@@ -12,20 +12,33 @@ export interface CarriedFinding {
   carried_to: string | null;
 }
 
+/** Follow `next` links from `start` once, ending at an unknown key (`known`
+ * false), a missing link or a cycle. The one traversal both the stored rows'
+ * `carried_to` chains and the case builder's fate links use. */
+export function followChain(
+  start: string,
+  next: (key: string) => string | undefined,
+  known: (key: string) => boolean,
+): string[] {
+  const seen = new Set<string>();
+  const keys: string[] = [];
+  for (let k: string | undefined = start; k !== undefined && !seen.has(k); k = next(k)) {
+    if (!known(k)) break;
+    seen.add(k);
+    keys.push(k);
+  }
+  return keys;
+}
+
 /** Follow known links once, ending at a missing target or a cycle. */
 export function walkFindingChain<T extends CarriedFinding>(rows: readonly T[], root: T): T[] {
   const byKey = new Map(rows.map((row) => [carriedToRef(row.round_no, row.finding_key), row]));
-  const seen = new Set<string>();
-  const chain: T[] = [];
-  let row: T | undefined = root;
-  while (row) {
-    const key = carriedToRef(row.round_no, row.finding_key);
-    if (seen.has(key)) break;
-    seen.add(key);
-    chain.push(row);
-    row = row.carried_to ? byKey.get(row.carried_to) : undefined;
-  }
-  return chain;
+  const rootKey = carriedToRef(root.round_no, root.finding_key);
+  return followChain(
+    rootKey,
+    (k) => byKey.get(k)?.carried_to ?? undefined,
+    (k) => byKey.has(k) || k === rootKey,
+  ).map((k) => byKey.get(k) ?? root);
 }
 
 /** Every unpointed root and its last known continuation. */
