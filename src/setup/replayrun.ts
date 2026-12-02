@@ -285,6 +285,8 @@ interface CaseJob {
   state: ReplayCaseState;
   agentsDir: string;
   prompt: (candidates: ReplayFinding[]) => string;
+  /** The files the case reads (what CaseSpec.files carries to the runner). */
+  files: string[];
   /** For a validation or a post-discovery case: the lens cases whose
    * findings it reads, per side. */
   reads?: string[];
@@ -596,6 +598,7 @@ export class ReplayRunner {
               }),
               agentsDir: s.agentsDir,
               prompt: () => prompt,
+              files: row.focus ?? allFiles,
               root: tree.root,
               diffPath: tree.diffPath,
               fingerprint: key,
@@ -656,6 +659,7 @@ export class ReplayRunner {
               }),
               agentsDir: sides[side].agentsDir,
               prompt: (leads) => replayComposePrompt(task, leads),
+              files: allFiles,
               reads: discovery[side],
               root: tree.root,
               diffPath: tree.diffPath,
@@ -712,6 +716,7 @@ export class ReplayRunner {
             }),
             agentsDir: sides[side].agentsDir,
             prompt: (candidates) => replayValidatorPrompt(pr, tree, VALIDATE_PASS, candidates),
+            files: allFiles,
             reads: read[side],
             root: tree.root,
             diffPath: tree.diffPath,
@@ -1113,7 +1118,7 @@ export class ReplayRunner {
           id: `${run.id}/${c.id}`,
           unit: `PR #${c.pr}`,
           agent: c.agent,
-          files: [],
+          files: job.files,
           prompt: job.prompt(candidates),
         },
         signal,
@@ -1292,10 +1297,29 @@ export function validated(
   // A validity veto written under KILLED (an older spelling) is still a
   // doubt, as the daemon's findings record reads it.
   const vetoes = answer.killed.filter((k) => DOUBT_WORDS.includes(k.word.trim().toLowerCase()));
-  for (const d of [...answer.doubted, ...vetoes]) {
-    const open = candidates.filter((x) => !used.has(x) && near(d, x));
+  // A candidate the validator killed outright is not a doubt's to take: claim
+  // each kill's candidate first (not counted as used, so it still counts as
+  // killed), so a doubt on the same place meets the one it was written for.
+  const dead = new Set<ReplayFinding>();
+  for (const k of answer.killed) {
+    if (vetoes.includes(k)) continue;
+    const open = candidates.filter((x) => !used.has(x) && !dead.has(x) && near(k, x));
     const loose = candidates.filter(
-      (x) => !used.has(x) && x.path === d.path && (x.start === null || x.end === null),
+      (x) =>
+        !used.has(x) && !dead.has(x) && x.path === k.path && (x.start === null || x.end === null),
+    );
+    const c =
+      open.find((x) => x.lens === k.lens) ??
+      open[0] ??
+      loose.find((x) => x.lens === k.lens) ??
+      loose[0];
+    if (c) dead.add(c);
+  }
+  for (const d of [...answer.doubted, ...vetoes]) {
+    const open = candidates.filter((x) => !used.has(x) && !dead.has(x) && near(d, x));
+    const loose = candidates.filter(
+      (x) =>
+        !used.has(x) && !dead.has(x) && x.path === d.path && (x.start === null || x.end === null),
     );
     const c =
       open.find((x) => x.lens === d.lens) ??

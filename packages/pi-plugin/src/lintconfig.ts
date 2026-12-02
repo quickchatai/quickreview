@@ -8,6 +8,7 @@
 
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
+import { CI_SYSTEMS } from "./cisystems.js";
 
 /** One tool a CI job of the repo runs, with the config that sets its rules. */
 export interface CiLinter {
@@ -134,14 +135,8 @@ const TOOLS: readonly ToolSpec[] = [
 ];
 
 /** CI definitions a job runs from. */
-const CI_DIRS = [".github/workflows", ".circleci", ".buildkite"];
-const CI_FILES = [
-  ".gitlab-ci.yml",
-  "azure-pipelines.yml",
-  ".travis.yml",
-  "Jenkinsfile",
-  "bitbucket-pipelines.yml",
-];
+const CI_DIRS = CI_SYSTEMS.flatMap((c) => (c.dir ? [c.dir] : []));
+const CI_FILES = CI_SYSTEMS.flatMap((c) => (c.file ? [c.file] : []));
 /** Wrapper scripts a CI step commonly calls (`npm run lint`, `make lint`). */
 const WRAPPERS = ["package.json", "Makefile", "justfile", "tox.ini", "noxfile.py", "Taskfile.yml"];
 const MAX_READ = 512 * 1024;

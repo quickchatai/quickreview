@@ -1982,6 +1982,16 @@ export class ScanRunner {
       const raw = JSON.parse(text) as { version?: unknown; suggestions?: unknown };
       if (raw.version !== RUN_VERSION || !Array.isArray(raw.suggestions))
         throw new Error("not a version-1 suggestions file");
+      const bad = raw.suggestions.findIndex(
+        (x) =>
+          typeof x !== "object" ||
+          x === null ||
+          typeof (x as StoredSuggestion).unit !== "string" ||
+          typeof (x as StoredSuggestion).sha !== "string" ||
+          typeof (x as StoredSuggestion).run !== "string" ||
+          typeof (x as StoredSuggestion).at !== "string",
+      );
+      if (bad !== -1) throw new Error(`suggestion ${bad} is not a stored suggestion`);
       return { suggestions: raw.suggestions as StoredSuggestion[], error: null };
     } catch (err) {
       return { suggestions: [], error: `${SUGGESTIONS_FILE} cannot be read: ${clean(err)}` };
@@ -2759,6 +2769,11 @@ export class ScanRunner {
     return finish("done", null);
   }
 
+  /** The last stop answered, kept so a redelivered request whose result
+   * write failed is answered again as it was, not as a refusal about a scan
+   * that has since stopped. */
+  private lastStopResult: ScanStopResult | null = null;
+
   /**
    * Answer the TUI's stop request (scanreport.ts), if there is one
    * not yet answered: stop the run it names when that is the run in flight
@@ -2786,9 +2801,12 @@ export class ScanRunner {
     if (prev !== null && parseStopResult(prev)?.request === req.id) return null;
     // Another process drives that run: the stop is its holder's to answer.
     if (this.active?.id !== req.run && this.ports.lease?.other()?.run === req.run) return null;
+    const again = this.lastStopResult?.request === req.id ? this.lastStopResult : null;
     const inFlight = this.active?.id ?? null;
     const errors: string[] = [];
-    if (!this.active)
+    if (again) {
+      // Already applied: only the result write is retried below.
+    } else if (!this.active)
       errors.push(
         `no scan is running in this companion — ${req.run} is not in flight, so there is nothing to stop (the ledger resumes it when started again)`,
       );
@@ -2797,7 +2815,7 @@ export class ScanRunner {
         `the scan in flight is ${this.active.id}, not ${req.run} — look at the report again`,
       );
     else this.stop();
-    const result: ScanStopResult = {
+    const result: ScanStopResult = again ?? {
       request: req.id,
       run: req.run,
       at: this.ports.clock().toISOString(),
@@ -2805,6 +2823,7 @@ export class ScanRunner {
       errors,
       in_flight: inFlight,
     };
+    this.lastStopResult = result;
     try {
       this.ports.state.write(SCAN_STOP_RESULT_FILE, `${JSON.stringify(result)}\n`);
     } catch (err) {
