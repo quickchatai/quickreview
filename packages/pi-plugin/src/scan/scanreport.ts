@@ -45,8 +45,8 @@ export const SCAN_STOP_RESULT_FILE = "scan/stop-result.json";
  * settle, under `[security] fold`: for a person to check, its doubt kept as
  * the proof gap — scanrun.ts), `doubtful` (refuted, class-matched, or
  * anything it would have killed — kept, never dropped). */
-export type Validity = "confirmed" | "likely" | "needs-review" | "doubtful";
-export const VALIDITIES: readonly Validity[] = ["confirmed", "likely", "needs-review", "doubtful"];
+export const VALIDITIES = ["confirmed", "likely", "needs-review", "doubtful"] as const;
+export type Validity = (typeof VALIDITIES)[number];
 /** A tier, or `unknown`: no skeptic judged it (the validator was off or
  * failed) or it was stored before tiers existed — never guessed. */
 export type ValidityView = Validity | "unknown";
@@ -104,13 +104,22 @@ export function dismissedLookalike(
 export const lookalikeRank = (f: Pick<ScanFinding, "state" | "resembles_dismissed">): number =>
   dismissedLookalike(f) ? 1 : 0;
 
+/** A fresh id for a request file the TUI hands the companion: the time plus a
+ * random suffix, so two requests in the same instant differ. */
+export function newRequestId(now: Date): string {
+  return `${now.toISOString()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
 /** Parse the run record; throws on anything this version does not read. */
 export function parseRunFile(text: string): RunFile {
   const raw = JSON.parse(text) as Partial<RunFile> | null;
   if (typeof raw !== "object" || raw === null || raw.version !== RUN_VERSION)
     throw new Error("unknown version");
   const current = raw.current ?? null;
-  if (current !== null && (typeof current !== "object" || !Array.isArray(current.cases))) {
+  if (
+    current !== null &&
+    (typeof current !== "object" || typeof current.id !== "string" || !Array.isArray(current.cases))
+  ) {
     throw new Error("`current` is not a scan run");
   }
   return { version: RUN_VERSION, current, history: Array.isArray(raw.history) ? raw.history : [] };
@@ -131,9 +140,11 @@ export function parseFindingsFile(text: string): FindingsFile {
     if (
       typeof f?.fingerprint !== "string" ||
       typeof f.path !== "string" ||
-      typeof f.state !== "string"
+      typeof f.state !== "string" ||
+      typeof f.start !== "number" ||
+      typeof f.end !== "number"
     ) {
-      throw new Error("a finding has no fingerprint, path or state");
+      throw new Error("a finding has no fingerprint, path, state or line range");
     }
   }
   const q = raw.question ?? null;
@@ -328,7 +339,7 @@ export function clickStopScan(
     };
   }
   const request: ScanStopRequest = {
-    id: `${now.toISOString()}-${Math.random().toString(36).slice(2, 8)}`,
+    id: newRequestId(now),
     run,
     at: now.toISOString(),
     by,
