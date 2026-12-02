@@ -93,6 +93,13 @@ export interface TabHooks {
    * keystroke. Derived from the tab's state, never a constant.
    */
   keys: (app: App) => LiveKeys;
+  /**
+   * The companion column has just taken the keyboard from this tab. A
+   * confirmation armed on "any other key cancels" is cancelled here: the
+   * keys typed next go to pi, and the tab must not wait, armed, for the
+   * operator to come back and press its confirm key meaning something else.
+   */
+  blur?: (app: App) => void;
 }
 
 export interface AppHooks {
@@ -1394,7 +1401,7 @@ export class App {
     // the keyboard, and the menu you actually wanted never opens. Seeding it
     // makes `/` behave like every other printable — focus, then reach pi.
     if (raw === "/" && this.sidebar?.available()) {
-      this.sidebar.focus(raw);
+      this.sidebarTakesKeyboard(raw);
       this.repaint();
       return;
     }
@@ -1419,7 +1426,7 @@ export class App {
       raw !== "\b" &&
       !(raw.length === 1 && this.registeredKeys().has(raw))
     ) {
-      this.sidebar.focus(raw);
+      this.sidebarTakesKeyboard(raw);
       this.repaint();
       return;
     }
@@ -1651,8 +1658,18 @@ export class App {
   focusCompanion(): void {
     if (!this.sidebar) return;
     if (this.view.piFocus) this.blurPiPane();
-    this.sidebar.focus();
+    this.sidebarTakesKeyboard();
     this.repaint();
+  }
+
+  /** The one way the companion column takes the keyboard from a tab: the
+   * tab hears it first (`TabHooks.blur`), so a confirmation it armed on "any
+   * other key cancels" is cancelled by the keys that now go to pi — never
+   * left waiting for the operator's return. */
+  private sidebarTakesKeyboard(seed = ""): void {
+    if (!this.sidebar?.available()) return;
+    this.tabHooks()?.blur?.(this);
+    this.sidebar.focus(seed);
   }
 
   /**
