@@ -143,6 +143,7 @@ describe("the daemon writes the poll record", () => {
         state: "open",
         draft: false,
         merged: false,
+        labels: [],
       });
       let calls = 0;
       let releaseBoot: (prs: PrRef[]) => void = () => {};
