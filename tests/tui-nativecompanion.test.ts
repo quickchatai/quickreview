@@ -8,6 +8,7 @@ import { describe, expect, it } from "vitest";
 import { COMPANION_DEFAULTS, resolveCompanionPaths, type CompanionConfig } from "../src/config.js";
 import {
   CompanionLifecycle,
+  companionSessionDir,
   CONTAINER,
   LENS,
   MEMORY,
@@ -35,6 +36,7 @@ import { stripAnsi } from "../src/tui/paint.js";
 const APP = "/host/app";
 const AGENT = "/host/home/.pi/agent";
 const CONFIG_HOME = "/host/home/.config/qcr/default";
+const NATIVE = "/host/home/.local/state/qcr-operator/default/companion-native";
 
 const CFG: CompanionConfig = resolveCompanionPaths(
   {
@@ -71,7 +73,10 @@ function fakeRun(answer: (bin: string, argv: string[]) => DockerResult = () => O
   return { run, calls };
 }
 
-function native(answer?: (bin: string, argv: string[]) => DockerResult) {
+function native(
+  answer?: (bin: string, argv: string[]) => DockerResult,
+  over: { stateDir?: string } = {},
+) {
   const lc = containerLc();
   const { run, calls } = fakeRun(answer);
   const made: string[][] = [];
@@ -79,6 +84,7 @@ function native(answer?: (bin: string, argv: string[]) => DockerResult) {
     appRoot: APP,
     agentDir: AGENT,
     configHome: CONFIG_HOME,
+    stateDir: over.stateDir ?? NATIVE,
     piBin: () => "/host/app/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
     run,
     ensureDirs: (ps) => made.push(ps),
@@ -193,7 +199,7 @@ describe("the native spawn loads the container's guards", () => {
       "/host/app/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
     );
     expect(argv[argv.indexOf("--system-prompt") + 1]).toBe(`${APP}/prompts/companion.md`);
-    expect(argv[argv.indexOf("--session-dir") + 1]).toBe(`${AGENT}/sessions/${CFG.session}`);
+    expect(argv[argv.indexOf("--session-dir") + 1]).toBe(`${NATIVE}/sessions/${CFG.session}`);
     expect(argv).toContain("--approve");
   });
 
@@ -243,6 +249,30 @@ describe("the native spawn loads the container's guards", () => {
     expect(extensions(argv)).toContain(`${APP}/extensions/cli/companion-guard.ts`);
   });
 
+  // The container keeps its conversation on its own pihome volume; the host
+  // has one pi agent dir per login, shared by every install. The rollover
+  // carries "the newest .jsonl" forward, so a shared dir hands one install
+  // another's conversation. MUTATION: map the container's sessions or archive
+  // dir under the agent dir again in nativePathMap — this fails.
+  it("keeps each install's conversation and archive apart, whatever login they share", async () => {
+    const a = native(undefined, { stateDir: "/host/state/a" });
+    const b = native(undefined, { stateDir: "/host/state/b" });
+    const dirOf = (nc: NativeCompanion): string => {
+      const argv = nc.piArgv();
+      return argv[argv.indexOf("--session-dir") + 1]!;
+    };
+    expect(dirOf(a.nc)).toBe(`/host/state/a/sessions/${CFG.session}`);
+    expect(dirOf(b.nc)).toBe(`/host/state/b/sessions/${CFG.session}`);
+    // The rollover's own scripts list and archive there too.
+    const script = `d='${companionSessionDir(CFG.session)}'; mkdir -p '${CONTAINER.piHome}/archive/${CFG.session}/d'`;
+    await a.nc.runner(["exec", CFG.container_name, "sh", "-c", script]);
+    expect(a.calls.at(-1)![1][1]).toBe(
+      `d='/host/state/a/sessions/${CFG.session}'; mkdir -p '/host/state/a/archive/${CFG.session}/d'`,
+    );
+    // pi's login, settings and models are still the user's own.
+    expect(a.nc.piEnvPrefix()).toContain(`PI_CODING_AGENT_DIR=${AGENT}`);
+  });
+
   it("adopts a live session instead of spawning a twin", async () => {
     const { nc, calls } = native();
     expect(await nc.spawnPi()).toBe(false);
@@ -255,7 +285,7 @@ describe("the native spawn loads the container's guards", () => {
     expect(await nc.ensureUp((l) => lines.push(l))).toBe("native");
     expect(lines[0]).toBe(UNSANDBOXED_WARNING);
     expect(made.flat()).toEqual(
-      expect.arrayContaining([CFG.feed_dir, CFG.alerts_dir, `${AGENT}/sessions/${CFG.session}`]),
+      expect.arrayContaining([CFG.feed_dir, CFG.alerts_dir, `${NATIVE}/sessions/${CFG.session}`]),
     );
     const noTmux = native((bin) => (bin === "tmux" ? FAIL : OK));
     await expect(noTmux.nc.ensureUp()).rejects.toThrow(/install tmux/);
@@ -364,9 +394,12 @@ describe("the native runner", () => {
 
   it("maps no ssh or tmux-socket mount: on the host, ssh is the host's own", () => {
     const lc = containerLc();
-    const dests = nativePathMap(lc, { appRoot: APP, agentDir: AGENT, configHome: CONFIG_HOME }).map(
-      ([d]) => d,
-    );
+    const dests = nativePathMap(lc, {
+      appRoot: APP,
+      agentDir: AGENT,
+      configHome: CONFIG_HOME,
+      stateDir: NATIVE,
+    }).map(([d]) => d);
     expect(dests.some((d) => d.includes(".ssh") || d.startsWith("/run/"))).toBe(false);
     expect(dests).toContain(CONTAINER.app);
   });

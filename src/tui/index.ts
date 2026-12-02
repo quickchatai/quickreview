@@ -578,7 +578,7 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
     await import("./companion.js");
   const { NativeCompanion, SelectingCompanion, nativeAgentDir, probeDocker, UNSANDBOXED_WARNING } =
     await import("./nativecompanion.js");
-  const { configHome: companionConfigHome } = await import("../install.js");
+  const { configHome: companionConfigHome, companionNativeDir } = await import("../install.js");
   const { MEMORY_OFF_NO_DOCKER } = await import("../memory/health.js");
   // Is Docker answering here? Asked once, in the bring-up — never before the
   // first frame — and shared by the companion's choice and the memory forward.
@@ -610,6 +610,7 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
             appRoot: sandboxRoot(),
             agentDir: nativeAgentDir(),
             configHome: companionConfigHome(),
+            stateDir: companionNativeDir(),
           }),
         onNative: () => {
           app.sidebar?.setHeader({ unsandboxed: true });

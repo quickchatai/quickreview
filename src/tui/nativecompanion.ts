@@ -24,6 +24,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { piCliPath } from "../picli.js";
 import {
+  companionSessionDir,
   CONTAINER,
   runCommand,
   SSH,
@@ -97,10 +98,18 @@ export function nativeAgentDir(env: NodeJS.ProcessEnv = process.env): string {
  * plus the three paths the image provides itself (the app root, the pi home
  * and its agent dir) and the config home the mounts sit inside. The ssh
  * mounts are left out: on the host, ssh is the host's own.
+ *
+ * The pi home is two things in the container, and they part on the host.
+ * Its login, settings and models are the user's own pi agent dir — one per
+ * login, the same for every install. Its conversation (`agent/sessions`) and
+ * the rollover's dated copies of it (`archive`) belong to this install, as
+ * the container's own pihome volume does: they live in `stateDir`, or the
+ * rollover, which carries "the newest .jsonl" forward, would hand one install
+ * another's conversation.
  */
 export function nativePathMap(
   lc: Pick<CompanionLifecycle, "mountSpec" | "cfg">,
-  host: { appRoot: string; agentDir: string; configHome: string },
+  host: { appRoot: string; agentDir: string; configHome: string; stateDir: string },
 ): Array<[string, string]> {
   const map = new Map<string, string>();
   const skip = new Set<string>([
@@ -119,6 +128,8 @@ export function nativePathMap(
   map.set(CONTAINER.app, host.appRoot);
   map.set(`${CONTAINER.piHome}/agent`, host.agentDir);
   map.set(CONTAINER.piHome, dirname(host.agentDir));
+  map.set(`${CONTAINER.piHome}/agent/sessions`, join(host.stateDir, "sessions"));
+  map.set(`${CONTAINER.piHome}/archive`, join(host.stateDir, "archive"));
   if (!map.has(CONTAINER.configHome)) map.set(CONTAINER.configHome, host.configHome);
   return [...map.entries()].sort((a, b) => b[0].length - a[0].length);
 }
@@ -249,6 +260,9 @@ export interface NativeCompanionDeps {
   agentDir: string;
   /** The install's config home (src/install.ts `configHome`). */
   configHome: string;
+  /** This install's own dir for the native companion's conversation and its
+   * archive (src/install.ts `companionNativeDir`) — see `nativePathMap`. */
+  stateDir: string;
   /** The pinned pi's CLI. Default: `piCliPath()`. */
   piBin?: () => string;
   /** Runs a binary; default `runCommand`. */
@@ -339,7 +353,7 @@ export class NativeCompanion {
       homes.configMirror,
       homes.state,
       homes.github,
-      join(this.deps.agentDir, "sessions", this.lc.cfg.session),
+      toHostPaths(companionSessionDir(this.lc.cfg.session), this.map),
     ];
     const ensureDirs =
       this.deps.ensureDirs ??
