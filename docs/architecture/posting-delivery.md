@@ -94,7 +94,8 @@ retries, its cause is classified once (`classifyGitHubFailure`):
   withdrawn, and the message names the next step.
 
 A gate that refuses `pr-unreadable` (guard 3 could not read the PR) on a keyed
-round is deferred the same way. Refusals that end the round's posting
+round is deferred the same way, with the wait GitHub asked for on that read
+(the refusal's `blockedBy`) kept on the job as `not_before`. Refusals that end the round's posting
 (`pr-merged`, `pr-closed`, `head-drift`) withdraw the queued job, so no
 orphaned pending job keeps the round's posting proof waiting. A 4xx rejection
 of the POST itself is a known outcome: the receipt and the job are taken back
@@ -117,6 +118,11 @@ marker at the expected head (`guard_marker_review` in `scripts/guards.sh`):
   a message telling the session to finish its round normally; a second run of
   the script sees `deferred` and exits 0 without a POST. `approve-pr.sh` also
   skips its trigger cleanup (dispatch already consumed both triggers).
+- **GitHub asked for a wait** with the failure (a rate limit, `Retry-After` on
+  a 5xx) — nothing is read during it: the POST is handed to the daemon
+  without the marker read, the wait kept on the job as `not_before`, and the
+  deferred retry reads the marker first once the wait is over (`handoff` in
+  `src/postops.ts`).
 
 The daemon's outbox runs a deferred job on its own, bounded schedule, never on
 the open-ended path above. The schedule is a state.db row
