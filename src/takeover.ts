@@ -327,8 +327,6 @@ export class TakeoverManager {
 
   private writeSpec(pr: number, session: string, plan: TakeoverPlan, commandId: string): string {
     const dir = join(this.deps.runDir, "takeover");
-    // The pane's pi runs as the tool uid and reaches its agent dir through here.
-    ensurePrivateDir(dir, { searchable: toolUidSplit() });
     const spec: TakeoverSpec = {
       v: 1,
       ...plan,
@@ -343,10 +341,7 @@ export class TakeoverManager {
       idle_ms: this.idleMs,
       tools: TAKEOVER_TOOLS,
     };
-    const file = join(dir, `${session}.${randomBytes(6).toString("hex")}.spec.json`);
-    mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(file, `${JSON.stringify(spec)}\n`, { mode: 0o600 });
-    return file;
+    return writePrivateSpec(dir, session, spec);
   }
 
   // ---- release ---------------------------------------------------------------
@@ -591,6 +586,17 @@ export function composeHostGates(
     }
     return null;
   };
+}
+
+/** Publish a pane's spec file: a private dir, a 0600 file with a random suffix.
+ * Shared by the takeover and the debug round (src/debuground.ts). */
+export function writePrivateSpec(dir: string, session: string, spec: unknown): string {
+  // The pane's pi runs as the tool uid and reaches its agent dir through here.
+  ensurePrivateDir(dir, { searchable: toolUidSplit() });
+  const file = join(dir, `${session}.${randomBytes(6).toString("hex")}.spec.json`);
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, `${JSON.stringify(spec)}\n`, { mode: 0o600 });
+  return file;
 }
 
 function refuse(reason: string): TakeoverResult {
