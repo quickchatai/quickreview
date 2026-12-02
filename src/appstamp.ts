@@ -26,6 +26,7 @@ export const BAKED_PATHS = [
   "seeds",
   "profiles",
   "docker/companion",
+  "docker/vm/tmux.conf",
   "config.example.toml",
 ] as const;
 

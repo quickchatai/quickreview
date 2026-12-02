@@ -99,30 +99,11 @@ fi
 
 # csi-u extended keys must be configured BEFORE the server starts, or modified
 # Enter (Shift/Alt/Ctrl) collapses to plain Enter before reaching pi and the
-# TUI's steer/queue keys die. Requires tmux ≥3.5 (built from source in the
-# image). Same three lines as the VM entrypoint — keep them in sync.
-cat > "$HOME/.tmux.conf" <<'TMUXCONF'
-# csi-u extended keys end-to-end — do not remove.
-set -g extended-keys on
-set -g extended-keys-format csi-u
-set -as terminal-features 'xterm*:extkeys'
-# Mouse wheel scrolls the pane HISTORY (tmux copy-mode), not pi's prompt list;
-# pi /copy propagates via OSC 52 through set-clipboard. Keep in sync with the
-# VM entrypoint template.
-set -g mouse on
-set -g set-clipboard on
-set -as terminal-features 'xterm*:clipboard'
-set -g history-limit 50000
-# Muted look — no bright greens anywhere.
-set -g status-style 'bg=colour235,fg=colour247'
-set -g status-left-style 'fg=colour250'
-set -g status-right-style 'fg=colour244'
-set -g window-status-current-style 'fg=colour252,bold'
-set -g message-style 'bg=colour235,fg=colour250'
-set -g mode-style 'bg=colour238,fg=colour252'
-set -g pane-border-style 'fg=colour238'
-set -g pane-active-border-style 'fg=colour245'
-TMUXCONF
+# TUI's steer/queue keys die. Requires tmux >=3.5 (built from source in the
+# image). One source with the VM entrypoint: docker/vm/tmux.conf, baked into
+# the image at /usr/local/lib/qcr/tmux.conf.
+[ -f /usr/local/lib/qcr/tmux.conf ] || { echo "!! /usr/local/lib/qcr/tmux.conf missing" >&2; exit 1; }
+cp /usr/local/lib/qcr/tmux.conf "$HOME/.tmux.conf"
 
 # Git identity. The companion commits its own work to the mounted
 # repo with a `[companion]` prefix, and git refuses to commit at all without an
