@@ -423,11 +423,14 @@ export class HeldWakeHandoff {
     const taken = this.out.get(id);
     if (!taken || taken.pr !== pr) throw new Error(`no wake delivery ${id} is out for #${pr}`);
     this.out.delete(id);
-    const acked = this.store.db.transaction((): boolean => {
-      if (!this.store.ackHeldWakeBatch(taken.ids, taken.token)) return false;
-      for (const fingerprint of taken.rechecks) this.store.markRecheckReceipt(pr, fingerprint);
-      return true;
-    })();
+    // Immediate: it reads the batch's ownership, then writes.
+    const acked = this.store.db
+      .transaction((): boolean => {
+        if (!this.store.ackHeldWakeBatch(taken.ids, taken.token)) return false;
+        for (const fingerprint of taken.rechecks) this.store.markRecheckReceipt(pr, fingerprint);
+        return true;
+      })
+      .immediate();
     if (!acked) {
       this.store.logEvent("wake_ack_lost", pr, { ids: taken.ids, via: "worker" });
       return;
