@@ -53,6 +53,8 @@ export class FakeGitHub {
   /** When set, a review POST carrying any inline comment answers 422 with
    * this validation message, as GitHub does for a line it cannot place. */
   rejectInlineComments: string | null = null;
+  /** When set, the reviews read (the marker read) answers with this status. */
+  failReviews: number | null = null;
   /** When set, the PR read answers with this status. */
   failPr: number | null = null;
   /** The failed PR read's `Retry-After`, in seconds. */
@@ -105,6 +107,8 @@ export class FakeGitHub {
         merged: this.pr.merged,
         labels: [],
       });
+    if (method === "GET" && this.failReviews !== null && /^\/pulls\/\d+\/reviews$/.test(path))
+      return new Response("reviews unavailable", { status: this.failReviews });
     if (method === "GET" && /^\/pulls\/\d+\/reviews$/.test(path))
       return json(this.reviews.slice((Number(u.searchParams.get("page")) - 1) * 100));
     if (method === "GET" && /\/check-runs$/.test(path)) {

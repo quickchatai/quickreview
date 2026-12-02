@@ -73,7 +73,7 @@ import {
   type PostingJournal,
   type ReviewEvent,
 } from "./posting-journal.js";
-import { postingMarker, roundPostingKey } from "./posting-receipt.js";
+import { postedEventOf, postingMarker, roundPostingKey } from "./posting-receipt.js";
 import {
   approvalActions,
   submitReview,
@@ -1023,23 +1023,31 @@ class PostOps {
       throw new IpcError("blocked", `${res.blocked}: nothing was posted`);
     }
     if (res.dryRunFile !== undefined) {
+      // The gate's record holds what would have been sent: guards 1 and 4
+      // may have softened the event asked for.
+      const recorded = actualEventOf(res.dryRunFile);
       if (ident) {
-        const actual = actualEventOf(res.dryRunFile) ?? event;
+        const actual = recorded ?? event;
         j.dryrun({ ...ident, intended: event, actual, payload: jobPayload });
       }
       this.audit(ctx, op, "dryrun", { event, head_sha: r.head });
+      const would = heldReview(event, recorded, "the dry-run record");
       return {
         status: "dryrun",
         dryrun_file: res.dryRunFile,
         lines: [
-          `dry-run: post ${event} review on #${ctx.pr} -> ${res.dryRunFile} — nothing was sent`,
+          `dry-run: post ${would.what} on #${ctx.pr} -> ${res.dryRunFile} — nothing was sent${would.note}`,
         ],
       };
     }
-    const response = res.response as { id?: number; html_url?: string } | undefined;
+    const response = res.response as
+      { id?: number; html_url?: string; state?: unknown } | undefined;
+    // What GitHub holds, from its answer: a guard may have softened the
+    // review on the gate. The receipt's confirmation reads the same answer.
+    let held = postedEventOf(response?.state);
     if (ident) {
       try {
-        j.confirm({ ...ident, intended: event, payload: jobPayload, response });
+        held = j.confirm({ ...ident, intended: event, payload: jobPayload, response });
       } catch (e) {
         // The review IS on GitHub. Leave the receipt `prepared`: the verdict
         // watcher and the outbox reconcile it from the marker.
@@ -1051,11 +1059,12 @@ class PostOps {
       }
     }
     this.audit(ctx, op, "posted", { event, head_sha: r.head });
+    const h = heldReview(event, held, "GitHub's answer");
     return {
       status: "posted",
       ...(response?.html_url ? { review_url: response.html_url } : {}),
       ...(typeof response?.id === "number" ? { review_id: response.id } : {}),
-      lines: [`POST /pulls/${ctx.pr}/reviews -> ${event} review posted on #${ctx.pr}`, ...notes],
+      lines: [`POST /pulls/${ctx.pr}/reviews -> ${h.what} posted on #${ctx.pr}${h.note}`, ...notes],
     };
   }
 
@@ -1124,18 +1133,27 @@ class PostOps {
         lines: [
           marker === "waiting"
             ? `posting deferred: ${why}, and GitHub asked for a wait of ${wait} before anything more is sent or read; whether the review landed is read after that wait.`
-            : `posting deferred: ${why} and the review is not on GitHub (marker read: ${marker}).`,
+            : marker === "unreadable"
+              ? // A read that failed proves nothing: the POST may have landed.
+                `posting deferred: ${why}, and whether the review landed is unknown: the read for its marker failed. The daemon reads for it again before any retry, so it is never posted twice.`
+              : `posting deferred: ${why} and the review is not on GitHub (marker read: ${marker}).`,
           "The daemon now owns its delivery: it retries this exact review through the gate on its schedule and confirms it from GitHub before every attempt.",
           "Do NOT post again for this round — finish the round normally (verdict file, ledger).",
         ],
       };
     }
-    j.confirm({ ...ident, intended: event, payload: jobPayload, response: marker });
+    const h = heldReview(
+      event,
+      j.confirm({ ...ident, intended: event, payload: jobPayload, response: marker }),
+      "GitHub's answer",
+    );
     this.audit(ctx, "post", "posted-from-marker", { event, head_sha: ident.head });
     return {
       status: "posted",
       review_id: marker.id,
-      lines: [`${why}, but the review landed (marker found) — receipt confirmed from GitHub`],
+      lines: [
+        `${why}, but the review landed (marker found) — receipt confirmed from GitHub: GitHub holds a ${h.what}${h.note}`,
+      ],
     };
   }
 
@@ -1405,6 +1423,25 @@ function alreadyConfirmed(key: string): PostOutcome {
     status: "already_confirmed",
     lines: [`posting receipt already recorded for ${key} — skipping duplicate`],
   };
+}
+
+/** "<event> review" as `source` holds it, and a note when that is not the
+ * event asked for, for a line the session reads as
+ * what is on the PR: the event confirmed, never the one asked for when the
+ * two differ (guards 1 and 4 soften to a COMMENT), and unknown when `source`
+ * does not say. */
+function heldReview(
+  asked: ReviewEvent,
+  held: ReviewEvent | undefined,
+  source: string,
+): { what: string; note: string } {
+  if (held === asked) return { what: `${held} review`, note: "" };
+  if (held === undefined)
+    return {
+      what: "review",
+      note: ` (${asked} was asked for; ${source} does not say which event it holds)`,
+    };
+  return { what: `${held} review`, note: ` (${asked} was asked for)` };
 }
 
 /** The event the gate's dry-run record carries (guards 1 and 4 may have

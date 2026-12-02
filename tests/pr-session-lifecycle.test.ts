@@ -11,6 +11,7 @@ import type { OvSessionLifecycle } from "../src/memory/ovsession.js";
 import { PrSessionLifecycle, type PrSessionHost } from "../src/pr-session-lifecycle.js";
 import { StateStore } from "../src/state.js";
 import type { WorktreeManager } from "../src/worktrees.js";
+import type { RoundOrder } from "@quickchatai/pi-quickreview/src/types.js";
 import { trackPr } from "./helpers/session-hooks-host.js";
 
 const PR = 7;
@@ -126,6 +127,57 @@ describe("PrSessionLifecycle birth", () => {
     l.setBeforeBirth(async () => void calls.push("restore"));
     await l.ensureSession(PR, "t", "wt");
     expect(calls[0]).toBe("restore");
+  });
+});
+
+describe("PrSessionLifecycle round worktree", () => {
+  const ORDERED = "a".repeat(40);
+  const LAGGING = "b".repeat(40);
+  const NEWER = "c".repeat(40);
+  /** A clone that lacks the order's commit until a fetch, and whose pull
+   * ref the fetch lands on `fetched`. */
+  function fetchingClone(fetched: string, fetchBrings: boolean) {
+    let has = false;
+    const wt = {
+      hasCommit: async (sha: string) => sha === ORDERED && has,
+      checkoutAt: async (pr: number, sha: string) => {
+        calls.push(`checkoutAt ${pr} ${sha}`);
+        return "wt";
+      },
+      ensureWorktree: async (pr: number, opts: { baseRef?: string; expectedHead?: string }) => {
+        calls.push(`ensureWorktree ${pr} ${opts.expectedHead ?? "-"}`);
+        has = fetchBrings;
+        return { path: "wt", head_sha: fetched, base_ref: "main", base_sha: "", merge_base: "" };
+      },
+    } as unknown as WorktreeManager;
+    return new PrSessionLifecycle({
+      cfg: { pi: { session_dir: "state/pi-sessions" }, github: {} } as unknown as Config,
+      root,
+      worktrees: wt,
+      host,
+      commandStore: store,
+    });
+  }
+  const order = { pr: PR, head_sha: ORDERED, base_ref: "main" } as RoundOrder;
+
+  // The worker is handed the worktree as the order's commit: a fetch that
+  // lands elsewhere is never handed off as it.
+  // MUTATION: call ensureWorktree without `expectedHead` and return — this fails.
+  it("a fetched worktree is checked out at the order's commit, the pull ref's answer corrected", async () => {
+    await fetchingClone(NEWER, true).prepareRoundWorktree(order);
+    expect(calls).toEqual([`ensureWorktree ${PR} ${ORDERED}`, `checkoutAt ${PR} ${ORDERED}`]);
+  });
+
+  // MUTATION: drop the head check after ensureWorktree in prepareRoundWorktree — this fails.
+  it("refuses the handoff when the fetch cannot bring the order's commit", async () => {
+    await expect(fetchingClone(LAGGING, false).prepareRoundWorktree(order)).rejects.toThrow(
+      /not the order's/,
+    );
+  });
+
+  it("a fetch that lands on the order's commit needs nothing more", async () => {
+    await fetchingClone(ORDERED, true).prepareRoundWorktree(order);
+    expect(calls).toEqual([`ensureWorktree ${PR} ${ORDERED}`]);
   });
 });
 

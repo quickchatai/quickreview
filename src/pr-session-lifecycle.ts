@@ -168,14 +168,29 @@ export class PrSessionLifecycle {
    * The worktree a round is dispatched into. When the order's head commit is
    * already in the clone — the common case, the prepare hook fetched it for
    * the context pack — it is checked out in place; only when the sha is not
-   * in the clone at all (no prepare hook ran) do we fetch.
+   * in the clone at all (no prepare hook ran) do we fetch. Either way the
+   * worker is handed the order's commit: a pull ref the fetch lands
+   * elsewhere (lagging, or moved on since the order was made) is corrected
+   * to it, and a fetch that cannot bring it refuses the handoff.
    */
   async prepareRoundWorktree(order: RoundOrder): Promise<void> {
-    if (order.head_sha && (await this.worktrees.hasCommit(order.head_sha))) {
-      await this.worktrees.checkoutAt(order.pr, order.head_sha);
-    } else {
-      await this.worktrees.ensureWorktree(order.pr, { baseRef: order.base_ref });
+    const want = order.head_sha;
+    if (want && (await this.worktrees.hasCommit(want))) {
+      await this.worktrees.checkoutAt(order.pr, want);
+      return;
     }
+    const facts = await this.worktrees.ensureWorktree(order.pr, {
+      baseRef: order.base_ref,
+      ...(want ? { expectedHead: want } : {}),
+    });
+    if (!want || facts.head_sha.toLowerCase() === want.toLowerCase()) return;
+    if (await this.worktrees.hasCommit(want)) {
+      await this.worktrees.checkoutAt(order.pr, want);
+      return;
+    }
+    throw new Error(
+      `#${order.pr}: the fetched worktree is at ${facts.head_sha.slice(0, 7)}, not the order's ${want.slice(0, 7)}, which the clone cannot fetch — round not handed off`,
+    );
   }
 
   /** The PR's worktree path, as it stands on disk (no fetch, no reset). */

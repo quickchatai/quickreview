@@ -50,7 +50,7 @@ const order: RoundOrder = {
   base_sha: "base123",
   merge_base: "base123",
   migration_gate: false,
-  head_sha: "abc123",
+  head_sha: "abc1234",
   worktree: "wt/pr-42",
   settled_digest: "",
   issued_at: "2026-08-13T10:00:00Z",
