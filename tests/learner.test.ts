@@ -51,7 +51,7 @@ import {
   renderPacketMarkdown,
 } from "../src/learner/packet.js";
 import { validateReceipt } from "../src/learner/receipt.js";
-import { renderLessonHeader, validateLessonFields } from "../src/memory/lessons.js";
+import { LEGACY_TYPES, renderLessonHeader, validateLessonFields } from "../src/memory/lessons.js";
 import { pendingMemoryStatus } from "../src/memory/health.js";
 import { OutcomeCapture } from "../src/outcomes.js";
 import { StateStore, type RoundFindingInput } from "../src/state.js";
@@ -2991,4 +2991,82 @@ it("datesBetween enumerates every date of a range longer than 400 days", () => {
   expect(dates).toHaveLength(640);
   expect(dates[0]).toBe("2025-01-01");
   expect(dates[dates.length - 1]).toBe("2026-10-02");
+});
+
+// ---- self-improve batch oct-p110 ------------------------------------------------
+describe("learner: rebuild, diagnostics and shared spellings", () => {
+  async function seededOffer() {
+    const h = harness();
+    h.pr(50);
+    for (let i = 0; i < 2; i++)
+      h.store.recordFeedbackSignal({
+        kind: "feedback_comment",
+        pr: 50,
+        comment_id: 5000 + i,
+        scope: "issue_comment",
+        author: "pmercier",
+        body: `[feedback] point ${i}`,
+        day: "2026-10-07",
+      });
+    await h.learner.mine();
+    return h;
+  }
+
+  // MUTATION: make `offeredIds` in `buildPacket` (src/learner/learner.ts) just
+  // `offered.map((c) => c.id)` — the delayed receipt below is refused.
+  it("a same-day rebuild keeps who the earlier build offered, so a delayed receipt still lands", async () => {
+    const h = await seededOffer();
+    await h.learner.buildPacket("2026-10-07");
+    h.learner.eodFired("2026-10-07");
+    // Settled elsewhere between the two builds (memory showed its lesson).
+    h.store.db.prepare("UPDATE lesson_candidates SET status = 'withdrawn' WHERE id = 1").run();
+    const rebuilt = await h.learner.buildPacket("2026-10-07");
+    expect(rebuilt.clusters.flatMap((c) => c.candidates).map((c) => c.id)).toEqual([2]);
+    const r = h.learner.applyReceipt({
+      day: "2026-10-07",
+      decisions: [{ candidates: [1, 2], decision: "declined", reason: "noise" }],
+    });
+    expect(r.ok).toBe(true);
+    expect(h.learner.candidate(1)!.status).toBe("withdrawn");
+    expect(h.learner.candidate(2)!.status).toBe("declined");
+  });
+
+  it("the missing-curation alert points at the companion, not the retired overseer", async () => {
+    const h = await seededOffer();
+    await h.learner.buildPacket("2026-10-07");
+    h.learner.eodFired("2026-10-07");
+    h.addMinutes(24 * 60);
+    await h.learner.tick();
+    const w = h.wakes.find((x) => x.kind === LEARNER_WAKE.missing);
+    expect(w?.message).toContain("Check the companion session");
+    expect(w?.message).not.toContain("overseer");
+  });
+
+  it("an unreadable recheck findings record is said so, not read as no findings", async () => {
+    const h = harness();
+    h.store.db.exec("DROP TABLE round_findings");
+    h.verdict(36, "APPROVE");
+    h.addMinutes(1);
+    h.store.logEvent("recheck_request_changes", 36, {
+      file: "x.json",
+      head_sha: "c".repeat(40),
+      reason: "r",
+    });
+    await h.learner.mine();
+    expect(h.learner.allCandidates()[0]!.summary).toContain("findings record could not be read");
+  });
+
+  it("an unreadable digest names the file and cause in the mine's errors", async () => {
+    const h = harness();
+    mkdirSync(join(h.root, "digest", "2026-09-12.md"), { recursive: true });
+    const r = await h.learner.mine();
+    expect(r.errors.join("\n")).toMatch(/digest backfill unreadable 2026-09-12: .*EISDIR/);
+  });
+
+  it("digest type words take their polarity from the lesson reader's own spellings", () => {
+    for (const [type, kind] of Object.entries(LEGACY_TYPES))
+      expect(digestBulletClass(`${type} pass-baseline: x`).polarity).toBe(
+        kind === "look-for" || kind === "dont-raise" ? kind : "either",
+      );
+  });
 });
