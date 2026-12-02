@@ -65,6 +65,7 @@ import {
   ingressChoiceOf,
   userAuthRecorded,
   type IngressChoice,
+  trimmedString,
 } from "../choices.js";
 import {
   readTextOrNull,
@@ -398,8 +399,7 @@ function oneLine(v: string): string | null {
 const OPERATOR_HOSTNAME_INGRESS = new Set<IngressChoice>(["named"]);
 
 function str(choices: Readonly<Record<string, unknown>>, key: string): string {
-  const v = choices[key];
-  return typeof v === "string" ? v.trim() : "";
+  return trimmedString(choices[key]);
 }
 
 export const QUESTIONS: readonly Question[] = [
