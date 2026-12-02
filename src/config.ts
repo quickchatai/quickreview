@@ -1749,6 +1749,25 @@ export const DEFAULT_ROUND_FINALIZE_GRACE_MIN = 5;
 export const DEFAULT_ROUND_POSTED_TAIL_GRACE_MIN = 15;
 /** `[daemon] follow_up_sweep_extra_min`'s default. */
 export const DEFAULT_FOLLOW_UP_SWEEP_EXTRA_MIN = 20;
+/** `[daemon] poll_interval_s` when it is unset or unusable: the shipped value. */
+export const DEFAULT_POLL_INTERVAL_S = 300;
+/** `[daemon] poll_interval_s`, in seconds: at least a second between
+ * reconcile ticks, and at most a day — inside the timer's 24.8-day ceiling,
+ * past which an interval fires at once. */
+export const POLL_INTERVAL_BOUNDS_S = { min: 1, max: 86_400 } as const;
+/** The reconcile poll's cadence as the daemon runs it, read where it is
+ * consumed. `setInterval` reads a delay of 0, a negative, NaN or one past its
+ * ceiling as one millisecond, so a `poll_interval_s = 0` ran a pass about
+ * every millisecond and logged every tick that found one running. Zero,
+ * negative, missing or not a finite number is the default; the rest is
+ * clamped to `POLL_INTERVAL_BOUNDS_S`. The parser keeps whatever a config
+ * sets, so no config that parsed before is refused now. */
+export function pollIntervalS(daemon: Pick<Config["daemon"], "poll_interval_s">): number {
+  const v: unknown = daemon.poll_interval_s;
+  if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) return DEFAULT_POLL_INTERVAL_S;
+  return Math.max(POLL_INTERVAL_BOUNDS_S.min, Math.min(POLL_INTERVAL_BOUNDS_S.max, v));
+}
+
 /** The round stage bounds in minutes, each with its code default: the one
  * resolution status publication and the stage supervisor both use. */
 export function resolveRoundStageBounds(daemon: Config["daemon"]): {
