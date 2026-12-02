@@ -1,6 +1,22 @@
+import { existsSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import type { CheckResult, StepContext } from "../engine.js";
 import type { IngressOption } from "./ingress.js";
+import { writeAtomic } from "./compose.js";
 import { stackTransportFor, type TransportOptions } from "./transport.js";
+
+function restartOwedMarker(ctx: StepContext, stepId: string): string {
+  return join(ctx.adapters.paths.stateDir, "onboarding", `${stepId}.config-delivery-owed`);
+}
+
+/** Record, BEFORE the config edit reaches disk, that its delivery is owed.
+ * Step data is saved only when a run returns, so a run interrupted between the
+ * write and the restart would otherwise forget the obligation and the retry
+ * (whose edit is then a no-op) would report success without delivering it. The
+ * marker survives until `deliverConfigChange` completes the delivery. */
+export function markConfigDeliveryOwed(ctx: StepContext, stepId: string): void {
+  writeAtomic(restartOwedMarker(ctx, stepId), `${ctx.adapters.clock().toISOString()}\n`);
+}
 
 /** Deliver a config edit through the existing topology transport; failures
  * keep the caller's persisted restart obligation outstanding. */
@@ -10,7 +26,8 @@ export async function deliverConfigChange(
   owed: boolean,
   stepId: string,
 ): Promise<{ restartOwed: boolean; checks: CheckResult[] }> {
-  if (!owed) return { restartOwed: false, checks: [] };
+  const marker = restartOwedMarker(ctx, stepId);
+  if (!owed && !existsSync(marker)) return { restartOwed: false, checks: [] };
   const retry = `run the ${stepId} step again`;
   try {
     const transport = stackTransportFor(ctx, options);
@@ -30,6 +47,7 @@ export async function deliverConfigChange(
       (line) => ctx.adapters.log?.(line),
       state.state === "running",
     );
+    if (restarted.ok) rmSync(marker, { force: true });
     return { restartOwed: !restarted.ok, checks: [restarted] };
   } catch (err) {
     return {

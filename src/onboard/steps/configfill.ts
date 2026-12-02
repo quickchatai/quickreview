@@ -76,7 +76,7 @@ import {
   type StepContext,
   type StepReport,
 } from "../engine.js";
-import { deliverConfigChange, configDeliveryChecks } from "./configdelivery.js";
+import { deliverConfigChange, configDeliveryChecks, markConfigDeliveryOwed } from "./configdelivery.js";
 import type { TransportOptions } from "./transport.js";
 import { vmDeployNames, vmDeployNamesOf, type VmDeployNames } from "./inventory.js";
 import { BARE_HOSTNAME_RE, CONTAINER_STATE_DIR, readTomlKey, secretsDirFor } from "./ingress.js";
@@ -959,7 +959,12 @@ export const DEFAULT_SECRETS_DIR = "";
 /** The secret files `deploy/collect-secrets.sh` requires, by deployment shape.
  * Read from ITS artefacts (the `deploy_shape` marker it writes) so this step
  * reports the same required set without duplicating the wizard's validators. */
-export const REQUIRED_SECRETS: readonly string[] = ["app_id", "app.pem", "webhook_secret"];
+export const APP_SECRET_FILES = {
+  appId: "app_id",
+  pem: "app.pem",
+  webhookSecret: "webhook_secret",
+} as const;
+export const REQUIRED_SECRETS: readonly string[] = Object.values(APP_SECRET_FILES);
 /** The own-account route's one secret: the person's token, written by
  * `qcr github-token sync` (the github_account step runs it). */
 export const USER_ROUTE_SECRETS: readonly string[] = ["github_token"];
@@ -1437,7 +1442,10 @@ export function configFillStep(opts: { transport?: TransportOptions } = {}): Onb
         };
       }
 
-      if (rendered !== source) writeAtomic(configPath, rendered);
+      if (rendered !== source) {
+        if (existing !== null) markConfigDeliveryOwed(ctx, CONFIG_FILL_STEP_ID);
+        writeAtomic(configPath, rendered);
+      }
       const delivery = await deliverConfigChange(
         ctx,
         opts.transport,

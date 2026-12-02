@@ -50,7 +50,7 @@ import type { Socket } from "node:net";
 import { mintAppJwt } from "@quickchatai/pi-quickreview/src/githubAuth.js";
 import { sandboxRoot as appRoot } from "../../config.js";
 import { CHOICE_KEYS, REPO_SLUG_RE, botLoginFor, userAuthRecorded } from "../choices.js";
-import { CONFIG_FILL_STEP_ID } from "./configfill.js";
+import { APP_SECRET_FILES, CONFIG_FILL_STEP_ID } from "./configfill.js";
 import { readTomlKey, secretsDirFor } from "./ingress.js";
 import {
   sandboxRoot,
@@ -93,11 +93,7 @@ export const INSTALLATION_ID_CHOICE_KEY = CHOICE_KEYS.installationId;
 export const APP_HTML_URL_CHOICE_KEY = CHOICE_KEYS.appHtmlUrl;
 
 /** Secrets-dir file names — the SAME three deploy/collect-secrets.sh writes. */
-export const SECRET_FILES = {
-  appId: "app_id",
-  pem: "app.pem",
-  webhookSecret: "webhook_secret",
-} as const;
+export const SECRET_FILES = APP_SECRET_FILES;
 
 /** config.example.toml's label defaults; a recorded choice overrides them. */
 export const DEFAULT_LABELS = {
