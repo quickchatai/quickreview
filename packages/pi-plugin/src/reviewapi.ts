@@ -138,7 +138,13 @@ import { computeSecurityFacts, SECURITY_TRIGGER_CHECKS, type SecurityFact } from
 import { localGitFactsIo, workTreeFactsIo } from "./secfactsgit.js";
 import { SECURITY_FAMILY } from "./passes.js";
 import { lensEnabled } from "./lenstuning.js";
-import { fetchBotFindings, skipPosted, type PostedFinding } from "./reviewbotfindings.js";
+import { recordEntries } from "./findingkey.js";
+import {
+  fetchBotFindings,
+  rawWithout,
+  skipPosted,
+  type PostedFinding,
+} from "./reviewbotfindings.js";
 import { computeDelta, deltaEnabled, renderDeltaRound, type DeltaFound } from "./reviewdelta.js";
 import { reviewVersionFor } from "./contract.js";
 import { ecosystemFor } from "./ecosystem.js";
@@ -492,26 +498,14 @@ function modelLines(routed: ReviewRouted): string[] {
   return [...head, ...(routed.notes ?? [])].map((l) => `  ${l}`);
 }
 
-/** An unfinished review's raw record, less the findings the bot already posted. */
-function rawWithout(record: unknown, posted: readonly PostedFinding[]): unknown {
-  const list = (record as { findings?: unknown } | null | undefined)?.findings;
-  if (posted.length === 0 || !Array.isArray(list)) return record;
-  const str = (v: unknown): string | null => (typeof v === "string" && v.trim() ? v.trim() : null);
-  const kept = skipPosted(
-    list.map((e: unknown) => {
-      // a malformed entry (null, a bare string) is kept as it is, as the other readers keep it
-      const o = typeof e === "object" && e !== null ? (e as Record<string, unknown>) : {};
-      return {
-        e,
-        key: str(o["id"]) ?? str(o["key"]),
-        path: str(o["path"]),
-        title: str(o["title"]),
-        line: typeof o["line"] === "number" ? o["line"] : null,
-      };
-    }),
-    posted,
-  ).fresh.map((x) => x.e);
-  return { ...(record as object), findings: kept };
+/** Whether a findings record has the entry list every reader needs. */
+function hasFindingEntries(record: unknown): boolean {
+  return (
+    typeof record === "object" &&
+    record !== null &&
+    !Array.isArray(record) &&
+    recordEntries(record as Record<string, unknown>) !== null
+  );
 }
 
 /** A finding an earlier review raised that no review has resolved. */
@@ -1099,18 +1093,24 @@ async function runPipeline(
   };
   let planned: ReturnType<typeof planRound>;
   try {
-    // a diff has no checkout to plan over: a scratch tree built the way the
-    // review tree is (HEAD plus the diff) stands in, so the plan the person
-    // authorizes is the one the run executes. Its warning is the run tree's.
-    let planTree = gitDir;
-    if (kind === "diff") {
-      mkdirSync(runDir, { recursive: true });
-      planTree = mkdtempSync(join(runDir, "plan-"));
-      const scratch = planTree;
-      cleanups.push(() => rmSync(scratch, { recursive: true, force: true }));
-      addDiffTree(repoDir, scratch, t);
-    }
-    planned = planRound(planTree);
+    // The plan is read off a scratch tree built the way the run's review tree
+    // is (a diff: HEAD plus the diff; any other target: its head, with the
+    // uncommitted edits on top), never off the checkout the person stands in:
+    // that one may be on another branch or carry other edits, and the plan the
+    // person authorizes is the one the run executes.
+    mkdirSync(runDir, { recursive: true });
+    const planTree = mkdtempSync(join(runDir, "plan-"));
+    cleanups.push(() => rmSync(planTree, { recursive: true, force: true }));
+    const planSignal = io.signal ? { signal: io.signal } : {};
+    let planTarget = roundTarget;
+    if (kind === "diff") addDiffTree(repoDir, planTree, t);
+    else if (kind === "uncommitted" || t.uncommitted !== undefined)
+      planTarget = {
+        ...roundTarget,
+        headSha: await addUncommittedTree(gitDir, planTree, t, planSignal),
+      };
+    else await addReviewTree(gitDir, planTree, t.headSha, planSignal);
+    planned = planRound(planTree, undefined, planTarget);
   } catch (err) {
     return refuse(1, [`the review plan could not be built: ${String(err).slice(0, 300)}`]);
   }
@@ -1463,6 +1463,7 @@ async function runPipeline(
         repo: prInfo.repo,
         number: prInfo.number,
         token: prInfo.token,
+        botLogin: opts.config.github.bot_login,
         ...(gh?.fetchFn ? { fetchFn: gh.fetchFn } : {}),
         ...(gh?.apiBase ? { apiBase: gh.apiBase } : {}),
         ...(io.signal ? { signal: io.signal } : {}),
@@ -1573,8 +1574,10 @@ async function runPipeline(
   // A session that hit its deadline before writing its outcome never finished,
   // whatever findings it had written by then.
   const timedOutShort = shot.piRun.timedOut && shot.outcome === undefined;
-  const finished =
-    !shot.capped && shot.error === undefined && shot.findings !== undefined && !timedOutShort;
+  // A record with no findings array is no record of a review: it never counts
+  // as a finished review with nothing to say.
+  const recordUsable = shot.findings !== undefined && hasFindingEntries(shot.findings);
+  const finished = !shot.capped && shot.error === undefined && recordUsable && !timedOutShort;
   const round: ReviewRound = {
     round_no: roundNo,
     head_sha: t.headSha,
@@ -1653,12 +1656,14 @@ async function runPipeline(
       ),
     );
   }
-  if (shot.error !== undefined || shot.findings === undefined || timedOutShort) {
+  if (shot.error !== undefined || !recordUsable || timedOutShort) {
     const why =
       shot.error ??
       (shot.findings === undefined
         ? "the review wrote no findings record"
-        : "the review timed out before it finished");
+        : !recordUsable
+          ? "the review's findings record has no findings list"
+          : "the review timed out before it finished");
     return finish(1, `\nThe review did not finish: ${why}\nFiles: ${outDir}`, {
       ok: false,
       partial: false,
