@@ -711,7 +711,7 @@ export function metricsCards(
     },
     {
       title: "SPEND BY LENS",
-      subtitle: "usd per lens",
+      subtitle: "usd attributed per lens · rounds overlap, so lenses do not sum to spend",
       accent: ACCENTS.blue,
       body: (w) => barsFromRecord(win.spend.by_lens, w, ACCENTS.blue, usd),
     },

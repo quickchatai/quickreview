@@ -10,7 +10,7 @@
 import type { WhyPayload } from "../cli.js";
 import type { TuiConfig } from "../config.js";
 import type { AlertBadge } from "./alerts.js";
-import type { MessageOutcome } from "./msg.js";
+import { prOfSession, type MessageOutcome } from "./msg.js";
 import {
   boardBarHeight,
   boardKeys,
@@ -1041,7 +1041,7 @@ export class App {
   openMessageBox(session: string): void {
     this.msgSession = session;
     this.inputSubmit = undefined;
-    const pr = /^pr-(\d+)$/.exec(session)?.[1];
+    const pr = prOfSession(session);
     this.view.inputBox = {
       target: pr ? `#${pr} (a message to its session)` : session,
       text: this.msgDraft?.session === session ? this.msgDraft.text : "",
