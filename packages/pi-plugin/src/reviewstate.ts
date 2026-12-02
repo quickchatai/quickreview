@@ -296,9 +296,9 @@ export function recordRound(
       open !== null &&
       open.findings.some(
         (p) =>
-          // A key is a round-local handle: it names the same finding only on
-          // the same file.
-          (p.finding_key === e.key && p.path === e.path) ||
+          // A key is a round-local handle and `open` holds only earlier
+          // rounds, so a key never names the same finding across them: a
+          // repeat is a re-raise, the same title, or the same line and lens.
           (e.raised_in_round !== null && e.raised_in_round < round.round_no) ||
           (p.path !== null &&
             p.path === e.path &&
