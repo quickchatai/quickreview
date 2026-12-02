@@ -32,7 +32,8 @@
 // irreversible.
 //
 // The step is deliberately self-contained: it owns the `[ingress]` section of
-// config.toml, the project `.env`'s COMPOSE_PROFILES line, and nothing else.
+// config.toml, the project `.env`'s COMPOSE_PROFILES line, `[server] hostname`
+// (written for the named/ngrok shapes) and the `QCR_NGROK_DOMAIN` env entry.
 import type { StreamRunner } from "./compose.js";
 import { splitTail, tomlValueAt } from "../toml.js";
 import { parse as parseToml } from "smol-toml";
