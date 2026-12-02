@@ -26,6 +26,7 @@ import {
   type FetchLike,
   type SupervisedChild,
 } from "../src/openviking/index.js";
+import { foldChildLines, terminateChild } from "../src/openviking/supervisor.js";
 import { StateStore, buildStatusSnapshot } from "../src/state.js";
 import { HEAVY_TIMEOUT_MS } from "./helpers/suite-timeouts.js";
 
@@ -1036,5 +1037,31 @@ describe("status.json openviking block", () => {
     } finally {
       store.close();
     }
+  });
+});
+
+describe("supervised child output and termination edges", () => {
+  // MUTATION: drop the "end" handler in foldChildLines — the last line of a
+  // dying child (no newline) is lost and this fails. (7527d23eb93d)
+  it("says a final line with no newline when the stream ends", () => {
+    const child = new FakeChild(1);
+    const lines: string[] = [];
+    foldChildLines(child, (l) => lines.push(l));
+    child.say("stderr", "Traceback: boom");
+    expect(lines).toEqual([]);
+    (child.stderr as unknown as EventEmitter).emit("end");
+    expect(lines).toEqual(["Traceback: boom"]);
+  });
+
+  // MUTATION: ignore kill()'s return value in terminateChild — this waits for
+  // the grace timer and fails. (ab2704f52275)
+  it("resolves at once when SIGTERM could not be sent", async () => {
+    const child = new FakeChild(1);
+    child.kill = () => false;
+    let cancelled = false;
+    await terminateChild(child, () => () => {
+      cancelled = true;
+    });
+    expect(cancelled).toBe(true);
   });
 });

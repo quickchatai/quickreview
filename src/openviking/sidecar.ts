@@ -21,7 +21,7 @@ import { join } from "node:path";
 import type { OpenVikingConfig } from "../config.js";
 import { EMBEDDER_GATE_MAX_WAIT_MS, LocalEmbedderSupervisor } from "./embedder.js";
 import { ReembedDriver, writeReembedStatus, type ReembedDriverDeps } from "./reembed.js";
-import { OpenVikingSupervisor, type Schedule, type SupervisorDeps } from "./supervisor.js";
+import { OpenVikingSupervisor, defaultSchedule, type Schedule, type SupervisorDeps } from "./supervisor.js";
 import type { OpenVikingStatus } from "./types.js";
 
 /** What the daemon's `remote` config names, seen from the sidecar's own side:
@@ -51,12 +51,6 @@ export interface SidecarDeps {
    * in the directory the two share). Absent: nothing is published. */
   reembedStatusPath?: string;
 }
-
-const defaultSchedule: Schedule = (fn, ms) => {
-  const t = setTimeout(fn, ms);
-  t.unref?.();
-  return () => clearTimeout(t);
-};
 
 export interface Sidecar {
   status(): OpenVikingStatus;
