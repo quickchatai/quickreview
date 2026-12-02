@@ -42,7 +42,8 @@ import {
   profileApply,
   readRecord,
   recoverProfileWrite,
-  type ApplyResult,
+  recoverProfileWrite,
+  styleGuideInput,
   type TuningDeps,
 } from "./tuning.js";
 
@@ -183,7 +184,7 @@ export function retune(deps: RetuneDeps, input: RetuneInput): RetuneResult | Ref
   if (!pr.ok) return pr;
   const em = parseEmphasis(input.emphasis);
   if (!em.ok) return em;
-  const guide = input.drop_style_guide === true ? null : input.style_guide;
+  const guide = styleGuideInput(input);
 
   // What would actually move — each a change that needs a reason.
   const changes: Array<Omit<RetuneChange, "why" | "effects"> & { key: string }> = [];
