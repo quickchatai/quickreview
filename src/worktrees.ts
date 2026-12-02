@@ -1153,7 +1153,10 @@ export class WorktreeManager {
         }
       }
       return scan;
-    } catch {
+    } catch (err) {
+      // Null still means "unavailable", but a broken git read is told apart
+      // from missing history in the log.
+      console.warn(`post-merge scan failed: ${err instanceof Error ? err.message : String(err)}`);
       return null;
     }
   }
