@@ -266,6 +266,47 @@ describe("the native spawn loads the container's guards", () => {
     await nc.gracefulStop();
     expect(calls).toEqual([["tmux", ["-L", NATIVE_TMUX_LABEL, "kill-session", "-t", CFG.session]]]);
   });
+
+  // The container companion's rule (CompanionLifecycle.leaveClients): a
+  // second TUI on the same native session keeps it. MUTATION: kill the
+  // session unconditionally — red.
+  it("quitting one of two native TUIs leaves the session to the other", async () => {
+    const files = new Map<string, string>();
+    const fs: CompanionFs = {
+      ...NO_FS,
+      list: (dir) =>
+        [...files.keys()]
+          .filter((p) => p.startsWith(`${dir}/`))
+          .map((p) => p.slice(dir.length + 1)),
+      write: (p, text) => void files.set(p, text),
+      remove: (p) => void files.delete(p),
+    };
+    const alive = new Set([101, 102]);
+    const twin = (pid: number) => {
+      const lc = new CompanionLifecycle(CFG, noDocker, { HOME: "/host/home" }, () => {}, fs);
+      lc.pid = pid;
+      lc.isAlive = (p) => alive.has(p);
+      const { run, calls } = fakeRun();
+      const nc = new NativeCompanion(lc, {
+        appRoot: APP,
+        agentDir: AGENT,
+        configHome: CONFIG_HOME,
+        run,
+        ensureDirs: () => {},
+        exists: () => false,
+      });
+      return { nc, calls };
+    };
+    const a = twin(101);
+    const b = twin(102);
+    await a.nc.ensureUp();
+    await b.nc.ensureUp();
+    await a.nc.gracefulStop();
+    alive.delete(101);
+    expect(a.calls.some(([, argv]) => argv.includes("kill-session"))).toBe(false);
+    await b.nc.gracefulStop();
+    expect(b.calls.some(([, argv]) => argv.includes("kill-session"))).toBe(true);
+  });
 });
 
 describe("the native runner", () => {

@@ -409,11 +409,17 @@ pure argv construction, one injectable `DockerRunner`, and no kill path except
 an explicit `qcr companion down`.
 
 **Lifecycle.** `qcr tui` start → adopt a running container, else `docker
-start`, else `docker run`. Quit → `docker stop`; the conversation, the OAuth
-tokens and the pi home live on the `pihome` named volume, so the next start is
-a resume. A TUI crash leaves the container running and the next start adopts
-it. A second concurrent TUI attaches to the same container — `ensureUp()` and
-`spawnPi()` are both idempotent. `src/cli.ts` `cmdCompanion` exposes
+start`, else `docker run`. Quit → `docker stop` once no other TUI on this host
+holds a client lease (`joinClients`/`leaveClients`, one file per process under
+the operator state home), so the first of two TUIs to quit leaves the
+companion to the other; `qcr companion down` stops it regardless. The
+conversation, the OAuth tokens and the pi home live on the `pihome` named
+volume, and pi is started with `--continue`, so the next start is a resume —
+except while the rollover's day-open is still waiting in the inject dir, which
+starts the day's fresh conversation. A TUI crash leaves the container running
+and the next start adopts it. A second concurrent TUI attaches to the same
+container — `ensureUp()` and `spawnPi()` are both idempotent, and a cold start
+that loses the container name to another start adopts the winner. `src/cli.ts` `cmdCompanion` exposes
 `up|down|status|rebuild|plan`; `rebuild` exists because the image is otherwise
 built only when missing, so a Dockerfile, entrypoint, extension or prompt change
 would never reach a machine that already has one (the companion runs the

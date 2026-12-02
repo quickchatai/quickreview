@@ -54,6 +54,7 @@ import { lensRunConfigFromEnv } from "@quickchatai/pi-quickreview/extensions/len
 import type { PiHost } from "@quickchatai/pi-quickreview/src/engine/pisdk.js";
 import { RETIRED_FILE_ENV } from "../extensions/vendor/openviking-pi/qcr-recall.js";
 import { dayOpenFileName } from "../src/tui/rollover.js";
+import { companionDown } from "../src/cli.js";
 import { HEAVY_TIMEOUT_MS } from "./helpers/suite-timeouts.js";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -122,9 +123,17 @@ const inspect = (running: boolean | "absent") => (argv: string[]) =>
 const okFor = (verb: string) => (argv: string[]) => (argv[0] === verb ? OK : undefined);
 const noDirs = (): void => {};
 
+/** The host's real files, read-only: a lifecycle under test never writes
+ * (its client leases included) under the HOST_ENV paths. */
+const READ_ONLY_FS: CompanionFs = {
+  exists: realCompanionFs.exists,
+  read: realCompanionFs.read,
+  mode: realCompanionFs.mode,
+};
+
 function lifecycle(answers: Parameters<typeof fakeDocker>[0], env: NodeJS.ProcessEnv = HOST_ENV) {
   const { runner, calls } = fakeDocker(answers);
-  return { lc: new CompanionLifecycle(CFG, runner, env, noDirs), calls };
+  return { lc: new CompanionLifecycle(CFG, runner, env, noDirs, READ_ONLY_FS), calls };
 }
 
 /** Same, but with the reviewed-repo checkout PRESENT on the host.
@@ -1016,7 +1025,13 @@ describe("CompanionLifecycle state machine", () => {
       okFor("pull"),
       okFor("run"),
     ]);
-    const lc = new CompanionLifecycle({ ...CFG, image: release }, runner, HOST_ENV, noDirs);
+    const lc = new CompanionLifecycle(
+      { ...CFG, image: release },
+      runner,
+      HOST_ENV,
+      noDirs,
+      READ_ONLY_FS,
+    );
     await lc.ensureUp();
     expect(containerCalls(calls).map((c) => c[0])).toEqual(["inspect", "image", "pull", "run"]);
     expect(() => lc.checkBuildable()).toThrow(/published release image .* never built over/);
@@ -1189,6 +1204,91 @@ describe("CompanionLifecycle state machine", () => {
       running: true,
       mounts: none,
     });
+  });
+});
+
+describe("quit: the last TUI out stops the companion", () => {
+  /** One host's files, in memory, shared by every TUI the test runs. */
+  function sharedFs(): CompanionFs & { files: Map<string, string> } {
+    const files = new Map<string, string>();
+    return {
+      files,
+      exists: (p) => files.has(p),
+      read: (p) => files.get(p),
+      mode: () => undefined,
+      list: (dir) =>
+        [...files.keys()].filter((p) => dirname(p) === dir).map((p) => p.slice(dir.length + 1)),
+      write: (p, text) => void files.set(p, text),
+      remove: (p) => void files.delete(p),
+    };
+  }
+  /** A direct-mode TUI: its own pid, the shared files, one docker. */
+  function tui(pid: number, fs: CompanionFs, alive: Set<number>, calls: string[][]) {
+    const runner: DockerRunner = async (argv) => {
+      calls.push(argv);
+      if (argv[0] === "inspect") return { ...OK, stdout: "true\n" };
+      return argv[0] === "stop" ? OK : FAIL;
+    };
+    const lc = new CompanionLifecycle(CFG, runner, HOST_ENV, noDirs, fs);
+    lc.pid = pid;
+    lc.isAlive = (p) => alive.has(p);
+    return lc;
+  }
+
+  // Two TUIs attach to one companion (the second adopts). Either one's clean
+  // quit used to `docker stop` it under the other. MUTATION: stop
+  // unconditionally in gracefulStop — red.
+  it("quitting one of two TUIs leaves the companion running; the second's quit stops it", async () => {
+    const fs = sharedFs();
+    const alive = new Set([101, 102]);
+    const calls: string[][] = [];
+    const a = tui(101, fs, alive, calls);
+    const b = tui(102, fs, alive, calls);
+    expect(await a.ensureUp()).toBe("adopted");
+    expect(await b.ensureUp()).toBe("adopted");
+    await a.gracefulStop();
+    alive.delete(101);
+    expect(calls.some((c) => c[0] === "stop")).toBe(false);
+    await b.gracefulStop();
+    expect(calls.filter((c) => c[0] === "stop")).toEqual([["stop", CFG.container_name]]);
+    expect([...fs.files.keys()]).toEqual([]);
+  });
+
+  it("a crashed TUI's lease is swept, never mistaken for a live one", async () => {
+    const fs = sharedFs();
+    const alive = new Set([102]); // 101 crashed with its lease on disk
+    const calls: string[][] = [];
+    await tui(101, fs, new Set([101]), calls).ensureUp();
+    const b = tui(102, fs, alive, calls);
+    await b.ensureUp();
+    await b.gracefulStop();
+    expect(calls.some((c) => c[0] === "stop")).toBe(true);
+    expect([...fs.files.keys()]).toEqual([]);
+  });
+
+  it("`qcr companion down` stops it whoever still uses it", async () => {
+    const fs = sharedFs();
+    const alive = new Set([101, 102]);
+    const calls: string[][] = [];
+    const a = tui(101, fs, alive, calls);
+    await a.ensureUp();
+    await tui(102, fs, alive, calls).ensureUp();
+    await companionDown(a);
+    expect(calls.some((c) => c[0] === "stop")).toBe(true);
+  });
+
+  it("leases live in the operator state home, one per process, under the container's name", async () => {
+    const fs = sharedFs();
+    const lc = tui(4242, fs, new Set([4242]), []);
+    await lc.ensureUp();
+    expect([...fs.files.keys()]).toEqual([
+      join(
+        HOST_ENV.HOME,
+        ".local/state/qcr-operator/default/companion-clients",
+        CFG.container_name,
+        "4242",
+      ),
+    ]);
   });
 });
 

@@ -276,6 +276,8 @@ export class NativeCompanion {
         for (const p of ps) mkdirSync(p, { recursive: true });
       });
     ensureDirs(dirs);
+    // The container companion's client lease, the same rule on quit.
+    this.lc.joinClients();
     return "native";
   }
 
@@ -305,8 +307,10 @@ export class NativeCompanion {
 
   /** Quit ends the session, as `docker stop` does for the container: the
    * conversation is on disk and the next start resumes it. Nothing to stop
-   * is not an error. */
+   * is not an error. Only the last TUI out ends it (the lifecycle's client
+   * leases): another TUI on the same session keeps it. */
   async gracefulStop(): Promise<void> {
+    if (!this.lc.leaveClients()) return;
     await this.runner([
       "exec",
       this.lc.cfg.container_name,

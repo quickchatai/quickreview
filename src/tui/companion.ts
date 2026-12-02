@@ -6,15 +6,16 @@
 //
 // Lifecycle contract:
 //   `qcr tui` start → adopt a running container, else `docker start`, else
-//   `docker run` it. Quit → `docker stop` (conversation, pihome auth and
-//   the pi home survive on volumes; next start is a fast resume). TUI crash →
-//   the container keeps running and the next start adopts it. A second
-//   concurrent TUI attaches to the same container, never spawns a twin:
-//   ensureUp() and spawnPi() are both idempotent. A container goes away only
-//   on the explicit `qcr companion down`, or when ensureUp() recreates one
-//   whose mounts, DNS or memory env drifted from runArgv() or that can no
-//   longer start —
-//   the conversation and the pi home survive both on their volumes.
+//   `docker run` it. Quit → `docker stop` once no other TUI holds a client
+//   lease on it (conversation, pihome auth and the pi home survive on
+//   volumes; next start is a resume). TUI crash → the container keeps
+//   running and the next start adopts it. A second concurrent TUI attaches
+//   to the same container, never spawns a twin: ensureUp() and spawnPi() are
+//   both idempotent, and the first one to quit leaves it to the other. A
+//   container goes away only on the explicit `qcr companion down`, or when
+//   ensureUp() recreates one whose mounts, DNS or memory env drifted from
+//   runArgv() or that can no longer start — the conversation and the pi home
+//   survive both on their volumes.
 import { spawn } from "node:child_process";
 import {
   cpSync,
@@ -25,9 +26,10 @@ import {
   readdirSync,
   rmSync,
   statSync,
+  writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import {
   companionConfigMirrorDir,
   CONFIG_FILE,
@@ -38,6 +40,7 @@ import {
   legacySecretsDir,
   locateConfig,
   locateKeysFile,
+  operatorStateHome,
   PORTRAIT_DIR,
   PROFILES_DIR,
   stateHome,
@@ -100,6 +103,11 @@ export interface CompanionFs {
   /** A directory's entry names, or undefined when it cannot be listed.
    * Optional: a seam without it lists nothing. */
   list?(dir: string): string[] | undefined;
+  /** Write a small file, its directory made first; total. Optional, with
+   * `remove`: the client leases (`joinClients`) — a seam without them holds
+   * none, and a quit then stops the companion as it always did. */
+  write?(path: string, text: string): void;
+  remove?(path: string): void;
 }
 
 export const realCompanionFs: CompanionFs = {
@@ -125,7 +133,32 @@ export const realCompanionFs: CompanionFs = {
       return undefined;
     }
   },
+  write: (p, text) => {
+    try {
+      mkdirSync(dirname(p), { recursive: true });
+      writeFileSync(p, text);
+    } catch {
+      /* no lease: a quit then stops the companion, as before leases */
+    }
+  },
+  remove: (p) => {
+    try {
+      rmSync(p, { force: true });
+    } catch {
+      /* a lease left behind names a dead process and is swept */
+    }
+  },
 };
+
+/** Is `pid` a running process? EPERM is one we may not signal, still alive. */
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
 
 /** In-container paths. Fixed by the image (docker/Dockerfile, run in its
  * `companion` mode), so they are constants rather than knobs — the host side
@@ -689,6 +722,11 @@ export class CompanionLifecycle {
   /** How long `ensureUp` waits, in `tmux-socket` mode, for the wrapper-run
    * companion's tmux server. A field so tests need not wait it out. */
   wrapperStartWaitMs = WRAPPER_START_WAIT_MS;
+
+  /** This process, as its client lease names it; and whether a lease's
+   * holder still runs. Fields so a test can be two TUIs on one host. */
+  pid = process.pid;
+  isAlive: (pid: number) => boolean = processAlive;
 
   /** An image already on this machine to run instead of BUILDING the default
    * one: the release image a compose box pulled (`ghcr.io/…:<QCR_VERSION>`,
@@ -1467,9 +1505,49 @@ export class CompanionLifecycle {
     return new Map(this.mountSpec().map((m) => [m.dest, m.source]));
   }
 
-  /** Idempotent: running → adopt; stopped → start; absent → run. */
+  /**
+   * Where the TUIs using this companion on this host hold their client
+   * leases: one file per process, named by its pid, under the operator's
+   * state home and the container's name. A quit stops the companion only
+   * when no other live process holds one (`leaveClients`) — the direct-mode
+   * twin of the wrapper's "unless another TUI container still uses it"
+   * (scripts/qcr-host.sh stop_companion).
+   */
+  clientsDir(): string {
+    return join(operatorStateHome(this.installEnv()), "companion-clients", this.cfg.container_name);
+  }
+
+  /** Hold this process's lease (after a start or an adopt). Total. */
+  joinClients(): void {
+    this.fs.write?.(join(this.clientsDir(), String(this.pid)), `${new Date().toISOString()}\n`);
+  }
+
+  /** Drop this process's lease; true when no other LIVE process holds one,
+   * so this one is the last out and may stop the companion. A lease whose
+   * process is gone (a TUI that crashed) is swept, never counted. A dir
+   * that cannot be listed counts nobody — the quit stops, as before. */
+  leaveClients(): boolean {
+    const dir = this.clientsDir();
+    this.fs.remove?.(join(dir, String(this.pid)));
+    let others = 0;
+    for (const name of this.fs.list?.(dir) ?? []) {
+      if (!/^\d+$/.test(name) || Number(name) === this.pid) continue;
+      if (this.isAlive(Number(name))) others += 1;
+      else this.fs.remove?.(join(dir, name));
+    }
+    return others === 0;
+  }
+
+  /** Idempotent: running → adopt; stopped → start; absent → run. This
+   * process then holds a client lease (`joinClients`). */
   async ensureUp(onProgress?: (line: string) => void): Promise<EnsureOutcome> {
     if (this.socketPath !== undefined) return this.adoptWrapperRun(onProgress);
+    const outcome = await this.bringUp(onProgress);
+    this.joinClients();
+    return outcome;
+  }
+
+  private async bringUp(onProgress?: (line: string) => void): Promise<EnsureOutcome> {
     await this.resolveMemoryWiring(onProgress);
     // Say which of the two worlds this start is in, either way. A missing
     // checkout is a normal, non-fatal state — but a companion silently reading
@@ -1633,12 +1711,16 @@ export class CompanionLifecycle {
   }
 
   /** Graceful `docker stop` — SIGTERM to the entrypoint; volumes persist.
+   * A TUI's quit stops it only as the last client out (`leaveClients`): one
+   * TUI detaching is not the companion going down under another. `force` —
+   * the explicit `qcr companion down` — stops it whoever still uses it.
    * A container docker could not be asked about is not a stopped one: that
    * throws rather than return as if the stop had happened. */
-  async gracefulStop(): Promise<void> {
+  async gracefulStop(opts: { force?: boolean } = {}): Promise<void> {
     // The wrapper that ran the container stops it, after the TUI container
     // has exited; this process cannot, and must not pretend to.
     if (this.socketPath !== undefined) return;
+    if (!this.leaveClients() && opts.force !== true) return;
     const st = await this.status();
     if (st.unknown !== undefined)
       throw new Error(
