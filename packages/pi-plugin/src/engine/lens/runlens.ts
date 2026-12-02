@@ -832,7 +832,7 @@ export function createLensRunner(config: LensRunConfig): LensRunner {
     lease: CacheLease | undefined,
     pack: string | undefined,
   ): Promise<LensRun> {
-    const activity = new LensActivityTracker(now(), now, config.cwd);
+    const activity = new LensActivityTracker(now(), now, config.cwd, id);
     const out = await attemptsOf(id, agent, request, on, lease, pack, activity);
     activity.settle();
     return { ...out, activity: activity.view() };

@@ -94,7 +94,10 @@ function placeholder(
     task,
     exitCode: -1,
     messages: [],
-    usage: ZERO_USAGE,
+    // What its ended model calls cost so far: the round's dollar cap reads a
+    // running lens off this, and the final slot replaces it.
+    ...(activity?.runId !== undefined ? { id: activity.runId } : {}),
+    usage: activity?.usage ?? ZERO_USAGE,
     ...(activity ? { progress: lensProgressRecord(activity, "running") } : {}),
   };
 }
