@@ -366,8 +366,7 @@ export class RoundProgressProjection {
         });
         this.transition({ event: "pass_start", execution_id: key, agent });
       }
-      snapshot.first_lens_started_at ??= at;
-      snapshot.fanout_started_at ??= snapshot.first_lens_started_at;
+      this.fanoutSeen();
       snapshot.active_tool = `subagent: ${names.join(", ")}`;
       this.activity(`${names.join(", ")} started`);
       return;

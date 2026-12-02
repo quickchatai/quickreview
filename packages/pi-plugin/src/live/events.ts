@@ -174,6 +174,19 @@ export function liveRoundDir(root: string, key: string, round: number): string {
   return join(root, "state", "live", key, `r${round}`);
 }
 
+/** The phase a task directory's name stands for (`tasks`, `tasks-sweep`,
+ * `tasks-optional`, `tasks-post`); anything else is the plan. The one place
+ * this vocabulary lives: the launch planner and the writer both read it. */
+export function taskDirPhase(dirName: string): NonNullable<LiveExecution["phase"]> {
+  return dirName === "tasks-sweep"
+    ? "sweep"
+    : dirName === "tasks-optional"
+      ? "optional"
+      : dirName === "tasks-post"
+        ? "post"
+        : "plan";
+}
+
 export const LIVE_MAIN_FILE = "main.jsonl";
 
 /** `lens-<id>.jsonl`. The id is a path component: anything but a plain token is

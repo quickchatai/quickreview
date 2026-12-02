@@ -132,6 +132,36 @@ describe("RoundProgressPublisher", () => {
     expect(readFileSync(progressLogPath(snapshotPath), "utf8")).toBe(r.goldenTransitions);
   });
 
+  it("skips a malformed event body and still projects the lines after it", () => {
+    const r = recorded();
+    const lines = readFileSync(r.logPath, "utf8").split("\n").filter(Boolean);
+    const dir = scratch();
+    const log = join(dir, "main.jsonl");
+    const snapshotPath = roundProgressPath(dir, PR);
+    const warnings: string[] = [];
+    const publisher = new RoundProgressPublisher({
+      logPath: log,
+      snapshotPath,
+      who: { pr: PR, session: `pr-${PR}` },
+      warn: (m) => warnings.push(m),
+    });
+    // Right after the session_start and agent_start lines: a tool_end with no results.
+    const bad = JSON.stringify({
+      v: 1,
+      seq: 9999,
+      at: "2026-10-01T10:00:00.000Z",
+      type: "tool_end",
+      id: "x",
+      tool: "t",
+      is_error: false,
+      n: 1,
+    });
+    writeFileSync(log, [...lines.slice(0, 2), bad, ...lines.slice(2)].join("\n") + "\n");
+    publisher.catchUp();
+    expect(warnings.some((w) => /#9999 not applied/.test(w))).toBe(true);
+    expect(readFileSync(snapshotPath, "utf8")).toBe(r.goldenSnapshot);
+  });
+
   it("warns, and never throws, when it cannot write", () => {
     const r = recorded();
     const dir = scratch();

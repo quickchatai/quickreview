@@ -80,7 +80,15 @@ export class RoundProgressPublisher {
     try {
       const read = readLiveEvents(this.o.logPath, this.offset);
       this.offset = read.nextOffset;
-      for (const event of read.events) this.projection.apply(event);
+      for (const event of read.events) {
+        // One malformed body (the reader checks the envelope only) costs that
+        // line, not the lines after it: the offset has already moved past them.
+        try {
+          this.projection.apply(event);
+        } catch (err) {
+          this.warn(`live event #${event.seq} not applied: ${String(err)}`);
+        }
+      }
     } catch (err) {
       this.warn(`live log not read: ${String(err)}`);
       return;
