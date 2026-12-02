@@ -94,6 +94,18 @@ export function stripAnsi(s: string): string {
   return s.replace(ANSI_RE, "");
 }
 
+/** Everything that could re-enter a terminal, removed: the display grammar
+ * first, then any broader CSI form (colon parameters included), OSC strings,
+ * two-byte escapes and every surviving C0 control (tab and newline are
+ * layout and kept). For text that leaves the TUI as plain data. */
+export function stripAllEscapes(s: string): string {
+  return stripAnsi(s)
+    .replace(/\u001b\][\s\S]*?(?:\u0007|\u001b\\)/g, "")
+    .replace(/\u001b\[[0-9;:?<>]*[ -/]*[@-~]/g, "")
+    .replace(/\u001b[@-Z\\-_]/g, "")
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "");
+}
+
 /** Terminal cell width of one code point: 0 (combining marks, ZWJ,
  * variation selectors), 1, or 2 (East Asian Wide/Fullwidth — CJK, and the
  * emoji terminals draw double). The Unicode tables live in `cellwidth.ts`. */

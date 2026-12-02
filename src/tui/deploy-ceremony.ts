@@ -93,6 +93,9 @@ export interface DeployCeremonyStore {
   read(): DeployCeremonyRecord | undefined;
   write(record: DeployCeremonyRecord): void;
   clear(): void;
+  /** Why the last `read()` found no record although a journal file exists
+   * (unreadable or invalid), else undefined. An absent journal is no problem. */
+  readProblem?(): string | undefined;
 }
 
 function valid(value: unknown): value is DeployCeremonyRecord {
@@ -133,23 +136,36 @@ export class MemoryDeployCeremonyStore implements DeployCeremonyStore {
   }
 }
 
-function readRecord(path: string): DeployCeremonyRecord | undefined | "absent" {
+function readRecord(
+  path: string,
+  onProblem?: (why: string) => void,
+): DeployCeremonyRecord | undefined | "absent" {
   let text: string;
   try {
     text = readFileSync(path, "utf8");
   } catch (err) {
-    return (err as NodeJS.ErrnoException).code === "ENOENT" ? "absent" : undefined;
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return "absent";
+    onProblem?.(`unreadable (${(err as Error).message})`);
+    return undefined;
   }
   try {
     const value: unknown = JSON.parse(text);
-    return valid(value) ? value : undefined;
+    if (valid(value)) return value;
+    onProblem?.("not a valid ceremony record");
+    return undefined;
   } catch {
+    onProblem?.("not valid JSON");
     return undefined;
   }
 }
 
 export class FileDeployCeremonyStore implements DeployCeremonyStore {
   private readonly path: string;
+  private problem: string | undefined;
+
+  readProblem(): string | undefined {
+    return this.problem;
+  }
 
   constructor(
     private readonly stateDir: string,
@@ -159,7 +175,10 @@ export class FileDeployCeremonyStore implements DeployCeremonyStore {
   }
 
   read(): DeployCeremonyRecord | undefined {
-    const own = readRecord(this.path);
+    this.problem = undefined;
+    const own = readRecord(this.path, (why) => {
+      this.problem = `the deploy journal ${this.path} is ${why}`;
+    });
     if (own === "absent") return this.takeOverLegacy();
     // A record that names another daemon is never acted on from here.
     return own !== undefined && own.target === this.target ? own : undefined;

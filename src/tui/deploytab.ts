@@ -1064,7 +1064,7 @@ export function installDeployHooks(
     if (create ? owned(current) : !ours(current) || PHASE_RANK[phase] < PHASE_RANK[current.phase])
       return false;
     const finished = FINISHED_PHASES.has(phase) && st.run !== undefined ? st.run : undefined;
-    ceremony.write({
+    const record: DeployCeremonyRecord = {
       version: 1,
       phase,
       target,
@@ -1082,7 +1082,17 @@ export function installDeployHooks(
         ? { log_tail: finished.lines.slice(-LOG_TAIL_MAX).map((l) => l.slice(0, 500)) }
         : {}),
       updated_at: new Date(now()).toISOString(),
-    });
+    };
+    try {
+      ceremony.write(record);
+    } catch (err) {
+      // A full or unwritable disk must not end the TUI with the daemon left
+      // drained: say the ceremony is no longer recorded and carry on.
+      app.notice(
+        `deploy journal write failed (${err instanceof Error ? err.message : String(err)}) — this ceremony is not recorded; a reload will not resume it`,
+      );
+      return false;
+    }
     return true;
   };
   /** Clear the journal only while it holds this TUI's ceremony. */
@@ -1738,6 +1748,11 @@ export function installDeployHooks(
     if (restored) return;
     restored = true;
     const saved = ceremony.read();
+    const problem = ceremony.readProblem?.();
+    if (problem !== undefined)
+      theApp.notice(
+        `${problem} — a drain it recorded is NOT resumed; check the daemon's hold with the deploy tab status`,
+      );
     if (!saved) return;
     const savedTarget = saved.target;
     if (!owned(saved)) {
