@@ -183,6 +183,13 @@ export function feedbackPresentation(
   const disposition = dispositionFor(all, pr, episode);
   const status: FeedbackStatus = disposition?.status ?? "unprocessed";
   const actor = /human \[feedback\] by ([^\s]+) on PR/i.exec(e.text)?.[1];
+  // A keyword says what a comment is ABOUT, never which side its author
+  // takes: "not rare at all" carries `rare` as surely as "too rare to fix"
+  // does. So these cards name the topic, quote the word that put the card
+  // here, and leave the position to RAW FEEDBACK — the human's own words.
+  const rarity = /\b(?:rare|narrow|unlikely)\b|\bimprobabl\w*/.exec(lower)?.[0];
+  const mentions = (topic: string, word?: string): string =>
+    `${actor ?? "A human reviewer"} disputes a finding${pr ? ` on #${pr}` : ""}, and the comment mentions ${topic}${word ? ` ("${word}")` : ""} — RAW FEEDBACK says which side they take.`;
 
   let title: string;
   let summary: string;
@@ -208,18 +215,18 @@ export function feedbackPresentation(
     learning =
       "Inspect timing and work already produced before attributing this to review quality.";
   } else if (lower.includes("prompt injection")) {
-    title = "Prompt-injection blocker disputed";
-    summary = `${actor ?? "A human reviewer"} says the prompt-injection finding${pr ? ` on #${pr}` : ""} should be ignored as a false positive.`;
+    title = "Dispute mentions prompt injection";
+    summary = mentions("prompt injection");
     learning =
-      "Test the claimed execution boundary against the code and the standing injection bright line; do not infer safety merely from prior testing.";
-  } else if (/\brare\b|\bnarrow\b|\bunlikely\b|\bimprobabl/.test(lower)) {
-    title = "Narrow edge case judged non-actionable";
-    summary = `${actor ?? "A human reviewer"} says the finding${pr ? ` on #${pr}` : ""} concerns a production path too rare or narrow to belong in this feature PR.`;
+      "Test the finding's execution boundary against the code and the standing injection bright line; neither prior testing nor the comment alone settles it.";
+  } else if (rarity !== undefined) {
+    title = "Dispute mentions rarity";
+    summary = mentions("how rare or narrow the path is", rarity);
     learning =
       "Re-derive reachability and impact separately: the bug may be real while its severity or delivery is wrong.";
   } else if (lower.includes("small impact")) {
-    title = "Low-impact finding judged non-actionable";
-    summary = `${actor ?? "A human reviewer"} says the finding${pr ? ` on #${pr}` : ""} has too little impact to justify action.`;
+    title = "Dispute mentions impact";
+    summary = mentions("the impact", "small impact");
     learning =
       "Check whether the evidence supports a present defect, then whether its delivery exceeded the practical maintenance bar.";
   } else {
@@ -350,7 +357,10 @@ export interface FeedbackTabState {
   selKey?: string;
   propSel: number;
   propSlug?: string;
+  /** Ordinal into the change register; `changeSha` its identity, kept at
+   * every move so a refresh re-binds to the change the operator chose. */
   changeSel: number;
+  changeSha?: string;
   showArchived: boolean;
   /** The sha `R` armed; `y` runs it, anything else cancels. */
   armed?: string;
@@ -358,6 +368,15 @@ export interface FeedbackTabState {
   result?: string;
   /** A register refresh is in flight. */
   changesLoading: boolean;
+  /** Rows scrolled into the right pane — the card, then the rest of the loop. */
+  scroll: number;
+  /** The range `scroll` may take, as the LAST PAINT laid the pane out —
+   * written by the render (a property of the painted frame, like the click
+   * zones), read by the keys: `[` / `]` are offered only in a direction the
+   * pane can still move. While a verb's rows are focused the range keeps
+   * them on screen, so a scroll never hides the row a verb acts on. */
+  scrollMin: number;
+  scrollMax: number;
 }
 
 export type FeedbackAction =
@@ -389,6 +408,11 @@ export function feedbackKeys(
   }
   if (st.focus === "changed" && (changes.register?.entries ?? [])[st.changeSel] !== undefined)
     bar.push({ key: "R", label: "R revert" });
+  // The right pane is taller than the terminal on a short one: what is below
+  // the fold (or above, once scrolled) is reached here, and only offered
+  // while there is somewhere to go.
+  if (st.scroll > st.scrollMin) bar.push({ key: "[", label: "[ scroll up" });
+  if (st.scroll < st.scrollMax) bar.push({ key: "]", label: "] scroll down" });
   return { bar, inline: st.armed !== undefined ? ["y", "Y"] : [] };
 }
 
@@ -420,8 +444,6 @@ export function renderFeedbackTab(
       ...(store.memError ? [`${WARN}${STRONG}✖ MEMORY UNREACHABLE${RESET}`] : []),
     ]),
   );
-  const live = feedbackKeys(store, st, changes);
-  const bodyRows = rows - 2 - barHeight("feedback", cols, live.bar);
   const { leftW, rightW } = splitWidths(cols);
   const focusTitle = (title: string, focus: FeedbackFocus): string =>
     st.focus === focus ? `${sectionTitle(title)} ${ACCENT}◂${RESET}` : sectionTitle(title);
@@ -461,15 +483,6 @@ export function renderFeedbackTab(
   }
   while (leftActions.length < left.length) leftActions.push(undefined);
   const sel = Math.min(st.sel, Math.max(0, inbox.length - 1));
-  const visible = Math.max(1, bodyRows - left.length);
-  const start = windowStart(sel, inbox.length, visible);
-  inbox.slice(start, start + visible).forEach((e, offset) => {
-    const i = start + offset;
-    const card = feedbackPresentation(e, store.entries)!;
-    const line = feedbackEntryLine(e, card, leftW - 3);
-    left.push(st.focus === "inbox" && i === sel ? selectedLine(line) : line);
-    leftActions.push({ t: "signal", i });
-  });
 
   // ---- right: the card, then the rest of the loop -----------------------------
   const right: Array<ZonedRow<FeedbackAction>> = [];
@@ -492,7 +505,8 @@ export function renderFeedbackTab(
       { text: `${sectionTitle("SIGNAL")} ${selected.ts} ${MUTED}episode=${card.episode}${RESET}` },
     ]);
     row([{ text: statusLine(card.status) }]);
-    const cardCap = Math.max(6, bodyRows - 18);
+    // The card is painted whole — the human's comment most of all. A short
+    // terminal scrolls the pane (`[` / `]`) rather than cutting the card.
     const text = [
       `TITLE\n${card.title}`,
       "",
@@ -502,10 +516,7 @@ export function renderFeedbackTab(
       "",
       `WHAT WE CAN LEARN\n${card.learning}`,
     ].join("\n");
-    const wrapped = wrap(sanitizeText(text), rightW - 3);
-    for (const l of wrapped.slice(0, cardCap)) row([{ text: l }]);
-    if (wrapped.length > cardCap)
-      row([{ text: `… ${wrapped.length - cardCap} more lines`, dim: true }]);
+    for (const l of wrap(sanitizeText(text), rightW - 3)) row([{ text: l }]);
     row([{ text: "" }]);
   }
 
@@ -547,7 +558,11 @@ export function renderFeedbackTab(
       { text: button("A accept"), action: { t: "prop-accept", i } },
       { text: button("x reject"), action: { t: "prop-reject", i } },
     ]);
-    if (p.head[0]) row([{ text: truncate(`  ${p.head[0]}`, rightW - 2), dim: true }]);
+    // The pitch: the first three non-blank lines of PROPOSAL.md (the loader
+    // reads no more) — what the land skill tells their author the operator
+    // ratifies from.
+    for (const line of p.head)
+      row([{ text: truncate(`  ${sanitizeText(line)}`, rightW - 2), dim: true }]);
     if (isSel) markFocus(from);
   });
   row([{ text: "" }]);
@@ -700,7 +715,8 @@ export function renderFeedbackTab(
       text: sectionTitle(
         store.improvements === undefined
           ? "BOT PRs / ISSUES (—)"
-          : `BOT PRs / ISSUES (${store.improvements.length})`,
+          : // One list failed: the count is of the other alone, and says so.
+            `BOT PRs / ISSUES (${store.improvements.length}${store.improvementsFailed.length > 0 ? "+?" : ""})`,
       ),
     },
   ]);
@@ -740,16 +756,37 @@ export function renderFeedbackTab(
     row([{ text: truncate(store.status, rightW - 2) }]);
   }
 
-  // Scroll only as far as the focused rows need; when they cannot all fit,
-  // their first row (the armed confirmation's head) stays on screen.
-  const rightStart =
-    focusFrom !== undefined && focusTo >= bodyRows
-      ? Math.min(focusFrom, focusTo - bodyRows + 1)
-      : 0;
+  // The bar depends on how far the pane can scroll, which depends on the
+  // rows the bar leaves: lay out, recompute the bar from the range that
+  // allows, and again while the bar's height moves — so the bar painted is
+  // the bar the keys and the hit-test register.
+  const focus = focusFrom !== undefined ? { from: focusFrom, to: focusTo } : undefined;
+  let live = feedbackKeys(store, st, changes);
+  let bodyRows: number;
+  let pass = 0;
+  do {
+    bodyRows = rows - 2 - barHeight("feedback", cols, live.bar);
+    const range = scrollRange(right.length, bodyRows, focus);
+    st.scrollMin = range.min;
+    st.scrollMax = range.max;
+    st.scroll = Math.max(range.min, Math.min(st.scroll, range.max));
+    live = feedbackKeys(store, st, changes);
+  } while (barHeight("feedback", cols, live.bar) !== rows - 2 - bodyRows && ++pass < 3);
+
+  const visible = Math.max(1, bodyRows - left.length);
+  const start = windowStart(sel, inbox.length, visible);
+  inbox.slice(start, start + visible).forEach((e, offset) => {
+    const i = start + offset;
+    const entry = feedbackPresentation(e, store.entries)!;
+    const line = feedbackEntryLine(e, entry, leftW - 3);
+    left.push(st.focus === "inbox" && i === sel ? selectedLine(line) : line);
+    leftActions.push({ t: "signal", i });
+  });
+
   paintSplit(frame, {
     left,
     leftActions,
-    right: right.slice(rightStart),
+    right: right.slice(st.scroll),
     leftW,
     rightW,
     top: 1,
@@ -758,6 +795,23 @@ export function renderFeedbackTab(
   paintCmdBar(frame, "feedback", cols, rows, live.bar);
   frame.set(rows - 1, rule(cols, "└", "┘", []));
   return frame;
+}
+
+/**
+ * How far a pane `length` rows long can scroll in `bodyRows`: over all of it,
+ * except that while a verb's rows are focused they stay on screen — and when
+ * they cannot all fit, their first row (the armed confirmation's head) does.
+ * A verb must never act on a row the operator cannot see.
+ */
+function scrollRange(
+  length: number,
+  bodyRows: number,
+  focus?: { from: number; to: number },
+): { min: number; max: number } {
+  const end = Math.max(0, length - Math.max(1, bodyRows));
+  if (!focus) return { min: 0, max: end };
+  const min = Math.max(0, Math.min(focus.from, focus.to - bodyRows + 1));
+  return { min, max: Math.max(min, Math.min(end, focus.from)) };
 }
 
 /**
@@ -833,12 +887,17 @@ export function installFeedbackTab(
     changeSel: 0,
     showArchived: false,
     changesLoading: false,
+    scroll: 0,
+    scrollMin: 0,
+    scrollMax: 0,
   };
   const inbox = (): MemoryEntry[] => feedbackInbox(store.entries, st.showArchived);
   const selectSignal = (i: number): void => {
     const list = inbox();
+    const was = st.selKey;
     st.sel = moveSelection(i, 0, list.length);
     st.selKey = list[st.sel] ? entryKey(list[st.sel]!) : undefined;
+    if (st.selKey !== was) st.scroll = 0; // another signal's card reads from its top
   };
   const selectProposal = (i: number): void => {
     st.propSel = moveSelection(i, 0, store.proposals.length);
@@ -856,12 +915,22 @@ export function installFeedbackTab(
     }
   });
 
+  /** Select a change by ordinal, and remember WHICH change: every move
+   * records its identity, so a refresh that lands later re-binds to the one
+   * the operator chose last — not to the one selected when git started. */
+  const selectChange = (i: number): void => {
+    const entries = changes.register?.entries ?? [];
+    st.changeSel = moveSelection(i, 0, entries.length);
+    st.changeSha = entries[st.changeSel]?.sha;
+  };
+
   const reloadChanges = (): void => {
     if (st.changesLoading) return;
     st.changesLoading = true;
-    // The selected commit's identity, so a newer commit sorting ahead of it
-    // does not move the selection (and the next R) onto a different one.
-    const selectedSha = (changes.register?.entries ?? [])[st.changeSel]?.sha;
+    // The selected commit's identity is current from before the scan (the
+    // first scan may predate any move): a newer commit sorting ahead of it
+    // must not move the selection, and the next R, onto a different one.
+    st.changeSha ??= (changes.register?.entries ?? [])[st.changeSel]?.sha;
     void changes
       .refresh()
       .catch(() => {
@@ -871,9 +940,8 @@ export function installFeedbackTab(
       .finally(() => {
         st.changesLoading = false;
         const entries = changes.register?.entries ?? [];
-        const rebound = selectedSha ? entries.findIndex((c) => c.sha === selectedSha) : -1;
-        st.changeSel =
-          rebound >= 0 ? rebound : Math.min(st.changeSel, Math.max(0, entries.length - 1));
+        const rebound = st.changeSha ? entries.findIndex((c) => c.sha === st.changeSha) : -1;
+        selectChange(rebound >= 0 ? rebound : st.changeSel);
         app.repaint();
       });
   };
@@ -910,6 +978,14 @@ export function installFeedbackTab(
 
   app.hooks.tabs.feedback = {
     keys: () => feedbackKeys(store, st, changes),
+    // The companion took the keyboard: the keys typed next go to pi, which is
+    // the "any other key" the armed confirmation promises cancels it.
+    blur: (theApp) => {
+      if (st.armed === undefined) return;
+      st.armed = undefined;
+      st.result = `${FG.dim}revert cancelled${RESET}`;
+      theApp.repaint();
+    },
     screen: (theApp, cols, rows) => {
       store.ensureMemory();
       store.ensureProposals();
@@ -966,7 +1042,7 @@ export function installFeedbackTab(
           return true;
         case "change":
           st.focus = "changed";
-          st.changeSel = action.i;
+          selectChange(action.i);
           st.armed = undefined; // any pointer move away from the armed row disarms
           break;
         case "url":
@@ -999,7 +1075,20 @@ export function installFeedbackTab(
           const delta = key.kind === "down" ? 1 : -1;
           if (st.focus === "inbox") selectSignal(st.sel + delta);
           else if (st.focus === "proposed") selectProposal(st.propSel + delta);
-          else st.changeSel = moveSelection(st.changeSel, delta, entries.length);
+          else selectChange(st.changeSel + delta);
+          theApp.repaint();
+          return true;
+        }
+        case "older":
+        case "newer": {
+          // `[` / `]`: the right pane, five rows at a time, inside the range
+          // the last paint allowed (which keeps a focused verb's rows shown).
+          const next = Math.max(
+            st.scrollMin,
+            Math.min(st.scroll + (key.kind === "older" ? -5 : 5), st.scrollMax),
+          );
+          if (next === st.scroll) return false; // at the edge the key is not this tab's
+          st.scroll = next;
           theApp.repaint();
           return true;
         }
@@ -1025,6 +1114,9 @@ export function installFeedbackTab(
             case "t": {
               const i = FEEDBACK_FOCUS_ORDER.indexOf(st.focus);
               st.focus = FEEDBACK_FOCUS_ORDER[(i + 1) % FEEDBACK_FOCUS_ORDER.length]!;
+              // Back on the inbox, the pane shows the selected signal's card
+              // from its top, as it does on arrival.
+              if (st.focus === "inbox") st.scroll = 0;
               theApp.repaint();
               return true;
             }

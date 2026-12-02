@@ -1175,6 +1175,7 @@ export const HELP_LINES = [
   "a              show / hide archived (acted-on) signals",
   "A / x          accept / reject the focused rubric proposal (accept applies + auto-ratifies + commits locally)",
   "R then y       arm and confirm a revert of the focused change — a local commit only, never pushed",
+  "[ / ]          scroll the right pane (the card, then the loop below it) when it is taller than the terminal",
   "[8] scan — the whole-repo scan: units left, the unit's findings by validity tier (confirmed first; style grouped per rule) over the detail, the run on top:",
   "[ / ] · j/k    previous / next unit · select a finding",
   "p / d          promote (the companion files one ticket each; unconfirmed ones need an explicit yes) · dismiss with a reason (it becomes reviewer memory)",
