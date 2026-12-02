@@ -104,7 +104,9 @@ describe("wayfinder sink", () => {
       effort: "e",
       parent: "FT-0001",
     });
-    await expect(dead.file([entry()], NOW_ISO)).resolves.toEqual({ filed: [] });
+    const deadReport = await dead.file([entry()], NOW_ISO);
+    expect(deadReport.filed).toEqual([]);
+    expect(deadReport.refused).toMatch(/^tracker unavailable/);
   });
 });
 

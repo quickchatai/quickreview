@@ -26,6 +26,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
+  copyFileSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -374,6 +375,10 @@ describe("install: the image writes the wrapper", () => {
     dirs.push(app);
     mkdirSync(join(app, "scripts"));
     writeFileSync(join(app, "scripts", "qcr-host.sh"), "#!/bin/sh\necho no placeholder\n");
+    copyFileSync(
+      join(root, "scripts", "launcher-common.sh"),
+      join(app, "scripts", "launcher-common.sh"),
+    );
     const r = spawnSync(INSTALLER, [], {
       env: {
         PATH: process.env["PATH"]!,

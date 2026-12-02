@@ -123,9 +123,18 @@ describe("the listener contract is transport-independent", () => {
       kill(): void {
         this.killed = true;
       },
-      on(): void {},
+      handlers: {} as Record<string, (code?: number) => void>,
+      on(ev: string, cb: (code?: number) => void): void {
+        this.handlers[ev] = cb;
+      },
       stderr: undefined,
     };
+    // ssh ends its output once its input has ended: the relay's end closes the pair.
+    relay.stdin.on("finish", () => {
+      relay.stdout.end();
+      relay.handlers["exit"]?.(0);
+      relay.handlers["close"]?.();
+    });
     const fwd = forward.createForwarder(
       { ...cfg, binds: ["127.0.0.1"], port: 0 },
       { spawnRelay: () => relay, log: () => {} },
@@ -148,8 +157,11 @@ describe("the listener contract is transport-independent", () => {
     // Until the teardown lands, by deadline: a fixed sleep races the socket
     // close on a loaded machine.
     const deadline = Date.now() + 4_000;
-    while (!relay.killed && Date.now() < deadline) await new Promise((r) => setTimeout(r, 10));
-    expect(relay.killed).toBe(true);
+    // A client that goes ends the relay's input (half-open sockets stay open for
+    // the answer); the relay's own exit then closes the pair.
+    while (!relay.stdin.writableFinished && Date.now() < deadline)
+      await new Promise((r) => setTimeout(r, 10));
+    expect(relay.stdin.writableFinished).toBe(true);
     fwd.close();
   });
 

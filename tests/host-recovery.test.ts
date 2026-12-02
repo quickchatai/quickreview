@@ -149,35 +149,29 @@ describe.each(SESSION_HOSTS)("recovery over the $name host", (host) => {
 
   describe("the silent-round net", () => {
     it(
-      "redelivers an order lost in transit, without a kill, on the second sighting after the grace",
+      "leaves an order lost with its worker to the deadline sweep: a dead session is not redelivered to",
       { timeout: HEAVY_TIMEOUT_MS },
       async () => {
         await dispatched();
         await rig.loseDeliveredOrder(PR);
-        const births = () => rig.lifecycle().filter((e) => e.startsWith("birth")).length;
-        const bornBefore = births();
+        const bornBefore = rig.lifecycle().filter((e) => e.startsWith("birth")).length;
         const later = new Date(
           HOST_NOW.getTime() + ((cfg.daemon.round_stall_grace_min ?? 10) + 1) * 60_000,
         );
 
-        // First sighting marks the round; nothing is touched yet.
+        // The net checks liveness first: no mark, no event, no redelivery, no kill.
         await watcher(later).checkDeadlines();
-        expect(rig.store.runningRounds()[0]?.silent_since).toBeTruthy();
-        expect(rig.mailbox(SESSION)).toEqual([]);
-
-        // The second acts: the same order again, the same round, no session killed.
         await watcher(later).checkDeadlines();
 
+        expect(rig.store.runningRounds()[0]?.silent_since ?? null).toBeNull();
         expect(
           rig.store.db
             .prepare("SELECT COUNT(*) AS c FROM events WHERE kind = 'round_prompt_lost'")
             .get(),
-        ).toEqual({ c: 1 });
-        expect(rig.mailbox(SESSION)).toEqual([STAMPED]);
+        ).toEqual({ c: 0 });
+        expect(rig.mailbox(SESSION)).toEqual([]);
+        expect(rig.lifecycle().filter((e) => e.startsWith("birth")).length).toBe(bornBefore);
         expect(rig.lifecycle().some((e) => e.startsWith("kill"))).toBe(false);
-        // A worker is a fresh process.
-        expect(births()).toBe(bornBefore + 1);
-        expect(rig.store.runningRounds()).toHaveLength(1);
       },
     );
 

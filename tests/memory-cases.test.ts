@@ -1699,7 +1699,8 @@ describe("the backfill: 60 days, state.db plus one adapter read, resumable, rate
         unread: 0,
         outcome: expect.stringMatching(/1 posted, 1 case\(s\) owed/),
       },
-      { pr: 4003, done: 1, unread: 0, outcome: expect.stringMatching(/given up.*git on fire/) },
+      // A PR given up on after a failed capture is flagged unread: re-queued daily.
+      { pr: 4003, done: 1, unread: 1, outcome: expect.stringMatching(/given up.*git on fire/) },
     ]);
     // MUTATION: count every done = 1 row as done in status() — the PR whose
     // capture was given up on reads as covered, and this fails.
