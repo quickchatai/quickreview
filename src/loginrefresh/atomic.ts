@@ -19,7 +19,9 @@ import {
 } from "node:fs";
 import { dirname, join, basename } from "node:path";
 
-/** The mode every file in the login volume gets (entrypoint.sh share_login). */
+/** The mode every file in the login volume gets (entrypoint.sh share_login).
+ * lock.ts declares the same number (neither file can import the other: both
+ * run on their own); tests/loginrefresh-single-source.test.ts pins them equal. */
 export const LOGIN_FILE_MODE = 0o660;
 
 export interface AtomicWriteOptions {

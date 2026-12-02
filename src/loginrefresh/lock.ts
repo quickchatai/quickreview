@@ -32,6 +32,11 @@ import {
 } from "node:fs";
 import { dirname } from "node:path";
 
+/** The mode every file in the login volume gets (entrypoint.sh share_login).
+ * Declared here, the leaf: this file also runs on its own under type stripping,
+ * where it can import nothing local. */
+export const LOGIN_FILE_MODE = 0o660;
+
 /** flock's exit status when the lock is held by someone else (-E). */
 export const LOCK_HELD_EXIT = 75;
 
@@ -59,9 +64,9 @@ export interface LoginLock {
 function ensureLockFile(path: string, gid: number | undefined): void {
   mkdirSync(dirname(path), { recursive: true });
   // "a": create, never truncate; an existing file keeps its inode.
-  closeSync(openSync(path, "a", 0o660));
+  closeSync(openSync(path, "a", LOGIN_FILE_MODE));
   try {
-    chmodSync(path, 0o660);
+    chmodSync(path, LOGIN_FILE_MODE);
     if (gid !== undefined) chownSync(path, -1, gid);
   } catch {
     /* not ours to change: the lock does not need it */

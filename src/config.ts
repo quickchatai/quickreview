@@ -17,6 +17,7 @@ import {
 } from "./install.js";
 import { packageRootFrom } from "@quickchatai/pi-quickreview/src/assetroot.js";
 import { repoCloneDirName } from "./clonedir.js";
+import { DEFAULT_LOGIN_MARGIN_MIN } from "./loginrefresh/types.js";
 import { MissingConfigError } from "./missingconfig.js";
 import { configErrorAt } from "@quickchatai/pi-quickreview/src/configerror.js";
 import {
@@ -1321,7 +1322,7 @@ export interface LoginRefreshConfig {
 
 export const LOGIN_REFRESH_DEFAULTS: LoginRefreshConfig = Object.freeze({
   enabled: false,
-  margin_min: 90,
+  margin_min: DEFAULT_LOGIN_MARGIN_MIN,
 });
 
 /** Parse `[login_refresh]`; with the refresher enabled, a margin that does not
