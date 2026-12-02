@@ -61,8 +61,9 @@
 //   defect-report --set <file> --defects <file> --out RUN_DIR [--label L]   rescore, no model calls
 //
 // Nothing here can reach GitHub except `prefetch` (anonymous, read-only), and
-// nothing can post: this module imports no gate, adapter or token code, and the
-// image ships no `scripts/`, no `gh` and no credential.
+// nothing can post: this module imports no gate or GitHub write adapter, and the
+// image ships no `scripts/` and no `gh`. Model credentials are handled only by
+// ./auth.ts (a read-only login copy or an API key from the environment).
 
 import { homeProfileLookup } from "../install.js";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
