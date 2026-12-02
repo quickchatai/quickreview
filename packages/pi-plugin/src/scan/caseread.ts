@@ -258,6 +258,25 @@ export function leafEnv(source: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return env;
 }
 
+/** The outcome a case that exited cleanly with no model failure has: the
+ * subagent's final text, or an honest "no answer". `readout` is what
+ * `caseReadout` kept; the one place both runners (pi child, SDK session)
+ * translate it. */
+export function answerOutcome(
+  readout: { readonly final: string; readonly reads: string[] },
+  cost_usd: number | null,
+):
+  | { ok: true; output: string; cost_usd: number | null; reads: string[] }
+  | {
+      ok: false;
+      reason: string;
+      cost_usd: number | null;
+    } {
+  if (readout.final.trim() === "")
+    return { ok: false, reason: "the subagent gave no answer", cost_usd };
+  return { ok: true, output: readout.final, cost_usd, reads: readout.reads };
+}
+
 /** The stderr a failed case's reason is taken from: its last characters. */
 export const STDERR_TAIL_CHARS = 4000;
 

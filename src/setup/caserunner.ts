@@ -28,6 +28,7 @@ import {
   caseReadout as readoutIn,
   leafEnv as leafEnvOf,
   admitAgent,
+  answerOutcome,
   openTranscript,
   resolvedReadPath as readPathIn,
   stderrExcerpt,
@@ -271,7 +272,18 @@ export function piCaseRunner(opts: {
             cost_usd: 0,
           };
         }
-        const inv = opts.invocation ?? piInvocation();
+        // Resolving the pi CLI reads its package.json and can throw; the
+        // runner's promise is an outcome, never a rejection.
+        let inv: { command: string; prefix: string[] };
+        try {
+          inv = opts.invocation ?? piInvocation();
+        } catch (err) {
+          return {
+            ok: false,
+            reason: `the pi CLI could not be resolved: ${err instanceof Error ? err.message : String(err)}`,
+            cost_usd: 0,
+          };
+        }
         const args = [
           ...inv.prefix,
           "--mode",
@@ -397,18 +409,7 @@ export function piCaseRunner(opts: {
             }
             if (readout.failure !== null)
               return finish({ ok: false, reason: readout.failure, cost_usd: spent() });
-            if (readout.final.trim() === "")
-              return finish({
-                ok: false,
-                reason: "the subagent gave no answer",
-                cost_usd: spent(),
-              });
-            finish({
-              ok: true,
-              output: readout.final,
-              cost_usd: readout.spent(),
-              reads: readout.reads,
-            });
+            finish(answerOutcome(readout, spent()));
           });
         });
       } finally {

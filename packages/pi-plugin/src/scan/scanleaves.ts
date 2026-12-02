@@ -22,7 +22,14 @@ import { bashGuardConfigFromEnv, createBashGuard } from "../../extensions/bash-g
 import { CASE_STOP_GRACE_MS } from "../casebudget.js";
 import { THINKING_LEVELS, splitModelSpec } from "../reviewconfig.js";
 import { AuthError, SCAN_CASE_AUTH_BUDGET_MS } from "../engine/auth.js";
-import { caseReadout, leafEnv, admitAgent, openTranscript, stderrExcerpt } from "./caseread.js";
+import {
+  answerOutcome,
+  caseReadout,
+  leafEnv,
+  admitAgent,
+  openTranscript,
+  stderrExcerpt,
+} from "./caseread.js";
 import type { CaseOutcome, CaseRunner, CaseSpec } from "./scanports.js";
 import { foldAgentName } from "../types.js";
 import { LENS_SESSIONS_DIR } from "../engine/openable.js";
@@ -273,9 +280,7 @@ export function sdkCaseRunner(opts: SdkCaseRunnerOptions): CaseRunner {
               cost_usd,
             };
           }
-          if (readout.final.trim() === "")
-            return { ok: false, reason: "the subagent gave no answer", cost_usd };
-          return { ok: true, output: readout.final, cost_usd, reads: readout.reads };
+          return answerOutcome(readout, cost_usd);
         })();
         try {
           return finish(await Promise.race([turn, gone]));
