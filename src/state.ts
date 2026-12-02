@@ -320,7 +320,7 @@ export type CancelCause =
    * inferred as benign: unknown is unknown. */
   | "unknown";
 
-export const CANCEL_CAUSES: readonly CancelCause[] = [
+export const CANCEL_CAUSES = [
   "orphan_sweep",
   "deadline_overrun",
   "lost_prompt",
@@ -332,7 +332,13 @@ export const CANCEL_CAUSES: readonly CancelCause[] = [
   "operator",
   "no_new_evidence",
   "unknown",
-];
+] as const satisfies readonly CancelCause[];
+
+// Exhaustiveness: every CancelCause must be listed in CANCEL_CAUSES.
+const _cancelCausesExhaustive: Exclude<CancelCause, (typeof CANCEL_CAUSES)[number]> extends never
+  ? true
+  : never = true;
+void _cancelCausesExhaustive;
 
 /**
  * The causes that deserve a human.
@@ -515,7 +521,8 @@ export interface BackfillPrMetaRow {
  *              `computeTier` never returns it for a Slack user.
  * A retired legacy spelling is accepted on input and folded to `owner` by
  * `foldSlackTier` — accepted on read, never emitted. */
-export type SlackTier = "anyone" | "author" | "owner" | "system" | "ignored";
+const SLACK_TIERS = ["anyone", "author", "owner", "system", "ignored"] as const;
+export type SlackTier = (typeof SLACK_TIERS)[number];
 
 /**
  * Parse a persisted tier string into the current vocabulary. The retired
@@ -528,12 +535,8 @@ export type SlackTier = "anyone" | "author" | "owner" | "system" | "ignored";
  */
 export function foldSlackTier(raw: unknown): SlackTier | null {
   if (raw === "owner_legacy") return "owner"; // legacy — accepted on input, never emitted
-  return raw === "anyone" ||
-    raw === "author" ||
-    raw === "owner" ||
-    raw === "system" ||
-    raw === "ignored"
-    ? raw
+  return typeof raw === "string" && (SLACK_TIERS as readonly string[]).includes(raw)
+    ? (raw as SlackTier)
     : null;
 }
 
@@ -701,6 +704,14 @@ const OWED_BASE_RECHECK_COLUMNS_SQL = `(
   PRIMARY KEY (${OWED_BASE_RECHECK_KEY.join(", ")})
 )`;
 
+export const SESSION_COMMAND_STATUSES = [
+  "pending",
+  "running",
+  "acked",
+  "failed",
+  "cancelled",
+] as const;
+
 const SESSION_COMMAND_COLUMNS_SQL = `(
   id             TEXT PRIMARY KEY,
   pr             INTEGER NOT NULL,
@@ -710,7 +721,7 @@ const SESSION_COMMAND_COLUMNS_SQL = `(
   payload_sha256 TEXT NOT NULL,
   payload_path   TEXT NOT NULL,
   inject_path    TEXT NOT NULL,
-  status         TEXT NOT NULL CHECK (status IN ('pending', 'running', 'acked', 'failed', 'cancelled')),
+  status         TEXT NOT NULL CHECK (status IN (${SESSION_COMMAND_STATUSES.map((v) => `'${v}'`).join(", ")})),
   owner_token    TEXT,
   attempt        INTEGER NOT NULL DEFAULT 0,
   recovery_attempts INTEGER NOT NULL DEFAULT 0,
@@ -755,17 +766,14 @@ const BLOCKING_SESSION_COMMAND_SQL = `(
   )
 )`;
 
+/** The assignments that end a pause; manual resume and expiry share them. */
+const CLEAR_PAUSE_SQL =
+  "paused = 0, pause_issuer = NULL, pause_expires_at = NULL, pause_reason = NULL, pause_since = NULL";
+
 /** Does any once-per-key mark row (an events payload `{key, …}`) carry
  * `key`? An empty or unparseable payload carries none. */
 function someMarkHasKey(rows: ReadonlyArray<{ payload: string | null }>, key: string): boolean {
-  return rows.some((r) => {
-    if (!r.payload) return false;
-    try {
-      return (JSON.parse(r.payload) as { key?: unknown }).key === key;
-    } catch {
-      return false;
-    }
-  });
+  return rows.some((r) => readStringField(r.payload, "key") === key);
 }
 
 /** A lever hold as stored (a pause on a PR row, the drain row): null when
@@ -1663,7 +1671,7 @@ function readBooleanField(payload: string | null, field: string): boolean | unde
 }
 
 /** Durable command lifecycle at the daemon→Pi boundary. */
-export type SessionCommandStatus = "pending" | "running" | "acked" | "failed" | "cancelled";
+export type SessionCommandStatus = (typeof SESSION_COMMAND_STATUSES)[number];
 export type SessionCommandKind = "round" | "wake" | "answer" | "legacy";
 
 /** One durable daemon→Pi command. `next_check_at` is non-null in every state so
@@ -2509,7 +2517,7 @@ export class StateStore {
     if (!mayLift(hold, by)) return { changed: false, refused: "held-by-operator" };
     this.db
       .prepare(
-        "UPDATE pr_state SET paused = 0, pause_issuer = NULL, pause_expires_at = NULL, pause_reason = NULL, pause_since = NULL, updated_at = ? WHERE number = ?",
+        `UPDATE pr_state SET ${CLEAR_PAUSE_SQL}, updated_at = ? WHERE number = ?`,
       )
       .run(this.ts(), n);
     return { changed: true };
@@ -7539,7 +7547,7 @@ export class StateStore {
     if (pauses.length > 0) {
       this.db
         .prepare(
-          `UPDATE pr_state SET paused = 0, pause_issuer = NULL, pause_expires_at = NULL, pause_reason = NULL, pause_since = NULL, updated_at = ?
+          `UPDATE pr_state SET ${CLEAR_PAUSE_SQL}, updated_at = ?
             WHERE number IN (${pauses.map(() => "?").join(",")})`,
         )
         .run(now, ...pauses);
