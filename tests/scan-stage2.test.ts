@@ -920,6 +920,9 @@ describe("a proposal priced at pi's zero (a model it has no price for)", () => {
     const shown = renderProposal(storedProposal());
     expect(shown).not.toContain("estimate $0.00 (the run stops hard there)");
     expect(shown).toContain(`no estimate: ${NO_PRICE_NO_STOP}`);
+    // A row to run says it has no price, never "~$0.00".
+    expect(shown).toMatch(/row-1: .*, 70 lines, no price \(/);
+    expect(shown).not.toContain("~$0.00");
 
     const click = clickStartStage2(stateDir, p.key, new Date("2026-09-29T11:00:00Z"));
     expect(click.ok).toBe(true);

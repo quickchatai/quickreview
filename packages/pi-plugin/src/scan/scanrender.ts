@@ -144,6 +144,13 @@ const tierName = (tier: string): string => foldTier(tier) ?? tier;
 const unpricedEstimate = (p: Pick<ScanPreview, "rate" | "estimate_usd">): boolean =>
   p.rate !== null && p.rate.cases > 0 && p.rate.usd_per_kline === 0 && (p.estimate_usd ?? 0) === 0;
 
+/** Stage-2 rows to run as an estimate: `~$X`, or — rows priced at zero, on
+ * readings pi stamped at 0 — "no price", which is not "~$0.00". */
+const runEstimate = (rows: readonly { estimate_usd: number }[]): string => {
+  const sum = rows.reduce((n, r) => n + r.estimate_usd, 0);
+  return rows.length > 0 && !(sum > 0) ? "no price" : `~${usd(sum)}`;
+};
+
 /** One case's cost in a status row: a finished case pi stamped at exactly 0
  * has no price, which is not "$0.00". */
 const caseCostWords = (c: { status: string; cost_usd: number | null }): string =>
@@ -574,7 +581,7 @@ function renderFloor(p: StoredStage2Proposal): string[] {
     out.push(
       `  ${lens} (floor ${ids}) at ${tierName(rows[0]!.tier)}: ${rows.length} row(s) over ${[...new Set(rows.flatMap((r) => r.units))].length} unit(s), ` +
         `${rows.reduce((n, r) => n + r.files.length, 0)} file(s), ${rows.reduce((n, r) => n + r.lines, 0)} lines — ` +
-        `${run.length} to run, ~${usd(run.reduce((n, r) => n + r.estimate_usd, 0))} (${priceLabel(rows[0]!.price)})` +
+        `${run.length} to run, ${runEstimate(run)} (${priceLabel(rows[0]!.price)})` +
         (covered.length ? `; ${covered.length} covered (free)` : "") +
         (over.length
           ? `; OVER BUDGET, left out: ${over.map((r) => r.id).join(", ")} (${usd(over.reduce((n, r) => n + r.estimate_usd, 0))})`
@@ -630,10 +637,8 @@ export function renderProposal(
   if (deep) {
     const own = run.filter((r) => !r.floor);
     const floor = run.filter((r) => r.floor);
-    const sum = (rs: readonly { estimate_usd: number }[]): number =>
-      rs.reduce((n, r) => n + r.estimate_usd, 0);
     out.push(
-      `DEEP: your rows ${own.length} to run, ~${usd(sum(own))}; the floor ${floor.length} to run, ~${usd(sum(floor))}. ` +
+      `DEEP: your rows ${own.length} to run, ${runEstimate(own)}; the floor ${floor.length} to run, ${runEstimate(floor)}. ` +
         "Every lens is told to dig past its row's files; a standard reading covers nothing here, and the floor runs after your rows (the budget fits them first).",
     );
   }
@@ -650,7 +655,7 @@ export function renderProposal(
       return [
         `  ${r.id}: ${rowLensKey(r.lens, r.strategy)} at ${tierName(r.tier)} over ${r.units.join(" + ")}${r.units.length > 1 ? " (cross-module)" : ""} — ${r.files.length} file(s)` +
           (r.tests.length ? ` + ${r.tests.length} paired test(s)` : "") +
-          `, ${r.lines} lines, ~${usd(r.estimate_usd)} (${price})${mark}`,
+          `, ${r.lines} lines, ${r.status === "run" ? runEstimate([r]) : `~${usd(r.estimate_usd)}`} (${price})${mark}`,
         `      ${r.reason}`,
         `      files: ${r.files.map((f) => f.path).join(", ")}`,
         ...(r.tests.length ? [`      tests: ${r.tests.map((f) => f.path).join(", ")}`] : []),
