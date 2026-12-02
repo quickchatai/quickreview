@@ -45,7 +45,7 @@ import { COMPANION_IMAGE, isPinned, piModelFlags, type CompanionConfig } from ".
 import { writeAtomic } from "../channelfs.js";
 import { appStamp } from "../appstamp.js";
 import { TOKEN_FILE } from "./ghread.js";
-import { MEMORY_PORT } from "./memoryurl.js";
+import { MEMORY_PORT, memoryForwardPort } from "./memoryurl.js";
 
 export interface DockerResult {
   ok: boolean;
@@ -635,13 +635,10 @@ export function hostUser(): string {
 }
 
 export class CompanionLifecycle {
-  /** Resolved by ensureUp() before any `docker run`; the constants are the
-   * safe standing answer so runArgv() stays pure and callable in tests. */
-  private wiring: MemoryWiring = {
-    network: MEMORY.network,
-    endpoint: memoryEndpoint(MEMORY.gateway),
-    notes: [],
-  };
+  /** Resolved by ensureUp() before any `docker run`; until then the
+   * constants (and the env's forward port) are the safe standing answer, set
+   * in the constructor, so runArgv() stays pure and callable in tests. */
+  private wiring: MemoryWiring;
 
   constructor(
     readonly cfg: CompanionConfig,
@@ -663,7 +660,13 @@ export class CompanionLifecycle {
     /** Builds the image's context from the app root (`assembleReleaseContext`);
      * injectable so the build argv is assertable without copying a tree. */
     private readonly assembleContext: (ctx: string) => string = assembleReleaseContext,
-  ) {}
+  ) {
+    this.wiring = {
+      network: MEMORY.network,
+      endpoint: memoryEndpoint(MEMORY.gateway, memoryForwardPort(env)),
+      notes: [],
+    };
+  }
 
   /** How long `ensureUp` waits, in `tmux-socket` mode, for the wrapper-run
    * companion's tmux server. A field so tests need not wait it out. */
@@ -1203,7 +1206,9 @@ export class CompanionLifecycle {
     }
     this.wiring = {
       network: MEMORY.network,
-      endpoint: memoryEndpoint(gateway),
+      // The port the forward listens on (`QCR_MEMORY_PORT`, read the way the
+      // forward and the TUI read it), never only the default.
+      endpoint: memoryEndpoint(gateway, memoryForwardPort(this.env)),
       keysFile: usableKeys,
       notes,
     };

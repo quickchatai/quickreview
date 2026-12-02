@@ -41,6 +41,7 @@ import {
   type DockerRunner,
 } from "../src/tui/companion.js";
 import { parseAlert } from "../src/tui/alerts.js";
+import { tuiMemoryBaseUrl } from "../src/tui/memoryurl.js";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -377,6 +378,32 @@ describe("the memory forward", () => {
     expect(forward.DEFAULTS.subnet).toBe(MEMORY.subnet);
     expect(forward.DEFAULTS.gateway).toBe(MEMORY.gateway);
     expect(forward.DEFAULTS.port).toBe(MEMORY.port);
+  });
+
+  // `QCR_MEMORY_PORT` moves the forward's listener (its parseArgs) and the
+  // TUI's own URL; the companion must be told the same port, or the host tab
+  // reaches memory while the container dials a port nothing listens on.
+  // MUTATION: build the endpoint with `memoryEndpoint(gateway)` (the default
+  // port) — red.
+  it("a non-default QCR_MEMORY_PORT reaches the container's endpoint too", async () => {
+    const env = { QCR_MEMORY_PORT: "21933" };
+    const { cfg: fwd } = forward.parseArgs(["status"], env);
+    expect(fwd.port).toBe(21933);
+    expect(tuiMemoryBaseUrl(env)).toBe("http://127.0.0.1:21933");
+    const { runner } = docker([networkUp()]);
+    const lc = new CompanionLifecycle(CFG, runner, env, () => {}, fakeFs({}));
+    const wiring = await lc.resolveMemoryWiring();
+    expect(wiring.endpoint).toBe(`http://${MEMORY.gateway}:${fwd.port}`);
+    expect(lc.runArgv()).toContain(`OPENVIKING_URL=http://${MEMORY.gateway}:21933`);
+    // Unset, it is the shared default.
+    const plain = new CompanionLifecycle(
+      CFG,
+      docker([networkUp()]).runner,
+      {},
+      () => {},
+      fakeFs({}),
+    );
+    expect((await plain.resolveMemoryWiring()).endpoint).toBe(memoryEndpoint(MEMORY.gateway));
   });
 
   it("relays into the memory SIDECAR's own netns — nothing is published on the VM", () => {
