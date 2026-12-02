@@ -16,6 +16,7 @@
 import { spendText } from "@quickchatai/pi-quickreview/src/pricing.js";
 import { zoneDateString } from "./eod.js";
 import { snapshotHeartbeat } from "./heartbeat.js";
+import { opsMode } from "./opsmode.js";
 import { percentile } from "./percentile.js";
 import { CAP_HIT_EVENT } from "./pingpong.js";
 import {
@@ -1036,7 +1037,7 @@ export function renderMetrics(payload: MetricsPayload): string {
   const ops = payload.ops;
   lines.push(
     // Without a snapshot the mode is unknown — never guess "LIVE".
-    `daemon: ${ops.heartbeat === null || ops.dry_run === null ? "mode unknown" : ops.dry_run ? "DRY-RUN" : "LIVE"} · heartbeat ${ops.heartbeat ?? "—"} · ` +
+    `daemon: ${{ unknown: "mode unknown", "dry-run": "DRY-RUN", live: "LIVE" }[opsMode(ops)]} · heartbeat ${ops.heartbeat ?? "—"} · ` +
       `rounds ${ops.running_rounds}/${ops.max_concurrent_rounds ?? "?"} · ` +
       `build ${ops.build ? `${ops.build.sha}${ops.build.at ? ` (${ops.build.at}${ops.build.mode ? `, ${ops.build.mode}` : ""})` : ""}` : "unknown"}`,
   );

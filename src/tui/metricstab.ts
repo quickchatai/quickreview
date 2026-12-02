@@ -21,6 +21,7 @@ import type {
   OpsInfo,
   TimelinePayload,
 } from "../metrics.js";
+import { opsMode } from "../opsmode.js";
 import { spendText } from "@quickchatai/pi-quickreview/src/pricing.js";
 import type { TuiConfig } from "../config.js";
 import type { App } from "./app.js";
@@ -456,16 +457,6 @@ function barsFromRecord(
 
 /** Heartbeats older than this read as a stalled daemon, not a slow tick. */
 export const HEARTBEAT_STALE_S = 300;
-
-/** The daemon's mode as the ops card states it: unknown without a snapshot
- * or a mode in it — "live" is the one label that must never be guessed. The
- * subtitle and the body both read it here, so they cannot disagree. */
-export function opsMode(
-  ops: Pick<OpsInfo, "heartbeat" | "dry_run">,
-): "unknown" | "dry-run" | "live" {
-  if (ops.heartbeat === null || ops.dry_run === null) return "unknown";
-  return ops.dry_run ? "dry-run" : "live";
-}
 
 /**
  * The operations card body: how the daemon is running (mode, heartbeat,
