@@ -1019,7 +1019,7 @@ function bashCPayload(segment: string): LiftedPayload {
   let i = 0;
   while (i < words.length) {
     const w = words[i]!;
-    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w)) {
+    if (ASSIGNMENT_RE.test(w)) {
       i++;
       continue;
     }
@@ -1434,8 +1434,8 @@ export function defaultSecretPathContext(
   cwd: string,
 ): SecretPathContext {
   const home = homeFor(env);
-  const xdg = (env.XDG_CONFIG_HOME ?? "").trim() || `${home}/.config`;
-  const install = (env.QCR_INSTALL ?? "").trim() || "default";
+  const xdg = xdgConfigHome(env, home);
+  const install = qcrInstall(env);
   const configOverride = (env.QCR_CONFIG_HOME ?? "").trim();
   const configDir = configOverride.startsWith("/")
     ? configOverride.replace(/\/+$/, "")
@@ -1474,6 +1474,17 @@ function defaultRunDirs(env: Readonly<Record<string, string | undefined>>): stri
 
 function homeFor(env: Readonly<Record<string, string | undefined>>): string {
   return (env.HOME ?? "").trim() || "/root";
+}
+
+/** The ONE default for `$XDG_CONFIG_HOME`: directory protection and shell-word
+ * expansion both resolve it here, so the two cannot name different paths. */
+function xdgConfigHome(env: Readonly<Record<string, string | undefined>>, home: string): string {
+  return (env.XDG_CONFIG_HOME ?? "").trim() || `${home}/.config`;
+}
+
+/** The ONE default for `$QCR_INSTALL` (see `xdgConfigHome`). */
+function qcrInstall(env: Readonly<Record<string, string | undefined>>): string {
+  return (env.QCR_INSTALL ?? "").trim() || "default";
 }
 
 function expandTilde(p: string, home: string): string {
@@ -1602,14 +1613,7 @@ function checkAppSecretWords(cmd: string, ctx: SecretPathContext): BashCheck {
     }
     // A `cd` moves where every later relative word lands. Approximate on
     // purpose (a subshell's cd leaks forward here) — that errs toward refusal.
-    const p = programIndex(words);
-    if (p >= 0 && basenameOf(dequoteShellWord(words[p]!)) === "cd") {
-      const target = words.slice(p + 1).find((w) => !w.startsWith("-"));
-      if (target !== undefined) {
-        const t = expandShellWord(dequoteShellWord(target), ctx.env);
-        if (!/[*?[$]/.test(t)) cwd = posix.resolve(cwd, t);
-      }
-    }
+    cwd = cwdAfterSegment(words, cwd, (t) => expandShellWord(t, ctx.env));
   }
   return { allowed: true };
 }
@@ -1623,6 +1627,23 @@ function programIndex(words: readonly string[]): number {
     while (p < words.length && (words[p]!.startsWith("-") || ASSIGNMENT_RE.test(words[p]!))) p++;
   }
   return p < words.length ? p : -1;
+}
+
+/** Where a segment leaves the shell's directory: a `cd <target>` moves it to
+ * the (dequoted, then `expand`ed) target unless that target is a glob or an
+ * unexpanded `$`, which cannot be resolved here. Shared by the secret and the
+ * proc scanners so directory tracking is fixed in one place. */
+function cwdAfterSegment(
+  words: readonly string[],
+  cwd: string,
+  expand: (dequoted: string) => string,
+): string {
+  const p = programIndex(words);
+  if (p < 0 || basenameOf(dequoteShellWord(words[p]!)) !== "cd") return cwd;
+  const target = words.slice(p + 1).find((w) => !w.startsWith("-"));
+  if (target === undefined) return cwd;
+  const t = expand(dequoteShellWord(target));
+  return /[*?[$]/.test(t) ? cwd : posix.resolve(cwd, t);
 }
 
 /** Which words of a segment are a pattern/script argument of grep/rg/sed. */
@@ -1700,8 +1721,8 @@ function expandShellWord(w: string, env: SecretPathContext["env"]): string {
   const home = homeFor(env);
   const vars: Record<string, string> = {
     HOME: home,
-    XDG_CONFIG_HOME: (env.XDG_CONFIG_HOME ?? "").trim() || `${home}/.config`,
-    QCR_INSTALL: (env.QCR_INSTALL ?? "").trim() || "default",
+    XDG_CONFIG_HOME: xdgConfigHome(env, home),
+    QCR_INSTALL: qcrInstall(env),
   };
   const out = w.replace(
     /\$\{?(HOME|XDG_CONFIG_HOME|QCR_INSTALL)\}?(?![A-Za-z0-9_])/g,
@@ -1994,14 +2015,7 @@ export function checkProcSecrets(cmd: string, cwd: string): BashCheck {
         const res = judgeProcWord(words[i]!, at);
         if (!res.allowed) return res;
       }
-      const p = programIndex(words);
-      if (p >= 0 && basenameOf(dequoteShellWord(words[p]!)) === "cd") {
-        const target = words.slice(p + 1).find((w) => !w.startsWith("-"));
-        if (target !== undefined) {
-          const t = dequoteShellWord(target);
-          if (!/[*?[$]/.test(t)) at = posix.resolve(at, t);
-        }
-      }
+      at = cwdAfterSegment(words, at, (t) => t);
     }
   }
   return { allowed: true };
