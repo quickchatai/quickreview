@@ -947,7 +947,9 @@ fi
 cp "$LOGS/stub.jsonl" "$WORK/stub.jsonl" 2>/dev/null
 docker logs "$DAEMON" >"$LOGS/daemon.log" 2>&1
 fact ssh_commands "$(wc -l <"$VM/ssh-commands.log") commands crossed the throwaway sshd"
-node "$RH/report.mjs" "$RESULTS" "$FACTS" "$OUT" "$HEAD_FULL" "$RH/findings.md" || log "the report failed"
+REPORT_OK=1
+node "$RH/report.mjs" "$RESULTS" "$FACTS" "$OUT" "$HEAD_FULL" "$RH/findings.md" || { log "the report failed"; REPORT_OK=0; }
 FAILS="$(grep -c -P '\tfail\t' "$RESULTS")"; PASSES="$(grep -c -P '\tpass\t' "$RESULTS")"
 log "done: $PASSES passed, $FAILS failed; report $OUT"
-[[ "$FAILS" == 0 ]]
+# A run whose report was not written is not a pass: the report is what the run is for.
+[[ "$FAILS" == 0 && "$REPORT_OK" == 1 ]]

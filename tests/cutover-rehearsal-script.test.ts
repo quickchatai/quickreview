@@ -106,3 +106,27 @@ describe("cutover-rehearsal.sh login_expiry", () => {
     expect(expiry("")).toBe("");
   });
 });
+
+describe("cutover-rehearsal.sh closing status", () => {
+  // The script's last four statements, run with a report generator that succeeds or fails.
+  // MUTATION: put `|| log "the report failed"` back as the report line's only handler — this fails.
+  function status(reportRc: number, results: string): number | null {
+    const d = scratch();
+    const tsv = join(d, "results.tsv");
+    writeFileSync(tsv, results);
+    const tail = SCRIPT.slice(SCRIPT.indexOf("REPORT_OK=1\n"));
+    expect(tail).toContain('node "$RH/report.mjs"');
+    const body = `
+RESULTS=${tsv}; FACTS=f; OUT=o; HEAD_FULL=h; RH=rh
+log() { :; }
+node() { return ${reportRc}; }
+${tail}`;
+    return spawnSync("bash", ["-c", body]).status;
+  }
+
+  it("returns success only when every check passed and the report was written", () => {
+    expect(status(0, "A\tpass\tt\td\n")).toBe(0);
+    expect(status(1, "A\tpass\tt\td\n")).not.toBe(0);
+    expect(status(0, "A\tfail\tt\td\n")).not.toBe(0);
+  });
+});
