@@ -1702,10 +1702,11 @@ export function installDeployHooks(
     theApp.repaint();
   };
 
-  // A saved ceremony is resumed BEHIND the first frame — on the first poll,
-  // or the first paint of this tab, whichever comes first — because resuming
-  // it reads the journal, sends drain commands, attaches to the detached run
-  // and reloads the target: none of that may precede the frame.
+  // A saved ceremony is resumed BEHIND the first frame, because resuming it
+  // reads the journal, sends drain commands, attaches to the detached run,
+  // reloads the target and prints notices: none of that may precede the
+  // frame, or it lands on the normal screen. Until then `press` still refuses
+  // a new deploy, because the journal says the drain is owned.
   let restored = false;
   const restore = (theApp: App): void => {
     if (restored) return;
@@ -1779,17 +1780,21 @@ export function installDeployHooks(
     }
     void load().then(() => observeDrain(theApp));
   };
+  // The one trigger: right after the first frame (App.whenPainted), which in
+  // run() precedes the poller's first tick — so the restore never precedes
+  // the frame, and nothing resumes before it.
+  app.whenPainted(() => restore(app));
 
   const screen = (theApp: App, cols: number, rows: number): Frame => {
-    if (!restored) queueMicrotask(() => restore(theApp));
-    if (!st.loaded && !st.loading) void load();
+    // After the paint, never inside it: a TUI resumed on this tab paints it as
+    // its first frame, and nothing external may run before that frame is
+    // written (the load starts with ssh and git). `load` is single-flight, so
+    // the paints queued meanwhile start one load.
+    if (!st.loaded && !st.loading) queueMicrotask(() => void load());
     return renderDeployTab(st, theApp.view.dryRun, cols, rows);
   };
 
-  chainOnPoll(app, (theApp) => {
-    restore(theApp);
-    observeDrain(theApp);
-  });
+  chainOnPoll(app, observeDrain);
 
   // One press = arm; a second press of the same button inside the confirm
   // window starts the drain ceremony (deploy) or the power process.

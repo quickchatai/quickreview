@@ -1,7 +1,8 @@
 // `qcr tui [pr]` entry point. Wires the real ssh runner; the optional PR
 // number opens the board with that PR selected.
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { liveConfigPath, loadConfig, sandboxRoot, type Config } from "../config.js";
+import { operatorStateDir } from "../homes.js";
 import type { TuiDriver } from "./actions.js";
 import { App } from "./app.js";
 import { deployHost, powerActionFor, type DeployState } from "./deploytab.js";
@@ -124,6 +125,17 @@ troubleshooting:
                      extended-keys passthrough there too
 `;
 
+/** The first-launch key map's marker: in the operator state dir
+ * (src/homes.ts `operatorStateDir`) — `<root>/state` for a checkout and the
+ * image, the state home for an installed package, never inside a package a
+ * root-owned prefix refuses to write and an update replaces. */
+export function tuiHelpMarker(
+  root: string = sandboxRoot(),
+  env: Parameters<typeof operatorStateDir>[1] = process.env,
+): string {
+  return join(operatorStateDir(root, env), "tui-help-shown");
+}
+
 /** Flags the TUI owns; everything else is the (optional) deep-link target. */
 export interface TuiArgs {
   target: string | undefined;
@@ -237,16 +249,17 @@ export function buildTuiDriver(
       prep();
       app.tab = "digest";
       app.repaint();
-      // Page to the day through the tab's own [ / ] keys so content loads.
-      // files are date-named ASCENDING (parseDigestList sorts); back counts
-      // BACK from the newest file. An unlisted digest is a failed result —
-      // including when the listing itself has not happened or failed.
+      // A JUMP to the day: the store lands on it and reads that one digest —
+      // never a `[` per day crossed, each of which would start its own read
+      // over ssh. Files are date-named ASCENDING (parseDigestList sorts); back
+      // counts BACK from the newest file. An unlisted digest is a failed
+      // result — including when the listing itself has not happened or failed.
       const files = learning.store.digest.files ?? [];
       const i = files.findIndex((f) => f.startsWith(date));
       if (i < 0) throw new Error(`no digest for ${date}`);
       const target = files.length - 1 - i;
-      const delta = target - learning.store.digest.back;
-      for (let k = 0; k < Math.abs(delta); k++) app.pressKey(delta > 0 ? "[" : "]");
+      if (target !== learning.store.digest.back) learning.store.showDigest(target);
+      app.repaint();
     },
     memoryView: (opts) => {
       prep();
@@ -259,10 +272,26 @@ export function buildTuiDriver(
         // result, not a silent no-op.
         const ordered = memoryOrder(learning.store.entries, mem.filter);
         const i = ordered.findIndex((e) => e.day === opts.day);
-        if (i < 0)
+        if (i < 0) {
+          // "No entries that day" is a fact only from a read that saw
+          // everything: before the timeline has been read, or from a read a
+          // namespace did not answer, the day may well hold entries.
+          if (!learning.store.memLoaded) {
+            learning.store.ensureMemory(); // start the read the answer waits on
+            app.repaint();
+            throw new Error(
+              `memory has not been read yet — nothing to say about ${opts.day}; ask again once the memory tab has loaded`,
+            );
+          }
+          const gap = learning.store.memError ?? learning.store.memWarn;
+          if (gap !== undefined)
+            throw new Error(
+              `memory not fully readable — ${opts.day} may hold entries nobody could see: ${gap}`,
+            );
           throw new Error(
             `no memory entries on ${opts.day}${mem.filter ? ` under #${mem.filter}` : ""}`,
           );
+        }
         mem.sel = i;
         mem.selKey = entryKey(ordered[i]!);
       }
@@ -329,8 +358,14 @@ export function buildTuiDriver(
       app.tab = "deploy";
       app.repaint();
       if (action === "abort") {
-        if (!deployState.run) throw new Error("deploy_tab abort refused — no run in flight");
-        app.pressKey("x"); // kills a running run (closes a finished log otherwise)
+        // Only a RUNNING run is abortable. On a finished one the tab's `x`
+        // closes the result the operator is reading — and on a failed deploy
+        // acknowledges it, clearing its ceremony — none of which is an abort.
+        if (!deployState.run?.running)
+          throw new Error(
+            `deploy_tab abort refused — no run in flight${deployState.run ? " (the finished result stays on screen)" : ""}`,
+          );
+        app.pressKey("x"); // kills a running run
         return;
       }
       if (action === "deploy") {
@@ -527,13 +562,13 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
   /** Suspend the TUI, run something on the real terminal, come back. */
   const onRealTerminal = (fn: () => void): void => {
     // Quit can land mid-flight (the operator presses `s`, then Ctrl-C twice
-    // while the probes run). The terminal is already restored by then, so
-    // going back into the alt screen would leave a blank alternate screen with
-    // no TUI behind it. Run the work plainly and leave the terminal alone.
-    if (app.isStopped()) {
-      fn();
-      return;
-    }
+    // while the probes run). Nothing is run then: the work is an interactive
+    // prompt the operator asked for from a TUI they have since left, and
+    // starting it on the shell they quit back to would be a prompt nobody
+    // asked that shell for (and the terminal is already restored, so going
+    // back into the alt screen would leave a blank screen with no TUI behind
+    // it either).
+    if (app.isStopped()) return;
     app.suspend();
     try {
       if (input.isTTY) input.setRawMode(false);
@@ -568,11 +603,11 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
   const { openUrlDetached } = await import("./openurl.js");
   const { existsSync, mkdirSync, readFileSync, writeFileSync } = await import("node:fs");
   app.hooks.openUrl = (url) => openUrlDetached(url, (line) => app.notice(line));
-  const marker = join(sandboxRoot(), "state", "tui-help-shown");
+  const marker = tuiHelpMarker();
   app.hooks.helpSeen = {
     get: () => existsSync(marker),
     set: () => {
-      mkdirSync(join(sandboxRoot(), "state"), { recursive: true });
+      mkdirSync(dirname(marker), { recursive: true });
       writeFileSync(marker, new Date().toISOString());
     },
   };
@@ -1117,6 +1152,9 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
     );
     pendingReconnect = (async () => {
       let d = await triageConnection(cfg, triageDeps);
+      // The operator quit while the probes ran: there is no one to prompt and
+      // no board to report to, so the check simply ends here.
+      if (app.isStopped()) return;
       // A missing key is the one class the operator can clear from here: `s`
       // is them asking for the single native passphrase prompt. A wedged
       // master or a dead host is reported with its command instead — prompting
@@ -1125,7 +1163,9 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
         onRealTerminal(() => {
           ensureSshMaster(cfg);
         });
+        if (app.isStopped()) return;
         d = await triageConnection(cfg, triageDeps);
+        if (app.isStopped()) return;
       }
       applyDiagnosis(d);
       // Awaited, not fired and forgotten: it is part of "re-run the check and

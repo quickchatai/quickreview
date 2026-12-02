@@ -133,7 +133,8 @@ export interface AppHooks {
   setup?: (app: App) => void;
   /** Open a URL in the user's browser (default: xdg-open, detached). */
   openUrl?: (url: string) => void;
-  /** First-launch marker (read, write). Default: state/tui-help-shown. */
+  /** First-launch marker (read, write); `index.ts` keeps it at
+   * `tuiHelpMarker()`. A throw from either is absorbed by run(). */
   helpSeen?: { get(): boolean; set(): void };
   /** Called after every poll and every events refresh — the ambient
    * feed writer hangs off this (daemon-owned cadence). */
@@ -530,14 +531,47 @@ export class App {
     this.input.resume();
     this.input.on("data", this.onData);
     this.out.on("resize", this.onResize);
-    if (this.hooks.helpSeen && !this.hooks.helpSeen.get()) {
+    // The first-launch key map is a convenience, and its marker is a file:
+    // one that cannot be read shows the map, one that cannot be written shows
+    // it again next launch — neither is ever a TUI that does not open.
+    const helpSeen = this.hooks.helpSeen;
+    let seen = true;
+    try {
+      seen = helpSeen?.get() ?? true;
+    } catch {
+      seen = false;
+    }
+    if (!seen) {
       this.view.help = true;
-      this.hooks.helpSeen.set();
+      try {
+        helpSeen?.set();
+      } catch {
+        /* unwritable marker: the key map shows again next launch */
+      }
     }
     this.repaint();
+    // Work that had to wait for the first frame, now that it is written.
+    for (const fn of this.firstFrameQueue.splice(0)) {
+      try {
+        fn();
+      } catch {
+        /* a deferred start reports itself; it never breaks the TUI's start */
+      }
+    }
     this.poller.start();
     await new Promise<void>((resolve) => (this.quitResolve = resolve));
     this.teardown();
+  }
+
+  private readonly firstFrameQueue: Array<() => void> = [];
+
+  /** Run `fn` right after run() paints the first frame — at once when that
+   * has happened. For work wired in phase 0 that is external (a command, a
+   * spawn, a remote read) or writes a notice: nothing of the kind may precede
+   * the first frame (AGENTS.md invariant 9; tests/tui-startup.test.ts). */
+  whenPainted(fn: () => void): void {
+    if (this.started) fn();
+    else this.firstFrameQueue.push(fn);
   }
 
   /** Set once teardown has restored the terminal. From then on nothing may
@@ -668,9 +702,10 @@ export class App {
    * it never fights the operator for the keyboard. The hot reload deliberately
    * does NOT consult it — every build reloads (see reload.ts).
    *
-   * The help overlay and the quit prompt count: each owns the NEXT keystroke,
-   * so an action's synthesized key would only dismiss help or answer the
-   * prompt, and the action would read as done when nothing happened. */
+   * A modal counts — the help overlay (the key map) and the quit prompt: each
+   * owns the NEXT keystroke as its answer, so an action's synthesized key
+   * would only dismiss help or answer the prompt, and the action would read
+   * as done when nothing happened. */
   isBusy(): boolean {
     return (
       this.suspended ||

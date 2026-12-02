@@ -83,6 +83,8 @@ import type { OutcomeCapture } from "./outcomes.js";
 import type { Learner, MineReport } from "./learner/learner.js";
 import type { CurationStatus } from "./learner/status.js";
 import { remoteSandboxRoot, resolveLayout } from "./tui/layout.js";
+import type { RouteFacts } from "./tui/route.js";
+import type { SshRunner } from "./tui/remote.js";
 
 export { drainPayload } from "./tui/deploy-drain.js";
 
@@ -91,6 +93,17 @@ export { drainPayload } from "./tui/deploy-drain.js";
  * checkout's or the image's `state/` otherwise. */
 function stateDir(): string {
   return operatorStateDir(sandboxRoot());
+}
+
+/** The config a verb that reaches the daemon over `[tui]` runs on: `[tui]`
+ * routed as `qcr tui` routes it (src/tui/route.ts `routedConfig`). */
+async function operatorConfig(
+  cfg: Config,
+  facts?: RouteFacts,
+  say?: (line: string) => void,
+): Promise<Config> {
+  const { routedConfig } = await import("./tui/route.js");
+  return routedConfig(cfg, facts, say);
 }
 
 function openStore(): StateStore {
@@ -429,7 +442,7 @@ async function cmdShadowReport(days: number, json: boolean): Promise<number> {
 async function cmdLessonSwitch(
   sub: Extract<LessonsSubcommand, { kind: "switch" }>,
 ): Promise<number> {
-  const cfg = loadConfig();
+  const cfg = await operatorConfig(loadConfig());
   const { runnerFor } = await import("./tui/remote.js");
   const { LessonSwitchSender, lessonUriOf } = await import("./tui/lessonswitch.js");
   const cmd: import("./tui/lessonswitch.js").LessonSwitchCommand =
@@ -1055,7 +1068,19 @@ const HISTORY_USAGE =
  * TUI's route and writes the result into THIS install's state home — the only
  * place the raw comments ever land.
  */
-export async function cmdHistory(rest: string[]): Promise<number> {
+export async function cmdHistory(
+  rest: string[],
+  deps: {
+    /** The loaded config; default `loadConfig()`. */
+    config?: Config;
+    /** The stack's route facts (src/tui/route.ts); default: read them. */
+    routeFacts?: RouteFacts;
+    /** The transport for the ROUTED `[tui]`; default `runnerFor`. */
+    runnerFor?: (tui: TuiConfig) => SshRunner;
+    stateHome?: string;
+    log?: (line: string) => void;
+  } = {},
+): Promise<number> {
   const sub = rest[0];
   const months = intFlag(rest, "--months", HISTORY_USAGE);
   if (sub === "digest") {
@@ -1083,17 +1108,20 @@ export async function cmdHistory(rest: string[]): Promise<number> {
     const { runnerFor } = await import("./tui/remote.js");
     const { pullReviewHistory } = await import("./tui/historypull.js");
     const { stateHome } = await import("./install.js");
-    const cfg = loadConfig();
+    const log = deps.log ?? ((line: string) => console.log(line));
+    // The board's route, not the file's: on a compose stack with no ssh_host
+    // the digest is read from the local daemon, as `qcr tui` reads it.
+    const cfg = await operatorConfig(deps.config ?? loadConfig(), deps.routeFacts, log);
     const r = await pullReviewHistory({
       tui: cfg.tui,
-      ssh: runnerFor(cfg.tui),
-      stateHome: stateHome(),
+      ssh: (deps.runnerFor ?? runnerFor)(cfg.tui),
+      stateHome: deps.stateHome ?? stateHome(),
       repo: cfg.github.repo,
       ...(months !== undefined ? { months } : {}),
-      log: (line) => console.log(line),
+      log,
     });
     if (!r.ok) {
-      console.log(`✖ ${r.reason}`);
+      log(`✖ ${r.reason}`);
       return 1;
     }
     return 0;
@@ -1310,7 +1338,7 @@ async function cmdDrain(rest: string[]): Promise<number> {
   // Honour [tui] target — on the laptop topology the same command
   // file write runs against local docker instead of ssh.
   const { runnerFor } = await import("./tui/remote.js");
-  const cfg = loadConfig();
+  const cfg = await operatorConfig(loadConfig());
   return runDrain(on, { cfg, ssh: runnerFor(cfg.tui), log: (l) => console.log(l) }, hold);
 }
 
@@ -1369,7 +1397,7 @@ async function cmdPrLever(
   rest: string[],
 ): Promise<number> {
   const cmd = parsePrLeverArgs(verb, rest);
-  const cfg = loadConfig();
+  const cfg = await operatorConfig(loadConfig());
   const { runnerFor } = await import("./tui/remote.js");
   const { PrLeverSender, renderPrLever } = await import("./tui/prpause.js");
   const ssh = runnerFor(cfg.tui);
@@ -1429,7 +1457,7 @@ async function cmdTakeover(
   rest: string[],
 ): Promise<number> {
   const pr = parseTakeoverArgs(rest);
-  const cfg = loadConfig();
+  const cfg = await operatorConfig(loadConfig());
   const { runnerFor } = await import("./tui/remote.js");
   const { LiveControlSender } = await import("./tui/livecontrol.js");
   const outcome = await new LiveControlSender(cfg.tui, runnerFor(cfg.tui)).send(
@@ -1486,7 +1514,7 @@ export async function cmdMessage(
   if (!sender) {
     const { runnerFor } = await import("./tui/remote.js");
     const { LiveControlSender } = await import("./tui/livecontrol.js");
-    const cfg = loadConfig();
+    const cfg = await operatorConfig(loadConfig());
     sender = new LiveControlSender(cfg.tui, runnerFor(cfg.tui));
   }
   const out = await sender.send(
@@ -1767,13 +1795,14 @@ export async function cmdMemory(rest: string[]): Promise<number> {
     // The journal lives with the store: in the daemon container, or in the
     // memory sidecar (whose app root is /opt/qcr) under `endpoint = "remote"`.
     const { tuiMemoryContainer } = await import("./tui/memforward.js");
-    const memoryContainer = tuiMemoryContainer(cfg.tui);
+    const routed = await operatorConfig(cfg);
+    const memoryContainer = tuiMemoryContainer(routed.tui);
     // The daemon container's app root follows its `qcr.layout` label.
     const { runnerFor } = await import("./tui/remote.js");
-    await resolveLayout(cfg.tui, runnerFor(cfg.tui));
+    await resolveLayout(routed.tui, runnerFor(routed.tui));
     const script = reembedScriptPath(
-      memoryContainer === cfg.tui.container,
-      remoteSandboxRoot(cfg.tui),
+      memoryContainer === routed.tui.container,
+      remoteSandboxRoot(routed.tui),
     );
     console.log(
       "done. The daemon's journal still lists these namespaces as awaiting you; receipt them in the container so the heartbeat stops naming them:\n" +
@@ -2034,17 +2063,18 @@ async function cmdArchive(rest: readonly string[], json: boolean): Promise<numbe
   if (args.verb === "run" || args.verb === "restore") {
     const { runnerFor } = await import("./tui/remote.js");
     const { ArchiveOpSender, renderArchiveOp } = await import("./tui/archiveops.js");
+    const routed = await operatorConfig(cfg);
     const cmd: import("./tui/archiveops.js").ArchiveOpCommand =
       args.verb === "run"
         ? { command: "archive-run" }
         : { command: "archive-restore", pr: args.pr };
     if (!json) {
-      await resolveLayout(cfg.tui, runnerFor(cfg.tui));
+      await resolveLayout(routed.tui, runnerFor(routed.tui));
       console.log(
-        `${cmd.command}${"pr" in cmd ? ` ${cmd.pr}` : ""} → ${cfg.tui.ssh_host}:${remoteSandboxRoot(cfg.tui)}/commands/operator/`,
+        `${cmd.command}${"pr" in cmd ? ` ${cmd.pr}` : ""} → ${routed.tui.ssh_host}:${remoteSandboxRoot(routed.tui)}/commands/operator/`,
       );
     }
-    const res = await new ArchiveOpSender(cfg.tui, runnerFor(cfg.tui)).send(cmd);
+    const res = await new ArchiveOpSender(routed.tui, runnerFor(routed.tui)).send(cmd);
     if (json) console.log(JSON.stringify(res));
     else for (const line of renderArchiveOp(cmd, res)) console.log(line);
     return res.ok ? 0 : 1;

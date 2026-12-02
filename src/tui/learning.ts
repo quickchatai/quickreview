@@ -489,10 +489,16 @@ export class LearningStore {
 
   /** Page the digest by `dir` days (+1 older, −1 newer). False at a boundary. */
   pageDigest(dir: 1 | -1): boolean {
+    return this.showDigest(this.digest.back + dir);
+  }
+
+  /** Show the listed digest `back` days back from the newest — ONE content
+   * read for the day landed on, however many days the jump crosses. False
+   * when `back` is outside the listing. */
+  showDigest(back: number): boolean {
     const files = this.digest.files ?? [];
-    const next = this.digest.back + dir;
-    if (next < 0 || next >= files.length) return false;
-    this.digest.back = next;
+    if (!Number.isInteger(back) || back < 0 || back >= files.length) return false;
+    this.digest.back = back;
     this.digest.scroll = 0;
     this.digest.scrollMax = undefined; // the other day's rows bound nothing here
     this.digest.content = undefined;

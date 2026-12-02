@@ -547,8 +547,10 @@ export async function cmdOpen(rest: string[], json: boolean): Promise<number> {
     env: process.env,
     out: (l) => console.log(l),
     fetchPr: async (o) => {
-      // The bot's box, over the TUI's own runner: `[tui] ssh_host` / `target`.
-      const cfg = loadConfig();
+      // The bot's box, over the TUI's own runner and the TUI's own route
+      // (`[tui] ssh_host` / `target`, routed as `qcr tui` routes them).
+      const { routedConfig } = await import("./tui/route.js");
+      const cfg = routedConfig(loadConfig());
       const { runnerFor } = await import("./tui/remote.js");
       const { pullPrSession } = await import("./openpr.js");
       const { extractPr } = await import("./archive/extract.js");
