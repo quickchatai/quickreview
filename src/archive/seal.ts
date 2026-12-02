@@ -585,6 +585,17 @@ export async function recoverSeals(
       continue;
     }
     deps.adb.closeFile(entry.file);
+    // Another connection keeping rows in the -wal: the file's bytes (and so the
+    // .gz) do not hold them, and removing the SQLite files would delete them.
+    const openWal = await identityOrNull(`${path}-wal`);
+    if (openWal && openWal.size > 0) {
+      problem(
+        entry.file,
+        "open_wal_nonempty",
+        `${entry.file} has a ${gzName} beside it, but its -wal holds ${openWal.size} byte(s) — left as found`,
+      );
+      continue;
+    }
     const before = await identityOrNull(path);
     const [file, back] = await Promise.all([
       fileDigest(path, rate),

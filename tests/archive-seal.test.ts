@@ -619,6 +619,30 @@ describe("seal crash recovery", () => {
     },
   );
 
+  it("an OPEN month whose -wal still holds committed rows is never finished as a duplicate", async () => {
+    const r = await moved();
+    r.adb.close();
+    const gz = gzipSync(readFileSync(join(r.dir, SEP)));
+    writeFileSync(join(r.dir, `${SEP}.gz`), gz);
+    // A second connection keeps the WAL non-empty after the archive db closes.
+    const other = new Database(join(r.dir, SEP));
+    try {
+      other.pragma("journal_mode = WAL");
+      other.pragma("wal_autocheckpoint = 0");
+      other.exec("CREATE TABLE IF NOT EXISTS wal_only(x)");
+      other.exec("INSERT INTO wal_only VALUES (1)");
+      const adb = await r.reopen();
+      const rec = await recoverSeals({ adb, maxBytesPerS: 1e12, now: () => new Date(T0) });
+      expect(rec.problems).toEqual([
+        expect.objectContaining({ file: SEP, code: "open_wal_nonempty" }),
+      ]);
+      expect(existsSync(join(r.dir, SEP))).toBe(true);
+      expect(adb.entry(SEP)?.state).toBe("open");
+    } finally {
+      other.close();
+    }
+  });
+
   it("a SEALED month whose .sqlite outlived the crash: removed once it is a verified duplicate, kept when it is not", async () => {
     for (const tamper of [false, true]) {
       const r = await moved();
