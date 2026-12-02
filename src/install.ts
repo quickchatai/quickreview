@@ -244,7 +244,14 @@ export type ProfileMigrateOutcome =
  * trees that differ only in one are different profiles. */
 function treeFiles(dir: string): Map<string, Buffer | null> {
   const out = new Map<string, Buffer | null>();
+  // Real directories on the current walk path: a link back into one of them
+  // is a cycle, not a profile to descend into forever.
+  const active = new Set<string>();
   const walk = (rel: string): void => {
+    const real = realpathSync(join(dir, rel));
+    if (active.has(real))
+      throw new Error(`profile contains a directory link cycle: ${join(dir, rel)}`);
+    active.add(real);
     for (const entry of readdirSync(join(dir, rel), { withFileTypes: true })) {
       const path = rel === "" ? entry.name : join(rel, entry.name);
       // A symlinked directory is walked like a real one (never read as a file).
@@ -253,6 +260,7 @@ function treeFiles(dir: string): Map<string, Buffer | null> {
         walk(path);
       } else out.set(path, readFileSync(join(dir, path)));
     }
+    active.delete(real);
   };
   walk("");
   return out;
@@ -355,10 +363,15 @@ interface ProfileRepairPlan {
   links: ProfileLinkRepair[];
 }
 
+/** A per-name alias: the home entry is the checkout's own path or links into it. */
+function isAliased(from: string, to: string): boolean {
+  return samePath(from, to) || (isDirectory(to) && linksInto(to, from));
+}
+
 function profileRepairPlan(path: string, from: string, to: string): ProfileRepairPlan {
   if (!existsSync(path)) return { version: 1, from, to, links: [] };
   if (!lstatSync(path).isFile() || statSync(path).size > 1_000_000)
-    throw new Error("invalid profile repair journal");
+    throw new Error(`invalid profile repair journal ${path}: not a regular file under 1 MB`);
   const plan = JSON.parse(readFileSync(path, "utf8")) as ProfileRepairPlan;
   if (
     plan.version !== 1 ||
@@ -376,7 +389,9 @@ function profileRepairPlan(path: string, from: string, to: string): ProfileRepai
         link.path.split(/[\\/]/).some((part) => part === "" || part === "." || part === ".."),
     )
   )
-    throw new Error("invalid profile repair journal");
+    throw new Error(
+      `invalid profile repair journal ${path}: version, from/to bases or a link entry does not match this migration`,
+    );
   return plan;
 }
 
@@ -543,8 +558,7 @@ export function migrateProfiles(opts: { root: string; env?: InstallEnv }): Profi
     if (
       !isDirectory(from) ||
       !existsSync(to) ||
-      samePath(from, to) ||
-      (isDirectory(to) && linksInto(to, from))
+      isAliased(from, to)
     )
       continue;
     const equal = isDirectory(to) && sameTree(from, to);
@@ -621,7 +635,7 @@ export function migrateProfiles(opts: { root: string; env?: InstallEnv }): Profi
       }
       // Per-name identity: the base-dir check does not see a home profile
       // linked to the checkout's, and "deduplicating" that deletes the only copy.
-      if (samePath(from, to) || (isDirectory(to) && linksInto(to, from))) {
+      if (isAliased(from, to)) {
         outcomes.push({ kind: "aliased", name, from, to });
         continue;
       }
