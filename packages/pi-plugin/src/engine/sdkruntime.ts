@@ -31,6 +31,7 @@ import { calculateCost } from "@earendil-works/pi-ai";
 import type { AgentSession, AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import { splitModelSpec, type ThinkingLevel } from "../reviewconfig.js";
 import { TurnBudget, type BudgetReason } from "./budget.js";
+import { usageCost } from "../pricing.js";
 import { trackSession } from "./livesessions.js";
 import type { HostSessionSpec, PiHost } from "./pisdk.js";
 import {
@@ -207,6 +208,9 @@ class SdkSession implements RuntimeSession {
     timer?.unref?.();
     try {
       const result = await this.session.compact();
+      // The summary's spend, metered as a turn's is: under a cap
+      // (budget.ts `TurnBudget`, which meters nothing without one).
+      if (limits?.capUsd !== undefined) this.spentUsd += usageCost(result.usage?.cost);
       return { status: "compacted", tokensBefore: result.tokensBefore };
     } catch (e) {
       return {

@@ -925,6 +925,36 @@ describe("compaction through ledger-pin", () => {
     );
   });
 
+  // The summary is a paid request like a turn: the round's price is every
+  // call it made, the summary's included.
+  // MUTATION: drop the compaction_end case from EventCostMeter.add — the
+  // summary's call is missing from total_usd, and this fails.
+  it("what the summary cost is in the round's total_usd", async () => {
+    faux = pricedFaux(() => 0.25);
+    const filler = "word ".repeat(400);
+    const ledger = "LEDGER PR #7 @ aaaaaaa\n- [ ] src/a.ts:2 off-by-one\n";
+    const { code } = await round(
+      `ORDER ${filler}\n`,
+      script([bash("echo reading"), say(`ROUND DONE ${filler}\n\n${ledger}`)]),
+    );
+    expect(code).toBe(EXIT.ok);
+    expect(daemon.of("compacted")[0]!.body).toMatchObject({ status: "compacted" });
+    // Two answers of the main session, and at least one summary call.
+    const calls = faux.state.callCount;
+    expect(calls).toBeGreaterThan(2);
+    expect(daemon.of("done")[0]!.body["total_usd"]).toBeCloseTo(0.25 * calls, 9);
+    // The daemon's transcript measurement reads the same figure off the JSONL,
+    // where pi records the summary's usage on the compaction entry.
+    // MUTATION: drop the compaction entry from usage.ts assistantUsage — the
+    // measurement misses the summary, and this fails.
+    const measured = await new TranscriptIndex().measure({
+      sessionDir: world.sessionDir,
+      startedAt: "2000-01-01T00:00:00.000Z",
+      finishedAt: "2100-01-01T00:00:00.000Z",
+    });
+    expect(measured.usage?.cost_usd).toBeCloseTo(0.25 * calls, 9);
+  });
+
   it("is skipped when the spec says so", async () => {
     const { code } = await round("ORDER\n", script([say("ok")]), { compact: false });
     expect(code).toBe(EXIT.ok);

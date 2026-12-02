@@ -45,6 +45,7 @@ import {
   type PortHarness,
 } from "./helpers/port-contract.js";
 import { pricedFaux } from "./helpers/priced-faux.js";
+import { EventCostMeter } from "@quickchatai/pi-quickreview/src/pricing.js";
 
 useOfflineGuard({ loopback: true });
 
@@ -393,9 +394,11 @@ describe("[sdkRuntime] a compaction runs inside the budget it is given", () => {
   let dir: string;
   let host: PiHost | undefined;
   let summaries: number;
+  let pricedCalls: number;
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), "sdk-compact-"));
     summaries = 0;
+    pricedCalls = 0;
   });
   afterEach(() => {
     host?.dispose();
@@ -406,8 +409,8 @@ describe("[sdkRuntime] a compaction runs inside the budget it is given", () => {
   /** A file-backed session two turns long on a model whose catalog prices
    * output at `output` dollars a million, its summary request answered at
    * once (`ok`) or never until aborted (`hang`). */
-  async function twoTurns(summary: "ok" | "hang", output = 0) {
-    const faux = fauxProvider({
+  async function twoTurns(summary: "ok" | "hang", output = 0, each?: number, capUsd?: number) {
+    const opts = {
       provider: "faux",
       models: [
         {
@@ -417,7 +420,16 @@ describe("[sdkRuntime] a compaction runs inside the budget it is given", () => {
           cost: { input: 0, output, cacheRead: 0, cacheWrite: 0 },
         },
       ],
-    });
+    };
+    // `each`: every answer, the summary's too, carries that price (the faux
+    // alone prices everything at 0).
+    const faux =
+      each === undefined
+        ? fauxProvider(opts)
+        : pricedFaux(() => {
+            pricedCalls++;
+            return each;
+          }, opts);
     faux.setResponses(
       Array.from(
         { length: 10 },
@@ -451,8 +463,9 @@ describe("[sdkRuntime] a compaction runs inside the budget it is given", () => {
       sessionFile: join(dir, "session.jsonl"),
       limits: { timeoutMs: 20_000 },
     });
-    await s.prompt(`one ${"y".repeat(400)}`);
-    await s.followUp(`two ${"z".repeat(400)}`);
+    const limits = capUsd === undefined ? undefined : { timeoutMs: 20_000, capUsd };
+    await s.prompt(`one ${"y".repeat(400)}`, limits);
+    await s.followUp(`two ${"z".repeat(400)}`, limits);
     return s;
   }
 
@@ -461,6 +474,31 @@ describe("[sdkRuntime] a compaction runs inside the budget it is given", () => {
     expect(await s.compact!()).toMatchObject({ status: "compacted" });
     expect(summaries).toBe(1);
     await s.dispose();
+  });
+
+  // A summary is a paid request like a turn: what it cost is in the session's
+  // spend (what a later cap is held against) and in the event stream the
+  // round's price is read from (`EventCostMeter`, the worker's total_usd).
+  // MUTATION: drop the summary's usage from SdkSession.compact's spend — the
+  // spend stays at the two turns', and this fails.
+  // MUTATION: drop the compaction_end case from EventCostMeter.add — the
+  // stream's price stays at the two turns', and this fails.
+  it("what the summary cost is in the session's spend and the stream's price", async () => {
+    // Metered as a turn is: under a dollar cap.
+    const s = await twoTurns("ok", 0, 0.5, 100);
+    expect(pricedCalls).toBe(2);
+    expect(s.stats().spentUsd).toBeCloseTo(1, 9);
+    expect(await s.compact!({ timeoutMs: 20_000, capUsd: 99 })).toMatchObject({
+      status: "compacted",
+    });
+    // pi's summary may take more than one request (the history, the split
+    // turn's prefix): every one of them is paid for.
+    expect(pricedCalls).toBeGreaterThan(2);
+    expect(s.stats().spentUsd).toBeCloseTo(0.5 * pricedCalls, 9);
+    await s.dispose();
+    const meter = new EventCostMeter();
+    for (const line of readFileSync(join(dir, "events.jsonl"), "utf8").split("\n")) meter.add(line);
+    expect(meter.costUsd).toBeCloseTo(0.5 * pricedCalls, 9);
   });
 
   // MUTATION: ignore `limits` in SdkSession.compact — a summary with no time

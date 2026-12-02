@@ -116,7 +116,7 @@ function toolEventCost(
 const LEDGER = "\0ledger";
 
 /** A pi `--mode json` stream's running price. An assistant `message_end` adds
- * its own price. A lens tool call (`subagent`/`launch_plan`, or `lens`/
+ * its own price, and a `compaction_end` its summary's (`result.usage`). A lens tool call (`subagent`/`launch_plan`, or `lens`/
  * `lens_wave`) prices its lens children twice over its life: each `tool_execution_update` carries what they have
  * spent so far (counted as the largest value seen for that toolCallId — the
  * figure only grows, and a repeated or reordered update adds nothing), and the
@@ -189,6 +189,17 @@ export class EventCostMeter {
       const usd = num(e.message.usage?.cost?.total);
       this.total += usd;
       if (isUnpricedUsage(e.message.usage)) this.unpriced++;
+      return usd;
+    }
+    // A compaction's summary is a paid request of its own, which no
+    // message_end reports: pi prices it on the compaction's result. A
+    // compaction that ended with no result (aborted, failed) reports nothing.
+    if (e.type === "compaction_end") {
+      const usage = (e.result as { usage?: { cost?: { total?: unknown } } } | null | undefined)
+        ?.usage;
+      const usd = num(usage?.cost?.total);
+      this.total += usd;
+      if (isUnpricedUsage(usage)) this.unpriced++;
       return usd;
     }
     if (

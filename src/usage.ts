@@ -90,17 +90,19 @@ interface JsonlRecord {
     role?: unknown;
     toolName?: unknown;
     details?: { results?: unknown };
-    // Live-verified shape (VM): {input, output, cacheRead, cacheWrite,
-    // reasoning, totalTokens, cost: {input, output, cacheRead, cacheWrite, total}}.
-    usage?: {
-      input?: unknown;
-      output?: unknown;
-      cacheRead?: unknown;
-      reasoning?: unknown;
-      cost?: { total?: unknown };
-    };
+    usage?: MessageUsage;
   };
   [k: string]: unknown;
+}
+
+/** Live-verified shape (VM): {input, output, cacheRead, cacheWrite,
+ * reasoning, totalTokens, cost: {input, output, cacheRead, cacheWrite, total}}. */
+interface MessageUsage {
+  input?: unknown;
+  output?: unknown;
+  cacheRead?: unknown;
+  reasoning?: unknown;
+  cost?: { total?: unknown };
 }
 
 /** An ISO string or epoch ms; anything else is no timestamp. */
@@ -255,8 +257,11 @@ function childUsageOf(rec: JsonlRecord): LineUsage[] {
 }
 
 function assistantUsage(rec: JsonlRecord, model: string): LineUsage | undefined {
-  if (rec.type !== "message") return undefined;
-  const msg = rec.message;
+  // A compaction's summary is a paid request no assistant message records: pi
+  // keeps its usage on the compaction entry.
+  const compacted = rec.type === "compaction";
+  if (rec.type !== "message" && !compacted) return undefined;
+  const msg = compacted ? { role: "assistant", usage: rec["usage"] as MessageUsage } : rec.message;
   if (typeof msg !== "object" || msg === null) return undefined;
   if (msg.role !== "assistant") return undefined;
   const usage = msg.usage;

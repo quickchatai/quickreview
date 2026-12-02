@@ -817,8 +817,9 @@ export async function runBotWorker(args: WorkerArgs, deps: WorkerDeps): Promise<
         : {}),
     });
     // What the round has cost, priced the way the transcript is (the core's
-    // pricing.ts): the session's assistant messages and the passes its lens tools
-    // reported, each run once, and, at the end, the lens ledger's warm-ups. The
+    // pricing.ts): the session's assistant messages, its compaction summary,
+    // and the passes its lens tools reported, each run once, and, at the end,
+    // the lens ledger's warm-ups. The
     // daemon's est_usd takes it in place of measuring the transcript. A round
     // with a call pi stamped at zero for its tokens (a model pi has no price
     // for) has no total: `total_usd` is null, which the daemon keeps nothing of,
@@ -829,6 +830,7 @@ export async function runBotWorker(args: WorkerArgs, deps: WorkerDeps): Promise<
         const type = event["type"];
         if (
           type === "message_end" ||
+          type === "compaction_end" ||
           type === "tool_execution_update" ||
           type === "tool_execution_end"
         )
