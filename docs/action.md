@@ -85,8 +85,9 @@ command line; docker reads the value from the step's environment.
   `pi-auth`.
 - **The four key inputs** (`openai-api-key`, `anthropic-api-key`,
   `gemini-api-key`, `digitalocean-api-key`) are the same route under older
-  names and stay. pi has no built-in provider for `DIGITALOCEAN_API_KEY`: the
-  login given as `pi-auth` must define one in its `models.json`.
+  names and stay. pi has no built-in provider for `DIGITALOCEAN_API_KEY`, and
+  `pi-auth` carries `auth.json` only (no `models.json`), so that key alone
+  routes no model in the Action: use a provider pi knows.
 - **`model`** takes what `qcr review --model` takes: `provider/model`, with an
   optional `:level`. With no `model`, and credentials for more than one
   provider, the review says which one it picked.
