@@ -425,6 +425,7 @@ export function buildWorkerWorld(o: WorkerWorldOptions): WorkerWorld {
     store,
     supervisor,
     debugRounds: debug,
+    takeover,
     ...(o.ovSessions ? { ovSessions: o.ovSessions } : {}),
     onRawTier: (pr, ready) => {
       if (ready) rawMissing.delete(pr);

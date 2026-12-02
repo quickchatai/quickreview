@@ -611,6 +611,68 @@ describe("a PR that closes under a debug round", () => {
   });
 });
 
+describe("a PR that closes under an operator takeover", () => {
+  const takeoverOf = (r: Rg) =>
+    new TakeoverManager({
+      store: r.store,
+      capabilities: r.capabilities,
+      launchFiles: r.launchFiles,
+      runDir: r.runDir,
+      socketPath: join(r.runDir, "q.sock"),
+      tmux: new Tmux({ exec: r.host.exec }),
+      plan: () => ({
+        root: r.root,
+        cwd: r.root,
+        agent_dir: join(r.root, "agent"),
+        session_file: join(r.root, "s.jsonl"),
+        model: "faux/faux-1",
+        extensions: [],
+        env: {},
+      }),
+      launcherMain: "/l.js",
+      takeoverMain: "/t.js",
+      nodeBin: "/usr/bin/node",
+      killGraceMs: 200,
+      proc: r.host.proc,
+      signal: r.host.signal,
+      now: () => r.host.clock,
+    });
+  const hostWith = (r: Rg, takeover: TakeoverManager) =>
+    new WorkerSessionHost({
+      cfg: CFG,
+      root: r.root,
+      worktrees: r.worker.worktrees,
+      store: r.store,
+      supervisor: r.supervisor,
+      debugRounds: r.mgr,
+      takeover,
+      ovSessions: { create: async () => true, remove: async () => true },
+      now: () => HOST_NOW,
+      log: () => {},
+    });
+
+  // MUTATION: leave `takeover` out of the WorkerSessionHost the world builds
+  // (src/workerworld.ts), or drop endTakeover from its killConfirmed/stop — the
+  // closed PR's checkout goes while the takeover pi still writes the transcript.
+  it("ends the takeover pi and frees its lease before the session counts as gone", async () => {
+    const r = rig();
+    upsert(r.store, 7);
+    const takeover = takeoverOf(r);
+    expect(await takeover.grant(7)).toMatchObject({ ok: true, session: "takeover-pr-7" });
+    expect([...r.host.sessions.keys()]).toEqual(["takeover-pr-7"]);
+    const worker = hostWith(r, takeover);
+    const workerHost = (worker as unknown as { workerHost(): PrSessionHost }).workerHost();
+    expect(await workerHost.liveSessions()).toEqual(["pr-7"]);
+    expect(await workerHost.provenGone(7)).toBe(false);
+    r.store.db.prepare("UPDATE pr_state SET state = 'closed' WHERE number = 7").run();
+
+    await worker.lifecycle.archiveAndClose(7);
+
+    expect(r.host.sessions.size).toBe(0);
+    expect(r.store.hostLease(7)).toBeUndefined();
+  });
+});
+
 describe("the round ends with the verdict commit", () => {
   it("marks the round started when the order went out, then ends it after the verdict and a quiet pane", async () => {
     const delivered: string[] = [];

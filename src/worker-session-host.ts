@@ -48,6 +48,7 @@ import {
   type SessionHooks,
 } from "@quickchatai/pi-quickreview/src/types.js";
 import type { DebugRoundManager } from "./debuground.js";
+import type { TakeoverManager } from "./takeover.js";
 import type { WorktreeManager } from "./worktrees.js";
 import { WorkerLaunchError, type WorkerSupervisor } from "./workersupervisor.js";
 
@@ -67,6 +68,9 @@ export interface WorkerSessionHostOptions {
    * to its interactive pi, in a worker's place. Omitted: every round goes to a worker. */
   debugRounds?: Pick<DebugRoundManager, "claims" | "deliver"> &
     Partial<Pick<DebugRoundManager, "holds" | "release">>;
+  /** The operator's takeover: a lease whose interactive pi writes the PR's
+   * transcript, and which closing the PR must end before the session is gone. */
+  takeover?: Pick<TakeoverManager, "leaseOf" | "release">;
   ovSessions?: OvSessionLifecycle;
   /** Told at each birth whether the PR's raw-notes tier could be created, so the worker's
    * spec can leave the session memory-less when it could not (as the tmux birth did). */
@@ -93,6 +97,7 @@ export class WorkerSessionHost implements SessionHooks {
   private readonly store: StateStore;
   private readonly supervisor: WorkerSupervisor;
   private readonly debugRounds: WorkerSessionHostOptions["debugRounds"];
+  private readonly takeover: WorkerSessionHostOptions["takeover"];
   private readonly log: (msg: string) => void;
   private readonly now: () => Date;
   private readonly onRawTier: WorkerSessionHostOptions["onRawTier"];
@@ -103,6 +108,7 @@ export class WorkerSessionHost implements SessionHooks {
     this.store = opts.store;
     this.supervisor = opts.supervisor;
     this.debugRounds = opts.debugRounds;
+    this.takeover = opts.takeover;
     this.worktrees = opts.worktrees;
     this.log = opts.log ?? ((msg) => console.log(`[quickreviewd] worker-host: ${msg}`));
     this.onRawTier = opts.onRawTier;
@@ -128,21 +134,32 @@ export class WorkerSessionHost implements SessionHooks {
       const ended = await this.debugRounds?.release?.(pr, "the PR closed");
       return ended?.ok === true;
     };
+    // An operator takeover is the same: its pi has the transcript open for writing.
+    const takeoverHeld = (pr: number): boolean => this.takeover?.leaseOf(pr) === "takeover";
+    const endTakeover = async (pr: number): Promise<boolean> => {
+      if (!takeoverHeld(pr)) return true;
+      const ended = await this.takeover?.release(pr, "the PR closed");
+      return ended?.ok === true;
+    };
     return {
       liveSessions: async () => {
         const names = new Set(supervisor.workers().map((w) => w.session));
         for (const lease of store.hostLeases())
-          if (lease.kind === "debug") names.add(prSessionName(lease.pr));
+          if (lease.kind === "debug" || lease.kind === "takeover")
+            names.add(prSessionName(lease.pr));
         return [...names];
       },
-      provenGone: async (pr) => !supervisor.runs(prSessionName(pr)) && !debugHeld(pr),
+      provenGone: async (pr) => !supervisor.runs(prSessionName(pr)) && !debugHeld(pr) && !takeoverHeld(pr),
       killConfirmed: async (pr) => {
         const fenced = await supervisor.fence(prSessionName(pr));
-        return (await endDebug(pr)) && fenced;
+        const debugEnded = await endDebug(pr);
+        const takeoverEnded = await endTakeover(pr);
+        return debugEnded && takeoverEnded && fenced;
       },
       stop: async (pr) => {
         await supervisor.fence(prSessionName(pr));
         await endDebug(pr);
+        await endTakeover(pr);
       },
       reuseLive: async (pr) => (supervisor.runs(prSessionName(pr)) ? prSessionName(pr) : undefined),
       // Nothing runs between rounds: the session is born when its first worker is.
