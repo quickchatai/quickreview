@@ -1035,8 +1035,11 @@ const RG_HELPER_OPT_RE = /^--(?:pre|hostname-bin)(?:=|$)/;
 /** Whether this segment's rg asks for an external helper — judged per WORD as
  * bash hands them to rg, so a quoted pattern that mentions the option
  * (`rg -n 'rg --pre' src/`) is data. A segment whose words the text does not
- * fix (`$'…'`, `$X`, a backtick) is read coarsely, over the dequoted text. */
+ * fix (`$'…'`, `$X`, a backtick) is read coarsely, over the dequoted text.
+ * A `RIPGREP_CONFIG_PATH=` prefix is one too: rg reads that file as more
+ * arguments, `--pre` among them. */
 function rgAuditHit(segment: string, bare: string): boolean {
+  if (/(?:^|\s)RIPGREP_CONFIG_PATH=/.test(assignmentPrefix(segment))) return true;
   const words = sedWords(segment);
   if (words === null) return /--(?:pre|hostname-bin)(?:=|\s|$)/.test(bare);
   return words.some((w) => RG_HELPER_OPT_RE.test(w));

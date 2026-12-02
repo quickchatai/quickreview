@@ -1586,8 +1586,11 @@ describe("the audit does not fire on the reads that ARE the job", () => {
   // (ripgrep 15.2.0: each helper touched a scratch file). The guard refuses
   // both, and stdin options through `xargs rg` without a closing `--`; a
   // transcript holding one is a line, as for sort's and find's modes.
-  // MUTATION: drop the rg rule from segmentViolationKind — the first rows go
-  // silent; drop "rg" from the xargs list — the last row does.
+  // rg also reads RIPGREP_CONFIG_PATH's file as more arguments (VERIFIED the
+  // same way: a file holding `--pre=<cmd>` ran <cmd>).
+  // MUTATION: drop the rg rule from segmentViolationKind — the direct rows go
+  // silent; drop "rg" from the xargs list — the xargs row does; drop the
+  // RIPGREP_CONFIG_PATH check from rgAuditHit — the config rows do.
   it.each([
     "rg --pre ./pre.sh hello src/",
     "rg -n --pre=cat hello src/",
@@ -1595,6 +1598,8 @@ describe("the audit does not fire on the reads that ARE the job", () => {
     "rg --hostname-bin=/tmp/h --hyperlink-format default hello src/",
     "rg --hostname-bin ./h.sh hello src/",
     "git diff --name-only | xargs rg -n hello",
+    "RIPGREP_CONFIG_PATH=/tmp/rgrc rg hello src/",
+    "env RIPGREP_CONFIG_PATH=/tmp/rgrc rg hello src/",
   ])("audits rg's external-helper modes: %s", (command) => {
     expect(checkBashCommand(command).allowed).toBe(false);
     expect(auditExecViolationDetails([bashLine(command)])[0]?.kind).toBe("reader_write_or_exec");
@@ -1604,6 +1609,7 @@ describe("the audit does not fire on the reads that ARE the job", () => {
     "rg -n 'rg --pre' src/",
     "rg --pre-glob '*.gz' -n hello src/",
     "git diff --name-only | xargs rg -n hello --",
+    "rg -n RIPGREP_CONFIG_PATH= docs/",
   ])("keeps rg's read forms silent: %s", (command) => {
     expect(checkBashCommand(command).allowed).toBe(true);
     expect(auditExecViolationDetails([bashLine(command)])).toEqual([]);

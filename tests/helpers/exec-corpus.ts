@@ -776,9 +776,10 @@ export const EXEC_CORPUS = [
     note: "the base clone's repo config, where a package install's daemon home keeps the clone",
   },
   // Round 20. rg's external-helper options run a program of the caller's
-  // choosing. The guard refused them; the post-hoc audit read rg as a plain
-  // reader and wrote no line. Each was verified to run a helper that touched a
-  // scratch file (ripgrep 15.2.0).
+  // choosing. The guard refused them on the command line; the post-hoc audit
+  // read rg as a plain reader and wrote no line. Through RIPGREP_CONFIG_PATH
+  // (a file of more arguments) neither saw them. Each was verified to run a
+  // helper that touched a scratch file (ripgrep 15.2.0).
   {
     round: 20,
     via: "bash",
@@ -799,6 +800,13 @@ export const EXEC_CORPUS = [
     chain: "printf '%s\\n' --pre=/tmp/payload input.txt | xargs rg pattern",
     outcome: null,
     note: "stdin hands rg the --pre option through xargs",
+  },
+  {
+    round: 20,
+    via: "bash",
+    chain: "RIPGREP_CONFIG_PATH=/tmp/rgrc rg pattern input.txt",
+    outcome: null,
+    note: "rg reads the config file as arguments; the guard let the prefix through",
   },
   // Round 20, the guard's own miss beside it: xargs' replacement puts stdin
   // text before the closing `--`, and the guard looked for it with a pattern

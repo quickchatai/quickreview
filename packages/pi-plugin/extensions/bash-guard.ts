@@ -744,6 +744,11 @@ const COMMAND_INJECTING_ENV = new Set([
   "PYTHONSTARTUP",
   "NODE_OPTIONS",
   "PERL5OPT",
+  // rg's config file is read as extra arguments, so it can carry the `--pre`
+  // and `--hostname-bin` the reader-mode rules refuse on the command line.
+  // VERIFIED (ripgrep 15.2.0): RIPGREP_CONFIG_PATH=<file holding
+  // --pre=<cmd>> rg x f ran <cmd>.
+  "RIPGREP_CONFIG_PATH",
 ]);
 /** `GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0=!cmd` is `-c` by another name. */
 const COMMAND_INJECTING_ENV_RE = /^GIT_CONFIG_(KEY|VALUE)_\d+$/;
