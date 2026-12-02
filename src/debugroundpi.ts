@@ -288,11 +288,6 @@ export async function runDebugRoundPane(
     log(`debug round: ${launch.refused}`);
     return 3;
   }
-  // The pi, as the tool uid, reads the agent dir the run uid made private, and writes
-  // the round's lens files.
-  // It also appends to the PR's JSONL (or births one in its session dir), which
-  // the run uid's worker wrote; what it writes stays group-writable for
-  // the worker of the next round.
   // The round's LiveEvent log, which the pi's extension writes and this process reads.
   // A log that cannot be made is a warning: the round runs, its evidence unknown.
   const said = new Set<string>();
@@ -312,6 +307,11 @@ export async function runDebugRoundPane(
       live = undefined;
     }
   }
+  // The pi, as the tool uid, reads the agent dir the run uid made private, and writes
+  // the round's lens files and its live log.
+  // It also appends to the PR's JSONL (or births one in its session dir), which
+  // the run uid's worker wrote; what it writes stays group-writable for
+  // the worker of the next round.
   const isolated = launch.isolated;
   if (isolated) {
     shareWithToolGroup(spec.borrow_dir);
