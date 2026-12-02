@@ -8,8 +8,12 @@ import { describe, expect, it } from "vitest";
 import { openStepMemoryForward } from "../src/onboard/stepforward.js";
 import type { ForwarderHandle, ForwardModule } from "../src/tui/memforward.js";
 
-/** The argv the forward handed the script, for one socket answer. */
-async function argvFor(socketAccess: boolean | undefined): Promise<string[] | undefined> {
+/** The argv the forward handed the script, for one socket answer (and, on
+ * the server route, the ssh alias). */
+async function argvFor(
+  socketAccess: boolean | undefined,
+  sshHost?: string,
+): Promise<string[] | undefined> {
   let argv: string[] | undefined;
   const handle: ForwarderHandle = { listen: () => Promise.resolve(1), close: () => {} };
   const mod: ForwardModule = {
@@ -28,6 +32,7 @@ async function argvFor(socketAccess: boolean | undefined): Promise<string[] | un
       repoRoot: "/app",
       container: "quickreview-memory-1",
       sudoDocker: true,
+      ...(sshHost !== undefined ? { sshHost } : {}),
     },
     {},
     {
@@ -61,5 +66,19 @@ describe("the step's memory forward and sudo", () => {
         "--container",
         "quickreview-memory-1",
       ]);
+  });
+});
+
+describe("the step's memory forward on the server route", () => {
+  // MUTATION: local: true in openStepMemoryForward — the forward relays into
+  // a container on this machine, and this fails.
+  it("relays over ssh to the recorded alias, never into a container on this machine", async () => {
+    expect(await argvFor(true, "review-box")).toEqual([
+      "run",
+      "--ssh-host",
+      "review-box",
+      "--container",
+      "quickreview-memory-1",
+    ]);
   });
 });

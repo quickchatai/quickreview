@@ -32,7 +32,7 @@ import {
 import { createHash } from "node:crypto";
 import { parseConfig } from "../src/config.js";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   OnboardingEngine,
@@ -65,7 +65,10 @@ import {
   type MemoryStepOptions,
   type ProvisionModule,
 } from "../src/onboard/steps/memory.js";
+import { BROUGHT_UP_CHOICE_KEY } from "../src/onboard/steps/bringup.js";
+import { secretsDirFor } from "../src/onboard/steps/compose.js";
 import { defaultSteps } from "../src/onboard/steps/index.js";
+import { GROUP_VARS_MEMORY_CONTAINER } from "../src/onboard/steps/inventory.js";
 import { waitFor } from "./helpers/wait-for.js";
 
 const provisionModule =
@@ -853,6 +856,38 @@ describe("degraded modes stay legal and loud", () => {
     expect(ov.host).toBe("memory");
   });
 
+  it("configuring on a stack brought up while memory was off points the daemon at the sidecar, even when enabled already says on", async () => {
+    // The stack's bring-up left a memory-off config's endpoint alone; a later
+    // `enabled` back on (by hand, or an earlier release's switch) did not
+    // point it, and configuring must.
+    // MUTATION: point the endpoint only when `enabled` flips from false — this fails.
+    placeConfig();
+    const report = await memoryStep(stepOptions()).run({
+      adapters: adapters(fakeServer().fetchFn),
+      input: { choice: "configure" },
+      choices: { [BROUGHT_UP_CHOICE_KEY]: "2026-08-30T11:00:00Z" },
+      data: {},
+      recordChoice: () => {},
+    });
+    expect(report.checks.filter((c) => !c.ok)).toEqual([]);
+    expect(detailOf(report, MEMORY_SWITCH_CHECK)?.detail).toMatch(/endpoint = "remote"/);
+    const ov = parseConfig(readFileSync(liveConfig(), "utf8")).openviking;
+    expect(ov.enabled).toBe(true);
+    expect(ov.endpoint).toBe("remote");
+    expect(ov.host).toBe("memory");
+    // Pointed already: a second run writes nothing.
+    const before = readFileSync(liveConfig(), "utf8");
+    const again = await memoryStep(stepOptions()).run({
+      adapters: adapters(fakeServer().fetchFn),
+      input: { choice: "configure" },
+      choices: { [BROUGHT_UP_CHOICE_KEY]: "2026-08-30T11:00:00Z" },
+      data: {},
+      recordChoice: () => {},
+    });
+    expect(detailOf(again, MEMORY_SWITCH_CHECK)).toBeUndefined();
+    expect(readFileSync(liveConfig(), "utf8")).toBe(before);
+  });
+
   it("on the server route the switch-on leaves the endpoint to the inventory step", async () => {
     placeConfig((t) => t.replace(/^(\[openviking\][\s\S]*?^)enabled = true/m, "$1enabled = false"));
     const before = parseConfig(readFileSync(liveConfig(), "utf8")).openviking;
@@ -1506,5 +1541,273 @@ describe("the step-scoped memory forward (compose route)", () => {
     expect(detail).toMatch(/nothing is needed from you/);
     expect(detail).toMatch(/memory_user_keys step after it/);
     expect(detail).not.toMatch(/in another terminal/);
+  });
+});
+
+describe("the secret file names follow config.toml", () => {
+  // The memory sidecar's entrypoint and the daemon's loader read the root and
+  // reviewer key under `[openviking] root_key_file` / `reviewer_key_file`.
+  it("places, verifies and compares the keys under the configured names", async () => {
+    // MUTATION: use ROOT_KEY_FILE / REVIEWER_KEY_FILE in place of the configured names — this fails.
+    writeFileSync(
+      join(dirname(stateDir), "config.toml"),
+      readFileSync(join(process.cwd(), "tests", "fixtures", "config.toml"), "utf8")
+        .replace('root_key_file = "openviking_root_key"', 'root_key_file = "ov_root"')
+        .replace('reviewer_key_file = "openviking_reviewer_key"', 'reviewer_key_file = "ov_rev"'),
+    );
+    const engine = engineWith(fakeServer().fetchFn);
+    const result = await runStep(engine);
+    expect(result.failures).toEqual([]);
+    expect(existsSync(join(secretsDir, "ov_root"))).toBe(true);
+    expect(existsSync(join(secretsDir, "ov_rev"))).toBe(true);
+    expect(existsSync(join(secretsDir, ROOT_KEY_FILE))).toBe(false);
+    expect(existsSync(join(secretsDir, REVIEWER_KEY_FILE))).toBe(false);
+    const verified = await engine.verifyAll();
+    expect(verified.results.find((r) => r.id === MEMORY_STEP_ID)?.failures).toEqual([]);
+  });
+
+  it("refuses a configured name that is not a bare file name, writing nothing", async () => {
+    writeFileSync(
+      join(dirname(stateDir), "config.toml"),
+      readFileSync(join(process.cwd(), "tests", "fixtures", "config.toml"), "utf8").replace(
+        'root_key_file = "openviking_root_key"',
+        'root_key_file = "../outside"',
+      ),
+    );
+    const result = await runStep(engineWith(fakeServer().fetchFn));
+    expect(result.ok).toBe(false);
+    expect(detailOf(result, "key-file-names")?.detail).toMatch(/bare file name/);
+    expect(existsSync(join(root, "outside"))).toBe(false);
+    expect(existsSync(secretsDir)).toBe(false);
+  });
+});
+
+describe("the secrets dir is the one the compose bring-up mounts", () => {
+  it("resolves a relative [github] secrets_dir against the stack root, as bring-up does", async () => {
+    // MUTATION: resolve the located secrets dir against the process cwd — this fails.
+    const rel = `rel-secrets-${process.pid}`;
+    writeFileSync(
+      join(dirname(stateDir), "config.toml"),
+      `[github]\nrepo = "acme/widgets"\nsecrets_dir = "${rel}"\n`,
+    );
+    const a = adapters(fakeServer().fetchFn);
+    try {
+      const engine = new OnboardingEngine([memoryStep(stepOptions({ secretsDir: undefined }))], a);
+      const result = await runStep(engine);
+      expect(result.failures).toEqual([]);
+      const mounted = secretsDirFor(a, {}, { HOME: join(root, "home") });
+      expect(mounted).toBe(join(dirname(stateDir), rel));
+      expect(existsSync(join(mounted, ROOT_KEY_FILE))).toBe(true);
+      expect(existsSync(join(mounted, REVIEWER_KEY_FILE))).toBe(true);
+    } finally {
+      // A cwd-relative placement (the defect) lands beside the test run.
+      rmSync(resolve(rel), { recursive: true, force: true });
+    }
+  });
+});
+
+describe("the key file stays out of the shared login mount", () => {
+  it("refuses a key file inside the host login dir the project .env mounts into the daemon", async () => {
+    // MUTATION: drop the QCR_PI_LOGIN_DIR mount from daemonMounts — this fails.
+    const loginDir = join(root, "pi-agent");
+    writeFileSync(join(dirname(stateDir), ".env"), `QCR_PI_LOGIN_DIR=${loginDir}\n`);
+    const pin = join(loginDir, "keys.env");
+    const result = await runStep(
+      engineWith(fakeServer().fetchFn, { keysFile: undefined, env: { QCR_OPENVIKING_KEYS: pin } }),
+    );
+    expect(result.ok).toBe(false);
+    expect(detailOf(result, "key-file-location")?.detail).toContain(loginDir);
+    expect(existsSync(pin)).toBe(false);
+    expect(existsSync(join(secretsDir, ROOT_KEY_FILE))).toBe(false);
+  });
+
+  it("a named login volume is no host directory, so the key file's home is not refused", async () => {
+    writeFileSync(join(dirname(stateDir), ".env"), "QCR_PI_LOGIN_DIR=qcr-login\n");
+    const result = await runStep(engineWith(fakeServer().fetchFn));
+    expect(result.failures).toEqual([]);
+  });
+});
+
+describe("placing keys keeps the operator's own lines in the key file", () => {
+  it("keeps lowercase, mixed-case and comment lines byte for byte, adding only what is missing", () => {
+    // MUTATION: render the file from parseKeysFile's map alone — this fails.
+    mkdirSync(dirname(keysFile), { recursive: true });
+    const own = "# my notes\nmy_token=abc\nSome_Var=x\nexport lower_case = 'q'\nOTHER=1";
+    writeFileSync(keysFile, own, { mode: 0o600 });
+    const checks = placeKeys({
+      secretsDir,
+      keysFile,
+      rootKey: "R",
+      reviewerKey: "REV",
+      companionKey: "COMP",
+    });
+    expect(checks.find((c) => c.name === "key-file")?.ok).toBe(true);
+    const text = readFileSync(keysFile, "utf8");
+    expect(text.startsWith(`${own}\n`)).toBe(true);
+    const parsed = parseKeysFile(text);
+    expect(parsed[REVIEWER_VAR]).toBe("REV");
+    for (const v of COMPANION_VARS) expect(parsed[v]).toBe("COMP");
+    expect(statSync(keysFile).mode & 0o077).toBe(0);
+    // A second placement has nothing to add and changes nothing.
+    placeKeys({ secretsDir, keysFile, rootKey: "R", reviewerKey: "REV", companionKey: "COMP" });
+    expect(readFileSync(keysFile, "utf8")).toBe(text);
+  });
+});
+
+describe("the memory switch reaches a running memory sidecar", () => {
+  // The sidecar reads [openviking] enabled once, at boot (off: it idles), so
+  // the switch is delivered only when it is recreated too.
+  function stack(memoryUp: boolean, failMemory: () => boolean) {
+    const runs: string[][] = [];
+    const a = adapters(fakeServer().fetchFn);
+    a.runner = {
+      run: async () => ({
+        code: 0,
+        stdout: JSON.stringify([
+          { Service: "daemon", State: "running" },
+          ...(memoryUp ? [{ Service: "memory", State: "running" }] : []),
+        ]),
+        stderr: "",
+      }),
+    };
+    const options = stepOptions({
+      transport: {
+        stream: {
+          run: async (_cmd, args) => {
+            runs.push([...args]);
+            const memory = args.at(-1) === "memory";
+            return memory && failMemory()
+              ? { code: 1, stdout: "", stderr: "recreate failed" }
+              : { code: 0, stdout: "", stderr: "" };
+          },
+        },
+      },
+    });
+    return { a, options, runs };
+  }
+  const placeFixture = () =>
+    writeFileSync(
+      join(dirname(stateDir), "config.toml"),
+      readFileSync(join(process.cwd(), "tests", "fixtures", "config.toml"), "utf8"),
+    );
+
+  it("recreates a running sidecar after the daemon, and only then is the restart paid", async () => {
+    // MUTATION: clear restartOwed on the daemon restart alone — this fails.
+    placeFixture();
+    let fail = true;
+    const s = stack(true, () => fail);
+    const first = await new OnboardingEngine([memoryStep(s.options)], s.a).runStep(MEMORY_STEP_ID, {
+      choice: "declined",
+    });
+    expect(first.ok).toBe(false);
+    expect(s.runs.map((r) => r.at(-1))).toEqual(["daemon", "memory"]);
+    expect(s.runs[1]).toContain("--force-recreate");
+    const red = await new OnboardingEngine([memoryStep(s.options)], s.a).verifyAll();
+    expect(red.results[0]!.failures.join(" ")).toMatch(/restart is still owed/);
+
+    fail = false;
+    const next = await new OnboardingEngine([memoryStep(s.options)], s.a).runStep(MEMORY_STEP_ID, {
+      choice: "declined",
+    });
+    expect(next.ok).toBe(true);
+    expect(s.runs.map((r) => r.at(-1))).toEqual(["daemon", "memory", "daemon", "memory"]);
+    expect((await new OnboardingEngine([memoryStep(s.options)], s.a).verifyAll()).ok).toBe(true);
+  });
+
+  it("a sidecar that is not running is left alone: it reads the value when it starts", async () => {
+    placeFixture();
+    const s = stack(false, () => false);
+    const report = await new OnboardingEngine([memoryStep(s.options)], s.a).runStep(
+      MEMORY_STEP_ID,
+      { choice: "declined" },
+    );
+    expect(report.ok).toBe(true);
+    expect(s.runs.map((r) => r.at(-1))).toEqual(["daemon"]);
+  });
+});
+
+describe("the root key goes only to an endpoint shown to be this installation's", () => {
+  // Minting sends the server's root key. Through a listener this step did not
+  // open (a forward to another install, or anything else on the port) it would
+  // hand that key to a server that is not this installation's.
+  function withForwardAdapter(started: boolean | null, choices: Record<string, unknown> = {}) {
+    const server = fakeServer();
+    const asked: Array<{ container: string; sshHost?: string }> = [];
+    const a: OnboardAdapters = {
+      ...adapters(server.fetchFn),
+      memoryForward: async (req) => {
+        asked.push({ container: req.container, ...(req.sshHost ? { sshHost: req.sshHost } : {}) });
+        return started === null
+          ? null
+          : { started, detail: "forward for the test", stop: () => {} };
+      },
+    };
+    const run = (over: Partial<MemoryStepOptions> = {}) =>
+      memoryStep(stepOptions({ base: undefined, ...over })).run({
+        adapters: a,
+        input: { choice: "configure" },
+        choices,
+        data: {},
+        recordChoice: () => {},
+      });
+    const adminCalls = () => server.calls.filter((c) => c.includes("/admin/"));
+    return { run, asked, adminCalls };
+  }
+
+  it("refuses to send it through a forward this step did not open", async () => {
+    // MUTATION: drop the endpoint check before mintUserKeys — this fails.
+    const f = withForwardAdapter(false);
+    const report = await f.run();
+    expect(report.ok).toBe(false);
+    expect(detailOf(report, "memory-endpoint")?.detail).toMatch(
+      /QCR_OV_BASE=http:\/\/127\.0\.0\.1:1933/,
+    );
+    expect(f.adminCalls()).toEqual([]);
+    // Phase A is still done: the root key is on disk for the daemon's boot.
+    expect(existsSync(join(secretsDir, ROOT_KEY_FILE))).toBe(true);
+    expect(existsSync(keysFile)).toBe(false);
+  });
+
+  it("refuses when no forward could be opened but something answers", async () => {
+    const f = withForwardAdapter(null);
+    const report = await f.run();
+    expect(detailOf(report, "memory-endpoint")?.ok).toBe(false);
+    expect(f.adminCalls()).toEqual([]);
+  });
+
+  it("mints through a forward this step opened to this installation", async () => {
+    const f = withForwardAdapter(true);
+    const report = await f.run();
+    expect(report.checks.filter((c) => !c.ok)).toEqual([]);
+    expect(f.adminCalls().length).toBeGreaterThan(0);
+  });
+
+  it("mints through an endpoint the operator names with QCR_OV_BASE", async () => {
+    const f = withForwardAdapter(false);
+    const report = await f.run({ env: { QCR_OV_BASE: "http://127.0.0.1:1933" } });
+    expect(report.checks.filter((c) => !c.ok)).toEqual([]);
+    expect(f.adminCalls().length).toBeGreaterThan(0);
+  });
+
+  it("on the server route opens its own forward over ssh to the recorded alias", async () => {
+    writeFileSync(
+      join(dirname(stateDir), "config.toml"),
+      '[tui]\ncontainer = "my-reviewer"\nmemory_container = "my-memory"\n',
+    );
+    const f = withForwardAdapter(true, { topology: "vm", vm_ssh_alias: "review-box" });
+    const report = await f.run();
+    expect(f.asked).toEqual([{ container: "my-memory", sshHost: "review-box" }]);
+    expect(detailOf(report, "memory-endpoint")).toBeUndefined();
+    expect(f.adminCalls().length).toBeGreaterThan(0);
+  });
+
+  // MUTATION: relay into facts.memoryContainer on the server route in
+  // withForward — a config naming no memory container sends the forward to
+  // the daemon's, where no engine runs, and this fails.
+  it("on the server route with no [tui] memory_container, relays into the sidecar the deploy runs", async () => {
+    writeFileSync(join(dirname(stateDir), "config.toml"), '[tui]\ncontainer = "my-reviewer"\n');
+    const f = withForwardAdapter(true, { topology: "vm", vm_ssh_alias: "review-box" });
+    await f.run();
+    expect(f.asked).toEqual([{ container: GROUP_VARS_MEMORY_CONTAINER, sshHost: "review-box" }]);
   });
 });

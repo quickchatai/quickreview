@@ -316,6 +316,20 @@ export function remoteFactsFor(
   };
 }
 
+/** The container the memory engine runs in on the server: the one
+ * `[tui] memory_container` names apart from the daemon's container, else the
+ * sidecar scripts/deploy.sh always deploys on the VM (`memory_container_name`),
+ * never the daemon's own name. The server transport and the memory step's
+ * forward read it alike. */
+export function vmMemoryContainer(
+  root: string,
+  facts: Pick<RemoteFacts, "container" | "memoryContainer">,
+): string {
+  return facts.memoryContainer !== facts.container
+    ? facts.memoryContainer
+    : vmDeployNames(root).memoryContainer;
+}
+
 /** The container names a `docker ps --format '{{.Names}}…'` listing shows,
  * one per row. Docker's `name=` filter matches substrings, so a caller picks
  * its container out of these by EXACT name — never by prefix. */
@@ -346,13 +360,9 @@ function sshTransport(ctx: StepContext, opts: TransportOptions): StackTransport 
     Math.ceil((opts.healthTimeoutMs ?? DEFAULT_HEALTH_TIMEOUT_MS) / 1000),
   );
   const dockerPrefix = facts.sudo ? ["sudo", "docker"] : ["docker"];
-  const memoryContainer = facts.memoryContainer;
   // The container the memory engine runs in, for the stack check and for
-  // execMemory alike: the one `[tui] memory_container` names apart from the
-  // daemon's container, else the sidecar scripts/deploy.sh always deploys on
-  // the VM (`memory_container_name`), never the daemon's own name.
-  const sidecarContainer =
-    memoryContainer !== facts.container ? memoryContainer : vmDeployNames(root).memoryContainer;
+  // execMemory alike (`vmMemoryContainer`).
+  const sidecarContainer = vmMemoryContainer(root, facts);
   const remote = (argv: readonly string[]): Promise<ProcessResult> =>
     ctx.adapters.runner.run("ssh", sshArgv(facts.alias, argv));
   const healthEndpoint = `http://127.0.0.1:${facts.port}/health`;
