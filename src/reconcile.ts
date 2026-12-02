@@ -1210,11 +1210,14 @@ export async function reconcileOnce(deps: ReconcileDeps): Promise<ReconcileRepor
             );
           }
         } catch (err) {
-          // Never let the audit break the sweep it rides on.
+          // Never let the audit break the sweep it rides on — and never let
+          // a failed audit read as a done one: the PR goes unwatermarked, so
+          // the next pass audits it again (the capture above is idempotent).
           report.errors.push(`ungated-review-audit #${n}: ${String(err)}`);
+          continue;
         }
-        // Watermark only a CLEAN sweep of this PR — a failed read `continue`s
-        // above without one, so it is retried on the next pass.
+        // Watermark only a CLEAN sweep of this PR — a failed read or a failed
+        // audit `continue`s above without one, so it is retried on the next pass.
         store.markCommentSweep(n, sweepMark(local));
       }
     });

@@ -793,6 +793,38 @@ describe("the reconcile capture sweep", () => {
     store.close();
   });
 
+  // The comments were captured, but the PR was not audited: an unchanged PR
+  // must be swept again, or the audit never runs on it until something moves.
+  // MUTATION: watermark the PR after the audit's catch again — this fails.
+  it("an audit that throws leaves no watermark, so the next pass audits the PR again", async () => {
+    const store = trackedStore();
+    const gh = new SweepGitHub();
+    gh.open = [ref(PR)];
+    gh.reviews.set(PR, [
+      {
+        id: 801,
+        user: BOT,
+        user_type: "Bot",
+        state: "APPROVED",
+        body: "LGTM",
+        commit_id: "sha4242",
+        submitted_at: null,
+      },
+    ]);
+    const broken = vi.spyOn(store, "postedReviewIds").mockImplementationOnce(() => {
+      throw new Error("database is locked");
+    });
+    const first = await reconcileOnce({ cfg, store, adapter: gh, hooks: hooks() });
+    expect(first.errors.some((e) => e.startsWith(`ungated-review-audit #${PR}`))).toBe(true);
+    expect(store.lastCommentSweep(PR)).toBeFalsy();
+    broken.mockRestore();
+
+    const second = await reconcileOnce({ cfg, store, adapter: gh, hooks: hooks() });
+    expect(second.errors.some((e) => e.includes(`ungated-review #${PR}`))).toBe(true);
+    expect(store.lastCommentSweep(PR)).toBeTruthy();
+    store.close();
+  });
+
   // ---- the exec boundary's outcome layer, wired --------------------------
   // The pure audit is proven in tests/exec-boundary.test.ts. What matters here
   // is that the sweep actually runs it: a layer nobody calls is the failure
