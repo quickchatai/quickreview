@@ -154,6 +154,36 @@ export interface SweepReport {
   stuck: number[];
 }
 
+/** A host lease's last sign of life: the newest of its own touch, the pane's activity and
+ * the given files' mtimes, never later than now (a clock skewed ahead must not keep a
+ * lease for ever). The lease's touch is moved up to it. Shared by the takeover and the
+ * debug-round managers. */
+export async function leaseLastActivity(a: {
+  store: Pick<StateStore, "touchHostLease">;
+  tmux: Pick<Tmux, "lastActivityMs">;
+  row: HostLeaseRow;
+  session: string;
+  files: readonly (string | undefined)[];
+  now: number;
+  iso: (ms: number) => string;
+}): Promise<number> {
+  let last = Date.parse(a.row.touched_at);
+  const seen = [await a.tmux.lastActivityMs(a.session).catch(() => undefined)];
+  for (const file of a.files) {
+    if (!file) continue;
+    try {
+      seen.push(statSync(file).mtimeMs);
+    } catch {
+      /* the file is not there to read */
+    }
+  }
+  for (const t of seen) if (t !== undefined && t > last) last = t;
+  last = Math.min(last, a.now);
+  if (last > Date.parse(a.row.touched_at))
+    a.store.touchHostLease(a.row.pr, a.row.token, a.iso(last));
+  return last;
+}
+
 export class TakeoverManager {
   readonly leases: WorkerLeases;
   /** PRs whose grant is still starting the pane. */
@@ -459,23 +489,15 @@ export class TakeoverManager {
   }
 
   private async lastActivity(row: HostLeaseRow): Promise<number> {
-    let last = Date.parse(row.touched_at);
-    const session = takeoverSession(row.pr);
-    const seen = [await this.deps.tmux.lastActivityMs(session).catch(() => undefined)];
-    const file = this.files.get(row.pr);
-    if (file) {
-      try {
-        seen.push(statSync(file).mtimeMs);
-      } catch {
-        /* the file is not there to read */
-      }
-    }
-    for (const t of seen) if (t !== undefined && t > last) last = t;
-    // At most now: a clock skewed ahead must not keep a lease for ever.
-    last = Math.min(last, this.now());
-    if (last > Date.parse(row.touched_at))
-      this.deps.store.touchHostLease(row.pr, row.token, this.iso(last));
-    return last;
+    return leaseLastActivity({
+      store: this.deps.store,
+      tmux: this.deps.tmux,
+      row,
+      session: takeoverSession(row.pr),
+      files: [this.files.get(row.pr)],
+      now: this.now(),
+      iso: (ms) => this.iso(ms),
+    });
   }
 
   /** The daemon's boot: no takeover of a previous daemon is wanted (its capability
