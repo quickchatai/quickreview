@@ -186,8 +186,20 @@ describe("an offered row", () => {
       open_prs: {
         listed_at: "2026-09-30T10:00:00Z",
         prs: [
-          { number: 5012, title: "t", author: "a", draft: false, updated_at: "2026-09-30T09:00:00Z" },
-          { number: 6000, title: "new", author: "b", draft: false, updated_at: "2026-09-30T09:30:00Z" },
+          {
+            number: 5012,
+            title: "t",
+            author: "a",
+            draft: false,
+            updated_at: "2026-09-30T09:00:00Z",
+          },
+          {
+            number: 6000,
+            title: "new",
+            author: "b",
+            draft: false,
+            updated_at: "2026-09-30T09:30:00Z",
+          },
         ],
       },
     } as unknown as StatusSnapshot;

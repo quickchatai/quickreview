@@ -831,7 +831,9 @@ describe("input box mouse occlusion on a tab", () => {
       expect(draft).toBeDefined();
       const frame = (
         rig.app as unknown as {
-          lastFrame: { zones: Array<{ x1: number; y1: number; action: { t: string; key?: string } }> };
+          lastFrame: {
+            zones: Array<{ x1: number; y1: number; action: { t: string; key?: string } }>;
+          };
         }
       ).lastFrame;
       const pin = frame.zones.find((z) => z.action.t === "key" && z.action.key === "p");

@@ -319,7 +319,10 @@ describe("App-level bar clicks", () => {
     const qx = findKey(app, "q", 28, 120, 30);
     expect(qx).toBeDefined();
     const running = app.run();
-    (input as unknown as EventEmitter).emit("data", Buffer.from(`\x1b[<0;${qx};28M\x1b[<0;${qx};28m`));
+    (input as unknown as EventEmitter).emit(
+      "data",
+      Buffer.from(`\x1b[<0;${qx};28M\x1b[<0;${qx};28m`),
+    );
     // The click becomes a real `q`, and `q` asks. The prompt is
     // the proof the click was routed; `y` is what actually leaves.
     expect(app.view.confirmQuit).toBe(true);
@@ -352,11 +355,17 @@ describe("App-level bar clicks", () => {
     const running = app.run();
     app.openMessageBox("pr-5012");
     (input as unknown as EventEmitter).emit("data", Buffer.from("draft"));
-    (input as unknown as EventEmitter).emit("data", Buffer.from(`\x1b[<0;${ex};29M\x1b[<0;${ex};29m`)); // click [⏎] — must NOT submit
+    (input as unknown as EventEmitter).emit(
+      "data",
+      Buffer.from(`\x1b[<0;${ex};29M\x1b[<0;${ex};29m`),
+    ); // click [⏎] — must NOT submit
     expect(sent).toEqual([]);
     expect(app.view.inputBox).toBeDefined();
     expect(app.view.inputBox!.text).toBe("draft"); // and no key was typed into the box
-    (input as unknown as EventEmitter).emit("data", Buffer.from(`\x1b[<0;${qx};28M\x1b[<0;${qx};28m`)); // click [q] — must NOT quit or type
+    (input as unknown as EventEmitter).emit(
+      "data",
+      Buffer.from(`\x1b[<0;${qx};28M\x1b[<0;${qx};28m`),
+    ); // click [q] — must NOT quit or type
     expect(app.view.inputBox!.text).toBe("draft");
     (input as unknown as EventEmitter).emit("data", Buffer.from("\x1b")); // esc closes the box
     app.quit();
@@ -377,13 +386,22 @@ describe("App-level bar clicks", () => {
     const navY = (): number => 30 - barHeight(app.tab, 120, app.liveKeys().bar);
     const x1 = findKey(app, "1", navY(), 120, 30);
     const running = app.run();
-    (input as unknown as EventEmitter).emit("data", Buffer.from(`\x1b[<0;${x1};${navY()}M\x1b[<0;${x1};${navY()}m`));
+    (input as unknown as EventEmitter).emit(
+      "data",
+      Buffer.from(`\x1b[<0;${x1};${navY()}M\x1b[<0;${x1};${navY()}m`),
+    );
     expect(app.tab).toBe("board");
     const x7 = findKey(app, "7", navY(), 120, 30);
-    (input as unknown as EventEmitter).emit("data", Buffer.from(`\x1b[<0;${x7};${navY()}M\x1b[<0;${x7};${navY()}m`));
+    (input as unknown as EventEmitter).emit(
+      "data",
+      Buffer.from(`\x1b[<0;${x7};${navY()}M\x1b[<0;${x7};${navY()}m`),
+    );
     expect(app.tab).toBe("feedback");
     const x8 = findKey(app, "8", navY(), 120, 30);
-    (input as unknown as EventEmitter).emit("data", Buffer.from(`\x1b[<0;${x8};${navY()}M\x1b[<0;${x8};${navY()}m`));
+    (input as unknown as EventEmitter).emit(
+      "data",
+      Buffer.from(`\x1b[<0;${x8};${navY()}M\x1b[<0;${x8};${navY()}m`),
+    );
     expect(app.tab).toBe("scan");
     app.quit();
     await running;
