@@ -19,12 +19,11 @@
 // The cap is a measurement, not a deletion rule. `state/live/` plus `state/lens/`
 // past `live_cap_gb` is an alert (the archiver raises `archive_live_cap`), and
 // the files stay: a person decides what an over-cap tree is worth.
-import { rmdir } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { yieldToLoop } from "@quickchatai/pi-quickreview/src/yieldloop.js";
 import { heldAsRecorded } from "./archivewrite.js";
 import { unlinkIfIdentity } from "./gzfile.js";
-import { identityOf, type FileIdentity } from "./fsutil.js";
+import { identityOf, removeEmptyDir, type FileIdentity } from "./fsutil.js";
 import {
   ManifestUnreadable,
   cloneManifest,
@@ -128,11 +127,7 @@ async function stampRemoved(
 /** Remove `dirs` that are empty, deepest first; a dir with anything left is kept. */
 async function pruneEmpty(dirs: readonly string[]): Promise<void> {
   for (const d of [...dirs].sort((a, b) => b.length - a.length)) {
-    try {
-      await rmdir(d);
-    } catch {
-      // not empty, or already gone
-    }
+    await removeEmptyDir(d);
   }
 }
 

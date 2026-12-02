@@ -43,7 +43,7 @@ import {
   finishDuplicateCount,
   recoverDuplicateCounts,
 } from "./duplicatecounts.js";
-import { mkdir, readdir, rmdir } from "node:fs/promises";
+import { mkdir, readdir } from "node:fs/promises";
 import { basename, dirname, join, relative } from "node:path";
 import type { StateStore } from "../state.js";
 import { yieldToLoop } from "@quickchatai/pi-quickreview/src/yieldloop.js";
@@ -76,6 +76,8 @@ import {
 import { prEligibility, type OutsideFacts } from "./eligibility.js";
 import {
   fsyncDir,
+  findBySessionFile,
+  removeEmptyDir,
   sameIdentity,
   unlinkIfPresent,
   verifyGzip,
@@ -159,16 +161,6 @@ interface Unlink {
   path: string;
   rel: string;
   identity: { dev: number | null; ino: number | null; bytes: number; mtime_ms: number };
-}
-
-/** Non-recursive rmdir: an emptied dir goes, anything else stays. */
-async function rmdirQuiet(dir: string): Promise<boolean> {
-  try {
-    await rmdir(dir);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 /** Archive one PR. Never throws for a refusal (held/partial say why); an
@@ -945,7 +937,7 @@ export async function archivePr(deps: PrPassDeps, pr: number): Promise<PrPassRes
     });
   }
   // Emptied directories, deepest first, never recursively.
-  if (removed.size > 0) for (const d of inv.dirs) await rmdirQuiet(d);
+  if (removed.size > 0) for (const d of inv.dirs) await removeEmptyDir(d);
 
   const complete = !incomplete;
   res.outcome = complete ? "archived" : unlinkStop ? "held" : "partial";
@@ -996,11 +988,8 @@ async function legacySource(
   if (cands.size === 0) return null;
   const meta = await readSessionMeta(dir);
   if (meta.session_file) {
-    const rel = relative(root, meta.session_file);
-    if (cands.has(rel)) return { rel };
-    const name = basename(meta.session_file);
-    const byName = [...cands.keys()].find((c) => basename(c) === name);
-    if (byName) return { rel: byName };
+    const hit = findBySessionFile(cands.keys(), (c) => c, root, meta.session_file);
+    if (hit !== undefined) return { rel: hit };
   }
   let best: { rel: string; m: number } | null = null;
   for (const [rel, m] of cands)

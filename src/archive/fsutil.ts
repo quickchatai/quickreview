@@ -10,8 +10,8 @@
 // authwatch ever reads a half-written file.
 import { createHash, type Hash } from "node:crypto";
 import { constants, createReadStream, createWriteStream } from "node:fs";
-import { copyFile, link, lstat, open, rename, unlink, utimes } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { copyFile, link, lstat, open, rename, rmdir, unlink, utimes } from "node:fs/promises";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { Transform, Writable, type TransformCallback } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createGunzip, createGzip } from "node:zlib";
@@ -59,8 +59,12 @@ export async function unlinkIfPresent(path: string): Promise<boolean> {
  * torn one (and at worst a stray `.partial` that recovery deletes).
  */
 export async function writeJsonAtomic(path: string, value: unknown): Promise<void> {
-  await writeTextAtomic(path, `${JSON.stringify(value, null, 1)}\n`);
+  await writeTextAtomic(path, jsonText(value));
 }
+
+/** The one text form of an archive JSON file (one-space indent, trailing
+ * newline); the manifest and the atomic JSON writer both use it. */
+export const jsonText = (value: unknown): string => `${JSON.stringify(value, null, 1)}\n`;
 
 /** The same for text already serialised (a caller that measures its own
  * synchronous stringify). */
@@ -243,11 +247,43 @@ export const sameRecordedIdentity = (
   id: FileIdentity | null,
 ): boolean =>
   rec !== undefined &&
-  id !== null &&
-  rec.dev === id.dev &&
-  rec.ino === id.ino &&
-  rec.bytes === id.size &&
-  rec.mtime_ms === id.mtimeMs;
+  rec.dev !== null &&
+  rec.ino !== null &&
+  sameIdentity({ dev: rec.dev, ino: rec.ino, size: rec.bytes, mtimeMs: rec.mtime_ms }, id);
+
+/** Is the file at `now` still the one `expected` named, with exactly the bytes
+ * that were read from it? The one stability test after a completed read. */
+export const unchangedAfterRead = (
+  expected: FileIdentity,
+  now: FileIdentity | null,
+  bytesRead: number,
+): boolean => sameIdentity(expected, now) && bytesRead === expected.size;
+
+/** The item for a session file named in a session's meta: the one whose
+ * root-relative path is the file's, else the first with the same base name.
+ * The one matching rule of the legacy-transcript migration. */
+export function findBySessionFile<T>(
+  items: Iterable<T>,
+  pathOf: (item: T) => string,
+  root: string,
+  sessionFile: string,
+): T | undefined {
+  const list = [...items];
+  const rel = relative(root, sessionFile);
+  const name = basename(sessionFile);
+  return list.find((i) => pathOf(i) === rel) ?? list.find((i) => basename(pathOf(i)) === name);
+}
+
+/** Non-recursive rmdir: an emptied dir goes (true); a dir with anything left,
+ * changed or already gone stays (false). */
+export async function removeEmptyDir(dir: string): Promise<boolean> {
+  try {
+    await rmdir(dir);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 /** A pass-through that hashes and counts what flows by. */
 export class HashTap extends Transform {
