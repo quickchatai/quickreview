@@ -176,7 +176,7 @@ describe("wire.ts: reviewer-memory health is actually connected", () => {
     // this pins that the daemon's boot actually runs it, over the anomaly
     // funnel, before the monitor starts.
     expect(wire).toMatch(
-      /const prov = readProvisionReport\(provisionReportPath\(root\)\);\s*memoryHealth\.setProvision\(prov\);\s*raiseProvisionWake\(d\.store, prov\);\s*memoryHealth\.start\(\);/,
+      /const prov = readProvisionReport\(provisionReportPath\(root\)\);\s*memoryHealth\.setProvision\(prov\);\s*raiseProvisionWake\(d\.store, prov\);\s*acknowledgeProvisionReport\(root, prov\);\s*memoryHealth\.start\(\);/,
     );
   });
 

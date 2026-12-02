@@ -46,7 +46,7 @@ import { defaultSchedule, type Schedule } from "./supervisor.js";
 import type { Embedder, ReembedJournalStatus, ReembedStatus } from "./types.js";
 
 /** One namespace's reindex outcome, as the script reports it. */
-type ReindexCounts = {
+export type ReindexCounts = {
   scanned_records: number;
   rebuilt_records: number;
   failed_records: number;

@@ -146,16 +146,17 @@ export const DEFAULTS = {
 
 // ---- the embedder record -------------------------------------------------------
 
-// The shapes below are JSDoc-typed so `allowJs` callers (src/openviking/
-// reembed.ts declares the same contract structurally; the tests drive this
-// real module through it) see the literal unions rather than `string`.
+// The journal and reindex shapes are declared ONCE, in TypeScript
+// (src/openviking/types.ts and src/openviking/reembed.ts); the typedefs below
+// only point at them, so a field or state added there is seen here.
 /** @typedef {import("../dist/src/openviking/types.js").Embedder} Embedder */
+/** @typedef {import("../dist/src/openviking/types.js").ReembedNamespace["state"]} NamespaceState */
 /** @typedef {import("../dist/src/openviking/types.js").ReembedNamespace} NamespaceRow */
 /** @typedef {import("../dist/src/openviking/types.js").ReembedJournalStatus} JournalStatus */
-/** @typedef {{ scanned_records: number, rebuilt_records: number, failed_records: number, unsupported_records: number }} ReindexCounts */
-/** @typedef {{ uri: string, detail?: string, task_id?: string } & (({ status: "completed" } & ReindexCounts) | ({ status: "failed" | "busy" | "timeout" } & Partial<ReindexCounts>))} ReindexResult */
+/** @typedef {import("../dist/src/openviking/reembed.js").ReindexCounts} ReindexCounts */
+/** @typedef {import("../dist/src/openviking/reembed.js").ReindexOutcome} ReindexResult */
 /** @typedef {(line: string) => void} Log */
-/** @typedef {(url: string, init?: { method?: string, headers?: Record<string, string>, body?: string, signal?: AbortSignal }) => Promise<{ status: number, json?: () => Promise<unknown> }>} OvFetch */
+/** @typedef {import("../dist/src/openviking/reembed.js").ReembedFetch} OvFetch */
 
 /** The embedder ov.conf configures, WITHOUT its credential: provider, model
  * and dimension — the three keys of the server's own compatibility check that
@@ -248,7 +249,8 @@ export function readJournal(home) {
   if (!existsSync(path)) return { journal: null, unreadable: false };
   try {
     const parsed = JSON.parse(readFileSync(path, "utf8"));
-    if (!parsed || typeof parsed !== "object" || typeof parsed.namespaces !== "object")
+    const ns = parsed?.namespaces;
+    if (!parsed || typeof parsed !== "object" || !ns || typeof ns !== "object" || Array.isArray(ns))
       return { journal: null, unreadable: true };
     return { journal: parsed, unreadable: false };
   } catch {

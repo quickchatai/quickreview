@@ -72,6 +72,8 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { PATHS, authHeaders, classify } from "./companion-memory-forward.mjs";
+import { provisionAckPath, provisionReportId, provisionReportPath as reportPathFor } from "./openviking-report.mjs";
+import { embedderArgv, embedderMissingHint, embedderRequiredFiles } from "./openviking-embedder-spec.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const ROOT = resolve(HERE, "..");
@@ -576,34 +578,15 @@ export async function waitForProvisionable({
 // exactly as long as it runs the server, and stops both: still one foreground
 // step, nothing left running for the daemon to trip over (the daemon
 // supervises its own long-lived pair). The same helpers serve the re-embed
-// script's `rehearse`. src/openviking/embedder.ts builds the daemon's argv;
-// tests/openviking-embedder.test.ts holds the two spellings together.
+// script's `rehearse`. scripts/openviking-embedder-spec.mjs holds the argv and the
+// required files; src/openviking/embedder.ts loads the same module.
 
 /** The line the service prints once it serves (its own READY_PREFIX). */
 export const EMBEDDER_READY_PREFIX = "openviking-embedder: ready";
 
-/**
- * @typedef {{ python: string, script: string, model: string, file: string, sha256: string, port: number, threads: number }} EmbedderSpec
- */
+/** @typedef {import("./openviking-embedder-spec.mjs").EmbedderSpec} EmbedderSpec */
 
-/** The service's argv after the interpreter — loopback, always. */
-export function embedderArgv(spec) {
-  return [
-    spec.script,
-    "--model-path",
-    spec.file,
-    "--model-name",
-    spec.model,
-    "--sha256",
-    spec.sha256,
-    "--host",
-    "127.0.0.1",
-    "--port",
-    String(spec.port),
-    "--threads",
-    String(spec.threads),
-  ];
-}
+export { embedderArgv };
 
 /** `http://127.0.0.1:<port>` — where the service's `/health` answers. */
 export function embedderBase(spec) {
@@ -723,13 +706,9 @@ export async function startEmbedder(
     sleep,
   } = {},
 ) {
-  for (const [what, path] of [
-    ["interpreter", spec.python],
-    ["service script", spec.script],
-    ["model file", spec.file],
-  ]) {
+  for (const [what, path] of embedderRequiredFiles(spec)) {
     if (!exists(path)) {
-      const detail = `the local embedder's ${what} ${path} does not exist${what === "model file" ? " — the memory image carries it and this one predates it: run a release whose image carries it (server: scripts/deploy.sh release <version>; laptop: QCR_VERSION in the project .env, then docker compose pull --ignore-buildable and docker compose up -d)" : ""}`;
+      const detail = `the local embedder's ${what} ${path} does not exist${embedderMissingHint(what)}`;
       log(`openviking: ${detail}`);
       return { child: null, ready: false, detail };
     }
@@ -856,7 +835,7 @@ export async function provision({
  * — the daemon resolves the same path from its own root, so neither entrypoint
  * has to pass it (a sync, not a rebuild, ships this). */
 export function provisionReportPath(root = ROOT) {
-  return join(root, "state", "openviking", "provision.json");
+  return reportPathFor(root);
 }
 
 /**
@@ -900,6 +879,34 @@ export function writeProvisionReport(path, body, log = console.log) {
       `openviking: could not write the provisioning report ${path} (${err instanceof Error ? err.message : String(err)})`,
     );
     return false;
+  }
+}
+
+/**
+ * Users the PREVIOUS report says were created, when the daemon never read that
+ * report (its receipt does not carry the report's id). A recreated user is
+ * "kept" on the next run, so without this a provisioning restart before the
+ * daemon booted would swallow the credential-loss warning. Never throws.
+ *
+ * @param {string} path
+ * @returns {string[]}
+ */
+export function unheardCreated(path) {
+  try {
+    const raw = readFileSync(path, "utf8");
+    const created = JSON.parse(raw)?.created;
+    if (!Array.isArray(created) || created.length === 0) return [];
+    const ackPath = provisionAckPath(path);
+    let ack = "";
+    try {
+      ack = readFileSync(ackPath, "utf8").trim();
+    } catch {
+      /* no receipt: the daemon has read nothing */
+    }
+    if (ack === provisionReportId(raw)) return [];
+    return created.filter((u) => typeof u === "string");
+  } catch {
+    return [];
   }
 }
 
@@ -1014,15 +1021,32 @@ async function main(argv) {
   const notes = [];
   // Every exit path below leaves a report for the daemon — the early ones too:
   // "provisioning never ran" is exactly what a person must hear about.
-  const finish = (report) =>
-    writeProvisionReport(
+  const finish = (report) => {
+    const unheard = unheardCreated(cfg.reportPath);
+    return writeProvisionReport(
       cfg.reportPath,
       provisionReportBody(
-        { ...report, errors: [...new Set([...(report.errors ?? []), ...notes])] },
+        {
+          ...report,
+          created: [...new Set([...(report.created ?? []), ...unheard])],
+          kept: (report.kept ?? []).filter((u) => !unheard.includes(u)),
+          errors: [
+            ...new Set([
+              ...(report.errors ?? []),
+              ...notes,
+              ...(unheard.length > 0
+                ? [
+                    `user ${unheard.join(", ")} was recreated by an earlier boot whose report the daemon never read — carried forward so the lost-key warning is not dropped`,
+                  ]
+                : []),
+            ]),
+          ],
+        },
         { users: cfg.users },
       ),
       log,
     );
+  };
   const failureReport = (line) => ({
     created: [],
     kept: [],
