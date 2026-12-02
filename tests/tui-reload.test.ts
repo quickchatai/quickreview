@@ -76,6 +76,8 @@ function makeOpts(over: { writes?: Array<[string, string]>; reexecs?: string[]; 
     snapshot: () => ({ ...SNAP }),
     reexec: (f) => reexecs.push(f),
     watch: w.watch,
+    // The build's output is on disk: every path the fake events name exists.
+    mtimeMs: (p) => (p === "/sandbox/dist" || p.startsWith("/sandbox/dist/") ? 1 : undefined),
     writeState: (p, b) => writes.push([p, b]),
     now: () => new Date("2026-08-14T12:00:00Z"),
   });
@@ -113,6 +115,7 @@ describe("HotReloader", () => {
         handlers.set(d, { recursive: opts.recursive, cb });
         return { close: () => {} } as unknown as ReturnType<WatchFn>;
       },
+      mtimeMs: (p) => (p === "/sandbox/dist" || p.endsWith(BUILD_STAMP) ? 1 : undefined),
       writeState: () => {},
     });
     reloader.start();
@@ -229,6 +232,77 @@ describe("HotReloader", () => {
   });
 });
 
+// A removal is not a build. The documented cold build starts with
+// `rm -rf dist packages/*/dist node_modules/.cache`: every file it deletes is
+// an event under the app's dist/ (and the stamp can go the same way), and a
+// reload fired on those re-execs onto modules that do not exist yet.
+describe("HotReloader — a removal is not a build", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  function rig() {
+    const handlers = new Map<string, Parameters<WatchFn>[2]>();
+    const present = new Set<string>(["/sandbox/dist", "/sandbox/dist/src/cli.js"]);
+    const reexecs: string[] = [];
+    const reloader = new HotReloader({
+      distDir: "/sandbox/dist",
+      buildStamp: `/sandbox/${BUILD_STAMP}`,
+      mtimeMs: (p) => (present.has(p) ? 1 : undefined),
+      stateFile: "/sandbox/state/tui-resume.json",
+      snapshot: () => ({ ...SNAP }),
+      reexec: (f) => reexecs.push(f),
+      watch: (d, _opts, cb) => {
+        handlers.set(d, cb);
+        return { close: () => {} } as unknown as ReturnType<WatchFn>;
+      },
+      writeState: () => {},
+    });
+    reloader.start();
+    const dist = (name: string | null) => handlers.get("/sandbox/dist")!("rename", name);
+    const stamp = () => handlers.get("/sandbox/state")!("rename", "build-complete");
+    const settle = () => vi.advanceTimersByTime(500);
+    return { present, reexecs, dist, stamp, settle };
+  }
+
+  // MUTATION: count every event under the app's dist/ again — this fails.
+  it("files vanishing from the app's dist/ never reload; the rebuilt files do", () => {
+    const { present, reexecs, dist, settle } = rig();
+    present.delete("/sandbox/dist/src/cli.js");
+    dist("src/cli.js");
+    settle();
+    expect(reexecs).toEqual([]);
+    present.add("/sandbox/dist/src/cli.js");
+    dist("src/cli.js");
+    settle();
+    expect(reexecs).toHaveLength(1);
+  });
+
+  it("an event naming no file counts only while the app's dist/ is there", () => {
+    const { present, reexecs, dist, settle } = rig();
+    present.clear();
+    dist(null);
+    settle();
+    expect(reexecs).toEqual([]);
+  });
+
+  // MUTATION: drop the presence check on the stamp — this fails.
+  it("a removed build stamp is not a finished build", () => {
+    const { reexecs, stamp, settle } = rig();
+    stamp();
+    settle();
+    expect(reexecs).toEqual([]);
+  });
+
+  // MUTATION: drop the dist/ check in attempt() — this fails.
+  it("a build that landed and was then removed inside the debounce does not re-exec onto nothing", () => {
+    const { present, reexecs, dist, settle } = rig();
+    dist("src/cli.js");
+    present.clear(); // rm -rf dist, before the debounce fired
+    settle();
+    expect(reexecs).toEqual([]);
+  });
+});
+
 // A core-only change built by a route that writes no stamp (a raw `tsc -b`,
 // an IDE): the core's dist/ is watched but never acts, and the app's build
 // info, once newer than the core change and clean, reloads.
@@ -249,7 +323,7 @@ describe("HotReloader — a core-only build with no stamp", () => {
 
   function rig(init: { info?: string; infoAt?: number } = {}) {
     const handlers = new Map<string, { recursive: boolean; cb: Parameters<WatchFn>[2] }>();
-    const mtimes = new Map<string, number>();
+    const mtimes = new Map<string, number>([["/sandbox/dist", 1]]);
     const texts = new Map<string, string>();
     if (init.info !== undefined)
       texts.set("/sandbox/node_modules/.cache/qcr-tsbuildinfo", init.info);
@@ -426,6 +500,9 @@ describe("resume state", () => {
     expect(pathA).not.toBe(pathB);
     expect(pathA.startsWith(join(dir, "state"))).toBe(true);
     const handed: string[] = [];
+    // The emit both see: the file the fake watcher names is on disk.
+    mkdirSync(join(dir, "dist", "src"), { recursive: true });
+    writeFileSync(join(dir, "dist", "src", "x.js"), "");
     const mk = (stateFile: string, tab: string) => {
       const w = fakeWatch();
       const r = new HotReloader({
