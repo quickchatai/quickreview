@@ -9360,8 +9360,12 @@ export function buildStatusSnapshot(
       const [y, m, d] = today.split("-").map(Number) as [number, number, number];
       const dayWindow = zoneDayBounds(y, m, d, opsTimeZone);
       const monthStart = zoneDayBounds(y, m, 1, opsTimeZone).start;
-      const monthEnd = zoneDayBounds(m === 12 ? y + 1 : y, m === 12 ? 1 : m + 1, 1, opsTimeZone)
-        .start;
+      const monthEnd = zoneDayBounds(
+        m === 12 ? y + 1 : y,
+        m === 12 ? 1 : m + 1,
+        1,
+        opsTimeZone,
+      ).start;
       const day = roundUsage(
         store.roundsStartedBetween(dayWindow.start.toISOString(), dayWindow.end.toISOString()),
       );

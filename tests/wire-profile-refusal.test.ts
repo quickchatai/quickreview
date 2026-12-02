@@ -122,7 +122,9 @@ describe("the daemon's assembly refuses an unusable [github] repo as a config re
       expect(err).toBeInstanceOf(ConfigError);
       expect((err as ConfigError).file).toBe(cfgFile);
       expect((err as Error).message).toMatch(
-        new RegExp(`^${cfgFile.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}: \\[github\\] repo must name`),
+        new RegExp(
+          `^${cfgFile.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}: \\[github\\] repo must name`,
+        ),
       );
     },
   );

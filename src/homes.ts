@@ -16,14 +16,7 @@
 // `<install>` is `$QCR_INSTALL`, default `default`. `$QCR_CONFIG` overrides
 // the config FILE outright (not the home). Every locator takes the env as a
 // parameter (default `process.env`), so tests drive it with temp XDG homes.
-import {
-  lstatSync,
-  mkdirSync,
-  readlinkSync,
-  realpathSync,
-  symlinkSync,
-  type Stats,
-} from "node:fs";
+import { lstatSync, mkdirSync, readlinkSync, realpathSync, symlinkSync, type Stats } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import * as core from "@quickchatai/pi-quickreview/src/homes.js";
