@@ -590,8 +590,12 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
                 windowMs:
                   (cfg.daemon.posting_retry_window_min ?? DEFAULT_POSTING_RETRY_WINDOW_MIN) *
                   60_000,
-                deliver: (pr: number, payload: PostingJob["payload"], key: string) =>
-                  deps.postingDelivery!.createDeferredReview!(pr, payload, key),
+                deliver: (
+                  pr: number,
+                  payload: PostingJob["payload"],
+                  key: string,
+                  owed: () => boolean,
+                ) => deps.postingDelivery!.createDeferredReview!(pr, payload, key, owed),
                 // A new push does not end the debt (the review posts at its
                 // original commit_id); a cancelled round — an operator's `u`
                 // — does.

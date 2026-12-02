@@ -86,8 +86,18 @@ export interface PostingJob {
 /** A delivery's answer: the gate's, plus the wait GitHub asked for when a read
  * the delivery depends on was refused for now (`pr-unreadable`). */
 export type DeliveryResult = GateResult & { retryAfterMs?: number };
+/** A delivery's own refusal (`blocked`): the round stopped owing the posting
+ * while a read the delivery makes before its POST was in flight (an
+ * operator's `u` during an approval's CI read). Nothing was sent. */
+export const NOT_OWED = "round-not-owed";
 export interface PostingDeliveryAdapter {
-  createReview(pr: number, payload: PostingJob["payload"]): Promise<DeliveryResult>;
+  /** `owed`, when given, is asked again right before the POST, after every
+   * read the delivery makes first; false answers `NOT_OWED`, nothing sent. */
+  createReview(
+    pr: number,
+    payload: PostingJob["payload"],
+    owed?: () => boolean,
+  ): Promise<DeliveryResult>;
   /** The deferred-posting retry's POST — the adapter's createReview
    * through the ONE gate with `postingRetry` set, so guard 5 lets it post at
    * its original commit_id and every other guard (4's softening included)
@@ -96,6 +106,7 @@ export interface PostingDeliveryAdapter {
     pr: number,
     payload: PostingJob["payload"],
     postingKey: string,
+    owed?: () => boolean,
   ): Promise<DeliveryResult>;
   listReviewsFull(pr: number): Promise<
     Array<{
@@ -278,6 +289,10 @@ export function deliverablePosting(
  *    approval (`daemon_retry`, `approval_withheld`), as for any guard 4
  *    softening;
  *  - CI is green: the APPROVE goes to the gate as asked.
+ *
+ * Whatever it read, `owed` (when given) is asked once more right before the
+ * POST: a round cancelled while the read was in flight answers `NOT_OWED`
+ * and nothing is sent.
  */
 export async function withApprovalCiPrecheck(
   o: {
@@ -288,14 +303,25 @@ export async function withApprovalCiPrecheck(
     /** `[guards] no_checks_is_red`, as guard 4 reads it. */
     noChecksIsRed?: boolean;
     log?: (msg: string) => void;
+    /** Does the round still owe this posting? Asked right before the POST. */
+    owed?: () => boolean;
   },
   pr: number,
   payload: PostingJob["payload"],
-  post: (
+  gatePost: (
     payload: PostingJob["payload"],
     approvalCiWithheld?: MutationIntent["approvalCiWithheld"],
   ) => Promise<GateResult>,
 ): Promise<DeliveryResult> {
+  const post: typeof gatePost = (p, ci) => {
+    if (o.owed && !o.owed()) {
+      o.log?.(
+        `#${pr}: delivery stopped — the round no longer owes this posting; nothing was posted`,
+      );
+      return Promise.resolve({ executed: false, blocked: NOT_OWED });
+    }
+    return ci === undefined ? gatePost(p) : gatePost(p, ci);
+  };
   if (payload.event !== "APPROVE" || !o.enabled) return post(payload);
   const at = payload.commit_id.slice(0, 7);
   let ci: ReturnType<typeof classifyCi>;
@@ -337,11 +363,13 @@ export interface DeferredPostingDeps {
   /** Every attempt lies inside this window from the first failure. */
   windowMs: number;
   /** The POST: the adapter's createReview through the ONE MutationGate with
-   * `postingRetry` set (guard 5 exempt, every other guard binding). */
+   * `postingRetry` set (guard 5 exempt, every other guard binding). `owed`
+   * is asked again right before it, after the delivery's own reads. */
   deliver: (
     pr: number,
     payload: PostingJob["payload"],
     postingKey: string,
+    owed: () => boolean,
   ) => Promise<DeliveryResult>;
   /** Does the round still owe this posting — running, same posting key? A
    * new push does NOT end the debt: the review posts at its original
@@ -892,7 +920,7 @@ export class PostingOutbox {
         return true;
       }
       // (3) The round must still owe it. An operator's `u` cancelled it.
-      if (!d.owed(j)) {
+      const abandon = (): void => {
         d.ledger.settlePostingRetry(
           j.posting_key,
           "abandoned",
@@ -900,6 +928,9 @@ export class PostingOutbox {
           iso(),
         );
         this.fail(path, j, "deferred posting abandoned: round no longer running");
+      };
+      if (!d.owed(j)) {
+        abandon();
         return true;
       }
       if (lastChance) {
@@ -910,14 +941,17 @@ export class PostingOutbox {
       }
       // (4) Through the ONE gate.
       try {
+        // The delivery's own reads (an approval's CI) come first: the round
+        // is asked again right before the POST.
         const result = await this.postFolding(j, (payload) =>
-          d.deliver(j.pr, payload, j.posting_key),
+          d.deliver(j.pr, payload, j.posting_key, () => d.owed(j)),
         );
         if (result.blocked) {
           // `pr-unreadable`: the gate's PR read, or the approval's CI
           // pre-check, could not read GitHub. No POST was sent.
           if (result.blocked === "pr-unreadable")
             unsent(`posting guard: ${result.blocked}`, result);
+          else if (result.blocked === NOT_OWED) abandon();
           else exhaust(`posting guard refused at retry time: ${result.blocked}`);
           return true;
         }
@@ -1103,8 +1137,10 @@ export class PostingOutbox {
         ...(this.deps.personMode ? { person_mode: true as const } : {}),
       } satisfies PostingReceipt);
       try {
+        // The delivery's own reads (an approval's CI) come first: the round
+        // is asked again right before the POST.
         const result = await this.postFolding(j, (payload) =>
-          this.deps.adapter.createReview(j.pr, payload),
+          this.deps.adapter.createReview(j.pr, payload, () => this.deps.current(j)),
         );
         if (result.blocked) {
           delete j.attempted_at;
@@ -1114,6 +1150,8 @@ export class PostingOutbox {
           // not be read: retried, inside the delivery window.
           if (result.blocked === "pr-unreadable")
             this.schedule(path, j, result.blocked, result.retryAfterMs ?? 0);
+          else if (result.blocked === NOT_OWED)
+            this.fail(path, j, "round superseded, head moved, or PR closed");
           else this.fail(path, j, `posting guard: ${result.blocked}`);
           return;
         }

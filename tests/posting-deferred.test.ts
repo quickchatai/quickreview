@@ -148,7 +148,7 @@ describe("deferred review posting", () => {
     at(4);
     await worker().tick();
     expect(listReviewsFull).toHaveBeenCalledTimes(1);
-    expect(deliver).toHaveBeenCalledWith(12, jobFile().payload, key);
+    expect(deliver).toHaveBeenCalledWith(12, jobFile().payload, key, expect.any(Function));
     expect(createReview).not.toHaveBeenCalled(); // never the open-ended route
     expect(readPostingReceipt(dir, 12, 1)).toMatchObject({
       status: "confirmed",
@@ -461,11 +461,34 @@ describe("a deferred APPROVE and its CI pre-check", () => {
     writeDeferred("APPROVE");
     listChecks.mockReset();
     post.mockReset();
-    deliver.mockImplementation((pr: number, payload: PostingJob["payload"], postingKey: string) =>
-      withApprovalCiPrecheck({ listChecks, enabled: true }, pr, payload, (asked, ci) =>
-        post(pr, asked, postingKey, ci),
-      ),
+    deliver.mockImplementation(
+      (pr: number, payload: PostingJob["payload"], postingKey: string, owed?: () => boolean) =>
+        withApprovalCiPrecheck(
+          { listChecks, enabled: true, ...(owed ? { owed } : {}) },
+          pr,
+          payload,
+          (asked, ci) => post(pr, asked, postingKey, ci),
+        ),
     );
+  });
+
+  // An operator's `u` while the CI read is in flight: the round no longer
+  // owes the posting when the read returns, and nothing is submitted.
+  // MUTATION: drop the owed re-check withApprovalCiPrecheck makes before the
+  // POST — the cancelled round's approval is posted and this fails.
+  it("a round cancelled during the CI read is abandoned, never posted", async () => {
+    listChecks.mockImplementation(async () => {
+      owed = false;
+      return [{ name: "ci", status: "completed", conclusion: "success" }];
+    });
+    at(4);
+    await worker().tick();
+    expect(listChecks).toHaveBeenCalledTimes(1);
+    expect(post).not.toHaveBeenCalled();
+    expect(store.postingRetry(key)?.status).toBe("abandoned");
+    expect(jobFile()).toMatchObject({ status: "failed" });
+    expect(pendingPosting(dir, 12, 1, key)).toBe(false);
+    expect(onExhausted).not.toHaveBeenCalled();
   });
 
   // MUTATION: drop the listChecks read in withApprovalCiPrecheck — this fails.
