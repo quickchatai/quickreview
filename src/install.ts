@@ -70,6 +70,7 @@ import {
   CONFIG_FILE,
   configHome,
   EXAMPLE_PROFILES,
+  expandHomeIn,
   installName,
   isLegacySecretsSpelling,
   legacySecretsDir,
@@ -115,7 +116,12 @@ export type MigrateOutcome =
   /** Neither exists: there is nothing to move (run the onboarding wizard). */
   | { kind: "nothing"; to: string }
   /** `$QCR_CONFIG` is set: the operator named the file; migrate would be a guess. */
-  | { kind: "override"; path: string };
+  | { kind: "override"; path: string }
+  /** A compose `.env` (`file`) mounts the checkout as the config home, and the
+   * install's config home is a path Compose would not read literally
+   * (`composeReadsLiterally`): the mount could never follow the move, so
+   * nothing moved. */
+  | { kind: "unliteral"; from: string; to: string; file: string };
 
 /**
  * Move `<root>/config.toml` into the install's config home. Idempotent: a
@@ -133,6 +139,11 @@ export function migrateConfig(opts: { root: string; env?: InstallEnv }): Migrate
   const inHome = existsSync(to);
   if (!inCheckout) return inHome ? { kind: "already", to } : { kind: "nothing", to };
   if (samePath(from, to)) return { kind: "already", to, inPlace: true };
+  // A stack that mounts this checkout as its config home follows the move
+  // (`repointComposeConfig`) — only onto a path Compose reads as written.
+  const mount = checkoutConfigMount(opts.root, env);
+  if (mount !== null && !composeReadsLiterally(dirname(to)))
+    return { kind: "unliteral", from, to, file: mount.file };
   if (inHome) {
     if (!readFileSync(from).equals(readFileSync(to))) return { kind: "conflict", from, to };
     unlinkSync(from);
@@ -199,6 +210,14 @@ export function migrateReport(outcome: MigrateOutcome): { code: number; lines: s
         code: 0,
         lines: [
           `QCR_CONFIG names ${outcome.path} — that file is the config; migrate moves nothing while it is set`,
+        ],
+      };
+    case "unliteral":
+      return {
+        code: 1,
+        lines: [
+          `refused: ${outcome.file} mounts the checkout as the config home (QCR_CONFIG_HOME), and ${dirname(outcome.to)} cannot be written there: ${UNLITERAL_WHY}. ` +
+            `Nothing was moved — ${outcome.from} stays the stack's config. Put the install's config home (XDG_CONFIG_HOME, or QCR_CONFIG_HOME) on a path without them and re-run.`,
         ],
       };
   }
@@ -1115,7 +1134,11 @@ export function secretsMigrateReport(m: SecretsMigration): { code: number; lines
 // the secrets, that line would mount a dir that is gone (Docker then creates
 // it empty, as root) or half-emptied by a conflict: the daemon would boot with
 // no credential. So migrate follows its own move into the one line that names
-// the old dir — and touches nothing else in the file.
+// the old dir — and touches nothing else in the file. The config is the same:
+// a stack brought up while `QCR_CONFIG` named the checkout's config.toml
+// mounts the checkout as `QCR_CONFIG_HOME`, and that line follows the file's
+// move into the config home (`repointComposeConfig`). A home whose path
+// Compose would not read literally is refused before anything moves.
 
 /** Whether Compose reads `value` from an unquoted `.env` line as written: it
  * expands `$VAR` (`/srv/$TEAM` mounts `/srv/` with TEAM unset), treats
@@ -1173,6 +1196,89 @@ function legacySecretsMount(
   const value = composeEnvValue(found.text, "QCR_SECRETS_DIR");
   if (value === null || value === "" || !isLegacySecretsSpelling(value, env)) return null;
   return { ...found, value };
+}
+
+/** The `.env` at `root` when it mounts this checkout as the containers'
+ * config home: `QCR_CONFIG_HOME` names `root` (bring-up wrote it so for a
+ * `QCR_CONFIG` inside the checkout, `configMountOf`), and the file it names
+ * there (`QCR_CONFIG_NAME`, default `config.toml`) is the checkout's
+ * `config.toml` — the one migrateConfig moves. */
+function checkoutConfigMount(
+  root: string,
+  env: InstallEnv,
+): { file: string; text: string; value: string } | null {
+  const found = composeEnvFile(root);
+  if (found === null) return null;
+  const value = composeEnvValue(found.text, "QCR_CONFIG_HOME");
+  if (value === null || value === "") return null;
+  const name = composeEnvValue(found.text, "QCR_CONFIG_NAME") || CONFIG_FILE;
+  if (name !== CONFIG_FILE) return null;
+  // Compose reads a relative bind source against the project dir.
+  if (!samePath(resolve(root, expandHomeIn(value, env)), root)) return null;
+  return { ...found, value };
+}
+
+export type ComposeConfigRepoint =
+  | { kind: "none" }
+  | { kind: "repointed"; file: string; from: string; to: string }
+  /** The config home's path is one Compose would not read literally: the line
+   * is never written with it. */
+  | { kind: "unliteral"; file: string; from: string; to: string };
+
+/**
+ * The config half of the compose `.env`. A stack brought up while
+ * `QCR_CONFIG` named the checkout's config.toml mounts the checkout as its
+ * config home (`QCR_CONFIG_HOME=<root>`); once migrate has moved that file
+ * into the install's config home, the recreated stack would mount a
+ * directory without it and the daemon would refuse to boot. So the line
+ * follows the move — only when the checkout no longer holds the file and
+ * the home does, and never while `$QCR_CONFIG` names the config (migrate
+ * moved nothing then). Nothing else in the file changes.
+ */
+export function repointComposeConfig(opts: {
+  root: string;
+  env?: InstallEnv;
+}): ComposeConfigRepoint {
+  const env = opts.env ?? process.env;
+  if ((env.QCR_CONFIG ?? "").trim() !== "") return { kind: "none" };
+  const mount = checkoutConfigMount(opts.root, env);
+  if (mount === null) return { kind: "none" };
+  const to = configHome(env);
+  if (entryExists(join(opts.root, CONFIG_FILE)) || !isRegularFile(join(to, CONFIG_FILE)))
+    return { kind: "none" };
+  if (samePath(to, opts.root)) return { kind: "none" };
+  if (!composeReadsLiterally(to))
+    return { kind: "unliteral", file: mount.file, from: mount.value, to };
+  rewriteComposeEnvLine(opts.root, mount, "QCR_CONFIG_HOME", to);
+  return { kind: "repointed", file: mount.file, from: mount.value, to };
+}
+
+/** What the config half of the `.env` repoint prints, and its exit code: a
+ * mount that cannot follow fails the command — the stack has no config. */
+export function composeConfigRepointReport(r: ComposeConfigRepoint): {
+  code: number;
+  lines: string[];
+} {
+  switch (r.kind) {
+    case "none":
+      return { code: 0, lines: [] };
+    case "unliteral":
+      return {
+        code: 1,
+        lines: [
+          `config: ${r.file} still mounts ${r.from} (QCR_CONFIG_HOME), which no longer holds config.toml — ${r.to} cannot be written there (${UNLITERAL_WHY}); ` +
+            "put the install's config home on a path without them, then re-run migrate",
+        ],
+      };
+    case "repointed":
+      return {
+        code: 0,
+        lines: [
+          `config: ${r.file} mounted the checkout as the config home (QCR_CONFIG_HOME=${r.from}) — it now names ${r.to}; ` +
+            "recreate the compose stack (`docker compose up -d`) so the container mounts it",
+        ],
+      };
+  }
 }
 
 export type ComposeEnvRepoint =

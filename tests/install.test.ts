@@ -40,6 +40,7 @@ import {
   profileMigrateReport,
   profileSearchDirs,
   missingConfigMessage,
+  repointComposeConfig,
   repointComposeSecrets,
   secretsHome,
   secretsMigrateReport,
@@ -1492,6 +1493,56 @@ describe("migrate repoints the compose .env", () => {
     writeFileSync(envFile, `QCR_SECRETS_DIR=${legacy()}\n`);
     expect(repointComposeSecrets({ root, env: teamEnv }).kind).toBe("unliteral");
     expect(readFileSync(envFile, "utf8")).toBe(`QCR_SECRETS_DIR=${legacy()}\n`);
+  });
+
+  // A stack brought up with QCR_CONFIG naming the checkout's config.toml
+  // mounts the checkout (QCR_CONFIG_HOME=<root>). A migrate run without that
+  // override moves the file into the config home, so the mount follows the
+  // move — or, when the home's path is one Compose would not read
+  // literally, the move is refused before anything leaves the checkout.
+  // MUTATION: drop repointComposeConfig from `qcr install migrate` — the
+  // recreated stack mounts the checkout, whose config.toml is gone.
+  it("a QCR_CONFIG_HOME naming the checkout follows the config's move", async () => {
+    const { cmdInstall } = await import("../src/cli.js");
+    put(join(root, "config.toml"), "x = 1\n");
+    const envFile = join(root, ".env");
+    writeFileSync(
+      envFile,
+      `QCR_VERSION=1.7.1\nQCR_CONFIG_HOME=${root}\nQCR_CONFIG_NAME=config.toml\n`,
+      {
+        mode: 0o600,
+      },
+    );
+    const out: string[] = [];
+    expect(cmdInstall(["migrate"], { root, env, log: (l) => out.push(l) })).toBe(0);
+    expect(readFileSync(join(configHome(env), "config.toml"), "utf8")).toBe("x = 1\n");
+    expect(readFileSync(envFile, "utf8")).toBe(
+      `QCR_VERSION=1.7.1\nQCR_CONFIG_HOME=${configHome(env)}\nQCR_CONFIG_NAME=config.toml\n`,
+    );
+    expect(statSync(envFile).mode & 0o777).toBe(0o600);
+    expect(out.join("\n")).toMatch(/QCR_CONFIG_HOME/);
+    expect(out.join("\n")).toMatch(/docker compose up -d/);
+    // A re-run has nothing left to follow.
+    expect(repointComposeConfig({ root, env }).kind).toBe("none");
+
+    // A mount the operator chose elsewhere is never touched.
+    writeFileSync(envFile, "QCR_CONFIG_HOME=/srv/qcr\n");
+    expect(repointComposeConfig({ root, env }).kind).toBe("none");
+    expect(readFileSync(envFile, "utf8")).toBe("QCR_CONFIG_HOME=/srv/qcr\n");
+  });
+
+  it("refuses to move a mounted checkout config into a home Compose would not read literally", async () => {
+    const { cmdInstall } = await import("../src/cli.js");
+    const teamEnv: InstallEnv = { ...env, XDG_CONFIG_HOME: join(dir, "srv", "$TEAM") };
+    put(join(root, "config.toml"), "x = 1\n");
+    const envFile = join(root, ".env");
+    writeFileSync(envFile, `QCR_CONFIG_HOME=${root}\n`);
+    const out: string[] = [];
+    expect(cmdInstall(["migrate"], { root, env: teamEnv, log: (l) => out.push(l) })).toBe(1);
+    expect(readFileSync(join(root, "config.toml"), "utf8")).toBe("x = 1\n");
+    expect(existsSync(join(configHome(teamEnv), "config.toml"))).toBe(false);
+    expect(readFileSync(envFile, "utf8")).toBe(`QCR_CONFIG_HOME=${root}\n`);
+    expect(out.join("\n")).toMatch(/Compose/);
   });
 
   it("leaves the line while the home does not exist yet (nothing was moved)", () => {
