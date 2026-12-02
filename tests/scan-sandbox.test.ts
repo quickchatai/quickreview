@@ -60,6 +60,7 @@ import {
   loginInPi,
   scanLoginRoute,
   scanMounts,
+  scanConfigSource,
   scanRunArgv,
   writeStartedFile,
   type DoctorRoute,
@@ -1102,14 +1103,62 @@ describe("the sandboxed launch", () => {
       ok: false,
       errors: [expect.stringMatching(/^no reviewed repo is set/)],
     });
-    const noConfig = setup([], { configSource: () => undefined });
+    const noConfig = setup([], {
+      configSource: () => ({ error: "no config at /x/config.toml (named by QCR_CONFIG)" }),
+    });
     expect(await noConfig.detach(["start", "--key", "K"])).toEqual({
       ok: false,
-      errors: [
-        "no live config to hand the scan container — `qcr install where` shows where it is looked for",
-      ],
+      errors: ["no config at /x/config.toml (named by QCR_CONFIG)"],
     });
     expect(noConfig.calls).toEqual([]);
+  });
+
+  // An install with no config of its own scans on the shipped defaults: the
+  // preview prices that, so the start runs it too. The container is handed no
+  // config (a stale copy is cleared), and reads its own image's shipped
+  // defaults, exactly as the host's scan reads them.
+  // MUTATION: refuse a null configSource in dockerDetach again ("no live
+  // config to hand the scan container") — this fails.
+  it("with no config of the install's own, starts on the shipped defaults, handing the container none", async () => {
+    const mirror = join(dir, ".local/state/qcr-operator/default/scan-config");
+    mkdirSync(mirror, { recursive: true });
+    writeFileSync(join(mirror, "config.toml"), "# a stale copy\n");
+    const { home, calls, detach } = setup(
+      [
+        stamped("s1"),
+        (a) => {
+          if (!isDriverRun(a)) return undefined;
+          const inside = a.find((x) => x.startsWith(`${STARTED_FILE_ENV}=`))!.split("=")[1]!;
+          writeStartedFile(join(home, inside.slice("/qcr-state/".length)), {
+            ok: true,
+            run: RUN as never,
+            log: "/qcr-state/scan/driver.log",
+          });
+          return OK;
+        },
+      ],
+      { configSource: () => null },
+    );
+    expect(await detach(["start", "--key", "K"])).toMatchObject({ ok: true, run: RUN });
+    const run = calls.find(isDriverRun)!;
+    expect(run.filter((x) => x.startsWith("QCR_CONFIG="))).toEqual([]);
+    expect(existsSync(join(mirror, "config.toml"))).toBe(false);
+  });
+
+  // The host side of the same rule: the config a scan container is handed is
+  // the one the host's scan reads (oneShotConfigFile).
+  // MUTATION: answer `existsSync(located) ? located : undefined` again in
+  // scanConfigSource — the zero-config case is no longer null and this fails.
+  it("scanConfigSource: the install's own file, null for the shipped defaults, or why there is none", () => {
+    const configHome = join(dir, "cfg");
+    mkdirSync(configHome, { recursive: true });
+    const env = { HOME: dir, QCR_CONFIG_HOME: configHome };
+    expect(scanConfigSource(env, root)).toBeNull();
+    writeFileSync(join(configHome, "config.toml"), "");
+    expect(scanConfigSource(env, root)).toBe(join(configHome, "config.toml"));
+    expect(scanConfigSource({ ...env, QCR_CONFIG: join(dir, "missing.toml") }, root)).toEqual({
+      error: expect.stringMatching(/named by QCR_CONFIG/),
+    });
   });
 
   it("a refused docker run is a refusal with docker's reason", async () => {

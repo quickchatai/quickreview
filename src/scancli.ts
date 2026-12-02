@@ -58,6 +58,7 @@ import {
   STARTED_FILE_ENV,
   askOnLogin,
   renderDoctor,
+  scanConfigSource,
   writeStartedFile,
   type DoctorReport,
   type DoctorRoute,
@@ -840,13 +841,11 @@ async function sandboxPorts(
     { buildScanImage, dockerDetach, effectiveSandbox, scanDoctor, scanLoginRoute },
     companion,
     { appStamp },
-    install,
     cfgMod,
   ] = await Promise.all([
     import("./scanbox.js"),
     import("./tui/companion.js"),
     import("./appstamp.js"),
-    import("./install.js"),
     import("./config.js"),
   ]);
   const appRoot = env.QCR_ROOT?.trim() || sandboxRoot();
@@ -898,10 +897,8 @@ async function sandboxPorts(
           sandbox,
           reviewedRepo,
           appRoot,
-          configSource: () => {
-            const located = install.locateConfig({ env });
-            return existsSync(located.path) ? located.path : undefined;
-          },
+          // The config the host's scan reads, the shipped defaults included.
+          configSource: () => scanConfigSource(env, appRoot),
           // The logins the launch judges: those of the route the driver
           // inside will resolve (under the same `--model`), asked of the scan
           // image. Unknown: the whole login is judged.

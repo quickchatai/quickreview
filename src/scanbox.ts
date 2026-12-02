@@ -89,6 +89,7 @@ import {
   COMPANION_COMMANDS_DIR,
   configHome,
   installName,
+  oneShotConfigFile,
   operatorStateHome,
   PROFILES_DIR,
   scanConfigMirrorDir,
@@ -187,6 +188,9 @@ export interface ScanBoxPlan {
   profiles: string;
   /** The profiles beside an explicit QCR_CONFIG, a second place the locator looks. */
   adjacentProfiles?: string;
+  /** The install has no config of its own: the container is named none and
+   * reads its image's shipped defaults, as the host's scan reads them. */
+  shippedConfig?: true;
   install: string;
   token: string;
   /** The memory env's non-secret half comes from `memory`; its key is this
@@ -299,7 +303,9 @@ export function scanRunArgv(p: ScanBoxPlan, argv: readonly string[]): string[] {
   for (const m of scanMounts(p)) out.push("--mount", mountSpec(m));
   const env: Array<[string, string]> = [
     ["QCR_ROOT", SCANBOX.app],
-    ["QCR_CONFIG", SCANBOX.configFile],
+    // No config of the install's own: the locator inside finds none (the
+    // mirror is empty) and stands the image's shipped defaults in.
+    ...(p.shippedConfig ? [] : [["QCR_CONFIG", SCANBOX.configFile] as [string, string]]),
     ["QCR_CONFIG_HOME", SCANBOX.configHome],
     ["QCR_STATE_HOME", SCANBOX.stateHome],
     ["QCR_REVIEWED_REPO", SCANBOX.reviewedRepo],
@@ -660,8 +666,10 @@ export interface ScanBoxDeps {
   reviewedRepo: string;
   /** The app root whose build stamp the image must carry. */
   appRoot: string;
-  /** The live config file, when there is one. */
-  configSource: () => string | undefined;
+  /** The config the container is handed (`scanConfigSource`): the
+   * install's own file, copied in; null when it has none and the shipped
+   * defaults stand in; or why there is no config to run on. */
+  configSource: () => string | null | { error: string };
   stamp?: () => string;
   gitDirs?: (repo: string) => GitDirs;
   /** The memory wiring (the companion's; degrades, never refuses). */
@@ -730,6 +738,19 @@ function sweepStarted(dir: string, olderThanMs: number): void {
   }
 }
 
+/** The config a scan container is handed, as the host's own scan reads it
+ * (`oneShotConfigFile`, the file `loadScanConfig` reads): the install's own
+ * file; null when the install has none and the shipped defaults stand in (a
+ * preview prices them, so a start runs them); or why there is none to run on
+ * (a `$QCR_CONFIG` naming a missing file, a config stranded in the checkout). */
+export function scanConfigSource(env: InstallEnv, root: string): string | null | { error: string } {
+  try {
+    return oneShotConfigFile({ root, env }).path;
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
 /** A container name docker accepts, unique per launch. */
 export function scanContainerName(install: string, token: string): string {
   return `qcr-scan-${install}-${token}`;
@@ -761,10 +782,7 @@ export function dockerDetach<R = unknown>(
     const repoComma = commaProblem([repo]);
     if (repoComma !== null) return refuse(repoComma);
     const source = deps.configSource();
-    if (source === undefined)
-      return refuse(
-        "no live config to hand the scan container — `qcr install where` shows where it is looked for",
-      );
+    if (source !== null && typeof source === "object") return refuse(source.error);
     const problem = await imageProblem(
       deps.docker,
       deps.sandbox.image,
@@ -792,15 +810,17 @@ export function dockerDetach<R = unknown>(
     if (!git.ok) return refuse(`git cannot read the reviewed repo at ${repo}: ${git.error}`);
     const home = stateHome(deps.env);
     const mirrorDir = scanConfigMirrorDir(deps.env);
-    const mirrored = (deps.mirror ?? mirrorConfigFile)(source, mirrorDir);
+    // No config of the install's own clears the copy a former one left.
+    const mirrored = (deps.mirror ?? mirrorConfigFile)(source ?? undefined, mirrorDir);
     if (typeof mirrored === "object")
       return refuse(`the config could not be copied for the container: ${mirrored.failed}`);
     const log = prepareDriverLog(home, deps.logMax);
     if (!log.ok) return refuse(log.error);
     const profiles = join(configHome(deps.env), PROFILES_DIR);
-    const adjacentDir = (deps.env.QCR_CONFIG ?? "").trim()
-      ? join(dirname(source), PROFILES_DIR)
-      : "";
+    const adjacentDir =
+      (deps.env.QCR_CONFIG ?? "").trim() && source !== null
+        ? join(dirname(source), PROFILES_DIR)
+        : "";
     const adjacentProfiles =
       adjacentDir !== "" && adjacentDir !== profiles && existsSync(adjacentDir) ? adjacentDir : "";
     const comma = commaProblem([
@@ -836,6 +856,7 @@ export function dockerDetach<R = unknown>(
       configMirror: mirrorDir,
       profiles,
       ...(adjacentProfiles ? { adjacentProfiles } : {}),
+      ...(source === null ? { shippedConfig: true as const } : {}),
       install,
       token,
       ...(keys !== "" ? { keysFile: keys } : {}),
