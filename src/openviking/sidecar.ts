@@ -19,9 +19,9 @@
 // here ever wipes a store.
 import { join } from "node:path";
 import type { OpenVikingConfig } from "../config.js";
-import { EMBEDDER_GATE_MAX_WAIT_MS, LocalEmbedderSupervisor } from "./embedder.js";
 import { ReembedDriver, writeReembedStatus, type ReembedDriverDeps } from "./reembed.js";
-import { OpenVikingSupervisor, defaultSchedule, type SupervisorDeps } from "./supervisor.js";
+import { startOpenVikingPair } from "./stack.js";
+import { defaultSchedule, type SupervisorDeps } from "./supervisor.js";
 import type { OpenVikingStatus } from "./types.js";
 
 /** What the daemon's `remote` config names, seen from the sidecar's own side:
@@ -70,31 +70,21 @@ export function startSidecar(deps: SidecarDeps): Sidecar {
     ...(deps.exists ? { exists: deps.exists } : {}),
     ...(deps.schedule ? { schedule: deps.schedule } : {}),
   };
-  const embedder = new LocalEmbedderSupervisor({
+  const where = `:${cfg.port} on ${deps.bindHost}`;
+  const { embedder, server } = startOpenVikingPair({
     cfg,
     repoRoot: deps.repoRoot,
     log: deps.log,
-    ...seams,
-    ...(deps.readOvConf ? { readOvConf: deps.readOvConf } : {}),
-  });
-  embedder.start();
-  const where = `:${cfg.port} on ${deps.bindHost}`;
-  const server = new OpenVikingSupervisor({
-    cfg,
-    log: deps.log,
-    bindHost: deps.bindHost,
-    // Said when the server first answers /ready, and again after each
-    // restart: before then nothing serves (the first start waits for the
-    // embedder).
-    onReady: () => deps.log(`openviking: memory sidecar serving ${where}`),
-    startGate: {
-      open: () => embedder.gateOpen(),
-      maxWaitMs: EMBEDDER_GATE_MAX_WAIT_MS,
-      what: "the local embedder",
+    embedder: { ...seams, ...(deps.readOvConf ? { readOvConf: deps.readOvConf } : {}) },
+    server: {
+      bindHost: deps.bindHost,
+      // Said when the server first answers /ready, and again after each
+      // restart: before then nothing serves (the first start waits for the
+      // embedder).
+      onReady: () => deps.log(`openviking: memory sidecar serving ${where}`),
+      ...seams,
     },
-    ...seams,
   });
-  server.start();
   deps.log(
     `openviking: memory sidecar started — it serves ${where} for endpoint = remote daemons once the server is ready`,
   );
