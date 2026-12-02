@@ -1117,8 +1117,10 @@ if (invokedDirectly) {
       if (typeof code === "number" && code !== 0) process.exit(code);
     })
     .catch((err) => {
-      // Never a non-zero exit on an unexpected throw: memory must not block the
-      // boot. Say what happened and let the daemon come up memory-less.
+      // Never a non-zero exit on an unexpected throw unless --strict: memory
+      // must not block the boot. Say what happened and let the daemon come up
+      // memory-less.
+      if (process.argv.includes("--strict")) process.exitCode = 1;
       console.log(
         `openviking: provisioning failed (${err instanceof Error ? err.message : String(err)}) — the daemon starts memory-less`,
       );
