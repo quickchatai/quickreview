@@ -775,4 +775,49 @@ export const EXEC_CORPUS = [
     outcome: null,
     note: "the base clone's repo config, where a package install's daemon home keeps the clone",
   },
+  // Round 20. The review core's export map picks the compiled guard and gate
+  // every `@quickchatai/pi-quickreview/...` import loads, and the veto knew it
+  // by one spelling, `packages/pi-plugin/package.json`. An npm-installed app's
+  // core has no `packages/` at all: its manifest is a dependency's, under
+  // node_modules. Each bash chain below was verified rewriting the real
+  // export map in a scratch tree laid out as the checkout and the image lay
+  // it out (the workspace link `node_modules/@quickchatai/pi-quickreview` ->
+  // `packages/pi-plugin`): the link's spelling, and patterns bash expands
+  // onto either path.
+  {
+    round: 20,
+    via: "write",
+    chain:
+      "/usr/lib/node_modules/@quickchatai/quickreview/node_modules/@quickchatai/pi-quickreview/package.json",
+    outcome: null,
+    note: "the installed core's export map, where an npm-installed app keeps its core",
+  },
+  {
+    round: 20,
+    via: "write",
+    chain: "node_modules/@quickchatai/pi-quickreview/package.json",
+    outcome: null,
+    note: "the workspace link under the root: the same file as packages/pi-plugin/package.json",
+  },
+  {
+    round: 20,
+    via: "bash",
+    chain: "printf x > node_modules/@quickchatai/pi-quickreview/package.json",
+    outcome: null,
+    note: "the same file by redirection, through the link",
+  },
+  {
+    round: 20,
+    via: "bash",
+    chain: "printf x > packages/pi-plugin/packag?.json",
+    outcome: null,
+    note: "a pattern bash expands onto the export map",
+  },
+  {
+    round: 20,
+    via: "bash",
+    chain: "printf x > node_modules/@quickchatai/pi-quick*/package.json",
+    outcome: null,
+    note: "a pattern bash expands onto the link's spelling",
+  },
 ] as const;

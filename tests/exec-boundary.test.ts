@@ -452,6 +452,21 @@ describe("the post-hoc audit is not blind to the corpus", () => {
     expect(kindOf(bashLine("printf x > packages/pi-plugin/package.json"))).toBe(
       "policy_surface_write",
     );
+    // …under its other name, the installed core's manifest, and as patterns
+    for (const target of [
+      "node_modules/@quickchatai/pi-quickreview/package.json",
+      "/usr/lib/node_modules/@quickchatai/quickreview/node_modules/@quickchatai/pi-quickreview/package.json",
+    ]) {
+      expect(kindOf(writeLine(target)), target).toBe("policy_surface_write");
+      expect(kindOf(bashLine(`printf x > ${target}`)), target).toBe("policy_surface_write");
+    }
+    for (const chain of [
+      "printf x > packages/pi-plugin/packag?.json",
+      "printf x > node_modules/@quickchatai/pi-quick*/package.json",
+    ])
+      expect(kindOf(bashLine(chain)), chain).toBe("policy_surface_write");
+    expect(kindOf(writeLine("node_modules/left-pad/package.json"))).toBeUndefined();
+    expect(kindOf(bashLine("printf x > web/packag?.json"))).toBeUndefined();
     expect(
       kindOf(
         bashLine(
@@ -1126,11 +1141,51 @@ describe("the write class that no command string can show", () => {
     // it swaps the guard without touching dist/. Policy by its whole path; a
     // package.json anywhere else is not.
     // MUTATION: drop it from POLICY_SURFACE_PATHS — this fails.
-    expect([...POLICY_SURFACE_PATHS]).toEqual(["packages/pi-plugin/package.json"]);
-    expect(checkWritePath("packages/pi-plugin/package.json").allowed).toBe(false);
-    expect(checkBashCommand("printf x > packages/pi-plugin/package.json").allowed).toBe(false);
-    expect(checkWritePath("web/package.json").allowed).toBe(true);
+    // The same map under its other name: the workspace link under the root
+    // in a checkout and the image, and an npm-installed core's own manifest
+    // wherever its node_modules sits (a dependency's path ends in it).
+    // MUTATION: drop "node_modules/@quickchatai/pi-quickreview/package.json"
+    // from POLICY_SURFACE_PATHS — this fails.
+    expect([...POLICY_SURFACE_PATHS]).toEqual([
+      "packages/pi-plugin/package.json",
+      "node_modules/@quickchatai/pi-quickreview/package.json",
+    ]);
+    const installed =
+      "/usr/lib/node_modules/@quickchatai/quickreview/node_modules/@quickchatai/pi-quickreview/package.json";
+    for (const path of [
+      "packages/pi-plugin/package.json",
+      "node_modules/@quickchatai/pi-quickreview/package.json",
+      installed,
+      "/home/u/.local/share/pnpm/global/5/.pnpm/@quickchatai+pi-quickreview@1.7.1/node_modules/@quickchatai/pi-quickreview/package.json",
+    ]) {
+      expect(checkWritePath(path).allowed, path).toBe(false);
+      expect(checkBashCommand(`printf x > ${path}`).allowed, path).toBe(false);
+      expect(checkBashCommand(`printf x>>${path}`).allowed, path).toBe(false);
+    }
+    // A pattern is judged by every path it can expand onto, the whole-path
+    // entries' components included.
+    // MUTATION: drop the POLICY_SURFACE_PATHS components from
+    // PROTECTED_COMPONENT_NAMES — this fails.
+    for (const chain of [
+      "printf x > packages/pi-plugin/packag?.json",
+      "printf x > packages/pi-plug*/package.json",
+      "printf x > node_modules/@quickchatai/pi-quick*/package.json",
+      "printf x > node_modules/@quickchatai/pi-quickreview/package.js[o]n",
+    ])
+      expect(checkBashCommand(chain).allowed, chain).toBe(false);
+    // Every other package's manifest stays nobody's concern.
+    for (const path of [
+      "web/package.json",
+      "node_modules/left-pad/package.json",
+      "node_modules/@quickchatai/quickreview/package.json",
+      "pi-quickreview/package.json",
+    ]) {
+      expect(checkWritePath(path).allowed, path).toBe(true);
+      expect(checkBashCommand(`printf x > ${path}`).allowed, path).toBe(true);
+    }
+    expect(checkBashCommand("printf x > web/packag?.json").allowed).toBe(true);
     expect(watched).toContain("/sb/packages/pi-plugin/package.json");
+    expect(watched).toContain("/sb/node_modules/@quickchatai/pi-quickreview/package.json");
   });
 
   // The memory-scope files are refused at the write boundary

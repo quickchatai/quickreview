@@ -453,8 +453,11 @@ const POLICY_SURFACE_FILES = [
   "AGENTS.md",
   "CLAUDE.MD",
   "CLAUDE.md",
-  // a whole path, not a bare name: the review core's export map
+  // whole paths, not bare names: the review core's export map, as the
+  // workspace package and as a dependency (the link in a checkout, the core
+  // itself in an npm-installed app)
   "packages/pi-plugin/package.json",
+  "node_modules/@quickchatai/pi-quickreview/package.json",
 ] as const;
 const POLICY_SURFACE_DIRS = [
   "scripts",
@@ -556,7 +559,7 @@ const SURFACE_COMPONENT_NAMES: readonly string[] = [
   "git",
   "config",
   ".gitattributes",
-  ...POLICY_SURFACE_FILES,
+  ...POLICY_SURFACE_FILES.flatMap((f) => f.split("/")),
   ...POLICY_SURFACE_DIRS,
   "recall-hints",
   "retired-uris.json",

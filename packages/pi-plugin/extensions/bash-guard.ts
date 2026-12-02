@@ -2146,8 +2146,17 @@ export const POLICY_SURFACE_DIRS = [
 /** Policy files named by their PATH under the sandbox root, not a bare name:
  * the review core's export map decides which compiled guard and gate an
  * `@quickchatai/pi-quickreview/...` import loads (every shim, every worker),
- * while a package.json anywhere else is no policy at all. */
-export const POLICY_SURFACE_PATHS = ["packages/pi-plugin/package.json"] as const;
+ * while a package.json anywhere else is no policy at all. The map has two
+ * names: the workspace package `packages/pi-plugin/`, and the core as a
+ * dependency, `node_modules/@quickchatai/pi-quickreview/` — in a checkout and
+ * the image a link to the first, in an npm-installed app the core itself,
+ * wherever that install's node_modules sits (as a SHAPE, the name after any
+ * prefix, so `/usr/lib/node_modules/…/node_modules/@quickchatai/
+ * pi-quickreview/package.json` is the same entry). */
+export const POLICY_SURFACE_PATHS = [
+  "packages/pi-plugin/package.json",
+  "node_modules/@quickchatai/pi-quickreview/package.json",
+] as const;
 
 function escapeRe(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -2276,7 +2285,7 @@ function memoryScopeWriteBlock(path: string): BashCheck {
 /** Veto reason for a policy-surface write target. */
 function policySurfaceWriteBlock(path: string): BashCheck {
   return block(
-    `exec policy: '${path}' is part of this system's own policy surface (config.toml, scripts/, dist/, extensions/, prompts/agents/seeds, .pi/) — writing it reconfigures the posting guards, the mutation gate or the compiled boundary itself. The reviewer reads code; it never edits its own controls.`,
+    `exec policy: '${path}' is part of this system's own policy surface (config.toml, scripts/, dist/, extensions/, prompts/agents/seeds, .pi/, the review core's package.json) — writing it reconfigures the posting guards, the mutation gate or the compiled boundary itself. The reviewer reads code; it never edits its own controls.`,
   );
 }
 
@@ -2320,6 +2329,9 @@ const PROTECTED_COMPONENT_NAMES: readonly string[] = [
   ...POLICY_SURFACE_FILES,
   ...DYNAMIC_POLICY_FILES,
   ...POLICY_SURFACE_DIRS,
+  // a whole path's every component, so `packages/pi-plugin/packag?.json` and
+  // `node_modules/@quickchatai/pi-quick*/package.json` reach the export map
+  ...POLICY_SURFACE_PATHS.flatMap((p) => p.split("/")),
   ...MEMORY_SCOPE_SURFACE.map((p) => p.replace(/\/$/, "")),
   `${MEMORY_SCOPE_SURFACE[1]}.tmp-1`,
   ...DELIVERY_SURFACE.filter((p) => p.endsWith("/")).map((p) => p.slice(0, -1)),
