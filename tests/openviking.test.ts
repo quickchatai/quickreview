@@ -512,10 +512,10 @@ describe("api_key confinement", () => {
     expect(render).not.toMatch(/root_api_key\s*[:=]\s*"[A-Za-z0-9_-]{8,}"/);
   });
 
-  it("a missing root key DEGRADES loudly to dev instead of wedging the server", () => {
+  it("a missing root key REFUSES to render (memory degrades) instead of dropping auth to dev", () => {
     const render = ovConfScript.slice(ovConfScript.indexOf("export function renderOvConf"));
-    expect(render).toContain('conf.server.auth_mode = "dev"');
-    expect(render).toContain("Per-user confinement is NOT enforced");
+    expect(render).not.toContain('auth_mode = "dev"');
+    expect(render).toContain("refusing to render an unauthenticated server");
   });
 
   it("boot provisioning runs, from the image's script, and never fails the boot", () => {

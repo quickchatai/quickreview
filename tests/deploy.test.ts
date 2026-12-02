@@ -3453,6 +3453,15 @@ describe("scripts/memory-search-check.mjs", () => {
     });
   });
 
+  it("its body is exactly the production client's buildFindBody for the same query", async () => {
+    const mod = (await import(checker)) as typeof import("../scripts/memory-search-check.mjs");
+    const { buildFindBody } = await import("../src/openviking/client.js");
+    const { init } = mod.searchRequest("http://h:1", "KEY");
+    expect(JSON.parse(init.body as string)).toEqual(
+      buildFindBody("post-deploy search check", { targetUri: "viking://user/reviewer/", limit: 1 }),
+    );
+  });
+
   it("an empty store is a pass; a refused key, a server error and a garbled body are not", async () => {
     const mod = (await import(checker)) as typeof import("../scripts/memory-search-check.mjs");
     expect(mod.verdict(200, JSON.stringify({ status: "ok", result: { memories: [] } })).ok).toBe(

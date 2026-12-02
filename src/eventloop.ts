@@ -57,6 +57,7 @@
 import { readFileSync } from "node:fs";
 import { performance } from "node:perf_hooks";
 import { describeValue as shown } from "./diagnostics.js";
+import { percentile } from "./percentile.js";
 
 /** The wake kind (listed in `src/anomalies.ts` WAKE_KINDS). */
 export const EVENT_LOOP_WAKE_KIND = "daemon_event_loop_stalled";
@@ -430,12 +431,6 @@ function busyShareOf(samples: readonly Sample[]): number | null {
   return span > 0 ? cpu / span : null;
 }
 
-/** Nearest-rank percentile of an ascending array. */
-function percentile(sorted: number[], p: number): number {
-  const i = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1));
-  return sorted[i]!;
-}
-
 const round1 = (x: number): number => Math.round(x * 10) / 10;
 
 /** A duration in ms, read the way a person reads it: `850ms`, `2.3s`, `1m10s`. */
@@ -681,8 +676,8 @@ export class DaemonLoadMonitor {
     const n = lags.length;
     let maxSample: Sample | null = null;
     for (const s of this.samples) if (!maxSample || s.lag >= maxSample.lag) maxSample = s;
-    const p50 = n > 0 ? percentile(lags, 50) : null;
-    const p99 = n > 0 ? percentile(lags, 99) : null;
+    const p50 = percentile(lags, 0.5);
+    const p99 = percentile(lags, 0.99);
     const max = maxSample?.lag ?? null;
     // Coverage is the union of measured spans inside the window. Wall-clock
     // gaps contribute nothing; overlapping spans count only once.

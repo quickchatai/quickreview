@@ -335,3 +335,13 @@ qcr_config_fingerprint() { # qcr_config_fingerprint <config-file>
   )" || return 1
   printf 'config=%s profiles=%s\n' "$cfg_h" "$prof_h"
 }
+
+# qcr_first_inventory_host <inventory-file> — the first host of an ansible
+# inventory (comments and [group] headers skipped); prints nothing when the
+# file is missing or empty. The one rule deploy, cutover and the ghcr login share.
+qcr_first_inventory_host() {
+  [[ -f "$1" ]] || return 0
+  awk '/^[[:space:]]*[#;]/ { next }
+       /^[[:space:]]*\[/   { next }
+       NF { print $1; exit }' "$1"
+}

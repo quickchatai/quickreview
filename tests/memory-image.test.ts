@@ -665,10 +665,17 @@ describe("ov.conf — the sidecar renders the document, executed", () => {
     expect(conf.extraction_enabled ?? conf.storage?.extraction_enabled).toBeUndefined();
   });
 
-  it("a missing root key degrades to dev mode, said aloud, never wedging", () => {
-    const { conf, warnings } = run(baseEnv());
-    expect(conf.server.auth_mode).toBe("dev");
-    expect(warnings).toContain("Per-user confinement is NOT enforced");
+  it("a missing root key renders no ov.conf and says so: auth is never dropped to dev", () => {
+    const home = join(dir, "home");
+    mkdirSync(home, { recursive: true });
+    const conf = join(home, "ov.conf");
+    const r = spawnSync(process.execPath, [join(root, "scripts/openviking-ov-conf.mjs")], {
+      env: { ...baseEnv(), OPENVIKING_CONF: conf },
+      encoding: "utf8",
+    });
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("refusing to render an unauthenticated server");
+    expect(existsSync(conf)).toBe(false);
   });
 
   it("a stale .env model under local is ignored: the pinned model renders, and it says so", () => {
@@ -688,6 +695,8 @@ describe("ov.conf — the sidecar renders the document, executed", () => {
   });
 
   it("turns model-based query planning OFF and bounds embedding concurrency on the knob", () => {
+    mkdirSync(join(dir, "secrets"), { recursive: true });
+    writeFileSync(join(dir, "secrets", "openviking_root_key"), "r\n");
     const { conf } = run(baseEnv());
     expect(conf.retrieval).toEqual({ enable_intent: false });
     expect(conf.embedding.max_concurrent).toBe(2);

@@ -2,8 +2,8 @@
 //
 // The memory step (order 60) is two-phase by design: the server's root key
 // must be on disk before the daemon boots (the entrypoint renders it into
-// ov.conf; without it the server degrades to auth_mode=dev and confinement is
-// not enforced), while the two USER keys can only be minted by a running
+// ov.conf; without it no ov.conf is rendered and memory is down until the key
+// lands), while the two USER keys can only be minted by a running
 // server. Run at order 60 the step therefore lands phase A, says plainly that
 // phase B is waiting, and stops.
 //

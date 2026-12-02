@@ -44,6 +44,10 @@ esac
 
 grep -q '@@QCR_IMAGE@@' "$template" || die "the wrapper template has no image placeholder"
 wrapper="$(sed "s|@@QCR_IMAGE@@|$image|" "$template")"
+# The substitution itself is checked, not only the template: a wrapper that
+# still carries the placeholder, or never received the image, is refused.
+case "$wrapper" in *@@QCR_IMAGE@@*) die "the wrapper still holds the image placeholder after substitution" ;; esac
+case "$wrapper" in *"$image"*) ;; *) die "the pinned image $image did not land in the wrapper" ;; esac
 case "$wrapper" in *QCR_WRAPPER_EOF*) die "the wrapper template holds the installer's terminator" ;; esac
 
 if [ -d "$OUT" ]; then

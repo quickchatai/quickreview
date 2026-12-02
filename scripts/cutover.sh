@@ -274,13 +274,7 @@ now_epoch()  { printf '%s' "${QC_NOW_EPOCH:-$(date -u +%s)}"; }
 bad()        { printf '  %s✖ %s%s\n' "$RED" "$1" "$RESET"; }
 good()       { printf '  %s✓ %s%s\n' "$GREEN" "$1" "$RESET"; }
 
-first_inventory_host() {
-  local inv="${QC_INVENTORY:-$ROOT/deploy/ansible/inventory.ini}"
-  [[ -f "$inv" ]] || return 0
-  awk '/^[[:space:]]*[#;]/ { next }
-       /^[[:space:]]*\[/   { next }
-       NF { print $1; exit }' "$inv"
-}
+first_inventory_host() { qcr_first_inventory_host "${QC_INVENTORY:-$ROOT/deploy/ansible/inventory.ini}"; }
 VM_HOST="${QC_VM_HOST:-$(first_inventory_host)}"
 
 # vm "<remote command>" — one command string on the VM.
