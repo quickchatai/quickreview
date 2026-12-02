@@ -1,0 +1,86 @@
+// The daemon's assembly (src/wire.ts createProductionDaemon) loads the
+// profile's ecosystem, heuristics and threat model once, before the daemon
+// starts. A refusal of any of them refuses the config that named the profile:
+// a ConfigError naming the config file, which the direct entry prints as one
+// line (src/configrefusal.ts), as `qcr config check` reports it — never an
+// unhandled exception. tests/cli-bin.test.ts runs the built entry on the
+// overlay refusal that comes first (buildParts).
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { ConfigError } from "@quickchatai/pi-quickreview/src/configerror.js";
+import { parseConfig } from "../src/config.js";
+import { createProductionDaemon, type ProductionParts } from "../src/wire.js";
+
+const FIXTURE = readFileSync(resolve(import.meta.dirname, "fixtures", "config.toml"), "utf8");
+const ENV_KEYS = ["QCR_CONFIG", "QCR_CONFIG_HOME"] as const;
+
+let dir: string;
+let saved: Record<string, string | undefined>;
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "qcr-wire-profile-"));
+  saved = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
+});
+afterEach(() => {
+  for (const k of ENV_KEYS) {
+    if (saved[k] === undefined) delete process.env[k];
+    else process.env[k] = saved[k];
+  }
+  rmSync(dir, { recursive: true, force: true });
+});
+
+/** A config home whose profile `house` carries `files`, located as the live
+ * config; and the assembly over it, on a scratch root. No part is used
+ * before the profile loaders run. */
+function assemble(files: Record<string, string>): { cfgFile: string; build: () => unknown } {
+  const home = join(dir, "home");
+  const profile = join(home, "profiles", "house");
+  mkdirSync(profile, { recursive: true });
+  writeFileSync(join(profile, "profile.toml"), "# house\n");
+  for (const [name, body] of Object.entries(files)) {
+    const at = join(profile, name);
+    if (body === "<dir>") mkdirSync(at);
+    else writeFileSync(at, body);
+  }
+  const toml = FIXTURE.replace(/^profile = ""$/m, 'profile = "house"');
+  expect(toml).not.toBe(FIXTURE);
+  const cfgFile = join(home, "config.toml");
+  writeFileSync(cfgFile, toml);
+  process.env["QCR_CONFIG_HOME"] = home;
+  process.env["QCR_CONFIG"] = cfgFile;
+  const root = join(dir, "root");
+  mkdirSync(join(root, "state"), { recursive: true });
+  const parts = {
+    cfg: parseConfig(toml),
+    root,
+    minter: {},
+    gate: {},
+    adapter: {},
+    sessions: {},
+  } as unknown as ProductionParts;
+  return { cfgFile, build: () => createProductionDaemon(parts) };
+}
+
+describe("the daemon's assembly refuses a profile as a config refusal", () => {
+  // MUTATION: call loadProfileEcosystem, loadProfileHeuristics or
+  // loadProfileThreatModel unwrapped in createProductionDaemon — that case
+  // throws a plain Error and fails.
+  it.each([
+    ["ecosystem", { "profile.toml": 'ecosystem = "cobol"\n' }, /cobol/],
+    ["heuristics", { "heuristics.toml": "this is = not [valid\n" }, /not valid TOML/],
+    ["threat model", { "threat-model.md": "<dir>" }, /cannot read/],
+  ] as const)("the profile's %s", (_what, files, said) => {
+    const { cfgFile, build } = assemble(files);
+    let err: unknown;
+    try {
+      build();
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(ConfigError);
+    expect((err as ConfigError).file).toBe(cfgFile);
+    expect((err as Error).message.startsWith(`${cfgFile}: `)).toBe(true);
+    expect((err as Error).message).toMatch(said);
+  });
+});

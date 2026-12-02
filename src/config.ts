@@ -2222,22 +2222,32 @@ export function loadConfig(path?: string): Config {
 }
 
 /**
- * `cfg` with its profile's overlays applied (packages/pi-plugin/src/profiles.ts
- * `applyProfileOverlays`), as an entry booting on the live config resolves it:
- * the daemon (wire.ts buildParts) and the regression replay (cli.ts). A
- * profile that refuses — named and found nowhere, malformed, or a second
- * one-family review beside config.toml's — refuses the config that named it,
- * so the refusal is a `ConfigError` naming `file`, which every entry prints as
- * one line (src/configrefusal.ts) and `qcr config check` reports as an error.
+ * A profile loader run at an entry's boot over the profile the config at
+ * `file` names (packages/pi-plugin/src/profiles.ts). A profile that refuses —
+ * named and found nowhere, malformed, or a second one-family review beside
+ * config.toml's — refuses the config that named it: the refusal is a
+ * `ConfigError` naming `file`, which every entry prints as one line
+ * (src/configrefusal.ts), as `qcr config check` reports it.
  */
+export function refusingProfile<T>(load: () => T, file: string = liveConfigPath()): T {
+  try {
+    return load();
+  } catch (err) {
+    throw configErrorAt(file, err);
+  }
+}
+
+/** `cfg` with its profile's overlays applied (`applyProfileOverlays`), as an
+ * entry booting on the live config resolves it: the daemon (wire.ts
+ * buildParts) and the regression replay (cli.ts). Refuses as
+ * `refusingProfile` does. */
 export function withProfileOverlays(
   root: string,
   cfg: Config,
   opts: { lookup?: ProfileLookup; file?: string } = {},
 ): Config {
-  try {
-    return applyProfileOverlays(root, cfg, opts.lookup ?? homeProfileLookup());
-  } catch (err) {
-    throw configErrorAt(opts.file ?? liveConfigPath(), err);
-  }
+  return refusingProfile(
+    () => applyProfileOverlays(root, cfg, opts.lookup ?? homeProfileLookup()),
+    opts.file,
+  );
 }

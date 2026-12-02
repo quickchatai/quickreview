@@ -14,6 +14,7 @@ import {
   openVikingBaseUrl,
   sandboxRoot,
   slackTokenPath,
+  refusingProfile,
   validateSlackConfig,
   withProfileOverlays,
   type Config,
@@ -744,7 +745,7 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
   // migration gate, the round pre-check and the prompt's migration-gate prose;
   // "none" (no profile, no file, no key) runs none of that machinery.
   const ecosystem = ecosystemFor(
-    loadProfileEcosystem(root, cfg.review.profile, homeProfileLookup()),
+    refusingProfile(() => loadProfileEcosystem(root, cfg.review.profile, homeProfileLookup())),
   );
   log(`profile ${cfg.review.profile || "(none)"}: ecosystem ${ecosystem.name}`);
 
@@ -936,11 +937,17 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
   // The profile's lens-heuristics extension, loaded once here so a
   // malformed heuristics.toml fails the assembly loudly (same contract as the
   // addenda pack below) and every dispatch selects with the same predicates.
-  const profileHeuristics = loadProfileHeuristics(root, cfg.review.profile, homeProfileLookup());
+  // A refusal here, or of the threat model below, refuses the config: one
+  // line at the entry, never a stack.
+  const profileHeuristics = refusingProfile(() =>
+    loadProfileHeuristics(root, cfg.review.profile, homeProfileLookup()),
+  );
   // The profile's threat model, read once here for the same reason: an
   // unreadable file fails the assembly loudly. The reviewed repository's own
   // (`.qcr/threat-model.md` at each round's base) wins over it.
-  const profileThreatModel = loadProfileThreatModel(root, cfg.review.profile, homeProfileLookup());
+  const profileThreatModel = refusingProfile(() =>
+    loadProfileThreatModel(root, cfg.review.profile, homeProfileLookup()),
+  );
 
   // The gate's loud line (app-self-config executions) goes to the
   // daemon log; the default console fallback covers any unwired gate.
