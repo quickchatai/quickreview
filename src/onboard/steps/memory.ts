@@ -1287,14 +1287,28 @@ export function memoryStep(opts: MemoryStepOptions = {}): OnboardingStep {
           rootKey = prov.mintRootKey();
           mkdirSync(secretsDir, { recursive: true, mode: 0o700 });
           writePrivate(rootPath, `${rootKey}\n`);
-          // A running engine read its root key at boot: a new key reaches it only on a restart.
-          restartOwed = true;
-          writeAtomic(restartOwedMarker(ctx), `${ctx.adapters.clock().toISOString()}\n`);
           checks.push({
             name: "root-key",
             ok: true,
             detail: `minted the server root key and wrote ${rootPath} (0600). It is the SERVER's credential: never a client's, never in the key file.`,
           });
+          // A running engine read its root key at boot: a new key reaches it only on a restart.
+          // The local stack is ours to restart, so the obligation is paid in this run (left owed
+          // it would hold verify red until a second run); a server's engine is the provision step's.
+          if (topologyOf(ctx.choices) === "local") {
+            writeAtomic(restartOwedMarker(ctx), `${ctx.adapters.clock().toISOString()}\n`);
+            const paid = await deliverConfigChange(ctx, opts.transport, true, MEMORY_STEP_ID);
+            restartOwed = paid.restartOwed;
+            checks.push(...paid.checks);
+            if (!restartOwed) {
+              const sidecar = await recreateMemorySidecar(ctx, opts.transport);
+              if (sidecar !== null) {
+                checks.push(sidecar);
+                if (!sidecar.ok) restartOwed = true;
+              }
+            }
+            if (!restartOwed) rmSync(restartOwedMarker(ctx), { force: true });
+          }
         } else {
           checks.push({
             name: "root-key",
