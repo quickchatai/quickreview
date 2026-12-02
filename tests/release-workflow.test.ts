@@ -23,6 +23,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse } from "yaml";
+import { MEMORY_IMAGE_REPO, RELEASE_IMAGE_REPO } from "../src/onboard/steps/compose.js";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const text = readFileSync(join(root, ".github", "workflows", "release.yml"), "utf8");
@@ -38,6 +39,7 @@ interface Job {
   needs?: string | string[];
   if?: string;
   environment?: string;
+  env?: Record<string, string>;
   "runs-on": string;
   permissions?: Record<string, string>;
   strategy?: { matrix: Record<string, unknown> };
@@ -221,6 +223,19 @@ describe("release.yml — the gates", () => {
       expect((step as unknown as { if: string }).if).toBe(
         "github.event.repository.visibility == 'public'",
       );
+  });
+
+  it("pushes to the repositories the installer pulls from (one value, two spellings)", () => {
+    // MUTATION: change either ghcr.io/quickchatai/... in publish's REPO env, or a constant in compose.ts, and this fails.
+    const repoExpr = wf.jobs["publish"]!.env?.["REPO"] ?? "";
+    expect(repoExpr).toContain(`'${RELEASE_IMAGE_REPO}'`);
+    expect(repoExpr).toContain(`'${MEMORY_IMAGE_REPO}'`);
+    // and both sit under the package.json repository's owner
+    const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as {
+      repository: { url: string };
+    };
+    const owner = /github\.com\/([^/]+)\//.exec(pkg.repository.url)![1]!;
+    expect(RELEASE_IMAGE_REPO.startsWith(`ghcr.io/${owner.toLowerCase()}/`)).toBe(true);
   });
 
   it("tags nothing but the version (no latest, no floating major)", () => {
