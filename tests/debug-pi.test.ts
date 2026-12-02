@@ -374,7 +374,7 @@ describe("[debug-pi] the tool uid", () => {
         },
       },
     );
-    expect(launched!.bin).toBe("setpriv");
+    expect(launched!.bin).toMatch(/^\/(usr\/)?s?bin\/setpriv$/);
     expect(launched!.args.slice(0, 7)).toEqual([
       "--reuid=65534",
       "--regid=1000",
