@@ -17,6 +17,7 @@ import {
   type MemoryState,
   type RunningRound,
   type SwitchOnAnswers,
+  type SwitchOnOutcome,
 } from "../src/home/ports.js";
 import { fakePi, settle, type FakePi } from "./helpers/fake-pi.js";
 import { idleReviews } from "./helpers/fake-reviews.js";
@@ -50,6 +51,8 @@ interface Machine {
   /** Why auto-review's status, or memory's, can't be read (absent: it is read). */
   autoUnknown?: string;
   memoryUnknown?: string;
+  /** What switch-on comes to (absent: it comes up). */
+  switchOnOutcome?: SwitchOnOutcome;
 }
 
 function machine(over: Partial<Machine> = {}): Machine {
@@ -81,10 +84,15 @@ function adaptersOver(m: Machine): HomeAdapters {
       m.log.push("auto.switchOn");
       m.answers.push(answers);
       progress?.("bringup: pulling the images");
+      if (m.switchOnOutcome !== undefined) {
+        if (m.switchOnOutcome.started === true) m.auto = "on-dry";
+        return m.switchOnOutcome;
+      }
       m.auto = m.goesLive ? "on-live" : "on-dry";
       if (answers.memory === true) m.memory = "on";
       return {
         ok: true,
+        started: true,
         live: m.goesLive,
         detail: m.goesLive ? "Auto-review is on and posts live." : "Auto-review is on in dry-run.",
         steps: ["topology: local"],
@@ -227,6 +235,50 @@ describe("switching auto-review on", () => {
     expect(said).toMatch(/Auto-review is on in dry-run\./);
     expect(h.text()).toMatch(/● Auto-review on · dry-run/);
     expect(h.text()).toMatch(/picks up pull requests labelled "AI review requested"/);
+  });
+
+  // MUTATION: say "Auto-review did not start" for every outcome that is not
+  // ok in switchOn (src/home/switches.ts) — this fails.
+  it("a switch-on that started the daemon and failed a check after it never says it did not start", async () => {
+    const detail =
+      "Auto-review started, but a step after it did not finish: Verify the stack: the daemon's health check did not answer";
+    const steps = [
+      "bringup: started",
+      "verify_stack: failed: the daemon's health check did not answer",
+    ];
+    const m = machine({
+      switchOnOutcome: { ok: false, started: true, live: false, detail, steps },
+    });
+    const h = await home(m, [CHOICE.here, CHOICE.notNow, CHOICE.turnOn]);
+    const said = await h.pi.tool("home_auto_review");
+    expect(said).toMatch(
+      /^auto-review started, but a step after it did not finish: Verify the stack/,
+    );
+    expect(said).not.toMatch(/did not start/);
+    expect(h.text()).toMatch(/Auto-review started, but a step after it did not finish/);
+    expect(h.text()).not.toMatch(/did not start/);
+
+    const before = machine({
+      switchOnOutcome: {
+        ok: false,
+        started: false,
+        live: false,
+        detail: "Bring-up: pull failed",
+        steps: [],
+      },
+    });
+    const h2 = await home(before, [CHOICE.here, CHOICE.notNow, CHOICE.turnOn]);
+    expect(await h2.pi.tool("home_auto_review")).toMatch(
+      /^auto-review did not start: Bring-up: pull failed/,
+    );
+
+    const unsure = machine({
+      switchOnOutcome: { ok: false, started: null, live: null, detail: "Error: boom", steps: [] },
+    });
+    const h3 = await home(unsure, [CHOICE.here, CHOICE.notNow, CHOICE.turnOn]);
+    expect(await h3.pi.tool("home_auto_review")).toMatch(
+      /^whether auto-review started is unknown: Error: boom/,
+    );
   });
 
   // MUTATION: call control.switchOn before the confirm's answer is read — this fails.

@@ -271,6 +271,48 @@ describe("running switch-on", () => {
     expect(out.steps).toContain("memory: kept off");
   });
 
+  // MUTATION: answer `started: false` for every failed walk in runSwitchOn
+  // (or set it before the bring-up) — this fails.
+  it("says whether the daemon came up: a step after the bring-up failing is not a start that failed", async () => {
+    const run = (o: { fail?: string; dry?: boolean | null }) =>
+      runSwitchOn({
+        checklist: checklistOver(fakeSteps([], o.fail ? { fail: o.fail } : {})),
+        answers: { memory: null, confirmed: true },
+        repo: null,
+        dryRun: () => (o.dry === undefined ? true : o.dry),
+        stopMemory: stopped,
+      });
+    const after = await run({ fail: "verify_stack" });
+    expect(after).toMatchObject({ ok: false, started: true });
+    expect(after.detail).toBe(
+      "Auto-review started, but a step after it did not finish: step verify_stack: verify_stack: it broke",
+    );
+    for (const fail of ["daemon_start", "bringup", "login_share"])
+      expect(await run({ fail }), fail).toMatchObject({ ok: false, started: false });
+    const unread = await run({ dry: null });
+    expect(unread).toMatchObject({ ok: false, started: true, live: null });
+    expect(unread.detail).toMatch(/^Auto-review started, but whether it posts live is unknown/);
+    expect(await run({})).toMatchObject({ ok: true, started: true });
+  });
+
+  it("memory's phase B failing after the bring-up is after the start too", async () => {
+    const out = await runSwitchOn({
+      checklist: checklistOver(
+        fakeSteps([], {
+          memory: (n) =>
+            n === 1
+              ? PHASE_A
+              : { ok: false, checks: [{ name: "user-keys", ok: false, detail: "refused" }] },
+        }),
+      ),
+      answers: { memory: true, confirmed: true },
+      repo: null,
+      dryRun: () => true,
+      stopMemory: stopped,
+    });
+    expect(out).toMatchObject({ ok: false, started: true });
+  });
+
   it("an already-live config skips the go-live: nothing to move", async () => {
     const ran: Ran[] = [];
     const out = await runSwitchOn({

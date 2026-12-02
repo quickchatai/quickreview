@@ -369,7 +369,10 @@ export interface SwitchOnRun<A extends ChecklistAdapters> extends Omit<StepsRun<
 const line = (id: string, what: string): string => `${id}: ${what}`;
 const realSleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
-export type Walked = { ok: true } | { ok: false; detail: string };
+/** A walk's end. A failed one says whether the stack was up by then: past
+ * the bring-up (or a stack brought up before, started again), a step that
+ * fails is a check after the start, not a start that failed. */
+export type Walked = { ok: true } | { ok: false; detail: string; started: boolean };
 
 /** Memory's phase B on a stack that runs now: start the engine (when the
  * caller can), then run the memory step again until the engine answers, for
@@ -407,9 +410,12 @@ export async function runSteps<A extends ChecklistAdapters>(
     r.progress?.(s);
   };
   const inputs = { answers: { memory: r.memory, confirmed: false as const }, repo: r.repo };
+  // past the bring-up: the daemon start and the bring-up both stand, so the
+  // stack runs
+  let started = false;
   const failed = (id: string, title: string, why: string): Walked => {
     steps.push(line(id, `failed: ${why}`));
-    return { ok: false, detail: `${title}: ${why}` };
+    return { ok: false, detail: `${title}: ${why}`, started };
   };
   let memoryWaits = false;
   const phaseB = async (): Promise<Walked> => {
@@ -437,6 +443,7 @@ export async function runSteps<A extends ChecklistAdapters>(
     const answered = s.id === MEMORY_STEP_ID && r.memory !== null;
     if (s.status === "done" && !EVERY_TIME.has(s.id) && !answered) {
       say(line(s.id, "already done"));
+      if (s.id === BRINGUP_STEP_ID) started = true;
       continue;
     }
     r.progress?.(`${s.title}…`);
@@ -448,6 +455,7 @@ export async function runSteps<A extends ChecklistAdapters>(
     }
     if (!res.ok) return failed(s.id, s.title, res.failures.join("; ") || "it did not finish");
     say(line(s.id, res.checks.map((c) => c.detail).join("; ") || "done"));
+    if (s.id === BRINGUP_STEP_ID) started = true;
   }
   if (memoryWaits) return phaseB();
   return { ok: true };
@@ -478,17 +486,32 @@ export async function runSwitchOn<A extends ChecklistAdapters>(
   }
   if (!walked.ok) {
     const dry = r.dryRun();
-    return { ok: false, live: dry === null ? null : !dry, detail: walked.detail, steps };
+    return {
+      ok: false,
+      started: walked.started,
+      live: dry === null ? null : !dry,
+      detail: walked.started
+        ? `Auto-review started, but a step after it did not finish: ${walked.detail}`
+        : walked.detail,
+      steps,
+    };
   }
   const dry = r.dryRun();
   if (dry === false) {
     say(line(GO_LIVE_STEP_ID, "already live"));
-    return { ok: true, live: true, detail: "Auto-review is on and posts live.", steps };
+    return {
+      ok: true,
+      started: true,
+      live: true,
+      detail: "Auto-review is on and posts live.",
+      steps,
+    };
   }
   if (dry === null) {
     steps.push(line(GO_LIVE_STEP_ID, "unknown: the config's dry_run cannot be read"));
     return {
       ok: false,
+      started: true,
       live: null,
       detail:
         "Auto-review started, but whether it posts live is unknown: the config cannot be read.",
@@ -498,6 +521,7 @@ export async function runSwitchOn<A extends ChecklistAdapters>(
   say(line(GO_LIVE_STEP_ID, "not yet: auto-review is in dry-run"));
   return {
     ok: true,
+    started: true,
     live: false,
     detail:
       "Auto-review is on in dry-run: it reviews, and posts nothing yet. Going live is its own step: one review you read, then one more confirm.",

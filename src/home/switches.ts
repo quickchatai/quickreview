@@ -25,6 +25,7 @@ import type {
   MemoryControl,
   MemoryState,
   Slot,
+  SwitchOnOutcome,
 } from "./ports.js";
 import { known, unknown } from "./ports.js";
 import { EVERY_OPEN_PR, runningWarning } from "./autoreview.js";
@@ -179,21 +180,32 @@ async function switchOn(
   host.hold("autoReview", known({ state: "starting" }));
   if (memory === true) host.hold("memory", known("starting"));
   host.say("Starting auto-review…");
-  let outcome;
+  let outcome: SwitchOnOutcome;
   try {
     outcome = await control.switchOn({ memory, confirmed: true }, (l) => host.say(l));
   } catch (err) {
-    outcome = { ok: false, live: null, detail: String(err), steps: [] as string[] };
+    // it stopped partway: whether the daemon came up is not known
+    outcome = { ok: false, started: null, live: null, detail: String(err), steps: [] };
   } finally {
     host.release("autoReview");
     host.release("memory");
   }
   await host.refresh();
-  if (outcome.ok) host.say(`${outcome.detail} ${pickUpLine(host.trigger())}`, "ok");
-  else host.say(`Auto-review did not start: ${outcome.detail}`, "warn");
-  return outcome.ok
-    ? `${outcome.detail}\n${outcome.steps.join("\n")}`
-    : `auto-review did not start: ${outcome.detail}\n${outcome.steps.join("\n")}`;
+  if (outcome.ok) {
+    host.say(`${outcome.detail} ${pickUpLine(host.trigger())}`, "ok");
+    return `${outcome.detail}\n${outcome.steps.join("\n")}`;
+  }
+  const said = notFinished(outcome);
+  host.say(said, "warn");
+  return `${said[0]!.toLowerCase()}${said.slice(1)}\n${outcome.steps.join("\n")}`;
+}
+
+/** What a switch-on that did not finish says: whether the daemon came up is
+ * the outcome's own word, never "did not start" for one that did. */
+function notFinished(o: SwitchOnOutcome): string {
+  if (o.started === true) return o.detail;
+  if (o.started === false) return `Auto-review did not start: ${o.detail}`;
+  return `Whether auto-review started is unknown: ${o.detail}`;
 }
 
 async function switchOff(host: SwitchHost, control: AutoReviewControl, ask: Ask): Promise<string> {

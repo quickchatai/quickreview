@@ -140,7 +140,7 @@ function control(c: Control): AutoReviewControl {
     machineChecks: async () => ({ ok: true, detail: "ok" }),
     dryRun: async () => c.dryRun,
     postsAs: async () => c.postsAs ?? known("app"),
-    switchOn: async () => ({ ok: true, live: false, detail: "on", steps: [] }),
+    switchOn: async () => ({ ok: true, started: true, live: false, detail: "on", steps: [] }),
     proof: async () => c.proof ?? null,
     proofRound: async () => ({ ok: false, detail: "no daemon here" }),
     goLive: async () => {

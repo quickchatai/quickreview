@@ -322,9 +322,14 @@ export interface ProofRound {
 
 export interface SwitchOnOutcome {
   ok: boolean;
+  /** The daemon came up: true once the walk is past the start (a step after
+   * it may still have failed), false when it stopped before, null when it is
+   * not known (switch-on stopped where it could not say). */
+  started: boolean | null;
   /** Posting live after it: true, false (dry-run), null when unreadable. */
   live: boolean | null;
-  /** What happened, for the notice. */
+  /** What happened, for the notice: a sentence of its own when the daemon
+   * started; else why it did not. */
   detail: string;
   /** Each step that ran or was skipped, in order: `id: what it said`. */
   steps: readonly string[];
