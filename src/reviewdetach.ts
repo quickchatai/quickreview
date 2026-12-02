@@ -455,7 +455,7 @@ interface Observed {
 
 function observe(home: string, runId: string, deps: Liveness): Observed | null {
   // a run id from the command line never leaves the registry
-  if (!/^[A-Za-z0-9._-]+$/.test(runId) || runId.startsWith(".")) return null;
+  if (!RUN_ID_RE.test(runId)) return null;
   const dir = join(runsDir(home), runId);
   const run = readJson<RunRecord>(join(dir, "run.json"));
   if (run === null) return null;
@@ -887,7 +887,7 @@ export function readContainerRun(
   runId: string,
   container: string,
 ): { dir: string; key: string; argv: string[]; contract?: number } | null {
-  if (!/^[A-Za-z0-9._-]+$/.test(runId) || runId.startsWith(".")) return null;
+  if (!RUN_ID_RE.test(runId)) return null;
   const dir = join(runsDir(home), runId);
   const run = readJson<RunRecord>(join(dir, "run.json"));
   if (run === null || run.container !== container) return null;
@@ -900,7 +900,7 @@ export function readContainerRun(
  * wrapper started): `stop` only marks such a run, and the wrapper stops its
  * container. Null for a run with a process of its own, or no such run. */
 export function runContainer(home: string, runId: string): string | null {
-  if (!/^[A-Za-z0-9._-]+$/.test(runId) || runId.startsWith(".")) return null;
+  if (!RUN_ID_RE.test(runId)) return null;
   return readJson<RunRecord>(join(runsDir(home), runId, "run.json"))?.container ?? null;
 }
 
@@ -936,7 +936,14 @@ export function launchDetached(o: {
       ...(o.cwd !== undefined ? { cwd: o.cwd } : {}),
     });
     closeSync(fd);
-    child.on("error", () => {});
+    // an asynchronous spawn failure (ENOENT, EACCES) keeps its cause in the log
+    child.on("error", (err) => {
+      try {
+        appendFileSync(join(o.dir, o.log ?? "driver.log"), `launch failed: ${err.message}\n`);
+      } catch {
+        /* the run's directory is gone: nothing to tell */
+      }
+    });
     child.unref();
     if (child.pid === undefined) return { ok: false, error: "no process was created" };
     // read at once, while the child is certainly the process with this pid
