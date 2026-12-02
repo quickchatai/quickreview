@@ -250,6 +250,7 @@ export const EOD_SECTIONS = Object.freeze({
   layout: "Reviewer memory layout",
   curation: "Outcomes to curate",
   digest: "Delivering the digest",
+  improvement: "Handing over an improvement PR",
 });
 
 /**
@@ -295,6 +296,7 @@ export function renderEodPrompt(
   memoryLayout?: string,
   curation?: string,
   digestDelivery?: string,
+  improvementHandoff?: string,
 ): string {
   let out = render(stripModelDocs(template), { ...identity, date });
   // Where each kind of memory entry lives — the memory layout, which the
@@ -313,6 +315,10 @@ export function renderEodPrompt(
   // not digest material, so its own section too.
   if (digestDelivery?.trim())
     out = `${out.replace(/\n*$/, "\n")}\n## ${EOD_SECTIONS.digest}\n\n${digestDelivery.trim()}\n`;
+  // How §3's improvement branch reaches the daemon's clone
+  // (src/improvements.ts `renderImprovementHandoffSection`): instructions too.
+  if (improvementHandoff?.trim())
+    out = `${out.replace(/\n*$/, "\n")}\n## ${EOD_SECTIONS.improvement}\n\n${improvementHandoff.trim()}\n`;
   if (!dayContext?.trim()) return out;
   return (
     `${out.replace(/\n*$/, "\n")}\n` +
@@ -414,6 +420,10 @@ export interface EodTimerDeps {
    * the daemon from wherever the sweep runs. A throw costs the section,
    * never the sweep. */
   digestDelivery?: (date: string) => string;
+  /** The `## Handing over an improvement PR` section
+   * (`renderImprovementHandoffSection` in production): how §3's branch,
+   * prepared in the sweep's own scratch worktree, reaches the daemon's clone. */
+  improvementHandoff?: string;
   /** Deploy-window drain: when this returns true at fire time the sweep is
    * DEFERRED, never skipped:
    * `onHeld` fires, the day joins the `deferred` set, and it fires once this
@@ -643,6 +653,7 @@ export function startEodTimer(deps: EodTimerDeps): EodTimer {
             deps.memoryLayout,
             context.curation,
             delivery,
+            deps.improvementHandoff,
           ),
           date,
         );

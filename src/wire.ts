@@ -94,7 +94,13 @@ import {
   prepareDependencySources,
   renderDependencyNote,
 } from "@quickchatai/pi-quickreview/src/depsources.js";
-import { daemonGitRun, fileImprovementPr, fileIssue, type FileOutcome } from "./improvements.js";
+import {
+  daemonGitRun,
+  fileImprovementPr,
+  fileIssue,
+  renderImprovementHandoffSection,
+  type FileOutcome,
+} from "./improvements.js";
 import { homeProfileLookup } from "./install.js";
 import { hostFacts, type HostFacts, type RunHostStatus } from "./runhost.js";
 import {
@@ -2038,6 +2044,9 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
         // `eodDigest` handler files it under this root): the sweep runs in the
         // companion, whose working directory is not this root.
         digestDelivery: renderDigestDeliverySection,
+        // §3's improvement branch rides the `file-improvement-pr` command as a
+        // bundle: the sweep's scratch worktree is not this daemon's clone.
+        improvementHandoff: renderImprovementHandoffSection(cfg.github.base_branch),
         // Deploy-window drain: the sweep does not fire into a board being
         // drained for a deploy — it is deferred: the day is persisted in
         // state.db and fires once the drain lifts, across a restart too.

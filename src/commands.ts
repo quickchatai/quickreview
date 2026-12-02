@@ -36,7 +36,14 @@ import {
 import { basename, dirname, join } from "node:path";
 import type { StateStore } from "./state.js";
 import type { FileOutcome, ImprovementPayload, IssuePayload } from "./improvements.js";
-import { BRANCH_MAX, BRANCH_RE, isBranchName, SLUG_RE } from "./improvements.js";
+import {
+  BRANCH_MAX,
+  BRANCH_RE,
+  IMPROVEMENT_BUNDLE_MAX,
+  isBranchName,
+  isImprovementBundle,
+  SLUG_RE,
+} from "./improvements.js";
 import type { LeverIssuer } from "./levers.js";
 import type { LessonSwitchChange } from "./lessonledger.js";
 import { validateReceipt, type CurationReceipt } from "./learner/receipt.js";
@@ -477,7 +484,7 @@ export function validateCommand(raw: unknown, opts: ValidateOptions = {}): Valid
       return { ok: true, command: { command: "flag-owner", message: obj["message"] } };
     }
     case "file-improvement-pr": {
-      const err = fieldError(obj, ["branch", "title", "body", "slug"]);
+      const err = fieldError(obj, ["branch", "title", "body", "slug", "bundle"]);
       if (err) return { ok: false, reason: err };
       for (const f of ["branch", "title", "body", "slug"]) {
         if (!isNonEmptyString(obj[f]))
@@ -500,6 +507,15 @@ export function validateCommand(raw: unknown, opts: ValidateOptions = {}): Valid
           reason: `'branch' must be a plain local branch name matching ${BRANCH_RE.source} (at most ${BRANCH_MAX} chars)`,
         };
       }
+      // A branch prepared where the daemon's clone is not (the EOD sweep's
+      // scratch worktree) rides the command as a git bundle (improvements.ts).
+      const bundle = obj["bundle"];
+      if (bundle !== undefined && !isImprovementBundle(bundle)) {
+        return {
+          ok: false,
+          reason: `'bundle' must be the base64 of a git bundle, one line, at most ${IMPROVEMENT_BUNDLE_MAX} characters`,
+        };
+      }
       return {
         ok: true,
         command: {
@@ -508,6 +524,7 @@ export function validateCommand(raw: unknown, opts: ValidateOptions = {}): Valid
           title: obj["title"] as string,
           body: obj["body"] as string,
           slug,
+          ...(bundle !== undefined ? { bundle } : {}),
         },
       };
     }
@@ -944,6 +961,7 @@ export async function executeCommand(
             title: command.title,
             body: command.body,
             slug: command.slug,
+            ...(command.bundle !== undefined ? { bundle: command.bundle } : {}),
           },
           ...(ctx.delivery_key ? ([ctx.delivery_key] as [string]) : []),
         ),
