@@ -204,11 +204,15 @@ export function renderPreview(p: ScanPreview, verbs: ScanVerbs = TOOL_VERBS): st
         "A deep stage 2 proposal then adds the floor — the [scan] deep_lenses over every file this stage reads.",
     );
   }
+  // A case's share of an estimate pi priced at zero has no price either:
+  // "no price", never "~$0.00".
+  const caseEstimate = (est: number | null): string =>
+    est === null ? "" : noPrice ? ", no price" : `, ~${usd(est)}`;
   const rows = p.cases
     .slice(0, 40)
     .map(
       (c) =>
-        `  - ${c.id}: ${c.files.length} files, ${c.lines} lines${c.estimate_usd !== null ? `, ~${usd(c.estimate_usd)}` : ""}`,
+        `  - ${c.id}: ${c.files.length} files, ${c.lines} lines${caseEstimate(c.estimate_usd)}`,
     );
   if (p.cases.length > 40) rows.push(`  … and ${p.cases.length - 40} more`);
   out.push(rows.join("\n"));
