@@ -1044,6 +1044,8 @@ export function threatModelCasePrompt(
     "controls",
     "sinks",
     "network",
+    "dataIsolation",
+    "tokenLifetimes",
   ]);
   return [
     `SCAN CASE ${ctx.caseId} — stage 0, the threat model.`,
