@@ -49,7 +49,6 @@ import { digestWritten, eodDigestContext, latestDigestHeadline, writeDigest } fr
 import { startHeartbeat, type HeartbeatTimer } from "./anomalies.js";
 import { CompanionInbox, type InboxWriter } from "./companioninbox.js";
 import {
-  DIGEST_DIR_NAME,
   opsDay,
   promptReader,
   renderDigestDeliverySection,
@@ -1904,7 +1903,7 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
         // headline and the pin watch read it: the sweep runs in the
         // companion, which may be on another host than this root.
         eodDigest(digest) {
-          return routeEodDigest(join(root, DIGEST_DIR_NAME), d.store, digest);
+          return routeEodDigest(join(root, "digest"), d.store, digest);
         },
         // Deploy-window drain. On = the webhook answers 200 and drops, the
         // pump starts nothing, recheck/ping-pong/EOD hold — in-flight rounds
@@ -1995,7 +1994,7 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
               logAnomaly: (kind, pr, reason, detail, injectMessage) =>
                 d.store.logAnomaly(kind, pr, reason, detail, injectMessage),
               timeZone: cfg.eod.timezone,
-              digestReady: (date) => digestWritten(date, join(root, DIGEST_DIR_NAME)),
+              digestReady: (date) => digestWritten(date, join(root, "digest")),
               windowMin: cfg.eod.pinned_watchdog_window_min,
               log,
             })

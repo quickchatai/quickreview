@@ -679,7 +679,7 @@ describe("the digest §4 writes reaches the file the daemon reads", () => {
     const wire = readFileSync(join(ROOT, "src", "wire.ts"), "utf8");
     expect(wire).toMatch(/digestDelivery: renderDigestDeliverySection,/);
     expect(wire).toMatch(
-      /eodDigest\(digest\) \{\s*return routeEodDigest\(join\(root, DIGEST_DIR_NAME\), d\.store, digest\);\s*\}/,
+      /eodDigest\(digest\) \{\s*return routeEodDigest\(join\(root, "digest"\), d\.store, digest\);\s*\}/,
     );
   });
 });
