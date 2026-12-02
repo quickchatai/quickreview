@@ -540,17 +540,29 @@ export interface LedgeredSignal {
   day: string;
 }
 
+/** A skipped row's note when the operator switched memory off. */
+export const MEMORY_OFF_BY_CONFIG_NOTE = "memory switched off ([openviking] enabled = false)";
+
+/** A skipped row's note when this HOST switched memory off for its boot
+ * (src/runhost.ts `memoryOffOnHost`: outside the image, no Docker for the
+ * sidecar) while the operator's config still has it on. `reason` is the
+ * host's own (`MEMORY_OFF_NO_DOCKER`). */
+export function hostMemoryOffNote(reason: string): string {
+  return `${reason}: [openviking] enabled = true, but the memory engine runs as the Docker sidecar outside the release image and no Docker answered when the daemon started`;
+}
+
 /**
  * The LEDGER half of an ingest, on its own: dedupe, record, event. Needs
  * nothing but the state store, so the daemon can ledger a signal that
  * arrives before the engine (and its memory store) is built. The new row
  * starts `pending` in memory (the pump writes it), or `skipped` when memory
- * is switched off.
+ * is switched off — noted `memoryOffNote` (why it is off), by default the
+ * operator's `[openviking] enabled = false`.
  */
 export function ledgerFeedbackSignal(
   store: StateStore,
   e: FeedbackEvent,
-  opts: { timezone: string; now?: Date; memoryEnabled?: boolean },
+  opts: { timezone: string; now?: Date; memoryEnabled?: boolean; memoryOffNote?: string },
 ): LedgeredSignal {
   const now = opts.now ?? new Date();
   const day = opsDay(opts.timezone, now);
@@ -595,7 +607,7 @@ export function ledgerFeedbackSignal(
     body: e.kind === "feedback_comment" ? e.body : null,
     day,
     memory_state: memoryOff ? "skipped" : "pending",
-    memory_note: memoryOff ? "memory switched off ([openviking] enabled = false)" : null,
+    memory_note: memoryOff ? (opts.memoryOffNote ?? MEMORY_OFF_BY_CONFIG_NOTE) : null,
   });
   if (!row) return { result: "duplicate", row: null, day };
   store.logEvent("feedback_signal", e.pr, { kind: e.kind, day, signal: row.id });
@@ -1108,6 +1120,9 @@ export interface FeedbackEngineDeps {
   /** False when memory is switched off (`[openviking] enabled = false`): rows
    * are ledgered `skipped` and nothing is written. Default true. */
   memoryEnabled?: boolean;
+  /** Why memory is off, for a skipped row's note, when it is not the
+   * operator's `enabled = false` (`hostMemoryOffNote`). */
+  memoryOffNote?: string;
   /** False when memory is configured on but cannot be opened this boot (a
    * failed boot migration): rows are still ledgered `pending` — owed, never
    * `skipped` — and this engine writes none of them; a later clean boot's
@@ -1147,6 +1162,7 @@ export class FeedbackEngine {
       timezone: this.deps.timezone,
       now,
       memoryEnabled: this.deps.memoryEnabled !== false,
+      ...(this.deps.memoryOffNote !== undefined ? { memoryOffNote: this.deps.memoryOffNote } : {}),
     });
     if (result !== "recorded" || !row) return result;
 

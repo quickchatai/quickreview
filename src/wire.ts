@@ -73,6 +73,7 @@ import {
   FeedbackMemoryPump,
   dayScopedRebuild,
   feedbackDayAddendum,
+  hostMemoryOffNote,
   ledgerFeedbackSignal,
   type FeedbackEvent,
 } from "./feedback.js";
@@ -1002,6 +1003,11 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
   // `pending` for a later clean boot's backfill pump, never `skipped` as the
   // operator's off is. Nothing writes memory this boot (`memoryWritable`).
   const feedbackMemoryOwed = cfg.openviking.enabled || parts.memoryBootFailure !== undefined;
+  // A host that switched memory off (no Docker outside the image) skips the
+  // signal like the operator's off, but its config still says enabled =
+  // true: the skipped row says the host's reason.
+  const feedbackMemoryOffNote =
+    parts.memoryOff !== undefined ? hostMemoryOffNote(parts.memoryOff) : undefined;
 
   const daemon = createDaemon({
     cfg,
@@ -1009,6 +1015,7 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
     store,
     adapter,
     feedbackMemoryOwed,
+    feedbackMemoryOffNote,
     ...(parts.runHost ? { runHost: parts.runHost } : {}),
     // Every daemon delivery goes through the gated adapter, an APPROVE with
     // the CI pre-check; a red-CI approval the gate withholds is confirmed as
@@ -1239,6 +1246,7 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
         const res = ledgerFeedbackSignal(daemon.store, e, {
           timezone: cfg.ops.timezone,
           memoryEnabled: feedbackMemoryOwed,
+          memoryOffNote: feedbackMemoryOffNote,
         });
         if (res.result === "recorded") feedbackLedgeredEarly = true;
         log(
@@ -1435,6 +1443,7 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
         // Unavailable for this boot: owed, and written by a later boot.
         memoryEnabled: feedbackMemoryOwed,
         memoryWritable: cfg.openviking.enabled,
+        memoryOffNote: feedbackMemoryOffNote,
         log,
       });
       // Same-day [feedback] comments ledgered in the boot gap reach the

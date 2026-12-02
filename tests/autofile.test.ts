@@ -131,11 +131,17 @@ describe("autofile", () => {
   it("the section runs under the lock: a second filer inside it sees the lock held", () => {
     let inside: string | undefined;
     const out = withFilingLock(paths, () => {
-      inside = readFileSync(join(root, ".locks", "review-sandbox.filing"), "utf8");
+      // the lock holds one entry, named after its holder, with the tracker's
+      // identity line (`<actor>@<session> <iso-ts>`)
+      const lock = join(root, ".locks", "review-sandbox.filing");
+      const [holder, ...rest] = readdirSync(lock);
+      expect(rest).toEqual([]);
+      inside = readFileSync(join(lock, holder!), "utf8");
       return withFilingLock(paths, () => "twin");
     });
-    expect(inside).toMatch(/^qcr-tui /);
+    expect(inside).toMatch(/^qcr-tui@\S+ \d{4}-\d\d-\d\dT/);
     expect(out).toBeUndefined();
+    expect(readdirSync(join(root, ".locks"))).toEqual([]);
   });
 
   it("stamps the dedup key back onto the entry as a `filed=` tag", async () => {

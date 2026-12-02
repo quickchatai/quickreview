@@ -131,6 +131,7 @@ port = 8787                                  # loopback only; your HTTPS ingress
 #sweep_interval_s = 300                      # polling backstop behind fs.watch
 
 [daemon]
+# The reconcile poll, in seconds, clamped 1…86400; zero or less means 300.
 poll_interval_s = 300
 # Rounds are network-IO-bound (model calls), not CPU-bound; the container's
 # 2 CPU / 8 GB Docker cap is the hard resource guard.

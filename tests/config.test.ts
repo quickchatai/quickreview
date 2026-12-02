@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { isConfigRefusal } from "../src/configrefusal.js";
 import {
   COMPANION_DEFAULTS,
+  DEFAULT_POLL_INTERVAL_S,
   IMPROVEMENT_DENY_PREFIXES_DEFAULT,
   MODELS_TIER_DEFAULTS,
   expandHome,
@@ -16,6 +17,8 @@ import {
   parseCaps,
   parseConfig,
   piModelFlags,
+  pollIntervalS,
+  POLL_INTERVAL_BOUNDS_S,
   tierModel,
 } from "../src/config.js";
 import { tuiMemoryContainer } from "../src/tui/memforward.js";
@@ -93,6 +96,33 @@ describe("parseConfig", () => {
 
   it("the fixture keeps dry_run ON — tests never model the live posture", () => {
     expect(cfg.dry_run).toBe(true);
+  });
+
+  // The reconcile poll re-arms every `poll_interval_s`: the timer reads 0, a
+  // negative, NaN or a value past its 24.8-day ceiling as one millisecond.
+  // The config keeps parsing whatever is set; the daemon reads it through
+  // this floor (tests/status-poll.test.ts drives that consumer).
+  // MUTATION: return `daemon.poll_interval_s` unchanged from pollIntervalS — this fails.
+  it("poll_interval_s is a cadence: zero, negative, missing or not a number is the default, the rest bounded", () => {
+    const at = (v: unknown) => pollIntervalS({ poll_interval_s: v as number });
+    expect(at(300)).toBe(300);
+    expect(at(0)).toBe(DEFAULT_POLL_INTERVAL_S);
+    expect(at(-5)).toBe(DEFAULT_POLL_INTERVAL_S);
+    expect(at(Number.NaN)).toBe(DEFAULT_POLL_INTERVAL_S);
+    expect(at(Number.POSITIVE_INFINITY)).toBe(DEFAULT_POLL_INTERVAL_S);
+    expect(at(undefined)).toBe(DEFAULT_POLL_INTERVAL_S);
+    expect(at("300s")).toBe(DEFAULT_POLL_INTERVAL_S);
+    expect(at(0.02)).toBe(POLL_INTERVAL_BOUNDS_S.min);
+    expect(at(1e12)).toBe(POLL_INTERVAL_BOUNDS_S.max);
+    expect(POLL_INTERVAL_BOUNDS_S.max * 1000).toBeLessThan(2 ** 31 - 1);
+    expect(DEFAULT_POLL_INTERVAL_S).toBe(300);
+    // what a config sets still parses, as before
+    const zero = readFileSync(configPath, "utf8").replace(
+      /^poll_interval_s = 300$/m,
+      "poll_interval_s = 0",
+    );
+    expect(parseConfig(zero).daemon.poll_interval_s).toBe(0);
+    expect(pollIntervalS(parseConfig(zero).daemon)).toBe(DEFAULT_POLL_INTERVAL_S);
   });
 
   it("zombie-round expiry horizon: shipped value, and a default for older configs", () => {

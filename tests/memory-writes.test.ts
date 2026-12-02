@@ -30,6 +30,7 @@ import {
   FeedbackMemoryPump,
   MEMORY_WRITE_BACKLOG_KIND,
   feedbackEntryName,
+  hostMemoryOffNote,
   legacyFeedbackEntry,
   ledgerFeedbackSignal,
   memoryEntryFor,
@@ -54,6 +55,7 @@ import {
 import { OpenVikingStore, entryFrom, sha256Prefixed } from "../src/openviking/store.js";
 import { importMemory } from "../src/memory/import.js";
 import { refOf } from "../src/memory/store.js";
+import { MEMORY_OFF_NO_DOCKER } from "../src/runhost.js";
 import { StateStore } from "../src/state.js";
 import { listedFileStat } from "./helpers/ov-listing.js";
 
@@ -936,6 +938,39 @@ describe("feedback_signals records the memory write (memory_state/attempts/last_
     expect(store.feedbackMemoryBacklog().pending).toBe(0);
   });
 
+  // A host with no Docker switches memory off for its boot while the config
+  // still says `[openviking] enabled = true` (src/runhost.ts): the row is
+  // skipped the same way, and its note says why — never "enabled = false".
+  // MUTATION: drop `memoryOffNote` from the engine's ledgerFeedbackSignal
+  // call — this fails.
+  it("memory off on this host (no Docker) ledgers `skipped` with the host's reason", async () => {
+    const memory = new FakeMemory();
+    const note = hostMemoryOffNote(MEMORY_OFF_NO_DOCKER);
+    const engine = new FeedbackEngine({
+      store,
+      timezone: TZ,
+      rebuildAgents: vi.fn(),
+      memory,
+      memoryEnabled: false,
+      memoryOffNote: note,
+    });
+    await engine.ingest(comment(9));
+    expect(memory.applied).toEqual([]);
+    const r = store.feedbackSignalsSince("")[0]!;
+    expect(r.memory_state).toBe("skipped");
+    expect(r.memory_last_error).toBe(note);
+    expect(note).toContain("no Docker");
+    expect(note).toContain("[openviking] enabled = true");
+    expect(note).not.toContain("enabled = false");
+    // the pre-engine ledger says the same
+    const early = ledgerFeedbackSignal(store, comment(10), {
+      timezone: TZ,
+      memoryEnabled: false,
+      memoryOffNote: note,
+    });
+    expect(early.row).toMatchObject({ memory_state: "skipped", memory_last_error: note });
+  });
+
   // Memory configured on but not openable this boot (a failed boot
   // migration) is an outage, not the operator's off: the signal stays OWED
   // for a later clean boot's pump, and nothing touches the store now.
@@ -1136,6 +1171,19 @@ describe("a signal received before the engine is ready ends up written", () => {
       /new FeedbackEngine\(\{[^}]*memoryEnabled: feedbackMemoryOwed,\s*memoryWritable: cfg\.openviking\.enabled,/,
     );
     expect(wire).toMatch(/createDaemon\(\{[^}]*?feedbackMemoryOwed,/);
+    // A host that switched memory off (no Docker) says why on every skipped
+    // row — the config still reads enabled = true there.
+    // MUTATION: compute feedbackMemoryOffNote as undefined — this fails.
+    expect(wire).toMatch(
+      /const feedbackMemoryOffNote =\s*parts\.memoryOff !== undefined \? hostMemoryOffNote\(parts\.memoryOff\) : undefined;/,
+    );
+    expect(wire).toMatch(
+      /ledgerFeedbackSignal\(daemon\.store, e, \{[^}]*memoryEnabled: feedbackMemoryOwed,\s*memoryOffNote: feedbackMemoryOffNote,/,
+    );
+    expect(wire).toMatch(
+      /new FeedbackEngine\(\{[^}]*memoryEnabled: feedbackMemoryOwed,\s*memoryWritable: cfg\.openviking\.enabled,\s*memoryOffNote: feedbackMemoryOffNote,/,
+    );
+    expect(wire).toMatch(/createDaemon\(\{[^}]*?feedbackMemoryOffNote,/);
     // A boot-gap signal reaches the same-day addendum: it is remembered…
     expect(wire).toMatch(/if \(res\.result === "recorded"\) feedbackLedgeredEarly = true;/);
     // …and the agents are rebuilt once the engine exists.

@@ -38,7 +38,7 @@ import { splitTail, tomlValueAt } from "../toml.js";
 import { parse as parseToml } from "smol-toml";
 import { existsSync, readFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
-import { INGRESS_DEFAULTS } from "../../config.js";
+import { INGRESS_DEFAULTS, pollIntervalS } from "../../config.js";
 import { locateSecrets } from "../../install.js";
 import {
   CHOICE_KEYS,
@@ -488,11 +488,14 @@ export function recommendedIngressFor(_topology: string): IngressChoice {
   return "polling";
 }
 
-/** The reconcile poll's interval in whole minutes, as the config states it
- * (the shipped default when it does not). */
+/** The reconcile poll's interval in whole minutes, as the daemon runs it
+ * (`pollIntervalS`: the shipped default when the config does not set a
+ * usable one). */
 export function pollMinutes(configText: string | null): number {
   const raw = configText ? readTomlKey(configText, "daemon", "poll_interval_s") : null;
-  const seconds = raw !== null && /^\d+$/.test(raw.trim()) ? Number(raw.trim()) : 300;
+  const seconds = pollIntervalS({
+    poll_interval_s: raw !== null && raw.trim() !== "" ? Number(raw.trim()) : Number.NaN,
+  });
   return Math.max(1, Math.round(seconds / 60));
 }
 

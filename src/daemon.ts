@@ -17,6 +17,7 @@ import {
   DEFAULT_POSTING_RETRY_OFFSETS_MIN,
   DEFAULT_POSTING_RETRY_WINDOW_MIN,
   loadConfig,
+  pollIntervalS,
   sandboxRoot,
   webhooksEnabled,
   type Config,
@@ -309,6 +310,10 @@ export interface DaemonDeps {
    * Default `cfg.openviking.enabled`; false is the operator's off, whose rows
    * are `skipped`. Handed to the close paths that ledger a signal themselves. */
   feedbackMemoryOwed?: boolean;
+  /** Why memory is off when it is neither owed nor the operator's off (a
+   * host with no Docker, `hostMemoryOffNote`): the note a skipped row
+   * carries. Handed to the same close paths. */
+  feedbackMemoryOffNote?: string;
   /** Extra periodic work (EOD timer arm, command watcher)
    * started after the core loops; wired by src/wire.ts. */
   onStart?: (daemon: Daemon) => Promise<void> | void;
@@ -318,7 +323,8 @@ export interface DaemonDeps {
 }
 
 // Sub-poll cadences (seconds). The authoritative reconcile interval is
-// config.daemon.poll_interval_s; these are cheap local ticks.
+// config.daemon.poll_interval_s, read through `pollIntervalS` (its floor);
+// these are cheap local ticks.
 const DISPATCH_TICK_S = 15;
 const VERDICT_SWEEP_S = 10;
 const DEADLINE_TICK_S = 60;
@@ -810,6 +816,9 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
         ...(deps.feedbackMemoryOwed !== undefined
           ? { feedbackMemoryOwed: deps.feedbackMemoryOwed }
           : {}),
+        ...(deps.feedbackMemoryOffNote !== undefined
+          ? { feedbackMemoryOffNote: deps.feedbackMemoryOffNote }
+          : {}),
         onPrTouched: async () => {
           await pump();
         },
@@ -954,11 +963,11 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
   // can never stop every later pass (and with them the backstop and the
   // undelivered-recheck sweep).
   const reconcileFlight = new SingleFlight({
-    overdueMs: () => RECONCILE_OVERDUE_INTERVALS * cfg.daemon.poll_interval_s * 1000,
+    overdueMs: () => RECONCILE_OVERDUE_INTERVALS * pollIntervalS(cfg.daemon) * 1000,
     onOverdue: (ageMs) => {
       const detail =
         `a reconcile pass has run ${Math.round(ageMs / 1000)} s ` +
-        `(over ${RECONCILE_OVERDUE_INTERVALS} poll intervals of ${cfg.daemon.poll_interval_s} s) ` +
+        `(over ${RECONCILE_OVERDUE_INTERVALS} poll intervals of ${pollIntervalS(cfg.daemon)} s) ` +
         `without settling — no longer waited for; the next pass starts beside it`;
       log(`reconcile: ${detail}`);
       store.logAnomaly("reconcile_pass_overdue", null, null, detail);
@@ -996,6 +1005,9 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
         store,
         ...(deps.feedbackMemoryOwed !== undefined
           ? { feedbackMemoryOwed: deps.feedbackMemoryOwed }
+          : {}),
+        ...(deps.feedbackMemoryOffNote !== undefined
+          ? { feedbackMemoryOffNote: deps.feedbackMemoryOffNote }
           : {}),
         adapter: gh,
         hooks,
@@ -1266,7 +1278,7 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
         last_at: lastPoll?.at ?? null,
         ok: lastPoll?.ok ?? null,
         ...(lastPoll?.error !== undefined ? { error: lastPoll.error } : {}),
-        interval_s: cfg.daemon.poll_interval_s,
+        interval_s: pollIntervalS(cfg.daemon),
       };
       if (deps.runHost) snapshot.run_host = deps.runHost;
       writeStatusJson(stateDir, snapshot);
@@ -1382,7 +1394,7 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
       // left waiting there would install no later reconcile, no recovery scan
       // and no status heartbeat. A tick that finds the boot pass still
       // running is skipped like any other overlap.
-      every(cfg.daemon.poll_interval_s, reconcileTick);
+      every(pollIntervalS(cfg.daemon), reconcileTick);
       every(DISPATCH_TICK_S, () => void pump());
       every(
         VERDICT_SWEEP_S,

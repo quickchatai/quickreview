@@ -15,19 +15,20 @@
 // normalizes those mutations and the pin provenance header away — and a
 // ticket keyed under the earlier identity rule still matches
 // (`memoryKeysFiledAs`).
+import { randomBytes } from "node:crypto";
 import {
-  closeSync,
   existsSync,
   mkdirSync,
-  openSync,
   readFileSync,
   readdirSync,
   renameSync,
   rmSync,
+  rmdirSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { EVENT_TAG_RE, parseEventTags } from "../memory/eventtags.js";
 import { earlierMemoryTextKey, memoryTextKey } from "../memory/textidentity.js";
 import { withHeaderTags, withoutHeaderTag } from "../memory/layout.js";
@@ -151,38 +152,118 @@ function filingLockPath(paths: TrackerPaths): string {
  * same defect twice — the `.ids/` claim protects the number, not the key. A
  * filer that finds the lock held stands down for this tick and re-checks
  * against what the other published. A lock older than FILING_LOCK_STALE_MS is
- * a dead filer's: removed and taken, the tracker's own rule. Throws what the
- * tracker throws otherwise.
+ * a dead filer's: broken and taken, the tracker's own rule (`takeFilingLock`).
+ * Throws what the tracker throws otherwise.
  */
 export function withFilingLock<T>(paths: TrackerPaths, section: () => T): T | undefined {
-  const lock = filingLockPath(paths);
-  mkdirSync(dirname(lock), { recursive: true });
-  let fd: number | undefined;
-  for (let attempt = 0; attempt < 2 && fd === undefined; attempt++) {
-    try {
-      fd = openSync(lock, "wx");
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-      let age: number;
-      try {
-        age = Date.now() - statSync(lock).mtimeMs;
-      } catch {
-        continue; // released between the two calls: try again
-      }
-      if (age < FILING_LOCK_STALE_MS) return undefined;
-      rmSync(lock, { force: true });
-    }
-  }
-  if (fd === undefined) return undefined;
-  try {
-    writeFileSync(fd, `qcr-tui ${process.pid} ${new Date().toISOString()}\n`);
-  } finally {
-    closeSync(fd);
-  }
+  const release = takeFilingLock(paths);
+  if (release === undefined) return undefined;
   try {
     return section();
   } finally {
-    rmSync(lock, { force: true });
+    release();
+  }
+}
+
+/**
+ * Take the effort's filing lock: its release when this filer now holds it,
+ * undefined when another does. The lock is a directory whose one entry is
+ * named after the filer holding it (a token new to this call), carrying the
+ * tracker's identity line — the shape of a detached review's claim
+ * (src/reviewdetach.ts `claimTarget`), and for the same reason: every step is
+ * atomic, so nothing frees a lock another filer has taken since it looked.
+ *
+ *   · Taken: the lock is prepared whole under a private name and renamed into
+ *     place. The rename fails while a lock with an entry stands there (or an
+ *     older build's lock FILE), so two filers never both win it; an empty
+ *     lock directory (a release cut short between its two steps) is no lock,
+ *     and the rename replaces it.
+ *   · Released, and broken: by ownership. The holder's entry is removed by
+ *     its name, which no other filer's lock holds, then the directory only
+ *     while it is empty, which a lock taken since never is. A filer breaking
+ *     a dead filer's lock frees it the same way, on the dead filer's behalf:
+ *     of two filers that both judged it stale, the second finds the entry
+ *     already gone, cannot remove the first one's fresh lock, and stands
+ *     down when its own rename fails. A late release by a filer whose lock
+ *     was broken removes nothing of the newer holder's.
+ *   · An older build's lock is one FILE (exclusive-create). It still holds
+ *     the lock while young; when stale it is unlinked, which can only ever
+ *     remove a file, never a lock of this shape. (Two older builds racing
+ *     over one stale file keep that build's own race.)
+ */
+export function takeFilingLock(paths: TrackerPaths): (() => void) | undefined {
+  const lock = filingLockPath(paths);
+  mkdirSync(dirname(lock), { recursive: true });
+  const holder = `qcr-tui-${process.pid}-${randomBytes(6).toString("hex")}`;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (claimFilingLock(lock, holder)) return () => releaseFilingLock(lock, holder);
+    const held = filingLockHolder(lock);
+    if (held === null) continue; // released (or emptied) since: claim again
+    if (Date.now() - held.mtimeMs < FILING_LOCK_STALE_MS) return undefined;
+    // A dead filer's: freed on its behalf, by ownership, so only while it is
+    // still that filer's lock. The next attempt reads whatever stands then.
+    if (held.entry === null) {
+      try {
+        unlinkSync(lock); // an older build's lock FILE; a directory refuses
+      } catch {
+        // already broken, or a lock of this shape now
+      }
+    } else releaseFilingLock(lock, held.entry);
+  }
+  return undefined;
+}
+
+/** Prepare `holder`'s lock under a private name and rename it into place;
+ * false while another lock stands. */
+function claimFilingLock(lock: string, holder: string): boolean {
+  const prep = join(dirname(lock), `.${basename(lock)}.${holder}`);
+  mkdirSync(prep);
+  try {
+    writeFileSync(join(prep, holder), `qcr-tui@${holder} ${new Date().toISOString()}\n`);
+    renameSync(prep, lock);
+    return true;
+  } catch {
+    rmSync(prep, { recursive: true, force: true });
+    return false;
+  }
+}
+
+/** Who holds the lock and since when: its entry's name and modification
+ * time, or `entry: null` for an older build's lock file (its own mtime).
+ * Null when no lock stands — gone, or a directory with no entry. */
+function filingLockHolder(lock: string): { entry: string | null; mtimeMs: number } | null {
+  let entries: string[];
+  try {
+    entries = readdirSync(lock);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOTDIR") return null; // gone
+    try {
+      return { entry: null, mtimeMs: statSync(lock).mtimeMs };
+    } catch {
+      return null; // released between the calls
+    }
+  }
+  const entry = entries[0];
+  if (entry === undefined) return null;
+  try {
+    return { entry, mtimeMs: statSync(join(lock, entry)).mtimeMs };
+  } catch {
+    return null; // released between the calls
+  }
+}
+
+/** Free `holder`'s lock, and only while it is `holder`'s: its entry by name,
+ * then the directory only while it is empty. */
+function releaseFilingLock(lock: string, holder: string): void {
+  try {
+    unlinkSync(join(lock, holder));
+  } catch {
+    return; // not this holder's lock (any more)
+  }
+  try {
+    rmdirSync(lock);
+  } catch {
+    // a newer lock was taken over the emptied one
   }
 }
 

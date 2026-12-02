@@ -9,7 +9,12 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { GateResult } from "@quickchatai/pi-quickreview/src/gate.js";
-import { loadConfig, type Config } from "../src/config.js";
+import {
+  DEFAULT_POLL_INTERVAL_S,
+  POLL_INTERVAL_BOUNDS_S,
+  loadConfig,
+  type Config,
+} from "../src/config.js";
 import { createDaemon, type DaemonAdapter } from "../src/daemon.js";
 import type { PrRef } from "../src/github.js";
 import { StateStore, type StatusSnapshot } from "../src/state.js";
@@ -149,8 +154,8 @@ describe("the daemon writes the poll record", () => {
       let releaseBoot: (prs: PrRef[]) => void = () => {};
       const boot = new Promise<PrRef[]>((r) => (releaseBoot = r));
       const daemon = createDaemon({
-        // a 60 ms bound: three poll intervals of 20 ms
-        cfg: { ...cfg, dry_run: true, daemon: { ...cfg.daemon, poll_interval_s: 0.02 } },
+        // a 3 s bound: three poll intervals of the 1 s floor
+        cfg: { ...cfg, dry_run: true, daemon: { ...cfg.daemon, poll_interval_s: 1 } },
         root,
         store,
         // the boot pass hangs until released; the next lists PR 2; every
@@ -174,7 +179,7 @@ describe("the daemon writes the poll record", () => {
             return undefined;
           }
         };
-        const deadline = Date.now() + 10_000;
+        const deadline = Date.now() + 20_000;
         while (Date.now() < deadline && listed()?.[0] !== 2)
           await new Promise((r) => setTimeout(r, 10));
         expect(listed()).toEqual([2]);
@@ -221,6 +226,55 @@ describe("the daemon writes the poll record", () => {
         expect(status().poll?.ok).toBe(true);
       } finally {
         await daemon.stop();
+      }
+    },
+  );
+
+  // `setInterval` reads a delay of 0, a negative, NaN or one past its 24.8-day
+  // ceiling as one millisecond: `[daemon] poll_interval_s = 0` ran a pass
+  // about every millisecond, and logged every tick that found one running.
+  // The daemon runs the poll on the floored interval and reports that one.
+  // MUTATION: arm the reconcile tick on `cfg.daemon.poll_interval_s` again in
+  // src/daemon.ts (not `pollIntervalS`) — this fails.
+  it(
+    "a poll interval the timer cannot run is the default, the rest floored at a second",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      for (const [set, runs] of [
+        [0, DEFAULT_POLL_INTERVAL_S],
+        [-5, DEFAULT_POLL_INTERVAL_S],
+        [Number.NaN, DEFAULT_POLL_INTERVAL_S],
+        [undefined, DEFAULT_POLL_INTERVAL_S],
+        [0.0001, POLL_INTERVAL_BOUNDS_S.min],
+        [1e12, POLL_INTERVAL_BOUNDS_S.max],
+      ] as const) {
+        let passes = 0;
+        const lines: string[] = [];
+        const daemon = createDaemon({
+          cfg: {
+            ...cfg,
+            dry_run: true,
+            daemon: { ...cfg.daemon, poll_interval_s: set as unknown as number },
+          },
+          root,
+          store,
+          adapter: adapter(async () => {
+            passes++;
+            return [];
+          }),
+          listen: false,
+          log: (m) => lines.push(m),
+        });
+        await daemon.start();
+        try {
+          // the boot's own pass, and no tick in the next 100 ms
+          await new Promise((r) => setTimeout(r, 100));
+          expect(passes, `poll_interval_s = ${set}`).toBe(1);
+          expect(lines.filter((l) => l.includes("this tick skipped"))).toEqual([]);
+          expect(status().poll!.interval_s, `poll_interval_s = ${set}`).toBe(runs);
+        } finally {
+          await daemon.stop();
+        }
       }
     },
   );

@@ -144,7 +144,8 @@ keeps `rg`, `grep`, `jq`, `cut`, `sort`, `uniq`, `head`, `tail`, `wc`, `nl`,
      `config.toml`, `scripts/**`, `dist/**`, `extensions/**`, the frozen
      seeds `prompts/**` / `agents/**` / `seeds/**` (the built `state/agents/**`
      pass bodies included), pi's project dir `.pi/**`, and the review core's
-     export map `packages/pi-plugin/package.json`. These are the files that decide what every
+     export map, `packages/pi-plugin/package.json` and
+     `node_modules/@quickchatai/pi-quickreview/package.json`. These are the files that decide what every
      layer here DOES. See "The policy surface" below.
    - **the memory-scope files a session's own recall reads**
      (`isMemoryScopeSurface`): `recall-hints/**` (the daemon's
@@ -248,21 +249,33 @@ until runtime, was re-parsed as the empty string and allowed.
   pi loads the first one it finds in the cwd into every session and pass, and
   they all run in the sandbox root); `scripts/`, `dist/`, `extensions/`,
   `prompts/`, `agents/`, `seeds/`, `.pi/`. `POLICY_SURFACE_PATHS` adds whole
-  paths under the root, today one: `packages/pi-plugin/package.json`, the
-  review core's export map. Every shim and worker loads the compiled guard and
-  gate through `@quickchatai/pi-quickreview/...`, which that map resolves
+  paths under the root: the review core's export map under both of its names,
+  `packages/pi-plugin/package.json` and
+  `node_modules/@quickchatai/pi-quickreview/package.json`. Every shim and
+  worker loads the compiled guard and gate through
+  `@quickchatai/pi-quickreview/...`, which that map resolves
   (`./extensions/*` to `./dist/extensions/*`), so repointing it would swap the
   guard without touching `dist/`; a `package.json` anywhere else is not
-  policy. The write/edit tool veto and the shell
-  redirection / `sed -i` scan both read it as a path SHAPE through
-  `isProtectedWriteTarget`; layer 4 reads it as concrete paths under the sandbox
+  policy. The second name is the core as a dependency: in a checkout and the
+  image the workspace link to the first (a write through it lands on
+  `packages/pi-plugin/package.json`, verified), and in an npm-installed app
+  the core itself, a dependency under `node_modules/` that the app's tarball
+  does not carry under `packages/`. The write/edit tool veto and the shell
+  redirection / `sed -i` scan both read these as a path SHAPE through
+  `isProtectedWriteTarget`, so the installed core's manifest is refused under
+  any prefix (`/usr/lib/node_modules/…/node_modules/@quickchatai/pi-quickreview/package.json`,
+  a pnpm store's), and a redirection PATTERN is tried against every component
+  of both paths (`> packages/pi-plugin/packag?.json`,
+  `> node_modules/@quickchatai/pi-quick*/package.json`, both verified writing
+  the map). Layer 4 reads them as concrete paths under the sandbox
   root through `policySurfaceWatchPaths`, and under the review core this
   process actually loads through `loadedCoreWatchPaths` (the package directory
   Node resolves `@quickchatai/pi-quickreview` to, its data root and its export
   map): in a checkout that is the root's own `packages/pi-plugin`, in an npm
-  install a dependency under `node_modules/` that the app's tarball does not
-  carry under `packages/`. The write veto's shape does not cover that installed
-  copy's `package.json`; layer 4 does. A session cannot write through one
+  install the dependency itself. A shape is a spelling, so a `cd` into the
+  installed core's directory followed by `> package.json` is not seen by the
+  veto (the same residual as a `cd packages/pi-plugin` first); layer 4 sees
+  the change. A session cannot write through one
   channel what it is refused through another, and the integrity check cannot
   watch a different set than the veto refuses. It is git's own list one level
   out: the files that configure US, closed and listed here.

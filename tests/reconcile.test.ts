@@ -392,6 +392,32 @@ describe("reconcileOnce", () => {
     ]);
   });
 
+  // A host with no Docker switched memory off while the config says on: the
+  // close's signal is skipped as the operator's off is, and says why.
+  // MUTATION: drop `memoryOffNote` from the close's ledgerFeedbackSignal call
+  // in reconcile.ts — this fails.
+  it("a merge over a block on a host with memory off says the host's reason, not the config's", async () => {
+    const { hooks } = recordingHooks();
+    seed(43, "awaiting_author");
+    gh.closedPrs.set(43, ref(43, { state: "closed", merged: true }));
+    const off = { ...cfg, openviking: { ...cfg.openviking, enabled: false } };
+    await reconcileOnce({
+      cfg: off,
+      store,
+      adapter: gh,
+      hooks,
+      feedbackMemoryOwed: false,
+      feedbackMemoryOffNote: "memory off (no Docker): the host's reason",
+    } as Parameters<typeof reconcileOnce>[0]);
+    expect(store.feedbackSignalsFor(43)).toMatchObject([
+      {
+        kind: "merged_over_block",
+        memory_state: "skipped",
+        memory_last_error: "memory off (no Docker): the host's reason",
+      },
+    ]);
+  });
+
   // The close's own transaction is the signal's one record, under the day of
   // the pass that applied it; a later pass, on any day, adds nothing.
   it("records merged-over-block feedback with the closure, once", async () => {

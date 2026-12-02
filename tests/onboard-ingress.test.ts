@@ -29,6 +29,7 @@ import {
   normalizeHostname,
   parseComposePs,
   patchTomlSection,
+  pollMinutes,
   readEnvKey,
   readTomlKey,
   sandboxRootOf,
@@ -297,6 +298,19 @@ describe("the offer", () => {
     // Nothing was written on an offer.
     expect(readdirSync(root)).not.toContain(".env");
     expect(readTomlKey(configText(), "ingress", "shape")).toBeNull();
+  });
+
+  // The line names the cadence the daemon runs (`pollIntervalS`), not the
+  // raw value: a 0 is the 300 s default there, never "every 1 minutes".
+  // MUTATION: read the raw seconds in pollMinutes again — this fails.
+  it("the polling line states the interval the daemon actually polls on", () => {
+    const at = (v: string): number =>
+      pollMinutes(`[daemon]\npoll_interval_s = ${v}\nmax_concurrent_rounds = 2\n`);
+    expect(at("600")).toBe(10);
+    expect(at("0")).toBe(5);
+    expect(at("-60")).toBe(5);
+    expect(at("90")).toBe(2);
+    expect(pollMinutes(null)).toBe(5);
   });
 
   it("every option states what it costs, not only what it gives", () => {

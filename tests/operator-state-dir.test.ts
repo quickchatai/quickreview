@@ -41,10 +41,48 @@ import {
 } from "../src/homes.js";
 import { COMPANION_COMMANDS_DIR } from "../src/install.js";
 
-/** `mv from to`, its parent made first. */
+/** `mv from to`, its parent made first (a dir's trailing slash dropped). */
 function renameSyncInto(from: string, to: string): void {
-  mkdirSync(dirname(to), { recursive: true });
-  renameSync(from, to);
+  const [a, b] = [from, to].map((p) => p.replace(/\/+$/, "")) as [string, string];
+  mkdirSync(dirname(b), { recursive: true });
+  renameSync(a, b);
+}
+
+/** The one line placeDaemonState refuses with. */
+function refusalOf(root: string, e: Parameters<typeof placeDaemonState>[1]): string {
+  try {
+    placeDaemonState(root, e);
+  } catch (x) {
+    expect(x).toBeInstanceOf(DaemonStateRefusal);
+    return (x as Error).message;
+  }
+  throw new Error("placeDaemonState started");
+}
+
+/** The line's steps, after its ": " and before "then start again". */
+function stepsOf(line: string): string[] {
+  const tail = line.slice(line.indexOf(": ") + 2);
+  return tail.split("; ").filter((step) => step !== "then start again");
+}
+
+/** Every `<from> to <to>` the line's move step names, in order. */
+function movesOf(line: string): Array<[string, string]> {
+  const move = stepsOf(line).find((step) => step.startsWith("move "));
+  if (move === undefined) return [];
+  return move
+    .slice("move ".length)
+    .split(", ")
+    .map((pair) => pair.split(" to ") as [string, string]);
+}
+
+/** Every path the line's set-aside step names, in order. */
+function asideOf(line: string): string[] {
+  const aside = stepsOf(line).find((step) => step.startsWith("first set aside "));
+  if (aside === undefined) return [];
+  return aside
+    .slice("first set aside ".length)
+    .replace(/, which .*$/, "")
+    .split(", ");
 }
 
 const tmp = mkdtempSync(join(tmpdir(), "qcr-opstate-"));
@@ -344,6 +382,64 @@ describe("placeDaemonState", () => {
     expect(readFileSync(join(operatorDir(root, "pihome", e), ".pi", "auth.json"), "utf8")).toBe(
       "login",
     );
+  });
+
+  // Every release from 1.1.0 to 1.7.1 had a package install's operator verbs
+  // open their state.db (and the record-only gate's dryrun/) in the state
+  // home; no daemon ever ran there. Such an install meets the refusal on its
+  // first boot of this build, so the line must be true of it too, and say
+  // exactly what goes where: a person can do what it says and start.
+  // MUTATION: word the line as "an earlier build of this install kept the
+  // daemon's files in the state home" again, or name the files without
+  // their destinations — this fails.
+  it("a released install's verb-made state.db: the line is true of it, and doing what it says starts the daemon", () => {
+    const root = installed("pm10");
+    const e = envOf("pm10");
+    const home = stateHome(e);
+    mkdirSync(join(home, "dryrun"), { recursive: true });
+    writeFileSync(join(home, "state.db"), "verbs");
+    writeFileSync(join(home, "state.db-wal"), "wal");
+    writeFileSync(join(home, "dryrun", "why-1.json"), "{}");
+    const line = refusalOf(root, e);
+    expect(line.split("\n")).toHaveLength(1);
+    expect(line).not.toMatch(/kept the daemon's files/);
+    expect(line).toMatch(/operator verbs of releases 1\.1\.0 to 1\.7\.1/);
+    const dh = daemonHome(e);
+    expect(movesOf(line)).toEqual([
+      [join(home, "state.db"), join(dh, "state.db")],
+      [join(home, "state.db-wal"), join(dh, "state.db-wal")],
+      [join(home, "dryrun/"), join(dh, "dryrun/")],
+    ]);
+    expect(asideOf(line)).toEqual([]);
+    for (const [from, to] of movesOf(line)) renameSyncInto(from, to);
+    expect(placeDaemonState(root, e)).toBe(dh);
+    expect(readFileSync(join(dh, "state.db"), "utf8")).toBe("verbs");
+    expect(readFileSync(join(dh, "state.db-wal"), "utf8")).toBe("wal");
+  });
+
+  // A verb of THIS build (`qcr status`, the TUI) opens the daemon home's
+  // state.db before the daemon ever starts. A move onto it would replace it,
+  // and a WAL left beside a moved-in database is applied to it: the line names
+  // each, to set aside first.
+  // MUTATION: drop the destination check from earlierLayoutRefusal — the
+  // line says to move a state.db onto one that is there, and this fails.
+  it("what the daemon home already holds under those names is named, to set aside first", () => {
+    const root = installed("pm11");
+    const e = envOf("pm11");
+    const home = stateHome(e);
+    const dh = daemonHome(e);
+    mkdirSync(home, { recursive: true });
+    mkdirSync(join(dh, "dryrun"), { recursive: true });
+    writeFileSync(join(home, "state.db"), "earlier");
+    writeFileSync(join(dh, "state.db"), "this build's verb");
+    writeFileSync(join(dh, "state.db-shm"), "shm");
+    const line = refusalOf(root, e);
+    expect(asideOf(line)).toEqual([join(dh, "state.db"), join(dh, "state.db-shm")]);
+    expect(movesOf(line)).toEqual([[join(home, "state.db"), join(dh, "state.db")]]);
+    for (const p of asideOf(line)) renameSync(p, `${p}.aside`);
+    for (const [from, to] of movesOf(line)) renameSyncInto(from, to);
+    expect(placeDaemonState(root, e)).toBe(dh);
+    expect(readFileSync(join(dh, "state.db"), "utf8")).toBe("earlier");
   });
 
   // The state home's own dirs are the companion's and the scan's, and stay

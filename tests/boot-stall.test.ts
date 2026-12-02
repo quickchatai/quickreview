@@ -316,7 +316,7 @@ describe("the daemon's reconcile (boot stall)", () => {
     { timeout: HEAVY_TIMEOUT_MS },
     async () => {
       const base = loadConfig(resolve(process.cwd(), "tests/fixtures/config.toml"));
-      const intervalS = 0.2;
+      const intervalS = 1; // the poll's floor (pollIntervalS)
       const store = new StateStore(":memory:");
       const startedAt: number[] = [];
       const lines: string[] = [];
@@ -337,7 +337,7 @@ describe("the daemon's reconcile (boot stall)", () => {
       });
       try {
         await daemon.start(); // the boot pass: call 1
-        expect(await until(() => startedAt.length >= 3)).toBe(true);
+        expect(await until(() => startedAt.length >= 3, 30_000)).toBe(true);
         // Ticks during the hung pass were skipped while it was not overdue:
         // the next pass started no sooner than three intervals after it.
         expect(startedAt[2]! - startedAt[1]!).toBeGreaterThanOrEqual(
@@ -365,7 +365,7 @@ describe("the daemon's reconcile (boot stall)", () => {
       // start() awaits the boot pass; the poll, the recovery scans and the
       // status heartbeat must not wait behind it.
       const base = loadConfig(resolve(process.cwd(), "tests/fixtures/config.toml"));
-      const intervalS = 0.2;
+      const intervalS = 1; // the poll's floor (pollIntervalS)
       const store = new StateStore(":memory:");
       let calls = 0;
       const lines: string[] = [];
@@ -387,7 +387,7 @@ describe("the daemon's reconcile (boot stall)", () => {
       let started = false;
       void daemon.start().then(() => (started = true));
       try {
-        expect(await until(() => calls >= 2)).toBe(true);
+        expect(await until(() => calls >= 2, 30_000)).toBe(true);
         expect(started).toBe(false); // the boot pass is still pending
         expect(overdueAnomalies(store)).toBe(1);
       } finally {

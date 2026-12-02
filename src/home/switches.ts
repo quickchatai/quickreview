@@ -49,6 +49,7 @@ export const CHOICE = {
   switchOff: "Switch it off",
   goLive: "Go live",
   proofRound: "Review it now, in dry-run",
+  showProof: "Show that review",
 } as const;
 
 /** What the switches need of the home's model. */
@@ -258,17 +259,24 @@ export interface GoLiveHost {
  * state). The proof round is the wizard's: the daemon reviews one real pull
  * request now, in dry-run, and the person reads what it would have posted,
  * whole, in the chat, before the confirm that says they read it. A proof
- * already recorded stands; the go-live step judges it.
+ * already recorded stands when its review was shown; the go-live step
+ * judges it. One whose review was never shown (an earlier build's record,
+ * or a review that went to GitHub) is no proof the person read it: its
+ * review is read back into the chat first — the proof step re-run on its
+ * pull request shows the round on record — or a proof round on the selected
+ * pull request replaces it.
  */
 export async function goLive(
   host: GoLiveHost,
   control: AutoReviewControl,
   ask: Ask,
 ): Promise<string> {
-  let proven = (await control.proof())?.pr ?? null;
+  const recorded = await control.proof();
+  let proven = recorded?.review_shown === true ? recorded.pr : null;
   if (proven === null) {
-    const pr = host.selected();
-    if (pr === null) {
+    const unshown = recorded?.pr ?? null;
+    const selected = host.selected();
+    if (unshown === null && selected === null) {
       const said =
         "Going live needs a proof round first: one pull request reviewed in dry-run, which you read before anything posts. Select a pull request, then choose Go live again.";
       host.say(said, "warn");
@@ -282,12 +290,29 @@ export async function goLive(
       );
       return "not live: the proof round's review can't be shown in full here, so no proof round was run";
     }
-    const run = await ask.select(
-      `Going live needs a proof round first: auto-review reviews #${pr} now, in dry-run, and shows you what it would post. Nothing is posted.`,
-      [CHOICE.cancel, CHOICE.proofRound],
+    const other = selected !== null && selected !== unshown ? selected : null;
+    const run =
+      unshown === null
+        ? await ask.select(
+            `Going live needs a proof round first: auto-review reviews #${selected} now, in dry-run, and shows you what it would post. Nothing is posted.`,
+            [CHOICE.cancel, CHOICE.proofRound],
+          )
+        : await ask.select(
+            `Going live needs a proof round whose review you have read. #${unshown}'s proof round is on record, but its review was never shown to you: auto-review can show it here now, from the dry-run record (or #${unshown}'s newer review, if one has replaced it)${other !== null ? `, or review #${other} now, in dry-run` : ""}. Nothing is posted.`,
+            [CHOICE.cancel, CHOICE.showProof, ...(other !== null ? [CHOICE.proofRound] : [])],
+          );
+    const pr =
+      run === CHOICE.showProof && unshown !== null
+        ? unshown
+        : run === CHOICE.proofRound
+          ? (other ?? selected)
+          : null;
+    if (pr === null) return cancelled(host);
+    host.say(
+      pr === unshown
+        ? `Reading #${pr}'s proof round back from dry-run…`
+        : `Reviewing #${pr} in dry-run: the proof round…`,
     );
-    if (run !== CHOICE.proofRound) return cancelled(host);
-    host.say(`Reviewing #${pr} in dry-run: the proof round…`);
     let r;
     try {
       r = await control.proofRound(pr, (l) => host.say(l));
@@ -295,8 +320,12 @@ export async function goLive(
       r = { ok: false as const, detail: String(err) };
     }
     if (!r.ok) {
-      host.say(`The proof round did not finish: ${r.detail}`, "warn");
-      return `not live: the proof round did not finish: ${r.detail}`;
+      const why =
+        pr === unshown
+          ? `the review of #${pr}'s proof round could not be shown: ${r.detail}`
+          : `the proof round did not finish: ${r.detail}`;
+      host.say(`${why[0]!.toUpperCase()}${why.slice(1)}`, "warn");
+      return `not live: ${why}`;
     }
     host.show({ pr, review: r.detail });
     host.say(`The proof round's review of #${pr} is in the chat: read it, then answer.`, "ok");

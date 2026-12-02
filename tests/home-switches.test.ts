@@ -39,7 +39,7 @@ interface Machine {
   /** What switch-on finds and leaves: live or dry-run. */
   goesLive: boolean;
   /** The proof round on record, and what a new one on a PR comes to. */
-  proof: { pr: number; verdict: string } | null;
+  proof: { pr: number; verdict: string; review_shown: boolean } | null;
   proofRound: { ok: true; detail: string } | { ok: false; detail: string };
   /** The open pull requests the home lists (the first is selected). */
   pulls: number[];
@@ -104,7 +104,7 @@ function adaptersOver(m: Machine): HomeAdapters {
     },
     proofRound: async (pr) => {
       m.log.push(`auto.proofRound #${pr}`);
-      if (m.proofRound.ok) m.proof = { pr, verdict: "COMMENT" };
+      if (m.proofRound.ok) m.proof = { pr, verdict: "COMMENT", review_shown: true };
       return m.proofRound;
     },
     goLive: async () => {
@@ -475,13 +475,79 @@ describe("switching auto-review off", () => {
   });
 
   it("from dry-run, with a proof round on record, going live is one more confirm", async () => {
-    const m = machine({ auto: "on-dry", proof: { pr: 7, verdict: "COMMENT" } });
+    const m = machine({ auto: "on-dry", proof: { pr: 7, verdict: "COMMENT", review_shown: true } });
     const h = await home(m, [CHOICE.goLive, CHOICE.goLive]);
     await h.pi.tool("home_auto_review");
     expect(h.asked[0]!.options).toEqual([CHOICE.keepOn, CHOICE.goLive, CHOICE.switchOff]);
     expect(h.asked[1]!.title).toMatch(/^Go live\? You have read the review of #7\./);
     expect(h.asked[1]!.options).toEqual([CHOICE.cancel, CHOICE.goLive]);
     expect(m.log).toEqual(["auto.running", "auto.proof", "auto.goLive"]);
+  });
+
+  // A proof recorded in an earlier session whose review was never shown (an
+  // earlier build's record, which says nothing of it, or a review that went
+  // to GitHub instead of the dry-run record) is no proof the person read it:
+  // its review is read back into the chat before the confirm says they did.
+  // MUTATION: take any recorded proof as read (`(await control.proof())?.pr`)
+  // in goLive — this fails.
+  it("a proof on record whose review was never shown is shown before the confirm that says it was read", async () => {
+    const review = "the review of #7, read back from the dry-run record";
+    const m = machine({
+      auto: "on-dry",
+      proof: { pr: 7, verdict: "COMMENT", review_shown: false },
+      proofRound: { ok: true, detail: review },
+    });
+    const h = await home(m, [CHOICE.goLive, CHOICE.showProof, CHOICE.goLive]);
+    const ui = h.pi.ctx.ui as unknown as {
+      select: (t: string, o: string[]) => Promise<string | undefined>;
+    };
+    const inner = ui.select;
+    const inChat: string[] = [];
+    ui.select = async (title, options) => {
+      if (title.startsWith("Go live?"))
+        inChat.push(...h.pi.sent.map((x) => String((x as { content?: unknown }).content)));
+      return inner(title, options);
+    };
+    expect(await h.pi.tool("home_auto_review")).toMatch(/posts live now/);
+    expect(h.asked[1]!.title).toMatch(
+      /#7's proof round is on record, but its review was never shown/,
+    );
+    expect(h.asked[1]!.options).toEqual([CHOICE.cancel, CHOICE.showProof]);
+    expect(h.asked[2]!.title).toMatch(/^Go live\? You have read the review of #7\./);
+    expect(m.log).toEqual(["auto.running", "auto.proof", "auto.proofRound #7", "auto.goLive"]);
+    expect(inChat).toHaveLength(1);
+    expect(inChat[0]).toContain(review);
+  });
+
+  // The same, with another pull request selected: a new proof round on it is
+  // the other way to a review the person has read.
+  it("…or a proof round on the selected pull request instead", async () => {
+    const m = machine({
+      auto: "on-dry",
+      pulls: [12],
+      proof: { pr: 7, verdict: "COMMENT", review_shown: false },
+    });
+    const h = await home(m, [CHOICE.goLive, CHOICE.proofRound, CHOICE.goLive]);
+    expect(await h.pi.tool("home_auto_review")).toMatch(/posts live now/);
+    expect(h.asked[1]!.title).toMatch(/or review #12 now, in dry-run/);
+    expect(h.asked[1]!.options).toEqual([CHOICE.cancel, CHOICE.showProof, CHOICE.proofRound]);
+    expect(h.asked[2]!.title).toMatch(/^Go live\? You have read the review of #12\./);
+    expect(m.log).toEqual(["auto.running", "auto.proof", "auto.proofRound #12", "auto.goLive"]);
+  });
+
+  it("an unshown proof that cannot be shown goes nowhere, and says so", async () => {
+    const m = machine({
+      auto: "on-dry",
+      proof: { pr: 7, verdict: "COMMENT", review_shown: false },
+      proofRound: {
+        ok: false,
+        detail: "no recorded review for #7 was found in the dry-run record",
+      },
+    });
+    const h = await home(m, [CHOICE.goLive, CHOICE.showProof]);
+    expect(await h.pi.tool("home_auto_review")).toMatch(/^not live: .*dry-run record/);
+    expect(m.log).not.toContain("auto.goLive");
+    expect(h.asked.map((a) => a.title).some((t) => t.startsWith("Go live?"))).toBe(false);
   });
 
   // MUTATION: call control.goLive straight after the proof round, without
