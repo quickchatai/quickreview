@@ -177,10 +177,19 @@ class SdkSession implements RuntimeSession {
 
   async compact(limits?: TurnOptions): Promise<CompactOutcome> {
     if (this.disposed) return { status: "failed", reason: "session disposed" };
-    // Behind the turn in flight and everything queued after it: pi refuses a
-    // prompt while it compacts, and a compaction under a running turn is not
-    // what a caller means.
-    await this.tail.catch(() => {});
+    // Behind the turn in flight and everything queued after it, and in the
+    // chain itself: pi refuses a prompt while it compacts, so a later turn must
+    // queue behind the summary, not start over it.
+    this.pending++;
+    const run = this.tail.then(() => this.compactNow(limits));
+    const settled = (): void => {
+      this.pending--;
+    };
+    this.tail = run.then(settled, settled);
+    return run;
+  }
+
+  private async compactNow(limits?: TurnOptions): Promise<CompactOutcome> {
     if (this.disposed) return { status: "failed", reason: "session disposed" };
     // The summary is a paid request: inside the caller's budget, never past it.
     const timeoutMs = limits?.timeoutMs;
@@ -281,10 +290,7 @@ class SdkSession implements RuntimeSession {
     this.disposed = true;
     this.untrack();
     // Queued follow-ups fail fast (disposed); the running turn is aborted.
-    if (this.pending > 0) {
-      this.stopped = true;
-      await this.session.abort().catch(() => {});
-    }
+    await this.abort();
     await this.tail.catch(() => {});
     this.unsubscribe();
     try {

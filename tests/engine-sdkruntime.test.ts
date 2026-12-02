@@ -559,6 +559,21 @@ describe("[sdkRuntime] a compaction runs inside the budget it is given", () => {
     await s.dispose();
   });
 
+  // MUTATION: run SdkSession.compact outside the turn chain again (await the
+  // tail, then work, without taking a place in it) — a follow-up sent while the
+  // summary runs starts at once, over the compaction, and is "handled" not "queued".
+  it("a follow-up sent while a summary runs waits behind it", async () => {
+    const s = await twoTurns("hang");
+    const compacting = s.compact!({ timeoutMs: 300 });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(s.stats().busy).toBe(true);
+    const delivery = await s.followUp("three");
+    expect(delivery.status).toBe("queued");
+    await compacting;
+    await delivery.result;
+    await s.dispose();
+  });
+
   // MUTATION: drop the ceiling check (summaryCeilingUsd) — a summary whose
   // output alone may cost $1.64 is asked under a $1 cap, and this fails.
   it("a cap below the summary's most — the model's whole output at its price — skips it; a cap above lets it run", async () => {
