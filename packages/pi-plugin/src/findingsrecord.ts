@@ -36,6 +36,7 @@ import {
   recordString,
   type FindingDisposition,
 } from "./findingkey.js";
+import { PROFILE_CAP_WORD } from "./lenstuning.js";
 import { WITHHOLD_WORDS } from "./postingpolicy.js";
 import {
   isPartialChain,
@@ -91,7 +92,7 @@ export const DOWNGRADE_WORDS: readonly string[] = [
   "style-over-cap",
   // A profile's `[lenses.<pass>] max_severity` ceiling
   // (packages/pi-plugin/src/lenstuning.ts PROFILE_CAP_WORD).
-  "profile-over-cap",
+  PROFILE_CAP_WORD,
   "inflated",
   "understated",
   "overreachable",
