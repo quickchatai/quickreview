@@ -441,6 +441,13 @@ async function cmdLessonSwitch(
     `${cmd.command}${"uri" in cmd ? ` ${cmd.uri}` : ""} → ${cfg.tui.ssh_host}:${remoteSandboxRoot(cfg.tui)}/commands/operator/`,
   );
   const res = await new LessonSwitchSender(cfg.tui, runnerFor(cfg.tui)).send(cmd);
+  if (!res.ok && res.unknown) {
+    console.log(`? outcome unknown: ${res.reason ?? "no daemon result"}`);
+    console.log(
+      "  the command may have run, or may still — it is idempotent: send it again to read the daemon's answer",
+    );
+    return 1;
+  }
   if (!res.ok) {
     console.log(`✖ refused: ${res.reason ?? "no reason given"}`);
     if (res.issuer === "session")

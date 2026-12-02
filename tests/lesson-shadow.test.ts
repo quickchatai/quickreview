@@ -1130,7 +1130,41 @@ describe("lessons-off / lessons-on / suppress-lesson / unsuppress-lesson — ope
         ok: false,
         reason: expect.stringContaining("no result before timeout"),
       });
-      // A command the daemon's validator would refuse is never written at all.
+    });
+
+    // The archive verbs' sibling (src/tui/archiveops.ts): a transport failure
+    // (ssh 255, a timeout: no exit code) can land after the remote rename
+    // published the file. MUTATION: return on every `!write.ok` — red.
+    it("a write whose transport failed still reads the receipt; with none, the outcome is UNKNOWN", async () => {
+      const answer = { ok: true, issuer: "operator", lessons_off: true };
+      for (const code of [255, null]) {
+        let t = Date.parse("2026-10-07T10:00:00Z");
+        const results = [JSON.stringify(answer)];
+        const ssh: SshRunner = async (_host, argv) =>
+          argv.some((a) => a.includes("result.json"))
+            ? { ok: true, stdout: results.shift() ?? "pending", stderr: "", code: 0 }
+            : { ok: false, stdout: "", stderr: "Connection reset by peer", code };
+        const s = new LessonSwitchSender(
+          tui,
+          ssh,
+          () => new Date(t),
+          async (ms) => {
+            t += ms;
+          },
+        );
+        expect(await s.send({ command: "lessons-off" }), `exit ${code}`).toEqual({
+          ok: true,
+          lessons_off: true,
+          issuer: "operator",
+        });
+        // No receipt at all: never a refusal.
+        const lost = await s.send({ command: "lessons-off" });
+        expect(lost).toMatchObject({ ok: false, unknown: true });
+        expect(lost.reason).toContain("not confirmed");
+      }
+    });
+
+    it("a command the daemon's validator would refuse is never written at all", async () => {
       const none = runner([]);
       expect(
         await sender(none.ssh).send({ command: "suppress-lesson", uri: "experiences/x.md" }),
