@@ -106,12 +106,12 @@ import {
   type OvRequestRecord,
 } from "./openviking/index.js";
 import {
-  OV_REVIEWER_KEY_SECRET,
   keyChangeWatcher,
   openVikingSessionLifecycle,
   type OvSessionLifecycle,
   readOvcliKey,
   readRetiredUrisFile,
+  reviewerKeyPath,
   writeRecallHint,
   writeRetiredUris,
 } from "./memory/ovsession.js";
@@ -251,7 +251,7 @@ export function buildParts(
     ? openVikingSessionLifecycle(
         new OpenVikingClient({
           ...ovConnection(cfg.openviking),
-          apiKey: keyFromFile(join(cfg.github.secrets_dir, OV_REVIEWER_KEY_SECRET)),
+          apiKey: keyFromFile(reviewerKeyPath(cfg)),
           // Counted with the daemon's other requests.
           onRequest: (r) => memoryRequests.sink?.(r),
         }),
@@ -1272,7 +1272,7 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
         reembed = new ReembedDriver({
           cfg: cfg.openviking,
           repoRoot: root,
-          keyPath: join(cfg.github.secrets_dir, OV_REVIEWER_KEY_SECRET),
+          keyPath: reviewerKeyPath(cfg),
           ready: () => supervisor.status().ready,
           log,
         });
@@ -1356,7 +1356,7 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
       // watcher: it re-stats the file every TTL and the client drops its
       // cache on a 401, so a rotated key is re-read rather than a dead one
       // held forever.
-      const reviewerKey = keyFromFile(join(cfg.github.secrets_dir, OV_REVIEWER_KEY_SECRET));
+      const reviewerKey = keyFromFile(reviewerKeyPath(cfg));
       // The counted `openviking_gap`: every gap counted into the memory
       // block, and a quiet anomaly row at most once an hour per op:code that
       // carries the running count (src/openviking/gapsink.ts).
@@ -1537,7 +1537,7 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
             save: (incident) => d.store.recordMemoryIncident(incident),
           },
           where: {
-            daemon: `secrets/${OV_REVIEWER_KEY_SECRET}`,
+            daemon: reviewerKeyPath(cfg),
             sessions: "ovcli.conf in the pi HOME",
           },
           log,
