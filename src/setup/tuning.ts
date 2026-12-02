@@ -449,7 +449,7 @@ export function profileApply(
       ],
     };
   }
-  const guide = input.drop_style_guide === true ? null : input.style_guide;
+  const guide = styleGuideInput(input);
   if (
     guide !== undefined &&
     guide !== null &&
@@ -555,6 +555,11 @@ export function profileApply(
   if (edited.text !== before) files[PROFILE_FILE] = edited.text;
   if (files[DRAFTED_GUIDE_FILE] === guideBefore) delete files[DRAFTED_GUIDE_FILE];
 
+  // A changed file's previous bytes: the replay baseline and the recovery
+  // intent read the same mapping.
+  const priorBytes = (f: string): string =>
+    f === PROFILE_FILE ? before : f === DRAFTED_GUIDE_FILE ? guideBefore : "";
+
   const check = checkStaged(home, profile, files);
   if (!check.ok) {
     return {
@@ -612,7 +617,7 @@ export function profileApply(
           existed: where.exists,
           files: Object.fromEntries(
             Object.keys(files).map((f) => {
-              const was = f === PROFILE_FILE ? before : f === DRAFTED_GUIDE_FILE ? guideBefore : "";
+              const was = priorBytes(f);
               return [f, was === "" ? null : was];
             }),
           ),
@@ -658,7 +663,7 @@ export function profileApply(
       profile,
       files,
       before: Object.fromEntries(
-        Object.keys(files).map((file) => [file, file === PROFILE_FILE ? before : guideBefore]),
+        Object.keys(files).map((file) => [file, priorBytes(file)]),
       ),
       state: stateWrites,
     };
@@ -691,6 +696,14 @@ export function profileApply(
     commit,
     baseline,
   };
+}
+
+/** The style-guide input: `drop_style_guide` wins and means `null`. */
+export function styleGuideInput(input: {
+  style_guide?: unknown;
+  drop_style_guide?: unknown;
+}): unknown {
+  return input.drop_style_guide === true ? null : input.style_guide;
 }
 
 /** The commit message: which profile, and the answers that shaped it. */

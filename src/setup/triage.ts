@@ -159,6 +159,19 @@ export function findingTicket(
 
 // ---- the scan memory ledger -------------------------------------------------------
 
+/** Patterns counted against the cap: the written ones plus a pending reservation. */
+function patternsReserved(rec: { patterns: unknown[]; pending?: { kind: string } } | undefined): number {
+  return (rec?.patterns.length ?? 0) + (rec?.pending?.kind === "pattern" ? 1 : 0);
+}
+
+/** Whether a unit has a written hotspot note or a pending reservation for one. */
+function hotspotReserved(
+  rec: { hotspots: Record<string, unknown>; pending?: { kind: string; unit?: string } },
+  unit: string,
+): boolean {
+  return Object.hasOwn(rec.hotspots, unit) || (rec.pending?.kind === "hotspot" && rec.pending.unit === unit);
+}
+
 type PendingScanNote =
   | { kind: "pattern"; text: string; occurrences: number; at: string }
   | { kind: "hotspot"; unit: string; text: string; at: string };
@@ -615,7 +628,7 @@ export class ScanTriage {
       ok: true,
       sha: r.run.sha,
       run: r.run.id,
-      patterns: (rec?.patterns.length ?? 0) + (rec?.pending?.kind === "pattern" ? 1 : 0),
+      patterns: patternsReserved(rec),
       hotspots: [
         ...new Set([
           ...Object.keys(rec?.hotspots ?? {}),
@@ -874,16 +887,8 @@ export class ScanTriage {
       written,
       problems,
       left: {
-        patterns:
-          MAX_PATTERNS_PER_SCAN - rec.patterns.length - (rec.pending?.kind === "pattern" ? 1 : 0),
-        units_without_hotspot:
-          units === null
-            ? null
-            : units.filter(
-                (u) =>
-                  !Object.hasOwn(rec.hotspots, u) &&
-                  !(rec.pending?.kind === "hotspot" && rec.pending.unit === u),
-              ),
+        patterns: MAX_PATTERNS_PER_SCAN - patternsReserved(rec),
+        units_without_hotspot: units === null ? null : units.filter((u) => !hotspotReserved(rec, u)),
       },
     };
   }
