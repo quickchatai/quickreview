@@ -159,10 +159,30 @@ describe("bounded", () => {
     expect(one.list().map((i) => i.class)).toEqual(["login"]);
   });
 
-  it("caps one item's text and marks the cut", () => {
-    const item = inbox.add("anomaly", "x".repeat(INBOX_MAX_TEXT_CHARS + 500));
-    expect(item.text.length).toBeLessThan(INBOX_MAX_TEXT_CHARS + 100);
-    expect(item.text).toContain("[truncated: 500 more characters]");
+  // The cap bounds the stored text, the cut notice included ("one item's
+  // text is capped at INBOX_MAX_TEXT_CHARS"), and the notice counts what was
+  // really cut: the original text is the kept part plus that many characters.
+  // MUTATION: keep `text.slice(0, maxTextChars)` and append the notice after it — this fails.
+  it.each([
+    ["the shipped cap", INBOX_MAX_TEXT_CHARS, INBOX_MAX_TEXT_CHARS + 500],
+    ["a small cap", 80, 1000],
+    ["a cap just over the text", 120, 121],
+    ["a cap that cannot hold the notice", 12, 1000],
+  ])("caps one item's stored text, the cut notice included (%s)", (_label, cap, length) => {
+    const capped = new CompanionInbox({ root, maxTextChars: cap, now: () => clock });
+    const original = "x".repeat(length);
+    const item = capped.add("anomaly", original);
+    expect(item.text.length).toBeLessThanOrEqual(cap);
+    expect(item.text.length).toBe(cap);
+    const cut = /\n\n\[truncated: (\d+) more characters\]$/.exec(item.text);
+    if (cut) expect(cut.index + Number(cut[1])).toBe(original.length);
+    else expect(item.text).toBe(original.slice(0, cap));
+    if (cap >= 80) expect(cut).not.toBeNull();
+  });
+
+  it("stores a text at the cap whole", () => {
+    const capped = new CompanionInbox({ root, maxTextChars: 50, now: () => clock });
+    expect(capped.add("anomaly", "y".repeat(50)).text).toBe("y".repeat(50));
   });
 });
 
