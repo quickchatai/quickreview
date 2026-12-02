@@ -1266,6 +1266,9 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
         // contract; the template makes it work without the wizard too.
         firstRunTemplatePath: join(sandboxRoot(), "prompts", "companion-first-run.md"),
         firstRunMarkerPath: join(companionStateDir, "first-run.json"),
+        // The native companion reads what the rollover delivers on the host:
+        // its container paths are rewritten to the host's.
+        hostText: (text) => companion.hostText?.(text) ?? text,
       });
       const report = await rollover.run();
       if (report.deferred) {

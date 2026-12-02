@@ -584,6 +584,11 @@ export interface RolloverOptions {
    * first-run.json`). Absent/missing file is fine — the no-state-ever
    * fallback still detects a fresh installation. */
   firstRunMarkerPath?: string;
+  /** The companion's own spelling of a path, for what this rollover tells
+   * it and the operator: the native companion's container-path → host-path
+   * rewrite (`NativeCompanion.hostText`). Absent: the container, whose paths
+   * are the ones the messages and the archive already name. */
+  hostText?: (text: string) => string;
   now?: () => Date;
   env?: NodeJS.ProcessEnv;
   timeZone?: string;
@@ -593,7 +598,8 @@ export interface RolloverReport {
   verdict: RolloverVerdict;
   /** Ordered step log — what actually happened, for the status line and tests. */
   steps: string[];
-  /** In-container path the previous conversation was archived to. */
+  /** Where the previous conversation was archived to, as the companion
+   * reaches it: the in-container path, or the host path on the native one. */
   archivedTo?: string;
   /** Host path of the day-open inject file, when one was written. */
   dayOpenFile?: string;
@@ -639,6 +645,11 @@ export class CompanionRollover {
 
   today(): string {
     return todayDate(this.now(), this.env, this.timeZone);
+  }
+
+  /** `text` with the paths as the companion that reads it reaches them. */
+  private hostText(text: string): string {
+    return this.opts.hostText ? this.opts.hostText(text) : text;
   }
 
   /** In-container session dir — the one pi is given (`companionSessionDir`). */
@@ -757,7 +768,8 @@ export class CompanionRollover {
   buildDayOpen(date: string, turns: Turn[]): string {
     const snap = readSnapshot(this.cfg.feed_dir);
     const template = readFileSync(this.opts.templatePath, "utf8");
-    return renderDayOpen(template, {
+    // A native companion reads it on the host: its paths are the host's.
+    const text = renderDayOpen(template, {
       date,
       digest: digestLine(snap, this.opts.localDigestHeadline?.()),
       yesterday_summary: compactConversation(turns, undefined, this.opts.ownerName),
@@ -766,6 +778,7 @@ export class CompanionRollover {
       snapshot_summary: snapshotSummary(snap),
       alert_knobs: alertKnobs(this.cfg),
     });
+    return this.hostText(text);
   }
 
   /** `prior` is the state `run()` already read, passed in rather than re-read:
@@ -797,11 +810,13 @@ export class CompanionRollover {
   /** Assemble the first-run interview from its template. */
   buildInterview(date: string): string {
     const template = readFileSync(this.opts.firstRunTemplatePath!, "utf8");
-    return renderFirstRun(template, {
-      date,
-      owner: ownerLabel(this.opts.ownerName),
-      snapshot_summary: snapshotSummary(readSnapshot(this.cfg.feed_dir)),
-    });
+    return this.hostText(
+      renderFirstRun(template, {
+        date,
+        owner: ownerLabel(this.opts.ownerName),
+        snapshot_summary: snapshotSummary(readSnapshot(this.cfg.feed_dir)),
+      }),
+    );
   }
 
   /**
@@ -912,7 +927,7 @@ export class CompanionRollover {
       if (file !== "") {
         const copy = await this.archive(file, verdict.previous);
         if (copy.ok) {
-          archivedTo = copy.dest;
+          archivedTo = this.hostText(copy.dest);
           steps.push(`archived → ${archivedTo}`);
         } else {
           const warning = `archive FAILED — ${file} is unarchived (it remains on the volume): ${copy.reason}`;
