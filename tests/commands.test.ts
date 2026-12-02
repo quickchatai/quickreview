@@ -15,6 +15,7 @@ import {
   authorizeCommand,
   CommandWatcher,
   COMMAND_WHITELIST,
+  EOD_DIGEST_TEXT_MAX,
   executeCommand,
   validateCommand,
   type Command,
@@ -36,6 +37,7 @@ function makeDeps() {
     fileIssue: vi.fn(async () => ({ ok: true, issue: 7 })),
     retryThreadDecision: vi.fn(async () => ({ ok: true, file: "x.json" })),
     curationReceipt: vi.fn(async () => ({ ok: true })),
+    eodDigest: vi.fn(async () => ({ ok: true })),
   };
 }
 
@@ -135,8 +137,32 @@ describe("validateCommand — whitelist", () => {
       const res = validateCommand(v);
       expect(res.ok, JSON.stringify(v)).toBe(true);
     }
-    // + drain, bounded thread replay, terminal-debt resolution, the EOD curation receipt
-    expect(COMMAND_WHITELIST).toHaveLength(12);
+    // + drain, bounded thread replay, terminal-debt resolution, the EOD curation
+    // receipt and the EOD digest
+    expect(COMMAND_WHITELIST).toHaveLength(13);
+  });
+
+  // The EOD sweep's digest rides the command channel to the daemon, which
+  // files it under its own root (the sweep runs where that root is not).
+  // MUTATION: drop "eod-digest" from COMMAND_WHITELIST — the companion's
+  // digest is refused as not whitelisted and the dashboard never sees it.
+  it("eod-digest: a day and the digest's markdown, strictly", () => {
+    expect(
+      validateCommand({ command: "eod-digest", day: "2026-10-07", text: "# Review sandbox" }),
+    ).toEqual({
+      ok: true,
+      command: { command: "eod-digest", day: "2026-10-07", text: "# Review sandbox" },
+    });
+    for (const [bad, why] of [
+      [{ day: "2026-10-07", text: "x", pr: 1 }, "unknown field(s): pr"],
+      [{ day: "../../etc", text: "x" }, "'day'"],
+      [{ day: "2026-10-07", text: "  " }, "'text'"],
+      [{ day: "2026-10-07", text: "x".repeat(EOD_DIGEST_TEXT_MAX + 1) }, "at most"],
+    ] as const)
+      expect(validateCommand({ command: "eod-digest", ...bad })).toMatchObject({
+        ok: false,
+        reason: expect.stringContaining(why),
+      });
   });
 
   // The EOD curator's receipt — strict like every command, with
@@ -339,6 +365,14 @@ describe("executeCommand", () => {
     const decisions = [{ candidates: [3], decision: "adopted" as const }];
     await executeCommand({ command: "eod-curation-receipt", day: "2026-10-07", decisions }, deps);
     expect(deps.curationReceipt).toHaveBeenCalledWith({ day: "2026-10-07", decisions });
+    await executeCommand({ command: "eod-digest", day: "2026-10-07", text: "# d" }, deps);
+    expect(deps.eodDigest).toHaveBeenCalledWith({ day: "2026-10-07", text: "# d" });
+  });
+
+  it("rejects eod-digest on a daemon wired without the digest handler", async () => {
+    const { eodDigest: _drop, ...deps } = makeDeps();
+    const out = await executeCommand({ command: "eod-digest", day: "2026-10-07", text: "x" }, deps);
+    expect(out).toMatchObject({ ok: false, reason: expect.stringContaining("not wired") });
   });
 
   it("rejects eod-curation-receipt on a daemon wired without the learner", async () => {

@@ -94,18 +94,23 @@ export interface PickupMessageInput {
   author: string;
   round_no: number;
   round_type: RoundType;
-  changed_files: number;
-  additions: number;
-  deletions: number;
+  /** The PR's size; null when unknown (GitHub cut the file list short). */
+  changed_files: number | null;
+  additions: number | null;
+  deletions: number | null;
   lenses: string[];
 }
 
-/** The thread ROOT: one line of status, one italic line of facts. */
+/** The thread ROOT: one line of status, one italic line of facts. A size
+ * that is unknown says so, never a partial count. */
 export function pickupMessage(cfg: Config, m: PickupMessageInput): string {
+  const size =
+    m.changed_files === null || m.additions === null || m.deletions === null
+      ? "size unknown"
+      : `${m.changed_files} files, +${m.additions}/−${m.deletions}`;
   return (
     `👀 *<${prUrl(cfg, m.pr)}|#${m.pr} ${escapeMrkdwn(m.title)}>* — review started for ${userRef(cfg, m.author)}\n` +
-    `_round ${m.round_no} · ${ROUND_TYPE_LABEL[m.round_type]} · ${m.changed_files} files, ` +
-    `+${m.additions}/−${m.deletions} · lenses: ${m.lenses.join(", ")}_`
+    `_round ${m.round_no} · ${ROUND_TYPE_LABEL[m.round_type]} · ${size} · lenses: ${m.lenses.join(", ")}_`
   );
 }
 

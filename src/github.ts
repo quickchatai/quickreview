@@ -125,6 +125,20 @@ export interface ReviewCommentFull {
 
 /** A pulls-endpoint PR as a `PrRef`. `merged` is the caller's: the single-PR
  * read carries it, the open-PR list does not. */
+/** Did `removeLabel` find the label already off the PR (GitHub's 404,
+ * "Label does not exist")? Nothing executed and nothing needed to: the label
+ * is gone, which is what removing it asks for. Its one spelling, read by
+ * every caller that tells a consumed trigger from one still on GitHub. */
+export function labelAlreadyAbsent(result: GateResult | undefined): boolean {
+  const response = result?.response;
+  return (
+    result?.executed === false &&
+    typeof response === "object" &&
+    response !== null &&
+    "already_absent" in response
+  );
+}
+
 function toPrRef(pr: any, merged: boolean): PrRef {
   return {
     number: pr.number,
@@ -1382,6 +1396,8 @@ export class GitHubAdapter {
     });
   }
 
+  /** An already-absent label answers `labelAlreadyAbsent`: nothing executed,
+   * and the label is off the PR, which is what the caller asked for. */
   async removeLabel(n: number, label: string): Promise<GateResult> {
     try {
       return await this.gate.execute({

@@ -1907,9 +1907,10 @@ describe("the EOD curator learns the layout from the daemon-rendered prompt", ()
     const wire = readFileSync(join(ROOT_DIR, "src", "wire.ts"), "utf8");
     expect(wire).toMatch(/memoryLayout: MEMORY_LAYOUT_NOTE/);
     const eod = readFileSync(join(ROOT_DIR, "src", "eod.ts"), "utf8");
-    // The learner's curation section rides beside it.
+    // The learner's curation section rides beside it, and the digest's
+    // delivery section after that.
     expect(eod).toMatch(
-      /renderEodPrompt\(\s*deps\.readPrompt\(\),\s*date,\s*context\.lines,\s*deps\.identity,\s*deps\.memoryLayout,\s*context\.curation,\s*\)/,
+      /renderEodPrompt\(\s*deps\.readPrompt\(\),\s*date,\s*context\.lines,\s*deps\.identity,\s*deps\.memoryLayout,\s*context\.curation,\s*delivery,\s*\)/,
     );
   });
 });

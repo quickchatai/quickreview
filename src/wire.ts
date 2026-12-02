@@ -45,10 +45,16 @@ import { lessonFindClient, openVikingLessonEngine } from "./openviking/lessonfin
 import { createDaemon, type Daemon } from "./daemon.js";
 import { reviewsInFlight } from "./dispatch.js";
 import { eventLoopPolicy } from "./eventloop.js";
-import { digestWritten, eodDigestContext, latestDigestHeadline } from "./digest.js";
+import { digestWritten, eodDigestContext, latestDigestHeadline, writeDigest } from "./digest.js";
 import { startHeartbeat, type HeartbeatTimer } from "./anomalies.js";
 import { CompanionInbox, type InboxWriter } from "./companioninbox.js";
-import { opsDay, promptReader, startEodTimer, type EodTimer } from "./eod.js";
+import {
+  opsDay,
+  promptReader,
+  renderDigestDeliverySection,
+  startEodTimer,
+  type EodTimer,
+} from "./eod.js";
 import { MutationGate, type MutationIntent } from "@quickchatai/pi-quickreview/src/gate.js";
 import { GitHubAdapter } from "./github.js";
 import { priorSidecarPath } from "@quickchatai/pi-quickreview/src/priorfindings.js";
@@ -614,6 +620,22 @@ export function piAuthWatchDirs(sessions: Pick<PiSessionManager, "sessionsRoot">
   // pi's default global store — the same dir the archiver's pi-global store
   // moves day-old files out of: one definition, `piGlobalSessionsDir`.
   return [sessions.sessionsRoot(), piGlobalSessionsDir()];
+}
+
+/**
+ * Where the `eod-digest` command lands: the day's digest filed in the
+ * daemon's own digest directory, the file `digestWritten` and the dashboard
+ * read. tests/eod-seed-coherence.test.ts drives the sweep prompt's example
+ * through it.
+ */
+export function routeEodDigest(
+  digestDir: string,
+  store: Pick<StateStore, "logEvent">,
+  digest: { day: string; text: string },
+): FileOutcome {
+  const path = writeDigest(digest.day, digest.text, digestDir);
+  store.logEvent("eod_digest_filed", null, { day: digest.day, chars: digest.text.length });
+  return { ok: true, path };
 }
 
 /**
@@ -1877,6 +1899,12 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
         curationReceipt(receipt) {
           return routeCurationReceipt(learner, receipt);
         },
+        // The EOD sweep's digest, filed where the dashboard, the status
+        // headline and the pin watch read it: the sweep runs in the
+        // companion, which may be on another host than this root.
+        eodDigest(digest) {
+          return routeEodDigest(join(root, "digest"), d.store, digest);
+        },
         // Deploy-window drain. On = the webhook answers 200 and drops, the
         // pump starts nothing, recheck/ping-pong/EOD hold — in-flight rounds
         // finish naturally. Off is the manual lift; the automatic one is the
@@ -2006,6 +2034,10 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
         // section instead of dropping it: no learner on this daemon, or a
         // packet that failed or missed the wait.
         noCuration: (date) => renderNoPacketSection(date, learner ? "unavailable" : "off"),
+        // §4's digest reaches this daemon as an `eod-digest` command (the
+        // `eodDigest` handler files it under this root): the sweep runs in the
+        // companion, whose working directory is not this root.
+        digestDelivery: renderDigestDeliverySection,
         // Deploy-window drain: the sweep does not fire into a board being
         // drained for a deploy — it is deferred: the day is persisted in
         // state.db and fires once the drain lifts, across a restart too.
@@ -2018,6 +2050,13 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
         deferred: {
           load: () => d.store.eodDeferredDates(),
           save: (dates) => d.store.recordEodDeferred(dates),
+          lastOwed: () => d.store.eodLastOwedDate(),
+        },
+        // A restart spanning the EOD hour: no daemon was there for it, so
+        // this boot owes the day, and it fires like a deferred one.
+        onMissed: (date) => {
+          d.store.logEvent("eod_missed_while_down", null, { date });
+          log(`EOD sweep for ${date} owed — no daemon was running at its hour; it fires now`);
         },
         onDeferredStoreFailed: (op, dates, err) =>
           log(
