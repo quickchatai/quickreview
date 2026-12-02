@@ -305,9 +305,10 @@ export class App {
     return pr !== undefined && this.surfaceOf(pr).kind === "viewer";
   }
 
-  /** Read the PR pane's source now: the transcript logs or the tmux capture. */
+  /** Read the PR pane's source now: the transcript logs or the tmux capture.
+   * An offered row has neither: nothing is read for it. */
   private refreshPane(pr: number | undefined): Promise<void> {
-    if (pr === undefined) return Promise.resolve();
+    if (pr === undefined || this.isOffered(pr)) return Promise.resolve();
     return this.viewerOn(pr) ? this.viewer.refresh(pr) : this.pi.refresh(pr);
   }
 
@@ -780,10 +781,12 @@ export class App {
   }
 
   /** Read the selected PR's detail. Served from cache at once; the fetch is
-   * skipped while the cache is fresh, unless `force` (the operator's `r`). */
+   * skipped while the cache is fresh, unless `force` (the operator's `r`).
+   * An offered row has no detail to read — `why` would reach GitHub for a
+   * pane that shows the PR list's own fields. */
   async refreshDetail(opts: { force?: boolean } = {}): Promise<void> {
     const pr = this.selectedPr;
-    if (pr === undefined) return;
+    if (pr === undefined || this.isOffered(pr)) return;
     const cached = this.detailCache.get(pr);
     const now = Date.now();
     if (cached) {
@@ -818,7 +821,8 @@ export class App {
 
   private async refreshProgress(): Promise<void> {
     const pr = this.selectedPr;
-    if (pr === undefined) return;
+    // An offered row has no round to report on.
+    if (pr === undefined || this.isOffered(pr)) return;
     const seq = ++this.progressSeq;
     const res = await this.ssh(this.cfg.ssh_host, progressArgv(this.cfg, pr), { timeoutMs: 3_000 });
     if (seq !== this.progressSeq || pr !== this.selectedPr) return;
@@ -1034,6 +1038,13 @@ export class App {
   /** Is the selected row an offered one (open on GitHub, not tracked yet)? */
   private offeredSelected(): boolean {
     return visiblePrs(this.view)[this.view.selected]?.offered === true;
+  }
+
+  /** Is `pr` an offered row? It has no detail, round or session to read, so
+   * the reads that follow the selection (the poll's, `r`'s, a resume's) skip
+   * it, as selecting it does. */
+  private isOffered(pr: number): boolean {
+    return visiblePrs(this.view).some((p) => p.number === pr && p.offered === true);
   }
 
   /** A PR verb on an offered row: there is no session or round to act on. */

@@ -43,16 +43,19 @@ function why(pr: number, head: string, tag: string, state = "reviewing"): string
 
 type Pending = { pr: number; resolve: (stdout: string) => void; fail: () => void };
 
-function harness() {
+function harness(other?: SshRunner) {
   const out = new EventEmitter() as unknown as NodeJS.WriteStream;
   (out as unknown as { columns: number }).columns = 100;
   (out as unknown as { rows: number }).rows = 30;
   out.write = (() => true) as never;
   const input = new EventEmitter() as unknown as NodeJS.ReadStream;
   const whys: Pending[] = [];
-  const ssh: SshRunner = (_host, argv) => {
+  const ssh: SshRunner = (host, argv, opts) => {
     const i = argv.indexOf("why");
-    if (i < 0) return Promise.resolve({ ok: false, stdout: "", stderr: "", code: 1 });
+    if (i < 0)
+      return other
+        ? other(host, argv, opts)
+        : Promise.resolve({ ok: false, stdout: "", stderr: "", code: 1 });
     const pr = Number(argv[i + 1]);
     return new Promise((res) =>
       whys.push({
@@ -161,6 +164,47 @@ describe("App detail refresh", () => {
     now += 15_000;
     h.poll(snap("bbb"));
     expect(h.whys.length).toBe(3);
+  });
+});
+
+describe("an offered row", () => {
+  // Open on GitHub, not tracked yet: no detail, round or session exists, and
+  // its board row shows the PR list's own fields. A poll that keeps it
+  // selected reads nothing for it — not `why` (which reaches GitHub), not its
+  // round progress, not a transcript. MUTATION: drop the offered guard from
+  // refreshDetail, refreshProgress or refreshPane — red.
+  it("a poll that keeps an offered PR selected reads nothing for it", async () => {
+    const argvs: string[][] = [];
+    const h = harness((_host, argv) => {
+      argvs.push(argv);
+      return Promise.resolve({ ok: false, stdout: "", stderr: "", code: 1 });
+    });
+    let now = 1_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const offered = {
+      ...snap("aaa"),
+      open_prs: {
+        listed_at: "2026-09-30T10:00:00Z",
+        prs: [
+          { number: 5012, title: "t", author: "a", draft: false, updated_at: "2026-09-30T09:00:00Z" },
+          { number: 6000, title: "new", author: "b", draft: false, updated_at: "2026-09-30T09:30:00Z" },
+        ],
+      },
+    } as unknown as StatusSnapshot;
+    h.poll(offered);
+    expect(h.app.selectPr(6000)).toBe(true);
+    await flush();
+    argvs.length = 0;
+    const whysBefore = h.whys.length;
+    for (let i = 0; i < 3; i++) {
+      now += 61_000; // past the detail TTL and the retry backoff every time
+      h.poll(offered);
+      await flush();
+    }
+    expect(h.app.currentPr()).toBe(6000);
+    expect(h.whys.slice(whysBefore).map((w) => w.pr)).toEqual([]);
+    expect(argvs.filter((a) => a.join(" ").includes("6000"))).toEqual([]);
+    expect(h.app.view.progress).toBeUndefined();
   });
 });
 
