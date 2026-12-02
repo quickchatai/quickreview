@@ -97,7 +97,7 @@ function stateDir(): string {
 
 /** The config a verb that reaches the daemon over `[tui]` runs on: `[tui]`
  * routed as `qcr tui` routes it (src/tui/route.ts `routedConfig`). */
-export async function operatorConfig(
+async function operatorConfig(
   cfg: Config,
   facts?: RouteFacts,
   say?: (line: string) => void,
