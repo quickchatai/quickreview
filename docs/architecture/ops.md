@@ -231,12 +231,19 @@ A daemon started from such an install links `<root>/state` to its daemon home
 at boot (`placeDaemonState`), because its sessions write `state/…` relative to
 the app root. It refuses to start, in one line, when `<root>/state` is
 already a directory or a link elsewhere, or the package directory cannot be
-written. It refuses the same way while the state home still holds what an
-earlier build of the install kept there (`state.db`, `status.json`,
+written. It refuses the same way while the state home still holds files of
+the daemon's (`state.db` with its `-wal` and `-shm`, `status.json`,
 `dryrun/`, `verdict/`, `archive/`, `wt/`, `daemon-commands/`, `pihome/`,
-`clones/`), or a package link into it: the line names each, says to move
-them into the daemon home and to remove the links, and nothing is moved for
-the operator. The state home's own dirs (the companion's `commands/`, the
+`clones/`), or a package link into it. Two earlier builds left them there:
+the releases 1.1.0 to 1.7.1, whose operator verbs opened their `state.db` and
+`dryrun/` in the state home (so every such install that ran one meets this on
+its first boot, though no daemon ran there), and a later build whose daemon
+kept its state there. The line is true of both and says exactly what to do:
+each path in the daemon home that a move would land on, to set aside first
+(a verb of this build opens the daemon home's `state.db` before the daemon
+starts), each move from its path in the state home to its path in the daemon
+home, and each link to remove. Nothing is moved for the operator. The state
+home's own dirs (the companion's `commands/`, the
 scan's) are not among them, nor `digest/`, which the companion's end-of-day
 sweep writes there too, nor that build's wake drop-boxes, which only the
 daemon reads, in its own home now. `qcr install where` names the state

@@ -287,43 +287,64 @@ function present(path: string): boolean {
   }
 }
 
+/** What a state home may hold of the daemon's, by the name it has there
+ * (the earlier daemon's command channel is `daemon-commands`, as in the
+ * daemon home), in the order the refusal names them. The database goes with
+ * its WAL and shared-memory files: a database moved without its WAL loses
+ * what the WAL holds, and a WAL left beside another database is applied to
+ * it. */
+const EARLIER_DAEMON_FILES = [
+  "state.db",
+  "state.db-wal",
+  "state.db-shm",
+  "status.json",
+  "dryrun",
+  "verdict",
+  "archive",
+  "wt",
+  "commands",
+  "pihome",
+  "clones",
+] as const;
+const STATE_DB_FILES = ["state.db", "state.db-wal", "state.db-shm"] as const;
+
 /**
  * The one line a package-manager install's daemon refuses to start with while
- * the state home holds what an earlier build of it kept there, or null. That
- * build put the daemon's state in the state home itself (`state.db`,
- * `status.json`, `dryrun/`) and its runtime dirs beside it, under the names
- * they keep in the daemon home, and linked `<root>/state` and the
- * `DAEMON_RUNTIME_DIRS` there. The companion and the scan sandbox mount the
- * state home read-write, so the daemon never starts over them, and nothing is
- * moved for the operator: the line names each, where it goes, and each such
- * link to remove (a link is named here, never left to `linkIntoPackage`,
- * whose answer to a link elsewhere is to move what it leads to, here the
- * state home itself). The state home's own dirs (the companion's `commands/`,
- * the scan's) are not among them. Nor are two of that build's: `digest/`,
- * which the companion's end-of-day sweep writes in the state home too, so it
- * cannot tell that a daemon ran there; and the wake drop-boxes, which only
- * the daemon reads, in its own home now, so a wake left queued there is never
- * delivered. Neither holds a credential or a record the daemon trusts, and a
- * build that ran made its state and its pi home besides, which this line
- * names.
+ * the state home holds files of the daemon's, or null. Two earlier builds
+ * left them there. The releases 1.1.0 to 1.7.1 had the operator verbs open
+ * their state.db (and the record-only gate's `dryrun/`) in the state home, so
+ * every such install that ran one meets this on its first boot, though no
+ * daemon ran there. A later build put the daemon's own state in the state
+ * home (`state.db`, `status.json`, `dryrun/`) and its runtime dirs beside it,
+ * under the names they keep in the daemon home, and linked `<root>/state`
+ * and the `DAEMON_RUNTIME_DIRS` there. The line is true of both: it says who
+ * may have left them, never which. The companion and the scan sandbox mount
+ * the state home read-write, so the daemon never starts over them, and
+ * nothing is moved for the operator: the line says each move, from its path
+ * in the state home to its path in the daemon home, and first each path the
+ * daemon home already holds under those names, to set aside (this build's
+ * verbs open the daemon home's state.db before the daemon ever starts; a
+ * move onto it would replace it, and a WAL beside a moved-in database is
+ * applied to it), and each such link to remove (a link is named here, never
+ * left to `linkIntoPackage`, whose answer to a link elsewhere is to move
+ * what it leads to, here the state home itself). The state home's own dirs
+ * (the companion's `commands/`, the scan's) are not among them. Nor are two
+ * of the later build's: `digest/`, which the companion's end-of-day sweep
+ * writes in the state home too, so it cannot tell that a daemon ran there;
+ * and the wake drop-boxes, which only the daemon reads, in its own home now,
+ * so a wake left queued there is never delivered. Neither holds a credential
+ * or a record the daemon trusts, and a build that ran made its state and its
+ * pi home besides, which this line names.
  */
 function earlierLayoutRefusal(
   root: string,
   env: InstallEnv & { readonly QCR_IMAGE_TOOL_UID?: string },
 ): string | null {
   const home = stateHome(env);
-  const at = (name: string): string => join(home, DAEMON_HOME_NAMES[name] ?? name);
-  const kept = [
-    "state.db",
-    "status.json",
-    "dryrun",
-    "verdict",
-    "archive",
-    "wt",
-    "commands",
-    "pihome",
-    "clones",
-  ].filter((name) => present(at(name)));
+  const dh = daemonHome(env);
+  const real = (name: string): string => DAEMON_HOME_NAMES[name] ?? name;
+  const at = (name: string): string => join(home, real(name));
+  const kept = EARLIER_DAEMON_FILES.filter((name) => present(at(name)));
   const linked: Array<[string, string]> = [
     ["state", home],
     ...DAEMON_RUNTIME_DIRS.map((name): [string, string] => [name, at(name)]),
@@ -339,18 +360,38 @@ function earlierLayoutRefusal(
     })
     .map(([link]) => link);
   if (kept.length === 0 && links.length === 0) return null;
-  const named = kept.map((name) => {
-    const real = basename(at(name));
-    return lstatSync(at(name)).isDirectory() ? `${real}/` : real;
+  /** A path as the line spells it: a directory with its trailing slash. */
+  const spelled = (path: string): string => {
+    try {
+      return lstatSync(path).isDirectory() ? `${path}/` : path;
+    } catch {
+      return path;
+    }
+  };
+  const moves = kept.map((name) => {
+    const from = spelled(at(name));
+    return `${from} to ${join(dh, real(name))}${from.endsWith("/") ? "/" : ""}`;
   });
+  // What the daemon home holds already under a name a move lands on: a
+  // database moved in takes its WAL and shared-memory names too.
+  const landing = new Set(
+    kept.flatMap((name) =>
+      (STATE_DB_FILES as readonly string[]).includes(name) ? STATE_DB_FILES : [real(name)],
+    ),
+  );
+  const aside = [...landing].map((name) => join(dh, name)).filter(present).map(spelled);
   const steps = [
-    ...(named.length > 0 ? [`move ${named.join(", ")} from ${home} into ${daemonHome(env)}`] : []),
+    ...(aside.length > 0
+      ? [`first set aside ${aside.join(", ")}, which the daemon home already holds`]
+      : []),
+    ...(moves.length > 0 ? [`move ${moves.join(", ")}`] : []),
     ...(links.length > 0 ? [`remove the links ${links.join(", ")}`] : []),
   ];
   return (
-    `an earlier build of this install kept the daemon's files in the state home ${home}, ` +
-    `which the companion and the scan sandbox mount read-write; this install keeps them in ` +
-    `${daemonHome(env)} — ${steps.join(", and ")}, then start again`
+    `the state home ${home} holds files of the daemon's, which this install keeps in its daemon home ${dh} — ` +
+    `an earlier build left them there (its daemon, or, for state.db and dryrun/, the operator verbs of releases 1.1.0 to 1.7.1), ` +
+    `and the companion and the scan sandbox mount the state home read-write, so the daemon does not start over them: ` +
+    `${steps.join("; ")}; then start again`
   );
 }
 
