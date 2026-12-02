@@ -22,18 +22,21 @@ import { liveTreeRefusal } from "../src/archive/extract.js";
 import { listLiveTree } from "../src/archive/prfiles.js";
 import { cmdInstall } from "../src/cli.js";
 import { INBOX_REL_DIR, companionInboxDir } from "../src/companioninbox.js";
-import { loadConfig } from "../src/config.js";
+import { githubCloneDir, loadConfig } from "../src/config.js";
+import { gitConfigWatchPaths, roundIntegrityOpts } from "../src/execboundary.js";
 import { PiSessionManager } from "../src/sessions.js";
 import { fsDeniedLine } from "../src/fsdenied.js";
 import {
   DAEMON_RUNTIME_DIRS,
   DaemonStateRefusal,
+  baseCloneDir,
   operatorDir,
   operatorReportsDir,
   operatorStateDir,
   placeDaemonState,
   stateHome,
 } from "../src/homes.js";
+import { COMPANION_COMMANDS_DIR } from "../src/install.js";
 
 const tmp = mkdtempSync(join(tmpdir(), "qcr-opstate-"));
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
@@ -120,12 +123,43 @@ describe("operatorDir", () => {
     const global = join(tmp, "prefix", "lib", "node_modules", "@quickchatai", "quickreview");
     const local = join(tmp, "proj", "node_modules", "@quickchatai", "quickreview");
     const checkout = join(tmp, "checkout");
-    expect(DAEMON_RUNTIME_DIRS).toEqual(["verdict", "digest", "archive", "wt"]);
-    for (const name of [...DAEMON_RUNTIME_DIRS, "inject"]) {
-      expect(operatorDir(global, name, env)).toBe(join(stateHome(env), name));
-      expect(operatorDir(local, name, env)).toBe(join(stateHome(env), name));
+    expect(DAEMON_RUNTIME_DIRS).toEqual(["verdict", "digest", "archive", "wt", "commands"]);
+    for (const name of [...DAEMON_RUNTIME_DIRS, "inject", "pihome"]) {
+      const home = name === "commands" ? "daemon-commands" : name;
+      expect(operatorDir(global, name, env)).toBe(join(stateHome(env), home));
+      expect(operatorDir(local, name, env)).toBe(join(stateHome(env), home));
       expect(operatorDir(checkout, name, env)).toBe(join(checkout, name));
       expect(operatorDir("/opt/qcr", name, env)).toBe(join("/opt/qcr", name));
+    }
+  });
+
+  // The state home's own commands/ is the companion's channel: the TUI
+  // forwards every file in it as a command of the companion's tier. The
+  // daemon's channel, which its sessions write, must never be that directory.
+  // MUTATION: drop the commands → daemon-commands name in operatorDir — the
+  // daemon's channel is the companion's, and this fails.
+  it("keeps the daemon's command channel apart from the companion's in the state home", () => {
+    const global = join(tmp, "prefix", "lib", "node_modules", "@quickchatai", "quickreview");
+    expect(operatorDir(global, "commands", env)).not.toBe(
+      join(stateHome(env), COMPANION_COMMANDS_DIR),
+    );
+  });
+});
+
+// The base clone is named after the reviewed repository, so in the state home
+// it sits in a directory of its own: a repository named like one of the state
+// home's dirs (`review`, `docs`, `commands`, …) must not take that dir.
+describe("baseCloneDir", () => {
+  // MUTATION: return join(root, cloneDir) for every kind — the installs below fail.
+  it("is clones/<name> in the state home for a package-manager install, <root>/<name> for a checkout and the image", () => {
+    const global = join(tmp, "prefix", "lib", "node_modules", "@quickchatai", "quickreview");
+    const local = join(tmp, "proj", "node_modules", "@quickchatai", "quickreview");
+    const checkout = join(tmp, "checkout");
+    for (const name of ["widget-app", "review", "commands"]) {
+      expect(baseCloneDir(global, name, env)).toBe(join(stateHome(env), "clones", name));
+      expect(baseCloneDir(local, name, env)).toBe(join(stateHome(env), "clones", name));
+      expect(baseCloneDir(checkout, name, env)).toBe(join(checkout, name));
+      expect(baseCloneDir("/opt/qcr", name, env)).toBe(join("/opt/qcr", name));
     }
   });
 });
@@ -192,9 +226,15 @@ describe("placeDaemonState", () => {
     }
     // Booting again (the links already there) places them the same way.
     expect(placeDaemonState(root, e)).toBe(operatorStateDir(root, e));
-    // The wake drop-boxes are opened by the rule alone: no link, nothing
-    // inside the package.
+    // The wake drop-boxes, the pi home and the base clone are opened by the
+    // rule alone: no link, nothing inside the package.
     expect(existsSync(join(root, "inject"))).toBe(false);
+    expect(existsSync(join(root, "pihome"))).toBe(false);
+    // A session's command file, written relative to its cwd, lands in the
+    // daemon's channel, never in the companion's.
+    writeFileSync(join(root, "commands", "c.json"), "{}");
+    expect(existsSync(join(operatorDir(root, "commands", e), "c.json"))).toBe(true);
+    expect(existsSync(join(stateHome(e), COMPANION_COMMANDS_DIR, "c.json"))).toBe(false);
   });
 
   // MUTATION: replace a real <root>/wt with the link in placeDaemonState —
@@ -332,6 +372,51 @@ describe("the wake drop-boxes are where the rule keeps them", () => {
     expect(new PiSessionManager({ cfg, root: checkout, exec }).injectDir("pr-7")).toBe(
       join(checkout, "inject", "pr-7"),
     );
+  });
+});
+
+// A session's HOME is its pi home, and its git config scope is pinned to that
+// home's `.gitconfig` (layer 1, sessions.ts `sessionGitConfigPins`); its
+// worktrees hang off the base clone. Layer 4 (execboundary.ts
+// `roundIntegrityOpts`) must hash the very files those are: in a
+// package-manager install, where the rule keeps them in the state home, and
+// never by a name the daemon's cwd would resolve.
+describe("the session's pi home and base clone, and the integrity layer that watches them", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+  const cfg = loadConfig(resolve(import.meta.dirname, "fixtures", "config.toml"));
+  const exec = async () => ({ code: 1, stdout: "", stderr: "" });
+
+  // MUTATION: return join(opts.root, "pihome") from PiSessionManager's pi home
+  // again, or join(opts.root, cloneDir) from WorktreeManager's base path, or
+  // join(root, "pihome") / the bare clone name from roundIntegrityOpts — this fails.
+  it("a package-manager install keeps both in the state home, and layer 4 watches them there", () => {
+    const pkg = join(tmp, "phb", "lib", "node_modules", "@quickchatai", "quickreview");
+    const home = join(tmp, "phb", "state-home");
+    vi.stubEnv("QCR_STATE_HOME", home);
+    const sessions = new PiSessionManager({ cfg, root: pkg, exec });
+    const sessionEnv = sessions.buildEnv("pr-7", {}, {});
+    expect(sessionEnv.HOME).toBe(join(home, "pihome"));
+    expect(sessionEnv.GIT_CONFIG_GLOBAL).toBe(join(home, "pihome", ".gitconfig"));
+    expect(sessions.worktrees.basePath).toBe(join(home, "clones", githubCloneDir(cfg.github)));
+    const watched = roundIntegrityOpts(githubCloneDir(cfg.github), pkg, "wt/pr-7");
+    expect(watched.clonePath).toBe(sessions.worktrees.basePath);
+    expect(watched.piHome).toBe(sessionEnv.HOME);
+    const paths = gitConfigWatchPaths(watched);
+    expect(paths).toContain(sessionEnv.GIT_CONFIG_GLOBAL);
+    expect(paths).toContain(join(sessions.worktrees.basePath, ".git", "config"));
+  });
+
+  it("a checkout keeps both under its root, and layer 4 watches them by their full paths", () => {
+    const checkout = join(tmp, "checkout");
+    const sessions = new PiSessionManager({ cfg, root: checkout, exec });
+    const sessionEnv = sessions.buildEnv("pr-7", {}, {});
+    expect(sessionEnv.HOME).toBe(join(checkout, "pihome"));
+    expect(sessions.worktrees.basePath).toBe(join(checkout, githubCloneDir(cfg.github)));
+    const watched = roundIntegrityOpts(githubCloneDir(cfg.github), checkout, "wt/pr-7");
+    expect(watched.clonePath).toBe(sessions.worktrees.basePath);
+    expect(watched.piHome).toBe(sessionEnv.HOME);
   });
 });
 

@@ -222,15 +222,29 @@ state database.
 
 The daemon's other runtime dirs follow the same rule (`operatorDir`): the
 verdict drop-box `verdict/`, the end-of-day digests `digest/`, the closed-PR
-archive `archive/`, the PR worktrees `wt/` and the wake drop-boxes `inject/`
-are `<root>/<name>` in a checkout and the image, and `<name>` in the state
-home for a package-manager install. The first four are addressed as
-`<root>/<name>` by the sessions or the daemon's modules, so the daemon links
-each to its dir at boot, as it links `state/`, and refuses to start the same
-way when one is already a directory inside the package. The wake drop-boxes
-get no link: the modules that build one (a session's, the companion inbox)
-open it by the rule. The operator verbs that read them (`qcr archive`,
-`qcr checklist`, `qcr compare`) open them by the rule too, link or no link.
+archive `archive/`, the PR worktrees `wt/`, the command channel `commands/`,
+the wake drop-boxes `inject/` and the sessions' pi home `pihome/` are
+`<root>/<name>` in a checkout and the image, and `<name>` in the state home
+for a package-manager install, but for the command channel, which is
+`daemon-commands/` there: the state home's own `commands/` is the
+companion's channel, which the TUI forwards at the companion's tier. The
+first five are addressed as `<root>/<name>` by the sessions or the daemon's
+modules, so the daemon links each to its dir at boot, as it links `state/`,
+and refuses to start the same way when one is already a directory inside the
+package. The wake drop-boxes and the pi home get no link: the modules that
+build a drop-box (a session's, the companion inbox) open it by the rule, and
+a session's HOME is the pi home's full path. The operator verbs that read
+them (`qcr archive`, `qcr checklist`, `qcr compare`, `qcr drain --local`)
+open them by the rule too, link or no link.
+
+The base clone of the reviewed repository is `<root>/<clone>` in a checkout
+and the image, and `clones/<clone>` in the state home for a package-manager
+install (`baseCloneDir`): in a directory of its own there, because it is
+named after the repository, and a repository named like one of the state
+home's dirs must not take it. No session addresses it by a relative path (a
+worktree's `.git` names it in full), so it gets no link; the round-integrity
+check watches its git config, and the pi home's `.gitconfig`, where the
+sessions use them (docs/exec-boundary.md, layer 4).
 
 ## Secrets layout
 

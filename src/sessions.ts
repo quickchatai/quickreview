@@ -222,7 +222,12 @@ export interface PiSessionManagerOptions {
   worktrees?: WorktreeManager;
   /** The pi to start. Omitted: the pinned pi's own CLI (src/picli.ts). */
   piBin?: string;
-  /** HOME for the pi process — the container's pihome volume. */
+  /** HOME for the pi process. Omitted: `pihome` by the rule (src/homes.ts
+   * `operatorDir`) — the container's pihome volume at `<root>/pihome`, and
+   * the state home's `pihome/` for a package-manager install, never inside
+   * the package. The config-scope pin (`sessionGitConfigPins`) names its
+   * `.gitconfig`, which the round-integrity check watches at the same path
+   * (src/execboundary.ts `roundIntegrityOpts`). */
   piHome?: string;
   /** The PR's raw-notes tier: an OpenViking session created when the
    * PR's pi session is born and deleted when the PR closes. Absent ⇒ no raw
@@ -269,7 +274,7 @@ export class PiSessionManager {
         run: opts.exec,
       });
     this.piBin = opts.piBin ?? piCliPath();
-    this.piHome = opts.piHome ?? join(opts.root, "pihome");
+    this.piHome = opts.piHome ?? operatorDir(opts.root, "pihome");
     this.now = opts.now ?? (() => new Date());
     this.commandStore = opts.commandStore;
     this.configPath = opts.configPath;

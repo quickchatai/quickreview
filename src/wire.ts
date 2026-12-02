@@ -482,7 +482,7 @@ export async function startSlack(opts: SlackWiringOptions): Promise<SlackRuntime
 
   const slackReply = makeSlackReply({ cfg, store, api: transport, now, log: (line) => log(line) });
   const commands = new CommandWatcher({
-    dir: join(root, "commands", "slack"),
+    dir: join(operatorDir(root, "commands"), "slack"),
     scope: "slack",
     tier: { dir: "slack", currentOrigin: () => origins.latest() },
     deps: { ...opts.commandDeps, slackReply },
@@ -585,7 +585,7 @@ export function buildLocalCommandWatcher(opts: {
 }): CommandWatcher {
   const { slack } = opts;
   return new CommandWatcher({
-    dir: join(opts.root, "commands"),
+    dir: operatorDir(opts.root, "commands"),
     ...localSlackBelt(slack, opts.deps),
     store: opts.store,
     log: opts.log,
@@ -614,7 +614,7 @@ export function buildOperatorCommandWatcher(opts: {
 }): CommandWatcher {
   const { slack } = opts;
   return new CommandWatcher({
-    dir: join(opts.root, "commands", "operator"),
+    dir: join(operatorDir(opts.root, "commands"), "operator"),
     operator: processOperatorSeal(),
     ...localSlackBelt(slack, opts.deps),
     store: opts.store,

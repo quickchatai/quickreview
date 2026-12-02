@@ -141,30 +141,68 @@ function packageInstall(
  * The app root's other runtime dirs, beside `state/`, that the daemon's
  * modules and its sessions address as `<root>/<name>`: the verdict drop-box
  * and the end-of-day digests (sessions write them relative to their cwd, the
- * app root), the closed-PR archive, and the PR worktrees (a round order names
- * `wt/pr-<n>` relative to it). `placeDaemonState` links each. The wake
- * drop-boxes are not among them: no session addresses them by a relative
- * path, and the modules that build one open it by the rule (`operatorDir`).
+ * app root), the closed-PR archive, the PR worktrees (a round order names
+ * `wt/pr-<n>` relative to it), and the command channel (sessions write
+ * `commands/<file>` and read `commands/results/` relative to it).
+ * `placeDaemonState` links each. The wake drop-boxes, the sessions' pi home
+ * and the base clone are not among them: no session addresses them by a
+ * relative path (a session's HOME is the pi home's full path, and a
+ * worktree's `.git` names the clone's), and the modules that build them open
+ * them by the rule (`operatorDir`, `baseCloneDir`).
  */
-export const DAEMON_RUNTIME_DIRS = ["verdict", "digest", "archive", "wt"] as const;
+export const DAEMON_RUNTIME_DIRS = ["verdict", "digest", "archive", "wt", "commands"] as const;
+
+/**
+ * A runtime dir's name in the state home, where its name under the root is
+ * already taken there. The state home's own `commands/` is the companion's
+ * channel (src/install.ts `COMPANION_COMMANDS_DIR`), every file of which the
+ * TUI forwards as a command of the companion's tier, so the daemon's command
+ * channel, which its sessions write, is `daemon-commands/` there. No write
+ * boundary matches the command channel by its name.
+ */
+const STATE_HOME_NAMES: Readonly<Record<string, string>> = { commands: "daemon-commands" };
 
 /**
  * Where one of the daemon's top-level runtime dirs lives, by the rule that
  * places its state (`operatorStateDir`): `<root>/<name>` for a checkout and
  * the image; `<name>` in the state home for a package-manager install, never
  * inside the package, which an update replaces with everything in it. Each
- * keeps its name, so a write boundary that matches a dir by its name (the
- * wake drop-boxes, bash-guard `isDeliverySurface`) matches its real path too.
- * A daemon run from such an install reaches the `DAEMON_RUNTIME_DIRS` through
- * the links `placeDaemonState` makes as well; every other reader opens them
- * here.
+ * keeps its name there (but `commands`, `STATE_HOME_NAMES`), so a write
+ * boundary that matches a dir by its name (the wake drop-boxes, bash-guard
+ * `isDeliverySurface`) matches its real path too. A daemon run from such an
+ * install reaches the `DAEMON_RUNTIME_DIRS` through the links
+ * `placeDaemonState` makes as well; every other reader opens them here, and
+ * the sessions' pi home (`pihome`) is only ever opened here.
  */
 export function operatorDir(
   root: string,
   name: string,
   env: InstallEnv & { readonly QCR_IMAGE_TOOL_UID?: string } = process.env,
 ): string {
-  return packageInstall(root, env) ? join(stateHome(env), name) : join(root, name);
+  return packageInstall(root, env)
+    ? join(stateHome(env), STATE_HOME_NAMES[name] ?? name)
+    : join(root, name);
+}
+
+/**
+ * Where the daemon's base clone of the reviewed repository lives, by the same
+ * rule: `<root>/<cloneDir>` for a checkout and the image (the compose file
+ * mounts it there), and `clones/<cloneDir>` in the state home for a
+ * package-manager install, never inside the package. In a directory of its
+ * own there, because the clone is named after the repository: one named like
+ * a dir the state home already holds (`review`, `docs`, `commands`, …) would
+ * otherwise take that dir. The worktree manager clones here, and the
+ * round-integrity check (src/execboundary.ts `roundIntegrityOpts`) watches the
+ * git config it reads here.
+ */
+export function baseCloneDir(
+  root: string,
+  cloneDir: string,
+  env: InstallEnv & { readonly QCR_IMAGE_TOOL_UID?: string } = process.env,
+): string {
+  return packageInstall(root, env)
+    ? join(stateHome(env), "clones", cloneDir)
+    : join(root, cloneDir);
 }
 
 const errCode = (e: unknown): string =>
@@ -175,9 +213,9 @@ const errCode = (e: unknown): string =>
  * and its runtime dirs where theirs do (`operatorDir`), and return the state
  * directory. A checkout and the image keep `<root>/state` and the rest,
  * untouched here. A package-manager install keeps them in the state home;
- * but its sessions write `state/…`, `verdict/…` and `digest/…` and read
- * `wt/…` relative to their cwd, the app root (the frozen prompts name those
- * paths), and the daemon's own modules address each as `<root>/<name>` too,
+ * but its sessions write `state/…`, `verdict/…`, `digest/…` and `commands/…`
+ * and read `wt/…` relative to their cwd, the app root (the frozen prompts name
+ * those paths), and the daemon's own modules address each as `<root>/<name>` too,
  * so each `<root>/<name>` is made a link to its dir in the state home: one
  * directory under both names. An update replaces the package directory and
  * the links with it, never what they lead to; the next boot links them

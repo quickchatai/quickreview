@@ -18,6 +18,7 @@ import type { ExecFn, ExecResult } from "./tmux.js";
 import { nodeExec, runOrThrow } from "./tmux.js";
 import { parseHunkHeader } from "@quickchatai/pi-quickreview/src/hunkheader.js";
 import { repoCloneDirName } from "./clonedir.js";
+import { baseCloneDir } from "./homes.js";
 import {
   fetchMissingCommits,
   gitHasCommit,
@@ -48,7 +49,8 @@ export {
 } from "@quickchatai/pi-quickreview/src/prdelta.js";
 
 export interface WorktreeManagerOptions {
-  /** Sandbox root — the clone lives at <root>/<cloneDir>, worktrees at <root>/wt. */
+  /** Sandbox root — worktrees at <root>/wt; the clone at <root>/<cloneDir>,
+   * or where a package-manager install keeps it (src/homes.ts `baseCloneDir`). */
   root: string;
   /** "owner/name" (config.github.repo) or a full clone URL. */
   repo: string;
@@ -447,7 +449,9 @@ export class WorktreeManager {
 
   constructor(opts: WorktreeManagerOptions) {
     this.root = opts.root;
-    this.basePath = join(opts.root, opts.cloneDir ?? repoCloneDirName(opts.repo));
+    // Never inside a package-manager install's package, which an update
+    // replaces: the state home keeps it (src/homes.ts `baseCloneDir`).
+    this.basePath = baseCloneDir(opts.root, opts.cloneDir ?? repoCloneDirName(opts.repo));
     this.wtRoot = join(opts.root, "wt");
     this.cloneUrl = opts.cloneUrl ?? cloneUrlFor(opts.repo);
     // Every fetch and clone the manager runs, however it reaches `run` (the
@@ -509,6 +513,8 @@ export class WorktreeManager {
 
   private async cloneBase(): Promise<string> {
     mkdirSync(this.root, { recursive: true });
+    // the clone's parent: the root, or a package-manager install's clones/
+    mkdirSync(dirname(this.basePath), { recursive: true });
     // What the destination held before this clone (a mounted clone directory
     // is there, empty, before the first clone): none of it is this clone's
     // to remove. `null`: there was no destination at all.

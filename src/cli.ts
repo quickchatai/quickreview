@@ -68,6 +68,7 @@ import {
   profileMigrateReport,
   profileSearchDirs,
   migrateSecrets,
+  operatorDir,
   operatorStateDir,
   repointComposeConfig,
   repointComposeSecrets,
@@ -1347,10 +1348,11 @@ export async function runDrain(on: boolean, deps: DrainRunDeps, hold = false): P
 
 /** `--local`: same command file, written straight into this machine's
  * sandbox commands/operator/ dir as the current user (in-container use; no
- * ssh). Fire-and-forget — the
+ * ssh), where the daemon serves it (src/homes.ts `operatorDir`: a
+ * package-manager install's is in the state home). Fire-and-forget — the
  * local watcher's result lands in commands/results/. */
 function runDrainLocal(on: boolean, hold: boolean): number {
-  const dir = join(sandboxRoot(), "commands", "operator");
+  const dir = join(operatorDir(sandboxRoot(), "commands"), "operator");
   mkdirSync(dir, { recursive: true });
   const name = `${new Date().toISOString().replace(/[:.]/g, "-")}-cli-drain-${randomUUID()}.json`;
   writeFileSync(join(dir, `.${name}.tmp`), drainPayload(on, hold));

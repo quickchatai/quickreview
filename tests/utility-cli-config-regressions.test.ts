@@ -53,6 +53,23 @@ it("refuses trailing companion arguments before loading credentials or picking a
   vi.stubEnv("QCR_CONFIG", join(temporary(), "missing.toml"));
   await expect(main(["companion", "down", "--typo"])).rejects.toThrow(/usage: qcr companion/);
 });
+// A package-manager install keeps the daemon's command channel in the state
+// home (src/homes.ts operatorDir), never inside the package: an update would
+// drop it, and a real <root>/commands there makes the daemon refuse to boot.
+// MUTATION: write runDrainLocal's file under join(sandboxRoot(), "commands",
+// "operator") again — this fails.
+it("a local drain in a package-manager install lands in the daemon's channel in the state home", async () => {
+  const tmp = temporary();
+  const pkg = join(tmp, "prefix", "lib", "node_modules", "@quickchatai", "quickreview");
+  const home = join(tmp, "state-home");
+  vi.stubEnv("QCR_STATE_HOME", home);
+  vi.spyOn(configModule, "sandboxRoot").mockReturnValue(pkg);
+  vi.spyOn(console, "log").mockImplementation(() => {});
+  await main(["drain", "on", "--local"]);
+  const dir = join(home, "daemon-commands", "operator");
+  expect(readdirSync(dir).filter((name) => name.endsWith(".json"))).toHaveLength(1);
+  expect(existsSync(join(pkg, "commands"))).toBe(false);
+});
 it("same-millisecond local drain commands retain distinct durable files", async () => {
   const root = temporary();
   vi.spyOn(configModule, "sandboxRoot").mockReturnValue(root);
