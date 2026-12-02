@@ -18,6 +18,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   JournalError,
+  lockOwnerAlive,
   newestSnapshotQueuedAt,
   PostingJournal,
   payloadHash,
@@ -543,6 +544,75 @@ describe("the posting lock", () => {
     await expect(journal.locked(PR, ROUND, KEY, async () => 1)).rejects.toThrow(
       /another posting attempt owns/,
     );
+  });
+
+  // Where procfs cannot be read (a host with no /proc) every owner record is
+  // pid-only and procfs says nothing about any pid: a quiet lock is taken
+  // over only once signal 0 says its pid is gone.
+  // MUTATION: treat an unreadable procfs as a dead owner again
+  // (`live !== undefined` for a pid-only record) — the live owner's quiet
+  // lock is taken and this fails.
+  it("without procfs, reclaims a quiet lock only once its owner's pid is gone", async () => {
+    const asked: number[] = [];
+    const errno = (code: string) => Object.assign(new Error(`kill: ${code}`), { code });
+    const noProc = new PostingJournal({
+      dir: tsDir,
+      repo: REPO,
+      ownerProbe: {
+        record: () => undefined,
+        signal: (pid) => {
+          asked.push(pid);
+          if (pid === 4242) throw errno("ESRCH");
+          if (pid === 4343) throw errno("EPERM"); // another user's live process
+        },
+      },
+    });
+    const lock = join(tsDir, `${receiptName}.lock`);
+    mkdirSync(lock, { recursive: true });
+    const old = new Date(Date.now() - 3_600_000);
+    const ownedBy = (record: string): void => {
+      writeFileSync(join(lock, "pid"), record);
+      utimesSync(lock, old, old);
+    };
+    for (const live of ["777", "4343", `777 12345 ${"a".repeat(36)}`]) {
+      ownedBy(live);
+      await expect(
+        noProc.locked(PR, ROUND, KEY, async () => 1),
+        live,
+      ).rejects.toThrow(/another posting attempt owns/);
+    }
+    expect(asked).toEqual([777, 4343, 777]);
+    ownedBy("4242");
+    expect(await noProc.locked(PR, ROUND, KEY, async () => "taken")).toBe("taken");
+    expect(existsSync(lock)).toBe(false);
+  });
+
+  // The one owner rule both the journal's and the outbox's lock reclaim read.
+  // MUTATION: return `live === recorded` for a full record whether or not
+  // procfs could read it — the full record without procfs reads dead and
+  // this fails.
+  it("lockOwnerAlive: dead only once established, never for want of procfs", () => {
+    const boot = "b".repeat(36);
+    const probe = (procfs: Record<number, string>, gone: number[]) => ({
+      record: (pid: number) => procfs[pid],
+      signal: (pid: number) => {
+        if (gone.includes(pid))
+          throw Object.assign(new Error("kill: ESRCH"), { code: "ESRCH" as const });
+      },
+    });
+    // procfs readable: the full record decides, a reused pid is dead
+    const proc = probe({ 10: `10 500 ${boot}` }, []);
+    expect(lockOwnerAlive(`10 500 ${boot}`, proc)).toBe(true);
+    expect(lockOwnerAlive(`10 499 ${boot}`, proc)).toBe(false);
+    // no procfs: signal 0 decides, for a full record and a pid-only one
+    const none = probe({}, [11]);
+    expect(lockOwnerAlive(`10 500 ${boot}`, none)).toBe(true);
+    expect(lockOwnerAlive("10", none)).toBe(true);
+    expect(lockOwnerAlive(`11 500 ${boot}`, none)).toBe(false);
+    expect(lockOwnerAlive("11", none)).toBe(false);
+    // no usable pid names no owner
+    expect(lockOwnerAlive("", none)).toBe(false);
+    expect(lockOwnerAlive("garbage", none)).toBe(false);
   });
 
   it("is released when the attempt throws", async () => {

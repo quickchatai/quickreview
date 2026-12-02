@@ -109,6 +109,55 @@ export interface PostingDeliveryAdapter {
   >;
 }
 
+/** `<pid> <start time> <boot id>`, the owner record a posting lock holds
+ * (the journal's and the outbox's alike): a reused pid after a container
+ * restart is not mistaken for the owner. Undefined where procfs cannot be
+ * read for `pid`. */
+export function ownerRecord(pid: number): string | undefined {
+  try {
+    const start = readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]!.split(" ")[19];
+    const boot = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+    return `${pid} ${start} ${boot}`;
+  } catch {
+    return undefined;
+  }
+}
+
+/** How a lock's owner is asked whether it lives: its owner record from
+ * procfs (undefined where procfs cannot be read for it), and signal 0 to its
+ * pid (throws ESRCH when there is no such process). */
+export interface OwnerProbe {
+  record(pid: number): string | undefined;
+  signal(pid: number): void;
+}
+
+export const PROC_PROBE: OwnerProbe = {
+  record: ownerRecord,
+  signal: (pid) => void process.kill(pid, 0),
+};
+
+/** Does the owner a lock's `pid` file records still live? False only once
+ * its death is established: a full record (`<pid> <start> <boot>`) whose
+ * pid procfs shows as another process (a reused pid), or a pid signal 0
+ * answers ESRCH. A pid-only record, or a full one procfs cannot read (a host
+ * with no /proc), is asked by signal 0 and never assumed dead; any other
+ * answer (EPERM: someone's live process) is a live owner. A record with no
+ * usable pid names no owner. */
+export function lockOwnerAlive(recorded: string, probe: OwnerProbe = PROC_PROBE): boolean {
+  const pid = Number(recorded.split(" ")[0]);
+  if (recorded === "" || !Number.isInteger(pid) || pid <= 0) return false;
+  if (recorded.includes(" ")) {
+    const live = probe.record(pid);
+    if (live !== undefined) return live === recorded;
+  }
+  try {
+    probe.signal(pid);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
 // Same fsync + rename protocol as the posting journal. File and directory sync
 // are both required: a saved retry schedule must outlive a container restart.
 export function writePostingFile(path: string, value: unknown): void {
@@ -896,14 +945,8 @@ export class PostingOutbox {
       rmSync(lock, { recursive: true, force: true });
     }
   }
-  private owner(pid: number): string | undefined {
-    try {
-      return `${pid} ${readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]!.split(" ")[19]} ${readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim()}`;
-    } catch {
-      return undefined;
-    }
-  }
   private acquire(lock: string): boolean {
+    const mine = ownerRecord(process.pid) ?? String(process.pid);
     try {
       mkdirSync(lock);
     } catch {
@@ -920,15 +963,16 @@ export class PostingOutbox {
           const recorded = existsSync(join(reclaim, "pid"))
             ? readFileSync(join(reclaim, "pid"), "utf8").trim()
             : "";
-          const pid = Number(recorded.split(" ")[0]);
-          if (recorded && (!recorded.includes(" ") || this.owner(pid) === recorded)) return false;
+          // A pid-only reclaimer is never taken over; a full record only
+          // once its owner's death is established (lockOwnerAlive).
+          if (recorded && (!recorded.includes(" ") || lockOwnerAlive(recorded))) return false;
           rmSync(reclaim, { recursive: true });
           mkdirSync(reclaim);
         } catch {
           return false;
         }
       }
-      writeFileSync(join(reclaim, "pid"), this.owner(process.pid) ?? String(process.pid));
+      writeFileSync(join(reclaim, "pid"), mine);
       try {
         const age = this.now().getTime() - statSync(lock).mtimeMs;
         const recorded = existsSync(join(lock, "pid"))
@@ -940,28 +984,12 @@ export class PostingOutbox {
           if (age < 600_000) return false;
           rmSync(lock, { recursive: true });
           mkdirSync(lock);
-          writeFileSync(join(lock, "pid"), this.owner(process.pid) ?? String(process.pid));
+          writeFileSync(join(lock, "pid"), mine);
           return true;
         }
         const pid = Number(recorded.split(" ")[0]);
         if (!Number.isInteger(pid) || pid <= 0 || age < QUIET_WINDOW_MS) return false;
-        const liveOwner = this.owner(pid);
-        if (recorded.includes(" ") && liveOwner === recorded) return false;
-        if (!recorded.includes(" ")) {
-          try {
-            process.kill(pid, 0);
-            return false;
-          } catch (e) {
-            if ((e as NodeJS.ErrnoException).code !== "ESRCH") return false;
-          }
-        } else if (!liveOwner) {
-          try {
-            process.kill(pid, 0);
-            return false;
-          } catch (e) {
-            if ((e as NodeJS.ErrnoException).code !== "ESRCH") return false;
-          }
-        }
+        if (lockOwnerAlive(recorded)) return false;
         rmSync(lock, { recursive: true });
         mkdirSync(lock);
       } catch {
@@ -970,7 +998,7 @@ export class PostingOutbox {
         rmSync(reclaim, { recursive: true, force: true });
       }
     }
-    writeFileSync(join(lock, "pid"), this.owner(process.pid) ?? String(process.pid));
+    writeFileSync(join(lock, "pid"), mine);
     return true;
   }
   private async deliver(path: string, j: PostingJob): Promise<void> {

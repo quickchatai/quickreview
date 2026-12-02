@@ -30,8 +30,12 @@ import {
 import { basename, dirname, join } from "node:path";
 import {
   jobPath as postingJobPath,
+  lockOwnerAlive,
+  ownerRecord,
+  PROC_PROBE,
   readPostingJob,
   writePostingFile,
+  type OwnerProbe,
   type PostingJob,
 } from "./posting-outbox.js";
 import {
@@ -81,17 +85,9 @@ export type JobPayload = PostingJob["payload"];
 export const payloadHash = (payload: unknown): string =>
   createHash("sha256").update(JSON.stringify(payload)).digest("hex");
 
-/** `<pid> <start time> <boot id>`, the owner record the journal
- * writes: a reused pid after a container restart is not mistaken for the owner. */
-export function ownerRecord(pid: number): string | undefined {
-  try {
-    const start = readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]!.split(" ")[19];
-    const boot = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
-    return `${pid} ${start} ${boot}`;
-  } catch {
-    return undefined;
-  }
-}
+// The lock's owner record and the one rule for whether its owner lives are
+// the outbox's too, which reclaims the same locks.
+export { lockOwnerAlive, ownerRecord, type OwnerProbe };
 
 function readObject(path: string, what: string): Record<string, unknown> | undefined {
   let text: string;
@@ -154,12 +150,16 @@ export interface JournalOptions {
    * is NOT the withheld-approval shape (posting-receipt.ts). */
   personMode?: boolean;
   now?: () => Date;
+  /** How a lock's owner is probed; procfs and signal 0 by default. */
+  ownerProbe?: OwnerProbe;
 }
 
 export class PostingJournal {
   private readonly now: () => Date;
+  private readonly probe: OwnerProbe;
   constructor(private readonly o: JournalOptions) {
     this.now = o.now ?? (() => new Date());
+    this.probe = o.ownerProbe ?? PROC_PROBE;
   }
 
   receiptPath(pr: number, round: number): string {
@@ -193,7 +193,7 @@ export class PostingJournal {
   }
 
   private acquire(lock: string): boolean {
-    const mine = ownerRecord(process.pid) ?? String(process.pid);
+    const mine = this.probe.record(process.pid) ?? String(process.pid);
     try {
       mkdirSync(lock);
       writeFileSync(join(lock, "pid"), mine);
@@ -221,13 +221,9 @@ export class PostingJournal {
       const recorded = existsSync(join(lock, "pid"))
         ? readFileSync(join(lock, "pid"), "utf8").trim()
         : "";
-      const pid = Number(recorded.split(" ")[0]);
       const age = this.now().getTime() - statSync(lock).mtimeMs;
       if (age < LOCK_QUIET_MS) return false;
-      if (recorded !== "" && Number.isInteger(pid) && pid > 0) {
-        const live = ownerRecord(pid);
-        if (recorded.includes(" ") ? live === recorded : live !== undefined) return false;
-      }
+      if (lockOwnerAlive(recorded, this.probe)) return false;
       rmSync(lock, { recursive: true });
       mkdirSync(lock);
       writeFileSync(join(lock, "pid"), mine);
