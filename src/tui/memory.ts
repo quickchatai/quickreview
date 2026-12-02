@@ -10,7 +10,7 @@
 // invent a transport: it speaks plain HTTP to the loopback listener of the
 // companion memory forward (`scripts/companion-memory-forward.mjs` — run by
 // the TUI itself, or by the systemd --user unit when one is installed, which
-// the TUI then adopts; `docs/companion-memory-access.md`).
+// the TUI then adopts; docs/architecture/memory.md, "The memory forward").
 // That process binds both the `qcr-memory` bridge gateway (for the companion
 // container) and `127.0.0.1` (for anything on the PC — us), and relays each
 // connection over ssh into `docker exec … node` inside the quickreview
@@ -537,7 +537,7 @@ export class TuiMemoryStore implements HealthyMemoryStore {
   /** A gap, as a sentence that tells the operator what to do about it. */
   private describe(user: MemoryUser, gap: OvGap): string {
     if (gap.code === "no_key") {
-      return `no ${USER_KEY_ENV[user][0]} in ${this.keysFile} (see docs/companion-memory-access.md)`;
+      return `no ${USER_KEY_ENV[user][0]} in ${this.keysFile} (see docs/architecture/memory.md, "Keys and confinement")`;
     }
     if (gap.code === "transport" || gap.status === 0) {
       // The TUI runs its own forward, so the first thing to look at

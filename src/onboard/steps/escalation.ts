@@ -26,7 +26,7 @@ import type { TransportOptions } from "./transport.js";
 // re-running the step never destroys rules it did not author (it rewrites only
 // the `onboarding:<login>` family).
 import { readFileSync } from "node:fs";
-import { parse as parseToml } from "smol-toml";
+import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
 import type { CheckResult, OnboardingStep, StepContext, StepReport } from "../engine.js";
 import {
   ESCALATION_DEFAULTS,
@@ -34,6 +34,7 @@ import {
   ESCALATION_SEVERITY_FLOORS as SEVERITIES,
   parseConfig,
 } from "../../config.js";
+import { linesInMultilineValue } from "../toml.js";
 import { interviewConfigPath, writeAtomic } from "./compose.js";
 
 export const ESCALATION_STEP_ID = "escalation";
@@ -140,17 +141,30 @@ function isRuleHeader(line: string): boolean {
   }
 }
 
+/** Each line of `toml` with its offset, leaving out the lines inside a
+ * multi-line value (a string, an array): their text is value content, never a
+ * table header. */
+function codeLines(toml: string): Array<{ line: string; offset: number }> {
+  const lines = toml.split("\n");
+  const inValue = linesInMultilineValue(lines);
+  const out: Array<{ line: string; offset: number }> = [];
+  let offset = 0;
+  lines.forEach((line, n) => {
+    if (!inValue[n]) out.push({ line, offset });
+    offset += line.length + 1;
+  });
+  return out;
+}
+
 /** The shared block boundaries used by removal and foreign-rule preservation. */
 function ruleBlocks(toml: string): Array<{ start: number; end: number; text: string }> {
   const blocks: Array<{ start: number; end: number; text: string }> = [];
   let start: number | null = null;
-  let offset = 0;
-  for (const line of toml.split("\n")) {
+  for (const { line, offset } of codeLines(toml)) {
     if (/^[ \t]*\[/.test(line)) {
       if (start !== null) blocks.push({ start, end: offset, text: toml.slice(start, offset) });
       start = isRuleHeader(line) ? offset : null;
     }
-    offset += line.length + 1;
   }
   if (start !== null) blocks.push({ start, end: toml.length, text: toml.slice(start) });
   return blocks;
@@ -165,8 +179,7 @@ function withoutRuleBlocks(toml: string): string {
 /** The `[escalation]` table header, found through TOML's own quoted-key grammar
  * (`["escalation"]` and `['escalation']` name the same table). */
 function escalationHeader(toml: string): { index: number; 0: string } | null {
-  let offset = 0;
-  for (const line of toml.split("\n")) {
+  for (const { line, offset } of codeLines(toml)) {
     const length = line.length + 1;
     if (/^[ \t]*\[(?!\[)/.test(line)) {
       try {
@@ -180,7 +193,6 @@ function escalationHeader(toml: string): { index: number; 0: string } | null {
         // not a header this grammar accepts
       }
     }
-    offset += length;
   }
   return null;
 }
@@ -201,18 +213,19 @@ export function patchEscalationSection(original: string, body: string): string {
   const header = escalationHeader(toml);
   // TOML allows whitespace before a header, inside its brackets and a comment
   // after it — every spelling of the next table ends the section, or the
-  // rewrite would swallow it.
-  const tableRe = /^[ \t]*\[\[?[^\n\]]+\]\]?[^\n]*$/gm;
+  // rewrite would swallow it. A line inside a multi-line string is no header.
+  const tableRe = /^[ \t]*\[\[?[^\n\]]+\]\]?/;
+  const lines = codeLines(toml);
   if (header?.index === undefined) {
     // No table yet: put it before [slack] if that exists, else at the end.
-    const slack = /^\[slack\]/m.exec(toml);
-    if (slack?.index !== undefined)
-      return `${toml.slice(0, slack.index)}${body}\n${toml.slice(slack.index)}`;
+    const slack = lines.find(({ line }) => /^\[slack\]/.test(line));
+    if (slack !== undefined)
+      return `${toml.slice(0, slack.offset)}${body}\n${toml.slice(slack.offset)}`;
     return `${toml.replace(/\n*$/, "\n")}\n${body}`;
   }
-  tableRe.lastIndex = header.index + header[0].length;
-  const next = tableRe.exec(toml);
-  const end = next ? next.index : toml.length;
+  const after = header.index + header[0].length;
+  const next = lines.find(({ line, offset }) => offset >= after && tableRe.test(line));
+  const end = next ? next.offset : toml.length;
   return `${toml.slice(0, header.index)}${body}${toml.slice(end)}`;
 }
 
@@ -235,9 +248,33 @@ function ruleField(block: string, field: "name" | "to"): unknown {
  * rendered back verbatim (its header line included, comment and all) — so a
  * re-run never eats a hand-written rule. */
 export function foreignRuleBlocks(toml: string): string[] {
-  return ruleBlocks(toml).flatMap(({ text }) => {
+  const blocks = ruleBlocks(toml);
+  if (blocks.length === 0) return inlineForeignRules(toml);
+  return blocks.flatMap(({ text }) => {
     const name = ruleField(text, "name");
     return typeof name === "string" && isInterviewRule(name) ? [] : [text.replace(/\n*$/, "\n")];
+  });
+}
+
+/** The rules of an inline array (`rules = [{ … }]` inside `[escalation]`) that
+ * this step does NOT own, each rendered as a `[[escalation.rules]]` block. TOML
+ * forbids appending blocks to an inline array, so a document holds one form
+ * or the other; the rewrite replaces the table that held the array, and the
+ * section it writes carries these blocks. */
+function inlineForeignRules(toml: string): string[] {
+  let rules: unknown;
+  try {
+    rules = (parseToml(toml) as { escalation?: { rules?: unknown } }).escalation?.rules;
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(rules)) return [];
+  return rules.flatMap((rule: unknown) => {
+    if (typeof rule !== "object" || rule === null || Array.isArray(rule)) return [];
+    const name = (rule as Record<string, unknown>).name;
+    return typeof name === "string" && isInterviewRule(name)
+      ? []
+      : [stringifyToml({ escalation: { rules: [rule] } })];
   });
 }
 

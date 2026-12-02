@@ -2,7 +2,14 @@
 // the config fill's writer (configfill.ts) over the template or the
 // install's config, never touching dry_run.
 import { parse } from "smol-toml";
-import { assertNoDryRunEdit, changedEdits, patchToml, tomlString } from "./configfill.js";
+import {
+  TomlPatchError,
+  assertEditsLanded,
+  assertNoDryRunEdit,
+  changedEdits,
+  patchToml,
+  tomlString,
+} from "./configfill.js";
 
 const message = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
@@ -61,21 +68,17 @@ export function renderRepoConfig(
   ];
   assertNoDryRunEdit(wanted);
   const edits = changedEdits(source, wanted);
-  const text = edits.length > 0 ? patchToml(source, edits) : source;
-  let after: Record<string, unknown>;
+  let text: string;
   try {
-    after = parse(text);
+    text = edits.length > 0 ? patchToml(source, edits) : source;
+    // Every value the pick wants, the unchanged ones too, is read back where
+    // the daemon reads it: patchToml checks only what it edited.
+    assertEditsLanded(text, wanted);
   } catch (err) {
-    return {
-      ok: false,
-      why: `the patched config would not parse (${message(err)}); nothing was written`,
-    };
+    if (!(err instanceof TomlPatchError)) throw err;
+    return { ok: false, why: `${err.message}; nothing was written` };
   }
-  if (valueIn(after, "github", "repo") !== choice.repo)
-    return {
-      ok: false,
-      why: "the patched config does not carry the repository; nothing was written",
-    };
+  const after = parse(text);
   if (fresh && after["dry_run"] !== true)
     return {
       ok: false,

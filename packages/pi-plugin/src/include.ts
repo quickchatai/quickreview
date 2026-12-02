@@ -1225,9 +1225,8 @@ const ASK_HUMAN_NAMED_DEFECT_VALIDATE_ADDENDUM =
 // `django` build by its `ecosystem` field so its positional "supersedes the
 // migration gate above" reference keeps its meaning.
 //
-// Placement is per rule — `docs/corpus-rule-placements.md` carries the table,
-// including the rules that went to reviewer memory, the one that went to the
-// round templates, and the ones given no home at all. Two discriminators:
+// Placement is per rule: some rules went to reviewer memory, one to the
+// round templates, and some were given no home at all. Two discriminators:
 //
 //   * Defect-shaped (a wrong declared type, a data-losing migration split)
 //     binds in an addendum, where a blank-slate leaf reads it every round.

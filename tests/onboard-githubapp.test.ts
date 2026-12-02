@@ -943,6 +943,10 @@ describe("inputs and credential validation", () => {
     expect(parseRepoSlug("acme/widgets")).toEqual({ owner: "acme", name: "widgets" });
     expect(parseRepoSlug("https://github.com/acme/widgets")).toBeNull();
     expect(parseRepoSlug(42)).toBeNull();
+    // MUTATION: drop the `.git` refusal from REPO_SLUG_RE — this fails.
+    expect(parseRepoSlug("acme/widgets.git")).toBeNull();
+    expect(parseRepoSlug("acme/widgets.GIT")).toBeNull();
+    expect(parseRepoSlug("acme/widgets.github")).toEqual({ owner: "acme", name: "widgets.github" });
   });
 
   it("the same validation the secrets wizard uses gates every write", () => {

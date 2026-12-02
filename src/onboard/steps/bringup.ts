@@ -82,7 +82,7 @@ import {
 } from "./embeddings.js";
 import { CHOICE_KEYS } from "../choices.js";
 import { readEnvKey, readTomlKey, setEnvKey } from "./ingress.js";
-import { UID_CHOICE_KEY } from "./preflight.js";
+import { ROOT_UID_DETAIL, UID_CHOICE_KEY } from "./preflight.js";
 import { topologyOf } from "./topology.js";
 
 export const BRINGUP_STEP_ID = "bringup";
@@ -288,6 +288,10 @@ export function bringUpStep(opts: BringUpStepOptions = {}): OnboardingStep {
             "no user id was captured, so the containers cannot be matched to the files you own — Fix: run the preflight step " +
             "(on Windows, run the wizard inside WSL2, which is the supported route)",
         });
+        return { ok: false, checks };
+      }
+      if (uid === 0) {
+        checks.push({ name: "uid", ok: false, detail: ROOT_UID_DETAIL });
         return { ok: false, checks };
       }
       if (!existsSync(ctx.adapters.paths.configPath)) {

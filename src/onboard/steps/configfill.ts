@@ -43,7 +43,7 @@
 // Tests point both at a temp dir and fake the prompter — no network, no docker,
 // no real repo write.
 import { parse as parseToml } from "smol-toml";
-import { splitTail, tomlValueAt } from "../toml.js";
+import { linesInMultilineValue, splitTail, tomlValueAt } from "../toml.js";
 export { splitTail } from "../toml.js";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
@@ -169,25 +169,18 @@ export function rewriteFillMarker(comment: string): string {
 /** A line without the CR of its CRLF ending. */
 const bare = (line: string): string => line.replace(/\r$/, "");
 
+/** The table each line belongs to, or "\0" for a line inside a multi-line
+ * value (a string, an array, an inline table): value content, never a header
+ * or an assignment, whatever key opened the value (a dotted `x.note = """`
+ * included). */
 function sectionAt(lines: string[]): string[] {
-  const out: string[] = [];
+  const inValue = linesInMultilineValue(lines.map(bare));
   let cur = "";
-  let continuation: string | null = null;
-  for (const line of lines) {
-    if (continuation !== null) {
-      continuation += "\n" + line;
-      out.push("\0");
-      if (splitTail(continuation) !== null) continuation = null;
-      continue;
-    }
+  return lines.map((line, i) => {
+    if (inValue[i]) return "\0";
     cur = tableHeader(bare(line)) ?? cur;
-    out.push(cur);
-    const assignment = /^\s*(?:"(?:[^"\\]|\\.)*"|'[^']*'|[A-Za-z0-9_-]+)\s*=\s*(.*)$/.exec(
-      bare(line),
-    );
-    if (assignment && splitTail(assignment[1]!) === null) continuation = assignment[1]!;
-  }
-  return out;
+    return cur;
+  });
 }
 
 /**
@@ -199,11 +192,77 @@ function sectionAt(lines: string[]): string[] {
  * endings survive too: a CRLF file is patched as LF and given its CRs back, so
  * an edited or added line ends the way every other line does, and in a file of
  * mixed endings the edited line keeps its own.
+ *
+ * The result is checked before it is returned (`assertEditsLanded`): it must
+ * parse, and every edited key must read back at its table as the value the
+ * edit wrote. A patch that fails either throws `TomlPatchError`, so no caller
+ * can write it.
  */
 export function patchToml(text: string, edits: readonly TomlEdit[]): string {
-  if (text.includes("\r\n") && !/(^|[^\r])\n/.test(text))
-    return patchLines(text.replace(/\r\n/g, "\n"), edits).replace(/\n/g, "\r\n");
-  return patchLines(text, edits);
+  const patched =
+    text.includes("\r\n") && !/(^|[^\r])\n/.test(text)
+      ? patchLines(text.replace(/\r\n/g, "\n"), edits).replace(/\n/g, "\r\n")
+      : patchLines(text, edits);
+  assertEditsLanded(patched, edits);
+  return patched;
+}
+
+/** A TOML patch that did not land: its text does not parse, or an edited key
+ * does not read back where the edit aimed it. */
+export class TomlPatchError extends Error {
+  override name = "TomlPatchError";
+}
+
+/** One TOML value equal to another, as the parser returns them. */
+function sameTomlValue(a: unknown, b: unknown): boolean {
+  if (a instanceof Date || b instanceof Date)
+    return a instanceof Date && b instanceof Date && String(a) === String(b);
+  if (Array.isArray(a) || Array.isArray(b))
+    return (
+      Array.isArray(a) &&
+      Array.isArray(b) &&
+      a.length === b.length &&
+      a.every((v, i) => sameTomlValue(v, b[i]))
+    );
+  if (typeof a === "object" && a !== null && typeof b === "object" && b !== null) {
+    const ka = Object.keys(a);
+    const kb = Object.keys(b);
+    return (
+      ka.length === kb.length &&
+      ka.every(
+        (k) =>
+          Object.hasOwn(b, k) &&
+          sameTomlValue((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k]),
+      )
+    );
+  }
+  return Object.is(a, b);
+}
+
+/**
+ * The check every patch passes: `text` parses, and each edited key reads back
+ * at its table as the value written (the last edit of a key is the one that
+ * counts). Throws `TomlPatchError` naming the first that does not.
+ */
+export function assertEditsLanded(text: string, edits: readonly TomlEdit[]): void {
+  let doc: unknown;
+  try {
+    doc = parseToml(text);
+  } catch (err) {
+    throw new TomlPatchError(
+      `the patched TOML does not parse (${(err instanceof Error ? err.message : String(err)).split("\n")[0]})`,
+    );
+  }
+  const last = new Map<string, TomlEdit>();
+  for (const edit of edits) last.set(`${edit.section}\0${edit.key}`, edit);
+  for (const edit of last.values()) {
+    const wanted = parseToml(`value = ${edit.value}`)["value"];
+    if (!sameTomlValue(tomlValueAt(doc, edit.section, edit.key), wanted))
+      throw new TomlPatchError(
+        `[${edit.section}] ${edit.key} does not read back as ${edit.value} after the patch — ` +
+          "the line patcher put it where the config does not read it",
+      );
+  }
 }
 
 function patchLines(text: string, edits: readonly TomlEdit[]): string {
@@ -246,7 +305,10 @@ function patchLines(text: string, edits: readonly TomlEdit[]): string {
       lines.push(`[${edit.section}]`, `${edit.key} = ${edit.value}`, "");
       continue;
     }
-    while (end > 0 && lines[end]!.trim() === "") end--;
+    // The section's last value may span lines (a string, an array): its body
+    // and closing line are the section's too, so the key goes after them.
+    while (end + 1 < lines.length && sections[end + 1] === "\0") end++;
+    while (end > 0 && sections[end] !== "\0" && lines[end]!.trim() === "") end--;
     lines.splice(end + 1, 0, `${edit.key} = ${edit.value}`);
   }
   return lines.join("\n");

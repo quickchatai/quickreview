@@ -1049,6 +1049,15 @@ describe("the repository write (setupadapters.ts)", () => {
     );
   });
 
+  // MUTATION: drop the TomlPatchError catch in renderRepoConfig — this fails (it throws).
+  it("refuses, with nothing written, an edit the patch cannot land where the config reads it", () => {
+    // [github] defined by dotted keys at the root: the branch cannot be added
+    // under a [github] header without redefining the table.
+    const r = renderRepoConfig('dry_run = true\ngithub.repo = "acme/widgets"\n', "", choice);
+    expect(r).toMatchObject({ ok: false });
+    expect(r.ok ? "" : r.why).toMatch(/does not parse.*nothing was written/);
+  });
+
   it("a config that is not TOML is refused, and the template that dropped dry_run too", () => {
     expect(renderRepoConfig("[github\nrepo = ", "", choice)).toMatchObject({ ok: false });
     const noDry = TEMPLATE.replace(/^dry_run = true/m, "dry_run = false");

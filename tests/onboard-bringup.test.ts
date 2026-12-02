@@ -660,6 +660,16 @@ describe("bring-up failures — every one of them plain and re-runnable", () => 
     expect(h.streamed).toEqual([]);
   });
 
+  it("uid 0 is red and names preflight's reason — nothing is written or pulled", async () => {
+    // MUTATION: write QCR_UID=0 like any other uid — this fails.
+    const h = harness({ uid: 0 });
+    const result = await h.engine.runStep(BRINGUP_STEP_ID);
+    expect(result.ok).toBe(false);
+    expect(result.failures.join(" ")).toMatch(/uid 0 \(root\)/);
+    expect(existsSync(join(root, ".env"))).toBe(false);
+    expect(h.streamed).toEqual([]);
+  });
+
   it("no config.toml is red and names config_fill — nothing is built", async () => {
     rmSync(join(root, "config.toml"));
     const h = harness();

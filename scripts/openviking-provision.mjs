@@ -25,7 +25,7 @@
 //     (and to this container's secrets mount).
 //   * NEVER WRITES A COMPANION KEY ANYWHERE ON THIS MACHINE. The companion key
 //     is minted once by the operator, in the deploy window, and goes straight
-//     to the operator's PC (docs/companion-memory-access.md). A container that
+//     to the operator's PC (docs/architecture/memory.md, "Keys and confinement"). A container that
 //     stored it would be handing every review session the reach confinement
 //     exists to deny.
 //

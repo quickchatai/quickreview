@@ -426,7 +426,7 @@ export function realRelaySpawner(cfg) {
 // those per connection and refuses the rest. A refused relay does not stop
 // there: the mux client gives up on the shared connection and opens a full
 // ssh login of its own through the bastion, saying nothing under `-q`, and on
-// the VM those extra logins fail (docs/memory-forward-connection-research.md).
+// the VM those extra logins fail.
 // Uncapped, a burst — the store's 8-way read sweep beside the TUI's polls and
 // the companion — has its extra connections closed under it, and the callers
 // see `fetch failed`.
@@ -1396,7 +1396,7 @@ export function unitText(cfg, env = process.env) {
   const where = cfg.local ? "local docker" : cfg.sshHost;
   return `[Unit]
 Description=quickreview companion memory forward (OpenViking on ${where} -> ${cfg.gateway}:${cfg.port})
-Documentation=file://${join(ROOT, "docs", "companion-memory-access.md")}
+Documentation=file://${join(ROOT, "docs", "architecture", "memory.md")}
 After=default.target
 
 [Service]
@@ -1670,7 +1670,7 @@ export async function runVerify({
   if (unclear > 0) {
     log("Inconclusive rows mean the request shape did not match this server — adjust");
     log(
-      "QCR_OV_READ_PATH / QCR_OV_READ_URI / QCR_OV_WRITE_PATH / QCR_OV_AUTH_HEADER (see docs/companion-memory-access.md).",
+      'QCR_OV_READ_PATH / QCR_OV_READ_URI / QCR_OV_WRITE_PATH / QCR_OV_AUTH_HEADER (see docs/architecture/memory.md, "Keys and confinement").',
     );
   }
   return { rows, failed, unclear };

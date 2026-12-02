@@ -192,7 +192,7 @@ tree that key owns. The ratified design is asymmetric: **the companion
 and the TUI can do everything with memory — full read and write over every piece
 of it** — while automated review sessions hold the reviewer key alone and stay
 confined server-side. The companion container already receives the second USER
-key as `OPENVIKING_REVIEWER_KEY` (`docs/companion-memory-access.md`); this patch
+key as `OPENVIKING_REVIEWER_KEY` (`docs/architecture/memory.md`, "Keys and confinement"); this patch
 is what consumes it.
 
 `qcr-namespaces.ts` resolves the extra namespaces and routes each tool call to
