@@ -446,12 +446,7 @@ export class HeldWakeHandoff {
       return claim && claim.pr === pr ? [claim.fingerprint] : [];
     });
     this.out.set(id, { pr, ids: claimed.ids, token: claimed.token, rechecks });
-    if (claimed.wakes.length > 1)
-      this.store.logEvent("wakes_coalesced", pr, {
-        ids: claimed.ids,
-        count: claimed.wakes.length,
-        reasons: claimed.wakes.map((wake) => wake.reason),
-      });
+    logCoalesced(this.store, pr, claimed.ids, claimed.wakes);
     return [{ id, message: claimed.payload }];
   }
 
@@ -479,6 +474,21 @@ export class HeldWakeHandoff {
       via: "worker",
     });
   }
+}
+
+/** One telemetry shape for a delivery that carried several wakes. */
+function logCoalesced(
+  store: WakeDeps["store"],
+  pr: number,
+  ids: number[],
+  wakes: { reason: string }[],
+): void {
+  if (wakes.length > 1)
+    store.logEvent("wakes_coalesced", pr, {
+      ids,
+      count: wakes.length,
+      reasons: wakes.map((wake) => wake.reason),
+    });
 }
 
 async function flushHeldWakeBatches(
@@ -518,13 +528,7 @@ async function flushHeldWakeBatches(
       }
       delivered += wakes.length;
       deliveredIds.push(...ids);
-      if (wakes.length > 1) {
-        store.logEvent("wakes_coalesced", pr, {
-          ids,
-          count: wakes.length,
-          reasons: wakes.map((wake) => wake.reason),
-        });
-      }
+      logCoalesced(store, pr, ids, wakes);
       // `inject` transferred ownership into the one durable session-command
       // slot. Stop here: deleting the upstream rows is safe, but a second
       // inject before the slot acks would put two instructions in flight.
