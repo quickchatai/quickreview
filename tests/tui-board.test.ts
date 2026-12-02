@@ -7,6 +7,7 @@ import {
   HELP_LINES,
   helpRows,
   piHeader,
+  PI_CHROME_ROWS,
   piPaneSize,
   piRows,
   renderBoard,
@@ -1778,5 +1779,11 @@ describe("the transcript viewer in the board's pane", () => {
     for (const rt of ["worker", "answer", "idle", undefined, "tmux", "other"])
       expect(keysFor(rt), String(rt)).toEqual(["a", "[", "]", "<", ">"]);
     for (const rt of ["debug", "takeover"]) expect(keysFor(rt), rt).toEqual(["a"]);
+  });
+});
+
+describe("pi pane chrome", () => {
+  it("piPaneSize deducts exactly PI_CHROME_ROWS from the pi region", () => {
+    expect(piPaneSize(100, 40, 2)?.rows).toBe(piRows(40, 2) - PI_CHROME_ROWS);
   });
 });

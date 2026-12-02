@@ -119,6 +119,20 @@ export function dropLastGrapheme(s: string): string {
   return s.slice(0, last);
 }
 
+/** `text` cut from the left to fit `width` cells, keeping its END — where a
+ * line being typed has its cursor. */
+export function tailCells(text: string, width: number): string {
+  let out = "";
+  let w = 0;
+  for (const ch of Array.from(text).reverse()) {
+    const cw = charWidth(ch.codePointAt(0) ?? 0);
+    if (w + cw > width) break;
+    out = ch + out;
+    w += cw;
+  }
+  return out;
+}
+
 /** Truncate to `width` cells with a `…` when cut. ANSI-aware: escape
  * sequences are zero-width and never sliced mid-sequence; a truncated
  * styled string gets a trailing reset so styling can't leak. */

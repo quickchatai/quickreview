@@ -24,7 +24,7 @@
 // `[ ] < >` step the viewer's streams and rounds only while the draft is empty:
 // once there is text they are text, so a message can contain brackets.
 import { CONTROL_TEXT_MAX } from "../commands.js";
-import { displayWidth, dropLastGrapheme, sanitizeText, truncate } from "./paint.js";
+import { displayWidth, dropLastGrapheme, sanitizeText, tailCells, truncate } from "./paint.js";
 import { FG, RESET } from "./theme.js";
 
 export interface ViewerInput {
@@ -165,19 +165,6 @@ export interface ViewerInputView extends ViewerInput {
  * never a surprise. */
 export const mayPostLabel = (on: boolean): string => (on ? "post: ON" : "post: off");
 
-/** `text` cut from the left to fit `width` cells, keeping its end (the cursor). */
-function tail(text: string, width: number): string {
-  let out = "";
-  let w = 0;
-  for (const ch of [...text].reverse()) {
-    const cw = displayWidth(ch);
-    if (w + cw > width) break;
-    out = ch + out;
-    w += cw;
-  }
-  return out;
-}
-
 /**
  * The line as one painted row of `width` cells. Focused it is the draft with a
  * cursor and, on the right, the may-post toggle; unfocused it says how to reach
@@ -200,18 +187,18 @@ export function viewerInputRow(view: ViewerInputView, width: number): string {
   // surprise. Off is the safe state, so the draft keeps the room.
   if (room < 4) {
     const line = `${prompt}${view.text}▌`;
-    if (!view.mayPost) return tail(line, w);
+    if (!view.mayPost) return tailCells(line, w);
     const on = mayPostLabel(true);
     const onW = displayWidth(on) + 1;
     // Narrower still: as much of the label as fits, never an ellipsis in its place.
     if (w <= onW) return `${FG.anomaly}${on.slice(0, w)}${RESET}`;
-    return `${FG.anomaly}${on}${RESET} ${tail(line, w - onW)}`;
+    return `${FG.anomaly}${on}${RESET} ${tailCells(line, w - onW)}`;
   }
   const hint = (view.running ? "⏎ steer · Alt-⏎ queue · Ctrl-c abort" : "⏎ send a message").slice(
     0,
     room,
   );
-  const shown = view.text === "" ? hint : `${tail(view.text, room - 1)}▌`;
+  const shown = view.text === "" ? hint : `${tailCells(view.text, room - 1)}▌`;
   const draft = view.text === "" ? `${FG.dim}${hint}${RESET}` : shown;
   const gap = " ".repeat(Math.max(1, room - displayWidth(shown) + 1));
   return `${FG.accent}${prompt}${RESET}${draft}${gap}${right}`;
