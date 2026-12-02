@@ -666,7 +666,8 @@ export class CompanionSidebar {
   /** Every write into pi's input line runs after the one before it has
    * landed. Callers fire one send per stdin event without awaiting, and each
    * is its own `docker exec` — unqueued, a slow "a" lets the Enter typed
-   * after it reach tmux first. A failed send rejects its own caller only. */
+   * after it reach tmux first. A failed send rejects its own caller and cancels the
+   * sends already queued behind it (the generation check below). */
   private sendGeneration = 0;
 
   private inOrder(job: () => Promise<void>): Promise<void> {

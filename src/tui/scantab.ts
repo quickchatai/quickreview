@@ -447,8 +447,9 @@ export const DELTA_ASK = [
 type ProposalRead =
   { kind: "read"; proposal: StoredStage2Proposal | null } | { kind: "unreadable"; why: string };
 
-/** The three records, read from the state home on demand — the tab reloads on
- * entry, on `r`, on every poll while it is shown, and after its own writes. */
+/** The three records, read from the state home on demand — the tab loads on
+ * first use, then reloads on `r`, on every poll while it is shown, and after
+ * its own writes; later entries reuse the cached records. */
 export class ScanReportStore {
   runs: RecordRead<{ current: ScanRun | null; history: ScanRunSummary[] }> | undefined;
   findings:

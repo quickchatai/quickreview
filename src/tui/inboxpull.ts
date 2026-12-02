@@ -156,7 +156,8 @@ export interface InboxPullDeps {
 }
 
 export interface InboxPullResult {
-  /** Items now with the companion and acked on the bot. */
+  /** Items now with the companion; the ack was attempted for these, and `error`
+   * says when it failed (they then stay pending on the bot). */
   delivered: InboxItem[];
   /** The subset of `delivered` whose files this pull wrote (a retry of an
    * item already on disk writes nothing). */

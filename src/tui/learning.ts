@@ -62,7 +62,8 @@ import {
  *
  * `unread` is the normal state at startup: the scan is a filesystem walk and
  * runs behind the first frame. `unconfigured` is a system with no tracker at
- * all (`[sink] kind = "none"`) — not an empty tracker. `unreadable` is a scan
+ * all (no ticket reader is configured, independent of the sink kind) — not an
+ * empty tracker. `unreadable` is a scan
  * that threw; it must not latch as "read, empty", or a missing directory
  * becomes a confident "0 tickets" that never retries.
  */
