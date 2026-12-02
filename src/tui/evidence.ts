@@ -80,18 +80,20 @@ export const ROUNDS_PER_SWEEP = 3;
 
 /**
  * Roles whose remote file is the PR's CURRENT one, not the round's: the ledger
- * and session-prompt live at `pr-<n>.md` and the transcript is "the newest
- * JSONL in the session dir". Copying them into `round-<k>/` is honest only for
- * a round that finished under this copier's watch — for a backlog round the
- * copy would stamp today's files into an old round's dir and silently corrupt
- * the adjudication evidence. Only `verdict` is genuinely round-scoped.
+ * lives at `pr-<n>.md` and the transcript is "the newest JSONL in the session
+ * dir". Copying them into `round-<k>/` is honest only for a round that
+ * finished under this copier's watch — for a backlog round the copy would
+ * stamp today's files into an old round's dir and silently corrupt the
+ * adjudication evidence. `prompt` and `verdict` are round-scoped: the prompt
+ * is the round order the daemon dispatched, saved per round
+ * (`state/round-prompts/pr-<n>-round-<k>.md`).
  */
-export const PR_CURRENT_ROLES: readonly EvidenceRole[] = ["transcript", "ledger", "prompt"];
+export const PR_CURRENT_ROLES: readonly EvidenceRole[] = ["transcript", "ledger"];
 
 /** Recorded verbatim in every manifest so a reader of the store never has to
  * know the copier's version to interpret what it holds. */
 export const ROLES_NOTE =
-  "transcript, ledger and prompt are the PR's CURRENT files at copy time (scope: pr-current), not artefacts of this round; only verdict.json is round-scoped. Rounds that finished before this copier first saw the PR carry those roles under skipped_stale instead of a misleading copy.";
+  "transcript and ledger are the PR's CURRENT files at copy time (scope: pr-current), not artefacts of this round; prompt.md (the round order the daemon dispatched to the session) and verdict.json are round-scoped. Rounds that finished before this copier first saw the PR carry the pr-current roles under skipped_stale instead of a misleading copy.";
 
 export interface EvidenceFile {
   role: EvidenceRole;
@@ -130,8 +132,10 @@ export interface RoundManifest {
   /** Absent at copy time: not live, and not in the PR's archive either. */
   missing: EvidenceRole[];
   /** PR-current roles deliberately NOT copied: the round finished before this
-   * copier first saw the PR, so the current ledger/prompt/transcript would be
-   * stamped into an old round's dir as if they were its own. */
+   * copier first saw the PR, so the current ledger/transcript would be
+   * stamped into an old round's dir as if they were its own. (An older
+   * copier's manifest may list `prompt` here: it copied the session's
+   * system prompt, a pr-current file, under that name.) */
   skipped_stale: EvidenceRole[];
 }
 
@@ -183,7 +187,7 @@ export function manifestArgv(
     `[ -z "$t" ] && t=$(ls -1t "$r/archive/pr-${pr}/transcripts"/*.gz 2>/dev/null | grep -v '/session-at-close-' | head -1)`,
     `[ -n "$t" ] && echo "transcript $t"`,
     `[ -f "$r/${ledgerSource(pr)}" ] && echo "ledger $r/${ledgerSource(pr)}"`,
-    `[ -f "$r/${promptSource(pr)}" ] && echo "prompt $r/${promptSource(pr)}"`,
+    `[ -f "$r/${promptSource(pr, round)}" ] && echo "prompt $r/${promptSource(pr, round)}"`,
     `v=$(ls -1t "$r/verdict/pr-${pr}-round-${round}.json" "$r"/verdict/processed/*pr-${pr}-round-${round}.json 2>/dev/null | head -1)`,
     `[ -n "$v" ] && echo "verdict $v"`,
     `[ -f "$r/archive/pr-${pr}/manifest.json" ] && echo "${ARCHIVE_MANIFEST_LINE} $r/archive/pr-${pr}/manifest.json"`,
@@ -193,10 +197,13 @@ export function manifestArgv(
 }
 
 /** The listing line naming the PR's archive manifest. */
-/** A PR's ledger and session prompt, relative to the sandbox root: the live
- * listing and the archive lookup both name them through these. */
+/** A PR's ledger and a round's dispatched order (the exact bytes the
+ * daemon sent the session, `SessionManager.dispatchRound`), relative to the
+ * sandbox root: the live listing and the archive lookup both name them
+ * through these. */
 const ledgerSource = (pr: number): string => `state/ledgers/pr-${pr}.md`;
-const promptSource = (pr: number): string => `state/session-prompts/pr-${pr}.md`;
+const promptSource = (pr: number, round: number): string =>
+  `state/round-prompts/pr-${pr}-round-${round}.md`;
 
 export const ARCHIVE_MANIFEST_LINE = "archive-manifest";
 
@@ -275,7 +282,7 @@ export function parseArchiveManifest(text: string): Manifest | null {
 /**
  * Where a role's file sits in the PR's archive, by its manifest:
  * the latest record of the path the live listing would have found — the
- * ledger, the session prompt, this round's processed verdict, or the newest
+ * ledger, this round's order, this round's processed verdict, or the newest
  * PR transcript — or null when the archive holds none. `pointer` is the
  * archive file relative to the sandbox root; `path` the live path it was
  * archived from (its record's name inside a bundle).
@@ -293,7 +300,7 @@ export function archivedRole(
       case "ledger":
         return r.source === ledgerSource(pr);
       case "prompt":
-        return r.source === promptSource(pr);
+        return r.source === promptSource(pr, round);
       case "verdict":
         return verdictRe.test(r.source);
       case "transcript":
@@ -628,8 +635,8 @@ export class EvidenceCopier {
   private lastWhyEndMs: number | undefined;
   /** When THIS copier first saw each PR (ms since epoch). A round that
    * finished before that moment is a BACKFILL: its pr-current roles (ledger,
-   * prompt, transcript) are skipped rather than stamped in as if today's
-   * files were that round's — only verdict.json is copied. In-memory on
+   * transcript) are skipped rather than stamped in as if today's files were
+   * that round's — only its round-scoped prompt and verdict are copied. In-memory on
    * purpose: after a TUI restart everything already copied has a manifest,
    * and anything not yet copied is honestly "first seen now". */
   private readonly firstSeen = new Map<number, number>();
@@ -640,7 +647,7 @@ export class EvidenceCopier {
    * before this moment did not finish under its watch either — a backfill,
    * exactly as one that finished before `firstSeen`. It matters most after a
    * drain: new rounds start the moment it lifts, so by the time the held
-   * rounds are copied the PR's current ledger, prompt and transcript may
+   * rounds are copied the PR's current ledger and transcript may
    * already be the next round's. */
   private watchResumedMs = 0;
   /** Rounds whose failure has already been announced — so a VM that stays
@@ -897,7 +904,7 @@ export class EvidenceCopier {
     // A round that finished before this copier first saw the PR — or before
     // it came back from a hold — is a backfill: the pr-current
     // roles on the VM are the PR's files as of TODAY, not that round's, so
-    // copying them would fabricate round evidence. Verdict only. An
+    // copying them would fabricate round evidence. Round-scoped roles only. An
     // unparseable/absent finished_at is treated as backfill — the honest
     // direction, since freshness cannot be shown.
     const watchedFrom = Math.max(this.firstSeen.get(pr) ?? 0, this.watchResumedMs);

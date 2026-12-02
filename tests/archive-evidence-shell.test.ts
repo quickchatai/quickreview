@@ -189,7 +189,12 @@ function liveRoot(): string {
   return root;
 }
 
-function liveCopier(root: string, store: EvidenceStore, ssh: SshRunner): EvidenceCopier {
+function liveCopier(
+  root: string,
+  store: EvidenceStore,
+  ssh: SshRunner,
+  firstSeen = "2026-10-21T11:00:00.000Z",
+): EvidenceCopier {
   const cfg: TuiConfig = {
     ...TUI_DEFAULTS,
     ssh_host: "local",
@@ -212,11 +217,11 @@ function liveCopier(root: string, store: EvidenceStore, ssh: SshRunner): Evidenc
           code: 0,
         })
       : ssh(host, argv, o);
-  // First seen long before the round finished: a fresh round, every role copied.
+  // First seen (by default) before the round finished: a fresh round.
   return new EvidenceCopier(cfg, store, why, {
     sessionDir: "state/pi-sessions",
     timeoutMs: 30_000,
-    now: () => new Date("2026-10-21T11:00:00.000Z"),
+    now: () => new Date(firstSeen),
   });
 }
 
@@ -258,6 +263,40 @@ describe("the live listing, run under a real shell", () => {
     expect(store.has(LIVE_PR, 1)).toBe(true);
     const m = JSON.parse(readFileSync(join(store.roundDir(LIVE_PR, 1), MANIFEST_NAME), "utf8"));
     expect(m.missing).toEqual(["transcript"]);
+  });
+
+  // `prompt.md` is what the session was asked THIS round: the exact bytes
+  // the daemon dispatched (state/round-prompts/pr-<n>-round-<k>.md), not the
+  // session's system prompt. Being the round's own file, it is copied for a
+  // backfilled round too.
+  it("prompt.md is the round order the daemon dispatched, round-scoped — not the session's system prompt", async () => {
+    const root = liveRoot();
+    const { ssh } = localShell();
+    for (const firstSeen of ["2026-10-21T11:00:00.000Z", "2026-10-21T13:00:00.000Z"]) {
+      const dir = mkdtempSync(join(tmpdir(), "qcr-evidence-store-"));
+      dirs.push(dir);
+      const store = new EvidenceStore(dir);
+      const report = await liveCopier(root, store, ssh, firstSeen).sweep({
+        ...liveSnap,
+        heartbeat: firstSeen, // fresh as of the copier's clock: no hold
+      });
+      expect(report.failures).toEqual([]);
+      const rd = store.roundDir(LIVE_PR, 1);
+      expect(readFileSync(join(rd, "prompt.md"), "utf8")).toBe("ROUND ORDER 1\n");
+      const m = JSON.parse(readFileSync(join(rd, MANIFEST_NAME), "utf8"));
+      expect(m.files).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            role: "prompt",
+            scope: "round",
+            remote_path: join(root, `state/round-prompts/pr-${LIVE_PR}-round-1.md`),
+          }),
+        ]),
+      );
+      // The second pass is a backfill (first seen after the round finished):
+      // the PR's current ledger is skipped, the round's own order is not.
+      expect(m.skipped_stale).toEqual(firstSeen.startsWith("2026-10-21T13") ? ["ledger"] : []);
+    }
   });
 
   // The digest tab's listing makes the same distinction: a digest/ dir not
