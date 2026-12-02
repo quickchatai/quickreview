@@ -13,8 +13,9 @@
 //     replay's builds are `"pr"` builds and never carry it;
 //   * `agents/scan/` joins `agents/` as a source, so `pass-scan` exists here
 //     and nowhere else;
-//   * every variant's tools are `SCAN_LEAF_TOOLS` — a scan leaf runs with no
-//     extensions, so there is no bash guard to stand between it and a shell;
+//   * every variant's tools are `SCAN_LEAF_TOOLS` — a scan leaf's one
+//     extension is bash-guard (scanleaves.ts), which stands between it and a
+//     shell;
 //   * a DEEP scan (`[scan] depth = "deep"`, or a stage-2 proposal made deep)
 //     also composes the `depth: "deep"` addenda: `scan-deep-suggest` on
 //     `pass-scan` (a deep lens named for every focus file) and `scan-deep-dig`
