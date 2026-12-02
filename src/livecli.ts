@@ -11,7 +11,6 @@
 // still finishing is left for the next poll.
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { HEARTBEAT_FILE, readBeat } from "@quickchatai/pi-quickreview/src/heartbeat.js";
 import {
   LIVE_MAIN_FILE,
   lensLogName,
@@ -19,6 +18,7 @@ import {
   type LiveEvent,
   type LiveUsage,
 } from "@quickchatai/pi-quickreview/src/live/events.js";
+import { CONTAINER_BEAT_STALE_MS, containerBeatStale } from "./containerbeat.js";
 import {
   latestLiveRound,
   lensLogIds,
@@ -39,16 +39,12 @@ export interface LiveCliDeps {
   /** The review containers that are up, for runs that are one (null: not told).
    * The wrapper tells it once, when the call starts: a follow outlives it. */
   liveContainers?: () => ReadonlySet<string> | null;
-  /** The clock a run's heartbeat is judged by (ms since the epoch). Absent:
-   * `Date.now`. */
+  /** The clock a follow reads a container run's heartbeat against (ms since
+   * the epoch; default `Date.now`). */
   now?: () => number;
 }
 
 const POLL_MS = 500;
-
-/** A driver's heartbeat older than this has stopped (the driver rewrites it
- * every 2 s; the watchdog's `WATCHDOG_STALE_MS` in src/reviewdetach.ts). */
-const BEAT_STALE_MS = 15_000;
 
 const clock = (at: string): string => at.slice(11, 19);
 
@@ -390,6 +386,8 @@ export async function runLive(
   // Whether the session's LAST turn has settled: a settlement followed by a new
   // turn's start (a follow-up, a steer) is not the end of the session.
   let settled = false;
+  const now = deps.now ?? Date.now;
+  const since = now();
   for (;;) {
     const read = readLiveEvents(file, offset);
     offset = read.nextOffset;
@@ -417,6 +415,23 @@ export async function runLive(
       }
       continue;
     }
+    // A container run's listing is as old as this call: once its driver has
+    // stopped beating (or never beat), this follow can no longer see whether
+    // it is going — the same rule `status --wait` stops on.
+    if (
+      target.runDir !== undefined &&
+      target.container !== undefined &&
+      containerBeatStale(target.runDir, since, now())
+    ) {
+      const last = readLiveEvents(file, offset);
+      if (last.events.length > 0) continue;
+      flush();
+      if (!json)
+        deps.out(
+          `(stopped following: the run's driver has written no heartbeat for ${CONTAINER_BEAT_STALE_MS / 1000}s, and this call cannot see whether its container is still up)`,
+        );
+      return 0;
+    }
     await deps.sleep(POLL_MS);
   }
 }
@@ -427,12 +442,10 @@ function ended(runDir: string, run: Pick<Target, "pid" | "container">, deps: Liv
   if (run.container !== undefined) {
     // A container that is not on the wrapper's list is gone. The list is the
     // one the wrapper made when this call started, so a container on it may
-    // have died since: its driver's heartbeat, which stops with it, says so.
-    // No beat yet (a driver not started) is no answer, and the follow goes on.
+    // have died since: the follow loop's heartbeat check (src/containerbeat.ts)
+    // is what can tell.
     const live = deps.liveContainers?.() ?? null;
-    if (live !== null && !live.has(run.container)) return true;
-    const beat = readBeat(join(runDir, HEARTBEAT_FILE));
-    return beat !== null && (deps.now ?? Date.now)() - beat.at > BEAT_STALE_MS;
+    return live !== null && !live.has(run.container);
   }
   return run.pid !== null && !deps.alive(run.pid);
 }

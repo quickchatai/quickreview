@@ -126,12 +126,12 @@ export function reviewHelp(): string {
     "",
     "Review code in the terminal, with no daemon. The estimated price is previewed",
     "first; a review under the repo's limit starts at once, above it qcr asks, and",
-    "the run stops hard at the cap shown (twice the estimate). The estimate was",
-    "measured on one model: on any other the preview shows no estimate and the spend",
-    "at which the run stops instead, and qcr asks once for that model before it",
-    "starts. In the GitHub Action (QCR_ROUTE=action, or GITHUB_ACTIONS=true) nothing",
-    "is asked and nothing is capped unless --limit is given; then the run stops hard",
-    "at that limit.",
+    "the run stops hard at the cap shown (twice the estimate; a --debug-pi round has no",
+    "cap, see below). The estimate was measured on one model: on any other the",
+    "preview shows no estimate and the spend at which the run stops instead, and qcr",
+    "asks once for that model before it starts. In the GitHub Action (QCR_ROUTE=action,",
+    "or GITHUB_ACTIONS=true) nothing is asked and nothing is capped unless --limit is",
+    "given; then the run stops hard at that limit.",
     "",
     "Targets",
     "  (none), branch    the current branch against its base (default)",
@@ -155,7 +155,7 @@ export function reviewHelp(): string {
     "  --to DEST         where the result goes, for this run: terminal, file, json, pr (comma-separated;\n                    pr posts a comment-only review to the PR and needs a PR target)",
     "  --out FILE        write the markdown report to FILE (implies file)",
     "  --debug-pi        run the round inside pi's own interactive UI, to watch it live: the lenses run as",
-    "                    this pi's in-process sessions, and the round starts from the /qcr-round command.\n                    Needs a terminal, posts nothing, and finished sessions stay openable (qcr open)",
+    "                    this pi's in-process sessions, and the round starts from the /qcr-round command.\n                    Needs a terminal and posts nothing. It has no spending cap and no time limit:\n                    nothing stops it at a price or a deadline, so you watch the round and end it\n                    in pi. Finished sessions stay openable (qcr open)",
     "",
     "Destinations: with none given, the repo's saved default is used; with none saved, an",
     'interactive run asks every time, and an answer marked "always" is kept as this repo\'s default',
@@ -638,10 +638,12 @@ export async function runReviewCli(
 ): Promise<number> {
   // Before the run settles where results go, the flags say: JSON, else the fallback.
   const fallback: readonly Destination[] = json ? ["json"] : FALLBACK_DESTINATIONS;
+  // A file-only destination still tells the terminal what happened; JSON
+  // alone keeps stdout to the one object.
+  const textOut = (to: ReadonlySet<Destination>): boolean => to.has("terminal") || !to.has("json");
   const print = (r: Pick<ReviewResult, "text" | "data" | "destinations">): void => {
     const to = new Set(r.destinations ?? fallback);
-    // A file-only destination still tells the terminal what happened.
-    if (to.has("terminal") || !to.has("json")) deps.out(r.text);
+    if (textOut(to)) deps.out(r.text);
     if (to.has("json")) deps.out(JSON.stringify(r.data));
   };
   const refuse = (code: number, errors: string[]): number => {
@@ -804,10 +806,13 @@ export async function runReviewCli(
     ...(deps.contract !== undefined ? { contract: deps.contract } : {}),
     ...(deps.pr ? { github: deps.pr } : {}),
   };
+  // The preview and the memory notice go before the run, where the result's
+  // text goes: never ahead of a JSON object that is stdout's only output,
+  // whether `--json`, `--to json` or the repo's saved default made it so.
+  const progressOut = !json && textOut(new Set(destinations.length > 0 ? destinations : fallback));
   const io: ReviewIo = {
     confirm: deps.confirm,
-    // The preview and the memory notice go before the run, unless the output is JSON.
-    ...(json ? {} : { progress: deps.out }),
+    ...(progressOut ? { progress: deps.out } : {}),
     warn: deps.warn ?? ((l) => console.error(l)),
     ...(deps.log ? { log: deps.log } : {}),
     ...(deps.signal ? { signal: deps.signal } : {}),
@@ -983,7 +988,10 @@ export async function cmdReview(
       dir: claimed.dir,
       key: claimed.key,
       run: async (out) => {
-        code = await cmdReview([...claimed.argv, "--json"], true, {
+        // The arguments `start` recorded are the review's own, `--json`
+        // already taken off by the bin: JSON is this call's `json` flag, and
+        // a `--json` token handed back would be refused as unknown.
+        code = await cmdReview([...claimed.argv], true, {
           out,
           runsDir: join(claimed.dir, "work"),
           ...(io.memory ? { memory: io.memory } : {}),

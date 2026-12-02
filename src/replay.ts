@@ -625,6 +625,32 @@ export async function nodeReplayIo(opts: {
   const { nodeExec, Tmux } = await import("./tmux.js");
   const { PiSessionManager } = await import("./sessions.js");
   const run: ExecFn = opts.exec ?? nodeExec;
+  // Every git the replay runs carries the daemon's pins (worktrees.ts
+  // `DAEMON_GIT_PINS`), whatever runner it was handed — the probe below
+  // included: `worktree add` runs the clone's post-checkout hook, and a fetch
+  // or diff its fsmonitor, as the CLI user, before any guarded session exists.
+  const exec: ExecFn = (bin, args, o) =>
+    run(bin, args, bin === "git" ? { ...o, env: pinnedGitEnv(process.env) } : o);
+  // The replay's sessions live in tmux and its trees come from git: a machine
+  // without either is not where a replay runs (`ReplayUnavailable`, exit 3),
+  // which is said here, before a case starts, rather than as a spawn's ENOENT
+  // escaping from the first case that reaches for one.
+  for (const [bin, args] of [
+    ["tmux", ["-V"]],
+    ["git", ["--version"]],
+  ] as const) {
+    let why: string;
+    try {
+      const probe = await exec(bin, [...args], { timeoutMs: 10_000 });
+      if (probe.code === 0) continue;
+      why = (probe.stderr || probe.stdout).trim().split("\n")[0] || `exit ${probe.code}`;
+    } catch (err) {
+      why = err instanceof Error ? err.message : String(err);
+    }
+    throw new ReplayUnavailable(
+      `regression replay: ${bin} is not available on this machine (${why}). Run this where the sandbox's sessions run (the VM container).`,
+    );
+  }
   // Layer 5: the throwaway session gets no memory surface. The OpenViking
   // extension would register `viking_write` under the reviewer key — the same
   // namespace live reviews read — and nothing else would stop a replay's
@@ -672,12 +698,7 @@ export async function nodeReplayIo(opts: {
     tmux: new Tmux({ exec: run }),
   });
   return {
-    // Every git the replay runs carries the daemon's pins (worktrees.ts
-    // `DAEMON_GIT_PINS`), whatever runner it was handed: `worktree add` runs
-    // the clone's post-checkout hook, and a fetch or diff its fsmonitor, as
-    // the CLI user, before any guarded session exists.
-    exec: (bin, args, o) =>
-      run(bin, args, bin === "git" ? { ...o, env: pinnedGitEnv(process.env) } : o),
+    exec,
     spawnSession: async (name, prompt, model) => {
       // Layer 4: under QCR_REPLAY the exec guard sanctions no sandbox script.
       await mgr.spawnSession(name, prompt, model, { QCR_REPLAY: "1" });
@@ -758,15 +779,25 @@ export const NO_DEFAULT_SET =
 
 /** Flag parsing, split out so it is testable without a config or a clone. */
 export function parseRegressionArgs(rest: string[], json: boolean): RegressionArgs {
-  const flag = (name: string): string | undefined => {
-    const i = rest.indexOf(name);
-    return i >= 0 ? rest[i + 1] : undefined;
-  };
+  const usage = (why?: string): Error =>
+    new Error(REGRESSION_USAGE + (why ? `\n(${why})` : ""));
+  // Every token is a flag this verb knows, each value flag with its operand:
+  // a bound the parser dropped (`--limit` last, `--limit --out x`, `--limt 3`)
+  // would otherwise run the whole case set.
+  const values = new Map<string, string>();
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i]!;
+    if (!["--set", "--clone", "--change", "--limit", "--out"].includes(a))
+      throw usage(`unknown argument ${a}`);
+    const v = rest[++i];
+    if (v === undefined || v.startsWith("--")) throw usage(`${a} needs a value`);
+    values.set(a, v);
+  }
+  const flag = (name: string): string | undefined => values.get(name);
   const limitRaw = flag("--limit");
   const limit = limitRaw === undefined ? undefined : Number(limitRaw);
-  if (limit !== undefined && (!Number.isInteger(limit) || limit <= 0)) {
-    throw new Error(REGRESSION_USAGE);
-  }
+  if (limit !== undefined && (!Number.isInteger(limit) || limit <= 0))
+    throw usage("--limit must be a positive whole number of cases");
   return {
     ...(flag("--set") !== undefined ? { setPath: flag("--set") } : {}),
     ...(flag("--clone") !== undefined ? { clonePath: flag("--clone") } : {}),

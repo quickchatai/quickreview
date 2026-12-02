@@ -586,8 +586,9 @@ describe("selfscan2: replay harness faults and isolation", () => {
       });
       await io.exec("git", ["worktree", "add", "--detach", "/x", "abc"], { cwd: "/clone" });
       await io.exec("git", ["fetch", "--force", "origin"], { cwd: "/clone" });
-      expect(seen.map((s) => s.cmd)).toEqual(["git", "git"]);
-      for (const { env } of seen) {
+      // The tool probes run first (tmux, then git), then the two calls.
+      expect(seen.map((s) => s.cmd)).toEqual(["tmux", "git", "git", "git"]);
+      for (const { env } of seen.filter((s) => s.cmd === "git")) {
         expect(env?.GIT_CONFIG_COUNT).toBe(String(DAEMON_GIT_PINS.length));
         DAEMON_GIT_PINS.forEach(([k, v], i) => {
           expect(env?.[`GIT_CONFIG_KEY_${i}`]).toBe(k);
@@ -641,6 +642,55 @@ describe("selfscan2: replay harness faults and isolation", () => {
         const rel = relative(sandbox, p);
         expect(existsSync(join(REPO_ROOT, rel)), rel).toBe(true);
       }
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  // `ReplayUnavailable` is "run it where pi lives": a machine without tmux or
+  // git is that machine, and `qcr regression` answers it with exit 3 before
+  // any case starts, never with the spawn's ENOENT escaping mid-run.
+  // MUTATION: drop the tool probe from nodeReplayIo — this fails.
+  it.each(["tmux", "git"])(
+    "refuses as unavailable on a machine without %s, before a case runs",
+    async (missing) => {
+      const base = mkdtempSync(join(tmpdir(), "qcr-replay-tools-"));
+      try {
+        const calls: string[] = [];
+        const made = nodeReplayIo({
+          cfg,
+          sandboxRoot: join(base, "sandbox"),
+          scratchRoot: join(base, "scratch"),
+          exec: async (cmd, args) => {
+            calls.push(`${cmd} ${args.join(" ")}`);
+            if (cmd === missing)
+              throw Object.assign(new Error(`spawn ${cmd} ENOENT`), { code: "ENOENT" });
+            return { code: 0, stdout: "", stderr: "" };
+          },
+        });
+        await expect(made).rejects.toBeInstanceOf(ReplayUnavailable);
+        await expect(made).rejects.toThrow(new RegExp(`${missing}.*not available`));
+        expect(calls.some((c) => c.startsWith("tmux new-session"))).toBe(false);
+      } finally {
+        rmSync(base, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("refuses as unavailable when a tool answers its version probe with a failure", async () => {
+    const base = mkdtempSync(join(tmpdir(), "qcr-replay-tools-"));
+    try {
+      const made = nodeReplayIo({
+        cfg,
+        sandboxRoot: join(base, "sandbox"),
+        scratchRoot: join(base, "scratch"),
+        exec: async (cmd) =>
+          cmd === "tmux"
+            ? { code: 127, stdout: "", stderr: "tmux: not found" }
+            : { code: 0, stdout: "", stderr: "" },
+      });
+      await expect(made).rejects.toBeInstanceOf(ReplayUnavailable);
+      await expect(made).rejects.toThrow(/tmux: not found/);
     } finally {
       rmSync(base, { recursive: true, force: true });
     }
@@ -699,6 +749,22 @@ describe("qcr regression", () => {
     });
     expect(parseRegressionArgs([], false).changeUnderTest).toBe("(unnamed change)");
     expect(() => parseRegressionArgs(["--limit", "0"], false)).toThrow(/usage/);
+  });
+
+  // A bound the operator typed and the parser dropped runs the whole set: a
+  // trailing value flag, one followed by another flag, and a mistyped flag
+  // are each refused, never read as "no bound".
+  // MUTATION: return `rest[i + 1]` whatever it is from the value reader, or
+  // skip tokens the parser does not know — this fails.
+  it("refuses a value flag with no operand and an argument it does not know", () => {
+    for (const flag of ["--set", "--clone", "--change", "--limit", "--out"]) {
+      expect(() => parseRegressionArgs([flag], false), flag).toThrow(/usage.*needs a value/s);
+      expect(() => parseRegressionArgs([flag, "--limit", "2"], false), flag).toThrow(
+        /usage.*needs a value/s,
+      );
+    }
+    expect(() => parseRegressionArgs(["--limt", "3"], false)).toThrow(/usage.*unknown.*--limt/s);
+    expect(() => parseRegressionArgs(["stray"], false)).toThrow(/usage.*unknown.*stray/s);
   });
 
   it("writes the investigation and exits 0 even when everything was missed", async () => {

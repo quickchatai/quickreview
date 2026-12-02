@@ -6,7 +6,8 @@
 // reports progress and, when the run is over, the findings JSON the review
 // printed; `stop` cancels. Exit codes match `qcr scan`: 0 done, 1 refused
 // (failed, stopped, no such run, a target already under review), 2 usage,
-// 3 `status --wait` gave up at its `--timeout`.
+// 3 `status --wait` gave up: at its `--timeout`, or when it lost sight of a
+// container run (`CONTAINER_BEAT_STALE_MS`, src/containerbeat.ts).
 //
 // The registry lives under `home`: `runs/<id>/` holds run.json (what was
 // asked), output.jsonl (what the review printed), exit.json (written by the
@@ -72,6 +73,7 @@ import {
   unknownProfile,
   type ProfilePlace,
 } from "@quickchatai/pi-quickreview/src/profilelookup.js";
+import { CONTAINER_BEAT_STALE_MS, containerBeatStale } from "./containerbeat.js";
 import { parseReviewArgs } from "./reviewargs.js";
 import {
   REVIEW_SCHEMA_VERSION,
@@ -532,6 +534,18 @@ export async function runDetachedVerb(
     if (timeout !== undefined && deps.now() - t0 >= timeout * 1000) {
       const v = view(cur, deps.now());
       return emit(3, `${text(v)}\nstill running after ${timeout}s`, { ...v, timed_out: true });
+    }
+    // A container run's listing is as old as this call: once its driver has
+    // stopped beating, the wait cannot tell a container that is gone from one
+    // that is busy, and gives up for a fresh call, with a fresh list, to ask.
+    if (cur.run.container !== undefined && containerBeatStale(cur.dir, t0, deps.now())) {
+      const v = view(cur, deps.now());
+      return emit(
+        3,
+        `${text(v)}\nstopped waiting: its driver has written no heartbeat for ${CONTAINER_BEAT_STALE_MS / 1000}s, ` +
+          `and this call cannot see whether its container is still up; \`qcr review status ${cur.run.run_id}\` asks again`,
+        { ...v, timed_out: true },
+      );
     }
     await deps.sleep(POLL_MS);
     cur = observe(deps.home, cur.run.run_id, deps) ?? cur;

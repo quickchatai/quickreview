@@ -838,6 +838,38 @@ describe("qcr review --uncommitted", () => {
     expect(() => parseReviewArgs(["--uncommitted", "--base", "main"])).toThrow(/usage: qcr review/);
     expect(() => parseReviewArgs(["--uncommitted", "branch"])).toThrow(/usage: qcr review/);
   });
+
+  // `branch` names a target as a PR does: the two together are ambiguous,
+  // never read as the PR.
+  // MUTATION: drop the branch-with-a-PR refusal from parseReviewArgs — this fails.
+  it("refuses the branch target with a PR, in either order", () => {
+    for (const rest of [
+      ["branch", "12"],
+      ["12", "branch"],
+      ["branch", "https://github.com/o/r/pull/12"],
+    ])
+      expect(() => parseReviewArgs(rest), rest.join(" ")).toThrow(/choose one target/);
+  });
+
+  // Only the positional names the branch target: an option's value that
+  // happens to read `branch` (a base ref, a report file, a profile) is the
+  // option's, and leaves the target alone.
+  // MUTATION: test `rest.includes("branch")` for the target again — this fails.
+  it("never takes an option's value `branch` for the branch target", () => {
+    expect(parseReviewArgs(["--uncommitted", "--out", "branch"])).toMatchObject({
+      uncommitted: true,
+      out: "branch",
+    });
+    expect(parseReviewArgs(["--uncommitted", "--profile", "branch"])).toMatchObject({
+      uncommitted: true,
+      profile: "branch",
+    });
+    expect(parseReviewArgs(["--diff", "p.patch", "--out", "branch"])).toMatchObject({
+      diff: "p.patch",
+      out: "branch",
+    });
+    expect(parseReviewArgs(["--base", "branch"])).toMatchObject({ base: "branch" });
+  });
 });
 
 describe("qcr review --diff", () => {
@@ -1379,6 +1411,39 @@ describe("qcr review --debug-pi", () => {
     expect(h.text()).toMatch(/c breaks the build/);
     // the real runtime path was never taken (piBin "false" would have failed it)
     expect(h.text()).not.toMatch(/could not run/);
+  });
+
+  // Interactive pi meters nothing and has no deadline (src/engine/debugpi.ts):
+  // a priced debug round is never promised the hard stop a review gets, in
+  // the price line before it starts or in the help.
+  // MUTATION: keep `cap` for a debug round in reviewapi.ts's price line — this fails.
+  it("promises no hard stop: the price line and the help say a debug round is ended in pi", async () => {
+    const repo = mkRepo("debug-nocap");
+    setLimit(repo, 1000);
+    const pi = happyPi("debug-nocap");
+    const { runOneShot } = await import("@quickchatai/pi-quickreview/src/oneshot.js");
+    const h = harness({ repo, piBin: "false" });
+    const specs: Array<Record<string, unknown>> = [];
+    const code = await runReviewCli(["--debug-pi"], false, {
+      ...h.deps,
+      debugPi: async (spec) => {
+        specs.push(spec as unknown as Record<string, unknown>);
+        return runOneShot({ ...spec, runtime: piCliRuntime({ bin: pi.bin }) });
+      },
+    });
+    expect(code, h.text()).toBe(0);
+    const priceLine = h.lines.find((l) => /^\s*price: /.test(l)) ?? "";
+    expect(priceLine).toMatch(/\$\d/);
+    expect(priceLine).not.toMatch(/stops/);
+    expect(priceLine).toMatch(/debug round has no dollar stop and no time limit/);
+    expect(specs[0]!["capUsd"]).toBeUndefined();
+    // a review still stops hard at the cap shown
+    const plain = harness({ repo, piBin: pi.bin });
+    expect(await runReviewCli(["--full"], false, plain.deps)).toBe(0);
+    expect(plain.text()).toMatch(/the run stops hard at \$/);
+
+    const help = reviewHelp().replace(/\s+/g, " ");
+    expect(help).toMatch(/--debug-pi[^]*no spending cap and no time limit/);
   });
 });
 

@@ -33,8 +33,9 @@
  * completed `forward` never covers a failed `delta`. A row with no strategy
  * counts every execution of its lens, as before. When a strategy row's lens
  * also ran executions with no recorded strategy (a pass launched without
- * its task file's name), which row each ran cannot be told: the gap is then
- * judged over the lens as a whole, failing toward blocking, and
+ * its task file's name), which row each ran cannot be told: unless the
+ * row's own executions completed it, the gap is then judged over the lens
+ * as a whole, failing toward blocking, and
  * `failedSecurityRows` answers unknown unless the lens completed every row.
  *
  * `failedSecurityRows` reads the same evidence for the security family's
@@ -144,11 +145,12 @@ function lensRowCounts(plan: readonly PassPlanEntry[]): Map<string, number> {
   return rows;
 }
 
-/** The counted rows that failed and never completed, in one phase. A
- * strategy row whose lens has executions with no recorded strategy is judged
- * over its lens as a whole — every execution against every row the phase
- * plans for the lens — so the gap fails toward blocking: a failed execution
- * with fewer completions than the lens's rows is missing. */
+/** The counted rows that failed and never completed, in one phase. A row
+ * whose own executions completed it is whole. Otherwise a strategy row whose
+ * lens has executions with no recorded strategy is judged over its lens as a
+ * whole — every execution against every row the phase plans for the lens —
+ * so the gap fails toward blocking: a failed execution with fewer
+ * completions than the lens's rows is missing. */
 function gapsOf(
   progress: RoundProgressSnapshot,
   obligations: ReadonlyMap<string, number>,
@@ -157,9 +159,13 @@ function gapsOf(
 ): Array<Omit<MissingPass, "phase">> {
   const out: Array<Omit<MissingPass, "phase">> = [];
   for (const [key, keyRows] of obligations) {
+    // The row's own executions completed it: positive evidence an untagged
+    // execution of its lens, which could have run any row, cannot undo.
+    const own = runsFor(progress, key, phase);
+    if (own.filter((a) => a.status === "completed").length >= keyRows) continue;
     const whole = untaggedRuns(progress, key, phase);
     const { lens } = keyParts(key);
-    const runs = whole ? lensRuns(progress, lens, phase) : runsFor(progress, key, phase);
+    const runs = whole ? lensRuns(progress, lens, phase) : own;
     const rows = whole ? Math.max(keyRows, lensRows.get(lens) ?? 0) : keyRows;
     const completed = runs.filter((a) => a.status === "completed").length;
     const failedRuns = runs.filter((a) => a.status === "failed");

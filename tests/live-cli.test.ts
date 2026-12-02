@@ -14,6 +14,7 @@ import {
 import { HEARTBEAT_FILE } from "@quickchatai/pi-quickreview/src/heartbeat.js";
 import { LIVE_MAIN_FILE, liveRoundDir } from "@quickchatai/pi-quickreview/src/live/events.js";
 import { createLiveWriter } from "@quickchatai/pi-quickreview/src/live/writer.js";
+import { CONTAINER_BEAT_STALE_MS } from "../src/containerbeat.js";
 import { runDetachedVerb, type DetachDeps } from "../src/reviewdetach.js";
 
 const tmp = mkdtempSync(join(tmpdir(), "live-cli-"));
@@ -286,6 +287,8 @@ describe("qcr live", () => {
     expect(lines.filter((l) => /agent settled/.test(l))).toHaveLength(2);
   });
 
+  // MUTATION: drop the heartbeat check from runLive's follow loop — the
+  // follow polls the stale listing for ever and this fails.
   it("stops following a container run whose driver's heartbeat has stopped", async () => {
     // The wrapper's container list is what it saw when this call started:
     // it still names a container that has since died.
@@ -299,7 +302,7 @@ describe("qcr live", () => {
     beat(100_000);
     let now = 101_000;
     let polls = 0;
-    const { deps } = cliDeps(home, {
+    const { deps, lines } = cliDeps(home, {
       alive: () => {
         throw new Error("a container run has no pid");
       },
@@ -310,11 +313,69 @@ describe("qcr live", () => {
         if (polls > 5) throw new Error("still following a dead container");
         // the beat advanced once, then the container died
         if (polls === 1) beat(102_000);
-        now += 10_000;
+        now += (CONTAINER_BEAT_STALE_MS * 2) / 3;
       },
     });
     expect(await runLive([runId, "--follow"], false, deps)).toBe(0);
+    // One poll saw the beat advance within the bound; the next found it stale.
     expect(polls).toBe(2);
+    expect(lines.at(-1)).toMatch(/stopped following: .*no heartbeat/);
+  });
+
+  // A container run's listing (QCR_LIVE_REVIEWS) is as old as the call: a
+  // follow that keeps reading it never sees the container go. Once the
+  // driver's heartbeat stops, the follow stops and says why.
+  // MUTATION: drop the heartbeat check from runLive's follow loop — the
+  // follow polls the stale listing for ever and this fails.
+  it("stops following a container run whose driver stopped beating, though the call's listing still has it", async () => {
+    const { home, runId } = registry({ container: "qcr-review-x" });
+    const clock = { t: 5_000_000 };
+    let polls = 0;
+    const { deps, lines } = cliDeps(home, {
+      alive: () => {
+        throw new Error("a container run has no pid");
+      },
+      liveContainers: () => new Set(["qcr-review-x"]),
+      now: () => clock.t,
+      sleep: async (ms) => {
+        clock.t += ms;
+        if (++polls > 10_000) throw new Error("still following a run nobody can see");
+      },
+    });
+    expect(await runLive([runId, "--follow"], false, deps)).toBe(0);
+    expect(clock.t - 5_000_000).toBeGreaterThan(CONTAINER_BEAT_STALE_MS);
+    expect(lines.at(-1)).toMatch(/stopped following: .*no heartbeat/);
+  });
+
+  it("keeps following a container run whose driver beats", async () => {
+    const { home, runId, roundDir } = registry({ container: "qcr-review-x" });
+    const dir = join(home, "runs", runId);
+    const clock = { t: 5_000_000 };
+    let polls = 0;
+    const { deps, lines } = cliDeps(home, {
+      liveContainers: () => new Set(["qcr-review-x"]),
+      now: () => clock.t,
+      sleep: async (ms) => {
+        clock.t += ms;
+        writeFileSync(
+          join(dir, HEARTBEAT_FILE),
+          JSON.stringify({ seq: ++polls, at: clock.t, pid: 1, deadline_at: null, pgids: [] }),
+        );
+        if (clock.t - 5_000_000 > 3 * CONTAINER_BEAT_STALE_MS) {
+          const more = createLiveWriter({ dir: roundDir, env: {} }).main({
+            key: "review-x",
+            round: 2,
+            pr: 7,
+            session: "review-x",
+          });
+          more.feed({ type: "agent_settled", aborted: false });
+          more.close();
+        }
+      },
+    });
+    expect(await runLive([runId, "--follow"], false, deps)).toBe(0);
+    expect(lines.filter((l) => /agent settled/.test(l))).toHaveLength(1);
+    expect(lines.join("\n")).not.toMatch(/stopped following/);
   });
 
   it("refuses clearly: no run, no log yet, bad arguments", async () => {

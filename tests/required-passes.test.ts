@@ -387,6 +387,22 @@ CASES.push(
     ]),
     expected: "complete",
   },
+  // A delta that completed under its own strategy is positive evidence for
+  // its row: an untagged chain execution that failed could have been any
+  // row, and cannot un-complete the one that completed.
+  // MUTATION: drop the own-strategy completion check from gapsOf (or from
+  // gap() in required-passes.py) — the untagged failure drags the completed
+  // delta into the lens-wide count (1 of 3 rows) and this reads missing.
+  {
+    name: "a delta completed under its own strategy is whole, whatever an untagged chain run did",
+    plan: CHAIN_PLAN,
+    progress: snapshot(3, [
+      agent("pass-baseline", "completed"),
+      chainRun("delta", "completed"),
+      chainRun(undefined, "failed", CHAIN_TIMEOUT),
+    ]),
+    expected: "complete",
+  },
   {
     name: "a legacy required row with no strategy counts every execution of its lens",
     plan: [row(CHAIN, true)],
