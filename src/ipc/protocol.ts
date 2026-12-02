@@ -194,7 +194,8 @@ function str(o: Record<string, unknown>, key: string, max = 256): string {
   return x;
 }
 
-function nat(o: Record<string, unknown>, key: string): number {
+/** A non-negative safe integer field; shared with worker-spec validation. */
+export function nat(o: Record<string, unknown>, key: string): number {
   const x = o[key];
   if (typeof x !== "number" || !Number.isSafeInteger(x) || x < 0)
     throw new IpcError("bad_request", `\`${key}\` must be a non-negative integer`);
