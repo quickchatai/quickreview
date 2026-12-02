@@ -127,7 +127,8 @@ export function parseThreatModel(text: string, source: ThreatModel["source"]): T
   for (const line of kept.split(/\r?\n/)) {
     const f = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
     if (fence !== null) {
-      if (f && f[1]![0] === fence.ch && f[1]!.length >= fence.len && f[2]!.trim() === "") fence = null;
+      if (f && f[1]![0] === fence.ch && f[1]!.length >= fence.len && f[2]!.trim() === "")
+        fence = null;
       continue;
     }
     if (f) {
@@ -214,7 +215,10 @@ export function threatModelHitFiles(
         for (const f of fired) matched.add(f);
       }
     }
-    return { globs, files: files.filter((f) => matched.has(f)).filter((f, i, a) => a.indexOf(f) === i) };
+    return {
+      globs,
+      files: files.filter((f) => matched.has(f)).filter((f, i, a) => a.indexOf(f) === i),
+    };
   };
   return { entry: hits(tm.entryPoints), control: hits(tm.controls), sink: hits(tm.sinks) };
 }

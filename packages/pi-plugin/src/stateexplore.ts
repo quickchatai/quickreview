@@ -2900,8 +2900,7 @@ function protoScopes(text: string, ids: Map<string, number>): number[] {
       else if (ch === "/" && code[i + 1] === "/") {
         cut = i;
         break;
-      }
-      else if (ch === "{") {
+      } else if (ch === "{") {
         // A header whose brace is on the next line reads from `carry`.
         const before = code.slice(Math.max(0, i - PROTO_SCOPE_HEAD), i);
         const m = PROTO_SCOPE_RE.exec(

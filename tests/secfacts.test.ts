@@ -328,9 +328,9 @@ describe("unique-without-index", () => {
     const io = repo({
       "accounts/models.py": "class User(Model):\n    email = models.EmailField(unique=True)\n",
     });
-    expect(statuses(computeSecurityFacts([service, bare], io), "unique-without-index")).not.toContain(
-      "clear",
-    );
+    expect(
+      statuses(computeSecurityFacts([service, bare], io), "unique-without-index"),
+    ).not.toContain("clear");
     expect(statuses(computeSecurityFacts([service, bare], io), "unique-without-index")).toContain(
       "unknown",
     );

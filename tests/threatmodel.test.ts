@@ -101,7 +101,10 @@ describe("parseThreatModel", () => {
   });
 
   it("keeps a section whose heading has a parenthetical and then trailing punctuation", () => {
-    const tm = parseThreatModel("## Sinks (raw SQL):\n- `a.py`\n## Controls (auth).\n- `b.py`\n", "repo");
+    const tm = parseThreatModel(
+      "## Sinks (raw SQL):\n- `a.py`\n## Controls (auth).\n- `b.py`\n",
+      "repo",
+    );
     expect(tm.sinks).toEqual(["`a.py`"]);
     expect(tm.controls).toEqual(["`b.py`"]);
   });
