@@ -12,6 +12,7 @@ import {
   readlinkSync,
   realpathSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -612,6 +613,42 @@ describe("migrateProfiles", () => {
     expect(readFileSync(join(home, "house-real", "addenda", "10-rule.md"), "utf8")).toBe("real\n");
   });
 
+  // The compose route mounts the config home somewhere else
+  // (/opt/quickreview/config-home): a link migrate writes between two
+  // profiles of the home must name its target relative to the home, or it
+  // resolves to the host's path, which the container does not have.
+  // MUTATION: write the alias's absolute target (or the repaired descendant
+  // link's) — the reads through the moved home fail.
+  it("links between profiles of the home stay relative, so the home resolves wherever it is mounted", () => {
+    const from = join(root, "profiles");
+    put(join(from, "house-real", "addenda", "10-rule.md"), "real\n");
+    symlinkSync("house-real", join(from, "house"));
+    putProfile(root, "other", "sib\n");
+    symlinkSync(
+      join(from, "other", "addenda", "10-rule.md"),
+      join(from, "house-real", "addenda", "abs-sibling.md"),
+    );
+    expect(migrateProfiles({ root, env }).map((o) => [o.kind, o.name])).toEqual([
+      ["moved", "house"],
+      ["moved", "house-real"],
+      ["moved", "other"],
+    ]);
+    const home = join(configHome(env), "profiles");
+    expect(readlinkSync(join(home, "house"))).toBe("house-real");
+    expect(readlinkSync(join(home, "house-real", "addenda", "abs-sibling.md"))).toBe(
+      join("..", "..", "other", "addenda", "10-rule.md"),
+    );
+    // The home, mounted elsewhere: every profile still reads.
+    const mounted = join(dir, "mounted-config-home");
+    renameSync(configHome(env), mounted);
+    expect(readFileSync(join(mounted, "profiles", "house", "addenda", "10-rule.md"), "utf8")).toBe(
+      "real\n",
+    );
+    expect(
+      readFileSync(join(mounted, "profiles", "house", "addenda", "abs-sibling.md"), "utf8"),
+    ).toBe("sib\n");
+  });
+
   it("links inside a moved profile keep their referents, inside it, in a moved sibling or left behind", () => {
     const from = join(root, "profiles");
     putProfile(root, "house", "own\n");
@@ -636,10 +673,9 @@ describe("migrateProfiles", () => {
     ]);
     const home = join(configHome(env), "profiles", "house");
     for (const [at, , bytes] of links) expect(readFileSync(join(home, at), "utf8"), at).toBe(bytes);
-    // A link into a tree that moved points at the home's copy, never back into the checkout.
-    expect(readlinkSync(join(home, "addenda", "abs-inner.md"))).toBe(
-      join(home, "shared", "rule.md"),
-    );
+    // A link into a tree that moved points at the home's copy, never back into
+    // the checkout — named relative to the home, which is mounted elsewhere.
+    expect(readlinkSync(join(home, "addenda", "abs-inner.md"))).toBe("../shared/rule.md");
     expect(readlinkSync(join(home, "addenda", "rel-inner.md"))).toBe("../shared/rule.md");
     expect(realpathSync(join(home, "addenda", "abs-sibling.md"))).toBe(
       realpathSync(join(configHome(env), "profiles", "other", "addenda", "10-rule.md")),

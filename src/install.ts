@@ -269,6 +269,15 @@ function linksInto(dir: string, target: string): boolean {
   return walk(dir);
 }
 
+/** What a link migrate writes at `at` names for `target`: relative when both
+ * lie under `base` (the config home's `profiles/`), so the link resolves
+ * wherever the home is mounted — the compose route mounts it at
+ * /opt/quickreview/config-home, where the host's absolute path does not
+ * exist — and absolute otherwise (a referent left outside the home). */
+function homeLinkTarget(base: string, at: string, target: string): string {
+  return within(base, at) && within(base, target) ? relative(dirname(at), target) : target;
+}
+
 function sameTree(a: string, b: string): boolean {
   const left = treeFiles(a);
   const right = treeFiles(b);
@@ -404,7 +413,7 @@ function repairProfileLinks(plan: ProfileRepairPlan): void {
     }
     const tmp = `${at}.${randomUUID()}.tmp`;
     try {
-      symlinkSync(target, tmp);
+      symlinkSync(homeLinkTarget(plan.to, at, target), tmp);
       renameSync(tmp, at);
     } finally {
       rmSync(tmp, { force: true });
@@ -566,8 +575,12 @@ export function migrateProfiles(opts: { root: string; env?: InstallEnv }): Profi
     mkdirSync(toBase, { recursive: true, mode: 0o700 });
     if (lstatSync(from).isSymbolicLink()) {
       // A linked pack stays linked: re-point from the home at its real target
-      // (a relative link renamed as-is would resolve against the home).
-      symlinkSync(linkTargetNow(linkTargets.get(name) ?? realpathSync(from)), to);
+      // (a relative link renamed as-is would resolve against the home) — a
+      // sibling that moved into the home too is named relative to it.
+      symlinkSync(
+        homeLinkTarget(toBase, to, linkTargetNow(linkTargets.get(name) ?? realpathSync(from))),
+        to,
+      );
       unlinkSync(from);
       outcomes.push({ kind: "moved", name, from, to });
       continue;
