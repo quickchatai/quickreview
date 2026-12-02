@@ -688,7 +688,7 @@ export function recordingMemoryStore(seed: MemoryEntry[] = []): RecordingMemoryS
       }
       if (op.op === "edit") {
         const tags = tagsOf(op.text);
-        entries[at] = { ...entry, text: op.text.trim(), tags, pinned: tags.includes("pinned"), hash: hash(op.text.trim()) };
+        entries[at] = { ...entry, text: op.text.trim(), tags, links: linksOf(op.text), pinned: tags.includes("pinned"), hash: hash(op.text.trim()) };
       }
       return Promise.resolve({ ok: true, message: `ok: ${op.op}` });
     },

@@ -715,3 +715,21 @@ describe("import identity after destination housekeeping", () => {
     expect(inner.entries).toHaveLength(0);
   });
 });
+
+describe("recordingMemoryStore edit keeps links current", () => {
+  it("an edit recomputes the entry's links from the new text", async () => {
+    const store = recordingMemoryStore();
+    await store.apply({ op: "note", text: "#a see [[old-link]]" });
+    const e = (await store.read())[0]!;
+    expect(e.links).toEqual(["old-link"]);
+    await store.apply({
+      op: "edit",
+      id: e.id,
+      ts: e.ts,
+      block: e.block,
+      expect: e.hash,
+      text: "#a see [[new-link]]",
+    });
+    expect((await store.read())[0]!.links).toEqual(["new-link"]);
+  });
+});

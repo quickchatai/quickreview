@@ -116,8 +116,19 @@ export interface OvSessionLifecycleOptions {
 const DEFAULT_LIFECYCLE_TIMEOUT_MS = 5_000;
 
 /** Resolve `fallback` if `p` has not settled within `ms`. Never rejects. */
-async function withDeadline<T>(p: Promise<T>, ms: number, fallback: T): Promise<T> {
-  const outcome = await withinBudget(p.catch(() => fallback), ms);
+async function withDeadline<T>(
+  p: Promise<T>,
+  ms: number,
+  fallback: T,
+  onError?: (err: unknown) => void,
+): Promise<T> {
+  const outcome = await withinBudget(
+    p.catch((err: unknown) => {
+      onError?.(err);
+      return fallback;
+    }),
+    ms,
+  );
   return outcome.kind === "done" ? outcome.value : fallback;
 }
 
@@ -148,8 +159,11 @@ export function openVikingSessionLifecycle(
         return false;
       }
       let out: { ok: boolean; status: number; conflict?: boolean; busy?: boolean } = fail;
+      let cause = "";
       try {
-        out = await withDeadline(api.createSession(sessionId), timeoutMs, fail);
+        out = await withDeadline(api.createSession(sessionId), timeoutMs, fail, (err) => {
+          cause = `: ${err instanceof Error ? err.message : String(err)}`;
+        });
       } catch {
         out = fail;
       }
@@ -160,15 +174,21 @@ export function openVikingSessionLifecycle(
         log(`openviking: session ${sessionId} already exists — reusing it`);
         return true;
       }
-      log(`openviking: could not create session ${sessionId} (${out.status || "no answer"}) — the PR runs without a raw tier`);
+      log(`openviking: could not create session ${sessionId} (${out.status || "no answer"}${cause}) — the PR runs without a raw tier`);
       return false;
     },
     async remove(sessionId: string): Promise<boolean> {
       let out: { ok: boolean; status: number } = fail;
+      let cause = "";
       try {
         let pending = deleting.get(sessionId);
         if (!pending) {
-          pending = Promise.resolve().then(() => api.deleteSession(sessionId)).catch(() => fail);
+          pending = Promise.resolve()
+            .then(() => api.deleteSession(sessionId))
+            .catch((err: unknown) => {
+              cause = `: ${err instanceof Error ? err.message : String(err)}`;
+              return fail;
+            });
           deleting.set(sessionId, pending);
           const current = pending;
           void pending.then(() => { if (deleting.get(sessionId) === current) deleting.delete(sessionId); });
@@ -179,7 +199,7 @@ export function openVikingSessionLifecycle(
       }
       // 404 is the desired end state, not a failure: nothing is left to delete.
       if (out.ok || out.status === 404) return true;
-      log(`openviking: could not delete session ${sessionId} (${out.status || "no answer"}) — it will linger on the server`);
+      log(`openviking: could not delete session ${sessionId} (${out.status || "no answer"}${cause}) — it will linger on the server`);
       return false;
     },
     ...(api.listSessions
