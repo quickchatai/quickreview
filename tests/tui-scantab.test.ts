@@ -728,7 +728,43 @@ describe("the stop control", () => {
       expect(app.view.noticeLine).toBe("scan scan-2 stopped — what finished is in the ledger");
     });
   });
+
+  // A run the store has read but no frame has shown (a reload the screen has
+  // not caught up with) is never stopped: the request names only the run the
+  // header last painted running.
+  // MUTATION: stop the store's current run (`isRunning(deps)`) instead of the
+  // painted one — the first x asks to stop scan-3, unseen, and this fails.
+  it("x stops only the run the frame painted: one read since is refused, painted, then stoppable", async () => {
+    const { app, s, type } = rig();
+    await driving(app, () => {
+      type("x"); // a key paints the frame: scan-2, running
+      const first = JSON.parse(readFileSync(join(s.home, SCAN_STOP_FILE), "utf8"));
+      expect(first).toMatchObject({ run: "scan-2" });
+      rerun(s.home, (run) => {
+        run.id = "scan-3";
+        run.sha = "99bb000".padEnd(40, "0");
+      });
+      s.store.reload(); // read, not painted
+      type("x");
+      expect(JSON.parse(readFileSync(join(s.home, SCAN_STOP_FILE), "utf8")).id).toBe(first.id);
+      expect(app.view.noticeLine).toMatch(/nothing stopped: the run changed since it was shown/);
+      // The refusal's notice repainted the frame: scan-3 is on screen now.
+      expect(painted(app)).toContain("SCAN @99bb000");
+      type("x");
+      expect(JSON.parse(readFileSync(join(s.home, SCAN_STOP_FILE), "utf8"))).toMatchObject({
+        run: "scan-3",
+      });
+    });
+  });
 });
+
+/** Rewrite the stored current run in place. */
+function rerun(home: string, edit: (run: Record<string, unknown>) => void): void {
+  const path = join(home, "scan", "run.json");
+  const stored = JSON.parse(readFileSync(path, "utf8"));
+  edit(stored.current);
+  writeFileSync(path, JSON.stringify(stored));
+}
 
 describe("pending answers", () => {
   it("a second click supersedes the first — the overwritten request is never waited on", async () => {

@@ -506,6 +506,10 @@ export interface ScanTabState {
    * not been on screen, so nothing is approved or toggled the operator did
    * not see. */
   shown: string | null;
+  /** The id of the run the last painted header showed running — written by
+   * the frame; null when it showed none. `x` stops that run only: one the
+   * store read since has not been on screen. */
+  shownRun: string | null;
   /** Request ids the companion has not answered yet. */
   pending: Array<{ kind: "stage2" | "stop"; id: string }>;
   /** Lines the mouse wheel has scrolled into the selected finding's detail
@@ -591,6 +595,10 @@ function proposalOf(deps: ScanTabDeps): StoredStage2Proposal | null {
 /** Why ⏎ or space on the plan did nothing: the store holds a proposal the
  * plan has not painted yet (`ScanTabState.shown`). */
 const UNSEEN_PLAN = "the proposal changed since it was shown — look at the new one first";
+
+/** Why `x` did nothing: the store holds a running run the header has not
+ * painted yet (`ScanTabState.shownRun`). */
+const UNSEEN_RUN = "the run changed since it was shown — look at it first";
 
 function keptIds(st: ScanTabState, p: StoredStage2Proposal): string[] {
   const off = st.planOff.key === p.key ? st.planOff.rows : [];
@@ -977,6 +985,8 @@ export function renderScanTab(
     rule(cols, "┌", "┐", [`${HEADING}quickreview${RESET}`, modeBadge(app.dryRun), "scan"]),
   );
   const header = headerLines(deps, app.repo);
+  // What this header shows running is what `x` may stop (`ScanTabState.shownRun`).
+  st.shownRun = runningRun(deps)?.id ?? null;
   header.forEach((h, k) =>
     frame.boxRow(1 + k, [{ text: ` ${truncate(h, cols - 3)}`, width: cols - 2 }]),
   );
@@ -1136,6 +1146,7 @@ export function installScanTab(app: App, deps: ScanTabDeps): ScanTabState {
     planSel: 0,
     planOff: { key: "", rows: [] },
     shown: null,
+    shownRun: null,
     pending: [],
     scroll: 0,
     scrollMax: 0,
@@ -1299,8 +1310,15 @@ export function installScanTab(app: App, deps: ScanTabDeps): ScanTabState {
           theApp.repaint();
           return true;
         case "x": {
+          // Only the run the header last painted running is stopped: one the
+          // store read since has not been on screen. The notice repaints,
+          // so the next x is on what is shown now.
           const run = isRunning(deps)!;
-          const r = clickStopScan(deps.store.home, run.id, now());
+          if (st.shownRun === null || run.id !== st.shownRun) {
+            theApp.notice(`nothing stopped: ${UNSEEN_RUN}`);
+            return true;
+          }
+          const r = clickStopScan(deps.store.home, st.shownRun, now());
           if (r.ok) track("stop", r.request);
           theApp.notice(r.line);
           return true;
