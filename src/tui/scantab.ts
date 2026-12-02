@@ -38,7 +38,11 @@
 // shown as interrupted, never as "no scan"; no action is offered from a value
 // that was not read.
 import { foldTier } from "@quickchatai/pi-quickreview/src/types.js";
-import { NO_PRICE_NO_STOP, scanRanUnpriced } from "@quickchatai/pi-quickreview/src/pricing.js";
+import {
+  hardStopWords,
+  NO_PRICE_NO_STOP,
+  scanRanUnpriced,
+} from "@quickchatai/pi-quickreview/src/pricing.js";
 import { FINDING_STATES } from "../setup/scanreport.js";
 import type { App } from "./app.js";
 import { barHeight, paintCmdBar, type BarButton, type LiveKeys } from "./cmdbar.js";
@@ -105,6 +109,11 @@ import {
 
 const SEVERITY_ORDER: readonly ScanSeverity[] = ["P0", "P1", "P2", "P3", "nit"];
 const STATES = FINDING_STATES;
+
+/** Text from the reviewed repository or a scan leaf (a path, a unit name, a
+ * kind) on one line, as text: its terminal controls dropped, its whitespace
+ * one space. A tracked file name may carry escape bytes. */
+const asText = (s: string): string => sanitizeText(s).replace(/\s+/g, " ");
 
 export interface ScanFilter {
   state?: FindingState;
@@ -382,7 +391,7 @@ const MAX_ASK_LINES = 40;
 
 function findingLine(f: ScanFinding): string {
   const claim = f.claim.replace(/\s+/g, " ").trim();
-  return `- ${f.fingerprint.slice(0, 12)} ${f.severity} ${(f.lenses?.length ?? 0) > 1 ? f.lenses!.join("+") : f.lens} ${sanitizeText(f.path).replace(/\s+/g, " ")}:${f.start} — ${claim.length > 140 ? `${claim.slice(0, 139)}…` : claim}`;
+  return `- ${f.fingerprint.slice(0, 12)} ${f.severity} ${(f.lenses?.length ?? 0) > 1 ? f.lenses!.join("+") : f.lens} ${asText(f.path)}:${f.start} — ${claim.length > 140 ? `${claim.slice(0, 139)}…` : claim}`;
 }
 
 function listed(fs: readonly ScanFinding[]): string[] {
@@ -491,6 +500,12 @@ export interface ScanTabState {
   /** Runnable rows toggled off, for the proposal key they were toggled on
    * (a new proposal starts with every row kept). */
   planOff: { key: string; rows: string[] };
+  /** The key of the proposal the last painted plan pane showed — written by
+   * the frame; null when it showed none. ⏎ and space act on that proposal
+   * only: one the store read since (a poll, the reload after a refusal) has
+   * not been on screen, so nothing is approved or toggled the operator did
+   * not see. */
+  shown: string | null;
   /** Request ids the companion has not answered yet. */
   pending: Array<{ kind: "stage2" | "stop"; id: string }>;
   /** Lines the mouse wheel has scrolled into the selected finding's detail
@@ -561,6 +576,10 @@ const isRunning = (deps: ScanTabDeps): ScanRun | null => {
 function proposalOf(deps: ScanTabDeps): StoredStage2Proposal | null {
   return deps.store.proposal?.kind === "read" ? deps.store.proposal.proposal : null;
 }
+
+/** Why ⏎ or space on the plan did nothing: the store holds a proposal the
+ * plan has not painted yet (`ScanTabState.shown`). */
+const UNSEEN_PLAN = "the proposal changed since it was shown — look at the new one first";
 
 function keptIds(st: ScanTabState, p: StoredStage2Proposal): string[] {
   const off = st.planOff.key === p.key ? st.planOff.rows : [];
@@ -689,7 +708,7 @@ function headerLines(deps: ScanTabDeps, repo: string | undefined): string[] {
 }
 
 function findingTitle(f: ScanFinding): string {
-  return `${STATE_GLYPH[f.state] ?? "?"} ${f.severity} ${f.lens.replace(/^pass-/, "")}  ${sanitizeText(f.path).replace(/\s+/g, " ")}:${f.start}${isDoubted(f) ? "  ?" : ""}${f.not_reproduced ? "  ↺" : ""}${dismissedLookalike(f) ? "  ≈" : ""}`;
+  return `${STATE_GLYPH[f.state] ?? "?"} ${f.severity} ${asText(f.lens.replace(/^pass-/, ""))}  ${asText(f.path)}:${f.start}${isDoubted(f) ? "  ?" : ""}${f.not_reproduced ? "  ↺" : ""}${dismissedLookalike(f) ? "  ≈" : ""}`;
 }
 
 const TIER_TITLE: Record<ValidityView, string> = {
@@ -752,7 +771,7 @@ function detailLines(i: ReportItem | undefined, width: number): string[] {
     out.push(`${MUTED}${states.map(([s, n]) => `${n} ${s}`).join(" · ")}${RESET}`);
     out.push(`${MUTED}examples:${RESET}`);
     for (const f of i.findings.slice(0, 5)) {
-      out.push(`${sanitizeText(f.path).replace(/\s+/g, " ")}:${f.start}`);
+      out.push(`${asText(f.path)}:${f.start}`);
       out.push(...wrap(sanitizeText(f.claim), width - 2).map((l) => `  ${l}`));
     }
     if (i.findings.length > 5)
@@ -761,7 +780,7 @@ function detailLines(i: ReportItem | undefined, width: number): string[] {
   }
   const f = i.finding;
   out.push(
-    `${STRONG}${f.severity} ${f.lens.replace(/^pass-/, "")} · ${sanitizeText(f.path).replace(/\s+/g, " ")}:${f.start}${f.end !== f.start ? `-${f.end}` : ""}${RESET}  ${MUTED}${f.kind} · ${f.fingerprint.slice(0, 12)}${RESET}`,
+    `${STRONG}${f.severity} ${asText(f.lens.replace(/^pass-/, ""))} · ${asText(f.path)}:${f.start}${f.end !== f.start ? `-${f.end}` : ""}${RESET}  ${MUTED}${asText(f.kind)} · ${f.fingerprint.slice(0, 12)}${RESET}`,
   );
   out.push(...wrap(sanitizeText(f.claim), width));
   if (f.detail) out.push(...wrap(sanitizeText(`detail: ${f.detail}`), width));
@@ -818,6 +837,8 @@ function planRows(
 ): Array<ZonedRow<ScanAction>> {
   const right: Array<ZonedRow<ScanAction>> = [];
   const row = (chunks: Array<RowChunk<ScanAction>>): void => void right.push(zonedRow(chunks));
+  // What this frame shows is what ⏎ and space may act on (`ScanTabState.shown`).
+  st.shown = null;
   const read = deps.store.proposal;
   if (read === undefined) {
     row([
@@ -853,34 +874,34 @@ function planRows(
       text: `${sectionTitle("STAGE 2 PLAN", `proposed by the companion${depth} · @${short(p.sha)} · ${p.key.slice(0, 8)}`)}`,
     },
   ]);
+  st.shown = p.key;
   const off = st.planOff.key === p.key ? st.planOff.rows : [];
   const cap = Math.max(4, bodyRows - 9);
   const start = windowStart(st.planSel, p.rows.length, cap);
   p.rows.slice(start, start + cap).forEach((r, k) => {
     const i = start + k;
     const mark = r.status !== "run" ? "–" : off.includes(r.id) ? " " : "✓";
+    // A runnable row estimated at zero was priced on readings pi stamped at
+    // 0 (a model it has no price for): no price, never "$0.00".
     const what =
       r.status === "covered"
         ? `${MUTED}covered — free, not run again${RESET}`
         : r.status === "over-budget"
           ? `${WARN}over the budget — left out${RESET}`
-          : `${usd(r.estimate_usd)} ${priceIsMeasured(r.price) ? "meas" : `${MUTED}est${RESET}`}`;
+          : !(r.estimate_usd > 0)
+            ? `${WARN}no price${RESET}`
+            : `${usd(r.estimate_usd)} ${priceIsMeasured(r.price) ? "meas" : `${MUTED}est${RESET}`}`;
     const files = [...r.files, ...r.tests].length;
+    // The units are named from the reviewed tree: printed as text.
     const text = truncate(
-      `[${mark}] ${r.id} ${r.lens.replace(/^pass-/, "")}  ${foldTier(r.tier) ?? r.tier}${r.effort !== "tier" ? `/${r.effort}` : ""}  ${r.units.join("+")} (${files} files)  ${what}`,
+      `[${mark}] ${r.id} ${asText(r.lens.replace(/^pass-/, ""))}  ${foldTier(r.tier) ?? r.tier}${r.effort !== "tier" ? `/${r.effort}` : ""}  ${asText(r.units.join("+"))} (${files} files)  ${what}`,
       rightW - 3,
     );
     row([{ text: i === st.planSel ? selectedLine(text) : text, action: { t: "row", i } }]);
   });
   row([{ text: `${MUTED}${"─".repeat(Math.max(0, rightW - 3))}${RESET}` }]);
   const kept = keptRows(p.rows, off.length > 0 ? keptIds(st, p) : undefined);
-  const keptN = kept.ok ? kept.rows.length : 0;
-  const keptUsd = kept.ok ? (kept.cap_usd ?? p.cap_usd) : 0;
-  row([
-    {
-      text: `${STRONG}${keptN}/${p.runnable} row(s) · ${usd(keptUsd)}${RESET} — the hard stop: the run ends there`,
-    },
-  ]);
+  row([{ text: keptLine(kept, p) }]);
   row([
     {
       text: `${MUTED}${p.budget_usd === null ? "no budget" : `budget ${usd(p.budget_usd)}`}${p.over_budget_usd > 0 ? ` · ${usd(p.over_budget_usd)} over it, left out` : ""}${p.validator ? " · validator on" : ""}${RESET}`,
@@ -895,16 +916,30 @@ function planRows(
       row([{ text: l }]);
     if (sel.status !== "covered")
       row([{ text: truncate(`${MUTED}price: ${priceLabel(sel.price)}${RESET}`, rightW - 3) }]);
-    const names = [...sel.files, ...sel.tests].map((f) => f.path);
+    // Tracked file names from the reviewed repository: printed as text.
+    const names = [...sel.files, ...sel.tests].map((f) => asText(f.path));
     row([{ text: truncate(`${MUTED}${names.join(", ")}${RESET}`, rightW - 3) }]);
   }
   return right;
 }
 
+/** The plan's total line: the kept rows and the stop they run under — their
+ * dollar total, or, when pi priced them at zero, that there is no dollar
+ * stop (pricing.ts `hardStopWords`); a narrowing that keeps nothing says why. */
+function keptLine(kept: ReturnType<typeof keptRows>, p: StoredStage2Proposal): string {
+  if (!kept.ok) return `${STRONG}0/${p.runnable} row(s)${RESET} — ${kept.errors.join("; ")}`;
+  const n = `${kept.rows.length}/${p.runnable} row(s)`;
+  if (kept.rows.length === 0) return `${STRONG}${n}${RESET} — nothing to run`;
+  const total = kept.cap_usd ?? p.cap_usd;
+  return total > 0
+    ? `${STRONG}${n} · ${usd(total)}${RESET} — the hard stop: the run ends there`
+    : `${STRONG}${n}${RESET} · ${WARN}${hardStopWords(total)}${RESET} — pi priced the readings these rows are estimated from at zero, which is not a price`;
+}
+
 export function renderScanTab(
   deps: ScanTabDeps,
   st: ScanTabState,
-  app: { dryRun: boolean | undefined; repo?: string },
+  app: { dryRun: boolean | undefined; repo?: string; notice?: string | undefined },
   cols: number,
   rows: number,
 ): Frame {
@@ -955,7 +990,8 @@ export function renderScanTab(
               : u.progress === "pending"
                 ? `${MUTED}·${RESET}`
                 : " ";
-      const name = truncate(u.unit ?? "all", Math.max(4, leftW - 14));
+      // A unit is named from the reviewed tree: printed as text.
+      const name = truncate(u.unit === null ? "all" : asText(u.unit), Math.max(4, leftW - 14));
       // Counts come from the findings store: unknown when it was not read.
       const count = known ? String(u.count) : "—";
       const label = `${prog} ${name.padEnd(Math.max(4, leftW - 14))} ${count.padStart(4)}${u.hotspot ? ` ${WARN}▲${RESET}` : ""}`;
@@ -966,9 +1002,11 @@ export function renderScanTab(
   let right: Array<ZonedRow<ScanAction>>;
   if (st.pane === "plan") right = planRows(deps, st, rightW, bodyRows);
   else {
+    // No plan on screen: nothing it showed may be acted on.
+    st.shown = null;
     right = [];
     const row = (chunks: Array<RowChunk<ScanAction>>): void => void right.push(zonedRow(chunks));
-    const unitName = v.unit.unit ?? "all units";
+    const unitName = v.unit.unit === null ? "all units" : asText(v.unit.unit);
     const filt = hasFilter(st.filter) ? `· ${filterLabel(st.filter)} (F clears)` : "";
     row([
       {
@@ -1041,7 +1079,11 @@ export function renderScanTab(
 
   paintSplit(frame, { left, leftActions, right, leftW, rightW, top, bodyRows });
   paintCmdBar(frame, "scan", cols, rows, live.bar);
-  frame.set(rows - 1, rule(cols, "└", "┘", []));
+  // The App's notice — what became of a start or stop click, or why it was
+  // refused — on the tab's own frame: the board paints it in its pane
+  // header, and this tab is where those clicks are made.
+  const notice = app.notice ? asText(app.notice) : "";
+  frame.set(rows - 1, rule(cols, "└", "┘", notice === "" ? [] : [notice]));
   return frame;
 }
 
@@ -1055,6 +1097,7 @@ export function installScanTab(app: App, deps: ScanTabDeps): ScanTabState {
     pane: "findings",
     planSel: 0,
     planOff: { key: "", rows: [] },
+    shown: null,
     pending: [],
     scroll: 0,
     scrollMax: 0,
@@ -1104,7 +1147,7 @@ export function installScanTab(app: App, deps: ScanTabDeps): ScanTabState {
       const frame = renderScanTab(
         deps,
         st,
-        { dryRun: theApp.view.dryRun, repo: theApp.view.repo },
+        { dryRun: theApp.view.dryRun, repo: theApp.view.repo, notice: theApp.view.noticeLine },
         cols,
         rows,
       );
@@ -1169,12 +1212,22 @@ export function installScanTab(app: App, deps: ScanTabDeps): ScanTabState {
         case "enter": {
           if (st.pane !== "plan" || !offered("\r")) return false;
           const p = proposalOf(deps)!;
+          // Only the proposal the plan last painted is approved: one the
+          // store read since has not been on screen. The notice repaints,
+          // so the next ⏎ is on what is shown now.
+          if (p.key !== st.shown) {
+            theApp.notice(`stage 2 not started: ${UNSEEN_PLAN}`);
+            return true;
+          }
           const kept = keptIds(st, p);
           const all = kept.length === p.rows.filter((r) => r.status === "run").length;
           const r = clickStartStage2(deps.store.home, p.key, now(), all ? undefined : kept);
           if (r.ok) track("stage2", r.request);
-          theApp.notice(r.line);
+          // Read the proposal on disk BEFORE the notice repaints: after a
+          // refusal the replacement is what the frame shows, so no key can
+          // reach a proposal the operator has not seen.
           deps.store.reload();
+          theApp.notice(r.line);
           return true;
         }
         case "char":
@@ -1187,6 +1240,11 @@ export function installScanTab(app: App, deps: ScanTabDeps): ScanTabState {
       switch (ch) {
         case " ": {
           const p = proposalOf(deps)!;
+          // A row of a proposal no frame has shown is never toggled.
+          if (p.key !== st.shown) {
+            theApp.notice(`nothing toggled: ${UNSEEN_PLAN}`);
+            return true;
+          }
           const row = p.rows[st.planSel]!;
           if (st.planOff.key !== p.key) st.planOff = { key: p.key, rows: [] };
           st.planOff.rows = st.planOff.rows.includes(row.id)

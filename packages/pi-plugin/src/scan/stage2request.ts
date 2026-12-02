@@ -34,6 +34,7 @@
 // engine's), `scan/stage2-start.json` (the TUI's request),
 // `scan/stage2-start-result.json` (the engine's answer).
 import { join } from "node:path";
+import { hardStopWords } from "../pricing.js";
 import { readTextIfPresent, writeAtomic } from "./channelfs.js";
 import type { ScanDepth } from "../reviewconfig.js";
 import type { RowPrice, Stage2Floor, Stage2Row, Stage2RowRequest } from "./stage2.js";
@@ -282,8 +283,6 @@ export function readStage2StartResult(home: string, id: string): Stage2StartResu
 
 // ---- the TUI's click -------------------------------------------------------------
 
-const usd = (n: number): string => `$${n.toFixed(2)}`;
-
 /**
  * The click: ask the companion to start the proposal whose key the TUI
  * showed — its kept rows when the operator toggled some off. The notice line
@@ -300,7 +299,8 @@ export function clickStartStage2(
   return {
     ok: true,
     request: r.request.id,
-    line: `stage 2 asked to start — ${r.rows} row(s), hard stop ${usd(r.cap_usd)}; the companion starts it within seconds`,
+    // A total pi priced at zero is no stop (pricing.ts `hardStopWords`).
+    line: `stage 2 asked to start — ${r.rows} row(s), ${hardStopWords(r.cap_usd)}; the companion starts it within seconds`,
   };
 }
 
