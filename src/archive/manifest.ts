@@ -154,6 +154,11 @@ export interface DuplicateEntry {
   removed_at: string;
 }
 
+/** The identity under which a duplicate removal is on record (retry dedupe). */
+export function duplicateKey(e: Pick<DuplicateEntry, "path" | "bytes" | "sha256">): string {
+  return JSON.stringify([e.path, e.bytes, e.sha256]);
+}
+
 export interface RestoredFile extends IdentityFields {
   source: string;
   archive: string;

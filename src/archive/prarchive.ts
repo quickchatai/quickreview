@@ -104,6 +104,7 @@ import {
   type FileEntry,
   type Manifest,
   type SettledRecord,
+  duplicateKey,
 } from "./manifest.js";
 import { OWN_GZIP_CLASSES, prInventory, type LiveListing, type SpanMeter } from "./prfiles.js";
 import { armArchiveRow, finishArchiveRow } from "./rows.js";
@@ -837,10 +838,7 @@ export async function archivePr(deps: PrPassDeps, pr: number): Promise<PrPassRes
         };
         const recorded = manifest.entries.some(
           (e) =>
-            e.kind === "duplicate_removed" &&
-            e.path === entry.path &&
-            e.bytes === entry.bytes &&
-            e.sha256 === entry.sha256,
+            e.kind === "duplicate_removed" && duplicateKey(e) === duplicateKey(entry),
         );
         if (!recorded) {
           await commit((next) => next.entries.push({ pass: passId, ...entry, removed_at: now() }));
