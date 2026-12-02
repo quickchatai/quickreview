@@ -1163,7 +1163,7 @@ export async function cmdRegression(rest: string[], json: boolean): Promise<numb
   return runRegressionCli(args, {
     loadCaseSet: (p) => readCaseSet(p ?? join(root, DEFAULT_CASE_SET)),
     gate,
-    makeReplay: async (g) => {
+    makeReplay: async (g, progress) => {
       const io = await nodeReplayIo({ cfg, sandboxRoot: root, scratchRoot });
       return new ScratchReplay({
         gate: g,
@@ -1172,7 +1172,7 @@ export async function cmdRegression(rest: string[], json: boolean): Promise<numb
         scratchRoot,
         io,
         ...(args.clonePath !== undefined ? { baseClone: args.clonePath } : {}),
-        log: (l) => console.log(l),
+        log: progress,
       }).replay;
     },
     reportPath: (ranAt) => regressionReportPath(root, stateDir(), ranAt),
@@ -1181,6 +1181,7 @@ export async function cmdRegression(rest: string[], json: boolean): Promise<numb
       writeFileSync(p, body);
     },
     log: (line) => console.log(line),
+    warn: (line) => console.error(line),
   });
 }
 
