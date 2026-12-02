@@ -106,6 +106,7 @@ import {
   type FileEntry,
   type Manifest,
   type SettledRecord,
+  duplicateKey,
 } from "./manifest.js";
 import { OWN_GZIP_CLASSES, prInventory, type LiveListing, type SpanMeter } from "./prfiles.js";
 import { armArchiveRow, finishArchiveRow } from "./rows.js";

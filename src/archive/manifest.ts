@@ -155,8 +155,8 @@ export interface DuplicateEntry {
 }
 
 /** A duplicate removal's identity: the replay-admission key shared by the PR
- * pass and the store writer. */
-export function duplicateKey(e: { path: string; bytes: number; sha256: string }): string {
+ * pass and the store writer (retry dedupe). */
+export function duplicateKey(e: Pick<DuplicateEntry, "path" | "bytes" | "sha256">): string {
   return JSON.stringify([e.path, e.bytes, e.sha256]);
 }
 
