@@ -145,7 +145,9 @@ function fakeTerminal() {
     rows: 48,
     write: (s: string) => {
       written.push(s);
-      if (stripAnsi(s).includes("quickreview")) painted();
+      // The top bar, not the word: a pre-start notice can name a
+      // `quickreview-…` container.
+      if (/┌ quickreview/.test(stripAnsi(s))) painted();
       return true;
     },
   });
