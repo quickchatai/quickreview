@@ -289,9 +289,15 @@ export class HomeModel {
     if (o.adapters.loginOwner) this.state.loginHealth = PENDING;
   }
 
-  /** The session ended: no timer fires and no preview runs. Runs go on. */
+  /** The session ended: no timer fires and no preview runs. Runs go on;
+   * the memory forward the reviews port held for them closes with it. */
   dispose(): void {
     this.disposed = true;
+    try {
+      this.o.adapters.reviews.close?.();
+    } catch {
+      // letting go never costs the session's end
+    }
     this.pricer?.();
     this.pricer = null;
     this.pricing?.stop.abort();

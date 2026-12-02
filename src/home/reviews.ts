@@ -8,8 +8,12 @@
 //              in this process: `<PR> --repo R --key K --to file --out <a
 //              report in the state home>`. Never `--to pr`: a run posts
 //              nothing by itself. The run's driver is the app's bin again,
-//              detached, so it outlives the home.
-//   status     the registry's `status`, read in this process.
+//              detached, so it outlives the home. With memory on, the run is
+//              pointed at the memory forward the home holds open while its
+//              reviews run (`memory`, src/home/memory.ts `reviewMemoryHold`):
+//              the forward is opened beside the start, never waited for.
+//   status     the registry's `status`, read in this process; a read lets
+//              the memory forward close once none of its reviews runs.
 //   stop       the registry's `stop`. A run that is a container of its own
 //              (the host wrapper's) is refused: only the host stops those.
 //   runs       every run the registry holds for the repo: what the home
@@ -72,6 +76,30 @@ export interface QcrResult {
   stderr: string;
 }
 
+/** The memory forward the home holds open while the reviews it starts run
+ * (src/home/memory.ts `reviewMemoryHold`). A review runs on this machine,
+ * outside the compose network where the config names the memory engine, and
+ * reaches it through the forward; memory never delays or blocks one. */
+export interface ReviewMemoryHold {
+  /** A review is about to start: the env that points it at the forward
+   * (empty with memory off for the home's reviews), which this begins
+   * opening and never waits for. `started` says how the start ended: with
+   * the run's id, held while it runs, or null when it did not start. */
+  begin(): { env: Readonly<Record<string, string>>; started(runId: string | null): void };
+  /** Drop the held runs that no longer run (`running` false); close the
+   * forward once none runs and no start is pending. */
+  settle(running: (runId: string) => boolean): void;
+  /** Close it now: the home's session ended. */
+  close(): void;
+}
+
+/** What `start` launches the run's driver with: the registry's launch, and
+ * the env the run gets on top of the home's own (the memory forward). */
+type HomeLaunch = (
+  l: Parameters<DetachDeps["launch"]>[0],
+  env?: Readonly<Record<string, string>>,
+) => ReturnType<DetachDeps["launch"]>;
+
 export interface ReviewsPortDeps {
   /** The detached-run registry: `<state home>/review/detached`. */
   registry: string;
@@ -85,7 +113,10 @@ export interface ReviewsPortDeps {
   qcr: (args: readonly string[], o: { signal?: AbortSignal }) => Promise<QcrResult>;
   /** The registry's process seams: what `start` launches and how a run's
    * liveness is told. */
-  detach: Omit<DetachDeps, "home" | "out">;
+  detach: Omit<DetachDeps, "home" | "out" | "launch"> & { launch: HomeLaunch };
+  /** The memory forward the home holds for its reviews. Absent: they run
+   * without memory. */
+  memory?: ReviewMemoryHold;
   /** Post a saved review through the gate; `failed` with its line when it did not. */
   post: (file: string) => Promise<{ failed: boolean; line: string }>;
   /** The install's dry_run; throws when its config cannot be read. */
@@ -347,18 +378,30 @@ export function reviewsPort(d: ReviewsPortDeps): ReviewsPort {
     now: d.now,
     ...(d.detach.liveContainers ? { liveContainers: d.detach.liveContainers } : {}),
   };
-  /** Run one registry verb in this process; its one JSON line. */
+  /** Run one registry verb in this process; its one JSON line. `env` is
+   * what a launched run gets on top of the home's own. */
   const verb = async (
     v: "start" | "status" | "stop",
     args: readonly string[],
+    env: Readonly<Record<string, string>> = {},
   ): Promise<{ code: number; json: Json | undefined }> => {
     const lines: string[] = [];
     const code = await runDetachedVerb(v, args, true, {
       ...d.detach,
+      launch: (l) => d.detach.launch(l, env),
       home: d.registry,
       out: (l) => lines.push(l),
     });
     return { code, json: lastJson(lines.join("\n")) };
+  };
+  /** Is the run still running, as the registry tells it? One that cannot be
+   * read is taken to run: the forward is never closed under a live review. */
+  const running = (runId: string): boolean => {
+    try {
+      return runView(d.registry, runId, liveness)?.view["state"] === "running";
+    } catch {
+      return true;
+    }
   };
   const views = (repo: string): Known<RunView[]> => {
     try {
@@ -397,14 +440,22 @@ export function reviewsPort(d: ReviewsPortDeps): ReviewsPort {
       const report = join(dir, `pr-${pr}-${stamp}.md`);
       // a file in the state home, never the PR: the run posts nothing by itself
       const args = [String(pr), "--repo", repo, "--key", key, "--to", "file", "--out", report];
-      const r = await verb("start", args);
-      const runId = str(r.json?.["run_id"]);
-      if (r.code !== 0 || runId === undefined)
-        return { ok: false, why: errorsOf(r.json, "the review did not start") };
-      return { ok: true, runId, report };
+      // memory: the forward begins opening now, beside the launch
+      const mem = d.memory?.begin();
+      let runId: string | undefined;
+      try {
+        const r = await verb("start", args, mem?.env ?? {});
+        runId = r.code === 0 ? str(r.json?.["run_id"]) : undefined;
+        if (runId === undefined)
+          return { ok: false, why: errorsOf(r.json, "the review did not start") };
+        return { ok: true, runId, report };
+      } finally {
+        mem?.started(runId ?? null);
+      }
     },
 
     status: async (runId) => {
+      d.memory?.settle(running);
       try {
         const v = runView(d.registry, runId, liveness);
         if (v === null) return unknown(`no review run ${runId}`);
@@ -572,6 +623,8 @@ export function reviewsPort(d: ReviewsPortDeps): ReviewsPort {
         return unknown(message(err));
       }
     },
+
+    close: () => d.memory?.close(),
   };
 }
 
@@ -617,7 +670,7 @@ export function realDetachSeams(o: {
   bin: string;
   cwd: string;
   env: Env;
-}): Omit<DetachDeps, "home" | "out"> {
+}): ReviewsPortDeps["detach"] {
   const entry = { entry: o.bin, execPath: o.execPath, execArgv: [] as string[] };
   return {
     now: Date.now,
@@ -631,11 +684,13 @@ export function realDetachSeams(o: {
     alive: processAlive,
     kill: (pid, sig) => process.kill(-pid, sig),
     identify: (args) => identifyTarget(args, o.cwd),
-    launch: (l) =>
+    // the run's env: the home's own, and what the start adds (the memory
+    // forward its review is pointed at)
+    launch: (l, env = {}) =>
       launchDetached({
         ...detachedCommand(l, entry),
         dir: l.dir,
-        env: { ...o.env },
+        env: { ...o.env, ...env },
         cwd: o.cwd,
       }),
     watch: (w) => {

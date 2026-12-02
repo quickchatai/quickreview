@@ -49,9 +49,12 @@
 //      which runs the refresh without the state store's optional SQLite
 //      driver) with `--gh <the resolved gh>`, `--login <the login>` (it
 //      writes that account's token or nothing, so a gh switched to another
-//      account never replaces the reviewer's credential) and the secrets dir
-//      (cron's PATH and env are not the wizard's), one entry per secrets dir
-//      so two installs keep one each. A
+//      account never replaces the reviewer's credential), on the server route
+//      `--push <the ssh alias>` (each proven token is also shipped to the
+//      server's copy, which the daemon there reads: src/githubtoken.ts
+//      `pushTokenToServer`) and the secrets dir (cron's PATH and env are not
+//      the wizard's), one entry per secrets dir so two installs keep one
+//      each. A
 //      token read from GH_TOKEN / GITHUB_TOKEN gets no entry: a scheduled job
 //      does not see the variable, so it would have nothing to refresh from.
 //      No crontab ⇒ said plainly, with what lapses (a `ghu_` token in 8 h)
@@ -67,8 +70,10 @@
 // verify() re-checks reality: the token file and its mode, `GET /user` with
 // it, config.toml, this install's crontab entry, the repo config.toml now
 // names, a config delivery still owed, and — on the server route, where the
-// daemon reads the copy the deploy shipped — whether that copy signs in, asked
-// in the daemon's container (`qcr github-token check`, no token in its line).
+// daemon reads the copy the deploy shipped and the refresh keeps current —
+// whether that copy signs in, asked in the daemon's container (`qcr
+// github-token check`, no token in its line): a push that keeps failing
+// shows there. An entry that does not ship to this install's server is stale.
 import {
   CHOICE_KEYS,
   GITHUB_AUTH_CHOICES,
@@ -113,7 +118,7 @@ import {
   secretsDirFor,
   setTomlKey,
 } from "./ingress.js";
-import { topologyOf } from "./topology.js";
+import { sshAliasOf, topologyOf } from "./topology.js";
 import { stackTransportFor } from "./transport.js";
 import { parse as parseToml } from "smol-toml";
 import { existsSync, readFileSync, statSync } from "node:fs";
@@ -394,6 +399,25 @@ export function githubAccountStep(opts: GithubAccountStepOptions = {}): Onboardi
     return opts.secretsDir ?? secretsDirFor(ctx.adapters, ctx.choices);
   }
 
+  /** The server the refresh ships the token to: the server route's ssh
+   * alias, else none. */
+  function pushTo(ctx: StepContext): string | null {
+    return topologyOf(ctx.choices) === "vm" ? sshAliasOf(ctx.choices) || null : null;
+  }
+
+  /** The refresh's command words: absolute node and the bin's front door,
+   * the gh, the login, the server it ships to, the secrets dir. */
+  function refreshWords(ctx: StepContext, gh: string | null, login: string | null) {
+    return {
+      node: opts.nodePath ?? process.execPath,
+      cli: opts.cliPath ?? defaultCliPath(),
+      gh,
+      login,
+      push: pushTo(ctx),
+      secretsDir: secretsDir(ctx),
+    };
+  }
+
   async function runUser(ctx: StepContext, switching: boolean): Promise<StepReport> {
     const checks: CheckResult[] = [];
     if (switching)
@@ -512,12 +536,11 @@ export function githubAccountStep(opts: GithubAccountStepOptions = {}): Onboardi
       detail: `written to ${written.path} (0600)`,
     });
 
-    // 6. the refresher.
-    const node = opts.nodePath ?? process.execPath;
-    const cli = opts.cliPath ?? defaultCliPath();
-    // Pinned to the account just proven: the refresh writes that account's
-    // token or nothing, whichever account gh is switched to later.
-    const words = { node, cli, gh, login, secretsDir: dir };
+    // 6. the refresher. Pinned to the account just proven: the refresh
+    // writes that account's token or nothing, whichever account gh is
+    // switched to later. On the server route it also ships the token to the
+    // server's copy, the one the daemon there reads.
+    const words = refreshWords(ctx, gh, login);
     const manual = syncCommandLine(words);
     let cron: string;
     if (ctx.adapters.host.inContainer) {
@@ -555,7 +578,11 @@ export function githubAccountStep(opts: GithubAccountStepOptions = {}): Onboardi
           ok: true,
           detail:
             `${outcome.kind === "installed" ? "added" : "already present:"} a user crontab entry that refreshes the token file every ` +
-            `20 minutes (marked "${CRON_MARKER}"), running ${gh ?? "gh from PATH"} — the gh this wizard found signed in`,
+            `20 minutes (marked "${CRON_MARKER}"), running ${gh ?? "gh from PATH"} — the gh this wizard found signed in` +
+            (words.push
+              ? `; it also ships each proven token to ${words.push}, whose daemon reads its own copy (over ssh with BatchMode: ` +
+                "from cron, without your ssh agent, so the alias needs a key ssh can use on its own)"
+              : ""),
         });
       else if (outcome.kind === "no-crontab")
         checks.push({
@@ -672,7 +699,8 @@ export function githubAccountStep(opts: GithubAccountStepOptions = {}): Onboardi
     );
     const gh = typeof ctx.data.gh_path === "string" ? ctx.data.gh_path : null;
     if (ctx.data.cron === "installed" || ctx.data.cron === "unchanged") {
-      const state = await cronEntryState(ctx.adapters.runner, gh, dir, login || null);
+      const push = pushTo(ctx);
+      const state = await cronEntryState(ctx.adapters.runner, gh, dir, login || null, push);
       checks.push(
         state === "present"
           ? {
@@ -686,7 +714,11 @@ export function githubAccountStep(opts: GithubAccountStepOptions = {}): Onboardi
               detail:
                 state === "stale"
                   ? `the crontab refresh entry is not this install's: it runs a different gh than ${gh ?? "gh from PATH"}, ` +
-                    `or does not refresh ${login || "the recorded account"}'s token only — run this step again`
+                    `does not refresh ${login || "the recorded account"}'s token only, or ` +
+                    (push
+                      ? `does not ship it to ${push}, whose daemon reads its own copy`
+                      : "ships it to a server this install does not use") +
+                    " — run this step again"
                   : "the crontab refresh entry is gone — run this step again to put it back",
             },
       );
@@ -712,12 +744,17 @@ export function githubAccountStep(opts: GithubAccountStepOptions = {}): Onboardi
   }
 
   /** On the server route the daemon reads its own copy of the token file —
-   * the one the deploy shipped, which this machine's refresher never touches.
-   * Its container is asked whether that copy signs in, and as whom; the
-   * answer carries a login and a token kind, never the token. */
+   * the one the deploy shipped, which this machine's refresh then keeps
+   * current by shipping each proven token there. Its container is asked
+   * whether that copy signs in, and as whom; the answer carries a login and
+   * a token kind, never the token. A push that failed shows here. */
   async function daemonTokenCheck(ctx: StepContext, login: string): Promise<CheckResult> {
     const transport = stackTransportFor(ctx);
-    const ship = 'ship this machine\'s token file with the vm_deploy step, mode "provision"';
+    const gh = typeof ctx.data.gh_path === "string" ? ctx.data.gh_path : null;
+    const ship =
+      `the crontab refresh ships this machine's token there every 20 minutes: run \`${syncCommandLine(refreshWords(ctx, gh, login || null))}\` ` +
+      "to ship it now and see why a push fails (its ssh runs with BatchMode, and from cron without your ssh agent), " +
+      'or ship it with the vm_deploy step, mode "provision"';
     const state = await transport.daemonState();
     if (state.state === "unknown")
       return {
@@ -729,7 +766,7 @@ export function githubAccountStep(opts: GithubAccountStepOptions = {}): Onboardi
       return {
         name: "daemon-token",
         ok: true,
-        detail: `the daemon is not running ${transport.where}, so it holds no token yet — the deploy ships this machine's token file to it`,
+        detail: `the daemon is not running ${transport.where}, so it holds no token yet — the deploy ships this machine's token file to it, and the refresh keeps that copy current`,
       };
     const r = await transport.exec(DAEMON_TOKEN_CHECK);
     const said = parseCheckLine(r.stdout);

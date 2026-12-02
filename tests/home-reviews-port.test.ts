@@ -14,11 +14,23 @@ import {
   type QcrResult,
   type ReviewsPortDeps,
 } from "../src/home/reviews.js";
-import { homeReviewConfig, realReviewsPort, reviewCli } from "../src/home/adapters.js";
+import {
+  homeReviewConfig,
+  homeReviewMemory,
+  realReviewsPort,
+  reviewCli,
+} from "../src/home/adapters.js";
+import { setTomlKey } from "../src/onboard/steps/ingress.js";
 import { loadOneShotConfig } from "../src/homes.js";
 import { assetRoot } from "@quickchatai/pi-quickreview/src/assetroot.js";
 import { detachedEntry } from "../src/reviewdetach.js";
 import type { DaemonSnapshot } from "../src/home/daemonstatus.js";
+import { homeForwardRequest, reviewMemoryHold } from "../src/home/memory.js";
+import { stepAdapters } from "../src/home/adapters.js";
+import type { StepForward } from "../src/onboard/stepforward.js";
+import { CHOICE_KEYS } from "../src/onboard/choices.js";
+import { REVIEW_MEMORY_URL_ENV } from "../src/tui/memoryurl.js";
+import { sandboxRoot } from "../src/config.js";
 import type { Known } from "../src/home/ports.js";
 import type { ProcessRunner } from "../src/onboard/engine.js";
 
@@ -39,7 +51,7 @@ interface Rig {
   /** What the daemon's status snapshot answers. */
   snap: DaemonSnapshot;
   qcrCalls: string[][];
-  launched: Array<{ runId: string; argv: string[] }>;
+  launched: Array<{ runId: string; argv: string[]; env?: Readonly<Record<string, string>> }>;
   killed: number[];
   live: Set<number>;
   posted: string[];
@@ -76,8 +88,12 @@ function rig(o: { qcr?: (args: readonly string[]) => Partial<QcrResult> } = {}):
         const repo = args[args.indexOf("--repo") + 1]!;
         return { ok: true, key: `pr:${repo}#${args[0]}`, label: `PR ${repo}#${args[0]}` };
       },
-      launch: (l) => {
-        launched.push({ runId: l.runId, argv: l.argv });
+      launch: (l, env) => {
+        launched.push({
+          runId: l.runId,
+          argv: l.argv,
+          ...(env && Object.keys(env).length > 0 ? { env } : {}),
+        });
         live.add(++pid);
         return { ok: true, pid };
       },
@@ -509,6 +525,193 @@ describe("start, status and stop over the registry", () => {
       ["a", "done", 3],
       ["b", "running", 5],
     ]);
+  });
+});
+
+// The reviews the home starts run on this machine, outside the compose
+// network where the config names the memory engine by its service name. The
+// home holds a memory forward open while they run (src/home/memory.ts
+// `reviewMemoryHold`) and points each one at it; memory never delays one.
+describe("memory for the reviews started here", () => {
+  const BASE = "http://127.0.0.1:1933";
+  const flush = (): Promise<void> => new Promise((res) => setImmediate(res));
+  /** A forward whose opening the case settles by hand, and its stops. */
+  function forward(on = true) {
+    const f = {
+      opens: 0,
+      stops: 0,
+      answer: (_: StepForward | null): void => {},
+      hold: reviewMemoryHold({
+        on: () => on,
+        baseUrl: BASE,
+        open: () => {
+          f.opens++;
+          return new Promise<StepForward | null>((res) => {
+            f.answer = res;
+          });
+        },
+      }),
+      opened: (): StepForward => ({ started: true, detail: "opened", stop: () => f.stops++ }),
+    };
+    return f;
+  }
+
+  // MUTATION: launch without the hold's env in reviewsPort's start — the run
+  // asks the config's memory host, which this machine cannot resolve: this fails.
+  // MUTATION: await the forward's opening before the launch — the start waits
+  // on memory, and never resolves here: this fails.
+  it("points the run at the forward, opened beside the start and never waited for", async () => {
+    const r = rig();
+    const f = forward();
+    const port = reviewsPort({ ...r.deps, memory: f.hold });
+    // the forward is still opening when the start has launched and answered
+    const s = await port.start("acme/widgets", 3, "k");
+    expect(s).toMatchObject({ ok: true, runId: "run1" });
+    expect(f.opens).toBe(1);
+    expect(r.launched[0]!.env).toEqual({ [REVIEW_MEMORY_URL_ENV]: BASE });
+    f.answer(f.opened());
+    await flush();
+    // A second review while the first runs shares the same forward.
+    await port.start("acme/widgets", 4, "k");
+    expect(f.opens).toBe(1);
+    expect(r.launched[1]!.env).toEqual({ [REVIEW_MEMORY_URL_ENV]: BASE });
+  });
+
+  // MUTATION: drop the settle in reviewsPort's status — the forward the home
+  // opened stays bound after its reviews are over: this fails.
+  it("holds the forward while its reviews run, and closes it once none does", async () => {
+    const r = rig();
+    const f = forward();
+    const port = reviewsPort({ ...r.deps, memory: f.hold });
+    await port.start("acme/widgets", 3, "k");
+    await port.start("acme/widgets", 4, "k");
+    f.answer(f.opened());
+    await flush();
+    const [p1, p2] = [...r.live];
+    await port.status("run1");
+    await flush();
+    expect(f.stops).toBe(0);
+    r.live.delete(p1!); // the first is over, the second still runs
+    await port.status("run1");
+    await flush();
+    expect(f.stops).toBe(0);
+    r.live.delete(p2!);
+    await port.status("run2");
+    await flush();
+    expect(f.stops).toBe(1);
+    // A later review opens a forward again.
+    await port.start("acme/widgets", 5, "k");
+    await flush();
+    expect(f.opens).toBe(2);
+  });
+
+  it("with memory off for its reviews, a run is pointed nowhere and nothing is opened", async () => {
+    const r = rig();
+    const f = forward(false);
+    const port = reviewsPort({ ...r.deps, memory: f.hold });
+    expect((await port.start("acme/widgets", 3, "k")).ok).toBe(true);
+    expect(r.launched[0]!.env).toBeUndefined();
+    expect(f.opens).toBe(0);
+  });
+
+  it("a forward that cannot open costs the review nothing, and the next review tries again", async () => {
+    const r = rig();
+    const f = forward();
+    const port = reviewsPort({ ...r.deps, memory: f.hold });
+    expect((await port.start("acme/widgets", 3, "k")).ok).toBe(true);
+    f.answer(null); // nothing answered: the review goes without, and says so
+    await flush();
+    expect((await port.start("acme/widgets", 4, "k")).ok).toBe(true);
+    expect(f.opens).toBe(2);
+  });
+
+  it("a start that fails holds nothing open; the home's session end closes what is held", async () => {
+    const r = rig();
+    const f = forward();
+    const port = reviewsPort({ ...r.deps, memory: f.hold });
+    await port.start("acme/widgets", 3, "k");
+    f.answer(f.opened());
+    await flush();
+    // refused: PR 3 is under review already, and run1 still holds the forward
+    expect((await port.start("acme/widgets", 3, "k")).ok).toBe(false);
+    await flush();
+    expect(f.stops).toBe(0);
+    port.close?.();
+    await flush();
+    expect(f.stops).toBe(1);
+  });
+
+  // MUTATION: return true from homeReviewMemory's `on` — a review on an
+  // install with memory off is pointed at a loopback port nothing answers
+  // on, and a forward is opened for nothing: this fails.
+  it("the real gate: memory on in the install's config and a reviewer key, else nothing", () => {
+    const root = mkdtempSync(join(tmp, "gate-"));
+    const secrets = join(root, "secrets");
+    mkdirSync(secrets);
+    const configPath = join(root, "config.toml");
+    const fixture = readFileSync(join(ROOT, "tests", "fixtures", "config.toml"), "utf8");
+    const base = setTomlKey(fixture, "github", "secrets_dir", secrets)!;
+    // the server route with no alias: a forward has nowhere to go, so the
+    // case opens nothing however the gate answers
+    mkdirSync(join(root, "state", "onboarding"), { recursive: true });
+    writeFileSync(
+      join(root, "state", "onboarding", "checklist.json"),
+      JSON.stringify({
+        version: 1,
+        completed_at: null,
+        steps: {},
+        choices: { [CHOICE_KEYS.topology]: "vm" },
+      }),
+    );
+    const begin = () =>
+      homeReviewMemory(
+        { HOME: join(root, "home") },
+        { root, configPath: () => configPath },
+      ).begin();
+    writeFileSync(configPath, base);
+    expect(begin().env).toEqual({}); // no reviewer key yet
+    writeFileSync(join(secrets, "openviking_reviewer_key"), "k\n");
+    expect(begin().env).toEqual({ [REVIEW_MEMORY_URL_ENV]: "http://127.0.0.1:1933" });
+    const off = base.replace(/(\[openviking\][\s\S]*?\n)enabled = true/, "$1enabled = false");
+    expect(off).not.toBe(base);
+    writeFileSync(configPath, off);
+    expect(begin().env).toEqual({});
+    rmSync(configPath);
+    expect(begin().env).toEqual({}); // a config that cannot be read is off
+  });
+
+  // MUTATION: build the home's request without the recorded topology — the
+  // server route's reviews are pointed at a local docker exec: this fails.
+  it("opens the memory step's own forward for this install: the compose sidecar, or the server over ssh", () => {
+    const root = mkdtempSync(join(tmp, "stack-"));
+    const configPath = join(root, "config.toml");
+    writeFileSync(configPath, "dry_run = true\n");
+    const adapters = stepAdapters(root, () => configPath)(() => {});
+    const local = homeForwardRequest(adapters, BASE);
+    expect(local).toMatchObject({ baseUrl: BASE, repoRoot: sandboxRoot() });
+    expect(local?.sshHost).toBeUndefined();
+    const checklist = (choices: Record<string, unknown>): void => {
+      mkdirSync(join(root, "state", "onboarding"), { recursive: true });
+      writeFileSync(
+        join(root, "state", "onboarding", "checklist.json"),
+        JSON.stringify({
+          version: 1,
+          created_at: "2026-12-01T00:00:00Z",
+          updated_at: "2026-12-01T00:00:00Z",
+          completed_at: null,
+          steps: {},
+          choices,
+        }),
+      );
+    };
+    checklist({ [CHOICE_KEYS.topology]: "vm", [CHOICE_KEYS.sshAlias]: "review-box" });
+    expect(homeForwardRequest(adapters, BASE)).toMatchObject({
+      baseUrl: BASE,
+      sshHost: "review-box",
+    });
+    // the server route with no alias recorded: nowhere to forward to
+    checklist({ [CHOICE_KEYS.topology]: "vm" });
+    expect(homeForwardRequest(adapters, BASE)).toBeNull();
   });
 });
 

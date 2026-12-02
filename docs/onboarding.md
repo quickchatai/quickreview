@@ -423,8 +423,9 @@ AI approval must never count as yours). What the step does, one ✓/✗ line eac
   install, keeps its own), running absolute `node` and the built bin's front
   door, `dist/src/qcrbin.js` (it runs the refresh without the state database's
   SQLite driver, which an install can lack), with
-  `--gh <the gh this wizard found>`, `--login <your login>` and
-  `--secrets-dir`, because cron's `PATH` is not yours (on Boxes the signed-in
+  `--gh <the gh this wizard found>`, `--login <your login>`, on the server
+  route `--push <your ssh alias>`, and `--secrets-dir`, because cron's `PATH`
+  is not yours (on Boxes the signed-in
   gh is the broker wrapper in `/usr/local/bin`, and the `/usr/bin/gh` beside
   it has no login). The refresh writes that login's token or nothing: if gh is
   later switched to another account, the reviewer keeps its own token and the
@@ -450,10 +451,22 @@ AI approval must never count as yours). What the step does, one ✓/✗ line eac
   be read is refused, never replaced by the template.
 
 On the server route the daemon reads its own copy of the token file, the one
-the deploy shipped, which this machine's refresh never touches. The step's
-verification asks the daemon's container, with `qcr github-token check`,
-whether that copy signs in and as whom; when it does not, ship this machine's
-token with `vm_deploy` in mode `provision`.
+`vm_deploy` in mode `provision` shipped. The refresh keeps that copy current:
+after it has proven a token and written this machine's file, it ships the same
+token to the server (`--push <alias>`) as
+`ssh -o BatchMode=yes <alias> sudo -n sh -c …`, with the token on ssh's stdin,
+never on a command line. On the server the push replaces only the file the
+deploy placed, `<sandbox_root>/secrets/github_token` (`SANDBOX_ROOT` from the
+run spec provision installed, `/etc/qcr/update.conf`), keeping its owner and
+mode; a server the deploy never shipped a token to is refused, because
+provision ships the first copy. Cron runs without your ssh agent, so the alias
+needs a key ssh can use on its own; a push that fails makes the refresh's line
+a ✗ and its exit 1. The step's verification asks the daemon's container, with
+`qcr github-token check`, whether that copy signs in and as whom; when it does
+not, it names the refresh command, which pushes at once and says why a push
+fails, and `vm_deploy` in mode `provision` still ships it. An entry installed
+before the push existed does not ship it, so verification calls it stale until
+this step runs again.
 
 **`app` — a GitHub App.** The step records the answer; steps 40 and 65 do the
 rest.

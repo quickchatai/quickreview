@@ -99,6 +99,7 @@ import {
   MEMORY_SERVICE,
   composeArgs,
   composePs,
+  configPath,
   interviewConfigPath,
   isUp,
   nodeStreamRunner,
@@ -121,6 +122,7 @@ import {
   type TransportOptions,
 } from "./transport.js";
 import type { CheckResult, OnboardingStep, StepContext, StepReport } from "../engine.js";
+import type { StepForwardRequest } from "../stepforward.js";
 
 export const MEMORY_STEP_ID = "memory";
 /** Recorded choice: "configure" (default) | "declined". */
@@ -901,8 +903,8 @@ export function forwardFlags(ctx: StepContext): string {
  * dials (the script's `--remote-port`). Undefined for the default, a config
  * not written yet or one that does not load — the script's default is the
  * config's default. */
-function configuredEnginePort(ctx: StepContext): number | undefined {
-  const text = readTextOrNull(interviewConfigPath(ctx));
+function configuredEnginePort(ctx: Pick<StepContext, "adapters">): number | undefined {
+  const text = readTextOrNull(configPath(ctx.adapters));
   if (text === null) return undefined;
   let port: number;
   try {
@@ -913,6 +915,33 @@ function configuredEnginePort(ctx: StepContext): number | undefined {
   return port === OPENVIKING_DEFAULTS.port ? undefined : port;
 }
 
+/** What a forward request is built from: the wizard's adapters (the config,
+ * the stack root) and its recorded choices (the topology, the ssh alias). */
+type ForwardPlace = Pick<StepContext, "adapters" | "choices">;
+
+/**
+ * The memory forward this install's engine is reached through, as this step
+ * opens it: its listener at `baseUrl`, the app's forward script, the memory
+ * container, the docker privilege, the engine's port and, on the server
+ * route, the ssh alias. Null on the server route with no alias recorded:
+ * there is nowhere to forward to. The home opens the same forward for the
+ * reviews it starts (src/home/memory.ts).
+ */
+export function memoryForwardRequest(at: ForwardPlace, baseUrl: string): StepForwardRequest | null {
+  const vm = topologyOf(at.choices) === "vm";
+  const facts = remoteFactsFor(at.adapters, at.choices);
+  if (vm && facts.alias === "") return null;
+  const enginePort = configuredEnginePort(at);
+  return {
+    baseUrl,
+    repoRoot: appRoot(),
+    container: forwardMemoryContainer(at, facts),
+    sudoDocker: facts.sudo,
+    ...(enginePort !== undefined ? { remotePort: enginePort } : {}),
+    ...(vm ? { sshHost: facts.alias } : {}),
+  };
+}
+
 /** The container the step's own forward relays into: on the server route,
  * the deploy's memory sidecar by the server transport's rule
  * (transport.ts `vmMemoryContainer`); on this machine, by the TUI's own rule
@@ -921,7 +950,7 @@ function configuredEnginePort(ctx: StepContext): number | undefined {
  * bundled compose project's. Never the daemon's container: the engine runs in
  * the sidecar (a config the fill step has not written yet names the daemon's
  * default). */
-function forwardMemoryContainer(ctx: StepContext, facts: RemoteFacts): string {
+function forwardMemoryContainer(ctx: ForwardPlace, facts: RemoteFacts): string {
   if (topologyOf(ctx.choices) === "vm") return vmMemoryContainer(rootOf(ctx.adapters), facts);
   if (facts.memoryContainer !== facts.container) return facts.memoryContainer;
   return composeMemoryFor(facts.container) || COMPOSE_MEMORY_CONTAINER;
@@ -1527,21 +1556,11 @@ export function memoryStep(opts: MemoryStepOptions = {}): OnboardingStep {
     const declined =
       ctx.input.choice === "declined" ||
       (ctx.input.choice === undefined && ctx.choices[MEMORY_CHOICE_KEY] === "declined");
-    const vm = topologyOf(ctx.choices) === "vm";
-    const facts = remoteFactsFor(ctx.adapters, ctx.choices);
-    if (!open || declined || (vm && facts.alias === "")) return body();
+    const req = open && !declined ? memoryForwardRequest(ctx, resolvePaths(opts, ctx).base) : null;
+    if (!open || req === null) return body();
     let forward: Awaited<ReturnType<typeof open>> = null;
-    const enginePort = configuredEnginePort(ctx);
     try {
-      forward = await open({
-        baseUrl: resolvePaths(opts, ctx).base,
-        repoRoot: appRoot(),
-        container: forwardMemoryContainer(ctx, facts),
-        sudoDocker: facts.sudo,
-        ...(enginePort !== undefined ? { remotePort: enginePort } : {}),
-        ...(vm ? { sshHost: facts.alias } : {}),
-        log: (line) => ctx.adapters.log?.(line),
-      });
+      forward = await open({ ...req, log: (line) => ctx.adapters.log?.(line) });
     } catch {
       forward = null;
     }

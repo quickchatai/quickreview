@@ -382,7 +382,7 @@ export async function switchMemory(
     also = `Whether this also sets up auto-review's stack can't be told (${String(err)}).`;
   }
   const a = await ask.select(
-    `Turn on memory? Auto-review's reviews remember this repository's conventions and past findings. It uses ${control.ramCost()}.${also ? ` ${also}` : ""}`,
+    `Turn on memory? Reviews, auto-review's and the ones you start here, remember this repository's conventions and past findings. It uses ${control.ramCost()}.${also ? ` ${also}` : ""}`,
     [CHOICE.notNow, CHOICE.memoryOn],
   );
   if (a !== CHOICE.memoryOn) return cancelled(host);

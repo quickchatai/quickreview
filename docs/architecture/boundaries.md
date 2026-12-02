@@ -46,9 +46,10 @@ implementations, picked by `[github] auth`:
   2026-10-24, amending hard rule 3: the daemon may run on the person's own
   credential instead of an App. The token is read from the **file**
   `<secrets dir>/github_token` (0600, the token alone, rewritten atomically by
-  the host-side `qcr github-token sync`). It is read on first use, every five
-  minutes, and after a 401. It is never read from the environment or a
-  command line. The git credential helper (`scripts/mint-token.sh`) prints the
+  the host-side `qcr github-token sync`; on the server route that sync ships
+  each proven token to the server's copy over ssh, on stdin). It is read on
+  first use, every five minutes, and after a 401. It is never read from the
+  environment or a command line. The git credential helper (`scripts/mint-token.sh`) prints the
   same file.
 
 What `"user"` changes, and what it does not:

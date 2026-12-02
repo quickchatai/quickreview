@@ -508,10 +508,34 @@ describe("verify re-checks reality", () => {
     expect(all.results[0]!.failures.join(" ")).toMatch(/acme\/other/);
   });
 
+  // MUTATION: drop `push` from the words githubaccount.ts gives cronLine —
+  // the refresh renews this machine's copy only, and the server's 8-hour
+  // token lapses: this fails.
+  it("on the server route the refresh also ships the token there, and an entry that does not is stale", async () => {
+    const w = world();
+    await engineFor(w).runStep(GITHUB_ACCOUNT_STEP_ID, { repo: "acme/web" });
+    const local = (w.crontab ?? "").split("\n").filter((l) => l.includes(CRON_MARKER));
+    expect(local).toHaveLength(1);
+    expect(local[0]).not.toContain("--push");
+    recordChoices({ [CHOICE_KEYS.topology]: "vm", [CHOICE_KEYS.sshAlias]: "review-box" });
+    // An entry from before the push renews this machine's copy only.
+    expect((await engineFor(w).verifyAll()).results[0]!.failures.join(" ")).toMatch(
+      /crontab refresh entry .*review-box.*run this step again/,
+    );
+    await engineFor(w).runStep(GITHUB_ACCOUNT_STEP_ID, { repo: "acme/web" });
+    const marked = (w.crontab ?? "").split("\n").filter((l) => l.includes(CRON_MARKER));
+    expect(marked).toHaveLength(1);
+    expect(marked[0]).toContain(` --login dana-op --push review-box --secrets-dir ${secretsDir} `);
+    const green = await engineFor(w).verifyAll();
+    expect(green.ok, green.results[0]!.failures.join("; ")).toBe(true);
+  });
+
   it("on the server route, asks the daemon's container whether the token it reads signs in", async () => {
     const w = world();
     await engineFor(w).runStep(GITHUB_ACCOUNT_STEP_ID, { repo: "acme/web" });
     recordChoices({ [CHOICE_KEYS.topology]: "vm", [CHOICE_KEYS.sshAlias]: "review-box" });
+    // run on the server route, as the wizard runs it after the topology step
+    await engineFor(w).runStep(GITHUB_ACCOUNT_STEP_ID, { repo: "acme/web" });
     const green = await engineFor(w).verifyAll();
     expect(green.ok, green.results[0]!.failures.join("; ")).toBe(true);
     expect(w.calls.some((c) => c.startsWith("ssh ") && c.includes("github-token check"))).toBe(
@@ -526,7 +550,10 @@ describe("verify re-checks reality", () => {
     });
     const red = await engineFor(w).verifyAll();
     expect(red.ok).toBe(false);
-    expect(red.results[0]!.failures.join(" ")).toMatch(/daemon reads .* does not work.*vm_deploy/);
+    // The fix names the refresh that ships it, as a command to run now.
+    expect(red.results[0]!.failures.join(" ")).toMatch(
+      /daemon reads .* does not work.*github-token sync .*--push review-box .*vm_deploy/,
+    );
     // Another account's token there is red too.
     w.serverCheck = JSON.stringify({ ok: true, login: "someone-else", kind: "gho_", expiry: null });
     expect((await engineFor(w).verifyAll()).results[0]!.failures.join(" ")).toMatch(

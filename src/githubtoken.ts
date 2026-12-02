@@ -34,6 +34,16 @@
 // from its broker, so there the refresh is what keeps the reviewer signed in;
 // a `gho_`/`ghp_` token does not expire and the entry is merely harmless.
 //
+// On the server route (`--push <ssh alias>`, recorded at onboarding) the
+// daemon reads its own copy of the file, `<SANDBOX_ROOT>/secrets/github_token`
+// on the server, which `deploy.sh provision` ships. The same refresh ships the
+// token there too, once it is proven and written here: `ssh -o BatchMode=yes
+// <alias> sudo -n sh -c <pushScript>`, the token on ssh's stdin and nowhere
+// else. The server's half replaces only the file the deploy placed, keeping
+// its owner and mode, and refuses a server the deploy never shipped one to.
+// A push that fails is said in the sync's line and its exit code; the wizard's
+// verify asks the server's daemon whether its copy signs in.
+//
 // The daemon never imports this module (it reads no personal token itself):
 // the CLI (the bin's front door and the image's cli.js) and the onboarding
 // wizard are its only callers.
@@ -42,6 +52,8 @@ import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync }
 import { dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { USER_TOKEN_FILE } from "@quickchatai/pi-quickreview/src/githubAuth.js";
+import { sshArgv } from "./onboard/steps/ssh.js";
+import { SSH_ALIAS_RE } from "./onboard/steps/topology.js";
 
 /** The token file's name in the secrets dir — the one the daemon's UserTokenSource reads. */
 export const GITHUB_TOKEN_FILE = USER_TOKEN_FILE;
@@ -54,6 +66,15 @@ export const CRON_SCHEDULE = "*/20 * * * *";
 
 export interface TokenRunner {
   run(cmd: string, args: string[]): Promise<{ code: number; stdout: string; stderr: string }>;
+}
+
+/** The one way a token leaves this process for another: on a child's stdin. */
+export interface TokenPipe {
+  pipe(
+    cmd: string,
+    args: string[],
+    input: string,
+  ): Promise<{ code: number; stdout: string; stderr: string }>;
 }
 
 /** A token's shape, without its value. */
@@ -213,8 +234,14 @@ export type SyncResult =
       source: TokenSource;
       expiry: string | null;
       path: string;
+      /** The ship to the server's copy, on the server route (`--push`). */
+      pushed?: PushResult;
     }
   | { ok: false; problem: string };
+
+/** What a push to the server's copy did. `changed` false: it held this token. */
+export type PushResult =
+  { ok: true; to: string; changed: boolean } | { ok: false; to: string; problem: string };
 
 export type ProvenToken =
   | {
@@ -283,10 +310,79 @@ export function writeProvenToken(
   };
 }
 
+// ---- the push to the server's copy -------------------------------------------
+
+/** The run spec `deploy.sh provision` installs on the server: its
+ * `SANDBOX_ROOT=` names where the deploy put the secrets. */
+export const RUNSPEC_PATH = "/etc/qcr/update.conf";
+
+/**
+ * The server's half of the push, run as root (`sudo -n`: never a password
+ * prompt, since stdin is the token's) with the token alone on its stdin. It
+ * replaces the token file the deploy placed, `<SANDBOX_ROOT>/secrets/
+ * github_token` (SANDBOX_ROOT from the run spec), through a temp file beside
+ * it renamed over it, with the deployed file's owner and mode. It refuses a
+ * run spec with no absolute plain SANDBOX_ROOT, a server with no deployed
+ * file (provision ships the first copy, to the container user), and stdin
+ * that is not exactly one token. Its one line is "replaced" or "unchanged";
+ * nothing it prints carries the token.
+ */
+export function pushScript(runspec: string = RUNSPEC_PATH): string {
+  return [
+    "set -eu",
+    "umask 077",
+    `conf=${shq(runspec)}`,
+    `root=$(sed -n 's/^SANDBOX_ROOT=//p' "$conf" 2>/dev/null | tail -n 1) || root=""`,
+    `case "$root" in /*) ;; *) echo "no absolute SANDBOX_ROOT in $conf: provision this server first" >&2; exit 3 ;; esac`,
+    `case "$root" in *[!A-Za-z0-9._/-]*) echo "SANDBOX_ROOT in $conf is not a plain path" >&2; exit 3 ;; esac`,
+    `dest="$root/secrets/${GITHUB_TOKEN_FILE}"`,
+    `if [ ! -f "$dest" ] || [ -L "$dest" ]; then echo "$dest is not there: provision ships the first copy" >&2; exit 4; fi`,
+    `tmp="$root/secrets/.${GITHUB_TOKEN_FILE}.push.$$"`,
+    `trap 'rm -f "$tmp"' EXIT`,
+    `head -c 300 > "$tmp"`,
+    `if [ "$(wc -l < "$tmp")" -ne 0 ] || ! grep -Eqx '[A-Za-z0-9_]{20,255}' "$tmp"; then echo "stdin is not one token" >&2; exit 5; fi`,
+    `if cmp -s "$tmp" "$dest"; then echo unchanged; exit 0; fi`,
+    `chown --reference="$dest" "$tmp"`,
+    `chmod --reference="$dest" "$tmp"`,
+    `mv -f "$tmp" "$dest"`,
+    "echo replaced",
+  ].join("\n");
+}
+
+/** Ship a proven token to the server's copy: `ssh -o BatchMode=yes <alias>
+ * sudo -n sh -c <pushScript>` with the token on stdin. Total: a failure is
+ * the problem, never a throw, and no token appears in it. */
+export async function pushTokenToServer(o: {
+  pipe: TokenPipe;
+  alias: string;
+  token: string;
+}): Promise<PushResult> {
+  const to = o.alias;
+  if (!SSH_ALIAS_RE.test(to)) return { ok: false, to, problem: `"${to}" is not an ssh alias` };
+  if (!TOKEN_RE.test(o.token)) return { ok: false, to, problem: "that is not a token" };
+  let r: { code: number; stdout: string; stderr: string };
+  try {
+    r = await o.pipe.pipe("ssh", sshArgv(to, ["sudo", "-n", "sh", "-c", pushScript()]), o.token);
+  } catch (err) {
+    r = { code: 1, stdout: "", stderr: String(err) };
+  }
+  const said = r.stdout.trim().split("\n").pop()?.trim() ?? "";
+  if (r.code === 0 && (said === "replaced" || said === "unchanged"))
+    return { ok: true, to, changed: said === "replaced" };
+  const why = (r.stderr.trim() || r.stdout.trim()).split("\n").pop()?.trim().slice(0, 200) ?? "";
+  return {
+    ok: false,
+    to,
+    problem: `ssh ${to} exited ${r.code}${why ? `: ${why.split(o.token).join("<token>")}` : ""}`,
+  };
+}
+
 /** The whole refresh: read the person's token, prove it with `GET /user`, and
  * only then rewrite the file. A token GitHub refuses never reaches the file,
  * and neither does one for another account than `login`, the reviewer this
- * install signed in as (GitHub's logins are case-insensitive). */
+ * install signed in as (GitHub's logins are case-insensitive). On the server
+ * route (`push`, its ssh alias) the written token is then shipped to the
+ * server's copy; nothing unproven is ever shipped. */
 export async function syncGithubToken(o: {
   runner: TokenRunner;
   env: Readonly<Record<string, string | undefined>>;
@@ -294,6 +390,8 @@ export async function syncGithubToken(o: {
   secretsDir: string;
   gh?: string | null;
   login?: string | null;
+  push?: string | null;
+  pipe?: TokenPipe;
   apiBase?: string;
 }): Promise<SyncResult> {
   const proven = await proveGithubToken(o);
@@ -307,7 +405,13 @@ export async function syncGithubToken(o: {
         `the token file was left as it was — switch gh back (\`gh auth switch --user ${want}\`), or run the ` +
         `onboarding step again to make ${proven.login} the reviewer`,
     };
-  return writeProvenToken(o.secretsDir, proven);
+  const written = writeProvenToken(o.secretsDir, proven);
+  const push = o.push?.trim() ?? "";
+  if (!written.ok || push === "") return written;
+  return {
+    ...written,
+    pushed: await pushTokenToServer({ pipe: o.pipe ?? execPipe, alias: push, token: proven.token }),
+  };
 }
 
 export type TokenFileCheck =
@@ -365,12 +469,20 @@ export function parseCheckLine(
   return null;
 }
 
-/** The one line a sync reports. No token value can appear in it. */
+/** The one line a sync reports. No token value can appear in it. A push that
+ * failed makes it a ✗ line, though this machine's file was written. */
 export function renderSync(r: SyncResult): string {
   if (!r.ok) return `✗ github-token sync: ${r.problem}`;
+  const p = r.pushed;
+  const shipped =
+    p === undefined
+      ? ""
+      : p.ok
+        ? `; ${p.changed ? "shipped to" : "already current on"} ${p.to}`
+        : `; but NOT shipped to ${p.to}, whose daemon keeps the copy it has (${p.problem})`;
   return (
-    `✓ github-token sync: signed in as ${r.login} — ${r.kind.prefix} ${r.kind.label}` +
-    `${r.expiry ? `, GitHub says it expires ${r.expiry}` : ""}; from ${r.source}, written to ${r.path} (0600)`
+    `${p?.ok === false ? "✗" : "✓"} github-token sync: signed in as ${r.login} — ${r.kind.prefix} ${r.kind.label}` +
+    `${r.expiry ? `, GitHub says it expires ${r.expiry}` : ""}; from ${r.source}, written to ${r.path} (0600)${shipped}`
   );
 }
 
@@ -399,14 +511,16 @@ export function defaultCliPath(moduleUrl: string = import.meta.url): string {
 
 /** The command a refresh runs: absolute node, absolute cli.js, the gh the
  * wizard resolved, the login it signed in as (the refresh writes that
- * account's token or nothing) and the secrets dir it wrote to — cron's
- * environment knows none of them. `--secrets-dir` stays last: a marked line
- * is told from another install's by it. */
+ * account's token or nothing), on the server route the ssh alias it ships
+ * the token to, and the secrets dir it wrote to — cron's environment knows
+ * none of them. `--secrets-dir` stays last: a marked line is told from
+ * another install's by it. */
 export function syncCommandWords(o: {
   node: string;
   cli: string;
   gh: string | null;
   login: string | null;
+  push?: string | null;
   secretsDir: string;
 }): string[] {
   return [
@@ -416,6 +530,7 @@ export function syncCommandWords(o: {
     "sync",
     ...(o.gh ? ["--gh", o.gh] : []),
     ...(o.login ? ["--login", o.login] : []),
+    ...(o.push ? ["--push", o.push] : []),
     "--secrets-dir",
     o.secretsDir,
   ];
@@ -503,15 +618,19 @@ function cronComment(line: string): boolean {
 }
 
 /** Does the user crontab carry the marked entry for THIS secrets dir, and
- * does it run THIS gh, pinned to THIS login? Another install's entry is not
- * this one's, and a commented-out line is no entry at all: cron never runs
- * it. An entry without the pin (one installed before the refresh was pinned
- * to its reviewer) is stale: it writes whatever account gh is on. */
+ * does it run THIS gh, pinned to THIS login, shipping to THIS server (`push`,
+ * its ssh alias; null: none)? Another install's entry is not this one's, and
+ * a commented-out line is no entry at all: cron never runs it. An entry
+ * without the pin (one installed before the refresh was pinned to its
+ * reviewer) is stale: it writes whatever account gh is on. So is one that
+ * does not ship to this install's server (the server's copy lapses), or
+ * ships to a server this install does not have. */
 export async function cronEntryState(
   runner: TokenRunner,
   gh: string | null,
   secretsDir: string,
   login: string | null,
+  push: string | null = null,
 ): Promise<"present" | "stale" | "absent" | "no-crontab"> {
   const which = await runner.run("sh", ["-c", "command -v crontab"]);
   if (which.code !== 0 || which.stdout.trim() === "") return "no-crontab";
@@ -523,39 +642,48 @@ export async function cronEntryState(
   if (!line) return "absent";
   if (gh && !line.includes(` --gh ${shq(gh)} `)) return "stale";
   if (login && !line.includes(` --login ${shq(login)} `)) return "stale";
+  if (push ? !line.includes(` --push ${shq(push)} `) : line.includes(" --push ")) return "stale";
   return "present";
 }
 
 // ---- the CLI verb ------------------------------------------------------------
 
 export const GITHUB_TOKEN_USAGE =
-  "usage: qcr github-token sync [--gh <path to gh>] [--login <login>] [--secrets-dir <dir>]\n" +
+  "usage: qcr github-token sync [--gh <path to gh>] [--login <login>] [--push <ssh alias>] [--secrets-dir <dir>]\n" +
   "       qcr github-token check [--secrets-dir <dir>]";
 
 export function parseGithubTokenArgs(rest: readonly string[]): {
   verb: "sync" | "check";
   gh: string | null;
   login: string | null;
+  push: string | null;
   secretsDir: string | null;
 } {
   const verb = rest[0];
   if (verb !== "sync" && verb !== "check") throw new Error(GITHUB_TOKEN_USAGE);
   let gh: string | null = null;
   let login: string | null = null;
+  let push: string | null = null;
   let secretsDir: string | null = null;
   for (let i = 1; i < rest.length; i++) {
     const a = rest[i]!;
     const v = rest[i + 1];
-    // `check` reads the file and runs no gh, so it takes no --gh or --login.
-    const known = a === "--secrets-dir" || ((a === "--gh" || a === "--login") && verb === "sync");
-    if (known && v !== undefined && v.trim() !== "") {
+    // `check` reads the file and runs no gh and no ssh, so it takes no
+    // --gh, --login or --push.
+    const known =
+      a === "--secrets-dir" ||
+      ((a === "--gh" || a === "--login" || a === "--push") && verb === "sync");
+    // An alias with a leading dash would be read by ssh as an option.
+    const fits = a !== "--push" || (v !== undefined && SSH_ALIAS_RE.test(v));
+    if (known && fits && v !== undefined && v.trim() !== "") {
       if (a === "--gh") gh = v;
       else if (a === "--login") login = v;
+      else if (a === "--push") push = v;
       else secretsDir = v;
       i++;
     } else throw new Error(GITHUB_TOKEN_USAGE);
   }
-  return { verb, gh, login, secretsDir };
+  return { verb, gh, login, push, secretsDir };
 }
 
 /** A real runner for the CLI: execFile, never a shell, never a throw. */
@@ -573,6 +701,24 @@ export const execRunner: TokenRunner = {
     }),
 };
 
+/** A real pipe for the push: execFile (never a shell here), the input on the
+ * child's stdin, never a throw. */
+export const execPipe: TokenPipe = {
+  pipe: (cmd, args, input) =>
+    new Promise((done) => {
+      const child = execFile(cmd, args, { timeout: 60_000 }, (err, stdout, stderr) => {
+        const code = err === null ? 0 : typeof err.code === "number" ? err.code : 1;
+        done({
+          code,
+          stdout: String(stdout),
+          stderr: err && !stderr ? String(err.message) : String(stderr),
+        });
+      });
+      child.stdin?.on("error", () => {});
+      child.stdin?.end(input);
+    }),
+};
+
 /** The secrets dir a verb without `--secrets-dir` uses: the loaded config's,
  * else the secrets home. Loaded only then; neither reaches the state store. */
 async function configuredSecretsDir(): Promise<string> {
@@ -587,7 +733,8 @@ async function configuredSecretsDir(): Promise<string> {
   }
 }
 
-/** `qcr github-token sync`: exit 0 on a written, proven token; 1 otherwise.
+/** `qcr github-token sync`: exit 0 on a written, proven token (and, with
+ * `--push`, one shipped to the server's copy); 1 otherwise.
  * `qcr github-token check`: one JSON line saying whether the token file signs
  * in, and as whom (the onboarding wizard runs it in a server's daemon
  * container); exit 0 when it does. */
@@ -595,6 +742,8 @@ export async function cmdGithubToken(
   rest: readonly string[],
   deps: {
     runner?: TokenRunner;
+    /** The ssh a push runs, the token on its stdin. */
+    pipe?: TokenPipe;
     env?: Readonly<Record<string, string | undefined>>;
     fetch?: typeof fetch;
     /** The secrets dir when `--secrets-dir` is not given (default: the
@@ -622,7 +771,9 @@ export async function cmdGithubToken(
     secretsDir: await secretsDir(),
     gh: args.gh,
     login: args.login,
+    push: args.push,
+    ...(deps.pipe ? { pipe: deps.pipe } : {}),
   });
   log(renderSync(result));
-  return result.ok ? 0 : 1;
+  return result.ok && result.pushed?.ok !== false ? 0 : 1;
 }
