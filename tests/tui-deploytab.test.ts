@@ -653,7 +653,12 @@ describe("nothing external before the first frame", () => {
   // attach, the target load and the restore notices all happen at install,
   // before the TUI owns the screen, and this fails.
   it("a saved deploy ceremony is restored only after the first frame", async () => {
-    for (const phase of ["engaging-drain", "abort-requested", "syncing", "lifting-after-abort"] as const) {
+    for (const phase of [
+      "engaging-drain",
+      "abort-requested",
+      "syncing",
+      "lifting-after-abort",
+    ] as const) {
       const store = new MemoryDeployCeremonyStore();
       store.write({
         version: 1,

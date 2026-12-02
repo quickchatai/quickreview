@@ -242,9 +242,9 @@ describe("`qcr history pull` takes the board's route", () => {
       for (const m of src.matchAll(/runnerFor\((\w+)\.tui\)/g)) {
         readers += 1;
         const before = src.slice(0, m.index);
-        const decl = [
-          ...before.matchAll(new RegExp(`(?:const|let) ${m[1]} = ([^;]+);`, "g")),
-        ].at(-1);
+        const decl = [...before.matchAll(new RegExp(`(?:const|let) ${m[1]} = ([^;]+);`, "g"))].at(
+          -1,
+        );
         const init = decl?.[1] ?? "(no declaration)";
         if (!/^(await operatorConfig\(|routedConfig\()/.test(init))
           offenders.push(`${file}: runnerFor(${m[1]}.tui) ← ${init.slice(0, 60)}`);

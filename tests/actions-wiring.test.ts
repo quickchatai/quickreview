@@ -23,7 +23,6 @@ import {
 } from "../src/memory/legacy-file.js";
 import type { MemoryOp } from "../src/memory/store.js";
 import type { DigestFetcher } from "../src/tui/digesttab.js";
-import type { LearningDeps } from "../src/tui/learning.js";
 import { installMetricsHooks, type MetricsFetcher } from "../src/tui/metricstab.js";
 import { stripAnsi } from "../src/tui/paint.js";
 import { FakeMemory, learningRig, SAMPLE, settle, type Rig } from "./helpers/tui-rig.js";
@@ -84,7 +83,7 @@ interface WiredRig extends Rig {
   driver: ReturnType<typeof buildTuiDriver>;
 }
 
-function makeRig(mem?: FakeMemory, over: Partial<LearningDeps> = {}): WiredRig {
+function makeRig(mem?: FakeMemory, over: { digestFetcher?: DigestFetcher } = {}): WiredRig {
   const rig = learningRig({
     fetchProposals: () => Promise.resolve({ proposals: [], improvements: [] }),
     ...(mem ? { mem } : {}),
@@ -514,7 +513,13 @@ describe("actions wiring: the watcher on a real App", () => {
   // driver's digestDay (src/tui/index.ts) — a jump across four days reads four
   // digests over ssh, and this fails.
   it("digest_day jumps straight to the day: one content read, not one per day crossed", async () => {
-    const files = ["2026-08-15.md", "2026-08-16.md", "2026-08-17.md", "2026-08-18.md", "2026-08-19.md"];
+    const files = [
+      "2026-08-15.md",
+      "2026-08-16.md",
+      "2026-08-17.md",
+      "2026-08-18.md",
+      "2026-08-19.md",
+    ];
     const reads: string[] = [];
     const digestFetcher: DigestFetcher = {
       list: () => Promise.resolve(files),
