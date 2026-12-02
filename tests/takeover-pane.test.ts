@@ -232,6 +232,24 @@ describe("the takeover's login is a refresh-blanked borrowed copy", () => {
     expect(readFileSync(join(single, "models-store.json"), "utf8")).toBe('{"from":"login-dir"}');
   });
 
+  // The borrow dir outlives one takeover. A file the owner has since removed
+  // (a reset model choice, deleted settings) must not stay as the stale copy.
+  // MUTATION: make `copy` in prepareBorrowedAgent return early on a missing
+  // source without removing the destination — the old copy stays, this fails.
+  it("drops a borrowed copy whose source is gone (2f8290818576)", () => {
+    const agent = ownerAgent();
+    writeFileSync(join(agent, "qcr-model.json"), '{"choice":"old"}');
+    writeFileSync(join(agent, "settings.json"), '{"s":1}');
+    const borrow = join(dir, "borrow");
+    prepareBorrowedAgent({ agent_dir: agent, borrow_dir: borrow, idle_ms: 60_000 });
+    expect(existsSync(join(borrow, "qcr-model.json"))).toBe(true);
+    rmSync(join(agent, "qcr-model.json"));
+    rmSync(join(agent, "settings.json"));
+    prepareBorrowedAgent({ agent_dir: agent, borrow_dir: borrow, idle_ms: 60_000 });
+    expect(existsSync(join(borrow, "qcr-model.json"))).toBe(false);
+    expect(existsSync(join(borrow, "settings.json"))).toBe(false);
+  });
+
   it("is refused, with no pi, when the token would expire inside the lease's window", async () => {
     ownerAgent(10 * 60_000);
     const lines: string[] = [];

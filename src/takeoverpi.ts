@@ -247,8 +247,13 @@ export function prepareBorrowedAgent(
   }
   const copy = (srcDir: string, name: string): void => {
     const from = join(srcDir, name);
-    if (!existsSync(from)) return;
     const to = join(spec.borrow_dir, name);
+    // The borrow dir outlives one takeover: a source the owner has since
+    // removed leaves no stale copy to be honoured.
+    if (!existsSync(from)) {
+      rmSync(to, { force: true });
+      return;
+    }
     copyFileSync(from, to);
     chmodSync(to, 0o600);
   };
