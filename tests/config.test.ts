@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  COMPANION_DEFAULTS,
   IMPROVEMENT_DENY_PREFIXES_DEFAULT,
   MODELS_TIER_DEFAULTS,
   expandHome,
@@ -62,6 +63,31 @@ describe("parseConfig", () => {
     expect(cfg.eod.timezone).toBe("Europe/Warsaw");
     expect(cfg.caps.improvement_pr_max_lines).toBe(50);
     expect(cfg.pi.session_dir).toBeTruthy();
+  });
+
+  it("the shipped evidence store is one repository's: two repos never share a round's manifest", () => {
+    // MUTATION: resolve the default evidence_dir without the repo — this fails.
+    // The default lives outside every checkout and every install, and a round
+    // is keyed `pr-<n>/round-<k>`: shared, one repository's manifest would
+    // stand in for another's round of the same numbers.
+    const text = readFileSync(configPath, "utf8");
+    const other = parseConfig(
+      text.replace('repo = "example-org/example-app"', 'repo = "acme/web"'),
+    );
+    const shippedRoot = expandHome(COMPANION_DEFAULTS.evidence_dir);
+    expect(cfg.companion.evidence_dir).not.toBe(other.companion.evidence_dir);
+    for (const dir of [cfg.companion.evidence_dir, other.companion.evidence_dir])
+      expect(dirname(dirname(dir))).toBe(shippedRoot);
+    // GitHub names are case-insensitive: one repository, one store.
+    const shouty = parseConfig(
+      text.replace('repo = "example-org/example-app"', 'repo = "Example-Org/Example-App"'),
+    );
+    expect(shouty.companion.evidence_dir).toBe(cfg.companion.evidence_dir);
+    // A dir the operator chose is theirs, kept as written.
+    const chosen = parseConfig(
+      text.replace("[companion]", '[companion]\nevidence_dir = "/srv/evidence"'),
+    );
+    expect(chosen.companion.evidence_dir).toBe("/srv/evidence");
   });
 
   it("the fixture keeps dry_run ON — tests never model the live posture", () => {

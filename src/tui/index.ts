@@ -907,7 +907,9 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
     SweepProgressFile,
     evidenceWhyIntervalMs,
   } = await import("./evidence.js");
-  const evidence = new EvidenceStore(full.companion.evidence_dir);
+  // The store is this repository's: one holding another's rounds is refused
+  // (said once), never read as this one's.
+  const evidence = new EvidenceStore(full.companion.evidence_dir, full.github.repo);
 
   // Ambient feed + alert pipeline + startup healing. All of it hangs
   // off companionOn, so --no-companion really means "none of this runs" —
@@ -997,6 +999,8 @@ export async function runTui(argv: string | string[] = [], deps: RunTuiDeps = {}
     },
   });
   chainOnPoll(app, (a) => {
+    // Never into another repository's store (the copier says why, once).
+    if (!evidence.claimable()) return;
     void candidateSweeper.sweep(a.view.snapshot).catch(() => {
       /* best-effort — the survey is rebuilt from scratch on the next poll */
     });

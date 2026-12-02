@@ -506,11 +506,70 @@ export class SweepProgressFile implements SweepProgressStore {
 }
 
 /** The local store: one dir per PR, one dir per round, manifest written last. */
-export class EvidenceStore {
-  constructor(readonly dir: string) {}
+/** The store's owner file: the repository whose rounds it holds. A round is
+ * `pr-<n>/round-<k>`, so a store read for two repositories would let one's
+ * manifest stand in for the other's round of the same numbers. */
+export const STORE_OWNER_FILE = "store.json";
 
+const repoId = (repo: string): string => repo.trim().toLowerCase();
+
+export class EvidenceStore {
+  /** `repo` (`owner/name`) is the repository this store is for; absent
+   * (the unit harness) = no owner check. */
+  constructor(
+    readonly dir: string,
+    readonly repo?: string,
+  ) {}
+
+  /** Create the dir, and make sure it is this repository's: an unclaimed
+   * store (a new dir, or one an older TUI filled) is claimed; one that
+   * holds another repository's rounds is refused with a throw — nothing is
+   * read from or written into it for this one. */
   ensure(): void {
     mkdirSync(this.dir, { recursive: true });
+    if (this.repo === undefined) return;
+    const want = repoId(this.repo);
+    const have = this.owner();
+    if (have === undefined) writeJsonFile(join(this.dir, STORE_OWNER_FILE), { repo: want });
+    else if (have !== want)
+      throw new Error(
+        `the store holds ${have}'s rounds, not ${want}'s — give this repository its own [companion] evidence_dir`,
+      );
+  }
+
+  /** May this repository's files go into the store — unclaimed, or its
+   * own? The candidate list lands here too, and must never land in another
+   * repository's store. Never throws. */
+  claimable(): boolean {
+    if (this.repo === undefined) return true;
+    try {
+      const have = this.owner();
+      return have === undefined || have === repoId(this.repo);
+    } catch {
+      return false;
+    }
+  }
+
+  /** The repository this store's rounds belong to; undefined when unclaimed.
+   * An owner file that cannot be read as one throws: whose the rounds are is
+   * then unknown, never assumed. */
+  owner(): string | undefined {
+    let text: string;
+    try {
+      text = readFileSync(join(this.dir, STORE_OWNER_FILE), "utf8");
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw new Error(`its owner file ${STORE_OWNER_FILE} cannot be read: ${errText(err)}`);
+    }
+    let repo: unknown;
+    try {
+      repo = (JSON.parse(text) as { repo?: unknown } | null)?.repo;
+    } catch {
+      repo = undefined;
+    }
+    if (typeof repo !== "string" || repo.trim() === "")
+      throw new Error(`its owner file ${STORE_OWNER_FILE} names no repository`);
+    return repoId(repo);
   }
 
   roundDir(pr: number, round: number): string {
@@ -664,9 +723,10 @@ export class EvidenceCopier {
     if (!snapshot || this.busy) return report;
     this.busy = true;
     try {
-      this.store.ensure();
-      this.loadProgress(report);
-      await this.visit(snapshot, report);
+      if (this.storeReady(report)) {
+        this.loadProgress(report);
+        await this.visit(snapshot, report);
+      }
     } catch (err) {
       report.failures.push(`evidence sweep failed: ${msg(err)}`);
     } finally {
@@ -677,6 +737,19 @@ export class EvidenceCopier {
     for (const note of report.copied) this.deps.onNotice?.(note);
     for (const note of report.failures) this.deps.onNotice?.(note);
     return report;
+  }
+
+  /** The store exists and is this repository's. One that is not (another
+   * repository's rounds) is said once and left alone until it is. */
+  private storeReady(report: SweepReport): boolean {
+    try {
+      this.store.ensure();
+    } catch (err) {
+      this.fail(report, "store", `evidence: not copying into ${this.store.dir} — ${msg(err)}`);
+      return false;
+    }
+    this.announced.delete("store");
+    return true;
   }
 
   /** The sweep's one pass over the snapshot (the caller owns busy, the

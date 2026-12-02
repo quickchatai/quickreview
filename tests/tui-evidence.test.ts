@@ -481,6 +481,63 @@ describe("EvidenceCopier", () => {
   });
 });
 
+describe("the store is one repository's", () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "qcr-evidence-repo-"));
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  const copierFor = (store: EvidenceStore, ssh: SshRunner, notices: string[]): EvidenceCopier =>
+    new EvidenceCopier(CFG, store, ssh, {
+      sessionDir: "state/pi-sessions",
+      timeoutMs: 1000,
+      onNotice: (t) => notices.push(t),
+      now: () => new Date("2026-08-25T08:00:00Z"),
+    });
+
+  // MUTATION: drop the owner check from EvidenceStore.ensure — this fails.
+  it("another repository's manifest never stands in for this one's round", async () => {
+    const a = new EvidenceStore(dir, "acme/web");
+    const vmA = fakeVm([round(1)]);
+    await copierFor(a, vmA.ssh, []).sweep(snapshot([{ number: 5306, rounds: 1 }]));
+    expect(a.has(5306, 1)).toBe(true);
+    // The same dir, read for another repository: its round 1 of PR 5306 is a
+    // different round, and acme/web's manifest must not mark it copied.
+    const b = new EvidenceStore(dir, "acme/api");
+    expect(() => b.ensure()).toThrow(/acme\/web/);
+    const vmB = fakeVm([round(1)]);
+    const notices: string[] = [];
+    const c = copierFor(b, vmB.ssh, notices);
+    const report = await c.sweep(snapshot([{ number: 5306, rounds: 1 }]));
+    expect(report.copied).toEqual([]);
+    expect(vmB.scripts).toEqual([]); // nothing asked, nothing written into acme/web's store
+    expect(notices.join("\n")).toMatch(/acme\/web.*acme\/api|acme\/api.*acme\/web/);
+    // Said once, not every poll.
+    await c.sweep(snapshot([{ number: 5306, rounds: 1 }]));
+    expect(notices).toHaveLength(1);
+  });
+
+  it("an unclaimed store — an older TUI's, or a new dir — is claimed by the first repository", () => {
+    mkdirSync(join(dir, "pr-1", "round-1"), { recursive: true });
+    const a = new EvidenceStore(dir, "Acme/Web");
+    a.ensure();
+    expect(new EvidenceStore(dir, "acme/web").owner()).toBe("acme/web"); // case-insensitive
+    expect(() => new EvidenceStore(dir, "acme/web").ensure()).not.toThrow();
+  });
+
+  it("runTui opens the store for the configured repository, and writes no candidate list into another's", () => {
+    const index = readFileSync(join(repoRoot, "src/tui/index.ts"), "utf8");
+    expect(index).toContain("new EvidenceStore(full.companion.evidence_dir, full.github.repo)");
+    expect(index).toMatch(/if \(!evidence\.claimable\(\)\) return;\s*void candidateSweeper\.sweep/);
+    new EvidenceStore(dir, "acme/web").ensure();
+    expect(new EvidenceStore(dir, "acme/web").claimable()).toBe(true);
+    expect(new EvidenceStore(dir, "acme/api").claimable()).toBe(false);
+    writeFileSync(join(dir, "store.json"), "{torn");
+    expect(new EvidenceStore(dir, "acme/web").claimable()).toBe(false); // unknown owner: never assumed ours
+  });
+});
+
 describe("the store's home", () => {
   it("is gitignored wherever it is put", () => {
     // Kept indefinitely and unbounded: private-repo transcripts must never be

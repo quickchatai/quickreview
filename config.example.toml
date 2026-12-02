@@ -746,8 +746,12 @@ local_embedder_threads = 1
 #                                 # The companion reads plain files and gains
 #                                 # NO ssh and no credential. Kept indefinitely
 #                                 # and unbounded, so the default is a
-#                                 # deliberate home OUTSIDE the repo; empty
-#                                 # means <sandbox root>/evidence (gitignored).
+#                                 # deliberate home OUTSIDE the repo, one
+#                                 # store per reviewed repository under it
+#                                 # (repos/<name>-<hash>); empty means
+#                                 # <sandbox root>/evidence (gitignored). A
+#                                 # store holds one repository's rounds: a
+#                                 # dir already holding another's is refused.
 # feed_dir = ""                   # → /feed;    empty = state/companion/feed
 # alerts_dir = ""                 # → /alerts;  empty = state/companion/alerts
 # ssh_dir = "~/.ssh"              # accepted, unused: ~/.ssh is never mounted

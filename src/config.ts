@@ -3,6 +3,7 @@
 // packages/pi-plugin/src/reviewconfig.ts, the core's half; this module adds every other
 // surface's, the install homes and the live config's loader, and re-exports
 // the review half so its importers need not know where a knob lives.
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve, dirname, isAbsolute, join } from "node:path";
@@ -154,7 +155,10 @@ export interface CompanionConfig {
    * the TUI holds the VM access and does all the fetching. Read-only because
    * this is a RECORD: the companion reads history, it never rewrites it.
    * Empty ⇒ `<sandbox root>/evidence` (gitignored); the default lives outside
-   * the repo because the store grows without bound and is kept indefinitely. */
+   * the repo because the store grows without bound and is kept indefinitely,
+   * and resolves to one store per reviewed repository under it
+   * (`repoEvidenceDir`). A store holds one repository's rounds
+   * (`EvidenceStore`'s owner file). */
   evidence_dir: string;
   /** Host dir the TUI writes ambient snapshots into → /feed. */
   feed_dir: string;
@@ -1748,18 +1752,39 @@ export function expandHome(p: string): string {
   return p.startsWith("~/") || p === "~" ? resolve(homedir(), p.slice(2)) : p;
 }
 
-/** Host paths for every companion mount: a set path gets its `~` expanded (a relative one stays relative); "" means derive from root. */
+/** One repository's evidence store under the shipped default's root:
+ * `<root>/repos/<name>-<hash>`, readable by its name, unique by the hash of
+ * the lower-cased `owner/name` (GitHub names are case-insensitive). The
+ * default root is shared by every install and checkout on the host, and a
+ * round is stored as `pr-<n>/round-<k>` — so one repository's manifest
+ * would otherwise mark another's round of the same numbers as copied. */
+export function repoEvidenceDir(root: string, repo: string): string {
+  const id = repo.trim().toLowerCase();
+  const name = id.replace(/[^a-z0-9._-]+/g, "_").replace(/^_+|_+$/g, "") || "repo";
+  const hash = createHash("sha256").update(id).digest("hex").slice(0, 12);
+  return join(root, "repos", `${name}-${hash}`);
+}
+
+/** Host paths for every companion mount: a set path gets its `~` expanded (a relative one stays relative); "" means derive from root.
+ * The shipped default evidence dir is per repository (`repoEvidenceDir`)
+ * when `repo` is named; a dir the operator chose is kept as written. */
 export function resolveCompanionPaths(
   c: CompanionConfig,
   root: string = sandboxRoot(),
+  repo?: string,
 ): CompanionConfig {
+  const evidenceDir = !c.evidence_dir
+    ? resolve(root, "evidence")
+    : c.evidence_dir === COMPANION_DEFAULTS.evidence_dir && repo !== undefined && repo.trim() !== ""
+      ? repoEvidenceDir(expandHome(c.evidence_dir), repo)
+      : expandHome(c.evidence_dir);
   return {
     ...c,
     repo_dir: c.repo_dir ? expandHome(c.repo_dir) : root,
     tracker_dir: c.tracker_dir ? expandHome(c.tracker_dir) : "",
     tracker_docs_dir: c.tracker_docs_dir ? expandHome(c.tracker_docs_dir) : "",
     reviewed_repo_dir: expandHome(c.reviewed_repo_dir),
-    evidence_dir: c.evidence_dir ? expandHome(c.evidence_dir) : resolve(root, "evidence"),
+    evidence_dir: evidenceDir,
     feed_dir: c.feed_dir ? expandHome(c.feed_dir) : resolve(root, "state", "companion", "feed"),
     alerts_dir: c.alerts_dir
       ? expandHome(c.alerts_dir)
@@ -1827,10 +1852,14 @@ export function parseConfig(toml: string, shipped: string = appShippedConfigText
   const github = parseGithubSection(raw);
   const preset = presetOf(raw);
   const engine = parseEngine((raw.engine ?? {}) as Record<string, unknown>);
-  const companion = resolveCompanionPaths({
-    ...COMPANION_DEFAULTS,
-    ...((raw.companion ?? {}) as Partial<CompanionConfig>),
-  });
+  const companion = resolveCompanionPaths(
+    {
+      ...COMPANION_DEFAULTS,
+      ...((raw.companion ?? {}) as Partial<CompanionConfig>),
+    },
+    undefined,
+    github.repo,
+  );
   // [ops] is optional so older configs keep parsing; [eod] and
   // [slack.policy] timezones default from it below, own-section value wins.
   const ops: OpsConfig = {

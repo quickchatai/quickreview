@@ -204,7 +204,7 @@ processes that do not share memory.
 | `commands/operator/` | the same envelope, root-owned so the daemon's uid cannot write it | operator tools (`qcr drain`, the board's unwedge key, the deploy tab) | the operator `CommandWatcher`; results are written to `commands/results/` so clients read one place |
 | `archive/<session>/` | a closed session's `ledger.md`, its verdict files and `meta.json` (naming its newest transcript); for a closed PR the archiver later adds `transcripts/` and state bundles | `SessionManager.archiveAndClose`, then the closed-PR archiver (`src/archive/`) | humans, `qcr why`, `qcr archive extract` |
 | `digest/` | `<YYYY-MM-DD>.md` | `writeDigest` (`src/digest.ts`) | `latestDigestHeadline`, which `src/wire.ts` points at `join(root, "digest")` |
-| `evidence/` | finished-round evidence copied down by the TUI | `EvidenceStore` (`src/tui/evidence.ts`) | the companion container, read-only. The location is `[companion] evidence_dir`; the shipped default is outside the repo, and an empty value resolves to `<root>/evidence` |
+| `evidence/` | finished-round evidence copied down by the TUI | `EvidenceStore` (`src/tui/evidence.ts`) | the companion container, read-only. The location is `[companion] evidence_dir`; the shipped default is outside the repo, one store per reviewed repository under it (`repos/<name>-<hash>`), and an empty value resolves to `<root>/evidence`. `store.json` names the repository whose rounds the store holds; a store holding another's is refused |
 | `pihome/` | pi's home inside the container (auth tokens, sessions) | pi | pi |
 
 Note on the digest path: `writeDigest`/`latestDigestHeadline` default to
