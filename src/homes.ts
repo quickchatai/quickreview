@@ -16,6 +16,14 @@
 // `<install>` is `$QCR_INSTALL`, default `default`. `$QCR_CONFIG` overrides
 // the config FILE outright (not the home). Every locator takes the env as a
 // parameter (default `process.env`), so tests drive it with temp XDG homes.
+import {
+  lstatSync,
+  mkdirSync,
+  readlinkSync,
+  realpathSync,
+  symlinkSync,
+  type Stats,
+} from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import * as core from "@quickchatai/pi-quickreview/src/homes.js";
@@ -27,10 +35,13 @@ import type {
   OneShotConfig,
 } from "@quickchatai/pi-quickreview/src/homes.js";
 import { detectInstall } from "./installkind.js";
+import { DaemonStateRefusal } from "./staterefusal.js";
 import type {
   LocatedProfile,
   ProfilePlace,
 } from "@quickchatai/pi-quickreview/src/profilelookup.js";
+
+export { DaemonStateRefusal } from "./staterefusal.js";
 
 export {
   assertPathSegment,
@@ -108,12 +119,14 @@ export function dataHome(env: InstallEnv & { XDG_DATA_HOME?: string } = process.
 }
 
 /**
- * The state directory the operator verbs open: `state.db`, `status.json`, the
- * record-only gate's `dryrun/`. A checkout and the release image keep it at
- * `<root>/state`, where their daemon writes it. An app installed by a package
+ * Where the daemon's state lives, and the one directory every reader of it
+ * opens: `state.db`, `status.json`, the record-only gate's `dryrun/`, and
+ * the operator verbs, the TUI and `qcr compare` beside them. A checkout and
+ * the release image keep it at `<root>/state`. An app installed by a package
  * manager keeps it in the state home instead, never inside the package: a
  * root-owned global prefix refuses the write, and an update replaces the
- * package directory with everything in it.
+ * package directory with everything in it. A daemon run from such an install
+ * reaches it through the link `placeDaemonState` makes.
  */
 export function operatorStateDir(
   root: string,
@@ -121,6 +134,64 @@ export function operatorStateDir(
 ): string {
   const kind = detectInstall(root, env as Readonly<Record<string, string | undefined>>).kind;
   return kind === "global" || kind === "local" ? stateHome(env) : join(root, "state");
+}
+
+const errCode = (e: unknown): string =>
+  typeof (e as { code?: unknown } | null)?.code === "string" ? (e as { code: string }).code : "";
+
+/**
+ * Put the daemon's state where every reader opens it (`operatorStateDir`),
+ * and return that directory. A checkout and the image keep `<root>/state`,
+ * untouched here. A package-manager install keeps it in the state home; but
+ * its sessions write `state/…` relative to their cwd, the app root (the
+ * frozen round prompts name those paths), and the daemon's own modules
+ * address it as `<root>/state` too, so `<root>/state` is made a link to the
+ * state home: one directory under both names. An update replaces the package
+ * directory and the link with it, never the state; the next boot links it
+ * again. Refused, never worked around and nothing moved: a `<root>/state`
+ * that is a directory (state a daemon wrote inside the package before), a
+ * link to anywhere else, or a package directory the daemon may not write.
+ */
+export function placeDaemonState(
+  root: string,
+  env: InstallEnv & { readonly QCR_IMAGE_TOOL_UID?: string } = process.env,
+): string {
+  const dir = operatorStateDir(root, env);
+  const link = join(root, "state");
+  if (dir === link) return dir;
+  mkdirSync(dir, { recursive: true });
+  let found: Stats | null = null;
+  try {
+    found = lstatSync(link);
+  } catch (e) {
+    if (errCode(e) !== "ENOENT")
+      throw new DaemonStateRefusal(`${link}: can't be read (${errCode(e) || String(e)})`);
+  }
+  if (found === null) {
+    try {
+      symlinkSync(dir, link, "dir");
+    } catch (e) {
+      throw new DaemonStateRefusal(
+        `${link}: can't link this package's state/ to ${dir}, where this install keeps the daemon's state (${errCode(e) || String(e)}) — run the daemon from the release image or a checkout, or from an install this user owns`,
+      );
+    }
+    return dir;
+  }
+  if (found.isSymbolicLink()) {
+    let target: string | null = null;
+    try {
+      target = realpathSync(link);
+    } catch {
+      // a dangling link: not the state home
+    }
+    if (target !== null && target === realpathSync(dir)) return dir;
+    throw new DaemonStateRefusal(
+      `${link} links to ${readlinkSync(link)}, not to ${dir}, where this install keeps the daemon's state — move what is there into ${dir}, remove the link, and start again`,
+    );
+  }
+  throw new DaemonStateRefusal(
+    `${link} is a directory inside the package, holding state a daemon wrote there before; this install keeps the daemon's state in ${dir} — move what it holds there, remove it, and start again`,
+  );
 }
 
 /**

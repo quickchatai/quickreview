@@ -373,14 +373,14 @@ export async function cmdChecklist(parts?: ProductionParts): Promise<number> {
     tmux: {
       // Workers are the only PR host and the overseer is retired (rule 9):
       // judge the worker inventory, which is empty between rounds.
-      listSessions: () => liveWorkerSessions(runDirOf(join(root, "state"))),
+      listSessions: () => liveWorkerSessions(runDirOf(stateDir)),
       requireOverseer: false,
       requirePrSession: false,
     },
     restart: {
       statusPath: join(stateDir, "status.json"),
       // Dry pass: the workers a restarted daemon would find (their leases).
-      adoptExistingSessions: () => liveWorkerSessions(runDirOf(join(root, "state"))),
+      adoptExistingSessions: () => liveWorkerSessions(runDirOf(stateDir)),
     },
     bot_login: cfg.github.bot_login,
     labels: {

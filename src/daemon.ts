@@ -91,6 +91,7 @@ import {
   type ReviewRequestKind,
 } from "./securityrequest.js";
 import { STATE_REQUEST } from "./staterequest.js";
+import { operatorStateDir } from "./homes.js";
 import {
   PostingOutbox,
   jobPath as postingJobPath,
@@ -479,7 +480,10 @@ export async function serveAuthorReply(
 export function createDaemon(deps: DaemonDeps = {}): Daemon {
   const cfg = deps.cfg ?? loadConfig();
   const root = deps.root ?? sandboxRoot();
-  const stateDir = join(root, "state");
+  // Where the daemon's state lives, for every reader of it (src/homes.ts
+  // operatorStateDir): `<root>/state` for a checkout and the image, the state
+  // home for a package-manager install (wire.ts places it there first).
+  const stateDir = operatorStateDir(root);
   const log =
     deps.log ??
     ((msg: string, extra?: unknown) => console.log(`[quickreviewd] ${msg}`, extra ?? ""));

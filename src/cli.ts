@@ -1609,7 +1609,9 @@ export function cmdInstall(
       );
       log(`config home ${located.home}`);
       log(`state home  ${stateHome(env)}`);
-      log(`state db    ${join(operatorStateDir(root, env), "state.db")}  (the operator verbs)`);
+      log(
+        `state db    ${join(operatorStateDir(root, env), "state.db")}  (the daemon's, which the operator verbs open)`,
+      );
       log(
         `profiles    ${profileSearchDirs({ root, env }).join(" → ")}  (the checkout: generic examples only)`,
       );
@@ -2177,7 +2179,7 @@ async function cmdArchive(rest: readonly string[], json: boolean): Promise<numbe
       const { computePlan } = await import("./archive/plan.js");
       const { createWorkerLiveness } = await import("./workerliveness.js");
       const { runDirOf } = await import("./ipc/capability.js");
-      const workers = createWorkerLiveness({ runDir: runDirOf(join(root, "state")) });
+      const workers = createWorkerLiveness({ runDir: runDirOf(stateDir()) });
       const { piGlobalSessionsDir } = await import("./archive/piglobal.js");
       plan = await computePlan({
         store,
