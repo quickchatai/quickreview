@@ -249,9 +249,13 @@ export class Frame {
     // pointer. ALT_SCREEN_ON also turns autowrap off, so such a row is
     // clipped rather than wrapped. The `\r\n` stays for readers of the bytes
     // (the tests split on it); the CUP after it makes it harmless.
+    // The erase comes BEFORE the row, from column 1 and in default colours:
+    // with autowrap off a terminal may leave the cursor ON the last column
+    // after drawing it, and an erase-to-end after the row would start there
+    // and wipe the right border just drawn.
     let out = "";
     this.lines.forEach((line, r) => {
-      out += `${ESC}${r + 1};1H${line}${ESC}0m${ESC}K\r\n`;
+      out += `${ESC}${r + 1};1H${ESC}0m${ESC}2K${line}${ESC}0m\r\n`;
     });
     return out.slice(0, -2); // no trailing newline: the last row must not scroll
   }
