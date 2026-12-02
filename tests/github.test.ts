@@ -433,6 +433,36 @@ describe("mutations in dry-run", () => {
     expect(out.response).toMatchObject({ already_absent: "AI review in progress" });
   });
 
+  // MUTATION: drop the method/path check in removeLabel's catch — the
+  // credential's 404 (an App whose installation is gone) reads as a label
+  // already off the PR, and nothing was ever sent.
+  it("a 404 from minting the credential is a failure, not an absent label: no DELETE was sent", async () => {
+    const calls: string[] = [];
+    const fetchFn = (async (url: string | URL) => {
+      calls.push(String(url));
+      return { ok: true, status: 204, json: async () => ({}), text: async () => "" } as Response;
+    }) as unknown as FetchFn;
+    const goneInstall = {
+      appJwt: () => "jwt.fake.token",
+      installationToken: async () => {
+        throw new GitHubRequestError(
+          "POST",
+          "/app/installations/9/access_tokens",
+          404,
+          '{"message":"Not Found","status":"404"}',
+        );
+      },
+      invalidate: () => {},
+    } as unknown as TokenMinter;
+    let adapter!: GitHubAdapter;
+    const gate = new MutationGate(false, dryrunDir, (intent) => adapter.executeMutation(intent));
+    adapter = new GitHubAdapter(cfg, goneInstall, gate, fetchFn, "https://api.github.com", INSTANT);
+    await expect(adapter.removeLabel(3, "AI review in progress")).rejects.toThrow(
+      /access_tokens → 404/,
+    );
+    expect(calls).toEqual([]);
+  });
+
   it("still throws non-404 remove_label failures (live mode)", async () => {
     const { adapter } = build(() => {
       throw new Error("DELETE .../labels/x → 500: upstream broke");
@@ -1253,6 +1283,28 @@ describe("filing command reconciliation", () => {
     );
     const pr = build(() => [{ ...own, pull_request: {} }]);
     expect(await pr.adapter.findFiledItem("issue", marker)).toBeNull();
+  });
+
+  // MUTATION: drop `creator=` from the issue listing — the read walks the
+  // whole repository's history, the 30-page bound ends it, and a filing
+  // whose marker sits on the first page is never recovered.
+  it("reads only our identity's issues, so other people's history cannot crowd the receipt out", async () => {
+    const unrelated = (page: number) =>
+      Array.from({ length: 100 }, (_, i) => ({
+        number: 10_000 - page * 100 - i,
+        user: { login: "someone-else" },
+        body: "an issue of the repository's own",
+      }));
+    const { adapter, calls } = build((url) => {
+      const q = new URL(url).searchParams;
+      if (q.get("creator") === cfg.github.bot_login) return [own];
+      const page = Number(q.get("page"));
+      return page === 1 ? [own, ...unrelated(page).slice(1)] : unrelated(page);
+    });
+    expect(await adapter.findFiledItem("issue", marker)).toBe(55);
+    const listed = new URL(calls[0]!.url).searchParams;
+    expect(listed.get("creator")).toBe(cfg.github.bot_login);
+    expect(listed.get("state")).toBe("all");
   });
 });
 

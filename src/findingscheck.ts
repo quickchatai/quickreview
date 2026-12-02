@@ -45,6 +45,8 @@ export interface FindingsCheckTarget {
   /** The round row the parsed entries hang off. Null ⇒ rows are still stored,
    * attributed by (pr, round_no) alone. */
   roundId: number | null;
+  /** The head the daemon settled the round at: its rows and prior reports
+   * carry it. "" ⇒ unknown, and the record's own `head_sha` stands in. */
   headSha: string;
   /** The round's PLANNED lenses (`rounds.lenses`). The add protocol lets the
    * main pi run a lens that appears in no plan, so the executed set is NOT
@@ -171,7 +173,10 @@ export function ingestRepairedFindingsRecords(
         pr: n.pr,
         roundNo,
         roundId: typeof mark.round_id === "number" ? mark.round_id : (round?.id ?? null),
-        headSha: typeof mark.head_sha === "string" ? mark.head_sha : (round?.head_sha ?? ""),
+        headSha:
+          typeof mark.head_sha === "string" && mark.head_sha !== ""
+            ? mark.head_sha
+            : (round?.head_sha ?? ""),
         planned,
       },
       parsed,
@@ -193,10 +198,15 @@ function ingestFindingsRecord(
   record: FindingsRecordFile,
 ): void {
   const { store, log } = deps;
-  const { pr, roundNo, roundId, headSha, planned } = target;
+  const { pr, roundNo, roundId, planned } = target;
+  // The rows are the settled round's, so they carry the head the daemon
+  // settled it at. The record's own `head_sha` is what the session wrote,
+  // and a record repaired after its nudge is written by a session already
+  // on a later head: it stands in only where the daemon knows no head.
+  const headSha = target.headSha !== "" ? target.headSha : (record.head_sha ?? "");
   const stored = store.db.transaction(() => {
     const stored = store.recordRoundFindings(
-      { pr, round_id: roundId, round_no: roundNo, head_sha: record.head_sha ?? headSha },
+      { pr, round_id: roundId, round_no: roundNo, head_sha: headSha },
       record.findings,
       planned,
     );
@@ -206,9 +216,7 @@ function ingestFindingsRecord(
     // beside the listing the daemon made at order build; the next round's
     // list drops what a later report resolved.
     const priorReported =
-      record.prior.length > 0
-        ? store.recordPriorReports(pr, roundNo, record.head_sha ?? headSha, record.prior)
-        : 0;
+      record.prior.length > 0 ? store.recordPriorReports(pr, roundNo, headSha, record.prior) : 0;
     if (deps.onRecorded)
       enqueueRoundWork(store, {
         key: `findings_hook:${roundId ?? `${pr}:${roundNo}`}`,

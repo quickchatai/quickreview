@@ -652,6 +652,42 @@ describe("VerdictWatcher round-end findings check", () => {
     expect(anomalyKinds()).toEqual(["findings_record_missing"]);
   });
 
+  // MUTATION: store `record.head_sha ?? headSha` again in ingestFindingsRecord
+  // — the rows and the prior reports carry LATER, the head the session had
+  // moved on to, and outcome capture compares the round against a commit it
+  // never reviewed.
+  it("a record repaired after its nudge is the settled round's, at the round's head, whatever head it names", async () => {
+    const LATER = "fedcba0987654321fedcba0987654321fedcba09";
+    verdicted(100);
+    const { watcher, injects } = setup();
+    await watcher.sweep();
+    expect(injects).toHaveLength(1);
+
+    // The session, already on a later head, reconstructs round 1's record
+    // and stamps the head it is on now.
+    writeRecord("pr-100-round-1.json", {
+      ...RECORD,
+      pr: 100,
+      round_no: 1,
+      head_sha: LATER,
+      prior: [{ ref: "0:f9", status: "open", evidence: "from the ledger" }],
+    });
+    await watcher.sweep();
+    const rows = store.findingsForRound(100, 1);
+    expect(rows).toHaveLength(2);
+    expect(rows.map((r) => r.head_sha)).toEqual([HEAD, HEAD]);
+    expect(store.priorFindingChecks(100).map((c) => c.head_sha)).toEqual([HEAD]);
+  });
+
+  it("the round tail stores a record at the settled round's head, not the head the record names", async () => {
+    const LATER = "fedcba0987654321fedcba0987654321fedcba09";
+    verdicted(100);
+    writeRecord("pr-100-round-1.json", { ...RECORD, pr: 100, round_no: 1, head_sha: LATER });
+    const { watcher } = setup();
+    await watcher.sweep();
+    expect(store.findingsForRound(100, 1).map((r) => r.head_sha)).toEqual([HEAD, HEAD]);
+  });
+
   it("a second sweep of the same round never sends a second nudge", async () => {
     verdicted(100);
     const { watcher, injects } = setup();

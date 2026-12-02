@@ -139,6 +139,17 @@ export function labelAlreadyAbsent(result: GateResult | undefined): boolean {
   );
 }
 
+/** Is `err` GitHub's 404 for exactly this request — not one from minting
+ * the credential it was to be sent with, or from any other call? */
+export function isOwnNotFound(err: unknown, method: string, path: string): boolean {
+  return (
+    err instanceof GitHubRequestError &&
+    err.status === 404 &&
+    err.method === method &&
+    err.path === path
+  );
+}
+
 function toPrRef(pr: any, merged: boolean): PrRef {
   return {
     number: pr.number,
@@ -937,13 +948,7 @@ export class GitHubAdapter {
         throw new Error(`malformed PR #${n} head sha`);
       return { kind: pr.state, head_sha: head };
     } catch (error) {
-      if (!(
-        error instanceof GitHubRequestError &&
-        error.method === "GET" &&
-        error.path === path &&
-        error.status === 404
-      ))
-        throw error;
+      if (!isOwnNotFound(error, "GET", path)) throw error;
       const repoPath = `/repos/${this.owner}/${this.repo}`;
       const rawRepo = await this.request<unknown>("GET", repoPath);
       if (typeof rawRepo !== "object" || rawRepo === null || Array.isArray(rawRepo)) {
@@ -1399,19 +1404,22 @@ export class GitHubAdapter {
   /** An already-absent label answers `labelAlreadyAbsent`: nothing executed,
    * and the label is off the PR, which is what the caller asked for. */
   async removeLabel(n: number, label: string): Promise<GateResult> {
+    const path = `/repos/${this.owner}/${this.repo}/issues/${n}/labels/${encodeURIComponent(label)}`;
     try {
       return await this.gate.execute({
         kind: "remove_label",
         method: "DELETE",
-        path: `/repos/${this.owner}/${this.repo}/issues/${n}/labels/${encodeURIComponent(label)}`,
+        path,
         note: `remove label "${label}" from #${n}`,
         pr: n,
       });
     } catch (err) {
       // Removing an already-absent label is the outcome we wanted — GitHub's
       // 404 ("Label does not exist") is idempotent success, not an error —
-      // e.g. a label consumed by an earlier failed-dispatch cycle.
-      if (err instanceof GitHubRequestError && err.status === 404)
+      // e.g. a label consumed by an earlier failed-dispatch cycle. Only the
+      // DELETE's own 404 says so: a 404 from getting the credential (an App
+      // whose installation is gone) comes before anything was sent.
+      if (isOwnNotFound(err, "DELETE", path))
         return { executed: false, response: { already_absent: label } };
       throw err;
     }
@@ -1669,21 +1677,27 @@ export class GitHubAdapter {
   }
 
   /** Recover only an exact daemon marker posted by our configured identity.
-   * Absence is not permission to repeat an uncertain creation. */
+   * Absence is not permission to repeat an uncertain creation. The listing
+   * GitHub is asked for is already narrowed to what can match: the issues
+   * our identity opened (newest first), or the PRs of the exact branch pair,
+   * so the rest of the repository's history never reaches the page bound. */
   async findFiledItem(
     kind: "issue" | "improvement_pr",
     marker: string,
     branch?: { head: string; base: string },
   ): Promise<number | null> {
+    const ours = this.cfg.github.bot_login;
+    // No configured identity: no item can be ours.
+    if (ours === "") return null;
     const path =
       kind === "issue"
-        ? `/repos/${this.owner}/${this.repo}/issues?state=all&per_page=100`
+        ? `/repos/${this.owner}/${this.repo}/issues?state=all&creator=${encodeURIComponent(ours)}&sort=created&direction=desc&per_page=100`
         : `/repos/${this.owner}/${this.repo}/pulls?state=all&per_page=100&head=${encodeURIComponent(`${this.owner}:${branch!.head}`)}&base=${encodeURIComponent(branch!.base)}`;
     const { rows, truncated } = await this.pagedArray<any>(path);
     if (truncated) throw new Error("filing reconciliation exceeded pagination bound");
     const matches = rows.filter(
       (row) =>
-        row.user?.login === this.cfg.github.bot_login &&
+        row.user?.login === ours &&
         typeof row.body === "string" &&
         row.body.split(/\r?\n/).includes(marker) &&
         (kind === "issue"

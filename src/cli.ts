@@ -2356,16 +2356,10 @@ export async function main(rawArgv: string[]): Promise<void> {
       // token → <secrets>/github_token, 0600. The crontab entry runs this.
       // `check` says whether that file signs in (the wizard asks a server's
       // daemon container).
+      // The bin's front door routes the verb itself (the crontab runs it
+      // there); this is the same verb for the image, whose `qcr` comes in here.
       const { cmdGithubToken } = await import("./githubtoken.js");
-      process.exitCode = await cmdGithubToken(rest, {
-        secretsDir: () => {
-          try {
-            return loadConfig().github.secrets_dir;
-          } catch {
-            return locateSecrets({}).path;
-          }
-        },
-      });
+      process.exitCode = await cmdGithubToken(rest);
       return;
     }
     case "message": {
@@ -2458,7 +2452,7 @@ export async function main(rawArgv: string[]): Promise<void> {
     }
     default:
       console.log(
-        "usage: qcr <version|model [use <provider[/model]>|reset]|config check [--config-home <dir>]|home|setup [validate [<profile>]|commit]|status|spend|today|why <n>|metrics [--pr <n>]|events|takeover <n>|debug-round <n>|release <n>|tui [pr|overseer]|drain <on [--hold]|off>|pause-pr <pr> [--reason <text>]|resume-pr <pr>|review-now <pr> [--security]|github-token sync [--gh <path>] [--secrets-dir <dir>]|message <pr> [--may-post] <text...>|archive <status [--plan]|run|restore <pr>|extract <pr> --to <dir>>|install <where|migrate>|" +
+        "usage: qcr <version|model [use <provider[/model]>|reset]|config check [--config-home <dir>]|home|setup [validate [<profile>]|commit]|status|spend|today|why <n>|metrics [--pr <n>]|events|takeover <n>|debug-round <n>|release <n>|tui [pr|overseer]|drain <on [--hold]|off>|pause-pr <pr> [--reason <text>]|resume-pr <pr>|review-now <pr> [--security]|github-token sync [--gh <path>] [--login <login>] [--secrets-dir <dir>]|message <pr> [--may-post] <text...>|archive <status [--plan]|run|restore <pr>|extract <pr> --to <dir>>|install <where|migrate>|" +
           "companion <up|down|status|rebuild>|review [start|status|stop|branch|--uncommitted|--diff FILE|-|<PR number|URL>] [--repo OWNER/NAME] [--base REF] [--preview] [--key K] [--limit USD] [--model PROVIDER/MODEL] [--security] [--json]|live [RUN_ID|DIR] [--lens ID] [--round N] [--follow] [--json]|open [RUN_ID|DIR|FILE.jsonl|scan[:RUN]|pr N [--round R]] [--lens ID] [--write] [--print]|scan <preview|start|status|stop|findings|matches|match|suggestions|stage2 propose|stage2 start|threat-model propose|threat-model start|dismiss|units show|units propose|units adjust|units save|login|doctor|rebuild> [--model PROVIDER/MODEL]|memory reembed [--user <name>]|memory relayout [--plan|--apply]|backfill [--dry-run] [--limit <n>]|history <digest|pull>|outcomes [--days <n>] [--capture [--read-github]]|lessons [mine|shadow-report [--days <n>]|off|on|suppress <id>|unsuppress <id>]|checklist|compare <pr...>|" +
           "regression --set <path> [--clone <path>] [--change <name>] [--limit <n>] [--out <path>]>",
       );

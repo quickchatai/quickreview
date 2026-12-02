@@ -15,7 +15,10 @@
 //      is not the wizard's: on a Boxes VM the signed-in gh is the broker
 //      wrapper in /usr/local/bin, and a /usr/bin/gh beside it has no login) —
 //      or, when there is no gh at all, from GH_TOKEN / GITHUB_TOKEN;
-//   2. `GET /user` with it proves it works and names the login;
+//   2. `GET /user` with it proves it works and names the login — and, for a
+//      refresh pinned to its reviewer (`--login <login>`, recorded at
+//      onboarding), that it is THAT account: a gh switched to another account
+//      never hands the reviewer someone else's credential;
 //   3. only then is the file rewritten (tmp + rename, 0600 under a 0700 dir).
 //
 // It prints the login and the token's KIND (ghu_/gho_/ghp_/github_pat_), and
@@ -23,14 +26,17 @@
 // produces carries a token value.
 //
 // The wizard installs a user crontab entry that runs this every 20 minutes,
-// marked `# qcr github-token sync` so a re-run for the same secrets dir
-// replaces it instead of adding a second (another install's entry, with its
-// own secrets dir, is left alone). Boxes' gh hands out an 8 h `ghu_` token
+// through the bin's front door (dist/src/qcrbin.js), which routes the verb
+// without the state store's optional SQLite driver. It is marked `# qcr
+// github-token sync` so a re-run for the same secrets dir replaces it instead
+// of adding a second (another install's entry, with its own secrets dir, is
+// left alone). Boxes' gh hands out an 8 h `ghu_` token
 // from its broker, so there the refresh is what keeps the reviewer signed in;
 // a `gho_`/`ghp_` token does not expire and the entry is merely harmless.
 //
 // The daemon never imports this module (it reads no personal token itself):
-// the CLI and the onboarding wizard are its only callers.
+// the CLI (the bin's front door and the image's cli.js) and the onboarding
+// wizard are its only callers.
 import { execFile } from "node:child_process";
 import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, extname, join, resolve } from "node:path";
@@ -278,17 +284,30 @@ export function writeProvenToken(
 }
 
 /** The whole refresh: read the person's token, prove it with `GET /user`, and
- * only then rewrite the file. A token GitHub refuses never reaches the file. */
+ * only then rewrite the file. A token GitHub refuses never reaches the file,
+ * and neither does one for another account than `login`, the reviewer this
+ * install signed in as (GitHub's logins are case-insensitive). */
 export async function syncGithubToken(o: {
   runner: TokenRunner;
   env: Readonly<Record<string, string | undefined>>;
   fetch: typeof fetch;
   secretsDir: string;
   gh?: string | null;
+  login?: string | null;
   apiBase?: string;
 }): Promise<SyncResult> {
   const proven = await proveGithubToken(o);
-  return proven.ok ? writeProvenToken(o.secretsDir, proven) : proven;
+  if (!proven.ok) return proven;
+  const want = o.login?.trim() ?? "";
+  if (want !== "" && proven.login.toLowerCase() !== want.toLowerCase())
+    return {
+      ok: false,
+      problem:
+        `the token from ${proven.source} signs in as ${proven.login}, but this install's reviewer is ${want}; ` +
+        `the token file was left as it was — switch gh back (\`gh auth switch --user ${want}\`), or run the ` +
+        `onboarding step again to make ${proven.login} the reviewer`,
+    };
+  return writeProvenToken(o.secretsDir, proven);
 }
 
 export type TokenFileCheck =
@@ -362,24 +381,32 @@ function shq(word: string): string {
   return /^[A-Za-z0-9_./=:@%+-]+$/.test(word) ? word : `'${word.replace(/'/g, `'\\''`)}'`;
 }
 
-/** The app's built cli.js. Built, this module is dist/src/githubtoken.js and
- * cli.js sits beside it; loaded from source (pi loads the home's extension as
- * TypeScript), it is src/githubtoken.ts, and the cli.js a command can run is
- * still dist/src/cli.js under the same root — src/ ships no .js. */
+/** The built bin's front door, dist/src/qcrbin.js, which a host command
+ * (the refresh the crontab runs, the wizard's `model --json`) runs by path.
+ * It routes those verbs itself, without the state store's SQLite driver: an
+ * optional dependency, which an install can lack (src/sqlitehint.ts). The
+ * app's cli.js would load that driver before any verb ran. Built, this
+ * module is dist/src/githubtoken.js and qcrbin.js sits beside it; loaded
+ * from source (pi loads the home's extension as TypeScript), it is
+ * src/githubtoken.ts, and the file a command can run is still
+ * dist/src/qcrbin.js under the same root — src/ ships no .js. */
 export function defaultCliPath(moduleUrl: string = import.meta.url): string {
   const file = fileURLToPath(moduleUrl);
   return extname(file) === ".ts"
-    ? resolve(dirname(file), "..", "dist", "src", "cli.js")
-    : resolve(dirname(file), "cli.js");
+    ? resolve(dirname(file), "..", "dist", "src", "qcrbin.js")
+    : resolve(dirname(file), "qcrbin.js");
 }
 
 /** The command a refresh runs: absolute node, absolute cli.js, the gh the
- * wizard resolved and the secrets dir it wrote to — cron's environment knows
- * none of them. */
+ * wizard resolved, the login it signed in as (the refresh writes that
+ * account's token or nothing) and the secrets dir it wrote to — cron's
+ * environment knows none of them. `--secrets-dir` stays last: a marked line
+ * is told from another install's by it. */
 export function syncCommandWords(o: {
   node: string;
   cli: string;
   gh: string | null;
+  login: string | null;
   secretsDir: string;
 }): string[] {
   return [
@@ -388,6 +415,7 @@ export function syncCommandWords(o: {
     "github-token",
     "sync",
     ...(o.gh ? ["--gh", o.gh] : []),
+    ...(o.login ? ["--login", o.login] : []),
     "--secrets-dir",
     o.secretsDir,
   ];
@@ -469,12 +497,21 @@ export async function installCronEntry(o: {
   return { kind: "installed", line: o.line };
 }
 
+/** Is this crontab line a comment? cron runs none of it, whatever it says. */
+function cronComment(line: string): boolean {
+  return line.trimStart().startsWith("#");
+}
+
 /** Does the user crontab carry the marked entry for THIS secrets dir, and
- * does it run THIS gh? Another install's entry is not this one's. */
+ * does it run THIS gh, pinned to THIS login? Another install's entry is not
+ * this one's, and a commented-out line is no entry at all: cron never runs
+ * it. An entry without the pin (one installed before the refresh was pinned
+ * to its reviewer) is stale: it writes whatever account gh is on. */
 export async function cronEntryState(
   runner: TokenRunner,
   gh: string | null,
   secretsDir: string,
+  login: string | null,
 ): Promise<"present" | "stale" | "absent" | "no-crontab"> {
   const which = await runner.run("sh", ["-c", "command -v crontab"]);
   if (which.code !== 0 || which.stdout.trim() === "") return "no-crontab";
@@ -482,39 +519,43 @@ export async function cronEntryState(
   const mine = ` --secrets-dir ${shq(secretsDir)}`;
   const line = (current.code === 0 ? current.stdout : "")
     .split("\n")
-    .find((l) => l.includes(CRON_MARKER) && cronInstallWords(l) === mine);
+    .find((l) => !cronComment(l) && l.includes(CRON_MARKER) && cronInstallWords(l) === mine);
   if (!line) return "absent";
   if (gh && !line.includes(` --gh ${shq(gh)} `)) return "stale";
+  if (login && !line.includes(` --login ${shq(login)} `)) return "stale";
   return "present";
 }
 
 // ---- the CLI verb ------------------------------------------------------------
 
 export const GITHUB_TOKEN_USAGE =
-  "usage: qcr github-token sync [--gh <path to gh>] [--secrets-dir <dir>]\n" +
+  "usage: qcr github-token sync [--gh <path to gh>] [--login <login>] [--secrets-dir <dir>]\n" +
   "       qcr github-token check [--secrets-dir <dir>]";
 
 export function parseGithubTokenArgs(rest: readonly string[]): {
   verb: "sync" | "check";
   gh: string | null;
+  login: string | null;
   secretsDir: string | null;
 } {
   const verb = rest[0];
   if (verb !== "sync" && verb !== "check") throw new Error(GITHUB_TOKEN_USAGE);
   let gh: string | null = null;
+  let login: string | null = null;
   let secretsDir: string | null = null;
   for (let i = 1; i < rest.length; i++) {
     const a = rest[i]!;
     const v = rest[i + 1];
-    // `check` reads the file and runs no gh, so it takes no --gh.
-    const known = a === "--secrets-dir" || (a === "--gh" && verb === "sync");
+    // `check` reads the file and runs no gh, so it takes no --gh or --login.
+    const known = a === "--secrets-dir" || ((a === "--gh" || a === "--login") && verb === "sync");
     if (known && v !== undefined && v.trim() !== "") {
       if (a === "--gh") gh = v;
+      else if (a === "--login") login = v;
       else secretsDir = v;
       i++;
     } else throw new Error(GITHUB_TOKEN_USAGE);
   }
-  return { verb, gh, secretsDir };
+  return { verb, gh, login, secretsDir };
 }
 
 /** A real runner for the CLI: execFile, never a shell, never a throw. */
@@ -532,6 +573,20 @@ export const execRunner: TokenRunner = {
     }),
 };
 
+/** The secrets dir a verb without `--secrets-dir` uses: the loaded config's,
+ * else the secrets home. Loaded only then; neither reaches the state store. */
+async function configuredSecretsDir(): Promise<string> {
+  const [{ loadConfig }, { locateSecrets }] = await Promise.all([
+    import("./config.js"),
+    import("./homes.js"),
+  ]);
+  try {
+    return loadConfig().github.secrets_dir;
+  } catch {
+    return locateSecrets({}).path;
+  }
+}
+
 /** `qcr github-token sync`: exit 0 on a written, proven token; 1 otherwise.
  * `qcr github-token check`: one JSON line saying whether the token file signs
  * in, and as whom (the onboarding wizard runs it in a server's daemon
@@ -542,17 +597,20 @@ export async function cmdGithubToken(
     runner?: TokenRunner;
     env?: Readonly<Record<string, string | undefined>>;
     fetch?: typeof fetch;
-    /** The secrets dir when `--secrets-dir` is not given. */
-    secretsDir: () => string;
+    /** The secrets dir when `--secrets-dir` is not given (default: the
+     * config's, else the secrets home). */
+    secretsDir?: () => string;
     log?: (line: string) => void;
-  },
+  } = {},
 ): Promise<number> {
   const args = parseGithubTokenArgs(rest);
   const log = deps.log ?? ((l: string) => console.log(l));
+  const secretsDir = async (): Promise<string> =>
+    args.secretsDir ?? (deps.secretsDir ? deps.secretsDir() : await configuredSecretsDir());
   if (args.verb === "check") {
     const checked = await checkTokenFile({
       fetch: deps.fetch ?? fetch,
-      secretsDir: args.secretsDir ?? deps.secretsDir(),
+      secretsDir: await secretsDir(),
     });
     log(renderCheck(checked));
     return checked.ok ? 0 : 1;
@@ -561,8 +619,9 @@ export async function cmdGithubToken(
     runner: deps.runner ?? execRunner,
     env: deps.env ?? process.env,
     fetch: deps.fetch ?? fetch,
-    secretsDir: args.secretsDir ?? deps.secretsDir(),
+    secretsDir: await secretsDir(),
     gh: args.gh,
+    login: args.login,
   });
   log(renderSync(result));
   return result.ok ? 0 : 1;

@@ -17,6 +17,9 @@
 //   qcr update         the installing package manager updates qcr
 //   qcr plugin …       QuickReview installed into the coding-agent CLIs here
 //                      (src/plugincli.ts)
+//   qcr github-token … the own-account route's token refresh and check
+//                      (src/githubtoken.ts): the crontab entry the wizard
+//                      installs runs it every 20 minutes through this door
 //
 // `qcr --schema N review|scan|version …` is a host plugin's call: the verb
 // in contract N's JSON, or a refusal (src/schemaflag.ts), and no update
@@ -71,7 +74,8 @@ export type BinRoute =
   | { route: "help" }
   | { route: "pi"; args: string[] }
   | {
-      route: "version" | "update" | "login" | "model" | "review" | "scan" | "plugin";
+      route:
+        "version" | "update" | "login" | "model" | "review" | "scan" | "plugin" | "github-token";
       args: string[];
       json: boolean;
       /** The host-plugin contract a `--schema N` run asked for. */
@@ -109,7 +113,8 @@ export function binRoute(argv: readonly string[]): BinRoute {
     cmd === "model" ||
     cmd === "review" ||
     cmd === "scan" ||
-    cmd === "plugin"
+    cmd === "plugin" ||
+    cmd === "github-token"
   )
     return { route: cmd, args, json };
   return { route: "app", argv: [...argv] };
@@ -239,6 +244,12 @@ async function route(r: BinRoute): Promise<void> {
     case "plugin": {
       const { cmdPlugin, pluginDeps } = await import("./plugincli.js");
       process.exitCode = await cmdPlugin(r.args, r.json, pluginDeps(await packageRoot()));
+      return;
+    }
+    case "github-token": {
+      // A secrets dir, gh's token and GET /user: never the state store.
+      const { cmdGithubToken } = await import("./githubtoken.js");
+      process.exitCode = await cmdGithubToken(r.args);
       return;
     }
     case "refused":

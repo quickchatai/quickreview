@@ -19,6 +19,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { TUI_DEFAULTS, loadConfig } from "../src/config.js";
+import { CRON_MARKER } from "../src/githubtoken.js";
 import { CHOICE_KEYS } from "../src/onboard/choices.js";
 import {
   OnboardingEngine,
@@ -326,7 +327,7 @@ describe("the own-account route", () => {
     expect(refresh).toMatch(/no `crontab`/);
     expect(refresh).toMatch(/expires within 8 hours/);
     expect(refresh).toContain(
-      `/usr/bin/node /opt/qcr/dist/src/cli.js github-token sync --gh ${GH} --secrets-dir ${secretsDir}`,
+      `/usr/bin/node /opt/qcr/dist/src/cli.js github-token sync --gh ${GH} --login dana-op --secrets-dir ${secretsDir}`,
     );
     expect(JSON.stringify(r)).not.toContain("ghu_brokerTokenValue");
   });
@@ -443,6 +444,11 @@ describe("verify re-checks reality", () => {
     expect((await engineFor(w).verifyAll()).results[0]!.failures.join(" ")).toMatch(
       /crontab refresh entry is gone/,
     );
+    // Disabled by commenting it out: cron runs none of it.
+    w.crontab = (saved ?? "").replace(/^/gm, "#");
+    expect((await engineFor(w).verifyAll()).results[0]!.failures.join(" ")).toMatch(
+      /crontab refresh entry is gone/,
+    );
     w.crontab = saved;
 
     writeFileSync(join(root, "config.toml"), setTomlKey(configText(), "github", "auth", "app")!);
@@ -459,6 +465,23 @@ describe("verify re-checks reality", () => {
     expect(all.ok).toBe(false);
     expect(all.results[0]!.failures.join(" ")).toMatch(/delivery is still owed/);
     expect(engineFor(w).list()[0]!.status).toBe("pending");
+  });
+
+  // MUTATION: drop `--login` from the words githubaccount.ts gives cronLine
+  // — the refresh writes whatever account gh is signed in as into this
+  // reviewer's token file.
+  it("the refresh is pinned to the account onboarding signed in, and an unpinned entry is stale", async () => {
+    const w = world();
+    await engineFor(w).runStep(GITHUB_ACCOUNT_STEP_ID, { repo: "acme/web" });
+    const marked = (w.crontab ?? "").split("\n").filter((l) => l.includes(CRON_MARKER));
+    expect(marked).toHaveLength(1);
+    expect(marked[0]).toContain(` --login dana-op --secrets-dir ${secretsDir} `);
+    expect((await engineFor(w).verifyAll()).ok).toBe(true);
+    // An entry from before the pin refreshes any account gh is on.
+    w.crontab = (w.crontab ?? "").replace(" --login dana-op ", " ");
+    expect((await engineFor(w).verifyAll()).results[0]!.failures.join(" ")).toMatch(
+      /crontab refresh entry .*dana-op.*run this step again/,
+    );
   });
 
   it("another install's crontab entry is not this one's", async () => {

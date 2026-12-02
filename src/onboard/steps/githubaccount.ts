@@ -45,13 +45,17 @@
 //      replaced by the template;
 //   5. the token file, written;
 //   6. the refresher: an idempotent user crontab entry every 20 minutes,
-//      running absolute node + the built cli.js with `--gh <the resolved gh>`
-//      and the secrets dir (cron's PATH and env are not the wizard's), one
-//      entry per secrets dir so two installs keep one each. A token read from
-//      GH_TOKEN / GITHUB_TOKEN gets no entry: a scheduled job does not see
-//      the variable, so it would have nothing to refresh from. No crontab ⇒
-//      said plainly, with what lapses (a `ghu_` token in 8 h) and the manual
-//      command;
+//      running absolute node + the built bin's front door (dist/src/qcrbin.js,
+//      which runs the refresh without the state store's optional SQLite
+//      driver) with `--gh <the resolved gh>`, `--login <the login>` (it
+//      writes that account's token or nothing, so a gh switched to another
+//      account never replaces the reviewer's credential) and the secrets dir
+//      (cron's PATH and env are not the wizard's), one entry per secrets dir
+//      so two installs keep one each. A
+//      token read from GH_TOKEN / GITHUB_TOKEN gets no entry: a scheduled job
+//      does not see the variable, so it would have nothing to refresh from.
+//      No crontab ⇒ said plainly, with what lapses (a `ghu_` token in 8 h)
+//      and the manual command;
 //   7. config.toml: `[github] auth = "user"`, `bot_login = <login>`,
 //      `app_slug = ""`, and `[ingress] shape = "polling"` (the route forbids any
 //      other shape, so the file is never left in a state the loader refuses).
@@ -140,7 +144,8 @@ export interface GithubAccountStepOptions {
   env?: Readonly<Record<string, string | undefined>>;
   /** Secrets dir; default: the one resolution every step uses. */
   secretsDir?: string;
-  /** Absolute node and cli.js for the crontab entry. */
+  /** Absolute node and qcr entry for the crontab entry; default: this
+   * node and the built bin's front door (`defaultCliPath`). */
   nodePath?: string;
   cliPath?: string;
 }
@@ -510,7 +515,9 @@ export function githubAccountStep(opts: GithubAccountStepOptions = {}): Onboardi
     // 6. the refresher.
     const node = opts.nodePath ?? process.execPath;
     const cli = opts.cliPath ?? defaultCliPath();
-    const words = { node, cli, gh, secretsDir: dir };
+    // Pinned to the account just proven: the refresh writes that account's
+    // token or nothing, whichever account gh is switched to later.
+    const words = { node, cli, gh, login, secretsDir: dir };
     const manual = syncCommandLine(words);
     let cron: string;
     if (ctx.adapters.host.inContainer) {
@@ -665,7 +672,7 @@ export function githubAccountStep(opts: GithubAccountStepOptions = {}): Onboardi
     );
     const gh = typeof ctx.data.gh_path === "string" ? ctx.data.gh_path : null;
     if (ctx.data.cron === "installed" || ctx.data.cron === "unchanged") {
-      const state = await cronEntryState(ctx.adapters.runner, gh, dir);
+      const state = await cronEntryState(ctx.adapters.runner, gh, dir, login || null);
       checks.push(
         state === "present"
           ? {
@@ -678,7 +685,8 @@ export function githubAccountStep(opts: GithubAccountStepOptions = {}): Onboardi
               ok: false,
               detail:
                 state === "stale"
-                  ? `the crontab refresh entry runs a different gh than ${gh} — run this step again`
+                  ? `the crontab refresh entry is not this install's: it runs a different gh than ${gh ?? "gh from PATH"}, ` +
+                    `or does not refresh ${login || "the recorded account"}'s token only — run this step again`
                   : "the crontab refresh entry is gone — run this step again to put it back",
             },
       );

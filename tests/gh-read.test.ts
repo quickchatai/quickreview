@@ -19,6 +19,7 @@ import {
   GH_READ_PER_MINUTE,
   GH_READ_OP,
   GH_READ_QUERIES,
+  GhReadBudget,
   ghReadOps,
   parseGhRead,
   readablePath,
@@ -429,5 +430,28 @@ describe("a read is the command's PR's, and bounded", () => {
     await expect(op.handle(ctxFor(7), body)).rejects.toMatchObject({ code: "rate_limited" });
     t += 60_000;
     await expect(op.handle(ctxFor(7), body)).resolves.toMatchObject({ status: 200 });
+  });
+
+  // MUTATION: drop the sweep of expired windows in GhReadBudget.admit — PRs 7
+  // and 8 stay held a minute after their last read, and a daemon that has
+  // served every PR of a busy repo keeps a window for each of them.
+  it("holds a PR only while it has a read in flight or in the last minute", async () => {
+    let t = 0;
+    const budget = new GhReadBudget();
+    const op = ghReadOps({ reader: reader(), now: () => t, budget })[GH_READ_OP]!;
+    const read = (pr: number) =>
+      op.handle(ctxFor(pr), { kind: "rest", path: `/repos/acme/webapp/pulls/${pr}` });
+    await read(7);
+    await read(8);
+    expect(budget.tracked()).toEqual([7, 8]);
+    t += 59_999;
+    await read(9);
+    expect(budget.tracked()).toEqual([7, 8, 9]);
+    t += 1;
+    await read(9);
+    expect(budget.tracked()).toEqual([9]);
+    // the bound still holds across the sweep
+    for (let i = 2; i < GH_READ_PER_MINUTE; i++) await read(9);
+    await expect(read(9)).rejects.toMatchObject({ code: "rate_limited" });
   });
 });
