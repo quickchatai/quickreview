@@ -503,40 +503,78 @@ export interface ParityRow {
   status: "matched" | "missed-by-sandbox" | "sandbox-only";
 }
 
-/** Match old-flow blockers to sandbox blockers by path + theme overlap. */
+/** One review's findings grouped so that each blocker counts once. A review
+ * may show one blocker twice — inline on its line, and again in the summary
+ * (the renderers' Blockers list: `path:line` — title). A body bullet joins
+ * the group of the inline comment it restates: the same file and line with
+ * some theme in common, or the same file with no line and a theme overlap at
+ * the threshold. Pairing is one bullet per comment, best overlap first, so two
+ * blockers that share a line stay two; a bullet that names no file stands
+ * alone. */
+export function restatementGroups(findings: Finding[], threshold = 0.2): Finding[][] {
+  const pairs: Array<{ body: number; inline: number; score: number }> = [];
+  findings.forEach((b, bi) => {
+    if (b.origin !== "body" || !b.path) return;
+    findings.forEach((c, ci) => {
+      if (c.origin !== "inline" || !samePath(b.path, c.path, false)) return;
+      const score = jaccard(b.theme, c.theme);
+      const restates = b.line !== undefined ? b.line === c.line && score > 0 : score >= threshold;
+      if (restates) pairs.push({ body: bi, inline: ci, score });
+    });
+  });
+  pairs.sort((x, y) => y.score - x.score);
+  const joined = new Map<number, number>();
+  const usedInline = new Set<number>();
+  for (const p of pairs) {
+    if (joined.has(p.body) || usedInline.has(p.inline)) continue;
+    joined.set(p.body, p.inline);
+    usedInline.add(p.inline);
+  }
+  const groupOf = new Map<number, Finding[]>();
+  const groups: Finding[][] = [];
+  findings.forEach((f, i) => {
+    if (joined.has(i)) return;
+    const g = [f];
+    groupOf.set(i, g);
+    groups.push(g);
+  });
+  for (const [body, inline] of joined) groupOf.get(inline)!.push(findings[body]!);
+  return groups;
+}
+
+/** Match old-flow blockers to sandbox blockers by path + theme overlap. Each
+ * side's restatements are one blocker (`restatementGroups`): a group matches
+ * on its best-overlapping pair, and is consumed whole. */
 export function blockerParity(
   oldFindings: Finding[],
   sandboxFindings: Finding[],
   threshold = 0.2,
 ): ParityRow[] {
+  const oldGroups = restatementGroups(oldFindings, threshold);
+  const sandboxGroups = restatementGroups(sandboxFindings, threshold);
   const rows: ParityRow[] = [];
   const takenSandbox = new Set<number>();
-  for (const o of oldFindings) {
-    let bestIdx = -1;
-    let bestScore = 0;
-    sandboxFindings.forEach((s, i) => {
-      if (takenSandbox.has(i)) return;
-      if (!pathsAgree(o, s)) return;
-      const score = jaccard(o.theme, s.theme);
-      if (score > bestScore) {
-        bestScore = score;
-        bestIdx = i;
-      }
-    });
-    if (bestIdx >= 0 && bestScore >= threshold) {
-      takenSandbox.add(bestIdx);
-      rows.push({
-        old: o,
-        sandbox: sandboxFindings[bestIdx]!,
-        score: bestScore,
-        status: "matched",
-      });
+  for (const o of oldGroups) {
+    let best: { idx: number; score: number; old: Finding; sandbox: Finding } | null = null;
+    for (let idx = 0; idx < sandboxGroups.length; idx++) {
+      if (takenSandbox.has(idx)) continue;
+      for (const oldOne of o)
+        for (const sandboxOne of sandboxGroups[idx]!) {
+          if (!pathsAgree(oldOne, sandboxOne)) continue;
+          const score = jaccard(oldOne.theme, sandboxOne.theme);
+          if (score > (best?.score ?? 0))
+            best = { idx, score, old: oldOne, sandbox: sandboxOne };
+        }
+    }
+    if (best && best.score >= threshold) {
+      takenSandbox.add(best.idx);
+      rows.push({ old: best.old, sandbox: best.sandbox, score: best.score, status: "matched" });
     } else {
-      rows.push({ old: o, score: bestScore, status: "missed-by-sandbox" });
+      rows.push({ old: o[0]!, score: best?.score ?? 0, status: "missed-by-sandbox" });
     }
   }
-  sandboxFindings.forEach((s, i) => {
-    if (!takenSandbox.has(i)) rows.push({ sandbox: s, score: 0, status: "sandbox-only" });
+  sandboxGroups.forEach((s, i) => {
+    if (!takenSandbox.has(i)) rows.push({ sandbox: s[0]!, score: 0, status: "sandbox-only" });
   });
   return rows;
 }
@@ -860,7 +898,10 @@ export function comparePr(input: ComparePrInput): CompareResult {
   L.push(
     `| inline comments | ${input.oldReview?.comments.length ?? 0} | ${input.sandboxReview?.comments.length ?? 0} |`,
   );
-  L.push(`| blockers | ${oldFindings.length} | ${sandboxFindings.length} |`);
+  // Distinct blockers: a restated one is counted once (`restatementGroups`).
+  L.push(
+    `| blockers | ${parity.filter((r) => r.old).length} | ${parity.filter((r) => r.sandbox).length} |`,
+  );
   L.push("");
 
   L.push(

@@ -356,6 +356,70 @@ describe("(a) blocker parity", () => {
     expect(rows.filter((r) => r.status === "missed-by-sandbox")).toEqual([]);
   });
 
+  // One blocker shown twice — inline on its line and again in the summary's
+  // Blockers list (`path:line` — title) — is one blocker. A sandbox that
+  // shows it once holds parity, and its own double showing is one row, not a
+  // sandbox-only extra. Two blockers that share a line stay two.
+  // MUTATION: match each extracted finding on its own (no restatement groups) — this fails.
+  it("counts a blocker shown both inline and in the summary once", () => {
+    const commitBlocker = {
+      path: "api/handler.py",
+      line: 44,
+      body: "[blocker] Transaction commit happens outside the retry wrapper\n\nA transient failure after the loop loses the write.\n\n_P1 · confidence 0.90 · lens pass-correctness_",
+    };
+    const leakBlocker = {
+      path: "api/handler.py",
+      line: 44,
+      body: "[blocker] Pooled connection leaks when the commit raises\n\nThe pool never gets it back.",
+    };
+    const old: ReviewSnapshot = {
+      source: "old-flow",
+      state: "CHANGES_REQUESTED",
+      body: [
+        "**Verdict: Changes requested** — 1 blocker.",
+        "",
+        "### Blockers",
+        "",
+        "- `api/handler.py:44` — Transaction commit happens outside the retry wrapper _(P1/0.90, pass-correctness)_",
+      ].join("\n"),
+      comments: [commitBlocker],
+    };
+    const inlineOnly: ReviewSnapshot = {
+      source: "sandbox",
+      state: "REQUEST_CHANGES",
+      body: "**Verdict: Changes requested** — 1 blocker.",
+      comments: [
+        {
+          path: "api/handler.py",
+          line: 44,
+          body: "[blocker] Commit runs outside the retry wrapper\n\nThe write is lost on a transient failure.",
+        },
+      ],
+    };
+    expect(
+      blockerParity(extractBlockers(old), extractBlockers(inlineOnly)).map((r) => r.status),
+    ).toEqual(["matched"]);
+    const sameShape: ReviewSnapshot = { ...old, source: "sandbox" };
+    expect(
+      blockerParity(extractBlockers(old), extractBlockers(sameShape)).map((r) => r.status),
+    ).toEqual(["matched"]);
+    const twoOnOneLine: ReviewSnapshot = {
+      ...old,
+      body: [
+        "### Blockers",
+        "",
+        "- `api/handler.py:44` — Transaction commit happens outside the retry wrapper",
+        "- `api/handler.py:44` — Pooled connection leaks when the commit raises",
+      ].join("\n"),
+      comments: [commitBlocker, leakBlocker],
+    };
+    expect(
+      blockerParity(extractBlockers(twoOnOneLine), extractBlockers(inlineOnly)).map(
+        (r) => r.status,
+      ),
+    ).toEqual(["matched", "missed-by-sandbox"]);
+  });
+
   it("theme words drop stopwords and short tokens; jaccard is symmetric", () => {
     expect(themeWords("The token validation is missing")).toEqual([
       "token",
