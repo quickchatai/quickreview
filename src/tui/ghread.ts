@@ -260,6 +260,10 @@ export type TokenOutcome =
   | { kind: "minted"; expiresAt: string }
   /** `auth = "user"`: the person's token file was copied in (it changed). */
   | { kind: "copied"; expiresAt: string }
+  /** `auth = "user"`: the env file already holds the person's current token.
+   * It carries no expiry: the time in the file is when the host re-checks,
+   * and a personal token's own expiry is not known here. */
+  | { kind: "unchanged" }
   /** No App credential on this host: the companion simply has no GitHub. */
   | { kind: "unavailable"; reason: string }
   | { kind: "failed"; reason: string };
@@ -273,6 +277,8 @@ export function tokenOutcomeLine(o: TokenOutcome): string {
       return `read-only GitHub token minted (valid until ${o.expiresAt})`;
     case "copied":
       return "GitHub token copied from the person's own token file (auth = user; used read-only)";
+    case "unchanged":
+      return "GitHub token unchanged — still the person's own token file (auth = user; not down-scoped, used read-only)";
     case "unavailable":
       return `no read-only GitHub token — ${o.reason}`;
     case "failed":
@@ -360,9 +366,14 @@ export class CompanionGithubToken {
     if (token === "")
       return { kind: "unavailable", reason: `the user token file ${source} is empty` };
     const expiresAt = new Date((this.opts.now ?? Date.now)() + REFRESH_MARGIN_MS * 2).toISOString();
-    const heldUntil = tokenExpiry(this.opts.dir, this.opts.repo);
-    if (heldUntil !== undefined && heldToken(this.opts.dir) === token)
-      return { kind: "fresh", expiresAt: new Date(heldUntil).toISOString() };
+    // Held for this repo and the same token: nothing to copy. Not "fresh" —
+    // that outcome reads as a down-scoped App token valid until its expiry,
+    // and neither half is true of a personal token.
+    if (
+      tokenExpiry(this.opts.dir, this.opts.repo) !== undefined &&
+      heldToken(this.opts.dir) === token
+    )
+      return { kind: "unchanged" };
     try {
       writeTokenEnv(
         this.opts.dir,
