@@ -1205,6 +1205,12 @@ async function runPipeline(
     };
     auto = action || given !== undefined || agreed();
   }
+  // A debug round runs inside interactive pi, where nothing stops it at a
+  // price or a deadline (the app's debug host): the person watching ends it.
+  // So no stop is shown, asked over or handed to it. The key stays the
+  // review's own, so a key a preview showed still starts the round.
+  const stop = debug ? null : cap;
+  const debugWords = "a debug round has no dollar stop and no time limit: you end it in pi";
   // A limit that can stop nothing is said to be ignored, never silently dropped.
   const limitIgnored = given !== undefined && noDollarStop && (price === null || action);
   // Contract 1 cannot say "no estimate": refused here, before anything runs.
@@ -1249,7 +1255,7 @@ async function runPipeline(
     ...(refusal !== null ? { refusal } : {}),
     price_basis: basis,
     estimate_usd: price,
-    cap_usd: cap,
+    cap_usd: stop,
     limit_usd: limit,
     auto: auto && refusal === null,
     key,
@@ -1268,18 +1274,20 @@ async function runPipeline(
   else if (price !== null)
     priceLine =
       `price: ${usd(price)} (${estimateWords}) — ` +
-      (noDollarStop
-        ? `pi has no price for ${named}, so no dollar stop; ${stillHolds}`
-        : cap === null
-          ? "no cap"
-          : `the run stops hard at ${usd(cap)}`) +
+      (debug
+        ? debugWords
+        : noDollarStop
+          ? `pi has no price for ${named}, so no dollar stop; ${stillHolds}`
+          : cap === null
+            ? "no cap"
+            : `the run stops hard at ${usd(cap)}`) +
       (action || limit === null ? "" : ` (limit without asking: ${usd(limit)})`);
   else if (basis === "unpriced")
-    priceLine = `price: pi has no price for ${named} — no dollar stop; ${stillHolds}`;
+    priceLine = `price: pi has no price for ${named} — ${debug ? debugWords : `no dollar stop; ${stillHolds}`}`;
   else
     priceLine =
       `price: no estimate for ${unmeasuredNamed} (not measured) — ` +
-      (cap === null ? "no cap" : `the run stops at ${usd(cap)}`);
+      (debug ? debugWords : cap === null ? "no cap" : `the run stops at ${usd(cap)}`);
   const previewText = [
     `Review ${label} (${t.repo})`,
     scope === "delta"
@@ -1338,7 +1346,7 @@ async function runPipeline(
       const confirm = io.confirm;
       const question =
         price === null
-          ? `Run on ${unmeasuredNamed} with no estimate? It stops at ${usd(cap!)}. (Reviews on ${noEstimateFor.length > 1 ? "these models" : "this model"} will not ask again.)`
+          ? `Run on ${unmeasuredNamed} with no estimate? ${stop === null ? `A${debugWords.slice(1)}` : `It stops at ${usd(stop)}`}. (Reviews on ${noEstimateFor.length > 1 ? "these models" : "this model"} will not ask again.)`
           : `Run for ${usd(price)}, over the ${usd(limit!)} limit?`;
       const yes = await unlessStopped(io.signal, (o) => confirm(question, o));
       if (yes === STOP || io.signal?.aborted) return stopped();
@@ -1477,7 +1485,7 @@ async function runPipeline(
       timeoutMs: opts.limits.timeoutMs,
       // Rendered over the review tree, as production renders over its worktree.
       prompts: planRound(treeDir, seeded.memory, runTarget).prompts,
-      ...(cap !== null ? { capUsd: cap } : {}),
+      ...(stop !== null ? { capUsd: stop } : {}),
       memory: seeded.memory,
       sessionName,
       live: { root: live.root, key: live.key, round: live.round },
@@ -1491,7 +1499,7 @@ async function runPipeline(
       sessionName,
       lenses,
       estimateUsd: price,
-      capUsd: cap,
+      capUsd: stop,
     });
     if (runtime !== null) shot = await runOneShot({ ...round, runtime });
     // inside interactive pi: no live log and no cap, the person is watching
@@ -1520,8 +1528,8 @@ async function runPipeline(
     ? ` (spend unknown: pi has no price for ${named})`
     : spent === null
       ? " (spend unknown: pi has no price for a model this round used, or the round's usage could not be read)"
-      : cap !== null
-        ? ` (${usd(spent)} of ${usd(cap)})`
+      : stop !== null
+        ? ` (${usd(spent)} of ${usd(stop)})`
         : ` (${usd(spent)})`;
   const verdict = typeof shot.outcome?.["verdict"] === "string" ? shot.outcome["verdict"] : null;
   const started = startedLenses(outDir);

@@ -1412,6 +1412,39 @@ describe("qcr review --debug-pi", () => {
     // the real runtime path was never taken (piBin "false" would have failed it)
     expect(h.text()).not.toMatch(/could not run/);
   });
+
+  // Interactive pi meters nothing and has no deadline (src/engine/debugpi.ts):
+  // a priced debug round is never promised the hard stop a review gets, in
+  // the price line before it starts or in the help.
+  // MUTATION: keep `cap` for a debug round in reviewapi.ts's price line — this fails.
+  it("promises no hard stop: the price line and the help say a debug round is ended in pi", async () => {
+    const repo = mkRepo("debug-nocap");
+    setLimit(repo, 1000);
+    const pi = happyPi("debug-nocap");
+    const { runOneShot } = await import("@quickchatai/pi-quickreview/src/oneshot.js");
+    const h = harness({ repo, piBin: "false" });
+    const specs: Array<Record<string, unknown>> = [];
+    const code = await runReviewCli(["--debug-pi"], false, {
+      ...h.deps,
+      debugPi: async (spec) => {
+        specs.push(spec as unknown as Record<string, unknown>);
+        return runOneShot({ ...spec, runtime: piCliRuntime({ bin: pi.bin }) });
+      },
+    });
+    expect(code, h.text()).toBe(0);
+    const priceLine = h.lines.find((l) => /^\s*price: /.test(l)) ?? "";
+    expect(priceLine).toMatch(/\$\d/);
+    expect(priceLine).not.toMatch(/stops/);
+    expect(priceLine).toMatch(/debug round has no dollar stop and no time limit/);
+    expect(specs[0]!["capUsd"]).toBeUndefined();
+    // a review still stops hard at the cap shown
+    const plain = harness({ repo, piBin: pi.bin });
+    expect(await runReviewCli(["--full"], false, plain.deps)).toBe(0);
+    expect(plain.text()).toMatch(/the run stops hard at \$/);
+
+    const help = reviewHelp().replace(/\s+/g, " ");
+    expect(help).toMatch(/--debug-pi[^]*no spending cap and no time limit/);
+  });
 });
 
 describe("qcr review: a session that runs out of time", () => {
