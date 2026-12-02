@@ -32,7 +32,7 @@
 //       grade that PR). A lesson whose creation date cannot be read is not
 //       provably older, so it is out.
 //   RANK (deterministic — the engine's score only decided which hits came
-//   back, never their order here): pinned > a `paths=` glob hit > a `lens=`
+//   back, never their order here): a `paths=` glob hit > a `lens=`
 //   hit > evidence count > recency > URI.
 //   CAP per role (`SELECTION_CAPS`): items and an estimated token budget,
 //   greedy in rank order; EVERY lesson cut is listed with why.
@@ -52,7 +52,7 @@ import { globMatcherOrNothing } from "@quickchatai/pi-quickreview/src/glob.js";
 import { canonicalLensIds } from "@quickchatai/pi-quickreview/src/lensids.js";
 import { roundContextQuery } from "./context.js";
 import { parseEventTags, parseHashTags } from "./eventtags.js";
-import { CASES_AREA, EXPERIENCES_AREA, PINNED_AREA, isRetired } from "./layout.js";
+import { CASES_AREA, EXPERIENCES_AREA, isRetired } from "./layout.js";
 import { parseLesson, type LessonKind, type ParsedLesson } from "./lessons.js";
 import { VALIDATOR_LENS } from "@quickchatai/pi-quickreview/src/memoryport.js";
 
@@ -208,7 +208,6 @@ export interface LessonCandidate {
   created: string | null;
   lesson: ParsedLesson & { kind: LessonKind };
   tokens: number;
-  pinned: boolean;
   /** One of its `paths=` globs matched one of the files it was judged for. */
   pathHit: boolean;
 }
@@ -306,7 +305,6 @@ export function filterLessonHits(
       created,
       lesson: lesson as ParsedLesson & { kind: LessonKind },
       tokens: estimateTokens(text),
-      pinned: h.uri.includes(`/memories/${PINNED_AREA}/`),
       pathHit,
     });
   }
@@ -323,7 +321,6 @@ function pathHitOn(lesson: ParsedLesson, files: readonly string[]): boolean {
  * the URI, the final tie-break. */
 function lessonKey(c: LessonCandidate, lens: string): Array<number | string> {
   return [
-    c.pinned ? 1 : 0,
     c.pathHit ? 1 : 0,
     c.lesson.lens.includes(lens) ? 1 : 0,
     c.lesson.evidence.length,
@@ -341,7 +338,7 @@ function compareKeys(a: Array<number | string>, b: Array<number | string>): numb
   return 0;
 }
 
-/** Deterministic order: pinned > path-glob hit > lens hit > evidence count >
+/** Deterministic order: path-glob hit > lens hit > evidence count >
  * recency > URI. The engine's score is not a key. */
 export function rankLessons(cands: readonly LessonCandidate[], lens: string): LessonCandidate[] {
   return [...cands].sort(

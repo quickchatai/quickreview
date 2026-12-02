@@ -181,7 +181,15 @@ describe("filterLessonHits — the typed header decides eligibility", () => {
   });
 });
 
-describe("rankLessons — pinned > path hit > lens hit > evidence > recency > URI, never the score", () => {
+describe("lesson candidates carry no pinned tier (pinned files are out of the experiences area)", () => {
+  it("has no pinned key to rank on", () => {
+    const { eligible } = filterLessonHits([hit("a.md", lesson("look-for"), 0.5)], ctx);
+    expect(eligible).toHaveLength(1);
+    expect("pinned" in eligible[0]!).toBe(false);
+  });
+});
+
+describe("rankLessons — path hit > lens hit > evidence > recency > URI, never the score", () => {
   it("orders by the keys, and the engine's score never decides", () => {
     const hits = [
       hit(
