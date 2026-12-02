@@ -243,7 +243,13 @@ describe("[T1] every registered key is answerable", () => {
           fetched.push("digest:list"),
           ["2026-08-18.md", "2026-08-19.md", "2026-08-20.md"]
         ),
-        read: async (f: string) => (fetched.push(`digest:read:${f}`), `# digest ${f}\nline\n`),
+        // Taller than the frame: j/k scroll a document only while there is
+        // more of it to show (digesttab scrollMax), so a short one would
+        // leave them nothing to act on.
+        read: async (f: string) => (
+          fetched.push(`digest:read:${f}`),
+          `# digest ${f}\n${Array.from({ length: 80 }, (_, i) => `line ${i + 1}`).join("\n")}\n`
+        ),
       },
       fetchProposals: async () => (
         fetched.push("proposals"),
