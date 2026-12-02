@@ -43,6 +43,7 @@ import {
   type MemoryStore,
   type MemoryWriteResult,
 } from "../memory/store.js";
+import { USER_KEY_ENV, parseKeysEnv } from "../memory/keysenv.js";
 import {
   OpenVikingClient,
   type HttpFetch,
@@ -74,18 +75,7 @@ export type {
 export const MEMORY_USERS = ["reviewer", "companion"] as const;
 export type MemoryUser = (typeof MEMORY_USERS)[number];
 
-/**
- * Which env name in the keys file carries each user's user key, most specific
- * first. `OPENVIKING_API_KEY` is the companion extension's own identity, so it
- * is the companion's fallback spelling and never the reviewer's — a mix-up
- * there would silently address the wrong tree.
- *
- * There is deliberately no ADMIN/ROOT entry in this table.
- */
-export const USER_KEY_ENV: Record<MemoryUser, readonly string[]> = {
-  reviewer: ["OPENVIKING_REVIEWER_KEY"],
-  companion: ["OPENVIKING_COMPANION_KEY", "OPENVIKING_API_KEY"],
-};
+export { USER_KEY_ENV };
 
 /** Newest-first ordering for the timeline: by ts desc, then read order desc.
  * Pinned entries float to the top regardless of age — mirroring the pinned
@@ -190,25 +180,7 @@ export function storeHealth(store: MemoryStore): MemoryHealth | undefined {
 
 // ---- keys --------------------------------------------------------------------
 
-/** Parse a docker `--env-file`-shaped keys file. Values are returned to the
- * caller and never logged, printed or put on an argv. */
-export function parseKeysEnv(text: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const line of text.split("\n")) {
-    const m = /^\s*(?:export\s+)?([A-Za-z0-9_]+)\s*=\s*(.*)$/.exec(line);
-    if (!m) continue;
-    let value = m[2]!.trim();
-    if (
-      value.length >= 2 &&
-      ((value.startsWith('"') && value.endsWith('"')) ||
-        (value.startsWith("'") && value.endsWith("'")))
-    ) {
-      value = value.slice(1, -1);
-    }
-    if (value !== "") out[m[1]!] = value;
-  }
-  return out;
-}
+export { parseKeysEnv };
 
 /**
  * Read the two user keys out of the keys file, re-reading at most every

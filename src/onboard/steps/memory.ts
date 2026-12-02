@@ -69,6 +69,7 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -99,6 +100,7 @@ import {
   MEMORY_SERVICE,
   composeArgs,
   composePs,
+  memoryOn,
   configPath,
   interviewConfigPath,
   isUp,
@@ -112,6 +114,7 @@ import {
 } from "./compose.js";
 import { assertNoDryRunEdit, patchToml, type TomlEdit } from "./configfill.js";
 import { readEnvKey, readTomlKey } from "./ingress.js";
+import { COMPANION_VARS, REVIEWER_VAR, parseKeysEnv } from "../../memory/keysenv.js";
 import { PI_LOGIN_DIR_ENV } from "./loginshare.js";
 import { topologyOf } from "./topology.js";
 import {
@@ -200,8 +203,7 @@ function nonBareKeyFileNames(names: KeyFileNames): string[] {
 
 /** The operator key file's three variables (docs/architecture/memory.md, "Keys and confinement").
  * `OPENVIKING_API_KEY` is the companion extension's own identity. */
-export const COMPANION_VARS = ["OPENVIKING_API_KEY", "OPENVIKING_COMPANION_KEY"] as const;
-export const REVIEWER_VAR = "OPENVIKING_REVIEWER_KEY";
+export { COMPANION_VARS, REVIEWER_VAR };
 
 /** Where the daemon container mounts the secrets dir, read-only — the same
  * path on both routes (docker-compose.yml, the playbook's container task). */
@@ -295,11 +297,29 @@ export function documentedKeysFile(env: NodeJS.ProcessEnv, home: string): string
   return resolve(locateKeysFile({ env: { ...env, HOME: home } }).path);
 }
 
+/** The absolute path with symlinks resolved through its nearest existing
+ * ancestor, so a path that reaches a mounted dir through a link is seen there. */
+function canonical(path: string): string {
+  const abs = resolve(path);
+  const tail: string[] = [];
+  let at = abs;
+  for (;;) {
+    try {
+      return join(realpathSync(at), ...tail.reverse());
+    } catch {
+      const up = dirname(at);
+      if (up === at) return abs;
+      tail.push(at.slice(up.length).replace(/^[\\/]+/, ""));
+      at = up;
+    }
+  }
+}
+
 /** Is `file` inside `dir`? (A file IN the daemon-side secrets dir is readable by
  * every review session on the compose route — the whole dir is bind-mounted.) */
 export function isInside(dir: string, file: string): boolean {
-  const d = resolve(dir).replace(new RegExp(`${sep}$`), "");
-  const f = resolve(file);
+  const d = canonical(dir).replace(new RegExp(`${sep}$`), "");
+  const f = canonical(file);
   return f === d || f.startsWith(`${d}${sep}`);
 }
 
@@ -424,16 +444,8 @@ function unreadableCheck(name: string, path: string, why: string): CheckResult {
   };
 }
 
-/** `KEY=value` lines → map. Mirrors `readKeys` in the forward script. */
-export function parseKeysFile(text: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const line of text.split("\n")) {
-    const m = /^\s*(?:export\s+)?([A-Z0-9_]+)\s*=\s*(.*)$/.exec(line);
-    if (!m || m[1] === undefined || m[2] === undefined) continue;
-    out[m[1]] = m[2].trim().replace(/^["']|["']$/g, "");
-  }
-  return out;
-}
+/** `KEY=value` lines → map: the one shared parser (`src/memory/keysenv.ts`). */
+export const parseKeysFile = parseKeysEnv;
 
 export function readKeysFile(path: string): Record<string, string> {
   try {
@@ -722,7 +734,7 @@ async function recreateMemorySidecar(
 function switchStillOn(ctx: StepContext): CheckResult | null {
   const path = interviewConfigPath(ctx);
   const text = readTextOrNull(path);
-  if (text === null || readTomlKey(text, "openviking", "enabled") !== "false") return null;
+  if (text === null || memoryOn(text)) return null;
   return {
     name: MEMORY_SWITCH_CHECK,
     ok: false,
@@ -736,8 +748,7 @@ function switchStillOn(ctx: StepContext): CheckResult | null {
 function switchStillOff(ctx: StepContext): CheckResult {
   const path = interviewConfigPath(ctx);
   const text = readTextOrNull(path);
-  const current = text === null ? null : readTomlKey(text, "openviking", "enabled");
-  return current === "false"
+  return text !== null && !memoryOn(text)
     ? { name: MEMORY_SWITCH_CHECK, ok: true, detail: `[openviking] enabled = false in ${path}` }
     : {
         name: MEMORY_SWITCH_CHECK,
@@ -1241,7 +1252,10 @@ export function memoryStep(opts: MemoryStepOptions = {}): OnboardingStep {
           return { ok: declined.every((c) => c.ok), checks: declined, data: { declined: true } };
         }
 
-        const { secretsDir, keys, base, pinned, account } = resolvePaths(opts, ctx);
+        const { secretsDir, keys, base, pinned, account, env, home, mounted } = resolvePaths(
+          opts,
+          ctx,
+        );
         // A failed switch-on stays in `checks` and turns the step red at the end;
         // the keys are still worth placing.
         const checks: CheckResult[] = [...switchChecks];
@@ -1260,6 +1274,21 @@ export function memoryStep(opts: MemoryStepOptions = {}): OnboardingStep {
               "nothing was written. Set it to one plain file name and run this step again.",
           });
           return { ok: false, checks };
+        }
+        // A key file this step placed on an earlier run, somewhere the locator no
+        // longer points, still holds the companion key: re-check it before
+        // forgetting it (verify does the same).
+        const earlier = typeof ctx.data.keys_file === "string" ? ctx.data.keys_file : null;
+        if (earlier !== null && resolve(earlier) !== resolve(keys.path) && existsSync(earlier)) {
+          const exposed = keysFileConfinement(earlier, secretsDir, env, home, mounted);
+          if (exposed.unsafe) {
+            checks.push({
+              name: "companion-key-confinement",
+              ok: false,
+              detail: `the key file this step placed earlier, ${earlier}, still holds the companion key and now sits somewhere review sessions can read: ${exposed.note} Move or delete it.`,
+            });
+            return { ok: false, checks };
+          }
         }
         ctx.recordChoice(KEYS_FILE_CHOICE_KEY, keys.path);
 
