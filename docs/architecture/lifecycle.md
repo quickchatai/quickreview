@@ -684,10 +684,13 @@ unanswered for good — nor an operator-recovered or leased row;
 author replies are not counted against it either. Push recheck nudges go
 first (oldest first) — the one class a sweep re-raises: the reconcile push
 backstop asks the question again once the claim is released; then every other
-ordinary wake, oldest first, ci and base-advance rechecks among them. Every
-evicted recheck releases its claim as it goes (`recheck_claim_released_evicted`,
-`re_raised_by` naming the backstop or null); a ci or base-advance recheck has
-no sweep — only an identical webhook asks it again — so its eviction also
+ordinary wake, oldest first, ci and base-advance rechecks among them. An
+evicted push recheck releases its claim as it goes
+(`recheck_claim_released_evicted`, `re_raised_by` naming the backstop). An
+evicted ci or base-advance recheck keeps its claim and its rendered question
+(`recheck_deliveries`, `recheck_wake_recovery_pending`), and the reconcile
+receipt sweep delivers that saved payload again once it finds the nudge never
+landed. A released recheck nothing re-raises (one whose claim was already gone)
 records the quiet anomaly `recheck_wake_dropped`. A dropped author reply,
 should a later change ever make one possible, is the WAKE anomaly
 `author_reply_wake_dropped`.

@@ -1764,11 +1764,13 @@ export function recheckWakeReason(trigger: string): string {
   return `${RECHECK_WAKE_PREFIX}${trigger}`;
 }
 
-/** The one held-wake reason a sweep raises again — the
+/** The one held-wake reason a sweep raises again from its trigger — the
  * reconcile push backstop (`reconcile.ts`) re-asks an APPROVE-standing PR's
  * delta at its current head whenever that push question is unclaimed. A
- * `recheck:ci` or `recheck:base_advance` nudge has no such sweep: once
- * evicted, only an identical webhook can ask it again. */
+ * `recheck:ci` or `recheck:base_advance` nudge has no such backstop; its claim
+ * is kept instead, with its rendered question saved in `recheck_deliveries`,
+ * and once evicted the reconcile receipt sweep delivers that saved payload
+ * again when it finds the nudge never landed. */
 export const RECHECK_WITH_BACKSTOP_WAKE_REASON = recheckWakeReason("push");
 
 /** The held-wake reason of an author reply in a bot thread. Each one is a
@@ -4242,9 +4244,10 @@ export class StateStore {
    * goes, goes in this order: push recheck nudges, oldest first — the only
    * class a sweep re-raises (the reconcile push backstop asks the question
    * again once its claim is released); then every other ordinary wake,
-   * oldest first, a ci or base-advance recheck among them (nothing re-asks
-   * those, so they get no priority to go). Every evicted recheck's claim is
-   * released for pushes; CI/base questions retain their exact payload.
+   * oldest first, a ci or base-advance recheck among them (no backstop
+   * re-raises those from their trigger, so they get no priority to go). An
+   * evicted push recheck's claim is released; a CI/base question keeps its
+   * claim and its exact payload, which the receipt sweep delivers again.
    * Must run inside the caller's transaction with the capped-wake delete. */
   private trimHeldWakes(pr: number, cap = MAX_HELD_WAKES): EvictedWake[] {
     const protectedCount = (
