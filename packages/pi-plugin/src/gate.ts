@@ -12,10 +12,18 @@ import type { CiState } from "./cigate.js";
 import type { GitHubFailure } from "./githubcore.js";
 import { postingMarker } from "./postingkey.js";
 
-export type MutationKind =
-  | "add_label"
-  | "remove_label"
-  | "delete_team_review_request"
+/**
+ * The closed set of GitHub mutations, at RUNTIME and (derived below) as a
+ * type: one list, so the two cannot drift. A type alone is erased at compile
+ * time and stops only honest call sites — a hand-rolled intent (or one that
+ * crosses a JSON boundary) would pass. Every intent is checked against this
+ * list, which makes a kind that is not on it — a review dismissal, say —
+ * unreachable in fact and not merely in the type system.
+ */
+export const MUTATION_KINDS = [
+  "add_label",
+  "remove_label",
+  "delete_team_review_request",
   // Reviewer nomination, the optional escalation feature's second delivery
   // shape (the never-hand-to-a-human rule). It is an ordinary kind and nothing about it
   // is special-cased: fully
@@ -26,50 +34,30 @@ export type MutationKind =
   // `[escalation] targets`. It never defers, replaces or withholds a verdict:
   // the review is decided and posted on the merits first, and the request is
   // additive notification beside it.
-  | "request_reviewer"
-  | "create_review"
-  | "create_review_comment_reply"
-  | "create_issue_comment"
+  "request_reviewer",
+  "create_review",
+  "create_review_comment_reply",
+  "create_issue_comment",
   // Resolve only a bot-owned inline thread after the adapter verifies both
   // the PR and root author. This never dismisses or changes a review verdict.
-  | "resolve_own_review_thread"
-  | "create_issue"
-  | "create_pull"
-  | "push_branch"
+  "resolve_own_review_thread",
+  "create_issue",
+  "create_pull",
+  "push_branch",
   // Post-review cleanup: the bot superseding ITS OWN stale non-APPROVED
   // review after posting a new one. No adapter method and no caller exist
   // today, so nothing is superseded; one that is added must enforce the
   // owner+state guards in the adapter (AGENTS.md invariant 2) — dismissing an
   // approval or another identity's review stays impossible.
-  | "supersede_own_review"
+  "supersede_own_review",
   // App-self-config class (AGENTS.md invariant 6): re-point the GitHub App's OWN
   // webhook URL
   // (JWT-authed PATCH /app/hook/config). Touches only the App's own
   // configuration — never the reviewed repo. See APP_SELF_CONFIG_KINDS.
-  | "update_own_webhook_url";
-
-/**
- * The same set at RUNTIME. The union above is erased at compile time, so on
- * its own it stops honest call sites and nothing else — a hand-rolled intent
- * (or one that crosses a JSON boundary) would pass. Every intent is checked
- * against this list, which makes a kind that is not on it — a review
- * dismissal, say — unreachable in fact and not merely in the type system.
- */
-export const MUTATION_KINDS: readonly MutationKind[] = [
-  "add_label",
-  "remove_label",
-  "delete_team_review_request",
-  "request_reviewer",
-  "create_review",
-  "create_review_comment_reply",
-  "create_issue_comment",
-  "resolve_own_review_thread",
-  "create_issue",
-  "create_pull",
-  "push_branch",
-  "supersede_own_review",
   "update_own_webhook_url",
-];
+] as const;
+
+export type MutationKind = (typeof MUTATION_KINDS)[number];
 
 /**
  * The app-self-config gate class (AGENTS.md invariant 6): mutations that touch

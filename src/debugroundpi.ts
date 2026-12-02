@@ -70,7 +70,7 @@ import { LIVE_MAIN_FILE, liveRoundDir } from "@quickchatai/pi-quickreview/src/li
 import { RoundProgressPublisher, roundProgressPath } from "./live/publish.js";
 import { LENS_LOGIN_WINDOW_MS } from "@quickchatai/pi-quickreview/src/engine/auth.js";
 import { verifiedPayload } from "./session-command-payload.js";
-import { continuationText, jsonlHasMarker, planTaskWave } from "./botworker.js";
+import { continuationText, jsonlHasMarker, planTaskWave, roundOrderMessage } from "./botworker.js";
 import { DEBUG_START_MESSAGE } from "./engine/debugpi.js";
 import { DEBUG_STATUS_NAME, debugSession, type DebugRoundSpec } from "./debuground.js";
 import { piModelFlags } from "./config.js";
@@ -176,8 +176,7 @@ export function debugRoundOrder(spec: DebugRoundSpec, path = process.env["PATH"]
     : [];
   const wave = units.length > 0 ? { dir: tasks, agents: units.map((u) => u.agent) } : null;
   const section = engineLensSection(tasks, wave);
-  const order = `${payload.payload.toString("utf8").trimEnd()}\n\n${section}`;
-  return `${order}${order.endsWith("\n") ? "" : "\n"}\n${spec.marker}\n`;
+  return `${roundOrderMessage(payload.payload.toString("utf8"), section, spec.marker)}\n`;
 }
 
 /** Prepare the pi's own agent dir: the blanked login copy and models/settings (the

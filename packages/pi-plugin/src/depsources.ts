@@ -51,7 +51,7 @@ import {
 import { basename, dirname, join, posix, resolve, sep } from "node:path";
 import * as zlib from "node:zlib";
 import { parse as parseToml } from "smol-toml";
-import { flatControls } from "./codespan.js";
+import { codePath, flatControls } from "./codespan.js";
 
 // ---------------------------------------------------------------------------
 // Public shapes
@@ -3690,10 +3690,10 @@ export function renderDependencyNote(m: DepManifest): string {
     for (const s of m.sources) {
       const unlocked =
         s.range !== undefined
-          ? ` (no lockfile pin: the registry's resolved match for \`${f(s.range)}\`)`
+          ? ` (no lockfile pin: the registry's resolved match for ${codePath(s.range)})`
           : "";
       lines.push(
-        `- ${s.ecosystem} \`${f(s.name)}@${f(s.version)}\`${unlocked} — ${f(s.why)} → \`${f(s.path)}\``,
+        `- ${s.ecosystem} ${codePath(`${s.name}@${s.version}`)}${unlocked} — ${f(s.why)} → ${codePath(s.path)}`,
       );
     }
   } else {
@@ -3706,7 +3706,7 @@ export function renderDependencyNote(m: DepManifest): string {
       .slice(0, MAX_RENDERED_SKIPS)
       .map(
         (s) =>
-          `\`${f(s.name)}${s.version ? `@${f(s.version)}` : s.range ? ` ${f(s.range)}` : ""}\` (${f(s.reason)})`,
+          `${codePath(`${s.name}${s.version ? `@${s.version}` : s.range ? ` ${s.range}` : ""}`)} (${f(s.reason)})`,
       );
     const more = m.skipped.length - shown.length;
     lines.push(`Not available: ${shown.join("; ")}${more > 0 ? `; +${more} more` : ""}.`);

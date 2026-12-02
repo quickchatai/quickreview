@@ -378,6 +378,13 @@ function withMarker(text: string, marker: string): string {
   return `${text}${text.endsWith("\n") ? "\n" : "\n\n"}${marker}`;
 }
 
+/** The round order as a session is sent it: the saved order, the engine lens
+ * section, and the marker. The worker and the debug round's pane both build it
+ * here, so the two routes keep one message contract. */
+export function roundOrderMessage(order: string, section: string, marker: string): string {
+  return withMarker(`${order.trimEnd()}\n\n${section}`, marker);
+}
+
 export const wakeMarker = (batchId: string): string => `<!-- qcr-wake:${batchId} -->`;
 
 /** What a continuing worker tells the session. */
@@ -979,7 +986,7 @@ export async function runBotWorker(args: WorkerArgs, deps: WorkerDeps): Promise<
         const order = verified.payload.toString("utf8");
         report("progress", { stage: "round_order_sent" });
         settle(
-          await live.prompt(withMarker(`${order.trimEnd()}\n\n${section}`, marker), turnLimits()),
+          await live.prompt(roundOrderMessage(order, section, marker), turnLimits()),
           "the round",
         );
       }
