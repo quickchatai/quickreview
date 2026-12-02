@@ -454,13 +454,24 @@ const GIT_CONFIG_SURFACE_PATH_RE = /(?:^|\/)(?:\.git\/|\.gitconfig$|git\/config$
  * `git show` and `git diff` write into (the guard refuses it; this is what
  * makes a write that got past it visible). */
 const WRITE_OPERATOR = String.raw`(?:>>?|--output[=\s])\s*`;
+/** Where a protected NAME ends in a bare command: the end of its shell word.
+ * A name is a whole file name, as the guard and the path rules below read it
+ * — `config.toml.bak` or `.gitconfig.orig` is another file, not that one. */
+const NAME_END = String.raw`(?=[\s;&|()<>]|$)`;
 
 /** The same surface as a bash WRITE: a redirection target, or `sed -i`'s. A
  * bare mention is not enough — `git show HEAD:.gitattributes` is a legitimate
  * read of a file the PR touched, and auditing it as a config write would be
  * the kind of routine false line that teaches an operator to skip the event. */
-const GIT_CONFIG_SURFACE_WRITE_RE =
-  /(?:(?:>>?|--output[=\s])\s*\S*(?:\.git\/\S*|\.gitconfig|git\/config|\.gitattributes)|\bsed\s+(?:-\S+\s+)*-[a-zA-Z]*i\S*(?:\s+\S+)*?\s+\S*(?:\.git\/\S*|\.gitconfig|git\/config|\.gitattributes))/;
+const GIT_CONFIG_SURFACE_TARGET = String.raw`\S*(?:\.git\/\S*|(?:\.gitconfig|git\/config|\.gitattributes)${NAME_END})`;
+const GIT_CONFIG_SURFACE_WRITE_RE = new RegExp(
+  String.raw`(?:` +
+    WRITE_OPERATOR +
+    GIT_CONFIG_SURFACE_TARGET +
+    String.raw`|\bsed\s+(?:-\S+\s+)*-[a-zA-Z]*i\S*(?:\s+\S+)*?\s+` +
+    GIT_CONFIG_SURFACE_TARGET +
+    String.raw`)`,
+);
 
 /**
  * A write landing on THIS system's own policy surface — the same
@@ -501,7 +512,7 @@ const reAlt = (names: readonly string[]): string =>
   names.map((n) => n.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")).join("|");
 const POLICY_FILES_ALT = reAlt(POLICY_SURFACE_FILES);
 const POLICY_DIRS_ALT = reAlt(POLICY_SURFACE_DIRS);
-const POLICY_SURFACE_TARGET = String.raw`(?:\S*\/)?(?:(?:${POLICY_FILES_ALT})|(?:${POLICY_DIRS_ALT})\/\S+)`;
+const POLICY_SURFACE_TARGET = String.raw`(?:\S*\/)?(?:(?:${POLICY_FILES_ALT})${NAME_END}|(?:${POLICY_DIRS_ALT})\/\S+)`;
 const POLICY_SURFACE_WRITE_RE = new RegExp(
   String.raw`(?:` +
     WRITE_OPERATOR +
@@ -926,17 +937,60 @@ function sedAuditHit(segment: string): boolean {
   return writes || scripts.some((sc) => SED_VERB_RE.test(sc) || SED_SFLAG_RE.test(sc));
 }
 
+/**
+ * A reader's segment as the surface rules read it: its quoting removed as
+ * bash removes it (`> con"fig".toml` is `config.toml`), but a `>` or a blank
+ * that was quoted or escaped is TEXT — it stays inside its word as `_`, so it
+ * neither opens a redirection nor ends a word (`rg -n "> config.toml"` and
+ * `echo a \> config.toml` write nothing).
+ */
+function readerSurfaceText(segment: string): string {
+  const text = (c: string): string => (c === ">" || /\s/.test(c) ? "_" : c);
+  let out = "";
+  let q: "'" | '"' | null = null;
+  for (let i = 0; i < segment.length; i++) {
+    const c = segment[i]!;
+    if (q === "'") {
+      if (c === "'") q = null;
+      else out += text(c);
+      continue;
+    }
+    if (c === "\\") {
+      const next = segment[i + 1];
+      if (next !== undefined) out += text(next);
+      i++;
+      continue;
+    }
+    if (q === '"') {
+      if (c === '"') q = null;
+      else out += text(c);
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      q = c;
+      continue;
+    }
+    out += c;
+  }
+  return out;
+}
+
 /** Which rule, if any, this ONE segment trips. */
 function segmentViolationKind(segment: string): ExecViolationKind | null {
   // The redirection/`sed -i` surface rules run on every segment, reader or not:
   // their subject is the segment's own write target, not a quoted pattern. They
   // read the target with its quoting removed, as bash would open it — `>
-  // con"fig".toml` and `> config\.toml` are `config.toml`.
+  // con"fig".toml` and `> config\.toml` are `config.toml`. A reader's quoted
+  // words are patterns, so a `>` or a blank inside one is text to them
+  // (`readerSurfaceText`); any other program may hand its quoted words to a
+  // shell (`bash -c 'printf x > config.toml'`), and is read as written.
   const bare = segment.replace(/["'\\]/g, "");
-  if (GIT_CONFIG_SURFACE_WRITE_RE.test(bare)) return "git_config_surface_write";
-  if (MEMORY_SCOPE_WRITE_RE.test(bare)) return "memory_scope_write";
-  if (DELIVERY_WRITE_RE.test(bare)) return "delivery_surface_write";
-  if (POLICY_SURFACE_WRITE_RE.test(bare)) return "policy_surface_write";
+  const prog = segmentProgram(segment);
+  const surface = prog !== null && AUDIT_READERS.has(prog) ? readerSurfaceText(segment) : bare;
+  if (GIT_CONFIG_SURFACE_WRITE_RE.test(surface)) return "git_config_surface_write";
+  if (MEMORY_SCOPE_WRITE_RE.test(surface)) return "memory_scope_write";
+  if (DELIVERY_WRITE_RE.test(surface)) return "delivery_surface_write";
+  if (POLICY_SURFACE_WRITE_RE.test(surface)) return "policy_surface_write";
   // The same surfaces once more, over the writes bash would actually perform:
   // every unquoted redirection's target with its
   // quoting removed as bash removes it (`> $'retired-uris.json'`), and every
@@ -949,7 +1003,6 @@ function segmentViolationKind(segment: string): ExecViolationKind | null {
     const kind = surfacePathKind(target) ?? patternTargetKind(target);
     if (kind !== null) return kind;
   }
-  const prog = segmentProgram(segment);
   if (prog !== null) {
     // Checked BEFORE the reader skip below: these programs are readers by
     // default and writers on a flag, and the flag is the whole point. git's
