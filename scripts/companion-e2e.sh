@@ -72,8 +72,8 @@ if docker build -t "$IMAGE" -f "$ROOT/docker/Dockerfile" \
   "$ROOT" >"$WORK/build.log" 2>&1; then
   pass "image $IMAGE builds"
 else
-  fail "image $IMAGE builds (see $WORK/build.log)"
-  tail -20 "$WORK/build.log" >&2 || true
+  fail "image $IMAGE builds (log tail below; the log is removed on exit)"
+  tail -40 "$WORK/build.log" >&2 || true
   printf '\n%s\n' "aborting: nothing below can run without the image"
   exit 1
 fi
