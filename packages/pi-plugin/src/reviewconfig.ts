@@ -1576,6 +1576,19 @@ export function req(obj: Record<string, unknown>, key: string): unknown {
   return v;
 }
 
+/** `dry_run`, as the operator wrote it: `true` or `false`, and nothing else.
+ * Read by its truthiness, a `0` or an empty string would turn the
+ * record-only gate live without the explicit `false` that is the operator's
+ * alone to write, so any other value refuses the config. */
+export function parseDryRun(raw: Record<string, unknown>): boolean {
+  const v = req(raw, "dry_run");
+  if (typeof v !== "boolean")
+    throw new Error(
+      `config.toml: dry_run must be true or false (got ${typeof v === "bigint" ? String(v) : JSON.stringify(v)})`,
+    );
+  return v;
+}
+
 /** What a config.toml's parse says once without refusing the file. The
  * overseer session is gone: its two knobs are still ACCEPTED so a live
  * config does not break, read by nothing, and named here. A `[models.tiers]`
@@ -2127,7 +2140,7 @@ export function parseCoreConfig(
   const preset = presetOf(raw);
   const engine = parseEngine((raw.engine ?? {}) as Record<string, unknown>);
   const cfg: CoreConfig = {
-    dry_run: Boolean(req(raw, "dry_run")),
+    dry_run: parseDryRun(raw),
     github,
     models: parseModels(modelsTable(raw), REVIEW_PRESETS[preset].effort),
     engine,

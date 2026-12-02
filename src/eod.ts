@@ -24,6 +24,7 @@ import { readFileSync } from "node:fs";
 import { withinBudget } from "@quickchatai/pi-quickreview/src/budget.js";
 import { NEUTRAL_IDENTITY_VARS } from "@quickchatai/pi-quickreview/src/include.js";
 import { render, type TemplateVars } from "@quickchatai/pi-quickreview/src/templates.js";
+import { parseHHMM } from "./hhmm.js";
 
 const MAX_TIMEOUT_MS = 2 ** 31 - 1;
 const DAY_MS = 86_400_000;
@@ -109,15 +110,8 @@ export function zoneOffsetMs(instant: Date, timeZone: string): number {
   return asUtc - (instant.getTime() - (instant.getTime() % 1000));
 }
 
-/** Parse "HH:MM" strictly. */
-export function parseHHMM(time: string): { hour: number; minute: number } {
-  const m = /^(\d{2}):(\d{2})$/.exec(time.trim());
-  if (!m) throw new Error(`bad eod time '${time}' — expected HH:MM`);
-  const hour = Number(m[1]);
-  const minute = Number(m[2]);
-  if (hour > 23 || minute > 59) throw new Error(`bad eod time '${time}'`);
-  return { hour, minute };
-}
+// Parsed by a leaf (src/hhmm.ts), so config.ts refuses what the timers would.
+export { parseHHMM };
 
 /**
  * The instant at which the wall clock in `timeZone` reads

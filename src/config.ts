@@ -17,6 +17,7 @@ import { packageRootFrom } from "@quickchatai/pi-quickreview/src/assetroot.js";
 import { repoCloneDirName } from "./clonedir.js";
 import { MissingConfigError } from "./missingconfig.js";
 import { configErrorAt } from "@quickchatai/pi-quickreview/src/configerror.js";
+import { parseHHMM } from "./hhmm.js";
 import { readConfigToml } from "@quickchatai/pi-quickreview/src/shippedconfig.js";
 import { appShippedConfigText } from "./shippeddefaults.js";
 import { DEFAULT_LENS_GRANT_STAGGER_MS, DEFAULT_LENS_PERMITS } from "./ipc/permits.js";
@@ -25,6 +26,7 @@ import {
   foldLegacyOwnerSlackId,
   MEMORY_DELIVERY_MODES,
   modelsTable,
+  parseDryRun,
   parseEngine,
   parseEscalation,
   parseGithubSection,
@@ -1024,6 +1026,21 @@ function checkSectionTimeZone<T extends { timezone: string }>(section: T, where:
   return section;
 }
 
+/** An `[eod]` wall time: a "HH:MM" string the timers' own parser takes. */
+function checkEodClock(value: unknown, key: "time" | "heartbeat_time"): void {
+  if (typeof value === "string") {
+    try {
+      parseHHMM(value);
+      return;
+    } catch {
+      // refused below, naming the key
+    }
+  }
+  throw new Error(
+    `config.toml [eod]: ${key} must be a 24-hour "HH:MM" wall time, e.g. "18:00" (got ${typeof value === "bigint" ? String(value) : JSON.stringify(value)})`,
+  );
+}
+
 /**
  * [ingress] — the webhook ingress shape. `tunnel-file` turns on the
  * hostname-file watcher: a tunnel sidecar writes its assigned bare
@@ -1860,7 +1877,7 @@ export function parseConfig(toml: string, shipped: string = appShippedConfigText
     );
   }
   const cfg: Config = {
-    dry_run: Boolean(req(raw, "dry_run")),
+    dry_run: parseDryRun(raw),
     ops,
     ingress,
     github,
@@ -2016,6 +2033,20 @@ export function parseConfig(toml: string, shipped: string = appShippedConfigText
   if (!(typeof compactionMax === "number" && Number.isFinite(compactionMax) && compactionMax > 0)) {
     throw new Error("config.toml: require session_compaction_max_s > 0");
   }
+  // Every round worker's wall clock is this deadline in whole milliseconds
+  // (src/workerworld.ts), and a worker refuses a spec whose wall clock is not a
+  // positive one (src/ipc/workerspec.ts): a deadline that rounds to none would
+  // launch no round at all.
+  const roundDeadline: unknown = cfg.daemon.round_deadline_min;
+  const roundDeadlineMs =
+    typeof roundDeadline === "number" ? Math.round(roundDeadline * 60_000) : Number.NaN;
+  if (!(Number.isSafeInteger(roundDeadlineMs) && roundDeadlineMs > 0)) {
+    throw new Error("config.toml: require a finite number [daemon] round_deadline_min > 0");
+  }
+  // The EOD sweep and the heartbeat arm on these wall times when the daemon
+  // starts (wire.ts, src/eod.ts): a value their timers refuse is refused here,
+  // so `qcr config check` refuses what the start would.
+  for (const key of ["time", "heartbeat_time"] as const) checkEodClock(cfg.eod[key], key);
   // Shape checks are pure, so they fire on every parse (tests included);
   // the token-file check is I/O and lives in validateSlackConfig.
   checkSlackShape(cfg.slack, cfg.owner);
