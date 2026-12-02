@@ -7,7 +7,7 @@ import {
   roundStageDeadlines,
 } from "@quickchatai/pi-quickreview/src/round-stage-deadlines.js";
 import Database from "better-sqlite3";
-import { chmodSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { OpenVikingStatus } from "./openviking/types.js";
 import type { ArchiveStatus } from "./archive/status.js";
@@ -1816,21 +1816,35 @@ export interface RecheckClaimRow {
  * state.db and its WAL files are the daemon's alone: where the
  * model's tools run as another uid they share the state directory's group, and
  * the database holds every PR's records. SQLite creates the -wal and -shm files
- * with the database file's mode, so the three are set once here. Best effort: a
- * file another uid owns is left as it is.
+ * with the database file's mode, so the three are set once here. A file another
+ * uid owns cannot be changed and is left as it is, but never silently: each
+ * one that still grants its group or others any access — or whose mode cannot
+ * be read — is returned, and the store names them (`StateStore.notPrivate`).
  */
-function ownerOnly(path: string): void {
+function ownerOnly(path: string): string[] {
+  const exposed: string[] = [];
   for (const f of [path, `${path}-wal`, `${path}-shm`]) {
     try {
       chmodSync(f, 0o600);
     } catch {
-      // absent, or not ours to change
+      // absent, or not ours to change: its mode says which
+    }
+    try {
+      if ((statSync(f).mode & 0o077) !== 0) exposed.push(f);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") exposed.push(f);
     }
   }
+  return exposed;
 }
 
 export class StateStore {
   readonly db: Database.Database;
+  /** The store's files (the database, its -wal and -shm) that could not be
+   * made private: another uid owns them and their group or others keep some
+   * access. Empty when all of them are the daemon's alone. The daemon says
+   * each at start (wire.ts); nothing here refuses to open them. */
+  readonly notPrivate: readonly string[];
 
   constructor(
     readonly path: string,
@@ -1839,7 +1853,7 @@ export class StateStore {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     this.db = new Database(path);
     this.db.pragma("journal_mode = WAL");
-    if (path !== ":memory:") ownerOnly(path);
+    this.notPrivate = path !== ":memory:" ? ownerOnly(path) : [];
     // The inject bridge is a second WAL writer. A short daemon-side wait keeps
     // routine cross-process commits from turning into partial handoffs while
     // preserving a finite failure that supervisor health can expose. The wait

@@ -811,6 +811,14 @@ export function createProductionDaemon(parts: ProductionParts = buildParts()): D
   // The daemon's one store, built here so the worker world (the host the daemon's
   // state machine speaks to) can exist before the daemon does.
   const store = new StateStore(join(stateDir, "state.db"));
+  // The model's tools run in the state directory's group: a state.db file
+  // another uid owns that the store could not make private is said at start,
+  // loudly and on the anomaly record, never served silently.
+  if (store.notPrivate.length > 0) {
+    const detail = `state.db is not private, and the daemon cannot chmod it to 600 (another uid owns it): ${store.notPrivate.join(", ")} — chown to the daemon's uid`;
+    log(`WARNING ${detail}`);
+    store.logAnomaly("state_db_not_private", null, null, detail);
+  }
   // The bot login's single refresher (src/loginrefresh/), spawned by
   // path so this process imports neither pi nor src/engine/. Only built when
   // `[login_refresh] enabled`.
