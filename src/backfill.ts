@@ -32,6 +32,7 @@
 import type { Config } from "./config.js";
 import type { PrReviewHistory, PrTimelineRecord, SearchIssueItem } from "./github.js";
 import { isMechanicalReviewBody } from "./mechanicalreview.js";
+import { mapPool } from "./mappool.js";
 import type { StateStore } from "./state.js";
 
 /** The read-only slice of GitHubAdapter the importer needs (test seam). */
@@ -290,25 +291,6 @@ export function planPr(
     });
   });
   return plan;
-}
-
-/** Run `workers` fetches at a time over `items`, preserving input order. */
-async function mapPool<T, R>(
-  items: T[],
-  workers: number,
-  fn: (item: T) => Promise<R>,
-): Promise<R[]> {
-  const out = new Array<R>(items.length);
-  let next = 0;
-  const worker = async (): Promise<void> => {
-    for (;;) {
-      const i = next++;
-      if (i >= items.length) return;
-      out[i] = await fn(items[i]!);
-    }
-  };
-  await Promise.all(Array.from({ length: Math.max(1, Math.min(workers, items.length)) }, worker));
-  return out;
 }
 
 export async function runBackfill(
