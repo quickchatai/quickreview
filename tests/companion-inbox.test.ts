@@ -18,6 +18,7 @@ import {
   INBOX_MAX_TEXT_CHARS,
   companionInboxDir,
   inboxClassForAnomaly,
+  parseInboxItem,
   type InboxClass,
   type InboxItem,
 } from "../src/companioninbox.js";
@@ -45,6 +46,14 @@ afterEach(() => {
 const tick = (): Promise<void> => new Promise((r) => setTimeout(r, 0));
 
 describe("the inbox directory and the item shape", () => {
+  it("refuses an item whose created_at could escape a local file name", () => {
+    const mk = (created_at: string) =>
+      JSON.stringify({ id: "a", class: "anomaly", text: "x", created_at });
+    expect(parseInboxItem(mk("2026-08-20T09:00:00.000Z"))).not.toBeNull();
+    expect(parseInboxItem(mk("../../etc/x"))).toBeNull();
+    expect(parseInboxItem(mk("a/b"))).toBeNull();
+  });
+
   it("lives at <root>/inject/companion-inbox/ and holds { id, class, text, created_at }", () => {
     expect(inbox.dir).toBe(join(root, "inject", "companion-inbox"));
     expect(companionInboxDir(root)).toBe(inbox.dir);

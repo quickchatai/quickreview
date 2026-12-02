@@ -123,6 +123,11 @@ function defaultId(cls: InboxClass, text: string): string {
   return `${cls}-${createHash("sha256").update(`${cls}\n${text}`).digest("hex").slice(0, 16)}`;
 }
 
+/** `created_at` becomes part of a local file name in the TUI's pull (a stamp), so
+ * only the characters an ISO-8601 instant uses are accepted: a separator or a
+ * dot-dot in it must never reach a path. */
+const CREATED_AT_RE = /^[0-9A-Za-z:.+-]{1,40}$/;
+
 export function isItem(value: unknown): value is InboxItem {
   if (typeof value !== "object" || value === null) return false;
   const v = value as Record<string, unknown>;
@@ -131,6 +136,7 @@ export function isItem(value: unknown): value is InboxItem {
     ID_RE.test(v.id) &&
     typeof v.text === "string" &&
     typeof v.created_at === "string" &&
+    CREATED_AT_RE.test(v.created_at) &&
     (INBOX_CLASSES as readonly unknown[]).includes(v.class)
   );
 }
