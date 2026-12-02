@@ -156,6 +156,15 @@ export class RoundProgressProjection {
     return this.log.map((l) => `${JSON.stringify(l)}\n`).join("");
   }
 
+  /** The lens run (a result's `id`) bound to an execution of the snapshot;
+   * undefined while no line has named that execution's run. The snapshot keeps
+   * the extension's shape, which has no run id, so a reader that must open an
+   * execution's own log (`lens-<id>.jsonl`) asks here. */
+  runOf(executionId: string): string | undefined {
+    for (const [run, key] of this.runKeys) if (key === executionId) return run;
+    return undefined;
+  }
+
   apply(event: LiveEvent): void {
     this.clock = event.at;
     switch (event.type) {
