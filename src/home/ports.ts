@@ -307,7 +307,9 @@ export interface RunningRound {
  * in the home (src/home/switches.ts). */
 export interface SwitchOnAnswers {
   /** Memory with it: true turns it on, false keeps it off, null leaves it
-   * as it is (it was not offered). */
+   * as it is (it was not offered: it runs already, or this home has no
+   * memory switch). Null keeps the answer on record; with none, switch-on
+   * walks no memory step at all, never the wizard's own default yes. */
   memory: boolean | null;
   /** The one explicit confirm. Only a person's answer in the home sets it.
    * Switch-on comes up in dry-run: the go-live has a confirm of its own. */

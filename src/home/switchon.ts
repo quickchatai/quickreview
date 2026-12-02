@@ -71,7 +71,14 @@ import { ESCALATION_STEP_ID, escalationStep } from "../onboard/steps/escalation.
 import { GITHUB_ACCOUNT_STEP_ID, githubAccountStep } from "../onboard/steps/githubaccount.js";
 import { GO_LIVE_CONFIRMATION, GO_LIVE_STEP_ID, goLiveStep } from "../onboard/steps/golive.js";
 import { INGRESS_STEP_ID, isUp, readEnvKey, ingressStep } from "../onboard/steps/ingress.js";
-import { MEMORY_STEP_ID, memoryStep, waitsOnServer } from "../onboard/steps/memory.js";
+import { memberOf } from "../onboard/choices.js";
+import {
+  MEMORY_CHOICE_IDS,
+  MEMORY_CHOICE_KEY,
+  MEMORY_STEP_ID,
+  memoryStep,
+  waitsOnServer,
+} from "../onboard/steps/memory.js";
 import { MEMORY_KEYS_STEP_ID, memoryUserKeysStep } from "../onboard/steps/memorykeys.js";
 import { preflightStep } from "../onboard/steps/preflight.js";
 import {
@@ -336,6 +343,8 @@ export function switchOnInput(
     case INGRESS_STEP_ID:
       return { choice: "polling" };
     case MEMORY_STEP_ID:
+      // not offered: the answer on record stands (runSteps does not walk
+      // memory at all when there is none)
       return a.answers.memory === null
         ? {}
         : { choice: a.answers.memory ? "configure" : "declined" };
@@ -429,6 +438,14 @@ export async function runSteps<A extends ChecklistAdapters>(
       `auto-review is set up to run on ${alias === "" ? "another server" : `the server ${alias}`}, not on this machine, so nothing was started here`,
     );
   }
+  // Memory not offered keeps the answer on record. With none, the person
+  // was never asked, and memory is left as it is: the memory steps' own
+  // default with nothing on record is a yes, which would set memory up
+  // unasked (its keys, and an engine that costs RAM).
+  const recorded = choices[MEMORY_CHOICE_KEY];
+  const memoryUnasked =
+    r.memory === null &&
+    (typeof recorded !== "string" || memberOf(MEMORY_CHOICE_IDS, recorded) === null);
   let memoryWaits = false;
   const phaseB = async (): Promise<Walked> => {
     memoryWaits = false;
@@ -446,6 +463,10 @@ export async function runSteps<A extends ChecklistAdapters>(
     }
     if (s.status === "disabled") {
       say(line(s.id, "not on this route"));
+      continue;
+    }
+    if (memoryUnasked && (s.id === MEMORY_STEP_ID || s.id === MEMORY_KEYS_STEP_ID)) {
+      say(line(s.id, "not offered, and no answer on record: left as it is"));
       continue;
     }
     // a memory answer given now runs even over a recorded one: a yes sets

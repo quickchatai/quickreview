@@ -5,7 +5,7 @@
 // can never answer for them, so the one confirm is always theirs.
 //
 // Auto-review on:   machine checks → where it runs → the memory offer (when
-//                   memory is off) → one confirm → the steps
+//                   memory does not run, or can't be read) → one confirm → the steps
 //                   (src/home/switchon.ts): it comes up in dry-run
 // Go live:          the proof round (one real pull request reviewed in
 //                   dry-run, its review shown) → one more confirm → the
@@ -140,13 +140,21 @@ async function switchOn(
     );
     return "another server: the advanced steps set it up";
   }
-  // 3. the memory offer, when memory is off
+  // 3. the memory offer, unless memory runs: one the home can't read is
+  // asked about, never decided for the person (invariant 9)
   let memory: boolean | null = null;
   const mem = host.memory();
   const memoryControl = adapters.memory.control;
-  if (memoryControl && mem.kind === "known" && mem.value === "off") {
+  const memoryRuns = mem.kind === "known" && mem.value !== "off";
+  if (memoryControl && !memoryRuns) {
+    const unread =
+      mem.kind === "unknown"
+        ? ` Whether it runs now can't be read (${mem.why}).`
+        : mem.kind === "pending"
+          ? " Whether it runs now isn't read yet."
+          : "";
     const m = await ask.select(
-      `Turn on memory too? Reviews learn this repository. It uses ${memoryControl.ramCost()}.`,
+      `Turn on memory too? Reviews learn this repository. It uses ${memoryControl.ramCost()}.${unread}`,
       [CHOICE.notNow, CHOICE.memoryOn],
     );
     if (m === undefined) return cancelled(host);

@@ -39,7 +39,7 @@ import type { OnboardAdapters, ProcessResult } from "../src/onboard/engine.js";
 import { BROUGHT_UP_CHOICE_KEY } from "../src/onboard/steps/bringup.js";
 import { GO_LIVE_CONFIRMATION, GO_LIVE_STEP_ID, goLiveStep } from "../src/onboard/steps/golive.js";
 import { MEMORY_ON, memoryOnStack } from "../src/home/memory.js";
-import { MEMORY_SERVER_CHECK } from "../src/onboard/steps/memory.js";
+import { MEMORY_CHOICE_KEY, MEMORY_SERVER_CHECK } from "../src/onboard/steps/memory.js";
 import { MEMORY_KEYS_STEP_ID } from "../src/onboard/steps/memorykeys.js";
 import { PROOF_CHOICE_KEY, PROOF_STEP_ID, proofRoundStep } from "../src/onboard/steps/proof.js";
 import { SSH_ALIAS_CHOICE_KEY, TOPOLOGY_CHOICE_KEY } from "../src/onboard/steps/topology.js";
@@ -368,6 +368,42 @@ describe("running switch-on", () => {
     expect(out.detail).toMatch(/nothing was started here/);
     expect(ran).toEqual([]);
     expect(out.steps.join("\n")).not.toMatch(/not yet: auto-review is in dry-run/);
+  });
+
+  // "Not offered" is the person not asked: the memory step's own default
+  // with nothing on record is a yes, which sets memory up unasked.
+  // MUTATION: hand the memory steps {} when memory was not offered and no
+  // answer is on record — this fails.
+  it("memory not offered, with no answer on record, is left as it is: never the wizard's yes", async () => {
+    const ran: Ran[] = [];
+    const out = await runSwitchOn({
+      checklist: checklistOver(fakeSteps(ran)),
+      answers: { memory: null, confirmed: true },
+      repo: null,
+      dryRun: () => true,
+      stopMemory: stopped,
+    });
+    expect(out.ok).toBe(true);
+    const ids = ran.map((r) => r.id);
+    expect(ids).not.toContain("memory");
+    expect(ids).not.toContain(MEMORY_KEYS_STEP_ID);
+    expect(ids).toContain("bringup");
+    expect(out.steps).toContain("memory: not offered, and no answer on record: left as it is");
+  });
+
+  it("memory not offered keeps the answer on record", async () => {
+    const ran: Ran[] = [];
+    const checklist = checklistOver(fakeSteps(ran));
+    (checklist.choices() as Record<string, unknown>)[MEMORY_CHOICE_KEY] = "configure";
+    await runSwitchOn({
+      checklist,
+      answers: { memory: null, confirmed: true },
+      repo: null,
+      dryRun: () => true,
+      stopMemory: stopped,
+    });
+    expect(ran.find((r) => r.id === "memory")?.input).toEqual({});
+    expect(ran.map((r) => r.id)).toContain(MEMORY_KEYS_STEP_ID);
   });
 
   it("skips a step the recorded route disables", async () => {

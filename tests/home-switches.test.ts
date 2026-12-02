@@ -32,6 +32,8 @@ const NOW = Date.parse("2026-10-26T12:00:00Z");
 interface Machine {
   auto: AutoReviewStatus["state"];
   memory: MemoryState;
+  /** Why the memory engine's state can't be read; absent: it reads `memory`. */
+  memoryUnknown?: string;
   dryRun: Known<boolean>;
   machineChecks: { ok: true; detail: string } | { ok: false; detail: string };
   running: Known<readonly RunningRound[]>;
@@ -154,7 +156,11 @@ function adaptersOver(m: Machine): HomeAdapters {
       trigger: async () => known("AI review requested"),
       control,
     },
-    memory: { status: async () => known(m.memory), control: memory },
+    memory: {
+      status: async () =>
+        m.memoryUnknown === undefined ? known(m.memory) : unknown(m.memoryUnknown),
+      control: memory,
+    },
     spend: { totals: async () => unknown("not yet") },
   };
 }
@@ -252,7 +258,7 @@ describe("switching auto-review on", () => {
     expect(m.log).toEqual(["auto.machineChecks"]);
   });
 
-  it("offers memory only while it is off, and passes the person's yes on", async () => {
+  it("does not offer memory while it runs, and passes the person's yes on", async () => {
     const on = machine({ memory: "on" });
     const h1 = await home(on, [CHOICE.here, CHOICE.turnOn]);
     await h1.pi.tool("home_auto_review");
@@ -264,6 +270,20 @@ describe("switching auto-review on", () => {
     await h2.pi.tool("home_auto_review");
     expect(off.answers).toEqual([{ memory: true, confirmed: true }]);
     expect(h2.text()).toMatch(/● Memory on/);
+  });
+
+  // A memory the home can't read is not one it may decide for the person:
+  // not offered, switch-on was handed "leave it", and a stack with no memory
+  // answer on record had it set up unasked.
+  // MUTATION: offer memory only while it reads off again — this fails.
+  it("offers memory when its state can't be read, and passes the person's answer on", async () => {
+    const m = machine({ memoryUnknown: "docker compose ps failed" });
+    const h = await home(m, [CHOICE.here, CHOICE.notNow, CHOICE.turnOn]);
+    await h.pi.tool("home_auto_review");
+    expect(h.asked[1]!.title).toMatch(
+      /^Turn on memory too\? .* Whether it runs now can't be read \(docker compose ps failed\)\.$/,
+    );
+    expect(m.answers).toEqual([{ memory: false, confirmed: true }]);
   });
 
   it("on a machine already live, the confirm does not claim to go live", async () => {
