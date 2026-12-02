@@ -1171,6 +1171,19 @@ describe("the commit hand-off (processProfileCommits)", () => {
     ).toEqual([]);
   });
 
+  it("a request that cannot be read is answered failed, not skipped on every pass", () => {
+    const stateHome = join(dir, "state");
+    const commits = join(stateHome, "setup", "commits");
+    // A directory where the request file should be: readFileSync throws EISDIR.
+    mkdirSync(join(commits, "a.request.json"), { recursive: true });
+    mkdirSync(home(), { recursive: true });
+    const git: GitRun = () => ({ code: 0, stdout: "", stderr: "" });
+    expect(processProfileCommits({ stateHome, configHome: home(), git })).toEqual([
+      expect.objectContaining({ id: "a", state: "failed" }),
+    ]);
+    expect(JSON.parse(readFileSync(join(commits, "a.result.json"), "utf8")).state).toBe("failed");
+  });
+
   it("a request naming anything outside profiles/ is refused before git sees it", () => {
     expect(refusePath("profiles/acme/profile.toml")).toBeNull();
     expect(refusePath("secrets/app.pem")).toMatch(/outside profiles/);
