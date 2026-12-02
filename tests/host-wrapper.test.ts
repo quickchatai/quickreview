@@ -30,6 +30,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -39,6 +40,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { IN_SANDBOX_ENV } from "../src/scanbox.js";
+import { HOST_CHECKOUT_ENV } from "../src/scanenv.js";
 import { companionPlan, renderPlan } from "../src/tui/companionplan.js";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -894,6 +896,24 @@ describe("the other verbs", () => {
     expect(envs(status!)).toContain(`${IN_SANDBOX_ENV}=1`);
     r.run(["review"]);
     expect(envs(r.calls()[4]!).join(" ")).not.toContain(IN_SANDBOX_ENV);
+  });
+
+  // Every repository is mounted at /repo over the one qcr-state volume, so
+  // /repo keys nothing: the wrapper names the host checkout, which keys the
+  // repo's own scan state (src/scanenv.ts), for the scan and for `open scan`.
+  // MUTATION: drop the QCR_HOST_CHECKOUT line from the wrapper — this fails.
+  it("names the host checkout it mounted at /repo, for a scan and for open", () => {
+    const r = rig();
+    const top = realpathSync(r.repo);
+    r.run(["scan", "findings"]);
+    r.run(["open", "scan"]);
+    const [scan, open] = r.calls();
+    expect(envs(scan!)).toContain(`${HOST_CHECKOUT_ENV}=${top}`);
+    expect(envs(open!)).toContain(`${HOST_CHECKOUT_ENV}=${top}`);
+    // and from a subdirectory, the checkout's root, not the directory
+    mkdirSync(join(r.repo, "sub"));
+    r.run(["scan", "findings"], { cwd: join(r.repo, "sub") });
+    expect(envs(r.calls()[2]!)).toContain(`${HOST_CHECKOUT_ENV}=${top}`);
   });
 
   // MUTATION: drop `| threat-model` from the wrapper's foreground case — this

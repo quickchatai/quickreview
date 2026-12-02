@@ -71,6 +71,7 @@ import {
   SCAN_CASE_AUTH_BUDGET_MS,
   scanProviders,
 } from "@quickchatai/pi-quickreview/src/engine/auth.js";
+import { HOST_CHECKOUT_ENV } from "../src/scanenv.js";
 import {
   SCAN_ROUTE_SCRIPT,
   checkoutOf,
@@ -1528,6 +1529,48 @@ describe("the driver inside the sandbox", () => {
     );
     expect(env.QCR_REVIEWED_REPO).toBe("/reviewed-repo");
     expect(env.QCR_TRACKER_DIR).toBeUndefined();
+  });
+
+  // The release image's wrapper runs every repository's scan in a container
+  // of its own, each checkout mounted at /repo, over one state volume. The
+  // wrapper names the host checkout it mounted, and that keys the repo's own
+  // scan home under the volume's state home: `qcr scan findings` in one
+  // checkout never reads another's. The clone route's scan container names
+  // none: its host already mounted that repo's own home.
+  // MUTATION: drop HOST_CHECKOUT_ENV from scanEnv's sandbox branch — the two
+  // repos share one state home and this fails.
+  it("in the release wrapper's container, each host checkout keeps its own scan home under the volume", () => {
+    const volume = {
+      [IN_SANDBOX_ENV]: "1",
+      QCR_REVIEWED_REPO: "/repo",
+      QCR_ROOT: "/opt/qcr",
+      QCR_STATE_HOME: "/opt/qcr/state/home",
+      HOME: "/home/qcr",
+    };
+    const at = (host: string) =>
+      scanEnv({ ...volume, [HOST_CHECKOUT_ENV]: host }, "/reviewed-repo", () => ({
+        reviewed_repo_dir: "",
+        tracker_dir: "",
+      }));
+    const a = at("/home/u/src/app");
+    const b = at("/home/u/src/other");
+    expect(a.QCR_REVIEWED_REPO).toBe("/repo");
+    expect(a.QCR_STATE_HOME).toBe(repoScanHome(volume, "/home/u/src/app"));
+    expect(a.QCR_STATE_HOME!.startsWith("/opt/qcr/state/home/repos/app-")).toBe(true);
+    expect(b.QCR_STATE_HOME).not.toBe(a.QCR_STATE_HOME);
+    // the clone route's container: the state home its host mounted, as given
+    expect(scanEnv(volume, "/reviewed-repo").QCR_STATE_HOME).toBe("/opt/qcr/state/home");
+    // `qcr open scan` through the wrapper (no sandbox marker) reads where the
+    // scan wrote
+    const { [IN_SANDBOX_ENV]: _marker, QCR_REVIEWED_REPO: _repo, ...openEnv } = volume;
+    expect(
+      scanTranscriptsDir(
+        { ...openEnv, [HOST_CHECKOUT_ENV]: "/home/u/src/app" },
+        "/reviewed-repo",
+        () => ({ reviewed_repo_dir: "", tracker_dir: "" }),
+        () => "/repo",
+      ),
+    ).toBe(join(a.QCR_STATE_HOME!, "scan", "transcripts"));
   });
 
   it("on the host outside any checkout the [companion] checkout and tracker still fill in", () => {

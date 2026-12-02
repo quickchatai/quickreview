@@ -16,6 +16,11 @@ import { SCAN_TRANSCRIPTS_DIR } from "@quickchatai/pi-quickreview/src/scan/scanr
  * further sandbox is launched. */
 export const IN_SANDBOX_ENV = "QCR_IN_SCAN_SANDBOX";
 
+/** Set by the release image's host wrapper (scripts/qcr-host.sh) to the host
+ * path of the checkout it mounted at /repo. Every repository is mounted at that
+ * one path, over one state volume, so /repo keys nothing: this does. */
+export const HOST_CHECKOUT_ENV = "QCR_HOST_CHECKOUT";
+
 /** Git's toplevel of the checkout `cwd` is in; null when it is in none. */
 export function toplevelOf(cwd: string): string | null {
   const r = spawnSync("git", ["-C", cwd, "rev-parse", "--show-toplevel"], {
@@ -67,7 +72,12 @@ function repositoryOf(dir: string): string | null {
  *
  * The tracker is the env's, else `[companion]`'s. Inside a scan sandbox none
  * of that is read — they are host paths — and the container's env decides,
- * `defaultRepo` when it names no checkout. */
+ * `defaultRepo` when it names no checkout.
+ *
+ * In the release wrapper's container (`HOST_CHECKOUT_ENV` set) the checkout
+ * at /repo keeps its own scan home keyed on the host checkout the wrapper
+ * names, under the volume's state home, whether the call is the scan (in the
+ * sandbox) or `qcr open scan` (not): the volume is every repository's. */
 export function scanEnv(
   env: NodeJS.ProcessEnv,
   defaultRepo: string,
@@ -77,8 +87,12 @@ export function scanEnv(
   cwd: () => string = () => process.cwd(),
 ): NodeJS.ProcessEnv {
   const out: NodeJS.ProcessEnv = { ...env, QCR_ROOT: env.QCR_ROOT?.trim() || sandboxRoot() };
+  const hostCheckout = env[HOST_CHECKOUT_ENV]?.trim() ?? "";
+  const mounted: NodeJS.ProcessEnv = hostCheckout
+    ? { QCR_STATE_HOME: repoScanHome(env, hostCheckout) }
+    : {};
   if (env[IN_SANDBOX_ENV]?.trim())
-    return { ...out, QCR_REVIEWED_REPO: env.QCR_REVIEWED_REPO?.trim() || defaultRepo };
+    return { ...out, QCR_REVIEWED_REPO: env.QCR_REVIEWED_REPO?.trim() || defaultRepo, ...mounted };
   let companion: { reviewed_repo_dir: string; tracker_dir: string } | null = null;
   try {
     companion = companionOf();
@@ -96,7 +110,11 @@ export function scanEnv(
     // A state home the person named, as the locator reads it: a relative
     // QCR_STATE_HOME names none, and would otherwise put every repo's scan in
     // the one global home the locator falls back to.
-    ...(namedStateHome(env) !== undefined ? {} : { QCR_STATE_HOME: repoScanHome(env, repo) }),
+    ...(hostCheckout
+      ? mounted
+      : namedStateHome(env) !== undefined
+        ? {}
+        : { QCR_STATE_HOME: repoScanHome(env, repo) }),
   });
   const top = env[IN_COMPANION_ENV]?.trim() ? null : here();
   if (top !== null) {

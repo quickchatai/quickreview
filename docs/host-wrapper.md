@@ -253,7 +253,12 @@ Which model a review then runs on is the route's: `qcr model` says it, and
 - `qcr scan …` runs in the call's own container, which is the scan sandbox
   (`QCR_IN_SCAN_SANDBOX=1`); `scan start` and `scan stage2 start` get
   `--foreground`, because a driver detached in a throwaway container would end
-  with it. The clone route's docker launch (`src/scanbox.ts`) is unchanged.
+  with it. Every repository is `/repo` in there, over the one `qcr-state`
+  volume, so the wrapper names the host checkout it mounted
+  (`QCR_HOST_CHECKOUT`), and a scan keeps its state in that checkout's own
+  folder on the volume, where `qcr open scan` reads it too
+  (`src/scanenv.ts`). The clone route's docker launch (`src/scanbox.ts`) is
+  unchanged.
 - Everything else goes to the image's `cli` mode, exactly as typed. The wrapper
   always names the mode, so `qcr daemon` or `qcr mint` cannot select an image mode.
 - `qcr update [version]` pulls the image of that version (by default the
