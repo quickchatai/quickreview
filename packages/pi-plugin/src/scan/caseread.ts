@@ -3,6 +3,7 @@
 // cost, the files it opened), the env it may inherit and where its transcript
 // is kept. The pi child (caserunner.ts `piCaseRunner`) and the in-process SDK
 // session both read through these, so a case answers identically on either.
+import { createHash } from "node:crypto";
 import { readdirSync, rmSync, statSync } from "node:fs";
 import { join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -262,19 +263,28 @@ export function stderrExcerpt(stderr: string): string {
 /** Transcript directories kept: the newest by modification time. */
 export const TRANSCRIPT_RUNS_KEPT = 20;
 
+/** Case ids whose plain spelling is unambiguous: a first segment (the run),
+ * then segments of letters, digits, `-` and `#` only. In those, `.` only ever
+ * joins segments and `_` only ever stands for `#`, so no two ids share a file. */
+const PLAIN_ID = /^[A-Za-z0-9][A-Za-z0-9.-]*(\/[A-Za-z0-9#-]+)*$/;
+
 /** Where a case's transcript lands under `dir`, relative to it: the case id's
  * first segment (the run) is the directory, the rest of it the file name —
  * `r3/row-2#1/validate` → `r3/row-2_1.validate.jsonl`. Every segment is
  * reduced to `[A-Za-z0-9._-]` and none may be `.` or `..`, so an id never
- * names a path outside `dir`. Pure. */
+ * names a path outside `dir`. An id the reduction would conflate with another
+ * (`a#1` and `a_1`, `r/a/b` and `r/a.b`, one with a character it replaces)
+ * keeps a short hash of the whole id after a `~`, so two cases never share a
+ * file. Pure. */
 export function transcriptFile(id: string): string {
   const seg = (s: string): string => {
     const t = s.replace(/[^A-Za-z0-9._-]/g, "_");
     return t === "" || /^\.+$/.test(t) ? t.replace(/\./g, "_") || "_" : t;
   };
   const parts = id.split("/").map(seg);
-  if (parts.length === 1) return `${parts[0]}.jsonl`;
-  return `${parts[0]}/${parts.slice(1).join(".")}.jsonl`;
+  const base = parts.length === 1 ? `${parts[0]}` : `${parts[0]}/${parts.slice(1).join(".")}`;
+  if (PLAIN_ID.test(id)) return `${base}.jsonl`;
+  return `${base}~${createHash("sha256").update(id).digest("hex").slice(0, 10)}.jsonl`;
 }
 
 /** Remove all but the newest `keep` run directories under `dir` (by
