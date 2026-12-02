@@ -110,7 +110,7 @@ the PRS header says what to do: select a pull request, then `R`.
 | `⏎` / `a` | focus the selected PR's pane (embedded below the list; Ctrl-q back); while an alert in the top bar owns `⏎`, `⏎` opens the companion instead and its button says `⏎ companion`. `Esc` acknowledges the alert and gives `⏎` back, in one press on every tab — a tab's own `Esc` still acts in the same press |
 | `[` / `]` | transcript viewer only: previous / next stream of the shown round — the main session, then each lens (a click on a started lens row of the progress panel picks that run of the lens, while the viewer shows the panel's round) |
 | `<` / `>` | transcript viewer only: an earlier / later round; the newest round is followed |
-| `m` | quick-message the selected PR's session |
+| `m` | quick-message the selected PR's session; a message that definitively did not land (refused, failed, no sender) comes back to the box to retry, while one queued or unconfirmed does not — a retry could deliver it twice |
 | `g` | open the PR on GitHub (PR numbers are Ctrl+clickable links); a TUI running in the release container (the wrapper's `qcr tui`) cannot reach your browser, so it shows the URL instead |
 | `e` | the events overlay — j/k scroll, e/Esc close, click an event to jump to its PR |
 | `u` | unwedge: cancel the running round and re-queue it — nothing posted, no GitHub write |

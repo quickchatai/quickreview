@@ -1049,6 +1049,22 @@ export class App {
     this.repaint();
   }
 
+  /** A quick-message that definitively did not land (refused, failed, no
+   * sender) is the session's draft again, as the viewer's input line gives
+   * its own back: into the box if it is open for that session and empty, or
+   * kept for the box's next opening. Never over a draft typed or kept since,
+   * and never once the board has moved off the PR — navigation drops a
+   * draft, and the text belonged to the PR it was typed for. */
+  private giveBackMessage(session: string, text: string): void {
+    const box = this.view.inputBox;
+    if (box && !this.inputSubmit && this.msgSession === session) {
+      if (box.text === "") box.text = text;
+    } else if (this.msgDraft === undefined && this.selectedSession() === session) {
+      this.msgDraft = { session, text };
+    } else return;
+    this.repaint();
+  }
+
   /** Generic one-line input over the same box UI. Esc cancels (no draft). */
   promptInput(target: string, initial: string, onSubmit: (text: string) => void): void {
     this.inputSubmit = onSubmit;
@@ -1091,8 +1107,20 @@ export class App {
         }
         this.msgDraft = undefined;
         if (text.length > 0 && session) {
-          if (this.hooks.sendMessage) void this.hooks.sendMessage(session, text, this);
-          else this.notice(`✖ msg ${session} undelivered (sender not wired)`);
+          // ⏎ emptied the box at once; a message that definitively did not
+          // land comes back to retry. One that may have landed (queued,
+          // unconfirmed) does not: a retry could deliver it twice.
+          if (this.hooks.sendMessage)
+            void Promise.resolve(this.hooks.sendMessage(session, text, this)).then(
+              (outcome) => {
+                if (outcome?.state === "undelivered") this.giveBackMessage(session, text);
+              },
+              () => {},
+            );
+          else {
+            this.notice(`✖ msg ${session} undelivered (sender not wired)`);
+            this.giveBackMessage(session, text);
+          }
         }
         break;
       }

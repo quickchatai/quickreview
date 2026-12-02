@@ -183,6 +183,82 @@ describe("quick-message input box", () => {
     await running;
   });
 
+  // ⏎ empties the box at once. A message that definitively did not land
+  // (refused, failed, no sender) comes back to retry — as the viewer's input
+  // line gives its own back — while one that may have landed (queued,
+  // unconfirmed) does not: a retry could deliver it twice. MUTATION: drop the
+  // give-back in App.handleMessageBoxKey's ⏎ — the refused text is gone, red.
+  it.each([
+    ["refused", true],
+    ["queued", false],
+    ["handled", false],
+  ] as const)("a %s message comes back to its box: %s", async (state, back) => {
+    const streams = fakeStreams();
+    const app = new App(TUI_DEFAULTS, async () => fail(), streams.out, streams.input);
+    installMessageHooks(app, recordingControl(state).control);
+    app.view.snapshot = twoPrs([7]);
+    const running = app.run();
+    streams.type("m");
+    streams.type("look at the lock again");
+    streams.type("\r");
+    await settle();
+    expect(app.view.inputBox).toBeUndefined();
+    streams.type("m");
+    expect(app.view.inputBox?.text).toBe(back ? "look at the lock again" : "");
+    if (back) expect(app.view.noticeLine).toContain("refused");
+    streams.type(Buffer.from("\x1b"));
+    app.quit();
+    await running;
+  });
+
+  it("a refusal never overwrites a draft typed since, and goes nowhere once the board moved on", async () => {
+    const streams = fakeStreams();
+    const app = new App(TUI_DEFAULTS, async () => fail(), streams.out, streams.input);
+    let answer: (o: { state: "refused"; label: string }) => void = () => {};
+    installMessageHooks(app, { send: () => new Promise((r) => (answer = r)) });
+    app.view.snapshot = twoPrs([7, 8]);
+    const running = app.run();
+    // A new draft typed in the reopened box while the first is out: kept.
+    streams.type("m");
+    streams.type("first");
+    streams.type("\r");
+    streams.type("m");
+    streams.type("second");
+    answer({ state: "refused", label: "✖ message #7 refused (x)" });
+    await settle();
+    expect(app.view.inputBox?.text).toBe("second");
+    streams.type(Buffer.from("\x1b")); // kept as #7's draft
+    streams.type("j"); // board navigation drops it
+    streams.type("k");
+    // The board moved on before the refusal: the text belonged to #7.
+    streams.type("m");
+    streams.type("third");
+    streams.type("\r");
+    streams.type("j");
+    answer({ state: "refused", label: "✖ message #7 refused (x)" });
+    await settle();
+    streams.type("m");
+    expect(app.view.inputBox?.target).toBe("#8 (a message to its session)");
+    expect(app.view.inputBox?.text).toBe("");
+    streams.type(Buffer.from("\x1b"));
+    app.quit();
+    await running;
+  });
+
+  it("with no sender wired the message stays in the box's draft", () => {
+    const streams = fakeStreams();
+    const app = new App(TUI_DEFAULTS, async () => fail(), streams.out, streams.input);
+    const key = (s: string): void =>
+      (app as unknown as { handleInput(b: Buffer): void }).handleInput(Buffer.from(s));
+    app.view.snapshot = twoPrs([7]);
+    app.openMessageBox("pr-7");
+    key("nobody hears this");
+    key("\r");
+    expect(app.view.noticeLine).toContain("sender not wired");
+    app.openMessageBox("pr-7");
+    expect(app.view.inputBox?.text).toBe("nobody hears this");
+  });
+
   it("Esc cancels and preserves the draft until board navigation", async () => {
     const streams = fakeStreams();
     const app = new App(TUI_DEFAULTS, async () => fail(), streams.out, streams.input);
