@@ -1,7 +1,7 @@
 import { renderMigrationCollisionComment } from "@quickchatai/pi-quickreview/src/migrations.js";
 import { ESCALATION_TAG } from "../src/escalation.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cmdCompare } from "../src/cliops.js";
@@ -282,4 +282,41 @@ it.each([
   const report = readFileSync(join(fixture.root, "reports/501-compare.md"), "utf8");
   expect(report).toContain(`| \`a.ts\` | 2 | ${want === "ok" ? "ok" : `**${want}**`} |`);
   expect(code).toBe(want === "ok" ? 0 : 1);
+});
+
+// A package-manager install's tree is read-only under a root-owned prefix and
+// replaced by an update: `qcr compare` reads the dry-run records and writes
+// its reports where the other operator verbs keep their state (the state
+// home), as `qcr regression` does — never inside the package.
+// MUTATION: put `outDir: join(root, "reports")` back in cmdCompare — this fails.
+it("in a package-manager install, reads and writes under the state home, never the package", async () => {
+  fixture.root = mkdtempSync(join(tmpdir(), "qcr-compare-installed-"));
+  const pkg = join(fixture.root, "prefix", "lib", "node_modules", "@quickchatai", "quickreview");
+  const home = join(fixture.root, "state-home");
+  mkdirSync(pkg, { recursive: true });
+  vi.stubEnv("QCR_STATE_HOME", home);
+  vi.spyOn(console, "log").mockImplementation(() => {});
+  const installRoot = fixture.root;
+  fixture.root = pkg;
+  try {
+    mkdirSync(join(home, "dryrun"), { recursive: true });
+    writeFileSync(
+      join(home, "dryrun", "review.json"),
+      JSON.stringify({
+        kind: "create_review",
+        method: "POST",
+        path: "/repos/test/repo/pulls/501/reviews",
+        pr: 501,
+        body: { event: "APPROVE", body: "Looks good from the state home", comments: [] },
+      }),
+    );
+    expect(await cmdCompare([501])).toBe(0);
+    expect(readFileSync(join(home, "reports", "501-compare.md"), "utf8")).toContain(
+      "Looks good from the state home",
+    );
+    expect(existsSync(join(pkg, "reports"))).toBe(false);
+  } finally {
+    vi.unstubAllEnvs();
+    fixture.root = installRoot;
+  }
 });

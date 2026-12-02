@@ -71,7 +71,7 @@ import { buildPassPlan } from "./dispatch.js";
 import { ecosystemFor, type Ecosystem } from "@quickchatai/pi-quickreview/src/ecosystem.js";
 import type { HeuristicsExtension } from "@quickchatai/pi-quickreview/src/heuristics.js";
 import { homeProfileLookup } from "./install.js";
-import { detectInstall } from "./installkind.js";
+import { operatorReportsDir } from "./homes.js";
 import { findCiLinters, type CiLinter } from "@quickchatai/pi-quickreview/src/lintconfig.js";
 import {
   loadProfileEcosystem,
@@ -754,18 +754,20 @@ export interface RegressionCliDeps {
   run?: typeof runRegression;
 }
 
-/** Where `qcr regression` writes its report when `--out` names no file: a
- * checkout's reports/, beside the code. The release image's app root and an
- * installed package are read-only at run time, so those write under the
- * operator state dir (`stateDir`), the image's on its state volume. */
+/** Where `qcr regression` writes its report when `--out` names no file: the
+ * operator reports dir (src/homes.ts `operatorReportsDir`), a checkout's
+ * reports/ or the operator state dir's (`stateDir`) for the read-only image
+ * and an installed package. */
 export function regressionReportPath(
   root: string,
   stateDir: string,
   ranAt: string,
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): string {
-  const dir = detectInstall(root, env).kind === "checkout" ? root : stateDir;
-  return join(dir, "reports", `regression-${ranAt.replace(/[:.]/g, "-")}.md`);
+  return join(
+    operatorReportsDir(root, env, stateDir),
+    `regression-${ranAt.replace(/[:.]/g, "-")}.md`,
+  );
 }
 
 /**

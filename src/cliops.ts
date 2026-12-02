@@ -28,6 +28,7 @@ import { isBotAuthor } from "./statemachine.js";
 import { StateStore } from "./state.js";
 import { stubSessionHooks } from "./stubs.js";
 import type { RoundOrder } from "@quickchatai/pi-quickreview/src/types.js";
+import { operatorReportsDir, operatorStateDir } from "./homes.js";
 import { createWorkerLiveness } from "./workerliveness.js";
 import { applyInterpretation, interpretEvent } from "./webhook.js";
 import { buildParts, type ProductionParts } from "./wire.js";
@@ -376,7 +377,10 @@ export async function cmdCompare(prs: number[], parts?: ProductionParts): Promis
   const root = sandboxRoot();
   const cfg = loadConfig();
   const p = parts ?? buildParts(root, cfg);
-  const dryrunDir = join(root, "state", "dryrun");
+  // The operator verbs' state dir and reports dir (src/homes.ts): `<root>/state`
+  // and `<root>/reports` in a checkout, never the tree of an installed package.
+  const stateDir = operatorStateDir(root);
+  const dryrunDir = join(stateDir, "dryrun");
   const deps: CompareDeps = {
     // Locally the pi session can't execute a round; the harness collects
     // whatever dry-run records prior rounds produced. On the VM, trigger the
@@ -405,7 +409,7 @@ export async function cmdCompare(prs: number[], parts?: ProductionParts): Promis
     readLedger: (pr) => {
       for (const candidate of [
         join(root, "archive", `pr-${pr}`, "ledger.md"),
-        join(root, "state", "ledgers", `pr-${pr}.md`),
+        join(stateDir, "ledgers", `pr-${pr}.md`),
       ]) {
         if (existsSync(candidate)) return readFileSync(candidate, "utf8");
       }
@@ -417,7 +421,7 @@ export async function cmdCompare(prs: number[], parts?: ProductionParts): Promis
     // own gate would be a fabricated attestation about someone else's run.
     // The reports say the dry-run claim is UNVERIFIED, which is the truth.
     // observeDryRun: …
-    outDir: join(root, "reports"),
+    outDir: operatorReportsDir(root, process.env, stateDir),
   };
   const run = await runCompare(prs, deps);
   return run.exitCode;
