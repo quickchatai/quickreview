@@ -21,6 +21,7 @@ import type { TuiConfig } from "../config.js";
 import type { LiveEvent } from "@quickchatai/pi-quickreview/src/live/events.js";
 import { parseLiveLines } from "@quickchatai/pi-quickreview/src/live/events.js";
 import { newRenderState, renderLiveEvent, type RenderState } from "../livecli.js";
+import { RoundProgressProjection } from "@quickchatai/pi-quickreview/src/live/projection.js";
 import { lensForAgent } from "@quickchatai/pi-quickreview/src/round-progress.js";
 import type { PiPaneView } from "./pipane.js";
 import { charWidth, displayWidth, sanitizeText } from "./paint.js";
@@ -125,7 +126,15 @@ class LogState {
   private rows: Row[] = [];
   /** The last row is a streamed line still being appended to. */
   private open = false;
+  /** The last streamed delta ended in a CR: an LF that opens the next one is
+   * that CRLF's second half, not a line of its own. */
+  private cr = false;
   private readonly render: RenderState = newRenderState();
+  /** A main log's round-progress, projected exactly as the worker publishes
+   * the snapshot the board's progress panel paints (its identity is not read
+   * here), so a panel row names the same execution here as there. Dropped if
+   * it ever throws: then no row picks a run, rather than a wrong one. */
+  private progress: RoundProgressProjection | undefined;
   /** Bumped on every change, so a wrapped copy knows it is out of date. */
   private version = 0;
   private cache: { cols: number; version: number; lines: string[] } | undefined;
@@ -140,29 +149,42 @@ class LogState {
   /** No more will be appended: a round that a later one has replaced. */
   final = false;
 
-  /** Rows the last `ingest` dropped to stay within MAX_ROWS, oldest first. */
-  dropped: Row[] = [];
+  constructor(main: boolean) {
+    this.progress = main ? new RoundProgressProjection({ pr: 0, session: "" }) : undefined;
+  }
 
-  ingest(events: readonly LiveEvent[]): void {
-    this.dropped = [];
+  /** Take `events` in. Returns the rows dropped to stay within MAX_ROWS, oldest
+   * first, for the caller to count: the log keeps none of them. */
+  ingest(events: readonly LiveEvent[]): Row[] {
+    let dropped: Row[] = [];
     for (const e of events) {
       if (e.seq <= this.lastSeq) continue; // a re-read of what was seen
       this.lastSeq = e.seq;
       this.one(e);
     }
     if (events.length > 0) {
-      if (this.rows.length > MAX_ROWS)
-        this.dropped = this.rows.splice(0, this.rows.length - MAX_ROWS);
+      if (this.rows.length > MAX_ROWS) dropped = this.rows.splice(0, this.rows.length - MAX_ROWS);
       this.version++;
     }
+    return dropped;
   }
 
+  /** A row is one painted line: a line break in foreign text (a CR, a CRLF)
+   * starts another, and a trailing one opens no empty row. */
   private push(text: string, tone: Tone): void {
-    this.rows.push({ t: sanitizeText(text), tone });
+    const lines = sanitizeText(text).split("\n");
+    if (lines.length > 1 && lines.at(-1) === "") lines.pop();
+    for (const t of lines) this.rows.push({ t, tone });
     this.open = false;
   }
 
   private one(e: LiveEvent): void {
+    try {
+      this.progress?.apply(e);
+    } catch {
+      this.progress = undefined;
+    }
+    if (e.type !== "message_delta") this.cr = false;
     if (e.type === "agent_start") this.running = true;
     else if (e.type === "agent_settled") this.running = false;
     else if (e.type === "tool_update" || e.type === "tool_end") {
@@ -179,16 +201,20 @@ class LogState {
       // Streamed text joins the line it continues; a thinking delta is not shown.
       if (!e.text) return;
       this.render.streamed = true;
-      const parts = e.text.split("\n");
+      const raw = this.cr && e.text.startsWith("\n") ? e.text.slice(1) : e.text;
+      this.cr = raw.endsWith("\r");
+      // A CR or a CRLF breaks the line as an LF does (sanitizeText folds both).
+      const text = sanitizeText(raw);
+      if (text === "") return;
+      const parts = text.split("\n");
       parts.forEach((part, i) => {
         // A delta that ends in a newline leaves no empty row behind it.
         if (i > 0 && i === parts.length - 1 && part === "") return;
-        const text = sanitizeText(part);
         if (i === 0 && this.open && this.rows.length > 0)
-          this.rows[this.rows.length - 1]!.t += text;
-        else this.rows.push({ t: `    ${text}`, tone: "text" });
+          this.rows[this.rows.length - 1]!.t += part;
+        else this.rows.push({ t: `    ${part}`, tone: "text" });
       });
-      this.open = !e.text.endsWith("\n");
+      this.open = !text.endsWith("\n");
       return;
     }
     for (const line of renderLiveEvent(e, this.render)) {
@@ -213,6 +239,17 @@ class LogState {
 
   get empty(): boolean {
     return this.rows.length === 0;
+  }
+
+  /** The run of the `nth` execution of `lens` in the round-progress snapshot
+   * of this (main) log: the run a panel row with that lens and `nth` stands
+   * for. Undefined while no line has named that execution's run — never a
+   * sibling's run in its place. */
+  runOf(lens: string, nth: number): string | undefined {
+    const execution = (this.progress?.snapshot?.agents ?? []).filter(
+      (a) => lensForAgent(a.agent) === lens,
+    )[nth]?.execution_id;
+    return execution !== undefined ? this.progress?.runOf(execution) : undefined;
   }
 }
 
@@ -304,14 +341,32 @@ export class TranscriptViewer {
     return main?.lensRuns.find((l) => l.id === id)?.agent ?? id;
   }
 
+  private mainOf(s: PrView): LogState | undefined {
+    const round = this.roundOf(s);
+    return round !== undefined ? s.logs.get(this.logKey(round, "main.jsonl")) : undefined;
+  }
+
+  /** The lens the pane shows: the one picked, once the round has its log;
+   * undefined is the main session. */
+  private shownLens(s: PrView): string | undefined {
+    return s.lens !== undefined && this.lensIds(s, this.mainOf(s)).includes(s.lens)
+      ? s.lens
+      : undefined;
+  }
+
+  /** How far above the tail the pane can park over `total` wrapped rows: the
+   * top of the log is the limit, with the window still full. */
+  private room(total: number): number {
+    return Math.max(0, total - Math.max(1, this.size?.rows ?? 1));
+  }
+
   /** What the board paints for `pr` right now (never throws, never waits). */
   view(pr: number | undefined): PiPaneView | undefined {
     if (pr === undefined) return undefined;
     const s = this.state(pr);
     const round = this.roundOf(s);
-    const main = round !== undefined ? s.logs.get(this.logKey(round, "main.jsonl")) : undefined;
-    const lens =
-      s.lens !== undefined && this.lensIds(s, main).includes(s.lens) ? s.lens : undefined;
+    const main = this.mainOf(s);
+    const lens = this.shownLens(s);
     const shown =
       round !== undefined
         ? s.logs.get(this.logKey(round, lens !== undefined ? `lens-${lens}.jsonl` : "main.jsonl"))
@@ -327,7 +382,7 @@ export class TranscriptViewer {
       missing: false,
       // A failed refresh over rows already cached: the rows are older than the box.
       stale: s.error !== undefined && shown !== undefined && !shown.empty,
-      offset: Math.min(s.offset, Math.max(0, lines.length - 1)),
+      offset: Math.min(s.offset, this.room(lines.length)),
       viewer: {
         round,
         rounds: s.rounds.length,
@@ -336,7 +391,9 @@ export class TranscriptViewer {
         stream: lens !== undefined ? this.labelOf(lens, main) : "main",
         streamIndex: streamAt + 1,
         streams: streams.length,
-        live: shown?.running,
+        // A round a later one replaced runs nothing: a turn its log never
+        // settled was cut off, which is neither running nor settled.
+        live: shown?.final && shown.running === true ? undefined : shown?.running,
       },
     };
   }
@@ -358,16 +415,16 @@ export class TranscriptViewer {
 
   // ---- scrollback -----------------------------------------------------------------
 
+  /** Where the pane is parked, as it paints. */
   offsetFor(pr: number | undefined): number {
-    return pr === undefined ? 0 : (this.prs.get(pr)?.offset ?? 0);
+    return pr === undefined || !this.prs.has(pr) ? 0 : (this.view(pr)?.offset ?? 0);
   }
 
   /** Park the pane `n` rows above the tail; the top of the log is the limit. */
   setOffset(pr: number, n: number): number {
     const s = this.state(pr);
     const total = this.view(pr)?.lines.length ?? 0;
-    const room = Math.max(0, total - Math.max(1, this.size?.rows ?? 1));
-    s.offset = Math.min(Math.max(0, Math.floor(n)), room);
+    s.offset = Math.min(Math.max(0, Math.floor(n)), this.room(total));
     return s.offset;
   }
 
@@ -387,32 +444,31 @@ export class TranscriptViewer {
   /** `[` (dir -1) and `]` (dir 1): the previous or next stream of the shown round. */
   stepStream(pr: number, dir: 1 | -1): void {
     const s = this.state(pr);
-    const round = this.roundOf(s);
-    const main = round !== undefined ? s.logs.get(this.logKey(round, "main.jsonl")) : undefined;
-    const streams = [undefined, ...this.lensIds(s, main)];
-    const at = Math.max(0, streams.indexOf(s.lens));
-    const next = Math.min(Math.max(at + dir, 0), streams.length - 1);
-    this.pickStream(s, streams[next]);
+    const streams = [undefined, ...this.lensIds(s, this.mainOf(s))];
+    const at = streams.indexOf(this.shownLens(s));
+    this.pickStream(s, streams[Math.min(Math.max(at + dir, 0), streams.length - 1)]);
   }
 
-  /** The lens a progress row stands for: the `nth` run of `lens` the main log
-   * of `round` named. False when the viewer shows another round, or the main
-   * log has not named that run yet — never another run of the lens, or the
-   * same lens of another round, in its place. */
+  /** The lens a progress row stands for: the run of the `nth` execution of
+   * `lens` in the round-progress of `round`'s main log — the panel's own
+   * numbering. False when the viewer shows another round, or no line has named
+   * that execution's run yet — never another run of the lens, or the same lens
+   * of another round, in its place. */
   selectLens(pr: number, round: number, lens: string, nth: number): boolean {
     const s = this.state(pr);
     if (this.roundOf(s) !== round) return false;
-    const main = s.logs.get(this.logKey(round, "main.jsonl"));
-    const runs = (main?.lensRuns ?? []).filter((l) => lensForAgent(l.agent) === lens);
-    const run = runs[nth];
-    if (!run) return false;
-    this.pickStream(s, run.id);
+    const run = s.logs.get(this.logKey(round, "main.jsonl"))?.runOf(lens, nth);
+    if (run === undefined) return false;
+    this.pickStream(s, run);
     return true;
   }
 
+  /** Show `lens` (undefined: the main session). A different stream starts at
+   * its tail; the stream already shown keeps where the pane is parked. */
   private pickStream(s: PrView, lens: string | undefined): void {
+    if (lens === this.shownLens(s)) return;
     s.lens = lens;
-    s.offset = 0; // a different stream starts at its tail
+    s.offset = 0;
   }
 
   /** `<` (dir -1) and `>` (dir 1): an earlier or later round. The newest round
@@ -520,7 +576,7 @@ export class TranscriptViewer {
     const k = this.logKey(round, file);
     let log = s.logs.get(k);
     if (!log) {
-      log = new LogState();
+      log = new LogState(file === "main.jsonl");
       s.logs.set(k, log);
       // Bounded: drop the oldest logs, keeping this one and its round's main log.
       const keep = this.logKey(round, "main.jsonl");
@@ -550,18 +606,21 @@ export class TranscriptViewer {
     const cols = Math.max(8, this.size?.cols ?? 80);
     const before = s.offset > 0 ? log.wrapped(cols).length : 0;
     log.offset += consumed;
-    log.ingest(events);
-    // Rows dropped at the cap leave the log's top, so they count as well.
-    const gone = log.dropped.reduce((n, r) => n + wrapRow(r.t, cols).length, 0);
-    if (s.offset > 0 && this.isShown(s, round, file))
+    const dropped = log.ingest(events);
+    if (s.offset > 0 && this.isShown(s, round, file)) {
+      // Rows dropped at the cap leave the log's top, so they count as well. A
+      // window parked above what is left paints at the top, full (`view`).
+      const gone = dropped.reduce((n, r) => n + wrapRow(r.t, cols).length, 0);
       s.offset += log.wrapped(cols).length - before + gone;
+    }
     log.final = s.rounds.length > 0 && round < s.rounds[s.rounds.length - 1]!;
   }
 
   private isShown(s: PrView, round: number, file: string): boolean {
+    const lens = this.shownLens(s);
     return (
       this.roundOf(s) === round &&
-      file === (s.lens !== undefined ? `lens-${s.lens}.jsonl` : "main.jsonl")
+      file === (lens !== undefined ? `lens-${lens}.jsonl` : "main.jsonl")
     );
   }
 

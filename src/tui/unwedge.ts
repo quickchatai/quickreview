@@ -11,10 +11,13 @@
 // (`operatorCommandDirFor`) and then reads the result the daemon writes back.
 // It does not touch GitHub, does not go near the MutationGate, and cannot
 // invent a command: the payload is built here from a fixed shape, and
-// `src/commands.ts` re-validates it against the same strict schema and the
-// same tier gate every other writer faces. In particular it inherits the
-// `local`-dir BELT — a command dropped while a non-owner Slack turn is live
-// is refused — so the TUI cannot be used to slip past the tier table.
+// `src/commands.ts` re-validates it against the same strict schema every
+// other writer faces. The `local`-dir Slack BELT (a session's command filed
+// while a non-owner Slack turn is being served is refused) does not apply to
+// it: a SEALED operator file is the human at the terminal, never a Slack
+// turn's, so it runs whatever turn is live. A file whose seal does not hold is
+// served as a session's, and the belt applies to it as to any other
+// (`CommandWatcher.handleFile`; tests/levers.test.ts pins both).
 //
 // Two commands, both already in the whitelist:
 //   `rerun-round`     — cancel the running round and re-queue (the default).
