@@ -412,6 +412,30 @@ describe("trivial-delta classifier", () => {
     }
   });
 
+  // A bump moves the release from one value to another. A version removed,
+  // or added where there was none, changes what the package is (npm refuses
+  // to publish a package.json with no version) and is not routine.
+  // MUTATION: drop the per-block removed/added count check from versionOnly — this fails.
+  it("keeps a release version removed or added significant", () => {
+    const cases: Array<[string, string]> = [
+      ["package.json", '@@ -1,4 +1,3 @@\n {\n   "name": "x",\n-  "version": "1.2.3",'],
+      ["package.json", '@@ -1,3 +1,4 @@\n {\n   "name": "x",\n+  "version": "1.2.3",'],
+      ["pyproject.toml", '@@\n [project]\n name = "x"\n-version = "0.4.1"'],
+      ["Cargo.toml", "@@\n [package]\n name = 'x'\n+version = '0.4.1'"],
+      // One version moved, another removed in the same block.
+      [
+        "pyproject.toml",
+        '@@\n [project]\n-version = "0.4.1"\n-version = "0.4.1"\n+version = "0.4.2"',
+      ],
+      ["VERSION", "@@ -1 +0,0 @@\n-1.2.3"],
+      ["nested/version.txt", "@@ -0,0 +1 @@\n+1.2.3"],
+    ];
+    for (const [filename, patch] of cases) {
+      const d = classifyDelta([file({ filename, patch })]);
+      expect(d.class, `${filename}: ${patch}`).toBe("significant");
+    }
+  });
+
   // A package.json `version` key is the release only at the top level; the
   // hunk proves that only when it starts at the file's first line.
   it("keeps a package.json version key not proven top-level significant", () => {

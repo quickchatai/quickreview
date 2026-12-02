@@ -562,15 +562,26 @@ function jsonDepthDelta(text: string): number {
   return delta;
 }
 
+/** Every change block replaces as many lines as it adds — a value moved, not
+ * a line removed or added. A release bump has that shape; a version removed,
+ * or added where there was none, does not. */
+function replacesLineForLine(patch: string): boolean {
+  return parseHunks(patch)
+    .flatMap(changeBlocks)
+    .every((b) => b.removed.length === b.added.length);
+}
+
 /** Every changed line is the release-version key itself — the release-bump
- * shape. The key must also be the package's own, proven from what the hunk
- * shows: in a TOML manifest it sits in a release table (`RELEASE_TABLES`) —
+ * shape: each change block replaces version lines with as many version lines
+ * (`replacesLineForLine`). The key must also be the package's own, proven
+ * from what the hunk shows: in a TOML manifest it sits in a release table (`RELEASE_TABLES`) —
  * `version = "2"` under `[dependencies.serde]` is a dependency requirement —
  * and in a JSON manifest it is a key of the top-level object, which the hunk
  * proves only when it starts at the file's first line (`"version"` under
  * `"config"` is configuration, not the release). A line whose place the patch
  * does not show is not proven to be the release. */
 export function versionOnly(patch: string, path?: string): boolean {
+  if (!replacesLineForLine(patch)) return false;
   if (path !== undefined && ["VERSION", "version.txt"].includes(baseName(path))) {
     const lines = parseHunks(patch).flatMap((h) => h.lines);
     const version = /^v?\d+(?:\.\d+)*(?:[-+][0-9A-Za-z.-]+)?$/;
