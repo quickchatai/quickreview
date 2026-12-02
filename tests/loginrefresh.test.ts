@@ -1757,6 +1757,46 @@ describe("one login per box: the home's re-login", () => {
     expect(readdirSync(r.dir).filter((n) => n.startsWith(PAUSE_FILE))).toEqual([]);
   });
 
+  // What `qcr login` says of the route after a login is read from the
+  // refresher's status, which says "paused" for as long as the login holds it.
+  // MUTATION: have `resumed` answer from the pause files alone (or without
+  // waiting for a look after the release) — it says yes while the status file
+  // still says paused, or while another login holds the refresher, and this
+  // fails.
+  it("a released hold answers whether the refresher has resumed and looked at the login since", async () => {
+    const r = await rig();
+    writeLogin(r.dir, { expires: Date.now() + 24 * HOUR });
+    const refresher = await start(r, { now: Date.now });
+    let t = 0;
+    const o = {
+      pollMs: 0,
+      sleep: async () => {
+        t += 500;
+        await refresher.tick();
+      },
+      now: () => t,
+      resumeWaitMs: 3_000,
+    };
+    const first = await holdRefresher(r.dir, o);
+    const second = await holdRefresher(r.dir, o);
+    if (!first.ok || !second.ok) throw new Error("not held");
+    // still held by this login: nothing it says has resumed
+    expect(await first.resumed()).toBe(false);
+    first.release();
+    // another login holds it on: the wait ends, and the answer is no
+    expect(await first.resumed()).toBe(false);
+    expect(readStatus(r.dir).paused).toBe(true);
+    second.release();
+    expect(await second.resumed()).toBe(true);
+    const st = readStatus(r.dir);
+    expect(st.paused).toBe(false);
+    // none ran: nothing to wait for
+    const none = await holdRefresher(join(r.dir, "elsewhere"), {
+      refresherRuns: async () => false,
+    });
+    expect(none.ok && (await none.resumed())).toBe(true);
+  });
+
   // MUTATION: implement npmVerbDeps' runInteractive with spawnSync — `qcr
   // login` holds the thread while pi is open, the hold's renewal never fires,
   // and this fails.

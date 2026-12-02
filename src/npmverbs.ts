@@ -10,7 +10,10 @@
 //                         re-login does (src/loginrefresh/handover.ts). Any
 //                         provider pi offers works, and after a login the
 //                         verb says which model reviews now run on, in the
-//                         line `qcr model` and a review's preview use.
+//                         line `qcr model` and a review's preview use, once
+//                         the refresher it paused has resumed. A named
+//                         provider succeeds only with that provider's login
+//                         in the store, and a pi stopped by a signal never.
 //   qcr pi [args]         the pinned pi with the qcr plugin preloaded
 //                         (`-e <the plugin package's dir>`) and the app's
 //                         own /selfimprove beside it (`-e` its shim,
@@ -265,10 +268,43 @@ export async function cmdLogin(args: readonly string[], deps: NpmVerbDeps): Prom
     return 1;
   }
   if (hold.held) deps.out("qcr login: auto-review's login refresher is paused while you log in.");
+  let end: LoginEnd;
   try {
-    return await runLogin(provider, pi, agentDir, deps);
+    end = await runLogin(provider, pi, agentDir, deps);
   } finally {
     hold.release();
+  }
+  if (end.login) await sayRoute(hold, deps);
+  return end.code;
+}
+
+/** How pi's login ended: the verb's exit code, and whether a login is there
+ * to say the route of. */
+interface LoginEnd {
+  code: number;
+  login: boolean;
+}
+
+/**
+ * Which model reviews run on now, said once the hold is released and the
+ * refresher has looked at the login again: while this login held it paused,
+ * its status file says it renews nothing, and the route would be judged as if
+ * no refresher kept the login. The login is made whatever this says, so a
+ * route that cannot be read (or a refresher that has not resumed) costs the
+ * verb nothing: `qcr model` says it.
+ */
+async function sayRoute(hold: { resumed(): Promise<boolean> }, deps: NpmVerbDeps): Promise<void> {
+  if (!deps.routeLines) return;
+  if (!(await hold.resumed())) {
+    deps.out(
+      "qcr login: auto-review's login refresher has not resumed yet; `qcr model` says which model reviews run on.",
+    );
+    return;
+  }
+  try {
+    for (const line of await deps.routeLines()) deps.out(line);
+  } catch {
+    // nothing to add
   }
 }
 
@@ -277,7 +313,8 @@ async function runLogin(
   pi: string,
   agentDir: string,
   deps: NpmVerbDeps,
-): Promise<number> {
+): Promise<LoginEnd> {
+  const failed: LoginEnd = { code: 1, login: false };
   const before = loggedInProviders(agentDir);
   let status: number | null;
   if (onPath("tmux", deps.env["PATH"])) {
@@ -289,7 +326,7 @@ async function runLogin(
       deps.err(
         err instanceof Error ? err.message.replace(/^scan login/, "qcr login") : String(err),
       );
-      return 1;
+      return failed;
     }
     deps.out(`qcr login: opening pi with /login (pi's agent dir ${agentDir}); quit pi when done.`);
     // Inside tmux already: the login session is a session of its own, not nested.
@@ -299,7 +336,7 @@ async function runLogin(
     const r = await deps.runInteractive(argv[0]!, argv.slice(1), { env });
     if (r.error) {
       deps.err(`qcr login: tmux could not start: ${r.error.message}`);
-      return 1;
+      return failed;
     }
     status = r.status;
   } else {
@@ -311,29 +348,40 @@ async function runLogin(
     const r = await deps.runInteractive(deps.execPath, [pi, "--no-approve"], {});
     if (r.error) {
       deps.err(`qcr login: pi could not start: ${r.error.message}`);
-      return 1;
+      return failed;
     }
     status = r.status;
   }
   const after = loggedInProviders(agentDir);
   const added = after.filter((p) => !before.includes(p));
+  // A pi stopped by a signal never quit: whatever the store holds, an
+  // earlier login's or one half made, is not this login's success.
+  if (status === null) {
+    deps.err(
+      added.length > 0
+        ? `qcr login: pi was stopped before it quit; it had saved a login for ${added.join(", ")} in ${agentDir}, which \`qcr model\` can check.`
+        : `qcr login: pi was stopped before it quit, and no new login was saved; run qcr login again to log in.`,
+    );
+    return failed;
+  }
   if (after.length === 0) {
     deps.err(`qcr login: pi holds no login in ${agentDir} yet; run qcr login again to log in.`);
-    return 1;
+    return failed;
+  }
+  // A named provider is the login asked for: another provider's credential in
+  // the store is not it. pi matches the name in any case (provider-matching).
+  if (provider !== undefined && !after.some((p) => p.toLowerCase() === provider.toLowerCase())) {
+    deps.err(
+      `qcr login: pi holds no ${provider} login in ${agentDir} (it holds ${after.join(", ")}); run qcr login ${provider} again to log in.`,
+    );
+    return failed;
   }
   deps.out(
     added.length > 0
       ? `qcr login: logged in to ${added.join(", ")} (pi's agent dir ${agentDir}).`
       : `qcr login: pi holds logins for ${after.join(", ")} (pi's agent dir ${agentDir}).`,
   );
-  // Which model reviews run on now. The login is made whatever this says, so
-  // a route that cannot be read costs the verb nothing: `qcr model` says it.
-  try {
-    for (const line of (await deps.routeLines?.()) ?? []) deps.out(line);
-  } catch {
-    // nothing to add
-  }
-  return status === 0 || status === null ? 0 : status;
+  return { code: status, login: true };
 }
 
 /** `qcr update`: the package manager that installed qcr updates it. A local
