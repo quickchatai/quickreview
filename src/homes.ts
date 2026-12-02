@@ -43,6 +43,7 @@ export {
   EXAMPLE_PROFILES,
   LEGACY_SECRETS_SPELLING,
   missingConfigMessage,
+  namedStateHome,
   PORTRAIT_DIR,
   PROFILES_DIR,
   SECRETS_SUBDIR,

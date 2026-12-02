@@ -15,6 +15,7 @@ import {
   newAgentFollowUp,
   sshIdentityLines,
   sshAgentUnavailable,
+  SSH_AGENT_EMPTY_LINE,
   sshConfigRows,
   SSH_HOST_KEY_FAILURE,
   SSH_DNS_FAILURE,
@@ -67,8 +68,10 @@ export interface ConnectionDiagnosis {
 export interface AgentProbe {
   /** An agent answered at all (SSH_AUTH_SOCK set and the socket live). */
   reachable: boolean;
-  /** One line per identity, exactly as `ssh-add -l` printed them. */
-  identities: string[];
+  /** One line per identity, exactly as `ssh-add -l` printed them; null when
+   * the agent answered and did not list them (it refused, or the listing
+   * failed): what it holds is then unknown, never "nothing". */
+  identities: string[] | null;
 }
 
 /** Everything `classifyConnection` is allowed to know. Collected by probes. */
@@ -169,9 +172,13 @@ function firstLine(text: string): string {
 
 /** Does the agent hold the key ssh would offer for this host? */
 export function agentHoldsIdentity(p: ConnectionProbes): "yes" | "no" | "unknown" {
-  if (!p.agent.reachable || p.agent.identities.length === 0) return "no";
+  if (!p.agent.reachable) return "no";
+  const listed = p.agent.identities;
+  // An agent that would not list its keys may hold this one or not.
+  if (listed === null) return "unknown";
+  if (listed.length === 0) return "no";
   if (p.identityFingerprint)
-    return p.agent.identities.some((l) => l.includes(p.identityFingerprint!)) ? "yes" : "no";
+    return listed.some((l) => l.includes(p.identityFingerprint!)) ? "yes" : "no";
   // No fingerprint to match on (no readable `.pub`): ssh-add prints the key's
   // path as the comment for most keys, so a name match is still evidence.
   // Anything else is UNKNOWN, never "yes" — reading an agent holding somebody
@@ -179,7 +186,7 @@ export function agentHoldsIdentity(p: ConnectionProbes): "yes" | "no" | "unknown
   // the operator a remedy that cannot work.
   if (p.identity) {
     const base = p.identity.split("/").pop() ?? p.identity;
-    if (p.agent.identities.some((l) => l.includes(base))) return "yes";
+    if (listed.some((l) => l.includes(base))) return "yes";
   }
   return "unknown";
 }
@@ -325,9 +332,11 @@ export function classifyConnection(p: ConnectionProbes): ConnectionDiagnosis {
 
 function agentCause(p: ConnectionProbes, holdsKey: "yes" | "no" | "unknown", lead: string): string {
   const key = p.identity ?? p.identityFiles[0];
-  const n = p.agent.identities.length;
   if (!p.agent.reachable)
     return `${lead}: no ssh agent is reachable (SSH_AUTH_SOCK is unset or the agent is not running)`;
+  if (p.agent.identities === null)
+    return `${lead}: the ssh agent answered but would not list its identities, so the TUI cannot tell whether ${key ?? "the right key"} is loaded`;
+  const n = p.agent.identities.length;
   if (n === 0)
     return `${lead}: the agent holds no identities${key ? ` — ${key} is not loaded` : ""}`;
   if (holdsKey === "no")
@@ -449,11 +458,15 @@ export function parseSshConfigDump(text: string): {
   };
 }
 
-/** `ssh-add -l` → the agent probe. Exit 1 = no identities, 2 = no agent. */
+/** `ssh-add -l` → the agent probe. Exit 0 = the list, 2 = no agent, 1 =
+ * ssh-add's empty-agent line, or else a list the agent answered and did not
+ * give (`error fetching identities: agent refused operation`): reachable,
+ * with its identities unknown. */
 export function parseAgentList(res: ProbeResult): AgentProbe {
   if (sshAgentUnavailable(res.status, res.stderr)) return { reachable: false, identities: [] };
-  const identities = sshIdentityLines(res.stdout);
-  return { reachable: true, identities };
+  const empty = res.stdout.split("\n").some((l) => SSH_AGENT_EMPTY_LINE.test(l.trim()));
+  if (res.status === 1 && !empty) return { reachable: true, identities: null };
+  return { reachable: true, identities: sshIdentityLines(res.stdout) };
 }
 
 export interface TriageDeps {

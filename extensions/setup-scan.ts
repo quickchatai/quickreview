@@ -45,7 +45,11 @@ import {
 } from "@quickchatai/pi-quickreview/extensions/pi-tool.js";
 import { sandboxRoot } from "../src/config.js";
 import { homeProfileLookup, stateHome } from "../src/install.js";
-import { scanCasesForEnv, scanProviders } from "@quickchatai/pi-quickreview/src/engine/auth.js";
+import {
+  routeOnLogin,
+  scanCasesForEnv,
+  scanProviders,
+} from "@quickchatai/pi-quickreview/src/engine/auth.js";
 import { piCaseRunner } from "../src/setup/caserunner.js";
 import type { CaseRunner, SetupEngine } from "../src/setup/engine.js";
 import type { FindingsStore } from "../src/setup/findings.js";
@@ -549,7 +553,7 @@ export function buildScan(
    * child runs on pi's own choice for its login. In the scan container it
    * also names the logins a case must outlive: its provider's, and those of
    * the tiers and lenses the config pins to a model of their own. */
-  route?: () => { spec: string; provider: string } | undefined,
+  route?: () => { spec: string; provider: string; credential?: { origin: string } } | undefined,
 ): {
   scan: ScanRunner;
   findings: FindingsStore;
@@ -592,6 +596,9 @@ export function buildScan(
         stop,
         undefined,
         providers,
+        // A route on an environment key needs no login file: the release
+        // wrapper's headless scan has none to copy, and its cases still run.
+        () => routeOnLogin(route?.()),
       ),
     closeFixedTickets: async () => (triage ? triage.closeFixed() : { closed: [], problems: [] }),
     lease,

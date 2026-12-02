@@ -671,6 +671,16 @@ export function scanProviders(
 }
 
 /**
+ * Does a scan's route lean on pi's login file? A route on a credential pi had
+ * stored does. One on an environment key, or on anything else pi found outside
+ * the login file, needs no login file at all. No route known (or one that
+ * does not say where its credential came from): it is taken to.
+ */
+export function routeOnLogin(route: { credential?: { origin: string } } | undefined): boolean {
+  return route?.credential === undefined || route.credential.origin === "stored";
+}
+
+/**
  * Copy the companion's login from `srcDir` into the scan's agent dir
  * `dstDir`, refresh-disabled. Throws `AuthExpiring` when there is none, or
  * when a token would expire inside `needMs`.
@@ -688,10 +698,14 @@ export function syncScanAuth(o: {
   providers?: readonly string[];
   /** Whose login it is, in its refusals: the companion's by default. */
   words?: AuthCopyWords;
+  /** The scan's route needs no login file (`routeOnLogin` false): with none
+   * at `srcDir` there is nothing to copy, and nothing is refused. */
+  optional?: boolean;
 }): { expiresAt: number | null } {
-  const { providers, words = SCAN_AUTH_WORDS, ...copy } = o;
-  if (providers === undefined) return copyPiAuth({ ...copy, words });
+  const { providers, optional, words = SCAN_AUTH_WORDS, ...copy } = o;
   const src = join(o.srcDir, "auth.json");
+  if (optional === true && !existsSync(src)) return { expiresAt: null };
+  if (providers === undefined) return copyPiAuth({ ...copy, words });
   if (!existsSync(src)) throw new AuthExpiring(words.missing(src), { code: "missing" });
   const judged = authCopyFrom(readOwnerAuth(src), providers);
   checkAuth(
@@ -724,6 +738,11 @@ export function scanAuthCases<S, O>(
     providers?: () => readonly string[] | undefined;
     /** Whose login it is, in its refusals (`syncScanAuth`). */
     words?: AuthCopyWords;
+    /** Does the scan's route lean on the login file (`routeOnLogin`), asked
+     * per case? False: a source with no login is no refusal (the route runs
+     * on an environment key), and the case starts with no copy. Omitted: it
+     * does. */
+    onLogin?: () => boolean;
   },
 ): CaseRunnerOf<S, O | CaseRefused> {
   return {
@@ -737,6 +756,7 @@ export function scanAuthCases<S, O>(
           ...(o.now ? { now: o.now } : {}),
           ...(providers !== undefined ? { providers } : {}),
           ...(o.words ? { words: o.words } : {}),
+          ...(o.onLogin?.() === false ? { optional: true } : {}),
         });
       } catch (err) {
         const reason = err instanceof Error ? err.message : String(err);
@@ -776,6 +796,8 @@ export function scanCasesForEnv<S, O>(
   homeDir?: string,
   /** The providers the scan's models are on (`scanAuthCases`). */
   providers?: () => readonly string[] | undefined,
+  /** Does the scan's route lean on the login file (`scanAuthCases`)? */
+  onLogin?: () => boolean,
 ): CaseRunnerOf<S, O | CaseRefused> {
   const srcDir = env[SCAN_AUTH_SRC_ENV]?.trim();
   if (!srcDir) return inner;
@@ -791,5 +813,6 @@ export function scanCasesForEnv<S, O>(
     onExpired,
     ...(providers ? { providers } : {}),
     words: scanAuthWordsFor(env),
+    ...(onLogin ? { onLogin } : {}),
   });
 }

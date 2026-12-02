@@ -589,6 +589,51 @@ describe("the SQLite hint", () => {
     expect(isSqliteUnavailable(new Error("no config at /x/config.toml"))).toBe(false);
   });
 
+  // The driver file's name is evidence only beside a failure to load it: a
+  // message that merely names it must not send a working install to reinstall.
+  // MUTATION: test `/better_sqlite3\.node/` on its own again in
+  // driverFailure — the first expectation fails.
+  it("a message that merely names the driver file is not the driver failing to load", () => {
+    const driver = "/x/node_modules/better-sqlite3/build/Release/better_sqlite3.node";
+    expect(isSqliteUnavailable(new Error(`EACCES: permission denied, copyfile '${driver}'`))).toBe(
+      false,
+    );
+    expect(
+      isSqliteUnavailable(new Error(`the review notes mention ${driver} in a diff hunk`)),
+    ).toBe(false);
+    // the loader's own failures over that file still are
+    expect(
+      isSqliteUnavailable(
+        Object.assign(new Error(`${driver}: invalid ELF header`), { code: "ERR_DLOPEN_FAILED" }),
+      ),
+    ).toBe(true);
+    expect(
+      isSqliteUnavailable(
+        new Error(`${driver}: cannot open shared object file: No such file or directory`),
+      ),
+    ).toBe(true);
+    expect(
+      isSqliteUnavailable(
+        new Error(
+          `The module '${driver}' was compiled against a different Node.js version using NODE_MODULE_VERSION 115. This version of Node.js requires NODE_MODULE_VERSION 141.`,
+        ),
+      ),
+    ).toBe(true);
+    expect(isSqliteUnavailable(new Error(`Cannot find module '${driver}'`))).toBe(true);
+  });
+
+  // Another package's native module built for another Node is not this driver.
+  // MUTATION: test `/sqlite/i` again beside NODE_MODULE_VERSION — this fails.
+  it("another SQLite package's NODE_MODULE_VERSION failure is not better-sqlite3's", () => {
+    expect(
+      isSqliteUnavailable(
+        new Error(
+          "The module '/x/node_modules/sqlite3/build/Release/node_sqlite3.node' was compiled against a different Node.js version using NODE_MODULE_VERSION 115.",
+        ),
+      ),
+    ).toBe(false);
+  });
+
   it("names the verbs that still work", () => {
     const h = sqliteHint("status", new Error("Could not locate the bindings file"));
     expect(h).toMatch(/^qcr status: this needs the state database/);

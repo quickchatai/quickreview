@@ -76,7 +76,7 @@ import {
 import { PiAuthWatch, credentialRefusedText } from "@quickchatai/pi-quickreview/src/authwatch.js";
 import { SessionCommandSupervisor } from "./session-command-supervisor.js";
 import { readRoundProgress } from "./requiredpasses.js";
-import { SingleFlight } from "./singleflight.js";
+import { SingleFlight, type FlightPass } from "./singleflight.js";
 import { yieldToLoop } from "@quickchatai/pi-quickreview/src/yieldloop.js";
 import { stubSessionHooks } from "./stubs.js";
 import type { SessionHooks } from "@quickchatai/pi-quickreview/src/types.js";
@@ -982,8 +982,10 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
     void reconcile();
   };
   /** The guarded part of a pass; true when it completed (the follow-ups run
-   * only then). */
-  const reconcilePass = async (): Promise<boolean> => {
+   * only then). A pass abandoned as overdue that settles later keeps none of
+   * its observations (the poll record, the open-PR list): a newer pass may
+   * already have kept its own, and an older one never overwrites them. */
+  const reconcilePass = async (pass: FlightPass): Promise<boolean> => {
     const bootFirstPass = !firstReconcileSeen;
     firstReconcileSeen = true;
     let completed = false;
@@ -1017,13 +1019,15 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
         thrown = err;
         throw err;
       });
-      lastPoll = {
-        at: report.ran_at,
-        ok: report.errors.length === 0,
-        ...(report.errors[0] !== undefined ? { error: report.errors[0] } : {}),
-      };
-      // The board's "review a PR" list: kept from the last pass that listed.
-      if (report.open_list) openPrs = { listed_at: report.ran_at, prs: report.open_list };
+      if (pass.current()) {
+        lastPoll = {
+          at: report.ran_at,
+          ok: report.errors.length === 0,
+          ...(report.errors[0] !== undefined ? { error: report.errors[0] } : {}),
+        };
+        // The board's "review a PR" list: kept from the last pass that listed.
+        if (report.open_list) openPrs = { listed_at: report.ran_at, prs: report.open_list };
+      }
       log(
         `reconcile: open=${report.open_prs} triggered=${report.triggered.length} ` +
           `closed=${report.closed.length} captured=${report.captured_comments} ` +
@@ -1067,7 +1071,7 @@ export function createDaemon(deps: DaemonDeps = {}): Daemon {
       }
       completed = true;
     });
-    if (thrown !== undefined)
+    if (thrown !== undefined && pass.current())
       lastPoll = {
         at: (deps.now ? deps.now() : new Date()).toISOString(),
         ok: false,

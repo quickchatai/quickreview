@@ -26,6 +26,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   COMPANION_DEFAULTS,
+  loadConfig,
   parseConfig,
   SCAN_IMAGE_DEFAULT,
   resolveCompanionPaths,
@@ -61,6 +62,7 @@ import {
   loginInPi,
   scanLoginRoute,
   scanMounts,
+  scanConfigSource,
   scanRunArgv,
   writeStartedFile,
   type DoctorRoute,
@@ -74,6 +76,7 @@ import {
   SCAN_COMPANION_LOGIN_ENV,
   scanProviders,
 } from "@quickchatai/pi-quickreview/src/engine/auth.js";
+import { HOST_CHECKOUT_ENV, scanOwnConfig } from "../src/scanenv.js";
 import {
   SCAN_ROUTE_SCRIPT,
   checkoutOf,
@@ -1211,14 +1214,62 @@ describe("the sandboxed launch", () => {
       ok: false,
       errors: [expect.stringMatching(/^no reviewed repo is set/)],
     });
-    const noConfig = setup([], { configSource: () => undefined });
+    const noConfig = setup([], {
+      configSource: () => ({ error: "no config at /x/config.toml (named by QCR_CONFIG)" }),
+    });
     expect(await noConfig.detach(["start", "--key", "K"])).toEqual({
       ok: false,
-      errors: [
-        "no live config to hand the scan container — `qcr install where` shows where it is looked for",
-      ],
+      errors: ["no config at /x/config.toml (named by QCR_CONFIG)"],
     });
     expect(noConfig.calls).toEqual([]);
+  });
+
+  // An install with no config of its own scans on the shipped defaults: the
+  // preview prices that, so the start runs it too. The container is handed no
+  // config (a stale copy is cleared), and reads its own image's shipped
+  // defaults, exactly as the host's scan reads them.
+  // MUTATION: refuse a null configSource in dockerDetach again ("no live
+  // config to hand the scan container") — this fails.
+  it("with no config of the install's own, starts on the shipped defaults, handing the container none", async () => {
+    const mirror = join(dir, ".local/state/qcr-operator/default/scan-config");
+    mkdirSync(mirror, { recursive: true });
+    writeFileSync(join(mirror, "config.toml"), "# a stale copy\n");
+    const { home, calls, detach } = setup(
+      [
+        stamped("s1"),
+        (a) => {
+          if (!isDriverRun(a)) return undefined;
+          const inside = a.find((x) => x.startsWith(`${STARTED_FILE_ENV}=`))!.split("=")[1]!;
+          writeStartedFile(join(home, inside.slice("/qcr-state/".length)), {
+            ok: true,
+            run: RUN as never,
+            log: "/qcr-state/scan/driver.log",
+          });
+          return OK;
+        },
+      ],
+      { configSource: () => null },
+    );
+    expect(await detach(["start", "--key", "K"])).toMatchObject({ ok: true, run: RUN });
+    const run = calls.find(isDriverRun)!;
+    expect(run.filter((x) => x.startsWith("QCR_CONFIG="))).toEqual([]);
+    expect(existsSync(join(mirror, "config.toml"))).toBe(false);
+  });
+
+  // The host side of the same rule: the config a scan container is handed is
+  // the one the host's scan reads (oneShotConfigFile).
+  // MUTATION: answer `existsSync(located) ? located : undefined` again in
+  // scanConfigSource — the zero-config case is no longer null and this fails.
+  it("scanConfigSource: the install's own file, null for the shipped defaults, or why there is none", () => {
+    const configHome = join(dir, "cfg");
+    mkdirSync(configHome, { recursive: true });
+    const env = { HOME: dir, QCR_CONFIG_HOME: configHome };
+    expect(scanConfigSource(env, root)).toBeNull();
+    writeFileSync(join(configHome, "config.toml"), "");
+    expect(scanConfigSource(env, root)).toBe(join(configHome, "config.toml"));
+    expect(scanConfigSource({ ...env, QCR_CONFIG: join(dir, "missing.toml") }, root)).toEqual({
+      error: expect.stringMatching(/named by QCR_CONFIG/),
+    });
   });
 
   it("a refused docker run is a refusal with docker's reason", async () => {
@@ -1720,6 +1771,93 @@ describe("the driver inside the sandbox", () => {
     expect(env.QCR_TRACKER_DIR).toBeUndefined();
   });
 
+  // The release image's wrapper runs every repository's scan in a container
+  // of its own, each checkout mounted at /repo, over one state volume. The
+  // wrapper names the host checkout it mounted, and that keys the repo's own
+  // scan home under the volume's state home: `qcr scan findings` in one
+  // checkout never reads another's. The clone route's scan container names
+  // none: its host already mounted that repo's own home.
+  // MUTATION: drop HOST_CHECKOUT_ENV from scanEnv's sandbox branch — the two
+  // repos share one state home and this fails.
+  it("in the release wrapper's container, each host checkout keeps its own scan home under the volume", () => {
+    const volume = {
+      [IN_SANDBOX_ENV]: "1",
+      QCR_REVIEWED_REPO: "/repo",
+      QCR_ROOT: "/opt/qcr",
+      QCR_STATE_HOME: "/opt/qcr/state/home",
+      HOME: "/home/qcr",
+    };
+    const at = (host: string) =>
+      scanEnv({ ...volume, [HOST_CHECKOUT_ENV]: host }, "/reviewed-repo", () => ({
+        reviewed_repo_dir: "",
+        tracker_dir: "",
+      }));
+    const a = at("/home/u/src/app");
+    const b = at("/home/u/src/other");
+    expect(a.QCR_REVIEWED_REPO).toBe("/repo");
+    expect(a.QCR_STATE_HOME).toBe(repoScanHome(volume, "/home/u/src/app"));
+    expect(a.QCR_STATE_HOME!.startsWith("/opt/qcr/state/home/repos/app-")).toBe(true);
+    expect(b.QCR_STATE_HOME).not.toBe(a.QCR_STATE_HOME);
+    // the clone route's container: the state home its host mounted, as given
+    expect(scanEnv(volume, "/reviewed-repo").QCR_STATE_HOME).toBe("/opt/qcr/state/home");
+    // `qcr open scan` through the wrapper (no sandbox marker) reads where the
+    // scan wrote
+    const { [IN_SANDBOX_ENV]: _marker, QCR_REVIEWED_REPO: _repo, ...openEnv } = volume;
+    expect(
+      scanTranscriptsDir(
+        { ...openEnv, [HOST_CHECKOUT_ENV]: "/home/u/src/app" },
+        "/reviewed-repo",
+        () => ({ reviewed_repo_dir: "", tracker_dir: "" }),
+        () => "/repo",
+      ),
+    ).toBe(join(a.QCR_STATE_HOME!, "scan", "transcripts"));
+  });
+
+  // A scan reads none of Slack: the Slack token files `loadConfig` demands
+  // must not put a valid config's scan sandbox, login volume and companion
+  // checkout on the defaults (the companion does not even mount them).
+  // MUTATION: read `loadConfig` again in scanOwnConfig (or as scanEnv's
+  // default companionOf) — Slack's missing token refuses the whole config,
+  // the defaults stand in, and this fails.
+  it("a Slack set up halfway leaves the scan's own config in force", () => {
+    const configHome = join(dir, "cfg");
+    mkdirSync(configHome, { recursive: true });
+    const theirs = join(dir, "repo-a");
+    mkdirSync(theirs);
+    writeFileSync(
+      join(configHome, "config.toml"),
+      [
+        "[owner]",
+        'slack_id = "U1"',
+        "[slack]",
+        "enabled = true",
+        'channel = "C1"',
+        "[slack.users]",
+        'U1 = "someone"',
+        "[scan]",
+        'sandbox = "host"',
+        'pihome_volume = "my-pihome"',
+        "[companion]",
+        `reviewed_repo_dir = ${JSON.stringify(theirs)}`,
+        "",
+      ].join("\n"),
+    );
+    const host = {
+      QCR_ROOT: root,
+      HOME: dir,
+      XDG_STATE_HOME: join(dir, "state"),
+      QCR_CONFIG_HOME: configHome,
+    };
+    // the daemon's loader refuses it: no Slack token file
+    expect(() => loadConfig(join(configHome, "config.toml"))).toThrow(/token file/);
+    const cfg = scanOwnConfig(host, root);
+    expect(cfg?.scan_sandbox).toMatchObject({ sandbox: "host", pihome_volume: "my-pihome" });
+    // scanEnv's own read of [companion]: outside any checkout, its checkout
+    expect(scanEnv(host, "/reviewed-repo", undefined, () => null).QCR_REVIEWED_REPO).toBe(theirs);
+    // no config of the install's own: none, and the shipped defaults stand in
+    expect(scanOwnConfig({ ...host, QCR_CONFIG_HOME: join(dir, "none") }, root)).toBeNull();
+  });
+
   it("on the host outside any checkout the [companion] checkout and tracker still fill in", () => {
     const env = scanEnv(
       { QCR_ROOT: "/r" },
@@ -1767,6 +1905,16 @@ describe("the driver inside the sandbox", () => {
     // a state home the person named is kept
     const named = scanEnv({ ...host, QCR_STATE_HOME: "/mine" }, "/reviewed-repo", noConfig, here);
     expect(named.QCR_STATE_HOME).toBe("/mine");
+    // a relative one names nothing (the locator ignores it): the repo's own
+    // MUTATION: test `env.QCR_STATE_HOME?.trim()` again in scanEnv's `own` —
+    // this fails.
+    const relative = scanEnv(
+      { ...host, QCR_STATE_HOME: "rel/state" },
+      "/reviewed-repo",
+      noConfig,
+      here,
+    );
+    expect(relative.QCR_STATE_HOME).toBe(repoScanHome(host, top));
     // a checkout the env names wins, over the global home
     const set = scanEnv(
       { ...host, QCR_REVIEWED_REPO: "/host/app" },

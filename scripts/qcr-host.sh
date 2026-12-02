@@ -816,6 +816,9 @@ elif [ "$mode" = home ]; then
 else
   # The repo, read-only; a worktree's common git dir at its own path.
   set -- "$@" --mount "type=bind,src=$root,dst=/repo,readonly" -w "/repo$rel"
+  # Every repository is /repo in here, over the one qcr-state volume: the host
+  # path is what keys a repository's own scan state (src/scanenv.ts).
+  set -- "$@" -e "QCR_HOST_CHECKOUT=$root"
   if [ -n "$gitdir" ]; then
     set -- "$@" --mount "type=bind,src=$gitdir,dst=$gitdir,readonly"
   fi

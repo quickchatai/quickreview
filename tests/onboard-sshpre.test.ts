@@ -23,6 +23,7 @@ import {
   SSH_BATCH_OPTS,
   SSH_PREFLIGHT_STEP_ID,
   SSH_USER_CHOICE_KEY,
+  agentLoadCommands,
   classifySshFailure,
   connectionAdvice,
   parseSshAddList,
@@ -30,7 +31,7 @@ import {
   sshArgv,
   sshPreflightStep,
 } from "../src/onboard/steps/ssh.js";
-import { newAgentFollowUp } from "../src/ssh-observation.js";
+import { newAgentFollowUp, sshAgentUnavailable, sshIdentityLines } from "../src/ssh-observation.js";
 import { SSH_ALIAS_CHOICE_KEY, TOPOLOGY_CHOICE_KEY } from "../src/onboard/steps/topology.js";
 
 let root: string;
@@ -329,6 +330,29 @@ describe("the pure helpers", () => {
       parseSshAddList(2, "", "Could not open a connection to your authentication agent.").kind,
     ).toBe("no-agent");
     expect(parseSshAddList(9, "", "something else").kind).toBe("unknown");
+  });
+
+  // MUTATION: filter every line that merely contains "has no identities" in
+  // sshIdentityLines again — the key below is dropped and this fails.
+  it("a key whose comment says 'has no identities' is still a loaded key", () => {
+    const listed = "256 SHA256:a vm key, has no identities on the old box (ED25519)\n";
+    expect(sshIdentityLines(listed)).toEqual([listed.trim()]);
+    expect(parseSshAddList(0, listed, "")).toMatchObject({ kind: "keys", count: 1 });
+    // ssh-add's own empty-agent line is still no key
+    expect(sshIdentityLines("The agent has no identities.\n")).toEqual([]);
+  });
+
+  // An agent that answers and will not list its keys is there: starting
+  // another one would hand the operator an agent this session cannot reach.
+  // MUTATION: put `agent refused` back in sshAgentUnavailable — this fails.
+  it("an agent that refuses to list its keys is reachable, its keys unknown", () => {
+    const refused = parseSshAddList(1, "", "error fetching identities: agent refused operation\n");
+    expect(refused.kind).toBe("unknown");
+    expect(refused.detail).toMatch(/agent refused operation/);
+    expect(agentLoadCommands(refused)).not.toMatch(/ssh-agent/);
+    expect(sshAgentUnavailable(1, "error fetching identities: agent refused operation")).toBe(
+      false,
+    );
   });
 
   it("classifySshFailure reads ssh's own words", () => {
