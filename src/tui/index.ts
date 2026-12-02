@@ -248,7 +248,7 @@ export function buildTuiDriver(
       prep();
       app.tab = "memory";
       const mem = learning.memory;
-      if (opts.tag !== undefined) setTimelineFilter(mem, opts.tag);
+      if (opts.tag !== undefined) setTimelineFilter(mem, opts.tag, learning.store.entries);
       if (opts.day !== undefined) {
         // The day is a JUMP in the day-grouped timeline: land on its first
         // entry. A day with no entry under the current filter is a failed
@@ -261,6 +261,7 @@ export function buildTuiDriver(
           );
         mem.sel = i;
         mem.selKey = entryKey(ordered[i]!);
+        mem.scroll = 0;
       }
       app.repaint();
     },
@@ -306,7 +307,7 @@ export function buildTuiDriver(
     setMemoryFilter: (tag) => {
       prep();
       app.tab = "memory";
-      setTimelineFilter(learning.memory, tag);
+      setTimelineFilter(learning.memory, tag, learning.store.entries);
       app.repaint();
     },
     msgSession: (session, text) => deliverMessage(app, session, text),

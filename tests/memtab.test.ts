@@ -21,6 +21,7 @@ import {
   memoryRows,
   pinnedBudget,
   pinnedOverrun,
+  setTimelineFilter,
 } from "../src/tui/memtab.js";
 import { displayWidth, stripAnsi } from "../src/tui/paint.js";
 import { FakeMemory, SAMPLE, learningRig, settle, type Rig } from "./helpers/tui-rig.js";
@@ -400,6 +401,44 @@ describe("management verbs", () => {
   });
 });
 
+describe("a long entry in the reading pane", () => {
+  const long = Array.from({ length: 60 }, (_, i) => `line ${i + 1} of the long lesson.`).join(
+    "\n",
+  );
+  const LONG = `<!-- 2026-08-21 10:00:00 [cc] -->\n#lesson ${long}\n\n${SAMPLE}`;
+
+  it("the wheel reveals the lines past the pane, read-only; j/k still choose the entry", async () => {
+    // MUTATION: make the wheel move the selection again — this fails.
+    const mem = new FakeMemory(LONG);
+    const rig = await loaded({ mem });
+    const before = screenOf(rig, 110, 30);
+    expect(before).toContain("line 1 of the long lesson.");
+    expect(before).not.toContain("line 60 of the long lesson.");
+    expect(before).toMatch(/… \d+ more lines — the wheel scrolls/);
+    for (let i = 0; i < 40; i++) key(rig, { kind: "down", wheel: true });
+    const after = screenOf(rig, 110, 30);
+    expect(rig.learning.memory.sel).toBe(0); // the wheel read; it chose nothing
+    expect(after).toContain("line 60 of the long lesson.");
+    expect(after).not.toContain("more lines");
+    expect(rig.mem.applied).toHaveLength(0); // read-only: nothing was written
+    // Back up to the top, then j moves the selection and the new entry starts at its top.
+    for (let i = 0; i < 40; i++) key(rig, { kind: "up", wheel: true });
+    expect(screenOf(rig, 110, 30)).toContain("line 1 of the long lesson.");
+    for (let i = 0; i < 5; i++) key(rig, { kind: "down", wheel: true });
+    key(rig, { kind: "down" });
+    expect(rig.learning.memory.sel).toBe(1);
+    key(rig, { kind: "up" });
+    expect(screenOf(rig, 110, 30)).toContain("line 1 of the long lesson.");
+  });
+
+  it("an entry that fits leaves the wheel nothing to scroll", async () => {
+    const rig = await loaded();
+    key(rig, { kind: "down", wheel: true });
+    expect(rig.learning.memory.sel).toBe(0);
+    expect(screenOf(rig)).not.toContain("more lines");
+  });
+});
+
 describe("mouse operation", () => {
   it("clicking a timeline row selects it and the detail pane shows the FULL text", async () => {
     const rig = await loaded();
@@ -511,9 +550,41 @@ describe("memory unreachable", () => {
       ),
     });
     const screen = screenOf(rig);
-    expect(screen).toContain("MEMORY (3)");
+    expect(screen).toContain("MEMORY (3+?)");
     expect(screen).toContain("companion memory unreachable");
     expect(screen).toContain("memory degraded");
+  });
+
+  it("a PARTIAL read that found nothing says so — never 'none yet', never a zero defect count", async () => {
+    // MUTATION: drop the partial branch of the empty line — this fails.
+    const warn = "companion memory unreachable — no answer";
+    const rig = await loaded({
+      memory: new UnhealthyMemory({ ok: false, namespaces: [], warning: warn }),
+    });
+    const screen = screenOf(rig);
+    expect(screen).not.toContain("none yet");
+    expect(screen).not.toContain("MEMORY (0)");
+    expect(screen).not.toContain("DEFECT FLAGS (0)");
+    expect(screen).toContain("MEMORY (0+?)");
+    expect(screen).toContain("DEFECT FLAGS (0+?)");
+    expect(screen).toContain("could not read");
+    // Under a filter, "none matching" is a claim about data it did not read.
+    setTimelineFilter(rig.learning.memory, "bug", rig.learning.store.entries);
+    const filtered = screenOf(rig);
+    expect(filtered).not.toContain("none matching");
+    expect(filtered).toContain("could not read");
+  });
+
+  it("a partial read's counts are of what was read, and say so", async () => {
+    const rig = await loaded({
+      memory: new UnhealthyMemory(
+        { ok: false, namespaces: [], warning: "companion memory unreachable — no answer" },
+        parseMemory(SAMPLE),
+      ),
+    });
+    const screen = screenOf(rig);
+    expect(screen).toContain("MEMORY (3+?)");
+    expect(screen).toContain("DEFECT FLAGS (1+?)");
   });
 
   it("the error state still renders every row at exactly `cols` cells", async () => {
