@@ -768,8 +768,17 @@ describe("the CLI client (`qcr archive run|restore <pr>`)", () => {
     };
     return { ssh, calls };
   }
-  const sender = (ssh: SshRunner, now: () => Date = () => new Date("2026-10-21T12:00:00Z")) =>
-    new ArchiveOpSender(tui, ssh, now, async () => {});
+  const sender = (ssh: SshRunner): ArchiveOpSender => {
+    let t = Date.parse("2026-10-21T12:00:00Z");
+    return new ArchiveOpSender(
+      tui,
+      ssh,
+      () => new Date(t),
+      async (ms) => {
+        t += ms;
+      },
+    );
+  };
 
   it("parses run, restore <pr> and extract <pr> --to <dir>; refuses anything else", () => {
     expect(parseArchiveArgs(["run"])).toEqual({ verb: "run" });
@@ -837,11 +846,27 @@ describe("the CLI client (`qcr archive run|restore <pr>`)", () => {
   // parsed value unchecked — red (TypeError on `null`).
   it("a receipt that parses to null, a number or an array is unreadable", async () => {
     for (const body of ["null", "7", "[]"]) {
-      const { ssh } = runner([body]);
+      const { ssh, calls } = runner([body]);
       expect(await sender(ssh).send({ command: "archive-run" })).toEqual({
         ok: false,
         reason: "unreadable daemon result",
       });
+      // The shared poller retries unreadable receipts until its deadline.
+      // Sleep advances this test's clock, so a failed read cannot spin forever.
+      expect(calls.length - 1).toBe(Math.ceil(archiveOpTimeoutMs(tui) / 2000));
+    }
+  });
+
+  it("a partial or non-object receipt can settle into the daemon's answer", async () => {
+    const answer = { ok: true, issuer: "operator", done: true, state: "idle" };
+    for (const body of ["{", "null", "7", "[]"]) {
+      const { ssh, calls } = runner([body, JSON.stringify(answer)]);
+      expect(await sender(ssh).send({ command: "archive-run" })).toEqual({
+        ok: true,
+        issuer: "operator",
+        result: answer,
+      });
+      expect(calls.length - 1).toBe(2);
     }
   });
 
