@@ -9,8 +9,9 @@
 # rotate (a reserved domain, passed as QCR_TUNNEL_DOMAIN).
 #
 # The authtoken is NEVER an argv: the wrapper reads
-# <secrets>/ngrok_authtoken from the read-only secrets mount and hands it to
-# the client as NGROK_AUTHTOKEN in its environment.
+# <secrets>/ngrok_authtoken, the one file of the secrets dir compose mounts
+# here (read-only), and hands it to the client as NGROK_AUTHTOKEN in its
+# environment.
 #
 #   docker compose --profile ngrok build --no-cache
 ARG NODE_MAJOR=26

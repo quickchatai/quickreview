@@ -41,7 +41,13 @@
 // session with `answer` set: the read-only repo tools and the memory lookups, no
 // lens tool, no finding tools, and the capability fd and bash only when the
 // operator marked the message may-post (src/engine/answerguard.ts adds that an
-// answer commits no verdict).
+// answer commits no verdict). Its memory attaches to no OpenViking session, so
+// none of its turns is captured into the PR's raw notes.
+//
+// Memory switched off (`[openviking] enabled = false`): the daemon names no
+// OPENVIKING_* in the session's env (src/workerworld.ts), and the session gets
+// no OpenViking extension and no memory tool, so nothing reads a key file or
+// reaches a memory server.
 //
 // Bot mode refuses a GitHub token in the session's env or in the host's own
 // (rule 3): the bot mints per command from the App credential, so a token in an
@@ -50,6 +56,7 @@ import { join } from "node:path";
 import type { ExtensionFactory, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { capabilityFdOf } from "@quickchatai/pi-quickreview/src/engine/capfd.js";
 import { prOfSession } from "../pr-session-lifecycle.js";
+import { sessionGitConfigPins } from "../sessions.js";
 import {
   createBashGuard,
   bashGuardConfigFromEnv,
@@ -79,8 +86,8 @@ import type {
   RuntimeSession,
   SessionSpec,
 } from "@quickchatai/pi-quickreview/src/engine/port.js";
+import { BOT_BASH_ENV_ALLOW } from "@quickchatai/pi-quickreview/src/engine/bashenv.js";
 import {
-  BASH_ENV_ALLOW,
   reviewerStub,
   type RoundLensTools,
 } from "@quickchatai/pi-quickreview/src/engine/roundsdk.js";
@@ -95,17 +102,14 @@ import { BUDGET_EXIT_CODE } from "@quickchatai/pi-quickreview/src/engine/budget.
 const STDERR_LOG = { log: (m: string): void => console.error(m) };
 
 /** What the model's bash draws from the spec's env on the bot: a round's names
- * and the session's memory identity (OPENVIKING_*, none of it a secret: the key
- * rides a 0600 file). */
-export const BOT_BASH_ENV_ALLOW = [...BASH_ENV_ALLOW, "OPENVIKING_*"] as const;
+ * and the session's memory identity. Defined in the leaf the daemon's panes read
+ * too (packages/pi-plugin/src/engine/bashenv.ts), so the reviewer's bash and a
+ * pane's apply one list. */
+export { BOT_BASH_ENV_ALLOW };
 
-/** The three names of the config-scope pin (`sessionGitConfigPins`). A bot
- * session is refused without them. */
-export const GIT_CONFIG_PIN_NAMES = [
-  "GIT_CONFIG_GLOBAL",
-  "GIT_CONFIG_SYSTEM",
-  "GIT_CONFIG_NOSYSTEM",
-] as const;
+/** The names of the config-scope pin: the keys of `sessionGitConfigPins`
+ * (src/sessions.ts), the one producer. A bot session is refused without them. */
+export const GIT_CONFIG_PIN_NAMES: readonly string[] = Object.keys(sessionGitConfigPins(""));
 
 /** The memory tools the OpenViking extension registers (tools.ts), which join the
  * tool allowlist. A tool the session does not register is simply not there. */
@@ -122,12 +126,9 @@ export const ANSWER_READ_TOOLS = ["read", "grep", "find", "ls"] as const;
 
 /** The memory tools that only read: the answer worker looks things up and
  * writes nothing into the PR's notes. */
-export const ANSWER_MEMORY_TOOLS = [
-  "viking_search",
-  "viking_read",
-  "viking_browse",
-  "viking_archive_expand",
-] as const;
+export const ANSWER_MEMORY_TOOLS: readonly string[] = OPENVIKING_TOOL_NAMES.filter(
+  (name) => name !== "viking_write",
+);
 
 /** No lens tool, no factory: the answer worker's `lens` slot. */
 export const NO_LENS: RoundLensTools = { factories: [], toolNames: [] };
@@ -209,13 +210,22 @@ export function botSdkExtras(options: BotSdkOptions): (spec: SessionSpec) => Ses
     const answer = options.answer;
     const capFd = answer && !answer.mayPost ? null : capabilityFdOf(spec.env);
     const inheritFds = capFd === null ? [] : [capFd];
-    const memory = openVikingConfigFromEnv({
-      env: spec.env,
-      argv: ["--approve"],
-      cwd: spec.cwd,
-      home,
-      extensionDir: join(root, "extensions", "vendor", "openviking-pi"),
-    });
+    // The daemon names the memory identity (OPENVIKING_*) only when memory is on.
+    const memoryOn = Object.keys(spec.env).some((k) => k.startsWith("OPENVIKING_"));
+    const memory = (): ExtensionFactory[] => {
+      if (!memoryOn) return [];
+      const config = openVikingConfigFromEnv({
+        env: spec.env,
+        argv: ["--approve"],
+        cwd: spec.cwd,
+        home,
+        extensionDir: join(root, "extensions", "vendor", "openviking-pi"),
+      });
+      // An answer looks things up and writes nothing: with no OV session to
+      // attach to, the extension syncs none of its turns into the PR's raw notes.
+      const own = answer ? { ...config, sessionId: "" } : config;
+      return [createOpenViking((options.openViking ?? ((c) => c))(own))];
+    };
     const lens = options.lens;
     if (answer) {
       if (lens.factories.length > 0 || lens.toolNames.length > 0 || options.postTools?.length)
@@ -225,9 +235,13 @@ export function botSdkExtras(options: BotSdkOptions): (spec: SessionSpec) => Ses
           createBashGuard(bashGuardConfigFromEnv(spec.env, spec.cwd)),
           createLedgerPin(ledgerPinConfigFromEnv(spec.env, process.cwd(), STDERR_LOG)),
           createAnswerGuard(),
-          createOpenViking((options.openViking ?? ((c) => c))(memory)),
+          ...memory(),
         ],
-        tools: [...ANSWER_READ_TOOLS, ...ANSWER_MEMORY_TOOLS, ...(answer.mayPost ? ["bash"] : [])],
+        tools: [
+          ...ANSWER_READ_TOOLS,
+          ...(memoryOn ? ANSWER_MEMORY_TOOLS : []),
+          ...(answer.mayPost ? ["bash"] : []),
+        ],
         agentsFiles: [reviewerStub(root, spec.cwd)],
         bashEnv: { allow: BOT_BASH_ENV_ALLOW, set: pin },
         ...(inheritFds.length > 0 ? { inheritFds } : {}),
@@ -241,7 +255,7 @@ export function botSdkExtras(options: BotSdkOptions): (spec: SessionSpec) => Ses
       createLedgerPin(ledgerPinConfigFromEnv(spec.env, process.cwd(), STDERR_LOG)),
       ...lens.factories,
       createFindingClusters(),
-      createOpenViking((options.openViking ?? ((c) => c))(memory)),
+      ...memory(),
     ];
     return {
       extensions,
@@ -250,7 +264,7 @@ export function botSdkExtras(options: BotSdkOptions): (spec: SessionSpec) => Ses
         ...lens.toolNames,
         ...(options.postTools ?? []).map((t) => t.name),
         ...FINDING_CLUSTERS_TOOLS.map((t) => t.name),
-        ...OPENVIKING_TOOL_NAMES,
+        ...(memoryOn ? OPENVIKING_TOOL_NAMES : []),
       ],
       ...(customTools.length > 0 ? { customTools } : {}),
       agentsFiles: [reviewerStub(root, spec.cwd)],

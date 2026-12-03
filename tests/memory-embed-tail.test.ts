@@ -251,10 +251,10 @@ describe("assembleRoundMemory — the context search waits for the embedding tai
     expect(mem.quiet_wait_ms).toBe(0);
   });
 
-  it("no tracker: asked exactly as before, no wait field; a wait that throws or answers nonsense is no wait", async () => {
+  it("no tracker: asked at once with the whole budget, no wait field; a wait that throws or answers nonsense is no wait", async () => {
     const { assembler, asked } = recorder(async () => read("B"));
     const plain = await assembleRoundMemory(assembler, "q", { maxTokens: 10, timeoutMs: 9000 });
-    expect(asked.opts).toEqual({ maxTokens: 10 });
+    expect(asked.opts).toEqual({ maxTokens: 10, timeoutMs: 9000 });
     expect(plain).not.toHaveProperty("quiet_wait_ms");
 
     for (const quiet of [

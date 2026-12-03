@@ -58,7 +58,7 @@ diff --git a/extensions/vendor/openviking-pi/README.md b/extensions/vendor/openv
 +and the TUI can do everything with memory — full read and write over every piece
 +of it** — while automated review sessions hold the reviewer key alone and stay
 +confined server-side. The companion container already receives the second USER
-+key as `OPENVIKING_REVIEWER_KEY` (`docs/companion-memory-access.md`); this patch
++key as `OPENVIKING_REVIEWER_KEY` (`docs/architecture/memory.md`, "Keys and confinement"); this patch
 +is what consumes it.
 +
 +`qcr-namespaces.ts` resolves the extra namespaces and routes each tool call to
@@ -595,7 +595,7 @@ new file mode 100644
 +// hold) — because the ratified design is that the companion and the TUI can do
 +// EVERYTHING with memory, read and write, over every piece of it, while
 +// automated review sessions hold the reviewer key alone and stay confined
-+// server-side (docs/companion-memory-access.md).
++// server-side (docs/architecture/memory.md, "Keys and confinement").
 +//
 +// The second key was already delivered to the companion container as
 +// `OPENVIKING_REVIEWER_KEY` and proven usable; nothing consumed it. This file

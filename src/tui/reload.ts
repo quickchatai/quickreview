@@ -9,6 +9,9 @@
 //     writes it only after a whole pass succeeded;
 //   - a core change followed by a clean app build info, for the same change
 //     built by a route that writes no stamp (below).
+// A removal is none of them: an event for a path that is gone (the cold
+// build's `rm -rf dist`, a cleaned stamp) counts for nothing, and a reload
+// whose debounce ends with the app's dist/ gone does not fire.
 // The core's own dist/ never reloads by itself. `noEmitOnError` holds per
 // project, so a core edit that breaks the app still rewrites
 // packages/pi-plugin/dist, and even a clean build writes it seconds before the
@@ -198,9 +201,17 @@ export class HotReloader {
 
   start(): void {
     if (this.watchers.length > 0) return;
-    this.watchOne(this.opts.distDir, true, () => true);
+    const dist = this.opts.distDir;
+    // A removal is not a build: an event for a path that is gone now (the
+    // cold build's `rm -rf dist`, a cleaned stamp) counts for nothing.
+    this.watchOne(dist, true, (name) => this.present(name ? join(dist, name) : dist));
     const stamp = this.opts.buildStamp;
-    if (stamp) this.watchOne(dirname(stamp), false, (name) => name === basename(stamp));
+    if (stamp)
+      this.watchOne(
+        dirname(stamp),
+        false,
+        (name) => name === basename(stamp) && this.present(stamp),
+      );
     const core = this.opts.coreDistDir;
     const info = this.opts.appBuildInfo;
     if (core && info) {
@@ -214,6 +225,11 @@ export class HotReloader {
         (name) => name === basename(info) && this.coreBuildLanded(),
       );
     }
+  }
+
+  /** Is this path on disk now? */
+  private present(path: string): boolean {
+    return this.opts.mtimeMs(path) !== undefined;
   }
 
   /** A write under the core's dist/: pending until a clean app build after
@@ -267,6 +283,10 @@ export class HotReloader {
 
   private attempt(): void {
     if (this.fired) return;
+    // The app's output removed after the event that armed this (a cold
+    // build's `rm -rf dist` inside the debounce): there is nothing to re-exec
+    // onto. The rebuilt output, or its stamp, arms the reload again.
+    if (!this.present(this.opts.distDir)) return;
     this.fired = true;
     this.stop();
     const state: ReloadState = { ...this.opts.snapshot(), saved_at: this.opts.now().toISOString() };
@@ -333,6 +353,20 @@ export function readResumeState(path: string, remove = true): ReloadState | unde
   } catch {
     return undefined;
   }
+}
+
+/**
+ * The PR the board opens on. The re-exec keeps the launch argv, deep link
+ * included (`qcr tui <pr>`), but the deep link only says where the board
+ * started: a resumed snapshot is the live view at reload time and wins. The
+ * deep link stands when there is no snapshot, or the snapshot held no
+ * selection.
+ */
+export function initialSelection(
+  deepLink: number | undefined,
+  resumed: Pick<ReloadState, "pr"> | undefined,
+): number | undefined {
+  return resumed?.pr ?? deepLink;
 }
 
 /** The argv a re-exec should run: same entry point, same flags, one

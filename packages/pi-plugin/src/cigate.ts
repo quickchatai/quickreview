@@ -75,6 +75,34 @@ export interface WorkflowRunSummary {
 }
 
 /**
+ * The workflow runs of one head, from the raw `GET /actions/runs?head_sha=`
+ * rows: a row that does not say what a run needs is dropped, and a run of
+ * another commit is never this head's evidence. The adapter and
+ * `scripts/pr-checks.sh` (through `scripts/superseded-suites.mjs`) both read
+ * the rows through this one parser.
+ */
+export function workflowRunsFromRows(rows: readonly unknown[], ref: string): WorkflowRunSummary[] {
+  const runs: WorkflowRunSummary[] = [];
+  for (const row of rows) {
+    const r = row as Record<string, unknown> | null;
+    if (typeof r?.["id"] !== "number" || typeof r["workflow_id"] !== "number") continue;
+    if (typeof r["created_at"] !== "string") continue;
+    const head = r["head_sha"];
+    if (typeof head === "string" && head.toLowerCase() !== ref.toLowerCase()) continue;
+    runs.push({
+      id: r["id"],
+      workflow_id: r["workflow_id"],
+      event: typeof r["event"] === "string" ? r["event"] : "",
+      check_suite_id: typeof r["check_suite_id"] === "number" ? r["check_suite_id"] : null,
+      status: typeof r["status"] === "string" ? r["status"] : "",
+      conclusion: typeof r["conclusion"] === "string" ? r["conclusion"] : null,
+      created_at: r["created_at"],
+    });
+  }
+  return runs;
+}
+
+/**
  * The check suites whose check-runs are husks of a superseded workflow run,
  * mapped to the id of the run that superseded each.
  *
@@ -103,8 +131,9 @@ export interface WorkflowRunSummary {
  *  - The newest run is never superseded, so a run cancelled by hand with no
  *    successor still counts — a cancellation is never blanket-ignored.
  *
- * `scripts/pr-checks.sh` applies the same rule; the case table in
- * `tests/helpers/superseded-run-fixture.ts` drives both.
+ * `scripts/pr-checks.sh` calls this function through
+ * `scripts/superseded-suites.mjs`; the case table in
+ * `tests/helpers/superseded-run-fixture.ts` drives both readers.
  */
 export function supersededSuites(
   runs: readonly WorkflowRunSummary[],

@@ -13,7 +13,6 @@ import { spawn as nodeSpawn } from "node:child_process";
 import {
   appendFileSync,
   existsSync,
-  mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
@@ -22,17 +21,17 @@ import {
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { PI_PACKAGE, piCliPath } from "../picli.js";
 import {
   STDERR_TAIL_CHARS,
-  TRANSCRIPT_RUNS_KEPT,
   caseReadout as readoutIn,
   leafEnv as leafEnvOf,
-  parseAgentFile,
-  pruneTranscripts,
+  admitAgent,
+  answerOutcome,
+  openTranscript,
   resolvedReadPath as readPathIn,
   stderrExcerpt,
-  transcriptFile,
   type AgentFile,
 } from "@quickchatai/pi-quickreview/src/scan/caseread.js";
 import {
@@ -251,22 +250,9 @@ export function piCaseRunner(opts: {
       signal: AbortSignal,
       onCost?: (spentSoFar: number) => void,
     ): Promise<CaseOutcome> => {
-      if (!/^[a-z][a-z0-9-]*$/.test(spec.agent))
-        return {
-          ok: false,
-          reason: `not an agent name: ${JSON.stringify(spec.agent)}`,
-          cost_usd: 0,
-        };
-      let agent: AgentFile | null;
-      let agentText: string;
-      try {
-        agentText = readFileSync(join(opts.agentsDir, `${spec.agent}.md`), "utf8");
-        agent = parseAgentFile(agentText);
-      } catch {
-        return { ok: false, reason: `no agent ${spec.agent} in ${opts.agentsDir}`, cost_usd: 0 };
-      }
-      if (agent === null || agent.name !== spec.agent)
-        return { ok: false, reason: `${spec.agent}.md is not an agent file`, cost_usd: 0 };
+      const admitted = admitAgent(opts.agentsDir, spec.agent);
+      if (!admitted.ok) return { ok: false, reason: admitted.reason, cost_usd: 0 };
+      const { agent, text: agentText } = admitted;
       if (signal.aborted) return { ok: false, reason: "stopped before it started", cost_usd: 0 };
 
       let tmp: string;
@@ -286,7 +272,18 @@ export function piCaseRunner(opts: {
             cost_usd: 0,
           };
         }
-        const inv = opts.invocation ?? piInvocation();
+        // Resolving the pi CLI reads its package.json and can throw; the
+        // runner's promise is an outcome, never a rejection.
+        let inv: { command: string; prefix: string[] };
+        try {
+          inv = opts.invocation ?? piInvocation();
+        } catch (err) {
+          return {
+            ok: false,
+            reason: `the pi CLI could not be resolved: ${err instanceof Error ? err.message : String(err)}`,
+            cost_usd: 0,
+          };
+        }
         const args = [
           ...inv.prefix,
           "--mode",
@@ -312,18 +309,10 @@ export function piCaseRunner(opts: {
         let transcript: string | undefined;
         let transcriptAt: string | null = null;
         if (opts.transcriptDir !== undefined) {
-          try {
-            const rel = transcriptFile(spec.id);
-            const at = join(opts.transcriptDir, rel);
-            const runDir = rel.includes("/") ? rel.slice(0, rel.indexOf("/")) : null;
-            const fresh = runDir !== null && !existsSync(join(opts.transcriptDir, runDir));
-            mkdirSync(dirname(at), { recursive: true });
-            if (fresh) pruneTranscripts(opts.transcriptDir, TRANSCRIPT_RUNS_KEPT, runDir);
-            writeFileSync(at, "", { mode: 0o600 });
-            transcript = rel;
-            transcriptAt = at;
-          } catch {
-            transcript = undefined;
+          const opened = openTranscript(opts.transcriptDir, spec.id);
+          if (opened !== null) {
+            transcript = opened.rel;
+            transcriptAt = opened.at;
           }
         }
         const keep = (chunk: string): void => {
@@ -368,17 +357,26 @@ export function piCaseRunner(opts: {
             setTimeout(() => child.kill("SIGKILL"), CASE_STOP_GRACE_MS).unref();
           };
           signal.addEventListener("abort", kill, { once: true });
-          child.stdout.on("data", (d: Buffer | string) => {
-            keep(d.toString());
-            buffer += d.toString();
+          // Each stream through its own UTF-8 decoder: a pipe chunk may end
+          // inside a multi-byte character, whose bytes the decoder holds
+          // until the next chunk completes it.
+          const outText = new StringDecoder("utf8");
+          const errText = new StringDecoder("utf8");
+          const decode = (dec: StringDecoder, d: Buffer | string): string =>
+            typeof d === "string" ? d : dec.write(d);
+          const onStdout = (text: string): void => {
+            keep(text);
+            buffer += text;
             const lines = buffer.split("\n");
             buffer = lines.pop() ?? "";
             for (const l of lines) if (l.trim() !== "") onLine(l);
-          });
+          };
+          child.stdout.on("data", (d: Buffer | string) => onStdout(decode(outText, d)));
           // The TAIL is kept: the cause of a failure is what pi printed last.
-          child.stderr.on("data", (d: Buffer | string) => {
-            stderr = (stderr + d.toString()).slice(-STDERR_TAIL_CHARS);
-          });
+          const onStderr = (text: string): void => {
+            stderr = (stderr + text).slice(-STDERR_TAIL_CHARS);
+          };
+          child.stderr.on("data", (d: Buffer | string) => onStderr(decode(errText, d)));
           let settled = false;
           const finish = (outcome: CaseOutcome): void => {
             if (settled) return;
@@ -393,6 +391,12 @@ export function piCaseRunner(opts: {
             finish({ ok: false, reason: `pi failed to run: ${err.message}`, cost_usd: spent() }),
           );
           child.on("close", (code) => {
+            // Whatever bytes a stream ended on that never completed a
+            // character come out as U+FFFD, as a whole-stream decode gives.
+            const outTail = outText.end();
+            if (outTail !== "") onStdout(outTail);
+            const errTail = errText.end();
+            if (errTail !== "") onStderr(errTail);
             if (buffer.trim() !== "") onLine(buffer);
             if (signal.aborted) return finish({ ok: false, reason: "stopped", cost_usd: spent() });
             if (code !== 0) {
@@ -405,18 +409,7 @@ export function piCaseRunner(opts: {
             }
             if (readout.failure !== null)
               return finish({ ok: false, reason: readout.failure, cost_usd: spent() });
-            if (readout.final.trim() === "")
-              return finish({
-                ok: false,
-                reason: "the subagent gave no answer",
-                cost_usd: spent(),
-              });
-            finish({
-              ok: true,
-              output: readout.final,
-              cost_usd: readout.spent(),
-              reads: readout.reads,
-            });
+            finish(answerOutcome(readout, spent()));
           });
         });
       } finally {

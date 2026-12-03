@@ -17,11 +17,17 @@
 // `ok: false` with a reason. No result by the deadline is `unacked`, and the
 // operator is told so rather than shown a success.
 import { randomUUID } from "node:crypto";
-import type { Command, ControlCommandName } from "../commands.js";
+import { TEXT_CONTROL_COMMANDS, type Command, type ControlCommandName } from "../commands.js";
 import type { TuiConfig } from "../config.js";
 import type { App } from "./app.js";
 import type { SshRunner } from "./remote.js";
-import { commandFileName, commandResultArgv, commandWriteArgv, resultReason } from "./unwedge.js";
+import {
+  commandFileName,
+  pollCommandReceipt,
+  commandWriteArgv,
+  commandWriteFailure,
+  resultReason,
+} from "./unwedge.js";
 import { resolveLayout } from "./layout.js";
 
 /** What a control asks for. `text` is the steer, follow-up or message body;
@@ -40,7 +46,7 @@ export function liveControlArgv(cfg: TuiConfig, name: string): string[] {
   return commandWriteArgv(cfg, name);
 }
 
-const TEXT_KINDS: readonly ControlCommandName[] = ["steer", "follow-up", "message"];
+const TEXT_KINDS: readonly ControlCommandName[] = TEXT_CONTROL_COMMANDS;
 
 /** The command payload, built from the request's fixed shape — never from a
  * caller's JSON — so a malformed control cannot be produced here. */
@@ -143,34 +149,19 @@ export class LiveControlSender implements ControlSender, CommandSender {
     });
     // A timed-out or dropped ssh (no exit code, or 255) may have published the
     // file already: it is read back from the daemon below, never called failed.
-    if (!write.ok && write.code !== null && write.code !== 255) {
-      const why = write.stderr.trim().split("\n").at(-1) ?? "";
-      return say(
-        "failed",
-        `✖ ${what} failed (write failed: ${resultReason(why, `exit ${write.code ?? "?"}`)})`,
-      );
-    }
-    const deadline = this.now().getTime() + this.cfg.msg_timeout_s * 1000;
-    let unreadable = false;
-    while (this.now().getTime() < deadline) {
-      await this.sleep(POLL_MS);
-      const probe = await this.ssh(this.cfg.ssh_host, commandResultArgv(this.cfg, name));
-      if (!probe.ok) continue;
-      const body = probe.stdout.trim();
-      if (body === "pending" || body === "") continue;
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(body);
-      } catch {
-        unreadable = true; // the daemon writes in place: a read can land mid-write
-        continue;
-      }
-      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-        unreadable = true;
-        continue;
-      }
-      unreadable = false;
-      const result = parsed as { ok?: unknown; reason?: unknown; ack?: unknown };
+    // The write script's own refusal, or a runner that ran nothing (no ssh
+    // host), is definite — the one rule every command sender reads.
+    const failed = commandWriteFailure(write);
+    if (failed?.definite) return say("failed", `✖ ${what} failed (write failed: ${failed.reason})`);
+    const polled = await pollCommandReceipt(
+      { cfg: this.cfg, ssh: this.ssh, now: this.now, sleep: this.sleep },
+      name,
+      this.cfg.msg_timeout_s * 1000,
+      POLL_MS,
+    );
+    const unreadable = polled.unreadable;
+    if (polled.receipt) {
+      const result = polled.receipt as { ok?: unknown; reason?: unknown; ack?: unknown };
       if (result.ok === true)
         return result.ack === "queued"
           ? say("queued", `⧗ ${what} queued — the session has it`)

@@ -93,24 +93,33 @@ describe("wire.ts: the memory phase is actually connected", () => {
     expect(wire).toMatch(/writeInbox:\s*pinWatch \? pinWatch\.wrapInject/);
   });
 
+  // MUTATION: rename the pair's onReady hook in wire.ts — this fails.
   it("the daemon materializes the memory root when the server comes up", () => {
     // Without this the daemon's first sweep on a fresh server lists a root
     // that does not exist and leans on how the server spells a missing one.
-    expect(wire).toMatch(/new OpenVikingSupervisor\(\{[\s\S]*?onReady:[\s\S]*?ensureWritable\(\)/);
+    expect(wire).toMatch(
+      /startOpenVikingPair\(\{[\s\S]*?server: \{[\s\S]*?onReady:[\s\S]*?ensureWritable\(\)/,
+    );
   });
 
-  it("only the reviewer USER key is ever read — never ADMIN or ROOT", () => {
-    expect(wire).toContain("OV_REVIEWER_KEY_SECRET");
+  // The daemon reads the reviewer key where provisioning put it, under
+  // `[openviking] reviewer_key_file` (memory/ovsession.ts `reviewerKeyPath`),
+  // never under the default file name alone.
+  // MUTATION: read join(cfg.github.secrets_dir, OV_REVIEWER_KEY_SECRET) in wire.ts again — this fails.
+  it("only the reviewer USER key is ever read — never ADMIN or ROOT — under its configured name", () => {
+    expect(wire).toMatch(/keyFromFile\(reviewerKeyPath\(cfg\)\)/);
+    expect(wire).not.toContain("OV_REVIEWER_KEY_SECRET");
     expect(wire).not.toMatch(/root_api_key|admin_key|ROOT_KEY/i);
   });
   it("the EOD pin-watch waits for the digest where the sweep WRITES it — the sandbox root's digest/, the same dir the headline reads", () => {
     // prompts/eod-sweep.md has the overseer (cwd = the sandbox root) write
     // `digest/<date>.md`. A readiness probe on state/digest/ would never see
     // it, so the watch would never close early and would run its whole window.
-    expect(wire).toContain('latestDigestHeadline(join(root, "digest"))');
-    expect(wire).toMatch(
-      /digestReady:\s*\(date\)\s*=>\s*digestWritten\(date, join\(root, "digest"\)\)/,
-    );
+    // The dir is the rule's (src/homes.ts operatorDir): `<root>/digest`, or for
+    // a package-manager install the state home's, which `<root>/digest` links to.
+    expect(wire).toMatch(/const digestDir = operatorDir\(root, "digest"\);/);
+    expect(wire).toContain("latestDigestHeadline(digestDir)");
+    expect(wire).toMatch(/digestReady:\s*\(date\)\s*=>\s*digestWritten\(date, digestDir\)/);
     expect(wire).not.toMatch(/"state",\s*"digest"/);
   });
 });
@@ -170,7 +179,7 @@ describe("wire.ts: reviewer-memory health is actually connected", () => {
     // this pins that the daemon's boot actually runs it, over the anomaly
     // funnel, before the monitor starts.
     expect(wire).toMatch(
-      /const prov = readProvisionReport\(provisionReportPath\(root\)\);\s*memoryHealth\.setProvision\(prov\);\s*raiseProvisionWake\(d\.store, prov\);\s*memoryHealth\.start\(\);/,
+      /const prov = readProvisionReport\(provisionReportPath\(root\)\);\s*memoryHealth\.setProvision\(prov\);\s*raiseProvisionWake\(d\.store, prov\);\s*acknowledgeProvisionReport\(root, prov\);\s*memoryHealth\.start\(\);/,
     );
   });
 
@@ -266,17 +275,22 @@ describe("wire.ts: bounded sessions, shed load", () => {
 // with nothing on its api_base: every search and every new vector fails while
 // the server itself looks up. The tripwire is structural, like the rest.
 describe("wire.ts: the local English embedder is actually connected", () => {
+  // MUTATION: set startGate.maxWaitMs to 0 in openviking/stack.ts — this fails.
   it("the embedder supervisor starts BEFORE the server, and gates the server's first start, bounded", () => {
-    const embedderAt = wire.indexOf(
-      "new LocalEmbedderSupervisor({ cfg: cfg.openviking, repoRoot: root, log })",
+    expect(wire).toMatch(
+      /startOpenVikingPair\(\{\s*cfg: cfg\.openviking,\s*repoRoot: root,\s*log,/,
     );
-    const serverAt = wire.indexOf("openviking = new OpenVikingSupervisor({");
+    expect(wire).toContain("localEmbedder = pair.embedder;");
+    expect(wire).toContain("openviking = pair.server;");
+    const stack = readFileSync(join(process.cwd(), "src/openviking/stack.ts"), "utf8");
+    const embedderAt = stack.indexOf("embedder.start();");
+    const serverAt = stack.indexOf("new OpenVikingSupervisor({");
     expect(embedderAt).toBeGreaterThan(0);
     expect(embedderAt).toBeLessThan(serverAt);
-    expect(wire).toMatch(/localEmbedder\.start\(\);/);
-    expect(wire).toMatch(
-      /new OpenVikingSupervisor\(\{[\s\S]*?startGate: \{\s*open: \(\) => embedderForGate\.gateOpen\(\),\s*maxWaitMs: EMBEDDER_GATE_MAX_WAIT_MS,/,
+    expect(stack).toMatch(
+      /startGate: \{\s*open: \(\) => embedder\.gateOpen\(\),\s*maxWaitMs: EMBEDDER_GATE_MAX_WAIT_MS,/,
     );
+    expect(stack.indexOf("server.start();")).toBeGreaterThan(serverAt);
   });
 
   it("its block rides the heartbeat's openviking entry, beside the reembed journal", () => {
@@ -348,7 +362,9 @@ describe("wire.ts: the lesson shadow ledger is actually connected", () => {
     expect(wire).toMatch(
       /budgetMs: cfg\.memory\.delivery_budget_ms,[\s\S]{0,240}?shadowBudgetMs: cfg\.memory\.shadow_budget_ms,\s*activity: roundActivity,/,
     );
-    expect(wire).toMatch(/if \(cfg\.openviking\.enabled && cfg\.memory\.delivery !== "off"\)/);
+    // Built on the one predicate `qcr lessons shadow-report` reads too; what
+    // it says is pinned in tests/lesson-shadow.test.ts.
+    expect(wire).toMatch(/if \(lessonSelectorRuns\(cfg\)\) \{[\s\S]{0,400}?const lessonEngine =/);
   });
 
   it("shutdown CUTS the shadow selections and waits only for an awaited one's ≤ 2 s budget — never the shadow budget (docker's 10 s stop grace)", () => {

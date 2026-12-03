@@ -7,8 +7,8 @@
 //     units. Called by the `cluster_findings` pi tool
 //     (packages/pi-plugin/extensions/finding-clusters.ts), which the daemon's PR sessions and the
 //     bench session both load. Two candidates join a group when ANY one signal
-//     holds: the same file with anchors within CLOSE_LINES, a
-//     shared named identifier, or the same fix target. "Same consequence" has
+//     holds: the same file with anchors within CLOSE_LINES on the same diff
+//     side, a shared named identifier, or the same fix target. "Same consequence" has
 //     no deterministic signal: the validator judges it inside a group, so two
 //     findings that share no signal are never shown to it as one.
 //
@@ -21,7 +21,7 @@
 //     DIFFERENT groups are one root cause posted twice. Findings it judged in
 //     one group, or that carry no group, are never merged here — not through
 //     a chain of merges either: the validator's split stands. The
-//     higher severity leads; the follower is recorded `merged` (word
+//     lower `rank` leads (ordinary posting tag first, then severity); the follower is recorded `merged` (word
 //     `post-check`, `merged_into` the lead) and its site is listed in the
 //     lead's body. Nothing is deleted: the record keeps every entry.
 
@@ -37,7 +37,8 @@ import { codePath } from "./codespan.js";
 import { bareTag, ordinaryPostTag } from "./severity.js";
 import { severityRank } from "./severityrank.js";
 
-/** Anchors this many lines apart (or fewer), in one file, form a group. */
+/** Anchors this many lines apart (or fewer), in one file and on one side of
+ * the diff, form a group. */
 export const CLOSE_LINES = 10;
 /** Posted anchors this many lines apart (or fewer) count as overlapping. */
 export const POST_CHECK_LINES = 3;
@@ -46,6 +47,9 @@ export interface ClusterCandidate {
   id: string;
   path?: string | null;
   line?: number | null;
+  /** The diff side `line` is on: `LEFT` numbers the base file's lines,
+   * anything else (the default) the head's. */
+  side?: string | null;
   title?: string | null;
   body?: string | null;
   lens?: string | null;
@@ -289,10 +293,14 @@ export function clusterFindings(candidates: readonly ClusterCandidate[]): Cluste
     for (let j = i + 1; j < n; j++) {
       const a = candidates[i]!;
       const b = candidates[j]!;
+      // LEFT lines number the base file, RIGHT lines the head: two numbers on
+      // different sides count different files' lines and are never close (the
+      // rule of finding-chain `sameSite` and of the post-check below).
       if (
         samePath(a.path, b.path) &&
         typeof a.line === "number" &&
         typeof b.line === "number" &&
+        recordSide(a.side) === recordSide(b.side) &&
         Math.abs(a.line - b.line) <= CLOSE_LINES
       ) {
         note(i, j, "close-lines");

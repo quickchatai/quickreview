@@ -5,7 +5,7 @@
 // itself starts with `--` is not taken for a file header. Pure: no I/O.
 import { parseHunkHeader } from "./hunkheader.js";
 import type { PrFileEntry } from "./githubcore.js";
-import { unquoteGitPath } from "./unifieddiff.js";
+import { gitDiffHeaderPaths, unquoteGitPath } from "./unifieddiff.js";
 
 export interface ParsedDiff {
   files: PrFileEntry[];
@@ -21,10 +21,14 @@ function unquote(p: string): string {
   // Malformed escapes (hand-written diffs): decode leniently.
   const bytes: number[] = [];
   const body = p.slice(1, -1);
+  const simple: Record<string, number> = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13 };
   for (let i = 0; i < body.length; i++) {
     const c = body[i]!;
     if (c !== "\\") {
-      bytes.push(...Buffer.from(c, "utf8"));
+      // A whole code point: a supplementary character is two UTF-16 units.
+      const cp = String.fromCodePoint(body.codePointAt(i)!);
+      bytes.push(...Buffer.from(cp, "utf8"));
+      i += cp.length - 1;
       continue;
     }
     const n = body[++i];
@@ -32,9 +36,12 @@ function unquote(p: string): string {
     if (oct) {
       bytes.push(parseInt(oct[0], 8));
       i += oct[0].length - 1;
-    } else if (n === "t") bytes.push(9);
-    else if (n === "n") bytes.push(10);
-    else if (n !== undefined) bytes.push(...Buffer.from(n, "utf8"));
+    } else if (n !== undefined && simple[n] !== undefined) bytes.push(simple[n]);
+    else if (n !== undefined) {
+      const cp = String.fromCodePoint(body.codePointAt(i)!);
+      bytes.push(...Buffer.from(cp, "utf8"));
+      i += cp.length - 1;
+    }
   }
   return Buffer.from(bytes).toString("utf8");
 }
@@ -113,8 +120,10 @@ export function parseUnifiedDiff(text: string): ParsedDiff {
     const line = lines[i]!;
     if (line.startsWith("diff --git ")) {
       cur = open(line);
+      const same = gitDiffHeaderPaths(line.slice("diff --git ".length)).b;
       const m = /^diff --git (?:"?a\/.+?"?) ("?b\/.+"?)$/.exec(line);
-      if (m) cur.headerNew = unquote(m[1]!);
+      if (same !== null) cur.headerNew = same;
+      else if (m) cur.headerNew = unquote(m[1]!);
       continue;
     }
     // a plain `diff -u` section starts at its `---` line, when `+++` follows

@@ -26,6 +26,7 @@ import {
 } from "@quickchatai/pi-quickreview/src/include.js";
 import { QUALITY_PASSES, SWEEP_PASS } from "@quickchatai/pi-quickreview/src/heuristics.js";
 import { SECURITY_FAMILY } from "@quickchatai/pi-quickreview/src/passes.js";
+import { parseModels } from "@quickchatai/pi-quickreview/src/reviewconfig.js";
 
 const ROOT = process.cwd();
 const fixture = readFileSync(resolve(ROOT, "tests/fixtures/config.toml"), "utf8");
@@ -197,6 +198,21 @@ describe("[review] skip_lenses", () => {
     expect(() => parseConfig(tomlWith("review", `skip_lenses = "pass-ui"\n`))).toThrow(/array/);
     const ok = parseConfig(tomlWith("review", `skip_lenses = ["pass-abstraction"]\n`));
     expect(ok.review.skip_lenses).toEqual(["pass-abstraction"]);
+  });
+
+  // The shape checks run on what the parser built, so the parser must not turn
+  // a malformed map into a default first. MUTATION: `raw.pass_tiers ?? {}` and
+  // `raw.pass_models ?? {}` in parseModels instead of lensTable — this fails.
+  it("refuses a per-lens map that is not a table, instead of defaulting it", () => {
+    for (const bad of [[], false, 0, "pass-ui"]) {
+      expect(() => parseModels({ pass_tiers: bad }), `pass_tiers ${String(bad)}`).toThrow(
+        /\[models\.pass_tiers\] must be a table/,
+      );
+      expect(() => parseModels({ pass_models: bad }), `pass_models ${String(bad)}`).toThrow(
+        /\[models\.pass_models\] must be a table/,
+      );
+    }
+    expect(parseModels({}).pass_models).toEqual({});
   });
 
   it("a hand-built config naming pass-validate still plans the validator", () => {

@@ -415,7 +415,7 @@ describe("the closed tag grammar", () => {
           createReview: async () => ({ executed: true, response: { id: 1, comments: [] } }),
         } as never,
         store: {
-          registerBotComment: () => {},
+          registerGatedBotComment: () => {},
           logEvent: (kind: string, _pr: number | null, payload: unknown) =>
             events.push({ kind, payload }),
         } as never,
@@ -529,7 +529,7 @@ describe("submitReview", () => {
     });
 
   function fakeStore() {
-    return { registerBotComment: vi.fn(), logEvent: vi.fn() };
+    return { registerGatedBotComment: vi.fn(), logEvent: vi.fn() };
   }
 
   it("registers every posted comment id when the call executed", async () => {
@@ -542,8 +542,8 @@ describe("submitReview", () => {
     const out = await submitReview({ adapter, store }, review());
 
     expect(out.registered).toEqual([901]);
-    expect(store.registerBotComment).toHaveBeenCalledWith(900, 11, "review", null);
-    expect(store.registerBotComment).toHaveBeenCalledWith(901, 11, "review_comment", null);
+    expect(store.registerGatedBotComment).toHaveBeenCalledWith(900, 11, "review", null);
+    expect(store.registerGatedBotComment).toHaveBeenCalledWith(901, 11, "review_comment", null);
     expect(out.needs_backfill).toBe(false);
   });
 
@@ -556,8 +556,8 @@ describe("submitReview", () => {
     };
     await submitReview({ adapter, store }, review(), 3);
 
-    expect(store.registerBotComment).toHaveBeenCalledWith(900, 11, "review", 3);
-    expect(store.registerBotComment).toHaveBeenCalledWith(901, 11, "review_comment", 3);
+    expect(store.registerGatedBotComment).toHaveBeenCalledWith(900, 11, "review", 3);
+    expect(store.registerGatedBotComment).toHaveBeenCalledWith(901, 11, "review_comment", 3);
   });
 
   it("records the intent only in dry-run and asks for a registry backfill", async () => {
@@ -569,11 +569,46 @@ describe("submitReview", () => {
 
     expect(out.registered).toEqual([]);
     expect(out.needs_backfill).toBe(true);
-    expect(store.registerBotComment).not.toHaveBeenCalled();
+    expect(store.registerGatedBotComment).not.toHaveBeenCalled();
     expect(store.logEvent).toHaveBeenCalledWith(
       "review_post_intent",
       11,
       expect.objectContaining({ inline: 1 }),
+    );
+  });
+
+  // A guard may soften the review on the gate (guard 1: REQUEST_CHANGES →
+  // COMMENT; guard 4 and person mode: APPROVE → COMMENT): the audit says what
+  // GitHub received, from its answer, and what was asked beside it.
+  // MUTATION: log `payload.event` as the posted event again — this fails.
+  it("logs the event GitHub received, not the one asked for", async () => {
+    const store = fakeStore();
+    const adapter = {
+      createReview: vi.fn().mockResolvedValue({
+        executed: true,
+        response: { id: 900, state: "COMMENTED", comments: [{ id: 901 }] },
+      }),
+    };
+    await submitReview({ adapter, store }, review());
+    expect(store.logEvent).toHaveBeenCalledWith(
+      "review_posted",
+      11,
+      expect.objectContaining({ event: "COMMENT", requested: "REQUEST_CHANGES" }),
+    );
+  });
+
+  // Honest unknown: an answer that does not say what was posted is null,
+  // never the event that was asked for.
+  it("logs the received event as unknown when GitHub's answer does not say", async () => {
+    const store = fakeStore();
+    const adapter = {
+      createReview: vi.fn().mockResolvedValue({ executed: true, response: { id: 900 } }),
+    };
+    await submitReview({ adapter, store }, review());
+    expect(store.logEvent).toHaveBeenCalledWith(
+      "review_posted",
+      11,
+      expect.objectContaining({ event: null, requested: "REQUEST_CHANGES" }),
     );
   });
 

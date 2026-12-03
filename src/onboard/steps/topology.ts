@@ -34,7 +34,13 @@
 // demoted if it no longer holds. Nothing is torn down behind the operator's
 // back: a stack on the machine they are switching away from keeps running
 // until they stop it, and this step says so.
-import { CHOICE_KEYS, TOPOLOGY_CHOICES, memberOf, type Topology } from "../choices.js";
+import {
+  CHOICE_KEYS,
+  TOPOLOGY_CHOICES,
+  memberOf,
+  trimmedString,
+  type Topology,
+} from "../choices.js";
 import type { CheckResult, OnboardingStep, StepReport } from "../engine.js";
 
 export const TOPOLOGY_STEP_ID = "topology";
@@ -64,8 +70,7 @@ export function topologyRecorded(choices: Readonly<Record<string, unknown>>): To
 }
 
 export function sshAliasOf(choices: Readonly<Record<string, unknown>>): string {
-  const raw = choices[SSH_ALIAS_CHOICE_KEY];
-  return typeof raw === "string" ? raw.trim() : "";
+  return trimmedString(choices[SSH_ALIAS_CHOICE_KEY]);
 }
 
 /** An ssh alias as it appears in ~/.ssh/config — a Host name, not a URL.
@@ -162,8 +167,7 @@ function aliasOf(
   input: Readonly<Record<string, unknown>>,
   choices: Readonly<Record<string, unknown>>,
 ): string {
-  const raw = input.ssh_host ?? input.alias;
-  const typed = typeof raw === "string" ? raw.trim() : "";
+  const typed = trimmedString(input.ssh_host ?? input.alias);
   return typed !== "" ? typed : sshAliasOf(choices);
 }
 

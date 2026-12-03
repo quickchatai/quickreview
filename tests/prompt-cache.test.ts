@@ -243,23 +243,66 @@ describe("the pack-first payload (child side)", () => {
     expect(packFirstPayload(null, lens, "PACK")).toBeUndefined();
   });
 
-  // Inside the API family the rewrite is still fail-open. At the pinned pi the
-  // codex request carries the system prompt in `instructions`; the other two
-  // Responses APIs send it as the first message of `input`, with no
-  // `instructions` at all, and such a request goes out as pi built it.
+  // From pi 1.6 the codex request carries no `instructions`: the system prompt
+  // is the developer item right after the tool declarations, which is the head
+  // of the input when a request declares no tools (pi 1.7.0's own request,
+  // tests/lens-cache.test.ts "pi builds every API of the family in a shape the
+  // rewrite reads"). That item stays where pi put it, ahead of the pack, in a
+  // warm-up and in a lens alike.
   // MUTATION: default a missing `instructions` to "" in packFirstPayload - the
   // warm-up form then puts the pack ahead of the system message and this fails.
-  it("fail-open inside the family: a request with its system prompt in the input is sent as it came", () => {
+  it("a request with its system prompt at the head of the input keeps it ahead of the pack", () => {
+    const task = {
+      role: "user",
+      content: [{ type: "input_text", text: "Task: Task file: /x.md." }],
+    };
     const inInput = (system: string) => ({
       model: "gpt-6.1-sol",
-      input: [
-        { role: "developer", content: system },
-        { role: "user", content: [{ type: "input_text", text: "Task: Task file: /x.md." }] },
-      ],
+      input: [{ role: "developer", content: system }, task],
       prompt_cache_key: "k",
     });
-    expect(packFirstPayload(inInput(piInstructions(lens)), lens, "PACK")).toBeUndefined();
-    expect(packFirstPayload(inInput(base), "", "PACK")).toBeUndefined();
+    const pack = { role: "user", content: [{ type: "input_text", text: "PACK" }] };
+    const closing = { role: "user", content: [{ type: "input_text", text: PACK_CLOSING }] };
+    const cwd = "\n\n<cwd>\n/opt/quickreview/sandbox\n</cwd>";
+    const warm = packFirstPayload(inInput(base), "", "PACK")!;
+    expect(warm.instructions).toBeUndefined();
+    expect(warm.input).toEqual([{ role: "developer", content: base }, pack, task]);
+    const lensed = packFirstPayload(inInput(piInstructions(lens)), lens, "PACK")!;
+    expect(lensed.instructions).toBeUndefined();
+    expect(lensed.input).toEqual([
+      { role: "developer", content: `${base}${cwd}` },
+      pack,
+      closing,
+      { role: "developer", content: [{ type: "input_text", text: lens }] },
+      task,
+    ]);
+  });
+
+  // Inside the API family the rewrite is still fail-open: a system prompt in
+  // the input anywhere but where pi puts it (the string item right after the
+  // tool declarations) is not one the rewrite reads, and the request goes out
+  // as it came.
+  // MUTATION: in packFirstPayload take the first developer item of the input,
+  // wherever it is, as the system prompt - the first case is rewritten and this fails.
+  it("fail-open inside the family: a system prompt in the input where pi does not put it is sent as it came", () => {
+    const task = {
+      role: "user",
+      content: [{ type: "input_text", text: "Task: Task file: /x.md." }],
+    };
+    const late = (system: string) => ({
+      model: "gpt-6.1-sol",
+      input: [task, { role: "developer", content: system }],
+      prompt_cache_key: "k",
+    });
+    expect(packFirstPayload(late(piInstructions(lens)), lens, "PACK")).toBeUndefined();
+    expect(packFirstPayload(late(base), "", "PACK")).toBeUndefined();
+    // Its content as message parts, not the one string pi sends.
+    const parts = {
+      model: "gpt-6.1-sol",
+      input: [{ role: "developer", content: [{ type: "input_text", text: base }] }, task],
+      prompt_cache_key: "k",
+    };
+    expect(packFirstPayload(parts, "", "PACK")).toBeUndefined();
   });
 });
 

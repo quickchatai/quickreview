@@ -174,9 +174,11 @@ function fakeTerminal(): {
       // The first frame is the first write that carries the LAYOUT (its top
       // bar), not the alt-screen switch alone: a cleared screen with nothing
       // on it is not a frame, and everything external must be behind the
-      // real one.
+      // real one. The bar itself, not the word: a pre-start notice line can
+      // name a `quickreview-…` container, and marking the paint there would
+      // count everything between it and the real frame as behind the frame.
       const log = startupLog();
-      if (log.paintedAt === undefined && stripAnsi(s).includes("quickreview")) {
+      if (log.paintedAt === undefined && /┌ quickreview/.test(stripAnsi(s))) {
         log.paintedAt = log.entries.length;
         log.entries.push("FIRST PAINT");
         resolvePainted();
@@ -533,6 +535,43 @@ describe("the first frame (structural, not timed)", () => {
   });
 });
 
+describe("`s` after quit", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "qcr-startup-quit-"));
+  const savedPort = process.env.QCR_MEMORY_PORT;
+  const savedGateway = process.env.QCR_MEMORY_GATEWAY;
+  const realFetch = globalThis.fetch;
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+    if (savedPort === undefined) delete process.env.QCR_MEMORY_PORT;
+    else process.env.QCR_MEMORY_PORT = savedPort;
+    if (savedGateway === undefined) delete process.env.QCR_MEMORY_GATEWAY;
+    else process.env.QCR_MEMORY_GATEWAY = savedGateway;
+  });
+  afterAll(() => {
+    rmSync(tmp, { recursive: true, force: true });
+  });
+
+  // MUTATION: run `fn()` on the quit path of onRealTerminal again, and drop
+  // the isStopped() checks in the reconnect chain (src/tui/index.ts) — the
+  // passphrase prompt (`ssh -M …` on the real terminal) starts on the shell
+  // the operator quit back to, and this fails.
+  it("a quit while `s` is still probing never starts the passphrase prompt afterwards", async () => {
+    const h = await startTui(tmp);
+    await board(h);
+    // The bring-up's own triage first: from here on, every probe is `s`'s.
+    await pollUntil(() => h.frame().includes("ssh-add"));
+    const before = h.log.entries.length;
+    h.input.emit("data", Buffer.from("s")); // re-check: the probes start…
+    await h.stop(); // …and the operator quits (Ctrl-C ×2) before they answer
+    const after = h.log.entries.slice(before);
+    expect(after.some((e) => e.startsWith("execFile ssh"))).toBe(true); // `s` did probe
+    expect(
+      after.filter((e) => e.startsWith("spawnSync ssh")),
+      "an interactive ssh ran after quit",
+    ).toEqual([]);
+  });
+});
+
 // ---- ssh triage: three classes, three causes, three remedies ----------------
 
 describe("connection triage", () => {
@@ -592,6 +631,43 @@ describe("connection triage", () => {
     expect(d.cause).toContain("no ssh agent is reachable");
     expect(d.remedy).toContain("ssh-agent -s");
     expect(d.remedy).toContain("ssh-add /home/x/.ssh/google_compute_engine");
+  });
+
+  // MUTATION: drop the `then` sshAddFix sets in src/tui/sshtriage.ts, or set
+  // it for a reachable agent too — this fails: the agent the remedy starts is
+  // one this TUI has no SSH_AUTH_SOCK for.
+  it("with no agent, says to start the TUI again from the shell that starts one, outside the pasted command", async () => {
+    const { classifyConnection, diagnosisLine } = await import("../src/tui/sshtriage.js");
+    const { unknownSourceLines } = await import("../src/tui/board.js");
+    const { newAgentFollowUp } = await import("../src/ssh-observation.js");
+    // Both no-agent-key branches: ssh said publickey, and ssh said nothing.
+    for (const stderr of ["Permission denied (publickey).", ""]) {
+      const d = classifyConnection({
+        ...base,
+        agent: { reachable: false, identities: [] },
+        connect: { ok: false, stderr, timedOut: false },
+      });
+      expect(d.kind).toBe("no-agent-key");
+      // The one wording onboarding's ssh step uses, for this TUI's own verb.
+      expect(d.then).toBe(`${newAgentFollowUp("qcr tui")}.`);
+      expect(d.then).toMatch(/SSH_AUTH_SOCK/);
+      expect(d.then).toMatch(/start `qcr tui` again from that same shell/);
+      // The command to paste stays a command.
+      expect(d.remedy).toBe('eval "$(ssh-agent -s)" && ssh-add /home/x/.ssh/google_compute_engine');
+      expect(diagnosisLine(d)).toContain(d.then!);
+      const lines = unknownSourceLines(d, 400).map(stripAnsi);
+      const command = lines.findIndex((l) => l.trim() === d.remedy);
+      expect(command).toBeGreaterThan(-1);
+      expect(lines[command + 1]?.trim()).toBe(d.then);
+    }
+    // An agent this TUI reaches needs no restart: the ssh-add line is enough.
+    const reached = classifyConnection({
+      ...base,
+      agent: { reachable: true, identities: [] },
+      connect: { ok: false, stderr: "Permission denied (publickey).", timedOut: false },
+    });
+    expect(reached.then).toBeUndefined();
+    expect(unknownSourceLines(reached, 400).map(stripAnsi).join("\n")).not.toMatch(/SSH_AUTH_SOCK/);
   });
 
   it("calls a wedged ControlMaster by its name and gives `ssh -O exit`", async () => {
@@ -678,6 +754,37 @@ describe("connection triage", () => {
     expect(agentHoldsIdentity({ ...probes, identityFingerprint: "SHA256:zzz" })).toBe("yes");
   });
 
+  // The agent holds the very key ssh offered (its fingerprint is listed), so
+  // `ssh-add` of it again cannot change the answer — the host is refusing
+  // that key, or gave up before reaching it. MUTATION: drop the
+  // `holdsKey === "yes"` branch ahead of the key case in classifyConnection —
+  // this fails.
+  it("does not answer a refusal of a key the agent already holds with ssh-add", async () => {
+    const { classifyConnection } = await import("../src/tui/sshtriage.js");
+    const { unknownSourceLines } = await import("../src/tui/board.js");
+    for (const stderr of [
+      "example-vm: Permission denied (publickey).",
+      "Received disconnect from 10.0.0.5 port 22:2: Too many authentication failures",
+    ]) {
+      const d = classifyConnection({
+        ...base,
+        identityFingerprint: "SHA256:abc",
+        agent: {
+          reachable: true,
+          identities: ["256 SHA256:abc /home/x/.ssh/google_compute_engine (ED25519)"],
+        },
+        connect: { ok: false, stderr, timedOut: false },
+      });
+      expect(d.remedy, stderr).not.toContain("ssh-add");
+      expect(d.remedy).toBe("ssh -v example-vm true");
+      expect(d.kind).not.toBe("no-agent-key");
+      expect(d.cause).toContain("already holds /home/x/.ssh/google_compute_engine");
+      expect(d.detail).toBe(stderr);
+      // …and the board does not offer `s` as a passphrase prompt for it.
+      expect(unknownSourceLines(d, 400).map(stripAnsi).join("\n")).not.toMatch(/passphrase/);
+    }
+  });
+
   it("keeps the diagnostic probe read-only AND verifying — behaviourally", async () => {
     const { TUI_DEFAULTS } = await import("../src/config.js");
     const { classifyConnection, triageConnection } = await import("../src/tui/sshtriage.js");
@@ -745,7 +852,21 @@ describe("connection triage", () => {
     // The socket itself cannot be stat'd, but its DIRECTORY answers the only
     // question that matters — is multiplexing configured here at all. Bailing
     // to "" would demote a wedged master to `unknown` and lose the remedy.
-    expect(controlSocketPresent(path, (p) => p === "/home/x/.ssh")).toBe(true);
+    expect(
+      controlSocketPresent(
+        path,
+        (p) => p === "/home/x/.ssh",
+        () => true,
+      ),
+    ).toBe(true);
+    // A bare directory is not a control socket: no socket in it, no wedge.
+    expect(
+      controlSocketPresent(
+        path,
+        (p) => p === "/home/x/.ssh",
+        () => false,
+      ),
+    ).toBe(false);
     const d = classifyConnection({
       ...base,
       controlPath: path,
@@ -857,7 +978,9 @@ describe("connection triage", () => {
       exists: (p: string) => p === "/home/x/.ssh/derived_key",
       run: () => ({ stdout: "identityfile ~/.ssh/other\nidentityfile ~/.ssh/derived_key\n" }),
     });
-    expect(key).toBe("/home/x/.ssh/derived_key");
+    // Spelled as ssh -G spelled it: the forward can run in the TUI's
+    // container, whose home is not the operator's shell's.
+    expect(key).toBe("~/.ssh/derived_key");
     const auth = forward.relayFailureCause(
       { ...cfg, identity: undefined },
       "Permission denied (publickey).",
@@ -867,7 +990,7 @@ describe("connection triage", () => {
         run: () => ({ stdout: "identityfile ~/.ssh/derived_key\n" }),
       },
     );
-    expect(auth.remedy).toBe("ssh-add /home/x/.ssh/derived_key");
+    expect(auth.remedy).toBe("ssh-add ~/.ssh/derived_key");
   });
 
   it("is silent when the master is alive, and never spawns ssh in local mode", async () => {
@@ -904,7 +1027,9 @@ describe("connection triage", () => {
     });
     expect(absent.kind).toBe("local-down");
     expect(absent.cause).toMatch(/no daemon container quickreview-daemon-1/);
-    expect(absent.remedy).toBe("docker compose --project-directory /srv/qcr up -d");
+    // TUI_DEFAULTS has sudo_docker on: the probe ran `sudo -n docker`, so the
+    // command this user pastes needs sudo too.
+    expect(absent.remedy).toBe("sudo docker compose --project-directory /srv/qcr up -d");
     expect(diagnosisLine(absent)).not.toMatch(/ssh/);
     const stopped = await triageConnection(local, {
       projectDir: "/srv/qcr",
@@ -931,6 +1056,75 @@ describe("connection triage", () => {
     expect(seen[0]?.slice(0, 3)).toEqual(["sudo", "-n", "docker"]);
     expect(denied.kind).toBe("local-docker");
     expect(denied.cause).toMatch(/sudo_docker/);
+  });
+
+  // MUTATION: build composeUpRemedy's (or the `docker info` remedies')
+  // command from a bare "docker" — this fails: a user who needs sudo for
+  // Docker gets a command that answers "permission denied".
+  it("keeps sudo in every local remedy when this user reaches Docker through it", async () => {
+    const { TUI_DEFAULTS } = await import("../src/config.js");
+    const { triageConnection } = await import("../src/tui/sshtriage.js");
+    const local = { ...TUI_DEFAULTS, target: "local" as const, container: "quickreview-daemon-1" };
+    const answer = (
+      res: Partial<{ status: number | null; stdout: string; stderr: string; timedOut: boolean }>,
+    ) => ({
+      run: async () => ({ status: 1, stdout: "", stderr: "", timedOut: false, ...res }),
+    });
+    for (const [sudo, docker] of [
+      [true, "sudo docker"],
+      [false, "docker"],
+    ] as const) {
+      const cfg = { ...local, sudo_docker: sudo };
+      const stopped = await triageConnection(cfg, {
+        projectDir: "/srv/qcr",
+        ...answer({ status: 0, stdout: "exited\n" }),
+      });
+      expect(stopped.remedy).toBe(`${docker} compose --project-directory /srv/qcr up -d`);
+      const slow = await triageConnection(cfg, answer({ status: null, timedOut: true }));
+      expect(slow.kind).toBe("local-docker");
+      expect(slow.remedy).toBe(`${docker} info`);
+      const odd = await triageConnection(
+        cfg,
+        answer({ stderr: "Error response from daemon: boom\n" }),
+      );
+      expect(odd.remedy).toBe(`${docker} info`);
+    }
+  });
+
+  // `docker start` can only start a container that exists. Without the
+  // project directory, an ABSENT container gets the compose command, run
+  // from the stack's directory — never a `docker start` that answers "No
+  // such container". MUTATION: return `docker start` for the absent case in
+  // composeUpRemedy — this fails.
+  it("without a project directory, starts a stopped container and composes an absent one", async () => {
+    const { TUI_DEFAULTS } = await import("../src/config.js");
+    const { triageConnection } = await import("../src/tui/sshtriage.js");
+    const local = {
+      ...TUI_DEFAULTS,
+      target: "local" as const,
+      container: "quickreview-daemon-1",
+      sudo_docker: false,
+    };
+    const absent = await triageConnection(local, {
+      run: async () => ({
+        status: 1,
+        stdout: "",
+        stderr: "Error: No such object: quickreview-daemon-1\n",
+        timedOut: false,
+      }),
+    });
+    expect(absent.kind).toBe("local-down");
+    expect(absent.remedy).not.toContain("docker start");
+    expect(absent.remedy).toMatch(/^docker compose up -d +# .*compose file/);
+    const stopped = await triageConnection(local, {
+      run: async () => ({ status: 0, stdout: "exited\n", stderr: "", timedOut: false }),
+    });
+    expect(stopped.remedy).toBe("docker start quickreview-daemon-1");
+    const sudoStopped = await triageConnection(
+      { ...local, sudo_docker: true },
+      { run: async () => ({ status: 0, stdout: "exited\n", stderr: "", timedOut: false }) },
+    );
+    expect(sudoStopped.remedy).toBe("sudo docker start quickreview-daemon-1");
   });
 
   it("an EMPTY ssh_host is unconfigured: one precise remedy, and no ssh is ever spawned", async () => {
@@ -1007,7 +1201,69 @@ describe("connection triage", () => {
     const connect = seen.find((a) => a.includes("true"));
     expect(connect).toContain("BatchMode=yes");
     expect(d.kind).toBe("no-agent-key");
-    expect(d.remedy).toBe("ssh-add /home/x/.ssh/google_compute_engine");
+    // ssh -G said `~/.ssh/…`: the operator's shell expands it (see below).
+    expect(d.remedy).toBe("ssh-add ~/.ssh/google_compute_engine");
+  });
+
+  // The TUI can run in a container (the host wrapper's), whose home is not
+  // the operator's, and the remedy is pasted into the HOST shell. A `~/`
+  // identity is therefore printed as `~/`, for that shell to expand; only the
+  // local probes (does it exist, its .pub fingerprint) expand it here.
+  // MUTATION: map triageConnection's identityFiles through expandHome before
+  // classifying (as it did) — this fails: the remedy names /home/qcr.
+  it("prints a home-relative identity as ~/, never expanded against this process's home", async () => {
+    const { TUI_DEFAULTS } = await import("../src/config.js");
+    const { triageConnection } = await import("../src/tui/sshtriage.js");
+    const triage = (dump: string, exists: (p: string) => boolean) => {
+      const seen: string[][] = [];
+      return triageConnection(TUI_DEFAULTS, {
+        home: "/home/qcr", // the container's own home
+        exists,
+        run: async (cmd, argv) => {
+          seen.push([cmd, ...argv]);
+          if (cmd === "ssh" && argv[0] === "-G")
+            return { status: 0, stdout: dump, stderr: "", timedOut: false };
+          if (cmd === "ssh-add")
+            return {
+              status: 1,
+              stdout: "The agent has no identities.\n",
+              stderr: "",
+              timedOut: false,
+            };
+          if (cmd === "ssh-keygen")
+            return {
+              status: 0,
+              stdout: "256 SHA256:abc k (ED25519)\n",
+              stderr: "",
+              timedOut: false,
+            };
+          return {
+            status: 255,
+            stdout: "",
+            stderr: "Permission denied (publickey).",
+            timedOut: false,
+          };
+        },
+      }).then((d) => ({ d, seen }));
+    };
+    // The keys are not mounted into the container: ssh named them, nothing exists.
+    const unmounted = await triage(
+      "identityfile ~/.ssh/id_ed25519\nidentityfile /keys/abs_key\n",
+      () => false,
+    );
+    expect(unmounted.d.remedy).toBe("ssh-add ~/.ssh/id_ed25519");
+    expect(unmounted.d.cause).not.toContain("/home/qcr");
+    // Where the key does exist here, it is probed — and fingerprinted — at its
+    // local path, and still printed for the shell to expand.
+    const local = await triage(
+      "identityfile ~/.ssh/other\nidentityfile ~/.ssh/my key\n",
+      (p) => p === "/home/qcr/.ssh/my key" || p === "/home/qcr/.ssh/my key.pub",
+    );
+    expect(local.d.remedy).toBe("ssh-add ~/'.ssh/my key'");
+    expect(local.seen).toContainEqual(["ssh-keygen", "-lf", "/home/qcr/.ssh/my key.pub"]);
+    // An absolute identity is the operator's own path: printed as it is.
+    const absolute = await triage("identityfile /keys/abs_key\n", () => false);
+    expect(absolute.d.remedy).toBe("ssh-add /keys/abs_key");
   });
 });
 
@@ -1487,6 +1743,7 @@ describe("actions are never taken on unfetched values", () => {
       view: {},
       notice: () => {},
       repaint: () => {},
+      whenPainted: () => {}, // never run: no first frame, so no ceremony restore
       ssh: async () => ({ ok: false, stdout: "", stderr: "", code: 1 }),
     } as never;
     const st = installDeployHooks(
@@ -1594,7 +1851,8 @@ describe("published facts are never invented either", () => {
     expect(deploy).toContain("commits waiting to ship: UNKNOWN");
     const board = boardAnswer(dir, now);
     expect(board).toContain("dry run: UNKNOWN");
-    expect(board).toContain("open PRs: UNKNOWN");
+    expect(board).toContain("tracked PRs (not closed): UNKNOWN");
+    expect(board).toContain("open PRs offered for review (not tracked): UNKNOWN");
     rmSync(dir, { recursive: true, force: true });
   });
 });

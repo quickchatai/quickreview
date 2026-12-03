@@ -46,73 +46,55 @@ type Row = [
 ];
 
 const PICKS: Row[] = [
-  ["amazon-bedrock", 156, "us.anthropic.claude-opus-5-5", "openai.gpt-6.1-sol", "ratio 0.50"],
-  ["ant-ling", 1, "Ring-2.6-1T", "Ring-2.6-1T", "default"],
+  ["amazon-bedrock", 159, "us.anthropic.claude-opus-5-5", "openai.gpt-6.2-astra", "ratio 2.00"],
+  ["ant-ling", 4, "Ling-3.1-flash", "Ling-3.1-flash", "guard: Ling-3.2-flash"],
   ["anthropic", 15, "claude-opus-5-5", "claude-opus-5-5", "default"],
-  ["azure", 22, "gpt-6.1-sol", "gpt-6.1-sol", "default"],
-  ["baseten", 9, "zai-org/GLM-5.3", "zai-org/GLM-5.3", "default"],
+  ["azure", 23, "gpt-6.2-sol", "gpt-6.2-astra", "ratio 4.00"],
+  ["baseten", 12, "zai-org/GLM-5.3", "zai-org/GLM-5.3", "default"],
   ["cerebras", 2, "gpt-oss-120b", "qwen-3.8-27b", "ratio 2.25"],
-  [
-    "cloudflare-ai-gateway",
-    41,
-    "workers-ai/@cf/moonshotai/kimi-k2.7-code",
-    "gpt-6.1-sol",
-    "ratio 2.42",
-  ],
-  [
-    "cloudflare-workers-ai",
-    13,
-    "@cf/moonshotai/kimi-k2.7-code",
-    "@cf/zai-org/glm-5.3",
-    "ratio 1.17",
-  ],
+  ["cloudflare-ai-gateway", 39, "workers-ai/@cf/zai-org/glm-5.3", "gpt-6.2-astra", "ratio 8.28"],
+  ["cloudflare-workers-ai", 8, "@cf/zai-org/glm-5.3", "@cf/zai-org/glm-5.3", "default"],
   ["deepseek", 2, "deepseek-v4-pro", "deepseek-v4-pro", "default"],
   [
     "fireworks",
-    18,
+    25,
     "accounts/fireworks/models/kimi-k3",
-    "accounts/fireworks/models/kimi-k3",
-    "default",
+    "accounts/fireworks/models/qwen4-max",
+    "ratio 0.33",
   ],
-  ["github-copilot", 27, "gpt-6.1-sol", "gpt-6.1-sol", "default"],
-  ["google", 19, "gemini-4-argon", "gemini-4-argon", "default"],
-  ["google-vertex", 10, "gemini-4-argon", "gemini-4-argon", "default"],
-  ["groq", 5, "openai/gpt-oss-120b", "qwen/qwen3.8-27b", "ratio 6.40"],
-  ["huggingface", 48, "moonshotai/Kimi-K2.7-Code", "zai-org/GLM-5.3", "ratio 1.17"],
+  ["github-copilot", 32, "gpt-6.1-sol", "gpt-6.2-astra", "ratio 4.00"],
+  ["google", 21, "gemini-4-argon", "gemini-4-neon", "ratio 1.50"],
+  ["google-vertex", 14, "gemini-4-argon", "gemini-4-neon", "ratio 1.50"],
+  ["groq", 4, "openai/gpt-oss-120b", "qwen/qwen3.8-27b", "ratio 6.40"],
+  ["huggingface", 67, "moonshotai/Kimi-K2.7-Code", "zai-org/GLM-5.3", "ratio 0.41"],
   ["kimi-coding", 3, "kimi-for-coding", "k3.1-pro", "ratio 2.42"],
   ["meta", 5, "muse-spark-1.3", "muse-spark-1.3", "default"],
   ["minimax", 3, "MiniMax-M3", "MiniMax-M3.1-Flash", "ratio 0.50"],
   ["minimax-cn", 3, "MiniMax-M3", "MiniMax-M3.1-Flash", "ratio 0.48"],
-  ["mistral", 12, "devstral-medium-latest", "zai-glm-5-3", "ratio 2.42"],
+  ["mistral", 11, "mistral-medium-latest", "zai-glm-5-3", "ratio 0.64"],
   ["moonshotai", 4, "kimi-k2.7-code", "kimi-k3.1-pro", "ratio 2.42"],
   ["moonshotai-cn", 4, "kimi-k2.7-code", "kimi-k3.1-pro", "ratio 2.42"],
-  [
-    "nvidia",
-    15,
-    "nvidia/nemotron-3.5-super-vl-120b-a12b",
-    "z-ai/glm-5.3-flash",
-    "unpriced default",
-  ],
-  ["openai", 21, "gpt-6.1-sol", "gpt-6.1-sol", "default"],
-  ["openai-codex", 8, "gpt-6.1-sol", "gpt-6.1-sol", "default"],
-  ["opencode", 71, "kimi-k2.7-code", "gpt-6.1-sol", "ratio 2.42"],
-  ["opencode-go", 29, "kimi-k3.1-pro", "kimi-k3.1-pro", "guard: gpt-6-luna"],
-  ["openrouter", 246, "moonshotai/kimi-k2.7-code", "openai/gpt-6.1-sol", "ratio 2.93"],
+  ["nvidia", 9, "nvidia/nemotron-3.5-super-vl-120b-a12b", "z-ai/glm-5.3-flash", "unpriced default"],
+  ["openai", 22, "gpt-6.2-sol", "gpt-6.2-astra", "ratio 4.00"],
+  ["openai-codex", 10, "gpt-6.2-sol", "gpt-6.2-astra", "ratio 4.00"],
+  ["opencode", 70, "kimi-k2.7-code", "gpt-6.2-astra", "ratio 9.70"],
+  ["opencode-go", 28, "kimi-k3.1-pro", "kimi-k3.1-pro", "guard: gpt-6-luna"],
+  ["openrouter", 258, "moonshotai/kimi-k2.7-code", "openai/gpt-6.2-astra", "ratio 13.33"],
   ["qwen-token-plan", 18, "qwen3.8-max", "glm-5.3", "unpriced default"],
   ["qwen-token-plan-cn", 18, "qwen3.8-max", "glm-5.3", "unpriced default"],
-  ["qwen-token-plan-individual", 9, "qwen3.8-max", "glm-5.3", "unpriced default"],
-  ["qwen-token-plan-individual-cn", 9, "qwen3.8-max", "glm-5.3", "unpriced default"],
-  ["radius", 34, "balanced", "gpt-6.1-sol", "ratio 0.67"],
-  ["together", 15, "moonshotai/Kimi-K3", "zai-org/GLM-5.3", "ratio 0.32"],
+  ["qwen-token-plan-individual", 11, "qwen3.8-max", "glm-5.3", "unpriced default"],
+  ["qwen-token-plan-individual-cn", 11, "qwen3.8-max", "glm-5.3", "unpriced default"],
+  ["radius", 38, "balanced", "gpt-6.2-astra", "ratio 2.67"],
+  ["together", 21, "moonshotai/Kimi-K3", "zai-org/GLM-5.3", "ratio 0.32"],
   ["typesafe", 0, null, null, "none"],
-  ["vercel-ai-gateway", 142, "zai/glm-5.3", "openai/gpt-6.1-sol", "ratio 2.07"],
+  ["vercel-ai-gateway", 143, "zai/glm-5.3", "openai/gpt-6.2-astra", "ratio 8.28"],
   ["xai", 4, "grok-4.7", "grok-4.7", "default"],
   ["xiaomi", 2, "mimo-v2.6-pro", "mimo-v2.6-pro", "default"],
   ["xiaomi-token-plan-ams", 2, "mimo-v2.6-pro", "mimo-v2.6-pro", "default"],
   ["xiaomi-token-plan-cn", 2, "mimo-v2.6-pro", "mimo-v2.6-pro", "default"],
   ["xiaomi-token-plan-sgp", 2, "mimo-v2.6-pro", "mimo-v2.6-pro", "default"],
-  ["zai", 4, "glm-5.3", "glm-5.3", "default"],
-  ["zai-coding-cn", 2, "glm-5.3", "glm-5.3", "default"],
+  ["zai", 5, "glm-5.3", "glm-5.3", "guard: glm-5.4"],
+  ["zai-coding-cn", 3, "glm-5.3", "glm-5.3", "guard: glm-5.4"],
 ];
 
 /** The provider's chat models, as the rule reads them. */
@@ -144,9 +126,10 @@ function rowOf(provider: string): Row {
 }
 
 describe("the pick rule over pi's catalog", () => {
-  // MUTATION: set GUARD_RATIO to 0.5 in modelpick.ts — the `openai` row
-  // (0.34) and the `together` row (0.32) fall back to pi's default and this
-  // fails. Set it to 0.01 and the `opencode-go` row runs the small tier.
+  // MUTATION: set GUARD_RATIO to 0.5 in modelpick.ts — the `together`
+  // (0.32), `fireworks` (0.33) and `huggingface` (0.41) rows fall back to
+  // pi's default and this fails. Set it to 0.01 and the `opencode-go` row
+  // runs the small tier.
   // MUTATION: return `ranked` unfiltered from withoutVariants — the
   // `vercel-ai-gateway`, `fireworks`, `baseten` and `xiaomi` rows pick a
   // speed tier and this fails.
@@ -157,17 +140,23 @@ describe("the pick rule over pi's catalog", () => {
 
   // Stated apart from the table, so a re-snapshot of the table cannot move
   // one of these without this test saying so.
-  // MUTATION: set GUARD_RATIO to 0.5 in modelpick.ts — `openai` falls back
-  // to pi's older default and this fails.
+  // pi 1.7.0's catalog puts GPT-6.2 Astra beside GPT-6.2 Sol at the same
+  // version and four times the list price, and Gemini 4 Neon beside Argon at
+  // one and a half: the price tie-break picks the dearer one, as the rule
+  // states (docs/llm-setup.md), where pi's own default is Sol or Argon.
+  // MUTATION: set GUARD_RATIO to 0.5 in modelpick.ts — `together` falls back
+  // to pi's default and this fails.
   it("reproduces the picks the rule was chosen for", () => {
     const pick = (provider: string): string | undefined =>
       pickModel(chatModels(provider), defaultModelPerProvider[provider])?.model.id;
     for (const provider of ["openai", "azure", "radius", "opencode", "cloudflare-ai-gateway"])
-      expect(pick(provider), provider).toBe("gpt-6.1-sol");
+      expect(pick(provider), provider).toBe("gpt-6.2-astra");
     for (const provider of ["github-copilot", "openai-codex"])
-      expect(pick(provider), provider).toBe("gpt-6.1-sol");
+      expect(pick(provider), provider).toBe("gpt-6.2-astra");
     expect(pick("anthropic")).toBe("claude-opus-5-5");
-    expect(pick("google")).toBe("gemini-4-argon");
+    expect(pick("google")).toBe("gemini-4-neon");
+    // The newest at a third of pi's default's price is above the guard.
+    expect(pick("together")).toBe("zai-org/GLM-5.3");
     expect(pick("xai")).toBe("grok-4.7");
     expect(pick("deepseek")).toBe("deepseek-v4-pro");
     // The one aggregator whose newest version is a small tier: the guard

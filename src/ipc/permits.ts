@@ -102,13 +102,16 @@ export class PermitBroker {
 
   /** Resolves when `weight` permits are granted to `lensId` of the holder's
    * command; rejects `cancelled` if the wait is ended by a release or by the
-   * command ending. A weight is clamped to 1..ceiling, as the local semaphore does. */
+   * command ending. A weight is clamped to 1..ceiling, as the local semaphore does
+   * (src/engine/lens/semaphore.ts; src/ipc may not import it, so the
+   * test in tests/permit-broker.test.ts holds the two rules equal). */
   acquire(who: PermitHolder, lensId: string, weight = 1): Promise<void> {
+    // A newer generation of the command means the older worker is gone: its
+    // permits go first, so the newer one may reuse a lens id the older held.
+    this.dropWhere((e) => e.commandId === who.commandId && e.generation < who.generation, "stale");
     const key = keyOf(who.commandId, lensId);
     if (this.held.has(key) || this.queue.some((w) => keyOf(w.commandId, w.lensId) === key))
       return Promise.reject(new IpcError("bad_request", `lens ${lensId} already has a permit`));
-    // A newer generation of the command means the older worker is gone.
-    this.dropWhere((e) => e.commandId === who.commandId && e.generation < who.generation, "stale");
     const w = Math.max(1, Math.min(Math.trunc(weight) || 1, this.ceiling));
     return new Promise<void>((resolve, reject) => {
       this.queue.push({ ...who, lensId, weight: w, resolve, reject });

@@ -52,7 +52,8 @@ set -euo pipefail
 
 SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP="${QCR_ACTION_PATH:-$(cd "$SELF_DIR/.." && pwd)}"
-LOGIN_GID=4747
+# shellcheck source=launcher-common.sh
+. "$SELF_DIR/launcher-common.sh"
 
 # The environment names a model credential is forwarded under, by name only.
 # The Action runs before the image does and cannot ask pi, so the list is
@@ -107,6 +108,10 @@ OPENCODE_API_KEY
 OPENROUTER_API_KEY
 QWEN_TOKEN_PLAN_API_KEY
 QWEN_TOKEN_PLAN_CN_API_KEY
+QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY
+QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY
+QWEN_TOKEN_PLAN_TEAM_API_KEY
+QWEN_TOKEN_PLAN_TEAM_CN_API_KEY
 RADIUS_API_KEY
 TOGETHER_API_KEY
 TYPESAFE_API_KEY
@@ -147,17 +152,10 @@ resolve_image() {
   local image="${QCR_ACTION_IMAGE:-}"
   if [ -z "$image" ]; then
     command -v node >/dev/null 2>&1 || die "node is needed to read the image version from package.json (set the image input to skip it)"
-    image="$(node -e '
-      const pkg = require(process.argv[1]);
-      const m = /github\.com[/:]([^/]+)\/([^/]+?)(?:\.git)?$/.exec(pkg.repository?.url ?? "");
-      if (!m || !pkg.version) process.exit(1);
-      console.log("ghcr.io/" + m[1].toLowerCase() + "/" + m[2].toLowerCase() + ":" + pkg.version);
-    ' "$APP/package.json" 2>/dev/null)" ||
+    image="$(node "$SELF_DIR/image-from-package.mjs" "$APP/package.json" 2>/dev/null)" ||
       die "cannot tell the image from $APP/package.json (repository url, version): set the image input"
   fi
-  case "$image" in
-    '' | -* | *[!A-Za-z0-9._/:@-]*) die "the image \"$image\" is not an image reference" ;;
-  esac
+  qcr_valid_image_ref "$image" || die "the image \"$image\" is not an image reference"
   printf '%s\n' "$image"
 }
 

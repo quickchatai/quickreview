@@ -81,6 +81,36 @@ describe("resolveTuiRoute — the template config before onboarding has filled i
     ]);
   });
 
+  /** The settings a route note advises, as the operator would type them. */
+  const advised = (note: string): Partial<TuiConfig> => {
+    const advice = /\(set \[tui\] (.*) to make it explicit\)/.exec(note)?.[1] ?? "";
+    return Object.fromEntries(
+      [...advice.matchAll(/(\w+) = "([^"]*)"/g)].map((m) => [m[1], m[2]]),
+    ) as Partial<TuiConfig>;
+  };
+
+  // The inference rewrote the container as well as the target: advice that
+  // names only the target leaves the default container in the file, and the
+  // next start polls that one. MUTATION: advise only `target = "local"` —
+  // this fails.
+  it("following the note's advice reads the same daemon the inferred route reads", () => {
+    const local = facts({ checklist: checklist({ topology: "local" }), dockerSocketAccess: true });
+    const inferred = resolveTuiRoute(TEMPLATE, local);
+    const advice = advised(inferred.notes[0] ?? "");
+    const followed = resolveTuiRoute({ ...TEMPLATE, ...advice }, local);
+    expect(followed.notes).toEqual([]); // explicit now: nothing inferred
+    expect(followed.cfg).toEqual(inferred.cfg);
+    expect(advice).toEqual({ target: "local", container: COMPOSE_DAEMON_CONTAINER });
+
+    // An operator's own container was never rewritten, so it is not advised.
+    const own = { ...TEMPLATE, container: "acme-daemon-2" };
+    const ownInferred = resolveTuiRoute(own, local);
+    expect(advised(ownInferred.notes[0] ?? "")).toEqual({ target: "local" });
+    expect(resolveTuiRoute({ ...own, ...advised(ownInferred.notes[0] ?? "") }, local).cfg).toEqual(
+      ownInferred.cfg,
+    );
+  });
+
   it("an unrecorded topology on a compose project (.env pins QCR_VERSION) is local too", () => {
     const r = resolveTuiRoute(TEMPLATE, facts({ projectEnv: "QCR_UID=1000\nQCR_VERSION=1.1.0\n" }));
     expect(r.cfg.target).toBe("local");

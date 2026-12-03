@@ -1,10 +1,11 @@
-// The evidence copier's archive fallback, run for real
-// (acceptance 5): the listing and fetch scripts the copier sends to the VM run
-// under `sh` here, against a PR the real archiver archived — so `ls -1t` on
-// the archived gzips (their mtimes kept at the originals'), the `grep -v` that
-// skips a legacy session-at-close copy, and `zcat -t && zcat | head -c` are
-// all exercised, not just their argv. Only the `qcr why` answer is faked (it
-// would need the container's node and state.db).
+// The evidence copier's listings, run for real: the listing
+// and fetch scripts the copier sends to the VM run under `sh` here — against
+// a PR the real archiver archived (the newest-file pick over the archived
+// gzips, their mtimes kept at the originals'; the exclusion of a legacy
+// session-at-close copy; `zcat -t && zcat | head -c`), and against a live
+// sandbox root (the root check, the transcript the worker resumes, the
+// round's order). Only the `qcr why` answer is faked (it would need the
+// container's node and state.db).
 import { execFile } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -19,8 +20,10 @@ import {
   fetchArgv,
   type WhyRound,
 } from "../src/tui/evidence.js";
+import { newestSessionFile } from "../src/sessionjsonl.js";
+import { SshDigestFetcher } from "../src/tui/digesttab.js";
 import type { RemoteResult, SshRunner } from "../src/tui/remote.js";
-import { onArchiver, prFixture, type PrFixture } from "./helpers/archive-pr.js";
+import { onArchiver, prFixture, put, type PrFixture } from "./helpers/archive-pr.js";
 
 const open: PrFixture[] = [];
 const dirs: string[] = [];
@@ -115,11 +118,12 @@ describe("the archive fallback, run under a real shell", () => {
     expect(report.failures).toEqual([]);
     expect(report.copied).toEqual([`evidence: pr-${f.pr} round 1 copied (2 files, 2 archived)`]);
     const rd = store.roundDir(f.pr, 1);
-    // The newest top-level transcript (b), decompressed byte for byte — not
-    // the newer-dated legacy copy, and not the nested one the live glob would
-    // not have read either.
-    const b = f.transcripts[1]!;
-    expect(readFileSync(join(rd, "session.jsonl")).equals(f.bytes.get(b)!)).toBe(true);
+    // The newest transcript anywhere under the PR's session dir — the nested
+    // one (c), as the worker's newestSessionFile would have resumed it —
+    // decompressed byte for byte; not the newer-dated legacy copy.
+    const c = f.transcripts[2]!;
+    expect(c).toContain("/nested/");
+    expect(readFileSync(join(rd, "session.jsonl")).equals(f.bytes.get(c)!)).toBe(true);
     const m = JSON.parse(readFileSync(join(rd, MANIFEST_NAME), "utf8"));
     expect(m.files).toEqual(
       expect.arrayContaining([
@@ -131,7 +135,8 @@ describe("the archive fallback, run under a real shell", () => {
             "archive",
             `pr-${f.pr}`,
             "transcripts",
-            `${b.split("/").pop()}.gz`,
+            "nested",
+            `${c.split("/").pop()}.gz`,
           ),
         }),
         expect.objectContaining({ role: "ledger", from: "live" }),
@@ -170,5 +175,182 @@ describe("the archive fallback, run under a real shell", () => {
     };
     const r = await ssh("local", fetchArgv(cfg, gz));
     expect(r.ok).toBe(false);
+  });
+});
+
+// ---- the live listing, run for real ----------------------------------------
+
+const LIVE_PR = 41;
+
+/** A sandbox root holding one finished round of `LIVE_PR`, live. */
+function liveRoot(): string {
+  const root = mkdtempSync(join(tmpdir(), "qcr-evidence-live-"));
+  dirs.push(root);
+  put(root, `state/ledgers/pr-${LIVE_PR}.md`, "ledger\n");
+  put(root, `state/session-prompts/pr-${LIVE_PR}.md`, "SYSTEM PROMPT\n");
+  put(root, `state/round-prompts/pr-${LIVE_PR}-round-1.md`, "ROUND ORDER 1\n");
+  put(root, `verdict/pr-${LIVE_PR}-round-1.json`, '{"verdict":"APPROVE"}\n');
+  return root;
+}
+
+function liveCopier(
+  root: string,
+  store: EvidenceStore,
+  ssh: SshRunner,
+  firstSeen = "2026-10-21T11:00:00.000Z",
+): EvidenceCopier {
+  const cfg: TuiConfig = {
+    ...TUI_DEFAULTS,
+    ssh_host: "local",
+    container: "c",
+    sudo_docker: false,
+    remote_sandbox_root: root,
+  };
+  const round: WhyRound = {
+    round_no: 1,
+    status: "done",
+    verdict: "APPROVE",
+    finished_at: "2026-10-21T12:00:00.000Z",
+  };
+  const why: SshRunner = (host, argv, o) =>
+    argv.includes("dist/src/cli.js")
+      ? Promise.resolve({
+          ok: true,
+          stdout: JSON.stringify({ pr: LIVE_PR, rounds: [round] }),
+          stderr: "",
+          code: 0,
+        })
+      : ssh(host, argv, o);
+  // First seen (by default) before the round finished: a fresh round.
+  return new EvidenceCopier(cfg, store, why, {
+    sessionDir: "state/pi-sessions",
+    timeoutMs: 30_000,
+    now: () => new Date(firstSeen),
+  });
+}
+
+const liveSnap = {
+  written_at: "2026-10-21T12:00:00.000Z",
+  dry_run: false,
+  prs: [
+    {
+      number: LIVE_PR,
+      state: "awaiting_author",
+      title: "t",
+      head_sha: "abc",
+      stale_recheck: false,
+      rounds: 1,
+      last_verdict: "APPROVE",
+    },
+  ],
+  running_rounds: 0,
+  total_spend_usd: 0,
+  heartbeat: "2026-10-21T12:00:00.000Z",
+} as unknown as StatusSnapshot;
+
+describe("the live listing, run under a real shell", () => {
+  // A root that is not there lists nothing — that is "could not look", not
+  // "looked and found every role missing". A manifest written from it would
+  // mark the round copied, and no later sweep would ever fetch it.
+  it("a sandbox root that does not exist fails the listing, and the round copies once the root is right", async () => {
+    const root = liveRoot();
+    const dir = mkdtempSync(join(tmpdir(), "qcr-evidence-store-"));
+    dirs.push(dir);
+    const store = new EvidenceStore(dir);
+    const { ssh } = localShell();
+    const wrong = await liveCopier(join(root, "no-such-root"), store, ssh).sweep(liveSnap);
+    expect(wrong.copied).toEqual([]);
+    expect(wrong.failures.join("\n")).toContain(`pr-${LIVE_PR} round 1 — could not list artefacts`);
+    expect(store.has(LIVE_PR, 1)).toBe(false);
+    const right = await liveCopier(root, store, ssh).sweep(liveSnap);
+    expect(right.failures).toEqual([]);
+    expect(store.has(LIVE_PR, 1)).toBe(true);
+    const m = JSON.parse(readFileSync(join(store.roundDir(LIVE_PR, 1), MANIFEST_NAME), "utf8"));
+    expect(m.missing).toEqual(["transcript"]);
+  });
+
+  // `prompt.md` is what the session was asked THIS round: the exact bytes
+  // the daemon dispatched (state/round-prompts/pr-<n>-round-<k>.md), not the
+  // session's system prompt. Being the round's own file, it is copied for a
+  // backfilled round too.
+  it("prompt.md is the round order the daemon dispatched, round-scoped — not the session's system prompt", async () => {
+    const root = liveRoot();
+    const { ssh } = localShell();
+    for (const firstSeen of ["2026-10-21T11:00:00.000Z", "2026-10-21T13:00:00.000Z"]) {
+      const dir = mkdtempSync(join(tmpdir(), "qcr-evidence-store-"));
+      dirs.push(dir);
+      const store = new EvidenceStore(dir);
+      const report = await liveCopier(root, store, ssh, firstSeen).sweep({
+        ...liveSnap,
+        heartbeat: firstSeen, // fresh as of the copier's clock: no hold
+      });
+      expect(report.failures).toEqual([]);
+      const rd = store.roundDir(LIVE_PR, 1);
+      expect(readFileSync(join(rd, "prompt.md"), "utf8")).toBe("ROUND ORDER 1\n");
+      const m = JSON.parse(readFileSync(join(rd, MANIFEST_NAME), "utf8"));
+      expect(m.files).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            role: "prompt",
+            scope: "round",
+            remote_path: join(root, `state/round-prompts/pr-${LIVE_PR}-round-1.md`),
+          }),
+        ]),
+      );
+      // The second pass is a backfill (first seen after the round finished):
+      // the PR's current ledger is skipped, the round's own order is not.
+      expect(m.skipped_stale).toEqual(firstSeen.startsWith("2026-10-21T13") ? ["ledger"] : []);
+    }
+  });
+
+  // The transcript is the file the worker resumes (`newestSessionFile`,
+  // src/sessionjsonl.ts): the newest JSONL anywhere under the PR's session
+  // dir, a tie going to the greater file name — not the newest top-level one.
+  it("the transcript is the JSONL the worker resumes: newest anywhere under the session dir, a tie to the greater name", async () => {
+    const root = liveRoot();
+    const sdir = join(root, `state/pi-sessions/pr-${LIVE_PR}`);
+    const t = Date.parse("2026-10-21T10:00:00.000Z");
+    put(root, `state/pi-sessions/pr-${LIVE_PR}/2026-10-21T09-00-00_a.jsonl`, "TOP\n", t);
+    put(
+      root,
+      `state/pi-sessions/pr-${LIVE_PR}/nested/2026-10-21T08-00-00_c.jsonl`,
+      "NESTED\n",
+      t + 60_000,
+    );
+    const { ssh } = localShell();
+    const copy = async (): Promise<string> => {
+      const dir = mkdtempSync(join(tmpdir(), "qcr-evidence-store-"));
+      dirs.push(dir);
+      const store = new EvidenceStore(dir);
+      const report = await liveCopier(root, store, ssh).sweep(liveSnap);
+      expect(report.failures).toEqual([]);
+      const m = JSON.parse(readFileSync(join(store.roundDir(LIVE_PR, 1), MANIFEST_NAME), "utf8"));
+      return m.files.find((f: { role: string }) => f.role === "transcript").remote_path;
+    };
+    expect(await copy()).toBe(newestSessionFile(sdir));
+    expect(await copy()).toBe(join(sdir, "nested/2026-10-21T08-00-00_c.jsonl"));
+    // Same mtime: the greater name wins, wherever it sits.
+    put(root, `state/pi-sessions/pr-${LIVE_PR}/2026-10-21T09-30-00_d.jsonl`, "TIE\n", t + 60_000);
+    expect(await copy()).toBe(newestSessionFile(sdir));
+    expect(await copy()).toBe(join(sdir, "2026-10-21T09-30-00_d.jsonl"));
+  });
+
+  // The digest tab's listing makes the same distinction: a digest/ dir not
+  // created yet is "none written", a root that is not there is a failed read
+  // (the tab says "could not read", never "none yet").
+  it("the digest listing fails on a root that does not exist, and reads an absent digest/ as empty", async () => {
+    const root = liveRoot();
+    const { ssh } = localShell();
+    const cfg = (r: string): TuiConfig => ({
+      ...TUI_DEFAULTS,
+      ssh_host: "local",
+      container: "c",
+      sudo_docker: false,
+      remote_sandbox_root: r,
+    });
+    expect(await new SshDigestFetcher(cfg(join(root, "no-such-root")), ssh).list()).toBeUndefined();
+    expect(await new SshDigestFetcher(cfg(root), ssh).list()).toEqual([]);
+    put(root, "digest/2026-10-21.md", "# day\n");
+    expect(await new SshDigestFetcher(cfg(root), ssh).list()).toEqual(["2026-10-21.md"]);
   });
 });

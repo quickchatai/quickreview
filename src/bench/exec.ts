@@ -3,6 +3,7 @@
 // image and must never share a code path that could reach a live session.
 
 import { spawn } from "node:child_process";
+import { appendFileSync } from "node:fs";
 
 /** pipeline.py `apply_defaults`: `--timeout-minutes` None → 30 — the review
  * budget the harness gives every reviewer it runs, which the arms run in the
@@ -28,6 +29,22 @@ export interface ExecOptions {
   maxBytes?: number;
 }
 
+/** Names the file a case host reports its timed commands in (casehost.ts):
+ * `+<pgid>` when one starts and `-<pgid>` when it ends. A timed command leads
+ * a process group of its own, out of reach of the kill that takes the host's
+ * group down, so the pool stops any still running when the host ends. */
+export const COMMAND_GROUPS_ENV = "QCR_CASE_HOST_GROUPS";
+
+function reportGroup(mark: "+" | "-", pgid: number): void {
+  const file = process.env[COMMAND_GROUPS_ENV];
+  if (!file) return;
+  try {
+    appendFileSync(file, `${mark}${pgid}\n`);
+  } catch {
+    // The pool stops what it was told of; a lost line costs only that group.
+  }
+}
+
 /** Run a command to completion with argv (never a shell), capture its output. */
 export function run(bin: string, args: string[], o: ExecOptions = {}): Promise<ExecResult> {
   return new Promise((resolve) => {
@@ -38,6 +55,8 @@ export function run(bin: string, args: string[], o: ExecOptions = {}): Promise<E
       stdio: ["ignore", "pipe", "pipe"],
       detached: processGroup,
     });
+    const group = processGroup ? child.pid : undefined;
+    if (group !== undefined) reportGroup("+", group);
     const max = o.maxBytes ?? 64 * 1024 * 1024;
     const out: Buffer[] = [];
     const err: Buffer[] = [];
@@ -64,10 +83,12 @@ export function run(bin: string, args: string[], o: ExecOptions = {}): Promise<E
       : null;
     child.on("error", (e) => {
       if (timer) clearTimeout(timer);
+      if (group !== undefined) reportGroup("-", group);
       resolve({ code: 127, stdout: "", stderr: String(e), timedOut });
     });
     child.on("close", (code) => {
       if (timer) clearTimeout(timer);
+      if (group !== undefined) reportGroup("-", group);
       resolve({
         code: code ?? 1,
         stdout: Buffer.concat(out).toString("utf8"),

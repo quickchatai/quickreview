@@ -410,6 +410,18 @@ export function renamedDependencyReplacement(c: MigrationCollision): string {
   return `replace ${codePath(dependencyTuple(c.dependency_app_label ?? c.app_label, stale))} with ${codePath(c.dependency)}`;
 }
 
+/** The one preservation policy of a renamed-dependency edit: every other
+ * `dependencies` entry stays. Both delivery channels (the public comment and
+ * the gate note) quote it, so the policy changes here once. */
+export const RENAMED_DEPENDENCY_KEEP = "keep every other entry";
+
+/** The full renamed-dependency advice, as one clause: the replacement and the
+ * preservation policy. The comment prefixes it with its own lead-in; the gate
+ * note does the same. */
+export function renamedDependencyAdvice(c: MigrationCollision): string {
+  return `${renamedDependencyReplacement(c)} — ${RENAMED_DEPENDENCY_KEEP}`;
+}
+
 /** A serialization edge is additive: a partial diff cannot enumerate all
  * original parents, and no original edge may be discarded by the remedy. */
 export function collisionDependencyAdvice(c: MigrationCollision): string {
@@ -434,11 +446,13 @@ export interface CollisionCommentInput {
   base_sha: string;
 }
 
-/** The collision comment's heading line; `cliops` recognises the comment by it. */
+/** The collision comment's heading line; the app recognises the comment by it
+ * (src/mechanicalreview.ts). */
 export const MIGRATION_COMMENT_HEADING =
   "### Migration numbering — renumber needed (mechanics, not a blocker)";
 
-/** The collision comment's closing sentence opener; `cliops` recognises the comment by it. */
+/** The collision comment's closing sentence opener; the app recognises the
+ * comment by it (src/mechanicalreview.ts). */
 export const MIGRATION_COMMENT_CLOSING = "This is posted as a comment on purpose:";
 
 /**
@@ -469,7 +483,7 @@ export function renderMigrationCollisionComment(input: CollisionCommentInput): s
       const stale = c.stale_dependency ?? "";
       lines.push(
         `- ${codePath(c.pr_path)} — its \`dependencies\` reference ${codePath(`"${stale}"`)}, which the renumber above moves to ${codePath(c.dependency_name)}.`,
-        `  - in its \`dependencies\`, ${renamedDependencyReplacement(c)} — keep every other entry`,
+        `  - in its \`dependencies\`, ${renamedDependencyAdvice(c)}`,
       );
       if (c.renumber)
         lines.push(

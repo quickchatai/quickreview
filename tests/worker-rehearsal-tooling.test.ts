@@ -8,7 +8,7 @@
 //     refuses every GitHub mutation (the rehearsal's no-GitHub claim rests on that);
 //   - report.mjs renders a run, and the committed report is one whose checks all passed and
 //     names every check the script defines.
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
@@ -45,7 +45,7 @@ describe("patch-toml.mjs", () => {
       const f = join(dir, "c.toml");
       writeFileSync(
         f,
-        'dry_run = false # the flag\n\n[github]\nrepo = ""  # fill\nbase_branch = "main"\n\n[models.tiers]\n"deep" = "x/y:high"\n\n[pi]\nversion = "1.5.2"\n',
+        'dry_run = false # the flag\n\n[github]\nrepo = ""  # fill\nbase_branch = "main"\n\n[models.tiers]\n"deep" = "x/y:high"\n\n[pi]\nversion = "1.7.0"\n',
       );
       execFileSync("node", [
         join(RH, "patch-toml.mjs"),
@@ -63,7 +63,7 @@ describe("patch-toml.mjs", () => {
         /\[github\]\nrepo = "o\/r"\nbase_branch = "main"\nclone_dir = "base-clone"\n/,
       );
       expect(out).toContain('"deep" = "local/m"');
-      expect(out).toContain('[pi]\nversion = "1.5.2"');
+      expect(out).toContain('[pi]\nversion = "1.7.0"');
       expect(out).toMatch(/\[tui\]\ntarget = "local"/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -236,6 +236,11 @@ describe.skipIf(!hasOpenssl)("the scripted stub", () => {
     expect(verdict.args.path).toBe("verdict/pr-7-round-3.json.tmp");
     const body = JSON.parse(verdict.args.content);
     expect(body).toMatchObject({ pr: 7, round_no: 3, verdict: "REQUEST_CHANGES", head_sha: HEAD });
+    // the live head moves on: the verdict still names the round's expected head, like the post and ledger
+    await post("/admin/github", { triggered: true, head: "f".repeat(40) });
+    const moved = await next(`${ORDER}\nQCR_EXPECTED_HEAD=${HEAD}`, 3);
+    expect(JSON.parse(moved.args.content).head_sha).toBe(HEAD);
+    await post("/admin/github", { triggered: true, head: HEAD });
     expect(body.passes.map((p: { name: string }) => p.name)).toEqual([
       "pass-baseline",
       "pass-tests",
@@ -387,6 +392,24 @@ describe.skipIf(!hasOpenssl)("the scripted stub", () => {
     const log = readFileSync(join(dir, "log.jsonl"), "utf8");
     expect(log.match(/"kind":"github-mutation"/g)).toHaveLength(2);
   });
+
+  it("refuses a GraphQL mutation as it refuses a REST one, and still answers a query", async () => {
+    const before =
+      readFileSync(join(dir, "log.jsonl"), "utf8").match(/"kind":"github-mutation"/g)?.length ?? 0;
+    const q = await gh("POST", "/graphql", {
+      body: JSON.stringify({ query: "query { repository { id } }" }),
+    });
+    expect(q.status).toBe(200);
+    const m = await gh("POST", "/graphql", {
+      body: JSON.stringify({
+        query: 'mutation { resolveReviewThread(input:{threadId:"x"}) { clientMutationId } }',
+      }),
+    });
+    expect(m.status).toBe(403);
+    const after =
+      readFileSync(join(dir, "log.jsonl"), "utf8").match(/"kind":"github-mutation"/g)?.length ?? 0;
+    expect(after - before).toBe(1);
+  });
 });
 
 describe("the rehearsal's scripts and report", () => {
@@ -398,7 +421,7 @@ describe("the rehearsal's scripts and report", () => {
       "scripts/worker-rehearsal/legacy-db.sh",
     ])
       execFileSync("bash", ["-n", join(ROOT, f)]);
-    for (const f of ["stub.mjs", "patch-toml.mjs", "report.mjs"])
+    for (const f of ["stub.mjs", "patch-toml.mjs", "report.mjs", "report-lib.mjs"])
       execFileSync("node", ["--check", join(RH, f)]);
     execFileSync("python3", [
       "-I",
@@ -428,16 +451,20 @@ describe("the rehearsal's scripts and report", () => {
       // A fake docker that records the staged file of each build context.
       writeFileSync(
         join(dir, "bin/docker"),
-        `#!/usr/bin/env bash\nctx="\${@: -1}"; cat "$ctx/src/a.txt" >> "${join(dir, "out/seen")}"\n`,
+        `#!/usr/bin/env bash\nctx="\${@: -1}"; cat "$ctx/src/a.txt" "$ctx/Dockerfile" >> "${join(dir, "out/seen")}"\n`,
         { mode: 0o755 },
       );
       sh("git add -A && git commit -qm init");
       writeFileSync(join(dir, "src/a.txt"), "dirty\n");
+      for (const d of ["docker", "docker/memory"])
+        writeFileSync(join(dir, d, "Dockerfile"), "FROM dirty\n");
       execFileSync("bash", [join(dir, "scripts/worker-rehearsal/build-images.sh"), "r:t", "m:t"], {
         env: { ...process.env, PATH: `${join(dir, "bin")}:${process.env.PATH}` },
         stdio: "ignore",
       });
-      expect(readFileSync(join(dir, "out/seen"), "utf8")).toBe("committed\ncommitted\n");
+      expect(readFileSync(join(dir, "out/seen"), "utf8")).toBe(
+        "committed\nFROM scratch\ncommitted\nFROM scratch\n",
+      );
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -475,6 +502,37 @@ describe("the rehearsal's scripts and report", () => {
     }
   });
 
+  it("the cutover report renders through the same decoding and table row as the worker report", () => {
+    const dir = mkdtempSync(join(tmpdir(), "rh-cut-report-"));
+    try {
+      writeFileSync(join(dir, "r.tsv"), "A-1\tpass\tt | one\tmulti\nB-2\tfail\ttwo\tbad\n");
+      writeFileSync(join(dir, "f.tsv"), "wizard_a\tx\ty\n");
+      writeFileSync(join(dir, "findings.md"), "FINDINGS\n");
+      execFileSync("node", [
+        join(ROOT, "scripts", "cutover-rehearsal", "report.mjs"),
+        join(dir, "r.tsv"),
+        join(dir, "f.tsv"),
+        join(dir, "out.md"),
+        "abc12345678",
+        join(dir, "findings.md"),
+      ]);
+      const md = readFileSync(join(dir, "out.md"), "utf8");
+      expect(md).toContain("| A-1 | t \\| one | pass | multi |");
+      expect(md).toContain("`x\ty`");
+      // MUTATION: define `cell` or the TSV split again in either report.mjs - this fails.
+      for (const f of [
+        join(RH, "report.mjs"),
+        join(ROOT, "scripts", "cutover-rehearsal", "report.mjs"),
+      ]) {
+        const src = readFileSync(f, "utf8");
+        expect(src, f).toContain("report-lib.mjs");
+        expect(src, f).not.toMatch(/const cell\b|split\("\\t"\)/);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("the committed report is a run whose checks all passed, and names every check the script defines", () => {
     const report = join(ROOT, "docs", "worker-rehearsal.md");
     expect(existsSync(report)).toBe(true);
@@ -487,5 +545,64 @@ describe("the rehearsal's scripts and report", () => {
     // cell with optional spaces around it rather than the exact `| ID |` text.
     for (const id of new Set(ids))
       expect(md, `check ${id}`).toMatch(new RegExp(`\\|\\s*${id}\\s*\\|`));
+  });
+});
+
+describe("worker-rehearsal.sh owns only the names it created", () => {
+  const SRC = readFileSync(join(__dirname, "..", "scripts", "worker-rehearsal.sh"), "utf8");
+  const fnText = (name: string): string => {
+    const m = new RegExp(`^${name}\\(\\) \\{\\n[\\s\\S]*?\\n\\}\\n`, "m").exec(SRC);
+    if (!m) throw new Error(`${name}() not found`);
+    return m[0];
+  };
+  const run = (body: string): { status: number | null; out: string } => {
+    const d = mkdtempSync(join(tmpdir(), "rehearsal-own-"));
+    try {
+      const log = join(d, "docker.log");
+      const r = spawnSync(
+        "bash",
+        [
+          "-c",
+          `LOG="$1"; NET=qcr-rehearsal-net; DAEMON=quickreview-sandbox; MEMORY=quickreview-memory; STUB=s
+die() { echo "FATAL: $*" >> "$LOG"; exit 1; }
+log() { :; }
+KEEP=0; WORK=w; H=h; TLS=t; REL_IMG=i; PRISTINE=p; REG=r; SCRATCH_MEM=sm; SSHD_PID=
+rm_host() { :; }
+${body}`,
+          "bash",
+          log,
+        ],
+        { encoding: "utf8" },
+      );
+      return { status: r.status, out: existsSync(log) ? readFileSync(log, "utf8") : "" };
+    } finally {
+      rmSync(d, { recursive: true, force: true });
+    }
+  };
+  // A live deployment already holds the run spec's names: refuse, and never remove them.
+  // MUTATION: drop the OWNED test from cleanup() — this fails.
+  it("refuses a taken name, and its exit cleanup removes nothing", () => {
+    const r = run(`docker() { echo "docker $*" >> "$LOG"; case "$1" in inspect) return 0 ;; esac; }
+${fnText("cleanup")}
+trap cleanup EXIT
+${SRC.match(/^OWNED=0\n/m)![0]}
+${fnText("refuse_taken_names")}
+refuse_taken_names "$DAEMON" "$MEMORY" "$STUB"; OWNED=1`);
+    expect(r.status).toBe(1);
+    expect(r.out).toContain("already present on this docker host");
+    expect(r.out).not.toMatch(/docker (rm|network rm)/);
+  });
+
+  it("removes what it created once the names were free", () => {
+    const r =
+      run(`docker() { echo "docker $*" >> "$LOG"; case "$1" in inspect | network) [ "$2" = rm ] || return 1 ;; esac; }
+teardown_containers() { docker rm -f x; }
+${fnText("cleanup")}
+trap cleanup EXIT
+${SRC.match(/^OWNED=0\n/m)![0]}
+${fnText("refuse_taken_names")}
+refuse_taken_names "$DAEMON" "$MEMORY" "$STUB"; OWNED=1`);
+    expect(r.status).toBe(0);
+    expect(r.out).toMatch(/docker rm -f/);
   });
 });

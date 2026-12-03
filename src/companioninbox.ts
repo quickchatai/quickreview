@@ -26,10 +26,19 @@
 import { createHash } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { operatorDir } from "./homes.js";
 
 /** What an item is, so the companion's prompt can handle each kind. */
 export const INBOX_CLASSES = ["anomaly", "heartbeat", "login", "eod"] as const;
 export type InboxClass = (typeof INBOX_CLASSES)[number];
+
+/** The anomaly an item is the wake of: its kind (src/anomalies.ts) and the PR
+ * it names. Machine-read: the TUI files the item's alert under the cause the
+ * same incident's status.json bridge uses, so one incident notifies once. */
+export interface InboxAnomaly {
+  kind: string;
+  pr: number | null;
+}
 
 export interface InboxItem {
   id: string;
@@ -37,10 +46,18 @@ export interface InboxItem {
   text: string;
   /** ISO-8601, the instant the item was first written. */
   created_at: string;
+  /** Present on an anomaly's wake; absent on every other item and on an item
+   * an older daemon wrote. */
+  anomaly?: InboxAnomaly;
 }
 
-/** The producers' view: write one item. Resolves once it is on disk. */
-export type InboxWriter = (message: string, cls: InboxClass) => Promise<void>;
+/** The producers' view: write one item, an anomaly's wake carrying its
+ * `anomaly`. Resolves once it is on disk. */
+export type InboxWriter = (
+  message: string,
+  cls: InboxClass,
+  anomaly?: InboxAnomaly,
+) => Promise<void>;
 
 /** Pending items kept at most; the daemon's own volume of alerts is far below. */
 export const INBOX_MAX_ITEMS = 200;
@@ -61,9 +78,12 @@ const ID_RE = INBOX_ID_RE;
  * appends it to the container's root. */
 export const INBOX_REL_DIR = "inject/companion-inbox";
 
-/** The inbox directory under a root — the TUI's runner reads the same path. */
+/** The inbox directory under a root — the TUI's runner reads the same path.
+ * Among the daemon's wake drop-boxes, where it keeps them (src/homes.ts
+ * `operatorDir`): `<root>/${INBOX_REL_DIR}` for a checkout and the image, the
+ * daemon home's for a package-manager install, never inside the package. */
 export function companionInboxDir(root: string): string {
-  return join(root, INBOX_REL_DIR);
+  return join(operatorDir(root, "inject"), "companion-inbox");
 }
 
 /** The anomaly kinds that mean "the model credential is failing" or is about
@@ -76,9 +96,37 @@ export function inboxClassForAnomaly(kind: string): InboxClass {
   return LOGIN_KINDS.has(kind) ? "login" : "anomaly";
 }
 
+/** `text` cut to at most `max` characters, the cut notice included: the
+ * notice's length depends on how much is cut, which depends on its length,
+ * so the kept length is settled at that fixed point (the count only grows as
+ * the kept part shrinks, so it settles in a pass or two). A cap too small to
+ * hold the notice keeps the first `max` characters, unmarked. */
+export function capInboxText(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const notice = (kept: number) => `\n\n[truncated: ${text.length - kept} more characters]`;
+  let kept = max;
+  for (;;) {
+    const next = max - notice(kept).length;
+    if (next < 0) return text.slice(0, max);
+    if (next === kept) break;
+    kept = next;
+  }
+  return `${text.slice(0, kept)}${notice(kept)}`;
+}
+
+/** The one item a day's EOD sweep is. */
+function eodItemId(date: string): string {
+  return `eod-${date}`;
+}
+
 function defaultId(cls: InboxClass, text: string): string {
   return `${cls}-${createHash("sha256").update(`${cls}\n${text}`).digest("hex").slice(0, 16)}`;
 }
+
+/** `created_at` becomes part of a local file name in the TUI's pull (a stamp), so
+ * only the characters an ISO-8601 instant uses are accepted: a separator or a
+ * dot-dot in it must never reach a path. */
+const CREATED_AT_RE = /^[0-9A-Za-z:.+-]{1,40}$/;
 
 export function isItem(value: unknown): value is InboxItem {
   if (typeof value !== "object" || value === null) return false;
@@ -88,6 +136,7 @@ export function isItem(value: unknown): value is InboxItem {
     ID_RE.test(v.id) &&
     typeof v.text === "string" &&
     typeof v.created_at === "string" &&
+    CREATED_AT_RE.test(v.created_at) &&
     (INBOX_CLASSES as readonly unknown[]).includes(v.class)
   );
 }
@@ -101,12 +150,26 @@ export function compareInboxItems(a: InboxItem, b: InboxItem): number {
       : 1;
 }
 
+function isInboxAnomaly(value: unknown): value is InboxAnomaly {
+  if (typeof value !== "object" || value === null) return false;
+  const v = value as Record<string, unknown>;
+  return (
+    typeof v.kind === "string" &&
+    /^[a-z][a-z0-9_]{0,63}$/.test(v.kind) &&
+    (v.pr === null || (typeof v.pr === "number" && Number.isInteger(v.pr)))
+  );
+}
+
 /** One item out of its file text (what the TUI's pull reads off the bot), or
- * null when it is not an item. The same check the bot's own reader applies. */
+ * null when it is not an item. The same check the bot's own reader applies.
+ * An `anomaly` that is not one is dropped: the item is still an item. */
 export function parseInboxItem(text: string): InboxItem | null {
   try {
     const parsed: unknown = JSON.parse(text);
-    return isItem(parsed) ? parsed : null;
+    if (!isItem(parsed)) return null;
+    if (parsed.anomaly === undefined || isInboxAnomaly(parsed.anomaly)) return parsed;
+    const { anomaly: _unreadable, ...item } = parsed;
+    return item;
   } catch {
     return null;
   }
@@ -137,8 +200,8 @@ export class CompanionInbox {
 
   /** The producers' seam: a function that writes one item of a class. */
   writer(): InboxWriter {
-    return async (message, cls) => {
-      this.add(cls, message);
+    return async (message, cls, anomaly) => {
+      this.add(cls, message, anomaly ? { anomaly } : {});
     };
   }
 
@@ -148,8 +211,15 @@ export class CompanionInbox {
   eodWriter(): (message: string, date?: string) => Promise<void> {
     return async (message, date) => {
       if (date === undefined) throw new Error("the EOD sweep needs its date to name its item");
-      this.add("eod", message, { id: `eod-${date}` });
+      this.add("eod", message, { id: eodItemId(date) });
     };
+  }
+
+  /** The sweep of `date` is still waiting for the companion: written, and not
+   * yet acked by the TUI's pull — so nobody has started curating it. The pin
+   * watch holds its window on this (src/eodpinwatch.ts `sweepPending`). */
+  eodPending(date: string): boolean {
+    return this.read(eodItemId(date)) !== null;
   }
 
   /** The heartbeat's seam: class `heartbeat`, id `heartbeat-<date>`. */
@@ -163,18 +233,26 @@ export class CompanionInbox {
    * Write one item. `opts.id` names it (a producer's natural key); without it
    * the id is a hash of class and text. An id already pending is NOT rewritten
    * — the existing item is returned, so a retried producer never doubles up.
-   * Throws only when the file cannot be written.
+   * `opts.anomaly` marks the item as that anomaly's wake. Throws only when the
+   * file cannot be written.
    */
-  add(cls: InboxClass, text: string, opts: { id?: string } = {}): InboxItem {
+  add(
+    cls: InboxClass,
+    text: string,
+    opts: { id?: string; anomaly?: InboxAnomaly } = {},
+  ): InboxItem {
     const id = opts.id ?? defaultId(cls, text);
     if (!ID_RE.test(id)) throw new Error(`companion inbox: invalid item id ${JSON.stringify(id)}`);
     const existing = this.read(id);
     if (existing) return existing;
-    const body =
-      text.length > this.maxTextChars
-        ? `${text.slice(0, this.maxTextChars)}\n\n[truncated: ${text.length - this.maxTextChars} more characters]`
-        : text;
-    const item: InboxItem = { id, class: cls, text: body, created_at: this.now().toISOString() };
+    const body = capInboxText(text, this.maxTextChars);
+    const item: InboxItem = {
+      id,
+      class: cls,
+      text: body,
+      created_at: this.now().toISOString(),
+      ...(opts.anomaly ? { anomaly: { kind: opts.anomaly.kind, pr: opts.anomaly.pr } } : {}),
+    };
     mkdirSync(this.dir, { recursive: true });
     const tmp = join(this.dir, `.${id}.${process.pid}.tmp`);
     writeFileSync(tmp, `${JSON.stringify(item)}\n`);

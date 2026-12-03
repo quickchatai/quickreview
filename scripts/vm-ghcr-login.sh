@@ -89,9 +89,7 @@ if [[ -z "$VM" ]]; then
 fi
 if [[ -z "$VM" ]]; then
   INVENTORY="${QC_INVENTORY:-$ROOT/deploy/ansible/inventory.ini}"
-  if [[ -f "$INVENTORY" ]]; then
-    VM="$(awk '/^[[:space:]]*[#;]/ { next } /^[[:space:]]*\[/ { next } NF { print $1; exit }' "$INVENTORY")"
-  fi
+  VM="$(qcr_first_inventory_host "$INVENTORY")"
 fi
 [[ -n "$VM" ]] || die "no VM host: pass --vm, or set QC_VM_HOST"
 # It is an ssh destination, and ssh would read a leading '-' as an option.

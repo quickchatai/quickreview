@@ -25,7 +25,7 @@
 //     (and to this container's secrets mount).
 //   * NEVER WRITES A COMPANION KEY ANYWHERE ON THIS MACHINE. The companion key
 //     is minted once by the operator, in the deploy window, and goes straight
-//     to the operator's PC (docs/companion-memory-access.md). A container that
+//     to the operator's PC (docs/architecture/memory.md, "Keys and confinement"). A container that
 //     stored it would be handing every review session the reach confinement
 //     exists to deny.
 //
@@ -68,10 +68,20 @@ import {
   renameSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { PATHS, authHeaders, classify } from "./companion-memory-forward.mjs";
+import {
+  provisionAckPath,
+  provisionReportId,
+  provisionReportPath as reportPathFor,
+} from "./openviking-report.mjs";
+import {
+  embedderArgv,
+  embedderMissingHint,
+  embedderRequiredFiles,
+} from "./openviking-embedder-spec.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const ROOT = resolve(HERE, "..");
@@ -576,34 +586,15 @@ export async function waitForProvisionable({
 // exactly as long as it runs the server, and stops both: still one foreground
 // step, nothing left running for the daemon to trip over (the daemon
 // supervises its own long-lived pair). The same helpers serve the re-embed
-// script's `rehearse`. src/openviking/embedder.ts builds the daemon's argv;
-// tests/openviking-embedder.test.ts holds the two spellings together.
+// script's `rehearse`. scripts/openviking-embedder-spec.mjs holds the argv and the
+// required files; src/openviking/embedder.ts loads the same module.
 
 /** The line the service prints once it serves (its own READY_PREFIX). */
 export const EMBEDDER_READY_PREFIX = "openviking-embedder: ready";
 
-/**
- * @typedef {{ python: string, script: string, model: string, file: string, sha256: string, port: number, threads: number }} EmbedderSpec
- */
+/** @typedef {import("./openviking-embedder-spec.mjs").EmbedderSpec} EmbedderSpec */
 
-/** The service's argv after the interpreter — loopback, always. */
-export function embedderArgv(spec) {
-  return [
-    spec.script,
-    "--model-path",
-    spec.file,
-    "--model-name",
-    spec.model,
-    "--sha256",
-    spec.sha256,
-    "--host",
-    "127.0.0.1",
-    "--port",
-    String(spec.port),
-    "--threads",
-    String(spec.threads),
-  ];
-}
+export { embedderArgv };
 
 /** `http://127.0.0.1:<port>` — where the service's `/health` answers. */
 export function embedderBase(spec) {
@@ -723,13 +714,9 @@ export async function startEmbedder(
     sleep,
   } = {},
 ) {
-  for (const [what, path] of [
-    ["interpreter", spec.python],
-    ["service script", spec.script],
-    ["model file", spec.file],
-  ]) {
+  for (const [what, path] of embedderRequiredFiles(spec)) {
     if (!exists(path)) {
-      const detail = `the local embedder's ${what} ${path} does not exist${what === "model file" ? " — the image carries it; this image predates it (scripts/deploy.sh rebuild)" : ""}`;
+      const detail = `the local embedder's ${what} ${path} does not exist${embedderMissingHint(what)}`;
       log(`openviking: ${detail}`);
       return { child: null, ready: false, detail };
     }
@@ -856,7 +843,7 @@ export async function provision({
  * — the daemon resolves the same path from its own root, so neither entrypoint
  * has to pass it (a sync, not a rebuild, ships this). */
 export function provisionReportPath(root = ROOT) {
-  return join(root, "state", "openviking", "provision.json");
+  return reportPathFor(root);
 }
 
 /**
@@ -903,18 +890,57 @@ export function writeProvisionReport(path, body, log = console.log) {
   }
 }
 
+/**
+ * Users the PREVIOUS report says were created, when the daemon never read that
+ * report (its receipt does not carry the report's id). A recreated user is
+ * "kept" on the next run, so without this a provisioning restart before the
+ * daemon booted would swallow the credential-loss warning. Never throws.
+ *
+ * @param {string} path
+ * @returns {string[]}
+ */
+export function unheardCreated(path) {
+  try {
+    const raw = readFileSync(path, "utf8");
+    const created = JSON.parse(raw)?.created;
+    if (!Array.isArray(created) || created.length === 0) return [];
+    const ackPath = provisionAckPath(path);
+    let ack = "";
+    try {
+      ack = readFileSync(ackPath, "utf8").trim();
+    } catch {
+      /* no receipt: the daemon has read nothing */
+    }
+    if (ack === provisionReportId(raw)) return [];
+    return created.filter((u) => typeof u === "string");
+  } catch {
+    return [];
+  }
+}
+
 // ---- cli --------------------------------------------------------------------
 
-export function parseArgs(argv, env = process.env) {
+/** The one flag tokenizer of the maintenance CLIs: `--name=v`, `--name v`,
+ * bare `--name` (= "true"); everything else is positional. */
+export function parseFlagTokens(argv) {
+  const positional = [];
   const flags = new Map();
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (!a.startsWith("--")) continue;
+    if (!a.startsWith("--")) {
+      positional.push(a);
+      continue;
+    }
     const [name, inline] = a.slice(2).split("=", 2);
     if (inline !== undefined) flags.set(name, inline);
     else if (argv[i + 1] && !argv[i + 1].startsWith("--")) flags.set(name, argv[++i]);
     else flags.set(name, "true");
   }
+  return { positional, flags };
+}
+
+export function parseArgs(argv, env = process.env) {
+  const { flags } = parseFlagTokens(argv);
   const port = Number(flags.get("port") ?? 1933);
   return {
     base: flags.get("base") ?? env.QCR_OV_BASE ?? DEFAULTS.base,
@@ -931,7 +957,11 @@ export function parseArgs(argv, env = process.env) {
     readyTimeoutMs: Number(flags.get("ready-timeout-ms") ?? DEFAULTS.readyTimeoutMs),
     strict: flags.has("strict"),
     // Where the report lands; default beside the daemon's state.
-    reportPath: flags.get("report") ?? env.QCR_OV_PROVISION_REPORT ?? provisionReportPath(),
+    reportPath:
+      flags.get("report") ??
+      env.QCR_OPENVIKING_PROVISION_REPORT ??
+      env.QCR_OV_PROVISION_REPORT ??
+      provisionReportPath(),
     // The local embedder the server's `/ready` depends on — a
     // spec, `null` (hosted: nothing to run) or an error string.
     embedder: embedderSpecFromFlags(flags),
@@ -999,15 +1029,32 @@ async function main(argv) {
   const notes = [];
   // Every exit path below leaves a report for the daemon — the early ones too:
   // "provisioning never ran" is exactly what a person must hear about.
-  const finish = (report) =>
-    writeProvisionReport(
+  const finish = (report) => {
+    const unheard = unheardCreated(cfg.reportPath);
+    return writeProvisionReport(
       cfg.reportPath,
       provisionReportBody(
-        { ...report, errors: [...new Set([...(report.errors ?? []), ...notes])] },
+        {
+          ...report,
+          created: [...new Set([...(report.created ?? []), ...unheard])],
+          kept: (report.kept ?? []).filter((u) => !unheard.includes(u)),
+          errors: [
+            ...new Set([
+              ...(report.errors ?? []),
+              ...notes,
+              ...(unheard.length > 0
+                ? [
+                    `user ${unheard.join(", ")} was recreated by an earlier boot whose report the daemon never read — carried forward so the lost-key warning is not dropped`,
+                  ]
+                : []),
+            ]),
+          ],
+        },
         { users: cfg.users },
       ),
       log,
     );
+  };
   const failureReport = (line) => ({
     created: [],
     kept: [],
@@ -1113,8 +1160,10 @@ if (invokedDirectly) {
       if (typeof code === "number" && code !== 0) process.exit(code);
     })
     .catch((err) => {
-      // Never a non-zero exit on an unexpected throw: memory must not block the
-      // boot. Say what happened and let the daemon come up memory-less.
+      // Never a non-zero exit on an unexpected throw unless --strict: memory
+      // must not block the boot. Say what happened and let the daemon come up
+      // memory-less.
+      if (process.argv.includes("--strict")) process.exitCode = 1;
       console.log(
         `openviking: provisioning failed (${err instanceof Error ? err.message : String(err)}) — the daemon starts memory-less`,
       );

@@ -17,12 +17,11 @@
 // ONLY WHEN IT IS THE EMBEDDER IN USE. The daemon starts it when config.toml
 // says `local` AND the ov.conf the entrypoint rendered routes embeddings to
 // this config's loopback URL. Anything else — a hosted opt-in, an ov.conf from
-// an entrypoint that predates the local embedder (a `sync` without the
-// `rebuild` the image needs) — is reported (`state: "off"`, with the reason) and nothing is
-// spawned: a service nobody calls would only burn a CPU of the two. A file it
-// needs that is missing is reported ONCE (`unavailable`), like the server's
-// binary on a dev PC — it will not appear without a rebuild, so retrying is
-// noise.
+// an entrypoint that predates the local embedder (an older memory image) — is
+// reported (`state: "off"`, with the reason) and nothing is spawned: a service
+// nobody calls would only burn a CPU of the two. A file it needs that is
+// missing is reported ONCE (`unavailable`), like the server's binary on a dev
+// PC — it will not appear without a newer image, so retrying is noise.
 //
 // UNDER THE MEMORY SIDECAR (`[openviking] endpoint = "remote"`) the sidecar
 // runs this service beside the server, with this same class: the daemon has
@@ -40,10 +39,12 @@ import { LOCAL_EMBEDDING, localEmbedderBaseUrl, type OpenVikingConfig } from "..
 import type { ServingAnswer } from "../memory/health.js";
 import type { FetchLike } from "./health.js";
 import { ProcSampler } from "./proc.js";
+import { loadScriptModule } from "./scriptmodule.js";
 import {
   foldChildLines,
-  restartDelayMs,
+  RestartBackoff,
   terminateChild,
+  defaultSchedule,
   type Schedule,
   type SpawnFn,
   type SupervisedChild,
@@ -51,9 +52,8 @@ import {
 import type { LocalEmbedderStatus, OpenVikingStatus, ProcSample } from "./types.js";
 
 /** What the service is started with. The boot's provisioning step builds the
- * same argv from the same seven values (`embedderArgv` in
- * scripts/openviking-provision.mjs) — tests/openviking-embedder.test.ts holds
- * the two spellings together. */
+ * same argv from the same seven values through the same module
+ * (scripts/openviking-embedder-spec.mjs). */
 export interface LocalEmbedderSpec {
   python: string;
   script: string;
@@ -78,24 +78,27 @@ export function localEmbedderSpec(cfg: OpenVikingConfig, repoRoot: string): Loca
   };
 }
 
+interface EmbedderSpecModule {
+  embedderArgv(spec: LocalEmbedderSpec): string[];
+  embedderRequiredFiles(spec: LocalEmbedderSpec): Array<[string, string]>;
+  embedderMissingHint(what: string): string;
+}
+
+function embedderSpecModule(): EmbedderSpecModule {
+  return loadScriptModule<EmbedderSpecModule>("openviking-embedder-spec.mjs");
+}
+
 /** The service's argv after the interpreter — loopback, always. */
 export function localEmbedderArgv(spec: LocalEmbedderSpec): string[] {
-  return [
-    spec.script,
-    "--model-path",
-    spec.file,
-    "--model-name",
-    spec.model,
-    "--sha256",
-    spec.sha256,
-    "--host",
-    "127.0.0.1",
-    "--port",
-    String(spec.port),
-    "--threads",
-    String(spec.threads),
-  ];
+  return embedderSpecModule().embedderArgv(spec);
 }
+
+/** How an install gets a memory image that carries the local embedder: a
+ * release, pulled. `scripts/deploy.sh` builds nothing on the VM and refuses
+ * `rebuild`. */
+const NEWER_MEMORY_IMAGE =
+  "run a release whose memory image carries it (server: scripts/deploy.sh release <version>; " +
+  "laptop: QCR_VERSION in the project .env, then docker compose pull --ignore-buildable && docker compose up -d)";
 
 /**
  * Does the rendered ov.conf route embeddings to THIS config's local
@@ -127,7 +130,7 @@ export function localEmbedderOffReason(
   if (apiBase === "")
     return (
       `${head} — rendered by an entrypoint that predates the local English embedder? ` +
-      "It ships with the image: scripts/deploy.sh rebuild"
+      `It ships with the memory image: ${NEWER_MEMORY_IMAGE}`
     );
   if (/^http:\/\/127\.0\.0\.1:\d+\/v1$/.test(apiBase))
     return (
@@ -226,12 +229,6 @@ export interface LocalEmbedderDeps {
   schedule?: Schedule;
 }
 
-const defaultSchedule: Schedule = (fn, ms) => {
-  const t = setTimeout(fn, ms);
-  t.unref?.();
-  return () => clearTimeout(t);
-};
-
 export class LocalEmbedderSupervisor {
   private readonly cfg: OpenVikingConfig;
   private readonly spec: LocalEmbedderSpec;
@@ -248,11 +245,11 @@ export class LocalEmbedderSupervisor {
   private reason: string | undefined = "not started";
   private started = false;
   private stopping = false;
+  private stopPromise: Promise<void> | null = null;
   private child: SupervisedChild | null = null;
   private childPid: number | undefined;
   private startedAt: number | null = null;
-  private attempt = 0;
-  private restarts = 0;
+  private readonly backoff: RestartBackoff;
   private ready = false;
   private everReady = false;
   private checkedAt: string | undefined;
@@ -264,6 +261,10 @@ export class LocalEmbedderSupervisor {
 
   constructor(deps: LocalEmbedderDeps) {
     this.cfg = deps.cfg;
+    this.backoff = new RestartBackoff(
+      deps.cfg.restart_backoff_ms,
+      deps.cfg.restart_reset_after_s * 1000,
+    );
     this.spec = localEmbedderSpec(deps.cfg, deps.repoRoot);
     this.log = deps.log;
     this.spawnFn = deps.spawn ?? ((cmd, args, opts) => nodeSpawn(cmd, args, opts));
@@ -304,18 +305,11 @@ export class LocalEmbedderSupervisor {
         this.log(`openviking: local embedder NOT started — ${off}`);
       return;
     }
-    for (const [what, path] of [
-      ["interpreter", this.spec.python],
-      ["service script", this.spec.script],
-      ["model file", this.spec.file],
-    ] as const) {
+    const specMod = embedderSpecModule();
+    for (const [what, path] of specMod.embedderRequiredFiles(this.spec)) {
       if (!this.exists(path)) {
         this.state = "unavailable";
-        this.reason =
-          `${what} not found: ${path}` +
-          (what === "model file"
-            ? " — the image carries it; this one predates it (scripts/deploy.sh rebuild)"
-            : "");
+        this.reason = `${what} not found: ${path}` + specMod.embedderMissingHint(what);
         this.log(
           `openviking: local embedder unavailable — ${this.reason} (memory search degrades)`,
         );
@@ -398,7 +392,7 @@ export class LocalEmbedderSupervisor {
     this.cancelHealth = null;
     this.lastExit = { code, signal, at: this.now().toISOString() };
     if (this.stopping) return;
-    if (upMs >= this.cfg.restart_reset_after_s * 1000) this.attempt = 0;
+    this.backoff.exited(upMs);
     this.log(
       `openviking: local embedder exited (code=${code ?? "null"} signal=${signal ?? "null"}) after ${Math.round(upMs / 1000)}s`,
     );
@@ -407,10 +401,8 @@ export class LocalEmbedderSupervisor {
 
   private scheduleRestart(): void {
     if (this.stopping) return;
-    const delay = restartDelayMs(this.cfg.restart_backoff_ms, this.attempt);
-    this.attempt += 1;
-    this.restarts += 1;
-    this.log(`openviking: local embedder restarting in ${delay}ms (attempt ${this.attempt})`);
+    const { delay, attempt } = this.backoff.next();
+    this.log(`openviking: local embedder restarting in ${delay}ms (attempt ${attempt})`);
     this.cancelRestart = this.schedule(() => this.spawnChild(), delay);
   }
 
@@ -477,7 +469,7 @@ export class LocalEmbedderSupervisor {
         threads: this.spec.threads,
         running: this.child !== null,
         ready: this.isReady(),
-        restarts: this.restarts,
+        restarts: this.backoff.restarts,
         ...(this.childPid !== undefined ? { pid: this.childPid } : {}),
         ...(this.startedAt !== null ? { started_at: new Date(this.startedAt).toISOString() } : {}),
         ...(this.lastExit ? { last_exit: this.lastExit } : {}),
@@ -494,14 +486,20 @@ export class LocalEmbedderSupervisor {
         threads: this.cfg.local_embedder_threads,
         running: false,
         ready: false,
-        restarts: this.restarts,
+        restarts: this.backoff.restarts,
       };
     }
   }
 
   /** SIGTERM, then SIGKILL after the grace window. Bounded. */
-  async stop(): Promise<void> {
-    if (this.stopping) return;
+  stop(): Promise<void> {
+    // A second caller gets the stop already in flight, so it returns only once
+    // the child is gone, never before.
+    this.stopPromise ??= this.stopOnce();
+    return this.stopPromise;
+  }
+
+  private async stopOnce(): Promise<void> {
     this.stopping = true;
     this.cancelRestart?.();
     this.cancelRestart = null;

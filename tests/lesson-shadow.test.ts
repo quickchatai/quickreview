@@ -1,7 +1,7 @@
 // The delivery switch, the bounded prefetch, the operator's kill
 // switch, the shadow ledger and its report. Every I/O is faked: the engine is
 // an object, the clock is driven by hand, the state database is in memory.
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -41,6 +41,7 @@ import {
   bucketOf,
   lessonDeliveryStatus,
   lessonLabel,
+  lessonSelectorRuns,
   markRound,
   matchShadow,
   renderShadowReport,
@@ -61,7 +62,11 @@ import {
   type RoleSelection,
   type SelectedLesson,
 } from "../src/memory/selection.js";
-import { lessonDeliveryPhrase, type LessonDeliveryStatus } from "../src/memory/shadowstatus.js";
+import {
+  lessonDeliveryPhrase,
+  lessonTierLine,
+  type LessonDeliveryStatus,
+} from "../src/memory/shadowstatus.js";
 import { buildFindBody, OpenVikingClient, type HttpFetch } from "../src/openviking/client.js";
 import { lessonFindClient, openVikingLessonEngine } from "../src/openviking/lessonfind.js";
 import { OutcomeCapture } from "../src/outcomes.js";
@@ -69,7 +74,12 @@ import { StateStore } from "../src/state.js";
 import type { RemoteResult, SshRunner } from "../src/tui/remote.js";
 import { lessonsHeadline } from "../src/tui/feedbacktab.js";
 import { stripAnsi } from "../src/tui/paint.js";
-import { LessonSwitchSender, lessonSwitchPayload, lessonUriOf } from "../src/tui/lessonswitch.js";
+import {
+  LessonSwitchSender,
+  lessonSwitchPayload,
+  lessonSwitchReport,
+  lessonUriOf,
+} from "../src/tui/lessonswitch.js";
 import type { RoundOrder, SessionHooks } from "@quickchatai/pi-quickreview/src/types.js";
 import { HEAVY_TIMEOUT_MS } from "./helpers/suite-timeouts.js";
 
@@ -969,6 +979,46 @@ describe("lessons-off / lessons-on / suppress-lesson / unsuppress-lesson — ope
       ).toEqual(["off:true", "suppress:true", "unsuppress:true", "on:true", "unsuppress:false"]);
     });
 
+    // The four switches keep no receipt of their own: they ride the
+    // watcher's delivery journal, which delivers a file again when an
+    // interruption lost its finish and answers that replay from its receipt.
+    // A replayed toggle never overrides a newer one, and never reaches the
+    // ledger. MUTATION: put lessons-off/on back in HANDLER_RECOVERY_COMMANDS
+    // (src/commands.ts) — this fails.
+    it("a replayed kill-switch delivery never overrides a newer one", async () => {
+      const commands = join(root, "commands");
+      const op = join(commands, "operator");
+      mkdirSync(op);
+      mkdirSync(join(commands, "results"), { recursive: true });
+      const watcher = () =>
+        new CommandWatcher({ dir: op, operator: sealed, deps: deps(), store, sweepIntervalMs: 0 });
+      const a = join(op, "a.json");
+      writeFileSync(a, JSON.stringify({ command: "lessons-off" }));
+      // The switch flips, then publishing the result fails: the delivery's
+      // finish is lost and the file is delivered again later.
+      const blocked = join(commands, "results", "a.result.json");
+      mkdirSync(blocked);
+      await expect(watcher().handleFile(a)).rejects.toThrow();
+      expect(ledger.lessonsOff()).toBe(true);
+      writeFileSync(join(op, "b.json"), JSON.stringify({ command: "lessons-on" }));
+      await watcher().handleFile(join(op, "b.json"));
+      expect(ledger.lessonsOff()).toBe(false);
+      rmSync(blocked, { recursive: true });
+      await watcher().handleFile(a);
+      expect(result(commands, "a")).toMatchObject({ ok: true, lessons_off: true });
+      expect(ledger.lessonsOff()).toBe(false);
+      expect(eventsOf(store, "lesson_switch_changed").map((e) => e["action"])).toEqual([
+        "off",
+        "on",
+      ]);
+      // A fresh delivery of the same command (a new file under the same
+      // name, as the operator's tools land it) is its own: it flips the switch.
+      writeFileSync(`${a}.tmp`, JSON.stringify({ command: "lessons-off" }));
+      renameSync(`${a}.tmp`, a);
+      await watcher().handleFile(a);
+      expect(ledger.lessonsOff()).toBe(true);
+    });
+
     it("a SESSION's command directory cannot spell them", async () => {
       const dir = join(root, "commands");
       writeFileSync(join(dir, "s1.json"), JSON.stringify({ command: "lessons-off" }));
@@ -1130,7 +1180,82 @@ describe("lessons-off / lessons-on / suppress-lesson / unsuppress-lesson — ope
         ok: false,
         reason: expect.stringContaining("no result before timeout"),
       });
-      // A command the daemon's validator would refuse is never written at all.
+    });
+
+    // The archive verbs' sibling (src/tui/archiveops.ts): a transport failure
+    // (ssh 255, a timeout: no exit code) can land after the remote rename
+    // published the file. MUTATION: return on every `!write.ok` — red.
+    it("a write whose transport failed still reads the receipt; with none, the outcome is UNKNOWN", async () => {
+      const answer = { ok: true, issuer: "operator", lessons_off: true };
+      for (const code of [255, null]) {
+        let t = Date.parse("2026-10-07T10:00:00Z");
+        const results = [JSON.stringify(answer)];
+        const ssh: SshRunner = async (_host, argv) =>
+          argv.some((a) => a.includes("result.json"))
+            ? { ok: true, stdout: results.shift() ?? "pending", stderr: "", code: 0 }
+            : { ok: false, stdout: "", stderr: "Connection reset by peer", code };
+        const s = new LessonSwitchSender(
+          tui,
+          ssh,
+          () => new Date(t),
+          async (ms) => {
+            t += ms;
+          },
+        );
+        expect(await s.send({ command: "lessons-off" }), `exit ${code}`).toEqual({
+          ok: true,
+          lessons_off: true,
+          issuer: "operator",
+        });
+        // No receipt at all: never a refusal.
+        const lost = await s.send({ command: "lessons-off" });
+        expect(lost).toMatchObject({ ok: false, unknown: true });
+        expect(lost.reason).toContain("not confirmed");
+      }
+    });
+
+    // The daemon applied the flip, but rebuilding the validator's agents
+    // threw: until the agents tick retries, rounds compose the lesson
+    // addendum as it was. MUTATION: drop `agents_rebuild` from the sender's
+    // outcome, or print the ✓ line whatever it says — this fails.
+    it("a flip whose validator rebuild failed is reported as not yet in force, never as a plain success", async () => {
+      const { ssh } = runner([
+        JSON.stringify({
+          ok: true,
+          issuer: "operator",
+          changed: true,
+          agents_rebuild: "failed — the 5-minute agents tick retries it",
+          lessons_off: true,
+          suppressed: 2,
+        }),
+      ]);
+      const out = await sender(ssh).send({ command: "lessons-off" });
+      expect(out).toMatchObject({
+        ok: true,
+        changed: true,
+        lessons_off: true,
+        agents_rebuild: "failed — the 5-minute agents tick retries it",
+      });
+      const report = lessonSwitchReport(out);
+      expect(report.code).toBe(1);
+      const text = report.lines.join("\n");
+      expect(text).not.toContain("✓");
+      expect(text).toMatch(/lessons OFF \(kill switch\); 2 suppressed/);
+      expect(text).toMatch(/agents were NOT rebuilt.*failed — the 5-minute agents tick retries it/);
+      // A flip the daemon rebuilt for is the plain success it always was.
+      const clean = lessonSwitchReport({
+        ok: true,
+        changed: true,
+        lessons_off: true,
+        suppressed: 2,
+      });
+      expect(clean).toEqual({
+        code: 0,
+        lines: ["✓ done — lessons OFF (kill switch); 2 suppressed"],
+      });
+    });
+
+    it("a command the daemon's validator would refuse is never written at all", async () => {
       const none = runner([]);
       expect(
         await sender(none.ssh).send({ command: "suppress-lesson", uri: "experiences/x.md" }),
@@ -1413,6 +1538,94 @@ describe("the shadow report over a fixture joined with fates", () => {
     },
   );
 
+  // The findings hook is owed work, retried until it returns, and a replayed
+  // selection marks again too: a mark already on record keeps the time it was
+  // first made, so a rolling report never reads a replay as new evidence.
+  // MUTATION: stamp every replaced mark with `at` in LessonLedger.writeMarks — this fails.
+  it("re-marking a round keeps each mark's first time: a replay is not new evidence", () => {
+    seed();
+    markRound(ledger, store, 100, 1);
+    const first = clock.toISOString();
+    const window = () => shadowReport(ledger, { days: 7, mode: "shadow", now: () => clock }).marks;
+    expect(window()).toBe(7);
+
+    clock = new Date("2026-11-20T10:00:00Z");
+    markRound(ledger, store, 100, 1); // the findings hook replayed
+    expect(new Set(ledger.marks(100, 1).map((m) => m.marked_at))).toEqual(new Set([first]));
+    expect(window()).toBe(0);
+
+    // A replayed selection record re-derives the same marks: their times stand.
+    const previous = ledger.roundRow(11)!;
+    ledger.recordRound({ ...previous, round_id: 12 }, selections());
+    markRound(ledger, store, 100, 1);
+    expect(ledger.marks(100, 1)).toHaveLength(7);
+    expect(new Set(ledger.marks(100, 1).map((m) => m.marked_at))).toEqual(new Set([first]));
+    expect(window()).toBe(0);
+  });
+
+  // A P0 is never demoted, whatever a lesson says: the validator's license
+  // exempts it, so "would-demote" is the class tier less its P0s — in the
+  // report's headline and in the status tier line alike.
+  // MUTATION: label the whole class tier "would-demote" in renderShadowReport — this fails.
+  it("would-demote never counts a P0 the validator's license exempts", () => {
+    seed();
+    markRound(ledger, store, 100, 1);
+    clock = new Date("2026-10-07T10:00:00Z");
+    const r = shadowReport(ledger, { days: 7, mode: "shadow", now: () => clock });
+    expect(r.findings_by_tier.class).toMatchObject({ total: 6, exempt_p0: 1 });
+    expect(renderShadowReport(r)).toContain(
+      "marked: 7 mark(s) on 6 posted finding(s) — class tier 6 finding(s) (7 mark(s)): 5 would-demote, 1 P0 exempt; lens tier (evidence only) 0 finding(s) (0 mark(s))",
+    );
+    expect(lessonTierLine(lessonDeliveryStatus(ledger, "shadow", { now: () => clock }))).toBe(
+      "by tier: class 5 would-demote (harm 1, help 3, unknown 0) + 1 P0 exempt" +
+        " · lens 0 evidence only (harm 0, help 0, unknown 0)",
+    );
+  });
+
+  // Under `on` the report used to say lessons reach the review whatever
+  // stopped them. MUTATION: drop `r.delivering` from the `on` clause in
+  // renderShadowReport — this fails.
+  it("under `on` the report says lessons reach the review only while they do", () => {
+    seed();
+    markRound(ledger, store, 100, 1);
+    const report = (selecting?: boolean) =>
+      shadowReport(ledger, {
+        days: 7,
+        mode: "on",
+        now: () => clock,
+        ...(selecting === undefined ? {} : { selecting }),
+      });
+    const delivery = (selecting?: boolean) =>
+      renderShadowReport(report(selecting))
+        .split("\n")
+        .find((l) => l.startsWith("delivery:"))!;
+    expect(report().delivering).toBe(true);
+    expect(delivery()).toContain("(lessons reach the review;");
+
+    expect(report(false).delivering).toBe(false);
+    expect(delivery(false)).not.toContain("lessons reach the review");
+    expect(delivery(false)).toContain(
+      "(lessons do NOT reach the review now: memory is off, so nothing is selected",
+    );
+
+    ledger.apply({ action: "off" }, "test");
+    expect(report().delivering).toBe(false);
+    expect(delivery()).not.toContain("lessons reach the review");
+    expect(delivery()).toContain(
+      "(lessons do NOT reach the review now: the operator's kill switch is OFF",
+    );
+    // The status headline reads the same fact the report renders.
+    expect(lessonDeliveryStatus(ledger, "on", { now: () => clock }).delivering).toBe(false);
+
+    // `qcr lessons shadow-report` asks what the daemon's wiring asks: a
+    // selector runs only with memory on and delivery not off.
+    const cfgWith = (enabled: boolean, delivery: "off" | "shadow" | "on") =>
+      ({ openviking: { enabled }, memory: { delivery } }) as never;
+    expect(lessonSelectorRuns(cfgWith(true, "on"))).toBe(true);
+    expect(lessonSelectorRuns(cfgWith(false, "on"))).toBe(false);
+    expect(lessonSelectorRuns(cfgWith(true, "off"))).toBe(false);
+  });
+
   function candidate(id: number, source: string, cls: string, pr: number, at: string): void {
     store.db
       .prepare(
@@ -1592,8 +1805,8 @@ describe("the shadow report over a fixture joined with fates", () => {
     const s = lessonDeliveryStatus(ledger, "shadow", { now: () => clock });
     expect(s).toMatchObject({ rounds: 2, marks: 7, harm: 1, help: 3, unknown: 1 });
     expect(s.tiers).toEqual({
-      class: { marks: 7, harm: 1, help: 3, unknown: 1 },
-      lens: { marks: 0, harm: 0, help: 0, unknown: 0 },
+      class: { marks: 7, harm: 1, help: 3, unknown: 1, exempt_p0: 1 },
+      lens: { marks: 0, harm: 0, help: 0, unknown: 0, exempt_p0: 0 },
     });
   });
 
@@ -1648,7 +1861,7 @@ describe("the shadow report over a fixture joined with fates", () => {
     });
     expect(lessonDeliveryPhrase(s)).toBe(
       "; lessons shadow 7d: 1 rounds, 6 marked (harm 1, help 3, unknown 0)" +
-        " — by tier: class 6 would-demote (harm 1, help 3, unknown 0)" +
+        " — by tier: class 5 would-demote (harm 1, help 3, unknown 0) + 1 P0 exempt" +
         " · lens 0 evidence only (harm 0, help 0, unknown 0)",
     );
     // `on` delivers — unless there is nothing to select from.
@@ -1698,8 +1911,8 @@ describe("the [7] feedback tab's LESSONS line", () => {
     help: 2,
     unknown: 1,
     tiers: {
-      class: { marks: 1, harm: 0, help: 1, unknown: 0 },
-      lens: { marks: 3, harm: 1, help: 1, unknown: 1 },
+      class: { marks: 1, harm: 0, help: 1, unknown: 0, exempt_p0: 0 },
+      lens: { marks: 3, harm: 1, help: 1, unknown: 1, exempt_p0: 0 },
     },
     as_of: "2026-10-07T10:00:00.000Z",
   };

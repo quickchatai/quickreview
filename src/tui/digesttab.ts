@@ -14,20 +14,26 @@ import { DIGEST_DIR_NAME, digestFiles, zoneDateString } from "../eod.js";
 import type { App } from "./app.js";
 import { barHeight, paintCmdBar, type LiveKeys } from "./cmdbar.js";
 import { HEADING, MUTED, RESET, modeBadge } from "./design.js";
-import { emptyLine } from "./emptystate.js";
+import { emptyParts } from "./emptystate.js";
 import type { BoardKey } from "./keys.js";
 import type { LearningStore } from "./learning.js";
-import { Frame, rule, sanitizeText } from "./paint.js";
+import { Frame, rule, sanitizeText, wrap } from "./paint.js";
 import { dockerShArgv, type SshRunner } from "./remote.js";
 import { remoteSandboxRoot, resolveLayout } from "./layout.js";
+import { wrapRow } from "./viewer.js";
 
 export function digestListArgv(cfg: TuiConfig): string[] {
   // A directory that does not exist yet is an EMPTY digest, not a failed
   // read — the sweep creates it with the first file. One that exists but
   // cannot be listed fails the exec, like a failed ssh, and the fetcher
-  // reports both as undefined.
-  const dir = `${remoteSandboxRoot(cfg)}/${DIGEST_DIR_NAME}`;
-  return dockerShArgv(cfg, `if [ -e '${dir}' ]; then ls '${dir}'; fi`);
+  // reports both as undefined. So does a root that is not a sandbox root (no
+  // `state/`): its missing digest/ says nothing about what the sweep wrote.
+  const root = remoteSandboxRoot(cfg);
+  const dir = `${root}/${DIGEST_DIR_NAME}`;
+  return dockerShArgv(
+    cfg,
+    `[ -d '${root}/state' ] || exit 3; if [ -e '${dir}' ]; then ls '${dir}'; fi`,
+  );
 }
 
 export function digestCatArgv(cfg: TuiConfig, file: string): string[] {
@@ -39,10 +45,31 @@ export function parseDigestList(stdout: string): string[] {
   return digestFiles(stdout.split("\n").map((l) => l.trim()));
 }
 
+/** A markdown heading line, its text captured. */
+const DIGEST_HEADING = /^#{1,3} (.*)$/;
+
 /** Light markdown styling: headings accent, bullets kept, everything else raw. */
 export function styleDigestLine(line: string): string {
-  const heading = /^#{1,3} (.*)$/.exec(line);
+  const heading = DIGEST_HEADING.exec(line);
   return heading ? `${HEADING}${heading[1]}${RESET}` : line;
+}
+
+/** One document line as the rows it takes at `width` cells, styled. The tab
+ * only scrolls vertically, so a line wider than the body is wrapped onto the
+ * rows below it (continuations keep its indent) — a cut at the border would
+ * hide its tail where no key reaches it. */
+export function digestRows(line: string, width: number): string[] {
+  const heading = DIGEST_HEADING.exec(line);
+  if (heading) return wrapRow(heading[1]!, width).map((r) => `${HEADING}${r}${RESET}`);
+  return wrapRow(line, width);
+}
+
+/** A status in the document's place (not listed, could not read, loading,
+ * none yet) as the rows it takes at `width` cells, each in its colour. Like
+ * the document's own lines it wraps rather than being cut at the border: the
+ * cut-off tail of a cause is the part the operator needed. */
+function statusRows({ style, text }: { style: string; text: string }, width: number): string[] {
+  return wrap(text, width).map((r) => `${style}${r}${RESET}`);
 }
 
 /** When the EOD sweep runs (`[eod] time` / `timezone`) — the zone its digest
@@ -95,6 +122,12 @@ export interface DigestState {
    * failed, which is not "still loading". */
   contentError?: string;
   scroll: number;
+  /** The furthest `scroll` the LAST PAINT of the document could use — its
+   * rows minus the rows it had. Written by the render (a property of the
+   * painted frame), read by the keys, so a press past the last page is not
+   * banked into a `scroll` the frame silently clamps (the next ↑ would then
+   * move nothing). Undefined until the document has been painted. */
+  scrollMax?: number;
 }
 
 export function currentDigestFile(st: DigestState): string | undefined {
@@ -102,9 +135,12 @@ export function currentDigestFile(st: DigestState): string | undefined {
   return files[files.length - 1 - st.back];
 }
 
-/** What the digest answers to: a page key only when there is a page that way. */
+/** What the digest answers to: a page key only when there is a page that way.
+ * Without a page list (a refresh still listing, or a listing that failed) there
+ * is no page either way, whatever `back` a reader paged to before it. */
 export function digestKeys(st: DigestState): LiveKeys {
-  const files = st.files ?? [];
+  const files = st.files;
+  if (files === undefined) return { bar: [], inline: [] };
   const bar = [];
   if (st.back < files.length - 1) bar.push({ key: "[", label: "[ older" });
   if (st.back > 0) bar.push({ key: "]", label: "] newer" });
@@ -146,23 +182,45 @@ export function renderDigestTab(
   const bodyRows = rows - 2 - barHeight("digest", cols, live.bar); // top bar + command bar + bottom border
 
   const body: string[] = [];
+  const width = cols - 3; // the box's two borders and the leading space
   if (st.listError !== undefined)
-    body.push(emptyLine({ kind: "unreadable", why: `${st.listError} · r retries` }));
+    body.push(
+      ...statusRows(emptyParts({ kind: "unreadable", why: `${st.listError} · r retries` }), width),
+    );
   else if (files === undefined)
-    body.push(emptyLine({ kind: "unread", how: "listing digest/ on the VM" }));
+    body.push(
+      ...statusRows(emptyParts({ kind: "unread", how: "listing digest/ on the VM" }), width),
+    );
   else if (!file)
     body.push(
-      emptyLine({
-        kind: "none",
-        what: eod
-          ? `the EOD sweep writes digest/<date>.md at ${eod.time} ${eod.timezone}`
-          : "the EOD sweep writes digest/<date>.md once a day, at [eod] time",
-      }),
+      ...statusRows(
+        emptyParts({
+          kind: "none",
+          what: eod
+            ? `the EOD sweep writes digest/<date>.md at ${eod.time} ${eod.timezone}`
+            : "the EOD sweep writes digest/<date>.md once a day, at [eod] time",
+        }),
+        width,
+      ),
     );
   else if (st.contentError !== undefined)
-    body.push(emptyLine({ kind: "unreadable", why: `${st.contentError} · r retries` }));
-  else if (st.content === undefined) body.push(`${MUTED}loading ${file}…${RESET}`);
-  else for (const line of sanitizeText(st.content).split("\n")) body.push(styleDigestLine(line));
+    body.push(
+      ...statusRows(
+        emptyParts({ kind: "unreadable", why: `${st.contentError} · r retries` }),
+        width,
+      ),
+    );
+  else if (st.content === undefined)
+    body.push(...statusRows({ style: MUTED, text: `loading ${file}…` }, width));
+  else {
+    for (const line of sanitizeText(st.content).split("\n")) body.push(...digestRows(line, width));
+    // Stored and painted offsets agree: a document that now needs fewer rows
+    // (a wider frame) is scrolled back to where it is painted. Only the
+    // document sets them — a status line in its place (a refresh's re-list)
+    // leaves the reader's place alone.
+    st.scrollMax = Math.max(0, body.length - bodyRows);
+    st.scroll = Math.min(st.scroll, st.scrollMax);
+  }
 
   const from = Math.max(0, Math.min(st.scroll, body.length - bodyRows));
   for (let r = 0; r < bodyRows; r++) {
@@ -193,11 +251,15 @@ export function installDigestTab(app: App, store: LearningStore, eod?: EodSchedu
         // j/k AND the arrows scroll the document — there is nothing on this
         // surface to select.
         case "down":
-        case "up":
-          if (key.kind === "down") store.digest.scroll += 1;
-          else store.digest.scroll = Math.max(0, store.digest.scroll - 1);
+        case "up": {
+          // Bounded by the last paint, so ↓ at the bottom banks nothing.
+          const st = store.digest;
+          if (key.kind === "down")
+            st.scroll = Math.min(st.scroll + 1, st.scrollMax ?? Number.POSITIVE_INFINITY);
+          else st.scroll = Math.max(0, st.scroll - 1);
           theApp.repaint();
           return true;
+        }
         case "older":
         case "newer":
           if (!store.pageDigest(key.kind === "older" ? 1 : -1)) return false;

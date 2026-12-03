@@ -16,7 +16,11 @@
 //     flight fits; the moment spending reaches the cap — read live from the
 //     runner's running cost — everything in flight is aborted and the run
 //     ends `capped`. A failed case counts what it spent (its estimate when
-//     the runner cannot say), never nothing.
+//     the runner cannot say), never nothing. A case on a model pi has no
+//     price for spends $0 by pi's count — no price at all: its cost is
+//     unknown and it counts at its estimate, and since no cap can stop it by
+//     what it really spends, the preview names those models
+//     (`unpriced_models`) rather than promise a stop.
 //   * THE COMPANION STAYS RESPONSIVE. `start` records the run and returns;
 //     the cases run in the background as pi subagents (the case runner), at
 //     most `concurrency` at once, and `status` reads progress — and, once the
@@ -24,9 +28,11 @@
 //     recorded on the run, never thrown.
 //
 // The order: every lens case first (one per plan row; a case byte-identical
-// on both sides runs once), then each side's validator over that side's
-// candidates for the PR — once for both when both sides planned the same
-// cases and the same validator, since its input is then the same too.
+// on both sides runs once), then each side's post-discovery rows (the
+// chain's `compose`, over the security leads its side's lenses found — not
+// run, and free, when they found none), then each side's validator over that
+// side's candidates for the PR — once for both when both sides planned the
+// same cases and the same validator, since its input is then the same too.
 //
 // Persistence: `<state home>/setup/replay.json` — the last preview (its key
 // and request), the current run, and the rates measured from finished cases
@@ -36,7 +42,13 @@ import { DOUBT_WORDS } from "@quickchatai/pi-quickreview/src/doubtwords.js";
 import { VALIDATE_PASS } from "@quickchatai/pi-quickreview/src/include.js";
 import { findStyleGuide } from "@quickchatai/pi-quickreview/src/styleguide.js";
 import { findCiLinters } from "@quickchatai/pi-quickreview/src/lintconfig.js";
-import type { PassTier } from "@quickchatai/pi-quickreview/src/types.js";
+import { lensEnabled } from "@quickchatai/pi-quickreview/src/lenstuning.js";
+import { SECURITY_FAMILY } from "@quickchatai/pi-quickreview/src/passes.js";
+import {
+  renderThreatModelExcerpt,
+  resolveThreatModel,
+} from "@quickchatai/pi-quickreview/src/threatmodel.js";
+import type { PassPlanEntry, PassTier } from "@quickchatai/pi-quickreview/src/types.js";
 import { agentModelFlags } from "./caserunner.js";
 import type { CaseOutcome, CaseRunner, Refusal, StateFs } from "./engine.js";
 import {
@@ -44,6 +56,7 @@ import {
   caseEstimate,
   caseKey,
   compareFindings,
+  isChainLead,
   linesRead,
   MAX_REPLAY_PRS,
   measuredRates,
@@ -52,6 +65,7 @@ import {
   REPLAY_CAP_FACTOR,
   REPLAY_FILE,
   REPLAY_VERSION,
+  replayComposePrompt,
   replayLensPrompt,
   replayReads,
   replayValidatorPrompt,
@@ -65,13 +79,7 @@ import {
 } from "./replay.js";
 import type { ReplaySide, SideRequest } from "./replaybuild.js";
 import type { ReplaySource } from "./replaysource.js";
-import {
-  drainLanes,
-  parseScanAnswer,
-  parseValidatorAnswer,
-  survivorSource,
-  type ScanCandidate,
-} from "./scan.js";
+import { drainLanes, parsePrFindings, parseValidatorAnswer, survivorSource } from "./scan.js";
 
 // ---- ports ---------------------------------------------------------------------
 
@@ -81,14 +89,22 @@ export interface ReplayPorts {
   source: ReplaySource;
   /** Resolve and build both sides (replaybuild.ts `replaySides`). */
   sides: (req: SideRequest) => { ok: true; sides: Record<SideName, ReplaySide> } | Refusal;
-  /** The case runner over the agents built into `agentsDir`. */
-  cases: (agentsDir: string) => CaseRunner;
+  /** The case runner over the agents built into `agentsDir`. `route` is the
+   * one the case was planned on (`route` below, as the plan asked it): a case
+   * whose agent names no model runs on it, so the model it runs on is the one
+   * its rate is keyed by, whatever the route answers by then. */
+  cases: (agentsDir: string, route: { spec: string } | undefined) => CaseRunner;
   /** The model a case whose agent names none will run on (the one the case
    * runner hands its child), asked per plan. A measured rate is keyed by the
    * spec a case runs on, so without it such a case has no key and its cost
    * is never learned. Omitted, or answering nothing: nothing is known of the
    * model, and the reference rate stands. */
   route?: () => { spec: string } | undefined;
+  /** Whether pi has a list price for the model a case runs on (its spec, a
+   * level suffix and all). pi counts a call of a model it has no price for at
+   * $0, so no dollar figure can stop a case on one: false says so. Omitted,
+   * or answering undefined: not known, and the stop stands. */
+  priced?: (spec: string) => boolean | undefined;
   /** The repo's written style guide references in a tree (the style lens's
    * trigger); `findStyleGuide` by default. */
   styleGuide?: (root: string) => string[];
@@ -115,6 +131,8 @@ export interface ReplayPlanRow {
   case: string;
   why?: string;
   focus?: string[];
+  /** An exploit-chain row's search. */
+  strategy?: string;
 }
 
 export interface ReplayCaseState {
@@ -135,12 +153,15 @@ export interface ReplayCaseState {
   error: string | null;
   /** The lens's findings (null until it answered). */
   findings: ReplayFinding[] | null;
-  /** Items it wrote without a path, a claim or a line (unanchored ones too). */
+  /** Items it wrote without a path or a claim. */
   dropped: number;
   none: boolean;
   started_at: string | null;
   finished_at: string | null;
   kind: "lens" | "validate";
+  /** A lens case that runs after every discovery case of its side (the
+   * chain's `compose`), over what they found. Absent: a discovery case. */
+  stage?: "post-discovery";
   /** How many of its file reads opened the PR (inside its worktree, or its
    * diff file) and how many opened something else — a relative read resolves
    * against the app root, the wrong repository. Absent when the runner did
@@ -181,8 +202,12 @@ export interface ReplayRun {
   estimate_usd: number;
   cap_usd: number;
   spent_usd: number;
-  /** Cases the runner could not price, counted at their estimate. */
+  /** Cases with no price — the runner could not say, or pi has no price for
+   * their model — counted at their estimate. */
   unpriced_cases: number;
+  /** The models its cases run on that pi has no price for: no dollar stop
+   * holds a case on them. Absent on a run recorded before it was kept. */
+  unpriced_models?: string[];
   sides: Record<SideName, ReplaySideView>;
   prs: ReplayPrState[];
   cases: ReplayCaseState[];
@@ -210,7 +235,16 @@ export interface ReplayPreview {
   cases: Array<
     Pick<
       ReplayCaseState,
-      "id" | "pr" | "lens" | "tier" | "sides" | "lines" | "estimate_usd" | "rate_basis" | "kind"
+      | "id"
+      | "pr"
+      | "lens"
+      | "tier"
+      | "sides"
+      | "lines"
+      | "estimate_usd"
+      | "rate_basis"
+      | "kind"
+      | "stage"
     >
   >;
   /** Cases planned on both sides and run once. */
@@ -219,6 +253,9 @@ export interface ReplayPreview {
   cap_usd: number;
   /** Every basis a price stands on (reference until a replay measured it). */
   rate_bases: string[];
+  /** The models its cases would run on that pi has no price for: the cap
+   * cannot stop a case on them. */
+  unpriced_models: string[];
   concurrency: number;
 }
 
@@ -248,7 +285,10 @@ interface CaseJob {
   state: ReplayCaseState;
   agentsDir: string;
   prompt: (candidates: ReplayFinding[]) => string;
-  /** For a validation: the lens cases whose findings it reads, per side. */
+  /** The files the case reads (what CaseSpec.files carries to the runner). */
+  files: string[];
+  /** For a validation or a post-discovery case: the lens cases whose
+   * findings it reads, per side. */
   reads?: string[];
   root: string;
   diffPath: string;
@@ -264,6 +304,10 @@ interface Planned {
   jobs: CaseJob[];
   estimate: number;
   bases: string[];
+  /** The route the plan was made on, which every case then runs on. */
+  route: { spec: string } | undefined;
+  /** The case models pi has no price for. */
+  unpriced: string[];
 }
 
 const EPS = 1e-9;
@@ -298,6 +342,40 @@ export function parseReplayRequest(raw: {
   return {
     ok: true,
     request: { prs: nums as number[], old: str(raw.old), new_profile: str(raw.new_profile) },
+  };
+}
+
+/** A case as planned, before it runs: every lifecycle field at its starting
+ * value. The one place that default lives, whichever kind of case plans it. */
+export function pendingCase(
+  planned: Pick<
+    ReplayCaseState,
+    | "id"
+    | "pr"
+    | "lens"
+    | "tier"
+    | "agent"
+    | "model"
+    | "lines"
+    | "estimate_usd"
+    | "rate_basis"
+    | "kind"
+  > &
+    Pick<ReplayCaseState, "stage">,
+): ReplayCaseState {
+  const { stage, ...rest } = planned;
+  return {
+    ...rest,
+    sides: [],
+    status: "pending",
+    cost_usd: null,
+    error: null,
+    findings: null,
+    dropped: 0,
+    none: false,
+    started_at: null,
+    finished_at: null,
+    ...(stage === undefined ? {} : { stage }),
   };
 }
 
@@ -414,6 +492,11 @@ export class ReplayRunner {
     const bases = new Set<string>();
     // The route a case with no model of its own runs on: its rate's key.
     const route = this.ports.route?.();
+    // The case models pi has no price for: no dollar stop holds them.
+    const unpriced = new Set<string>();
+    const notePrice = (model: string | null): void => {
+      if (model !== null && this.ports.priced?.(model) === false) unpriced.add(model);
+    };
     const prs: ReplayPrState[] = [];
     let n = 0;
     const errors: string[] = [];
@@ -436,9 +519,27 @@ export class ReplayRunner {
       const read: Record<SideName, string[]> = { old: [], new: [] };
       const validators: Partial<Record<SideName, { agent: string; tier: PassTier; text: string }>> =
         {};
+      // Each side's post-discovery rows (the chain's `compose`), and the
+      // threat model its family rows read.
+      const posts: Record<SideName, Array<{ row: PassPlanEntry; text: string }>> = {
+        old: [],
+        new: [],
+      };
+      const excerpts: Record<SideName, string | null> = { old: null, new: null };
       for (const side of SIDES) {
         const s = sides[side];
-        const { pass_plan } = buildPassPlan(
+        // The threat model this side's round would read: the repository's on
+        // the base, else the profile's — none when the side runs no
+        // security-family lens (dispatch's `securityInputsFor`).
+        const threatModel = SECURITY_FAMILY.some((lens) => lensEnabled(s.cfg.lenses, lens))
+          ? resolveThreatModel({
+              readRepo: () => tree.threatModel ?? null,
+              readProfile: () => s.threatModel,
+            })
+          : null;
+        const excerpt = threatModel !== null ? renderThreatModelExcerpt(threatModel) : null;
+        excerpts[side] = excerpt;
+        const { pass_plan, post_plan } = buildPassPlan(
           s.cfg,
           tree.files,
           { title: pr.title, body: pr.body },
@@ -446,7 +547,13 @@ export class ReplayRunner {
           s.heuristics,
           guides,
           findCiLinters(tree.root),
+          { threatModel },
         );
+        for (const row of post_plan ?? []) {
+          const text = s.agentText(row.agent);
+          if (text === null) errors.push(`the ${side} side's build has no agent ${row.agent}`);
+          else posts[side].push({ row, text });
+        }
         for (const row of pass_plan) {
           const text = s.agentText(row.agent);
           if (text === null) {
@@ -462,39 +569,36 @@ export class ReplayRunner {
             tier: row.tier,
             ...(row.why ? { why: row.why } : {}),
             ...(row.focus ? { focus: row.focus } : {}),
+            ...(row.strategy ? { strategy: row.strategy } : {}),
+            ...(excerpt !== null && SECURITY_FAMILY.includes(row.lens)
+              ? { threat_model: excerpt }
+              : {}),
           };
           const prompt = replayLensPrompt(pr, tree, lensRow);
           const key = caseKey(text, prompt);
           let job = byKey.get(key);
           if (!job) {
             const model = caseModelSpec(row.agent, text, route);
+            notePrice(model);
             const rate = rateFor(model, row.tier, rates);
             const lines = linesRead(tree, row.focus ?? allFiles);
             bases.add(rate.basis);
             job = {
-              state: {
+              state: pendingCase({
                 id: `c${++n}`,
                 pr: pr.number,
                 lens: row.lens,
                 tier: row.tier,
                 agent: row.agent,
-                sides: [],
                 model,
                 lines,
                 estimate_usd: usd(caseEstimate(lines, rate)),
                 rate_basis: rate.basis,
-                status: "pending",
-                cost_usd: null,
-                error: null,
-                findings: null,
-                dropped: 0,
-                none: false,
-                started_at: null,
-                finished_at: null,
                 kind: "lens",
-              },
+              }),
               agentsDir: s.agentsDir,
               prompt: () => prompt,
+              files: row.focus ?? allFiles,
               root: tree.root,
               diffPath: tree.diffPath,
               fingerprint: key,
@@ -511,6 +615,68 @@ export class ReplayRunner {
             case: job.state.id,
             ...(row.why ? { why: row.why } : {}),
             ...(row.focus ? { focus: row.focus } : {}),
+            ...(row.strategy ? { strategy: row.strategy } : {}),
+          });
+        }
+      }
+      // The post-discovery rows, after the wave: each reads its side's
+      // discovery cases, and its task is theirs and its own — so both sides
+      // reading the same cases through the same agent run it once.
+      const discovery: Record<SideName, string[]> = { old: [...read.old], new: [...read.new] };
+      for (const side of SIDES) {
+        for (const { row, text } of posts[side]) {
+          const excerpt = excerpts[side];
+          const task = replayLensPrompt(pr, tree, {
+            lens: row.lens,
+            tier: row.tier,
+            ...(row.why ? { why: row.why } : {}),
+            ...(row.strategy ? { strategy: row.strategy } : {}),
+            ...(excerpt !== null && SECURITY_FAMILY.includes(row.lens)
+              ? { threat_model: excerpt }
+              : {}),
+          });
+          const key = caseKey(text, `${task}\0${discovery[side].join(",")}`);
+          let job = byKey.get(key);
+          if (!job) {
+            const model = caseModelSpec(row.agent, text, route);
+            notePrice(model);
+            const rate = rateFor(model, row.tier, rates);
+            const lines = linesRead(tree, allFiles);
+            bases.add(rate.basis);
+            job = {
+              state: pendingCase({
+                id: `c${++n}`,
+                pr: pr.number,
+                lens: row.lens,
+                tier: row.tier,
+                agent: row.agent,
+                model,
+                lines,
+                estimate_usd: usd(caseEstimate(lines, rate)),
+                rate_basis: rate.basis,
+                kind: "lens",
+                stage: "post-discovery",
+              }),
+              agentsDir: sides[side].agentsDir,
+              prompt: (leads) => replayComposePrompt(task, leads),
+              files: allFiles,
+              reads: discovery[side],
+              root: tree.root,
+              diffPath: tree.diffPath,
+              fingerprint: key,
+            };
+            byKey.set(key, job);
+            jobs.push(job);
+          }
+          if (!job.state.sides.includes(side)) job.state.sides.push(side);
+          read[side].push(job.state.id);
+          state.plans[side].push({
+            agent: row.agent,
+            lens: row.lens,
+            tier: row.tier,
+            case: job.state.id,
+            ...(row.why ? { why: row.why } : {}),
+            ...(row.strategy ? { strategy: row.strategy } : {}),
           });
         }
       }
@@ -531,33 +697,26 @@ export class ReplayRunner {
             : undefined;
         if (!job) {
           const model = caseModelSpec(v.agent, v.text, route);
+          notePrice(model);
           const rate = rateFor(model, v.tier, rates);
           const lines = linesRead(tree, allFiles);
           bases.add(rate.basis);
           job = {
-            state: {
+            state: pendingCase({
               id: `v${++n}`,
               pr: pr.number,
               lens: VALIDATE_PASS,
               tier: v.tier,
               agent: v.agent,
-              sides: [],
               model,
               lines,
               estimate_usd: usd(caseEstimate(lines, rate)),
               rate_basis: rate.basis,
-              status: "pending",
-              cost_usd: null,
-              error: null,
-              findings: null,
-              dropped: 0,
-              none: false,
-              started_at: null,
-              finished_at: null,
               kind: "validate",
-            },
+            }),
             agentsDir: sides[side].agentsDir,
             prompt: (candidates) => replayValidatorPrompt(pr, tree, VALIDATE_PASS, candidates),
+            files: allFiles,
             reads: read[side],
             root: tree.root,
             diffPath: tree.diffPath,
@@ -580,15 +739,32 @@ export class ReplayRunner {
     const key = planKeyOf({
       prs: prs.map((p) => [p.number, p.sha, p.base]),
       sides: SIDES.map((s) => [sides[s].profile, sides[s].basis]),
+      // The model each case runs on, beside its price: two models priced
+      // alike are still two different runs.
       jobs: jobs.map((j) => [
         j.state.id,
         j.state.agent,
         j.state.sides,
+        j.state.model,
         j.state.estimate_usd,
         j.fingerprint,
       ]),
+      unpriced: [...unpriced],
     });
-    return { ok: true, planned: { key, request, sides, prs, jobs, estimate, bases: [...bases] } };
+    return {
+      ok: true,
+      planned: {
+        key,
+        request,
+        sides,
+        prs,
+        jobs,
+        estimate,
+        bases: [...bases],
+        route,
+        unpriced: [...unpriced],
+      },
+    };
   }
 
   // -- the verbs --
@@ -662,11 +838,13 @@ export class ReplayRunner {
           estimate_usd: j.state.estimate_usd,
           rate_basis: j.state.rate_basis,
           kind: j.state.kind,
+          ...(j.state.stage ? { stage: j.state.stage } : {}),
         })),
         shared: planned.jobs.filter((j) => j.state.sides.length === 2).length,
         estimate_usd: planned.estimate,
         cap_usd: capOf(planned.estimate),
         rate_bases: planned.bases,
+        unpriced_models: planned.unpriced,
         concurrency: this.concurrency,
       },
     };
@@ -741,6 +919,7 @@ export class ReplayRunner {
       cap_usd: capOf(planned.estimate),
       spent_usd: 0,
       unpriced_cases: 0,
+      unpriced_models: planned.unpriced,
       sides: sideViews(planned.sides),
       prs: planned.prs,
       cases: planned.jobs.map((j) => j.state),
@@ -758,7 +937,7 @@ export class ReplayRunner {
       };
     }
     const abort = new AbortController();
-    const done = this.drive(file, run, planned.jobs, abort)
+    const done = this.drive(file, run, planned.jobs, planned.route, abort)
       .catch((err: unknown) => {
         // One lane's failure rejects the drive once every lane has stopped
         // (drainLanes aborted the others); the abort here stops anything
@@ -812,37 +991,49 @@ export class ReplayRunner {
     file: ReplayFile,
     run: ReplayRun,
     jobs: readonly CaseJob[],
+    route: { spec: string } | undefined,
     abort: AbortController,
   ): Promise<void> {
     const signal = abort.signal;
     let capHit = false;
-    let reserved = 0;
-    const live = new Map<string, number>();
-    const liveTotal = (): number => [...live.values()].reduce((t, v) => t + v, 0);
+    // Each case in flight: its reservation (its estimate) and what it has
+    // reported spending so far.
+    const live = new Map<string, { est: number; spent: number }>();
+    const liveTotal = (): number => [...live.values()].reduce((t, v) => t + v.spent, 0);
     const onCost = (id: string, spentSoFar: number): void => {
-      live.set(id, spentSoFar);
+      const l = live.get(id);
+      if (l) l.spent = spentSoFar;
       if (!signal.aborted && run.spent_usd + liveTotal() >= run.cap_usd - EPS) {
         capHit = true;
         abort.abort();
       }
     };
-    const within = (est: number): boolean => run.spent_usd + reserved + est <= run.cap_usd + EPS;
+    // A case in flight holds its estimate, or what it already spent when that
+    // is more: a case past its estimate leaves that much less for the next.
+    const committed = (): number =>
+      [...live.values()].reduce((t, v) => t + Math.max(v.est, v.spent), 0);
+    const within = (est: number): boolean => run.spent_usd + committed() + est <= run.cap_usd + EPS;
     const phase = async (list: readonly CaseJob[]): Promise<void> => {
       let next = 0;
       const lane = async (): Promise<void> => {
         while (next < list.length && !signal.aborted) {
           const job = list[next]!;
-          const est = job.state.estimate_usd;
+          // A validation with nothing to read, or a compose row with no lead,
+          // makes no model call: it holds nothing of the cap.
+          const est =
+            job.reads !== undefined && inputOf(run, job).candidates.length === 0
+              ? 0
+              : job.state.estimate_usd;
           // Not beside what is in flight: this lane stops, and another may
           // still take the case once those reservations settle. Only a case
           // no lane could take is a cap hit (below).
           if (!within(est)) return;
           next++;
-          reserved += est;
-          live.set(job.state.id, 0);
-          const spent = await this.runCase(file, run, job, signal, (v) => onCost(job.state.id, v));
+          live.set(job.state.id, { est, spent: 0 });
+          const spent = await this.runCase(file, run, job, route, signal, (v) =>
+            onCost(job.state.id, v),
+          );
           live.delete(job.state.id);
-          reserved -= est;
           run.spent_usd = usd(run.spent_usd + spent);
           this.store(file);
           if (
@@ -858,7 +1049,9 @@ export class ReplayRunner {
       await drainLanes(Math.max(1, Math.min(this.concurrency, list.length)), lane, abort);
       if (!signal.aborted && list.some((j) => j.state.status === "pending")) capHit = true;
     };
-    await phase(jobs.filter((j) => j.state.kind === "lens"));
+    await phase(jobs.filter((j) => j.state.kind === "lens" && j.state.stage === undefined));
+    if (!signal.aborted && !capHit)
+      await phase(jobs.filter((j) => j.state.stage === "post-discovery"));
     if (!signal.aborted && !capHit) await phase(jobs.filter((j) => j.state.kind === "validate"));
     for (const c of run.cases)
       if (c.status === "pending") c.status = capHit ? "skipped" : "stopped";
@@ -877,6 +1070,7 @@ export class ReplayRunner {
     file: ReplayFile,
     run: ReplayRun,
     job: CaseJob,
+    route: { spec: string } | undefined,
     signal: AbortSignal,
     onCost: (spentSoFar: number) => void,
   ): Promise<number> {
@@ -885,25 +1079,30 @@ export class ReplayRunner {
       c.status = "stopped";
       return 0;
     }
-    // A validation reads what its side's lenses found.
+    // A validation reads what its side's lenses found; a compose row, the
+    // security leads among it.
     let candidates: ReplayFinding[] = [];
-    if (c.kind === "validate") {
-      const read = (job.reads ?? []).map((id) => run.cases.find((x) => x.id === id)!);
-      candidates = read.flatMap((x) => x.findings ?? []);
+    if (job.reads !== undefined) {
+      const got = inputOf(run, job);
+      const read = got.read;
+      candidates = got.candidates;
       if (read.some((x) => x.status !== "done")) {
         run.problems.push(
-          `${c.id}: the validator reads only what finished — ${read
+          `${c.id}: the ${c.kind === "validate" ? "validator" : `${c.lens} row`} reads only what finished — ${read
             .filter((x) => x.status !== "done")
             .map((x) => x.id)
             .join(", ")} did not`,
         );
       }
       if (candidates.length === 0) {
-        // Nothing to validate is a finished validation, and free.
+        // Nothing to validate is a finished validation, and free; a compose
+        // row with no lead is not launched (a round's `CHAIN-SKIPPED no
+        // leads`), and is free.
         c.status = "done";
         c.cost_usd = 0;
         c.findings = [];
-        c.kept = c.doubted = c.killed = 0;
+        if (c.kind === "validate") c.kept = c.doubted = c.killed = 0;
+        else c.none = true;
         c.finished_at = this.ports.clock().toISOString();
         return 0;
       }
@@ -914,12 +1113,12 @@ export class ReplayRunner {
     let seen = 0;
     let outcome: CaseOutcome;
     try {
-      outcome = await this.ports.cases(job.agentsDir).run(
+      outcome = await this.ports.cases(job.agentsDir, route).run(
         {
           id: `${run.id}/${c.id}`,
           unit: `PR #${c.pr}`,
           agent: c.agent,
-          files: [],
+          files: job.files,
           prompt: job.prompt(candidates),
         },
         signal,
@@ -931,7 +1130,10 @@ export class ReplayRunner {
     } catch (err) {
       outcome = { ok: false, reason: `the case runner threw: ${clean(err)}`, cost_usd: null };
     }
-    const cost = outcome.cost_usd === undefined ? null : outcome.cost_usd;
+    // pi counts a call of a model it has no price for at $0: no price at
+    // all, so the cost is unknown and the case counts at its estimate.
+    const unpricedModel = c.model !== null && (run.unpriced_models ?? []).includes(c.model);
+    const cost = outcome.cost_usd === undefined || unpricedModel ? null : outcome.cost_usd;
     c.cost_usd = cost;
     c.finished_at = this.ports.clock().toISOString();
     if (cost === null) run.unpriced_cases++;
@@ -960,22 +1162,28 @@ export class ReplayRunner {
       }
     }
     if (c.kind === "lens") {
-      const answer = parseScanAnswer(outcome.output, { root: job.root, deepLenses: [] });
-      if (answer.candidates.length === 0 && !answer.none) {
+      // The PR findings grammar: a finding's diff side kept, one with no
+      // line about its whole file.
+      const answer = parsePrFindings(outcome.output, { root: job.root });
+      c.dropped = answer.dropped;
+      if (answer.findings.length === 0 && !answer.none) {
         // Prose with neither findings nor NONE (a tool error told in
         // words, a broken grammar) is not "nothing found": the side is
         // incomplete, never shown as a clean review.
         c.status = "failed";
-        c.error = "the lens answered with no finding and no NONE line";
+        c.error = `the lens answered with no finding and no NONE line${
+          answer.dropped > 0
+            ? ` (${answer.dropped} item${answer.dropped === 1 ? "" : "s"} without a path or claim, dropped)`
+            : ""
+        }`;
         return spent;
       }
-      c.findings = answer.candidates.map((f) => ({
+      c.findings = answer.findings.map((f) => ({
         ...f,
         lens: c.lens,
         doubt: null,
         validated: false,
       }));
-      c.dropped = answer.dropped;
       c.none = answer.none;
     } else {
       const v = validated(outcome.output, job.root, candidates);
@@ -1006,6 +1214,20 @@ export class ReplayRunner {
       this.ports.log?.(`setup: could not record replay ${run.id}: ${clean(err)}`);
     }
   }
+}
+
+/** The cases a validation or a compose row reads, and what it is handed of
+ * their findings: all of them, or the security leads among them. */
+function inputOf(
+  run: ReplayRun,
+  job: CaseJob,
+): { read: ReplayCaseState[]; candidates: ReplayFinding[] } {
+  const read = (job.reads ?? []).map((id) => run.cases.find((x) => x.id === id)!);
+  const found = read.flatMap((x) => x.findings ?? []);
+  return {
+    read,
+    candidates: job.state.stage === "post-discovery" ? found.filter(isChainLead) : found,
+  };
 }
 
 /** The hard stop a replay estimate gets — the preview's and the run's. */
@@ -1043,39 +1265,80 @@ export function validated(
   killed: number;
   answered: boolean;
 } {
+  // The doubts and kills; the survivors are read in the PR grammar, so one
+  // with no line (a candidate about its whole file, kept so) survives too.
   const answer = parseValidatorAnswer(output, root);
-  const near = (
-    a: { path: string; start: number; end: number },
-    b: ScanCandidate | ReplayFinding,
-  ): boolean => a.path === b.path && a.start <= b.end && b.start <= a.end;
+  const survived = parsePrFindings(output, { root });
+  // A doubt line names a file and a line, or only a file: it meets a
+  // candidate with lines on that file that hold its line (any, when it names
+  // none). A candidate with no line has none to hold: its file is its place,
+  // taken below only when no candidate with lines there is meant.
+  const near = (d: { path: string; line: number | null }, c: ReplayFinding): boolean =>
+    d.path === c.path &&
+    c.start !== null &&
+    c.end !== null &&
+    (d.line === null || (c.start <= d.line && d.line <= c.end));
   const used = new Set<ReplayFinding>();
   const findings: ReplayFinding[] = [];
-  for (const s of answer.survivors) {
+  for (const s of survived.findings) {
     const from = survivorSource(s, candidates, used);
     if (from) used.add(from);
-    findings.push({ ...s, lens: from?.lens ?? VALIDATE_PASS, doubt: null, validated: true });
+    findings.push({
+      ...s,
+      // A survivor that names no side is on its candidate's.
+      ...(s.side === undefined && from?.side !== undefined ? { side: from.side } : {}),
+      lens: from?.lens ?? VALIDATE_PASS,
+      doubt: null,
+      validated: true,
+    });
   }
   const kept = findings.length;
   let doubted = 0;
   // A validity veto written under KILLED (an older spelling) is still a
   // doubt, as the daemon's findings record reads it.
   const vetoes = answer.killed.filter((k) => DOUBT_WORDS.includes(k.word.trim().toLowerCase()));
+  // A candidate the validator killed outright is not a doubt's to take: claim
+  // each kill's candidate first (not counted as used, so it still counts as
+  // killed), so a doubt on the same place meets the one it was written for.
+  const dead = new Set<ReplayFinding>();
+  for (const k of answer.killed) {
+    if (vetoes.includes(k)) continue;
+    const open = candidates.filter((x) => !used.has(x) && !dead.has(x) && near(k, x));
+    const loose = candidates.filter(
+      (x) =>
+        !used.has(x) && !dead.has(x) && x.path === k.path && (x.start === null || x.end === null),
+    );
+    const c =
+      open.find((x) => x.lens === k.lens) ??
+      open[0] ??
+      loose.find((x) => x.lens === k.lens) ??
+      loose[0];
+    if (c) dead.add(c);
+  }
   for (const d of [...answer.doubted, ...vetoes]) {
-    const at = { path: d.path, start: d.line ?? 1, end: d.line ?? Number.MAX_SAFE_INTEGER };
-    const open = candidates.filter((x) => !used.has(x) && near(at, x));
-    const c = open.find((x) => x.lens === d.lens) ?? open[0];
+    const open = candidates.filter((x) => !used.has(x) && !dead.has(x) && near(d, x));
+    const loose = candidates.filter(
+      (x) =>
+        !used.has(x) && !dead.has(x) && x.path === d.path && (x.start === null || x.end === null),
+    );
+    const c =
+      open.find((x) => x.lens === d.lens) ??
+      open[0] ??
+      loose.find((x) => x.lens === d.lens) ??
+      loose[0];
     if (!c) continue;
     used.add(c);
     doubted++;
     findings.push({ ...c, doubt: { word: d.word, reason: d.reason }, validated: true });
   }
+  const answered = answer.answered || survived.findings.length > 0;
   return {
     findings,
-    dropped: answer.dropped,
+    dropped: survived.dropped,
     kept,
     doubted,
-    killed: answer.answered ? Math.max(0, candidates.length - used.size) : 0,
-    answered: answer.answered,
+    killed: answered ? Math.max(0, candidates.length - used.size) : 0,
+    answered,
   };
 }
 

@@ -36,6 +36,7 @@ import { join } from "node:path";
 import { mintAppJwt, USER_TOKEN_FILE } from "@quickchatai/pi-quickreview/src/githubAuth.js";
 import { loadConfig } from "../../config.js";
 import { operatorCommandWriteScriptAt } from "../../operatorwrite.js";
+import { commandWriteFailure, noReceiptReason, outcomeUnknownLine } from "../../commandoutcome.js";
 import { CHOICE_KEYS, userAuthRecorded } from "../choices.js";
 import { readTextOrNull } from "../engine.js";
 import type {
@@ -47,6 +48,7 @@ import type {
 } from "../engine.js";
 import {
   decodeDryrunRecord,
+  recordForPr,
   sandboxReviewFrom,
   type DryrunRecord,
   type ReviewSnapshot,
@@ -67,7 +69,12 @@ import {
   readCredentials,
   type RepoSlug,
 } from "./githubapp.js";
-import { stackTransportFor, type StackTransport, type TransportOptions } from "./transport.js";
+import {
+  runningDryRun,
+  stackTransportFor,
+  type StackTransport,
+  type TransportOptions,
+} from "./transport.js";
 
 export const PROOF_STEP_ID = "proof_round";
 
@@ -86,6 +93,9 @@ export interface ProofRecord {
   completed_at: string;
   /** The review was rendered to the operator out of the dry-run record. */
   review_shown: boolean;
+  /** No review was shown because the installation is live and the gate
+   * posted it to GitHub; the operator reads it there. */
+  posted_live?: boolean;
 }
 
 /** Total: anything that is not a complete proof record reads as "no proof". */
@@ -102,6 +112,7 @@ export function parseProofRecord(value: unknown): ProofRecord | null {
     verdict: r.verdict,
     completed_at: r.completed_at,
     review_shown: r.review_shown === true,
+    ...(r.posted_live === true ? { posted_live: true } : {}),
   };
 }
 
@@ -113,6 +124,26 @@ export interface ObservedRound {
   verdict: string | null;
   summary: string | null;
   started_at: string;
+}
+
+/** Ask the daemon (`qcr why <pr> --json`) for its own record of a PR's rounds.
+ * Shared by the proof step and go-live's re-verification. */
+export async function observeRound(
+  transport: StackTransport,
+  pr: number,
+): Promise<{ obs: RoundObservation | null; detail: string }> {
+  const r = await transport.exec(["node", "dist/src/cli.js", "why", String(pr), "--json"]);
+  if (r.code !== 0) {
+    return {
+      obs: null,
+      detail:
+        (r.stderr || r.stdout).trim() || `\`qcr why\` in the daemon container exited ${r.code}`,
+    };
+  }
+  const obs = parseWhy(r.stdout);
+  return obs
+    ? { obs, detail: "" }
+    : { obs: null, detail: `\`qcr why\` did not answer JSON: ${r.stdout.slice(0, 200)}` };
 }
 
 /** A merits verdict on a completed round, shared with go-live admission. */
@@ -265,10 +296,7 @@ export async function readContainerDryrun(
   };
 }
 
-/** Does this dry-run record belong to PR `pr`? */
-export function recordForPr(r: DryrunRecord, pr: number): boolean {
-  return r.pr === pr || new RegExp(`/(pulls|issues)/${pr}(/|$)`).test(r.path);
-}
+export { recordForPr };
 
 /** How many findings the summary lists before "and N more". */
 export const TOP_FINDINGS = 5;
@@ -360,6 +388,43 @@ function triggerLabelOf(adapters: OnboardAdapters): string {
   const text = readConfigText(adapters);
   const configured = text ? readTomlKey(text, "github", "trigger_label") : null;
   return configured && configured.trim() !== "" ? configured.trim() : DEFAULT_LABELS.trigger;
+}
+
+/** Does `[github] trigger = "all"` bring every eligible open PR in on its own? */
+function reviewsEveryPr(adapters: OnboardAdapters): boolean {
+  const text = readConfigText(adapters);
+  return (text ? readTomlKey(text, "github", "trigger") : null)?.trim() === "all";
+}
+
+/** Whether a review would post. Dry-run only when config.toml (what the
+ * daemon reads at its next start) AND the running daemon's own status.json
+ * (what its gate does now) both say dry_run = true; `why` says which side
+ * made it live or unknown. */
+type Posture = { kind: "dry" } | { kind: "live"; why: string } | { kind: "unknown"; why: string };
+
+async function postingPosture(
+  adapters: OnboardAdapters,
+  transport: StackTransport,
+): Promise<Posture> {
+  let file: boolean;
+  try {
+    file = loadConfig(configPath(adapters)).dry_run;
+  } catch {
+    return { kind: "unknown", why: `${configPath(adapters)} could not be read` };
+  }
+  if (!file) return { kind: "live", why: "dry_run = false" };
+  const running = await runningDryRun(transport);
+  if (!("dryRun" in running))
+    return {
+      kind: "unknown",
+      why: `the running daemon's dry_run could not be read: ${running.unknown}`,
+    };
+  return running.dryRun
+    ? { kind: "dry" }
+    : {
+        kind: "live",
+        why: "the running daemon started with dry_run = false; it reads config.toml's dry_run = true only at its next start",
+      };
 }
 
 function repoOf(choices: Readonly<Record<string, unknown>>, adapters: OnboardAdapters): string {
@@ -494,38 +559,33 @@ export function proofRoundStep(opts: ProofStepOptions = {}): OnboardingStep {
     ctx.adapters.log?.(`${PROOF_STEP_ID}: ${line}`);
   }
 
-  async function observe(
-    transport: StackTransport,
-    pr: number,
-  ): Promise<{ obs: RoundObservation | null; detail: string }> {
-    const r = await transport.exec(["node", "dist/src/cli.js", "why", String(pr), "--json"]);
-    if (r.code !== 0) {
-      return {
-        obs: null,
-        detail:
-          (r.stderr || r.stdout).trim() || `\`qcr why\` in the daemon container exited ${r.code}`,
-      };
-    }
-    const obs = parseWhy(r.stdout);
-    return obs
-      ? { obs, detail: "" }
-      : { obs: null, detail: `\`qcr why\` did not answer JSON: ${r.stdout.slice(0, 200)}` };
-  }
+  const observe = observeRound;
 
   /** Send `review-now` for `pr` and wait for the daemon's receipt. `refused`
    * means the daemon read the command and said no (its reason is the answer);
-   * otherwise a failure is the channel itself (write or no receipt). */
+   * otherwise a failure is the write itself, refused by its own script.
+   * `unknown`: no receipt came, so whether the daemon takes the request is not
+   * known either way — a confirmed write sits in its command directory waiting
+   * to be read, an unconfirmed one may. Never a refusal, and never "not asked":
+   * the caller is owed a round newer than the last one. */
   async function requestReview(
     ctx: StepContext,
     transport: StackTransport,
     pr: number,
-  ): Promise<{ ok: boolean; refused: boolean; detail: string }> {
+  ): Promise<{ ok: boolean; refused: boolean; unknown: boolean; detail: string }> {
     const name = reviewNowFileName(ctx.adapters.clock(), pr);
     const write = await transport.execAsRoot(reviewNowWriteArgv(name, pr));
-    if (write.code !== 0)
+    // The write script's own refusal is definite: nothing was published. A
+    // dropped ssh (exit 255), or a write the runner timed out or that gave no
+    // exit code of its own (its timedOut / noExitCode flag), can land after
+    // the remote rename published the file, so the receipt is still read
+    // (commandWriteFailure, the rule every operator command sender shares).
+    const failed = commandWriteFailure({ ...write, ok: write.code === 0 });
+    if (failed?.definite)
       return {
         ok: false,
         refused: false,
+        unknown: false,
         detail: `the command write failed: ${(write.stderr || write.stdout).trim().slice(0, 200) || `exit ${write.code}`}`,
       };
     for (let attempt = 1; attempt <= resultAttempts; attempt += 1) {
@@ -543,21 +603,29 @@ export function proofRoundStep(opts: ProofStepOptions = {}): OnboardingStep {
         return {
           ok: true,
           refused: false,
+          unknown: false,
           detail: `queued${typeof v.state === "string" ? `, state ${v.state}` : ""}`,
         };
       return {
         ok: false,
         refused: true,
+        unknown: false,
         detail:
           typeof v.reason === "string"
             ? v.reason.replace(/\s+/g, " ").slice(0, 300)
             : "no reason given",
       };
     }
+    // No receipt: the daemon has not answered, which proves nothing about the
+    // request — the same rule every operator command sender keeps.
     return {
       ok: false,
       refused: false,
-      detail: `no answer to ${name} after ${resultAttempts} reads — the daemon may still be starting`,
+      unknown: true,
+      detail: noReceiptReason(
+        failed,
+        `no answer to ${name} after ${resultAttempts} reads — the daemon may still be starting`,
+      ),
     };
   }
 
@@ -566,7 +634,7 @@ export function proofRoundStep(opts: ProofStepOptions = {}): OnboardingStep {
     ctx: StepContext,
     repo: string,
     label: string,
-    posture: string | null,
+    posture: Posture,
     typed: boolean,
   ): Promise<CheckResult> {
     const slug = parseRepoSlug(repo);
@@ -586,11 +654,16 @@ export function proofRoundStep(opts: ProofStepOptions = {}): OnboardingStep {
         `  #${p.number} ${p.title}${p.draft ? " (draft)" : ""} — by ${p.author}${me !== "" && p.author === me ? " (yours)" : ""}, updated ${p.updated_at}`,
     );
     const assurance =
-      posture === "true"
+      posture.kind === "dry"
         ? "Nothing will be posted to GitHub: dry_run is on, so every would-be comment and review is written to a file instead, and you will read it here before deciding anything."
-        : posture === "false"
-          ? "This installation is LIVE (dry_run = false): the review will be posted to GitHub. The flag belongs to you; these instructions do not change it."
-          : "The dry_run posture could not be read, so posting is unknown. Check the live config before reviewing a PR.";
+        : posture.kind === "live"
+          ? `This installation is LIVE (${posture.why}): the review will be posted to GitHub. The flag belongs to you; these instructions do not change it.`
+          : `The dry_run posture could not be read (${posture.why}), so posting is unknown. Check the live config before reviewing a PR.`;
+    const later = reviewsEveryPr(ctx.adapters)
+      ? '(Later reviews start without you: [github] trigger = "all" reviews every open PR that is not a draft and not a ' +
+        `bot's, once per head commit; the label "${label}" asks for one too.)\n`
+      : "(For later reviews, the trigger is the label " +
+        `"${label}" — the reviewer never reviews anything on its own initiative.)\n`;
     return {
       name: "ask",
       ok: false,
@@ -601,8 +674,8 @@ export function proofRoundStep(opts: ProofStepOptions = {}): OnboardingStep {
           ? `The ${rows.length} most recently updated open pull requests in ${repo}:\n${rows.join("\n")}\n` +
             "Pick one of these — or any other open PR in it — one you would actually want reviewed.\n"
           : `Pick a real, open pull request in ${repo} — one you would actually want reviewed (your own is fine).\n`) +
-        "Its review starts as soon as you name it: nothing to add to the PR. (For later reviews, the trigger is the label " +
-        `"${label}" — the reviewer never reviews anything on its own initiative.)\n` +
+        "Its review starts as soon as you name it: nothing to add to the PR. " +
+        later +
         assurance,
     };
   }
@@ -646,15 +719,10 @@ export function proofRoundStep(opts: ProofStepOptions = {}): OnboardingStep {
       const transport = stackTransportFor(ctx, opts.transport);
       const repo = repoOf(ctx.choices, ctx.adapters);
       const label = triggerLabelOf(ctx.adapters);
-      let posture: string | null = null;
-      try {
-        posture = String(loadConfig(configPath(ctx.adapters)).dry_run);
-      } catch {
-        /* Unknown posture stays explicit. */
-      }
       const answer = prFrom(ctx.input, ctx.choices);
       const typed = ctx.input.pr !== undefined || ctx.input.url !== undefined;
       if (answer === null || (typed && parsePrAnswer(ctx.input.pr ?? ctx.input.url) === null)) {
+        const posture = await postingPosture(ctx.adapters, transport);
         return { ok: false, checks: [await askCheck(ctx, repo, label, posture, typed)] };
       }
       const pr = answer.pr;
@@ -672,23 +740,6 @@ export function proofRoundStep(opts: ProofStepOptions = {}): OnboardingStep {
           ],
         };
       }
-      if (posture !== "true" && textOf(ctx.input.confirm_live).trim().toLowerCase() !== "yes") {
-        return {
-          ok: false,
-          checks: [
-            {
-              name: "live",
-              ok: false,
-              detail:
-                posture === "false"
-                  ? `This installation is LIVE (dry_run = false): reviewing #${pr} now POSTS the review to GitHub. Ask the operator; ` +
-                    'only on their yes, call this step again with confirm_live: "yes". The flag is theirs; this step never changes it.'
-                  : `The dry_run posture could not be read (${configPath(ctx.adapters)}), so whether this review would post is unknown. ` +
-                    'Fix the config first — or, on the operator\'s explicit yes, call again with confirm_live: "yes".',
-            },
-          ],
-        };
-      }
       if (!(await transport.running())) {
         return {
           ok: false,
@@ -699,6 +750,26 @@ export function proofRoundStep(opts: ProofStepOptions = {}): OnboardingStep {
               detail:
                 `the daemon container is not running ${transport.where}, so no round can start — Fix: run the bring-up step ` +
                 "for your topology (compose here, the deploy on the server route), then this one",
+            },
+          ],
+        };
+      }
+      // The running daemon's posture is read from the daemon itself, so the
+      // stack must be up before it can be asked.
+      const posture = await postingPosture(ctx.adapters, transport);
+      if (posture.kind !== "dry" && textOf(ctx.input.confirm_live).trim().toLowerCase() !== "yes") {
+        return {
+          ok: false,
+          checks: [
+            {
+              name: "live",
+              ok: false,
+              detail:
+                posture.kind === "live"
+                  ? `This installation is LIVE (${posture.why}): reviewing #${pr} now POSTS the review to GitHub. Ask the operator; ` +
+                    'only on their yes, call this step again with confirm_live: "yes". The flag is theirs; this step never changes it.'
+                  : `The dry_run posture could not be read (${posture.why}), so whether this review would post is unknown. ` +
+                    'Fix that first — or, on the operator\'s explicit yes, call again with confirm_live: "yes".',
             },
           ],
         };
@@ -731,10 +802,13 @@ export function proofRoundStep(opts: ProofStepOptions = {}): OnboardingStep {
       // Ask for the review — unless one is already under way, or this is a
       // re-run that only has to show the round it already recorded.
       let requested = false;
+      // Asked, with no answer: whether the daemon takes the request is unknown.
+      let unanswered = false;
       let requestNote = "";
       if (!resumable && !inFlight) {
         const sent = await requestReview(ctx, transport, pr);
         requested = sent.ok;
+        unanswered = sent.unknown;
         requestNote = sent.detail;
         if (!sent.ok && sent.refused)
           return {
@@ -754,11 +828,18 @@ export function proofRoundStep(opts: ProofStepOptions = {}): OnboardingStep {
           ctx,
           sent.ok
             ? `asked the daemon to review #${pr} now (${sent.detail}) — no label needed`
-            : `could not ask the daemon directly (${sent.detail}); following #${pr} in case it is labelled "${label}"`,
+            : sent.unknown
+              ? `asked the daemon to review #${pr} now, ${outcomeUnknownLine(sent.detail)}; following #${pr} for a round newer than the last one, or for the label "${label}"`
+              : `could not ask the daemon directly (${sent.detail}); following #${pr} in case it is labelled "${label}"`,
         );
       }
-      // Only a round NEWER than the ones before the request answers it.
-      const floor = requested ? (before?.round_no ?? 0) : -Infinity;
+      // Only a round NEWER than the ones before the request answers it — and
+      // when the PR was already queued, the newest round on record is the
+      // review before the one it waits for, never that one. A request whose
+      // outcome is unknown may have queued that newer round, so an older one
+      // is not its answer either.
+      const owed = requested || unanswered || (!resumable && first.obs.state === "queued");
+      const floor = owed ? (before?.round_no ?? 0) : -Infinity;
 
       log(
         ctx,
@@ -773,7 +854,7 @@ export function proofRoundStep(opts: ProofStepOptions = {}): OnboardingStep {
         const outcome = classifyRounds(fresh);
         if (outcome.kind === "done") {
           log(ctx, `round ${outcome.round.round_no} finished with ${outcome.round.verdict}`);
-          return finish(ctx, transport, pr, outcome.round);
+          return finish(ctx, transport, pr, outcome.round, posture, repo);
         }
         if (outcome.kind === "failed") {
           return { ok: false, checks: [roundFailedCheck(outcome.round, pr, transport)] };
@@ -793,7 +874,7 @@ export function proofRoundStep(opts: ProofStepOptions = {}): OnboardingStep {
               ctx,
               `the daemon reviewed nothing new — #${pr}'s head was already reviewed in round ${standing.round_no}; showing that review`,
             );
-            return finish(ctx, transport, pr, standing);
+            return finish(ctx, transport, pr, standing, posture, repo);
           }
         } else settledPolls = 0;
         last =
@@ -816,7 +897,7 @@ export function proofRoundStep(opts: ProofStepOptions = {}): OnboardingStep {
             pollAttempts,
             pollIntervalMs,
             transport,
-            requested ? requestNote : null,
+            requested || unanswered ? { answered: requested, note: requestNote } : null,
           ),
         ],
       };
@@ -837,6 +918,22 @@ export function proofRoundStep(opts: ProofStepOptions = {}): OnboardingStep {
           ],
         };
       }
+      // A record that says the operator was never shown the review (and
+      // that none was posted live instead) is no proof of a watched review.
+      if (!proof.review_shown && proof.posted_live !== true) {
+        return {
+          ok: false,
+          checks: [
+            {
+              name: "proof",
+              ok: false,
+              detail:
+                `the recorded proof round on #${proof.pr} never showed you the review (review_shown is false) — Fix: run this ` +
+                "step again so you read the review before it counts as proof",
+            },
+          ],
+        };
+      }
       const { obs, detail } = await observe(stackTransportFor(ctx, opts.transport), proof.pr);
       if (obs === null) {
         return {
@@ -851,6 +948,21 @@ export function proofRoundStep(opts: ProofStepOptions = {}): OnboardingStep {
         };
       }
       const round = obs.rounds.find((r) => r.round_no === proof.round_no);
+      // Same number, another verdict: another round than the one shown.
+      if (completedRound(round) && round.verdict !== proof.verdict) {
+        return {
+          ok: false,
+          checks: [
+            {
+              name: "proof",
+              ok: false,
+              detail:
+                `the daemon's state has #${proof.pr} round ${proof.round_no} with verdict ${round.verdict}, not the ` +
+                `${proof.verdict} you were shown — Fix: run this step again so the proof is the round the daemon recorded`,
+            },
+          ],
+        };
+      }
       return completedRound(round)
         ? {
             ok: true,
@@ -877,12 +989,16 @@ export function proofRoundStep(opts: ProofStepOptions = {}): OnboardingStep {
     },
   };
 
-  /** Round finished: read the dry-run record and SHOW the review. */
+  /** Round finished: read the dry-run record and SHOW the review. On a live
+   * installation the operator said yes to, the gate posted the review instead
+   * of recording it, so no record is the expected outcome. */
   async function finish(
     ctx: StepContext,
     transport: StackTransport,
     pr: number,
     round: ObservedRound,
+    posture: Posture,
+    repo: string,
   ): Promise<StepReport> {
     const checks: CheckResult[] = [
       {
@@ -900,6 +1016,16 @@ export function proofRoundStep(opts: ProofStepOptions = {}): OnboardingStep {
     const { problem, unread } = read;
     const records = roundRecords(read.records, round).filter((r) => recordForPr(r, pr));
     const review = problem ? null : sandboxReviewFrom(records, pr);
+    if (!review && posture.kind === "live") {
+      checks.push({
+        name: "posted",
+        ok: true,
+        detail:
+          `this installation is LIVE (${posture.why}), so the gate posted the review to GitHub instead of recording it ` +
+          `to state/dryrun/ — read it on #${pr} in ${repo}`,
+      });
+      return recordProof(ctx, pr, round, false, checks, true);
+    }
     if (!review) {
       const cause = [
         problem,
@@ -943,20 +1069,33 @@ export function proofRoundStep(opts: ProofStepOptions = {}): OnboardingStep {
       name: "nothing-posted",
       ok: true,
       detail:
-        `${records.length} would-be GitHub call${records.length === 1 ? "" : "s"} for #${pr} were recorded to state/dryrun/ and ` +
-        `none was executed — the review above plus ${other} other intent${other === 1 ? "" : "s"} (labels, comments). This is ` +
+        `${records.length} would-be GitHub call${records.length === 1 ? "" : "s"} for #${pr} were recorded to state/dryrun/; ` +
+        `this step read only those files, so it reports no executed call from them — the review above plus ${other} other intent${other === 1 ? "" : "s"} (labels, comments). This is ` +
         "what dry_run means: the reviewer does all the work and the gate writes the result to a file instead of to GitHub",
     });
-    const record: ProofRecord = {
-      pr,
-      round_no: round.round_no,
-      verdict: round.verdict ?? "",
-      completed_at: ctx.adapters.clock().toISOString(),
-      review_shown: true,
-    };
-    ctx.recordChoice(CHOICE_KEYS.proof, record);
-    return { ok: true, checks, data: { proof: record } };
+    return recordProof(ctx, pr, round, true, checks);
   }
+}
+
+/** Record the proof of this round: the round the go-live step re-verifies. */
+function recordProof(
+  ctx: StepContext,
+  pr: number,
+  round: ObservedRound,
+  reviewShown: boolean,
+  checks: CheckResult[],
+  postedLive = false,
+): StepReport {
+  const record: ProofRecord = {
+    pr,
+    round_no: round.round_no,
+    verdict: round.verdict ?? "",
+    completed_at: ctx.adapters.clock().toISOString(),
+    review_shown: reviewShown,
+    ...(postedLive ? { posted_live: true } : {}),
+  };
+  ctx.recordChoice(CHOICE_KEYS.proof, record);
+  return { ok: true, checks, data: { proof: record } };
 }
 
 /**
@@ -1015,8 +1154,9 @@ function timeoutCheck(
   attempts: number,
   intervalMs: number,
   transport: StackTransport,
-  /** Set when the review was asked for directly (review-now): its receipt. */
-  requested: string | null = null,
+  /** Set when the review was asked for directly (review-now): the daemon's
+   * receipt, or — when none came — why its outcome is unknown. */
+  asked: { answered: boolean; note: string } | null = null,
 ): CheckResult {
   const minutes = Math.round((attempts * intervalMs) / 60_000);
   return {
@@ -1025,11 +1165,15 @@ function timeoutCheck(
     detail:
       `no finished round for #${pr} after ${minutes} minutes of watching (last seen: ${last || "nothing at all"}). ` +
       "Nothing is broken by this — the wizard simply stopped waiting, and running this step again picks the watch back up.\n" +
-      (requested !== null
-        ? `The review WAS asked for directly (the daemon answered: ${requested}), so no label is needed. A first round on a ` +
-          "big PR can take a while; `qcr tui " +
-          `${pr}\` shows the round's own live log. If it never started:\n`
-        : "") +
+      (asked === null
+        ? ""
+        : asked.answered
+          ? `The review WAS asked for directly (the daemon answered: ${asked.note}), so no label is needed. A first round on a ` +
+            "big PR can take a while; `qcr tui " +
+            `${pr}\` shows the round's own live log. If it never started:\n`
+          : `The review was asked for directly, ${outcomeUnknownLine(asked.note)}. The daemon may still take it; ` +
+            "`qcr tui " +
+            `${pr}\` shows whether a round started. If none ever does:\n`) +
       "What to check, in the order that actually finds it:\n" +
       `① the label on #${pr} must be exactly "${label}" — the daemon matches the name from [github] trigger_label, and a ` +
       "near-miss looks like nothing happening;\n" +

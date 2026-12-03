@@ -446,8 +446,8 @@ describe("the daemon on this computer", () => {
     expect(r.ok, r.failures.join("; ")).toBe(true);
     expect(detailOf(r.checks, "host_model")).toMatch(/signed in with a login too short/);
     expect(detailOf(r.checks, "host_model")).toMatch(/asks the daemon's own pi once it runs/);
-    // No route was named, so no model is recorded as the one that runs.
-    expect(e.choices()[CHOICE_KEYS.model]).toBeUndefined();
+    // No route was named, so the model is recorded as none.
+    expect(e.choices()[CHOICE_KEYS.model]).toBeNull();
   });
 
   // MUTATION: make hostDecidingCheck in src/onboard/steps/llmauth.ts return
@@ -667,8 +667,8 @@ describe("the daemon on a server", () => {
     expect(detailOf(r.checks, "host_model")).toMatch(
       /keeps its own credential, so this line decides nothing/,
     );
-    // This machine's model is not the daemon's: nothing is recorded.
-    expect(e.choices()[CHOICE_KEYS.model]).toBeUndefined();
+    // This machine's model is not the daemon's: the model is recorded as none.
+    expect(e.choices()[CHOICE_KEYS.model]).toBeNull();
     expect(calls.some((c) => c[0] === "ssh" && c.includes("review-vm"))).toBe(true);
     // …and a machine with no credential at all changes nothing there.
     seedChecklist(onServer());
@@ -697,6 +697,18 @@ describe("the daemon on a server", () => {
     expect(asked).toContain(`sudo docker exec ${CONTAINER} ${CONTAINER_MODEL_QUERY.join(" ")}`);
     // docker on this machine is not where that daemon is.
     expect(calls.some((c) => c[0] === "docker")).toBe(false);
+  });
+
+  // MUTATION: record CHOICE_KEYS.model in llmAuthStep's run() only when a
+  // model was found (src/onboard/steps/llmauth.ts) — this fails: the
+  // interview's shape line keeps naming this machine's model for the server.
+  it("after a move to a server, the model recorded for this machine is cleared, not kept as the server's", async () => {
+    seedChecklist({ ...onServer(), [CHOICE_KEYS.model]: "anthropic/claude-opus-5-5" });
+    const e = engine({ host: routeJson(), remote: { alias: "review-vm" } });
+    const r = await e.runStep(LLM_AUTH_STEP_ID);
+    expect(r.ok, r.failures.join("; ")).toBe(true);
+    expect(e.choices()[CHOICE_KEYS.model]).toBeNull();
+    expect(readChecklist(stateDir)!.choices[CHOICE_KEYS.model]).toBeNull();
   });
 
   it("a server daemon with no credential is red, with the command that reaches ITS login", async () => {

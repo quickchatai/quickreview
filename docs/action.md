@@ -12,7 +12,9 @@ registry secret.
 
 1. **Give it a model credential.** Any provider pi supports works, and the
    review runs on that provider's newest model unless the `model` input names
-   one. Either:
+   one, or on pi's own default for the provider when the newest is priced
+   under a quarter of that default
+   ([the guard](llm-setup.md#which-model-a-review-runs-on)). Either:
    - **A login.** Copy the contents of a `~/.pi/agent/auth.json` that holds the
      login into a repository secret (`QCR_PI_AUTH` in the template) and pass it
      as `pi-auth`. The engine works from a copy with refresh disabled and
@@ -34,10 +36,15 @@ pull request).
 **Request-only.** Set the repository variable `QCR_REQUEST_ONLY` to `true` and the
 push events review nothing; a review starts when someone adds the label
 `qcr-review` or comments `/qcr` on the pull request (members, owners and
-collaborators). Both also work in the every-push mode.
+collaborators). The comment is `/qcr` alone, or `/qcr` then a space or a new
+line and any words; another word that starts with `/qcr` (`/qcr-setup`) starts
+nothing. Both also work in the every-push mode.
 
 **No cost cap.** Nothing limits a review unless the `limit` input (US dollars) is
-set; then the run stops hard at that limit. Nothing is ever asked.
+set; then the run stops hard at that limit. Nothing is ever asked. pi counts no
+cost on a model it has no list price for, so on such a model `limit` stops
+nothing: the review says the limit is ignored, and only its 60-minute time
+limit holds.
 
 ## Any provider's key
 
@@ -50,7 +57,7 @@ with the workflow's own `env:` on the step:
   env:
     XAI_API_KEY: ${{ secrets.XAI }}
   with:
-    model: xai/<model id> # optional: the default is the provider's newest
+    model: xai/<model id> # optional: the default is picked as above
 ```
 
 The names are pi's own, one list for every built-in provider
@@ -78,8 +85,9 @@ command line; docker reads the value from the step's environment.
   `pi-auth`.
 - **The four key inputs** (`openai-api-key`, `anthropic-api-key`,
   `gemini-api-key`, `digitalocean-api-key`) are the same route under older
-  names and stay. pi has no built-in provider for `DIGITALOCEAN_API_KEY`: the
-  login given as `pi-auth` must define one in its `models.json`.
+  names and stay. pi has no built-in provider for `DIGITALOCEAN_API_KEY`, and
+  `pi-auth` carries `auth.json` only (no `models.json`), so that key alone
+  routes no model in the Action: use a provider pi knows.
 - **`model`** takes what `qcr review --model` takes: `provider/model`, with an
   optional `:level`. With no `model`, and credentials for more than one
   provider, the review says which one it picked.

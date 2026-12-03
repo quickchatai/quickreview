@@ -180,12 +180,13 @@ describe("renderStatus", () => {
         .split("\n")
         .find((l) => l.startsWith("model:"))!;
 
+    // MUTATION: say "the one provider pi has a credential for" again (src/ipc/routereport.ts) — this fails
     it("names the reported model, why it is the one, and when it was reported", () => {
       expect(modelLine(route)).toBe(
         "model: prov-a/model-9 (pinned by [models] model); last reported 2026-08-13T17:00:00.000Z",
       );
       expect(modelLine({ ...route, source: "only-credential", pick: "newest" })).toBe(
-        "model: prov-a/model-9 (the one provider pi has a credential for); last reported 2026-08-13T17:00:00.000Z",
+        "model: prov-a/model-9 (the one provider pi has a usable credential for); last reported 2026-08-13T17:00:00.000Z",
       );
     });
 
@@ -319,6 +320,45 @@ describe("usage-aware spend reporting", () => {
     }
   });
 
+  // A row keeps the tier names it was written with, so an older round's
+  // executed passes carry the retired spelling; the validator tier beside them
+  // was already folded, and the two disagreed in one round's JSON.
+  // MUTATION: return the parsed array unfolded from parseExecutedPasses — this fails.
+  it("whyJson gives the executed passes' tiers in the ladder's spelling, as it gives the validator's", () => {
+    const store = new StateStore(":memory:");
+    try {
+      const id = store.startRound(5409, "re-review", ["pass-baseline", "pass-validate"], 75, {
+        validate_tier: "sol-high",
+      });
+      store.db.prepare("UPDATE rounds SET executed_passes = ? WHERE id = ?").run(
+        JSON.stringify([
+          { name: "pass-baseline", tier: "terra-med", findings: 2 },
+          { name: "pass-validate", tier: "sol-high", survived: 1 },
+          { name: "pass-sweep", tier: null },
+          { name: "pass-odd", tier: "custom-tier" },
+        ]),
+        id,
+      );
+      const round = whyJson(store, 5409, "/nonexistent-archive").rounds[0]!;
+      expect(round.validate_tier).toBe("deep");
+      expect(round.executed_passes).toEqual([
+        { name: "pass-baseline", tier: "light", findings: 2 },
+        { name: "pass-validate", tier: "deep", survived: 1 },
+        { name: "pass-sweep", tier: null },
+        // a name that is no tier passes through
+        { name: "pass-odd", tier: "custom-tier" },
+      ]);
+      expect(store.executedPasses(id)?.map((p) => p.tier)).toEqual([
+        "light",
+        "deep",
+        null,
+        "custom-tier",
+      ]);
+    } finally {
+      store.close();
+    }
+  });
+
   it("todayJson sums est-preferred spend and tokens", () => {
     const store = seededStore();
     try {
@@ -378,9 +418,26 @@ describe("spend where a round's cost is not known", () => {
         "total spend: $0.31 at list prices + 2 rounds unknown — 220000 in / 12000 out tokens",
       );
       expect(today).toBe(
-        `today (${TODAY}): $0.31 + 2 rounds unknown across 3 rounds — 220000 in / 12000 out tokens`,
+        `today (${TODAY}, UTC): $0.31 + 2 rounds unknown across 3 rounds — 220000 in / 12000 out tokens`,
       );
       expect(total).not.toContain("(est)");
+    } finally {
+      store.close();
+    }
+  });
+
+  // MUTATION: read today's rounds by the UTC date prefix — this fails.
+  it("qcr spend's today is the operations day, named with its zone", () => {
+    // 12:00 UTC on 1 Dec is 02:00 on 2 Dec on Kiritimati (UTC+14).
+    const store = new StateStore(":memory:", () => new Date("2026-12-01T12:00:00Z"));
+    try {
+      const r = store.startRound(7, "initial", [], 45);
+      store.recordRoundUsage(r, { tokens_in: 10, tokens_out: 1, est_usd: 0.5 });
+      const [, ahead] = spendLines(store, "2026-12-02", "Pacific/Kiritimati");
+      expect(ahead).toBe(
+        "today (2026-12-02, Pacific/Kiritimati): $0.50 across 1 rounds — 10 in / 1 out tokens",
+      );
+      expect(spendLines(store, "2026-12-01", "Pacific/Kiritimati")[1]).toContain("across 0 rounds");
     } finally {
       store.close();
     }
@@ -548,10 +605,34 @@ describe("qcr companion rebuild", () => {
       async () => void order.push("refresh"),
       (l) => lines.push(l),
     );
-    expect(order).toEqual(["check", "remove", "build", "refresh", "ensureUp", "spawnPi"]);
+    expect(order).toEqual(["check", "build", "remove", "refresh", "ensureUp", "spawnPi"]);
     expect(lines.at(-1)).toBe(
       "companion qcr-companion: image rebuilt, created; pi session spawned",
     );
+  });
+
+  // The running container is the operator's companion until a replacement
+  // exists. MUTATION: remove the container before the build — this fails.
+  it("a build that fails leaves the running container in place", async () => {
+    const order: string[] = [];
+    await expect(
+      rebuildCompanion(
+        {
+          checkBuildable: () => void order.push("check"),
+          removeContainer: async () => void order.push("remove"),
+          buildImage: async () => {
+            order.push("build");
+            throw new Error("docker build qcr-companion failed: no space left on device");
+          },
+          ensureUp: async () => "created",
+          spawnPi: async () => true,
+        },
+        "qcr-companion",
+        async () => {},
+        () => {},
+      ),
+    ).rejects.toThrow(/no space left/);
+    expect(order).toEqual(["check", "build"]);
   });
 
   it("an app with nothing built is refused before the running container is removed", async () => {

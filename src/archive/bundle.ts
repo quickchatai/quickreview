@@ -1,4 +1,4 @@
-// The per-pass BUNDLE (docs/archiving.md §6, §7.3): one gzip of one
+// The per-pass BUNDLE: one gzip of one
 // JSON record per small state file, `archive/pr-<n>/state-<pass>.jsonl.gz`.
 //
 //   {"path":"state/round-prompts/pr-5406-round-2.md","bytes":12345,
@@ -55,6 +55,18 @@ export interface BundleSource {
   identity: FileIdentity;
   snapshot?: boolean;
   command?: PayloadCommand;
+}
+
+/** The `session_command` metadata a payload's record and its manifest entry
+ * carry, whether the payload lands in a bundle or as its own gzip. */
+export function bundleCommandOf(command: PayloadCommand, sha256: string): BundleCommand {
+  return {
+    id: command.id,
+    kind: command.kind,
+    round_no: command.round_no,
+    status: command.status,
+    payload_sha256_ok: command.payload_sha256 === sha256,
+  };
 }
 
 /** One record as it sits in the bundle. */
@@ -144,13 +156,7 @@ export async function writeBundle(
       const rel = relative(root, s.path);
       const sha256 = createHash("sha256").update(buf).digest("hex");
       const command: BundleCommand | undefined = s.command
-        ? {
-            id: s.command.id,
-            kind: s.command.kind,
-            round_no: s.command.round_no,
-            status: s.command.status,
-            payload_sha256_ok: s.command.payload_sha256 === sha256,
-          }
+        ? bundleCommandOf(s.command, sha256)
         : undefined;
       // What the record and the manifest's entry both say of the source.
       const facts = {
@@ -257,17 +263,17 @@ export async function verifyBundle(
   expected: ReadonlyMap<string, string> | null,
   opts: { bytesPerS: number; signal?: AbortSignal },
 ): Promise<string | null> {
-  const seen = new Map<string, string>();
+  const seen: Seen = new Map();
   let problem: string | null = null;
   try {
     await eachRecord(gz, opts, (r) => {
       if (problem) return;
-      const why = recordProblem(r, seen);
-      if (why) {
-        problem = why;
+      const check = checkRecord(r, seen);
+      if (check.problem !== null) {
+        problem = check.problem;
         return;
       }
-      seen.set(r.path, r.sha256);
+      seen.set(r.path, { sha256: r.sha256, bytes: r.bytes });
       if (expected && expected.get(r.path) !== r.sha256)
         problem = `${r.path}: the bundle holds ${r.sha256.slice(0, 12)}…, the source read ${expected.get(r.path)?.slice(0, 12) ?? "nothing"}`;
     });
@@ -284,22 +290,40 @@ export async function verifyBundle(
   return null;
 }
 
-function recordProblem(r: BundleRecord, seen: ReadonlyMap<string, string>): string | null {
+/** The records read so far: each path's sha256 and length. */
+type Seen = Map<string, { sha256: string; bytes: number }>;
+
+/** One record checked against the records before it: why it does not
+ * verify, or — for a record that carries its own content — the bytes it
+ * decoded to (null for a `same_as` record). */
+function checkRecord(
+  r: BundleRecord,
+  seen: Seen,
+): { problem: string; data?: undefined } | { problem: null; data: Buffer | null } {
+  const bad = (problem: string): { problem: string } => ({ problem });
   if (typeof r.path !== "string" || typeof r.sha256 !== "string" || typeof r.bytes !== "number")
-    return "a record is not a bundle record";
+    return bad("a record is not a bundle record");
   if (r.same_as !== undefined) {
     const twin = seen.get(r.same_as);
-    if (twin === undefined) return `${r.path}: same_as ${r.same_as}, which no earlier record is`;
-    if (twin !== r.sha256) return `${r.path}: same_as ${r.same_as}, whose bytes differ`;
-    return null;
+    if (twin === undefined)
+      return bad(`${r.path}: same_as ${r.same_as}, which no earlier record is`);
+    if (twin.sha256 !== r.sha256) return bad(`${r.path}: same_as ${r.same_as}, whose bytes differ`);
+    if (twin.bytes !== r.bytes)
+      return bad(
+        `${r.path}: same_as ${r.same_as}, which is ${twin.bytes} bytes, the record says ${r.bytes}`,
+      );
+    return { problem: null, data: null };
   }
   const buf = decodeRecord(r);
-  if (!buf) return `${r.path}: no content`;
-  if (buf.length !== r.bytes) return `${r.path}: ${buf.length} bytes, the record says ${r.bytes}`;
+  if (!buf) return bad(`${r.path}: no content`);
+  if (buf.length !== r.bytes)
+    return bad(`${r.path}: ${buf.length} bytes, the record says ${r.bytes}`);
   const sha = createHash("sha256").update(buf).digest("hex");
   if (sha !== r.sha256)
-    return `${r.path}: content hashes to ${sha.slice(0, 12)}…, the record says ${r.sha256.slice(0, 12)}…`;
-  return null;
+    return bad(
+      `${r.path}: content hashes to ${sha.slice(0, 12)}…, the record says ${r.sha256.slice(0, 12)}…`,
+    );
+  return { problem: null, data: buf };
 }
 
 /**
@@ -311,19 +335,17 @@ export async function readBundleRecords(
   want: ReadonlySet<string> | null,
   opts: { bytesPerS: number; signal?: AbortSignal },
 ): Promise<Map<string, { record: BundleRecord; data: Buffer }>> {
-  const seen = new Map<string, string>();
+  const seen: Seen = new Map();
   const bySha = new Map<string, Buffer>();
   const out = new Map<string, { record: BundleRecord; data: Buffer }>();
   await eachRecord(gz, opts, (r) => {
-    const why = recordProblem(r, seen);
-    if (why) throw new Error(`${gz}: ${why}`);
-    seen.set(r.path, r.sha256);
-    let data: Buffer | null = null;
-    if (r.same_as === undefined) {
-      data = decodeRecord(r)!;
-      // Kept only while a later record may name it, or the caller wants it.
-      bySha.set(r.sha256, data);
-    } else data = bySha.get(r.sha256) ?? null;
+    const check = checkRecord(r, seen);
+    if (check.problem !== null) throw new Error(`${gz}: ${check.problem}`);
+    seen.set(r.path, { sha256: r.sha256, bytes: r.bytes });
+    let data: Buffer | null = check.data;
+    // A record's bytes are kept for a later record that names it, or the caller.
+    if (data) bySha.set(r.sha256, data);
+    else data = bySha.get(r.sha256) ?? null;
     if (want === null || want.has(r.path)) {
       if (!data) throw new Error(`${gz}: ${r.path} could not be resolved`);
       out.set(r.path, { record: r, data });

@@ -16,7 +16,11 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import activate from "../extensions/cli/inject-bridge.js";
-import { RETRY_BASE_MS, START_ACK_TIMEOUT_MS } from "../extensions/inject-bridge.js";
+import {
+  IDLE_RECHECK_MS,
+  RETRY_BASE_MS,
+  START_ACK_TIMEOUT_MS,
+} from "../extensions/inject-bridge.js";
 import { readSessionBridgeState } from "../src/session-bridge.js";
 import { HEAVY_TIMEOUT_MS } from "./helpers/suite-timeouts.js";
 
@@ -445,6 +449,45 @@ describe("inject-bridge — start-acknowledged single flight", () => {
     fire("session_start");
     await vi.waitFor(() => expect(done()).toHaveLength(1));
     expect(sends).toHaveLength(0);
+  });
+
+  it("holds a wake while pi has no model, and delivers it once a model is selected", async () => {
+    vi.useFakeTimers();
+    // pi rejects a prompt with no model asynchronously, out of the bridge's
+    // sight: a wake sent then would never be acknowledged and would hold the
+    // mailbox shut for the life of the session.
+    const ctx: { isIdle: () => boolean; model: unknown } = {
+      isIdle: () => true,
+      model: undefined,
+    };
+    writeFileSync(join(dir, "2026-08-20T09-00-00-0000.md"), "first-run greeting");
+    activate(fakePi());
+    fire("session_start", {}, ctx);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(sends).toHaveLength(0);
+    expect(pending()).toHaveLength(1);
+
+    ctx.model = { provider: "p", id: "m" };
+    fire("model_select", { model: ctx.model }, ctx);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sends).toHaveLength(1);
+    expect(sentBody(0)).toBe("first-run greeting");
+  });
+
+  it("a model that appears without a model_select event is picked up by the recheck", async () => {
+    vi.useFakeTimers();
+    const ctx: { isIdle: () => boolean; model: unknown } = {
+      isIdle: () => true,
+      model: undefined,
+    };
+    writeFileSync(join(dir, "2026-08-20T09-00-00-0000.md"), "first-run greeting");
+    activate(fakePi());
+    fire("session_start", {}, ctx);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sends).toHaveLength(0);
+    ctx.model = { provider: "p", id: "m" };
+    await vi.advanceTimersByTimeAsync(IDLE_RECHECK_MS);
+    expect(sends).toHaveLength(1);
   });
 
   it("selects files oldest-first on start", async () => {

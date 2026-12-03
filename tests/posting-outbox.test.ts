@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { GitHubRequestError } from "@quickchatai/pi-quickreview/src/githubcore.js";
+import { withheldApprovalNote } from "@quickchatai/pi-quickreview/src/cigate.js";
 import {
   PostingOutbox,
   pendingPosting,
@@ -146,6 +147,32 @@ describe("durable review delivery", () => {
     expect(receipt.delivered_by).toBeUndefined();
     expect(retrySoftenedApproval(receipt)).toBe(false);
   });
+  // Guard 4 runs before the person-mode step: an APPROVE it withheld posts
+  // with its note, and that COMMENT is a withheld approval in person mode too.
+  // MUTATION: never mark a person-mode receipt approval_withheld in confirm — this fails.
+  it("person mode: an APPROVE guard 4 withheld confirms as a withheld approval", async () => {
+    job.intended_event = "APPROVE";
+    job.payload = { ...job.payload, event: "APPROVE" };
+    save();
+    createReview.mockResolvedValue({
+      executed: true,
+      response: {
+        id: 77,
+        commit_id: head,
+        state: "COMMENTED",
+        body: `${job.payload.body}\n\n${withheldApprovalNote("none", head)}`,
+      },
+    });
+    await worker(true).tick();
+    const receipt = readPostingReceipt(dir, 12, 1) as PostingReceipt;
+    expect(receipt).toMatchObject({
+      status: "confirmed",
+      actual_event: "COMMENT",
+      person_mode: true,
+      approval_withheld: true,
+    });
+    expect(retrySoftenedApproval(receipt)).toBe(true);
+  });
   it("a delivered COMMENT that was asked for carries no delivery provenance", async () => {
     await worker().tick();
     expect((readPostingReceipt(dir, 12, 1) as PostingReceipt).delivered_by).toBeUndefined();
@@ -185,6 +212,25 @@ describe("durable review delivery", () => {
     await worker().tick();
     advance();
     await worker().tick();
+    expect(createReview).toHaveBeenCalledTimes(2);
+  });
+  // A rate limit behind the guard's PR read rides the refusal
+  // (`GateResult.blockedBy`). MUTATION: schedule a guard-refused delivery on
+  // `result.retryAfterMs` alone again — the retry comes inside GitHub's wait,
+  // and this fails.
+  it("waits out GitHub's requested wait when the guard's PR read was rate limited", async () => {
+    createReview.mockResolvedValueOnce({
+      executed: false,
+      blocked: "pr-unreadable",
+      blockedBy: { kind: "rate_limited", status: 429, retryAfterMs: 600_000, detail: "x" },
+    });
+    const w = worker();
+    await w.tick();
+    advance(300_000);
+    await w.tick();
+    expect(createReview).toHaveBeenCalledTimes(1);
+    advance(301_000);
+    await w.tick();
     expect(createReview).toHaveBeenCalledTimes(2);
   });
   it("never sends a stale or superseded job", async () => {
@@ -343,6 +389,48 @@ describe("durable review delivery", () => {
     await worker().tick();
     expect(jobFile().next_attempt_at).toBe(new Date(clock + 30 * 60_000).toISOString());
   });
+  // A 5xx may carry GitHub's wait (`Retry-After` on a 503); the classifier
+  // keeps it, and the ordinary delivery honours it like a rate limit's.
+  // MUTATION: schedule the transient POST failure without its retryAfterMs — this fails.
+  it("a POST that failed with a long Retry-After waits that long before the next attempt", async () => {
+    createReview.mockRejectedValueOnce(
+      new GitHubRequestError("POST", "/x", 503, "GitHub unavailable", 30 * 60_000),
+    );
+    await worker().tick();
+    expect(createReview).toHaveBeenCalledTimes(1);
+    expect(jobFile().next_attempt_at).toBe(new Date(clock + 30 * 60_000).toISOString());
+    expect(jobFile().not_before).toBe(new Date(clock + 30 * 60_000).toISOString());
+  });
+  // Our own backoff is not GitHub's wait: when the window ends inside it,
+  // the marker read still runs, and a review the last POST landed confirms.
+  // MUTATION: expire a not-yet-due job without the marker read whatever its wait — this fails.
+  it("a window that ends inside our own backoff reads the marker before it expires", async () => {
+    const expired = vi.fn();
+    job.attempts = 5; // the backoff is now its 15-minute cap
+    save();
+    advance(50 * 60_000);
+    createReview.mockImplementationOnce(async () => {
+      reviews.push({
+        id: 77,
+        user: "review[bot]",
+        body: job.payload.body,
+        commit_id: head,
+        state: "COMMENTED",
+        submitted_at: new Date(clock).toISOString(),
+      });
+      throw new Error("connection reset after acceptance");
+    });
+    await boundedWorker(expired).tick();
+    expect(createReview).toHaveBeenCalledTimes(1);
+    expect(Date.parse(jobFile().next_attempt_at)).toBe(clock + 15 * 60_000);
+    expect(jobFile().not_before).toBeUndefined();
+    advance(10 * 60_000); // minute 60: the window's end, inside our backoff
+    await boundedWorker(expired).tick();
+    expect(expired).not.toHaveBeenCalled();
+    expect(createReview).toHaveBeenCalledTimes(1);
+    expect(readPostingReceipt(dir, 12, 1)).toMatchObject({ status: "confirmed", gh_review_id: 77 });
+    expect(jobFile()).toMatchObject({ status: "done" });
+  });
   it("without a window the ordinary delivery keeps its debt", async () => {
     listReviewsFull.mockRejectedValue(new Error("offline"));
     for (let i = 0; i < 5; i++) {
@@ -389,9 +477,44 @@ describe("an ordinary APPROVE delivery and its CI pre-check", () => {
         state: p.event === "APPROVE" && ci === undefined ? "APPROVED" : "COMMENTED",
       },
     }));
-    createReview.mockImplementation((pr: number, payload: PostingJob["payload"]) =>
-      withApprovalCiPrecheck({ listChecks, enabled: true }, pr, payload, gatePost),
+    createReview.mockImplementation(
+      (pr: number, payload: PostingJob["payload"], owed?: () => boolean) =>
+        withApprovalCiPrecheck(
+          { listChecks, enabled: true, ...(owed ? { owed } : {}) },
+          pr,
+          payload,
+          gatePost,
+        ),
     );
+  });
+
+  // The ordinary delivery checks the round is current before it starts; the
+  // CI read that follows can take a while, and a round cancelled or
+  // superseded meanwhile is not posted for.
+  // MUTATION: pass no owed check to createReview from the ordinary deliver —
+  // the superseded round's approval is posted and this fails.
+  it("a round that stops being current during the CI read is not posted for", async () => {
+    let current = true;
+    listChecks.mockImplementation(async () => {
+      current = false;
+      return [{ name: "ci", source: "check_run", status: "completed", conclusion: "success" }];
+    });
+    await new PostingOutbox({
+      dir,
+      repo: "org/repo",
+      dryRun: false,
+      botLogins: ["review[bot]"],
+      now: () => new Date(clock),
+      adapter: { createReview, listReviewsFull },
+      current: () => current,
+      log: () => {},
+    }).tick();
+    expect(listChecks).toHaveBeenCalledTimes(1);
+    expect(gatePost).not.toHaveBeenCalled();
+    const j = JSON.parse(readFileSync(join(dir, "pr-12-round-1.outbox.json"), "utf8"));
+    expect(j).toMatchObject({ status: "failed", last_error: expect.stringMatching(/superseded/) });
+    // the gate proved nothing was sent: no `prepared` receipt is left behind
+    expect(readPostingReceipt(dir, 12, 1)).toBeUndefined();
   });
 
   // The approval goes to the gate AS an approval (guard 2's exemption holds)

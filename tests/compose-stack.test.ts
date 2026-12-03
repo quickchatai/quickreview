@@ -14,11 +14,17 @@
 import { describe, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse } from "yaml";
 import { parse as parseToml } from "smol-toml";
-import { cloneDirOfConfig, memoryEndpointPatch } from "../src/onboard/steps/bringup.js";
+import {
+  CLONE_DIR_RESERVED,
+  cloneDirOfConfig,
+  cloneDirProblem,
+  memoryEndpointPatch,
+} from "../src/onboard/steps/bringup.js";
+import { provisionReportPath } from "../src/openviking/provisionreport.js";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const read = (rel: string): string => readFileSync(join(root, rel), "utf8");
@@ -166,6 +172,47 @@ describe("the mounts land on the release image's own paths", () => {
     );
   });
 
+  // The memory sidecar runs boot provisioning, and the daemon reads its report
+  // (provisionReportPath, at its boot). The two share one directory: the
+  // sidecar writes it where its entrypoint sends the report, the daemon has it
+  // read-only at the directory it reads the report from, and the VM's run spec
+  // mounts the same host directory into both.
+  // MUTATION: drop the qcr-memory-report line from the daemon in
+  // docker-compose.yml (or the "$ROOT/memory-report" mount from the updater's
+  // daemon_args) — the report never reaches the daemon and this fails.
+  it("the memory sidecar's provisioning report reaches the daemon, in compose and on the VM", () => {
+    const reportDir = dirname(provisionReportPath("/opt/qcr"));
+    const sidecarReport =
+      /^OV_PROVISION_REPORT="\$\{QCR_OPENVIKING_PROVISION_REPORT:-([^}]+)\}"$/m.exec(
+        read("docker/memory/entrypoint.sh"),
+      )?.[1];
+    expect(sidecarReport).toBeDefined();
+    expect(basename(sidecarReport!)).toBe(basename(provisionReportPath("/opt/qcr")));
+    const sidecarDir = dirname(sidecarReport!);
+    expect(read("docker/memory/entrypoint.sh")).toContain('--report "$OV_PROVISION_REPORT"');
+    // compose: one named volume, written by the sidecar, read-only to the daemon
+    expect(memory.volumes).toContain(`qcr-memory-report:${sidecarDir}`);
+    expect(daemon.volumes).toContain(`qcr-memory-report:${reportDir}:ro`);
+    expect(Object.keys(doc.volumes)).toContain("qcr-memory-report");
+    // handed to the uid both run as before the sidecar starts
+    const init = doc.services["volume-init"]!;
+    expect(init.volumes).toContain("qcr-memory-report:/v/memory-report");
+    expect(memory.depends_on).toEqual({
+      "volume-init": { condition: "service_completed_successfully" },
+    });
+    // the VM: one host directory, the playbook's, in both containers
+    const update = read("deploy/qcr-update.sh");
+    const block = (name: string): string =>
+      new RegExp(`^${name}=\\(\\n([\\s\\S]*?)^\\)$`, "m").exec(update)?.[1] ?? "";
+    expect(block("mem_args")).toContain(`-v "$ROOT/memory-report:${sidecarDir}"`);
+    expect(block("daemon_args")).toContain(
+      `-v "$ROOT/memory-report:\${C[APP_ROOT]}/${reportDir.slice("/opt/qcr/".length)}:ro"`,
+    );
+    expect(read("deploy/ansible/playbook.yml")).toContain(
+      'path: "{{ sandbox_root }}/memory-report"',
+    );
+  });
+
   it("the config bring-up writes tells the daemon where the memory service is", () => {
     // bring-up's patch names the compose service, on the compose network
     const patched = memoryEndpointPatch("[openviking]\nenabled = true\n");
@@ -277,6 +324,32 @@ describe("the daemon's writable trees are the VM's", () => {
   it("the bring-up writes QCR_CLONE_DIR as the daemon's loader resolves it", () => {
     expect(cloneDirOfConfig('[github]\nrepo = "acme/webapp"\n')).toBe("webapp");
     expect(cloneDirOfConfig('[github]\nrepo = "acme/webapp"\nclone_dir = "base"\n')).toBe("base");
+  });
+
+  // MUTATION: drop "login" (or "wt") from CLONE_DIR_RESERVED in bringup.ts — this fails
+  it("the bring-up refuses every clone name the daemon already has under /opt/qcr, and deploy.sh's list", () => {
+    const own = /^\/opt\/qcr\/([^/]+)$/;
+    const mounted = (daemon.volumes ?? [])
+      .map((v) =>
+        v
+          .replace(/^\$\{[^}]+\}:/, "")
+          .replace(/^[\w-]+:/, "")
+          .replace(/:ro$/, ""),
+      )
+      .filter((t) => !t.includes("QCR_CLONE_DIR"))
+      .map((t) => own.exec(t)?.[1])
+      .filter((d): d is string => d !== undefined);
+    expect(mounted).toEqual(expect.arrayContaining(["wt", "state", "login"]));
+    const deployList = /^BASE_CLONE_RESERVED=\(([^)]*)\)$/m
+      .exec(read("scripts/deploy.sh"))?.[1]
+      ?.split(/\s+/)
+      .filter(Boolean);
+    expect(deployList).toBeDefined();
+    for (const d of [...mounted, ...deployList!]) {
+      expect(CLONE_DIR_RESERVED, d).toContain(d);
+      expect(cloneDirProblem(d), d).not.toBeNull();
+    }
+    expect(cloneDirProblem("webapp")).toBeNull();
   });
 });
 

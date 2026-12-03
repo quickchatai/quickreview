@@ -230,7 +230,7 @@
     },
     "timed_out": {
       "type": "boolean",
-      "description": "status --wait gave up after --timeout; the run is still going."
+      "description": "status --wait gave up, at its --timeout or when a container run's driver stopped writing its heartbeat; the run may still be going, and a fresh status asks again."
     }
   },
   "$defs": {

@@ -63,7 +63,7 @@ import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, mkdirSync, openSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { GITHUB_TOKEN_ENVS } from "@quickchatai/pi-quickreview/src/envstrip.js";
+import { sanitizedSpecEnv } from "./specenv.js";
 import {
   type CapabilityStore,
   createCapabilityFd,
@@ -96,10 +96,10 @@ import {
   type WorkerMode,
   type WorkerSpec,
 } from "./ipc/workerspec.js";
-import { DEFAULT_ANSWER_CAP_USD, DEFAULT_ANSWER_TIMEOUT_S } from "./config.js";
+import { answerCapsOf } from "./answercaps.js";
 import { operatorMayPost } from "./operatormessage.js";
 import { postOps, type PostOpsDeps } from "./postops.js";
-import { messagePayload, verifiedPayload } from "./session-command-payload.js";
+import { messagePayload, specIsForCommand, verifiedPayload } from "./session-command-payload.js";
 import {
   DEFAULT_WORKER_LOG_LIMITS,
   rotateWorkerLogs,
@@ -109,10 +109,12 @@ import {
 import { workerProcessEnv } from "./workerenv.js";
 import { WorkerBreaker, type BreakerLimits } from "./workerbreaker.js";
 import { WORKER_EXIT_AUTH, WORKER_EXIT_PROVIDER, providerBackoffMs } from "./providerfailure.js";
+import { prSessionName } from "./pr-session-lifecycle.js";
 import type { SessionCommandKind, SessionCommandRow, StateStore } from "./state.js";
 import {
   WorkerLeases,
   judgeLease,
+  leaseDirOf,
   killLease,
   realProc,
   sendSignal,
@@ -321,7 +323,7 @@ export interface WorkerSupervisorDeps {
   ghRead?: GhReader;
   /** Held wakes. Omitted: the worker is told the daemon does not know the op. */
   wakes?: {
-    take(ctx: RequestContext): WakeBatch[];
+    take(ctx: RequestContext): WakeBatch[] | Promise<WakeBatch[]>;
     ack(ctx: RequestContext, id: string): void;
   };
   /** The central lens permit broker. Given: its two ops ride `ops()`, its
@@ -362,7 +364,6 @@ interface LiveWorker {
   lastSeen: number;
   readyAt: number | undefined;
   acceptedAt: number | undefined;
-  sessionId: string | undefined;
   verdictWritten: boolean;
   posted: number;
   failedReason: string | undefined;
@@ -398,7 +399,10 @@ export interface WorkerSettled {
   signal: NodeJS.Signals | null;
   /** The body of the worker's `done` event, when it sent one. */
   report: Record<string, unknown> | undefined;
-  posted: number;
+  /** The posts the worker made: the ones it reported, or, for a worker a
+   * restart lost, the ones the daemon's post ops landed for the command. Null
+   * when that record could not be read. */
+  posted: number | null;
   verdict_written: boolean;
   /** An answer worker's mark from the operator's message; false for any other. */
   may_post: boolean;
@@ -458,7 +462,7 @@ export class WorkerSupervisor {
 
   constructor(private readonly deps: WorkerSupervisorDeps) {
     this.limits = { ...DEFAULT_WORKER_LIMITS, ...deps.limits };
-    this.leases = new WorkerLeases(join(deps.runDir, "workers"));
+    this.leases = new WorkerLeases(leaseDirOf(deps.runDir));
     this.spawnFn = deps.spawn ?? nodeSpawn;
     this.proc = deps.proc ?? realProc;
     this.signal = deps.signal ?? sendSignal;
@@ -534,7 +538,7 @@ export class WorkerSupervisor {
     if (wakes) {
       ops[WAKES_TAKE_OP] = {
         roles: ["worker"],
-        handle: (ctx) => ({ batches: wakes.take(ctx) }),
+        handle: async (ctx) => ({ batches: await wakes.take(ctx) }),
       };
       ops[WAKES_ACK_OP] = {
         roles: ["worker"],
@@ -561,7 +565,6 @@ export class WorkerSupervisor {
     switch (kind) {
       case "ready":
         rec.readyAt = t;
-        if (typeof b["session_id"] === "string") rec.sessionId = b["session_id"];
         this.recordRoute(rec, b["route"]);
         break;
       case "accepted":
@@ -638,15 +641,12 @@ export class WorkerSupervisor {
     payload: string;
   }): SessionCommandRow {
     const { store } = this.deps;
-    const session = `pr-${input.pr}`;
+    const session = prSessionName(input.pr);
     const blocking = store.blockingSessionCommand(session);
     if (blocking) throw new Error(`session command ${blocking.id} is ${blocking.status}`);
     if (input.kind === "round" && input.round_no !== null) {
-      const status = store.roundStatus(input.pr, input.round_no);
-      if (status !== undefined && status !== "running")
-        throw new Error(
-          `round ${input.round_no} of #${input.pr} is ${status}; not submitting its order`,
-        );
+      const refusal = this.roundRefusal(input.pr, input.round_no);
+      if (refusal) throw new Error(`${refusal}; not submitting its order`);
     }
     const id = randomUUID();
     const payload = messagePayload(input.payload);
@@ -742,6 +742,16 @@ export class WorkerSupervisor {
     const row = store.getSessionCommand(commandId);
     if (!row || row.status !== "pending" || row.kind === "legacy")
       throw new WorkerLaunchError(`command ${commandId} is not a pending worker command`);
+    // The round the order is for must still be running, as at submission: a
+    // deferred launch (login wait, drain) can outlive its round.
+    if (row.kind === "round" && row.round_no !== null) {
+      const refusal = this.roundRefusal(row.pr, row.round_no);
+      if (refusal) {
+        const why = `${refusal}; not starting its worker`;
+        store.failPendingSessionCommand(row.id, why);
+        throw new WorkerLaunchError(why);
+      }
+    }
     this.mayStart(row); // a login wait or a failing neighbour may have drained the bot meanwhile
 
     // A lease still held by a live worker of ours (another daemon, a worker the
@@ -853,7 +863,6 @@ export class WorkerSupervisor {
       lastSeen: t0,
       readyAt: undefined,
       acceptedAt: undefined,
-      sessionId: undefined,
       verdictWritten: false,
       posted: 0,
       failedReason: undefined,
@@ -886,28 +895,32 @@ export class WorkerSupervisor {
     return { command_id: row.id, session, pid: pid ?? -1, generation };
   }
 
+  /** Why a round's order may no longer run: its round has settled. Undefined
+   * while the round is running (or unknown to the store). */
+  private roundRefusal(pr: number, roundNo: number): string | undefined {
+    const status = this.deps.store.roundStatus(pr, roundNo);
+    return status !== undefined && status !== "running"
+      ? `round ${roundNo} of #${pr} is ${status}`
+      : undefined;
+  }
+
   /** The spec as the worker will read it: from the builder, checked against the
    * row (a spec for another command, PR or payload is a bug, not a request), with
    * no GitHub credential, no IPC name, and the beat interval filled in. */
   private checkedSpec(row: SessionCommandRow, mode: WorkerMode, mayPost: boolean): WorkerSpec {
     const built = this.deps.buildSpec(row, mode);
-    const env: Record<string, string> = {};
-    for (const [name, value] of Object.entries(built.env)) {
-      if (name.startsWith("QCR_IPC_"))
-        throw new WorkerLaunchError(
-          `the spec's env names ${name}: the IPC names are the supervisor's`,
-        );
-      if (!(GITHUB_TOKEN_ENVS as readonly string[]).includes(name)) env[name] = value;
-    }
+    const env = sanitizedSpecEnv(built.env, "supervisor", (m) => {
+      throw new WorkerLaunchError(m);
+    });
     // An answer is a short worker with caps of its own: the builder's round budget,
     // its planned wave and its lens dir do not apply, and the may-post mark is the
     // daemon's own reading of the payload, whatever the builder put.
+    const answerCaps = this.deps.answer ?? answerCapsOf({});
     const answer =
       mode === "answer"
         ? {
-            wall_clock_ms:
-              this.deps.answer?.timeoutMs ?? Math.round(DEFAULT_ANSWER_TIMEOUT_S * 1000),
-            cap_usd: this.deps.answer?.capUsd ?? DEFAULT_ANSWER_CAP_USD,
+            wall_clock_ms: answerCaps.timeoutMs,
+            cap_usd: answerCaps.capUsd,
             planned_wave: false,
             may_post: mayPost,
             // The newest round's live log is where a viewer following the PR looks.
@@ -926,14 +939,7 @@ export class WorkerSupervisor {
         }),
       ),
     );
-    if (
-      spec.command_id !== row.id ||
-      spec.pr !== row.pr ||
-      spec.session !== row.session ||
-      spec.mode !== mode ||
-      spec.payload_path !== row.payload_path ||
-      spec.payload_sha256 !== row.payload_sha256
-    )
+    if (!specIsForCommand(spec, row) || spec.mode !== mode)
       throw new WorkerLaunchError("the spec is not for this command");
     return spec;
   }
@@ -985,11 +991,18 @@ export class WorkerSupervisor {
     const row = store.getSessionCommand(commandId);
     if (!row || row.status !== "running" || row.owner_token !== ownerToken) return "gone";
     if (outcome.served) {
-      store.markSessionCommandStarted(commandId, ownerToken, this.iso(this.now()));
-      if (store.finishSessionCommand(commandId, ownerToken, "acked")) return "acked";
+      if (this.ackServed(commandId, ownerToken)) return "acked";
     }
     const reason = outcome.served ? "the round could not be marked served" : outcome.reason;
     return this.requeueOrFail(commandId, ownerToken, reason) ? "requeued" : "failed";
+  }
+
+  /** A served command's receipt: the start mark, then the ack. True when the row
+   * took the ack. Hosted and child-worker settlement both go through here. */
+  private ackServed(commandId: string, ownerToken: string): boolean {
+    const { store } = this.deps;
+    store.markSessionCommandStarted(commandId, ownerToken, this.iso(this.now()));
+    return store.finishSessionCommand(commandId, ownerToken, "acked");
   }
 
   // ---- watching ------------------------------------------------------------
@@ -1073,14 +1086,14 @@ export class WorkerSupervisor {
         this.log(`worker ${rec.row.id}: group members survived the kill`);
       }
       this.deps.capabilities.revoke(rec.row.id);
-      const outcome = decideOutcome({
+      let outcome = decideOutcome({
         code,
         signal,
         killedFor: rec.killedFor,
         failedReason: rec.failedReason,
         spawnError: rec.spawnError,
       });
-      this.apply(rec, outcome);
+      outcome = this.apply(rec, outcome);
       store.logEvent("worker_exited", rec.row.pr, {
         command_id: rec.row.id,
         generation: rec.generation,
@@ -1169,19 +1182,20 @@ export class WorkerSupervisor {
     }
   }
 
-  private apply(rec: LiveWorker, outcome: Outcome): void {
-    const { store } = this.deps;
+  /** Decide the row, and return the outcome the row actually got: a requeue that
+   * was refused (answer cancelled, requeues spent, round over) is a failure. */
+  private apply(rec: LiveWorker, outcome: Outcome): Outcome {
     const id = rec.row.id;
-    if (outcome.kind === "leave") return;
+    if (outcome.kind === "leave") return outcome;
     if (outcome.kind === "acked") {
       // An exit 0 is the round served, whether or not `accepted` got through.
-      store.markSessionCommandStarted(id, rec.token, this.iso(this.now()));
-      store.finishSessionCommand(id, rec.token, "acked");
+      this.ackServed(id, rec.token);
     } else if (outcome.kind === "failed") {
       this.finishFailed(id, rec.token, outcome.reason);
-    } else {
-      this.requeueOrFail(id, rec.token, outcome.reason, outcome.backoff === "provider");
+    } else if (!this.requeueOrFail(id, rec.token, outcome.reason, outcome.backoff === "provider")) {
+      return { kind: "failed", reason: outcome.reason };
     }
+    return outcome;
   }
 
   /** Hand the command to a fresh worker, or fail it once the requeues are spent
@@ -1317,6 +1331,15 @@ export class WorkerSupervisor {
   private tellLostAnswer(row: SessionCommandRow, reason: string): void {
     if (row.kind !== "answer" || !this.deps.settled) return;
     const payload = verifiedPayload(row, "the command's payload");
+    // The count the lost worker heard died with the daemon that heard it; the
+    // post ops' own record of what landed for the command did not.
+    let posted: number | null;
+    try {
+      posted = this.deps.store.commandPostsLanded(row.pr, row.id);
+    } catch (e) {
+      this.log(`worker ${row.id}: its posts could not be counted: ${String(e)}`);
+      posted = null;
+    }
     try {
       this.deps.settled({
         command_id: row.id,
@@ -1329,7 +1352,7 @@ export class WorkerSupervisor {
         code: null,
         signal: null,
         report: undefined,
-        posted: 0,
+        posted,
         verdict_written: false,
         may_post: payload.ok && operatorMayPost(payload.payload.toString("utf8")),
       });
@@ -1418,7 +1441,7 @@ export class WorkerSupervisor {
   /** The PR's worker, if it can be controlled: running, past `ready`, and not
    * already on its way out. A refusal says why. */
   private controllable(pr: number): LiveWorker | string {
-    const rec = this.bySession.get(`pr-${pr}`);
+    const rec = this.bySession.get(prSessionName(pr));
     if (!rec || rec.settled) return `no worker is running for #${pr}`;
     if (rec.killedFor !== undefined) return `the worker of #${pr} is ending`;
     if (rec.readyAt === undefined) return `the worker of #${pr} has not opened its session yet`;
@@ -1485,7 +1508,7 @@ export class WorkerSupervisor {
    * cannot be reached, has its group sent SIGKILL.
    */
   async abortRound(pr: number): Promise<ControlResult> {
-    const rec = this.bySession.get(`pr-${pr}`);
+    const rec = this.bySession.get(prSessionName(pr));
     if (!rec || rec.settled) return { ok: false, reason: `no worker is running for #${pr}` };
     if (rec.killedFor !== undefined)
       return { ok: true, ack: "handled", command_id: rec.row.id, killed: rec.forceKilled };

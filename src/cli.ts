@@ -5,6 +5,7 @@
 import {
   readFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   renameSync,
@@ -16,13 +17,21 @@ import { randomUUID } from "node:crypto";
 import { takeHandoffToken } from "@quickchatai/pi-quickreview/src/ghcred.js";
 import { isEntryModule } from "./entrymodule.js";
 import { runRefusingConfig } from "./configrefusal.js";
-import { loadConfig, sandboxRoot, type Config, type TuiConfig } from "./config.js";
+import {
+  liveConfigPath,
+  loadConfig,
+  sandboxRoot,
+  withProfileOverlays,
+  type Config,
+  type TuiConfig,
+} from "./config.js";
 import { daemonLoadLine } from "./eventloop.js";
 import { parseSchemaFlag } from "./schemaflag.js";
 import {
   ManifestUnreadable,
   parseManifestText,
   summarizeManifest,
+  type DuplicateEntry,
   type ManifestSummary,
 } from "./archive/manifest.js";
 import { archiveStatusLine, fmtBytes } from "./archive/status.js";
@@ -37,6 +46,7 @@ import {
   tallyCancellations,
   type CancellationTally,
   type RoundRow,
+  type RoundSpendFields,
   type StatusSnapshot,
 } from "./state.js";
 import {
@@ -47,7 +57,8 @@ import {
   renderMetrics,
   renderTimeline,
 } from "./metrics.js";
-import { CommandDrainSender, drainPayload } from "./tui/deploy-drain.js";
+import { CommandDrainSender, drainPayload, droppedDeliveriesNote } from "./tui/deploy-drain.js";
+import { opsDay, zoneDayBounds } from "./eod.js";
 import {
   locateConfig,
   locateKeysFile,
@@ -58,10 +69,12 @@ import {
   profileMigrateReport,
   profileSearchDirs,
   migrateSecrets,
+  operatorDir,
   operatorStateDir,
+  repointComposeConfig,
   repointComposeSecrets,
+  composeConfigRepointReport,
   composeRepointReport,
-  homeProfileLookup,
   secretsMigrateReport,
   stateHome,
   strandedCheckoutConfig,
@@ -70,25 +83,45 @@ import {
   type InstallEnv,
 } from "./install.js";
 import { sanitizeText } from "./tui/paint.js";
-import { operatorCommandWriteScript } from "./tui/unwedge.js";
+import { operatorCommandWriteScript, outcomeUnknownLine } from "./tui/unwedge.js";
 import { shellQuote, transportOf } from "./tui/remote.js";
+import { debugSession } from "./debuground.js";
+import { takeoverSession } from "./takeover.js";
 import { MutationGate } from "@quickchatai/pi-quickreview/src/gate.js";
 import { foldTier } from "@quickchatai/pi-quickreview/src/types.js";
 import { spendText } from "@quickchatai/pi-quickreview/src/pricing.js";
-import { botAccountLogin, isPersonMode } from "@quickchatai/pi-quickreview/src/identity.js";
+import {
+  botAccountLogin,
+  isPersonMode,
+  type GithubIdentity,
+} from "@quickchatai/pi-quickreview/src/identity.js";
+import { recordHumanReviewComments } from "./capture.js";
 import type { GitHubAdapter } from "./github.js";
 import type { OutcomeCapture } from "./outcomes.js";
 import type { Learner, MineReport } from "./learner/learner.js";
 import type { CurationStatus } from "./learner/status.js";
 import { remoteSandboxRoot, resolveLayout } from "./tui/layout.js";
+import type { RouteFacts } from "./tui/route.js";
+import type { SshRunner } from "./tui/remote.js";
 
 export { drainPayload } from "./tui/deploy-drain.js";
 
 /** Where the operator verbs keep the state database (src/homes.ts
- * `operatorStateDir`): the state home for a package-manager install, the
+ * `operatorStateDir`): the daemon home for a package-manager install, the
  * checkout's or the image's `state/` otherwise. */
 function stateDir(): string {
   return operatorStateDir(sandboxRoot());
+}
+
+/** The config a verb that reaches the daemon over `[tui]` runs on: `[tui]`
+ * routed as `qcr tui` routes it (src/tui/route.ts `routedConfig`). */
+async function operatorConfig(
+  cfg: Config,
+  facts?: RouteFacts,
+  say?: (line: string) => void,
+): Promise<Config> {
+  const { routedConfig } = await import("./tui/route.js");
+  return routedConfig(cfg, facts, say);
 }
 
 function openStore(): StateStore {
@@ -151,6 +184,9 @@ export async function captureOutcomesWindow(opts: {
   store: StateStore;
   outcomes: Pick<OutcomeCapture, "observeBotComments" | "capturePr">;
   since: string;
+  /** `[github]`'s identity: whose comments in the read are a human's, kept
+   * like the sweep keeps them (`recordHumanReviewComments`). */
+  identity: GithubIdentity;
   read?: Pick<GitHubAdapter, "listReviewCommentsFull">;
   write?: (line: string) => void;
 }): Promise<number[]> {
@@ -165,7 +201,11 @@ export async function captureOutcomesWindow(opts: {
   for (const pr of prs) {
     if (opts.read) {
       try {
-        opts.outcomes.observeBotComments(pr, await opts.read.listReviewCommentsFull(pr));
+        const comments = await opts.read.listReviewCommentsFull(pr);
+        // The humans' replies ride the same read: one the comment record
+        // lacks is kept, so the capture below reads it as evidence.
+        recordHumanReviewComments(opts.store, pr, comments, opts.identity, "backfill");
+        opts.outcomes.observeBotComments(pr, comments);
       } catch (err) {
         write(`outcomes #${pr}: could not read its comments: ${String(err)}`);
       }
@@ -221,7 +261,13 @@ export async function cmdOutcomes(rest: string[], json: boolean): Promise<number
           recordOnlyGate(join(stateDir(), "dryrun")),
         );
       }
-      await captureOutcomesWindow({ store, outcomes, since, ...(read ? { read } : {}) });
+      await captureOutcomesWindow({
+        store,
+        outcomes,
+        since,
+        identity: cfg.github,
+        ...(read ? { read } : {}),
+      });
     }
     const summary = outcomes.summary(since);
     console.log(json ? JSON.stringify(summary) : renderOutcomeSummary(summary));
@@ -408,10 +454,15 @@ export async function cmdLessons(rest: string[], json: boolean): Promise<number>
 async function cmdShadowReport(days: number, json: boolean): Promise<number> {
   const cfg = loadConfig();
   const { LessonLedger } = await import("./lessonledger.js");
-  const { renderShadowReport, shadowReport } = await import("./lessonshadow.js");
+  const { lessonSelectorRuns, renderShadowReport, shadowReport } =
+    await import("./lessonshadow.js");
   const store = openStore();
   try {
-    const report = shadowReport(new LessonLedger(store), { days, mode: cfg.memory.delivery });
+    const report = shadowReport(new LessonLedger(store), {
+      days,
+      mode: cfg.memory.delivery,
+      selecting: lessonSelectorRuns(cfg),
+    });
     console.log(json ? JSON.stringify(report) : renderShadowReport(report));
     return 0;
   } finally {
@@ -427,9 +478,10 @@ async function cmdShadowReport(days: number, json: boolean): Promise<number> {
 async function cmdLessonSwitch(
   sub: Extract<LessonsSubcommand, { kind: "switch" }>,
 ): Promise<number> {
-  const cfg = loadConfig();
+  const cfg = await operatorConfig(loadConfig());
   const { runnerFor } = await import("./tui/remote.js");
-  const { LessonSwitchSender, lessonUriOf } = await import("./tui/lessonswitch.js");
+  const { LessonSwitchSender, lessonSwitchReport, lessonUriOf } =
+    await import("./tui/lessonswitch.js");
   const cmd: import("./tui/lessonswitch.js").LessonSwitchCommand =
     "target" in sub
       ? { command: sub.command, uri: lessonUriOf(sub.target, cfg.openviking.user) }
@@ -439,6 +491,13 @@ async function cmdLessonSwitch(
     `${cmd.command}${"uri" in cmd ? ` ${cmd.uri}` : ""} → ${cfg.tui.ssh_host}:${remoteSandboxRoot(cfg.tui)}/commands/operator/`,
   );
   const res = await new LessonSwitchSender(cfg.tui, runnerFor(cfg.tui)).send(cmd);
+  if (!res.ok && res.unknown) {
+    console.log(`? ${outcomeUnknownLine(res.reason ?? "no daemon result")}`);
+    console.log(
+      "  the command may have run, or may still — it is idempotent: send it again to read the daemon's answer",
+    );
+    return 1;
+  }
   if (!res.ok) {
     console.log(`✖ refused: ${res.reason ?? "no reason given"}`);
     if (res.issuer === "session")
@@ -447,10 +506,9 @@ async function cmdLessonSwitch(
       );
     return 1;
   }
-  console.log(
-    `✓ ${res.changed === false ? "already so" : "done"} — lessons ${res.lessons_off ? "OFF (kill switch)" : "on"}; ${res.suppressed ?? "?"} suppressed`,
-  );
-  return 0;
+  const report = lessonSwitchReport(res);
+  for (const line of report.lines) console.log(line);
+  return report.code;
 }
 
 /** Foreign free text (a PR title, a session's pause reason) headed for the
@@ -579,12 +637,13 @@ function cmdStatus(): void {
   console.log(renderStatus(JSON.parse(readFileSync(path, "utf8")) as StatusSnapshot));
 }
 
-/** `qcr spend`, as its two lines: all time, and `today` (a UTC `YYYY-MM-DD`).
- * A sum is pi's list prices over the rounds that have one; the rounds that
- * recorded tokens and no price are said beside it, never inside it as $0. */
-export function spendLines(store: StateStore, today: string): string[] {
+/** `qcr spend`, as its two lines: all time, and `today` — the calendar day
+ * `today` in `timeZone` (`[ops] timezone`; UTC unless named), said with its
+ * zone. A sum is pi's list prices over the rounds that have one; the rounds
+ * that recorded tokens and no price are said beside it, never inside it as $0. */
+export function spendLines(store: StateStore, today: string, timeZone = "UTC"): string[] {
   // est_usd is the one spend field; expired rounds count (`roundUsage`).
-  const todayRounds = store.roundsOn(today);
+  const todayRounds = opsDayRows(store, today, timeZone).rounds;
   const day = roundUsage(todayRounds);
   const totals = store.db
     .prepare(
@@ -593,14 +652,15 @@ export function spendLines(store: StateStore, today: string): string[] {
     .get() as { tin: number; tout: number };
   return [
     `total spend: ${spendText(store.totalSpend(), store.totalUnknownSpendRounds(), "at list prices")} — ${totals.tin} in / ${totals.tout} out tokens`,
-    `today (${today}): ${spendText(day.spend_usd, day.unknown_spend_rounds)} across ${todayRounds.length} rounds — ${day.tokens_in} in / ${day.tokens_out} out tokens`,
+    `today (${today}, ${timeZone}): ${spendText(day.spend_usd, day.unknown_spend_rounds)} across ${todayRounds.length} rounds — ${day.tokens_in} in / ${day.tokens_out} out tokens`,
   ];
 }
 
 function cmdSpend(): void {
+  const timeZone = loadConfig().ops.timezone;
   const store = openStore();
   try {
-    for (const line of spendLines(store, new Date().toISOString().slice(0, 10))) console.log(line);
+    for (const line of spendLines(store, opsDay(timeZone), timeZone)) console.log(line);
   } finally {
     store.close();
   }
@@ -608,17 +668,18 @@ function cmdSpend(): void {
 
 /** One round's spend as `qcr today` says it: its price, `unknown` when it
  * recorded tokens and no price, `—` when it was never measured. */
-export function roundSpendWord(r: Pick<RoundRow, "est_usd" | "tokens_in" | "tokens_out">): string {
+export function roundSpendWord(r: RoundSpendFields): string {
   if (r.est_usd !== null) return `$${r.est_usd.toFixed(2)}`;
   return spendIsUnknown(r) ? "unknown" : "—";
 }
 
-function cmdToday(): void {
+/** `qcr today`: the operations day (`[ops] timezone`), named with its zone. */
+function cmdToday(timeZone: string): void {
   const store = openStore();
   try {
-    const today = new Date().toISOString().slice(0, 10);
-    const rounds = store.roundsOn(today);
-    console.log(`rounds on ${today}: ${rounds.length}`);
+    const today = opsDay(timeZone);
+    const { rounds, events } = opsDayRows(store, today, timeZone);
+    console.log(`rounds on ${today} (${timeZone}): ${rounds.length}`);
     for (const r of rounds) {
       const tokens =
         r.tokens_in !== null || r.tokens_out !== null
@@ -630,8 +691,7 @@ function cmdToday(): void {
         `#${r.pr} round ${r.round_no} (${r.round_type}) [${r.status}]${why} verdict=${r.verdict ?? "—"} spend=${roundSpendWord(r)}${tokens} lenses=${r.lenses}`,
       );
     }
-    console.log(todayCancellationLine(cancellationsOn(store, today)));
-    const events = store.eventsOn(today);
+    console.log(todayCancellationLine(tallyCancellations(rounds)));
     console.log(`events: ${events.length}`);
     for (const e of events.slice(-40)) console.log(`  ${e.ts} ${e.kind}${e.pr ? ` #${e.pr}` : ""}`);
   } finally {
@@ -715,10 +775,22 @@ export function archiveManifestSummary(archiveDir: string): WhyArchiveManifest |
     return { state: "unreadable", error: (err as Error).message };
   }
   try {
-    return { state: "read", ...summarizeManifest(parseManifestText(text, path)) };
+    const m = parseManifestText(text, path);
+    return { state: "read", ...summarizeManifest(m, (e) => duplicateStillThere(archiveDir, e)) };
   } catch (err) {
     if (err instanceof ManifestUnreadable) return { state: "unreadable", error: err.message };
     throw err;
+  }
+}
+
+/** Whether a recorded legacy duplicate is still in the archive dir: anything
+ * at its path, or a path that cannot be stat'ed, is not gone. */
+function duplicateStillThere(archiveDir: string, e: DuplicateEntry): boolean {
+  try {
+    lstatSync(join(archiveDir, e.path));
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code !== "ENOENT";
   }
 }
 
@@ -785,9 +857,6 @@ function keptFinding(f: DoubtedFinding): DoubtedFinding {
 export function whyJson(store: StateStore, n: number, archiveDir: string): WhyPayload {
   const pr = store.getPr(n);
   const rounds = store.roundsFor(n);
-  const threadTotal = store.db
-    .prepare("SELECT COUNT(*) AS c FROM bot_comments WHERE pr = ?")
-    .get(n) as { c: number };
   const payload: WhyPayload = {
     pr: n,
     known: pr !== undefined || rounds.length > 0,
@@ -819,7 +888,7 @@ export function whyJson(store: StateStore, n: number, archiveDir: string): WhyPa
     })),
     // The registry knows every bot thread; "open" needs GitHub truth the
     // daemon doesn't mirror, so it is UNKNOWN (null) — never the total.
-    threads: { open: null, total: threadTotal.c },
+    threads: { open: null, total: store.botThreadCount(n) },
     doubted: store.doubtedFindings(n).map(keptFinding),
     withheld: store.withheldFindings(n).map(keptFinding),
   };
@@ -842,11 +911,33 @@ export function whyJson(store: StateStore, n: number, archiveDir: string): WhyPa
   return payload;
 }
 
+/** One operations day's rows: the rounds started and the events logged
+ * between that zone's midnights (`zoneDayBounds`, DST-correct). */
+function opsDayRows(
+  store: StateStore,
+  date: string,
+  timeZone: string,
+): { rounds: RoundRow[]; events: ReturnType<StateStore["eventsOn"]> } {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date);
+  if (!m) throw new Error(`not a YYYY-MM-DD day: ${date}`);
+  const { start, end } = zoneDayBounds(Number(m[1]), Number(m[2]), Number(m[3]), timeZone);
+  const window = { start: start.toISOString(), end: end.toISOString() };
+  return {
+    rounds: store.roundsStartedBetween(window.start, window.end),
+    events: store.eventsOn(date, window),
+  };
+}
+
+/** `qcr today --json`: the operations day `today` in `timeZone` (`[ops]
+ * timezone`; UTC when a config names none), and the zone it was counted in. */
 export function todayJson(
   store: StateStore,
   today: string,
+  timeZone = "UTC",
 ): {
   date: string;
+  /** The IANA zone whose calendar day `date` is. */
+  timezone: string;
   rounds: unknown[];
   spend_usd: number;
   unknown_spend_rounds: number;
@@ -855,21 +946,26 @@ export function todayJson(
   events: unknown[];
   cancellations: CancellationTally[];
 } {
-  const rounds = store.roundsOn(today);
+  const { rounds, events } = opsDayRows(store, today, timeZone);
   return {
     date: today,
+    timezone: timeZone,
     rounds,
     ...roundUsage(rounds),
-    events: store.eventsOn(today),
-    cancellations: cancellationsOn(store, today),
+    events,
+    cancellations: tallyCancellations(rounds),
   };
 }
 
-/** Today's cancellations grouped by cause — the same tally the
- * metrics payload carries, scoped to one timezone-agnostic ISO date so `qcr
- * today` can print it beside the rounds it explains. */
-export function cancellationsOn(store: StateStore, date: string): CancellationTally[] {
-  return tallyCancellations(store.roundsOn(date));
+/** One day's cancellations grouped by cause — the same tally the metrics
+ * payload carries — for the calendar day `date` in `timeZone` (UTC unless
+ * named), so `qcr today` can print it beside the rounds it explains. */
+export function cancellationsOn(
+  store: StateStore,
+  date: string,
+  timeZone = "UTC",
+): CancellationTally[] {
+  return tallyCancellations(opsDayRows(store, date, timeZone).rounds);
 }
 
 /** `qcr today`'s one-line cancellation summary. Never silent: "none" is an
@@ -1034,7 +1130,19 @@ const HISTORY_USAGE =
  * TUI's route and writes the result into THIS install's state home — the only
  * place the raw comments ever land.
  */
-export async function cmdHistory(rest: string[]): Promise<number> {
+export async function cmdHistory(
+  rest: string[],
+  deps: {
+    /** The loaded config; default `loadConfig()`. */
+    config?: Config;
+    /** The stack's route facts (src/tui/route.ts); default: read them. */
+    routeFacts?: RouteFacts;
+    /** The transport for the ROUTED `[tui]`; default `runnerFor`. */
+    runnerFor?: (tui: TuiConfig) => SshRunner;
+    stateHome?: string;
+    log?: (line: string) => void;
+  } = {},
+): Promise<number> {
   const sub = rest[0];
   const months = intFlag(rest, "--months", HISTORY_USAGE);
   if (sub === "digest") {
@@ -1062,17 +1170,20 @@ export async function cmdHistory(rest: string[]): Promise<number> {
     const { runnerFor } = await import("./tui/remote.js");
     const { pullReviewHistory } = await import("./tui/historypull.js");
     const { stateHome } = await import("./install.js");
-    const cfg = loadConfig();
+    const log = deps.log ?? ((line: string) => console.log(line));
+    // The board's route, not the file's: on a compose stack with no ssh_host
+    // the digest is read from the local daemon, as `qcr tui` reads it.
+    const cfg = await operatorConfig(deps.config ?? loadConfig(), deps.routeFacts, log);
     const r = await pullReviewHistory({
       tui: cfg.tui,
-      ssh: runnerFor(cfg.tui),
-      stateHome: stateHome(),
+      ssh: (deps.runnerFor ?? runnerFor)(cfg.tui),
+      stateHome: deps.stateHome ?? stateHome(),
       repo: cfg.github.repo,
       ...(months !== undefined ? { months } : {}),
-      log: (line) => console.log(line),
+      log,
     });
     if (!r.ok) {
-      console.log(`✖ ${r.reason}`);
+      log(`✖ ${r.reason}`);
       return 1;
     }
     return 0;
@@ -1092,22 +1203,27 @@ export async function cmdHistory(rest: string[]): Promise<number> {
  * front even if one were live.
  */
 export async function cmdRegression(rest: string[], json: boolean): Promise<number> {
-  const { nodeReplayIo, parseRegressionArgs, readCaseSet, runRegressionCli, ScratchReplay } =
-    await import("./replay.js");
+  const {
+    nodeReplayIo,
+    parseRegressionArgs,
+    readCaseSet,
+    regressionReportPath,
+    runRegressionCli,
+    ScratchReplay,
+  } = await import("./replay.js");
   const root = sandboxRoot();
   // The replay plans rounds with `buildPassPlan`, so it must see the
   // profile's overlays exactly as the daemon does (wire.ts buildParts, the
   // same function) — otherwise a lens the profile switched off would be
-  // replayed.
-  const { applyProfileOverlays } = await import("@quickchatai/pi-quickreview/src/profiles.js");
-  const cfg = applyProfileOverlays(root, loadConfig(), homeProfileLookup());
+  // replayed. A profile that refuses refuses the config, in one line.
+  const cfg = withProfileOverlays(root, loadConfig());
   const args = parseRegressionArgs(rest, json);
   const gate = recordOnlyGate(join(stateDir(), "dryrun"), "qcr regression");
   const scratchRoot = join(stateDir(), "regression");
   return runRegressionCli(args, {
-    loadCaseSet: (p) => readCaseSet(p ?? join(root, "tests", "fixtures", "regression-cases.json")),
+    loadCaseSet: readCaseSet,
     gate,
-    makeReplay: async (g) => {
+    makeReplay: async (g, log) => {
       const io = await nodeReplayIo({ cfg, sandboxRoot: root, scratchRoot });
       return new ScratchReplay({
         gate: g,
@@ -1116,15 +1232,16 @@ export async function cmdRegression(rest: string[], json: boolean): Promise<numb
         scratchRoot,
         io,
         ...(args.clonePath !== undefined ? { baseClone: args.clonePath } : {}),
-        log: (l) => console.log(l),
+        log,
       }).replay;
     },
-    reportPath: (ranAt) => join(root, "reports", `regression-${ranAt.replace(/[:.]/g, "-")}.md`),
+    reportPath: (ranAt) => regressionReportPath(root, stateDir(), ranAt),
     writeReport: (p, body) => {
       mkdirSync(join(p, ".."), { recursive: true });
       writeFileSync(p, body);
     },
     log: (line) => console.log(line),
+    logErr: (line) => process.stderr.write(`${line}\n`),
   });
 }
 
@@ -1212,19 +1329,21 @@ export async function runDrain(on: boolean, deps: DrainRunDeps, hold = false): P
           "    check the directory is root-owned and 0755 in the container before deploying",
         );
       }
+      // The daemon's word on the drain that now stands, never the flag this
+      // invocation sent: a plain `on` over an operator's HOLD leaves the hold.
       deps.log(
-        hold
+        result.hold === true
           ? "  HOLD: no boot lifts it — only `qcr drain off` does"
           : "  (auto-lifts on the new boot's first healthy reconcile — re-drain before each step of a multi-deploy window)",
       );
     } else {
-      deps.log(
-        `✓ drain lifted — ${result.dropped_deliveries ?? 0} webhook delivery(ies) were dropped; the reconcile poll recovers them`,
-      );
+      deps.log(`✓ drain lifted — ${droppedDeliveriesNote(result.dropped_deliveries)}`);
     }
     return 0;
   }
-  deps.log(`✖ drain refused: ${result.reason ?? "no reason given"}`);
+  deps.log(
+    `✖ drain ${result.unconfirmed ? "not confirmed" : "refused"}: ${result.reason ?? "no reason given"}`,
+  );
   deps.log("manual fallback — run:");
   deps.log(`  ${drainManualCommand(tui, on, (deps.now ?? (() => new Date()))(), hold)}`);
   return 1;
@@ -1232,10 +1351,11 @@ export async function runDrain(on: boolean, deps: DrainRunDeps, hold = false): P
 
 /** `--local`: same command file, written straight into this machine's
  * sandbox commands/operator/ dir as the current user (in-container use; no
- * ssh). Fire-and-forget — the
+ * ssh), where the daemon serves it (src/homes.ts `operatorDir`: a
+ * package-manager install's is in its daemon home). Fire-and-forget — the
  * local watcher's result lands in commands/results/. */
 function runDrainLocal(on: boolean, hold: boolean): number {
-  const dir = join(sandboxRoot(), "commands", "operator");
+  const dir = join(operatorDir(sandboxRoot(), "commands"), "operator");
   mkdirSync(dir, { recursive: true });
   const name = `${new Date().toISOString().replace(/[:.]/g, "-")}-cli-drain-${randomUUID()}.json`;
   writeFileSync(join(dir, `.${name}.tmp`), drainPayload(on, hold));
@@ -1280,7 +1400,7 @@ async function cmdDrain(rest: string[]): Promise<number> {
   // Honour [tui] target — on the laptop topology the same command
   // file write runs against local docker instead of ssh.
   const { runnerFor } = await import("./tui/remote.js");
-  const cfg = loadConfig();
+  const cfg = await operatorConfig(loadConfig());
   return runDrain(on, { cfg, ssh: runnerFor(cfg.tui), log: (l) => console.log(l) }, hold);
 }
 
@@ -1339,7 +1459,7 @@ async function cmdPrLever(
   rest: string[],
 ): Promise<number> {
   const cmd = parsePrLeverArgs(verb, rest);
-  const cfg = loadConfig();
+  const cfg = await operatorConfig(loadConfig());
   const { runnerFor } = await import("./tui/remote.js");
   const { PrLeverSender, renderPrLever } = await import("./tui/prpause.js");
   const ssh = runnerFor(cfg.tui);
@@ -1376,7 +1496,7 @@ const DEFAULT_ATTACH_CONTAINER = "quickreview-sandbox";
 /** The lines that follow a granted debug round: the lease is armed for the
  * PR's next round, which a worker would otherwise take. */
 export function debugRoundAttachLines(pr: number, container = DEFAULT_ATTACH_CONTAINER): string[] {
-  const session = `debug-pr-${pr}`;
+  const session = debugSession(pr);
   return [
     `the PR's next round runs in interactive pi: tmux attach -t ${session}`,
     `(on the VM: docker exec -it ${container} tmux attach -t ${session})`,
@@ -1386,7 +1506,7 @@ export function debugRoundAttachLines(pr: number, container = DEFAULT_ATTACH_CON
 
 /** The lines that follow a granted takeover: how to reach the pi. */
 export function takeoverAttachLines(pr: number, container = DEFAULT_ATTACH_CONTAINER): string[] {
-  const session = `takeover-pr-${pr}`;
+  const session = takeoverSession(pr);
   return [
     `attach: tmux attach -t ${session}`,
     `(on the VM: docker exec -it ${container} tmux attach -t ${session})`,
@@ -1399,7 +1519,7 @@ async function cmdTakeover(
   rest: string[],
 ): Promise<number> {
   const pr = parseTakeoverArgs(rest);
-  const cfg = loadConfig();
+  const cfg = await operatorConfig(loadConfig());
   const { runnerFor } = await import("./tui/remote.js");
   const { LiveControlSender } = await import("./tui/livecontrol.js");
   const outcome = await new LiveControlSender(cfg.tui, runnerFor(cfg.tui)).send(
@@ -1456,7 +1576,7 @@ export async function cmdMessage(
   if (!sender) {
     const { runnerFor } = await import("./tui/remote.js");
     const { LiveControlSender } = await import("./tui/livecontrol.js");
-    const cfg = loadConfig();
+    const cfg = await operatorConfig(loadConfig());
     sender = new LiveControlSender(cfg.tui, runnerFor(cfg.tui));
   }
   const out = await sender.send(
@@ -1477,7 +1597,8 @@ export async function cmdMessage(
  * (without the configured `[github] secrets_dir`, which only a parsed config
  * knows), and `migrate` moves `~/.config/quickreview-bot/` into
  * `<config home>/secrets/` — and repoints a compose `.env` whose
- * `QCR_SECRETS_DIR` still names it. Nothing else reads those old
+ * `QCR_SECRETS_DIR` still names it, or whose `QCR_CONFIG_HOME` names the
+ * checkout the config moved out of. Nothing else reads those old
  * places, so `where` lists whatever is still STRANDED there, and
  * `migrate` is the one command that opens them.
  */
@@ -1501,7 +1622,9 @@ export function cmdInstall(
       );
       log(`config home ${located.home}`);
       log(`state home  ${stateHome(env)}`);
-      log(`state db    ${join(operatorStateDir(root, env), "state.db")}  (the operator verbs)`);
+      log(
+        `state db    ${join(operatorStateDir(root, env), "state.db")}  (the daemon's, which the operator verbs open)`,
+      );
       log(
         `profiles    ${profileSearchDirs({ root, env }).join(" → ")}  (the checkout: generic examples only)`,
       );
@@ -1529,12 +1652,21 @@ export function cmdInstall(
       // then the secrets — independent moves, so one refusal never
       // holds another back, and the exit code fails if any of them refused.
       const config = migrateReport(migrateConfig({ root, env }));
+      // A compose stack that mounted the checkout as its config home follows
+      // the config's move.
+      const configMount = composeConfigRepointReport(repointComposeConfig({ root, env }));
       const profiles = profileMigrateReport(migrateProfiles({ root, env }));
-      const secrets = secretsMigrateReport(migrateSecrets({ env }));
+      const secrets = secretsMigrateReport(migrateSecrets({ env, root }));
       const compose = composeRepointReport(repointComposeSecrets({ root, env }));
-      for (const line of [...config.lines, ...profiles.lines, ...secrets.lines, ...compose])
+      for (const line of [
+        ...config.lines,
+        ...configMount.lines,
+        ...profiles.lines,
+        ...secrets.lines,
+        ...compose,
+      ])
         log(line);
-      return Math.max(config.code, profiles.code, secrets.code);
+      return Math.max(config.code, configMount.code, profiles.code, secrets.code);
     }
     default:
       throw new Error("usage: qcr install <where|migrate>");
@@ -1574,10 +1706,19 @@ async function startCompanion(
   return { outcome, born: await lc.spawnPi() };
 }
 
-/** `qcr companion rebuild`: replace the container and image, then start the
- * new one exactly as `up` does. The pihome volume is untouched. To rebuild
- * the scan sandbox's image without touching the companion: `qcr scan
- * rebuild`. */
+/** `qcr companion down`: the operator's explicit stop — the companion goes
+ * down whoever still uses it, unlike a TUI's quit, which leaves it to another
+ * TUI (CompanionLifecycle.gracefulStop). */
+export async function companionDown(lc: {
+  gracefulStop(opts: { force?: boolean }): Promise<void>;
+}): Promise<void> {
+  await lc.gracefulStop({ force: true });
+}
+
+/** `qcr companion rebuild`: build the new image, then replace the container
+ * and start the new one exactly as `up` does. The pihome volume is untouched.
+ * To rebuild the scan sandbox's image without touching the companion: `qcr
+ * scan rebuild`. */
 export async function rebuildCompanion(
   lc: CompanionStarter & {
     checkBuildable(): void;
@@ -1588,11 +1729,12 @@ export async function rebuildCompanion(
   refreshInputs: () => Promise<void>,
   log: (line: string) => void,
 ): Promise<void> {
-  // Refused before the running container goes: a rebuild that cannot build
-  // must leave the companion as it was.
+  // The running container goes only once its replacement image is built: a
+  // rebuild that is refused, or whose build fails, leaves the companion as it
+  // was. (The build retags the image; the running container keeps the old one.)
   lc.checkBuildable();
-  await lc.removeContainer();
   await lc.buildImage(log);
+  await lc.removeContainer();
   const { outcome, born } = await startCompanion(lc, refreshInputs, log);
   log(
     `companion ${name}: image rebuilt, ${outcome}; pi session ${born ? "spawned" : "already running"}`,
@@ -1603,15 +1745,24 @@ export async function rebuildCompanion(
 export async function cmdCompanion(sub: string | undefined): Promise<void> {
   if (sub === "plan") {
     // For the host wrapper: the docker run it makes for the containerised TUI's
-    // companion. Needs no config and runs no docker.
-    const { companionPlan, renderPlan } = await import("./tui/companionplan.js");
-    process.stdout.write(renderPlan(companionPlan(process.env)));
+    // companion, over the install's [companion] — the config the wrapper hands
+    // the TUI, handed to the planner too — so both sides name one tmux socket
+    // and a disabled companion is not started. Runs no docker. Read afresh
+    // from the located file (never a cached load), as the TUI will read it.
+    const { companionPlanText } = await import("./tui/companionplan.js");
+    const path = liveConfigPath();
+    const companion = (existsSync(path) ? loadConfig(path) : loadConfig()).companion;
+    process.stdout.write(companionPlanText(process.env, companion));
     return;
   }
   const { CompanionLifecycle, companionStateWord, realDockerRunner } =
     await import("./tui/companion.js");
-  const cfg = loadConfig().companion;
+  const loaded = loadConfig();
+  const cfg = loaded.companion;
   const lc = new CompanionLifecycle(cfg, realDockerRunner);
+  // A daemon run from the workspace's checkout keeps its base clone there.
+  const { githubCloneDir } = await import("./config.js");
+  lc.daemonCloneDir = githubCloneDir(loaded.github);
   // What every start publishes before pi spawns: the read-only GitHub token
   // and the config mirror. Both are one-shot — nothing refreshes them after
   // this command exits (the TUI does, while it runs).
@@ -1641,7 +1792,7 @@ export async function cmdCompanion(sub: string | undefined): Promise<void> {
       return;
     }
     case "down":
-      await lc.gracefulStop();
+      await companionDown(lc);
       console.log(`companion ${cfg.container_name}: stopped (volumes and conversation kept)`);
       return;
     case "status": {
@@ -1723,13 +1874,14 @@ export async function cmdMemory(rest: string[]): Promise<number> {
     // The journal lives with the store: in the daemon container, or in the
     // memory sidecar (whose app root is /opt/qcr) under `endpoint = "remote"`.
     const { tuiMemoryContainer } = await import("./tui/memforward.js");
-    const memoryContainer = tuiMemoryContainer(cfg.tui);
+    const routed = await operatorConfig(cfg);
+    const memoryContainer = tuiMemoryContainer(routed.tui);
     // The daemon container's app root follows its `qcr.layout` label.
     const { runnerFor } = await import("./tui/remote.js");
-    await resolveLayout(cfg.tui, runnerFor(cfg.tui));
+    await resolveLayout(routed.tui, runnerFor(routed.tui));
     const script = reembedScriptPath(
-      memoryContainer === cfg.tui.container,
-      remoteSandboxRoot(cfg.tui),
+      memoryContainer === routed.tui.container,
+      remoteSandboxRoot(routed.tui),
     );
     console.log(
       "done. The daemon's journal still lists these namespaces as awaiting you; receipt them in the container so the heartbeat stops naming them:\n" +
@@ -1875,6 +2027,12 @@ const SETUP_USAGE = "usage: qcr setup [validate [<profile>] | commit]";
  */
 export async function cmdSetup(rest: string[]): Promise<number> {
   const sub = rest[0];
+  // Every verb is refused with a token it does not take, before anything
+  // runs: `commit` writes the config repo, so `commit --help` must never
+  // read as `commit`.
+  if (sub === "commit" && rest.length !== 1) throw new Error(SETUP_USAGE);
+  if (sub === "validate" && (rest.length > 2 || rest[1]?.startsWith("-")))
+    throw new Error(SETUP_USAGE);
   if (sub === "validate") {
     const { checkProfile, describeCheck, readProfileTarget } = await import("./setup/profile.js");
     const home = { root: sandboxRoot(), env: process.env };
@@ -1908,7 +2066,11 @@ export async function cmdSetup(rest: string[]): Promise<number> {
   const { companionInjectDir } = await import("./tui/companion.js");
   const cfg = loadConfig();
   for (const r of commitRequestedProfiles()) console.log(commitLine(r));
-  const file = requestSetup({ injectDir: companionInjectDir(cfg.companion) });
+  const file = requestSetup({
+    injectDir: companionInjectDir(cfg.companion),
+    repoDir: cfg.companion.repo_dir,
+    timeZone: cfg.ops.timezone,
+  });
   if (!cfg.companion.enabled) {
     console.log(
       `the request is queued (${file}), but [companion] enabled = false — the companion never starts, so nothing ` +
@@ -1990,17 +2152,18 @@ async function cmdArchive(rest: readonly string[], json: boolean): Promise<numbe
   if (args.verb === "run" || args.verb === "restore") {
     const { runnerFor } = await import("./tui/remote.js");
     const { ArchiveOpSender, renderArchiveOp } = await import("./tui/archiveops.js");
+    const routed = await operatorConfig(cfg);
     const cmd: import("./tui/archiveops.js").ArchiveOpCommand =
       args.verb === "run"
         ? { command: "archive-run" }
         : { command: "archive-restore", pr: args.pr };
     if (!json) {
-      await resolveLayout(cfg.tui, runnerFor(cfg.tui));
+      await resolveLayout(routed.tui, runnerFor(routed.tui));
       console.log(
-        `${cmd.command}${"pr" in cmd ? ` ${cmd.pr}` : ""} → ${cfg.tui.ssh_host}:${remoteSandboxRoot(cfg.tui)}/commands/operator/`,
+        `${cmd.command}${"pr" in cmd ? ` ${cmd.pr}` : ""} → ${routed.tui.ssh_host}:${remoteSandboxRoot(routed.tui)}/commands/operator/`,
       );
     }
-    const res = await new ArchiveOpSender(cfg.tui, runnerFor(cfg.tui)).send(cmd);
+    const res = await new ArchiveOpSender(routed.tui, runnerFor(routed.tui)).send(cmd);
     if (json) console.log(JSON.stringify(res));
     else for (const line of renderArchiveOp(cmd, res)) console.log(line);
     return res.ok ? 0 : 1;
@@ -2042,7 +2205,7 @@ async function cmdArchive(rest: readonly string[], json: boolean): Promise<numbe
       const { computePlan } = await import("./archive/plan.js");
       const { createWorkerLiveness } = await import("./workerliveness.js");
       const { runDirOf } = await import("./ipc/capability.js");
-      const workers = createWorkerLiveness({ runDir: runDirOf(join(root, "state")) });
+      const workers = createWorkerLiveness({ runDir: runDirOf(stateDir()) });
       const { piGlobalSessionsDir } = await import("./archive/piglobal.js");
       plan = await computePlan({
         store,
@@ -2144,16 +2307,18 @@ export async function main(rawArgv: string[]): Promise<void> {
     case "spend":
       return cmdSpend();
     case "today": {
+      // The operations day: [ops] timezone defines whose calendar day it is.
+      const timeZone = loadConfig().ops.timezone;
       if (json) {
         const store = openStore();
         try {
-          console.log(JSON.stringify(todayJson(store, new Date().toISOString().slice(0, 10))));
+          console.log(JSON.stringify(todayJson(store, opsDay(timeZone), timeZone)));
         } finally {
           store.close();
         }
         return;
       }
-      return cmdToday();
+      return cmdToday(timeZone);
     }
     case "why": {
       const n = Number(rest[0]);
@@ -2216,17 +2381,14 @@ export async function main(rawArgv: string[]): Promise<void> {
     }
     case "github-token": {
       // The own-account route's token refresher (src/githubtoken.ts): gh's
-      // token → <secrets>/github_token, 0600. The crontab entry runs this.
+      // token → <secrets>/github_token, 0600, and with --push the server's
+      // copy over ssh. The crontab entry runs this.
+      // `check` says whether that file signs in (the wizard asks a server's
+      // daemon container).
+      // The bin's front door routes the verb itself (the crontab runs it
+      // there); this is the same verb for the image, whose `qcr` comes in here.
       const { cmdGithubToken } = await import("./githubtoken.js");
-      process.exitCode = await cmdGithubToken(rest, {
-        secretsDir: () => {
-          try {
-            return loadConfig().github.secrets_dir;
-          } catch {
-            return locateSecrets({}).path;
-          }
-        },
-      });
+      process.exitCode = await cmdGithubToken(rest);
       return;
     }
     case "message": {
@@ -2241,21 +2403,16 @@ export async function main(rawArgv: string[]): Promise<void> {
       // A review's LiveEvent log as a transcript (src/livecli.ts). Usage
       // errors are its own exit code 2.
       const { runLive } = await import("./livecli.js");
-      const { liveContainersFromEnv } = await import("./reviewdetach.js");
+      const { liveContainersFromEnv, processAlive } = await import("./reviewdetach.js");
       const { stateHome } = await import("./install.js");
       process.exitCode = await runLive(rest, json, {
         home: join(stateHome(), "review", "detached"),
         liveContainers: () => liveContainersFromEnv(process.env),
+        now: Date.now,
         out: (l) => console.log(l),
         sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
-        alive: (pid) => {
-          try {
-            process.kill(pid, 0);
-            return true;
-          } catch {
-            return false;
-          }
-        },
+        // a run's pid, only while it is the process its launch started
+        alive: processAlive,
       });
       return;
     }
@@ -2303,7 +2460,12 @@ export async function main(rawArgv: string[]): Promise<void> {
       // Load a config home the way the daemon boots, print every error
       // (src/configcheck.ts); the VM updater runs it on the staged home.
       const { cmdConfig } = await import("./configcheck.js");
-      process.exitCode = cmdConfig(rest, json, { defaultHome: () => locateConfig().home });
+      process.exitCode = cmdConfig(rest, json, {
+        defaultConfig: () => {
+          const located = locateConfig();
+          return { home: located.home, file: located.path };
+        },
+      });
       return;
     }
     case "takeover":
@@ -2314,9 +2476,9 @@ export async function main(rawArgv: string[]): Promise<void> {
     }
     default:
       console.log(
-        "usage: qcr <version|model [use <provider[/model]>|reset]|config check [--config-home <dir>]|home|setup [validate [<profile>]|commit]|status|spend|today|why <n>|metrics [--pr <n>]|events|takeover <n>|debug-round <n>|release <n>|tui [pr|overseer]|drain <on [--hold]|off>|pause-pr <pr> [--reason <text>]|resume-pr <pr>|review-now <pr> [--security]|github-token sync [--gh <path>] [--secrets-dir <dir>]|message <pr> [--may-post] <text...>|archive <status [--plan]|run|restore <pr>|extract <pr> --to <dir>>|install <where|migrate>|" +
+        "usage: qcr <version|model [use <provider[/model]>|reset]|config check [--config-home <dir>]|home|setup [validate [<profile>]|commit]|status|spend|today|why <n>|metrics [--pr <n>]|events|takeover <n>|debug-round <n>|release <n>|tui [pr|overseer]|drain <on [--hold]|off>|pause-pr <pr> [--reason <text>]|resume-pr <pr>|review-now <pr> [--security]|github-token sync [--gh <path>] [--login <login>] [--push <ssh alias>] [--secrets-dir <dir>]|message <pr> [--may-post] <text...>|archive <status [--plan]|run|restore <pr>|extract <pr> --to <dir>>|install <where|migrate>|" +
           "companion <up|down|status|rebuild>|review [start|status|stop|branch|--uncommitted|--diff FILE|-|<PR number|URL>] [--repo OWNER/NAME] [--base REF] [--preview] [--key K] [--limit USD] [--model PROVIDER/MODEL] [--security] [--json]|live [RUN_ID|DIR] [--lens ID] [--round N] [--follow] [--json]|open [RUN_ID|DIR|FILE.jsonl|scan[:RUN]|pr N [--round R]] [--lens ID] [--write] [--print]|scan <preview|start|status|stop|findings|matches|match|suggestions|stage2 propose|stage2 start|threat-model propose|threat-model start|dismiss|units show|units propose|units adjust|units save|login|doctor|rebuild> [--model PROVIDER/MODEL]|memory reembed [--user <name>]|memory relayout [--plan|--apply]|backfill [--dry-run] [--limit <n>]|history <digest|pull>|outcomes [--days <n>] [--capture [--read-github]]|lessons [mine|shadow-report [--days <n>]|off|on|suppress <id>|unsuppress <id>]|checklist|compare <pr...>|" +
-          "regression [--set <path>] [--clone <path>] [--change <name>] [--limit <n>] [--out <path>]>",
+          "regression --set <path> [--clone <path>] [--change <name>] [--limit <n>] [--out <path>]>",
       );
       // A bare `qcr` (or an explicit help) is a usage request; anything else
       // here is an unknown command, which must not look like success.

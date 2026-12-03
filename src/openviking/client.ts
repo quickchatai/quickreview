@@ -534,6 +534,34 @@ export function keyFromFile(
 
 const DEFAULT_TIMEOUT_MS = 10_000;
 
+/** The longest delay a timer keeps: past 2³¹−1 ms Node fires it after 1 ms. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
+/**
+ * A request deadline `AbortSignal.timeout` accepts: a whole number of
+ * milliseconds from 0 to `MAX_TIMER_MS`. A value it would refuse never means
+ * "no deadline": NaN, ±Infinity or a non-number is `fallback`, a negative
+ * value is 0 (no time left), a fraction rounds up and a value past the timer
+ * limit is the limit.
+ */
+export function requestDeadlineMs(ms: unknown, fallback: number): number {
+  if (typeof ms !== "number" || !Number.isFinite(ms)) return fallback;
+  return Math.min(MAX_TIMER_MS, Math.max(0, Math.ceil(ms)));
+}
+
+/** The code of a successful envelope whose result is not the shape the
+ * operation reads. */
+const MALFORMED_RESULT = "MALFORMED_RESULT";
+
+/** One request's method, body and deadline, and the result shape it reads:
+ * `accept` returns null for a result it can read, else why not. */
+interface RequestInit {
+  method: string;
+  body?: unknown;
+  timeoutMs?: number;
+  accept?: (result: unknown) => string | null;
+}
+
 export class OpenVikingClient {
   private readonly baseUrl: string;
   private readonly key: () => string | null;
@@ -563,7 +591,7 @@ export class OpenVikingClient {
     this.user = opts.user ?? "reviewer";
     this.account = opts.account ?? "";
     this.peerId = opts.peerId ?? "";
-    this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.timeoutMs = requestDeadlineMs(opts.timeoutMs, DEFAULT_TIMEOUT_MS);
     this.fetchFn = opts.fetchFn ?? defaultFetch;
     this.log = opts.log ?? (() => {});
     this.onGap = opts.onGap;
@@ -631,11 +659,7 @@ export class OpenVikingClient {
    * the gap it is and returned `busy: true`. A hash-precondition 409 is never
    * retried: it is the refusal it says it is.
    */
-  async request<T>(
-    op: string,
-    path: string,
-    init: { method: string; body?: unknown; timeoutMs?: number },
-  ): Promise<OvOutcome<T>> {
+  async request<T>(op: string, path: string, init: RequestInit): Promise<OvOutcome<T>> {
     const started = this.clock();
     for (let retry = 0; ; retry += 1) {
       const { res, ms } = await this.attempt<T>(op, path, init);
@@ -675,7 +699,7 @@ export class OpenVikingClient {
   private async attempt<T>(
     op: string,
     path: string,
-    init: { method: string; body?: unknown; timeoutMs?: number },
+    init: RequestInit,
   ): Promise<{ res: OvOutcome<T>; ms: number }> {
     const key = this.key();
     if (!key) {
@@ -718,7 +742,7 @@ export class OpenVikingClient {
     let res: HttpResponse;
     let raw: string;
     try {
-      const signal = timeoutSignal(init.timeoutMs ?? this.timeoutMs);
+      const signal = timeoutSignal(requestDeadlineMs(init.timeoutMs, this.timeoutMs));
       res = await this.fetchFn(`${this.baseUrl}${path}`, {
         method: init.method,
         headers,
@@ -823,8 +847,26 @@ export class OpenVikingClient {
       return { res: outcome, ms };
     }
 
+    const result: unknown = body.result ?? body;
+    // A successful envelope whose result is not the shape this operation
+    // reads is a malformed answer: reported and observed as a failure, so no
+    // counter takes it for a healthy answer.
+    const malformed = init.accept ? init.accept(result) : null;
+    if (malformed !== null) {
+      const gap: OvGap = { op, status: res.status, code: MALFORMED_RESULT, message: malformed };
+      this.report(gap);
+      this.observe({
+        op,
+        outcome: "failed",
+        status: gap.status,
+        code: gap.code,
+        ms,
+        message: gap.message,
+      });
+      return { res: ovFailed(gap.status, gap.code, gap.message), ms };
+    }
     this.observe({ op, outcome: "ok", status: res.status, code: "", ms });
-    return { res: { ok: true, status: res.status, result: (body.result ?? body) as T }, ms };
+    return { res: { ok: true, status: res.status, result: result as T }, ms };
   }
 
   // ---- content ---------------------------------------------------------------
@@ -866,30 +908,27 @@ export class OpenVikingClient {
   /** L2 full content. Safe as a hash source ONLY because every file this
    * system writes was written by batch-write and so carries no `MEMORY_FIELDS`
    * footer for `content/read` to strip. */
-  async readContent(uri: string): Promise<OvOutcome<string>> {
-    const res = await this.request<unknown>(
-      "read",
-      `/api/v1/content/read?uri=${encodeURIComponent(uri)}`,
-      { method: "GET" },
-    );
-    if (!res.ok) return res;
+  readContent(uri: string): Promise<OvOutcome<string>> {
     // A successful envelope whose result is not text is a malformed answer,
     // not an empty file: an empty read would pass for a healthy empty entry.
-    if (typeof res.result !== "string") {
-      return ovFailed(res.status, "MALFORMED_RESULT", "content/read result is not a string");
-    }
-    return { ok: true, status: res.status, result: res.result };
+    return this.request<string>("read", `/api/v1/content/read?uri=${encodeURIComponent(uri)}`, {
+      method: "GET",
+      accept: (result) =>
+        typeof result === "string" ? null : "content/read result is not a string",
+    });
   }
 
   async ls(uri: string): Promise<OvOutcome<OvDirEntry[]>> {
-    const res = await this.request<unknown>("ls", `/api/v1/fs/ls?uri=${encodeURIComponent(uri)}`, {
-      method: "GET",
-    });
-    if (!res.ok) return res;
     // Likewise a non-array result is a malformed answer, not an empty directory.
-    if (!Array.isArray(res.result)) {
-      return ovFailed(res.status, "MALFORMED_RESULT", "fs/ls result is not a list");
-    }
+    const res = await this.request<unknown[]>(
+      "ls",
+      `/api/v1/fs/ls?uri=${encodeURIComponent(uri)}`,
+      {
+        method: "GET",
+        accept: (result) => (Array.isArray(result) ? null : "fs/ls result is not a list"),
+      },
+    );
+    if (!res.ok) return res;
     const rows: unknown[] = res.result;
     return {
       ok: true,
@@ -965,16 +1004,19 @@ export class OpenVikingClient {
     opts: ContextSearchOptions = {},
   ): Promise<OvOutcome<ContextSearchResult>> {
     const body = buildContextSearchBody(query, opts, (gap) => this.report(gap));
-    const res = await this.request<unknown>("search", "/api/v1/search/search", {
+    // A result with no `entries` list is an unreadable answer, never an
+    // empty search.
+    const res = await this.request<Record<string, unknown>>("search", "/api/v1/search/search", {
       method: "POST",
       body,
       ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+      accept: (result) =>
+        isRecord(result) && Array.isArray(result["entries"])
+          ? null
+          : "search/search result carries no entries list",
     });
     if (!res.ok) return res;
-    const result = (res.result && typeof res.result === "object" ? res.result : {}) as Record<
-      string,
-      unknown
-    >;
+    const result = res.result;
     const rawEntries = Array.isArray(result["entries"]) ? result["entries"] : [];
     return {
       ok: true,
@@ -1011,16 +1053,18 @@ export class OpenVikingClient {
    * rewrite stage on this route at all.
    */
   async find(query: string, opts: FindOptions): Promise<OvOutcome<FindResultHit[]>> {
-    const res = await this.request<unknown>("find", "/api/v1/search/find", {
+    // Likewise a result with no `memories` list is unreadable, never no hits.
+    const res = await this.request<Record<string, unknown>>("find", "/api/v1/search/find", {
       method: "POST",
       body: buildFindBody(query, opts),
       ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+      accept: (result) =>
+        isRecord(result) && Array.isArray(result["memories"])
+          ? null
+          : "search/find result carries no memories list",
     });
     if (!res.ok) return res;
-    const result = (res.result && typeof res.result === "object" ? res.result : {}) as Record<
-      string,
-      unknown
-    >;
+    const result = res.result;
     const memories = Array.isArray(result["memories"]) ? result["memories"] : [];
     return {
       ok: true,
@@ -1081,11 +1125,15 @@ export class OpenVikingClient {
 
 // ---- helpers ----------------------------------------------------------------
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 function str(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
 
-function strings(value: unknown): string[] {
+export function strings(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : [];
 }
 
@@ -1112,8 +1160,8 @@ export function errText(err: unknown): string {
   return String(err);
 }
 
-/** `AbortSignal.timeout` where the runtime has it; undefined otherwise. Tests
- * inject their own fetch and never see it. */
+/** `AbortSignal.timeout` where the runtime has it; undefined otherwise. `ms`
+ * is already a delay it accepts (`requestDeadlineMs`). */
 function timeoutSignal(ms: number): AbortSignal | undefined {
   try {
     return AbortSignal.timeout(ms);
@@ -1124,8 +1172,10 @@ function timeoutSignal(ms: number): AbortSignal | undefined {
 
 const defaultFetch: HttpFetch = (url, init) => fetch(url, init);
 
+/** The wait between busy retries. The timer keeps the process alive: a
+ * foreground CLI write whose only pending work is this wait would otherwise
+ * exit before its retry runs. The wait is bounded by the busy budget. */
 const defaultSleep = (ms: number): Promise<void> =>
   new Promise((resolve) => {
-    const t = setTimeout(resolve, ms);
-    t.unref?.();
+    setTimeout(resolve, ms);
   });

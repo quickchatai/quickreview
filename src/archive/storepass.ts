@@ -1,4 +1,4 @@
-// One STORE's archive writer (docs/archiving.md §5, §7.3): the
+// One STORE's archive writer: the
 // files that belong to no PR — the overseer's non-current transcripts
 // (`overseer.ts`) and pi's global session store (`piglobal.ts`) — go through
 // the SAME per-file protocol as a PR's (`gzfile.ts`), into one archive dir
@@ -34,9 +34,10 @@ import {
   placeArchive,
   placementOutcome,
   bytesHeld,
+  unlinkStopOf,
   type Packed,
 } from "./archivewrite.js";
-import { sameIdentity, writeTextAtomic, type FileIdentity } from "./fsutil.js";
+import { pathAbsent, sameIdentity, writeTextAtomic, type FileIdentity } from "./fsutil.js";
 import {
   identityOrNull,
   sweepPartials,
@@ -59,6 +60,7 @@ import {
   type Manifest,
   type ManifestEntry,
   type SettledRecord,
+  duplicateKey,
 } from "./manifest.js";
 import { SpanMeter } from "./prfiles.js";
 
@@ -85,8 +87,15 @@ export interface StorePassDeps {
    * archiver folds it into `max_sync_span_ms`). */
   meter?: SpanMeter;
   step?: StepFn;
-  /** Persist the cumulative count at the successful unlink, before later steps can fail. */
-  duplicateRemoved?: () => void;
+  /** The cumulative duplicate count, around each duplicate's unlink: `prepare`
+   * persists a receipt for the copy before the unlink, `finish` settles the
+   * receipt and the count together after it (`duplicatecounts.ts`), and a
+   * receipt a crash left between the two is settled by the archiver's
+   * recovery. */
+  duplicateCount?: {
+    prepare: (path: string, id: FileIdentity) => string;
+    finish: (key: string, removed: boolean) => void;
+  };
   /** With nothing to move, still open the manifest and stamp the removals a
    * crash left unstamped (`settleStore`) — the archiver asks once per start. */
   settle?: boolean;
@@ -121,9 +130,13 @@ export interface StorePassResult {
   /** Files deliberately kept live (the overseer's current one, pi files
    * younger than a day). */
   keptLive: number;
+  /** The walk for earlier removals left unstamped stopped before its end (a
+   * stop, or a restore waiting): the archiver asks the next pass with nothing
+   * to move to settle the manifest again. */
+  unsettled: boolean;
 }
 
-/** A store as the plan measures it (§13): what is there, and what a
+/** A store as the plan measures it: what is there, and what a
  * pass would move — `null` when that cannot be said (the overseer's birth
  * unknown, as in a CLI). Read-only: listings and lstats, nothing opened. */
 export type StoreTally =
@@ -152,6 +165,7 @@ export const emptyStoreResult = (
   duplicatesRemoved: 0,
   verifyFailures: 0,
   keptLive: 0,
+  unsettled: false,
 });
 
 /** Settle a pass's outcome from how it ended: `partial` when it stopped
@@ -174,13 +188,15 @@ export { archiveFileSize, unlinkStopOf, type Packed } from "./archivewrite.js";
 /** A pass with nothing to move: when `deps.settle` asks, the manifest is
  * opened and every entry whose source is gone stamped (a crash between the
  * last unlink and its stamp leaves one, and no later pass may come). Returns
- * the pass's result: `none`, or `held` when the manifest cannot be read. */
+ * the pass's result: `none` (`unsettled` when the walk stopped early), or
+ * `held` when the manifest cannot be read. */
 export async function settleStore(deps: StorePassDeps): Promise<StorePassResult> {
   if (!deps.settle) return emptyStoreResult("none");
   const writer = await StoreWriter.open(deps);
   if (!writer) return emptyStoreResult("held", "manifest_unreadable");
-  await writer.finish(new Set(), []);
-  return emptyStoreResult("none");
+  const res = emptyStoreResult("none");
+  res.unsettled = !(await writer.finish(new Set()));
+  return res;
 }
 
 /** A pending unlink: the live path and the identity hashed. */
@@ -319,8 +335,7 @@ export class StoreWriter {
   private absorb(entries: readonly ManifestEntry[]): void {
     indexEntries(this.index, entries);
     for (const e of entries) {
-      if (e.kind === "duplicate_removed")
-        this.duplicates.add(JSON.stringify([e.path, e.bytes, e.sha256]));
+      if (e.kind === "duplicate_removed") this.duplicates.add(duplicateKey(e));
       const a = placedArchive(e);
       if (a !== null) this.refs.add(a);
     }
@@ -527,55 +542,72 @@ export class StoreWriter {
     allowed: () => string | null,
   ): Promise<boolean> {
     if (!sameIdentity(id, await identityOrNull(path))) return false;
-    if (!this.duplicates.has(JSON.stringify([entry.path, entry.bytes, entry.sha256]))) {
+    if (!this.duplicates.has(duplicateKey(entry))) {
       await this.append({ ...entry, pass: this.passId, removed_at: this.deps.now().toISOString() });
       await this.deps.step?.("duplicate_recorded", { store: this.deps.subject, path });
     }
     if (allowed()) return false;
+    const count = this.deps.duplicateCount;
+    const key = count?.prepare(path, id);
     const r = await unlinkIfIdentity(path, identityFields(id));
+    if (count && key !== undefined) count.finish(key, r === "removed" || r === "gone");
     if (r === "removed") {
       this.result.duplicatesRemoved += 1;
-      this.deps.duplicateRemoved?.();
       await this.deps.step?.("duplicate_unlinked", { store: this.deps.subject, path });
     }
     return r === "removed";
   }
 
-  /** Stamp what left (and every earlier entry whose source is gone — a crash
-   * between an unlink and its stamp), append the duplicate removals, finish
-   * the pass. Only the shards that change are rewritten. */
-  async finish(
-    removed: ReadonlySet<string>,
-    duplicates: ReadonlyArray<Omit<DuplicateEntry, "pass" | "removed_at">>,
-  ): Promise<void> {
+  /**
+   * Stamp what left (and every earlier entry whose source is gone — nothing
+   * at all at its path, a crash between an unlink and its stamp), finish the
+   * pass (duplicates are recorded by `removeDuplicate`, before their unlink).
+   * Only the shards that change are rewritten. The walk for earlier removals stops at a stop or a restore
+   * waiting for the mutex (`unlinkStopOf`); what this pass removed is stamped
+   * all the same. Returns whether the walk went through every shard.
+   */
+  async finish(removed: ReadonlySet<string>): Promise<boolean> {
     const at = this.deps.now().toISOString();
     const gone = new Set(removed);
+    let walked = true;
     for (const s of this.shards) {
-      for (const e of s.m.entries)
-        if (
-          fileish(e) &&
-          e.source_removed_at === undefined &&
-          !gone.has(e.source) &&
-          (await identityOrNull(this.deps.liveOf(e.source))) === null
-        )
+      if (this.deps.signal.aborted || unlinkStopOf(this.deps.stopReason())) {
+        walked = false;
+        break;
+      }
+      const unseen = this.meter.measure(() =>
+        s.m.entries.filter(
+          (e): e is FileEntry =>
+            fileish(e) && e.source_removed_at === undefined && !gone.has(e.source),
+        ),
+      );
+      for (const e of unseen)
+        if (!gone.has(e.source) && (await pathAbsent(this.deps.liveOf(e.source))))
           gone.add(e.source);
       await yieldToLoop();
     }
-    await this.append(...duplicates.map((d) => ({ ...d, pass: this.passId, removed_at: at })));
     const unstamped = (e: ManifestEntry): boolean =>
       fileish(e) && e.source_removed_at === undefined && gone.has(e.source);
     for (let k = 0; k < this.shards.length; k++) {
       const s = this.shards[k]!;
-      const stamps = s.m.entries.some(unstamped);
-      const open =
-        this.touched.has(k) &&
-        s.m.passes.some((p) => p.id === this.passId && p.finished_at === undefined);
-      if (!stamps && !open) continue;
+      // One measured span per shard, a yield between: the search never
+      // grows with the store's history.
+      const due = this.meter.measure(
+        () =>
+          s.m.entries.some(unstamped) ||
+          (this.touched.has(k) &&
+            s.m.passes.some((p) => p.id === this.passId && p.finished_at === undefined)),
+      );
+      if (!due) {
+        await yieldToLoop();
+        continue;
+      }
       await this.rewrite(k, (next) => {
         for (const e of next.entries) if (unstamped(e)) (e as FileEntry).source_removed_at = at;
         const pass = next.passes.find((p) => p.id === this.passId);
         if (pass && pass.finished_at === undefined) pass.finished_at = at;
       });
     }
+    return walked;
   }
 }

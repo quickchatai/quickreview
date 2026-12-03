@@ -102,9 +102,16 @@ export function configHome(env: InstallEnv): string {
   return join(xdgBase(env.XDG_CONFIG_HOME, env, ".config"), "qcr", installName(env));
 }
 
+/** The state home `$QCR_STATE_HOME` names, as the locator reads it (set and
+ * absolute), else undefined: a relative value names none. A reader asking
+ * "did the person name a state home?" asks this, never the raw variable. */
+export function namedStateHome(env: InstallEnv): string | undefined {
+  return homeOverride(env.QCR_STATE_HOME);
+}
+
 /** `$XDG_STATE_HOME/qcr/<install>` — PC-only scan state, never shipped. */
 export function stateHome(env: InstallEnv): string {
-  const override = homeOverride(env.QCR_STATE_HOME);
+  const override = namedStateHome(env);
   if (override !== undefined) return override;
   return join(xdgBase(env.XDG_STATE_HOME, env, join(".local", "state")), "qcr", installName(env));
 }
@@ -404,9 +411,12 @@ export function loadOneShotConfig(opts: {
 }): OneShotConfig {
   const env = opts.env;
   const { path, file } = oneShotConfigFile({ root: opts.root, env });
-  const toml = path === null ? "" : readFileSync(file, "utf8");
+  let toml: string;
   let cfg: CoreConfig;
   try {
+    // A file that is there and cannot be read refuses the config as one that
+    // does not parse does.
+    toml = path === null ? "" : readFileSync(file, "utf8");
     cfg = parseCoreConfig(toml, opts.warn ? { warn: opts.warn } : {});
   } catch (err) {
     throw configErrorAt(file, err);

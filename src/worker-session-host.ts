@@ -48,6 +48,7 @@ import {
   type SessionHooks,
 } from "@quickchatai/pi-quickreview/src/types.js";
 import type { DebugRoundManager } from "./debuground.js";
+import type { TakeoverManager } from "./takeover.js";
 import type { WorktreeManager } from "./worktrees.js";
 import { WorkerLaunchError, type WorkerSupervisor } from "./workersupervisor.js";
 
@@ -67,6 +68,9 @@ export interface WorkerSessionHostOptions {
    * to its interactive pi, in a worker's place. Omitted: every round goes to a worker. */
   debugRounds?: Pick<DebugRoundManager, "claims" | "deliver"> &
     Partial<Pick<DebugRoundManager, "holds" | "release">>;
+  /** The operator's takeover: a lease whose interactive pi writes the PR's
+   * transcript, and which closing the PR must end before the session is gone. */
+  takeover?: Pick<TakeoverManager, "leaseOf" | "release">;
   ovSessions?: OvSessionLifecycle;
   /** Told at each birth whether the PR's raw-notes tier could be created, so the worker's
    * spec can leave the session memory-less when it could not (as the tmux birth did). */
@@ -93,6 +97,7 @@ export class WorkerSessionHost implements SessionHooks {
   private readonly store: StateStore;
   private readonly supervisor: WorkerSupervisor;
   private readonly debugRounds: WorkerSessionHostOptions["debugRounds"];
+  private readonly takeover: WorkerSessionHostOptions["takeover"];
   private readonly log: (msg: string) => void;
   private readonly now: () => Date;
   private readonly onRawTier: WorkerSessionHostOptions["onRawTier"];
@@ -103,6 +108,7 @@ export class WorkerSessionHost implements SessionHooks {
     this.store = opts.store;
     this.supervisor = opts.supervisor;
     this.debugRounds = opts.debugRounds;
+    this.takeover = opts.takeover;
     this.worktrees = opts.worktrees;
     this.log = opts.log ?? ((msg) => console.log(`[quickreviewd] worker-host: ${msg}`));
     this.onRawTier = opts.onRawTier;
@@ -128,21 +134,33 @@ export class WorkerSessionHost implements SessionHooks {
       const ended = await this.debugRounds?.release?.(pr, "the PR closed");
       return ended?.ok === true;
     };
+    // An operator takeover is the same: its pi has the transcript open for writing.
+    const takeoverHeld = (pr: number): boolean => this.takeover?.leaseOf(pr) === "takeover";
+    const endTakeover = async (pr: number): Promise<boolean> => {
+      if (!takeoverHeld(pr)) return true;
+      const ended = await this.takeover?.release(pr, "the PR closed");
+      return ended?.ok === true;
+    };
     return {
       liveSessions: async () => {
         const names = new Set(supervisor.workers().map((w) => w.session));
         for (const lease of store.hostLeases())
-          if (lease.kind === "debug") names.add(prSessionName(lease.pr));
+          if (lease.kind === "debug" || lease.kind === "takeover")
+            names.add(prSessionName(lease.pr));
         return [...names];
       },
-      provenGone: async (pr) => !supervisor.runs(prSessionName(pr)) && !debugHeld(pr),
+      provenGone: async (pr) =>
+        !supervisor.runs(prSessionName(pr)) && !debugHeld(pr) && !takeoverHeld(pr),
       killConfirmed: async (pr) => {
         const fenced = await supervisor.fence(prSessionName(pr));
-        return (await endDebug(pr)) && fenced;
+        const debugEnded = await endDebug(pr);
+        const takeoverEnded = await endTakeover(pr);
+        return debugEnded && takeoverEnded && fenced;
       },
       stop: async (pr) => {
         await supervisor.fence(prSessionName(pr));
         await endDebug(pr);
+        await endTakeover(pr);
       },
       reuseLive: async (pr) => (supervisor.runs(prSessionName(pr)) ? prSessionName(pr) : undefined),
       // Nothing runs between rounds: the session is born when its first worker is.
@@ -237,10 +255,13 @@ export class WorkerSessionHost implements SessionHooks {
     await this.lifecycle.awaitBeforeBirth(pr);
     // A round's replay reads the checkout its dispatch pinned: refreshing it
     // from the PR ref could land on a different commit than the order names.
+    // A wake is revived at the head the row holds — the head its message is
+    // about (a recheck is claimed only while the row holds its head) — so a
+    // pull ref that lags it is corrected rather than checked out.
     const worktree =
       keepWorktree && existsSync(this.lifecycle.worktreePathOf(pr))
         ? this.lifecycle.worktreePathOf(pr)
-        : await this.lifecycle.reviveWorktree(pr);
+        : await this.lifecycle.reviveWorktree(pr, this.store.getPr(pr)?.head_sha || undefined);
     if (this.lifecycle.prClosed(pr)) {
       throw new Error(`PR #${pr} is closed — refusing to start a worker for ${session}`);
     }
@@ -349,8 +370,8 @@ export class WorkerSessionHost implements SessionHooks {
    * SessionHooks: put a round's order in front of a worker again: the same
    * command, the same bytes, no round cancelled, no GitHub state touched. Cheap
    * recovery: a pending command gets its worker; a failed one is replayed under
-   * its own id; one a worker already has is a no-op, which is never reported as a
-   * redelivery. False when there is no command, its bytes no longer verify, or
+   * its own id; one a worker already has (running and started) is held and reports true;
+   * nothing is sent again. False when there is no command, its bytes no longer verify, or
    * its round has ended.
    */
   async redeliverRound(pr: number, roundNo: number): Promise<boolean> {
@@ -470,6 +491,11 @@ export class WorkerSessionHost implements SessionHooks {
     return "retried";
   }
 
+  /** True while the PR's round row exists and is still running. */
+  private roundRunning(pr: number, roundNo: number): boolean {
+    return this.store.roundsFor(pr).find((row) => row.round_no === roundNo)?.status === "running";
+  }
+
   /** The merits lifecycle first, then the atomic hand-back to `pending`. A
    * settlement that won during the fence is success, never grounds for a replay. */
   private prepareReplay(command: SessionCommandRow): SessionCommandRetryResult | undefined {
@@ -477,8 +503,7 @@ export class WorkerSessionHost implements SessionHooks {
     if (command.kind === "round" && command.round_no !== null) {
       if (existsSync(join(this.root, "verdict", `pr-${command.pr}-round-${command.round_no}.json`)))
         return "round_finished";
-      const round = store.roundsFor(command.pr).find((row) => row.round_no === command.round_no);
-      if (!round || round.status !== "running") return "round_finished";
+      if (!this.roundRunning(command.pr, command.round_no)) return "round_finished";
     }
     if (this.supervisor.replay(command.id, command.attempt)) return undefined;
     const current = store.getSessionCommand(command.id);
@@ -490,8 +515,7 @@ export class WorkerSessionHost implements SessionHooks {
     )
       return "accepted_race";
     if (command.kind === "round" && command.round_no !== null) {
-      const round = store.roundsFor(command.pr).find((row) => row.round_no === command.round_no);
-      if (!round || round.status !== "running") return "round_finished";
+      if (!this.roundRunning(command.pr, command.round_no)) return "round_finished";
     }
     return "retry_failed";
   }
@@ -541,12 +565,18 @@ export class WorkerSessionHost implements SessionHooks {
   /** The operator's restart-session, after the kill: rotate the PR's JSONLs aside
    * so the next worker births a fresh session (a worker resumes the newest JSONL,
    * where a killed tmux pi was simply born again). Refused while a worker of the
-   * session runs; returns the undo. The review ledger is not touched: the next
+   * session runs, or while a takeover or debug lease holds it; returns the undo. The review ledger is not touched: the next
    * round order re-hands it (packages/pi-plugin/src/ledgercarry.ts). */
   rotateSession(pr: number): () => void {
     const session = prSessionName(pr);
     if (this.supervisor.runs(session))
       throw new Error(`session ${session} has a worker; not rotating its JSONL beside it`);
+    // A takeover or debug pane appends to the JSONL with no worker beside it.
+    const lease = this.store.hostLease(pr);
+    if (lease)
+      throw new Error(
+        `session ${session} is under a ${lease.kind} lease; not rotating its JSONL beside its pane`,
+      );
     const stamp = this.now()
       .toISOString()
       .replace(/[-:]/g, "")

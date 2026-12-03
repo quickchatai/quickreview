@@ -5,6 +5,8 @@ import { CONTROL_TEXT_MAX } from "../src/commands.js";
 import { displayWidth, stripAnsi } from "../src/tui/paint.js";
 import {
   newViewerInput,
+  releaseViewerInput,
+  restoreDraft,
   viewerInputKey,
   viewerInputRow,
   type ViewerInput,
@@ -75,8 +77,80 @@ describe("viewerInputKey", () => {
     expect(r.state.text).toHaveLength(CONTROL_TEXT_MAX);
   });
 
+  // What the operator sees as one character can be several code points: a
+  // skin-tone modifier, a flag's two regional indicators, a ZWJ family, a
+  // letter and its combining mark. Backspace takes the whole of it.
+  // MUTATION: drop one code point on Backspace (`[...text].slice(0, -1)`)
+  // in src/tui/viewerinput.ts — a modifier or half a flag is left, and this fails.
+  it("Backspace deletes the last character as the operator sees it, a grapheme cluster", () => {
+    for (const [cluster, name] of [
+      ["👍🏽", "skin tone"],
+      ["🇵🇱", "flag"],
+      ["👨‍👩‍👧", "ZWJ family"],
+      ["é", "combining mark"],
+      ["𝔸", "supplementary"],
+    ] as const) {
+      const r = press({ ...newViewerInput(), text: `ok ${cluster}` }, true, "\x7f");
+      expect(r.state.text, name).toBe("ok ");
+      expect(press({ ...newViewerInput(), text: `ok ${cluster}` }, true, "\b").state.text).toBe(
+        "ok ",
+      );
+    }
+    expect(press({ ...newViewerInput(), text: "" }, true, "\x7f").state.text).toBe("");
+  });
+
   it("control bytes in a paste never reach the draft", () => {
     expect(press(newViewerInput(), true, "a\x07b\x00c").state.text).toBe("abc");
+  });
+
+  // 5ba9871285d4: the text test compared the chunk's FIRST character, so a
+  // paste that opened with a tab or a newline was dropped whole.
+  it("a paste that opens with a tab, a newline or a control byte keeps its text", () => {
+    expect(press(newViewerInput(), true, "\tindented line").state.text).toBe("  indented line");
+    expect(press({ ...newViewerInput(), text: "a" }, true, "\nnext line").state.text).toBe(
+      "a next line",
+    );
+    expect(press(newViewerInput(), true, "\x00abc").state.text).toBe("abc");
+    // A lone control key is still not text: it is left to the viewer.
+    for (const k of ["\t", "\x00", "\r\n"])
+      expect(viewerInputKey(newViewerInput(), k, true).handled, JSON.stringify(k)).toBe(false);
+  });
+
+  // 91fde824518a: the prompt is answered for the round it was asked about,
+  // and only while that round still runs.
+  it("a yes to the abort prompt aborts nothing once its round ended or was replaced", () => {
+    const asked = viewerInputKey(newViewerInput(), "\x03", true, "worker:1").state;
+    expect(viewerInputKey(asked, "y", true, "worker:1").effect).toEqual({ t: "abort" });
+    for (const [running, round] of [
+      [true, "worker:2"],
+      [false, undefined],
+    ] as const) {
+      const r = viewerInputKey(asked, "y", running, round);
+      expect(r.effect, String(round)).toMatchObject({ t: "notice" });
+      expect(r.state.confirmAbort).toBe(false);
+    }
+  });
+
+  it("releasing the keyboard drops a pending abort prompt and keeps the draft and toggle", () => {
+    const asked = viewerInputKey(
+      { ...newViewerInput(), text: "half a thought", mayPost: true },
+      "\x03",
+      true,
+      "worker:1",
+    ).state;
+    expect(asked.confirmAbort).toBe(true);
+    const released = releaseViewerInput(asked);
+    expect(released).toMatchObject({ text: "half a thought", mayPost: true, confirmAbort: false });
+    expect(viewerInputKey(released, "y", true, "worker:1").effect).toEqual({ t: "none" });
+  });
+
+  // 7cc4fcc003e8: a send the daemon definitively refused is not lost.
+  it("a refused send's text comes back, but never over a draft typed since", () => {
+    const sent = press({ ...newViewerInput(), text: "look again" }, true, "\r").state;
+    expect(sent.text).toBe("");
+    expect(restoreDraft(sent, "look again").text).toBe("look again");
+    const retyped = { ...sent, text: "something new" };
+    expect(restoreDraft(retyped, "look again").text).toBe("something new");
   });
 });
 
@@ -112,6 +186,24 @@ describe("viewerInputRow", () => {
     expect(stripAnsi(viewerInputRow(view({ confirmAbort: true }), 80))).toContain(
       "abort the running round of #7? y = abort",
     );
+  });
+
+  // d7890063792c: too narrow for the toggle, the line used to drop it — so
+  // posting could be on for the next message with nothing on screen saying so.
+  it("posting switched on is shown at every width, the narrow line included", () => {
+    for (const running of [false, true])
+      for (const width of [9, 12, 20, 27, 29]) {
+        const row = stripAnsi(
+          viewerInputRow(view({ mayPost: true, running, text: `${"a".repeat(80)}END` }), width),
+        );
+        expect(row, `${width}`).toContain("post: ON");
+        expect(displayWidth(row), `${width}`).toBeLessThanOrEqual(width);
+        if (width >= 20) expect(row, `${width}`).toContain("END▌");
+      }
+    for (const width of [1, 4, 8])
+      expect(stripAnsi(viewerInputRow(view({ mayPost: true }), width))).toMatch(/^p/);
+    // Off is the safe state: the narrow line keeps its room for the draft.
+    expect(stripAnsi(viewerInputRow(view({ text: "END" }), 20))).toContain("END▌");
   });
 
   it("fits the abort prompt and the unfocused hint to the width", () => {

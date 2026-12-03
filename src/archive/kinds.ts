@@ -1,9 +1,8 @@
-// The event kinds the archiver may move out of the live `events` table
-// (docs/archiving.md §9.1): a closed set of the eight reader-less,
-// high-volume kinds. Every other kind stays live — the fact kinds the outcome
-// capture, the learner and the per-PR gates re-read (`pr_closed`,
-// `verdict_applied`, `head_push`, `anomaly`, …), the register kinds whose
-// newest row is read, and `comment_sweep`.
+// The event kinds the archiver may move out of the live `events` table: a
+// closed set of the eight reader-less, high-volume kinds. Every other kind
+// stays live — the fact kinds the outcome capture, the learner and the per-PR
+// gates re-read (`pr_closed`, `verdict_applied`, `head_push`, `anomaly`, …),
+// the register kinds whose newest row is read, and `comment_sweep`.
 //
 // The plan counts these rows for the backlog; in mode `on` the DB mover
 // (dbmove.ts) moves them into the month's archive database. The fence

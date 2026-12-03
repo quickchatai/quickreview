@@ -805,9 +805,11 @@ describe("anchors: fixes from the offline replay", () => {
   it("a changed file that was not read leaves every kind unknown, never silent", async () => {
     const w = world([save], {}, { readHead: async () => null });
     const out = await run({ action: "anchors" }, w);
-    for (const k of ANCHOR_KINDS.filter((k) => k !== "persisted-shape"))
-      expect(out, k).toContain(`[${k}] unknown: src/save.ts: not read`);
-    expect(out).not.toMatch(/no anchor: [^\n]*(?:moved-call|cowrite-gap|new-writer|call-to-cache)/);
+    // persisted-shape reads the head too: an unread head is unknown, not silent.
+    for (const k of ANCHOR_KINDS) expect(out, k).toContain(`[${k}] unknown: src/save.ts: not read`);
+    expect(out).not.toMatch(
+      /no anchor: [^\n]*(?:moved-call|cowrite-gap|new-writer|call-to-cache|persisted-shape)/,
+    );
   });
 
   // MUTATIONS, each fails this: drop the added-exit loop from exitGaps (the
@@ -1044,6 +1046,30 @@ describe("anchors: fixes from the offline replay", () => {
     expect(out).toHaveLength(2);
     expect(out[0]).toContain("`getSize(…)` replaced by a read of `cachedSize`");
     expect(out[1]).toContain("`lv_text_get_size(…)` replaced by a read of `text_size`");
+  });
+
+  it("call-to-cache ignores a commented-out call and a commented-out read", async () => {
+    const f = {
+      path: "src/label.ts",
+      base: src(
+        "function width(label: Label) {",
+        "  // const size = getSize(label.text);",
+        "  const size = measure(label);",
+        "  return size.x;",
+        "}",
+      ),
+      head: src(
+        "function width(label: Label) {",
+        "  // const size = label.cachedSize;",
+        "  const size = measure(label);",
+        "  return size.x;",
+        "}",
+      ),
+    };
+    const tree = { "src/cache.ts": src("function refresh(l) {", "  l.cachedSize = 1;", "}") };
+    expect(
+      (await anchors(world([f], tree))).filter((l) => l.startsWith("[call-to-cache]")),
+    ).toEqual([]);
   });
 
   // MUTATIONS, each fails this: drop the nothing-stripped check (`Connect`
@@ -2216,6 +2242,43 @@ describe("writer-companion: what counts as a write and a partner", () => {
   });
 });
 
+describe("writer-companion: peer-cache key", () => {
+  const tree = {
+    "app/ext.js": src(
+      ...[0, 1, 2].flatMap((i) => [
+        `function add${i}(a, db) {`,
+        "  db.connect();",
+        "  a.Store.Sub = db;",
+        "}",
+      ]),
+    ),
+  };
+  const fresh = (...added: string[]) =>
+    world(
+      [
+        {
+          path: "app/handler.js",
+          base: src("function serve(h, db) {", "}"),
+          head: src("function serve(h, db) {", ...added.map((a) => `  ${a}`), "}"),
+        },
+      ],
+      tree,
+    );
+  // MUTATION: key the peer cache by `sub ?? ""` again — a direct write of the
+  // field and a write whose member is unknown share one entry, so which of
+  // them is anchored depends on the order of the lines; this fails.
+  it("a write of unknown member and a direct write do not share peers, in either order", async () => {
+    const direct = "h.Store = db;";
+    const unknown = "h.Store.set('k', db);";
+    const mine = async (...lines: string[]): Promise<string[]> =>
+      only("writer-companion", await anchors(fresh(...lines)));
+    expect(await mine(unknown)).toEqual([expect.stringContaining("app/handler.js:2 ")]);
+    expect(await mine(direct)).toEqual([]);
+    expect(await mine(direct, unknown)).toEqual([expect.stringContaining("app/handler.js:3 ")]);
+    expect(await mine(unknown, direct)).toEqual([expect.stringContaining("app/handler.js:2 ")]);
+  });
+});
+
 describe("writer-companion: same object, same member", () => {
   // MUTATION: drop the same-object check from companionsAt — the sibling
   // field `message`, set beside every old `code` write, is named as the new
@@ -2975,6 +3038,21 @@ describe("persisted-shape: protobuf fields by message, reservations by number", 
       src("message A {", "  reserved 1;", "}", "message B {", "  int64 b = 1;", "}"),
     );
     expect(reused).toEqual([]);
+  });
+
+  // MUTATION: read the scope header from the brace's own line only again —
+  // both sides fold to file level and the removal pairs with the other
+  // message's addition (no anchor); this fails.
+  it("a message whose opening brace is on the next line keeps its identity", async () => {
+    const out = await protoAnchors(
+      src("message A", "{", "  string legacy = 1;", "  string id = 2;", "}", "message B", "{", "}"),
+      src("message A", "{", "  string id = 2;", "}", "message B", "{", "  string legacy = 1;", "}"),
+    );
+    expect(out).toContainEqual(
+      expect.stringContaining(
+        "protobuf field `string legacy` = 1 removed and its number not reserved",
+      ),
+    );
   });
 
   it("a reservation in another message does not cover a removal", async () => {

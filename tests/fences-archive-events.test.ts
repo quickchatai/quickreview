@@ -1,5 +1,5 @@
 // The archivable event kinds are a closed set pinned against every events
-// read site in src/ (docs/archiving.md §9.1, invariant 7).
+// read site in src/.
 //
 // The archiver moves `ARCHIVE_EVENT_KINDS` rows older than
 // `events_after_days` out of the live `events` table. A kind some code reads
@@ -59,9 +59,9 @@ const ALL_KINDS_READERS = new Set([
   "src/archive/plan.ts:computePlan",
 ]);
 
-/** The readers docs/archiving.md §9.1 names: each must exist, so a rename
+/** The kind readers this fence names: each must exist, so a rename
  * cannot quietly take one out of the fence's view. */
-const SPEC_READERS = [
+const NAMED_READERS = [
   "lastEventAt",
   "lastEventPayload",
   "prEvents",
@@ -420,7 +420,7 @@ function mutated(rel: string, edit: (text: string) => string): Array<[string, st
 }
 
 describe("the archivable kinds are a closed set outside every events read site", () => {
-  it("the set is exactly the eight reader-less kinds of §9.1", () => {
+  it("the set is exactly the eight reader-less kinds", () => {
     expect([...ARCHIVE_EVENT_KINDS].sort()).toEqual(
       [
         "base_advanced",
@@ -465,8 +465,8 @@ describe("the archivable kinds are a closed set outside every events read site",
         "lastEventPayload",
         "prEvents",
       ]);
-      // Every reader §9.1 names exists (a rename cannot slip out of view).
-      for (const m of SPEC_READERS) expect(s.methods, m).toContain(m);
+      // Every named reader exists (a rename cannot slip out of view).
+      for (const m of NAMED_READERS) expect(s.methods, m).toContain(m);
       // And every acknowledged all-kinds reader is still one.
       const all = new Set(s.sites.filter((x) => x.allKinds).map((x) => x.fn));
       expect([...all].sort()).toEqual([...ALL_KINDS_READERS].sort());
@@ -639,7 +639,7 @@ describe("the archivable kinds are a closed set outside every events read site",
 
 describe("the archive's own fences", () => {
   it(
-    "nothing in src/ runs VACUUM (§9.6) — deleted pages go to the freelist",
+    "nothing in src/ runs VACUUM — deleted pages go to the freelist",
     { timeout: HEAVY_TIMEOUT_MS },
     () => {
       const hits: string[] = [];
@@ -656,7 +656,7 @@ describe("the archive's own fences", () => {
     },
   );
 
-  it("no module outside src/archive/ reaches the archive databases or their primitives (§10)", () => {
+  it("no module outside src/archive/ reaches the archive databases or their primitives", () => {
     const offenders = REAL.filter(
       ([p, text]) =>
         !relative(SRC, p).startsWith("archive/") &&

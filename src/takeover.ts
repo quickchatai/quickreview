@@ -46,6 +46,8 @@ import type { HostLeaseKind, HostLeaseRow, StateStore } from "./state.js";
 import { type Tmux } from "./tmux.js";
 import {
   WorkerLeases,
+  panePendingLease,
+  recordPaneProcess,
   judgeLease,
   leaseStillRuns,
   killLease,
@@ -152,6 +154,36 @@ export interface SweepReport {
   released: number[];
   /** Leases whose pi was still alive after the kill: they stand, `ending`. */
   stuck: number[];
+}
+
+/** A host lease's last sign of life: the newest of its own touch, the pane's activity and
+ * the given files' mtimes, never later than now (a clock skewed ahead must not keep a
+ * lease for ever). The lease's touch is moved up to it. Shared by the takeover and the
+ * debug-round managers. */
+export async function leaseLastActivity(a: {
+  store: Pick<StateStore, "touchHostLease">;
+  tmux: Pick<Tmux, "lastActivityMs">;
+  row: HostLeaseRow;
+  session: string;
+  files: readonly (string | undefined)[];
+  now: number;
+  iso: (ms: number) => string;
+}): Promise<number> {
+  let last = Date.parse(a.row.touched_at);
+  const seen = [await a.tmux.lastActivityMs(a.session).catch(() => undefined)];
+  for (const file of a.files) {
+    if (!file) continue;
+    try {
+      seen.push(statSync(file).mtimeMs);
+    } catch {
+      /* the file is not there to read */
+    }
+  }
+  for (const t of seen) if (t !== undefined && t > last) last = t;
+  last = Math.min(last, a.now);
+  if (last > Date.parse(a.row.touched_at))
+    a.store.touchHostLease(a.row.pr, a.row.token, a.iso(last));
+  return last;
 }
 
 export class TakeoverManager {
@@ -267,7 +299,8 @@ export class TakeoverManager {
     try {
       this.files.set(pr, plan.session_file);
       this.leases.create(this.processLease(token, commandId, pr, session));
-      this.deps.capabilities.mint(commandId);
+      // The pane runs pi itself: no worker ever says hello for this command.
+      this.deps.capabilities.mint(commandId, { worker: false });
       const launch = this.deps.launchFiles.create(commandId);
       specFile = this.writeSpec(pr, session, plan, commandId);
       const node = this.deps.nodeBin ?? process.execPath;
@@ -278,12 +311,7 @@ export class TakeoverManager {
       );
       const pid = await this.deps.tmux.panePid(session);
       if (pid === undefined) throw new Error("the takeover pi did not start (no tmux pane)");
-      const identity = this.proc.identity(pid);
-      this.leases.update(session, token, {
-        pid,
-        pgid: identity?.pgid ?? pid,
-        start_time: identity?.start ?? null,
-      });
+      recordPaneProcess(this.leases, this.proc, session, token, pid);
     } catch (e) {
       // Nothing of this grant stays: the pi (if it began) is stopped and confirmed gone
       // before the row goes, so a half-started takeover never blocks a worker for ever
@@ -308,26 +336,19 @@ export class TakeoverManager {
   }
 
   private processLease(token: string, commandId: string, pr: number, session: string): WorkerLease {
-    return {
-      v: 1,
-      owner_token: token,
-      command_id: commandId,
+    return panePendingLease(this.proc, {
+      token,
+      commandId,
       session,
       pr,
       generation: 1,
-      pid: null,
-      pgid: null,
-      start_time: null,
-      boot_id: this.proc.bootId(),
       command: `takeoverpi --pr ${pr}`,
-      created_at: this.iso(),
-    };
+      createdAt: this.iso(),
+    });
   }
 
   private writeSpec(pr: number, session: string, plan: TakeoverPlan, commandId: string): string {
     const dir = join(this.deps.runDir, "takeover");
-    // The pane's pi runs as the tool uid and reaches its agent dir through here.
-    ensurePrivateDir(dir, { searchable: toolUidSplit() });
     const spec: TakeoverSpec = {
       v: 1,
       ...plan,
@@ -342,10 +363,7 @@ export class TakeoverManager {
       idle_ms: this.idleMs,
       tools: TAKEOVER_TOOLS,
     };
-    const file = join(dir, `${session}.${randomBytes(6).toString("hex")}.spec.json`);
-    mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(file, `${JSON.stringify(spec)}\n`, { mode: 0o600 });
-    return file;
+    return writePrivateSpec(dir, session, spec);
   }
 
   // ---- release ---------------------------------------------------------------
@@ -428,7 +446,11 @@ export class TakeoverManager {
       if (row.state === "ending") why = row.ending_why ?? "ending";
       else {
         const names = await tmux.listSessionsKnown();
-        if (names === null) continue; // could not ask: nothing is decided on a failed look
+        if (names === null) {
+          // could not ask: nothing is decided on a failed look, but say so
+          this.log(`takeover: #${row.pr} sweep skipped: tmux could not be asked`);
+          continue;
+        }
         if (!names.includes(takeoverSession(row.pr))) why = "the takeover pi exited";
         else {
           const last = await this.lastActivity(row);
@@ -437,31 +459,36 @@ export class TakeoverManager {
         }
       }
       if (why === null) continue;
-      store.endHostLease(row.pr, row.token, this.iso(), why);
-      if (await this.finish(store.hostLease(row.pr) ?? row, why)) report.released.push(row.pr);
+      // The decision is this row's, made on a list read before the awaits above: a
+      // lease ended, freed and granted anew meanwhile (a takeover or a debug round) is
+      // another one, and is left alone.
+      const ended = this.endObserved(row, why);
+      if (ended === undefined) continue;
+      if (await this.finish(ended, why)) report.released.push(row.pr);
       else report.stuck.push(row.pr);
     }
     return report;
   }
 
+  /** End the lease `row` names, by its token: the row as it now stands, or undefined
+   * when that lease is no longer the PR's. */
+  private endObserved(row: HostLeaseRow, why: string): HostLeaseRow | undefined {
+    const { store } = this.deps;
+    if (!store.endHostLease(row.pr, row.token, this.iso(), why)) return undefined;
+    const ended = store.hostLease(row.pr);
+    return ended?.token === row.token ? ended : undefined;
+  }
+
   private async lastActivity(row: HostLeaseRow): Promise<number> {
-    let last = Date.parse(row.touched_at);
-    const session = takeoverSession(row.pr);
-    const seen = [await this.deps.tmux.lastActivityMs(session).catch(() => undefined)];
-    const file = this.files.get(row.pr);
-    if (file) {
-      try {
-        seen.push(statSync(file).mtimeMs);
-      } catch {
-        /* the file is not there to read */
-      }
-    }
-    for (const t of seen) if (t !== undefined && t > last) last = t;
-    // At most now: a clock skewed ahead must not keep a lease for ever.
-    last = Math.min(last, this.now());
-    if (last > Date.parse(row.touched_at))
-      this.deps.store.touchHostLease(row.pr, row.token, this.iso(last));
-    return last;
+    return leaseLastActivity({
+      store: this.deps.store,
+      tmux: this.deps.tmux,
+      row,
+      session: takeoverSession(row.pr),
+      files: [this.files.get(row.pr)],
+      now: this.now(),
+      iso: (ms) => this.iso(ms),
+    });
   }
 
   /** The daemon's boot: no takeover of a previous daemon is wanted (its capability
@@ -470,8 +497,8 @@ export class TakeoverManager {
     const report: SweepReport = { released: [], stuck: [] };
     for (const row of this.deps.store.hostLeases()) {
       if (row.kind !== "takeover") continue;
-      this.deps.store.endHostLease(row.pr, row.token, this.iso(), "the daemon restarted");
-      const current = this.deps.store.hostLease(row.pr) ?? row;
+      const current = this.endObserved(row, "the daemon restarted");
+      if (current === undefined) continue;
       if (await this.finish(current, "the daemon restarted")) report.released.push(row.pr);
       else report.stuck.push(row.pr);
     }
@@ -577,6 +604,17 @@ export function composeHostGates(
     }
     return null;
   };
+}
+
+/** Publish a pane's spec file: a private dir, a 0600 file with a random suffix.
+ * Shared by the takeover and the debug round (src/debuground.ts). */
+export function writePrivateSpec(dir: string, session: string, spec: unknown): string {
+  // The pane's pi runs as the tool uid and reaches its agent dir through here.
+  ensurePrivateDir(dir, { searchable: toolUidSplit() });
+  const file = join(dir, `${session}.${randomBytes(6).toString("hex")}.spec.json`);
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, `${JSON.stringify(spec)}\n`, { mode: 0o600 });
+  return file;
 }
 
 function refuse(reason: string): TakeoverResult {

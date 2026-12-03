@@ -19,6 +19,10 @@ export interface RepoReader {
   lines(rel: string): number | null;
   /** The checked-out commit, or null when it cannot be read. */
   head(): string | null;
+  /** Whether every one of `paths` holds, in the checkout, exactly the bytes
+   * of its blob at HEAD — false for an edited, missing or untracked file;
+   * null when git cannot tell. Optional: absent ⇒ unknown. */
+  matchesHead?(paths: readonly string[]): boolean | null;
   /** Commits touching each file over the recent history — the survey's
    * "most-changed" sample. Optional and total: absent or null when
    * the history cannot be read, which only empties that one reason. */

@@ -495,6 +495,12 @@ one that says whether the reviewer got better rather than merely noisier.
 Everything is resumable: `prefetch` reuses a verified store, `review --resume`
 skips cases already `ok`.
 
+`eval` writes its judge line to the run's `judge.txt` and, with that
+variant's warnings, beside each variant's metrics
+(`results/<variant>/judge.txt`): after an `eval --variants` the report names
+the judge of every variant that eval left out. The report shows a variant's
+scores only when its eval scored exactly the cases reported (`--only`).
+
 ## The safety model
 
 Every container runs with `--read-only` root, `--cap-drop ALL`,
@@ -773,7 +779,7 @@ bench/aacr/arm.sh --prefix opencode --arm opencode --cases fresh10 --eval 3   # 
 | `codex exec review "/review <base>...<head> (<fragment>)"` — codex's built-in review                                                   | `opencode run --pure --auto --format json --command review "<base>...<head> (<fragment>)"` — OpenCode's **built-in** `review` command template, byte for byte, re-declared in the config with `subtask: false` (below)                                                       |
 | `INLINE_FINDINGS_PROMPT_FRAGMENT`: call `report` once per finding with file / start_line / end_line / severity / summary / description | the same fragment word for word, naming the tool `findings_report` (OpenCode prefixes MCP tools with the server's name)                                                                                                                                                      |
 | `mcp_codex_finding_server.py` via `[mcp_servers.findings]`                                                                             | the SAME script from the pinned harness, run by the harness's venv, as OpenCode's local MCP server `findings`                                                                                                                                                                |
-| `--sandbox workspace-write` (no network)                                                                                               | `--auto` (every permission not denied is approved); `webfetch`, `websearch` and directories outside the tree denied                                                                                                                                                          |
+| `--sandbox workspace-write` (no network)                                                                                               | `--auto` (every permission not denied is approved); `webfetch`, `websearch` and directories outside the tree denied; the shell's HTTP(S) sent to a dead proxy (the loopback, and natively the ChatGPT backend, exempt)                                                       |
 | process timeout 30 × 60 + 60 s                                                                                                         | the same (`--timeout-min`, default 30)                                                                                                                                                                                                                                       |
 | `save_result`: MCP partial vs JSON parsed from the final text, the larger wins, a tie goes to MCP; raw text scores nothing             | the same, the "final text" being the session's last answer                                                                                                                                                                                                                   |
 | result file `{reviewer: "codex", review_output, token_usage, …}`                                                                       | the same payload with `reviewer: "opencode"`, **plus** `review.comments` — the same notes (summary + "\n" + description), paths and line ranges in the OCR reader's shape, because `eval` scores every arm with the harness's OCR reader and the defect judge reads that key |
@@ -827,7 +833,8 @@ package/bin/opencode`, set both (or pass `QCR_BENCH_OPENCODE_VERSION` and
   command are not stable contracts.
 - **Per case**: `cases/<id>/` holds `opencode-argv.json`, `opencode-config.json`,
   `opencode-events.jsonl` (the event stream), `opencode-result.txt` (the
-  session's final text), `opencode.log`, `case-summary.json` (status, comment
+  session's final text) and `review.md` (the same text, the review body the
+  defect judge reads), `opencode.log`, `case-summary.json` (status, comment
   source, MCP vs text counts, the bridge's tokens, the parent session's tool
   calls); `bridge.jsonl` one row per model call, including the effort OpenCode
   asked for.

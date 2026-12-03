@@ -10,7 +10,7 @@ import {
   legacyBlockHash as blockHash,
   parseLegacyMemory as parseMemory,
 } from "../src/memory/legacy-file.js";
-import type { MemoryEntry, MemoryStore } from "../src/memory/store.js";
+import { refOf, type MemoryEntry, type MemoryStore } from "../src/memory/store.js";
 import { WayfinderIssueSink } from "../src/tui/issuesink.js";
 import type { MemoryHealth } from "../src/tui/memory.js";
 import {
@@ -21,8 +21,10 @@ import {
   memoryRows,
   pinnedBudget,
   pinnedOverrun,
+  setTimelineFilter,
 } from "../src/tui/memtab.js";
 import { displayWidth, stripAnsi } from "../src/tui/paint.js";
+import { CompanionSidebar } from "../src/tui/sidebar.js";
 import { FakeMemory, SAMPLE, learningRig, settle, type Rig } from "./helpers/tui-rig.js";
 
 const screenOf = (rig: Rig, cols = 110, rows = 30): string =>
@@ -222,6 +224,27 @@ describe("management verbs", () => {
     expect(rig.mem.applied[0]).toMatchObject({ op: "retire" });
   });
 
+  // A key the companion column takes is another key: a retire must not wait,
+  // armed, for the operator to come back and type `x` for something else.
+  it("handing the keyboard to the companion disarms a pending retire", async () => {
+    const rig = await loaded();
+    rig.app.sidebar = new CompanionSidebar(
+      { container_name: "c", session: "s" },
+      () => Promise.resolve({ ok: true, stdout: "", stderr: "", code: 0 }),
+      { available: () => true },
+    );
+    key(rig, { kind: "char", ch: "x" });
+    expect(rig.learning.memory.confirmRetire).toBeDefined();
+    rig.app.pressKey("/");
+    expect(rig.app.sidebar.focused).toBe(true);
+    expect(rig.learning.memory.confirmRetire).toBeUndefined();
+    rig.app.pressKey("\x11"); // Ctrl-q: back on the tab
+    key(rig, { kind: "char", ch: "x" });
+    await settle();
+    expect(rig.mem.applied).toHaveLength(0); // armed again, not retired
+    rig.app.sidebar.stop();
+  });
+
   it("any other key disarms a pending retire", async () => {
     const rig = await loaded();
     key(rig, { kind: "char", ch: "x" });
@@ -356,6 +379,19 @@ describe("management verbs", () => {
     );
   });
 
+  it("a defect flag row is one display row even when the entry text spans lines (097f876ae63c)", async () => {
+    const mem = new FakeMemory(
+      `<!-- 2026-08-21 10:00:00 [cc] -->\n#bug first line\nsecond\tline\x07 tail\n\n${SAMPLE}`,
+    );
+    const rig = await loaded({ mem });
+    const flagged = screenOf(rig, 140, 40)
+      .split(/\r?\n/)
+      .filter((l) => l.includes("⚑"));
+    expect(flagged.length).toBeGreaterThan(0);
+    for (const l of flagged) expect(l).not.toMatch(/[\x00-\x08\x0b-\x1f]/);
+    expect(flagged.join("\n")).toContain("first line second line");
+  });
+
   it("a reload asked for while a read is in flight is read again, not dropped", async () => {
     const mem = new FakeMemory();
     let release!: () => void;
@@ -397,6 +433,73 @@ describe("management verbs", () => {
     expect(memoryOrder(rig.learning.store.entries, null)[2]!.text).toContain(
       "lesson about External Apps",
     );
+  });
+
+  // The load awaits the defect filer after the read that published the new
+  // timeline: a `p` pressed in that wait addresses the entry the operator
+  // chose, never whichever entry took its row — the neighbour's ref carries
+  // its own valid hash, so the store would pin it.
+  // MUTATION: re-bind the selection only when the whole load ends — red.
+  it("p pressed while the auto-filer runs pins the entry the operator chose", async () => {
+    const mem = new FakeMemory();
+    let filing = 0;
+    let release!: () => void;
+    const sink = {
+      kind: "wayfinder" as const,
+      file: () => {
+        filing += 1;
+        if (filing === 1) return Promise.resolve({ filed: [] });
+        return new Promise<{ filed: [] }>((r) => (release = () => r({ filed: [] })));
+      },
+    };
+    const rig = await loaded({ mem, sink });
+    key(rig, { kind: "down" });
+    const chosen = memoryOrder(rig.learning.store.entries, null)[1]!;
+    // A newer defect lands: the timeline reorders, and the filer is out.
+    mem.md = `<!-- 2026-08-21 10:00:00 [cc] -->\n#bug a newer defect lands.\n\n${SAMPLE}`;
+    rig.learning.store.reloadMemory();
+    await settle();
+    expect(filing).toBe(2);
+    key(rig, { kind: "char", ch: "p" });
+    expect(rig.mem.applied).toEqual([{ op: "pin", ...refOf(chosen) }]);
+    release();
+    await settle();
+  });
+});
+
+describe("a long entry in the reading pane", () => {
+  const long = Array.from({ length: 60 }, (_, i) => `line ${i + 1} of the long lesson.`).join("\n");
+  const LONG = `<!-- 2026-08-21 10:00:00 [cc] -->\n#lesson ${long}\n\n${SAMPLE}`;
+
+  it("the wheel reveals the lines past the pane, read-only; j/k still choose the entry", async () => {
+    // MUTATION: make the wheel move the selection again — this fails.
+    const mem = new FakeMemory(LONG);
+    const rig = await loaded({ mem });
+    const before = screenOf(rig, 110, 30);
+    expect(before).toContain("line 1 of the long lesson.");
+    expect(before).not.toContain("line 60 of the long lesson.");
+    expect(before).toMatch(/… \d+ more lines — the wheel scrolls/);
+    for (let i = 0; i < 40; i++) key(rig, { kind: "down", wheel: true });
+    const after = screenOf(rig, 110, 30);
+    expect(rig.learning.memory.sel).toBe(0); // the wheel read; it chose nothing
+    expect(after).toContain("line 60 of the long lesson.");
+    expect(after).not.toContain("more lines");
+    expect(rig.mem.applied).toHaveLength(0); // read-only: nothing was written
+    // Back up to the top, then j moves the selection and the new entry starts at its top.
+    for (let i = 0; i < 40; i++) key(rig, { kind: "up", wheel: true });
+    expect(screenOf(rig, 110, 30)).toContain("line 1 of the long lesson.");
+    for (let i = 0; i < 5; i++) key(rig, { kind: "down", wheel: true });
+    key(rig, { kind: "down" });
+    expect(rig.learning.memory.sel).toBe(1);
+    key(rig, { kind: "up" });
+    expect(screenOf(rig, 110, 30)).toContain("line 1 of the long lesson.");
+  });
+
+  it("an entry that fits leaves the wheel nothing to scroll", async () => {
+    const rig = await loaded();
+    key(rig, { kind: "down", wheel: true });
+    expect(rig.learning.memory.sel).toBe(0);
+    expect(screenOf(rig)).not.toContain("more lines");
   });
 });
 
@@ -511,9 +614,41 @@ describe("memory unreachable", () => {
       ),
     });
     const screen = screenOf(rig);
-    expect(screen).toContain("MEMORY (3)");
+    expect(screen).toContain("MEMORY (3+?)");
     expect(screen).toContain("companion memory unreachable");
     expect(screen).toContain("memory degraded");
+  });
+
+  it("a PARTIAL read that found nothing says so — never 'none yet', never a zero defect count", async () => {
+    // MUTATION: drop the partial branch of the empty line — this fails.
+    const warn = "companion memory unreachable — no answer";
+    const rig = await loaded({
+      memory: new UnhealthyMemory({ ok: false, namespaces: [], warning: warn }),
+    });
+    const screen = screenOf(rig);
+    expect(screen).not.toContain("none yet");
+    expect(screen).not.toContain("MEMORY (0)");
+    expect(screen).not.toContain("DEFECT FLAGS (0)");
+    expect(screen).toContain("MEMORY (0+?)");
+    expect(screen).toContain("DEFECT FLAGS (0+?)");
+    expect(screen).toContain("could not read");
+    // Under a filter, "none matching" is a claim about data it did not read.
+    setTimelineFilter(rig.learning.memory, "bug", rig.learning.store.entries);
+    const filtered = screenOf(rig);
+    expect(filtered).not.toContain("none matching");
+    expect(filtered).toContain("could not read");
+  });
+
+  it("a partial read's counts are of what was read, and say so", async () => {
+    const rig = await loaded({
+      memory: new UnhealthyMemory(
+        { ok: false, namespaces: [], warning: "companion memory unreachable — no answer" },
+        parseMemory(SAMPLE),
+      ),
+    });
+    const screen = screenOf(rig);
+    expect(screen).toContain("MEMORY (3+?)");
+    expect(screen).toContain("DEFECT FLAGS (1+?)");
   });
 
   it("the error state still renders every row at exactly `cols` cells", async () => {
@@ -524,6 +659,33 @@ describe("memory unreachable", () => {
       for (const line of rig.app.hooks.tabs.memory!.screen(rig.app, cols, 28).lines)
         expect(displayWidth(line)).toBe(cols);
     }
+  });
+
+  // The filer's reread replaces the entries: their health is that read's
+  // too. MUTATION: keep the first read's health after the reread — red.
+  it("a reread after filing that finds memory gone is UNREACHABLE, never 'holds no entries'", async () => {
+    let dead = false;
+    const memory = new (class extends UnhealthyMemory {
+      override read(): Promise<MemoryEntry[]> {
+        return Promise.resolve(dead ? [] : parseMemory(SAMPLE));
+      }
+      override health(): MemoryHealth {
+        return dead ? { ok: false, namespaces: [], error: DEAD } : { ok: true, namespaces: [] };
+      }
+    })({ ok: true, namespaces: [] });
+    const sink = {
+      kind: "wayfinder" as const,
+      file: () => {
+        dead = true; // the forward drops while the ticket is written
+        return Promise.resolve({ filed: [{ id: "FT-0999", key: "k" }] });
+      },
+    };
+    const rig = await loaded({ memory, sink });
+    expect(rig.learning.store.memError).toBe(DEAD);
+    const screen = screenOf(rig);
+    expect(screen).toContain("MEMORY UNREACHABLE");
+    expect(screen).not.toContain("memory holds no entries");
+    expect(screen).toContain("DEFECT FLAGS (—)");
   });
 
   it("never auto-files off an unreachable store — an empty read is not 'no defects'", async () => {
@@ -579,7 +741,7 @@ describe("memory forward on the tab", () => {
   it("W opens the studio URL through the app's browser hook", async () => {
     const rig = await loaded({ forward: stubForward(UP) });
     const opened: string[] = [];
-    rig.app.hooks.openUrl = (url) => opened.push(url);
+    rig.app.hooks.openUrl = (url) => void opened.push(url);
     key(rig, { kind: "char", ch: "W" });
     expect(opened).toEqual(["http://127.0.0.1:1933/studio"]);
   });
@@ -587,7 +749,7 @@ describe("memory forward on the tab", () => {
   it("W with the forward down opens nothing and says why", async () => {
     const rig = await loaded({ forward: stubForward(DOWN) });
     const opened: string[] = [];
-    rig.app.hooks.openUrl = (url) => opened.push(url);
+    rig.app.hooks.openUrl = (url) => void opened.push(url);
     key(rig, { kind: "char", ch: "W" });
     expect(opened).toEqual([]);
     expect(rig.learning.store.status).toContain("no web UI");
@@ -596,7 +758,7 @@ describe("memory forward on the tab", () => {
   it("clicking the studio row opens the same URL the key does", async () => {
     const rig = await loaded({ forward: stubForward(UP) });
     const opened: string[] = [];
-    rig.app.hooks.openUrl = (url) => opened.push(url);
+    rig.app.hooks.openUrl = (url) => void opened.push(url);
     const frame = rig.app.hooks.tabs.memory!.screen(rig.app, 110, 30);
     const zone = frame.zones.find(
       (z) =>
@@ -628,6 +790,49 @@ describe("memory forward on the tab", () => {
     });
     expect(order[0]).toBe("ensure");
     expect(order).toContain("read");
+  });
+
+  // A forward the route settled `off` (no Docker for a local engine, no ssh
+  // host) is memory switched off on this host, said once with its reason. A
+  // read behind it dials a listener nobody started and would paint the store
+  // as broken. MUTATION: read memory whatever ensure() answered — red.
+  it("a forward settled OFF paints memory off with its reason — never MEMORY UNREACHABLE", async () => {
+    const OFF = { ...UP, state: "off" as const, detail: "memory off (no Docker)" };
+    let fwd: typeof UP | typeof OFF = OFF;
+    let reads = 0;
+    const memory = new (class extends UnhealthyMemory {
+      override read(): Promise<MemoryEntry[]> {
+        reads += 1;
+        return super.read();
+      }
+    })({ ok: true, namespaces: [] });
+    const rig = await loaded({
+      memory,
+      forward: { view: () => fwd, ensure: () => Promise.resolve(fwd) },
+    });
+    expect(reads).toBe(0);
+    expect(rig.learning.store.memError).toBeUndefined();
+    expect(rig.learning.store.memOff).toBe("memory off (no Docker)");
+    const screen = screenOf(rig);
+    expect(screen).not.toContain("UNREACHABLE");
+    expect(screen).toContain("MEMORY OFF");
+    expect(screen).toContain("memory off (no Docker)");
+    // Nothing was read, so nothing is counted from it.
+    expect(screen).not.toContain("memory holds no entries");
+    expect(screen).toContain("DEFECT FLAGS (—)");
+    expect(rig.streams.written()).not.toContain("memory unreachable");
+    // The feedback inbox lives in the same memory and says the same.
+    rig.app.tab = "feedback";
+    const feedback = stripAnsi(rig.app.hooks.tabs.feedback!.screen(rig.app, 140, 44).render());
+    expect(feedback).not.toContain("UNREACHABLE");
+    expect(feedback).toContain("MEMORY OFF");
+    // The route comes up (Docker started): r asks the forward again and reads.
+    fwd = UP;
+    rig.learning.store.reloadMemory();
+    await settle();
+    expect(reads).toBe(1);
+    expect(rig.learning.store.memOff).toBeUndefined();
+    expect(screenOf(rig)).toContain("memory holds no entries");
   });
 
   it("paints the forward as it stands at THIS paint — an owned forward's relay counts move between memory reloads", async () => {

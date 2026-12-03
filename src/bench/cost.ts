@@ -19,6 +19,8 @@
 // case reader over it are the bench's (./pricetable.ts). This module adds the
 // run-level report, and is the one name the bench imports both through. It
 // is not part of the published package: no shipped module imports it.
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { finiteNumber as num } from "./values.js";
 import { caseCostUsd, ratesFor } from "./pricetable.js";
 
@@ -90,14 +92,17 @@ export function runCostUsd(caseDirs: readonly string[]): {
 
 /** A case's token counts from its case-summary.json, whichever arm wrote it:
  * `usage` (pi style, input without cache reads — our arm, Codex, OpenCode,
- * PR-Agent), `ocr_tokens` (the OCR arm) or Claude Code's `tokens` (input,
- * cache reads and cache writes apart). Input counts cache reads. A summary
- * that records no counts is null — unknown, never zero. */
+ * PR-Agent), `ocr_tokens` (the OCR arm), the bridge's counts (an OCR case
+ * that recorded only those — the tokens `caseCostUsd` prices) or Claude
+ * Code's `tokens` (input, cache reads and cache writes apart). Input counts
+ * cache reads. A summary that records no counts is null — unknown, never
+ * zero. */
 export function caseTokenCounts(summary: unknown): { input: number; output: number } | null {
   if (typeof summary !== "object" || summary === null) return null;
   const s = summary as {
     usage?: { input?: unknown; output?: unknown; cacheRead?: unknown } | null;
     ocr_tokens?: { input?: unknown; output?: unknown } | null;
+    bridge?: { input_tokens?: unknown; output_tokens?: unknown } | null;
     tokens?: {
       input?: unknown;
       output?: unknown;
@@ -108,6 +113,7 @@ export function caseTokenCounts(summary: unknown): { input: number; output: numb
   if (s.usage)
     return { input: num(s.usage.input) + num(s.usage.cacheRead), output: num(s.usage.output) };
   if (s.ocr_tokens) return { input: num(s.ocr_tokens.input), output: num(s.ocr_tokens.output) };
+  if (s.bridge) return { input: num(s.bridge.input_tokens), output: num(s.bridge.output_tokens) };
   const t = s.tokens;
   if (t && typeof t.input === "number" && typeof t.output === "number")
     return {
@@ -115,4 +121,51 @@ export function caseTokenCounts(summary: unknown): { input: number; output: numb
       output: num(t.output),
     };
   return null;
+}
+
+/** The middle value of `xs`, the mean of the two middle ones for an even
+ * count; null for none. */
+export function median(xs: readonly number[]): number | null {
+  if (xs.length === 0) return null;
+  const s = [...xs].sort((a, b) => a - b);
+  const mid = Math.floor(s.length / 2);
+  return s.length % 2 ? s[mid]! : (s[mid - 1]! + s[mid]!) / 2;
+}
+
+/** The defect report's cost row over a run's case dirs: tokens per PR over
+ * the cases that recorded counts, the median minutes per PR over the cases
+ * that recorded a duration, and the dollars (`runCostUsd`). A case with no
+ * duration is unknown, never a zero-minute review. Empty when no case dir
+ * holds a summary. */
+export function defectRunCost(caseDirs: readonly string[]): {
+  tokensInPerPr?: number;
+  tokensOutPerPr?: number;
+  medianMinPerPr?: number;
+} & ReturnType<typeof runCostUsd> {
+  let tin = 0,
+    tout = 0,
+    tokened = 0,
+    summaries = 0;
+  const secs: number[] = [];
+  for (const dir of caseDirs) {
+    const p = join(dir, "case-summary.json");
+    if (!existsSync(p)) continue;
+    summaries++;
+    const s = JSON.parse(readFileSync(p, "utf8")) as { duration_seconds?: unknown };
+    const t = caseTokenCounts(s);
+    if (t) {
+      tin += t.input;
+      tout += t.output;
+      tokened++;
+    }
+    const d = s.duration_seconds;
+    if (typeof d === "number" && Number.isFinite(d)) secs.push(d);
+  }
+  if (!summaries) return {};
+  const mid = median(secs);
+  return {
+    ...(tokened ? { tokensInPerPr: tin / tokened, tokensOutPerPr: tout / tokened } : {}),
+    ...(mid !== null ? { medianMinPerPr: mid / 60 } : {}),
+    ...runCostUsd(caseDirs),
+  };
 }

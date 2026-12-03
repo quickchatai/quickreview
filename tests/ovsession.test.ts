@@ -682,3 +682,39 @@ it("a timed-out deletion keeps the id fenced until the underlying deletion settl
   await new Promise((resolve) => setTimeout(resolve, 0));
   expect(await life.create("pr-7")).toBe(true);
 });
+
+describe("lifecycle failure causes", () => {
+  const api = (_o: object) => ({
+    createSession: async (_id: string) => ({ ok: true, status: 200 }),
+    deleteSession: async (_id: string) => ({ ok: true, status: 200 }),
+  });
+  it("a create that rejects names the cause in the log", async () => {
+    const logs: string[] = [];
+    const life = openVikingSessionLifecycle(
+      {
+        ...api({}),
+        createSession: async () => {
+          throw new Error("ECONNRESET boom");
+        },
+      },
+      { log: (m) => logs.push(m) },
+    );
+    expect(await life.create("pr-7")).toBe(false);
+    expect(logs.join("\n")).toContain("ECONNRESET boom");
+  });
+
+  it("a delete that rejects names the cause in the log", async () => {
+    const logs: string[] = [];
+    const life = openVikingSessionLifecycle(
+      {
+        ...api({}),
+        deleteSession: async () => {
+          throw new Error("EPIPE gone");
+        },
+      },
+      { log: (m) => logs.push(m) },
+    );
+    expect(await life.remove("pr-7")).toBe(false);
+    expect(logs.join("\n")).toContain("EPIPE gone");
+  });
+});

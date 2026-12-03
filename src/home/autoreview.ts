@@ -96,8 +96,8 @@ function refresherLogin(s: Obj): Obj | null {
   return isObj(login) ? login : null;
 }
 
-/** A re-login ended the daemon's last auth failure: the refresher's record,
- * read after that failure, of a login that works now. It outweighs the
+/** A re-login ended the daemon's last auth failure: the refresher's record
+ * that the login changed after that failure, and works now. It outweighs the
  * failure's flag, which would otherwise stand for its own half hour. */
 function loginRecovered(s: Obj, now: number): boolean {
   const expired = s["pi_auth_expired"];
@@ -118,17 +118,25 @@ function loginPause(s: Obj, now: number): string | null {
   return null;
 }
 
-/** The refresher looked after `since` and found a login that works: not
- * paused, no error, a token not yet expired. The refresher writes `never`
- * for a login that has no expiry, and that one is not expired. */
+/** After `since` the login changed, and the refresher's latest look found
+ * it working: not paused, no error, a token not yet expired. Changed means
+ * the refresher found it written over (`login_changed_at`, a re-login) or
+ * refreshed it itself (`last_refresh`, a grant the provider honoured); a look
+ * at the same login as before is no evidence the provider takes it now. The
+ * refresher writes `never` for a login that has no expiry, and that one is
+ * not expired. */
 function worksSince(login: Obj, since: unknown, now: number): boolean {
   const at = typeof since === "string" ? Date.parse(since) : NaN;
   const checked = typeof login["checked_at"] === "string" ? Date.parse(login["checked_at"]) : NaN;
   const expires = typeof login["expires_at"] === "string" ? Date.parse(login["expires_at"]) : NaN;
+  const changed = [login["login_changed_at"], login["last_refresh"]].some(
+    (t) => typeof t === "string" && Date.parse(t) > at,
+  );
   return (
     Number.isFinite(at) &&
     Number.isFinite(checked) &&
     checked > at &&
+    changed &&
     login["paused"] !== true &&
     login["last_error"] === null &&
     (login["expires_at"] === "never" || (Number.isFinite(expires) && expires > now))
@@ -329,6 +337,13 @@ export function composeAutoReview(o: ComposeAutoReviewOptions): AutoReviewPort {
       const d = dryRunNow();
       return d === null ? unknown(`can't read dry_run from ${o.configPath()}`) : known(d);
     },
+    postsAs: async () => {
+      const c = config();
+      if (typeof c === "string") return unknown(c);
+      // the loader's rule (identity.ts authMode): anything but "user" is the App
+      const github = c["github"];
+      return known(isObj(github) && github["auth"] === "user" ? "user" : "app");
+    },
     switchOn: async (answers, progress) => {
       const c = config();
       const github = typeof c === "string" ? undefined : c["github"];
@@ -348,7 +363,7 @@ export function composeAutoReview(o: ComposeAutoReviewOptions): AutoReviewPort {
     },
     proof: async () => {
       const p = recordedProof(engine(() => {}));
-      return p ? { pr: p.pr, verdict: p.verdict } : null;
+      return p ? { pr: p.pr, verdict: p.verdict, review_shown: p.review_shown } : null;
     },
     proofRound: (pr, progress) =>
       runProofRound(

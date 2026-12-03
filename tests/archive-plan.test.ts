@@ -1,4 +1,4 @@
-// The archive PLAN (docs/archiving.md §7.2, §13) over a real
+// The archive PLAN over a real
 // temp root: what a pass would move, per artifact class; the orphan reported
 // and never touched; the reader-less event rows and the old deliveries
 // counted through rowid windows; and PLAN MODE WRITES NOTHING — the tree's
@@ -86,7 +86,7 @@ function fixture(): Fixture {
   pr(400, "tracked");
   pr(1000, "closed", 20);
 
-  // PR 100 — one file of every §7.2 class.
+  // PR 100 — one file of every artifact class.
   put(root, "state/pi-sessions/pr-100/2026-10-01_a.jsonl", 1000);
   put(root, "state/pi-sessions/pr-100/nested/2026-10-02_b.jsonl", 500);
   put(root, "state/pi-sessions/pr-100/notes.txt", 7); // not a transcript
@@ -135,7 +135,7 @@ function fixture(): Fixture {
     store.db.prepare("UPDATE session_commands SET status = ? WHERE id = ?").run(status, id);
   };
   cmd("cmd-100", payload, stale, "acked");
-  // A payload outside state/session-commands/ is never counted (§7.2).
+  // A payload outside state/session-commands/ is never counted.
   cmd(
     "cmd-out",
     put(root, "elsewhere/cmd-out.md", 999),
@@ -228,7 +228,7 @@ function census(store: StateStore): Record<string, number> {
   return out;
 }
 
-describe("the plan — what a pass would move (§7.2)", () => {
+describe("the plan — what a pass would move", () => {
   it(
     "tallies every artifact class of an eligible PR, holds and waits the others, reports the orphan",
     { timeout: HEAVY_TIMEOUT_MS },
@@ -641,7 +641,7 @@ describe("rows — counted in rowid windows, never a full kind or ts scan", () =
   });
 });
 
-describe("PLAN MODE WRITES NOTHING (acceptance 6)", () => {
+describe("PLAN MODE WRITES NOTHING", () => {
   it(
     "after a plan tick the temp root's tree hash and state.db's row census are unchanged",
     { timeout: HEAVY_TIMEOUT_MS },

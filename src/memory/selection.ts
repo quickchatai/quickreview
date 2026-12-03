@@ -32,7 +32,7 @@
 //       grade that PR). A lesson whose creation date cannot be read is not
 //       provably older, so it is out.
 //   RANK (deterministic — the engine's score only decided which hits came
-//   back, never their order here): pinned > a `paths=` glob hit > a `lens=`
+//   back, never their order here): a `paths=` glob hit > a `lens=`
 //   hit > evidence count > recency > URI.
 //   CAP per role (`SELECTION_CAPS`): items and an estimated token budget,
 //   greedy in rank order; EVERY lesson cut is listed with why.
@@ -52,7 +52,7 @@ import { globMatcherOrNothing } from "@quickchatai/pi-quickreview/src/glob.js";
 import { canonicalLensIds } from "@quickchatai/pi-quickreview/src/lensids.js";
 import { roundContextQuery } from "./context.js";
 import { parseEventTags, parseHashTags } from "./eventtags.js";
-import { CASES_AREA, EXPERIENCES_AREA, PINNED_AREA, isRetired } from "./layout.js";
+import { CASES_AREA, EXPERIENCES_AREA, isRetired } from "./layout.js";
 import { parseLesson, type LessonKind, type ParsedLesson } from "./lessons.js";
 import { VALIDATOR_LENS } from "@quickchatai/pi-quickreview/src/memoryport.js";
 
@@ -137,17 +137,24 @@ export function createdOfUri(uri: string): string | null {
   return m[4] !== undefined ? `${day}T${m[4]}:${m[5]}:${m[6]}` : day;
 }
 
+/** Is `name` a file a round may be given: Markdown, never a dot-file (the
+ * engine's `.abstract.md`/`.overview.md` blurbs)? The store also lists
+ * `.txt` files; no round ever carries one, so the learner counts none as a
+ * lesson in force either. */
+export function isDeliverableFileName(name: string): boolean {
+  return name.endsWith(".md") && !name.startsWith(".");
+}
+
 /** Is `uri` a FILE directly addressable under `<root>/<area>/` (never a
  * folder, never the engine's `.abstract.md`/`.overview.md` blurbs)? */
 export function inArea(uri: string, root: string, area: string): boolean {
   const prefix = `${root.replace(/\/+$/, "")}/${area}/`;
   if (!uri.startsWith(prefix)) return false;
   const rest = uri.slice(prefix.length);
-  const base = rest.slice(rest.lastIndexOf("/") + 1);
   // `experiences/` holds files directly; a deeper path is another area
   // (`preferences/pinned/` under `preferences/`) or something we never write.
   if (rest.includes("/")) return false;
-  return base.endsWith(".md") && !base.startsWith(".");
+  return isDeliverableFileName(rest);
 }
 
 /** A hit's engine score, or 0 when it is missing or not finite. */
@@ -201,7 +208,6 @@ export interface LessonCandidate {
   created: string | null;
   lesson: ParsedLesson & { kind: LessonKind };
   tokens: number;
-  pinned: boolean;
   /** One of its `paths=` globs matched one of the files it was judged for. */
   pathHit: boolean;
 }
@@ -299,7 +305,6 @@ export function filterLessonHits(
       created,
       lesson: lesson as ParsedLesson & { kind: LessonKind },
       tokens: estimateTokens(text),
-      pinned: h.uri.includes(`/memories/${PINNED_AREA}/`),
       pathHit,
     });
   }
@@ -316,7 +321,6 @@ function pathHitOn(lesson: ParsedLesson, files: readonly string[]): boolean {
  * the URI, the final tie-break. */
 function lessonKey(c: LessonCandidate, lens: string): Array<number | string> {
   return [
-    c.pinned ? 1 : 0,
     c.pathHit ? 1 : 0,
     c.lesson.lens.includes(lens) ? 1 : 0,
     c.lesson.evidence.length,
@@ -334,7 +338,7 @@ function compareKeys(a: Array<number | string>, b: Array<number | string>): numb
   return 0;
 }
 
-/** Deterministic order: pinned > path-glob hit > lens hit > evidence count >
+/** Deterministic order: path-glob hit > lens hit > evidence count >
  * recency > URI. The engine's score is not a key. */
 export function rankLessons(cands: readonly LessonCandidate[], lens: string): LessonCandidate[] {
   return [...cands].sort(
@@ -381,7 +385,10 @@ export interface CaseHeader {
   lens: string[];
   fate: string | null;
   posted: string | null;
-  replies: number;
+  /** The human replies the finding drew; null when the case does not say how
+   * many (src/cases.ts drops the tag when a reply is on record and none is
+   * quoted, or the tag does not parse): unknown, never 0. */
+  replies: number | null;
 }
 
 /** A case header value, decoded (src/cases.ts `tagValue` encodes `%`, the
@@ -403,7 +410,10 @@ export function parseCaseHeader(text: string): CaseHeader | null {
   const tags = parseEventTags(t);
   if (tags["kind"] !== "case") return null;
   const pr = tags["pr"] !== undefined && /^\d{1,9}$/.test(tags["pr"]) ? Number(tags["pr"]) : null;
-  const replies = tags["replies"] !== undefined && /^\d{1,6}$/.test(tags["replies"]) ? Number(tags["replies"]) : 0;
+  const replies =
+    tags["replies"] !== undefined && /^\d{1,6}$/.test(tags["replies"])
+      ? Number(tags["replies"])
+      : null;
   return {
     pr,
     path: tags["path"] !== undefined ? decodeTagValue(tags["path"]) : null,
@@ -498,13 +508,20 @@ export function filterCaseHits(
   return { eligible, dropped };
 }
 
+/** How a case's reply count ranks. An unknown count is a reply the record
+ * proves and none it counts: above a case known to have drawn none, below any
+ * known count — never ranked as 0. */
+function repliesRank(replies: number | null): number {
+  return replies === null ? 0.5 : replies;
+}
+
 /** Deterministic: a shared lens > replies drawn > recency > URI. */
 export function rankCases(cands: readonly CaseCandidate[]): CaseCandidate[] {
   return [...cands].sort(
     (a, b) =>
       compareKeys(
-        [a.lensHit ? 1 : 0, a.header.replies, a.header.posted ?? ""],
-        [b.lensHit ? 1 : 0, b.header.replies, b.header.posted ?? ""],
+        [a.lensHit ? 1 : 0, repliesRank(a.header.replies), a.header.posted ?? ""],
+        [b.lensHit ? 1 : 0, repliesRank(b.header.replies), b.header.posted ?? ""],
       ) || cmp(a.uri, b.uri),
   );
 }
@@ -659,7 +676,8 @@ export interface SelectedCase {
   path: string | null;
   lens: string[];
   fate: string | null;
-  replies: number;
+  /** null: unknown (`CaseHeader.replies`). */
+  replies: number | null;
   tokens: number;
   score: number;
 }

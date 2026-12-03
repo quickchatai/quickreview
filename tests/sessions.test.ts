@@ -630,6 +630,23 @@ describe("OpenViking identity of a session", () => {
     expect(JSON.stringify(conf)).not.toContain("ROOT-KEY");
   });
 
+  // The key's file is `[openviking] reviewer_key_file`, the name the
+  // provisioning writes it under (onboarding, the memory sidecar, deploy.sh);
+  // the default file name is only the default.
+  // MUTATION: read OV_REVIEWER_KEY_SECRET in provisionOvCredentials again — this fails.
+  it("reads the reviewer key under the configured [openviking] reviewer_key_file", () => {
+    const base = cfg();
+    const config = {
+      ...base,
+      openviking: { ...base.openviking, reviewer_key_file: "ov_rev" },
+    } as unknown as Config;
+    writeFileSync(join(secrets, "openviking_reviewer_key"), "stale-default-key\n");
+    writeFileSync(join(secrets, "ov_rev"), "ov-reviewer-key\n");
+    const m = manager(undefined, undefined, config);
+    expect(m.provisionOvCredentials().keyed).toBe(true);
+    expect(JSON.parse(readFileSync(m.ovcliConfPath(), "utf8")).api_key).toBe("ov-reviewer-key");
+  });
+
   it("runs memory-less when the secrets mount carries no reviewer key", async () => {
     const m = manager();
     const result = m.provisionOvCredentials();

@@ -38,4 +38,22 @@ describe("releasing", () => {
     await expect(wrapped.dispose()).rejects.toThrow("boom");
     expect(after).toBe(1);
   });
+
+  // MUTATION: forward `compact: () => session.compact!()` again — the budget
+  // the bot worker hands the summary never reaches the runtime, and this fails.
+  it("hands compact's limits through to the session, as it does a turn's", async () => {
+    const seen: unknown[] = [];
+    const inner = {
+      id: "s",
+      sessionFile: null,
+      compact: async (limits?: unknown) => {
+        seen.push(limits);
+        return { status: "skipped", reason: "x" };
+      },
+      dispose: async () => {},
+    } as unknown as RuntimeSession;
+    const wrapped = releasing(inner, () => {});
+    await wrapped.compact!({ timeoutMs: 1_000, capUsd: 0.5 });
+    expect(seen).toEqual([{ timeoutMs: 1_000, capUsd: 0.5 }]);
+  });
 });

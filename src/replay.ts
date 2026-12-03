@@ -62,8 +62,11 @@
 // A replay READS. It checks out a tree and reads it; it runs no tests, no
 // migrations and no application code, exactly as a review round does not. The
 // git commands here are the same read-only set `worktrees.ts` uses (fetch,
-// cat-file, worktree add/remove, merge-base, diff) and nothing pushes: the
+// cat-file, worktree add/remove, merge-base, diff), under the same pins
+// (`DAEMON_GIT_PINS`: no hook, no fsmonitor, no `ext::`), so the clone a case
+// is checked out of runs nothing of its own; and nothing pushes: the
 // upstream repo is only ever fetched from.
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { githubCloneDir, type Config } from "./config.js";
@@ -71,6 +74,7 @@ import { buildPassPlan } from "./dispatch.js";
 import { ecosystemFor, type Ecosystem } from "@quickchatai/pi-quickreview/src/ecosystem.js";
 import type { HeuristicsExtension } from "@quickchatai/pi-quickreview/src/heuristics.js";
 import { homeProfileLookup } from "./install.js";
+import { DAEMON_PIHOME_DIR, baseCloneDir, operatorDir, operatorReportsDir } from "./homes.js";
 import { findCiLinters, type CiLinter } from "@quickchatai/pi-quickreview/src/lintconfig.js";
 import {
   loadProfileEcosystem,
@@ -80,8 +84,10 @@ import { findStyleGuide } from "@quickchatai/pi-quickreview/src/styleguide.js";
 // Type-only, erased at build: `buildPassPlan` takes the file list shape the
 // files API returns, and this module builds one out of a local `git diff`.
 import type { PrFileEntry } from "./github.js";
+import { ENGINE_VOCAB } from "@quickchatai/pi-quickreview/src/launchvocab.js";
 import { renderPassPlan } from "@quickchatai/pi-quickreview/src/templates.js";
 import type { ExecFn } from "./tmux.js";
+import { pinnedGitEnv } from "./worktrees.js";
 import type { PassPlanEntry } from "@quickchatai/pi-quickreview/src/types.js";
 import { parseUnifiedDiff } from "@quickchatai/pi-quickreview/src/unifieddiff.js";
 import {
@@ -147,9 +153,9 @@ export interface ScratchReplayOptions {
   /** Where the replay's trees, prompts and findings live. */
   scratchRoot: string;
   io: ReplayIo;
-  /** The base clone the worktrees hang off. Defaults to
-   * `<sandboxRoot>/<githubCloneDir(cfg.github)>`, the same clone
-   * `worktrees.ts` maintains. */
+  /** The base clone the worktrees hang off. Defaults to the same clone
+   * `worktrees.ts` maintains: `<sandboxRoot>/<githubCloneDir(cfg.github)>`, or
+   * where a package-manager install keeps it (src/homes.ts `baseCloneDir`). */
   baseClone?: string;
   /** The branch PRs of this era targeted, for the diff base. Defaults to
    * `[github] base_branch`. */
@@ -178,21 +184,24 @@ const DEFAULTS = {
  * The daemon's worktrees are `<root>/wt/pr-<n>` and a round in flight is
  * reading one. A replay that checked an old sha out into that path would
  * silently move the tree under a live lens pass — so the scratch root may be
- * neither the sandbox root itself nor anything under `wt/`.
+ * neither the sandbox root itself nor anything under `wt/`: the one under the
+ * root, nor the one the daemon really keeps, which for a package-manager
+ * install is in its daemon home (src/homes.ts `operatorDir`).
  */
 export function assertScratchIsolation(scratchRoot: string, sandboxRoot: string): void {
   const scratch = resolve(scratchRoot);
   const root = resolve(sandboxRoot);
-  const wt = join(root, "wt");
   if (scratch === root) {
     throw new ReplayRefused(
       "regression replay refused: the scratch root is the sandbox root — a replay never writes into the daemon's own tree.",
     );
   }
-  if (scratch === wt || scratch.startsWith(`${wt}/`)) {
-    throw new ReplayRefused(
-      `regression replay refused: the scratch root ${scratch} is inside the daemon's worktree area ${wt} — a live round is reading those trees.`,
-    );
+  for (const wt of new Set([join(root, "wt"), resolve(operatorDir(root, "wt"))])) {
+    if (scratch === wt || scratch.startsWith(`${wt}/`)) {
+      throw new ReplayRefused(
+        `regression replay refused: the scratch root ${scratch} is inside the daemon's worktree area ${wt} — a live round is reading those trees.`,
+      );
+    }
   }
 }
 
@@ -303,14 +312,20 @@ export function replayOrder(a: ReplayOrderArgs): string {
       : `Diff base: \`${a.baseSha}\` — \`git diff ${a.baseSha} ${a.c.headSha}\` is this PR's change (${a.changedFiles} file(s)).`,
   );
   L.push("");
+  // The replay session's pi loads the lens tools (`extensions/cli/lens.ts`,
+  // `nodeReplayIo`), not the retired `subagent`: the order names the tools it has.
   L.push(
-    "Run these lens passes as subagents against that tree, exactly as a review round would — each row's subagent, over its row's files when it names some:",
+    `Run these lens passes against that tree with the \`${ENGINE_VOCAB.lens}\` tool, exactly as a review round would — each row's lens, over its row's files when it names some:`,
   );
   L.push("");
   // `sweep`: a replay carries no prior findings, so the split note says
   // nothing about where one goes.
   L.push(
-    renderPassPlan(a.plan, a.unswept ?? [], { sweep: true, behaviourUnread: a.behaviourUnread }),
+    renderPassPlan(a.plan, a.unswept ?? [], {
+      sweep: true,
+      behaviourUnread: a.behaviourUnread,
+      vocab: ENGINE_VOCAB,
+    }),
   );
   L.push("");
   L.push("Then write the surviving findings — the ones that would actually have been posted — to:");
@@ -348,7 +363,7 @@ export class ScratchReplay {
       // Both derive from [github] — the clone dir from the repo slug
       // (githubCloneDir), the branch from base_branch — so the replay reads
       // the same clone worktrees.ts maintains, whatever the repo is called.
-      baseClone: opts.baseClone ?? join(opts.sandboxRoot, githubCloneDir(opts.cfg.github)),
+      baseClone: opts.baseClone ?? baseCloneDir(opts.sandboxRoot, githubCloneDir(opts.cfg.github)),
       baseBranch: opts.baseBranch ?? opts.cfg.github.base_branch,
       model: opts.model ?? opts.cfg.models.model,
       timeoutMs: opts.timeoutMs ?? DEFAULTS.timeoutMs,
@@ -358,14 +373,25 @@ export class ScratchReplay {
     };
   }
 
-  /** Per RUN as well as per PR: two `qcr regression` invocations over one
-   * case set must not clear each other's findings or remove each other's tree. */
-  caseDir(pr: number): string {
-    return join(this.o.scratchRoot, `run-${this.o.runId}`, `pr-${pr}`);
+  /** Per RUN and per CASE: two `qcr regression` invocations over one case set
+   * must not clear each other's findings or remove each other's tree, and a
+   * case is one review, so two reviews of one PR (two reviewers, or one
+   * reviewer twice) keep their own order and findings for the audit. Under
+   * the PR's own directory, keyed by the case's id and a short hash of what
+   * tells two reviews apart. */
+  caseDir(c: Pick<RegressionCase, "pr" | "id" | "reviewer" | "submittedAt" | "headSha">): string {
+    const hash = createHash("sha256")
+      .update(JSON.stringify([c.id, c.reviewer, c.submittedAt, c.headSha]))
+      .digest("hex")
+      .slice(0, 10);
+    const slug = String(c.id)
+      .replace(/[^A-Za-z0-9._-]+/g, "_")
+      .slice(0, 80);
+    return join(this.o.scratchRoot, `run-${this.o.runId}`, `pr-${c.pr}`, `case-${slug}-${hash}`);
   }
 
-  treePath(pr: number): string {
-    return join(this.caseDir(pr), "tree");
+  treePath(c: Parameters<ScratchReplay["caseDir"]>[0]): string {
+    return join(this.caseDir(c), "tree");
   }
 
   sessionName(pr: number): string {
@@ -419,7 +445,7 @@ export class ScratchReplay {
       );
     }
     const ref = `refs/qcr/replay-${c.pr}`;
-    await this.git(
+    const fetched = await this.git(
       [
         "fetch",
         "--force",
@@ -429,6 +455,11 @@ export class ScratchReplay {
       ],
       baseClone,
     );
+    if (fetched.code !== 0) {
+      this.o.log(
+        `replay: could not refresh ${baseClone} (git fetch exited ${fetched.code}); replaying from what the clone already holds`,
+      );
+    }
     const have = await this.git(["cat-file", "-e", `${c.headSha}^{commit}`], baseClone);
     if (have.code !== 0) {
       throw new ReplayRefused(
@@ -436,7 +467,7 @@ export class ScratchReplay {
           `Replaying a different tree than the human reviewed would score the reviewer against a diff nobody ever saw.`,
       );
     }
-    const tree = this.treePath(c.pr);
+    const tree = this.treePath(c);
     io.mkdirp(dirname(tree));
     await this.git(["worktree", "remove", "--force", tree], baseClone);
     const added = await this.git(["worktree", "add", "--detach", tree, c.headSha], baseClone);
@@ -487,7 +518,7 @@ export class ScratchReplay {
       // A session that is already gone is the outcome we wanted.
     }
     try {
-      await this.git(["worktree", "remove", "--force", this.treePath(c.pr)], this.o.baseClone);
+      await this.git(["worktree", "remove", "--force", this.treePath(c)], this.o.baseClone);
     } catch {
       // Leaving a scratch tree behind costs disk and nothing else; the order
       // and the findings file stay on purpose, so a run can be audited.
@@ -502,7 +533,7 @@ export class ScratchReplay {
     assertReplaySafe([c], this.o.gate);
     this.ensureLayout();
     const { io, log } = this.o;
-    const dir = this.caseDir(c.pr);
+    const dir = this.caseDir(c);
     io.mkdirp(dir);
     const findingsPath = join(dir, FINDINGS_FILE);
     io.rm(findingsPath);
@@ -550,7 +581,15 @@ export class ScratchReplay {
       let parseError: unknown;
       while (io.now() < deadline) {
         await io.sleep(this.o.pollMs);
-        const raw = io.readFile(findingsPath);
+        let raw: string | null;
+        try {
+          raw = io.readFile(findingsPath);
+        } catch (err) {
+          // Unreadable is not absent: keep polling, but name the fault if it
+          // persists to the deadline.
+          parseError = err;
+          continue;
+        }
         if (raw === null) continue;
         try {
           // A path written with the scratch tree's own prefix is the repo file
@@ -570,7 +609,7 @@ export class ScratchReplay {
       }
       if (parseError !== undefined) {
         const detail = parseError instanceof Error ? parseError.message : "unknown parsing error";
-        log(`replay: ${c.id} invalid findings at ${findingsPath}: ${detail}`);
+        log(`replay: ${c.id} findings file unusable at ${findingsPath}: ${detail}`);
       }
       log(
         `replay: ${c.id} produced nothing within ${Math.round(this.o.timeoutMs / 1000)}s — scored VACUOUS`,
@@ -589,8 +628,9 @@ export class ScratchReplay {
  *
  * `PiSessionManager` is rooted at the SCRATCH root so the session's cwd, inject
  * dir, prompts and session JSONLs are all scratch — but `piHome` stays the real
- * one, because that volume is where the model login lives and a replay must
- * not cost the login.
+ * one (src/homes.ts `operatorDir`, where the daemon's sessions have it),
+ * because that volume is where the model login lives and a replay must not
+ * cost the login.
  */
 export async function nodeReplayIo(opts: {
   cfg: Config;
@@ -602,6 +642,32 @@ export async function nodeReplayIo(opts: {
   const { nodeExec, Tmux } = await import("./tmux.js");
   const { PiSessionManager } = await import("./sessions.js");
   const run: ExecFn = opts.exec ?? nodeExec;
+  // Every git the replay runs carries the daemon's pins (worktrees.ts
+  // `DAEMON_GIT_PINS`), whatever runner it was handed — the probe below
+  // included: `worktree add` runs the clone's post-checkout hook, and a fetch
+  // or diff its fsmonitor, as the CLI user, before any guarded session exists.
+  const exec: ExecFn = (bin, args, o) =>
+    run(bin, args, bin === "git" ? { ...o, env: pinnedGitEnv(process.env) } : o);
+  // The replay's sessions live in tmux and its trees come from git: a machine
+  // without either is not where a replay runs (`ReplayUnavailable`, exit 3),
+  // which is said here, before a case starts, rather than as a spawn's ENOENT
+  // escaping from the first case that reaches for one.
+  for (const [bin, args] of [
+    ["tmux", ["-V"]],
+    ["git", ["--version"]],
+  ] as const) {
+    let why: string;
+    try {
+      const probe = await exec(bin, [...args], { timeoutMs: 10_000 });
+      if (probe.code === 0) continue;
+      why = (probe.stderr || probe.stdout).trim().split("\n")[0] || `exit ${probe.code}`;
+    } catch (err) {
+      why = err instanceof Error ? err.message : String(err);
+    }
+    throw new ReplayUnavailable(
+      `regression replay: ${bin} is not available on this machine (${why}). Run this where the sandbox's sessions run (the VM container).`,
+    );
+  }
   // Layer 5: the throwaway session gets no memory surface. The OpenViking
   // extension would register `viking_write` under the reviewer key — the same
   // namespace live reviews read — and nothing else would stop a replay's
@@ -645,11 +711,11 @@ export async function nodeReplayIo(opts: {
   const mgr = new ReplaySessionManager({
     cfg: opts.cfg,
     root: opts.scratchRoot,
-    piHome: join(opts.sandboxRoot, "pihome"),
+    piHome: operatorDir(opts.sandboxRoot, DAEMON_PIHOME_DIR),
     tmux: new Tmux({ exec: run }),
   });
   return {
-    exec: (bin, args, o) => run(bin, args, o),
+    exec,
     spawnSession: async (name, prompt, model) => {
       // Layer 4: under QCR_REPLAY the exec guard sanctions no sandbox script.
       await mgr.spawnSession(name, prompt, model, { QCR_REPLAY: "1" });
@@ -674,8 +740,11 @@ export async function nodeReplayIo(opts: {
     readFile: (p) => {
       try {
         return readFileSync(p, "utf8");
-      } catch {
-        return null;
+      } catch (err) {
+        // Only an absent file is "not written yet"; a permission or I/O
+        // failure is a filesystem fault the replay says so about.
+        if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return null;
+        throw err;
       }
     },
     writeFile: (p, body) => {
@@ -704,34 +773,54 @@ export async function nodeReplayIo(opts: {
 // ---- `qcr regression` ---------------------------------------------------------
 
 export interface RegressionArgs {
+  /** The case set to replay. Required: there is no default (`runRegressionCli`). */
   setPath?: string;
   /** Base clone to take the case trees out of. Defaults to the sandbox's own
    * reviewed-repo clone — named here so a machine without one can still run
    * the harness against a clone it does have. */
   clonePath?: string;
-  changeUnderTest: string;
+  changeUnderTest?: string;
   limit?: number;
   outPath?: string;
   json: boolean;
 }
 
+const REGRESSION_USAGE =
+  "usage: qcr regression --set <path> [--clone <path>] [--change <name>] [--limit <n>] [--out <path>] [--json]";
+
+/** Why `qcr regression` takes no default set: the one committed set
+ * (tests/fixtures/regression-cases.json) is SYNTHETIC — invented PRs and heads
+ * that exist in no repository, there to exercise the instrument — so a run
+ * over it could only fetch the reviewed repo's unrelated PRs and refuse. */
+export const NO_DEFAULT_SET =
+  "qcr regression needs --set <path>: a case set built from the reviewed repository's own past reviews " +
+  "(scripts/build-regression-set.mjs, in a checkout). The committed tests/fixtures/regression-cases.json is " +
+  "a synthetic fixture whose PRs and heads exist in no repository, so it can never replay.";
+
 /** Flag parsing, split out so it is testable without a config or a clone. */
 export function parseRegressionArgs(rest: string[], json: boolean): RegressionArgs {
-  const flag = (name: string): string | undefined => {
-    const i = rest.indexOf(name);
-    return i >= 0 ? rest[i + 1] : undefined;
-  };
+  const usage = (why?: string): Error => new Error(REGRESSION_USAGE + (why ? `\n(${why})` : ""));
+  // Every token is a flag this verb knows, each value flag with its operand:
+  // a bound the parser dropped (`--limit` last, `--limit --out x`, `--limt 3`)
+  // would otherwise run the whole case set.
+  const values = new Map<string, string>();
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i]!;
+    if (!["--set", "--clone", "--change", "--limit", "--out"].includes(a))
+      throw usage(`unknown argument ${a}`);
+    const v = rest[++i];
+    if (v === undefined || v.startsWith("--")) throw usage(`${a} needs a value`);
+    values.set(a, v);
+  }
+  const flag = (name: string): string | undefined => values.get(name);
   const limitRaw = flag("--limit");
   const limit = limitRaw === undefined ? undefined : Number(limitRaw);
-  if (limit !== undefined && (!Number.isInteger(limit) || limit <= 0)) {
-    throw new Error(
-      "usage: qcr regression [--set <path>] [--clone <path>] [--change <name>] [--limit <n>] [--out <path>] [--json]",
-    );
-  }
+  if (limit !== undefined && (!Number.isInteger(limit) || limit <= 0))
+    throw usage("--limit must be a positive whole number of cases");
   return {
     ...(flag("--set") !== undefined ? { setPath: flag("--set") } : {}),
     ...(flag("--clone") !== undefined ? { clonePath: flag("--clone") } : {}),
-    changeUnderTest: flag("--change") ?? "(unnamed change)",
+    ...(flag("--change") !== undefined ? { changeUnderTest: flag("--change") } : {}),
     ...(limit !== undefined ? { limit } : {}),
     ...(flag("--out") !== undefined ? { outPath: flag("--out") } : {}),
     json,
@@ -739,18 +828,44 @@ export function parseRegressionArgs(rest: string[], json: boolean): RegressionAr
 }
 
 export interface RegressionCliDeps {
-  /** Read + validate the committed case set. */
-  loadCaseSet: (path: string | undefined) => CaseSet;
+  /** Read + validate the case set `--set` names. */
+  loadCaseSet: (path: string) => CaseSet;
   /** The gate this run is judged against. Built by the CALLER so the safety
    * assertion is about a real object rather than a sentence in a config. */
   gate: ReplayGate;
   /** Build the replay. Async so the caller can probe for pi/tmux first and
-   * throw `ReplayUnavailable` with a useful message. */
-  makeReplay: (gate: ReplayGate) => Promise<(c: RegressionCase) => Promise<SandboxFinding[]>>;
+   * throw `ReplayUnavailable` with a useful message. `log` is where the
+   * replay's own progress goes: stdout, or stderr under `--json`
+   * (`runRegressionCli` picks it). */
+  makeReplay: (
+    gate: ReplayGate,
+    log: (line: string) => void,
+  ) => Promise<(c: RegressionCase) => Promise<SandboxFinding[]>>;
   reportPath: (ranAt: string) => string;
   writeReport: (path: string, body: string) => void;
+  /** stdout: the run's answer — and, without `--json`, progress and refusals
+   * too. Under `--json` it carries the one JSON document and nothing else. */
   log: (line: string) => void;
+  /** stderr: under `--json`, every line that is not the JSON document — the
+   * replay's progress, a refusal, an unavailable replay. */
+  logErr: (line: string) => void;
   run?: typeof runRegression;
+}
+
+/** Where `qcr regression` writes its report when `--out` names no file: the
+ * operator reports dir (src/homes.ts `operatorReportsDir`), a checkout's
+ * reports/ or the operator state dir's (`stateDir`) for the read-only image
+ * and an installed package. */
+export function regressionReportPath(
+  root: string,
+  stateDir: string,
+  ranAt: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string {
+  return join(
+    operatorReportsDir(root, stateDir, env),
+    `regression-${ranAt.replace(/[:.]/g, "-")}.md`,
+  );
 }
 
 /**
@@ -765,6 +880,13 @@ export async function runRegressionCli(
   args: RegressionArgs,
   deps: RegressionCliDeps,
 ): Promise<number> {
+  // A consumer parses stdout under --json: one document, so every other line
+  // goes to stderr.
+  const note = args.json ? deps.logErr : deps.log;
+  if (args.setPath === undefined) {
+    note(NO_DEFAULT_SET);
+    return 2;
+  }
   let run: RegressionRun;
   try {
     const set = deps.loadCaseSet(args.setPath);
@@ -772,19 +894,19 @@ export async function runRegressionCli(
     // Before building anything expensive — a clone fetch, a pi session — check
     // that this run is allowed to happen at all.
     assertReplaySafe(cases, deps.gate);
-    const replay = await deps.makeReplay(deps.gate);
+    const replay = await deps.makeReplay(deps.gate, note);
     run = await (deps.run ?? runRegression)(cases, {
       replay,
       gate: deps.gate,
-      changeUnderTest: args.changeUnderTest,
+      ...(args.changeUnderTest !== undefined ? { changeUnderTest: args.changeUnderTest } : {}),
     });
   } catch (err) {
     if (err instanceof ReplayRefused) {
-      deps.log(String(err.message));
+      note(String(err.message));
       return 2;
     }
     if (err instanceof ReplayUnavailable) {
-      deps.log(String(err.message));
+      note(String(err.message));
       return 3;
     }
     throw err;
@@ -809,7 +931,7 @@ export async function runRegressionCli(
   return run.exitCode;
 }
 
-/** Read the committed set from disk. Refuses an unreadable or malformed file
+/** Read a case set from disk. Refuses an unreadable or malformed file
  * loudly — `parseCaseSet` already refuses an empty one. */
 export function readCaseSet(path: string): CaseSet {
   return parseCaseSet(JSON.parse(readFileSync(path, "utf8")));

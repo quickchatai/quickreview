@@ -9,7 +9,7 @@
 // wakes through HeldWakeHandoff (src/wakes.ts); the worker treats a daemon
 // that does not know `wakes.take` as one holding no wakes.
 import { join } from "node:path";
-import { IpcError } from "./protocol.js";
+import { IpcError, isRecord, nat } from "./protocol.js";
 
 export const WORKER_SPEC_OP = "worker.spec";
 export const WAKES_TAKE_OP = "wakes.take";
@@ -55,6 +55,10 @@ export interface WorkerSpec {
    * renewed one from the login's dir when pi asks for it. Absent or false:
    * nothing renews it, and a login has to last the whole command. */
   login_owner?: boolean;
+  /** The providers the refresher says it leaves alone (its status file's
+   * `skipped`): `login_owner` does not cover a login of one, which has to
+   * last the whole command. Absent: none. */
+  login_unrenewed?: string[];
   /** The providers the config's pinned models name (modelroute.ts
    * `reviewProviders`). Omitted: the config pins no model. The worker's
    * borrow does not narrow by it: it takes every login that lasts the
@@ -108,10 +112,6 @@ export interface WakesTaken {
   batches: WakeBatch[];
 }
 
-function isRecord(x: unknown): x is Record<string, unknown> {
-  return typeof x === "object" && x !== null && !Array.isArray(x);
-}
-
 function bad(why: string): never {
   throw new IpcError("bad_request", `worker spec: ${why}`);
 }
@@ -132,13 +132,6 @@ function text(o: Record<string, unknown>, key: string): string {
 function abs(o: Record<string, unknown>, key: string): string {
   const x = str(o, key);
   if (!x.startsWith("/")) return bad(`\`${key}\` must be an absolute path`);
-  return x;
-}
-
-function nat(o: Record<string, unknown>, key: string): number {
-  const x = o[key];
-  if (typeof x !== "number" || !Number.isSafeInteger(x) || x < 0)
-    return bad(`\`${key}\` must be a non-negative integer`);
   return x;
 }
 
@@ -200,6 +193,12 @@ export function parseWorkerSpec(raw: unknown): WorkerSpec {
   if (raw["login_owner"] !== undefined) {
     if (typeof raw["login_owner"] !== "boolean") return bad("`login_owner` must be a boolean");
     spec.login_owner = raw["login_owner"];
+  }
+  if (raw["login_unrenewed"] !== undefined) {
+    const p = raw["login_unrenewed"];
+    if (!Array.isArray(p) || p.some((x) => typeof x !== "string" || x === ""))
+      return bad("`login_unrenewed` must be a list of provider names");
+    spec.login_unrenewed = p as string[];
   }
   if (raw["providers"] !== undefined) {
     const p = raw["providers"];

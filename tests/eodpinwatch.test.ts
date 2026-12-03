@@ -366,6 +366,59 @@ describe("window close and verdict", () => {
     expect(h.watch.isOpen()).toBe(false);
   });
 
+  // The window is for the curator's work, and there is none while the sweep
+  // still waits in the companion inbox (the TUI closed all evening).
+  // MUTATION: count the window from `opened` whatever `sweepPending` says
+  // (poll, src/eodpinwatch.ts) — the window closes on idle time, the pins read
+  // "unchanged across" a sweep that has not run, and this fails.
+  it("holds the window while the sweep waits in the inbox, and runs it from when the companion took it", async () => {
+    let waiting = true;
+    const said: string[] = [];
+    const h = harness([[entry("b1", 0, "h1")], [entry("b1", 0, "EDITED")]], {
+      sweepPending: (date) => waiting && date === "2026-08-20",
+      log: (m) => void said.push(m),
+    });
+    await h.watch.wrapInject(async () => {})("x", "2026-08-20");
+    h.advance(5 * 60 * 60_000);
+    h.tick();
+    await h.watch.settled();
+    expect(h.watch.isOpen()).toBe(true);
+    expect(h.reads).toBe(1);
+    expect(said.filter((l) => l.includes("unchanged"))).toEqual([]);
+    expect(said.some((l) => l.includes("still waiting in the companion inbox"))).toBe(true);
+
+    waiting = false;
+    h.advance(60_000);
+    h.tick();
+    await h.watch.settled();
+    h.advance(89 * 60_000);
+    h.tick();
+    await h.watch.settled();
+    expect(h.watch.isOpen()).toBe(true); // 89 of its 90 minutes
+    h.advance(60_000);
+    h.tick();
+    await h.watch.settled();
+    expect(h.watch.isOpen()).toBe(false);
+    expect(h.reads).toBe(2);
+    expect(h.anomalies[0]!.kind).toBe(PINNED_MODIFIED_KIND);
+  });
+
+  it("falls back to the window timer when the inbox check throws", async () => {
+    const h = harness([[entry("b1", 0, "h1")], [entry("b1", 0, "h1")]], {
+      sweepPending: () => {
+        throw new Error("EACCES");
+      },
+    });
+    await h.watch.wrapInject(async () => {})("x");
+    h.advance(60_000);
+    h.tick();
+    h.advance(91 * 60_000);
+    h.tick();
+    await h.watch.settled();
+    expect(h.watch.isOpen()).toBe(false);
+    expect(h.anomalies).toEqual([]);
+  });
+
   it("falls back to the window timer when the digest check throws", async () => {
     const h = harness([[entry("b1", 0, "h1")], [entry("b1", 0, "h1")]], {
       digestReady: () => {

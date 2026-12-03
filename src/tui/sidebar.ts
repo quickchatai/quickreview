@@ -28,6 +28,7 @@
 // (msg.ts) is the thing you actually want, and it is for sessions you are NOT
 // focused on.
 import type { CompanionConfig } from "../config.js";
+import { literalKeyGroups, sendKeysArgs } from "../tmux.js";
 import type { DockerRunner } from "./companion.js";
 import { ACCENT, BAD, MUTED, OK, RESET, SEP, WARN } from "./design.js";
 import { displayWidth, fit } from "./paint.js";
@@ -141,6 +142,11 @@ export interface SidebarView {
    * where startup reports — never the normal screen, whose lines the alt
    * screen would erase. Optional so a bare caller paints a plain mirror. */
   startup?: string[];
+  /** A companion start is ahead or in flight. `false` once one has ended
+   * without the companion up and no retry runs — the checklist stays on
+   * screen with its ✗, so the checklist cannot be what says "starting".
+   * Unset, a bare caller's checklist reads as a start in progress. */
+  starting?: boolean;
   /** The mirror has carried content at least once in this session. Once true
    * the bring-up checklist NEVER comes back, however empty a capture is.
    *
@@ -155,6 +161,9 @@ export const SIDEBAR_PLACEHOLDER = "ask the companion — ⏎ sends";
 export const SIDEBAR_OFF = "companion off";
 /** Shown while the bring-up is still running. */
 export const SIDEBAR_STARTING = "starting up — progress above";
+/** Shown once a start has ended without the companion up and none is running:
+ * the checklist stays, because its ✗ line is the diagnosis. */
+export const SIDEBAR_DOWN = "companion down — the ✗ above says why";
 
 /** Draft text is ONE line: CR/LF/tab from a paste would break the row
  * discipline (and tmux send-keys would submit mid-paste). */
@@ -221,11 +230,17 @@ function hintContent(view: SidebarView): string {
   // Starting is not "off": while the bring-up is still running the column is on
   // screen at its real width with the progress in it, and saying "companion
   // off" there would be the same class of lie as a DRY-RUN badge with no
-  // heartbeat behind it.
+  // heartbeat behind it. Nor is a failed start still "starting": once it has
+  // ended with no retry running, the column says the companion is down.
   if (view.off !== undefined) return ` ${MUTED}${SIDEBAR_OFF} — ${view.off}${RESET}`;
   if (!view.available) {
-    const starting = (view.startup ?? []).length > 0 && view.mirrored !== true;
-    return ` ${MUTED}${starting ? SIDEBAR_STARTING : SIDEBAR_OFF}${RESET}`;
+    const checklist = (view.startup ?? []).length > 0 && view.mirrored !== true;
+    const said = !checklist
+      ? SIDEBAR_OFF
+      : view.starting === false
+        ? SIDEBAR_DOWN
+        : SIDEBAR_STARTING;
+    return ` ${MUTED}${said}${RESET}`;
   }
   if (view.focused) return ` ${ACCENT}▶${RESET} ${MUTED}keys go to pi · Ctrl-q releases${RESET}`;
   return ` ${MUTED}❯ ${SIDEBAR_PLACEHOLDER} · drag left edge${RESET}`;
@@ -312,7 +327,7 @@ export function paintSidebar(view: SidebarView, width: number, rows: number): st
   const showStartup = view.lines.length === 0 && startup.length > 0 && view.mirrored !== true;
   if (divider === 1) {
     const label = showStartup
-      ? `${MUTED}starting${RESET}`
+      ? `${MUTED}${view.starting === false ? "startup" : "starting"}${RESET}`
       : view.offset > 0
         ? `${ACCENT}↑${view.offset}${RESET}`
         : `${view.focused ? ACCENT : MUTED}session${RESET}`;
@@ -420,6 +435,8 @@ export class CompanionSidebar {
     private readonly docker: DockerRunner,
     private readonly opts: {
       available?: () => boolean;
+      /** A companion start is ahead or in flight (SidebarView.starting). */
+      starting?: () => boolean;
       onUpdate?: () => void;
       now?: () => number;
       /**
@@ -506,6 +523,7 @@ export class CompanionSidebar {
       offset: this.offset,
       alerts: this.alerts,
       startup: this.startup,
+      ...(this.opts.starting ? { starting: this.opts.starting() } : {}),
       mirrored: this.mirrored,
     };
   }
@@ -583,13 +601,16 @@ export class CompanionSidebar {
     const onCopy = this.opts.onCopy;
     const seq = ++this.bufferReadStarted;
     this.bufferReading = newest;
+    const recordFailure = (): void => {
+      this.bufferFailures =
+        this.bufferFailures.buffer === newest
+          ? { buffer: newest, count: this.bufferFailures.count + 1 }
+          : { buffer: newest, count: 1 };
+    };
     const settle = (ok: boolean, text: string): void => {
       if (!ok) {
         if (this.bufferReading === newest) this.bufferReading = undefined;
-        this.bufferFailures =
-          this.bufferFailures.buffer === newest
-            ? { buffer: newest, count: this.bufferFailures.count + 1 }
-            : { buffer: newest, count: 1 };
+        recordFailure();
         return;
       }
       if (seq < this.bufferReadDelivered) {
@@ -607,11 +628,7 @@ export class CompanionSidebar {
           copied = false;
         }
         if (copied) this.lastBuffer = newest;
-        else
-          this.bufferFailures =
-            this.bufferFailures.buffer === newest
-              ? { buffer: newest, count: this.bufferFailures.count + 1 }
-              : { buffer: newest, count: 1 };
+        else recordFailure();
         if (this.bufferReading === newest) this.bufferReading = undefined;
       });
     };
@@ -622,11 +639,12 @@ export class CompanionSidebar {
       .catch(() => settle(false, ""));
   }
 
-  /** Literal text (`send-keys -l`) then Enter — two invocations, because `-l`
-   * is a flag of the command and Enter must arrive as a named key. */
+  /** Literal text (`send-keys -l`) then Enter — separate invocations, because
+   * `-l` is a flag of the command and Enter must arrive as a named key (and a
+   * trailing `;`, tmux's separator, as a key code: literalKeyGroups). */
   async send(text: string): Promise<void> {
     await this.inOrder(async () => {
-      await this.tmux(["-l", "--", sidebarInputText(text)]);
+      for (const group of literalKeyGroups(sidebarInputText(text))) await this.tmux(group);
       await this.tmux(["Enter"]);
     });
     this.offset = 0; // a send always returns the mirror to the live tail
@@ -647,7 +665,8 @@ export class CompanionSidebar {
   /** Every write into pi's input line runs after the one before it has
    * landed. Callers fire one send per stdin event without awaiting, and each
    * is its own `docker exec` — unqueued, a slow "a" lets the Enter typed
-   * after it reach tmux first. A failed send rejects its own caller only. */
+   * after it reach tmux first. A failed send rejects its own caller and cancels the
+   * sends already queued behind it (the generation check below). */
   private sendGeneration = 0;
 
   private inOrder(job: () => Promise<void>): Promise<void> {
@@ -713,7 +732,7 @@ export class CompanionSidebar {
 
   private async tmux(args: string[]): Promise<void> {
     const res = await this.docker(
-      ["exec", this.cfg.container_name, "tmux", "send-keys", "-t", this.cfg.session, ...args],
+      ["exec", this.cfg.container_name, "tmux", ...sendKeysArgs(this.cfg.session, args)],
       {
         timeoutMs: 5_000,
       },

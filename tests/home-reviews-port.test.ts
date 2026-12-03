@@ -4,9 +4,9 @@
 // daemon's status snapshot as a value: what each method asks of the reviewer
 // and what it answers. No model runs and nothing is posted.
 import { afterAll, describe, expect, it } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative, sep } from "node:path";
 import {
   lastJson,
   parseRunStatus,
@@ -14,11 +14,27 @@ import {
   type QcrResult,
   type ReviewsPortDeps,
 } from "../src/home/reviews.js";
-import { realReviewsPort } from "../src/home/adapters.js";
+import {
+  homeReviewConfig,
+  homeReviewMemory,
+  realReviewsPort,
+  reviewCli,
+} from "../src/home/adapters.js";
+import { setTomlKey } from "../src/onboard/steps/ingress.js";
+import { loadOneShotConfig } from "../src/homes.js";
+import { assetRoot } from "@quickchatai/pi-quickreview/src/assetroot.js";
+import { detachedEntry } from "../src/reviewdetach.js";
 import type { DaemonSnapshot } from "../src/home/daemonstatus.js";
+import { homeForwardRequest, reviewMemoryHold } from "../src/home/memory.js";
+import { stepAdapters } from "../src/home/adapters.js";
+import type { StepForward } from "../src/onboard/stepforward.js";
+import { CHOICE_KEYS } from "../src/onboard/choices.js";
+import { REVIEW_MEMORY_URL_ENV } from "../src/tui/memoryurl.js";
+import { sandboxRoot } from "../src/config.js";
 import type { Known } from "../src/home/ports.js";
 import type { ProcessRunner } from "../src/onboard/engine.js";
 
+const ROOT = join(import.meta.dirname, "..");
 const tmp = mkdtempSync(join(tmpdir(), "home-reviews-"));
 /** A known answer's value; an unknown one fails the case with its reason. */
 const value = <T>(k: Known<T>): T => {
@@ -35,7 +51,7 @@ interface Rig {
   /** What the daemon's status snapshot answers. */
   snap: DaemonSnapshot;
   qcrCalls: string[][];
-  launched: Array<{ runId: string; argv: string[] }>;
+  launched: Array<{ runId: string; argv: string[]; env?: Readonly<Record<string, string>> }>;
   killed: number[];
   live: Set<number>;
   posted: string[];
@@ -72,8 +88,12 @@ function rig(o: { qcr?: (args: readonly string[]) => Partial<QcrResult> } = {}):
         const repo = args[args.indexOf("--repo") + 1]!;
         return { ok: true, key: `pr:${repo}#${args[0]}`, label: `PR ${repo}#${args[0]}` };
       },
-      launch: (l) => {
-        launched.push({ runId: l.runId, argv: l.argv });
+      launch: (l, env) => {
+        launched.push({
+          runId: l.runId,
+          argv: l.argv,
+          ...(env && Object.keys(env).length > 0 ? { env } : {}),
+        });
         live.add(++pid);
         return { ok: true, pid };
       },
@@ -101,6 +121,7 @@ function seedRun(
     result?: unknown;
     stoppedAt?: number;
     pid?: number | null;
+    container?: string;
   },
 ): string {
   const dir = join(r.deps.registry, "runs", id);
@@ -115,6 +136,7 @@ function seedRun(
       label: `PR ${repo}#${pr}`,
       argv: [String(pr), "--repo", repo, "--to", "file", "--out", `/reports/pr-${pr}.md`],
       pid: o.pid === undefined ? null : o.pid,
+      ...(o.container !== undefined ? { container: o.container } : {}),
       started_at: o.startedAt ?? NOW - 60_000,
     }),
   );
@@ -278,6 +300,21 @@ describe("preview", () => {
       ok: false,
       why: "no model credential: sign in to a model provider (qcr login), then review again",
     });
+    // A priced preview that names a refusal: a start would be refused, so it
+    // is no quote whatever its price.
+    // MUTATION: read the refusal only under an `unknown` basis again
+    // (src/home/reviews.ts parsePreview) - the price is offered and the start
+    // then refused, and this fails.
+    expect(
+      await previewOf({
+        ...PLAN,
+        model: { spec: "alpha/measured-model" },
+        price_basis: "measured",
+        estimate_usd: 1.5,
+        cap_usd: 3,
+        refusal: { code: "login-too-short", text: "the beta login is too short: sign in again" },
+      }),
+    ).toEqual({ ok: false, why: "the beta login is too short: sign in again" });
     // a basis that has an estimate, and none given
     expect(
       await previewOf({ ...PLAN, price_basis: "measured", estimate_usd: null, cap_usd: null }),
@@ -393,6 +430,49 @@ describe("start, status and stop over the registry", () => {
     });
   });
 
+  // MUTATION: read only the result's `findings` in parseRunStatus
+  // (src/home/reviews.ts) - a re-review that found nothing new reads clean
+  // while its earlier findings are still open, and this fails.
+  it("a re-review's findings are its new ones and the earlier ones still open", async () => {
+    const r = rig();
+    const open = {
+      path: "src/a.ts",
+      line: 9,
+      severity: "P1",
+      title: "still broken",
+      lens: "pass-x--deep",
+      head_sha: "abc",
+    };
+    // a delta round that found nothing new
+    seedRun(r, "d1", {
+      exit: { code: 0, at: NOW - 1_000 },
+      result: { ...RESULT, findings: {}, still_open: [open] },
+    });
+    // a head unchanged since the last review: nothing reviewed, the rest still open
+    seedRun(r, "d2", {
+      pr: 4,
+      exit: { code: 0, at: NOW - 1_000 },
+      result: {
+        schema_version: 2,
+        ok: true,
+        unchanged: true,
+        cost_usd: 0,
+        still_open: [{ ...open, severity: null }],
+      },
+    });
+    const port = reviewsPort(r.deps);
+    const finding = { path: "src/a.ts", line: 9, title: "still broken", lens: "pass-x--deep" };
+    expect(value(await port.status("d1")).result?.findings).toEqual([
+      { ...finding, severity: "P1" },
+    ]);
+    expect(value(await port.status("d2")).result?.findings).toEqual([
+      { ...finding, severity: "P3" },
+    ]);
+    const m = value(await port.latest("acme/widgets"));
+    expect(m.get(3)).toMatchObject({ findings: 1, high: 1 });
+    expect(m.get(4)).toMatchObject({ findings: 1, high: 0 });
+  });
+
   it("a failed run carries why; a stopped one reads stopped; an unknown id is unknown", async () => {
     const r = rig();
     seedRun(r, "f1", {
@@ -418,6 +498,22 @@ describe("start, status and stop over the registry", () => {
     expect(await port.stop("run1")).toMatchObject({ ok: false });
   });
 
+  // MUTATION: drop the container check from the port's stop
+  // (src/home/reviews.ts) - the run is marked stopped and its lock freed
+  // while its container keeps reviewing, and this fails.
+  it("stop refuses a run that is a container of its own, and marks nothing", async () => {
+    const r = rig();
+    const dir = seedRun(r, "c1", { container: "qcr-review-c1" });
+    const port = reviewsPort(r.deps);
+    expect(await port.stop("c1")).toEqual({
+      ok: false,
+      why: "review c1 runs in its own container (qcr-review-c1): stop it on the host with `qcr review stop c1`",
+    });
+    expect(existsSync(join(dir, "stopped.json"))).toBe(false);
+    expect(r.killed).toEqual([]);
+    expect(await port.status("c1")).toMatchObject({ value: { state: "running" } });
+  });
+
   it("runs lists the repo's runs oldest first, for re-attaching", async () => {
     const r = rig();
     seedRun(r, "a", { startedAt: NOW - 3_000, exit: { code: 0 }, result: RESULT });
@@ -429,6 +525,193 @@ describe("start, status and stop over the registry", () => {
       ["a", "done", 3],
       ["b", "running", 5],
     ]);
+  });
+});
+
+// The reviews the home starts run on this machine, outside the compose
+// network where the config names the memory engine by its service name. The
+// home holds a memory forward open while they run (src/home/memory.ts
+// `reviewMemoryHold`) and points each one at it; memory never delays one.
+describe("memory for the reviews started here", () => {
+  const BASE = "http://127.0.0.1:1933";
+  const flush = (): Promise<void> => new Promise((res) => setImmediate(res));
+  /** A forward whose opening the case settles by hand, and its stops. */
+  function forward(on = true) {
+    const f = {
+      opens: 0,
+      stops: 0,
+      answer: (_: StepForward | null): void => {},
+      hold: reviewMemoryHold({
+        on: () => on,
+        baseUrl: BASE,
+        open: () => {
+          f.opens++;
+          return new Promise<StepForward | null>((res) => {
+            f.answer = res;
+          });
+        },
+      }),
+      opened: (): StepForward => ({ started: true, detail: "opened", stop: () => f.stops++ }),
+    };
+    return f;
+  }
+
+  // MUTATION: launch without the hold's env in reviewsPort's start — the run
+  // asks the config's memory host, which this machine cannot resolve: this fails.
+  // MUTATION: await the forward's opening before the launch — the start waits
+  // on memory, and never resolves here: this fails.
+  it("points the run at the forward, opened beside the start and never waited for", async () => {
+    const r = rig();
+    const f = forward();
+    const port = reviewsPort({ ...r.deps, memory: f.hold });
+    // the forward is still opening when the start has launched and answered
+    const s = await port.start("acme/widgets", 3, "k");
+    expect(s).toMatchObject({ ok: true, runId: "run1" });
+    expect(f.opens).toBe(1);
+    expect(r.launched[0]!.env).toEqual({ [REVIEW_MEMORY_URL_ENV]: BASE });
+    f.answer(f.opened());
+    await flush();
+    // A second review while the first runs shares the same forward.
+    await port.start("acme/widgets", 4, "k");
+    expect(f.opens).toBe(1);
+    expect(r.launched[1]!.env).toEqual({ [REVIEW_MEMORY_URL_ENV]: BASE });
+  });
+
+  // MUTATION: drop the settle in reviewsPort's status — the forward the home
+  // opened stays bound after its reviews are over: this fails.
+  it("holds the forward while its reviews run, and closes it once none does", async () => {
+    const r = rig();
+    const f = forward();
+    const port = reviewsPort({ ...r.deps, memory: f.hold });
+    await port.start("acme/widgets", 3, "k");
+    await port.start("acme/widgets", 4, "k");
+    f.answer(f.opened());
+    await flush();
+    const [p1, p2] = [...r.live];
+    await port.status("run1");
+    await flush();
+    expect(f.stops).toBe(0);
+    r.live.delete(p1!); // the first is over, the second still runs
+    await port.status("run1");
+    await flush();
+    expect(f.stops).toBe(0);
+    r.live.delete(p2!);
+    await port.status("run2");
+    await flush();
+    expect(f.stops).toBe(1);
+    // A later review opens a forward again.
+    await port.start("acme/widgets", 5, "k");
+    await flush();
+    expect(f.opens).toBe(2);
+  });
+
+  it("with memory off for its reviews, a run is pointed nowhere and nothing is opened", async () => {
+    const r = rig();
+    const f = forward(false);
+    const port = reviewsPort({ ...r.deps, memory: f.hold });
+    expect((await port.start("acme/widgets", 3, "k")).ok).toBe(true);
+    expect(r.launched[0]!.env).toBeUndefined();
+    expect(f.opens).toBe(0);
+  });
+
+  it("a forward that cannot open costs the review nothing, and the next review tries again", async () => {
+    const r = rig();
+    const f = forward();
+    const port = reviewsPort({ ...r.deps, memory: f.hold });
+    expect((await port.start("acme/widgets", 3, "k")).ok).toBe(true);
+    f.answer(null); // nothing answered: the review goes without, and says so
+    await flush();
+    expect((await port.start("acme/widgets", 4, "k")).ok).toBe(true);
+    expect(f.opens).toBe(2);
+  });
+
+  it("a start that fails holds nothing open; the home's session end closes what is held", async () => {
+    const r = rig();
+    const f = forward();
+    const port = reviewsPort({ ...r.deps, memory: f.hold });
+    await port.start("acme/widgets", 3, "k");
+    f.answer(f.opened());
+    await flush();
+    // refused: PR 3 is under review already, and run1 still holds the forward
+    expect((await port.start("acme/widgets", 3, "k")).ok).toBe(false);
+    await flush();
+    expect(f.stops).toBe(0);
+    port.close?.();
+    await flush();
+    expect(f.stops).toBe(1);
+  });
+
+  // MUTATION: return true from homeReviewMemory's `on` — a review on an
+  // install with memory off is pointed at a loopback port nothing answers
+  // on, and a forward is opened for nothing: this fails.
+  it("the real gate: memory on in the install's config and a reviewer key, else nothing", () => {
+    const root = mkdtempSync(join(tmp, "gate-"));
+    const secrets = join(root, "secrets");
+    mkdirSync(secrets);
+    const configPath = join(root, "config.toml");
+    const fixture = readFileSync(join(ROOT, "tests", "fixtures", "config.toml"), "utf8");
+    const base = setTomlKey(fixture, "github", "secrets_dir", secrets)!;
+    // the server route with no alias: a forward has nowhere to go, so the
+    // case opens nothing however the gate answers
+    mkdirSync(join(root, "state", "onboarding"), { recursive: true });
+    writeFileSync(
+      join(root, "state", "onboarding", "checklist.json"),
+      JSON.stringify({
+        version: 1,
+        completed_at: null,
+        steps: {},
+        choices: { [CHOICE_KEYS.topology]: "vm" },
+      }),
+    );
+    const begin = () =>
+      homeReviewMemory(
+        { HOME: join(root, "home") },
+        { root, configPath: () => configPath },
+      ).begin();
+    writeFileSync(configPath, base);
+    expect(begin().env).toEqual({}); // no reviewer key yet
+    writeFileSync(join(secrets, "openviking_reviewer_key"), "k\n");
+    expect(begin().env).toEqual({ [REVIEW_MEMORY_URL_ENV]: "http://127.0.0.1:1933" });
+    const off = base.replace(/(\[openviking\][\s\S]*?\n)enabled = true/, "$1enabled = false");
+    expect(off).not.toBe(base);
+    writeFileSync(configPath, off);
+    expect(begin().env).toEqual({});
+    rmSync(configPath);
+    expect(begin().env).toEqual({}); // a config that cannot be read is off
+  });
+
+  // MUTATION: build the home's request without the recorded topology — the
+  // server route's reviews are pointed at a local docker exec: this fails.
+  it("opens the memory step's own forward for this install: the compose sidecar, or the server over ssh", () => {
+    const root = mkdtempSync(join(tmp, "stack-"));
+    const configPath = join(root, "config.toml");
+    writeFileSync(configPath, "dry_run = true\n");
+    const adapters = stepAdapters(root, () => configPath)(() => {});
+    const local = homeForwardRequest(adapters, BASE);
+    expect(local).toMatchObject({ baseUrl: BASE, repoRoot: sandboxRoot() });
+    expect(local?.sshHost).toBeUndefined();
+    const checklist = (choices: Record<string, unknown>): void => {
+      mkdirSync(join(root, "state", "onboarding"), { recursive: true });
+      writeFileSync(
+        join(root, "state", "onboarding", "checklist.json"),
+        JSON.stringify({
+          version: 1,
+          created_at: "2026-12-01T00:00:00Z",
+          updated_at: "2026-12-01T00:00:00Z",
+          completed_at: null,
+          steps: {},
+          choices,
+        }),
+      );
+    };
+    checklist({ [CHOICE_KEYS.topology]: "vm", [CHOICE_KEYS.sshAlias]: "review-box" });
+    expect(homeForwardRequest(adapters, BASE)).toMatchObject({
+      baseUrl: BASE,
+      sshHost: "review-box",
+    });
+    // the server route with no alias recorded: nowhere to forward to
+    checklist({ [CHOICE_KEYS.topology]: "vm" });
+    expect(homeForwardRequest(adapters, BASE)).toBeNull();
   });
 });
 
@@ -477,6 +760,36 @@ describe("status's live lens activity", () => {
         },
       ],
     });
+  });
+
+  // A review stopped at its spend cap exits failed with `partial: true`, its
+  // findings so far and what it spent. MUTATION: drop `partial` from
+  // parseRunStatus's result — this fails.
+  it("a run stopped at its spend cap keeps its partial findings, its cost and says partial", () => {
+    const s = parseRunStatus(
+      {
+        run_id: "c1",
+        state: "failed",
+        target: "PR acme/widgets#3",
+        started_at: NOW,
+        ended_at: NOW + 60_000,
+        result: {
+          ok: false,
+          partial: true,
+          findings: {
+            P1: [{ severity: "P1", path: "src/a.ts", line: 2, title: "b", lens: "pass-x--deep" }],
+          },
+          cost_usd: 2.7,
+        },
+      },
+      [],
+    );
+    expect(s?.result).toEqual({
+      findings: [{ severity: "P1", path: "src/a.ts", line: 2, title: "b", lens: "pass-x--deep" }],
+      costUsd: 2.7,
+      partial: true,
+    });
+    expect(s?.errors).toEqual([]);
   });
 
   it("finds the last JSON object a command printed", () => {
@@ -548,6 +861,18 @@ describe("the Reviewed list's sources", () => {
     });
   });
 
+  // GitHub names one repository in any case: a run the person started as
+  // `--repo Acme/Widgets` reviewed this repository's PR.
+  // MUTATION: compare the run's repo case-sensitively in reviewsPort's `views`
+  // (src/home/reviews.ts) — this fails.
+  it("a run of the repository under another spelling is this repository's", async () => {
+    const r = rig();
+    seedRun(r, "a", { repo: "Acme/Widgets", pr: 3, exit: { code: 0, at: NOW }, result: RESULT });
+    seedRun(r, "o", { repo: "other/repo", pr: 4, exit: { code: 0, at: NOW }, result: RESULT });
+    const m = value(await reviewsPort(r.deps).latest("acme/widgets"));
+    expect([...m.keys()]).toEqual([3]);
+  });
+
   it("auto-review's half: the daemon's reviewed PRs, Unknown when its status cannot be read", async () => {
     const r = rig();
     const port = reviewsPort(r.deps);
@@ -570,15 +895,17 @@ describe("the Reviewed list's sources", () => {
       kind: "text",
       text: JSON.stringify({
         written_at: "2026-10-26T11:00:00Z",
+        repo: "acme/widgets",
         prs: [
           {
             number: 3,
             state: "REVIEWED",
             rounds: 2,
             last_verdict: "COMMENT",
+            last_verdict_at: "2026-10-26T09:00:00Z",
             updated_at: "2026-10-26T10:00:00Z",
           },
-          { number: 4, state: "NEW", rounds: 0, last_verdict: null },
+          { number: 4, state: "NEW", rounds: 0, last_verdict: null, last_verdict_at: null },
         ],
       }),
     };
@@ -589,7 +916,81 @@ describe("the Reviewed list's sources", () => {
       findings: null,
       high: null,
       by: "auto",
-      at: Date.parse("2026-10-26T10:00:00Z"),
+      at: Date.parse("2026-10-26T09:00:00Z"),
+    });
+  });
+
+  // MUTATION: drop the repository check from autoRounds (src/home/reviews.ts)
+  // - another repository's PR #3 reads as this one's reviewed #3, and this fails.
+  it("auto-review's verdicts are the repository's only when the daemon reviews it", async () => {
+    const r = rig();
+    const port = reviewsPort(r.deps);
+    const prs = [
+      {
+        number: 3,
+        rounds: 1,
+        last_verdict: "COMMENT",
+        last_verdict_at: "2026-10-26T09:00:00Z",
+      },
+    ];
+    r.snap = { kind: "text", text: JSON.stringify({ repo: "other/repo", prs }) };
+    expect(await port.autoRounds("acme/widgets")).toEqual({ kind: "known", value: new Map() });
+    // GitHub's names are case-insensitive
+    r.snap = { kind: "text", text: JSON.stringify({ repo: "Acme/Widgets", prs }) };
+    expect([...value(await port.autoRounds("acme/widgets")).keys()]).toEqual([3]);
+    // an older daemon names no repository: whose PRs they are is not known
+    r.snap = { kind: "text", text: JSON.stringify({ prs }) };
+    expect(await port.autoRounds("acme/widgets")).toEqual({
+      kind: "unknown",
+      why: "auto-review's status does not say which repository it reviews",
+    });
+  });
+
+  // MUTATION: date an auto review by the row's `updated_at` again
+  // (src/home/reviews.ts autoRounds) - a title edit after the verdict makes
+  // the old verdict outrank a newer review of your own, and this fails.
+  it("an auto review is dated by when its verdict's round finished, not the PR row's update", async () => {
+    const r = rig();
+    seedRun(r, "mine", {
+      pr: 3,
+      startedAt: Date.parse("2026-10-26T09:30:00Z"),
+      exit: { code: 0, at: Date.parse("2026-10-26T09:40:00Z") },
+      result: RESULT,
+    });
+    r.snap = {
+      kind: "text",
+      text: JSON.stringify({
+        repo: "acme/widgets",
+        prs: [
+          {
+            number: 3,
+            rounds: 1,
+            last_verdict: "COMMENT",
+            last_verdict_at: "2026-10-26T09:00:00Z",
+            // the title was edited after both reviews
+            updated_at: "2026-10-26T11:00:00Z",
+          },
+        ],
+      }),
+    };
+    const port = reviewsPort(r.deps);
+    const auto = value(await port.autoRounds("acme/widgets")).get(3)!;
+    const mine = value(await port.latest("acme/widgets")).get(3)!;
+    expect(auto.at).toBe(Date.parse("2026-10-26T09:00:00Z"));
+    expect(mine.at).toBeGreaterThan(auto.at);
+    // a verdict with no time: when it was reviewed is not known
+    r.snap = {
+      kind: "text",
+      text: JSON.stringify({
+        repo: "acme/widgets",
+        prs: [
+          { number: 3, rounds: 1, last_verdict: "COMMENT", updated_at: "2026-10-26T11:00:00Z" },
+        ],
+      }),
+    };
+    expect(await port.autoRounds("acme/widgets")).toEqual({
+      kind: "unknown",
+      why: "auto-review's status does not say when it reviewed #3",
     });
   });
 
@@ -600,6 +1001,7 @@ describe("the Reviewed list's sources", () => {
       kind: "text",
       text: JSON.stringify({
         written_at: "2026-10-26T11:00:00Z",
+        repo: "acme/widgets",
         prs: [
           // the first round is still running
           {
@@ -611,7 +1013,13 @@ describe("the Reviewed list's sources", () => {
           // its one round failed: counted, but no verdict was ever recorded
           { number: 6, rounds: 1, last_verdict: null },
           // a second round runs after a finished first: that one is a review
-          { number: 7, rounds: 2, last_verdict: "APPROVE", current_round: { round_no: 2 } },
+          {
+            number: 7,
+            rounds: 2,
+            last_verdict: "APPROVE",
+            last_verdict_at: "2026-10-26T10:00:00Z",
+            current_round: { round_no: 2 },
+          },
         ],
       }),
     };
@@ -665,7 +1073,15 @@ describe("the real port's auto-review half", () => {
             code: 0,
             stdout: JSON.stringify({
               written_at: "2026-10-26T11:00:00Z",
-              prs: [{ number: 9, rounds: 1, last_verdict: "COMMENT" }],
+              repo: "acme/widgets",
+              prs: [
+                {
+                  number: 9,
+                  rounds: 1,
+                  last_verdict: "COMMENT",
+                  last_verdict_at: "2026-10-26T10:00:00Z",
+                },
+              ],
             }),
             stderr: "",
           };
@@ -680,5 +1096,53 @@ describe("the real port's auto-review half", () => {
         c.includes("--project-directory /stack exec -T daemon cat /opt/qcr/state/status.json"),
       ),
     ).toBe(true);
+  });
+});
+
+describe("the real port's CLI", () => {
+  /** The top-level directories the release image copies into the app root
+   * (docker/Dockerfile's `COPY … ./<dir>` lines). */
+  const imageDirs = (): string[] =>
+    readFileSync(join(ROOT, "docker", "Dockerfile"), "utf8")
+      .split("\n")
+      .flatMap((l) => {
+        const m = /^COPY (?:--from=\S+ )?\S+ \.\/([^/\s]+)/.exec(l.trim());
+        return m ? [m[1]!] : [];
+      });
+
+  // MUTATION: run the reviews through join(sandboxRoot(), "bin", "qcr.js")
+  // again (src/home/adapters.ts reviewCli) - the release image has no bin/,
+  // so the Docker home's preview and start find no entry, and this fails.
+  it("runs the bin's front door beside the app's modules, which the release image carries", () => {
+    const cli = reviewCli({ HOME: "/h" }, "/state/home");
+    expect(cli).toMatchObject({ execPath: process.execPath, cwd: "/state/home" });
+    // the entry the detached driver runs too (`dist/src/qcrbin.js` when built)
+    expect(cli.bin).toBe(detachedEntry());
+    const dirs = imageDirs();
+    expect(dirs).toEqual(expect.arrayContaining(["dist", "src"]));
+    expect(dirs).not.toContain("bin");
+    expect(dirs).toContain(relative(ROOT, cli.bin).split(sep)[0]);
+  });
+});
+
+describe("the real port's config", () => {
+  /** The config `qcr review` runs on, as src/reviewcli.ts loads it. */
+  const reviewsOwn = (env: Record<string, string>) =>
+    loadOneShotConfig({ root: assetRoot(), env, secretsOverride: env["QC_SECRETS_DIR"] }).cfg;
+
+  // MUTATION: drop `secretsOverride` from homeReviewConfig (src/home/adapters.ts)
+  // - the post resolves its credential from the default secrets dir while the
+  // review read the PR from $QC_SECRETS_DIR's App, posting as another identity,
+  // and this fails.
+  it("posts on the secrets dir the review ran on, the wizards' override below a configured one", () => {
+    const dir = mkdtempSync(join(tmp, "config-"));
+    const file = join(dir, "config.toml");
+    writeFileSync(file, "dry_run = true\n");
+    const env = { HOME: join(dir, "home"), QCR_CONFIG: file, QC_SECRETS_DIR: "/srv/qc-secrets" };
+    expect(homeReviewConfig(env).github.secrets_dir).toBe("/srv/qc-secrets");
+    expect(homeReviewConfig(env).github.secrets_dir).toBe(reviewsOwn(env).github.secrets_dir);
+    writeFileSync(file, 'dry_run = true\n[github]\nsecrets_dir = "/srv/configured"\n');
+    expect(homeReviewConfig(env).github.secrets_dir).toBe("/srv/configured");
+    expect(homeReviewConfig(env).github.secrets_dir).toBe(reviewsOwn(env).github.secrets_dir);
   });
 });

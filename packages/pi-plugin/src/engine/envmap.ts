@@ -35,7 +35,7 @@ export const EXTENSION_ENV: Readonly<Record<string, ExtensionEnvEntry>> = {
   // ---- QCR_*: the session's identity and where it lives
   QCR_PR: {
     kind: "extension-config",
-    readers: ["ledger-pin.ts"],
+    readers: ["debug-round.ts", "ledger-pin.ts"],
     note: "the session's own PR number; absent outside a PR session",
   },
   QCR_PR_META: {
@@ -50,8 +50,15 @@ export const EXTENSION_ENV: Readonly<Record<string, ExtensionEnvEntry>> = {
   },
   QCR_SANDBOX_ROOT: {
     kind: "extension-config",
-    readers: ["bash-guard.ts", "cli/bash-guard-ambient.ts", "inject-bridge.ts", "ledger-pin.ts"],
-    note: "the sandbox the session runs in; also a relocator bash-guard refuses in a command",
+    readers: [
+      "bash-guard.ts",
+      "cli/bash-guard-ambient.ts",
+      "debug-round.ts",
+      "inject-bridge.ts",
+      "ledger-pin.ts",
+      "lens.ts",
+    ],
+    note: "the sandbox the session runs in (its reviewer stub is the lens passes' context file); also a relocator bash-guard refuses in a command",
   },
   QCR_WORKTREE: {
     kind: "extension-config",
@@ -145,6 +152,16 @@ export const EXTENSION_ENV: Readonly<Record<string, ExtensionEnvEntry>> = {
     readers: ["debug-round.ts"],
     note: "where a bot debug round keeps its lens ledger and lens JSONLs",
   },
+  QCR_DEBUG_LIVE_ROUND: {
+    kind: "extension-config",
+    readers: ["debug-round.ts"],
+    note: "a bot debug round's number: its main session's events go to the round's LiveEvent log, which the pane's entry projects into the round-progress snapshot",
+  },
+  QCR_DEBUG_BASH_ALLOWLIST: {
+    kind: "extension-config",
+    readers: ["debug-round.ts", "pane-bash.ts"],
+    note: "on an interactive review pi's own env: the model's bash draws its env from an allowlist of it, never this pi's whole env (a provider key in it reaches no command). =1 a round's (the one-shot debug pi); =bot the reviewer's, the bot main session's (the daemon's takeover and debug panes)",
+  },
   QCR_SESSION_BRIDGE_GENERATION: {
     kind: "extension-config",
     readers: ["inject-bridge.ts"],
@@ -157,6 +174,16 @@ export const EXTENSION_ENV: Readonly<Record<string, ExtensionEnvEntry>> = {
   },
 
   // ---- QCR_*: lens launching
+  QCR_LENS_AGENTS_DIR: {
+    kind: "extension-config",
+    readers: ["lens.ts"],
+    note: "where an interactive pi's lens agents are, when not its agent dir's own agents/ (the native companion names the shipped set)",
+  },
+  QCR_LENS_LEDGER_FILE: {
+    kind: "extension-config",
+    readers: ["lens.ts"],
+    note: "where an interactive pi with no round (no QCR_LEDGER_FILE) appends its lens ledger, when not its agent dir (the native companion names its per-install dir; its lens sessions do not move)",
+  },
   QCR_SUBAGENT_MAX_CONCURRENCY: {
     kind: "extension-config",
     readers: ["setup.ts"],

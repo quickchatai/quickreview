@@ -1629,6 +1629,50 @@ describe("bounded round-stage supervision", () => {
     },
   );
 
+  // The model's turn settling is not the command finishing: the worker
+  // compacts after it, and its exit is what acks the command. Inside the
+  // finalize grace the tail is left alone even with settled progress.
+  // MUTATION: put `!settled &&` back in the verdict-tail guard of inspect —
+  // the worker is killed mid-compaction, and this fails.
+  it("leaves a worker compacting after its model turn settled, until the grace ends (b27eea6275c7)", async () => {
+    const { id, pr, roundId } = seedRoundCommand({
+      status: "running",
+      started: true,
+      nextCheckAt: "2026-08-27T20:45:00.000Z",
+    });
+    store.finishRound(roundId, "APPROVE", null);
+    const progress = () => ({
+      version: 1 as const,
+      pr,
+      session: `pr-${pr}`,
+      run_started_at: clock.toISOString(),
+      updated_at: clock.toISOString(),
+      parent_status: "settled" as const,
+      command_id: id,
+      command_sha256: "a".repeat(64),
+      last_activity_at: clock.toISOString(),
+      last_activity: "parent session settled",
+      agents: [],
+    });
+    const killed: number[] = [];
+    const h = hooks({
+      killSession: async (n) => {
+        killed.push(n);
+      },
+    });
+    const s = supervisor(h, undefined, baseCfg, progress).supervisor;
+    await s.scan();
+    clock = new Date(clock.getTime() + 5_000);
+    await s.scan();
+    expect(killed).toEqual([]);
+    expect(store.getSessionCommand(id)?.status).toBe("running");
+
+    clock = new Date(clock.getTime() + (baseCfg.daemon.round_finalize_grace_min ?? 5) * 60_000);
+    await s.scan();
+    expect(killed).toEqual([pr]);
+    expect(store.getSessionCommand(id)?.status).toBe("acked");
+  });
+
   it("rejects stale settled progress without exact command identity", async () => {
     const { id, pr } = seedRoundCommand({ status: "running", started: true });
     const onRoundFailure = vi.fn(async () => "requeued" as const);

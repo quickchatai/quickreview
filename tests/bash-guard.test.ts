@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   APP_SECRET_FILES,
   checkReaderModes,
@@ -1689,6 +1689,41 @@ describe("checkReadPath and the file-tool veto", () => {
     expect(veto("grep", { pattern: "openai_api_key", path: "wt/pr-5" })).toBeUndefined();
     expect(veto("grep", { pattern: "model-env", path: "wt/pr-5" })).toBeUndefined();
   });
+
+  // `qcr open` runs pi on a private agent dir holding a copy of the login
+  // (src/opencli.ts openEnv: PI_CODING_AGENT_DIR).
+  // MUTATION: drop `loginSourceDirs(process.env)` from the shim's secretDirs
+  // (extensions/cli/bash-guard.ts) — the login copy is readable and this fails.
+  it("the shim fences the agent dir the pi runs on: its login copy is no tool's to read", () => {
+    const root = mkdtempSync(join(tmpdir(), "bash-guard-agentdir-"));
+    const agentDir = join(root, "open-agent");
+    mkdirSync(agentDir);
+    writeFileSync(join(agentDir, "auth.json"), "{}");
+    const before = process.env.PI_CODING_AGENT_DIR;
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    try {
+      let handler: ((event: Record<string, unknown>, ctx?: unknown) => unknown) | undefined;
+      activate({
+        on: (event: string, h: (e: Record<string, unknown>, ctx?: unknown) => unknown) => {
+          if (event === "tool_call") handler = h;
+        },
+      } as never);
+      const call = (toolName: string, input: Record<string, unknown>): unknown =>
+        handler!({ type: "tool_call", toolName, toolCallId: "t", input }, { cwd: root });
+      expect(call("read", { path: join(agentDir, "auth.json") })).toMatchObject({ block: true });
+      expect(call("read", { path: "open-agent/auth.json" })).toMatchObject({ block: true });
+      expect(call("ls", { path: agentDir })).toMatchObject({ block: true });
+      expect(call("grep", { pattern: "refresh", path: agentDir })).toMatchObject({ block: true });
+      expect(call("bash", { command: `cat ${agentDir}/auth.json` })).toMatchObject({
+        block: true,
+      });
+      expect(call("read", { path: join(root, "notes.md") })).toBeUndefined();
+    } finally {
+      if (before === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = before;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("reader arguments received by the program", () => {
@@ -2156,6 +2191,42 @@ describe("scan findings: spellings the guard must judge as the program receives 
     allow("rg -n pattern src");
   });
 
+  // Fingerprint 1132cb52956a: a reader's option spelled by an expansion the
+  // guard cannot see. find/sort/uniq were closed; rg's --pre is the sibling.
+  // MUTATION: drop the `prog === "rg"` expansion check in checkReaderModes — red.
+  it("refuses an expansion that could spell rg's command-running options", () => {
+    block("f=--pre=/tmp/payload; rg $f pattern input.txt", "rg");
+    block('f=--pre=/tmp/payload; rg "$f" pattern input.txt', "rg");
+    block("f=--pre; rg ${f}=/tmp/payload pattern input.txt", "rg");
+    allow('rg "foo$" src');
+    allow("rg -n 'a$b' src");
+    allow('rg "^import .*;$" src');
+  });
+
+  // rg reads RIPGREP_CONFIG_PATH's file as more arguments. VERIFIED (ripgrep
+  // 15.2.0): a file holding `--pre=<cmd>` made `rg x f` run <cmd>.
+  // MUTATION: drop "RIPGREP_CONFIG_PATH" from COMMAND_INJECTING_ENV — red.
+  it("refuses rg's config path, which carries the same helper options", () => {
+    block("RIPGREP_CONFIG_PATH=/tmp/rgrc rg pattern input.txt", "RIPGREP_CONFIG_PATH");
+    block("env RIPGREP_CONFIG_PATH=/tmp/rgrc rg pattern input.txt", "RIPGREP_CONFIG_PATH");
+    allow("rg -n RIPGREP_CONFIG_PATH= docs/");
+  });
+
+  // Replacement puts stdin text before the closing `--`. VERIFIED (GNU
+  // findutils 4.11): `xargs -0I{} sort {} --` and `xargs --repl sort {} --`
+  // each wrote the file stdin named through `sort -o`.
+  // MUTATION: restore `/^(?:-[a-zA-Z]*[Ii]|--replace)/` in the guard's xargs
+  // branch — the blocked rows are allowed.
+  it("reads xargs' replacement inside a cluster and under an abbreviated long name", () => {
+    block("xargs -0I{} sort {} --", "replacement");
+    block("xargs -0i sort {} --", "replacement");
+    block("xargs --repl sort {} --", "replacement");
+    block("xargs --re=X sort X --", "replacement");
+    allow("xargs -0 sort --");
+    allow("xargs -0 -n 1 sort --");
+    allow("xargs --null sort --");
+  });
+
   it("refuses sort's output and compress-program under any unique abbreviation", () => {
     for (const f of [
       "--out=config.toml",
@@ -2179,5 +2250,30 @@ describe("scan findings: an ANSI-C escape the guard cannot decode in a bash -c p
 
   it("still lifts a payload whose escapes it decodes", () => {
     allow("bash -c $'git status\\t-s'");
+  });
+});
+
+describe("the ambient checkers' secret-path context", () => {
+  it("expands ~ against the env its secrets dirs were resolved from, not the live one", async () => {
+    const saved = { HOME: process.env.HOME, QC_SECRETS_DIR: process.env.QC_SECRETS_DIR };
+    try {
+      process.env.HOME = "/home/first";
+      process.env.QC_SECRETS_DIR = "~/vault";
+      vi.resetModules();
+      const ambient = await import("../extensions/cli/bash-guard-ambient.js");
+      expect(ambient.checkSecretPaths("cat ~/vault/notes").allowed).toBe(false);
+      const held = ambient.defaultSecretPathContext();
+      process.env.HOME = "/home/second";
+      expect(ambient.checkSecretPaths("cat ~/vault/notes").allowed).toBe(false);
+      expect(ambient.checkReadPath("~/vault/notes").allowed).toBe(false);
+      expect(ambient.checkBashCommand("cat ~/vault/notes").allowed).toBe(false);
+      expect(ambient.checkSecretPaths("cat ~/vault/notes", held).allowed).toBe(false);
+    } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      vi.resetModules();
+    }
   });
 });

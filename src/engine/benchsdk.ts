@@ -22,13 +22,20 @@ import { engineLensTools } from "@quickchatai/pi-quickreview/src/engine/lens/eng
 import { roundLensConfig } from "@quickchatai/pi-quickreview/src/engine/lens/round-lens.js";
 import type { PiHostOptions, PiHost } from "@quickchatai/pi-quickreview/src/engine/pisdk.js";
 import type { Runtime } from "@quickchatai/pi-quickreview/src/engine/port.js";
-import { reviewSdkRuntime } from "@quickchatai/pi-quickreview/src/engine/reviewsdk.js";
+import {
+  reviewSdkRuntime,
+  type ReviewSdkRuntime,
+} from "@quickchatai/pi-quickreview/src/engine/reviewsdk.js";
+import type { LensWave } from "@quickchatai/pi-quickreview/src/engine/lens/wave.js";
 
 export interface BenchSdkOptions {
   /** `[pi] engine_wave`, with the engine lens tool: the round starts the planned
    * discovery wave itself (rule 9) and the main session joins it. Off: the main
    * session launches the wave. */
   plannedWave?: boolean;
+  /** The round's wave board, when a lazy route named it before this runtime was
+   * built (packages/pi-plugin/src/engine/reviewruntime.ts `lazyEngineRuntime`). */
+  wave?: LensWave;
   /** Builds the host (tests hand a faux-provider host). */
   makeHost?: (o: PiHostOptions) => Promise<PiHost>;
   processEnv?: NodeJS.ProcessEnv;
@@ -46,12 +53,18 @@ const CASE_HOST = {
 };
 
 /** The review round's runtime. */
-export function benchSdkRuntime(o: BenchSdkOptions): Runtime {
+export function benchSdkRuntime(o: BenchSdkOptions): ReviewSdkRuntime {
   return reviewSdkRuntime({
     ...(o.makeHost ? { makeHost: o.makeHost } : {}),
     ...(o.processEnv ? { processEnv: o.processEnv } : {}),
     ...(o.plannedWave
-      ? { engine: { plannedWave: true, config: (host, spec) => roundLensConfig(spec, host) } }
+      ? {
+          engine: {
+            ...(o.wave ? { wave: o.wave } : {}),
+            plannedWave: true,
+            config: (host, spec) => roundLensConfig(spec, host),
+          },
+        }
       : {
           lens: (spec, host) =>
             engineLensTools({

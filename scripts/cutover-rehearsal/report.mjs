@@ -3,25 +3,13 @@
 // The findings and the limits are written by hand in findings.md beside this file and carried in as they
 // are; everything else is this run's.
 import { readFileSync, writeFileSync } from "node:fs";
+import { checkRow, readFacts, readResults } from "../worker-rehearsal/report-lib.mjs";
 
 const [resultsPath, factsPath, out, sha, findingsPath] = process.argv.slice(2);
-const rows = readFileSync(resultsPath, "utf8")
-  .split("\n")
-  .filter(Boolean)
-  .map((l) => l.split("\t"));
-const facts = new Map(
-  readFileSync(factsPath, "utf8")
-    .split("\n")
-    .filter(Boolean)
-    .map((l) => l.split("\t"))
-    .map(([k, ...v]) => [k, v.join("\t")]),
-);
+const rows = readResults(resultsPath);
+const facts = readFacts(factsPath);
 const passed = rows.filter((r) => r[1] === "pass").length;
 const failed = rows.length - passed;
-const cell = (s) =>
-  String(s ?? "")
-    .replace(/\|/g, "\\|")
-    .replace(/\n/g, " ");
 const date = new Date().toISOString().slice(0, 10);
 const worker = (id) =>
   /^(WEBHOOK|RESUME|WAVE|PERMIT|POST|ANSWER|TAKEOVER|DEBUG|RESTART|BREAKER|LOGIN-1|BUSY|TREE-1|STATUS|NETCAP)/.test(
@@ -29,10 +17,7 @@ const worker = (id) =>
   );
 const table = (list) => {
   const md = ["| | check | result | evidence |", "|---|---|---|---|"];
-  for (const [id, status, title, detail] of list)
-    md.push(
-      `| ${id} | ${cell(title)} | ${status === "pass" ? "pass" : "**FAIL**"} | ${cell(detail)} |`,
-    );
+  for (const row of list) md.push(checkRow(row));
   return md;
 };
 

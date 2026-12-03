@@ -115,6 +115,23 @@ describe("the unit cut: propose → adjust → save, persisted in the state home
     expect(file.draft).toMatchObject({ source: "candidates", updated_at: now.toISOString() });
   });
 
+  // MUTATION: treat an `ignored`-only proposal as no proposal in
+  // UnitCutStore.propose — this fails.
+  it("an `ignored`-only proposal is the candidates' units with the caller's exclusions added", () => {
+    const r = engine().propose({ ignored: ["frontend/src"] });
+    expect(r.ok).toBe(true);
+    if (!r.ok) return;
+    expect(r.draft.ignored).toEqual(["frontend/node_modules", "frontend/src"]);
+    expect(onDisk().draft).toMatchObject({
+      ignored: ["frontend/node_modules", "frontend/src"],
+      source: "companion",
+    });
+    expect(engine().propose({ ignored: ["../out"] })).toMatchObject({
+      ok: false,
+      errors: [expect.stringMatching(/leaves the repo/)],
+    });
+  });
+
   it("stores the companion's proposal as a draft, reporting (not refusing) what save would refuse", () => {
     const r = engine().propose({ units: [{ name: "backend", roots: ["backend"] }] });
     expect(r.ok).toBe(true);
@@ -268,6 +285,26 @@ describe("the unit cut: propose → adjust → save, persisted in the state home
     expect(e.cases().ok).toBe(false);
     expect(e.adjust([{ op: "note", unit: "x", note: "y" }]).ok).toBe(false);
     expect(readFileSync(join(stateDir, UNIT_CUT_FILE), "utf8")).toBe(bad);
+  });
+});
+
+describe("a stored cut's metadata is validated like its units", () => {
+  it("a numeric saved.head is reported as an unreadable file, never a throw in the status view", () => {
+    mkdirSync(join(stateDir, "setup"), { recursive: true });
+    writeFileSync(
+      join(stateDir, UNIT_CUT_FILE),
+      JSON.stringify({
+        version: 1,
+        saved: { units: [], ignored: [], saved_at: "2026-01-01T00:00:00Z", head: 12345, files: 1 },
+        previous: null,
+        draft: null,
+      }),
+    );
+    const e = engine();
+    const s = e.status();
+    expect(s.ok).toBe(false);
+    expect(s.cut_file_unreadable).toBe(true);
+    expect(s.problems.join("\n")).toMatch(/`saved` has a `head`/);
   });
 });
 

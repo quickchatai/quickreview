@@ -50,6 +50,7 @@ import {
   LABELS_CHOICE_KEY,
   REPO_CHOICE_KEY,
   SECRET_FILES,
+  appCreationProblem,
   appCreationUrl,
   convertManifestCode,
   findInstallation,
@@ -108,6 +109,8 @@ interface GhState {
   installationsStatus?: number;
   appBody: { id: number; slug: string };
   ownerType: string;
+  /** A non-200 makes GET /users/{owner} fail. */
+  ownerStatus?: number;
   calls: string[];
   labelCreateStatus?: number;
   /** With a non-201 labelCreateStatus: does the label exist afterwards? True
@@ -194,7 +197,9 @@ function ghFetch(s: GhState): typeof fetch {
         : json(s.repoStatus, { message: "Not Found" });
     }
     if (method === "GET" && path.startsWith("/users/"))
-      return json(200, { login: path.slice(7), type: s.ownerType });
+      return s.ownerStatus && s.ownerStatus !== 200
+        ? json(s.ownerStatus, { message: "Service Unavailable" })
+        : json(200, { login: path.slice(7), type: s.ownerType });
     return json(500, { message: `unrouted ${method} ${path}` });
   }) as unknown as typeof fetch;
 }
@@ -337,6 +342,31 @@ describe("the pinned manifest is consumed, never copied", () => {
     expect(manifestPath(repoRoot).endsWith("deploy/github-app-manifest.json")).toBe(true);
   });
 
+  // MUTATION: default the manifest root to sandboxRoot(ctx.adapters.paths) again — this fails.
+  it("with no root given, reads the manifest the app ships, not one beside the state dir", async () => {
+    // A package-manager install keeps its state in a writable stack dir that
+    // holds no deploy/: the temp state dir's parent is that dir here.
+    expect(existsSync(manifestPath(dirname(stateDir)))).toBe(false);
+    const s = ghState();
+    const server = fakeServer({ code: "code-1" });
+    const { report } = await runStep(
+      s,
+      server.factory,
+      { [APP_TARGET_CHOICE_KEY]: "personal" },
+      { repoRoot: undefined },
+    );
+    expect(detail(report.checks, "manifest")).toBe("<no check named manifest>");
+    expect(server.pages).toHaveLength(1);
+    expect(report.ok).toBe(true);
+  });
+
+  // MUTATION: make appCreationProblem return null without reading the manifest — this fails.
+  it("appCreationProblem: null where the app ships the manifest, the reason where it does not", () => {
+    expect(appCreationProblem(repoRoot)).toBeNull();
+    // the release image's tree: no deploy/github-app-manifest.json
+    expect(appCreationProblem(stateDir)).toMatch(/github-app-manifest\.json/);
+  });
+
   it("rendering overrides exactly name/redirect_url/webhook, and drops $comment", () => {
     const rendered = renderManifest(pinnedManifest, {
       name: "quick-review-abc",
@@ -440,6 +470,23 @@ describe("personal vs organization targeting", () => {
     const server2 = fakeServer({ code: "code-1" });
     const second = await runStep(personal, server2.factory);
     expect(second.engine.choices()[APP_TARGET_CHOICE_KEY]).toBe("personal");
+  });
+
+  // MUTATION: record the assumed target after a failed owner-type lookup — this fails.
+  it("a failed owner-type lookup records no target, so the next run looks it up again", async () => {
+    const failed = ghState({ ownerStatus: 503 });
+    const first = await runStep(failed, fakeServer({ code: "code-1" }).factory);
+    expect(failed.calls).toContain("GET /users/acme");
+    expect(first.engine.choices()[APP_TARGET_CHOICE_KEY]).toBeUndefined();
+
+    // The same checklist, fresh secrets: GitHub answers this time.
+    secretsDir = mkdtempSync(join(tmpdir(), "qcr-ghapp-secrets-"));
+    const answered = ghState({ ownerType: "Organization" });
+    const server = fakeServer({ code: "code-1" });
+    const second = await runStep(answered, server.factory);
+    expect(answered.calls).toContain("GET /users/acme");
+    expect(second.engine.choices()[APP_TARGET_CHOICE_KEY]).toBe("org:acme");
+    expect(server.pages[0]).toContain("/organizations/acme/settings/apps/new");
   });
 
   it("the prompter's answer wins over the derivation and is recorded once", async () => {
@@ -570,6 +617,21 @@ describe("expired / stale / single-use codes", () => {
     const s = ghState();
     const { report } = await runStep(s, fakeServer({ code: "c" }).factory);
     expect(detail(report.checks, "credentials replaced")).toMatch(/app_id.*replaced/);
+  });
+
+  // MUTATION: treat every read error in readCredentials as a missing file — this fails.
+  it("a credential file that exists but cannot be read stops the step before any App is created", async () => {
+    writeFileSync(join(secretsDir, SECRET_FILES.appId), "4242\n");
+    writeFileSync(join(secretsDir, SECRET_FILES.webhookSecret), "s".repeat(40));
+    // a read error that is not absence, for root too: the path is a directory
+    mkdirSync(join(secretsDir, SECRET_FILES.pem));
+    const s = ghState();
+    const { report } = await runStep(s, refusingServer);
+    expect(report.ok).toBe(false);
+    expect(detail(report.checks, "credentials")).toMatch(/app\.pem.*could not be read.*EISDIR/);
+    expect(detail(report.checks, "credentials")).toMatch(/no new App/);
+    expect(detail(report.checks, "callback listener")).toBe("<no check named callback listener>");
+    expect(s.calls.some((c) => c.startsWith("GET /users/"))).toBe(false);
   });
 
   it("a 404 conversion is plain guidance with a restart, and writes nothing", async () => {
@@ -742,6 +804,25 @@ describe("labels are idempotent", () => {
     expect(state.calls.some((c) => c.includes("/repos/acme/widgets"))).toBe(false);
   });
 
+  // MUTATION: fall back to the recorded repository when config.toml's does not parse — this fails.
+  it("a configured repository that is not owner/name is refused, never swapped for the recorded one", async () => {
+    landCredentials();
+    const path = join(stateDir, "url-repo.toml");
+    writeFileSync(path, '[github]\nrepo = "https://github.com/acme/moved"\n');
+    const state = ghState();
+    const { report } = await runStep(
+      state,
+      refusingServer,
+      {},
+      {},
+      { paths: { stateDir, configPath: path } },
+    );
+    expect(report.ok).toBe(false);
+    expect(detail(report.checks, "inputs")).toMatch(/https:\/\/github\.com\/acme\/moved/);
+    expect(detail(report.checks, "inputs")).toMatch(/owner\/name/);
+    expect(state.calls).toEqual([]);
+  });
+
   it("keeps an unrecorded existing App target unknown in approval guidance", async () => {
     landCredentials();
     const report = await verifyOnly(ghState({ labels: new Set(Object.values(DEFAULT_LABELS)) }));
@@ -862,6 +943,10 @@ describe("inputs and credential validation", () => {
     expect(parseRepoSlug("acme/widgets")).toEqual({ owner: "acme", name: "widgets" });
     expect(parseRepoSlug("https://github.com/acme/widgets")).toBeNull();
     expect(parseRepoSlug(42)).toBeNull();
+    // MUTATION: drop the `.git` refusal from REPO_SLUG_RE — this fails.
+    expect(parseRepoSlug("acme/widgets.git")).toBeNull();
+    expect(parseRepoSlug("acme/widgets.GIT")).toBeNull();
+    expect(parseRepoSlug("acme/widgets.github")).toEqual({ owner: "acme", name: "widgets.github" });
   });
 
   it("the same validation the secrets wizard uses gates every write", () => {
@@ -1068,6 +1153,15 @@ describe("a hosted setup (QCR_ONBOARD_PUBLIC_ORIGIN): a proxy forwards a public 
     ]);
   });
 
+  /** A free port, as the proxy's fixed upstream would be. */
+  const freePort = async (): Promise<number> => {
+    const probe = createServer();
+    await new Promise<void>((r) => probe.listen(0, "127.0.0.1", () => r()));
+    const port = (probe.address() as { port: number }).port;
+    await new Promise<void>((r) => probe.close(() => r()));
+    return port;
+  };
+
   const rawGet = (port: number, path: string, host: string): Promise<string> =>
     new Promise((resolveRaw, rejectRaw) => {
       const sock = connect(port, "127.0.0.1", () =>
@@ -1085,11 +1179,7 @@ describe("a hosted setup (QCR_ONBOARD_PUBLIC_ORIGIN): a proxy forwards a public 
     { timeout: HEAVY_TIMEOUT_MS },
     async () => {
       const hosted = { origin: "https://box.example.com", pageUrl: "https://box.example.com/" };
-      // A free port, as the proxy's fixed upstream would be.
-      const probe = createServer();
-      await new Promise<void>((r) => probe.listen(0, "127.0.0.1", () => r()));
-      const port = (probe.address() as { port: number }).port;
-      await new Promise<void>((r) => probe.close(() => r()));
+      const port = await freePort();
       const listener = await nodeCallbackServer({
         state: "state-token",
         port,
@@ -1098,15 +1188,16 @@ describe("a hosted setup (QCR_ONBOARD_PUBLIC_ORIGIN): a proxy forwards a public 
         page: (bound) => `<html>state-token ${bound.redirectUrl}</html>`,
       });
       try {
-        expect(listener.url).toBe("https://box.example.com/");
+        expect(listener.url).toMatch(/^https:\/\/box\.example\.com\/\?page_key=[0-9a-f]{32}$/);
         expect(listener.redirectUrl).toBe(`https://box.example.com${CALLBACK_PATH}`);
+        const keyed = `/?page_key=${new URL(listener.url).searchParams.get("page_key")}`;
         // The proxy's Host header is the public one: the page, then the callback.
-        const page = await rawGet(port, "/", "box.example.com");
+        const page = await rawGet(port, keyed, "box.example.com");
         expect(page).toMatch(/^HTTP\/1\.1 200/);
         expect(page).toContain(`https://box.example.com${CALLBACK_PATH}`);
-        expect(await rawGet(port, "/", "box.example.com:443")).toMatch(/^HTTP\/1\.1 200/);
+        expect(await rawGet(port, keyed, "box.example.com:443")).toMatch(/^HTTP\/1\.1 200/);
         // Any other name is still a rebinding attempt.
-        expect(await rawGet(port, "/", "attacker.example")).toMatch(/^HTTP\/1\.1 421/);
+        expect(await rawGet(port, keyed, "attacker.example")).toMatch(/^HTTP\/1\.1 421/);
         const cb = await rawGet(
           port,
           `${CALLBACK_PATH}?code=real-code&state=state-token`,
@@ -1114,6 +1205,45 @@ describe("a hosted setup (QCR_ONBOARD_PUBLIC_ORIGIN): a proxy forwards a public 
         );
         expect(cb).toMatch(/^HTTP\/1\.1 200/);
         await expect(listener.waitForCode()).resolves.toMatchObject({ code: "real-code" });
+      } finally {
+        await listener.close();
+      }
+    },
+  );
+
+  // MUTATION: serve the page behind a hosted origin without checking its page key — this fails.
+  it(
+    "behind a hosted origin only the link the operator is given opens the page and its state",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const port = await freePort();
+      const listener = await nodeCallbackServer({
+        state: "state-token",
+        port,
+        timeoutMs: 5_000,
+        hosted: { origin: "https://box.example.com", pageUrl: "https://box.example.com/setup?t=1" },
+        page: () => "<html>state-token</html>",
+      });
+      try {
+        const opened = new URL(listener.url);
+        // the setup URL as given, with this run's key beside its own query
+        expect(`${opened.origin}${opened.pathname}`).toBe("https://box.example.com/setup");
+        expect(opened.searchParams.get("t")).toBe("1");
+        const key = opened.searchParams.get("page_key");
+        expect(key).toMatch(/^[0-9a-f]{32}$/);
+        // Anyone else the proxy forwards: no key, a wrong one, or a Host the proxy rewrote.
+        for (const [path, host] of [
+          ["/", "box.example.com"],
+          ["/?page_key=0123", "box.example.com"],
+          ["/", `127.0.0.1:${port}`],
+        ] as const) {
+          const refused = await rawGet(port, path, host);
+          expect(refused).toMatch(/^HTTP\/1\.1 403/);
+          expect(refused).not.toContain("state-token");
+        }
+        const page = await rawGet(port, `/?t=1&page_key=${key}`, "box.example.com");
+        expect(page).toMatch(/^HTTP\/1\.1 200/);
+        expect(page).toContain("state-token");
       } finally {
         await listener.close();
       }
@@ -1170,7 +1300,23 @@ describe("installation pages", () => {
     expect(await findInstallation(fetchPage, API, "app-jwt", "acme")).toEqual({
       status: "found",
       id: 4242,
+      first: { id: 0, login: "other-0" },
     });
     expect(pages).toEqual([1, 2]);
+  });
+
+  // MUTATION: verify the owner's installation without comparing it with the listing's first — this fails.
+  it("an App on several accounts verifies only when the owner's installation is the daemon's", async () => {
+    landCredentials();
+    const labels = new Set<string>(Object.values(DEFAULT_LABELS));
+    const other = { id: 5, account: { login: "other" } };
+    const acme = { id: 77, account: { login: "acme" } };
+    const s = ghState({ labels, installations: [other, acme] });
+    const report = await verifyOnly(s);
+    expect(report.ok).toBe(false);
+    expect(detail(report.checks, "daemon installation")).toMatch(/installation 5 on other/);
+    expect(s.calls.some((c) => c.endsWith("/access_tokens"))).toBe(false);
+    // the owner's installation first in the listing is the daemon's own: verified
+    expect((await verifyOnly(ghState({ labels, installations: [acme, other] }))).ok).toBe(true);
   });
 });

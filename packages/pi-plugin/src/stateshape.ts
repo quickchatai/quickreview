@@ -152,6 +152,8 @@ export interface Shape {
 interface LexRules {
   slash: boolean;
   hash: boolean;
+  /** `#[` opens an attribute, not a comment (PHP 8). */
+  hashAttr: boolean;
   pp: boolean;
   template: boolean;
   goRaw: boolean;
@@ -169,6 +171,7 @@ interface LexRules {
 const BASE: LexRules = {
   slash: true,
   hash: false,
+  hashAttr: false,
   pp: false,
   template: false,
   goRaw: false,
@@ -190,7 +193,7 @@ const RULES: Readonly<Record<Dialect, LexRules>> = {
   rust: { ...BASE, multiline: true, rustRaw: true },
   swift: { ...BASE, triple: '"', single: "none" },
   dart: { ...BASE, triple: "\"'", single: "string" },
-  php: { ...BASE, hash: true, single: "string", multiline: true },
+  php: { ...BASE, hash: true, hashAttr: true, single: "string", multiline: true },
   py: { ...BASE, slash: false, hash: true, triple: "\"'", single: "string" },
 };
 
@@ -287,7 +290,13 @@ function lex(text: string, rules: LexRules): Lexed {
     const c = text.charCodeAt(i);
     if (c === NL) {
       if (mode === 1) mode = 0;
-      if (mode === 3 && !rules.multiline) mode = 0; // an unclosed quote ends at the line
+      if (mode === 3 && !rules.multiline) {
+        // An unclosed quote ends at the line, and the file is not countable:
+        // the text after it is not what the lexer took it for. A JS `'` is
+        // spared, since JSX text carries apostrophes.
+        if (quote === 34 || !rules.regex) unknown ??= "a string does not close";
+        mode = 0;
+      }
       newline(i);
       continue;
     }
@@ -416,7 +425,7 @@ function lex(text: string, rules: LexRules): Lexed {
         continue;
       }
     }
-    if (rules.hash && c === 35 && text.charCodeAt(i + 1) !== 91) {
+    if (rules.hash && c === 35 && !(rules.hashAttr && text.charCodeAt(i + 1) === 91)) {
       out[i] = BLANK;
       mode = 1;
       lineComment = true;
@@ -576,7 +585,8 @@ function lex(text: string, rules: LexRules): Lexed {
   pp[line] = ppLine;
   comment[line] = lineComment;
   if (mode === 2) unknown = "a block comment does not close";
-  else if (mode === 3 && rules.multiline) unknown = "a string does not close";
+  else if (mode === 3 && (rules.multiline || quote === 34 || !rules.regex))
+    unknown ??= "a string does not close";
   else if (mode >= 4) unknown = "a string or template literal does not close";
   else if (tpl.length > 0) unknown = "a template literal's `${` does not close";
 

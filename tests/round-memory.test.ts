@@ -135,10 +135,10 @@ describe("assembleRoundMemory", () => {
   // rewrite="auto" would put an LLM in the daemon's hot path and make the
   // prompt irreproducible. The contract has no rewrite knob at all — this
   // pins that the daemon never smuggles one in through the options bag.
-  it("asks for a token budget and NOTHING else — no rewrite knob, ever", async () => {
+  it("asks for a token budget and the time left and NOTHING else — no rewrite knob, ever", async () => {
     const a = new CountingAssembler();
-    await assembleRoundMemory(a, "q", { maxTokens: 10 });
-    expect(Object.keys(a.optsSeen[0]!)).toEqual(["maxTokens"]);
+    await assembleRoundMemory(a, "q", { maxTokens: 10, timeoutMs: 4000 });
+    expect(a.optsSeen[0]).toEqual({ maxTokens: 10, timeoutMs: 4000 });
     expect(JSON.stringify(a.optsSeen[0])).not.toContain("auto");
   });
 
@@ -203,6 +203,28 @@ describe("assembleRoundMemory", () => {
     expect(mem.degraded).toBe(true);
     expect(describeGaps(mem)).toContain("ECONNREFUSED");
     expect(describeGaps(mem)).toContain("boom");
+  });
+
+  it("a `read` answer with no text is a gap for its own part, and the other part still arrives", async () => {
+    const noText: ContextAssembler = {
+      pinnedHead: async () => ({ status: "read" }) as unknown as MemoryRead,
+      contextBlock: async () => read("BLOCK TEXT"),
+    };
+    const mem = await assembleRoundMemory(noText, "q");
+    expect(mem).toMatchObject({ head: "", block: "BLOCK TEXT", degraded: true });
+    expect(mem.gaps).toEqual([
+      {
+        part: "head",
+        reason: "error: assembler returned an object with keys [status], not a MemoryRead",
+      },
+    ]);
+    const numeric: ContextAssembler = {
+      pinnedHead: async () => read("HEAD TEXT"),
+      contextBlock: async () => ({ status: "read", text: 42 }) as unknown as MemoryRead,
+    };
+    const mem2 = await assembleRoundMemory(numeric, "q");
+    expect(mem2).toMatchObject({ head: "HEAD TEXT", block: "", degraded: true });
+    expect(mem2.gaps.map((g) => g.part)).toEqual(["context"]);
   });
 
   it("clamps a block that ignores its budget", async () => {

@@ -11,7 +11,10 @@
 //         reconcile poll is the one trigger path. Reviews post AS the person,
 //         as COMMENT events with the verdict stated in the body.
 //   app   a GitHub App (the github_app step, order 40): its own bot identity,
-//         webhooks, the trigger label. The step only records the answer.
+//         webhooks, the trigger label. The step only records the answer: a
+//         config.toml still on `auth = "user"` stays there, so the daemon
+//         keeps a credential it can use, until app_slug_reconcile has the
+//         App's own answer and moves auth, app_slug and bot_login at once.
 //
 // The DEFAULT is "user" whenever `gh auth token` works here: the person
 // already signed in, and that is the fast path. Without a working gh and no
@@ -21,29 +24,56 @@
 // The "user" route, end to end (each a ✓/✗ line):
 //   1. the token, through the same code as `qcr github-token sync`
 //      (src/githubtoken.ts): `gh auth token` with the gh THIS environment
-//      resolves, `GET /user` for the login, then `<secrets>/github_token`
-//      written atomically 0600. The login and the token's kind are reported,
-//      never the token;
-//   2. the refresher: an idempotent user crontab entry every 20 minutes,
-//      running absolute node + cli.js with `--gh <the resolved gh>` and the
-//      secrets dir (cron's PATH and env are not the wizard's). No crontab ⇒
-//      said plainly, with what lapses (a `ghu_` token in 8 h) and the manual
-//      command;
-//   3. the repo: picked from the repos the account reaches (`repo` input; the
+//      resolves, then `GET /user` for the login. The login and the token's
+//      kind are reported, never the token. It is held in memory until every
+//      check below has passed, and only then written to
+//      `<secrets>/github_token` (atomically, 0600): the daemon reads that
+//      file, so a run that stops short leaves the credential it runs on as
+//      it was;
+//   2. the repo: picked from the repos the account reaches (`repo` input; the
 //      15 most recently pushed are offered), then `GET /repos/{o}/{r}` proves
-//      the account can read it — enough to comment and review;
-//   4. the trigger labels, created exactly as the github_app step creates them
+//      the account can read it. A repo given that does not parse is refused
+//      as itself, never swapped for an earlier one;
+//   3. the trigger labels, created exactly as the github_app step creates them
 //      (label DEFINITIONS, POST /repos/{o}/{r}/labels — not a MutationKind:
 //      never a review, a PR label, a comment or a push) with the person's
 //      token, when the account may (triage or better); otherwise skipped with
 //      the reason, since "review this one PR now" needs no label;
-//   5. config.toml: `[github] auth = "user"`, `bot_login = <login>`,
+//   4. the config edits, made in memory and parsed back: a result the TOML
+//      parser refuses, or that does not read back as the route, is never
+//      written. An existing config.toml that cannot be read is refused, never
+//      replaced by the template;
+//   5. the token file, written;
+//   6. the refresher: an idempotent user crontab entry every 20 minutes,
+//      running absolute node + the built bin's front door (dist/src/qcrbin.js,
+//      which runs the refresh without the state store's optional SQLite
+//      driver) with `--gh <the resolved gh>`, `--login <the login>` (it
+//      writes that account's token or nothing, so a gh switched to another
+//      account never replaces the reviewer's credential), on the server route
+//      `--push <the ssh alias>` (each proven token is also shipped to the
+//      server's copy, which the daemon there reads: src/githubtoken.ts
+//      `pushTokenToServer`) and the secrets dir (cron's PATH and env are not
+//      the wizard's), one entry per secrets dir so two installs keep one
+//      each. A
+//      token read from GH_TOKEN / GITHUB_TOKEN gets no entry: a scheduled job
+//      does not see the variable, so it would have nothing to refresh from.
+//      No crontab ⇒ said plainly, with what lapses (a `ghu_` token in 8 h)
+//      and the manual command;
+//   7. config.toml: `[github] auth = "user"`, `bot_login = <login>`,
 //      `app_slug = ""`, and `[ingress] shape = "polling"` (the route forbids any
 //      other shape, so the file is never left in a state the loader refuses).
 //
-// Exactly one of github_account / github_app is enabled once the route is
-// answered; while it is unanswered both are, and this step (order 33) is the
-// one that answers.
+// The step stays enabled on both routes, so it can always switch: github_app
+// and app_slug_reconcile are enabled only off the own-account route. This
+// step (order 33) is the one that answers.
+//
+// verify() re-checks reality: the token file and its mode, `GET /user` with
+// it, config.toml, this install's crontab entry, the repo config.toml now
+// names, a config delivery still owed, and — on the server route, where the
+// daemon reads the copy the deploy shipped and the refresh keeps current —
+// whether that copy signs in, asked in the daemon's container (`qcr
+// github-token check`, no token in its line): a push that keeps failing
+// shows there. An entry that does not ship to this install's server is stale.
 import {
   CHOICE_KEYS,
   GITHUB_AUTH_CHOICES,
@@ -68,14 +98,17 @@ import {
   defaultCliPath,
   githubLogin,
   installCronEntry,
+  parseCheckLine,
+  proveGithubToken,
   readPersonToken,
   resolveGhPath,
   syncCommandLine,
-  syncGithubToken,
+  writeProvenToken,
   type TokenKind,
 } from "../../githubtoken.js";
+import { tomlValueAt } from "../toml.js";
 import { configExamplePathFor } from "./llmauth.js";
-import { deliverConfigChange } from "./configdelivery.js";
+import { configDeliveryChecks, deliverConfigChange } from "./configdelivery.js";
 import { api, ensureLabel, labelSpecs, parseRepoSlug, type RepoSlug } from "./githubapp.js";
 import {
   ingressBlock,
@@ -85,6 +118,9 @@ import {
   secretsDirFor,
   setTomlKey,
 } from "./ingress.js";
+import { sshAliasOf, topologyOf } from "./topology.js";
+import { stackTransportFor } from "./transport.js";
+import { parse as parseToml } from "smol-toml";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 
@@ -95,6 +131,15 @@ function textOf(v: unknown): string {
   return typeof v === "string" ? v : "";
 }
 
+/** Asked in the daemon's container on the server route: does the token file
+ * it reads sign in? One JSON line back, with no token in it. */
+export const DAEMON_TOKEN_CHECK: readonly string[] = [
+  "node",
+  "dist/src/cli.js",
+  "github-token",
+  "check",
+];
+
 /** How many of the account's repos the offer lists. */
 export const REPO_OFFER_SIZE = 15;
 
@@ -104,7 +149,8 @@ export interface GithubAccountStepOptions {
   env?: Readonly<Record<string, string | undefined>>;
   /** Secrets dir; default: the one resolution every step uses. */
   secretsDir?: string;
-  /** Absolute node and cli.js for the crontab entry. */
+  /** Absolute node and qcr entry for the crontab entry; default: this
+   * node and the built bin's front door (`defaultCliPath`). */
   nodePath?: string;
   cliPath?: string;
 }
@@ -174,8 +220,9 @@ export interface RepoAccess {
   check: CheckResult;
 }
 
-/** `GET /repos/{o}/{r}` with the person's token: can they read it (enough to
- * comment and review), and may they manage its labels? */
+/** `GET /repos/{o}/{r}` with the person's token: can they read it, and may
+ * they manage its labels? A read proves nothing about posting: what the token
+ * may write is its own scope, which this call does not show. */
 export async function repoAccess(
   fetchFn: typeof fetch,
   apiBase: string,
@@ -239,9 +286,7 @@ export async function repoAccess(
     check: {
       name: "repo access",
       ok: true,
-      detail:
-        `your account reads ${slug}${canLabel ? " and can manage its labels" : ""} — enough to review its pull requests and ` +
-        "comment on them, as you",
+      detail: `your account can read ${slug}${canLabel ? " and manage its labels" : ""}`,
     },
   };
 }
@@ -263,27 +308,60 @@ function offerRoutes(ghWorks: boolean): CheckResult {
   };
 }
 
-/** The config edits the "user" route owns. Returns the new text, or a reason. */
+/** The config edits the "user" route owns. Returns the new text, or a reason.
+ * The edits are text surgery, so the result is parsed back before anyone
+ * writes it: a spelling the surgery missed (a key or table it then adds a
+ * second time, which the loader refuses) is a reason, never a file. */
 function userConfig(text: string, login: string): string | string[] {
+  const wanted = [
+    ["github", "auth", "user"],
+    ["github", "bot_login", login],
+    ["github", "app_slug", ""],
+    ["ingress", "shape", "polling"],
+  ] as const;
   let next: string | null = text;
-  for (const [key, value] of [
-    ["auth", "user"],
-    ["bot_login", login],
-    ["app_slug", ""],
-  ] as const) {
-    next = next === null ? null : setTomlKey(next, "github", key, value);
+  for (const [section, key, value] of wanted) {
+    if (section === "github") next = next === null ? null : setTomlKey(next, section, key, value);
   }
   if (next === null) return ["config.toml has no [github] table to write the route into"];
   const polling = optionFor("polling")!;
-  return patchTomlSection(next, "ingress", ingressBlock(polling));
+  next = patchTomlSection(next, "ingress", ingressBlock(polling));
+  let parsed: unknown;
+  try {
+    parsed = parseToml(next);
+  } catch (err) {
+    return [
+      `config.toml would not parse after this step's edits (${err instanceof Error ? err.message.split("\n")[0] : String(err)}), ` +
+        "so nothing was written — check its [github] and [ingress] tables for a spelling this step cannot edit, " +
+        'or set [github] auth = "user", bot_login, app_slug = "" and [ingress] shape = "polling" by hand',
+    ];
+  }
+  const off = wanted.filter(([section, key, value]) => tomlValueAt(parsed, section, key) !== value);
+  if (off.length > 0)
+    return [
+      `config.toml would not read back as this route after this step's edits (${off.map(([s, k]) => `[${s}] ${k}`).join(", ")}), ` +
+        "so nothing was written — set those by hand, or check how they are spelled there",
+    ];
+  return next;
 }
 
 /** Read config.toml, seeding it from the shipped template on a fresh install:
- * no earlier step writes one (the model step, order 30, writes no file). */
+ * no earlier step writes one (the model step, order 30, writes no file). Only
+ * a config.toml that does not exist is a fresh install: one that exists and
+ * cannot be read is refused, never replaced by the template. */
 function configText(ctx: StepContext): { text: string | null; seeded: boolean; detail: string } {
   const path = ctx.adapters.paths.configPath;
-  const text = readTextOrNull(path);
-  if (text !== null) return { text, seeded: false, detail: "" };
+  try {
+    return { text: readFileSync(path, "utf8"), seeded: false, detail: "" };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT")
+      return {
+        text: null,
+        seeded: false,
+        detail: `${path} exists but cannot be read (${code ?? String(err)}) — nothing was written; fix its permissions and run this step again`,
+      };
+  }
   const example = readTextOrNull(configExamplePathFor(ctx.adapters.paths.stateDir));
   if (example === null)
     return {
@@ -321,6 +399,25 @@ export function githubAccountStep(opts: GithubAccountStepOptions = {}): Onboardi
     return opts.secretsDir ?? secretsDirFor(ctx.adapters, ctx.choices);
   }
 
+  /** The server the refresh ships the token to: the server route's ssh
+   * alias, else none. */
+  function pushTo(ctx: StepContext): string | null {
+    return topologyOf(ctx.choices) === "vm" ? sshAliasOf(ctx.choices) || null : null;
+  }
+
+  /** The refresh's command words: absolute node and the bin's front door,
+   * the gh, the login, the server it ships to, the secrets dir. */
+  function refreshWords(ctx: StepContext, gh: string | null, login: string | null) {
+    return {
+      node: opts.nodePath ?? process.execPath,
+      cli: opts.cliPath ?? defaultCliPath(),
+      gh,
+      login,
+      push: pushTo(ctx),
+      secretsDir: secretsDir(ctx),
+    };
+  }
+
   async function runUser(ctx: StepContext, switching: boolean): Promise<StepReport> {
     const checks: CheckResult[] = [];
     if (switching)
@@ -333,85 +430,43 @@ export function githubAccountStep(opts: GithubAccountStepOptions = {}): Onboardi
       });
     const dir = secretsDir(ctx);
 
-    // 1. the token, through the one sync implementation.
+    // 1. the token, read and proven through the one sync implementation, and
+    //    held in memory: it reaches the file only once every check below has
+    //    passed, because the daemon reads that file.
     const gh = await resolveGhPath(ctx.adapters.runner);
     log(ctx, `reading your GitHub sign-in (${gh ?? "gh on PATH"}, then GH_TOKEN/GITHUB_TOKEN)`);
-    const synced = await syncGithubToken({
+    const proven = await proveGithubToken({
       runner: ctx.adapters.runner,
       env,
       fetch: ctx.adapters.fetch,
-      secretsDir: dir,
       gh,
       apiBase,
     });
-    if (!synced.ok) {
-      checks.push({ name: "token", ok: false, detail: synced.problem });
+    if (!proven.ok) {
+      checks.push({ name: "token", ok: false, detail: proven.problem });
       return { ok: false, checks };
     }
-    const login = synced.login;
+    const login = proven.login;
+    const token = proven.token;
     checks.push({
       name: "token",
       ok: true,
       detail:
-        `signed in as ${login} — a ${synced.kind.prefix} ${synced.kind.label}${synced.expiry ? `, expiring ${synced.expiry}` : ""}` +
-        `; written to ${synced.path} (0600). The token itself is never shown or logged`,
+        `signed in as ${login} — a ${proven.kind.prefix} ${proven.kind.label}${proven.expiry ? `, expiring ${proven.expiry}` : ""}` +
+        ". The token itself is never shown or logged",
     });
 
-    // 2. the refresher.
-    const node = opts.nodePath ?? process.execPath;
-    const cli = opts.cliPath ?? defaultCliPath();
-    const words = { node, cli, gh, secretsDir: dir };
-    const manual = syncCommandLine(words);
-    let cron: string;
-    if (ctx.adapters.host.inContainer) {
-      cron = "skipped";
-      checks.push({
-        name: "refresh",
-        ok: true,
-        detail:
-          "this wizard runs inside a container, where a crontab entry would not outlive it — add the refresh on the host " +
-          `instead. ${cronNote(synced.kind, manual)}`,
-      });
-    } else {
-      const outcome = await installCronEntry({
-        runner: ctx.adapters.runner,
-        line: cronLine(words),
-        scratchDir: join(ctx.adapters.paths.stateDir, "onboarding"),
-      });
-      cron = outcome.kind;
-      if (outcome.kind === "installed" || outcome.kind === "unchanged")
-        checks.push({
-          name: "refresh",
-          ok: true,
-          detail:
-            `${outcome.kind === "installed" ? "added" : "already present:"} a user crontab entry that refreshes the token file every ` +
-            `20 minutes (marked "${CRON_MARKER}"), running ${gh ?? "gh from PATH"} — the gh this wizard found signed in`,
-        });
-      else if (outcome.kind === "no-crontab")
-        checks.push({
-          name: "refresh",
-          ok: true,
-          detail: `this machine has no \`crontab\`, so no automatic refresh was installed. ${cronNote(synced.kind, manual)}`,
-        });
-      else
-        checks.push({
-          name: "refresh",
-          ok: false,
-          detail: `could not install the refresh entry (${outcome.detail}). ${cronNote(synced.kind, manual)}`,
-        });
-    }
-
-    // 3. the repo.
-    const token = readFileSync(synced.path, "utf8");
+    // 2. the repo. One given now is the answer even when it does not parse:
+    //    an earlier answer would be checked (and labelled) in its place.
     const recorded = ctx.choices[CHOICE_KEYS.accountRepo];
     const currentText = readTextOrNull(ctx.adapters.paths.configPath);
     const configured = currentText ? readTomlKey(currentText, "github", "repo") : null;
-    const repo =
-      parseRepoAnswer(ctx.input.repo) ??
-      parseRepoAnswer(recorded) ??
-      (configured && REPO_SLUG_RE.test(configured) ? parseRepoSlug(configured) : null);
+    const typed = typeof ctx.input.repo === "string" && ctx.input.repo.trim() !== "";
+    const repo = typed
+      ? parseRepoAnswer(ctx.input.repo)
+      : (parseRepoAnswer(recorded) ??
+        (configured && REPO_SLUG_RE.test(configured) ? parseRepoSlug(configured) : null));
     if (repo === null) {
-      const typed = typeof ctx.input.repo === "string" && ctx.input.repo.trim() !== "";
       const listed = await listAccountRepos(ctx.adapters.fetch, apiBase, token);
       const offer = listed.rows
         .slice(0, REPO_OFFER_SIZE)
@@ -434,14 +489,14 @@ export function githubAccountStep(opts: GithubAccountStepOptions = {}): Onboardi
       return {
         ok: false,
         checks,
-        data: { route: "user", login, token_kind: synced.kind.prefix, cron, gh_path: gh },
+        data: { route: "user", login, token_kind: proven.kind.prefix, gh_path: gh },
       };
     }
     const access = await repoAccess(ctx.adapters.fetch, apiBase, token, repo);
     checks.push(access.check);
     if (!access.ok) return { ok: false, checks };
 
-    // 4. the trigger labels — the github_app step's own idempotent creation.
+    // 3. the trigger labels — the github_app step's own idempotent creation.
     if (access.canLabel) {
       for (const label of labelSpecs(currentText, ctx.choices))
         checks.push(await ensureLabel(ctx.adapters.fetch, apiBase, token, repo, label, true));
@@ -456,7 +511,8 @@ export function githubAccountStep(opts: GithubAccountStepOptions = {}): Onboardi
     }
     if (!checks.every((c) => c.ok)) return { ok: false, checks };
 
-    // 5. the config the route owns.
+    // 4. the config the route owns, made and parsed back before anything is
+    //    written.
     const source = configText(ctx);
     if (source.text === null) {
       checks.push({ name: "config", ok: false, detail: source.detail });
@@ -467,6 +523,82 @@ export function githubAccountStep(opts: GithubAccountStepOptions = {}): Onboardi
       checks.push({ name: "config", ok: false, detail: next.join("; ") });
       return { ok: false, checks };
     }
+
+    // 5. the token file: every check above passed.
+    const written = writeProvenToken(dir, proven);
+    if (!written.ok) {
+      checks.push({ name: "token-file", ok: false, detail: written.problem });
+      return { ok: false, checks };
+    }
+    checks.push({
+      name: "token-file",
+      ok: true,
+      detail: `written to ${written.path} (0600)`,
+    });
+
+    // 6. the refresher. Pinned to the account just proven: the refresh
+    // writes that account's token or nothing, whichever account gh is
+    // switched to later. On the server route it also ships the token to the
+    // server's copy, the one the daemon there reads.
+    const words = refreshWords(ctx, gh, login);
+    const manual = syncCommandLine(words);
+    let cron: string;
+    if (ctx.adapters.host.inContainer) {
+      cron = "skipped";
+      checks.push({
+        name: "refresh",
+        ok: true,
+        detail:
+          "this wizard runs inside a container, where a crontab entry would not outlive it — add the refresh on the host " +
+          `instead. ${cronNote(proven.kind, manual)}`,
+      });
+    } else if (proven.source !== "gh") {
+      // A scheduled job does not see this shell's environment: the entry
+      // would find no credential and refresh nothing.
+      cron = "skipped";
+      const variable = proven.source.slice("env:".length);
+      checks.push({
+        name: "refresh",
+        ok: true,
+        detail:
+          `your token came from ${variable}, which a scheduled job does not see, so no crontab entry was installed — it ` +
+          `would have no credential to refresh from. Run the command below in a shell where ${variable} is set, or sign in ` +
+          `with \`gh auth login\` and run this step again for an automatic refresh. ${cronNote(proven.kind, manual)}`,
+      });
+    } else {
+      const outcome = await installCronEntry({
+        runner: ctx.adapters.runner,
+        line: cronLine(words),
+        scratchDir: join(ctx.adapters.paths.stateDir, "onboarding"),
+      });
+      cron = outcome.kind;
+      if (outcome.kind === "installed" || outcome.kind === "unchanged")
+        checks.push({
+          name: "refresh",
+          ok: true,
+          detail:
+            `${outcome.kind === "installed" ? "added" : "already present:"} a user crontab entry that refreshes the token file every ` +
+            `20 minutes (marked "${CRON_MARKER}"), running ${gh ?? "gh from PATH"} — the gh this wizard found signed in` +
+            (words.push
+              ? `; it also ships each proven token to ${words.push}, whose daemon reads its own copy (over ssh with BatchMode: ` +
+                "from cron, without your ssh agent, so the alias needs a key ssh can use on its own)"
+              : ""),
+        });
+      else if (outcome.kind === "no-crontab")
+        checks.push({
+          name: "refresh",
+          ok: true,
+          detail: `this machine has no \`crontab\`, so no automatic refresh was installed. ${cronNote(proven.kind, manual)}`,
+        });
+      else
+        checks.push({
+          name: "refresh",
+          ok: false,
+          detail: `could not install the refresh entry (${outcome.detail}). ${cronNote(proven.kind, manual)}`,
+        });
+    }
+
+    // 7. the config.
     const changed = source.seeded || next !== source.text;
     if (changed) writeAtomic(ctx.adapters.paths.configPath, next);
     checks.push({
@@ -496,7 +628,7 @@ export function githubAccountStep(opts: GithubAccountStepOptions = {}): Onboardi
         route: "user",
         login,
         repo: slug,
-        token_kind: synced.kind.prefix,
+        token_kind: proven.kind.prefix,
         cron,
         gh_path: gh,
         labels: access.canLabel,
@@ -507,7 +639,8 @@ export function githubAccountStep(opts: GithubAccountStepOptions = {}): Onboardi
 
   async function verifyUser(ctx: StepContext): Promise<StepReport> {
     const checks: CheckResult[] = [];
-    const path = join(secretsDir(ctx), GITHUB_TOKEN_FILE);
+    const dir = secretsDir(ctx);
+    const path = join(dir, GITHUB_TOKEN_FILE);
     const token = (readTextOrNull(path) ?? "").trim();
     if (token === "") {
       return {
@@ -566,7 +699,8 @@ export function githubAccountStep(opts: GithubAccountStepOptions = {}): Onboardi
     );
     const gh = typeof ctx.data.gh_path === "string" ? ctx.data.gh_path : null;
     if (ctx.data.cron === "installed" || ctx.data.cron === "unchanged") {
-      const state = await cronEntryState(ctx.adapters.runner, gh);
+      const push = pushTo(ctx);
+      const state = await cronEntryState(ctx.adapters.runner, gh, dir, login || null, push);
       checks.push(
         state === "present"
           ? {
@@ -579,15 +713,86 @@ export function githubAccountStep(opts: GithubAccountStepOptions = {}): Onboardi
               ok: false,
               detail:
                 state === "stale"
-                  ? `the crontab refresh entry runs a different gh than ${gh} — run this step again`
+                  ? `the crontab refresh entry is not this install's: it runs a different gh than ${gh ?? "gh from PATH"}, ` +
+                    `does not refresh ${login || "the recorded account"}'s token only, or ` +
+                    (push
+                      ? `does not ship it to ${push}, whose daemon reads its own copy`
+                      : "ships it to a server this install does not use") +
+                    " — run this step again"
                   : "the crontab refresh entry is gone — run this step again to put it back",
             },
       );
     }
-    const repo = parseRepoAnswer(ctx.choices[CHOICE_KEYS.accountRepo]);
-    if (repo && who.ok)
+    // The repo the daemon reviews is the one config.toml names; the recorded
+    // answer stands in only while the file names none.
+    const configuredRepo = readTomlKey(text, "github", "repo")?.trim() ?? "";
+    const repo =
+      configuredRepo !== ""
+        ? parseRepoSlug(configuredRepo)
+        : parseRepoAnswer(ctx.choices[CHOICE_KEYS.accountRepo]);
+    if (configuredRepo !== "" && repo === null)
+      checks.push({
+        name: "repo access",
+        ok: false,
+        detail: `config.toml [github] repo is "${configuredRepo}", which is not "owner/name" — the daemon reviews exactly that value; fix it there`,
+      });
+    else if (repo && who.ok)
       checks.push((await repoAccess(ctx.adapters.fetch, apiBase, token, repo)).check);
+    if (topologyOf(ctx.choices) === "vm") checks.push(await daemonTokenCheck(ctx, login));
+    checks.push(...configDeliveryChecks(ctx));
     return { ok: checks.every((c) => c.ok), checks };
+  }
+
+  /** On the server route the daemon reads its own copy of the token file —
+   * the one the deploy shipped, which this machine's refresh then keeps
+   * current by shipping each proven token there. Its container is asked
+   * whether that copy signs in, and as whom; the answer carries a login and
+   * a token kind, never the token. A push that failed shows here. */
+  async function daemonTokenCheck(ctx: StepContext, login: string): Promise<CheckResult> {
+    const transport = stackTransportFor(ctx);
+    const gh = typeof ctx.data.gh_path === "string" ? ctx.data.gh_path : null;
+    const ship =
+      `the crontab refresh ships this machine's token there every 20 minutes: run \`${syncCommandLine(refreshWords(ctx, gh, login || null))}\` ` +
+      "to ship it now and see why a push fails (its ssh runs with BatchMode, and from cron without your ssh agent), " +
+      'or ship it with the vm_deploy step, mode "provision"';
+    const state = await transport.daemonState();
+    if (state.state === "unknown")
+      return {
+        name: "daemon-token",
+        ok: false,
+        detail: `could not ask the daemon ${transport.where} which token it reads (${state.detail}) — restore access and run this step again`,
+      };
+    if (state.state === "stopped")
+      return {
+        name: "daemon-token",
+        ok: true,
+        detail: `the daemon is not running ${transport.where}, so it holds no token yet — the deploy ships this machine's token file to it, and the refresh keeps that copy current`,
+      };
+    const r = await transport.exec(DAEMON_TOKEN_CHECK);
+    const said = parseCheckLine(r.stdout);
+    if (said === null)
+      return {
+        name: "daemon-token",
+        ok: false,
+        detail: `the daemon ${transport.where} gave no answer about its token (exit ${r.code}${(r.stderr || r.stdout).trim() ? `: ${(r.stderr || r.stdout).trim().slice(0, 200)}` : ""}) — run this step again`,
+      };
+    if (!said.ok)
+      return {
+        name: "daemon-token",
+        ok: false,
+        detail: `the token the daemon reads ${transport.where} does not work (${said.problem}) — ${ship}`,
+      };
+    if (login !== "" && said.login !== login)
+      return {
+        name: "daemon-token",
+        ok: false,
+        detail: `the token the daemon reads ${transport.where} signs in as ${said.login}, but onboarding recorded ${login} — ${ship}`,
+      };
+    return {
+      name: "daemon-token",
+      ok: true,
+      detail: `the token the daemon reads ${transport.where} signs in as ${said.login} (a ${said.kind} token)`,
+    };
   }
 
   return {
@@ -603,7 +808,8 @@ export function githubAccountStep(opts: GithubAccountStepOptions = {}): Onboardi
     // — which asks the App questions only on the App route and reads the
     // repo and login this step records — and before the App step (40).
     order: 33,
-    enabled: (choices) => githubAuthOf(choices) !== "app",
+    // Enabled on both routes: this step is where the route is switched, either
+    // way, so an App route on record must not lock it.
     parameters: {
       type: "object",
       properties: {
@@ -650,17 +856,21 @@ export function githubAccountStep(opts: GithubAccountStepOptions = {}): Onboardi
               "creates the trigger labels",
           },
         ];
-        // A config left on the own-account route would keep the daemon there.
+        // config.toml is what the daemon runs on. Moving its auth line now,
+        // before the App's credentials exist, would boot the daemon at its
+        // next restart with no credential at all — so this step leaves the
+        // file alone, and app_slug_reconcile moves it once GitHub answers
+        // for the App: auth, app_slug and bot_login in one write.
         const text = readTextOrNull(ctx.adapters.paths.configPath);
-        if (text !== null && readTomlKey(text, "github", "auth") === "user") {
-          const next = setTomlKey(text, "github", "auth", "app");
-          if (next !== null) writeAtomic(ctx.adapters.paths.configPath, next);
+        if (text !== null && readTomlKey(text, "github", "auth") === "user")
           checks.push({
             name: "config",
             ok: true,
-            detail: '[github] auth = "app" — your token file is left in place, unused',
+            detail:
+              '[github] auth stays "user" for now: the reviewer keeps running on your own account until the App exists. ' +
+              "The github_app step creates it, then app_slug_reconcile moves config.toml to it (auth, app_slug and bot_login " +
+              "together) and restarts the daemon. Your token file is left in place",
           });
-        }
         return { ok: true, checks, data: { route: "app" } };
       }
       const report = await runUser(ctx, switching);

@@ -33,23 +33,52 @@
 //   Login     the entrypoint's login mode writes `auth.json.pause` and waits for
 //             `paused: true` in the status file. The refresher then neither
 //             refreshes nor writes, but KEEPS the lock, so no second refresher
-//             can start during the login. When the pause file goes it re-reads
-//             the (new) file and resumes. A pause file left behind is lifted
-//             after 15 minutes.
+//             can start during the login. A login made through handover.ts
+//             also writes a mark of its own, `auth.json.pause.<id>`, and the
+//             refresher stays paused while the pause file or any mark is
+//             there, so one login's release cannot lift another's pause. When
+//             they are all gone it re-reads the (new) file and resumes. A
+//             pause file or mark left behind is lifted after 15 minutes.
+//   Change    a look that finds the stored logins different from the look
+//             before it publishes when (`login_changed_at`): the evidence
+//             that a login was written over them, which the home's label
+//             needs before it ends a pause on a refused login
+//             (src/home/autoreview.ts). Its own refreshes are `last_refresh`.
+//   Stop      `stop()` (main.ts, on SIGTERM) begins no new refresh, waits
+//             for the look in progress, so a refresh the provider answered
+//             is written, and only then drops the lock. The wait fits inside
+//             the supervisor's SIGKILL grace (STOP_GRACE_MS, 5 s; docker's
+//             10 s stop grace bounds the whole daemon), not the 15 s a
+//             refresh may take: a refresh still unanswered after STOP_WAIT_MS
+//             is cut through its signal, writes nothing and counts as no
+//             failure, and the next refresher refreshes the entry again.
 //
 // Nothing in here reads or prints a token outside the file it owns.
-import { existsSync, readFileSync, statSync, unlinkSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync, readdirSync, statSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { writeFileAtomic } from "./atomic.js";
 import { acquireLoginLock, removeLegacyLockFile, type LoginLock } from "./lock.js";
 import type { LoginRefreshFileStatus, LoginRefreshSkip } from "./types.js";
 
 export const AUTH_FILE = "auth.json";
+
+/** What a look that finds no auth.json saw. */
+const ABSENT = "absent";
+
+/** A one-way digest of the stored logins, whitespace aside: what tells one
+ * look's file from the next. Never written anywhere. */
+function loginsDigest(parsed: Record<string, unknown>): string {
+  return createHash("sha256").update(JSON.stringify(parsed)).digest("hex");
+}
+
 /** The single-instance lock. Not `${AUTH_FILE}.lock`: that is pi's (lock.ts). */
 export const LOCK_FILE = "loginrefresh.lock";
 /** Where earlier builds kept the lock: pi's proper-lockfile path, cleared at start. */
 export const LEGACY_LOCK_FILE = "auth.json.lock";
 export const PAUSE_FILE = "auth.json.pause";
+/** One login's own mark of its pause: `auth.json.pause.<id>` (handover.ts). */
+export const PAUSE_MARK_PREFIX = `${PAUSE_FILE}.`;
 export const STATUS_FILE = "loginrefresh.status.json";
 
 /** How often the expiry is checked. */
@@ -59,10 +88,17 @@ export const PAUSE_POLL_MS = 2_000;
 /** A pause file older than this was left behind and is lifted. */
 export const PAUSE_STALE_MS = 15 * 60_000;
 /** pi refreshes an OAuth token with less than this left (pi-ai auth/resolve.js
- * DEFAULT_OAUTH_MINIMUM_VALIDITY_MS). VERIFY-ON-PIN. */
+ * DEFAULT_OAUTH_MINIMUM_VALIDITY_MS). VERIFY-ON-PIN. This process may not
+ * import src/engine/, so the borrower admission's `PI_REFRESH_MARGIN_MS` is the
+ * same number declared there; tests/loginrefresh-single-source.test.ts pins
+ * the two equal. */
 export const PI_REFRESH_WINDOW_MS = 5 * 60_000;
 /** A refresh request is abandoned after this (pi's own bound). */
 export const REFRESH_TIMEOUT_MS = 15_000;
+/** How long `stop()` waits for a refresh in flight to be answered before it
+ * cuts it: inside the supervisor's SIGKILL grace (5 s), with room left to
+ * write the answer and drop the lock. */
+export const STOP_WAIT_MS = 3_000;
 
 /** One OAuth entry of auth.json, as pi stores it. */
 export interface OAuthEntry {
@@ -79,7 +115,18 @@ export type RefreshFn = (
   provider: string,
   credential: OAuthEntry,
   signal: AbortSignal,
-) => Promise<Omit<OAuthEntry, "type"> & { type?: "oauth" }>;
+) => Promise<RefreshedCredential>;
+
+/** What a refresh returns: the credential's required fields, whole, so an
+ * adapter that drops one fails to compile. (`Omit` on `OAuthEntry` would not:
+ * its index signature collapses the named fields.) */
+export interface RefreshedCredential {
+  type?: "oauth";
+  access: string;
+  refresh: string;
+  expires: number;
+  [key: string]: unknown;
+}
 
 /** Why an entry with no flow is left alone, as the status file says it. */
 export const NO_OAUTH_FLOW = "pi has no OAuth flow for it";
@@ -93,6 +140,27 @@ export class NoOAuthFlow extends Error {
     this.name = "NoOAuthFlow";
     this.provider = provider;
   }
+}
+
+/** The pause file and every login's mark in `dir`, with their times. */
+export function pauseFiles(dir: string): Array<{ path: string; mark: boolean; mtimeMs: number }> {
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return [];
+  }
+  const found: Array<{ path: string; mark: boolean; mtimeMs: number }> = [];
+  for (const name of names) {
+    if (name !== PAUSE_FILE && !name.startsWith(PAUSE_MARK_PREFIX)) continue;
+    const path = join(dir, name);
+    try {
+      found.push({ path, mark: name !== PAUSE_FILE, mtimeMs: statSync(path).mtimeMs });
+    } catch {
+      /* lifted meanwhile */
+    }
+  }
+  return found;
 }
 
 /** An expiry as the status file says it: the ISO time, or `never` for one that
@@ -120,6 +188,8 @@ export interface RefresherDeps {
   /** How often the pause file is looked at (default PAUSE_POLL_MS). */
   pollMs?: number;
   pauseStaleMs?: number;
+  /** How long `stop()` waits for a refresh in flight (default STOP_WAIT_MS). */
+  stopWaitMs?: number;
   flockBin?: string;
 }
 
@@ -137,14 +207,17 @@ function isOAuthEntry(v: unknown): v is OAuthEntry {
 
 export class LoginRefresher {
   private readonly auth: string;
-  private readonly pause: string;
   private readonly statusPath: string;
   private readonly now: () => number;
   private readonly checkEveryMs: number;
   private readonly pauseStaleMs: number;
   private readonly startedAt: string;
   private nextCheckAt = 0;
-  private busy = false;
+  /** The look in progress, which `stop` waits for. */
+  private inflight: Promise<void> | null = null;
+  private stopping = false;
+  /** Aborted by `stop` once its wait is up: cuts the refresh in flight. */
+  private readonly cut = new AbortController();
   private paused = false;
   private expiresAt: number | null = null;
   private provider: string | null = null;
@@ -154,6 +227,10 @@ export class LoginRefresher {
   private lastError: string | null = null;
   private errorSince: string | null = null;
   private checkedAt: string | null = null;
+  /** A digest of the stored logins as the last look left them (ABSENT: no
+   * file); null before the first look. */
+  private seen: string | null = null;
+  private loginChangedAt: string | null = null;
   /** A refreshed file that could not be written yet: the rotated refresh token
    * lives only here, so the next check writes it before anything else. */
   private unsaved: string | null = null;
@@ -164,7 +241,6 @@ export class LoginRefresher {
     private readonly lock: LoginLock,
   ) {
     this.auth = join(deps.agentDir, AUTH_FILE);
-    this.pause = join(deps.agentDir, PAUSE_FILE);
     this.statusPath = join(deps.agentDir, STATUS_FILE);
     this.now = deps.now ?? Date.now;
     this.checkEveryMs = deps.checkEveryMs ?? CHECK_EVERY_MS;
@@ -198,6 +274,10 @@ export class LoginRefresher {
       deps.log(
         `login refresh: could not remove the old lock file ${legacy}; pi fails until it goes`,
       );
+    if (outcome === "undetermined")
+      deps.log(
+        `login refresh: left the old lock file ${legacy}: flock cannot tell whether an earlier refresher holds it; pi fails until it goes`,
+      );
     const r = new LoginRefresher(deps, lock);
     r.publish();
     await r.tick();
@@ -225,64 +305,85 @@ export class LoginRefresher {
       error_since: this.errorSince,
       paused: this.paused,
       checked_at: this.checkedAt,
+      login_changed_at: this.loginChangedAt,
       skipped: this.skipped,
     };
   }
 
-  /** Stop looking and drop the lock. */
+  /** Stop looking and drop the lock, once a look in progress has ended: a
+   * refresh the provider has answered is written before the lock goes, since
+   * the rotated refresh token lives nowhere else. */
   async stop(): Promise<void> {
+    this.stopping = true;
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+    if (this.inflight !== null) {
+      const cut = setTimeout(
+        () => this.cut.abort(new Error("the login refresher is stopping")),
+        this.deps.stopWaitMs ?? STOP_WAIT_MS,
+      );
+      try {
+        // How that look ended is the ticker's to report.
+        await this.inflight.catch(() => undefined);
+      } finally {
+        clearTimeout(cut);
+      }
+    }
     await this.lock.release();
   }
 
   /** One look: the pause file first, then the expiry when it is due. */
   async tick(): Promise<void> {
-    if (this.busy) return;
-    this.busy = true;
+    if (this.inflight !== null || this.stopping) return;
+    this.inflight = this.look();
     try {
-      if (this.pauseActive()) {
-        if (!this.paused) {
-          this.paused = true;
-          this.deps.log("login refresh: paused for a login (lock kept)");
-          this.publish();
-        }
-        return;
-      }
-      if (this.paused) {
-        // The login ended: whatever it wrote is the file now. Look at once.
-        this.paused = false;
-        this.nextCheckAt = 0;
-        // A refreshed file held back from before the login is older than it.
-        this.unsaved = null;
-        this.deps.log("login refresh: resumed");
-        this.publish();
-      }
-      if (this.now() < this.nextCheckAt) return;
-      await this.check();
+      await this.inflight;
     } finally {
-      this.busy = false;
+      this.inflight = null;
     }
   }
 
-  /** True while a login holds the pause. A stale file is removed (and false). */
+  private async look(): Promise<void> {
+    if (this.pauseActive()) {
+      if (!this.paused) {
+        this.paused = true;
+        this.deps.log("login refresh: paused for a login (lock kept)");
+        this.publish();
+      }
+      return;
+    }
+    if (this.paused) {
+      // The login ended: whatever it wrote is the file now. Look at once.
+      this.paused = false;
+      this.nextCheckAt = 0;
+      // A refreshed file held back from before the login is older than it.
+      this.unsaved = null;
+      this.deps.log("login refresh: resumed");
+      this.publish();
+    }
+    if (this.now() < this.nextCheckAt) return;
+    await this.check();
+  }
+
+  /** True while a login holds the pause: the pause file or any login's mark
+   * is there. A stale one is removed (and does not count). */
   private pauseActive(): boolean {
-    let mtime: number;
-    try {
-      mtime = statSync(this.pause).mtimeMs;
-    } catch {
-      return false;
+    let active = false;
+    for (const f of pauseFiles(this.deps.agentDir)) {
+      if (this.now() - f.mtimeMs < this.pauseStaleMs) {
+        active = true;
+        continue;
+      }
+      try {
+        unlinkSync(f.path);
+      } catch {
+        /* lifted by someone else meanwhile */
+      }
+      this.deps.log(
+        `login refresh: lifted a pause file left behind for over ${Math.round(this.pauseStaleMs / 60_000)} minutes`,
+      );
     }
-    if (this.now() - mtime < this.pauseStaleMs) return true;
-    try {
-      unlinkSync(this.pause);
-    } catch {
-      /* lifted by someone else meanwhile */
-    }
-    this.deps.log(
-      `login refresh: lifted a pause file left behind for over ${Math.round(this.pauseStaleMs / 60_000)} minutes`,
-    );
-    return false;
+    return active;
   }
 
   private async check(): Promise<void> {
@@ -304,6 +405,7 @@ export class LoginRefresher {
       this.expiresAt = null;
       this.provider = null;
       this.skipped = [];
+      this.saw(ABSENT);
     }
     if (this.unsaved === null && existsSync(this.auth)) {
       try {
@@ -311,6 +413,7 @@ export class LoginRefresher {
         if (typeof v !== "object" || v === null || Array.isArray(v))
           throw new Error("not an object");
         parsed = v as Record<string, unknown>;
+        this.saw(loginsDigest(parsed));
       } catch (err) {
         failures.push(`auth.json is unreadable: ${redactError(err)}`);
       }
@@ -323,14 +426,19 @@ export class LoginRefresher {
       // One that never expires is never due.
       for (const [name, entry] of Object.entries(parsed)) {
         if (!isOAuthEntry(entry) || entry.expires > threshold) continue;
+        // Stopping: what was refreshed is written, nothing more is begun.
+        if (this.stopping) break;
         try {
           const fresh = await this.deps.refresh(
             name,
             entry,
-            AbortSignal.timeout(REFRESH_TIMEOUT_MS),
+            AbortSignal.any([AbortSignal.timeout(REFRESH_TIMEOUT_MS), this.cut.signal]),
           );
           parsed[name] = { ...entry, ...fresh, type: "oauth" };
           this.lastRefresh = new Date(this.now()).toISOString();
+          // its own write is last_refresh: the next look must not take it
+          // for a login written over the file
+          this.seen = loginsDigest(parsed);
           // Persist now: the provider may have rotated the refresh token.
           const text = JSON.stringify(parsed, null, 2) + "\n";
           try {
@@ -342,6 +450,12 @@ export class LoginRefresher {
           }
           this.deps.log(`login refresh: refreshed ${name}`);
         } catch (err) {
+          if (this.cut.signal.aborted) {
+            // Cut by stop(): the login did not fail. The entry is still due,
+            // and the next refresher refreshes it.
+            this.deps.log(`login refresh: stopped before the ${name} refresh was answered`);
+            break;
+          }
           if (err instanceof NoOAuthFlow) {
             // Nothing to refresh it with: a note, not a failure every check.
             skipped.push({ provider: name, reason: NO_OAUTH_FLOW });
@@ -352,6 +466,9 @@ export class LoginRefresher {
           failures.push(`${name}: ${redactError(err)}`);
         }
       }
+      // Cut short by stop(): what was refreshed is written; the status the
+      // process ends with stays what it last said.
+      if (this.cut.signal.aborted) return;
       this.skipped = skipped;
       this.expiresAt = null;
       this.provider = null;
@@ -369,6 +486,14 @@ export class LoginRefresher {
     if (failures.length > 0) this.fail(failures.join("; "));
     else this.recover();
     this.publish();
+  }
+
+  /** Note what this look found: a change from the look before it is a
+   * login written over the file. The first look has nothing to compare. */
+  private saw(digest: string): void {
+    if (this.seen !== null && this.seen !== digest)
+      this.loginChangedAt = new Date(this.now()).toISOString();
+    this.seen = digest;
   }
 
   private fail(message: string): void {

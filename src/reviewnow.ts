@@ -44,6 +44,13 @@ export interface ReviewNowDeps {
 /** The login an operator request is recorded under. */
 export const OPERATOR_REQUESTER = "operator";
 
+/** What the ask did to the queue, for the operator's receipt (`queue`):
+ * `queued` — a round is queued (or dispatched straight away by the pump);
+ * `after-round` — a round is in flight on an older head, and this head is
+ * owed once it settles; `covered` — the round in flight already reviews this
+ * head, so nothing new was queued. */
+export type ReviewNowQueue = "queued" | "after-round" | "covered";
+
 /** What `--security` (or `--state-machines`: `what` names the review) did,
  * for the operator's receipt. */
 function securityOutcome(o: SecurityRequestOutcome, what = "security"): string {
@@ -84,6 +91,17 @@ export async function reviewNow(
   if (deps.store.clearWorkerBreaker(pr))
     deps.store.logEvent("worker_unparked", pr, { by: "review-now" });
   const meta = { title: ref.title, head_sha: ref.head_sha, author: ref.author };
+  // GitHub says open: a row still saying closed is a reopen the poll has not
+  // seen yet. GitHub wins, as reconcile's closed-sync does; closed is terminal
+  // for every event but `reopened`, so the ask would otherwise be absorbed.
+  if (local?.state === "closed") {
+    deps.store.logEvent("pr_reopened_by_request", pr, { by: "review-now" });
+    applyEvent(deps.store, pr, { type: "reopened" }, meta, {
+      ...(deps.botLogin ? { botLogin: deps.botLogin } : {}),
+      ...(deps.now ? { now: deps.now } : {}),
+      reason: "operator:review-now",
+    });
+  }
   // The reviews asked for with the round: `--security`, `--state-machines`
   // (src/staterequest.ts), or both — one request row per kind.
   const asked: Array<{ kind: string; what: string }> = [
@@ -110,7 +128,8 @@ export async function reviewNow(
   if (outcomes.some(({ o }) => o.fresh && o.served)) {
     await deps.pump();
     const state = deps.store.getPr(pr)?.state ?? "queued";
-    return { ok: true, pr, state, head_sha: ref.head_sha, outcome: receipt() };
+    const queue: ReviewNowQueue = "queued";
+    return { ok: true, pr, state, head_sha: ref.head_sha, queue, outcome: receipt() };
   }
   const result = applyEvent(
     deps.store,
@@ -133,6 +152,16 @@ export async function reviewNow(
       ok: false,
       reason: `PR #${pr} is authored by the bot itself — it never reviews its own PRs`,
     };
+  // Read before the pump: a round the pump dispatches turns a fresh queue
+  // into `reviewing` too. A trigger the PR absorbed while reviewing queued
+  // nothing — the round in flight covers its own head, and a newer head is
+  // the successor it owes (`applyEvent`).
+  const queue: ReviewNowQueue =
+    result.from !== "reviewing"
+      ? "queued"
+      : deps.store.successorFor(pr)
+        ? "after-round"
+        : "covered";
   await deps.pump();
   const state = deps.store.getPr(pr)?.state ?? result.to;
   return {
@@ -140,6 +169,7 @@ export async function reviewNow(
     pr,
     state,
     head_sha: ref.head_sha,
+    queue,
     ...(outcomes.length > 0 ? { outcome: receipt() } : {}),
   };
 }

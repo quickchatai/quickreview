@@ -13,6 +13,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   EMBEDDING_PROVIDERS,
+  HEALTH_INTERVAL_BOUNDS_S,
   HOSTED_EMBEDDING,
   LOCAL_EMBEDDING,
   OPENVIKING_DEFAULTS,
@@ -90,6 +91,23 @@ describe("[openviking] config block", () => {
   it("a disabled block parses — the daemon then runs memory-less", () => {
     const off = configToml.replace(/^enabled = true$/m, "enabled = false");
     expect(parseConfig(off).openviking.enabled).toBe(false);
+  });
+
+  // The health loop re-arms itself every `health_interval_s`: a zero would
+  // probe back-to-back, and a value past the timer's 24.8-day ceiling fires
+  // at once.
+  // MUTATION: drop the health_interval_s check from parseOpenViking — this fails.
+  it("health_interval_s is a cadence: zero, negative or not a number is the default, the rest bounded", () => {
+    const at = (v: unknown) => parseOpenViking({ health_interval_s: v }).health_interval_s;
+    expect(at(0)).toBe(OPENVIKING_DEFAULTS.health_interval_s);
+    expect(at(-5)).toBe(OPENVIKING_DEFAULTS.health_interval_s);
+    expect(at(Number.NaN)).toBe(OPENVIKING_DEFAULTS.health_interval_s);
+    expect(at("30s")).toBe(OPENVIKING_DEFAULTS.health_interval_s);
+    expect(at(0.001)).toBe(HEALTH_INTERVAL_BOUNDS_S.min);
+    expect(at(1e9)).toBe(HEALTH_INTERVAL_BOUNDS_S.max);
+    expect(at(10)).toBe(10);
+    expect(HEALTH_INTERVAL_BOUNDS_S.min).toBeGreaterThan(0);
+    expect(HEALTH_INTERVAL_BOUNDS_S.max * 1000).toBeLessThan(2 ** 31);
   });
 });
 
@@ -277,7 +295,7 @@ describe("boot-time ov.conf (never the interactive wizard)", () => {
     const provision = entrypoint.indexOf('scripts/openviking-provision.mjs"');
     expect(reembed).toBeGreaterThan(0);
     expect(reembed).toBeLessThan(provision);
-    expect(entrypoint).toContain('--home "$OV_HOME" --config "$OV_HOME/ov.conf"');
+    expect(entrypoint).toContain('--home "$OV_HOME" --config "$OV_CONF"');
     expect(entrypoint).toMatch(/\|\| echo "openviking: embedder migration check did not complete/);
   });
 
@@ -494,10 +512,10 @@ describe("api_key confinement", () => {
     expect(render).not.toMatch(/root_api_key\s*[:=]\s*"[A-Za-z0-9_-]{8,}"/);
   });
 
-  it("a missing root key DEGRADES loudly to dev instead of wedging the server", () => {
+  it("a missing root key REFUSES to render (memory degrades) instead of dropping auth to dev", () => {
     const render = ovConfScript.slice(ovConfScript.indexOf("export function renderOvConf"));
-    expect(render).toContain('conf.server.auth_mode = "dev"');
-    expect(render).toContain("Per-user confinement is NOT enforced");
+    expect(render).not.toContain('auth_mode = "dev"');
+    expect(render).toContain("refusing to render an unauthenticated server");
   });
 
   it("boot provisioning runs, from the image's script, and never fails the boot", () => {

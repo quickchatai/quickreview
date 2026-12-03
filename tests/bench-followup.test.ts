@@ -41,6 +41,7 @@ const { prefetchCase, storeDir } = await import("../src/bench/prefetch.js");
 const { benchConfig, followUpOutcomeOf, prepareTree, renderCasePrompts } =
   await import("../src/bench/runner.js");
 const { benchDelta, benchPriorList } = await import("../src/bench/followup.js");
+const { findingRecordKey } = await import("@quickchatai/pi-quickreview/src/findingkey.js");
 const { ecosystemFor } = await import("@quickchatai/pi-quickreview/src/ecosystem.js");
 const { buildAgents, identityVars, PASS_ADDENDA } =
   await import("@quickchatai/pi-quickreview/src/include.js");
@@ -202,6 +203,35 @@ describe("the follow-up case shape", () => {
     bad({ prior_findings: [{ ...f0, path: "../etc/passwd" }] }, /bad path/);
     bad({ prior_findings: [{ ...f0, lens_ids: ["Pass Baseline"] }] }, /lens ids/);
     bad({ prior_findings: [f0, f0] }, /duplicate ref/);
+  });
+
+  // MUTATION: restore the old `[A-Za-z0-9._:-]{1,128}` finding-key shape — this fails
+  it("takes every finding key production's parser issues, and no key that would break its line", () => {
+    const f0 = followCase().followup!.prior_findings[0]!;
+    const withKey = (key: string) =>
+      parseCaseSet(
+        privateSet([
+          {
+            ...followCase(),
+            followup: {
+              ...followCase().followup,
+              prior_findings: [{ ...f0, finding_key: key, ref: `1:${key}` }],
+            },
+          },
+        ]),
+      ).cases[0]!.followup!.prior_findings[0]!.ref;
+    // The parser's fallback key (`<lens>@<path>:<line>#<index>`), a long
+    // path's, one with no lens, path or line, and a session's own id.
+    const deep = `src/${"nested/".repeat(30)}b.py`;
+    for (const key of [
+      findingRecordKey({ lens: "pass-baseline", path: "src/b.py", line: 4 }, 0),
+      findingRecordKey({ lens: "pass-baseline", path: deep, line: 4 }, 2),
+      findingRecordKey({}, 3),
+      findingRecordKey({ id: "F 1 (sql)" }, 0),
+    ])
+      expect(withKey(key)).toBe(`1:${key}`);
+    // A key is one line of the prompt's prior-findings block.
+    for (const key of ["k\nx", " k", "k\t"]) expect(() => withKey(key), key).toThrow(/finding_key/);
   });
 });
 

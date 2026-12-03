@@ -118,6 +118,8 @@ export const TAB_VOCABULARY: Readonly<Record<Tab, readonly BarButton[]>> = {
     { key: "A", label: "A accept" },
     { key: "x", label: "x reject" },
     { key: "R", label: "R revert" },
+    { key: "[", label: "[ scroll up" },
+    { key: "]", label: "] scroll down" },
   ],
   scan: [
     { key: "p", label: "p promote" },

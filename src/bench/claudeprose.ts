@@ -20,10 +20,14 @@
 //     x.c:12`) are body text. The finding's text is the whole item: its title,
 //     its body, its nested bullets, markdown kept;
 //   - an item whose first line starts `Line N` / `Lines A-B` under a lead-in
-//     that names exactly ONE file (`…both in \`src/x.c\`:`) — that file;
+//     that names exactly ONE file (`…both in \`src/x.c\`:`) — that file,
+//     even when the line goes on to cite another `path:line`;
 //   - a PARAGRAPH whose first line STARTS with a location
 //     (`pkg/a.ts:372 — ACP mode …`); it takes the list that follows it with
 //     no blank line, when none of that list's items has a location of its own.
+//     It sets itself aside only by not-a-bug wording or by the reviewer
+//     declining it ("I chose not to report:"); "the handler did not report the
+//     error" describes the finding.
 // What does not:
 //   - items with a file but no line (`- **\`src/a.cpp\`:** …`) — no line, no
 //     location (counted as `unlocated`);
@@ -64,7 +68,7 @@ export interface ProseParse {
 }
 
 /** Bump when the rules change: the rebuilt result files record it. */
-export const PROSE_PARSER_VERSION = 1;
+export const PROSE_PARSER_VERSION = 2;
 
 // ---- locations ---------------------------------------------------------------------
 
@@ -152,9 +156,22 @@ export function resolvePath(
 
 // ---- lead-ins --------------------------------------------------------------------------
 
-// "These are NOT findings": explicit non-reporting or not-a-bug wording.
-const STRONG_NEG =
-  /\b(?:didn'?t|did not|not|never|won'?t|chose not to)\s+(?:to\s+)?(?:report|count|flag|list|include)\w*|\bnot reported\b|\bleft\s+(?:\w+\s+)?out\b|\bnot\s+(?:a\s+|real\s+|actual\s+|runtime\s+)?(?:bugs?|problems?|issues?|regressions?|findings?)\b|\b(?:aren'?t|isn'?t|are not|is not)\s+(?:a\s+|real\s+)?(?:bugs?|problems?)\b|\bneither\b[^.:]*\b(?:bugs?|problems?)\b|\bnon-?bugs?\b|\bturned out fine\b|\b(?:to fix (?:it|this|them|both|all \w+)|(?:suggested|possible|proposed|the) fix(?:es)?|fix(?:es)?|how to fix(?: it)?)\s*:\W*$/i;
+// "These are NOT findings": explicit non-reporting wording…
+const NON_REPORT =
+  /\b(?:didn'?t|did not|not|never|won'?t|chose not to)\s+(?:to\s+)?(?:report|count|flag|list|include)\w*|\bnot reported\b|\bleft\s+(?:\w+\s+)?out\b/i;
+// …the same said by the reviewer itself ("I chose not to report:"), which is
+// all a located paragraph is judged by: there the bare words usually describe
+// the reviewed code ("the handler did not report the error")…
+const OWN_NON_REPORT =
+  /\b(?:I|we)\s+(?:[\w,']+\s+){0,3}?(?:didn'?t|did not|not|never|won'?t|chose not to)\s+(?:to\s+)?(?:report|count|flag|list|include)\w*/i;
+// …or not-a-bug wording.
+const NOT_A_BUG =
+  /\bnot\s+(?:a\s+|real\s+|actual\s+|runtime\s+)?(?:bugs?|problems?|issues?|regressions?|findings?)\b|\b(?:aren'?t|isn'?t|are not|is not)\s+(?:a\s+|real\s+)?(?:bugs?|problems?)\b|\bneither\b[^.:]*\b(?:bugs?|problems?)\b|\bnon-?bugs?\b|\bturned out fine\b|\b(?:to fix (?:it|this|them|both|all \w+)|(?:suggested|possible|proposed|the) fix(?:es)?|fix(?:es)?|how to fix(?: it)?)\s*:\W*$/i;
+const strongNeg = (s: string): boolean => NON_REPORT.test(s) || NOT_A_BUG.test(s);
+
+/** Does a paragraph that opens with a location set itself aside as no
+ * finding? Only by not-a-bug wording or by the reviewer declining it. */
+const declinesItself = (p: string): boolean => OWN_NON_REPORT.test(p) || NOT_A_BUG.test(p);
 // "These ARE findings": a count of issues ("found 4 likely bugs", "two
 // low-severity issues", "one real problem"), or a bare "Findings:" heading.
 const POS =
@@ -166,7 +183,7 @@ const WEAK_NEG =
 type Verdict = "findings" | "not-findings" | null;
 
 function judge(s: string): Verdict {
-  if (STRONG_NEG.test(s)) return "not-findings";
+  if (strongNeg(s)) return "not-findings";
   if (POS.test(s)) return "findings";
   if (WEAK_NEG.test(s)) return "not-findings";
   return null;
@@ -183,7 +200,7 @@ function lastSentence(p: string): string {
 function paragraphSays(p: string): Verdict {
   const flat = p.replace(/\s+/g, " ");
   if (POS.test(flat)) return "findings";
-  if (STRONG_NEG.test(flat) || WEAK_NEG.test(flat)) return "not-findings";
+  if (strongNeg(flat) || WEAK_NEG.test(flat)) return "not-findings";
   return null;
 }
 
@@ -295,8 +312,9 @@ export function parseClaudeProse(
     if (b.kind === "para") {
       const t = text(b);
       const loc = paragraphLocation(b.lines[0]!);
+      const declined = loc !== undefined && declinesItself(t);
       i++;
-      if (loc && !STRONG_NEG.test(t) && leadInSaysFindings(leadIn, opening)) {
+      if (loc && !declined && leadInSaysFindings(leadIn, opening)) {
         const cand: Candidate = {
           written: loc.written,
           start: loc.start,
@@ -323,9 +341,9 @@ export function parseClaudeProse(
         }
       }
       if (loc) {
-        if (STRONG_NEG.test(t) || !leadInSaysFindings(leadIn, opening)) skipped.non_finding++;
+        if (declined || !leadInSaysFindings(leadIn, opening)) skipped.non_finding++;
       }
-      if (!loc || STRONG_NEG.test(t)) leadIn = t;
+      if (!loc || declined) leadIn = t;
       continue;
     }
     // one list group
@@ -341,30 +359,29 @@ export function parseClaudeProse(
         if (loc) skipped.non_finding++;
         continue;
       }
-      if (loc) {
-        cands.push({
-          written: loc.written,
-          start: loc.start,
-          end: loc.end,
-          text: itemText,
-          group: g,
-        });
-        continue;
-      }
-      // `1. **Line 10533 — …**` under "both in `src/gpu/x.c`:"
+      // `1. **Line 10533 — …**` under "both in `src/gpu/x.c`:" — that file and
+      // line, even when the first line goes on to cite another `path:line`
       const lineOnly = /^[\s*_]*Lines?\s+(\d+)(?:\s*[-–]\s*(\d+))?\b/.exec(first);
       const file = lineOnly && leadIn !== null ? soleFile(leadIn) : undefined;
       if (lineOnly && file) {
         const a = Number(lineOnly[1]);
         const e = lineOnly[2] ? Number(lineOnly[2]) : a;
-        if (a < 1 || e < 1) {
-          skipped.unlocated++;
+        if (a >= 1 && e >= 1) {
+          cands.push({
+            written: file,
+            start: Math.min(a, e),
+            end: Math.max(a, e),
+            text: itemText,
+            group: g,
+          });
           continue;
         }
+      }
+      if (loc) {
         cands.push({
-          written: file,
-          start: Math.min(a, e),
-          end: Math.max(a, e),
+          written: loc.written,
+          start: loc.start,
+          end: loc.end,
           text: itemText,
           group: g,
         });

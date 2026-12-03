@@ -75,20 +75,18 @@ import { createServer } from "node:net";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { MEMORY_BRIDGE } from "../src/plain/memory-bridge-defaults.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const ROOT = resolve(HERE, "..");
 
 // ---- defaults ---------------------------------------------------------------
-// These mirror src/tui/companion.ts MEMORY.* — the forward and the container
-// must agree on network, subnet and port or the companion talks to nothing.
-// tests/companion-memory.test.ts fails on drift.
+// Network, subnet, gateway and port come from src/plain/memory-bridge-defaults.mjs,
+// the one place src/tui/companion.ts MEMORY.* reads them too — the forward and
+// the container must agree or the companion talks to nothing.
 
 export const DEFAULTS = {
-  network: "qcr-memory",
-  subnet: "198.51.100.0/24",
-  gateway: "198.51.100.1",
-  port: 1933,
+  ...MEMORY_BRIDGE,
   sshHost: "my-vm",
   // The memory sidecar (deploy/ansible `memory_container_name`). Under
   // `[openviking] endpoint = "local"` OpenViking is the daemon container's
@@ -163,7 +161,7 @@ export function remoteBridgeJs(host, port) {
   if (/'/.test(host)) throw new Error("remote host must not contain a quote");
   return (
     `const n=require("net");const s=n.connect(${Number(port)},"${host}");` +
-    `s.on("error",()=>process.exit(1));s.on("close",()=>process.exit(0));` +
+    `s.on("error",()=>process.exit(1));s.on("close",()=>process.stdout.write("",()=>process.exit(0)));` +
     `process.stdin.on("end",()=>s.end());process.stdin.pipe(s);s.pipe(process.stdout);`
   );
 }
@@ -236,7 +234,7 @@ export function relayFailureCause(cfg, text, deps = {}) {
     return {
       key: "auth",
       cause: `ssh to ${cfg.sshHost} has no usable key — the agent is empty or does not hold this host's key`,
-      remedy: `ssh-add ${key}`,
+      remedy: `ssh-add ${shellPath(key)}`,
     };
   }
   if (
@@ -276,6 +274,14 @@ export function relayFailureCause(cfg, text, deps = {}) {
   };
 }
 
+/** A path for the operator's shell: single-quoted when it holds anything but
+ * plain path characters, with a leading `~/` left bare so that shell expands
+ * it against its own home. */
+function shellPath(path) {
+  const quote = (s) => (/^[\w./:=@-]+$/.test(s) ? s : `'${s.replaceAll("'", `'\\''`)}'`);
+  return path.startsWith("~/") ? `~/${quote(path.slice(2))}` : quote(path);
+}
+
 /** Cache: `ssh -G` is local and cheap, but this runs on a failure path that can
  * fire once per connection. */
 let identityCache;
@@ -285,6 +291,10 @@ let identityCache;
  * source `src/tui/sshtriage.ts` uses. Local only (no network). Falls back to
  * the conventional GCP metadata key when ssh tells us nothing, and is never
  * consulted in `--local` mode, where there is no ssh at all.
+ *
+ * Spelled as ssh spells it, `~/` unexpanded: it is printed for the operator's
+ * shell, and this process may run with another home (the TUI's container).
+ * The home here serves only the existence probe.
  */
 export function sshIdentityFor(cfg, deps = {}) {
   if (cfg.local) return "~/.ssh/id_ed25519";
@@ -299,13 +309,13 @@ export function sshIdentityFor(cfg, deps = {}) {
       .split("\n")
       .map((l) => l.trim())
       .filter((l) => /^identityfile /i.test(l))
-      .map((l) => l.slice("identityfile ".length).trim())
-      .map((f) => (f.startsWith("~/") ? join(home, f.slice(2)) : f));
-    picked = files.find((f) => fileExists(f)) ?? files[0] ?? "";
+      .map((l) => l.slice("identityfile ".length).trim());
+    const here = (f) => (f.startsWith("~/") ? join(home, f.slice(2)) : f);
+    picked = files.find((f) => fileExists(here(f))) ?? files[0] ?? "";
   } catch {
     picked = "";
   }
-  const answer = picked || join(home, ".ssh", "google_compute_engine");
+  const answer = picked || "~/.ssh/google_compute_engine";
   if (deps.run === undefined) identityCache = answer;
   return answer;
 }
@@ -426,7 +436,7 @@ export function realRelaySpawner(cfg) {
 // those per connection and refuses the rest. A refused relay does not stop
 // there: the mux client gives up on the shared connection and opens a full
 // ssh login of its own through the bastion, saying nothing under `-q`, and on
-// the VM those extra logins fail (docs/memory-forward-connection-research.md).
+// the VM those extra logins fail.
 // Uncapped, a burst — the store's 8-way read sweep beside the TUI's polls and
 // the companion — has its extra connections closed under it, and the callers
 // see `fetch failed`.
@@ -1016,6 +1026,14 @@ export function createForwarder(cfg, opts = {}) {
     if (conn.closed || conn.lease !== lease) return;
     if (conn.tracker.atRest()) {
       conn.lease = null;
+      if (conn.clientEnded && conn.held.length === 0) {
+        try {
+          conn.socket.end();
+        } catch {
+          /* already gone */
+        }
+        return;
+      }
       resumeAfterRelay(conn);
       return;
     }
@@ -1183,6 +1201,13 @@ export function createForwarder(cfg, opts = {}) {
         } catch {
           /* already gone */
         }
+      } else if (conn.held.length === 0 && !conn.queued && !conn.closed) {
+        // Nothing in flight and nothing owed: the half-open socket ends here.
+        try {
+          socket.end();
+        } catch {
+          /* already gone */
+        }
       }
     });
     socket.on("error", () => closeConn(conn));
@@ -1196,7 +1221,9 @@ export function createForwarder(cfg, opts = {}) {
   return {
     async listen() {
       for (const address of cfg.binds) {
-        const server = createServer(onConnection);
+        // allowHalfOpen: a client that has sent its whole request and shut its write
+        // half still reads the answer; the relay's end, not the client's, ends it.
+        const server = createServer({ allowHalfOpen: true }, onConnection);
         servers.push(server);
         await new Promise((res, rej) => {
           server.once("error", rej);
@@ -1396,7 +1423,7 @@ export function unitText(cfg, env = process.env) {
   const where = cfg.local ? "local docker" : cfg.sshHost;
   return `[Unit]
 Description=quickreview companion memory forward (OpenViking on ${where} -> ${cfg.gateway}:${cfg.port})
-Documentation=file://${join(ROOT, "docs", "companion-memory-access.md")}
+Documentation=file://${join(ROOT, "docs", "architecture", "memory.md")}
 After=default.target
 
 [Service]
@@ -1543,6 +1570,44 @@ export function verdictFor(expected, observed) {
   return observed === expected ? "PASS" : "FAIL";
 }
 
+/** The keys file's names per role, in precedence order: the one table both
+ * `status` and `verify` read (the TUI's is USER_KEY_ENV in src/tui/memory.ts;
+ * tests/companion-memory.test.ts holds the two equal). */
+export const KEY_ENV = {
+  companion: ["OPENVIKING_COMPANION_KEY", "OPENVIKING_API_KEY"],
+  reviewer: ["OPENVIKING_REVIEWER_KEY"],
+};
+
+/** The first of a role's names the keys hold. */
+export function pickKey(keys, role) {
+  for (const name of KEY_ENV[role]) if (keys[name]) return keys[name];
+  return undefined;
+}
+
+/** Lines of the keys file that this reader and docker's `--env-file` (which
+ * the companion container is started with) take differently: an `export `
+ * prefix is not a docker name, and a quoted value keeps its quotes there. Only
+ * line numbers and names are returned, never a value. */
+export function keysFileDivergences(path) {
+  let text;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch {
+    return [];
+  }
+  const out = [];
+  text.split("\n").forEach((line, i) => {
+    const m = /^\s*(export\s+)?([A-Z0-9_]+)\s*=\s*(.*)$/.exec(line);
+    if (!m) return;
+    const value = m[3].trim();
+    if (m[1]) out.push(`line ${i + 1} (${m[2]}): "export" is not read by docker's env-file`);
+    else if (value.length >= 2 && /^(["']).*\1$/.test(value)) {
+      out.push(`line ${i + 1} (${m[2]}): the quotes are part of the value for docker's env-file`);
+    }
+  });
+  return out;
+}
+
 /** Read the two keys. Values are used, never printed or logged. */
 export function readKeys(path) {
   const out = {};
@@ -1553,7 +1618,7 @@ export function readKeys(path) {
     return out;
   }
   for (const line of text.split("\n")) {
-    const m = /^\s*(?:export\s+)?([A-Z0-9_]+)\s*=\s*(.*)$/.exec(line);
+    const m = /^\s*(?:export\s+)?([A-Za-z0-9_]+)\s*=\s*(.*)$/.exec(line);
     if (!m) continue;
     // The TUI's parseKeysEnv policy (src/tui/memory.ts): only a matching quote
     // pair is stripped, and an empty assignment is ignored.
@@ -1670,7 +1735,7 @@ export async function runVerify({
   if (unclear > 0) {
     log("Inconclusive rows mean the request shape did not match this server — adjust");
     log(
-      "QCR_OV_READ_PATH / QCR_OV_READ_URI / QCR_OV_WRITE_PATH / QCR_OV_AUTH_HEADER (see docs/companion-memory-access.md).",
+      "QCR_OV_READ_PATH / QCR_OV_READ_URI / QCR_OV_WRITE_PATH / QCR_OV_AUTH_HEADER (see https://github.com/quickchatai/quickreview/blob/main/docs/architecture/memory.md#keys-and-confinement — the published page: an npm install ships no docs/).",
     );
   }
   return { rows, failed, unclear };
@@ -1875,9 +1940,7 @@ async function status(cfg) {
     }
   }
   const keys = readKeys(cfg.keysFile);
-  const have = ["OPENVIKING_API_KEY", "OPENVIKING_COMPANION_KEY", "OPENVIKING_REVIEWER_KEY"].filter(
-    (n) => keys[n],
-  );
+  const have = [...KEY_ENV.companion, ...KEY_ENV.reviewer].filter((n) => keys[n]);
   console.log(
     `keys file ${cfg.keysFile}: ${have.length > 0 ? `defines ${have.join(", ")}` : "missing or empty"}`,
   );
@@ -1887,9 +1950,10 @@ async function status(cfg) {
 async function verify(cfg) {
   const raw = readKeys(cfg.keysFile);
   const keys = {
-    companion: raw.OPENVIKING_COMPANION_KEY ?? raw.OPENVIKING_API_KEY,
-    reviewer: raw.OPENVIKING_REVIEWER_KEY,
+    companion: pickKey(raw, "companion"),
+    reviewer: pickKey(raw, "reviewer"),
   };
+  for (const d of keysFileDivergences(cfg.keysFile)) console.error(`warning: ${cfg.keysFile} ${d}`);
   if (!keys.companion || !keys.reviewer) {
     console.error(
       `both keys are required in ${cfg.keysFile} (OPENVIKING_COMPANION_KEY / OPENVIKING_API_KEY and OPENVIKING_REVIEWER_KEY)`,

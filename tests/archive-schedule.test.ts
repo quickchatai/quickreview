@@ -1,4 +1,4 @@
-// The archiver's runtime (docs/archiving.md §10) with a fake
+// The archiver's runtime with a fake
 // clock and a fake schedule: never before the first healthy reconcile plus
 // the start delay; held — with no inventory work at all — while draining,
 // stalled, CPU-starved or short of disk (or not knowing the disk); mode off
@@ -146,6 +146,7 @@ function rig(cfg: Partial<ArchiveConfig> = {}, extra: Partial<ArchiverDeps> = {}
       unarchived_bytes: 0,
       manifest_unreadable: [],
       manifest_errors: {},
+      stamp_errors: {},
     }),
     now: () => new Date(clock.ms),
     schedule: (fn, ms) => {
@@ -268,6 +269,31 @@ describe("holds: nothing started, no inventory work", () => {
     h.set({ load: load("ok", { ratio: 0.19 }) });
     expect((await h.archiver.tick()).planned).toBe(true);
     h.store.close();
+  });
+
+  // The load status rounds the throttled share for display; the hold is
+  // judged on the counted periods.
+  // MUTATION: compare `l.cpu.throttled_ratio` in loadHold — both fail.
+  it("CPU starvation is judged on the counted periods, never on the rounded share", () => {
+    const measured = (periods: number, throttled: number): DaemonLoadStatus => {
+      const l = load("ok", { ratio: 0 });
+      return {
+        ...l,
+        cpu: {
+          ...(l.cpu as Extract<DaemonLoadStatus["cpu"], { state: "measured" }>),
+          periods,
+          throttled_periods: throttled,
+          throttled_ratio: Math.round((throttled / periods) * 1000) / 1000,
+        },
+      };
+    };
+    // 599 of 3000 (0.1997) reads 0.2 and is below 0.2: no hold.
+    expect(measured(3000, 599).cpu).toMatchObject({ throttled_ratio: 0.2 });
+    expect(loadHold({ draining: false, load: measured(3000, 599), starvedRatio: 0.2 })).toBeNull();
+    // 2004 of 10000 (0.2004) reads 0.2 and is at 0.2004: held.
+    expect(loadHold({ draining: false, load: measured(10_000, 2004), starvedRatio: 0.2004 })).toBe(
+      "cpu_starved",
+    );
   });
 
   it("an UNKNOWN load reading is not a hold", async () => {

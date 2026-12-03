@@ -383,6 +383,18 @@ describe("a source that can't be read renders Unknown (invariant 9)", () => {
     expect(h.calls.opened).toEqual([]);
   });
 
+  // The greeting's count is the PR list's: with the list never read there is
+  // no count to give. MUTATION: count `this.ordered()` in HomeModel.greet
+  // while the PR list is unknown — this fails.
+  it("an unreadable repository never greets with a count of open pull requests", async () => {
+    const h = await openHome(configured({ repo: unknown("config.toml is not valid TOML") }));
+    const f = flat(h.lines());
+    expect(f).not.toMatch(/\b0 open pull requests/);
+    expect(f).toMatch(
+      /Couldn't list the pull requests: can't read the repository from your qcr config: config\.toml is not valid TOML\./,
+    );
+  });
+
   // MUTATION: render an unknown PR list as an empty one — this fails.
   it("an unreadable PR list is Unknown with its reason, never zero", async () => {
     const h = await openHome(configured({ pulls: unknown("gh failed: HTTP 502") }));

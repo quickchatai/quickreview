@@ -19,6 +19,7 @@ import {
   GH_READ_PER_MINUTE,
   GH_READ_OP,
   GH_READ_QUERIES,
+  GhReadBudget,
   ghReadOps,
   parseGhRead,
   readablePath,
@@ -97,18 +98,19 @@ describe("what the daemon reads", () => {
   });
 
   it("the queries are reads, and the scripts carry the same text for a host without the daemon", () => {
-    const norm = (s: string): string => s.replace(/\s+/g, "");
     for (const q of Object.values(GH_READ_QUERIES)) {
       expect(q.text.trimStart().startsWith("query(")).toBe(true);
       expect(q.text).not.toMatch(/\b(mutation|subscription)\b/);
       expect(q.text).toContain("repository(owner:$owner,name:$name)");
     }
     const threads = readFileSync(join(SANDBOX, "scripts", "pr-threads.sh"), "utf8");
-    const t = /GQL='([^']*)'/.exec(threads)?.[1];
-    expect(t && norm(t)).toBe(norm(GH_READ_QUERIES["pr-threads"].text));
+    expect(threads).toContain("gh-queries/pr-threads.graphql");
     const context = readFileSync(join(SANDBOX, "scripts", "pr-context.py"), "utf8");
-    const c = /query = '''([\s\S]*?)'''/.exec(context)?.[1];
-    expect(c && norm(c)).toBe(norm(GH_READ_QUERIES["pr-context"].text));
+    expect(context).toContain("pr-context.graphql");
+    for (const name of Object.keys(GH_READ_QUERIES))
+      expect(readFileSync(join(SANDBOX, "scripts", "gh-queries", `${name}.graphql`), "utf8")).toBe(
+        GH_READ_QUERIES[name as keyof typeof GH_READ_QUERIES].text,
+      );
   });
 
   it("a job log keeps its tail; everything else its head", async () => {
@@ -429,5 +431,28 @@ describe("a read is the command's PR's, and bounded", () => {
     await expect(op.handle(ctxFor(7), body)).rejects.toMatchObject({ code: "rate_limited" });
     t += 60_000;
     await expect(op.handle(ctxFor(7), body)).resolves.toMatchObject({ status: 200 });
+  });
+
+  // MUTATION: drop the sweep of expired windows in GhReadBudget.admit — PRs 7
+  // and 8 stay held a minute after their last read, and a daemon that has
+  // served every PR of a busy repo keeps a window for each of them.
+  it("holds a PR only while it has a read in flight or in the last minute", async () => {
+    let t = 0;
+    const budget = new GhReadBudget();
+    const op = ghReadOps({ reader: reader(), now: () => t, budget })[GH_READ_OP]!;
+    const read = (pr: number) =>
+      op.handle(ctxFor(pr), { kind: "rest", path: `/repos/acme/webapp/pulls/${pr}` });
+    await read(7);
+    await read(8);
+    expect(budget.tracked()).toEqual([7, 8]);
+    t += 59_999;
+    await read(9);
+    expect(budget.tracked()).toEqual([7, 8, 9]);
+    t += 1;
+    await read(9);
+    expect(budget.tracked()).toEqual([9]);
+    // the bound still holds across the sweep
+    for (let i = 2; i < GH_READ_PER_MINUTE; i++) await read(9);
+    await expect(read(9)).rejects.toMatchObject({ code: "rate_limited" });
   });
 });

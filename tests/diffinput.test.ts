@@ -139,4 +139,17 @@ describe("parseUnifiedDiff", () => {
     const diff = ["--- a/report \t", "+++ b/report \t", "@@ -1 +1 @@", "-x", "+y", ""].join("\n");
     expect(parseUnifiedDiff(diff).files[0]!.filename).toBe("report ");
   });
+
+  /**
+   * MUTATION: drop sameUnquotedHeaderPath in parseUnifiedDiff — this fails:
+   * the lazy split cuts the path at its inner ` b/`.
+   */
+  it("names a header-only change from its path even when the path holds ` b/`", () => {
+    const { files } = parseUnifiedDiff(
+      ["diff --git a/dir/x b/y.bin b/dir/x b/y.bin", "old mode 100644", "new mode 100755", ""].join(
+        "\n",
+      ),
+    );
+    expect(files.map((f) => f.filename)).toEqual(["dir/x b/y.bin"]);
+  });
 });

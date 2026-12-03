@@ -128,7 +128,7 @@ function github(req, res, body) {
       merge_base_commit: { sha: fx.base_sha },
     });
   if (m === "GET" && p.startsWith(`${repo}/issues`)) return json([]);
-  if (m === "POST" && p === "/graphql")
+  if (m === "POST" && p === "/graphql" && !/\bmutation\b/i.test(String(body ?? "")))
     return json({
       data: {
         repository: {
@@ -340,7 +340,7 @@ function playRound(s) {
     pr: Number(pr),
     round_no: Number(round),
     verdict: "REQUEST_CHANGES",
-    head_sha: gh.head,
+    head_sha: head,
     summary: "The retry loop is unbounded.",
     passes,
     finished_at: new Date().toISOString(),

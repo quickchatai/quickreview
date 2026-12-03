@@ -43,16 +43,19 @@ function why(pr: number, head: string, tag: string, state = "reviewing"): string
 
 type Pending = { pr: number; resolve: (stdout: string) => void; fail: () => void };
 
-function harness() {
+function harness(other?: SshRunner) {
   const out = new EventEmitter() as unknown as NodeJS.WriteStream;
   (out as unknown as { columns: number }).columns = 100;
   (out as unknown as { rows: number }).rows = 30;
   out.write = (() => true) as never;
   const input = new EventEmitter() as unknown as NodeJS.ReadStream;
   const whys: Pending[] = [];
-  const ssh: SshRunner = (_host, argv) => {
+  const ssh: SshRunner = (host, argv, opts) => {
     const i = argv.indexOf("why");
-    if (i < 0) return Promise.resolve({ ok: false, stdout: "", stderr: "", code: 1 });
+    if (i < 0)
+      return other
+        ? other(host, argv, opts)
+        : Promise.resolve({ ok: false, stdout: "", stderr: "", code: 1 });
     const pr = Number(argv[i + 1]);
     return new Promise((res) =>
       whys.push({
@@ -164,6 +167,59 @@ describe("App detail refresh", () => {
   });
 });
 
+describe("an offered row", () => {
+  // Open on GitHub, not tracked yet: no detail, round or session exists, and
+  // its board row shows the PR list's own fields. A poll that keeps it
+  // selected reads nothing for it — not `why` (which reaches GitHub), not its
+  // round progress, not a transcript. MUTATION: drop the offered guard from
+  // refreshDetail, refreshProgress or refreshPane — red.
+  it("a poll that keeps an offered PR selected reads nothing for it", async () => {
+    const argvs: string[][] = [];
+    const h = harness((_host, argv) => {
+      argvs.push(argv);
+      return Promise.resolve({ ok: false, stdout: "", stderr: "", code: 1 });
+    });
+    let now = 1_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const offered = {
+      ...snap("aaa"),
+      open_prs: {
+        listed_at: "2026-09-30T10:00:00Z",
+        prs: [
+          {
+            number: 5012,
+            title: "t",
+            author: "a",
+            draft: false,
+            updated_at: "2026-09-30T09:00:00Z",
+          },
+          {
+            number: 6000,
+            title: "new",
+            author: "b",
+            draft: false,
+            updated_at: "2026-09-30T09:30:00Z",
+          },
+        ],
+      },
+    } as unknown as StatusSnapshot;
+    h.poll(offered);
+    expect(h.app.selectPr(6000)).toBe(true);
+    await flush();
+    argvs.length = 0;
+    const whysBefore = h.whys.length;
+    for (let i = 0; i < 3; i++) {
+      now += 61_000; // past the detail TTL and the retry backoff every time
+      h.poll(offered);
+      await flush();
+    }
+    expect(h.app.currentPr()).toBe(6000);
+    expect(h.whys.slice(whysBefore).map((w) => w.pr)).toEqual([]);
+    expect(argvs.filter((a) => a.join(" ").includes("6000"))).toEqual([]);
+    expect(h.app.view.progress).toBeUndefined();
+  });
+});
+
 describe("the operator's `r` and the help overlay", () => {
   // `r` asks for the detail again, whatever the cache says. MUTATION: let `r`
   // serve a fresh cache without a read — red.
@@ -191,7 +247,8 @@ describe("the operator's `r` and the help overlay", () => {
     mouse.handleMouse({ kind: "wheel-down", x: 10, y: 5 });
     expect(h.app.currentPr()).toBe(5012);
     expect(h.app.view.help).toBe(true);
-    mouse.handleMouse({ kind: "click", x: 10, y: 5 });
+    mouse.handleMouse({ kind: "click", x: 10, y: 5 }); // the press…
+    mouse.handleMouse({ kind: "release", x: 10, y: 5 }); // …released in place is the click
     expect(h.app.view.help).toBe(false); // a click dismisses it, as any key does
     expect(h.app.currentPr()).toBe(5012);
   });
@@ -214,39 +271,68 @@ it("drops an events response after the app stopped", async () => {
   expect(callbacks).toBe(0);
 });
 
-it("an older events response finishing late never replaces a newer one", async () => {
-  const h = harness();
-  const finishes: Array<(r: RemoteResult) => void> = [];
-  (h.app as unknown as { ssh: SshRunner }).ssh = (() =>
-    new Promise<RemoteResult>((r) => finishes.push(r))) as SshRunner;
-  const app = h.app as unknown as { refreshEvents(): Promise<void>; rawEvents: unknown[] };
-  const older = app.refreshEvents();
-  const newer = app.refreshEvents();
+describe("the events strip", () => {
   const ev = (kind: string) => ({ ts: "2026-10-22T10:00:00Z", kind, pr: null, payload: null });
-  finishes[1]!({
+  const answer = (events: unknown[]): RemoteResult => ({
     ok: true,
-    stdout: JSON.stringify({ events: [ev("newer")] }),
+    stdout: JSON.stringify({ events }),
     stderr: "",
     code: 0,
   });
-  await newer;
-  finishes[0]!({
-    ok: true,
-    stdout: JSON.stringify({ events: [ev("older")] }),
-    stderr: "",
-    code: 0,
+
+  // One read at a time, so an older response can never land after a newer
+  // one: there is no newer one while it is in flight.
+  it("a refresh while an events read is in flight starts no second read, and the first lands", async () => {
+    const h = harness();
+    const finishes: Array<(r: RemoteResult) => void> = [];
+    (h.app as unknown as { ssh: SshRunner }).ssh = (() =>
+      new Promise<RemoteResult>((r) => finishes.push(r))) as SshRunner;
+    const app = h.app as unknown as { refreshEvents(): Promise<void>; rawEvents: unknown[] };
+    const first = app.refreshEvents();
+    const second = app.refreshEvents();
+    expect(finishes).toHaveLength(1);
+    await second;
+    finishes[0]!(answer([ev("first")]));
+    await first;
+    expect(app.rawEvents).toEqual([ev("first")]);
+    void app.refreshEvents(); // settled: the next refresh reads again
+    expect(finishes).toHaveLength(2);
   });
-  await older;
-  expect(app.rawEvents).toEqual([ev("newer")]);
+
+  // A read slower than the poll used to be superseded by the next tick's read
+  // every time, so no response ever landed. MUTATION: start a read every tick
+  // and keep only the newest response — red.
+  it("events reads slower than the poll still land", async () => {
+    const finishes: Array<(r: RemoteResult) => void> = [];
+    const h = harness((_host, argv) =>
+      argv.includes("events")
+        ? new Promise<RemoteResult>((r) => finishes.push(r))
+        : Promise.resolve({ ok: false, stdout: "", stderr: "", code: 1 }),
+    );
+    // Three ticks while the first read is still out: its answer arrives
+    // after the later ticks fired, as every answer does at that latency.
+    h.poll(snap("aaa"));
+    h.poll(snap("aaa"));
+    h.poll(snap("aaa"));
+    finishes[0]!(answer([ev("slow")]));
+    await flush();
+    expect(h.app.rawEvents).toEqual([ev("slow")]);
+    expect(finishes).toHaveLength(1); // the later ticks stacked no reads
+  });
 });
 
 it("selecting another PR (click, wheel, deep link) drops a cancelled message draft like j/k does", () => {
   const h = harness();
   h.poll(snap("aaa"));
-  const app = h.app as unknown as { msgDraft: string };
-  app.msgDraft = "cancelled text for 5012";
+  const key = (s: string): void =>
+    (h.app as unknown as { handleInput(b: Buffer): void }).handleInput(Buffer.from(s));
+  h.app.openMessageBox("pr-5012");
+  key("cancelled text for 5012");
+  key("\x1b"); // Esc keeps the draft
   expect(h.app.selectPr(5013)).toBe(true);
-  expect(app.msgDraft).toBe("");
+  expect(h.app.selectPr(5012)).toBe(true);
+  h.app.openMessageBox("pr-5012");
+  expect(h.app.view.inputBox?.text).toBe("");
 });
 
 it("the quit prompt paints on a terminal narrower than its box", async () => {

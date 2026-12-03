@@ -30,11 +30,15 @@ import {
   OpenVikingClient,
   buildContextSearchBody,
   keyFromFile,
+  requestDeadlineMs,
   type HttpFetch,
   type OvDirEntry,
   type OvGap,
+  type OvRequestRecord,
 } from "../src/openviking/client.js";
 import { OpenVikingContextAssembler } from "../src/openviking/context.js";
+import { openVikingLessonEngine } from "../src/openviking/lessonfind.js";
+import { credentialProbe } from "../src/openviking/probe.js";
 import {
   OpenVikingStore,
   entryFrom,
@@ -607,6 +611,38 @@ describe("OpenVikingStore round trip", () => {
     expect(tags).toEqual(["kind=feedback", "pr=5314", "day=2026-08-20", "signal=feedback_comment"]);
     // The quoted `kind=bug` sits past the header and must not have won.
     expect(tags).not.toContain("kind=bug");
+  });
+
+  // MUTATION: mirror the event tags alone — the edit replaces the list and
+  // the lesson drops out of a `lesson`-filtered search.
+  it("a prose edit to a typed lesson keeps its native `lesson` tag", async () => {
+    const { store } = wire(server);
+    const header =
+      "#lesson kind=look-for lens=pass-baseline class=baseline.authz paths=src/** evidence=pr:5312";
+    const uri = `${ROOT}/experiences/20260820T153000-lesson01.md`;
+    // As the companion's viking_write leaves it: the header, the prose, its
+    // Tags line, and `lesson` on the native list.
+    server.files.set(uri, `${header}\nCheck the guard.\n\nTags: #lesson\n`);
+    server.tags.set(uri, ["lesson"]);
+    const [entry] = await store.read();
+    const res = await store.apply({
+      op: "edit",
+      ...refOf(entry!),
+      text: `${header}\nCheck the guard on every route.\n\nTags: #lesson`,
+    });
+    expect(res.ok).toBe(true);
+    expect(server.tags.get(uri)).toEqual([
+      "lesson",
+      "kind=look-for",
+      "lens=pass-baseline",
+      "class=baseline.authz",
+      "paths=src/**",
+      "evidence=pr:5312",
+    ]);
+    // A `#lesson` quoted past the header mints nothing.
+    await store.apply({ op: "note", text: "#feedback kind=feedback quoted #lesson text" });
+    const note = (await store.read()).find((e) => e.text.startsWith("#feedback"))!;
+    expect(server.tags.get(`${ROOT}/${note.id}`)).toEqual(["kind=feedback"]);
   });
 });
 
@@ -2499,4 +2535,100 @@ describe("a successful envelope with the wrong result shape", () => {
     const res = await malformed().ls(`${ROOT}/preferences/pinned`);
     expect(res.ok).toBe(false);
   });
+
+  // MUTATION: drop `accept` from readContent's request and check the shape
+  // after it returns — the read is counted `ok` and raises no gap.
+  it("a malformed read or listing is counted and reported as a failure, never as a success", async () => {
+    const records: OvRequestRecord[] = [];
+    const gaps: string[] = [];
+    const client = new OpenVikingClient({
+      baseUrl: BASE,
+      apiKey: KEY,
+      user: "reviewer",
+      fetchFn: () => json(200, { status: "ok", result: {} }),
+      log: () => undefined,
+      onRequest: (r) => records.push(r),
+      onGap: (g) => gaps.push(`${g.op}:${g.code}`),
+    });
+    expect(await client.readContent(`${ROOT}/preferences/pinned/x.md`)).toMatchObject({
+      ok: false,
+      code: "MALFORMED_RESULT",
+    });
+    expect(await client.ls(`${ROOT}/preferences/pinned`)).toMatchObject({
+      ok: false,
+      code: "MALFORMED_RESULT",
+    });
+    expect(records.map((r) => [r.op, r.outcome, r.code])).toEqual([
+      ["read", "failed", "MALFORMED_RESULT"],
+      ["ls", "failed", "MALFORMED_RESULT"],
+    ]);
+    expect(gaps).toEqual(["read:MALFORMED_RESULT", "ls:MALFORMED_RESULT"]);
+  });
+
+  // MUTATION: read a missing `entries` (or `memories`) list as `[]` again —
+  // `result: {}` passes for a search that found nothing.
+  it("a search with no entries list and a find with no memories list are unreadable, never empty", async () => {
+    const client = malformed();
+    expect(await client.searchContext("q", {})).toMatchObject({
+      ok: false,
+      code: "MALFORMED_RESULT",
+    });
+    expect(await client.find("q", { targetUri: `${ROOT}/experiences` })).toMatchObject({
+      ok: false,
+      code: "MALFORMED_RESULT",
+    });
+    // Both round routes: the context block and the lesson find.
+    const store = new OpenVikingStore({ client, now: () => NOW, initialRetired: [] });
+    const assembler = new OpenVikingContextAssembler({ client, store, log: () => undefined });
+    await expect(assembler.contextBlock("q", { maxTokens: 2000 })).resolves.toMatchObject({
+      status: "unreadable",
+    });
+    await expect(
+      openVikingLessonEngine(client, store).find("experiences", "q", {
+        limit: 5,
+        timeoutMs: 1000,
+      }),
+    ).resolves.toMatchObject({ ok: false, reason: expect.stringContaining("MALFORMED_RESULT") });
+  });
+});
+
+describe("every request carries a deadline, whatever timeout it was given", () => {
+  it("normalizes a timeout to one AbortSignal.timeout accepts", () => {
+    expect(requestDeadlineMs(undefined, 7)).toBe(7);
+    expect(requestDeadlineMs(Number.NaN, 7)).toBe(7);
+    expect(requestDeadlineMs(Infinity, 7)).toBe(7);
+    expect(requestDeadlineMs(-5, 7)).toBe(0);
+    expect(requestDeadlineMs(1.5, 7)).toBe(2);
+    expect(requestDeadlineMs(2 ** 40, 7)).toBe(2 ** 31 - 1);
+    expect(requestDeadlineMs(2500, 7)).toBe(2500);
+  });
+
+  // MUTATION: hand the raw timeout to AbortSignal.timeout — NaN, a negative
+  // or a fractional value throws there and the request goes out with no
+  // signal at all.
+  it.each([Number.NaN, -5, 1.5, Infinity])(
+    "timeoutMs %s still sends a signal, on the client and per request",
+    async (bad) => {
+      const signals: Array<AbortSignal | undefined> = [];
+      const fetchFn: HttpFetch = (_url, init) => {
+        signals.push(init.signal);
+        return json(200, { status: "ok", result: [] });
+      };
+      // The client's own deadline: the authenticated health probe builds its
+      // client with the configured timeout.
+      const probe = credentialProbe({
+        baseUrl: BASE,
+        user: "reviewer",
+        key: () => ({ state: "key", key: KEY }),
+        timeoutMs: bad,
+        fetchFn,
+      });
+      await expect(probe()).resolves.toMatchObject({ result: "ok" });
+      // One request's own.
+      const client = new OpenVikingClient({ baseUrl: BASE, apiKey: KEY, fetchFn });
+      await client.find("q", { targetUri: `${ROOT}/experiences`, timeoutMs: bad });
+      expect(signals).toHaveLength(2);
+      for (const signal of signals) expect(signal).toBeInstanceOf(AbortSignal);
+    },
+  );
 });

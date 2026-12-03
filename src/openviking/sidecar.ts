@@ -9,7 +9,9 @@
 // endpoint the daemon's `remote` points at), the server binds the container
 // network's interfaces (`QCR_OPENVIKING_BIND_HOST`, default 0.0.0.0) while
 // its own probes stay on loopback, and the re-embed driver runs here because
-// the store and its journal live on this container's volume.
+// the store and its journal live on this container's volume. The daemon reads
+// that driver's block from the file the sidecar publishes in the directory
+// the two share (`REEMBED_STATUS_FILE`, beside the provisioning report).
 //
 // The boot steps that need no live server (ov.conf render, the embedder
 // migration's `prepare`, user provisioning) run in docker/memory/entrypoint.sh
@@ -17,9 +19,9 @@
 // here ever wipes a store.
 import { join } from "node:path";
 import type { OpenVikingConfig } from "../config.js";
-import { EMBEDDER_GATE_MAX_WAIT_MS, LocalEmbedderSupervisor } from "./embedder.js";
-import { ReembedDriver, type ReembedDriverDeps } from "./reembed.js";
-import { OpenVikingSupervisor, type SupervisorDeps } from "./supervisor.js";
+import { ReembedDriver, writeReembedStatus, type ReembedDriverDeps } from "./reembed.js";
+import { startOpenVikingPair } from "./stack.js";
+import { defaultSchedule, type SupervisorDeps } from "./supervisor.js";
 import type { OpenVikingStatus } from "./types.js";
 
 /** What the daemon's `remote` config names, seen from the sidecar's own side:
@@ -45,6 +47,9 @@ export interface SidecarDeps {
   readOvConf?: () => string | null;
   reembedLoad?: ReembedDriverDeps["load"];
   reembedFetch?: ReembedDriverDeps["fetchFn"];
+  /** Where to publish the re-embed block for the daemon (`REEMBED_STATUS_FILE`
+   * in the directory the two share). Absent: nothing is published. */
+  reembedStatusPath?: string;
 }
 
 export interface Sidecar {
@@ -54,32 +59,35 @@ export interface Sidecar {
 
 export function startSidecar(deps: SidecarDeps): Sidecar {
   const cfg = sidecarConfig(deps.cfg);
+  // The supervisors' timers are unref'd: in the daemon the process lives for
+  // other reasons. This process lives for them alone, so one ref'd interval
+  // holds it open until stop() — through the embedder gate, a restart backoff
+  // or a missing binary, when no child is running to keep it alive.
+  const hold = setInterval(() => undefined, 1 << 30);
   const seams = {
     ...(deps.spawn ? { spawn: deps.spawn } : {}),
     ...(deps.fetchFn ? { fetchFn: deps.fetchFn } : {}),
     ...(deps.exists ? { exists: deps.exists } : {}),
     ...(deps.schedule ? { schedule: deps.schedule } : {}),
   };
-  const embedder = new LocalEmbedderSupervisor({
+  const where = `:${cfg.port} on ${deps.bindHost}`;
+  const { embedder, server } = startOpenVikingPair({
     cfg,
     repoRoot: deps.repoRoot,
     log: deps.log,
-    ...seams,
-    ...(deps.readOvConf ? { readOvConf: deps.readOvConf } : {}),
-  });
-  embedder.start();
-  const server = new OpenVikingSupervisor({
-    cfg,
-    log: deps.log,
-    bindHost: deps.bindHost,
-    startGate: {
-      open: () => embedder.gateOpen(),
-      maxWaitMs: EMBEDDER_GATE_MAX_WAIT_MS,
-      what: "the local embedder",
+    embedder: { ...seams, ...(deps.readOvConf ? { readOvConf: deps.readOvConf } : {}) },
+    server: {
+      bindHost: deps.bindHost,
+      // Said when the server first answers /ready, and again after each
+      // restart: before then nothing serves (the first start waits for the
+      // embedder).
+      onReady: () => deps.log(`openviking: memory sidecar serving ${where}`),
+      ...seams,
     },
-    ...seams,
   });
-  server.start();
+  deps.log(
+    `openviking: memory sidecar started — it serves ${where} for endpoint = remote daemons once the server is ready`,
+  );
   const reembed = new ReembedDriver({
     cfg,
     repoRoot: deps.repoRoot,
@@ -91,6 +99,41 @@ export function startSidecar(deps: SidecarDeps): Sidecar {
     ...(deps.reembedFetch ? { fetchFn: deps.reembedFetch } : {}),
   });
   reembed.start();
+  // The re-embed block, published at once and then at the health cadence,
+  // written only when it changed. A failed write is logged once until one
+  // succeeds; it never stops the sidecar.
+  const statusPath = deps.reembedStatusPath;
+  const schedule = deps.schedule ?? defaultSchedule;
+  let published: string | null = null;
+  let publishFailing = false;
+  let cancelPublish: (() => void) | null = null;
+  let stopped = false;
+  const publish = (): void => {
+    if (!statusPath) return;
+    try {
+      const status = reembed.status();
+      const text = JSON.stringify(status);
+      if (text === published) return;
+      writeReembedStatus(statusPath, status);
+      published = text;
+      publishFailing = false;
+    } catch (err) {
+      if (!publishFailing)
+        deps.log(`openviking: could not publish the re-embed status to ${statusPath}`, err);
+      publishFailing = true;
+    }
+  };
+  const armPublish = (): void => {
+    if (stopped) return;
+    cancelPublish = schedule(() => {
+      publish();
+      armPublish();
+    }, cfg.health_interval_s * 1000);
+  };
+  if (statusPath) {
+    publish();
+    armPublish();
+  }
   return {
     status: () => ({
       ...server.status(),
@@ -98,9 +141,16 @@ export function startSidecar(deps: SidecarDeps): Sidecar {
       embedder: embedder.status(),
     }),
     async stop() {
-      reembed.stop();
-      await server.stop();
-      await embedder.stop();
+      try {
+        stopped = true;
+        cancelPublish?.();
+        cancelPublish = null;
+        reembed.stop();
+        await server.stop();
+        await embedder.stop();
+      } finally {
+        clearInterval(hold);
+      }
     },
   };
 }

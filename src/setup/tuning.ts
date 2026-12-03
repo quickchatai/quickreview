@@ -20,8 +20,10 @@
 // said. A preview never does, and never writes anything.
 import { ALL_PASSES } from "@quickchatai/pi-quickreview/src/passes.js";
 import { EXAMPLE_PROFILES, PROFILES_DIR } from "../install.js";
+import { pinnedText } from "../memory/layout.js";
 import {
   PINNED_BUDGET_CHARS,
+  sweepIfAble,
   pinnedBudget,
   type MemoryEntry,
   type MemoryStore,
@@ -31,6 +33,7 @@ import {
   PROFILE_GUIDE_MAX_CHARS,
   STYLE_LENS,
 } from "@quickchatai/pi-quickreview/src/lenstuning.js";
+import { leakChecker, readDigest } from "./history.js";
 import { lineDiff } from "./portrait.js";
 import {
   parsePinProposals,
@@ -447,7 +450,7 @@ export function profileApply(
       ],
     };
   }
-  const guide = input.drop_style_guide === true ? null : input.style_guide;
+  const guide = styleGuideInput(input);
   if (
     guide !== undefined &&
     guide !== null &&
@@ -459,6 +462,32 @@ export function profileApply(
         `\`style_guide\` must be markdown text of at most ${PROFILE_GUIDE_MAX_CHARS} characters, or null`,
       ],
     };
+  }
+
+  // New emphasis and a drafted guide land in the profile, which leaves the
+  // state home: checked against the review history digest the way the themes
+  // and the portrait narrative are — no raw comment, no comment author.
+  const supplied: Array<[string, string]> = [
+    ...Object.entries(em.emphasis).flatMap(([lens, text]): Array<[string, string]> =>
+      text === null ? [] : [[`emphasis for ${lens}`, text]],
+    ),
+    ...(typeof guide === "string" ? [["the style guide", guide] as [string, string]] : []),
+  ];
+  if (supplied.length > 0) {
+    const digest = readDigest(deps.state);
+    if (digest.state === "unreadable") {
+      return {
+        ok: false,
+        errors: [
+          `${digest.error} — new emphasis or a style guide cannot be checked for raw review comments until it is pulled again`,
+        ],
+      };
+    }
+    if (digest.state === "ok") {
+      const leaksOf = leakChecker(digest.digest);
+      const leaks = supplied.flatMap(([what, text]) => leaksOf(text).map((l) => `${what} ${l}`));
+      if (leaks.length > 0) return { ok: false, errors: leaks };
+    }
   }
 
   // The answers so far: the record's (same profile only), then this call's.
@@ -515,10 +544,22 @@ export function profileApply(
       errors: [`${where.dir} cannot be read: ${String(err)} — nothing was changed`],
     };
   }
-  const edited = editLensTables(before === "" ? newProfileText(DEFAULT_BASE) : before, changes);
+  // A profile.toml written from nothing extends the shipped base — unless the
+  // profile already loads without one (an addenda pack): it keeps its own
+  // inheritance, never a new base with that base's posting and ecosystem.
+  const keepsBase = before === "" && where.exists && checkProfile(home, profile).ok;
+  const edited = editLensTables(
+    before === "" ? newProfileText(keepsBase ? null : DEFAULT_BASE) : before,
+    changes,
+  );
   if (!edited.ok) return { ok: false, errors: [`${where.dir}/${PROFILE_FILE}: ${edited.error}`] };
   if (edited.text !== before) files[PROFILE_FILE] = edited.text;
   if (files[DRAFTED_GUIDE_FILE] === guideBefore) delete files[DRAFTED_GUIDE_FILE];
+
+  // A changed file's previous bytes: the replay baseline and the recovery
+  // intent read the same mapping.
+  const priorBytes = (f: string): string =>
+    f === PROFILE_FILE ? before : f === DRAFTED_GUIDE_FILE ? guideBefore : "";
 
   const check = checkStaged(home, profile, files);
   if (!check.ok) {
@@ -577,7 +618,7 @@ export function profileApply(
           existed: where.exists,
           files: Object.fromEntries(
             Object.keys(files).map((f) => {
-              const was = f === PROFILE_FILE ? before : f === DRAFTED_GUIDE_FILE ? guideBefore : "";
+              const was = priorBytes(f);
               return [f, was === "" ? null : was];
             }),
           ),
@@ -622,9 +663,7 @@ export function profileApply(
       version: 1,
       profile,
       files,
-      before: Object.fromEntries(
-        Object.keys(files).map((file) => [file, file === PROFILE_FILE ? before : guideBefore]),
-      ),
+      before: Object.fromEntries(Object.keys(files).map((file) => [file, priorBytes(file)])),
       state: stateWrites,
     };
     try {
@@ -658,6 +697,14 @@ export function profileApply(
   };
 }
 
+/** The style-guide input: `drop_style_guide` wins and means `null`. */
+export function styleGuideInput(input: {
+  style_guide?: unknown;
+  drop_style_guide?: unknown;
+}): unknown {
+  return input.drop_style_guide === true ? null : input.style_guide;
+}
+
 /** The commit message: which profile, and the answers that shaped it. */
 export function commitMessage(profile: string, priorities: Record<string, Priority>): string {
   const notable = CONCERN_NAMES.filter(
@@ -672,9 +719,13 @@ export interface PinProposeResult {
   ok: true;
   proposed: PinProposal[];
   replaced: number;
-  /** Pinned-head characters now, and with every proposal pinned. */
-  pinned_chars: number;
-  projected_chars: number;
+  /** Pinned-head characters now, and with every proposal pinned (each as
+   * pinning writes it). Null when part of memory could not be read: the
+   * head's size is then unknown, never a smaller number. */
+  pinned_chars: number | null;
+  projected_chars: number | null;
+  /** Why the two sizes are unknown, or null when memory was read whole. */
+  budget_unknown: string | null;
   budget_chars: number;
 }
 
@@ -704,8 +755,14 @@ export async function proposePins(
     };
   }
   let entries: MemoryEntry[];
+  let unread: string[] = [];
   try {
-    entries = await deps.memory.read();
+    // The seam's read() skips a file it could not read, which would price a
+    // head missing that file. An engine that can say what it skipped
+    // (OpenViking's sweep) is asked that way.
+    const swept = await sweepIfAble(deps.memory);
+    if (swept !== null) ({ entries, unread } = swept);
+    else entries = await deps.memory.read();
   } catch (err) {
     return { ok: false, errors: [`reviewer memory could not be read: ${String(err)}`] };
   }
@@ -748,19 +805,30 @@ export async function proposePins(
       ],
     };
   }
+  if (prior.state === "unreadable")
+    return {
+      ok: false,
+      errors: [`${prior.error} — nothing will overwrite it; move it aside to start over`],
+    };
   const file: PinProposalsFile = { proposed_at: deps.clock().toISOString(), entries: proposed };
   deps.state.write(PIN_PROPOSALS_FILE, `${JSON.stringify(file, null, 2)}\n`);
-  const now = pinnedBudget(entries).chars;
   const keys = new Set(proposed.map(proposalKey));
+  // A proposal is priced as pinning writes it (`#pinned`, `from=<area>`).
   const projected = pinnedBudget(
-    entries.map((e) => (keys.has(proposalKey(e)) ? { ...e, pinned: true } : e)),
+    entries.map((e) =>
+      keys.has(proposalKey(e)) ? { ...e, text: pinnedText(e.id, e.text), pinned: true } : e,
+    ),
   ).chars;
+  const known = unread.length === 0;
   return {
     ok: true,
     proposed,
     replaced: prior.state === "ok" ? prior.file.entries.length : 0,
-    pinned_chars: now,
-    projected_chars: projected,
+    pinned_chars: known ? pinnedBudget(entries).chars : null,
+    projected_chars: known ? projected : null,
+    budget_unknown: known
+      ? null
+      : `part of reviewer memory could not be read (${unread[0]}${unread.length > 1 ? `, +${unread.length - 1} more` : ""}) — the pinned head may hold more than was counted`,
     budget_chars: PINNED_BUDGET_CHARS,
   };
 }

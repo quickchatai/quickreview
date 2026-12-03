@@ -7,6 +7,7 @@ export function findingRowFields(f: RoundFindingInput) {
     finding_key: f.key,
     path: f.path ?? null,
     line: f.line ?? null,
+    side: f.side === "LEFT" ? "LEFT" : null,
     lens: f.lens ?? "",
     tier: f.tier ?? null,
     severity: f.severity ?? null,
@@ -23,5 +24,6 @@ export function findingRowFields(f: RoundFindingInput) {
     thread_id: f.thread_id ?? null,
     title: f.title ?? null,
     lens_ids: JSON.stringify(canonicalLensIds(f.lens ?? "")),
+    security_outcome: f.security_outcome ?? null,
   };
 }

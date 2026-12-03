@@ -27,8 +27,9 @@
 //      those PRs alone; elo_ratings rates the plan's judges; our own judge
 //      pipelines' files (--from-judgements for AACR and Qodo, --from-evaluations
 //      for Martian) score exactly as the same answers in tables do;
-//   8. judge_prompt equals defects.ts judgePrompt() on the same inputs, refuses
-//      a link-only review and writes no prompt the judge was never given.
+//   8. judge_prompt equals defects.ts judgePrompt() on the same inputs (less
+//      JUDGE_REVIEW_BOUNDARY, added after the published judging), refuses a
+//      link-only review and writes no prompt the judge was never given.
 
 import { afterAll, describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
@@ -36,7 +37,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { judgePrompt, type Defect } from "../src/bench/defects.js";
+import { JUDGE_REVIEW_BOUNDARY, judgePrompt, type Defect } from "../src/bench/defects.js";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const RECOMPUTE = join(ROOT, "bench", "aacr", "recompute");
@@ -1372,8 +1373,9 @@ const D_ = (id: string): Defect => ({
 });
 
 // judge_prompt.py is the Python reference of the AACR defect judge's prompt,
-// rebuilt from the tables: it must equal src/bench/defects.ts judgePrompt()
-// (unchanged since the judging) on the same inputs, byte for byte.
+// rebuilt from the tables: it must equal src/bench/defects.ts judgePrompt() on
+// the same inputs, byte for byte, once the one line added since the judging
+// (JUDGE_REVIEW_BOUNDARY, before the review) is taken out.
 describe("judge_prompt", () => {
   const D = join(tmp, "prompt");
   const AK = join(tmp, "prompt-key");
@@ -1510,7 +1512,8 @@ describe("judge_prompt", () => {
         { source: "lens b", reason: long },
       ],
     );
-    expect(prompt("o__r@1111111")).toBe(ts + "\n");
+    expect(ts).toContain(JUDGE_REVIEW_BOUNDARY);
+    expect(prompt("o__r@1111111")).toBe(ts.replace(JUDGE_REVIEW_BOUNDARY, "") + "\n");
     const empty = judgePrompt(
       {
         instance_id: "o__r@2222222",
@@ -1522,7 +1525,7 @@ describe("judge_prompt", () => {
       [],
       { verdict: null, body: null, comments: [] },
     );
-    expect(prompt("o__r@2222222")).toBe(empty + "\n");
+    expect(prompt("o__r@2222222")).toBe(empty.replace(JUDGE_REVIEW_BOUNDARY, "") + "\n");
   });
 
   // MUTATION: drop the link-only refusal from judge_prompt.Prompts.prompt — this fails

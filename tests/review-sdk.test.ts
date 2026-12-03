@@ -10,6 +10,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -30,6 +31,7 @@ import {
 } from "@quickchatai/pi-quickreview/src/engine/reviewsdk.js";
 import { createBashGuard } from "@quickchatai/pi-quickreview/extensions/bash-guard.js";
 import { loadBuiltAgents } from "@quickchatai/pi-quickreview/src/engine/lens/registry.js";
+import { liveRoundDir, readLiveEvents } from "@quickchatai/pi-quickreview/src/live/events.js";
 import { REPO_ROOT } from "./helpers/round-rig.js";
 import { pricedFaux, ROUTABLE_FAUX_MODEL, routableFaux } from "./helpers/priced-faux.js";
 import { HEAVY_TIMEOUT_MS } from "./helpers/suite-timeouts.js";
@@ -560,6 +562,71 @@ describe("reviewSdkRuntime: debug lines go to the run's log, not the terminal", 
       expect(readFileSync(join(dir, "stderr.log"), "utf8")).toMatch(
         /^\[lens\] pin-evidence cache-group-disposed key=\S+ sessions=1$/m,
       );
+    },
+  );
+});
+
+// A one-shot's lens passes are SDK sessions of this runtime: with the run's
+// live log handed in (ReviewOptions.runtime's request), each writes its own
+// `lens-<id>.jsonl` beside the main log, as a bot round's do.
+describe("reviewSdkRuntime: each lens pass logs beside the run's main log", () => {
+  // MUTATION: drop withLive from the engine tools in reviewSdkRuntime — no
+  // lens log is written and this fails.
+  it(
+    "a pass run on the engine route writes lens-<id>.jsonl under the main session's identity",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      login(Date.now() + 3 * 3_600_000);
+      const agents = join(dir, "agents");
+      mkdirSync(agents);
+      writeFileSync(
+        join(agents, "pass-a.md"),
+        "---\nname: pass-a\ndescription: a lens\nmodel: faux/m\ntools: read\n---\nReport findings.\n",
+      );
+      const runDir = join(dir, "run");
+      const live = {
+        root: runDir,
+        key: "review-feature",
+        round: 2,
+        pr: 0,
+        session: "review-feature",
+      };
+      const rt = reviewSdkRuntime({
+        makeHost: fauxHost([]),
+        live,
+        engine: {
+          plannedWave: false,
+          config: (host) => ({
+            host,
+            permits: 2,
+            registry: loadBuiltAgents(agents),
+            cwd: dir,
+            env: { PATH: process.env["PATH"], HOME: dir },
+            bashGuard: createBashGuard({ sandboxRoot: dir, replay: false, secretDirs: [] }),
+            leafTools: () => [],
+            ledgerPath: join(dir, "lens-ledger.jsonl"),
+            sessionGapMs: 0,
+          }),
+        },
+      });
+      const s = await rt.create(spec());
+      const run = await rt.engineLens!.runner.run({ agent: "pass-a", task: "look" });
+      expect(run.result.exitCode).toBe(0);
+      await s.dispose();
+      await rt.dispose();
+      const roundDir = liveRoundDir(runDir, "review-feature", 2);
+      const logs = readdirSync(roundDir).filter((f) => /^lens-.+\.jsonl$/.test(f));
+      expect(logs).toHaveLength(1);
+      const lines = readLiveEvents(join(roundDir, logs[0]!)).events;
+      expect(lines[0]).toMatchObject({
+        type: "session_start",
+        stream: "lens",
+        key: "review-feature",
+        round: 2,
+        pr: 0,
+        session: "review-feature",
+        agent: "pass-a",
+      });
     },
   );
 });

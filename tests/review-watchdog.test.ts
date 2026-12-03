@@ -17,6 +17,7 @@ import {
 import { HEARTBEAT_FILE, readBeat, type Beat } from "@quickchatai/pi-quickreview/src/heartbeat.js";
 import { sdkStubArgs, writeSdkDriverStub } from "./helpers/sdk-driver-stub.js";
 import { waitFor } from "./helpers/wait-for.js";
+import { claimHolders, seedClaim } from "./helpers/detached-claims.js";
 
 const tmp = mkdtempSync(join(tmpdir(), "review-watchdog-"));
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
@@ -73,6 +74,7 @@ describe("runWatchdog", () => {
   it("kills the driver's group and the beat's pi groups once the deadline plus grace has passed with a stale beat", async () => {
     const { dir } = runDir();
     const f = fake();
+    f.alive.add(501).add(502);
     const deadline = f.clock.t + 60_000;
     writeBeat(dir, { at: f.clock.t, deadline_at: deadline, pgids: [501, 502] });
     const r = await runWatchdog({ dir, key: "k", pid: 77 }, f.deps);
@@ -128,30 +130,145 @@ describe("runWatchdog", () => {
     expect(f.killed).toEqual([]);
   });
 
-  it("returns when the run records its end or is stopped, without killing", async () => {
-    for (const name of ["exit.json", "stopped.json"]) {
-      const { dir } = runDir();
-      const f = fake();
-      writeBeat(dir, { at: 0, deadline_at: 1 });
-      writeFileSync(join(dir, name), "{}");
-      expect(await runWatchdog({ dir, key: "k", pid: 77 }, f.deps)).toBe("ended");
-      expect(f.killed).toEqual([]);
-    }
+  it("returns when the run records its end, without killing", async () => {
+    const { dir } = runDir();
+    const f = fake();
+    writeBeat(dir, { at: 0, deadline_at: 1 });
+    writeFileSync(join(dir, "exit.json"), "{}");
+    expect(await runWatchdog({ dir, key: "k", pid: 77 }, f.deps)).toBe("ended");
+    expect(f.killed).toEqual([]);
+  });
+
+  it("keeps watching a stopped run until its driver ends, and kills nothing when it ends within the stop's grace", async () => {
+    const { dir } = runDir();
+    const f = fake({ stopGraceMs: 10_000 });
+    writeFileSync(join(dir, "stopped.json"), JSON.stringify({ at: f.clock.t }));
+    let polls = 0;
+    const deps: WatchdogDeps = {
+      ...f.deps,
+      sleep: async (ms) => {
+        f.clock.t += ms;
+        // the driver heard the stop's SIGTERM and unwinds within a few polls
+        if (++polls === 3) f.alive.delete(77);
+      },
+    };
+    expect(await runWatchdog({ dir, key: "k", pid: 77 }, deps)).toBe("ended");
+    expect(polls).toBe(3);
+    expect(f.killed).toEqual([]);
+  });
+
+  // A stop marks the run and sends its group SIGTERM, which a frozen driver
+  // never hears: its handler is JavaScript on a loop that does not turn.
+  // MUTATION: end runWatchdog when stopped.json exists (the old dismissal) —
+  // the frozen driver and its pi groups live on unwatched, and this fails.
+  it("kills a stopped driver that is still there once the stop's grace has passed", async () => {
+    const { dir } = runDir();
+    const f = fake({ stopGraceMs: 10_000 });
+    f.alive.add(501);
+    // a beat that is fresh and far from its deadline: only the stop applies
+    writeBeat(dir, { at: f.clock.t, deadline_at: f.clock.t + 3_600_000, pgids: [501] });
+    const t0 = f.clock.t;
+    writeFileSync(join(dir, "stopped.json"), JSON.stringify({ at: t0 }));
+    expect(await runWatchdog({ dir, key: "k", pid: 77 }, f.deps)).toBe("killed");
+    expect(f.clock.t - t0).toBeGreaterThanOrEqual(10_000);
+    expect(f.clock.t - t0).toBeLessThanOrEqual(10_000 + 1_000);
+    expect(f.killed).toEqual([
+      { pgid: 501, sig: "SIGKILL" },
+      { pgid: 77, sig: "SIGKILL" },
+    ]);
+    const out = JSON.parse(readFileSync(join(dir, "output.jsonl"), "utf8").trim());
+    expect(out.errors[0]).toMatch(/did not stop when asked.*watchdog/);
+    expect(JSON.parse(readFileSync(join(dir, "exit.json"), "utf8")).code).toBe(WATCHDOG_EXIT_CODE);
+  });
+
+  // MUTATION: drop `w.start` from runWatchdog's alive call — the process that
+  // now holds the dead driver's pid reads as the driver, its group is killed,
+  // and this fails.
+  it("ends, killing nothing, once the driver's pid is another process's", async () => {
+    const { dir } = runDir();
+    const f = fake();
+    const starts = new Map<number, string>([[77, "started-then"]]);
+    const deps: WatchdogDeps = {
+      ...f.deps,
+      alive: (p, start) => f.alive.has(p) && (start === undefined || starts.get(p) === start),
+    };
+    // past its deadline, with a stale beat: the driver would be killed
+    writeBeat(dir, { at: f.clock.t, deadline_at: f.clock.t, pgids: [501] });
+    // the driver died and pid 77 went to a process that started later
+    starts.set(77, "started-later");
+    expect(await runWatchdog({ dir, key: "k", pid: 77, start: "started-then" }, deps)).toBe(
+      "ended",
+    );
+    expect(f.killed).toEqual([]);
+    expect(existsSync(join(dir, "exit.json"))).toBe(false);
+  });
+
+  // A pgid is a pid: once a pi child's group is gone, the system may hand its
+  // number to a later process, which then leads a group of its own. The beat
+  // records each group's leader start (`pgid_starts`), and the watchdog
+  // signals a group only while its leader is the process that started then,
+  // as `alive(pid, pid_start)` decides for the driver; a group the beat names
+  // without a start (an older driver's beat) stands by its number alone.
+  // MUTATION: SIGKILL every pgid the beat lists without asking
+  // `deps.alive(pgid, start)` in runWatchdog — the recycled 501 and the gone
+  // 503 are signalled and this fails.
+  it("kills a beat's pi group only while its leader is the process that started then", async () => {
+    const { dir } = runDir();
+    const f = fake();
+    const starts = new Map<number, string>([
+      [77, "driver"],
+      [501, "started-later"],
+      [502, "then-502"],
+      [504, "any"],
+    ]);
+    for (const p of [501, 502, 504]) f.alive.add(p);
+    const deps: WatchdogDeps = {
+      ...f.deps,
+      alive: (p, start) => f.alive.has(p) && (start === undefined || starts.get(p) === start),
+    };
+    writeBeat(dir, {
+      at: f.clock.t,
+      deadline_at: f.clock.t,
+      pgids: [501, 502, 503, 504],
+      pgid_starts: { "501": "then-501", "502": "then-502", "503": "then-503" },
+    });
+    expect(await runWatchdog({ dir, key: "k", pid: 77, start: "driver" }, deps)).toBe("killed");
+    expect(f.killed).toEqual([
+      { pgid: 502, sig: "SIGKILL" },
+      { pgid: 504, sig: "SIGKILL" },
+      { pgid: 77, sig: "SIGKILL" },
+    ]);
   });
 
   it("frees the target the run held", async () => {
     const { home, dir } = runDir();
     const f = fake();
-    const { createHash } = await import("node:crypto");
-    const lock = join(
-      home,
-      "locks",
-      `${createHash("sha256").update("the-key").digest("hex").slice(0, 20)}.json`,
-    );
-    writeFileSync(lock, "{}");
+    seedClaim(home, "the-key", "run1");
     writeBeat(dir, { at: f.clock.t, deadline_at: f.clock.t });
     expect(await runWatchdog({ dir, key: "the-key", pid: 77 }, f.deps)).toBe("killed");
-    expect(existsSync(lock)).toBe(false);
+    expect(claimHolders(home, "the-key")).toEqual([]);
+  });
+
+  // Once the watchdog's kill has landed, the run reads as over (its driver is
+  // gone), and a new start may claim the target before the watchdog has
+  // written the end down. MUTATION: remove the lock unconditionally in
+  // runWatchdog — the newer run's claim is freed, a second review of its
+  // target can start, and this fails.
+  it("leaves a target lock that a newer run claimed after the kill", async () => {
+    const { home, dir } = runDir();
+    seedClaim(home, "the-key", "run1");
+    const f = fake();
+    const deps: WatchdogDeps = {
+      ...f.deps,
+      kill: (pgid, sig) => {
+        f.deps.kill(pgid, sig);
+        // the driver is dead: a start reads run1 as failed and claims its target
+        if (pgid === 77) seedClaim(home, "the-key", "run2");
+      },
+    };
+    writeBeat(dir, { at: f.clock.t, deadline_at: f.clock.t });
+    expect(await runWatchdog({ dir, key: "the-key", pid: 77 }, deps)).toBe("killed");
+    expect(claimHolders(home, "the-key")).toEqual(["run2"]);
   });
 });
 
@@ -165,6 +282,13 @@ describe("watchdogCommand", () => {
       command: "/n/node",
       args: ["--x", "/e/cli.js", "review", "--watchdog", "/d", "k", "9"],
     });
+    // and the driver's start, when the launch read one
+    expect(
+      watchdogCommand(
+        { dir: "/d", key: "k", pid: 9, start: "Wed Dec  2 10:00:00 2026" },
+        { entry: "/e/cli.js", execPath: "/n/node", execArgv: [] },
+      ).args.slice(-4),
+    ).toEqual(["/d", "k", "9", "Wed Dec  2 10:00:00 2026"]);
   });
 });
 

@@ -59,7 +59,9 @@ yours either way — the wizard never creates a machine.
    (`deploy.sh provision` passes the install locator's answer as `secrets_src`;
    an old `~/.config/quickreview-bot/` is never read — `qcr install migrate`
    moves it) contains:
-   `app_id`, `app.pem`, `webhook_secret` (plus, optional, a model provider's
+   `app_id`, `app.pem`, `webhook_secret` (under `[github] auth = "user"`,
+   `github_token` instead of those three, which the host's token refresh
+   then keeps current on the VM; plus, optional, a model provider's
    key for pi as `model-env/<ENV_NAME>`, one file per environment variable,
    the older `openai_api_key` still read; and `tunnel_token` when the tunnel
    is enabled), and
@@ -101,17 +103,20 @@ that cannot wait is a release too (a patch version); there is no working-copy
 deploy.
 
 **`provision`** runs this whole playbook (no tags): host packages + Docker →
-(when `cloudflared_enabled`) cloudflared apt repo, install, service
-registration with the tunnel token → directory layout under `/opt/quickreview/`
-→ secrets copied `0400` → `/usr/local/sbin/qcr-update` (root `0755`, from
+(when `cloudflared_enabled`) cloudflared apt repo, install, the tunnel token
+in a root-only environment file (`/etc/default/cloudflared`, never a command
+line) and the `cloudflared` unit that reads it → the container user's host
+account (`container_user`, uid `container_uid`, no login) → directory layout
+under `/opt/quickreview/` → the GitHub credential `[github] auth` selects and
+the other secrets copied `0400` → `/usr/local/sbin/qcr-update` (root `0755`, from
 `deploy/qcr-update.sh`) and `/etc/qcr/update.conf` (root-owned, the run spec
 `deploy.sh` renders from `group_vars` — container names, mounts, caps, CPU and
 memory limits, networks, the sidecar's `openviking_*` env, a run-spec version
 and a fingerprint) → the operator channel's seal → the runtime directories.
 **It never pulls or starts an image.** Required vars (`deploy.sh` passes them):
 `base_clone_dir` (the reviewed repo's base-clone directory, `[github]
-clone_dir`, else the repo's basename), `secrets_src`, `update_conf_src`, and the
-Slack token file names.
+clone_dir`, else the repo's basename), `secrets_src`, `update_conf_src`, the
+Slack token file names, and `github_auth` (`[github] auth`; `app` when unset).
 
 **`release`** reads CI's deploy manifest (`deploy/manifest.schema.json`: the
 version, the revision, both images' index digests and per-arch digests, and the
@@ -127,18 +132,23 @@ provision"), and then sends the install's config home — `config.toml` and
 ### The updater (`qcr-update`)
 
 In order (the header of `deploy/qcr-update.sh` is the contract): flock; refuse
-unless the board is drained and idle (`draining=true`, `running_rounds=0`);
+unless the board is drained and idle (`draining=true`, `running_rounds=0`, and
+a drain with an expiry that outlasts the stop);
 on the legacy layout refuse without `--cutover-ack <version>`; pull both images
 by digest and check them (`qcr.layout`, a CI `qcr.build-sha`, `qcr.preflight`,
 `qcr.runspec` no newer than `update.conf`'s); stage the config and run the NEW
-image's `qcr config check --json` on it (a failure here changes nothing); stop
-the daemon; snapshot `state.db` (+wal/shm) and a tar of `state/pi-sessions` into
+image's `qcr config check --json` on it, with the VM's secrets mounted read-only
+(a failure here changes nothing); check the drain again; stop
+the daemon; snapshot `state.db` (+wal/shm) and a tar of the session dir the
+staged config names under `state/` (`[pi] session_dir`) into
 `/var/backups/qcr/<version>-<ts>/` (root, `0600`; pihome is never included);
 run the new image's `daemon --preflight` on a scratch copy of the snapshot with
-`--network none`; on the legacy layout seed the sidecar store once (copy plus
+`--network none` (on a first install, as one: no state.db and no login yet are
+notes, not refusals); on the legacy layout seed the sidecar store once (copy plus
 checksum verify; the daemon's old store is untouched); swap the config
 (`config-home` → `.prev`, `.next` → `config-home`); start the memory sidecar and
-wait for `/ready` (a long timeout: a re-embed is a boot); recreate the daemon
+wait for `/ready` at its name on the memory network (a long timeout: a re-embed
+is a boot; none with memory off, when the sidecar idles); recreate the daemon
 container on the new image. At the cutover the recreate is the point of no
 return: the first boot migrates forward.
 
@@ -358,9 +368,15 @@ recreates — required for the sticky per-PR conversations, not just for auth.
 
 ## Notes
 
-- Re-runs are safe: package installs are idempotent, the cloudflared service
-  task is guarded by `creates:`, secrets copies only rewrite on change. A
-  release recreates the containers (the updater's job, not this playbook's).
+- Re-runs are safe: package installs are idempotent, the cloudflared token
+  file and unit and the secrets copies only rewrite on change (a new token
+  restarts the tunnel). A release recreates the containers (the updater's
+  job, not this playbook's).
+- The preflight refuses a host where the webhook port has a listener other
+  than the daemon container's own published port, where a cloudflared unit
+  that is not ours is installed (running or not), or where `container_uid`
+  or `container_user` is another host account: that account would own the
+  credentials.
 - The webhook port is published on loopback only; ingress is whatever HTTPS
   proxy/tunnel you point at it (the optional cloudflared service, or your
   own). No inbound firewall rule is ever needed.

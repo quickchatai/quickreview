@@ -29,7 +29,8 @@ import { checkProfile, DRAFTED_GUIDE_FILE, readProfileFile, writeTarget } from "
 import {
   RETUNES_FILE,
   RETUNES_KEPT,
-  RETUNES_VERSION,
+  PORTRAIT_PENDING,
+  serializeRetunes,
   parseRetunes,
   type RetuneChange,
   type RetuneRecord,
@@ -41,6 +42,7 @@ import {
   profileApply,
   readRecord,
   recoverProfileWrite,
+  styleGuideInput,
   type ApplyResult,
   type TuningDeps,
 } from "./tuning.js";
@@ -119,22 +121,20 @@ export function retune(deps: RetuneDeps, input: RetuneInput): RetuneResult | Ref
     return { ok: false, errors: ["this assembly has no config home to write profiles to"] };
   const recovered = recoverProfileWrite(deps, input.write === true);
   if (!recovered.ok) return recovered;
-  if (recovered.recovered) {
-    const portrait = deps.refreshPortrait();
+  // A pending portrait marker is settled on any write, not only after a
+  // recovered intent: a crash between clearing the intent and the refresh
+  // leaves the marker with no intent to trigger recovery.
+  if (recovered.recovered || input.write === true) {
     const saved = parseRetunes(deps.state.read(RETUNES_FILE));
     if (saved.state === "ok") {
       const last = saved.retunes.at(-1);
-      if (
-        last?.portrait &&
-        "error" in last.portrait &&
-        last.portrait.error === "portrait refresh pending"
-      ) {
+      if (last?.portrait && "error" in last.portrait && last.portrait.error === PORTRAIT_PENDING) {
+        const portrait = deps.refreshPortrait();
         last.portrait = portrait.ok ? { key: portrait.key } : { error: portrait.errors.join("; ") };
-        deps.state.write(
-          RETUNES_FILE,
-          `${JSON.stringify({ version: RETUNES_VERSION, retunes: saved.retunes }, null, 2)}\n`,
-        );
+        deps.state.write(RETUNES_FILE, serializeRetunes(saved.retunes));
       }
+    } else if (recovered.recovered) {
+      deps.refreshPortrait();
     }
   }
   const runs = finishedRuns(deps.state);
@@ -185,7 +185,7 @@ export function retune(deps: RetuneDeps, input: RetuneInput): RetuneResult | Ref
   if (!pr.ok) return pr;
   const em = parseEmphasis(input.emphasis);
   if (!em.ok) return em;
-  const guide = input.drop_style_guide === true ? null : input.style_guide;
+  const guide = styleGuideInput(input);
 
   // What would actually move — each a change that needs a reason.
   const changes: Array<Omit<RetuneChange, "why" | "effects"> & { key: string }> = [];
@@ -290,11 +290,17 @@ export function retune(deps: RetuneDeps, input: RetuneInput): RetuneResult | Ref
       };
     if (log.state === "ok") prior = log.retunes;
   }
+  // Only what changes is handed on: an emphasis or a guide given as what the
+  // profile already resolves (perhaps from its base) is not written into the
+  // profile, so a later edit of the base still reaches it.
+  const moved = new Set(changes.map((c) => c.input));
   const applyInput = {
     profile,
     priorities: pr.priorities,
-    emphasis: em.emphasis,
-    ...(guide !== undefined ? { style_guide: guide } : {}),
+    emphasis: Object.fromEntries(
+      Object.entries(em.emphasis).filter(([lens]) => moved.has(`emphasis ${lens}`)),
+    ),
+    ...(guide !== undefined && moved.has("style guide") ? { style_guide: guide } : {}),
   };
   // Only the lenses a CHANGED priority names are re-decided: the recorded
   // answers are re-applied to nothing else, so an operator's direct edit of
@@ -315,16 +321,18 @@ export function retune(deps: RetuneDeps, input: RetuneInput): RetuneResult | Ref
   const staged = profileApply(deps, { ...applyInput, write: false }, opts);
   if (!staged.ok) return staged;
   // The same holds for dropping a drafted guide the profile inherits: the
-  // child's own key goes, the base's guide still resolves.
+  // child's own key goes, the base's guide still resolves. A base guide of the
+  // same file name but other text is a change.
+  const sameGuide =
+    staged.summary.lenses[STYLE_LENS]?.guide === before.summary.lenses[STYLE_LENS]?.guide &&
+    staged.summary.style_guide === before.summary.style_guide;
   const phantom = changes.filter(
     (c) =>
       (c.input.startsWith("emphasis ") &&
         lensEffects(c.key, before.summary.lenses[c.key] ?? {}, staged.summary.lenses[c.key] ?? {}, [
           "emphasis",
         ]).length === 0) ||
-      (c.key === GUIDE_REASON &&
-        guide === null &&
-        staged.summary.lenses[STYLE_LENS]?.guide === before.summary.lenses[STYLE_LENS]?.guide),
+      (c.key === GUIDE_REASON && guide === null && sameGuide),
   );
   if (phantom.length > 0) {
     return {
@@ -364,6 +372,10 @@ export function retune(deps: RetuneDeps, input: RetuneInput): RetuneResult | Ref
         effects.push(
           `${STYLE_LENS}: ${DRAFTED_GUIDE_FILE} ${guideDiff.lines.length} line(s) changed`,
         );
+      else if (effects.length === 0 && staged.summary.style_guide !== before.summary.style_guide) {
+        const name = show(after[STYLE_LENS]?.guide);
+        effects.push(`${STYLE_LENS}: guide ${name} → ${name} (other text)`);
+      }
     }
     return { input: c.input, from: c.from, to: c.to, why: why.get(c.key)!, effects };
   });
@@ -380,10 +392,10 @@ export function retune(deps: RetuneDeps, input: RetuneInput): RetuneResult | Ref
       changes: report,
       files: staged.diff.map((d) => `${PROFILES_DIR}/${profile}/${d.file}`),
       commit: commit?.id ?? null,
-      portrait: { error: "portrait refresh pending" },
+      portrait: { error: PORTRAIT_PENDING },
     };
     return {
-      [RETUNES_FILE]: `${JSON.stringify({ version: RETUNES_VERSION, retunes: [...prior, entry].slice(-RETUNES_KEPT) }, null, 2)}\n`,
+      [RETUNES_FILE]: serializeRetunes([...prior, entry].slice(-RETUNES_KEPT)),
     };
   };
   const applied = write
@@ -396,10 +408,11 @@ export function retune(deps: RetuneDeps, input: RetuneInput): RetuneResult | Ref
     // can fail without losing what changed or why.
     const recorded = entry as RetuneRecord;
     recorded.portrait = portrait.ok ? { key: portrait.key } : { error: portrait.errors.join("; ") };
-    deps.state.write(
-      RETUNES_FILE,
-      `${JSON.stringify({ version: RETUNES_VERSION, retunes: [...prior, recorded].slice(-RETUNES_KEPT) }, null, 2)}\n`,
-    );
+    try {
+      deps.state.write(RETUNES_FILE, serializeRetunes([...prior, recorded].slice(-RETUNES_KEPT)));
+    } catch {
+      // The pending marker stays in the log; the next re-tune recovers it.
+    }
   }
   return {
     ok: true,

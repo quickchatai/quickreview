@@ -27,6 +27,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { CONTAINER_BEAT_STALE_MS } from "../src/containerbeat.js";
 import {
   CONTAINER_START_GRACE_MS,
   liveContainersFromEnv,
@@ -94,6 +95,13 @@ function harness(known = true): Harness {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const json = (h: Harness): Record<string, any> => JSON.parse(h.lines[h.lines.length - 1]!);
 
+/** The driver's heartbeat in a run's directory, as written at `at`. */
+const writeBeat = (dir: string, at: number): void =>
+  writeFileSync(
+    join(dir, HEARTBEAT_FILE),
+    JSON.stringify({ seq: 1, at, pid: 1, deadline_at: null, pgids: [] }),
+  );
+
 describe("a run that is a container", () => {
   it("start records the container and no pid, starts no watchdog, and is running while it is listed", async () => {
     const h = harness();
@@ -160,6 +168,53 @@ describe("a run that is a container", () => {
     h.lines.length = 0;
     expect(await runDetachedVerb("status", [], true, h.deps)).toBe(0);
     expect(json(h).state).toBe("running");
+  });
+
+  // The wrapper lists the containers once, when it starts a call
+  // (QCR_LIVE_REVIEWS): a wait that polls past that moment keeps reading the
+  // same list and cannot see the container go. What it can see is the
+  // driver's heartbeat on the run's volume. Once that stops, the wait can no
+  // longer tell, and ends as a wait that gave up (exit 3), for a fresh call
+  // with a fresh listing to ask again.
+  // MUTATION: drop the heartbeat check from the status --wait loop — the wait
+  // polls the stale listing to its --timeout and this fails.
+  it("status --wait stops trusting the call's listing once the driver's heartbeat stops", async () => {
+    const h = harness();
+    await runDetachedVerb("start", [], true, h.deps);
+    const dir = join(h.home, "runs", "run1");
+    // listed when the call started, and the list is never taken again
+    h.live.add("qcr-review-run1");
+    writeBeat(dir, h.clock.t);
+    const t0 = h.clock.t;
+    h.lines.length = 0;
+    expect(await runDetachedVerb("status", ["--wait", "--timeout", "3600"], true, h.deps)).toBe(3);
+    expect(h.clock.t - t0).toBeGreaterThan(CONTAINER_BEAT_STALE_MS);
+    expect(h.clock.t - t0).toBeLessThan(CONTAINER_BEAT_STALE_MS + 10_000);
+    expect(json(h)).toMatchObject({ run_id: "run1", state: "running", timed_out: true });
+
+    h.lines.length = 0;
+    await runDetachedVerb("status", ["--wait", "--timeout", "3600"], false, h.deps);
+    expect(h.lines.join("\n")).toMatch(/no heartbeat for \d+s.*qcr review status run1/s);
+  });
+
+  it("status --wait follows a driver that keeps beating to its end", async () => {
+    const h = harness();
+    await runDetachedVerb("start", [], true, h.deps);
+    const dir = join(h.home, "runs", "run1");
+    h.live.add("qcr-review-run1");
+    const t0 = h.clock.t;
+    writeBeat(dir, t0);
+    h.deps.sleep = async (ms) => {
+      h.clock.t += ms;
+      writeBeat(dir, h.clock.t);
+      if (h.clock.t - t0 > 3 * CONTAINER_BEAT_STALE_MS) {
+        writeFileSync(join(dir, "output.jsonl"), `${JSON.stringify({ ok: true, findings: [] })}\n`);
+        writeFileSync(join(dir, "exit.json"), JSON.stringify({ code: 0 }));
+      }
+    };
+    h.lines.length = 0;
+    expect(await runDetachedVerb("status", ["--wait"], true, h.deps)).toBe(0);
+    expect(json(h)).toMatchObject({ state: "done", result: { ok: true } });
   });
 
   it("stop marks the run stopped and frees its target, and signals no pid: the wrapper ends the container", async () => {
@@ -406,6 +461,17 @@ describe.skipIf(!hasDist)("the built cli in the env the wrapper gives a containe
     const dir = join(state, "review", "detached", "runs", id);
     expect(existsSync(join(dir, "exit.json")), driver.stderr).toBe(true);
     expect(existsSync(join(dir, "output.jsonl"))).toBe(true);
+    // The run got as far as the review: the arguments `start` recorded are
+    // the review's own, and the driver's JSON is its `json` flag, never a
+    // `--json` token handed back to a parser that has already had it off —
+    // whatever ended the run, it was not their parse.
+    // MUTATION: run `cmdReview([...claimed.argv, "--json"], true, …)` in the
+    // driver (src/reviewcli.ts `--container-run`) — every container run ends
+    // on a usage error (exit 2) and this fails.
+    const ended = JSON.parse(readFileSync(join(dir, "exit.json"), "utf8")) as { code: number };
+    const printed = readFileSync(join(dir, "output.jsonl"), "utf8");
+    expect(printed).not.toMatch(/usage: qcr review|unknown argument/);
+    expect(ended.code, printed).not.toBe(2);
     // what a container's stdout would have lost is in the run
     expect(existsSync(join(dir, "driver.log"))).toBe(true);
     expect(driver.stdout).toBe("");
@@ -419,6 +485,83 @@ describe.skipIf(!hasDist)("the built cli in the env the wrapper gives a containe
     });
     expect(twice.status).toBe(1);
   }, 240_000);
+});
+
+describe.skipIf(!hasDist)("the built driver's check of its target", () => {
+  // The claim locks the target the arguments name; the driver reads them again
+  // when its container starts. MUTATION: drop `confirmTarget` from the
+  // `--container-run` branch of cmdReview (src/reviewcli.ts) — the driver
+  // reviews the branch checked out meanwhile under the claim of another, and
+  // this fails.
+  it("refuses a target that moved between the claim and the driver, in its run's output", () => {
+    const repo = fixtureRepo("cli-moved-repo");
+    const state = join(tmp, "cli-moved-state");
+    const id = "20261019090003-bbb222";
+    const env = cliEnv(state, { QCR_RUN_ID: id, QCR_REVIEW_CONTAINER: `qcr-review-${id}` });
+    const start = spawnSync("node", [cli, "review", "start", "--uncommitted", "--json"], {
+      cwd: repo,
+      env,
+      encoding: "utf8",
+      timeout: 60_000,
+    });
+    expect(start.status, start.stderr).toBe(0);
+    // another branch is checked out before the driver starts; the edit comes along
+    git(repo, "checkout", "-q", "-b", "other");
+    const driver = spawnSync("node", [cli, "review", "--container-run", id], {
+      cwd: repo,
+      env: {
+        ...env,
+        PI_CODING_AGENT_DIR: join(tmp, "no-login"),
+        QCR_LIVE_REVIEWS: `qcr-review-${id}`,
+      },
+      encoding: "utf8",
+      timeout: 90_000,
+    });
+    expect(driver.status).toBe(1);
+    const dir = join(state, "review", "detached", "runs", id);
+    const lines = readFileSync(join(dir, "output.jsonl"), "utf8").trim().split("\n");
+    expect(JSON.parse(lines.at(-1)!).errors, readFileSync(join(dir, "driver.log"), "utf8")).toEqual(
+      [
+        "the target changed after this review was started: it was uncommitted:acme/widgets@main, " +
+          "its arguments now name uncommitted:acme/widgets@other; start it again to review that",
+      ],
+    );
+    expect(readdirSync(join(state, "review", "detached", "locks"))).toEqual([]);
+  }, 180_000);
+
+  // MUTATION: drop `confirmTarget` from the `--detached-run` branch of
+  // cmdReview (src/reviewcli.ts) — this fails.
+  it("a process run's driver refuses it too", () => {
+    const repo = fixtureRepo("cli-moved-detached");
+    const state = join(tmp, "cli-moved-detached-state");
+    const dir = join(state, "review", "detached", "runs", "r1");
+    mkdirSync(dir, { recursive: true });
+    // started on main, and main is no longer checked out
+    git(repo, "checkout", "-q", "-b", "other");
+    const driver = spawnSync(
+      "node",
+      [
+        cli,
+        "review",
+        "--detached-run",
+        dir,
+        "uncommitted:acme/widgets@main",
+        "--uncommitted",
+        "--json",
+      ],
+      {
+        cwd: repo,
+        env: { ...cliEnv(state), PI_CODING_AGENT_DIR: join(tmp, "no-login") },
+        encoding: "utf8",
+        timeout: 90_000,
+      },
+    );
+    expect(driver.status, driver.stderr).toBe(1);
+    const lines = readFileSync(join(dir, "output.jsonl"), "utf8").trim().split("\n");
+    expect(JSON.parse(lines.at(-1)!).errors[0]).toMatch(
+      /^the target changed after this review was started: it was uncommitted:acme\/widgets@main, its arguments now name uncommitted:acme\/widgets@other/,
+    );
+  }, 180_000);
 });
 
 // ---- real containers -------------------------------------------------------------------

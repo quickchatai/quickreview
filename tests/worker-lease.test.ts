@@ -2,7 +2,7 @@
 // A fake /proc stands in for the machine, so "another container" and "the pid was
 // reused" are cases, not hopes.
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { toolUidSplit } from "../src/ipc/capability.js";
+import { ensurePrivateDir, toolUidSplit } from "../src/ipc/capability.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -60,7 +60,7 @@ describe("parseStat", () => {
   it("reads the start time and group past a command name with spaces and parens", () => {
     const raw =
       "812 (node (worker) x) S 1 812 812 0 -1 4194560 100 0 0 0 5 1 0 0 20 0 11 0 987654 1 2";
-    expect(parseStat(raw)).toEqual({ state: "S", pgid: 812, start: "987654" });
+    expect(parseStat(raw)).toEqual({ state: "S", pgid: 812, sid: 812, start: "987654" });
   });
 
   it("reads the real /proc of this process", () => {
@@ -109,6 +109,28 @@ describe("judgeLease: a signal is sent only to what the lease really names", () 
       502: { start: "900", pgid: 500 }, // older than the leader: not its child
     });
     expect(judgeLease(lease(), m)).toEqual({ kind: "members", pids: [501] });
+  });
+
+  // A stranger that took the group number once the group emptied started after
+  // the leader too, but in a session of its own.
+  // MUTATION: drop the session test from the members filter in judgeLease — the
+  // stranger is named for a signal, and this fails.
+  it("does not name a later process of another session in a reused group number (d7ecb3077281)", () => {
+    const table = new Map([
+      [501, { start: "1100", pgid: 500, sid: 500 }], // the worker's own session
+      [900, { start: "1500", pgid: 500, sid: 77 }], // a stranger's group, same number
+    ]);
+    const m: ProcView = {
+      identity: () => undefined,
+      members: (pgid) =>
+        [...table]
+          .filter(([, p]) => p.pgid === pgid)
+          .map(([pid, p]) => ({ pid, start: p.start, sid: p.sid })),
+      bootId: () => BOOT,
+    };
+    expect(judgeLease(lease(), m)).toEqual({ kind: "members", pids: [501] });
+    table.delete(501);
+    expect(judgeLease(lease(), m).kind).toBe("dead");
   });
 
   it("is unstarted while the lease has no process", () => {
@@ -281,6 +303,24 @@ describe("the pane dirs under the tool uid split", () => {
       new WorkerLeases(join(base, "workers"));
       expect(statSync(join(base, "takeover")).mode & 0o777).toBe(0o710);
       expect(statSync(join(base, "workers")).mode & 0o777).toBe(0o700);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  // MUTATION: drop the chown to QCR_TOOL_GID from ensurePrivateDir — this fails
+  // (where this uid has a group besides its primary one, as the image's run uid does)
+  it("a searchable dir is handed to the tool gid, whose search bit it opens; a plain one keeps its group", () => {
+    const primary = process.getegid!();
+    const tool = (process.getgroups?.() ?? []).find((g) => g !== primary) ?? primary;
+    const env = { QCR_TOOL_GID: String(tool) };
+    const base = mkdtempSync(join(tmpdir(), "pane-gid-"));
+    try {
+      ensurePrivateDir(join(base, "takeover"), { searchable: true, env });
+      ensurePrivateDir(join(base, "workers"), { env });
+      expect(statSync(join(base, "takeover")).gid).toBe(tool);
+      expect(statSync(join(base, "takeover")).mode & 0o777).toBe(0o710);
+      expect(statSync(join(base, "workers")).gid).toBe(statSync(base).gid);
     } finally {
       rmSync(base, { recursive: true, force: true });
     }

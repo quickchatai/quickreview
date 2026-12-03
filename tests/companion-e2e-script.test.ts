@@ -33,4 +33,22 @@ describe("scripts/companion-e2e.sh", () => {
     expect(script).not.toMatch(/tmux -V/);
     expect(script).toMatch(/tmux show-options -s exit-empty/);
   });
+
+  // MUTATION: put "(see $WORK/build.log)" back in the failure message — this fails.
+  it("never points at a build log the EXIT trap deletes", () => {
+    expect(script).not.toMatch(/see \$WORK\/build\.log/);
+    expect(script).toMatch(/tail -40 "\$WORK\/build\.log"/);
+  });
+
+  // The two launchers each define the login group; the entrypoint's default
+  // is the third copy (tests/entrypoint.test.ts), so the scripts must agree.
+  it("action.sh (through launcher-common.sh) and qcr-host.sh use the same login group id", () => {
+    const gid = (f: string) =>
+      /^LOGIN_GID=(\d+)$/m.exec(readFileSync(join(root, "scripts", f), "utf8"))?.[1];
+    expect(readFileSync(join(root, "scripts", "action.sh"), "utf8")).toContain(
+      '. "$SELF_DIR/launcher-common.sh"',
+    );
+    expect(gid("launcher-common.sh")).toBeDefined();
+    expect(gid("launcher-common.sh")).toBe(gid("qcr-host.sh"));
+  });
 });

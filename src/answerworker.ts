@@ -30,7 +30,7 @@
 import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { ControlCommand } from "./commands.js";
-import { DEFAULT_ANSWER_CAP_USD, DEFAULT_ANSWER_TIMEOUT_S, type Config } from "./config.js";
+import { answerCapsOf } from "./answercaps.js";
 import type { FileOutcome } from "./improvements.js";
 import { MAX_REPLY_CHARS, operatorMessagePayload } from "./operatormessage.js";
 import { prSessionName } from "./pr-session-lifecycle.js";
@@ -40,6 +40,9 @@ import {
   type WorkerSettled,
   type WorkerSupervisor,
 } from "./workersupervisor.js";
+
+/** Tries at writing the result file before it is given up. */
+const RESULT_WRITE_ATTEMPTS = 3;
 
 export type MessageCommand = Extract<ControlCommand, { command: "message" }>;
 
@@ -62,19 +65,7 @@ export interface AnswerHostDeps {
   log?: (msg: string) => void;
 }
 
-/** The supervisor's `answer` dep from the config: `[daemon] answer_timeout_s` and
- * `answer_cap_usd`. */
-export function answerCapsOf(
-  daemon: Pick<Config["daemon"], "answer_timeout_s" | "answer_cap_usd">,
-): {
-  timeoutMs: number;
-  capUsd: number;
-} {
-  return {
-    timeoutMs: Math.round((daemon.answer_timeout_s ?? DEFAULT_ANSWER_TIMEOUT_S) * 1000),
-    capUsd: daemon.answer_cap_usd ?? DEFAULT_ANSWER_CAP_USD,
-  };
-}
+export { answerCapsOf };
 
 /** `<root>/state/commands/<id>/result.json`: the command's result file. */
 export const answerResultFile = (root: string, commandId: string): string =>
@@ -90,9 +81,14 @@ export interface AnswerResult {
   /** Why there is no reply, when there is none. */
   error?: string;
   may_post: boolean;
-  /** Posts the worker made (through the one gate). */
-  posted: number;
+  /** Posts the worker made (through the one gate); null when they could not be
+   * counted (a worker a restart lost, from a record that could not be read). */
+  posted: number | null;
   est_usd: number | null;
+  /** Whether `est_usd` is the worker's closing report. False when the worker
+   * ended before it closed one: the figure is then what it had reported so far,
+   * a lower bound and never the answer's whole spend. */
+  est_usd_final: boolean;
   finished_at: string;
 }
 
@@ -211,9 +207,13 @@ export class AnswerHost {
    * commands are not this module's. */
   onSettled = (s: WorkerSettled): void => {
     if (s.kind !== "answer") return;
-    const reply = typeof s.report?.["reply"] === "string" ? s.report["reply"] : undefined;
+    // A reply with no visible text is no reply: the operator would read an empty
+    // answer as one the model gave.
+    const said = s.report?.["reply"];
+    const reply = typeof said === "string" && said.trim() !== "" ? said : undefined;
     const ok = s.outcome === "acked" && reply !== undefined;
     const row = this.deps.store.getSessionCommand(s.command_id);
+    const estUsd = row?.est_usd ?? null;
     const result: AnswerResult = {
       command_id: s.command_id,
       pr: s.pr,
@@ -230,17 +230,26 @@ export class AnswerHost {
           }),
       may_post: s.may_post,
       posted: s.posted,
-      est_usd: row?.est_usd ?? null,
+      est_usd: estUsd,
+      est_usd_final: estUsd !== null && row?.usage_final === 1,
       finished_at: this.now().toISOString(),
     };
     const file = answerResultFile(this.deps.root, s.command_id);
-    try {
-      mkdirSync(dirname(file), { recursive: true });
-      const tmp = `${file}.tmp-${process.pid}`;
-      writeFileSync(tmp, `${JSON.stringify(result, null, 2)}\n`);
-      renameSync(tmp, file);
-    } catch (e) {
-      this.log(`answer ${s.command_id}: result file not written: ${String(e)}`);
+    // A failed write is retried: the operator waits on this file, and settlement
+    // runs once, so a transient error would otherwise lose the result for good.
+    let written = false;
+    for (let attempt = 1; attempt <= RESULT_WRITE_ATTEMPTS && !written; attempt++) {
+      try {
+        mkdirSync(dirname(file), { recursive: true });
+        const tmp = `${file}.tmp-${process.pid}`;
+        writeFileSync(tmp, `${JSON.stringify(result, null, 2)}\n`);
+        renameSync(tmp, file);
+        written = true;
+      } catch (e) {
+        this.log(
+          `answer ${s.command_id}: result file not written (attempt ${attempt}/${RESULT_WRITE_ATTEMPTS}): ${String(e)}`,
+        );
+      }
     }
     this.deps.store.logEvent("answer_worker_settled", s.pr, {
       command_id: s.command_id,

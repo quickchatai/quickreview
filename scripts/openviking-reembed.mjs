@@ -87,6 +87,7 @@ import { pathToFileURL } from "node:url";
 
 import {
   embedderSpecFromFlags,
+  parseFlagTokens,
   parseUserList,
   readSecret,
   serverArgv,
@@ -145,17 +146,17 @@ export const DEFAULTS = {
 
 // ---- the embedder record -------------------------------------------------------
 
-// The shapes below are JSDoc-typed so `allowJs` callers (src/openviking/
-// reembed.ts declares the same contract structurally; the tests drive this
-// real module through it) see the literal unions rather than `string`.
-/** @typedef {{ provider: string, model: string, dimension: number }} Embedder */
-/** @typedef {"pending" | "failed" | "completed" | "operator"} NamespaceState */
-/** @typedef {{ state: NamespaceState, at?: string, attempts?: number, detail?: string, task_id?: string, scanned_records?: number, rebuilt_records?: number, failed_records?: number, unsupported_records?: number, settled_by?: string }} NamespaceRow */
-/** @typedef {{ state: "none" | "pending" | "failed" | "completed" | "unreadable", embedder?: Embedder, previous?: Embedder | null, reset_at?: string, moved_to?: string, awaiting_operator?: string[], namespaces?: Record<string, NamespaceRow> }} JournalStatus */
-/** @typedef {{ scanned_records: number, rebuilt_records: number, failed_records: number, unsupported_records: number }} ReindexCounts */
-/** @typedef {{ uri: string, detail?: string, task_id?: string } & (({ status: "completed" } & ReindexCounts) | ({ status: "failed" | "busy" | "timeout" } & Partial<ReindexCounts>))} ReindexResult */
+// The journal and reindex shapes are declared ONCE, in TypeScript
+// (src/openviking/types.ts and src/openviking/reembed.ts); the typedefs below
+// only point at them, so a field or state added there is seen here.
+/** @typedef {import("../dist/src/openviking/types.js").Embedder} Embedder */
+/** @typedef {import("../dist/src/openviking/types.js").ReembedNamespace["state"]} NamespaceState */
+/** @typedef {import("../dist/src/openviking/types.js").ReembedNamespace} NamespaceRow */
+/** @typedef {import("../dist/src/openviking/types.js").ReembedJournalStatus} JournalStatus */
+/** @typedef {import("../dist/src/openviking/reembed.js").ReindexCounts} ReindexCounts */
+/** @typedef {import("../dist/src/openviking/reembed.js").ReindexOutcome} ReindexResult */
 /** @typedef {(line: string) => void} Log */
-/** @typedef {(url: string, init?: { method?: string, headers?: Record<string, string>, body?: string, signal?: AbortSignal }) => Promise<{ status: number, json?: () => Promise<unknown> }>} OvFetch */
+/** @typedef {import("../dist/src/openviking/reembed.js").ReembedFetch} OvFetch */
 
 /** The embedder ov.conf configures, WITHOUT its credential: provider, model
  * and dimension — the three keys of the server's own compatibility check that
@@ -248,7 +249,8 @@ export function readJournal(home) {
   if (!existsSync(path)) return { journal: null, unreadable: false };
   try {
     const parsed = JSON.parse(readFileSync(path, "utf8"));
-    if (!parsed || typeof parsed !== "object" || typeof parsed.namespaces !== "object")
+    const ns = parsed?.namespaces;
+    if (!parsed || typeof parsed !== "object" || !ns || typeof ns !== "object" || Array.isArray(ns))
       return { journal: null, unreadable: true };
     return { journal: parsed, unreadable: false };
   } catch {
@@ -631,6 +633,36 @@ async function call(fetchFn, url, init, timeoutMs) {
   }
 }
 
+/** True when a completed reindex result carries numeric counts: a missing
+ * count is unknown, never zero failures. */
+function hasCounts(result) {
+  const r = result && typeof result === "object" ? result : {};
+  return typeof r.scanned_records === "number" && typeof r.failed_records === "number";
+}
+
+/** A finished reindex as a report: completed only with readable counts. */
+function completedReport(uri, taskId, result) {
+  if (!hasCounts(result))
+    return {
+      status: "failed",
+      uri,
+      ...(taskId ? { task_id: taskId } : {}),
+      detail:
+        "the reindex finished but reported no record counts — cannot tell whether every record made it",
+    };
+  return { status: "completed", uri, ...(taskId ? { task_id: taskId } : {}), ...countsOf(result) };
+}
+
+/** A namespace row the operator settled by their explicit word. */
+function settledByOperator(ns) {
+  return ns?.state === "completed" && ns.settled_by === "operator";
+}
+
+/** A rebuild that finished with every record accepted. */
+function runIsClean(run) {
+  return run.status === "completed" && run.failed_records === 0;
+}
+
 /** The counts out of a completed reindex result (a task's `result` or the
  * synchronous answer), tolerant of either envelope. */
 export function countsOf(result) {
@@ -716,7 +748,7 @@ export async function reindexNamespace({
     }
     const result =
       started.body?.result && typeof started.body.result === "object" ? started.body.result : {};
-    if (result.status === "completed") return { status: "completed", uri, ...countsOf(result) };
+    if (result.status === "completed") return completedReport(uri, "", result);
     taskId = typeof result.task_id === "string" ? result.task_id : "";
     if (!taskId)
       return {
@@ -766,8 +798,7 @@ export async function reindexNamespace({
     }
     if (task.status >= 200 && task.status < 300 && !envelopeError(task.body)) {
       const t = task.body?.result && typeof task.body.result === "object" ? task.body.result : {};
-      if (t.status === "completed")
-        return { status: "completed", uri, task_id: taskId, ...countsOf(t.result) };
+      if (t.status === "completed") return completedReport(uri, taskId, t.result);
       if (t.status === "failed" || t.status === "cancelled") {
         return {
           status: "failed",
@@ -848,7 +879,7 @@ export async function resume({
         const freshNs = fresh?.namespaces?.[user];
         if (!fresh || !freshNs || fresh.reset_at !== journal.reset_at)
           throw new Error("migration changed before task identity could be saved");
-        if (freshNs.state === "completed" && freshNs.settled_by === "operator") return;
+        if (settledByOperator(freshNs)) return;
         writeJournalUnlocked(home, {
           ...fresh,
           namespaces: {
@@ -867,7 +898,7 @@ export async function resume({
   });
   const at = now().toISOString();
   let state;
-  if (run.status === "completed" && run.failed_records === 0) state = "completed";
+  if (runIsClean(run)) state = "completed";
   else if (run.status === "busy" || run.status === "timeout") state = "pending";
   else state = "failed";
   const entry = {
@@ -885,7 +916,7 @@ export async function resume({
       : {}),
     detail:
       run.status === "completed"
-        ? run.failed_records === 0
+        ? runIsClean(run)
           ? `re-embedded: ${run.rebuilt_records} vector records rebuilt from ${run.scanned_records} sources`
           : `partial: ${run.failed_records} of ${run.scanned_records} sources failed — will retry`
         : run.detail,
@@ -908,7 +939,7 @@ export async function resume({
         log(`openviking: reembed ${run.uri} — ${detail}`);
         return { action: "reindex", state, run, entry, detail };
       }
-      if (freshNs.state === "completed" && freshNs.settled_by === "operator") {
+      if (settledByOperator(freshNs)) {
         // The operator settled this row by their explicit word mid-rebuild; that
         // receipt stands.
         const detail = `${state}, not journalled: settled by the operator meanwhile`;
@@ -929,19 +960,7 @@ export async function resume({
 // ---- cli ----------------------------------------------------------------------------
 
 export function parseArgs(argv, env = process.env) {
-  const positional = [];
-  const flags = new Map();
-  for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
-    if (!a.startsWith("--")) {
-      positional.push(a);
-      continue;
-    }
-    const [name, inline] = a.slice(2).split("=", 2);
-    if (inline !== undefined) flags.set(name, inline);
-    else if (argv[i + 1] && !argv[i + 1].startsWith("--")) flags.set(name, argv[++i]);
-    else flags.set(name, "true");
-  }
+  const { positional, flags } = parseFlagTokens(argv);
   const home = flags.get("home") ?? env.QCR_OV_HOME ?? "";
   const port = Number(flags.get("port") ?? 1933);
   return {

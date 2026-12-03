@@ -107,6 +107,20 @@ describe("messages and the version gate", () => {
     expect(m).toMatchObject({ type: "control", kind: "steer" });
   });
 
+  // MUTATION: refuse an unknown event kind whatever the minor (src/ipc/protocol.ts) — this fails
+  it("reads a newer minor's added event kind as nothing to act on, and the same minor's as malformed", () => {
+    const event = (v: string): string =>
+      JSON.stringify({ v, type: "event", kind: "thinking", generation: 1 });
+    expect(decodeMessage(event("1.7"))).toBeNull();
+    expect(() => decodeMessage(event(IPC_VERSION))).toThrowError(
+      expect.objectContaining({ code: "bad_request" }),
+    );
+    // A newer minor's known kind is read as ever.
+    expect(
+      decodeMessage(JSON.stringify({ v: "1.7", type: "event", kind: "done", generation: 1 })),
+    ).toMatchObject({ type: "event", kind: "done" });
+  });
+
   it("types the malformed", () => {
     const code = (line: string): string => {
       try {
@@ -356,7 +370,9 @@ describe("launch files", () => {
     const first = new LaunchFiles({ capsDir: capsDirOf(state), store });
     const lf = first.create("c");
     first.dispose();
-    new LaunchFiles({ capsDir: capsDirOf(state), store });
+    const next = new LaunchFiles({ capsDir: capsDirOf(state), store });
+    expect(existsSync(lf.path)).toBe(true); // until this daemon owns the socket
+    next.purge();
     expect(existsSync(lf.path)).toBe(false);
   });
 
@@ -491,8 +507,8 @@ describe("the server", () => {
     };
   }
 
-  const hello = (command_id: string, capability: string, v = IPC_VERSION) =>
-    JSON.stringify({ v, type: "hello", role: "worker", command_id, capability }) + "\n";
+  const hello = (command_id: string, capability: string, v = IPC_VERSION, role = "worker") =>
+    JSON.stringify({ v, type: "hello", role, command_id, capability }) + "\n";
 
   it("listens on <state>/run/qcr.sock with the socket 0600 and the directory 0700", () => {
     expect(socketPathOf(state)).toBe(join(runDirOf(state), "qcr.sock"));
@@ -572,6 +588,25 @@ describe("the server", () => {
     expect(silent.isClosed()).toBe(true);
   });
 
+  it("ignores a newer minor's added event kind and keeps the connection", async () => {
+    // MUTATION: refuse a null decode in IpcServer.onLine like a malformed line — this fails
+    cmds.set("c1", 7);
+    const cap = store.mint("c1");
+    const r = raw();
+    await r.send(hello("c1", cap));
+    await r.settle(); // hello_ok
+    await r.send(
+      JSON.stringify({ v: "1.7", type: "event", kind: "thinking", generation: 1 }) + "\n",
+    );
+    await r.send(
+      JSON.stringify({ v: "1.7", type: "request", id: "9", op: "echo", generation: 1 }) + "\n",
+    );
+    await r.settle();
+    expect(r.isClosed()).toBe(false);
+    expect(JSON.parse(r.lines.at(-1)!)).toMatchObject({ type: "response", id: "9", ok: true });
+    expect(events).toEqual([]);
+  });
+
   it("refuses an unknown major version on the wire", async () => {
     cmds.set("c1", 7);
     const cap = store.mint("c1");
@@ -589,7 +624,7 @@ describe("the server", () => {
     const errors: IpcError[] = [];
     c.onError((e) => errors.push(e));
     const r = raw();
-    await r.send(hello("c1", cap));
+    await r.send(hello("c1", cap, IPC_VERSION, "shim")); // the worker has said hello already
     await r.settle();
     await r.send("x".repeat(5000)); // over the 4096 bound, no newline
     await r.hangUp();
@@ -612,10 +647,10 @@ describe("the server", () => {
     expect(store.verify("c1", cap)).toBe(true); // the capability itself is still good
     await expect(c.request("echo")).rejects.toMatchObject({ code: "stale_generation" });
     // A guessed or replayed generation authenticates nothing: ahead of the live one is refused too.
-    const ahead = await connect("c1", cap, { generation: 5 });
+    const ahead = await connect("c1", cap, { role: "shim", generation: 5 });
     await expect(ahead.request("echo")).rejects.toMatchObject({ code: "stale_generation" });
     // The current generation works.
-    const fresh = await connect("c1", cap, { generation: 2 });
+    const fresh = await connect("c1", cap, { role: "shim", generation: 2 });
     expect(await fresh.request("echo")).toMatchObject({ pr: 7 });
   });
 
@@ -666,6 +701,31 @@ describe("the server", () => {
     const w = await connect("c1", cap);
     const err = await w.request("boom").catch((e: IpcError) => e);
     expect(err).toMatchObject({ code: "internal", message: "internal error" });
+  });
+
+  it("admits one worker hello per capability: a process that inherited it is never the worker", async () => {
+    // MUTATION: drop the claimWorker check from IpcServer.onHello — this fails
+    cmds.set("c1", 7);
+    const cap = store.mint("c1");
+    const w = await connect("c1", cap);
+    // A shim, or the model's bash, holds the same capability and says it is the worker.
+    await expect(connect("c1", cap)).rejects.toMatchObject({ code: "forbidden" });
+    const shim = await connect("c1", cap, { role: "shim" });
+    await expect(shim.request("pr.echo", { pr: 7 })).rejects.toMatchObject({ code: "forbidden" });
+    expect(await w.request("pr.echo", { pr: 7 })).toMatchObject({ ok: true });
+    // Nor once the worker's own connection is gone.
+    w.close();
+    await expect(connect("c1", cap)).rejects.toMatchObject({ code: "forbidden" });
+    // A capability minted afresh (the command's next worker) admits its one worker.
+    const next = await connect("c1", store.mint("c1"));
+    expect(await next.request("pr.echo", { pr: 7 })).toMatchObject({ ok: true });
+    // A pane's command (a takeover, a debug round) has no worker at all.
+    cmds.set("p1", 8);
+    const pane = store.mint("p1", { worker: false });
+    await expect(connect("p1", pane)).rejects.toMatchObject({ code: "forbidden" });
+    expect(await (await connect("p1", pane, { role: "shim" })).request("echo")).toMatchObject({
+      pr: 8,
+    });
   });
 
   it("serves two concurrent clients, each with its own command", async () => {
@@ -786,6 +846,41 @@ describe("the server", () => {
     await other.stop();
     await server.start(); // afterEach stops it
   });
+
+  it("a server that never bound the socket leaves the live daemon's where it is when stopped", async () => {
+    // MUTATION: unlink the socket path in IpcServer.stop() whether or not this server bound it — this fails
+    const other = new IpcServer({
+      socketPath: socketPathOf(state),
+      capabilities: store,
+      commands: cmds.lookup,
+    });
+    await expect(other.start()).rejects.toThrow(/already listening/);
+    await other.stop(); // the failed start's cleanup
+    expect(existsSync(socketPathOf(state))).toBe(true);
+    cmds.set("c1", 7);
+    const c = await connect("c1", store.mint("c1"));
+    expect(await c.request("echo")).toMatchObject({ pr: 7 });
+  });
+});
+
+describe("[selfimprove] connection failures keep their cause", () => {
+  it("a missing socket names ENOENT in the refusal", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ipc-nosock-"));
+    try {
+      await expect(
+        IpcClient.connect({
+          socketPath: join(dir, "absent.sock"),
+          role: "worker",
+          commandId: "c",
+          capability: "x",
+          generation: 1,
+          timeoutMs: 2000,
+        }),
+      ).rejects.toThrow(/ENOENT/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("[selfimprove] frames that share a chunk with hello_ok, and big answers", () => {
@@ -813,6 +908,49 @@ describe("[selfimprove] frames that share a chunk with hello_ok, and big answers
         c.onControl((k, b) => resolve([k, b])),
       );
       expect(await got).toEqual(["abort", { n: 1 }]);
+      c.close();
+    } finally {
+      srv.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  // MUTATION: refuse an unknown `error.code` in wireError (src/ipc/protocol.ts) — this fails
+  it("a refusal with an error code this build does not know is still a refusal, never silence", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ipc-code-"));
+    const sock = join(dir, "s.sock");
+    const srv = net.createServer((s) => {
+      const dec = new LineDecoder();
+      s.on("data", (b) => {
+        for (const line of dec.push(b)) {
+          const m = JSON.parse(line) as { type: string; id?: string };
+          const ok = { v: IPC_VERSION, type: "hello_ok", command_id: "c1", pr: 7, generation: 1 };
+          // A newer daemon's code: the post was refused, for a reason this shim has no name for.
+          const refused = {
+            v: "1.3",
+            type: "response",
+            id: m.id,
+            ok: false,
+            error: { code: "post_superseded", message: "a newer post took its place" },
+          };
+          s.write(`${JSON.stringify(m.type === "hello" ? ok : refused)}\n`);
+        }
+      });
+    });
+    await new Promise<void>((r) => srv.listen(sock, r));
+    try {
+      const c = await IpcClient.connect({
+        socketPath: sock,
+        role: "shim",
+        commandId: "c1",
+        capability: "x",
+        generation: 1,
+        timeoutMs: 1000,
+      });
+      await expect(c.request("post.review", {})).rejects.toMatchObject({
+        code: "internal",
+        message: "post_superseded: a newer post took its place",
+      });
       c.close();
     } finally {
       srv.close();

@@ -270,6 +270,43 @@ describe("App-level bar clicks", () => {
     return undefined;
   };
 
+  // A press is not a click yet: a copy drag can start from it. A button acts
+  // at release, and only when no drag came between. MUTATION: act on the
+  // press, as before — red: the press on [q quit] raises the prompt before the
+  // drag's first motion.
+  it("a copy drag started on a bar button fires nothing; a press released in place does", async () => {
+    const { out, input } = fakeStreams(120, 30);
+    const app = new App(
+      TUI_DEFAULTS,
+      async () => ({ ok: true, stdout: "", stderr: "", code: 0 }),
+      out,
+      input,
+    );
+    const copied: string[] = [];
+    app.clipboard = { write: async (t: string) => (copied.push(t), true) };
+    app.tab = "board";
+    let qy = 0;
+    let qx: number | undefined;
+    for (let y = 30; y > 20 && qx === undefined; y--) {
+      qx = findKey(app, "q", y, 120, 30);
+      qy = y;
+    }
+    expect(qx).toBeDefined();
+    const emit = (s: string) => (input as unknown as EventEmitter).emit("data", Buffer.from(s));
+    const running = app.run();
+    emit(`\x1b[<0;${qx};${qy}M`); // press on [q quit]
+    expect(app.view.confirmQuit).toBeFalsy(); // not a click yet
+    emit(`\x1b[<32;${qx! + 5};${qy}M`); // the drag's first motion
+    emit(`\x1b[<0;${qx! + 5};${qy}m`); // release: a copy, not a click
+    await new Promise((r) => setTimeout(r, 10));
+    expect(app.view.confirmQuit).toBeFalsy();
+    expect(copied).toHaveLength(1);
+    emit(`\x1b[<0;${qx};${qy}M\x1b[<0;${qx};${qy}m`); // pressed and released in place
+    expect(app.view.confirmQuit).toBe(true);
+    emit("y");
+    await running;
+  });
+
   it("a click on the quit slot quits, from a non-board tab", async () => {
     const { out, input } = fakeStreams(120, 30);
     const app = new App(
@@ -282,7 +319,10 @@ describe("App-level bar clicks", () => {
     const qx = findKey(app, "q", 28, 120, 30);
     expect(qx).toBeDefined();
     const running = app.run();
-    (input as unknown as EventEmitter).emit("data", Buffer.from(`\x1b[<0;${qx};28M`));
+    (input as unknown as EventEmitter).emit(
+      "data",
+      Buffer.from(`\x1b[<0;${qx};28M\x1b[<0;${qx};28m`),
+    );
     // The click becomes a real `q`, and `q` asks. The prompt is
     // the proof the click was routed; `y` is what actually leaves.
     expect(app.view.confirmQuit).toBe(true);
@@ -315,11 +355,17 @@ describe("App-level bar clicks", () => {
     const running = app.run();
     app.openMessageBox("pr-5012");
     (input as unknown as EventEmitter).emit("data", Buffer.from("draft"));
-    (input as unknown as EventEmitter).emit("data", Buffer.from(`\x1b[<0;${ex};29M`)); // click [⏎] — must NOT submit
+    (input as unknown as EventEmitter).emit(
+      "data",
+      Buffer.from(`\x1b[<0;${ex};29M\x1b[<0;${ex};29m`),
+    ); // click [⏎] — must NOT submit
     expect(sent).toEqual([]);
     expect(app.view.inputBox).toBeDefined();
     expect(app.view.inputBox!.text).toBe("draft"); // and no key was typed into the box
-    (input as unknown as EventEmitter).emit("data", Buffer.from(`\x1b[<0;${qx};28M`)); // click [q] — must NOT quit or type
+    (input as unknown as EventEmitter).emit(
+      "data",
+      Buffer.from(`\x1b[<0;${qx};28M\x1b[<0;${qx};28m`),
+    ); // click [q] — must NOT quit or type
     expect(app.view.inputBox!.text).toBe("draft");
     (input as unknown as EventEmitter).emit("data", Buffer.from("\x1b")); // esc closes the box
     app.quit();
@@ -340,13 +386,22 @@ describe("App-level bar clicks", () => {
     const navY = (): number => 30 - barHeight(app.tab, 120, app.liveKeys().bar);
     const x1 = findKey(app, "1", navY(), 120, 30);
     const running = app.run();
-    (input as unknown as EventEmitter).emit("data", Buffer.from(`\x1b[<0;${x1};${navY()}M`));
+    (input as unknown as EventEmitter).emit(
+      "data",
+      Buffer.from(`\x1b[<0;${x1};${navY()}M\x1b[<0;${x1};${navY()}m`),
+    );
     expect(app.tab).toBe("board");
     const x7 = findKey(app, "7", navY(), 120, 30);
-    (input as unknown as EventEmitter).emit("data", Buffer.from(`\x1b[<0;${x7};${navY()}M`));
+    (input as unknown as EventEmitter).emit(
+      "data",
+      Buffer.from(`\x1b[<0;${x7};${navY()}M\x1b[<0;${x7};${navY()}m`),
+    );
     expect(app.tab).toBe("feedback");
     const x8 = findKey(app, "8", navY(), 120, 30);
-    (input as unknown as EventEmitter).emit("data", Buffer.from(`\x1b[<0;${x8};${navY()}M`));
+    (input as unknown as EventEmitter).emit(
+      "data",
+      Buffer.from(`\x1b[<0;${x8};${navY()}M\x1b[<0;${x8};${navY()}m`),
+    );
     expect(app.tab).toBe("scan");
     app.quit();
     await running;
@@ -558,7 +613,7 @@ describe("the focused companion column is a TERMINAL, not a text box", () => {
   it("clicking the main TUI releases companion focus without Ctrl-q", async () => {
     const h = harness();
     h.app.sidebar!.focus();
-    h.type("\x1b[<0;10;10M"); // left/main pane, outside the companion column
+    h.type("\x1b[<0;10;10M\x1b[<0;10;10m"); // left/main pane, outside the companion column
     await settle();
     expect(h.app.sidebar!.focused).toBe(false);
     h.app.quit();

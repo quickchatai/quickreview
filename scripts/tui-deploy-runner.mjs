@@ -6,16 +6,27 @@
 import { closeSync, fsyncSync, mkdirSync, openSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { spawn } from "node:child_process";
+import { VERSION_RE } from "./deploy-manifest.mjs";
 
-const [root, logPath, resultPath, version] = process.argv.slice(2);
-if (!root || !logPath || !resultPath || !version) process.exit(2);
+const [root, logPath, resultPath, version, vmHost] = process.argv.slice(2);
+if (!root || !logPath || !resultPath || !version || !vmHost) process.exit(2);
 // The same spelling scripts/deploy.sh accepts for a release: it names an image tag.
-if (!/^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$/.test(version)) process.exit(2);
+if (!VERSION_RE.test(version)) process.exit(2);
+// The VM the deploy tab read and drained; never an ssh option.
+if (!/^(?!-)[\x21-\x7e]+$/.test(vmHost)) process.exit(2);
 mkdirSync(dirname(logPath), { recursive: true });
 const logFd = openSync(logPath, "a", 0o600);
 const child = spawn("bash", [join(root, "scripts", "deploy.sh"), "release", version], {
   cwd: root,
-  env: { ...process.env, ANSIBLE_FORCE_COLOR: "0", PY_COLORS: "0", NO_COLOR: "1" },
+  // QC_VM_HOST names the release's VM to deploy.sh: the one the tab drained,
+  // never its inventory's first host or whatever the shell had set.
+  env: {
+    ...process.env,
+    QC_VM_HOST: vmHost,
+    ANSIBLE_FORCE_COLOR: "0",
+    PY_COLORS: "0",
+    NO_COLOR: "1",
+  },
   stdio: ["ignore", logFd, logFd],
 });
 

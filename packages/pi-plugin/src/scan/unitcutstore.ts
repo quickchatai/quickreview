@@ -97,10 +97,17 @@ export interface CutStatus {
 
 /** Why a stored cut is not one this version can read, or null when it is (or
  * is absent). Structure only — the partition itself is `checkCut`'s. */
-function cutShapeError(cut: unknown): string | null {
+function cutShapeError(cut: unknown, kind: "saved" | "draft"): string | null {
   if (cut === null) return null;
   if (typeof cut !== "object") return "is not an object";
-  const c = cut as { units?: unknown; ignored?: unknown };
+  const c = cut as {
+    units?: unknown;
+    ignored?: unknown;
+    saved_at?: unknown;
+    head?: unknown;
+    updated_at?: unknown;
+    source?: unknown;
+  };
   const strings = (v: unknown): boolean =>
     Array.isArray(v) && v.every((x) => typeof x === "string");
   if (!Array.isArray(c.units)) return "has no `units` array";
@@ -116,6 +123,16 @@ function cutShapeError(cut: unknown): string | null {
     }
   }
   if (!strings(c.ignored)) return "has no `ignored` array of paths";
+  // The metadata the status view renders (`head.slice`, the timestamps) is read
+  // on trust too, so a wrong type is reported here, not thrown there.
+  if (kind === "draft") {
+    if (typeof c.updated_at !== "string") return "has no `updated_at` string";
+    if (typeof c.source !== "string") return "has no `source` string";
+  } else {
+    if (typeof c.saved_at !== "string") return "has no `saved_at` string";
+    if (c.head !== undefined && c.head !== null && typeof c.head !== "string")
+      return "has a `head` that is not a string or null";
+  }
   return null;
 }
 
@@ -198,7 +215,7 @@ export class UnitCutStore {
       // A hand-edited file must be reported, never crash a view: every later
       // reader (assign, splitUnit) takes the shape on trust.
       for (const key of ["saved", "previous", "draft"] as const) {
-        const bad = cutShapeError(file[key]);
+        const bad = cutShapeError(file[key], key === "draft" ? "draft" : "saved");
         if (bad !== null) throw new Error(`\`${key}\` ${bad}`);
       }
       return { file, error: null };
@@ -354,8 +371,10 @@ export class UnitCutStore {
    * Store a proposal as the draft, replacing any earlier draft (never the
    * saved cut). `raw` is the companion's proposal — `{units, ignored?}` — or
    * undefined to take the deterministic candidates as they are (vendored
-   * trees ignored). Refused when it is structurally wrong; save-blocking
-   * conditions are allowed in a draft and reported.
+   * trees ignored). `{ignored}` alone is the candidates' units with those
+   * prefixes ignored besides the vendored trees. Refused when it is
+   * structurally wrong; save-blocking conditions are allowed in a draft and
+   * reported.
    */
   propose(raw?: unknown): { ok: true; draft: CutView } | Refusal {
     const files = this.files();
@@ -367,6 +386,12 @@ export class UnitCutStore {
     if (raw === undefined || raw === null || (typeof raw === "object" && !("units" in raw))) {
       cut = candidateCut(unitCandidates(files), files);
       source = "candidates";
+      if (typeof raw === "object" && raw !== null && "ignored" in raw) {
+        const n = normalizeCut({ units: [], ignored: (raw as { ignored?: unknown }).ignored });
+        if (!n.ok) return n;
+        cut = { ...cut, ignored: [...new Set([...cut.ignored, ...n.cut.ignored])] };
+        source = "companion";
+      }
     } else {
       const n = normalizeCut(raw);
       if (!n.ok) return n;

@@ -158,6 +158,20 @@ describe("the switch", () => {
     }
   });
 
+  // The introductory rates ended on 2026-11-30 (bench/aacr/docs/DIGITALOCEAN.md);
+  // the open-model gate's table prices the same model (models.py says they agree).
+  // MUTATION: restore the introductory input rate of 2 in googleModels — this fails.
+  it("prices Argon at Google's list rates, the same in the open-model gate's table", () => {
+    const argon = googleModels().providers.google.models.find((m) => m.id === "gemini-4-argon")!;
+    expect(argon.cost).toEqual({ input: 4, output: 20, cacheRead: 0.2, cacheWrite: 0 });
+    const table = readFileSync(join(ROOT, "bench", "aacr", "openmodels", "models.py"), "utf8");
+    const row = /"gemini-4-argon":.*"price": \{([^}]*)\}/.exec(table)?.[1] ?? "";
+    const price = Object.fromEntries(
+      [...row.matchAll(/"(\w+)": ([\d.]+)/g)].map((m) => [m[1], Number(m[2])]),
+    );
+    expect(price).toEqual({ input: 4, output: 20, cacheRead: 0.2 });
+  });
+
   it("DigitalOcean admits only the named provider and forwards only its credential", () => {
     expect(benchProvider({})).toBeUndefined();
     expect(() => benchProvider({ QCR_BENCH_PROVIDER: "other" })).toThrow(/digitalocean/);
@@ -433,6 +447,77 @@ describe("dry config check: a pinned config on the key route", () => {
     expect(loginFp).not.toHaveProperty("auth");
     expect(keyedFp.auth).toBe("api-key");
     expect(keyedFp.conversation).toMatch(/^openai\//);
+  });
+
+  it("with no model pin, two logins holding different providers fingerprint apart; a pinned run's is unchanged", () => {
+    const pinned = contextFor(ROOT, "").cfg;
+    const unpinned = { ...pinned, models: { ...pinned.models, model: "" } };
+    const fp = (cfg: typeof pinned, login: string, auth?: string) =>
+      withEnv({ QCR_BENCH_LOGIN: login, QCR_BENCH_AUTH: auth, QCR_BENCH_PROVIDER: undefined }, () =>
+        runFingerprint(cfg, ""),
+      );
+    // MUTATION: return {} from loginFingerprint (src/bench/auth.ts) — this fails
+    expect(fp(unpinned, "openai-codex").login).toBe("openai-codex");
+    expect(fp(unpinned, "openai-codex")).not.toEqual(fp(unpinned, "anthropic"));
+    // a pin is the model whatever the login holds: the published fingerprint stays
+    expect(fp(pinned, "openai-codex")).not.toHaveProperty("login");
+    expect(fp(pinned, "openai-codex")).toEqual(fp(pinned, "anthropic"));
+    // the key route names its own route, never a login
+    expect(fp(unpinned, "openai-codex", "api-key")).not.toHaveProperty("login");
+  });
+
+  it("bench.sh hands the QuickReview arm's init and case containers the login's provider ids, never the login", () => {
+    // The real script against a stub `docker` that logs its argv and answers
+    // the provider read: no container runs.
+    const tmp = mkdtempSync(join(tmpdir(), "bench-login-ids-"));
+    try {
+      const bin = join(tmp, "bin");
+      mkdirSync(bin);
+      const log = join(tmp, "docker.log");
+      writeFileSync(
+        join(bin, "docker"),
+        `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> "${log}"\n` +
+          `[[ "$*" == *"--entrypoint node"* ]] && echo anthropic,openai-codex\nexit 0\n`,
+      );
+      chmodSync(join(bin, "docker"), 0o755);
+      const runOf = (phase: string, run: string, auth?: string): string => {
+        const env: NodeJS.ProcessEnv = {
+          PATH: `${bin}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+          HOME: tmp,
+          QCR_BENCH_RUNS_DIR: join(tmp, "runs"),
+          QCR_BENCH_OPENAI_ENV: join(tmp, "openai.env"),
+        };
+        if (auth !== undefined) env["QCR_BENCH_AUTH"] = auth;
+        if (auth === "api-key") writeFileSync(join(tmp, "openai.env"), "OPENAI_API_KEY=x\n");
+        const r = spawnSync(
+          "bash",
+          [
+            join(ROOT, "bench", "aacr", "bench.sh"),
+            "review",
+            "--phase",
+            phase,
+            "--run",
+            run,
+            "--set",
+            "smoke",
+            "--resume",
+          ],
+          { env, encoding: "utf8" },
+        );
+        expect(r.status, r.stderr).toBe(0);
+        const calls = readFileSync(log, "utf8").trim().split("\n");
+        return calls.filter((l) => l.startsWith("run ")).at(-1)!;
+      };
+      // MUTATION: drop login_env from the init phase in bench.sh — this fails
+      const init = runOf("init", "l-init");
+      expect(init).toContain("-e QCR_BENCH_LOGIN=anthropic,openai-codex");
+      expect(init).not.toContain("pi-agent-src");
+      expect(runOf("case", "l-case")).toContain("-e QCR_BENCH_LOGIN=anthropic,openai-codex");
+      expect(runOf("finish", "l-finish")).not.toContain("QCR_BENCH_LOGIN");
+      expect(runOf("init", "k-init", "api-key")).not.toContain("QCR_BENCH_LOGIN");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 
   it("a keyed resume's init keeps every case the keyed case containers finished; a changed lever drops exactly its own", () => {
@@ -835,6 +920,56 @@ describe("the host side (bench.sh, ext.sh)", () => {
         expect(login).not.toContain("--env-file");
         expect(runOf("login", phase, `l2-${phase}`)).not.toContain("QCR_BENCH_AUTH");
       }
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("judge-report gets the credential ROUTE (and no credential) on the key route, so its default label is judge's", () => {
+    // The real script against a stub `docker` that logs its argv: no container runs.
+    const tmp = mkdtempSync(join(tmpdir(), "bench-apikey-judge-report-"));
+    try {
+      const bin = join(tmp, "bin");
+      mkdirSync(bin);
+      const log = join(tmp, "docker.log");
+      writeFileSync(join(bin, "docker"), `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> "${log}"\n`);
+      chmodSync(join(bin, "docker"), 0o755);
+      const reportCall = (auth: string | undefined, run: string): string => {
+        const env: NodeJS.ProcessEnv = {
+          PATH: `${bin}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+          HOME: tmp,
+          QCR_BENCH_RUNS_DIR: join(tmp, "runs"),
+          // no key file exists: a re-score must not need one
+          QCR_BENCH_OPENAI_ENV: join(tmp, "openai.env"),
+        };
+        if (auth !== undefined) env["QCR_BENCH_AUTH"] = auth;
+        const r = spawnSync(
+          "bash",
+          [
+            join(ROOT, "bench", "aacr", "bench.sh"),
+            "judge-report",
+            "--run",
+            run,
+            "--set",
+            "smoke10",
+          ],
+          { env, encoding: "utf8" },
+        );
+        expect(r.status, r.stderr).toBe(0);
+        return readFileSync(log, "utf8")
+          .trim()
+          .split("\n")
+          .filter((l) => l.startsWith("run "))
+          .at(-1)!;
+      };
+      const keyed = reportCall("api-key", "k-report");
+      expect(keyed).toContain("-e QCR_BENCH_AUTH=api-key");
+      expect(keyed).toContain("--network none");
+      expect(keyed).not.toContain("--env-file");
+      expect(keyed).not.toContain("pi-agent-src");
+      expect(keyed).toContain(" judge-report smoke10 ");
+      expect(reportCall(undefined, "l-report")).not.toContain("QCR_BENCH_AUTH");
+      expect(reportCall("login", "l2-report")).not.toContain("QCR_BENCH_AUTH");
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

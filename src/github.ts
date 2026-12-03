@@ -14,6 +14,7 @@ import {
 import { ThreadResolutionRefusal } from "./thread-resolution-refusal.js";
 import {
   supersededSuites,
+  workflowRunsFromRows,
   type CheckSummary,
   type WorkflowRunSummary,
 } from "@quickchatai/pi-quickreview/src/cigate.js";
@@ -61,6 +62,9 @@ export interface PrRef {
   state: "open" | "closed";
   draft: boolean;
   merged: boolean;
+  /** When GitHub merged it — the single-PR read carries it for a merged PR;
+   * absent otherwise. */
+  merged_at?: string;
   labels: string[];
 }
 
@@ -122,6 +126,31 @@ export interface ReviewCommentFull {
 
 /** A pulls-endpoint PR as a `PrRef`. `merged` is the caller's: the single-PR
  * read carries it, the open-PR list does not. */
+/** Did `removeLabel` find the label already off the PR (GitHub's 404,
+ * "Label does not exist")? Nothing executed and nothing needed to: the label
+ * is gone, which is what removing it asks for. Its one spelling, read by
+ * every caller that tells a consumed trigger from one still on GitHub. */
+export function labelAlreadyAbsent(result: GateResult | undefined): boolean {
+  const response = result?.response;
+  return (
+    result?.executed === false &&
+    typeof response === "object" &&
+    response !== null &&
+    "already_absent" in response
+  );
+}
+
+/** Is `err` GitHub's 404 for exactly this request — not one from minting
+ * the credential it was to be sent with, or from any other call? */
+export function isOwnNotFound(err: unknown, method: string, path: string): boolean {
+  return (
+    err instanceof GitHubRequestError &&
+    err.status === 404 &&
+    err.method === method &&
+    err.path === path
+  );
+}
+
 function toPrRef(pr: any, merged: boolean): PrRef {
   return {
     number: pr.number,
@@ -138,6 +167,16 @@ function toPrRef(pr: any, merged: boolean): PrRef {
   };
 }
 
+/** The line a review comment is shown at: GitHub's `line`, or — once the
+ * comment is outdated and `line` is null — the line it was posted on. One
+ * rule for the REST read and the webhook capture. */
+export function reviewCommentLine(
+  line: number | null | undefined,
+  originalLine: number | null | undefined,
+): number | null {
+  return line ?? originalLine ?? null;
+}
+
 function toReviewCommentFull(c: any): ReviewCommentFull {
   return {
     id: c.id,
@@ -145,7 +184,7 @@ function toReviewCommentFull(c: any): ReviewCommentFull {
     user_type: c.user?.type ?? "User",
     body: c.body ?? "",
     path: c.path ?? "",
-    line: c.line ?? c.original_line ?? null,
+    line: reviewCommentLine(c.line, c.original_line),
     pull_request_review_id: c.pull_request_review_id ?? null,
     in_reply_to_id: c.in_reply_to_id ?? null,
     created_at: c.created_at ?? null,
@@ -287,8 +326,12 @@ export const COMPARE_FILES_CAP = 300;
 /** GitHub serves at most this many pages of 100 from `pulls/<n>/files`. */
 const PR_FILES_MAX_PAGES = 30;
 
-/** A file list that may have been cut short by GitHub's own cap. */
-export type FileList = PrFileEntry[] & { truncated?: boolean };
+/** A file list as GitHub serves it. `truncated`: its own cap cut the list
+ * short, so it is a floor and a file's absence proves nothing. `diverged`: a
+ * compare whose range is not linear (GitHub's `behind` or `diverged`), so the
+ * list is the merge-base diff of the head — whole, but not the change between
+ * the two trees. */
+export type FileList = PrFileEntry[] & { truncated?: boolean; diverged?: boolean };
 
 interface RawPrHistory {
   number?: number;
@@ -895,7 +938,8 @@ export class GitHubAdapter {
 
   async getPr(n: number): Promise<PrRef> {
     const pr = await this.request<any>("GET", `/repos/${this.owner}/${this.repo}/pulls/${n}`);
-    return toPrRef(pr, Boolean(pr.merged));
+    const ref = toPrRef(pr, Boolean(pr.merged));
+    return typeof pr.merged_at === "string" ? { ...ref, merged_at: pr.merged_at } : ref;
   }
 
   /** Authoritative terminality read for operator debt cleanup. A PR-endpoint
@@ -919,13 +963,7 @@ export class GitHubAdapter {
         throw new Error(`malformed PR #${n} head sha`);
       return { kind: pr.state, head_sha: head };
     } catch (error) {
-      if (!(
-        error instanceof GitHubRequestError &&
-        error.method === "GET" &&
-        error.path === path &&
-        error.status === 404
-      ))
-        throw error;
+      if (!isOwnNotFound(error, "GET", path)) throw error;
       const repoPath = `/repos/${this.owner}/${this.repo}`;
       const rawRepo = await this.request<unknown>("GET", repoPath);
       if (typeof rawRepo !== "object" || rawRepo === null || Array.isArray(rawRepo)) {
@@ -1012,8 +1050,10 @@ export class GitHubAdapter {
    * the files on the FIRST page only (later pages page the commits) and caps
    * them at COMPARE_FILES_CAP, so a list that long is flagged `truncated`: the
    * classifier must not read an unseen remainder as "nothing PR-owned".
-   * A behind/diverged comparison is merge-base-relative rather than the two
-   * reviewed trees; it also cannot prove an empty post-approval delta.
+   * A behind/diverged comparison is flagged `diverged`: it is merge-base-relative
+   * rather than the two reviewed trees, so it cannot prove a post-approval
+   * delta (not even an empty one) — yet it is exactly the PR's own diff when
+   * the question is what `<base>...<head>` owns.
    */
   async compareFiles(base: string, head: string): Promise<FileList> {
     const res = await this.request<{ files?: any[]; status?: string }>(
@@ -1022,8 +1062,8 @@ export class GitHubAdapter {
     );
     const files = res.files ?? [];
     const out: FileList = files.map(fileEntry);
-    if (files.length >= COMPARE_FILES_CAP || res.status === "behind" || res.status === "diverged")
-      out.truncated = true;
+    if (files.length >= COMPARE_FILES_CAP) out.truncated = true;
+    if (res.status === "behind" || res.status === "diverged") out.diverged = true;
     return out;
   }
 
@@ -1094,23 +1134,7 @@ export class GitHubAdapter {
     } catch {
       return [];
     }
-    const runs: WorkflowRunSummary[] = [];
-    for (const r of rows) {
-      if (typeof r?.id !== "number" || typeof r.workflow_id !== "number") continue;
-      if (typeof r.created_at !== "string") continue;
-      // A run of another commit is never this head's evidence.
-      if (typeof r.head_sha === "string" && r.head_sha.toLowerCase() !== ref.toLowerCase())
-        continue;
-      runs.push({
-        id: r.id,
-        workflow_id: r.workflow_id,
-        event: typeof r.event === "string" ? r.event : "",
-        check_suite_id: typeof r.check_suite_id === "number" ? r.check_suite_id : null,
-        status: typeof r.status === "string" ? r.status : "",
-        conclusion: typeof r.conclusion === "string" ? r.conclusion : null,
-        created_at: r.created_at,
-      });
-    }
+    const runs = workflowRunsFromRows(rows, ref);
     return runs;
   }
 
@@ -1378,20 +1402,25 @@ export class GitHubAdapter {
     });
   }
 
+  /** An already-absent label answers `labelAlreadyAbsent`: nothing executed,
+   * and the label is off the PR, which is what the caller asked for. */
   async removeLabel(n: number, label: string): Promise<GateResult> {
+    const path = `/repos/${this.owner}/${this.repo}/issues/${n}/labels/${encodeURIComponent(label)}`;
     try {
       return await this.gate.execute({
         kind: "remove_label",
         method: "DELETE",
-        path: `/repos/${this.owner}/${this.repo}/issues/${n}/labels/${encodeURIComponent(label)}`,
+        path,
         note: `remove label "${label}" from #${n}`,
         pr: n,
       });
     } catch (err) {
       // Removing an already-absent label is the outcome we wanted — GitHub's
       // 404 ("Label does not exist") is idempotent success, not an error —
-      // e.g. a label consumed by an earlier failed-dispatch cycle.
-      if (err instanceof GitHubRequestError && err.status === 404)
+      // e.g. a label consumed by an earlier failed-dispatch cycle. Only the
+      // DELETE's own 404 says so: a 404 from getting the credential (an App
+      // whose installation is gone) comes before anything was sent.
+      if (isOwnNotFound(err, "DELETE", path))
         return { executed: false, response: { already_absent: label } };
       throw err;
     }
@@ -1464,6 +1493,9 @@ export class GitHubAdapter {
       purpose?: ReviewPurpose;
       postingRetry?: string;
       approvalCiWithheld?: MutationIntent["approvalCiWithheld"];
+      /** The send window's end (MutationIntent.deadlineMs): past it the
+       * gate sends nothing, however long its own reads took. */
+      deadlineMs?: number;
     },
   ): Promise<GateResult> {
     return this.gate.execute({
@@ -1478,6 +1510,7 @@ export class GitHubAdapter {
       ...(options?.approvalCiWithheld !== undefined
         ? { approvalCiWithheld: options.approvalCiWithheld }
         : {}),
+      ...(options?.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}),
     });
   }
 
@@ -1649,21 +1682,27 @@ export class GitHubAdapter {
   }
 
   /** Recover only an exact daemon marker posted by our configured identity.
-   * Absence is not permission to repeat an uncertain creation. */
+   * Absence is not permission to repeat an uncertain creation. The listing
+   * GitHub is asked for is already narrowed to what can match: the issues
+   * our identity opened (newest first), or the PRs of the exact branch pair,
+   * so the rest of the repository's history never reaches the page bound. */
   async findFiledItem(
     kind: "issue" | "improvement_pr",
     marker: string,
     branch?: { head: string; base: string },
   ): Promise<number | null> {
+    const ours = this.cfg.github.bot_login;
+    // No configured identity: no item can be ours.
+    if (ours === "") return null;
     const path =
       kind === "issue"
-        ? `/repos/${this.owner}/${this.repo}/issues?state=all&per_page=100`
+        ? `/repos/${this.owner}/${this.repo}/issues?state=all&creator=${encodeURIComponent(ours)}&sort=created&direction=desc&per_page=100`
         : `/repos/${this.owner}/${this.repo}/pulls?state=all&per_page=100&head=${encodeURIComponent(`${this.owner}:${branch!.head}`)}&base=${encodeURIComponent(branch!.base)}`;
     const { rows, truncated } = await this.pagedArray<any>(path);
     if (truncated) throw new Error("filing reconciliation exceeded pagination bound");
     const matches = rows.filter(
       (row) =>
-        row.user?.login === this.cfg.github.bot_login &&
+        row.user?.login === ours &&
         typeof row.body === "string" &&
         row.body.split(/\r?\n/).includes(marker) &&
         (kind === "issue"

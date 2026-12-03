@@ -16,16 +16,22 @@
 //
 // When pi exits the round is read as any round is (round.ts settleRound). Pi in
 // interactive mode prints no event stream, so the usage and stage files are
-// rebuilt from the session JSONL it wrote; lens spend comes from the lens ledger.
+// rebuilt from the session JSONL it wrote (its messages, and the lens tool's
+// calls and results as the tool events a json run prints); lens spend comes
+// from the lens ledger and those results, each run counted once.
 //
 // The model still has no GitHub credential and no posting tool: pi gets the round's
-// env, which carries no token, and the extension set below.
-import { spawn } from "node:child_process";
+// env, which carries no token, and the extension set below. pi's credential
+// lookup reads a provider key from pi's env (the install's model env included,
+// src/reviewcli.ts), and the model's bash never does: the debug extension
+// replaces pi's bash with one whose env is the round's allowlist over pi's
+// (DEBUG_BASH_ALLOWLIST), as an engine round's main session has it.
+import { runOnTerminal } from "../terminalchild.js";
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { FINDING_CLUSTERS_ENTRY, extensionFile } from "../coreext.js";
 import { GITHUB_TOKEN_ENVS } from "@quickchatai/pi-quickreview/src/envstrip.js";
-import { piModelFlags } from "../config.js";
+import { piModelFlags, sandboxRoot } from "../config.js";
 import { piCliPath } from "../picli.js";
 import {
   DEBUG_STATUS_FILE,
@@ -66,10 +72,18 @@ export const DEBUG_ROUND_EXTENSIONS = [
  * since a login made there would be thrown away with the copy. */
 export const DEBUG_LOGIN_OPEN = { QCR_LOGIN_OPEN: "none" } as const;
 
+/** What the debug extension reads to give the model's bash the round's allowlist
+ * of pi's env, never the whole of it (extensions/debug-round.ts
+ * DEBUG_BASH_ALLOWLIST_ENV): the model env pi is started on is for its
+ * credential lookup alone. */
+export const DEBUG_BASH_ALLOWLIST = { QCR_DEBUG_BASH_ALLOWLIST: "1" } as const;
+
 /** pi's first message: the extension command that starts the round. */
 export const DEBUG_START_MESSAGE = "/qcr-round";
 
-/** pi's argv for a debug round. Pure. */
+/** pi's argv for a debug round. Pure. `root` is the app's root, where its env
+ * shims are (`sandboxRoot`): never the round's data root, which in an npm
+ * install is the core package's `assets/` and holds no shim. */
 export function debugArgv(o: {
   root: string;
   model: string;
@@ -97,9 +111,10 @@ export function debugArgv(o: {
   ];
 }
 
-/** The env a debug round's pi is started with: the person's terminal env without
- * any GitHub token, then the round's env, then the names the debug extension and
- * the login route read. */
+/** The env a debug round's pi is started with: `base` (the terminal's env, under
+ * the install's model env when the review hands it) without any GitHub token,
+ * then the round's env, then the names the debug extension and the login route
+ * read. The model's bash gets the round's allowlist of it (DEBUG_BASH_ALLOWLIST). */
 export function debugEnv(
   base: Readonly<Record<string, string | undefined>>,
   prep: Pick<PreparedRound, "env">,
@@ -113,12 +128,16 @@ export function debugEnv(
     QCR_DEBUG_ORDER_FILE: files.order,
     QCR_DEBUG_TASKS_DIR: files.tasksDir,
     ...DEBUG_LOGIN_OPEN,
+    ...DEBUG_BASH_ALLOWLIST,
   };
 }
 
 /** The event stream a `pi --mode json` run would have written, rebuilt from the
- * session JSONL: its header, then a `message_end` per message. That is what
- * usage, stages and the price are read from. */
+ * session JSONL: its header, then a `message_end` per message, with a
+ * `tool_execution_start` after each tool call of an assistant message and a
+ * `tool_execution_end` before each tool result, in the order a json run prints
+ * them. That is what usage, stages and the price are read from: a lens tool's
+ * result carries its children, and their usage, in its details. */
 export function eventsFromSession(file: string): string[] {
   const out: string[] = [];
   for (const line of readFileSync(file, "utf8").split("\n")) {
@@ -130,10 +149,41 @@ export function eventsFromSession(file: string): string[] {
       continue;
     }
     if (entry.type === "session") out.push(line);
-    else if (entry.type === "message" && entry.message !== undefined)
+    else if (entry.type === "message" && entry.message !== undefined) {
+      const m = record(entry.message);
+      if (m?.["role"] === "toolResult")
+        out.push(
+          JSON.stringify({
+            type: "tool_execution_end",
+            toolCallId: m["toolCallId"],
+            toolName: m["toolName"],
+            result: { content: m["content"], details: m["details"] },
+            isError: m["isError"] === true,
+          }),
+        );
       out.push(JSON.stringify({ type: "message_end", message: entry.message }));
+      if (m?.["role"] === "assistant" && Array.isArray(m["content"]))
+        for (const c of m["content"] as unknown[]) {
+          const call = record(c);
+          if (call?.["type"] === "toolCall")
+            out.push(
+              JSON.stringify({
+                type: "tool_execution_start",
+                toolCallId: call["id"],
+                toolName: call["name"],
+                args: call["arguments"],
+              }),
+            );
+        }
+    }
   }
   return out;
+}
+
+function record(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
 }
 
 export interface DebugRoundDeps {
@@ -152,34 +202,10 @@ export interface DebugRoundDeps {
   }) => Promise<number>;
 }
 
-function onTerminal(cmd: {
-  bin: string;
-  args: string[];
-  cwd: string;
-  env: NodeJS.ProcessEnv;
-}): Promise<number> {
-  return new Promise((resolve) => {
-    const child = spawn(cmd.bin, cmd.args, { cwd: cmd.cwd, env: cmd.env, stdio: "inherit" });
-    // The terminal's ^C reaches pi and this process alike; pi decides what it means.
-    const ignore = (): void => {};
-    process.on("SIGINT", ignore);
-    process.on("SIGTERM", ignore);
-    const done = (code: number): void => {
-      process.off("SIGINT", ignore);
-      process.off("SIGTERM", ignore);
-      resolve(code);
-    };
-    child.on("error", (e) => {
-      console.error(`could not start ${cmd.bin}: ${e.message}`);
-      done(1);
-    });
-    child.on("close", (code) => done(code ?? 1));
-  });
-}
-
 /** Run one review round inside interactive pi. Resolves when pi exits, with the
  * round read from what it left in `outDir`. A round the person left early has no
- * outcome (`error` says what was missing); it is not a failure of the route. */
+ * outcome (`error` says what was missing, whatever else it had written); it is
+ * not a failure of the route. */
 export async function runDebugRound(i: RoundSpec, deps: DebugRoundDeps = {}): Promise<RoundResult> {
   const log = i.log ?? (() => {});
   const label = i.label ?? `${i.target.repo}#${i.target.number}`;
@@ -203,7 +229,9 @@ export async function runDebugRound(i: RoundSpec, deps: DebugRoundDeps = {}): Pr
       tasksDir: join(i.outDir, "tasks"),
     });
     const args = debugArgv({
-      root: i.root,
+      // The env shims are the app's: in an npm install `i.root` is the core
+      // package's data, which has none.
+      root: sandboxRoot(),
       // The config's pin, or "" for none: the login route inside pi keeps the
       // session on a model the run's login can use.
       model: i.cfg.models.model,
@@ -219,7 +247,7 @@ export async function runDebugRound(i: RoundSpec, deps: DebugRoundDeps = {}): Pr
     // That pi reads the run's agent dir (its login copy, models, lens agents),
     // which the run uid made private.
     if (launch.isolated) shareWithToolGroup(i.agentDir);
-    const code = await (deps.run ?? onTerminal)({
+    const code = await (deps.run ?? runOnTerminal)({
       bin: launch.bin,
       args: launch.argv,
       cwd: i.cwd ?? i.root,
@@ -242,7 +270,12 @@ export async function runDebugRound(i: RoundSpec, deps: DebugRoundDeps = {}): Pr
       review: null,
     };
     if (kept === null) result.error = "pi ended before the round's session wrote anything";
-    return settleRound(i, prep, result, piRun, 0);
+    const settled = settleRound(i, prep, result, piRun, 0);
+    // The outcome is the file a round writes last: a round without it was
+    // left before it finished, so nothing it wrote moves the review's state.
+    if (settled.outcome === undefined && settled.error === undefined)
+      settled.error = "pi ended before the round wrote its outcome";
+    return settled;
   } finally {
     if (prep.ownTmp) rmSync(prep.tmpDir, { recursive: true, force: true });
   }

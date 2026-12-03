@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   localWallClockToInstant,
   nextEodFire,
+  previousEodFire,
+  renderDigestDeliverySection,
   renderEodPrompt,
   startEodTimer,
   zoneDateString,
@@ -390,5 +392,136 @@ describe("startEodTimer", () => {
     expect(injected).toEqual(["sweep 2026-08-13"]);
     expect(missing).toEqual(["2026-08-13: no answer within 20 ms"]);
     timer.stop();
+  });
+});
+
+describe("a restart spanning the EOD hour", () => {
+  /** A timer booted at `bootAt` over a store whose newest owed day is
+   * `lastOwed`; the poll fires owed days. */
+  function boot(bootAt: string, lastOwed: string | null) {
+    const clock = new Date(bootAt);
+    const timers: Array<{ cb: () => void; ms: number }> = [];
+    const injected: string[] = [];
+    const missed: string[] = [];
+    let saved: string[] = [];
+    const timer = startEodTimer({
+      timeHHMM: "18:00",
+      timeZone: TZ,
+      now: () => clock,
+      readPrompt: () => "sweep {{date}}",
+      writeInbox: async (_m, date) => {
+        injected.push(date);
+      },
+      setTimer: (cb, ms) => {
+        timers.push({ cb, ms });
+        return timers.length - 1;
+      },
+      clearTimer: () => {},
+      deferPollMs: 1000,
+      deferred: {
+        load: () => [],
+        save: (dates) => {
+          saved = dates;
+        },
+        lastOwed: () => lastOwed,
+      },
+      onMissed: (d) => missed.push(d),
+    });
+    return { timer, timers, injected, missed, saved: () => saved };
+  }
+
+  // MUTATION: drop `catchUp()` from startEodTimer — the old daemon stopped at
+  // 17:55, the new one boots at 18:05, and nextEodFire arms tomorrow: today's
+  // sweep is owed by nobody and never fires.
+  it("owes the day whose hour no daemon was running for, and fires it", async () => {
+    // Warsaw 18:05 on 08-13 (16:05Z); the last day any timer owed is 08-12.
+    const t = boot("2026-08-13T16:05:00Z", "2026-08-12");
+    expect(t.missed).toEqual(["2026-08-13"]);
+    expect(t.saved()).toEqual(["2026-08-13"]);
+    expect(t.timer.nextFire().toISOString()).toBe("2026-08-14T16:00:00.000Z");
+    // The poll fires it like a deferred day.
+    t.timers.find((x) => x.ms === 1000)!.cb();
+    await waitFor(() => t.injected.length === 1, "the owed day's sweep");
+    expect(t.injected).toEqual(["2026-08-13"]);
+    t.timer.stop();
+  });
+
+  it("a boot after midnight still owes yesterday's missed hour", () => {
+    // Warsaw 00:30 on 08-14 (22:30Z on 08-13): the last passed hour is 08-13's.
+    const t = boot("2026-08-13T22:30:00Z", "2026-08-12");
+    expect(t.missed).toEqual(["2026-08-13"]);
+    t.timer.stop();
+  });
+
+  it("owes nothing when a timer was there for the hour, before it, or never ran at all", () => {
+    for (const [at, last] of [
+      ["2026-08-13T16:05:00Z", "2026-08-13"], // reached today's hour already
+      ["2026-08-13T15:55:00Z", "2026-08-12"], // today's hour has not come yet
+      ["2026-08-13T16:05:00Z", null], // no day was ever owed: nothing to judge a miss by
+    ] as const) {
+      const t = boot(at, last);
+      expect(t.missed, `${at} / ${last}`).toEqual([]);
+      expect(t.saved(), `${at} / ${last}`).toEqual([]);
+      t.timer.stop();
+    }
+  });
+
+  it("previousEodFire is the last hour that has come, across midnight and DST", () => {
+    expect(previousEodFire(new Date("2026-08-13T16:00:00Z"), "18:00", TZ).toISOString()).toBe(
+      "2026-08-13T16:00:00.000Z",
+    );
+    expect(previousEodFire(new Date("2026-08-13T15:59:59Z"), "18:00", TZ).toISOString()).toBe(
+      "2026-08-12T16:00:00.000Z",
+    );
+    // The fall-back day: 18:00 CET is 17:00Z.
+    expect(previousEodFire(new Date("2026-10-26T08:00:00Z"), "18:00", TZ).toISOString()).toBe(
+      "2026-10-25T17:00:00.000Z",
+    );
+  });
+});
+
+describe("the sweep says where its digest goes", () => {
+  async function fireWith(digestDelivery?: (date: string) => string): Promise<string> {
+    let clock = new Date("2026-10-07T15:00:00Z");
+    const timers: Array<() => void> = [];
+    const injected: string[] = [];
+    const timer = startEodTimer({
+      timeHHMM: "18:00",
+      timeZone: TZ,
+      now: () => clock,
+      readPrompt: () => "Write `digest/{{date}}.md`.",
+      writeInbox: async (m) => {
+        injected.push(m);
+      },
+      setTimer: (cb) => {
+        timers.push(cb);
+        return timers.length - 1;
+      },
+      clearTimer: () => {},
+      ...(digestDelivery ? { digestDelivery } : {}),
+    });
+    clock = new Date("2026-10-07T16:00:00Z");
+    timers[0]!();
+    await waitFor(() => injected.length === 1, "the sweep");
+    timer.stop();
+    return injected[0]!;
+  }
+
+  // MUTATION: drop `delivery` from the renderEodPrompt call in fire — the
+  // companion follows the seed's bare `digest/` path into its own checkout,
+  // and the dashboard never sees the digest.
+  it("renders the delivery section after the seed, naming the eod-digest command", async () => {
+    const out = await fireWith(renderDigestDeliverySection);
+    expect(out.startsWith("Write `digest/2026-10-07.md`.\n")).toBe(true);
+    const section = out.split("\n## Delivering the digest\n\n")[1] ?? "";
+    expect(section).toContain("`digest/2026-10-07.md`");
+    expect(section).toContain('"command":"eod-digest","day":"2026-10-07"');
+  });
+
+  it("a section that throws costs the section, never the sweep", async () => {
+    const out = await fireWith(() => {
+      throw new Error("boom");
+    });
+    expect(out).toBe("Write `digest/2026-10-07.md`.");
   });
 });

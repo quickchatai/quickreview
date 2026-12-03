@@ -16,7 +16,7 @@ import { OV_REVIEWER_USER } from "../memory/ovsession.js";
 import type { MemoryStore } from "../memory/store.js";
 import { OpenVikingClient } from "../openviking/client.js";
 import { openVikingStore } from "../openviking/store.js";
-import { EXPIRES_VAR, TOKEN_VAR } from "../tui/ghread.js";
+import { parseTokenEnv } from "../tui/ghread.js";
 import type { GitHubReader, TrackerSink } from "./engine.js";
 
 // The checkout and home filesystems are the scan's own (scanfs.ts).
@@ -45,11 +45,15 @@ export function tokenFileGitHubReader(opts: {
   const apiRoot = opts.apiRoot ?? "https://api.github.com";
   return {
     get: async (path) => {
+      // A dot SEGMENT is what a URL resolves away, so only a whole `.` or
+      // `..` segment is refused — a repo name may hold `..` inside it — and
+      // an encoded dot or separator, which could spell one past this check.
+      const segments = path.split("?")[0]!.split("/");
       if (
         !/^\/[A-Za-z0-9_./?&=%,:+-]*$/.test(path) ||
         path.startsWith("//") ||
-        path.includes("..") ||
-        /%2e/i.test(path)
+        segments.some((s) => s === "." || s === "..") ||
+        /%2e|%2f|%5c/i.test(path)
       ) {
         return { ok: false, reason: `not an API path: ${JSON.stringify(path)}` };
       }
@@ -61,17 +65,24 @@ export function tokenFileGitHubReader(opts: {
       let text: string;
       try {
         text = readFileSync(opts.envFile, "utf8");
-      } catch {
+      } catch (err) {
+        // Only an absent file is "the TUI is closed"; a permission or
+        // directory error says what it is, so the operator fixes the right thing.
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === "ENOENT" || code === "ENOTDIR")
+          return {
+            ok: false,
+            reason:
+              "the read-only GitHub token file is missing — the TUI is closed or has no App credential",
+          };
         return {
           ok: false,
-          reason:
-            "the read-only GitHub token file is missing — the TUI is closed or has no App credential",
+          reason: `the read-only GitHub token file cannot be read (${code ?? String(err)})`,
         };
       }
-      const token = new RegExp(`^${TOKEN_VAR}=(\\S+)$`, "m").exec(text)?.[1];
-      const expires = Date.parse(new RegExp(`^${EXPIRES_VAR}=(\\S+)$`, "m").exec(text)?.[1] ?? "");
+      const { token, expiresAt: expires } = parseTokenEnv(text);
       if (!token) return { ok: false, reason: "the read-only GitHub token file holds no token" };
-      if (!Number.isFinite(expires) || expires <= opts.clock().getTime()) {
+      if (expires === undefined || expires <= opts.clock().getTime()) {
         return {
           ok: false,
           reason: "the read-only GitHub token has expired — the TUI re-mints it while it runs",

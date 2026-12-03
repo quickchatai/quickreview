@@ -83,6 +83,11 @@ const MONTH_YEAR_DATE = /\b\d{2}-(?:19|20)\d{2}\b/g;
 // A size: a parameter count or a window (`20b`, `32k`, `1m`, `1t`, `a12b`).
 // It is tested before VERSION because a short one has a version's shape.
 const SIZE = /^[a-z]?\d+(?:\.\d+)?[bkmt]$/;
+// A weight precision: `bf16`, `fp8`, `int4`, `nvfp4`, `mxfp4`. Tested
+// before VERSION too: letters glued to a number are a version's shape, and
+// an id whose name carries no version (`command-a-plus-05-2026-bf16`) would
+// otherwise read its precision as one.
+const PRECISION = /^(?:bf|fp|int|nvfp|mxfp)\d+$/;
 // A version: one or two digits with no leading zero, an optional `.n`,
 // letters glued in front and at most one behind (`6.1`, `4o`, `o3`, `k2.6`,
 // `v4`, `name3.7`). The whole token has to fit, which is what keeps out a
@@ -105,7 +110,7 @@ export function versionOf(id: string): ModelVersion | null {
     .replace(MONTH_YEAR_DATE, " ");
   const tokens = name.split(/[-_ ]+/).filter((t) => t !== "");
   for (const [i, token] of tokens.entries()) {
-    if (SIZE.test(token)) continue;
+    if (SIZE.test(token) || PRECISION.test(token)) continue;
     const m = VERSION.exec(token);
     if (m === null) continue;
     const major = Number(m[1]);

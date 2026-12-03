@@ -93,8 +93,12 @@ extension (`extensions/onboarding.ts`) whose `--tools` allowlist names
 `finish_and_exit`. The model talks; the tools act. Nothing in the belt runs a
 free-form shell command.
 
-On exit, `runOnboard` reads the checklist: complete ⇒ it execs `qcr tui`;
-otherwise it prints how to resume.
+A green `finish_and_exit` shuts the session down and nothing opens the TUI
+after it: its result tells the operator to run `qcr tui`, and says whether a
+review from the board posts, read from `dry_run` in the config as it is then.
+The `onboard_go_live` tool asks the owner directly, in a dialog, to type
+`GO LIVE` before a decision to go live runs; the step gets what they typed as
+its confirmation, never the model's own `confirm`.
 
 ### The engine and its resumability contract
 
@@ -201,6 +205,77 @@ key name and a value spelling at once.
   verification step can *redeliver the App's own webhook ping*; neither is a
   `MutationKind`, and no wizard path posts a review, applies a label to a PR, or
   pushes a branch.
+
+## State layout
+
+The daemon's state (`state.db`, `status.json`, `dryrun/`, the posting
+receipts, the round files its sessions write) lives in one directory, which
+every reader of it opens (`operatorStateDir`, `src/homes.ts`): `<root>/state`
+in a checkout and the release image; for an app installed by a package
+manager, its daemon home (`daemonHome`,
+`$XDG_STATE_HOME/qcr-operator/<install>/daemon/`), never inside the package,
+which an update replaces. The daemon home is not the state home
+(`$XDG_STATE_HOME/qcr/<install>/`), nor inside it: the companion and the scan
+sandbox mount the state home read-write, and their models' tools reach what
+they mount, so it would hand them the sessions' pi home, which holds the
+reviewer's model login, and let them write the daemon's database. It sits in
+the operator state home, the sibling tree that no container mounts whole (a
+container is given named dirs of it: the companion's token and config
+mirror, the scan's config mirror, the host wrapper's companion channels, none
+of which holds the daemon home). `tests/fences-daemon-home.test.ts` holds
+that against the real mount plans of the scan sandbox and the companion. Not
+under the data home either: that is one per user, and its `evidence/` is the
+companion's default evidence mount.
+
+A daemon started from such an install links `<root>/state` to its daemon home
+at boot (`placeDaemonState`), because its sessions write `state/…` relative to
+the app root. It refuses to start, in one line, when `<root>/state` is
+already a directory or a link elsewhere, or the package directory cannot be
+written. It refuses the same way while the state home still holds files of
+the daemon's (`state.db` with its `-wal` and `-shm`, `status.json`,
+`dryrun/`, `verdict/`, `archive/`, `wt/`, `daemon-commands/`, `pihome/`,
+`clones/`), or a package link into it. Two earlier builds left them there:
+the releases 1.1.0 to 1.7.1, whose operator verbs opened their `state.db` and
+`dryrun/` in the state home (so every such install that ran one meets this on
+its first boot, though no daemon ran there), and a later build whose daemon
+kept its state there. The line is true of both and says exactly what to do:
+each path in the daemon home that a move would land on, to set aside first
+(a verb of this build opens the daemon home's `state.db` before the daemon
+starts), each move from its path in the state home to its path in the daemon
+home, and each link to remove. Nothing is moved for the operator. The state
+home's own dirs (the companion's `commands/`, the
+scan's) are not among them, nor `digest/`, which the companion's end-of-day
+sweep writes there too, nor that build's wake drop-boxes, which only the
+daemon reads, in its own home now. `qcr install where` names the state
+database.
+
+The daemon's other runtime dirs follow the same rule (`operatorDir`): the
+verdict drop-box `verdict/`, the end-of-day digests `digest/`, the closed-PR
+archive `archive/`, the PR worktrees `wt/`, the command channel `commands/`,
+the wake drop-boxes `inject/` and the sessions' pi home `pihome/` are
+`<root>/<name>` in a checkout and the image, and `<name>` in the daemon home
+for a package-manager install, but for the command channel, which is
+`daemon-commands/` there: the daemon home is also the daemon's state dir,
+whose own `commands/` holds the answer worker's results
+(`state/commands/<id>/`). The first five are addressed as `<root>/<name>` by
+the sessions or the daemon's modules, so the daemon links each to its dir at
+boot, as it links `state/`, and refuses to start the same way when one is
+already a directory inside the package. The wake drop-boxes and the pi home
+get no link: the modules that build a drop-box (a session's, the companion
+inbox) open it by the rule, and a session's HOME is the pi home's full path.
+The operator verbs that read them (`qcr archive`, `qcr checklist`,
+`qcr compare`, `qcr drain --local`) open them by the rule too, link or no
+link. So do the TUI's own state files (`tuiStatePaths`, src/tui/index.ts):
+only the TUI reads them, on the host.
+
+The base clone of the reviewed repository is `<root>/<clone>` in a checkout
+and the image, and `clones/<clone>` in the daemon home for a package-manager
+install (`baseCloneDir`): in a directory of its own there, because it is
+named after the repository, and a repository named like one of the daemon
+home's dirs must not take it. No session addresses it by a relative path (a
+worktree's `.git` names it in full), so it gets no link; the round-integrity
+check watches its git config, and the pi home's `.gitconfig`, where the
+sessions use them (docs/exec-boundary.md, layer 4).
 
 ## Secrets layout
 

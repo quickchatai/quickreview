@@ -129,9 +129,21 @@ teardown_containers() {
   docker rm -f "$DAEMON" "$DAEMON-prev" "$MEMORY" "$MEMORY-prev" "$STUB" "$SCRATCH_MEM" >/dev/null 2>&1
   docker network rm "$NET" >/dev/null 2>&1
 }
+# The rehearsal's container names are the run spec's, the names a live deployment on this docker host
+# also uses. A name already taken is not the rehearsal's to remove: refuse before anything is created,
+# and let the EXIT cleanup remove only what this run created (OWNED).
+OWNED=0
+# refuse_taken_names <container>...: refuses when any of them, or the network, exists
+refuse_taken_names() {
+  local n taken=""
+  for n in "$@"; do docker inspect "$n" >/dev/null 2>&1 && taken="$taken $n"; done
+  docker network inspect "$NET" >/dev/null 2>&1 && taken="$taken network:$NET"
+  [[ -z "$taken" ]] || die "already present on this docker host:$taken. Not removing them (they may be a live deployment); if they are leftovers of a --keep run, remove them yourself and run again"
+}
 cleanup() {
   local rc=$?
   if [[ "$KEEP" == 1 ]]; then log "kept: work $WORK (registry $REG, containers, sshd)"; return; fi
+  [[ "$OWNED" == 1 ]] || return $rc
   [[ -z "$SSHD_PID" ]] || kill "$SSHD_PID" 2>/dev/null
   teardown_containers
   docker rm -f "$REG" >/dev/null 2>&1
@@ -144,6 +156,7 @@ for t in docker sqlite3 openssl python3 node rsync flock ssh ssh-keygen /usr/bin
   command -v "$t" >/dev/null || die "needs $t"
 done
 docker info >/dev/null 2>&1 || die "docker is not reachable"
+refuse_taken_names "$DAEMON" "$DAEMON-prev" "$MEMORY" "$MEMORY-prev" "$STUB" "$SCRATCH_MEM"; OWNED=1
 [[ -d "$LEGACY_CACHE/dist/src" ]] || "$WRH/legacy-db.sh" "$WORK/.legacy-probe.db" >/dev/null 2>&1
 [[ -d "$LEGACY_CACHE/dist/src" ]] || die "the legacy build ($LEGACY_COMMIT) is not built: run scripts/worker-rehearsal/legacy-db.sh once"
 [[ -z "$(git -C "$ROOT" status --porcelain)" ]] || die "deploy.sh refuses a dirty tree: commit first ($(git -C "$ROOT" status --porcelain | head -3 | tr '\n' ' '))"
@@ -947,7 +960,9 @@ fi
 cp "$LOGS/stub.jsonl" "$WORK/stub.jsonl" 2>/dev/null
 docker logs "$DAEMON" >"$LOGS/daemon.log" 2>&1
 fact ssh_commands "$(wc -l <"$VM/ssh-commands.log") commands crossed the throwaway sshd"
-node "$RH/report.mjs" "$RESULTS" "$FACTS" "$OUT" "$HEAD_FULL" "$RH/findings.md" || log "the report failed"
+REPORT_OK=1
+node "$RH/report.mjs" "$RESULTS" "$FACTS" "$OUT" "$HEAD_FULL" "$RH/findings.md" || { log "the report failed"; REPORT_OK=0; }
 FAILS="$(grep -c -P '\tfail\t' "$RESULTS")"; PASSES="$(grep -c -P '\tpass\t' "$RESULTS")"
 log "done: $PASSES passed, $FAILS failed; report $OUT"
-[[ "$FAILS" == 0 ]]
+# A run whose report was not written is not a pass: the report is what the run is for.
+[[ "$FAILS" == 0 && "$REPORT_OK" == 1 ]]

@@ -19,9 +19,10 @@ import {
   type OnboardAdapters,
   type ProcessResult,
 } from "../src/onboard/engine.js";
-import { healthUrl } from "../src/onboard/steps/compose.js";
+import { healthUrl, restartDaemon, type StreamRunner } from "../src/onboard/steps/compose.js";
 import { SECRET_FILES } from "../src/onboard/steps/githubapp.js";
-import { INGRESS_CHOICE_KEY, setTomlKey } from "../src/onboard/steps/ingress.js";
+import { CHOICE_KEYS } from "../src/onboard/choices.js";
+import { INGRESS_CHOICE_KEY, readEnvKey, setTomlKey } from "../src/onboard/steps/ingress.js";
 import {
   VERIFY_STACK_STEP_ID,
   deliverySucceeded,
@@ -34,6 +35,8 @@ const exampleConfig = readFileSync(join(repoRoot, "config.example.toml"), "utf8"
 const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const PEM = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
 const API = "https://api.test";
+/** A status.json the board reads: its time and its PR list. */
+const STATUS_JSON = JSON.stringify({ written_at: "2026-08-30T12:00:00Z", prs: [] });
 
 let root: string;
 let secretsDir: string;
@@ -98,6 +101,8 @@ function harness(
     services?: Array<{ Service: string; State: string }>;
     health?: { status: number; body: string } | "refused";
     hookConfigStatus?: number;
+    /** The URL GitHub says it delivers this App's webhooks to. */
+    hookUrl?: string;
     deliveries?: Delivery[] | "error";
     /** The delivery log as GitHub pages it: page N+1 is linked from page N. */
     pages?: Delivery[][];
@@ -142,7 +147,9 @@ function harness(
       const status = o.hookConfigStatus ?? 200;
       return new Response(
         JSON.stringify(
-          status === 200 ? { url: "https://abc.trycloudflare.com/webhook" } : { message: "bad" },
+          status === 200
+            ? { url: o.hookUrl ?? "https://abc.trycloudflare.com/webhook" }
+            : { message: "bad" },
         ),
         { status },
       );
@@ -209,7 +216,7 @@ function harness(
     tuiRoute: {
       runner: () => async (host, argv) => {
         tuiReads.push({ host, argv });
-        return { code: 0, ...(o.tuiStatus ?? { ok: true, stdout: '{"prs":[]}', stderr: "" }) };
+        return { code: 0, ...(o.tuiStatus ?? { ok: true, stdout: STATUS_JSON, stderr: "" }) };
       },
       facts: { dockerSocketAccess: true },
       sleep: async () => undefined,
@@ -267,6 +274,26 @@ describe("the TUI's own route", () => {
     expect(h.tuiReads.length).toBe(4);
     expect(result.checks.some((c) => c.name === "ping-delivery")).toBe(true);
   });
+
+  // MUTATION: accept any JSON object in tuiRouteCheck
+  // (src/onboard/steps/tuiroute.ts) instead of parseSnapshot — this fails:
+  // the board would open on "unreachable" while this check says it reads.
+  it("is red on a status.json object the board reads as unreachable (no written_at)", async () => {
+    seedChoices({ [INGRESS_CHOICE_KEY]: "quick", topology: "local" });
+    const h = harness({
+      services: [
+        { Service: "daemon", State: "running" },
+        { Service: "memory", State: "running" },
+        { Service: "tunnel-quick", State: "running" },
+      ],
+      tuiStatus: { ok: true, stdout: '{"prs":[]}', stderr: "" },
+    });
+    const result = await h.engine.runStep(VERIFY_STACK_STEP_ID);
+    const check = result.checks.find((c) => c.name === "tui-route")!;
+    expect(check.ok).toBe(false);
+    expect(check.detail).toMatch(/not a status snapshot the board can read/);
+    expect(h.tuiReads.length).toBe(4);
+  });
 });
 
 describe("parsing GitHub's delivery log", () => {
@@ -284,6 +311,90 @@ describe("parsing GitHub's delivery log", () => {
     expect(healthUrl(root)).toBe("http://127.0.0.1:8787/health");
     writeFileSync(join(root, ".env"), "QCR_WEBHOOK_PORT=9191\n");
     expect(healthUrl(root)).toBe("http://127.0.0.1:9191/health");
+  });
+
+  it("reads the port as Docker Compose does: an inline comment and quotes are not the value", () => {
+    for (const [line, port] of [
+      ["QCR_WEBHOOK_PORT=9191 # published for the tunnel", 9191],
+      ['QCR_WEBHOOK_PORT="9292"', 9292],
+      ["QCR_WEBHOOK_PORT='9393'  # quoted", 9393],
+    ] as const) {
+      writeFileSync(join(root, ".env"), `${line}\n`);
+      expect(healthUrl(root), line).toBe(`http://127.0.0.1:${port}/health`);
+    }
+    // A # with no space before it is part of an unquoted value.
+    expect(readEnvKey("QCR_NGROK_DOMAIN=a#b\n", "QCR_NGROK_DOMAIN")).toBe("a#b");
+  });
+});
+
+describe("the compose restart delivers the config the daemon mounts", () => {
+  function recordingStream(): { stream: StreamRunner; runs: string[][] } {
+    const runs: string[][] = [];
+    return {
+      runs,
+      stream: {
+        run: async (cmd, args) => {
+          runs.push([cmd, ...args]);
+          return { code: 0, stdout: "", stderr: "" };
+        },
+      },
+    };
+  }
+
+  it("recreates the daemon, so it mounts the config home .env names now", async () => {
+    const home = join(root, "home");
+    writeFileSync(join(root, ".env"), `QCR_CONFIG_HOME=${home}\nQCR_CONFIG_NAME=config.toml\n`);
+    const { stream, runs } = recordingStream();
+    const check = await restartDaemon(stream, root, () => {}, true, join(home, "config.toml"));
+    expect(check.ok).toBe(true);
+    expect(runs).toEqual([
+      [
+        "docker",
+        "compose",
+        "--project-directory",
+        root,
+        "up",
+        "-d",
+        "--no-deps",
+        "--force-recreate",
+        "daemon",
+      ],
+    ]);
+  });
+
+  it("is red, and restarts nothing, when .env mounts another config than the one written", async () => {
+    writeFileSync(
+      join(root, ".env"),
+      `QCR_CONFIG_HOME=${join(root, "old-home")}\nQCR_CONFIG_NAME=config.toml\n`,
+    );
+    for (const running of [true, false]) {
+      const { stream, runs } = recordingStream();
+      const check = await restartDaemon(
+        stream,
+        root,
+        () => {},
+        running,
+        join(root, "new-home", "config.toml"),
+      );
+      expect(check.ok).toBe(false);
+      expect(check.detail).toContain(join(root, "old-home"));
+      expect(check.detail).toMatch(/bringup/);
+      expect(runs).toEqual([]);
+    }
+    // Another file name in the same directory is another config too.
+    writeFileSync(
+      join(root, ".env"),
+      `QCR_CONFIG_HOME=${join(root, "home")}\nQCR_CONFIG_NAME=old.toml\n`,
+    );
+    const { stream } = recordingStream();
+    const named = await restartDaemon(
+      stream,
+      root,
+      () => {},
+      true,
+      join(root, "home", "config.toml"),
+    );
+    expect(named.ok).toBe(false);
   });
 });
 
@@ -303,6 +414,46 @@ describe("all three layers green", () => {
     expect(result.checks.find((c) => c.name === "webhook-url")?.detail).toContain(
       "new.example.test",
     );
+  });
+
+  // MUTATION: check the fixed endpoint for "named" alone in pingLayer
+  // (src/onboard/steps/verifyup.ts) — this fails: a ping accepted at the old
+  // URL certifies the reserved ngrok domain the App does not deliver to.
+  it("refuses a successful old-endpoint ping when an ngrok reserved domain is selected", async () => {
+    const ngrok = {
+      services: [
+        { Service: "daemon", State: "running" },
+        { Service: "memory", State: "running" },
+        { Service: "tunnel-ngrok", State: "running" },
+      ],
+    };
+    seedChoices({
+      [INGRESS_CHOICE_KEY]: "ngrok",
+      [CHOICE_KEYS.ingressHostname]: "review.ngrok.app",
+      [CHOICE_KEYS.webhookUrl]: "https://review.ngrok.app/webhook",
+    });
+    const stale = await harness(ngrok).engine.runStep(VERIFY_STACK_STEP_ID);
+    expect(stale.ok).toBe(false);
+    const check = stale.checks.find((c) => c.name === "webhook-url");
+    expect(check?.ok).toBe(false);
+    expect(check?.detail).toContain("review.ngrok.app");
+    expect(stale.checks.some((c) => c.name === "ping-delivery")).toBe(false);
+
+    // The App delivering to the reserved domain is proven by its ping.
+    const current = await harness({
+      ...ngrok,
+      hookUrl: "https://review.ngrok.app/webhook",
+    }).engine.runStep(VERIFY_STACK_STEP_ID);
+    expect(current.ok, current.failures.join("; ")).toBe(true);
+
+    // ngrok with no reserved domain assigns its own address: nothing to compare.
+    seedChoices({
+      [INGRESS_CHOICE_KEY]: "ngrok",
+      [CHOICE_KEYS.ingressHostname]: null,
+      [CHOICE_KEYS.webhookUrl]: null,
+    });
+    const assigned = await harness(ngrok).engine.runStep(VERIFY_STACK_STEP_ID);
+    expect(assigned.ok, assigned.failures.join("; ")).toBe(true);
   });
 
   it("containers, health, and a ping GitHub says it delivered", async () => {

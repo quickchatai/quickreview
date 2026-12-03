@@ -57,6 +57,12 @@ class MemFake implements MemoryStore {
   async apply(op: MemoryOp): Promise<MemoryWriteResult> {
     this.ops.push(op);
     if (this.refuse !== null) return { ok: false, message: this.refuse };
+    if (op.op === "retire") {
+      const at = this.entries.findIndex((e) => e.id === op.id && e.hash === op.expect);
+      if (at < 0) return { ok: false, message: "refused: the entry changed since you read it" };
+      this.entries.splice(at, 1);
+      return { ok: true, message: "ok: retired" };
+    }
     if (op.op !== "note") return { ok: false, message: "unsupported" };
     this.n++;
     this.entries.push({
@@ -129,6 +135,7 @@ function setup(
     sink?: TrackerSink;
     runs?: ScanRunRef[];
     units?: string[] | null;
+    cutSavedAt?: string | null;
   } = {},
 ) {
   const state = stateHomeFs(join(dir, "state"));
@@ -142,6 +149,7 @@ function setup(
     tracker: sink,
     clock,
     units: () => (opts.units === undefined ? ["app", "lib"] : opts.units),
+    ...(opts.cutSavedAt !== undefined ? { cutSavedAt: () => opts.cutSavedAt ?? null } : {}),
     runs: () =>
       opts.runs ?? [
         { id: "scan-2", sha: SHA2, state: "complete" },
@@ -304,6 +312,74 @@ describe("promotion files one ticket, never twice", () => {
       existing: true,
     });
     expect((sink as FakeSink).filed).toHaveLength(1);
+  });
+
+  // MUTATION: drop the retireDismissalNote call from promote — this fails.
+  it("promoting a dismissed finding retires its dismissal note, so PR rounds stop reading it", async () => {
+    const { findings, memory, triage } = setup();
+    findings.report([reported(FP("a"))], { run: "scan-1", sha: SHA1, at: "t" });
+    await triage.dismiss({ fingerprint: FP("a"), reason: "by design" });
+    expect(memory!.entries).toHaveLength(1);
+    // A re-scan rewords the finding: the note is still the one the dismissal wrote.
+    findings.report([reported(FP("a"), { claim: "the save path hides the integrity error" })], {
+      run: "scan-2",
+      sha: SHA2,
+      at: "t2",
+    });
+    const r = await triage.promote({ fingerprint: FP("a"), effort: "e" });
+    expect(r).toMatchObject({ ok: true, dismissal_note: "retired" });
+    expect(memory!.entries).toHaveLength(0);
+    expect(memory!.ops.filter((o) => o.op === "retire")).toHaveLength(1);
+    // A finding never dismissed reads no memory on promotion.
+    findings.report([reported(FP("b"), { path: "lib/x.py", unit: "lib", claim: "lib bug" })], {
+      run: "scan-2",
+      sha: SHA2,
+      at: "t2",
+    });
+    expect(await triage.promote({ fingerprint: FP("b"), effort: "e" })).toMatchObject({
+      ok: true,
+      dismissal_note: "none",
+    });
+  });
+
+  it("a dismissal note memory would not retire is reported, and promoting again retries it", async () => {
+    const { findings, memory, triage } = setup();
+    findings.report([reported(FP("a"))], { run: "scan-1", sha: SHA1, at: "t" });
+    await triage.dismiss({ fingerprint: FP("a"), reason: "by design" });
+    memory!.refuse = "server down";
+    expect(await triage.promote({ fingerprint: FP("a"), effort: "e" })).toMatchObject({
+      ok: true,
+      dismissal_note: { problem: expect.stringMatching(/server down/) },
+    });
+    expect(one(findings, FP("a")).state).toBe("promoted");
+    memory!.refuse = null;
+    expect(await triage.promote({ fingerprint: FP("a") })).toMatchObject({
+      ok: true,
+      existing: true,
+      dismissal_note: "retired",
+    });
+    expect(memory!.entries).toHaveLength(0);
+  });
+
+  // MUTATION: return `saved` without retiring the note in dismiss — this fails.
+  it("a dismissal refused after its note was written retires the note again", async () => {
+    const { findings, memory, triage } = setup();
+    findings.report([reported(FP("a"))], { run: "scan-1", sha: SHA1, at: "t" });
+    const apply = memory!.apply.bind(memory!);
+    memory!.apply = async (op) => {
+      const r = await apply(op);
+      // The finding is promoted while the note is in flight.
+      if (op.op === "note")
+        findings.update(FP("a"), (cur) => ({
+          ...cur,
+          state: "promoted",
+          ticket: { sink: "tracker", ref: "FT-1", effort: "e", filed_at: "t", closed: null },
+        }));
+      return r;
+    };
+    const r = await triage.dismiss({ fingerprint: FP("a"), reason: "by design" });
+    expect(r).toMatchObject({ ok: false, errors: [expect.stringMatching(/became promoted/)] });
+    expect(memory!.entries).toHaveLength(0);
   });
 
   it("a dismissed finding may be promoted; a fixed one may not; a refused filing leaves it as it was", async () => {
@@ -805,6 +881,15 @@ describe("#scan memory: patterns and hotspots, capped per scan; findings never",
       { text: "see app/models.py:12 for the swallowed error", occurrences: 3 },
       /anchors to one line/,
     );
+    // MUTATION: require an extension in the path:line pattern again — this fails.
+    await refused(
+      { text: "see Makefile:12 for the swallowed error", occurrences: 3 },
+      /anchors to one line/,
+    );
+    await refused(
+      { text: "bin/qcr:40 swallows the exit code", occurrences: 3 },
+      /anchors to one line/,
+    );
     await refused(
       { text: `the finding ${FP("a").slice(0, 16)} again`, occurrences: 3 },
       /fingerprint/,
@@ -824,7 +909,7 @@ describe("#scan memory: patterns and hotspots, capped per scan; findings never",
     expect(memory!.entries).toHaveLength(0);
   });
 
-  it("refuses with no memory, no finished run or an unknown run; a note memory refuses is not counted", async () => {
+  it("refuses with no memory, no finished run or an unknown run; a note memory did not acknowledge holds its slot", async () => {
     expect(
       await setup({ memory: null }).triage.writeMemory({ patterns: [pattern(1)] }),
     ).toMatchObject({ ok: false, errors: [expect.stringMatching(/no reviewer memory/)] });
@@ -849,6 +934,11 @@ describe("#scan memory: patterns and hotspots, capped per scan; findings never",
       await setup().triage.writeMemory({ run: "scan-7", patterns: [pattern(1)] }),
     ).toMatchObject({ ok: false, errors: [expect.stringMatching(/not a finished scan run/)] });
 
+    // A failed write does not say whether the note landed (a refusal and a
+    // lost answer read alike): its reservation is kept, and the next call
+    // re-sends the same note before anything else.
+    // MUTATION: free the reservation on any non-thrown failure in
+    // settlePending again — this fails.
     const memory = new MemFake();
     memory.refuse = "server down";
     const { triage } = setup({ memory });
@@ -856,8 +946,47 @@ describe("#scan memory: patterns and hotspots, capped per scan; findings never",
       ok: true,
       written: { patterns: 0 },
       problems: [expect.stringMatching(/server down/)],
-      left: { patterns: 20 },
+      left: { patterns: 19 },
     });
+    expect(await triage.writeMemory({ patterns: [pattern(2)] })).toMatchObject({
+      ok: false,
+      errors: [expect.stringMatching(/pending scan memory note could not be settled.*server down/)],
+    });
+    memory.refuse = null;
+    expect(await triage.writeMemory({ patterns: [pattern(2)] })).toMatchObject({
+      ok: true,
+      written: { patterns: 2 },
+      left: { patterns: 18 },
+    });
+    expect(memory.entries.map((e) => e.text)).toEqual([
+      expect.stringMatching(/variant 1$/),
+      expect.stringMatching(/variant 2$/),
+    ]);
+  });
+
+  // MUTATION: judge hotspots against the saved cut whatever the run's start
+  // (drop the cut-time check in runUnits) — this fails.
+  it("a run that started before the unit cut was saved again: its hotspots are refused and its units unknown", async () => {
+    const { triage } = setup({
+      runs: [
+        { id: "scan-2", sha: SHA2, state: "complete", started_at: "2026-09-29T09:00:00.000Z" },
+        { id: "scan-1", sha: SHA1, state: "complete", started_at: "2026-09-28T09:00:00.000Z" },
+      ],
+      cutSavedAt: "2026-09-28T12:00:00.000Z",
+    });
+    expect(
+      await triage.writeMemory({ run: "scan-1", hotspots: [{ unit: "app", text: "fragile" }] }),
+    ).toMatchObject({
+      ok: false,
+      errors: [expect.stringMatching(/saved again after scan-1 started/)],
+    });
+    expect(await triage.writeMemory({ run: "scan-1", patterns: [pattern(1)] })).toMatchObject({
+      ok: true,
+      left: { units_without_hotspot: null },
+    });
+    expect(
+      await triage.writeMemory({ hotspots: [{ unit: "app", text: "fragile" }] }),
+    ).toMatchObject({ ok: true, sha: SHA2, left: { units_without_hotspot: ["lib"] } });
   });
 });
 

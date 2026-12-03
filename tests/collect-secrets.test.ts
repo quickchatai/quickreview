@@ -44,8 +44,15 @@ function runWizard(
   opts: { env?: Record<string, string>; args?: string[] } = {},
 ): Promise<{ code: number; out: string }> {
   return new Promise((done, reject) => {
+    // QCR_CONFIG names a file that does not exist unless a test writes it, so
+    // the operator's own config never decides the route.
     const child = spawn("bash", [script, ...(opts.args ?? [])], {
-      env: { ...process.env, QC_SECRETS_DIR: dir, ...(opts.env ?? {}) },
+      env: {
+        ...process.env,
+        QC_SECRETS_DIR: dir,
+        QCR_CONFIG: join(dir, "config.toml"),
+        ...(opts.env ?? {}),
+      },
     });
     let out = "";
     child.stdout.on("data", (d) => (out += d));
@@ -351,6 +358,43 @@ describe("wizard UX conventions survive the shape split", () => {
     expect(statSync(join(dir, "app_id")).mode & 0o777).toBe(0o600);
   });
 
+  // MUTATION: write the candidate straight to app.pem again (`save app.pem`)
+  // — the rejected file then replaces the old key and this fails.
+  it("a --force PEM replacement that does not parse keeps the previous key", async () => {
+    seedRequired();
+    const before = readFileSync(join(dir, "app.pem"), "utf8");
+    const junk = join(dir, "not-a-key.pem");
+    writeFileSync(junk, "not a private key\n");
+    // stdin: keep app_id, replace app.pem from the junk path, keep the
+    // webhook secret, then Enter-skips for the model key name, the
+    // embeddings key and both openviking keys.
+    const { out } = await runWizard(`n\ny\n${junk}\nn\n\n\n\n\n`, {
+      env: { QC_DEPLOY_SHAPE: "docker" },
+      args: ["--force"],
+    });
+    expect(out).toContain("app.pem does not parse as a private key");
+    expect(readFileSync(join(dir, "app.pem"), "utf8")).toBe(before);
+    expect(readdirSync(dir).filter((f) => f.startsWith("app.pem"))).toEqual(["app.pem"]);
+  });
+
+  // A pasted PEM is read with the terminal's echo off, and the echo comes
+  // back afterwards. A stub `stty` first on PATH records each call.
+  // MUTATION: drop the `stty -echo` before the paste — this fails.
+  it("the pasted PEM is read with echo off, and echo is restored", async () => {
+    writeFileSync(join(dir, "app_id"), "123456");
+    writeFileSync(join(dir, "webhook_secret"), "a".repeat(32));
+    const bin = join(dir, "bin");
+    mkdirSync(bin);
+    const log = join(dir, "stty.log");
+    writeFileSync(join(bin, "stty"), `#!/bin/sh\necho "$*" >> "${log}"\n`, { mode: 0o755 });
+    // stdin: Enter (paste instead of a path), then the paste runs to EOF.
+    const { out } = await runWizard("\nnot a key\n", {
+      env: { QC_DEPLOY_SHAPE: "docker", PATH: `${bin}:${process.env.PATH ?? ""}` },
+    });
+    expect(out).toContain("input hidden");
+    expect(readFileSync(log, "utf8").trim().split("\n")).toEqual(["-echo", "echo"]);
+  });
+
   it("existing files are kept — no prompt, no overwrite, without --force", async () => {
     seedRequired();
     const before = readFileSync(join(dir, "webhook_secret"), "utf8");
@@ -364,10 +408,46 @@ describe("wizard UX conventions survive the shape split", () => {
     seedRequired();
     const { code, out } = await runWizard("2\n\n\n\n");
     expect(code).toBe(0);
-    expect(out).toContain(
-      "server falls back to auth_mode=dev and per-user confinement is NOT enforced",
-    );
+    expect(out).toContain("no ov.conf is rendered and the memory server will not start");
     expect(out).toContain("NEVER put the COMPANION key here");
+  });
+});
+
+// `[github] auth = "user"` is the own-account route: the person's token in
+// github_token, polling only, no App and no webhook. The wizard asks for none
+// of the App's secrets there and judges the set by github_token alone.
+//
+// MUTATION: make `required` always (app_id app.pem webhook_secret) — the
+// first case reports "still missing: app_id" and fails.
+describe('the own-account route ([github] auth = "user")', () => {
+  const userConfig = (): void =>
+    writeFileSync(
+      join(dir, "config.toml"),
+      `[github]\nrepo = "o/r"\nauth = "user" # own account\n`,
+    );
+
+  it("passes with github_token and the embeddings key, asking for no App secret or shape", async () => {
+    userConfig();
+    writeFileSync(join(dir, "github_token"), "gho_" + "a".repeat(36));
+    // stdin: skip the model key, paste the embeddings key, skip both openviking keys.
+    const { code, out } = await runWizard("\nsk-embeddings-only-0123456789\n\n\n");
+    expect(out).toContain("openai_embeddings_api_key saved");
+    expect(out).toContain("all required secrets in place for the own-account route");
+    expect(out).not.toContain("still missing");
+    expect(out).not.toContain("app_id — the numeric GitHub App ID");
+    expect(out).not.toContain("app.pem — the GitHub App private key");
+    expect(out).not.toContain("choose [1/2]");
+    expect(code).toBe(0);
+    expect(existsSync(join(dir, "deploy_shape"))).toBe(false);
+  });
+
+  it("names github_token, and the command that writes it, when it is missing", async () => {
+    userConfig();
+    const { code, out } = await runWizard("\n\n\n\n");
+    expect(code).toBe(1);
+    expect(out).toContain("still missing: github_token");
+    expect(out).not.toContain("still missing: app_id");
+    expect(out).toContain("qcr github-token sync");
   });
 });
 

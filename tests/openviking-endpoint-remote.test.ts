@@ -12,7 +12,8 @@
 //   * the daemon builds no re-embed driver (the journal is the sidecar's).
 // The local-mode transcript is tests/openviking-endpoint-local.test.ts.
 import { describe, expect, it } from "vitest";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -25,8 +26,11 @@ import {
 import {
   LocalEmbedderSupervisor,
   OpenVikingSupervisor,
+  REEMBED_STATUS_FILE,
   REMOTE_EMBEDDER_REASON,
   memoryServing,
+  readPublishedReembedStatus,
+  writeReembedStatus,
   type FetchLike,
 } from "../src/openviking/index.js";
 
@@ -348,5 +352,59 @@ describe("the daemon's wiring", () => {
     const at = wire.indexOf("reembed = new ReembedDriver(");
     expect(at).toBeGreaterThan(-1);
     expect(wire.slice(Math.max(0, at - 200), at)).toContain('cfg.openviking.endpoint === "local"');
+  });
+
+  // Under remote the heartbeat's `openviking.reembed` is the block the
+  // sidecar publishes beside the provisioning report: without it the
+  // namespaces awaiting the operator never reach status.json.
+  // MUTATION: drop the readPublishedReembedStatus branch from wire.ts's
+  // openvikingStatus — this fails.
+  it("folds the sidecar's published re-embed block into the heartbeat under remote", () => {
+    const wire = readFileSync(join(root, "src/wire.ts"), "utf8");
+    const heartbeat = /openvikingStatus: \(\) => \{[\s\S]*?\n {4}\},/.exec(wire)?.[0] ?? "";
+    expect(heartbeat).toMatch(/readPublishedReembedStatus\(publishedReembed\)/);
+    expect(wire).toMatch(
+      /else if \(cfg\.openviking\.enabled\) \{\s*publishedReembed = join\(dirname\(provisionReportPath\(root\)\), REEMBED_STATUS_FILE\);/,
+    );
+  });
+});
+
+describe("the re-embed block the sidecar publishes", () => {
+  it("reads back exactly what was written, awaiting_operator included", () => {
+    const dir = mkdtempSync(join(tmpdir(), "qcr-reembed-status-"));
+    try {
+      const path = join(dir, REEMBED_STATUS_FILE);
+      const block = {
+        state: "completed" as const,
+        attempts: 2,
+        awaiting_operator: ["companion"],
+        namespaces: {
+          reviewer: { state: "completed" as const },
+          companion: { state: "operator" as const },
+        },
+      };
+      writeReembedStatus(path, block);
+      expect(readPublishedReembedStatus(path)).toEqual(block);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("not published yet, or not a block, is unknown with the reason — never none", () => {
+    const dir = mkdtempSync(join(tmpdir(), "qcr-reembed-status-"));
+    try {
+      const path = join(dir, REEMBED_STATUS_FILE);
+      const absent = readPublishedReembedStatus(path);
+      expect(absent).toMatchObject({ state: "unknown", attempts: 0 });
+      expect(absent.last_error).toMatch(/published no re-embed status/);
+      for (const text of ["{nope", "[]", '{"state":"done","attempts":1}', '{"state":"none"}']) {
+        writeFileSync(path, text);
+        const bad = readPublishedReembedStatus(path);
+        expect(bad, text).toMatchObject({ state: "unknown", attempts: 0 });
+        expect(bad.last_error).toMatch(/not a re-embed status block/);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

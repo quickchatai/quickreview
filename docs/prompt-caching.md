@@ -111,8 +111,8 @@ A key that carries a whole round's lenses loses nothing, and each group after th
   - the same request without the lens text, and as its whole prompt the message that closes the pack, which asks for the single word OK when nothing follows it;
   - every session of the group waits for the warm-up to finish, at most 30 s, before it starts.
 - **The lens extension.** `packages/pi-plugin/src/engine/lens/leaf-cache.ts`, loaded into a packed group's sessions as an in-process extension, rewrites each request:
-  - the lens body comes out of pi's `<addendum>` block in `instructions`;
-  - the input becomes pi's tool declarations where pi put them (its head), then the pack (user role, fenced data), then the message that closes the pack, then the lens body as a **developer** message, then the task.
+  - the lens body comes out of pi's `<addendum>` block in the system prompt;
+  - the input becomes pi's tool declarations where pi put them (its head), then the system prompt where pi put it (from pi 1.6 the developer item after the declarations; before, `instructions`, outside the input), then the pack (user role, fenced data), then the message that closes the pack, then the lens body as a **developer** message, then the task.
 
 The warm-up's request is exactly that shared prefix, and every lens request of the group extends it: the lens repeats the warm-up's whole conversation, the closing message included, and adds its own after it (see "A lens extends its warm-up" above).
 
@@ -138,7 +138,7 @@ The warm-up and the rewrite build the request of one API family, so they are an 
 
 A cache group is **packed** when the round has a pack and the model the group's sessions run on has that as its API. The model is the one the session really gets: the route's for a lens that names none, and the credentialed provider's when a pinned provider has no credential and another serves the same id. A group whose model the runner cannot name before a session exists is not packed.
 
-Inside the family the rewrite is fail-open. It expects the system prompt as a string in `instructions` and the conversation in `input`, which is the request pi builds for `openai-codex-responses`. A request of another shape is sent as pi built it, and the runner writes one warning line for that session. At pi 1.4.0 the `openai-responses` and `azure-openai-responses` requests carry the system prompt as the first input message, so the rewrite has nothing to move there: those two APIs are outside the family, and a group on one runs as any other API's does.
+Inside the family the rewrite is fail-open. It expects the system prompt as a string, in `instructions` (pi up to 1.5) or in the developer item right after the tool declarations (pi 1.6 on, which stopped sending `instructions` because GPT-6.2 reads it after the input and reused no cache across turns), and the conversation in `input`: the request pi builds for `openai-codex-responses`. The plugin runs on either pi, so the rewrite reads both. A request of another shape is sent as pi built it, and the runner writes one warning line for that session. The `openai-responses` and `azure-openai-responses` requests have the same shape from pi 1.6, but no review on them was measured with the pack: those two APIs are outside the family, and a group on one runs as any other API's does.
 
 A group on any other API (`openai-responses`, `azure-openai-responses`, `anthropic-messages`, `openai-completions`, `google-generative-ai` and the rest):
 - gets no warm-up, no 30 s wait and no rewrite;

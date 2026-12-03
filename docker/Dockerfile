@@ -54,7 +54,7 @@ ARG NODE_MAJOR=26
 ARG NODE_DISTRO=bookworm
 ARG TMUX_VERSION=3.5a
 ARG PI_PACKAGE=@earendil-works/pi-coding-agent
-ARG PI_VERSION=1.5.2
+ARG PI_VERSION=1.7.0
 
 # The always-on bot's tool identity: the uid and gid the model's
 # tools run as, compiled into the setid helper, which can switch to nothing else.
@@ -163,6 +163,7 @@ COPY scripts ./scripts
 COPY config.example.toml ./config.example.toml
 # The entrypoint and the tmux config the daemon and companion modes start from.
 COPY docker/entrypoint.sh ./docker/entrypoint.sh
+COPY docker/pi-settings-lib.cjs ./docker/pi-settings-lib.cjs
 COPY docker/vm/tmux.conf ./docker/vm/tmux.conf
 # The companion mode's own files: its agent set (the lens tool's agents dir,
 # linked into pi's user scope) and the memory health watcher. They ride the
@@ -175,7 +176,9 @@ COPY docker/companion/memory-health.mjs ./docker/companion/memory-health.mjs
 COPY docker-compose.yml ./docker-compose.yml
 COPY docker/tunnel ./docker/tunnel
 # The seed manifest, at the path it has in the repo, so code that reads it
-# relative to the app root finds it in the image.
+# relative to the app root finds it in the image. (No regression case set:
+# `qcr regression` takes the one `--set` names, and the committed one is a
+# synthetic test fixture — src/replay.ts NO_DEFAULT_SET.)
 COPY tests/fixtures/seed-manifest.json ./tests/fixtures/seed-manifest.json
 # The reviewer context stub, in the engine's cwd (see the header).
 COPY deploy/reviewer/AGENTS.override.md ./AGENTS.override.md

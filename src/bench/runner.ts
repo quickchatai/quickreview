@@ -6,16 +6,15 @@
 // through the production renderer), the pass plan (buildRoundOrder →
 // buildPassPlan), the built lens + validator agents (buildAgents with
 // PASS_ADDENDA and, if chosen, a profile's addenda), the models and tiers
-// (config.toml [models]) and the pi extensions a PR session loads for its
-// review work (subagents glue + ledger-pin; bash-guard globally, as the VM
-// registers it).
+// (config.toml [models]) and the SDK session's extensions for its review work
+// (the same factories a PR session loads; bash-guard is the CLI-run bash guard).
 //
 // What is NOT, and why:
 //   - memory: off. A benchmark of a foreign repo must not read the deployed
 //     repo's memory, and a PR session's memory extension would also WRITE its turns
 //     into reviewer memory (vendor/openviking-pi syncTurns).
-//   - inject-bridge / tmux: a benchmark round is one `pi -p` process that
-//     exits when the agent settles; there is no daemon to deliver wakes.
+//   - inject-bridge / tmux: a benchmark round is one SDK session that
+//     ends when the agent settles; there is no daemon to deliver wakes.
 //   - GitHub/CI/posting: replaced by `benchAppendix` (see aacr.ts header).
 //   - profile: generic ("") by default — the deployed profile's Django house
 //     rules would be noise on a Rust PR. `--profile <config.toml [review]
@@ -42,9 +41,16 @@ import {
   boundBody,
   renderFollowUpOneShotPrompts,
   renderOneShotPrompts,
+  type FollowUpReport,
   type OneShotPrompts,
 } from "@quickchatai/pi-quickreview/src/engine/prompts.js";
 import { renderBenchOutputs } from "@quickchatai/pi-quickreview/src/engine/render.js";
+import {
+  LENS_LEDGER_FILE,
+  LENS_SESSIONS_DIR,
+  MAIN_SESSION_DIR,
+  OPEN_META_FILE,
+} from "@quickchatai/pi-quickreview/src/engine/openable.js";
 
 // The prompts, render and context moved to src/engine/; their callers still
 // import them from here.
@@ -57,7 +63,7 @@ export {
 } from "@quickchatai/pi-quickreview/src/engine/context.js";
 export { benchConfig } from "../reviewcontext.js";
 import type { Runtime, SessionSpec } from "@quickchatai/pi-quickreview/src/engine/port.js";
-import { publishChangedResult } from "./publication.js";
+import { publishChangedResult, readJsonObject } from "./publication.js";
 import {} from "@quickchatai/pi-quickreview/src/reviewrender.js";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
@@ -87,7 +93,10 @@ import {
   type Customisation,
 } from "@quickchatai/pi-quickreview/src/profileoverrides.js";
 import type { LensTuning } from "@quickchatai/pi-quickreview/src/lenstuning.js";
-import { SECURITY_DEFAULTS } from "@quickchatai/pi-quickreview/src/reviewconfig.js";
+import {
+  SECURITY_DEFAULTS,
+  STATE_MACHINES_DEFAULTS,
+} from "@quickchatai/pi-quickreview/src/reviewconfig.js";
 import { homeProfileLookup } from "../install.js";
 import type { ProfileLookup } from "@quickchatai/pi-quickreview/src/profiles.js";
 import {
@@ -123,9 +132,11 @@ import {
   type PrefetchMeta,
   type Variant,
 } from "./aacr.js";
+import { commentsEnvelope } from "./artifacts.js";
 import { GIT_ISOLATION_ENV, must, run } from "./exec.js";
 import { dropMetricsFiles } from "./report.js";
-import { authFingerprint } from "./auth.js";
+import { resultStemsOutside } from "./armrun.js";
+import { authFingerprint, loginFingerprint } from "./auth.js";
 import { withAuthModels } from "./keyroute.js";
 import { contextFor as installContextFor } from "../reviewcontext.js";
 
@@ -179,8 +190,9 @@ export interface RunnerOptions {
   agentDir: string;
   timeoutMs: number;
   /** Hosts the review session: the SDK runtime. Required to review a case in
-   * this process (a pooled run hosts each case in a process of its own). */
-  runtime?: Runtime;
+   * this process (a pooled run hosts each case in a process of its own, and
+   * builds no RunnerOptions of its own). */
+  runtime: Runtime;
   keepTree?: boolean;
   log?: (line: string) => void;
 }
@@ -262,6 +274,10 @@ export interface RunFingerprint {
   /** Present only on the API-key route (src/bench/auth.ts authFingerprint). */
   auth?: "api-key";
   inference?: { provider: "digitalocean" | "google"; config_sha256: string };
+  /** The login's provider ids, recorded only on the login route when the
+   * config pins no model (src/bench/auth.ts loginFingerprint): the route pi
+   * picks from them is the review's model. */
+  login?: string;
   conversation: string;
   tiers: Record<string, string>;
   validate_tier: string;
@@ -334,22 +350,30 @@ export interface RunFingerprint {
    * fingerprint. */
   customised?: true;
   profile_overrides?: Array<{ path: string; origin: string; sha256: string }>;
-  /** sha256 of the whole effective `[review]` table and the subagent
-   * settings the case's pi runs under: a setting none of the named fields
-   * above records (task files, rendered outputs, the context pack, a lever
-   * added later) still tells two configurations apart. */
+  /** sha256 of the whole effective `[review]` table, the subagent settings
+   * the case's pi runs under (the pass deadline included), the
+   * state-machine triggers and the light-tier diff threshold
+   * (reviewSettingsDigest): a setting none of the named fields above records
+   * (task files, rendered outputs, the context pack, a lever added later)
+   * still tells two configurations apart. */
   settings_sha256?: string;
 }
 
-/** The settings `settings_sha256` covers. */
+/** The settings `settings_sha256` covers: the `[review]` table, the lens
+ * passes' settings (their deadline included), the state-machine family's
+ * planning keys and the diff size below which a round starts at light. */
 function reviewSettingsDigest(cfg: Config): string {
+  const sm = cfg.state_machines ?? STATE_MACHINES_DEFAULTS;
   const settings = {
     review: cfg.review,
     subagents: {
       max_concurrency: cfg.engine.lens_max_concurrency,
       cache_group: cfg.engine.lens_cache_group,
       cache_stagger_ms: cfg.engine.lens_cache_stagger_ms,
+      pass_deadline_min: cfg.engine.lens_pass_deadline_min,
     },
+    state_machines: { triggers: sm.triggers, only: sm.only },
+    small_diff_lines: cfg.models.small_diff_lines,
   };
   return createHash("sha256").update(JSON.stringify(settings)).digest("hex");
 }
@@ -403,6 +427,7 @@ export function runFingerprint(
     profile,
     ...(overrides ? { overrides } : {}),
     ...authFingerprint(),
+    ...loginFingerprint(cfg.models.model),
     conversation: cfg.models.model,
     tiers: { ...cfg.models.tiers },
     validate_tier: cfg.models.validate_tier,
@@ -570,6 +595,21 @@ export async function changedFiles(tree: string, meta: PrefetchMeta): Promise<Pr
   return filesFromGitDiff(nameStatus, numstat, patches);
 }
 
+/** The review target a case runs as: the one place PrefetchMeta maps onto it. */
+function benchTarget(c: BenchCase, meta: PrefetchMeta, withFallbackTitle = false) {
+  return {
+    repo: c.repo,
+    number: c.pr,
+    title: meta.title,
+    body: meta.body,
+    headSha: c.head_commit,
+    baseRef: meta.base_ref,
+    baseSha: meta.base_commit,
+    mergeBase: meta.merge_base,
+    ...(withFallbackTitle ? { fallbackTitle: `AACR-Bench ${c.repo}#${c.pr}` } : {}),
+  };
+}
+
 /** The round order + system prompt this case runs — production renderers. */
 export function renderCasePrompts(args: {
   root: string;
@@ -596,17 +636,7 @@ export function renderCasePrompts(args: {
     profileLookup: homeProfileLookup(),
     cfg: args.cfg,
     ecosystem: args.ecosystem,
-    target: {
-      repo: c.repo,
-      number: c.pr,
-      title: meta.title,
-      body: meta.body,
-      headSha: c.head_commit,
-      baseRef: meta.base_ref,
-      baseSha: meta.base_commit,
-      mergeBase: meta.merge_base,
-      fallbackTitle: `AACR-Bench ${c.repo}#${c.pr}`,
-    },
+    target: benchTarget(c, meta, true),
     tree: args.tree,
     caseDir: args.caseDir,
     files: args.files,
@@ -624,19 +654,7 @@ export interface CasePrompts extends OneShotPrompts {
 }
 
 /** What a follow-up case ran as (CaseSummary.follow_up). */
-export interface CaseFollowUp {
-  round_no: number;
-  review_no: number;
-  /** `delta`: the follow-up round; `full`: a full re-review. */
-  scope: "delta" | "full";
-  /** Why the round runs in full (dispatch's `followup_full_round` reasons). */
-  reason?: string;
-  detail?: Record<string, unknown>;
-  delta_lines?: number;
-  delta_files?: number;
-  conflicted?: string[];
-  sweep_owed?: boolean;
-  prior_findings: number;
+export interface CaseFollowUp extends FollowUpReport {
   /** What the session reported: each executed pass's phase, and
    * the sweep — its claim and the status production's `sweepStatusOf` gives
    * it (an APPROVE with the sweep owed and not `ran` is what production flags
@@ -714,17 +732,7 @@ function renderFollowUpPrompts(args: Parameters<typeof renderCasePrompts>[0]): C
     ...(args.readFile ? { readFile: args.readFile } : {}),
     cfg: args.cfg,
     ecosystem: args.ecosystem,
-    target: {
-      repo: c.repo,
-      number: c.pr,
-      title: meta.title,
-      body: meta.body,
-      headSha: c.head_commit,
-      baseRef: meta.base_ref,
-      baseSha: meta.base_commit,
-      mergeBase: meta.merge_base,
-      fallbackTitle: `AACR-Bench ${c.repo}#${c.pr}`,
-    },
+    target: benchTarget(c, meta, true),
     tree: args.tree,
     caseDir: args.caseDir,
     files: args.files,
@@ -786,10 +794,9 @@ export async function runJudgeSession(
     env: NodeJS.ProcessEnv;
     eventsPath: string;
     timeoutMs: number;
-    runtime?: Runtime;
+    runtime: Runtime;
   },
 ): Promise<PiRun> {
-  if (o.runtime === undefined) throw new Error("the defect judge needs a runtime");
   const session = await o.runtime.create(
     judgeSessionSpec(o.root, o.model, {
       cwd: o.cwd,
@@ -808,17 +815,23 @@ export async function runJudgeSession(
 
 /** An attempt starts by removing what an earlier attempt wrote into the case
  * dir — the session's files, the posting policy's originals, the kept
- * patches, the event stream (the cost reader prices it whatever the
- * attempt's outcome) — so nothing this attempt did not produce is read as
- * its review, by the scorer, a results rebuild or the defect judge. */
+ * patches, the event stream and the lens ledger (the cost reader prices both
+ * whatever the attempt's outcome), and the main and lens sessions with the
+ * record `qcr open` starts pi on them from — so nothing this attempt did not
+ * produce is read as its review, its cost or its conversation, by the
+ * scorer, a results rebuild, the defect judge or `qcr open`. */
 export function clearAttemptFiles(caseDir: string): void {
   for (const f of [
     ...Object.values(CASE_FILES),
     ...POLICED_ORIGINALS,
     HEAD_PATCHES_FILE,
     ...PI_RUN_FILES,
+    LENS_LEDGER_FILE,
+    OPEN_META_FILE,
+    MAIN_SESSION_DIR,
+    LENS_SESSIONS_DIR,
   ])
-    rmSync(join(caseDir, f), { force: true });
+    rmSync(join(caseDir, f), { recursive: true, force: true });
 }
 
 /** Review one case end to end and write its scored result files. A case that
@@ -836,7 +849,6 @@ export async function reviewCase(
   },
 ): Promise<CaseSummary> {
   const log = o.log ?? (() => {});
-  if (o.runtime === undefined) throw new Error("reviewCase needs a runtime");
   const runtime = o.runtime;
   const safe = safeId(c.instance_id);
   const caseDir = join(o.outDir, "cases", safe);
@@ -936,16 +948,7 @@ export async function reviewCase(
       agentDir: o.agentDir,
       tree,
       files,
-      target: {
-        repo: c.repo,
-        number: c.pr,
-        title: meta.title,
-        body: meta.body,
-        headSha: c.head_commit,
-        baseRef: meta.base_ref,
-        baseSha: meta.base_commit,
-        mergeBase: meta.merge_base,
-      },
+      target: benchTarget(c, meta),
       outDir: caseDir,
       cfg: ctx.cfg,
       ecosystem: ctx.ecosystem,
@@ -971,12 +974,17 @@ export async function reviewCase(
     // The profile's `[posting]` policy, applied to what the session wrote
     // exactly as production posting applies it: an over-posting session is
     // still cut, and what is cut is recorded `withheld` (originals kept beside).
+    // A case is policed ONCE. A rendered case was cut by the render step, quiet
+    // backstop included, which kept the session's record beside and reports
+    // what it cut (round.ts `renderedPosting`); a second pass would overwrite
+    // that original and report nothing cut. Only a case the round did not
+    // render gets the bench's own pass.
     if (renderedPosting) {
       summary.posting = renderedPosting;
       log(
         `review: ${c.instance_id} — posting policy kept ${renderedPosting.kept} of ${renderedPosting.kept + renderedPosting.withheld.length} (${renderedPosting.withheld.map((w) => w.word).join(", ") || "nothing withheld"})`,
       );
-    } else if (outcome !== undefined) {
+    } else if (outcome !== undefined && record === undefined) {
       // A hand-written case (no render): the profile's policy, or — under the
       // default — the partial-chain cut alone, when the record posts one.
       const quiet = ctx.cfg.review.quiet === true;
@@ -992,11 +1000,9 @@ export async function reviewCase(
       }
     }
     const rawComments = readJson(join(caseDir, CASE_FILES.comments));
-    const collected = collectComments(caseDir);
-    comments = collected.comments;
-    summary.comments.reanchored = collected.reanchored;
-    summary.comments.unparseable = collected.dropped;
-    summary.comments.body = collected.body;
+    // A comments file in neither accepted envelope is unreadable output, never
+    // an empty review.
+    const badEnvelope = rawComments !== undefined && commentsEnvelope(rawComments) === null;
     summary.verdict = typeof outcome?.["verdict"] === "string" ? outcome["verdict"] : null;
     summary.executed_passes = Array.isArray(outcome?.["passes"])
       ? (outcome["passes"] as Array<Record<string, unknown>>).map((p) => executedAgent(p))
@@ -1011,15 +1017,28 @@ export async function reviewCase(
         ? "failed"
         : outcome === undefined ||
             rawComments === undefined ||
+            badEnvelope ||
             (ctx.cfg.review.render_outputs && record === undefined)
           ? "no-output"
           : summary.verdict === "APPROVE" || summary.verdict === "REQUEST_CHANGES"
             ? "ok"
             : "no-verdict";
+    // What the session wrote is scored only for a round that ended: a timed-out
+    // or failed one scores an empty review, as a dead host's does.
+    if (scoresSessionFiles(summary.status)) {
+      const collected = collectComments(caseDir);
+      comments = collected.comments;
+      summary.comments.reanchored = collected.reanchored;
+      summary.comments.unparseable = collected.dropped;
+      summary.comments.body = collected.body;
+    }
     // A no-output round says why when the files are there but unreadable.
     if (summary.status === "no-output" && summary.error === undefined) {
       const still = [
         ...unparseableOutputs(caseDir, ctx.cfg.review.render_outputs),
+        ...(badEnvelope
+          ? [`${CASE_FILES.comments} is neither a comments array nor {"comments": [...]}`]
+          : []),
         ...missingOutputs(caseDir, ctx.cfg.review.render_outputs).map(
           (name) => `${name} not written`,
         ),
@@ -1053,6 +1072,15 @@ export async function reviewCase(
 
 /** The case file holding the run's head-side patches by path. */
 export const HEAD_PATCHES_FILE = "head-patches.json";
+
+/** Whether a case's session files are its scored review: not for a round that
+ * timed out or failed (its stream broke), whatever it wrote before it stopped
+ * — that case scores an empty review, as an unprefetched case and a dead
+ * host's do (recordUnprefetched, recordHostFailure). One rule for a live run
+ * and a rebuild. */
+function scoresSessionFiles(status: CaseSummary["status"]): boolean {
+  return status !== "timeout" && status !== "failed";
+}
 
 /** Everything this case POSTED, as scored comments: the inline comments the
  * session wrote, plus the findings its record marks posted that went into the
@@ -1114,18 +1142,37 @@ function caseFiles(outDir: string, c: BenchCase): [string, ...string[]] {
   ];
 }
 
-/** Remove one case's summary, result files and judge inputs (review body and
- * comments) — a retained input would be read as the next attempt's review. A variant whose result file
- * was there loses its metrics with it (they scored that file). Returns the
- * metrics files removed per variant. */
-function removeCaseFiles(outDir: string, c: BenchCase): MetricsDropped {
+/** What a resumed review run finds of one case: its summary when it can be
+ * read (a write cut short leaves a truncated file, which proves nothing and is
+ * `null`, never a throw that ends the case before it reaches the review), and
+ * whether the summary's every variant result file is there AND readable (a
+ * truncated file is not a result to score). */
+export function priorCaseSummary(
+  outDir: string,
+  c: BenchCase,
+): { summary: CaseSummary | null; resultsPresent: boolean } {
+  const [summaryFile, ...results] = caseFiles(outDir, c);
+  const read = readJsonObject(summaryFile);
+  return {
+    summary: read === undefined ? null : (read as unknown as CaseSummary),
+    resultsPresent: results.every((f) => readJsonObject(f) !== undefined),
+  };
+}
+
+/** Remove one case's summary, result files and every file its attempt wrote
+ * (clearAttemptFiles) — the judge inputs would be read as the next attempt's
+ * review, and the event stream and lens ledger priced as this run's cost
+ * though the run may never reach the case. A variant whose result file
+ * was there loses its metrics with it (they scored that file). The case is
+ * named by its files' stem (`safeId` of the instance). Returns the metrics
+ * files removed per variant. */
+function removeCaseFiles(outDir: string, stem: string): MetricsDropped {
   const dropped: MetricsDropped = [];
-  rmSync(caseFiles(outDir, c)[0], { force: true });
-  const caseDir = join(outDir, "cases", safeId(c.instance_id));
-  for (const f of [CASE_FILES.review, CASE_FILES.comments])
-    rmSync(join(caseDir, f), { force: true });
+  const caseDir = join(outDir, "cases", stem);
+  rmSync(join(caseDir, "case-summary.json"), { force: true });
+  clearAttemptFiles(caseDir);
   for (const v of Object.keys(VARIANTS) as Variant[]) {
-    const file = caseResultFile(outDir, c, v);
+    const file = join(outDir, "results", v, `${stem}.json`);
     if (!existsSync(file)) continue;
     dropped.push({ variant: v, metrics: dropMetricsFiles(join(outDir, "results", v)).length });
     rmSync(file, { force: true });
@@ -1150,8 +1197,10 @@ function logDroppedMetrics(
 
 /** Every case whose summary records another fingerprint (or none, or cannot
  * be read) loses its summary and every variant's result file. A case with no
- * summary is left as it is: nothing claims it for any configuration. Returns
- * the dropped instance ids. */
+ * summary loses any result file left without one (an attempt that stopped
+ * between its result writes and its summary): no summary vouches for it, so
+ * the scorer must not read it as this run's. Returns the dropped instance
+ * ids. */
 export function dropForeignCases(
   outDir: string,
   cases: readonly BenchCase[],
@@ -1161,19 +1210,50 @@ export function dropForeignCases(
   const dropped: string[] = [];
   for (const c of cases) {
     const files = caseFiles(outDir, c);
-    if (!existsSync(files[0])) continue;
-    let prior: CaseSummary | null = null;
-    try {
-      prior = JSON.parse(readFileSync(files[0], "utf8")) as CaseSummary;
-    } catch {
-      // an unreadable summary is no proof of this run's fingerprint
+    if (!existsSync(files[0])) {
+      if (!files.slice(1).some((f) => existsSync(f))) continue;
+      log(`review: ${c.instance_id} has result files but no summary — they are dropped`);
+    } else {
+      let prior: CaseSummary | null = null;
+      try {
+        prior = JSON.parse(readFileSync(files[0], "utf8")) as CaseSummary;
+      } catch {
+        // an unreadable summary is no proof of this run's fingerprint
+      }
+      if (JSON.stringify(prior?.fingerprint ?? null) === JSON.stringify(fingerprint)) continue;
+      log(
+        `review: ${c.instance_id} was reviewed by a different build/profile — its result is dropped`,
+      );
     }
-    if (JSON.stringify(prior?.fingerprint ?? null) === JSON.stringify(fingerprint)) continue;
-    log(
-      `review: ${c.instance_id} was reviewed by a different build/profile — its result is dropped`,
-    );
-    logDroppedMetrics(removeCaseFiles(outDir, c), log, "review");
+    logDroppedMetrics(removeCaseFiles(outDir, safeId(c.instance_id)), log, "review");
     dropped.push(c.instance_id);
+  }
+  return dropped;
+}
+
+/** The run dir's cases OUTSIDE this selection (an `--only` run): an eval
+ * scores every result file a variant dir holds under the run.json about to be
+ * written, so a case whose summary records another fingerprint (or none, or
+ * cannot be read, or is missing) loses its summary, judge inputs and every
+ * variant's result, the metrics they fed going with them. A case this
+ * configuration produced stays. Returns the dropped cases by file stem. */
+function dropForeignOutside(
+  outDir: string,
+  cases: readonly BenchCase[],
+  fingerprint: RunFingerprint,
+  log: (line: string) => void,
+): string[] {
+  const dirs = Object.keys(VARIANTS).map((v) => join(outDir, "results", v));
+  const want = JSON.stringify(fingerprint);
+  const dropped: string[] = [];
+  for (const stem of resultStemsOutside(dirs, cases)) {
+    const s = readJsonObject(join(outDir, "cases", stem, "case-summary.json"));
+    if (JSON.stringify(s?.["fingerprint"] ?? null) === want) continue;
+    log(
+      `review: ${stem} (not in this run) was reviewed by a different build/profile — its result is dropped`,
+    );
+    logDroppedMetrics(removeCaseFiles(outDir, stem), log, "review");
+    dropped.push(stem);
   }
   return dropped;
 }
@@ -1182,18 +1262,22 @@ export function dropForeignCases(
  * clears every case it owns; a resumed run keeps the cases this fingerprint
  * produced and drops the rest (dropForeignCases), so a run stopped partway
  * (AuthExpiring) leaves those cases missing rather than scored under the new
- * configuration's label. The fingerprint is the one the case containers
- * compute: bench.sh gives the init phase the same QCR_BENCH_AUTH. Returns the
- * dropped instance ids of a resume. */
+ * configuration's label. Either way the cases outside the selection keep only
+ * what this fingerprint produced (dropForeignOutside). The fingerprint is the
+ * one the case containers compute: bench.sh gives the init phase the same
+ * QCR_BENCH_AUTH. Returns the dropped cases: a resume's selected ones by
+ * instance id, then those outside by file stem. */
 export function prepareReviewCases(
   outDir: string,
   cases: readonly BenchCase[],
   opts: { resume: boolean; fingerprint: RunFingerprint },
   log: (line: string) => void,
 ): string[] {
-  if (opts.resume) return dropForeignCases(outDir, cases, opts.fingerprint, log);
-  for (const c of cases) logDroppedMetrics(removeCaseFiles(outDir, c), log, "review");
-  return [];
+  const outside = dropForeignOutside(outDir, cases, opts.fingerprint, log);
+  if (opts.resume) return [...dropForeignCases(outDir, cases, opts.fingerprint, log), ...outside];
+  for (const c of cases)
+    logDroppedMetrics(removeCaseFiles(outDir, safeId(c.instance_id)), log, "review");
+  return outside;
 }
 
 /** The record of a case that was never prefetched: a failed summary carrying
@@ -1337,8 +1421,17 @@ export function rebuildResults(
     const dir = join(outDir, "cases", safeId(c.instance_id));
     const sPath = join(dir, "case-summary.json");
     if (!existsSync(sPath)) continue;
+    // A case dir that holds none of the review's own files (a slim re-score
+    // bundle ships only case-summary.json) has nothing to rebuild from: its
+    // result files and summary stay as they are.
+    if (!Object.values(CASE_FILES).some((f) => existsSync(join(dir, f)))) {
+      log(`results: ${c.instance_id} — no review files in its case dir; its result files are kept`);
+      continue;
+    }
     const s = JSON.parse(readFileSync(sPath, "utf8")) as CaseSummary;
-    const collected = collectComments(dir);
+    const collected = scoresSessionFiles(s.status)
+      ? collectComments(dir)
+      : { comments: [], dropped: 0, body: 0, reanchored: 0 };
     // Refresh the per-case counts too, so the report describes exactly
     // what the rebuilt result files score.
     s.comments = {

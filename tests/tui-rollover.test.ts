@@ -4,6 +4,7 @@
 import { spawnSync } from "node:child_process";
 import {
   chmodSync,
+  existsSync,
   mkdtempSync,
   mkdirSync,
   readFileSync,
@@ -16,6 +17,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { COMPANION_DEFAULTS, type CompanionConfig } from "../src/config.js";
+import { injectMarker } from "../src/session-bridge.js";
 import type { StatusSnapshot } from "../src/state.js";
 import {
   AlertPolicy,
@@ -23,9 +25,12 @@ import {
   readPolicyState,
   type AlertRecord,
 } from "../src/tui/alerts.js";
-import type { DockerResult, DockerRunner } from "../src/tui/companion.js";
+import { CONTAINER, type DockerResult, type DockerRunner } from "../src/tui/companion.js";
+import { nativeRunner, toHostProse } from "../src/tui/nativecompanion.js";
 import {
   CompanionRollover,
+  CONVERSATION_READ_BYTES,
+  ROLLOVER_LOCK_STALE_MS,
   alertKnobs,
   compactConversation,
   conversationTail,
@@ -103,6 +108,8 @@ function rollover(
     firstRun?: boolean;
     firstRunTemplatePath?: string;
     ownerName?: string;
+    timeZone?: string;
+    snapshot?: () => StatusSnapshot | undefined;
   } = {},
 ): CompanionRollover {
   return new CompanionRollover(opts.config ?? cfg(), runner, {
@@ -118,6 +125,8 @@ function rollover(
         }
       : {}),
     ...(opts.ownerName !== undefined ? { ownerName: opts.ownerName } : {}),
+    ...(opts.timeZone !== undefined ? { timeZone: opts.timeZone } : {}),
+    ...(opts.snapshot !== undefined ? { snapshot: opts.snapshot } : {}),
     now: opts.now ?? (() => new Date("2026-08-14T09:00:00Z")),
     env: opts.env ?? {},
   });
@@ -160,6 +169,116 @@ describe("the newest-conversation listing, run by a real shell", () => {
       }
     },
   );
+});
+
+// The native companion runs the rollover's scripts on the host, its container
+// paths rewritten to host paths — and a host path may hold an apostrophe
+// (a home named o'brien). MUTATION: substitute the host path verbatim in
+// nativeRunner's `sh -c` rewrite, or interpolate a path into the rollover's
+// scripts as '${path}' — the listing, the copy or the read breaks and this fails.
+describe("the native rollover over a host path with an apostrophe, run by a real shell", () => {
+  it("lists, archives and reads the conversation", async () => {
+    const pi = join(dir, "o'brien home", ".pi");
+    const sessions = join(pi, "agent", "sessions", "companion");
+    mkdirSync(sessions, { recursive: true });
+    writeFileSync(join(sessions, "abc.jsonl"), '{"role":"user","content":"hi"}\n');
+    const runner = nativeRunner(
+      "qcr-companion",
+      [
+        [`${CONTAINER.piHome}/agent`, join(pi, "agent")],
+        [CONTAINER.piHome, pi],
+      ],
+      {
+        run: async (bin, argv) => {
+          const r = spawnSync(bin, argv, { encoding: "utf8" });
+          return { ok: r.status === 0, stdout: r.stdout, stderr: r.stderr, code: r.status };
+        },
+      },
+    );
+    const ro = rollover(runner);
+    const found = await ro.newestSessionFile();
+    expect(found).toEqual({ state: "found", file: join(sessions, "abc.jsonl") });
+    const file = (found as { file: string }).file;
+    expect((await ro.archive(file, "2026-08-13")).ok).toBe(true);
+    expect(
+      readFileSync(join(pi, "archive", "companion", "2026-08-13", "session.jsonl"), "utf8"),
+    ).toBe('{"role":"user","content":"hi"}\n');
+    expect(await ro.readConversation(file)).toEqual({
+      state: "read",
+      text: '{"role":"user","content":"hi"}\n',
+      partial: false,
+    });
+  });
+});
+
+// On the native companion there is no container: what the rollover reports
+// and what it delivers must name the host's paths, or the companion is sent
+// to a /workspace that does not exist and the operator told an archive path
+// they cannot open. MUTATION: write the inject text, or report `archivedTo`,
+// without `hostText` in CompanionRollover — red.
+describe("the native rollover says host paths, in what it delivers and what it reports", () => {
+  const MAP: Array<[string, string]> = [
+    [`${CONTAINER.piHome}/archive`, "/host/state/companion-native/archive"],
+    [CONTAINER.reviewedRepo, "/host/reviewed"],
+    [CONTAINER.workspace, "/host/checkout"],
+  ];
+  const hostText = (text: string): string => toHostProse(text, MAP);
+
+  it("a new day's archive is reported where it is on the host", async () => {
+    writeRolloverState(join(dir, "state", "rollover.json"), {
+      last_open_date: "2026-08-13",
+      updated_at: "",
+    });
+    const { runner } = fakeDocker({
+      "ls -1t": "/host/state/companion-native/sessions/companion/abc.jsonl\n",
+      "tail -c": JSON.stringify({ role: "user", content: "morning" }),
+    });
+    const ro = new CompanionRollover(cfg(), runner, {
+      statePath: join(dir, "state", "rollover.json"),
+      policyStatePath: join(dir, "state", "alert-policy.json"),
+      templatePath: join(repoRoot, "prompts", "companion-day-open.md"),
+      injectDir: join(dir, "repo", "inject", "companion"),
+      now: () => new Date("2026-08-14T09:00:00Z"),
+      env: {},
+      hostText,
+    });
+    const report = await ro.run();
+    expect(report.archivedTo).toBe(
+      "/host/state/companion-native/archive/companion/2026-08-13/session.jsonl",
+    );
+    expect(report.steps.join("\n")).not.toContain(CONTAINER.piHome);
+    expect(readRolloverState(join(dir, "state", "rollover.json"))?.last_archive).toBe(
+      report.archivedTo,
+    );
+  });
+
+  it("the first-run interview names the host's checkout and reviewed repo", async () => {
+    const { runner } = fakeDocker();
+    const ro = new CompanionRollover(cfg(), runner, {
+      statePath: join(dir, "state", "rollover.json"),
+      policyStatePath: join(dir, "state", "alert-policy.json"),
+      templatePath: join(repoRoot, "prompts", "companion-day-open.md"),
+      injectDir: join(dir, "repo", "inject", "companion"),
+      firstRunTemplatePath: join(repoRoot, "prompts", "companion-first-run.md"),
+      firstRunMarkerPath: join(dir, "state", "companion", "first-run.json"),
+      now: () => new Date("2026-08-14T09:00:00Z"),
+      env: {},
+      hostText,
+    });
+    const report = await ro.run();
+    const delivered = readFileSync(report.interviewFile!, "utf8");
+    expect(delivered).toContain("/host/checkout");
+    expect(delivered).toContain("/host/reviewed");
+    expect(delivered).not.toMatch(/(^|[\s`(])\/workspace\b/m);
+    expect(delivered).not.toMatch(/(^|[\s`(])\/reviewed-repo\b/m);
+    expect(report.interview).toBe(delivered); // the report says what was delivered
+  });
+
+  it("without a translator (the container) the text is delivered as written", async () => {
+    const { runner } = fakeDocker();
+    const report = await rollover(runner, { firstRun: true }).run();
+    expect(readFileSync(report.interviewFile!, "utf8")).toContain("`/workspace`");
+  });
 });
 
 describe("ops-day derivation", () => {
@@ -435,6 +554,33 @@ describe("carry items", () => {
     expect(text).not.toContain("chatter"); // notice tier is not "unresolved"
   });
 
+  // A cause that routed again after its window restarted its window's
+  // `folds`; the day's repeats are `folded`. MUTATION: print `folds` — red.
+  it("carries over the day's folded repeats, not only the last window's", () => {
+    const policyPath = join(dir, "state", "alert-policy.json");
+    mkdirSync(dirname(policyPath), { recursive: true });
+    writeFileSync(
+      policyPath,
+      JSON.stringify({
+        day: "2026-08-13",
+        causes: {
+          "daemon-stale": {
+            day: "2026-08-13",
+            lastAt: 1,
+            lastTier: "alert",
+            folds: 0,
+            bypassed: false,
+            routed: 2,
+            folded: 3,
+          },
+        },
+      }),
+    );
+    expect(openAlerts(join(dir, "no-alerts"), policyPath, "2026-08-14")).toContain(
+      "+3 folded repeats",
+    );
+  });
+
   it("quotes the alert knobs from config", () => {
     expect(alertKnobs(cfg({ cooldown_min: 20, overdue_grace_min: 30 }))).toContain(
       "per-cause cooldown: 20 min",
@@ -446,6 +592,7 @@ describe("day-open rendering", () => {
   it("fills every placeholder and leaves none behind", () => {
     const out = renderDayOpen(TEMPLATE, {
       date: "2026-08-14",
+      timezone: "Asia/Tokyo",
       digest: "digest text",
       yesterday_summary: "summary text",
       yesterday_tail: "tail text",
@@ -456,6 +603,7 @@ describe("day-open rendering", () => {
     expect(out).not.toMatch(/\{\{\w+\}\}/);
     for (const v of [
       "2026-08-14",
+      "(Asia/Tokyo)",
       "digest text",
       "summary text",
       "tail text",
@@ -470,6 +618,7 @@ describe("day-open rendering", () => {
   it("renders an empty source as an explicit em dash, never a blank section", () => {
     const out = renderDayOpen(TEMPLATE, {
       date: "2026-08-14",
+      timezone: "UTC",
       digest: "",
       yesterday_summary: "",
       yesterday_tail: "  ",
@@ -1018,5 +1167,271 @@ describe("alert-policy persistence and the Warsaw day boundary", () => {
     const policy = new AlertPolicy(20, () => new Date("2026-08-14T09:00:00Z"));
     expect(policy.decide(alert("y")).action).toBe("route");
     expect(policy.decide(alert("y")).action).toBe("fold");
+  });
+});
+
+describe("who said what yesterday", () => {
+  // The inject bridge delivers every wake — the day-open itself, the
+  // first-run interview, the TUI's asks, the inbox's alerts — through pi's
+  // USER role, marked with `<!-- qcr-inject:<file> -->`. A transcript reader
+  // that trusts the role hands the owner words he never typed.
+  // MUTATION: drop the marker check in parseConversation — this fails.
+  it("a user-role turn carrying the inject bridge's marker is automated, never the owner's", () => {
+    const jsonl = [
+      JSON.stringify({
+        role: "user",
+        content: [
+          {
+            type: "text",
+            text: `Good morning. It's **2026-08-13**.\n\n${injectMarker("2026-08-13-day-open.md")}`,
+          },
+        ],
+      }),
+      JSON.stringify({ role: "assistant", content: "quiet night" }),
+      JSON.stringify({ role: "user", content: "thanks" }),
+    ].join("\n");
+    const turns = parseConversation(jsonl);
+    const summary = compactConversation(turns, undefined, "Casey");
+    expect(summary).toContain("3 turns (1 from Casey, 1 automated)");
+    expect(summary).toContain("- **automated**: Good morning.");
+    expect(summary).toContain("- **Casey**: thanks");
+    expect(summary).not.toContain("**Casey**: Good morning");
+    expect(summary).not.toContain("qcr-inject"); // the marker is plumbing, not content
+    const tail = conversationTail(turns);
+    expect(tail).toContain("- **automated**: Good morning.");
+    expect(tail).not.toContain("**the operator**: Good morning");
+  });
+});
+
+describe("the day-open's template is filled in one pass", () => {
+  const sources = (over: Partial<Parameters<typeof renderDayOpen>[1]> = {}) => ({
+    date: "2026-08-14",
+    timezone: "UTC",
+    digest: "d",
+    yesterday_summary: "s",
+    yesterday_tail: "t",
+    open_alerts: "ALERT-LIST",
+    snapshot_summary: "b",
+    alert_knobs: "k",
+    ...over,
+  });
+
+  // MUTATION: substitute key by key (a replaceAll per placeholder) — the
+  // summary's literal `{{open_alerts}}` becomes the alert list.
+  it("a placeholder spelled inside carried text stays literal — no later key rewrites it", () => {
+    const out = renderDayOpen(
+      TEMPLATE,
+      sources({ yesterday_summary: "we talked about the {{open_alerts}} slot" }),
+    );
+    expect(out).toContain("we talked about the {{open_alerts}} slot");
+    expect(out.split("ALERT-LIST")).toHaveLength(2); // its own section only
+  });
+
+  // MUTATION: pass the value as a replacement STRING — `$&`, `$$` and the
+  // rest are rewritten.
+  it("dollar sequences in carried text are verbatim", () => {
+    const text = "spent $$5, then $& and $' and $` and $1";
+    const out = renderDayOpen(TEMPLATE, sources({ yesterday_tail: text }));
+    expect(out).toContain(text);
+  });
+
+  it("the first-run interview fills the same way", () => {
+    const template = readFileSync(join(repoRoot, "prompts", "companion-first-run.md"), "utf8");
+    const out = renderFirstRun(template, {
+      date: "2026-08-14",
+      owner: "Casey $& {{date}}",
+      snapshot_summary: "",
+    });
+    expect(out).toContain("**Casey $& {{date}}**");
+  });
+});
+
+describe("what the day-open says about time and the board", () => {
+  const statePath = (): string => join(dir, "state", "rollover.json");
+  const snapshot = (over: Partial<StatusSnapshot>): StatusSnapshot => ({
+    written_at: "2026-08-14T08:00:00Z",
+    dry_run: true,
+    prs: [],
+    running_rounds: 0,
+    total_spend_usd: 10,
+    today_spend_usd: 0.5,
+    heartbeat: "2026-08-14T08:00:00Z",
+    ...over,
+  });
+  const pr = (number: number): StatusSnapshot["prs"][number] => ({
+    number,
+    state: "reviewing",
+    title: `pr ${number}`,
+    head_sha: "a",
+    stale_recheck: 0,
+  });
+  const writeFeed = (snap: StatusSnapshot): void => {
+    mkdirSync(join(dir, "feed"), { recursive: true });
+    writeFileSync(join(dir, "feed", "snapshot.json"), JSON.stringify(snap));
+  };
+
+  // MUTATION: put "(Europe/Warsaw)" back into the template — this fails.
+  it("names the configured ops zone — UTC on a default install — never a hard-coded one", async () => {
+    writeRolloverState(statePath(), { last_open_date: "2026-08-13", updated_at: "" });
+    const utc = await rollover(fakeDocker({ "ls -1t": "" }).runner).run();
+    expect(utc.dayOpen).toContain("It's **2026-08-14** (UTC)");
+    expect(utc.dayOpen).not.toContain("Warsaw");
+    writeRolloverState(statePath(), { last_open_date: "2026-08-13", updated_at: "" });
+    const ny = await rollover(fakeDocker({ "ls -1t": "" }).runner, {
+      timeZone: "America/New_York",
+    }).run();
+    expect(ny.dayOpen).toContain("It's **2026-08-14** (America/New_York)");
+  });
+
+  // The feed copy is written by the companion channels, which are wired only
+  // AFTER the rollover: at the rollover it is the last session's — yesterday's.
+  // MUTATION: read only the feed file in buildDayOpen — this fails.
+  it("the board is the freshest snapshot the TUI holds, not the feed's copy from yesterday", async () => {
+    writeRolloverState(statePath(), { last_open_date: "2026-08-13", updated_at: "" });
+    writeFeed(
+      snapshot({ written_at: "2026-08-13T21:00:00Z", prs: [pr(1)], today_spend_usd: 9.99 }),
+    );
+    const live = snapshot({ written_at: "2026-08-14T08:59:00Z", prs: [pr(1), pr(2)] });
+    const report = await rollover(fakeDocker({ "ls -1t": "" }).runner, {
+      snapshot: () => live,
+    }).run();
+    expect(report.dayOpen).toContain("2 tracked PRs");
+    expect(report.dayOpen).toContain("$0.50 today");
+    expect(report.dayOpen).not.toContain("$9.99");
+  });
+
+  // MUTATION: drop the stale check in snapshotSummary — yesterday's spend
+  // reads as today's.
+  it("a snapshot from an earlier ops day is said to be stale, and its day's spend is never 'today'", async () => {
+    writeRolloverState(statePath(), { last_open_date: "2026-08-13", updated_at: "" });
+    writeFeed(
+      snapshot({ written_at: "2026-08-13T21:00:00Z", prs: [pr(1)], today_spend_usd: 9.99 }),
+    );
+    const report = await rollover(fakeDocker({ "ls -1t": "" }).runner, {
+      snapshot: () => undefined, // the TUI has not polled yet
+    }).run();
+    expect(report.dayOpen).toMatch(/STALE — the newest board snapshot is from 2026-08-13/);
+    expect(report.dayOpen).toContain("$9.99 on 2026-08-13");
+    expect(report.dayOpen).not.toContain("$9.99 today");
+  });
+
+  it("the first-run interview takes the same board", async () => {
+    writeFeed(snapshot({ written_at: "2026-08-13T21:00:00Z", prs: [pr(1)] }));
+    const live = snapshot({ written_at: "2026-08-14T08:59:00Z", prs: [pr(1), pr(2), pr(3)] });
+    const report = await rollover(fakeDocker().runner, {
+      firstRun: true,
+      snapshot: () => live,
+    }).run();
+    expect(report.interview).toContain("3 tracked PRs");
+  });
+});
+
+describe("a conversation longer than the bounded read", () => {
+  const statePath = (): string => join(dir, "state", "rollover.json");
+
+  /** Answers `tail -c N` with the last N bytes of `file`, as tail does. */
+  function tailDocker(file: string): DockerRunner {
+    return async (argv) => {
+      const script = argv[argv.length - 1] ?? "";
+      if (script.includes("ls -1t")) return OK("/x/abc.jsonl\n");
+      const m = /tail -c (\d+)/.exec(script);
+      if (m) return OK(Buffer.from(file, "utf8").subarray(-Number(m[1])).toString("utf8"));
+      return OK();
+    };
+  }
+  const turnLine = (i: number): string =>
+    JSON.stringify({
+      role: i % 2 === 0 ? "user" : "assistant",
+      content: `turn ${String(i).padStart(4, "0")} ${"x".repeat(900)}`,
+    });
+
+  // MUTATION: drop the partial flag from readConversation — the suffix's
+  // first turns are presented as how yesterday opened.
+  it("is said to be partial: its turn count and its opening are not claimed for the whole day", async () => {
+    writeRolloverState(statePath(), { last_open_date: "2026-08-13", updated_at: "" });
+    const big = Array.from({ length: 1000 }, (_, i) => turnLine(i)).join("\n");
+    expect(Buffer.byteLength(big)).toBeGreaterThan(CONVERSATION_READ_BYTES);
+    const report = await rollover(tailDocker(big)).run();
+    expect(report.dayOpen).not.toContain("How it opened");
+    expect(report.dayOpen).toContain("**Earliest turns read**");
+    expect(report.dayOpen).toMatch(/only its last 400 KB could be read/);
+    expect(report.dayOpen).not.toContain("turn 0000"); // the real opening was never read
+    expect(report.dayOpen).not.toMatch(/Yesterday: \d+ turns \(/);
+  });
+
+  it("a conversation inside the bound is whole — its opening is the day's", async () => {
+    writeRolloverState(statePath(), { last_open_date: "2026-08-13", updated_at: "" });
+    const small = Array.from({ length: 10 }, (_, i) => turnLine(i)).join("\n");
+    const report = await rollover(tailDocker(small)).run();
+    expect(report.dayOpen).toContain("How it opened");
+    expect(report.dayOpen).toContain("turn 0000");
+    expect(report.dayOpen).toMatch(/Yesterday: 10 turns \(5 from the operator\)/);
+  });
+});
+
+describe("overlapping starts on the same new day", () => {
+  const statePath = (): string => join(dir, "state", "rollover.json");
+  const lockPath = (): string => `${statePath()}.lock`;
+
+  // Both starts read "yesterday" before either records today; without a
+  // lock around check → kill → record, the later one passes the final check
+  // and its kill ends the conversation the earlier one just spawned.
+  // MUTATION: drop the lock in run() — B kills.
+  it("the later start never kills while the earlier one is between its check and its record", async () => {
+    writeRolloverState(statePath(), { last_open_date: "2026-08-13", updated_at: "" });
+    let releaseA!: () => void;
+    const gateA = new Promise<void>((r) => (releaseA = r));
+    let reachedA!: () => void;
+    const aAtKill = new Promise<void>((r) => (reachedA = r));
+    const runnerA: DockerRunner = async (argv) => {
+      if (argv.includes("kill-session")) {
+        reachedA();
+        await gateA;
+      }
+      return OK(); // no previous conversation: the listing answers empty
+    };
+    const a = rollover(runnerA).run();
+    await aAtKill;
+
+    const killsB: string[][] = [];
+    const runnerB: DockerRunner = async (argv) => {
+      if (argv.includes("kill-session")) killsB.push(argv);
+      return OK();
+    };
+    const b = await rollover(runnerB).run();
+    expect(killsB).toEqual([]);
+    expect(b.dayOpenFile).toBeUndefined();
+    expect(b.stoodDown).toMatch(/another start is rolling the day over/);
+    expect(readRolloverState(statePath())?.last_open_date).toBe("2026-08-13");
+
+    releaseA();
+    const ra = await a;
+    expect(ra.stoodDown).toBeUndefined();
+    expect(ra.dayOpenFile).toBeDefined();
+    expect(readRolloverState(statePath())?.last_open_date).toBe("2026-08-14");
+    expect(existsSync(lockPath())).toBe(false); // released
+  });
+
+  it("the lock is released on a deferral too", async () => {
+    writeRolloverState(statePath(), { last_open_date: "2026-08-13", updated_at: "" });
+    const runner: DockerRunner = async (argv) =>
+      argv.includes("kill-session")
+        ? { ok: false, stdout: "", stderr: "Error response from daemon: timeout", code: 1 }
+        : OK();
+    const report = await rollover(runner).run();
+    expect(report.deferred).toMatch(/could not stop the companion session/);
+    expect(existsSync(lockPath())).toBe(false);
+  });
+
+  // A start that died holding the lock must not hold every later morning.
+  it("a lock older than the stale bound is a dead start's: taken, and the day rolls over", async () => {
+    writeRolloverState(statePath(), { last_open_date: "2026-08-13", updated_at: "" });
+    writeFileSync(lockPath(), "qcr-tui 1 2026-08-14T08:00:00Z\n");
+    const old = (Date.now() - ROLLOVER_LOCK_STALE_MS - 60_000) / 1000;
+    utimesSync(lockPath(), old, old);
+    const report = await rollover(fakeDocker({ "ls -1t": "" }).runner).run();
+    expect(report.stoodDown).toBeUndefined();
+    expect(report.dayOpenFile).toBeDefined();
+    expect(existsSync(lockPath())).toBe(false);
   });
 });

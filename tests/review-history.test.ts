@@ -443,13 +443,26 @@ describe("structure", () => {
     const src = readFileSync(join(root, "src/reviewhistory.ts"), "utf8");
     const imports = [...src.matchAll(/^import[^;]*from "([^"]+)";/gm)].map((m) => m[1]);
     const IDENTITY = "@quickchatai/pi-quickreview/src/identity.js";
-    expect(imports.sort()).toEqual(["./config.js", "./github.js", "./state.js", IDENTITY].sort());
+    expect(imports.sort()).toEqual(
+      [
+        "./config.js",
+        "./feedbackprefix.js",
+        "./github.js",
+        "./mappool.js",
+        "./state.js",
+        IDENTITY,
+      ].sort(),
+    );
     // Every import is type-only, except the pure identity rules (whose own
-    // imports are type-only in turn, so the gate stays out of reach).
+    // imports are type-only in turn, so the gate stays out of reach) and the
+    // import-free mapPool and feedback-prefix leaves.
     // MUTATION: import a value from the gate or the adapter here, or give
-    // identity.ts a runtime import — this fails.
+    // identity.ts, mappool.ts or feedbackprefix.ts a runtime import — this fails.
     for (const m of src.matchAll(/^import[^;]*from "([^"]+)";/gm))
-      if (m[1] !== IDENTITY) expect(m[0]).toMatch(/^import type /);
+      if (m[1] !== IDENTITY && m[1] !== "./mappool.js" && m[1] !== "./feedbackprefix.js")
+        expect(m[0]).toMatch(/^import type /);
+    expect(readFileSync(join(root, "src/mappool.ts"), "utf8")).not.toMatch(/^import /m);
+    expect(readFileSync(join(root, "src/feedbackprefix.ts"), "utf8")).not.toMatch(/^import /m);
     const identity = readFileSync(join(root, "packages/pi-plugin/src/identity.ts"), "utf8");
     for (const m of identity.matchAll(/^import[^;]*;/gm)) expect(m[0]).toMatch(/^import type /);
     // The source interface is read-shaped: a search and a per-PR read.

@@ -17,8 +17,9 @@ export function releasing(session: RuntimeSession, after: () => void): RuntimeSe
     followUp: (text, options) => session.followUp(text, options),
     steer: (text, options) => session.steer(text, options),
     abort: () => session.abort(),
+    ...(session.charge ? { charge: (event) => session.charge!(event) } : {}),
     subscribe: (listener, options) => session.subscribe(listener, options),
-    ...(session.compact ? { compact: () => session.compact!() } : {}),
+    ...(session.compact ? { compact: (limits) => session.compact!(limits) } : {}),
     stats: () => session.stats(),
     dispose: async () => {
       try {

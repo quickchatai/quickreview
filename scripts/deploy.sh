@@ -272,12 +272,12 @@ upstream_commit() {
 # One pin, two spellings that must agree. Empty on EITHER side is fatal: a pin
 # we cannot read is a pin we cannot verify, and this script never guesses.
 check_pin() {
-  local label="$1" a_where="$2" a="$3" b_where="$4" b="$5"
+  local label="$1" a_where="$2" a="$3" b_where="$4" b="$5" what="${6:-$1 pin}"
   [[ -n "$a" ]] || die "$a_where has no $label pin — cannot verify it"
   [[ -n "$b" ]] || die "$b_where has no $label pin — cannot verify it"
   if [[ "$a" != "$b" ]]; then
     cat >&2 <<EOF
-$SELF: $label pin mismatch — refusing to deploy.
+$SELF: $what mismatch — refusing to deploy.
 
     $a_where = "$a"
     $b_where = "$b"
@@ -348,12 +348,7 @@ base_clone_dir() {
   echo "${tail:-repo}"
 }
 
-first_inventory_host() {
-  [[ -f "$INVENTORY" ]] || return 0
-  awk '/^[[:space:]]*[#;]/ { next }
-       /^[[:space:]]*\[/   { next }
-       NF { print $1; exit }' "$INVENTORY"
-}
+first_inventory_host() { qcr_first_inventory_host "$INVENTORY"; }
 
 # ---- pre-flight --------------------------------------------------------------
 
@@ -459,7 +454,7 @@ fi
 # runtime dir, and one named for something the release image keeps under the app
 # root would be mounted over it. tests/deploy.test.ts pins this list against the
 # updater's mounts and the image's COPY lines.
-BASE_CLONE_RESERVED=(.git .claude node_modules state wt archive commands digest inject verdict memory notes ledger.md AGENTS.override.md pihome dist packages package.json package-lock.json src extensions agents prompts seeds profiles schemas scripts config.example.toml docker docker-compose.yml tests)
+BASE_CLONE_RESERVED=(.git .claude node_modules state wt archive commands digest inject verdict memory notes ledger.md AGENTS.override.md BUILD_SHA pihome dist packages package.json package-lock.json src extensions agents prompts seeds profiles schemas scripts config.example.toml docker docker-compose.yml tests)
 for reserved in "${BASE_CLONE_RESERVED[@]}"; do
   if [[ "$CLONE_DIR" == "$reserved" ]]; then
     die "base clone name '$CLONE_DIR' is a runtime or build directory of the sandbox root — set [github] clone_dir to a free name"
@@ -488,10 +483,7 @@ CFG_DRY_RUN="$(awk '/^\[/ { exit } /^[[:space:]]*dry_run[[:space:]]*=/ { sub(/^[
 # 2. the pi pin must agree, and must not be the placeholder
 CFG_PI="$(config_pi_version || true)"
 GV_PI="$(group_vars_pi_version || true)"
-[[ -n "$CFG_PI" ]] || die "config.toml has no [pi] version key — cannot verify the pin"
-[[ -n "$GV_PI" ]] || die "group_vars/all.yml has no pi_version key — cannot verify the pin"
-
-if [[ "$GV_PI" == "PIN-ME" ]]; then
+if [[ "$GV_PI" == "PIN-ME" && -n "$CFG_PI" ]]; then
   cat >&2 <<EOF
 $SELF: the ansible pin is still the placeholder.
 
@@ -505,19 +497,10 @@ EOF
   exit 1
 fi
 
-if [[ "$CFG_PI" != "$GV_PI" ]]; then
-  cat >&2 <<EOF
-$SELF: pi version mismatch — refusing to deploy.
-
-    config.toml   [pi] version = "$CFG_PI"
-    group_vars    pi_version   = "$GV_PI"
-
-Deploying would change the pinned pi version on the VM. That is a deliberate
-act: reconcile the two by hand (and package.json's "qcrPi" block) and cut a new
-release, so CI builds the image against the new pin.
-EOF
-  exit 1
-fi
+check_pin "pi" \
+  'config.toml   [pi] version' "$CFG_PI" \
+  'group_vars    pi_version  ' "$GV_PI" \
+  "pi version"
 
 # 2b. the OpenViking pins must agree too. Same discipline as pi: the
 # memory engine never floats, and a rebase of the vendored fork that nobody
@@ -760,10 +743,20 @@ trap 'rm -rf "$WORK_DIR"' EXIT
 UPDATE_CONF_SRC="$WORK_DIR/update.conf"
 ANSIBLE_CMD=()
 if [[ "$MODE" == provision ]]; then
+  # `[github] auth` picks the GitHub credential the playbook ships: the App's
+  # files ("app", also when the key is absent) or the account's github_token.
+  GITHUB_AUTH="$(config_table_key github auth || true)"
+  GITHUB_AUTH="${GITHUB_AUTH:-app}"
+  [[ "$GITHUB_AUTH" == app || "$GITHUB_AUTH" == user ]] ||
+    die "[github] auth = \"$GITHUB_AUTH\" in $CONFIG — expected \"app\" or \"user\""
   ANSIBLE_CMD=(ansible-playbook -i "$INVENTORY" "$PLAYBOOK"
     -e "base_clone_dir=$CLONE_DIR" -e "secrets_src=$SECRETS_SRC"
     -e "slack_bot_token_file=$SLACK_BOT_TOKEN_FILE" -e "slack_app_token_file=$SLACK_APP_TOKEN_FILE"
+    -e "github_auth=$GITHUB_AUTH"
     -e "update_conf_src=$UPDATE_CONF_SRC")
+  # One VM: the inventory's first host, whose host vars render the run spec.
+  PROVISION_HOST="$(first_inventory_host)"
+  [[ -n "$PROVISION_HOST" ]] && ANSIBLE_CMD+=(--limit "$PROVISION_HOST")
 fi
 
 # Ansible's `| bool`: its BOOLEANS_TRUE set (quoted or not, any case) is true,
@@ -824,12 +817,17 @@ BOOT_CMDS=(
 # server's own readiness (the embedder it probes included); the search runs from
 # the DAEMON's container, as a round would make it: the sidecar's name resolves,
 # the reviewer key authenticates, a vector search answers
-# (scripts/memory-search-check.mjs, which the image carries).
+# (scripts/memory-search-check.mjs, which the image carries). The search first
+# exits MEMORY_NO_KEY_RC when the VM holds no reviewer key: only a running
+# server can mint one (onboarding's memory step, after the first release), and
+# only `provision` ships it, so a first release has none to search with.
+MEMORY_NO_KEY_RC=3
 memory_ready_cmd() {
   echo "sudo docker exec $MEMORY_CONTAINER curl -fsS http://127.0.0.1:$OV_PORT/ready"
 }
+memory_key_path() { echo "$SANDBOX_ROOT_EFF/secrets/$OV_REVIEWER_KEY_FILE"; }
 memory_search_cmd() {
-  echo "sudo docker exec $CONTAINER node $APP_ROOT/scripts/memory-search-check.mjs --base http://$MEMORY_CONTAINER:$OV_PORT --key-file /opt/quickreview/secrets/$OV_REVIEWER_KEY_FILE"
+  echo "sudo sh -c 'test -e $(memory_key_path) || exit $MEMORY_NO_KEY_RC' && sudo docker exec $CONTAINER node $APP_ROOT/scripts/memory-search-check.mjs --base http://$MEMORY_CONTAINER:$OV_PORT --key-file /opt/quickreview/secrets/$OV_REVIEWER_KEY_FILE"
 }
 
 # ---- the run spec ---------------------------------------------------------------
@@ -1089,7 +1087,7 @@ release_problem() {
 # updater's pull. scripts/vm-ghcr-login.sh records the expiry on this
 # controller; release and verify read it back. Within GHCR_WARN_DAYS of it
 # (or past it) the plan line starts with WARNING. Warn only, never a refusal.
-GHCR_WARN_DAYS=14
+GHCR_WARN_DAYS=$QCR_GHCR_WARN_DAYS
 GHCR_EXPIRY_LINE=""
 GHCR_EXPIRY_WARNS=0
 ghcr_expiry_status() {
@@ -1101,7 +1099,7 @@ ghcr_expiry_status() {
     return 0
   fi
   iso="$(head -1 "$file" | tr -d '[:space:]')"
-  epoch="$(date -u -d "$iso" +%s 2>/dev/null || date -u -j -f '%Y-%m-%dT%H:%M:%SZ' "$iso" +%s 2>/dev/null || true)"
+  epoch="$(qcr_ghcr_expiry_epoch "$iso")"
   if [[ -z "$epoch" ]]; then
     GHCR_EXPIRY_LINE="WARNING — the recorded ghcr token expiry in $file ('$iso') is not a date; re-run scripts/vm-ghcr-login.sh"
     GHCR_EXPIRY_WARNS=1
@@ -1352,11 +1350,19 @@ memory_probe() {
   fi
 }
 check_memory_sidecar() {
-  local wait_s="${QC_MEMORY_WAIT_S:-240}" waited=0 which out=""
+  local wait_s="${QC_MEMORY_WAIT_S:-240}" waited=0 which out="" rc
   for which in ready search; do
     echo "--- memory sidecar $which (${wait_s}s budget shared by both checks, $((wait_s - waited))s left)"
     while :; do
-      out="$(memory_probe "$which" 2>&1)" && { echo "$out"; break; }
+      rc=0
+      out="$(memory_probe "$which" 2>&1)" || rc=$?
+      (( rc == 0 )) && { echo "$out"; break; }
+      # No reviewer key on the VM: nothing to search with, and no wait makes one.
+      if [[ "$which" == search && $rc -eq $MEMORY_NO_KEY_RC ]]; then
+        [[ -z "$out" ]] || echo "$out"
+        note "memory sidecar search NOT checked: no reviewer key on the VM ($(memory_key_path)). A first release has none: the running server mints it (the onboarding memory step), and the next \`$SELF provision\` ships it. Until then memory health reports the missing key; rounds run without memory"
+        break
+      fi
       if (( waited >= wait_s )); then
         echo "$out"
         echo "$SELF: CHECK FAILED: memory sidecar $which — the daemon would run memory-less; read 'sudo docker logs --tail 100 $MEMORY_CONTAINER'" >&2
@@ -1367,8 +1373,15 @@ check_memory_sidecar() {
     done
   done
 }
+# Memory switched off in config.toml: the sidecar idles and serves no /ready
+# (src/openviking/sidecar-main.ts), so there is nothing to wait for — the
+# updater awaits none either (deploy/qcr-update.sh, sidecar-ready).
 if [[ "$OV_ENDPOINT" == remote ]]; then
-  check_memory_sidecar || FAILED=1
+  if [[ "$(config_table_key openviking enabled || true)" == false ]]; then
+    note "memory sidecar NOT checked: config.toml [openviking] enabled = false, so the sidecar idles and serves no /ready"
+  else
+    check_memory_sidecar || FAILED=1
+  fi
 fi
 
 if [[ $FAILED -ne 0 ]]; then
@@ -1378,8 +1391,9 @@ One or more post-deploy checks failed. Triage order (README §fallback):
   2. container not running       -> docker logs quickreview-sandbox --tail 100
   3. stale/absent status.json    -> the daemon is not writing its heartbeat; docker logs, then restart the container
   4. memory sidecar check failed -> docker logs quickreview-memory --tail 100
-  5. wrong image / bad release    -> 'release <previous version>', or the legacy image (deploy/ansible/README.md, Rollback);
-                                    the old state, pihome and host directories are the same ones, untouched
+  5. wrong image / bad release    -> fix forward: cut a patch release and 'release <that version>'. The first boot of the
+                                    new release has already migrated state.db, and an older image over it is not supported
+                                    (deploy/ansible/README.md, Rollback); the state is the new release's
 While the sandbox is down, run manual laptop ticks (`/auto-review <n>`) —
 NEVER concurrently with a live sandbox.
 EOF

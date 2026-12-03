@@ -623,6 +623,51 @@ describe("claudeReviewRun: one case at a time, through the driver", () => {
     expect(readClaudeSummary(out, c)!.fingerprint.model).toBeUndefined();
   });
 
+  // MUTATION: skip the out-of-selection sweep in prepareArmCases (armrun.ts) — this fails
+  it("a run drops another configuration's result outside its selection and keeps this one's", async () => {
+    const t = mkdtempSync(join(tmpdir(), "qcr-claude-"));
+    const { set, c, meta, store } = scratchCase(t);
+    const out = join(t, "run");
+    const lines: string[] = [];
+    const opts = {
+      set,
+      outDir: out,
+      store,
+      workRoot: join(t, "work"),
+      homeRoot: join(t, "homes"),
+      python: "python3",
+      driver: stubDriver(t, "ok"),
+      timeoutMin: 30,
+      keepTree: false,
+      env: { PATH: process.env.PATH, CLAUDE_CODE_OAUTH_TOKEN: "tok-123" },
+      readMeta: () => meta,
+      log: (l: string) => lines.push(l),
+    };
+    expect(await claudeReviewRun({ ...opts, resume: false })).toBe(0);
+    const fp = readClaudeSummary(out, c)!.fingerprint;
+    // two cases this run does not select: one another build reviewed, one this one did
+    const OLD = "o__r@1111111";
+    const SAME = "o__r@2222222";
+    for (const [id, f] of [
+      [OLD, { ...fp, qcr_commit: "an-older-build" }],
+      [SAME, fp],
+    ] as const) {
+      mkdirSync(join(out, "cases", id), { recursive: true });
+      writeFileSync(
+        join(out, "cases", id, "case-summary.json"),
+        JSON.stringify({ instance_id: id, arm: "claude", status: "ok", fingerprint: f }),
+      );
+      writeFileSync(join(out, "results", "all", `${id}.json`), "{}");
+    }
+    lines.length = 0;
+    expect(await claudeReviewRun({ ...opts, resume: true })).toBe(0);
+    expect(lines.join("\n")).toContain(`claude: ${OLD} (not in this run) was reviewed by`);
+    expect(existsSync(join(out, "results", "all", `${OLD}.json`))).toBe(false);
+    expect(existsSync(join(out, "cases", OLD, "case-summary.json"))).toBe(false);
+    expect(existsSync(join(out, "results", "all", `${SAME}.json`))).toBe(true);
+    expect(existsSync(join(out, "results", "all", `${c.instance_id}.json`))).toBe(true);
+  });
+
   it("a re-review drops the run's metrics — old scores never sit beside new reviews; a resume that skips every case keeps them", async () => {
     const t = mkdtempSync(join(tmpdir(), "qcr-claude-"));
     const { set, c, meta, store } = scratchCase(t);
@@ -644,8 +689,11 @@ describe("claudeReviewRun: one case at a time, through the driver", () => {
       log: (l: string) => lines.push(l),
     };
     expect(await claudeReviewRun({ ...opts, resume: false })).toBe(0);
-    // the run was scored…
-    writeFileSync(join(all, "metrics_ocr_round_1.json"), "{}\n");
+    // the run was scored (its round file lists the cases it scored, as the harness's do)…
+    writeFileSync(
+      join(all, "metrics_ocr_round_1.json"),
+      JSON.stringify({ eval_res: set.cases.map((x) => ({ instance_id: x.instance_id })) }),
+    );
     writeFileSync(join(all, "metrics_ocr_average.json"), "{}\n");
     // …a resume that re-reviews nothing leaves the score standing
     expect(await claudeReviewRun({ ...opts, resume: true })).toBe(0);
@@ -897,7 +945,7 @@ describe("withClaudeView: the view the eval scores, beside the harness's payload
     expect(v["bench"]).toEqual({
       claude_view: { source: "prose", comments: 2 },
       claude_prose_parsed: {
-        parser_version: 1,
+        parser_version: 2,
         findings: 2,
         paths_matched: 2,
         paths_unmatched: 0,
@@ -1110,6 +1158,44 @@ describe("claudeRebuildRun: the view for a finished run, no model and no network
     expect(renderClaudeReport(set, out, set.cases)).toContain(
       "$0.25 over 1 of 2 case(s) — 1 recorded none, so the total is at least this",
     );
+  });
+
+  // MUTATION: render aacrScoreTable(roundMetrics(…)) instead of aacrScoreTableFor (renderClaudeReport) — this fails
+  it("the report shows a saved evaluation's scores only for a selection that holds every case it scored", () => {
+    const t = mkdtempSync(join(tmpdir(), "qcr-claude-rebuild-"));
+    const { set, out, id } = finishedRun(t, rawResult());
+    const all = join(out, "results", "all");
+    const round = (ids: string[]): string =>
+      JSON.stringify({
+        summary: {
+          evaluated_instances: ids.length,
+          generated_notes: 3,
+          matched_semantic_notes: 1,
+          expected_notes: 2,
+          semantic_match_rate: 0.33,
+          semantic_recall_rate: 0.5,
+          semantic_f1: 0.4,
+          line_match_rate: 0.1,
+          line_recall_rate: 0.2,
+        },
+        eval_res: ids.map((instance_id) => ({ instance_id, comments: [] })),
+      });
+    // The saved evaluation scored the whole set…
+    writeFileSync(
+      join(all, "metrics_ocr_round_1.json"),
+      round(set.cases.map((c) => c.instance_id)),
+    );
+    expect(renderClaudeReport(set, out, set.cases)).toContain("| 1 | 2/2 | 3 |");
+    // …so a report of one case shows no score as its own, and says why.
+    const one = renderClaudeReport(set, out, [set.cases[0]!]);
+    expect(one).not.toContain("| 1 | 2/1 |");
+    expect(one).toContain("| — | — | — | — | — | — | — | — | — |");
+    expect(one).toContain(
+      "_Scores not shown: the saved evaluation scored 2 case(s), not the 1 selected here.",
+    );
+    // An evaluation of exactly the shown case is its score.
+    writeFileSync(join(all, "metrics_ocr_round_1.json"), round([id]));
+    expect(renderClaudeReport(set, out, [set.cases[0]!])).toContain("| 1 | 1/1 | 3 |");
   });
 
   it("the report names the set's own dataset and preamble, never AACR-Bench's for another", () => {

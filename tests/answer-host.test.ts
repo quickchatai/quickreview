@@ -66,6 +66,8 @@ interface RigOptions {
   hasSession?: boolean;
   closed?: boolean;
   noPr?: boolean;
+  /** What the fake answer worker's `done` carries as the reply. */
+  reply?: string;
 }
 
 async function rig(o: RigOptions = {}) {
@@ -128,7 +130,7 @@ async function rig(o: RigOptions = {}) {
     extraEnv: {
       FAKE_WORKER_MODE: o.mode ?? "answer",
       FAKE_WORKER_OUT: join(base, "out"),
-      FAKE_WORKER_REPLY: "The change is safe: the null check is on line 12.",
+      FAKE_WORKER_REPLY: o.reply ?? "The change is safe: the null check is on line 12.",
       ...(o.hold ? { FAKE_WORKER_HOLD: "1" } : {}),
     },
     limits: { tickMs: 20, killGraceMs: 200, abortGraceMs: 200, wallGraceMs: 0 },
@@ -249,6 +251,7 @@ describe("an idle message is answered now", () => {
       may_post: false,
       posted: 0,
       est_usd: 0.05,
+      est_usd_final: true,
     });
     const row = r.store.getSessionCommand(id)!;
     expect(row.est_usd).toBe(0.05);
@@ -256,6 +259,20 @@ describe("an idle message is answered now", () => {
     // No round was opened for it.
     expect(r.store.roundsFor(PR)).toEqual([]);
     expect(r.events("answer_worker_settled")[0]).toMatchObject({ command_id: id, ok: true });
+  });
+
+  // MUTATION: take any string reply as the answer in AnswerHost.onSettled (drop the
+  // blank test) — the empty reply below is ok: true with reply "", and this fails.
+  it("a reply with no visible text is no reply: the result file says so, never ok with an empty reply", async () => {
+    for (const blank of ["", "  \n "]) {
+      const r = await rig({ reply: blank });
+      const out = (await r.message("is the null check enough?")) as Record<string, unknown>;
+      const id = out["command_id"] as string;
+      await until(idle(r));
+      expect(result(r, id)).toMatchObject({ ok: false, error: "the worker ended without a reply" });
+      expect(result(r, id)["reply"]).toBeUndefined();
+      expect(r.events("answer_worker_settled")[0]).toMatchObject({ command_id: id, ok: false });
+    }
   });
 
   it("a worker started for the answer does not count toward the crash-loop breaker", async () => {
@@ -435,6 +452,10 @@ describe("a round wake queued behind the answer worker", () => {
     expect(r.store.blockingSessionCommand(SESSION)).toBeUndefined();
     expect(result(r, id)).toMatchObject({ ok: false, error: "the fake answer failed" });
     expect(result(r, id)["reply"]).toBeUndefined();
+    // MUTATION: publish est_usd_final as true whatever the row says — the
+    // spend the failed worker reported before it closed reads as final; this fails.
+    // What it spent before it stopped is a figure, but not a final one.
+    expect(result(r, id)).toMatchObject({ est_usd: 0.05, est_usd_final: false });
     expect(r.store.heldWakes(PR)).toEqual([]);
     // The next command goes straight through.
     expect(() =>

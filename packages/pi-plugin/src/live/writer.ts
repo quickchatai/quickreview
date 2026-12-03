@@ -12,11 +12,12 @@
 // costs the session it watches.
 import { appendFileSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { isLensTool, LENS_WAVE_TOOL, lensIdOf, lensUsageOf } from "../lensresult.js";
+import { isLensTool, LENS_WAVE_TOOL, lensIdOf, lensResultsOf, lensUsageOf } from "../lensresult.js";
 import {
   LIVE_MAIN_FILE,
   lensLogName,
   resumePoint,
+  taskDirPhase,
   type LiveBody,
   type LiveDraft,
   type LiveEvent,
@@ -84,13 +85,7 @@ export function subagentExecutions(args: Bag): LiveExecution[] {
       /^Task file: [^\n]*[/]tasks(-sweep|-optional|-post)?[/]([^\n]+)\. Read it first;/,
     );
     const phase: LiveExecution["phase"] | undefined = pointer
-      ? pointer[1] === "-sweep"
-        ? "sweep"
-        : pointer[1] === "-optional"
-          ? "optional"
-          : pointer[1] === "-post"
-            ? "post"
-            : "plan"
+      ? taskDirPhase(`tasks${pointer[1] ?? ""}`)
       : undefined;
     const strategy = pointer?.[2]?.match(/@([a-z][a-z0-9-]*)\.md$/)?.[1];
     return [{ agent, ...(phase ? { phase } : {}), ...(strategy ? { strategy } : {}) }];
@@ -216,10 +211,7 @@ export function slimResult(raw: Bag, slot: number): LiveResult {
 /** `details.results` of a tool result, the records only (a non-record entry
  * has no slot). */
 function resultsOf(carrier: unknown): Bag[] {
-  const details = record(record(carrier)?.details);
-  return Array.isArray(details?.results)
-    ? details.results.filter((x): x is Bag => record(x) !== undefined)
-    : [];
+  return lensResultsOf(carrier).filter((x): x is Bag => record(x) !== undefined);
 }
 
 // ---- the file ----------------------------------------------------------------------
@@ -355,7 +347,12 @@ class Sink implements LiveSink {
   }
 
   private write(body: LiveBody, at = this.at()): void {
-    this.log.append({ ...body, at });
+    this.append(body, at);
+  }
+
+  /** True when the line reached the file. */
+  private append(body: LiveBody, at = this.at()): boolean {
+    return this.log.append({ ...body, at }) !== undefined;
   }
 
   feed(event: unknown): void {
@@ -550,7 +547,10 @@ class Sink implements LiveSink {
   }
 
   /** The children of a call that changed since its previous line. */
-  private changed(id: string, raw: readonly Bag[]): { n: number; results: LiveResult[] } {
+  private changed(
+    id: string,
+    raw: readonly Bag[],
+  ): { n: number; results: LiveResult[]; commit: () => void } {
     const before = this.sent.get(id) ?? [];
     const now: string[] = [];
     const results: LiveResult[] = [];
@@ -560,8 +560,9 @@ class Sink implements LiveSink {
       now.push(json);
       if (before[slot] !== json) results.push(slim);
     });
-    this.sent.set(id, now);
-    return { n: raw.length, results };
+    // The baseline moves only once the line is on disk (`commit`): a line
+    // that failed to append leaves the children it carried to the next one.
+    return { n: raw.length, results, commit: () => void this.sent.set(id, now) };
   }
 
   private writeUpdate(type: "tool_update", e: Bag, at: string): void {
@@ -569,8 +570,8 @@ class Sink implements LiveSink {
     const partial = record(e.partialResult);
     const mode = record(partial?.details)?.mode;
     const parent = text(e.parentToolCallId);
-    const { n, results } = this.changed(id, resultsOf(partial));
-    this.write(
+    const { n, results, commit } = this.changed(id, resultsOf(partial));
+    const written = this.append(
       {
         type,
         id,
@@ -582,6 +583,7 @@ class Sink implements LiveSink {
       },
       at,
     );
+    if (written) commit();
   }
 
   private toolEnd(e: Bag): void {

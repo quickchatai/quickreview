@@ -35,7 +35,13 @@
 import { appendFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { assetRoot } from "../assetroot.js";
-import { homeProfileLookup, loadOneShotConfig, repoScanHome, stateHome } from "../homes.js";
+import {
+  homeProfileLookup,
+  loadOneShotConfig,
+  namedStateHome,
+  repoScanHome,
+  stateHome,
+} from "../homes.js";
 import { refusalText, type ModelChoice, type RouteInput } from "../modelroute.js";
 import { isPinned, splitModelSpec, stripPins, tierSpec, type CoreConfig } from "../reviewconfig.js";
 import { PASS_TIER_ORDER, type PassTier } from "../types.js";
@@ -188,9 +194,10 @@ export function parseScanCommand(
 export { repoScanHome };
 
 /** Where this repo's scan keeps its state: `QCR_STATE_HOME` when the person
- * set one, else the repo's own home under the qcr state home. */
+ * named one (as the locator reads it: a relative value names none), else the
+ * repo's own home under the qcr state home. */
 export function scanStateHome(host: Pick<PluginHost, "env" | "cwd">): string {
-  return host.env["QCR_STATE_HOME"]?.trim()
+  return namedStateHome(host.env) !== undefined
     ? stateHome(host.env)
     : repoScanHome(host.env, host.cwd);
 }
@@ -290,7 +297,22 @@ function buildRepoScan(host: PluginHost, home: string, deps: ScanCommandDeps): R
       const cfg = scanConfigOf(loaded.cfg, root, profiles);
       if (flag.model === undefined) return { ok: true, cfg, replaced: 0, path: loaded.path };
       const stripped = stripPins(cfg);
-      return { ok: true, cfg: stripped.cfg, replaced: stripped.replaced, path: loaded.path };
+      // `[models] model` is the superseded pin: under `--model` the run keeps
+      // only its level (as /qcr-review does), so the login check never reads
+      // the config's own provider.
+      const level =
+        splitModelSpec(flag.model).thinking !== null
+          ? null
+          : splitModelSpec(cfg.models.model).thinking;
+      return {
+        ok: true,
+        cfg: {
+          ...stripped.cfg,
+          models: { ...stripped.cfg.models, model: level !== null ? `:${level}` : "" },
+        },
+        replaced: stripped.replaced,
+        path: loaded.path,
+      };
     } catch (err) {
       return {
         ok: false,

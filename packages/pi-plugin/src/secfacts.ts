@@ -758,7 +758,10 @@ function uniqueWithoutIndex(
     shape: string;
     model?: string;
   }[] = [];
-  for (const { file, hunks } of patchedFiles(files).patched) {
+  const read = patchedFiles(files);
+  // A code file that came without a patch may hold the uniqueness check.
+  const unread = read.unread.filter((p) => CODE_RE.test(p));
+  for (const { file, hunks } of read.patched) {
     if (file.status === "removed" || !CODE_RE.test(file.filename)) continue;
     const added = hunks
       .flatMap((h) => h.lines)
@@ -791,7 +794,9 @@ function uniqueWithoutIndex(
   }
   const check = "unique-without-index";
   if (candidates.length === 0)
-    return [fact(check, "clear", "the PR adds no uniqueness check in code")];
+    return unread.length > 0
+      ? [unreadFact(check, unread)]
+      : [fact(check, "clear", "the PR adds no uniqueness check in code")];
   if (io === null) return [fact(check, "unknown", NO_IO)];
   const listing = listFiles(
     io,
@@ -848,7 +853,9 @@ function uniqueWithoutIndex(
       ),
     );
   for (const why of untied) out.push(fact(check, "unknown", why));
-  if (clear.length)
+  // Patchless code files were not read: what was read is not a clearance.
+  if (unread.length > 0) out.push(unreadFact(check, unread));
+  else if (clear.length)
     out.push(fact(check, "clear", `every other uniqueness check is backed: ${clear.join(", ")}`));
   return out;
 }

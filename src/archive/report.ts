@@ -1,6 +1,6 @@
 import { STORE_LABELS, storeEntries } from "./status.js";
 import { archivedEventTotal } from "./rows.js";
-// `qcr archive status [--plan]` (docs/archiving.md §11): the
+// `qcr archive status [--plan]`: the
 // archiver's block as the daemon published it, the archive ledger, the
 // policy every `[archive]` knob sets — and, with --plan, the plan detail:
 // per-artifact counts and bytes, every held PR with its reason, the orphans.
@@ -64,9 +64,11 @@ function planLines(plan: ArchivePlan): string[] {
   out.push(
     `plan (computed here at ${plan.computed_at}, took ${plan.took_ms} ms, longest synchronous span ${plan.max_sync_span_ms} ms):`,
   );
+  // The closed PRs split into waiting, eligible and held; the archived-already
+  // PRs are a part of the eligible ones, said inside that count.
   out.push(
     `  registry: ${r.prs} PR(s) — ${r.open} open, ${r.closed} closed: ${r.waiting} inside the ${plan.after_days}-day window, ` +
-      `${r.eligible} eligible, ${r.held} held${r.archived ? `, ${r.archived} archived already` : ""}`,
+      `${r.eligible} eligible${r.archived ? ` (${r.archived} of them archived already)` : ""}, ${r.held} held`,
   );
   out.push(
     `  backlog: ${plan.backlog.prs} PR(s) · ${fmtBytes(plan.backlog.bytes)} · ` +

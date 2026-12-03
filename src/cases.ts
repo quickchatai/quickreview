@@ -71,7 +71,9 @@ import { ACTIVITY_SQL, prActivity } from "./pr-activity.js";
 //      that the case writer never covered, newest first, a couple a tick and
 //      only while the owed queue is short: ONE read of the PR's inline
 //      comments through the GitHub adapter (read-only, no gate — skipped when
-//      the reconcile sweep already read them), the outcome capture, then the
+//      the reconcile sweep already read them) — the bot's roots for the link
+//      facts, and the humans' replies, recorded like the sweep records them
+//      when the comment record lacks them — the outcome capture, then the
 //      sync. Each PR is marked done in `case_backfill`, so a restart resumes
 //      where it stopped. A failed read is a failed attempt: the PR stays owed,
 //      the backfill pauses (`backfillRetryMs`), and only after
@@ -112,6 +114,9 @@ import { ACTIVITY_SQL, prActivity } from "./pr-activity.js";
 // — never read as "none in flight".
 import { prAuthorOf as prAuthorOf } from "./pr-author.js";
 import { createHash } from "node:crypto";
+import { followChain } from "@quickchatai/pi-quickreview/src/finding-chain.js";
+import type { GithubIdentity } from "@quickchatai/pi-quickreview/src/identity.js";
+import { recordHumanReviewComments } from "./capture.js";
 import type { ReviewCommentFull } from "./github.js";
 import { cleanQuotedText, fenceAsData } from "./memory/datafence.js";
 import { formatEventTags, parseEventTags, parseHashTags } from "./memory/eventtags.js";
@@ -123,6 +128,7 @@ import type { RoundActivityGate } from "./memory/roundactivity.js";
 import type { DocumentPut, DocumentPutResult, MemoryStore } from "./memory/store.js";
 import {
   FINDING_FATES,
+  basisCitesReply,
   inCaptureWindow,
   markerTwins,
   parseCarriedTo,
@@ -467,6 +473,12 @@ export interface CaseFacts {
   members: CaseMember[];
   fate: FindingFate;
   replies: CaseReply[];
+  /** The record says a human replied — a posting's fate rests on a reply
+   * (`basisCitesReply`: a thread decision names its reply by id), or the
+   * outcome capture counted one — whether or not the comment record holds a
+   * reply to quote. With nothing quoted, the case then says the reply is not
+   * on record rather than that nobody replied. */
+  replyCited: boolean;
   /** Bot comments of the chain a human deleted. */
   deleted: Array<{ round_no: number; comment_id: number; at: string | null }>;
   /** Whole-review signals on the chain's rounds — about the review, never the finding. */
@@ -484,6 +496,10 @@ const fkey = (round: number, key: string): string => `${round}\u0000${key}`;
 /** A `finding_cases` row the writer may send: owed, with its bytes rendered.
  * Every batch takes the oldest first. */
 const WRITABLE_CASE = "state = 'pending' AND content IS NOT NULL";
+/** A `case_backfill` row marked done because the backfill gave up on it — its
+ * comments never read (`unread`), or its capture threw at every attempt (the
+ * `error (given up)` outcome the backfill writes) — not because it covered it. */
+const BACKFILL_GIVEN_UP = "(unread = 1 OR outcome LIKE 'error (given up)%')";
 const OWED_ORDER = "owed_since, name";
 
 /**
@@ -533,15 +549,12 @@ export function prCases(
   for (const root of roots) {
     const name = caseName(pr, root.round_no, root.finding_key);
     const members: CaseMember[] = [];
-    const seen = new Set<string>();
-    for (
-      let k: string | undefined = fkey(root.round_no, root.finding_key);
-      k !== undefined && !seen.has(k);
-      k = next.get(k)
-    ) {
-      seen.add(k);
-      const row = byKey.get(k);
-      if (!row) break;
+    for (const k of followChain(
+      fkey(root.round_no, root.finding_key),
+      (key) => next.get(key),
+      (key) => byKey.has(key),
+    )) {
+      const row = byKey.get(k)!;
       members.push({ row, outcome: fates.get(k) ?? null, comment: links.get(k) ?? null });
       caseOf.set(k, name);
     }
@@ -583,6 +596,9 @@ export function prCases(
     const humanResponse = uniqueReplies.length > 0 || deleted.length > 0;
     if (!humanResponse && !REACHED_FATES.includes(fate)) continue;
     const rounds = new Set(members.map((m) => m.row.round_no));
+    const replyCited = members.some(
+      (m) => (m.outcome?.human_replies ?? 0) > 0 || basisCitesReply(m.outcome?.basis),
+    );
     cases.push({
       repo: opts.repo,
       pr,
@@ -591,6 +607,7 @@ export function prCases(
       members,
       fate,
       replies: uniqueReplies,
+      replyCited,
       deleted,
       reviewSignals: reviewRows.filter((s) => s.round_no !== null && rounds.has(s.round_no)),
     });
@@ -610,6 +627,43 @@ const FATE_PHRASE: Record<FindingFate, string> = {
 
 function threadUrl(repo: string, pr: number, commentId: number): string {
   return `https://github.com/${repo}/pull/${pr}#discussion_r${commentId}`;
+}
+
+/**
+ * Which posting of a chain decided its fate: the first's own evidence when
+ * its basis is its own, else — down the chain, one `carried:` at a time —
+ * the later posting the evidence was carried from. `null` when no posting's
+ * evidence decided anything (no basis, or the close alone); `undefined` when
+ * a carried basis leads to a posting with no fate row to follow.
+ */
+export function decidingPosting(c: Pick<CaseFacts, "members">): CaseMember | null | undefined {
+  const basis = c.members[0]?.outcome?.basis ?? null;
+  if (basis === null || basis === "closed") return null;
+  let i = 0;
+  let b: string | null = basis;
+  while (b !== null && b.startsWith("carried:")) {
+    i++;
+    const next = c.members[i];
+    if (!next?.outcome) return undefined;
+    b = next.outcome.basis;
+  }
+  return c.members[i];
+}
+
+/** The line a chain of postings carries under its fate: which posting's
+ * evidence the fate rests on — never assumed to be the latest's. */
+function chainLine(c: CaseFacts): string {
+  const rounds = c.members.map((m) => m.row.round_no).join(", ");
+  const decided = decidingPosting(c);
+  const which =
+    decided === null
+      ? "no posting of it holds decisive evidence, so the fate above is the whole chain's"
+      : decided === undefined
+        ? "the fate above rests on a later posting's evidence, carried back to the first"
+        : decided === c.members[0]
+          ? `the fate above rests on round ${decided.row.round_no}'s posting, its own evidence the latest that decides`
+          : `the fate above rests on round ${decided.row.round_no}'s posting, carried back to the first`;
+  return `One finding across rounds ${rounds}: ${which}.`;
 }
 
 function postingLine(m: CaseMember): string {
@@ -658,7 +712,10 @@ export function renderCase(c: CaseFacts): string {
   if (o?.basis) tags["basis"] = tagValue(o.basis);
   if (posted) tags["posted"] = posted;
   if (decided) tags["decided"] = decided;
-  tags["replies"] = String(c.replies.length);
+  // Nothing quoted while the record says a human replied: the count is
+  // unknown, never 0.
+  const repliesUnknown = c.replies.length === 0 && c.replyCited;
+  if (!repliesUnknown) tags["replies"] = String(c.replies.length);
   if (firstComment) tags["thread"] = threadUrl(c.repo, c.pr, firstComment.comment_id);
 
   const out: string[] = [];
@@ -700,13 +757,17 @@ export function renderCase(c: CaseFacts): string {
   const why = o?.evidence ? ` — ${inline(o.evidence, 400)}` : "";
   const basis = o?.basis ? ` (basis: ${inline(o.basis, 60)})` : "";
   out.push(`Fate: ${FATE_PHRASE[c.fate]}${basis}${why}.${decided ? ` Decided ${decided}.` : ""}`);
-  if (c.members.length > 1)
-    out.push(
-      `One finding across rounds ${c.members.map((m) => m.row.round_no).join(", ")}: the fate above is the latest posting's, carried back to the first.`,
-    );
+  if (c.members.length > 1) out.push(chainLine(c));
 
-  out.push("", `## Human replies — ${c.replies.length}, attributed by role, never by name`);
-  if (c.replies.length === 0) out.push("No human replied in the finding's thread.");
+  out.push(
+    "",
+    `## Human replies — ${repliesUnknown ? "none on record" : c.replies.length}, attributed by role, never by name`,
+  );
+  if (repliesUnknown)
+    out.push(
+      "A human replied — the fate's evidence answers a reply — but no reply in the finding's thread is on record to quote.",
+    );
+  else if (c.replies.length === 0) out.push("No human replied in the finding's thread.");
   const quoted = c.replies.slice(0, CASE_LIMITS.replies);
   quoted.forEach((rep, i) => {
     const at = isoSecond(rep.at);
@@ -824,6 +885,11 @@ export interface CaseWriterDeps {
   /** `owner/repo` — the thread URLs. */
   repo: string;
   botLogin: string;
+  /** `[github]`'s identity: whose comments in the backfill's read are a
+   * human's, recorded like the sweep records them
+   * (`recordHumanReviewComments`). Absent ⇒ `botLogin` is taken as the App's
+   * login, and only its comments are not a human's. */
+  identity?: GithubIdentity;
   /** Backfill and write only while this is true — memory health. */
   healthy: () => boolean;
   /** Is a review round reading memory? (src/memory/roundactivity.ts.)
@@ -1277,6 +1343,9 @@ export class CaseWriter {
    * replies and deletions straight from it), which also moves the watermark
    * — a poisoned PR is not retried every tick.
    */
+  /** PRs whose late capture failed: not retried before this time (ms). */
+  private readonly lateRetryAt = new Map<number, number>();
+
   private async catchUpLate(out: CaseTick): Promise<void> {
     const moved = this.store.db
       .prepare(
@@ -1298,10 +1367,21 @@ export class CaseWriter {
       // The activity the capture is about to read: one arriving while it
       // runs is not in its fate, so it stays beyond the watermark and the
       // next tick catches it up.
-      const seen = this.activityOf(pr);
+      let seen = this.activityOf(pr);
+      const retryAt = this.lateRetryAt.get(pr);
+      if (retryAt !== undefined && nowMs < retryAt) continue;
       try {
         await this.deps.outcomes.capturePr(pr);
+        this.lateRetryAt.delete(pr);
       } catch (err) {
+        // The fate was not recaptured, so the watermark stays where it was: the
+        // recapture is still owed. The retry waits `backfillRetryMs`, so a PR
+        // whose capture always fails is not retried on every tick.
+        const prior = this.store.db
+          .prepare("SELECT comments_max, signals_max FROM case_activity_marks WHERE pr = ?")
+          .get(pr) as { comments_max: number; signals_max: number } | undefined;
+        if (prior) seen = { comments: prior.comments_max, signals: prior.signals_max };
+        this.lateRetryAt.set(pr, nowMs + this.cfg.backfillRetryMs);
         this.log(`cases: late capture of #${pr} failed — synced from state.db`, err);
       }
       try {
@@ -1392,7 +1472,19 @@ export class CaseWriter {
         }
       }
       try {
-        if (comments) this.deps.outcomes.observeBotComments(pr, comments);
+        if (comments) {
+          // The read returns the humans' replies with the bot's roots: one
+          // the comment record lacks (it predates capture, or its webhook and
+          // the sweep both missed it) is recorded, so the case quotes it.
+          recordHumanReviewComments(
+            this.store,
+            pr,
+            comments,
+            this.deps.identity ?? { auth: "app", bot_login: this.deps.botLogin, app_slug: "" },
+            "backfill",
+          );
+          this.deps.outcomes.observeBotComments(pr, comments);
+        }
         // The activity the capture is about to read, as for late activity: a
         // reply arriving while it runs stays beyond the watermark.
         const activity = this.activityOf(pr);
@@ -1417,7 +1509,8 @@ export class CaseWriter {
         mark.run({
           pr,
           done: giveUp ? 1 : 0,
-          unread: giveUp && unreadNote !== null ? 1 : 0,
+          // A PR given up on after a failed capture is re-queued daily too.
+          unread: giveUp ? 1 : 0,
           outcome: `error${giveUp ? " (given up)" : ""}: ${String(err).slice(0, 300)}`,
           at: this.ts(),
         });
@@ -1762,18 +1855,22 @@ export class CaseWriter {
     const oldest = this.store.db
       .prepare("SELECT MIN(owed_since) AS at FROM finding_cases WHERE state = 'pending'")
       .get() as { at: string | null };
+    // Off the queue is not covered: a PR given up on — its comments never
+    // read, or its capture throwing at every attempt — is counted apart.
+    const covered = this.store.db
+      .prepare(
+        `SELECT SUM(CASE WHEN ${BACKFILL_GIVEN_UP} THEN 0 ELSE 1 END) AS done,
+                SUM(CASE WHEN ${BACKFILL_GIVEN_UP} THEN 1 ELSE 0 END) AS given_up
+           FROM case_backfill WHERE done = 1`,
+      )
+      .get() as { done: number | null; given_up: number | null };
     const backfill =
       this.cfg.backfillDays <= 0
         ? null
         : {
             days: this.cfg.backfillDays,
-            done: (
-              this.store.db
-                .prepare("SELECT COUNT(*) AS n FROM case_backfill WHERE done = 1")
-                .get() as {
-                n: number;
-              }
-            ).n,
+            done: covered.done ?? 0,
+            given_up: covered.given_up ?? 0,
             remaining: this.backfillQueue(100_000).length,
           };
     return {

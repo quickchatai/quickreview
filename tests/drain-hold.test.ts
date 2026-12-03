@@ -596,6 +596,36 @@ describe("qcr drain on --hold", () => {
     expect(lines.join("\n")).toContain("HOLD: no boot lifts it");
   });
 
+  // A plain `on` over an operator's HOLD leaves the hold standing (the merge
+  // keeps it), and the daemon says so: the line follows its receipt, never
+  // the flag this invocation sent. MUTATION: pick the lift line from `hold`
+  // (the request) — this fails.
+  it("a plain drain on over a standing HOLD says no boot lifts it, never that the next boot will", async () => {
+    const lines: string[] = [];
+    const ssh = async (
+      _h: string,
+      _a: string[],
+      opts?: { stdin?: string },
+    ): Promise<RemoteResult> =>
+      opts?.stdin !== undefined
+        ? ok()
+        : ok(
+            JSON.stringify({
+              ok: true,
+              draining: true,
+              running_rounds: 0,
+              issuer: "operator",
+              hold: true,
+            }),
+          );
+    expect(
+      await runDrain(true, { cfg, ssh, log: (l) => lines.push(l), sleep: async () => {} }),
+    ).toBe(0);
+    const out = lines.join("\n");
+    expect(out).toContain("HOLD: no boot lifts it");
+    expect(out).not.toMatch(/auto-lifts/);
+  });
+
   it("fails when the daemon took a drain but did not confirm the hold", async () => {
     const lines: string[] = [];
     const ssh = async (

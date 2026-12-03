@@ -18,6 +18,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { RELEASE_IMAGE_REPO } from "../onboard/steps/compose.js";
 import { stateHome } from "../install.js";
+import { RELEASE_VERSION_RE } from "./deploy-process.js";
 import { parseRetunes, RETUNES_FILE, type RetunesRead } from "../setup/retunelog.js";
 import type { TuiConfig } from "../config.js";
 import type { App } from "./app.js";
@@ -40,11 +41,18 @@ import {
 } from "./design.js";
 import { Frame, displayWidth, rule, stripAnsi, truncate } from "./paint.js";
 import { dockerShArgv, transportOf, type RemoteResult, type SshRunner } from "./remote.js";
-import { CommandDrainSender, type DeployDrainSender } from "./deploy-drain.js";
+import {
+  CommandDrainSender,
+  droppedDeliveriesNote,
+  type DeployDrainSender,
+} from "./deploy-drain.js";
 import { isFreshHealth } from "./poll.js";
 import { chainOnPoll } from "./poll-hooks.js";
 import {
+  LOG_TAIL_MAX,
   MemoryDeployCeremonyStore,
+  deployTargetId,
+  type DeployCeremonyRecord,
   type DeployCeremonyStore,
   type DurableDeployPhase,
 } from "./deploy-ceremony.js";
@@ -53,6 +61,7 @@ export type { DeployDrainSender } from "./deploy-drain.js";
 import {
   configDrift,
   configDriftText,
+  instantMs,
   parseConfigFingerprint,
   pendingRetuneLines,
   pendingRetunes,
@@ -74,8 +83,15 @@ export interface UpdateStatus {
   revision?: string;
   /** The version of the last successful `qcr-update` run. */
   version?: string;
-  /** When that run finished. */
+  /** When that run ended, ISO 8601 extended (`2026-09-29T08:00:00Z`)
+   * whatever spelling the updater wrote. */
   at?: string;
+  /** When the config that run shipped was staged (deploy.sh's copy, before
+   * the run started), in the same spelling. The instant a re-tune is compared
+   * against: one written after it is not on the VM, however soon the run
+   * ended. Undefined when the updater recorded none (one provisioned before it
+   * did) — unknown, never `at`. */
+  configAt?: string;
 }
 
 const REVISION_RE = /^[0-9a-f]{7,40}$/;
@@ -104,7 +120,17 @@ export function parseUpdateStatus(stdout: string): UpdateStatus | undefined {
     const l = last as Record<string, unknown>;
     if (l.result === "ok" && typeof l.version === "string" && VERSION_RE.test(l.version)) {
       out.version = l.version;
-      if (typeof l.at === "string") out.at = l.at;
+      // The updater writes its compact stamp (`20260929T080000Z`); the tab
+      // and the re-tune comparison read one spelling, the extended one. A time
+      // that is neither is left out — unknown, never a guess.
+      const extended = (v: unknown): string | undefined => {
+        const ms = typeof v === "string" ? instantMs(v) : Number.NaN;
+        return Number.isFinite(ms) ? new Date(ms).toISOString().replace(".000Z", "Z") : undefined;
+      };
+      const at = extended(l.at);
+      if (at !== undefined) out.at = at;
+      const configAt = extended(l.config_at);
+      if (configAt !== undefined) out.configAt = configAt;
     }
   }
   return out;
@@ -112,7 +138,7 @@ export function parseUpdateStatus(stdout: string): UpdateStatus | undefined {
 
 /** The release version spelling deploy.sh accepts: X.Y.Z, optionally
  * -prerelease. It names an image tag; "latest" is not one. */
-export const VERSION_RE = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$/;
+export const VERSION_RE = RELEASE_VERSION_RE;
 
 /** The package the releases are published as: the daemon image's ghcr
  * repository (`ghcr.io/<org>/<name>`), the one the compose route pulls. */
@@ -193,7 +219,10 @@ export function configFingerprintArgv(cfg: TuiConfig): string[] {
   );
 }
 
-/** Container status straight from docker — works while it is stopped too. */
+/** Container status straight from docker — works while it is stopped too.
+ * Docker's name filter matches any name that CONTAINS the container's (the
+ * updater's `<container>-prev` rollback container among them), so each line
+ * carries its name and `parseContainerStatus` keeps the exact one. */
 export function containerStatusArgv(cfg: TuiConfig): string[] {
   return [
     ...(cfg.sudo_docker ? ["sudo"] : []),
@@ -203,8 +232,25 @@ export function containerStatusArgv(cfg: TuiConfig): string[] {
     "--filter",
     `name=${cfg.container}`,
     "--format",
-    "{{.Status}}",
+    "{{.Names}} {{.Status}}",
   ];
+}
+
+/** The status of the container named exactly `container` in a
+ * `containerStatusArgv` listing (`<names> <status>` per line; a name holds no
+ * space), or `""` when docker listed none by that name. */
+export function parseContainerStatus(stdout: string, container: string): string {
+  for (const line of stdout.split("\n")) {
+    const space = line.trim().indexOf(" ");
+    if (space < 0) continue;
+    const names = line.trim().slice(0, space).split(",");
+    if (names.some((n) => n.replace(/^\//, "") === container))
+      return line
+        .trim()
+        .slice(space + 1)
+        .trim();
+  }
+  return "";
 }
 
 /** The remote shell line hooks.powerRun streams: docker stop/start. */
@@ -225,9 +271,23 @@ export function powerSpawnArgv(cfg: TuiConfig, action: "stop" | "start"): string
 
 export const HEAD_ARGV = ["git", "rev-parse", "--short", "HEAD"];
 export const DIRTY_ARGV = ["git", "status", "--porcelain"];
-/** deploy.sh's own plan for a release, run locally. */
-export function planArgv(version: string): string[] {
-  return ["bash", "scripts/deploy.sh", "--dry-run", "release", version];
+/** deploy.sh's own plan for a release, run locally — for `vmHost`, the VM the
+ * tab reads (`deployHost`), named as QC_VM_HOST exactly as the release itself
+ * is, so the plan is the plan for that VM and not for deploy.sh's default. */
+export function planArgv(version: string, vmHost?: string): string[] {
+  const plan = ["bash", "scripts/deploy.sh", "--dry-run", "release", version];
+  return vmHost === undefined ? plan : ["env", `QC_VM_HOST=${vmHost}`, ...plan];
+}
+
+/** The VM a release from this tab goes to: the one it reads and drains,
+ * `[tui] ssh_host` on the ssh route. deploy.sh is told it (QC_VM_HOST), so it
+ * never falls back to its own default, the inventory's first host. Undefined
+ * when there is none to name — the local route reads and drains this
+ * machine's daemon, an empty host names nothing, and a host that would reach
+ * ssh as an option is no host — and then no deploy starts. */
+export function deployHost(cfg: TuiConfig): string | undefined {
+  if (transportOf(cfg) !== "ssh") return undefined;
+  return /^(?!-)[\x21-\x7e]+$/.test(cfg.ssh_host) ? cfg.ssh_host : undefined;
 }
 /** The chosen version's revision in the local checkout: its release tag. */
 export function versionRevArgv(version: string): string[] {
@@ -255,7 +315,9 @@ export function realLocalRunner(cwd: string): LocalRunner {
         resolvePromise({
           ok: err === null,
           stdout: String(stdout),
-          stderr: String(stderr),
+          // A spawn failure (no such binary, timeout) writes nothing to
+          // stderr: keep its cause so the failure explains itself.
+          stderr: String(stderr) !== "" || err === null ? String(stderr) : err.message,
           code: err === null ? 0 : 1,
         });
       });
@@ -271,21 +333,24 @@ export function parseBuildSha(
   stdout: string,
 ): { sha: string; at?: string; mode?: string } | undefined {
   const [sha, at, mode] = stdout.trim().split(/\s+/);
-  if (!sha || !/^[0-9a-f]{7,40}$/.test(sha)) return undefined;
+  if (!sha || !REVISION_RE.test(sha)) return undefined;
   return { sha, at, mode };
 }
 
 /** What the VM runs: the CI build stamp and, once a `qcr-update` run has
- * finished ok, the version and when. */
+ * finished ok, the version, when, and when the config it shipped was staged. */
 export interface DeployedMarker {
   sha: string;
   version?: string;
   at?: string;
+  configAt?: string;
 }
 
 export interface DeployState {
   loaded: boolean;
   loading: boolean;
+  /** When the load that set `loaded` finished fetching, ms. */
+  loadedAt?: number;
   /** What the VM runs, from `qcr-update status --json`: the marker when the
    * report names a build stamp; `"absent"` when the VM runs no release image
    * (no daemon container, or the legacy one); `"unparseable"` when the report
@@ -321,11 +386,16 @@ export interface DeployState {
    * Not an empty array in that case: an unread tree rendered as a green
    * "clean" says "nothing to ship" when it does not know. */
   dirty: string[] | undefined;
-  /** `git log --oneline deployed..HEAD`; undefined when the range is unknown. */
+  /** `git log --oneline deployed..<selected release rev>`; undefined when the range is unknown. */
   commits?: string[];
   diffstat?: string[];
   /** deploy.sh --dry-run output — a refusal (dirty tree, pin drift) shows verbatim. */
   plan: string[];
+  /** Why a deploy may not start: deploy.sh's dry run exited non-zero (a hard
+   * refusal, or a plan that could not be run at all), so the release would
+   * refuse too — after the drain had already stopped new review work.
+   * Undefined when the plan ran clean. */
+  planRefusal?: string;
   scroll: number;
   /** First D/click at this ms timestamp; a second inside the window deploys. */
   armedAt?: number;
@@ -358,19 +428,31 @@ export interface DeployState {
   drainObserved?: boolean;
   firstUndrainedSnapshotAt?: string;
   deployRunId?: string;
+  /** The drain this deploy rides is the operator's HOLD (the receipt or a
+   * fresh status said so): no boot lifts it, and the deploy never does. */
+  held?: boolean;
+  /** A first release on an empty VM: no daemon, so no drain was engaged. */
+  drainless?: boolean;
+  /** After a failed release: the drain state the latest fresh daemon status
+   * showed (true = on), so each change is said once. Unset = none seen yet. */
+  failedDrainSeen?: boolean;
+  /** How an aborted ceremony left the drain: lifted, the HOLD left on, or
+   * unset when this TUI did not touch it (another TUI ended the ceremony). */
+  abortDrain?: "off" | "held";
 }
 
 export type RunKind = "deploy" | "stop" | "start";
 
 /**
  * The power action a container status offers: definitely up → stop,
- * definitely not up → start, and not yet read → none at all.
+ * definitely not up → start, not yet read → none at all, and no container
+ * (`""`, docker listed none) → none either: there is nothing to start.
  *
  * Unknown is not stopped: if the reviewer is up and `docker ps` merely has
  * not been read, a "stop" would stop a live container on data nobody fetched.
  */
 export function powerActionFor(containerStatus: string | undefined): "stop" | "start" | undefined {
-  if (containerStatus === undefined) return undefined;
+  if (containerStatus === undefined || containerStatus === "") return undefined;
   return /^Up /.test(containerStatus) ? "stop" : "start";
 }
 
@@ -403,14 +485,28 @@ export function appendRunChunk(run: DeployRun, chunk: string): void {
 
 export const DEPLOY_CONFIRM_MS = 5000;
 
-/** Why a deploy cannot start now, or undefined. The version must be a release
- * version and the VM's layout must have been read as one a release can land on. */
-export function deployRefusal(st: DeployState): string | undefined {
+/** An exit status as the chip says it: a signal is not a number, and a
+ * status a reopened journal never recorded is said to be unrecorded. */
+function exitText(code: number | null | undefined): string {
+  return code === undefined ? "unrecorded" : code === null ? "signal" : String(code);
+}
+
+/** Why a deploy cannot start now, or undefined. The tab must read a VM over
+ * ssh to name it as the release's target, the version must be a release
+ * version, the VM's layout must have been read as one a release can land on,
+ * and deploy.sh's own plan must not refuse — each checked before the drain,
+ * which stops new review work. */
+export function deployRefusal(st: DeployState, cfg: TuiConfig): string | undefined {
+  if (deployHost(cfg) === undefined) return HOST_REFUSAL;
   if (st.layout !== "release" && st.layout !== "none") return layoutRefusal(st.layout);
   if (!st.version || !VERSION_RE.test(st.version))
     return "no deploy version chosen — press V and type one (X.Y.Z), or publish a release";
+  if (st.planRefusal !== undefined) return st.planRefusal;
   return undefined;
 }
+
+const HOST_REFUSAL =
+  'this TUI reads no VM over ssh ([tui] target = "local", or no usable ssh_host) — a release goes to the VM the tab reads and drains; set [tui] target = "ssh" and ssh_host to that VM';
 
 /** Why a deploy cannot start on this VM layout. The legacy VM's first release
  * is the cutover — its own window, drain and acknowledgement — not a button. */
@@ -471,6 +567,7 @@ export class RealDeployFetcher implements DeployFetcher {
               sha: reported.revision,
               ...(reported.version ? { version: reported.version } : {}),
               ...(reported.at ? { at: reported.at } : {}),
+              ...(reported.configAt ? { configAt: reported.configAt } : {}),
             }
           : reported.layout === "release"
             ? "unparseable"
@@ -482,7 +579,9 @@ export class RealDeployFetcher implements DeployFetcher {
       layout: reported?.layout,
       versions,
       version: chosen,
-      containerStatus: status.ok ? status.stdout.trim() : undefined,
+      containerStatus: status.ok
+        ? parseContainerStatus(status.stdout, this.cfg.container)
+        : undefined,
       configLocal: cfgLocal.ok ? parseConfigFingerprint(cfgLocal.stdout) : undefined,
       configDeployed: cfgRemote.ok ? parseConfigFingerprint(cfgRemote.stdout) : undefined,
       retunes: this.retuneLog(),
@@ -494,6 +593,7 @@ export class RealDeployFetcher implements DeployFetcher {
       commits: undefined,
       diffstat: undefined,
       plan: [],
+      planRefusal: undefined,
     };
     if (chosen === undefined) {
       out.plan = ["no version chosen — press V and type one (X.Y.Z), or publish a release"];
@@ -504,11 +604,13 @@ export class RealDeployFetcher implements DeployFetcher {
       return out;
     }
     const [plan, rev] = await Promise.all([
-      this.local(planArgv(chosen)),
+      this.local(planArgv(chosen, deployHost(this.cfg))),
       this.local(versionRevArgv(chosen)),
     ]);
     // A refusal exits non-zero with the reason on stderr — that IS the plan.
     out.plan = (plan.ok ? plan.stdout : `${plan.stdout}${plan.stderr}`).split("\n");
+    if (!plan.ok)
+      out.planRefusal = `deploy.sh --dry-run refused this release (exit ${plan.code ?? "?"}) — its PLAN says why; r refreshes once that is fixed`;
     if (rev.ok && rev.stdout.trim() !== "") out.versionRev = rev.stdout.trim();
     if (typeof deployed === "object" && out.versionRev !== undefined) {
       const [log, stat] = await Promise.all([
@@ -582,7 +684,9 @@ export function deployLines(st: DeployState, width: number): string[] {
     ),
   );
   // Which post-scan re-tune that profile change is, and why.
-  const retunes = pendingRetunes(st.retunes, drift, dep?.at);
+  // Against the staging, never the run's end: a re-tune written between the
+  // two is not in what the run shipped.
+  const retunes = pendingRetunes(st.retunes, drift, dep?.configAt);
   const retuneInk = retunes.state === "pending" ? BAD : WARN;
   for (const [i, l] of pendingRetuneLines(retunes).entries()) {
     lines.push(
@@ -620,7 +724,20 @@ export function deployLines(st: DeployState, width: number): string[] {
         ),
       );
       for (const c of st.commits) lines.push(truncate(`  ${c}`, width));
-      if (st.commits.length === 0) lines.push(`  ${MUTED}none yet — nothing to ship${DRESET}`);
+      // No commit ahead is not "nothing to ship": `deployed..chosen` is empty
+      // too when the chosen release is OLDER than what runs. The tree diff
+      // decides, and an unread diff decides nothing.
+      if (st.commits.length === 0)
+        lines.push(
+          truncate(
+            st.diffstat === undefined
+              ? `  ${WARN}no commits ahead — whether the tree differs is unknown (git diff failed)${DRESET}`
+              : st.diffstat.length === 0
+                ? `  ${MUTED}none yet — nothing to ship${DRESET}`
+                : `  ${WARN}none ahead — ${st.version} is behind the deployed revision: a deploy rolls the VM back (DIFFSTAT below)${DRESET}`,
+            width,
+          ),
+        );
       if (st.diffstat && st.diffstat.length > 0) {
         lines.push(
           truncate(section("DIFFSTAT", `${dep.sha}..${st.versionRev ?? st.version}`), width),
@@ -644,6 +761,9 @@ export function deployLines(st: DeployState, width: number): string[] {
         ? `press ${STRONG}S${DRESET} again to ${st.armedKind} the VM app`
         : `press ${STRONG}D${DRESET} again to drain → wait for zero → deploy`;
     lines.push(truncate(`${badge("warn", "ARMED")} ${armed} (any other key cancels)`, width));
+  } else if (st.planRefusal !== undefined) {
+    // deploy.sh would refuse the release, so D D refuses before the drain.
+    lines.push(truncate(`${BAD}✖ ${st.planRefusal}${DRESET}`, width));
   } else {
     lines.push(
       truncate(
@@ -712,18 +832,22 @@ export function renderDeployTab(
             : st.deployPhase === "lifting-after-abort"
               ? " ⟳ ABORTING — LIFTING DRAIN… "
               : st.deployPhase === "aborted"
-                ? " ■ DEPLOY ABORTED · DRAIN OFF "
+                ? ` ■ DEPLOY ABORTED${st.abortDrain === "off" ? " · DRAIN OFF" : st.abortDrain === "held" ? " · HOLD STAYS ON" : ""} `
                 : st.deployPhase === "awaiting-lift"
                   ? " ✔ DEPLOY OK · DRAIN AUTO-LIFT PENDING "
                   : st.deployPhase === "done"
-                    ? " ✔ DEPLOY OK · DRAIN LIFTED "
+                    ? st.drainless
+                      ? " ✔ FIRST RELEASE OK "
+                      : st.held
+                        ? " ✔ DEPLOY OK · HOLD STAYS ON "
+                        : " ✔ DEPLOY OK · DRAIN LIFTED "
                     : st.deployPhase === "drain-failed" || st.deployPhase === "deploy-failed"
-                      ? ` ✖ DEPLOY FAILED (exit ${run.code ?? "signal"}) `
+                      ? ` ✖ DEPLOY FAILED (exit ${exitText(run.code)}) `
                       : undefined
         : undefined;
     const label =
       deployLabel ??
-      (run.running ? busy : run.code === 0 ? ok : `${bad} (exit ${run.code ?? "signal"}) `);
+      (run.running ? busy : run.code === 0 ? ok : `${bad} (exit ${exitText(run.code)}) `);
     const chip = run.running
       ? `${ACCENT_BG}${STRONG}${label}${DRESET}`
       : run.code === 0
@@ -751,9 +875,13 @@ export function renderDeployTab(
     // unknown state registers no zone and `pressPower` refuses, so nothing can
     // arm it) — but reading the armed branch first invites the next editor to
     // conclude the unknown case is merely a label.
+    // No container (docker listed none by that name) is a fact, not an
+    // unknown — and still no button: there is nothing to stop or start.
     const pLabel =
       running === undefined
-        ? " ▮ VM APP STATE UNKNOWN "
+        ? st.containerStatus === ""
+          ? " ▮ NO VM APP CONTAINER "
+          : " ▮ VM APP STATE UNKNOWN "
         : powerArmed
           ? powerKind === "stop"
             ? " ⚠ CLICK AGAIN TO STOP NOW "
@@ -827,6 +955,38 @@ export function renderDeployTab(
 
 // ---- hooks ------------------------------------------------------------------
 
+/** Where a journal phase sits on the ceremony's way forward. A TUI never
+ * writes a phase below the one the journal holds for the same ceremony: a
+ * second TUI following it, whose view lags, would otherwise rewind it. */
+const PHASE_RANK: Record<DurableDeployPhase, number> = {
+  "engaging-drain": 0,
+  "abort-requested": 0,
+  "waiting-rounds": 1,
+  "lifting-after-abort": 1,
+  "drain-failed": 1,
+  syncing: 2,
+  "awaiting-lift": 3,
+  "deploy-failed": 3,
+};
+
+/** The phases after the release process (or the drain) ended: the journal
+ * keeps their exit status and output, so a reopened result is the real one. */
+const FINISHED_PHASES: ReadonlySet<DurableDeployPhase> = new Set([
+  "awaiting-lift",
+  "deploy-failed",
+  "drain-failed",
+]);
+
+/** A journal another TUI's idle tab may clear once a fresh status shows the
+ * drain off: nothing of it is still in flight. A ceremony that is draining,
+ * syncing or aborting belongs to the TUI running it — and a status from
+ * before its drain command reads undrained too. */
+const IDLE_CLEARABLE: ReadonlySet<DurableDeployPhase> = new Set([
+  "awaiting-lift",
+  "deploy-failed",
+  "drain-failed",
+]);
+
 export function installDeployHooks(
   app: App,
   fetcher?: DeployFetcher,
@@ -837,6 +997,9 @@ export function installDeployHooks(
   const f = fetcher ?? new RealDeployFetcher(app.cfg, app.ssh, realLocalRunner(process.cwd()));
   const drain = drainSender ?? new CommandDrainSender(app.cfg, app.ssh);
   const ceremony = ceremonyStore ?? new MemoryDeployCeremonyStore();
+  // The daemon this tab's drain commands reach. A journal names its own, and
+  // only this one's is ever resumed, waited on or cleared here.
+  const target = deployTargetId(app.cfg);
   const st: DeployState = { loaded: false, loading: false, dirty: undefined, plan: [], scroll: 0 };
 
   const load = async (): Promise<void> => {
@@ -851,17 +1014,13 @@ export function installDeployHooks(
         if (st.version !== requested) continue;
         Object.assign(st, result);
         st.loaded = true;
+        st.loadedAt = now();
         break;
       }
     } finally {
       st.loading = false;
     }
     app.repaint();
-  };
-
-  const screen = (theApp: App, cols: number, rows: number): Frame => {
-    if (!st.loaded && !st.loading) void load();
-    return renderDeployTab(st, theApp.view.dryRun, cols, rows);
   };
 
   // The kill handle exists only while deploy.sh / docker is running. A drain
@@ -875,7 +1034,7 @@ export function installDeployHooks(
   /** A run's process ended: flush its trailing fragment and record the exit. */
   const finishRun = (run: DeployRun, code: number | null): void => {
     if (run.partial) {
-      run.lines.push(stripAnsi(run.partial));
+      run.lines.push(stripAnsi(run.partial).split("\r").pop() ?? "");
       run.partial = "";
     }
     run.running = false;
@@ -885,10 +1044,30 @@ export function installDeployHooks(
   const line = (run: DeployRun, text: string): void => {
     if (run.lines[run.lines.length - 1] !== text) run.lines.push(text);
   };
-  const persist = (phase: DurableDeployPhase): void =>
-    ceremony.write({
+  const mintRunId = (): string =>
+    `${new Date(now()).toISOString().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 12)}`;
+  /** The journal is this deploy target's. The file store keys its file on the
+   * target and stamps every record it writes or takes over (deploy-ceremony.ts),
+   * so a record that names none comes from a store that keeps one journal
+   * only — the in-memory one — and is this target's. */
+  const owned = (rec: DeployCeremonyRecord | undefined): rec is DeployCeremonyRecord =>
+    rec !== undefined && (rec.target === undefined || rec.target === target);
+  /** The journal still holds the ceremony this TUI is running. */
+  const ours = (rec: DeployCeremonyRecord | undefined): rec is DeployCeremonyRecord =>
+    owned(rec) && rec.deploy_run_id === st.deployRunId;
+  /** Write this TUI's ceremony to the journal. `create` starts a ceremony and
+   * is refused while one for this target stands; every other write is refused
+   * when the journal no longer holds this ceremony (another TUI ended it —
+   * never resurrect it) or holds it further along (never rewind it). */
+  const persist = (phase: DurableDeployPhase, create = false): boolean => {
+    const current = ceremony.read();
+    if (create ? owned(current) : !ours(current) || PHASE_RANK[phase] < PHASE_RANK[current.phase])
+      return false;
+    const finished = FINISHED_PHASES.has(phase) && st.run !== undefined ? st.run : undefined;
+    const record: DeployCeremonyRecord = {
       version: 1,
       phase,
+      target,
       ...(st.targetVersion ? { target_version: st.targetVersion } : {}),
       ...(st.preDeploySnapshotAt ? { pre_deploy_snapshot_at: st.preDeploySnapshotAt } : {}),
       ...(st.drainObserved ? { drain_observed: true } : {}),
@@ -896,16 +1075,50 @@ export function installDeployHooks(
         ? { first_undrained_snapshot_at: st.firstUndrainedSnapshotAt }
         : {}),
       ...(st.deployRunId ? { deploy_run_id: st.deployRunId } : {}),
+      ...(st.held ? { held: true } : {}),
+      ...(st.drainless ? { drainless: true } : {}),
+      ...(finished && finished.code !== undefined ? { exit_code: finished.code } : {}),
+      ...(finished
+        ? { log_tail: finished.lines.slice(-LOG_TAIL_MAX).map((l) => l.slice(0, 500)) }
+        : {}),
       updated_at: new Date(now()).toISOString(),
-    });
+    };
+    try {
+      ceremony.write(record);
+    } catch (err) {
+      // A full or unwritable disk must not end the TUI with the daemon left
+      // drained: say the ceremony is no longer recorded and carry on.
+      app.notice(
+        `deploy journal write failed (${err instanceof Error ? err.message : String(err)}) — this ceremony is not recorded; a reload will not resume it`,
+      );
+      return false;
+    }
+    return true;
+  };
+  /** Clear the journal only while it holds this TUI's ceremony. */
+  const clearOwn = (): void => {
+    if (ours(ceremony.read())) ceremony.clear();
+  };
+  /** The drain stands as the operator's HOLD: the drain receipt said so, or a
+   * fresh status does. No boot lifts it, and this tab never does. */
+  const holdStands = (theApp: App): boolean => {
+    if (st.held) return true;
+    const snap = theApp.view.snapshot;
+    return (
+      snap !== undefined &&
+      isFreshHealth(theApp.view.health) &&
+      snap.draining === true &&
+      snap.draining_hold === true
+    );
+  };
   const failDrain = (theApp: App, run: DeployRun, reason: string): void => {
     if (st.run !== run) return;
     st.deployPhase = "drain-failed";
-    persist("drain-failed");
     run.running = false;
     run.code = 1;
     line(run, `✖ drain failed — ${reason}`);
     line(run, "deploy did not start");
+    persist("drain-failed");
     theApp.notice(`✖ deploy drain failed — ${reason}`);
     theApp.repaint();
   };
@@ -916,10 +1129,11 @@ export function installDeployHooks(
       failDrain(theApp, run, !runner ? "deploy runner not wired" : "durable deploy run id missing");
       return;
     }
+    const version = st.targetVersion ?? st.version ?? "";
     handle = runner(
       theApp,
       st.deployRunId,
-      st.targetVersion ?? st.version ?? "",
+      version,
       (chunk) => {
         if (st.run !== run) return;
         appendRunChunk(run, chunk);
@@ -928,19 +1142,50 @@ export function installDeployHooks(
       (code) => {
         if (st.run !== run) return;
         finishRun(run, code);
-        if (code === 0) {
+        if (code === 0 && st.drainless) {
+          st.deployPhase = "done";
+          line(
+            run,
+            "✓ first release finished — the new daemon boots undrained; there is no drain to lift",
+          );
+          clearOwn();
+          theApp.notice(`first release ${version} complete — the daemon is starting`);
+        } else if (code === 0 && holdStands(theApp)) {
+          // The operator's HOLD: no boot lifts it, so nothing is awaited.
+          st.held = true;
+          st.deployPhase = "done";
+          line(
+            run,
+            "✓ release finished — the drain is the operator's HOLD, which no boot lifts: review work stays stopped until `qcr drain off`",
+          );
+          clearOwn();
+          theApp.notice("deploy complete — the operator's HOLD stays on (qcr drain off lifts it)");
+        } else if (code === 0) {
           st.deployPhase = "awaiting-lift";
-          persist("awaiting-lift");
           line(
             run,
             "✓ release finished — healthy boot will auto-lift the drain after its first reconcile",
           );
+          persist("awaiting-lift");
           theApp.notice("deploy complete — waiting for healthy boot to auto-lift drain");
         } else {
           st.deployPhase = "deploy-failed";
+          st.failedDrainSeen = undefined;
+          // Not "the drain remains on": deploy.sh fails in its post-deploy
+          // checks too, after the new boot whose first healthy reconcile lifts
+          // it. The tab never lifts it; the daemon's status says where it is.
+          line(
+            run,
+            st.drainless
+              ? `✖ first release failed (exit ${exitText(code)}) — no drain was engaged; read the output above`
+              : `✖ release failed (exit ${exitText(code)}) — this tab does not lift the drain; whether it is still on is what the daemon's next fresh status says (a release that reached the new boot may already have had it lifted)`,
+          );
           persist("deploy-failed");
-          line(run, "✖ deploy failed — drain remains ON; investigate before lifting it");
-          theApp.notice("✖ deploy failed — drain remains on");
+          theApp.notice(
+            st.drainless
+              ? "✖ first release failed — read the deploy tab"
+              : "✖ deploy failed — the drain's state follows the daemon's status (deploy tab)",
+          );
         }
         st.loaded = false;
         void load();
@@ -948,6 +1193,60 @@ export function installDeployHooks(
       },
     );
     theApp.repaint();
+  };
+
+  /** Another TUI following this ceremony moved it on while this one waited
+   * for zero rounds: follow it — never start a second release, never rewind
+   * its journal. True when this TUI stopped waiting. */
+  const followJournal = (theApp: App, run: DeployRun): boolean => {
+    if (st.deployPhase !== "waiting-rounds") return false;
+    const rec = ceremony.read();
+    // Still waiting (or behind it: a reload re-engaging the same drain).
+    if (ours(rec) && (rec.phase === "waiting-rounds" || rec.phase === "engaging-drain"))
+      return false;
+    // A drain receipt still in flight must not land on the adopted phase.
+    drainAttempt++;
+    if (!ours(rec)) {
+      st.deployPhase = "aborted";
+      st.abortDrain = undefined;
+      run.running = false;
+      run.code = null;
+      line(
+        run,
+        "■ the deploy journal no longer holds this ceremony — another TUI ended it; nothing was started here",
+      );
+      theApp.notice("deploy ceremony ended in another TUI — this one stopped following it");
+      theApp.repaint();
+      return true;
+    }
+    st.preDeploySnapshotAt = rec.pre_deploy_snapshot_at;
+    st.held = rec.held === true;
+    if (rec.phase === "syncing") {
+      st.deployPhase = "syncing";
+      line(run, "↻ another TUI started the release — following the same durable run");
+      theApp.notice("deploy release started in another TUI — following it");
+      attachDeployProcess(theApp, run);
+      return true;
+    }
+    if (FINISHED_PHASES.has(rec.phase)) {
+      st.deployPhase = rec.phase as "awaiting-lift" | "deploy-failed" | "drain-failed";
+      run.running = false;
+      if (rec.exit_code !== undefined) run.code = rec.exit_code;
+      for (const l of rec.log_tail ?? []) line(run, stripAnsi(l));
+      theApp.notice(`deploy ceremony moved on in another TUI — ${rec.phase}`);
+      theApp.repaint();
+      return true;
+    }
+    // abort-requested / lifting-after-abort / engaging-drain: another TUI is
+    // aborting it, or re-engaging after its reload. Either way not this TUI's.
+    st.deployPhase = "aborted";
+    st.abortDrain = undefined;
+    run.running = false;
+    run.code = null;
+    line(run, `■ another TUI took this ceremony on (${rec.phase}) — this TUI stops following it`);
+    theApp.notice("deploy ceremony taken on by another TUI — this one stopped following it");
+    theApp.repaint();
+    return true;
   };
 
   /** The latest daemon status is fresh and shows the drain on with no round running. */
@@ -964,6 +1263,7 @@ export function installDeployHooks(
 
   const launchDeployProcess = (theApp: App, run: DeployRun): void => {
     if (st.run !== run || st.deployPhase !== "waiting-rounds") return;
+    if (followJournal(theApp, run)) return;
     if (!st.loaded) {
       line(run, "… waiting for local deploy target to reload before the release");
       return;
@@ -979,49 +1279,70 @@ export function installDeployHooks(
       theApp.repaint();
       return;
     }
-    if (!st.version || !VERSION_RE.test(st.version)) {
+    const refuse = (why: string, notice: string): void => {
       st.deployPhase = "deploy-failed";
       run.running = false;
       run.code = 1;
+      line(run, why);
       persist("deploy-failed");
-      line(run, "✖ deploy version is unknown — deploy did not start; drain remains ON");
-      theApp.notice("✖ deploy version unknown — drain remains on");
+      theApp.notice(notice);
       theApp.repaint();
+    };
+    if (!st.version || !VERSION_RE.test(st.version)) {
+      refuse(
+        "✖ deploy version is unknown — deploy did not start; drain remains ON",
+        "✖ deploy version unknown — drain remains on",
+      );
       return;
     }
     if (st.targetVersion && st.targetVersion !== st.version) {
-      st.deployPhase = "deploy-failed";
-      run.running = false;
-      run.code = 1;
-      persist("deploy-failed");
-      line(
-        run,
+      refuse(
         `✖ the chosen version changed from ${st.targetVersion} to ${st.version} while draining — deploy did not start; drain remains ON`,
+        "✖ deploy target changed while draining — drain remains on",
       );
-      theApp.notice("✖ deploy target changed while draining — drain remains on");
-      theApp.repaint();
       return;
     }
     if (st.layout !== "release" && st.layout !== "none") {
-      st.deployPhase = "deploy-failed";
-      run.running = false;
-      run.code = 1;
-      persist("deploy-failed");
-      line(run, `✖ ${layoutRefusal(st.layout)} — deploy did not start; drain remains ON`);
-      theApp.notice("✖ deploy refused — drain remains on");
-      theApp.repaint();
+      refuse(
+        `✖ ${layoutRefusal(st.layout)} — deploy did not start; drain remains ON`,
+        "✖ deploy refused — drain remains on",
+      );
       return;
     }
+    // The preflight refresh ran deploy.sh's plan again: a release it refuses
+    // now would refuse in the run too, so none is started on it.
+    const refusedNow = deployHost(theApp.cfg) === undefined ? HOST_REFUSAL : st.planRefusal;
+    if (refusedNow !== undefined) {
+      refuse(
+        `✖ ${refusedNow} — deploy did not start; drain remains ON`,
+        "✖ deploy refused — drain remains on",
+      );
+      return;
+    }
+    // The run id was minted when the ceremony started, so a second TUI
+    // following it attaches to this same detached run rather than its own.
+    st.deployRunId ??= mintRunId();
+    const before = st.preDeploySnapshotAt;
     st.preDeploySnapshotAt = theApp.view.snapshot?.written_at;
-    st.deployRunId = `${new Date(now()).toISOString().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 12)}`;
     st.deployPhase = "syncing";
-    persist("syncing");
+    if (!persist("syncing")) {
+      // Another TUI moved the journal on between the check above and now.
+      st.deployPhase = "waiting-rounds";
+      st.preDeploySnapshotAt = before;
+      followJournal(theApp, run);
+      return;
+    }
     line(
       run,
       `✓ drain confirmed and board quiet — starting ./scripts/deploy.sh release ${st.version}`,
     );
     line(run, "  deploy process is durable across the required TUI hot reload");
-    line(run, "  drain stays on until the new boot's first healthy reconcile");
+    line(
+      run,
+      st.held
+        ? "  the drain is the operator's HOLD: no boot lifts it — qcr drain off does"
+        : "  drain stays on until the new boot's first healthy reconcile",
+    );
     theApp.notice(`deploy drain reached zero — starting durable release ${st.version}`);
     attachDeployProcess(theApp, run);
   };
@@ -1038,6 +1359,7 @@ export function installDeployHooks(
         if (st.run !== run || st.deployPhase !== "waiting-rounds") return;
         Object.assign(st, latest);
         st.loaded = true;
+        st.loadedAt = now();
         launchDeployProcess(theApp, run);
       })
       .catch((err: unknown) => {
@@ -1056,7 +1378,13 @@ export function installDeployHooks(
     const snap = theApp.view.snapshot;
     if (!run || run.kind !== "deploy") {
       const saved = ceremony.read();
-      if (saved && snap && isFreshHealth(health) && snap.draining !== true) {
+      if (
+        owned(saved) &&
+        IDLE_CLEARABLE.has(saved.phase) &&
+        snap &&
+        isFreshHealth(health) &&
+        snap.draining !== true
+      ) {
         const liftGenerationOk =
           saved.phase !== "awaiting-lift" ||
           (saved.pre_deploy_snapshot_at !== undefined &&
@@ -1065,22 +1393,54 @@ export function installDeployHooks(
       }
       return;
     }
+    if (followJournal(theApp, run)) return;
+    // A first release engaged no drain: there is nothing to watch.
+    if (st.drainless) return;
+    const fresh = snap !== undefined && isFreshHealth(health);
     const postDeployGeneration =
       st.preDeploySnapshotAt !== undefined &&
       snap !== undefined &&
       Date.parse(snap.written_at) > Date.parse(st.preDeploySnapshotAt);
-    if (
-      st.deployPhase === "awaiting-lift" &&
-      snap &&
-      postDeployGeneration &&
-      isFreshHealth(health) &&
-      snap.draining !== true
-    ) {
-      st.deployPhase = "done";
-      ceremony.clear();
-      line(run, "✓ drain auto-lifted by the new boot's first healthy reconcile");
-      theApp.notice("deploy complete — drain lifted; reconcile is recovering dropped deliveries");
-      theApp.repaint();
+    if (st.deployPhase === "awaiting-lift" && snap && fresh) {
+      if (snap.draining === true && snap.draining_hold === true) {
+        // A HOLD stands over the finished release: no boot will lift it.
+        st.held = true;
+        st.deployPhase = "done";
+        clearOwn();
+        line(
+          run,
+          "✓ the drain is the operator's HOLD, which no boot lifts: review work stays stopped until `qcr drain off`",
+        );
+        theApp.notice("deploy complete — the operator's HOLD stays on (qcr drain off lifts it)");
+        theApp.repaint();
+        return;
+      }
+      if (postDeployGeneration && snap.draining !== true) {
+        st.deployPhase = "done";
+        clearOwn();
+        line(run, "✓ drain auto-lifted by the new boot's first healthy reconcile");
+        // The reconcile poll re-derives what the drain dropped, except the
+        // replies and [feedback] only a redelivery serves (droppedDeliveriesNote).
+        theApp.notice(
+          "deploy complete — drain lifted; reconcile re-derives the dropped deliveries, except replies and [feedback] (redeliver those)",
+        );
+        theApp.repaint();
+        return;
+      }
+    }
+    if (st.deployPhase === "deploy-failed") {
+      // A failed release never says where the drain is: each fresh status
+      // does, once per change, with the time it was written.
+      if (snap && fresh && st.failedDrainSeen !== (snap.draining === true)) {
+        st.failedDrainSeen = snap.draining === true;
+        line(
+          run,
+          snap.draining === true
+            ? `daemon status ${snap.written_at}: drain ON${snap.draining_hold === true ? " (the operator's HOLD)" : ""} — no review work starts; investigate, then lift it with qcr drain off`
+            : `daemon status ${snap.written_at}: drain OFF — review work has resumed; the release still failed — investigate`,
+        );
+        theApp.repaint();
+      }
       return;
     }
     if (st.deployPhase !== "waiting-rounds") return;
@@ -1097,9 +1457,10 @@ export function installDeployHooks(
         Date.parse(snap.written_at) > Date.parse(st.firstUndrainedSnapshotAt);
       if (st.drainObserved || repeatedUndrained) {
         st.deployPhase = "aborted";
+        st.abortDrain = "off";
         run.running = false;
         run.code = null;
-        ceremony.clear();
+        clearOwn();
         line(
           run,
           "■ drain was lifted outside this ceremony — deploy cancelled; review work resumed",
@@ -1118,10 +1479,19 @@ export function installDeployHooks(
       return;
     }
     st.firstUndrainedSnapshotAt = undefined;
+    let changed = false;
     if (!st.drainObserved) {
       st.drainObserved = true;
-      persist("waiting-rounds");
+      changed = true;
     }
+    if (snap.draining_hold === true && !st.held) {
+      // The operator put a HOLD over the deploy's drain: the abort must not
+      // lift it, and the finished release must not wait for a boot to.
+      st.held = true;
+      changed = true;
+      line(run, "the drain is now the operator's HOLD — this deploy will not lift it");
+    }
+    if (changed) persist("waiting-rounds");
     st.drainStatusNote = undefined;
     if (st.drainRounds !== snap.running_rounds) {
       st.drainRounds = snap.running_rounds;
@@ -1139,6 +1509,26 @@ export function installDeployHooks(
 
   const liftDrainAfterAbort = (theApp: App, run: DeployRun): void => {
     if (st.run !== run) return;
+    // Another TUI already started the release: x follows it, never lifts.
+    if (followJournal(theApp, run)) return;
+    if (holdStands(theApp)) {
+      // The operator's HOLD predates (or overrode) this deploy's drain, and
+      // only the operator lifts a HOLD: the abort leaves it standing.
+      drainAttempt++;
+      run.running = false;
+      run.code = null;
+      st.deployPhase = "aborted";
+      st.abortDrain = "held";
+      st.held = true;
+      line(
+        run,
+        "■ deploy aborted before the release — the drain is the operator's HOLD, which this deploy did not engage: left ON (qcr drain off lifts it)",
+      );
+      clearOwn();
+      theApp.notice("deploy aborted — the operator's HOLD stays on (qcr drain off lifts it)");
+      theApp.repaint();
+      return;
+    }
     st.deployPhase = "lifting-after-abort";
     persist("lifting-after-abort");
     line(run, "→ deploy aborted before sync — lifting drain so review work can resume…");
@@ -1152,19 +1542,17 @@ export function installDeployHooks(
         run.code = null;
         if (result.ok && result.draining === false) {
           st.deployPhase = "aborted";
-          ceremony.clear();
-          line(
-            run,
-            `✓ drain lifted — ${result.dropped_deliveries ?? 0} dropped delivery(ies) will be recovered by reconcile`,
-          );
+          st.abortDrain = "off";
+          clearOwn();
+          line(run, `✓ drain lifted — ${droppedDeliveriesNote(result.dropped_deliveries)}`);
           theApp.notice("deploy aborted — drain lifted; review work resumed");
         } else {
           st.deployPhase = "drain-failed";
-          persist("drain-failed");
           line(
             run,
             `✖ could not lift drain — ${result.reason ?? "daemon did not confirm"}; drain may remain ON`,
           );
+          persist("drain-failed");
           theApp.notice("✖ deploy aborted but drain lift failed — check board");
         }
         theApp.repaint();
@@ -1174,20 +1562,57 @@ export function installDeployHooks(
         run.running = false;
         run.code = 1;
         st.deployPhase = "drain-failed";
-        persist("drain-failed");
         line(
           run,
           `✖ could not lift drain — ${String(err instanceof Error ? err.message : err)}; drain may remain ON`,
         );
+        persist("drain-failed");
         theApp.notice("✖ deploy aborted but drain lift failed — check board");
         theApp.repaint();
       });
     theApp.repaint();
   };
 
+  /** A first release on an empty VM (layout none): no daemon container, so no
+   * command channel answers and there is nothing to drain — qcr-update needs
+   * no drain on a fresh install, and refuses anything that is not one. */
+  const startFirstRelease = (theApp: App): void => {
+    st.targetVersion = st.version;
+    st.deployRunId = mintRunId();
+    st.held = false;
+    st.drainless = true;
+    st.preDeploySnapshotAt = undefined;
+    st.drainObserved = false;
+    st.firstUndrainedSnapshotAt = undefined;
+    st.deployPhase = "syncing";
+    if (!persist("syncing", true)) {
+      st.deployPhase = undefined;
+      st.drainless = false;
+      theApp.notice(
+        "another TUI already owns a deploy ceremony for this VM — this one did not start",
+      );
+      return;
+    }
+    const run: DeployRun = { kind: "deploy", lines: [], partial: "", running: true };
+    st.run = run;
+    st.scroll = 0;
+    st.drainRounds = undefined;
+    st.drainStatusNote = undefined;
+    st.failedDrainSeen = undefined;
+    st.abortDrain = undefined;
+    abortDrainRequested = false;
+    line(run, "→ first release: the VM runs no daemon (layout none) — there is nothing to drain");
+    line(
+      run,
+      `  starting ./scripts/deploy.sh release ${st.version}; qcr-update refuses unless the VM is a fresh install`,
+    );
+    theApp.notice(`first release ${st.version} — no daemon to drain; starting the release`);
+    attachDeployProcess(theApp, run);
+  };
+
   const startDrain = (theApp: App, resuming = false, resumeAbort = false): void => {
     if (!resuming) {
-      const refusal = deployRefusal(st);
+      const refusal = deployRefusal(st, theApp.cfg);
       if (refusal !== undefined) {
         theApp.notice(`✖ ${refusal}`);
         return;
@@ -1195,6 +1620,29 @@ export function installDeployHooks(
     }
     if (!resuming && !st.loaded) {
       theApp.notice("deploy target is still loading — wait, then press D D again");
+      return;
+    }
+    if (!resuming && st.layout === "none") {
+      startFirstRelease(theApp);
+      return;
+    }
+    if (!resuming) {
+      st.targetVersion = st.version;
+      // The ceremony's identity from its first write: every TUI following it
+      // attaches to the one detached run this id names.
+      st.deployRunId = mintRunId();
+      st.held = false;
+      st.drainless = false;
+    }
+    st.preDeploySnapshotAt = undefined;
+    st.drainObserved = false;
+    st.firstUndrainedSnapshotAt = undefined;
+    st.deployPhase = resumeAbort ? "lifting-after-abort" : "engaging-drain";
+    if (!persist(resumeAbort ? "abort-requested" : "engaging-drain", !resuming)) {
+      st.deployPhase = undefined;
+      theApp.notice(
+        "another TUI already owns a deploy ceremony for this VM — this one did not start",
+      );
       return;
     }
     const run: DeployRun = {
@@ -1205,17 +1653,10 @@ export function installDeployHooks(
     };
     st.run = run;
     st.scroll = 0;
-    st.deployPhase = resumeAbort ? "lifting-after-abort" : "engaging-drain";
-    if (!resuming) {
-      st.targetVersion = st.version;
-      st.deployRunId = undefined;
-    }
-    st.preDeploySnapshotAt = undefined;
-    st.drainObserved = false;
-    st.firstUndrainedSnapshotAt = undefined;
-    persist(resumeAbort ? "abort-requested" : "engaging-drain");
     st.drainRounds = undefined;
     st.drainStatusNote = undefined;
+    st.failedDrainSeen = undefined;
+    st.abortDrain = undefined;
     abortDrainRequested = resumeAbort;
     const attempt = ++drainAttempt;
     theApp.notice("deploy requested — engaging drain; no new review work will start");
@@ -1224,6 +1665,9 @@ export function installDeployHooks(
       .set(true)
       .then((result) => {
         if (st.run !== run || attempt !== drainAttempt) return;
+        // The operator's HOLD already stood: this deploy's drain merged into
+        // it, so neither its abort nor the new boot will lift it.
+        if (result.ok && result.draining === true && result.hold === true) st.held = true;
         if (!result.ok || result.draining !== true) {
           if (abortDrainRequested) liftDrainAfterAbort(theApp, run);
           else failDrain(theApp, run, result.reason ?? "daemon did not confirm drain");
@@ -1250,7 +1694,9 @@ export function installDeployHooks(
         st.drainRounds = result.running_rounds;
         line(
           run,
-          `✓ drain engaged — ${result.running_rounds ?? "?"} round(s) reported by command receipt`,
+          st.held
+            ? `✓ drain engaged — the operator's HOLD already stands: this deploy rides it and never lifts it (qcr drain off does) · ${result.running_rounds ?? "?"} round(s) reported`
+            : `✓ drain engaged — ${result.running_rounds ?? "?"} round(s) reported by command receipt`,
         );
         theApp.notice(
           `drain engaged — ${result.running_rounds ?? "?"} round(s) finishing before deploy`,
@@ -1292,50 +1738,103 @@ export function installDeployHooks(
     theApp.repaint();
   };
 
-  const savedCeremony = ceremony.read();
-  if (savedCeremony) {
-    st.targetVersion = savedCeremony.target_version;
-    st.version = savedCeremony.target_version;
-    st.preDeploySnapshotAt = savedCeremony.pre_deploy_snapshot_at;
-    st.drainObserved = savedCeremony.drain_observed === true;
-    st.firstUndrainedSnapshotAt = savedCeremony.first_undrained_snapshot_at;
-    st.deployRunId = savedCeremony.deploy_run_id;
-    if (savedCeremony.phase === "engaging-drain" || savedCeremony.phase === "abort-requested") {
+  // A saved ceremony is resumed BEHIND the first frame, because resuming it
+  // reads the journal, sends drain commands, attaches to the detached run,
+  // reloads the target and prints notices: none of that may precede the
+  // frame, or it lands on the normal screen. Until then `press` still refuses
+  // a new deploy, because the journal says the drain is owned.
+  let restored = false;
+  const restore = (theApp: App): void => {
+    if (restored) return;
+    restored = true;
+    const saved = ceremony.read();
+    const problem = ceremony.readProblem?.();
+    if (problem !== undefined)
+      theApp.notice(
+        `${problem} — a drain it recorded is NOT resumed; check the daemon's hold with the deploy tab status`,
+      );
+    if (!saved) return;
+    const savedTarget = saved.target;
+    if (!owned(saved)) {
+      // Another install's ceremony: its drain commands address another daemon.
+      theApp.notice(
+        `a saved deploy ceremony belongs to another deploy target (${savedTarget}) — not resumed here`,
+      );
+      return;
+    }
+    st.targetVersion = saved.target_version;
+    st.version = saved.target_version;
+    st.preDeploySnapshotAt = saved.pre_deploy_snapshot_at;
+    st.drainObserved = saved.drain_observed === true;
+    st.firstUndrainedSnapshotAt = saved.first_undrained_snapshot_at;
+    st.deployRunId = saved.deploy_run_id;
+    st.held = saved.held === true;
+    st.drainless = saved.drainless === true;
+    if (st.deployRunId === undefined) {
+      // Written before the run id was minted at the ceremony's start: mint
+      // it now, so every TUI that follows this ceremony from here shares it.
+      st.deployRunId = mintRunId();
+      ceremony.write({
+        ...saved,
+        target,
+        deploy_run_id: st.deployRunId,
+        updated_at: new Date(now()).toISOString(),
+      });
+    }
+    if (saved.phase === "engaging-drain" || saved.phase === "abort-requested") {
       // Drain-on is idempotent. Reissuing is the only safe recovery from a
       // reload that may have landed before or after the daemon receipt. An
       // abort first proves ON, then sends OFF, so write/result races cannot
       // leave the later ON command standing.
-      startDrain(app, true, savedCeremony.phase === "abort-requested");
+      startDrain(theApp, true, saved.phase === "abort-requested");
     } else {
-      const phase = savedCeremony.phase;
+      const phase = saved.phase;
       const running =
         phase === "waiting-rounds" || phase === "lifting-after-abort" || phase === "syncing";
+      // A finished run comes back as it ended: its saved output and its real
+      // exit status (0 is the only status an older awaiting-lift was written
+      // with; an older failure's status was never recorded).
+      const finished = FINISHED_PHASES.has(phase);
+      const code =
+        saved.exit_code !== undefined ? saved.exit_code : phase === "awaiting-lift" ? 0 : undefined;
       const run: DeployRun = {
         kind: "deploy",
-        lines: [`↻ restored deploy ceremony after TUI reload (${phase})`],
+        lines: [
+          `↻ restored deploy ceremony after TUI reload (${phase})`,
+          ...(finished ? (saved.log_tail ?? []).map((l) => stripAnsi(l)) : []),
+        ],
         partial: "",
         running,
-        ...(phase === "awaiting-lift"
-          ? { code: 0 }
-          : phase === "deploy-failed" || phase === "drain-failed"
-            ? { code: 1 }
-            : {}),
+        ...(finished && code !== undefined ? { code } : {}),
       };
       st.run = run;
       st.deployPhase = phase;
       if (phase === "syncing") {
         line(run, "↻ re-attaching to the same durable deploy process");
-        app.notice("TUI reloaded during deploy — re-attaching to durable sync");
-        attachDeployProcess(app, run);
+        theApp.notice("TUI reloaded during deploy — re-attaching to durable sync");
+        attachDeployProcess(theApp, run);
       } else if (phase === "lifting-after-abort") {
-        liftDrainAfterAbort(app, run);
+        liftDrainAfterAbort(theApp, run);
       } else {
-        app.notice(`restored deploy ceremony — ${phase}`);
+        theApp.notice(`restored deploy ceremony — ${phase}`);
       }
     }
-  }
+    void load().then(() => observeDrain(theApp));
+  };
+  // The one trigger: right after the first frame (App.whenPainted), which in
+  // run() precedes the poller's first tick — so the restore never precedes
+  // the frame, and nothing resumes before it.
+  app.whenPainted(() => restore(app));
 
-  if (savedCeremony) void load().then(() => observeDrain(app));
+  const screen = (theApp: App, cols: number, rows: number): Frame => {
+    // After the paint, never inside it: a TUI resumed on this tab paints it as
+    // its first frame, and nothing external may run before that frame is
+    // written (the load starts with ssh and git). `load` is single-flight, so
+    // the paints queued meanwhile start one load.
+    if (!st.loaded && !st.loading) queueMicrotask(() => void load());
+    return renderDeployTab(st, theApp.view.dryRun, cols, rows);
+  };
+
   chainOnPoll(app, observeDrain);
 
   // One press = arm; a second press of the same button inside the confirm
@@ -1348,14 +1847,14 @@ export function installDeployHooks(
     }
     if (kind === "deploy") {
       const refusal = st.loaded
-        ? deployRefusal(st)
+        ? deployRefusal(st, theApp.cfg)
         : "the deploy target is still loading — wait, then press D again";
       if (refusal !== undefined) {
         theApp.notice(`✖ ${refusal}`);
         return;
       }
     }
-    if (kind === "deploy" && ceremony.read()) {
+    if (kind === "deploy" && owned(ceremony.read())) {
       theApp.notice(
         "previous deploy still owns the drain — resolve or lift it before another deploy",
       );
@@ -1385,7 +1884,11 @@ export function installDeployHooks(
     if (kind === undefined) {
       st.armedAt = undefined;
       st.armedKind = undefined;
-      theApp.notice("VM app state has not been read — refreshing instead of guessing");
+      theApp.notice(
+        st.containerStatus === ""
+          ? "the VM has no app container to stop or start — a release creates it; refreshing"
+          : "VM app state has not been read — refreshing instead of guessing",
+      );
       void load();
       theApp.repaint();
       return;
@@ -1453,9 +1956,12 @@ export function installDeployHooks(
         } else if (st.run.kind === "deploy" && st.deployPhase === "waiting-rounds") {
           liftDrainAfterAbort(theApp, st.run);
         } else if (st.deployPhase !== "lifting-after-abort") {
-          handle?.kill(); // sync/power abort — drain deliberately stays on after a failed sync
+          // A sync or power abort. The tab lifts no drain after it — and
+          // claims nothing about it: a release killed after the new boot
+          // may already have had it lifted.
+          handle?.kill();
           theApp.notice(
-            `${st.run.kind} aborted (SIGTERM)${st.run.kind === "deploy" ? " — drain remains on" : ""}`,
+            `${st.run.kind} aborted (SIGTERM)${st.run.kind === "deploy" && !st.drainless ? " — the tab does not lift the drain" : ""}`,
           );
         }
       } else if (st.deployPhase === "awaiting-lift") {
@@ -1464,7 +1970,7 @@ export function installDeployHooks(
         const acknowledgedFailure =
           st.deployPhase === "deploy-failed" || st.deployPhase === "drain-failed";
         if (acknowledgedFailure) {
-          ceremony.clear();
+          clearOwn();
           theApp.notice(
             "deploy failure acknowledged — drain state unchanged; D D may retry safely",
           );
@@ -1472,12 +1978,16 @@ export function installDeployHooks(
         st.run = undefined; // close the finished log, back to the plan view
         st.scroll = 0;
         st.deployPhase = undefined;
-        if (!ceremony.read()) {
+        if (!ours(ceremony.read())) {
           st.targetVersion = undefined;
           st.preDeploySnapshotAt = undefined;
           st.drainObserved = undefined;
           st.firstUndrainedSnapshotAt = undefined;
           st.deployRunId = undefined;
+          st.held = undefined;
+          st.drainless = undefined;
+          st.failedDrainSeen = undefined;
+          st.abortDrain = undefined;
         }
       }
       theApp.repaint();
@@ -1503,7 +2013,7 @@ export function installDeployHooks(
         // A finished deploy whose ceremony still owns the drain (a failure
         // awaiting x, a sync awaiting its auto-lift) stays on screen: x is
         // the only way to acknowledge it, and it needs the run.
-        if (!(st.run?.kind === "deploy" && ceremony.read())) {
+        if (!(st.run?.kind === "deploy" && ours(ceremony.read()))) {
           st.run = undefined;
           st.deployPhase = undefined;
           st.scroll = 0;
@@ -1518,6 +2028,7 @@ export function installDeployHooks(
     }
   };
 
-  app.hooks.tabs.deploy = { screen, click, key: onKey, keys: () => deployKeys(st) };
+  // The companion taking the keyboard is "any other key": it disarms.
+  app.hooks.tabs.deploy = { screen, click, key: onKey, keys: () => deployKeys(st), blur: disarm };
   return st;
 }

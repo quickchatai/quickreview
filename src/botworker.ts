@@ -11,8 +11,9 @@
 // and no wave, wake or permit: the daemon's own wakes stay held for the round.
 // Only a message the operator marked may-post also gets bash, for the post
 // scripts, and the capability they read; the daemon refuses any other post in any
-// case. It compacts before it exits like a round, and the daemon bounds it by
-// `[daemon] answer_timeout_s` and `answer_cap_usd`. The numbered round below is the
+// case. It compacts before it exits like a round, inside what is left of its
+// budget, and the daemon bounds it by `[daemon] answer_timeout_s` and
+// `answer_cap_usd`. The numbered round below is the
 // round mode's; an answer runs 1 to 3, the one turn, then 6 and 7.
 //
 // The daemon starts it with the command's capability on an inherited fd
@@ -49,9 +50,15 @@
 //   4. start the planned discovery wave (the engine, rule 9), then send the
 //      round order. A JSONL that already holds this command's marker means an
 //      earlier worker took the order: this worker continues instead of sending
-//      it again (marker idempotency, as the inject bridge's receipt works);
-//   5. deliver the wakes held while the round ran, in arrival order;
-//   6. compact (ledger-pin pins the review ledger through pi's own compact());
+//      it again (marker idempotency, as the inject bridge's receipt works). A
+//      wake outside a round (no round number) is sent as the message alone,
+//      with no wave and no lens section, and continued as a wake;
+//   5. deliver the wakes held while the round ran, in arrival order. One an
+//      earlier worker delivered is not sent again: it is acked once the
+//      session's reply to it is finished, and finished first when it is not;
+//   6. compact (ledger-pin pins the review ledger through pi's own compact()),
+//      inside what is left of the wall clock and the dollar cap: the summary is
+//      a paid request, skipped when the budget cannot hold it;
 //   7. report usage and done, and exit.
 //
 // Throughout, the daemon may push the operator's controls (src/botcontrol.ts):
@@ -98,6 +105,7 @@ import {
 } from "@quickchatai/pi-quickreview/src/engine/lens/wave.js";
 import type { LensRun } from "@quickchatai/pi-quickreview/src/engine/lens/runlens.js";
 import { stopLiveSessions } from "@quickchatai/pi-quickreview/src/engine/livesessions.js";
+import { lensLiveSinks, type RoundLive } from "@quickchatai/pi-quickreview/src/engine/livewire.js";
 import {
   LENS_LEDGER_FILE,
   LENS_SESSIONS_DIR,
@@ -118,6 +126,7 @@ import {
 } from "@quickchatai/pi-quickreview/src/modelroute.js";
 import { isPinned } from "@quickchatai/pi-quickreview/src/reviewconfig.js";
 import type {
+  Runtime,
   RuntimeSession,
   SessionSpec,
   TurnOptions,
@@ -135,7 +144,7 @@ import {
 } from "@quickchatai/pi-quickreview/src/engine/tooluid.js";
 import { connectFromEnv, type IpcClient } from "./ipc/client.js";
 import { brokerPermits } from "./ipc/permits.js";
-import { IpcError, type IpcEventKind } from "./ipc/protocol.js";
+import { IpcError, POST_LANDED, type IpcEventKind } from "./ipc/protocol.js";
 import { routeReportOf } from "./ipc/routereport.js";
 import {
   WAKES_ACK_OP,
@@ -212,6 +221,9 @@ const WAVE_SETTLE_MS = 15_000;
 const DEFAULT_HEARTBEAT_MS = 15_000;
 /** A turn is never given less than this, so a nearly spent cap still runs it. */
 const MIN_TURN_MS = 1_000;
+/** A summary is not started with less than this left of the wall clock: cut
+ * off at the deadline, it would be paid for and never written. */
+const MIN_COMPACT_MS = 30_000;
 /** The names of the worker's own env the main session's bash needs for the post
  * shims (src/ipc/postshim.ts). Never given to a lens pass. */
 const IPC_ENV = [
@@ -280,7 +292,8 @@ export interface WorkerRoute {
  *    run out is left out before the route is chosen, and is then never
  *    picked; unless the spec says the bot's refresher is renewing the login
  *    (`login_owner`), and then one that is still outside pi's own refresh
- *    window is kept. A login file that is there and cannot be read throws
+ *    window is kept, unless its provider is one the refresher says it
+ *    leaves alone (`login_unrenewed`). A login file that is there and cannot be read throws
  *    (`AuthUnreadable`): an unknown store is never an empty one.
  *  - The pin: the spec's model when it names one (the config's `[models]
  *    model`). A spec with no model part pins nothing.
@@ -289,7 +302,10 @@ export interface WorkerRoute {
  * `note` hears why a remembered choice that is there was not used.
  */
 export function workerRoute(
-  spec: Pick<WorkerSpec, "agent_dir" | "login_dir" | "login_owner" | "model" | "wall_clock_ms">,
+  spec: Pick<
+    WorkerSpec,
+    "agent_dir" | "login_dir" | "login_owner" | "login_unrenewed" | "model" | "wall_clock_ms"
+  >,
   o: { now?: () => number; note?: (line: string) => void } = {},
 ): WorkerRoute {
   const loginDir = spec.login_dir ?? spec.agent_dir;
@@ -299,6 +315,8 @@ export function workerRoute(
     // The daemon's word, and only `true` counts: a spec that does not say
     // is one where nothing renews the login for this worker.
     owner: spec.login_owner === true,
+    // ...but not for the providers the refresher says it leaves alone.
+    ...(spec.login_unrenewed ? { unrenewed: spec.login_unrenewed } : {}),
     ...(o.now ? { now: o.now } : {}),
   });
   const remembered = readModelChoice(loginDir);
@@ -360,6 +378,13 @@ function withMarker(text: string, marker: string): string {
   return `${text}${text.endsWith("\n") ? "\n" : "\n\n"}${marker}`;
 }
 
+/** The round order as a session is sent it: the saved order, the engine lens
+ * section, and the marker. The worker and the debug round's pane both build it
+ * here, so the two routes keep one message contract. */
+export function roundOrderMessage(order: string, section: string, marker: string): string {
+  return withMarker(`${order.trimEnd()}\n\n${section}`, marker);
+}
+
 export const wakeMarker = (batchId: string): string => `<!-- qcr-wake:${batchId} -->`;
 
 /** What a continuing worker tells the session. */
@@ -384,6 +409,17 @@ export function answerContinuationText(marker: string): string {
   ].join("\n");
 }
 
+/** What a worker tells the session when the message it continues is a wake: a
+ * held wake an earlier worker delivered and died answering, or a wake outside a
+ * round whose worker died. There is no round order and no lens wave to name. */
+export function wakeContinuationText(marker: string): string {
+  return [
+    `The worker that was delivering the message above that carries ${marker} stopped before your reply to it was finished; this conversation is intact. Finish that reply.`,
+    "",
+    "Before you repeat a step, check what is already done: a review or reply you posted stays posted (the post scripts tell you when it is). Never post the same thing twice.",
+  ].join("\n");
+}
+
 /** Does the session JSONL already hold `marker`? An unreadable file holds none. */
 export function jsonlHasMarker(file: string, marker: string): boolean {
   try {
@@ -393,7 +429,68 @@ export function jsonlHasMarker(file: string, marker: string): boolean {
   }
 }
 
+/** Did the session finish answering the user message that carries `marker`:
+ * after the LAST user message holding it, and before any other user message, an
+ * assistant message that ended its turn (not on a tool call, an error or an
+ * abort)? That the message is in the JSONL proves only that it was received. An
+ * unreadable file, or one without the marker, answered nothing; a reply a later
+ * message interrupted reads as unfinished, so it is finished again rather than
+ * lost. */
+export function jsonlAnswered(file: string, marker: string): boolean {
+  let lines: string[];
+  try {
+    lines = readFileSync(file, "utf8").split("\n");
+  } catch {
+    return false;
+  }
+  /** The marked message is the newest one asked, and no other has come since. */
+  let open = false;
+  let answered = false;
+  for (const line of lines) {
+    if (!line.includes('"message"')) continue;
+    let entry: {
+      type?: unknown;
+      message?: { role?: unknown; content?: unknown; stopReason?: unknown };
+    };
+    try {
+      entry = JSON.parse(line) as typeof entry;
+    } catch {
+      continue;
+    }
+    const m = entry.message;
+    if (entry.type !== "message" || typeof m !== "object" || m === null) continue;
+    if (m.role === "user") {
+      const marked = textOf(m.content).includes(marker);
+      if (marked) answered = false;
+      open = marked;
+    } else if (
+      open &&
+      m.role === "assistant" &&
+      typeof m.stopReason === "string" &&
+      !["toolUse", "error", "aborted"].includes(m.stopReason)
+    ) {
+      answered = true;
+      open = false;
+    }
+  }
+  return answered;
+}
+
 const POST_RE = /(?:^|[\s/;&|(])(post-review|approve-pr|reply-thread)\.sh(?:\s|$)/;
+
+/** Whether `output` holds the line the post shim prints last on a post the
+ * daemon sent to GitHub on that call, for the script `name` (protocol.ts
+ * POST_LANDED), alone on its line: a read of the script or of the shim shows
+ * no such line, and a post the daemon only recorded in dry-run, found already
+ * confirmed, deferred or holds in flight ends with another (POST_DRY_RUN,
+ * POST_HANDED_OVER). */
+function postLanded(name: string, output: string): boolean {
+  return output.split("\n").some((l) => l.trim() === `${name}: ${POST_LANDED}`);
+}
+
+/** The line scripts/commit-verdict.sh prints once it has published a verdict,
+ * alone on its line: a read of the script shows it only inside its `echo`. */
+const VERDICT_PUBLISHED_RE = /^commit-verdict: published verdict\/\S+$/m;
 
 /** What the daemon wants to know of the session's work: a verdict committed, a
  * post made, and whether the model's last answer was the provider's failure.
@@ -455,12 +552,16 @@ class RoundWatch {
     const command = this.commands.get(id);
     this.commands.delete(id);
     if (command === undefined || event["isError"] !== false) return;
-    if (COMMIT_VERDICT_RE.test(command)) {
+    // A command that names the script and succeeded may only have read it: a
+    // verdict is written when the script's output says it published one.
+    const output = textOf((event["result"] as { content?: unknown } | null | undefined)?.content);
+    if (COMMIT_VERDICT_RE.test(command) && VERDICT_PUBLISHED_RE.test(output)) {
       this.verdictWritten = true;
       this.report("verdict_written", {});
     }
+    // The same for a post: the script must have run and the daemon landed it.
     const post = POST_RE.exec(command);
-    if (post) {
+    if (post && postLanded(post[1]!, output)) {
       this.posted++;
       this.report("posted", { script: `${post[1]}.sh` });
     }
@@ -724,8 +825,9 @@ export async function runBotWorker(args: WorkerArgs, deps: WorkerDeps): Promise<
         : {}),
     });
     // What the round has cost, priced the way the transcript is (the core's
-    // pricing.ts): the session's assistant messages and the passes its lens tools
-    // reported, each run once, and, at the end, the lens ledger's warm-ups. The
+    // pricing.ts): the session's assistant messages, its compaction summary,
+    // and the passes its lens tools reported, each run once, and, at the end,
+    // the lens ledger's warm-ups. The
     // daemon's est_usd takes it in place of measuring the transcript. A round
     // with a call pi stamped at zero for its tokens (a model pi has no price
     // for) has no total: `total_usd` is null, which the daemon keeps nothing of,
@@ -736,6 +838,7 @@ export async function runBotWorker(args: WorkerArgs, deps: WorkerDeps): Promise<
         const type = event["type"];
         if (
           type === "message_end" ||
+          type === "compaction_end" ||
           type === "tool_execution_update" ||
           type === "tool_execution_end"
         )
@@ -797,29 +900,29 @@ export async function runBotWorker(args: WorkerArgs, deps: WorkerDeps): Promise<
         throw new Stop(EXIT.failed, `${what}: the turn failed${lastLineOf(spec.stderr_file)}`);
     };
     const deliver = async (text: string, what: string): Promise<void> => {
-      const d = await live.followUp(text, turnLimits());
+      // Read when the turn starts: queued behind an operator's turn, the message
+      // runs under what is left after it.
+      const d = await live.followUp(text, () => turnLimits());
       if (d.status === "queued") {
         // An operator's turn is in flight, and this message runs behind it: its
-        // result is the session's last once nothing is queued.
+        // result is its own turn's, never a later turn's that ran after it (the
+        // operator's turns are settled by settleControls).
         await controls.drain();
-        const last = live.stats().last;
-        if (last === null) throw new Stop(EXIT.failed, `${what}: the message was not run (queued)`);
-        settle(last, what);
+        const own = d.result !== undefined ? await d.result : null;
+        if (own === null) throw new Stop(EXIT.failed, `${what}: the message was not run (queued)`);
+        settle(own, what);
         return;
       }
       if (d.status !== "handled")
         throw new Stop(EXIT.failed, `${what}: the message was not run (${d.status})`);
       settle(d.result, what);
     };
-    // The turns an operator's control started: settled before the round goes on.
-    let controlsChecked = 0;
+    // The turns an operator's control started: settled before the round goes on,
+    // each of them, so a later one's success does not hide an earlier one's failure.
     const settleControls = async (close: boolean): Promise<void> => {
       await (close ? controls.drainAndClose() : controls.drain());
       checkpoint();
-      const taken = controls.counts.steer + controls.counts.follow_up;
-      const last = live.stats().last;
-      if (last !== null && taken > controlsChecked) settle(last, "the operator's message");
-      controlsChecked = taken;
+      for (const r of await controls.settledTurns()) settle(r, "the operator's message");
     };
 
     // The round's turn. The engine starts the planned wave first, so the lenses
@@ -838,9 +941,22 @@ export async function runBotWorker(args: WorkerArgs, deps: WorkerDeps): Promise<
         settle(await live.prompt(withMarker(message, marker), turnLimits()), "the answer");
       }
     } else {
+      // A wake outside a round (a command with no round) is a message, delivered
+      // as a held wake is: no lens section and no wave, for there is no round to
+      // plan one for.
+      const standaloneWake = spec.round_no === null;
       if (continuing) {
         report("progress", { stage: "continuing" });
-        await deliver(continuationText(marker), "the continuation");
+        await deliver(
+          standaloneWake ? wakeContinuationText(marker) : continuationText(marker),
+          "the continuation",
+        );
+      } else if (standaloneWake) {
+        report("progress", { stage: "wake_sent" });
+        settle(
+          await live.prompt(withMarker(verified.payload.toString("utf8"), marker), turnLimits()),
+          "the wake",
+        );
       } else {
         const planned = plannedWave(spec, env);
         if (planned.note) log(`botworker: ${planned.note}`);
@@ -870,7 +986,7 @@ export async function runBotWorker(args: WorkerArgs, deps: WorkerDeps): Promise<
         const order = verified.payload.toString("utf8");
         report("progress", { stage: "round_order_sent" });
         settle(
-          await live.prompt(withMarker(`${order.trimEnd()}\n\n${section}`, marker), turnLimits()),
+          await live.prompt(roundOrderMessage(order, section, marker), turnLimits()),
           "the round",
         );
       }
@@ -892,9 +1008,15 @@ export async function runBotWorker(args: WorkerArgs, deps: WorkerDeps): Promise<
         for (const batch of batches) {
           const mark = wakeMarker(batch.id);
           const file = live.sessionFile;
-          // A batch an earlier worker delivered and died before acking is acked, not sent again.
+          // A batch an earlier worker delivered and died before acking is not sent
+          // again. It is acked once the session's reply to it is finished: the
+          // marker in the JSONL proves only that the message was received, so a
+          // reply the dead worker left unfinished is finished first, under the
+          // same mark (the next worker looks after the newest one).
           if (!(file !== null && jsonlHasMarker(file, mark)))
             await deliver(withMarker(batch.message, mark), `wake ${batch.id}`);
+          else if (!jsonlAnswered(file, mark))
+            await deliver(withMarker(wakeContinuationText(mark), mark), `wake ${batch.id}`);
           await client.request(WAKES_ACK_OP, { id: batch.id });
           wakesDelivered++;
         }
@@ -907,12 +1029,29 @@ export async function runBotWorker(args: WorkerArgs, deps: WorkerDeps): Promise<
 
     // Compaction through ledger-pin: pi's own compact() fires the session's
     // session_before_compact. An optimisation, so a failure is reported and not fatal.
+    // The summary is a paid request like a turn, so it runs inside what the
+    // command has left of its wall clock and its dollar cap, never after
+    // them: too little time left skips it here, and the runtime cuts it off at
+    // the deadline and skips one whose most the cap cannot cover.
     let compacted = "skipped";
     if (spec.compact !== false && live.compact) {
-      report("progress", { stage: "compacting" });
-      const outcome = await live.compact();
-      compacted = outcome.status;
-      report("compacted", outcome);
+      const left = deadline - now();
+      if (left < MIN_COMPACT_MS) {
+        report("compacted", {
+          status: "skipped",
+          reason: `${Math.max(0, Math.round(left / 1000))} s of the wall clock left, under the ${MIN_COMPACT_MS / 1000} s a summary is given`,
+        });
+      } else {
+        report("progress", { stage: "compacting" });
+        const outcome = await live.compact({
+          timeoutMs: left,
+          ...(spec.cap_usd !== undefined
+            ? { capUsd: Math.max(0, spec.cap_usd - live.stats().spentUsd) }
+            : {}),
+        });
+        compacted = outcome.status;
+        report("compacted", outcome);
+      }
     }
 
     checkpoint();
@@ -923,8 +1062,11 @@ export async function runBotWorker(args: WorkerArgs, deps: WorkerDeps): Promise<
       ...(answering
         ? {
             // What the model said last, for the operator: the daemon writes it to the
-            // command's result file.
-            reply: (watch.replyText ?? "").slice(0, MAX_REPLY_CHARS),
+            // command's result file. A last message with no text is no reply, and
+            // none is sent (the daemon says the worker ended without one).
+            ...(watch.replyText !== undefined && watch.replyText.trim() !== ""
+              ? { reply: watch.replyText.slice(0, MAX_REPLY_CHARS) }
+              : {}),
             may_post: mayPost,
           }
         : {}),
@@ -986,21 +1128,31 @@ async function handshake(client: IpcClient, args: WorkerArgs): Promise<WorkerSpe
   return spec;
 }
 
+/** The task directory of a round's pass dir and the discovery wave planned over
+ * it. The worker and the debug round plan the wave through this one recipe. */
+export function planTaskWave(
+  passes: string,
+  root: string,
+  pr: number,
+  path: string | undefined,
+): { dir: string; units: LaunchUnit[]; note?: string } {
+  const dir = join(passes, "tasks");
+  if (!existsSync(dir)) return { dir, units: [] };
+  const plan = planLaunch(
+    { dirs: [passes] },
+    { QCR_SANDBOX_ROOT: root, QCR_PR: String(pr), PATH: path },
+  );
+  return plan.ok
+    ? { dir, units: plan.units }
+    : { dir, units: [], note: `engine wave not planned: ${plan.error}`.slice(0, 300) };
+}
+
 /** The planned discovery wave's task files: the round's own pass dir. */
 function plannedWave(
   spec: WorkerSpec,
   env: NodeJS.ProcessEnv,
 ): { dir: string; units: LaunchUnit[]; note?: string } {
-  const passes = roundPassesDir(spec, spec.round_no ?? 0);
-  const dir = join(passes, "tasks");
-  if (!existsSync(dir)) return { dir, units: [] };
-  const plan = planLaunch(
-    { dirs: [passes] },
-    { QCR_SANDBOX_ROOT: spec.root, QCR_PR: String(spec.pr), PATH: env["PATH"] },
-  );
-  return plan.ok
-    ? { dir, units: plan.units }
-    : { dir, units: [], note: `engine wave not planned: ${plan.error}`.slice(0, 300) };
+  return planTaskWave(roundPassesDir(spec, spec.round_no ?? 0), spec.root, spec.pr, env["PATH"]);
 }
 
 /** The main session's spec: the daemon's env, plus the IPC names the post shims
@@ -1064,6 +1216,10 @@ async function openSession(
   if (answer) return openAnswerSession(host, spec, env, marker, deps, log, answer);
   const round = spec.round_no ?? 0;
   const lensDir = lensDirOf(spec);
+  const live: RoundLive | undefined =
+    spec.round_no !== null
+      ? { root: spec.root, key: spec.session, round: spec.round_no }
+      : undefined;
   const lensSpec: SessionSpec = {
     ...sessionSpecOf(spec, {}),
     env: { ...spec.env, PI_CODING_AGENT_DIR: spec.agent_dir },
@@ -1081,6 +1237,15 @@ async function openSession(
       permitPort,
       ledgerPath: lensLedgerOf(spec),
       sessionsDir: join(lensDir, LENS_SESSIONS_DIR),
+      // Each pass's own LiveEvent log beside the main one: the board's viewer
+      // lists the round's lens logs, and a pass without one has no transcript.
+      ...(live
+        ? {
+            live: lensLiveSinks(live, { pr: spec.pr, session: spec.session }, spec.env, (m) =>
+              log(`botworker: ${m}`),
+            ),
+          }
+        : {}),
       ...(base.cache && pack ? { cache: { ...base.cache, pack } } : {}),
     },
     wave,
@@ -1089,9 +1254,7 @@ async function openSession(
   const runtime = botSdkRuntime(host, {
     lens: tools,
     processEnv: env,
-    ...(spec.round_no !== null
-      ? { live: { root: spec.root, key: spec.session, round: spec.round_no } }
-      : {}),
+    ...(live ? { live } : {}),
     warn: (m) => log(`botworker: ${m}`),
     ...(deps.openViking ? { openViking: deps.openViking } : {}),
   });
@@ -1101,13 +1264,24 @@ async function openSession(
     const born = await runtime.create({ ...sessionSpec, sessionDir: spec.session_dir });
     return { session: born, tools, resumed: false, file: undefined, continuing: false };
   }
+  const resumed = await resumeUnderOwnId(runtime, file, sessionSpec);
+  return { session: resumed, tools, resumed: true, file, continuing: jsonlHasMarker(file, marker) };
+}
+
+/** Resume a session JSONL and refuse a session that came back under another id:
+ * a worker's resume must continue the PR's conversation, never fork it. */
+export async function resumeUnderOwnId(
+  runtime: Pick<Runtime, "resume">,
+  file: string,
+  spec: SessionSpec,
+): Promise<RuntimeSession> {
   const id = headerId(file);
-  const resumed = await runtime.resume(file, sessionSpec);
+  const resumed = await runtime.resume(file, spec);
   if (id !== null && resumed.id !== id) {
     await resumed.dispose();
     throw new Error(`the resumed session id ${resumed.id} is not the JSONL's ${id}`);
   }
-  return { session: resumed, tools, resumed: true, file, continuing: jsonlHasMarker(file, marker) };
+  return resumed;
 }
 
 /** An answer worker's session: the PR's newest JSONL resumed under its own id (an
@@ -1135,12 +1309,7 @@ async function openAnswerSession(
     warn: (m) => log(`botworker: ${m}`),
     ...(deps.openViking ? { openViking: deps.openViking } : {}),
   });
-  const id = headerId(file);
-  const resumed = await runtime.resume(file, sessionSpecOf(spec, env, answer));
-  if (id !== null && resumed.id !== id) {
-    await resumed.dispose();
-    throw new Error(`the resumed session id ${resumed.id} is not the JSONL's ${id}`);
-  }
+  const resumed = await resumeUnderOwnId(runtime, file, sessionSpecOf(spec, env, answer));
   return {
     session: resumed,
     tools: undefined,

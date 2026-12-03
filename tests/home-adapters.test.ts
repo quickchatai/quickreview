@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import {
+  OPEN_PULLS_LIMIT,
   githubPort,
   homeOptionsFromEnv,
   homeStackRoot,
@@ -166,6 +167,52 @@ describe("the GitHub port", () => {
     expect(r).toEqual({ kind: "unknown", why: "gh failed: HTTP 502" });
     const junk = await githubPort(fakeGh(() => ({ stdout: "{}" }))).openPulls("a/b");
     expect(junk.kind).toBe("unknown");
+  });
+
+  // MUTATION: answer every pull from the list alone (drop `pull` from
+  // githubPort, src/home/adapters.ts) - an open PR past the list's cap can
+  // never be reached by number, and this fails.
+  it("reads one PR by number, open or not, apart from the capped list", async () => {
+    const row = {
+      number: 512,
+      title: "Old but open",
+      author: { login: "dev" },
+      updatedAt: "2025-01-02T00:00:00Z",
+      isDraft: false,
+      additions: 1,
+      deletions: 2,
+      changedFiles: 1,
+      headRefName: "old",
+      headRefOid: "def456",
+    };
+    const gh = fakeGh(() => ({ stdout: JSON.stringify({ ...row, state: "OPEN" }) }));
+    const port = githubPort(gh);
+    expect(await port.pull?.("acme/widgets", 512)).toEqual({
+      kind: "known",
+      value: expect.objectContaining({ number: 512, title: "Old but open", headSha: "def456" }),
+    });
+    const args = gh.calls[0]!;
+    expect(args.slice(0, 6)).toEqual(["gh", "pr", "view", "512", "-R", "acme/widgets"]);
+    expect(args[args.indexOf("--json") + 1]).toMatch(/,state$/);
+    // the list's own cap is what makes this needed
+    const list = fakeGh(() => ({ stdout: "[]" }));
+    await githubPort(list).openPulls("acme/widgets");
+    const l = list.calls[0]!;
+    expect(l[l.indexOf("--limit") + 1]).toBe(String(OPEN_PULLS_LIMIT));
+
+    const closed = fakeGh(() => ({ stdout: JSON.stringify({ ...row, state: "MERGED" }) }));
+    expect(await githubPort(closed).pull?.("a/b", 512)).toEqual({ kind: "known", value: null });
+    const none = fakeGh(() => ({
+      code: 1,
+      stderr:
+        "GraphQL: Could not resolve to a PullRequest with the number of 9. (repository.pullRequest)",
+    }));
+    expect(await githubPort(none).pull?.("a/b", 9)).toEqual({ kind: "known", value: null });
+    const down = fakeGh(() => ({ code: 1, stderr: "HTTP 502" }));
+    expect(await githubPort(down).pull?.("a/b", 9)).toEqual({
+      kind: "unknown",
+      why: "gh failed: HTTP 502",
+    });
   });
 
   it("opens a PR in the browser through gh", async () => {

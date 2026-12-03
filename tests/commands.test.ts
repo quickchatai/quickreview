@@ -15,10 +15,12 @@ import {
   authorizeCommand,
   CommandWatcher,
   COMMAND_WHITELIST,
+  EOD_DIGEST_TEXT_MAX,
   executeCommand,
   validateCommand,
   type Command,
 } from "../src/commands.js";
+import { IMPROVEMENT_BUNDLE_MAX } from "../src/improvements.js";
 import type { OriginRecord } from "../src/slack/origin.js";
 import { StateStore } from "../src/state.js";
 import { waitFor } from "./helpers/wait-for.js";
@@ -36,6 +38,7 @@ function makeDeps() {
     fileIssue: vi.fn(async () => ({ ok: true, issue: 7 })),
     retryThreadDecision: vi.fn(async () => ({ ok: true, file: "x.json" })),
     curationReceipt: vi.fn(async () => ({ ok: true })),
+    eodDigest: vi.fn(async () => ({ ok: true })),
   };
 }
 
@@ -135,8 +138,32 @@ describe("validateCommand — whitelist", () => {
       const res = validateCommand(v);
       expect(res.ok, JSON.stringify(v)).toBe(true);
     }
-    // + drain, bounded thread replay, terminal-debt resolution, the EOD curation receipt
-    expect(COMMAND_WHITELIST).toHaveLength(12);
+    // + drain, bounded thread replay, terminal-debt resolution, the EOD curation
+    // receipt and the EOD digest
+    expect(COMMAND_WHITELIST).toHaveLength(13);
+  });
+
+  // The EOD sweep's digest rides the command channel to the daemon, which
+  // files it under its own root (the sweep runs where that root is not).
+  // MUTATION: drop "eod-digest" from COMMAND_WHITELIST — the companion's
+  // digest is refused as not whitelisted and the dashboard never sees it.
+  it("eod-digest: a day and the digest's markdown, strictly", () => {
+    expect(
+      validateCommand({ command: "eod-digest", day: "2026-10-07", text: "# Review sandbox" }),
+    ).toEqual({
+      ok: true,
+      command: { command: "eod-digest", day: "2026-10-07", text: "# Review sandbox" },
+    });
+    for (const [bad, why] of [
+      [{ day: "2026-10-07", text: "x", pr: 1 }, "unknown field(s): pr"],
+      [{ day: "../../etc", text: "x" }, "'day'"],
+      [{ day: "2026-10-07", text: "  " }, "'text'"],
+      [{ day: "2026-10-07", text: "x".repeat(EOD_DIGEST_TEXT_MAX + 1) }, "at most"],
+    ] as const)
+      expect(validateCommand({ command: "eod-digest", ...bad })).toMatchObject({
+        ok: false,
+        reason: expect.stringContaining(why),
+      });
   });
 
   // The EOD curator's receipt — strict like every command, with
@@ -267,6 +294,34 @@ describe("validateCommand — whitelist", () => {
       if (bad.ok) throw new Error(`branch ${JSON.stringify(branch)} must be refused`);
       expect(bad.reason, branch).toMatch(/'branch' must be a plain local branch name/);
     }
+    // A branch prepared outside the daemon's clone rides the command as the
+    // base64 of a git bundle: one line of canonical base64, bounded.
+    // MUTATION: drop `bundle` from the allowed fields — the EOD sweep's
+    // hand-over is refused as an unknown field.
+    const improvement = {
+      command: "file-improvement-pr",
+      branch: "wip/x",
+      title: "t",
+      body: "y",
+      slug: "ok",
+    };
+    expect(validateCommand({ ...improvement, bundle: "QUJD" })).toEqual({
+      ok: true,
+      command: { ...improvement, bundle: "QUJD" },
+    });
+    for (const bundle of [
+      "",
+      "QUJ",
+      "QU JD",
+      "QUJD\n",
+      "-QUJ",
+      7,
+      "A".repeat(IMPROVEMENT_BUNDLE_MAX + 4),
+    ]) {
+      const bad = validateCommand({ ...improvement, bundle });
+      if (bad.ok) throw new Error(`bundle ${JSON.stringify(bundle).slice(0, 20)} must be refused`);
+      expect(bad.reason).toMatch(/'bundle' must be the base64 of a git bundle/);
+    }
     expect(validateCommand({ command: "retry-thread-decision", comment_id: "5001" }).ok).toBe(
       false,
     );
@@ -322,6 +377,26 @@ describe("executeCommand", () => {
       body: "b",
       slug: "x",
     });
+    // MUTATION: drop `bundle` from the executor's payload — the branch the
+    // command carries never reaches the improvement channel.
+    await executeCommand(
+      {
+        command: "file-improvement-pr",
+        branch: "wip/x",
+        title: "t",
+        body: "b",
+        slug: "x",
+        bundle: "QUJD",
+      },
+      deps,
+    );
+    expect(deps.fileImprovementPr).toHaveBeenLastCalledWith({
+      branch: "wip/x",
+      title: "t",
+      body: "b",
+      slug: "x",
+      bundle: "QUJD",
+    });
     await executeCommand({ command: "file-issue", title: "t", body: "b" }, deps);
     expect(deps.fileIssue).toHaveBeenCalledWith({ title: "t", body: "b" });
     await executeCommand(
@@ -339,6 +414,14 @@ describe("executeCommand", () => {
     const decisions = [{ candidates: [3], decision: "adopted" as const }];
     await executeCommand({ command: "eod-curation-receipt", day: "2026-10-07", decisions }, deps);
     expect(deps.curationReceipt).toHaveBeenCalledWith({ day: "2026-10-07", decisions });
+    await executeCommand({ command: "eod-digest", day: "2026-10-07", text: "# d" }, deps);
+    expect(deps.eodDigest).toHaveBeenCalledWith({ day: "2026-10-07", text: "# d" });
+  });
+
+  it("rejects eod-digest on a daemon wired without the digest handler", async () => {
+    const { eodDigest: _drop, ...deps } = makeDeps();
+    const out = await executeCommand({ command: "eod-digest", day: "2026-10-07", text: "x" }, deps);
+    expect(out).toMatchObject({ ok: false, reason: expect.stringContaining("not wired") });
   });
 
   it("rejects eod-curation-receipt on a daemon wired without the learner", async () => {
@@ -548,6 +631,48 @@ describe("CommandWatcher", () => {
       expect(result("archive")).toMatchObject({ ok: true });
     },
   );
+
+  // The lesson switches keep no receipt of their own: skipping the watcher's
+  // journal let a replayed `lessons-on` (the file re-read after an
+  // interrupted delivery) undo a `lessons-off` given since.
+  // MUTATION: put the four lesson commands back in HANDLER_RECOVERY_COMMANDS — this fails.
+  it.each([
+    { command: "lessons-on" },
+    { command: "lessons-off" },
+    { command: "suppress-lesson", uri: "viking://user/alice/memories/lessons/a.md" },
+    { command: "unsuppress-lesson", uri: "viking://user/alice/memories/lessons/a.md" },
+  ])("does not repeat $command after result publication fails", async (cmd) => {
+    const dir = join(cmdDir(), "operator");
+    mkdirSync(dir, { recursive: true });
+    const path = join(dir, "lesson.json");
+    writeFileSync(path, JSON.stringify(cmd));
+    const blocked = join(cmdDir(), "results", "lesson.result.json");
+    const lessonSwitch = vi.fn(async () => ({ ok: true }));
+    lessonSwitch.mockImplementationOnce(async () => {
+      mkdirSync(blocked);
+      return { ok: true };
+    });
+    const deps = { ...makeDeps(), lessonSwitch };
+    const create = () =>
+      new CommandWatcher({
+        dir,
+        deps,
+        store,
+        operator: {
+          euid: 1001,
+          gids: [1001],
+          stat: (p) =>
+            p.endsWith(".json")
+              ? { uid: 0, gid: 0, mode: 0o644, kind: "file" }
+              : { uid: 0, gid: 0, mode: 0o755, kind: "dir" },
+        },
+      });
+    await expect(create().handleFile(path)).rejects.toThrow();
+    rmSync(blocked, { recursive: true });
+    await create().handleFile(path);
+    expect(lessonSwitch).toHaveBeenCalledTimes(1);
+    expect(result("lesson")).toMatchObject({ ok: true });
+  });
 
   it("withholds an interrupted effect rather than repeating it on replay", async () => {
     const path = join(cmdDir(), "uncertain.json");

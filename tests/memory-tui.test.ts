@@ -9,8 +9,14 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { boardAnswer, memoryLine } from "../extensions/tui-view.js";
 import type { CurationStatus } from "../src/learner/status.js";
-import { memoryStatusLine, type MemoryStatus } from "../src/memory/health.js";
-import type { StatusSnapshot } from "../src/state.js";
+import {
+  MEMORY_KEYS_DOC,
+  MemoryHealthMonitor,
+  memoryStatusLine,
+  servingPhrase,
+  type MemoryStatus,
+} from "../src/memory/health.js";
+import { StateStore, type StatusSnapshot } from "../src/state.js";
 import {
   maybeWriteCurationAlert,
   maybeWriteMemoryAlert,
@@ -36,6 +42,7 @@ import {
 } from "../src/tui/memincident.js";
 import { TuiMemoryStore } from "../src/tui/memory.js";
 import { sliceDisplay, stripAnsi } from "../src/tui/paint.js";
+import { desktopPopups, pullInboxAlerts, wireWakePath } from "./helpers/inbox-alerts.js";
 
 const NOW = new Date("2026-10-06T14:05:00.000Z");
 const SINCE = "2026-10-06T12:00:00.000Z";
@@ -235,6 +242,88 @@ describe("the desktop notification (the existing alert pipeline)", () => {
     expect(maybeWriteMemoryAlert(dir, down, true, mem, () => NOW)).toMatch(/memory-down\.json$/);
   });
 
+  // What is lost depends on WHICH credential is refused, exactly as the
+  // daemon's wake says it: the sessions' ovcli.conf alone leaves the daemon's
+  // rounds their memory. MUTATION: say "rounds run memory-less" for every
+  // auth_failed block — red.
+  it("says what the refused credential costs, and only that", () => {
+    const bodyOf = (b: MemoryStatus): string => {
+      const dir = tempDir("qcr-memalert-");
+      const name = maybeWriteMemoryAlert(dir, b, true, { lastWritten: "" }, () => NOW)!;
+      return (JSON.parse(readFileSync(join(dir, name), "utf8")) as { body: string }).body;
+    };
+    const daemon = block().credentials.daemon!;
+    const sessionsOnly = bodyOf(
+      block({
+        credentials: {
+          daemon: { result: "ok", status: 200, code: "", ms: 3, at: SINCE, source: "probe" },
+          sessions: daemon,
+        },
+      }),
+    );
+    expect(sessionsOnly).not.toContain("memory-less");
+    expect(sessionsOnly).toContain(
+      "no session recalls or searches memory and the EOD curator writes no lesson",
+    );
+    expect(bodyOf(block())).toContain("they run memory-less");
+    // A block that names no refused credential cannot say what is lost.
+    const unnamed = bodyOf(block({ credentials: { daemon: null, sessions: null } }));
+    expect(unnamed).not.toContain("memory-less");
+    expect(unnamed).toContain("what is lost is unknown");
+  });
+
+  // The daemon tells of an outage twice: the monitor's wake, through
+  // store.logAnomaly into the companion inbox (the item names the anomaly),
+  // and status.json `memory`, which the bridge above reads. Filed under one
+  // cause, the second copy folds into the cooldown.
+  // MUTATION: drop `memory_auth_failed` (or `memory_down`) from BRIDGED_CAUSES
+  // (src/tui/alerts.ts) — red.
+  it.each([
+    ["memory_auth_failed", "a refused key"],
+    ["memory_down", "no answer for 10 min"],
+  ])(
+    "%s (%s) reaches the desktop once, though the inbox and the snapshot both report it",
+    async (kind) => {
+      const dir = tempDir("qcr-memtwice-");
+      const store = new StateStore(":memory:");
+      const wake = wireWakePath(store, join(dir, "bot"));
+      let at = NOW.getTime();
+      const refused = {
+        result: "auth_failed",
+        status: 401,
+        code: "UNAUTHENTICATED",
+        ms: 4,
+      } as const;
+      const dead = { result: "unreachable", status: 0, code: "transport", ms: 1 } as const;
+      const answer = kind === "memory_auth_failed" ? refused : dead;
+      const monitor = new MemoryHealthMonitor({
+        probes: {
+          daemon: async () => answer,
+          sessions: async () => ({ result: "ok", status: 200, code: "", ms: 3 }),
+        },
+        // As wire.ts wires it.
+        wake: (k, detail, message) => store.logAnomaly(k, null, null, detail, message),
+        now: () => new Date(at),
+      });
+      for (const min of [0, 2, 4, 6, 8, 10]) {
+        at = NOW.getTime() + min * 60_000;
+        await monitor.probeNow();
+      }
+      const block = monitor.status();
+      expect(block.state).toBe(kind === "memory_auth_failed" ? "auth_failed" : "down");
+      const alerts = join(dir, "alerts");
+      expect(pullInboxAlerts(wake.inbox, alerts).map((i) => i.anomaly)).toEqual([
+        { kind, pr: null },
+      ]);
+      expect(
+        maybeWriteMemoryAlert(alerts, block, true, { lastWritten: "" }, () => new Date(at)),
+      ).toBeDefined();
+      expect(desktopPopups(alerts)).toHaveLength(1);
+      wake.stop();
+      store.close();
+    },
+  );
+
   it("recovery re-arms it", () => {
     const dir = tempDir("qcr-memalert-");
     const mem = { lastWritten: "" };
@@ -321,6 +410,8 @@ describe("ONE issue-tracker ticket per incident older than 2 h", () => {
     expect(body).toContain("daemon key: auth_failed (401 UNAUTHENTICATED: Invalid API Key)");
     expect(body).toContain("sessions' ovcli.conf: ok");
     expect(body).toContain("probe 0/63 ok, 63 auth");
+    // The runbook is the published page: an npm install ships no docs/.
+    expect(body.replace(/\s+/g, " ")).toContain(MEMORY_KEYS_DOC);
 
     // Every later poll: nothing new (this process remembers)…
     expect(maybeFileMemoryIncident(paths, block(), opts(memo))).toEqual({
@@ -339,6 +430,21 @@ describe("ONE issue-tracker ticket per incident older than 2 h", () => {
       key: SINCE,
     });
     expect(readdirSync(dir)).toHaveLength(1);
+  });
+
+  // Two TUIs share one tracker: the scan and the publish are one section
+  // under the effort's filing lock (src/tui/autofile.ts withFilingLock), so a
+  // filer that finds another inside it files nothing and re-checks next poll.
+  // MUTATION: drop the lock around the scan and the write — red.
+  it("files nothing while another filer holds the effort's filing lock", () => {
+    const paths = tracker();
+    mkdirSync(join(paths.root, ".locks"), { recursive: true });
+    writeFileSync(join(paths.root, ".locks", "review-sandbox.filing"), "qcr-tui other\n");
+    expect(maybeFileMemoryIncident(paths, block(), opts())).toEqual({ kind: "none" });
+    expect(readdirSync(join(paths.root, "efforts", "review-sandbox", "tickets"))).toEqual([]);
+    rmSync(join(paths.root, ".locks", "review-sandbox.filing"));
+    expect(maybeFileMemoryIncident(paths, block(), opts())).toMatchObject({ kind: "filed" });
+    expect(readdirSync(join(paths.root, ".locks"))).toEqual([]);
   });
 
   it("a NEW incident (a new start) files a new ticket", () => {
@@ -422,7 +528,7 @@ describe("the companion's view.json carries the block (null when unread)", () =>
         "reviewer/ls": { total: 2, ok: 2, absent: 0, conflict: 0, auth_failed: 0, failed: 0 },
       },
     });
-    expect(v.memory).toEqual(b);
+    expect(v.memory).toEqual({ ...b, serving_phrase: servingPhrase(b.serving) });
     expect(v.memory_tui_requests).toEqual({
       "reviewer/ls": { total: 2, ok: 2, absent: 0, conflict: 0, auth_failed: 0, failed: 0 },
     });
@@ -507,9 +613,58 @@ describe("memory that answers but does not serve search reaches every surface", 
     expect(body).toMatch(/its `embedder` block — the local English embedder/);
   });
 
+  // The ticket's diagnosis follows the outage's cause, as the daemon's wake
+  // does: a refused credential is an auth incident, and a down incident is
+  // memory not answering or not serving — whatever an earlier probe said of
+  // the keys. MUTATION: pick the sentence from credentials.daemon alone — red.
+  it("the ticket's diagnosis names the cause — never a credential to recover when both work", () => {
+    const fileOne = (m: MemoryStatus): string => {
+      const root = tempDir("qcr-tracker-");
+      mkdirSync(join(root, ".ids"), { recursive: true });
+      writeFileSync(join(root, ".ids", "0545"), "x\n");
+      const paths = { root, effort: "review-sandbox", parent: "FT-0026" };
+      const out = maybeFileMemoryIncident(paths, m, {
+        fresh: true,
+        now: new Date(Date.parse("2026-10-06T13:55:00.000Z") + 3 * HOURS),
+        afterMs: 2 * HOURS,
+        memo: newIncidentFilerMemo(),
+      });
+      if (out.kind !== "filed") throw new Error(`not filed: ${out.kind}`);
+      const question = readFileSync(
+        join(root, "efforts", paths.effort, "tickets", out.file),
+        "utf8",
+      )
+        .split("## Question")[1]!
+        .split("## What status.json said")[0]!;
+      return question.replace(/\s+/g, " ");
+    };
+    const searchDown = fileOne(notServing());
+    expect(searchDown).not.toMatch(/credential/i);
+    expect(searchDown).toContain("answers but has not served search");
+    expect(searchDown).toContain("nothing written is vectorized");
+    // Silent, with both keys last seen working: memory does not answer.
+    const silent = fileOne(notServing({ down_cause: "unanswered" }));
+    expect(silent).not.toMatch(/credential/i);
+    expect(silent).toContain("no authenticated answer");
+    // A refused key is still said by which key, in the alert's own words.
+    const sessionsRefused = fileOne(
+      block({
+        state: "auth_failed",
+        incident: { kind: "auth_failed", since: "2026-10-06T13:55:00.000Z" },
+        credentials: {
+          daemon: { result: "ok", status: 200, code: "", ms: 3, at: SINCE, source: "probe" },
+          sessions: block().credentials.daemon,
+        },
+      }),
+    );
+    expect(sessionsRefused).toContain("with the sessions' ovcli.conf refused");
+    expect(sessionsRefused).not.toContain("with the daemon key refused");
+  });
+
   it("the companion's line and the alert body carry the reason", () => {
-    const line = memoryLine(notServing());
-    expect(line).toContain("NOT serving search since 2026-10-06T13:45:00.000Z");
+    const nsBlock = notServing();
+    const line = memoryLine({ ...nsBlock, serving_phrase: servingPhrase(nsBlock.serving) });
+    expect(line).toContain("NOT SERVING search since 2026-10-06T13:45:00.000Z");
     expect(line).toContain("the local embedder is unavailable");
     const dir = tempDir("qcr-memalert-");
     const name = maybeWriteMemoryAlert(dir, notServing(), true, { lastWritten: "" }, () => NOW)!;
@@ -646,6 +801,19 @@ describe("the EOD curation (status.json memory.curation) reaches a person", () =
       maybeWriteCurationAlert(dir, healthy(curation()), false, mem, () => NOW),
     ).toBeUndefined();
     expect(maybeWriteCurationAlert(dir, healthy(curation()), true, mem, () => NOW)).toBeDefined();
+  });
+
+  // An unread curation block (null) or none at all is UNKNOWN, not a
+  // recovery: the incident it last alerted on may still stand, so the alert
+  // stays spent. MUTATION: re-arm when `curation` is null — red.
+  it("an unreadable curation block does not re-arm the alert", () => {
+    const dir = tempDir("qcr-curalert-");
+    const mem = { lastWritten: "" };
+    expect(maybeWriteCurationAlert(dir, healthy(curation()), true, mem, () => NOW)).toBeDefined();
+    expect(maybeWriteCurationAlert(dir, healthy(null), true, mem, () => NOW)).toBeUndefined();
+    expect(maybeWriteCurationAlert(dir, healthy(undefined), true, mem, () => NOW)).toBeUndefined();
+    expect(maybeWriteCurationAlert(dir, healthy(curation()), true, mem, () => NOW)).toBeUndefined();
+    expect(readdirSync(dir)).toHaveLength(1);
   });
 
   it("an older unresolved day rides beside the newest — on the board and in qcr status", () => {

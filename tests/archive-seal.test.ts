@@ -1,4 +1,4 @@
-// Sealing an archive month (docs/archiving.md §9.5): only once
+// Sealing an archive month: only once
 // both cut-offs and both movers' frontiers are past the month's end plus a
 // day and both watermarks have reached the file's last id; the gzip round
 // trip is verified (length and sha256) before the SQLite file is unlinked; the
@@ -89,6 +89,35 @@ async function moved(): Promise<Rig> {
   const r = await rig();
   rigs.push(r);
   seedAugSep(r);
+  const res = await r.mover().run();
+  expect(res.outcome).toBe("caught_up");
+  return r;
+}
+
+const JUL = monthFile("2026-07", 1);
+/** Room on the archive mount for August's small file, never for July's. */
+const JUL_AUG_ROOM = 256 * 1024;
+
+/** A large July and a small August, both due at T0, moved. */
+async function movedJulAug(): Promise<Rig> {
+  const r = await rig();
+  rigs.push(r);
+  const pad = "x".repeat(600);
+  const ev: Array<[string, string, number | null, unknown]> = [];
+  for (let i = 0; i < 2000; i++)
+    ev.push([
+      iso(Date.parse("2026-07-05T00:00:00Z") + i * 60_000),
+      "webhook_event",
+      null,
+      { i, pad },
+    ]);
+  for (let i = 0; i < 3; i++)
+    ev.push([iso(Date.parse("2026-08-05T00:00:00Z") + i * 60_000), "webhook_event", null, { i }]);
+  seedEvents(r.store, ev);
+  seedDeliveries(r.store, [
+    ["jul-1", "2026-07-20T00:00:00.000Z"],
+    ["aug-1", "2026-08-20T00:00:00.000Z"],
+  ]);
   const res = await r.mover().run();
   expect(res.outcome).toBe("caught_up");
   return r;
@@ -212,6 +241,29 @@ describe("sealing and the disk", () => {
     // With room, the same month seals.
     const again = await sealDue(deps(r, { roomFor: async () => null }), 5);
     expect(again.map((x) => [x.file, x.outcome])).toEqual([[AUG, "sealed"]]);
+  });
+
+  it("an oldest month too large for the archive mount waits alone: the smaller due month after it seals", async () => {
+    const r = await movedJulAug();
+    const tooLarge = async (bytes: number): Promise<string | null> =>
+      bytes > JUL_AUG_ROOM ? "disk_low" : null;
+    // A reason that is not this file's alone stops sealing at July.
+    const stopped = await sealDue(deps(r, { roomFor: tooLarge, waitsAlone: () => false }), 5);
+    expect(stopped.map((x) => [x.file, x.outcome])).toEqual([[JUL, "held"]]);
+    expect(existsSync(join(r.dir, `${AUG}.gz`))).toBe(false);
+    // One file too large: July waits, August seals.
+    const out = await sealDue(deps(r, { roomFor: tooLarge, waitsAlone: () => true }), 1);
+    expect(out.map((x) => [x.file, x.outcome])).toEqual([
+      [JUL, "held"],
+      [AUG, "sealed"],
+    ]);
+    expect(r.adb.files().map((f) => [f.file, f.state])).toEqual([
+      [JUL, "open"],
+      [AUG, "sealed"],
+    ]);
+    expect(existsSync(join(r.dir, JUL))).toBe(true);
+    expect(existsSync(join(r.dir, `${JUL}.gz`))).toBe(false);
+    expect(partials(r)).toEqual([]);
   });
 });
 
@@ -566,6 +618,30 @@ describe("seal crash recovery", () => {
       }
     },
   );
+
+  it("an OPEN month whose -wal still holds committed rows is never finished as a duplicate", async () => {
+    const r = await moved();
+    r.adb.close();
+    const gz = gzipSync(readFileSync(join(r.dir, SEP)));
+    writeFileSync(join(r.dir, `${SEP}.gz`), gz);
+    // A second connection keeps the WAL non-empty after the archive db closes.
+    const other = new Database(join(r.dir, SEP));
+    try {
+      other.pragma("journal_mode = WAL");
+      other.pragma("wal_autocheckpoint = 0");
+      other.exec("CREATE TABLE IF NOT EXISTS wal_only(x)");
+      other.exec("INSERT INTO wal_only VALUES (1)");
+      const adb = await r.reopen();
+      const rec = await recoverSeals({ adb, maxBytesPerS: 1e12, now: () => new Date(T0) });
+      expect(rec.problems).toEqual([
+        expect.objectContaining({ file: SEP, code: "open_wal_nonempty" }),
+      ]);
+      expect(existsSync(join(r.dir, SEP))).toBe(true);
+      expect(adb.entry(SEP)?.state).toBe("open");
+    } finally {
+      other.close();
+    }
+  });
 
   it("a SEALED month whose .sqlite outlived the crash: removed once it is a verified duplicate, kept when it is not", async () => {
     for (const tamper of [false, true]) {
@@ -929,6 +1005,29 @@ describe("sealing through the archiver (mode on)", () => {
       expect((await readDbManifest(r.dir)).files.find((f) => f.file === AUG)?.state).toBe("open");
       expect(r.store.anomalies().map((x) => x.kind)).toEqual(["archive_disk_low"]);
       expect(logs.filter((l) => l.includes(`${AUG} not sealed (held)`))).toHaveLength(1);
+    } finally {
+      a.stop();
+    }
+  });
+
+  it("one month too large for the archive mount waits alone: the smaller due month after it seals in the same tick", async () => {
+    const r = await movedJulAug();
+    r.adb.close();
+    const headroom = ARCHIVE_DEFAULTS.disk_headroom_gb * 1024 ** 3;
+    const a = archiver(r, {
+      // The headroom and room for August's file, never for July's.
+      statfs: async () => ({ bavail: headroom + JUL_AUG_ROOM, bsize: 1 }),
+    });
+    try {
+      expect(await a.tick()).toMatchObject({ state: "idle", held_reason: null });
+      expect(existsSync(join(r.dir, `${AUG}.gz`))).toBe(true);
+      expect(existsSync(join(r.dir, AUG))).toBe(false);
+      expect(existsSync(join(r.dir, JUL))).toBe(true);
+      expect(existsSync(join(r.dir, `${JUL}.gz`))).toBe(false);
+      expect((await readDbManifest(r.dir)).files.map((f) => [f.file, f.state])).toEqual([
+        [JUL, "open"],
+        [AUG, "sealed"],
+      ]);
     } finally {
       a.stop();
     }

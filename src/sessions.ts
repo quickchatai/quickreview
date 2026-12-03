@@ -27,17 +27,18 @@ import {
 } from "./config.js";
 import {
   OV_DEFAULT_BASE_URL,
-  OV_REVIEWER_KEY_SECRET,
   OV_REVIEWER_USER,
   openVikingSessionEnv,
   ovSessionIdForPr,
   ovcliConfPathIn,
   ovRecallHintPathIn,
   ovRetiredPathIn,
+  reviewerKeyPath,
   writeOvcliConf,
   type OvSessionLifecycle,
   type OvcliWriteResult,
 } from "./memory/ovsession.js";
+import { DAEMON_PIHOME_DIR, operatorDir } from "./homes.js";
 import { modelEnvFrom } from "./modelenv.js";
 import { waitForSessionBridgeReady, writeSessionBridgeState } from "./session-bridge.js";
 import { messagePayload } from "./session-command-payload.js";
@@ -221,7 +222,13 @@ export interface PiSessionManagerOptions {
   worktrees?: WorktreeManager;
   /** The pi to start. Omitted: the pinned pi's own CLI (src/picli.ts). */
   piBin?: string;
-  /** HOME for the pi process — the container's pihome volume. */
+  /** HOME for the pi process. Omitted: `pihome` by the rule (src/homes.ts
+   * `operatorDir`) — the container's pihome volume at `<root>/pihome`, and
+   * the daemon home's `pihome/` for a package-manager install, never inside
+   * the package nor in the state home a model-facing container mounts. The
+   * config-scope pin (`sessionGitConfigPins`) names its
+   * `.gitconfig`, which the round-integrity check watches at the same path
+   * (src/execboundary.ts `roundIntegrityOpts`). */
   piHome?: string;
   /** The PR's raw-notes tier: an OpenViking session created when the
    * PR's pi session is born and deleted when the PR closes. Absent ⇒ no raw
@@ -268,7 +275,7 @@ export class PiSessionManager {
         run: opts.exec,
       });
     this.piBin = opts.piBin ?? piCliPath();
-    this.piHome = opts.piHome ?? join(opts.root, "pihome");
+    this.piHome = opts.piHome ?? operatorDir(opts.root, DAEMON_PIHOME_DIR);
     this.now = opts.now ?? (() => new Date());
     this.commandStore = opts.commandStore;
     this.configPath = opts.configPath;
@@ -285,8 +292,11 @@ export class PiSessionManager {
 
   // ---- paths -------------------------------------------------------------
 
+  /** The session's wake drop-box, where the daemon keeps them (src/homes.ts
+   * `operatorDir`): `<root>/inject/` for a checkout and the image, the state
+   * home's for a package-manager install, never inside the package. */
   injectDir(session: string): string {
-    return join(this.root, "inject", session);
+    return join(operatorDir(this.root, "inject"), session);
   }
 
   promptPath(session: string): string {
@@ -394,7 +404,7 @@ export class PiSessionManager {
       this.ovcliConfPath(),
       {
         url: this.ovBaseUrl(),
-        apiKey: this.secret(OV_REVIEWER_KEY_SECRET) ?? "",
+        apiKey: this.secretAt(reviewerKeyPath(this.cfg)) ?? "",
         user: this.ovUser(),
       },
       {
@@ -406,9 +416,9 @@ export class PiSessionManager {
 
   // ---- environment -------------------------------------------------------
 
-  /** Read a secret file from the app's secrets dir (never from process.env). */
-  private secret(name: string): string | undefined {
-    const p = join(this.cfg.github.secrets_dir, name);
+  /** Read a secret file at `p` (under the app's secrets dir, never
+   * process.env), trimmed; undefined when absent or empty. */
+  private secretAt(p: string): string | undefined {
     try {
       const v = readFileSync(p, "utf8").trim();
       return v.length > 0 ? v : undefined;

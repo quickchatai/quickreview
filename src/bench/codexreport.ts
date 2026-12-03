@@ -4,9 +4,9 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { BenchCase, CaseSet } from "./aacr.js";
-import { aacrScoreTable, caseWarningsSection } from "./armrun.js";
+import { caseWarningsSection } from "./armrun.js";
 import { readCodexSummary, type CodexCaseSummary } from "./codex.js";
-import { datasetLine, kTokens, reportPreamble, roundMetrics } from "./report.js";
+import { aacrScoreTableFor, datasetLine, kTokens, reportPreamble } from "./report.js";
 
 /** A run recorded before run.json carried its endpoint ran on the login. */
 const LEGACY_ENDPOINT = "Codex's native ChatGPT login (the refresh-disabled token copy)";
@@ -26,9 +26,17 @@ export function renderCodexReport(set: CaseSet, outDir: string, cases: BenchCase
   L.push(reportPreamble(set));
   L.push("");
   L.push(datasetLine(set, cases));
+  const summaries = cases.map((c) => ({ c, s: readCodexSummary(outDir, c) }));
   L.push(
     `- Reviewer: Codex CLI ${String(run["codex_version"] ?? "?")}, run by the AACR harness's own reviewers/codex.py: \`codex --sandbox workspace-write exec review --json --skip-git-repo-check "/review <base>...<head> (<report-tool instructions>)"\`, findings through its \`report\` MCP tool, timeout ${String(run["timeout_min"] ?? "?")} min; ${run["pr_text"] === true ? "PR title/description appended to the /review instructions (the equal-inputs switch)" : "no PR title/description (the harness passes none)"}`,
   );
+  if (run["pr_text"] === true) {
+    const without = summaries.filter(({ s }) => s?.pr_text === false);
+    if (without.length)
+      L.push(
+        `- Reviewed WITHOUT the PR title/description (none prefetched): ${without.map(({ c }) => `\`${c.instance_id}\``).join(", ")}`,
+      );
+  }
   L.push(
     `- Model: \`${String(run["model"] ?? "?")}\`, reasoning effort \`${String(run["effort"] ?? "?")}\` — ${typeof run["endpoint"] === "string" ? run["endpoint"] : LEGACY_ENDPOINT}`,
   );
@@ -37,7 +45,7 @@ export function renderCodexReport(set: CaseSet, outDir: string, cases: BenchCase
   L.push("");
   L.push("## Scores (the AACR harness; Codex reader = OCR reader on this file, checked per case)");
   L.push("");
-  L.push(...aacrScoreTable(roundMetrics(join(outDir, "results", "all")), cases.length));
+  L.push(...aacrScoreTableFor(join(outDir, "results", "all"), cases));
   L.push("");
   L.push("## Per case");
   L.push("");
@@ -47,8 +55,7 @@ export function renderCodexReport(set: CaseSet, outDir: string, cases: BenchCase
   L.push("|---|---|---|---|---|---|---|---|");
   let secs = 0;
   const reviewed: CodexCaseSummary[] = [];
-  for (const c of cases) {
-    const s = readCodexSummary(outDir, c);
+  for (const { c, s } of summaries) {
     if (!s) {
       L.push(`| ${c.instance_id} | ${c.language} | ${c.references} | not run | | | | |`);
       continue;

@@ -57,6 +57,7 @@
 import { readFileSync } from "node:fs";
 import { performance } from "node:perf_hooks";
 import { describeValue as shown } from "./diagnostics.js";
+import { percentile } from "./percentile.js";
 
 /** The wake kind (listed in `src/anomalies.ts` WAKE_KINDS). */
 export const EVENT_LOOP_WAKE_KIND = "daemon_event_loop_stalled";
@@ -381,7 +382,9 @@ export type CpuThrottleStatus =
       window_s: number;
       periods: number;
       throttled_periods: number;
-      /** throttled_periods / periods (0 when no period elapsed). */
+      /** throttled_periods / periods (0 when no period elapsed), rounded to
+       * three places — for display only: a comparison with the policy reads
+       * the counts (`throttledPast`). */
       throttled_ratio: number;
       throttled_s: number;
       /** CPU seconds the whole container used across the window. */
@@ -428,12 +431,6 @@ function busyShareOf(samples: readonly Sample[]): number | null {
   return span > 0 ? cpu / span : null;
 }
 
-/** Nearest-rank percentile of an ascending array. */
-function percentile(sorted: number[], p: number): number {
-  const i = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1));
-  return sorted[i]!;
-}
-
 const round1 = (x: number): number => Math.round(x * 10) / 10;
 
 /** A duration in ms, read the way a person reads it: `850ms`, `2.3s`, `1m10s`. */
@@ -445,6 +442,22 @@ export function fmtMs(ms: number): string {
 }
 
 const pct = (r: number): string => `${Math.round(r * 100)}%`;
+
+/**
+ * Was the container throttled in at least `starvedRatio` of its CFS periods?
+ * Judged on the counted periods, never on `throttled_ratio`: that field is
+ * rounded to three places for display, and a rounded share can cross a
+ * threshold the counted one does not reach (599 of 3000 periods, 0.1997,
+ * reads 0.2) or fall short of one it does. Every comparison with the policy
+ * — the stall's cause, its wording, the archiver's hold — asks here.
+ */
+export function throttledPast(cpu: CpuThrottleStatus, starvedRatio: number): boolean {
+  return (
+    cpu.state === "measured" &&
+    cpu.periods > 0 &&
+    cpu.throttled_periods / cpu.periods >= starvedRatio
+  );
+}
 
 /**
  * The cause half of a stall sentence — each cause from its evidence, and an
@@ -472,7 +485,7 @@ export function causePhrase(
     const beside =
       cpu.state !== "measured"
         ? `container throttling unknown: ${cpu.reason}`
-        : cpu.throttled_ratio >= starvedRatio
+        : throttledPast(cpu, starvedRatio)
           ? `the container was also throttled in ${pct(cpu.throttled_ratio)} of its CFS periods (${cpu.throttled_s.toFixed(1)}s throttled) ${over} — a throttle lasts only until the next CFS period, so that is not what held the loop`
           : throttle;
     return `the loop itself blocked: the daemon was on CPU for ${pct(busyShare)} of ${span}, so its own synchronous work held the loop (${beside})`;
@@ -663,8 +676,8 @@ export class DaemonLoadMonitor {
     const n = lags.length;
     let maxSample: Sample | null = null;
     for (const s of this.samples) if (!maxSample || s.lag >= maxSample.lag) maxSample = s;
-    const p50 = n > 0 ? percentile(lags, 50) : null;
-    const p99 = n > 0 ? percentile(lags, 99) : null;
+    const p50 = percentile(lags, 0.5);
+    const p99 = percentile(lags, 0.99);
     const max = maxSample?.lag ?? null;
     // Coverage is the union of measured spans inside the window. Wall-clock
     // gaps contribute nothing; overlapping spans count only once.
@@ -702,7 +715,7 @@ export class DaemonLoadMonitor {
         // a throttle lasts only until the next CFS period (~100 ms) — a
         // daemon on CPU for most of a 30 s delay held the loop itself, however
         // throttled the container was.
-        const starved = cpu.state === "measured" && cpu.throttled_ratio >= p.starvedRatio;
+        const starved = throttledPast(cpu, p.starvedRatio);
         const cause: StallCause =
           busyShare !== null && busyShare >= LOOP_BUSY_SHARE
             ? "loop_blocked"

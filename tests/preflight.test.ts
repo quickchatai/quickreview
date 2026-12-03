@@ -277,6 +277,33 @@ describe("daemon --preflight", () => {
     expect(failed(r)).toEqual(["config"]);
   });
 
+  // The daemon reads the file `$QCR_CONFIG` names, whatever it is called; the
+  // check reads that file too, not a config.toml that sits beside it.
+  // MUTATION: check `join(configHome, "config.toml")` in preflight's config
+  // check (drop `file: opts.configPath`) — the good config.toml passes and this fails.
+  it(
+    "the entry checks the config file $QCR_CONFIG names",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const live = join(opts.configHome, "live.toml");
+      writeFileSync(live, "this is = not [valid");
+      let printed = "";
+      await preflightMain(
+        {
+          QCR_CONFIG: live,
+          PI_CODING_AGENT_DIR: opts.agentDir,
+          HOME: dir,
+          QCR_SECRETS_MOUNT: join(dir, "no-secrets"),
+        },
+        (s) => (printed = s),
+        dir,
+      );
+      const r = JSON.parse(printed) as PreflightReport;
+      expect(failed(r)).toContain("config");
+      expect(reason(r, "config")).toContain(live);
+    },
+  );
+
   it("reaches no network: the module imports no http client", () => {
     const src = readFileSync(join(root, "src", "preflight.ts"), "utf8");
     expect(src).not.toMatch(/node:(http|https|net|dns)|fetch\(/);
@@ -508,9 +535,93 @@ describe("daemon --preflight: a model route resolves", () => {
     { timeout: HEAVY_TIMEOUT_MS },
     async () => {
       const located = join(dir, "elsewhere", "custom.toml");
+      // the located file is the one the config check reads too
+      mkdirSync(dirname(located), { recursive: true });
+      writeFileSync(located, GOOD_CONFIG);
       const r = await login({ model: `${BUILTIN}/some-model`, configPath: located });
       expect(failed(r)).toEqual(["login"]);
       expect(reason(r, "login")).toContain(`[models] model in ${located}`);
+    },
+  );
+});
+
+// A first install (the updater's fresh VM) has no state.db yet and no daemon
+// to sign in through: what it cannot have yet is a note, every other refusal
+// stands, and the flag never makes live state a first install.
+describe("daemon --preflight: a first install", () => {
+  const fresh = (): void => rmSync(join(opts.stateDir, "state.db"));
+
+  // MUTATION: drop the first-install branch from migrate() in src/preflight.ts
+  // — the missing state.db fails migrations and this fails.
+  it(
+    "no state.db is nothing to migrate or resume, and no credential yet is a note",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      fresh();
+      noCredential();
+      const r = await runPreflight({ ...opts, firstInstall: true });
+      expect(failed(r), JSON.stringify(r)).toEqual([]);
+      expect(detail(r, "migrations")).toContain("first install");
+      expect(detail(r, "resume")).toContain("first install");
+      expect(detail(r, "login")).toContain("first install: no model route yet");
+      expect(detail(r, "login")).toContain("pi has no model credential");
+      // without the flag the same state is refused, check by check
+      expect(failed(await runPreflight(opts))).toEqual(["migrations", "resume", "login"]);
+    },
+  );
+
+  // MUTATION: accept every route refusal on a first install in src/preflight.ts
+  // — a login file that cannot be read passes and this fails.
+  it(
+    "a credential store that cannot be read still fails a first install",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      fresh();
+      writeFileSync(join(opts.agentDir, "auth.json"), "{ not json");
+      const r = await runPreflight({ ...opts, firstInstall: true });
+      expect(failed(r)).toEqual(["login"]);
+      expect(reason(r, "login")).toContain("could not read pi's credentials");
+    },
+  );
+
+  // MUTATION: take opts.firstInstall alone in runPreflight — live state with
+  // no credential passes and this fails.
+  it(
+    "the flag over a state dir that holds a state.db is no first install",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      noCredential();
+      const r = await runPreflight({ ...opts, firstInstall: true });
+      expect(failed(r)).toEqual(["login"]);
+      expect(detail(r, "migrations")).toBe("the scratch copy migrated forward");
+    },
+  );
+
+  // MUTATION: drop the firstInstall option from preflightMain's runPreflight
+  // call — the updater's flag is not read and this fails.
+  it(
+    "the entry reads the updater's QCR_PREFLIGHT_FIRST_INSTALL",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      fresh();
+      noCredential();
+      const run = async (env: Record<string, string>): Promise<PreflightReport> => {
+        let printed = "";
+        await preflightMain(
+          {
+            QCR_CONFIG: join(opts.configHome, "config.toml"),
+            PI_CODING_AGENT_DIR: opts.agentDir,
+            HOME: dir,
+            QCR_SECRETS_MOUNT: join(dir, "no-secrets"),
+            ...env,
+          },
+          (s) => (printed = s),
+          dir,
+        );
+        return JSON.parse(printed) as PreflightReport;
+      };
+      expect(failed(await run({ QCR_PREFLIGHT_FIRST_INSTALL: "1" }))).toEqual([]);
+      expect(failed(await run({}))).toEqual(["migrations", "resume", "login"]);
     },
   );
 });

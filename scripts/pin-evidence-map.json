@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "pi": "1.5.2",
+  "pi": "1.7.0",
   "note": "A VERIFY-ON-PIN tag is cleared by live production evidence only. Each entry names the tagged files (with how many tags each holds), the pi behaviour assumed, and the production signal that would prove it. `kind: jsonl` matches a JSON line of a state extract (a LiveEvent line under state/live, a pi session JSONL record, a scan transcript line) when every `where` clause holds; `kind: log` matches a text line by regex; `kind: gap` has no signal yet and says what would be needed. scripts/pin-evidence.mjs reads an extract and reports which entries have evidence; tests/pin-evidence.test.ts holds this map to the tags in the tree. No tag is removed by this map.",
   "entries": [
     {
@@ -93,8 +93,11 @@
       "signal": {
         "source": "session-jsonl",
         "kind": "jsonl",
-        "where": [{ "path": "message.usage.cacheRead", "gt": 0 }],
-        "says": "a request read from the provider cache under the session's own id"
+        "where": [
+          { "path": "message.role", "equals": "assistant" },
+          { "path": "message.usage.cacheRead", "gt": 0 }
+        ],
+        "says": "an assistant turn read from the provider cache; the line carries no cache key, so this shows caching works for the session, not which id keyed it — confirm the id in the session's own request log"
       }
     },
     {
@@ -104,8 +107,11 @@
       "signal": {
         "source": "session-jsonl",
         "kind": "jsonl",
-        "where": [{ "path": "message.usage.cacheRead", "gt": 0 }],
-        "says": "a lens request after the group's warm-up read from the cache"
+        "where": [
+          { "path": "message.role", "equals": "assistant" },
+          { "path": "message.usage.cacheRead", "gt": 0 }
+        ],
+        "says": "an assistant turn read from the provider cache; the line does not say it was a lens turn after the group's warm-up, so read it from a lens session's file"
       }
     },
     {

@@ -21,7 +21,8 @@
 //                unique real finding.
 //   on-demand  — addable only: the session adds it when it names the shape.
 //
-// Pure data; no imports.
+// Pure data; no imports. `ALL_PASSES` (passes.ts) is derived from this table's
+// keys, in this order: a lens is added here once.
 
 export type LensPriority = "core" | "risk" | "signal" | "breadth" | "on-demand";
 

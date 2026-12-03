@@ -93,6 +93,7 @@ import {
   guidedScanLine,
   parseScanCommand,
   PLUGIN_SCAN_VERBS,
+  repoScanHome,
   runScanCommand,
   SCAN_COMMAND_USAGE,
   scanStateHome,
@@ -1106,7 +1107,11 @@ function fakeReview(result: Partial<ReviewResult> = {}): ReviewCommandDeps & {
       }
       if (mode === "review") {
         handed = undefined;
-        opts.runtime({ runDir: join(tmp, "no-such-run") });
+        const runDir = join(tmp, "no-such-run");
+        opts.runtime({
+          runDir,
+          live: { root: runDir, key: "review-x", round: 1, pr: 12, session: "review-x" },
+        });
         if (handed !== undefined) call.runtime = handed;
       }
       return {
@@ -1236,6 +1241,22 @@ describe("/qcr-review's work, waited for (runReviewCommand)", () => {
         ["info", `model: ${provider}/m-2 (the provider pi has a credential for)`],
       ]);
     }
+  });
+
+  // The round's live log reaches the run's runtime, so its lens passes log
+  // beside the main log as the bot's do.
+  // MUTATION: drop `live` from the runtime's options in /qcr-review's runtime — this fails.
+  it("hands the run's runtime the round's live log", async () => {
+    const deps = fakeReview();
+    await runReviewCommand("", fakeHost(), fakeUi(), deps);
+    const runDir = join(tmp, "no-such-run");
+    expect(deps.calls[0]!.runtime!.live).toEqual({
+      root: runDir,
+      key: "review-x",
+      round: 1,
+      pr: 12,
+      session: "review-x",
+    });
   });
 
   // The run's own host resolves nothing: it is handed the route this pi
@@ -2064,6 +2085,19 @@ function recordingRunner(): Runner & { asked: string[] } {
 // real engine runs over a scratch repo and a temp state home; only the case
 // runner, the model's side, is fake.
 describe("/qcr-scan (the plugin's own engine)", () => {
+  // The locator ignores a relative QCR_STATE_HOME (it would resolve against
+  // whatever the cwd is), so it names no state home and the repo keeps its own.
+  // MUTATION: test `host.env["QCR_STATE_HOME"]?.trim()` again in scanStateHome
+  // — the scan lands in the shared global home and this fails.
+  it("a relative QCR_STATE_HOME names no state home: the repo's own is kept", () => {
+    const env = { HOME: "/home/u", XDG_STATE_HOME: "/home/u/.state" };
+    const cwd = "/work/repo";
+    expect(scanStateHome({ env: { ...env, QCR_STATE_HOME: "rel/state" }, cwd })).toBe(
+      repoScanHome(env, cwd),
+    );
+    expect(scanStateHome({ env: { ...env, QCR_STATE_HOME: "/mine" }, cwd })).toBe("/mine");
+  });
+
   // The cases are held until the command has returned: the return comes
   // before any finding. MUTATION: make runScanCommand await the run before
   // it returns — the command is still pending when the race settles, and
@@ -2432,6 +2466,26 @@ describe("/qcr-scan (the plugin's own engine)", () => {
     const verb = fakeUi();
     await runScanCommand("preview --model beta/b-3", host, verb, { sessions, deps });
     expect(verb.shown.at(-1)).toContain("model: beta/b-3 (pinned by --model)");
+  });
+
+  // `--model` supersedes `[models] model`: the config the run reads keeps its
+  // level only, so no login check reads the superseded provider.
+  // MUTATION: return `stripped.cfg` unchanged under `flag.model` in
+  // buildRepoScan's config() - models.model keeps gamma/g-9 and this fails.
+  it("--model drops the config's own [models] model from the config the scan reads", () => {
+    const host = scanHost({}, { alpha: {}, beta: { models: ["m-2", "b-3"] } });
+    const file = join(host.home, "qcr-config-model.toml");
+    writeFileSync(file, '[models]\nmodel = "gamma/g-9:high"\n');
+    host.env["QCR_CONFIG"] = file;
+    const engine = new ScanSessions().engine(host, fakeScan(host));
+    const before = engine.config();
+    expect(before.ok && before.cfg.models.model).toBe("gamma/g-9:high");
+    engine.flag.model = "beta/b-3";
+    const under = engine.config();
+    expect(under.ok && under.cfg.models.model).toBe(":high");
+    engine.flag.model = "beta/b-3:low";
+    const named = engine.config();
+    expect(named.ok && named.cfg.models.model).toBe("");
   });
 
   // MUTATION: pass the plan no model in priceAndStart (drop `...planned`) —

@@ -32,7 +32,9 @@ should receive an acknowledgement within a few days.
     counts as the person's approval or block. The token reaches the daemon
     only as the **file** `<secrets dir>/github_token` (0600, the token alone,
     rewritten atomically by the host-side `qcr github-token sync`), never
-    through the environment or a command line. The daemon re-reads it every
+    through the environment or a command line. On the server route the same
+    sync ships each proven token to the server's copy over ssh, on stdin,
+    replacing only the file the deploy placed. The daemon re-reads it every
     five minutes and after a 401. In this mode the companion's GitHub token
     is a copy of that file, not a down-scoped read-only token, so the
     companion guard's write veto is its only fence.

@@ -1,5 +1,5 @@
 import { isObj } from "./admission.js";
-// The per-PR archive MANIFEST (docs/archiving.md §6): plain JSON at
+// The per-PR archive MANIFEST: plain JSON at
 // `archive/pr-<n>/manifest.json`, readable with `jq`, and APPEND-ONLY.
 //
 // The writer only ever appends passes and entries. An existing entry is never
@@ -15,7 +15,7 @@ import { isObj } from "./admission.js";
 // whatever it held.
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { writeTextAtomic } from "./fsutil.js";
+import { jsonText, writeTextAtomic } from "./fsutil.js";
 
 export const MANIFEST_FORMAT = 1;
 export const MANIFEST_FILE = "manifest.json";
@@ -59,7 +59,7 @@ export interface FileEntry extends Omit<IdentityFields, "dev" | "ino"> {
   sha256: string;
   gz_bytes: number;
   verified_at: string;
-  /** For `file`: the §7.2 class. */
+  /** For `file`: its artifact class. */
   class?: string;
   /** Snapshot only: its live source is kept, never restored or counted as removed. */
   snapshot?: true;
@@ -68,7 +68,7 @@ export interface FileEntry extends Omit<IdentityFields, "dev" | "ino"> {
    * no recompress, the archive is that entry's. */
   reused?: true;
   /** The legacy `archive/pr-<n>/session.jsonl` copy, kept as a gzip because
-   * it matched no transcript (§7.5) — never restored to a live path. */
+   * it matched no transcript — never restored to a live path. */
   legacy?: true;
   /** A gzip found on disk with no entry (a crash between its rename and its
    * entry) whose bytes are not the live source's any more: an earlier
@@ -154,6 +154,12 @@ export interface DuplicateEntry {
   removed_at: string;
 }
 
+/** A duplicate removal's identity: the replay-admission key shared by the PR
+ * pass and the store writer (retry dedupe). */
+export function duplicateKey(e: Pick<DuplicateEntry, "path" | "bytes" | "sha256">): string {
+  return JSON.stringify([e.path, e.bytes, e.sha256]);
+}
+
 export interface RestoredFile extends IdentityFields {
   source: string;
   archive: string;
@@ -213,14 +219,22 @@ export async function readManifest(dir: string, subject: string): Promise<Manife
  * that must tell "no manifest" from "an empty one" (a restore: a missing
  * manifest beside archived files is a lost record, never "nothing moved"). */
 export async function readManifestIfPresent(dir: string): Promise<Manifest | null> {
-  let text: string;
+  return (await readManifestSnapshot(dir))?.manifest ?? null;
+}
+
+/** The manifest in `dir` and the exact bytes it was parsed from, or null when
+ * there is none (ENOENT); ManifestUnreadable as `readManifestIfPresent`. */
+export async function readManifestSnapshot(
+  dir: string,
+): Promise<{ manifest: Manifest; bytes: Buffer } | null> {
+  let bytes: Buffer;
   try {
-    text = await readFile(manifestPath(dir), "utf8");
+    bytes = await readFile(manifestPath(dir));
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw new ManifestUnreadable(`${manifestPath(dir)}: ${(err as Error).message}`);
   }
-  return parseManifestText(text, manifestPath(dir));
+  return { manifest: parseManifestText(bytes.toString("utf8"), manifestPath(dir)), bytes };
 }
 
 /** A manifest's text parsed and checked (`where` names it in an error);
@@ -237,10 +251,28 @@ export function parseManifestText(text: string, where: string): Manifest {
     parsed.format !== MANIFEST_FORMAT ||
     !Array.isArray(parsed.passes) ||
     !Array.isArray(parsed.entries) ||
-    !parsed.entries.every((e) => isObj(e) && typeof e.kind === "string")
+    !parsed.passes.every(isObj) ||
+    !parsed.entries.every(entryShapeOk)
   )
     throw new ManifestUnreadable(`${where}: not a format-${MANIFEST_FORMAT} manifest`);
   return parsed as unknown as Manifest;
+}
+
+/** An entry is an object with a string `kind`, and the arrays the readers walk
+ * for its kind are arrays (of objects, where a reader reads their fields). */
+function entryShapeOk(e: unknown): boolean {
+  if (!isObj(e) || typeof e.kind !== "string") return false;
+  const objects = (v: unknown): boolean => Array.isArray(v) && v.every(isObj);
+  switch (e.kind) {
+    case "bundle":
+      return objects(e.files) && (e.kept === undefined || Array.isArray(e.kept));
+    case "sources_removed":
+      return Array.isArray(e.paths);
+    case "restore":
+      return objects(e.restored);
+    default:
+      return true;
+  }
 }
 
 /** A manifest in brief (`qcr why`): what it holds and what left
@@ -259,13 +291,21 @@ export interface ManifestSummary {
   gz_bytes: number;
   /** Live sources the manifest says were removed after their copy verified. */
   sources_removed: number;
+  /** Legacy duplicates recorded as removed whose file is gone: a record is
+   * committed before its unlink, so one whose file is still there is not
+   * counted. */
   duplicates_removed: number;
   restores: number;
   /** When the newest pass started (null when none says). */
   last_pass_at: string | null;
 }
 
-export function summarizeManifest(m: Manifest): ManifestSummary {
+/** `stillPresent` says whether a recorded duplicate's file is still on disk
+ * (its unlink has not happened). */
+export function summarizeManifest(
+  m: Manifest,
+  stillPresent: (e: DuplicateEntry) => boolean,
+): ManifestSummary {
   const out: ManifestSummary = {
     passes: m.passes.length,
     transcripts: 0,
@@ -306,7 +346,7 @@ export function summarizeManifest(m: Manifest): ManifestSummary {
         out.sources_removed += e.paths.length;
         break;
       case "duplicate_removed":
-        out.duplicates_removed += 1;
+        if (!stillPresent(e)) out.duplicates_removed += 1;
         break;
       case "restore":
         out.restores += 1;
@@ -422,6 +462,9 @@ export interface SettledRecord {
   /** For a bundle record: its class. */
   class?: string;
   legacy?: boolean;
+  /** The archive file's size as its entry recorded it; absent when no entry
+   * of that archive file recorded one. */
+  gz_bytes?: number;
 }
 
 /** For each live path the manifest knows, its LATEST record — archive
@@ -438,8 +481,18 @@ export function indexEntries(
   out: Map<string, SettledRecord>,
   entries: readonly ManifestEntry[],
 ): void {
+  /** The recorded size an earlier record of `source` carried for `archive`. */
+  const priorGz = (source: string, archive: string): { gz_bytes?: number } => {
+    const prior = out.get(source);
+    return prior?.archive === archive && prior.gz_bytes !== undefined
+      ? { gz_bytes: prior.gz_bytes }
+      : {};
+  };
+  const ownGz = (gz: unknown): { gz_bytes?: number } =>
+    typeof gz === "number" ? { gz_bytes: gz } : {};
   for (const e of entries) {
     if (e.kind === "transcript" || e.kind === "file" || e.kind === "reused") {
+      const gz = e.kind === "reused" ? priorGz(e.source, e.archive) : ownGz(e.gz_bytes);
       out.set(e.source, {
         source: e.source,
         via: "archive",
@@ -452,6 +505,7 @@ export function indexEntries(
         ino: e.ino,
         ...(e.kind === "file" || e.kind === "reused" ? { class: e.class } : {}),
         ...(e.kind === "transcript" && e.legacy ? { legacy: true } : {}),
+        ...gz,
       });
     } else if (e.kind === "bundle") {
       for (const f of e.files)
@@ -466,10 +520,12 @@ export function indexEntries(
           dev: f.dev,
           ino: f.ino,
           class: f.class,
+          ...ownGz(e.gz_bytes),
         });
     } else if (e.kind === "restore") {
       for (const r of e.restored) {
         const prior = out.get(r.source);
+        const gz = priorGz(r.source, r.archive);
         out.set(r.source, {
           source: r.source,
           via: "restore",
@@ -481,6 +537,7 @@ export function indexEntries(
           dev: r.dev,
           ino: r.ino,
           ...(prior?.class !== undefined ? { class: prior.class } : {}),
+          ...gz,
         });
       }
     }
@@ -516,4 +573,4 @@ export function referencedArchives(m: Manifest): Set<string> {
 }
 
 /** The text a manifest is written as (what `writeManifest` writes). */
-export const manifestText = (m: Manifest): string => `${JSON.stringify(m, null, 1)}\n`;
+export const manifestText = (m: Manifest): string => jsonText(m);

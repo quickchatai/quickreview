@@ -28,7 +28,16 @@
 //     re-verifies everything anyway), never a crash.
 // A checklist kept in memory (`file: null`, /qcr-setup's) has the same
 // behaviour for its lifetime and writes nothing.
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import {
+  existsSync,
+  linkSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { basename, dirname, join } from "node:path";
 
 // ---- adapters ---------------------------------------------------------------
@@ -47,6 +56,10 @@ export interface CheckResult {
   name: string;
   ok: boolean;
   detail: string;
+  /** The check could not read what it checks: neither a pass nor a failure.
+   * It is carried with `ok: true` so it never fails the step or names an
+   * action, and a renderer shows it as unknown, never as a pass. */
+  unknown?: true;
 }
 
 /** What run() and verify() both return. `data` (run only) is persisted onto
@@ -217,14 +230,38 @@ export function checklistCompleteNow(
   return typeof file.completed_at === "string" && !file.reopened_at;
 }
 
+/** Stage `content` in a tmp file beside `path` (creating the directory) and
+ * return the tmp name: the one staging step both writers below share. */
+function stageTmp(path: string, content: string, suffix: string): string {
+  mkdirSync(dirname(path), { recursive: true });
+  const tmp = join(dirname(path), `.${basename(path)}.${suffix}.tmp`);
+  writeFileSync(tmp, content);
+  return tmp;
+}
+
 /** tmp+rename atomic write: a reader never sees a half-written file, and an
  * interrupted write leaves the previous file whole. The checklist's writer,
  * and the one the app's setup steps write their files through. */
 export function writeAtomic(path: string, content: string): void {
-  mkdirSync(dirname(path), { recursive: true });
-  const tmp = join(dirname(path), `.${basename(path)}.onboard.tmp`);
-  writeFileSync(tmp, content);
-  renameSync(tmp, path);
+  renameSync(stageTmp(path, content, "onboard"), path);
+}
+
+/** Write `text` at `path` only when no file is there, and report whether it
+ * did. The filesystem decides in one step — a hard link fails on an existing
+ * name, where writeAtomic's rename would replace it — so of two processes
+ * finishing at once exactly one writes. The text is whole in the tmp file
+ * before the name appears, so a reader never sees it half-written. */
+export function writeOnce(path: string, text: string): boolean {
+  const tmp = stageTmp(path, text, randomUUID());
+  try {
+    linkSync(tmp, path);
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "EEXIST") return false;
+    throw err;
+  } finally {
+    unlinkSync(tmp);
+  }
 }
 
 /** A file's text, or null when it cannot be read for any reason. For a read
@@ -284,9 +321,48 @@ export interface ChecklistOptions {
   file: string | null;
 }
 
+/** Three-way merge of the checklist file into `ours`: a key `theirs` (the
+ * file now) changed since `base` (the file as this checklist last read or
+ * wrote it) and `ours` did not takes the file's value. Where both changed,
+ * `ours` stands. Choices and step records merge key by key, the completion
+ * stamps one by one. */
+function mergeFromFile(ours: ChecklistFile, base: ChecklistFile, theirs: ChecklistFile): void {
+  const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
+  const take = (
+    o: Record<string, unknown>,
+    b: Record<string, unknown>,
+    t: Record<string, unknown>,
+  ): void => {
+    for (const k of new Set([...Object.keys(b), ...Object.keys(t)])) {
+      if (same(t[k], b[k]) || !same(o[k], b[k])) continue;
+      if (Object.hasOwn(t, k)) o[k] = t[k];
+      else delete o[k];
+    }
+  };
+  take(ours.choices, base.choices, theirs.choices);
+  take(ours.steps, base.steps, theirs.steps);
+  const stamps = (f: ChecklistFile): Record<string, unknown> => ({
+    created_at: f.created_at,
+    completed_at: f.completed_at,
+    ...(f.reopened_at !== undefined ? { reopened_at: f.reopened_at } : {}),
+  });
+  const merged = stamps(ours);
+  take(merged, stamps(base), stamps(theirs));
+  ours.created_at = merged.created_at as string;
+  ours.completed_at = merged.completed_at as string | null;
+  if (Object.hasOwn(merged, "reopened_at")) ours.reopened_at = merged.reopened_at as string | null;
+  else delete ours.reopened_at;
+}
+
+const cloneChecklist = (f: ChecklistFile): ChecklistFile =>
+  JSON.parse(JSON.stringify(f)) as ChecklistFile;
+
 export class SetupChecklist<A extends ChecklistAdapters = ChecklistAdapters> {
   private readonly registry: SetupStep<A>[];
   private checklist: ChecklistFile;
+  /** The file as this checklist last read or wrote it: what another
+   * checklist over the same file changed since is measured against it. */
+  private base: ChecklistFile;
   private readonly file: string | null;
 
   constructor(
@@ -303,6 +379,7 @@ export class SetupChecklist<A extends ChecklistAdapters = ChecklistAdapters> {
       );
     }
     this.checklist = loaded ?? this.fresh();
+    this.base = cloneChecklist(this.checklist);
   }
 
   private fresh(): ChecklistFile {
@@ -317,9 +394,23 @@ export class SetupChecklist<A extends ChecklistAdapters = ChecklistAdapters> {
     };
   }
 
+  /** Take in what another checklist over the same file (another action of
+   * this process, or another process) saved since this one last read or
+   * wrote it, so a save never drops a choice or step record it recorded. */
+  private sync(): void {
+    if (this.file === null) return;
+    const disk = readChecklistFile(this.file);
+    if (disk === null) return;
+    mergeFromFile(this.checklist, this.base, disk);
+    this.base = disk;
+  }
+
   private save(): void {
     this.checklist.updated_at = this.adapters.clock().toISOString();
-    if (this.file !== null) writeAtomic(this.file, `${JSON.stringify(this.checklist, null, 2)}\n`);
+    if (this.file === null) return;
+    this.sync();
+    writeAtomic(this.file, `${JSON.stringify(this.checklist, null, 2)}\n`);
+    this.base = cloneChecklist(this.checklist);
   }
 
   private record(id: string): StepRecord {
@@ -394,6 +485,7 @@ export class SetupChecklist<A extends ChecklistAdapters = ChecklistAdapters> {
    * throwing detect is a "missing", never a throw. Persists once at the end.
    */
   async detect(): Promise<DetectReport> {
+    this.sync();
     const report: DetectReport = { results: [] };
     for (const step of this.registry) {
       if (!step.detect || !this.enabled(step)) continue;
@@ -415,7 +507,7 @@ export class SetupChecklist<A extends ChecklistAdapters = ChecklistAdapters> {
         report.results.push({ id: step.id, found: found.found });
       } else {
         rec.note = found.missing;
-        this.reopen();
+        if (!step.optional) this.reopen();
         report.results.push({ id: step.id, missing: found.missing });
       }
     }
@@ -430,12 +522,15 @@ export class SetupChecklist<A extends ChecklistAdapters = ChecklistAdapters> {
    * therefore re-runs as verify-only. Persists once at the end.
    */
   async reconcile(): Promise<ReconcileReport> {
+    this.sync();
     const report: ReconcileReport = { verified: [], demoted: [] };
     for (const step of this.registry) {
       if (!this.enabled(step)) continue;
       const rec = this.checklist.steps[step.id];
+      // An optional step never holds the completion (verifyAll), so its
+      // pending or demoted state does not withdraw it either.
       if (!rec || rec.status !== "done") {
-        this.reopen();
+        if (!step.optional) this.reopen();
         continue;
       }
       const outcome = await this.safeVerify(step);
@@ -446,7 +541,7 @@ export class SetupChecklist<A extends ChecklistAdapters = ChecklistAdapters> {
         const fails = failures(outcome.checks);
         rec.status = "pending";
         rec.note = `re-verification failed: ${fails.join("; ") || "unknown"}`;
-        this.reopen();
+        if (!step.optional) this.reopen();
         report.demoted.push({ id: step.id, failures: fails });
       }
     }
@@ -458,6 +553,7 @@ export class SetupChecklist<A extends ChecklistAdapters = ChecklistAdapters> {
    * params). Unknown/disabled ids are refusals-as-answers, never throws (the
    * caller may be an LLM tool belt). Persists after the step. */
   async runStep(id: string, input: Record<string, unknown> = {}): Promise<StepRunResult> {
+    this.sync();
     const step = this.registry.find((s) => s.id === id);
     if (!step) {
       return {
@@ -526,6 +622,7 @@ export class SetupChecklist<A extends ChecklistAdapters = ChecklistAdapters> {
    * reports red here (finish refuses) but demotion is reconcile()'s job.
    */
   async verifyAll(): Promise<VerifyAllResult> {
+    this.sync();
     const results: VerifyAllResult["results"] = [];
     for (const step of this.registry) {
       if (!this.enabled(step)) continue;

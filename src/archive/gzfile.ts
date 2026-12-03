@@ -1,12 +1,12 @@
-// The PER-FILE PROTOCOL (docs/archiving.md §7.3) — how one live file
-// becomes a verified gzip in the archive, and how one gzip goes back (§8.2).
+// The PER-FILE PROTOCOL — how one live file
+// becomes a verified gzip in the archive, and how one gzip goes back.
 //
 // Archiving, in order — every step async, streamed in 1 MiB chunks through
 // the token-bucket rate cap, compression on node:zlib's threadpool:
 //
 //   1. the caller `lstat`s the source and hands its identity in;
 //   2. stream it through sha256 (and, when asked, a sha256 of its first N
-//      bytes — the legacy-copy prefix check, §7.5) and gzip into
+//      bytes — the legacy-copy prefix check) and gzip into
 //      `<dest>.partial`, then fsync;
 //   3. stream `<dest>.partial` back through gunzip and sha256: the length and
 //      hash must equal step 2's, or the partial is deleted, the source kept,
@@ -29,6 +29,7 @@ import { lstat, mkdir, readdir, rename, unlink, utimes, writeFile } from "node:f
 import { dirname, join } from "node:path";
 import {
   PARTIAL_SUFFIX,
+  PLACE_STAGING_SUFFIX,
   fileDigestWithPrefix,
   fsyncDir,
   fsyncFile,
@@ -43,6 +44,7 @@ import {
   renameNoReplace,
   sameIdentity,
   sameRecordedIdentity,
+  unchangedAfterRead,
   unlinkIfPresent,
   type FileIdentity,
 } from "./fsutil.js";
@@ -79,7 +81,7 @@ export interface ArchiveFileOpts {
   signal?: AbortSignal;
   /** The source's identity, `lstat`ed by the caller (step 1). */
   identity: FileIdentity;
-  /** Also hash this many leading bytes (§7.5). */
+  /** Also hash this many leading bytes (the legacy-copy prefix check). */
   prefixBytes?: number;
   step?: StepFn;
 }
@@ -92,12 +94,28 @@ export async function archiveFile(
 ): Promise<ArchiveFileResult> {
   const partial = partialOf(dest);
   await mkdir(dirname(dest), { recursive: true });
-  const { bytes, sha256, prefixSha256 } = await gzipFile(src, partial, {
-    level: opts.level,
-    bytesPerS: opts.bytesPerS,
-    ...(opts.signal ? { signal: opts.signal } : {}),
-    ...(opts.prefixBytes !== undefined ? { prefixBytes: opts.prefixBytes } : {}),
-  });
+  let packed: Awaited<ReturnType<typeof gzipFile>>;
+  try {
+    packed = await gzipFile(src, partial, {
+      level: opts.level,
+      bytesPerS: opts.bytesPerS,
+      ...(opts.signal ? { signal: opts.signal } : {}),
+      ...(opts.prefixBytes !== undefined ? { prefixBytes: opts.prefixBytes } : {}),
+    });
+  } catch (err) {
+    // A source gone before (or while) it was read is a changed source: the
+    // partial goes, the caller leaves the file for the next pass. Any other
+    // failure, or one with the source still the file hashed, is thrown.
+    if (opts.signal?.aborted || (err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    const now = await identityOrNull(src);
+    if (sameIdentity(opts.identity, now)) throw err;
+    await unlinkIfPresent(partial);
+    return {
+      kind: "changed",
+      detail: `${src} changed before it was read (${describe(opts.identity)} → ${describe(now)})`,
+    };
+  }
+  const { bytes, sha256, prefixSha256 } = packed;
   await opts.step?.("partial_written", { src, dest, partial });
   // Step 3: the partial decompresses to exactly what was read. A gzip that
   // does not even decompress (a corrupt byte trips its CRC) is the same
@@ -119,7 +137,7 @@ export async function archiveFile(
   }
   // Step 4: the source is still the file that was hashed.
   const now = await identityOrNull(src);
-  if (!sameIdentity(opts.identity, now) || bytes !== opts.identity.size) {
+  if (!unchangedAfterRead(opts.identity, now, bytes)) {
     await unlinkIfPresent(partial);
     return {
       kind: "changed",
@@ -171,7 +189,7 @@ export type OrphanResult =
 
 /**
  * A placed `.gz` with no manifest entry — a crash between the rename and the
- * entry (§7.6). Re-verified against its source: when the gzip decompresses to
+ * entry. Re-verified against its source: when the gzip decompresses to
  * exactly the source's bytes and the source did not change meanwhile, it is
  * adopted (the caller writes the entry, nothing is recompressed). A gzip that
  * decompresses cleanly to OTHER bytes is never deleted here: it was verified
@@ -206,7 +224,7 @@ export async function adoptOrphan(
     return { kind: "corrupt", detail: `${gz} does not decompress (${packed.message})` };
   }
   const now = await identityOrNull(src);
-  if (!sameIdentity(opts.identity, now) || live.bytes !== opts.identity.size)
+  if (!unchangedAfterRead(opts.identity, now, live.bytes))
     return {
       kind: "changed",
       detail: `${src} changed while its orphan gzip was checked (${describe(opts.identity)} → ${describe(now)})`,
@@ -247,7 +265,7 @@ async function cleaningPartial<T>(partial: string, fn: () => Promise<T>): Promis
 }
 
 /**
- * Put `bytes`/`sha256` back at `target` from the gzip `gz` (§8.2):
+ * Put `bytes`/`sha256` back at `target` from the gzip `gz`:
  * `<target>.restore-partial`, sha verified, fsync, `utimes` to the original
  * mtime, renamed into place WITHOUT replacing anything that appeared there,
  * the directory fsynced. The caller decided `target` was absent. A failure
@@ -322,7 +340,7 @@ export async function removeRestorePartial(target: string): Promise<boolean> {
 }
 
 /** Unlink `path` only if it still has `identity` (the re-`lstat` before every
- * unlink, §7.3). Returns what happened. */
+ * unlink). Returns what happened. */
 export async function unlinkIfIdentity(
   path: string,
   identity: { dev: number | null; ino: number | null; bytes: number; mtime_ms: number },
@@ -346,10 +364,11 @@ export async function unlinkIfIdentity(
   }
 }
 
-/** Delete every stray `*.partial` under an ARCHIVE dir (recursive; a missing
- * dir is nothing to do). Only archive dirs hold them, and only the archiver,
- * under its strict mutex, writes there — so one found outside a step in
- * flight is a leftover (§7.6). */
+/** Delete every stray temporary under an ARCHIVE dir (recursive; a missing
+ * dir is nothing to do): a `*.partial`, and a `*.place-partial` — the copy a
+ * placement on a filesystem without hard links stages (`renameNoReplace`).
+ * Only archive dirs hold them, and only the archiver, under its strict mutex,
+ * writes there — so one found outside a step in flight is a leftover. */
 export async function sweepPartials(dir: string): Promise<number> {
   let n = 0;
   let entries;
@@ -362,7 +381,10 @@ export async function sweepPartials(dir: string): Promise<number> {
   for (const e of entries) {
     const p = join(dir, e.name);
     if (e.isDirectory()) n += await sweepPartials(p);
-    else if (e.isFile() && e.name.endsWith(PARTIAL_SUFFIX)) {
+    else if (
+      e.isFile() &&
+      (e.name.endsWith(PARTIAL_SUFFIX) || e.name.endsWith(PLACE_STAGING_SUFFIX))
+    ) {
       if (await unlinkIfPresent(p)) n += 1;
     }
   }

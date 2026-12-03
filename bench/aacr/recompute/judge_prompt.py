@@ -9,8 +9,9 @@
 The prompt is what src/bench/defects.ts `judgePrompt()` built from
 `reviewForJudge()`'s view of the review, as the code stood from 34164fe0e to
 839e26454 (2026-10-15 to 2026-10-18; both commits are on the public main, and
-defects.ts is the same file at both, and judgePrompt() is unchanged since):
-every published primary-judge verdict of a QuickReview arm was made from this
+defects.ts is the same file at both; judgePrompt() has since added one line,
+JUDGE_REVIEW_BOUNDARY, before the review, and is otherwise unchanged): every
+published primary-judge verdict of a QuickReview arm was made from this
 prompt. Rebuilt from the tables, it equals the prompt the judge received on all
 1,674 QuickReview reviews the judge was asked about (the 15 arms; a review with
 no comments of a PR with no defects gets no call), byte for byte on 4 and

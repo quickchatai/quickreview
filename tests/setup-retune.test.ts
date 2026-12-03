@@ -41,7 +41,13 @@ import { RUN_FILE } from "../src/setup/scanrun.js";
 import { SCAN_MEMORY_FILE } from "../src/setup/triage.js";
 import { INTERVIEW_FILE } from "../src/setup/tuning.js";
 import { requestFile } from "../src/setup/configcommit.js";
-import { configDrift, pendingRetunes, type ConfigRead } from "../src/tui/confighome.js";
+import {
+  configDrift,
+  pendingRetuneLines,
+  pendingRetunes,
+  instantMs,
+  type ConfigRead,
+} from "../src/tui/confighome.js";
 import { deployLines, RealDeployFetcher, type DeployState } from "../src/tui/deploytab.js";
 import { stripAnsi } from "../src/tui/paint.js";
 import { TUI_DEFAULTS } from "../src/config.js";
@@ -635,6 +641,68 @@ describe("the post-scan re-tune", () => {
     expect(tuned("acme").lenses?.["pass-style"]?.guide?.text).toBe("- no abbreviations\n");
   });
 
+  it("an emphasis given as the text the profile inherits is not pinned into it — a later edit of the base still reaches it", () => {
+    const e = engine();
+    const base = join(home(), "profiles/strict/profile.toml");
+    write(base, `extends = "default"\n\n[lenses.pass-security]\nemphasis = "Inherited words."\n`);
+    write(join(home(), "config.toml"), `dry_run = true\n\n[review]\nprofile = "acme"\n`);
+    write(join(home(), "profiles/acme/profile.toml"), `extends = "strict"\n`);
+    const set = e.profileApply({
+      priorities: answers({ security: "important" }),
+      goals: "g",
+      write: true,
+    });
+    if (!set.ok) throw new Error(set.errors.join("; "));
+    finishedScan();
+    const r = done(
+      e.retune({
+        emphasis: {
+          "pass-security": "Inherited words.",
+          "pass-concurrency": "Watch the ledger locks.",
+        },
+        reasons: { "pass-concurrency": REASON },
+        write: true,
+      }),
+    );
+    expect(r.changes.map((c) => c.input)).toEqual(["emphasis pass-concurrency"]);
+    expect(readFileSync(join(home(), "profiles/acme/profile.toml"), "utf8")).not.toContain(
+      "Inherited words.",
+    );
+    write(base, `extends = "default"\n\n[lenses.pass-security]\nemphasis = "Revised words."\n`);
+    expect(tuned("acme").lenses?.["pass-security"]).toMatchObject({ emphasis: "Revised words." });
+  });
+
+  it("dropping the profile's own guide where its base has one of the same name is a change: the base's text resolves", () => {
+    const e = engine();
+    write(
+      join(home(), "profiles/strict/profile.toml"),
+      `extends = "default"\n\n[lenses.pass-style]\nguide = "style-guide.md"\n`,
+    );
+    write(join(home(), "profiles/strict/style-guide.md"), "- the base's rule\n");
+    write(join(home(), "config.toml"), `dry_run = true\n\n[review]\nprofile = "acme"\n`);
+    write(
+      join(home(), "profiles/acme/profile.toml"),
+      `extends = "strict"\n\n[lenses.pass-style]\nguide = "style-guide.md"\n`,
+    );
+    write(join(home(), "profiles/acme/style-guide.md"), "- acme's own rule\n");
+    const set = e.profileApply({
+      priorities: answers({ security: "important" }),
+      goals: "g",
+      write: true,
+    });
+    if (!set.ok) throw new Error(set.errors.join("; "));
+    finishedScan();
+    expect(tuned("acme").lenses?.["pass-style"]?.guide?.text).toBe("- acme's own rule\n");
+    const r = done(
+      e.retune({ drop_style_guide: true, reasons: { style_guide: REASON }, write: true }),
+    );
+    expect(tuned("acme").lenses?.["pass-style"]?.guide?.text).toBe("- the base's rule\n");
+    expect(r.changes.map((c) => [c.input, c.why])).toEqual([["style guide", REASON]]);
+    expect(r.changes[0]!.effects).toEqual([
+      "pass-style: guide style-guide.md → style-guide.md (other text)",
+    ]);
+  });
+
   it("dropping the profile's own non-drafted guide needs its reason, so the report never omits the removal", () => {
     const e = engine();
     setUp(e);
@@ -793,6 +861,27 @@ describe("the deploy tab shows the pending re-tune", () => {
     });
   });
 
+  it("a record missing a field the tab renders makes the log unreadable — reported, never a crash", () => {
+    const good = record("2026-09-29T09:50:00.000Z");
+    const text = (r: unknown): string => JSON.stringify({ version: 1, retunes: [r] });
+    expect(parseRetunes(text(good))).toEqual({ state: "ok", retunes: [good] });
+    const { scan: _scan, ...noScan } = good;
+    for (const bad of [
+      noScan,
+      { ...good, scan: { run: 7, sha: SHA, mode: "stage1" } },
+      { ...good, profile: null },
+      { ...good, changes: [null] },
+      { ...good, changes: [{ input: "priority security", from: "a", to: "b" }] },
+      { ...good, portrait: "k" },
+    ]) {
+      const read = parseRetunes(text(bad));
+      expect(read.state).toBe("unreadable");
+      expect(pendingRetuneLines(pendingRetunes(read, configDrift(FP_B, FP_A), DEPLOYED))).toEqual([
+        expect.stringMatching(/^whether these re-tunes are deployed is unknown/),
+      ]);
+    }
+  });
+
   it("compares instants, not strings: a re-tune in the deploy's own second is still pending", () => {
     // The marker is written to the second, a re-tune to the millisecond —
     // as strings "…:00.500Z" < "…:00Z", which read it as shipped.
@@ -807,6 +896,102 @@ describe("the deploy tab shows the pending re-tune", () => {
     });
   });
 
+  // MUTATION: compare with `Date.parse(deployedAt)` again — this fails (the
+  // updater's compact stamp is NaN to it, so every re-tune reads as unknown).
+  it("reads the updater's own compact stamp (qcr-update.sh `TS`) as the deploy time", () => {
+    const old = record("2026-09-29T07:59:59.999Z");
+    const fresh = record("2026-09-29T08:00:00.500Z");
+    expect(pendingRetunes(log(old, fresh), configDrift(FP_B, FP_A), "20260929T080000Z")).toEqual({
+      state: "pending",
+      retunes: [fresh],
+    });
+    expect(instantMs("20260929T080000Z")).toBe(Date.parse(DEPLOYED));
+    expect(instantMs(DEPLOYED)).toBe(Date.parse(DEPLOYED));
+    for (const bad of ["20260929T0800Z", "2026092T080000Z", "not-a-time", ""])
+      expect(instantMs(bad), bad).toBeNaN();
+  });
+
+  it("the tab, fed the updater's real report, says which re-tune a release ships", async () => {
+    const old = record("2026-09-29T07:00:00.000Z");
+    const fresh = record("2026-09-29T09:50:00.000Z");
+    const ok = (stdout: string) => ({ ok: true, stdout, stderr: "", code: 0 });
+    const ssh = async (_h: string, argv: string[]) => {
+      const cmd = argv.join(" ");
+      if (cmd.includes("config-fingerprint.sh"))
+        return ok(`config=${"a".repeat(64)} profiles=${"b".repeat(64)}\n`);
+      if (cmd.includes("qcr-update"))
+        return ok(
+          JSON.stringify({
+            layout: "release",
+            daemon: { build_sha: "aaa1111" },
+            // deploy/qcr-update.sh record_last_run: `date -u +%Y%m%dT%H%M%SZ`
+            last_run: {
+              version: "1.0.0",
+              at: "20260929T080400Z",
+              config_at: "20260929T080000Z",
+              result: "ok",
+            },
+          }),
+        );
+      return ok("");
+    };
+    const f = new RealDeployFetcher(
+      TUI_DEFAULTS,
+      ssh,
+      async (argv) =>
+        argv.join(" ").includes("config-fingerprint.sh")
+          ? ok(`config=${"a".repeat(64)} profiles=${"c".repeat(64)}\n`)
+          : ok(""),
+      () => log(old, fresh),
+    );
+    const st = { loaded: true, loading: false, scroll: 0, ...(await f.load()) } as DeployState;
+    const text = stripAnsi(deployLines(st, 200).join("\n"));
+    expect(text).toContain("1 post-scan re-tune not deployed — a release ships it:");
+    expect(text).not.toContain("unknown — when the VM was last deployed");
+    // the DEPLOYED line says the time in the one spelling the tab uses
+    expect(text).toContain("2026-09-29T08:04:00Z");
+  });
+
+  // The updater runs after deploy.sh staged the config and finishes minutes
+  // later: a re-tune written in between is not in what it shipped.
+  // MUTATION: feed pendingRetunes `dep?.at` again in deployLines — this fails.
+  it("a re-tune written after the config was staged is pending, though the run finished after it", async () => {
+    const between = record("2026-09-29T08:02:00.000Z");
+    const ok = (stdout: string) => ({ ok: true, stdout, stderr: "", code: 0 });
+    const report = (lastRun: Record<string, unknown>) => async (_h: string, argv: string[]) => {
+      const cmd = argv.join(" ");
+      if (cmd.includes("config-fingerprint.sh"))
+        return ok(`config=${"a".repeat(64)} profiles=${"b".repeat(64)}\n`);
+      if (cmd.includes("qcr-update"))
+        return ok(
+          JSON.stringify({
+            layout: "release",
+            daemon: { build_sha: "aaa1111" },
+            last_run: lastRun,
+          }),
+        );
+      return ok("");
+    };
+    const local = async (argv: string[]) =>
+      argv.join(" ").includes("config-fingerprint.sh")
+        ? ok(`config=${"a".repeat(64)} profiles=${"c".repeat(64)}\n`)
+        : ok("");
+    const tab = async (lastRun: Record<string, unknown>): Promise<string> => {
+      const f = new RealDeployFetcher(TUI_DEFAULTS, report(lastRun), local, () => log(between));
+      const st = { loaded: true, loading: false, scroll: 0, ...(await f.load()) } as DeployState;
+      return stripAnsi(deployLines(st, 200).join("\n"));
+    };
+    const run = { version: "1.0.0", result: "ok" };
+    expect(await tab({ ...run, at: "20260929T080500Z", config_at: "20260929T080000Z" })).toContain(
+      "1 post-scan re-tune not deployed — a release ships it:",
+    );
+    // an updater that records no staging time (one provisioned before it did)
+    // leaves the question open: its `at` is no staging time
+    expect(await tab({ ...run, at: "20260929T080500Z" })).toContain(
+      "whether these re-tunes are deployed is unknown — when the VM was last deployed is unknown",
+    );
+  });
+
   it("the tab paints the re-tune, its changes and why, under the CONFIG line", async () => {
     const fresh = record("2026-09-29T09:50:00.000Z");
     const ok = (stdout: string) => ({ ok: true, stdout, stderr: "", code: 0 });
@@ -819,7 +1004,7 @@ describe("the deploy tab shows the pending re-tune", () => {
           JSON.stringify({
             layout: "release",
             daemon: { build_sha: "aaa1111" },
-            last_run: { version: "1.0.0", at: DEPLOYED, result: "ok" },
+            last_run: { version: "1.0.0", at: DEPLOYED, config_at: DEPLOYED, result: "ok" },
           }),
         );
       return ok("");

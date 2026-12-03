@@ -84,7 +84,7 @@ export function configExamplePathFor(stateDir: string): string {
 
 // ---- the question -------------------------------------------------------------
 
-/** `qcr model --json`, as the arguments after the app's cli.js. */
+/** `qcr model --json`, as the arguments after the bin's entry. */
 export const MODEL_QUERY: readonly string[] = ["model", "--json"];
 /** The same question inside the daemon's container, on the image's own cli.js. */
 export const CONTAINER_MODEL_QUERY: readonly string[] = ["node", "dist/src/cli.js", ...MODEL_QUERY];
@@ -199,8 +199,10 @@ export function parseModelAnswer(r: ProcessResult): ModelAnswer {
 
 export interface LlmAuthOptions {
   transport?: TransportOptions;
-  /** node and the app's own cli.js, for asking this machine's pi. The
-   * defaults are the ones this wizard runs on. */
+  /** node and the qcr entry, for asking this machine's pi. The defaults
+   * are the node this wizard runs on and the built bin's front door
+   * (`defaultCliPath`), which answers `model` without the state store's
+   * optional SQLite driver. */
   nodePath?: string;
   cliPath?: string;
 }
@@ -439,8 +441,10 @@ export function llmAuthStep(opts: LlmAuthOptions = {}): OnboardingStep {
     async run(ctx): Promise<StepReport> {
       const { checks, spec } = await modelChecks(ctx, opts);
       const ok = checks.every((c) => c.ok);
-      // The one thing recorded: the model found, for the interview's shape line.
-      if (ok && spec !== null) ctx.recordChoice(CHOICE_KEYS.model, spec);
+      // The one thing recorded: the model found, for the interview's shape
+      // line. A green run that found none records null, so a model recorded
+      // for an earlier topology is not shown as this one's.
+      if (ok) ctx.recordChoice(CHOICE_KEYS.model, spec);
       return { ok, checks, data: { model: spec } };
     },
 

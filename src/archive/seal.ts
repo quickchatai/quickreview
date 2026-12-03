@@ -1,4 +1,4 @@
-// SEALING an archive month (docs/archiving.md §9.5): a month's
+// SEALING an archive month: a month's
 // database stops taking rows and becomes one gzip file, verified before the
 // SQLite file is removed.
 //
@@ -46,6 +46,7 @@ import { yieldToLoop } from "@quickchatai/pi-quickreview/src/yieldloop.js";
 import {
   existsOnDisk,
   isBusy,
+  retentionCutoffMs,
   sealEdgeMs,
   tsMs,
   type ArchiveDb,
@@ -64,12 +65,11 @@ import {
   isZlibError,
   renameNoReplace,
   sameIdentity,
+  unchangedAfterRead,
   unlinkIfPresent,
 } from "./fsutil.js";
 import { identityOrNull } from "./gzfile.js";
 import { markNumber, markValue } from "./rows.js";
-
-const DAY_MS = 86_400_000;
 
 /** Rows a counting window covers: a narrow scan, a few ms. */
 export const SEAL_COUNT_WINDOW = 5_000;
@@ -113,11 +113,16 @@ export interface SealDeps {
   maxBytesPerS: number;
   signal?: AbortSignal;
   clock?: () => number;
-  /** Re-read before each file: a reason starts nothing more (§10). */
+  /** Re-read before each file: a reason starts nothing more. */
   hold?: () => string | null;
-  /** Room for a gzip of `bytes` on the archive mount, the headroom kept
-   * (§7.7): a reason starts no gzip — the file is `held` and sealing stops. */
+  /** Room for a gzip of `bytes` on the archive mount, the headroom kept:
+   * a reason starts no gzip — the file is `held` and sealing stops,
+   * unless `waitsAlone` accepts the reason. */
   roomFor?: (bytes: number) => Promise<string | null>;
+  /** Is a `held` reason this one file's alone (its gzip does not fit, both
+   * mounts keep their headroom)? Then only that month waits and the later,
+   * smaller months still try. */
+  waitsAlone?: (reason: string) => boolean;
   /** Tests: runs after the gzip partial is written, before it is verified. */
   beforeVerify?: (partial: string) => Promise<void>;
   log?: (msg: string, extra?: unknown) => void;
@@ -141,8 +146,8 @@ export function sealBlocker(input: {
   fileMaxIds: { events?: number | null; deliveries?: number | null };
 }): string | null {
   const edge = sealEdgeMs(input.month);
-  const eventsCut = input.nowMs - input.eventsAfterDays * DAY_MS;
-  const deliveriesCut = input.nowMs - input.afterDays * DAY_MS;
+  const eventsCut = retentionCutoffMs(input.nowMs, "events", input);
+  const deliveriesCut = retentionCutoffMs(input.nowMs, "deliveries", input);
   if (!(eventsCut > edge)) return "the events cut-off has not passed the month's end plus a day";
   if (!(deliveriesCut > edge))
     return "the deliveries cut-off has not passed the month's end plus a day";
@@ -372,7 +377,7 @@ export async function sealFile(deps: SealDeps, entry: DbFileEntry): Promise<Seal
     };
   }
   const after = await identityOf(path);
-  if (!sameIdentity(before, after) || gz.bytes !== before?.size) {
+  if (before === null || !unchangedAfterRead(before, after, gz.bytes)) {
     await unlinkIfPresent(partial);
     return { file: entry.file, outcome: "changed", detail: "the file changed while it was sealed" };
   }
@@ -436,7 +441,9 @@ async function removeSqliteFiles(dir: string, path: string): Promise<void> {
 /**
  * Seal what is due: every open file the rule allows, oldest month first, at
  * most `max` per call. Files the rule does not allow yet are left alone, and
- * a hold (re-read before each file) starts nothing more.
+ * a hold (re-read before each file) starts nothing more. A month `held` for
+ * room stops sealing, unless `waitsAlone` says only its own gzip did not fit:
+ * then the next month is tried.
  */
 export async function sealDue(deps: SealDeps, max = 1): Promise<SealResult[]> {
   const out: SealResult[] = [];
@@ -450,7 +457,7 @@ export async function sealDue(deps: SealDeps, max = 1): Promise<SealResult[]> {
     if (deps.hold?.()) break;
     const r = await sealFile(deps, entry);
     if (r.outcome !== "not_due") out.push(r);
-    if (r.outcome === "held") break;
+    if (r.outcome === "held" && !deps.waitsAlone?.(r.detail ?? "")) break;
     await yieldToLoop();
   }
   return out;
@@ -578,6 +585,17 @@ export async function recoverSeals(
       continue;
     }
     deps.adb.closeFile(entry.file);
+    // Another connection keeping rows in the -wal: the file's bytes (and so the
+    // .gz) do not hold them, and removing the SQLite files would delete them.
+    const openWal = await identityOrNull(`${path}-wal`);
+    if (openWal && openWal.size > 0) {
+      problem(
+        entry.file,
+        "open_wal_nonempty",
+        `${entry.file} has a ${gzName} beside it, but its -wal holds ${openWal.size} byte(s) — left as found`,
+      );
+      continue;
+    }
     const before = await identityOrNull(path);
     const [file, back] = await Promise.all([
       fileDigest(path, rate),

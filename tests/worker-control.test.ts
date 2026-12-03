@@ -137,11 +137,18 @@ class FakeSession implements Partial<RuntimeSession> {
     this.steerOptions.push(options);
     return this.delivery();
   }
-  followUp(text: string): Promise<Delivery> {
+  followOptions: unknown[] = [];
+  followUp(text: string, options?: unknown): Promise<Delivery> {
     this.followed.push(text);
+    this.followOptions.push(options);
     return this.delivery();
   }
 }
+
+/** The limits a turn runs under, read the way the runtime reads them: a
+ * function when the turn starts. */
+const limitsAtStart = (o: unknown): unknown =>
+  typeof o === "function" ? (o as () => unknown)() : o;
 
 function controls(session: FakeSession | undefined, over: Partial<WorkerControlsDeps> = {}) {
   const acks: ControlAck[] = [];
@@ -178,7 +185,23 @@ describe("the worker's control handler", () => {
     const { c } = controls(s);
     c.receive("steer", { id: "c1", text: "go left" });
     await c.flush();
-    expect(s.steerOptions).toEqual([{ timeoutMs: 1000 }]);
+    expect(s.steerOptions.map(limitsAtStart)).toEqual([{ timeoutMs: 1000 }]);
+  });
+
+  // MUTATION: hand the session `this.deps.limits()` (the value now) in
+  // WorkerControls.handle — the queued follow-up keeps the allowance it was
+  // queued with, before the running turn's spend, and this fails.
+  it("a queued follow-up runs under what is left when its turn starts, not when it was queued", async () => {
+    const s = new FakeSession();
+    s.busy = true;
+    let spent = 0.5;
+    const { c, acks } = controls(s, { limits: () => ({ timeoutMs: 1000, capUsd: 2 - spent }) });
+    c.receive("follow_up", { id: "c1", text: "and then" });
+    await c.flush();
+    expect(acks).toEqual([{ id: "c1", ack: "queued" }]);
+    // The turn in flight goes on spending before the follow-up's turn starts.
+    spent = 1.75;
+    expect(s.followOptions.map(limitsAtStart)).toEqual([{ timeoutMs: 1000, capUsd: 0.25 }]);
   });
 
   it("acks a follow-up on an idle session handled: the host acted", async () => {
@@ -283,6 +306,30 @@ describe("the worker's control handler", () => {
     s.busy = false;
     await settled();
     expect(drained).toBe(true);
+  });
+
+  // MUTATION: report only the last turn from WorkerControls.settledTurns — the
+  // first follow-up's failed turn is hidden behind the second's success, and
+  // this fails.
+  it("reports every turn its controls started, in order: a later success does not hide an earlier failure", async () => {
+    const s = new FakeSession();
+    s.busy = true;
+    const failed = { code: 1, timedOut: false, streamError: null };
+    const ok = { code: 0, timedOut: false, streamError: null };
+    const results = [failed, ok];
+    s.answer = async () => ({ status: "queued", result: Promise.resolve(results.shift()!) });
+    const { c } = controls(s);
+    c.receive("follow_up", { id: "c1", text: "first" });
+    c.receive("follow_up", { id: "c2", text: "second" });
+    // a steer that landed in the turn in flight starts no turn of its own
+    s.answer = async () => ({ status: "queued" });
+    c.receive("steer", { id: "c3", text: "now" });
+    await c.flush();
+    s.busy = false;
+    await c.drain();
+    expect(await c.settledTurns()).toEqual([failed, ok]);
+    // each is reported once
+    expect(await c.settledTurns()).toEqual([]);
   });
 
   it("logs a control it cannot read, and acks it refused only when it carries an id", async () => {
@@ -436,6 +483,47 @@ describe("status.json carries runtime per PR", () => {
     });
     const without = buildStatusSnapshot(store, true);
     expect(without.prs.every((p) => !("runtime" in p))).toBe(true);
+    store.close();
+  });
+
+  // An answer has no round, so the TUI's abort prompt is answered for the
+  // answer it was asked about by this identity (src/tui/app.ts runningRound).
+  // MUTATION: drop the `current_answer` spread from buildStatusSnapshot — red.
+  it("names the answer command a PR's answer worker serves, and nothing for a round", () => {
+    const store = new StateStore(":memory:");
+    for (const n of [1, 2, 3])
+      store.upsertPr({
+        number: n,
+        state: "tracked",
+        head_sha: "a".repeat(40),
+        title: `PR ${n}`,
+        author: "alice",
+        trigger_ts: null,
+        stale_recheck: 0,
+        migration_gate: 0,
+      });
+    const command = (id: string, pr: number, kind: "answer" | "round") =>
+      store.createSessionCommand({
+        id,
+        pr,
+        session: `pr-${pr}`,
+        kind,
+        round_no: kind === "round" ? 1 : null,
+        payload_sha256: "c".repeat(64),
+        payload_path: `/p/${id}`,
+        inject_path: `/i/${id}`,
+        next_check_at: "2026-10-19T12:00:00.000Z",
+      });
+    command("answer-2a", 2, "answer");
+    command("round-1a", 1, "round");
+    const answers = Object.fromEntries(
+      buildStatusSnapshot(store, true).prs.map((p) => [p.number, p.current_answer]),
+    );
+    expect(answers).toEqual({
+      1: undefined,
+      2: { command_id: "answer-2a", started_at: null },
+      3: undefined,
+    });
     store.close();
   });
 });

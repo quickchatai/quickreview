@@ -47,9 +47,8 @@ import {
 } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
 import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
-import { findProfile } from "./profilelookup.js";
 import { PROFILE_THREAT_MODEL_FILE } from "./threatmodel.js";
-import { REPO_LAYER_NAME, resolveProfileChain, type ProfileLookup } from "./profiles.js";
+import { REPO_LAYER_NAME, resolveNamedChainSoft, type ProfileLookup } from "./profiles.js";
 
 /** The directory in the repo that holds the repo profile. */
 export const REPO_PROFILE_DIR = REPO_LAYER_NAME;
@@ -325,11 +324,7 @@ export function resolveOverrides(o: {
     }
   }
   // A profile found nowhere is no named chain, as for the tuning loaders.
-  const named =
-    o.profile === "" ||
-    !findProfile({ root: o.root, profile: o.profile, homes: o.lookup?.homes ?? [] })
-      ? []
-      : resolveProfileChain(o.root, o.profile, o.lookup ?? {});
+  const named = resolveNamedChainSoft(o.root, o.profile, o.lookup ?? {});
   for (const l of named) layers.push({ origin: "user", name: l.name, dir: l.dir });
   const set: OverrideSet = { layers, ignored, lookup, repoThreatModel };
   for (const layer of layers) {
@@ -389,9 +384,11 @@ export function overrideReader(
  * run with no replacement returns at once, without reading the manifest.
  */
 export function assessOverrides(root: string, set: OverrideSet): Customisation {
-  const manifest = loadSeedManifest(root);
   const overrides: OverrideRecord[] = [];
-  for (const [path, w] of winners(set)) {
+  const all = winners(set);
+  if (![...all.keys()].some((path) => shipped(root, path))) return { customised: false, overrides };
+  const manifest = loadSeedManifest(root);
+  for (const [path, w] of all) {
     if (!shipped(root, path)) continue;
     const mine = sha256(readFileSync(w.file));
     const seeded = manifest?.[path];

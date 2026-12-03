@@ -23,7 +23,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parseConfig, type Config } from "../src/config.js";
 import { ALL_PASSES, buildPassPlan } from "../src/dispatch.js";
 import { NONE_ECOSYSTEM } from "@quickchatai/pi-quickreview/src/ecosystem.js";
@@ -40,8 +40,14 @@ import {
   loadProfileAddenda,
   loadProfileLensTuning,
 } from "@quickchatai/pi-quickreview/src/profiles.js";
+import { DIGEST_KIND, DIGEST_VERSION, type ReviewHistoryDigest } from "../src/reviewhistory.js";
 import { notYetTrackerSink, stateHomeFs } from "../src/setup/adapters.js";
-import { processProfileCommits, refusePath, type GitRun } from "../src/setup/configcommit.js";
+import {
+  processProfileCommits,
+  profileContentHash,
+  refusePath,
+  type GitRun,
+} from "../src/setup/configcommit.js";
 import { SetupEngine, type Refusal } from "../src/setup/engine.js";
 import {
   CONCERNS,
@@ -51,9 +57,30 @@ import {
   PRIORITY_SETTINGS,
   type Priority,
 } from "../src/setup/interview.js";
+import { HISTORY_DIGEST_FILE } from "../src/setup/history.js";
 import { describeSummary, editLensTables } from "../src/setup/profile.js";
 import { PIN_PROPOSALS_FILE, parsePinProposals } from "../src/setup/pins.js";
 import { INTERVIEW_FILE, type ApplyResult } from "../src/setup/tuning.js";
+
+// A rename between two directories fails as it does across filesystems
+// (EXDEV) while `crossDevice.on`: the scratch dir under the temp dir and the
+// config home's `.git` need not share one. Everything else is the real fs.
+const crossDevice = vi.hoisted(() => ({ on: false }));
+vi.mock("node:fs", async (importOriginal) => {
+  const real = await importOriginal<typeof import("node:fs")>();
+  const path = await import("node:path");
+  return {
+    ...real,
+    renameSync: (from: string, to: string): void => {
+      if (crossDevice.on && path.dirname(String(from)) !== path.dirname(String(to)))
+        throw Object.assign(
+          new Error(`EXDEV: cross-device link not permitted, rename '${from}' -> '${to}'`),
+          { code: "EXDEV" },
+        );
+      real.renameSync(from, to);
+    },
+  };
+});
 
 const sandbox = join(import.meta.dirname, "..");
 const fixture: Config = parseConfig(
@@ -321,6 +348,82 @@ describe("a profile the interview wrote, resolved the way the daemon resolves it
     expect(tuned("acme").lenses?.["pass-style"]?.guide).toBeUndefined();
   });
 
+  // MUTATION: drop the history leak check from profileApply — this fails.
+  it("new emphasis or a drafted guide that quotes a raw review comment or names its author is refused — the profile leaves the state home", () => {
+    const raw =
+      "Please always wrap payment writes in a database transaction so a crash never leaves half a charge.";
+    const digest: ReviewHistoryDigest = {
+      kind: DIGEST_KIND,
+      version: DIGEST_VERSION,
+      repo: "example-org/example-app",
+      generated_at: "2026-09-29T09:00:00.000Z",
+      window: { since: "2026-03-29T09:00:00.000Z", until: "2026-09-29T09:00:00.000Z", months: 6 },
+      human: {
+        prs_enumerated: 1,
+        prs_scanned: 1,
+        prs_missing: 0,
+        truncated: false,
+        comments: [
+          {
+            pr: 12,
+            merged_at: null,
+            kind: "inline",
+            state: "CHANGES_REQUESTED",
+            path: "pay/charge.py",
+            author: "rev-alpha",
+            body: raw,
+          },
+        ],
+      },
+      rounds: [],
+      feedback: [],
+      problems: [],
+    };
+    const state = stateHomeFs(join(dir, "state"));
+    state.write(HISTORY_DIGEST_FILE, JSON.stringify(digest));
+    const quoting = engine(null, state).profileApply({
+      priorities: answers(),
+      goals: "g",
+      emphasis: {
+        "pass-data-safety":
+          "Always wrap payment writes in a database transaction so a crash never.",
+      },
+    });
+    expect(quoting.ok).toBe(false);
+    if (!quoting.ok)
+      expect(quoting.errors).toEqual([
+        expect.stringMatching(/^emphasis for pass-data-safety quotes a raw review comment/),
+      ]);
+    const naming = engine(null, state).profileApply({
+      priorities: answers(),
+      goals: "g",
+      style_guide: "# Style\n- As rev-alpha says, one transaction per charge.\n",
+      write: true,
+    });
+    expect(naming.ok).toBe(false);
+    if (!naming.ok)
+      expect(naming.errors).toEqual([
+        expect.stringMatching(/^the style guide names a comment author \(rev-alpha\)/),
+      ]);
+    expect(existsSync(profileDir("acme"))).toBe(false);
+    // The same guide in the companion's own words is written.
+    applied(
+      engine(null, state).profileApply({
+        priorities: answers(),
+        goals: "g",
+        style_guide: "# Style\n- One transaction around every charge.\n",
+        write: true,
+      }),
+    );
+    // A digest that cannot be read leaves the new text unchecked: refused.
+    state.write(HISTORY_DIGEST_FILE, "{ torn");
+    const unknown = engine(null, state).profileApply({
+      emphasis: { "pass-data-safety": "Tenant data never crosses accounts." },
+    });
+    expect(unknown.ok).toBe(false);
+    if (!unknown.ok) expect(unknown.errors.join("\n")).toMatch(/cannot be checked/);
+  });
+
   it("re-tuning back to normal clears what the table wrote and keeps every other byte", () => {
     write(
       join(profileDir("acme"), "profile.toml"),
@@ -355,6 +458,31 @@ describe("profile write tools: validate, diff, commit", () => {
     expect(r.diff[0]?.lines).toContain('+ min_tier = "deep"');
     expect(existsSync(profileDir("acme"))).toBe(false);
     expect(existsSync(join(dir, "state", INTERVIEW_FILE))).toBe(false);
+  });
+
+  // MUTATION: always seed an absent profile.toml with
+  // newProfileText(DEFAULT_BASE) in profileApply — this fails.
+  it("a profile that loads with no profile.toml keeps its base: the write adds no extends", () => {
+    liveConfig("acme");
+    write(join(profileDir("acme"), "addenda", ".gitkeep"), "");
+    const before = engine().profileValidate();
+    if (!("check" in before) || !before.check.ok) throw new Error("expected a loading profile");
+    expect(before.check.summary.chain.map((l) => l.name)).toEqual(["acme"]);
+    const r = applied(
+      engine().profileApply({
+        priorities: answers({ security: "critical" }),
+        goals: "g",
+        write: true,
+      }),
+    );
+    expect(r.created).toBe(false);
+    const text = readFileSync(join(profileDir("acme"), "profile.toml"), "utf8");
+    expect(text).not.toMatch(/^extends/m);
+    expect(text).toContain("[lenses.pass-security]");
+    const after = engine().profileValidate();
+    if (!("check" in after) || !after.check.ok) throw new Error("expected a loading profile");
+    expect(after.check.summary.chain.map((l) => l.name)).toEqual(["acme"]);
+    expect(after.check.summary.posting).toEqual(before.check.summary.posting);
   });
 
   it("a write is refused until the four points are covered: every concern and the goals", () => {
@@ -458,6 +586,94 @@ describe("profile write tools: validate, diff, commit", () => {
     expect(good.check.summary.lenses).toEqual({ "pass-security": { effort: "high" } });
   });
 
+  // MUTATION: drop the loadProfileSecurity, loadProfileStateMachines or
+  // applyProfileOverlays call from checkProfile — this fails.
+  it("the validate tool runs every loader the boot runs: [security], [state_machines], the threat model and the family overlays", () => {
+    liveConfig("acme");
+    const refused = (toml: string, why: RegExp): void => {
+      write(join(profileDir("acme"), "profile.toml"), `extends = "default"\n${toml}`);
+      const r = engine().profileValidate();
+      if (!("check" in r)) throw new Error("expected a check");
+      expect(r.check.ok, toml).toBe(false);
+      if (!r.check.ok) expect(r.check.errors.join("\n")).toMatch(why);
+    };
+    refused('[security]\nlabel = "x"\n', /\[security\] label is config\.toml only/);
+    refused('[state_machines]\ntriggers = "loud"\n', /\[state_machines\] triggers/);
+    refused(
+      "[security]\nonly = true\n[state_machines]\nonly = true\n",
+      /\[security\] only and \[state_machines\] only are both true/,
+    );
+    write(join(profileDir("acme"), "profile.toml"), 'extends = "default"\n');
+    mkdirSync(join(profileDir("acme"), "threat-model.md"), { recursive: true });
+    const unreadable = engine().profileValidate();
+    if (!("check" in unreadable)) throw new Error("expected a check");
+    expect(unreadable.check.ok).toBe(false);
+    if (!unreadable.check.ok)
+      expect(unreadable.check.errors.join("\n")).toMatch(/cannot read .*threat-model\.md/);
+  });
+
+  // MUTATION: apply the family overlays over `parseConfig("")` again instead
+  // of the live config — this fails.
+  it("the family overlays run over the LIVE config: a profile that clashes with config.toml's [security] does not validate, nor stage", () => {
+    write(
+      join(home(), "config.toml"),
+      'dry_run = true\n\n[review]\nprofile = "acme"\n\n[security]\nonly = true\n',
+    );
+    write(
+      join(profileDir("acme"), "profile.toml"),
+      'extends = "default"\n[state_machines]\nonly = true\n',
+    );
+    const r = engine().profileValidate();
+    if (!("check" in r)) throw new Error("expected a check");
+    expect(r.check.ok).toBe(false);
+    if (!r.check.ok)
+      expect(r.check.errors.join("\n")).toMatch(
+        /\[security\] only and \[state_machines\] only are both true/,
+      );
+    // A staged write sees the same live config, not the scratch home's none.
+    const staged = engine().profileApply({ priorities: { security: "critical" } });
+    expect(staged.ok).toBe(false);
+    if (!staged.ok)
+      expect(staged.errors.join("\n")).toMatch(/\[security\] only and \[state_machines\] only/);
+    // The same profile under a live config with no [security] only loads.
+    liveConfig("acme");
+    const fine = engine().profileValidate();
+    if (!("check" in fine)) throw new Error("expected a check");
+    expect(fine.check.ok).toBe(true);
+  });
+
+  it("a live config that does not load is the answer, never the shipped defaults in its place", () => {
+    write(
+      join(home(), "config.toml"),
+      '[review]\nprofile = "acme"\n\n[ingress]\nshape = "pigeon"\n',
+    );
+    write(join(profileDir("acme"), "profile.toml"), 'extends = "default"\n');
+    const r = engine().profileValidate();
+    if (!("check" in r)) throw new Error("expected a check");
+    expect(r.check.ok).toBe(false);
+    if (!r.check.ok) expect(r.check.errors.join("\n")).toMatch(/config\.toml does not load/);
+  });
+
+  // MUTATION: list only `heuristics.paths` and `heuristics.addedLines` in
+  // checkProfile's summary — this fails.
+  it("the summary names every lens the heuristics extend, removed-line and config-line probes included", () => {
+    liveConfig("acme");
+    write(join(profileDir("acme"), "profile.toml"), 'extends = "default"\n');
+    write(
+      join(profileDir("acme"), "heuristics.toml"),
+      "[pass-sec-authn-coverage]\nremoved_lines = ['@login_required']\n\n" +
+        "[pass-sec-infra]\nconfig_lines = ['AuthType:\\s*NONE']\n\n" +
+        "[pass-security]\npaths = ['(^|/)settings[^/]*\\.py$']\n",
+    );
+    const r = engine().profileValidate();
+    if (!("check" in r) || !r.check.ok) throw new Error("expected a passing check");
+    expect(r.check.summary.heuristics).toEqual([
+      "pass-sec-authn-coverage",
+      "pass-sec-infra",
+      "pass-security",
+    ]);
+  });
+
   it("status says setup is owed while no profile of the install's own is in use", () => {
     liveConfig("");
     const none = engine().profileStatus();
@@ -520,6 +736,36 @@ describe("profile write tools: validate, diff, commit", () => {
     symlinkSync("..", join(profileDir("other"), "loop"));
     const r = applied(engine().profileApply({ priorities: { security: "critical" } }));
     expect(r.written).toBe(false);
+  });
+
+  // MUTATION: drop the re-pointing walk from copyTree (a bare cpSync) — this fails.
+  it("staging an unrelated edit keeps a style guide linked inside its own profile: the link resolves in the scratch copy", () => {
+    liveConfig("acme");
+    const guided = 'extends = "default"\n\n[lenses.pass-style]\nguide = "style-guide.md"\n';
+    const guide = "# House style\n\nKeep functions short.\n";
+    // a relative link, and an absolute one, to a guide kept in a subdirectory
+    for (const target of [
+      join("guides", "house.md"),
+      join(profileDir("acme"), "guides", "house.md"),
+    ]) {
+      rmSync(profileDir("acme"), { recursive: true, force: true });
+      write(join(profileDir("acme"), "guides", "house.md"), guide);
+      write(join(profileDir("acme"), "profile.toml"), guided);
+      symlinkSync(target, join(profileDir("acme"), "style-guide.md"));
+      const live = engine().profileValidate();
+      if (!("check" in live)) throw new Error("expected a check");
+      expect(live.check.ok, target).toBe(true);
+      const r = applied(engine().profileApply({ priorities: { security: "critical" } }));
+      expect(r.summary.lenses["pass-style"]).toMatchObject({ guide: "style-guide.md" });
+    }
+    // the whole profile directory linked into dotfiles, its guide linked inside it
+    rmSync(profileDir("acme"), { recursive: true, force: true });
+    write(join(dir, "dotfiles", "acme", "guides", "house.md"), guide);
+    write(join(dir, "dotfiles", "acme", "profile.toml"), guided);
+    symlinkSync(join("guides", "house.md"), join(dir, "dotfiles", "acme", "style-guide.md"));
+    symlinkSync(join(dir, "dotfiles", "acme"), profileDir("acme"));
+    applied(engine().profileApply({ priorities: { security: "critical" } }));
+    expect(readFileSync(join(dir, "dotfiles", "acme", "profile.toml"), "utf8")).toBe(guided);
   });
 
   it("two changing writes in the same instant ask for two commits, never one reused id", () => {
@@ -621,6 +867,70 @@ describe("the commit hand-off (processProfileCommits)", () => {
     expect(git(home(), "log", "-1", "--format=%s")).toContain("security important");
   });
 
+  it("a path a later request wrote again is left to it — the request's still-current paths are committed", () => {
+    const stateHome = join(dir, "state");
+    const commits = join(stateHome, "setup", "commits");
+    const toml = "profiles/acme/profile.toml";
+    const guide = "profiles/acme/style-guide.md";
+    // Request 1 wrote both files; request 2 wrote the profile again, and its
+    // profile names the guide only request 1 wrote.
+    write(join(home(), toml), "v2 — see style-guide.md\n");
+    write(join(home(), guide), "guide v1\n");
+    const request = (id: string, message: string, files: Record<string, string>) =>
+      write(
+        join(commits, `${id}.request.json`),
+        JSON.stringify({
+          id,
+          message,
+          paths: Object.keys(files),
+          hashes: Object.fromEntries(
+            Object.entries(files).map(([p, t]) => [p, profileContentHash(t)]),
+          ),
+        }),
+      );
+    request("1", "first", { [toml]: "v1\n", [guide]: "guide v1\n" });
+    request("2", "second", { [toml]: "v2 — see style-guide.md\n" });
+    git(home(), "init", "-q");
+    const results = processProfileCommits({ stateHome, configHome: home(), git: identityGit });
+    expect(results.map((r) => [r.id, r.state])).toEqual([
+      ["1", "committed"],
+      ["2", "committed"],
+    ]);
+    expect(results[0]!.detail).toContain(`left out ${toml}`);
+    expect(git(home(), "show", "--name-only", "--format=%s", "HEAD~1").trim().split("\n")).toEqual([
+      "first",
+      "",
+      guide,
+    ]);
+    expect(git(home(), "show", `HEAD:${guide}`)).toBe("guide v1\n");
+    expect(git(home(), "show", `HEAD:${toml}`)).toBe("v2 — see style-guide.md\n");
+    expect(git(home(), "status", "--porcelain", "--", "profiles").trim()).toBe("");
+  });
+
+  it("the real index is refreshed even when the scratch dir is on another filesystem than the home's .git", () => {
+    const id = requestOne();
+    git(home(), "init", "-q");
+    crossDevice.on = true;
+    const [res] = (() => {
+      try {
+        return processProfileCommits({
+          stateHome: join(dir, "state"),
+          configHome: home(),
+          git: identityGit,
+        });
+      } finally {
+        crossDevice.on = false;
+      }
+    })();
+    expect(res).toMatchObject({ id, state: "committed" });
+    expect(res!.detail).not.toMatch(/index could not be refreshed/);
+    // The commit is the index too: nothing is left staged against it — the
+    // operator's next commit would otherwise take the profile back out.
+    expect(git(home(), "diff", "--cached", "--name-only").trim()).toBe("");
+    expect(git(home(), "status", "--porcelain", "--", "profiles").trim()).toBe("");
+    expect(existsSync(join(home(), ".git", "index.lock"))).toBe(false);
+  });
+
   it("commits the requested bytes even when the worktree changes during git staging", () => {
     requestOne();
     git(home(), "init", "-q");
@@ -650,6 +960,47 @@ describe("the commit hand-off (processProfileCommits)", () => {
     rmSync(join(dir, "state", `setup/commits/${id}.result.json`));
     expect(processProfileCommits(opts)[0]).toMatchObject({ state: "committed", sha: first.sha });
     expect(git(home(), "rev-list", "--count", "HEAD").trim()).toBe("1");
+  });
+
+  // MUTATION: drop the `git reset` in commitOne's receipt recovery
+  // (src/setup/configcommit.ts) — the index keeps the profile staged against
+  // the commit it made, and this fails.
+  it("a recovered request also refreshes the index its interrupted run never got to", () => {
+    const id = requestOne();
+    git(home(), "init", "-q");
+    const opts = { stateHome: join(dir, "state"), configHome: home(), git: identityGit };
+    processProfileCommits(opts);
+    // The run died after the ref moved, before the index was refreshed: the
+    // profile shows as staged for deletion against the commit.
+    git(home(), "rm", "-q", "--cached", "profiles/acme/profile.toml");
+    expect(git(home(), "diff", "--cached", "--name-only").trim()).not.toBe("");
+    rmSync(join(dir, "state", `setup/commits/${id}.result.json`));
+    expect(processProfileCommits(opts)[0]).toMatchObject({ state: "committed" });
+    expect(git(home(), "diff", "--cached", "--name-only").trim()).toBe("");
+  });
+
+  // MUTATION: record every snapshot path as 100644 again (the `link` branch in
+  // commitSnapshot) — the tree holds a regular file, and this fails.
+  it("a symlink in a request is committed as a symlink, as git add records it", () => {
+    const stateHome = join(dir, "state");
+    const guide = "profiles/acme/style-guide.md";
+    write(join(home(), "profiles/acme/real.md"), "guide\n");
+    symlinkSync("real.md", join(home(), guide));
+    write(
+      join(stateHome, "setup", "commits", "s.request.json"),
+      JSON.stringify({
+        id: "s",
+        message: "link",
+        paths: [guide],
+        hashes: { [guide]: profileContentHash("guide\n") },
+      }),
+    );
+    git(home(), "init", "-q");
+    const [res] = processProfileCommits({ stateHome, configHome: home(), git: identityGit });
+    expect(res).toMatchObject({ state: "committed" });
+    expect(git(home(), "ls-tree", "HEAD", guide)).toMatch(/^120000 blob /);
+    expect(git(home(), "show", `HEAD:${guide}`)).toBe("real.md");
+    expect(git(home(), "status", "--porcelain", "--", guide).trim()).toBe("");
   });
 
   it("commits the profile's paths alone in a config home that is its own repo — never a staged secret", () => {
@@ -820,6 +1171,19 @@ describe("the commit hand-off (processProfileCommits)", () => {
     ).toEqual([]);
   });
 
+  it("a request that cannot be read is answered failed, not skipped on every pass", () => {
+    const stateHome = join(dir, "state");
+    const commits = join(stateHome, "setup", "commits");
+    // A directory where the request file should be: readFileSync throws EISDIR.
+    mkdirSync(join(commits, "a.request.json"), { recursive: true });
+    mkdirSync(home(), { recursive: true });
+    const git: GitRun = () => ({ code: 0, stdout: "", stderr: "" });
+    expect(processProfileCommits({ stateHome, configHome: home(), git })).toEqual([
+      expect.objectContaining({ id: "a", state: "failed" }),
+    ]);
+    expect(JSON.parse(readFileSync(join(commits, "a.result.json"), "utf8")).state).toBe("failed");
+  });
+
   it("a request naming anything outside profiles/ is refused before git sees it", () => {
     expect(refusePath("profiles/acme/profile.toml")).toBeNull();
     expect(refusePath("secrets/app.pem")).toMatch(/outside profiles/);
@@ -926,8 +1290,15 @@ describe("pin proposals go to the operator", () => {
     ]);
     if (!r.ok) throw new Error(r.errors.join("; "));
     expect(r.proposed.map((p) => p.id)).toEqual(["a", "b"]);
-    expect(r.pinned_chars).toBe("pinned one".length + 2);
-    expect(r.projected_chars).toBeGreaterThan(r.pinned_chars);
+    // The head as delivered: the pinned texts joined by one blank line —
+    // each proposal as pinning writes it, `#pinned` at its front.
+    expect(r.pinned_chars).toBe("pinned one".length);
+    expect(r.projected_chars).toBe(
+      ["pinned one", "#pinned #survey Views are thin.", "#pinned #survey Money in cents."].join(
+        "\n\n",
+      ).length,
+    );
+    expect(r.budget_unknown).toBeNull();
     expect(applied).toEqual([]);
     const file = JSON.parse(readFileSync(join(dir, "state", PIN_PROPOSALS_FILE), "utf8"));
     expect(file.entries[0]).toMatchObject({
@@ -943,6 +1314,77 @@ describe("pin proposals go to the operator", () => {
     expect(
       parsePinProposals(JSON.stringify({ ...file, entries: [file.entries[0], hashless] })),
     ).toMatchObject({ state: "unreadable", error: expect.stringMatching(/entries\[1\]/) });
+  });
+
+  // MUTATION: price the projection with `{ ...e, pinned: true }` (the
+  // entry's current text) in proposePins — this fails.
+  it("prices a proposal as the longer text pinning puts in the head", async () => {
+    const mem = fakeMemory([
+      entry("experiences/a.md", "#survey Views are thin."),
+      entry("preferences/pinned/c.md", "pinned one", true),
+    ]);
+    const r = await engine(mem).proposePins([
+      { id: "experiences/a.md", ts: "2026-09-29 09:00:00", block: 0, why: "every view PR" },
+    ]);
+    if (!r.ok) throw new Error(r.errors.join("; "));
+    // The pin moves it out of experiences/: `from=` says where an unpin returns it.
+    expect(r.projected_chars).toBe(
+      ["pinned one", "#pinned #survey from=experiences Views are thin."].join("\n\n").length,
+    );
+  });
+
+  // The pin's own rule for `from=` (memory/layout.ts `pinnedText`): it names
+  // where the entry lives NOW — a stale one is replaced, and an entry at the
+  // root carries none.
+  // MUTATION: add `from=` in pinnedText only when the header lacks one, and
+  // keep a root entry's text as it is — the price counts bytes the pin never
+  // writes, and this fails.
+  it("prices a proposal by the from= the pin writes: a stale one replaced, none at the root", async () => {
+    const mem = fakeMemory([
+      entry("experiences/b.md", "#survey from=cases Views are thin."),
+      entry("z.md", "#survey from=cases Root note."),
+    ]);
+    const r = await engine(mem).proposePins([
+      { id: "experiences/b.md", ts: "2026-09-29 09:00:00", block: 0, why: "every view PR" },
+      { id: "z.md", ts: "2026-09-29 09:00:00", block: 0, why: "every view PR" },
+    ]);
+    if (!r.ok) throw new Error(r.errors.join("; "));
+    expect(r.projected_chars).toBe(
+      ["#pinned #survey from=experiences Views are thin.", "#pinned #survey Root note."].join(
+        "\n\n",
+      ).length,
+    );
+  });
+
+  // MUTATION: read memory with `read()` alone in proposePins (no sweep) —
+  // this fails.
+  it("a memory read that skipped files leaves the pinned head's size unknown, never a number", async () => {
+    const entries = [entry("a", "#survey Views are thin."), entry("c", "pinned one", true)];
+    const mem = Object.assign(fakeMemory(entries), {
+      sweep: async () => ({ entries, unread: ["read viking://x/preferences/pinned/d.md: 500"] }),
+    });
+    const r = await engine(mem).proposePins([
+      { id: "a", ts: "2026-09-29 09:00:00", block: 0, why: "every view PR trips on this" },
+    ]);
+    if (!r.ok) throw new Error(r.errors.join("; "));
+    expect(r.proposed.map((p) => p.id)).toEqual(["a"]);
+    expect(r.pinned_chars).toBeNull();
+    expect(r.projected_chars).toBeNull();
+    expect(r.budget_unknown).toMatch(/could not be read.*pinned\/d\.md/);
+  });
+
+  // MUTATION: drop the `prior.state === "unreadable"` refusal in proposePins
+  // — this fails.
+  it("refuses to replace a prior proposals file that is not a proposals file", async () => {
+    const mem = fakeMemory([entry("a", "#survey Views are thin.")]);
+    const path = join(dir, "state", PIN_PROPOSALS_FILE);
+    write(path, '{"proposed_at": "2026-09-28T10:00:00Z"}\n');
+    const r = await engine(mem).proposePins([
+      { id: "a", ts: "2026-09-29 09:00:00", block: 0, why: "every view PR trips on this" },
+    ]);
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.errors.join("\n")).toMatch(/not a proposals file.*move it aside/);
+    expect(readFileSync(path, "utf8")).toBe('{"proposed_at": "2026-09-28T10:00:00Z"}\n');
   });
 
   it("refuses an unknown or already-pinned entry, a missing reason, and more than a handful", async () => {

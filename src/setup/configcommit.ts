@@ -24,6 +24,8 @@ import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import {
   existsSync,
+  lstatSync,
+  readlinkSync,
   closeSync,
   copyFileSync,
   openSync,
@@ -197,27 +199,53 @@ function commitOne(
   const receipt = `QCR-Setup-Request: ${profileContentHash(req.id)}`;
   const prior = git(["log", "--all", "-1", "--format=%H", `--grep=^${receipt}$`], configHome);
   const priorSha = prior.stdout.trim();
-  if (prior.code === 0 && /^[a-f0-9]{40,64}$/.test(priorSha))
-    return { state: "committed", sha: priorSha, detail: `recovered committed request ${req.id}` };
+  if (prior.code === 0 && /^[a-f0-9]{40,64}$/.test(priorSha)) {
+    // The run that made this commit may have died before it refreshed the real
+    // index, which then still shows the profile as staged against the commit.
+    // Bringing the request's own paths to HEAD is idempotent when it did.
+    const refreshed = git(["reset", "-q", "HEAD", "--", ...req.paths], configHome);
+    const stale =
+      refreshed.code === 0
+        ? ""
+        : `; the index could not be refreshed: ${(refreshed.stderr || refreshed.stdout).trim()}`;
+    return {
+      state: "committed",
+      sha: priorSha,
+      detail: `recovered committed request ${req.id}${stale}`,
+    };
+  }
   if (req.hashes !== undefined) {
     const snapshot = new Map<string, string>();
+    // A path whose bytes moved on was written again since: the later write's
+    // own request commits it, never under this one's message. The request's
+    // other paths are still this version and are committed here — left out,
+    // a later commit's profile would name a file Git never got.
+    const superseded: string[] = [];
     for (const path of req.paths) {
+      let bytes: string;
       try {
-        const bytes = readFileSync(join(configHome, path), "utf8");
-        if (profileContentHash(bytes) !== req.hashes[path])
-          return {
-            state: "refused",
-            detail: `${path} no longer matches this request's profile version — newer bytes were not committed under its message`,
-          };
-        snapshot.set(path, bytes);
+        bytes = readFileSync(join(configHome, path), "utf8");
       } catch (err) {
         return {
           state: "failed",
           detail: `the requested profile version cannot be read: ${String(err)}`,
         };
       }
+      if (profileContentHash(bytes) === req.hashes[path]) snapshot.set(path, bytes);
+      else superseded.push(path);
     }
-    return commitSnapshot(req, configHome, git, snapshot, receipt);
+    if (snapshot.size === 0)
+      return {
+        state: "refused",
+        detail: `${superseded.join(", ")} no longer match${superseded.length === 1 ? "es" : ""} this request's profile version — newer bytes were not committed under its message`,
+      };
+    const done = commitSnapshot(req, configHome, git, snapshot, receipt);
+    return superseded.length === 0 || done.state === "failed"
+      ? done
+      : {
+          ...done,
+          detail: `${done.detail}; left out ${superseded.join(", ")}: changed since this request, so a later write's request commits it`,
+        };
   }
   const add = git(["add", "-A", "--", ...req.paths], configHome);
   if (add.code !== 0)
@@ -237,7 +265,10 @@ function commitOne(
 
 /** Build a commit from stable requested bytes, with a private index. The
  * real index is locked and preserved, including unrelated staged paths;
- * updating HEAD is conditional on its original value. */
+ * updating HEAD is conditional on its original value. The refreshed real
+ * index is written into the held lock and renamed over the index — git's own
+ * protocol, in one directory, so the rename never crosses a filesystem (the
+ * scratch dir under the temp dir may be on another). */
 function commitSnapshot(
   req: CommitRequest,
   configHome: string,
@@ -266,16 +297,20 @@ function commitSnapshot(
     const parentResult = git(["rev-parse", "--verify", "HEAD"], configHome);
     const parent = parentResult.code === 0 ? parentResult.stdout.trim() : null;
     const privateEnv = { GIT_INDEX_FILE: join(scratch, "index") };
-    const savedEnv = { GIT_INDEX_FILE: join(scratch, "original-index") };
+    const savedEnv = { GIT_INDEX_FILE: held };
     run(["read-tree", parent ?? "--empty"], privateEnv);
     if (existsSync(index)) copyFileSync(index, savedEnv.GIT_INDEX_FILE);
     else run(["read-tree", parent ?? "--empty"], savedEnv);
     let n = 0;
     for (const [path, bytes] of snapshot) {
       const file = join(scratch, `blob-${n++}`);
-      writeFileSync(file, bytes, { mode: 0o600 });
+      const full = join(configHome, path);
+      // A symlink is recorded as one (mode 120000, the target as the blob),
+      // as `git add` does — never as a regular file holding what it points at.
+      const link = lstatSync(full).isSymbolicLink();
+      writeFileSync(file, link ? readlinkSync(full) : bytes, { mode: 0o600 });
       const blob = run(["hash-object", "-w", "--no-filters", file]);
-      const mode = statSync(join(configHome, path)).mode & 0o111 ? "100755" : "100644";
+      const mode = link ? "120000" : statSync(full).mode & 0o111 ? "100755" : "100644";
       run(["update-index", "--add", "--cacheinfo", `${mode},${blob},${path}`], privateEnv);
     }
     const tree = run(["write-tree"], privateEnv);
@@ -303,9 +338,12 @@ function commitSnapshot(
       parent ?? "0".repeat(sha.length),
     ]);
     committed = sha;
-    run(["reset", "-q", sha, "--", ...req.paths], savedEnv);
-    renameSync(savedEnv.GIT_INDEX_FILE, index);
-    return { state: "committed", sha, detail: `committed ${req.paths.join(", ")}` };
+    const paths = [...snapshot.keys()];
+    run(["reset", "-q", sha, "--", ...paths], savedEnv);
+    renameSync(held, index);
+    // The lock is the index now: whatever holds `index.lock` next is not ours.
+    lock = null;
+    return { state: "committed", sha, detail: `committed ${paths.join(", ")}` };
   } catch (err) {
     return committed === null
       ? { state: "failed", detail: String(err) }
@@ -415,22 +453,29 @@ function processLocked(
     if (names.includes(basename(priorResult)) || existsSync(priorResult)) {
       if (!retryFailed || answeredState(priorResult) !== "failed") continue;
     }
-    let text: string;
+    let text: string | null = null;
+    let unreadable: string | null = null;
     try {
       text = readFileSync(join(dir, name), "utf8");
-    } catch {
-      continue; // mid-write or unreadable: the next pass sees it
+    } catch (err) {
+      // A request that vanished since the listing is gone; one that cannot be
+      // read (permissions, not a file) is answered "failed", not skipped
+      // forever: the operator's `qcr setup commit` retries it once fixed.
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
+      unreadable = String(err);
     }
-    const req = parseRequest(text);
+    const req = text === null ? null : parseRequest(text);
     const outcome =
-      typeof req === "string"
-        ? { state: "refused" as const, detail: req }
-        : req.id !== id
-          ? {
-              state: "refused" as const,
-              detail: `the request's id ${JSON.stringify(req.id)} is not its file's`,
-            }
-          : commitOne(req, configHome, git);
+      req === null
+        ? { state: "failed" as const, detail: `the request cannot be read: ${unreadable}` }
+        : typeof req === "string"
+          ? { state: "refused" as const, detail: req }
+          : req.id !== id
+            ? {
+                state: "refused" as const,
+                detail: `the request's id ${JSON.stringify(req.id)} is not its file's`,
+              }
+            : commitOne(req, configHome, git);
     const result: CommitResult = { id, at: clock().toISOString(), ...outcome };
     const target = join(stateHome, resultFile(id));
     mkdirSync(dirname(target), { recursive: true });

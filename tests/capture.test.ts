@@ -13,6 +13,7 @@ import {
   isHumanCapture,
   capturedFromReview,
   capturedFromReviewComment,
+  recordHumanReviewComments,
 } from "../src/capture.js";
 import { parseConfig, type Config } from "../src/config.js";
 import type { IssueCommentFull, PrRef, ReviewCommentFull, ReviewFull } from "../src/github.js";
@@ -450,7 +451,7 @@ class SweepGitHub implements ReconcileAdapter {
     if (!found) throw new Error(`no such PR ${n}`);
     return found;
   }
-  async listBotReviewComments() {
+  async listBotReviewComments(): Promise<number[]> {
     return [];
   }
   async getRequestedReviewers() {
@@ -793,6 +794,38 @@ describe("the reconcile capture sweep", () => {
     store.close();
   });
 
+  // The comments were captured, but the PR was not audited: an unchanged PR
+  // must be swept again, or the audit never runs on it until something moves.
+  // MUTATION: watermark the PR after the audit's catch again — this fails.
+  it("an audit that throws leaves no watermark, so the next pass audits the PR again", async () => {
+    const store = trackedStore();
+    const gh = new SweepGitHub();
+    gh.open = [ref(PR)];
+    gh.reviews.set(PR, [
+      {
+        id: 801,
+        user: BOT,
+        user_type: "Bot",
+        state: "APPROVED",
+        body: "LGTM",
+        commit_id: "sha4242",
+        submitted_at: null,
+      },
+    ]);
+    const broken = vi.spyOn(store, "postedReviewIds").mockImplementationOnce(() => {
+      throw new Error("database is locked");
+    });
+    const first = await reconcileOnce({ cfg, store, adapter: gh, hooks: hooks() });
+    expect(first.errors.some((e) => e.startsWith(`ungated-review-audit #${PR}`))).toBe(true);
+    expect(store.lastCommentSweep(PR)).toBeFalsy();
+    broken.mockRestore();
+
+    const second = await reconcileOnce({ cfg, store, adapter: gh, hooks: hooks() });
+    expect(second.errors.some((e) => e.includes(`ungated-review #${PR}`))).toBe(true);
+    expect(store.lastCommentSweep(PR)).toBeTruthy();
+    store.close();
+  });
+
   // ---- the exec boundary's outcome layer, wired --------------------------
   // The pure audit is proven in tests/exec-boundary.test.ts. What matters here
   // is that the sweep actually runs it: a layer nobody calls is the failure
@@ -857,6 +890,52 @@ describe("the reconcile capture sweep", () => {
         .get(),
     ).toMatchObject({ c: 0 });
     store.close();
+  });
+
+  // GitHub files every thread reply under a body-less COMMENTED review. The
+  // registry backfill imports every inline comment the bot AUTHORED, however
+  // it got there; only one the gate posted excuses the wrapper it sits in.
+  // MUTATION: drop the gated filter in StateStore.gatedCommentIds — this fails.
+  it("a bot reply known only by its author does not excuse its wrapper review", async () => {
+    const run = async (gated: boolean) => {
+      const store = trackedStore();
+      if (gated) store.registerGatedBotComment(7001, PR, "review_comment");
+      const gh = new SweepGitHub();
+      gh.open = [ref(PR)];
+      gh.listBotReviewComments = async () => [7001];
+      gh.inline.set(PR, [
+        rc({
+          id: 7001,
+          user: BOT,
+          user_type: "Bot",
+          body: "done, thanks",
+          pull_request_review_id: 905,
+          in_reply_to_id: 500,
+        }),
+      ]);
+      gh.reviews.set(PR, [
+        {
+          id: 905,
+          user: BOT,
+          user_type: "Bot",
+          state: "COMMENTED",
+          body: "",
+          commit_id: "sha4242",
+          submitted_at: null,
+        },
+      ]);
+      const report = await reconcileOnce({ cfg, store, adapter: gh, hooks: hooks() });
+      // The backfill ran first and registered the comment by its author.
+      expect(report.backfilled_comments).toBe(gated ? 0 : 1);
+      expect(store.isBotComment(7001, "review_comment")).toBe(true);
+      const ev = store.db
+        .prepare("SELECT payload FROM events WHERE kind = 'ungated_review_detected'")
+        .get() as { payload: string } | undefined;
+      store.close();
+      return ev ? (JSON.parse(ev.payload) as { reviews: Array<{ review_id: number }> }) : null;
+    };
+    expect((await run(false))?.reviews).toEqual([expect.objectContaining({ review_id: 905 })]);
+    expect(await run(true)).toBeNull();
   });
 
   it("a posting marker counts only with a key the daemon issued for this PR", async () => {
@@ -956,4 +1035,66 @@ it("rolls back a captured comment if its required audit event cannot persist", (
   } finally {
     store.close();
   }
+});
+
+describe("the human comments of a read made for the bot's roots", () => {
+  const comment = (
+    id: number,
+    user: string,
+    body: string,
+    user_type = "User",
+  ): ReviewCommentFull => ({
+    id,
+    user,
+    user_type,
+    body,
+    path: "src/a.ts",
+    line: 3,
+    original_line: 3,
+    pull_request_review_id: null,
+    in_reply_to_id: id === 1 ? null : 1,
+    created_at: "2026-10-01T10:00:00.000Z",
+  });
+
+  // MUTATION: drop the isOwnContent check from recordHumanReviewComments — the
+  // reviewer's own marked reply under the person's login is recorded as a
+  // human's, and this fails.
+  it("person mode: the person's own words are a human's, the reviewer's marked ones under the same login are not", () => {
+    const store = trackedStore();
+    const person = { auth: "user" as const, bot_login: "someone", app_slug: "" };
+    const added = recordHumanReviewComments(
+      store,
+      PR,
+      [
+        comment(1, "someone", "[blocker] t\n\n<!-- qcr:f=1:F1 -->"),
+        comment(2, "someone", "I'll fix it tomorrow."),
+        comment(3, "someone", "Answered. <!-- qcr-reply:abc -->"),
+        comment(4, "dependabot[bot]", "Bumped.", "Bot"),
+        comment(5, "carol", "   "),
+      ],
+      person,
+      "backfill",
+    );
+    expect(added).toBe(1);
+    expect(store.prComments(PR).map((c) => [c.comment_id, c.captured_via])).toEqual([
+      [2, "backfill"],
+    ]);
+    // Recording is idempotent: the same read again adds nothing.
+    expect(
+      recordHumanReviewComments(store, PR, [comment(2, "someone", "x")], person, "backfill"),
+    ).toBe(0);
+  });
+
+  it("app mode: the App's login is never a human's", () => {
+    const store = trackedStore();
+    const added = recordHumanReviewComments(
+      store,
+      PR,
+      [comment(1, BOT, "[blocker] t", "Bot"), comment(2, "carol", "Not reachable.")],
+      cfg.github,
+      "backfill",
+    );
+    expect(added).toBe(1);
+    expect(store.prComments(PR).map((c) => c.author)).toEqual(["carol"]);
+  });
 });

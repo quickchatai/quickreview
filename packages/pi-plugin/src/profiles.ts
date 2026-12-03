@@ -329,6 +329,17 @@ function namedChain(
     : profileChain(root, profile, lookup);
 }
 
+/** The named profile's chain, base first, as `{name, dir}`; a profile found
+ * nowhere (or `""`) is no chain rather than an error — the soft lookup the
+ * tuning loaders and the override loader share. */
+export function resolveNamedChainSoft(
+  root: string,
+  profile: string,
+  lookup: ProfileLookup = {},
+): Array<{ name: string; dir: string }> {
+  return namedChain(root, profile, lookup, true).map((l) => ({ name: l.name, dir: l.dir }));
+}
+
 /** The selected profile's resolved `extends` chain, base first — name and
  * directory of each layer (the setup's profile validate names what it
  * checked). Same refusals as every loader: not found, base not found,

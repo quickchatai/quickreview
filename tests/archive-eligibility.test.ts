@@ -1,4 +1,4 @@
-// Archive eligibility, docs/archiving.md §7.1: ONE function, and
+// Archive eligibility: ONE function, and
 // every clause of it, each alone. A PR is eligible only when ALL hold; each
 // row below breaks exactly one and must come back with exactly its reason.
 import { describe, expect, it } from "vitest";
@@ -90,7 +90,19 @@ function failure(h: ReturnType<typeof rig>, workOwed: 0 | 1): void {
     );
 }
 
-describe("archive eligibility — every clause of §7.1, each alone", () => {
+function hostLease(h: ReturnType<typeof rig>, kind: "takeover" | "debug"): void {
+  const g = h.store.grantHostLease({
+    pr: PR,
+    kind,
+    token: "tok",
+    commandId: `${kind}-tok`,
+    holder: "operator",
+    at: new Date(T0).toISOString(),
+  });
+  expect(g.ok).toBe(true);
+}
+
+describe("archive eligibility — every clause, each alone", () => {
   it("a PR closed 20 days ago with nothing standing is eligible, counted from its pr_closed event", () => {
     const h = rig();
     closedPr(h);
@@ -147,6 +159,19 @@ describe("archive eligibility — every clause of §7.1, each alone", () => {
       reason: "birth_in_flight",
       setup: () => {},
       outside: { birthInFlight: true },
+    },
+    {
+      clause: "an operator takeover holds the session",
+      reason: "host_lease",
+      setup: (h) => hostLease(h, "takeover"),
+    },
+    {
+      clause: "a host lease is ending (its pi not yet seen gone)",
+      reason: "host_lease",
+      setup: (h) => {
+        hostLease(h, "debug");
+        h.store.endHostLease(PR, "tok", new Date(T0).toISOString(), "released");
+      },
     },
     {
       clause: "a round is running",

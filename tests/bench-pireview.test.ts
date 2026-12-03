@@ -17,6 +17,7 @@ import {
   type PrefetchMeta,
 } from "../src/bench/aacr.js";
 import { DISABLED_REFRESH } from "../src/bench/auth.js";
+import { runCostUsd } from "../src/bench/cost.js";
 import { reviewForJudge } from "../src/bench/defects.js";
 import { run } from "../src/bench/exec.js";
 import { runArmOf, scoredOcrComments } from "../src/bench/ocr.js";
@@ -34,6 +35,7 @@ import {
   pireviewStatus,
   pireviewTarget,
   pireviewText,
+  readPireviewSummary,
   renderPireviewReport,
   reviewCasePireview,
   runPireviewReview,
@@ -806,6 +808,256 @@ describe("the credential: a refresh-disabled copy, never a refresher", () => {
   });
 });
 
+/** A scratch repo with one base and one head commit, copied into a prefetch
+ * store as `prepareTree` reads it, and the case's prefetched metadata (no PR
+ * title or body). */
+function scratchCase(tmp: string): { c: BenchCase; meta: PrefetchMeta; store: string } {
+  const src = join(tmp, "repo");
+  mkdirSync(src);
+  const git = (...a: string[]) =>
+    execFileSync(
+      "git",
+      [
+        "-C",
+        src,
+        "-c",
+        "user.email=a@b",
+        "-c",
+        "user.name=a",
+        "-c",
+        "maintenance.auto=false",
+        "-c",
+        "gc.auto=0",
+        ...a,
+      ],
+      {
+        encoding: "utf8",
+        env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
+      },
+    ).trim();
+  git("init", "-q");
+  writeFileSync(join(src, "a.py"), "x = 1\n");
+  git("add", "a.py");
+  git("commit", "-q", "-m", "base");
+  const base = git("rev-parse", "HEAD");
+  writeFileSync(join(src, "a.py"), "x = 1\ny = 2\nz = 3\n");
+  git("commit", "-q", "-am", "head");
+  const head = git("rev-parse", "HEAD");
+  const c: BenchCase = { ...CASE, base_commit: base, head_commit: head };
+  const store = join(tmp, "store");
+  mkdirSync(store);
+  execFileSync("cp", ["-r", join(src, ".git"), join(store, c.instance_id)]);
+  const meta = {
+    instance_id: c.instance_id,
+    repo: c.repo,
+    pr: 7,
+    base_commit: base,
+    head_commit: head,
+    merge_base: base,
+    base_ref: "main",
+    base_ref_source: "github-api",
+    title: null,
+    body: null,
+    depth: 2,
+    diff: { files: 1, additions: 2, deletions: 0 },
+    fetched_at: "t",
+  } as PrefetchMeta;
+  return { c, meta, store };
+}
+
+describe("a run into a run dir that holds earlier reviews", () => {
+  /** One priced pi call, as the cost reader prices a case's event stream. */
+  const PRICED_CALL =
+    JSON.stringify({
+      type: "message_end",
+      message: { role: "assistant", usage: { input: 1000, output: 100, cost: { total: 1.25 } } },
+    }) + "\n";
+  const authSrc = (tmp: string, expiresInMs: number): string => {
+    const src = join(tmp, "src");
+    mkdirSync(src, { recursive: true });
+    writeFileSync(
+      join(src, "auth.json"),
+      JSON.stringify({
+        "openai-codex": {
+          type: "oauth",
+          access: "a",
+          refresh: "R",
+          expires: Date.now() + expiresInMs,
+        },
+      }),
+    );
+    return src;
+  };
+  /** The run's options under `fp`; by default the login expires before any
+   * case could finish, so the run stops before its first review. */
+  const runOpts = (
+    tmp: string,
+    out: string,
+    fp: PireviewFingerprint,
+    over: Partial<Parameters<typeof runPireviewReview>[0]> = {},
+    expiresInMs = 60_000,
+  ): Parameters<typeof runPireviewReview>[0] => ({
+    set: SET,
+    cases: [CASE],
+    outDir: out,
+    work: join(tmp, "work"),
+    root: "/opt/quickreview/sandbox",
+    store: join(tmp, "store"),
+    authSrc: authSrc(tmp, expiresInMs),
+    agentDir: join(tmp, "agent"),
+    pireviewBin: "pi-review",
+    pireviewVersion: fp.pireview_version,
+    piVersion: fp.pi_version,
+    model: fp.model,
+    thinking: fp.thinking,
+    timeoutMin: fp.timeout_min,
+    qcrCommit: fp.qcr_commit,
+    resume: false,
+    keepTree: false,
+    readMeta: () => {
+      throw new Error("not prefetched");
+    },
+    log: () => {},
+    runImpl: async () => ({ code: 0, stdout: "", stderr: "", timedOut: false }),
+    ...over,
+  });
+  /** A case a finished review under `fp` left: summary, judge inputs, event
+   * stream and result file. Returns its case dir. */
+  const seedReviewed = (out: string, id: string, fp: PireviewFingerprint): string => {
+    const caseDir = join(out, "cases", id);
+    mkdirSync(caseDir, { recursive: true });
+    writeFileSync(
+      join(caseDir, "case-summary.json"),
+      JSON.stringify({ instance_id: id, arm: "pireview", status: "ok", fingerprint: fp }),
+    );
+    writeFileSync(join(caseDir, "review.md"), `${fp.model}\n`);
+    writeFileSync(join(caseDir, "comments.json"), "[]\n");
+    writeFileSync(join(caseDir, "pi-events.jsonl"), PRICED_CALL);
+    writeFileSync(join(caseDir, "pireview-meta.json"), "{}\n");
+    mkdirSync(join(out, "results", "all"), { recursive: true });
+    writeFileSync(join(out, "results", "all", `${id}.json`), "{}\n");
+    return caseDir;
+  };
+
+  it("a subset run under a new model drops the cases outside it that another model reviewed, so a whole-set eval cannot score them under its label", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "pireview-outside-"));
+    try {
+      const out = join(tmp, "out");
+      const fpA: PireviewFingerprint = { ...FP, model: "model-A" };
+      const fpB: PireviewFingerprint = { ...FP, model: "model-B" };
+      const OLD = "acme__widget@ddddddd"; // outside the selection, reviewed under A
+      const KEPT = "acme__widget@eeeeeee"; // outside the selection, reviewed under B
+      const oldDir = seedReviewed(out, OLD, fpA);
+      seedReviewed(out, KEPT, fpB);
+      const lines: string[] = [];
+      await runPireviewReview(runOpts(tmp, out, fpB, { log: (l) => lines.push(l) }));
+      expect(JSON.parse(readFileSync(join(out, "run.json"), "utf8")).model).toBe("model-B");
+      // Model A's review is no result of this model-B run, nor its cost…
+      expect(existsSync(join(out, "results", "all", `${OLD}.json`))).toBe(false);
+      for (const f of [
+        "case-summary.json",
+        "review.md",
+        "comments.json",
+        "pi-events.jsonl",
+        "pireview-meta.json",
+      ])
+        expect(existsSync(join(oldDir, f)), f).toBe(false);
+      expect(lines.join("\n")).toContain(`${OLD} is outside this selection`);
+      // …while model B's own stays.
+      expect(existsSync(join(out, "results", "all", `${KEPT}.json`))).toBe(true);
+      expect(existsSync(join(out, "cases", KEPT, "case-summary.json"))).toBe(true);
+      expect(existsSync(join(out, "cases", KEPT, "pi-events.jsonl"))).toBe(true);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("an auth stop leaves no dropped case's earlier event stream for the defect report to price as this run's", async () => {
+    for (const resume of [true, false]) {
+      const tmp = mkdtempSync(join(tmpdir(), "pireview-stop-cost-"));
+      try {
+        const out = join(tmp, "out");
+        const caseDir = seedReviewed(out, CASE.instance_id, { ...FP, model: "model-A" });
+        expect(runCostUsd([caseDir]).usdTotal).toBe(1.25);
+        const lines: string[] = [];
+        const code = await runPireviewReview(
+          runOpts(tmp, out, { ...FP, model: "model-B" }, { resume, log: (l) => lines.push(l) }),
+        );
+        expect(code).toBe(1);
+        expect(lines.join("\n")).toContain("STOPPED");
+        // The case never started under model B: nothing in its dir is this run's.
+        expect(existsSync(join(caseDir, "pi-events.jsonl")), `resume=${resume}`).toBe(false);
+        expect(existsSync(join(caseDir, "pireview-meta.json")), `resume=${resume}`).toBe(false);
+        expect(runCostUsd([caseDir]), `resume=${resume}`).toEqual({});
+      } finally {
+        rmSync(tmp, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("--resume with the PR-text switch reviews again a case reviewed without the PR text once prefetch has it", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "pireview-prtext-resume-"));
+    try {
+      const { c, meta, store } = scratchCase(tmp);
+      const out = join(tmp, "out");
+      const fp: PireviewFingerprint = { ...FP, pr_text: true };
+      const caseDir = join(out, "cases", c.instance_id);
+      mkdirSync(caseDir, { recursive: true });
+      writeFileSync(
+        join(caseDir, "case-summary.json"),
+        JSON.stringify({
+          instance_id: c.instance_id,
+          arm: "pireview",
+          status: "ok",
+          fingerprint: fp,
+          pr_text: false,
+        }),
+      );
+      mkdirSync(join(out, "results", "all"), { recursive: true });
+      writeFileSync(join(out, "results", "all", `${c.instance_id}.json`), "{}\n");
+      const targets: string[] = [];
+      const runImpl: typeof run = async (bin, args, o = {}) => {
+        if (bin !== "timeout") return run(bin, args, o);
+        targets.push(args.at(-1)!);
+        return { code: 0, stdout: STDOUT, stderr: "", timedOut: false };
+      };
+      const lines: string[] = [];
+      const go = (m: PrefetchMeta) =>
+        runPireviewReview(
+          runOpts(
+            tmp,
+            out,
+            fp,
+            {
+              cases: [c],
+              store,
+              resume: true,
+              prText: true,
+              readMeta: () => m,
+              log: (l) => lines.push(l),
+              runImpl,
+            },
+            5 * 86_400_000,
+          ),
+        );
+      // Prefetch still has no title or body: the review stands.
+      expect(await go(meta)).toBe(0);
+      expect(targets).toEqual([]);
+      expect(lines.join("\n")).toContain("already done — skipped (--resume)");
+      // Prefetch has them now: the case is reviewed again, with them.
+      expect(await go({ ...meta, title: "Fix the loop", body: "It skipped the last row." })).toBe(
+        0,
+      );
+      expect(targets).toHaveLength(1);
+      expect(targets[0]).toContain("Fix the loop");
+      expect(lines.join("\n")).toContain("reviewed again");
+      expect(readPireviewSummary(out, c)).toMatchObject({ status: "ok", pr_text: true });
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("a replacement attempt", () => {
   it("an unprefetched case leaves no earlier attempt's progress log, meta, diagnostics or judge inputs behind", () => {
     const tmp = mkdtempSync(join(tmpdir(), "pireview-unpref-"));
@@ -849,6 +1101,75 @@ describe("the report", () => {
       expect(md).not.toContain("ChatGPT login");
       writeFileSync(join(tmp, "run.json"), JSON.stringify({ reviewer: "pireview" }));
       expect(renderPireviewReport(SET, tmp, [CASE])).toContain("— endpoint not recorded");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("shows the saved scores only when their evaluation scored exactly the cases reported", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "pireview-report-scores-"));
+    try {
+      const all = join(tmp, "results", "all");
+      mkdirSync(all, { recursive: true });
+      const OTHER = "acme__widget@ccccccc";
+      const metrics = (ids: string[], missing: string[] = []): string =>
+        JSON.stringify({
+          ex_info: { missing_instance_ids: missing },
+          summary: {
+            evaluated_instances: ids.length,
+            generated_notes: 9,
+            matched_semantic_notes: 3,
+            expected_notes: 12,
+            semantic_match_rate: 0.333,
+            semantic_recall_rate: 0.25,
+            semantic_f1: 0.286,
+            line_match_rate: 0.5,
+            line_recall_rate: 0.4,
+          },
+          eval_res: ids.map((instance_id) => ({ instance_id, comments: [] })),
+        });
+      const file = join(all, "metrics_ocr_20261201_000000.json");
+      // The last eval scored two cases; this report is of one.
+      writeFileSync(file, metrics([CASE.instance_id, OTHER]));
+      const filtered = renderPireviewReport(SET, tmp, [CASE]);
+      expect(filtered).not.toContain("| 1 | 2/1 |");
+      expect(filtered).toContain(
+        "_Scores not shown: the saved evaluation scored 2 case(s), not the 1 selected here.",
+      );
+      // A case the eval found no result file for is still one it scored.
+      writeFileSync(file, metrics([CASE.instance_id], [OTHER]));
+      expect(renderPireviewReport(SET, tmp, [CASE])).toContain("_Scores not shown:");
+      writeFileSync(file, metrics([CASE.instance_id]));
+      const exact = renderPireviewReport(SET, tmp, [CASE]);
+      expect(exact).toContain("| 1 | 1/1 | 9 | 3/12 | 0.333 | 0.25 | 0.286 | 0.5 | 0.4 |");
+      expect(exact).not.toContain("_Scores not shown:");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("an equal-inputs run names the cases whose PR text was not there to hand over", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "pireview-report-prtext-"));
+    try {
+      const OTHER: BenchCase = { ...CASE, instance_id: "acme__widget@ccccccc" };
+      for (const [c, had] of [
+        [CASE, false],
+        [OTHER, true],
+      ] as const) {
+        const s = unprefetchedPireviewCase(tmp, c, { ...FP, pr_text: true }, "x");
+        writeFileSync(
+          join(tmp, "cases", c.instance_id, "case-summary.json"),
+          JSON.stringify({ ...s, status: "ok", error: undefined, pr_text: had }),
+        );
+      }
+      writeFileSync(join(tmp, "run.json"), JSON.stringify({ reviewer: "pireview", pr_text: true }));
+      const md = renderPireviewReport(SET, tmp, [CASE, OTHER]);
+      expect(md).toContain("PR title/description in the target");
+      expect(md).toContain(
+        "- Reviewed WITHOUT the PR title/description (none prefetched): `acme__widget@bbbbbbb`\n",
+      );
+      writeFileSync(join(tmp, "run.json"), JSON.stringify({ reviewer: "pireview" }));
+      expect(renderPireviewReport(SET, tmp, [CASE, OTHER])).not.toContain("Reviewed WITHOUT");
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
@@ -898,7 +1219,7 @@ describe("the sandbox wiring", () => {
     expect(stage).toMatch(/! test -e scripts && ! command -v gh/);
     expect(stage).toContain("PI_OFFLINE=1");
     // The same pi as every other arm: the runtime's one pin.
-    expect(docker).toContain("ARG PI_VERSION=1.5.2");
+    expect(docker).toContain("ARG PI_VERSION=1.7.0");
   });
 
   it("bench.sh, in-container.sh and arm.sh know the arm; the trees sit on /work", () => {

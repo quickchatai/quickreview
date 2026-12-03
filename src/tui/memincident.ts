@@ -18,11 +18,19 @@
 // Acts only on fresh data (the caller passes the poller's verdict): a stale
 // snapshot may describe an outage that already ended. Never throws — a broken
 // tracker must not take down the TUI poll loop.
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { CurationStatus } from "../learner/status.js";
-import { credentialPhrase, fmtDuration, type MemoryStatus } from "../memory/health.js";
-import { claimNextId, filedKeys, type TrackerPaths } from "./autofile.js";
+import {
+  MEMORY_KEYS_DOC,
+  credentialPhrase,
+  fmtDuration,
+  refusedCredentialEffects,
+  refusedCredentials,
+  type MemoryStatus,
+} from "../memory/health.js";
+import { effortTicketsRel, ticketHeaderLines } from "../trackerid.js";
+import { claimNextId, filedKeys, withFilingLock, type TrackerPaths } from "./autofile.js";
 
 export const MEMORY_INCIDENT_LINE = "Memory-incident:";
 
@@ -78,21 +86,28 @@ function fileIncidentOnce(
       opts.now.getTime() - opts.memo.failedAt < RETRY_AFTER_FAILURE_MS
     )
       return { kind: "none" };
-    if (filedKeys(paths, incident.marker).has(key)) {
-      opts.memo.filed.add(key);
-      return { kind: "already", key };
-    }
-    const ticketsDir = join(paths.root, "efforts", paths.effort, "tickets");
-    mkdirSync(ticketsDir, { recursive: true });
-    const id = claimNextId(
-      paths.root,
-      (n) => `efforts/${paths.effort}/tickets/${incident.body(n).name}`,
-    );
-    const { name, content } = incident.body(id);
-    writeFileSync(join(ticketsDir, name), content);
+    // The scan and the write are one section under the effort's filing lock
+    // (`withFilingLock`): two TUIs on one tracker never file one incident
+    // twice. Held by another filer: nothing this poll, re-checked next.
+    const outcome = withFilingLock(paths, (): IncidentFileOutcome => {
+      if (filedKeys(paths, incident.marker).has(key)) return { kind: "already", key };
+      const ticketsDir = join(paths.root, effortTicketsRel(paths.effort));
+      mkdirSync(ticketsDir, { recursive: true });
+      const id = claimNextId(
+        paths.root,
+        (n) => `${effortTicketsRel(paths.effort)}/${incident.body(n).name}`,
+      );
+      const { name, content } = incident.body(id);
+      // Publish atomically: a truncated ticket would pass the dedup scan.
+      const tmp = join(ticketsDir, `.${name}.tmp`);
+      writeFileSync(tmp, content);
+      renameSync(tmp, join(ticketsDir, name));
+      return { kind: "filed", ticketId: `FT-${id}`, file: name };
+    });
+    if (outcome === undefined) return { kind: "none" };
     opts.memo.filed.add(key);
-    delete opts.memo.failedAt;
-    return { kind: "filed", ticketId: `FT-${id}`, file: name };
+    if (outcome.kind === "filed") delete opts.memo.failedAt;
+    return outcome;
   } catch (err) {
     opts.memo.failedAt = opts.now.getTime();
     return {
@@ -125,34 +140,12 @@ export function incidentTicketBody(
     .join("; ");
   const content = `# Reviewer memory ${kind} for ${age}
 
-Id: FT-${id}
-Effort: ${paths.effort}
-Type: impl
-Status: open
-Role: —
-Category: —
-Labels: review-ops, auto-filed, memory
-Assignee: —
-Blocked-by: —
-Parent: ${paths.parent}
-Spec: —
-Branch: —
-PR: —
-Created: ${nowIso} by qcr-tui
-Updated: ${nowIso}
-Claimed: —
-Closed: —
+${ticketHeaderLines({ id, effort: paths.effort, category: "—", labels: "review-ops, auto-filed, memory", parent: paths.parent, actor: "qcr-tui", nowIso }).join("\n")}
 
 ## Question
 
 Reviewer memory (OpenViking) has been unusable since ${since} — ${age} when
-this was filed. ${
-    m.credentials.daemon?.result === "ok"
-      ? "The daemon key works: daemon memory reads and learning writes remain available. Review sessions cannot use memory until their credentials recover."
-      : m.credentials.sessions?.result === "ok"
-        ? "The daemon cannot use memory for its reads and learning writes. Review sessions still have a working memory credential."
-        : "Every round runs memory-less and nothing the reviewer learns is written until it is fixed."
-  } Auto-filed by the TUI from the
+this was filed. ${incidentCost(m)} Auto-filed by the TUI from the
 daemon's status.json \`memory\` block — not from memory, which is the thing
 that is down. Diagnose and fix the cause, then resolve with a note; the
 board banner clears on its own once memory answers again.
@@ -174,7 +167,7 @@ ${MEMORY_INCIDENT_LINE} ${since}
 
 - \`qcr status\` (the memory line) and the \`openviking\` + \`memory\` blocks of state/status.json
 - an auth failure: the reviewer key in the secrets mount must be the key the
-  server holds for user \`reviewer\` — docs/companion-memory-access.md (never
+  server holds for user \`reviewer\` — ${MEMORY_KEYS_DOC} (never
   rotate from a session)
 - down: the supervisor's \`openviking\` block (running, ready, restarts,
   last_error), its \`embedder\` block — the local English embedder the server
@@ -182,6 +175,24 @@ ${MEMORY_INCIDENT_LINE} ${since}
   and the daemon log
 `;
   return { name, content };
+}
+
+/**
+ * What the incident costs, by its cause — the daemon's own account in its
+ * wakes. A down memory costs every round its recall whatever an earlier
+ * probe said of the keys: it does not answer, or it answers and does not
+ * serve search. A refused key costs what that key is used for, in the words
+ * the wake and the desktop alert use (`refusedCredentialEffects`).
+ */
+function incidentCost(m: MemoryStatus): string {
+  if (m.state === "down")
+    return m.down_cause === "not_serving"
+      ? "It answers but has not served search: rounds are not blocked — they run memory-less — but no round recalls anything and nothing written is vectorized (findable) until it serves again."
+      : "It gives no authenticated answer: every round runs memory-less and nothing the reviewer learns is written until it answers again.";
+  const effects = refusedCredentialEffects(refusedCredentials(m.credentials));
+  return effects.length > 0
+    ? `A key is refused: ${effects.join("; and ")}, until it is fixed.`
+    : "The status block names no refused credential, so what is lost is unknown.";
 }
 
 /** The `serving` block as one phrase — unknown when unmeasured, never "yes". */
@@ -262,9 +273,14 @@ export function maybeFileMemoryIncident(
 export const CURATION_INCIDENT_LINE = "Curation-incident:";
 
 /** The dedup key: the oldest unresolved failure's state and day. */
+/** The one spelling of a curation incident's dedup value: the lookup key and
+ * the ticket's persisted marker line both come from it. */
+function curationMarkerValue(i: { state: string; day: string }): string {
+  return `${i.state} ${i.day}`;
+}
+
 export function curationIncidentKey(c: CurationStatus | null | undefined): string | undefined {
-  const i = c?.incident;
-  return i ? `${i.state} ${i.day}` : undefined;
+  return c?.incident ? curationMarkerValue(c.incident) : undefined;
 }
 
 export function curationTicketBody(
@@ -286,23 +302,7 @@ export function curationTicketBody(
     .join("; ");
   const content = `# EOD curation ${missing ? `missing since ${i.day}` : `lessons not persisted (${i.day})`}
 
-Id: FT-${id}
-Effort: ${paths.effort}
-Type: impl
-Status: open
-Role: —
-Category: —
-Labels: review-ops, auto-filed, memory, learner
-Assignee: —
-Blocked-by: —
-Parent: ${paths.parent}
-Spec: —
-Branch: —
-PR: —
-Created: ${nowIso} by qcr-tui
-Updated: ${nowIso}
-Claimed: —
-Closed: —
+${ticketHeaderLines({ id, effort: paths.effort, category: "—", labels: "review-ops, auto-filed, memory, learner", parent: paths.parent, actor: "qcr-tui", nowIso }).join("\n")}
 
 ## Question
 
@@ -314,7 +314,7 @@ not land, make it good (curate the packet and write the receipt, or get the
 lessons written), then resolve with a note; the board banner clears on its
 own once nothing is unresolved.
 
-${CURATION_INCIDENT_LINE} ${i.state} ${i.day}
+${CURATION_INCIDENT_LINE} ${curationMarkerValue(i)}
 
 ## What status.json said
 

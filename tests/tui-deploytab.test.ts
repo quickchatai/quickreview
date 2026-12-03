@@ -16,8 +16,11 @@ import {
   RealDeployFetcher,
   UPDATE_STATUS_ARGV,
   configFingerprintArgv,
+  containerStatusArgv,
+  deployHost,
   deployKeys,
   deployLines,
+  parseContainerStatus,
   diffStatArgv,
   installDeployHooks,
   logArgv,
@@ -34,9 +37,16 @@ import {
 } from "../src/tui/deploytab.js";
 import { stripAnsi } from "../src/tui/paint.js";
 import { layoutProbeArgv, resetLayoutCache } from "../src/tui/layout.js";
-import { MemoryDeployCeremonyStore } from "../src/tui/deploy-ceremony.js";
+import {
+  MemoryDeployCeremonyStore,
+  ceremonyJournalPath,
+  deployTargetId,
+  type DeployCeremonyStore,
+} from "../src/tui/deploy-ceremony.js";
+import type { DrainCommandOutcome } from "../src/tui/deploy-drain.js";
 import { configDrift, configDriftText, parseConfigFingerprint } from "../src/tui/confighome.js";
 import type { RemoteResult } from "../src/tui/remote.js";
+import { CompanionSidebar } from "../src/tui/sidebar.js";
 import { HEAVY_TIMEOUT_MS } from "./helpers/suite-timeouts.js";
 
 const ok = (stdout: string): RemoteResult => ({ ok: true, stdout, stderr: "", code: 0 });
@@ -126,6 +136,29 @@ describe("deploy tab argv + parsing", () => {
     expect(parseUpdateStatus('{"layout":"legacy","daemon":null,"last_run":null}')).toEqual({
       layout: "legacy",
     });
+    // the updater's own spelling (deploy/qcr-update.sh `TS`, compact ISO
+    // basic) reaches the tab as the extended form every comparison reads;
+    // a time that is neither is no time
+    // MUTATION: keep `l.at` as written — this fails.
+    const compact = JSON.parse(RELEASE_REPORT);
+    compact.last_run.at = "20260814T120000Z";
+    expect(parseUpdateStatus(JSON.stringify(compact))?.at).toBe("2026-08-14T12:00:00Z");
+    compact.last_run.at = "yesterday";
+    expect(parseUpdateStatus(JSON.stringify(compact))).toEqual({
+      layout: "release",
+      revision: "aaa1111",
+      version: "1.0.0",
+    });
+    // when the shipped config was staged: the instant re-tunes compare against,
+    // in the same spelling; a run that names none, or an unreadable one, has none
+    // MUTATION: drop the `config_at` read in parseUpdateStatus — this fails.
+    const staged = JSON.parse(RELEASE_REPORT);
+    staged.last_run.config_at = "20260814T115500Z";
+    expect(parseUpdateStatus(JSON.stringify(staged))?.configAt).toBe("2026-08-14T11:55:00Z");
+    staged.last_run.config_at = null;
+    expect(parseUpdateStatus(JSON.stringify(staged))).not.toHaveProperty("configAt");
+    staged.last_run.config_at = "soon";
+    expect(parseUpdateStatus(JSON.stringify(staged))).not.toHaveProperty("configAt");
     expect(parseUpdateStatus("not json")).toBeUndefined();
     expect(parseUpdateStatus('{"layout":"weird"}')).toBeUndefined();
     expect(parseUpdateStatus("[]")).toBeUndefined();
@@ -214,7 +247,7 @@ describe("deploy tab argv + parsing", () => {
 });
 
 describe("RealDeployFetcher", () => {
-  const PLAN_121 = planArgv("1.2.1").join(" ");
+  const PLAN_121 = planArgv("1.2.1", TUI_DEFAULTS.ssh_host).join(" ");
   function fetcherWith(
     report: RemoteResult,
     local: Record<string, RemoteResult>,
@@ -286,11 +319,13 @@ describe("RealDeployFetcher", () => {
     const { f, localCalls } = fetcherWith(ok(RELEASE_REPORT), {
       [HEAD_ARGV.join(" ")]: ok("bbb2222\n"),
       [DIRTY_ARGV.join(" ")]: ok(""),
-      [planArgv("9.9.9").join(" ")]: ok("plan 9.9.9\n"),
+      [planArgv("9.9.9", TUI_DEFAULTS.ssh_host).join(" ")]: ok("plan 9.9.9\n"),
     });
     const st = await f.load("9.9.9");
     expect(st.version).toBe("9.9.9");
-    expect(localCalls.some((c) => c.join(" ") === planArgv("9.9.9").join(" "))).toBe(true);
+    expect(
+      localCalls.some((c) => c.join(" ") === planArgv("9.9.9", TUI_DEFAULTS.ssh_host).join(" ")),
+    ).toBe(true);
     // its tag is not in the checkout: the commits are unknown, not zero
     expect(st.versionRev).toBeUndefined();
     expect(st.commits).toBeUndefined();
@@ -566,6 +601,30 @@ describe("deployLines", () => {
     expect(corrupt).not.toContain("nothing to deploy");
   });
 
+  it("an empty forward range is 'nothing to ship' only when the trees match — a release behind the VM is a rollback", () => {
+    // `git log deployed..chosen` is empty both when the chosen release IS the
+    // deployed tree and when it is an older one: the diff decides. MUTATION:
+    // push "nothing to ship" whenever commits is empty — the first two fail.
+    const base = {
+      deployed: { sha: "ccc3333", version: "1.3.0" },
+      version: "1.2.0",
+      versionRev: "aaa1111",
+      layout: "release" as const,
+      commits: [] as string[],
+    };
+    const text = (over: Partial<DeployState>) =>
+      stripAnsi(deployLines(emptyState({ ...base, ...over }), 160).join("\n"));
+    const rollback = text({ diffstat: [" 3 files changed, 10 insertions(+), 2 deletions(-)"] });
+    expect(rollback).not.toContain("nothing to ship");
+    expect(rollback).toContain("1.2.0 is behind the deployed revision");
+    expect(rollback).toContain("rolls the VM back");
+    expect(rollback).toContain("DIFFSTAT");
+    const unread = text({ diffstat: undefined });
+    expect(unread).not.toContain("nothing to ship");
+    expect(unread).toContain("whether the tree differs is unknown");
+    expect(text({ diffstat: [] })).toContain("nothing to ship");
+  });
+
   it("flags a deployed sha unknown to local git instead of pretending 0 pending", () => {
     const text = stripAnsi(
       deployLines(
@@ -617,6 +676,106 @@ function quietDrain(rounds = 0): DeployDrainSender {
         : { ok: true, draining: false, dropped_deliveries: 0 },
   };
 }
+
+describe("the deploy tab stamps its load", () => {
+  it("records when the load that set `loaded` fetched its facts", async () => {
+    const streams = fakeStreams();
+    const app = new App(TUI_DEFAULTS, async () => ok(""), streams.out, streams.input);
+    const st = installDeployHooks(
+      app,
+      { load: async () => ({ dirty: [], plan: [], head: "abc1234" }) },
+      () => 4242,
+      quietDrain(),
+    );
+    const run = app.run();
+    expect(st.loadedAt).toBeUndefined();
+    streams.type("5");
+    await settle();
+    expect(st.loaded).toBe(true);
+    expect(st.loadedAt).toBe(4242);
+    app.quit();
+    await run;
+  });
+});
+
+describe("nothing external before the first frame", () => {
+  const loadedTarget = {
+    dirty: [],
+    plan: [],
+    head: "abc1234",
+    layout: "release" as const,
+    version: "1.2.3",
+  };
+
+  // MUTATION: run the saved ceremony's restore inline in installDeployHooks
+  // again (src/tui/deploytab.ts) — the drain command, the durable-deploy
+  // attach, the target load and the restore notices all happen at install,
+  // before the TUI owns the screen, and this fails.
+  it("a saved deploy ceremony is restored only after the first frame", async () => {
+    for (const phase of [
+      "engaging-drain",
+      "abort-requested",
+      "syncing",
+      "lifting-after-abort",
+    ] as const) {
+      const store = new MemoryDeployCeremonyStore();
+      store.write({
+        version: 1,
+        phase,
+        target_version: "1.2.3",
+        deploy_run_id: "deploy-run-1234",
+        updated_at: "2026-08-28T12:00:01Z",
+      });
+      const events: string[] = [];
+      const streams = fakeStreams();
+      const write = streams.out.write as (s: string) => boolean;
+      streams.out.write = (text: string) => {
+        events.push(text.includes("\x1b[?1049h") ? "alt-screen" : "write");
+        return write(text);
+      };
+      const app = new App(TUI_DEFAULTS, async () => ok(""), streams.out, streams.input);
+      app.hooks.deployRun = () => (events.push("attach"), { kill: () => {} });
+      const drain: DeployDrainSender = {
+        set: (on) => (events.push(`drain ${on ? "on" : "off"}`), new Promise(() => {})),
+      };
+      installDeployHooks(
+        app,
+        { load: async () => (events.push("load"), loadedTarget) },
+        () => 2000,
+        drain,
+        store,
+      );
+      expect(events, `${phase}: work before the TUI owns the screen`).toEqual([]);
+      const run = app.run();
+      await settle();
+      const firstFrame = events.indexOf("write");
+      const firstEffect = events.findIndex((e) => /^(attach|drain|load)/.test(e));
+      expect(events[0], phase).toBe("alt-screen");
+      expect(firstEffect, `${phase}: the restore never ran`).toBeGreaterThan(-1);
+      expect(firstFrame, phase).toBeGreaterThan(-1);
+      expect(firstFrame, `${phase}: ${events.join(", ")}`).toBeLessThan(firstEffect);
+      app.quit();
+      await run;
+    }
+  });
+
+  // MUTATION: call `load()` straight from the tab's screen() again
+  // (src/tui/deploytab.ts) — a TUI resumed on the deploy tab paints it as
+  // its first frame, and the paint starts ssh and git before that frame is
+  // written; this fails.
+  it("painting the deploy tab starts its load after the paint, never inside it", async () => {
+    const streams = fakeStreams();
+    const app = new App(TUI_DEFAULTS, async () => ok(""), streams.out, streams.input);
+    let loads = 0;
+    const st = installDeployHooks(app, { load: async () => (loads++, loadedTarget) });
+    app.hooks.tabs.deploy!.screen(app, 100, 24);
+    app.hooks.tabs.deploy!.screen(app, 100, 24);
+    expect(loads).toBe(0);
+    await settle();
+    expect(loads).toBe(1);
+    expect(st.loaded).toBe(true);
+  });
+});
 
 describe("deploy tab drain orchestration", () => {
   it(
@@ -691,6 +850,7 @@ describe("deploy tab drain orchestration", () => {
       publishStatus(app, 0, false);
       expect(st.deployPhase).toBe("done");
       expect(app.view.noticeLine).toContain("drain lifted");
+      expect(app.view.noticeLine).not.toMatch(/reconcile is recovering dropped deliveries/);
       expect(drainCalls).toEqual([true]); // the healthy daemon boot owns the lift
       app.quit();
       await run;
@@ -1084,6 +1244,12 @@ describe("deploy tab drain orchestration", () => {
     expect(deploys).toBe(0);
     expect(st.deployPhase).toBe("aborted");
     expect(app.view.noticeLine).toContain("review work resumed");
+    // The reconcile poll answers no reply and applies no [feedback] that
+    // arrived in the drain. MUTATION: say reconcile recovers them all — this fails.
+    const lifted = st.run!.lines.find((l) => l.startsWith("✓ drain lifted"));
+    expect(lifted).toContain("3 webhook delivery(ies) were dropped");
+    expect(lifted).toMatch(/redeliver/);
+    expect(lifted).not.toMatch(/will be recovered by reconcile/);
     app.quit();
     await run;
   });
@@ -1214,7 +1380,9 @@ describe("deploy tab drain orchestration", () => {
     await settle();
     expect(st.deployPhase).toBe("deploy-failed");
     expect(calls).toEqual([true]);
-    expect(stripAnsi(streams.written())).toContain("drain remains ON");
+    // The tab leaves the drain alone; it does not claim the drain is still on
+    // (a release that got as far as the new boot may have had it lifted).
+    expect(st.run?.lines.join("\n")).toContain("does not lift the drain");
     expect(store.read()?.phase).toBe("deploy-failed");
     streams.type("x");
     expect(store.read()).toBeUndefined();
@@ -1370,6 +1538,52 @@ describe("deploy tab keys", () => {
     await run;
   });
 
+  // The armed line says "any other key cancels": a key the companion column
+  // takes is another key, so the second D must not be inside the window.
+  it("D then handing the keyboard to the companion disarms — the next D only arms", async () => {
+    const streams = fakeStreams();
+    const app = new App(TUI_DEFAULTS, async () => ok(""), streams.out, streams.input);
+    let deploys = 0;
+    app.hooks.deployRun = (_a, _id, _v, _onData, onExit) => {
+      deploys++;
+      onExit(0);
+      return { kill: () => {} };
+    };
+    const st = installDeployHooks(
+      app,
+      {
+        load: async () => ({
+          dirty: [],
+          plan: [],
+          head: "abc1234",
+          layout: "release" as const,
+          version: "1.2.3",
+        }),
+      },
+      () => 1000,
+      quietDrain(),
+    );
+    app.sidebar = new CompanionSidebar({ container_name: "c", session: "s" }, async () => ok(""), {
+      available: () => true,
+    });
+    const run = app.run();
+    streams.type("5");
+    await new Promise((r) => setTimeout(r, 0));
+    streams.type("D");
+    expect(st.armedAt).toBe(1000);
+    streams.type("/");
+    expect(app.sidebar.focused).toBe(true);
+    expect(st.armedAt).toBeUndefined();
+    streams.type("\x11"); // Ctrl-q: back on the tab
+    streams.type("D");
+    await settle();
+    expect(deploys).toBe(0);
+    expect(st.armedAt).toBe(1000); // armed afresh, not confirmed
+    app.sidebar.stop();
+    app.quit();
+    await run;
+  });
+
   it("D D runs the deploy hook; D then any other key disarms", async () => {
     const streams = fakeStreams();
     const app = new App(TUI_DEFAULTS, async () => ok(""), streams.out, streams.input);
@@ -1452,7 +1666,7 @@ describe("deploy tab keys", () => {
     await new Promise((r) => setTimeout(r, 0)); // render → buttonZone measured
     expect(st.buttonZone).toBeDefined();
     const { x1, y1 } = st.buttonZone!;
-    const click = (x: number, y: number) => streams.type(`\x1b[<0;${x};${y}M`);
+    const click = (x: number, y: number) => streams.type(`\x1b[<0;${x};${y}M\x1b[<0;${x};${y}m`);
 
     click(x1, y1); // arms
     expect(st.armedAt).toBe(1000);
@@ -1583,7 +1797,7 @@ describe("power button (stop/start the VM app)", () => {
       "--filter",
       "name=quickreview-sandbox",
       "--format",
-      "{{.Status}}",
+      "{{.Names}} {{.Status}}",
     ]);
     expect(powerCommand(TUI_DEFAULTS, "stop")).toBe("sudo docker stop quickreview-sandbox");
     expect(powerCommand(TUI_DEFAULTS, "start")).toBe("sudo docker start quickreview-sandbox");
@@ -1651,7 +1865,7 @@ describe("power button (stop/start the VM app)", () => {
     const run = app.run();
     streams.type("5");
     await new Promise((r) => setTimeout(r, 0));
-    const click = (x: number, y: number) => streams.type(`\x1b[<0;${x};${y}M`);
+    const click = (x: number, y: number) => streams.type(`\x1b[<0;${x};${y}M\x1b[<0;${x};${y}m`);
 
     expect(st.powerZone).toBeDefined();
     click(st.powerZone!.x1, st.powerZone!.y1); // arms stop
@@ -1866,4 +2080,575 @@ it("sanitizes a live partial deployment progress line", async () => {
   const text = renderDeployTab(st, true, 100, 24).lines.join("\n");
   expect(text).not.toContain("\r");
   expect(text).not.toContain("\x1b[2J");
+});
+
+describe("the deploy ceremony — what it may claim, and whose daemon it drives", () => {
+  const releaseLoad = (over: Record<string, unknown> = {}) => ({
+    load: async () => ({
+      dirty: [],
+      plan: [],
+      head: "abc1234",
+      layout: "release" as const,
+      version: "1.2.3",
+      ...over,
+    }),
+  });
+  const heldDrain = (calls: boolean[]): DeployDrainSender => ({
+    set: async (on) => (
+      calls.push(on),
+      on
+        ? { ok: true, draining: true, running_rounds: 2, hold: true }
+        : { ok: true, draining: false, dropped_deliveries: 0 }
+    ),
+  });
+  function newApp() {
+    const streams = fakeStreams();
+    const app = new App(TUI_DEFAULTS, async () => ok(""), streams.out, streams.input);
+    return { streams, app };
+  }
+
+  it("a failed release never claims the drain is still on — the daemon's next fresh status says which", async () => {
+    // deploy.sh fails in its post-deploy checks AFTER qcr-update recreated the
+    // daemon, whose first healthy reconcile lifts the drain. MUTATION: put
+    // "drain remains ON" back on a non-zero exit — the first expectation fails.
+    const { streams, app } = newApp();
+    app.hooks.deployRun = (_a, _id, _v, data, exit) => {
+      data("--- memory sidecar ready\nCHECK FAILED: memory sidecar ready\n");
+      exit(1);
+      return { kill: () => {} };
+    };
+    const st = installDeployHooks(app, releaseLoad(), () => 1000, quietDrain(0));
+    const run = app.run();
+    streams.type("5");
+    await settle();
+    streams.type("D");
+    streams.type("D");
+    await settle();
+    publishStatus(app, 0);
+    await settle();
+    expect(st.deployPhase).toBe("deploy-failed");
+    const said = () => (st.run?.lines ?? []).join("\n");
+    expect(said()).not.toMatch(/drain remains on/i);
+    expect(app.view.noticeLine).not.toMatch(/drain remains on/i);
+    expect(said()).toContain("does not lift the drain");
+    publishStatus(app, 0, false); // the new boot's reconcile lifted it
+    expect(said()).toContain("drain OFF");
+    expect(said()).toContain("review work has resumed");
+    publishStatus(app, 0, true);
+    expect(said()).toContain("drain ON");
+    app.quit();
+    await run;
+  });
+
+  it("aborting a deploy that rode the operator's HOLD leaves the HOLD on", async () => {
+    // A HOLD stands until `qcr drain off`; the deploy's own drain-on merges
+    // into it, so the deploy's abort must not be the drain off. MUTATION: drop
+    // the hold check in liftDrainAfterAbort — calls become [true, false].
+    for (const when of ["engaging", "waiting", "status"] as const) {
+      const calls: boolean[] = [];
+      let answer!: (v: DrainCommandOutcome) => void;
+      const drain: DeployDrainSender = {
+        set: (on) => {
+          calls.push(on);
+          if (on && when === "engaging") return new Promise((r) => (answer = r));
+          if (!on) return Promise.resolve({ ok: true, draining: false, dropped_deliveries: 0 });
+          // "status": the receipt names no hold; the status file does.
+          return Promise.resolve({
+            ok: true,
+            draining: true,
+            running_rounds: 2,
+            ...(when === "status" ? {} : { hold: true }),
+          });
+        },
+      };
+      const store = new MemoryDeployCeremonyStore();
+      const { streams, app } = newApp();
+      const st = installDeployHooks(app, releaseLoad(), () => 1000, drain, store);
+      const run = app.run();
+      streams.type("5");
+      await settle();
+      streams.type("D");
+      streams.type("D");
+      await settle();
+      if (when === "engaging") {
+        streams.type("x");
+        answer({ ok: true, draining: true, running_rounds: 2, hold: true });
+      } else {
+        if (when === "status") {
+          app.view.snapshot = { ...freshStatus(2), draining_hold: true };
+          app.view.health = { kind: "ok", heartbeatAgeS: 0 };
+          app.hooks.onPoll?.(app);
+        } else publishStatus(app, 2);
+        streams.type("x");
+      }
+      await settle();
+      expect(calls, when).toEqual([true]);
+      expect(st.deployPhase, when).toBe("aborted");
+      expect(st.run?.lines.join("\n"), when).toContain("HOLD");
+      expect(store.read(), when).toBeUndefined();
+      expect(stripAnsi(streams.written()), when).toContain("HOLD STAYS ON");
+      app.quit();
+      await run;
+    }
+  });
+
+  it("a release that rode the operator's HOLD does not wait for an auto-lift no boot will do", async () => {
+    // MUTATION: drop the held branch on exit 0 — the phase stays awaiting-lift
+    // and the log can never be closed.
+    const calls: boolean[] = [];
+    const store = new MemoryDeployCeremonyStore();
+    const { streams, app } = newApp();
+    app.hooks.deployRun = (_a, _id, _v, _d, exit) => (exit(0), { kill: () => {} });
+    const st = installDeployHooks(app, releaseLoad(), () => 1000, heldDrain(calls), store);
+    const run = app.run();
+    streams.type("5");
+    await settle();
+    streams.type("D");
+    streams.type("D");
+    await settle();
+    publishStatus(app, 0);
+    await settle();
+    expect(st.deployPhase).toBe("done");
+    expect(store.read()).toBeUndefined();
+    expect(st.run?.lines.join("\n")).toContain("qcr drain off");
+    expect(deployKeys(st).bar.map((b) => b.label)).toEqual(["x close log"]);
+    expect(stripAnsi(streams.written())).toContain("HOLD STAYS ON");
+    expect(calls).toEqual([true]);
+    app.quit();
+    await run;
+  });
+
+  it("a first release on an empty VM runs without asking the absent daemon for a drain", async () => {
+    // Layout none is a VM with no daemon container: nothing answers the
+    // command channel, and qcr-update needs no drain on a fresh install.
+    // MUTATION: drop the layout-none branch in startDrain — the drain is
+    // asked for and nothing ships.
+    const calls: boolean[] = [];
+    const shipped: string[] = [];
+    let finish!: (code: number | null) => void;
+    const store = new MemoryDeployCeremonyStore();
+    const { streams, app } = newApp();
+    app.hooks.deployRun = (_a, _id, version, _d, exit) => {
+      shipped.push(version);
+      finish = exit;
+      return { kill: () => {} };
+    };
+    const st = installDeployHooks(
+      app,
+      releaseLoad({ layout: "none" as const, deployed: "absent" as const }),
+      () => 1000,
+      { set: async (on) => (calls.push(on), { ok: false, reason: "no result before timeout" }) },
+      store,
+    );
+    const run = app.run();
+    streams.type("5");
+    await settle();
+    streams.type("D");
+    streams.type("D");
+    await settle();
+    expect(calls).toEqual([]);
+    expect(shipped).toEqual(["1.2.3"]);
+    expect(store.read()?.phase).toBe("syncing");
+    expect(store.read()?.drainless).toBe(true);
+    finish(0);
+    expect(st.deployPhase).toBe("done");
+    expect(store.read()).toBeUndefined();
+    expect(stripAnsi(streams.written())).toContain("FIRST RELEASE OK");
+    app.quit();
+    await run;
+  });
+
+  it("a saved ceremony for another deploy target is never replayed here", async () => {
+    // Two installs share one checkout. MUTATION: drop the target check in the
+    // restore — the other install's pending drain-on is sent to this daemon.
+    const store = new MemoryDeployCeremonyStore();
+    store.write({
+      version: 1,
+      phase: "engaging-drain",
+      target: "ssh:other-vm/quickreview-sandbox",
+      target_version: "1.2.3",
+      deploy_run_id: "other-run-0001",
+      updated_at: "2026-08-28T12:00:01Z",
+    });
+    const calls: boolean[] = [];
+    const { streams, app } = newApp();
+    let deploys = 0;
+    app.hooks.deployRun = () => (deploys++, { kill: () => {} });
+    const st = installDeployHooks(app, releaseLoad(), () => 1000, heldDrain(calls), store);
+    const run = app.run();
+    streams.type("5");
+    await settle();
+    publishStatus(app, 0);
+    await settle();
+    expect(calls).toEqual([]);
+    expect(deploys).toBe(0);
+    expect(st.run).toBeUndefined();
+    expect(store.read()?.target).toBe("ssh:other-vm/quickreview-sandbox"); // left alone
+    app.quit();
+    await run;
+  });
+
+  it("each deploy target journals to its own file, and stamps its ceremonies with itself", async () => {
+    const a = deployTargetId({ ...TUI_DEFAULTS, ssh_host: "vm-a" });
+    const b = deployTargetId({ ...TUI_DEFAULTS, ssh_host: "vm-b" });
+    expect(a).not.toBe(b);
+    expect(deployTargetId({ ...TUI_DEFAULTS, target: "local", ssh_host: "x" })).toBe(
+      deployTargetId({ ...TUI_DEFAULTS, target: "local", ssh_host: "y" }),
+    );
+    expect(ceremonyJournalPath("/s/state", a)).not.toBe(ceremonyJournalPath("/s/state", b));
+    expect(ceremonyJournalPath("/s/state", a)).toBe(ceremonyJournalPath("/s/state", a));
+    expect(dirname(ceremonyJournalPath("/s/state", a))).toBe("/s/state");
+    const store = new MemoryDeployCeremonyStore();
+    const { streams, app } = newApp();
+    installDeployHooks(app, releaseLoad(), () => 1000, quietDrain(2), store);
+    const run = app.run();
+    streams.type("5");
+    await settle();
+    streams.type("D");
+    streams.type("D");
+    await settle();
+    expect(store.read()?.target).toBe(deployTargetId(TUI_DEFAULTS));
+    app.quit();
+    await run;
+  });
+
+  it("two TUIs following one waiting ceremony start one release between them and never rewind each other", async () => {
+    // Both restore the same waiting ceremony and both reach zero rounds.
+    // MUTATION: mint the run id at the launch instead of at the ceremony's
+    // start — two detached releases start.
+    const store = new MemoryDeployCeremonyStore();
+    const started: string[] = [];
+    const runner = (_a: App, id: string) => (started.push(id), { kill: () => {} });
+    const A = newApp();
+    A.app.hooks.deployRun = runner;
+    installDeployHooks(A.app, releaseLoad(), () => 1000, quietDrain(2), store);
+    const runA = A.app.run();
+    A.streams.type("5");
+    await settle();
+    A.streams.type("D");
+    A.streams.type("D");
+    await settle();
+    expect(store.read()?.phase).toBe("waiting-rounds");
+    const B = newApp();
+    B.app.hooks.deployRun = runner;
+    const stB = installDeployHooks(B.app, releaseLoad(), () => 2000, quietDrain(2), store);
+    const runB = B.app.run();
+    B.streams.type("5");
+    await settle();
+    expect(stB.deployPhase).toBe("waiting-rounds");
+    publishStatus(A.app, 2);
+    publishStatus(A.app, 0);
+    await settle();
+    expect(store.read()?.phase).toBe("syncing");
+    publishStatus(B.app, 2); // B's view lags behind A's
+    await settle();
+    expect(store.read()?.phase).toBe("syncing");
+    publishStatus(B.app, 0);
+    await settle();
+    expect(new Set(started).size).toBe(1);
+    expect(stB.deployPhase).toBe("syncing");
+    A.app.quit();
+    B.app.quit();
+    await Promise.all([runA, runB]);
+  });
+
+  it("reopening a failed release shows its saved output and its real exit status", async () => {
+    // MUTATION: restore deploy-failed with a fixed `code: 1` and no saved
+    // lines — both expectations on the second TUI fail.
+    const store = new MemoryDeployCeremonyStore();
+    const first = newApp();
+    first.app.hooks.deployRun = (_a, _id, _v, data, exit) => {
+      data("step pull\nERROR: could not pull ghcr.io/quickchatai/quickreview@sha256:abc\n");
+      exit(2);
+      return { kill: () => {} };
+    };
+    installDeployHooks(first.app, releaseLoad(), () => 1000, quietDrain(0), store);
+    const firstRun = first.app.run();
+    first.streams.type("5");
+    await settle();
+    first.streams.type("D");
+    first.streams.type("D");
+    await settle();
+    publishStatus(first.app, 0);
+    await settle();
+    expect(store.read()?.phase).toBe("deploy-failed");
+    first.app.quit();
+    await firstRun;
+
+    const second = newApp();
+    const restored = installDeployHooks(
+      second.app,
+      releaseLoad(),
+      () => 2000,
+      quietDrain(0),
+      store,
+    );
+    const secondRun = second.app.run();
+    second.streams.type("5");
+    await settle();
+    expect(restored.deployPhase).toBe("deploy-failed");
+    expect(restored.run?.code).toBe(2);
+    expect(restored.run?.lines.join("\n")).toContain("could not pull");
+    expect(stripAnsi(second.streams.written())).toContain("DEPLOY FAILED (exit 2)");
+    second.app.quit();
+    await secondRun;
+  });
+
+  it("restoring a saved ceremony starts nothing external before the first frame", async () => {
+    // The journal read, the drain command, the detached run's attach and the
+    // target reload all wait for the first frame. MUTATION: run the restore
+    // inside installDeployHooks again — the calls before run() are not empty.
+    for (const phase of [
+      "engaging-drain",
+      "abort-requested",
+      "waiting-rounds",
+      "syncing",
+      "lifting-after-abort",
+      "awaiting-lift",
+    ] as const) {
+      const inner = new MemoryDeployCeremonyStore();
+      inner.write({
+        version: 1,
+        phase,
+        target_version: "1.2.3",
+        deploy_run_id: "deploy-run-5678",
+        pre_deploy_snapshot_at: "2026-08-28T12:00:00Z",
+        updated_at: "2026-08-28T12:00:01Z",
+      });
+      const calls: string[] = [];
+      const store: DeployCeremonyStore = {
+        read: () => (calls.push("journal"), inner.read()),
+        write: (r) => inner.write(r),
+        clear: () => inner.clear(),
+      };
+      const { app } = newApp();
+      app.hooks.deployRun = () => (calls.push("deployRun"), { kill: () => {} });
+      installDeployHooks(
+        app,
+        { load: async () => (calls.push("load"), releaseLoad().load()) },
+        () => 1000,
+        {
+          set: async (on) => (
+            calls.push(`drain ${on}`),
+            on
+              ? { ok: true, draining: true, running_rounds: 0 }
+              : { ok: true, draining: false, dropped_deliveries: 0 }
+          ),
+        },
+        store,
+      );
+      expect(calls, phase).toEqual([]);
+      const run = app.run(); // paints the first frame, synchronously
+      await settle();
+      expect(calls.length, phase).toBeGreaterThan(0); // the restore ran behind it
+      app.quit();
+      await run;
+    }
+  });
+});
+
+// ---- what a deploy may act on ---------------------------------------------------
+
+describe("the VM a release ships to is the one the tab reads and drains", () => {
+  // MUTATION: drop the QC_VM_HOST prefix from planArgv — this fails.
+  it("names the tab's own VM to deploy.sh, and has none on the local route", () => {
+    expect(planArgv("1.2.3", "vm-a")).toEqual([
+      "env",
+      "QC_VM_HOST=vm-a",
+      "bash",
+      "scripts/deploy.sh",
+      "--dry-run",
+      "release",
+      "1.2.3",
+    ]);
+    expect(deployHost(TUI_DEFAULTS)).toBe("my-vm");
+    expect(deployHost({ ...TUI_DEFAULTS, target: "local" })).toBeUndefined();
+    expect(deployHost({ ...TUI_DEFAULTS, ssh_host: "" })).toBeUndefined();
+    expect(deployHost({ ...TUI_DEFAULTS, ssh_host: "-oProxyCommand=sh" })).toBeUndefined();
+  });
+
+  it("the real fetcher's plan is deploy.sh's plan for that VM", async () => {
+    const localCalls: string[] = [];
+    const f = new RealDeployFetcher(
+      { ...TUI_DEFAULTS, ssh_host: "vm-shown" },
+      async (_h, argv) =>
+        argv.join(" ") === UPDATE_STATUS_ARGV.join(" ") ? ok(RELEASE_REPORT) : ok(""),
+      async (argv) => (localCalls.push(argv.join(" ")), ok("")),
+    );
+    await f.load("1.2.3");
+    expect(localCalls).toContain(planArgv("1.2.3", "vm-shown").join(" "));
+  });
+
+  // MUTATION: drop the deployHost check from deployRefusal — this fails.
+  it("D D on the local route engages no drain: deploy.sh would ship to another machine", async () => {
+    const streams = fakeStreams();
+    const app = new App(
+      { ...TUI_DEFAULTS, target: "local" },
+      async () => ok(""),
+      streams.out,
+      streams.input,
+    );
+    const drained: boolean[] = [];
+    installDeployHooks(
+      app,
+      {
+        load: async () => ({
+          dirty: [],
+          plan: [],
+          head: "abc1234",
+          layout: "release" as const,
+          version: "1.2.3",
+        }),
+      },
+      () => 1000,
+      { set: async (on) => (drained.push(on), { ok: true, draining: on, running_rounds: 0 }) },
+    );
+    const run = app.run();
+    streams.type("5");
+    await settle();
+    streams.type("D");
+    streams.type("D");
+    await settle();
+    expect(drained).toEqual([]);
+    expect(app.view.noticeLine).toContain("ssh");
+    app.quit();
+    await run;
+  });
+});
+
+describe("a refused deploy.sh plan stops D D before any drain", () => {
+  const releaseLoad = (over: Partial<DeployState> = {}) => ({
+    dirty: [],
+    plan: ["deploy.sh: refusing to deploy — the working tree is dirty:"],
+    head: "abc1234",
+    layout: "release" as const,
+    version: "1.2.3",
+    ...over,
+  });
+
+  it("the real fetcher reads a dry run that exits non-zero as a refusal, and a clean one as none", async () => {
+    const f = (plan: RemoteResult) =>
+      new RealDeployFetcher(
+        TUI_DEFAULTS,
+        async (_h, argv) =>
+          argv.join(" ") === UPDATE_STATUS_ARGV.join(" ") ? ok(RELEASE_REPORT) : ok(""),
+        async (argv) => (argv.includes("--dry-run") ? plan : ok("")),
+      );
+    const refused = await f(fail("deploy.sh: pi version mismatch — refusing to deploy.\n")).load(
+      "1.2.3",
+    );
+    expect(refused.planRefusal).toMatch(/refused this release/);
+    expect(refused.plan.join("\n")).toContain("pi version mismatch");
+    const clean = await f(ok("plan — deploy.sh release 1.2.3\n")).load("1.2.3");
+    expect("planRefusal" in clean).toBe(true); // present, so a load clears an old one
+    expect(clean.planRefusal).toBeUndefined();
+  });
+
+  // MUTATION: drop the planRefusal check from deployRefusal — this fails.
+  it("D D under a refused plan engages no drain, says why, and the tab shows it", async () => {
+    const streams = fakeStreams();
+    const app = new App(TUI_DEFAULTS, async () => ok(""), streams.out, streams.input);
+    const drained: boolean[] = [];
+    const refusal = "deploy.sh --dry-run refused this release (exit 1) — its PLAN says why";
+    const st = installDeployHooks(
+      app,
+      { load: async () => releaseLoad({ planRefusal: refusal }) },
+      () => 1000,
+      { set: async (on) => (drained.push(on), { ok: true, draining: on, running_rounds: 0 }) },
+    );
+    const run = app.run();
+    streams.type("5");
+    await settle();
+    streams.type("D");
+    streams.type("D");
+    await settle();
+    expect(drained).toEqual([]);
+    expect(st.run).toBeUndefined();
+    expect(app.view.noticeLine).toContain("refused this release");
+    expect(stripAnsi(deployLines(st, 200).join("\n"))).toContain(`✖ ${refusal}`);
+    expect(stripAnsi(deployLines(st, 200).join("\n"))).not.toContain("to deploy: press D twice");
+    app.quit();
+    await run;
+  });
+
+  it("a plan that refuses at the post-drain preflight starts no release", async () => {
+    const streams = fakeStreams();
+    const app = new App(TUI_DEFAULTS, async () => ok(""), streams.out, streams.input);
+    let loads = 0;
+    let deploys = 0;
+    app.hooks.deployRun = () => (deploys++, { kill: () => {} });
+    const st = installDeployHooks(
+      app,
+      {
+        load: async () =>
+          ++loads === 1
+            ? releaseLoad()
+            : releaseLoad({ planRefusal: "deploy.sh --dry-run refused this release (exit 1)" }),
+      },
+      () => 1000,
+      quietDrain(0),
+    );
+    const run = app.run();
+    streams.type("5");
+    await settle();
+    streams.type("D");
+    streams.type("D");
+    await settle();
+    publishStatus(app, 0);
+    await settle();
+    await settle();
+    expect(loads).toBeGreaterThanOrEqual(2);
+    expect(deploys).toBe(0);
+    expect(st.deployPhase).toBe("deploy-failed");
+    expect(st.run?.lines.join("\n")).toContain("refused this release");
+    app.quit();
+    await run;
+  });
+});
+
+describe("the power button acts on the live container only", () => {
+  // MUTATION: return docker's whole output again — this fails.
+  it("picks the configured container's line out of docker's name match", () => {
+    expect(containerStatusArgv(TUI_DEFAULTS).at(-1)).toBe("{{.Names}} {{.Status}}");
+    const both =
+      "quickreview-sandbox-prev Up 3 days\nquickreview-sandbox Exited (0) 5 minutes ago\n";
+    expect(parseContainerStatus(both, "quickreview-sandbox")).toBe("Exited (0) 5 minutes ago");
+    expect(
+      parseContainerStatus("quickreview-sandbox-prev Up 3 days\n", "quickreview-sandbox"),
+    ).toBe("");
+    expect(parseContainerStatus("", "quickreview-sandbox")).toBe("");
+  });
+
+  it("the fetcher publishes the live daemon's status, never the rollback container's", async () => {
+    const f = new RealDeployFetcher(
+      TUI_DEFAULTS,
+      async (_h, argv) =>
+        argv.join(" ") === containerStatusArgv(TUI_DEFAULTS).join(" ")
+          ? ok("quickreview-sandbox-prev Up 3 days\nquickreview-sandbox Exited (0) 5 minutes ago\n")
+          : ok(""),
+      async () => ok(""),
+    );
+    const st = await f.load("1.2.3");
+    expect(st.containerStatus).toBe("Exited (0) 5 minutes ago");
+  });
+
+  // MUTATION: let powerActionFor("") answer "start" again — this fails.
+  it(
+    "no container: no power button, no S, and the companion's start is refused",
+    {
+      timeout: HEAVY_TIMEOUT_MS,
+    },
+    async () => {
+      const st = emptyState({ containerStatus: "" });
+      const text = stripAnsi(renderDeployTab(st, false, 120, 20).lines.join("\n"));
+      expect(st.powerZone).toBeUndefined();
+      expect(text).not.toContain("START VM APP");
+      expect(text).toContain("VM: no container");
+      expect(deployKeys(st).bar.map((b) => b.key)).not.toContain("S");
+      const { buildTuiDriver } = await import("../src/tui/index.js");
+      const app = new App(TUI_DEFAULTS, async () => ok(""));
+      const driver = buildTuiDriver(app, {} as never, {} as never, st as never);
+      expect(() => driver.deployTab("start")).toThrow(/no app container/);
+    },
+  );
 });

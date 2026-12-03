@@ -9,10 +9,14 @@
 // and words; the state home is PC-only and never shipped.
 //
 // The operator starts it — `qcr history pull` on the PC, over the TUI's route
-// (`[tui] target`: ssh to the VM, or local docker). Deliberately not a
-// companion action: the companion holds no VM credentials, and the TUI does
-// not fetch on its behalf (rule 8; `prompts/companion.md` "They read; they
-// never fetch"). It asks the operator to run this, then reads the file.
+// (`[tui]` routed as the board routes it, src/tui/route.ts `routedConfig`: ssh
+// to the VM, or local docker — including a compose stack whose `ssh_host` is
+// still empty; the caller routes, this module runs). Deliberately not a
+// companion action: the TUI does not fetch on the companion's behalf (rule 8;
+// `prompts/companion.md` "They read; they never fetch"). The companion does
+// reach the VM itself, over the host's ssh agent mounted read-only (`SSH` in
+// src/tui/companion.ts), but it asks the operator to run this, then reads the
+// file.
 import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { TuiConfig } from "../config.js";
@@ -20,7 +24,7 @@ import { parseDigest, type ReviewHistoryDigest } from "../reviewhistory.js";
 import { HISTORY_DIGEST_FILE } from "../setup/history.js";
 import { writePrivateAtomic } from "./ghread.js";
 import { why } from "./inboxpull.js";
-import { historyDigestArgv, type SshRunner } from "./remote.js";
+import { historyDigestArgv, transportOf, type SshRunner } from "./remote.js";
 
 /** The VM reads one GraphQL query per merged PR at the backfill's gentle
  * concurrency — six months of a busy repo takes minutes, not seconds. */
@@ -52,7 +56,7 @@ export function describeDigest(d: ReviewHistoryDigest): string {
 export async function pullReviewHistory(deps: HistoryPullDeps): Promise<HistoryPullResult> {
   const log = deps.log ?? ((): void => {});
   log(
-    `history: reading the review history on ${deps.tui.target === "local" ? "this machine" : deps.tui.ssh_host} (minutes on a busy repo)…`,
+    `history: reading the review history on ${transportOf(deps.tui) === "local" ? "this machine" : deps.tui.ssh_host} (minutes on a busy repo)…`,
   );
   const res = await deps.ssh(deps.tui.ssh_host, historyDigestArgv(deps.tui, deps.months), {
     timeoutMs: HISTORY_PULL_TIMEOUT_MS,

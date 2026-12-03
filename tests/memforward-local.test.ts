@@ -123,9 +123,18 @@ describe("the listener contract is transport-independent", () => {
       kill(): void {
         this.killed = true;
       },
-      on(): void {},
+      handlers: {} as Record<string, (code?: number) => void>,
+      on(ev: string, cb: (code?: number) => void): void {
+        this.handlers[ev] = cb;
+      },
       stderr: undefined,
     };
+    // ssh ends its output once its input has ended: the relay's end closes the pair.
+    relay.stdin.on("finish", () => {
+      relay.stdout.end();
+      relay.handlers["exit"]?.(0);
+      relay.handlers["close"]?.();
+    });
     const fwd = forward.createForwarder(
       { ...cfg, binds: ["127.0.0.1"], port: 0 },
       { spawnRelay: () => relay, log: () => {} },
@@ -148,8 +157,11 @@ describe("the listener contract is transport-independent", () => {
     // Until the teardown lands, by deadline: a fixed sleep races the socket
     // close on a loaded machine.
     const deadline = Date.now() + 4_000;
-    while (!relay.killed && Date.now() < deadline) await new Promise((r) => setTimeout(r, 10));
-    expect(relay.killed).toBe(true);
+    // A client that goes ends the relay's input (half-open sockets stay open for
+    // the answer); the relay's own exit then closes the pair.
+    while (!relay.stdin.writableFinished && Date.now() < deadline)
+      await new Promise((r) => setTimeout(r, 10));
+    expect(relay.stdin.writableFinished).toBe(true);
     fwd.close();
   });
 
@@ -190,7 +202,7 @@ describe("MemoryForward hands the transport to the ONE script (argv-level)", () 
   }
 
   const build = (
-    deps: { local?: boolean; sudoDocker?: boolean },
+    deps: { local?: boolean; sudoDocker?: boolean; sshHost?: string; remotePort?: number },
     probe = false,
   ): { fwd: MemoryForward; f: ReturnType<typeof fakeModule> } => {
     const f = fakeModule();
@@ -220,6 +232,32 @@ describe("MemoryForward hands the transport to the ONE script (argv-level)", () 
     const { fwd, f } = build({});
     await fwd.ensure();
     expect(f.argvSeen()).toEqual(["run"]);
+  });
+
+  // The board's docker calls over ssh honour `[tui] sudo_docker`
+  // (remote.ts dockerPrefix); the memory relay runs docker on the same box
+  // as the same user, so it honours it too — or a VM user with Docker and no
+  // passwordless sudo has a board and no memory.
+  // MUTATION: pass --no-sudo in local mode only — red.
+  it("over ssh, [tui] sudo_docker = false drops sudo from the relay too", async () => {
+    const { fwd, f } = build({ sshHost: "review-box", sudoDocker: false });
+    await fwd.ensure();
+    expect(f.argvSeen()).toEqual(["run", "--ssh-host", "review-box", "--no-sudo"]);
+    const kept = build({ sshHost: "review-box", sudoDocker: true });
+    await kept.fwd.ensure();
+    expect(kept.f.argvSeen()).toEqual(["run", "--ssh-host", "review-box"]);
+  });
+
+  // The engine listens on `[openviking] port` inside its container (the
+  // supervisor's --port, the sidecar's entrypoint); a relay that dials the
+  // script's default 1933 reaches nothing on any other port.
+  // MUTATION: drop --remote-port from the forward's argv — red.
+  it("dials the configured engine port inside the container, through the script's own flag", async () => {
+    const { fwd, f } = build({ sshHost: "review-box", remotePort: 2933 });
+    await fwd.ensure();
+    expect(f.argvSeen()).toEqual(["run", "--ssh-host", "review-box", "--remote-port", "2933"]);
+    // The flag is the script's: its own parser reads the upstream from it.
+    expect(forward.parseArgs(f.argvSeen()!, {} as NodeJS.ProcessEnv).cfg.remotePort).toBe(2933);
   });
 
   it("adopt-or-bind is transport-independent: an answering forward is adopted, nothing parsed or bound", async () => {

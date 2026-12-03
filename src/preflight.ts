@@ -21,6 +21,10 @@
 //   - models.json must parse; the IPC socket directory must be creatable at
 //     0700 and its socket path must fit sockaddr_un;
 //   - the config home is checked with `qcr config check`'s own function.
+// A first install (the updater's fresh VM, `QCR_PREFLIGHT_FIRST_INSTALL=1`,
+// and no state.db) has no state to migrate or resume and no daemon yet to
+// sign in through: those pass with a note, and a route that lacks only a
+// credential is a note too. Every other refusal stands.
 // It prints one JSON object (never a token, never a key, never transcript
 // text) and exits non-zero when any check failed, which is what makes the
 // updater rescue.
@@ -34,7 +38,7 @@ import {
   rmSync,
   statSync,
 } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import Database from "better-sqlite3";
 import {
@@ -63,6 +67,7 @@ import { routeHost } from "@quickchatai/pi-quickreview/src/reviewhost.js";
 import { ensurePrivateDir, runDirOf, socketPathOf } from "./ipc/capability.js";
 import { locateConfig, locateSecrets } from "./install.js";
 import { loginDirOf } from "./loginrefresh/supervisor.js";
+import { piAgentDir } from "./piagentdir.js";
 import { modelEnvFrom } from "./modelenv.js";
 import { inspectSessionJsonl } from "./resumecheck.js";
 import { StateStore } from "./state.js";
@@ -94,9 +99,11 @@ export interface PreflightOptions {
   stateDir: string;
   /** The session store, when not `<stateDir>/pi-sessions`. */
   sessionsDir?: string;
-  /** The config home (config.toml + profiles/), read. */
+  /** The install's config home (its profiles/, and its config.toml unless
+   * `configPath` names the file), read. */
   configHome: string;
-  /** The located config file, named in a refusal about a model it pins. */
+  /** The located config file: the one the config check reads, and the one a
+   * refusal about a model it pins names. */
   configPath?: string;
   /** pi's agent dir: the catalog (models.json), and the login unless
    * `loginDir` names it; read. */
@@ -120,7 +127,14 @@ export interface PreflightOptions {
   now?: () => number;
   /** Where the scratch copy lives (default: a fresh dir under the OS tmp). */
   scratchParent?: string;
+  /** The updater says this is a first install. It counts only when the state
+   * dir holds no state.db: the flag alone never makes live state a first
+   * install. */
+  firstInstall?: boolean;
 }
+
+/** The environment variable the updater sets on a first install's preflight. */
+const FIRST_INSTALL_ENV = "QCR_PREFLIGHT_FIRST_INSTALL";
 
 const msgOf = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
@@ -147,7 +161,17 @@ function openPrs(db: string): number[] {
 function migrate(
   opts: PreflightOptions,
   scratch: string,
+  firstInstall: boolean,
 ): { check: PreflightCheck; db: string | null } {
+  if (firstInstall)
+    return {
+      check: {
+        name: "migrations",
+        ok: true,
+        detail: "first install: no state.db yet, nothing to migrate",
+      },
+      db: null,
+    };
   const db = join(scratch, "state.db");
   try {
     if (!copyIfPresent(join(opts.stateDir, "state.db"), db)) {
@@ -188,7 +212,14 @@ function migrate(
   }
 }
 
-function resume(opts: PreflightOptions, scratch: string, db: string | null): PreflightCheck {
+function resume(
+  opts: PreflightOptions,
+  scratch: string,
+  db: string | null,
+  firstInstall: boolean,
+): PreflightCheck {
+  if (firstInstall)
+    return { name: "resume", ok: true, detail: "first install: no open PRs, no sessions" };
   if (db === null)
     return {
       name: "resume",
@@ -293,7 +324,8 @@ function without(store: LoginStore, hidden: ReadonlySet<string>): LoginStore {
  * with no refresh token of its own (nothing can renew it) that does not last
  * the work window plus pi's refresh margin. A login with a refresh token is
  * the refresher's to renew, whatever its access token's age. No login file is
- * no login. Throws when the file is there and is not the object pi writes.
+ * no login. Throws when the file is there and is not the object pi writes, or
+ * holds an entry that is not a usable oauth or api_key login.
  */
 function shortLogins(file: string, now: number, needMs: number): SkippedLogin[] {
   let raw: string;
@@ -314,9 +346,19 @@ function shortLogins(file: string, now: number, needMs: number): SkippedLogin[] 
     throw new Error(`${file} is not a JSON object`);
   const short: SkippedLogin[] = [];
   for (const [provider, entry] of Object.entries(parsed as Record<string, unknown>)) {
-    if (typeof entry !== "object" || entry === null) continue;
+    // An entry that is neither an oauth nor an api_key login, or an api_key
+    // login with no key, is no usable login: refuse loudly, never count it.
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry))
+      throw new Error(`${file}: the ${provider} entry is not a login object`);
     const cred = entry as Record<string, unknown>;
-    if (cred["type"] !== "oauth") continue;
+    if (cred["type"] === "api_key") {
+      const key = cred["key"];
+      if (typeof key !== "string" || key === "")
+        throw new Error(`${file}: the ${provider} api_key login holds no key`);
+      continue;
+    }
+    if (cred["type"] !== "oauth")
+      throw new Error(`${file}: the ${provider} login has an unknown type`);
     const refresh = cred["refresh"];
     const refreshable =
       typeof refresh === "string" && refresh !== "" && refresh !== DISABLED_REFRESH;
@@ -339,7 +381,11 @@ function listed(items: readonly string[]): string {
  * `qcr model` asks, over what a worker is handed. Nothing is sent and no
  * session is started; the host runs over a private agent dir in the scratch.
  */
-async function login(opts: PreflightOptions, scratch: string): Promise<PreflightCheck> {
+async function login(
+  opts: PreflightOptions,
+  scratch: string,
+  firstInstall: boolean,
+): Promise<PreflightCheck> {
   const loginDir = opts.loginDir ?? opts.agentDir;
   const now = (opts.now ?? Date.now)();
   const need = (opts.workWindowMin ?? DEFAULT_WORK_WINDOW_MIN) * 60_000;
@@ -425,16 +471,25 @@ async function login(opts: PreflightOptions, scratch: string): Promise<Preflight
   }
   const { result, nameOf } = resolved;
 
-  if (!result.ok)
-    return fail(
-      refusalWords(result.refusal, {
-        loginDir,
-        need,
-        now,
-        configPath: opts.configPath ?? null,
-        nameOf,
-      }),
-    );
+  if (!result.ok) {
+    const words = refusalWords(result.refusal, {
+      loginDir,
+      need,
+      now,
+      configPath: opts.configPath ?? null,
+      nameOf,
+    });
+    // A first install signs in once its daemon runs: a route that lacks only
+    // a credential is not a refusal yet.
+    const code = result.refusal.code;
+    if (firstInstall && (code === "no-credential" || code === "pin-no-credential"))
+      return {
+        name: "login",
+        ok: true,
+        detail: `first install: no model route yet, sign in once the daemon runs (${words})`,
+      };
+    return fail(words);
+  }
   const route = result.route;
   const left = skipped.map((l) => nameOf(l.provider));
   return {
@@ -517,8 +572,12 @@ function socket(opts: PreflightOptions, scratch: string): PreflightCheck {
 }
 
 function config(opts: PreflightOptions): PreflightCheck {
-  const res = checkConfigHome({ home: opts.configHome, ...(opts.root ? { root: opts.root } : {}) });
-  if (res.ok) return { name: "config", ok: true, detail: `config ok: ${res.config_home}` };
+  const res = checkConfigHome({
+    home: opts.configHome,
+    ...(opts.configPath ? { file: opts.configPath } : {}),
+    ...(opts.root ? { root: opts.root } : {}),
+  });
+  if (res.ok) return { name: "config", ok: true, detail: `config ok: ${res.config_file}` };
   return {
     name: "config",
     ok: false,
@@ -533,11 +592,12 @@ function config(opts: PreflightOptions): PreflightCheck {
 export async function runPreflight(opts: PreflightOptions): Promise<PreflightReport> {
   const scratch = mkdtempSync(join(opts.scratchParent ?? tmpdir(), "qcr-preflight-"));
   const checks: PreflightCheck[] = [];
+  const firstInstall = opts.firstInstall === true && !existsSync(join(opts.stateDir, "state.db"));
   try {
-    const m = migrate(opts, scratch);
+    const m = migrate(opts, scratch, firstInstall);
     checks.push(m.check);
-    checks.push(resume(opts, scratch, m.db));
-    checks.push(await login(opts, scratch));
+    checks.push(resume(opts, scratch, m.db, firstInstall));
+    checks.push(await login(opts, scratch, firstInstall));
     checks.push(models(opts));
     checks.push(socket(opts, scratch));
     checks.push(config(opts));
@@ -593,12 +653,13 @@ export async function preflightMain(
   } catch {
     /* the config check names it */
   }
-  const agentDir =
-    env["PI_CODING_AGENT_DIR"]?.trim() || join(env["HOME"]?.trim() || homedir(), ".pi", "agent");
+  const agentDir = piAgentDir(env);
   const report = await runPreflight({
     stateDir,
     ...(sessionsDir ? { sessionsDir } : {}),
-    configHome: dirname(located.path),
+    // The daemon's config and profile places: the file it reads, whatever it
+    // is called, and the install's config home.
+    configHome: located.home,
     configPath: located.path,
     agentDir,
     loginDir: loginDirOf(env, agentDir),
@@ -606,6 +667,7 @@ export async function preflightMain(
     env: workerInheritedEnv(env),
     ...(model !== undefined ? { model } : {}),
     root,
+    firstInstall: env[FIRST_INSTALL_ENV] === "1",
   });
   out(JSON.stringify(report));
   return report.ok ? 0 : 1;

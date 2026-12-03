@@ -249,6 +249,10 @@ export interface Dismissal {
   at: string;
   /** The unpinned memory note: written, or why not (a later dismiss retries). */
   memory: "written" | { problem: string };
+  /** The note's memory name (`scan-<hash>` of its text, triage.ts): a promote
+   * retires the entry carrying it. Absent on records written before it was
+   * kept. */
+  note?: string;
 }
 
 export interface FindingTicket {
@@ -640,7 +644,7 @@ function returnedState(f: ScanFinding): FindingState {
   return "new";
 }
 
-export { goneDismissal } from "./scanreport.js";
+export { canDismiss, canPromote, goneDismissal } from "./scanreport.js";
 
 /** Is `f` already settled — fixed, or a gone dismissal? A settled finding is
  * out of play until a scan reports it again. */
@@ -781,14 +785,58 @@ function strategiesOf(
   return [...new Set(keys.filter((k) => readIn.has(k)).map((k) => parseReadingKey(k).strategy))];
 }
 
+/** What a reconcile pass is given. */
+interface ReconcileArgs {
+  rows: readonly LedgerEntry[];
+  tree: ReadonlySet<string>;
+  /** The run's tree's content hash per path: when given, only a reading
+   * of THAT content settles a finding — a newer reading of other content
+   * says nothing about a tree that has since gone back. */
+  blobs?: ReadonlyMap<string, string>;
+  run: Sighting;
+  /** A folder run's folder (scan.ts `scanPath`): a finding whose file is
+   * gone from the tree outside it is left open, never settled — the run
+   * read nothing there, so a file moved within that part of the repo
+   * waits for a run whose scope covers it. Absent = the whole repo. */
+  scope?: string | null;
+}
+
+/** Thrown by a write whose base was replaced by another writer since it was loaded. */
+class StaleFindingsWrite extends Error {}
+
+/** How many times a read-modify-write is redone on a fresh load before giving up. */
+const WRITE_ATTEMPTS = 5;
+
 export class FindingsStore {
   constructor(private readonly state: StateFs) {}
+
+  /** The exact text the latest load saw (null = no file); `write` refuses to
+   * replace a file that no longer matches it. */
+  private base: string | null | undefined;
+
+  /**
+   * Run one read-modify-write; when another process (a scan finishing while
+   * triage decides, or two scans) replaced the file between its load and its
+   * write, redo it on a fresh load instead of writing over what that writer
+   * acknowledged.
+   */
+  private retrying<T>(op: () => T): T {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return op();
+      } catch (err) {
+        if (!(err instanceof StaleFindingsWrite) || attempt >= WRITE_ATTEMPTS) throw err;
+      }
+    }
+  }
 
   private loadFile(): { file: FindingsFile; error: string | null } {
     const empty: FindingsFile = { version: FINDINGS_VERSION, findings: [], question: null };
     let text: string | null;
+    this.base = undefined;
     try {
       text = this.state.read(FINDINGS_FILE);
+      this.base = text;
     } catch (err) {
       return {
         file: empty,
@@ -810,6 +858,8 @@ export class FindingsStore {
 
   private write(findings: Iterable<ScanFinding>, question: MatchQuestion | null): void {
     const file: FindingsFile = { version: FINDINGS_VERSION, findings: [...findings], question };
+    if (this.base !== undefined && this.state.read(FINDINGS_FILE) !== this.base)
+      throw new StaleFindingsWrite(`${FINDINGS_FILE} changed since it was read`);
     this.state.write(FINDINGS_FILE, `${JSON.stringify(file, null, 1)}\n`);
   }
 
@@ -829,6 +879,13 @@ export class FindingsStore {
    * writes over it.
    */
   report(
+    reported: readonly ReportedFinding[],
+    seen: Sighting,
+  ): { added: number; matched: number; merged: number } {
+    return this.retrying(() => this.reportOnce(reported, seen));
+  }
+
+  private reportOnce(
     reported: readonly ReportedFinding[],
     seen: Sighting,
   ): { added: number; matched: number; merged: number } {
@@ -944,20 +1001,11 @@ export class FindingsStore {
    * the one pending match question, with the fresh findings (first seen by
    * the runs that re-read those files) that might be them.
    */
-  reconcile(args: {
-    rows: readonly LedgerEntry[];
-    tree: ReadonlySet<string>;
-    /** The run's tree's content hash per path: when given, only a reading
-     * of THAT content settles a finding — a newer reading of other content
-     * says nothing about a tree that has since gone back. */
-    blobs?: ReadonlyMap<string, string>;
-    run: Sighting;
-    /** A folder run's folder (scan.ts `scanPath`): a finding whose file is
-     * gone from the tree outside it is left open, never settled — the run
-     * read nothing there, so a file moved within that part of the repo
-     * waits for a run whose scope covers it. Absent = the whole repo. */
-    scope?: string | null;
-  }): ReconcileResult {
+  reconcile(args: ReconcileArgs): ReconcileResult {
+    return this.retrying(() => this.reconcileOnce(args));
+  }
+
+  private reconcileOnce(args: ReconcileArgs): ReconcileResult {
     const { file, error } = this.loadFile();
     if (error !== null) throw new Error(error);
     const byFp = new Map(file.findings.map((f) => [f.fingerprint, f]));
@@ -967,7 +1015,7 @@ export class FindingsStore {
     const newest = new Map<string, Reading>();
     const rowLenses = [...new Set(args.rows.map((r) => r.lens))];
     for (const lens of rowLenses) {
-      for (const [path, r] of readings(args.rows, lens))
+      for (const [path, r] of readings(args.rows, lens, "standard", { acrossKeys: true }))
         if (r.complete) newest.set(`${lens}\0${path}`, r);
     }
     // The ledger keys that read each file in each run.
@@ -1134,6 +1182,10 @@ export class FindingsStore {
    * lens mismatch, or a pair whose two sides carry different tickets.
    */
   match(args: { key?: unknown; pairs?: unknown }): MatchResult {
+    return this.retrying(() => this.matchOnce(args));
+  }
+
+  private matchOnce(args: { key?: unknown; pairs?: unknown }): MatchResult {
     const { file, error } = this.loadFile();
     if (error !== null) return { ok: false, errors: [error] };
     const q = file.question ?? null;
@@ -1309,6 +1361,13 @@ export class FindingsStore {
    * the new record, or an error string to refuse.
    */
   update(
+    fingerprint: string,
+    change: (f: ScanFinding) => ScanFinding | string,
+  ): { ok: true; finding: ScanFinding } | { ok: false; errors: string[] } {
+    return this.retrying(() => this.updateOnce(fingerprint, change));
+  }
+
+  private updateOnce(
     fingerprint: string,
     change: (f: ScanFinding) => ScanFinding | string,
   ): { ok: true; finding: ScanFinding } | { ok: false; errors: string[] } {

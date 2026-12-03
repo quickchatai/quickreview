@@ -51,6 +51,47 @@ describe("LearningStore.reject", () => {
     expect(existsSync(join(root, "state", "rubric", SLUG, "PROPOSAL.md"))).toBe(true);
   });
 
+  // The row the operator pressed `x` on can be stale: an accept that answered
+  // while the reason was being typed has already removed the proposal. A
+  // rejection on record would then contradict the change that landed.
+  it("a proposal that is no longer there is not rejected — nothing goes on record", async () => {
+    const root = checkout();
+    rmSync(join(root, "state", "rubric", SLUG), { recursive: true, force: true });
+    const rig = learningRig({ repoRoot: root });
+    const res = await rig.learning.store.reject(SLUG, "no");
+    expect(res.ok).toBe(false);
+    expect(res.message).toContain("is no longer proposed");
+    expect(rig.mem.applied).toEqual([]);
+  });
+
+  it("x on a row whose accept answered while the reason was typed records no rejection", async () => {
+    const root = checkout();
+    const rig = learningRig({
+      repoRoot: root,
+      fetchProposals: () =>
+        Promise.resolve({ proposals: [{ slug: SLUG, head: ["## Rationale"] }], improvements: [] }),
+      accept: () => {
+        // The real accept removes the proposal directory on success.
+        rmSync(join(root, "state", "rubric", SLUG), { recursive: true, force: true });
+        return Promise.resolve({ ok: true, message: `accepted '${SLUG}'` });
+      },
+    });
+    rig.app.tab = "feedback";
+    const tab = rig.app.hooks.tabs.feedback!;
+    tab.screen(rig.app, 140, 40);
+    await settle();
+    tab.key(rig.app, { kind: "char", ch: "t" }); // focus proposed
+    tab.key(rig.app, { kind: "char", ch: "x" }); // the reason prompt opens on this row
+    await rig.learning.store.accept(SLUG); // …and an accept answers meanwhile
+    const send = (s: string): void =>
+      (rig.app as unknown as { handleInput(b: Buffer): void }).handleInput(Buffer.from(s));
+    send("too broad");
+    send("\r");
+    await settle();
+    expect(rig.mem.applied).toEqual([]);
+    expect(rig.learning.store.status).toContain("no longer proposed");
+  });
+
   it("refuses to reject the proposal an accept is committing", async () => {
     const root = checkout();
     let finish!: (r: { ok: boolean; message: string }) => void;

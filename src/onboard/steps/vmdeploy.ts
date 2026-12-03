@@ -29,6 +29,13 @@
 // the manual path — before the real invocation. A refusal at plan time costs
 // nothing and is where nearly every refusal shows up.
 //
+// ONE CONFIG WRITE, BEFORE THE PLAN: `[openviking] endpoint = "remote"` and
+// `host` = the sidecar's container name, the only memory settings a release
+// accepts. It is the inventory step's own correction (`vmConfigChecks`, its
+// memory group), applied again because the inventory may have been written by
+// hand; bring-up makes the same write on the compose route. It never touches
+// `dry_run`.
+//
 // FIRST DEPLOY IS `provision` THEN `release <version>`. A machine with no
 // updater needs the host made (packages, Docker, secrets, `qcr-update`);
 // after that every deploy is `release <version>`: the image CI built once from
@@ -49,7 +56,12 @@ import {
   type DeployArgvOptions,
   type DeployMode,
 } from "./deploysh.js";
-import { inventoryTargetMismatch, parseInventoryHostVars } from "./inventory.js";
+import {
+  inventoryTargetMismatch,
+  parseInventoryHostVars,
+  vmConfigChecks,
+  vmDeployNames,
+} from "./inventory.js";
 import { SSH_PREFLIGHT_STEP_ID } from "./ssh.js";
 import { SSH_ALIAS_RE, TOPOLOGY_STEP_ID, sshAliasOf, topologyOf } from "./topology.js";
 import { stackTransportFor } from "./transport.js";
@@ -273,6 +285,13 @@ export function vmDeployStep(opts: VmDeployStepOptions = {}): OnboardingStep {
       const alias = sshAliasOf(ctx.choices);
       const previous = deployRecordFor(ctx.choices[VM_DEPLOY_CHOICE_KEY], alias);
       const hostVars = currentHostVars(root);
+      // The config the release ships must point at the sidecar the deploy
+      // runs before the plan reads it: deploy.sh's pin check refuses anything
+      // else. The inventory step's own correction, applied here too, because
+      // an inventory written by hand never ran that step.
+      const memory = vmConfigChecks(ctx.adapters, alias, vmDeployNames(root), true, ["memory"]);
+      checks.push(...memory);
+      if (!memory.every((c) => c.ok)) return { ok: false, checks };
       // A release starts past the host provisioning (cloudflared, packages), so
       // an ingress or embedder choice that changed the inventory's host vars
       // since the last deploy is applied only by `provision`.

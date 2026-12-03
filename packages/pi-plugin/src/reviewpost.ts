@@ -15,7 +15,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { MutationGate, type MutationExecutor, type MutationIntent } from "./gate.js";
 import { settingsPath } from "./localreview.js";
-import { FINDING_MARKER_RE, parseFindingMarker, stripFindingMarkers } from "./findingkey.js";
+import { FINDING_MARKER_RE, stripFindingMarkers } from "./findingkey.js";
 import {
   postedRenderOptions,
   renderPostedReview,
@@ -40,7 +40,9 @@ export interface PostReview {
   event: typeof POST_EVENT;
   body: string;
   comments: RenderedComment[];
-  /** Posted findings the body carries instead of an inline comment. */
+  /** What the body carries that no inline comment does: posted findings that
+   * did not fit inline, and the security-incomplete notes the assembler added.
+   * A review with such a body is not a repeat of the comments already there. */
   bodyFindings?: number;
 }
 
@@ -152,7 +154,7 @@ export function assemblePostReview(
     event: POST_EVENT,
     body: mark(body, visible),
     comments: rendered.comments.map((c) => ({ ...c, body: mark(c.body, visible) })),
-    bodyFindings: rendered.in_body,
+    bodyFindings: rendered.in_body + securityLines.length,
   };
 }
 
@@ -170,7 +172,15 @@ export interface PostRequest {
 }
 
 export type PostResult =
-  | { ok: true; posted: number; skipped: number; url: string | null; recorded?: undefined }
+  | {
+      ok: true;
+      posted: number;
+      skipped: number;
+      url: string | null;
+      /** True when nothing was sent: everything was already on the PR. */
+      nothing?: true;
+      recorded?: undefined;
+    }
   // Dry run: the gate recorded the review to `recorded` and sent nothing.
   | { ok: true; posted: 0; skipped: number; url: null; recorded: string; wouldPost: number }
   | { ok: false; error: string };
@@ -243,15 +253,11 @@ const textOf = (body: string): string =>
     .replace(/\s+/g, " ")
     .trim();
 
-const sameFinding = (c: RenderedComment, e: ExistingComment): boolean => {
-  if (e.path !== c.path || typeof e.body !== "string") return false;
-  const mc = parseFindingMarker(c.body);
-  const me = parseFindingMarker(e.body);
-  const eLine = e.line ?? e.original_line ?? null;
-  // A finding key is only unique within its round.
-  if (mc && me && mc.round_no === me.round_no && mc.key === me.key && eLine === c.line) return true;
-  return textOf(c.body) === textOf(e.body);
-};
+const sameFinding = (c: RenderedComment, e: ExistingComment): boolean =>
+  // A finding key is only unique within its round, and a round number repeats
+  // (a review whose state was not kept starts at round 1 again), so a matching
+  // marker proves nothing: the finding is the same when its text is.
+  e.path === c.path && typeof e.body === "string" && textOf(c.body) === textOf(e.body);
 
 /** Whether a review with this body is already on the PR. Best-effort: a read
  * that fails answers no. */
@@ -319,10 +325,10 @@ export async function postReviewToPr(req: PostRequest): Promise<PostResult> {
   // Everything was already there: a second review would only repeat the body,
   // unless the body carries findings of its own.
   if (fresh.length === 0 && req.review.comments.length > 0 && !req.review.bodyFindings)
-    return { ok: true, posted: 0, skipped, url: null };
+    return { ok: true, posted: 0, skipped, url: null, nothing: true };
   // Nothing inline to post: the same body already on the PR is the same review.
   if (fresh.length === 0 && (await bodyAlreadyPosted(fetchFn, api, headers, req)))
-    return { ok: true, posted: 0, skipped, url: null };
+    return { ok: true, posted: 0, skipped, url: null, nothing: true };
   const intent: MutationIntent = {
     kind: "create_review",
     method: "POST",

@@ -15,7 +15,13 @@ import { TAB_VOCABULARY } from "../src/tui/cmdbar.js";
 import { companionInjectDir } from "../src/tui/companion.js";
 import { entryLine } from "../src/tui/memtab.js";
 import { stripAnsi } from "../src/tui/paint.js";
-import { requestSetup, SETUP_REQUEST_TEXT, setupRequestName } from "../src/tui/setupentry.js";
+import {
+  CONTAINER_SETUP_SKILL,
+  requestSetup,
+  setupRequestName,
+  setupRequestText,
+  writeCompanionAsk,
+} from "../src/tui/setupentry.js";
 import type { MemoryEntry } from "../src/memory/store.js";
 import { HEAVY_TIMEOUT_MS } from "./helpers/suite-timeouts.js";
 
@@ -29,28 +35,114 @@ afterEach(() => {
 });
 
 describe("the setup request", () => {
+  /** A checkout on the host: the `/workspace` mount's source. */
+  const repoDir = (): string => join(dir, "checkout");
+  const NO_FAKE_DAY = {} as NodeJS.ProcessEnv;
+
   it("is one whole inject file naming the setup skill — never a torn one", () => {
     const inject = companionInjectDir({ repo_dir: dir, session: "companion" });
     expect(inject).toBe(join(dir, "inject", "companion"));
-    const file = requestSetup({ injectDir: inject, now: new Date("2026-09-29T10:00:00.123Z") });
-    expect(readdirSync(inject)).toEqual(["2026-09-29T10-00-00-123Z-setup.md"]);
-    expect(readFileSync(file, "utf8")).toBe(`${SETUP_REQUEST_TEXT}\n`);
-    expect(SETUP_REQUEST_TEXT).toMatch(/skills\/companion\/setup\/SKILL\.md/);
-    expect(SETUP_REQUEST_TEXT).toMatch(/setup_profile/);
+    const file = requestSetup({
+      injectDir: inject,
+      repoDir: repoDir(),
+      timeZone: "UTC",
+      now: new Date("2026-09-29T10:00:00.123Z"),
+      env: NO_FAKE_DAY,
+    });
+    expect(readdirSync(inject)).toEqual(["2026-09-29_2026-09-29T10-00-00-123Z-setup.md"]);
+    expect(readFileSync(file, "utf8")).toBe(`${setupRequestText(repoDir())}\n`);
+    expect(setupRequestText(repoDir())).toContain(CONTAINER_SETUP_SKILL);
+    expect(setupRequestText(repoDir())).toMatch(/setup_profile/);
+  });
+
+  // The request is written before anyone knows which companion drains it
+  // (`qcr setup` from a shell, or the TUI before its first bring-up chose):
+  // a native companion runs on the host, where `/workspace` does not exist,
+  // and reads the skill in the checkout the container mounts there.
+  // MUTATION: name only the container path in the request — this fails.
+  it("names the skill where a native companion reads it — the host checkout — beside the container's path", () => {
+    const text = setupRequestText(repoDir());
+    expect(CONTAINER_SETUP_SKILL).toBe("/workspace/skills/companion/setup/SKILL.md");
+    expect(text).toContain(`${repoDir()}/skills/companion/setup/SKILL.md`);
+    expect(text).toContain(CONTAINER_SETUP_SKILL);
+    const inject = companionInjectDir({ repo_dir: repoDir(), session: "companion" });
+    const file = requestSetup({
+      injectDir: inject,
+      repoDir: repoDir(),
+      timeZone: "UTC",
+      env: NO_FAKE_DAY,
+    });
+    expect(readFileSync(file, "utf8")).toContain(`${repoDir()}/skills/companion/setup/SKILL.md`);
+    // A checkout that IS the mount point names the one path once.
+    expect(setupRequestText("/workspace").split(CONTAINER_SETUP_SKILL)).toHaveLength(2);
   });
 
   it("a second ask before the first is drained queues nothing new", () => {
     const inject = companionInjectDir({ repo_dir: dir, session: "companion" });
-    const first = requestSetup({ injectDir: inject, now: new Date("2026-09-29T10:00:00Z") });
-    const again = requestSetup({ injectDir: inject, now: new Date("2026-09-29T10:05:00Z") });
+    const ask = (now: string): string =>
+      requestSetup({
+        injectDir: inject,
+        repoDir: repoDir(),
+        timeZone: "UTC",
+        now: new Date(now),
+        env: NO_FAKE_DAY,
+      });
+    const first = ask("2026-09-29T10:00:00Z");
+    const again = ask("2026-09-29T10:05:00Z");
     expect(again).toBe(first);
     expect(readdirSync(inject)).toEqual([basename(first)]);
   });
 
   it("sorts after that day's day-open, so a fresh conversation reads the day first", () => {
-    const name = setupRequestName(new Date("2026-09-29T10:00:00Z"));
+    const name = setupRequestName(new Date("2026-09-29T10:00:00Z"), "UTC", NO_FAKE_DAY);
     expect(["2026-09-29-day-open.md", name].sort()).toEqual(["2026-09-29-day-open.md", name]);
+    expect(["2026-09-29-first-run.md", name].sort()).toEqual(["2026-09-29-first-run.md", name]);
     expect([name, "2026-09-30-day-open.md"].sort()).toEqual([name, "2026-09-30-day-open.md"]);
+  });
+
+  // The day-open is named by the OPERATIONS day (`[ops] timezone`,
+  // rollover.ts `todayDate`); an ask stamped by its UTC date alone sorts
+  // before the day-open of an operations day that began before UTC's did.
+  // MUTATION: name the ask by `now.toISOString()` alone — this fails.
+  it("sorts after the day-open of the OPERATIONS day it was asked in, east or west of UTC", () => {
+    // 22:30 UTC on 13 August is 00:30 on the 14th in Warsaw.
+    const warsaw = setupRequestName(new Date("2026-08-13T22:30:00Z"), "Europe/Warsaw", NO_FAKE_DAY);
+    expect(["2026-08-14-day-open.md", warsaw].sort()).toEqual(["2026-08-14-day-open.md", warsaw]);
+    expect([warsaw, "2026-08-15-day-open.md"].sort()).toEqual([warsaw, "2026-08-15-day-open.md"]);
+    // 01:00 UTC on the 14th is still the 13th in New York.
+    const ny = setupRequestName(new Date("2026-08-14T01:00:00Z"), "America/New_York", NO_FAKE_DAY);
+    expect(["2026-08-13-day-open.md", ny].sort()).toEqual(["2026-08-13-day-open.md", ny]);
+    expect([ny, "2026-08-14-day-open.md"].sort()).toEqual([ny, "2026-08-14-day-open.md"]);
+    // A faked day (QCR_FAKE_TODAY, the rollover smoke) names the day-open the
+    // ask must follow.
+    const faked = setupRequestName(new Date("2026-08-13T10:00:00Z"), "UTC", {
+      QCR_FAKE_TODAY: "2026-10-05",
+    } as NodeJS.ProcessEnv);
+    expect(["2026-10-05-day-open.md", faked].sort()).toEqual(["2026-10-05-day-open.md", faked]);
+  });
+
+  it("two asks of one operations day keep their order across the UTC midnight", () => {
+    const at = (iso: string): string =>
+      setupRequestName(new Date(iso), "Europe/Warsaw", NO_FAKE_DAY);
+    const before = at("2026-08-13T23:30:00Z"); // 01:30 on the 14th in Warsaw
+    const after = at("2026-08-14T00:30:00Z"); // 02:30 on the 14th
+    expect([after, before].sort()).toEqual([before, after]);
+  });
+
+  it("the [8] scan tab's asks ride the same naming", () => {
+    const inject = companionInjectDir({ repo_dir: dir, session: "companion" });
+    const file = writeCompanionAsk({
+      injectDir: inject,
+      suffix: "scan-promote",
+      text: "promote",
+      timeZone: "Europe/Warsaw",
+      now: new Date("2026-08-13T22:30:00Z"),
+      env: NO_FAKE_DAY,
+    });
+    expect(["2026-08-14-day-open.md", basename(file)].sort()).toEqual([
+      "2026-08-14-day-open.md",
+      basename(file),
+    ]);
   });
 });
 
@@ -143,6 +235,37 @@ describe("qcr setup validate — the direct edit's check", () => {
     } finally {
       log.mockRestore();
     }
+  });
+});
+
+// `commit` carries out profile commits in the config repo, so a stray token
+// (`--help`, a typo) must be refused before anything runs, never ignored.
+// MUTATION: drop the argument check on `commit` — this fails.
+describe("qcr setup refuses arguments its verbs do not take", () => {
+  it("`commit` with any further token is a usage error, and commits nothing", async () => {
+    vi.stubEnv("QCR_CONFIG_HOME", join(dir, "config"));
+    vi.stubEnv("QCR_STATE_HOME", join(dir, "state"));
+    vi.stubEnv("QCR_CONFIG", "");
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      for (const rest of [
+        ["commit", "--help"],
+        ["commit", "-h"],
+        ["commit", "now"],
+      ])
+        await expect(cmdSetup(rest), rest.join(" ")).rejects.toThrow(/usage: qcr setup/);
+      expect(log).not.toHaveBeenCalled();
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it("`validate` takes one profile name at most, never a flag", async () => {
+    for (const rest of [
+      ["validate", "--help"],
+      ["validate", "acme", "extra"],
+    ])
+      await expect(cmdSetup(rest), rest.join(" ")).rejects.toThrow(/usage: qcr setup/);
   });
 });
 

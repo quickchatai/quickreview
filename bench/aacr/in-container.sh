@@ -266,6 +266,10 @@ except Exception: print("qcr")' /bench-out/run.json)"
       # every reader's old metrics go (a Claude Code run scored before the OCR
       # view existed left metrics_claude_*, which compare.py would also read)
       rm -f "$dir"/metrics_*.json
+      # The judge of this variant's metrics, kept beside them with its
+      # warnings: a later eval of other variants (--variants) rewrites
+      # judge.txt, never this (report.ts variantJudge).
+      head -n 1 /bench-out/judge.txt > "$dir/judge.txt"
       echo "== eval: $variant ($expected instances, judge $judge, $rounds round(s), $shards shard(s))" >&2
       if [[ "$shards" == 1 ]]; then
         ( cd /opt/aacr-bench/evaluation && /opt/aacr-venv/bin/python -m pipeline run --stage eval --reviewer "$reader" \
@@ -296,7 +300,8 @@ except Exception: print("qcr")' /bench-out/run.json)"
       errs="$(grep -c '裁判模型调用失败' "$log" || true)"
       if [[ "${errs:-0}" != "0" ]]; then
         echo "JUDGE ERRORS for $variant: $errs call(s) failed and were scored as non-matches" >&2
-        echo "- WARNING ($variant): $errs judge call(s) FAILED and were scored as non-matches — the semantic numbers are deflated (eval/harness-$variant.log)" >> /bench-out/judge.txt
+        echo "- WARNING ($variant): $errs judge call(s) FAILED and were scored as non-matches — the semantic numbers are deflated (eval/harness-$variant.log)" \
+          | tee -a "$dir/judge.txt" >> /bench-out/judge.txt
         st=1
       fi
       # The scorer silently skips an instance with no result file; refuse a
@@ -313,7 +318,8 @@ PY
 )"
       if [[ "$got" != "$expected" ]]; then
         echo "EVAL INCOMPLETE for $variant: scored $got of $expected instances" >&2
-        echo "- WARNING ($variant): EVAL INCOMPLETE — scored $got of $expected instances" >> /bench-out/judge.txt
+        echo "- WARNING ($variant): EVAL INCOMPLETE — scored $got of $expected instances" \
+          | tee -a "$dir/judge.txt" >> /bench-out/judge.txt
         st=1
       fi
       echo "$st" > "/tmp/eval-status/$variant"

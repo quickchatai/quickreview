@@ -1,8 +1,8 @@
-// The stores that belong to no PR (docs/archiving.md §5, §7.5):
+// The stores that belong to no PR:
 //
-//   (4) The current overseer file is never archived; non-current files are
-//       (into archive/overseer/transcripts/, named by their own file names);
-//       two rotations on the same date never overwrite each other.
+//   - The current overseer file is never archived; non-current files are
+//     (into archive/overseer/transcripts/, named by their own file names);
+//     two rotations on the same date never overwrite each other.
 //
 // Plus the overseer's legacy archive/overseer/<date>/session.jsonl copies:
 // removed only as a verified exact or byte-prefix duplicate of the
@@ -17,6 +17,7 @@ import { createHash } from "node:crypto";
 import {
   appendFileSync,
   existsSync,
+  mkdirSync,
   readFileSync,
   statSync,
   unlinkSync,
@@ -27,6 +28,7 @@ import { basename, join } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
 import { archivePolicy, type Archiver, type ArchiverDeps } from "../src/archive/archiver.js";
+import { archivePiGlobal } from "../src/archive/piglobal.js";
 import { computePlan } from "../src/archive/plan.js";
 import { SpanMeter } from "../src/archive/prfiles.js";
 import { renderArchiveReport } from "../src/archive/report.js";
@@ -35,6 +37,7 @@ import {
   STORE_SHARD_ENTRIES,
   StoreWriter,
   readStoreShards,
+  settleStore,
   type StorePassDeps,
 } from "../src/archive/storepass.js";
 import { ARCHIVE_DEFAULTS } from "../src/config.js";
@@ -94,7 +97,7 @@ const mark = (f: PrFixture, name: string): unknown =>
       { value: unknown } | undefined
   )?.value;
 
-describe("the overseer store (acceptance 4)", () => {
+describe("the overseer store", () => {
   it(
     "the CURRENT file is never archived; every non-current one is, by its own name",
     { timeout: HEAVY_TIMEOUT_MS },
@@ -196,7 +199,7 @@ describe("the overseer store (acceptance 4)", () => {
   });
 });
 
-describe("the overseer's legacy rotation copies (§7.5)", () => {
+describe("the overseer's legacy rotation copies", () => {
   it.each(["duplicate_recorded", "duplicate_unlinked"])(
     "a crash at %s preserves one duplicate receipt and counts only the unlink",
     async (cut) => {
@@ -522,6 +525,69 @@ describe("pi's global session store", () => {
     expect(next.status().stores?.pi_global).toMatchObject({ outcome: "none", archived: 0 });
   });
 
+  it("a pass that fails after its last unlink, the stamp unwritten, is settled by the next tick with nothing to move — though an earlier pass had settled the store", async () => {
+    const f = root();
+    const storeDir = join(f.root, "pihome", ".pi", "agent", "sessions");
+    put(f.root, "pihome/.pi/agent/sessions/d/first.jsonl", line("f"), T0 - 3 * DAY);
+    let crash = false;
+    const a = archiver(
+      f,
+      {},
+      {
+        piGlobalDir: storeDir,
+        overseerBornAt: undefined,
+        step: (name, info) => {
+          if (crash && name === "unlinked" && info.store === "pi-global") throw new Error("crash");
+        },
+      },
+    );
+    await a.tick();
+    expect(a.status().stores?.pi_global).toMatchObject({ outcome: "done", removed: 1 });
+    const last = put(f.root, "pihome/.pi/agent/sessions/d/last.jsonl", line("l"), T0 - 2 * DAY);
+    crash = true;
+    await a.tick();
+    crash = false;
+    expect(existsSync(last)).toBe(false);
+    expect(a.status().stores?.pi_global?.outcome).toBe("failed");
+    const entry = () => manifest(f, "pi-global").entries.find((e) => e.source === "d/last.jsonl")!;
+    expect(entry().source_removed_at).toBeUndefined();
+    await a.tick();
+    expect(entry().source_removed_at).toEqual(expect.any(String));
+    expect(a.status().stores?.pi_global).toMatchObject({ outcome: "none", archived: 0 });
+  });
+
+  it("a source gone before its read opens is a changed file — left for the next pass, the pass goes on", async () => {
+    const f = root();
+    const storeDir = join(f.root, "pihome", "sessions");
+    const vanished = put(f.root, "pihome/sessions/d/a.jsonl", line("a"), T0 - 3 * DAY);
+    const next = put(f.root, "pihome/sessions/d/b.jsonl", line("b"), T0 - 2 * DAY);
+    let first = true;
+    const r = await archivePiGlobal({
+      root: f.root,
+      storeDir,
+      now: () => new Date(f.clock.ms),
+      level: 6,
+      bytesPerS: 200 * 1024 * 1024,
+      signal: new AbortController().signal,
+      // Asked right before the oldest file's read opens: it is gone by then.
+      diskFor: async () => {
+        if (first) unlinkSync(vanished);
+        first = false;
+        return null;
+      },
+      stopReason: () => null,
+      verifyFailed: () => {},
+      log: () => {},
+    });
+    expect(r).toMatchObject({ outcome: "partial", reason: "incomplete", archived: 1, removed: 1 });
+    expect(existsSync(next)).toBe(false);
+    expect(gz(f, "archive/pi-global/d/b.jsonl.gz").toString()).toBe(line("b"));
+    expect(existsSync(join(f.root, "archive/pi-global/d/a.jsonl.gz"))).toBe(false);
+    expect(
+      filesUnder(f.root, join(f.root, "archive")).filter((p) => p.endsWith(".partial")),
+    ).toEqual([]);
+  });
+
   it("an absent store is nothing to move", async () => {
     const f = root();
     const a = archiver(
@@ -534,7 +600,7 @@ describe("pi's global session store", () => {
   });
 });
 
-describe("the plan measures the stores (§13: before anyone flips to `on`)", () => {
+describe("the plan measures the stores (before anyone flips to `on`)", () => {
   it("what is there and what a pass would move — movable UNKNOWN when the birth is not visible", async () => {
     const f = root();
     put(f.root, `${OV}/old.jsonl`, "x".repeat(100), BORN - 3 * DAY);
@@ -929,6 +995,125 @@ describe("the identity re-check before every store unlink (S4 review)", () => {
       expect(typeof entries[0]!.source_removed_at).toBe("string");
     },
   );
+});
+
+describe("the walk for removals a crash left unstamped", () => {
+  /** One shard whose entries' sources are all gone, none stamped. */
+  const unstampedShard = (subject: string, sources: string[]): string =>
+    `${JSON.stringify(
+      {
+        format: 1,
+        subject,
+        passes: [
+          {
+            id: "20261001T000000Z",
+            kind: "archive",
+            started_at: "2026-10-01T00:00:00.000Z",
+            finished_at: "2026-10-01T00:00:00.000Z",
+          },
+        ],
+        entries: sources.map((source, i) => {
+          const { source_removed_at: _stamped, ...e } = pastEntry(i);
+          return { ...e, source, archive: `${source}.gz` };
+        }),
+      },
+      null,
+      1,
+    )}\n`;
+  const storeDeps = (
+    f: PrFixture,
+    over: Partial<StorePassDeps> = {},
+  ): StorePassDeps & { dir: string } => ({
+    dir: join(f.root, "archive", "pi-global"),
+    subject: "pi-global",
+    now: () => new Date(f.clock.ms),
+    level: 6,
+    bytesPerS: 200 * 1024 * 1024,
+    signal: new AbortController().signal,
+    diskFor: async () => null,
+    stopReason: () => null,
+    verifyFailed: () => {},
+    log: () => {},
+    liveOf: (source) => join(f.root, "pihome", "sessions", source),
+    ...over,
+  });
+  /** The stamp of each entry, by source. */
+  const stamps = async (dir: string): Promise<Record<string, unknown>> =>
+    Object.fromEntries(
+      (await readStoreShards(dir)).flatMap((s) =>
+        s.m.entries.map((e) => {
+          const r = e as unknown as Record<string, unknown>;
+          return [r.source, r.source_removed_at ?? null];
+        }),
+      ),
+    );
+
+  it("yields to a restore waiting for the mutex: what this pass removed is stamped, the rest waits for a later walk", async () => {
+    const f = root();
+    put(
+      f.root,
+      "archive/pi-global/manifest.json",
+      unstampedShard("pi-global", ["d/crashed.jsonl", "d/mine.jsonl"]),
+    );
+    const waiting = storeDeps(f, { stopReason: () => "restore_pending", settle: true });
+    // A settle cut short says so.
+    expect(await settleStore(waiting)).toMatchObject({ outcome: "none", unsettled: true });
+    expect(await stamps(waiting.dir)).toEqual({ "d/crashed.jsonl": null, "d/mine.jsonl": null });
+    const w = (await StoreWriter.open(waiting))!;
+    expect(await w.finish(new Set(["d/mine.jsonl"]))).toBe(false);
+    expect(await stamps(waiting.dir)).toEqual({
+      "d/crashed.jsonl": null,
+      "d/mine.jsonl": expect.any(String),
+    });
+    // With nothing waiting, the walk goes through and stamps the crash's removal.
+    expect(await settleStore(storeDeps(f, { settle: true }))).toMatchObject({
+      outcome: "none",
+      unsettled: false,
+    });
+    expect(await stamps(waiting.dir)).toEqual({
+      "d/crashed.jsonl": expect.any(String),
+      "d/mine.jsonl": expect.any(String),
+    });
+  });
+
+  it("a directory or a link where a source was is present — its entry is never stamped as gone", async () => {
+    const f = root();
+    const deps = storeDeps(f, { settle: true });
+    put(
+      f.root,
+      "archive/pi-global/manifest.json",
+      unstampedShard("pi-global", ["d/now-a-dir.jsonl", "d/gone.jsonl"]),
+    );
+    mkdirSync(deps.liveOf("d/now-a-dir.jsonl"), { recursive: true });
+    expect(await settleStore(deps)).toMatchObject({ outcome: "none", unsettled: false });
+    expect(await stamps(deps.dir)).toEqual({
+      "d/now-a-dir.jsonl": null,
+      "d/gone.jsonl": expect.any(String),
+    });
+  });
+
+  it("every shard's walk and stamp search is its own measured span", async () => {
+    const f = root();
+    for (const k of [1, 2, 3])
+      put(
+        f.root,
+        `archive/pi-global/${k === 1 ? "manifest.json" : `manifest-${k}.json`}`,
+        fullShard("pi-global"),
+      );
+    class Counting extends SpanMeter {
+      spans = 0;
+      override measure<T>(fn: () => T): T {
+        this.spans += 1;
+        return super.measure(fn);
+      }
+    }
+    const meter = new Counting();
+    const w = (await StoreWriter.open(storeDeps(f, { meter })))!;
+    meter.spans = 0;
+    // Nothing to stamp, nothing written: only the walk and the search per shard.
+    expect(await w.finish(new Set())).toBe(true);
+    expect(meter.spans).toBe(2 * 3);
+  });
 });
 
 describe("the stores obey every stop (S4 review)", () => {

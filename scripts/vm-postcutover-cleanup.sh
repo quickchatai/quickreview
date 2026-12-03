@@ -202,25 +202,32 @@ if grep -qE '\$ROOT/sandbox([^/]|$)|\$ROOT[:"]' "$UPDATER"; then
   die "the updater mounts the whole root or checkout: refusing"
 fi
 
-# Every mount source and every image of every container on the host.
+# Every mount source and every image of every container on the host. Re-run at
+# the moment of removal, so a container started after planning is seen.
+declare -A IMAGE_USER=() # image id -> a container that uses it
 MOUNT_SRC=()
 MOUNT_OWNER=()
-declare -A IMAGE_USER=() # image id -> a container that uses it
-container_ids="$(d ps -aq --no-trunc)" || die "\`docker ps -a\` failed: cannot tell what is mounted, refusing"
-for id in $container_ids; do
-  info="$(d container inspect -f '{{.Name}} {{.Image}}' "$id")" || die "cannot inspect container $id: refusing"
-  cname="${info%% *}"
-  cname="${cname#/}"
-  IMAGE_USER["${info#* }"]="$cname"
-  mounts="$(d container inspect -f '{{range .Mounts}}{{println .Source}}{{end}}' "$id")" ||
-    die "cannot read the mounts of container $cname: refusing"
-  while IFS= read -r src; do
-    [[ -n "$src" ]] || continue
-    [[ "$src" == / ]] || src="${src%/}"
-    MOUNT_SRC+=("$src")
-    MOUNT_OWNER+=("$cname")
-  done <<<"$mounts"
-done
+load_mounts() {
+  local id info cname mounts src container_ids
+  MOUNT_SRC=()
+  MOUNT_OWNER=()
+  container_ids="$(d ps -aq --no-trunc)" || die "\`docker ps -a\` failed: cannot tell what is mounted, refusing"
+  for id in $container_ids; do
+    info="$(d container inspect -f '{{.Name}} {{.Image}}' "$id")" || die "cannot inspect container $id: refusing"
+    cname="${info%% *}"
+    cname="${cname#/}"
+    IMAGE_USER["${info#* }"]="$cname"
+    mounts="$(d container inspect -f '{{range .Mounts}}{{println .Source}}{{end}}' "$id")" ||
+      die "cannot read the mounts of container $cname: refusing"
+    while IFS= read -r src; do
+      [[ -n "$src" ]] || continue
+      [[ "$src" == / ]] || src="${src%/}"
+      MOUNT_SRC+=("$src")
+      MOUNT_OWNER+=("$cname")
+    done <<<"$mounts"
+  done
+}
+load_mounts
 
 # The container mounting <path>, a path under it, or a directory holding it; "" if none.
 mounted_by() {
@@ -365,6 +372,7 @@ rm_path() {
   [[ "$parent" == "$SB" || "$parent" == "$BACKUPS" ]] || { note "not removing $path: outside $SB and $BACKUPS"; return 1; }
   [[ -n "$name" && "$name" != . && "$name" != .. ]] || { note "not removing $path"; return 1; }
   if [[ "$parent" == "$SB" && -n "${PROTECT[$name]:-}" ]]; then note "not removing $path: ${PROTECT[$name]}"; return 1; fi
+  load_mounts
   [[ -z "$(mounted_by "$path")" ]] || { note "not removing $path: a container mounts it"; return 1; }
   [[ -e "$path" || -L "$path" ]] || return 0
   rm -rf --one-file-system -- "$path"

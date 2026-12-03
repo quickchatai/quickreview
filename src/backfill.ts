@@ -12,6 +12,16 @@
 // and status.json) and no `events` rows (they would bury the TUI event strip
 // and collide with `verdict_applied` semantics).
 //
+// A review the daemon authored mechanically (an escalation note, the
+// migration-number remedy: src/mechanicalreview.ts) is no round and carries no
+// verdict, so it is neither imported nor taken as the previous review a later
+// round's trigger must follow.
+//
+// A rerun repairs what an earlier one could not reconstruct: an imported round
+// with no trigger time gets the one the current config finds (a trigger label
+// set right since, say). A trigger time already recorded is never overwritten,
+// least of all by none.
+//
 // Two rules keep the import from disturbing live behaviour:
 //   * epoch cut — reviews submitted at/after the oldest natively-run round are
 //     already recorded by the daemon, so they are skipped;
@@ -21,6 +31,8 @@
 //     never leaves part of a PR to be numbered below its own later reviews.
 import type { Config } from "./config.js";
 import type { PrReviewHistory, PrTimelineRecord, SearchIssueItem } from "./github.js";
+import { isMechanicalReviewBody } from "./mechanicalreview.js";
+import { mapPool } from "./mappool.js";
 import type { StateStore } from "./state.js";
 
 /** The read-only slice of GitHubAdapter the importer needs (test seam). */
@@ -46,6 +58,10 @@ export interface BackfillStats {
   skipped_epoch: number;
   skipped_existing: number;
   skipped_state: number;
+  /** The daemon's mechanically authored notices: no round, no verdict. */
+  skipped_notice: number;
+  /** Imported rounds with no trigger time that this run gave one. */
+  triggers_repaired: number;
   meta_rows: number;
   prs_missing: number;
   epoch: string | null;
@@ -156,6 +172,12 @@ export interface PlannedRound {
   summary: string | null;
 }
 
+/** A trigger time an imported round lacks, found now. */
+export interface PlannedTriggerRepair {
+  gh_review_id: number;
+  trigger_ts: string;
+}
+
 export interface PlannedPr {
   meta: {
     pr: number;
@@ -167,9 +189,12 @@ export interface PlannedPr {
     merged: number;
   };
   rounds: PlannedRound[];
+  /** Imported rounds whose missing trigger time this history now gives. */
+  repairs: PlannedTriggerRepair[];
   skipped_epoch: number;
   skipped_existing: number;
   skipped_state: number;
+  skipped_notice: number;
   reviews_seen: number;
 }
 
@@ -177,7 +202,13 @@ export interface PlannedPr {
 export function planPr(
   history: PrReviewHistory,
   cfg: Config,
-  ctx: { epoch: string | null; imported: Set<number>; minRoundNo: number | null },
+  ctx: {
+    epoch: string | null;
+    imported: Set<number>;
+    minRoundNo: number | null;
+    /** The imported (backfilled) reviews that have no trigger time. */
+    untriggered?: ReadonlySet<number>;
+  },
 ): PlannedPr {
   const plan: PlannedPr = {
     meta: {
@@ -190,9 +221,11 @@ export function planPr(
       merged: history.merged ? 1 : 0,
     },
     rounds: [],
+    repairs: [],
     skipped_epoch: 0,
     skipped_existing: 0,
     skipped_state: 0,
+    skipped_notice: 0,
     reviews_seen: 0,
   };
 
@@ -213,6 +246,12 @@ export function planPr(
   for (const review of reviews) {
     plan.reviews_seen++;
     const submittedAt = review.submitted_at!;
+    // A notice the daemon wrote is no review: not a round, and not the previous
+    // review a later round's trigger must come after.
+    if (review.state.toUpperCase() === "COMMENTED" && isMechanicalReviewBody(review.body)) {
+      plan.skipped_notice++;
+      continue;
+    }
     const trigger = triggerForReview(candidates, submittedAt, previous);
     previous = submittedAt;
     if (ctx.epoch !== null && submittedAt >= ctx.epoch) {
@@ -226,6 +265,9 @@ export function planPr(
     }
     if (ctx.imported.has(review.database_id)) {
       plan.skipped_existing++;
+      // An earlier run that found no trigger is repaired; one it found stays.
+      if (trigger !== null && ctx.untriggered?.has(review.database_id))
+        plan.repairs.push({ gh_review_id: review.database_id, trigger_ts: trigger });
       continue;
     }
     accepted.push({ review, verdict, trigger });
@@ -251,25 +293,6 @@ export function planPr(
   return plan;
 }
 
-/** Run `workers` fetches at a time over `items`, preserving input order. */
-async function mapPool<T, R>(
-  items: T[],
-  workers: number,
-  fn: (item: T) => Promise<R>,
-): Promise<R[]> {
-  const out = new Array<R>(items.length);
-  let next = 0;
-  const worker = async (): Promise<void> => {
-    for (;;) {
-      const i = next++;
-      if (i >= items.length) return;
-      out[i] = await fn(items[i]!);
-    }
-  };
-  await Promise.all(Array.from({ length: Math.max(1, Math.min(workers, items.length)) }, worker));
-  return out;
-}
-
 export async function runBackfill(
   store: StateStore,
   source: BackfillSource,
@@ -280,6 +303,7 @@ export async function runBackfill(
   const dryRun = opts.dryRun === true;
   const epoch = store.daemonEpoch();
   const imported = store.importedReviewIds();
+  const untriggered = store.untriggeredBackfilledReviewIds();
 
   log(
     `backfill: ${dryRun ? "PLAN (no writes)" : "IMPORT"} · epoch ${epoch ?? "(none — no daemon rounds yet)"}`,
@@ -299,6 +323,8 @@ export async function runBackfill(
     skipped_epoch: 0,
     skipped_existing: 0,
     skipped_state: 0,
+    skipped_notice: 0,
+    triggers_repaired: 0,
     meta_rows: 0,
     prs_missing: 0,
     epoch,
@@ -316,11 +342,17 @@ export async function runBackfill(
       continue;
     }
     stats.prs_scanned++;
-    const plan = planPr(history, cfg, { epoch, imported, minRoundNo: store.minRoundNo(n) });
+    const plan = planPr(history, cfg, {
+      epoch,
+      imported,
+      minRoundNo: store.minRoundNo(n),
+      untriggered,
+    });
     stats.reviews_seen += plan.reviews_seen;
     stats.skipped_epoch += plan.skipped_epoch;
     stats.skipped_existing += plan.skipped_existing;
     stats.skipped_state += plan.skipped_state;
+    stats.skipped_notice += plan.skipped_notice;
 
     if (plan.meta.created_at) {
       if (!dryRun) store.upsertBackfillPrMeta(plan.meta);
@@ -333,15 +365,27 @@ export async function runBackfill(
           `  would import #${r.pr} historical ${r.verdict} @ ${r.finished_at} (trigger ${r.trigger_ts ?? "—"}; chronological round number assigned on import)`,
         );
       }
+      for (const fix of plan.repairs) {
+        stats.triggers_repaired++;
+        log(`  would set the trigger of #${n} review ${fix.gh_review_id} to ${fix.trigger_ts}`);
+      }
       continue;
     }
     // All of a PR's rounds or none: the numbering is planned over the whole
     // PR (oldest first), so a resumed import must plan it whole again.
-    const inserted = store.db.transaction(() => {
+    const { inserted, repaired } = store.db.transaction(() => {
       const results = plan.rounds.map((r) => store.insertBackfilledRound(r));
       if (results.some(Boolean)) store.resequenceBackfilledRounds(n);
-      return results;
+      const fixed = plan.repairs.filter((r) =>
+        store.repairBackfilledTrigger(r.gh_review_id, r.trigger_ts),
+      );
+      return { inserted: results, repaired: fixed };
     })();
+    for (const fix of repaired) {
+      stats.triggers_repaired++;
+      untriggered.delete(fix.gh_review_id);
+    }
+    if (repaired.length > 0) log(`  #${plan.meta.pr}: ${repaired.length} trigger time(s) repaired`);
     plan.rounds.forEach((r, i) => {
       if (inserted[i]) {
         stats.reviews_imported++;
@@ -356,7 +400,8 @@ export async function runBackfill(
   log(
     `backfill done: ${stats.prs_scanned} PRs scanned · ${stats.reviews_imported} reviews ${dryRun ? "planned" : "imported"} · ` +
       `${stats.skipped_epoch} skipped (daemon era) · ${stats.skipped_existing} skipped (already imported) · ` +
-      `${stats.skipped_state} skipped (non-verdict state) · ${stats.meta_rows} PR meta rows`,
+      `${stats.skipped_state} skipped (non-verdict state) · ${stats.skipped_notice} skipped (the daemon's notices) · ` +
+      `${stats.triggers_repaired} trigger time(s) ${dryRun ? "to repair" : "repaired"} · ${stats.meta_rows} PR meta rows`,
   );
   return stats;
 }

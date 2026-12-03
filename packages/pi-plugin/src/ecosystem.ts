@@ -41,17 +41,13 @@
 import { classifyGitHubFailure, GitHubRequestError } from "./githubcore.js";
 import { codePath } from "./codespan.js";
 import type { GateResult } from "./gate.js";
-import {
-  isMigrationPath,
-  migrationGate as djangoMigrationGate,
-  type PrFile,
-} from "./heuristics.js";
+import { migrationGate as djangoMigrationGate } from "./heuristics.js";
 import type { CollisionCommentRecord } from "./storerows.js";
 import {
   collisionFingerprint,
   detectMigrationCollisions,
   collisionDependencyAdvice,
-  renamedDependencyReplacement,
+  renamedDependencyAdvice,
   renderMigrationCollisionComment,
   type MigrationCollision,
 } from "./migrations.js";
@@ -62,8 +58,10 @@ export type EcosystemName = "django" | "none";
 /** One round's facts, as the dispatch pre-check call site knows them. */
 export interface EcosystemRound {
   pr: number;
-  /** The PR's changed files (the files-API shape migrations.ts consumes). */
-  files: Array<{ filename: string; status?: string; patch?: string }>;
+  /** The PR's changed files (the files-API shape migrations.ts consumes).
+   * `truncated`: GitHub cut the list short, so a file past the cut is
+   * unseen — the listing cannot rule a migration out. */
+  files: Array<{ filename: string; status?: string; patch?: string }> & { truncated?: boolean };
   head_sha: string;
   base_ref: string;
   base_sha: string;
@@ -121,12 +119,25 @@ export type EcosystemPreCheckOutcome =
       status: "checked";
       collisions: MigrationCollision[];
       comment_withheld?: true;
+      /** Why it was withheld: an earlier delivery of this exact comment is
+       * unconfirmed (its call's answer was lost and its marker is not found
+       * on the PR), or the ledger holds a comment row it cannot read. Only
+       * the second is a ledger defect a person repairs. */
+      withheld_reason?: CommentWithheldReason;
       /** The collisions' COMMENT is not known to be on the PR: withheld,
        * guard-refused, or the gated call threw. The gate note then hands the
        * remedy to the session instead of claiming it was posted. */
       comment_undelivered?: true;
     }
   | { status: "degraded" };
+
+/** Why a checked round's collision COMMENT was withheld. */
+export type CommentWithheldReason = "unconfirmed_delivery" | "unreadable_comment_row";
+
+/** Did GitHub cut this file list short (the files API's `truncated` flag)? */
+export function filesTruncated(files: readonly unknown[]): boolean {
+  return (files as { truncated?: unknown }).truncated === true;
+}
 
 /** The slice of a RoundOrder the gate note renders from — structural, so a
  * full RoundOrder satisfies it as-is. */
@@ -140,8 +151,9 @@ export interface GateNoteFacts {
 export interface Ecosystem {
   readonly name: EcosystemName;
   /** The tier-forcing gate (heuristics: forces standard and flags the round's
-   * `migration_gate`). Pure and total; `none` is constantly false. */
-  migrationGate(files: PrFile[]): boolean;
+   * `migration_gate`). Pure and total; `none` is constantly false. A list
+   * flagged `truncated` (`filesTruncated`) cannot rule a migration out. */
+  migrationGate<F extends { filename: string }>(files: readonly F[]): boolean;
   /**
    * The round's pre-check, run by dispatch after the worktree is prepared and
    * BEFORE the session hears about the round. Total: resolves with an outcome
@@ -226,7 +238,7 @@ export function renderMigrationCollisionsNote(
     if (c.kind === "renamed-dependency") {
       const stale = c.stale_dependency ?? "";
       lines.push(
-        `- ${codePath(c.pr_path)} references renamed ${codePath(`"${stale}"`)} → in its dependencies ${renamedDependencyReplacement(c)}, keeping every other entry` +
+        `- ${codePath(c.pr_path)} references renamed ${codePath(`"${stale}"`)} → in its dependencies ${renamedDependencyAdvice(c)}` +
           (c.renumber ? `; rename to ${codePath(c.target_path)}` : ""),
       );
       continue;
@@ -314,7 +326,17 @@ async function djangoPreCheck(
   round: EcosystemRound,
 ): Promise<EcosystemPreCheckOutcome> {
   const log = io.log ?? (() => {});
-  const touchesMigrations = round.files.some((f) => isMigrationPath(f.filename));
+  // A list GitHub cut short may hide a migration past the cut: the check
+  // cannot run over the whole PR, so it degrades — the session is told to
+  // check collisions itself — rather than reading the cut as "none".
+  if (filesTruncated(round.files)) {
+    io.logEvent("migration_precheck_skipped", round.pr, {
+      head_sha: round.head_sha,
+      reason: "files_truncated",
+    });
+    return { status: "degraded" };
+  }
+  const touchesMigrations = djangoMigrationGate(round.files);
   if (!io.listBaseMigrations || !round.base_sha) {
     // Not a silent pass: the check is ~15% of all blockers and nothing else in
     // the pipeline catches the class, so a round that could not run it says so.
@@ -385,12 +407,20 @@ async function djangoPreCheck(
     log(
       `dispatch: #${round.pr} migration collision comment withheld — ${commented === "pending" ? "an earlier delivery is unconfirmed" : "an earlier comment row is unreadable"}`,
     );
+    const reason: CommentWithheldReason =
+      commented === "pending" ? "unconfirmed_delivery" : "unreadable_comment_row";
     io.logEvent("migration_collision_comment_withheld", round.pr, {
       head_sha: round.head_sha,
       fingerprint,
-      reason: commented === "pending" ? "unconfirmed_delivery" : "unreadable_comment_row",
+      reason,
     });
-    return { status: "checked", collisions, comment_withheld: true, comment_undelivered: true };
+    return {
+      status: "checked",
+      collisions,
+      comment_withheld: true,
+      withheld_reason: reason,
+      comment_undelivered: true,
+    };
   }
   let delivered = false;
   try {
@@ -465,7 +495,8 @@ async function djangoPreCheck(
 
 export const DJANGO_ECOSYSTEM: Ecosystem = {
   name: "django",
-  migrationGate: (files) => djangoMigrationGate(files),
+  // A list cut short cannot rule a migration out: the gate stays on.
+  migrationGate: (files) => djangoMigrationGate(files) || filesTruncated(files),
   preCheck: djangoPreCheck,
   missingMigrationNote: MISSING_MIGRATION_NOTE,
   gateNote: (facts) =>

@@ -1,4 +1,4 @@
-// ONE PR'S ARCHIVE PASS (docs/archiving.md §7): its live files into
+// ONE PR'S ARCHIVE PASS: its live files into
 // `archive/pr-<n>/`, verified, then — and only then — out of the live tree.
 //
 //   1. The ONE eligibility rule, fresh (the plan may be minutes old).
@@ -7,7 +7,7 @@
 //   3. The `archive_prs` row is committed — `archiving`, with the newest
 //      original mtime among the transcripts about to move — BEFORE the first
 //      byte leaves: from here the receipt guard reads an archived receipt as
-//      UNKNOWN, never as absent (§8.1).
+//      UNKNOWN, never as absent.
 //   4. Each transcript through the per-file protocol (`gzfile.ts`), one at a
 //      time, its manifest entry appended after its rename. A source the
 //      manifest already holds with the SAME identity is not read again (a
@@ -20,7 +20,7 @@
 //   6. The legacy `archive/pr-<n>/session.jsonl`: a verified duplicate (whole,
 //      or a byte-prefix) of the transcript `meta.json` names is removed, its
 //      `duplicate_removed` entry committed BEFORE the unlink; anything else is
-//      gzipped and kept (§7.5).
+//      gzipped and kept.
 //   7. Eligibility again, in two steps: the async worker-liveness probe and inject
 //      listing, then — synchronously, before EACH unlink — the registry, the
 //      births and every database clause. A reopen at any point stops the
@@ -36,25 +36,27 @@
 // a restore waiting for the mutex, `stop()` — between two unlinks only the
 // last two, as a store pass does); a stopped PR stays `archiving`
 // and the next pass resumes it — every step is idempotent. Disk is checked
-// before each file (§7.7). Nothing here spawns, injects, wakes or kills a
+// before each file. Nothing here spawns, injects, wakes or kills a
 // session (rule 9), and nothing reads or writes memory.
 import {
   prepareDuplicateCount,
   finishDuplicateCount,
   recoverDuplicateCounts,
 } from "./duplicatecounts.js";
-import { mkdir, readdir, rmdir } from "node:fs/promises";
+import { mkdir, readdir } from "node:fs/promises";
 import { basename, dirname, join, relative } from "node:path";
 import type { StateStore } from "../state.js";
 import { yieldToLoop } from "@quickchatai/pi-quickreview/src/yieldloop.js";
 import {
   BUNDLE_RECORD_MAX_BYTES,
+  bundleCommandOf,
   readBundleRecords,
   writeBundle,
   type BundleSource,
 } from "./bundle.js";
 import {
   archiveFileSize,
+  archiveHeld,
   archiveStamp,
   bundleName,
   bundlePassOf,
@@ -73,7 +75,15 @@ import {
   type Packed,
 } from "./archivewrite.js";
 import { prEligibility, type OutsideFacts } from "./eligibility.js";
-import { fsyncDir, sameIdentity, unlinkIfPresent, type FileIdentity } from "./fsutil.js";
+import {
+  fsyncDir,
+  findBySessionFile,
+  removeEmptyDir,
+  sameIdentity,
+  unlinkIfPresent,
+  verifyGzip,
+  type FileIdentity,
+} from "./fsutil.js";
 import {
   fileDigestWithPrefix,
   identityOrNull,
@@ -84,6 +94,7 @@ import {
 } from "./gzfile.js";
 import {
   ManifestUnreadable,
+  duplicateKey,
   cloneManifest,
   readManifest,
   referencedArchives,
@@ -154,16 +165,6 @@ interface Unlink {
   identity: { dev: number | null; ino: number | null; bytes: number; mtime_ms: number };
 }
 
-/** Non-recursive rmdir: an emptied dir goes, anything else stays. */
-async function rmdirQuiet(dir: string): Promise<boolean> {
-  try {
-    await rmdir(dir);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 /** Archive one PR. Never throws for a refusal (held/partial say why); an
  * unexpected I/O failure throws and leaves the row `archiving` (the guard
  * armed) for the next pass. */
@@ -224,7 +225,8 @@ export async function archivePr(deps: PrPassDeps, pr: number): Promise<PrPassRes
     );
     return held("manifest_unreadable");
   }
-  res.duplicatesRemoved += await recoverDuplicateCounts(store, pr, join(dir, "session.jsonl"));
+  const legacyCopy = join(dir, "session.jsonl");
+  res.duplicatesRemoved += await recoverDuplicateCounts(store, pr, (p) => p === legacyCopy);
   let index = settledIndex(manifest);
   const sessionDir = join(deps.sessionsRoot, subject);
 
@@ -353,13 +355,13 @@ export async function archivePr(deps: PrPassDeps, pr: number): Promise<PrPassRes
   let incomplete = false;
 
   // The legacy copy compares against ONE transcript: meta.json's
-  // session_file, else the newest (§7.5).
+  // session_file, else the newest.
   const legacyCmp = inv.legacy ? await legacySource(dir, root, transcripts, index) : null;
   let legacySrc: { bytes: number; sha256: string; prefixSha256: string | null } | null = null;
 
   /**
    * One file through the protocol (`placeArchive`): its base name while no
-   * entry references that, else the first `.v<k>` no entry references (§7.6)
+   * entry references that, else the first `.v<k>` no entry references
    * — a name that EXISTS on disk unreferenced is an orphan a crash left
    * between a rename and its entry, adopted, kept under its own entry
    * (`entryOf`) or redone there, never skipped.
@@ -400,7 +402,9 @@ export async function archivePr(deps: PrPassDeps, pr: number): Promise<PrPassRes
   /**
    * The entry for a freshly verified gzip at `dest` — unless an earlier entry
    * of the SAME source already holds these exact bytes (sha256 and length) in
-   * an archive file on disk. Then the new gzip is a proven duplicate: it is
+   * an archive file on disk at its recorded size that decompresses to them
+   * now (a damaged one holds nothing). Then the new gzip is a proven
+   * duplicate: it is
    * removed and a `reused` entry points at the one already there, so a file
    * whose identity changed with its bytes unchanged (a restore that died
    * before recording it, a tree copy or migration that renumbered every
@@ -423,7 +427,14 @@ export async function archivePr(deps: PrPassDeps, pr: number): Promise<PrPassRes
         e.archive !== dest &&
         e.sha256 === p.sha256 &&
         e.bytes === p.bytes &&
-        (await archiveFileSize(dir, e.archive)) !== null
+        (await archiveHeld(dir, e.archive, e.gz_bytes)) &&
+        (
+          await verifyGzip(
+            join(dir, e.archive),
+            { bytes: p.bytes, sha256: p.sha256 },
+            { bytesPerS: deps.bytesPerS, signal },
+          )
+        ).kind === "verified"
       ) {
         held = e;
         break;
@@ -579,15 +590,7 @@ export async function archivePr(deps: PrPassDeps, pr: number): Promise<PrPassRes
           class: cls,
           ...(f.snapshot ? { snapshot: true as const } : {}),
           ...("command" in f && f.command
-            ? {
-                session_command: {
-                  id: f.command.id,
-                  kind: f.command.kind,
-                  round_no: f.command.round_no,
-                  status: f.command.status,
-                  payload_sha256_ok: f.command.payload_sha256 === p.sha256,
-                },
-              }
+            ? { session_command: bundleCommandOf(f.command, p.sha256) }
             : {}),
         });
         const out = await archiveOne(f.path, rel, id, `files/${rel}.gz`, undefined, entryOf);
@@ -660,7 +663,7 @@ export async function archivePr(deps: PrPassDeps, pr: number): Promise<PrPassRes
     }
   }
 
-  // 6. The legacy copy (§7.5).
+  // 6. The legacy copy.
   let duplicate: {
     match: "exact" | "prefix";
     of: string;
@@ -720,7 +723,14 @@ export async function archivePr(deps: PrPassDeps, pr: number): Promise<PrPassRes
             identity: identityFields(legacyId),
           });
         else {
-          stop = deps.stopReason() ?? (await deps.diskFor(legacyId.size));
+          // A copy compared in this pass is the file in hand: only the stops
+          // an unlink obeys (the archiver stopping, a restore waiting) and the
+          // disk keep it from its gzip — never a budget or a load hold the
+          // compare itself may have outlasted.
+          const compared = srcArchived && legacyCmp !== null;
+          stop =
+            (compared ? unlinkStopOf(deps.stopReason()) : deps.stopReason()) ??
+            (await deps.diskFor(legacyId.size));
           if (!stop) {
             const meta = await readSessionMeta(dir);
             const baseRel = legacyArchiveName(meta.archived_at, legacyId.mtimeMs);
@@ -819,12 +829,9 @@ export async function archivePr(deps: PrPassDeps, pr: number): Promise<PrPassRes
           duplicate_of: dup.of,
           match: dup.match,
         };
+        const key = duplicateKey(entry);
         const recorded = manifest.entries.some(
-          (e) =>
-            e.kind === "duplicate_removed" &&
-            e.path === entry.path &&
-            e.bytes === entry.bytes &&
-            e.sha256 === entry.sha256,
+          (e) => e.kind === "duplicate_removed" && duplicateKey(e) === key,
         );
         if (!recorded) {
           await commit((next) => next.entries.push({ pass: passId, ...entry, removed_at: now() }));
@@ -921,7 +928,7 @@ export async function archivePr(deps: PrPassDeps, pr: number): Promise<PrPassRes
     });
   }
   // Emptied directories, deepest first, never recursively.
-  if (removed.size > 0) for (const d of inv.dirs) await rmdirQuiet(d);
+  if (removed.size > 0) for (const d of inv.dirs) await removeEmptyDir(d);
 
   const complete = !incomplete;
   res.outcome = complete ? "archived" : unlinkStop ? "held" : "partial";
@@ -953,9 +960,10 @@ function bundleRemovals(m: Manifest): Map<string, Set<string>> {
 }
 
 /**
- * Which transcript the legacy copy is checked against (§7.5): the one
+ * Which transcript the legacy copy is checked against: the one
  * `meta.json`'s `session_file` names (by path under this root, else by name),
- * else the newest of the PR's transcripts, live or archived.
+ * else the newest of the PR's transcripts, live or archived. Only `*.jsonl`
+ * names are candidates: a rotated-aside transcript never is.
  */
 async function legacySource(
   dir: string,
@@ -964,18 +972,15 @@ async function legacySource(
   index: ReadonlyMap<string, SettledRecord>,
 ): Promise<{ rel: string } | null> {
   const cands = new Map<string, number>();
-  for (const t of live) cands.set(t.rel, t.id.mtimeMs);
+  for (const t of live) if (t.rel.endsWith(".jsonl")) cands.set(t.rel, t.id.mtimeMs);
   for (const r of index.values())
     if (r.kind === "transcript" && !r.legacy && r.source.endsWith(".jsonl") && !cands.has(r.source))
       cands.set(r.source, r.mtime_ms);
   if (cands.size === 0) return null;
   const meta = await readSessionMeta(dir);
   if (meta.session_file) {
-    const rel = relative(root, meta.session_file);
-    if (cands.has(rel)) return { rel };
-    const name = basename(meta.session_file);
-    const byName = [...cands.keys()].find((c) => basename(c) === name);
-    if (byName) return { rel: byName };
+    const hit = findBySessionFile(cands.keys(), (c) => c, root, meta.session_file);
+    if (hit !== undefined) return { rel: hit };
   }
   let best: { rel: string; m: number } | null = null;
   for (const [rel, m] of cands)

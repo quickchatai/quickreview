@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ScanTriage } from "../src/setup/triage.js";
 import { stateHomeFs } from "../src/setup/adapters.js";
-import { SCAN_STOP_FILE } from "../src/setup/scanreport.js";
+import { RUN_FILE, SCAN_STOP_FILE } from "../src/setup/scanreport.js";
 import {
   SCAN_ROUTE_SCRIPT,
   detachDriver,
@@ -293,6 +293,21 @@ describe("status", () => {
     expect(polls).toBe(2);
     expect(w.code).toBe(1);
     expect(w.json.run).toMatchObject({ id: started.run.id, display: "stopped" });
+  });
+
+  // MUTATION: restore `s.run === null ||` to the --wait exit rule in
+  // scanverbs.ts — an unreadable run record reads as an ended scan, and this fails.
+  it("--wait on a run record it cannot read is a failure, never an ended scan", async () => {
+    const rig = scanRig({ dir });
+    const h = harness(rig);
+    mkdirSync(join(rig.home, "scan"), { recursive: true });
+    writeFileSync(join(rig.home, RUN_FILE), "{ not json");
+    const w = await h.run(["status", "--wait"], true);
+    expect(w.json.ok).toBe(false);
+    expect(w.code).toBe(1);
+    // Nothing recorded at all is still a scan that is not running.
+    const clean = harness(scanRig({ dir: join(dir, "clean") }));
+    expect((await clean.run(["status", "--wait"], true)).code).toBe(0);
   });
 
   it("--wait gives up at --timeout with exit 3", async () => {
@@ -669,16 +684,19 @@ describe("the foreground driver", () => {
 
 describe("the detached driver launch", () => {
   class FakeChild extends EventEmitter {
+    pid = 4242;
     disconnect = vi.fn();
     unref = vi.fn();
-    kill = vi.fn(() => true);
+    kill = vi.fn((): boolean => true);
   }
 
-  function launch(opts: { timeoutMs?: number; logMax?: number } = {}) {
+  function launch(
+    opts: { timeoutMs?: number; logMax?: number; env?: NodeJS.ProcessEnv; launchCwd?: string } = {},
+  ) {
     const home = join(dir, "state");
     const child = new FakeChild();
     const calls: Array<{ command: string; args: string[]; options: Record<string, unknown> }> = [];
-    const detach = detachDriver({ QCR_ROOT: "/app/root" }, home, {
+    const detach = detachDriver(opts.env ?? { QCR_ROOT: "/app/root" }, home, {
       spawn: (command, args, options) => {
         calls.push({ command, args, options: options as Record<string, unknown> });
         return child as never;
@@ -688,10 +706,16 @@ describe("the detached driver launch", () => {
       script: "/app/root/dist/src/cli.js",
       timeoutMs: opts.timeoutMs ?? 60_000,
       ...(opts.logMax !== undefined ? { logMax: opts.logMax } : {}),
+      ...(opts.launchCwd !== undefined ? { launchCwd: opts.launchCwd } : {}),
     });
     return { home, child, calls, detach };
   }
 
+  // The detached driver is a host driver by construction, whatever made it
+  // one (`--sandbox host`, or the config): it is told so, or a config that
+  // says "docker" sends its run through the sandbox's route and refuses the
+  // host model the preview showed (`foregroundMismatch`).
+  // MUTATION: drop "--sandbox", "host" from detachDriver's child argv — this fails.
   it("runs this CLI again under the same node flags, from the app root, detached with IPC", async () => {
     const { child, calls, detach } = launch();
     const pending = detach(["start", "--key", "k"]);
@@ -707,6 +731,8 @@ describe("the detached driver launch", () => {
       "start",
       "--key",
       "k",
+      "--sandbox",
+      "host",
       "--foreground",
       "--json",
     ]);
@@ -714,6 +740,41 @@ describe("the detached driver launch", () => {
     expect((calls[0]!.options.stdio as unknown[])[3]).toBe("ipc");
     expect(child.disconnect).toHaveBeenCalled();
     expect(child.unref).toHaveBeenCalled();
+  });
+
+  // The driver runs from the app root, the plan from wherever it was typed:
+  // a path the env gives relative to the cwd is made absolute against the
+  // launch's cwd, so the driver reads the config (and checkout) the plan read.
+  // A value read only when absolute (a home override) or one with a `~` is
+  // handed on as it is: its meaning does not depend on the cwd.
+  // MUTATION: hand the child `env` as it is in detachDriver — the driver
+  // reads conf/config.toml under the app root and this fails.
+  it("hands the driver relative path env made absolute against the launch's cwd", async () => {
+    const { child, calls, detach } = launch({
+      env: {
+        QCR_ROOT: "app",
+        QCR_CONFIG: "conf/config.toml",
+        QCR_REVIEWED_REPO: "../repo",
+        QCR_TRACKER_DIR: "/abs/tracker",
+        QC_SECRETS_DIR: "~/secrets",
+        QCR_STATE_HOME: "rel-state",
+      },
+      launchCwd: "/work/here",
+    });
+    const pending = detach(["start", "--key", "k"]);
+    child.emit("exit", 1);
+    await pending;
+    expect(calls[0]!.options).toMatchObject({
+      cwd: "/work/here/app",
+      env: {
+        QCR_ROOT: "/work/here/app",
+        QCR_CONFIG: "/work/here/conf/config.toml",
+        QCR_REVIEWED_REPO: "/work/repo",
+        QCR_TRACKER_DIR: "/abs/tracker",
+        QC_SECRETS_DIR: "~/secrets",
+        QCR_STATE_HOME: "rel-state",
+      },
+    });
   });
 
   it("a driver that exits before it started is a refusal naming its log", async () => {
@@ -736,6 +797,20 @@ describe("the detached driver launch", () => {
       ok: false,
       errors: [expect.stringMatching(/did not say it started within/)],
     });
+  });
+
+  // Honest-unknown, as the sandboxed launch says of its container: a driver
+  // the timeout could not signal is not reported as stopped.
+  // MUTATION: ignore `child.kill`'s answer in detachDriver's timer — the
+  // refusal says "it was stopped" over a signal that never went, and this fails.
+  it("a silent driver the timeout could not signal is said to be possibly still running", async () => {
+    const { child, detach } = launch({ timeoutMs: 5 });
+    child.kill.mockReturnValue(false);
+    const r = await detach(["start", "--key", "k"]);
+    const why = (r as { errors: string[] }).errors[0]!;
+    expect(why).toMatch(/did not say it started within/);
+    expect(why).not.toMatch(/it was stopped/);
+    expect(why).toMatch(/could not be signalled to stop, and may still be running \(pid 4242\)/);
   });
 
   it("a driver log past its bound is rotated before the next driver appends", async () => {
@@ -972,7 +1047,13 @@ describe("--model and the scan's route on the verbs", () => {
 
   it("stage 2 is proposed and started under one model, and says which", async () => {
     const h = routedHarness();
-    await calibrate(h);
+    // Stage 2 is priced from stage 1 measured on its own model.
+    const first = await h.run(["preview", "--model", "p/m"], true);
+    const calibrated = await h.run(
+      ["start", "--key", first.json.preview.key, "--model", "p/m", "--foreground"],
+      true,
+    );
+    expect(calibrated.code).toBe(0);
     const rowsFile = join(dir, "rows.json");
     writeFileSync(
       rowsFile,
@@ -990,7 +1071,10 @@ describe("--model and the scan's route on the verbs", () => {
       true,
     );
     expect(other.code).toBe(1);
-    expect(other.json.errors[0]).toMatch(/the plan changed since the proposal/);
+    // The default route has no stage-1 price of its own: refused either way.
+    expect(other.json.errors[0]).toMatch(
+      /the plan changed since the proposal|no measured price for any scan lens/,
+    );
     const s = await h.run(
       ["stage2", "start", "--key", p.json.proposal.key, "--model", "p/m", "--foreground"],
       true,
@@ -1297,7 +1381,26 @@ describe("the scan's route, resolved where the login is (scanRoutePort)", () => 
     expect(await host.port({ run: true, ask: false })).not.toHaveProperty("login");
     // A driver inside the sandbox reads the mounted login in its own process.
     host.world.env["QCR_SCAN_AUTH_SRC"] = "/mnt/pi";
+    host.world.env["QCR_SCAN_COMPANION_LOGIN"] = "1";
     expect(await host.port({ run: true, ask: false })).toMatchObject({ login: "qcr scan login" });
+  });
+
+  // The release wrapper's container is a scan sandbox too, over a mounted
+  // login, but that login is the wrapper's own `qcr-login` volume, which
+  // `qcr login` signs in; its `qcr scan login` has no docker to reach a
+  // companion with. Only a launch over the companion's login says so.
+  // MUTATION: name SANDBOX_LOGIN whenever QCR_SCAN_AUTH_SRC is set (the
+  // marker unread) — the wrapper's plan says `qcr scan login` and this fails.
+  it("a refusal read in the release wrapper's container names its own way in, never `qcr scan login`", async () => {
+    const refused: ScanRouteAnswer = {
+      result: { ok: false, refusal: { code: "no-credential" } },
+      refusal: "pi has no model credential. Run `qcr login`.",
+    };
+    const wrapped = world({ answer: refused });
+    wrapped.world.env["QCR_IN_SCAN_SANDBOX"] = "1";
+    wrapped.world.env["QCR_SCAN_AUTH_SRC"] = "/qcr-login";
+    expect(await wrapped.port({ run: false, ask: false })).not.toHaveProperty("login");
+    expect(await wrapped.port({ run: true, ask: false })).not.toHaveProperty("login");
   });
 
   // Honest-unknown: a sandbox that does not answer is no route and no "no
