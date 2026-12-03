@@ -12,8 +12,8 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { digestHeadline } from "./digest.js";
-import { signBody } from "./webhook.js";
+import { digestHeadline } from "./digestheadline.js";
+import { signBody } from "./webhooksignature.js";
 
 export interface ProbeResult {
   /** The checklist item marker: ①…⑨. */

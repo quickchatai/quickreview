@@ -528,7 +528,7 @@ describe("the companion's view.json carries the block (null when unread)", () =>
         "reviewer/ls": { total: 2, ok: 2, absent: 0, conflict: 0, auth_failed: 0, failed: 0 },
       },
     });
-    expect(v.memory).toEqual(b);
+    expect(v.memory).toEqual({ ...b, serving_phrase: servingPhrase(b.serving) });
     expect(v.memory_tui_requests).toEqual({
       "reviewer/ls": { total: 2, ok: 2, absent: 0, conflict: 0, auth_failed: 0, failed: 0 },
     });

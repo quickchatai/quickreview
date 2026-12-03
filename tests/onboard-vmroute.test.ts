@@ -1534,7 +1534,7 @@ describe("the go-live flip on the server route", () => {
     inventoryHost = ALIAS,
     deployed: unknown = RECORD(),
     updateStatus?: ProcessResult,
-  ): { engine: OnboardingEngine; deploys: string[][] } {
+  ): { engine: OnboardingEngine; deploys: string[][]; drains: string[] } {
     seedChoices({
       ...VM_CHOICES,
       [PROOF_CHOICE_KEY]: PROOF,
@@ -1542,9 +1542,20 @@ describe("the go-live flip on the server route", () => {
     });
     writeFileSync(inventoryPath(root), `[quickreview]\n${inventoryHost}\n`);
     const deploys: string[][] = [];
+    const drains: string[] = [];
     const runner = {
       run: async (cmd: string, args: string[]): Promise<ProcessResult> => {
         const line = args.join(" ");
+        // A release now establishes drain through the operator command inbox
+        // before it ships. Model the write and the daemon's receipt separately.
+        if (line.includes("onboard-drain.result.json")) {
+          drains.push("receipt");
+          return { code: 0, stdout: JSON.stringify({ ok: true, draining: true }), stderr: "" };
+        }
+        if (line.includes("onboard-drain.json") && line.includes('"command":"drain"')) {
+          drains.push("write");
+          return { code: 0, stdout: "", stderr: "" };
+        }
         if (line.includes("docker ps"))
           return {
             code: 0,
@@ -1572,6 +1583,7 @@ describe("the go-live flip on the server route", () => {
     };
     const stream: StreamRunner = {
       run: async (cmd, args) => {
+        expect(drains).toEqual(["write", "receipt"]);
         deploys.push([cmd, ...args]);
         return { code: 0, stdout: "", stderr: "" };
       },
@@ -1579,6 +1591,7 @@ describe("the go-live flip on the server route", () => {
     return {
       engine: new OnboardingEngine([goLiveStep({ stream })], baseAdapters(runner)),
       deploys,
+      drains,
     };
   }
 
@@ -1589,6 +1602,7 @@ describe("the go-live flip on the server route", () => {
       confirm: GO_LIVE_CONFIRMATION,
     });
     expect(result.ok).toBe(true);
+    expect(h.drains).toEqual(["write", "receipt"]);
     expect(loadConfig(join(root, "config.toml")).dry_run).toBe(false);
     // On this route the deploy IS the restart: the daemon reads the config the
     // deploy ships, so a hand-rolled `docker restart` would leave it stale.

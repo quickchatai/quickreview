@@ -587,7 +587,12 @@ describe("ov.conf — the sidecar renders the document, executed", () => {
         writeFileSync(join(dir, "secrets", "openviking_root_key"), "root-secret\n");
       },
     ],
-    ["local embedder, root key missing (dev fallback, said aloud)", () => undefined],
+    [
+      "local embedder with explicit dev auth",
+      (env) => {
+        env.QCR_OV_AUTH_MODE = "dev";
+      },
+    ],
     [
       "a project .env from an older release names the retired model under local",
       (env) => {
@@ -609,8 +614,10 @@ describe("ov.conf — the sidecar renders the document, executed", () => {
       },
     ],
     [
-      "hosted opt-in with no key file (rendered without one, never switched)",
+      "hosted opt-in with no embedding key file (rendered without one, never switched)",
       (env) => {
+        mkdirSync(join(dir, "secrets"), { recursive: true });
+        writeFileSync(join(dir, "secrets", "openviking_root_key"), "root-secret\n");
         env.QCR_OV_EMBEDDING_PROVIDER = "openai";
         env.QCR_OV_EMBEDDING_MODEL = "text-embedding-3-small";
         env.QCR_OV_EMBEDDING_DIMENSION = "1536";
@@ -665,18 +672,21 @@ describe("ov.conf — the sidecar renders the document, executed", () => {
     expect(conf.extraction_enabled ?? conf.storage?.extraction_enabled).toBeUndefined();
   });
 
-  it("a missing root key renders no ov.conf and says so: auth is never dropped to dev", () => {
-    const home = join(dir, "home");
-    mkdirSync(home, { recursive: true });
-    const conf = join(home, "ov.conf");
-    const r = spawnSync(process.execPath, [join(root, "scripts/openviking-ov-conf.mjs")], {
-      env: { ...baseEnv(), OPENVIKING_CONF: conf },
-      encoding: "utf8",
-    });
-    expect(r.status).toBe(1);
-    expect(r.stderr).toContain("refusing to render an unauthenticated server");
-    expect(existsSync(conf)).toBe(false);
-  });
+  it.each(["local", "openai"])(
+    "a missing root key with %s renders no ov.conf: auth is never dropped to dev",
+    (provider) => {
+      const home = join(dir, "home");
+      mkdirSync(home, { recursive: true });
+      const conf = join(home, "ov.conf");
+      const r = spawnSync(process.execPath, [join(root, "scripts/openviking-ov-conf.mjs")], {
+        env: { ...baseEnv(), QCR_OV_EMBEDDING_PROVIDER: provider, OPENVIKING_CONF: conf },
+        encoding: "utf8",
+      });
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain("refusing to render an unauthenticated server");
+      expect(existsSync(conf)).toBe(false);
+    },
+  );
 
   it("a stale .env model under local is ignored: the pinned model renders, and it says so", () => {
     mkdirSync(join(dir, "secrets"), { recursive: true });

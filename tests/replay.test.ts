@@ -588,7 +588,7 @@ describe("selfscan2: replay harness faults and isolation", () => {
     io.readFile = (path) => (path.endsWith(FINDINGS_FILE) ? "{broken json" : null);
     const lines: string[] = [];
     await replayer(io, { baseClone: REPO, log: (line) => lines.push(line) }).replay(c());
-    expect(lines.join("\n")).toMatch(/invalid.*findings\.json|findings\.json.*invalid/);
+    expect(lines.join("\n")).toMatch(/findings file unusable at .*findings\.json/);
     expect(lines.join("\n")).toMatch(/JSON|position|property/i);
   });
 

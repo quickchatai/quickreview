@@ -27,6 +27,7 @@ export const BAKED_PATHS = [
   "profiles",
   "docker/companion",
   "docker/vm/tmux.conf",
+  "docker/pi-settings-lib.cjs",
   "config.example.toml",
 ] as const;
 

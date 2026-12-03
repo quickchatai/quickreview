@@ -568,7 +568,7 @@ describe("the provisioning embedder: a dead one ends the wait, and never blocks 
     // Every report — a failure's and the finished one — goes out through
     // finish(), which folds the notes in.
     expect(mainBody).toMatch(
-      /const finish = \(report\) =>[\s\S]*?errors: \[\.\.\.new Set\(\[\.\.\.\(report\.errors \?\? \[\]\), \.\.\.notes\]\)\]/,
+      /const finish = \(report\) =>[\s\S]*?errors:\s*\[\s*\.\.\.new Set\(\[\s*\.\.\.\(report\.errors \?\? \[\]\),\s*\.\.\.notes,/,
     );
   });
 });

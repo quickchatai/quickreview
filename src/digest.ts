@@ -13,8 +13,8 @@ import {
   type CancellationTally,
   type StateStore,
 } from "./state.js";
-
-export const HEADLINE_MAX = 200;
+import { digestHeadline } from "./digestheadline.js";
+export { digestHeadline, HEADLINE_MAX } from "./digestheadline.js";
 
 export function defaultDigestDir(): string {
   return join(sandboxRoot(), DIGEST_DIR_NAME);
@@ -41,22 +41,6 @@ export function digestWritten(date: string, digestDir: string = defaultDigestDir
 /** digest/<date>.md — the one spelling of a day's digest file. */
 function digestPath(date: string, digestDir: string): string {
   return join(digestDir, `${date}.md`);
-}
-
-/** A Markdown ATX heading: one to six `#`, then a space or the line's end. A
- * line that opens on a PR reference (`#6385 merged`) is prose. */
-const ATX_HEADING = /^#{1,6}(?:[ \t]|$)/;
-
-/** First non-empty, non-heading line, trimmed and truncated to 200 chars. */
-export function digestHeadline(content: string): string | undefined {
-  for (const raw of content.split("\n")) {
-    const line = raw.trim();
-    if (!line) continue;
-    if (ATX_HEADING.test(line)) continue;
-    if (/^[-=]{3,}$/.test(line)) continue; // setext underline / rule
-    return line.length > HEADLINE_MAX ? line.slice(0, HEADLINE_MAX) : line;
-  }
-  return undefined;
 }
 
 /** Newest digest/<date>.md file name (lexicographic == chronological). */

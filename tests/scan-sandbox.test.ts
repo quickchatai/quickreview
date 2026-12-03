@@ -367,7 +367,12 @@ describe("the one-shot entrypoint mode", () => {
     mkdirSync(join(home, ".pi", "agent"), { recursive: true });
     execFileSync(process.execPath, ["-"], {
       input: m[1],
-      env: { PATH: process.env.PATH ?? "", HOME: home, QCR_ENTRY_MODE: "oneshot" },
+      env: {
+        PATH: process.env.PATH ?? "",
+        HOME: home,
+        QCR_ENTRY_MODE: "oneshot",
+        QCR_PI_SETTINGS_LIB: resolve(root, "docker/pi-settings-lib.cjs"),
+      },
       stdio: ["pipe", "pipe", "pipe"],
     });
     const settings = JSON.parse(

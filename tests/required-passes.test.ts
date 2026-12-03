@@ -998,6 +998,9 @@ describe("parsePlan", () => {
   it("treats an array with non-object rows as unreadable", async () => {
     const { parsePlan } = await import("../src/requiredpasses.js");
     expect(parsePlan("[null]")).toBeNull();
-    expect(parsePlan('[{"lens":"pass-baseline","required":true}]')).toHaveLength(1);
+    expect(parsePlan('[{"lens":"pass-baseline","required":true}]')).toBeNull();
+    expect(
+      parsePlan('[{"lens":"pass-baseline","agent":"pass-baseline--standard","required":true}]'),
+    ).toHaveLength(1);
   });
 });

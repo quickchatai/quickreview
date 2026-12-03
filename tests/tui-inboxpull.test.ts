@@ -240,7 +240,9 @@ describe("pullCompanionInbox", () => {
     const { ssh } = localRunner();
     const res = await pullCompanionInbox(deps(ssh));
     expect(res.delivered).toHaveLength(1);
-    expect(res.skipped).toBe(2);
+    // The remote age-ordered listing omits files without a timestamp.
+    // The alien row is returned and rejected by the local parser.
+    expect(res.skipped).toBe(1);
     expect(readdirSync(companionInboxDir(root)).sort()).toEqual(["alien.json", "broken.json"]);
   });
 

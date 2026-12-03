@@ -1470,17 +1470,19 @@ describe("companion image", () => {
   // array the skills are plain files the system prompt has to name one at a
   // time — no descriptions in context, no invocation, no progressive
   // disclosure. The skills are DATA of the checkout, so they stay on /workspace.
+  const settingsPolicy = readFileSync(resolve(root, "docker/pi-settings-lib.cjs"), "utf8");
+
   it("registers the vendored skill set with pi, guarded on the dir existing", () => {
     expect(entrypoint).toContain(
-      'const skillDirs = ["/workspace/.claude/skills", "/workspace/skills/companion"]',
+      'lib.registerSkillDirs(cfg, ["/workspace/.claude/skills", "/workspace/skills/companion"]',
     );
-    expect(entrypoint).toMatch(/if \(!Array\.isArray\(cfg\.skills\)\) cfg\.skills = \[\]/);
+    expect(settingsPolicy).toMatch(/if \(!Array\.isArray\(cfg\.skills\)\) cfg\.skills = \[\]/);
     // Degrade, never wedge: an unmounted /workspace leaves the companion
     // under-equipped, not unable to start.
-    expect(entrypoint).toMatch(/fs\.existsSync\(d\)/);
+    expect(settingsPolicy).toMatch(/fs\.existsSync\(d\)/);
     // Dedupe — the volume carries settings.json across every restart.
-    expect(entrypoint).toMatch(/cfg\.skills\.includes\(d\)/);
-    expect(entrypoint).toMatch(/cfg\.skills\.push\(d\)/);
+    expect(settingsPolicy).toMatch(/cfg\.skills\.includes\(d\)/);
+    expect(settingsPolicy).toMatch(/cfg\.skills\.push\(d\)/);
     // `/skill:<name>` from pi's own input line: the companion column is a
     // terminal, so the operator's `/` commands land in pi. Unconditional,
     // because seed-only-if-absent stops landing keys once pi writes settings.
@@ -1492,7 +1494,7 @@ describe("companion image", () => {
       expect(entrypoint).toContain(`cfg.${k} =`);
     // Registered before the file is written.
     expect(entrypoint.indexOf("atomicJsonWrite(file, cfg)")).toBeGreaterThan(
-      entrypoint.indexOf("cfg.skills.push(d)"),
+      entrypoint.indexOf("lib.registerSkillDirs(cfg,"),
     );
   });
 
@@ -1520,7 +1522,8 @@ describe("companion image", () => {
   it("registers our own skills tree as a second entry, guarded independently", () => {
     expect(entrypoint).toContain('"/workspace/skills/companion"');
     // Each missing dir says so on its own line: the two degrade independently.
-    expect(entrypoint).toMatch(/is missing - its skills are not registered/);
+    expect(settingsPolicy).toContain('is missing - " + missingNote');
+    expect(entrypoint).toContain('"its skills are not registered."');
   });
 
   // A registration pointing at nothing is worse than none (same rule as the
@@ -1696,8 +1699,11 @@ describe("lens tools (companion)", () => {
     expect(entry).toContain(
       'QCR_COMPANION_AGENTS="${QCR_COMPANION_AGENTS:-$APP/docker/companion/agents}"',
     );
-    expect(entry).toContain("fs.symlinkSync(companionAgents, agentsLink)");
-    expect(entry).toContain("is not a symlink - NOT touching it");
+    expect(entry).toContain("lib.linkAgentsDir(agentsLink, companionAgents)");
+    const policy = readFileSync(resolve(root, "docker/pi-settings-lib.cjs"), "utf8");
+    expect(policy).toContain("fs.symlinkSync(target, link)");
+    expect(policy).toContain("st && !st.isSymbolicLink()");
+    expect(policy).toContain("is not a symlink - NOT touching it");
     // The image carries the set, so the link target exists in a container.
     const dockerfile = readFileSync(resolve(root, "docker/Dockerfile"), "utf8");
     expect(dockerfile).toContain("COPY docker/companion/agents ./docker/companion/agents");

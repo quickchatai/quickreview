@@ -93,10 +93,13 @@ describe("wire.ts: the memory phase is actually connected", () => {
     expect(wire).toMatch(/writeInbox:\s*pinWatch \? pinWatch\.wrapInject/);
   });
 
+  // MUTATION: rename the pair's onReady hook in wire.ts — this fails.
   it("the daemon materializes the memory root when the server comes up", () => {
     // Without this the daemon's first sweep on a fresh server lists a root
     // that does not exist and leans on how the server spells a missing one.
-    expect(wire).toMatch(/new OpenVikingSupervisor\(\{[\s\S]*?onReady:[\s\S]*?ensureWritable\(\)/);
+    expect(wire).toMatch(
+      /startOpenVikingPair\(\{[\s\S]*?server: \{[\s\S]*?onReady:[\s\S]*?ensureWritable\(\)/,
+    );
   });
 
   // The daemon reads the reviewer key where provisioning put it, under
@@ -272,17 +275,22 @@ describe("wire.ts: bounded sessions, shed load", () => {
 // with nothing on its api_base: every search and every new vector fails while
 // the server itself looks up. The tripwire is structural, like the rest.
 describe("wire.ts: the local English embedder is actually connected", () => {
+  // MUTATION: set startGate.maxWaitMs to 0 in openviking/stack.ts — this fails.
   it("the embedder supervisor starts BEFORE the server, and gates the server's first start, bounded", () => {
-    const embedderAt = wire.indexOf(
-      "new LocalEmbedderSupervisor({ cfg: cfg.openviking, repoRoot: root, log })",
+    expect(wire).toMatch(
+      /startOpenVikingPair\(\{\s*cfg: cfg\.openviking,\s*repoRoot: root,\s*log,/,
     );
-    const serverAt = wire.indexOf("openviking = new OpenVikingSupervisor({");
+    expect(wire).toContain("localEmbedder = pair.embedder;");
+    expect(wire).toContain("openviking = pair.server;");
+    const stack = readFileSync(join(process.cwd(), "src/openviking/stack.ts"), "utf8");
+    const embedderAt = stack.indexOf("embedder.start();");
+    const serverAt = stack.indexOf("new OpenVikingSupervisor({");
     expect(embedderAt).toBeGreaterThan(0);
     expect(embedderAt).toBeLessThan(serverAt);
-    expect(wire).toMatch(/localEmbedder\.start\(\);/);
-    expect(wire).toMatch(
-      /new OpenVikingSupervisor\(\{[\s\S]*?startGate: \{\s*open: \(\) => embedderForGate\.gateOpen\(\),\s*maxWaitMs: EMBEDDER_GATE_MAX_WAIT_MS,/,
+    expect(stack).toMatch(
+      /startGate: \{\s*open: \(\) => embedder\.gateOpen\(\),\s*maxWaitMs: EMBEDDER_GATE_MAX_WAIT_MS,/,
     );
+    expect(stack.indexOf("server.start();")).toBeGreaterThan(serverAt);
   });
 
   it("its block rides the heartbeat's openviking entry, beside the reembed journal", () => {
