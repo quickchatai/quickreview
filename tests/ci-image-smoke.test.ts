@@ -9,7 +9,8 @@
 //     wrong schema version, a wrapper that writes nothing or does not pin the
 //     image, or any `install` failure, and it records ptrace_scope;
 //   - how the smoke starts a container: the wrapper's flags, no token, the
-//     repo read-only.
+//     repo read-only, and the review through the wrapper's root start and
+//     drop to the caller's uid.
 import { afterEach, describe, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -304,6 +305,31 @@ describe("image-smoke.sh", () => {
     const preview = calls.find((c) => c.includes("/repo"))!;
     expect(preview).toMatch(/-v \S+:\/repo:ro\b/);
     expect(preview).toContain("-e QCR_CONFIG=/opt/qcr/config.example.toml");
-    expect(preview.match(/ -e /g)).toHaveLength(1);
+    // every other call starts as the caller, with no capability
+    const caller = `--user ${process.getuid!()}:${process.getgid!()}`;
+    for (const c of calls.filter((c) => c !== preview)) {
+      expect(c).toContain(caller);
+      expect(c).not.toContain("--cap-add");
+    }
+  });
+
+  // The wrapper starts a review (a model-reaching call) as root with only
+  // SETUID/SETGID and has the image drop to the caller's uid (scripts/qcr-host.sh).
+  // MUTATION: run the preview through `qcr` (the caller's uid) again — this fails.
+  it("previews a review through the wrapper's root start and drop to the caller's uid", () => {
+    const r = rig();
+    expect(r.run().status).toBe(0);
+    const preview = readFileSync(r.log, "utf8")
+      .trim()
+      .split("\n")
+      .find((c) => c.includes("/repo"))!;
+    const uid = process.getuid!() || 1000;
+    const gid = process.getgid!() || 1000;
+    expect(preview).toContain(
+      "--user 0:0 --cap-drop ALL --cap-add SETUID --cap-add SETGID " +
+        `-e QCR_RUN_UID=${uid} -e QCR_RUN_GID=${gid} --security-opt no-new-privileges ` +
+        "--group-add 4747 -e QCR_LOGIN_GID=4747",
+    );
+    expect(preview.match(/ -e /g)).toHaveLength(4);
   });
 });

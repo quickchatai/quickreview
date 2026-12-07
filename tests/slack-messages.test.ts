@@ -83,6 +83,24 @@ describe("pickup (the thread root)", () => {
     );
   });
 
+  // MUTATION: render the counts unconditionally — a size dispatch could not
+  // read (GitHub cut the file list short) is announced as "null files".
+  it("says the size is unknown when dispatch could not read it, never a count", () => {
+    const text = pickupMessage(cfg, {
+      pr: 5263,
+      title: "Add rate limiting",
+      author: "alice",
+      round_no: 1,
+      round_type: "first",
+      changed_files: null,
+      additions: null,
+      deletions: null,
+      lenses: ["pass-baseline"],
+    });
+    expect(text).toContain("_round 1 · first review · size unknown · lenses: pass-baseline_");
+    expect(text).not.toMatch(/null|files,/);
+  });
+
   it("renders re-review and staleness round types in words", () => {
     const base = {
       pr: 1,
@@ -148,6 +166,34 @@ describe("verdict (in-thread)", () => {
     expect(text.split("\n")[0]).toBe(
       "<@U_ALICE> ⏳ *APPROVAL WITHHELD (CI not green)* — round 1, 3 min",
     );
+  });
+
+  it("a verdict GitHub holds only as a COMMENT never reads as a submitted approval or change request", () => {
+    const base = {
+      pr: 1,
+      author: "alice",
+      round_no: 1,
+      summary: "s",
+      duration_min: 3,
+      posted_event: "COMMENT",
+    } as const;
+    expect(verdictMessage(cfg, { ...base, verdict: "APPROVE" }).split("\n")[0]).toBe(
+      "<@U_ALICE> 💬 *NO BLOCKERS (posted as a comment, not an approval)* — round 1, 3 min",
+    );
+    expect(verdictMessage(cfg, { ...base, verdict: "REQUEST_CHANGES" }).split("\n")[0]).toBe(
+      "<@U_ALICE> 💬 *CHANGES NEEDED (posted as a comment, not a change request)* — round 1, 3 min",
+    );
+    // The submitted events, and an approval CI withheld, keep their own headlines.
+    expect(
+      verdictMessage(cfg, {
+        ...base,
+        verdict: "REQUEST_CHANGES",
+        posted_event: "REQUEST_CHANGES",
+      }).split("\n")[0],
+    ).toBe("<@U_ALICE> 🔧 *CHANGES REQUESTED* — round 1, 3 min");
+    expect(
+      verdictMessage(cfg, { ...base, verdict: "APPROVE", approval_withheld: true }).split("\n")[0],
+    ).toBe("<@U_ALICE> ⏳ *APPROVAL WITHHELD (CI not green)* — round 1, 3 min");
   });
 
   it("renders CHANGES REQUESTED with the 🔧 glyph", () => {
@@ -232,6 +278,9 @@ describe("re-round, pre-flag, superseded", () => {
       reRoundMessage({ round_no: 4, reason: { kind: "re_requested" }, head_sha: "0123456789" }),
     ).toBe("🔄 round 4 started — re-requested review (`0123456`)");
     expect(
+      reRoundMessage({ round_no: 4, reason: { kind: "same_head" }, head_sha: "0123456789" }),
+    ).toBe("🔄 round 4 started — same commit, rechecking (`0123456`)");
+    expect(
       reRoundMessage({
         round_no: 5,
         reason: { kind: "rerun", requested_by: "mhale" },
@@ -271,6 +320,19 @@ describe("unprompted causes", () => {
     );
   });
 
+  it("a malformed verdict whose review GitHub holds says it was posted", () => {
+    expect(
+      causeMessage(cfg, {
+        cause: "round.malformed_verdict",
+        pr: 5263,
+        round_no: 2,
+        gh_review_id: 987,
+      }),
+    ).toBe(
+      "⚠️ #5263 round 2 ended without a usable verdict — its review was posted (GitHub review 987), but what it decided is unknown.",
+    );
+  });
+
   it("renders pr.not_picked_up", () => {
     expect(
       causeMessage(cfg, {
@@ -303,6 +365,37 @@ describe("unprompted causes", () => {
   it("renders slack.cap_reached with the owner by mention", () => {
     expect(causeMessage(cfg, { cause: "slack.cap_reached", cap: 80 })).toBe(
       "🔇 I've hit today's answer budget (80 turns). Verdicts and alerts keep posting; questions resume at midnight (or ask <@U_MAT>).",
+    );
+  });
+
+  it("renders the heartbeat's operator-held and automatically retrying reviews apart", () => {
+    expect(
+      messages.heartbeatMessage({
+        refreshed_at: "2026-08-17T09:00:00.000Z",
+        running: 1,
+        max_concurrent: 2,
+        queued: 3,
+        dry_run: false,
+        failed_loud: 1,
+        retrying: 2,
+      }),
+    ).toBe(
+      "💓 review daemon alive — 2026-08-17T09:00:00Z · 1/2 rounds running · 3 queued · " +
+        "⛔ PIPELINE FAILED · 1 review needs u · 2 reviews retrying automatically",
+    );
+    expect(
+      messages.heartbeatMessage({
+        refreshed_at: "2026-08-17T09:00:00.000Z",
+        running: 0,
+        max_concurrent: 2,
+        queued: 1,
+        dry_run: false,
+        failed_loud: 0,
+        retrying: 1,
+      }),
+    ).toBe(
+      "💓 review daemon alive — 2026-08-17T09:00:00Z · 0/2 rounds running · 1 queued · " +
+        "⛔ PIPELINE FAILED · 1 review retrying automatically",
     );
   });
 

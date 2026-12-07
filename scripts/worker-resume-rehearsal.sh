@@ -35,7 +35,7 @@ done
 what() {
   case "$1" in
     live) echo "A read-only snapshot of a running daemon's \`state/pi-sessions\` (every PR JSONL modified in the last seven days): the files the cutover resumes." ;;
-    mirror) echo "A transcript mirror pulled from the daemon: older interactive-pi JSONLs, from PRs that have since closed (the archiver's transcripts are these same bytes)." ;;
+    mirror) echo "A transcript mirror directory as supplied by the operator (intended: older interactive-pi JSONLs pulled from the daemon, from PRs that have since closed); its provenance is not checked here." ;;
     archive) echo "Transcripts extracted by \`qcr archive extract\` from the closed-PR archive." ;;
     *) echo "JSONL files from the \`$1\` source." ;;
   esac

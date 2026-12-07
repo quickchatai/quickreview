@@ -23,6 +23,12 @@
 // the file and the checklist's recorded choice: a rename after creation is
 // exactly the case a record cannot see.
 //
+// A switch from the own-account route lands here too: the github_account step
+// records the App route but leaves `[github] auth = "user"` in config.toml
+// until the App exists, so the daemon never restarts onto a credential that
+// is not there yet. This step moves auth to "app" in the same write as the
+// slug and the login (`slugEdits`, the one place the three move together).
+//
 // This runs (order 65) before bring-up (order 70) because the daemon reads
 // config.toml once, at boot — and if the stack is somehow already running when a correction
 // lands, the step restarts it rather than leaving a live daemon on a stale
@@ -33,6 +39,8 @@
 // refuses an edit naming `dry_run` however it is spelled. The only onboarding
 // step that writes that flag is golive.ts, and only on an explicit
 // confirmation after a completed proof.
+import { existsSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { mintAppJwt } from "@quickchatai/pi-quickreview/src/githubAuth.js";
 import type { CheckResult, OnboardingStep, StepContext, StepReport } from "../engine.js";
 import {
@@ -50,13 +58,21 @@ import {
   tomlString,
   type TomlEdit,
 } from "./configfill.js";
-import { CHOICE_KEYS, botLoginFor, userAuthRecorded } from "../choices.js";
+import { CHOICE_KEYS, botLoginFor, githubAuthOf, userAuthRecorded } from "../choices.js";
 import { api, readCredentials } from "./githubapp.js";
+import { readTomlKey } from "./ingress.js";
 
 export const APP_SLUG_STEP_ID = "app_slug_reconcile";
 
 /** Step data: a correction is on disk that the daemon has not been restarted onto. */
 const RESTART_OWED_KEY = "restart_owed";
+
+/** The same obligation as a file, written before the config and removed once
+ * the restart lands: step data is saved only when a run returns, so a run
+ * killed between the write and the restart leaves only this behind. */
+export function restartOwedMarker(stateDir: string): string {
+  return join(stateDir, "onboarding", "app-slug-restart-owed");
+}
 
 export interface AppSlugStepOptions {
   apiBase?: string;
@@ -71,12 +87,29 @@ export { botLoginFor };
  * The edits that make config.toml agree with the App's real slug. Empty when
  * the file already agrees — which is what makes a re-run a no-op rather than a
  * rewrite. Never returns an edit naming `dry_run` (asserted, not assumed).
+ *
+ * `choices` are the recorded answers. A switch from the own-account route
+ * lands here: the github_account step records the App route but keeps
+ * config.toml's `[github] auth = "user"` (the credential the daemon can use)
+ * until the App exists. GitHub has just answered for the App, so auth moves
+ * to "app" in the same write as app_slug and bot_login — only when the App
+ * route is on record and the file still says "user"; a config on the
+ * person's own account with no App route recorded is the operator's.
  */
-export function slugEdits(configText: string, slug: string): TomlEdit[] {
+export function slugEdits(
+  configText: string,
+  slug: string,
+  choices: Readonly<Record<string, unknown>> = {},
+): TomlEdit[] {
   const wanted: TomlEdit[] = [
     { section: "github", key: "app_slug", value: tomlString(slug) },
     { section: "github", key: "bot_login", value: tomlString(botLoginFor(slug)) },
   ];
+  if (
+    githubAuthOf(choices) === "app" &&
+    readTomlKey(configText, "github", "auth")?.trim() === "user"
+  )
+    wanted.push({ section: "github", key: "auth", value: tomlString("app") });
   assertNoDryRunEdit(wanted);
   return changedEdits(configText, wanted);
 }
@@ -177,7 +210,7 @@ export function appSlugStep(opts: AppSlugStepOptions = {}): OnboardingStep {
       return { ok: false, checks };
     }
 
-    const edits = slugEdits(configText, identity.slug);
+    const edits = slugEdits(configText, identity.slug, ctx.choices);
     if (edits.length === 0) {
       checks.push({
         name: "config",
@@ -190,17 +223,25 @@ export function appSlugStep(opts: AppSlugStepOptions = {}): OnboardingStep {
         ok: false,
         detail:
           `config.toml disagrees with the App: ${edits.map((e) => `[${e.section}] ${e.key}`).join(", ")} — Fix: run the ` +
-          `${APP_SLUG_STEP_ID} step, which corrects both to "${identity.slug}" / "${botLoginFor(identity.slug)}"`,
+          `${APP_SLUG_STEP_ID} step, which sets app_slug "${identity.slug}" and bot_login "${botLoginFor(identity.slug)}"` +
+          `${edits.some((e) => e.key === "auth") ? ' and moves auth to "app"' : ""}`,
       });
       return { ok: false, checks };
     } else {
-      writeAtomic(configPath(ctx.adapters), patchToml(configText, edits));
+      // Patched first: a patch that cannot land throws before anything is written.
+      const patched = patchToml(configText, edits);
+      writeAtomic(restartOwedMarker(ctx.adapters.paths.stateDir), `${identity.slug}\n`);
+      writeAtomic(configPath(ctx.adapters), patched);
       checks.push({
         name: "config",
         ok: true,
         detail:
           `corrected ${edits.map((e) => `[${e.section}] ${e.key}`).join(", ")} to match the App: app_slug = "${identity.slug}", ` +
-          `bot_login = "${botLoginFor(identity.slug)}". bot_login is how the daemon recognises its OWN reviews — a wrong one is ` +
+          `bot_login = "${botLoginFor(identity.slug)}"` +
+          (edits.some((e) => e.key === "auth")
+            ? ', auth = "app" (the daemon leaves your own account for the App when it restarts)'
+            : "") +
+          ". bot_login is how the daemon recognises its OWN reviews — a wrong one is " +
           "invisible until the reviewer mistakes itself for a human",
       });
     }
@@ -211,9 +252,10 @@ export function appSlugStep(opts: AppSlugStepOptions = {}): OnboardingStep {
     // A correction only reaches a running daemon through a restart: the config
     // loader runs once, at boot. The file is corrected before the restart, so
     // a restart that fails leaves a file that already agrees — the owed
-    // restart is kept in the step's data and paid by the next run, never
-    // forgotten because the edits came back empty.
-    let restartOwed = edits.length > 0 || ctx.data[RESTART_OWED_KEY] === true;
+    // restart is kept in the step's data and in the marker file, and paid by
+    // the next run, never forgotten because the edits came back empty.
+    const marker = restartOwedMarker(ctx.adapters.paths.stateDir);
+    let restartOwed = edits.length > 0 || ctx.data[RESTART_OWED_KEY] === true || existsSync(marker);
     if (write && restartOwed) {
       const delivery = await deliverConfigChange(
         ctx,
@@ -223,6 +265,7 @@ export function appSlugStep(opts: AppSlugStepOptions = {}): OnboardingStep {
       );
       checks.push(...delivery.checks);
       restartOwed = delivery.restartOwed;
+      if (!restartOwed) rmSync(marker, { force: true });
     } else if (restartOwed) {
       checks.push({
         name: "daemon-restart",

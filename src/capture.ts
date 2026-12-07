@@ -29,8 +29,18 @@
 //  3. **Capture never writes to GitHub.** Reads are direct (adapter
 //     convention); there is no mutation path in this module and none may be
 //     added (AGENTS.md invariant 1).
+import {
+  botAccountLogin,
+  isOwnContent,
+  type GithubIdentity,
+} from "@quickchatai/pi-quickreview/src/identity.js";
 import { isFeedbackBody } from "./feedback.js";
-import type { IssueCommentFull, ReviewCommentFull, ReviewFull } from "./github.js";
+import {
+  reviewCommentLine,
+  type IssueCommentFull,
+  type ReviewCommentFull,
+  type ReviewFull,
+} from "./github.js";
 import type { StateStore } from "./state.js";
 
 /** Where a captured comment sat. `review` is a submitted review's own body. */
@@ -161,7 +171,7 @@ function captureReviewCommentEvent(
       body: str(c.body),
       path: str(c.path),
       // An outdated comment's `line` is null; where it was posted still is not.
-      line: num(c.line) ?? num(c.original_line),
+      line: reviewCommentLine(num(c.line), num(c.original_line)),
       pull_request_review_id: num(c.pull_request_review_id),
       in_reply_to_id: num(c.in_reply_to_id),
       created_at: typeof c.created_at === "string" ? c.created_at : null,
@@ -298,6 +308,10 @@ export function isHumanCapture(c: CapturedComment, botLogin: string): boolean {
   return notHuman(c, botLogin) === null;
 }
 
+/** Which path captured a comment: the webhook, the reconcile sweep, or a
+ * read made for the bot's own roots (`recordHumanReviewComments`). */
+export type CaptureVia = "webhook" | "reconcile" | "backfill";
+
 /** Record one captured comment and its `comment_captured` audit row — the one
  * persistence step the webhook and the reconcile sweep share, so a comment
  * recovered by the poll is recorded exactly as one the webhook saw. True when
@@ -305,7 +319,7 @@ export function isHumanCapture(c: CapturedComment, botLogin: string): boolean {
 export function recordCapturedComment(
   store: StateStore,
   c: CapturedComment,
-  via: "webhook" | "reconcile",
+  via: CaptureVia,
 ): boolean {
   return store.db.transaction(() => {
     if (!store.recordPrComment({ ...c, captured_via: via })) return false;
@@ -318,4 +332,28 @@ export function recordCapturedComment(
     });
     return true;
   })();
+}
+
+/** Record the human comments of an inline-comment read made for another
+ * reason — the case backfill's (src/cases.ts) and `qcr outcomes --capture
+ * --read-github`'s (src/cli.ts), which read a PR's review comments for the
+ * bot's own roots — with the sweep's own builder, human test and persistence
+ * step, so a human reply GitHub returned is kept as the sweep would keep it
+ * instead of being dropped. The reviewer's own words under a person's login
+ * (`isOwnContent`) are not a human's. Returns how many were new. */
+export function recordHumanReviewComments(
+  store: StateStore,
+  pr: number,
+  comments: readonly ReviewCommentFull[],
+  identity: GithubIdentity,
+  via: CaptureVia,
+): number {
+  const botLogin = botAccountLogin(identity);
+  let added = 0;
+  for (const raw of comments) {
+    const c = capturedFromReviewComment(pr, raw);
+    if (!isHumanCapture(c, botLogin) || isOwnContent(identity, c.author, c.body)) continue;
+    if (recordCapturedComment(store, c, via)) added++;
+  }
+  return added;
 }

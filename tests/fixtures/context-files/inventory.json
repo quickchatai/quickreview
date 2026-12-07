@@ -1,5 +1,5 @@
 {
-  "pi": "1.5.2",
+  "pi": "1.7.0",
   "routes": {
     "vm-bot": {
       "cwd": "/opt/qcr",

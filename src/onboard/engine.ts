@@ -18,16 +18,17 @@ import {
   SetupChecklist,
   checklistCompleteNow,
   readChecklistFile,
-  writeAtomic,
   type ChecklistAdapters,
   type ChecklistFile,
   type SetupStep,
   type StepContext as ChecklistStepContext,
   type StepRegistry,
   type VerifyAllResult,
+  writeOnce,
 } from "@quickchatai/pi-quickreview/src/setupchecklist.js";
+import { loadConfig } from "../config.js";
 import type { StepForward, StepForwardRequest } from "./stepforward.js";
-import { existsSync } from "node:fs";
+import type { ExecFileException } from "node:child_process";
 import { join, resolve } from "node:path";
 
 export {
@@ -48,15 +49,84 @@ export {
 // ---- adapters ---------------------------------------------------------------
 
 export interface ProcessResult {
+  /** The process's exit code — or 1 when it gave none of its own, which one
+   * of the two flags below then says (every step reads 1 as a failure). */
   code: number;
   stdout: string;
   stderr: string;
+  /** The runner's deadline stopped the process: it may have done its work
+   * before it was stopped, so the failure proves nothing about that work. */
+  timedOut?: true;
+  /** The process ended with no exit code of its own for any other reason: it
+   * could not be spawned (no such binary, no permission), or a signal or the
+   * output cap stopped it. */
+  noExitCode?: true;
 }
 
 /** Process seam. Never throws: a missing binary is a nonzero code with the
  * error text in stderr, so a step can render it as a plain red check. */
 export interface ProcessRunner {
   run(cmd: string, args: string[]): Promise<ProcessResult>;
+}
+
+/** The part of node's `execFile` a runner uses, passed in by the host that
+ * owns the process (extensions/onboarding.ts, src/home/switchon.ts). */
+export type ExecFileFn = (
+  cmd: string,
+  args: string[],
+  options: { timeout: number; maxBuffer?: number },
+  callback: (err: ExecFileException | null, stdout: string, stderr: string) => void,
+) => unknown;
+
+/** The steps' real process runner over `execFile`: one call at a time, each
+ * stopped at `timeoutMs`. Both real adapter sets are one of these. */
+export function execFileRunner(
+  execFile: ExecFileFn,
+  opts: { timeoutMs: number; maxBuffer?: number },
+): ProcessRunner {
+  const options = {
+    timeout: opts.timeoutMs,
+    ...(opts.maxBuffer !== undefined ? { maxBuffer: opts.maxBuffer } : {}),
+  };
+  return {
+    run: (cmd, args) =>
+      new Promise((resolvePromise) => {
+        execFile(cmd, args, options, (err, stdout, stderr) =>
+          resolvePromise(execFileResult(cmd, opts.timeoutMs, err, stdout, stderr)),
+        );
+      }),
+  };
+}
+
+/** One finished `execFile` call as a ProcessResult. A process that exited
+ * keeps its code, and its stderr (or, when it printed none, node's message).
+ * One that gave no exit code keeps `code` 1 and says why in a flag, with the
+ * cause as stderr's last line — as the TUI's runner does (src/tui/remote.ts),
+ * so a reader of "the last stderr line" names it: the deadline (node's
+ * `killed`), a signal from elsewhere, or node's own error (a spawn errno, the
+ * output cap). */
+function execFileResult(
+  cmd: string,
+  timeoutMs: number,
+  err: ExecFileException | null,
+  stdout: string,
+  stderr: string,
+): ProcessResult {
+  if (err === null) return { code: 0, stdout, stderr };
+  if (typeof err.code === "number")
+    return { code: err.code, stdout, stderr: stderr || err.message };
+  const timedOut = err.killed === true;
+  const cause = timedOut
+    ? `${cmd}: timed out after ${timeoutMs}ms`
+    : err.signal
+      ? `${cmd}: stopped by ${err.signal}`
+      : err.message;
+  return {
+    code: 1,
+    stdout,
+    stderr: `${stderr}${stderr === "" || stderr.endsWith("\n") ? "" : "\n"}${cause}`,
+    ...(timedOut ? { timedOut: true as const } : { noExitCode: true as const }),
+  };
 }
 
 /** Everything a step may touch outside its own logic. All injected — tests
@@ -132,6 +202,8 @@ export function sandboxRoot(paths: { readonly stateDir: string }): string {
   return resolve(paths.stateDir, "..");
 }
 
+export { writeOnce };
+
 // ---- engine -----------------------------------------------------------------
 
 export type FinishResult =
@@ -150,18 +222,27 @@ export class OnboardingEngine extends SetupChecklist<OnboardAdapters> {
    * The finish tool's engine half: the checklist's full verification. Anything
    * red ⇒ refuse with the failures (the caller returns them as the tool
    * result and does not exit). All green ⇒ the checklist is complete, and the
-   * first-run marker is written — once: a marker already on disk is left
-   * untouched, so the completed_at the companion greets on never moves.
+   * first-run marker is written — once, across processes too: a marker
+   * already on disk is left untouched, so the completed_at the companion
+   * greets on never moves.
    */
   override async finish(): Promise<FinishResult> {
     const done = await super.finish();
     if (!done.ok) return done;
-    const marker = firstRunMarkerPath(this.adapters.paths.stateDir);
-    let markerWritten = false;
-    if (!existsSync(marker)) {
-      writeAtomic(marker, `${JSON.stringify({ completed_at: done.completed_at })}\n`);
-      markerWritten = true;
-    }
+    const markerWritten = writeOnce(
+      firstRunMarkerPath(this.adapters.paths.stateDir),
+      `${JSON.stringify({ completed_at: done.completed_at })}\n`,
+    );
     return { ok: true, completed_at: done.completed_at, marker_written: markerWritten };
+  }
+
+  /** `dry_run` as the install's config.toml has it now; null when that
+   * config cannot be read. */
+  dryRunNow(): boolean | null {
+    try {
+      return loadConfig(this.adapters.paths.configPath).dry_run;
+    } catch {
+      return null;
+    }
   }
 }

@@ -2,12 +2,12 @@
 
 > Sandbox file: `prompts/companion-day-open.md`. Rendered by the TUI and
 > injected as the first user message of each freshly rotated `companion`
-> session (first start of a new Warsaw day). Placeholders are substituted by
-> code; a section whose source is empty is rendered as `—`.
+> session (first start of a new day in the `[ops] timezone`). Placeholders are
+> substituted by code; a section whose source is empty is rendered as `—`.
 
 ---
 
-Good morning. It's **{{date}}** (Europe/Warsaw). Fresh conversation; your
+Good morning. It's **{{date}}** ({{timezone}}). Fresh conversation; your
 memory carried over.
 
 ## Yesterday's digest

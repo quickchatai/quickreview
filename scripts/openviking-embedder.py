@@ -325,7 +325,7 @@ def main(argv):
         log(f"REFUSED: --query-max-tokens {args.query_max_tokens} is outside 1..{spec['context']}")
         return EXIT_USAGE
     if not os.path.isfile(args.model_path):
-        log(f"REFUSED: the model file {args.model_path} does not exist — it is baked into the image; rebuild it (scripts/deploy.sh rebuild)")
+        log(f"REFUSED: the model file {args.model_path} does not exist — it is baked into the memory image; run a release whose image carries it (server: scripts/deploy.sh release <version>; laptop: QCR_VERSION in the project .env, then docker compose pull --ignore-buildable and docker compose up -d)")
         return EXIT_MODEL_FILE
     actual = sha256_of(args.model_path)
     if actual != args.sha256.lower():

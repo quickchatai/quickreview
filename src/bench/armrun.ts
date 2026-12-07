@@ -1,15 +1,23 @@
 // What the third-party arms' runs share around their own case runners (the
-// Codex CLI, OCR, OpenCode and pi-review arms): setting a run dir up for a new
-// configuration, the run record's lifecycle fields, the harness's time
-// budget, the prepared tree's merge-base check and the AACR score table.
+// Codex CLI, OCR, OpenCode, PR-Agent, pi-review and Claude Code arms): setting
+// a run dir up for a new configuration (the results outside a selection
+// included, whose lister the QuickReview arm shares), the run record's
+// lifecycle fields, the harness's time budget and the prepared tree's
+// merge-base check. The AACR score table is report.ts's aacrScoreTableFor.
 
 import { CASE_FILES } from "./artifacts.js";
-import { existsSync, rmSync } from "node:fs";
+import { existsSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { readJsonObject } from "./publication.js";
+import { AuthExpiring } from "./auth.js";
 import { safeId, type BenchCase, type PrefetchMeta } from "./aacr.js";
 import type { ExecOptions, ExecResult } from "./exec.js";
-import { caseWarningLines, dropMetricsFiles, type CaseDiagnostics } from "./report.js";
+import {
+  caseWarningLines,
+  dropMetricsFiles,
+  scoredOtherCases,
+  type CaseDiagnostics,
+} from "./report.js";
 
 // The harness's review budget lives in the leaf exec.ts: the arms read it at
 // module load, and armrun sits in an import cycle (report → ocr → armrun).
@@ -48,7 +56,8 @@ export interface ArmCasePrep {
    * rewritten, so the run's metrics go — once. */
   beforeReview(): void;
   /** The cases whose earlier review was dropped for another configuration, or
-   * for a summary that could not be read. */
+   * for a summary that could not be read (those outside the selection by
+   * their result file's name). */
   dropped: string[];
 }
 
@@ -65,6 +74,15 @@ export interface ArmCasePrep {
  * of this run's fingerprint). The run's metrics go BEFORE the first file is
  * removed (and with the first result rewritten), so no stop can leave a score
  * of findings already gone; a resume that keeps every case keeps them.
+ * The eval scores every result file in the dir under the new label, so a
+ * case OUTSIDE this run's selection (an `--only` rerun) goes the same way,
+ * resume or not, unless its summary shows this arm and configuration made it
+ * (another fingerprint or arm, an unreadable summary, or none).
+ * On resume, a case whose summary carries this fingerprint is kept only when
+ * its result is readable and names no other commits than the case's
+ * (`base_commit`/`head_commit`: a set may move a case's base under one id);
+ * and the metrics go too when they scored another selection than this one
+ * (a narrowed resume), since they are not this run's scores.
  */
 export function prepareArmCases(o: {
   outDir: string;
@@ -73,7 +91,7 @@ export function prepareArmCases(o: {
   fingerprint: unknown;
   readSummary: (outDir: string, c: BenchCase) => { fingerprint: unknown } | null;
   log: (line: string) => void;
-  /** The log prefix: the arm's name. */
+  /** The arm's name: the log prefix and the `arm` its case summaries carry. */
   arm: string;
   /** What changed, for the log: "a different Codex/model/effort". */
   differs: string;
@@ -88,13 +106,17 @@ export function prepareArmCases(o: {
   const want = JSON.stringify(o.fingerprint);
   const dropped: string[] = [];
   const clear: string[][] = [];
-  for (const c of o.cases) {
-    const caseDir = join(o.outDir, "cases", safeId(c.instance_id));
-    const files = [
+  // A case's summary, its judge inputs and its result file, by result stem.
+  const caseFiles = (stem: string): string[] => {
+    const caseDir = join(o.outDir, "cases", stem);
+    return [
       join(caseDir, "case-summary.json"),
       ...JUDGE_INPUT_FILES.map((f) => join(caseDir, f)),
-      join(resultsDir, `${safeId(c.instance_id)}.json`),
+      join(resultsDir, `${stem}.json`),
     ];
+  };
+  for (const c of o.cases) {
+    const files = caseFiles(safeId(c.instance_id));
     if (o.resume) {
       let prior: { fingerprint: unknown } | null;
       try {
@@ -105,10 +127,12 @@ export function prepareArmCases(o: {
       }
       if (prior) {
         if (JSON.stringify(prior.fingerprint) === want) {
-          if (readJsonObject(join(resultsDir, `${safeId(c.instance_id)}.json`)) !== undefined)
-            continue;
+          const result = readJsonObject(join(resultsDir, `${safeId(c.instance_id)}.json`));
+          if (result !== undefined && sameCommits(result, c)) continue;
           o.log(
-            `${o.arm}: ${c.instance_id} has no readable result despite its summary — reviewed again`,
+            result === undefined
+              ? `${o.arm}: ${c.instance_id} has no readable result despite its summary — reviewed again`
+              : `${o.arm}: ${c.instance_id} has a result of other commits than the case's — reviewed again`,
           );
         } else
           o.log(`${o.arm}: ${c.instance_id} was reviewed by ${o.differs} — its result is dropped`);
@@ -123,9 +147,42 @@ export function prepareArmCases(o: {
     }
     clear.push(files);
   }
-  if (!o.resume || clear.length) dropMetrics();
+  for (const id of resultStemsOutside([resultsDir], o.cases)) {
+    const summary = readJsonObject(join(o.outDir, "cases", id, "case-summary.json"));
+    if (summary?.["arm"] === o.arm && JSON.stringify(summary["fingerprint"]) === want) continue;
+    o.log(`${o.arm}: ${id} (not in this run) was reviewed by ${o.differs} — its result is dropped`);
+    dropped.push(id);
+    clear.push(caseFiles(id));
+  }
+  if (!o.resume || clear.length || scoredOtherCases(resultsDir, o.cases) !== null) dropMetrics();
   for (const files of clear) for (const f of files) rmSync(f, { force: true });
   return { beforeReview: dropMetrics, dropped };
+}
+
+/** Whether a result file reviewed the case's commits: each of `base_commit`
+ * and `head_commit` it records is the case's own. */
+function sameCommits(result: Record<string, unknown>, c: BenchCase): boolean {
+  return (["base_commit", "head_commit"] as const).every(
+    (k) => result[k] === undefined || result[k] === c[k],
+  );
+}
+
+/** The cases outside the selection that the given results dirs hold a result
+ * file for, by its name (`safeId` of the instance), sorted: what an eval over
+ * the whole set would score beside the selection. Metrics files and dotfiles
+ * are not results. */
+export function resultStemsOutside(dirs: readonly string[], cases: readonly BenchCase[]): string[] {
+  const selected = new Set(cases.map((c) => safeId(c.instance_id)));
+  const stems = new Set<string>();
+  for (const dir of dirs) {
+    if (!existsSync(dir)) continue;
+    for (const name of readdirSync(dir)) {
+      if (!name.endsWith(".json") || name.startsWith("metrics_") || name.startsWith(".")) continue;
+      const stem = name.slice(0, -".json".length);
+      if (!selected.has(stem)) stems.add(stem);
+    }
+  }
+  return [...stems].sort();
 }
 
 /** The run record's lifecycle fields: a resume keeps the run's start and adds
@@ -165,12 +222,76 @@ export async function checkMergeBase(
   };
 }
 
-/** The AACR score table, report.ts's: the arms render it from there. */
-export { aacrScoreTable } from "./report.js";
-
 /** The report's "Warnings (case errors)" section: every case with an error,
  * a warning or a failed merge-base check; nothing when there is none. */
 export function caseWarningsSection(cases: readonly CaseDiagnostics[]): string[] {
   const lines = caseWarningLines(cases);
   return lines.length ? ["", "## Warnings (case errors)", "", ...lines] : [];
+}
+
+/** The sequential case loop the OpenCode, pi-review, PR-Agent and Claude Code
+ * arms share: resume admission (a prior ok summary is kept unless `reuse`
+ * refuses it), the auth refresh whose expiry stops the whole run, the prepared
+ * metrics drop, the missing-prefetch record, and the review. One policy
+ * change is made here, not in four loops. */
+export async function runArmCases<S extends { status: string }>(o: {
+  cases: readonly BenchCase[];
+  resume: boolean;
+  /** The arm's label in log lines ("opencode", "claude", ...). */
+  arm: string;
+  log: (line: string) => void;
+  readPrior: (c: BenchCase) => S | null | undefined;
+  /** False when a prior ok summary must be reviewed again (it logs why). */
+  reuse?: (c: BenchCase, prior: S) => boolean;
+  /** Re-take the refresh-disabled login before a case; throws AuthExpiring to
+   * stop the run. Omitted for an arm with no bridge login. */
+  syncAuth?: () => void;
+  beforeReview: () => void;
+  readMeta: (c: BenchCase) => PrefetchMeta;
+  unprefetched: (c: BenchCase, error: string) => S;
+  review: (c: BenchCase, meta: PrefetchMeta) => Promise<S>;
+  /** After a review: a message ends the run early (an arm that learns its
+   * login is dead from the case's own outcome). */
+  stopAfter?: (s: S) => string | null;
+}): Promise<{ summaries: S[]; stopped: string | null }> {
+  const summaries: S[] = [];
+  let stopped: string | null = null;
+  for (const c of o.cases) {
+    const prior = o.readPrior(c);
+    // (a prior summary here carries this run's fingerprint — the others went earlier)
+    if (o.resume && prior && prior.status === "ok") {
+      if (o.reuse === undefined || o.reuse(c, prior)) {
+        o.log(`${o.arm}: ${c.instance_id} already done — skipped (--resume)`);
+        summaries.push(prior);
+        continue;
+      }
+    }
+    try {
+      o.syncAuth?.();
+    } catch (err) {
+      if (!(err instanceof AuthExpiring)) throw err;
+      stopped = err.message;
+      o.log(`${o.arm}: STOPPED — ${err.message}`);
+      break;
+    }
+    o.beforeReview();
+    let meta: PrefetchMeta;
+    try {
+      meta = o.readMeta(c);
+    } catch (err) {
+      const error = String(err instanceof Error ? err.message : err);
+      o.log(error);
+      summaries.push(o.unprefetched(c, error));
+      continue;
+    }
+    const s = await o.review(c, meta);
+    summaries.push(s);
+    const stop = o.stopAfter?.(s) ?? null;
+    if (stop !== null) {
+      stopped = stop;
+      o.log(stop);
+      break;
+    }
+  }
+  return { summaries, stopped };
 }

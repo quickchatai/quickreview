@@ -115,9 +115,9 @@ export function digitalOceanModels() {
  * `google` provider (pi: "a `models` entry adds or replaces a model with the
  * same ID on that provider") — the native Gemini API, `GEMINI_API_KEY`, pi's
  * own Google request handling. Limits and list prices from Google's Gemini API
- * pricing page (2026-10-14; the introductory rates, which double on
- * 2026-12-01). Thinking levels as pi lists them for the Gemini Pro line:
- * low/medium/high, no off/minimal/xhigh/max. */
+ * pricing page (2026-10-14): the list rates from 2026-12-01, double the
+ * introductory ones that ran to 2026-11-30. Thinking levels as pi lists them
+ * for the Gemini Pro line: low/medium/high, no off/minimal/xhigh/max. */
 export function googleModels() {
   return {
     providers: {
@@ -131,7 +131,7 @@ export function googleModels() {
             input: ["text"],
             contextWindow: 1048576,
             maxTokens: 65536,
-            cost: { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 0 },
+            cost: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 0 },
             thinkingLevelMap: { off: null, minimal: null, xhigh: null, max: null },
           },
         ],
@@ -147,6 +147,14 @@ export const BENCH_PROVIDERS = {
   digitalocean: { keyVar: KEY_ROUTE_PROVIDERS.digitalocean, models: digitalOceanModels },
   google: { keyVar: KEY_ROUTE_PROVIDERS.google, models: googleModels },
 } as const satisfies Record<BenchProviderId, { keyVar: string; models: () => unknown }>;
+
+/** The endpoint line of a run record for an arm that reaches its model through
+ * the loopback bridge (bench/aacr/codex_bridge.py), by credential route. */
+export function bridgeEndpoint(mode: BenchAuthMode = benchAuthMode()): string {
+  return mode === "api-key"
+    ? "the public OpenAI API (API key) via the loopback bridge (bench/aacr/codex_bridge.py)"
+    : "ChatGPT Codex backend via the loopback bridge (bench/aacr/codex_bridge.py)";
+}
 
 /** Spread into an arm's fingerprint: empty on the login route (so every
  * published fingerprint is unchanged), `{ auth: "api-key" }` on the key route. */
@@ -172,6 +180,21 @@ export function authFingerprint(mode: BenchAuthMode = benchAuthMode()): {
     : {};
 }
 
+/** Spread into the QuickReview arm's fingerprint: the login's provider ids
+ * (`QCR_BENCH_LOGIN`, which bench.sh reads from the login volume; never a
+ * credential) when the config pins no model (`model` ""), because the review
+ * then runs on whichever of them pi's route picks, so two login volumes that
+ * pick different models fingerprint apart. Empty when a model is pinned (every
+ * published fingerprint is unchanged), on the key route, and when unset. */
+export function loginFingerprint(
+  model: string,
+  mode: BenchAuthMode = benchAuthMode(),
+  env: NodeJS.ProcessEnv = process.env,
+): { login?: string } {
+  const login = (env["QCR_BENCH_LOGIN"] ?? "").trim();
+  return mode === "login" && model === "" && login !== "" ? { login } : {};
+}
+
 export { AuthExpiring, DISABLED_REFRESH };
 
 /**
@@ -192,7 +215,8 @@ export function benchAuthFrom(raw: string): { json: string; expiresAt: number | 
 export function syncBenchAuth(o: {
   srcDir: string;
   dstDir: string;
-  root: string;
+  /** Ignored: the sandbox settings do not depend on the root. Callers may omit it. */
+  root?: string;
   needMs: number;
   now?: () => number;
   /** Default: `benchAuthMode()` — the key route reads no login at all. */
@@ -208,7 +232,7 @@ export function syncBenchAuth(o: {
     mkdirSync(o.dstDir, { recursive: true, mode: 0o700 });
     writeFileSync(join(o.dstDir, "auth.json"), "{}\n", { mode: 0o600 });
     chmodSync(join(o.dstDir, "auth.json"), 0o600);
-    writeBenchSettings(o.dstDir, o.root);
+    writeBenchSettings(o.dstDir);
     if (provider) {
       writeFileSync(
         join(o.dstDir, "models.json"),
@@ -226,14 +250,14 @@ export function syncBenchAuth(o: {
     ...(o.now ? { now: o.now } : {}),
     words: BENCH_AUTH_WORDS,
   });
-  writeBenchSettings(o.dstDir, o.root);
+  writeBenchSettings(o.dstDir);
   return { expiresAt };
 }
 
 /** The sandbox's pi settings and project trust (`benchSettings`), into its
  * agent dir — the same on either credential route. */
-function writeBenchSettings(dstDir: string, root: string): void {
-  const { settings, trust } = benchSettings(root);
+function writeBenchSettings(dstDir: string): void {
+  const { settings, trust } = benchSettings("");
   writeFileSync(join(dstDir, "settings.json"), settings);
   writeFileSync(join(dstDir, "trust.json"), trust);
 }

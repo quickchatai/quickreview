@@ -99,30 +99,11 @@ fi
 
 # csi-u extended keys must be configured BEFORE the server starts, or modified
 # Enter (Shift/Alt/Ctrl) collapses to plain Enter before reaching pi and the
-# TUI's steer/queue keys die. Requires tmux ≥3.5 (built from source in the
-# image). Same three lines as the VM entrypoint — keep them in sync.
-cat > "$HOME/.tmux.conf" <<'TMUXCONF'
-# csi-u extended keys end-to-end — do not remove.
-set -g extended-keys on
-set -g extended-keys-format csi-u
-set -as terminal-features 'xterm*:extkeys'
-# Mouse wheel scrolls the pane HISTORY (tmux copy-mode), not pi's prompt list;
-# pi /copy propagates via OSC 52 through set-clipboard. Keep in sync with the
-# VM entrypoint template.
-set -g mouse on
-set -g set-clipboard on
-set -as terminal-features 'xterm*:clipboard'
-set -g history-limit 50000
-# Muted look — no bright greens anywhere.
-set -g status-style 'bg=colour235,fg=colour247'
-set -g status-left-style 'fg=colour250'
-set -g status-right-style 'fg=colour244'
-set -g window-status-current-style 'fg=colour252,bold'
-set -g message-style 'bg=colour235,fg=colour250'
-set -g mode-style 'bg=colour238,fg=colour252'
-set -g pane-border-style 'fg=colour238'
-set -g pane-active-border-style 'fg=colour245'
-TMUXCONF
+# TUI's steer/queue keys die. Requires tmux >=3.5 (built from source in the
+# image). One source with the VM entrypoint: docker/vm/tmux.conf, baked into
+# the image at /usr/local/lib/qcr/tmux.conf.
+[ -f /usr/local/lib/qcr/tmux.conf ] || { echo "!! /usr/local/lib/qcr/tmux.conf missing" >&2; exit 1; }
+cp /usr/local/lib/qcr/tmux.conf "$HOME/.tmux.conf"
 
 # Git identity. The companion commits its own work to the mounted
 # repo with a `[companion]` prefix, and git refuses to commit at all without an
@@ -154,35 +135,33 @@ fi
 # with `--extension` by src/tui/companion.ts — a per-spawn flag, not a global
 # registration.
 SETTINGS="$PI_HOME_DIR/agent/settings.json"
+# The pi-settings policy shared with the VM entrypoint: baked into the image,
+# else the checkout's copy next to this script.
+PI_SETTINGS_LIB="${QCR_PI_SETTINGS_LIB:-/usr/local/lib/qcr/pi-settings-lib.cjs}"
+[ -f "$PI_SETTINGS_LIB" ] || PI_SETTINGS_LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/pi-settings-lib.cjs"
 mkdir -p "$PI_HOME_DIR/agent"
 # Idempotent MERGE (mirrors the VM entrypoint): seeding only when the file is
 # absent would skip every key once pi itself had written settings.json.
-node <<'PI_EXT_MERGE'
+QCR_PI_SETTINGS_LIB="$PI_SETTINGS_LIB" node <<'PI_EXT_MERGE'
 const fs = require("fs");
 // A one-shot container (the scan sandbox, `qcr scan login`) mounts no
 // /workspace: the skills, the companion agent set and the /workspace trust
 // are the companion's alone, and are left untouched there.
 const oneshot = process.env.QCR_ENTRY_MODE === "oneshot";
 const path = process.env.HOME + "/.pi/agent/settings.json";
+const lib = require(process.env.QCR_PI_SETTINGS_LIB);
 let cfg = {};
 try { cfg = JSON.parse(fs.readFileSync(path, "utf8")); } catch {}
 if (!Array.isArray(cfg.extensions)) cfg.extensions = [];
 // Never block on pi's interactive "Trust project folder?" modal (mirrors the
 // VM entrypoint — the pr-5334 stall).
 cfg.defaultProjectTrust = "always";
-// pi 1.0 made the interactive TUI fullscreen by default. Sessions run under
-// tmux and the operator TUI mirrors and scrolls their panes, so keep the
-// terminal's normal scrollback (pi 0.99's default) — packages/pi-plugin/src/pibuiltins.ts PI_TUI_MODE.
-cfg.tuiMode = "regular";
-// pi 0.99's built-in extensions (mcp, codemode, tool-search, llama.cpp) are
-// switched OFF, as on the VM: MCP launches server processes from any trusted
-// mcp.json — a path around companion-guard, which vetoes TOOL CALLS — and the
-// other three change the tool/provider set (reasons per built-in:
-// packages/pi-plugin/src/pibuiltins.ts, the list this mirrors). Documented switch: a
-// `-builtin:<name>` entry in the global `extensions`. This one key overrides
-// "hand edits win": any other global `builtin:` entry is dropped first.
-const DISABLED_BUILTINS = ["-builtin:mcp", "-builtin:codemode", "-builtin:tool-search", "-builtin:llama.cpp"];
-cfg.extensions = cfg.extensions.filter((p) => !/^[-+!]?builtin:/.test(p)).concat(DISABLED_BUILTINS);
+// Terminal mode and the disabled built-ins: the policy shared with the VM
+// entrypoint, docker/pi-settings-lib.cjs (reasons per built-in:
+// packages/pi-plugin/src/pibuiltins.ts). MCP launches server processes from any
+// trusted mcp.json, a path around companion-guard. Any other global `builtin:`
+// entry is dropped.
+lib.applyTerminalPolicy(cfg);
 
 // Skills. The repo carries the vendored mattpocock set at
 // /workspace/.claude/skills/ — wayfinder, grilling, domain-modeling and 22
@@ -205,23 +184,13 @@ cfg.extensions = cfg.extensions.filter((p) => !/^[-+!]?builtin:/.test(p)).concat
 // Registered only when the dir is really there: an unmounted /workspace must
 // leave the companion under-equipped, never unable to start. Same degrade
 // discipline as the vendored OpenViking extension in piArgv.
-const skillsDir = "/workspace/.claude/skills";
+// OUR OWN skills (/workspace/skills/companion) are a SECOND registered
+// directory: `.claude/skills` is a pinned vendored copy, re-copied wholesale on
+// an upstream bump. Each dir is guarded independently by the shared
+// registration (docker/pi-settings-lib.cjs), which names a missing one on its
+// own line; a one-shot registers neither.
 if (!Array.isArray(cfg.skills)) cfg.skills = [];
-const skillsPresent = !oneshot && fs.existsSync(skillsDir);
-if (skillsPresent && !cfg.skills.includes(skillsDir)) cfg.skills.push(skillsDir);
-
-// OUR OWN skills, a SECOND registered directory. `.claude/skills` is
-// a pinned vendored copy (see .claude/skills/VENDORED.md — it is re-copied
-// wholesale on an upstream bump), so a companion skill we author cannot live
-// there: the next vendor pass would either clobber it or make the folder no
-// longer a clean mirror. It gets its own tree at /workspace/skills/companion/,
-// scanned one level deep for <name>/SKILL.md exactly like the vendored one —
-// which is why this is a second ARRAY ENTRY and not a merged parent dir.
-// Guarded independently and the same way: a missing dir leaves the companion
-// under-equipped (it keeps the vendored set), never unable to start.
-const ourSkillsDir = "/workspace/skills/companion";
-const ourSkillsPresent = !oneshot && fs.existsSync(ourSkillsDir);
-if (ourSkillsPresent && !cfg.skills.includes(ourSkillsDir)) cfg.skills.push(ourSkillsDir);
+if (!oneshot) lib.registerSkillDirs(cfg, ["/workspace/.claude/skills", "/workspace/skills/companion"], "its skills are not registered.");
 // `/skill:<name>` from pi's own input line. The embedded companion column is a
 // TERMINAL (rule: every byte goes to pi), so the owner's `/` commands reach pi
 // directly — this is what makes the set invocable by hand as well as by the
@@ -248,7 +217,7 @@ if (defSlash > 0 && defSlash < defNamed.length - 1 && !/\s/.test(defNamed)) {
   if (defLevel) cfg.defaultThinkingLevel = defLevel;
 }
 
-fs.writeFileSync(path, JSON.stringify(cfg, null, 2) + "\n");
+lib.atomicJsonWrite(path, cfg);
 console.log("pi settings merged (extensions: " + (cfg.extensions.join(", ") || "none registered globally") + ")");
 if (!oneshot) {
 console.log(
@@ -256,10 +225,6 @@ console.log(
     ? "pi skills registered: " + cfg.skills.join(", ") + " (/skill:<name> enabled)"
     : "!! no skills registered. Is /workspace mounted?",
 );
-// Each missing dir says so on its own line: the two degrade independently, and
-// "the vendored set is there" must never read as "adjudicate is there".
-if (!skillsPresent) console.log("!! " + skillsDir + " is missing — the vendored skill set is not registered.");
-if (!ourSkillsPresent) console.log("!! " + ourSkillsDir + " is missing — our own skills (adjudicate) are not registered.");
 }
 
 // Braces to that belt (mirrors the VM entrypoint): pre-seed the trust store
@@ -273,7 +238,7 @@ let trust = {};
 try { trust = JSON.parse(fs.readFileSync(trustFile, "utf8")); } catch {}
 if (trust["/workspace"] !== true) {
   trust["/workspace"] = true;
-  fs.writeFileSync(trustFile, JSON.stringify(trust, null, 2) + "\n");
+  lib.atomicJsonWrite(trustFile, trust);
 }
 console.log("pi project trust: defaultProjectTrust=always, /workspace pre-trusted");
 }
@@ -287,18 +252,7 @@ console.log("pi project trust: defaultProjectTrust=always, /workspace pre-truste
 if (!oneshot) {
 const agentsLink = process.env.HOME + "/.pi/agent/agents";
 const companionAgents = "/workspace/docker/companion/agents";
-try {
-  const st = fs.lstatSync(agentsLink, { throwIfNoEntry: false });
-  if (st && !st.isSymbolicLink()) {
-    console.log("!! " + agentsLink + " exists and is not a symlink — NOT touching it; the companion agent set is not discoverable");
-  } else {
-    if (st) fs.unlinkSync(agentsLink);
-    fs.symlinkSync(companionAgents, agentsLink);
-    console.log("pi user agents dir -> " + companionAgents);
-  }
-} catch (e) {
-  console.log("!! could not link " + agentsLink + ": " + e.message);
-}
+lib.linkAgentsDir(agentsLink, companionAgents);
 }
 PI_EXT_MERGE
 

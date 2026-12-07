@@ -10,7 +10,12 @@
 //
 // It only reads the log and only writes under `<root>/state/round-progress/`.
 // A write that fails is a warning, never the round's failure.
-import { mkdirSync, renameSync, writeFileSync } from "node:fs";
+//
+// A replacement worker resumes the round's log and re-projects it from its
+// start, so the publisher skips every transition line the transition log held
+// when it first wrote to it — the lines an earlier worker appended — and
+// appends only the rest.
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
   appendProgressLog,
@@ -25,6 +30,23 @@ import {
 /** `<root>/state/round-progress/pr-<n>.json`, where the supervisor reads it. */
 export function roundProgressPath(root: string, pr: number): string {
   return join(root, "state", "round-progress", `pr-${pr}.json`);
+}
+
+/** Each line of the transition log at `path` (its rotated generation too),
+ * with how many times it is there; empty when neither file can be read. */
+function loggedLines(path: string): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const file of [`${path}.1`, path]) {
+    let text: string;
+    try {
+      text = readFileSync(file, "utf8");
+    } catch {
+      continue;
+    }
+    for (const line of text.split("\n"))
+      if (line !== "") counts.set(line, (counts.get(line) ?? 0) + 1);
+  }
+  return counts;
 }
 
 export interface RoundProgressPublisherOptions {
@@ -42,6 +64,9 @@ export class RoundProgressPublisher {
   private sequence = 0;
   private writtenSnapshot: string | undefined;
   private writtenTransitions = 0;
+  /** The transition log's lines as this publisher first found them, counted:
+   * a projected line still counted there is skipped, not appended again. */
+  private logged: Map<string, number> | undefined;
   private readonly warn: (message: string) => void;
 
   constructor(private readonly o: RoundProgressPublisherOptions) {
@@ -55,7 +80,15 @@ export class RoundProgressPublisher {
     try {
       const read = readLiveEvents(this.o.logPath, this.offset);
       this.offset = read.nextOffset;
-      for (const event of read.events) this.projection.apply(event);
+      for (const event of read.events) {
+        // One malformed body (the reader checks the envelope only) costs that
+        // line, not the lines after it: the offset has already moved past them.
+        try {
+          this.projection.apply(event);
+        } catch (err) {
+          this.warn(`live event #${event.seq} not applied: ${String(err)}`);
+        }
+      }
     } catch (err) {
       this.warn(`live log not read: ${String(err)}`);
       return;
@@ -84,8 +117,12 @@ export class RoundProgressPublisher {
     const path = progressLogPath(this.o.snapshotPath);
     try {
       mkdirSync(dirname(path), { recursive: true });
+      this.logged ??= loggedLines(path);
       for (const line of lines.slice(this.writtenTransitions)) {
-        appendProgressLog(path, line);
+        const json = JSON.stringify(line);
+        const held = this.logged.get(json) ?? 0;
+        if (held > 0) this.logged.set(json, held - 1);
+        else appendProgressLog(path, line);
         this.writtenTransitions += 1;
       }
     } catch (err) {

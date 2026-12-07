@@ -11,6 +11,7 @@
 //   (b) invariant scan      zero dry-run records of any kind outside the known
 //                           allowlist
 //   (c) anchor validity     every sandbox inline anchor lands on a changed line
+//                           of the diff at the head the sandbox reviewed
 //   (d) settled threads     no finding re-raises a thread the archived ledger
 //                           lists as SETTLED
 //   (e) tone / format       NOT judged here — both summaries are reproduced
@@ -25,6 +26,14 @@ import { join } from "node:path";
 import { checkAnchor, runsByPath, type Side } from "@quickchatai/pi-quickreview/src/anchors.js";
 import { MUTATION_KINDS, type MutationKind } from "@quickchatai/pi-quickreview/src/gate.js";
 import { parseHunkHeader } from "@quickchatai/pi-quickreview/src/hunkheader.js";
+import { SETTLED_LINE_RE, settledItems } from "@quickchatai/pi-quickreview/src/ledgercarry.js";
+import {
+  CHECK_THIS_TAG,
+  DEFERRED_TAG,
+  POSTING_TAG_WORDS,
+  bareTag,
+  isSanctionedTag,
+} from "@quickchatai/pi-quickreview/src/severity.js";
 
 // ---- shapes ------------------------------------------------------------------
 
@@ -70,6 +79,13 @@ export interface ChangedFilePatch {
   path: string;
   /** Unified diff for the file, as GitHub's `files` endpoint returns it. */
   patch: string;
+}
+
+/** A PR's changed files and the head they are the diff of. `head_sha` is null
+ * when the reader could not pin it (the head moved while it read). */
+export interface PatchSet {
+  head_sha: string | null;
+  patches: ChangedFilePatch[];
 }
 
 export interface Finding {
@@ -120,14 +136,41 @@ export const NOT_ALLOWED_MUTATION_KINDS: readonly MutationKind[] = MUTATION_KIND
 
 // ---- dry-run collection ------------------------------------------------------
 
-/** Decode one recorded mutation, preserving the malformed-file sentinel. */
+/** The fields every reader of a record relies on: a JSON object with a
+ * string `kind`, `method` and `path`, and a `pr` that is absent or an
+ * integer. Anything else is not a mutation record, however well-formed the
+ * JSON. */
+function isDryrunRecord(value: unknown): value is DryrunRecord {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const v = value as Record<string, unknown>;
+  return (
+    typeof v["kind"] === "string" &&
+    v["kind"] !== "" &&
+    typeof v["method"] === "string" &&
+    typeof v["path"] === "string" &&
+    (v["pr"] === undefined || (typeof v["pr"] === "number" && Number.isInteger(v["pr"])))
+  );
+}
+
+/** Decode one recorded mutation, preserving the malformed-file sentinel. A
+ * file that parses but is not a record keeps the sentinel too: it is
+ * malformed evidence, which no per-PR filter may drop for carrying no `pr`. */
 export function decodeDryrunRecord(text: string | null, file: string): DryrunRecord {
+  const malformed = (why: string): DryrunRecord => ({
+    kind: "unparseable",
+    method: "?",
+    path: "?",
+    note: `${why} ${file}`,
+    file,
+  });
+  let parsed: unknown;
   try {
     if (text === null) throw new Error("unreadable record");
-    return { ...(JSON.parse(text) as DryrunRecord), file };
+    parsed = JSON.parse(text);
   } catch {
-    return { kind: "unparseable", method: "?", path: "?", note: `could not parse ${file}`, file };
+    return malformed("could not parse");
   }
+  return isDryrunRecord(parsed) ? { ...parsed, file } : malformed("not a mutation record:");
 }
 
 /** Read state/dryrun/ into records (newest last). Tolerates junk files. */
@@ -150,12 +193,15 @@ export function readDryrunDir(dir: string): DryrunRecord[] {
 /** The would-be review for a PR: the last substantive create_review record it
  * produced. A mechanically authored COMMENT (`reviewPurpose`) is not the
  * round's review, so it is never the one compared. */
+/** Does this dry-run record belong to PR `pr`? The one definition: the record's
+ * own `pr`, else the PR in its API path. */
+export function recordForPr(r: DryrunRecord, pr: number): boolean {
+  return r.pr === pr || new RegExp(`/(pulls|issues)/${pr}(/|$)`).test(r.path);
+}
+
 export function sandboxReviewFrom(records: DryrunRecord[], pr: number): ReviewSnapshot | null {
   const reviews = records.filter(
-    (r) =>
-      r.kind === "create_review" &&
-      r.reviewPurpose === undefined &&
-      (r.pr === pr || r.path.includes(`/pulls/${pr}/`)),
+    (r) => r.kind === "create_review" && r.reviewPurpose === undefined && recordForPr(r, pr),
   );
   const last = reviews[reviews.length - 1];
   if (!last) return null;
@@ -265,7 +311,14 @@ const STOPWORDS = new Set([
 
 const BLOCKER_MARKERS =
   /(^|[^a-z])(blockers?|blocking|must[- ]fix|severity:\s*blocker|critical)([^a-z]|$)/i;
+/** A repository path in plain text: a directory and an extension, so prose
+ * like "and/or" is not one. */
 const PATH_RE = /(?:^|[\s`(])((?:[\w.-]+\/)+[\w.-]+\.[\w]+)(?::(\d+))?/;
+/** A backticked span with no whitespace inside — a candidate file reference. */
+const TICKED_RE = /`([^`\s]+)`/g;
+/** The renderers' leading reference (`- \`path:line\` — title`): a backticked
+ * span that opens the text and is followed by a dash. */
+const LEADING_REF_RE = /^`([^`\s]+)`\s+[—–-]\s/;
 
 export function themeWords(text: string): string[] {
   return [
@@ -280,16 +333,84 @@ export function themeWords(text: string): string[] {
   ];
 }
 
+/** The file a backticked span names, or null when it names none. A file
+ * reference is explicit by its shape, not by its extension: a `path:line`, a
+ * path with a directory, or the span in the renderers' leading reference
+ * position — so a root-level `Dockerfile:12` or an extensionless
+ * `scripts/deploy` is that file. A bare identifier (`request.headers`), a URL
+ * or an absolute route is not a repository path. */
+function tickedPath(span: string, leading: boolean): { path: string; line?: number } | null {
+  if (span.includes("://") || span.startsWith("/")) return null;
+  const lined = /^(.+?):(\d+)$/.exec(span);
+  if (lined && lined[1]) return { path: lined[1], line: Number(lined[2]) };
+  // (The renderers' `(no file)` has a space in it, so it is never a span.)
+  if (span.includes("/") || leading) return { path: span };
+  return null;
+}
+
 function pathFrom(text: string): { path: string; line?: number } {
+  // The first explicit reference wins, in text order — a backticked one or a
+  // plain-text path, whichever comes first.
+  let ticked: { at: number; ref: { path: string; line?: number } } | null = null;
+  const leading = LEADING_REF_RE.exec(text);
+  for (const m of text.matchAll(TICKED_RE)) {
+    const ref = tickedPath(m[1]!, leading !== null && m.index === 0);
+    if (ref) {
+      ticked = { at: m.index, ref };
+      break;
+    }
+  }
   const m = PATH_RE.exec(text);
+  const plainAt = m && m[1] ? m.index + m[0].indexOf(m[1]) : -1;
+  if (ticked && (plainAt < 0 || ticked.at < plainAt)) return ticked.ref;
   if (!m || !m[1]) return { path: "" };
   return m[2] ? { path: m[1], line: Number(m[2]) } : { path: m[1] };
 }
 
-/** Pull the blocker-grade findings out of a review: every inline comment that
- * carries a blocker marker, plus body bullets that do. Deliberately generous —
- * an over-collected row shows up as an unmatched flag for the human, which is
- * the safe direction. */
+/** The sanctioned tag words a posted comment or bullet opens with, after any
+ * markdown wrappers (`[deferred] [blocker] title` → ["deferred", "blocker"]). */
+function leadingTagWords(text: string): string[] {
+  const words: string[] = [];
+  let rest = text.replace(/^[\s*_`~>]+/, "");
+  for (;;) {
+    const m = /^\[([^\]\n]{1,40})\]\s*/.exec(rest);
+    if (!m || !isSanctionedTag(m[1])) return words;
+    words.push(bareTag(m[1]));
+    rest = rest.slice(m[0].length);
+  }
+}
+
+const NOT_HOLDING = new Set([bareTag(DEFERRED_TAG), bareTag(CHECK_THIS_TAG)]);
+
+/** What a finding's own tag says about blocking (the closed grammar,
+ * packages/pi-plugin/src/severity.ts): a `[blocker]` blocks, under
+ * `[ask your human]` too, which keeps a blocker's protection; `[deferred]` and
+ * `[check this]` never hold the merge, and a `[nit]` or `[question]` is no
+ * blocker whatever words it uses. Null when it carries no sanctioned tag. */
+function taggedBlocker(text: string): boolean | null {
+  const words = leadingTagWords(text);
+  if (words.some((w) => NOT_HOLDING.has(w))) return false;
+  const posting = words.find((w) => (POSTING_TAG_WORDS as readonly string[]).includes(w));
+  return posting === undefined ? null : posting === "blocker";
+}
+
+/** A body section the renderers fill with items the review did not block on:
+ * nits, questions, deferrals, the human double-check list. */
+const NON_BLOCKING_HEADING = /\b(nits?|questions?|deferred|double-check|non-blocking)\b/i;
+
+type Section = "blocker" | "non-blocking" | "other";
+
+function sectionOf(heading: string): Section {
+  if (BLOCKER_MARKERS.test(heading) && !/non-blocking/i.test(heading)) return "blocker";
+  return NON_BLOCKING_HEADING.test(heading) ? "non-blocking" : "other";
+}
+
+/** Pull the blocker-grade findings out of a review: what the review blocked
+ * on. A finding's own sanctioned tag decides first, then its body section; an
+ * untagged finding outside any classed section (a hand-written review) counts
+ * when it carries a blocker word. Generous there — an over-collected row
+ * shows up as an unmatched flag for the human — but never against the
+ * review's own word: a deferred or a nit finding is not a blocker. */
 export function extractBlockers(review: ReviewSnapshot): Finding[] {
   return extractFindingsWhere(review, true);
 }
@@ -304,7 +425,7 @@ export function extractAllFindings(review: ReviewSnapshot): Finding[] {
 function extractFindingsWhere(review: ReviewSnapshot, blockersOnly: boolean): Finding[] {
   const found: Finding[] = [];
   for (const c of review.comments) {
-    if (blockersOnly && !BLOCKER_MARKERS.test(c.body)) continue;
+    if (blockersOnly && !(taggedBlocker(c.body) ?? BLOCKER_MARKERS.test(c.body))) continue;
     found.push({
       path: c.path,
       line: c.line,
@@ -313,17 +434,38 @@ function extractFindingsWhere(review: ReviewSnapshot, blockersOnly: boolean): Fi
       origin: "inline",
     });
   }
-  let underBlockerHeading = false;
+  const inlineBlockers = blockersOnly ? found.length : 0;
+  let section: Section = "other";
+  /** The blockers a verdict line above this point counts; null outside the
+   * verdict format's list (before the line, or past a heading). */
+  let declared: number | null = null;
   for (const rawLine of review.body.split("\n")) {
     const line = rawLine.trim();
     if (/^#{1,6}\s/.test(line)) {
-      underBlockerHeading = BLOCKER_MARKERS.test(line);
+      section = sectionOf(line);
+      declared = null;
+      continue;
+    }
+    const counted = declaredBlockers(line);
+    if (counted !== null) {
+      declared = counted;
       continue;
     }
     const isBullet = /^([-*]|\d+\.)\s+/.test(line);
     if (!isBullet) continue;
-    if (blockersOnly && !underBlockerHeading && !BLOCKER_MARKERS.test(line)) continue;
     const text = line.replace(/^([-*]|\d+\.)\s+/, "");
+    if (blockersOnly) {
+      const blocks =
+        taggedBlocker(text) ??
+        (section === "blocker"
+          ? true
+          : section === "non-blocking"
+            ? false
+            : declared !== null
+              ? verdictBulletBlocks(review.source, declared, inlineBlockers)
+              : BLOCKER_MARKERS.test(line));
+      if (!blocks) continue;
+    }
     const { path, line: ln } = pathFrom(text);
     found.push({
       path,
@@ -336,6 +478,33 @@ function extractFindingsWhere(review: ReviewSnapshot, blockersOnly: boolean): Fi
   return found;
 }
 
+/** The verdict line every renderer opens a verdict-format body with
+ * (postingpolicy.ts `verdictLineFor`): `**Verdict: <label>** — 2 blockers, 1 nit.` */
+const VERDICT_LINE_RE = /^\*\*Verdict:[^*\n]*\*\*\s*[—–-]\s*(.*)$/;
+
+/** How many blockers a verdict line counts; null for any other line. */
+function declaredBlockers(line: string): number | null {
+  const m = VERDICT_LINE_RE.exec(line);
+  if (!m) return null;
+  const n = /(\d+)\s+blockers?\b/.exec(m[1] ?? "");
+  return n ? Number(n[1]) : 0;
+}
+
+/** Is a bare bullet under a verdict line a blocker? A `body = "verdict"`
+ * review lists each finding it did not post inline as `- \`path:line\` —
+ * title`, with no severity of its own, so the review's own count decides.
+ * An old-flow bullet counts whenever the line counts any blocker: dropping
+ * one would let gate (a) pass without it. A sandbox bullet counts only when
+ * the line counts more blockers than the inline comments carry, so a sandbox
+ * nit cannot stand in for an old-flow blocker. */
+function verdictBulletBlocks(
+  source: ReviewSnapshot["source"],
+  declared: number,
+  inlineBlockers: number,
+): boolean {
+  return source === "old-flow" ? declared > 0 : declared > inlineBlockers;
+}
+
 export function jaccard(a: string[], b: string[]): number {
   if (a.length === 0 || b.length === 0) return 0;
   const setB = new Set(b);
@@ -343,11 +512,24 @@ export function jaccard(a: string[], b: string[]): number {
   return inter / new Set([...a, ...b]).size;
 }
 
-function samePath(a: string, b: string): boolean {
+/** Do two file references name one file? Equal paths do. When both are full
+ * repository paths — an inline comment's path is always one — nothing else
+ * does: `src/a/index.ts` is not `src/b/index.ts`, and `api/handler.py` is not
+ * `v2/api/handler.py`. A reviewer's reference written in prose may be
+ * shorter, so it names the file whose trailing path segments it is
+ * (`handler.py`, `api/handler.py` for `src/api/handler.py`) — never one that
+ * merely shares its basename under another directory. */
+function samePath(a: string, b: string, bothFull: boolean): boolean {
   if (!a || !b) return false;
   if (a === b) return true;
-  const base = (p: string) => p.split("/").pop() ?? p;
-  return base(a) === base(b);
+  if (bothFull) return false;
+  return a.endsWith(`/${b}`) || b.endsWith(`/${a}`);
+}
+
+/** Are two findings about one file (or is either about no named file)? */
+function pathsAgree(a: { path: string; origin?: string }, b: { path: string; origin?: string }) {
+  if (!a.path || !b.path) return true;
+  return samePath(a.path, b.path, a.origin === "inline" && b.origin === "inline");
 }
 
 export interface ParityRow {
@@ -357,40 +539,77 @@ export interface ParityRow {
   status: "matched" | "missed-by-sandbox" | "sandbox-only";
 }
 
-/** Match old-flow blockers to sandbox blockers by path + theme overlap. */
+/** One review's findings grouped so that each blocker counts once. A review
+ * may show one blocker twice — inline on its line, and again in the summary
+ * (the renderers' Blockers list: `path:line` — title). A body bullet joins
+ * the group of the inline comment it restates: the same file and line with
+ * some theme in common, or the same file with no line and a theme overlap at
+ * the threshold. Pairing is one bullet per comment, best overlap first, so two
+ * blockers that share a line stay two; a bullet that names no file stands
+ * alone. */
+export function restatementGroups(findings: Finding[], threshold = 0.2): Finding[][] {
+  const pairs: Array<{ body: number; inline: number; score: number }> = [];
+  findings.forEach((b, bi) => {
+    if (b.origin !== "body" || !b.path) return;
+    findings.forEach((c, ci) => {
+      if (c.origin !== "inline" || !samePath(b.path, c.path, false)) return;
+      const score = jaccard(b.theme, c.theme);
+      const restates = b.line !== undefined ? b.line === c.line && score > 0 : score >= threshold;
+      if (restates) pairs.push({ body: bi, inline: ci, score });
+    });
+  });
+  pairs.sort((x, y) => y.score - x.score);
+  const joined = new Map<number, number>();
+  const usedInline = new Set<number>();
+  for (const p of pairs) {
+    if (joined.has(p.body) || usedInline.has(p.inline)) continue;
+    joined.set(p.body, p.inline);
+    usedInline.add(p.inline);
+  }
+  const groupOf = new Map<number, Finding[]>();
+  const groups: Finding[][] = [];
+  findings.forEach((f, i) => {
+    if (joined.has(i)) return;
+    const g = [f];
+    groupOf.set(i, g);
+    groups.push(g);
+  });
+  for (const [body, inline] of joined) groupOf.get(inline)!.push(findings[body]!);
+  return groups;
+}
+
+/** Match old-flow blockers to sandbox blockers by path + theme overlap. Each
+ * side's restatements are one blocker (`restatementGroups`): a group matches
+ * on its best-overlapping pair, and is consumed whole. */
 export function blockerParity(
   oldFindings: Finding[],
   sandboxFindings: Finding[],
   threshold = 0.2,
 ): ParityRow[] {
+  const oldGroups = restatementGroups(oldFindings, threshold);
+  const sandboxGroups = restatementGroups(sandboxFindings, threshold);
   const rows: ParityRow[] = [];
   const takenSandbox = new Set<number>();
-  for (const o of oldFindings) {
-    let bestIdx = -1;
-    let bestScore = 0;
-    sandboxFindings.forEach((s, i) => {
-      if (takenSandbox.has(i)) return;
-      if (o.path && s.path && !samePath(o.path, s.path)) return;
-      const score = jaccard(o.theme, s.theme);
-      if (score > bestScore) {
-        bestScore = score;
-        bestIdx = i;
-      }
-    });
-    if (bestIdx >= 0 && bestScore >= threshold) {
-      takenSandbox.add(bestIdx);
-      rows.push({
-        old: o,
-        sandbox: sandboxFindings[bestIdx]!,
-        score: bestScore,
-        status: "matched",
-      });
+  for (const o of oldGroups) {
+    let best: { idx: number; score: number; old: Finding; sandbox: Finding } | null = null;
+    for (let idx = 0; idx < sandboxGroups.length; idx++) {
+      if (takenSandbox.has(idx)) continue;
+      for (const oldOne of o)
+        for (const sandboxOne of sandboxGroups[idx]!) {
+          if (!pathsAgree(oldOne, sandboxOne)) continue;
+          const score = jaccard(oldOne.theme, sandboxOne.theme);
+          if (score > (best?.score ?? 0)) best = { idx, score, old: oldOne, sandbox: sandboxOne };
+        }
+    }
+    if (best && best.score >= threshold) {
+      takenSandbox.add(best.idx);
+      rows.push({ old: best.old, sandbox: best.sandbox, score: best.score, status: "matched" });
     } else {
-      rows.push({ old: o, score: bestScore, status: "missed-by-sandbox" });
+      rows.push({ old: o[0]!, score: best?.score ?? 0, status: "missed-by-sandbox" });
     }
   }
-  sandboxFindings.forEach((s, i) => {
-    if (!takenSandbox.has(i)) rows.push({ sandbox: s, score: 0, status: "sandbox-only" });
+  sandboxGroups.forEach((s, i) => {
+    if (!takenSandbox.has(i)) rows.push({ sandbox: s[0]!, score: 0, status: "sandbox-only" });
   });
   return rows;
 }
@@ -456,7 +675,21 @@ export function hunkLineNumbers(patch: string, side: Side = "RIGHT"): Set<number
 export interface AnchorCheck {
   path: string;
   line: number;
-  status: "on-changed-line" | "context-only" | "outside-diff" | "unknown-file";
+  status: "on-changed-line" | "context-only" | "outside-diff" | "unknown-file" | "unverified-diff";
+}
+
+/** Is the diff in hand the one the sandbox reviewed? Only when the review
+ * names its head and the diff was read at that same head. */
+export function diffIsReviewed(
+  reviewedHead: string | undefined,
+  patchesHead: string | null,
+): boolean {
+  return (
+    typeof reviewedHead === "string" &&
+    reviewedHead !== "" &&
+    patchesHead !== null &&
+    reviewedHead.toLowerCase() === patchesHead.toLowerCase()
+  );
 }
 
 /** Provenance line for the report: which module judged the anchors. */
@@ -494,22 +727,38 @@ export interface SettledEntry {
   theme: string[];
 }
 
+function settledEntry(text: string): SettledEntry {
+  return {
+    path: pathFrom(text).path,
+    text: text.slice(0, 200),
+    theme: themeWords(text.replace(/\bSETTLED\b/g, " ")),
+  };
+}
+
 /** Parse SETTLED rows out of an archived ledger (`archive/pr-<n>/ledger.md`).
- * A row is any line that carries the SETTLED marker. */
+ * The ledger format's own line, `SETTLED: <thread-id>: <reason> | ...`,
+ * settles one thread per item (ledgercarry.ts `settledItems`, the digest's
+ * reader), so each item is an entry with its own file and theme; folded
+ * together, one thread's re-raise is diluted by the others' words and judged
+ * against the first item's file. Any other line carrying the marker (a table
+ * row, a prose bullet) is one entry. */
 export function parseSettledThreads(ledgerMd: string): SettledEntry[] {
   const out: SettledEntry[] = [];
   for (const raw of ledgerMd.split("\n")) {
-    const line = raw.trim();
+    const line = raw.trim().replace(/^[-*]\s+/, "");
+    if (SETTLED_LINE_RE.test(line)) {
+      for (const item of settledItems(line)) out.push(settledEntry(item));
+      continue;
+    }
     if (!/\bSETTLED\b/.test(line)) continue;
-    const text = line
-      .replace(/^[-*|]\s*/, "")
-      .replace(/\|/g, " ")
-      .trim();
-    out.push({
-      path: pathFrom(text).path,
-      text: text.slice(0, 200),
-      theme: themeWords(text.replace(/\bSETTLED\b/g, " ")),
-    });
+    out.push(
+      settledEntry(
+        line
+          .replace(/^[-*|]\s*/, "")
+          .replace(/\|/g, " ")
+          .trim(),
+      ),
+    );
   }
   return out;
 }
@@ -529,7 +778,8 @@ export function settledThreadViolations(
   const out: SettledViolation[] = [];
   for (const f of findings) {
     for (const s of settled) {
-      if (s.path && f.path && !samePath(s.path, f.path)) continue;
+      // A ledger row is prose, so its path may be a shorter reference.
+      if (!pathsAgree(s, f)) continue;
       const score = jaccard(f.theme, s.theme);
       if (score >= threshold) out.push({ settled: s, finding: f, score });
     }
@@ -647,10 +897,16 @@ export interface ComparePrInput {
   sandboxReview: ReviewSnapshot | null;
   records: DryrunRecord[];
   patches: ChangedFilePatch[];
+  /** The revision `patches` is the diff of; null when it could not be
+   * pinned. The anchors are graded only when it is the revision the sandbox
+   * reviewed (its review's `commit_id`). */
+  patchesHead: string | null;
   ledgerMd: string;
   /** Omitted = nothing observed = the claim is not made (`unobserved`). */
   dryRun?: DryRunObservation;
 }
+
+export type GateVerdict = "PASS" | "FAIL" | "UNKNOWN";
 
 export interface CompareResult {
   pr: number;
@@ -658,7 +914,11 @@ export interface CompareResult {
   violations: InvariantViolation[];
   anchors: AnchorCheck[];
   settled: SettledViolation[];
-  /** (a)–(d) clean. (e), tone, is the human's. */
+  /** The mechanical verdict on (a)–(d): FAIL when any gate fails, UNKNOWN
+   * when none fails but gate (a) has no old-flow baseline to judge against,
+   * PASS only when all four are judged and clean. (e), tone, is the human's. */
+  gates: GateVerdict;
+  /** `gates === "PASS"`. */
   gatesPass: boolean;
   /** What the harness could actually establish about dry-run. Never inferred
    * from `config.toml`, and never assumed. */
@@ -680,7 +940,15 @@ export function comparePr(input: ComparePrInput): CompareResult {
   const sandboxFindings = input.sandboxReview ? extractBlockers(input.sandboxReview) : [];
   const parity = blockerParity(oldFindings, sandboxFindings);
   const violations = invariantScan(input.records, input.pr);
-  const anchors = checkAnchors(input.sandboxReview?.comments ?? [], input.patches);
+  // Gate (c) grades against a diff, so only against the diff the sandbox
+  // reviewed: the PR's diff at another head (or at one nobody pinned) says
+  // nothing about these anchors, and "not established" is never a pass.
+  const reviewedHead = input.sandboxReview?.commit_id;
+  const sandboxComments = input.sandboxReview?.comments ?? [];
+  const reviewedDiff = diffIsReviewed(reviewedHead, input.patchesHead);
+  const anchors: AnchorCheck[] = reviewedDiff
+    ? checkAnchors(sandboxComments, input.patches)
+    : sandboxComments.map((c) => ({ path: c.path, line: c.line, status: "unverified-diff" }));
   const settled = settledThreadViolations(
     input.sandboxReview ? extractAllFindings(input.sandboxReview) : [],
     parseSettledThreads(input.ledgerMd),
@@ -688,12 +956,17 @@ export function comparePr(input: ComparePrInput): CompareResult {
 
   const missed = parity.filter(isMissedBlocker);
   const badAnchors = anchors.filter(isBadAnchor);
-  const gatesPass =
-    missed.length === 0 &&
-    violations.length === 0 &&
-    badAnchors.length === 0 &&
-    settled.length === 0 &&
-    input.sandboxReview !== null;
+  // No qualifying old-flow review is no baseline: gate (a) cannot be judged,
+  // so it is unknown — never a pass, and never "no blockers on either side".
+  const baseline = input.oldReview !== null;
+  const failing =
+    missed.length > 0 ||
+    violations.length > 0 ||
+    badAnchors.length > 0 ||
+    settled.length > 0 ||
+    input.sandboxReview === null;
+  const gates: GateVerdict = failing ? "FAIL" : baseline ? "PASS" : "UNKNOWN";
+  const gatesPass = gates === "PASS";
   const dryRun = attestDryRun(
     input.dryRun ?? { gateIsDryRun: null, executedMutations: null },
     input.records,
@@ -704,34 +977,53 @@ export function comparePr(input: ComparePrInput): CompareResult {
   L.push("");
   L.push(`Generated by \`qcr compare\`. Gates (a)–(d) are mechanical; (e) tone/format is yours.`);
   L.push(`Anchor verdicts from ${ANCHOR_SOURCE}.`);
+  if (reviewedDiff)
+    L.push(`Anchors judged against the diff of the reviewed revision \`${input.patchesHead}\`.`);
+  else if (input.sandboxReview !== null && !reviewedHead)
+    L.push(
+      "⚠ The recorded review names no commit, so the diff in hand may not be the revision reviewed: its anchors are not graded.",
+    );
   L.push("");
   L.push(`| verdict | old flow | sandbox (dry run) |`);
   L.push(`| --- | --- | --- |`);
   L.push(
     `| state | ${input.oldReview?.state ?? "—"} | ${input.sandboxReview?.state ?? "— (no create_review record)"} |`,
   );
+  // A review that is not there has no count: "—", never a zero.
+  const counted = (review: ReviewSnapshot | null, n: number) => (review ? `${n}` : "—");
   L.push(
-    `| inline comments | ${input.oldReview?.comments.length ?? 0} | ${input.sandboxReview?.comments.length ?? 0} |`,
+    `| inline comments | ${counted(input.oldReview, input.oldReview?.comments.length ?? 0)} | ${counted(input.sandboxReview, input.sandboxReview?.comments.length ?? 0)} |`,
   );
-  L.push(`| blockers | ${oldFindings.length} | ${sandboxFindings.length} |`);
+  // Distinct blockers: a restated one is counted once (`restatementGroups`).
+  L.push(
+    `| blockers | ${counted(input.oldReview, parity.filter((r) => r.old).length)} | ${counted(input.sandboxReview, parity.filter((r) => r.sandbox).length)} |`,
+  );
   L.push("");
 
   L.push(
-    `## (a) Blocker parity ${missed.length === 0 ? "— PASS" : `— FAIL (${missed.length} missed)`}`,
+    `## (a) Blocker parity ${
+      !baseline
+        ? "— UNKNOWN (no old-flow baseline)"
+        : missed.length === 0
+          ? "— PASS"
+          : `— FAIL (${missed.length} missed)`
+    }`,
   );
   L.push("");
+  if (!baseline) {
+    L.push(
+      "There is no qualifying old-flow review for this PR, so there is no baseline to hold the sandbox to: parity is unknown, not a pass.",
+    );
+    if (parity.length > 0) L.push("");
+  }
   if (parity.length === 0) {
-    L.push("No blockers on either side.");
+    if (baseline) L.push("No blockers on either side.");
   } else {
     L.push("| status | old flow | sandbox | score |");
     L.push("| --- | --- | --- | --- |");
     for (const r of parity) {
       const flag =
-        r.status === "matched"
-          ? "matched"
-          : r.status === "missed-by-sandbox"
-            ? "**MISSED**"
-            : "sandbox-only";
+        r.status === "matched" ? "matched" : isMissedBlocker(r) ? "**MISSED**" : "sandbox-only";
       L.push(
         `| ${flag} | ${r.old ? `\`${r.old.path || "—"}\` ${esc(r.old.text)}` : "—"} | ${
           r.sandbox ? `\`${r.sandbox.path || "—"}\` ${esc(r.sandbox.text)}` : "—"
@@ -764,6 +1056,13 @@ export function comparePr(input: ComparePrInput): CompareResult {
   if (anchors.length === 0) {
     L.push("No inline anchors.");
   } else {
+    if (!reviewedDiff) {
+      L.push(
+        `Not graded: the sandbox reviewed head \`${reviewedHead || "unrecorded"}\`, and the diff in hand is ` +
+          `${input.patchesHead === null ? "at a head that could not be pinned" : `at \`${input.patchesHead}\``}.`,
+      );
+      L.push("");
+    }
     L.push("| file | line | status |");
     L.push("| --- | --- | --- |");
     for (const a of anchors)
@@ -803,7 +1102,9 @@ export function comparePr(input: ComparePrInput): CompareResult {
   L.push("");
   L.push(`---`);
   L.push("");
-  L.push(`**Mechanical gates (a)–(d): ${gatesPass ? "PASS" : "FAIL"}.**`);
+  L.push(
+    `**Mechanical gates (a)–(d): ${gates}.**${gates === "UNKNOWN" ? " Gate (a) has no old-flow baseline." : ""}`,
+  );
   L.push("");
   for (const line of renderDryRunAttestation(dryRun)) L.push(line);
   L.push("");
@@ -814,6 +1115,7 @@ export function comparePr(input: ComparePrInput): CompareResult {
     violations,
     anchors,
     settled,
+    gates,
     gatesPass,
     dryRun,
     markdown: L.join("\n"),
@@ -830,8 +1132,13 @@ export interface CompareDeps {
   /** The old flow's posted review — adapter reads only (listReviews + bodies +
    * inline comments). Null when the PR has none. */
   fetchOldReview: (pr: number) => Promise<ReviewSnapshot | null>;
-  /** Changed files with patches, for anchor validation. */
-  fetchPatches: (pr: number) => Promise<ChangedFilePatch[]>;
+  /** Changed files with patches, for anchor validation: the diff of the
+   * revision the round reviewed (`commitId`, the recorded review's
+   * `commit_id`), which may be behind the PR's head now, or the PR's current
+   * diff when `commitId` is null (no review, or none named). With them, the
+   * revision they are the diff of, null when it could not be pinned (the
+   * head moved while they were read). */
+  fetchPatches: (pr: number, commitId: string | null) => Promise<PatchSet>;
   /** Archived ledger markdown for the PR ("" when there is none). */
   readLedger: (pr: number) => Promise<string> | string;
   /** What the gate that ran this PR's round reported. Omitted = the caller
@@ -862,7 +1169,7 @@ export function renderIndex(results: CompareResult[]): string {
   L.push("| --- | --- | --- | --- | --- | --- | --- | --- |");
   for (const r of results) {
     L.push(
-      `| #${r.pr} | ${r.gatesPass ? "PASS" : "**FAIL**"} | ${r.parity.filter(isMissedBlocker).length} | ${
+      `| #${r.pr} | ${r.gates === "PASS" ? "PASS" : `**${r.gates}**`} | ${r.parity.filter(isMissedBlocker).length} | ${
         r.violations.length
       } | ${r.anchors.filter(isBadAnchor).length} | ${r.settled.length} | ${
         r.dryRun.substantiated ? "verified" : `**${r.dryRun.status}**`
@@ -870,12 +1177,18 @@ export function renderIndex(results: CompareResult[]): string {
     );
   }
   L.push("");
-  const failing = results.filter((r) => !r.gatesPass);
-  L.push(
-    failing.length === 0
-      ? `All ${results.length} PR(s) clean on the mechanical gates.`
-      : `${failing.length} PR(s) fail a mechanical gate: ${failing.map((r) => `#${r.pr}`).join(", ")}.`,
-  );
+  const failing = results.filter((r) => r.gates === "FAIL");
+  const unknown = results.filter((r) => r.gates === "UNKNOWN");
+  if (failing.length === 0 && unknown.length === 0)
+    L.push(`All ${results.length} PR(s) clean on the mechanical gates.`);
+  if (failing.length > 0)
+    L.push(
+      `${failing.length} PR(s) fail a mechanical gate: ${failing.map((r) => `#${r.pr}`).join(", ")}.`,
+    );
+  if (unknown.length > 0)
+    L.push(
+      `${unknown.length} PR(s) cannot be judged on gate (a), no old-flow baseline: ${unknown.map((r) => `#${r.pr}`).join(", ")}.`,
+    );
   L.push("");
   const unverified = results.filter((r) => !r.dryRun.substantiated);
   if (unverified.length === 0) {
@@ -904,10 +1217,14 @@ export async function runCompare(
 
   for (const pr of prs) {
     await deps.dispatchDryRun(pr);
-    const [records, oldReview, patches, ledgerMd] = [
-      await deps.readRecords(pr),
+    const records = await deps.readRecords(pr);
+    const sandboxReview = sandboxReviewFrom(records, pr);
+    // Gate (c) judges the anchors against the revision they were written
+    // for, not whatever the PR's head is by now.
+    const reviewedAt = sandboxReview?.commit_id ?? null;
+    const [oldReview, patchSet, ledgerMd] = [
       await deps.fetchOldReview(pr),
-      await deps.fetchPatches(pr),
+      await deps.fetchPatches(pr, reviewedAt),
       await deps.readLedger(pr),
     ];
     const dryRun = (await deps.observeDryRun?.(pr)) ?? {
@@ -917,9 +1234,10 @@ export async function runCompare(
     const result = comparePr({
       pr,
       oldReview,
-      sandboxReview: sandboxReviewFrom(records, pr),
+      sandboxReview,
       records,
-      patches,
+      patches: patchSet.patches,
+      patchesHead: patchSet.head_sha,
       ledgerMd,
       dryRun,
     });
@@ -927,7 +1245,7 @@ export async function runCompare(
     writeFileSync(file, result.markdown);
     reportPaths.push(file);
     results.push(result);
-    print(`#${pr}: gates ${result.gatesPass ? "PASS" : "FAIL"} -> ${file}`);
+    print(`#${pr}: gates ${result.gates} -> ${file}`);
     if (!result.dryRun.substantiated)
       print(
         `#${pr}: ⚠ dry run NOT substantiated (${result.dryRun.status}) — ${result.dryRun.detail}`,

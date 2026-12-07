@@ -8,11 +8,19 @@
 // image build time (`pragent_driver.py --self-test`, Dockerfile).
 
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { BenchCase, CaseSet, PrefetchMeta } from "../src/bench/aacr.js";
 import { CODEX_USD_PER_MTOK, caseCostUsd, ratesFor } from "../src/bench/pricetable.js";
 import { reviewForJudge } from "../src/bench/defects.js";
@@ -26,6 +34,7 @@ import {
   normalizePath,
   pragentDriverArgv,
   pragentEnv,
+  pragentInputs,
   pragentProcessTimeoutMs,
   renderPragentReport,
   reviewBody,
@@ -37,6 +46,7 @@ import {
   PRAGENT_COMMANDS,
   type PragentCapture,
   type PragentFingerprint,
+  type PragentInputs,
 } from "../src/bench/pragent.js";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -70,6 +80,29 @@ const FP: PragentFingerprint = {
   pr_text: true,
   timeout_min: 30,
 };
+// CASE's prefetched metadata; no store holds its repo, so a review of it fails early.
+const META = {
+  instance_id: CASE.instance_id,
+  repo: CASE.repo,
+  pr: 7,
+  base_commit: CASE.base_commit,
+  head_commit: CASE.head_commit,
+  merge_base: CASE.base_commit,
+  base_ref: "main",
+  base_ref_source: "github-api",
+  title: "Add division",
+  body: "Divides a by b.",
+  depth: 2,
+  diff: { files: 1, additions: 2, deletions: 0 },
+  fetched_at: "t",
+} as PrefetchMeta;
+/** An ok case summary of CASE reviewed under `fingerprint` from META's PR text. */
+const done = (fingerprint: PragentFingerprint, inputs = pragentInputs(CASE, META, true)) => ({
+  arm: "pragent",
+  status: "ok",
+  fingerprint,
+  inputs,
+});
 
 // What pragent_driver.py writes for /review (the shape PR-Agent 0.46.0's
 // publish_structured_review hook hands over: YAML block scalars keep a "\n").
@@ -531,6 +564,9 @@ describe("one case end to end, PR-Agent stubbed", () => {
         "<!-- pr-agent-generated -->\nAI summary + Divides a by b.",
       ]);
       expect(s.described).toBe(true);
+      // What a resume checks the case against: its commits and the PR text handed over.
+      expect(s.inputs).toEqual(pragentInputs(c, meta, true));
+      expect(s.inputs!.pr_text_sha256).toMatch(/^[0-9a-f]{64}$/);
       // The local provider's target is a LOCAL branch at the PR's base commit.
       expect(seen[0]!.branches).toBe(`main ${c.base_commit}`);
       expect(seen[0]!.cwd).toContain(join("wt", c.instance_id));
@@ -796,17 +832,12 @@ describe("the run", () => {
         qcrCommit: "c",
         keepTree: false,
         resume: true,
-        readMeta: () => {
-          throw new Error("not prefetched");
-        },
+        readMeta: () => META,
         log: () => {},
       };
       const seed = (verbosity: string) => {
         mkdirSync(join(out, "cases", CASE.instance_id), { recursive: true });
-        writeFileSync(
-          summaryFile,
-          JSON.stringify({ arm: "pragent", status: "ok", fingerprint: { ...FP, verbosity } }),
-        );
+        writeFileSync(summaryFile, JSON.stringify(done({ ...FP, verbosity })));
       };
       // Reviewed at medium, resumed at low: the result goes.
       seed("medium");
@@ -1012,9 +1043,7 @@ describe("what an attempt and a run leave behind", () => {
     prText: true,
     qcrCommit: "c",
     keepTree: false,
-    readMeta: (): PrefetchMeta => {
-      throw new Error("not prefetched");
-    },
+    readMeta: (): PrefetchMeta => META,
     log: () => {},
   });
 
@@ -1071,26 +1100,146 @@ describe("what an attempt and a run leave behind", () => {
       mkdirSync(all, { recursive: true });
       writeFileSync(
         join(out, "cases", CASE.instance_id, "case-summary.json"),
-        JSON.stringify({
-          arm: "pragent",
-          status: "ok",
-          fingerprint: {
+        JSON.stringify(
+          done({
             ...FP,
             qcr_commit: "c",
             effort: "medium",
             verbosity: "medium",
             pr_text: true,
             timeout_min: 30,
-          },
-        }),
+          }),
+        ),
       );
       writeFileSync(join(all, `${CASE.instance_id}.json`), "{}\n");
-      writeFileSync(metrics, "{}\n");
+      // its round file lists the case it scored, as the harness's do
+      writeFileSync(metrics, JSON.stringify({ eval_res: [{ instance_id: CASE.instance_id }] }));
       await runPragentReview({ ...base, resume: true });
       expect(readdirSync(all)).toContain("metrics_ocr_round_1.json");
       // Run again without --resume: the case is reviewed again, the score goes.
       await runPragentReview({ ...base, resume: false });
       expect(readdirSync(all).filter((n) => n.startsWith("metrics_"))).toEqual([]);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("--resume skips an ok case only while its commits and PR text are the ones it was reviewed from", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "bench-pragent-inputs-"));
+    try {
+      const out = join(tmp, "out");
+      const base = runBase(tmp, out);
+      const summaryFile = join(out, "cases", CASE.instance_id, "case-summary.json");
+      const resumeFrom = async (
+        inputs: PragentInputs | undefined,
+        selected: BenchCase = CASE,
+      ): Promise<{ status: string; log: string }> => {
+        mkdirSync(join(out, "cases", CASE.instance_id), { recursive: true });
+        mkdirSync(join(out, "results", "all"), { recursive: true });
+        const { inputs: _drop, ...bare } = done(FP);
+        writeFileSync(summaryFile, JSON.stringify(inputs ? { ...bare, inputs } : bare));
+        writeFileSync(join(out, "results", "all", `${CASE.instance_id}.json`), "{}\n");
+        const lines: string[] = [];
+        await runPragentReview({
+          ...base,
+          cases: [selected],
+          resume: true,
+          readMeta: () => ({ ...META, base_commit: selected.base_commit }),
+          log: (l) => lines.push(l),
+        });
+        return {
+          status: JSON.parse(readFileSync(summaryFile, "utf8")).status,
+          log: lines.join("\n"),
+        };
+      };
+      const same = pragentInputs(CASE, META, true);
+      const kept = await resumeFrom(same);
+      expect(kept.status).toBe("ok");
+      expect(kept.log).toContain("already done");
+      // The case selected now sits on another base commit: the review is redone.
+      const rebased = await resumeFrom(same, { ...CASE, base_commit: "c".repeat(40) });
+      expect(rebased.status).toBe("failed");
+      expect(rebased.log).toContain("reviewed from another base/head commit or PR text");
+      // The prefetched PR text changed since the review.
+      const edited = pragentInputs(CASE, { ...META, body: "An earlier body." }, true);
+      expect((await resumeFrom(edited)).status).toBe("failed");
+      // A summary that records no inputs proves nothing.
+      expect((await resumeFrom(undefined)).status).toBe("failed");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("a partial run drops the results outside its selection that another configuration reviewed, and keeps this one's", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "bench-pragent-outside-"));
+    try {
+      const out = join(tmp, "out");
+      const all = join(out, "results", "all");
+      const seed = (id: string, summary: Record<string, unknown> | null): void => {
+        mkdirSync(join(out, "cases", id), { recursive: true });
+        mkdirSync(all, { recursive: true });
+        if (summary)
+          writeFileSync(join(out, "cases", id, "case-summary.json"), JSON.stringify(summary));
+        writeFileSync(join(out, "cases", id, "review.md"), `${id}'s body\n`);
+        writeFileSync(join(all, `${id}.json`), "{}\n");
+      };
+      const OTHER = "acme__widget@ccccccc"; // reviewed by another model
+      const SAME = "acme__widget@ddddddd"; // reviewed by this configuration
+      const ORPHAN = "acme__widget@eeeeeee"; // a result no summary vouches for
+      seed(CASE.instance_id, done(FP));
+      seed(OTHER, done({ ...FP, model: "gpt-6-sol" }));
+      seed(SAME, done(FP));
+      seed(ORPHAN, null);
+      writeFileSync(join(all, "metrics_ocr_round_1.json"), "{}\n");
+      // --resume over the one selected case, already done: only the cases
+      // outside the selection can change.
+      await runPragentReview({ ...runBase(tmp, out), resume: true });
+      const left = readdirSync(all);
+      expect(left).toContain(`${CASE.instance_id}.json`);
+      expect(left).toContain(`${SAME}.json`);
+      expect(readdirSync(join(out, "cases", SAME))).toContain("case-summary.json");
+      for (const id of [OTHER, ORPHAN]) {
+        expect(left, id).not.toContain(`${id}.json`);
+        expect(existsSync(join(out, "cases", id, "case-summary.json")), id).toBe(false);
+        expect(existsSync(join(out, "cases", id, "review.md")), id).toBe(false);
+      }
+      // The score included the dropped results: it goes too.
+      expect(left.filter((n) => n.startsWith("metrics_"))).toEqual([]);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("run.json records `auth` on the API-key route, as the fingerprint does, and nothing on the login route", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "bench-pragent-auth-"));
+    try {
+      const out = join(tmp, "out");
+      const base = runBase(tmp, out);
+      const record = async (): Promise<Record<string, unknown>> => {
+        await runPragentReview({
+          ...base,
+          resume: false,
+          readMeta: () => {
+            throw new Error("not prefetched");
+          },
+        });
+        return JSON.parse(readFileSync(join(out, "run.json"), "utf8")) as Record<string, unknown>;
+      };
+      vi.stubEnv("QCR_BENCH_AUTH", "api-key");
+      vi.stubEnv("QCR_BENCH_PROVIDER", "");
+      try {
+        const keyed = await record();
+        expect(keyed["auth"]).toBe("api-key");
+        expect(String(keyed["endpoint"])).toContain("API key");
+      } finally {
+        vi.unstubAllEnvs();
+      }
+      vi.stubEnv("QCR_BENCH_AUTH", "login");
+      try {
+        expect(await record()).not.toHaveProperty("auth");
+      } finally {
+        vi.unstubAllEnvs();
+      }
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

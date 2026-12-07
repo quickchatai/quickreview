@@ -94,7 +94,10 @@ function placeholder(
     task,
     exitCode: -1,
     messages: [],
-    usage: ZERO_USAGE,
+    // What its ended model calls cost so far: the round's dollar cap reads a
+    // running lens off this, and the final slot replaces it.
+    ...(activity?.runId !== undefined ? { id: activity.runId } : {}),
+    usage: activity?.usage ?? ZERO_USAGE,
     ...(activity ? { progress: lensProgressRecord(activity, "running") } : {}),
   };
 }
@@ -145,9 +148,19 @@ function parallelResult(
   );
 }
 
+/** One call slot: the finished pass's slot, or its still-running placeholder. */
+function slotOrPlaceholder(
+  run: LensRun | undefined,
+  agent: string,
+  task: string,
+  activity?: LensActivity,
+): Record<string, unknown> {
+  return run ? slot(run, task) : placeholder(agent, task, activity);
+}
+
 function resultsOf(entries: readonly Entry[]) {
   return entries.map((e) => ({
-    ...(e.run ? slot(e.run, e.task) : placeholder(e.agent, e.task, e.activity)),
+    ...slotOrPlaceholder(e.run, e.agent, e.task, e.activity),
     ...(e.unit ? rowOf(e.unit) : {}),
   }));
 }
@@ -338,7 +351,7 @@ export function lensExecute(deps: LensToolDeps): Execute {
       return {
         ...textResult(`Agent aborted: ${only.agent} was stopped before it answered`, {
           mode: "single",
-          results: [placeholder(only.agent, only.task)],
+          results: [slotOrPlaceholder(undefined, only.agent, only.task)],
         }),
         isError: true,
       };
@@ -346,13 +359,13 @@ export function lensExecute(deps: LensToolDeps): Execute {
       return {
         ...textResult(`Agent ${run.result.stopReason || "failed"}: ${outputOf(run)}`, {
           mode: "single",
-          results: [slot(run, only.task)],
+          results: [slotOrPlaceholder(run, only.agent, only.task)],
         }),
         isError: true,
       };
     return textResult(run.text || "(no output)", {
       mode: "single",
-      results: [slot(run, only.task)],
+      results: [slotOrPlaceholder(run, only.agent, only.task)],
     });
   };
 }

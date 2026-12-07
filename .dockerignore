@@ -16,6 +16,8 @@
 !seeds
 !profiles
 !docker/companion
+!docker/vm/tmux.conf
+!docker/pi-settings-lib.cjs
 !config.example.toml
 packages/pi-plugin/assets
 **/node_modules

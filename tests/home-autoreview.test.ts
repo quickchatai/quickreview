@@ -4,6 +4,9 @@
 // through the home's factory on a fake pi. Anything the home cannot read is
 // Unknown — an unreadable snapshot, Docker that does not answer, and an older
 // daemon's snapshot with no `poll` record — never Off and never On.
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { createHome } from "../extensions/home.js";
 import {
@@ -20,7 +23,8 @@ import {
   type HomeAdapters,
   type Known,
 } from "../src/home/ports.js";
-import type { OnboardAdapters, ProcessResult } from "../src/onboard/engine.js";
+import { checklistPath, type OnboardAdapters, type ProcessResult } from "../src/onboard/engine.js";
+import { PROOF_CHOICE_KEY } from "../src/onboard/steps/proof.js";
 import { fakePi } from "./helpers/fake-pi.js";
 import { idleReviews } from "./helpers/fake-reviews.js";
 
@@ -301,6 +305,63 @@ describe("the real adapter reads this machine's stack", () => {
     expect(await port.trigger!()).toEqual(known("AI review requested"));
     const live = composeOver({ ps: ok("") }, "dry_run = false\n").port;
     expect(await live.control!.dryRun()).toEqual(known(false));
+  });
+
+  // MUTATION: answer known("user") from postsAs whatever the config says — this fails.
+  it("says whose name a live post goes out under from [github] auth: the App unless it says user", async () => {
+    const shipped = composeOver({ ps: ok("") }, '[review]\nprofile = "state-machines"\n').port;
+    expect(await shipped.control!.postsAs()).toEqual(known("app"));
+    const own = composeOver({ ps: ok("") }, '[github]\nauth = "user"\n').port;
+    expect(await own.control!.postsAs()).toEqual(known("user"));
+  });
+});
+
+// The proof round on record, as the home's go-live reads it: whether its
+// review was shown rides along, and a record an earlier build made (no such
+// field) reads as never shown, so going live shows it first.
+// MUTATION: map the record without `review_shown` (or as true) in
+// composeAutoReview's `proof` — this fails.
+describe("the proof round on record", () => {
+  const proofOver = async (record: Record<string, unknown>) => {
+    const root = mkdtempSync(join(tmpdir(), "qcr-home-proof-"));
+    try {
+      const stateDir = join(root, "state");
+      mkdirSync(join(stateDir, "onboarding"), { recursive: true });
+      writeFileSync(
+        checklistPath(stateDir),
+        JSON.stringify({
+          version: 1,
+          completed_at: null,
+          steps: {},
+          choices: { [PROOF_CHOICE_KEY]: record },
+        }),
+      );
+      const port = composeAutoReview({
+        root,
+        configPath: () => join(root, "config.toml"),
+        runner: { run: async () => ({ code: 0, stdout: "", stderr: "" }) },
+        stepAdapters: () =>
+          ({ paths: { stateDir, configPath: join(root, "config.toml") } }) as OnboardAdapters,
+        now: () => NOW,
+        read: () => "dry_run = true\n",
+      });
+      return await port.control!.proof();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  };
+  const base = { pr: 7, round_no: 2, verdict: "COMMENT", completed_at: ago(3600) };
+
+  it("carries whether its review was shown, and an earlier build's record reads as not shown", async () => {
+    expect(await proofOver({ ...base, review_shown: true })).toEqual({
+      pr: 7,
+      verdict: "COMMENT",
+      review_shown: true,
+    });
+    expect(await proofOver({ ...base, review_shown: false })).toMatchObject({
+      review_shown: false,
+    });
+    expect(await proofOver(base)).toMatchObject({ pr: 7, review_shown: false });
   });
 });
 

@@ -16,7 +16,9 @@
 //   clock      Date.now.
 //   reviews    the app's detached review runs, its review state and the
 //              daemon's status (src/home/reviews.ts), as the person: their
-//              environment, so the run uses their own pi login.
+//              environment, so the run uses their own pi login. With memory
+//              on, each run is pointed at the memory forward the home holds
+//              open while its reviews run (src/home/memory.ts).
 //
 //   auto-review, memory
 //              this machine's compose stack (src/home/autoreview.ts,
@@ -42,7 +44,7 @@ import { parse } from "smol-toml";
 import { loginSummary } from "@quickchatai/pi-quickreview/src/engine/auth.js";
 import { assetRoot } from "@quickchatai/pi-quickreview/src/assetroot.js";
 import { postSavedReview } from "@quickchatai/pi-quickreview/src/savedpost.js";
-import { HOME_DEFAULTS, sandboxRoot, type HomeToolSet } from "../config.js";
+import { HOME_DEFAULTS, loadConfig, sandboxRoot, type HomeToolSet } from "../config.js";
 import { loadOneShotConfig, locateConfig, stackRoot, stateHome } from "../homes.js";
 import type { OnboardAdapters, ProcessRunner } from "../onboard/engine.js";
 import { openStepMemoryForward } from "../onboard/stepforward.js";
@@ -50,12 +52,15 @@ import { composeAutoReview, serviceState } from "./autoreview.js";
 import { hostLoginOwner } from "./loginowner.js";
 import { DAEMON_SERVICE } from "../onboard/steps/compose.js";
 import { daemonSnapshot } from "./daemonstatus.js";
-import { composeMemory } from "./memory.js";
+import { composeMemory, homeForwardRequest, reviewMemoryHold } from "./memory.js";
+import { reviewerKeyPath } from "../memory/ovsession.js";
+import { tuiMemoryBaseUrl } from "../tui/memoryurl.js";
 import { realSpendPort } from "./spend.js";
 import { composeAdvanced, type AdvancedPort } from "./advanced.js";
 import { checkoutTune, type TunePort } from "./tune.js";
 import { stepRunner } from "./switchon.js";
 import { piAgentDir } from "../piagentdir.js";
+import { detachedEntry } from "../reviewdetach.js";
 import { qcrChild, realDetachSeams, reviewsPort } from "./reviews.js";
 import {
   known,
@@ -163,6 +168,14 @@ const SIGNED_OUT = /gh auth login|not logged in|authentication required|HTTP 401
 const PR_FIELDS =
   "number,title,author,updatedAt,isDraft,additions,deletions,changedFiles,headRefName,headRefOid";
 
+/** How many open PRs the list asks gh for, newest first. A repository with
+ * more has open PRs the list does not hold: one asked for by number is read
+ * on its own (`pull`). */
+export const OPEN_PULLS_LIMIT = 200;
+
+/** gh's words for "no pull request has that number". */
+const NO_SUCH_PULL = /could not resolve to a pullrequest/i;
+
 export function githubPort(runner: Runner): GithubPort {
   const why = (r: RunResult): string =>
     r.missing ? "gh is not installed" : `gh failed: ${firstLine(r.stderr)}`;
@@ -182,7 +195,7 @@ export function githubPort(runner: Runner): GithubPort {
         "--state",
         "open",
         "--limit",
-        "200",
+        String(OPEN_PULLS_LIMIT),
         "--json",
         PR_FIELDS,
       ]);
@@ -191,6 +204,25 @@ export function githubPort(runner: Runner): GithubPort {
         return known(parsePulls(r.stdout));
       } catch (err) {
         return unknown(`gh's answer is not a pull request list: ${message(err)}`);
+      }
+    },
+    pull: async (repo, pr) => {
+      const r = await runner.run("gh", [
+        "pr",
+        "view",
+        String(pr),
+        "-R",
+        repo,
+        "--json",
+        `${PR_FIELDS},state`,
+      ]);
+      if (r.code !== 0)
+        return !r.missing && NO_SUCH_PULL.test(r.stderr) ? known(null) : unknown(why(r));
+      try {
+        const row = JSON.parse(r.stdout) as Record<string, unknown>;
+        return known(row["state"] === "OPEN" ? pullOf(row) : null);
+      } catch (err) {
+        return unknown(`gh's answer is not a pull request: ${message(err)}`);
       }
     },
     openInBrowser: async (repo, pr) => {
@@ -204,24 +236,27 @@ export function githubPort(runner: Runner): GithubPort {
 export function parsePulls(json: string): OpenPull[] {
   const rows = JSON.parse(json) as unknown;
   if (!Array.isArray(rows)) throw new Error("not an array");
-  return rows.map((r: Record<string, unknown>) => {
-    if (typeof r["number"] !== "number" || typeof r["title"] !== "string")
-      throw new Error("a row without a number or title");
-    const author = r["author"] as { login?: unknown } | null | undefined;
-    const num = (k: string): number => (typeof r[k] === "number" ? r[k] : 0);
-    return {
-      number: r["number"],
-      title: r["title"],
-      author: typeof author?.login === "string" ? author.login : "ghost",
-      updatedAt: typeof r["updatedAt"] === "string" ? r["updatedAt"] : "",
-      isDraft: r["isDraft"] === true,
-      additions: num("additions"),
-      deletions: num("deletions"),
-      changedFiles: num("changedFiles"),
-      headRefName: typeof r["headRefName"] === "string" ? r["headRefName"] : "",
-      headSha: typeof r["headRefOid"] === "string" ? r["headRefOid"] : "",
-    };
-  });
+  return rows.map((r: Record<string, unknown>) => pullOf(r));
+}
+
+/** One `gh pr … --json` row as an OpenPull; throws on a row of the wrong shape. */
+function pullOf(r: Record<string, unknown>): OpenPull {
+  if (typeof r["number"] !== "number" || typeof r["title"] !== "string")
+    throw new Error("a row without a number or title");
+  const author = r["author"] as { login?: unknown } | null | undefined;
+  const num = (k: string): number => (typeof r[k] === "number" ? r[k] : 0);
+  return {
+    number: r["number"],
+    title: r["title"],
+    author: typeof author?.login === "string" ? author.login : "ghost",
+    updatedAt: typeof r["updatedAt"] === "string" ? r["updatedAt"] : "",
+    isDraft: r["isDraft"] === true,
+    additions: num("additions"),
+    deletions: num("deletions"),
+    changedFiles: num("changedFiles"),
+    headRefName: typeof r["headRefName"] === "string" ? r["headRefName"] : "",
+    headSha: typeof r["headRefOid"] === "string" ? r["headRefOid"] : "",
+  };
 }
 
 /** `[github] repo` of the config at `configPath()`, located again on every
@@ -273,21 +308,69 @@ export const unbuiltPorts: {
 /** The reviewer as the person: the app's own bin and registry, the install's
  * state home and config, in the environment the home runs in; auto-review's
  * rounds from the daemon of the compose stack at `stack.root`. */
+/** The app's own CLI as the home's reviews run it, as the person: this node
+ * and the bin's front door beside the app's modules (src/reviewdetach.ts
+ * `detachedEntry`, `dist/src/qcrbin.js`), which an npm install and the
+ * release image both carry. `bin/qcr.js` is the npm package's link target
+ * alone: the image has no `bin/`. */
+export function reviewCli(env: Readonly<Record<string, string | undefined>>, cwd: string) {
+  return { execPath: process.execPath, bin: detachedEntry(), cwd, env };
+}
+
+/** This process runs inside a container (the Docker-wrapper home). */
+const inContainer = (): boolean => existsSync("/.dockerenv");
+
+/** The config the home's reviews run on, read as `qcr review` reads it
+ * (src/reviewcli.ts): the install's config over the shipped defaults, with
+ * the wizards' secrets-dir override (`$QC_SECRETS_DIR`) below a configured
+ * one. A saved review is posted on it, so the post resolves its GitHub
+ * credential from the secrets dir the review read the PR with. */
+export function homeReviewConfig(env: Readonly<Record<string, string | undefined>>) {
+  return loadOneShotConfig({ root: assetRoot(), env, secretsOverride: env["QC_SECRETS_DIR"] }).cfg;
+}
+
+/** The memory forward the home's reviews are pointed at: on when the
+ * install's config (read whole, as `qcr review` reads its memory sections:
+ * src/reviewmemory.ts) has memory on and a reviewer key to reach it with, at the forward's
+ * loopback listener (`tuiMemoryBaseUrl`, where the TUI's forward listens
+ * too), opened as the memory step opens it for this install. */
+export function homeReviewMemory(
+  env: Readonly<Record<string, string | undefined>>,
+  stack: { root: string; configPath: () => string },
+) {
+  const baseUrl = tuiMemoryBaseUrl({ ...env });
+  return reviewMemoryHold({
+    on: () => {
+      const cfg = loadConfig(stack.configPath());
+      return cfg.openviking.enabled && existsSync(reviewerKeyPath(cfg));
+    },
+    baseUrl,
+    open: async () => {
+      const req = homeForwardRequest(
+        stepAdapters(stack.root, stack.configPath)(() => {}),
+        baseUrl,
+      );
+      return req === null ? null : openStepMemoryForward(req, { ...env });
+    },
+  });
+}
+
 export function realReviewsPort(
   env: Readonly<Record<string, string | undefined>>,
-  stack: { root: string; runner: ProcessRunner },
+  stack: { root: string; runner: ProcessRunner; configPath?: () => string },
 ): ReviewsPort {
   const state = stateHome(env);
-  const appRoot = sandboxRoot();
   // the home's own working directory (src/home/launch.ts `homePaths`)
   const cwd = join(state, "home");
-  const proc = { execPath: process.execPath, bin: join(appRoot, "bin", "qcr.js"), cwd, env };
-  const config = () => loadOneShotConfig({ root: assetRoot(), env }).cfg;
+  const proc = reviewCli(env, cwd);
+  const config = () => homeReviewConfig(env);
+  const configPath = stack.configPath ?? ((): string => locateConfig({ env }).path);
   return reviewsPort({
+    memory: homeReviewMemory(env, { root: stack.root, configPath }),
     registry: join(state, "review", "detached"),
     reportsDir: join(cwd, "reviews"),
     reviewHome: join(state, "review"),
-    snapshot: () => daemonSnapshot(stack.runner, stack.root),
+    snapshot: () => daemonSnapshot(stack.runner, stack.root, { inContainer: inContainer() }),
     qcr: qcrChild(proc),
     detach: realDetachSeams(proc),
     post: async (file) => {
@@ -312,7 +395,7 @@ export function stepAdapters(root: string, configPath: () => string) {
     host: {
       nodeVersion: process.version,
       uid: typeof process.getuid === "function" ? process.getuid() : null,
-      inContainer: existsSync("/.dockerenv"),
+      inContainer: inContainer(),
     },
     paths: { stateDir: join(root, "state"), configPath: configPath() },
     log,
@@ -332,6 +415,9 @@ export function realHomeAdapters(o: {
   spend?: SpendPort;
 }): HomeAdapters {
   const repo = repoPort(o.configPath);
+  // Both switches walk switch-on's steps over this stack, and whichever walks
+  // them first shares the home's login with it (src/onboard/steps/loginshare.ts):
+  // each is handed the login, so neither records that step done without it.
   const stack =
     o.root === undefined
       ? null
@@ -340,6 +426,7 @@ export function realHomeAdapters(o: {
           configPath: o.configPath,
           runner: stepRunner,
           stepAdapters: stepAdapters(o.root, o.configPath),
+          loginDir: o.agentDir,
         };
   const daemonRuns = stack
     ? async (): Promise<boolean | null> => {
@@ -362,8 +449,7 @@ export function realHomeAdapters(o: {
     ...(o.spend ? { spend: o.spend } : {}),
     ...(stack
       ? {
-          // switch-on shares the home's login with the stack (src/onboard/steps/loginshare.ts)
-          autoReview: composeAutoReview({ ...stack, loginDir: o.agentDir, now: () => Date.now() }),
+          autoReview: composeAutoReview({ ...stack, now: () => Date.now() }),
           memory: composeMemory({
             ...stack,
             repo: async () => {
@@ -377,7 +463,9 @@ export function realHomeAdapters(o: {
 }
 
 /** What a compose project needs from the app: the stack, the tunnel
- * wrappers' build context, and the config template the steps fill from. */
+ * wrappers' build context, and the config template the steps fill from. The
+ * steps' own machinery (the memory scripts, the GitHub App manifest) is read
+ * from the app's package root (src/config.ts `sandboxRoot`), never from here. */
 export const STACK_FILES: readonly string[] = [
   "docker-compose.yml",
   join("docker", "tunnel"),
@@ -434,12 +522,13 @@ export function homeOptionsFromEnv(env: Readonly<Record<string, string | undefin
     adapters: realHomeAdapters({
       agentDir,
       configPath,
-      reviews: realReviewsPort(env, { root, runner: stepRunner }),
+      reviews: realReviewsPort(env, { root, runner: stepRunner, configPath }),
       root,
       spend: realSpendPort({
         registry: join(stateHome(env), "review", "detached"),
         root,
         runner: stepRunner,
+        inContainer: inContainer(),
       }),
     }),
     model,

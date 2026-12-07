@@ -19,7 +19,9 @@
 //     severity, summary, description)
 //   --sandbox workspace-write                 --auto (permissions not explicitly denied are
 //                                               approved); webfetch and directories outside
-//                                               the tree denied (workspace-write has no network)
+//                                               the tree denied, and the shell's HTTP(S)
+//                                               sent to a dead proxy (workspace-write has
+//                                               no network; see opencodeEnv)
 //   process timeout = timeout×60 + 60 s       the same (timeout 30 → 1,860 s)
 //   save_result: MCP partial vs JSON parsed   the same dual channel and the same tie rule
 //     from the final text, the larger wins,     (text = the session's last answer)
@@ -85,28 +87,29 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { safeId, type BenchCase, type CaseSet, type PrefetchMeta } from "./aacr.js";
+import { CASE_FILES } from "./artifacts.js";
 import {
-  aacrScoreTable,
   caseWarningsSection,
   checkMergeBase,
   HARNESS_TIMEOUT_MIN,
   harnessProcessTimeoutMs,
   prepareArmCases,
   runLifecycle,
+  runArmCases,
 } from "./armrun.js";
 import {
   authFingerprint,
-  AuthExpiring,
   benchAuthMode,
+  bridgeEndpoint,
   DISABLED_REFRESH,
   syncBenchAuth,
 } from "./auth.js";
 import { codexFindingNote, sandboxChatgptLogin } from "./codex.js";
 import { piUsageFromInclusive } from "./cost.js";
 import { GIT_ISOLATION_ENV, run } from "./exec.js";
-import { bridgeCall, bridgeDelta, type BridgeStats, type BridgeUsage } from "./ocr.js";
+import { bridgeCall, bridgeDelta, bridgeStatsWhenIdle, type BridgeUsage } from "./ocr.js";
 import { prTextFor } from "./prtext.js";
-import { datasetLine, formatToolCounts, kTokens, roundMetrics } from "./report.js";
+import { aacrScoreTableFor, datasetLine, formatToolCounts, kTokens } from "./report.js";
 import { prepareTree } from "./runner.js";
 
 // ---- the harness's codex runner, mirrored -----------------------------------------
@@ -451,12 +454,35 @@ export function opencodeXdgDataHome(home: string): string {
   return join(home, ".local", "share");
 }
 
+/** OpenCode's own data dir under a case HOME: its login store and logs. */
+function opencodeDataDir(home: string): string {
+  return join(opencodeXdgDataHome(home), "opencode");
+}
+
+/** The proxy OpenCode's process tree — the shell commands its `bash` tool
+ * runs included — sends every non-exempt HTTP(S) request to: nothing listens
+ * on port 9, so curl, wget, git, pip and the Python/Node HTTP clients that
+ * honour the proxy variables reach no network host. */
+export const OFFLINE_PROXY = "http://127.0.0.1:9";
+
+/** The hosts exempt from OFFLINE_PROXY: the loopback (the bridge) and, on the
+ * native provider, the ChatGPT backend and its token issuer, which OpenCode's
+ * own ChatGPT transport needs (neither serves the dataset's references). */
+export function opencodeNoProxy(provider: OpencodeProvider | undefined): string {
+  return provider === "native"
+    ? "127.0.0.1,localhost,chatgpt.com,auth.openai.com"
+    : "127.0.0.1,localhost";
+}
+
 /** The environment OpenCode runs with: a fresh HOME and XDG tree per case (its
  * auth.json, sessions DB and caches live there and die with the case), the
  * per-case config, every phone-home off, git without any system/global
- * config. No pi agent dir and no token in the environment: on the bridge the
- * credential stays in the bridge; on the native provider it is the per-case
- * auth.json under that HOME (opencodeAuthFrom). */
+ * config, and every HTTP(S) request but the exempt hosts' sent to a dead
+ * proxy — the config denies the web tools, and this keeps the shell's own
+ * clients off the network too (a raw socket is not covered). No pi agent dir
+ * and no token in the environment: on the bridge the credential stays in the
+ * bridge; on the native provider it is the per-case auth.json under that HOME
+ * (opencodeAuthFrom). */
 export function opencodeEnv(o: {
   path: string;
   home: string;
@@ -481,6 +507,14 @@ export function opencodeEnv(o: {
     OPENCODE_DISABLE_LSP_DOWNLOAD: "1",
     OPENCODE_DISABLE_DEFAULT_PLUGINS: "1",
     OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER: "1",
+    HTTP_PROXY: OFFLINE_PROXY,
+    HTTPS_PROXY: OFFLINE_PROXY,
+    ALL_PROXY: OFFLINE_PROXY,
+    http_proxy: OFFLINE_PROXY,
+    https_proxy: OFFLINE_PROXY,
+    all_proxy: OFFLINE_PROXY,
+    NO_PROXY: opencodeNoProxy(o.provider),
+    no_proxy: opencodeNoProxy(o.provider),
     ...GIT_ISOLATION_ENV,
   };
   // The ChatGPT login is an internal DEFAULT plugin: the native path needs it.
@@ -491,8 +525,11 @@ export function opencodeEnv(o: {
 // ---- reading what OpenCode did -----------------------------------------------------
 
 export interface OpencodeEvents {
-  /** The session's last text — or, if the review ran as a subtask (the
-   * built-in command's default), the `task` tool's result — what codex.py reads as the `agent_message`. */
+  /** What codex.py reads as the `agent_message`: the session's last text —
+   * or, when the review command itself ran as a subtask (the built-in
+   * command as shipped, the native path), the `task` tool's result. A `task`
+   * the reviewing session spawned on its own (an Explore agent) is never the
+   * answer. */
   resultText: string;
   /** Tokens OpenCode itself reported per step (the parent session only — a
    * subtask's steps are not in the stream; the bridge counts everything). */
@@ -506,7 +543,9 @@ export interface OpencodeEvents {
 
 const TASK_RESULT_RE = /<task_result>\s*([\s\S]*?)\s*<\/task_result>/;
 
-export function parseOpencodeEvents(stdout: string): OpencodeEvents {
+/** `reviewRanAsSubtask`: the review command ran as a subtask (`subtask:
+ * true`, the native path), so its `task` result is the review. */
+export function parseOpencodeEvents(stdout: string, reviewRanAsSubtask = false): OpencodeEvents {
   const out: OpencodeEvents = {
     resultText: "",
     tokens: { input: 0, output: 0, reasoning: 0, cacheRead: 0 },
@@ -565,7 +604,7 @@ export function parseOpencodeEvents(stdout: string): OpencodeEvents {
       }
     }
   }
-  out.resultText = taskResult || lastText;
+  out.resultText = (reviewRanAsSubtask && taskResult) || lastText;
   return out;
 }
 
@@ -807,7 +846,15 @@ export interface OpencodeRunnerOptions {
   benchAuthFile?: string;
   /** Hand OpenCode the PR title/body in the review arguments (src/bench/prtext.ts). */
   prText?: boolean;
+  /** Injected in tests; defaults to a timer (the wait for the bridge to go idle). */
+  sleepImpl?: (ms: number) => Promise<void>;
 }
+
+/** How long a case waits for the bridge to finish the model requests still
+ * running there (a killed OpenCode leaves its last one running): past
+ * OpenCode's own header/chunk timeout for one call (opencodeConfig). */
+export const BRIDGE_IDLE_DEADLINE_MS = 960_000;
+const BRIDGE_IDLE_POLL_MS = 2_000;
 
 function emptySummary(c: BenchCase, fingerprint: OpencodeFingerprint): OpencodeCaseSummary {
   return {
@@ -874,7 +921,7 @@ export async function reviewCaseOpencode(
     if (native) {
       // OpenCode's own login store, in the per-case data dir (removed below).
       if (!o.benchAuthFile) throw new Error("the native provider needs the sandbox's token copy");
-      const dataDir = join(opencodeXdgDataHome(home), "opencode");
+      const dataDir = opencodeDataDir(home);
       mkdirSync(dataDir, { recursive: true, mode: 0o700 });
       writeFileSync(
         join(dataDir, "auth.json"),
@@ -884,7 +931,7 @@ export async function reviewCaseOpencode(
         },
       );
     }
-    writeFileSync(join(caseDir, "opencode-config.json"), JSON.stringify(config, null, 2) + "\n");
+    writeFileSync(join(caseDir, OPENCODE_FILE.config), JSON.stringify(config, null, 2) + "\n");
     const env = opencodeEnv({
       path: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
       home,
@@ -906,11 +953,20 @@ export async function reviewCaseOpencode(
       provider: o.flags.provider ?? "bridge",
     });
     writeFileSync(
-      join(caseDir, "opencode-argv.json"),
+      join(caseDir, OPENCODE_FILE.argv),
       JSON.stringify([o.opencodeBin, ...argv], null, 2) + "\n",
     );
+    // The bridge counts a request when the backend answers it, and a killed
+    // OpenCode leaves its last request running there: both snapshots wait
+    // until none is running, so no request lands on the wrong case.
+    const idle = () =>
+      bridgeStatsWhenIdle(o, {
+        deadlineMs: BRIDGE_IDLE_DEADLINE_MS,
+        pollMs: BRIDGE_IDLE_POLL_MS,
+        ...(o.sleepImpl ? { sleep: o.sleepImpl } : {}),
+      });
+    const before = native ? null : await idle();
     if (!native) await bridgeCall(o, "/label", { label: c.instance_id });
-    const before = native ? null : ((await bridgeCall(o, "/stats")) as BridgeStats | null);
     log(
       `opencode: ${c.instance_id} — ${meta.diff.files} files, /review ${c.base_commit.slice(0, 7)}...${c.head_commit.slice(0, 7)}`,
     );
@@ -944,12 +1000,20 @@ export async function reviewCaseOpencode(
           `opencode db: no model counts (${models.stderr.trim().slice(0, 200)})`,
         );
     } else {
-      const after = (await bridgeCall(o, "/stats")) as BridgeStats | null;
+      const after = await idle();
       await bridgeCall(o, "/label", { label: "" });
-      summary.bridge = bridgeDelta(before, after);
+      const running = Math.max(before?.inflight ?? 0, after.inflight);
+      if (running > 0) {
+        // A request still running past the deadline is in neither snapshot:
+        // the case's usage is unknown, never the part that was counted.
+        summary.warnings.push(
+          `bridge: ${running} model request(s) still running after ${BRIDGE_IDLE_DEADLINE_MS / 1000} s — this case's usage is unknown`,
+        );
+        summary.bridge = null;
+      } else summary.bridge = bridgeDelta(before?.stats ?? null, after.stats);
       summary.usage_source = "bridge";
     }
-    const events = parseOpencodeEvents(stdout);
+    const events = parseOpencodeEvents(stdout, native);
     summary.opencode_tokens = events.tokens;
     summary.tools = events.tools;
     chosen = chooseFindings(
@@ -968,14 +1032,18 @@ export async function reviewCaseOpencode(
     summary.warnings.push(...events.errors.map((e) => `opencode error: ${e}`));
     if (summary.status !== "ok")
       summary.error = (events.errors.join(" | ") || stderr.trim() || stdout.trim()).slice(-1500);
-    writeFileSync(join(caseDir, "opencode-result.txt"), events.resultText);
+    writeFileSync(join(caseDir, OPENCODE_FILE.result), events.resultText);
+    // The final answer is the review body the defect judge reads beside the
+    // comments: a finding OpenCode wrote only in prose is judged too.
+    if (events.resultText.trim())
+      writeFileSync(join(caseDir, CASE_FILES.review), events.resultText.trim() + "\n");
     // OpenCode's own log (it writes one per process under its data dir).
-    const logDir = join(opencodeXdgDataHome(home), "opencode", "log");
+    const logDir = join(opencodeDataDir(home), "log");
     if (existsSync(logDir))
       for (const f of readdirSync(logDir)
         .filter((n) => n.endsWith(".log"))
         .slice(-1))
-        copyFileSync(join(logDir, f), join(caseDir, "opencode.log"));
+        copyFileSync(join(logDir, f), join(caseDir, OPENCODE_FILE.log));
   } catch (err) {
     summary.status = "failed";
     summary.error = String(err instanceof Error ? err.message : err).slice(0, 2000);
@@ -987,8 +1055,8 @@ export async function reviewCaseOpencode(
   summary.duration_seconds = Math.round((Date.now() - started) / 1000);
   const b = summary.bridge;
   summary.usage = b ? piUsageFromInclusive(b.input_tokens, b.cached_tokens, b.output_tokens) : null;
-  writeFileSync(join(caseDir, "opencode-events.jsonl"), stdout);
-  writeFileSync(join(caseDir, "opencode-stderr.log"), stderr);
+  writeFileSync(join(caseDir, OPENCODE_FILE.events), stdout);
+  writeFileSync(join(caseDir, OPENCODE_FILE.stderr), stderr);
   const payload = opencodeResultPayload({
     c,
     model: o.model,
@@ -1022,17 +1090,21 @@ export async function reviewCaseOpencode(
   return summary;
 }
 
+/** Every file an attempt writes into its case dir: the one place the names
+ * live, so the writers and the pre-attempt cleanup cannot drift apart. */
+const OPENCODE_FILE = {
+  config: "opencode-config.json",
+  argv: "opencode-argv.json",
+  result: "opencode-result.txt",
+  log: "opencode.log",
+  events: "opencode-events.jsonl",
+  stderr: "opencode-stderr.log",
+} as const;
+
 /** The files an attempt leaves in its case dir, cleared before every attempt:
  * one that fails early writes only some of them, and an earlier attempt's
  * must never stand beside this one's outcome. */
-const OPENCODE_ATTEMPT_FILES = [
-  "opencode-config.json",
-  "opencode-argv.json",
-  "opencode-result.txt",
-  "opencode.log",
-  "opencode-events.jsonl",
-  "opencode-stderr.log",
-] as const;
+const OPENCODE_ATTEMPT_FILES = [CASE_FILES.review, ...Object.values(OPENCODE_FILE)];
 
 function clearOpencodeAttempt(caseDir: string): void {
   for (const f of OPENCODE_ATTEMPT_FILES) rmSync(join(caseDir, f), { force: true });
@@ -1148,9 +1220,7 @@ export async function runOpencodeReview(r: OpencodeReviewRun): Promise<number> {
     variant: r.flags.variant,
     endpoint: native
       ? "ChatGPT Codex backend through OpenCode's own ChatGPT login (provider openai, refresh-disabled token copy)"
-      : benchAuthMode() === "api-key"
-        ? "the public OpenAI API (API key) via the loopback bridge (bench/aacr/codex_bridge.py)"
-        : "ChatGPT Codex backend via the loopback bridge (bench/aacr/codex_bridge.py)",
+      : bridgeEndpoint(),
     provider: native ? "native" : "bridge",
     // Native only, and only for a model OpenCode's bundled catalog lacks: the
     // entry declared on its `openai` provider (NATIVE_MODEL_ENTRIES).
@@ -1170,42 +1240,25 @@ export async function runOpencodeReview(r: OpencodeReviewRun): Promise<number> {
     finished_at: null as string | null,
   };
   writeFileSync(runFile, JSON.stringify(runRecord, null, 2) + "\n");
-  const summaries: OpencodeCaseSummary[] = [];
-  let stopped: string | null = null;
-  for (const c of r.cases) {
-    const prior = readOpencodeSummary(r.outDir, c);
-    // (a prior summary here carries this run's fingerprint — the others went above)
-    if (r.resume && prior && prior.status === "ok") {
-      r.log(`opencode: ${c.instance_id} already done — skipped (--resume)`);
-      summaries.push(prior);
-      continue;
-    }
-    try {
-      // The bridge reads this refresh-disabled copy on every call.
+  const { summaries, stopped } = await runArmCases<OpencodeCaseSummary>({
+    cases: r.cases,
+    resume: r.resume,
+    arm: "opencode",
+    log: r.log,
+    readPrior: (c) => readOpencodeSummary(r.outDir, c),
+    // The bridge reads this refresh-disabled copy on every call.
+    syncAuth: () =>
       syncBenchAuth({
         srcDir: r.authSrc,
         dstDir: r.agentDir,
         root: r.root,
         needMs: opencodeProcessTimeoutMs(r.flags.timeoutMin) + 5 * 60_000,
-      });
-    } catch (err) {
-      if (!(err instanceof AuthExpiring)) throw err;
-      stopped = err.message;
-      r.log(`opencode: STOPPED — ${err.message}`);
-      break;
-    }
-    prep.beforeReview();
-    let meta: PrefetchMeta;
-    try {
-      meta = r.readMeta(c);
-    } catch (err) {
-      const error = String(err instanceof Error ? err.message : err);
-      r.log(error);
-      summaries.push(unprefetchedOpencodeCase(r.outDir, c, fingerprint, error));
-      continue;
-    }
-    summaries.push(
-      await reviewCaseOpencode(c, meta, {
+      }),
+    beforeReview: () => prep.beforeReview(),
+    readMeta: r.readMeta,
+    unprefetched: (c, error) => unprefetchedOpencodeCase(r.outDir, c, fingerprint, error),
+    review: (c, meta) =>
+      reviewCaseOpencode(c, meta, {
         root: r.root,
         store: r.store,
         outDir: r.outDir,
@@ -1221,8 +1274,7 @@ export async function runOpencodeReview(r: OpencodeReviewRun): Promise<number> {
         benchAuthFile: join(r.agentDir, "auth.json"),
         prText: r.prText === true,
       }),
-    );
-  }
+  });
   runRecord.finished_at = new Date().toISOString();
   writeFileSync(runFile, JSON.stringify(runRecord, null, 2) + "\n");
   const ok = summaries.filter((s) => s.status === "ok").length;
@@ -1263,7 +1315,7 @@ export function renderOpencodeReport(set: CaseSet, outDir: string, cases: BenchC
   L.push("");
   L.push("## Scores (the AACR harness, OCR reader over the same comments)");
   L.push("");
-  L.push(...aacrScoreTable(roundMetrics(join(outDir, "results", "all")), cases.length));
+  L.push(...aacrScoreTableFor(join(outDir, "results", "all"), cases));
   L.push("");
   L.push("## Per case");
   L.push("");

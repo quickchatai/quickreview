@@ -59,10 +59,59 @@ describe("Frame.render — rows are addressed, never flowed", () => {
     f.set(1, "two");
     f.set(2, "three");
     const out = f.render();
-    expect(out).toContain("\x1b[1;1Hone");
-    expect(out).toContain("\x1b[2;1Htwo");
-    expect(out).toContain("\x1b[3;1Hthree");
+    expect(out).toContain("\x1b[1;1H\x1b[0m\x1b[2Kone");
+    expect(out).toContain("\x1b[2;1H\x1b[0m\x1b[2Ktwo");
+    expect(out).toContain("\x1b[3;1H\x1b[0m\x1b[2Kthree");
     expect(out.endsWith("\r\n")).toBe(false);
+  });
+
+  // With autowrap off, a terminal may leave the cursor ON the last column
+  // after drawing it (xterm does). An erase-to-end-of-line after the row then
+  // starts on that cell and wipes the right border just drawn. The model
+  // below is that terminal: CUP, EL 0/2, SGR ignored, cursor clamped.
+  // MUTATION: put `${ESC}K` back after the row's content in Frame.render —
+  // the last column comes back blank and this fails.
+  it("never erases a row's last cell after drawing it (cursor parked on the last column)", () => {
+    const cols = 6;
+    const f = new Frame(cols, 2);
+    f.set(0, "│ ab │");
+    f.set(1, "│ cd │");
+    const screen = Array.from({ length: 2 }, () => Array<string>(cols).fill("x"));
+    let row = 0;
+    let col = 0;
+    const bytes = f.render();
+    for (let i = 0; i < bytes.length;) {
+      const csi = /^\x1b\[([0-9;]*)([A-Za-z])/.exec(bytes.slice(i));
+      if (csi) {
+        const [, params, op] = csi;
+        if (op === "H") {
+          const [r, c] = params!.split(";").map(Number);
+          row = r! - 1;
+          col = c! - 1;
+        } else if (op === "K") {
+          const from = params === "2" ? 0 : col;
+          for (let c = from; c < cols; c++) screen[row]![c] = " ";
+        }
+        i += csi[0].length;
+        continue;
+      }
+      const ch = String.fromCodePoint(bytes.codePointAt(i)!);
+      i += ch.length;
+      if (ch === "\r") col = 0;
+      else if (ch === "\n") row = Math.min(1, row + 1);
+      else {
+        screen[row]![col] = ch;
+        col = Math.min(cols - 1, col + 1); // autowrap off: stays on the last column
+      }
+    }
+    expect(screen.map((r) => r.join(""))).toEqual(["│ ab │", "│ cd │"]);
+  });
+
+  it("clears what a shorter row leaves behind", () => {
+    const f = new Frame(10, 1);
+    f.set(0, "ab");
+    // The erase precedes the row, so the stale cells right of it are blank.
+    expect(f.render()).toMatch(/^\x1b\[1;1H(?:\x1b\[0m)?\x1b\[2Kab/);
   });
 
   it("turns autowrap off for the TUI's lifetime and back on after", () => {
@@ -107,6 +156,15 @@ describe("MouseDecoder — a report split across two reads", () => {
     const r = d.feed(Buffer.from("j\x1b[<0;3;4Mk"));
     expect(r.events).toEqual([{ kind: "click", x: 3, y: 4 }]);
     expect(r.rest.toString()).toBe("jk");
+  });
+
+  // MUTATION: build `parts` as all events first, then `rest` — this fails.
+  it("keeps the keys and the reports of one read in the order they came", () => {
+    const d = new MouseDecoder();
+    const r = d.feed(Buffer.from("j\x1b[<0;3;4Mk\x1b[<0;3;4m"));
+    expect(
+      r.parts.map((p) => (p.kind === "mouse" ? p.event.kind : p.bytes.toString("utf8"))),
+    ).toEqual(["j", "click", "k", "release"]);
   });
 
   it("keeps a UTF-8 character split across two reads whole", () => {

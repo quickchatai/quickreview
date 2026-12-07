@@ -15,7 +15,12 @@
 # names with the same validation and the same 0600 mode; the two paths must
 # stay in step. See docs/onboarding.md.
 #
-# The wizard is deployment-shape-aware: the first choice is HOW the
+# Under `[github] auth = "user"` in the live config (the own-account route:
+# polling only, the person's own token in <secrets dir>/github_token, written by
+# `qcr github-token sync`) there is no App and no webhook: the App prompts and
+# the shape choice are skipped and github_token is the one required file.
+#
+# On the App route the wizard is deployment-shape-aware: the first choice is HOW the
 # GitHub webhook reaches the daemon, and the required set follows from it.
 #   tunnel — a Cloudflare Tunnel on the host fronts the webhook port
 #            (tunnel_token REQUIRED)
@@ -31,16 +36,16 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 . "$ROOT/scripts/install-locator.sh"
 
-# [github] secrets_dir out of the live config, as written — "" when the config
-# or the key is absent, which leaves the choice to the install locator.
-configured_secrets_dir() {
+# A [github] key out of the live config, as written — "" when the config or
+# the key is absent.
+configured_github_key() { # key
   local config
   config="$(qcr_locate_config "$ROOT" 2>/dev/null)" || return 0
   [[ -r "$config" ]] || return 0
-  awk '
+  awk -v key="$1" '
     /^\[github\][[:space:]]*(#.*)?$/ { in_t = 1; next }
     /^\[/                            { in_t = 0 }
-    in_t && /^[[:space:]]*secrets_dir[[:space:]]*=/ {
+    in_t && $0 ~ "^[[:space:]]*" key "[[:space:]]*=" {
       line = $0
       sub(/^[^=]*=[[:space:]]*/, "", line)
       sub(/[[:space:]]*(#.*)?$/, "", line)
@@ -51,6 +56,9 @@ configured_secrets_dir() {
   ' "$config"
 }
 
+# [github] secrets_dir — "" leaves the choice to the install locator.
+configured_secrets_dir() { configured_github_key secrets_dir; }
+
 if [[ -n "${QC_SECRETS_DIR:-}" ]]; then
   DIR="$(qcr_locate_secrets "" "$QC_SECRETS_DIR")"
 else
@@ -58,6 +66,10 @@ else
 fi
 FORCE=0
 [[ "${1:-}" == "--force" ]] && FORCE=1
+
+# The own-account route ([github] auth = "user"): no App secrets, no webhook.
+USER_ROUTE=0
+[[ "$(configured_github_key auth)" == "user" ]] && USER_ROUTE=1
 
 bold() { printf '\033[1m%s\033[0m\n' "$*"; }
 ok()   { printf '  \033[32m✔\033[0m %s\n' "$*"; }
@@ -121,15 +133,23 @@ choose_shape() {
 
 overview() {
   local s; s="$(shape)"
-  bold "quickreview secrets — $DIR  (deployment shape: ${s:-unset})"
-  for f in app_id app.pem webhook_secret tunnel_token openai_embeddings_api_key openviking_root_key openviking_reviewer_key; do
+  local -a github_files=(app_id app.pem webhook_secret tunnel_token)
+  if [[ $USER_ROUTE -eq 1 ]]; then
+    bold "quickreview secrets — $DIR  (own account: [github] auth = \"user\", polling)"
+    github_files=(github_token)
+  else
+    bold "quickreview secrets — $DIR  (deployment shape: ${s:-unset})"
+  fi
+  for f in "${github_files[@]}" openai_embeddings_api_key openviking_root_key openviking_reviewer_key; do
     printf '  %-24s %s\n' "$f" "$(status_of "$f")"
   done
   printf '  %-24s %s\n' "model-env/" "$(model_env_status)"
   if [[ -s "$DIR/openai_api_key" ]]; then
     printf '  %-24s %s\n' "openai_api_key" "$(status_of openai_api_key) — the older key file, still read as OPENAI_API_KEY"
   fi
-  if [[ "$s" == "docker" ]]; then
+  if [[ $USER_ROUTE -eq 1 ]]; then
+    info "own account: no App secrets and no webhook; \`qcr github-token sync\` writes github_token"
+  elif [[ "$s" == "docker" ]]; then
     info "tunnel_token is NOT required under the docker shape (own ingress)"
   else
     info "tunnel_token is required under the tunnel shape"
@@ -139,8 +159,8 @@ overview() {
   info "openai_embeddings_api_key is OPTIONAL and SEPARATE: memory embeds LOCALLY by default and nothing"
   info "but the model call leaves the machine. Only a hosted-embeddings opt-in (config.toml [openviking]"
   info "embedding_provider = \"openai\") reads it — pi's key is never used for embeddings."
-  info "openviking_root_key / openviking_reviewer_key: memory. Missing root key => the"
-  info "server falls back to auth_mode=dev and per-user confinement is NOT enforced."
+  info "openviking_root_key / openviking_reviewer_key: memory. Missing root key =>"
+  info "no ov.conf is rendered and the memory server will not start."
   info "NEVER put the COMPANION key here — a review session could read it (rule 8)."
   echo
 }
@@ -275,42 +295,54 @@ prompt_pem() {
   bold "app.pem — the GitHub App private key"
   info "GitHub → Settings → Developer settings → GitHub Apps → your App → Private keys"
   read -r -e -p "  path to the downloaded .pem (or Enter to paste it instead): " pempath || return 0
+  # The candidate lands beside app.pem and replaces it only once it parses,
+  # so a rejected replacement leaves the previous key in place.
   if [[ -n "$pempath" ]]; then
     pempath="${pempath/#\~/$HOME}"
     [[ -r "$pempath" ]] || { bad "cannot read $pempath"; return 1; }
-    save app.pem < "$pempath"
+    save app.pem.new < "$pempath"
   else
-    info "paste the whole PEM, then Ctrl-D on an empty line:"
-    save app.pem
+    info "paste the whole PEM (input hidden), then Ctrl-D on an empty line:"
+    stty -echo 2>/dev/null || true
+    trap 'stty echo 2>/dev/null || true' EXIT
+    save app.pem.new
+    stty echo 2>/dev/null || true
+    trap - EXIT
+    echo
   fi
-  if openssl pkey -in "$DIR/app.pem" -noout 2>/dev/null; then
+  if openssl pkey -in "$DIR/app.pem.new" -noout 2>/dev/null; then
+    mv -f "$DIR/app.pem.new" "$DIR/app.pem"
     ok "app.pem saved (valid private key)"
   else
     bad "app.pem does not parse as a private key — re-run to fix"
-    rm -f "$DIR/app.pem"
+    rm -f "$DIR/app.pem.new"
     return 1
   fi
 }
 
-choose_shape
+if [[ $USER_ROUTE -eq 0 ]]; then
+  choose_shape
+fi
 overview
 
-if want app_id; then
-  bold "app_id — the numeric GitHub App ID"
-  prompt_hidden app_id "the App ID" v_app_id
-fi
+if [[ $USER_ROUTE -eq 0 ]]; then
+  if want app_id; then
+    bold "app_id — the numeric GitHub App ID"
+    prompt_hidden app_id "the App ID" v_app_id
+  fi
 
-prompt_pem || true
+  prompt_pem || true
 
-if want webhook_secret; then
-  bold "webhook_secret — the secret on the App's webhook config"
-  prompt_hidden webhook_secret "the webhook secret" v_secret
-fi
+  if want webhook_secret; then
+    bold "webhook_secret — the secret on the App's webhook config"
+    prompt_hidden webhook_secret "the webhook secret" v_secret
+  fi
 
-if [[ "$(shape)" == "tunnel" ]]; then
-  if want tunnel_token; then
-    bold "tunnel_token — Cloudflare Zero Trust → Networks → Tunnels → connector token"
-    prompt_hidden tunnel_token "the tunnel token" v_token
+  if [[ "$(shape)" == "tunnel" ]]; then
+    if want tunnel_token; then
+      bold "tunnel_token — Cloudflare Zero Trust → Networks → Tunnels → connector token"
+      prompt_hidden tunnel_token "the tunnel token" v_token
+    fi
   fi
 fi
 
@@ -348,20 +380,30 @@ fi
 echo
 overview
 SHAPE_NOW="$(shape)"
-required=(app_id app.pem webhook_secret)
-if [[ "$SHAPE_NOW" == "tunnel" ]]; then
-  required+=(tunnel_token)
+if [[ $USER_ROUTE -eq 1 ]]; then
+  required=(github_token)
+  route="own-account route"
+else
+  required=(app_id app.pem webhook_secret)
+  if [[ "$SHAPE_NOW" == "tunnel" ]]; then
+    required+=(tunnel_token)
+  fi
+  route="'$SHAPE_NOW' shape"
 fi
 missing=0
 for f in "${required[@]}"; do
   [[ -s "$DIR/$f" ]] || { bad "still missing: $f"; missing=1; }
 done
 if [[ $missing -eq 0 ]]; then
-  ok "all required secrets in place for the '$SHAPE_NOW' shape — tell the session 'secrets done' to continue the deploy"
-  if [[ "$SHAPE_NOW" == "docker" && -s "$DIR/tunnel_token" ]]; then
+  ok "all required secrets in place for the $route — tell the session 'secrets done' to continue the deploy"
+  if [[ $USER_ROUTE -eq 0 && "$SHAPE_NOW" == "docker" && -s "$DIR/tunnel_token" ]]; then
     info "tunnel_token is present but unused under the docker shape"
   fi
 else
-  info "re-run this wizard to fill the gaps (deploy will refuse until they exist)"
+  if [[ $USER_ROUTE -eq 1 ]]; then
+    info "\`qcr github-token sync\` writes github_token from your GitHub sign-in"
+  else
+    info "re-run this wizard to fill the gaps (deploy will refuse until they exist)"
+  fi
   exit 1
 fi

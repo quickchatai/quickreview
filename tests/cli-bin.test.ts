@@ -81,5 +81,26 @@ describe.skipIf(!BUILT)(
       expect(r.status, r.stderr).toBe(1);
       expect(r.stderr.trim().split("\n")).toEqual([want]);
     });
+
+    // The config parses, and the boot's profile overlays refuse it: two
+    // one-family reviews at once (`qcr config check` reports the same pair).
+    // MUTATION: call applyProfileOverlays directly in wire.ts buildParts — the
+    // refusal escapes the entry as a stack and this fails.
+    it("dist/src/wire.js: a profile overlay the boot refuses", () => {
+      const both = join(tmp, "both-only.toml");
+      writeFileSync(
+        both,
+        "[security]\nonly = true\n[state_machines]\nonly = true\n[openviking]\nenabled = false\n",
+      );
+      const r = spawnSync(process.execPath, [join(ROOT, "dist", "src", "wire.js")], {
+        encoding: "utf8",
+        env: { ...env, QCR_CONFIG: both },
+        timeout: 30_000,
+      });
+      expect(r.status, r.stderr).toBe(1);
+      expect(r.stderr.trim().split("\n")).toEqual([
+        `[quickreviewd]: ${both}: [review] profile "": [security] only and [state_machines] only are both true — a review can keep one family alone, never two; set one of them false`,
+      ]);
+    });
   },
 );

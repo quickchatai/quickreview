@@ -24,6 +24,7 @@ import type { PostingRule } from "@quickchatai/pi-quickreview/src/plugin/setting
 import {
   PENDING,
   known,
+  sameRepo,
   unknown,
   type AutoReviewStatus,
   type HomeAdapters,
@@ -54,6 +55,7 @@ import {
   switchAutoReview,
   switchMemory,
   type Ask,
+  type ShowProof,
   type SwitchHost,
 } from "./switches.js";
 import { money, plural } from "./words.js";
@@ -268,6 +270,9 @@ export class HomeModel {
   private timers = new Set<() => void>();
   /** PRs whose review the person stopped before it had a run id. */
   private stopping = new Set<number>();
+  /** Open PRs asked for by number that the capped list did not hold, read
+   * on their own: listed beside it while GitHub says each is open. */
+  private readonly reached = new Map<number, OpenPull>();
   private attachedTo: string | null = null;
   private disposed = false;
   /** pi refused the chat for its login: the error it showed. */
@@ -284,9 +289,15 @@ export class HomeModel {
     if (o.adapters.loginOwner) this.state.loginHealth = PENDING;
   }
 
-  /** The session ended: no timer fires and no preview runs. Runs go on. */
+  /** The session ended: no timer fires and no preview runs. Runs go on;
+   * the memory forward the reviews port held for them closes with it. */
   dispose(): void {
     this.disposed = true;
+    try {
+      this.o.adapters.reviews.close?.();
+    } catch {
+      // letting go never costs the session's end
+    }
     this.pricer?.();
     this.pricer = null;
     this.pricing?.stop.abort();
@@ -534,6 +545,17 @@ export class HomeModel {
         : Promise.resolve(),
     ]);
     const repo = await safe(() => a.repo.repo());
+    const name = repo.kind === "known" ? repo.value : null;
+    if (name !== null && name !== this.repo()) {
+      // A new repository: the old one's lists and prices are not its own, so
+      // none is shown or acted on while its own are read.
+      this.state.pulls = PENDING;
+      this.state.reviews = PENDING;
+      this.state.autoRounds = PENDING;
+      this.yieldPricing();
+      this.quotes.clear();
+      this.reached.clear();
+    }
     land("repo")(repo);
     if (repo.kind === "unknown") {
       const why = `can't read the repository from your qcr config: ${repo.why}`;
@@ -552,7 +574,8 @@ export class HomeModel {
         safe(() => a.reviews.autoRounds(name)),
         this.attach(name),
       ]);
-      this.state.pulls = pulls;
+      this.state.pulls =
+        pulls.kind === "known" ? known(await this.withReached(name, pulls.value)) : pulls;
       this.state.reviews = reviews;
       this.state.autoRounds = autoRounds;
     }
@@ -562,6 +585,43 @@ export class HomeModel {
     await this.o.onRead?.();
     this.greet();
     return this.summary();
+  }
+
+  /** The list read, with each PR reached by number that it lacks, read again:
+   * one GitHub does not say is open now is dropped. */
+  private async withReached(repo: string, list: readonly OpenPull[]): Promise<readonly OpenPull[]> {
+    const look = this.o.adapters.github.pull;
+    const listed = new Set(list.map((p) => p.number));
+    const extra: OpenPull[] = [];
+    for (const n of [...this.reached.keys()]) {
+      const r = listed.has(n) || !look ? null : await safe(() => look(repo, n));
+      if (r?.kind === "known" && r.value !== null) {
+        this.reached.set(n, r.value);
+        extra.push(r.value);
+      } else this.reached.delete(n);
+    }
+    return extra.length === 0 ? list : [...list, ...extra];
+  }
+
+  /** A PR asked for by number that the list does not hold (it is capped):
+   * read on its own and, when it is open, listed. Null when there is nothing
+   * to add (the refusal after says why it cannot be acted on); else why it
+   * could not be read. */
+  private async reach(pr: number): Promise<string | null> {
+    const repo = this.repo();
+    const look = this.o.adapters.github.pull;
+    if (repo === null || !look || this.pullOf(pr) || this.gaps().length > 0) return null;
+    if (valueOf(this.state.pulls) === undefined) return null;
+    const r = await safe(() => look(repo, pr));
+    if (r.kind === "unknown")
+      return `#${pr} is not in the list, and whether it is an open pull request in ${repo} is unknown: ${r.why}`;
+    const now = valueOf(this.state.pulls);
+    if (r.value === null || this.repo() !== repo || now === undefined || this.pullOf(pr))
+      return null;
+    this.reached.set(pr, r.value);
+    this.state.pulls = known([...now, r.value]);
+    this.changed();
+    return null;
   }
 
   /** The selection survives a refresh while its PR is listed; else the first row. */
@@ -574,12 +634,13 @@ export class HomeModel {
   /** The first notice, once everything has been read. */
   private greet(): void {
     const repo = this.repo();
-    if (this.state.pulls.kind === "unknown" && repo !== null) {
+    const pulls = this.state.pulls;
+    if (pulls.kind === "unknown" && repo !== null) {
       this.pullsWarned = true;
-      this.say(`Couldn't read ${repo}'s pull requests: ${this.state.pulls.why}.`, "warn");
+      this.say(`Couldn't read ${repo}'s pull requests: ${pulls.why}.`, "warn");
       return;
     }
-    if (this.pullsWarned) {
+    if (this.pullsWarned && pulls.kind === "known") {
       // the list came back: the warning about it no longer holds
       this.pullsWarned = false;
       const open = this.ordered().length;
@@ -591,6 +652,14 @@ export class HomeModel {
     const gaps = this.gaps();
     if (gaps.length > 0) {
       this.say("Not set up yet: the steps above say what is missing.", "warn");
+      return;
+    }
+    // no list read (the repository is unknown or none is chosen): no count,
+    // and the list's return says its own
+    if (pulls.kind !== "known") {
+      this.pullsWarned = true;
+      const why = pulls.kind === "unknown" ? pulls.why : "they are still being read";
+      this.say(`Couldn't list the pull requests: ${why}.`, "warn");
       return;
     }
     const user = nullable(this.state.github);
@@ -692,13 +761,20 @@ export class HomeModel {
     return this.ordered().find((p) => p.number === pr);
   }
 
+  /** Is the PR's head priced, or being priced? A preview that failed is no
+   * price: the next rest on the PR, or a refresh, asks again. */
+  private priced(p: OpenPull): boolean {
+    const q = this.quoteOf(p);
+    return q !== null && q.kind !== "unknown";
+  }
+
   /** The cursor came to rest on a PR: price it in a moment, unless its head
    * is priced already. A rest on another PR first cancels this one's. */
   private rested(): void {
     this.pricer?.();
     this.pricer = null;
     const p = this.selectedPull();
-    if (this.disposed || !p || this.quoteOf(p) !== null || this.isRunning(p.number)) return;
+    if (this.disposed || !p || this.priced(p) || this.isRunning(p.number)) return;
     this.pricer = this.after(PRICE_REST_MS, () => {
       this.pricer = null;
       void this.priceSelected();
@@ -719,7 +795,7 @@ export class HomeModel {
   private async priceSelected(): Promise<void> {
     const repo = this.repo();
     const p = this.selectedPull();
-    if (repo === null || !p || this.quoteOf(p) !== null || this.isRunning(p.number)) return;
+    if (repo === null || !p || this.priced(p) || this.isRunning(p.number)) return;
     this.yieldPricing();
     const stop = new AbortController();
     this.pricing = { pr: p.number, stop };
@@ -767,14 +843,17 @@ export class HomeModel {
    * preview it, start a detached run with the preview's key, follow it. The
    * run writes its report to a file and never posts by itself. */
   async review(pr?: number): Promise<string> {
-    const target = this.cannotAct(pr);
+    let target = this.cannotAct(pr);
+    // a PR named by number may be open beyond the capped list
+    if (typeof target === "string" && pr !== undefined)
+      target = (await this.reach(pr)) ?? this.cannotAct(pr);
     if (typeof target === "string") return target;
     const repo = this.repo()!;
     const n = target.number;
     const running = this.runs.get(n);
     if (running && this.isRunning(n))
       return `#${n} is already being reviewed${running.runId ? ` (run ${running.runId})` : ""}`;
-    const run = plannedRun(n, this.now());
+    const run = plannedRun(repo, n, this.now());
     this.runs.set(n, run);
     this.stopping.delete(n);
     this.selected = n;
@@ -842,7 +921,7 @@ export class HomeModel {
     const n = run.pr;
     if (run.stage === "failed") {
       this.say(
-        `#${n} was not reviewed: ${run.error ?? "unknown"}. It can be reviewed again.`,
+        `#${n} was ${run.partial ? "only partly" : "not"} reviewed: ${run.error ?? "unknown"}. It can be reviewed again.`,
         "warn",
       );
       return;
@@ -873,23 +952,37 @@ export class HomeModel {
     if (ask === undefined) return;
     // the review first, so the question is about something the person has read
     this.showReview(n);
-    const dry = await safe(() => this.o.adapters.reviews.dryRun());
-    const yes =
-      dry.kind === "known"
-        ? postAnswer(dry.value)
-        : "Yes, post it as a comment-only review (your install's dry_run decides whether it is sent)";
-    let picked: string | undefined;
-    try {
-      picked = await ask(`Post the review of #${n} (${repo}) on GitHub as a comment-only review?`, [
-        KEEP_IT_HERE,
-        yes,
-      ]);
-    } catch {
-      picked = undefined;
-    }
-    if (picked !== yes) {
-      this.say(`The review of #${n} stays here: nothing was posted.`);
-      return;
+    const readDry = (): Promise<Known<boolean>> => safe(() => this.o.adapters.reviews.dryRun());
+    let dry = await readDry();
+    let changed = false;
+    for (;;) {
+      const yes =
+        dry.kind === "known"
+          ? postAnswer(dry.value)
+          : "Yes, post it as a comment-only review (your install's dry_run decides whether it is sent)";
+      const question = `Post the review of #${n} (${repo}) on GitHub as a comment-only review?`;
+      let picked: string | undefined;
+      try {
+        picked = await ask(
+          changed
+            ? `Your install's dry_run changed while you were deciding. ${question}`
+            : question,
+          [KEEP_IT_HERE, yes],
+        );
+      } catch {
+        picked = undefined;
+      }
+      if (picked !== yes) {
+        this.say(`The review of #${n} stays here: nothing was posted.`);
+        return;
+      }
+      // A yes is to the dry_run its words named ("recorded, not sent", or
+      // sent): read again once answered, a changed one is asked again in
+      // its own words. The words that name none hold either way.
+      const now = await readDry();
+      if (dry.kind === "unknown" || (now.kind === "known" && now.value === dry.value)) break;
+      dry = now;
+      changed = true;
     }
     await this.postNow(n, file);
   }
@@ -939,17 +1032,23 @@ export class HomeModel {
 
   /** On opening (and on a new repository): the registry's runs of `repo`.
    * A running one is followed, a finished or failed one shown; nothing is
-   * asked about a run that ended while the home was closed. */
+   * asked about a run that ended while the home was closed. Another
+   * repository's runs go on, out of this one's view: none of them is shown,
+   * stopped or asked about under it. A registry that could not be read is
+   * read again on the next refresh. A repository is one in any spelling
+   * (`sameRepo`): a run started as `--repo Acme/Widgets` is this
+   * `acme/widgets` home's, as the registry lists it. */
   private async attach(repo: string): Promise<void> {
     if (this.attachedTo === repo) return;
-    this.attachedTo = repo;
+    for (const [pr, run] of this.runs) if (!sameRepo(run.repo, repo)) this.runs.delete(pr);
     const r = await safe(() => this.o.adapters.reviews.runs(repo));
     if (r.kind === "unknown" || this.disposed) return;
+    this.attachedTo = repo;
     const latest = new Map<number, ReviewRunStatus>();
-    for (const s of r.value) if (s.pr !== null && s.repo === repo) latest.set(s.pr, s);
+    for (const s of r.value) if (s.pr !== null && sameRepo(s.repo, repo)) latest.set(s.pr, s);
     for (const [pr, s] of latest) {
       if (this.runs.has(pr)) continue;
-      const run = attachedRun(s);
+      const run = attachedRun(repo, s);
       foldStatus(run, s, this.now());
       this.runs.set(pr, run);
       if (s.state === "running") this.follow(run);
@@ -993,6 +1092,22 @@ export class HomeModel {
         this.held.delete(slot);
       },
       refresh: () => this.refresh(),
+      ...this.proofChat(),
+    };
+  }
+
+  /** The chat a proof round's whole review is put in, for going live (which
+   * asks the person to confirm they read it); none when the home has no
+   * chat. Advanced's go-live takes the same. */
+  proofChat(): { show?: ShowProof } {
+    const send = this.o.send;
+    if (!send) return {};
+    return {
+      show: ({ pr, review }) =>
+        send({
+          content: `**Proof round on #${pr}**: the review auto-review would post, in dry-run (nothing was posted).\n\n${review}`,
+          details: { repo: this.repo(), pr, proof: true },
+        }),
     };
   }
 

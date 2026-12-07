@@ -48,6 +48,8 @@ const usage = (why?: string): Error => new Error(why ? `${REVIEW_USAGE}\n(${why}
 export function parseReviewArgs(rest: readonly string[]): ReviewCommand {
   let help = false;
   let uncommitted = false;
+  /** The positional `branch`, never an option's value that reads so. */
+  let branch = false;
   let diff: string | undefined;
   let preview = false;
   let full = false;
@@ -100,7 +102,7 @@ export function parseReviewArgs(rest: readonly string[]): ReviewCommand {
       if (!Number.isFinite(n) || n <= 0)
         throw usage("--limit must be a positive number of dollars");
       limit = n;
-    } else if (a === "branch") continue;
+    } else if (a === "branch") branch = true;
     else if (a === "--uncommitted") uncommitted = true;
     else if (/^#?\d+$/.test(a) || /^https?:\/\//.test(a)) {
       if (pr !== undefined) throw usage("one PR at a time");
@@ -110,11 +112,11 @@ export function parseReviewArgs(rest: readonly string[]): ReviewCommand {
   if (help) return { help: true };
   if (uncommitted && base !== undefined)
     throw usage("--uncommitted reviews against HEAD; --base does not apply");
-  if (uncommitted && rest.includes("branch"))
-    throw usage("choose one target: branch or --uncommitted");
+  if (uncommitted && branch) throw usage("choose one target: branch or --uncommitted");
   if (uncommitted && pr !== undefined) throw usage("choose one target: --uncommitted or a PR");
+  if (branch && pr !== undefined) throw usage("choose one target: branch or a PR");
   if (diff !== undefined) {
-    if (uncommitted || pr !== undefined || rest.includes("branch"))
+    if (uncommitted || pr !== undefined || branch)
       throw usage("choose one target: branch, --uncommitted, --diff or a PR");
     if (base !== undefined) throw usage("--diff carries its own changes; --base does not apply");
     if (repo !== undefined) throw usage("--repo goes with a PR number or URL");

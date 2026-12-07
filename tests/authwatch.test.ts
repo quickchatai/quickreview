@@ -27,8 +27,13 @@ import {
 } from "@quickchatai/pi-quickreview/src/authwatch.js";
 import { AUTH_ERROR_RE } from "@quickchatai/pi-quickreview/src/modelerrors.js";
 import { anomalySeverity } from "../src/anomalies.js";
-import { buildStatusSnapshot, StateStore } from "../src/state.js";
+import { CompanionInbox } from "../src/companioninbox.js";
+import { loadConfig } from "../src/config.js";
+import { createDaemon, type DaemonAdapter } from "../src/daemon.js";
+import { buildStatusSnapshot, StateStore, type StatusSnapshot } from "../src/state.js";
+import { stubSessionHooks } from "../src/stubs.js";
 import { maybeWritePiAuthAlert } from "../src/tui/alerts.js";
+import { desktopPopups, pullInboxAlerts } from "./helpers/inbox-alerts.js";
 
 let dir: string;
 beforeEach(() => {
@@ -432,6 +437,44 @@ describe("surfaces", () => {
     ).toBeUndefined();
     // Absent flag: nothing.
     expect(maybeWritePiAuthAlert(alertsDir, undefined, mem, now)).toBeUndefined();
+  });
+
+  // The daemon tells of a refused credential twice: authwatch's wake, through
+  // store.logAnomaly into the companion inbox (the item names the anomaly),
+  // and status.json `pi_auth_expired`, which the bridge above reads. Filed
+  // under one cause, the second copy folds into the cooldown.
+  // MUTATION: drop `pi_auth_expired` from BRIDGED_CAUSES (src/tui/alerts.ts) — red.
+  it("a refused credential reaches the desktop once, though the inbox and the snapshot both report it", () => {
+    const root = join(dir, "root");
+    mkdirSync(join(root, "state"), { recursive: true });
+    jsonl("sessions/s.jsonl", ERR);
+    const store = new StateStore(":memory:");
+    try {
+      const daemon = createDaemon({
+        cfg: loadConfig(join(process.cwd(), "tests/fixtures/config.toml")),
+        root,
+        store,
+        adapter: {} as DaemonAdapter,
+        hooks: stubSessionHooks(root),
+        listen: false,
+        log: () => {},
+        piSessionsDir: join(dir, "sessions"),
+      });
+      daemon.scanPiAuth(); // the 60 s authwatch tick
+      const snap = JSON.parse(
+        readFileSync(join(root, "state", "status.json"), "utf8"),
+      ) as StatusSnapshot;
+      const alerts = join(dir, "alerts");
+      expect(
+        pullInboxAlerts(new CompanionInbox({ root }), alerts).map((i) => [i.class, i.anomaly]),
+      ).toEqual([["login", { kind: "pi_auth_expired", pr: null }]]);
+      expect(
+        maybeWritePiAuthAlert(alerts, snap.pi_auth_expired, { lastWritten: "" }),
+      ).toBeDefined();
+      expect(desktopPopups(alerts)).toHaveLength(1);
+    } finally {
+      store.close();
+    }
   });
 
   // MUTATION: name a provider, a login kind or "token expired" in

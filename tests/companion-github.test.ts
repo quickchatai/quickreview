@@ -22,6 +22,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import {
+  CHECK_EVERY_MS,
   COMPANION_GITHUB_PERMISSIONS,
   CompanionGithubToken,
   EXPIRES_VAR,
@@ -32,6 +33,7 @@ import {
   mintReadOnlyToken,
   readOnlyGrantProblem,
   renderTokenEnv,
+  tokenExpiry,
   tokenOutcomeLine,
   writeTokenEnv,
 } from "../src/tui/ghread.js";
@@ -234,6 +236,94 @@ describe("CompanionGithubToken — the env file the companion mounts", () => {
     expect(gh.calls.filter((c) => c.method === "POST")).toHaveLength(2);
   });
 
+  // MUTATION: compare only the repository in withdrawForeign
+  // (src/tui/ghread.ts) — the person's copied token survives the failed App
+  // mint below, standing in for the read-only one, and this fails.
+  it("a switch from auth = user to the App never leaves the person's token with the companion", async () => {
+    const dir = join(tmp, "switch-user-app");
+    const personal = mkdtempSync(join(tmp, "user-secrets-"));
+    writeFileSync(join(personal, "github_token"), "ghu_personal", { mode: 0o600 });
+    const asUser = new CompanionGithubToken({
+      dir,
+      repo: "acme/widgets",
+      secretsDir: personal,
+      auth: "user",
+      now: () => NOW,
+    });
+    expect((await asUser.refresh()).kind).toBe("copied");
+
+    const gh = fakeGithub();
+    const asApp = new CompanionGithubToken({
+      dir,
+      repo: "acme/widgets",
+      secretsDir: secrets(),
+      auth: "app",
+      fetchFn: gh.fetchFn,
+      now: () => NOW + 60_000,
+    });
+    expect((await asApp.refresh()).kind).toBe("minted");
+    const text = readFileSync(join(dir, TOKEN_FILE), "utf8");
+    expect(text).toContain(`${TOKEN_VAR}=ghs_readonly123\n`);
+    expect(text).not.toContain("ghu_personal");
+
+    // …and when the App cannot mint, the person's token is withdrawn rather
+    // than left standing in for the read-only one.
+    const again = join(tmp, "switch-user-app-fail");
+    await new CompanionGithubToken({
+      dir: again,
+      repo: "acme/widgets",
+      secretsDir: personal,
+      auth: "user",
+      now: () => NOW,
+    }).refresh();
+    const failing = new CompanionGithubToken({
+      dir: again,
+      repo: "acme/widgets",
+      secretsDir: secrets(),
+      auth: "app",
+      fetchFn: (async () => new Response("down", { status: 502 })) as unknown as typeof fetch,
+      now: () => NOW + 60_000,
+    });
+    expect((await failing.refresh()).kind).toBe("failed");
+    expect(existsSync(join(again, TOKEN_FILE))).toBe(false);
+  });
+
+  // MUTATION: drop the withdrawForeign call at the top of doRefresh
+  // (src/tui/ghread.ts) — the token minted for acme/widgets is still in the
+  // file after the mint for acme/gadgets fails, and this fails.
+  it("a failed mint after a repository change leaves no token for the previous repository", async () => {
+    const dir = join(tmp, "out-repo-change-fail");
+    const other = new CompanionGithubToken({
+      dir,
+      repo: "acme/widgets",
+      secretsDir: secrets(),
+      fetchFn: fakeGithub().fetchFn,
+      now: () => NOW,
+    });
+    expect((await other.refresh()).kind).toBe("minted");
+    // [github] repo now names another repository, and GitHub refuses the mint.
+    const changed = new CompanionGithubToken({
+      dir,
+      repo: "acme/gadgets",
+      secretsDir: secrets(),
+      fetchFn: fakeGithub().fetchFn, // knows only acme/widgets: the lookup 404s
+      now: () => NOW,
+    });
+    const o = await changed.refresh();
+    expect(o.kind).toBe("failed");
+    expect(existsSync(join(dir, TOKEN_FILE))).toBe(false);
+    // The same with no App credential at all on this host.
+    expect((await other.refresh()).kind).toBe("minted");
+    const bare = new CompanionGithubToken({
+      dir,
+      repo: "acme/gadgets",
+      secretsDir: join(tmp, "no-such-secrets"),
+      now: () => NOW,
+    });
+    expect((await bare.refresh()).kind).toBe("unavailable");
+    expect(existsSync(join(dir, TOKEN_FILE))).toBe(false);
+  });
+
   it("bounds every GitHub call with a timeout — a hung API cannot hold the bring-up", async () => {
     const signals: (AbortSignal | null | undefined)[] = [];
     const inner = fakeGithub().fetchFn;
@@ -323,10 +413,65 @@ describe('CompanionGithubToken under [github] auth = "user" — a copy of the pe
       now: () => NOW,
     });
     expect((await t.refresh()).kind).toBe("copied");
-    expect((await t.refresh()).kind).toBe("fresh");
+    expect((await t.refresh()).kind).toBe("unchanged");
     writeFileSync(join(src, "github_token"), "ghu_two");
     expect((await t.refresh()).kind).toBe("copied");
     expect(readFileSync(join(dir, TOKEN_FILE), "utf8")).toContain(`${TOKEN_VAR}=ghu_two\n`);
+  });
+
+  // A restart finds the env file already holding the person's token. That
+  // token is not down-scoped, and the time in the file is when the host
+  // re-checks, not when the token expires — the line must say neither.
+  it("an unchanged personal token, found on restart, is never called read-only or given an expiry", async () => {
+    const dir = join(tmp, "user-out-restart");
+    const src = userSecrets("ghu_person123");
+    const opts = { dir, repo: "acme/widgets", secretsDir: src, auth: "user" as const };
+    expect((await new CompanionGithubToken({ ...opts, now: () => NOW }).refresh()).kind).toBe(
+      "copied",
+    );
+    const restarted = new CompanionGithubToken({ ...opts, now: () => NOW + 60_000 });
+    const outcome = await restarted.refresh();
+    const line = tokenOutcomeLine(outcome);
+    expect(line).not.toMatch(/read-only GitHub token/);
+    expect(line).not.toMatch(/valid until/);
+    expect(line).not.toContain(new Date(NOW + REFRESH_MARGIN_MS * 2).toISOString());
+    expect(line).toMatch(/the person's own token file/);
+    expect(line).toMatch(/not down-scoped/);
+    expect(line).not.toContain("ghu_person123");
+  });
+
+  // MUTATION: drop the `heldUntil - now > REFRESH_MARGIN_MS` condition in
+  // copyUserToken (src/tui/ghread.ts) — the file keeps the expiry of its first
+  // copy, the companion's reader refuses it 30 minutes later, and this fails.
+  it("re-stamps an unchanged token before its recorded expiry, so the companion's reader never refuses a live one", async () => {
+    const dir = join(tmp, "user-out-restamp");
+    let now = NOW;
+    const t = new CompanionGithubToken({
+      dir,
+      repo: "acme/widgets",
+      secretsDir: userSecrets("ghu_steady"),
+      auth: "user",
+      now: () => now,
+    });
+    expect((await t.refresh()).kind).toBe("copied");
+    const reader = (at: number) =>
+      tokenFileGitHubReader({
+        envFile: join(dir, TOKEN_FILE),
+        fetch: (async () => new Response("{}", { status: 200 })) as unknown as typeof fetch,
+        clock: () => new Date(at),
+      });
+    // The refresher's own cadence, for an hour: every check either leaves a
+    // file with more than the margin left or writes a new expiry.
+    for (let step = 1; step <= 12; step++) {
+      now = NOW + step * CHECK_EVERY_MS;
+      const o = await t.refresh();
+      expect(["unchanged", "copied"]).toContain(o.kind);
+      expect(tokenExpiry(dir, "acme/widgets")! - now).toBeGreaterThan(REFRESH_MARGIN_MS);
+      expect((await reader(now).get("/repos/acme/widgets")).ok, `refused at +${step * 5} min`).toBe(
+        true,
+      );
+    }
+    expect(readFileSync(join(dir, TOKEN_FILE), "utf8")).toContain(`${TOKEN_VAR}=ghu_steady\n`);
   });
 
   it("no token file is an outcome naming the refresher — never a throw, never the App's files", async () => {
@@ -342,6 +487,36 @@ describe('CompanionGithubToken under [github] auth = "user" — a copy of the pe
     expect(tokenOutcomeLine(outcome)).toMatch(/qcr github-token sync/);
     expect(tokenOutcomeLine(outcome)).not.toMatch(/app\.pem/);
   });
+
+  // The copy is the person's own credential, held only while their token
+  // file holds it. A deleted (or emptied) file withdraws it: the companion
+  // must not keep reading GitHub as the person until the re-check stamp runs
+  // out. MUTATION: return `unavailable` from copyUserToken without removing
+  // the env file (src/tui/ghread.ts) — the token survives, and this fails.
+  it.each([
+    ["deleted", (src: string) => rmSync(join(src, "github_token"))],
+    ["emptied", (src: string) => writeFileSync(join(src, "github_token"), "\n")],
+  ])(
+    "a person's token file that is %s withdraws the copy the companion held",
+    async (_how, gone) => {
+      const dir = mkdtempSync(join(tmp, "user-out-withdrawn-"));
+      const src = userSecrets("ghu_person123");
+      const t = new CompanionGithubToken({
+        dir,
+        repo: "acme/widgets",
+        secretsDir: src,
+        auth: "user",
+        now: () => NOW,
+      });
+      expect((await t.refresh()).kind).toBe("copied");
+      gone(src);
+      const outcome = await t.refresh();
+      expect(outcome.kind).toBe("unavailable");
+      expect(existsSync(join(dir, TOKEN_FILE))).toBe(false);
+      expect(tokenOutcomeLine(outcome)).toMatch(/withdrawn/);
+      expect(tokenOutcomeLine(outcome)).not.toContain("ghu_person123");
+    },
+  );
 });
 
 describe("GitHub's current token format — the env file carries it, and only safe characters", () => {

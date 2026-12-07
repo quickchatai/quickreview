@@ -203,6 +203,10 @@ export class LoginMenu {
   async run(w: {
     done: () => Promise<boolean>;
     opened?: (how: "opened" | "prefilled") => void;
+    /** Read what `done` compares against: called once the refresher is
+     * paused, before pi's menu opens, so a refresh that was in flight when
+     * the sign-in started is part of it and never reads as the sign-in. */
+    baseline?: () => Promise<void>;
   }): Promise<LoginMenuEnd> {
     if (this.closed) return { kind: "closed" };
     if (this.open !== null) return { kind: "busy" };
@@ -233,6 +237,11 @@ export class LoginMenu {
       release();
       drop();
       return { kind: "closed" };
+    }
+    try {
+      await w.baseline?.();
+    } catch {
+      // `done` then compares against nothing and the sign-in ends as left
     }
     let how: "opened" | "prefilled" | null;
     try {
@@ -387,12 +396,17 @@ export class Relogin {
     }
     this.active = true;
     this.o.onChange?.();
-    const before = await this.stamps();
+    // read once the refresher is paused: a refresh it had in flight changes
+    // the stamps too, and must not read as the person's new login
+    let before: Known<ReadonlyMap<string, string>> | null = null;
     let replaced: string | null = null;
     let answer!: (text: string) => void;
     const answered = new Promise<string>((r) => (answer = r));
     void this.o.menu
       .run({
+        baseline: async () => {
+          before = await this.stamps();
+        },
         done: async () => {
           replaced = replacedLogin(before, await this.stamps());
           return replaced !== null;

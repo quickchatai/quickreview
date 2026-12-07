@@ -378,6 +378,67 @@ describe("derivables", () => {
     expect(producedConfig().tui.sudo_docker).toBe(true);
   });
 
+  it("switching a local fill to the VM route puts back the containers, state dir and sudo the VM deploy runs", async () => {
+    const VM = { [CHOICE_KEYS.topology]: "vm", [CHOICE_KEYS.ingress]: "named" };
+    await runStep({ choices: { [CHOICE_KEYS.topology]: "local" } });
+    expect(producedConfig().tui.container).toBe("quickreview-daemon-1");
+    await runStep({ choices: VM });
+    const tui = producedConfig().tui;
+    expect(tui.container).toBe("quickreview-sandbox");
+    expect(tui.memory_container).toBe("quickreview-memory");
+    expect(tui.remote_state_dir).toBe("/opt/quickreview/state");
+    expect(tui.sudo_docker).toBe(true);
+
+    // An operator's own names on the local route are theirs: the switch keeps them.
+    const path = join(root, "config.toml");
+    rmSync(path);
+    await runStep({ choices: { [CHOICE_KEYS.topology]: "local" } });
+    writeFileSync(
+      path,
+      readFileSync(path, "utf8")
+        .replace('"quickreview-daemon-1"', '"operator-daemon"')
+        .replace('"quickreview-memory-1"', '"operator-memory"'),
+    );
+    await runStep({ choices: VM });
+    const kept = producedConfig().tui;
+    expect(kept.container).toBe("operator-daemon");
+    expect(kept.memory_container).toBe("operator-memory");
+    expect(kept.sudo_docker).toBe(true);
+  });
+
+  it("a VM fill puts back the names the deploy's inventory gives the containers — vm_inventory's own source", async () => {
+    // MUTATION: write TUI_DEFAULTS.container for the VM route instead of vmNamesOf(f) — this fails.
+    const VM = { [CHOICE_KEYS.topology]: "vm", [CHOICE_KEYS.ingress]: "named" };
+    await runStep({ choices: { [CHOICE_KEYS.topology]: "local" } });
+    mkdirSync(join(root, "deploy", "ansible"), { recursive: true });
+    writeFileSync(
+      join(root, "deploy", "ansible", "inventory.ini"),
+      "[quickreview]\nreview-vm image_name=qr memory_container_name=qr-mem\n",
+    );
+    await runStep({ choices: VM });
+    const tui = producedConfig().tui;
+    expect(tui.container).toBe("qr");
+    expect(tui.memory_container).toBe("qr-mem");
+  });
+
+  it("a VM fill after the inventory step renamed the containers still puts back the local state dir and sudo", async () => {
+    const VM = { [CHOICE_KEYS.topology]: "vm", [CHOICE_KEYS.ingress]: "named" };
+    await runStep({ choices: { [CHOICE_KEYS.topology]: "local" } });
+    const path = join(root, "config.toml");
+    // vm_inventory asserts the [tui] names; it leaves the state dir and sudo.
+    writeFileSync(
+      path,
+      patchToml(readFileSync(path, "utf8"), [
+        { section: "tui", key: "container", value: tomlString("quickreview-sandbox") },
+        { section: "tui", key: "memory_container", value: tomlString("quickreview-memory") },
+      ]),
+    );
+    await runStep({ choices: VM });
+    const tui = producedConfig().tui;
+    expect(tui.remote_state_dir).toBe("/opt/quickreview/state");
+    expect(tui.sudo_docker).toBe(true);
+  });
+
   it("points a local fill's memory forward at the bundled Compose memory sidecar", async () => {
     await runStep({ choices: { [CHOICE_KEYS.topology]: "local" } });
     const compose = readFileSync(join(REPO_ROOT, "docker-compose.yml"), "utf8");
@@ -657,6 +718,27 @@ describe("comment-preserving patch", () => {
     expect(parsed.server).toEqual({ port: 8787 });
   });
 
+  it("recognises a quoted or spaced table name as the same table — never appends a duplicate", () => {
+    const out = patchToml('["tui"]\ntarget = "local"\n\n[ slack . "policy" ]\ntimezone = "UTC"\n', [
+      { section: "tui", key: "target", value: tomlString("ssh") },
+      { section: "tui", key: "ssh_host", value: tomlString("review-vm") },
+      { section: "slack.policy", key: "timezone", value: tomlString("Europe/Warsaw") },
+    ]);
+    const parsed = parseToml(out) as {
+      tui: Record<string, unknown>;
+      slack: { policy: Record<string, unknown> };
+    };
+    expect(parsed.tui).toEqual({ target: "ssh", ssh_host: "review-vm" });
+    expect(parsed.slack.policy).toEqual({ timezone: "Europe/Warsaw" });
+  });
+
+  it("never edits a key of an array-of-tables element as the table above it", () => {
+    const out = patchToml("[a]\ny = 1\n[[a.items]]\nx = 2\n", [
+      { section: "a", key: "x", value: "5" },
+    ]);
+    expect(parseToml(out)).toEqual({ a: { y: 1, x: 5, items: [{ x: 2 }] } });
+  });
+
   it("splits a trailing comment only outside quotes", () => {
     expect(splitTail('"a#b"   # tail')).toEqual({ value: '"a#b"', gap: "   ", comment: "# tail" });
     expect(splitTail('"unterminated')).toBeNull();
@@ -806,6 +888,37 @@ describe("re-run", () => {
     const report = await configFillStep().verify(ctx);
     expect(report.ok).toBe(false);
     expect(failed(report)).toMatch(/bot_login/);
+  });
+
+  it("accepts the timezone and [backfill] overrides the loader supports, at run and at verify", async () => {
+    await runStep();
+    const path = join(root, "config.toml");
+    writeFileSync(
+      path,
+      patchToml(readFileSync(path, "utf8"), [
+        { section: "eod", key: "timezone", value: tomlString("America/New_York") },
+        { section: "slack.policy", key: "timezone", value: tomlString("Asia/Tokyo") },
+        { section: "backfill", key: "bot_login", value: tomlString("legacy-bot[bot]") },
+        { section: "backfill", key: "bot_actor", value: tomlString("legacy-bot") },
+        { section: "backfill", key: "trigger_label", value: tomlString("old trigger") },
+      ]),
+    );
+    const cfg = producedConfig();
+    expect(cfg.eod.timezone).toBe("America/New_York");
+    expect(cfg.backfill.bot_login).toBe("legacy-bot[bot]");
+
+    const { report } = await runStep();
+    expect(failed(report)).toBe("");
+    const ctx: StepContext = {
+      adapters: adapters(),
+      input: {},
+      choices: {},
+      data: {},
+      recordChoice: () => {},
+    };
+    const verified = await configFillStep().verify(ctx);
+    expect(failed(verified)).toBe("");
+    expect(producedConfig().eod.timezone).toBe("America/New_York");
   });
 });
 
@@ -1119,6 +1232,12 @@ describe("interview validators agree with the sibling steps' predicates", () => 
     const q = QUESTIONS.find((x) => x.id === "ssh_host")!;
     expect(q.validate("-host")).not.toBeNull();
     expect(q.validate("my-vm-qc")).toBeNull();
+  });
+
+  it("refuses a repository written with the clone spelling's trailing .git", () => {
+    const q = QUESTIONS.find((x) => x.id === "repo")!;
+    expect(q.validate("acme/web.git")).not.toBeNull();
+    expect(q.validate("acme/web")).toBeNull();
   });
 
   it("refuses a hostname label longer than 63 characters", () => {

@@ -1,8 +1,9 @@
 // Companion → TUI action channel.
 //
-// The companion (a local pi in a docker container, no VM credentials, no
-// keyboard) drives the operator's TUI by dropping request files into
-// `<alerts_dir>/tui-actions/<iso-ts>-<slug>.json`. The TUI sweeps the
+// The companion (a local pi in a docker container, with no keyboard; it does
+// reach the VM, over the host's ssh agent mounted read-only — `SSH` in
+// src/tui/companion.ts, rule 8) drives the operator's TUI by dropping request
+// files into `<alerts_dir>/tui-actions/<iso-ts>-<slug>.json`. The TUI sweeps the
 // directory on its poll cadence, validates each request against a strict
 // schema, and executes it against the `TuiDriver` the wiring supplies.
 //
@@ -41,14 +42,18 @@
 // the safer failure. Results are written to `<name>.result.json` beside the
 // request; malformed/unknown requests produce a refused result, never a
 // crash.
+import { randomUUID } from "node:crypto";
 import {
-  existsSync,
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
   readdirSync,
   renameSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -273,10 +278,15 @@ export function parseTuiAction(
     }
     case "msg_session": {
       const session = p["session"];
-      // The overseer is retired (rule 8: the companion injects into no session
-      // of its own); a PR's session or the main one is all that is left to name.
-      if (typeof session !== "string" || session === "overseer" || !isValidSessionName(session))
-        return { ok: false, error: "msg_session session must be pr-<n> or main" };
+      // A PR's session is the only one that reads a message: the overseer is
+      // retired (rule 8: the companion injects into no session of its own),
+      // and `main` is the daemon container's empty shell, which nothing reads.
+      if (typeof session !== "string" || !isValidSessionName(session))
+        return {
+          ok: false,
+          error:
+            "msg_session session must be pr-<n>: a PR's session is the only one that reads a message",
+        };
       const text = boundedText(p["text"]);
       if (text === undefined)
         return { ok: false, error: `msg_session text must be 1..${ACTION_TEXT_MAX} chars` };
@@ -411,6 +421,67 @@ export interface ProcessedAction {
 /** Result files older than this are swept; `.done/` keeps the newest N. */
 const RESULT_TTL_MS = 24 * 3600 * 1000;
 const DONE_KEEP = 200;
+/** A request that does not parse as JSON and changed less than this long ago
+ * may still be mid-write, so the sweep leaves it for a later pass. */
+const PARTIAL_WRITE_GRACE_MS = 5_000;
+
+// The companion writes these queues, so any name in them may be a symlink it
+// planted, and the TUI resolves a link on the host, outside every mount the
+// companion has. The sweep therefore follows none: a queue or `.done/` must be
+// a real directory, a request is read only when it is a regular file, and a
+// result is renamed into place rather than written through its name.
+
+/** True only for a real directory; a symlink to one is false. */
+function isRealDir(path: string): boolean {
+  try {
+    return lstatSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/** A request's text and mtime, or null when the name is not a regular file
+ * (a symlink, a FIFO, a directory). Opened with O_NOFOLLOW so a link swapped
+ * in after the lstat is not followed, and O_NONBLOCK so a FIFO cannot stall
+ * the sweep. Throws when the file vanished. */
+function readRequest(path: string): { text: string; mtimeMs: number } | null {
+  if (!lstatSync(path).isFile()) return null;
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const st = fstatSync(fd);
+    return st.isFile() ? { text: readFileSync(fd, "utf8"), mtimeMs: st.mtimeMs } : null;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function isJson(text: string): boolean {
+  try {
+    JSON.parse(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Write `text` to a fresh temp file (`wx`: O_EXCL, which never follows a
+ * link and refuses an existing name) and rename it over `path`. The rename
+ * replaces whatever entry sits at `path`, a planted symlink included, and
+ * never writes through it. */
+function writeResult(path: string, text: string): void {
+  const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;
+  writeFileSync(tmp, text, { flag: "wx" });
+  try {
+    renameSync(tmp, path);
+  } catch (err) {
+    rmSync(tmp, { force: true });
+    throw err;
+  }
+}
+
+/** Requests already reported as unreadable or unarchivable, so a persistent
+ * failure is surfaced once rather than on every sweep. */
+const unreadable = new Set<string>();
 
 /** One sweep of `<alerts_dir>/tui-actions/`. Serialized by the caller's poll
  * cadence (busy flag at the wiring site — see docs/tui-actions-wiring.md).
@@ -422,24 +493,52 @@ export async function processTuiActions(
   parse: (text: string) => ReturnType<typeof parseTuiAction> = parseTuiAction,
 ): Promise<ProcessedAction[]> {
   const out: ProcessedAction[] = [];
-  if (!existsSync(dir)) return out;
+  if (!isRealDir(dir)) return out;
   const files = readdirSync(dir)
     .filter((f) => f.endsWith(".json") && !f.endsWith(".result.json"))
     .sort();
   const doneDir = join(dir, ".done");
-  if (files.length > 0) mkdirSync(doneDir, { recursive: true });
-  for (const file of files) {
-    let text: string;
+  if (files.length > 0) {
     try {
-      text = readFileSync(join(dir, file), "utf8");
-      renameSync(join(dir, file), join(doneDir, file));
+      mkdirSync(doneDir, { recursive: true });
     } catch {
-      continue; // vanished mid-sweep (companion rewrote it?) — next sweep sees the survivor
+      /* the check below decides */
+    }
+    // No real `.done/`, no archive, so nothing executes this sweep.
+    if (!isRealDir(doneDir)) return out;
+  }
+  for (const file of files) {
+    let request: { text: string; mtimeMs: number } | null;
+    try {
+      request = readRequest(join(dir, file));
+      // Not JSON yet and freshly modified: its writer may still be writing
+      // it. The next sweep reads it whole; a stale one is refused below.
+      if (
+        request !== null &&
+        !isJson(request.text) &&
+        Date.now() - request.mtimeMs < PARTIAL_WRITE_GRACE_MS
+      )
+        continue;
+      renameSync(join(dir, file), join(doneDir, file));
+    } catch (err) {
+      // Vanished mid-sweep (companion rewrote it?): the next sweep sees the
+      // survivor. Anything else is a request that cannot be read or archived,
+      // and would otherwise be skipped forever without a word.
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT" && !unreadable.has(`${dir}/${file}`)) {
+        unreadable.add(`${dir}/${file}`);
+        out.push({
+          file,
+          ok: false,
+          message: `skipped: cannot read or archive the request (${String(err instanceof Error ? err.message : err)})`,
+        });
+      }
+      continue;
     }
     let ok = false;
     let message: string;
     let trace: string | undefined;
-    const parsed = parse(text);
+    const parsed =
+      request === null ? { ok: false as const, error: "not a regular file" } : parse(request.text);
     if (!parsed.ok) {
       message = `refused: ${parsed.error}`;
     } else {
@@ -452,7 +551,7 @@ export async function processTuiActions(
       }
     }
     try {
-      writeFileSync(
+      writeResult(
         join(dir, `${file.replace(/\.json$/, "")}.result.json`),
         JSON.stringify({ ok, message, file }, null, 2) + "\n",
       );
@@ -471,10 +570,11 @@ function cleanup(dir: string, doneDir: string): void {
     const now = Date.now();
     for (const f of readdirSync(dir)) {
       if (!f.endsWith(".result.json")) continue;
-      if (now - statSync(join(dir, f)).mtimeMs > RESULT_TTL_MS)
+      // The entry's own age: lstat never follows a link to its target.
+      if (now - lstatSync(join(dir, f)).mtimeMs > RESULT_TTL_MS)
         rmSync(join(dir, f), { force: true });
     }
-    if (!existsSync(doneDir)) return;
+    if (!isRealDir(doneDir)) return;
     const done = readdirSync(doneDir).sort(); // iso-ts names: oldest first
     for (const f of done.slice(0, Math.max(0, done.length - DONE_KEEP)))
       rmSync(join(doneDir, f), { force: true });

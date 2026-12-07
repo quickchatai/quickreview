@@ -35,7 +35,7 @@ function home(files: Record<string, string>): string {
 function check(h: string, json = false): { code: number; out: string[] } {
   const out: string[] = [];
   const code = cmdConfig(["check", ...(h ? ["--config-home", h] : [])], json, {
-    defaultHome: () => h,
+    defaultConfig: () => ({ home: h, file: join(h, "config.toml") }),
     out: (l) => out.push(l),
     root,
   });
@@ -50,7 +50,33 @@ describe("qcr config check", () => {
     expect(r.out.join("\n")).toContain("config ok");
     const j = check(h, true);
     expect(j.code).toBe(0);
-    expect(JSON.parse(j.out[0]!)).toEqual({ ok: true, config_home: h, errors: [] });
+    expect(JSON.parse(j.out[0]!)).toEqual({
+      ok: true,
+      config_home: h,
+      config_file: join(h, "config.toml"),
+      errors: [],
+      memory_enabled: true,
+      session_dir: "state/pi-sessions",
+    });
+  });
+
+  // The VM's updater reads these from the new image's check of the staged
+  // config: memory off means the sidecar idles and serves no /ready, and the
+  // session dir is what it snapshots and the preflight resumes.
+  // MUTATION: leave memory_enabled out of checkConfigHome's result — this fails.
+  it("--json reports whether memory is on and where the sessions live, for a config that loaded", () => {
+    const off = GOOD.replace(/^enabled = true$/m, "enabled = false").replace(
+      'session_dir = "state/pi-sessions"',
+      'session_dir = "state/sessions"',
+    );
+    const h = home({ "config.toml": off });
+    const j = JSON.parse(check(h, true).out[0]!) as Record<string, unknown>;
+    expect(j["memory_enabled"]).toBe(false);
+    expect(j["session_dir"]).toBe("state/sessions");
+    // a config that does not load reports neither
+    const bad = JSON.parse(check(home({ "config.toml": "this is = not [valid" }), true).out[0]!);
+    expect(bad).not.toHaveProperty("memory_enabled");
+    expect(bad).not.toHaveProperty("session_dir");
   });
 
   it("reports a RETIRED key and exits non-zero (--json carries the error)", () => {
@@ -143,13 +169,104 @@ describe("qcr config check", () => {
   });
 
   it("a usage error is exit 2", () => {
-    expect(cmdConfig(["wat"], false, { defaultHome: () => "", out: () => {} })).toBe(2);
-    expect(cmdConfig(["check", "--nope"], false, { defaultHome: () => "", out: () => {} })).toBe(2);
+    expect(
+      cmdConfig(["wat"], false, { defaultConfig: () => ({ home: "", file: "" }), out: () => {} }),
+    ).toBe(2);
+    expect(
+      cmdConfig(["check", "--nope"], false, {
+        defaultConfig: () => ({ home: "", file: "" }),
+        out: () => {},
+      }),
+    ).toBe(2);
   });
 
   it("checkConfigHome is total over a missing directory", () => {
     const r = checkConfigHome({ home: join(tmpdir(), "qcr-no-such-home"), root });
     expect(r.ok).toBe(false);
+  });
+
+  // A config whose Slack token files are missing still parsed: the profile it
+  // names is known, so the check reports both, as a fix of one would leave the
+  // other for the next update to refuse.
+  // MUTATION: put validateSlackConfig back inside the parse's try in
+  // checkConfigHome — the profile error goes unreported and this fails.
+  it("a Slack token-file error does not hide an error of the profile the config names", () => {
+    const missing = join(home({}), "absent");
+    const slackOn = withProfile("house")
+      .replace(/^(\[slack\][\s\S]*?^)enabled = false/m, "$1enabled = true")
+      .replace(/^channel = ""/m, 'channel = "C0CHANNEL"')
+      .replace(/^bot_token_file = .*$/m, `bot_token_file = "${missing}/slack_bot_token"`)
+      .replace(/^app_token_file = .*$/m, `app_token_file = "${missing}/slack_app_token"`)
+      .replace(/^\[slack\.users\]$/m, '[slack.users]\nU0OWNER = "owner-login"')
+      .replace(/^slack_id = ""/m, 'slack_id = "U0OWNER"');
+    const r = checkConfigHome({ home: home({ "config.toml": slackOn }), root });
+    expect(r.ok).toBe(false);
+    expect(r.errors.map((e) => e.message)).toEqual([
+      expect.stringMatching(/bot token file .* is missing or empty/),
+      expect.stringContaining('profile "house" not found'),
+    ]);
+  });
+});
+
+// The check answers for one config home, and for the file the daemon would
+// read when no home is named. Nothing in this process's own environment
+// stands in for the home it checks.
+describe("qcr config check — which config and which profiles", () => {
+  const saved = { ...process.env };
+  afterEach(() => {
+    for (const k of ["QCR_CONFIG", "QCR_CONFIG_HOME", "QCR_INSTALL", "XDG_CONFIG_HOME"]) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+  });
+
+  // MUTATION: build checkConfigHome's profile lookup over `...process.env`
+  // again — the ambient home's profile passes the staged one and this fails.
+  it("an explicit config home never passes on a profile only the ambient install holds", () => {
+    process.env["QCR_CONFIG_HOME"] = home({
+      "profiles/house/profile.toml": 'extends = "default"\n',
+    });
+    const staged = home({ "config.toml": withProfile("house") });
+    const r = checkConfigHome({ home: staged, root });
+    expect(r.ok).toBe(false);
+    expect(r.errors.map((e) => e.message)).toEqual([
+      expect.stringContaining('profile "house" not found'),
+    ]);
+  });
+
+  // `$QCR_CONFIG` names the daemon's file outright (packages/pi-plugin/src/homes.ts
+  // locateConfig): the default check reads that file, and the profiles beside
+  // it, as the daemon does — never the config home's own config.toml.
+  // MUTATION: check `<locateConfig().home>/config.toml` by default in cli.ts
+  // (the old `defaultHome`) — the good file there passes and this fails.
+  it("with no --config-home, checks the file $QCR_CONFIG names", async () => {
+    const installHome = home({ "config.toml": GOOD });
+    const elsewhere = home({
+      "config.toml": GOOD,
+      "live.toml": GOOD.replace(/^preset = ".*"$/m, 'preset = "bogus"'),
+      "profiles/house/profile.toml": 'extends = "default"\n',
+    });
+    process.env["QCR_CONFIG_HOME"] = installHome;
+    process.env["QCR_CONFIG"] = join(elsewhere, "live.toml");
+    const logs: string[] = [];
+    const orig = console.log;
+    console.log = (l: unknown) => void logs.push(String(l));
+    const prev = process.exitCode;
+    try {
+      await main(["config", "check", "--json"]);
+      expect(process.exitCode).toBe(1);
+      const res = JSON.parse(logs[0]!) as { config_file: string; errors: { where: string }[] };
+      expect(res.config_file).toBe(join(elsewhere, "live.toml"));
+      expect(res.errors.map((e) => e.where)).toEqual([join(elsewhere, "live.toml")]);
+      // a profile beside that file is found, as the daemon finds it
+      writeFileSync(join(elsewhere, "live.toml"), withProfile("house"));
+      logs.length = 0;
+      await main(["config", "check", "--json"]);
+      expect(process.exitCode, logs.join("\n")).toBe(0);
+    } finally {
+      console.log = orig;
+      process.exitCode = prev;
+    }
   });
 });
 

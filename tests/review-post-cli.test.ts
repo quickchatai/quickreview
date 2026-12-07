@@ -391,6 +391,28 @@ describe("qcr review --to pr", () => {
     expect(h.text()).not.toMatch(/nothing new/i);
   });
 
+  // GitHub names one repository in any case, and the PR target's own check
+  // compares the spellings so (parsePrTarget): `7` in an `o/r` checkout and
+  // `.../O/R/pull/7` are one PR, and its state is one state.
+  // MUTATION: keep the repo's case in prTargetKey (reviewstate.ts) — this fails.
+  it("PR state is keyed by the repository in any case", async () => {
+    const repo = cwdRepo("pr-state-case");
+    const api = stubApi();
+    const pi = happyPi("pr-state-case");
+    // the "GitHub" serves the repository under the other spelling too
+    if (!existsSync(join(gh, "O"))) symlinkSync(join(gh, "o"), join(gh, "O"));
+    if (!existsSync(join(gh, "O", "R.git")))
+      symlinkSync(join(gh, "o", "r.git"), join(gh, "O", "R.git"));
+    expect(
+      await runReviewCli(["7", "--to", "terminal"], false, prHarness(repo, pi.bin, api).deps),
+    ).toBe(0);
+    const h = prHarness(repo, pi.bin, api);
+    expect(
+      await runReviewCli(["https://github.com/O/R/pull/7", "--to", "terminal"], false, h.deps),
+    ).toBe(0);
+    expect(h.text()).toMatch(/nothing new/i);
+  });
+
   it("posts as the configured identity, else the resolved credential", async () => {
     const repo = cwdRepo("post-as");
     writeFileSync(

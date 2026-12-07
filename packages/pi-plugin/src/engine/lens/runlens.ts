@@ -72,6 +72,7 @@ import {
   serializeLedgerLine,
   type LensCacheFacts,
   type LensFirstTurn,
+  type LensLedgerLine,
   type LensMessage,
   type LensResult,
   type LensUsage,
@@ -182,6 +183,10 @@ export interface LensRunConfig {
   live?: (id: string, agent: string) => LiveSink;
   /** Hears every extension error pi reports instead of throwing. */
   onExtensionError?: (agent: string, id: string, error: ExtensionError) => void;
+  /** Hears the ledger line of every cache warm-up, as it is written. A warm-up
+   * is a paid request no lens result reports, so a host that holds the round
+   * to a dollar cap counts it here. A listener's failure is ignored. */
+  onWarmup?: (line: LensLedgerLine) => void;
   /** A ledger or progress write that failed (diagnostic only; never fatal).
    * The host's sink: omitted, nowhere. */
   warn?: (message: string) => void;
@@ -549,17 +554,19 @@ export function createLensRunner(config: LensRunConfig): LensRunner {
   ): void => {
     const facts = cacheFacts.get(id);
     cacheFacts.delete(id);
+    const line = ledgerLineOf(kind, id, result, { endedAtMs: now(), startedAtMs }, facts);
     try {
       mkdirSync(dirname(config.ledgerPath), { recursive: true });
-      appendFileSync(
-        config.ledgerPath,
-        serializeLedgerLine(
-          ledgerLineOf(kind, id, result, { endedAtMs: now(), startedAtMs }, facts),
-        ),
-      );
+      appendFileSync(config.ledgerPath, serializeLedgerLine(line));
     } catch (e) {
       warn(`ledger append failed for ${id}: ${String(e)}`);
     }
+    if (kind === "warmup")
+      try {
+        config.onWarmup?.(line);
+      } catch {
+        // metering is telemetry: a failure here never costs the warm-up
+      }
   };
 
   async function run(request: LensRequest): Promise<LensRun> {
@@ -832,7 +839,7 @@ export function createLensRunner(config: LensRunConfig): LensRunner {
     lease: CacheLease | undefined,
     pack: string | undefined,
   ): Promise<LensRun> {
-    const activity = new LensActivityTracker(now(), now, config.cwd);
+    const activity = new LensActivityTracker(now(), now, config.cwd, id);
     const out = await attemptsOf(id, agent, request, on, lease, pack, activity);
     activity.settle();
     return { ...out, activity: activity.view() };

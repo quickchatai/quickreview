@@ -44,6 +44,20 @@ export const OV_REVIEWER_USER = "reviewer";
  * process.env. */
 export const OV_REVIEWER_KEY_SECRET = "openviking_reviewer_key";
 
+/** Where the reviewer USER key is: `[openviking] reviewer_key_file` under the
+ * secrets dir, the name provisioning writes it under (the onboarding memory
+ * step, the memory sidecar, scripts/deploy.sh). Every reader — the daemon,
+ * its round workers' sessions, `qcr review` — takes it from here, so a
+ * configured name is read where the key was put. `OV_REVIEWER_KEY_SECRET`
+ * stands in only for a config with no `[openviking]` block. */
+export function reviewerKeyPath(cfg: {
+  github: { secrets_dir: string };
+  openviking?: { reviewer_key_file?: string };
+}): string {
+  const name = cfg.openviking?.reviewer_key_file?.trim();
+  return join(cfg.github.secrets_dir, name ? name : OV_REVIEWER_KEY_SECRET);
+}
+
 /** Fallback endpoint when no `[openviking]` block is configured (a hand-rolled
  * test config); the real one comes from `openVikingBaseUrl(config.openviking)`. */
 export const OV_DEFAULT_BASE_URL = "http://127.0.0.1:1933";
@@ -102,8 +116,19 @@ export interface OvSessionLifecycleOptions {
 const DEFAULT_LIFECYCLE_TIMEOUT_MS = 5_000;
 
 /** Resolve `fallback` if `p` has not settled within `ms`. Never rejects. */
-async function withDeadline<T>(p: Promise<T>, ms: number, fallback: T): Promise<T> {
-  const outcome = await withinBudget(p.catch(() => fallback), ms);
+async function withDeadline<T>(
+  p: Promise<T>,
+  ms: number,
+  fallback: T,
+  onError?: (err: unknown) => void,
+): Promise<T> {
+  const outcome = await withinBudget(
+    p.catch((err: unknown) => {
+      onError?.(err);
+      return fallback;
+    }),
+    ms,
+  );
   return outcome.kind === "done" ? outcome.value : fallback;
 }
 
@@ -134,8 +159,11 @@ export function openVikingSessionLifecycle(
         return false;
       }
       let out: { ok: boolean; status: number; conflict?: boolean; busy?: boolean } = fail;
+      let cause = "";
       try {
-        out = await withDeadline(api.createSession(sessionId), timeoutMs, fail);
+        out = await withDeadline(api.createSession(sessionId), timeoutMs, fail, (err) => {
+          cause = `: ${err instanceof Error ? err.message : String(err)}`;
+        });
       } catch {
         out = fail;
       }
@@ -146,15 +174,21 @@ export function openVikingSessionLifecycle(
         log(`openviking: session ${sessionId} already exists — reusing it`);
         return true;
       }
-      log(`openviking: could not create session ${sessionId} (${out.status || "no answer"}) — the PR runs without a raw tier`);
+      log(`openviking: could not create session ${sessionId} (${out.status || "no answer"}${cause}) — the PR runs without a raw tier`);
       return false;
     },
     async remove(sessionId: string): Promise<boolean> {
       let out: { ok: boolean; status: number } = fail;
+      let cause = "";
       try {
         let pending = deleting.get(sessionId);
         if (!pending) {
-          pending = Promise.resolve().then(() => api.deleteSession(sessionId)).catch(() => fail);
+          pending = Promise.resolve()
+            .then(() => api.deleteSession(sessionId))
+            .catch((err: unknown) => {
+              cause = `: ${err instanceof Error ? err.message : String(err)}`;
+              return fail;
+            });
           deleting.set(sessionId, pending);
           const current = pending;
           void pending.then(() => { if (deleting.get(sessionId) === current) deleting.delete(sessionId); });
@@ -165,7 +199,7 @@ export function openVikingSessionLifecycle(
       }
       // 404 is the desired end state, not a failure: nothing is left to delete.
       if (out.ok || out.status === 404) return true;
-      log(`openviking: could not delete session ${sessionId} (${out.status || "no answer"}) — it will linger on the server`);
+      log(`openviking: could not delete session ${sessionId} (${out.status || "no answer"}${cause}) — it will linger on the server`);
       return false;
     },
     ...(api.listSessions
@@ -343,7 +377,7 @@ export function writeOvcliConf(
   let reason = "";
   if (apiKey === "") {
     reason = "no-key";
-    log(`openviking: no ${OV_REVIEWER_KEY_SECRET} in the secrets mount — sessions start memory-less`);
+    log("openviking: no reviewer key in the secrets mount — sessions start memory-less");
   } else if (apiKey === readServerRootKey(opts.serverConfigPath)) {
     apiKey = "";
     reason = "root-key-refused";

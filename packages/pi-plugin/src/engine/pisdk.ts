@@ -84,7 +84,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { isProtectedWriteTarget } from "../../extensions/bash-guard.js";
 import { registryInventory, textResolver } from "../../extensions/route-registry.js";
-import { GITHUB_TOKEN_ENVS } from "../envstrip.js";
+import { buildBashEnv, type BashEnvOptions } from "./bashenv.js";
 import {
   RouteRefused,
   moveToCredentialed,
@@ -97,6 +97,7 @@ import {
   type SkippedLogin,
 } from "../modelroute.js";
 import { keyOnlyCredentials } from "./auth.js";
+import { DEFAULT_HTTP_IDLE_TIMEOUT_MS } from "../pibuiltins.js";
 import { DEFAULT_TOOLS } from "../pidefaulttools.js";
 import type { AgentsFile } from "./port.js";
 import {
@@ -118,9 +119,7 @@ import { inheritingBashOperations, isolatedBashOperations, type ToolIds } from "
 export const UNDICI_GLOBAL_DISPATCHER = Symbol.for("undici.globalDispatcher.1");
 /** Set on globalThis to the dispatcher PiHost itself installed. */
 const INSTALLED_BY_PIHOST = Symbol.for("qcr.pisdk.dispatcher");
-/** The idle timeout the production routes run pi with (bench/aacr/Dockerfile's
- * project settings). pi's own default is five minutes. */
-export const DEFAULT_HTTP_IDLE_TIMEOUT_MS = 120_000;
+export { DEFAULT_HTTP_IDLE_TIMEOUT_MS };
 
 /** What PiHost found, or did, about the process-global HTTP dispatcher.
  *  - installed: pi's dispatcher, installed by a PiHost of this process.
@@ -269,67 +268,9 @@ export async function ensureHttpDispatcher(o: {
 
 // ---- the model's bash environment ---------------------------------------------
 
-/** Names (or `PREFIX*` patterns) of the spec's env the model's bash receives by
- * default. A route adds its own through `bashEnv.allow`. */
-export const DEFAULT_BASH_ENV_ALLOW: readonly string[] = [
-  "PATH",
-  "HOME",
-  "USER",
-  "LOGNAME",
-  "SHELL",
-  "LANG",
-  "LANGUAGE",
-  "LC_*",
-  "TERM",
-  "TZ",
-  "TMPDIR",
-];
-
-/** The session identity pi itself puts in the bash env (bash.js:137-153); the
- * tool's prompt text promises them, so they pass. */
-const PI_SESSION_ENV = [
-  "PI_SESSION_ID",
-  "PI_SESSION_FILE",
-  "PI_PROVIDER",
-  "PI_MODEL",
-  "PI_REASONING_LEVEL",
-] as const;
-
-export interface BashEnvOptions {
-  /** Extra names (or `PREFIX*` patterns) taken from the spec's env. */
-  allow?: readonly string[];
-  /** Explicit values the route sets for the model's bash (a git config pin, a
-   * relocator): applied after the allowlist, still subject to the token strip. */
-  set?: Readonly<Record<string, string>>;
-}
-
-function allowed(name: string, patterns: readonly string[]): boolean {
-  return patterns.some((p) => (p.endsWith("*") ? name.startsWith(p.slice(0, -1)) : name === p));
-}
-
-/**
- * The environment of one bash call: the spec's env filtered by the allowlist,
- * pi's session identity, the route's explicit values, and never a GitHub token.
- * The process's own env is not a source: a token the host holds cannot leak
- * through here whatever the allowlist says.
- */
-export function buildBashEnv(
-  specEnv: Readonly<Record<string, string | undefined>>,
-  piEnv: Readonly<Record<string, string | undefined>>,
-  options: BashEnvOptions = {},
-): Record<string, string> {
-  const patterns = [...DEFAULT_BASH_ENV_ALLOW, ...(options.allow ?? [])];
-  const env: Record<string, string> = {};
-  for (const [name, value] of Object.entries(specEnv))
-    if (value !== undefined && allowed(name, patterns)) env[name] = value;
-  for (const name of PI_SESSION_ENV) {
-    const value = piEnv[name];
-    if (value !== undefined) env[name] = value;
-  }
-  Object.assign(env, options.set);
-  for (const name of GITHUB_TOKEN_ENVS) delete env[name];
-  return env;
-}
+// The allowlist and the builder live in a leaf (bashenv.ts), which a pi
+// extension can import without reaching this host.
+export { DEFAULT_BASH_ENV_ALLOW, buildBashEnv, type BashEnvOptions } from "./bashenv.js";
 
 // ---- provider auth discovery that does not look in HOME ------------------------
 
@@ -481,9 +422,11 @@ export interface PiHostOptions {
   /** What decides the model of a session whose spec names none. Either a
    * route an earlier step resolved, used as it is (`model`: the pi model it
    * resolved to, for an id this host's own catalog lacks), or the inputs the
-   * host resolves one from over its own inventory. Omitted: no pin, no choice. */
+   * host resolves one from over its own inventory. Omitted: no pin, no choice.
+   * `skipped`, with either, is the logins left out of the store as too short:
+   * a spec that names one of their providers is refused as such, never moved. */
   route?:
-    | { fixed: ModelRoute; model?: Model<Api> }
+    | { fixed: ModelRoute; model?: Model<Api>; skipped?: readonly SkippedLogin[] }
     | Partial<Pick<RouteInput, "pin" | "choice" | "piProvider" | "skipped">>;
   /** Where pi's environment lookups for credentials read. Omitted: process.env. */
   authEnv?: Readonly<Record<string, string | undefined>>;
@@ -508,7 +451,7 @@ export interface PiHostOptions {
   homeDir?: string;
   /** What the file tools may not reach. Omitted: /proc, /run/qcr-in, /qcr-login,
    * the host's agent dir, `homeDir`'s pi dir, the login sources this process's
-   * env names (PI_CODING_AGENT_DIR, QCR_SCAN_AUTH_SRC), the credentials it
+   * env names (PI_CODING_AGENT_DIR, QCR_SCAN_AUTH_SRC, QCR_LOGIN_SOURCE), the credentials it
    * points at (toolfence.ts credentialPaths) and `fenceDirs`.
    * `false` turns the fence off. */
   fence?: ToolFence | false;
@@ -914,7 +857,7 @@ export class PiHost {
       getModel: (provider, id) => this.modelRuntime.getModel(provider, id),
       inventory: () => this.inventory(),
       routeModel: () => this.routeModel(),
-      ...(inputs?.skipped ? { skipped: inputs.skipped } : {}),
+      ...(given?.skipped ? { skipped: given.skipped } : {}),
       ...(inputs?.choice ? { prefer: inputs.choice.provider } : {}),
       moved: (move) => {
         if (

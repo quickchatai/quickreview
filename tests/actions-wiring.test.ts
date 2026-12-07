@@ -22,6 +22,7 @@ import {
   parseLegacyMemory as parseMemory,
 } from "../src/memory/legacy-file.js";
 import type { MemoryOp } from "../src/memory/store.js";
+import type { DigestFetcher } from "../src/tui/digesttab.js";
 import { installMetricsHooks, type MetricsFetcher } from "../src/tui/metricstab.js";
 import { stripAnsi } from "../src/tui/paint.js";
 import { FakeMemory, learningRig, SAMPLE, settle, type Rig } from "./helpers/tui-rig.js";
@@ -82,10 +83,11 @@ interface WiredRig extends Rig {
   driver: ReturnType<typeof buildTuiDriver>;
 }
 
-function makeRig(mem?: FakeMemory): WiredRig {
+function makeRig(mem?: FakeMemory, over: { digestFetcher?: DigestFetcher } = {}): WiredRig {
   const rig = learningRig({
     fetchProposals: () => Promise.resolve({ proposals: [], improvements: [] }),
     ...(mem ? { mem } : {}),
+    ...over,
   });
   rig.app.view.snapshot = snapshot;
   const metrics = new FakeMetrics();
@@ -256,6 +258,25 @@ describe("actions wiring: the watcher on a real App", () => {
     expect(rig.learning.memory.sel).toBe(0);
   });
 
+  it("a companion filter binds the entry it highlights: a reload that reorders keeps p on it", async () => {
+    // MUTATION: leave selKey unset in setTimelineFilter — this fails.
+    const rig = makeRig();
+    rig.app.tab = "memory";
+    memoryScreen(rig);
+    await settle();
+    rig.driver.setMemoryFilter("false-positive");
+    const highlighted = applyMemoryFilter(timelineOrder(parseMemory(SAMPLE)), "false-positive")[0]!;
+    // A newer entry under the same tag lands: ordinal 0 of the filter is now it.
+    rig.mem.md = `<!-- 2026-08-21 10:00:00 [cc] -->\n#false-positive newest of all.\n\n${SAMPLE}`;
+    rig.learning.store.reloadMemory();
+    await settle();
+    memoryKey(rig, "p");
+    await settle();
+    const op = rig.mem.applied[0]! as Extract<MemoryOp, { op: "pin" }>;
+    expect(op.op).toBe("pin");
+    expect(op.expect).toBe(blockHash(highlighted.text));
+  });
+
   it("x x retires the filtered selection too", async () => {
     const rig = makeRig();
     rig.app.tab = "memory";
@@ -299,6 +320,49 @@ describe("actions wiring: the watcher on a real App", () => {
     const [r] = await processTuiActions(dir, rig.driver);
     expect(r!.ok).toBe(false);
     expect(r!.message).toContain("no memory entries on 2026-07-01");
+  });
+
+  // MUTATION: drop the `memLoaded` check in the driver's memoryView
+  // (src/tui/index.ts) — a day asked for before the timeline was read is
+  // answered "no memory entries", a fact from no data, and this fails.
+  it("memory_view never says a day has no entries before the timeline has been read", async () => {
+    const rig = makeRig();
+    const dir = actionDir();
+    drop(dir, "d.json", { verb: "memory_view", params: { day: "2026-08-19" } });
+    const [r] = await processTuiActions(dir, rig.driver);
+    expect(r!.ok).toBe(false);
+    expect(r!.message).toMatch(/memory has not been read yet/);
+    expect(r!.message).not.toMatch(/no memory entries/);
+    // Once it has been read, the same day is a jump.
+    await settle();
+    rig.driver.memoryView({ day: "2026-08-19" });
+    expect(rig.learning.memory.sel).toBe(1);
+  });
+
+  it("memory_view never says a day has no entries from a read that did not see everything", async () => {
+    class DownMemory extends FakeMemory {
+      override read(): ReturnType<FakeMemory["read"]> {
+        return Promise.resolve([]);
+      }
+      health(): MemoryHealth {
+        return {
+          ok: false,
+          namespaces: [
+            { user: "reviewer", ok: false, reason: "cannot reach OpenViking", unreadable: 0 },
+            { user: "companion", ok: true, unreadable: 0 },
+          ],
+          warning: "reviewer memory unreachable",
+        };
+      }
+    }
+    const rig = makeRig(new DownMemory());
+    rig.app.tab = "memory";
+    memoryScreen(rig);
+    await settle();
+    expect(rig.learning.store.memLoaded).toBe(true);
+    expect(() => rig.driver.memoryView({ day: "2026-08-19" })).toThrow(
+      /memory not fully readable.*reviewer memory unreachable/,
+    );
   });
 
   it("metrics window maps 7d→d7 and resets the drill", async () => {
@@ -404,6 +468,50 @@ describe("actions wiring: the watcher on a real App", () => {
     expect(deployState.armedKind).toBeUndefined();
   });
 
+  // MUTATION: drop the `!deployState.run.running` refusal in the driver's
+  // deployTab abort (src/tui/index.ts) — its `x` closes the finished log (and
+  // acknowledges a failed deploy, clearing its ceremony), the result says
+  // done, and this fails.
+  it("deploy_tab abort with only a FINISHED run on screen is refused — x would close the operator's result", async () => {
+    const { deployState, driver } = makeRig();
+    deployState.run = { kind: "deploy", lines: ["✖ deploy failed"], partial: "", running: false };
+    deployState.deployPhase = "deploy-failed";
+    const dir = actionDir();
+    drop(dir, "a.json", { verb: "deploy_tab", params: { action: "abort" } });
+    const [r] = await processTuiActions(dir, driver);
+    expect(r!.ok).toBe(false);
+    expect(r!.message).toContain("no run in flight");
+    expect(deployState.run).toBeDefined();
+    expect(deployState.deployPhase).toBe("deploy-failed");
+  });
+
+  // MUTATION: drop `confirmQuit` / `help` from App.isBusy (src/tui/app.ts) —
+  // the synthesized `x` lands in the operator's modal (cancels the quit
+  // prompt, closes the key map), the run keeps going, the result says done,
+  // and this fails.
+  it("deploy_tab abort while the operator has a modal open is refused — never a keystroke into it", async () => {
+    for (const modal of ["confirmQuit", "help"] as const) {
+      const { app, deployState, driver } = makeRig();
+      let killed = 0;
+      app.hooks.powerRun = () => ({ kill: () => (killed += 1) });
+      deployState.loaded = true;
+      deployState.containerStatus = "Up 2 hours";
+      app.tab = "deploy";
+      app.pressKey("S");
+      app.pressKey("S"); // a stop run in flight
+      expect(deployState.run?.running).toBe(true);
+      app.view[modal] = true;
+      const dir = actionDir();
+      drop(dir, "a.json", { verb: "deploy_tab", params: { action: "abort" } });
+      const [r] = await processTuiActions(dir, driver);
+      expect(r!.ok, modal).toBe(false);
+      expect(r!.message).toMatch(/action refused/);
+      expect(app.view[modal], `${modal} was dismissed by a synthesized key`).toBe(true);
+      expect(killed).toBe(0);
+      expect(deployState.run?.running).toBe(true);
+    }
+  });
+
   it("digest_day pages the digest tab to the requested day in BOTH directions (ascending file order)", async () => {
     const rig = makeRig();
     rig.app.tab = "digest";
@@ -420,6 +528,38 @@ describe("actions wiring: the watcher on a real App", () => {
     expect(rig.learning.store.digest.content).toContain("2026-08-20");
   });
 
+  // MUTATION: page with the tab's `[` once per day crossed again in the
+  // driver's digestDay (src/tui/index.ts) — a jump across four days reads four
+  // digests over ssh, and this fails.
+  it("digest_day jumps straight to the day: one content read, not one per day crossed", async () => {
+    const files = [
+      "2026-08-15.md",
+      "2026-08-16.md",
+      "2026-08-17.md",
+      "2026-08-18.md",
+      "2026-08-19.md",
+    ];
+    const reads: string[] = [];
+    const digestFetcher: DigestFetcher = {
+      list: () => Promise.resolve(files),
+      read: (f) => (reads.push(f), Promise.resolve(`# digest ${f}`)),
+    };
+    const rig = makeRig(undefined, { digestFetcher });
+    rig.app.tab = "digest";
+    rig.app.hooks.tabs.digest!.screen(rig.app, 110, 30);
+    await settle(); // listed; the newest day read
+    expect(reads).toEqual(["2026-08-19.md"]);
+    rig.driver.digestDay("2026-08-15");
+    await settle();
+    expect(rig.learning.store.digest.back).toBe(4);
+    expect(reads).toEqual(["2026-08-19.md", "2026-08-15.md"]);
+    expect(rig.learning.store.digest.content).toContain("2026-08-15");
+    rig.driver.digestDay("2026-08-18"); // and newer again, the same way
+    await settle();
+    expect(reads).toEqual(["2026-08-19.md", "2026-08-15.md", "2026-08-18.md"]);
+    expect(rig.learning.store.digest.content).toContain("2026-08-18");
+  });
+
   it("digest_day for an unknown day — or before the listing has happened — is a FAILED result", async () => {
     const rig = makeRig();
     const dir = actionDir();
@@ -429,6 +569,28 @@ describe("actions wiring: the watcher on a real App", () => {
     expect(r!.message).toContain("no digest for 2026-07-01");
     expect(rig.learning.store.digest.back).toBe(0);
   });
+
+  // The help overlay and the quit prompt each own the NEXT keystroke: the
+  // abort's `x` would only dismiss one, and the result would read as done.
+  // MUTATION: drop help and confirmQuit from App.isBusy — both red.
+  it.each([
+    ["the help overlay", (app: Rig["app"]) => void (app.view.help = true)],
+    ["the quit prompt", (app: Rig["app"]) => void (app.view.confirmQuit = true)],
+  ])(
+    "deploy_tab abort while %s is up is a FAILED result, and the run is untouched",
+    async (_what, open) => {
+      const { app, deployState, driver } = makeRig();
+      deployState.run = { kind: "deploy", lines: ["done"], partial: "", running: false };
+      open(app);
+      const dir = actionDir();
+      drop(dir, "x.json", { verb: "deploy_tab", params: { action: "abort" } });
+      const [r] = await processTuiActions(dir, driver);
+      expect(r!.ok).toBe(false);
+      expect(r!.message).toContain("action refused");
+      expect(deployState.run).toBeDefined(); // the finished log was not closed
+      expect(app.view.help || app.view.confirmQuit).toBe(true); // nor the modal answered
+    },
+  );
 
   it("actions are REFUSED while an operator input box is open — the draft is untouched", async () => {
     const { app, driver } = makeRig();

@@ -27,6 +27,7 @@ import {
   type SimpleStreamOptions,
   type TranscriptContext,
 } from "@earendil-works/pi-ai";
+import { completeSimple } from "@earendil-works/pi-ai/compat";
 import { getBuiltinModels, getBuiltinProviders } from "@earendil-works/pi-ai/providers/all";
 import type { AgentSession, ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import { createBashGuard } from "@quickchatai/pi-quickreview/extensions/bash-guard.js";
@@ -267,6 +268,49 @@ describe("leafCache (the extension)", () => {
     ) as Record<string, unknown>;
     expect(warm["instructions"]).toBe(lens["instructions"]);
     expect((warm["input"] as unknown[])[0]).toEqual((lens["input"] as unknown[])[0]);
+  });
+
+  // pi 1.6 on sends the system prompt as the input item after the tool
+  // declarations, with no `instructions`: the body comes out of that item,
+  // which stays where pi put it, ahead of the pack.
+  // MUTATION: in packFirstPayload read the system prompt off `instructions`
+  // only - both payloads come back undefined and this fails.
+  // MUTATION: put the pack ahead of the prompt item (split at `lead`) - the
+  // warm-up and the lens part at input1 and this fails.
+  it("pi 1.6's shape: the system prompt as the developer item after the tool declarations", () => {
+    const tools = { type: "additional_tools", role: "developer", tools: [{ name: "read" }] };
+    const task = (text: string) => ({ role: "user", content: [{ type: "input_text", text }] });
+    const prompt = (content: string) => ({ role: "developer", content });
+    const warm = packFirstPayload(
+      { input: [tools, prompt("base prompt"), task(WARMUP_REPLY_TASK)] },
+      "",
+      PACK,
+    ) as Record<string, unknown>;
+    const lens = packFirstPayload(
+      {
+        input: [tools, prompt("base prompt\n\n<addendum>\nBODY\n</addendum>"), task("Task: x")],
+      },
+      "BODY",
+      PACK,
+    ) as Record<string, unknown>;
+    expect(warm).toBeDefined();
+    expect(lens).toBeDefined();
+    expect(lens["instructions"]).toBeUndefined();
+    const w = warm["input"] as unknown[];
+    const l = lens["input"] as Array<Record<string, unknown>>;
+    expect(l[1]).toEqual(prompt("base prompt"));
+    // Tools, prompt and pack are one prefix; then the closing message, the
+    // body as a developer message, the task.
+    expect(l.slice(0, 3)).toEqual(w.slice(0, 3));
+    expect(l.map((m) => m["role"])).toEqual([
+      "developer",
+      "developer",
+      "user",
+      "user",
+      "developer",
+      "user",
+    ]);
+    expect(l[4]).toEqual({ role: "developer", content: [{ type: "input_text", text: "BODY" }] });
   });
 });
 
@@ -753,6 +797,25 @@ describe("[cache groups] the warm-up", () => {
     expect(lines.find((l) => l.kind === "warmup")).toMatchObject({ exitCode: 0 });
   });
 
+  // The warm-up is a paid request no lens result reports; the host that holds
+  // the round to a dollar cap hears its ledger line.
+  // MUTATION: drop the `config.onWarmup?.(line)` call in record (runlens.ts) -
+  // nothing is heard and this fails.
+  it("tells the host its ledger line, once, so the round's cap can count it", async () => {
+    const seen: Seen[] = [];
+    respondWith(3, codexLike(seen, new FakeTransport()));
+    const heard: Array<{ kind: string; id: string }> = [];
+    const runner = createLensRunner(
+      config({
+        cache: { size: 2, staggerMs: 0, pack: PACK, warmupWaitMs: 5_000 },
+        onWarmup: (line) => heard.push({ kind: line.kind, id: line.id }),
+      }),
+    );
+    await Promise.all(["pass-a", "pass-b"].map((agent) => runner.run({ agent, task: agent })));
+    expect(heard.map((h) => h.kind)).toEqual(["warmup"]);
+    expect(ledger().find((l) => l.kind === "warmup")!.id).toBe(heard[0]!.id);
+  });
+
   it("a later group of the same model warms again; passes of one group never start a second warm-up", async () => {
     const seen: Seen[] = [];
     respondWith(5, codexLike(seen, new FakeTransport()));
@@ -1128,8 +1191,8 @@ describe("[pack-first family] the pack is for its API family only", () => {
   // of its own - the routed family group gets no warm-up and this fails.
   it.each([
     ["an API of the family: packed", "openai-codex-responses", 1],
-    // A Responses API whose request has no `instructions`: the rewrite would
-    // do nothing there, so the group is not packed and waits for no warm-up.
+    // A Responses API outside the family: no review on it was measured with
+    // the pack, so the group is not packed and waits for no warm-up.
     ["a Responses API outside the family: not packed", "azure-openai-responses", 0],
     ["another API: not packed", "anthropic-messages", 0],
   ] as const)(
@@ -1187,18 +1250,38 @@ describe("[pack-first family] the pack is for its API family only", () => {
     for (const api of PACK_FIRST_APIS) expect(spoken.has(api), api).toBe(true);
   });
 
-  // The rewrite reads the system prompt off `instructions`, so an API whose
-  // request pi builds without that field would be packed in name only: a
-  // warm-up, a wait and a request sent unchanged.
-  // MUTATION: add "openai-responses" to PACK_FIRST_FAMILY in leaf-cache.ts
-  // (and to MEASURED.apis, to pass the fence below) - this fails.
-  it("pi builds every API of the family with the system prompt in `instructions`", () => {
+  // An API whose request the rewrite cannot read would be packed in name
+  // only: a warm-up, a wait and a request sent unchanged. Read off the request
+  // pi builds, never off pi's source text: from pi 1.6 a comment there names
+  // `instructions` while the request no longer carries it.
+  // MUTATION: in packFirstPayload (leaf-cache.ts) read the system prompt off
+  // `instructions` only - pi 1.7.0's codex request has none and this fails.
+  it("pi builds every API of the family in a shape the rewrite reads", async () => {
+    // A login token of the shape the API reads its account from: made here, never a real one.
+    const account = { "https://api.openai.com/auth": { chatgpt_account_id: "lens-cache" } };
+    const token = ["h", Buffer.from(JSON.stringify(account)).toString("base64"), "s"].join(".");
     for (const api of PACK_FIRST_APIS) {
-      const built = readFileSync(
-        join(process.cwd(), "node_modules/@earendil-works/pi-ai/dist/api", `${api}.js`),
-        "utf8",
+      const model = getBuiltinProviders()
+        .flatMap((p) => getBuiltinModels(p as Parameters<typeof getBuiltinModels>[0]))
+        .find((m) => m.api === api)!;
+      let payload: unknown;
+      await completeSimple(
+        model,
+        {
+          systemPrompt: "base prompt\n\n<addendum>\nBODY\n</addendum>",
+          messages: [{ role: "user", content: "Task: x", timestamp: 0 }],
+        },
+        {
+          apiKey: token,
+          sessionId: "group",
+          onPayload: (p) => {
+            payload = p;
+            throw new Error("kept, never sent");
+          },
+        },
       );
-      expect(/\binstructions\s*:/.test(built), api).toBe(true);
+      expect(payload, api).toBeDefined();
+      expect(packFirstPayload(payload, "BODY", PACK), api).toBeDefined();
     }
   });
 

@@ -17,9 +17,14 @@
 // override the wizard would have to smuggle past the script.
 //
 // The step also pins the operator TUI to this machine: `[tui] target = "ssh"`
-// (the shipped default, asserted rather than assumed) and `[tui] ssh_host` =
-// the recorded alias. The TUI's native ssh mode is what this topology uses;
-// its local mode (`target = "local"`) belongs to the this-computer route.
+// (the shipped default, asserted rather than assumed), `[tui] ssh_host` = the
+// recorded alias, and `[tui] container` / `memory_container` = the names the
+// deploy gives the server's containers (never the compose route's). The TUI's
+// native ssh mode is what this topology uses; its local mode
+// (`target = "local"`) belongs to the this-computer route. And it points the
+// daemon at the memory sidecar the deploy runs (`[openviking] endpoint =
+// "remote"`, `host` = the sidecar's name), which deploy.sh requires of every
+// release.
 import { existsSync } from "node:fs";
 import { effectiveInventoryPath } from "./deploysh.js";
 import { join } from "node:path";
@@ -33,6 +38,7 @@ import type {
 import {
   configPath,
   ingressOptionOf,
+  parseWebhookPort,
   readConfigText,
   readTextOrNull,
   rootOf,
@@ -150,15 +156,19 @@ export function parseInventoryHost(text: string): string {
 }
 
 /**
- * Whether the inventory deploy.sh will run against targets the recorded alias.
- * Every deploy consults this BEFORE mutating: the wizard checks and verifies
- * the recorded alias over ssh, so an inventory still naming another host would
- * ship to a machine the wizard never looked at. `null` when it does.
+ * Whether the hosts deploy.sh will act on are the recorded alias: the
+ * inventory's first host (what `provision` runs against) and the release's
+ * ssh target, which is `$QC_VM_HOST` when the inherited environment sets it
+ * and the inventory's first host otherwise. Every deploy consults this BEFORE
+ * mutating: the wizard checks and verifies the recorded alias over ssh, so a
+ * deploy that targets another host would ship to a machine the wizard never
+ * looked at. `null` when both are the alias.
  */
 export function inventoryTargetMismatch(
   root: string,
   alias: string,
   path = inventoryPath(root),
+  env: NodeJS.ProcessEnv = process.env,
 ): string | null {
   const existing = readTextOrNull(path);
   if (existing === null) {
@@ -168,10 +178,51 @@ export function inventoryTargetMismatch(
     );
   }
   const host = parseInventoryHost(existing);
-  return host === alias
+  if (host !== alias)
+    return (
+      `${path} targets "${host || "(nothing)"}", not the recorded alias "${alias}" — Fix: run the ` +
+      `${VM_INVENTORY_STEP_ID} step, or edit the file if the inventory is right and the alias is wrong`
+    );
+  // deploy.sh reads `${QC_VM_HOST:-<first host>}`: an empty value is unset.
+  const vmHost = env.QC_VM_HOST ?? "";
+  return vmHost === "" || vmHost === alias
     ? null
-    : `${path} targets "${host || "(nothing)"}", not the recorded alias "${alias}" — Fix: run the ` +
-        `${VM_INVENTORY_STEP_ID} step, or edit the file if the inventory is right and the alias is wrong`;
+    : `QC_VM_HOST is "${vmHost}" in this environment, and scripts/deploy.sh releases to it, not to the recorded ` +
+        `alias "${alias}" the wizard checks — Fix: unset QC_VM_HOST (or set it to "${alias}") where the wizard runs`;
+}
+
+/** The tracked group_vars/all.yml values for the names and the port a deploy
+ * gives the VM's containers, used when the inventory sets no host var for
+ * them (a test holds them equal to the file). */
+export const GROUP_VARS_IMAGE_NAME = "quickreview-sandbox";
+export const GROUP_VARS_MEMORY_CONTAINER = "quickreview-memory";
+export const GROUP_VARS_WEBHOOK_PORT = 8787;
+
+/** What scripts/deploy.sh resolves for the server it deploys. */
+export interface VmDeployNames {
+  /** The daemon's container (`image_name`). */
+  daemonContainer: string;
+  /** The memory sidecar's container, also its host name on the memory
+   * network (`memory_container_name`). */
+  memoryContainer: string;
+  /** The loopback port the run spec publishes the daemon on (`webhook_port`). */
+  webhookPort: number;
+}
+
+/** deploy.sh's `effective_var` for the three: the inventory's host var on
+ * its first host line, else the tracked group_vars value. */
+export function vmDeployNamesOf(inventoryText: string): VmDeployNames {
+  const vars = parseInventoryHostVars(inventoryText);
+  return {
+    daemonContainer: vars.image_name || GROUP_VARS_IMAGE_NAME,
+    memoryContainer: vars.memory_container_name || GROUP_VARS_MEMORY_CONTAINER,
+    webhookPort: parseWebhookPort(vars.webhook_port, GROUP_VARS_WEBHOOK_PORT),
+  };
+}
+
+/** The same, read from the inventory deploy.sh uses. */
+export function vmDeployNames(root: string): VmDeployNames {
+  return vmDeployNamesOf(readTextOrNull(effectiveInventoryPath(root)) ?? "");
 }
 
 /** Host vars on that first host line, as written above. */
@@ -225,65 +276,109 @@ export function ingressNoteFor(ingressId: string | null, webhookPort: number): s
   }
 }
 
-function webhookPortOf(adapters: OnboardAdapters): number {
-  const text = readConfigText(adapters);
-  const raw = (text ? readTomlKey(text, "server", "port") : null)?.trim() ?? "";
-  return /^[0-9]{1,5}$/.test(raw) ? Number(raw) : 8787;
+/** One config.toml string key this topology needs, and its value. */
+interface WantedKey {
+  section: string;
+  key: string;
+  want: string;
 }
 
-/** Assert (and, on run, correct) the two `[tui]` keys this topology needs. */
-function tuiChecks(adapters: OnboardAdapters, alias: string, write: boolean): CheckResult[] {
+/** The two groups of config.toml keys the VM route asserts, each one check. */
+export type VmConfigGroup = "tui" | "memory";
+const VM_CONFIG_GROUPS: readonly VmConfigGroup[] = ["tui", "memory"];
+const CHECK_NAME: Record<VmConfigGroup, string> = { tui: "tui", memory: "memory-endpoint" };
+
+/** The `[tui]` keys that point the board at the server's containers, and the
+ * `[openviking]` keys deploy.sh's preflight holds to the memory sidecar it
+ * deploys (`endpoint = "remote"`, `host` = the sidecar's name): the shipped
+ * config and a compose bring-up's both name other values, and a release
+ * refuses them. */
+function wantedConfig(alias: string, names: VmDeployNames): Record<VmConfigGroup, WantedKey[]> {
+  return {
+    tui: [
+      { section: "tui", key: "target", want: "ssh" },
+      { section: "tui", key: "ssh_host", want: alias },
+      { section: "tui", key: "container", want: names.daemonContainer },
+      { section: "tui", key: "memory_container", want: names.memoryContainer },
+    ],
+    memory: [
+      { section: "openviking", key: "endpoint", want: "remote" },
+      { section: "openviking", key: "host", want: names.memoryContainer },
+    ],
+  };
+}
+
+const keysText = (keys: readonly WantedKey[], read: (k: WantedKey) => string): string =>
+  keys.map((k) => `${k.key} = "${read(k)}"`).join(", ");
+
+/**
+ * Assert (and, on write, correct) the `[tui]` and `[openviking]` keys this
+ * topology needs: the TUI's ssh route to the server's own containers, and the
+ * memory endpoint a release ships. One check per group in `groups`. This step
+ * asserts both; the deploy corrects the memory group alone before its plan,
+ * because deploy.sh refuses a release without it and an inventory written by
+ * hand never ran this step.
+ */
+export function vmConfigChecks(
+  adapters: OnboardAdapters,
+  alias: string,
+  names: VmDeployNames,
+  write: boolean,
+  groups: readonly VmConfigGroup[] = VM_CONFIG_GROUPS,
+): CheckResult[] {
   const text = readConfigText(adapters);
   if (text === null) {
     return [
       {
-        name: "tui",
+        name: CHECK_NAME[groups[0] ?? "tui"],
         ok: false,
         detail:
-          "config.toml does not exist yet — Fix: run the config_fill step; this step then points its [tui] block at the server",
+          "config.toml does not exist yet — Fix: run the config_fill step; the VM route then points it at the server",
       },
     ];
   }
-  const target = (readTomlKey(text, "tui", "target") ?? "").trim();
-  const host = (readTomlKey(text, "tui", "ssh_host") ?? "").trim();
-  if (target === "ssh" && host === alias) {
-    return [
-      {
-        name: "tui",
-        ok: true,
-        detail: `[tui] target = "ssh", ssh_host = "${alias}" — your board reads the daemon over ssh, which is this topology's native mode`,
-      },
-    ];
-  }
+  const read = (k: WantedKey): string => (readTomlKey(text, k.section, k.key) ?? "").trim();
+  const wanted = wantedConfig(alias, names);
+  const okDetail: Record<VmConfigGroup, string> = {
+    tui:
+      `[tui] ${keysText(wanted.tui, (k) => k.want)} — your board reads the daemon over ssh, which is this ` +
+      "topology's native mode, in the containers the deploy creates",
+    memory:
+      `[openviking] ${keysText(wanted.memory, (k) => k.want)} — the daemon uses the memory sidecar the deploy ` +
+      "runs, which is what scripts/deploy.sh requires of a release",
+  };
+  const badDetail: Record<VmConfigGroup, (bad: readonly WantedKey[]) => string> = {
+    tui: (bad) =>
+      `[tui] ${keysText(bad, read)} does not point at the server's containers on ${alias} ` +
+      `(it wants ${keysText(bad, (k) => k.want)}) — Fix: run the ${VM_INVENTORY_STEP_ID} step, which corrects them`,
+    memory: (bad) =>
+      `[openviking] ${keysText(bad, read)}, but a release on this route needs ` +
+      `${keysText(bad, (k) => k.want)} (scripts/deploy.sh refuses the drift) — Fix: run the ` +
+      `${VM_INVENTORY_STEP_ID} step, which corrects them`,
+  };
+  const bad = new Map(groups.map((g) => [g, wanted[g].filter((k) => read(k) !== k.want)]));
   if (!write) {
-    return [
-      {
-        name: "tui",
-        ok: false,
-        detail:
-          `[tui] target = "${target}" / ssh_host = "${host}" does not point at ${alias} — Fix: run the ${VM_INVENTORY_STEP_ID} ` +
-          "step, which corrects both",
-      },
-    ];
+    return groups.map((g) => {
+      const wrong = bad.get(g)!;
+      return wrong.length === 0
+        ? { name: CHECK_NAME[g], ok: true, detail: okDetail[g] }
+        : { name: CHECK_NAME[g], ok: false, detail: badDetail[g](wrong) };
+    });
   }
-  // Rule 1, structurally: the only file in the wizard that may write `dry_run`
-  // is golive.ts, on an explicit confirmation after a proven round. Every
-  // other config edit — this one included — is asserted clean first.
-  const edits: TomlEdit[] = [
-    { section: "tui", key: "target", value: tomlString("ssh") },
-    { section: "tui", key: "ssh_host", value: tomlString(alias) },
-  ];
-  assertNoDryRunEdit(edits);
-  writeAtomic(configPath(adapters), patchToml(text, edits));
-  return [
-    {
-      name: "tui",
-      ok: true,
-      detail:
-        `[tui] target = "ssh" and ssh_host = "${alias}" — the operator TUI stays on its native ssh mode for this topology ` +
-        "(the local runner belongs to the this-computer route)",
-    },
-  ];
+  const fix = groups.flatMap((g) => bad.get(g)!);
+  if (fix.length > 0) {
+    // Rule 1, structurally: the only file in the wizard that may write `dry_run`
+    // is golive.ts, on an explicit confirmation after a proven round. Every
+    // other config edit — this one included — is asserted clean first.
+    const edits: TomlEdit[] = fix.map((k) => ({
+      section: k.section,
+      key: k.key,
+      value: tomlString(k.want),
+    }));
+    assertNoDryRunEdit(edits);
+    writeAtomic(configPath(adapters), patchToml(text, edits));
+  }
+  return groups.map((g) => ({ name: CHECK_NAME[g], ok: true, detail: okDetail[g] }));
 }
 
 export interface VmInventoryOptions {
@@ -296,14 +391,18 @@ export function vmInventoryStep(opts: VmInventoryOptions = {}): OnboardingStep {
 
   function facts(ctx: StepContext): InventoryFacts {
     const configText = readConfigText(ctx.adapters) ?? "";
+    const host = sshAliasOf(ctx.choices);
     const typedUser =
       typeof ctx.input.ansible_user === "string" ? ctx.input.ansible_user.trim() : "";
     const recordedUser =
       typeof ctx.choices[SSH_USER_CHOICE_KEY] === "string"
         ? ctx.choices[SSH_USER_CHOICE_KEY].trim()
         : "";
+    // The last run's user and interpreter belong to the host it wrote: kept
+    // for that host, never carried to a new alias.
+    const prior = ctx.data.host === host ? ctx.data : {};
     return {
-      host: sshAliasOf(ctx.choices),
+      host,
       // The ssh config's own answer is the right default: it is what plain
       // `ssh <alias>` uses, so ansible and the operator agree by construction.
       ansibleUser:
@@ -311,14 +410,14 @@ export function vmInventoryStep(opts: VmInventoryOptions = {}): OnboardingStep {
           ? typedUser !== ""
             ? typedUser
             : recordedUser
-          : typeof ctx.data.ansible_user === "string"
-            ? ctx.data.ansible_user
+          : typeof prior.ansible_user === "string"
+            ? prior.ansible_user
             : recordedUser,
       pythonInterpreter:
         typeof ctx.input.python === "string" && ctx.input.python.trim() !== ""
           ? ctx.input.python.trim()
-          : typeof ctx.data.python === "string"
-            ? ctx.data.python
+          : typeof prior.python === "string"
+            ? prior.python
             : pythonInterpreter,
       cloudflaredEnabled: cloudflaredEnabledFor(ingressOptionOf(ctx.choices)?.id ?? null),
       embedder: declaredEmbedderOf(configText),
@@ -359,6 +458,9 @@ export function vmInventoryStep(opts: VmInventoryOptions = {}): OnboardingStep {
     const rendered = renderInventory(f);
     const checks: CheckResult[] = [];
     const ingressId = ingressOptionOf(ctx.choices)?.id ?? null;
+    // What the deploy names and publishes on the server: from the inventory
+    // this run writes, or the one verify finds.
+    const names = vmDeployNamesOf(write ? rendered : (readTextOrNull(path) ?? ""));
 
     if (write) {
       writeAtomic(path, rendered);
@@ -389,15 +491,15 @@ export function vmInventoryStep(opts: VmInventoryOptions = {}): OnboardingStep {
         ? {
             name: "ingress",
             ok: true,
-            detail: ingressNoteFor(ingressId, webhookPortOf(ctx.adapters)),
+            detail: ingressNoteFor(ingressId, names.webhookPort),
           }
-        : ingressVerifyCheck(readTextOrNull(path) ?? "", ingressId, webhookPortOf(ctx.adapters)),
+        : ingressVerifyCheck(readTextOrNull(path) ?? "", ingressId, names.webhookPort),
     );
     if (!write) {
       const embedder = embedderVerifyCheck(readTextOrNull(path) ?? "", f);
       if (embedder) checks.push(embedder);
     }
-    checks.push(...tuiChecks(ctx.adapters, alias, write));
+    checks.push(...vmConfigChecks(ctx.adapters, alias, names, write));
     return {
       ok: checks.every((c) => c.ok),
       checks,
@@ -418,7 +520,8 @@ export function vmInventoryStep(opts: VmInventoryOptions = {}): OnboardingStep {
       "Writes deploy/ansible/inventory.ini — the file the deploy reads — from what they have already told you: the ssh alias, " +
       "the login user their ssh config resolves, and whether the playbook should install the Cloudflare tunnel service (yes " +
       "for the named tunnel, no for every other ingress shape, in which case they front the daemon's port themselves). It also " +
-      "points the operator TUI at that machine. Nothing is asked twice here; call it with no arguments unless they want a " +
+      "points the operator TUI at that machine's containers and the daemon at the memory sidecar the deploy runs. Nothing " +
+      "is asked twice here; call it with no arguments unless they want a " +
       "different login user or a non-standard python path on the server.",
     order: 68,
     enabled: (choices) => topologyOf(choices) === "vm",

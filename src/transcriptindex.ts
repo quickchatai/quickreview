@@ -7,8 +7,9 @@
 // file at every session rebirth, so reading it synchronously stalls the
 // daemon's event loop for seconds.
 //
-// This index reads each byte of a transcript AT MOST ONCE per daemon lifetime
-// (beyond the ≤ 1 KiB head and tail probes below), and never in one
+// This index reads each byte of a transcript once while its entry stays cached
+// (beyond the ≤ 1 KiB head and tail probes below; an evicted, shrunk or
+// replaced file is read again from 0), and never in one
 // synchronous span:
 //
 //   - Reads are async, in chunks of TRANSCRIPT_CHUNK_BYTES. A chunk's complete
@@ -109,7 +110,6 @@ export interface TranscriptStat {
   dev: number;
   ino: number;
   isFile(): boolean;
-  isDirectory(): boolean;
 }
 
 export interface TranscriptHandle {
@@ -659,7 +659,9 @@ export class TranscriptIndex {
     } catch (error) {
       throw new PartialTranscriptRead({ records, n: records.length, pending: [] }, error);
     } finally {
-      await fh.close();
+      // A read-only handle: a failed close loses nothing, and must not
+      // replace the parsed result or the partial read's evidence.
+      await fh.close().catch(() => undefined);
     }
   }
 }

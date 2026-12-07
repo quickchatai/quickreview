@@ -16,7 +16,7 @@
 //
 // An abort the worker never acks is not trusted: the supervisor ends the group
 // after a grace period (src/workersupervisor.ts).
-import { IpcError } from "./protocol.js";
+import { IpcError, isRecord } from "./protocol.js";
 
 export const CONTROL_KINDS = ["steer", "follow_up", "abort"] as const;
 export type ControlKind = (typeof CONTROL_KINDS)[number];
@@ -47,10 +47,6 @@ export interface ControlAck {
 
 export const isControlKind = (x: unknown): x is ControlKind =>
   typeof x === "string" && (CONTROL_KINDS as readonly string[]).includes(x);
-
-function isRecord(x: unknown): x is Record<string, unknown> {
-  return typeof x === "object" && x !== null && !Array.isArray(x);
-}
 
 /** The text of a steer or follow-up: non-empty after trimming, within the bound. */
 export function controlText(text: unknown): string {

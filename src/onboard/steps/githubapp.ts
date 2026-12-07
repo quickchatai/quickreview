@@ -42,14 +42,17 @@
 // adapters, and the loopback listener + sleep + token source through the
 // step's own options — so the tests fake the whole flow and never bind a port
 // or touch the network.
-import { createPrivateKey, randomBytes } from "node:crypto";
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createPrivateKey, randomBytes, timingSafeEqual } from "node:crypto";
+import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { isAbsolute, join } from "node:path";
 import type { Socket } from "node:net";
 import { mintAppJwt } from "@quickchatai/pi-quickreview/src/githubAuth.js";
+import { sandboxRoot as appRoot } from "../../config.js";
 import { CHOICE_KEYS, REPO_SLUG_RE, botLoginFor, userAuthRecorded } from "../choices.js";
-import { CONFIG_FILL_STEP_ID } from "./configfill.js";
+import { CONFIG_FILL_STEP_ID, LABEL_CONFIG_KEYS } from "./configfill.js";
+import { APP_SECRET_FILES } from "../../secretfiles.js";
+import { DEFAULT_CHECKLIST_LABELS } from "../../checklist.js";
 import { readTomlKey, secretsDirFor } from "./ingress.js";
 import {
   sandboxRoot,
@@ -92,18 +95,10 @@ export const INSTALLATION_ID_CHOICE_KEY = CHOICE_KEYS.installationId;
 export const APP_HTML_URL_CHOICE_KEY = CHOICE_KEYS.appHtmlUrl;
 
 /** Secrets-dir file names — the SAME three deploy/collect-secrets.sh writes. */
-export const SECRET_FILES = {
-  appId: "app_id",
-  pem: "app.pem",
-  webhookSecret: "webhook_secret",
-} as const;
+export const SECRET_FILES = APP_SECRET_FILES;
 
 /** config.example.toml's label defaults; a recorded choice overrides them. */
-export const DEFAULT_LABELS = {
-  trigger: "AI review requested",
-  in_progress: "AI review in progress",
-  reviewed: "Automatic Review",
-} as const;
+export const DEFAULT_LABELS = DEFAULT_CHECKLIST_LABELS;
 
 const LABEL_META: Array<{ key: keyof typeof DEFAULT_LABELS; color: string; description: string }> =
   [
@@ -171,6 +166,19 @@ export function loadManifest(
     throw new Error(`${path} is not a GitHub App manifest`);
   }
   return parsed;
+}
+
+/** Why a GitHub App cannot be created from the app at `root` (default: this
+ * app's own package root), or null when it can. The manifest flow posts the
+ * pinned manifest, so a tree without it — the release image ships none —
+ * cannot create an App. */
+export function appCreationProblem(root: string = appRoot()): string | null {
+  try {
+    loadManifest(root);
+    return null;
+  } catch (err) {
+    return `this install cannot create a GitHub App: the App is created from its manifest, and ${String(err instanceof Error ? err.message : err)}`;
+  }
 }
 
 /** A uniqueness suffix on the artifact's name; GitHub App names are global. */
@@ -250,6 +258,10 @@ export interface CredentialState {
   webhookSecret: string | null;
   /** One line per missing/malformed file — rendered straight into checks. */
   problems: string[];
+  /** One line per file that is there but could not be read (permissions,
+   * a directory in its place): the set cannot be inspected, which is not
+   * the same as no set. */
+  unreadable: string[];
   complete: boolean;
 }
 
@@ -274,25 +286,33 @@ export function validateCredentialValues(v: {
 }
 
 export function readCredentials(secretsDir: string): CredentialState {
+  const unreadable: string[] = [];
+  const unreadableNames = new Set<string>();
   const read = (name: string): string | null => {
     const path = join(secretsDir, name);
     try {
       const body = readFileSync(path, "utf8");
       return body.trim() ? body : null;
-    } catch {
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT") {
+        unreadableNames.add(name);
+        unreadable.push(`${name} in ${secretsDir} could not be read (${code ?? String(err)})`);
+      }
       return null;
     }
   };
   const appId = read(SECRET_FILES.appId);
   const pem = read(SECRET_FILES.pem);
   const webhookSecret = read(SECRET_FILES.webhookSecret);
-  const problems: string[] = [];
+  const problems: string[] = [...unreadable];
   for (const [name, value] of [
     [SECRET_FILES.appId, appId],
     [SECRET_FILES.pem, pem],
     [SECRET_FILES.webhookSecret, webhookSecret],
   ] as const) {
-    if (value === null) problems.push(`${name} missing from ${secretsDir}`);
+    if (value === null && !unreadableNames.has(name))
+      problems.push(`${name} missing from ${secretsDir}`);
   }
   if (appId !== null && pem !== null && webhookSecret !== null) {
     problems.push(...validateCredentialValues({ appId, pem, webhookSecret }));
@@ -302,6 +322,7 @@ export function readCredentials(secretsDir: string): CredentialState {
     pem,
     webhookSecret: webhookSecret?.trim() ?? null,
     problems,
+    unreadable,
     complete: problems.length === 0,
   };
 }
@@ -315,16 +336,29 @@ export function writeCredentials(
 ): string[] {
   const problems = validateCredentialValues(v);
   if (problems.length > 0) return problems;
-  mkdirSync(secretsDir, { recursive: true, mode: 0o700 });
-  chmodSync(secretsDir, 0o700);
-  const put = (name: string, body: string): void => {
-    const path = join(secretsDir, name);
-    writeFileSync(path, body, { mode: 0o600 });
-    chmodSync(path, 0o600); // an existing file keeps its old mode otherwise
-  };
-  put(SECRET_FILES.appId, `${v.appId.trim()}\n`);
-  put(SECRET_FILES.pem, v.pem.endsWith("\n") ? v.pem : `${v.pem}\n`);
-  put(SECRET_FILES.webhookSecret, v.webhookSecret.trim());
+  // Stage every file beside its target first, then rename them into place: a
+  // write that fails halfway leaves the old set untouched and says so, instead
+  // of a half-landed credential set.
+  const files: Array<[string, string]> = [
+    [SECRET_FILES.appId, `${v.appId.trim()}\n`],
+    [SECRET_FILES.pem, v.pem.endsWith("\n") ? v.pem : `${v.pem}\n`],
+    [SECRET_FILES.webhookSecret, v.webhookSecret.trim()],
+  ];
+  const staged: Array<[string, string]> = [];
+  try {
+    mkdirSync(secretsDir, { recursive: true, mode: 0o700 });
+    chmodSync(secretsDir, 0o700);
+    for (const [name, body] of files) {
+      const tmp = join(secretsDir, `.${name}.${process.pid}.tmp`);
+      staged.push([tmp, join(secretsDir, name)]);
+      writeFileSync(tmp, body, { mode: 0o600 });
+      chmodSync(tmp, 0o600);
+    }
+    for (const [tmp, path] of staged) renameSync(tmp, path);
+  } catch (err) {
+    for (const [tmp] of staged) rmSync(tmp, { force: true });
+    return [`the credentials could not be written to ${secretsDir} (${String(err)})`];
+  }
   return [];
 }
 
@@ -430,7 +464,8 @@ export interface CallbackServerOptions {
 export interface HostedCallback {
   /** `https://host[:port]`, no path. */
   origin: string;
-  /** The page URL the operator is told to open (default: the origin). */
+  /** The page URL the operator is told to open (default: the origin); the
+   * listener adds its page key to it (`PAGE_KEY_PARAM`). */
   pageUrl: string;
 }
 
@@ -468,6 +503,17 @@ export function hostedCallbackFromEnv(env: NodeJS.ProcessEnv): {
 
 export type CallbackServerFactory = (o: CallbackServerOptions) => Promise<CallbackListener>;
 
+/** The query parameter that carries a hosted page's key. */
+export const PAGE_KEY_PARAM = "page_key";
+
+/** Does `given` equal `expected`, compared in constant time? */
+function sameSecret(given: string | null, expected: string): boolean {
+  if (given === null) return false;
+  const a = Buffer.from(given);
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
 /** The real listener: loopback only, deterministic close (open sockets are
  * destroyed, so close() never hangs on a browser keep-alive). */
 export const nodeCallbackServer: CallbackServerFactory = async (o) => {
@@ -489,6 +535,10 @@ export const nodeCallbackServer: CallbackServerFactory = async (o) => {
   // else is a rebound hostname (DNS rebinding) that must never see the page,
   // which carries the state token, nor reach the callback.
   let allowedHosts = new Set<string>();
+  // Behind a hosted origin the proxy forwards anyone who reaches it, so the
+  // page (and its state token) is served only to a request carrying this
+  // run's key, which is in the page URL the operator is told to open.
+  const pageKey = o.hosted ? randomBytes(16).toString("hex") : null;
   const handler = (req: IncomingMessage, res: ServerResponse): void => {
     if (!allowedHosts.has((req.headers.host ?? "").toLowerCase())) {
       res.writeHead(421, { "content-type": "text/plain; charset=utf-8" });
@@ -533,6 +583,16 @@ export const nodeCallbackServer: CallbackServerFactory = async (o) => {
       return;
     }
     if (url.pathname === "/") {
+      if (pageKey !== null && !sameSecret(url.searchParams.get(PAGE_KEY_PARAM), pageKey)) {
+        res.writeHead(403, { "content-type": "text/html; charset=utf-8" });
+        res.end(
+          resultPageHtml(
+            "Not this link",
+            "Open the exact link the wizard printed: it carries this run's page key.",
+          ),
+        );
+        return;
+      }
       res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
       res.end(html);
       return;
@@ -582,7 +642,9 @@ export const nodeCallbackServer: CallbackServerFactory = async (o) => {
     const pub = new URL(o.hosted.origin);
     allowedHosts.add(pub.host.toLowerCase());
     if (pub.port === "") allowedHosts.add(`${pub.hostname.toLowerCase()}:443`);
-    url = o.hosted.pageUrl;
+    const page = new URL(o.hosted.pageUrl);
+    page.searchParams.set(PAGE_KEY_PARAM, pageKey!);
+    url = page.href;
     redirectUrl = `${o.hosted.origin}${CALLBACK_PATH}`;
   }
   html = o.page({ url, redirectUrl });
@@ -741,8 +803,17 @@ export async function convertManifestCode(
   };
 }
 
+/** The listing's first installation: the one the daemon's token minter
+ * serves (packages/pi-plugin/src/githubAuth.ts `resolveInstallationId`). */
+export interface FirstInstallation {
+  id: number | null;
+  login: string;
+}
+
 export type InstallationLookup =
-  { status: "found"; id: number } | { status: "none" } | { status: "error"; detail: string };
+  | { status: "found"; id: number; first: FirstInstallation }
+  | { status: "none" }
+  | { status: "error"; detail: string };
 
 /** The App's own installation listing (App JWT, never a user token). */
 export async function findInstallation(
@@ -752,6 +823,7 @@ export async function findInstallation(
   owner: string,
 ): Promise<InstallationLookup> {
   const seen = new Set<string>();
+  let first: FirstInstallation | null = null;
   for (let page = 1; page <= 100; page++) {
     const r = await api(
       fetchFn,
@@ -765,8 +837,14 @@ export async function findInstallation(
     if (!Array.isArray(r.body))
       return { status: "error", detail: "GET /app/installations returned an unreadable page" };
     const list = r.body as Array<{ id?: number; account?: { login?: string } }>;
+    if (first === null && list[0])
+      first = {
+        id: typeof list[0].id === "number" ? list[0].id : null,
+        login: list[0].account?.login ?? "",
+      };
     const match = list.find((i) => (i.account?.login ?? "").toLowerCase() === owner.toLowerCase());
-    if (match && typeof match.id === "number") return { status: "found", id: match.id };
+    if (match && typeof match.id === "number")
+      return { status: "found", id: match.id, first: first ?? { id: match.id, login: owner } };
     if (list.length < 100) return { status: "none" };
     const signature = JSON.stringify(list.map((i) => i.id).sort((a, b) => (a ?? 0) - (b ?? 0)));
     if (seen.has(signature))
@@ -895,8 +973,9 @@ export async function ensureLabel(
 // ---- step options -----------------------------------------------------------
 
 export interface GithubAppStepOptions {
-  /** Repo root holding deploy/github-app-manifest.json; default: the parent of
-   * the engine's stateDir (`<root>/state`). */
+  /** The root holding deploy/github-app-manifest.json; default: the app's own
+   * package root (src/config.ts `sandboxRoot`) — the checkout, the installed
+   * package or the image tree — never the writable stack dir the state is in. */
   repoRoot?: string;
   /** Secrets dir; default: the recorded choice, then QC_SECRETS_DIR, then the
    * install locator's answer (`<config home>/secrets`). */
@@ -919,6 +998,7 @@ export interface GithubAppStepOptions {
 }
 
 interface Resolved {
+  /** Where deploy/github-app-manifest.json is read from. */
   root: string;
   secretsDir: string;
   apiBase: string;
@@ -943,11 +1023,7 @@ export function labelSpecs(
     Record<keyof typeof DEFAULT_LABELS, unknown>
   >;
   return LABEL_META.map((meta) => {
-    const configKey = {
-      trigger: "trigger_label",
-      in_progress: "in_progress_label",
-      reviewed: "reviewed_label",
-    }[meta.key];
+    const configKey = LABEL_CONFIG_KEYS[meta.key];
     const override =
       (config !== null ? readTomlKey(config, "github", configKey) : null) ?? recorded[meta.key];
     return {
@@ -977,9 +1053,16 @@ export function githubAppStep(opts: GithubAppStepOptions = {}): OnboardingStep {
     // Config first, like the labels: a repository edited straight into
     // config.toml is the one the daemon watches, so it is the one verified.
     const config = readTextOrNull(ctx.adapters.paths.configPath);
-    const repo =
-      parseRepoSlug(config !== null ? readTomlKey(config, "github", "repo") : null) ??
-      parseRepoSlug(ctx.choices[CHOICE_KEYS.repo]);
+    const configured = (config !== null ? readTomlKey(config, "github", "repo") : null)?.trim();
+    // A value set there that does not parse is refused as itself: the
+    // recorded answer is only for a config that names no repository.
+    if (configured && parseRepoSlug(configured) === null) {
+      return (
+        `config.toml [github] repo is "${configured}", which is not "owner/name" — the daemon reviews exactly that ` +
+        "value, so nothing is checked or created against another repository. Fix it there and run this step again."
+      );
+    }
+    const repo = parseRepoSlug(configured) ?? parseRepoSlug(ctx.choices[CHOICE_KEYS.repo]);
     if (!repo) {
       // Reachable only when the interview genuinely has not run (or its answer
       // is unusable): CONFIG_FILL_STEP_ID is the step that records this key,
@@ -995,10 +1078,12 @@ export function githubAppStep(opts: GithubAppStepOptions = {}): OnboardingStep {
     // The one resolution every step uses: config.toml, then the recorded
     // choice, then $QC_SECRETS_DIR, then the install locator.
     const secretsDir = opts.secretsDir ?? secretsDirFor(ctx.adapters, ctx.choices);
-    const root = opts.repoRoot ?? sandboxRoot(ctx.adapters.paths);
     return {
-      root,
-      secretsDir: isAbsolute(secretsDir) ? secretsDir : join(root, secretsDir),
+      // The manifest ships with the app; a relative secrets dir is the stack's.
+      root: opts.repoRoot ?? appRoot(),
+      secretsDir: isAbsolute(secretsDir)
+        ? secretsDir
+        : join(sandboxRoot(ctx.adapters.paths), secretsDir),
       apiBase,
       githubBase,
       repo,
@@ -1122,6 +1207,20 @@ export function githubAppStep(opts: GithubAppStepOptions = {}): OnboardingStep {
       });
       return checks;
     }
+    // The daemon mints its token for the listing's first installation, so an
+    // App installed on several accounts works only when that one is the owner's.
+    if (found.first.id !== found.id) {
+      checks.push({
+        name: "daemon installation",
+        ok: false,
+        detail:
+          `the App is installed on ${r.repo.owner} (installation ${found.id}), but auto-review uses the App's first ` +
+          `installation, installation ${found.first.id ?? "with no id"} on ${found.first.login || "an unnamed account"}, ` +
+          `which cannot reach ${r.repo.owner}/${r.repo.name}. Uninstall the App from the other accounts, or create an ` +
+          "App for this repository alone, then run this step again.",
+      });
+      return checks;
+    }
     checks.push({
       name: "installation",
       ok: true,
@@ -1152,8 +1251,9 @@ export function githubAppStep(opts: GithubAppStepOptions = {}): OnboardingStep {
     return checks;
   }
 
-  /** Choice > prompter > owner-type probe. The result is recorded, so the
-   * question is asked at most once. */
+  /** Choice > prompter > owner-type probe. An answer or a probe GitHub
+   * answered is recorded, so the question is asked at most once; an owner
+   * type the probe could not read is assumed for this run only. */
   async function resolveTarget(ctx: StepContext, r: Resolved): Promise<AppTarget> {
     const recorded = parseTargetChoice(ctx.choices[CHOICE_KEYS.appTarget]);
     if (recorded) return recorded;
@@ -1178,12 +1278,13 @@ export function githubAppStep(opts: GithubAppStepOptions = {}): OnboardingStep {
     const type = (probe.body as { type?: string } | null)?.type;
     const derived: AppTarget =
       type === "Organization" ? { kind: "org", login: r.repo.owner } : { kind: "personal" };
-    if (probe.status !== 200) {
+    if (probe.status !== 200 || (type !== "Organization" && type !== "User")) {
       log(
         ctx,
-        `could not read the owner type of "${r.repo.owner}" (${apiError(probe)}) — assuming a personal account. ` +
-          `Record the "${CHOICE_KEYS.appTarget}" choice as "org:<login>" to override.`,
+        `could not read the owner type of "${r.repo.owner}" (${apiError(probe)}) — assuming a personal account for this run; ` +
+          `nothing is recorded, so the next run looks it up again. Record the "${CHOICE_KEYS.appTarget}" choice as "org:<login>" to override.`,
       );
+      return derived;
     }
     ctx.recordChoice(CHOICE_KEYS.appTarget, formatTarget(derived));
     return derived;
@@ -1257,17 +1358,19 @@ export function githubAppStep(opts: GithubAppStepOptions = {}): OnboardingStep {
     }
 
     try {
-      log(ctx, `open ${listener.url} in your browser and click "Create the App on GitHub".`);
-      log(
-        ctx,
-        `it creates "${name}" under ${formatTarget(target)}; you can rename it on GitHub's own page.`,
-      );
+      // The page to open is the last line with a link before the wait: a
+      // surface that keeps the latest link (the home's notice) shows it.
       if (!webhookUrl)
         log(
           ctx,
           `the webhook URL is the manifest placeholder (${manifest.hook_attributes.url}) — no fixed hostname was recorded by the ingress step. ` +
             "A rotating tunnel's daemon re-points it itself; under polling nothing is delivered; for any other endpoint, set it on the App's settings page.",
         );
+      log(ctx, `open ${listener.url} in your browser and click "Create the App on GitHub".`);
+      log(
+        ctx,
+        `it creates "${name}" under ${formatTarget(target)}; you can rename it on GitHub's own page.`,
+      );
       if (opts.openBrowser) {
         const opener = process.platform === "darwin" ? "open" : "xdg-open";
         await ctx.adapters.runner.run(opener, [listener.url]).catch(() => undefined);
@@ -1448,6 +1551,24 @@ export function githubAppStep(opts: GithubAppStepOptions = {}): OnboardingStep {
         const polled = await pollInstallAndLabels(ctx, r, checks);
         polled.push(orgCaveat(target));
         return { ok: polled.every((c) => c.ok), checks: polled, data: { created: false } };
+      }
+      // A set that is there but cannot be read may be a working App's: a
+      // creation would spend GitHub's one-time code and then fail to write
+      // where it could not read. Stop before anything is created.
+      if (existing.unreadable.length > 0) {
+        return {
+          ok: false,
+          checks: [
+            {
+              name: "credentials",
+              ok: false,
+              detail:
+                `${existing.unreadable.join("; ")} — the existing App's credentials cannot be inspected, so no new App ` +
+                "was created. Make the secrets dir and its files readable (and writable) by this user, then run this step again.",
+            },
+          ],
+          data: { created: false },
+        };
       }
 
       const target = await resolveTarget(ctx, r);

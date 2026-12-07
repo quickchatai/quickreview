@@ -15,7 +15,6 @@ import {
   resetLayoutCache,
   resolveLayout,
 } from "../src/tui/layout.js";
-import { InjectSender } from "../src/tui/msg.js";
 import { Poller } from "../src/tui/poll.js";
 import type { RemoteResult, SshRunner } from "../src/tui/remote.js";
 import { operatorCommandDirFor } from "../src/tui/unwedge.js";
@@ -45,7 +44,6 @@ function fakeVm(container: FakeContainer | undefined) {
     if (line.includes("/results/") && line.includes("cat")) {
       return ok('{"ok":true,"draining":true,"running_rounds":0}');
     }
-    if (line.includes("/inject/") && line.includes(".done")) return ok("consumed\n");
     return ok("");
   };
   return { state, ssh };
@@ -76,19 +74,12 @@ describe("the layout probe", () => {
 });
 
 describe("the resolver", () => {
-  it("a legacy-labelled (unlabelled) container gets the legacy root for drain and msg writes", async () => {
+  it("a legacy-labelled (unlabelled) container gets the legacy root for drain writes", async () => {
     const vm = fakeVm({ id: ID_A, label: "" });
     await new CommandDrainSender(TUI_DEFAULTS, vm.ssh, undefined, async () => undefined).set(true);
     const drainWrite = lastWriteTo(vm.state.calls, "mkdir -p")!;
     expect(drainWrite).toContain(`${LEGACY_LAYOUT_ROOT}/commands/operator'`);
     expect(drainWrite).not.toContain(RELEASE_LAYOUT_ROOT + "/");
-
-    await new InjectSender(TUI_DEFAULTS, vm.ssh, undefined, async () => undefined).send(
-      "main",
-      "hello",
-      () => undefined,
-    );
-    expect(lastWriteTo(vm.state.calls, "cat > ")).toContain(`${LEGACY_LAYOUT_ROOT}/inject/main/`);
   });
 
   it("a release-labelled container gets /opt/qcr for the same writes", async () => {
@@ -97,12 +88,6 @@ describe("the resolver", () => {
     expect(lastWriteTo(vm.state.calls, "mkdir -p")).toContain(
       `${RELEASE_LAYOUT_ROOT}/commands/operator'`,
     );
-    await new InjectSender(TUI_DEFAULTS, vm.ssh, undefined, async () => undefined).send(
-      "main",
-      "hello",
-      () => undefined,
-    );
-    expect(lastWriteTo(vm.state.calls, "cat > ")).toContain(`${RELEASE_LAYOUT_ROOT}/inject/main/`);
     expect(digestListArgv(TUI_DEFAULTS).at(-1)).toContain(`${RELEASE_LAYOUT_ROOT}/digest`);
     expect(operatorCommandDirFor(TUI_DEFAULTS)).toBe(`${RELEASE_LAYOUT_ROOT}/commands/operator`);
   });

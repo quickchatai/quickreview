@@ -62,6 +62,7 @@ import {
   symlinkSync,
   unlinkSync,
   writeFileSync,
+  type Dirent,
 } from "node:fs";
 import { constants as fsConstants } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -69,9 +70,11 @@ import {
   CONFIG_FILE,
   configHome,
   EXAMPLE_PROFILES,
+  expandHomeIn,
   installName,
   isLegacySecretsSpelling,
   legacySecretsDir,
+  operatorStateHome,
   PROFILES_DIR,
   secretsHome,
   xdgBase,
@@ -114,7 +117,12 @@ export type MigrateOutcome =
   /** Neither exists: there is nothing to move (run the onboarding wizard). */
   | { kind: "nothing"; to: string }
   /** `$QCR_CONFIG` is set: the operator named the file; migrate would be a guess. */
-  | { kind: "override"; path: string };
+  | { kind: "override"; path: string }
+  /** A compose `.env` (`file`) mounts the checkout as the config home, and the
+   * install's config home is a path Compose would not read literally
+   * (`composeReadsLiterally`): the mount could never follow the move, so
+   * nothing moved. */
+  | { kind: "unliteral"; from: string; to: string; file: string };
 
 /**
  * Move `<root>/config.toml` into the install's config home. Idempotent: a
@@ -132,6 +140,11 @@ export function migrateConfig(opts: { root: string; env?: InstallEnv }): Migrate
   const inHome = existsSync(to);
   if (!inCheckout) return inHome ? { kind: "already", to } : { kind: "nothing", to };
   if (samePath(from, to)) return { kind: "already", to, inPlace: true };
+  // A stack that mounts this checkout as its config home follows the move
+  // (`repointComposeConfig`) — only onto a path Compose reads as written.
+  const mount = checkoutConfigMount(opts.root, env);
+  if (mount !== null && !composeReadsLiterally(dirname(to)))
+    return { kind: "unliteral", from, to, file: mount.file };
   if (inHome) {
     if (!readFileSync(from).equals(readFileSync(to))) return { kind: "conflict", from, to };
     unlinkSync(from);
@@ -200,6 +213,14 @@ export function migrateReport(outcome: MigrateOutcome): { code: number; lines: s
           `QCR_CONFIG names ${outcome.path} — that file is the config; migrate moves nothing while it is set`,
         ],
       };
+    case "unliteral":
+      return {
+        code: 1,
+        lines: [
+          `refused: ${outcome.file} mounts the checkout as the config home (QCR_CONFIG_HOME), and ${dirname(outcome.to)} cannot be written there: ${UNLITERAL_WHY}. ` +
+            `Nothing was moved — ${outcome.from} stays the stack's config. Put the install's config home (XDG_CONFIG_HOME, or QCR_CONFIG_HOME) on a path without them and re-run.`,
+        ],
+      };
   }
 }
 
@@ -211,21 +232,35 @@ export type ProfileMigrateOutcome =
   | { kind: "conflict"; name: string; from: string; to: string }
   /** The home's entry is the checkout's (a symlink to it, or the reverse, or
    * a home profile whose files link into the checkout's): one copy, already
-   * read from the home — nothing moved, nothing removed. */
+   * read from the home — nothing moved, nothing removed. `to` is that home
+   * entry, which may be named differently (`team -> …/profiles/shared`). */
   | { kind: "aliased"; name: string; from: string; to: string }
   /** `$QCR_CONFIG` is set: nothing moves (see migrateProfiles). */
   | { kind: "override"; name: string; path: string };
 
-/** Relative path → bytes, for every file under `dir` (sorted). */
-function treeFiles(dir: string): Map<string, Buffer> {
-  const out = new Map<string, Buffer>();
+/** Relative path → bytes for every file under `dir`, and → null for every
+ * directory: an empty directory is part of a profile too (a non-inheriting
+ * profile's `addenda/` must exist to load, profiles.ts `mustBeDir`), so two
+ * trees that differ only in one are different profiles. */
+function treeFiles(dir: string): Map<string, Buffer | null> {
+  const out = new Map<string, Buffer | null>();
+  // Real directories on the current walk path: a link back into one of them
+  // is a cycle, not a profile to descend into forever.
+  const active = new Set<string>();
   const walk = (rel: string): void => {
+    const real = realpathSync(join(dir, rel));
+    if (active.has(real))
+      throw new Error(`profile contains a directory link cycle: ${join(dir, rel)}`);
+    active.add(real);
     for (const entry of readdirSync(join(dir, rel), { withFileTypes: true })) {
       const path = rel === "" ? entry.name : join(rel, entry.name);
       // A symlinked directory is walked like a real one (never read as a file).
-      if (entry.isDirectory() || isDirectory(join(dir, path))) walk(path);
-      else out.set(path, readFileSync(join(dir, path)));
+      if (entry.isDirectory() || isDirectory(join(dir, path))) {
+        out.set(path, null);
+        walk(path);
+      } else out.set(path, readFileSync(join(dir, path)));
     }
+    active.delete(real);
   };
   walk("");
   return out;
@@ -264,13 +299,54 @@ function linksInto(dir: string, target: string): boolean {
   return walk(dir);
 }
 
+/** The home entry, other than `name`'s own, that depends on the checkout
+ * profile `from`: a link resolving into it, or a home profile whose files
+ * link into it (`linksInto`). The same-name entry is the aliased check's
+ * (migrateProfiles); this is the home profile that reads the checkout's under
+ * ANOTHER name (`team -> <checkout>/profiles/shared`), which a move or a
+ * "deduplication" of `from` would leave dangling. Null when none does. */
+function homeDependent(toBase: string, name: string, from: string): string | null {
+  let entries: Dirent[];
+  let realFrom: string;
+  try {
+    entries = readdirSync(toBase, { withFileTypes: true });
+    realFrom = realpathSync(from);
+  } catch {
+    return null;
+  }
+  for (const entry of entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
+    if (entry.name === name) continue;
+    const path = join(toBase, entry.name);
+    if (entry.isSymbolicLink()) {
+      try {
+        if (within(realFrom, realpathSync(path))) return path;
+      } catch {
+        // a dangling link depends on nothing that exists
+      }
+    } else if (entry.isDirectory() && linksInto(path, from)) return path;
+  }
+  return null;
+}
+
+/** What a link migrate writes at `at` names for `target`: relative when both
+ * lie under `base` (the config home's `profiles/`), so the link resolves
+ * wherever the home is mounted — the compose route mounts it at
+ * /opt/quickreview/config-home, where the host's absolute path does not
+ * exist — and absolute otherwise (a referent left outside the home). */
+function homeLinkTarget(base: string, at: string, target: string): string {
+  return within(base, at) && within(base, target) ? relative(dirname(at), target) : target;
+}
+
 function sameTree(a: string, b: string): boolean {
   const left = treeFiles(a);
   const right = treeFiles(b);
   if (left.size !== right.size) return false;
   for (const [path, bytes] of left) {
     const other = right.get(path);
-    if (other === undefined || !bytes.equals(other)) return false;
+    if (other === undefined) return false;
+    if (bytes === null || other === null) {
+      if (bytes !== other) return false;
+    } else if (!bytes.equals(other)) return false;
   }
   return true;
 }
@@ -287,10 +363,15 @@ interface ProfileRepairPlan {
   links: ProfileLinkRepair[];
 }
 
+/** A per-name alias: the home entry is the checkout's own path or links into it. */
+function isAliased(from: string, to: string): boolean {
+  return samePath(from, to) || (isDirectory(to) && linksInto(to, from));
+}
+
 function profileRepairPlan(path: string, from: string, to: string): ProfileRepairPlan {
   if (!existsSync(path)) return { version: 1, from, to, links: [] };
   if (!lstatSync(path).isFile() || statSync(path).size > 1_000_000)
-    throw new Error("invalid profile repair journal");
+    throw new Error(`invalid profile repair journal ${path}: not a regular file under 1 MB`);
   const plan = JSON.parse(readFileSync(path, "utf8")) as ProfileRepairPlan;
   if (
     plan.version !== 1 ||
@@ -308,7 +389,9 @@ function profileRepairPlan(path: string, from: string, to: string): ProfileRepai
         link.path.split(/[\\/]/).some((part) => part === "" || part === "." || part === ".."),
     )
   )
-    throw new Error("invalid profile repair journal");
+    throw new Error(
+      `invalid profile repair journal ${path}: version, from/to bases or a link entry does not match this migration`,
+    );
   return plan;
 }
 
@@ -396,7 +479,7 @@ function repairProfileLinks(plan: ProfileRepairPlan): void {
     }
     const tmp = `${at}.${randomUUID()}.tmp`;
     try {
-      symlinkSync(target, tmp);
+      symlinkSync(homeLinkTarget(plan.to, at, target), tmp);
       renameSync(tmp, at);
     } finally {
       rmSync(tmp, { force: true });
@@ -472,23 +555,27 @@ export function migrateProfiles(opts: { root: string; env?: InstallEnv }): Profi
   for (const name of names) {
     const from = join(fromBase, name),
       to = join(toBase, name);
-    if (
-      !isDirectory(from) ||
-      !existsSync(to) ||
-      samePath(from, to) ||
-      (isDirectory(to) && linksInto(to, from))
-    )
-      continue;
+    if (!isDirectory(from) || !existsSync(to) || isAliased(from, to)) continue;
     const equal = isDirectory(to) && sameTree(from, to);
     equalTrees.set(name, equal);
     if (!equal) conflicts.add(name);
   }
+  // A checkout profile the home reads under another name stays where it is
+  // (reported as aliased): resolved before anything moves, while its links
+  // still resolve.
+  const dependents = new Map<string, string>();
+  for (const name of names) {
+    const from = join(fromBase, name);
+    if (!isDirectory(from)) continue;
+    const at = homeDependent(toBase, name, from);
+    if (at !== null) dependents.set(name, at);
+  }
   const linkMap = new Map(previousPlan.links.map((link) => [`${link.profile}/${link.path}`, link]));
   for (const name of names) {
     if (!isDirectory(join(fromBase, name))) continue;
-    // A conflicted profile stays in the checkout, so its links to a sibling
-    // that moves are repaired like a moved profile's.
-    const kept = equalTrees.get(name) === true;
+    // A conflicted or depended-on profile stays in the checkout, so its links
+    // to a sibling that moves are repaired like a moved profile's.
+    const kept = equalTrees.get(name) === true && !dependents.has(name);
     for (const link of profileLinks(join(fromBase, name), name)) {
       // A duplicate's checkout copy is deleted and the home's stays as it is:
       // only a link the home copy holds as a link is the repair's to redirect.
@@ -543,7 +630,7 @@ export function migrateProfiles(opts: { root: string; env?: InstallEnv }): Profi
       }
       // Per-name identity: the base-dir check does not see a home profile
       // linked to the checkout's, and "deduplicating" that deletes the only copy.
-      if (samePath(from, to) || (isDirectory(to) && linksInto(to, from))) {
+      if (isAliased(from, to)) {
         outcomes.push({ kind: "aliased", name, from, to });
         continue;
       }
@@ -551,15 +638,29 @@ export function migrateProfiles(opts: { root: string; env?: InstallEnv }): Profi
         outcomes.push({ kind: "conflict", name, from, to });
         continue;
       }
+      const dependent = dependents.get(name);
+      if (dependent !== undefined) {
+        outcomes.push({ kind: "aliased", name, from, to: dependent });
+        continue;
+      }
       rmSync(from, { recursive: true });
       outcomes.push({ kind: "deduplicated", name, from, to });
+      continue;
+    }
+    const dependent = dependents.get(name);
+    if (dependent !== undefined) {
+      outcomes.push({ kind: "aliased", name, from, to: dependent });
       continue;
     }
     mkdirSync(toBase, { recursive: true, mode: 0o700 });
     if (lstatSync(from).isSymbolicLink()) {
       // A linked pack stays linked: re-point from the home at its real target
-      // (a relative link renamed as-is would resolve against the home).
-      symlinkSync(linkTargetNow(linkTargets.get(name) ?? realpathSync(from)), to);
+      // (a relative link renamed as-is would resolve against the home) — a
+      // sibling that moved into the home too is named relative to it.
+      symlinkSync(
+        homeLinkTarget(toBase, to, linkTargetNow(linkTargets.get(name) ?? realpathSync(from))),
+        to,
+      );
       unlinkSync(from);
       outcomes.push({ kind: "moved", name, from, to });
       continue;
@@ -664,17 +765,6 @@ export function operatorHome(env: InstallEnv = process.env): string {
   return join(xdgBase(env.XDG_CONFIG_HOME, env, ".config"), "qcr-operator", installName(env));
 }
 
-/** `$XDG_STATE_HOME/qcr-operator/<install>` — operator-side runtime state
- * that belongs in neither home: not the state home (the companion mounts it
- * read-write) and not the config home (shipped to the VM). */
-export function operatorStateHome(env: InstallEnv = process.env): string {
-  return join(
-    xdgBase(env.XDG_STATE_HOME, env, join(".local", "state")),
-    "qcr-operator",
-    installName(env),
-  );
-}
-
 /** The companion's `commands/` directory under the state home it mounts rw
  * (the companion boundary): the TUI forwards every file in it as a command of
  * the companion's tier, so it is the companion's alone — every other container
@@ -686,6 +776,14 @@ export const COMPANION_COMMANDS_DIR = "commands";
  * companion, and only this directory — never the secrets it was minted from. */
 export function companionGithubDir(env: InstallEnv = process.env): string {
   return join(operatorStateHome(env), "companion-github");
+}
+
+/** The native companion's own dir (src/tui/nativecompanion.ts): its
+ * conversation and the rollover's archive of it, which the container keeps on
+ * its pihome volume. Per install — the user's pi agent dir is per login, and
+ * one install's conversation must never become another's. */
+export function companionNativeDir(env: InstallEnv = process.env): string {
+  return join(operatorStateHome(env), "companion-native");
 }
 
 /** Where the host keeps the companion's read-only mirror of the live config
@@ -763,6 +861,10 @@ export type SecretsMigration =
   /** The legacy path is a symlink (the container layout, or an operator's own
    * redirect) — never followed and emptied. */
   | { kind: "symlink"; from: string; to: string }
+  /** A compose `.env` (`file`) mounts the legacy dir, and the home's path is
+   * one Compose would not read literally from it (`composeReadsLiterally`):
+   * nothing moved, since the mount could never follow. */
+  | { kind: "unliteral"; from: string; to: string; file: string }
   | {
       kind: "done";
       from: string;
@@ -846,7 +948,13 @@ type SecretPlan =
  * re-run moves the rest.
  */
 export function migrateSecrets(
-  opts: { env?: InstallEnv & { QCR_OPENVIKING_KEYS?: string } } = {},
+  opts: {
+    env?: InstallEnv & { QCR_OPENVIKING_KEYS?: string };
+    /** The compose project whose `.env` may mount the legacy dir
+     * (`repointComposeSecrets`): a home it could not name is refused here,
+     * before anything leaves the mounted dir. */
+    root?: string;
+  } = {},
 ): SecretsMigration {
   const env = opts.env ?? process.env;
   const from = legacySecretsDir(env);
@@ -859,6 +967,9 @@ export function migrateSecrets(
   }
   if (st.isSymbolicLink()) return { kind: "symlink", from, to };
   if (!st.isDirectory()) return { kind: "nothing", from, to };
+  const mount = opts.root === undefined ? null : legacySecretsMount(opts.root, env);
+  if (mount !== null && !composeReadsLiterally(to))
+    return { kind: "unliteral", from, to, file: mount.file };
   const keysPinned = (env.QCR_OPENVIKING_KEYS ?? "").trim() !== "";
   const keysHome = locateKeysFile({ env }).home;
   const plan: SecretPlan[] = readdirSync(from)
@@ -966,6 +1077,14 @@ export function secretsMigrateReport(m: SecretsMigration): { code: number; lines
         `secrets: ${m.from} is a symlink — left alone (point it, or [github] secrets_dir, at ${m.to} yourself)`,
       ],
     };
+  if (m.kind === "unliteral")
+    return {
+      code: 1,
+      lines: [
+        `secrets: refused — ${m.file} mounts ${m.from} (QCR_SECRETS_DIR), and ${m.to} cannot be written there: ${UNLITERAL_WHY}. ` +
+          "Nothing was moved. Put the install's config home (XDG_CONFIG_HOME, or QCR_CONFIG_HOME) on a path without them and re-run.",
+      ],
+    };
   const lines: string[] = [];
   let code = 0;
   for (const f of m.files) {
@@ -1014,7 +1133,152 @@ export function secretsMigrateReport(m: SecretsMigration): { code: number; lines
 // the secrets, that line would mount a dir that is gone (Docker then creates
 // it empty, as root) or half-emptied by a conflict: the daemon would boot with
 // no credential. So migrate follows its own move into the one line that names
-// the old dir — and touches nothing else in the file.
+// the old dir — and touches nothing else in the file. The config is the same:
+// a stack brought up while `QCR_CONFIG` named the checkout's config.toml
+// mounts the checkout as `QCR_CONFIG_HOME`, and that line follows the file's
+// move into the config home (`repointComposeConfig`). A home whose path
+// Compose would not read literally is refused before anything moves.
+
+/** Whether Compose reads `value` from an unquoted `.env` line as written: it
+ * expands `$VAR` (`/srv/$TEAM` mounts `/srv/` with TEAM unset), treats
+ * whitespace followed by `#` as a comment, and a newline ends the line. The
+ * one rule bring-up (src/onboard/steps/bringup.ts) refuses a mount path by
+ * before it writes one, and migrate refuses a home by before it moves what a
+ * stack mounts. */
+export function composeReadsLiterally(value: string): boolean {
+  return !/[$\n]|\s#/.test(value);
+}
+
+const UNLITERAL_WHY =
+  "Compose expands `$` and treats whitespace followed by # as a comment in a .env value, so it would mount a different directory";
+
+/** `key`'s value on its line of a compose `.env` text, unquoted; null when
+ * no line sets it. */
+function composeEnvValue(text: string, key: string): string | null {
+  const line = new RegExp(`^${key}=(.*)$`, "m").exec(text);
+  return line ? (line[1] ?? "").trim().replace(/^(["'])(.*)\1$/, "$2") : null;
+}
+
+/** The project `.env` at `root`: its path and text, or null when there is none. */
+function composeEnvFile(root: string): { file: string; text: string } | null {
+  const file = join(root, ".env");
+  try {
+    return { file, text: readFileSync(file, "utf8") };
+  } catch {
+    return null;
+  }
+}
+
+/** Rewrite `key`'s one line of the `.env` to `value`, in place (mode kept,
+ * renamed over) — nothing else in the file changes. */
+function rewriteComposeEnvLine(
+  root: string,
+  env: { file: string; text: string },
+  key: string,
+  value: string,
+): void {
+  const next = env.text.replace(new RegExp(`^${key}=.*$`, "m"), () => `${key}=${value}`);
+  const mode = statSync(env.file).mode & 0o7777;
+  const tmp = join(root, ".env.qcr-migrate.tmp");
+  writeFileSync(tmp, next, { mode });
+  chmodSync(tmp, mode);
+  renameSync(tmp, env.file);
+}
+
+/** The `.env` at `root` when its `QCR_SECRETS_DIR` names the legacy dir. */
+function legacySecretsMount(
+  root: string,
+  env: InstallEnv,
+): { file: string; text: string; value: string } | null {
+  const found = composeEnvFile(root);
+  if (found === null) return null;
+  const value = composeEnvValue(found.text, "QCR_SECRETS_DIR");
+  if (value === null || value === "" || !isLegacySecretsSpelling(value, env)) return null;
+  return { ...found, value };
+}
+
+/** The `.env` at `root` when it mounts this checkout as the containers'
+ * config home: `QCR_CONFIG_HOME` names `root` (bring-up wrote it so for a
+ * `QCR_CONFIG` inside the checkout, `configMountOf`), and the file it names
+ * there (`QCR_CONFIG_NAME`, default `config.toml`) is the checkout's
+ * `config.toml` — the one migrateConfig moves. */
+function checkoutConfigMount(
+  root: string,
+  env: InstallEnv,
+): { file: string; text: string; value: string } | null {
+  const found = composeEnvFile(root);
+  if (found === null) return null;
+  const value = composeEnvValue(found.text, "QCR_CONFIG_HOME");
+  if (value === null || value === "") return null;
+  const name = composeEnvValue(found.text, "QCR_CONFIG_NAME") || CONFIG_FILE;
+  if (name !== CONFIG_FILE) return null;
+  // Compose reads a relative bind source against the project dir.
+  if (!samePath(resolve(root, expandHomeIn(value, env)), root)) return null;
+  return { ...found, value };
+}
+
+export type ComposeConfigRepoint =
+  | { kind: "none" }
+  | { kind: "repointed"; file: string; from: string; to: string }
+  /** The config home's path is one Compose would not read literally: the line
+   * is never written with it. */
+  | { kind: "unliteral"; file: string; from: string; to: string };
+
+/**
+ * The config half of the compose `.env`. A stack brought up while
+ * `QCR_CONFIG` named the checkout's config.toml mounts the checkout as its
+ * config home (`QCR_CONFIG_HOME=<root>`); once migrate has moved that file
+ * into the install's config home, the recreated stack would mount a
+ * directory without it and the daemon would refuse to boot. So the line
+ * follows the move — only when the checkout no longer holds the file and
+ * the home does, and never while `$QCR_CONFIG` names the config (migrate
+ * moved nothing then). Nothing else in the file changes.
+ */
+export function repointComposeConfig(opts: {
+  root: string;
+  env?: InstallEnv;
+}): ComposeConfigRepoint {
+  const env = opts.env ?? process.env;
+  if ((env.QCR_CONFIG ?? "").trim() !== "") return { kind: "none" };
+  const mount = checkoutConfigMount(opts.root, env);
+  if (mount === null) return { kind: "none" };
+  const to = configHome(env);
+  if (entryExists(join(opts.root, CONFIG_FILE)) || !isRegularFile(join(to, CONFIG_FILE)))
+    return { kind: "none" };
+  if (samePath(to, opts.root)) return { kind: "none" };
+  if (!composeReadsLiterally(to))
+    return { kind: "unliteral", file: mount.file, from: mount.value, to };
+  rewriteComposeEnvLine(opts.root, mount, "QCR_CONFIG_HOME", to);
+  return { kind: "repointed", file: mount.file, from: mount.value, to };
+}
+
+/** What the config half of the `.env` repoint prints, and its exit code: a
+ * mount that cannot follow fails the command — the stack has no config. */
+export function composeConfigRepointReport(r: ComposeConfigRepoint): {
+  code: number;
+  lines: string[];
+} {
+  switch (r.kind) {
+    case "none":
+      return { code: 0, lines: [] };
+    case "unliteral":
+      return {
+        code: 1,
+        lines: [
+          `config: ${r.file} still mounts ${r.from} (QCR_CONFIG_HOME), which no longer holds config.toml — ${r.to} cannot be written there (${UNLITERAL_WHY}); ` +
+            "put the install's config home on a path without them, then re-run migrate",
+        ],
+      };
+    case "repointed":
+      return {
+        code: 0,
+        lines: [
+          `config: ${r.file} mounted the checkout as the config home (QCR_CONFIG_HOME=${r.from}) — it now names ${r.to}; ` +
+            "recreate the compose stack (`docker compose up -d`) so the container mounts it",
+        ],
+      };
+  }
+}
 
 export type ComposeEnvRepoint =
   | { kind: "none" }
@@ -1022,23 +1286,19 @@ export type ComposeEnvRepoint =
   /** The legacy dir still holds files the home lacks (migrate moved nothing,
    * or not everything) or holds with different bytes (a conflict migrate
    * refused): the working mount is kept. */
-  | { kind: "held"; file: string; from: string; to: string; missing: string[]; differ: string[] };
+  | { kind: "held"; file: string; from: string; to: string; missing: string[]; differ: string[] }
+  /** The home's path is one Compose would not read literally
+   * (`composeReadsLiterally`): the line is never written with it. */
+  | { kind: "unliteral"; file: string; from: string; to: string };
 
 export function repointComposeSecrets(opts: { root: string; env?: InstallEnv }): ComposeEnvRepoint {
   const env = opts.env ?? process.env;
-  const file = join(opts.root, ".env");
-  let text: string;
-  try {
-    text = readFileSync(file, "utf8");
-  } catch {
-    return { kind: "none" };
-  }
-  const line = /^QCR_SECRETS_DIR=(.*)$/m.exec(text);
-  if (!line) return { kind: "none" };
-  const value = (line[1] ?? "").trim().replace(/^(["'])(.*)\1$/, "$2");
-  if (value === "" || !isLegacySecretsSpelling(value, env)) return { kind: "none" };
+  const mount = legacySecretsMount(opts.root, env);
+  if (mount === null) return { kind: "none" };
+  const { file, value } = mount;
   const to = secretsHome(env);
   if (!existsSync(to)) return { kind: "none" };
+  if (!composeReadsLiterally(to)) return { kind: "unliteral", file, from: value, to };
   // Repoint only onto a home that holds everything the mounted dir still
   // does, byte for byte — never swap a working mount for an empty, partial or
   // different one (a conflict migrate refused leaves the running copy in the
@@ -1058,32 +1318,41 @@ export function repointComposeSecrets(opts: { root: string; env?: InstallEnv }):
   );
   if (missing.length > 0 || differ.length > 0)
     return { kind: "held", file, from: value, to, missing, differ };
-  const next = text.replace(/^QCR_SECRETS_DIR=.*$/m, `QCR_SECRETS_DIR=${to}`);
-  const mode = statSync(file).mode & 0o7777;
-  const tmp = join(opts.root, ".env.qcr-migrate.tmp");
-  writeFileSync(tmp, next, { mode });
-  chmodSync(tmp, mode);
-  renameSync(tmp, file);
+  rewriteComposeEnvLine(opts.root, mount, "QCR_SECRETS_DIR", to);
   return { kind: "repointed", file, from: value, to };
 }
 
 /** Whether the home's entry `b` can stand in for the mounted one `a`: two
- * regular files must hold identical bytes; two non-files (migrate skips
- * those) pass; a file against a non-file, a missing `b`, or anything
- * unreadable, does not. The one rule both `migrateSecrets` (what keeps the
- * legacy dir whole) and `repointComposeSecrets` (what holds the mount) use. */
-function standsIn(a: string, b: string): boolean {
+ * regular files must hold identical bytes; a directory must be matched by a
+ * directory holding a stand-in for every entry of `a` (`model-env/` is read
+ * file by file — src/modelenv.ts — so an empty or partial one is not the
+ * working one); two other non-files pass; a mismatch of kinds, a missing `b`,
+ * or anything unreadable, does not. The one rule both `migrateSecrets` (what
+ * keeps the legacy dir whole) and `repointComposeSecrets` (what holds the
+ * mount) use. */
+function standsIn(a: string, b: string, depth = 0): boolean {
   try {
-    const aFile = statSync(a).isFile();
-    const bFile = statSync(b).isFile();
-    if (!aFile || !bFile) return !aFile && !bFile;
-    return readFileSync(a).equals(readFileSync(b));
+    const sa = statSync(a);
+    const sb = statSync(b);
+    if (sa.isFile() || sb.isFile())
+      return sa.isFile() && sb.isFile() && readFileSync(a).equals(readFileSync(b));
+    if (sa.isDirectory() || sb.isDirectory()) {
+      // A link cycle under a secrets dir is no credential layout: refused.
+      if (!sa.isDirectory() || !sb.isDirectory() || depth >= 16) return false;
+      return readdirSync(a).every((name) => standsIn(join(a, name), join(b, name), depth + 1));
+    }
+    return true;
   } catch {
     return false;
   }
 }
 
 export function composeRepointReport(r: ComposeEnvRepoint): string[] {
+  if (r.kind === "unliteral")
+    return [
+      `secrets: ${r.file} still mounts ${r.from} (QCR_SECRETS_DIR) — left as is: ${r.to} cannot be written there (${UNLITERAL_WHY}); ` +
+        "put the install's config home on a path without them, then re-run migrate",
+    ];
   if (r.kind === "held") {
     const why = [
       ...(r.missing.length > 0 ? [`${r.to} lacks ${r.missing.join(", ")}`] : []),

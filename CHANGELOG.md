@@ -1,5 +1,43 @@
 # Release notes
 
+## Unreleased
+
+### pi 1.7.0
+
+`qcr` and the release image carry pi 1.7.0, from 1.5.2. The pi plugin still
+runs on pi 1.4.0 and any later 1.x.
+
+**One thing to do on an install that runs the image:** if your config.toml
+sets `[pi] version`, change it to `"1.7.0"`, or delete the line to take the
+shipped value. The container refuses to start when the config names another
+pi than the image carries (`pi version mismatch ... refusing to start`), and
+`scripts/deploy.sh` refuses to deploy over the same difference.
+
+- **New models.** pi's catalogue adds `gpt-6.2-astra` and `gpt-6.2-sol` on
+  the ChatGPT login, on OpenAI and on Azure, among others. Name one with
+  `--model` or under `[models]`, for example
+  `model = "openai-codex/gpt-6.2-astra:high"`. Neither has a fitted
+  estimate, so `qcr review` and `/qcr-review` on one ask for your word once
+  and stop at a spend limit.
+- **A review with no model pinned moves to a newer model** on most
+  providers. The rule picks the newest version and, at the same version, the
+  dearer model: on the ChatGPT login, OpenAI, Azure and the aggregators that
+  is now `gpt-6.2-astra`, at four times the list price of `gpt-6.2-sol`, and
+  on Google `gemini-4-neon`. `qcr model` shows which model runs; pin
+  `[models] model` to keep another.
+- **pi's own default model moved** to `gpt-6.2-sol` on OpenAI, Azure and the
+  ChatGPT login, and to `@cf/zai-org/glm-5.3` on Cloudflare.
+- **The lenses keep reading their warm-up from the cache on the ChatGPT
+  login.** pi 1.6 moved the system prompt of a ChatGPT-login request from
+  `instructions` into the request's input, and the pack-first rewrite read it
+  only from `instructions`: on pi 1.7.0 every request would have gone out
+  unpacked, with one warning per session. The rewrite reads both shapes, so
+  the pi plugin keeps working on an older pi too.
+- A weight precision in a model id (`bf16`, `fp8`) is no longer read as its
+  version, so a model whose name carries no version cannot rank as the
+  newest by its precision.
+- undici is at 8.12.4, the version pi pins, for its security advisories.
+
 ## 1.7.1
 
 - Switching `[github] trigger` from `"all"` back to `"label"` drops the

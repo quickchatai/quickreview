@@ -23,7 +23,7 @@ import type { StateStore } from "../state.js";
 // escaping implementation (`&` first, or the other two double-escape).
 import { escapeMrkdwn } from "./messages.js";
 import { claimPost, decideReply } from "./policy.js";
-import type { SlackWebApi } from "./types.js";
+import type { SlackPostResult, SlackWebApi } from "./types.js";
 
 /** Slack message ts, always "1712345678.123456". */
 export const SLACK_TS_RE = /^\d{10}\.\d{6}$/;
@@ -77,16 +77,18 @@ export function truncateReply(text: string, max: number): string {
  * Has the daemon ever seen this thread? Either it opened the thread for a PR,
  * or a PERSON spoke to it there (the message's own ts, or the parent it
  * replied under). A bot's message or a user-less one (`dropped_echo`) is no
- * person speaking, so it never makes a thread known. `slack_events` has no
- * by-ts accessor on StateStore — this is a read-only probe over the table the
- * router owns.
+ * person speaking, and neither is a subtype event (`dropped_subtype`: a
+ * channel join, an edit, a deletion), even one carrying a person's id — the
+ * router counts only a plain message as a message — so neither makes a
+ * thread known. `slack_events` has no by-ts accessor on StateStore — this is
+ * a read-only probe over the table the router owns.
  */
 export function threadIsKnown(store: StateStore, channel: string, threadTs: string): boolean {
   if (store.slackThreadByRoot(channel, threadTs)) return true;
   const row = store.db
     .prepare(
       "SELECT 1 AS hit FROM slack_events WHERE channel = ? AND (ts = ? OR thread_ts = ?) " +
-        "AND disposition != 'dropped_echo' LIMIT 1",
+        "AND disposition NOT IN ('dropped_echo', 'dropped_subtype') LIMIT 1",
     )
     .get(channel, threadTs, threadTs) as { hit: number } | undefined;
   return row !== undefined;
@@ -169,11 +171,25 @@ export function makeSlackReply(
       return { ok: false, reason: `already replied for this command (idem_key ${idemKey})` };
     }
 
-    let result;
+    let result: SlackPostResult;
     try {
       result = await deps.api.postMessage({ channel, text, thread_ts: thread });
     } catch (err) {
-      result = { ok: false, error: (err as Error).message };
+      // A throw may come after Slack took the post: its delivery is unknown.
+      result = { ok: false, error: (err as Error).message, ambiguous: true };
+    }
+    if (!result.ok && result.ambiguous) {
+      // Slack may hold this reply. The claim stays as it is — unsettled, still
+      // spending its budget, still blocking a second post for this command —
+      // and only the error is noted, as announce.ts does for an unknown create.
+      const error = result.error ?? "unknown";
+      store.noteSlackPostUnknown(idemKey, error);
+      log(`[slack] reply to ${thread}: delivery unknown: ${error}`);
+      return {
+        ok: false,
+        delivery: "unknown",
+        reason: `slack delivery unknown: ${error} — the reply may already be in the thread, so it is not resent`,
+      };
     }
     store.settleSlackPost(idemKey, {
       ts: result.ts ?? null,

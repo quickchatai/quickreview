@@ -7,7 +7,7 @@ import {
   roundStageDeadlines,
 } from "@quickchatai/pi-quickreview/src/round-stage-deadlines.js";
 import Database from "better-sqlite3";
-import { chmodSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { OpenVikingStatus } from "./openviking/types.js";
 import type { ArchiveStatus } from "./archive/status.js";
@@ -59,11 +59,13 @@ import {
   type VerdictPassEntry,
 } from "@quickchatai/pi-quickreview/src/types.js";
 import {
+  authorRepliedSinceReview,
   standingLifecycleState,
   standingVerdict as standingReviewVerdict,
 } from "@quickchatai/pi-quickreview/src/standing-review.js";
 import { canonicalLensIds } from "@quickchatai/pi-quickreview/src/lensids.js";
 import { postingKeyHead } from "./posting-receipt.js";
+import { opsDay, zoneDayBounds } from "./eod.js";
 import { WITHHOLD_WORDS } from "@quickchatai/pi-quickreview/src/postingpolicy.js";
 
 /** The lifecycle states a PR can occupy. There is no "awaiting human" member:
@@ -269,7 +271,8 @@ export interface PrStateRow {
    * — a lapsed session pause reads 0. */
   paused: number;
   /** Who holds the pause and until when (null = until resumed; operator
-   * only); all null when not paused. */
+   * only). Null when never paused or resumed; a lapsed session pause reads
+   * `paused: 0` but still carries the metadata it was stored with. */
   pause_issuer: LeverIssuer | null;
   pause_expires_at: string | null;
   pause_reason: string | null;
@@ -319,7 +322,7 @@ export type CancelCause =
    * inferred as benign: unknown is unknown. */
   | "unknown";
 
-export const CANCEL_CAUSES: readonly CancelCause[] = [
+export const CANCEL_CAUSES = [
   "orphan_sweep",
   "deadline_overrun",
   "lost_prompt",
@@ -331,7 +334,13 @@ export const CANCEL_CAUSES: readonly CancelCause[] = [
   "operator",
   "no_new_evidence",
   "unknown",
-];
+] as const satisfies readonly CancelCause[];
+
+// Exhaustiveness: every CancelCause must be listed in CANCEL_CAUSES.
+const _cancelCausesExhaustive: Exclude<CancelCause, (typeof CANCEL_CAUSES)[number]> extends never
+  ? true
+  : never = true;
+void _cancelCausesExhaustive;
 
 /**
  * The causes that deserve a human.
@@ -372,15 +381,23 @@ export function cancelCauseLabel(cause: string | null | undefined): string {
 
 /** A round's stored `executed_passes`, parsed; null = unknown (absent or
  * unparseable — an unparseable stored value reads as unknown, matching the
- * input side). */
+ * input side). Each pass's tier comes back in the ladder's spelling, as the
+ * round's `validate_tier` does (`shownTier`): the row keeps the name the
+ * session wrote, and a name that is no tier passes through. */
 export function parseExecutedPasses(raw: string | null | undefined): VerdictPassEntry[] | null {
   if (!raw) return null;
+  let parsed: unknown;
   try {
-    const parsed = JSON.parse(raw) as unknown;
-    return Array.isArray(parsed) ? (parsed as VerdictPassEntry[]) : null;
+    parsed = JSON.parse(raw) as unknown;
   } catch {
     return null;
   }
+  if (!Array.isArray(parsed)) return null;
+  return (parsed as VerdictPassEntry[]).map((p) =>
+    p !== null && typeof p === "object" && typeof p.tier === "string"
+      ? { ...p, tier: foldTier(p.tier) ?? p.tier }
+      : p,
+  );
 }
 
 /** One cause's tally, as every cancellation surface reports it. */
@@ -397,14 +414,24 @@ export function cancellationOrder(a: CancellationTally, b: CancellationTally): n
   return Number(b.loud) - Number(a.loud) || b.count - a.count || a.cause.localeCompare(b.cause);
 }
 
+/** What the spend rule reads of a round: its price and its measured tokens.
+ * Cache reads are measured tokens like the others; a row read before the
+ * column, or built without it, has none. */
+export type RoundSpendFields = Pick<RoundRow, "est_usd" | "tokens_in" | "tokens_out"> &
+  Partial<Pick<RoundRow, "tokens_cache_read">>;
+
 /** Is this round's spend unknown: tokens recorded and no price beside them?
  * A round on a model pi has no price for is one (its `est_usd` is NULL: pi
  * stamps such calls at 0, which is not free), and so is an older row whose
- * transcripts carried no cost object. The word for both is "unknown". A row
- * with no tokens was never measured and is not counted: nothing says it
- * spent anything. */
-export function spendIsUnknown(r: Pick<RoundRow, "est_usd" | "tokens_in" | "tokens_out">): boolean {
-  return r.est_usd === null && ((r.tokens_in ?? 0) > 0 || (r.tokens_out ?? 0) > 0);
+ * transcripts carried no cost object. The word for both is "unknown". Any
+ * measured token counts, a cache read included: a round whose every input
+ * was a cache hit still spent. A row with no tokens was never measured and is
+ * not counted: nothing says it spent anything. */
+export function spendIsUnknown(r: RoundSpendFields): boolean {
+  return (
+    r.est_usd === null &&
+    ((r.tokens_in ?? 0) > 0 || (r.tokens_out ?? 0) > 0 || (r.tokens_cache_read ?? 0) > 0)
+  );
 }
 
 /** Spend and measured tokens summed over `rounds`. Expired rounds count:
@@ -415,9 +442,7 @@ export function spendIsUnknown(r: Pick<RoundRow, "est_usd" | "tokens_in" | "toke
  * (`spendIsUnknown`) adds nothing to it and is counted in
  * `unknown_spend_rounds` instead, so a reader never takes a missing price
  * for $0. Say the two together (`spendText`). */
-export function roundUsage(
-  rounds: readonly Pick<RoundRow, "est_usd" | "tokens_in" | "tokens_out">[],
-): {
+export function roundUsage(rounds: readonly RoundSpendFields[]): {
   spend_usd: number;
   unknown_spend_rounds: number;
   tokens_in: number;
@@ -498,7 +523,8 @@ export interface BackfillPrMetaRow {
  *              `computeTier` never returns it for a Slack user.
  * A retired legacy spelling is accepted on input and folded to `owner` by
  * `foldSlackTier` — accepted on read, never emitted. */
-export type SlackTier = "anyone" | "author" | "owner" | "system" | "ignored";
+const SLACK_TIERS = ["anyone", "author", "owner", "system", "ignored"] as const;
+export type SlackTier = (typeof SLACK_TIERS)[number];
 
 /**
  * Parse a persisted tier string into the current vocabulary. The retired
@@ -511,12 +537,8 @@ export type SlackTier = "anyone" | "author" | "owner" | "system" | "ignored";
  */
 export function foldSlackTier(raw: unknown): SlackTier | null {
   if (raw === "owner_legacy") return "owner"; // legacy — accepted on input, never emitted
-  return raw === "anyone" ||
-    raw === "author" ||
-    raw === "owner" ||
-    raw === "system" ||
-    raw === "ignored"
-    ? raw
+  return typeof raw === "string" && (SLACK_TIERS as readonly string[]).includes(raw)
+    ? (raw as SlackTier)
     : null;
 }
 
@@ -666,6 +688,32 @@ export type DrainState =
       hold: boolean;
     };
 
+/** The key of `owed_base_rechecks`: one row per PR and advance, and an advance
+ * is its branch and its range. Two branches can reach one commit, and so can two
+ * pushes on one branch (a push, a rewind, the same commit pushed again): each
+ * range is its own question. */
+const OWED_BASE_RECHECK_KEY = ["pr", "branch", "before_sha", "after_sha"] as const;
+
+const OWED_BASE_RECHECK_COLUMNS_SQL = `(
+  pr              INTEGER NOT NULL,
+  branch          TEXT NOT NULL,
+  before_sha      TEXT NOT NULL,
+  after_sha       TEXT NOT NULL,
+  attempts        INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at TEXT NOT NULL,
+  last_error      TEXT,
+  created_at      TEXT NOT NULL,
+  PRIMARY KEY (${OWED_BASE_RECHECK_KEY.join(", ")})
+)`;
+
+export const SESSION_COMMAND_STATUSES = [
+  "pending",
+  "running",
+  "acked",
+  "failed",
+  "cancelled",
+] as const;
+
 const SESSION_COMMAND_COLUMNS_SQL = `(
   id             TEXT PRIMARY KEY,
   pr             INTEGER NOT NULL,
@@ -675,7 +723,7 @@ const SESSION_COMMAND_COLUMNS_SQL = `(
   payload_sha256 TEXT NOT NULL,
   payload_path   TEXT NOT NULL,
   inject_path    TEXT NOT NULL,
-  status         TEXT NOT NULL CHECK (status IN ('pending', 'running', 'acked', 'failed', 'cancelled')),
+  status         TEXT NOT NULL CHECK (status IN (${SESSION_COMMAND_STATUSES.map((v) => `'${v}'`).join(", ")})),
   owner_token    TEXT,
   attempt        INTEGER NOT NULL DEFAULT 0,
   recovery_attempts INTEGER NOT NULL DEFAULT 0,
@@ -720,17 +768,14 @@ const BLOCKING_SESSION_COMMAND_SQL = `(
   )
 )`;
 
+/** The assignments that end a pause; manual resume and expiry share them. */
+const CLEAR_PAUSE_SQL =
+  "paused = 0, pause_issuer = NULL, pause_expires_at = NULL, pause_reason = NULL, pause_since = NULL";
+
 /** Does any once-per-key mark row (an events payload `{key, …}`) carry
  * `key`? An empty or unparseable payload carries none. */
 function someMarkHasKey(rows: ReadonlyArray<{ payload: string | null }>, key: string): boolean {
-  return rows.some((r) => {
-    if (!r.payload) return false;
-    try {
-      return (JSON.parse(r.payload) as { key?: unknown }).key === key;
-    } catch {
-      return false;
-    }
-  });
+  return rows.some((r) => readStringField(r.payload, "key") === key);
 }
 
 /** A lever hold as stored (a pause on a PR row, the drain row): null when
@@ -778,6 +823,13 @@ export type EscalationRecoveryInput = Omit<
   EscalationRecoveryRow,
   "phase" | "last_error" | "next_attempt_at" | "updated_at"
 >;
+
+/** One base advance: the branch and the range it moved over. */
+export interface BaseAdvanceRange {
+  branch: string;
+  before: string;
+  after: string;
+}
 
 /** A base-advance recheck owed after a failed read (`owed_base_rechecks`). */
 export interface OwedBaseRecheckRow {
@@ -863,7 +915,7 @@ CREATE TABLE IF NOT EXISTS bot_comments (
 );
 -- The per-PR count of the bot's comments (qcr why, the outcome capture's
 -- signature) read the whole table; closed-PR history stays live here, so it
--- must stop costing a scan (docs/archiving.md §9.7).
+-- must stop costing a scan.
 CREATE INDEX IF NOT EXISTS bot_comments_pr ON bot_comments(pr);
 CREATE TABLE IF NOT EXISTS backfill_pr_meta (
   pr INTEGER PRIMARY KEY,
@@ -1075,18 +1127,8 @@ CREATE TABLE IF NOT EXISTS rechecks (
 -- A base-advance recheck question whose reads failed: owed, and asked again
 -- at next_attempt_at by the reconcile pass (retryOwedBaseRechecks), so a
 -- transient GitHub error never drops it. One row per PR and advance; the
--- branch is part of the advance, since two branches can reach one commit.
-CREATE TABLE IF NOT EXISTS owed_base_rechecks (
-  pr              INTEGER NOT NULL,
-  branch          TEXT NOT NULL,
-  before_sha      TEXT NOT NULL,
-  after_sha       TEXT NOT NULL,
-  attempts        INTEGER NOT NULL DEFAULT 0,
-  next_attempt_at TEXT NOT NULL,
-  last_error      TEXT,
-  created_at      TEXT NOT NULL,
-  PRIMARY KEY (pr, branch, after_sha)
-);
+-- branch and the range are the advance (OWED_BASE_RECHECK_KEY).
+CREATE TABLE IF NOT EXISTS owed_base_rechecks ${OWED_BASE_RECHECK_COLUMNS_SQL};
 -- Rendered non-push questions remain owed independently of capped active wakes.
 CREATE TABLE IF NOT EXISTS recheck_deliveries (
   pr INTEGER NOT NULL,
@@ -1412,7 +1454,7 @@ CREATE TABLE IF NOT EXISTS slack_cooldowns (
   fold_count    INTEGER NOT NULL DEFAULT 0,
   bypassed      INTEGER NOT NULL DEFAULT 0
 );
--- Archiving (docs/archiving.md §8.1): one row per PR the archiver
+-- Archiving: one row per PR the archiver
 -- has started on. The row is committed BEFORE the first byte of a PR leaves,
 -- with the newest original mtime among the transcripts it is about to move
 -- (max_mtime_ms) — that arms the receipt guard (an archived receipt reads
@@ -1433,14 +1475,14 @@ CREATE TABLE IF NOT EXISTS archive_prs (
   last_error       TEXT,
   updated_at       TEXT NOT NULL
 );
--- The DB mover's watermarks (docs/archiving.md §9.2): 'events.last_id',
+-- The DB mover's watermarks: 'events.last_id',
 -- 'deliveries.last_rowid'. Absent = nothing moved yet.
 CREATE TABLE IF NOT EXISTS archive_marks (
   name  TEXT PRIMARY KEY,
   value NOT NULL
 );
 -- Event rows moved to the archive DB, per (kind, UTC day), updated in the
--- same transaction as the live delete (docs/archiving.md §9.4): what keeps the
+-- same transaction as the live delete: what keeps the
 -- all-time window of qcr metrics continuous.
 CREATE TABLE IF NOT EXISTS archived_event_counts (
   kind TEXT NOT NULL,
@@ -1631,7 +1673,7 @@ function readBooleanField(payload: string | null, field: string): boolean | unde
 }
 
 /** Durable command lifecycle at the daemon→Pi boundary. */
-export type SessionCommandStatus = "pending" | "running" | "acked" | "failed" | "cancelled";
+export type SessionCommandStatus = (typeof SESSION_COMMAND_STATUSES)[number];
 export type SessionCommandKind = "round" | "wake" | "answer" | "legacy";
 
 /** One durable daemon→Pi command. `next_check_at` is non-null in every state so
@@ -1732,11 +1774,13 @@ export function recheckWakeReason(trigger: string): string {
   return `${RECHECK_WAKE_PREFIX}${trigger}`;
 }
 
-/** The one held-wake reason a sweep raises again — the
+/** The one held-wake reason a sweep raises again from its trigger — the
  * reconcile push backstop (`reconcile.ts`) re-asks an APPROVE-standing PR's
  * delta at its current head whenever that push question is unclaimed. A
- * `recheck:ci` or `recheck:base_advance` nudge has no such sweep: once
- * evicted, only an identical webhook can ask it again. */
+ * `recheck:ci` or `recheck:base_advance` nudge has no such backstop; its claim
+ * is kept instead, with its rendered question saved in `recheck_deliveries`,
+ * and once evicted the reconcile receipt sweep delivers that saved payload
+ * again when it finds the nudge never landed. */
 export const RECHECK_WITH_BACKSTOP_WAKE_REASON = recheckWakeReason("push");
 
 /** The held-wake reason of an author reply in a bot thread. Each one is a
@@ -1815,21 +1859,48 @@ export interface RecheckClaimRow {
  * state.db and its WAL files are the daemon's alone: where the
  * model's tools run as another uid they share the state directory's group, and
  * the database holds every PR's records. SQLite creates the -wal and -shm files
- * with the database file's mode, so the three are set once here. Best effort: a
- * file another uid owns is left as it is.
+ * with the database file's mode, so the three are set once here. A file another
+ * uid owns cannot be changed and is left as it is, but never silently: each
+ * one that still grants its group or others any access — or whose mode cannot
+ * be read — is returned, and the store names them (`StateStore.notPrivate`).
  */
-function ownerOnly(path: string): void {
+function ownerOnly(path: string): string[] {
+  const exposed: string[] = [];
   for (const f of [path, `${path}-wal`, `${path}-shm`]) {
     try {
       chmodSync(f, 0o600);
     } catch {
-      // absent, or not ours to change
+      // absent, or not ours to change: its mode says which
+    }
+    try {
+      if ((statSync(f).mode & 0o077) !== 0) exposed.push(f);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") exposed.push(f);
     }
   }
+  return exposed;
 }
+
+/** The field assignments that retire a review failure's debt (named `@ts`
+ * and `@recovery`): one text for every recovery route. */
+const RETIRE_FAILURE_SET = `work_owed=0, recovered_at=@ts, recovery=@recovery,
+                next_action='closed', next_retry_at=NULL, updated_at=@ts`;
+
+/** The round-liveness admission of a command replay: a round prompt is only
+ * (re)offered while its round is still running. Spliced into every replay
+ * UPDATE on `session_commands`, so the rule has one text. */
+const ROUND_LIVE_SQL = `(kind != 'round' OR EXISTS (
+              SELECT 1 FROM rounds r
+               WHERE r.pr = session_commands.pr AND r.round_no = session_commands.round_no
+                 AND r.status = 'running'))`;
 
 export class StateStore {
   readonly db: Database.Database;
+  /** The store's files (the database, its -wal and -shm) that could not be
+   * made private: another uid owns them and their group or others keep some
+   * access. Empty when all of them are the daemon's alone. The daemon says
+   * each at start (wire.ts); nothing here refuses to open them. */
+  readonly notPrivate: readonly string[];
 
   constructor(
     readonly path: string,
@@ -1838,7 +1909,7 @@ export class StateStore {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     this.db = new Database(path);
     this.db.pragma("journal_mode = WAL");
-    if (path !== ":memory:") ownerOnly(path);
+    this.notPrivate = path !== ":memory:" ? ownerOnly(path) : [];
     // The inject bridge is a second WAL writer. A short daemon-side wait keeps
     // routine cross-process commits from turning into partial handoffs while
     // preserving a finite failure that supervisor health can expose. The wait
@@ -1871,6 +1942,11 @@ export class StateStore {
       // (config.toml, scripts/, dist/, …) despite the column's name.
       "ALTER TABLE rounds ADD COLUMN git_config_fingerprint TEXT",
       "ALTER TABLE bot_comments ADD COLUMN round_no INTEGER",
+      // The comment an inline reply answered (GitHub's in_reply_to_id, the
+      // thread's root). NULL for a thread's root — and for a row registered
+      // before the column, or by a write that did not know: those read as
+      // roots, so `qcr why`'s thread count can only be high for old rows.
+      "ALTER TABLE bot_comments ADD COLUMN in_reply_to INTEGER",
       // Measured usage — nullable, additive.
       "ALTER TABLE rounds ADD COLUMN tokens_in INTEGER",
       "ALTER TABLE rounds ADD COLUMN tokens_out INTEGER",
@@ -1995,6 +2071,15 @@ export class StateStore {
       // recorded before the column (`fillLensIds`).
       "ALTER TABLE round_findings ADD COLUMN title TEXT",
       "ALTER TABLE round_findings ADD COLUMN lens_ids TEXT",
+      // The diff side a finding's anchor counts on: 'LEFT' when its line
+      // numbers the base's side, NULL on the default right side. A row from
+      // before the column reads as the right side, as it always did.
+      "ALTER TABLE round_findings ADD COLUMN side TEXT",
+      // A security candidate's outcome as the validator wrote it
+      // (`security_outcome`, the closed set): the one sign of a partial chain
+      // whose kind and word do not say so (`partialChainFindings`). NULL on a
+      // non-security entry and on a row recorded before the column.
+      "ALTER TABLE round_findings ADD COLUMN security_outcome TEXT",
       // The learner: the state a captured REVIEW was submitted
       // with (`approved` | `changes_requested` | `commented`, GitHub's own
       // word, lowercased). Nullable: inline and top-level comments have none,
@@ -2008,11 +2093,16 @@ export class StateStore {
     ])
       this.addColumn(ddl);
     this.migrateBotCommentNamespaces();
+    // How a registered bot comment is known (`registerGatedBotComment`): 1 the
+    // gate posted it, 0 only its author is known, NULL registered before this
+    // was recorded. After the namespace rebuild, which copies named columns.
+    this.addColumn("ALTER TABLE bot_comments ADD COLUMN gated INTEGER");
     this.db.exec("CREATE INDEX IF NOT EXISTS bot_comments_id ON bot_comments(comment_id)");
     this.migrateRecheckReceipts();
     this.migrateDrainHold();
     this.migrateBreakerHeal();
     this.migrateSessionCommandCancelledStatus();
+    this.migrateOwedBaseRecheckKey();
     this.runDataMigrations();
   }
 
@@ -2043,8 +2133,8 @@ export class StateStore {
     this.db.transaction(() => {
       this.db.exec(`CREATE TABLE bot_comments_namespace_upgrade (
         comment_id INTEGER NOT NULL,pr INTEGER NOT NULL,kind TEXT NOT NULL DEFAULT 'review_comment',
-        posted_at TEXT NOT NULL,round_no INTEGER,PRIMARY KEY(kind,comment_id));
-        INSERT INTO bot_comments_namespace_upgrade SELECT comment_id,pr,kind,posted_at,round_no FROM bot_comments;
+        posted_at TEXT NOT NULL,round_no INTEGER,in_reply_to INTEGER,PRIMARY KEY(kind,comment_id));
+        INSERT INTO bot_comments_namespace_upgrade SELECT comment_id,pr,kind,posted_at,round_no,in_reply_to FROM bot_comments;
         DROP TABLE bot_comments;
         ALTER TABLE bot_comments_namespace_upgrade RENAME TO bot_comments;
         CREATE INDEX bot_comments_pr ON bot_comments(pr);`);
@@ -2175,6 +2265,31 @@ export class StateStore {
         DROP TABLE session_commands_before_cancelled;
         ${SESSION_COMMAND_INDEXES_SQL}
       `);
+    })();
+  }
+
+  /** A store first made by a build that keyed `owed_base_rechecks` another way
+   * keeps that key through every later boot (CREATE TABLE IF NOT EXISTS changes
+   * nothing), and `oweBaseRecheck`'s ON CONFLICT then names a key the table does
+   * not have: every owed base recheck throws. Rebuild the table on the current
+   * key, every row copied; an older key was coarser, so no two rows meet. */
+  private migrateOwedBaseRecheckKey(): void {
+    const keys = (
+      this.db.pragma("table_info(owed_base_rechecks)") as Array<{ name: string; pk: number }>
+    )
+      .filter((c) => c.pk > 0)
+      .sort((a, b) => a.pk - b.pk)
+      .map((c) => c.name);
+    if (keys.join(",") === OWED_BASE_RECHECK_KEY.join(",")) return;
+    const columns =
+      "pr, branch, before_sha, after_sha, attempts, next_attempt_at, last_error, created_at";
+    this.db.transaction(() => {
+      this.db.exec(`
+        CREATE TABLE owed_base_rechecks_key_upgrade ${OWED_BASE_RECHECK_COLUMNS_SQL};
+        INSERT INTO owed_base_rechecks_key_upgrade (${columns})
+          SELECT ${columns} FROM owed_base_rechecks;
+        DROP TABLE owed_base_rechecks;
+        ALTER TABLE owed_base_rechecks_key_upgrade RENAME TO owed_base_rechecks;`);
     })();
   }
 
@@ -2416,9 +2531,7 @@ export class StateStore {
     if (!hold) return { changed: false };
     if (!mayLift(hold, by)) return { changed: false, refused: "held-by-operator" };
     this.db
-      .prepare(
-        "UPDATE pr_state SET paused = 0, pause_issuer = NULL, pause_expires_at = NULL, pause_reason = NULL, pause_since = NULL, updated_at = ? WHERE number = ?",
-      )
+      .prepare(`UPDATE pr_state SET ${CLEAR_PAUSE_SQL}, updated_at = ? WHERE number = ?`)
       .run(this.ts(), n);
     return { changed: true };
   }
@@ -2492,42 +2605,22 @@ export class StateStore {
     const started = this.now();
     const deadline = new Date(started.getTime() + deadlineMin * 60_000);
     const nextNo = this.nextRoundNo(pr);
-    const {
-      additions,
-      deletions,
-      changed_files,
-      trigger_ts,
-      validate_tier,
-      pass_plan,
-      addable_passes,
-      ...followUp
-    } = meta;
     const info = this.db
       .prepare(
         `INSERT INTO rounds (pr, round_no, round_type, lenses, started_at, deadline_at, status,
-                             additions, deletions, changed_files, trigger_ts, validate_tier, pass_plan, addable_passes,
                              preflight_posting_state)
-         VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, 'none')`,
+         VALUES (?, ?, ?, ?, ?, ?, 'running', 'none')`,
       )
-      .run(
-        pr,
-        nextNo,
-        roundType,
-        lenses.join(","),
-        started.toISOString(),
-        deadline.toISOString(),
-        additions ?? null,
-        deletions ?? null,
-        changed_files ?? null,
-        trigger_ts ?? null,
-        validate_tier ?? null,
-        pass_plan ? JSON.stringify(pass_plan) : null,
-        addable_passes ? JSON.stringify(addable_passes) : null,
-      );
+      .run(pr, nextNo, roundType, lenses.join(","), started.toISOString(), deadline.toISOString());
     const id = Number(info.lastInsertRowid);
-    // The follow-up columns ride the same meta, written only when
-    // given, so a round started without them keeps them NULL.
-    this.setRoundMeta(id, followUp);
+    // Every meta column rides the one serializer (`setRoundMeta`), written
+    // only when given, so a round started without them keeps them NULL. A null
+    // plan stays NULL (not the JSON text "null").
+    this.setRoundMeta(id, {
+      ...meta,
+      pass_plan: meta.pass_plan ?? undefined,
+      addable_passes: meta.addable_passes ?? undefined,
+    });
     return id;
   }
 
@@ -2973,17 +3066,20 @@ export class StateStore {
       `INSERT INTO round_findings
          (pr, round_id, round_no, head_sha, finding_key, path, line, lens, tier, unplanned,
           severity, confidence, reachability, kind, disposition, axis, word, reason, evidence,
-          posted_as, raised_in_round, thread_id, recorded_at, title, lens_ids)
+          posted_as, raised_in_round, thread_id, recorded_at, title, lens_ids, side,
+          security_outcome)
        VALUES
          (@pr, @round_id, @round_no, @head_sha, @finding_key, @path, @line, @lens, @tier, @unplanned,
           @severity, @confidence, @reachability, @kind, @disposition, @axis, @word, @reason, @evidence,
-          @posted_as, @raised_in_round, @thread_id, @recorded_at, @title, @lens_ids)
+          @posted_as, @raised_in_round, @thread_id, @recorded_at, @title, @lens_ids, @side,
+          @security_outcome)
        ON CONFLICT(pr, round_no, finding_key) DO UPDATE SET
          round_id=@round_id, head_sha=@head_sha, path=@path, line=@line, lens=@lens, tier=@tier,
          unplanned=@unplanned, severity=@severity, confidence=@confidence, reachability=@reachability,
          kind=@kind, disposition=@disposition, axis=@axis, word=@word, reason=@reason,
          evidence=@evidence, posted_as=@posted_as, raised_in_round=@raised_in_round,
-         thread_id=@thread_id, recorded_at=@recorded_at, title=@title, lens_ids=@lens_ids`,
+         thread_id=@thread_id, recorded_at=@recorded_at, title=@title, lens_ids=@lens_ids,
+         side=@side, security_outcome=@security_outcome`,
     );
     const write = this.db.transaction((rows: readonly RoundFindingInput[]) => {
       for (const f of rows) {
@@ -3067,15 +3163,16 @@ export class StateStore {
   /** The `partial-chain` records on a PR — exploit chains with more than
    * one unproven hop, never posted — newest round first, at most `limit`.
    * The chain's `delta` row reads them as unconfirmed leads. A partial chain
-   * is told by its kind (the lens judged it partial) or by the validator's
-   * DOUBTED word `partial-chain` on a chain the lens wrote `exploit-chain`,
-   * as secevidence.ts `isPartialChain` tells one; `security_outcome` has no
-   * column here. */
+   * is told by its kind (the lens judged it partial), by the validator's
+   * DOUBTED word `partial-chain` on a chain the lens wrote `exploit-chain`, or
+   * by the validator's written outcome alone (`security_outcome`, stored on
+   * the closed set), as secevidence.ts `isPartialChain` tells one. */
   partialChainFindings(pr: number, limit = 10): RoundFindingRow[] {
     return this.db
       .prepare(
         `SELECT * FROM round_findings WHERE pr = ?
-          AND (kind LIKE 'partial-chain%' OR lower(trim(coalesce(word, ''))) = 'partial-chain')
+          AND (kind LIKE 'partial-chain%' OR lower(trim(coalesce(word, ''))) = 'partial-chain'
+            OR security_outcome = 'partial-chain')
           ORDER BY round_no DESC, id DESC LIMIT ?`,
       )
       .all(pr, Math.max(0, limit)) as RoundFindingRow[];
@@ -3303,9 +3400,10 @@ export class StateStore {
     // `expireOverdueRounds` only reaches it once the PR has closed or
     // verdicted on a later round, and a PR whose ONLY round blew its deadline
     // satisfies neither. A NULL `finished_at` would leave a row whose
-    // "duration" grows forever. The status is deliberately NOT
-    // changed to `expired` here — that would drop the round from spend and
-    // every other aggregate, hiding tokens this round really burned.
+    // "duration" grows forever. The status is deliberately NOT changed to
+    // `expired` here: `overdue` marks a round that blew its deadline and
+    // has not yet been superseded, and `expireOverdueRounds` owns that
+    // transition (expired rounds still count in spend).
     this.db
       .prepare(
         "UPDATE rounds SET status = 'overdue', finished_at = COALESCE(finished_at, ?) WHERE id = ?",
@@ -3982,10 +4080,7 @@ export class StateStore {
             AND next_check_at=@observed_next
             -- A round prompt is only ever re-offered while its round is still
             -- running (the rule queuePrCommand applies at birth).
-            AND (kind != 'round' OR EXISTS (
-              SELECT 1 FROM rounds r
-               WHERE r.pr = session_commands.pr AND r.round_no = session_commands.round_no
-                 AND r.status = 'running'))`,
+            AND ${ROUND_LIVE_SQL}`,
         )
         .run({
           id,
@@ -4062,10 +4157,7 @@ export class StateStore {
               updated_at=@ts, next_check_at=@next_check_at, unknown_checks=0, redeliveries=0,
               started_at=NULL, settled_at=NULL, failed_at=NULL, failure=NULL
         WHERE id=@id AND status IN ('acked', 'failed')
-          AND (kind != 'round' OR EXISTS (
-            SELECT 1 FROM rounds r
-             WHERE r.pr = session_commands.pr AND r.round_no = session_commands.round_no
-               AND r.status = 'running'))
+          AND ${ROUND_LIVE_SQL}
           AND NOT EXISTS (
             SELECT 1 FROM session_commands active
              WHERE active.session=session_commands.session
@@ -4104,10 +4196,7 @@ export class StateStore {
                 recovery_attempts=recovery_attempts+1, not_before=@not_before
           WHERE id=@id AND status='running'
             AND (@owner IS NULL OR owner_token=@owner)
-            AND (kind != 'round' OR EXISTS (
-              SELECT 1 FROM rounds r
-               WHERE r.pr = session_commands.pr AND r.round_no = session_commands.round_no
-                 AND r.status = 'running'))`,
+            AND ${ROUND_LIVE_SQL}`,
         )
         .run({ id, owner: ownerToken, ts, next: nextCheckAt, not_before: notBefore }).changes === 1
     );
@@ -4162,9 +4251,10 @@ export class StateStore {
    * goes, goes in this order: push recheck nudges, oldest first — the only
    * class a sweep re-raises (the reconcile push backstop asks the question
    * again once its claim is released); then every other ordinary wake,
-   * oldest first, a ci or base-advance recheck among them (nothing re-asks
-   * those, so they get no priority to go). Every evicted recheck's claim is
-   * released for pushes; CI/base questions retain their exact payload.
+   * oldest first, a ci or base-advance recheck among them (no backstop
+   * re-raises those from their trigger, so they get no priority to go). An
+   * evicted push recheck's claim is released; a CI/base question keeps its
+   * claim and its exact payload, which the receipt sweep delivers again.
    * Must run inside the caller's transaction with the capped-wake delete. */
   private trimHeldWakes(pr: number, cap = MAX_HELD_WAKES): EvictedWake[] {
     const protectedCount = (
@@ -4333,9 +4423,16 @@ export class StateStore {
     return claim(pr);
   }
 
-  ackHeldWakeBatch(ids: number[], token: string): boolean {
+  /** Run `apply` only when this token owns EVERY id of the batch (all or
+   * nothing); `apply` returns the number of rows it changed, which must be all. */
+  private withOwnedHeldWakeBatch(
+    ids: number[],
+    token: string,
+    what: string,
+    apply: (holes: string) => number,
+  ): boolean {
     if (ids.length === 0) return false;
-    const ack = this.db.transaction((): boolean => {
+    return this.db.transaction((): boolean => {
       const holes = ids.map(() => "?").join(",");
       const owned = (
         this.db
@@ -4345,39 +4442,38 @@ export class StateStore {
           .get(...ids, token) as { c: number }
       ).c;
       if (owned !== ids.length) return false;
-      const deleted = this.db
-        .prepare(`DELETE FROM pending_wakes WHERE id IN (${holes}) AND claim_token = ?`)
-        .run(...ids, token).changes;
-      if (deleted !== ids.length)
-        throw new Error(`held-wake batch ack lost ${deleted}/${ids.length} rows`);
+      const changed = apply(holes);
+      if (changed !== ids.length)
+        throw new Error(`held-wake batch ${what} lost ${changed}/${ids.length} rows`);
       return true;
-    });
-    return ack();
+    })();
+  }
+
+  ackHeldWakeBatch(ids: number[], token: string): boolean {
+    return this.withOwnedHeldWakeBatch(
+      ids,
+      token,
+      "ack",
+      (holes) =>
+        this.db
+          .prepare(`DELETE FROM pending_wakes WHERE id IN (${holes}) AND claim_token = ?`)
+          .run(...ids, token).changes,
+    );
   }
 
   releaseHeldWakeBatch(ids: number[], token: string): boolean {
-    if (ids.length === 0) return false;
-    const release = this.db.transaction((): boolean => {
-      const holes = ids.map(() => "?").join(",");
-      const owned = (
+    return this.withOwnedHeldWakeBatch(
+      ids,
+      token,
+      "release",
+      (holes) =>
         this.db
           .prepare(
-            `SELECT COUNT(*) AS c FROM pending_wakes WHERE id IN (${holes}) AND claim_token = ?`,
-          )
-          .get(...ids, token) as { c: number }
-      ).c;
-      if (owned !== ids.length) return false;
-      const changed = this.db
-        .prepare(
-          `UPDATE pending_wakes SET claim_token=NULL, claimed_at=NULL
+            `UPDATE pending_wakes SET claim_token=NULL, claimed_at=NULL
           WHERE id IN (${holes}) AND claim_token = ?`,
-        )
-        .run(...ids, token).changes;
-      if (changed !== ids.length)
-        throw new Error(`held-wake batch release lost ${changed}/${ids.length} rows`);
-      return true;
-    });
-    return release();
+          )
+          .run(...ids, token).changes,
+    );
   }
 
   /** Explicit destructive cleanup for a closed PR; never use for delivery. */
@@ -4425,7 +4521,8 @@ export class StateStore {
       this.db
         .prepare(
           `SELECT COUNT(*) AS n FROM rounds
-            WHERE est_usd IS NULL AND (COALESCE(tokens_in, 0) > 0 OR COALESCE(tokens_out, 0) > 0)`,
+            WHERE est_usd IS NULL AND (COALESCE(tokens_in, 0) > 0 OR COALESCE(tokens_out, 0) > 0
+              OR COALESCE(tokens_cache_read, 0) > 0)`,
         )
         .get() as { n: number }
     ).n;
@@ -4547,25 +4644,90 @@ export class StateStore {
     }
   }
 
-  /** The review ids this daemon recorded posting for ONE pr — the
-   * per-review ledger, read as a trace by the ungated-review audit.
-   * Scoped per PR (unlike `importedReviewIds`) because the audit asks a
-   * per-PR question and a global set would let one PR's row vouch for another. */
-  /** Every inline review-comment id the daemon registered as its own on this PR
-   * (`bot_comments`, kind `review_comment`): an issue comment may share the
-   * number and is a different comment. */
-  botCommentIds(pr: number): Set<number> {
+  /** Every inline review-comment id the gate posted on this PR
+   * (`bot_comments`, kind `review_comment`, `registerGatedBotComment`): an
+   * issue comment may share the number and is a different comment, and a
+   * comment known only by its author (`registerBotComment`) is not the gate's.
+   * A row registered before that was recorded (`gated` NULL) counts, as every
+   * registration did then. */
+  gatedCommentIds(pr: number): Set<number> {
     const rows = this.db
-      .prepare("SELECT comment_id AS id FROM bot_comments WHERE pr = ? AND kind = 'review_comment'")
+      .prepare(
+        `SELECT comment_id AS id FROM bot_comments
+          WHERE pr = ? AND kind = 'review_comment' AND (gated IS NULL OR gated = 1)`,
+      )
       .all(pr) as Array<{ id: number }>;
     return new Set(rows.map((r) => r.id));
   }
 
+  /** The bot's inline review threads on one PR: its root inline comments.
+   * A reply it posted in a thread (`in_reply_to` set) and a submitted
+   * review's own body are registry rows, not threads. */
+  botThreadCount(pr: number): number {
+    return (
+      this.db
+        .prepare(
+          "SELECT COUNT(*) AS c FROM bot_comments WHERE pr = ? AND kind = 'review_comment' AND in_reply_to IS NULL",
+        )
+        .get(pr) as { c: number }
+    ).c;
+  }
+
+  /** The review ids this daemon recorded posting for ONE pr — the
+   * per-review ledger, read as a trace by the ungated-review audit.
+   * Scoped per PR (unlike `importedReviewIds`) because the audit asks a
+   * per-PR question and a global set would let one PR's row vouch for another. */
   postedReviewIds(pr: number): Set<number> {
     const rows = this.db
       .prepare("SELECT gh_review_id AS id FROM rounds WHERE pr = ? AND gh_review_id IS NOT NULL")
       .all(pr) as Array<{ id: number }>;
     return new Set(rows.map((r) => r.id));
+  }
+
+  /** How many posts the daemon's post ops landed for one command on `pr`: its
+   * `ipc_post` audit rows (src/postops.ts `audit`) whose outcome says the post
+   * is on GitHub. A dry-run record, a refusal or a failure is none. What a
+   * worker's own count stands for once the daemon that heard it is gone. */
+  commandPostsLanded(pr: number, commandId: string): number {
+    return (
+      this.db
+        .prepare(
+          `SELECT COUNT(*) AS n FROM events
+            WHERE kind = 'ipc_post' AND pr = ? AND json_valid(payload)
+              AND json_extract(payload, '$.command_id') = ?
+              AND json_extract(payload, '$.outcome') IN ('posted', 'posted-from-marker')`,
+        )
+        .get(pr, commandId) as { n: number }
+    ).n;
+  }
+
+  /**
+   * Whether the daemon's post route sent a review the session asked for as
+   * `event` at `headSha` on `pr`, at or after `sinceIso` (null: any time): an
+   * `ipc_post` audit row (src/postops.ts `audit`) whose outcome says it is on
+   * GitHub, or, in a dry-run install, that the gate recorded it. The event is
+   * the one asked for, so a change request guard 1 softened to a COMMENT
+   * still counts as a change request. A refusal, a failure, a deferral and a
+   * post answered by an earlier receipt write no such row.
+   */
+  reviewPostLanded(
+    pr: number,
+    q: { event: string; head_sha: string; since: string | null },
+  ): boolean {
+    return (
+      this.db
+        .prepare(
+          `SELECT 1 FROM events
+            WHERE kind = 'ipc_post' AND pr = ? AND json_valid(payload)
+              AND json_extract(payload, '$.outcome') IN
+                ('posted', 'posted-from-marker', 'posted-unconfirmed', 'dryrun')
+              AND json_extract(payload, '$.event') = ?
+              AND lower(json_extract(payload, '$.head_sha')) = lower(?)
+              AND (? IS NULL OR ts >= ?)
+            LIMIT 1`,
+        )
+        .get(pr, q.event, q.head_sha, q.since, q.since) !== undefined
+    );
   }
 
   /** Lowest round_no on a PR (null when it has no rounds) — the importer
@@ -4617,6 +4779,31 @@ export class StateStore {
       const update = this.db.prepare("UPDATE rounds SET round_no=? WHERE id=? AND backfilled=1");
       rows.forEach((row, i) => update.run(base + i, row.id));
     })();
+  }
+
+  /** The GitHub review ids of the imported (backfilled) rounds that have no
+   * trigger time: what a rerun may repair. */
+  untriggeredBackfilledReviewIds(): Set<number> {
+    const rows = this.db
+      .prepare(
+        "SELECT gh_review_id AS id FROM rounds WHERE backfilled = 1 AND gh_review_id IS NOT NULL AND trigger_ts IS NULL",
+      )
+      .all() as Array<{ id: number }>;
+    return new Set(rows.map((r) => r.id));
+  }
+
+  /** Give an imported round that has no trigger time the one a rerun found; its
+   * start is the trigger, as an import with one sets it. A trigger time already
+   * recorded is never overwritten. Returns whether the round changed. */
+  repairBackfilledTrigger(ghReviewId: number, triggerTs: string): boolean {
+    return (
+      this.db
+        .prepare(
+          `UPDATE rounds SET trigger_ts = @t, started_at = @t
+            WHERE gh_review_id = @id AND backfilled = 1 AND trigger_ts IS NULL`,
+        )
+        .run({ t: triggerTs, id: ghReviewId }).changes === 1
+    );
   }
 
   /** Insert one imported historical round. Returns false when the review was
@@ -4687,12 +4874,55 @@ export class StateStore {
    * round is a worse attribution than a live one and a far better one than
    * null. A RUNNING round wins over both — a comment arriving while a
    * round is in flight came out of that round, not the one before it.
+   *
+   * `inReplyTo` is the comment an inline reply answered (GitHub's
+   * `in_reply_to_id`, the thread's root): a reply is not a thread of its own
+   * (`botThreadCount`). The first registration keeps its round and time; a
+   * later one only fills in a reply target the row did not know yet — the
+   * webhook echo can register the daemon's own reply before the daemon does.
+   *
+   * This registers a comment the bot AUTHORED (`gated = 0`): the registry
+   * backfill and a webhook know a comment by its author, which says nothing
+   * of how it was written. A post the gate made is registered with
+   * `registerGatedBotComment` instead, and only that is evidence the
+   * ungated-review audit accepts (`gatedCommentIds`). A later authorship
+   * registration never takes that evidence away.
    */
   registerBotComment(
     commentId: number,
     pr: number,
     kind = "review_comment",
     roundNo?: number | null,
+    inReplyTo?: number | null,
+  ): void {
+    this.insertBotComment(commentId, pr, kind, roundNo, inReplyTo, false);
+  }
+
+  /**
+   * Register a comment the gate posted (or whose gated attempt a marker read
+   * confirmed landed): the same row as `registerBotComment`, marked as the
+   * gate's (`gated = 1`). A row its author's registration made first — the
+   * webhook or the backfill can see the comment before the post returns — is
+   * upgraded, keeping its round unless it had none. `inReplyTo` is as for
+   * `registerBotComment`.
+   */
+  registerGatedBotComment(
+    commentId: number,
+    pr: number,
+    kind = "review_comment",
+    roundNo?: number | null,
+    inReplyTo?: number | null,
+  ): void {
+    this.insertBotComment(commentId, pr, kind, roundNo, inReplyTo, true);
+  }
+
+  private insertBotComment(
+    commentId: number,
+    pr: number,
+    kind: string,
+    roundNo: number | null | undefined,
+    inReplyTo: number | null | undefined,
+    gated: boolean,
   ): void {
     const pick = (sql: string): number | null =>
       (this.db.prepare(sql).get(pr) as { round_no: number } | undefined)?.round_no ?? null;
@@ -4707,9 +4937,18 @@ export class StateStore {
       pick("SELECT round_no FROM rounds WHERE pr = ? ORDER BY id DESC LIMIT 1");
     this.db
       .prepare(
-        "INSERT OR IGNORE INTO bot_comments (comment_id, pr, kind, posted_at, round_no) VALUES (?, ?, ?, ?, ?)",
+        gated
+          ? `INSERT INTO bot_comments (comment_id, pr, kind, posted_at, round_no, in_reply_to, gated)
+               VALUES (?, ?, ?, ?, ?, ?, 1)
+             ON CONFLICT(kind, comment_id) DO UPDATE SET
+               gated = 1, round_no = COALESCE(bot_comments.round_no, excluded.round_no),
+               in_reply_to = COALESCE(bot_comments.in_reply_to, excluded.in_reply_to)`
+          : `INSERT INTO bot_comments (comment_id, pr, kind, posted_at, round_no, in_reply_to, gated)
+               VALUES (?, ?, ?, ?, ?, ?, 0)
+             ON CONFLICT(kind, comment_id) DO UPDATE SET
+               in_reply_to = COALESCE(bot_comments.in_reply_to, excluded.in_reply_to)`,
       )
-      .run(commentId, pr, kind, this.ts(), linked);
+      .run(commentId, pr, kind, this.ts(), linked, inReplyTo ?? null);
   }
 
   /** Legacy unqualified reads answer only when the numeric ID is unambiguous. */
@@ -4753,9 +4992,22 @@ export class StateStore {
    * Stamp the head this system reviewed. Moving to a NEW head replaces the
    * whole row — the author-reply memory belongs to the head it was seen at, so
    * carrying it forward would make the next round look like it already had new
-   * evidence. Re-stamping the SAME head only fills in the fields given and
-   * refreshes `reviewed_at`, which is what retires a reply that has now been
-   * answered.
+   * evidence. At the SAME head:
+   *   - a post (`posted_event` given: the gate's after-step) refreshes
+   *     `reviewed_at`, which is what retires a reply the post has now
+   *     answered. An APPROVE or REQUEST_CHANGES post is a decision of its own,
+   *     as GitHub reads it: it keeps none of an earlier review's `verdict` or
+   *     `round_no`, and until the verdict watcher records this round's the
+   *     mark reads what was just posted (standing-review.ts rule 3). A COMMENT
+   *     post changes no reviewer's standing decision on GitHub, so the
+   *     earlier one stands on the mark too until a verdict replaces it;
+   *   - a stamp without one (the verdict watcher, applying the decision of a
+   *     review already posted at this head) only fills in the fields given.
+   *     It keeps `reviewed_at` and the reply stamp: a reply the author left
+   *     on the posted review before its verdict was applied is new evidence
+   *     nothing has answered. With no post at this head (dry-run, or the
+   *     verdict's stamp is the first), the stamp is the review, and refreshes
+   *     both as a post does.
    */
   recordReviewedHead(
     pr: number,
@@ -4768,6 +5020,15 @@ export class StateStore {
   ): void {
     const prev = this.reviewedHead(pr);
     const same = prev?.head_sha === mark.head_sha;
+    const post = mark.posted_event !== undefined && mark.posted_event !== null;
+    // The exact spellings standing-review.ts reads as a decision.
+    const decides = mark.posted_event === "APPROVE" || mark.posted_event === "REQUEST_CHANGES";
+    // An earlier review's decision at this head stands unless this stamp
+    // posts a decision of its own.
+    const carry = same && !decides;
+    // Enriching a review already posted at this head: its time and the
+    // replies since stand.
+    const enrich = same && !post && prev.posted_event !== null;
     this.db
       .prepare(
         `INSERT INTO reviewed_heads (pr, head_sha, reviewed_at, verdict, posted_event, round_no, last_author_reply_at)
@@ -4779,11 +5040,11 @@ export class StateStore {
       .run({
         pr,
         head_sha: mark.head_sha,
-        reviewed_at: this.ts(),
-        verdict: mark.verdict ?? (same ? prev.verdict : null),
+        reviewed_at: enrich ? prev.reviewed_at : this.ts(),
+        verdict: mark.verdict ?? (carry ? prev.verdict : null),
         posted_event: mark.posted_event ?? (same ? prev.posted_event : null),
-        round_no: mark.round_no ?? (same ? prev.round_no : null),
-        last_author_reply_at: null,
+        round_no: mark.round_no ?? (carry ? prev.round_no : null),
+        last_author_reply_at: enrich ? prev.last_author_reply_at : null,
       });
   }
 
@@ -5124,13 +5385,21 @@ export class StateStore {
       const row = this.getPr(arg.pr);
       const successor = this.successorFor(arg.pr);
       // A human request already waiting in the queue keeps its identity and FIFO
-      // position; only an absent or system one is stamped with the failure's.
+      // position, beside an owed successor too (its head is still published);
+      // only an absent or system one is stamped with the failure's or the
+      // successor's.
       const keepQueuedHuman =
-        !successor &&
-        row?.state === "queued" &&
-        row.trigger_provenance === "human" &&
-        row.trigger_ts !== null;
-      if (row && row.state !== "closed") {
+        row?.state === "queued" && row.trigger_provenance === "human" && row.trigger_ts !== null;
+      // A conversation command's failure (a wake's, an answer's: no round of
+      // its own) owes the author an answer, which the command's own replay
+      // delivers (`activateCommandRetry`). The incident holds the PR's next
+      // round; it queues none.
+      const owesReview = !(
+        (arg.round_id ?? null) === null &&
+        (arg.round_no ?? null) === null &&
+        (command?.kind === "wake" || command?.kind === "answer")
+      );
+      if (row && row.state !== "closed" && owesReview) {
         this.db
           .prepare(
             `UPDATE pr_state
@@ -5139,8 +5408,8 @@ export class StateStore {
           )
           .run(
             successor?.head_sha ?? arg.head_sha,
-            successor?.requested_at ?? (keepQueuedHuman ? row.trigger_ts : ts),
-            successor?.provenance ?? (keepQueuedHuman ? "human" : "system"),
+            keepQueuedHuman ? row.trigger_ts : (successor?.requested_at ?? ts),
+            keepQueuedHuman ? "human" : (successor?.provenance ?? "system"),
             ts,
             arg.pr,
           );
@@ -5394,7 +5663,7 @@ export class StateStore {
       const row = this.getPr(input.pr);
       if (!row) throw new Error(`cannot publish recovery for missing PR #${input.pr}`);
       const successor = this.successorFor(input.pr);
-      const targetHead = successor?.head_sha ?? input.fallback_head_sha;
+      const targetHead = this.recoveryTargetHead(successor, input.fallback_head_sha);
       const targetRoundNo = this.nextRoundNo(input.pr);
       const ts = this.ts();
       const cancelled = this.db
@@ -5545,8 +5814,7 @@ export class StateStore {
     const changed = this.db
       .prepare(
         `UPDATE review_failures
-          SET work_owed=0, recovered_at=@ts, recovery=@recovery,
-              next_action='closed', next_retry_at=NULL, updated_at=@ts
+          SET ${RETIRE_FAILURE_SET}
         WHERE incident_id=@incident_id AND work_owed=1
           AND next_action='retry_wait' AND retry_epoch=@expected_epoch
           AND next_retry_at IS NOT NULL AND next_retry_at<=@at`,
@@ -5717,7 +5985,7 @@ export class StateStore {
         }
 
         const successor = this.successorFor(failure.pr);
-        const targetHead = successor?.head_sha || pr.head_sha || failure.head_sha;
+        const targetHead = this.recoveryTargetHead(successor, pr.head_sha, failure.head_sha);
         const targetRoundNo = this.nextRoundNo(failure.pr);
         // A new authoritative head is new work and gets its own fast-retry /
         // backoff generation. The delayed wake still carries the predecessor
@@ -5884,7 +6152,7 @@ export class StateStore {
         !mark ||
         mark.head_sha !== input.head_sha ||
         standingVerdict === null ||
-        (mark.last_author_reply_at !== null && mark.last_author_reply_at >= mark.reviewed_at)
+        authorRepliedSinceReview(mark)
       )
         return { kind: "not_applicable" };
 
@@ -5978,8 +6246,7 @@ export class StateStore {
       const failureChanged = this.db
         .prepare(
           `UPDATE review_failures
-            SET work_owed=0, recovered_at=@ts, recovery=@recovery,
-                next_action='closed', next_retry_at=NULL, updated_at=@ts
+            SET ${RETIRE_FAILURE_SET}
           WHERE incident_id=@incident_id AND pr=@pr AND command_id=@command_id
             AND round_id=@round_id AND round_no=@round_no AND head_sha=@head_sha
             AND stage='posting_receipt' AND work_owed=1`,
@@ -6188,8 +6455,7 @@ export class StateStore {
       const failureChanged = this.db
         .prepare(
           `UPDATE review_failures
-            SET work_owed=0, recovered_at=@ts, recovery=@recovery,
-                next_action='closed', next_retry_at=NULL, updated_at=@ts
+            SET ${RETIRE_FAILURE_SET}
           WHERE incident_id=@incident_id AND pr=@pr AND command_id=@command_id
             AND head_sha=@head_sha AND work_owed=1`,
         )
@@ -6251,7 +6517,7 @@ export class StateStore {
       // The newest known head owes the review: a successor, else the PR's
       // own head (a push seen while it sat queued records no successor),
       // else the failed round's.
-      const targetHead = successor?.head_sha || row?.head_sha || current.head_sha;
+      const targetHead = this.recoveryTargetHead(successor, row?.head_sha, current.head_sha);
       const command = current.command_id ? this.getSessionCommand(current.command_id) : undefined;
       const round =
         current.round_id === null
@@ -6312,6 +6578,15 @@ export class StateStore {
 
   // ---- durable fresh-head successor ------------------------------------
 
+  /** The one head precedence automatic retry and operator recovery share: the
+   * owed successor's head, else the first non-empty fallback in order. */
+  private recoveryTargetHead(
+    successor: SuccessorObligationRow | undefined,
+    ...fallbacks: Array<string | undefined>
+  ): string {
+    return successor?.head_sha || fallbacks.find((h) => !!h) || "";
+  }
+
   successorFor(pr: number): SuccessorObligationRow | undefined {
     return this.db.prepare("SELECT * FROM successor_obligations WHERE pr = ?").get(pr) as
       SuccessorObligationRow | undefined;
@@ -6357,18 +6632,28 @@ export class StateStore {
 
   /** Translate the obligation into ordinary queued work without deleting its
    * evidence. Queue publication + target head are one transaction; the row is
-   * cleared only when a verdict later covers that head. */
+   * cleared only when a verdict later covers that head.
+   *
+   * A human request already waiting in the queue keeps its identity: the
+   * obligation is retained after its first promotion, and stamping its older
+   * time and system provenance over a person's fresh request would have
+   * dispatch settle that request as a system re-trigger of an unchanged head
+   * (consumed, never run). Only the target head is published over it. */
   promoteSuccessor(pr: number): boolean {
     const promoted = this.db.transaction((): SuccessorObligationRow | undefined => {
       const successor = this.successorFor(pr);
       const row = this.getPr(pr);
       if (!successor || !row || row.state === "closed" || row.paused || this.hasRunningRound(pr))
         return undefined;
+      const queuedHuman =
+        row.state === "queued" && row.trigger_provenance === "human" && row.trigger_ts !== null;
+      const triggerTs = queuedHuman ? row.trigger_ts : successor.requested_at;
+      const provenance = queuedHuman ? "human" : successor.provenance;
       if (
         row.state === "queued" &&
         row.head_sha === successor.head_sha &&
-        row.trigger_ts === successor.requested_at &&
-        row.trigger_provenance === successor.provenance
+        row.trigger_ts === triggerTs &&
+        row.trigger_provenance === provenance
       )
         return undefined;
       this.db
@@ -6377,7 +6662,7 @@ export class StateStore {
             SET state='queued', head_sha=?, trigger_ts=?, trigger_provenance=?, updated_at=?
           WHERE number=? AND state!='closed'`,
         )
-        .run(successor.head_sha, successor.requested_at, successor.provenance, this.ts(), pr);
+        .run(successor.head_sha, triggerTs, provenance, this.ts(), pr);
       return successor;
     })();
     if (!promoted) return false;
@@ -6534,13 +6819,13 @@ export class StateStore {
    * the attempts so far. */
   oweBaseRecheck(
     pr: number,
-    advance: { branch: string; before: string; after: string },
+    advance: BaseAdvanceRange,
     error: string,
     retryAfterMs: (attempts: number) => number,
   ): number {
     return this.db
       .transaction(() => {
-        const prior = this.owedBaseRecheck(pr, advance.branch, advance.after);
+        const prior = this.owedBaseRecheck(pr, advance);
         const attempts = (prior?.attempts ?? 0) + 1;
         const now = this.now().getTime();
         const due = new Date(now + retryAfterMs(attempts)).toISOString();
@@ -6549,7 +6834,7 @@ export class StateStore {
             `INSERT INTO owed_base_rechecks
                (pr, branch, before_sha, after_sha, attempts, next_attempt_at, last_error, created_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(pr, branch, after_sha) DO UPDATE SET
+             ON CONFLICT(${OWED_BASE_RECHECK_KEY.join(", ")}) DO UPDATE SET
                attempts = excluded.attempts, next_attempt_at = excluded.next_attempt_at,
                last_error = excluded.last_error`,
           )
@@ -6568,10 +6853,13 @@ export class StateStore {
       .immediate();
   }
 
-  owedBaseRecheck(pr: number, branch: string, after: string): OwedBaseRecheckRow | undefined {
+  /** The owed question for one advance (its branch and range), if one is owed. */
+  owedBaseRecheck(pr: number, advance: BaseAdvanceRange): OwedBaseRecheckRow | undefined {
     return this.db
-      .prepare("SELECT * FROM owed_base_rechecks WHERE pr = ? AND branch = ? AND after_sha = ?")
-      .get(pr, branch, after) as OwedBaseRecheckRow | undefined;
+      .prepare(
+        "SELECT * FROM owed_base_rechecks WHERE pr = ? AND branch = ? AND before_sha = ? AND after_sha = ?",
+      )
+      .get(pr, advance.branch, advance.before, advance.after) as OwedBaseRecheckRow | undefined;
   }
 
   /** Owed base-advance rechecks due at `now`, oldest first. */
@@ -6584,13 +6872,15 @@ export class StateStore {
   }
 
   /** The owed question is answered (asked, or nothing left to ask). */
-  settleBaseRecheck(pr: number, branch: string, after: string): void {
+  settleBaseRecheck(pr: number, advance: BaseAdvanceRange): void {
     this.db
-      .prepare("DELETE FROM owed_base_rechecks WHERE pr = ? AND branch = ? AND after_sha = ?")
-      .run(pr, branch, after);
+      .prepare(
+        "DELETE FROM owed_base_rechecks WHERE pr = ? AND branch = ? AND before_sha = ? AND after_sha = ?",
+      )
+      .run(pr, advance.branch, advance.before, advance.after);
   }
 
-  /** The receipt guard's read (docs/archiving.md §8.1): the PR's
+  /** The receipt guard's read: the PR's
    * archive row — its state and the newest original mtime among the
    * transcripts the archiver moved — or null when the PR was never archived.
    * One primary-key read; `sessions.wakeReceiptPresent` turns a live `false`
@@ -7064,13 +7354,7 @@ export class StateStore {
         "SELECT payload FROM events WHERE kind = 'comment_sweep' AND pr = ? ORDER BY id DESC LIMIT 1",
       )
       .get(pr) as { payload: string | null } | undefined;
-    if (!row?.payload) return undefined;
-    try {
-      const parsed = JSON.parse(row.payload) as { row_updated_at?: unknown };
-      return typeof parsed.row_updated_at === "string" ? parsed.row_updated_at : undefined;
-    } catch {
-      return undefined;
-    }
+    return readStringField(row?.payload ?? null, "row_updated_at");
   }
 
   /** Timestamp of the latest event of `kind` for `pr`, when any — the
@@ -7254,7 +7538,7 @@ export class StateStore {
     if (pauses.length > 0) {
       this.db
         .prepare(
-          `UPDATE pr_state SET paused = 0, pause_issuer = NULL, pause_expires_at = NULL, pause_reason = NULL, pause_since = NULL, updated_at = ?
+          `UPDATE pr_state SET ${CLEAR_PAUSE_SQL}, updated_at = ?
             WHERE number IN (${pauses.map(() => "?").join(",")})`,
         )
         .run(now, ...pauses);
@@ -7561,9 +7845,10 @@ export class StateStore {
    * here. Kept in the events table (kind = 'anomaly'), so it needs no new DDL
    * and is boot-safe on the live DB by construction.
    *
-   * This is also the one funnel to the overseer wake — the record is
+   * This is also the one funnel to the wake path — the record is
    * forwarded to the optional sink (the daemon wires `AnomalyWakePolicy`),
-   * which applies the severity map + dedup and injects for WAKE classes only.
+   * which applies the severity map + dedup and delivers WAKE classes to the
+   * companion inbox only.
    * `injectMessage` is the call site's richer wake text; it is NOT persisted
    * (the `detail` field is the audit trail). No sink (bare store, tests, CLI)
    * ⇒ the row is written and nothing wakes.
@@ -7736,6 +8021,31 @@ export class StateStore {
     this.logEvent("eod_deferred", null, { dates: [...new Set(dates)].sort() });
   }
 
+  /** The newest ops day any `eod_deferred` record ever held, or null when
+   * none did. Every day whose hour a running EOD timer reached is owed — and
+   * so recorded — before it fires, so this is the last hour a daemon was
+   * there for: the boot catch-up's mark (eod.ts `deferred.lastOwed`). A row
+   * that cannot be read names no day. */
+  eodLastOwedDate(): string | null {
+    const rows = this.db
+      .prepare("SELECT payload FROM events WHERE kind = 'eod_deferred'")
+      .all() as Array<{ payload: string | null }>;
+    let last: string | null = null;
+    for (const row of rows) {
+      let dates: unknown;
+      try {
+        dates = (JSON.parse(row.payload ?? "null") as { dates?: unknown } | null)?.dates;
+      } catch {
+        continue;
+      }
+      if (!Array.isArray(dates)) continue;
+      for (const d of dates)
+        if (typeof d === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d) && (last === null || d > last))
+          last = d;
+    }
+    return last;
+  }
+
   // ---- overseer heartbeat -----------------------------------------------
 
   /** Record that the daily heartbeat fired for `date` (local "YYYY-MM-DD"). */
@@ -7778,10 +8088,15 @@ export class StateStore {
     return someMarkHasKey(rows, key);
   }
 
-  /** The heads a recheck upheld on `pr` at or after `since` (every one when null). */
-  recheckUpheldHeads(pr: number, since: string | null): string[] {
+  /** The heads a recheck decided on `pr` at or after `since` (every one when
+   * null), whichever way it decided: an uphold, or a request_changes — which
+   * re-opened a finding, so its session rewrote the ledger at that head
+   * (prompts/round-recheck.md), and which opens no round either. */
+  recheckHeads(pr: number, since: string | null): string[] {
     const rows = this.db
-      .prepare("SELECT payload FROM events WHERE kind = 'recheck_upheld' AND pr = ? AND ts >= ?")
+      .prepare(
+        "SELECT payload FROM events WHERE kind IN ('recheck_upheld', 'recheck_request_changes') AND pr = ? AND ts >= ?",
+      )
       .all(pr, since ?? "") as Array<{ payload: string | null }>;
     // An unreadable mark names no head.
     return rows
@@ -7923,7 +8238,9 @@ export class StateStore {
   /**
    * Requeues of one mode that only a finished round's evidence can raise
    * (`round_self_requeued` with mode `posting_unconfirmed`: its review never
-   * reached GitHub; or `required_pass_missing`: a required pass failed) at a
+   * reached GitHub; `required_pass_missing`: a required pass failed; or the
+   * infrastructure stage `passes_incomplete`, stamped `persistent_stage`: the
+   * round's passes never all finished) at a
    * head, since the last verdict applied there. A planned fanout does NOT
    * start a fresh count, as it does for `selfRequeueSpend`: a replacement
    * that starts its passes has not shown that posting, or the provider that
@@ -7934,7 +8251,7 @@ export class StateStore {
   persistentRequeueCount(
     pr: number,
     headSha: string,
-    mode: "posting_unconfirmed" | "required_pass_missing",
+    mode: "posting_unconfirmed" | "required_pass_missing" | "passes_incomplete",
   ): number {
     const rows = this.db
       .prepare(
@@ -7947,7 +8264,12 @@ export class StateStore {
     for (const row of rows) {
       if (readStringField(row.payload, "head_sha") !== headSha) continue;
       if (row.kind === "verdict_applied") count = 0;
-      else if (readStringField(row.payload, "mode") === mode) count += 1;
+      else if (
+        mode === "passes_incomplete"
+          ? readStringField(row.payload, "persistent_stage") === mode
+          : readStringField(row.payload, "mode") === mode
+      )
+        count += 1;
     }
     return count;
   }
@@ -7975,9 +8297,23 @@ export class StateStore {
     }
   }
 
+  /** One calendar day's events, in log order: the UTC day by its date
+   * prefix, or — given `window`, that day's [start, end) as UTC ISO instants
+   * in a zone (`zoneDayBounds`; every writer uses `toISOString()`, so they
+   * compare as strings) — the zone's midnight to midnight. */
   eventsOn(
     dateIso: string,
+    window?: { start: string; end: string },
   ): Array<{ ts: string; kind: string; pr: number | null; payload: string | null }> {
+    if (window)
+      return this.db
+        .prepare("SELECT ts, kind, pr, payload FROM events WHERE ts >= ? AND ts < ? ORDER BY id")
+        .all(window.start, window.end) as Array<{
+        ts: string;
+        kind: string;
+        pr: number | null;
+        payload: string | null;
+      }>;
     return this.db
       .prepare("SELECT ts, kind, pr, payload FROM events WHERE ts LIKE ? ORDER BY id")
       .all(`${dateIso}%`) as any;
@@ -8125,6 +8461,16 @@ export class StateStore {
     })();
   }
 
+  /** The items of a kind charged since `sinceIso`, with their ref once settled. */
+  recentFiledItems(
+    kind: "improvement_pr" | "issue",
+    sinceIso: string,
+  ): Array<{ title: string; ref: string | null }> {
+    return this.db
+      .prepare("SELECT title, ref FROM filed_items WHERE kind = ? AND filed_at >= ?")
+      .all(kind, sinceIso) as Array<{ title: string; ref: string | null }>;
+  }
+
   filedSince(kind: "improvement_pr" | "issue", sinceIso: string): number {
     return (
       this.db
@@ -8187,12 +8533,20 @@ export class StateStore {
     );
   }
 
+  /** The obligation to deliver `row`, as it now stands. An obligation still
+   * `prepared` for another head (it never reached GitHub) is superseded by this
+   * one, keeping only the wait GitHub gave it; one in any other phase is
+   * returned unchanged, since its comment may have landed. */
   prepareEscalationRecovery(row: EscalationRecoveryInput): EscalationRecoveryRow {
     this.db
       .prepare(
-        `INSERT OR IGNORE INTO escalation_recovery
+        `INSERT INTO escalation_recovery
       (pr,target,scope_key,head_sha,body,marker,shape,origin,rule,round_no,phase,updated_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?,'prepared',?)`,
+      VALUES (?,?,?,?,?,?,?,?,?,?,'prepared',?)
+      ON CONFLICT(pr,target,scope_key) DO UPDATE SET head_sha=excluded.head_sha,
+        body=excluded.body,marker=excluded.marker,shape=excluded.shape,origin=excluded.origin,
+        rule=excluded.rule,round_no=excluded.round_no,last_error=NULL,updated_at=excluded.updated_at
+      WHERE escalation_recovery.phase='prepared' AND escalation_recovery.head_sha<>excluded.head_sha`,
       )
       .run(
         row.pr,
@@ -8236,12 +8590,18 @@ export class StateStore {
       .run(error, nextAttemptAt, this.ts(), row.pr, row.target, row.scope_key);
   }
 
-  noteEscalationRecovery(row: EscalationRecoveryRow, error: string): void {
+  /** Why an obligation is still owed. `nextAttemptAt` is when GitHub said to
+   * come back; null leaves the row's own due time as it is. */
+  noteEscalationRecovery(
+    row: EscalationRecoveryRow,
+    error: string,
+    nextAttemptAt: string | null = null,
+  ): void {
     this.db
       .prepare(
-        "UPDATE escalation_recovery SET last_error=?,updated_at=? WHERE pr=? AND target=? AND scope_key=?",
+        "UPDATE escalation_recovery SET last_error=?,next_attempt_at=COALESCE(?,next_attempt_at),updated_at=? WHERE pr=? AND target=? AND scope_key=?",
       )
-      .run(error, this.ts(), row.pr, row.target, row.scope_key);
+      .run(error, nextAttemptAt, this.ts(), row.pr, row.target, row.scope_key);
   }
 
   /** The delivery receipt and remaining queue obligation advance atomically. */
@@ -8527,14 +8887,19 @@ export class StateStore {
   }
 
   /** Successful posts into one thread in [since, until) — the per-thread cap. */
-  slackThreadPostsBetween(threadTs: string, sinceIso: string, untilIso: string): number {
-    return (
-      this.db
-        .prepare(
-          "SELECT COUNT(*) AS c FROM slack_posts WHERE ok = 1 AND thread_ts = ? AND posted_at >= ? AND posted_at < ?",
-        )
-        .get(threadTs, sinceIso, untilIso) as { c: number }
-    ).c;
+  slackThreadPostsBetween(
+    threadTs: string,
+    sinceIso: string,
+    untilIso: string,
+    kind?: SlackPostKind,
+  ): number {
+    const sql =
+      "SELECT COUNT(*) AS c FROM slack_posts WHERE ok = 1 AND thread_ts = ? AND posted_at >= ? AND posted_at < ?" +
+      (kind ? " AND kind = ?" : "");
+    const args: Array<string> = kind
+      ? [threadTs, sinceIso, untilIso, kind]
+      : [threadTs, sinceIso, untilIso];
+    return (this.db.prepare(sql).get(...args) as { c: number }).c;
   }
 
   /** Announcements posted since an instant — the per-hour limiter's window is
@@ -8618,14 +8983,7 @@ export class StateStore {
 
 // ---- status.json ---------------------------------------------------------
 
-export interface RoundStageBounds {
-  first_pass_max_min: number;
-  passes_max_min: number;
-  running_max_min: number;
-  /** Added to the passes limit and the hard cap of a round whose
-   * pre-approval sweep is owed — the supervisor's own reading. */
-  follow_up_sweep_extra_min?: number;
-}
+export type RoundStageBounds = Parameters<typeof roundStageDeadlines>[1];
 
 /** What hosts a PR's session, as status.json reports it per PR. Absent means
  * `tmux` (a daemon that predates the field). The TUI's PR pane picks its
@@ -8666,6 +9024,10 @@ export interface PollStatus {
 export interface StatusSnapshot {
   written_at: string;
   dry_run: boolean;
+  /** The repository the daemon reviews (`[github] repo`): whose pull requests
+   * `prs` numbers. Absent in snapshots from an older daemon, which a reader
+   * cannot place in a repository. */
+  repo?: string;
   /** The reconcile poll's last pass. Absent in snapshots from an older
    * daemon — readers say "unknown", never "working". */
   poll?: PollStatus;
@@ -8686,6 +9048,11 @@ export interface StatusSnapshot {
          * here with `approval_withheld` set never reached GitHub as an
          * approval. */
         last_verdict?: string | null;
+        /** When the round that recorded `last_verdict` finished, ISO; null
+         * with no verdict. The row's `updated_at` is no review time: it moves
+         * with the PR's title, labels and pushes. Absent: a snapshot from an
+         * older daemon. */
+        last_verdict_at?: string | null;
         /** An approval decided and withheld for CI at this head — the code
          * verdict is APPROVE, GitHub holds only the COMMENT — including while
          * a retry round re-decides it, or null when none is outstanding. Absent: a snapshot from an older daemon, unknown. */
@@ -8730,6 +9097,11 @@ export interface StatusSnapshot {
             running_hard_bound: string;
           };
         };
+        /** The operator's message an idle-PR answer worker is serving
+         * (`runtime` "answer"): its command, so a reader can tell one answer
+         * from the next — an answer has no `current_round`. Absent when no
+         * answer command is active, and in snapshots from an older daemon. */
+        current_answer?: { command_id: string; started_at: string | null };
         /** Canonical failure obligation. Presence overrides
          * ordinary lifecycle; `retry_wait` carries its finite automatic exit,
          * while `operator_unwedge` keeps `u` as the required action. */
@@ -8772,9 +9144,16 @@ export interface StatusSnapshot {
   /** Absent in snapshots written before the TUI additions — readers default. */
   max_concurrent_rounds?: number;
   total_spend_usd: number;
+  /** The zone `today_spend_usd` and `month_spend_usd` are counted in: the
+   * operations zone (`[ops] timezone`), `qcr today`'s and `qcr spend`'s.
+   * Absent in snapshots from an older daemon, which counted the UTC day. */
+  spend_timezone?: string;
+  /** The operations day (`YYYY-MM-DD` in `spend_timezone`) the day's spend is. */
+  spend_day?: string;
+  /** Every round started on the operations day (expired rounds included). */
   today_spend_usd?: number;
-  /** The month's spend so far: every round started in the snapshot's UTC
-   * month (the same rule as `today_spend_usd`, expired rounds included).
+  /** The month's spend so far: every round started in the operations month
+   * (the same rule as `today_spend_usd`, expired rounds included).
    * Absent in snapshots from an older daemon: the home's spend line then
    * reads unknown, never a zero. */
   month_spend_usd?: number;
@@ -8848,7 +9227,8 @@ export interface StatusSnapshot {
   /** Why a system engaged the drain (`worker_failures`); absent for a hand-set one. */
   draining_reason?: string;
   /** The operator's no-auto-lift HOLD: true when no boot lifts this
-   * drain (only `qcr drain off`), false when the next healthy boot would.
+   * drain (only `qcr drain off`), false when it is not that hold (a system
+   * or session drain, which lifts by its own rule).
    * Always written while draining by a daemon that knows holds; ABSENT from
    * an older daemon's snapshot, which readers must show as unknown. */
   draining_hold?: boolean;
@@ -8997,13 +9377,13 @@ function pipelineFrom(
 
 /**
  * The heartbeat's per-PR round count and latest verdict — every 30 s over the
- * whole `rounds` table, closed-PR history included, which stays live
- * (docs/archiving.md §4). Exported so the index that keeps it a walk of
+ * whole `rounds` table, closed-PR history included, which stays live.
+ * Exported so the index that keeps it a walk of
  * `rounds_pr_round` rather than a scan per PR is pinned against THIS text
  * (tests/archive-schema.test.ts).
  */
 export const ROUND_STATS_SQL =
-  "SELECT pr, COUNT(*) AS c, (SELECT verdict FROM rounds r2 WHERE r2.pr = rounds.pr AND verdict IS NOT NULL ORDER BY round_no DESC LIMIT 1) AS v FROM rounds WHERE status != 'expired' GROUP BY pr";
+  "SELECT pr, COUNT(*) AS c, (SELECT verdict FROM rounds r2 WHERE r2.pr = rounds.pr AND verdict IS NOT NULL ORDER BY round_no DESC LIMIT 1) AS v, (SELECT finished_at FROM rounds r3 WHERE r3.pr = rounds.pr AND verdict IS NOT NULL ORDER BY round_no DESC LIMIT 1) AS va FROM rounds WHERE status != 'expired' GROUP BY pr";
 
 /** A stored tier as a surface shows it: in the ladder's spelling. A row
  * keeps the name it was written with (nothing migrates it), so the reader
@@ -9029,9 +9409,12 @@ export function buildStatusSnapshot(
   loginRefresh?: LoginRefreshStatus,
   permits?: PermitStatus,
   runtimeOf?: (pr: number) => PrRuntime | undefined,
+  /** The operations zone (`[ops] timezone`) the day's and month's spend are
+   * counted in, as `qcr today` and `qcr spend` count them. */
+  opsTimeZone = "UTC",
 ): StatusSnapshot {
   const at = now();
-  const today = at.toISOString().slice(0, 10);
+  const today = opsDay(opsTimeZone, at);
   const drain = store.drainState();
   // Expired zombie rounds stay out of the per-PR round COUNTS — but they DO
   // count in every spend aggregate (below).
@@ -9039,9 +9422,16 @@ export function buildStatusSnapshot(
     pr: number;
     c: number;
     v: string | null;
+    va: string | null;
   }>;
   const byPr = new Map(roundStats.map((r) => [r.pr, r]));
   const runningByPr = new Map(store.runningRounds().map((r) => [r.pr, r]));
+  const answerByPr = new Map(
+    store
+      .activeSessionCommands()
+      .filter((c) => c.kind === "answer")
+      .map((c) => [c.pr, c]),
+  );
   const failures = store.openReviewFailures();
   const failureByPr = new Map(failures.map((failure) => [failure.pr, failure]));
   const pipeline = pipelineFrom(store, at, failures, roundStageSupervisor);
@@ -9055,6 +9445,7 @@ export function buildStatusSnapshot(
       (row) => [row.pr, row],
     ),
   );
+  const headByPr = new Map(store.allPrs().map((p) => [p.number, p.head_sha]));
   const retrySpend = store.db.prepare(
     "SELECT ts, payload FROM events WHERE pr = ? AND kind = 'approval_retry_dispatched' ORDER BY id DESC LIMIT 1",
   );
@@ -9064,7 +9455,7 @@ export function buildStatusSnapshot(
     const running = runningByPr.get(pr);
     // A retry round whose APPROVE is confirmed posted owes nothing any more,
     // though it keeps running while its verdict and ledger are written.
-    if (!running || (running.posted_event ?? "").toUpperCase() === "APPROVE") return null;
+    if (running && (running.posted_event ?? "").toUpperCase() === "APPROVE") return null;
     const spend = retrySpend.get(pr) as { ts: string; payload: string | null } | undefined;
     if (!spend?.payload) return null;
     try {
@@ -9073,12 +9464,34 @@ export function buildStatusSnapshot(
         head_sha?: unknown;
         ci_state?: unknown;
       };
-      if (p.round_id !== running.id || typeof p.head_sha !== "string") return null;
+      if (typeof p.head_sha !== "string") return null;
+      if (running) {
+        if (p.round_id !== running.id) return null;
+        return {
+          head_sha: p.head_sha,
+          ci_state: typeof p.ci_state === "string" ? p.ci_state : null,
+          since: spend.ts,
+          retry_round: running.round_no,
+        };
+      }
+      // No round runs: the retry round ended without deciding anything
+      // (cancelled, or held failed) and the PR waits to be redispatched, which
+      // restores the mark (dispatch.ts `restoreInterruptedApprovalRetry`). GitHub
+      // still holds only the withheld review's COMMENT, so the approval is
+      // still owed — never shown as an ordinary APPROVE.
+      const head = headByPr.get(pr);
+      if (head !== p.head_sha || typeof p.round_id !== "number") return null;
+      const round = store.roundsFor(pr).find((r) => r.id === p.round_id);
+      if (!round || round.status === "running" || round.status === "done") return null;
+      if (round.status === "cancelled" && round.cancel_cause === "no_new_evidence") return null;
+      if (round.posted_event || round.gh_review_id !== null) return null;
+      if (store.hasLaterRound(pr, round.round_no)) return null;
+      const mark = store.reviewedHead(pr);
+      if (mark && mark.reviewed_at >= round.started_at) return null;
       return {
         head_sha: p.head_sha,
         ci_state: typeof p.ci_state === "string" ? p.ci_state : null,
         since: spend.ts,
-        retry_round: running.round_no,
       };
     } catch {
       return null;
@@ -9090,6 +9503,7 @@ export function buildStatusSnapshot(
     prs: store.allPrs().map((p) => ({
       rounds: byPr.get(p.number)?.c ?? 0,
       last_verdict: byPr.get(p.number)?.v ?? null,
+      last_verdict_at: byPr.get(p.number)?.va ?? null,
       approval_withheld: outstandingApproval(p.number),
       ...(runningByPr.get(p.number)
         ? {
@@ -9138,6 +9552,12 @@ export function buildStatusSnapshot(
       ...(() => {
         const runtime = runtimeOf?.(p.number);
         return runtime === undefined ? {} : { runtime };
+      })(),
+      ...(() => {
+        const answer = answerByPr.get(p.number);
+        return answer
+          ? { current_answer: { command_id: answer.id, started_at: answer.started_at } }
+          : {};
       })(),
       number: p.number,
       state: p.state,
@@ -9194,10 +9614,26 @@ export function buildStatusSnapshot(
     total_spend_usd: store.totalSpend(),
     total_unknown_spend_rounds: store.totalUnknownSpendRounds(),
     ...(() => {
-      const day = roundUsage(store.roundsOn(today));
-      // roundsOn matches by prefix: the month's `YYYY-MM` is every day of it
-      const month = roundUsage(store.roundsOn(today.slice(0, 7)));
+      // The operations day and month: the rounds started between the zone's
+      // midnights (DST-correct), never the UTC day's.
+      const [y, m, d] = today.split("-").map(Number) as [number, number, number];
+      const dayWindow = zoneDayBounds(y, m, d, opsTimeZone);
+      const monthStart = zoneDayBounds(y, m, 1, opsTimeZone).start;
+      const monthEnd = zoneDayBounds(
+        m === 12 ? y + 1 : y,
+        m === 12 ? 1 : m + 1,
+        1,
+        opsTimeZone,
+      ).start;
+      const day = roundUsage(
+        store.roundsStartedBetween(dayWindow.start.toISOString(), dayWindow.end.toISOString()),
+      );
+      const month = roundUsage(
+        store.roundsStartedBetween(monthStart.toISOString(), monthEnd.toISOString()),
+      );
       return {
+        spend_timezone: opsTimeZone,
+        spend_day: today,
         today_spend_usd: day.spend_usd,
         today_unknown_spend_rounds: day.unknown_spend_rounds,
         month_spend_usd: month.spend_usd,

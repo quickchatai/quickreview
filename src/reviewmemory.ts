@@ -3,7 +3,11 @@
 // daemon seeds a round (assembleRoundMemory: the pinned head plus one budgeted
 // context block). Memory is a seasoning, never a precondition: not set up,
 // unreachable, slow or throwing, the review runs without it and says so once.
-import { join } from "node:path";
+//
+// It is reached at the config's `[openviking]` host and port, unless the
+// process that started the review holds a memory forward open for it and
+// names its listener in QCR_REVIEW_MEMORY_URL: the home does, for the reviews
+// it starts, which run outside the compose network where that host resolves.
 import { loadConfig, openVikingBaseUrl, type Config } from "./config.js";
 import {
   MEMORY_LESS,
@@ -18,10 +22,13 @@ import {
   type ReviewMemory,
   type ReviewMemoryPort,
 } from "@quickchatai/pi-quickreview/src/memoryport.js";
-import { OV_REVIEWER_KEY_SECRET } from "./memory/ovsession.js";
+import { reviewerKeyPath } from "./memory/ovsession.js";
 import { OpenVikingClient, keyFromFile } from "./openviking/client.js";
 import { openVikingContextAssembler } from "./openviking/context.js";
 import { openVikingStore } from "./openviking/store.js";
+import { REVIEW_MEMORY_URL_ENV } from "./tui/memoryurl.js";
+
+export { REVIEW_MEMORY_URL_ENV };
 
 /** How long a review waits on memory before it goes without. Far shorter than
  * the daemon's seed budget: a person is watching the terminal. */
@@ -37,14 +44,15 @@ export interface ReviewMemorySource {
 export type { ReviewMemory };
 
 /** The real memory of this install, or null when it is switched off or has no
- * reviewer key on disk. Constructing it touches no network. */
-export function openReviewMemory(cfg: Config): ReviewMemorySource | null {
+ * reviewer key on disk. Constructing it touches no network. `baseUrl`: where
+ * to reach it instead of the config's host and port (a memory forward). */
+export function openReviewMemory(cfg: Config, baseUrl?: string): ReviewMemorySource | null {
   if (!cfg.openviking.enabled) return null;
-  const apiKey = keyFromFile(join(cfg.github.secrets_dir, OV_REVIEWER_KEY_SECRET));
+  const apiKey = keyFromFile(reviewerKeyPath(cfg));
   if (apiKey() === null) return null;
   const timeoutMs = Math.min(REVIEW_MEMORY_TIMEOUT_MS, cfg.memory.context_timeout_ms);
   const client = new OpenVikingClient({
-    baseUrl: openVikingBaseUrl(cfg.openviking),
+    baseUrl: baseUrl ?? openVikingBaseUrl(cfg.openviking),
     user: cfg.openviking.user,
     account: cfg.openviking.account,
     timeoutMs: Math.min(cfg.openviking.request_timeout_ms, timeoutMs),
@@ -68,9 +76,14 @@ export function openReviewMemory(cfg: Config): ReviewMemorySource | null {
 
 /** `openReviewMemory` for the install config at `path`: the memory sections
  * belong to the whole file, not to the review's own (packages/pi-plugin/src/reviewconfig.ts),
- * so the file is read whole, as the daemon reads it. */
-export function openReviewMemoryAt(path: string): ReviewMemorySource | null {
-  return openReviewMemory(loadConfig(path));
+ * so the file is read whole, as the daemon reads it. Reached at the forward
+ * `env` names (QCR_REVIEW_MEMORY_URL), when it names one. */
+export function openReviewMemoryAt(
+  path: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): ReviewMemorySource | null {
+  const forward = (env[REVIEW_MEMORY_URL_ENV] ?? "").trim().replace(/\/+$/, "");
+  return openReviewMemory(loadConfig(path), forward === "" ? undefined : forward);
 }
 
 /** Seed one review from memory. Total: it never throws and never takes longer
@@ -128,6 +141,9 @@ export function openReviewMemoryPort(cfg: Config): ReviewMemoryPort {
 }
 
 /** The port over the config file at `path` (`qcr review`'s memory). */
-export function openReviewMemoryPortAt(path: string): ReviewMemoryPort {
-  return reviewMemoryPort(openReviewMemoryAt(path));
+export function openReviewMemoryPortAt(
+  path: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): ReviewMemoryPort {
+  return reviewMemoryPort(openReviewMemoryAt(path, env));
 }

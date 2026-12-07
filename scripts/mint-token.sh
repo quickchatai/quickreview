@@ -61,7 +61,7 @@ cfg_sed() { # crude fallback: first `key = "value"` inside [section]
   else
     sed -n '1,/^\[/p' "$CONFIG"
   fi | sed -n "s/^[[:space:]]*$key[[:space:]]*=[[:space:]]*//p" \
-     | head -n1 | sed 's/[[:space:]]*#.*$//; s/^"//; s/"$//; s/[[:space:]]*$//'
+     | head -n1 | sed 's/[[:space:]]*#.*$//; s/[[:space:]]*$//; s/^"//; s/"$//'
 }
 
 # The install locator decides — the configured [github] secrets_dir when the

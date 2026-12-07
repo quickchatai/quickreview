@@ -10,7 +10,7 @@
 // invent a transport: it speaks plain HTTP to the loopback listener of the
 // companion memory forward (`scripts/companion-memory-forward.mjs` — run by
 // the TUI itself, or by the systemd --user unit when one is installed, which
-// the TUI then adopts; `docs/companion-memory-access.md`).
+// the TUI then adopts; docs/architecture/memory.md, "The memory forward").
 // That process binds both the `qcr-memory` bridge gateway (for the companion
 // container) and `127.0.0.1` (for anything on the PC — us), and relays each
 // connection over ssh into `docker exec … node` inside the quickreview
@@ -43,16 +43,23 @@ import {
   type MemoryStore,
   type MemoryWriteResult,
 } from "../memory/store.js";
+import { USER_KEY_ENV, parseKeysEnv } from "../memory/keysenv.js";
 import {
   OpenVikingClient,
   type HttpFetch,
   type OvGap,
   type OvRequestRecord,
 } from "../openviking/client.js";
-import { countOutcome, emptyRequestCounter, type RequestCounter } from "../memory/health.js";
+import {
+  MEMORY_KEYS_DOC,
+  countOutcome,
+  emptyRequestCounter,
+  type RequestCounter,
+} from "../memory/health.js";
 import { OpenVikingStore } from "../openviking/store.js";
 import { readRetiredUrisFile, writeRetiredUris } from "../memory/ovsession.js";
 import { keysFilePath } from "./companion.js";
+import { errText } from "./jsonfile.js";
 
 export { matchesQuery, normalizeTag, refOf } from "../memory/store.js";
 export type {
@@ -69,18 +76,7 @@ export type {
 export const MEMORY_USERS = ["reviewer", "companion"] as const;
 export type MemoryUser = (typeof MEMORY_USERS)[number];
 
-/**
- * Which env name in the keys file carries each user's user key, most specific
- * first. `OPENVIKING_API_KEY` is the companion extension's own identity, so it
- * is the companion's fallback spelling and never the reviewer's — a mix-up
- * there would silently address the wrong tree.
- *
- * There is deliberately no ADMIN/ROOT entry in this table.
- */
-export const USER_KEY_ENV: Record<MemoryUser, readonly string[]> = {
-  reviewer: ["OPENVIKING_REVIEWER_KEY"],
-  companion: ["OPENVIKING_COMPANION_KEY", "OPENVIKING_API_KEY"],
-};
+export { USER_KEY_ENV };
 
 /** Newest-first ordering for the timeline: by ts desc, then read order desc.
  * Pinned entries float to the top regardless of age — mirroring the pinned
@@ -149,6 +145,9 @@ export interface NamespaceHealth {
   reason?: string;
   /** Entries listed but not readable — a narrowing, not an outage. */
   unreadable: number;
+  /** Folders under the root whose listing failed while the root answered —
+   * their entries are unknown: a narrowing, not an outage. Absent = none. */
+  unlisted?: number;
 }
 
 /**
@@ -182,25 +181,7 @@ export function storeHealth(store: MemoryStore): MemoryHealth | undefined {
 
 // ---- keys --------------------------------------------------------------------
 
-/** Parse a docker `--env-file`-shaped keys file. Values are returned to the
- * caller and never logged, printed or put on an argv. */
-export function parseKeysEnv(text: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const line of text.split("\n")) {
-    const m = /^\s*(?:export\s+)?([A-Za-z0-9_]+)\s*=\s*(.*)$/.exec(line);
-    if (!m) continue;
-    let value = m[2]!.trim();
-    if (
-      value.length >= 2 &&
-      ((value.startsWith('"') && value.endsWith('"')) ||
-        (value.startsWith("'") && value.endsWith("'")))
-    ) {
-      value = value.slice(1, -1);
-    }
-    if (value !== "") out[m[1]!] = value;
-  }
-  return out;
-}
+export { parseKeysEnv };
 
 /**
  * Read the two user keys out of the keys file, re-reading at most every
@@ -243,6 +224,12 @@ interface Namespace {
    * reset. */
   busy: number;
   health: NamespaceHealth;
+  /** Whether this sweep's root listing answered (an absent root is an
+   * answer: known-empty). Set by the sweep of a store this class built,
+   * cleared with `gaps` by the first concurrent arrival; undefined for an
+   * injected store or a sweep that threw — then any failed listing or lost
+   * connection is judged an outage, as nothing says the root answered. */
+  rootAnswered?: boolean;
   /** The key this namespace's client would send, read the same lazy way.
    * The client reports `no_key` only once per lifetime, while every sweep
    * clears `gaps` — so without this a second read of a keyless namespace
@@ -374,9 +361,13 @@ export class TuiMemoryStore implements HealthyMemoryStore {
     });
     // Client gaps cover failed requests. A sweep can also reject a successful
     // listing whose files all vanished; preserve that diagnostic at the TUI seam.
+    // The sweep also says whether the ROOT answered — a client gap does not
+    // carry its uri, and only the root's failure makes the namespace down.
+    const root = client.memoriesRoot().replace(/\/+$/, "");
     store.read = async () => {
       const sweep = await store.sweep();
       const slot = this.ns.find((n) => n.user === user);
+      if (slot) slot.rootAnswered = !sweep.unread.some((m) => m.startsWith(`ls ${root}:`));
       if (slot && slot.gaps.length === 0)
         for (const message of sweep.unread)
           slot.gaps.push({
@@ -404,16 +395,15 @@ export class TuiMemoryStore implements HealthyMemoryStore {
     const out: MemoryEntry[] = [];
     await Promise.all(
       this.ns.map(async (n) => {
-        this.enter(n, "ls");
         let entries: MemoryEntry[] = [];
-        try {
-          entries = await n.store.read();
-        } catch (err) {
-          // The OpenViking store is total; a caller-supplied fake need not be.
-          n.gaps.push({ op: "ls", status: 0, code: "transport", message: errText(err) });
-        } finally {
-          n.busy -= 1;
-        }
+        await this.within(n, "ls", async () => {
+          try {
+            entries = await n.store.read();
+          } catch (err) {
+            // The OpenViking store is total; a caller-supplied fake need not be.
+            n.gaps.push({ op: "ls", status: 0, code: "transport", message: errText(err) });
+          }
+        });
         this.settle(n, entries.length);
         for (const e of entries) out.push({ ...e, id: nsId(n.user, e.id) });
       }),
@@ -482,13 +472,7 @@ export class TuiMemoryStore implements HealthyMemoryStore {
   }
 
   private async applyIn(n: Namespace, op: MemoryOp): Promise<MemoryWriteResult> {
-    this.enter(n, op.op);
-    let res: MemoryWriteResult;
-    try {
-      res = await n.store.apply(op);
-    } finally {
-      n.busy -= 1;
-    }
+    const res = await this.within(n, op.op, () => n.store.apply(op));
     // A write gap is real evidence about reachability — a conflict is not (the
     // client keeps 409s out of the gap channel by design).
     const fatal = n.gaps.find((g) => g.code === "no_key" || g.code === "transport");
@@ -498,10 +482,24 @@ export class TuiMemoryStore implements HealthyMemoryStore {
     return res;
   }
 
+  /** Run one read or write on a namespace under the shared gap-buffer
+   * lifecycle: `enter` before, the busy count released after, however it ends. */
+  private async within<T>(n: Namespace, op: string, run: () => Promise<T>): Promise<T> {
+    this.enter(n, op);
+    try {
+      return await run();
+    } finally {
+      n.busy -= 1;
+    }
+  }
+
   /** Start one operation on a namespace: the first concurrent one clears the
    * previous gaps, a keyless namespace is noted, and the busy count rises. */
   private enter(n: Namespace, op: string): void {
-    if (n.busy === 0) n.gaps = [];
+    if (n.busy === 0) {
+      n.gaps = [];
+      n.rootAnswered = undefined;
+    }
     this.noteMissingKey(n, op);
     n.busy += 1;
   }
@@ -514,30 +512,47 @@ export class TuiMemoryStore implements HealthyMemoryStore {
     n.gaps.push({ op, status: 0, code: "no_key", message: "no OpenViking key configured" });
   }
 
-  /** Classify this namespace's sweep: down, degraded, or clean. */
+  /**
+   * Classify this namespace's sweep: down, degraded, or clean. Down is no key
+   * to ask with, or a root that did not answer its listing — nothing of the
+   * namespace is known. A folder under an answering root whose listing
+   * failed, or a file that could not be read (an HTTP error or a connection
+   * lost on that one request), narrows the read: what its siblings gave is
+   * still read, and is shown and filed from, beside a warning.
+   */
   private settle(n: Namespace, listed: number): void {
-    const fatal = n.gaps.find(
-      (g) => g.op === "ls" || g.code === "no_key" || g.code === "transport",
-    );
+    const fatal =
+      n.gaps.find((g) => g.code === "no_key") ??
+      (n.rootAnswered === true
+        ? undefined
+        : n.gaps.find((g) => g.op === "ls" || g.code === "transport"));
     if (fatal) {
       n.health = { user: n.user, ok: false, reason: this.describe(n.user, fatal), unreadable: 0 };
       return;
     }
     const unreadable = n.gaps.filter((g) => g.op === "read").length;
+    const unlisted = n.gaps.filter((g) => g.op === "ls").length;
+    const narrowed = [
+      ...(unlisted > 0
+        ? [`${unlisted} ${n.user} memory folder${unlisted === 1 ? "" : "s"} could not be listed`]
+        : []),
+      ...(unreadable > 0
+        ? [`${unreadable} of ${listed + unreadable} ${n.user} entries could not be read`]
+        : []),
+    ];
     n.health = {
       user: n.user,
       ok: true,
       unreadable,
-      ...(unreadable > 0
-        ? { reason: `${unreadable} of ${listed + unreadable} ${n.user} entries could not be read` }
-        : {}),
+      ...(unlisted > 0 ? { unlisted } : {}),
+      ...(narrowed.length > 0 ? { reason: narrowed.join("; ") } : {}),
     };
   }
 
   /** A gap, as a sentence that tells the operator what to do about it. */
   private describe(user: MemoryUser, gap: OvGap): string {
     if (gap.code === "no_key") {
-      return `no ${USER_KEY_ENV[user][0]} in ${this.keysFile} (see docs/companion-memory-access.md)`;
+      return `no ${USER_KEY_ENV[user][0]} in ${this.keysFile} (see ${MEMORY_KEYS_DOC})`;
     }
     if (gap.code === "transport" || gap.status === 0) {
       // The TUI runs its own forward, so the first thing to look at
@@ -587,7 +602,9 @@ export class TuiMemoryStore implements HealthyMemoryStore {
     }
     const notes = [
       ...down.map((h) => `${h.user} memory unreachable — ${h.reason ?? "no answer"}`),
-      ...namespaces.filter((h) => h.ok && h.unreadable > 0).map((h) => h.reason!),
+      ...namespaces
+        .filter((h) => h.ok && (h.unreadable > 0 || (h.unlisted ?? 0) > 0))
+        .map((h) => h.reason!),
     ];
     return {
       ok: down.length === 0,
@@ -601,8 +618,4 @@ export class TuiMemoryStore implements HealthyMemoryStore {
  * with both of the operator's user keys. */
 export function tuiMemoryStore(opts: TuiMemoryOptions = {}): TuiMemoryStore {
   return new TuiMemoryStore(opts);
-}
-
-function errText(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
 }

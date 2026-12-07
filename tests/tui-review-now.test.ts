@@ -8,10 +8,17 @@ import type { Command } from "../src/commands.js";
 import { TUI_DEFAULTS } from "../src/config.js";
 import type { StatusSnapshot } from "../src/state.js";
 import { App } from "../src/tui/app.js";
-import { boardKeys, detailLines, reviewGuideLines } from "../src/tui/board.js";
+import {
+  boardKeys,
+  detailLines,
+  renderBoard,
+  reviewGuideLines,
+  type BoardAction,
+} from "../src/tui/board.js";
 import { TAB_VOCABULARY } from "../src/tui/cmdbar.js";
 import { visiblePrs } from "../src/tui/filters.js";
 import { glyphFor, OFFERED_GLYPH, offeredPrs } from "../src/tui/model.js";
+import type { Zone } from "../src/tui/mouse.js";
 import { stripAnsi } from "../src/tui/paint.js";
 
 function snapshot(over: Partial<StatusSnapshot> = {}): StatusSnapshot {
@@ -78,6 +85,33 @@ describe("offered rows", () => {
     ).toEqual([7]);
     expect(offeredPrs(snapshot({ open_prs: undefined }))).toEqual([]);
   });
+
+  // `applyBoardFilter` and `filterLabel` read a filter with no author and no
+  // state as no filter at all; every reader that decides what the board shows
+  // or answers to must read it the same way, or an object that filters
+  // nothing hides the offered rows and the guide, and claims an `F` the
+  // board paints nowhere.
+  it.each([{}, { author: "" }, { author: "", state: "" }])(
+    "an empty filter object %j is no filter: offered rows, the guide and no F",
+    (empty) => {
+      const filtered = visiblePrs({ snapshot: snapshot(), boardFilter: empty });
+      expect(filtered.map((r) => r.number)).toEqual(
+        visiblePrs({ snapshot: snapshot(), boardFilter: null }).map((r) => r.number),
+      );
+      expect(
+        boardKeys({ snapshot: snapshot(), boardFilter: empty, selected: 0, repo: "acme/web" })
+          .inline,
+      ).not.toContain("F");
+      expect(
+        reviewGuideLines(
+          { snapshot: snapshot({ prs: [] }), boardFilter: empty, repo: "acme/web" },
+          0,
+          3,
+          80,
+        ).map(stripAnsi),
+      ).toEqual(["select a pull request (j/k), then R reviews it now"]);
+    },
+  );
 
   it("an offered row answers only R and g; a tracked row keeps its verbs and gains R", () => {
     const view = (selected: number) =>
@@ -188,6 +222,49 @@ describe("R on the board", () => {
       press("R");
       await Promise.resolve();
       expect(sent).toEqual([{ command: "review-now", pr: 7 }]);
+    });
+  });
+
+  // The mouse answers an offered row as ⏎ does: its pane region is no click
+  // target, and a second click on its row refuses with the same notice.
+  // MUTATION: declare the pi-focus zone for any pane PR, or drop the
+  // refuseOffered check from the select-pr second click — the pane takes the
+  // keyboard for a PR with no session, red.
+  it("the mouse never focuses an offered row's pane", async () => {
+    await withApp(1, async (app, press) => {
+      const frame = renderBoard(app.view, 140, 30);
+      expect(
+        (frame.zones as Zone<BoardAction>[]).some((z) => z.action.t === "pi-focus"),
+        "an offered row's pane region is a click target",
+      ).toBe(false);
+      press(`\x1b[<0;40;${frame.meta["piTop"]! + 3}M\x1b[<0;40;${frame.meta["piTop"]! + 3}m`); // inside the pane region
+      expect(app.piFocused()).toBe(false);
+      const row = (frame.zones as Zone<BoardAction>[]).find(
+        (z) => z.action.t === "select-pr" && z.action.pr === 12,
+      )!;
+      const onTitle = `\x1b[<0;${row.x1 + 20};${row.y1}M\x1b[<0;${row.x1 + 20};${row.y1}m`; // past the `#12` link
+      press(onTitle);
+      press(onTitle); // again: what ⏎ does
+      expect(app.piFocused()).toBe(false);
+      expect(app.view.noticeLine).toBe("#12 is not reviewed yet — R reviews it now");
+    });
+  });
+
+  // One read can carry a key and a click: the key was typed first, so it acts
+  // on the row selected when it was typed, and the click moves the selection
+  // after. MUTATION: dispatch every mouse event of a chunk before its keys
+  // (the old App.handleInput) — R goes to #12, the clicked row, and this fails.
+  it("a key and a click in one read act in the order they were typed", async () => {
+    await withApp(0, async (app, press, sent) => {
+      const frame = renderBoard(app.view, 140, 30);
+      const row = (frame.zones as Zone<BoardAction>[]).find(
+        (z) => z.action.t === "select-pr" && z.action.pr === 12,
+      )!;
+      // The click is a press and its release (a click acts on release).
+      press(`R\x1b[<0;${row.x1 + 20};${row.y1}M\x1b[<0;${row.x1 + 20};${row.y1}m`);
+      await Promise.resolve();
+      expect(sent).toEqual([{ command: "review-now", pr: 7 }]);
+      expect(app.view.selected).toBe(1); // then the click took the selection to #12
     });
   });
 

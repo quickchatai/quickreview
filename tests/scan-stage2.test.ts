@@ -22,12 +22,15 @@ import {
   type LedgerFile,
 } from "@quickchatai/pi-quickreview/src/scan/ledger.js";
 import { renderProposal } from "../extensions/setup-scan.js";
+import { NO_PRICE_NO_STOP } from "@quickchatai/pi-quickreview/src/pricing.js";
 import {
   ScanRunner,
   type ScanPorts,
+  type ScanRouted,
   type ScanSource,
   type ScanTree,
 } from "../src/setup/scanrun.js";
+import type { ModelRoute } from "@quickchatai/pi-quickreview/src/modelroute.js";
 import {
   pairTests,
   planStage2,
@@ -193,6 +196,25 @@ function storedProposal() {
   if (!r.ok || r.proposal === null) throw new Error("no stored proposal");
   return r.proposal;
 }
+
+/** The scan's model as a host that names one resolved it. */
+const MODEL_ROUTE: ModelRoute = {
+  provider: "prov",
+  modelId: "model-a",
+  providerName: "Prov",
+  spec: "prov/model-a",
+  thinking: null,
+  source: "only-credential",
+  pick: "newest",
+  piDefaultId: null,
+  custom: false,
+  movedFrom: null,
+  credential: { kind: "api_key", origin: "env-key", label: "PROV_KEY", subscription: false },
+  priced: true,
+  ask: false,
+  alternatives: [],
+  notices: [],
+};
 
 const CROSS: Stage2RowRequest = {
   lens: "pass-security",
@@ -681,6 +703,35 @@ describe("starting stage 2 from the TUI", () => {
     );
   });
 
+  // MUTATION: drop the model-less refusal in startStage2Planned — the click
+  // re-plans under no model, its key differs, the answer says the plan moved,
+  // and this fails.
+  it("a proposal made under a model (`qcr scan`) is never read as a moved plan: the click's answer names the model and where it starts", async () => {
+    const s = new ScanRunner(ports(runner()));
+    await calibrate(s);
+    const routed: ScanRouted = { result: { ok: true, route: MODEL_ROUTE }, surface: "app" };
+    const made = await s.proposeStage2({ rows: [CROSS], model: routed });
+    if (!made.ok) throw new Error(made.errors.join("; "));
+    const key = made.proposal.key;
+    expect(storedProposal().model).toBe("prov/model-a");
+
+    const click = clickStartStage2(stateDir, key);
+    expect(click.ok).toBe(true);
+    const result = await s.consumeStage2Request();
+    expect(result).toMatchObject({ ok: false, key });
+    expect(result!.errors).toEqual([
+      expect.stringContaining(`${key} was proposed under prov/model-a`),
+    ]);
+    expect(result!.errors[0]).toContain(`qcr scan stage2 start --key ${key}`);
+    expect(result!.errors[0]).not.toMatch(/plan changed/);
+    expect(s.status().run!.mode).toBe("calibration");
+
+    // Started under the model it was proposed under, the same key holds.
+    expect(await s.startStage2({ key, model: routed })).toMatchObject({ ok: true });
+    await s.idle();
+    expect(s.status().run).toMatchObject({ mode: "stage2", settings: { model: "prov/model-a" } });
+  });
+
   it("a click on a proposal that moved is refused at the TUI; one that moved after the click is refused by the companion", async () => {
     const s = new ScanRunner(ports(runner()));
     await calibrate(s);
@@ -840,4 +891,53 @@ it("settles an unlaunched run after its accepted-start checkpoint fails and perm
   await s.idle();
   expect(s.status().run?.state).toBe("complete");
   expect(cases.specs.length).toBeGreaterThan(count);
+});
+
+// pi stamps every call of a model it has no price for at exactly 0, so a
+// ledger measured on such readings prices a proposal at zero — and the runner
+// admits a zero-cap run's cases until it sees spend (scanrun.ts). A zero is
+// not a price, and no surface may offer it as a dollar stop.
+describe("a proposal priced at pi's zero (a model it has no price for)", () => {
+  const unpriced = (): FakeRunner => {
+    const specs: CaseSpec[] = [];
+    return {
+      specs,
+      run: async (spec) => {
+        specs.push(spec);
+        return { ok: true, output: answer(spec), cost_usd: 0 };
+      },
+    };
+  };
+
+  // MUTATION: word the click's stop as a dollar figure whatever the cap — this fails.
+  it("names no dollar stop: not in the proposal, not in the click's notice", async () => {
+    const s = new ScanRunner(ports(unpriced()));
+    await calibrate(s);
+    const p = await propose(s, [CROSS]);
+    expect(p.cap_usd).toBe(0);
+    expect(p.rows.map((r) => r.status)).toEqual(["run"]);
+
+    const shown = renderProposal(storedProposal());
+    expect(shown).not.toContain("estimate $0.00 (the run stops hard there)");
+    expect(shown).toContain(`no estimate: ${NO_PRICE_NO_STOP}`);
+    // A row to run says it has no price, never "~$0.00".
+    expect(shown).toMatch(/row-1: .*, 70 lines, no price \(/);
+    expect(shown).not.toContain("~$0.00");
+
+    const click = clickStartStage2(stateDir, p.key, new Date("2026-09-29T11:00:00Z"));
+    expect(click.ok).toBe(true);
+    expect(click.line).toContain(`1 row(s), ${NO_PRICE_NO_STOP}`);
+    expect(click.line).not.toContain("$0.00");
+  });
+
+  it("a priced proposal still names its stop", async () => {
+    const s = new ScanRunner(ports(runner()));
+    await calibrate(s);
+    const p = await propose(s, [CROSS]);
+    expect(p.cap_usd).toBeGreaterThan(0);
+    expect(renderProposal(storedProposal())).toContain(
+      `estimate $${p.cap_usd.toFixed(2)} (the run stops hard there)`,
+    );
+    expect(clickStartStage2(stateDir, p.key).line).toContain(`hard stop $${p.cap_usd.toFixed(2)}`);
+  });
 });

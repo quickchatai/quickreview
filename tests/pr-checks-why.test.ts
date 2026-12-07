@@ -6,7 +6,15 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createServer, type Server } from "node:http";
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -42,6 +50,13 @@ beforeEach(async () => {
     join(root, "scripts", "install-locator.sh"),
     join(dir, "scripts", "install-locator.sh"),
   );
+  // The superseded-run rule is the built core's one implementation.
+  copyFileSync(
+    join(root, "scripts", "superseded-suites.mjs"),
+    join(dir, "scripts", "superseded-suites.mjs"),
+  );
+  mkdirSync(join(dir, "packages"));
+  symlinkSync(join(root, "packages", "pi-plugin"), join(dir, "packages", "pi-plugin"));
   writeFileSync(join(dir, "scripts", "mint-token.sh"), "#!/usr/bin/env bash\necho test-token\n");
   chmodSync(join(dir, "scripts", "mint-token.sh"), 0o755);
   writeFileSync(join(dir, "config.toml"), '[github]\nrepo = "o/r"\n');

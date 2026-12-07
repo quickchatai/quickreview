@@ -45,6 +45,11 @@ OV_LOCAL_EMBEDDER_THREADS="${QCR_OPENVIKING_LOCAL_EMBEDDER_THREADS:-1}"
 OV_ROOT_KEY_FILE="${QCR_OPENVIKING_ROOT_KEY_FILE:-openviking_root_key}"
 OV_REVIEWER_KEY_FILE="${QCR_OPENVIKING_REVIEWER_KEY_FILE:-openviking_reviewer_key}"
 OV_PROVISION_USERS="${QCR_OPENVIKING_PROVISION_USERS:-reviewer,companion}"
+# The boot provisioning report (provision.json), for the daemon to read at its
+# boot (src/openviking/provisionreport.ts): the one directory this container
+# shares with the daemon, which mounts it read-only where it reads the report,
+# <app root>/state/openviking (docker-compose.yml, deploy/qcr-update.sh).
+OV_PROVISION_REPORT="${QCR_OPENVIKING_PROVISION_REPORT:-/opt/quickreview/report/provision.json}"
 OV_VENV="${QCR_OPENVIKING_VENV:-/opt/openviking/venv}"
 
 # ~/.openviking is a SYMLINK onto the state volume, so memories, the vector db
@@ -60,22 +65,77 @@ export QCR_SECRETS_MOUNT="$SECRETS"
 OV_ENABLED="$(node --input-type=module -e \
   'const m = await import(process.argv[1]); process.stdout.write(m.loadConfig().openviking.enabled ? "1" : "0")' \
   "$APP/dist/src/config.js" 2>/dev/null || echo 1)"
-# The credential file names: the environment wins (the VM's run spec passes it),
-# else the same config.toml [openviking] the supervisor loads, else the knob
-# defaults above.
 ov_config_value() {
   node --input-type=module -e \
     'const m = await import(process.argv[1]); process.stdout.write(String(m.loadConfig().openviking[process.argv[2]] ?? ""))' \
     "$APP/dist/src/config.js" "$1" 2>/dev/null || true
 }
-if [[ -z "${QCR_OPENVIKING_ROOT_KEY_FILE:-}" ]]; then
-  OV_ROOT_KEY_FILE="$(ov_config_value root_key_file)"
-  OV_ROOT_KEY_FILE="${OV_ROOT_KEY_FILE:-openviking_root_key}"
+# The credential file names, all three by one rule: the environment when it
+# names one (the VM's run spec passes each), else the same config.toml
+# [openviking] the supervisor loads, else the knob default above. An empty
+# variable names none: compose passes the embedding key file's name through
+# with no default of its own, so a name set only in config.toml still wins
+# over the knob default. Sets <var> and <var>_FROM, where the name came from.
+ov_key_file() { # <var> <environment name> <config.toml key>
+  local value="${!2:-}" from="$2"
+  if [[ -z "$value" ]]; then
+    value="$(ov_config_value "$3")"
+    value="${value:-${!1}}"
+    from="config.toml [openviking] $3"
+  fi
+  printf -v "$1" '%s' "$value"
+  printf -v "${1}_FROM" '%s' "$from"
+}
+ov_key_file OV_ROOT_KEY_FILE QCR_OPENVIKING_ROOT_KEY_FILE root_key_file
+ov_key_file OV_REVIEWER_KEY_FILE QCR_OPENVIKING_REVIEWER_KEY_FILE reviewer_key_file
+ov_key_file OV_EMBEDDING_KEY_FILE QCR_OPENVIKING_EMBEDDING_KEY_FILE embedding_key_file
+# The users to provision, the same way: compose names none in the environment.
+if [[ -z "${QCR_OPENVIKING_PROVISION_USERS:-}" ]]; then
+  OV_PROVISION_USERS="$(ov_config_value provision_users)"
+  OV_PROVISION_USERS="${OV_PROVISION_USERS:-reviewer,companion}"
 fi
-if [[ -z "${QCR_OPENVIKING_REVIEWER_KEY_FILE:-}" ]]; then
-  OV_REVIEWER_KEY_FILE="$(ov_config_value reviewer_key_file)"
-  OV_REVIEWER_KEY_FILE="${OV_REVIEWER_KEY_FILE:-openviking_reviewer_key}"
+# The namespace this host re-embeds: config.toml [openviking] user, the one the
+# re-embed driver in sidecar-main resumes with the reviewer key
+# (src/openviking/reembed.ts), so `prepare` journals that one as pending.
+OV_USER="$(ov_config_value user)"
+OV_USER="${OV_USER:-reviewer}"
+# The ov.conf the permanent server opens (config.toml [openviking] config_file,
+# by default <home>/ov.conf; src/openviking/supervisor.ts): the boot renders,
+# migrates and provisions against that same file. Without a readable config,
+# the one under OV_HOME.
+OV_CONF="$(ov_config_value config_file)"
+OV_CONF="${OV_CONF:-$OV_HOME/ov.conf}"
+# The port: config.toml [openviking] port, the one sidecar-main serves on (it
+# reads no environment for it), so the boot provisioning and the health check
+# reach that server; the knob above only covers a config that cannot be read.
+# The image's HEALTHCHECK (docker/memory/Dockerfile) probes the port recorded
+# in $HOME/.qcr-openviking-port.
+OV_CONFIG_PORT="$(ov_config_value port)"
+if [[ "$OV_CONFIG_PORT" =~ ^[0-9]+$ ]]; then
+  OV_PORT="$OV_CONFIG_PORT"
 fi
+# The runtime knobs the supervisor reads from the same config.toml [openviking]
+# (src/openviking/supervisor.ts), by the same rule (the port is read above): the environment when it names
+# one, else config.toml, else the knob default above - so the ov.conf this boot
+# renders and the port it provisions on agree with the server the supervisor runs.
+ov_setting() { # <var> <environment name> <config.toml key>
+  local value
+  if [[ -z "${!2:-}" ]]; then
+    value="$(ov_config_value "$3")"
+    if [[ -n "$value" ]]; then
+      printf -v "$1" '%s' "$value"
+    fi
+  fi
+}
+ov_setting OV_WORKERS QCR_OPENVIKING_WORKERS workers
+ov_setting OV_QUEUE_CONCURRENCY QCR_OPENVIKING_QUEUE_CONCURRENCY queue_concurrency
+ov_setting OV_AUTH_MODE QCR_OPENVIKING_AUTH_MODE auth_mode
+ov_setting OV_EMBEDDING_PROVIDER QCR_OPENVIKING_EMBEDDING_PROVIDER embedding_provider
+ov_setting OV_EMBEDDING_MODEL QCR_OPENVIKING_EMBEDDING_MODEL embedding_model
+ov_setting OV_EMBEDDING_DIMENSION QCR_OPENVIKING_EMBEDDING_DIMENSION embedding_dimension
+ov_setting OV_LOCAL_EMBEDDER_PORT QCR_OPENVIKING_LOCAL_EMBEDDER_PORT local_embedder_port
+printf '%s\n' "$OV_PORT" > "$HOME/.qcr-openviking-port" \
+  || echo "openviking: could not record port $OV_PORT for the health check" >&2
 if [[ "$OV_ENABLED" == 0 ]]; then
   BOOT_OK=0
   echo "openviking: memory is disabled in config.toml; boot steps skipped" >&2
@@ -85,12 +145,45 @@ if [[ "$BOOT_OK" == 1 && -e "$HOME/.openviking" && ! -L "$HOME/.openviking" ]]; 
     :
   else
     BOOT_OK=0
+    export QCR_OPENVIKING_BOOT_DISABLED=1
     echo "openviking: migration failed; original memory retained, boot steps skipped" >&2
   fi
 fi
 if [[ "$BOOT_OK" == 1 ]] && ! { [[ -L "$HOME/.openviking" ]] || ln -sfn "$OV_HOME" "$HOME/.openviking"; }; then
   BOOT_OK=0
+  export QCR_OPENVIKING_BOOT_DISABLED=1
   echo "openviking: state link failed; boot steps skipped" >&2
+fi
+
+# Every key file name is joined onto the secrets dir by the steps below, so
+# each is held to the rule the config load holds [openviking] *_key_file to:
+# one plain file name there (config.ts isBareFileName, asked of the image's
+# own build), whichever source gave it — the environment deploy.sh and ansible
+# fill, or config.toml. A name that is not, or one the rule cannot be asked
+# about, skips the boot steps that would read or write it; the sidecar still
+# comes up and memory degrades, as the daemon refuses that config outright.
+ov_bare_file_name() {
+  node --input-type=module -e \
+    'const m = await import(process.argv[1]); process.exit(m.isBareFileName(process.argv[2]) ? 0 : 3)' \
+    "$APP/dist/src/config.js" "$1" 2>/dev/null
+}
+ov_check_key_file() { # <where the name came from> <name>
+  local rc=0
+  ov_bare_file_name "$2" || rc=$?
+  if [[ "$rc" == 0 ]]; then
+    return 0
+  fi
+  BOOT_OK=0
+  if [[ "$rc" == 3 ]]; then
+    echo "openviking: $1 must be a bare file name inside the secrets dir (got '$2'); boot steps skipped" >&2
+  else
+    echo "openviking: $1 = '$2' could not be checked (the config module did not load); boot steps skipped" >&2
+  fi
+}
+if [[ "$BOOT_OK" == 1 ]]; then
+  ov_check_key_file "$OV_ROOT_KEY_FILE_FROM" "$OV_ROOT_KEY_FILE"
+  ov_check_key_file "$OV_REVIEWER_KEY_FILE_FROM" "$OV_REVIEWER_KEY_FILE"
+  ov_check_key_file "$OV_EMBEDDING_KEY_FILE_FROM" "$OV_EMBEDDING_KEY_FILE"
 fi
 
 if [[ "$BOOT_OK" == 1 ]]; then
@@ -98,7 +191,7 @@ if [[ "$BOOT_OK" == 1 ]]; then
 # ov.conf is RENDERED on every boot (scripts/openviking-ov-conf.mjs), so a knob change ships with a
 # restart. The `||` is deliberate: a memory engine that cannot be configured
 # must not stop the container from coming up.
-OPENVIKING_CONF="$OV_HOME/ov.conf" QCR_SECRETS="$SECRETS" QCR_OV_HOST="$OV_BIND_HOST" \
+OPENVIKING_CONF="$OV_CONF" QCR_SECRETS="$SECRETS" QCR_OV_HOST="$OV_BIND_HOST" \
 QCR_OV_PORT="$OV_PORT" QCR_OV_WORKERS="$OV_WORKERS" \
 QCR_OV_QUEUE_CONCURRENCY="$OV_QUEUE_CONCURRENCY" \
 QCR_OV_AUTH_MODE="$OV_AUTH_MODE" \
@@ -117,14 +210,14 @@ node "$APP/scripts/openviking-ov-conf.mjs" \
 # collection was built under a different embedder than ov.conf now names holds
 # vectors the new embedder cannot read, and the server refuses to start on it.
 # `prepare` moves that collection ASIDE (never deletes - the old vectors are
-# the rollback) and journals every provisioned namespace as pending in
-# reembed.json; the re-embed driver in sidecar-main rebuilds reviewer memory
+# the rollback) and journals every provisioned namespace in reembed.json,
+# $OV_USER's as pending; the re-embed driver in sidecar-main rebuilds that one
 # through the server's reindex API once /ready passes, and any other namespace
 # is its key holder's (docs/memory-embeddings.md). On a matching store this is
 # a no-op in milliseconds, every boot. Exit 0 by contract, `||` as belt.
 node "$APP/scripts/openviking-reembed.mjs" prepare \
-  --home "$OV_HOME" --config "$OV_HOME/ov.conf" \
-  --users "$OV_PROVISION_USERS" --user reviewer \
+  --home "$OV_HOME" --config "$OV_CONF" \
+  --users "$OV_PROVISION_USERS" --user "$OV_USER" \
   || echo "openviking: embedder migration check did not complete - the server may refuse to start on a mismatched store until an operator looks (docs/memory-embeddings.md)" >&2
 
 # Boot provisioning - idempotent: it CREATES a missing user, LEAVES an existing
@@ -148,9 +241,10 @@ node "$APP/scripts/openviking-provision.mjs" \
   --users "$OV_PROVISION_USERS" \
   --root-key-file "$SECRETS/$OV_ROOT_KEY_FILE" \
   --reviewer-key-file "$SECRETS/$OV_REVIEWER_KEY_FILE" \
+  --report "$OV_PROVISION_REPORT" \
   --start-server \
   --bin "$OV_VENV/bin/openviking-server" \
-  --config "$OV_HOME/ov.conf" \
+  --config "$OV_CONF" \
   --host 127.0.0.1 --port "$OV_PORT" \
   "${OV_EMBEDDER_ARGS[@]}" \
   || echo "openviking: boot provisioning did not complete - the sidecar starts and memory degrades until it does" >&2
@@ -158,6 +252,8 @@ node "$APP/scripts/openviking-provision.mjs" \
 fi
 
 # PID 1 is the supervisor: it owns the server, the embedder and the re-embed
-# driver, and stops them on SIGTERM.
+# driver, and stops them on SIGTERM. It publishes the driver's block beside the
+# provisioning report, in the directory the daemon reads.
 export QCR_OPENVIKING_BIND_HOST="$OV_BIND_HOST"
+export QCR_OPENVIKING_PROVISION_REPORT="$OV_PROVISION_REPORT"
 exec node "$APP/dist/src/openviking/sidecar-main.js"

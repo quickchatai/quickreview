@@ -3,7 +3,8 @@
 Each id must also be registered in src/bench/auth.ts (digitalOceanModels() or
 googleModels(), the models.json pi is given inside the sandbox); the prices
 there and here agree, $ per 1M tokens: DigitalOcean list prices (2026-10-13),
-Gemini API introductory prices (2026-10-14; they double on 2026-12-01).
+Gemini API list prices from 2026-12-01 (2026-10-14; double the introductory
+prices that ran to 2026-11-30).
 `provider` is the pi provider and QCR_BENCH_PROVIDER route; `key` the key file
 in bench/aacr/ and the variable it must set.
 """
@@ -15,7 +16,7 @@ MODELS = {
     "glm-5.3-flash": {**DO, "slug": "glm53", "price": {"input": 0.15, "output": 0.50, "cacheRead": 0.03}},
     "gemma-4-31B-it": {**DO, "slug": "gemma4", "price": {"input": 0.18, "output": 0.50, "cacheRead": 0.036}},
     "deepseek-v4.1-flash": {**DO, "slug": "dsv41f", "price": {"input": 0.30, "output": 1.20, "cacheRead": 0.006}},
-    "gemini-4-argon": {**GOOGLE, "slug": "argon4", "price": {"input": 2.00, "output": 10.00, "cacheRead": 0.10}},
+    "gemini-4-argon": {**GOOGLE, "slug": "argon4", "price": {"input": 4.00, "output": 20.00, "cacheRead": 0.20}},
 }
 
 

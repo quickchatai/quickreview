@@ -129,6 +129,7 @@ import {
 } from "./reviewdest.js";
 import { runOneShot, type OneShotResult } from "./oneshot.js";
 import type { RoundSpec } from "./engine/round.js";
+import type { RunLive } from "./engine/livewire.js";
 import { renderOneShotPrompts, type OneShotPrompts } from "./engine/prompts.js";
 import { AuthError, AuthExpiring } from "./engine/auth.js";
 import type { Runtime } from "./engine/port.js";
@@ -137,7 +138,13 @@ import { computeSecurityFacts, SECURITY_TRIGGER_CHECKS, type SecurityFact } from
 import { localGitFactsIo, workTreeFactsIo } from "./secfactsgit.js";
 import { SECURITY_FAMILY } from "./passes.js";
 import { lensEnabled } from "./lenstuning.js";
-import { fetchBotFindings, skipPosted, type PostedFinding } from "./reviewbotfindings.js";
+import { recordEntries } from "./findingkey.js";
+import {
+  fetchBotFindings,
+  rawWithout,
+  skipPosted,
+  type PostedFinding,
+} from "./reviewbotfindings.js";
 import { computeDelta, deltaEnabled, renderDeltaRound, type DeltaFound } from "./reviewdelta.js";
 import { reviewVersionFor } from "./contract.js";
 import { ecosystemFor } from "./ecosystem.js";
@@ -155,9 +162,10 @@ import {
   coverageOf,
   covers,
   coversRound,
+  legacyPrTargetKeys,
   prTargetKey,
   lastRound,
-  loadProfileState,
+  loadTargetState,
   openFindings,
   profileStateKey,
   recordRound,
@@ -167,11 +175,12 @@ import {
 } from "./reviewstate.js";
 import { openReviewStoreIn } from "./reviewstore.js";
 import { prepareReviewHost } from "./reviewhost.js";
+import { lensesInStages } from "./live/lensline.js";
 import { postAssembled, type PostGithub, SAVED_POST_FILE, type SavedPost } from "./savedpost.js";
-import type { ReviewTarget } from "./reviewtarget.js";
+import type { ResolvedTargetId, ReviewTarget } from "./reviewtarget.js";
 
 export { postSavedReview, SAVED_POST_FILE, type PostOutcome, type SavedPost } from "./savedpost.js";
-export type { ReviewTarget } from "./reviewtarget.js";
+export type { ResolvedTargetId, ReviewTarget } from "./reviewtarget.js";
 
 /** Who is asking. "laptop" previews the price, asks above the limit (or, on
  * a model with no estimate, once) and stops hard at twice the estimate or at
@@ -256,6 +265,12 @@ export type ReviewRuntime = Runtime & { dispose?: () => Promise<void> | void };
 export interface ReviewRuntimeRequest {
   /** The run's own directory. */
   runDir: string;
+  /** The round's LiveEvent logs: the main session's (`RoundSpec.live`, under
+   * the run dir) and its identity. A runtime that runs the lens passes gives
+   * each its own `lens-<id>.jsonl` beside the main log
+   * (packages/pi-plugin/src/engine/reviewsdk.ts `live`). Optional for a caller
+   * that builds requests of its own: without it the passes log nothing. */
+  live?: RunLive;
 }
 
 export interface ReviewOptions {
@@ -311,6 +326,13 @@ export interface ReviewOptions {
   /** Runs the round inside interactive pi instead of on `runtime` (a debug
    * round: no live log, no cap, nothing posted, no destination asked). */
   debugRound?: (spec: RoundSpec) => Promise<OneShotResult>;
+  /** For a caller that claimed the target before this run read it (a detached
+   * run's start locks it by its arguments, and the run reads them again
+   * later): handed the target as the run resolved it, before anything is
+   * spent, it says why that is not the target claimed (a branch checked out
+   * meanwhile, a diff file rewritten), or null. A reason ends the run with it,
+   * in its own words. */
+  confirmTarget?: (resolved: ResolvedTargetId) => string | null;
   /** The install's memory. Absent or null: the review runs without memory
    * and says so once. */
   memory?: ReviewMemoryPort | null;
@@ -477,26 +499,14 @@ function modelLines(routed: ReviewRouted): string[] {
   return [...head, ...(routed.notes ?? [])].map((l) => `  ${l}`);
 }
 
-/** An unfinished review's raw record, less the findings the bot already posted. */
-function rawWithout(record: unknown, posted: readonly PostedFinding[]): unknown {
-  const list = (record as { findings?: unknown } | null | undefined)?.findings;
-  if (posted.length === 0 || !Array.isArray(list)) return record;
-  const str = (v: unknown): string | null => (typeof v === "string" && v.trim() ? v.trim() : null);
-  const kept = skipPosted(
-    list.map((e: unknown) => {
-      // a malformed entry (null, a bare string) is kept as it is, as the other readers keep it
-      const o = typeof e === "object" && e !== null ? (e as Record<string, unknown>) : {};
-      return {
-        e,
-        key: str(o["id"]) ?? str(o["key"]),
-        path: str(o["path"]),
-        title: str(o["title"]),
-        line: typeof o["line"] === "number" ? o["line"] : null,
-      };
-    }),
-    posted,
-  ).fresh.map((x) => x.e);
-  return { ...(record as object), findings: kept };
+/** Whether a findings record has the entry list every reader needs. */
+function hasFindingEntries(record: unknown): boolean {
+  return (
+    typeof record === "object" &&
+    record !== null &&
+    !Array.isArray(record) &&
+    recordEntries(record as Record<string, unknown>) !== null
+  );
 }
 
 /** A finding an earlier review raised that no review has resolved. */
@@ -541,7 +551,7 @@ function shortcutMarkdown(title: string, lines: readonly string[]): string {
 }
 
 /** Why a re-review is a full one, in words. */
-function fallbackWords(reason: string): string {
+function fallbackWords(reason: string, detail?: string): string {
   switch (reason) {
     case "history-rewritten":
       return "the branch was rewritten since the last reviewed head";
@@ -550,7 +560,7 @@ function fallbackWords(reason: string): string {
     case "follow_up_full":
       return "follow-up reviews are off in this repo's config";
     default:
-      return `the change since the last review could not be trusted (${reason})`;
+      return `the change since the last review could not be trusted (${reason}${detail ? `: ${detail}` : ""})`;
   }
 }
 
@@ -560,11 +570,7 @@ function startedLenses(outDir: string): string[] {
     const stages = JSON.parse(readFileSync(join(outDir, "stages.json"), "utf8")) as {
       calls?: Array<{ agents?: string[]; kind?: string }>;
     };
-    return [
-      ...new Set(
-        (stages.calls ?? []).filter((c) => c.kind === "lens").flatMap((c) => c.agents ?? []),
-      ),
-    ];
+    return [...new Set(lensesInStages(stages))];
   } catch {
     return [];
   }
@@ -741,6 +747,8 @@ async function runPipeline(
   } | null = null;
   let runDir: string;
   let prToken = "";
+  /** A diff target's text, as the run read it. */
+  let diffText: string | undefined;
   const gh = opts.github;
   if (target.kind === "pr") {
     const parsed = parsePrTarget(String(target.pr), {
@@ -786,6 +794,7 @@ async function runPipeline(
       } catch (err) {
         return refuse(1, [err instanceof Error ? err.message : String(err)]);
       }
+      diffText = text;
       resolved = resolveDiff(repoDir, text);
     } else
       resolved =
@@ -803,6 +812,22 @@ async function runPipeline(
   // Resolving the target can take a while (a PR's fetch): a stop that came
   // meanwhile ends a preview as well as a review here.
   if (io.signal?.aborted) return stopped();
+  // The target as resolved is the one the caller claimed, or the run ends
+  // here, before anything is spent on another.
+  if (opts.confirmTarget !== undefined) {
+    const why = opts.confirmTarget(
+      prInfo !== null
+        ? { kind: "pr", repo: prInfo.repo, number: prInfo.number }
+        : target.kind === "diff"
+          ? { kind: "diff", text: diffText ?? "" }
+          : {
+              kind: target.kind === "uncommitted" ? "uncommitted" : "branch",
+              repo: t.repo,
+              branch: t.branch,
+            },
+    );
+    if (why !== null) return refuse(1, [why]);
+  }
   // The first interactive run in a repo asks where results go and keeps the
   // answer for it; a run with no terminal and no default never waits. The
   // answer comes before anything reads the destinations (posting to a PR
@@ -867,11 +892,13 @@ async function runPipeline(
     reviewStore?.statePath(profileStateKey(targetKey, lensCoverage.profile)) ?? null;
   const postsToPr = prInfo !== null && sends("pr");
   const asked = opts.securityRequest !== undefined || opts.stateRequest !== undefined;
+  // A PR's state an older build kept under the repo as it was spelled is
+  // still built on (legacyPrTargetKeys).
   const stored = keepsState
-    ? loadProfileState(
-        statePath,
-        reviewStore?.statePath(targetKey) ?? null,
+    ? loadTargetState(
+        (key) => reviewStore?.statePath(key) ?? null,
         targetKey,
+        prInfo ? legacyPrTargetKeys(prInfo.repo, prInfo.number) : [],
         lensCoverage.profile,
       )
     : null;
@@ -1063,18 +1090,24 @@ async function runPipeline(
   };
   let planned: ReturnType<typeof planRound>;
   try {
-    // a diff has no checkout to plan over: a scratch tree built the way the
-    // review tree is (HEAD plus the diff) stands in, so the plan the person
-    // authorizes is the one the run executes. Its warning is the run tree's.
-    let planTree = gitDir;
-    if (kind === "diff") {
-      mkdirSync(runDir, { recursive: true });
-      planTree = mkdtempSync(join(runDir, "plan-"));
-      const scratch = planTree;
-      cleanups.push(() => rmSync(scratch, { recursive: true, force: true }));
-      addDiffTree(repoDir, scratch, t);
-    }
-    planned = planRound(planTree);
+    // The plan is read off a scratch tree built the way the run's review tree
+    // is (a diff: HEAD plus the diff; any other target: its head, with the
+    // uncommitted edits on top), never off the checkout the person stands in:
+    // that one may be on another branch or carry other edits, and the plan the
+    // person authorizes is the one the run executes.
+    mkdirSync(runDir, { recursive: true });
+    const planTree = mkdtempSync(join(runDir, "plan-"));
+    cleanups.push(() => rmSync(planTree, { recursive: true, force: true }));
+    const planSignal = io.signal ? { signal: io.signal } : {};
+    let planTarget = roundTarget;
+    if (kind === "diff") addDiffTree(repoDir, planTree, t);
+    else if (kind === "uncommitted" || t.uncommitted !== undefined)
+      planTarget = {
+        ...roundTarget,
+        headSha: await addUncommittedTree(gitDir, planTree, t, planSignal),
+      };
+    else await addReviewTree(gitDir, planTree, t.headSha, planSignal);
+    planned = planRound(planTree, undefined, planTarget);
   } catch (err) {
     return refuse(1, [`the review plan could not be built: ${String(err).slice(0, 300)}`]);
   }
@@ -1198,6 +1231,12 @@ async function runPipeline(
     };
     auto = action || given !== undefined || agreed();
   }
+  // A debug round runs inside interactive pi, where nothing stops it at a
+  // price or a deadline (the app's debug host): the person watching ends it.
+  // So no stop is shown, asked over or handed to it. The key stays the
+  // review's own, so a key a preview showed still starts the round.
+  const stop = debug ? null : cap;
+  const debugWords = "a debug round has no dollar stop and no time limit: you end it in pi";
   // A limit that can stop nothing is said to be ignored, never silently dropped.
   const limitIgnored = given !== undefined && noDollarStop && (price === null || action);
   // Contract 1 cannot say "no estimate": refused here, before anything runs.
@@ -1242,7 +1281,7 @@ async function runPipeline(
     ...(refusal !== null ? { refusal } : {}),
     price_basis: basis,
     estimate_usd: price,
-    cap_usd: cap,
+    cap_usd: stop,
     limit_usd: limit,
     auto: auto && refusal === null,
     key,
@@ -1261,24 +1300,28 @@ async function runPipeline(
   else if (price !== null)
     priceLine =
       `price: ${usd(price)} (${estimateWords}) — ` +
-      (noDollarStop
-        ? `pi has no price for ${named}, so no dollar stop; ${stillHolds}`
-        : cap === null
-          ? "no cap"
-          : `the run stops hard at ${usd(cap)}`) +
+      (debug
+        ? debugWords
+        : noDollarStop
+          ? `pi has no price for ${named}, so no dollar stop; ${stillHolds}`
+          : cap === null
+            ? "no cap"
+            : `the run stops hard at ${usd(cap)}`) +
       (action || limit === null ? "" : ` (limit without asking: ${usd(limit)})`);
   else if (basis === "unpriced")
-    priceLine = `price: pi has no price for ${named} — no dollar stop; ${stillHolds}`;
+    priceLine = `price: pi has no price for ${named} — ${debug ? debugWords : `no dollar stop; ${stillHolds}`}`;
   else
     priceLine =
       `price: no estimate for ${unmeasuredNamed} (not measured) — ` +
-      (cap === null ? "no cap" : `the run stops at ${usd(cap)}`);
+      (debug ? debugWords : cap === null ? "no cap" : `the run stops at ${usd(cap)}`);
   const previewText = [
     `Review ${label} (${t.repo})`,
     scope === "delta"
       ? `  delta since ${short(since!)}: ${previewData.files} file${previewData.files === 1 ? "" : "s"}, ${priceLines} changed line${priceLines === 1 ? "" : "s"}; ${priorCount} earlier finding${priorCount === 1 ? "" : "s"} to verify`
       : `  ${t.files.length} file${t.files.length === 1 ? "" : "s"}, ${t.lines} changed line${t.lines === 1 ? "" : "s"}` +
-        (fallback !== null ? ` — full review, not a delta: ${fallbackWords(fallback.reason)}` : ""),
+        (fallback !== null
+          ? ` — full review, not a delta: ${fallbackWords(fallback.reason, fallback.detail)}`
+          : ""),
     `  lenses: ${lenses.join(", ")}`,
     // The run's notice about its model: said here, once.
     ...(routed !== null ? modelLines(routed) : []),
@@ -1331,7 +1374,7 @@ async function runPipeline(
       const confirm = io.confirm;
       const question =
         price === null
-          ? `Run on ${unmeasuredNamed} with no estimate? It stops at ${usd(cap!)}. (Reviews on ${noEstimateFor.length > 1 ? "these models" : "this model"} will not ask again.)`
+          ? `Run on ${unmeasuredNamed} with no estimate? ${stop === null ? `A${debugWords.slice(1)}` : `It stops at ${usd(stop)}`}. (Reviews on ${noEstimateFor.length > 1 ? "these models" : "this model"} will not ask again.)`
           : `Run for ${usd(price)}, over the ${usd(limit!)} limit?`;
       const yes = await unlessStopped(io.signal, (o) => confirm(question, o));
       if (yes === STOP || io.signal?.aborted) return stopped();
@@ -1346,11 +1389,23 @@ async function runPipeline(
   }
   if (io.signal?.aborted) return stopped();
 
+  const sessionName = `review-${(kind === "diff" ? "diff" : kind === "uncommitted" ? "uncommitted" : t.branch).replace(/[^A-Za-z0-9._-]/g, "-")}`;
+  const roundNo = scope === "delta" && prev !== null ? lastRound(prev).round_no + 1 : 1;
+  // The round's LiveEvent log (src/live/): `qcr review status` and `qcr live`
+  // read it from the run's own directory. The runtime is told it too, so each
+  // lens pass logs beside the main session.
+  const live: RunLive = {
+    root: runDir,
+    key: sessionName,
+    round: roundNo,
+    pr: roundTarget.number,
+    session: sessionName,
+  };
   // The run's own runtime: built now, disposed when the run ends.
   let runtime: ReviewRuntime | null = null;
   if (!debug) {
     try {
-      runtime = opts.runtime({ runDir });
+      runtime = opts.runtime({ runDir, live });
     } catch (err) {
       return refuse(1, [`the review's runtime could not be built: ${String(err).slice(0, 300)}`]);
     }
@@ -1407,6 +1462,7 @@ async function runPipeline(
         repo: prInfo.repo,
         number: prInfo.number,
         token: prInfo.token,
+        botLogin: opts.config.github.bot_login,
         ...(gh?.fetchFn ? { fetchFn: gh.fetchFn } : {}),
         ...(gh?.apiBase ? { apiBase: gh.apiBase } : {}),
         ...(io.signal ? { signal: io.signal } : {}),
@@ -1423,8 +1479,6 @@ async function runPipeline(
   if (seeded.notice !== null) progress(seeded.notice);
   const memoryReport = { used: seeded.used, notice: seeded.notice };
   if (io.signal?.aborted) return stopped();
-  const sessionName = `review-${(kind === "diff" ? "diff" : kind === "uncommitted" ? "uncommitted" : t.branch).replace(/[^A-Za-z0-9._-]/g, "-")}`;
-  const roundNo = scope === "delta" && prev !== null ? lastRound(prev).round_no + 1 : 1;
   let shot: OneShotResult;
   let runTarget = roundTarget;
   try {
@@ -1460,12 +1514,10 @@ async function runPipeline(
       timeoutMs: opts.limits.timeoutMs,
       // Rendered over the review tree, as production renders over its worktree.
       prompts: planRound(treeDir, seeded.memory, runTarget).prompts,
-      ...(cap !== null ? { capUsd: cap } : {}),
+      ...(stop !== null ? { capUsd: stop } : {}),
       memory: seeded.memory,
       sessionName,
-      // The round's LiveEvent log (src/live/): `qcr review status` and `qcr live`
-      // read it from the run's own directory.
-      live: { root: runDir, key: sessionName, round: roundNo },
+      live: { root: live.root, key: live.key, round: live.round },
       label: `${t.repo}@${kind === "diff" ? "diff" : kind === "uncommitted" ? "uncommitted" : t.branch}`,
       ...(io.log ? { log: io.log } : {}),
       ...(io.signal ? { signal: io.signal } : {}),
@@ -1476,7 +1528,7 @@ async function runPipeline(
       sessionName,
       lenses,
       estimateUsd: price,
-      capUsd: cap,
+      capUsd: stop,
     });
     if (runtime !== null) shot = await runOneShot({ ...round, runtime });
     // inside interactive pi: no live log and no cap, the person is watching
@@ -1505,8 +1557,8 @@ async function runPipeline(
     ? ` (spend unknown: pi has no price for ${named})`
     : spent === null
       ? " (spend unknown: pi has no price for a model this round used, or the round's usage could not be read)"
-      : cap !== null
-        ? ` (${usd(spent)} of ${usd(cap)})`
+      : stop !== null
+        ? ` (${usd(spent)} of ${usd(stop)})`
         : ` (${usd(spent)})`;
   const verdict = typeof shot.outcome?.["verdict"] === "string" ? shot.outcome["verdict"] : null;
   const started = startedLenses(outDir);
@@ -1521,8 +1573,10 @@ async function runPipeline(
   // A session that hit its deadline before writing its outcome never finished,
   // whatever findings it had written by then.
   const timedOutShort = shot.piRun.timedOut && shot.outcome === undefined;
-  const finished =
-    !shot.capped && shot.error === undefined && shot.findings !== undefined && !timedOutShort;
+  // A record with no findings array is no record of a review: it never counts
+  // as a finished review with nothing to say.
+  const recordUsable = shot.findings !== undefined && hasFindingEntries(shot.findings);
+  const finished = !shot.capped && shot.error === undefined && recordUsable && !timedOutShort;
   const round: ReviewRound = {
     round_no: roundNo,
     head_sha: t.headSha,
@@ -1601,12 +1655,14 @@ async function runPipeline(
       ),
     );
   }
-  if (shot.error !== undefined || shot.findings === undefined || timedOutShort) {
+  if (shot.error !== undefined || !recordUsable || timedOutShort) {
     const why =
       shot.error ??
       (shot.findings === undefined
         ? "the review wrote no findings record"
-        : "the review timed out before it finished");
+        : !recordUsable
+          ? "the review's findings record has no findings list"
+          : "the review timed out before it finished");
     return finish(1, `\nThe review did not finish: ${why}\nFiles: ${outDir}`, {
       ok: false,
       partial: false,

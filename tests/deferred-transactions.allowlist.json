@@ -10,11 +10,6 @@
     "note": "deferred; reads via activityOf; writes via .run"
   },
   {
-    "file": "src/commandeffects.ts",
-    "fn": "atomicCommandEffect",
-    "note": "deferred; reads via commandEffectReceipt; writes via reserveCommandEffect, settleCommandEffect"
-  },
-  {
     "file": "src/dispatch.ts",
     "fn": "dispatchUnlocked",
     "note": "deferred; reads via approvalWithheld; writes via clearApprovalWithheld, logEvent"
@@ -40,11 +35,6 @@
     "note": "deferred; reads via notPersisted; writes via .run, notPersisted"
   },
   {
-    "file": "src/lessonledger.ts",
-    "fn": "LessonLedger.apply",
-    "note": "deferred; reads via lessonsOff; writes via .run"
-  },
-  {
     "file": "src/outcomes.ts",
     "fn": "OutcomeCapture.ingestLocalFacts",
     "note": "deferred; reads via add, isBotComment, prComments; writes via add"
@@ -59,11 +49,6 @@
     "file": "src/reconcile.ts",
     "fn": "reconcileOrphanedRounds",
     "note": "deferred; reads via getPr, hasLaterRound, promoteSuccessor; writes via logEvent, markRoundCancelled, promoteSuccessor"
-  },
-  {
-    "file": "src/state.ts",
-    "fn": "StateStore.ackHeldWakeBatch",
-    "note": "deferred; reads via .get; writes via .run"
   },
   {
     "file": "src/state.ts",
@@ -109,11 +94,6 @@
     "file": "src/state.ts",
     "fn": "StateStore.recoverReviewFailure",
     "note": "deferred; reads via .get, getPr, getSessionCommand; writes via .run, insertRecoveryInstruction"
-  },
-  {
-    "file": "src/state.ts",
-    "fn": "StateStore.releaseHeldWakeBatch",
-    "note": "deferred; reads via .get; writes via .run"
   },
   {
     "file": "src/state.ts",

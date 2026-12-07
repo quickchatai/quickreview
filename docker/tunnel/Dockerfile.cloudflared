@@ -40,8 +40,9 @@ RUN mkdir -p /ingress
 
 # Runs as root INSIDE ITS OWN CONTAINER on purpose: it must write the shared
 # hostname volume whichever container created it, and (for the named-tunnel
-# variant) read a 0600 credential owned by the host operator through the
-# read-only secrets mount. The container holds nothing else — no repo, no
+# variant) read a 0600 credential owned by the host operator: its one token
+# file, bind-mounted read-only out of the secrets dir (docker-compose.yml),
+# never the dir itself. The container holds nothing else — no repo, no
 # state, no GitHub credential.
 ENV QCR_TUNNEL_KIND=quick \
     QCR_TUNNEL_UPSTREAM=http://daemon:8787 \

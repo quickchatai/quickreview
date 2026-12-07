@@ -11,10 +11,13 @@
 // (`operatorCommandDirFor`) and then reads the result the daemon writes back.
 // It does not touch GitHub, does not go near the MutationGate, and cannot
 // invent a command: the payload is built here from a fixed shape, and
-// `src/commands.ts` re-validates it against the same strict schema and the
-// same tier gate every other writer faces. In particular it inherits the
-// `local`-dir BELT — a command dropped while a non-owner Slack turn is live
-// is refused — so the TUI cannot be used to slip past the tier table.
+// `src/commands.ts` re-validates it against the same strict schema every
+// other writer faces. The `local`-dir Slack BELT (a session's command filed
+// while a non-owner Slack turn is being served is refused) does not apply to
+// it: a SEALED operator file is the human at the terminal, never a Slack
+// turn's, so it runs whatever turn is live. A file whose seal does not hold is
+// served as a session's, and the belt applies to it as to any other
+// (`CommandWatcher.handleFile`; tests/levers.test.ts pins both).
 //
 // Two commands, both already in the whitelist:
 //   `rerun-round`     — cancel the running round and re-queue (the default).
@@ -23,10 +26,19 @@
 import { randomUUID } from "node:crypto";
 import type { TuiConfig } from "../config.js";
 import type { App } from "./app.js";
-import { sanitizeText } from "./paint.js";
 import type { SshRunner } from "./remote.js";
 import { remoteSandboxRoot, resolveLayout } from "./layout.js";
 import { operatorCommandWriteScriptAt } from "../operatorwrite.js";
+import { commandWriteFailure, resultReason } from "../commandoutcome.js";
+
+// The outcome rule every command sender shares lives in src/commandoutcome.ts,
+// where the onboarding wizard reaches it too; the TUI's senders take it here.
+export {
+  commandWriteFailure,
+  noReceiptReason,
+  outcomeUnknownLine,
+  resultReason,
+} from "../commandoutcome.js";
 
 /** The commands this channel may produce. Deliberately a closed set: the
  * daemon's whitelist is the authority, and this is the narrower subset that
@@ -58,8 +70,57 @@ export function operatorCommandDirFor(cfg: TuiConfig): string {
  * shares the operator directory with another names itself: two commands in
  * one millisecond never land on one path (and never share one result). */
 export function commandFileName(now: Date, seq: number, client?: string): string {
+  return stampedCommandFileName(now, "tui", client, seq);
+}
+
+/** The one filename rule of every operator command client: the stamp, the
+ * client family, the sender's own id when it has one, then a 4-digit sequence. */
+export function stampedCommandFileName(
+  now: Date,
+  family: string,
+  client: string | undefined,
+  seq: number,
+): string {
   const ts = now.toISOString().replace(/[:.]/g, "-");
-  return `${ts}-tui-${client ? `${client}-` : ""}${String(seq).padStart(4, "0")}.json`;
+  return `${ts}-${family}-${client ? `${client}-` : ""}${String(seq).padStart(4, "0")}.json`;
+}
+
+/** What `pollCommandReceipt` hands back: the daemon's receipt object, or none
+ * at the deadline (`unreadable` says the last read was not a receipt). */
+export interface ReceiptPoll {
+  receipt?: Record<string, unknown>;
+  unreadable: boolean;
+}
+
+/** The one receipt loop of every operator command client. The daemon writes
+ * its result in place, so a read can land mid-write (or hold valid JSON that
+ * is not an object): an unreadable result is read again until the deadline. */
+export async function pollCommandReceipt(
+  deps: {
+    cfg: TuiConfig;
+    ssh: SshRunner;
+    now: () => Date;
+    sleep: (ms: number) => Promise<void>;
+  },
+  name: string,
+  timeoutMs: number = deps.cfg.msg_timeout_s * 1000,
+  pollMs = 2000,
+): Promise<ReceiptPoll> {
+  const deadline = deps.now().getTime() + timeoutMs;
+  let unreadable = false;
+  while (deps.now().getTime() < deadline) {
+    await deps.sleep(pollMs);
+    const probe = await deps.ssh(deps.cfg.ssh_host, commandResultArgv(deps.cfg, name));
+    if (!probe.ok) continue;
+    const read = readReceipt(probe.stdout);
+    if (read.t === "wait") continue;
+    if (read.t !== "receipt") {
+      unreadable = true; // the daemon writes in place: a read can land mid-write
+      continue;
+    }
+    return { receipt: read.value, unreadable: false };
+  }
+  return { unreadable };
 }
 
 /**
@@ -117,20 +178,6 @@ export function commandWriteArgv(cfg: TuiConfig, name: string): string[] {
   ];
 }
 
-/** The `reason` of a daemon result file, made safe to paint. Every result
- * this channel reads sits in `<commands>/results/` — operator results
- * included (commands.ts writes them to the parent results dir) — and that
- * dir is writable by the session uid, so the text is untrusted: no control
- * byte may reach the operator's terminal (ESC/CSI/OSC would repaint or
- * forge the frame), and no newline may split a one-line notice. Shared by
- * every reader of that dir (unwedge, deploy drain, issue sink). */
-export function resultReason(value: unknown, fallback: string): string {
-  const text = sanitizeText(String(value ?? fallback))
-    .replace(/\s+/g, " ")
-    .trim();
-  return text === "" ? fallback : text;
-}
-
 /** argv reading the daemon's result file for a command, or `pending`. */
 export function commandResultArgv(cfg: TuiConfig, name: string): string[] {
   const dir = commandDirFor(cfg);
@@ -144,6 +191,30 @@ export function commandResultArgv(cfg: TuiConfig, name: string): string[] {
     "-c",
     `if [ -f '${dir}/results/${base}.result.json' ]; then cat '${dir}/results/${base}.result.json'; else echo pending; fi`,
   ];
+}
+
+/** One reading of a command-result probe, shared by every command sender:
+ * `wait` (nothing there yet), `partial` (the daemon writes in place, so a
+ * read can land mid-write: not JSON yet), `malformed` (valid JSON that is not
+ * an object: no receipt), or the receipt object. */
+export type ReceiptRead =
+  | { t: "wait" }
+  | { t: "partial" }
+  | { t: "malformed" }
+  | { t: "receipt"; value: Record<string, unknown> };
+
+export function readReceipt(stdout: string): ReceiptRead {
+  const body = stdout.trim();
+  if (body === "" || body === "pending") return { t: "wait" };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    return { t: "partial" };
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed))
+    return { t: "malformed" };
+  return { t: "receipt", value: parsed as Record<string, unknown> };
 }
 
 /** The command payload. Built here rather than accepted from a caller, so a
@@ -192,46 +263,28 @@ export class CommandFileSender implements UnwedgeSender {
     // A transport failure (ssh exit 255, a timeout or spawn error: no exit
     // code) can land after the remote rename published the file, so it is not
     // proof of non-delivery: the result is still read, and the final notice
-    // says the write was unconfirmed. The write script's own refusal (any
-    // other exit code) is definite.
-    let unconfirmed: string | undefined;
-    if (!write.ok) {
-      // The write script's own refusal (no commands dir, a symlinked operator
-      // dir) or the transport's failure — the operator acts on which.
-      const why = write.stderr.trim().split("\n").at(-1) ?? "";
-      const reason = resultReason(why, `exit ${write.code ?? "?"}`);
-      if (write.code !== null && write.code !== 255) {
-        onState("failed", `✖ ${command} #${pr} failed (write failed: ${reason})`);
-        return;
-      }
-      unconfirmed = reason;
+    // says the write was unconfirmed. The write script's own refusal (no
+    // commands dir, a symlinked operator dir: any other exit code) is
+    // definite — the operator acts on which (commandWriteFailure).
+    const failed = commandWriteFailure(write);
+    if (failed?.definite) {
+      onState("failed", `✖ ${command} #${pr} failed (write failed: ${failed.reason})`);
+      return;
     }
     // Read the daemon's own verdict on the request rather than assuming the
     // write was the outcome. A refusal (tier belt, unknown PR) is a real
     // answer and the operator must see it, not a silent success.
-    const deadline = this.now().getTime() + this.cfg.msg_timeout_s * 1000;
-    // The daemon writes its result in place, so a read can land mid-write: an
-    // unreadable result is read again until the deadline, and only then said.
-    let unreadable = false;
-    while (this.now().getTime() < deadline) {
-      await this.sleep(2000);
-      const probe = await this.ssh(this.cfg.ssh_host, commandResultArgv(this.cfg, name));
-      if (!probe.ok) continue;
-      const body = probe.stdout.trim();
-      if (body === "pending" || body === "") continue;
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(body);
-      } catch {
-        unreadable = true;
-        continue;
-      }
-      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-        unreadable = true;
-        continue;
-      }
-      unreadable = false;
-      const result = parsed as { ok?: unknown; reason?: unknown; cancelled_rounds?: unknown };
+    const polled = await pollCommandReceipt(
+      { cfg: this.cfg, ssh: this.ssh, now: this.now, sleep: this.sleep },
+      name,
+    );
+    const unreadable = polled.unreadable;
+    if (polled.receipt) {
+      const result = polled.receipt as {
+        ok?: unknown;
+        reason?: unknown;
+        cancelled_rounds?: unknown;
+      };
       if (result.ok === true) {
         const cancelled = Array.isArray(result.cancelled_rounds)
           ? result.cancelled_rounds.length
@@ -248,10 +301,10 @@ export class CommandFileSender implements UnwedgeSender {
       );
       return;
     }
-    if (unconfirmed !== undefined) {
+    if (failed !== undefined) {
       onState(
         "failed",
-        `✖ ${command} #${pr} outcome unknown (write failed: ${unconfirmed}; no result found)`,
+        `✖ ${command} #${pr} outcome unknown (write failed: ${failed.reason}; no result found)`,
       );
       return;
     }

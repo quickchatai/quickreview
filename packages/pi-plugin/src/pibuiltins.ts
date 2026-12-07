@@ -4,7 +4,7 @@
 // default: `builtin:mcp`, `builtin:codemode`, `builtin:tool-search` and
 // `builtin:llama.cpp` (dist/extensions/index.js `builtInExtensions`). The
 // documented switch is a `-builtin:<name>` entry in the GLOBAL settings'
-// `extensions` array (docs/settings.md "The built-in extensions are named …
+// `extensions` array (pi's own settings.md: "The built-in extensions are named …
 // `-builtin:mcp` disables one"; dist/core/package-manager.js resolves each
 // built-in through isEnabledByOverrides, where a `-` entry is an exact-match
 // force-exclude on the literal path `builtin:<name>`). A `+`/`-`/`!` entry in a
@@ -88,3 +88,8 @@ export function benchSettings(_root: string): { settings: string; trust: string 
     trust: JSON.stringify({ "/opt/quickreview": true }, null, 2) + "\n",
   };
 }
+
+/** The idle timeout the production routes run pi with (bench/aacr/Dockerfile's
+ * project settings). pi's own default is five minutes. The one spelling: the
+ * SDK host's default and the host route's settings both read it. */
+export const DEFAULT_HTTP_IDLE_TIMEOUT_MS = 120_000;

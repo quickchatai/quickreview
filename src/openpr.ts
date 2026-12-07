@@ -3,9 +3,13 @@
 // (src/opencli.ts) then forks in interactive pi on the operator's machine.
 //
 // Where the session is, today and tomorrow:
-//   live      `<root>/<session_dir>/pr-<n>/*.jsonl` on the VM (the tmux-hosted
+//   live      `<root>/<session_dir>/pr-<n>/**/*.jsonl` on the VM (the tmux-hosted
 //             bot keeps ONE session per PR, every round in it; a worker-hosted
-//             bot resumes the same file). The newest one is the PR's session.
+//             bot resumes the same file). The PR's session is the one the worker
+//             resumes: the newest JSONL at any depth, a tie in mtime to the
+//             greater file name (`newestSessionFile`, src/sessionjsonl.ts).
+//             A session restart-session rotated aside (`*.jsonl.rotated-<stamp>`)
+//             is never that, but it still holds the rounds it ran.
 //   archived  a PR closed for 14 days is in `<root>/archive/pr-<n>/`:
 //             the transcript's gzip and the manifest are read off the box, and the
 //             bytes are decompressed and sha256-verified by `extractPr` - the very
@@ -13,16 +17,18 @@
 //   lenses    a worker keeps them in `<root>/state/lens/pr-<n>/r<k>/lens-sessions/
 //             <lens run id>/*.jsonl` (src/botworker.ts); `<pr dir>/lens-sessions/`
 //             is also read. A tmux-hosted lens pass is a child of the PR's session and
-//             keeps no file of its own. The archive keeps the worker trees
-//             (`qcr archive extract`, then `qcr open <dir>`).
+//             keeps no file of its own. The archive keeps the worker trees, and a
+//             lens pass the archive took is pulled from it the same verified way.
 //
 // Nothing is written on the box and nothing runs there but reads: the commands
-// are `ls`/`stat`/`cat`/`head`/`base64` and `qcr why --json`, through the TUI's
+// are `find`/`stat`/`head`/`base64` and `qcr why --json`, through the TUI's
 // one runner (src/tui/remote.ts), so the same ssh alias and the same container
 // serve it, and `[tui] target = "local"` serves it without ssh. The copy lands in
 // `<state home>/open/pr-<n>/`, the way a run dir keeps a session, so a fork of it
 // costs the box nothing. `--round r` keeps the session as it stood when round r
-// finished (the entries stamped up to that round's `finished_at`).
+// finished (the entries stamped up to that round's `finished_at`), cut from the
+// session that held the round: the newest of the PR's sessions, live, rotated
+// aside or archived, that recorded anything by then.
 import { createHash } from "node:crypto";
 import {
   chmodSync,
@@ -35,6 +41,8 @@ import {
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import type { ExtractResult } from "./archive/extract.js";
+import { settledIndex, type Manifest, type SettledRecord } from "./archive/manifest.js";
+import { isSessionTranscript } from "./sessionjsonl.js";
 import {
   archivedRole,
   isShellSafePath,
@@ -97,9 +105,11 @@ export function openPrOptions(
 
 /**
  * Everything the box has for a PR, in ONE call: `live <bytes> <mtime> <path>` per
- * session JSONL, `lens ...` per kept lens pass, `archive-manifest <path>` when
- * the PR has an archive. Ends `exit 0`: a `[ -f … ] &&` that finds nothing must
- * not make an answer look failed.
+ * session JSONL at any depth (the mtime to the fraction of a second, as the
+ * worker's pick compares it; GNU find, the image is Debian), `rotated ...` per
+ * one restart-session moved aside, `lens ...` per kept lens pass,
+ * `archive-manifest <path>` when the PR has an archive. Ends `exit 0`: a
+ * `[ -f … ] &&` that finds nothing must not make an answer look failed.
  */
 export function listArgv(cfg: TuiConfig, sessionDir: string, pr: number): string[] {
   const root = remoteSandboxRoot(cfg);
@@ -108,7 +118,8 @@ export function listArgv(cfg: TuiConfig, sessionDir: string, pr: number): string
     cfg,
     [
       `r="${root}"`,
-      `for f in "${dir}"/*.jsonl; do [ -f "$f" ] && echo "live $(stat -c '%s %Y' "$f") $f"; done`,
+      `[ -d "${dir}" ] && find "${dir}" -type f -name '*.jsonl' -printf 'live %s %T@ %p\\n'`,
+      `[ -d "${dir}" ] && find "${dir}" -type f -name '*.jsonl.rotated-*' -printf 'rotated %s %T@ %p\\n'`,
       `for f in "${dir}/${LENS_SESSIONS_DIR}"/*/*.jsonl "$r/${WORKER_LENS_DIR}/pr-${pr}"/r*/${LENS_SESSIONS_DIR}/*/*.jsonl; do [ -f "$f" ] && echo "lens $(stat -c '%s %Y' "$f") $f"; done`,
       `[ -f "$r/archive/pr-${pr}/manifest.json" ] && echo "archive-manifest 0 0 $r/archive/pr-${pr}/manifest.json"`,
       `exit 0`,
@@ -128,8 +139,10 @@ export function readBase64Argv(cfg: TuiConfig, path: string): string[] {
 }
 
 export interface Listed {
-  kind: "live" | "lens" | "archive-manifest";
+  /** `rotated`: a session restart-session moved aside (`*.jsonl.rotated-<stamp>`). */
+  kind: "live" | "rotated" | "lens" | "archive-manifest";
   bytes: number;
+  /** Seconds since the epoch, with the fraction the listing gave. */
   mtimeS: number;
   path: string;
 }
@@ -154,7 +167,9 @@ export function parseListing(
   );
   const out: Listed[] = [];
   for (const line of stdout.split("\n")) {
-    const m = /^(live|lens|archive-manifest) (\d+) (\d+) (\S+)$/.exec(line.trim());
+    const m = /^(live|rotated|lens|archive-manifest) (\d+) (\d+(?:\.\d+)?) (\S+)$/.exec(
+      line.trim(),
+    );
     if (!m) continue;
     const path = m[4]!;
     if (!isShellSafePath(path) || path.includes("..")) continue;
@@ -165,9 +180,11 @@ export function parseListing(
     }
     const placed = kind === "archive-manifest" ? path === manifest : path.startsWith(prDir);
     if (!placed) continue;
-    // A live session sits directly in the PR's dir, a lens pass one level down.
+    // A session sits at any depth in the PR's dir (the worker resumes the newest
+    // anywhere under it), a lens pass one level down its lens-sessions dir.
     const rest = path.slice(prDir.length);
-    if (kind === "live" && rest.includes("/")) continue;
+    if (kind === "live" && !rest.endsWith(".jsonl")) continue;
+    if (kind === "rotated" && (rest.endsWith(".jsonl") || !isSessionTranscript(rest))) continue;
     if (kind === "lens" && !new RegExp(`^${LENS_SESSIONS_DIR}/[^/]+/[^/]+\\.jsonl$`).test(rest))
       continue;
     out.push({ kind, bytes: Number(m[2]), mtimeS: Number(m[3]), path });
@@ -334,6 +351,49 @@ function record(dir: string, body: Record<string, unknown>): void {
   writeFileSync(join(dir, OPEN_PR_RECORD), `${JSON.stringify(body, null, 2)}\n`);
 }
 
+/** A local copy's name as a `*.jsonl`, the only name `qcr open` reads: a rotated
+ * session's `<name>.jsonl.rotated-<stamp>` becomes `<name>.rotated-<stamp>.jsonl`. */
+function jsonlName(name: string): string {
+  if (name.endsWith(".jsonl")) return name;
+  const at = name.indexOf(".jsonl.");
+  return at < 0
+    ? `${name}.jsonl`
+    : `${name.slice(0, at)}.${name.slice(at + ".jsonl.".length)}.jsonl`;
+}
+
+/** Newest first, a tie in mtime to the greater file name (`newestSessionFile`'s
+ * rule), then the greater path. */
+const newestFirst =
+  <T>(of: (x: T) => { ms: number; path: string }) =>
+  (a: T, b: T): number => {
+    const x = of(a);
+    const y = of(b);
+    if (x.ms !== y.ms) return y.ms - x.ms;
+    const [nx, ny] = [basename(x.path), basename(y.path)];
+    if (nx !== ny) return nx < ny ? 1 : -1;
+    return x.path < y.path ? 1 : x.path > y.path ? -1 : 0;
+  };
+
+/** One file of the PR's, read in full: its text, where it was read from, and the
+ * local copy's name. */
+interface Pulled {
+  text: string;
+  source: "live" | "archive";
+  remotePath: string;
+  name: string;
+}
+
+/** A session that may hold a round: listed live (or rotated aside), or archived. */
+interface Candidate {
+  ms: number;
+  path: string;
+  pull: () => Promise<Pulled | { error: string }>;
+}
+
+/** The PR's archive manifest, read at most once per pull: null when the PR has
+ * none, a string when it could not be read. */
+type ManifestReader = () => Promise<Manifest | string | null>;
+
 /** Pull what `o` names; see the file header. A refusal or a failed read of the box is a
  * PrPull; a failure writing the local copy rejects. */
 export async function pullPrSession(o: OpenPrOptions, deps: PrPullDeps): Promise<PrPull> {
@@ -346,85 +406,50 @@ export async function pullPrSession(o: OpenPrOptions, deps: PrPullDeps): Promise
   });
   if (!listed.ok) return fail(`could not list pr-${o.pr} on ${where}: ${lastLine(listed)}`);
   const all = parseListing(listed.stdout, root, deps.sessionDir, o.pr);
+  const manifestAt = all.find((l) => l.kind === "archive-manifest");
+  let manifestRead: Promise<Manifest | string> | undefined;
+  const manifest: ManifestReader = async () =>
+    manifestAt === undefined
+      ? null
+      : await (manifestRead ??= readManifest(o.pr, manifestAt.path, deps));
+  const fetchedAt = (): string => (deps.now?.() ?? new Date()).toISOString();
 
   // A lens pass.
-  if (o.lens !== undefined) {
-    const lenses = all.filter((l) => l.kind === "lens");
-    if (lenses.length === 0)
-      return fail(
-        `pr-${o.pr} kept no lens sessions on ${where}: a tmux-hosted lens pass is a child of the PR's ` +
-          "session and has no file of its own; workers persist them. Open the PR's session without --lens.",
-      );
-    const idOf = (l: Listed): string => basename(dirname(l.path));
-    const ids = [...new Set(lenses.map(idOf))];
-    const hit = ids.includes(o.lens) ? [o.lens] : ids.filter((i) => i.startsWith(o.lens!));
-    if (hit.length !== 1)
-      return fail(
-        hit.length === 0
-          ? `no lens session ${o.lens} on pr-${o.pr}; it kept: ${ids.join(", ")}`
-          : `more than one lens session starts with ${o.lens}: ${hit.join(", ")}`,
-      );
-    const pick = lenses
-      .filter((l) => idOf(l) === hit[0])
-      .sort((a, b) => b.mtimeS - a.mtimeS || b.path.localeCompare(a.path))[0]!;
-    const read = await readLive(pick, deps);
-    if ("error" in read) return fail(read.error);
-    const got = wholeLines(read.text);
-    if (got === null || sessionIdOf(got) === null)
-      return fail(`${pick.path} on ${where} is not a pi session (no header line)`);
-    const file = placeCopy(base, join(LENS_SESSIONS_DIR, hit[0]!), basename(pick.path), got);
-    record(base, {
-      version: 1,
-      pr: o.pr,
-      source: "live",
-      from: where,
-      remote_path: pick.path,
-      bytes: Buffer.byteLength(got),
-      sha256: sha256(got),
-      lens: hit[0],
-      session_id: sessionIdOf(got),
-      fetched_at: (deps.now?.() ?? new Date()).toISOString(),
-    });
-    return {
-      ok: true,
-      dir: base,
-      file,
-      source: "live",
-      kind: "lens",
-      bytes: Buffer.byteLength(got),
-      note: `Copied lens ${hit[0]} of pr-${o.pr} from ${where} (${mib(Buffer.byteLength(got))}) to ${file}`,
-    };
-  }
+  if (o.lens !== undefined) return pullLens(o, o.lens, all, manifest, base, where, deps);
 
-  // The PR's session: live first, the archive when nothing is live.
-  const live = all
-    .filter((l) => l.kind === "live")
-    .sort((a, b) => b.mtimeS - a.mtimeS || b.path.localeCompare(a.path))[0];
-  let text: string;
-  let source: "live" | "archive";
-  let remotePath: string;
-  if (live !== undefined) {
-    const read = await readLive(live, deps);
-    if ("error" in read) return fail(read.error);
-    text = read.text;
-    source = "live";
-    remotePath = live.path;
-  } else {
-    const manifest = all.find((l) => l.kind === "archive-manifest");
-    if (manifest === undefined)
-      return fail(`pr-${o.pr} has no session on ${where}, live or archived`);
-    const got = await pullArchived(o.pr, manifest.path, deps);
-    if (typeof got === "string") return fail(got);
-    ({ text, remotePath } = got);
-    source = "archive";
-  }
-
-  const whole = wholeLines(text);
-  if (whole === null || sessionIdOf(whole) === null)
-    return fail(`${remotePath} on ${where} is not a pi session (no header line)`);
-  text = whole;
+  // The PR's session: the one the worker resumes, else the newest archived one.
+  let pulled: Pulled;
   let cut: { round: number; until: string; kept: number; dropped: number } | null = null;
-  if (o.round !== undefined) {
+  if (o.round === undefined) {
+    const live = all
+      .filter((l) => l.kind === "live")
+      .sort(newestFirst((l: Listed) => ({ ms: l.mtimeS * 1000, path: l.path })))[0];
+    if (live !== undefined) {
+      const read = await readLive(live, deps);
+      if ("error" in read) return fail(read.error);
+      pulled = { text: read.text, source: "live", remotePath: live.path, name: live.path };
+    } else {
+      const m = await manifest();
+      if (m === null) return fail(`pr-${o.pr} has no session on ${where}, live or archived`);
+      if (typeof m === "string") return fail(m);
+      const role = archivedRole(m, "transcript", o.pr, 0, deps.sessionDir);
+      if (role === null) return fail(`pr-${o.pr}'s archive holds no session transcript`);
+      const got = await pullArchived(
+        o.pr,
+        m,
+        role.pointer.slice(`archive/pr-${o.pr}/`.length),
+        deps,
+      );
+      if (typeof got === "string") return fail(got);
+      pulled = got;
+    }
+    const whole = wholeLines(pulled.text);
+    if (whole === null || sessionIdOf(whole) === null)
+      return fail(`${pulled.remotePath} on ${where} is not a pi session (no header line)`);
+    pulled.text = whole;
+  } else {
+    if (!all.some((l) => l.kind === "live" || l.kind === "rotated") && manifestAt === undefined)
+      return fail(`pr-${o.pr} has no session on ${where}, live or archived`);
     const why = await ssh(cfg.ssh_host, whyArgv(cfg, o.pr), {
       timeoutMs: cfg.evidence_timeout_s * 1000,
     });
@@ -440,23 +465,25 @@ export async function pullPrSession(o: OpenPrOptions, deps: PrPullDeps): Promise
       );
     const until = Date.parse(round.finished_at);
     if (!Number.isFinite(until)) return fail(`round ${o.round} has no usable finish time`);
-    const cutText = cutAtTime(text, until);
-    if (cutText === null)
+    const found = await heldRound(o.pr, until, all, manifest, root, where, deps);
+    if (typeof found === "string") return fail(found);
+    if (found === null)
       return fail(
         `round ${o.round} finished before the session recorded anything (${round.finished_at})`,
       );
-    text = cutText.text;
+    pulled = found.pulled;
     cut = {
       round: o.round,
       until: round.finished_at,
-      kept: cutText.kept,
-      dropped: cutText.dropped,
+      kept: found.cut.kept,
+      dropped: found.cut.dropped,
     };
   }
 
+  const { text, source, remotePath } = pulled;
   const dir = cut ? join(base, `round-${cut.round}`) : base;
   mkdirSync(dir, { recursive: true });
-  const file = placeCopy(dir, MAIN_SESSION_DIR, basename(remotePath).replace(/\.gz$/, ""), text);
+  const file = placeCopy(dir, MAIN_SESSION_DIR, jsonlName(basename(pulled.name)), text);
   record(dir, {
     version: 1,
     pr: o.pr,
@@ -467,7 +494,7 @@ export async function pullPrSession(o: OpenPrOptions, deps: PrPullDeps): Promise
     sha256: sha256(text),
     session_id: sessionIdOf(text),
     round: cut,
-    fetched_at: (deps.now?.() ?? new Date()).toISOString(),
+    fetched_at: fetchedAt(),
   });
   return {
     ok: true,
@@ -480,6 +507,181 @@ export async function pullPrSession(o: OpenPrOptions, deps: PrPullDeps): Promise
       `Copied pr-${o.pr}'s ${source === "live" ? "live" : "archived"} session from ${where} ` +
       `(${mib(Buffer.byteLength(text))}${cut ? `, as it stood when round ${cut.round} finished: ${cut.kept} entries, ${cut.dropped} later ones left out` : ""}) to ${file}`,
   };
+}
+
+/**
+ * The session that held a round finishing at `until`, cut there: of the PR's
+ * sessions — live, rotated aside, archived — the newest that recorded anything
+ * by then. A session born after the round (restart-session's replacement) has
+ * nothing before `until`, so the one it replaced is tried next. null when none
+ * recorded anything by then; a string when a read failed.
+ */
+async function heldRound(
+  pr: number,
+  until: number,
+  all: readonly Listed[],
+  manifest: ManifestReader,
+  root: string,
+  where: string,
+  deps: PrPullDeps,
+): Promise<{ pulled: Pulled; cut: { kept: number; dropped: number } } | string | null> {
+  const listed = all.filter((l) => l.kind === "live" || l.kind === "rotated");
+  const candidates: Candidate[] = listed.map((l) => ({
+    ms: l.mtimeS * 1000,
+    path: l.path,
+    pull: async () => {
+      const read = await readLive(l, deps);
+      return "error" in read
+        ? read
+        : { text: read.text, source: "live", remotePath: l.path, name: l.path };
+    },
+  }));
+  const m = await manifest();
+  if (m !== null && typeof m !== "string") {
+    const livePaths = new Set(listed.map((l) => l.path));
+    for (const r of archivedSessions(m, pr, deps.sessionDir))
+      if (!livePaths.has(`${root}/${r.source}`))
+        candidates.push({
+          ms: r.mtime_ms,
+          path: r.source,
+          pull: async () => {
+            const got = await pullArchived(pr, m, r.archive, deps);
+            return typeof got === "string" ? { error: got } : got;
+          },
+        });
+  }
+  candidates.sort(newestFirst((c: Candidate) => c));
+  let sessions = 0;
+  for (const c of candidates) {
+    const got = await c.pull();
+    if ("error" in got) return got.error;
+    const whole = wholeLines(got.text);
+    if (whole === null || sessionIdOf(whole) === null) continue;
+    sessions++;
+    const cut = cutAtTime(whole, until);
+    if (cut !== null)
+      return { pulled: { ...got, text: cut.text }, cut: { kept: cut.kept, dropped: cut.dropped } };
+  }
+  // An archive that could not be read is no answer: the round may be in it.
+  if (typeof m === "string") return m;
+  if (sessions === 0 && candidates.length > 0)
+    return `pr-${pr} on ${where} has no pi session (no file with a header line)`;
+  return null;
+}
+
+/** Every archived session transcript of the PR (rotated ones too; not the legacy
+ * copy): the records `--round` may cut. */
+function archivedSessions(m: Manifest, pr: number, sessionDir: string): SettledRecord[] {
+  return [...settledIndex(m).values()].filter(
+    (r) =>
+      r.kind === "transcript" &&
+      !r.legacy &&
+      r.source.startsWith(`${sessionDir}/pr-${pr}/`) &&
+      isSessionTranscript(r.source),
+  );
+}
+
+/** A lens pass: by run id or an unambiguous prefix, of those the box keeps live
+ * and those the PR's archive took. */
+async function pullLens(
+  o: OpenPrOptions,
+  want: string,
+  all: readonly Listed[],
+  manifest: ManifestReader,
+  base: string,
+  where: string,
+  deps: PrPullDeps,
+): Promise<PrPull> {
+  const idOf = (path: string): string => basename(dirname(path));
+  const lenses = all.filter((l) => l.kind === "lens");
+  const m = await manifest();
+  const archived =
+    m !== null && typeof m !== "string" ? archivedLenses(m, o.pr, deps.sessionDir) : [];
+  const ids = [
+    ...new Set([...lenses.map((l) => idOf(l.path)), ...archived.map((r) => idOf(r.source))]),
+  ];
+  if (ids.length === 0)
+    return fail(
+      typeof m === "string"
+        ? m
+        : `pr-${o.pr} kept no lens sessions on ${where}, live or archived: a tmux-hosted lens ` +
+            "pass is a child of the PR's session and has no file of its own; workers persist " +
+            "them. Open the PR's session without --lens.",
+    );
+  const hit = matchLensIds(ids, want);
+  if (hit.length !== 1)
+    return fail(
+      hit.length === 0
+        ? `no lens session ${want} on pr-${o.pr}; it kept: ${ids.join(", ")}` +
+            (typeof m === "string" ? ` (its archive could not be read: ${m})` : "")
+        : `more than one lens session starts with ${want}: ${hit.join(", ")}`,
+    );
+  const id = hit[0]!;
+  const live = lenses
+    .filter((l) => idOf(l.path) === id)
+    .sort(newestFirst((l: Listed) => ({ ms: l.mtimeS * 1000, path: l.path })))[0];
+  let pulled: Pulled;
+  if (live !== undefined) {
+    const read = await readLive(live, deps);
+    if ("error" in read) return fail(read.error);
+    pulled = { text: read.text, source: "live", remotePath: live.path, name: live.path };
+  } else {
+    const rec = archived
+      .filter((r) => idOf(r.source) === id)
+      .sort(newestFirst((r: SettledRecord) => ({ ms: r.mtime_ms, path: r.source })))[0]!;
+    const got = await pullArchived(o.pr, m as Manifest, rec.archive, deps);
+    if (typeof got === "string") return fail(got);
+    pulled = got;
+  }
+  const got = wholeLines(pulled.text);
+  if (got === null || sessionIdOf(got) === null)
+    return fail(`${pulled.remotePath} on ${where} is not a pi session (no header line)`);
+  const name = jsonlName(basename(pulled.name));
+  const file = placeCopy(base, join(LENS_SESSIONS_DIR, id), name, got);
+  record(base, {
+    version: 1,
+    pr: o.pr,
+    source: pulled.source,
+    from: where,
+    remote_path: pulled.remotePath,
+    bytes: Buffer.byteLength(got),
+    sha256: sha256(got),
+    lens: id,
+    session_id: sessionIdOf(got),
+    fetched_at: (deps.now?.() ?? new Date()).toISOString(),
+  });
+  return {
+    ok: true,
+    dir: base,
+    file,
+    source: pulled.source,
+    kind: "lens",
+    bytes: Buffer.byteLength(got),
+    note:
+      `Copied ${pulled.source === "live" ? "" : "archived "}lens ${id} of pr-${o.pr} from ${where} ` +
+      `(${mib(Buffer.byteLength(got))}) to ${file}`,
+  };
+}
+
+/** The lens ids a request names: the exact id alone, else every id it is a
+ * prefix of. Both `qcr open pr --lens` and `qcr open --lens` select this way. */
+export function matchLensIds(ids: readonly string[], want: string): string[] {
+  return ids.includes(want) ? [want] : ids.filter((i) => i.startsWith(want));
+}
+
+/** The lens-pass JSONLs the PR's archive took: a worker's
+ * `state/lens/pr-<n>/r<k>/lens-sessions/<id>/*.jsonl`, and the PR dir's own
+ * `lens-sessions/<id>/*.jsonl`. */
+function archivedLenses(m: Manifest, pr: number, sessionDir: string): SettledRecord[] {
+  const worker = new RegExp(
+    `^${escapeRe(WORKER_LENS_DIR)}/pr-${pr}/r\\d+/${LENS_SESSIONS_DIR}/[^/]+/[^/]+\\.jsonl$`,
+  );
+  const inPr = new RegExp(
+    `^${escapeRe(sessionDir)}/pr-${pr}/${LENS_SESSIONS_DIR}/[^/]+/[^/]+\\.jsonl$`,
+  );
+  return [...settledIndex(m).values()].filter(
+    (r) => r.kind !== "bundle" && (worker.test(r.source) || inPr.test(r.source)),
+  );
 }
 
 /** One live file, read to the size the listing saw; the text, or why not. */
@@ -500,27 +702,35 @@ async function readLive(
   return { text: r.stdout };
 }
 
-/**
- * The newest archived transcript, through `extractPr` on a mirror: the manifest and
- * the one gzip are read off the box, laid out as an archive root, and extracted
- * with every byte checked against the sha256 the manifest records.
- */
-async function pullArchived(
+/** The PR's archive manifest, read off the box; why not, as a string. */
+async function readManifest(
   pr: number,
   manifestPath: string,
   deps: PrPullDeps,
-): Promise<string | { text: string; remotePath: string }> {
+): Promise<Manifest | string> {
   const { cfg, ssh } = deps;
-  const root = remoteSandboxRoot(cfg);
   const mtext = await ssh(cfg.ssh_host, readArgv(cfg, manifestPath, 64 * 1024 * 1024), {
     timeoutMs: cfg.evidence_timeout_s * 1000,
   });
   if (!mtext.ok) return `could not read the archive manifest of pr-${pr}: ${lastLine(mtext)}`;
-  const manifest = parseArchiveManifest(mtext.stdout);
-  if (manifest === null) return `pr-${pr}'s archive manifest does not parse`;
-  const role = archivedRole(manifest, "transcript", pr, 0, deps.sessionDir);
-  if (role === null) return `pr-${pr}'s archive holds no session transcript`;
-  const rel = role.pointer.slice(`archive/pr-${pr}/`.length);
+  return parseArchiveManifest(mtext.stdout) ?? `pr-${pr}'s archive manifest does not parse`;
+}
+
+/**
+ * One archived file (`rel`, relative to the PR's archive dir), through `extractPr`
+ * on a mirror: the one gzip is read off the box, laid out with the manifest's
+ * entries for it as an archive root, and extracted with every byte checked
+ * against the sha256 the manifest records. `name` is the extracted file's (a
+ * versioned gzip's `.v<k>` before its `.jsonl`).
+ */
+async function pullArchived(
+  pr: number,
+  manifest: Manifest,
+  rel: string,
+  deps: PrPullDeps,
+): Promise<string | Pulled> {
+  const { cfg, ssh } = deps;
+  const root = remoteSandboxRoot(cfg);
   const entries = manifest.entries.filter(
     (e) => (e.kind === "transcript" || e.kind === "file") && e.archive === rel,
   );
@@ -561,7 +771,12 @@ async function pullArchived(
       return `the archive extract failed: ${res.errors.map((e) => `${e.path}: ${e.error}`).join("; ")}`;
     const out = res.files.find((f) => f.from === rel);
     if (out === undefined) return `the archive extract produced nothing for ${rel}`;
-    return { text: readFileSync(join(to, out.path), "utf8"), remotePath: gzPath };
+    return {
+      text: readFileSync(join(to, out.path), "utf8"),
+      source: "archive",
+      remotePath: gzPath,
+      name: out.path,
+    };
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }

@@ -27,12 +27,13 @@ const ENTRYPOINT = readFileSync(join(ROOT, "docker/entrypoint.sh"), "utf8");
  * taken from the entrypoint itself, so a third registered dir is covered the
  * day it is added. `/workspace` is this checkout, mounted. */
 function registeredSkillDirs(): string[] {
-  const list = /const skillDirs = \[([^\]]*)\];/.exec(ENTRYPOINT);
-  if (!list) throw new Error("the companion mode declares no skillDirs array");
+  const list = /lib\.registerSkillDirs\(cfg, \[([^\]]*)\],/.exec(ENTRYPOINT);
+  if (!list) throw new Error("the companion mode registers no skill directory list");
   const dirs = [...list[1]!.matchAll(/"\/workspace\/([^"]+)"/g)].map((m) => m[1]!);
   if (dirs.length === 0) throw new Error("skillDirs holds no /workspace path");
   // …and the loop really pushes them.
-  if (!/cfg\.skills\.push\(d\)/.test(ENTRYPOINT))
+  const policy = readFileSync(join(ROOT, "docker/pi-settings-lib.cjs"), "utf8");
+  if (!/cfg\.skills\.push\(d\)/.test(policy))
     throw new Error("the entrypoint never pushes skillDirs into cfg.skills");
   return dirs.map((d) => resolve(ROOT, d));
 }

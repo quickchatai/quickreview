@@ -33,7 +33,7 @@
 // ov.conf that runs another is exactly the drift that turns a hosted store
 // into a reset on the next boot. The daemon cannot correct it — it reports it,
 // loudly, in the log and the heartbeat.
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
@@ -42,11 +42,11 @@ import {
   type OpenVikingConfig,
   type OvConfEmbedder,
 } from "../config.js";
-import type { Schedule } from "./supervisor.js";
+import { defaultSchedule, type Schedule } from "./supervisor.js";
 import type { Embedder, ReembedJournalStatus, ReembedStatus } from "./types.js";
 
 /** One namespace's reindex outcome, as the script reports it. */
-type ReindexCounts = {
+export type ReindexCounts = {
   scanned_records: number;
   rebuilt_records: number;
   failed_records: number;
@@ -120,12 +120,6 @@ export interface ReembedDriverDeps {
   pollMs?: number;
   retryMs?: number;
 }
-
-const defaultSchedule: Schedule = (fn, ms) => {
-  const t = setTimeout(fn, ms);
-  t.unref?.();
-  return () => clearTimeout(t);
-};
 
 /** A journal state with a re-embed still owed by this host: the one test the
  * boot, the tick and the retry all apply. */
@@ -342,6 +336,63 @@ export class ReembedDriver {
       return base;
     }
   }
+}
+
+// ---- the sidecar's published block (endpoint = "remote") ---------------------
+
+/** The file the memory sidecar publishes its `reembed` block to, beside the
+ * boot provisioning report in the one directory it shares with the daemon
+ * (docker-compose.yml's qcr-memory-report, the VM's <root>/memory-report). A
+ * daemon under `endpoint = "remote"` has no journal of its own: this file is
+ * how `awaiting_operator` and the rest reach its heartbeat. The block carries
+ * no key — the driver scrubs the one it holds from every detail. */
+export const REEMBED_STATUS_FILE = "reembed-status.json";
+
+const REEMBED_STATES: ReadonlySet<unknown> = new Set([
+  "none",
+  "pending",
+  "failed",
+  "completed",
+  "unreadable",
+  "unknown",
+]);
+
+/** Write the block whole: a temp file renamed over the last one, so the
+ * daemon never reads half of one. Throws when the write fails. */
+export function writeReembedStatus(path: string, status: ReembedStatus): void {
+  const tmp = `${path}.${process.pid}.tmp`;
+  writeFileSync(tmp, `${JSON.stringify(status)}\n`);
+  renameSync(tmp, path);
+}
+
+/** The block the sidecar published, for the daemon's heartbeat. Total: a
+ * file not written yet, unreadable, or not a block is `unknown` with the
+ * reason in `last_error` — never `none`. `attempts` is the sidecar's. */
+export function readPublishedReembedStatus(path: string): ReembedStatus {
+  let raw: string;
+  try {
+    raw = readFileSync(path, "utf8");
+  } catch (err) {
+    const why =
+      (err as NodeJS.ErrnoException).code === "ENOENT"
+        ? `the memory sidecar has published no re-embed status at ${path}`
+        : `could not read ${path}: ${err instanceof Error ? err.message : String(err)}`;
+    return { state: "unknown", attempts: 0, last_error: why };
+  }
+  try {
+    const block = JSON.parse(raw) as Partial<ReembedStatus> | null;
+    if (
+      block &&
+      typeof block === "object" &&
+      !Array.isArray(block) &&
+      REEMBED_STATES.has(block.state) &&
+      typeof block.attempts === "number"
+    )
+      return block as ReembedStatus;
+  } catch {
+    /* not JSON: below */
+  }
+  return { state: "unknown", attempts: 0, last_error: `${path} is not a re-embed status block` };
 }
 
 /** The reviewer key file's contents, or "" — an absent key is a degraded

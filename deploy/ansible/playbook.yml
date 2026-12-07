@@ -22,7 +22,7 @@
       register: sandbox_dir
 
     - name: Check whether the webhook port is already bound
-      ansible.builtin.command: ss -ltnH sport = :{{ webhook_port }}
+      ansible.builtin.command: ss -ltnpH sport = :{{ webhook_port }}
       register: port_check
       changed_when: false
 
@@ -34,6 +34,56 @@
           different webhook_port or free the port before deploying.
       when: not sandbox_dir.stat.exists and port_check.stdout | trim | length > 0
 
+    # On a provisioned host the one listener allowed on the port is the daemon
+    # container's own published port: every listening socket is Docker's proxy,
+    # and no container but {{ image_name }} publishes the port.
+    - name: Containers publishing the webhook port (provisioned host)
+      ansible.builtin.command:
+        argv: [docker, ps, --filter, "publish={{ webhook_port }}", --format, "{% raw %}{{.Names}}{% endraw %}"]
+      register: port_publishers
+      changed_when: false
+      failed_when: false
+      when: sandbox_dir.stat.exists and port_check.stdout | trim | length > 0
+
+    - name: "Fail: port {{ webhook_port }} has a listener besides the daemon container's"
+      ansible.builtin.fail:
+        msg: >-
+          Port {{ webhook_port }} is bound on the VM by something other than
+          the {{ image_name }} container's published port — another service
+          holds it. Listeners: {{ port_check.stdout_lines | join('; ') }}.
+          Containers publishing it: {{ port_publishers.stdout_lines | default([]) | join(', ') or 'none' }}.
+          Free the port, or pick a different webhook_port, before deploying.
+      when: >-
+        sandbox_dir.stat.exists and
+        port_check.stdout | trim | length > 0 and
+        (port_check.stdout_lines | reject('search', '"docker-proxy"') | list | length > 0 or
+         port_publishers.stdout_lines | default([]) | map('trim') | select | list != [image_name])
+
+    # The container uid owns the secrets and pi's login on the host, so it is
+    # the sandbox's own account ({{ container_user }}, which provision creates
+    # below) or no account yet — never a person's or another service's.
+    - name: Host accounts holding the container uid or the container user's name
+      ansible.builtin.command:
+        argv: [getent, passwd, "{{ item }}"]
+      loop: ["{{ container_uid }}", "{{ container_user }}"]
+      register: container_account
+      changed_when: false
+      failed_when: container_account.rc not in [0, 2]
+
+    - name: "Fail: the container uid or user name belongs to another host account"
+      ansible.builtin.fail:
+        msg: >-
+          The container runs as uid {{ container_uid }} and provision gives that
+          uid the host account {{ container_user }}, but the host already has
+          {{ container_account.results | selectattr('rc', 'equalto', 0) | map(attribute='stdout') | join('; ') }}.
+          That account would own the GitHub credentials and pi's login under
+          {{ sandbox_root }}. Set container_uid (and container_user) as inventory
+          host vars to a uid and a name no host account holds, then re-run.
+      when: >-
+        container_account.results | selectattr('rc', 'equalto', 0) | map(attribute='stdout')
+        | reject('match', (container_user | regex_escape) ~ ':[^:]*:' ~ container_uid ~ ':')
+        | list | length > 0
+
     - name: Check for a pre-existing cloudflared service
       ansible.builtin.systemd:
         name: cloudflared
@@ -41,19 +91,23 @@
       failed_when: false
       when: cloudflared_enabled | bool
 
-    - name: "Fail: a foreign cloudflared already runs here"
+    # Running or stopped: the host setup below writes its own cloudflared unit
+    # over whatever is there and starts it, so a stopped foreign unit is
+    # refused as firmly as a running one.
+    - name: "Fail: a foreign cloudflared is already installed here"
       ansible.builtin.fail:
         msg: >-
-          cloudflared.service is already active on the VM but the sandbox
-          was never installed — it is serving someone else's tunnel. The
-          `cloudflared service install` step would clobber it. Wire the
-          quickreview hostname into the existing tunnel instead, or run the two
-          side by side manually, then re-run with `-e cloudflared_enabled=false`.
+          cloudflared.service is already installed on the VM but the sandbox
+          was never installed — it belongs to someone else's tunnel, running or
+          not. This playbook would overwrite it with the quickreview tunnel's
+          unit. Wire the quickreview hostname into the
+          existing tunnel instead, or run the two side by side manually, then
+          re-run with `-e cloudflared_enabled=false`.
       when: >-
         cloudflared_enabled | bool and
         not sandbox_dir.stat.exists and
         cf_service.status is defined and
-        (cf_service.status.ActiveState | default('inactive')) == 'active'
+        (cf_service.status.LoadState | default('not-found')) != 'not-found'
 
     - name: "Fail: not enough free disk"
       ansible.builtin.fail:
@@ -131,24 +185,69 @@
         update_cache: "{{ 'cloudflared' not in ansible_facts.packages }}"
       when: cloudflared_enabled | bool
 
-    - name: Register cloudflared as a systemd service (remote-managed tunnel)
-      ansible.builtin.command:
-        cmd: cloudflared service install {{ lookup('file', secrets_src + '/tunnel_token') | trim }}
-        creates: /etc/systemd/system/cloudflared.service
+    # The connector token reaches cloudflared only through a root-only
+    # environment file its unit reads (TUNNEL_TOKEN), never on a command line,
+    # where any local account could read it in the process list. The file and
+    # the unit are rewritten whenever they differ, and the tunnel restarts on
+    # either change, so a new token in the secrets dir takes effect on re-run.
+    - name: Tunnel token (root-only environment file the cloudflared unit reads)
+      ansible.builtin.copy:
+        content: "TUNNEL_TOKEN={{ lookup('file', secrets_src + '/tunnel_token') | trim }}\n"
+        dest: /etc/default/cloudflared
+        mode: "0600"
+        owner: root
+        group: root
+      register: cf_token
       no_log: true
       when: cloudflared_enabled | bool
 
-    - name: Cloudflared service running
+    - name: Cloudflared systemd unit (remote-managed tunnel, token from its environment file)
+      ansible.builtin.copy:
+        content: |
+          [Unit]
+          Description=cloudflared
+          After=network-online.target
+          Wants=network-online.target
+
+          [Service]
+          TimeoutStartSec=0
+          Type=notify
+          EnvironmentFile=/etc/default/cloudflared
+          ExecStart=cloudflared --no-autoupdate tunnel run
+          Restart=on-failure
+          RestartSec=5s
+
+          [Install]
+          WantedBy=multi-user.target
+        dest: /etc/systemd/system/cloudflared.service
+        mode: "0644"
+        owner: root
+        group: root
+      register: cf_unit
+      when: cloudflared_enabled | bool
+
+    - name: Cloudflared service running (restarted when its token or unit changed)
       ansible.builtin.systemd:
         name: cloudflared
-        state: started
+        state: "{{ 'restarted' if (cf_token is changed or cf_unit is changed) else 'started' }}"
         enabled: true
+        daemon_reload: true
       when: cloudflared_enabled | bool
 
 - name: Provision — directory layout, secrets, the updater and its run spec
   hosts: quickreview
   become: true
   tasks:
+    # The uid that owns the secrets is held by a no-login account of the
+    # sandbox's own, so the host never hands it to a person or another service.
+    - name: The container user's host account ({{ container_user }}, uid {{ container_uid }}, no login)
+      ansible.builtin.user:
+        name: "{{ container_user }}"
+        uid: "{{ container_uid }}"
+        system: true
+        create_home: false
+        shell: /usr/sbin/nologin
+
     - name: Directory layout (container user = uid {{ container_uid }})
       ansible.builtin.file:
         path: "{{ item.path }}"
@@ -179,6 +278,9 @@
         # here so the first bind mount has a source.
         - { path: "{{ sandbox_root }}/config-home", mode: "0755" }
 
+    # The GitHub credential config.toml's `[github] auth` selects (deploy.sh
+    # passes it as github_auth): the App's three files, or under "user" the
+    # account's token file alone.
     - name: Secrets into place (readable only by the container user)
       ansible.builtin.copy:
         src: "{{ secrets_src }}/{{ item }}"
@@ -186,7 +288,7 @@
         mode: "0400"
         owner: "{{ container_uid }}"
         group: "{{ container_uid }}"
-      loop: [app_id, app.pem, webhook_secret]
+      loop: "{{ ['github_token'] if (github_auth | default('app')) == 'user' else ['app_id', 'app.pem', 'webhook_secret'] }}"
       no_log: true
 
     # Optional — a model provider's API key, and the further variables a
@@ -365,6 +467,18 @@
       loop:
         - "{{ openviking_home }}"
         - "{{ memory_state_dir }}"
+
+    # The sidecar's boot provisioning report (provision.json): the one
+    # directory the sidecar shares with the daemon, which the updater mounts
+    # read-only where the daemon reads the report (<app root>/state/openviking).
+    # Both containers run as the container user.
+    - name: The sidecar's report directory, read by the daemon (container user = uid {{ container_uid }})
+      ansible.builtin.file:
+        path: "{{ sandbox_root }}/memory-report"
+        state: directory
+        mode: "0700"
+        owner: "{{ container_uid }}"
+        group: "{{ container_uid }}"
 
     - name: Note — what happens next
       ansible.builtin.debug:

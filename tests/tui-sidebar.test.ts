@@ -158,6 +158,39 @@ describe("paintSidebar geometry", () => {
     const out = paintSidebar(VIEW({ available: false }), WIDE, 16).map(stripAnsi);
     expect(out[14]).toContain("companion off");
   });
+
+  // The checklist stays on screen after a failed start (its ✗ line is the
+  // diagnosis), so the checklist alone cannot be what says "starting up".
+  // MUTATION: drop the `starting === false` branch in sidebar.ts hintContent
+  // (or have view() ignore the `starting` option) — this fails.
+  it("says the companion is down, not starting, once its start failed and nothing is running", () => {
+    const failed = ["✓ memory forward · adopted", "✗ companion container · docker is not running"];
+    const sb = new CompanionSidebar(CFG, fakeDocker().runner, {
+      available: () => false,
+      starting: () => false,
+    });
+    sb.setStartup(failed);
+    const down = paintSidebar(sb.view(), WIDE, 16).map(stripAnsi);
+    expect(down.join("\n")).toContain("docker is not running"); // the diagnosis stays
+    expect(down[14]).toContain("companion down — the ✗ above says why");
+    expect(down.join("\n")).not.toContain("starting up");
+    expect(down[3]).not.toContain("starting");
+
+    // A retry is a start again: while it runs, the column says so.
+    let running = true;
+    const retry = new CompanionSidebar(CFG, fakeDocker().runner, {
+      available: () => false,
+      starting: () => running,
+    });
+    retry.setStartup(["⟳ companion container · 2s"]);
+    expect(paintSidebar(retry.view(), WIDE, 16).map(stripAnsi)[14]).toContain(
+      "starting up — progress above",
+    );
+    running = false;
+    expect(paintSidebar(retry.view(), WIDE, 16).map(stripAnsi)[14]).toContain("companion down");
+    sb.stop();
+    retry.stop();
+  });
 });
 
 describe("paintSidebar content", () => {
@@ -246,7 +279,7 @@ describe("CompanionSidebar", () => {
       "-p",
       "-J",
       "-t",
-      "companion",
+      "=companion:",
     ]);
     expect(sb.lines).toEqual(["alpha", "beta"]);
     expect(sb.view().header.piUp).toBe(true);
@@ -270,7 +303,7 @@ describe("CompanionSidebar", () => {
       "tmux",
       "resize-window",
       "-t",
-      "companion",
+      "=companion:",
       "-x",
       "97",
       "-y",
@@ -281,7 +314,7 @@ describe("CompanionSidebar", () => {
       "-p",
       "-J",
       "-t",
-      "companion",
+      "=companion:",
     ]);
     expect(sb.lines).toEqual(["wide"]);
     sb.stop();
@@ -312,9 +345,45 @@ describe("CompanionSidebar", () => {
     await sb.send("hello there");
     const sends = calls.filter((c) => c[3] === "send-keys");
     expect(sends).toEqual([
-      ["exec", "qcr-companion", "tmux", "send-keys", "-t", "companion", "-l", "--", "hello there"],
-      ["exec", "qcr-companion", "tmux", "send-keys", "-t", "companion", "Enter"],
+      [
+        "exec",
+        "qcr-companion",
+        "tmux",
+        "send-keys",
+        "-t",
+        "=companion:",
+        "-l",
+        "--",
+        "hello there",
+      ],
+      ["exec", "qcr-companion", "tmux", "send-keys", "-t", "=companion:", "Enter"],
     ]);
+    sb.stop();
+  });
+
+  // The column types through the one send-keys builder (sendKeysArgs): exactly the
+  // companion's session, and a `;` that reaches pi as text.
+  // MUTATION: build the column's send-keys argv by hand again — this fails.
+  it("a message ending in ';' keeps it, aimed at exactly the companion's session", async () => {
+    const { runner, calls } = fakeDocker();
+    const sb = new CompanionSidebar(CFG, runner);
+    await sb.send("run it;");
+    const sends = calls.filter((c) => c[3] === "send-keys");
+    expect(sends.slice(0, 2)).toEqual([
+      ["exec", "qcr-companion", "tmux", "send-keys", "-t", "=companion:", "-l", "--", "run it"],
+      ["exec", "qcr-companion", "tmux", "send-keys", "-t", "=companion:", "-H", "3b"],
+    ]);
+    sb.stop();
+  });
+
+  // MUTATION: send `["-l", "--", text]` whole in CompanionSidebar.send — this
+  // fails: tmux reads the trailing `;` as its separator and pi never gets it.
+  it("sends a draft's trailing semicolon as a key code, not as tmux's separator", async () => {
+    const { runner, calls } = fakeDocker();
+    const sb = new CompanionSidebar(CFG, runner);
+    await sb.send("run it;");
+    const sends = calls.filter((c) => c[3] === "send-keys").map((c) => c.slice(6));
+    expect(sends).toEqual([["-l", "--", "run it"], ["-H", "3b"], ["Enter"]]);
     sb.stop();
   });
 

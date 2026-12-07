@@ -17,25 +17,33 @@
 #
 # Order of a run (a refusal before "stop" changes nothing on the VM):
 #   lock            flock, one updater at a time
-#   drain           refuse unless status.json says draining=true, running_rounds=0
+#   drain           refuse unless status.json says draining=true, running_rounds=0,
+#                   and a drain with an expiry outlasts the stop
 #   layout          on the legacy layout, refuse without --cutover-ack <version>
 #   pull            pull both images BY DIGEST, check the digests and the labels
 #   runspec         refuse an image whose qcr.runspec label is newer than
 #                   update.conf's: "re-run provision"
-#   stage-config    unpack the tar into config-home.next
-#   config-check    the NEW image's `qcr config check --json` on it
+#   stage-config    unpack the tar into config-home.next, and take when the
+#                   controller staged it (the last run's config_at)
+#   config-check    the NEW image's `qcr config check --json` on it, with the
+#                   VM's secrets mounted read-only where the daemon has them
+#   redrain         the drain step's check again: a drain can lapse during the pulls
 #   --- from here a failure is RESCUED ---
 #   stop            stop the daemon container
-#   snapshot        state.db(+wal/shm) and a tar of state/pi-sessions into
+#   snapshot        state.db(+wal/shm) and a tar of the session dir the staged
+#                   config names ([pi] session_dir, under state/) into
 #                   <backups>/<version>-<ts>/ (root, 0600; pihome never)
 #   preflight       the new image's `daemon --preflight` on a scratch copy of
 #                   the snapshot, --network none. Required: an image without
-#                   the qcr.preflight label was refused at "pull"
+#                   the qcr.preflight label was refused at "pull". A first
+#                   install runs it as one (no state yet, no login yet)
 #   seed            legacy layout only: seed the sidecar store once (copy plus
 #                   checksum verify; the daemon's old store is left untouched)
 #   swap            config-home -> .prev, .next -> config-home
 #   sidecar-start / sidecar-ready   start the memory sidecar, wait for /ready
-#                   (a long timeout: a re-embed is a boot)
+#                   at its name on the memory network (a long timeout: a
+#                   re-embed is a boot); with memory off in the staged config
+#                   the sidecar idles and no /ready is awaited
 #   recreate        recreate the daemon container on the new image. At the
 #                   cutover this is the point of no return: the first boot
 #                   migrates forward.
@@ -185,6 +193,27 @@ status_value() {
   grep -m1 -o "\"$1\"[[:space:]]*:[[:space:]]*\"\?[^,}\" ]*" "$f" 2>/dev/null | sed -E 's/^[^:]*:[[:space:]]*"?//' || true
 }
 
+# How long a drain with an expiry must still hold: past the stop, which waits
+# up to 90 s for the daemon.
+DRAIN_MARGIN_S=120
+
+# Refuse unless status.json says draining=true and running_rounds=0, and a
+# drain with an expiry (`draining_until`) still holds DRAIN_MARGIN_S from now.
+require_drained() {
+  local draining rounds until until_s
+  draining="$(status_value draining)"
+  rounds="$(status_value running_rounds)"
+  until="$(status_value draining_until)"
+  [[ "$draining" == true ]] || die "refusing: the bot is not drained (draining=${draining:-unreadable}). Run \`qcr drain on\`, wait for running_rounds 0, retry"
+  [[ "$rounds" =~ ^[0-9]+$ ]] || die "refusing: running_rounds is unreadable in status.json"
+  [[ "$rounds" -eq 0 ]] || die "refusing: $rounds round(s) still running. Wait for running_rounds 0, retry"
+  [[ -n "$until" ]] || return 0
+  until_s="$(date -u -d "$until" +%s 2>/dev/null || true)"
+  [[ "$until_s" =~ ^[0-9]+$ ]] || die "refusing: the drain's expiry '$until' in status.json is unreadable"
+  (( until_s > $(date -u +%s) + DRAIN_MARGIN_S )) ||
+    die "refusing: the drain lapses at $until, before the bot would be stopped. Run \`qcr drain on\` (no expiry), retry"
+}
+
 # ---- status ---------------------------------------------------------------------
 
 json_str() { printf '"%s"' "$(printf '%s' "$1" | tr -d '\000-\037"\\')"; }
@@ -277,7 +306,12 @@ load_conf
 
 # ---- state of this run -----------------------------------------------------------
 
-TS="$(date -u +%Y%m%dT%H%M%SZ)"
+START_S="$(date -u +%s)"
+TS="$(date -u -d "@$START_S" +%Y%m%dT%H%M%SZ)"
+# When the controller staged the config this run ships (set at stage-config;
+# empty until then). The deploy tab reads it, not the run's own stamps, to say
+# whether a re-tune is on the VM.
+CONFIG_AT=""
 mkdir -p "${C[UPDATE_STATE_DIR]}"
 LOG_FILE="${C[UPDATE_STATE_DIR]}/update.log"
 STEP="start"
@@ -313,10 +347,13 @@ step() {
   [[ -z "$FAIL_AT" || "$FAIL_AT" != "$1" ]] || die "injected failure at step '$1' (test seam)"
 }
 
+# `at` is when the run ended (ok or not), `config_at` when the config it
+# shipped was staged (null for a run that ended before stage-config).
 record_last_run() {
-  local result="$1" detail="$2"
-  printf '{"version":%s,"at":%s,"result":%s,"step":%s,"detail":%s}\n' \
-    "$(json_str "$VERSION")" "$(json_str "$TS")" "$(json_str "$result")" "$(json_str "$STEP")" "$(json_str "$detail")" \
+  local result="$1" detail="$2" config_at=null
+  [[ -z "$CONFIG_AT" ]] || config_at="$(json_str "$CONFIG_AT")"
+  printf '{"version":%s,"at":%s,"config_at":%s,"result":%s,"step":%s,"detail":%s}\n' \
+    "$(json_str "$VERSION")" "$(json_str "$(date -u +%Y%m%dT%H%M%SZ)")" "$config_at" "$(json_str "$result")" "$(json_str "$STEP")" "$(json_str "$detail")" \
     >"${C[UPDATE_STATE_DIR]}/last-run.json" 2>/dev/null || true
 }
 
@@ -324,6 +361,38 @@ record_last_run() {
 
 OPERATOR_DIR="$ROOT/sandbox/commands/operator"
 RESULTS_DIR="$ROOT/sandbox/commands/results"
+
+# Runs "$@" from inside the operator channel's directory, commands/operator,
+# made if missing. The bot can rename entries in its commands/, so the
+# directory is entered with `cd -P` and its real path checked there: what runs
+# acts on commands/operator itself, never on what a symlink in its place names.
+# 1, logged, when commands/ is missing or a symlink, or the operator path is a
+# symlink or leads anywhere else.
+in_operator_dir() {
+  local parent="$ROOT/sandbox/commands" want
+  if [[ -L "$parent" || ! -d "$parent" ]]; then
+    log "no commands dir at $parent (or it is a symlink) — the operator channel cannot be used"
+    return 1
+  fi
+  if [[ -L "$OPERATOR_DIR" ]]; then
+    log "$OPERATOR_DIR is a symlink — refusing to seal or write the operator channel through it"
+    return 1
+  fi
+  [[ -e "$OPERATOR_DIR" ]] || mkdir "$OPERATOR_DIR" || return 1
+  want="$(cd -P "$parent" && pwd)/operator"
+  (
+    if ! cd -P "$OPERATOR_DIR" 2>/dev/null || [[ "$(pwd)" != "$want" ]]; then
+      log "$OPERATOR_DIR is not the directory $want — refusing to seal or write the operator channel through it"
+      exit 1
+    fi
+    "$@"
+  )
+}
+
+# Seals the current directory as the operator channel: root-owned 0755.
+seal_here() {
+  [[ $TEST_MODE -ne 0 ]] || { chown -h 0:0 . && chmod 0755 .; }
+}
 
 # The operator channel's directory, made and sealed by root here, while no
 # container runs: commands/operator, root-owned 0755. The bot holds no
@@ -334,28 +403,23 @@ RESULTS_DIR="$ROOT/sandbox/commands/results"
 ensure_operator_channel() {
   local parent="$ROOT/sandbox/commands"
   [[ -d "$parent" && ! -L "$parent" ]] || return 0
-  [[ ! -L "$OPERATOR_DIR" ]] || die "$OPERATOR_DIR is a symlink — refusing to seal the operator channel through it"
-  [[ -e "$OPERATOR_DIR" ]] || mkdir "$OPERATOR_DIR"
-  [[ -d "$OPERATOR_DIR" ]] || die "$OPERATOR_DIR is not a directory — cannot seal the operator channel"
-  if [[ $TEST_MODE -eq 0 ]]; then
-    chown -h 0:0 "$OPERATOR_DIR" && chmod 0755 "$OPERATOR_DIR"
-  fi
+  in_operator_dir seal_here || die "cannot seal the operator channel at $OPERATOR_DIR"
+}
+
+# Seals the current directory and writes one `drain on` command named $1 into it.
+drain_on_here() {
+  seal_here || return 1
+  rm -f ".$1.tmp"
+  printf '{"command":"drain","on":true}\n' >".$1.tmp" && chmod 0644 ".$1.tmp" && mv ".$1.tmp" "$1"
 }
 
 # Write one `drain on` command as root into the sealed operator directory and
 # wait for the daemon's receipt. 0 only when the receipt says draining=true.
 send_drain_on() {
   local name base waited=0 wait_s="${1:-120}" result
-  [[ -d "$ROOT/sandbox/commands" ]] || { log "no commands dir at $ROOT/sandbox/commands — cannot send drain on"; return 1; }
-  mkdir -p "$OPERATOR_DIR"
-  if [[ $TEST_MODE -eq 0 ]]; then
-    chown 0:0 "$OPERATOR_DIR" && chmod 0755 "$OPERATOR_DIR"
-  fi
   base="$(date -u +%Y-%m-%dT%H-%M-%S-%3NZ)-qcr-update-drain"
   name="$base.json"
-  printf '{"command":"drain","on":true}\n' >"$OPERATOR_DIR/.$name.tmp"
-  chmod 0644 "$OPERATOR_DIR/.$name.tmp"
-  mv "$OPERATOR_DIR/.$name.tmp" "$OPERATOR_DIR/$name"
+  in_operator_dir drain_on_here "$name" || { log "cannot send drain on through $OPERATOR_DIR"; return 1; }
   result="$RESULTS_DIR/$base.result.json"
   while (( waited <= wait_s )); do
     if [[ -f "$result" ]] && grep -Eq '"ok"[[:space:]]*:[[:space:]]*true' "$result" &&
@@ -508,11 +572,7 @@ if [[ "$(detect_layout)" == none && ! -e "$(STATUS_JSON)" && ! -e "${C[SANDBOX_R
   FRESH=1
   log "fresh install: no daemon container, heartbeat or state database; nothing to drain or snapshot"
 fi
-draining="$(status_value draining)"
-rounds="$(status_value running_rounds)"
-[[ $FRESH -eq 1 ]] || [[ "$draining" == true ]] || die "refusing: the bot is not drained (draining=${draining:-unreadable}). Run \`qcr drain on\`, wait for running_rounds 0, retry"
-[[ $FRESH -eq 1 ]] || [[ "$rounds" =~ ^[0-9]+$ ]] || die "refusing: running_rounds is unreadable in status.json"
-[[ $FRESH -eq 1 ]] || [[ "$rounds" -eq 0 ]] || die "refusing: $rounds round(s) still running. Wait for running_rounds 0, retry"
+[[ $FRESH -eq 1 ]] || require_drained
 
 # ---- 3. the layout ------------------------------------------------------------------------------
 
@@ -605,21 +665,61 @@ rm -rf "$CFG.next"
 mkdir -p "$CFG.next"
 tar -xf "$WORK/config.tar" --no-same-owner --no-same-permissions -C "$CFG.next"
 [[ -f "$CFG.next/config.toml" ]] || die "the config tar holds no config.toml"
+# When the controller staged this config: its newest mtime, which tar keeps.
+# deploy.sh stages by copying the config home, so each copy carries the
+# instant it was made; a tar made by hand carries its files' own edit times,
+# older still. Floored to the second, and never after this run started (a
+# file dated in the future is no staging time): an early stamp only reads a
+# re-tune as not yet shipped, a late one would read it as shipped.
+staged_s="$(find "$CFG.next" -type f -printf '%T@\n' | sort -n | tail -1)"
+staged_s="${staged_s%%.*}"
+[[ "$staged_s" =~ ^[0-9]+$ ]] && (( staged_s <= START_S )) || staged_s="$START_S"
+CONFIG_AT="$(date -u -d "@$staged_s" +%Y%m%dT%H%M%SZ)"
 chmod -R u+rwX,go+rX,go-w "$CFG.next"
 if [[ $TEST_MODE -eq 0 ]]; then chown -R "$UID_GID" "$CFG.next"; fi
 
 step config-check
 check_out="$WORK/config-check.json"
-if ! d run --rm --network none --user "$UID_GID" -v "$CFG.next:/cfg:ro" "$DAEMON_REF" config check --json --config-home /cfg >"$check_out" 2>"$WORK/config-check.err"; then
+# The check reads the secrets the config names (the Slack token files) where
+# the daemon reads them: the VM's own secrets, mounted read-only.
+if ! d run --rm --network none --user "$UID_GID" \
+  -e "QCR_SECRETS_MOUNT=/opt/quickreview/secrets" \
+  -v "$CFG.next:/cfg:ro" -v "$ROOT/secrets:/opt/quickreview/secrets:ro" \
+  "$DAEMON_REF" config check --json --config-home /cfg >"$check_out" 2>"$WORK/config-check.err"; then
   log "$(head -c 2000 "$check_out" | tr '\n' ' ')"
   log "$(head -c 500 "$WORK/config-check.err" | tr '\n' ' ')"
   die "refusing: the new image's \`qcr config check\` fails on this config home. Nothing was changed"
+fi
+
+# What the new image read in the staged config: whether memory is on (with it
+# off the sidecar idles and serves no /ready) and where the sessions live. A
+# check that reports neither: memory on, the sessions in state/pi-sessions.
+MEMORY_ON=1
+if grep -q '"memory_enabled":false' "$check_out"; then MEMORY_ON=0; fi
+session_dir="state/pi-sessions"
+if grep -q '"session_dir":' "$check_out"; then
+  session_dir="$(sed -n 's/.*"session_dir":"\([^"\\]*\)".*/\1/p' "$check_out")"
+  session_dir="${session_dir%%$'\n'*}"
+fi
+session_dir="${session_dir#./}"
+session_dir="${session_dir%/}"
+# The session dir relative to state/, or "" when the config puts it elsewhere.
+SESSIONS_REL=""
+if [[ "$session_dir" =~ ^state/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$ && "/$session_dir/" != */./* && "/$session_dir/" != */../* ]]; then
+  SESSIONS_REL="${session_dir#state/}"
+else
+  log "[pi] session_dir '$session_dir' is not a path under state/: the snapshot and the preflight carry no sessions"
 fi
 
 # The network is a precondition that changes nothing running.
 if ! d network inspect "${C[MEMORY_NETWORK]}" >/dev/null 2>&1; then
   d network create "${C[MEMORY_NETWORK]}" >/dev/null
 fi
+
+# The drain is read again right before the stop: one with an expiry can lapse
+# during the pulls, and the daemon then starts rounds the stop would cut off.
+step redrain
+[[ $FRESH -eq 1 ]] || require_drained
 
 # ---- 6. from here a failure is rescued ----------------------------------------------------------------------------
 
@@ -642,8 +742,18 @@ chmod 0700 "${C[BACKUP_DIR]}" "$BACKUP"
 for f in "${STATE_DB_FILES[@]}"; do
   [[ -f "$STATE/$f" ]] && cp -p "$STATE/$f" "$BACKUP/$f"
 done
-if [[ -d "$STATE/pi-sessions" ]]; then
-  tar -C "$STATE" -czf "$BACKUP/pi-sessions.tar.gz" pi-sessions
+# The sessions, at their path under state/ (the preflight's scratch copy is
+# mounted as state/). A symlink on that path is refused, never followed.
+if [[ -n "$SESSIONS_REL" ]]; then
+  sessions_path="$STATE"
+  IFS=/ read -ra sessions_parts <<<"$SESSIONS_REL"
+  for part in "${sessions_parts[@]}"; do
+    sessions_path="$sessions_path/$part"
+    [[ ! -L "$sessions_path" ]] || die "$sessions_path is a symlink — refusing to snapshot the sessions through it"
+  done
+  if [[ -d "$sessions_path" ]]; then
+    tar -C "$STATE" -czf "$BACKUP/pi-sessions.tar.gz" "$SESSIONS_REL"
+  fi
 fi
 chmod 0600 "$BACKUP"/* 2>/dev/null || true
 log "snapshot in $BACKUP"
@@ -658,7 +768,10 @@ step preflight
 # them, read-only: a daemon whose model credential is a key file under
 # secrets/model-env has no login to show, and without the mount it would fail
 # the check and every later release would be refused. The config tar still may
-# not carry a secrets/ entry.
+# not carry a secrets/ entry. A first install has no state.db yet and no
+# daemon to sign in through (onboarding's VM login is a `docker exec` into
+# it): the preflight is told so, and a missing state.db and a missing model
+# credential are then notes in its report, not refusals.
 SCRATCH="$WORK/preflight-state"
 mkdir -p "$SCRATCH"
 for f in "${STATE_DB_FILES[@]}"; do
@@ -667,8 +780,10 @@ done
 [[ -f "$BACKUP/pi-sessions.tar.gz" ]] && tar -xzf "$BACKUP/pi-sessions.tar.gz" -C "$SCRATCH"
 if [[ $TEST_MODE -eq 0 ]]; then chown -R "$UID_GID" "$SCRATCH"; fi
 chmod -R go+rX "$SCRATCH"
+preflight_env=(-e "QCR_CONFIG=$CONFIG_PATH_IN_CONTAINER")
+[[ $FRESH -eq 0 ]] || preflight_env+=(-e QCR_PREFLIGHT_FIRST_INSTALL=1)
 d run --rm --network none --user "$UID_GID" \
-  -e "QCR_CONFIG=$CONFIG_PATH_IN_CONTAINER" \
+  "${preflight_env[@]}" \
   -v "$SCRATCH:${C[APP_ROOT]}/state" -v "$CFG.next:/opt/quickreview/config-home:ro" \
   -v "$ROOT/secrets:/opt/quickreview/secrets:ro" \
   -v "$ROOT/pihome:/home/qcr/.pi:ro" \
@@ -715,6 +830,9 @@ mem_args=(
   --network "${C[MEMORY_NETWORK]}"
   # no published port: OpenViking answers on the container network only
   -v "${C[MEMORY_STATE_DIR]}:${C[OPENVIKING_HOME]}"
+  # where its boot provisioning writes the report the daemon reads (provision.json),
+  # and the sidecar its re-embed block (reembed-status.json)
+  -v "$ROOT/memory-report:/opt/quickreview/report"
   -v "$ROOT/secrets:/opt/quickreview/secrets:ro"
   -v "$ROOT/config-home:/opt/quickreview/config-home:ro"
   -e "TZ=${C[TZ]}" -e "QCR_CONFIG=$CONFIG_PATH_IN_CONTAINER"
@@ -734,14 +852,20 @@ NEW_MEM_STARTED=1
 d "${mem_args[@]}" >/dev/null
 
 step sidecar-ready
-ready_wait="${READY_WAIT_S:-${C[MEMORY_READY_TIMEOUT_S]:-1800}}"
-waited=0
-until d exec "$MEM" curl -fsS "http://127.0.0.1:${C[OPENVIKING_PORT]}/ready" >/dev/null 2>&1; do
-  (( waited < ready_wait )) || die "the memory sidecar was not ready within ${ready_wait}s (a re-embed is a boot; read: docker logs --tail 100 $MEM)"
-  sleep "$NAP_S"
-  waited=$((waited + POLL_S))
-done
-log "memory sidecar ready after ${waited}s"
+if [[ $MEMORY_ON -eq 0 ]]; then
+  log "memory is off in the staged config: the sidecar idles and serves no /ready, so none is awaited"
+else
+  ready_wait="${READY_WAIT_S:-${C[MEMORY_READY_TIMEOUT_S]:-1800}}"
+  ready_from=$SECONDS
+  # The probe asks the sidecar's name on the memory network, the address the
+  # daemon reaches it at: boot provisioning's short-lived server listens on the
+  # sidecar's loopback only. The deadline is the clock's, probes included.
+  until d exec "$MEM" curl -fsS --max-time 10 "http://$MEM:${C[OPENVIKING_PORT]}/ready" >/dev/null 2>&1; do
+    (( SECONDS - ready_from < ready_wait )) || die "the memory sidecar was not ready within ${ready_wait}s (a re-embed is a boot; read: docker logs --tail 100 $MEM)"
+    sleep "$NAP_S"
+  done
+  log "memory sidecar ready after $((SECONDS - ready_from))s"
+fi
 
 step recreate
 daemon_args=(
@@ -762,6 +886,10 @@ daemon_args=(
   -p "127.0.0.1:${C[WEBHOOK_PORT]}:${C[WEBHOOK_PORT]}"
   --network "${C[MEMORY_NETWORK]}"
   -v "$ROOT/state:${C[APP_ROOT]}/state"
+  # the sidecar's boot provisioning report, read-only where the daemon reads it
+  # (src/openviking/provisionreport.ts); over the legacy store's path, which
+  # the release daemon does not open
+  -v "$ROOT/memory-report:${C[APP_ROOT]}/state/openviking:ro"
   -v "$ROOT/secrets:/opt/quickreview/secrets:ro"
   -v "$ROOT/config-home:/opt/quickreview/config-home:ro"
   -v "$ROOT/pihome:/home/qcr/.pi"

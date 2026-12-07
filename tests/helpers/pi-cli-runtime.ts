@@ -29,6 +29,7 @@ import {
   RuntimeUnsupportedError,
   type PiRun,
   type Delivery,
+  type LateTurnOptions,
   type Runtime,
   type RuntimeSession,
   type SessionEvent,
@@ -294,13 +295,13 @@ class ProcSession implements RuntimeSession {
     return this.turn(["-p"], text, options);
   }
 
-  async followUp(text: string, options?: TurnOptions): Promise<Delivery> {
+  async followUp(text: string, options?: LateTurnOptions): Promise<Delivery> {
     if (!this.prompted) throw new Error("followUp before the first prompt");
     const run = this.turn(["--continue", "-p", text], undefined, options);
     if (this.pending > 1) {
-      // A turn is in flight: this one runs behind it. Its result lands in stats().
+      // A turn is in flight: this one runs behind it, and `result` settles with it.
       run.catch(() => {});
-      return { status: "queued" };
+      return { status: "queued", result: run };
     }
     return { status: "handled", result: await run };
   }
@@ -343,13 +344,15 @@ class ProcSession implements RuntimeSession {
   private turn(
     flags: string[],
     stdinText: string | undefined,
-    options: TurnOptions | undefined,
+    late: LateTurnOptions | undefined,
   ): Promise<TurnResult> {
     if (this.disposed) return Promise.reject(new Error("session disposed"));
     const spec = this.spec;
     this.pending++;
     const run = this.tail.then(async (): Promise<TurnResult> => {
       if (this.disposed) return { code: null, timedOut: false, streamError: "disposed" };
+      // As the port says: options given as a function are read as the turn starts.
+      const options = typeof late === "function" ? late() : late;
       const r = await runPi(
         [...this.argv, ...flags],
         spec.env,

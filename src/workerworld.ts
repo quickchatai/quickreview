@@ -38,7 +38,7 @@ import {
 import type { PermitBroker } from "./ipc/permits.js";
 import { IpcServer, type EventHandler } from "./ipc/server.js";
 import type { WorkerMode, WorkerSpec } from "./ipc/workerspec.js";
-import { LOGIN_STATUS_FILE, loginOwnerOf } from "./loginrefresh/owner.js";
+import { LOGIN_STATUS_FILE, loginOwnerOf, unrenewedOf } from "./loginrefresh/owner.js";
 import { modelEnvFrom } from "./modelenv.js";
 import type { OvSessionLifecycle } from "./memory/ovsession.js";
 import { PostingJournal } from "./posting-journal.js";
@@ -55,7 +55,10 @@ import {
   takeoverPlanFor,
   type TakeoverPlan,
 } from "./takeover.js";
-import { renderConversationSystemPrompt } from "@quickchatai/pi-quickreview/src/templates.js";
+import {
+  promptTitle,
+  renderConversationSystemPrompt,
+} from "@quickchatai/pi-quickreview/src/templates.js";
 import { HeldWakeHandoff } from "./wakes.js";
 import { WorkerSessionHost } from "./worker-session-host.js";
 import { workerOperatorControl } from "./workercontrol.js";
@@ -180,7 +183,8 @@ export function buildWorkerWorld(o: WorkerWorldOptions): WorkerWorld {
   const workerEnvFor = (row: SessionCommandRow, worktree: string, title: string) => {
     const extra: Record<string, string> = {
       QCR_PR: String(row.pr),
-      QCR_PR_META: `PR #${row.pr} — ${title} (worktree ${worktree})`,
+      // The title is the author's: quoted on one line, as in every daemon prompt.
+      QCR_PR_META: `PR #${row.pr} — "${promptTitle(title)}" (worktree ${worktree})`,
       QCR_WORKTREE: worktree,
       // A raw tier that could not be created leaves the session memory-less, as on tmux.
       ...(rawMissing.has(row.pr) ? { QCR_OV_SESSION_ID: "", OPENVIKING_SESSION_ID: "" } : {}),
@@ -232,6 +236,8 @@ export function buildWorkerWorld(o: WorkerWorldOptions): WorkerWorld {
       statusText,
       now: (o.now ?? Date.now)(),
     });
+    // The logins the refresher says it leaves alone: its word covers none of them.
+    const unrenewed = loginOwner ? unrenewedOf(statusText) : [];
     // The providers the config's pinned models name. A config that pins none
     // names none, and the spec then carries no list: an empty one would read
     // as "no provider", and the worker runs on whatever the login holds.
@@ -249,6 +255,7 @@ export function buildWorkerWorld(o: WorkerWorldOptions): WorkerWorld {
       agent_dir: o.agentDir,
       ...(o.loginDir !== undefined && o.loginDir !== o.agentDir ? { login_dir: o.loginDir } : {}),
       login_owner: loginOwner,
+      ...(unrenewed.length > 0 ? { login_unrenewed: unrenewed } : {}),
       ...(providers.length > 0 ? { providers } : {}),
       session_dir: sessions.sessionDir(row.session),
       system_prompt_file: sessions.writeSystemPrompt(row.session, prompt),
@@ -266,7 +273,11 @@ export function buildWorkerWorld(o: WorkerWorldOptions): WorkerWorld {
     };
   };
 
-  const wakes = new HeldWakeHandoff(store);
+  // A worker is given its PR's held wakes only while the PR's checkout is at the
+  // head the row holds: the head every wake is about (src/wakes.ts).
+  const wakes = new HeldWakeHandoff(store, {
+    checkoutHead: (pr) => sessions.worktrees.checkoutHead(pr),
+  });
   const journal = new PostingJournal({
     dir: join(stateDir, "posting-receipts"),
     repo: cfg.github.repo,
@@ -414,6 +425,7 @@ export function buildWorkerWorld(o: WorkerWorldOptions): WorkerWorld {
     store,
     supervisor,
     debugRounds: debug,
+    takeover,
     ...(o.ovSessions ? { ovSessions: o.ovSessions } : {}),
     onRawTier: (pr, ready) => {
       if (ready) rawMissing.delete(pr);
@@ -425,7 +437,7 @@ export function buildWorkerWorld(o: WorkerWorldOptions): WorkerWorld {
     supervisor,
     store,
     root,
-    lease: (pr) => takeover.leaseOf(pr) ?? debug.leaseOf(pr),
+    lease: (pr) => takeover.leaseOf(pr),
     hasSession: (pr) => host.lifecycle.newestSessionFile(prSessionName(pr)) !== undefined,
     log: (m) => log(m),
   });
@@ -441,7 +453,7 @@ export function buildWorkerWorld(o: WorkerWorldOptions): WorkerWorld {
   const runtimeOf = (pr: number): PrRuntime =>
     runtimeOfPr(pr, {
       workers: () => supervisor.workers(),
-      lease: (n) => takeover.leaseOf(n) ?? debug.leaseOf(n),
+      lease: (n) => takeover.leaseOf(n),
     });
 
   let pending: NodeJS.Timeout | null = null;
@@ -466,6 +478,8 @@ export function buildWorkerWorld(o: WorkerWorldOptions): WorkerWorld {
           `workers: a worker's process is given the model env of ${cfg.github.secrets_dir}: ${modelNames.join(", ")}`,
         );
       await server.start();
+      // The socket is this daemon's: a launch file left in run/caps is a dead daemon's.
+      launchFiles.purge();
       // Whatever a previous daemon left: workers are reaped and their commands requeued before
       // any launch, and an operator's pi is ended and its lease freed once it is gone.
       const recovered = await supervisor.recover();
@@ -488,6 +502,13 @@ export function buildWorkerWorld(o: WorkerWorldOptions): WorkerWorld {
       takeover.stopTimer();
       debug.stopTimer();
       await supervisor.stop();
+      // The capability of an operator's pi dies with this server: its lease is ended and its
+      // pane stopped now, as the next start would (a worker's end is the supervisor's, above).
+      for (const [what, reap] of [
+        ["takeover", () => takeover.recover()],
+        ["debug", () => debug.recover()],
+      ] as const)
+        await reap().catch((err) => log(`workers: ${what} leases not reaped at shutdown`, err));
       await server.stop();
       launchFiles.dispose();
     },

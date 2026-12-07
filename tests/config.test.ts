@@ -1,9 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
-import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { dirname, resolve } from "node:path";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isConfigRefusal } from "../src/configrefusal.js";
 import {
+  COMPANION_DEFAULTS,
+  DEFAULT_POLL_INTERVAL_S,
   IMPROVEMENT_DENY_PREFIXES_DEFAULT,
   MODELS_TIER_DEFAULTS,
   expandHome,
@@ -14,6 +17,8 @@ import {
   parseCaps,
   parseConfig,
   piModelFlags,
+  pollIntervalS,
+  POLL_INTERVAL_BOUNDS_S,
   tierModel,
 } from "../src/config.js";
 import { tuiMemoryContainer } from "../src/tui/memforward.js";
@@ -64,8 +69,60 @@ describe("parseConfig", () => {
     expect(cfg.pi.session_dir).toBeTruthy();
   });
 
+  it("the shipped evidence store is one repository's: two repos never share a round's manifest", () => {
+    // MUTATION: resolve the default evidence_dir without the repo — this fails.
+    // The default lives outside every checkout and every install, and a round
+    // is keyed `pr-<n>/round-<k>`: shared, one repository's manifest would
+    // stand in for another's round of the same numbers.
+    const text = readFileSync(configPath, "utf8");
+    const other = parseConfig(
+      text.replace('repo = "example-org/example-app"', 'repo = "acme/web"'),
+    );
+    const shippedRoot = expandHome(COMPANION_DEFAULTS.evidence_dir);
+    expect(cfg.companion.evidence_dir).not.toBe(other.companion.evidence_dir);
+    for (const dir of [cfg.companion.evidence_dir, other.companion.evidence_dir])
+      expect(dirname(dirname(dir))).toBe(shippedRoot);
+    // GitHub names are case-insensitive: one repository, one store.
+    const shouty = parseConfig(
+      text.replace('repo = "example-org/example-app"', 'repo = "Example-Org/Example-App"'),
+    );
+    expect(shouty.companion.evidence_dir).toBe(cfg.companion.evidence_dir);
+    // A dir the operator chose is theirs, kept as written.
+    const chosen = parseConfig(
+      text.replace("[companion]", '[companion]\nevidence_dir = "/srv/evidence"'),
+    );
+    expect(chosen.companion.evidence_dir).toBe("/srv/evidence");
+  });
+
   it("the fixture keeps dry_run ON — tests never model the live posture", () => {
     expect(cfg.dry_run).toBe(true);
+  });
+
+  // The reconcile poll re-arms every `poll_interval_s`: the timer reads 0, a
+  // negative, NaN or a value past its 24.8-day ceiling as one millisecond.
+  // The config keeps parsing whatever is set; the daemon reads it through
+  // this floor (tests/status-poll.test.ts drives that consumer).
+  // MUTATION: return `daemon.poll_interval_s` unchanged from pollIntervalS — this fails.
+  it("poll_interval_s is a cadence: zero, negative, missing or not a number is the default, the rest bounded", () => {
+    const at = (v: unknown) => pollIntervalS({ poll_interval_s: v as number });
+    expect(at(300)).toBe(300);
+    expect(at(0)).toBe(DEFAULT_POLL_INTERVAL_S);
+    expect(at(-5)).toBe(DEFAULT_POLL_INTERVAL_S);
+    expect(at(Number.NaN)).toBe(DEFAULT_POLL_INTERVAL_S);
+    expect(at(Number.POSITIVE_INFINITY)).toBe(DEFAULT_POLL_INTERVAL_S);
+    expect(at(undefined)).toBe(DEFAULT_POLL_INTERVAL_S);
+    expect(at("300s")).toBe(DEFAULT_POLL_INTERVAL_S);
+    expect(at(0.02)).toBe(POLL_INTERVAL_BOUNDS_S.min);
+    expect(at(1e12)).toBe(POLL_INTERVAL_BOUNDS_S.max);
+    expect(POLL_INTERVAL_BOUNDS_S.max * 1000).toBeLessThan(2 ** 31 - 1);
+    expect(DEFAULT_POLL_INTERVAL_S).toBe(300);
+    // what a config sets still parses, as before
+    const zero = readFileSync(configPath, "utf8").replace(
+      /^poll_interval_s = 300$/m,
+      "poll_interval_s = 0",
+    );
+    expect(parseConfig(zero).daemon.poll_interval_s).toBe(0);
+    expect(pollIntervalS(parseConfig(zero).daemon)).toBe(DEFAULT_POLL_INTERVAL_S);
   });
 
   it("zombie-round expiry horizon: shipped value, and a default for older configs", () => {
@@ -191,11 +248,69 @@ describe("parseConfig", () => {
     expect(parseConfig(trimmed).github.issue_label).toBe("bot-filed");
   });
 
-  it("coerces dry_run to a boolean", () => {
+  it("reads an explicit dry_run = false as written", () => {
     const cfg2 = parseConfig(
       readFileSync(configPath, "utf8").replace("dry_run = true", "dry_run = false"),
     );
     expect(cfg2.dry_run).toBe(false);
+  });
+
+  // Only an explicit `false` turns the record-only gate live: read by its
+  // truthiness, a `0` or an empty string would do it too. Both parsers (the
+  // whole file's and the core's review sections) refuse the value instead.
+  // MUTATION: go back to `Boolean(req(raw, "dry_run"))` in either parser — this fails.
+  it("refuses a dry_run that is not true or false, in both parsers", () => {
+    const shipped = readFileSync(configPath, "utf8");
+    for (const value of ["0", "1", '""', '"false"', '"true"', "[]"]) {
+      const bad = shipped.replace("dry_run = true", `dry_run = ${value}`);
+      expect(bad, value).not.toBe(shipped);
+      expect(() => parseConfig(bad), value).toThrow(/dry_run must be true or false/);
+      expect(() => parseCoreConfig(bad), value).toThrow(/dry_run must be true or false/);
+    }
+  });
+
+  // Every round worker's wall clock is this deadline in milliseconds
+  // (src/workerworld.ts), and a worker refuses a spec whose wall clock is not
+  // a positive whole number (src/ipc/workerspec.ts): a deadline of zero, or
+  // one that rounds to no millisecond, would launch no round at all.
+  // MUTATION: drop the round_deadline_min check from parseConfig — this fails.
+  it("refuses a round deadline no round worker could be launched with", () => {
+    const shipped = readFileSync(configPath, "utf8");
+    const line = "round_deadline_min = 75";
+    for (const value of ["0", "-5", "0.000001", "inf", "nan", '"75"']) {
+      const bad = shipped.replace(line, `round_deadline_min = ${value}`);
+      expect(bad, value).not.toBe(shipped);
+      expect(() => parseConfig(bad), value).toThrow(
+        /require a finite number \[daemon\] round_deadline_min > 0/,
+      );
+    }
+    expect(
+      parseConfig(shipped.replace(line, "round_deadline_min = 0.5")).daemon.round_deadline_min,
+    ).toBe(0.5);
+  });
+
+  // The EOD sweep and the morning heartbeat arm on these wall times when the
+  // daemon starts (wire.ts → src/eod.ts parseHHMM), so a value their timers
+  // refuse is refused by the parse: `qcr config check` then refuses what the
+  // daemon's start would.
+  // MUTATION: drop the [eod] clock check from parseConfig — this fails.
+  it("refuses an [eod] time or heartbeat_time the timers cannot arm on", () => {
+    const shipped = readFileSync(configPath, "utf8");
+    const lines = { time: /^time = "18:00"$/m, heartbeat_time: /^heartbeat_time = "09:00"$/m };
+    for (const [key, line] of Object.entries(lines))
+      for (const value of ['"9:00"', '"24:00"', '"18:60"', '""', "1800", "18:00:00", "true"]) {
+        const bad = shipped.replace(line, `${key} = ${value}`);
+        expect(bad, `${key} = ${value}`).not.toBe(shipped);
+        expect(() => parseConfig(bad), `${key} = ${value}`).toThrow(
+          new RegExp(`\\[eod\\]: ${key} must be`),
+        );
+      }
+    const ok = parseConfig(
+      shipped
+        .replace(lines.time, 'time = "23:59"')
+        .replace(lines.heartbeat_time, 'heartbeat_time = "00:00"'),
+    );
+    expect([ok.eod.time, ok.eod.heartbeat_time]).toEqual(["23:59", "00:00"]);
   });
 });
 
@@ -888,6 +1003,28 @@ describe("the tracked configs (fixture + example)", () => {
   it("the fixture every test parses is dry-run — a test config never mutates GitHub", () => {
     expect(loadConfig(configPath).dry_run).toBe(true);
   });
+
+  // A config file that is there and cannot be read refuses the config as one
+  // that does not parse does: a `ConfigError` naming it, which the daemon's
+  // direct entry prints as one line (src/configrefusal.ts), never a stack.
+  // MUTATION: read the file before the try in loadConfig — the EISDIR escapes
+  // as a plain Error and this fails.
+  it("a config path that cannot be read is a config refusal naming it", () => {
+    const dir = mkdtempSync(join(tmpdir(), "qcr-unreadable-config-"));
+    try {
+      let err: unknown;
+      try {
+        loadConfig(dir);
+      } catch (e) {
+        err = e;
+      }
+      expect(isConfigRefusal(err)).toBe(true);
+      expect((err as Error).message).toContain(dir);
+      expect((err as Error).message).toContain("EISDIR");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 // ---- config.example.toml — the new-operator template ----------------------
@@ -954,6 +1091,30 @@ describe("[tui] memory_container", () => {
     expect(example).toMatch(/^memory_container = ""/m);
     expect(parseConfig(example).tui.memory_container).toBe("");
   });
+});
+
+// The memory sidecar and the daemon read the key files as named, joined onto
+// the secrets dir: a name that is not one plain file name there would reach
+// outside it, or be read as one name by one reader and another by the other.
+// The onboarding memory step refused such names already; the config does now
+// too, at load, so no reader ever sees one.
+describe("[openviking] key file names are bare file names in the secrets dir", () => {
+  const BAD = ["", "  ", "../outside", "sub/key", "sub\\key", ".", "..", " padded "];
+  // MUTATION: drop the reviewer_key_file / root_key_file check from
+  // parseOpenViking — every bad name below loads, and this fails.
+  it.each(["reviewer_key_file", "root_key_file", "embedding_key_file"])(
+    "%s: anything but one plain file name refuses the config",
+    (key) => {
+      for (const bad of BAD)
+        expect(
+          () => parseConfig(`[openviking]\n${key} = ${JSON.stringify(bad)}\n`),
+          `${key} = ${JSON.stringify(bad)}`,
+        ).toThrow(new RegExp(`\\[openviking\\] ${key} must be a bare file name`));
+      expect(parseConfig(`[openviking]\n${key} = "ov_key"\n`).openviking[key as never]).toBe(
+        "ov_key",
+      );
+    },
+  );
 });
 
 describe("the deleted overseer session's config knobs", () => {

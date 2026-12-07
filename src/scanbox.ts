@@ -58,6 +58,7 @@ import { randomBytes } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readdirSync,
   readFileSync,
   renameSync,
@@ -65,13 +66,18 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { writeAtomic } from "./channelfs.js";
 import { loginInPi } from "./pilogin.js";
+import { piCliIn, piCliPath } from "./picli.js";
+import { IMAGE_APP_ROOT } from "./installkind.js";
 import { appStamp } from "./appstamp.js";
 import { isInside } from "@quickchatai/pi-quickreview/src/pathinside.js";
 import type { ScanSandboxConfig } from "./config.js";
+import type { LaunchOutcome } from "@quickchatai/pi-quickreview/src/scan/scanverbs.js";
 import { isPinned } from "@quickchatai/pi-quickreview/src/reviewconfig.js";
+import { CATALOG_FILES } from "@quickchatai/pi-quickreview/src/reviewhost.js";
 import type { LoginSummary } from "@quickchatai/pi-quickreview/src/engine/auth.js";
 import {
   PI_REFRESH_MARGIN_MS,
@@ -79,6 +85,7 @@ import {
   SCAN_AUTH_PROVIDERS_ENV,
   SCAN_AUTH_SRC_ENV,
   SCAN_CASE_AUTH_BUDGET_MS,
+  SCAN_COMPANION_LOGIN_ENV,
   expiryText,
   scanAuthExpiring,
   scanAuthMissing,
@@ -87,6 +94,7 @@ import {
   COMPANION_COMMANDS_DIR,
   configHome,
   installName,
+  oneShotConfigFile,
   operatorStateHome,
   PROFILES_DIR,
   scanConfigMirrorDir,
@@ -114,9 +122,7 @@ export { loginInPi } from "./pilogin.js";
 /** What a launch answers: the run the driver recorded (as `qcr scan`'s
  * `DetachOutcome` carries it — `R` is its run record), its log and, from a
  * sandbox, its container; or a refusal. */
-export type StartOutcome<R = unknown> =
-  | { ok: true; run: R; log: string; container?: string }
-  | { ok: false; errors: string[]; usage?: true };
+export type StartOutcome<R = unknown> = LaunchOutcome<R>;
 
 /** In-container paths of a scan sandbox. The image fixes the app's and the
  * pi home's; the rest are the companion's own mount points, so code inside
@@ -185,6 +191,9 @@ export interface ScanBoxPlan {
   profiles: string;
   /** The profiles beside an explicit QCR_CONFIG, a second place the locator looks. */
   adjacentProfiles?: string;
+  /** The install has no config of its own: the container is named none and
+   * reads its image's shipped defaults, as the host's scan reads them. */
+  shippedConfig?: true;
   install: string;
   token: string;
   /** The memory env's non-secret half comes from `memory`; its key is this
@@ -206,13 +215,16 @@ export function loginMounts(pihomeVolume: string): ScanMount[] {
   ];
 }
 
-/** The env that points the container's pi and driver at the copy. */
+/** The env that points the container's pi and driver at the copy, and says
+ * the login is the companion's: a refusal then names `qcr scan login`. */
 function loginEnvArgv(): string[] {
   return [
     "--env",
     `${SCAN_AUTH_SRC_ENV}=${SCANBOX.authSrc}`,
     "--env",
     `PI_CODING_AGENT_DIR=${SCANBOX.agentDir}`,
+    "--env",
+    `${SCAN_COMPANION_LOGIN_ENV}=1`,
   ];
 }
 
@@ -264,6 +276,30 @@ export function mountSpec(m: ScanMount): string {
   ].join(",");
 }
 
+/** The reviewed checkout a launch mounts and the doctor checks: the
+ * configured path, absolute. `--mount` reads a source that is not absolute
+ * as a volume name (`mountSpec`), so a relative path the host found would
+ * reach the container as a volume docker makes by that name, not as the
+ * checkout; it is resolved where the host looked for it, the cwd. */
+function hostCheckout(configured: string): string {
+  return resolve(configured.trim());
+}
+
+/** The reviewed checkout's presence, one check for the launch and the doctor:
+ * a repo that is set and is there. `docker run` would invent an empty
+ * directory for a missing source, and a scan of an empty tree reads as a
+ * clean repo. */
+function reviewedRepoPresence(
+  configured: string,
+):
+  | { ok: true; repo: string }
+  | { ok: false; why: "unset" }
+  | { ok: false; why: "missing"; repo: string } {
+  if (configured.trim() === "") return { ok: false, why: "unset" };
+  const repo = hostCheckout(configured);
+  return existsSync(repo) ? { ok: true, repo } : { ok: false, why: "missing", repo };
+}
+
 /** A path `--mount` cannot take, or null. */
 function commaProblem(paths: readonly string[]): string | null {
   const bad = paths.find((p) => p.includes(","));
@@ -297,7 +333,9 @@ export function scanRunArgv(p: ScanBoxPlan, argv: readonly string[]): string[] {
   for (const m of scanMounts(p)) out.push("--mount", mountSpec(m));
   const env: Array<[string, string]> = [
     ["QCR_ROOT", SCANBOX.app],
-    ["QCR_CONFIG", SCANBOX.configFile],
+    // No config of the install's own: the locator inside finds none (the
+    // mirror is empty) and stands the image's shipped defaults in.
+    ...(p.shippedConfig ? [] : [["QCR_CONFIG", SCANBOX.configFile] as [string, string]]),
     ["QCR_CONFIG_HOME", SCANBOX.configHome],
     ["QCR_STATE_HOME", SCANBOX.stateHome],
     ["QCR_REVIEWED_REPO", SCANBOX.reviewedRepo],
@@ -325,9 +363,11 @@ export interface ScanLoginRoute {
 /** `qcr scan login` opens pi on the companion's pi home — the login every
  * scan reads — with `/login` already sent. With the companion container
  * running, inside it (`docker exec`), so the companion stays the one process
- * that writes its login; otherwise in a throwaway container over its pi home
- * volume, read-write. A `[scan] pihome_volume` that is not the companion's
- * is logged in the throwaway way. */
+ * that writes its login; the companion is the release image, whose one pi is
+ * node_modules/.bin/pi under its app root (it has no pi on the PATH).
+ * Otherwise in a throwaway scan-image container over its pi home volume,
+ * read-write, on that image's `pi`. A `[scan] pihome_volume` that is not the
+ * companion's is logged in the throwaway way. */
 export async function scanLoginRoute(
   docker: DockerRunner,
   s: ScanSandboxConfig,
@@ -342,7 +382,7 @@ export async function scanLoginRoute(
     if (st.ok && st.stdout.trim() === "true") {
       return {
         route: "exec",
-        argv: ["exec", "-it", name, ...pi],
+        argv: ["exec", "-it", name, ...loginInPi(provider, piCliIn(IMAGE_APP_ROOT))],
         say: `scan login: the companion container ${name} is running — opening its pi with /login (pi home ${vol}, the login every scan reads).`,
       };
     }
@@ -374,12 +414,19 @@ export async function scanLoginRoute(
 /** Prints the login summary of the agent dir named by its argument
  * (`loginSummary`: providers and expiries, never a token). Both scripts import
  * the container's built dist by path: src/piauthcopy.js and src/scanauth.js are
- * re-exports of packages/pi-plugin/src/engine/auth.js until the companion image is rebuilt. */
+ * re-exports of packages/pi-plugin/src/engine/auth.js until the companion image is rebuilt.
+ * Only an auth.json that is not there is no login: one that is there and
+ * cannot be read exits non-zero with the reason on its last stderr line, so
+ * the reader reports it as unreadable, never as "never logged in". */
 export const LOGIN_SUMMARY_SCRIPT =
   `const { readFileSync } = await import("node:fs");` +
   `const { loginSummary } = await import("${SCANBOX.app}/dist/src/piauthcopy.js");` +
+  `const file = process.argv[1] + "/auth.json";` +
   `let raw = "{}";` +
-  `try { raw = readFileSync(process.argv[1] + "/auth.json", "utf8"); } catch {}` +
+  `try { raw = readFileSync(file, "utf8"); } catch (e) {` +
+  ` if (e?.code !== "ENOENT") {` +
+  ` console.error(file + " cannot be read: " + (e instanceof Error ? e.message : String(e)));` +
+  ` process.exit(1); } }` +
   `console.log(JSON.stringify(loginSummary(raw)));`;
 
 /** Makes the refresh-disabled copy where the env says (`syncScanAuthFromEnv`),
@@ -387,10 +434,13 @@ export const LOGIN_SUMMARY_SCRIPT =
 export const SCAN_AUTH_COPY_SCRIPT =
   `const { syncScanAuthFromEnv } = await import("${SCANBOX.app}/dist/src/scanauth.js");` +
   `syncScanAuthFromEnv(process.env, ${PI_PROBE_TIMEOUT_MS});` +
-  // The SDK runner copies the login's custom model list beside auth.json; so does the probe.
+  // The route is resolved over the login's whole catalog (`CATALOG_FILES`,
+  // `copyCatalogFiles`), and the SDK runner copies the same files beside
+  // auth.json; so does the probe, or its pi may not know the route's model.
   `const { copyFileSync, existsSync } = await import("node:fs");` +
-  `const models = process.env.${SCAN_AUTH_SRC_ENV} + "/models.json";` +
-  `if (existsSync(models)) copyFileSync(models, process.env.PI_CODING_AGENT_DIR + "/models.json");`;
+  `for (const name of ${JSON.stringify(CATALOG_FILES)}) {` +
+  ` const from = process.env.${SCAN_AUTH_SRC_ENV} + "/" + name;` +
+  ` if (existsSync(from)) copyFileSync(from, process.env.PI_CODING_AGENT_DIR + "/" + name); }`;
 
 /** `docker run` reading the companion's login summary over a read-only mount. */
 export function loginSummaryArgv(image: string, pihomeVolume: string): string[] {
@@ -425,6 +475,30 @@ export async function readLoginSummary(
   } catch {
     return { ok: false, error: `the login summary could not be read: ${last.slice(0, 200)}` };
   }
+}
+
+/** Whether the companion's pi home volume is there, asked, never assumed:
+ * `docker run` would create it empty, and an empty login reads as "never
+ * logged in". Only docker's "no such volume" says it is missing; any other
+ * failed inspect says nothing of it, and is said as such. */
+async function pihomeVolume(
+  docker: DockerRunner,
+  vol: string,
+): Promise<{ ok: true } | { ok: false; missing: boolean; error: string }> {
+  const r = await docker(["volume", "inspect", vol]);
+  if (r.ok) return { ok: true };
+  const why = dockerFailureLine(r);
+  return /no such volume/i.test(why)
+    ? {
+        ok: false,
+        missing: true,
+        error: `the companion's pi home volume ${vol} does not exist — run \`qcr scan login\` to log the companion's pi in`,
+      }
+    : {
+        ok: false,
+        missing: false,
+        error: `the companion's pi home volume ${vol} cannot be inspected: ${why}`,
+      };
 }
 
 // ---- asking the image, over the read-only login ----------------------------------
@@ -484,14 +558,8 @@ export async function askOnLogin(
   const problem = await imageProblem(docker, o.sandbox.image, o.stamp());
   if (problem !== null) return { ok: false, error: problem };
   const vol = o.sandbox.pihome_volume;
-  const volume = await docker(["volume", "inspect", vol]);
-  if (!volume.ok)
-    return {
-      ok: false,
-      error: /no such volume/i.test(dockerFailureLine(volume))
-        ? `the companion's pi home volume ${vol} does not exist — run \`qcr scan login\` to log the companion's pi in`
-        : `the companion's pi home volume ${vol} cannot be inspected: ${dockerFailureLine(volume)}`,
-    };
+  const volume = await pihomeVolume(docker, vol);
+  if (!volume.ok) return { ok: false, error: volume.error };
   const r = await docker(loginScriptArgv(o.sandbox.image, vol, o.script, o.args), {
     timeoutMs: o.timeoutMs ?? LOGIN_SCRIPT_TIMEOUT_MS,
   });
@@ -656,13 +724,16 @@ export interface ScanBoxDeps {
   reviewedRepo: string;
   /** The app root whose build stamp the image must carry. */
   appRoot: string;
-  /** The live config file, when there is one. */
-  configSource: () => string | undefined;
+  /** The config the container is handed (`scanConfigSource`): the
+   * install's own file, copied in; null when it has none and the shipped
+   * defaults stand in; or why there is no config to run on. */
+  configSource: () => string | null | { error: string };
   stamp?: () => string;
   gitDirs?: (repo: string) => GitDirs;
   /** The memory wiring (the companion's; degrades, never refuses). */
   memory?: () => Promise<MemoryWiring>;
-  mirror?: (source: string, dir: string) => ConfigMirrorOutcome;
+  /** Copy `source` into `dir`; undefined clears a copy left there. */
+  mirror?: (source: string | undefined, dir: string) => ConfigMirrorOutcome;
   /** The providers the planned scan's models are on (`scanProviders`), when
    * a route is known for the start's arguments (its `--model` among them):
    * the only logins the launch then judges. Omitted, or answering nothing:
@@ -726,6 +797,36 @@ function sweepStarted(dir: string, olderThanMs: number): void {
   }
 }
 
+/** `docker rm -f` of a launch's container, and what is left when docker did
+ * not confirm it: a container that is not there is gone; any other failure
+ * may have left it running, and says how to remove it. */
+async function removeContainer(
+  docker: DockerRunner,
+  name: string,
+): Promise<{ ok: true } | { ok: false; left: string }> {
+  const r = await docker(["rm", "-f", name]);
+  if (r.ok) return { ok: true };
+  const why = dockerFailureLine(r);
+  if (/no such container/i.test(why)) return { ok: true };
+  return {
+    ok: false,
+    left: `its container ${name} could not be removed (${why}) and may still be running — remove it with \`docker rm -f ${name}\``,
+  };
+}
+
+/** The config a scan container is handed, as the host's own scan reads it
+ * (`oneShotConfigFile`, the file `loadScanConfig` reads): the install's own
+ * file; null when the install has none and the shipped defaults stand in (a
+ * preview prices them, so a start runs them); or why there is none to run on
+ * (a `$QCR_CONFIG` naming a missing file, a config stranded in the checkout). */
+export function scanConfigSource(env: InstallEnv, root: string): string | null | { error: string } {
+  try {
+    return oneShotConfigFile({ root, env }).path;
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
 /** A container name docker accepts, unique per launch. */
 export function scanContainerName(install: string, token: string): string {
   return `qcr-scan-${install}-${token}`;
@@ -743,24 +844,18 @@ export function dockerDetach<R = unknown>(
   const pollMs = deps.pollMs ?? STARTED_POLL_MS;
   const refuse = (...errors: string[]): StartOutcome<R> => ({ ok: false, errors });
   return async (argv) => {
-    const repo = deps.reviewedRepo.trim();
-    if (repo === "")
+    const present = reviewedRepoPresence(deps.reviewedRepo);
+    if (!present.ok)
       return refuse(
-        "no reviewed repo is set — set [companion] reviewed_repo_dir (or QCR_REVIEWED_REPO) to the checkout to scan",
+        present.why === "unset"
+          ? "no reviewed repo is set — set [companion] reviewed_repo_dir (or QCR_REVIEWED_REPO) to the checkout to scan"
+          : `no reviewed repo at ${present.repo} — set [companion] reviewed_repo_dir (or QCR_REVIEWED_REPO)`,
       );
-    // `docker run` would invent an empty directory for a missing source,
-    // and a scan of an empty tree reads as a clean repo.
-    if (!existsSync(repo))
-      return refuse(
-        `no reviewed repo at ${repo} — set [companion] reviewed_repo_dir (or QCR_REVIEWED_REPO)`,
-      );
+    const repo = present.repo;
     const repoComma = commaProblem([repo]);
     if (repoComma !== null) return refuse(repoComma);
     const source = deps.configSource();
-    if (source === undefined)
-      return refuse(
-        "no live config to hand the scan container — `qcr install where` shows where it is looked for",
-      );
+    if (source !== null && typeof source === "object") return refuse(source.error);
     const problem = await imageProblem(
       deps.docker,
       deps.sandbox.image,
@@ -770,13 +865,8 @@ export function dockerDetach<R = unknown>(
     // Asked, never assumed: `docker run` would create the volume empty, and
     // every case would then fail on a pi that is not logged in.
     const vol = deps.sandbox.pihome_volume;
-    const volume = await deps.docker(["volume", "inspect", vol]);
-    if (!volume.ok)
-      return refuse(
-        /no such volume/i.test(dockerFailureLine(volume))
-          ? `the companion's pi home volume ${vol} does not exist — run \`qcr scan login\` to log the companion's pi in`
-          : `the companion's pi home volume ${vol} cannot be inspected: ${dockerFailureLine(volume)}`,
-      );
+    const volume = await pihomeVolume(deps.docker, vol);
+    if (!volume.ok) return refuse(volume.error);
     // The login is read before anything starts: a token the first case
     // would not outlive is refused here, not case by case.
     const login = await readLoginSummary(deps.docker, deps.sandbox.image, vol);
@@ -788,15 +878,18 @@ export function dockerDetach<R = unknown>(
     if (!git.ok) return refuse(`git cannot read the reviewed repo at ${repo}: ${git.error}`);
     const home = stateHome(deps.env);
     const mirrorDir = scanConfigMirrorDir(deps.env);
-    const mirrored = (deps.mirror ?? mirrorConfigFile)(source, mirrorDir);
+    // No config of the install's own clears the copy a former one left.
+    const mirrored = (deps.mirror ?? mirrorConfigFile)(source ?? undefined, mirrorDir);
     if (typeof mirrored === "object")
       return refuse(`the config could not be copied for the container: ${mirrored.failed}`);
     const log = prepareDriverLog(home, deps.logMax);
     if (!log.ok) return refuse(log.error);
     const profiles = join(configHome(deps.env), PROFILES_DIR);
-    const adjacentDir = (deps.env.QCR_CONFIG ?? "").trim()
-      ? join(dirname(source), PROFILES_DIR)
-      : "";
+    // Absolute, as every bind source must be (`mountSpec`).
+    const adjacentDir =
+      (deps.env.QCR_CONFIG ?? "").trim() && source !== null
+        ? resolve(dirname(source), PROFILES_DIR)
+        : "";
     const adjacentProfiles =
       adjacentDir !== "" && adjacentDir !== profiles && existsSync(adjacentDir) ? adjacentDir : "";
     const comma = commaProblem([
@@ -821,7 +914,9 @@ export function dockerDetach<R = unknown>(
       ? await deps.memory()
       : { network: "", endpoint: "", notes: ["memory wiring not resolved"] };
     const keys = reviewerKeyFile(memory, join(operatorStateHome(deps.env), SCAN_KEYS_FILE));
-    if (typeof keys === "object") return refuse(keys.failed);
+    // Memory degrades, never refuses: a key that cannot be prepared leaves the
+    // scan without memory writes, and the wiring's notes say why.
+    if (typeof keys === "object") memory.notes = [...(memory.notes ?? []), keys.failed];
     const plan: ScanBoxPlan = {
       name: scanContainerName(install, token),
       image: deps.sandbox.image,
@@ -832,9 +927,10 @@ export function dockerDetach<R = unknown>(
       configMirror: mirrorDir,
       profiles,
       ...(adjacentProfiles ? { adjacentProfiles } : {}),
+      ...(source === null ? { shippedConfig: true as const } : {}),
       install,
       token,
-      ...(keys !== "" ? { keysFile: keys } : {}),
+      ...(typeof keys === "string" && keys !== "" ? { keysFile: keys } : {}),
       memory,
     };
     const started = join(home, STARTED_DIR, `${token}.json`);
@@ -844,9 +940,13 @@ export function dockerDetach<R = unknown>(
     const left = (): number => Math.max(0, timeoutMs - (now() - t0));
     const run = await deps.docker(scanRunArgv(plan, argv), { timeoutMs: Math.max(1, left()) });
     if (!run.ok) {
-      // A run that timed out may still have made its container.
-      await deps.docker(["rm", "-f", plan.name]);
-      return refuse(`the scan container could not start: ${dockerFailureLine(run)}`);
+      // A run that timed out may still have made its container: removed, and
+      // a removal docker did not confirm is said, never assumed.
+      const removed = await removeContainer(deps.docker, plan.name);
+      return refuse(
+        `the scan container could not start: ${dockerFailureLine(run)}` +
+          (removed.ok ? "" : ` — ${removed.left}`),
+      );
     }
     const read = (): StartOutcome<R> | null => {
       let text: string;
@@ -866,7 +966,9 @@ export function dockerDetach<R = unknown>(
     for (;;) {
       const o = read();
       if (o) return o;
-      const st = await deps.docker(["inspect", "--format", "{{.State.Running}}", plan.name]);
+      const st = await deps.docker(["inspect", "--format", "{{.State.Running}}", plan.name], {
+        timeoutMs: Math.max(1, left()),
+      });
       // An inspect that failed for any reason but a missing container says
       // nothing about the driver: keep waiting, bounded by the timeout below.
       const gone = st.ok
@@ -881,12 +983,20 @@ export function dockerDetach<R = unknown>(
         );
       }
       if (left() <= 0) {
-        await deps.docker(["rm", "-f", plan.name]);
-        // It may have answered while it was being removed.
+        // It may have answered while the inspect above ran: an answer on disk
+        // is the outcome, and a driver that gave one is never removed.
+        const answered = read();
+        if (answered) return answered;
+        const removed = await removeContainer(deps.docker, plan.name);
+        // It may have answered while it was being removed. A refusal stands
+        // either way; a start stands only when the removal failed, since the
+        // driver that said it may then still be running.
         const late = read();
-        if (late && !late.ok) return late;
+        if (late && (!late.ok || !removed.ok)) return late;
         return refuse(
-          `the scan driver did not say it started within ${Math.round(timeoutMs / 1000)}s — its container was removed; see ${log.path}`,
+          `the scan driver did not say it started within ${Math.round(timeoutMs / 1000)}s — ` +
+            (removed.ok ? "its container was removed" : removed.left) +
+            `; see ${log.path}`,
         );
       }
       await sleep(Math.min(pollMs, Math.max(1, left())));
@@ -1018,7 +1128,8 @@ export interface DoctorDeps {
    * sandboxed scan, this machine's for a host one): the model the probe
    * asks, and the logins it needs. Asked once the image is known to match. */
   route: () => Promise<DoctorRoute>;
-  /** `pi …` on this machine (sandbox = "host"); default the PATH's. */
+  /** `pi …` on this machine (sandbox = "host"); default the pinned pi
+   * (`hostPiProbe`). */
   hostPi?: (argv: string[], opts: { timeoutMs: number }) => Promise<DockerResult>;
   /** The environment the default host probe's pi runs in: the one the route
    * was resolved over (this process's, with the secrets dir's model env), so
@@ -1028,19 +1139,81 @@ export interface DoctorDeps {
   now?: () => number;
 }
 
-/** The host probe: `bin argv…` (the PATH's pi) in `env` when one is given.
- * The model env reaches the probe's child alone, never this process's own
- * environment. */
-export function hostPiProbe(
-  env?: NodeJS.ProcessEnv,
-  bin = "pi",
-): NonNullable<DoctorDeps["hostPi"]> {
-  return (argv, o) => runCommand(bin, argv, { ...o, ...(env !== undefined ? { env } : {}) });
+/** The host probe's command: the pinned pi's own bin (src/picli.ts
+ * `piCliPath`, the pi a host scan runs) under this node, never a `pi` on the
+ * PATH, which may be another version or, in the release image, none. `bin`
+ * replaces it whole (a test's stand-in). */
+export function hostProbeCommand(
+  bin?: string,
+  cli: () => string = piCliPath,
+): { command: string; prefix: string[] } {
+  return bin !== undefined
+    ? { command: bin, prefix: [] }
+    : { command: process.execPath, prefix: [cli()] };
 }
 
-/** pi's one-shot probe arguments. */
+/** The host probe: the pinned pi (`hostProbeCommand`) with `argv…`, in `env`
+ * when one is given. The model env reaches the probe's child alone, never
+ * this process's own environment. It runs in an empty private directory,
+ * removed after: pi reads its context files, project settings, skills and
+ * prompts from its cwd, and the doctor is typed in the checkout it scans. */
+export function hostPiProbe(
+  env?: NodeJS.ProcessEnv,
+  bin?: string,
+  cli: () => string = piCliPath,
+): NonNullable<DoctorDeps["hostPi"]> {
+  return async (argv, o) => {
+    let cmd: { command: string; prefix: string[] };
+    try {
+      cmd = hostProbeCommand(bin, cli);
+    } catch (err) {
+      return {
+        ok: false,
+        stdout: "",
+        stderr: `the pinned pi cannot be found: ${err instanceof Error ? err.message : String(err)}`,
+        code: null,
+      };
+    }
+    let cwd: string;
+    try {
+      cwd = mkdtempSync(join(tmpdir(), "qcr-scan-probe-"));
+    } catch (err) {
+      return {
+        ok: false,
+        stdout: "",
+        stderr: `the probe's private directory cannot be made: ${err instanceof Error ? err.message : String(err)}`,
+        code: null,
+      };
+    }
+    try {
+      return await runCommand(cmd.command, [...cmd.prefix, ...argv], {
+        ...o,
+        cwd,
+        ...(env !== undefined ? { env } : {}),
+      });
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  };
+}
+
+/** pi's one-shot probe arguments: the one fixed line, and nothing else for
+ * the model to read or act with — no session, extension, tool, context file
+ * (AGENTS.md, CLAUDE.md), skill, prompt template or MCP server. */
 function probeArgv(model: string): string[] {
-  return ["-p", "--no-session", "--no-extensions", "--model", model, PI_PROBE_PROMPT];
+  return [
+    "-p",
+    "--no-session",
+    "--no-extensions",
+    "--no-tools",
+    "--no-context-files",
+    "--no-skills",
+    "--no-prompt-templates",
+    "--no-mcp",
+    "--model",
+    model,
+    PI_PROBE_PROMPT,
+  ];
 }
 
 /** `qcr scan doctor`: is this machine ready to run a scan where `[scan]
@@ -1098,7 +1271,7 @@ export async function scanDoctor(d: DoctorDeps): Promise<DoctorReport> {
               check: "pi",
               ok: false,
               detail: `pi on this machine did not answer on ${on}: ${dockerFailureLine(r)}`,
-              fix: "install pi on the PATH, run `pi` and /login",
+              fix: "qcr login, then qcr model",
             },
       );
     }
@@ -1122,7 +1295,7 @@ export async function scanDoctor(d: DoctorDeps): Promise<DoctorReport> {
     ok: checks.every((c) => c.ok),
     sandbox: d.sandbox.sandbox,
     ...(d.note ? { note: d.note } : {}),
-    reviewed_repo: d.reviewedRepo,
+    reviewed_repo: d.reviewedRepo.trim() === "" ? d.reviewedRepo : hostCheckout(d.reviewedRepo),
     checks,
   };
 }
@@ -1143,15 +1316,23 @@ async function pihomeCheck(
   login: string,
 ): Promise<DoctorCheck> {
   const vol = d.sandbox.pihome_volume;
-  // Asked first: `docker run` would create an empty volume.
-  const exists = await d.docker(["volume", "inspect", vol]);
+  // Asked first: `docker run` would create an empty volume. Only docker's
+  // "no such volume" is a volume that is not there.
+  const exists = await pihomeVolume(d.docker, vol);
   if (!exists.ok)
-    return {
-      check: "pihome",
-      ok: false,
-      detail: `the companion's pi home volume ${vol} does not exist — never logged in`,
-      fix: login,
-    };
+    return exists.missing
+      ? {
+          check: "pihome",
+          ok: false,
+          detail: `the companion's pi home volume ${vol} does not exist — never logged in`,
+          fix: login,
+        }
+      : {
+          check: "pihome",
+          ok: false,
+          detail: exists.error,
+          fix: `make \`docker volume inspect ${vol}\` work here, then run qcr scan doctor again`,
+        };
   if (!imageOk)
     return { check: "pihome", ok: false, detail: "not checked — the image must match first" };
   const read = await readLoginSummary(d.docker, d.sandbox.image, vol);
@@ -1232,12 +1413,17 @@ async function pihomeCheck(
 }
 
 function repoCheck(d: DoctorDeps): DoctorCheck {
-  const repo = d.reviewedRepo.trim();
   const fix = "set [companion] reviewed_repo_dir (or QCR_REVIEWED_REPO) to the checkout to scan";
-  if (repo === "")
-    return { check: "reviewed_repo", ok: false, detail: "no reviewed repo is set", fix };
-  if (!existsSync(repo))
-    return { check: "reviewed_repo", ok: false, detail: `no checkout at ${repo}`, fix };
+  const present = reviewedRepoPresence(d.reviewedRepo);
+  if (!present.ok)
+    return {
+      check: "reviewed_repo",
+      ok: false,
+      detail:
+        present.why === "unset" ? "no reviewed repo is set" : `no checkout at ${present.repo}`,
+      fix,
+    };
+  const repo = present.repo;
   const git = (d.gitDirs ?? hostGitDirs)(repo);
   if (!git.ok)
     return {

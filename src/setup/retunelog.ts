@@ -57,6 +57,15 @@ export type RetunesRead =
 
 /** The log's text (null = no file) → its records, oldest first. A file this
  * version cannot read is reported, never read as "no re-tunes". */
+/** The portrait field of a re-tune whose write landed but whose portrait
+ * refresh has not; recovery recognises exactly this. */
+export const PORTRAIT_PENDING = "portrait refresh pending";
+
+/** The log file's bytes: the one envelope every writer serialises. */
+export function serializeRetunes(retunes: RetuneRecord[]): string {
+  return `${JSON.stringify({ version: RETUNES_VERSION, retunes }, null, 2)}\n`;
+}
+
 export function parseRetunes(text: string | null): RetunesRead {
   if (text === null) return { state: "absent" };
   try {
@@ -69,6 +78,8 @@ export function parseRetunes(text: string | null): RetunesRead {
     ) {
       throw new Error("not a version-1 re-tune log");
     }
+    const str = (v: unknown): boolean => typeof v === "string";
+    const obj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null;
     for (const r of raw.retunes) {
       if (
         typeof r?.id !== "string" ||
@@ -77,6 +88,27 @@ export function parseRetunes(text: string | null): RetunesRead {
         !Array.isArray(r.files)
       ) {
         throw new Error("a re-tune has no id, time, changes or files");
+      }
+      // Every field a reader renders or dereferences (`retuneLine`, the
+      // deploy tab's change lines, retune.ts's portrait recovery).
+      if (
+        !str(r.profile) ||
+        !obj(r.scan) ||
+        !str(r.scan.run) ||
+        !str(r.scan.sha) ||
+        !str(r.scan.mode) ||
+        !obj(r.portrait) ||
+        !r.changes.every(
+          (c: unknown) =>
+            obj(c) &&
+            str(c.input) &&
+            str(c.from) &&
+            str(c.to) &&
+            str(c.why) &&
+            Array.isArray(c.effects),
+        )
+      ) {
+        throw new Error(`re-tune ${r.id} has no profile, scan, portrait or well-formed changes`);
       }
     }
     return { state: "ok", retunes: raw.retunes };

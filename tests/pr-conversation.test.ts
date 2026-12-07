@@ -247,8 +247,12 @@ describe("blocked author's PR conversation", () => {
     post.mockRejectedValueOnce(new Error("temporary"));
     await conversation.sweep();
     answer(100, "different answer");
-    advance();
-    await conversation.sweep();
+    // The failed POST's outcome is unknown: it is posted again only once
+    // GitHub has shown twice, apart, that it is not there.
+    for (let i = 0; i < 4 && post.mock.calls.length < 2; i++) {
+      advance();
+      await conversation.sweep();
+    }
     expect(post.mock.calls[1]![1]).toBe(post.mock.calls[0]![1]);
   });
 
@@ -296,6 +300,27 @@ describe("blocked author's PR conversation", () => {
     await conversation.sweep();
     expect(conversation.context(77)).toContain("pending");
     advance();
+    await conversation.sweep();
+    expect(post).toHaveBeenCalledTimes(2);
+    expect(conversation.context(77)).toContain("answered");
+  });
+
+  // MUTATION: throw the guard's unreadable refusal without its `blockedBy`
+  // again — the answer is retried a minute later, inside GitHub's wait, and
+  // this fails.
+  it("an unreadable PR state behind a rate limit waits out GitHub's requested wait", async () => {
+    await conversation.accept(objection);
+    answer();
+    post.mockResolvedValueOnce({
+      executed: false,
+      blocked: "pr-unreadable",
+      blockedBy: { kind: "rate_limited", status: 429, retryAfterMs: 10 * 60_000, detail: "x" },
+    });
+    await conversation.sweep();
+    advance();
+    await conversation.sweep();
+    expect(post).toHaveBeenCalledTimes(1);
+    advance(9 * 60_000 + 1_000);
     await conversation.sweep();
     expect(post).toHaveBeenCalledTimes(2);
     expect(conversation.context(77)).toContain("answered");
@@ -404,6 +429,154 @@ describe("blocked author's PR conversation", () => {
     store.recordReviewedHead(77, { head_sha: "abc", verdict: "REQUEST_CHANGES", round_no: 5 });
     await conversation.sweep();
     expect(inject).toHaveBeenCalledOnce();
+  });
+
+  // An objection written while an earlier blocking review stood answers
+  // that review, at its head, not the head the mark was later re-stamped at.
+  // MUTATION: insert `mark.head_sha` for every accepted comment in accept() — this fails.
+  it("labels a recovered objection with the head of the blocking review that stood when it was written", async () => {
+    const first = store.startRound(77, "first", ["pass-baseline"], 75, { head_sha: "old1234" });
+    store.finishRound(first, "REQUEST_CHANGES", null);
+    advance(1000);
+    store.recordPrComment({
+      ...objection,
+      source: "issue_comment",
+      created_at: time.toISOString(),
+    });
+    advance(1000);
+    store.recordReviewedHead(77, { head_sha: "new5678", verdict: "REQUEST_CHANGES", round_no: 5 });
+    await conversation.sweep();
+    expect(inject).toHaveBeenCalledOnce();
+    expect(inject.mock.calls[0]?.[1]).toContain("Reviewed head: old1234;");
+    expect(conversation.context(77)).toContain("reviewed head old1234;");
+  });
+
+  // Honest unknown: a round that never recorded its head is not labelled
+  // with the mark's.
+  it("labels the head unknown when the blocking review that stood never recorded one", async () => {
+    const first = store.startRound(77, "first", ["pass-baseline"], 75);
+    store.finishRound(first, "REQUEST_CHANGES", null);
+    advance(1000);
+    store.recordPrComment({
+      ...objection,
+      source: "issue_comment",
+      created_at: time.toISOString(),
+    });
+    advance(1000);
+    store.recordReviewedHead(77, { head_sha: "new5678", verdict: "REQUEST_CHANGES", round_no: 5 });
+    await conversation.sweep();
+    expect(inject.mock.calls[0]?.[1]).toContain("Reviewed head: unknown;");
+    expect(inject.mock.calls[0]?.[1]).not.toContain("new5678;");
+    expect(conversation.context(77)).toContain("reviewed head unknown;");
+  });
+
+  // An objection older than the latest review is not an author reply SINCE
+  // it: recovering it must not unlock a re-review of the reviewed head.
+  // MUTATION: call `noteAuthorReply` for a historical comment in accept() — this fails.
+  it("a recovered objection older than the latest review is not new evidence against it", async () => {
+    const first = store.startRound(77, "first", ["pass-baseline"], 75, { head_sha: "abc" });
+    store.finishRound(first, "REQUEST_CHANGES", null);
+    advance(1000);
+    store.recordPrComment({
+      ...objection,
+      source: "issue_comment",
+      created_at: time.toISOString(),
+    });
+    advance(1000);
+    store.recordReviewedHead(77, { head_sha: "abc", verdict: "REQUEST_CHANGES", round_no: 5 });
+    await conversation.sweep();
+    expect(inject).toHaveBeenCalledOnce();
+    expect(store.reviewedHead(77)?.last_author_reply_at).toBeNull();
+    // The control: a reply written after the latest review is new evidence.
+    advance(1000);
+    expect(
+      await conversation.accept({ ...objection, comment_id: 101, created_at: time.toISOString() }),
+    ).toBe(true);
+    expect(store.reviewedHead(77)?.last_author_reply_at).toBe(time.toISOString());
+  });
+
+  // Requests are never claimed, so they stay recovery candidates on every
+  // sweep: the bounded batch must be counted in replies, not in rows.
+  // MUTATION: put `LIMIT 25` back on the recovery query — this fails.
+  it("a run of review-request commands cannot starve the bounded recovery batch", async () => {
+    advance(1000);
+    for (let i = 0; i < 30; i++)
+      store.recordPrComment({
+        ...objection,
+        comment_id: 200 + i,
+        body: i % 2 ? "@review security" : "@review state-machines",
+        source: "issue_comment",
+        created_at: time.toISOString(),
+      });
+    advance(1000);
+    store.recordPrComment({
+      ...objection,
+      comment_id: 300,
+      source: "issue_comment",
+      created_at: time.toISOString(),
+    });
+    await conversation.sweep();
+    expect(inject).toHaveBeenCalledOnce();
+    expect(inject.mock.calls[0]?.[1]).toContain("comment 300");
+  });
+
+  // A daemon that stops during the POST leaves its outcome unknown, and a
+  // read just after the restart may not show the comment yet: nothing is
+  // posted until GitHub has had time to show it, and then has shown twice,
+  // apart, that it is not there.
+  // MUTATION: drop the uncertain-attempt check before createIssueComment in sweep() — this fails.
+  it("a restart during the POST does not post the answer again on one read that misses it", async () => {
+    await conversation.accept(objection);
+    answer();
+    let landed: string | null = null;
+    post.mockImplementationOnce(async (_pr, body) => {
+      landed = body;
+      return new Promise<GateResult>(() => {}); // the daemon stops mid-POST
+    });
+    void conversation.sweep();
+    await vi.waitFor(() => expect(post).toHaveBeenCalledOnce());
+    expect(landed).not.toBeNull();
+    const restarted = new PrConversation({
+      store,
+      verdictDir: dir,
+      botLogin: "review[bot]",
+      inject,
+      adapter: { createIssueComment: post, listIssueComments: list },
+      now: () => time,
+    });
+    // GitHub's list lags: the comment that landed is not shown yet.
+    advance(10_000);
+    await restarted.sweep();
+    expect(post).toHaveBeenCalledOnce();
+    advance(3 * 60_000);
+    await restarted.sweep();
+    expect(post).toHaveBeenCalledOnce();
+    // It shows up: confirmed from GitHub, never posted twice.
+    list.mockResolvedValue([{ id: 888, user: "review[bot]", body: landed! }]);
+    advance(60_000);
+    await restarted.sweep();
+    expect(post).toHaveBeenCalledOnce();
+    expect(store.isBotComment(888)).toBe(true);
+    expect(restarted.context(77)).toContain("answered");
+  });
+
+  // The control: when GitHub shows twice, apart, that the answer is not
+  // there, it is posted.
+  it("posts again only after two reads apart, past the quiet window, miss the earlier POST", async () => {
+    await conversation.accept(objection);
+    answer();
+    post.mockRejectedValueOnce(
+      new GitHubRequestError("POST", "/repos/o/r/issues/77/comments", 502, "Bad Gateway"),
+    );
+    await conversation.sweep();
+    expect(post).toHaveBeenCalledOnce();
+    for (let i = 0; i < 4; i++) {
+      advance(60_000);
+      await conversation.sweep();
+    }
+    expect(post).toHaveBeenCalledTimes(2);
+    expect(post.mock.calls[1]![1]).toBe(post.mock.calls[0]![1]);
+    expect(conversation.context(77)).toContain("answered");
   });
 
   it("accepts a late valid answer without reissuing work after delivery exhaustion", async () => {

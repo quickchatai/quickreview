@@ -110,14 +110,16 @@ embedding model.
     model call leaves the machine
     ([docs/memory-embeddings.md](../docs/memory-embeddings.md)).
   - `openviking_root_key`, `openviking_reviewer_key` — optional; without the
-    root key the memory engine degrades loudly to `auth_mode=dev` (no
-    per-user confinement) rather than blocking the boot.
+    root key no `ov.conf` is rendered and memory degrades loudly (the
+    sidecar still comes up; auth is never dropped to `auth_mode=dev`).
     `deploy/collect-secrets.sh` can assemble the dir interactively, from a clone;
     the wizard's secrets steps write the same files.
 - **Named volumes** (compose creates them): `qcr-state` (`/opt/qcr/state` —
   SQLite, heartbeat, the dry-run record, the onboarding checklist), `qcr-pihome`
   (`/home/qcr/.pi` — pi's model login + session JSONLs; sticky conversations
-  depend on it surviving a recreate), `qcr-memory` (the memory store) and
+  depend on it surviving a recreate), `qcr-memory` (the memory store),
+  `qcr-memory-report` (the memory engine's boot provisioning report, which the
+  daemon reads at `/opt/qcr/state/openviking/provision.json`) and
   `qcr-ingress` (the tunnel's hostname file), and the daemon's runtime trees
   under the read-only app root, the same set the VM mounts: `qcr-wt`
   (`/opt/qcr/wt`, the PR worktrees), `qcr-archive`, `qcr-commands`,
@@ -167,9 +169,10 @@ docker compose logs -f tunnel-quick                     # the assigned hostname
 
 Credentials never reach a command line. The ngrok authtoken is a file,
 `<secrets dir>/ngrok_authtoken`, and the named tunnel's connector token is the
-`tunnel_token` the secrets wizard already collects; both sidecars mount the
-secrets dir **read-only** and the wrapper passes the value to the client in its
-environment:
+`tunnel_token` the secrets wizard already collects. Each sidecar mounts that
+one file **read-only**, never the rest of the secrets dir (the App key, the
+webhook secret), so the file must exist before its profile starts; the wrapper
+passes the value to the client in its environment:
 
 ```sh
 (umask 077; printf %s '<ngrok authtoken>' > ~/.config/qcr/default/secrets/ngrok_authtoken)

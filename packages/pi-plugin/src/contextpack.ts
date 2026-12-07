@@ -50,11 +50,9 @@ export const CONTEXT_PACK_FILE = "context-pack.md";
  * the token budget into a character cap. */
 export const CHARS_PER_TOKEN = 4;
 
-/** Test files whose full text never rides the pack — beside the shared
- * `isTestFile` (which adds fixtures and conftest), the pack's own spelling,
- * an RSpec-style `spec/` tree included. */
-const TEST_PATH_RE =
-  /(^|\/)(tests?|__tests__|spec)\/|(^|\/)test_[^/]*$|_test\.[a-z]+$|\.(test|spec)\.[a-z]+$/i;
+/** An RSpec-style `spec/` tree — the one test layout the shared `isTestFile`
+ * does not name. */
+const TEST_PATH_RE = /(^|\/)spec\//i;
 /** Lockfiles, minified/binary assets, numbered migrations, and generated or
  * vendored trees. */
 const LOCK_OR_GENERATED_RE =
@@ -155,6 +153,20 @@ export function omittedNote(paths: readonly string[], max: number): string {
  * fixed section headings ride regardless, and the config's smallest budget
  * holds them many times over.
  */
+/** Whether a round gets a context pack: task files on, `pack-first`, and
+ * children that share a cache key. One policy for the daemon's dispatch and
+ * the engine's one-shot prompts. */
+export function contextPackWanted(cfg: {
+  review: { task_files: boolean; context_pack: string };
+  engine: { lens_cache_group: number };
+}): boolean {
+  return (
+    cfg.review.task_files &&
+    cfg.review.context_pack === "pack-first" &&
+    cfg.engine.lens_cache_group > 0
+  );
+}
+
 export function renderContextPack(input: ContextPackInput): ContextPack {
   const cap = Math.max(0, input.maxTokens) * CHARS_PER_TOKEN;
   const out: string[] = [];

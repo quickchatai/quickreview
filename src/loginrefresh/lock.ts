@@ -32,6 +32,11 @@ import {
 } from "node:fs";
 import { dirname } from "node:path";
 
+/** The mode every file in the login volume gets (entrypoint.sh share_login).
+ * Declared here, the leaf: this file also runs on its own under type stripping,
+ * where it can import nothing local. */
+export const LOGIN_FILE_MODE = 0o660;
+
 /** flock's exit status when the lock is held by someone else (-E). */
 export const LOCK_HELD_EXIT = 75;
 
@@ -59,9 +64,9 @@ export interface LoginLock {
 function ensureLockFile(path: string, gid: number | undefined): void {
   mkdirSync(dirname(path), { recursive: true });
   // "a": create, never truncate; an existing file keeps its inode.
-  closeSync(openSync(path, "a", 0o660));
+  closeSync(openSync(path, "a", LOGIN_FILE_MODE));
   try {
-    chmodSync(path, 0o660);
+    chmodSync(path, LOGIN_FILE_MODE);
     if (gid !== undefined) chownSync(path, -1, gid);
   } catch {
     /* not ours to change: the lock does not need it */
@@ -119,16 +124,21 @@ export function acquireLoginLock(
   });
 }
 
-/** What `removeLegacyLockFile` found at the old lock path. */
-export type LegacyLockOutcome = "absent" | "not-a-file" | "removed" | "unremovable";
+/** What `removeLegacyLockFile` found at the old lock path. `undetermined`:
+ * the probe could not tell whether a refresher holds it, so it was left. */
+export type LegacyLockOutcome =
+  "absent" | "not-a-file" | "removed" | "unremovable" | "undetermined";
 
 /**
  * Remove the plain lock FILE an earlier refresher left at `path` (the old
  * `auth.json.lock`, which is pi's proper-lockfile path and breaks every pi CLI
  * while it is a file). Only a regular file is removed: a directory there is
- * pi's own live lock and a symlink is not ours, so both are left alone. Throws
- * `LoginLockHeld` when a refresher of an earlier build still holds a flock on
- * it (the two would otherwise run side by side on different lock files).
+ * pi's own live lock and a symlink is not ours, so both are left alone, and
+ * so is a file the probe could not take the lock on and give back (no flock,
+ * or flock failed): whether an earlier build's refresher holds it is unknown.
+ * Throws `LoginLockHeld` when a refresher of an earlier build still holds a
+ * flock on it (the two would otherwise run side by side on different lock
+ * files).
  */
 export function removeLegacyLockFile(
   path: string,
@@ -147,6 +157,7 @@ export function removeLegacyLockFile(
     { stdio: "ignore" },
   );
   if (probe.status === LOCK_HELD_EXIT) throw new LoginLockHeld(path);
+  if (probe.error || probe.status !== 0) return "undetermined";
   try {
     unlinkSync(path);
     return "removed";

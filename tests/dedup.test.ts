@@ -32,6 +32,25 @@ describe("clusterFindings — any one signal joins two candidates", () => {
     ]);
     expect(r.singletons).toEqual(["C"]);
   });
+  // LEFT lines number the base file and RIGHT lines the head (finding-chain
+  // `sameSite`, the post-check's own side rule): two numbers a few apart on
+  // different sides are not close lines. A candidate that names no side is on
+  // the RIGHT, the default.
+  // MUTATION: drop the side comparison from clusterFindings' close-lines
+  // signal — A and B are grouped across sides and this fails.
+  it("groups close lines only on the same side of the diff", () => {
+    const r = clusterFindings([
+      { id: "A", path: "a.py", line: 10, side: "LEFT", title: "x" },
+      { id: "B", path: "a.py", line: 12, side: "RIGHT", title: "y" },
+      { id: "C", path: "a.py", line: 14, title: "z" },
+      { id: "D", path: "a.py", line: 11, side: "left", title: "w" },
+    ]);
+    expect(r.groups).toEqual([
+      { group: "G1", members: ["A", "D"], signals: ["close-lines"], identifiers: [] },
+      { group: "G2", members: ["B", "C"], signals: ["close-lines"], identifiers: [] },
+    ]);
+    expect(r.singletons).toEqual([]);
+  });
   it("groups across files on a shared identifier, and transitively", () => {
     const r = clusterFindings([
       { id: "A", path: "svc.ts", line: 5, title: "`computeCap` floors instead of rounding" },

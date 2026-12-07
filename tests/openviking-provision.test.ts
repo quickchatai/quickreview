@@ -13,12 +13,13 @@
 //      INCONCLUSIVE and reported, never assumed fine.
 //   3. MEMORY NEVER BLOCKS THE BOOT. Every failure path resolves a report; the
 //      module never throws, and the CLI exits 0 unless asked to be strict.
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   PROVISION_WOKEN_EVENT,
+  provisionReportPath as daemonReportPath,
   provisionWake,
   raiseProvisionWake,
   readProvisionReport,
@@ -567,7 +568,7 @@ describe("the provisioning embedder: a dead one ends the wait, and never blocks 
     // Every report — a failure's and the finished one — goes out through
     // finish(), which folds the notes in.
     expect(mainBody).toMatch(
-      /const finish = \(report\) =>[\s\S]*?errors: \[\.\.\.new Set\(\[\.\.\.\(report\.errors \?\? \[\]\), \.\.\.notes\]\)\]/,
+      /const finish = \(report\) =>[\s\S]*?errors:\s*\[\s*\.\.\.new Set\(\[\s*\.\.\.\(report\.errors \?\? \[\]\),\s*\.\.\.notes,/,
     );
   });
 });
@@ -784,6 +785,12 @@ describe("the provisioning report", () => {
     expect(JSON.stringify(body)).not.toContain("secret-value");
   });
 
+  it("the script writes the report where the daemon's reader looks, for any root", () => {
+    for (const root of ["/opt/qcr", "/tmp/some/root"]) {
+      expect(prov.provisionReportPath(root)).toBe(daemonReportPath(root));
+    }
+  });
+
   it("is written atomically where the DAEMON reads it, and reads back as the same verdict", () => {
     const dir = mkdtempSync(join(tmpdir(), "qcr-provreport-"));
     try {
@@ -839,6 +846,17 @@ describe("the provisioning report", () => {
   it("defaults beside the daemon's state, and --report overrides it", () => {
     expect(prov.parseArgs([]).reportPath).toBe(prov.provisionReportPath(prov.ROOT));
     expect(prov.parseArgs(["--report", "/tmp/x.json"]).reportPath).toBe("/tmp/x.json");
+  });
+
+  it("takes the report path from the sidecar's own env name, the retired spelling still folded", () => {
+    // The sidecar entrypoint exports QCR_OPENVIKING_PROVISION_REPORT; a default path inside the
+    // sidecar's own tree is never the directory the daemon reads, so the env name must be honoured.
+    const sidecar = { QCR_OPENVIKING_PROVISION_REPORT: "/opt/quickreview/report/provision.json" };
+    expect(prov.parseArgs([], sidecar).reportPath).toBe("/opt/quickreview/report/provision.json");
+    expect(prov.parseArgs([], { QCR_OV_PROVISION_REPORT: "/old/p.json" }).reportPath).toBe(
+      "/old/p.json",
+    );
+    expect(prov.parseArgs(["--report", "/f.json"], sidecar).reportPath).toBe("/f.json");
   });
 
   it("main() leaves a report on EVERY exit path — the early ones too", () => {
@@ -928,6 +946,19 @@ describe("the daemon's reading of the report (src/openviking/provisionreport.ts)
       expect(w.kind).toBe("memory_provision_failed");
       expect(w.detail).toContain("had to CREATE reviewer");
       expect(w.message).toContain("never rotated");
+    });
+  });
+
+  // The recreated-user wake sends the operator to a recovery guide; a guide
+  // that is not in the repository leaves them with no way back.
+  // MUTATION: point the message at docs/companion-memory-access.md again — this fails.
+  it("the recovery guide a recreated-user wake names exists", () => {
+    withFile(JSON.stringify({ ok: true, at: "T", created: ["reviewer"], errors: [] }), (path) => {
+      const w = provisionWake(readProvisionReport(path))!;
+      const guides = w.message.match(/docs\/[\w./-]+\.md/g) ?? [];
+      expect(guides).not.toEqual([]);
+      for (const guide of guides)
+        expect(existsSync(resolve(process.cwd(), guide)), guide).toBe(true);
     });
   });
 });

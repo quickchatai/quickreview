@@ -1,8 +1,11 @@
 // The pass vocabulary — every pass the system knows, in plan order, and which
-// of them a whole-repo scan may run. Its own module (no imports) so config
+// of them a whole-repo scan may run. Its own module (its one import is pure
+// data, lensplanning.ts) so config
 // parsing can validate pass-name knobs (`[review] skip_lenses`,
 // `[models.pass_tiers]`, `[scan] deep_lenses`) against it without an import
 // cycle through dispatch.ts, which re-exports it.
+
+import { LENS_PLANNING } from "./lensplanning.js";
 
 /** The security family: the `pass-sec-*` lenses, in plan order. Declared
  * once, here: `ALL_PASSES` places the family by spreading this list, so a
@@ -49,86 +52,15 @@ export const STATE_FAMILY: readonly string[] = [
 
 /** Every pass the system knows: the lenses selectLenses can emit plus the
  * always-appended validator. addable_lenses derives from this set (∪ the
- * configured risk passes, which today are a subset of it). */
-export const ALL_PASSES: readonly string[] = [
-  "pass-baseline",
-  "pass-ui",
-  "pass-contracts",
-  "pass-data-safety",
-  "pass-security",
-  "pass-statelessness",
-  "pass-prod-risk",
-  "pass-delivery",
-  "pass-intent",
-  "pass-placement",
-  "pass-simplicity",
-  "pass-backcompat",
-  // No PATH predicate, deliberately. `selectLenses` never emits
-  // pass-concurrency — a read-modify-write race has no filename (the corpus
-  // findings span unrelated modules), so no path predicate finds the set. It
-  // reaches a round through the add protocol, when the session names the
-  // read-then-write it suspects — or as a content-triggered sub-lens, when the diff touches synchronisation or the
-  // PR text says race/lock/thread-safe (heuristics.ts SUBLENS_TRIGGERS; it
-  // sits here, ahead of the other sub-lenses, in registry order).
-  "pass-concurrency",
-  // Addable-only for the same reason and one more. No path predicate
-  // finds "code whose intent is written down nowhere", and the deciding fact —
-  // whether the answer is in the repo at all — is only visible after the diff
-  // has been read, which is exactly when the session runs the add protocol.
-  // (pass-intent's substance bar is the precedent for what daemon-side
-  // selection must be: cheap AND honest. The one body-shaped signal here — "the
-  // PR text never says why" — is true of most PRs, so planning on it would
-  // dispatch the lens nearly always: the pure-spend case that bar exists to
-  // prevent, on a lens whose failure mode is volume.)
-  "pass-ask-human",
-  // Content-triggered sub-lenses (heuristics.ts SUBLENS_TRIGGERS — this list
-  // is held equal to SUBLENS_PASSES by tests/review-levers.test.ts): planned
-  // when their trigger fires, addable otherwise — the max-effort benchmark
-  // runs added a lens on 6 of 10 PRs, and the added lens found defects no
-  // planned one did.
-  "pass-widened",
-  "pass-roundtrip",
-  "pass-deferred",
-  "pass-bounds",
-  "pass-claims",
-  "pass-rollout",
-  // Base versus head on every modifying change —
-  // planned as one row per group of modifying files when `[review]
-  // behaviour_delta` is on; addable otherwise.
-  "pass-behaviour-delta",
-  // The per-file sweep: planned as one row per file group when `[review]
-  // sweep` is on; otherwise addable, so a session can sweep a file it
-  // suspects.
-  "pass-sweep",
-  // The tests lens — planned on every PR that changes code when
-  // `[review] tests_lens` is on; addable otherwise.
-  "pass-tests",
-  // The code-quality lenses — planned when `[review] quality_lenses` is on and
-  // the change adds enough code; addable otherwise.
-  "pass-maintainability",
-  "pass-duplication",
-  "pass-abstraction",
-  "pass-consistency",
-  // The style lens — planned only when the repo has a written style guide
-  // (packages/pi-plugin/src/styleguide.ts) or the profile points it at one; addable
-  // otherwise, but it judges only against a guide, so without one it answers
-  // NONE.
-  "pass-style",
-  // Lint and format conformance — planned only
-  // when a CI job runs a linter whose rules cover a changed file
-  // (packages/pi-plugin/src/lintconfig.ts); addable otherwise.
-  "pass-lint-conformance",
-  // The security family (SECURITY_FAMILY above): single-concern security
-  // lenses, planned on their own triggers (securitytriggers.ts), never in
-  // SUBLENS_TRIGGERS, and always at the risk tier. pass-security and
-  // pass-bounds stay where they are and are not members.
-  ...SECURITY_FAMILY,
-  // The state-machine family (STATE_FAMILY above): single-concern lenses
-  // over implicit state machines, planned on their own triggers
-  // (statetriggers.ts), never in SUBLENS_TRIGGERS; addable otherwise.
-  ...STATE_FAMILY,
-  "pass-validate",
-];
+ * configured risk passes, which today are a subset of it). The lenses are the
+ * keys of `LENS_PLANNING` (lensplanning.ts), in its declaration order, which
+ * is the plan order — the one table that names every lens, so a lens is added
+ * or renamed there and nowhere else. Its comments say why a lens is planned
+ * or addable-only. The security and state-machine families
+ * (`SECURITY_FAMILY`, `STATE_FAMILY` above) are held equal to their `pass-sec-*`
+ * and `pass-sm-*` names in it by tests/security-family.test.ts and
+ * tests/state-family.test.ts. */
+export const ALL_PASSES: readonly string[] = Object.keys(LENS_PLANNING);
 
 /** Named lens families — what a profile's `only`, an addendum scope or a
  * request names in place of a list of lenses that would go stale. */

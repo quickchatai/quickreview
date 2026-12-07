@@ -5,13 +5,16 @@
 // 10s budget, then interpret asynchronously. GitHub never retries a failed
 // delivery — the reconcile poll (reconcile.ts) is the correctness backbone;
 // this path is only the fast one.
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { DEFAULT_WEBHOOK_PATH } from "./webhookpath.js";
+import { verifySignature } from "./webhooksignature.js";
+export { signBody, verifySignature } from "./webhooksignature.js";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { captureFromEvent, recordCapturedComment } from "./capture.js";
 import { reviewTeamSlug, type Config } from "./config.js";
 import { botAccountLogin } from "@quickchatai/pi-quickreview/src/identity.js";
-import { interpretReviewEvent, isFeedbackBody, ledgerFeedbackSignal } from "./feedback.js";
-import { applyEvent as applyEventFor, mergedOverBlock } from "./statemachine.js";
+import { interpretReviewEvent, isBotUser, isFeedbackBody } from "./feedback.js";
+import { applyEvent as applyEventFor } from "./statemachine.js";
+import { applyPrClosure, refreshPrHead } from "./prsync.js";
 import { WORKER_FAILURES_DRAIN_REASON, type StateStore, type StatusSnapshot } from "./state.js";
 import { blockedPrAuthor } from "./pr-conversation.js";
 import {
@@ -26,25 +29,6 @@ import {
 } from "./securityrequest.js";
 import { STATE_REQUEST, STATE_REQUEST_KIND } from "./staterequest.js";
 
-// ---- signature -----------------------------------------------------------
-
-/** Constant-time `sha256=<hex>` check over the raw bytes. False on a missing
- * header, a wrong prefix, or a length mismatch (timingSafeEqual throws on
- * unequal lengths — we must not let that leak as a 500). */
-export function verifySignature(raw: Buffer, header: string | undefined, secret: string): boolean {
-  // An empty secret signs nothing: anyone can compute that HMAC.
-  if (secret === "") return false;
-  if (!header || !header.startsWith("sha256=")) return false;
-  const expected = Buffer.from(signBody(raw, secret), "utf8");
-  const given = Buffer.from(header, "utf8");
-  if (given.length !== expected.length) return false;
-  return timingSafeEqual(given, expected);
-}
-
-export function signBody(raw: Buffer | string, secret: string): string {
-  return `sha256=${createHmac("sha256", secret).update(raw).digest("hex")}`;
-}
-
 // ---- interpretation ------------------------------------------------------
 
 export interface EventPrMeta {
@@ -57,7 +41,14 @@ export interface EventPrMeta {
 export type Interpretation =
   | { kind: "trigger"; pr: number; source: "label" | "team_request"; meta: EventPrMeta }
   | { kind: "synchronize"; pr: number; meta: EventPrMeta }
-  | { kind: "closed"; pr: number; merged: boolean; meta: EventPrMeta }
+  | {
+      kind: "closed";
+      pr: number;
+      merged: boolean;
+      /** GitHub's `merged_at`, when the payload carries one. */
+      merged_at?: string;
+      meta: EventPrMeta;
+    }
   | {
       kind: "author_reply";
       pr: number;
@@ -83,6 +74,9 @@ export type Interpretation =
       pr: number;
       comment_id: number;
       scope: "review_comment" | "issue_comment";
+      /** The comment an inline reply of the bot's answered (the thread's
+       * root); absent for a root and for a top-level comment. */
+      in_reply_to?: number;
     }
   /** The [feedback] tuning loop — meta-signal about the review itself,
    * deliberately diverted before author_reply so it never reaches
@@ -125,6 +119,10 @@ export type Interpretation =
        * state-machine request (src/staterequest.ts) rides the same
        * interpretation, with its own label and command. */
       review?: "state-machines";
+      /** The payload itself says the PR is open now. A request on a PR this
+       * store still holds closed (a reopen the poll has not observed) is then
+       * heard as a reopen, not dropped with the delivery. */
+      open?: true;
     }
   /** The `[security] label` came off the PR: a request standing on the label
    * alone is withdrawn, so putting it back asks again (src/securityrequest.ts
@@ -175,10 +173,6 @@ function prMeta(pr: any): EventPrMeta {
   };
 }
 
-function isBotUser(user: any, botLogin: string): boolean {
-  return user?.type === "Bot" || user?.login === botLogin;
-}
-
 /** A deleted comment on either comment route: a human deleting one of the
  * bot's comments is the bluntest noise verdict (the bot never deletes its own —
  * it has no deletion path at all); another bot tidying up is mechanics. */
@@ -204,8 +198,18 @@ function nonHumanComment(
   scope: "review_comment" | "issue_comment",
   botLogin: string,
 ): Interpretation | null {
-  if (comment.user?.login === botLogin)
-    return { kind: "bot_comment", pr, comment_id: comment.id, scope };
+  if (comment.user?.login === botLogin) {
+    const root = comment.in_reply_to_id;
+    return {
+      kind: "bot_comment",
+      pr,
+      comment_id: comment.id,
+      scope,
+      ...(scope === "review_comment" && Number.isSafeInteger(root) && root > 0
+        ? { in_reply_to: root as number }
+        : {}),
+    };
+  }
   if (comment.user?.type === "Bot") return { kind: "ignored", reason: "other-bot comment", pr };
   if (payload?.sender?.login === botLogin)
     return { kind: "ignored", reason: "sender is the bot", pr };
@@ -256,6 +260,12 @@ function interpretPullRequest(
   if (isBotUser(pr.user, deps.botLogin))
     return { kind: "ignored", reason: "bot-authored PR", pr: meta.number };
 
+  // A request on a PR the payload itself says is closed asks for no review: for
+  // a PR not tracked here nothing would hold it back (the lifecycle's closed
+  // state exists only on a tracked row), so it would be queued as new work.
+  if ((action === "labeled" || action === "review_requested") && pr.state === "closed")
+    return { kind: "ignored", reason: "review request on a closed PR", pr: meta.number };
+
   switch (action) {
     case "labeled": {
       const name = payload?.label?.name;
@@ -271,6 +281,7 @@ function interpretPullRequest(
           by: payload?.sender?.login ?? "",
           source: "label",
           meta,
+          ...(pr.state === "open" ? { open: true as const } : {}),
         };
       }
       if (deps.stateLabel && name === deps.stateLabel)
@@ -281,6 +292,7 @@ function interpretPullRequest(
           by: payload?.sender?.login ?? "",
           source: "label",
           meta,
+          ...(pr.state === "open" ? { open: true as const } : {}),
         };
       return { kind: "ignored", reason: `non-trigger label: ${name}`, pr: meta.number };
     }
@@ -295,7 +307,13 @@ function interpretPullRequest(
     case "synchronize":
       return { kind: "synchronize", pr: meta.number, meta };
     case "closed":
-      return { kind: "closed", pr: meta.number, merged: Boolean(pr.merged), meta };
+      return {
+        kind: "closed",
+        pr: meta.number,
+        merged: Boolean(pr.merged),
+        ...(typeof pr.merged_at === "string" ? { merged_at: pr.merged_at } : {}),
+        meta,
+      };
     // A human removing the trigger is "take the bot off this PR" —
     // a behavioral feedback signal. The daemon consumes triggers itself
     // (label removal / team-request deletion through the gate), so a bot
@@ -475,6 +493,7 @@ function interpretIssueComment(
       by: comment.user?.login ?? "",
       source: "comment",
       comment_id: comment.id,
+      ...(issue.state === "open" ? { open: true as const } : {}),
     };
   }
 
@@ -498,6 +517,7 @@ function interpretIssueComment(
       by: comment.user?.login ?? "",
       source: "comment",
       comment_id: comment.id,
+      ...(issue.state === "open" ? { open: true as const } : {}),
     };
   }
 
@@ -704,12 +724,18 @@ function foreignRepository(deps: WebhookDeps, payload: any): boolean {
   return typeof repo === "string" && repo.toLowerCase() !== deps.cfg.github.repo.toLowerCase();
 }
 
+/** The bot login every webhook decision reads — routing, capture and the
+ * inline-root check — from one place. */
+function webhookBotLogin(deps: WebhookDeps): string {
+  return deps.cfg.github.bot_login;
+}
+
 /** What the interpreter reads off the daemon's config and store. */
 function interpretDepsOf(deps: WebhookDeps): InterpretDeps {
   const security = deps.cfg.security ?? SECURITY_DEFAULTS;
   const stateMachines = deps.cfg.state_machines ?? STATE_MACHINES_DEFAULTS;
   return {
-    botLogin: deps.cfg.github.bot_login,
+    botLogin: webhookBotLogin(deps),
     triggerLabel: deps.cfg.github.trigger_label,
     reviewTeam: deps.cfg.github.review_team,
     botCommentPr: (id) => deps.store.botCommentPr(id, "review_comment"),
@@ -795,13 +821,23 @@ export function resumeWebhookDeliveries(
             root > 0
           ) {
             const known = deps.store.botCommentPr(root, "review_comment");
+            // A reply on a PR this store holds closed is ignored whoever wrote
+            // the root (`author_reply`, below), so a root that is missing is
+            // not worth another read: the delivery is done, not retried.
+            if (known === undefined && deps.store.getPr(pr)?.state === "closed") {
+              deps.store.logEvent("author_reply_ignored_closed", pr, {
+                comment_id: payload?.comment?.id ?? null,
+              });
+              deps.store.completeWebhookDelivery(row.guid);
+              continue;
+            }
             if (known === undefined) {
               if (!deps.listReviewCommentsFull) throw new Error("inline root read unavailable");
               const comments = await deps.listReviewCommentsFull(pr);
               if (stopping() || deps.store.drainState().draining) return;
               const found = comments.find((comment) => comment.id === root);
               if (!found) throw new Error("inline root evidence missing");
-              if (found.user.toLowerCase() !== deps.cfg.github.bot_login.toLowerCase()) {
+              if (found.user.toLowerCase() !== webhookBotLogin(deps).toLowerCase()) {
                 deps.store.completeWebhookDelivery(row.guid);
                 continue;
               }
@@ -856,7 +892,7 @@ function captureComment(
   payload: any,
 ): void {
   const outcome = captureFromEvent(event, action, payload, {
-    botLogin: deps.cfg.github.bot_login,
+    botLogin: webhookBotLogin(deps),
     isTrackedPr: (pr) => deps.store.getPr(pr) !== undefined,
   });
   if (!("captured" in outcome)) return;
@@ -870,8 +906,10 @@ function interpretationPr(i: Interpretation): number | null {
   return i.pr;
 }
 
-/** The route the receiver listens on, and the one the webhook healer reads back, unless configured. */
-export const DEFAULT_WEBHOOK_PATH = "/webhook";
+/** Ledgered after a request's acknowledgement went out, keyed by delivery guid. */
+const SECURITY_ACK_EVENT = "security_ack_posted";
+
+export { DEFAULT_WEBHOOK_PATH };
 
 export function createWebhookServer(deps: WebhookDeps): Server {
   const path = deps.path ?? DEFAULT_WEBHOOK_PATH;
@@ -894,6 +932,13 @@ export function createWebhookServer(deps: WebhookDeps): Server {
       }
       if (req.method !== "POST" || (req.url ?? "").split("?")[0] !== path) {
         res.writeHead(404).end();
+        return;
+      }
+      // The polling shape takes no webhooks: refuse before buffering a body
+      // that handleDelivery would refuse unread.
+      if (deps.secret === "") {
+        res.writeHead(404, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: false, reason: "webhooks-disabled" }));
         return;
       }
       let raw: Buffer;
@@ -942,6 +987,13 @@ export async function applyInterpretation(
     cfg: Config;
     store: StateStore;
     deliveryGuid?: string;
+    /** Whether a [feedback] signal ledgered here is owed a memory entry:
+     * memory configured on, even in a boot that cannot open it (its rows wait
+     * `pending` for a later clean boot). Default `cfg.openviking.enabled`. */
+    feedbackMemoryOwed?: boolean;
+    /** Why memory is off when it is not owed and not the operator's off (a
+     * host with no Docker): a skipped row's note. */
+    feedbackMemoryOffNote?: string;
     onPrTouched?: (pr: number) => void | Promise<void>;
     onAuthorReply?: (i: Extract<Interpretation, { kind: "author_reply" }>) => void | Promise<void>;
     onAuthorPrComment?: (
@@ -960,22 +1012,18 @@ export async function applyInterpretation(
     onBaseAdvanced?: (
       i: Extract<Interpretation, { kind: "base_advanced" }>,
     ) => void | Promise<void>;
-    /** The [feedback] tuning loop — explicit comments and
-     * behavioral signals, incl. the merged-over-block signal derived in the
-     * `closed` case below. Never touches lifecycle. */
+    /** The [feedback] tuning loop — explicit comments and behavioral
+     * signals. Never touches lifecycle. The merged-over-block signal is not
+     * among them: the `closed` case below ledgers it inside the close's own
+     * transaction, the one record of it (see there). */
     onFeedbackSignal?: (
-      e:
-        | Extract<
-            Interpretation,
-            {
-              kind:
-                | "feedback_comment"
-                | "review_set_aside"
-                | "bot_comment_deleted"
-                | "trigger_withdrawn";
-            }
-          >
-        | { kind: "merged_over_block"; pr: number },
+      e: Extract<
+        Interpretation,
+        {
+          kind:
+            "feedback_comment" | "review_set_aside" | "bot_comment_deleted" | "trigger_withdrawn";
+        }
+      >,
     ) => void | Promise<void>;
   },
   i: Interpretation,
@@ -988,6 +1036,9 @@ export async function applyInterpretation(
   switch (i.kind) {
     case "trigger":
       local(() => {
+        // A closed PR's row is the close's authoritative snapshot; a trigger
+        // delayed past the close must not overwrite its head and title.
+        if (store.getPr(i.pr)?.state === "closed") return;
         applyEventFor(
           store,
           i.pr,
@@ -1004,13 +1055,10 @@ export async function applyInterpretation(
       if (!store.getPr(i.pr)) return;
       // The refreshed head and its author-response fact commit together.
       local(() => {
-        const before = store.getPr(i.pr);
         // A closed PR's row is the close's authoritative snapshot; a push that was
         // still in flight when it closed is history, not the head.
-        if (before?.state === "closed") return;
-        const result = applyEventFor(store, i.pr, { type: "synchronize" }, i.meta, opts);
-        if (!result.skipped && before && i.meta.head_sha && before.head_sha !== i.meta.head_sha)
-          store.logEvent("head_push", i.pr, { head_sha: i.meta.head_sha, source: "webhook" });
+        if (store.getPr(i.pr)?.state === "closed") return;
+        refreshPrHead(store, i.pr, { type: "synchronize" }, i.meta, opts, "webhook");
       });
       // Still not a review trigger. It is the post-approval delta recheck's
       // core trigger, which the daemon decides on separately.
@@ -1020,31 +1068,29 @@ export async function applyInterpretation(
       // A close already observed by reconcile still owes idempotent cleanup,
       // but cannot publish another lifecycle fact or erase its prior evidence.
       if (!store.getPr(i.pr)) return;
-      const overBlock = local(() => {
-        const priorState = store.getPr(i.pr)?.state;
-        if (priorState === "closed") {
-          // Legacy interrupted closes can still owe local cleanup. Preserve
-          // authoritative metadata while replaying that idempotent work.
-          applyEventFor(store, i.pr, { type: "closed" }, {}, opts);
-          return false;
-        }
-        const result = applyEventFor(store, i.pr, { type: "closed" }, i.meta, opts);
-        if (result.skipped) return false;
-        store.logEvent("pr_closed", i.pr, { merged: i.merged, source: "webhook" });
-        store.clearReviewRequests(i.pr, "pr-closed");
-        const over = mergedOverBlock(i.merged, priorState);
-        if (over)
-          ledgerFeedbackSignal(
-            store,
-            { kind: "merged_over_block", pr: i.pr },
-            {
-              timezone: cfg.ops.timezone,
-              memoryEnabled: cfg.openviking.enabled,
-            },
-          );
-        return over;
-      });
-      if (overBlock) await deps.onFeedbackSignal?.({ kind: "merged_over_block", pr: i.pr });
+      // A merge over the bot's standing REQUEST_CHANGES is ledgered here, in
+      // the close's own transaction, under the day the close was applied —
+      // its one record (the backfill pump writes its memory entry). Nothing
+      // after the transaction ledgers it again: a retried delivery replays
+      // this transaction's cached answer, possibly on a later ops day, and a
+      // second ledger call then would key the same signal under that day.
+      local(() =>
+        applyPrClosure(
+          store,
+          i.pr,
+          { meta: i.meta, merged: i.merged, mergedAt: i.merged_at, clearRequests: true },
+          opts,
+          "webhook",
+          {
+            timezone: cfg.ops.timezone,
+            memoryEnabled: deps.feedbackMemoryOwed ?? cfg.openviking.enabled,
+            ...(deps.feedbackMemoryOffNote !== undefined
+              ? { memoryOffNote: deps.feedbackMemoryOffNote }
+              : {}),
+          },
+          true,
+        ),
+      );
       await deps.onClosed?.(i.pr);
       return;
     }
@@ -1066,7 +1112,7 @@ export async function applyInterpretation(
       return;
     }
     case "bot_comment":
-      local(() => store.registerBotComment(i.comment_id, i.pr, i.scope));
+      local(() => store.registerBotComment(i.comment_id, i.pr, i.scope, null, i.in_reply_to));
       return;
     case "security_requested": {
       // An explicit maintainer request is new evidence: a PR reviewed at
@@ -1074,8 +1120,16 @@ export async function applyInterpretation(
       // (src/securityrequest.ts). A request that already stands changes
       // nothing and is not acknowledged twice — except a comment taking over
       // a label request, which now stands on its word and is acknowledged.
-      const outcome = local(() =>
-        applySecurityRequest(
+      const outcome = local(() => {
+        // The delivery says the PR is open and the row says closed: the reopen
+        // reached us through this request before the poll saw it. GitHub wins,
+        // as the poll's own correction would; otherwise the request is dropped
+        // as "closed" and its delivery completes with the command unheard.
+        if (i.open && store.getPr(i.pr)?.state === "closed") {
+          store.logEvent("pr_reopened_by_request", i.pr, { by: i.by, source: i.source });
+          applyEventFor(store, i.pr, { type: "reopened" }, i.meta ?? {}, opts);
+        }
+        return applySecurityRequest(
           store,
           {
             pr: i.pr,
@@ -1085,13 +1139,23 @@ export async function applyInterpretation(
           },
           { botLogin: opts.botLogin, ...(i.meta ? { meta: i.meta } : {}) },
           i.review === "state-machines" ? STATE_REQUEST_KIND : SECURITY_REQUEST_KIND,
-        ),
-      );
+        );
+      });
+      // A replayed delivery re-reads the cached outcome, so the acknowledgement
+      // is keyed by the delivery: one that already went out is not posted again.
+      const ackOnce = async (): Promise<void> => {
+        if (!deps.onSecurityAck) return;
+        const guid = deps.deliveryGuid;
+        if (guid && store.prEvents(i.pr, [SECURITY_ACK_EVENT]).some((e) => e.payload.guid === guid))
+          return;
+        await deps.onSecurityAck(i);
+        if (guid) store.logEvent(SECURITY_ACK_EVENT, i.pr, { guid });
+      };
       if (!outcome.fresh) {
-        if (outcome.reason === "upgraded" && i.source === "comment") await deps.onSecurityAck?.(i);
+        if (outcome.reason === "upgraded" && i.source === "comment") await ackOnce();
         return;
       }
-      if (i.source === "comment") await deps.onSecurityAck?.(i);
+      if (i.source === "comment") await ackOnce();
       if (outcome.served) await deps.onPrTouched?.(i.pr);
       return;
     }

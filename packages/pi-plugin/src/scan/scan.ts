@@ -29,7 +29,9 @@
 // and contributes the files it has there, and exclusions, the ledger and a
 // delta apply within it. A path is one relative folder inside the repo,
 // never absolute and never above the root (`scanPath`).
+import type { Side } from "../anchors.js";
 import { planKey } from "../plankey.js";
+import { SEVERITIES } from "../severityrank.js";
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
 import { fenceAsData } from "../datafence.js";
@@ -589,7 +591,14 @@ export function scanCasePrompt(
 
 /** The parts of a threat model a scan case may quote. */
 export type ThreatModelPart =
-  "entryPoints" | "controls" | "sinks" | "personas" | "crownJewels" | "network";
+  | "entryPoints"
+  | "controls"
+  | "sinks"
+  | "personas"
+  | "crownJewels"
+  | "network"
+  | "dataIsolation"
+  | "tokenLifetimes";
 
 const PART_TITLE: Readonly<Record<ThreatModelPart, string>> = {
   entryPoints: "Entry points",
@@ -598,6 +607,8 @@ const PART_TITLE: Readonly<Record<ThreatModelPart, string>> = {
   personas: "Personas",
   crownJewels: "Crown jewels",
   network: "Network controls",
+  dataIsolation: "Data isolation",
+  tokenLifetimes: "Token lifetimes",
 };
 
 /** Where a scan's threat model came from, as a case names it. A scan reads
@@ -801,11 +812,15 @@ export function sameReadingLens(a: string, b: string): boolean {
 }
 
 /** One candidate as a validator reads it, in the findings grammar — the
- * scan's skeptic and the replay's validator alike. */
-export function candidateItem(f: ScanCandidate): string {
+ * scan's skeptic and the replay's validator alike. A PR finding with no line
+ * (about its whole file) is written with no `line:`, as its lens wrote it. */
+export function candidateItem(f: PrFinding): string {
   return [
     `- path: ${f.path}`,
-    `  line: ${f.start === f.end ? f.end : `${f.start}-${f.end}`}`,
+    ...(f.start !== null && f.end !== null
+      ? [`  line: ${f.start === f.end ? f.end : `${f.start}-${f.end}`}`]
+      : []),
+    ...(f.side ? [`  side: ${f.side}`] : []),
     `  kind: ${f.kind}`,
     // The severity the LENS wrote, not the capped one: the validator audits
     // reachability, and a corrected `routine` must be able to restore it —
@@ -856,23 +871,42 @@ export function scanValidatorPrompt(
 
 // ---- reading the answer ----------------------------------------------------------
 
-export const SEVERITIES = ["P0", "P1", "P2", "P3", "nit"] as const;
+export { SEVERITIES };
 export type ScanSeverity = (typeof SEVERITIES)[number];
 
-/** A finding's place: its file, its line range and its kind. */
-interface Placed {
+/** A finding's lines: a range, or none (a PR finding about its whole file). */
+interface Lines {
+  start: number | null;
+  end: number | null;
+}
+
+/** A finding's place: its file, its line range, its kind, and — for a PR
+ * finding that names it — its diff side. */
+interface Placed extends Lines {
   path: string;
-  start: number;
-  end: number;
   kind: string;
+  side?: Side;
+}
+
+/**
+ * Do two findings' lines meet? Two ranges that overlap, or come within
+ * `slack` lines of each other; a finding with no line meets only another with
+ * none — a finding about a whole file is not one about any line of it.
+ */
+export function linesMeet(a: Lines, b: Lines, slack = 0): boolean {
+  if (a.start === null || a.end === null || b.start === null || b.end === null)
+    return (a.start === null || a.end === null) === (b.start === null || b.end === null);
+  return a.start <= b.end + slack && b.start <= a.end + slack;
 }
 
 /**
  * The candidate a validator's survivor stands for: one not yet `used`, on the
- * same file with overlapping lines — the same kind first. One survivor stands
- * for at most one candidate, so a duplicate on the same lines or a neighbour
- * of another kind is never silently claimed by a survivor that did not mean
- * it. The scan and the replay attribute survivors through this one rule.
+ * same file with lines that meet (`linesMeet`) and, when the survivor names
+ * its diff side, on that side (a candidate naming none is on RIGHT, the PR
+ * grammar's default) — the same kind first. One survivor stands for at most
+ * one candidate, so a duplicate on the same lines or a neighbour of another
+ * kind is never silently claimed by a survivor that did not mean it. The scan
+ * and the replay attribute survivors through this one rule.
  */
 export function survivorSource<T extends Placed>(
   survivor: Placed,
@@ -883,8 +917,8 @@ export function survivorSource<T extends Placed>(
     (c) =>
       !used.has(c) &&
       c.path === survivor.path &&
-      c.start <= survivor.end &&
-      survivor.start <= c.end,
+      linesMeet(c, survivor) &&
+      (survivor.side === undefined || (c.side ?? "RIGHT") === survivor.side),
   );
   return open.find((c) => c.kind === survivor.kind) ?? open[0];
 }
@@ -909,6 +943,20 @@ export interface ScanCandidate {
   evidence: string | null;
   fix: string | null;
   detail: string | null;
+}
+
+/**
+ * A finding in the PR findings grammar (prompts/pass-common.md), as the PR
+ * replay reads its lenses and validator: a scan candidate whose `line:` may
+ * be omitted — the grammar's "omit if unanchorable", a finding about its
+ * whole file, with `start` and `end` null — and whose `side:` names the diff
+ * side its line is on: LEFT, a line of the base (a removed line), or RIGHT, a
+ * line of the head. Absent when it wrote none: RIGHT, the grammar's default.
+ */
+export interface PrFinding extends Omit<ScanCandidate, "start" | "end"> {
+  start: number | null;
+  end: number | null;
+  side?: Side;
 }
 
 export interface ScanSuggestion {
@@ -1068,6 +1116,9 @@ function reachabilityOf(v: string | undefined): Reachability | null {
   return (REACHABILITY_VALUES as readonly string[]).includes(r) ? (r as Reachability) : null;
 }
 
+/** The kind a finding that names none is read with: no class at all. */
+export const UNCLASSIFIED_KIND = "unclassified";
+
 /** One lowercase word naming the class — the identity half of a kind. */
 export function normalizeKind(v: string | undefined): string {
   const k = (v ?? "")
@@ -1076,7 +1127,7 @@ export function normalizeKind(v: string | undefined): string {
     .trim()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "");
-  return k === "" ? "unclassified" : k.slice(0, 40);
+  return k === "" ? UNCLASSIFIED_KIND : k.slice(0, 40);
 }
 
 /** The findings of one block of text (the part before SUGGEST / DOUBTED /
@@ -1089,19 +1140,41 @@ function readFindings(
   return { candidates: read.map((r) => r.candidate), dropped };
 }
 
-/** `readFindings`, each candidate beside the raw fields it was read from. */
+/** `readFindings`, each candidate beside the raw fields it was read from.
+ * A scan finding must have lines: an item without is dropped. */
 function readFindingItems(
   text: string,
   root: string | null,
 ): { read: Array<{ candidate: ScanCandidate; fields: Map<string, string> }>; dropped: number } {
+  const items = readPrFindingItems(text, root);
   const read: Array<{ candidate: ScanCandidate; fields: Map<string, string> }> = [];
+  let dropped = items.dropped;
+  for (const { finding, fields } of items.read) {
+    const { start, end } = finding;
+    if (start === null || end === null) {
+      dropped++;
+      continue;
+    }
+    read.push({ candidate: { ...finding, start, end }, fields });
+  }
+  return { read, dropped };
+}
+
+/** Each item of a findings block read as a PR finding (its lines null when it
+ * wrote none that read as lines), beside the raw fields it was read from.
+ * An item without a path or a claim is dropped. */
+function readPrFindingItems(
+  text: string,
+  root: string | null,
+): { read: Array<{ finding: PrFinding; fields: Map<string, string> }>; dropped: number } {
+  const read: Array<{ finding: PrFinding; fields: Map<string, string> }> = [];
   let dropped = 0;
   for (const f of parseItems(text)) {
     const path = cleanPath(f.get("path") ?? f.get("file") ?? "", root);
     const claim = (f.get("claim") ?? "").trim();
     const range =
       lineRange(f.get("line")) ?? lineRange(/:(\d+(?:-\d+)?)`?$/.exec(f.get("path") ?? "")?.[1]);
-    if (path === "" || claim === "" || range === null) {
+    if (path === "" || claim === "") {
       dropped++;
       continue;
     }
@@ -1113,9 +1186,10 @@ function readFindingItems(
     const said = severityOf(f.get("severity"));
     const reachability = reachabilityOf(f.get("reachability"));
     const severity = reachabilityCappedSeverity(said, reachability);
-    const candidate: ScanCandidate = {
+    const finding: PrFinding = {
       path,
-      ...range,
+      start: range?.start ?? null,
+      end: range?.end ?? null,
       kind: normalizeKind(f.get("kind")),
       severity,
       confidence: (f.get("confidence") ?? "").trim() !== "" && Number.isFinite(conf) ? conf : null,
@@ -1128,7 +1202,7 @@ function readFindingItems(
       fix: opt("fix") ?? opt("request"),
       detail: opt("detail"),
     };
-    read.push({ candidate, fields: f });
+    read.push({ finding, fields: f });
   }
   return { read, dropped };
 }
@@ -1193,6 +1267,29 @@ export function parseScanAnswer(
     }
   }
   return { candidates, dropped, suggestions, suggestions_dropped: suggestionsDropped, none };
+}
+
+/**
+ * Read the findings block of an answer in the PR findings grammar (a PR
+ * replay's lens or validator): its findings, each with the `side:` it wrote
+ * and a finding with no `line:` kept as one about its whole file; items
+ * without a path or a claim dropped; and whether it said NONE. The trailing
+ * SUGGEST / DOUBTED / KILLED blocks are not findings. `root` strips an
+ * absolute tree prefix a lens wrote by mistake.
+ */
+export function parsePrFindings(
+  text: string,
+  opts: { root?: string | null } = {},
+): { findings: PrFinding[]; dropped: number; none: boolean } {
+  const head = findingsPart(text);
+  const { read, dropped } = readPrFindingItems(head, opts.root ?? null);
+  const findings = read.map(({ finding, fields }) => {
+    const side = /^(LEFT|RIGHT)\b/.exec(
+      (fields.get("side") ?? "").trim().replace(/[`*]/g, "").toUpperCase(),
+    )?.[1] as Side | undefined;
+    return side ? { ...finding, side } : finding;
+  });
+  return { findings, dropped, none: findings.length === 0 && /^\s*NONE\s*$/m.test(head) };
 }
 
 export interface DoubtLine {

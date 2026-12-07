@@ -7,6 +7,7 @@
 // `tmux capture-pane -e -p -J` inside the container (poll tick, ~400ms while
 // focused, ~300ms after the selection moves); input goes back the other way as
 // `tmux send-keys` (see `keysToTmux` + `sendKeysArgv`).
+import { Debounce } from "./debounce.js";
 import type { TuiConfig } from "../config.js";
 import { captureArgv, scrolledRange, type PiTerminalSession, type SshRunner } from "./remote.js";
 import { SCROLL_STEP, clampScrollback, splitCapture } from "./termmirror.js";
@@ -56,7 +57,9 @@ export interface ViewerInfo {
   stream: string;
   /** The stream's place among `main` and the round's lenses (1-based). */
   streamIndex: number;
-  streams: number;
+  /** How many streams the round has; undefined while its logs are unlisted
+   * (not read yet, or the last listing failed) — unknown, never `main` alone. */
+  streams: number | undefined;
   /** An agent turn is running in the shown stream; undefined when unknown. */
   live: boolean | undefined;
 }
@@ -71,7 +74,7 @@ export class PiMirror {
   private readonly missing = new Set<number>();
   private readonly inFlight = new Set<number>();
   private readonly offsets = new Map<number, number>();
-  private timer: NodeJS.Timeout | undefined;
+  private readonly debounce = new Debounce();
   /** The board's painted mirror rectangle, fed in by `App.repaint`. Undefined
    * until the board has been painted once — the first capture then rides the
    * session's own size rather than guessing one. */
@@ -79,6 +82,11 @@ export class PiMirror {
 
   /** The tmux session each cached capture is of. */
   private readonly sessions = new Map<number, PiTerminalSession>();
+
+  /** Bumped each time a PR's mirror is dropped (`invalidate`, which a session
+   * change goes through). A capture that set out before the bump read a
+   * terminal the pane no longer shows, so it lands nowhere. */
+  private readonly epochs = new Map<number, number>();
 
   /** `sessionOf` names the pi terminal a PR's pane mirrors — its debug round's
    * or its takeover's (viewer.ts `paneSurface`) — and undefined when the PR has
@@ -155,15 +163,11 @@ export class PiMirror {
   /** Selection moved (j/k, click, wheel): debounce, then capture. Rapid
    * scrolling through the list must not fire an ssh per row. */
   select(pr: number | undefined): void {
-    if (this.timer) clearTimeout(this.timer);
-    this.timer = undefined;
-    if (pr === undefined) return;
-    const t = setTimeout(() => {
-      this.timer = undefined;
-      void this.fetch(pr);
-    }, this.debounceMs);
-    t.unref?.();
-    this.timer = t;
+    if (pr === undefined) {
+      this.debounce.cancel();
+      return;
+    }
+    this.debounce.schedule(this.debounceMs, () => void this.fetch(pr));
   }
 
   /** Poll tick: refresh the visible pane now, no debounce. */
@@ -178,6 +182,7 @@ export class PiMirror {
     const session = this.follow(pr);
     if (session === undefined) return;
     this.inFlight.add(pr);
+    const epoch = this.epochs.get(pr) ?? 0;
     try {
       const offset = this.offsetFor(pr);
       // Live tail = the plain visible-pane capture; scrolled back = the same
@@ -188,9 +193,15 @@ export class PiMirror {
         captureArgv(this.cfg, session, range, this.paneSize),
         { timeoutMs: 5_000 },
       );
-      if (!res.ok) {
+      // The answer is about `session` as it was when the capture set out. If
+      // the PR's pane moved to another terminal meanwhile (a debug round ended
+      // and a takeover began), or its mirror was dropped, the output — and a
+      // "no such session" — describe nothing on screen now: dropped, and the
+      // next capture is of the terminal the pane shows.
+      const stillShown = this.follow(pr) === session && (this.epochs.get(pr) ?? 0) === epoch;
+      if (stillShown && !res.ok) {
         this.missing.add(pr);
-      } else {
+      } else if (stillShown) {
         this.missing.delete(pr);
         const lines = splitCapture(res.stdout, offset);
         this.cache.set(pr, lines);
@@ -210,10 +221,10 @@ export class PiMirror {
     this.cache.delete(pr);
     this.missing.delete(pr);
     this.offsets.delete(pr);
+    this.epochs.set(pr, (this.epochs.get(pr) ?? 0) + 1);
   }
 
   stop(): void {
-    if (this.timer) clearTimeout(this.timer);
-    this.timer = undefined;
+    this.debounce.cancel();
   }
 }

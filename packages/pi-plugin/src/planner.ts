@@ -444,7 +444,15 @@ export function buildPassPlan(
   // The sweep's rows run at the cheapest tier unless pinned (`[models.pass_tiers]`)
   // or floored by the profile.
   const sweepOn = groupedOn(SWEEP_PASS, cfg.review.sweep);
-  const sweepTier = flooredTier(cfg.lenses, SWEEP_PASS, pins[SWEEP_PASS] ?? BASE_TIER);
+  // An operator's risk pass runs at the risk tier, rows included.
+  const sweepTier = flooredTier(
+    cfg.lenses,
+    SWEEP_PASS,
+    risk.has(SWEEP_PASS) ? RISK_TIER : (pins[SWEEP_PASS] ?? BASE_TIER),
+  );
+  // A grouped row of a configured risk pass is required, as its plain rows are.
+  const requiredIfRisk = (lens: string): { required?: true } =>
+    risk.has(lens) && !SECURITY_FAMILY.includes(lens) ? { required: true as const } : {};
   // The validator runs at its own tier — never raised to match a lens,
   // pinned or not.
   const validate = validatorTier(cfg);
@@ -516,16 +524,19 @@ export function buildPassPlan(
     const lightApplies =
       light !== undefined && PASS_TIER_ORDER.indexOf(light) < PASS_TIER_ORDER.indexOf(sweepTier);
     const rows = groups.map((focus): PassPlanEntry => {
-      const isLight = lightApplies && focus.every(isLightSweepFile);
+      const isLight = !risk.has(SWEEP_PASS) && lightApplies && focus.every(isLightSweepFile);
       const tier = isLight ? light : sweepTier;
       return {
         lens: SWEEP_PASS,
         agent: `${SWEEP_PASS}--${tier}`,
         tier,
         raisable_to:
-          pins[SWEEP_PASS] !== undefined && !isLight ? [] : raisableFrom(SWEEP_PASS, tier),
+          (pins[SWEEP_PASS] !== undefined || risk.has(SWEEP_PASS)) && !isLight
+            ? []
+            : raisableFrom(SWEEP_PASS, tier),
         why: `every changed line of ${focus.length === 1 ? focus[0] : `${focus.length} changed files`}, read one by one${isLight ? " (tests, prose or config only: the light tier, [review] sweep_light_tier)" : ""}${alwaysOnly(SWEEP_PASS, cfg.review.sweep)}`,
         focus,
+        ...requiredIfRisk(SWEEP_PASS),
       };
     });
     pass_plan.push(...rows);
@@ -546,9 +557,12 @@ export function buildPassPlan(
       agent: `${BEHAVIOUR_DELTA_PASS}--${tier}`,
       tier,
       raisable_to:
-        pins[BEHAVIOUR_DELTA_PASS] !== undefined ? [] : raisableFrom(BEHAVIOUR_DELTA_PASS, tier),
+        pins[BEHAVIOUR_DELTA_PASS] !== undefined || risk.has(BEHAVIOUR_DELTA_PASS)
+          ? []
+          : raisableFrom(BEHAVIOUR_DELTA_PASS, tier),
       why: `base behaviour is at risk in ${focus.length === 1 ? focus[0] : `${focus.length} files`}: removed or replaced guards, conditions, calls, returns or values, or existing code wrapped in a new branch${alwaysOnly(BEHAVIOUR_DELTA_PASS, cfg.review.behaviour_delta)}`,
       focus,
+      ...requiredIfRisk(BEHAVIOUR_DELTA_PASS),
     }));
     pass_plan.push(...rows);
     behaviour_unread = unread;
@@ -1047,6 +1061,16 @@ export function planFollowUp(
     (cfg.review.follow_up_sweep ?? REVIEW_DEFAULTS.follow_up_sweep) &&
     args.fullPlan.pass_plan.length > 0 &&
     args.sweepOwed(delta.lines);
+  // The owed sweep runs the whole PR's security rows even when the delta
+  // plans none: their leads still need the chain's `compose` after the wave,
+  // so the full plan's post-discovery rows ride the delta plan.
+  if (
+    sweepOwed &&
+    (plan.post_plan?.length ?? 0) === 0 &&
+    (args.fullPlan.post_plan?.length ?? 0) > 0 &&
+    args.fullPlan.pass_plan.some((p) => SECURITY_FAMILY.includes(p.lens))
+  )
+    plan = { ...plan, post_plan: args.fullPlan.post_plan! };
   return {
     kind: "delta",
     decision: {

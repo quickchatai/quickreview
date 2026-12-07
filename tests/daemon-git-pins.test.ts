@@ -11,6 +11,8 @@ import { readFileSync, readdirSync } from "node:fs";
 import { daemonGitRun, gitRunner } from "../src/improvements.js";
 import { SRC_DIRS } from "./helpers/source-trees.js";
 import { nodeExec } from "../src/tmux.js";
+import { parseConfig } from "../src/config.js";
+import { nodeReplayIo } from "../src/replay.js";
 import { DAEMON_GIT_PINS, pinnedGitExec } from "../src/worktrees.js";
 
 describe("the daemon's git pins", () => {
@@ -78,6 +80,36 @@ describe("the daemon's git pins", () => {
       repo,
     );
     expect(existsSync(hook)).toBe(true);
+  });
+
+  // `qcr regression --clone` checks a case's head out of whatever clone it was
+  // pointed at, before any guarded session exists: the read-only replay must
+  // not run that clone's hooks as the CLI user.
+  // MUTATION: pass the caller's opts to git unchanged in nodeReplayIo's exec — this fails.
+  it("the regression replay's runner carries the pins", async () => {
+    const cfg = parseConfig(
+      readFileSync(join(import.meta.dirname, "fixtures", "config.toml"), "utf8"),
+    );
+    const io = await nodeReplayIo({
+      cfg,
+      sandboxRoot: join(dir, "sandbox"),
+      scratchRoot: join(dir, "scratch"),
+    });
+    const added = await io.exec(
+      "git",
+      ["worktree", "add", "-q", join(dir, "wt5"), "main", "--detach"],
+      {
+        cwd: repo,
+      },
+    );
+    expect(added.code).toBe(0);
+    expect(
+      await io.exec("git", ["status", "--porcelain"], { cwd: join(dir, "wt5") }),
+    ).toMatchObject({
+      code: 0,
+    });
+    expect(existsSync(hook)).toBe(false);
+    expect(existsSync(fsmon)).toBe(false);
   });
 });
 

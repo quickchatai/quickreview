@@ -25,22 +25,28 @@ function previous(result: string | null): FileOutcome {
     : (JSON.parse(result) as FileOutcome);
 }
 
-/** A bounded grant, its charge, and its accepted result commit together. */
+/** A bounded grant, its charge, and its accepted result commit together. The
+ * transaction reads the receipt before it writes, so it takes the write lock
+ * up front (BEGIN IMMEDIATE): deferred, a second writer holding state.db for
+ * a moment made the upgrade throw SQLITE_BUSY at once, never waiting inside
+ * busy_timeout, and the delivered command was filed as failed. */
 export function atomicCommandEffect(
   store: StateStore,
   key: string | undefined,
   perform: () => FileOutcome,
 ): FileOutcome {
-  return store.db.transaction(() => {
-    if (key) {
-      const receipt = store.commandEffectReceipt(key);
-      if (receipt) return previous(receipt.result);
-      store.reserveCommandEffect(key);
-    }
-    const outcome = perform();
-    if (key) store.settleCommandEffect(key, outcome);
-    return outcome;
-  })();
+  return store.db
+    .transaction(() => {
+      if (key) {
+        const receipt = store.commandEffectReceipt(key);
+        if (receipt) return previous(receipt.result);
+        store.reserveCommandEffect(key);
+      }
+      const outcome = perform();
+      if (key) store.settleCommandEffect(key, outcome);
+      return outcome;
+    })
+    .immediate();
 }
 
 /** Never replay an uncertain process mutation against a replacement session. */

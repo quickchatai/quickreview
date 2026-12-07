@@ -1,4 +1,4 @@
-// status.json `archive` (docs/archiving.md §11): the block's
+// status.json `archive`: the block's
 // backlog is NULL until the first plan completes (never 0); the total reader
 // answers absent / unreadable / read and never throws; `qcr status` prints the
 // line every time; the daemon publishes the block through its injected cached
@@ -172,6 +172,35 @@ describe("the backlog is null until the first plan completes — never 0", () =>
         },
         restores: { pending: 1, done: 1, failed: 1 },
         freelist_pages: 0,
+      });
+    } finally {
+      store.close();
+    }
+  });
+
+  it("the file and byte totals count what a PR's unfinished first pass already archived; the PR count does not", () => {
+    const store = new StateStore(":memory:");
+    try {
+      const ins = store.db.prepare(
+        `INSERT INTO archive_prs (pr, state, archived_at, transcript_files, state_files, bytes_in, bytes_out, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'x')`,
+      );
+      ins.run(1, "archived", "2026-10-20T00:00:00.000Z", 3, 10, 1000, 300);
+      // A first pass the tick budget cut short: two files already in its archive.
+      ins.run(2, "archiving", null, 1, 1, 200, 60);
+      const a = new Archiver({
+        store,
+        cfg: { ...ARCHIVE_DEFAULTS },
+        root: "/sandbox",
+        sessionsRoot: "/sandbox/state/pi-sessions",
+        firstHealthyReconcileAt: () => null,
+        now: () => new Date(T0),
+      });
+      expect(a.status().totals).toMatchObject({
+        prs: 1,
+        files: 15,
+        bytes_in: 1200,
+        bytes_out: 360,
       });
     } finally {
       store.close();
@@ -379,6 +408,24 @@ describe("the one line `qcr status` prints", () => {
       }),
     ).toEqual([]);
     expect(archiveAttention(planned({ verify_failures_24h: 2 }))).toEqual([]);
+  });
+
+  it("archiveAttention: the worker-log banner names the total and the excess over the cap apart", () => {
+    const live = {
+      at: "2026-10-21T12:00:00.000Z",
+      bytes: 12 * 1024 ** 3,
+      files: 40,
+      cap_bytes: 10 * 1024 ** 3,
+      over_cap: true,
+      removed_files: 0,
+      removed_bytes: 0,
+      unarchived_files: 0,
+      unarchived_bytes: 0,
+    };
+    expect(archiveAttention(planned({ live }))).toEqual([
+      "worker logs at 12.0 GB, 2.0 GB past the 10.0 GB cap (state/live + state/lens)",
+    ]);
+    expect(archiveAttention(planned({ live: { ...live, over_cap: false } }))).toEqual([]);
   });
 
   it("a DB run the live checkpoint stopped says what it moved — never 'nothing deleted'", () => {
@@ -688,6 +735,18 @@ describe("qcr archive status", () => {
       expect(out).toContain("ledger: archive_prs empty; archived event rows 0");
       expect(out).toMatch(
         /registry: 745 PR\(s\) — 49 open, 696 closed: 199 inside the 14-day window, 485 eligible, 12 held/,
+      );
+      // The PRs archived already are a part of the eligible ones, said inside that count.
+      expect(
+        renderArchiveReport({
+          block: planned(),
+          statusNote: null,
+          ledger: archiveLedgerSummary(store),
+          policy: archivePolicy(ARCHIVE_DEFAULTS),
+          plan: { ...plan, registry: { ...plan.registry, archived: 40 } },
+        }),
+      ).toContain(
+        "696 closed: 199 inside the 14-day window, 485 eligible (40 of them archived already), 12 held",
       );
       expect(out).toMatch(/transcripts\s+1200\s+file\(s\)\s+3\.4 GB/);
       expect(out).toContain("held (1): #5546 failure_open");

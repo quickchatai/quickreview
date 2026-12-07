@@ -13,6 +13,7 @@ import {
   sliceDisplay,
   spliceDisplay,
   stripAnsi,
+  tailCells,
   truncate,
 } from "../src/tui/paint.js";
 
@@ -292,6 +293,29 @@ describe("width safety under selection", () => {
     }
   });
 
+  // A combining mark has no cell of its own: it belongs to the cell before it.
+  // The last selected cell's mark sits AT the selection's end column, so a
+  // walk that stops at `col >= to` before looking at it drops it from the
+  // copy. MUTATION: check `col >= to` before the zero-width case in
+  // sliceDisplay — "café" copies as "cafe" and this fails.
+  it("sliceDisplay keeps a combining mark with the cell it is attached to", () => {
+    const line = `x café y`; // é = e + U+0301, one cell at column 5
+    expect(sliceDisplay(line, 2, 6)).toBe("café");
+    expect(sliceDisplay(line, 5, 6)).toBe("é");
+    // and never to the cell before the range: its base was not selected
+    expect(sliceDisplay(line, 6, 8)).toBe(" y");
+  });
+
+  // The highlight is the slice spliced back over the row: the covered cell's
+  // mark is in the overlay, so the row's own copy of it must not follow the
+  // span (two acutes on one letter). MUTATION: emit every zero-width char
+  // right of a covered cell in spliceDisplay — this fails.
+  it("spliceDisplay treats a covered cell's combining mark as covered", () => {
+    const line = `café!`;
+    expect(spliceDisplay(line, 3, "E")).toBe(`caf${SGR.reset}E!`);
+    expect(spliceDisplay(line, 0, "ab")).toBe(`${SGR.reset}abfé!`);
+  });
+
   it("indexes by COLUMN, not code unit — the wrong-text bug", () => {
     // "日本語" is 3 characters but 6 columns. Asking for columns 8..12 must
     // return what is painted there, not the 8th..12th characters.
@@ -312,5 +336,14 @@ describe("width safety under selection", () => {
     const out = spliceDisplay(line, 3, `${SGR.inverse}X${SGR.reset}`); // cuts 日 in half
     expect(displayWidth(out)).toBe(displayWidth(line));
     expect(stripAnsi(out)).toBe("ab Xcd"); // left sliver becomes a space
+  });
+});
+
+describe("tailCells", () => {
+  it("keeps the end of the text within the cell budget, counting wide glyphs as two", () => {
+    expect(tailCells("abcdef", 3)).toBe("def");
+    expect(tailCells("日本語", 5)).toBe("本語");
+    expect(tailCells("ab", 9)).toBe("ab");
+    expect(tailCells("abc", 0)).toBe("");
   });
 });

@@ -20,6 +20,7 @@ import {
   WorktreeManager,
   cloneUrlFor,
   ensureLocallyIgnored,
+  githubRepoOfUrl,
   findMergeCommit,
   hunksTouchLine,
   localExcludePath,
@@ -130,6 +131,19 @@ describe("cloneUrlFor", () => {
     expect(cloneUrlFor("https://example.com/n.git")).toBe("https://example.com/n.git");
     expect(cloneUrlFor("/srv/mirror.git")).toBe("/srv/mirror.git");
   });
+
+  it("reads the repository a github.com URL names, in every spelling git takes", () => {
+    for (const url of [
+      "https://github.com/O/N.git",
+      "https://x-access-token@github.com/o/n",
+      "ssh://git@github.com/o/n.git",
+      "git@github.com:o/n.git",
+      "https://github.com/o/n/",
+    ])
+      expect(githubRepoOfUrl(url), url).toBe("o/n");
+    for (const url of ["/srv/mirror.git", "https://example.com/o/n.git", ""])
+      expect(githubRepoOfUrl(url), url).toBeNull();
+  });
 });
 
 // One hung fetch stalls the dispatch pump and every webhook waiting on it:
@@ -205,7 +219,7 @@ describe("network git commands are bounded", () => {
     }
   });
 
-  it("a caller's own timeout wins, and a command that is not fetch or clone passes through", async () => {
+  it("a caller's own timeout wins, and a command that is not a network verb passes through", async () => {
     const seen: Array<{ args: string[]; opts: ExecOpts | undefined }> = [];
     const inner: ExecFn = async (_cmd, args, opts) => {
       seen.push({ args, opts });
@@ -358,6 +372,32 @@ describe("network git commands are bounded", () => {
     expect(existsSync(join(a, ".git"))).toBe(true);
     expect(existsSync(join(a, "README.md"))).toBe(true);
   });
+
+  // `git clone` makes its `.git` first and fills the tree after: a caller that
+  // arrives mid-clone saw a clone and returned into a half-populated directory.
+  // MUTATION: test existsSync(.git) before the BASE_CLONES lookup again — the
+  // late caller returns while the first is still checking out; this fails.
+  it("a caller arriving mid-clone waits for the clone, whatever the directory already shows", async () => {
+    let finished = false;
+    const run: ExecFn = async (cmd, args, opts) => {
+      if (args.includes("clone")) {
+        const res = await nodeExec(cmd, args, opts);
+        await new Promise((r) => setTimeout(r, 150));
+        finished = true;
+        return res;
+      }
+      return nodeExec(cmd, args, opts);
+    };
+    const make = () =>
+      new WorktreeManager({ root, repo: "exampleorg/example-app", cloneUrl: origin, run });
+    const first = make().ensureBaseClone();
+    await new Promise((r) => setTimeout(r, 60));
+    expect(existsSync(join(root, "example-app", ".git"))).toBe(true);
+    expect(finished).toBe(false);
+    await make().ensureBaseClone();
+    expect(finished).toBe(true);
+    await first;
+  });
 });
 
 describe("WorktreeManager", () => {
@@ -380,6 +420,30 @@ describe("WorktreeManager", () => {
     });
     await m2.ensureBaseClone();
     expect(calls).toEqual([]); // already cloned — no second clone
+  });
+
+  it("re-points a clone of another GitHub repository with the same name at the configured one", async () => {
+    // The clone dir is the repo's basename: team/example-app's clone is where
+    // other/example-app's manager looks, and its fetches go to `origin`.
+    const m = mgr();
+    await m.ensureBaseClone();
+    git(m.basePath, "remote", "set-url", "origin", "https://github.com/team/example-app.git");
+    const other = new WorktreeManager({ root, repo: "other/example-app" });
+    expect(other.basePath).toBe(m.basePath);
+    await other.ensureBaseClone();
+    expect(git(m.basePath, "config", "--get", "remote.origin.url").trim()).toBe(
+      "https://github.com/other/example-app.git",
+    );
+  });
+
+  it("leaves an origin naming the same repository, or one that is no GitHub URL, as it is", async () => {
+    const m = mgr();
+    await m.ensureBaseClone();
+    for (const url of ["git@github.com:Team/example-app.git", "/srv/mirror/example-app.git"]) {
+      git(m.basePath, "remote", "set-url", "origin", url);
+      await new WorktreeManager({ root, repo: "team/example-app" }).ensureBaseClone();
+      expect(git(m.basePath, "config", "--get", "remote.origin.url").trim()).toBe(url);
+    }
   });
 
   it("materialises a worktree at the PR head", async () => {
@@ -409,6 +473,26 @@ describe("WorktreeManager", () => {
     expect(readFileSync(join(path, "feature.txt"), "utf8")).toBe("v2\n");
     expect(existsSync(join(path, "junk.txt"))).toBe(false);
     expect(await m.headSha(7)).toBe(second);
+  });
+
+  // The held-wake handoff asks it before a worker takes a wake (src/wakes.ts):
+  // an answer is a commit this clone's own checkout is at, never one a git
+  // run elsewhere found by looking.
+  // MUTATION: drop the isOwnWorktree check from checkoutHead — the stray
+  // directory below answers with the enclosing repository's HEAD, and this fails.
+  it("reads the commit a PR's checkout is at, and null for no checkout or a stray directory", async () => {
+    const sha = commit("feature.txt", "v1\n");
+    publishPullHead(7, sha);
+    const m = mgr();
+    expect(await m.checkoutHead(7)).toBeNull();
+    await m.ensureWorktree(7);
+    expect(await m.checkoutHead(7)).toBe(sha);
+    // A repository of its own where pr-8's checkout would be: not this clone's.
+    const stray = join(root, "wt", "pr-8");
+    mkdirSync(stray, { recursive: true });
+    git(stray, "init", "-q");
+    git(stray, "commit", "-q", "--allow-empty", "-m", "stray");
+    expect(await m.checkoutHead(8)).toBeNull();
   });
 
   // ---- base-branch freshness ----------------------------------------------
@@ -600,6 +684,19 @@ describe("WorktreeManager", () => {
     expect(existsSync(join(root, "wt", "pr-7"))).toBe(false);
     expect(git(m.basePath, "worktree", "list")).not.toContain("pr-7");
     await m.remove(7); // idempotent
+  });
+
+  // MUTATION: pass a single `--force` to `git worktree remove` — a locked
+  // worktree stays registered after the directory is gone; this fails.
+  it("close leaves no registration behind for a locked worktree", async () => {
+    publishPullHead(7, commit("a.txt", "x\n"));
+    const m = mgr();
+    await m.ensureWorktree(7);
+    git(m.basePath, "worktree", "lock", "--reason", "operator", join(root, "wt", "pr-7"));
+    await m.remove(7);
+    expect(existsSync(join(root, "wt", "pr-7"))).toBe(false);
+    expect(git(m.basePath, "worktree", "list", "--porcelain")).not.toContain("pr-7");
+    expect(existsSync(join(m.basePath, ".git", "worktrees", "pr-7"))).toBe(false);
   });
 
   it("sweeps stale worktrees at daemon start and keeps active ones", async () => {
@@ -799,6 +896,87 @@ describe("resolvedFilesInMerges", () => {
     const res = await m.resolvedFilesInMerges(from, to);
     expect(res.degraded).toBe(false);
     expect(res.files).toEqual(["shared.txt"]);
+  });
+
+  // MUTATION: drop `--first-parent` from the merge listing — the merge master's
+  // own history made (a conflict resolved upstream) is named as this push's.
+  it("a clean merge of a base branch that carries an upstream conflict resolution names no files", async () => {
+    writeFileSync(join(origin, "shared.txt"), "line1\nline2\nline3\n");
+    git(origin, "add", "-A");
+    git(origin, "commit", "-q", "-m", "base");
+    const from = git(origin, "rev-parse", "HEAD").trim();
+    git(origin, "checkout", "-q", "-b", "side");
+    writeFileSync(join(origin, "other.txt"), "side\n");
+    git(origin, "add", "-A");
+    git(origin, "commit", "-q", "-m", "side edit");
+    git(origin, "checkout", "-q", "master");
+    git(origin, "checkout", "-q", "-b", "topic");
+    writeFileSync(join(origin, "shared.txt"), "line1 TOPIC\nline2\nline3\n");
+    git(origin, "commit", "-q", "-am", "topic edit");
+    git(origin, "checkout", "-q", "master");
+    writeFileSync(join(origin, "shared.txt"), "line1 MASTER\nline2\nline3\n");
+    git(origin, "commit", "-q", "-am", "master edit");
+    try {
+      git(origin, "merge", "-q", "topic");
+    } catch {
+      writeFileSync(join(origin, "shared.txt"), "line1 RESOLVED\nline2\nline3\n");
+      git(origin, "add", "-A");
+      git(origin, "commit", "-q", "-m", "upstream resolve");
+    }
+    git(origin, "checkout", "-q", "side");
+    git(origin, "merge", "-q", "--no-edit", "master");
+    const to = git(origin, "rev-parse", "HEAD").trim();
+    const m = mgr();
+    await m.ensureBaseClone();
+    git(join(root, "example-app"), "fetch", "-q", "origin", "side", "master");
+    expect(await m.resolvedFilesInMerges(from, to)).toEqual({ files: [], degraded: false });
+  });
+
+  // MUTATION: read only the tree oid of merge-tree's output (drop `--name-only`
+  // and the conflicted-path loop) — a resolution equal to the provisional tree
+  // diffs against nothing and escapes; this fails.
+  it("names a conflicted file whose committed content equals git's own provisional merge", async () => {
+    writeFileSync(join(origin, "shared.txt"), "line1\nline2\nline3\n");
+    git(origin, "add", "-A");
+    git(origin, "commit", "-q", "-m", "base");
+    const from = git(origin, "rev-parse", "HEAD").trim();
+    git(origin, "checkout", "-q", "-b", "side");
+    writeFileSync(join(origin, "shared.txt"), "line1 SIDE\nline2\nline3\n");
+    git(origin, "commit", "-q", "-am", "side edit");
+    git(origin, "checkout", "-q", "master");
+    writeFileSync(join(origin, "shared.txt"), "line1 MASTER\nline2\nline3\n");
+    git(origin, "commit", "-q", "-am", "master edit");
+    git(origin, "checkout", "-q", "side");
+    // The provisional merge as the reader itself computes it: in the clone, over the shas.
+    const m = mgr();
+    await m.ensureBaseClone();
+    const clone = join(root, "example-app");
+    git(clone, "fetch", "-q", "origin", "side", "master");
+    const sides = [
+      git(origin, "rev-parse", "side").trim(),
+      git(origin, "rev-parse", "master").trim(),
+    ];
+    let out = "";
+    try {
+      out = git(clone, "merge-tree", "--write-tree", sides[0]!, sides[1]!);
+    } catch (err) {
+      // exits 1 on the conflict, and still prints the tree oid
+      out = (err as { stdout?: string }).stdout ?? "";
+    }
+    const tree = out.split("\n")[0]!.trim();
+    const provisional = git(clone, "cat-file", "-p", `${tree}:shared.txt`);
+    expect(provisional).toContain("<<<<<<<");
+    try {
+      git(origin, "merge", "-q", "master");
+    } catch {
+      writeFileSync(join(origin, "shared.txt"), provisional);
+      git(origin, "add", "-A");
+      git(origin, "commit", "-q", "-m", "committed as-is");
+    }
+    const to = git(origin, "rev-parse", "HEAD").trim();
+    git(clone, "fetch", "-q", "origin", "side", "master");
+    const res = await m.resolvedFilesInMerges(from, to);
+    expect(res).toEqual({ files: ["shared.txt"], degraded: false });
   });
 
   it("names a hand-resolved non-ASCII file as GitHub spells it, never git's quoted display", async () => {
@@ -1067,6 +1245,25 @@ describe("introducedBetween", () => {
     expect(await m.introducedBetween(later, reviewed, fix)).toBe(false);
   });
 
+  // MUTATION: key the memo by the token as given (`sha.toLowerCase()`) and read it
+  // before resolving — the abbreviation a fetch made ambiguous still answers true.
+  it("an abbreviation a later fetch made ambiguous is unknown again, never the cached answer", async () => {
+    const reviewed = commit("app.py", "a\n");
+    const fix = commit("app.py", "b\n");
+    const later = commit("other.py", "c\n");
+    let ambiguous = false;
+    const run: ExecFn = async (cmd, args, opts) =>
+      ambiguous && args[0] === "rev-parse" && args.some((a) => a.endsWith("^{commit}"))
+        ? { code: 1, stdout: "", stderr: "" } // git: short SHA is ambiguous
+        : nodeExec(cmd, args, opts);
+    const m = new WorktreeManager({ root, repo: "exampleorg/example-app", cloneUrl: origin, run });
+    await m.ensureBaseClone();
+    const short = fix.slice(0, 7);
+    expect(await m.introducedBetween(short, reviewed, later)).toBe(true);
+    ambiguous = true;
+    expect(await m.introducedBetween(short, reviewed, later)).toBeNull();
+  });
+
   it("is unknown — never a guess — for a token that is no commit the clone holds", async () => {
     const reviewed = commit("app.py", "a\n");
     const m = mgr();
@@ -1240,6 +1437,65 @@ describe("postMergeTouches (the learner's recall source)", () => {
     expect(scan!.truncated).toBe(false);
     // The clone's base tip, so the learner can tell a window not fetched yet.
     expect(scan!.tip_at).toContain("2026-10-20");
+  });
+
+  // MUTATION: attribute the whole hunk (`lo = h.old_start; hi = end`) once any
+  // line of it is blamed on the PR — the touch spans lines 10-12; this fails.
+  it("names only the lines blame gives to the PR when one hunk spans lines of other commits", async () => {
+    commitAt({ "app/a.py": lines(20, "base") }, "seed", "2026-09-01T10:00:00Z");
+    const a = lines(20, "base").split("\n");
+    a[9] = "pr line 10";
+    commitAt({ "app/a.py": a.join("\n") }, "Add the thing (#7)", "2026-09-10T12:00:00Z");
+    // one change rewrites lines 10-12: only 10 is the PR's, 11 and 12 are the seed's
+    a[9] = "fixed line 10";
+    a[10] = "fixed line 11";
+    a[11] = "fixed line 12";
+    const fix = commitAt({ "app/a.py": a.join("\n") }, "Rewrite (#9)", "2026-09-12T12:00:00Z");
+    const m = await fetched();
+    const scan = await m.postMergeTouches({
+      pr: 7,
+      baseRef: "master",
+      mergedAt: "2026-09-10T12:00:05Z",
+      windowDays: 14,
+    });
+    expect(scan!.touches).toMatchObject([{ commit: fix, path: "app/a.py", start: 10, end: 10 }]);
+  });
+
+  // MUTATION: restore the `[A-Za-z0-9._/-]` allowlist on baseRef — a branch such as
+  // `release+1@hotfix` (which round preparation fetched) reads as unknown; this fails.
+  it("reads a base branch whose name has characters beyond letters, digits and ._/-", async () => {
+    commitAt({ "app/a.py": lines(20, "base") }, "seed", "2026-09-01T10:00:00Z");
+    const a = lines(20, "base").split("\n");
+    a[9] = "pr line 10";
+    commitAt({ "app/a.py": a.join("\n") }, "Add the thing (#7)", "2026-09-10T12:00:00Z");
+    git(origin, "branch", "release+1@hotfix");
+    const m = mgr();
+    await m.ensureBaseClone();
+    git(
+      m.basePath,
+      "fetch",
+      "-q",
+      "origin",
+      "+refs/heads/release+1@hotfix:refs/remotes/origin/release+1@hotfix",
+    );
+    const scan = await m.postMergeTouches({
+      pr: 7,
+      baseRef: "release+1@hotfix",
+      mergedAt: "2026-09-10T12:00:05Z",
+      windowDays: 14,
+    });
+    expect(scan).not.toBeNull();
+    expect(scan!.shape).toBe("squash");
+    // names git refuses, or that could read as an option, stay refused
+    for (const bad of ["-x", "a..b", "a b", "a~1", "a:b", "x.lock", "a//b", "@{u}"])
+      expect(
+        await m.postMergeTouches({
+          pr: 7,
+          baseRef: bad,
+          mergedAt: "2026-09-10T12:00:05Z",
+          windowDays: 14,
+        }),
+      ).toBeNull();
   });
 
   it("finds the later fix of a non-ASCII file's lines — git's quoted spelling never loses it", async () => {

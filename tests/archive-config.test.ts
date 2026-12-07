@@ -1,4 +1,4 @@
-// `[archive]` (docs/archiving.md §12): the defaults, an unknown
+// `[archive]`: the defaults, an unknown
 // mode refusing to load, every number clamped into its range, the shipped
 // example naming every key and parsing to the defaults, and a value in a
 // config file reaching the archiver's policy.
@@ -103,7 +103,7 @@ describe("config.example.toml", () => {
     // The operator reads these at the moment of the flip: the comment above
     // [archive] and the ArchiveConfig doc.
     const text = readFileSync(EXAMPLE, "utf8");
-    const comment = text.slice(text.indexOf("# Archiving ("), text.indexOf("\n[archive]\n"));
+    const comment = text.slice(text.indexOf("# Archiving:"), text.indexOf("\n[archive]\n"));
     const doc = readFileSync(join(process.cwd(), "src", "config.ts"), "utf8");
     const modeDoc = doc.slice(
       doc.indexOf("export interface ArchiveConfig"),

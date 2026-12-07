@@ -25,7 +25,12 @@ This bridge sits between them, inside the sandbox, on 127.0.0.1:
   POST /v1/responses          newer OCR: forced to stream/store:false,
                               aggregated, returned whole.
   POST /label                 {"label": "<case id>"}: tags later log rows.
-  GET  /health, GET /stats    liveness; cumulative request + token counters.
+  GET  /health, GET /stats    liveness; cumulative request + token counters, and
+                              `inflight`: the model requests still running (a
+                              request is counted when it ends, so a client that
+                              reads /stats after its own process died waits for
+                              `inflight` 0 before charging a case — src/bench/
+                              ocr.ts bridgeStatsWhenIdle, settledBridgeStats).
 
 What it forces, so every call is the configured model at the configured
 effort whatever OCR asks for: `model`, `reasoning.effort`, `store: false`,
@@ -444,7 +449,7 @@ class Bridge:
         self.stats: Dict[str, Any] = {
             "requests": 0, "ok": 0, "errors": 0, "upstream_refusals": 0,
             "input_tokens": 0, "cached_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0,
-            "by_status": {}, "dropped_keys": {},
+            "by_status": {}, "dropped_keys": {}, "inflight": 0,
             "model": a.model, "effort": a.effort, "verbosity": a.verbosity,
             "upstream": upstream_label(a),
         }
@@ -498,9 +503,21 @@ class Bridge:
             finally:
                 resp.close()
 
+    def begin(self) -> None:
+        """A model request starts: running until `count` (or `end`) closes it."""
+        with self.lock:
+            self.stats["inflight"] += 1
+
+    def end(self) -> None:
+        """A model request that raised before it could be counted."""
+        with self.lock:
+            self.stats["inflight"] -= 1
+
     def count(self, status: int, dropped: List[str], resp: Optional[Dict[str, Any]], refused: bool) -> None:
+        """Count one finished model request — its tokens and its end, under one lock."""
         with self.lock:
             s = self.stats
+            s["inflight"] -= 1
             s["requests"] += 1
             s["by_status"][str(status)] = s["by_status"].get(str(status), 0) + 1
             for k in dropped:
@@ -576,6 +593,7 @@ def make_handler(bridge: Bridge):
                 # reasoning_effort); the bridge still forces --effort.
                 "asked_effort": req.get("reasoning_effort") or (req.get("reasoning") or {}).get("effort"),
             }
+            bridge.begin()
             try:
                 resp = bridge.call(body)
             except BridgeError as e:
@@ -589,6 +607,9 @@ def make_handler(bridge: Bridge):
                 etype = "rate_limit_error" if e.status == 429 else "api_error"
                 self._send(e.status, {"error": {"message": str(e)[:2000], "type": etype, "code": e.code}}, e.retry_after)
                 return
+            except BaseException:
+                bridge.end()
+                raise
             bridge.count(200, dropped, resp, False)
             usage = resp.get("usage") or {}
             usage_keys = ("input_tokens", "input_tokens_details", "output_tokens", "output_tokens_details", "total_tokens")
@@ -735,6 +756,50 @@ def _self_test() -> None:
     login = Bridge(argparse.Namespace(api_key=False, auth="", upstream=UPSTREAM, model="m", effort="e",
                                       verbosity="v", log="", max_inflight=1))
     assert login.stats["upstream"] == "chatgpt-codex", login.stats["upstream"]
+    # A request is in flight from begin() until it is counted (or ends unexpectedly).
+    assert login.stats["inflight"] == 0, login.stats
+    login.begin()
+    login.begin()
+    assert login.stats["inflight"] == 2 and login.stats["requests"] == 0, login.stats
+    login.count(200, [], {"usage": {"input_tokens": 3}}, False)
+    assert login.stats["inflight"] == 1 and login.stats["requests"] == 1 and login.stats["input_tokens"] == 3, login.stats
+    login.end()
+    assert login.stats["inflight"] == 0 and login.stats["requests"] == 1, login.stats
+
+    # Over HTTP: /stats shows a model request in flight from the moment the
+    # handler takes it until it is counted, so a case's cost is read only once
+    # its stragglers are in (loopback only; the upstream call is held in-process).
+    entered, release = threading.Event(), threading.Event()
+    held = Bridge(argparse.Namespace(api_key=True, auth="", upstream=other, model="m", effort="e",
+                                     verbosity="v", log="", max_inflight=1))
+
+    def held_call(body: Dict[str, Any]) -> Dict[str, Any]:
+        entered.set()
+        release.wait(10)
+        return {"status": "completed", "output": [], "usage": {"input_tokens": 3, "output_tokens": 1}}
+
+    held.call = held_call  # type: ignore[method-assign]
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(held))
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    stats = lambda: json.loads(opener.open(base + "/stats", timeout=5).read())  # noqa: E731
+    req = urllib.request.Request(base + "/v1/responses", method="POST", headers={"content-type": "application/json"},
+                                 data=json.dumps({"input": [{"role": "user", "content": "u"}]}).encode())
+    client = threading.Thread(target=lambda: opener.open(req, timeout=10).read(), daemon=True)
+    try:
+        client.start()
+        assert entered.wait(5), "the held request never reached the upstream call"
+        s = stats()
+        assert s["inflight"] == 1 and s["requests"] == 0, s
+        release.set()
+        client.join(10)
+        s = stats()
+        assert s["inflight"] == 0 and s["requests"] == 1 and s["input_tokens"] == 3, s
+    finally:
+        release.set()
+        srv.shutdown()
     print("codex_bridge self-test: ok")
 
 

@@ -61,8 +61,9 @@
 //   defect-report --set <file> --defects <file> --out RUN_DIR [--label L]   rescore, no model calls
 //
 // Nothing here can reach GitHub except `prefetch` (anonymous, read-only), and
-// nothing can post: this module imports no gate, adapter or token code, and the
-// image ships no `scripts/`, no `gh` and no credential.
+// nothing can post: this module imports no gate or GitHub write adapter, and the
+// image ships no `scripts/` and no `gh`. Model credentials are handled only by
+// ./auth.ts (a read-only login copy or an API key from the environment).
 
 import { homeProfileLookup } from "../install.js";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -80,7 +81,7 @@ import {
   apiKeyEnv,
   authFingerprint,
   AuthExpiring,
-  benchAuthMode,
+  bridgeEndpoint,
   modelForAuth,
   syncBenchAuth,
 } from "./auth.js";
@@ -92,6 +93,7 @@ import {
   ocrProcessTimeoutMs,
   readOcrSummary,
   reviewCaseOcr,
+  ocrFingerprint,
   runArmOf,
   unprefetchedOcrCase,
   type OcrCaseSummary,
@@ -117,6 +119,7 @@ import {
   buildBenchAgents,
   contextFor,
   prepareReviewCases,
+  priorCaseSummary,
   prepareTree,
   rebuildResults,
   recordUnprefetched,
@@ -127,6 +130,7 @@ import {
   type CaseSummary,
 } from "./runner.js";
 import {
+  countedJudgeModel,
   parseDefectSet,
   renderDefectReport,
   reviewForJudge,
@@ -144,15 +148,18 @@ import {
   parseRuntimeKind,
   selectRuntime,
 } from "@quickchatai/pi-quickreview/src/engine/select.js";
+import { lazyEngineRuntime } from "@quickchatai/pi-quickreview/src/engine/reviewruntime.js";
 import {
   CASE_HOST_AUTH_STOP,
   exitWithParent,
+  judgeCaseBudgetMs,
   judgeCaseHosted,
   killCaseHosts,
   reviewCaseHosted,
   type HostPool,
 } from "./casehost.js";
-import { caseTokenCounts, runCostUsd } from "./cost.js";
+import { defectRunCost } from "./cost.js";
+import { parseOnly, positiveIntFlag } from "./cliflags.js";
 
 const DEFAULTS = {
   root: "/opt/quickreview/sandbox",
@@ -182,6 +189,13 @@ function flags(argv: string[]): {
     },
     has: (k) => rest.includes(k),
   };
+}
+
+/** The runtime this process hosts a session on; absent only when a pool hosts
+ * each case in a process of its own, which never reaches a session here. */
+function needRuntime<T>(runtime: T | undefined, what: string): T {
+  if (runtime === undefined) throw new Error(`${what}: no session runtime in a pool process`);
+  return runtime;
 }
 
 /** The runtime kind a bench command hosts pi on: the config's `[engine]
@@ -219,11 +233,15 @@ function lazyRuntime(make: () => Promise<Runtime>): Runtime {
   };
 }
 
-/** The runtime a bench command hosts the review's main session on. */
+/** The runtime a bench command hosts the review's main session on. With the
+ * planned wave it is an engine route before its host exists, so the round
+ * starts the wave the run's fingerprint records. */
 function benchRuntime(kind: EngineRuntimeKind, plannedWave: boolean): Runtime {
   return selectRuntime(kind, "bench", () =>
-    lazyRuntime(() =>
-      import("../engine/benchsdk.js").then((m) => m.benchSdkRuntime({ plannedWave })),
+    lazyEngineRuntime(
+      (wave) =>
+        import("../engine/benchsdk.js").then((m) => m.benchSdkRuntime({ plannedWave, wave })),
+      plannedWave ? true : undefined,
     ),
   );
 }
@@ -261,13 +279,7 @@ function loadSet(path: string | undefined): CaseSet {
 }
 
 function only(f: ReturnType<typeof flags>): string[] | undefined {
-  const v = f.get("--only");
-  return v
-    ? v
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean)
-    : undefined;
+  return parseOnly(f.has("--only"), f.get("--only"));
 }
 
 function readMeta(store: string, c: BenchCase): PrefetchMeta {
@@ -376,7 +388,7 @@ async function main(): Promise<number> {
     const set = loadSet(f.get("--set"));
     const outDir = resolve(f.get("--out") ?? "");
     if (!f.get("--out")) throw new Error("--out <dir> is required");
-    assertArm(outDir, "qcr");
+    assertArm(outDir, "qcr", { rewrites: true });
     // --phase splits one review run so arm.sh can schedule its cases on a
     // machine-wide queue, one container per case (bench/aacr/arm.sh):
     //   all     (default) the whole run in this process
@@ -389,6 +401,7 @@ async function main(): Promise<number> {
     const phase = f.get("--phase") ?? "all";
     if (!["all", "init", "case", "finish"].includes(phase))
       throw new Error("--phase must be all | init | case | finish");
+    const concurrency = positiveIntFlag("--concurrency", f.get("--concurrency"), 1);
     const profileFlag = f.get("--profile") ?? "";
     const cases = selectCases(set, only(f));
     const runFile = join(outDir, "run.json");
@@ -503,19 +516,24 @@ async function main(): Promise<number> {
     const hosts = hosted ? hostPool("review") : undefined;
     const summaries: CaseSummary[] = [];
     let authStop: string | null = null;
-    await pool(cases, Number(f.get("--concurrency") ?? "1"), async (c) => {
+    await pool(cases, concurrency, async (c) => {
       if (authStop) return;
-      const prior = join(outDir, "cases", safeId(c.instance_id), "case-summary.json");
-      if (resume && existsSync(prior)) {
-        const s = JSON.parse(readFileSync(prior, "utf8")) as CaseSummary;
-        const same = JSON.stringify(s.fingerprint ?? null) === JSON.stringify(ctx.fingerprint);
-        if (s.status === "ok" && same) {
+      const { summary: prior, resultsPresent } = resume
+        ? priorCaseSummary(outDir, c)
+        : { summary: null, resultsPresent: false };
+      if (prior) {
+        const same = JSON.stringify(prior.fingerprint ?? null) === JSON.stringify(ctx.fingerprint);
+        if (prior.status === "ok" && same && !resultsPresent)
+          log(
+            `review: ${c.instance_id} has a summary but its result files are missing — re-running`,
+          );
+        if (prior.status === "ok" && same && resultsPresent) {
           log(`review: ${c.instance_id} already done — skipped (--resume)`);
-          if (!caseHost) log(resultLine(s, true));
-          summaries.push(s);
+          if (!caseHost) log(resultLine(prior, true));
+          summaries.push(prior);
           return;
         }
-        if (s.status === "ok")
+        if (prior.status === "ok" && !same)
           log(`review: ${c.instance_id} was reviewed by a different build/profile — re-running`);
       }
       // A fresh, refresh-disabled copy of the live token before every case;
@@ -558,7 +576,7 @@ async function main(): Promise<number> {
               outDir,
               agentDir,
               timeoutMs,
-              ...(runtime !== undefined ? { runtime } : {}),
+              runtime: needRuntime(runtime, "review"),
               keepTree: f.has("--keep-tree"),
               log,
             },
@@ -585,7 +603,7 @@ async function main(): Promise<number> {
   if (f.cmd === "results") {
     const set = loadSet(f.get("--set"));
     const outDir = resolve(f.get("--out") ?? "");
-    assertArm(outDir, "qcr");
+    assertArm(outDir, "qcr", { rewrites: true });
     rebuildResults(outDir, selectCases(set, only(f)), log);
     log("results: rebuilt");
     return 0;
@@ -651,15 +669,16 @@ async function main(): Promise<number> {
       process.env.QCR_OCR_VERSION ||
       "unknown";
     const prText = prTextEnabled();
-    const fingerprint: OcrFingerprint = {
-      qcr_commit: process.env.QCR_BENCH_COMMIT ?? "unknown",
-      ocr_version: ocrVersion,
+    const fingerprint: OcrFingerprint = ocrFingerprint({
+      qcrCommit: process.env.QCR_BENCH_COMMIT ?? "unknown",
+      ocrVersion,
       model,
       effort,
+      verbosity: health["verbosity"],
       flags: flagsOcr,
-      ...(prText ? { pr_text: true as const } : {}),
-      ...authFingerprint(),
-    };
+      prText,
+      auth: authFingerprint(),
+    });
     const resume = f.has("--resume");
     mkdirSync(outDir, { recursive: true });
     const runFile = join(outDir, "run.json");
@@ -686,10 +705,7 @@ async function main(): Promise<number> {
       model,
       effort,
       verbosity: health["verbosity"] ?? null,
-      endpoint:
-        benchAuthMode() === "api-key"
-          ? "the public OpenAI API (API key) via the loopback bridge (bench/aacr/codex_bridge.py)"
-          : "ChatGPT Codex backend via the loopback bridge (bench/aacr/codex_bridge.py)",
+      endpoint: bridgeEndpoint(),
       flags: {
         concurrency: flagsOcr.concurrency,
         timeout_min: flagsOcr.timeoutMin,
@@ -1096,6 +1112,7 @@ async function main(): Promise<number> {
       const rounds = Number(f.get("--rounds") ?? "1");
       if (!Number.isInteger(rounds) || rounds < 1)
         throw new Error("--rounds must be a positive integer");
+      const concurrency = positiveIntFlag("--concurrency", f.get("--concurrency"), 3);
       const authSrc = f.get("--auth-src") ?? DEFAULTS.authSrc;
       const agentDir = f.get("--agent-dir") ?? DEFAULTS.agentDir;
       const timeoutMs = Number(f.get("--timeout-min") ?? "30") * 60_000;
@@ -1147,7 +1164,7 @@ async function main(): Promise<number> {
               cwd: tree,
               model,
               timeoutMs,
-              ...(runtime !== undefined ? { runtime } : {}),
+              runtime: needRuntime(runtime, "judge"),
               env: {
                 PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
                 HOME: process.env.HOME ?? "/tmp",
@@ -1180,12 +1197,18 @@ async function main(): Promise<number> {
           rmSync(tmpDir, { recursive: true, force: true });
         }
       };
-      await pool(cases, Number(f.get("--concurrency") ?? "3"), async (c) => {
+      await pool(cases, concurrency, async (c) => {
         if (authStop) return;
         try {
-          // A case host's pool synced the login just before starting it.
+          // A case host's pool synced the login just before starting it, for
+          // every round the case runs.
           if (!caseHost)
-            syncBenchAuth({ srcDir: authSrc, dstDir: agentDir, root, needMs: timeoutMs });
+            syncBenchAuth({
+              srcDir: authSrc,
+              dstDir: agentDir,
+              root,
+              needMs: judgeCaseBudgetMs(rounds, timeoutMs),
+            });
         } catch (err) {
           if (!(err instanceof AuthExpiring)) throw err;
           authStop = err.message;
@@ -1221,51 +1244,22 @@ async function main(): Promise<number> {
     for (const c of cases) byCase[c.instance_id] = judged[safeId(c.instance_id)] ?? [];
     // Scored under `model`: when judging, or when a report names one, a round
     // another judge model left in the dir is stale rather than averaged in.
-    const score = scoreRun(
-      defects,
-      cases.map((c) => c.instance_id),
-      byCase,
-      reviews,
-      f.cmd === "defect-judge" || f.get("--model") !== undefined ? model : undefined,
-    );
-    // Cost, from what the run itself recorded (both arms).
-    // A case that recorded no token counts is left out of the token average
-    // rather than counted as zero.
-    let tin = 0,
-      tout = 0,
-      tokened = 0;
-    const secs: number[] = [];
-    for (const c of cases) {
-      const p = join(outDir, "cases", safeId(c.instance_id), "case-summary.json");
-      if (!existsSync(p)) continue;
-      const s = JSON.parse(readFileSync(p, "utf8")) as { duration_seconds?: number };
-      const t = caseTokenCounts(s);
-      if (t) {
-        tin += t.input;
-        tout += t.output;
-        tokened++;
-      }
-      secs.push(s.duration_seconds ?? 0);
-    }
-    secs.sort((a, b) => a - b);
-    // Dollars the way pi prices them (src/bench/cost.ts): summed per call for
-    // our arm, the bridge's tokens at pi's rates for the case's model for the
-    // bridge arms (OCR, OpenCode, PR-Agent); Claude Code's own for its arm.
-    const dollars = runCostUsd(cases.map((c) => join(outDir, "cases", safeId(c.instance_id))));
-    const extra = secs.length
-      ? {
-          ...(tokened ? { tokensInPerPr: tin / tokened, tokensOutPerPr: tout / tokened } : {}),
-          medianMinPerPr: (secs[Math.floor(secs.length / 2)] ?? 0) / 60,
-          ...dollars,
-        }
-      : {};
+    const ids = cases.map((c) => c.instance_id);
+    const scoredAs = f.cmd === "defect-judge" || f.get("--model") !== undefined ? model : undefined;
+    const score = scoreRun(defects, ids, byCase, reviews, scoredAs);
+    // A report that names no model is attributed to the model its counted
+    // rounds name (null when they name none or several).
+    const judgeModel = scoredAs ?? countedJudgeModel(defects, ids, byCase, reviews);
+    // Cost, from what the run itself recorded (both arms), in pi's prices
+    // (src/bench/cost.ts `defectRunCost`).
+    const extra = defectRunCost(cases.map((c) => join(outDir, "cases", safeId(c.instance_id))));
     mkdirSync(judgeDir, { recursive: true });
     writeFileSync(
       join(judgeDir, "score.json"),
       JSON.stringify(
         {
           label,
-          model,
+          model: judgeModel,
           defect_set: defects.set,
           defect_set_version: defects.version,
           ...score,

@@ -28,6 +28,7 @@ import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import {
   preview,
   review,
+  type ResolvedTargetId,
   type ReviewOptions,
   type ReviewRouted,
   type ReviewRuntime,
@@ -51,6 +52,7 @@ import { allowNoEstimate, readModelChoice } from "@quickchatai/pi-quickreview/sr
 import { parseCoreConfig } from "@quickchatai/pi-quickreview/src/reviewconfig.js";
 import { contextFrom } from "@quickchatai/pi-quickreview/src/engine/context.js";
 import { reviewSdkRuntime } from "@quickchatai/pi-quickreview/src/engine/reviewsdk.js";
+import { liveRoundDir } from "@quickchatai/pi-quickreview/src/live/events.js";
 import { PiHost } from "@quickchatai/pi-quickreview/src/engine/pisdk.js";
 import type { Runtime } from "@quickchatai/pi-quickreview/src/engine/port.js";
 import { pricedFaux } from "./helpers/priced-faux.js";
@@ -328,6 +330,49 @@ describe("review(): the local review as a call", () => {
       },
     );
 
+  // A caller that claimed a target before the run read it (a detached run's
+  // start) is handed the target as resolved, before anything is spent.
+  // MUTATION: drop the `opts.confirmTarget` check in runPipeline
+  // (packages/pi-plugin/src/reviewapi.ts) — the run reviews whatever the
+  // arguments name now, a session starts, and this fails.
+  it(
+    "a target its caller does not confirm ends the run in the caller's words, before any session",
+    { timeout: 30_000 },
+    async () => {
+      const faux = pricedFaux(() => 0.25, { provider: "faux", models: [{ id: "m" }] });
+      const { runtime, created } = fauxRuntime(faux);
+      const opts = options("confirm", runtime);
+      const seen: ResolvedTargetId[] = [];
+      const r = await review(
+        { kind: "branch" },
+        {
+          ...opts,
+          confirmTarget: (t) => {
+            seen.push(t);
+            return "not the target this run claimed";
+          },
+        },
+      );
+      expect(r.exitCode, r.text).toBe(1);
+      expect(r.data).toMatchObject({ ok: false, errors: ["not the target this run claimed"] });
+      expect(created()).toBe(0);
+      expect(seen).toEqual([{ kind: "branch", repo: "local/confirm", branch: "feature" }]);
+      // a diff is handed over as the text the run read
+      const text = "--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1,1 +1,2 @@\n export const a = 1;\n+x\n";
+      seen.length = 0;
+      const d = await review(
+        { kind: "diff", diff: async () => text },
+        { ...opts, confirmTarget: (t) => (seen.push(t), "moved") },
+      );
+      expect(d.exitCode, d.text).toBe(1);
+      expect(seen).toEqual([{ kind: "diff", text }]);
+      expect(created()).toBe(0);
+      // a confirmed target runs on: the preview of one reads it as before
+      const p = await preview({ kind: "branch" }, { ...opts, confirmTarget: () => null });
+      expect(p.exitCode, p.text).toBe(0);
+    },
+  );
+
   it("preview() shows the plan and the price and starts nothing", { timeout: 30_000 }, async () => {
     const faux = pricedFaux(() => 0.25, { provider: "faux", models: [{ id: "m" }] });
     const { runtime, created } = fauxRuntime(faux);
@@ -346,6 +391,60 @@ describe("review(): the local review as a call", () => {
     expect(cwdAsks).toEqual([]);
     expect(existsSync(nowhere)).toBe(false);
   });
+
+  // The plan the person authorizes is read off the target's own head, not off
+  // the checkout they stand in. MUTATION: plan over `gitDir` again in reviewapi.ts
+  // (`planTree = gitDir`) — the style lens is missing from the plan, and this fails.
+  it(
+    "preview() plans over the target's head, not the checkout the caller stands in",
+    { timeout: 30_000 },
+    async () => {
+      const faux = pricedFaux(() => 0.25, { provider: "faux", models: [{ id: "m" }] });
+      const { runtime } = fauxRuntime(faux);
+      const opts = options("plan-head", runtime);
+      // the feature branch writes a style guide; the checkout is back on main
+      writeFileSync(
+        join(opts.repoDir, "STYLE.md"),
+        Array.from({ length: 20 }, (_, i) => `- rule ${i}: keep names short`).join("\n") + "\n",
+      );
+      git(opts.repoDir, "add", "-A");
+      git(opts.repoDir, "commit", "-q", "-m", "style guide");
+      git(opts.repoDir, "checkout", "-q", "main");
+      withoutCallerContext();
+      const r = await preview({ kind: "branch", base: "main", head: "feature" }, opts);
+      vi.restoreAllMocks();
+      expect(r.exitCode, r.text).toBe(0);
+      const lenses = (r.data["preview"] as { lenses: string[] }).lenses;
+      expect(lenses.some((l) => l.startsWith("pass-style"))).toBe(true);
+    },
+  );
+
+  // MUTATION: `finished` ignores the record's shape (drop `recordUsable` in
+  // reviewapi.ts) — the run reports "No findings" and advances the checkpoint,
+  // and this fails.
+  it(
+    "a findings record with no findings list is an unfinished review, not an empty one",
+    { timeout: 60_000 },
+    async () => {
+      const faux = pricedFaux(() => 0.25, { provider: "faux", models: [{ id: "m" }] });
+      const { runtime } = fauxRuntime(faux);
+      const opts = options("bad-record", runtime);
+      faux.appendResponses([
+        async () => {
+          const out = outDirOf(opts.runsDir);
+          writeFileSync(join(out, "findings-record.json"), JSON.stringify({ verdict: "APPROVE" }));
+          writeFileSync(join(out, "outcome.json"), outcome);
+          return fauxAssistantMessage("done");
+        },
+      ]);
+      withoutCallerContext();
+      const r = await review({ kind: "branch" }, opts);
+      vi.restoreAllMocks();
+      expect(r.exitCode, r.text).toBe(1);
+      expect(r.text).toMatch(/did not finish: the review's findings record has no findings list/);
+      expect(r.text).not.toMatch(/No findings\./);
+    },
+  );
 
   // MUTATION: drop the securityRequest spread from planRound's inputs
   // (packages/pi-plugin/src/reviewapi.ts) — the request plans nothing, and
@@ -655,6 +754,43 @@ describe("review(): the local review as a call", () => {
       const again = await review({ kind: "branch" }, second);
       expect(again.exitCode, again.text).toBe(0);
       expect(disposed).toBe(2);
+    },
+  );
+
+  // The runtime is built before the round starts, and its lens passes log
+  // beside the round's main log only if it is told where that is.
+  // MUTATION: build the runtime with `opts.runtime({ runDir })` again — this fails.
+  it(
+    "the runtime is asked for with the round's live log: the run dir, the session, the round and the main log's PR",
+    { timeout: 60_000 },
+    async () => {
+      const faux = pricedFaux(() => 0.25, { provider: "faux", models: [{ id: "m" }] });
+      const built = fauxRuntime(faux);
+      const asked: Array<Parameters<ReviewOptions["runtime"]>[0]> = [];
+      const opts = optionsOver("live-request", (req) => (asked.push(req), built.runtime));
+      faux.appendResponses([
+        async () => {
+          const out = outDirOf(opts.runsDir);
+          writeFileSync(join(out, "findings-record.json"), record);
+          writeFileSync(join(out, "outcome.json"), outcome);
+          return fauxAssistantMessage("done");
+        },
+      ]);
+      const r = await review({ kind: "branch" }, opts);
+      expect(r.exitCode, r.text).toBe(0);
+      expect(asked).toHaveLength(1);
+      const { runDir, live } = asked[0]!;
+      expect(live).toEqual({
+        root: runDir,
+        key: "review-feature",
+        round: 1,
+        pr: 0,
+        session: "review-feature",
+      });
+      // the very place the round's main log went
+      expect(existsSync(join(liveRoundDir(runDir, live!.key, live!.round), "main.jsonl"))).toBe(
+        true,
+      );
     },
   );
 

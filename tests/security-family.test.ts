@@ -77,16 +77,14 @@ describe("the security family", () => {
     expect(ALL_PASSES.at(-1)).toBe("pass-validate");
   });
 
-  // Membership is declared once: ALL_PASSES places the family by spreading
-  // SECURITY_FAMILY, so passes.ts spells each member's name exactly once.
-  // MUTATION: replace `...SECURITY_FAMILY,` in ALL_PASSES with the fourteen
-  // names written out — this fails.
+  // Family membership is declared once; ALL_PASSES derives from the planning table.
+  // MUTATION: replace Object.keys(LENS_PLANNING) with a copied array — this fails.
   it("is declared once: passes.ts names each member a single time", () => {
     const src = readFileSync(join(ROOT, "packages", "pi-plugin", "src", "passes.ts"), "utf8");
     // The chain lens is also CHAIN_PASS's value; the other thirteen decide.
     for (const lens of SECURITY_FAMILY.filter((l) => l !== CHAIN_PASS))
       expect(src.split(`"${lens}"`).length - 1, lens).toBe(1);
-    expect(src).toContain("...SECURITY_FAMILY,");
+    expect(src).toMatch(/ALL_PASSES[^=]*= Object\.keys\(LENS_PLANNING\)/);
   });
 
   // MUTATION: give LENS_FAMILIES.security its own copy of the list — this

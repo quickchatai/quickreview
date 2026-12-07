@@ -72,3 +72,14 @@ it("does not attribute an unused Makefile linter to a CI test target", () => {
   });
   expect(findCiLinters(dir)).toEqual([]);
 });
+it.each([".prettierrc.toml", "prettier.config.cjs"])(
+  "finds %s as a CI prettier config (spellings the repo facts already know)",
+  (config) => {
+    const dir = repo({
+      ".github/workflows/ci.yml":
+        "jobs:\n  fmt:\n    steps:\n      - run: npx prettier --check .\n",
+      [config]: "",
+    });
+    expect(findCiLinters(dir).find((t) => t.tool === "prettier")?.configs).toEqual([config]);
+  },
+);

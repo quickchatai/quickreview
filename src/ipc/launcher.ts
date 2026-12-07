@@ -10,9 +10,9 @@
 // to its number. pi and the shims under it read the capability with pread, as
 // anywhere else. The launch file's path is not a secret; the file is gone the
 // moment this runs.
-import { spawn } from "node:child_process";
+import { spawn, type StdioOptions } from "node:child_process";
 import { closeSync } from "node:fs";
-import { CAP_FD_INDEX, claimLaunchFile } from "./capability.js";
+import { CAP_FD_INDEX, claimLaunchFile, stdioWithCapability } from "./capability.js";
 
 export async function runLauncher(
   argv: readonly string[],
@@ -33,7 +33,7 @@ export async function runLauncher(
     return 3;
   }
   const child = spawn(cmd[0]!, cmd.slice(1), {
-    stdio: ["inherit", "inherit", "inherit", fd],
+    stdio: stdioWithCapability(["inherit", "inherit", "inherit"], fd) as StdioOptions,
     env: { ...env, QCR_IPC_CAP_FD: String(CAP_FD_INDEX) },
   });
   closeSync(fd); // the child holds its own copy

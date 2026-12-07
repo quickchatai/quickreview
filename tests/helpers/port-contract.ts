@@ -114,13 +114,32 @@ export function portContract(h: PortHarness): void {
     it("sent while a turn runs is queued, and runs behind that turn, in order", async () => {
       const s = await open("slow");
       const first = s.prompt("first");
-      expect(await s.followUp("second")).toEqual({ status: "queued" });
-      expect(await s.followUp("third")).toEqual({ status: "queued" });
+      expect(await s.followUp("second")).toMatchObject({ status: "queued" });
+      expect(await s.followUp("third")).toMatchObject({ status: "queued" });
       expect(s.stats().busy).toBe(true);
       await first;
       await pollUntil(() => !s.stats().busy, "the queue to drain");
       expect(h.delivered(dir)).toEqual(["first", "second", "third"]);
       expect(s.stats().turns).toBe(3);
+      await s.dispose();
+    });
+
+    // MUTATION: answer a queued follow-up with a bare { status: "queued" } — its
+    // turn's result is then only the session's last, which a later turn
+    // replaces, and this fails.
+    it("sent while a turn runs settles with its OWN turn's result, not the session's last", async () => {
+      const s = await open("slow");
+      const first = s.prompt("first");
+      const second = await s.followUp("second");
+      const third = await s.followUp("third");
+      expect(second.status).toBe("queued");
+      if (second.status !== "queued" || third.status !== "queued") return;
+      await first;
+      const r2 = await second.result!;
+      const r3 = await third.result!;
+      expect(r2).toMatchObject({ code: 0 });
+      expect(r2).not.toBe(r3);
+      expect(s.stats().last).toBe(r3);
       await s.dispose();
     });
 
@@ -226,7 +245,7 @@ export function portContract(h: PortHarness): void {
       const s = await open("hang");
       const turn = s.prompt("p");
       await pollUntil(() => h.delivered(dir).length === 1, "the turn to start");
-      expect(await s.followUp("queued")).toEqual({ status: "queued" });
+      expect(await s.followUp("queued")).toMatchObject({ status: "queued" });
       await s.dispose();
       await turn;
       expect(h.delivered(dir)).toEqual(["p"]);
@@ -321,6 +340,27 @@ export function portContract(h: PortHarness): void {
       const s = await open("spendy", { limits: { timeoutMs: 20_000, capUsd: 100 } });
       const r = await s.prompt("p", { capUsd: 0.5 });
       expect(r.capped).toBe(true);
+      await s.dispose();
+    });
+
+    // MUTATION: read a function's limits when the follow-up is queued (call it
+    // in `followUp`, not when the turn starts) — the queued turn below reads the
+    // session before the first turn settled, and this fails.
+    it("reads a queued follow-up's limits when its turn starts, not when it is queued", async () => {
+      const s = await open("slow");
+      const first = s.prompt("first");
+      const seen: number[] = [];
+      const limits = () => {
+        seen.push(s.stats().turns);
+        return { timeoutMs: 20_000 };
+      };
+      expect(await s.followUp("second", limits)).toMatchObject({ status: "queued" });
+      expect(seen).toEqual([]);
+      await first;
+      await pollUntil(() => !s.stats().busy, "the queue to drain");
+      // read once, after the turn ahead of it had settled
+      expect(seen).toEqual([1]);
+      expect(h.delivered(dir)).toEqual(["first", "second"]);
       await s.dispose();
     });
 

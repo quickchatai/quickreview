@@ -14,15 +14,7 @@
 // so this module loads no SDK. Two hosts hand one in: the `qcr scan` driver,
 // a disposable one-scan process (src/engine/caserunner-sdk.ts
 // `scanSdkCases`), and the pi plugin's /qcr-scan, inside the person's own pi.
-import {
-  appendFileSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import type { ExtensionFactory } from "@earendil-works/pi-coding-agent";
@@ -31,14 +23,12 @@ import { CASE_STOP_GRACE_MS } from "../casebudget.js";
 import { THINKING_LEVELS, splitModelSpec } from "../reviewconfig.js";
 import { AuthError, SCAN_CASE_AUTH_BUDGET_MS } from "../engine/auth.js";
 import {
-  TRANSCRIPT_RUNS_KEPT,
+  answerOutcome,
   caseReadout,
   leafEnv,
-  parseAgentFile,
-  pruneTranscripts,
+  admitAgent,
+  openTranscript,
   stderrExcerpt,
-  transcriptFile,
-  type AgentFile,
 } from "./caseread.js";
 import type { CaseOutcome, CaseRunner, CaseSpec } from "./scanports.js";
 import { foldAgentName } from "../types.js";
@@ -113,24 +103,6 @@ export function agentThinking(text: string): string | null {
   return level ?? null;
 }
 
-/** A transcript's path under `dir`, relative and absolute, with its run
- * directory made (and the old runs pruned when it is new); null when it cannot
- * be made. A transcript is evidence, never a reason to fail a case. */
-function openTranscript(dir: string, id: string): { rel: string; at: string } | null {
-  try {
-    const rel = transcriptFile(id);
-    const at = join(dir, rel);
-    const runDir = rel.includes("/") ? rel.slice(0, rel.indexOf("/")) : null;
-    const fresh = runDir !== null && !existsSync(join(dir, runDir));
-    mkdirSync(dirname(at), { recursive: true });
-    if (fresh) pruneTranscripts(dir, TRANSCRIPT_RUNS_KEPT, runDir);
-    writeFileSync(at, "", { mode: 0o600 });
-    return { rel, at };
-  } catch {
-    return null;
-  }
-}
-
 /** Where a case's session JSONL goes: `<run>/lens-sessions/<case>/` beside the
  * transcript `rel` names (`<run>/<case>.jsonl`). */
 export function caseSessionDir(transcriptDir: string, rel: string): string {
@@ -158,32 +130,15 @@ export function sdkCaseRunner(opts: SdkCaseRunnerOptions): CaseRunner {
       signal: AbortSignal,
       onCost?: (spentSoFar: number) => void,
     ): Promise<CaseOutcome> => {
-      if (!/^[a-z][a-z0-9-]*$/.test(spec.agent))
-        return {
-          ok: false,
-          reason: `not an agent name: ${JSON.stringify(spec.agent)}`,
-          cost_usd: 0,
-        };
       // The agent as named, else the one its name folds to: a plan written
       // under a tier's other spelling still finds the built variant.
-      let agent: AgentFile | null = null;
-      let built: string | null = null;
-      let fileLevel: string | null = null;
-      for (const name of new Set([spec.agent, foldAgentName(spec.agent)])) {
-        try {
-          const text = readFileSync(join(opts.agentsDir, `${name}.md`), "utf8");
-          agent = parseAgentFile(text);
-          fileLevel = agentThinking(text);
-        } catch {
-          continue;
-        }
-        built = name;
-        break;
-      }
-      if (built === null)
-        return { ok: false, reason: `no agent ${spec.agent} in ${opts.agentsDir}`, cost_usd: 0 };
-      if (agent === null || agent.name !== built)
-        return { ok: false, reason: `${built}.md is not an agent file`, cost_usd: 0 };
+      const admitted = admitAgent(opts.agentsDir, spec.agent, [
+        spec.agent,
+        foldAgentName(spec.agent),
+      ]);
+      if (!admitted.ok) return { ok: false, reason: admitted.reason, cost_usd: 0 };
+      const { agent } = admitted;
+      const fileLevel = agentThinking(admitted.text);
       // The agent's own spec, else the run's default. Neither, or one that
       // names only a level, is no model: the session is asked for none and
       // the runtime's host runs it on its route (a host with no route fails
@@ -325,9 +280,7 @@ export function sdkCaseRunner(opts: SdkCaseRunnerOptions): CaseRunner {
               cost_usd,
             };
           }
-          if (readout.final.trim() === "")
-            return { ok: false, reason: "the subagent gave no answer", cost_usd };
-          return { ok: true, output: readout.final, cost_usd, reads: readout.reads };
+          return answerOutcome(readout, cost_usd);
         })();
         try {
           return finish(await Promise.race([turn, gone]));

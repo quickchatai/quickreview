@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { LOCK_HELD_EXIT, LoginLockHeld } from "./lock.js";
 import { piOAuthRefresh } from "./pirefresh.js";
 import { LoginRefresher } from "./refresher.js";
+import { DEFAULT_LOGIN_MARGIN_MIN } from "./types.js";
 
 const log = (msg: string, extra?: unknown): void => {
   const tail =
@@ -23,14 +24,15 @@ const agentDir =
   process.env["QCR_LOGIN_AGENT_DIR"]?.trim() ||
   process.env["PI_CODING_AGENT_DIR"]?.trim() ||
   join(process.env["HOME"]?.trim() || homedir(), ".pi", "agent");
-const marginMin = Number(process.env["QCR_LOGIN_MARGIN_MIN"] ?? "90");
+const marginMin = Number(process.env["QCR_LOGIN_MARGIN_MIN"] ?? String(DEFAULT_LOGIN_MARGIN_MIN));
 const gid = Number(process.env["QCR_LOGIN_GID"] ?? "");
 
 try {
   const refresher = await LoginRefresher.start({
     agentDir,
     refresh: piOAuthRefresh,
-    marginMs: (Number.isFinite(marginMin) && marginMin > 0 ? marginMin : 90) * 60_000,
+    marginMs:
+      (Number.isFinite(marginMin) && marginMin > 0 ? marginMin : DEFAULT_LOGIN_MARGIN_MIN) * 60_000,
     gid: Number.isInteger(gid) && gid > 0 ? gid : undefined,
     log,
   });

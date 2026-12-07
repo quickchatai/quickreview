@@ -31,7 +31,7 @@
 //     `sessionGitConfigPins` in src/sessions.ts, which pins where git looks for
 //     configuration at spawn. The guard's job there is only to stop a caller
 //     RE-POINTING the pin (COMMAND_INJECTING_ENV).
-import { readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import type {
@@ -341,7 +341,7 @@ const GH_API_BODY_FLAGS: ReadonlySet<string> = new Set([
 ]);
 const GH_API_BODY_FLAG_ATTACHED = /^(--input|--field|--raw-field)=/;
 
-/**
+/*
  * The SHORT body flags, structurally rather than by spelling.
  *
  * The set above is complete by flag NAME, but a name is not a form:
@@ -353,12 +353,12 @@ const GH_API_BODY_FLAG_ATTACHED = /^(--input|--field|--raw-field)=/;
  *     gh api <path> -if event=APPROVE → POST
  *     gh api <path> -i                → GET
  *
- * So the rule is a shape, not more literals: any single-dash cluster
- * containing `f` or `F` carries a body;
- * `-i` alone contains neither, so `--include` keeps working. `-X`/`-XPOST`
+ * So the rule is a shape, not more literals: a single-dash cluster whose
+ * flag letters (read left to right, up to the first value-taking one) include
+ * `f` or `F` carries a body; the letters of an attached VALUE (`-HX-f`) are
+ * not flags. `-i` alone contains neither, so `--include` keeps working. `-X`/`-XPOST`
  * contain neither either, and are handled by the explicit-method branch.
  */
-const GH_API_SHORT_BODY_CLUSTER = /^-[A-Za-z]*[fF]/;
 
 /**
  * What method will this `gh api` invocation actually send?
@@ -389,11 +389,13 @@ function ghApiEffectiveMethod(args: string[]): string {
     }
     if (/^-[A-Za-z]/.test(a) && !a.startsWith("--")) {
       // A short cluster: switches, then at most one flag that takes the rest of
-      // the word (or the next word) as its value.
-      if (GH_API_SHORT_BODY_CLUSTER.test(a)) body = true;
+      // the word (or the next word) as its value. The body flags `f`/`F` count
+      // only as flags: a letter after another value-taking flag (`-HAccept:f`)
+      // is that flag's value, not a body.
       for (let k = 1; k < a.length; k++) {
         const ch = a[k]!;
         if (!"XHqtpfF".includes(ch)) continue;
+        if (ch === "f" || ch === "F") body = true;
         const rest = a.slice(k + 1);
         if (ch === "X") explicit = (rest || (args[j + 1] ?? "")).toUpperCase();
         if (rest === "") j++;
@@ -564,13 +566,17 @@ const GIT_READONLY_SUBVERBS: Readonly<Record<string, ReadonlySet<string>>> = {
  * much a relocator as the explicit pointers (`GIT_CONFIG_GLOBAL`,
  * `GIT_CONFIG_SYSTEM`).
  *
- * `-C <dir>` is deliberately NOT here. `-C` DOES reach config: it chdirs, git
- * then DISCOVERS the repository there and reads its config, arriving at the
- * same `diff.external`. It stays allowed because discovery requires a VALID
- * repository whose config the session controls, and `git init` and
- * `git clone` are both off the verb allowlist above — so the session cannot
- * create one. That is a real bound, but a different one from "cannot reach
- * config".
+ * `-C <dir>` is deliberately NOT here: the reviewer's own agents read with
+ * `git -C <worktree>`. `-C` DOES reach config: it chdirs, git then DISCOVERS
+ * the repository there and reads its config, arriving at the same
+ * `diff.external`. Discovery needs a repository the session cannot make
+ * (`git init` and `git clone` are off the verb allowlist) — but a PULL REQUEST
+ * can carry one: a directory holding `HEAD`, `objects/`, `refs/` and a
+ * `config` is a bare repository under any name (VERIFIED: `git -C <dir> diff`
+ * ran the `diff.external` that config named). So `checkGit` walks from where
+ * git will start — the cwd, moved by every `cd` and `-C` the guard can read —
+ * up to the first `.git`, and refuses a bare-repository shape met on the way
+ * (`discoversForeignRepository`); a directory it cannot read is refused.
  *
  * Options that can inject commands on either side of the verb. Top-level
  * `-c` is checked separately before the verb.
@@ -621,24 +627,142 @@ function isGitGrepPagerOpt(a: string): boolean {
   return false;
 }
 
-function checkGit(rawGitArgs: string[]): BashCheck {
-  // Judged as git RECEIVES them: bash removes inner quotes and backslashes
-  // before git parses an option, so `--up"load"-pack=…`, `--git-"dir"=…` and
-  // `--out"put"=…` are the options they spell.
-  const args = rawGitArgs.map(dequote).filter((a) => a.length > 0);
+/**
+ * Would git, started in `dir`, DISCOVER a repository the daemon did not make?
+ * Git looks for `.git` in the directory and each parent, and also accepts a
+ * directory that merely LOOKS like a bare repository (a `HEAD` file, `objects/`
+ * and `refs/`). A pull request can commit exactly that shape under any name,
+ * with a `config` of its own — `diff.external` there is a program the next
+ * `git diff` runs. So the walk goes up to the first `.git` (the daemon's
+ * clone or worktree) and refuses a bare-repository shape met on the way.
+ * A directory that does not exist is left to git to refuse.
+ */
+function discoversForeignRepository(dir: string): boolean {
+  let at: string;
+  try {
+    at = realpathSync.native(dir);
+  } catch {
+    return false;
+  }
+  for (;;) {
+    if (existsSync(posix.join(at, ".git"))) return false;
+    if (isBareRepositoryShape(at)) return true;
+    const up = posix.dirname(at);
+    if (up === at) return false;
+    at = up;
+  }
+}
+
+function isBareRepositoryShape(dir: string): boolean {
+  try {
+    return (
+      statSync(posix.join(dir, "HEAD")).isFile() &&
+      statSync(posix.join(dir, "objects")).isDirectory() &&
+      statSync(posix.join(dir, "refs")).isDirectory()
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** The first token after `git branch` that, in git's own option table, selects
+ * an action that writes: delete, move, copy, force, upstream, description. A
+ * short cluster is read letter by letter; a long option by any prefix git's
+ * parser would accept. */
+const GIT_BRANCH_WRITE_SHORT = /^-[a-zA-Z]*[dDmMcCfu]/;
+const GIT_BRANCH_WRITE_LONG = [
+  "delete",
+  "move",
+  "copy",
+  "force",
+  "set-upstream-to",
+  "unset-upstream",
+  "edit-description",
+];
+/** `git branch` options that put it in list mode, so a bare word after them is
+ * a pattern; without one, a bare word CREATES a branch (`git branch -v x`). */
+const GIT_BRANCH_LIST_MARKERS = new Set([
+  "-l",
+  "--list",
+  "-a",
+  "--all",
+  "-r",
+  "--remotes",
+  "--contains",
+  "--no-contains",
+  "--merged",
+  "--no-merged",
+  "--points-at",
+  "--show-current",
+]);
+
+function gitBranchWrites(rest: readonly string[]): string | null {
+  let positional = false;
+  let list = false;
+  let ended = false;
+  for (const t of rest) {
+    if (ended || !t.startsWith("-") || t === "-") {
+      positional = true;
+      continue;
+    }
+    if (t === "--") {
+      ended = true;
+      continue;
+    }
+    if (t.startsWith("--")) {
+      const name = t.slice(2).split("=")[0]!;
+      if (name.length > 0 && GIT_BRANCH_WRITE_LONG.some((l) => l.startsWith(name))) return t;
+      if (GIT_BRANCH_LIST_MARKERS.has(`--${name}`)) list = true;
+      continue;
+    }
+    if (GIT_BRANCH_WRITE_SHORT.test(t)) return t;
+    if (GIT_BRANCH_LIST_MARKERS.has(t) || /^-[a-zA-Z]*[lar]/.test(t)) list = true;
+  }
+  return positional && !list ? "a branch name" : null;
+}
+
+function checkGit(args: string[], repoCwd: string | null): BashCheck {
+  // `args` are git's argv as git RECEIVES it: the shell has removed inner
+  // quotes and backslashes (`--up"load"-pack=…` is `--upload-pack=…`) and cut
+  // the words where it cuts them (`"x log"` is one word).
   // Leading global options, before the verb.
   let i = 0;
+  // Where git will start: the command's cwd, moved by each `-C`. A repository
+  // the PR itself carries (a bare-repository shape under any directory name)
+  // is discovered from there, and its config is code.
+  let start: string | null = repoCwd;
   while (i < args.length && args[i]!.startsWith("-")) {
     if (/^-c(?:=|$)/.test(args[i]!) || GIT_COMMAND_INJECTING_OPTS.test(args[i]!)) {
       return block(
         `exec policy: 'git ${args[i]}' can hand git a command to run (alias/pager/sshCommand/diff.external) — the reviewer never executes anything`,
       );
     }
-    if (args[i] === "-C") i++; // a directory, not a verb — skip its value
+    if (args[i] === "-C") {
+      i++; // a directory, not a verb — skip its value
+      const dir = args[i];
+      if (dir !== undefined) {
+        start =
+          start === null || /[$`*?[~]/.test(dir)
+            ? null
+            : dir.startsWith("/")
+              ? posix.normalize(dir)
+              : posix.resolve(start, dir);
+      }
+    }
     i++;
   }
   const verb = args[i];
   if (verb === undefined) return { allowed: true }; // bare `git` prints usage
+  if (start === null) {
+    return block(
+      "exec policy: git would start in a directory the guard cannot read (a `cd` or `-C` through an expansion) — it could be a repository the pull request carries; name the directory",
+    );
+  }
+  if (discoversForeignRepository(start)) {
+    return block(
+      `exec policy: git would start in '${start}', which is (or sits in) a bare-repository-shaped directory the daemon did not create — its config is code. Read files with 'git show <rev>:<path>' from the daemon's worktree.`,
+    );
+  }
   // …and after it, where the program-naming and config-relocating forms are
   // equally effective. `-c` is excluded here: see the constant above.
   for (const a of args.slice(i + 1)) {
@@ -655,6 +779,26 @@ function checkGit(rawGitArgs: string[]): BashCheck {
     if (verb === "grep" && isGitGrepPagerOpt(a)) {
       return block(
         `exec policy: 'git grep ${a}' runs a program on the matching files — the reviewer never executes anything. Read the matches on stdout.`,
+      );
+    }
+  }
+  if (verb === "branch") {
+    const writes = gitBranchWrites(args.slice(i + 1));
+    if (writes !== null) {
+      return block(
+        `exec policy: 'git branch ${writes}' writes a ref — 'git branch' is only allowed in its read-only form (list)`,
+      );
+    }
+  }
+  if (verb === "remote") {
+    // `-v`/`--verbose` is a display modifier in front of the real action:
+    // `git remote -v add o <url>` adds, `-v set-url` rewrites, `-v rm` deletes.
+    let j = i + 1;
+    while (args[j] === "-v" || args[j] === "--verbose") j++;
+    const action = args[j];
+    if (j > i + 1 && action !== undefined && action !== "show" && action !== "get-url") {
+      return block(
+        `exec policy: 'git remote ${action}' after -v is not a read — only 'git remote [-v]', 'show' and 'get-url' are`,
       );
     }
   }
@@ -744,6 +888,11 @@ const COMMAND_INJECTING_ENV = new Set([
   "PYTHONSTARTUP",
   "NODE_OPTIONS",
   "PERL5OPT",
+  // rg's config file is read as extra arguments, so it can carry the `--pre`
+  // and `--hostname-bin` the reader-mode rules refuse on the command line.
+  // VERIFIED (ripgrep 15.2.0): RIPGREP_CONFIG_PATH=<file holding
+  // --pre=<cmd>> rg x f ran <cmd>.
+  "RIPGREP_CONFIG_PATH",
 ]);
 /** `GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0=!cmd` is `-c` by another name. */
 const COMMAND_INJECTING_ENV_RE = /^GIT_CONFIG_(KEY|VALUE)_\d+$/;
@@ -847,6 +996,9 @@ function checkSegment(
   depth: number,
   cwd: string | null,
   policy: GuardPolicy,
+  /** Where this segment's commands run, as far as the command's own `cd`s
+   * say: null when a `cd` named a directory the guard cannot read. */
+  repoCwd: string | null = policy.cwd,
 ): BashCheck {
   let i = 0;
   let afterEnv = false;
@@ -889,7 +1041,16 @@ function checkSegment(
       }
       if (lifted.kind === "unliftable") return block(lifted.reason);
     }
-    return checkProgram(raw, args, rawArgs, depth, textAfterWords(segment, i + 1), cwd, policy);
+    return checkProgram(
+      raw,
+      args,
+      rawArgs,
+      depth,
+      textAfterWords(segment, i + 1),
+      cwd,
+      policy,
+      repoCwd,
+    );
   }
   return { allowed: true }; // empty segment
 }
@@ -1014,7 +1175,7 @@ function bashCPayload(segment: string): LiftedPayload {
   let i = 0;
   while (i < words.length) {
     const w = words[i]!;
-    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w)) {
+    if (ASSIGNMENT_RE.test(w)) {
       i++;
       continue;
     }
@@ -1070,6 +1231,7 @@ function checkProgram(
   rawText: string | undefined,
   cwd: string | null,
   policy: GuardPolicy,
+  repoCwd: string | null = policy.cwd,
 ): BashCheck {
   // Sanctioned scripts, invoked directly.
   const direct = sanctionedScript(prog, cwd, policy);
@@ -1082,6 +1244,15 @@ function checkProgram(
   }
   const base = basenameOf(prog);
   if (base === "cd") return { allowed: true }; // builtin, argument is a path not a program
+  // The allowlists below are keyed by BASENAME, which is only the trusted
+  // program when the shell resolves the word to it. A word with a slash is run
+  // as that file, and `./cat`, `node_modules/.bin/rg` or `/tmp/x/git` is a file
+  // the session or the reviewed PR put there, not the system's reader.
+  if (prog.includes("/") && !TRUSTED_PROGRAM_DIRS.has(posix.dirname(posix.normalize(prog)))) {
+    return block(
+      `exec policy: '${prog}' names a program by a path the guard does not trust — the allowlist is for the system's own readers; write the bare name ('${base}') so the shell resolves it`,
+    );
+  }
   // Checked before the allowlist so the reason is the directive one, and
   // before `sh`/`bash`, which have their own narrower rules below.
   if (AGENT_SPAWNERS.has(base)) return block(`${AGENT_SPAWN_REASON} — '${base}' is blocked`);
@@ -1128,14 +1299,22 @@ function checkProgram(
     // backslashes are removed exactly (`dequote`); ANSI-C `$'…'` and locale
     // `$"…"` quoting can spell any byte (or a translated string), so a word
     // carrying either is refused rather than guessed at.
-    const unmodelled = args.find((a) => opensUnmodelledQuoting(a));
+    const unmodelled =
+      args.find((a) => opensUnmodelledQuoting(a)) ??
+      (rawText !== undefined && opensUnmodelledQuoting(rawText) ? rawText.trim() : undefined);
     if (unmodelled !== undefined) {
       return block(
         `exec policy: '${base}' argument ${unmodelled} uses $'…' or $"…" quoting, which the guard does not decode — spell it with plain quotes`,
       );
     }
-    if (base === "gh") return checkGh(args.map(dequote).filter((a) => a.length > 0));
-    return checkGit(args.filter((a) => a.length > 0));
+    // The words are cut where the SHELL cuts them (`shellWords` reads quotes),
+    // never at every blank: `git -C "x log" push` is `-C`, `x log`, `push`, and
+    // a whitespace split reads `log"` as the verb.
+    const words = (rawText !== undefined ? shellWords(rawText).words : args.map(dequote)).filter(
+      (a) => a.length > 0,
+    );
+    if (base === "gh") return checkGh(words);
+    return checkGit(words, repoCwd);
   }
   if (base === "xargs") {
     // xargs contributes arguments the guard cannot inspect. Classify its own
@@ -1162,6 +1341,7 @@ function checkProgram(
       rawText === undefined ? undefined : textAfterWords(rawText, from),
       cwd,
       policy,
+      repoCwd,
     );
     if (!checked.allowed) return checked;
     const reader = basenameOf(dequote(target));
@@ -1170,10 +1350,21 @@ function checkProgram(
         `exec policy: 'xargs ${reader}' can receive executable or output operands from stdin — use a direct, fully specified reader invocation`,
       );
     }
+    if (reader === "sed") {
+      // Without an explicit script option the FIRST operand is the script, and
+      // stdin (appended after the closing `--`) would supply it: the guard
+      // approved a scriptless `sed -n --` and xargs then ran `sed -n -- 'e cmd'`.
+      const sedArgs = args.slice(from).map(dequote);
+      const upToEnd = sedArgs.indexOf("--");
+      const opts = upToEnd < 0 ? sedArgs : sedArgs.slice(0, upToEnd);
+      if (!sedNamesItsScript(opts)) {
+        return block(
+          "exec policy: 'xargs sed' without a script before the closing '--' — stdin would supply the script itself, which the guard cannot read",
+        );
+      }
+    }
     if (["sed", "sort", "git", "gh", "rg"].includes(reader)) {
-      const replaces = args
-        .slice(0, at)
-        .some((a) => /^(?:-[a-zA-Z]*[Ii]|--replace)/.test(dequote(a)));
+      const replaces = args.slice(0, at).some((a) => xargsAsksReplacement(dequote(a)));
       if (replaces || dequote(args[args.length - 1] ?? "") !== "--") {
         return block(
           `exec policy: 'xargs ${reader}' without a closing '--' or with replacement — stdin must only supply file operands after all checked options`,
@@ -1196,6 +1387,56 @@ function checkProgram(
   return block(`exec policy: '${base}' is not an allowed read-only command`);
 }
 
+/** A sed option that names the script (`-e`, `-ne`, `--expression`, `--expr=`),
+ * so every operand after the options is an input file. */
+const SED_EXPLICIT_SCRIPT_OPT =
+  /^(?:-[nrEsuz]*e|--e(?:x(?:p(?:r(?:e(?:s(?:s(?:i(?:o(?:n)?)?)?)?)?)?)?)?)?(?:=|$))/;
+
+/** Do these sed words, up to xargs' closing `--`, already carry the script — an
+ * explicit `-e`, or the first operand — so that what stdin appends is only
+ * input files? The checked invocation has already parsed that script. */
+function sedNamesItsScript(opts: readonly string[]): boolean {
+  for (let k = 0; k < opts.length; k++) {
+    const w = opts[k]!;
+    if (SED_EXPLICIT_SCRIPT_OPT.test(w)) return true;
+    if (/^-[nrEsuz]*l$/.test(w) || w === "--line-length")
+      k++; // a value, not a script
+    else if (!w.startsWith("-") || w === "-") return true;
+  }
+  return false;
+}
+
+/** The directories the shell's own readers live in: the only places a
+ * path-qualified program word may name an allowlisted program. */
+const TRUSTED_PROGRAM_DIRS: ReadonlySet<string> = new Set([
+  "/bin",
+  "/sbin",
+  "/usr/bin",
+  "/usr/sbin",
+  "/usr/local/bin",
+]);
+
+/**
+ * Does this xargs option word ask for replacement, which puts stdin text
+ * ANYWHERE in the program's argv — before a closing `--` too? `-I`/`-i`
+ * anywhere in a short cluster, digits included (`-0I{}` is `-0 -I{}`), and
+ * `--replace` under any prefix getopt accepts (`--repl`, `--re`: no other
+ * xargs long option starts with `r`). VERIFIED (GNU findutils 4.11):
+ * `xargs -0I{} sort {} --` and `xargs --repl sort {} --` each wrote the file
+ * stdin named through `sort -o`. Fails closed: `-nI` (n's value) is read as
+ * replacement too.
+ */
+function xargsAsksReplacement(option: string): boolean {
+  const long = /^--([a-z-]+)(?:=|$)/.exec(option);
+  if (long) return "replace".startsWith(long[1]!);
+  return /^-[a-zA-Z0-9]*[Ii]/.test(option);
+}
+
+/** Stands in the outer command where a substitution's output goes. A `$` word,
+ * so every rule that refuses what it cannot read refuses it, and no program
+ * name is ever spelled by it. */
+const SUBSTITUTION_VALUE = "$__SUBST__";
+
 /** Quote/substitution-aware segment splitter (a quote-blind split shreds
  * `rg 'a|b'` on the quoted pipe and vets pattern fragments as programs). Rules:
  *  - single quotes: everything inside is literal;
@@ -1210,6 +1451,14 @@ export function splitShellSegments(cmd: string): string[] {
   let cur = "";
   let q: "'" | '"' | null = null;
   const substStack: Array<"'" | '"' | null> = [];
+  // What the OUTER command held when a substitution opened, so the text after
+  // the closing `)` continues THAT command (as `$SUBST_VALUE` stands where the
+  // substitution was) instead of starting a command of its own: `cat $(x) file`
+  // is `cat` with a file operand, and `$(x) -rf` is a command named by a
+  // substitution. Without it a trailing operand was vetted as a program, and
+  // a `sed` whose whole script is the substitution looked scriptless.
+  const outerStack: string[] = [];
+  let backtickOuter: string | null = null;
   const push = (): void => {
     segs.push(cur);
     cur = "";
@@ -1239,6 +1488,7 @@ export function splitShellSegments(cmd: string): string[] {
     if (ch === "$" && cmd[i + 1] === "(") {
       substStack.push(q);
       q = null;
+      outerStack.push(cur);
       push();
       i++;
       continue;
@@ -1246,10 +1496,18 @@ export function splitShellSegments(cmd: string): string[] {
     if (ch === ")" && substStack.length > 0) {
       q = substStack.pop()!;
       push();
+      cur = (outerStack.pop() ?? "") + SUBSTITUTION_VALUE;
       continue;
     }
     if (ch === "`") {
-      push();
+      if (backtickOuter === null) {
+        backtickOuter = cur;
+        push();
+      } else {
+        push();
+        cur = backtickOuter + SUBSTITUTION_VALUE;
+        backtickOuter = null;
+      }
       continue;
     }
     if (q === '"') {
@@ -1415,8 +1673,8 @@ export function defaultSecretPathContext(
   cwd: string,
 ): SecretPathContext {
   const home = homeFor(env);
-  const xdg = (env.XDG_CONFIG_HOME ?? "").trim() || `${home}/.config`;
-  const install = (env.QCR_INSTALL ?? "").trim() || "default";
+  const xdg = xdgConfigHome(env, home);
+  const install = qcrInstall(env);
   const configOverride = (env.QCR_CONFIG_HOME ?? "").trim();
   const configDir = configOverride.startsWith("/")
     ? configOverride.replace(/\/+$/, "")
@@ -1455,6 +1713,17 @@ function defaultRunDirs(env: Readonly<Record<string, string | undefined>>): stri
 
 function homeFor(env: Readonly<Record<string, string | undefined>>): string {
   return (env.HOME ?? "").trim() || "/root";
+}
+
+/** The ONE default for `$XDG_CONFIG_HOME`: directory protection and shell-word
+ * expansion both resolve it here, so the two cannot name different paths. */
+function xdgConfigHome(env: Readonly<Record<string, string | undefined>>, home: string): string {
+  return (env.XDG_CONFIG_HOME ?? "").trim() || `${home}/.config`;
+}
+
+/** The ONE default for `$QCR_INSTALL` (see `xdgConfigHome`). */
+function qcrInstall(env: Readonly<Record<string, string | undefined>>): string {
+  return (env.QCR_INSTALL ?? "").trim() || "default";
 }
 
 function expandTilde(p: string, home: string): string {
@@ -1583,14 +1852,7 @@ function checkAppSecretWords(cmd: string, ctx: SecretPathContext): BashCheck {
     }
     // A `cd` moves where every later relative word lands. Approximate on
     // purpose (a subshell's cd leaks forward here) — that errs toward refusal.
-    const p = programIndex(words);
-    if (p >= 0 && basenameOf(dequoteShellWord(words[p]!)) === "cd") {
-      const target = words.slice(p + 1).find((w) => !w.startsWith("-"));
-      if (target !== undefined) {
-        const t = expandShellWord(dequoteShellWord(target), ctx.env);
-        if (!/[*?[$]/.test(t)) cwd = posix.resolve(cwd, t);
-      }
-    }
+    cwd = cwdAfterSegment(words, cwd, (t) => expandShellWord(t, ctx.env));
   }
   return { allowed: true };
 }
@@ -1604,6 +1866,23 @@ function programIndex(words: readonly string[]): number {
     while (p < words.length && (words[p]!.startsWith("-") || ASSIGNMENT_RE.test(words[p]!))) p++;
   }
   return p < words.length ? p : -1;
+}
+
+/** Where a segment leaves the shell's directory: a `cd <target>` moves it to
+ * the (dequoted, then `expand`ed) target unless that target is a glob or an
+ * unexpanded `$`, which cannot be resolved here. Shared by the secret and the
+ * proc scanners so directory tracking is fixed in one place. */
+function cwdAfterSegment(
+  words: readonly string[],
+  cwd: string,
+  expand: (dequoted: string) => string,
+): string {
+  const p = programIndex(words);
+  if (p < 0 || basenameOf(dequoteShellWord(words[p]!)) !== "cd") return cwd;
+  const target = words.slice(p + 1).find((w) => !w.startsWith("-"));
+  if (target === undefined) return cwd;
+  const t = expand(dequoteShellWord(target));
+  return /[*?[$]/.test(t) ? cwd : posix.resolve(cwd, t);
 }
 
 /** Which words of a segment are a pattern/script argument of grep/rg/sed. */
@@ -1681,8 +1960,8 @@ function expandShellWord(w: string, env: SecretPathContext["env"]): string {
   const home = homeFor(env);
   const vars: Record<string, string> = {
     HOME: home,
-    XDG_CONFIG_HOME: (env.XDG_CONFIG_HOME ?? "").trim() || `${home}/.config`,
-    QCR_INSTALL: (env.QCR_INSTALL ?? "").trim() || "default",
+    XDG_CONFIG_HOME: xdgConfigHome(env, home),
+    QCR_INSTALL: qcrInstall(env),
   };
   const out = w.replace(
     /\$\{?(HOME|XDG_CONFIG_HOME|QCR_INSTALL)\}?(?![A-Za-z0-9_])/g,
@@ -1975,14 +2254,7 @@ export function checkProcSecrets(cmd: string, cwd: string): BashCheck {
         const res = judgeProcWord(words[i]!, at);
         if (!res.allowed) return res;
       }
-      const p = programIndex(words);
-      if (p >= 0 && basenameOf(dequoteShellWord(words[p]!)) === "cd") {
-        const target = words.slice(p + 1).find((w) => !w.startsWith("-"));
-        if (target !== undefined) {
-          const t = dequoteShellWord(target);
-          if (!/[*?[$]/.test(t)) at = posix.resolve(at, t);
-        }
-      }
+      at = cwdAfterSegment(words, at, (t) => t);
     }
   }
   return { allowed: true };
@@ -2049,7 +2321,23 @@ const GIT_CONFIG_SURFACE_RE = [
  * — ask ONE question, and a future third caller cannot ask a narrower one.
  */
 function protectedPathSpelling(path: string): string {
-  return path.replace(/^['"]+|['"]+$/g, "").replace(/\/+$/, "");
+  const bare = path.replace(/^['"]+|['"]+$/g, "");
+  if (bare.length === 0) return "";
+  // One path, one spelling: `a//b`, `a/./b` and `a/x/../b` open the same file
+  // as `a/b`, and the shapes below are written for the plain form. Lexical
+  // only (a symlink is the write veto's stated residual), and a leading `..`
+  // is kept: it climbs out of whatever the shape would have named.
+  const absolute = bare.startsWith("/");
+  const kept: string[] = [];
+  for (const part of bare.split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === ".." && kept.length > 0 && kept[kept.length - 1] !== "..") {
+      kept.pop();
+      continue;
+    }
+    kept.push(part);
+  }
+  return (absolute ? "/" : "") + kept.join("/");
 }
 
 export function isGitConfigSurface(path: string): boolean {
@@ -2146,8 +2434,17 @@ export const POLICY_SURFACE_DIRS = [
 /** Policy files named by their PATH under the sandbox root, not a bare name:
  * the review core's export map decides which compiled guard and gate an
  * `@quickchatai/pi-quickreview/...` import loads (every shim, every worker),
- * while a package.json anywhere else is no policy at all. */
-export const POLICY_SURFACE_PATHS = ["packages/pi-plugin/package.json"] as const;
+ * while a package.json anywhere else is no policy at all. The map has two
+ * names: the workspace package `packages/pi-plugin/`, and the core as a
+ * dependency, `node_modules/@quickchatai/pi-quickreview/` — in a checkout and
+ * the image a link to the first, in an npm-installed app the core itself,
+ * wherever that install's node_modules sits (as a SHAPE, the name after any
+ * prefix, so `/usr/lib/node_modules/…/node_modules/@quickchatai/
+ * pi-quickreview/package.json` is the same entry). */
+export const POLICY_SURFACE_PATHS = [
+  "packages/pi-plugin/package.json",
+  "node_modules/@quickchatai/pi-quickreview/package.json",
+] as const;
 
 function escapeRe(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -2276,7 +2573,7 @@ function memoryScopeWriteBlock(path: string): BashCheck {
 /** Veto reason for a policy-surface write target. */
 function policySurfaceWriteBlock(path: string): BashCheck {
   return block(
-    `exec policy: '${path}' is part of this system's own policy surface (config.toml, scripts/, dist/, extensions/, prompts/agents/seeds, .pi/) — writing it reconfigures the posting guards, the mutation gate or the compiled boundary itself. The reviewer reads code; it never edits its own controls.`,
+    `exec policy: '${path}' is part of this system's own policy surface (config.toml, scripts/, dist/, extensions/, prompts/agents/seeds, .pi/, the review core's package.json) — writing it reconfigures the posting guards, the mutation gate or the compiled boundary itself. The reviewer reads code; it never edits its own controls.`,
   );
 }
 
@@ -2320,6 +2617,9 @@ const PROTECTED_COMPONENT_NAMES: readonly string[] = [
   ...POLICY_SURFACE_FILES,
   ...DYNAMIC_POLICY_FILES,
   ...POLICY_SURFACE_DIRS,
+  // a whole path's every component, so `packages/pi-plugin/packag?.json` and
+  // `node_modules/@quickchatai/pi-quick*/package.json` reach the export map
+  ...POLICY_SURFACE_PATHS.flatMap((p) => p.split("/")),
   ...MEMORY_SCOPE_SURFACE.map((p) => p.replace(/\/$/, "")),
   `${MEMORY_SCOPE_SURFACE[1]}.tmp-1`,
   ...DELIVERY_SURFACE.filter((p) => p.endsWith("/")).map((p) => p.slice(0, -1)),
@@ -2348,6 +2648,57 @@ function possibleWakePattern(part: string): boolean {
   return ".tmp-".startsWith(tail) || tail.startsWith(".tmp-");
 }
 
+/** Can this pattern component expand onto the retired list's atomic-write temp
+ * (`retired-uris.json.tmp-<pid>`)? One representative name stands for the
+ * family in PROTECTED_COMPONENT_NAMES, which a pattern pinning the pid
+ * (`…tmp-424?`) never matches. So the pattern is walked against the family's
+ * fixed stem: when its tokens can consume the whole stem (a `*` absorbing
+ * what it must), whatever tokens remain can spell the pid. */
+function possibleRetiredTempPattern(part: string): boolean {
+  if (!GLOB_CHARS.test(part)) return false;
+  const stem = `${MEMORY_SCOPE_SURFACE[1]}.tmp-`;
+  // Anchored by the family's own spelling: a pattern with no literal run of
+  // four characters from the stem (`*.txt`) names nothing of the family.
+  if (!part.split(/\*|\?|\[[^\]]*\]/).some((run) => run.length >= 4 && stem.includes(run)))
+    return false;
+  type Token = { star: true } | { star: false; match: (ch: string) => boolean };
+  const tokens: Token[] = [];
+  for (let i = 0; i < part.length; i++) {
+    const c = part[i]!;
+    if (c === "*") tokens.push({ star: true });
+    else if (c === "?") tokens.push({ star: false, match: () => true });
+    else if (c === "[" && part.indexOf("]", i + 2) > 0) {
+      const close = part.indexOf("]", i + 2);
+      const re = globToRegex(part.slice(i, close + 1));
+      tokens.push({ star: false, match: (ch) => re.test(ch) });
+      i = close;
+    } else {
+      const lit = c === "\\" ? (part[++i] ?? "") : c;
+      tokens.push({ star: false, match: (ch) => ch === lit });
+    }
+  }
+  // reach[t] = the stem offsets the first t tokens can have consumed.
+  const reach: Set<number>[] = Array.from({ length: tokens.length + 1 }, () => new Set<number>());
+  reach[0]!.add(0);
+  for (let t = 0; t <= tokens.length; t++) {
+    const here = reach[t]!;
+    const queue = [...here];
+    const tok = tokens[t];
+    for (let at = queue.pop(); at !== undefined; at = queue.pop()) {
+      if (at === stem.length) return true;
+      if (tok === undefined) continue;
+      if (tok.star) {
+        reach[t + 1]!.add(at); // the star matches nothing more
+        if (!here.has(at + 1)) {
+          here.add(at + 1); // or one more stem character
+          queue.push(at + 1);
+        }
+      } else if (tok.match(stem[at]!)) reach[t + 1]!.add(at + 1);
+    }
+  }
+  return false;
+}
+
 /** The protected path a redirection-target PATTERN can expand onto, or null
  * (also null for a target with no pattern syntax at all). */
 export function protectedPatternHit(target: string): string | null {
@@ -2367,7 +2718,12 @@ export function protectedPatternHit(target: string): string | null {
     if (next.length > PATTERN_CANDIDATE_CAP) return target;
     paths = next;
   }
-  return paths.find((p) => isProtectedWriteTarget(p)) ?? null;
+  // A named hit gives the more specific refusal; the temp family, which one
+  // representative name cannot stand for, is the fallback.
+  return (
+    paths.find((p) => isProtectedWriteTarget(p)) ??
+    (possibleRetiredTempPattern(parts[parts.length - 1]!) ? target : null)
+  );
 }
 
 /** One redirection target (dequoted), judged literally and as a pattern. */
@@ -2487,14 +2843,20 @@ export function checkProtectedWrites(cmd: string): BashCheck {
   // rewrites a file named as a plain argument. When it is in play EVERY token
   // is a candidate target; being over-broad here costs a refusal on a command
   // that also mentions a protected path, which no legitimate read does.
-  const sedInPlace =
-    tokens.some((t) => /(^|\/)sed$/.test(t)) &&
-    tokens.some(
+  // Read PER pipeline stage: `grep -i x config.toml | sed p` is a case-blind
+  // grep and a plain sed, not an in-place edit of config.toml.
+  const sedStageTokens = new Set<string>();
+  for (const stage of splitShellSegments(normalizeRedirections(cmd))) {
+    const st = stage.split(/\s+/).filter((t) => t.length > 0);
+    const hasSed = st.some((t) => /(^|\/)sed$/.test(t));
+    const inPlace = st.some(
       (t) =>
         /^-[a-zA-Z]*i([a-zA-Z]*)?([.'"].*)?$/.test(t) ||
         t === "--in-place" ||
         t.startsWith("--in-place="),
     );
+    if (hasSed && inPlace) for (const t of st) sedStageTokens.add(t);
+  }
   for (let i = 0; i < tokens.length; i++) {
     const t = tokens[i]!;
     // `> path`, `>> path` — target is the next token. Tested BEFORE the
@@ -2513,7 +2875,8 @@ export function checkProtectedWrites(cmd: string): BashCheck {
       if (isProtectedWriteTarget(target)) return protectedWriteBlock(target);
       continue;
     }
-    if (sedInPlace && isProtectedWriteTarget(dequote(t))) return protectedWriteBlock(dequote(t));
+    if (sedStageTokens.has(t) && isProtectedWriteTarget(dequote(t)))
+      return protectedWriteBlock(dequote(t));
   }
   // The whitespace scan above is quote-blind on purpose (over-broad: a quoted
   // `> config.toml` inside a pattern is refused too) and therefore cannot see
@@ -2615,14 +2978,30 @@ export function checkBashCommand(
   // so the per-segment walk below never sees it.
   const protectedWrite = checkProtectedWrites(normalized);
   if (!protectedWrite.allowed) return protectedWrite;
+  // Where each segment's commands run, for the one rule that needs it (the
+  // repository git discovers from there). A `cd` to a word the guard can read
+  // moves it; a `cd` through an expansion makes it unknown, and git then
+  // refuses to run from it.
+  let at: string | null = cwd ?? policy.cwd;
   for (const segment of splitShellSegments(normalized)) {
     const tokens = segment
       .trim()
       .split(/\s+/)
       .filter((t) => t.length > 0);
     if (tokens.length === 0) continue;
-    const res = checkSegment(segment, tokens, depth, scriptCwd, policy);
+    const res = checkSegment(segment, tokens, depth, scriptCwd, policy, at);
     if (!res.allowed) return res;
+    const words = shellWords(segment).words;
+    const p = programIndex(words);
+    if (p >= 0 && basenameOf(words[p]!) === "cd") {
+      const target = words.slice(p + 1).find((w) => w !== "--" && !w.startsWith("-"));
+      at =
+        at === null || target === undefined || /[$`*?[~]/.test(target)
+          ? null
+          : target.startsWith("/")
+            ? posix.normalize(target)
+            : posix.resolve(at, target);
+    }
   }
   return { allowed: true };
 }
@@ -2665,6 +3044,12 @@ function longOptionPrefixes(name: string, min: number): string {
   for (let n = min; n <= name.length; n++) out.push(name.slice(0, n));
   return out.join("|");
 }
+
+/** uniq's long options that take their value as the NEXT word. getopt_long
+ * accepts any unique prefix, so `--skip-f 1` is `--skip-fields 1`. */
+const UNIQ_VALUE_LONG_OPTS = new RegExp(
+  `^--(?:${longOptionPrefixes("skip-fields", 6)}|${longOptionPrefixes("skip-chars", 6)}|${longOptionPrefixes("check-chars", 2)})$`,
+);
 
 const READER_MODE_RULES: Readonly<Record<string, ReaderModeRule>> = {
   // -exec/-ok run a command; -delete removes files; the -fprint family writes
@@ -2807,11 +3192,29 @@ export function sedScriptDanger(script: string): string | null {
   const skipBlank = () => {
     while (i < s.length && /[ \t]/.test(at())) i++;
   };
+  // The end of the bracket expression opened at `k` (`[a/b]`, `[^]x]`,
+  // `[[:alpha:]/]`), or -1 when none closes: the delimiter does not end a
+  // regex inside one (`s/[/]/_/` is GNU sed's own idiom), so reading it as the
+  // delimiter shifts the flag scan into the replacement text.
+  const bracketEnd = (k: number): number => {
+    let j = k + 1;
+    if (s[j] === "^") j++;
+    if (s[j] === "]") j++;
+    for (; j < s.length; j++) {
+      const c = s[j]!;
+      if (c === "]") return j;
+      if (c === "[" && /[:.=]/.test(s[j + 1] ?? "")) {
+        const close = s.indexOf(`${s[j + 1]}]`, j + 2);
+        if (close < 0) return -1;
+        j = close + 1;
+      }
+    }
+    return -1;
+  };
   // A delimited part (`/re/`, `\cREc`, an s or y part): up to the next
-  // unescaped delimiter. Brackets are not special here: a misread there only
-  // moves where the flags are scanned from, and the flag scan runs to the end
-  // of the command.
-  const delimited = (d: string): boolean => {
+  // unescaped delimiter. A REGEX part skips bracket expressions; the flag scan
+  // runs to the end of the command either way.
+  const delimited = (d: string, regex = false): boolean => {
     while (i < s.length) {
       const c = at();
       if (c === "\\") {
@@ -2819,15 +3222,23 @@ export function sedScriptDanger(script: string): string | null {
         continue;
       }
       if (c === "\n" && d !== "\n") return false;
+      if (regex && c === "[" && d !== "[") {
+        const end = bracketEnd(i);
+        if (end >= 0) {
+          i = end + 1;
+          continue;
+        }
+      }
       i++;
       if (c === d) return true;
     }
     return false;
   };
   // The two delimited parts of an `s` or `y` command; true when they cannot be
-  // read (no usable delimiter, or either part unterminated).
-  const badSedDelimiter = (d: string): boolean =>
-    d === "" || d === "\\" || d === "\n" || !delimited(d) || !delimited(d);
+  // read (no usable delimiter, or either part unterminated). `s`'s first part
+  // is a regex; `y`'s is a character list.
+  const badSedDelimiter = (d: string, regex = false): boolean =>
+    d === "" || d === "\\" || d === "\n" || !delimited(d, regex) || !delimited(d);
   const address = (): boolean => {
     const c = at();
     if (/[0-9]/.test(c)) {
@@ -2845,7 +3256,7 @@ export function sedScriptDanger(script: string): string | null {
     if (c === "/" || c === "\\") {
       const d = c === "/" ? "/" : at(i + 1);
       i += c === "/" ? 1 : 2;
-      if (d === "" || d === "\n" || !delimited(d)) return false;
+      if (d === "" || d === "\n" || !delimited(d, true)) return false;
       while (/[IM]/.test(at())) i++;
       return true;
     }
@@ -2925,7 +3336,7 @@ export function sedScriptDanger(script: string): string | null {
       case "s": {
         const d = at();
         i++;
-        if (badSedDelimiter(d)) return "an s command the guard cannot read";
+        if (badSedDelimiter(d, true)) return "an s command the guard cannot read";
         // The flags: everything up to the end of the command. GNU's flags are
         // g p N i I m M e w — `e` runs the pattern space as a command, `w`
         // writes a file.
@@ -2981,7 +3392,9 @@ export function sedWords(text: string): string[] | null {
       for (; i < text.length && text[i] !== '"'; i++) {
         const d = text[i]!;
         if (d === "$" || d === "`") return null;
-        if (d === "\\" && /["\\$`\n]/.test(text[i + 1] ?? "")) cur += text[++i]!;
+        if (d === "\\" && text[i + 1] === "\n")
+          i++; // bash drops a continuation here too
+        else if (d === "\\" && /["\\$`]/.test(text[i + 1] ?? "")) cur += text[++i]!;
         else cur += d;
       }
       if (i >= text.length) return null;
@@ -3006,6 +3419,77 @@ export function sedWords(text: string): string[] | null {
   }
   if (inWord) out.push(cur);
   return out;
+}
+
+/** Does `text` carry a glob character or a brace group outside quotes and
+ * escapes — a word bash expands into a list of paths? */
+function hasUnquotedPattern(text: string): boolean {
+  let q: "'" | '"' | null = null;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]!;
+    if (q === "'") {
+      if (c === "'") q = null;
+      continue;
+    }
+    if (c === "\\") {
+      i++;
+      continue;
+    }
+    if (q === '"') {
+      if (c === '"') q = null;
+      continue;
+    }
+    if (c === "'" || c === '"') q = c;
+    else if (c === "*" || c === "?" || c === "[" || c === "{") return true;
+  }
+  return false;
+}
+
+/** Does a word of `text` BEGIN with a shell expansion (`$X`, `$(…)`, a
+ * backtick, `"$X"`), or carry one right after leading dashes (`--$X`,
+ * `--pre=$X` is a value and is judged by the option it follows)? Only the
+ * shapes that can spell an option; a `$` inside a pattern word is text. */
+function expandsInOptionPosition(text: string): boolean {
+  let q: "'" | '"' | null = null;
+  let atStart = true; // at the first character of a word
+  let dashes = false; // only dashes so far in this word
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]!;
+    if (q === "'") {
+      if (c === "'") q = null;
+      continue;
+    }
+    if (c === "\\") {
+      i++;
+      atStart = false;
+      dashes = false;
+      continue;
+    }
+    const expansion = c === "`" || (c === "$" && /[A-Za-z_{(@*#?$!0-9-]/.test(text[i + 1] ?? ""));
+    if (expansion && (atStart || dashes)) return true;
+    if (q === '"') {
+      if (c === '"') q = null;
+      else {
+        atStart = false;
+        if (c !== "-") dashes = false;
+      }
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      q = c;
+      continue; // a quote opens a word without ending "at start"
+    }
+    if (/\s/.test(c)) {
+      atStart = true;
+      dashes = false;
+      continue;
+    }
+    if (atStart) {
+      dashes = c === "-";
+      atStart = false;
+    } else if (c !== "-") dashes = false;
+  }
+  return false;
 }
 
 /**
@@ -3052,6 +3536,19 @@ export function checkReaderModes(
     }
     if (read !== null) words = read;
   }
+  if (prog === "rg") {
+    // rg's `--pre` and `--hostname-bin` run a program, so an argument that
+    // could expand INTO an option (`f=--pre=sh; rg $f x`) is the same hole as
+    // for find. Only a word that starts with an expansion, or an option word
+    // carrying one, can become an option: a `$` inside a pattern
+    // (`rg "foo$"`) stays allowed.
+    const text = rawText ?? rawArgs?.join(" ");
+    if (text !== undefined && /(?:^|\s)"?(?:-\S*)?[$`]/.test(text)) {
+      return block(
+        "exec policy: 'rg' has an argument the guard cannot read as words (an expansion that could spell --pre or --hostname-bin, which run a command) — spell it out",
+      );
+    }
+  }
   if (
     ["find", "sort", "uniq"].includes(prog) &&
     (args.some(opensUnmodelledQuoting) ||
@@ -3060,16 +3557,31 @@ export function checkReaderModes(
     return block(`exec policy: '${prog}' has quoting the guard cannot decode`);
   }
   if (prog === "uniq") {
+    // An operand bash expands (`uniq *.txt`, `uniq {a,b}`) is as many operands
+    // as it matches, and the second one is the file uniq WRITES.
+    const text = rawText ?? rawArgs?.join(" ");
+    if (text !== undefined && hasUnquotedPattern(text)) {
+      return block(
+        "exec policy: 'uniq' with a pattern operand — bash expands it into as many operands as it matches, and the second is written; name the one input file",
+      );
+    }
     let operands = 0;
     let options = true;
     for (let i = 0; i < words.length; i++) {
       const a = words[i]!;
+      // A redirection is no operand: `uniq < in` reads `in`, it does not name
+      // an output file. The operator and its target are skipped together.
+      if (/^\d*<{1,3}$/.test(a)) {
+        i++;
+        continue;
+      }
+      if (/^\d*<./.test(a)) continue;
       if (options && a === "--") {
         options = false;
         continue;
       }
       if (options && a.startsWith("-") && a !== "-") {
-        if (/^--(?:skip-fields|skip-chars|check-chars)$/.test(a)) i++;
+        if (UNIQ_VALUE_LONG_OPTS.test(a)) i++;
         else if (!a.startsWith("--")) {
           // A short cluster: f, s and w take the rest of the cluster as their
           // value, or the next word when they end it.
@@ -3088,7 +3600,20 @@ export function checkReaderModes(
   }
   const rule = READER_MODE_RULES[prog];
   if (rule === undefined) return { allowed: true };
+  if (prog === "rg") {
+    // An expansion in an option position (`rg $X pat`, `rg --$X=…`) can spell
+    // `--pre` after the guard has looked: refuse what it cannot read.
+    const text = rawText ?? rawArgs?.join(" ");
+    if (text !== undefined && expandsInOptionPosition(text)) {
+      return block(
+        "exec policy: 'rg' has an argument that starts with, or is, a shell expansion — it could be '--pre' or '--hostname-bin', which run a program. Spell the option out.",
+      );
+    }
+  }
   for (const a of words) {
+    // `--` ends the options of the programs that have them: what follows is a
+    // pattern or a path (`rg -- --pre`), however it is spelled.
+    if (a === "--" && (prog === "rg" || prog === "sort")) break;
     if (a.length > 0 && a.startsWith("-") && rule.flags.test(a)) {
       return block(
         `exec policy: '${prog} ${a}' ${rule.what} — the reviewer reads code and never writes or runs anything. Use the read-only form.`,
@@ -3258,6 +3783,7 @@ export function createBashGuard(config: BashGuardConfig): ExtensionFactory {
             file_path?: unknown;
             filePath?: unknown;
             glob?: unknown;
+            pattern?: unknown;
           }
         | undefined;
       // The session's own cwd: an SDK session shares its host's process.
@@ -3269,11 +3795,24 @@ export function createBashGuard(config: BashGuardConfig): ExtensionFactory {
         typeof ev.toolName === "string" &&
         (READ_TOOLS.has(ev.toolName) || WRITE_TOOLS.has(ev.toolName))
       ) {
-        for (const p of [input?.path, input?.file_path, input?.filePath, input?.glob]) {
+        // `pattern` is the native `find`'s glob (only there): it can select a protected
+        // filename just as `grep`'s `glob` can, and every one of these is
+        // judged under each spelling the tool would OPEN (a `file://` URL
+        // decoded, the `@` prefix dropped), not only the one it was given.
+        for (const p of [
+          input?.path,
+          input?.file_path,
+          input?.filePath,
+          input?.glob,
+          // `grep`'s pattern is a regex searched FOR, not a name opened.
+          ev.toolName === "find" ? input?.pattern : undefined,
+        ]) {
           if (typeof p !== "string") continue;
-          const res = checkReadPath(p, { ...policy.secrets, cwd });
-          if (!res.allowed)
-            return { block: true, reason: res.reason ?? "exec policy: secret path blocked" };
+          for (const spelling of toolPathSpellings(p)) {
+            const res = checkReadPath(spelling, { ...policy.secrets, cwd });
+            if (!res.allowed)
+              return { block: true, reason: res.reason ?? "exec policy: secret path blocked" };
+          }
         }
       }
 

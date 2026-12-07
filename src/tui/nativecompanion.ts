@@ -19,11 +19,13 @@
 // shell scripts are rewritten through it as they run (`nativeRunner`), so the
 // sidebar, the rollover and the lifecycle keep speaking the one
 // `docker exec <container> tmux …` dialect they already speak.
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { LENS_LEDGER_FILE } from "@quickchatai/pi-quickreview/src/engine/openable.js";
 import { piCliPath } from "../picli.js";
 import {
+  companionSessionDir,
   CONTAINER,
   runCommand,
   SSH,
@@ -37,9 +39,27 @@ import {
 /** Which companion this TUI runs. */
 export type CompanionKind = "docker" | "native";
 
-/** The tmux server label (`tmux -L`) of the native companion: a server of
- * its own, never the user's default one. */
+/** The tmux server label (`tmux -L`) of the native companion with the
+ * default container name: a server of its own, never the user's default one. */
 export const NATIVE_TMUX_LABEL = "qcr-companion";
+
+/**
+ * The tmux server label for `[companion] container_name`: one server per
+ * configured name, as the container route has one container per name. Two
+ * installs that both call their session `companion` would otherwise share
+ * one server, and the second would adopt, type into and kill the first one's
+ * pi. The default name keeps `NATIVE_TMUX_LABEL` (the server an earlier start
+ * left is still found); any other is prefixed with it — so never the user's
+ * default server — and escaped to a plain socket name, one label per name.
+ */
+export function nativeTmuxLabel(containerName: string): string {
+  if (containerName === NATIVE_TMUX_LABEL) return NATIVE_TMUX_LABEL;
+  const safe = containerName.replace(
+    /[^A-Za-z0-9_.-]/g,
+    (c) => `%${c.codePointAt(0)!.toString(16).padStart(2, "0")}`,
+  );
+  return `${NATIVE_TMUX_LABEL}-${safe}`;
+}
 
 /** What the column and the notices say about a native companion. */
 export const UNSANDBOXED_WARNING =
@@ -79,10 +99,18 @@ export function nativeAgentDir(env: NodeJS.ProcessEnv = process.env): string {
  * plus the three paths the image provides itself (the app root, the pi home
  * and its agent dir) and the config home the mounts sit inside. The ssh
  * mounts are left out: on the host, ssh is the host's own.
+ *
+ * The pi home is two things in the container, and they part on the host.
+ * Its login, settings and models are the user's own pi agent dir — one per
+ * login, the same for every install. Its conversation (`agent/sessions`) and
+ * the rollover's dated copies of it (`archive`) belong to this install, as
+ * the container's own pihome volume does: they live in `stateDir`, or the
+ * rollover, which carries "the newest .jsonl" forward, would hand one install
+ * another's conversation.
  */
 export function nativePathMap(
   lc: Pick<CompanionLifecycle, "mountSpec" | "cfg">,
-  host: { appRoot: string; agentDir: string; configHome: string },
+  host: { appRoot: string; agentDir: string; configHome: string; stateDir: string },
 ): Array<[string, string]> {
   const map = new Map<string, string>();
   const skip = new Set<string>([
@@ -101,6 +129,8 @@ export function nativePathMap(
   map.set(CONTAINER.app, host.appRoot);
   map.set(`${CONTAINER.piHome}/agent`, host.agentDir);
   map.set(CONTAINER.piHome, dirname(host.agentDir));
+  map.set(`${CONTAINER.piHome}/agent/sessions`, join(host.stateDir, "sessions"));
+  map.set(`${CONTAINER.piHome}/archive`, join(host.stateDir, "archive"));
   if (!map.has(CONTAINER.configHome)) map.set(CONTAINER.configHome, host.configHome);
   return [...map.entries()].sort((a, b) => b[0].length - a[0].length);
 }
@@ -113,10 +143,92 @@ const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
  * is never rewritten again. */
 export function toHostPaths(text: string, map: Array<[string, string]>): string {
   if (map.length === 0) return text;
+  const lookup = new Map(map);
+  return text.replace(
+    hostPathRe(map),
+    (_m, lead: string, dest: string) => `${lead}${lookup.get(dest) ?? dest}`,
+  );
+}
+
+/** A container path standing as a path: group 1 the lead, group 2 the path. */
+function hostPathRe(map: Array<[string, string]>): RegExp {
   const alt = map.map(([dest]) => escapeRe(dest)).join("|");
-  const re = new RegExp(`(^|[\\s='":])(${alt})(?=$|[/\\s'":;])`, "g");
+  return new RegExp(`(^|[\\s='":])(${alt})(?=$|[/\\s'":;])`, "g");
+}
+
+/** Where a shell word is being read: bare, inside '…', or inside "…". */
+type ShellQuoting = "bare" | "single" | "double";
+
+/** `host` written so the shell reads it back verbatim in `quoting`. */
+function quotedFor(quoting: ShellQuoting, host: string): string {
+  if (quoting === "single") return host.replaceAll("'", `'\\''`);
+  if (quoting === "double") return host.replace(/[\\"$`]/g, "\\$&");
+  return /^[\w./:=@+-]*$/.test(host) ? host : `'${host.replaceAll("'", `'\\''`)}'`;
+}
+
+/**
+ * `toHostPaths` for a `sh -c` script. A host path is quoted for the shell
+ * context its container path stood in — inside '…' an apostrophe becomes
+ * `'\''`, inside "…" a backslash, quote, dollar or backtick is escaped, and
+ * a bare one is single-quoted
+ * — so a host path holding a quote, a space or a `$` stays one word and the
+ * script still parses (a home dir named o'brien must not break the
+ * rollover). The quoting is tracked from the start of the script; a container
+ * path holds no quote of its own, so it never changes it.
+ */
+export function toHostPathsInScript(script: string, map: Array<[string, string]>): string {
+  if (map.length === 0) return script;
+  const lookup = new Map(map);
+  let quoting: ShellQuoting = "bare";
+  let pos = 0;
+  const advance = (to: number): void => {
+    while (pos < to) {
+      const c = script[pos];
+      if (quoting === "single") {
+        if (c === "'") quoting = "bare";
+      } else if (c === "\\")
+        pos++; // the next character is escaped
+      else if (quoting === "double") {
+        if (c === '"') quoting = "bare";
+      } else if (c === "'") quoting = "single";
+      else if (c === '"') quoting = "double";
+      pos++;
+    }
+  };
+  return script.replace(hostPathRe(map), (_m, lead: string, dest: string, offset: number) => {
+    advance(offset + lead.length);
+    return `${lead}${quotedFor(quoting, lookup.get(dest) ?? dest)}`;
+  });
+}
+
+/** `toHostPaths` for prose (a system prompt): a path also stands as one
+ * after a backtick or an opening parenthesis, and ends at a backtick, a
+ * closing parenthesis or a comma too. */
+export function toHostProse(text: string, map: Array<[string, string]>): string {
+  if (map.length === 0) return text;
+  const alt = map.map(([dest]) => escapeRe(dest)).join("|");
+  const re = new RegExp(`(^|[\\s='":\`(])(${alt})(?=$|[/\\s'":;\`),])`, "gm");
   const lookup = new Map(map);
   return text.replace(re, (_m, lead: string, dest: string) => `${lead}${lookup.get(dest) ?? dest}`);
+}
+
+/** What the native pi is told before its prompt: where it runs, and the host
+ * path of every container path it may still meet — in a skill, an agent
+ * definition, a delivered message — which no rewrite of its own prompt
+ * reaches. */
+export function nativePathNote(map: Array<[string, string]>): string {
+  const rows = [...map]
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([dest, host]) => `- \`${dest}\` → \`${host}\``);
+  return [
+    "## Where you run",
+    "",
+    "This start is native: you run as a pi on the owner's own host, as their user, not in the companion container — no container walls you in. The prompt below names this host's paths. Anything else you read (a skill, an agent definition, a delivered message, a file) may name a container path: on this host it is the path beside it here.",
+    "",
+    ...rows,
+    "",
+    "",
+  ].join("\n");
 }
 
 /** tmux commands that start a server when none is listening. */
@@ -136,7 +248,7 @@ const refuse = (stderr: string): DockerResult => ({ ok: false, stdout: "", stder
  * The `DockerRunner` the sidebar, the rollover and the lifecycle drive the
  * native companion through:
  *
- *   exec <name> tmux <args…>    →  tmux -L <label> [-f <conf>] <args…>
+ *   exec <name> tmux <args…>    →  tmux -L <label of name> [-f <conf>] <args…>
  *   exec <name> sh -c <script>  →  sh -c <script, container paths rewritten>
  *
  * The tmux args are passed as they are (send-keys carries what the operator
@@ -149,6 +261,7 @@ export function nativeRunner(
   deps: NativeRunnerDeps = {},
 ): DockerRunner {
   const run = deps.run ?? runCommand;
+  const label = nativeTmuxLabel(containerName);
   return async (argv, opts) => {
     if (argv[0] !== "exec" || argv[1] !== containerName)
       return refuse(
@@ -161,15 +274,23 @@ export function nativeRunner(
         word !== undefined && SERVER_STARTING.has(word) && deps.tmuxConf
           ? ["-f", deps.tmuxConf]
           : [];
-      return run("tmux", ["-L", NATIVE_TMUX_LABEL, ...conf, ...rest], opts);
+      return run("tmux", ["-L", label, ...conf, ...rest], opts);
     }
     if (bin === "sh" && rest[0] === "-c" && rest.length === 2)
-      return run("sh", ["-c", toHostPaths(rest[1]!, map)], opts);
+      return run("sh", ["-c", toHostPathsInScript(rest[1]!, map)], opts);
     return refuse(
       `exec ${bin ?? ""} is not available on the native companion — only tmux and sh -c reach it`,
     );
   };
 }
+
+/** The skill dirs the companion container's pi settings register — the
+ * entrypoint's `provision_companion_settings` (docker/entrypoint.sh), each
+ * only when it is there. */
+const COMPANION_SKILL_DIRS = [
+  `${CONTAINER.workspace}/.claude/skills`,
+  `${CONTAINER.workspace}/skills/companion`,
+] as const;
 
 export interface NativeCompanionDeps {
   /** The app root: where extensions/, prompts/ and docker/ live. */
@@ -178,6 +299,9 @@ export interface NativeCompanionDeps {
   agentDir: string;
   /** The install's config home (src/install.ts `configHome`). */
   configHome: string;
+  /** This install's own dir for the native companion's conversation and its
+   * archive (src/install.ts `companionNativeDir`) — see `nativePathMap`. */
+  stateDir: string;
   /** The pinned pi's CLI. Default: `piCliPath()`. */
   piBin?: () => string;
   /** Runs a binary; default `runCommand`. */
@@ -185,6 +309,17 @@ export interface NativeCompanionDeps {
   /** Creates host dirs before the spawn. */
   ensureDirs?: (paths: string[]) => void;
   exists?: (path: string) => boolean;
+  /** Reads a text file (the image's system prompt); default fs. */
+  readText?: (path: string) => string;
+  /** Writes a text file, its dir made first; default fs, tmp + rename. */
+  writeText?: (path: string, text: string) => void;
+}
+
+function writeTextAtomic(path: string, text: string): void {
+  mkdirSync(dirname(path), { recursive: true });
+  const tmp = `${path}.tmp-${process.pid}`;
+  writeFileSync(tmp, text);
+  renameSync(tmp, path);
 }
 
 /** The companion on the host. The same surface the TUI drives the container
@@ -213,16 +348,49 @@ export class NativeCompanion {
 
   /** The container pi's argv, on the host: the pinned pi's own CLI in place
    * of the image's, every other path rewritten. Same extensions, same
-   * order — the guards are in it because they are in the container's. */
+   * order — the guards are in it because they are in the container's. The
+   * system prompt is this companion's own (`promptPath`), written by
+   * `spawnPi`: the image's names the container's mount points. */
   piArgv(): string[] {
     const [, ...rest] = this.lc.piArgv();
     const bin = (this.deps.piBin ?? piCliPath)();
-    return [bin, ...rest.map((a) => toHostPaths(a, this.map))];
+    const argv = rest.map((a) => toHostPaths(a, this.map));
+    const at = argv.indexOf("--system-prompt");
+    if (at >= 0) argv[at + 1] = this.promptPath();
+    // The skill dirs the container's entrypoint registers in its pi home's
+    // settings; the user's own settings name none of them.
+    const skills = COMPANION_SKILL_DIRS.map((d) => toHostPaths(d, this.map)).filter((d) =>
+      this.exists(d),
+    );
+    return [bin, ...argv, ...skills.flatMap((d) => ["--skill", d])];
   }
 
-  /** The container pi's `env QCR_…` prefix, its paths rewritten. */
+  /** The native pi's system prompt: the image's, rendered for this host. */
+  promptPath(): string {
+    return join(this.deps.stateDir, "companion.md");
+  }
+
+  /** Render the image's system prompt for this host — its container paths
+   * rewritten, and the path note before it — where `piArgv` points pi. */
+  private writePrompt(): void {
+    const read = this.deps.readText ?? ((p: string): string => readFileSync(p, "utf8"));
+    const source = read(join(this.deps.appRoot, "prompts", "companion.md"));
+    const text = nativePathNote(this.map) + toHostProse(source, this.map);
+    (this.deps.writeText ?? writeTextAtomic)(this.promptPath(), text);
+  }
+
+  /** The container pi's `env QCR_…` prefix, its paths rewritten, plus where
+   * the lens tool's agents are: the container's entrypoint links the user
+   * agents dir at the image's set, and the native pi's agent dir is the
+   * user's own, where nothing links it (and a real `agents/` of theirs is
+   * never touched). And where the lens tool keeps its ledger: this install's
+   * own dir, not that agent dir, which every install on the machine shares. */
   piEnvPrefix(): string[] {
-    return this.lc.piEnvPrefix().map((a) => toHostPaths(a, this.map));
+    return [
+      ...this.lc.piEnvPrefix().map((a) => toHostPaths(a, this.map)),
+      `QCR_LENS_AGENTS_DIR=${join(this.deps.appRoot, "docker", "companion", "agents")}`,
+      `QCR_LENS_LEDGER_FILE=${join(this.deps.stateDir, LENS_LEDGER_FILE)}`,
+    ];
   }
 
   /** `exec <name> tmux new-session -d -s <session> env … pi …`, for the
@@ -268,7 +436,7 @@ export class NativeCompanion {
       homes.configMirror,
       homes.state,
       homes.github,
-      join(this.deps.agentDir, "sessions", this.lc.cfg.session),
+      toHostPaths(companionSessionDir(this.lc.cfg.session), this.map),
     ];
     const ensureDirs =
       this.deps.ensureDirs ??
@@ -276,6 +444,8 @@ export class NativeCompanion {
         for (const p of ps) mkdirSync(p, { recursive: true });
       });
     ensureDirs(dirs);
+    // The container companion's client lease, the same rule on quit.
+    this.lc.joinClients();
     return "native";
   }
 
@@ -294,6 +464,14 @@ export class NativeCompanion {
   /** Idempotent like the container's: a live session is adopted. */
   async spawnPi(): Promise<boolean> {
     if (await this.piRunning()) return false;
+    try {
+      this.writePrompt();
+    } catch (err) {
+      throw new Error(
+        `writing the companion's host system prompt failed: ${err instanceof Error ? err.message : String(err)}`,
+        { cause: err },
+      );
+    }
     const res = await this.runner(this.spawnArgv());
     if (!res.ok && (await this.piRunning())) return false;
     if (!res.ok)
@@ -305,8 +483,10 @@ export class NativeCompanion {
 
   /** Quit ends the session, as `docker stop` does for the container: the
    * conversation is on disk and the next start resumes it. Nothing to stop
-   * is not an error. */
+   * is not an error. Only the last TUI out ends it (the lifecycle's client
+   * leases): another TUI on the same session keeps it. */
   async gracefulStop(): Promise<void> {
+    if (!this.lc.leaveClients()) return;
     await this.runner([
       "exec",
       this.lc.cfg.container_name,
@@ -321,6 +501,14 @@ export class NativeCompanion {
     return this.lc.syncConfigMirror();
   }
 
+  /** A message this TUI writes for the companion (the rollover's day-open
+   * and first-run interview, a path it reports), with every container path
+   * standing as a path rewritten to the host's: the native pi has no
+   * /workspace or /home/qcr to open. */
+  hostText(text: string): string {
+    return toHostProse(text, this.map);
+  }
+
   hostInjectDir(): string {
     return this.lc.hostInjectDir();
   }
@@ -332,12 +520,17 @@ export class NativeCompanion {
 
 /** What the TUI drives a companion through, whichever kind runs. */
 export interface CompanionHost {
-  ensureUp(onProgress?: (line: string) => void): Promise<string>;
+  /** `onRunning`: told the moment a container is running on this start's
+   * account, before the steps behind it (CompanionLifecycle.ensureUp). */
+  ensureUp(onProgress?: (line: string) => void, onRunning?: () => void): Promise<string>;
   spawnPi(): Promise<boolean>;
   gracefulStop(): Promise<void>;
   syncConfigMirror(): ConfigMirrorOutcome;
   hostInjectDir(): string;
   hostHomes(): ReturnType<CompanionLifecycle["hostHomes"]>;
+  /** `text` with its paths as this companion reaches them: the host's for
+   * the native one. Absent: the container, whose paths the text names. */
+  hostText?(text: string): string;
 }
 
 /**
@@ -389,9 +582,9 @@ export class SelectingCompanion implements CompanionHost {
     return this.native ?? this.container;
   }
 
-  async ensureUp(onProgress?: (line: string) => void): Promise<string> {
+  async ensureUp(onProgress?: (line: string) => void, onRunning?: () => void): Promise<string> {
     await this.select();
-    return this.host.ensureUp(onProgress);
+    return this.host.ensureUp(onProgress, onRunning);
   }
 
   async spawnPi(): Promise<boolean> {
@@ -409,6 +602,12 @@ export class SelectingCompanion implements CompanionHost {
 
   hostInjectDir(): string {
     return this.host.hostInjectDir();
+  }
+
+  /** The native companion's rewrite once it is chosen; the text as it is for
+   * the container, and before the choice. */
+  hostText(text: string): string {
+    return this.native ? this.native.hostText(text) : text;
   }
 
   hostHomes(): ReturnType<CompanionLifecycle["hostHomes"]> {

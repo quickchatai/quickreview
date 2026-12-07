@@ -23,6 +23,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { spawn as nodeSpawn } from "node:child_process";
 import { isAbsolute, join } from "node:path";
 import {
+  defaultSchedule,
   foldChildLines,
   restartDelayMs,
   terminateChild,
@@ -31,6 +32,7 @@ import {
   type SupervisedChild,
 } from "../openviking/supervisor.js";
 import { LOCK_HELD_EXIT } from "./lock.js";
+import { LOGIN_STATUS_FILE } from "./owner.js";
 import type { LoginRefreshFileStatus, LoginRefreshStatus } from "./types.js";
 
 /** Names the login's dir when it is not pi's agent dir. The single box's
@@ -82,12 +84,6 @@ export interface LoginRefreshSupervisorDeps {
   readStatusFile?: () => string | null;
 }
 
-const defaultSchedule: Schedule = (fn, ms) => {
-  const t = setTimeout(fn, ms);
-  t.unref?.();
-  return () => clearTimeout(t);
-};
-
 export function loginRefreshMain(repoRoot: string): string {
   return join(repoRoot, "dist", "src", "loginrefresh", "main.js");
 }
@@ -124,7 +120,7 @@ export class LoginRefreshSupervisor {
       deps.readStatusFile ??
       (() => {
         try {
-          return readFileSync(join(deps.agentDir, "loginrefresh.status.json"), "utf8");
+          return readFileSync(join(deps.agentDir, LOGIN_STATUS_FILE), "utf8");
         } catch {
           return null;
         }
@@ -147,8 +143,16 @@ export class LoginRefreshSupervisor {
     this.armPoll();
   }
 
-  /** A login holds the handover: spawns that borrow auth.json wait. */
+  /** A login holds the handover: spawns that borrow auth.json wait. The
+   * refresher's file is read now, not at the last poll: a login starts
+   * rewriting auth.json as soon as the refresher says it paused. */
   paused(): boolean {
+    this.readFile();
+    return this.pausedAsRead();
+  }
+
+  /** The cached file says the running refresher is paused. */
+  private pausedAsRead(): boolean {
     return this.current()?.paused === true;
   }
 
@@ -288,7 +292,7 @@ export class LoginRefreshSupervisor {
         // marked only once raised: a failed write leaves the episode to the next poll
         this.raisedFor = file.error_since;
       }
-      if (!this.paused()) for (const w of this.resumeWaiters.splice(0)) w();
+      if (!this.pausedAsRead()) for (const w of this.resumeWaiters.splice(0)) w();
     } catch (err) {
       this.deps.log("login refresh: status file unreadable", err);
     }

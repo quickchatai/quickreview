@@ -81,7 +81,8 @@ export function triageToolDefinitions(triage: ScanTriage): QcrTool[] {
         effort: {
           type: "string",
           description:
-            "The tracker effort the ticket goes in (ignored by the markdown fallback beyond being recorded).",
+            "The tracker effort the ticket goes in (ignored by the markdown fallback beyond being recorded). " +
+            "Needed to file a new ticket; a finding that already has one goes back onto it and needs none.",
         },
         title: { type: "string" },
         note: { type: "string" },
@@ -91,7 +92,7 @@ export function triageToolDefinitions(triage: ScanTriage): QcrTool[] {
             "true only on the operator's explicit word: promote a finding the skeptic did not confirm (likely, doubtful or unknown).",
         },
       },
-      required: ["fingerprint", "effort"],
+      required: ["fingerprint"],
     },
     execute: async (_id, params) => {
       const r = await triage.promote({
@@ -110,7 +111,13 @@ export function triageToolDefinitions(triage: ScanTriage): QcrTool[] {
             ? ` (that ticket was closed as fixed at ${r.closed.sha.slice(0, 12)}; it came back — reopen it by hand if it is real)`
             : "")
         : `${fp} promoted: filed as ${where}.`;
-      return text(line, {
+      const note =
+        r.dismissal_note === "retired"
+          ? " Its dismissal note was retired from reviewer memory."
+          : r.dismissal_note === "none"
+            ? ""
+            : ` ✗ Its dismissal note may still be in reviewer memory (${r.dismissal_note.problem}) — promote it again to retry.`;
+      return text(line + note, {
         fingerprint: r.finding.fingerprint,
         ref: r.ref,
         sink: r.sink,
@@ -180,7 +187,7 @@ export function triageToolDefinitions(triage: ScanTriage): QcrTool[] {
       if (!r.ok) return refused("Scan memory", r);
       const out = [
         `Written for the scan at ${r.sha.slice(0, 12)} (run ${r.run}): ${r.written.patterns} pattern(s), ${r.written.hotspots} hotspot(s).`,
-        `Left for this scan: ${r.left.patterns} pattern(s); units without a hotspot: ${r.left.units_without_hotspot.join(", ") || "none"}.`,
+        `Left for this scan: ${r.left.patterns} pattern(s); units without a hotspot: ${r.left.units_without_hotspot === null ? "UNKNOWN — no unit cut is known for this run" : r.left.units_without_hotspot.join(", ") || "none"}.`,
         ...r.problems.map((p) => `✗ ${p}`),
       ];
       return text(out.join("\n"), { written: r.written, left_patterns: r.left.patterns });

@@ -9,7 +9,8 @@
 //     profile (old: the profile before setup's last write, by default; new:
 //     the profile as it is now) and the price — stated before anything runs;
 //   - setup_replay_start: start exactly what the preview showed (its key), in
-//     the background, as subagents; hard stop at the stated cap;
+//     the background, as subagents; hard stop at the stated cap, but for a
+//     case on a model pi has no price for, which the preview names;
 //   - setup_replay_status: progress, then the two reviews side by side;
 //   - setup_replay_stop.
 //
@@ -63,14 +64,19 @@ export function renderPlans(
   pr: ReplayPrState,
   priceOf: (caseId: string) => string = () => "",
 ): string {
+  // An exploit-chain row is named by its strategy, as a round names it
+  // (`pass-sec-exploit-chain:compose`): one row per strategy.
+  const lensOf = (r: ReplayPlanRow): string => (r.strategy ? `${r.lens}:${r.strategy}` : r.lens);
   const label = (r: ReplayPlanRow): string =>
-    r.focus ? `${r.lens} (${r.focus.length} file${r.focus.length === 1 ? "" : "s"})` : r.lens;
-  const keyOf = (r: ReplayPlanRow): string => `${r.lens}\0${(r.focus ?? []).join(",")}`;
+    r.focus ? `${lensOf(r)} (${r.focus.length} file${r.focus.length === 1 ? "" : "s"})` : lensOf(r);
+  const keyOf = (r: ReplayPlanRow): string => `${lensOf(r)}\0${(r.focus ?? []).join(",")}`;
   const rows = new Map<string, Partial<Record<SideName, ReplayPlanRow>>>();
   for (const side of SIDES)
     for (const r of pr.plans[side])
       rows.set(keyOf(r), { ...(rows.get(keyOf(r)) ?? {}), [side]: r });
-  const lines = [`  ${pad("lens", 30)} ${pad("old", 11)} ${pad("new", 11)} case`];
+  // Wide enough for every chain row's name (`pass-sec-exploit-chain:backward`).
+  const lensCol = 34;
+  const lines = [`  ${pad("lens", lensCol)} ${pad("old", 11)} ${pad("new", 11)} case`];
   for (const row of rows.values()) {
     const any = (row.old ?? row.new)!;
     const same = row.old && row.new && row.old.case === row.new.case;
@@ -84,7 +90,7 @@ export function renderPlans(
       .filter(Boolean)
       .join(" + ");
     lines.push(
-      `  ${pad(label(any), 30)} ${pad(row.old?.tier ?? "—", 11)} ${pad(row.new?.tier ?? "—", 11)} ${cases}${price ? `, ${price}` : ""}`,
+      `  ${pad(label(any), lensCol)} ${pad(row.old?.tier ?? "—", 11)} ${pad(row.new?.tier ?? "—", 11)} ${cases}${price ? `, ${price}` : ""}`,
     );
   }
   return lines.join("\n");
@@ -94,11 +100,26 @@ function prTitle(pr: ReplayPrState): string {
   return `PR #${pr.number} "${pr.title}" (${pr.merged ? "merged" : pr.state}) at ${pr.sha.slice(0, 12)}, diffed against ${pr.base.slice(0, 12)}: ${pr.files} file(s), ${pr.diff_lines} diff lines`;
 }
 
+/** That the cap cannot stop the cases on `models`, which pi has no price for. */
+const noStopFor = (models: readonly string[]): string =>
+  `no dollar stop for the cases on ${models.join(", ")} (pi has no list price for ${models.length === 1 ? "it" : "them"})`;
+
+/** What a run's cap can stop, in words: a HARD stop at the cap, or, where
+ * cases run on a model pi has no price for, that it cannot stop those. */
+function stopLine(capUsd: number, unpriced: readonly string[] | undefined): string {
+  if (unpriced === undefined || unpriced.length === 0)
+    return `It stops HARD at ${usd(capUsd)} (${REPLAY_CAP_FACTOR}× the estimate).`;
+  return (
+    `NO DOLLAR STOP for the cases on ${unpriced.join(", ")}: pi has no price for ${unpriced.length === 1 ? "that model" : "those models"}, so what they really spend is unknown — each counts against the ${usd(capUsd)} cap at its estimate` +
+    ` (a reference rate), and the cap cannot stop one by what it actually spends.`
+  );
+}
+
 export function renderReplayPreview(p: ReplayPreview): string {
   const est = new Map(p.cases.map((c) => [c.id, `~${usd(c.estimate_usd)}`]));
   const out: string[] = [
     `REPLAY of ${p.prs.map((x) => `#${x.number}`).join(" and ")} — ${sidesLine(p.sides)}.`,
-    `Estimate ${usd(p.estimate_usd)} for ${p.cases.length} case(s) (${p.shared} the same on both sides, run once). It stops HARD at ${usd(p.cap_usd)} (${REPLAY_CAP_FACTOR}× the estimate). ` +
+    `Estimate ${usd(p.estimate_usd)} for ${p.cases.length} case(s) (${p.shared} the same on both sides, run once). ${stopLine(p.cap_usd, p.unpriced_models)} ` +
       `Up to ${p.concurrency} case(s) at once, in the background.`,
     `Priced at: ${p.rate_bases.join("; ")}.`,
   ];
@@ -110,7 +131,12 @@ export function renderReplayPreview(p: ReplayPreview): string {
 }
 
 function finding(f: ReplayFinding): string {
-  const at = `${findingLocation(f)}`;
+  // A finding its lens wrote with no line is about its whole file; one on
+  // the diff's LEFT side counts its line in the base file.
+  const at =
+    (f.start !== null && f.end !== null
+      ? findingLocation({ path: f.path, start: f.start, end: f.end })
+      : `${f.path} [whole file]`) + (f.side === "LEFT" ? " [base side]" : "");
   const doubt = f.doubt
     ? ` — MAY NOT BE VALID (${f.doubt.word})`
     : f.validated
@@ -147,12 +173,20 @@ export function renderComparison(
     out.push(`    [${b.old!.severity} → ${b.new!.severity}] ${finding(b.new!)}`);
     if (b.old!.claim !== b.new!.claim) out.push(`        old said: ${b.old!.claim}`);
   }
+  // What one side found and the other did not is the other's miss only when
+  // the other's review is whole; an incomplete one may not have got there.
+  const onlyHeading = (s: SideName, n: number): string => {
+    const other: SideName = s === "old" ? "new" : "old";
+    return c.complete[other]
+      ? `  Only the ${s.toUpperCase()} profile (${n}):`
+      : `  Found by the ${s.toUpperCase()} profile, not by the ${other.toUpperCase()} one, whose review is INCOMPLETE (${n}):`;
+  };
   out.push(
-    `  Only the OLD profile (${c.old_only.length}):`,
+    onlyHeading("old", c.old_only.length),
     ...c.old_only.map((f) => `    [${f.severity}] ${finding(f)}`),
   );
   out.push(
-    `  Only the NEW profile (${c.new_only.length}):`,
+    onlyHeading("new", c.new_only.length),
     ...c.new_only.map((f) => `    [${f.severity}] ${finding(f)}`),
   );
   return out.join("\n");
@@ -172,6 +206,7 @@ export function renderReplayStatus(s: ReplayStatus): string {
   out.push(
     `${r.id}: ${r.display.toUpperCase()} — ${done}/${r.cases.length} case(s), spent ${usd(r.spent_usd)} of the ${usd(r.cap_usd)} cap (estimate ${usd(r.estimate_usd)})` +
       (r.unpriced_cases ? `, ${r.unpriced_cases} unpriced case(s) counted at their estimate` : "") +
+      (r.unpriced_models?.length ? `, ${noStopFor(r.unpriced_models)}` : "") +
       `. ${sidesLine(r.sides)}.`,
   );
   if (r.display === "interrupted")
@@ -241,6 +276,7 @@ export function replayToolDefinitions(replay: ReplayRunner): QcrTool[] {
           key: r.preview.key,
           estimate_usd: r.preview.estimate_usd,
           cap_usd: r.preview.cap_usd,
+          unpriced_models: r.preview.unpriced_models,
           cases: r.preview.cases.length,
           shared: r.preview.shared,
         },
@@ -252,15 +288,20 @@ export function replayToolDefinitions(replay: ReplayRunner): QcrTool[] {
     label: "Start the replay",
     description:
       "Start exactly the replay the last setup_replay_preview showed — pass its key. It runs in the background as subagents (read-only, " +
-      "posting nothing) and stops HARD at the stated cap. Refused if a profile, a PR or a price moved since the preview. Only after the " +
-      "operator agreed to the cost.",
+      "posting nothing) and stops HARD at the stated cap, except for cases on a model pi has no price for, which the preview names. " +
+      "Refused if a profile, a PR or a price moved since the preview. Only after the operator agreed to the cost.",
     promptSnippet: "Start the previewed replay",
     parameters: { type: "object", properties: { key: { type: "string" } }, required: ["key"] },
     execute: async (_id, params) => {
       const r = await replay.start({ key: params?.key });
       if (!r.ok) return refused("Replay start", r);
+      const unpriced = r.run.unpriced_models ?? [];
+      const stop =
+        unpriced.length === 0
+          ? `hard stop ${usd(r.run.cap_usd)}`
+          : `cap ${usd(r.run.cap_usd)}, ${noStopFor(unpriced)}`;
       return text(
-        `Replay ${r.run.id} started: ${r.run.cases.length} case(s), hard stop ${usd(r.run.cap_usd)}. It runs in the background — ` +
+        `Replay ${r.run.id} started: ${r.run.cases.length} case(s), ${stop}. It runs in the background — ` +
           "setup_replay_status shows progress, then the two reviews side by side; setup_replay_stop stops it.",
         { run: { id: r.run.id, cases: r.run.cases.length, cap_usd: r.run.cap_usd } },
       );
@@ -305,24 +346,24 @@ export function buildReplay(
   reviewedRepo: string,
   env: NodeJS.ProcessEnv,
   concurrency?: number,
-  /** The model a child-pi case with no model of its own is handed, asked per
-   * case (the model the host's pi is on). Omitted, or answering nothing: such
-   * a child runs on pi's own choice for its login. */
+  /** The model a child-pi case with no model of its own is handed (the model
+   * the host's pi is on), asked when a replay is planned: each case of the
+   * run then runs on what it answered then. Omitted, or answering nothing:
+   * such a child runs on pi's own choice for its login. */
   route?: () => { spec: string; provider: string } | undefined,
+  /** Whether pi has a list price for a case's model spec (ReplayPorts
+   * `priced`). Omitted: not known. */
+  priced?: (spec: string) => boolean | undefined,
 ): ReplayRunner {
   const root = env.QCR_ROOT?.trim() || sandboxRoot();
   const home = stateHome(env);
   const state = stateHomeFs(home);
   const clock = (): Date => new Date();
   // The repo the PRs belong to: the live config's `[github] repo`, read when
-  // a PR is (a config edited since is picked up; an unreadable one refuses).
-  const repo = (): string => {
-    try {
-      return parseConfig(readFileSync(locateConfig({ env }).path, "utf8")).github.repo;
-    } catch {
-      return "";
-    }
-  };
+  // a PR is (a config edited since is picked up; an unreadable one refuses,
+  // and the source says why).
+  const repo = (): string =>
+    parseConfig(readFileSync(locateConfig({ env }).path, "utf8")).github.repo;
   const github = tokenFileGitHubReader({
     envFile: env.QCR_GITHUB_READ_ENV,
     fetch: (input, init) => fetch(input, init),
@@ -333,9 +374,11 @@ export function buildReplay(
     clock,
     source: gitReplaySource({ github, repo, repoRoot: reviewedRepo, stateRoot: home }),
     sides: (req) => replaySides({ root, env, stateRoot: home, state, clock }, req),
-    cases: (agentsDir) => piCaseRunner({ agentsDir, cwd: root, ...(route ? { route } : {}) }),
-    // the same route keys each case's measured rate
+    // Each case runs on the route its plan was made on, which keys its rate.
+    cases: (agentsDir, planned) =>
+      piCaseRunner({ agentsDir, cwd: root, ...(planned ? { route: () => planned } : {}) }),
     ...(route ? { route } : {}),
+    ...(priced ? { priced } : {}),
     ...(concurrency !== undefined ? { concurrency } : {}),
     log: (line) => console.error(line),
   });

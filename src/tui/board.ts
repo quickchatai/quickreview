@@ -10,7 +10,7 @@ import { fmtDuration, isAuthResult, MEMORY_OFF_NO_DOCKER } from "../memory/healt
 import { cancelCauseLabel, isLoudCancelCause, type StatusSnapshot } from "../state.js";
 import type { AlertBadge } from "./alerts.js";
 import { barHeight, paintCmdBar, type BarButton, type LiveKeys } from "./cmdbar.js";
-import { filterLabel, visiblePrs, type BoardFilter } from "./filters.js";
+import { filterLabel, isEmptyBoardFilter, visiblePrs, type BoardFilter } from "./filters.js";
 import { glyphFor, OFFERED_GLYPH, type EventLine, type SnapshotPr } from "./model.js";
 import { windowStart } from "./panes.js";
 import {
@@ -27,13 +27,13 @@ import {
 } from "./design.js";
 import {
   Frame,
-  charWidth,
   displayWidth,
   fit,
   rule,
   RULE_SEGMENT_SEP,
   sanitizeText,
   stripAnsi,
+  tailCells,
   truncate,
   wrap,
 } from "./paint.js";
@@ -59,7 +59,7 @@ export type BoardAction =
   | { t: "open-github"; pr: number }
   | { t: "event-jump"; pr: number }
   | { t: "pi-focus" } // the live pi pane: clicking it types into the session in place
-  | { t: "viewer-lens"; lens: string; nth: number } // a progress row: its lens in the viewer
+  | { t: "viewer-lens"; lens: string; nth: number; round: number } // a progress row: its lens in the viewer
   | { t: "companion" }; // the alert badge: hand the keyboard to the companion column
 
 export interface BoardView {
@@ -75,6 +75,9 @@ export interface BoardView {
   events: EventLine[]; // newest first
   selected: number;
   detail?: WhyPayload;
+  /** Lines the wheel has scrolled into the selected PR's detail; the App
+   * resets it when the selection moves, the render clamps it. */
+  detailScroll?: number;
   /** The EVENTS overlay is open (and owns j/k) — `e` toggles it. */
   eventsFocus: boolean;
   eventsScroll: number;
@@ -165,20 +168,26 @@ function rowTitle(pr: SnapshotPr): string {
   return oneLine(pr.title);
 }
 
+/** The fields of a PR row in the order both the row and its measurement
+ * paint them; `meta` is what follows the number, empties dropped by the
+ * caller. `chip` carries its styling. */
+function rowFields(pr: SnapshotPr, now: Date) {
+  return {
+    glyph: glyphFor(pr),
+    num: `#${pr.number}`,
+    author: pr.author ?? "",
+    age: fmtAge(pr.updated_at, now),
+    rounds: pr.rounds ? `r${pr.rounds}` : "",
+    chip: rowChip(pr),
+    paused: pr.paused ? pauseChip(pr) : "",
+  };
+}
+
 /** A PR row as `styledRow` paints it, without its styling — what the list
  * is sized to. */
 function rowPlain(pr: SnapshotPr, now: Date): string {
-  const rounds = pr.rounds ? `r${pr.rounds}` : "";
-  return [
-    glyphFor(pr),
-    `#${pr.number}`,
-    pr.author ?? "",
-    fmtAge(pr.updated_at, now),
-    rounds,
-    stripAnsi(rowChip(pr)),
-    pauseChip(pr),
-    rowTitle(pr),
-  ]
+  const f = rowFields(pr, now);
+  return [f.glyph, f.num, f.author, f.age, f.rounds, stripAnsi(f.chip), f.paused, rowTitle(pr)]
     .filter((s) => s !== "")
     .join(" ");
 }
@@ -205,7 +214,7 @@ export function listWidth(prs: SnapshotPr[], cols: number, now: Date = new Date(
  * printable twin and `F` clears a filter the PRS subtitle is advertising.
  */
 export function boardKeys(
-  view: Pick<BoardView, "snapshot" | "boardFilter" | "selected" | "repo">,
+  view: Pick<BoardView, "snapshot" | "boardFilter" | "selected" | "repo" | "alertFocus">,
 ): LiveKeys {
   const row = visiblePrs(view)[view.selected];
   const selected = row !== undefined;
@@ -214,7 +223,11 @@ export function boardKeys(
   const tracked = selected && row.offered !== true;
   const bar: BarButton[] = [];
   if (selected) bar.push({ key: "R", label: "R review now" });
-  if (tracked) bar.push({ key: "\r", label: "⏎ pi pane" }, { key: "m", label: "m message" });
+  // A live alert owns ⏎ until it is acknowledged (Esc) or followed: the
+  // button names where ⏎ goes now — the companion, PR selected or not.
+  if (view.alertFocus === true) bar.push({ key: "\r", label: "⏎ companion" });
+  else if (tracked) bar.push({ key: "\r", label: "⏎ pi pane" });
+  if (tracked) bar.push({ key: "m", label: "m message" });
   if (selected && view.repo) bar.push({ key: "g", label: "g github" });
   bar.push({ key: "e", label: "e events" });
   if (tracked) bar.push({ key: "u", label: "u unwedge" });
@@ -222,7 +235,7 @@ export function boardKeys(
   bar.push({ key: "I", label: "I setup" });
   const inline: string[] = [];
   if (tracked) inline.push("a");
-  if (view.boardFilter != null) inline.push("F");
+  if (!isEmptyBoardFilter(view.boardFilter)) inline.push("F");
   // A worker-hosted PR's pane is the transcript viewer: `[ ]` step its streams
   // and `< >` its rounds. They are the pane header's keys (painted there), so
   // they exist only while the selected PR's pane is the viewer.
@@ -234,11 +247,15 @@ export function boardKeys(
 /** Rows the command bar takes on the board at this width — the one number
  * `renderBoard` and the App's pi-viewport arithmetic must agree on. */
 export function boardBarHeight(
-  view: Pick<BoardView, "snapshot" | "boardFilter" | "selected" | "repo">,
+  view: Pick<BoardView, "snapshot" | "boardFilter" | "selected" | "repo" | "alertFocus">,
   cols: number,
 ): number {
   return barHeight("board", cols, boardKeys(view).bar);
 }
+
+/** Rows of the pi region that are chrome (divider + header); the rest is
+ * session tail. The one number the paint and `piPaneSize` both read. */
+export const PI_CHROME_ROWS = 2;
 
 /**
  * The live pi mirror owns the bottom half of the board. Two rows are chrome
@@ -265,7 +282,7 @@ export function piPaneSize(
   rows: number,
   barRows: number,
 ): { cols: number; rows: number } | undefined {
-  const lines = piRows(rows, barRows) - 2;
+  const lines = piRows(rows, barRows) - PI_CHROME_ROWS;
   const width = cols - 4;
   if (lines <= 0 || width <= 0) return undefined;
   return { cols: width, rows: lines };
@@ -281,15 +298,22 @@ export function eventsOverlayBand(rows: number, barRows: number): { top: number;
 // ---- pieces ----------------------------------------------------------------
 
 /** The companion's alert badge as it sits in the top bar: tier color, today's
- * count, the latest title, and how many repeats folded into counters. */
+ * count, the latest title, and how many repeats folded into counters. A count
+ * restored from today's policy state after a restart comes without its latest
+ * alert (that is not persisted), so it shows as the count alone. */
 export function alertSegment(badge: AlertBadge, focused: boolean): string {
   const latest = badge.latest;
-  if (!latest) return "";
+  const folds = badge.folds > 0 ? ` +${badge.folds}` : "";
+  const companion = focused ? " ⏎ companion" : "";
+  if (!latest) {
+    if (badge.count === 0) return "";
+    const counted = `${FG.accent}• ${badge.count} alert${badge.count === 1 ? "" : "s"} today${folds}${companion}${RESET}`;
+    return focused ? selectedLine(counted) : counted;
+  }
   const color = latest.tier === "alert" ? FG.anomaly : FG.accent;
   const glyph = latest.tier === "alert" ? "▲" : "•";
   const where = latest.pr !== null ? ` #${latest.pr}` : "";
-  const folds = badge.folds > 0 ? ` +${badge.folds}` : "";
-  const label = `${glyph} ${badge.count}${where} ${truncate(latest.title, 40)}${folds}${focused ? " ⏎ companion" : ""}`;
+  const label = `${glyph} ${badge.count}${where} ${truncate(latest.title, 40)}${folds}${companion}`;
   return focused ? selectedLine(`${color}${label}${RESET}`) : `${color}${label}${RESET}`;
 }
 
@@ -344,6 +368,8 @@ export function unknownSourceLines(
       lines.push("");
       lines.push(`${STRONG}run this:${RESET}`);
       for (const l of wrap(conn.remedy, width)) lines.push(`${FG.accent}  ${l}${RESET}`);
+      if (conn.then !== undefined)
+        for (const l of wrap(conn.then, width)) lines.push(`${FG.dim}  ${l}${RESET}`);
       // The remedy is a shell command, and the operator is inside the alt
       // screen looking at it. For the one class `s` can clear in place — a key
       // that is simply not loaded — say so here rather than leaving it to the
@@ -456,7 +482,7 @@ export function curationSegment(snapshot: StatusSnapshot | undefined): string | 
 }
 
 /**
- * The board's archive banner (docs/archiving.md §11), from
+ * The board's archive banner, from
  * status.json `archive` alone, through its total reader: loud only for what
  * needs a person (`archiveAttention`) — held for disk, a restore that failed,
  * a reopened PR no tick or birth will restore (mode not `on`: its archived
@@ -591,7 +617,7 @@ export function topBar(view: BoardView, cols: number): string {
  * segment.
  */
 export function alertZone(view: BoardView, cols: number): { x1: number; x2: number } | undefined {
-  if (!view.alerts?.latest) return undefined;
+  if (!view.alerts || alertSegment(view.alerts, false) === "") return undefined;
   const before = barSegments(view, false);
   const prefix = before.length > 0 ? `${before.join(RULE_SEGMENT_SEP)}${RULE_SEGMENT_SEP}` : "";
   const x1 = 3 + displayWidth(stripAnsi(prefix));
@@ -613,7 +639,8 @@ export function reviewGuideLines(
   offered: number,
   width: number,
 ): string[] {
-  if (view.boardFilter != null || tracked > 0 || view.snapshot?.open_prs === undefined) return [];
+  if (!isEmptyBoardFilter(view.boardFilter) || tracked > 0 || view.snapshot?.open_prs === undefined)
+    return [];
   if (offered === 0)
     return [
       truncate(
@@ -653,23 +680,21 @@ function styledRow(
   repo: string | undefined,
 ): string {
   const color = stateColor(pr.stale_recheck ? "reviewing" : pr.state);
-  const chip = rowChip(pr);
-  const rounds = pr.rounds ? `${FG.dim}r${pr.rounds}${RESET}` : "";
-  const paused = pr.paused ? `${WARN}${pauseChip(pr)}${DRESET}` : "";
-  const head = `${color}${glyphFor(pr)} ${STRONG}#${pr.number}${RESET}`;
+  const f = rowFields(pr, now);
+  const head = `${color}${f.glyph} ${STRONG}${f.num}${RESET}`;
   const meta = [
-    `${FG.author}${pr.author ?? ""}${RESET}`,
-    `${FG.dim}${fmtAge(pr.updated_at, now)}${RESET}`,
-    rounds,
-    chip,
-    paused,
+    `${FG.author}${f.author}${RESET}`,
+    `${FG.dim}${f.age}${RESET}`,
+    f.rounds ? `${FG.dim}${f.rounds}${RESET}` : "",
+    f.chip,
+    f.paused ? `${WARN}${f.paused}${DRESET}` : "",
   ]
     .filter((s) => stripAnsi(s) !== "")
     .join(" ");
   const used = displayWidth(`${stripAnsi(head)} ${stripAnsi(meta)} `);
   const title = truncate(rowTitle(pr), Math.max(4, width - used - 1));
   const numLinked = repo
-    ? `${color}${glyphFor(pr)} ${STRONG}${osc8(prUrl(repo, pr.number), `#${pr.number}`)}${RESET}`
+    ? `${color}${f.glyph} ${STRONG}${osc8(prUrl(repo, pr.number), f.num)}${RESET}`
     : head;
   const body = `${numLinked} ${meta} ${title}`;
   const pad = " ".repeat(Math.max(0, width - displayWidth(body) - 1));
@@ -714,11 +739,13 @@ type CurrentRound = Pick<
 };
 
 /** A lens row of the progress panel, by its line in the detail: what a click on
- * it selects in the viewer (the `nth` run of `lens` the round started). */
+ * it selects in the viewer (the `nth` run of `lens` the round started), and
+ * the round the panel describes. */
 export interface ProgressRow {
   line: number;
   lens: string;
   nth: number;
+  round: number;
 }
 
 function currentProgressLines(
@@ -829,7 +856,15 @@ function currentProgressLines(
     const executions = runs.get(name) ?? [];
     const rows = Math.max(planned.filter((p) => p === name).length, executions.length);
     for (let i = 0; i < rows; i++) {
-      rowsOut?.push({ line: firstLine + lines.length, lens: name, nth: i });
+      // Only a started execution has a transcript to pick: a pending row is
+      // no click target, or a click would open another run of the lens.
+      if (executions[i])
+        rowsOut?.push({
+          line: firstLine + lines.length,
+          lens: name,
+          nth: i,
+          round: round.round_no,
+        });
       lines.push(truncate(agentLine(name, executions[i]), width));
     }
   }
@@ -842,7 +877,7 @@ function currentProgressLines(
     const lens = lensForAgent(agent.agent);
     const nth = added.get(lens) ?? 0;
     added.set(lens, nth + 1);
-    rowsOut?.push({ line: firstLine + lines.length, lens, nth });
+    rowsOut?.push({ line: firstLine + lines.length, lens, nth, round: round.round_no });
     const rendered = agentLine(agent.agent, agent).replace(`${RESET}`, ` · added${RESET}`);
     lines.push(truncate(rendered, width));
   }
@@ -1129,7 +1164,7 @@ export const HELP_LINES = [
   "               wheel over the column (or PgUp/PgDn while focused) walks its scrollback · drag its left edge to resize",
   "               the column is always there at full width — nothing in the TUI collapses it or goes full-screen",
   "[1] board — the verbs act on the SELECTED PR, so they exist only while one is selected, and only here:",
-  "j/k ↓/↑        select PR (mouse: click a row; click again to focus its pi pane)",
+  "j/k ↓/↑        select PR (mouse: click a row; click again to focus its pi pane; the wheel over a long detail scrolls it)",
   "⏎ / a          focus the selected PR's pi pane (embedded, below the list; Ctrl-q back) — it is a live terminal, not a picture",
   "g              open the PR on GitHub (PR numbers are Ctrl+clickable links)",
   "[ / ]          a worker-hosted PR's pane is a transcript viewer, not a terminal: previous / next stream (main, then each lens); a click on a progress row picks its lens",
@@ -1155,6 +1190,7 @@ export const HELP_LINES = [
   "a              show / hide archived (acted-on) signals",
   "A / x          accept / reject the focused rubric proposal (accept applies + auto-ratifies + commits locally)",
   "R then y       arm and confirm a revert of the focused change — a local commit only, never pushed",
+  "[ / ]          scroll the right pane (the card, then the loop below it) when it is taller than the terminal",
   "[8] scan — the whole-repo scan: units left, the unit's findings by validity tier (confirmed first; style grouped per rule) over the detail, the run on top:",
   "[ / ] · j/k    previous / next unit · select a finding",
   "p / d          promote (the companion files one ticket each; unconfirmed ones need an explicit yes) · dismiss with a reason (it becomes reviewer memory)",
@@ -1165,6 +1201,38 @@ export const HELP_LINES = [
   "",
   "↑/↓ scroll when the terminal is short · any other key closes",
 ];
+
+/** Cells the help's key column may take; the words start right after it. */
+const HELP_KEY_COL = 15;
+
+/**
+ * HELP_LINES as the overlay paints them at `width` cells. An entry longer
+ * than the width wraps, its continuation rows indented to where its words
+ * start (two cells for an entry with no key column), so the overlay's
+ * vertical scroll reaches every word rather than a row clipped at the edge.
+ */
+export function helpRows(width: number): string[] {
+  const w = Math.max(8, width);
+  const out: string[] = [];
+  for (const line of HELP_LINES) {
+    if (displayWidth(line) <= w) {
+      out.push(line);
+      continue;
+    }
+    const m = /^(?:.*?\S)?( {2,})(?=\S)/.exec(line);
+    const lead = m && displayWidth(m[0]) <= HELP_KEY_COL ? m[0] : "";
+    const indent = lead !== "" ? displayWidth(lead) : 2;
+    // Too narrow for a hanging indent: the words wrap from the edge.
+    if (w - indent < 8) {
+      out.push(...wrap(line, w));
+      continue;
+    }
+    wrap(line.slice(lead.length), w - indent).forEach((row, i) =>
+      out.push(i === 0 ? `${lead}${row}` : `${" ".repeat(indent)}${row}`),
+    );
+  }
+  return out;
+}
 
 // ---- live pi pane ----------------------------------------------------------
 
@@ -1177,7 +1245,14 @@ function viewerHeaderTail(
 ): string {
   if (viewer.round === undefined) return `${FG.dim} · no round log yet${RESET}`;
   const round = `r${viewer.round}${viewer.rounds > 1 ? ` (${viewer.roundIndex}/${viewer.rounds})` : ""}${viewer.atLatest ? "" : " · past"}`;
-  const stream = `${viewer.stream}${viewer.streams > 1 ? ` (${viewer.streamIndex}/${viewer.streams})` : ""}`;
+  // An unlisted round's stream count is unknown: `?`, never a guessed total.
+  const of =
+    viewer.streams === undefined
+      ? ` (${viewer.streamIndex}/?)`
+      : viewer.streams > 1
+        ? ` (${viewer.streamIndex}/${viewer.streams})`
+        : "";
+  const stream = `${viewer.stream}${of}`;
   const state = pane.stale
     ? "stale — refresh failing"
     : viewer.live === true
@@ -1231,6 +1306,24 @@ export function piHeader(
     ? `${FG.accent} · focused${RESET}${FG.dim} · Ctrl-q back to board${RESET}`
     : `${FG.dim} · live mirror · click to type${RESET}`;
   return `${name}${mode}${scroll}`;
+}
+
+/** Cells of the pane header kept ahead of a notice that does not fit beside
+ * it whole: the surface and the PR it shows. */
+const HEADER_KEEP = 16;
+
+/**
+ * The pane header row: the header, then the notice — the outcome of what the
+ * operator just did (a steer delivered, a send refused). When the two do not
+ * fit in `width` cells the header's tail is cut, never the notice.
+ */
+export function paneHeaderLine(header: string, notice: string | undefined, width: number): string {
+  if (!notice) return header;
+  const sep = "   ";
+  const room = width - sep.length - displayWidth(notice);
+  if (displayWidth(header) <= room) return `${header}${sep}${notice}`;
+  const keep = Math.max(Math.min(displayWidth(header), HEADER_KEEP), room);
+  return `${truncate(header, keep)}${sep}${notice}`;
 }
 
 /** The window of the capture that fits the region, already width-clamped.
@@ -1322,16 +1415,7 @@ function renderEventsOverlay(
 function draftLine(text: string, width: number): string {
   const full = `${sanitizeText(text).replace(/\n/g, "⏎")}▁`;
   if (displayWidth(full) <= width) return full;
-  const chars = Array.from(full);
-  let tail = "";
-  let w = 0;
-  for (let i = chars.length - 1; i >= 0; i--) {
-    const cw = charWidth(chars[i]!.codePointAt(0) ?? 0);
-    if (w + cw > width - 1) break;
-    tail = chars[i] + tail;
-    w += cw;
-  }
-  return `…${tail}`;
+  return `…${tailCells(full, width - 1)}`;
 }
 
 /** The input box's three rows: its target, the text being typed, its keys. */
@@ -1388,14 +1472,16 @@ export function renderBoard(view: BoardView, cols: number, rows: number): Frame 
     frame.boxRow(1, [
       { text: ` ${sectionTitle("KEYS", "everything the TUI answers to")}`, width: cols - 2 },
     ]);
-    const helpRows = Math.max(0, rows - 3);
-    const helpMax = Math.max(0, HELP_LINES.length - helpRows);
+    // Each row is painted after three spaces inside the borders.
+    const help = helpRows(cols - 5);
+    const shown = Math.max(0, rows - 3);
+    const helpMax = Math.max(0, help.length - shown);
     const helpTop = Math.min(Math.max(0, view.helpScroll ?? 0), helpMax);
     frame.meta["helpMax"] = helpMax;
-    HELP_LINES.slice(helpTop, helpTop + helpRows).forEach((l, i) => {
+    help.slice(helpTop, helpTop + shown).forEach((l, i) => {
       frame.boxRow(2 + i, [{ text: `   ${l}`, width: cols - 2 }]);
     });
-    for (let r = 2 + Math.min(HELP_LINES.length - helpTop, helpRows); r < rows - 1; r++)
+    for (let r = 2 + Math.min(help.length - helpTop, shown); r < rows - 1; r++)
       frame.boxRow(r, [{ text: "", width: cols - 2 }]);
     frame.set(rows - 1, rule(cols, "└", "┘", []));
     return frame;
@@ -1448,10 +1534,13 @@ export function renderBoard(view: BoardView, cols: number, rows: number): Frame 
       y2: y,
       action: { t: "select-pr", pr: pr.number } satisfies BoardAction,
     });
+    // The `#<n>` cells exactly: the row is `│` + two spaces, the state glyph
+    // (one or two cells), a space, then the number.
+    const numX1 = 4 + displayWidth(glyphFor(pr)) + 1;
     frame.zones.push({
-      x1: 4,
+      x1: numX1,
       y1: y,
-      x2: 4 + String(pr.number).length + 1,
+      x2: Math.min(numX1 + String(pr.number).length, listW),
       y2: y,
       action: { t: "open-github", pr: pr.number } satisfies BoardAction,
     });
@@ -1467,18 +1556,42 @@ export function renderBoard(view: BoardView, cols: number, rows: number): Frame 
         progressRows,
       )
     : unknownDetailLines(view.connection, detailW - 2);
+  // The detail scrolls rather than clipping: longer than the body, its last
+  // row says how much is out of sight and the wheel over it reads on (App),
+  // so no section of a long PR is out of reach.
+  const overflow = dLines.length > bodyRows;
+  const detailRows = overflow ? Math.max(0, bodyRows - 1) : bodyRows;
+  const detailMax = Math.max(0, dLines.length - detailRows);
+  const detailTop = Math.min(Math.max(0, view.detailScroll ?? 0), detailMax);
+  frame.meta["detailMax"] = detailMax;
+  const detailShown = dLines.slice(detailTop, detailTop + detailRows);
+  if (overflow) {
+    const below = dLines.length - detailTop - detailRows;
+    detailShown.push(
+      `${FG.dim}${below > 0 ? `… ${below} more lines` : `↑ ${detailTop} lines above`} — the wheel scrolls${RESET}`,
+    );
+  }
   // With the transcript viewer in the pane, a lens row of the progress panel is
   // a click target: it selects that lens's transcript. A painted row only (an
-  // off-screen one would be a phantom target), and only while the viewer is up.
-  if (view.pi?.viewer && view.pi.pr === selectedPr?.number) {
+  // off-screen one would be a phantom target), only while the viewer is up,
+  // and only while it shows the round the panel describes — on another round
+  // the click would open the same lens of that round.
+  const viewer = view.pi?.pr === selectedPr?.number ? view.pi?.viewer : undefined;
+  if (viewer) {
     for (const row of progressRows) {
-      if (row.line >= bodyRows) continue;
+      const at = row.line - detailTop; // its body row, scrolled
+      if (at < 0 || at >= detailRows || row.round !== viewer.round) continue;
       frame.zones.push({
         x1: listW + 3,
-        y1: row.line + 2,
+        y1: at + 2,
         x2: cols - 1,
-        y2: row.line + 2,
-        action: { t: "viewer-lens", lens: row.lens, nth: row.nth } satisfies BoardAction,
+        y2: at + 2,
+        action: {
+          t: "viewer-lens",
+          lens: row.lens,
+          nth: row.nth,
+          round: row.round,
+        } satisfies BoardAction,
       });
     }
   }
@@ -1486,20 +1599,22 @@ export function renderBoard(view: BoardView, cols: number, rows: number): Frame 
     const isLegendRow = r === bodyRows - 1;
     frame.boxRow(1 + r, [
       { text: isLegendRow ? ` ${legendLine()}` : ` ${listLines[r] ?? ""}`, width: listW },
-      { text: ` ${dLines[r] ?? ""}`, width: detailW },
+      { text: ` ${detailShown[r] ?? ""}`, width: detailW },
     ]);
   }
 
   // Live pi mirror (or the quick-message input box) — the lower region.
   const piTop = 1 + bodyRows;
-  const piLines = Math.max(0, pRows - 2); // the region is divider + header + lines
+  const piLines = Math.max(0, pRows - PI_CHROME_ROWS); // the region is divider + header + lines
   const panePr = view.piPr ?? selectedPr?.number;
   const piFocused = view.piFocus === true && panePr !== undefined;
   if (pRows > 0) {
     // Focused, the divider is drawn heavy and accented — the pane visibly
     // becomes its own window rather than a strip of the board.
     const bar = piFocused ? "━" : "─";
-    const inner = `${fit(bar.repeat(listW), listW)}${piFocused ? bar : "┴"}${bar.repeat(detailW)}`;
+    // A board narrower than its borders has no detail column: the divider
+    // paints none rather than asking for a negative repeat.
+    const inner = `${fit(bar.repeat(listW), listW)}${piFocused ? bar : "┴"}${bar.repeat(Math.max(0, detailW))}`;
     frame.set(piTop, `│${piFocused ? `${FG.accent}${inner}${RESET}` : inner}│`);
   }
   if (view.inputBox) {
@@ -1510,7 +1625,7 @@ export function renderBoard(view: BoardView, cols: number, rows: number): Frame 
   } else if (pRows > 0) {
     frame.boxRow(piTop + 1, [
       {
-        text: ` ${piHeader(panePr, view.pi, piFocused)}${view.noticeLine ? `   ${view.noticeLine}` : ""}`,
+        text: ` ${paneHeaderLine(piHeader(panePr, view.pi, piFocused), view.noticeLine, cols - 3)}`,
         width: cols - 2,
       },
     ]);
@@ -1533,7 +1648,10 @@ export function renderBoard(view: BoardView, cols: number, rows: number): Frame 
       ]);
     // Clicking anywhere in the region (divider, header or body) gives the pane
     // the keyboard, in place — nothing on the board takes the whole terminal.
-    if (panePr !== undefined) {
+    // An offered row (not reviewed yet) has no session to type into: ⏎
+    // refuses it, so its region is no click target either.
+    const paneOffered = sorted.find((p) => p.number === panePr)?.offered === true;
+    if (panePr !== undefined && !paneOffered) {
       frame.zones.push({
         x1: 2,
         y1: piTop + 1,

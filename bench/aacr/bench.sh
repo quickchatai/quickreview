@@ -74,7 +74,7 @@
 #   --arm pireview (build, review, eval, report, shell, smoke): @zephyrdeng/pi-review (image
 #              qcr-bench-pireview; the npm tarball pinned by PIREVIEW_VERSION + sha512 in the
 #              Dockerfile; QCR_BENCH_PIREVIEW_VERSION + QCR_BENCH_PIREVIEW_SHA512 build another)
-#              on the image's pi (1.5.2): its CLI, single reviewer, mode code, over
+#              on the image's pi (1.7.0): its CLI, single reviewer, mode code, over
 #              `git diff base...head` attached as @file, gpt-6-sol through pi's openai-codex
 #              provider on the refresh-disabled login copy; one case at a time; `eval` scores
 #              `all`. QCR_BENCH_PIREVIEW_THINKING=L its --thinking (default medium);
@@ -304,6 +304,22 @@ auth_mounts() {
     --mount "type=volume,src=$AUTH_VOLUME,dst=/pi-agent-src,volume-subpath=agent,readonly"
     --mount "type=tmpfs,dst=/pi-agent-src/sessions"
   )
+}
+
+# The login's provider ids, never a credential: with no [models] model pin the
+# review runs on whichever of them pi's route picks, so the QuickReview arm's
+# fingerprint records them (src/bench/auth.ts loginFingerprint), in the init
+# container, which mounts no login, as in every case container. Nothing on the
+# key route.
+login_env() {
+  LOGIN_ENV=()
+  [[ "$AUTH_MODE" == api-key ]] && return 0
+  local ids
+  ids="$(docker run --rm --entrypoint node --user "$(id -u):$(id -g)" --network none \
+    --mount "type=volume,src=$AUTH_VOLUME,dst=/p,volume-subpath=agent,readonly" "$IMAGE" \
+    -e 'console.log(Object.keys(JSON.parse(require("fs").readFileSync("/p/auth.json","utf8"))).sort().join(","))')" \
+    || die "$AUTH_VOLUME: cannot read the providers of its login (agent/auth.json)"
+  LOGIN_ENV=(-e "QCR_BENCH_LOGIN=$ids")
 }
 
 # The Claude Code arm's credential: its OWN token file, handed to docker with
@@ -549,6 +565,10 @@ case "$cmd" in
       if [[ -n "$PROVIDER" ]]; then
         am=(-e QCR_BENCH_AUTH=api-key -e QCR_BENCH_PROVIDER="$PROVIDER")
       fi
+      if [[ "$PHASE" == init && -z "$PROVIDER" ]]; then
+        login_env
+        am+=(${LOGIN_ENV[@]+"${LOGIN_ENV[@]}"})
+      fi
       args=("${HARDEN[@]}" ${am[@]+"${am[@]}"} --network none --mount "type=bind,src=$d,dst=/bench-out"
         ${PRIV[@]+"${PRIV[@]}"}
         "$IMAGE" review "$SET" ${ONLY_ARGS[@]+"${ONLY_ARGS[@]}"} ${EXTRA[@]+"${EXTRA[@]}"})
@@ -576,6 +596,10 @@ case "$cmd" in
       fi
     else
       if [[ "$ARM" == qcr && " ${EXTRA[*]-} " == *anthropic/* ]]; then auth_mounts optional; else auth_mounts; fi
+      if [[ "$ARM" == qcr ]]; then
+        login_env
+        AUTH+=(${LOGIN_ENV[@]+"${LOGIN_ENV[@]}"})
+      fi
       # QuickReview on an Anthropic model (--config models.*=anthropic/…): pi's
       # anthropic provider needs an ANTHROPIC_API_KEY — the same dedicated
       # credential file as the Claude Code arm, by --env-file, never an argv.
@@ -691,6 +715,10 @@ case "$cmd" in
       # credential file (--env-file; never an argv, never the host's login). Its
       # verdicts land under judge/v<version>-<model>/, beside the GPT judge's.
       if [[ "${JUDGE_MODEL:-}" == anthropic/* ]]; then claude_env_args; jm+=("${CENV[@]}"); fi
+    elif [[ "$AUTH_MODE" == api-key ]]; then
+      # The credential ROUTE, never a credential: the report's default label
+      # names the judge model as this route runs it, the label judge wrote.
+      jm+=(-e QCR_BENCH_AUTH=api-key)
     fi
     args=("${HARDEN[@]}" ${jn[@]+"${jn[@]}"} "${jm[@]}" -e "QCR_RUN_ID=$RUN"
       --mount "type=bind,src=$d,dst=/bench-out"

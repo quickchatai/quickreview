@@ -319,6 +319,23 @@ describe("unique-without-index", () => {
     ]);
   });
 
+  it("is unknown, not clear, when a changed code file came without a patch", () => {
+    const bare = file("accounts/big.py", undefined);
+    const noCheck = file("a.py", "@@ -1,1 +1,1 @@\n-x = 1\n+x = 2");
+    expect(statuses(computeSecurityFacts([noCheck, bare], null), "unique-without-index")).toEqual([
+      "unknown",
+    ]);
+    const io = repo({
+      "accounts/models.py": "class User(Model):\n    email = models.EmailField(unique=True)\n",
+    });
+    expect(
+      statuses(computeSecurityFacts([service, bare], io), "unique-without-index"),
+    ).not.toContain("clear");
+    expect(statuses(computeSecurityFacts([service, bare], io), "unique-without-index")).toContain(
+      "unknown",
+    );
+  });
+
   /**
    * MUTATION: set `needsCreate: false` back on the `.filter(...).exists()`
    * (or `exists?(...)`) shape — this fails: an ordinary existence read on a

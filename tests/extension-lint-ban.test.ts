@@ -54,7 +54,7 @@ describe("extensions read no ambient process state", () => {
     });
   }
 
-  it("does not apply to inline-bash.ts, which is vendored verbatim", async () => {
+  it("does not apply to inline-bash.ts, which keeps a pi example's own style", async () => {
     expect(await rulesHit("export const a = process.cwd();", "extensions/inline-bash.ts")).toEqual(
       [],
     );

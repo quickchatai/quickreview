@@ -43,27 +43,55 @@ function fakeDeps(o: {
   interactive?: boolean;
   onRun?: (r: Ran) => number | null;
   holdLogin?: NpmVerbDeps["holdLogin"];
+  /** How long the child stays open: `run` holds the thread that long, as a
+   * child under spawnSync does; `runInteractive` lets it turn. */
+  openMs?: number;
 }): { deps: NpmVerbDeps; ran: Ran[]; out: string[]; err: string[] } {
   const ran: Ran[] = [];
   const out: string[] = [];
   const err: string[] = [];
+  const child = (cmd: string, args: readonly string[], opts: { env?: NodeJS.ProcessEnv }) => {
+    const r: Ran = { cmd, args, ...(opts.env ? { env: opts.env } : {}) };
+    ran.push(r);
+    return { status: o.onRun ? o.onRun(r) : 0 };
+  };
   const deps: NpmVerbDeps = {
     env: o.env ?? { PATH: join(tmp, "empty-path"), HOME: join(tmp, "home") },
     pkgRoot: o.pkgRoot ?? "/usr/lib/node_modules/@quickchatai/quickreview",
     piCli: () => "/pkg/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
     pluginDir: () => "/pkg/node_modules/@quickchatai/pi-quickreview",
     run: (cmd, args, opts) => {
-      const r: Ran = { cmd, args, ...(opts.env ? { env: opts.env } : {}) };
-      ran.push(r);
-      return { status: o.onRun ? o.onRun(r) : 0 };
+      if (o.openMs) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, o.openMs);
+      return child(cmd, args, opts);
+    },
+    runInteractive: async (cmd, args, opts) => {
+      if (o.openMs) await new Promise((res) => setTimeout(res, o.openMs));
+      return child(cmd, args, opts);
     },
     interactive: o.interactive ?? true,
     out: (l) => out.push(l),
     err: (l) => err.push(l),
     execPath: "/usr/bin/node",
-    holdLogin: o.holdLogin ?? (() => Promise.resolve({ ok: true, held: false, release: () => {} })),
+    holdLogin:
+      o.holdLogin ??
+      (() =>
+        Promise.resolve({
+          ok: true,
+          held: false,
+          release: () => {},
+          resumed: () => Promise.resolve(true),
+        })),
   };
   return { deps, ran, out, err };
+}
+
+/** A login store in `agentDir` holding `providers` (no token worth the name). */
+function storeLogins(agentDir: string, providers: readonly string[]): void {
+  mkdirSync(agentDir, { recursive: true });
+  writeFileSync(
+    join(agentDir, "auth.json"),
+    JSON.stringify(Object.fromEntries(providers.map((p) => [p, { type: "oauth", expires: 1 }]))),
+  );
 }
 
 describe("the bin's routes", () => {
@@ -250,7 +278,12 @@ describe("qcr login", () => {
       env: { PATH: join(tmp, "no-tmux"), HOME: home },
       holdLogin: (dir) => {
         order.push(`hold ${dir}`);
-        return Promise.resolve({ ok: true, held: true, release: () => order.push("release") });
+        return Promise.resolve({
+          ok: true,
+          held: true,
+          release: () => order.push("release"),
+          resumed: () => Promise.resolve(true),
+        });
       },
       onRun: () => {
         order.push("pi");
@@ -260,6 +293,30 @@ describe("qcr login", () => {
     expect(await cmdLogin([], f.deps)).toBe(1);
     expect(order).toEqual([`hold ${join(home, ".pi", "agent")}`, "pi", "release"]);
     expect(f.out.join("\n")).toMatch(/refresher is paused/);
+  });
+
+  // MUTATION: run the login's pi through the blocking `run` (spawnSync) again
+  // — the hold's renewal timer cannot fire while pi is open, the refresher
+  // lifts a pause file 15 minutes old in the middle of a long login, and this
+  // fails.
+  it("keeps this process turning while pi is open, so the hold renews its pause", async () => {
+    let renewals = 0;
+    const f = fakeDeps({
+      env: { PATH: join(tmp, "no-tmux"), HOME: join(tmp, "renew-home") },
+      holdLogin: () => {
+        const renew = setInterval(() => (renewals += 1), 5);
+        return Promise.resolve({
+          ok: true,
+          held: true,
+          release: () => clearInterval(renew),
+          resumed: () => Promise.resolve(true),
+        });
+      },
+      openMs: 100,
+    });
+    await cmdLogin([], f.deps);
+    expect(f.ran).toHaveLength(1);
+    expect(renewals).toBeGreaterThan(0);
   });
 
   it("starts nothing when the refresher cannot be paused", async () => {
@@ -297,6 +354,88 @@ describe("qcr login", () => {
     expect(f.ran[0]!.args[1]).toContain("@earendil-works/pi-coding-agent/dist/bundle/cli.js");
     expect(f.ran[0]!.args[1]).toMatch(/\/login anthropic/);
     expect(f.ran[0]!.env?.["TMUX"]).toBeUndefined();
+    // A tmux server already running would start pi in ITS environment: the
+    // agent dir this verb paused and reads is named on pi's own command line.
+    // MUTATION: call `loginInPi(provider, pi)` without the agent dir — this fails.
+    expect(f.ran[0]!.args[1]).toContain(`PI_CODING_AGENT_DIR=${agentDir}`);
+  });
+
+  // MUTATION: drop the named-provider check from runLogin (src/npmverbs.ts)
+  // — `qcr login anthropic` quit with only an openai-codex login in the store
+  // says "pi holds logins for openai-codex" and exits 0, and this fails.
+  it("a named provider's login is what succeeds: another provider's in the store is not it", async () => {
+    const home = join(tmp, "named-home");
+    const agentDir = join(home, ".pi", "agent");
+    storeLogins(agentDir, ["openai-codex"]);
+    const f = fakeDeps({ env: { PATH: join(tmp, "no-tmux"), HOME: home } });
+    expect(await cmdLogin(["anthropic"], f.deps)).toBe(1);
+    expect(f.err.join("\n")).toMatch(/pi holds no anthropic login/);
+    expect(f.err.join("\n")).toMatch(/openai-codex/);
+    expect(f.out.join("\n")).not.toMatch(/pi holds logins for/);
+    // the provider asked for, once pi holds it (pi matches a name in any case)
+    const g = fakeDeps({
+      env: { PATH: join(tmp, "no-tmux"), HOME: home },
+      onRun: () => {
+        storeLogins(agentDir, ["openai-codex", "anthropic"]);
+        return 0;
+      },
+    });
+    expect(await cmdLogin(["Anthropic"], g.deps)).toBe(0);
+    expect(g.out.join("\n")).toMatch(/logged in to anthropic/);
+  });
+
+  // MUTATION: map a signalled child (status null) to 0 again in runLogin —
+  // a pi killed mid-login reports the earlier login as this one's success,
+  // and this fails.
+  it("a pi stopped by a signal is no login, whatever an earlier login left in the store", async () => {
+    const home = join(tmp, "signalled-home");
+    storeLogins(join(home, ".pi", "agent"), ["anthropic"]);
+    const f = fakeDeps({ env: { PATH: join(tmp, "no-tmux"), HOME: home }, onRun: () => null });
+    expect(await cmdLogin([], f.deps)).toBe(1);
+    expect(f.err.join("\n")).toMatch(/pi was stopped before it quit/);
+    expect(f.out.join("\n")).not.toMatch(/pi holds logins for|logged in to/);
+  });
+
+  // MUTATION: say the route inside cmdLogin's hold again (before release, or
+  // without waiting for `resumed`) — the route is judged while the refresher's
+  // status says it is paused, as if nothing renewed the login, and this fails.
+  it("says the route only once the refresher is released and has resumed", async () => {
+    const order: string[] = [];
+    const home = join(tmp, "route-home");
+    const agentDir = join(home, ".pi", "agent");
+    let resumes = true;
+    const f = fakeDeps({
+      env: { PATH: join(tmp, "no-tmux"), HOME: home },
+      holdLogin: () =>
+        Promise.resolve({
+          ok: true,
+          held: true,
+          release: () => order.push("release"),
+          resumed: () => {
+            order.push("resumed");
+            return Promise.resolve(resumes);
+          },
+        }),
+      onRun: () => {
+        storeLogins(agentDir, ["anthropic"]);
+        return 0;
+      },
+    });
+    f.deps.routeLines = () => {
+      order.push("route");
+      return Promise.resolve(["model: anthropic/x"]);
+    };
+    expect(await cmdLogin([], f.deps)).toBe(0);
+    expect(order).toEqual(["release", "resumed", "route"]);
+    expect(f.out.at(-1)).toBe("model: anthropic/x");
+    // a refresher that has not resumed: the route is not judged at all
+    order.length = 0;
+    resumes = false;
+    const said: string[] = [];
+    const g = { ...f.deps, out: (l: string) => said.push(l) };
+    expect(await cmdLogin([], g)).toBe(0);
+    expect(order).toEqual(["release", "resumed"]);
+    expect(said.at(-1)).toMatch(/has not resumed yet.*`qcr model`/);
   });
 });
 
@@ -370,6 +509,69 @@ describe("qcr update", () => {
     expect(local.err.join("\n")).toMatch(/dependency of a project/);
     expect([...co.ran, ...local.ran]).toEqual([]);
   });
+
+  // MUTATION: name `install.root` in cmdUpdate's local line again — the
+  // person is sent into node_modules/@quickchatai/quickreview to run the
+  // update, and this fails.
+  it("names the project a local install belongs to, never the dependency's own dir", () => {
+    const at = (pkgRoot: string, env: Record<string, string> = {}): string => {
+      const f = fakeDeps({ pkgRoot, env });
+      expect(cmdUpdate([], f.deps)).toBe(1);
+      return f.err.join("\n");
+    };
+    const npm = at("/work/app/node_modules/@quickchatai/quickreview");
+    expect(npm).toContain("update it there (in /work/app)");
+    expect(npm).not.toContain("node_modules");
+    // pnpm's store sits inside the project's node_modules too
+    const pnpm = at(
+      "/work/app/node_modules/.pnpm/@quickchatai+quickreview@1.7.1/node_modules/@quickchatai/quickreview",
+    );
+    expect(pnpm).toContain("update it there (in /work/app)");
+    expect(pnpm).toContain("pnpm add @quickchatai/quickreview@latest");
+    expect(
+      detectInstall("/work/app/node_modules/dep/node_modules/@quickchatai/quickreview", {}),
+    ).toMatchObject({ kind: "local", project: "/work/app" });
+  });
+
+  // npm's global root is `<prefix>/lib/node_modules` (`<prefix>/node_modules`
+  // under an `npm` prefix on Windows), but a project may be named `lib` or
+  // `npm` too. A directory that holds a package.json is a project, never a
+  // global prefix: its dependency is updated by the project, not by `-g`.
+  // MUTATION: drop the package.json probe from detectInstall — the project
+  // named `lib` reads as global and `npm install -g` runs.
+  it("a project named lib (or npm) is a project, not npm's global prefix", () => {
+    const pkg = ["node_modules", "@quickchatai", "quickreview"];
+    for (const name of ["lib", "npm"]) {
+      const project = join(tmp, `work-${name}`, name);
+      const root = join(project, ...pkg);
+      mkdirSync(root, { recursive: true });
+      writeFileSync(join(project, "package.json"), '{"name":"app"}\n');
+      expect(detectInstall(root, {})).toMatchObject({ kind: "local", installer: "npm" });
+      const local = fakeDeps({ pkgRoot: root });
+      expect(cmdUpdate([], local.deps)).toBe(1);
+      expect(local.err.join("\n")).toMatch(/dependency of a project/);
+      expect(local.ran).toEqual([]);
+    }
+    // The real prefix: no package.json beside its node_modules.
+    const prefix = join(tmp, "prefix", "lib");
+    const globalRoot = join(prefix, ...pkg);
+    mkdirSync(globalRoot, { recursive: true });
+    expect(detectInstall(globalRoot, {})).toMatchObject({ kind: "global", installer: "npm" });
+    const global = fakeDeps({ pkgRoot: globalRoot });
+    expect(cmdUpdate([], global.deps)).toBe(0);
+    expect(global.ran).toEqual([
+      { cmd: "npm", args: ["install", "-g", "@quickchatai/quickreview@latest"] },
+    ]);
+  });
+
+  // A copy nested under another package is that package's dependency, even
+  // when the package it sits in was installed globally: `-g` would install a
+  // second copy and leave the one that ran where it was.
+  it("a dependency of a globally installed package is not the global install", () => {
+    expect(
+      detectInstall("/usr/lib/node_modules/some-tool/node_modules/@quickchatai/quickreview", {}),
+    ).toMatchObject({ kind: "local" });
+  });
 });
 
 describe("the SQLite hint", () => {
@@ -385,6 +587,51 @@ describe("the SQLite hint", () => {
       ),
     ).toBe(true);
     expect(isSqliteUnavailable(new Error("no config at /x/config.toml"))).toBe(false);
+  });
+
+  // The driver file's name is evidence only beside a failure to load it: a
+  // message that merely names it must not send a working install to reinstall.
+  // MUTATION: test `/better_sqlite3\.node/` on its own again in
+  // driverFailure — the first expectation fails.
+  it("a message that merely names the driver file is not the driver failing to load", () => {
+    const driver = "/x/node_modules/better-sqlite3/build/Release/better_sqlite3.node";
+    expect(isSqliteUnavailable(new Error(`EACCES: permission denied, copyfile '${driver}'`))).toBe(
+      false,
+    );
+    expect(
+      isSqliteUnavailable(new Error(`the review notes mention ${driver} in a diff hunk`)),
+    ).toBe(false);
+    // the loader's own failures over that file still are
+    expect(
+      isSqliteUnavailable(
+        Object.assign(new Error(`${driver}: invalid ELF header`), { code: "ERR_DLOPEN_FAILED" }),
+      ),
+    ).toBe(true);
+    expect(
+      isSqliteUnavailable(
+        new Error(`${driver}: cannot open shared object file: No such file or directory`),
+      ),
+    ).toBe(true);
+    expect(
+      isSqliteUnavailable(
+        new Error(
+          `The module '${driver}' was compiled against a different Node.js version using NODE_MODULE_VERSION 115. This version of Node.js requires NODE_MODULE_VERSION 141.`,
+        ),
+      ),
+    ).toBe(true);
+    expect(isSqliteUnavailable(new Error(`Cannot find module '${driver}'`))).toBe(true);
+  });
+
+  // Another package's native module built for another Node is not this driver.
+  // MUTATION: test `/sqlite/i` again beside NODE_MODULE_VERSION — this fails.
+  it("another SQLite package's NODE_MODULE_VERSION failure is not better-sqlite3's", () => {
+    expect(
+      isSqliteUnavailable(
+        new Error(
+          "The module '/x/node_modules/sqlite3/build/Release/node_sqlite3.node' was compiled against a different Node.js version using NODE_MODULE_VERSION 115.",
+        ),
+      ),
+    ).toBe(false);
   });
 
   it("names the verbs that still work", () => {

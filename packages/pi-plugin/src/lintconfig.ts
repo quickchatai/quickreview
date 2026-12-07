@@ -8,6 +8,7 @@
 
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
+import { CI_SYSTEMS } from "./cisystems.js";
 
 /** One tool a CI job of the repo runs, with the config that sets its rules. */
 export interface CiLinter {
@@ -15,7 +16,7 @@ export interface CiLinter {
   tool: string;
   /** Repo-relative config files found for it (may be empty: defaults). */
   configs: string[];
-  /** Repo-relative CI files that invoke it. */
+  /** Repo-relative CI definitions and the reachable wrapper files (Makefile, package.json, ...) that invoke it. */
   ci: string[];
   /** File extensions its rules cover. */
   covers: RegExp;
@@ -65,8 +66,10 @@ const TOOLS: readonly ToolSpec[] = [
       ".prettierrc.cjs",
       ".prettierrc.yml",
       ".prettierrc.yaml",
+      ".prettierrc.toml",
       "prettier.config.js",
       "prettier.config.mjs",
+      "prettier.config.cjs",
     ],
     covers: /\.(c|m)?(j|t)sx?$|\.(css|scss|less|json|md|ya?ml|html|vue)$/i,
   },
@@ -132,17 +135,25 @@ const TOOLS: readonly ToolSpec[] = [
 ];
 
 /** CI definitions a job runs from. */
-const CI_DIRS = [".github/workflows", ".circleci", ".buildkite"];
-const CI_FILES = [
-  ".gitlab-ci.yml",
-  "azure-pipelines.yml",
-  ".travis.yml",
-  "Jenkinsfile",
-  "bitbucket-pipelines.yml",
-];
+const CI_DIRS = CI_SYSTEMS.flatMap((c) => (c.dir ? [c.dir] : []));
+const CI_FILES = CI_SYSTEMS.flatMap((c) => (c.file ? [c.file] : []));
 /** Wrapper scripts a CI step commonly calls (`npm run lint`, `make lint`). */
 const WRAPPERS = ["package.json", "Makefile", "justfile", "tox.ini", "noxfile.py", "Taskfile.yml"];
 const MAX_READ = 512 * 1024;
+
+/** What the calling side of a run reads: the CI text and every non-package wrapper. */
+function callerTextOf(ciText: string, wrappers: readonly { f: string; text: string }[]): string {
+  return [ciText, ...wrappers.filter((w) => w.f !== "package.json").map((w) => w.text)].join("\n");
+}
+
+/** The checkout root's own real path, or null when it cannot be resolved. */
+export function realCheckoutRoot(root: string): string | null {
+  try {
+    return realpathSync(root);
+  } catch {
+    return null;
+  }
+}
 
 /**
  * The real path of `rel` under `root` when it resolves inside `realRoot` (the
@@ -310,6 +321,9 @@ const EXPANDED = /[$`]/;
 /** A runner a variable names: `$(NPM)`, `${PNPM}`, `$npm_execpath`. */
 const VARIABLE_WORD = /^\$[({]?([A-Za-z_]\w*)[)}]?$/;
 
+/** concurrently's runner shorthand: `npm:lint:*`, `pnpm:check` → the script name. */
+const RUNNER_SHORTHAND = /^(?:npm|pnpm|yarn|bun):(\S+)/;
+
 /** A command word's program: `./node_modules/.bin/run-s` → `run-s`; a Makefile's `@npm` → `npm`. */
 const base = (word: string): string => word.slice(word.lastIndexOf("/") + 1).replace(/^[@+-]+/, "");
 
@@ -333,7 +347,7 @@ function scriptCalls(text: string): string[] | null {
       const w = cmd[i]!;
       const b = base(w);
       // concurrently's shorthand: `npm:lint:*`, `pnpm:check`.
-      const short = /^(?:npm|pnpm|yarn|bun):(\S+)/.exec(w);
+      const short = RUNNER_SHORTHAND.exec(w);
       if (short) {
         if (EXPANDED.test(short[1]!)) return null;
         out.push(short[1]!);
@@ -377,7 +391,7 @@ function scriptCalls(text: string): string[] | null {
         const name = t.trim().split(/\s+/)[0]!;
         if (EXPANDED.test(name)) return null;
         if (name) out.push(name);
-        const inner = /^(?:npm|pnpm|yarn|bun):(\S+)/.exec(name);
+        const inner = RUNNER_SHORTHAND.exec(name);
         if (inner) out.push(inner[1]!);
       }
       break;
@@ -462,12 +476,8 @@ export function findCiLinters(
   packageJson: "called" | "whole" = "called",
 ): CiLinter[] {
   if (!existsSync(root)) return [];
-  let realRoot: string;
-  try {
-    realRoot = realpathSync(root);
-  } catch {
-    return [];
-  }
+  const realRoot = realCheckoutRoot(root);
+  if (realRoot === null) return [];
   const ciFiles = [
     ...CI_DIRS.flatMap((d) => listDir(root, d).filter((p) => /\.(ya?ml|json)$/i.test(p))),
     ...CI_FILES.filter((f) => existsSync(join(root, f))),
@@ -495,10 +505,7 @@ export function findCiLinters(
   // Follow only wrappers reached from CI. An unrelated readable Makefile
   // cannot lend its linter to an npm-only job; reached wrappers may call one another.
   for (;;) {
-    const callers = [
-      ciText,
-      ...wrappers.filter((w) => w.f !== "package.json").map((w) => w.text),
-    ].join("\n");
+    const callers = callerTextOf(ciText, wrappers);
     const pkg = wrappers.find((w) => w.f === "package.json");
     const reachableText = pkg ? `${callers}\n${calledScripts(pkg.text, callers)}` : callers;
     const next = candidates.filter(
@@ -511,10 +518,7 @@ export function findCiLinters(
   // wrapper CI calls (a Makefile's `lint:` running `npm run lint`), calls —
   // and the scripts those call: its other scripts and its dependency list run
   // in no CI job. What cannot be resolved to named scripts is read whole.
-  const callerText = [
-    ciText,
-    ...wrappers.filter((w) => w.f !== "package.json").map((w) => w.text),
-  ].join("\n");
+  const callerText = callerTextOf(ciText, wrappers);
   if (packageJson === "called")
     for (const w of wrappers)
       if (w.f === "package.json") w.text = calledScripts(w.text, callerText);

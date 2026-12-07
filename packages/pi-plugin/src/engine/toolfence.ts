@@ -47,12 +47,17 @@ import { defaultSecretPathContext } from "../../extensions/bash-guard.js";
  * keep. */
 export const FENCED_PATHS: readonly string[] = ["/proc", "/dev/fd", "/run/qcr-in", "/qcr-login"];
 
+/** Names the operator's pi agent dir a child pi's private login copy was
+ * taken from (`qcr open`), so a host in that pi fences it too. */
+export const LOGIN_SOURCE_ENV = "QCR_LOGIN_SOURCE";
+
 /** The directories `env` names as the login's source: the process's own pi
  * agent dir (`PI_CODING_AGENT_DIR`, which a review copies into its private
- * agent dir) and the scan's `QCR_SCAN_AUTH_SRC`. The round's copy is the
- * host's agent dir, fenced separately. */
+ * agent dir), the scan's `QCR_SCAN_AUTH_SRC`, and the dir a child pi's copy
+ * was taken from (`LOGIN_SOURCE_ENV`). The round's copy is the host's agent
+ * dir, fenced separately. */
 export function loginSourceDirs(env: NodeJS.ProcessEnv): string[] {
-  return ["PI_CODING_AGENT_DIR", "QCR_SCAN_AUTH_SRC"]
+  return ["PI_CODING_AGENT_DIR", "QCR_SCAN_AUTH_SRC", LOGIN_SOURCE_ENV]
     .map((k) => env[k]?.trim())
     .filter((v): v is string => v !== undefined && v !== "" && isAbsolute(v));
 }
@@ -93,8 +98,14 @@ export type FencedTool = (typeof FENCED_TOOLS)[number];
 
 /** A path the fence refuses; `message` is what the model reads. */
 export class ToolFenceError extends Error {
-  constructor(path: string) {
-    super(`${path}: access refused (it leads into a fenced path)`);
+  /** `unresolved` is why a path could not be shown clear of the fence, where it
+   * was refused for that and not because it leads into one. */
+  constructor(path: string, unresolved?: string) {
+    super(
+      unresolved === undefined
+        ? `${path}: access refused (it leads into a fenced path)`
+        : `${path}: access refused (it could not be resolved, so it cannot be shown clear of a fenced path: ${unresolved})`,
+    );
     this.name = "ToolFenceError";
   }
 }
@@ -103,6 +114,19 @@ const MAX_LINKS = 40;
 
 function within(path: string, root: string): boolean {
   return path === root || path.startsWith(root.endsWith("/") ? root : root + "/");
+}
+
+/** The real path of `p` for a fence check. A path that cannot be resolved cannot
+ * be shown clear of the fence, so it is refused, but the refusal says it was a
+ * failure to resolve (its errno), not a path into a fenced place. */
+function resolvedForFence(path: string, abs: string): string {
+  try {
+    return realOrIntended(abs);
+  } catch (e) {
+    if (e instanceof ToolFenceError) throw e;
+    const code = (e as NodeJS.ErrnoException).code;
+    throw new ToolFenceError(path, code ?? (e instanceof Error ? e.message : String(e)));
+  }
 }
 
 /** The real path of `p`, which need not exist: the longest existing prefix is
@@ -175,20 +199,13 @@ export function createToolFence(
   return {
     check(path) {
       const abs = resolve(path);
-      let real: string;
-      try {
-        real = realOrIntended(abs);
-      } catch (e) {
-        // A path that cannot be resolved cannot be shown clear of the fence.
-        if (e instanceof ToolFenceError) throw e;
-        throw new ToolFenceError(path);
-      }
+      const real = resolvedForFence(path, abs);
       if (fenced(abs) || fenced(real)) throw new ToolFenceError(path);
     },
     checkTree(path) {
       this.check(path);
       const abs = resolve(path);
-      const real = realOrIntended(abs);
+      const real = resolvedForFence(path, abs);
       if (roots().some((r) => within(r, abs) || within(r, real))) throw new ToolFenceError(path);
     },
     checkOpened(fd, path) {
@@ -205,12 +222,7 @@ export function createToolFence(
       const guard = o.protectedWrite;
       if (guard === undefined) return;
       const abs = resolve(path);
-      let real: string;
-      try {
-        real = realOrIntended(abs);
-      } catch {
-        throw new ToolFenceError(path);
-      }
+      const real = resolvedForFence(path, abs);
       if (real !== abs && guard(real)) throw new ToolFenceError(path);
     },
     checkWriteOpened(fd, path) {

@@ -384,7 +384,7 @@ export function trackPr(
   store.upsertPr({
     number: pr,
     state,
-    head_sha: "abc123",
+    head_sha: "abc1234",
     title: TITLE,
     author: "alice",
     trigger_ts: null,

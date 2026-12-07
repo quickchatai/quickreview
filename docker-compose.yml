@@ -74,7 +74,9 @@ services:
   # entrypoint sets them; pi's home 0700; and the operator channel,
   # commands/operator, made root's own 0755 here, so the operator's
   # `docker exec -u 0` writes into a directory root owns and the daemon needs
-  # no capability for it.
+  # no capability for it. The memory sidecar's report directory, which the
+  # sidecar writes and the daemon reads, both as QCR_UID, is handed over the
+  # same way (0700).
   volume-init:
     image: ghcr.io/quickchatai/quickreview:${QCR_VERSION:?set QCR_VERSION to the release to run (the image tag)}
     user: "0:0"
@@ -83,12 +85,12 @@ services:
       - >-
         set -eu;
         for d in /v/state /v/wt /v/archive /v/commands /v/digest /v/inject /v/verdict
-        /v/pihome /v/base-clone /v/home-pi; do chown "$$QCR_UID:$$QCR_UID" "$$d"; done;
+        /v/pihome /v/base-clone /v/home-pi /v/memory-report; do chown "$$QCR_UID:$$QCR_UID" "$$d"; done;
         chgrp 4749 /v/state /v/verdict /v/commands;
         chmod 3775 /v/state /v/commands;
         chmod 2775 /v/verdict;
         chmod 0755 /v/wt /v/archive /v/digest /v/inject /v/pihome /v/base-clone;
-        chmod 0700 /v/home-pi;
+        chmod 0700 /v/home-pi /v/memory-report;
         if [ -L /v/commands/operator ]; then echo 'commands/operator is a symlink' >&2; exit 1; fi;
         mkdir -p /v/commands/operator;
         chown -h 0:0 /v/commands/operator;
@@ -111,6 +113,7 @@ services:
       - qcr-sessions-home:/v/pihome
       - qcr-base-clone:/v/base-clone
       - qcr-pihome:/v/home-pi
+      - qcr-memory-report:/v/memory-report
 
   daemon:
     image: ghcr.io/quickchatai/quickreview:${QCR_VERSION:?set QCR_VERSION to the release to run (the image tag)}
@@ -162,6 +165,13 @@ services:
       # A nested mount so the sidecar never sees the rest of the state volume:
       # no SQLite, no memory, no dry-run record.
       - qcr-ingress:/opt/qcr/state/ingress
+      # The memory sidecar's boot provisioning report (provision.json), read
+      # once at boot where the daemon reads it
+      # (src/openviking/provisionreport.ts), and its re-embed block
+      # (reembed-status.json, src/openviking/reembed.ts), read every
+      # heartbeat: the one directory the sidecar shares with the daemon,
+      # nested and read-only like the ingress dir.
+      - qcr-memory-report:/opt/qcr/state/openviking:ro
       - ${QCR_SECRETS_DIR:?set QCR_SECRETS_DIR to your secrets directory}:/opt/quickreview/secrets:ro
       # The directory holding the live config.toml the install locator found
       # on the host -- the install's config home, or wherever QCR_CONFIG
@@ -225,6 +235,10 @@ services:
   memory:
     image: ghcr.io/quickchatai/quickreview-memory:${QCR_VERSION:?set QCR_VERSION to the release to run (the image tag)}
     user: "${QCR_UID:-1000}:${QCR_UID:-1000}"
+    # volume-init hands it the report directory below.
+    depends_on:
+      volume-init:
+        condition: service_completed_successfully
     init: true
     restart: unless-stopped
     cap_drop: [ALL]
@@ -237,6 +251,10 @@ services:
       # The memory store: memories, the vector db, ov.conf, the re-embed
       # journal. Never wiped by anything here; `docker compose down` keeps it.
       - qcr-memory:/opt/quickreview/state/openviking
+      # Where the boot provisioning writes its report for the daemon
+      # (docker/memory/entrypoint.sh) and the sidecar publishes its re-embed
+      # block: those two files and nothing else.
+      - qcr-memory-report:/opt/quickreview/report
       # Read-only: the root and reviewer keys (and the hosted-embeddings key,
       # only under that opt-in).
       - ${QCR_SECRETS_DIR:?set QCR_SECRETS_DIR to your secrets directory}:/opt/quickreview/secrets:ro
@@ -250,13 +268,16 @@ services:
       # the model call leaves the machine. A hosted opt-in is these four in the
       # project .env (the onboarding bring-up step mirrors them from config.toml
       # [openviking] embedding_*) plus <secrets>/<key file> -- its OWN file,
-      # never pi's openai_api_key. Defaults mirror config.toml. Under local the
-      # entrypoint runs the image's pinned model whatever model/dimension say
-      # here.
+      # never pi's openai_api_key. Defaults mirror config.toml. The key file's
+      # name has no default here: unset, it passes through empty and the
+      # entrypoint reads config.toml's embedding_key_file (else its own
+      # default), as it does for the root and reviewer key files. Under local
+      # the entrypoint runs the image's pinned model whatever model/dimension
+      # say here.
       QCR_OPENVIKING_EMBEDDING_PROVIDER: ${QCR_OPENVIKING_EMBEDDING_PROVIDER:-local}
       QCR_OPENVIKING_EMBEDDING_MODEL: ${QCR_OPENVIKING_EMBEDDING_MODEL:-bge-small-en-v1.5-f16}
       QCR_OPENVIKING_EMBEDDING_DIMENSION: ${QCR_OPENVIKING_EMBEDDING_DIMENSION:-384}
-      QCR_OPENVIKING_EMBEDDING_KEY_FILE: ${QCR_OPENVIKING_EMBEDDING_KEY_FILE:-openai_embeddings_api_key}
+      QCR_OPENVIKING_EMBEDDING_KEY_FILE: ${QCR_OPENVIKING_EMBEDDING_KEY_FILE:-}
       # The local embedder's runtime knobs: the port the rendered ov.conf routes
       # embeddings to and the provisioning step serves on, and its thread count.
       # The daemon reads the SAME two from config.toml [openviking]
@@ -277,7 +298,8 @@ services:
   # compose network, so nothing new is exposed on the host. OpenViking's port
   # (1933) stays unpublished on the host; it is reachable from the sidecars on
   # the shared compose network, where its key is the access control. The
-  # sidecars mount one directory and, at most, the secrets dir.
+  # sidecars mount one directory and, at most, their own token file out of
+  # the secrets dir -- never the dir itself, which holds the GitHub App key.
 
   # The default laptop shape: no account, no signup, rotating hostname.
   # cloudflared prints the assigned *.trycloudflare.com name; the wrapper
@@ -306,6 +328,10 @@ services:
   # handed to the client in its environment — never on a command line.
   # QCR_NGROK_DOMAIN is your reserved domain, if you have one; without it the
   # name still rotates and the self-heal still handles it.
+  # Only that one file is mounted, read-only. The long form carries no
+  # create_host_path, so a missing file stops this sidecar from starting
+  # instead of docker creating a root-owned directory in its place; a token
+  # replaced by a rename reaches the client after a restart of the sidecar.
   tunnel-ngrok:
     profiles: ["ngrok"]
     build:
@@ -323,12 +349,16 @@ services:
       QCR_TUNNEL_DOMAIN: ${QCR_NGROK_DOMAIN:-}
     volumes:
       - qcr-ingress:/ingress
-      - ${QCR_SECRETS_DIR:?set QCR_SECRETS_DIR to your secrets directory}:/opt/quickreview/secrets:ro
+      - type: bind
+        source: ${QCR_SECRETS_DIR:?set QCR_SECRETS_DIR to your secrets directory}/ngrok_authtoken
+        target: /opt/quickreview/secrets/ngrok_authtoken
+        read_only: true
 
   # Your own named Cloudflare tunnel: a permanent hostname on your domain,
   # driven by the connector token the secrets wizard collects (tunnel_token).
   # It writes NO hostname file — the name is yours and does not rotate, so
   # `[ingress] shape` stays "none" and `[server] hostname` carries it.
+  # Like ngrok's, its one token file is all it mounts of the secrets dir.
   tunnel-named:
     profiles: ["named-tunnel"]
     build:
@@ -342,7 +372,10 @@ services:
     environment:
       QCR_TUNNEL_KIND: named
     volumes:
-      - ${QCR_SECRETS_DIR:?set QCR_SECRETS_DIR to your secrets directory}:/opt/quickreview/secrets:ro
+      - type: bind
+        source: ${QCR_SECRETS_DIR:?set QCR_SECRETS_DIR to your secrets directory}/tunnel_token
+        target: /opt/quickreview/secrets/tunnel_token
+        read_only: true
 
 volumes:
   qcr-state:
@@ -360,6 +393,9 @@ volumes:
   qcr-login:
   # The memory store, the sidecar's alone.
   qcr-memory:
+  # Shared by the memory sidecar (write) and the daemon (read): the boot
+  # provisioning report, and nothing else.
+  qcr-memory-report:
   # Shared by the daemon (read) and a tunnel sidecar (write): the hostname
   # file, and nothing else.
   qcr-ingress:

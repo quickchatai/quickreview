@@ -2,8 +2,10 @@
 // applies it.
 //
 // The request layout: the lens body comes out of pi's `<addendum>` block in
-// `instructions`; the input becomes pi's tool declarations where pi put them
-// (its head), then the pack (user role, fenced data), then the message that
+// the system prompt; the input becomes pi's tool declarations where pi put
+// them (its head), then the system prompt where pi put it (pi 1.6 on: the
+// developer item after the declarations; before: `instructions`, outside the
+// input), then the pack (user role, fenced data), then the message that
 // closes the pack (PACK_CLOSING, a warm-up's whole prompt), then the lens body
 // as a developer message, then the task. A cache group's warm-up holds exactly
 // what comes before the lens body, so every lens request of the group extends
@@ -29,11 +31,17 @@
 // lens on any other API gets its own request untouched and reads the pack file
 // its task names.
 //
-// VERIFY-ON-PIN (pi 1.3.0, re-read at 1.4.0): `before_provider_request` may return a replacement
-// payload; the codex payload carries `instructions` (string), `input` (an array
-// of `{ role, content: [{ type: "input_text", text }] }`) and `prompt_cache_key`.
+// VERIFY-ON-PIN (pi 1.3.0, re-read at 1.4.0 and 1.7.0): `before_provider_request` may return a replacement
+// payload; the codex payload carries `input` (an array of
+// `{ role, content: [{ type: "input_text", text }] }`) and `prompt_cache_key`.
 // At 1.4.0 the tools are declared in the input, by `{ type: "additional_tools" }`
-// items starting at its head, and no longer in a top-level `tools` field
+// items starting at its head, and no longer in a top-level `tools` field.
+// Up to 1.5 the system prompt is `instructions` (string); from 1.6 it is the
+// input item right after the declarations, `{ role: "developer", content }`
+// with a string content, and the payload has no `instructions` (pi-ai
+// openai-codex-responses.js buildRequestBody: GPT-6.2 reads `instructions`
+// after the input, so a request reused no cache across turns). The plugin
+// runs on either, so the rewrite reads both
 // (tests/pi-canary/canary-16-pack-first-prefix.test.ts holds the rewrite to
 // pi's real request).
 import { createHash } from "node:crypto";
@@ -63,18 +71,17 @@ const ADDENDUM_CLOSE = "</addendum>";
 export const PACK_CLOSING =
   "The context pack ends here. If no instructions and no task follow this message, reply with the single word OK and nothing else.";
 
-// VERIFY-ON-PIN (pi 1.4.0): pi-ai's own name (`KnownApi`, a model's `api`) for
-// the one API whose request carries the system prompt as a string in
-// `instructions`, which is what the rewrite moves. The annotation holds the
-// name to that union, so a pi that renames or drops it stops the build. pi's
-// other Responses APIs (`openai-responses`, `azure-openai-responses`) send the
-// system prompt as the first input message: the rewrite would leave their
-// request as it is, so they are not in the family, and a group on one gets no
-// warm-up to wait for. An API is added here by hand, once pi builds its
-// request in the shape the rewrite reads (a test holds that) and a whole
-// review on it was measured to cost less with the pack than without: on the
-// Messages API every lens read the pack from cache and the round cost twice
-// as much (docs/prompt-caching.md).
+// VERIFY-ON-PIN (pi 1.4.0, re-read at 1.7.0): pi-ai's own name (`KnownApi`, a
+// model's `api`) for the one API the rewrite was measured on. The annotation
+// holds the name to that union, so a pi that renames or drops it stops the
+// build. pi's other Responses APIs (`openai-responses`,
+// `azure-openai-responses`) are not in the family: no review on them was
+// measured with the pack, so a group on one gets no warm-up to wait for. An
+// API is added here by hand, once pi builds its request in a shape the
+// rewrite reads (a test holds that) and a whole review on it was measured to
+// cost less with the pack than without: on the Messages API every lens read
+// the pack from cache and the round cost twice as much
+// (docs/prompt-caching.md).
 const PACK_FIRST_FAMILY: readonly KnownApi[] = ["openai-codex-responses"];
 
 /**
@@ -82,8 +89,9 @@ const PACK_FIRST_FAMILY: readonly KnownApi[] = ["openai-codex-responses"];
  * a model's `api` says, never a provider and never a model. A cache group is
  * packed (warm-up, wait, rewrite) only when its model's API is in this set.
  * Inside the family the rewrite is still fail-open: a request that is not the
- * shape it expects (the system prompt as a string in `instructions`, the
- * conversation in `input`) goes out unchanged, with one warning line.
+ * shape it expects (the system prompt as a string, in `instructions` or in
+ * the developer item after the tool declarations, the conversation in
+ * `input`) goes out unchanged, with one warning line.
  *
  * The measured cost estimate is true for this family alone, since the pack is
  * what its token mix rests on: `MEASURED.apis` (measured.ts) is this set, and
@@ -114,6 +122,17 @@ function leadingToolDeclarations(input: readonly unknown[]): number {
   let n = 0;
   while (n < input.length && isToolDeclaration(input[n])) n += 1;
   return n;
+}
+
+/** pi 1.6 on: the system prompt as the input item right after the tool
+ * declarations, a developer (or system) message whose content is a string. */
+function isPromptItem(item: unknown): item is Record<string, unknown> {
+  return (
+    isRecord(item) &&
+    item["type"] === undefined &&
+    (item["role"] === "developer" || item["role"] === "system") &&
+    typeof item["content"] === "string"
+  );
 }
 
 /** The one text of a message item, or undefined when it holds anything else. */
@@ -241,51 +260,72 @@ export function packFirstPayload(
 ): Record<string, unknown> | undefined {
   if (!isRecord(payload)) return undefined;
   const p = payload;
-  const instructions = p["instructions"];
   const held = p["input"];
   const body = appended.trim();
-  if (typeof instructions !== "string" || !Array.isArray(held) || !pack.trim()) return undefined;
+  if (!Array.isArray(held) || !pack.trim()) return undefined;
   const input = held as unknown[];
   // pi's tool declarations stay where pi put them, ahead of the pack: in the
-  // same place in a warm-up and in a lens, or the two share no prefix.
+  // same place in a warm-up and in a lens, or the two share no prefix. So
+  // does the system prompt where pi sends it as an input item.
   const lead = leadingToolDeclarations(input);
-  const head = input.slice(0, lead);
-  const tail = input.slice(lead);
+  const instructions = p["instructions"];
+  const item = typeof instructions === "string" ? undefined : input[lead];
+  const prompt =
+    typeof instructions === "string"
+      ? instructions
+      : isPromptItem(item)
+        ? (item["content"] as string)
+        : undefined;
+  if (prompt === undefined) return undefined;
+  const split = item === undefined ? lead : lead + 1;
+  const head = input.slice(0, split);
+  const tail = input.slice(split);
   // A group's WARM-UP (no lens text): only the pack goes in, ahead of its
   // prompt, which is the closing message. Its request is then exactly the
   // prefix every lens request of the group extends.
   if (!body) return { ...p, input: [...head, textMessage("user", pack), ...tail] };
-  const at = instructions.indexOf(body);
-  if (at < 0 || instructions.indexOf(body, at + 1) >= 0) return undefined;
+  const base = withoutBody(prompt, body);
+  if (base === undefined) return undefined;
+  const lensInput = [
+    textMessage("user", pack),
+    textMessage("user", PACK_CLOSING),
+    textMessage("developer", body),
+    ...tail,
+  ];
+  if (item === undefined) return { ...p, instructions: base, input: [...head, ...lensInput] };
+  return {
+    ...p,
+    input: [
+      ...input.slice(0, lead),
+      { ...(item as Record<string, unknown>), content: base },
+      ...lensInput,
+    ],
+  };
+}
+
+/** The system prompt with the lens body cut out of it: the whole
+ * `<addendum>…</addendum>` block when the body is all it holds. Undefined
+ * when the body is not in it exactly once, or nothing is left before it. */
+function withoutBody(prompt: string, body: string): string | undefined {
+  const at = prompt.indexOf(body);
+  if (at < 0 || prompt.indexOf(body, at + 1) >= 0) return undefined;
   let start = at;
   let end = at + body.length;
-  // The whole `<addendum>…</addendum>` block when the body is all it holds.
-  const open = instructions.lastIndexOf(ADDENDUM_OPEN, at);
-  const close = instructions.indexOf(ADDENDUM_CLOSE, end);
+  const open = prompt.lastIndexOf(ADDENDUM_OPEN, at);
+  const close = prompt.indexOf(ADDENDUM_CLOSE, end);
   if (
     open >= 0 &&
     close >= 0 &&
-    instructions.slice(open + ADDENDUM_OPEN.length, at).trim() === "" &&
-    instructions.slice(end, close).trim() === ""
+    prompt.slice(open + ADDENDUM_OPEN.length, at).trim() === "" &&
+    prompt.slice(end, close).trim() === ""
   ) {
     start = open;
     end = close + ADDENDUM_CLOSE.length;
   }
-  const before = instructions.slice(0, start).trimEnd();
-  const after = instructions.slice(end).trim();
+  const before = prompt.slice(0, start).trimEnd();
+  const after = prompt.slice(end).trim();
   if (!before) return undefined;
-  const base = after ? `${before}\n\n${after}` : before;
-  return {
-    ...p,
-    instructions: base,
-    input: [
-      ...head,
-      textMessage("user", pack),
-      textMessage("user", PACK_CLOSING),
-      textMessage("developer", body),
-      ...tail,
-    ],
-  };
+  return after ? `${before}\n\n${after}` : before;
 }
 
 /** The payload with `prompt_cache_key` set to `cacheKey`, or undefined when it

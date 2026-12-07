@@ -27,8 +27,11 @@ FROM node:26-bookworm
 ENV DEBIAN_FRONTEND=noninteractive \
     TZ=Europe/Warsaw
 
+# ripgrep and fd (Debian's fd-find, which pi also finds as `fdfind`): pi's
+# grep and find tools run them from the PATH, and without them download their
+# own into the pi home, which in a scan is a tmpfs they cannot run from.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl git jq openssh-client tzdata \
+      ca-certificates curl git jq openssh-client ripgrep fd-find tzdata \
     && rm -rf /var/lib/apt/lists/*
 
 # tmux 3.5a from source — bookworm ships 3.3a, below the ≥3.5 needed for
@@ -47,7 +50,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # `qcrPi` block and deploy/ansible/group_vars, or every VERIFY-ON-PIN assumption
 # in this repo is void.
 ARG PI_PACKAGE=@earendil-works/pi-coding-agent
-ARG PI_VERSION=1.5.2
+ARG PI_VERSION=1.7.0
 RUN npm install -g ${PI_PACKAGE}@${PI_VERSION}
 
 # No memory extension is installed here. The companion's memory is OpenViking
@@ -73,7 +76,11 @@ COPY docker/companion/entrypoint.sh /usr/local/bin/entrypoint.sh
 # The memory health watcher. Baked into the image rather than read off
 # /workspace so it starts with the container, before any repo build exists.
 COPY docker/companion/memory-health.mjs /usr/local/lib/qcr/memory-health.mjs
-RUN chmod 0755 /usr/local/bin/entrypoint.sh && chmod 0644 /usr/local/lib/qcr/memory-health.mjs
+# The pi-settings policy shared with the VM entrypoint.
+COPY docker/pi-settings-lib.cjs /usr/local/lib/qcr/pi-settings-lib.cjs
+# The tmux config shared with the VM image (one source).
+COPY docker/vm/tmux.conf /usr/local/lib/qcr/tmux.conf
+RUN chmod 0755 /usr/local/bin/entrypoint.sh && chmod 0644 /usr/local/lib/qcr/memory-health.mjs /usr/local/lib/qcr/pi-settings-lib.cjs /usr/local/lib/qcr/tmux.conf
 
 # The app, baked in for the scan sandbox (src/scanbox.ts): a `qcr scan`
 # driver runs from /opt/qcr and needs nothing from the checkout — the built

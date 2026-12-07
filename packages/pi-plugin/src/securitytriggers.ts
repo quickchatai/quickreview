@@ -44,7 +44,7 @@ import {
 import { CHAIN_PASS, SECURITY_FAMILY, type ChainStrategy } from "./passes.js";
 import type { SecurityTriggerMode } from "./reviewconfig.js";
 import { importLineMask, type SecurityFact } from "./secfacts.js";
-import { threatModelHits, type ThreatModel } from "./threatmodel.js";
+import { threatModelHitFiles, type ThreatModel } from "./threatmodel.js";
 
 export interface SecurityTrigger {
   lens: string;
@@ -722,7 +722,7 @@ function extensionHits(files: readonly PrFileEntry[], ext: HeuristicsExtension):
  * the chain: a change at a recorded entry point, control or sink is where a
  * new hop is most likely. */
 function threatModelLensHits(files: readonly PrFileEntry[], tm: ThreatModel): Hit[] {
-  const hits = threatModelHits(
+  const hits = threatModelHitFiles(
     tm,
     files.map((f) => f.filename),
   );
@@ -732,23 +732,29 @@ function threatModelLensHits(files: readonly PrFileEntry[], tm: ThreatModel): Hi
       .map((g) => `\`${g}\``)
       .join(", ");
   const out: Hit[] = [];
-  const add = (lenses: readonly string[], why: string): void => {
-    for (const lens of lenses) out.push({ lens, strength: "strong", why });
+  // One hit per fired file, so the selection names the files whose size the
+  // chain's forward/backward searches key on.
+  const add = (lenses: readonly string[], why: string, fired: readonly string[]): void => {
+    for (const lens of lenses)
+      for (const file of fired) out.push({ lens, strength: "strong", why, file });
   };
-  if (hits.entry.length > 0)
+  if (hits.entry.globs.length > 0)
     add(
       ["pass-sec-authn-coverage", "pass-sec-injection", CHAIN_PASS],
-      `the diff touches a threat-model entry point (${named(hits.entry)})`,
+      `the diff touches a threat-model entry point (${named(hits.entry.globs)})`,
+      hits.entry.files,
     );
-  if (hits.control.length > 0)
+  if (hits.control.globs.length > 0)
     add(
       ["pass-sec-access", "pass-sec-authn-coverage", CHAIN_PASS],
-      `the diff touches a threat-model control (${named(hits.control)})`,
+      `the diff touches a threat-model control (${named(hits.control.globs)})`,
+      hits.control.files,
     );
-  if (hits.sink.length > 0)
+  if (hits.sink.globs.length > 0)
     add(
       ["pass-sec-injection", "pass-sec-boundaries", CHAIN_PASS],
-      `the diff touches a threat-model sink (${named(hits.sink)})`,
+      `the diff touches a threat-model sink (${named(hits.sink.globs)})`,
+      hits.sink.files,
     );
   return out;
 }

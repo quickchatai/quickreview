@@ -186,6 +186,9 @@ export interface BridgeStats {
   reasoning_tokens: number;
   by_status: Record<string, number>;
   dropped_keys: Record<string, number>;
+  /** Model requests the bridge is still running (counted when they end);
+   * absent on an older bridge. */
+  inflight?: number;
   model?: string;
   effort?: string;
   verbosity?: string;
@@ -243,10 +246,38 @@ export interface OcrFingerprint {
   model: string;
   effort: string;
   flags: OcrFlags;
+  /** The bridge's text verbosity; present only when the bridge reports one. */
+  verbosity?: string;
   /** Present only when the PR text was handed over (QCR_BENCH_PR_TEXT=1). */
   pr_text?: true;
   /** Present only on the API-key route (src/bench/auth.ts authFingerprint). */
   auth?: "api-key";
+}
+
+/** The run's fingerprint: everything that changes what OCR's review is, so a
+ * resume never keeps a review made under another setting. The bridge's text
+ * verbosity is part of it (it shapes the model's output) and absent when the
+ * bridge reports none. */
+export function ocrFingerprint(p: {
+  qcrCommit: string;
+  ocrVersion: string;
+  model: string;
+  effort: string;
+  verbosity: unknown;
+  flags: OcrFlags;
+  prText: boolean;
+  auth?: Pick<OcrFingerprint, "auth">;
+}): OcrFingerprint {
+  return {
+    qcr_commit: p.qcrCommit,
+    ocr_version: p.ocrVersion,
+    model: p.model,
+    effort: p.effort,
+    ...(typeof p.verbosity === "string" ? { verbosity: p.verbosity } : {}),
+    flags: p.flags,
+    ...(p.prText ? { pr_text: true as const } : {}),
+    ...p.auth,
+  };
 }
 
 export interface OcrCaseSummary {
@@ -365,6 +396,66 @@ export async function bridgeCall(
   }
 }
 
+/** The bridge's /stats once no model request is running there (`inflight`
+ * 0) — a client killed mid-request leaves that request running, and the
+ * bridge counts it only when the backend answers. A bridge that reports no
+ * `inflight`, or no stats, is read once. Past `deadlineMs` it is the last
+ * snapshot, with the requests still running. */
+export async function bridgeStatsWhenIdle(
+  o: Pick<OcrRunnerOptions, "bridgeUrl" | "fetchImpl">,
+  w: {
+    deadlineMs: number;
+    pollMs: number;
+    sleep?: (ms: number) => Promise<void>;
+    now?: () => number;
+  },
+): Promise<{ stats: BridgeStats | null; inflight: number }> {
+  const sleep = w.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const now = w.now ?? Date.now;
+  const end = now() + w.deadlineMs;
+  for (;;) {
+    const stats = (await bridgeCall(o, "/stats")) as BridgeStats | null;
+    const inflight = typeof stats?.inflight === "number" ? stats.inflight : 0;
+    if (inflight <= 0 || now() >= end) return { stats, inflight: Math.max(inflight, 0) };
+    await sleep(w.pollMs);
+  }
+}
+
+/** How long an OCR case waits for the bridge to finish the requests OCR left
+ * running: the bridge's default --read-timeout. */
+export const BRIDGE_DRAIN_MS = 600_000;
+
+/** `bridgeStatsWhenIdle` for one OCR case's snapshot: a request OCR left
+ * running when it exited or was killed is counted only when it ends, so a
+ * snapshot taken before then leaves it out of this case's cost and charges it
+ * to the next. Still running after `drainMs`, there is no snapshot (the case's
+ * cost is unknown, never an undercount) and `warnings` says why. */
+export async function settledBridgeStats(
+  o: Pick<OcrRunnerOptions, "bridgeUrl" | "fetchImpl">,
+  warnings: string[],
+  t: {
+    drainMs?: number;
+    pollMs?: number;
+    sleep?: (ms: number) => Promise<void>;
+    now?: () => number;
+  } = {},
+): Promise<BridgeStats | null> {
+  const drainMs = t.drainMs ?? BRIDGE_DRAIN_MS;
+  const r = await bridgeStatsWhenIdle(o, {
+    deadlineMs: drainMs,
+    pollMs: t.pollMs ?? 1_000,
+    ...(t.sleep ? { sleep: t.sleep } : {}),
+    ...(t.now ? { now: t.now } : {}),
+  });
+  if (r.inflight > 0) {
+    warnings.push(
+      `bridge: ${r.inflight} model request(s) still in flight after ${Math.round(drainMs / 1000)}s — this case's bridge cost is unknown`,
+    );
+    return null;
+  }
+  return r.stats;
+}
+
 /** A case's summary before anything is known: failed, nothing measured. */
 function blankOcrSummary(c: BenchCase, fingerprint: OcrFingerprint): OcrCaseSummary {
   return {
@@ -447,8 +538,10 @@ export async function reviewCaseOcr(
       join(caseDir, "ocr-argv.json"),
       JSON.stringify([o.ocrBin, ...argv], null, 2) + "\n",
     );
+    // Both snapshots wait out model requests still in flight: a straggler is
+    // counted in the case that sent it (after) and never in the next (before).
+    const before = await settledBridgeStats(o, summary.warnings);
     await bridgeCall(o, "/label", { label: c.instance_id });
-    const before = (await bridgeCall(o, "/stats")) as BridgeStats | null;
     log(
       `ocr: ${c.instance_id} — ${meta.diff.files} files, ${o.ocrBin} ${argv.slice(0, 7).join(" ")} …`,
     );
@@ -457,7 +550,7 @@ export async function reviewCaseOcr(
       env,
       timeoutMs: ocrProcessTimeoutMs(o.flags.timeoutMin),
     });
-    const after = (await bridgeCall(o, "/stats")) as BridgeStats | null;
+    const after = await settledBridgeStats(o, summary.warnings);
     await bridgeCall(o, "/label", { label: "" });
     stdout = r.stdout;
     stderr = r.stderr;
@@ -561,13 +654,33 @@ export type ArmName = keyof typeof ARM_NAMES;
 
 /** A command of one arm refuses another arm's run dir: the QuickReview
  * `review`/`results` rewrite every variant's result files, which would wipe an
- * OCR run's scored input. A dir with no run.json yet belongs to anyone. */
-export function assertArm(outDir: string, arm: ArmName): void {
+ * OCR run's scored input. A dir with no run.json yet belongs to anyone. A
+ * command that `rewrites` result files also refuses a harvested upstream run
+ * (bench/aacr/harvest_upstream.py), which reads as a QuickReview run but
+ * holds a third party's reviews no arm can make again. */
+export function assertArm(outDir: string, arm: ArmName, o: { rewrites?: boolean } = {}): void {
   const found = runArmOf(outDir);
   if (found !== null && found !== arm)
     throw new Error(
       `${outDir} is ${ARM_NAMES[found]} run — this command belongs to ${ARM_NAMES[arm]} arm (bench.sh --arm ${found})`,
     );
+  if (o.rewrites && isHarvestedRun(outDir))
+    throw new Error(
+      `${outDir} is a harvested upstream-review run (bench/aacr/harvest_upstream.py) — no command rewrites its result files`,
+    );
+}
+
+/** Does the run dir hold reviews harvested from the upstream PRs (run.json
+ * `kind: "harvested-upstream-reviews"`)? */
+function isHarvestedRun(outDir: string): boolean {
+  const p = join(outDir, "run.json");
+  if (!existsSync(p)) return false;
+  try {
+    const r = JSON.parse(readFileSync(p, "utf8")) as Record<string, unknown> | null;
+    return r?.["kind"] === "harvested-upstream-reviews";
+  } catch {
+    return false;
+  }
 }
 
 /** The arm a run dir holds, from its run.json's `reviewer` (one of ARM_NAMES;

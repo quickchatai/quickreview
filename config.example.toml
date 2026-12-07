@@ -131,6 +131,7 @@ port = 8787                                  # loopback only; your HTTPS ingress
 #sweep_interval_s = 300                      # polling backstop behind fs.watch
 
 [daemon]
+# The reconcile poll, in seconds, clamped 1…86400; zero or less means 300.
 poll_interval_s = 300
 # Rounds are network-IO-bound (model calls), not CPU-bound; the container's
 # 2 CPU / 8 GB Docker cap is the hard resource guard.
@@ -388,7 +389,7 @@ evidence_why_interval_s = 10      # evidence sweep pace: at most one
 # VERIFY-ON-PIN: package + version mirrored in package.json "qcrPi" block and the
 # ansible group_vars; the image never floats.
 package = "@earendil-works/pi-coding-agent"
-version = "1.5.2"
+version = "1.7.0"
 session_dir = "state/pi-sessions"
 # The lens settings that used to live here (subagent_max_concurrency,
 # subagent_cache_group, subagent_cache_stagger_ms, subagent_pass_deadline_min)
@@ -647,11 +648,12 @@ home = "/opt/quickreview/state/openviking"
 # ov.conf is TEMPLATED at boot by the entrypoint — the interactive
 # `openviking-server init` wizard is never invoked in-container.
 workers = 1                       # ov.conf server.workers, 2-CPU cap
-queue_concurrency = 2             # accepted, unused: the entrypoint takes ov.conf's queue concurrency from the deploy (group_vars openviking_queue_concurrency)
+queue_concurrency = 2             # read by the memory image entrypoint for ov.conf's queue concurrency (the deploy's group_vars openviking_queue_concurrency overrides it)
 # Health gate is /ready, NEVER `doctor`: doctor makes live provider calls and
 # exits 1 when no `vlm` is configured, which is our normal state. /health is
 # unauthenticated and carries the version the drift check reads. The heartbeat
 # reports the CACHED sample, so writing status.json never waits on the network.
+# In seconds, clamped 1…86400; zero or less means the default.
 health_interval_s = 30
 # The /health + /ready probe and the local embedder's /health, in ms (clamped
 # 100…20000). /ready runs an embedding and queues behind a case batch's
@@ -699,7 +701,8 @@ embedding_key_file = "openai_embeddings_api_key"
 # TRIPLE MIRROR: these == group_vars openviking_local_embedder_* == the
 # memory Dockerfile's model layer (tests/openviking.test.ts,
 # tests/memory-image.test.ts and the scripts/deploy.sh preflight refuse on
-# drift). A changed pin needs `scripts/deploy.sh rebuild`.
+# drift). A changed pin ships in a new memory image: a release
+# (`scripts/deploy.sh release <version>`).
 local_embedder_file = "/opt/openviking/models/bge-small-en-v1.5-f16.gguf"
 local_embedder_url = "https://huggingface.co/CompendiumLabs/bge-small-en-v1.5-gguf/resolve/d32f8c040ea3b516330eeb75b72bcc2d3a780ab7/bge-small-en-v1.5-f16.gguf"
 local_embedder_sha256 = "f0b2fef971e8366438bfd2d9aefea1b0115919389448806d290237f638bae999"
@@ -725,7 +728,9 @@ local_embedder_threads = 1
 # model = "provider/id:medium"    # shipped: none named, so the companion's pi runs on its own
 #                                 # choice for the login it has; uncomment to pin one
 # repo_dir = ""                   # host review-sandbox repo → /workspace (rw);
-#                                 # empty = this sandbox root
+#                                 # empty = this sandbox root. A daemon's dirs
+#                                 # in it (state/, pihome/, inject/, …) are
+#                                 # hidden under an empty tmpfs
 # tracker_dir = "~/projects/your-tracker"                  # → /tracker (rw)
 # tracker_docs_dir = "~/projects/your-tracker-docs"
 #                                 # → /tracker-docs (READ-ONLY): the tracker
@@ -745,8 +750,12 @@ local_embedder_threads = 1
 #                                 # The companion reads plain files and gains
 #                                 # NO ssh and no credential. Kept indefinitely
 #                                 # and unbounded, so the default is a
-#                                 # deliberate home OUTSIDE the repo; empty
-#                                 # means <sandbox root>/evidence (gitignored).
+#                                 # deliberate home OUTSIDE the repo, one
+#                                 # store per reviewed repository under it
+#                                 # (repos/<name>-<hash>); empty means
+#                                 # <sandbox root>/evidence (gitignored). A
+#                                 # store holds one repository's rounds: a
+#                                 # dir already holding another's is refused.
 # feed_dir = ""                   # → /feed;    empty = state/companion/feed
 # alerts_dir = ""                 # → /alerts;  empty = state/companion/alerts
 # ssh_dir = "~/.ssh"              # accepted, unused: ~/.ssh is never mounted
@@ -1094,7 +1103,7 @@ session_drain_budget_min_per_day = 90      # total session-drain minutes per day
 session_pause_max_min = 240                # longest single session pause of one PR
 session_pause_budget_min_per_day = 480     # total session-pause minutes per PR per day (>= the cap)
 
-# Archiving (docs/archiving.md): closed-PR history leaves every live
+# Archiving: closed-PR history leaves every live
 # path for a compressed archive under <root>/archive/ — nothing of analysis
 # value is deleted, only proven duplicates. The archiver runs on its own timer,
 # never before the first healthy reconcile + start_delay_min, and holds while

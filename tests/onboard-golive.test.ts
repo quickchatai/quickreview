@@ -89,6 +89,10 @@ function harness(
     psFails?: boolean;
     /** Exit code of the restart. */
     restartCode?: number;
+    /** The running daemon's status.json `dry_run`; null: the read fails. */
+    runningDryRun?: boolean | null;
+    /** The restart never returns: the process is interrupted during it. */
+    restartHangs?: boolean;
   } = {},
 ): Harness {
   const restarts: string[][] = [];
@@ -99,6 +103,12 @@ function harness(
           return { code: 1, stdout: "", stderr: "Cannot connect to the Docker daemon" };
         const rows = (o.daemonRunning ?? true) ? [{ Service: "daemon", State: "running" }] : [];
         return { code: 0, stdout: JSON.stringify(rows), stderr: "" };
+      }
+      if (args.at(-1)?.endsWith("/status.json")) {
+        const running = o.runningDryRun === undefined ? true : o.runningDryRun;
+        return running === null
+          ? { code: 1, stdout: "", stderr: "cat: status.json: Permission denied" }
+          : { code: 0, stdout: JSON.stringify({ dry_run: running }), stderr: "" };
       }
       if (args.includes("why")) {
         if (o.whyCode) return { code: o.whyCode, stdout: "", stderr: "Error: no such container" };
@@ -115,6 +125,7 @@ function harness(
   const stream: StreamRunner = {
     run: async (cmd, args) => {
       restarts.push([cmd, ...args]);
+      if (o.restartHangs) return new Promise(() => undefined);
       return o.restartCode
         ? { code: o.restartCode, stdout: "", stderr: "restart failed" }
         : { code: 0, stdout: "", stderr: "" };
@@ -225,6 +236,43 @@ describe("the flip is impossible without a completed proof", () => {
       /never made on the strength of the checklist file alone/,
     );
     expect(dryRunOnDisk()).toBe(true);
+    // A daemon that could not be asked disproves nothing: the proof is kept.
+    expect(h.engine.choices()[PROOF_CHOICE_KEY]).toEqual(PROOF);
+  });
+
+  it("a proof whose verdict the daemon's own round contradicts does not buy a flip", async () => {
+    // Same PR, same round number, another review: a different daemon's round.
+    seedChoices({ [PROOF_CHOICE_KEY]: PROOF });
+    const h = harness({ rounds: [{ round_no: 1, status: "done", verdict: "APPROVE" }] });
+    const result = await h.engine.runStep(GO_LIVE_STEP_ID, {
+      decision: "go_live",
+      confirm: GO_LIVE_CONFIRMATION,
+    });
+    expect(result.ok).toBe(false);
+    expect(result.failures.join(" ")).toMatch(/APPROVE/);
+    expect(result.failures.join(" ")).toMatch(/REQUEST_CHANGES/);
+    expect(dryRunOnDisk()).toBe(true);
+    expect(h.restarts).toEqual([]);
+  });
+
+  it("a proof the daemon's state disproves is forgotten, so the next attempt asks for a new proof round", async () => {
+    for (const rounds of [[], [{ round_no: 1, status: "done", verdict: "APPROVE" }]]) {
+      seedChoices({ [PROOF_CHOICE_KEY]: PROOF });
+      const h = harness({ rounds });
+      const first = await h.engine.runStep(GO_LIVE_STEP_ID, {
+        decision: "go_live",
+        confirm: GO_LIVE_CONFIRMATION,
+      });
+      expect(first.ok).toBe(false);
+      expect(h.engine.choices()[PROOF_CHOICE_KEY] ?? null).toBeNull();
+      // Persisted: a fresh engine (the home's next Go live) sees no proof.
+      const again = await harness({ rounds }).engine.runStep(GO_LIVE_STEP_ID, {
+        decision: "go_live",
+        confirm: GO_LIVE_CONFIRMATION,
+      });
+      expect(again.failures.join(" ")).toMatch(/no completed proof round/);
+      expect(dryRunOnDisk()).toBe(true);
+    }
   });
 });
 
@@ -288,7 +336,10 @@ describe("going live", () => {
       "compose",
       "--project-directory",
       root,
-      "restart",
+      "up",
+      "-d",
+      "--no-deps",
+      "--force-recreate",
       "daemon",
     ]);
     expect(h.engine.choices()[GO_LIVE_CHOICE_KEY]).toBe("live");
@@ -387,6 +438,22 @@ describe("declining is a first-class outcome", () => {
     expect(h.restarts).toEqual([]);
   });
 
+  it("a decline is refused while the running daemon still posts live, whatever the file says", async () => {
+    // config.toml says true again, but the daemon read false at its last boot.
+    for (const runningDryRun of [false, null]) {
+      seedChoices({ [PROOF_CHOICE_KEY]: PROOF, [GO_LIVE_CHOICE_KEY]: "live" });
+      const h = harness({ runningDryRun });
+      const result = await h.engine.runStep(GO_LIVE_STEP_ID, { decision: "stay_dry_run" });
+      expect(result.ok).toBe(false);
+      const detail = result.checks.map((c) => c.detail).join(" ");
+      expect(detail).toMatch(/running daemon/);
+      expect(detail).not.toMatch(/written to state\/dryrun/);
+      expect(h.engine.choices()[GO_LIVE_CHOICE_KEY]).toBe("live");
+      expect(dryRunOnDisk()).toBe(true);
+      expect(h.restarts).toEqual([]);
+    }
+  });
+
   it("a recorded decline later hand-flipped to live verifies as LIVE, not as dry-run", async () => {
     writeFileSync(
       join(root, "config.toml"),
@@ -461,6 +528,30 @@ describe("nothing else in this slice may write the flag", () => {
 });
 
 describe("the restart that makes the flip real is never forgotten", () => {
+  it("a go-live interrupted during its restart leaves the restart owed on disk", async () => {
+    seedChoices({ [PROOF_CHOICE_KEY]: PROOF });
+    const h = harness({ restartHangs: true });
+    // The process ends while the restart runs: the step never returns.
+    void h.engine.runStep(GO_LIVE_STEP_ID, { decision: "go_live", confirm: GO_LIVE_CONFIRMATION });
+    await new Promise<void>((done) => {
+      const tick = (): void => (h.restarts.length > 0 ? done() : void setTimeout(tick, 1));
+      tick();
+    });
+    expect(dryRunOnDisk()).toBe(false);
+    // The next process reads the checklist and the state directory afresh.
+    const red = await harness().engine.verifyAll();
+    expect(red.results[0]!.ok).toBe(false);
+    expect(red.results[0]!.failures.join(" ")).toMatch(/restart .* did not complete/);
+
+    const healthy = harness();
+    const paid = await healthy.engine.runStep(GO_LIVE_STEP_ID, {
+      decision: "go_live",
+      confirm: GO_LIVE_CONFIRMATION,
+    });
+    expect(paid.ok).toBe(true);
+    expect((await harness().engine.verifyAll()).ok).toBe(true);
+  });
+
   it("an unknown daemon state is not a stopped daemon — the restart stays owed", async () => {
     seedChoices({ [PROOF_CHOICE_KEY]: PROOF });
     // The proof re-check runs (exec answers), but the state probe cannot.

@@ -20,15 +20,15 @@ import {
   hasUngatedApproval,
   ungatedReviewMessage,
 } from "./execboundary.js";
-import { ledgerFeedbackSignal } from "./feedback.js";
+import { applyPrClosure, refreshPrHead } from "./prsync.js";
 import { wakeOrHold } from "./wakes.js";
-import { recheckFingerprint } from "./recheck.js";
+import { recheckFingerprint, triggerEnabled } from "./recheck.js";
 import { recheckPromptMarker } from "@quickchatai/pi-quickreview/src/types.js";
 import { standingVerdict } from "@quickchatai/pi-quickreview/src/standing-review.js";
 import { DEFAULT_ROUND_STALL_GRACE_MIN, type Config } from "./config.js";
 import type { IssueCommentFull, PrRef, ReviewCommentFull, ReviewFull } from "./github.js";
 import type { OutcomeCapture, OutcomeSweepReport } from "./outcomes.js";
-import { applyEvent, isBotAuthor, mergedOverBlock } from "./statemachine.js";
+import { applyEvent, isBotAuthor } from "./statemachine.js";
 import {
   botAccountLogin,
   isOwnContent,
@@ -103,6 +103,13 @@ export const COMMENT_SWEEP_CLOSED_WINDOW_MS = 24 * 60 * 60 * 1000;
 export interface ReconcileDeps {
   cfg: Config;
   store: StateStore;
+  /** Whether a [feedback] signal ledgered here is owed a memory entry:
+   * memory configured on, even in a boot that cannot open it (its rows wait
+   * `pending` for a later clean boot). Default `cfg.openviking.enabled`. */
+  feedbackMemoryOwed?: boolean;
+  /** Why memory is off when it is not owed and not the operator's off (a
+   * host with no Docker): a skipped row's note. */
+  feedbackMemoryOffNote?: string;
   adapter: ReconcileAdapter;
   hooks: SessionHooks;
   now?: () => Date;
@@ -117,10 +124,6 @@ export interface ReconcileDeps {
    * fires. Same idiom as the withheld-approval sweep: the daemon wires
    * runRecheck here, never a copy. */
   onHeadPush?: (pr: number, head_sha: string) => Promise<void>;
-  /** Backstop: the merged-over-block feedback signal for closes the
-   * webhook missed (GitHub never redelivers). The daemon wires the same
-   * engine sink the webhook path uses; dedupe is the store's. */
-  onMergedOverBlock?: (pr: number) => Promise<void> | void;
   /** Backstop: capture comments the webhook never saw (GitHub never
    * redelivers, so a comment posted while the daemon was down would otherwise
    * be permanent evidence loss). Default on when the adapter can read;
@@ -236,7 +239,10 @@ export function reconcileOrphanedRounds(
     try {
       owed = opts.postingOwed?.(round) === true;
     } catch (err) {
-      log(`startup: #${round.pr} round ${round.round_no} posting debt unreadable`, err);
+      // Unknown is not "nothing owed": a round whose posting debt cannot be
+      // read is kept, never cancelled on a guess; the next sweep reads it again.
+      owed = true;
+      log(`startup: #${round.pr} round ${round.round_no} posting debt unreadable — kept`, err);
     }
     if (owed) {
       store.logEvent("orphaned_round_posting_owed", round.pr, {
@@ -337,21 +343,16 @@ export async function reconcileOnce(deps: ReconcileDeps): Promise<ReconcileRepor
       const local = store.getPr(pr.number);
       if (!local) continue; // untriggered PRs are not tracked (no sweeps)
       if (local.head_sha !== pr.head_sha || local.title !== pr.title) {
-        const pushed = store.db.transaction(() => {
-          const before = store.getPr(pr.number);
-          const result = applyEvent(
+        const pushed = store.db.transaction(() =>
+          refreshPrHead(
             store,
             pr.number,
             { type: "track" },
             { title: pr.title, head_sha: pr.head_sha, author: pr.author },
             { botLogin, now },
-          );
-          const changed =
-            !result.skipped && before !== undefined && before.head_sha !== pr.head_sha;
-          if (changed)
-            store.logEvent("head_push", pr.number, { head_sha: pr.head_sha, source: "reconcile" });
-          return changed;
-        })();
+            "reconcile",
+          ),
+        )();
         if (pushed && deps.onHeadPush) {
           // After the track so the recheck reads the updated row. Errors are
           // contained: a failed recheck must not abort the reconcile pass.
@@ -714,9 +715,7 @@ export async function reconcileOnce(deps: ReconcileDeps): Promise<ReconcileRepor
         continue;
       }
       if (claim.trigger === "ci" || claim.trigger === "base_advance") {
-        const enabled =
-          cfg.recheck.enabled &&
-          (claim.trigger === "ci" ? cfg.recheck.on_ci : cfg.recheck.on_base_advance);
+        const enabled = cfg.recheck.enabled && triggerEnabled(cfg, claim.trigger);
         if (!enabled || store.drainState().draining) {
           store.markRecheckReceiptChecked(claim.pr, claim.fingerprint);
           continue;
@@ -834,40 +833,35 @@ export async function reconcileOnce(deps: ReconcileDeps): Promise<ReconcileRepor
         { merged: ref.merged, local: local.state },
         report,
       );
-      // The existing feedback ledger is the durable owed-memory intent. Commit
-      // it with closure, before a callback can fail or the process can stop.
-      const overBlock = store.db.transaction(() => {
-        const priorState = store.getPr(local.number)?.state;
-        if (priorState === "closed") return false;
-        const result = applyEvent(
+      // The feedback ledger is the durable owed-memory intent: the
+      // merged-over-block signal for a close the webhook missed (GitHub never
+      // redelivers) is committed with the closure, under the day of this
+      // pass, before anything can fail or the process can stop. It is its one
+      // record — the backfill pump writes its memory entry — and nothing
+      // after the transaction ledgers it again under another clock.
+      store.db.transaction(() =>
+        applyPrClosure(
           store,
           local.number,
-          { type: "closed" },
-          { title: ref.title, head_sha: ref.head_sha, author: ref.author },
+          {
+            meta: { title: ref.title, head_sha: ref.head_sha, author: ref.author },
+            merged: ref.merged,
+            mergedAt: ref.merged_at,
+            clearRequests: false,
+          },
           { botLogin, now },
-        );
-        if (result.skipped) return false;
-        store.logEvent("pr_closed", local.number, { merged: ref.merged, source: "reconcile" });
-        const over = mergedOverBlock(ref.merged, priorState);
-        if (over)
-          ledgerFeedbackSignal(
-            store,
-            { kind: "merged_over_block", pr: local.number },
-            {
-              timezone: cfg.ops.timezone,
-              now: now(),
-              memoryEnabled: cfg.openviking.enabled,
-            },
-          );
-        return over;
-      })();
-      if (overBlock && deps.onMergedOverBlock) {
-        try {
-          await deps.onMergedOverBlock(local.number);
-        } catch (err) {
-          report.errors.push(`onMergedOverBlock #${local.number}: ${String(err)}`);
-        }
-      }
+          "reconcile",
+          {
+            timezone: cfg.ops.timezone,
+            now: now(),
+            memoryEnabled: deps.feedbackMemoryOwed ?? cfg.openviking.enabled,
+            ...(deps.feedbackMemoryOffNote !== undefined
+              ? { memoryOffNote: deps.feedbackMemoryOffNote }
+              : {}),
+          },
+          false,
+        ),
+      )();
       report.closed.push(local.number);
       try {
         await deps.hooks.archiveAndClose(local.number);
@@ -915,6 +909,9 @@ export async function reconcileOnce(deps: ReconcileDeps): Promise<ReconcileRepor
   }
 
   // ---- 5. bot-comment registry backfill ----------------------------------
+  // What the bot AUTHORED, by its identity, however it was written: registered
+  // as authored, never as the gate's (`registerBotComment`), so the
+  // ungated-review audit below never takes a backfilled reply as gated.
   if (deps.backfillRegistry !== false) {
     await step("registry-backfill", async () => {
       for (const local of store.allPrs()) {
@@ -936,9 +933,9 @@ export async function reconcileOnce(deps: ReconcileDeps): Promise<ReconcileRepor
   // The webhook is the fast path and GitHub never redelivers, so a comment
   // posted while the daemon was down would otherwise be permanent evidence
   // loss rather than a delayed signal. This is the backstop, and it
-  // is deliberately shaped like every other sweep here: READ-ONLY (three list
-  // calls per PR, no mutation anywhere in the path), bounded
-  // (COMMENT_SWEEP_MAX_PRS, freshest first, one API page per source), and
+  // is deliberately shaped like every other sweep here: READ-ONLY (three paged
+  // list reads per PR, each up to its own page cap, no mutation anywhere in
+  // the path), bounded (COMMENT_SWEEP_MAX_PRS, freshest first), and
   // idempotent — dedupe is GitHub's own `(source, comment_id)` identity in
   // `pr_comments`, so re-running captures nothing twice and an edited comment
   // is still the same comment.
@@ -991,7 +988,7 @@ export async function reconcileOnce(deps: ReconcileDeps): Promise<ReconcileRepor
             report.closed.includes(p.number) ||
             closedRecently(p.updated_at),
         )
-        // Change gating (without it every tracked PR costs three reads every
+        // Change gating (without it every tracked PR costs three paged reads every
         // pass): a PR whose row has not moved since the last successful sweep
         // of it has produced no webhook the sweep could have missed a
         // *newer* version of than last time — skip it. The watermark is the
@@ -1175,7 +1172,7 @@ export async function reconcileOnce(deps: ReconcileDeps): Promise<ReconcileRepor
                 store.roundsFor(n).flatMap((r) => (r.posting_key ? [r.posting_key] : [])),
               ),
               reviewComments: commentsByReview(inlineFetched),
-              gatedCommentIds: store.botCommentIds(n),
+              gatedCommentIds: store.gatedCommentIds(n),
             },
             {
               botLogin: cfg.github.bot_login,
@@ -1203,11 +1200,14 @@ export async function reconcileOnce(deps: ReconcileDeps): Promise<ReconcileRepor
             );
           }
         } catch (err) {
-          // Never let the audit break the sweep it rides on.
+          // Never let the audit break the sweep it rides on — and never let
+          // a failed audit read as a done one: the PR goes unwatermarked, so
+          // the next pass audits it again (the capture above is idempotent).
           report.errors.push(`ungated-review-audit #${n}: ${String(err)}`);
+          continue;
         }
-        // Watermark only a CLEAN sweep of this PR — a failed read `continue`s
-        // above without one, so it is retried on the next pass.
+        // Watermark only a CLEAN sweep of this PR — a failed read or a failed
+        // audit `continue`s above without one, so it is retried on the next pass.
         store.markCommentSweep(n, sweepMark(local));
       }
     });

@@ -8,7 +8,9 @@
 // A stack that can hold no snapshot recorded nothing: no Docker at all, a
 // stack never brought up (no state volume), or a daemon that has not written
 // one yet. A daemon that is off keeps its snapshot in its volume, where the
-// home cannot read it: that is its own answer, never "nothing".
+// home cannot read it: that is its own answer, never "nothing". A home that
+// runs inside a container (the Docker-wrapper home) has no docker CLI of its
+// own: the host's daemon is out of its reach, so that is unknown too.
 import type { ProcessRunner } from "../onboard/engine.js";
 import {
   COMPOSE_PROJECT,
@@ -28,13 +30,30 @@ export type DaemonSnapshot =
 
 const firstLine = (s: string): string => s.trim().split("\n")[0]?.trim() || "no output";
 
+export interface SnapshotHost {
+  /** The home runs inside a container (`/.dockerenv`): a missing docker CLI
+   * is this container's, not the host's. */
+  inContainer?: boolean;
+}
+
 /** The daemon's status.json on the compose stack at `root`. */
-export async function daemonSnapshot(runner: ProcessRunner, root: string): Promise<DaemonSnapshot> {
+export async function daemonSnapshot(
+  runner: ProcessRunner,
+  root: string,
+  host: SnapshotHost = {},
+): Promise<DaemonSnapshot> {
   const container = await serviceState(runner, root, DAEMON_SERVICE);
   if (container.kind === "unknown") {
-    // no Docker at all: auto-review never ran on this machine
     const v = await runner.run("docker", ["--version"]);
-    if (v.code !== 0 && /ENOENT|not found/i.test(`${v.stderr}${v.stdout}`)) return { kind: "none" };
+    if (v.code !== 0 && /ENOENT|not found/i.test(`${v.stderr}${v.stdout}`))
+      // no Docker on this machine: auto-review never ran here. Inside a
+      // container the host's stack is only out of reach.
+      return host.inContainer === true
+        ? {
+            kind: "unknown",
+            why: "this home runs in a container with no docker CLI, so auto-review's history on the host can't be read from here",
+          }
+        : { kind: "none" };
     return { kind: "unknown", why: `can't ask Docker about auto-review: ${container.why}` };
   }
   if (container.value === "running") {

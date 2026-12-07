@@ -128,8 +128,20 @@ describe("Tmux", () => {
     await new Tmux({ exec }).send("pr-9", "hi");
     expect(calls.map((c) => c.args)).toEqual([
       // `=name:` — tmux 3.5 rejects bare `=name` as a pane target
-      ["send-keys", "-t", "=pr-9:", "-l", "hi"],
+      ["send-keys", "-t", "=pr-9:", "-l", "--", "hi"],
       ["send-keys", "-t", "=pr-9:", "Enter"],
+    ]);
+  });
+
+  // MUTATION: pass `-l text` whole in Tmux.send — this fails: tmux reads an
+  // argument ending in `;` as its command separator, and one starting with
+  // `-` as its own options.
+  it("sends a trailing semicolon as a key code and text starting with '-' as text", async () => {
+    const { exec, calls } = fakeExec();
+    await new Tmux({ exec }).send("pr-9", "-x;", false);
+    expect(calls.map((c) => c.args)).toEqual([
+      ["send-keys", "-t", "=pr-9:", "-l", "--", "-x"],
+      ["send-keys", "-t", "=pr-9:", "-H", "3b"],
     ]);
   });
 

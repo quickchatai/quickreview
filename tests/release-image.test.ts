@@ -234,6 +234,14 @@ describe("release image — any uid, a root-owned tree", () => {
     expect(lines).toContain("COPY --from=build /src/packages ./packages");
   });
 
+  // `qcr regression` has no default case set: the committed one is a
+  // synthetic fixture whose heads exist in no repository, so the image has
+  // nothing to carry it for (src/replay.ts NO_DEFAULT_SET).
+  // MUTATION: copy tests/fixtures/regression-cases.json into the image — this fails.
+  it("carries no regression case set: `qcr regression` takes the one --set names", () => {
+    expect(lines.filter((l) => l.includes("regression-cases"))).toEqual([]);
+  });
+
   it("every host path the Dockerfile copies is admitted by its own .dockerignore", () => {
     const admitted = new Set(
       ignore
@@ -406,7 +414,7 @@ describe("release image — the build-time checks fail when they should", () => 
       const step = runWith("FATAL: pi versions disagree");
       // the scratch tree has no node_modules pi: the step refuses…
       expect(sh(s, step).status).not.toBe(0);
-      // …and passes once node_modules and config both say 1.5.2
+      // …and passes once node_modules and config both say 1.7.0
       const pkg = join(s.dir, "opt-qcr", "node_modules", cfg.pi.package);
       mkdirSync(pkg, { recursive: true });
       writeFileSync(join(pkg, "package.json"), JSON.stringify({ version: cfg.pi.version }));

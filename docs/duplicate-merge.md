@@ -82,7 +82,11 @@ lives where both routes run the same code:
 
 Union-find over the candidates. Two candidates join a group when ANY of these holds:
 
-- **Same file and close lines.** The same path, with anchors within 10 lines.
+- **Same file and close lines.** The same path, with anchors within 10 lines
+  on the same side of the diff. A `LEFT` line numbers the base file and a
+  `RIGHT` line the head, so two numbers on different sides are never close; a
+  candidate that names no side is on the `RIGHT` (the rule of the post-check
+  below and of the finding chain's `sameSite`).
 - **Shared identifier.** Both name the same code identifier, in a code span
   (backticks) or bare in the prose (camelCase, PascalCase, snake_case,
   SCREAMING_CASE, a `name(` call or an `a.b` member): at least 3 characters,

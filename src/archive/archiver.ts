@@ -1,7 +1,11 @@
-import { recoverAllDuplicateCounts } from "./duplicatecounts.js";
+import {
+  finishDuplicateCount,
+  prepareDuplicateCount,
+  recoverAllDuplicateCounts,
+} from "./duplicatecounts.js";
 import { STORE_LABELS } from "./status.js";
 import { archivedEventTotal } from "./rows.js";
-// The closed-PR archiver (docs/archiving.md §10) — daemon
+// The closed-PR archiver — daemon
 // bookkeeping on its own timer. It never spawns pi, injects, wakes or kills a
 // session, and makes no GitHub call (root rule 9; it is not a session kind).
 //
@@ -30,10 +34,10 @@ import { archivedEventTotal } from "./rows.js";
 // A `plan` tick moves no file, no directory and no archive row; its only write
 // is anomaly bookkeeping (the live-cap alert). In mode `on` a tick, in order:
 //
-//   1. once per daemon start, CRASH RECOVERY (§7.6): stray `.partial` files
+//   1. once per daemon start, CRASH RECOVERY: stray `.partial` files
 //      in the archive dirs of PRs left `archiving`/`restoring`, and stray
 //      `.restore-partial` files at their restore targets, are deleted;
-//   2. RESTORES (§8.3) of every PR the registry no longer calls closed whose
+//   2. RESTORES of every PR the registry no longer calls closed whose
 //      row is not `restored` — never held by a drain;
 //   3. the holds;
 //   4. the DB PHASE (src/archive/dbmove.ts): the reader-less event rows
@@ -41,7 +45,7 @@ import { archivedEventTotal } from "./rows.js";
 //   5. the plan;
 //   6. the FILE PHASE: the plan's eligible PRs, oldest window first, each
 //      through `prarchive.ts` — at most `max_prs_per_tick`, no new file after
-//      `tick_budget_s`, the disk checked before every file (§7.7);
+//      `tick_budget_s`, the disk checked before every file;
 //   7. the STORES that belong to no PR: the overseer's non-current
 //      transcripts (`overseer.ts`) and pi's global session store
 //      (`piglobal.ts`), under the same budget, holds and disk checks;
@@ -68,12 +72,12 @@ import { archivedEventTotal } from "./rows.js";
 // come back; its session is born anyway, and the receipt guard keeps the
 // archived window unknown).
 import { statfs as fsStatfs } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { performance } from "node:perf_hooks";
 import type { ArchiveConfig } from "../config.js";
 import type { FileOutcome } from "../improvements.js";
 import type { DaemonLoadStatus } from "../eventloop.js";
-import { DEFAULT_EVENT_LOOP_STARVED_THROTTLE_RATIO } from "../eventloop.js";
+import { DEFAULT_EVENT_LOOP_STARVED_THROTTLE_RATIO, throttledPast } from "../eventloop.js";
 import type { StateStore } from "../state.js";
 import { withinBudget } from "@quickchatai/pi-quickreview/src/budget.js";
 import { yieldToLoop } from "@quickchatai/pi-quickreview/src/yieldloop.js";
@@ -106,7 +110,7 @@ import {
   restoreTargets,
   type RestoreResult,
 } from "./restore.js";
-import { archiveRow, bumpMark, inFlightRows, markNumber, reopenedRows } from "./rows.js";
+import { archiveRow, inFlightRows, markNumber, reopenedRows, type ArchiveRow } from "./rows.js";
 import { SEAL_PROBLEMS, recoverSeals, sealDue, type SealResult } from "./seal.js";
 import {
   OPERATOR_WAIT_MS,
@@ -268,8 +272,7 @@ export function loadHold(input: {
   if (input.draining) return "draining";
   const l = input.load;
   if (l?.event_loop?.state === "stalled") return "loop_stalled";
-  if (l?.cpu?.state === "measured" && l.cpu.throttled_ratio >= input.starvedRatio)
-    return "cpu_starved";
+  if (l?.cpu !== undefined && throttledPast(l.cpu, input.starvedRatio)) return "cpu_starved";
   return null;
 }
 
@@ -296,7 +299,7 @@ export interface ArchiverDeps {
   /** When the overseer session was born (its birth record); null = unknown —
    * the overseer store then moves nothing. Absent = no overseer pass. */
   overseerBornAt?: () => Date | null;
-  /** pi's global session store (`~/.pi/agent/sessions`). Absent = no
+  /** pi's global session store (`piGlobalSessionsDir`). Absent = no
    * pi-global pass. */
   piGlobalDir?: string;
   /** How long `beforeBirth` waits for a restore (default RESTORE_WAIT_MS). */
@@ -361,8 +364,9 @@ export class Archiver {
   private mover: DbMover | null = null;
   /** The disk reason that stopped this tick's DB phase between batches. */
   private dbRoomHold: "disk_low" | "disk_unknown" | null = null;
-  /** The stores whose manifest a pass has settled since this start (a crash's
-   * unstamped removals are stamped once, even with nothing to move). */
+  /** The stores whose manifest the last pass settled (a crash's unstamped
+   * removals are stamped, even with nothing to move: a pass that failed or
+   * stopped its walk early leaves its store to the next pass's settle). */
   private readonly storesSettled = new Set<"overseer" | "pi_global">();
   /** The disk reason a month's gzip found no room under this tick. */
   private sealRoomHold: "disk_low" | "disk_unknown" | null = null;
@@ -383,7 +387,7 @@ export class Archiver {
   /** The worker trees' last sweep, and when it ran (ms). */
   private live: ArchiveLiveStatus | null = null;
   private liveSweptAtMs: number | null = null;
-  /** Crash recovery (§7.6) has run once this start. */
+  /** Crash recovery has run once this start. */
   private filesRecovered = false;
   /** PRs whose crash recovery failed (an unreadable archive or live dir), by
    * why: retried every tick, and their archive pass held meanwhile — one
@@ -397,15 +401,15 @@ export class Archiver {
   /** Why a planned PR was not archived when its pass ran (its fresh
    * eligibility, an unreadable manifest, …). */
   private readonly fileHeld = new Map<number, string>();
-  /** Restores started by a birth, by PR: shared by every caller, each waiting
-   * until the flight's own deadline. */
+  /** PRs whose last pass stopped at one file too large for the archive mount:
+   * queued after every other PR, across plans, until a pass archives them. */
+  private readonly waitingForRoom = new Set<number>();
+  /** Restores running, by PR — started by a birth, the operator or a tick:
+   * shared by every caller, each waiting until the flight's own deadline. */
   private readonly restoring = new Map<
     number,
     { promise: Promise<RestoreResult | null>; deadline: number }
   >();
-  /** When each PR's last restore attempt ran (ms) — a failed one is retried
-   * only after RESTORE_RETRY_MS. */
-  private readonly restoreAttempted = new Map<number, number>();
   /** The disk-low incident: when its wake last fired, and the archive-mount
    * free space it needs to be over (the headroom plus the largest file that
    * did not fit in it). */
@@ -421,7 +425,8 @@ export class Archiver {
   private dbCache: {
     at: number;
     totals: ArchiveTotals | null;
-    restores: ArchiveStatus["restores"];
+    /** `awaiting`: the reopened PRs whose archived files are not back. */
+    restores: { awaiting: number[]; done: number; failed: number } | null;
     freelist: number | null;
     verifyFailures: number | null;
   } | null = null;
@@ -597,7 +602,7 @@ export class Archiver {
         if (files.failure) failure = files.failure;
         else if (files.hold) return this.hold(files.hold, { planned });
         if (this.mutex.priorityWaiting()) return this.yieldToRestore(at, planned);
-        // The stores that belong to no PR: after the PRs (§10).
+        // The stores that belong to no PR: after the PRs.
         if (failure === null) {
           const hold = await this.storesPhase(at);
           if (hold) return this.hold(hold, { planned });
@@ -607,7 +612,7 @@ export class Archiver {
       // The worker trees' retention and cap: at the plan's cadence, and
       // never a reason to fail or hold a tick.
       if (failure === null) await this.livePhase(at, on, force || planned);
-      // Sealing comes last (§10), and only after a DB phase that did not fail.
+      // Sealing comes last, and only after a DB phase that did not fail.
       // It starts nothing under a hold (re-read now, the disk included) or once
       // the tick budget is spent.
       if (on && failure === null) {
@@ -647,7 +652,7 @@ export class Archiver {
     return { state: "idle", held_reason: null, planned };
   }
 
-  // ---- the operator's verbs (§11) ------------------------------------------
+  // ---- the operator's verbs ------------------------------------------------
 
   /** Is the strict mutex held right now (a tick, or a restore)? */
   busy(): boolean {
@@ -723,7 +728,7 @@ export class Archiver {
 
   /**
    * `archive-restore <pr>` — one PR's archive back to its live paths (the
-   * repair verb, §11): its transcripts and session-command payloads, verified,
+   * repair verb): its transcripts and session-command payloads, verified,
    * at their original mtimes, never over a live file. In any mode, on a
    * closed PR too (it becomes eligible again `after_days` after the restore),
    * and a failed restore is retried at once (the 6 h retry spacing binds
@@ -809,10 +814,10 @@ export class Archiver {
     };
   }
 
-  // ---- restores (§8.2–§8.4) ------------------------------------------------
+  // ---- restores ------------------------------------------------------------
 
   /**
-   * Awaited by the session manager before a PR session is born (§8.3). With
+   * Awaited by the session manager before a PR session is born. With
    * no archive row, or a `restored` one, it returns at once (a synchronous
    * read). Otherwise it starts the PR's restore (or joins the one running)
    * and waits for it — at most `restoreWaitMs` from when that restore began.
@@ -834,15 +839,18 @@ export class Archiver {
         this.log(`archive: beforeBirth could not read pr-${pr}'s archive row`, err);
         return;
       }
-      if (row.state === "restore_failed" && !this.restoreRetryDue(pr)) return;
+      if (row.state === "restore_failed" && !this.restoreRetryDue(row)) return;
       flight = this.startRestore(pr);
     }
     await waitAtMost(flight.promise, flight.deadline - performance.now());
   }
 
-  private restoreRetryDue(pr: number): boolean {
-    const last = this.restoreAttempted.get(pr);
-    return last === undefined || this.now().getTime() - last >= RESTORE_RETRY_MS;
+  /** Is a `restore_failed` row's retry due? Its `updated_at` is when the
+   * restore failed — on the row, so the spacing outlives a daemon restart. An
+   * unreadable time is due. */
+  private restoreRetryDue(row: ArchiveRow): boolean {
+    const failedAt = Date.parse(row.updated_at);
+    return !Number.isFinite(failedAt) || this.now().getTime() - failedAt >= RESTORE_RETRY_MS;
   }
 
   /** The daemon's load reading; a reader that throws is UNKNOWN (undefined),
@@ -855,7 +863,7 @@ export class Archiver {
     }
   }
 
-  /** The load holds a tick's restores obey: every one but the drain (§10). */
+  /** The load holds a tick's restores obey: every one but the drain. */
   private restoreLoadHold(): ArchiveHoldReason | null {
     return loadHold({
       draining: false,
@@ -864,17 +872,21 @@ export class Archiver {
     });
   }
 
-  /** Room for a restored file of `bytes` on the LIVE (state) mount, plus the
-   * headroom (§7.7): null = room; `disk_low`, or `disk_unknown` when statfs
+  /** Room for a restored file of `bytes` on the mount its `target` lands on
+   * (its directory, or that directory's nearest existing ancestor), plus the
+   * headroom: null = room; `disk_low`, or `disk_unknown` when statfs
    * failed — never a guess. */
-  private async liveRoomFor(bytes: number): Promise<"disk_low" | "disk_unknown" | null> {
+  private async liveRoomFor(
+    bytes: number,
+    target: string,
+  ): Promise<"disk_low" | "disk_unknown" | null> {
     const statfs = this.deps.statfs ?? ((p: string) => fsStatfs(p));
     let free: number;
     try {
-      free = await freeBytes(join(this.deps.root, "state"), statfs);
+      free = await freeBytes(dirname(target), statfs);
     } catch (err) {
       this.log(
-        "archive: statfs of the live mount failed before a restored file — disk UNKNOWN",
+        `archive: statfs of ${dirname(target)} failed before a restored file — disk UNKNOWN`,
         err,
       );
       return "disk_unknown";
@@ -915,7 +927,6 @@ export class Archiver {
 
   /** One restore; the mutex is held by the caller. */
   private async restoreOne(pr: number, trigger: "reopen" | "operator"): Promise<RestoreResult> {
-    this.restoreAttempted.set(pr, this.now().getTime());
     const r = await restorePr(
       {
         store: this.deps.store,
@@ -925,7 +936,7 @@ export class Archiver {
         bytesPerS: this.policy.maxBytesPerS,
         signal: this.abort.signal,
         log: this.log,
-        roomFor: (bytes) => this.liveRoomFor(bytes),
+        roomFor: (bytes, target) => this.liveRoomFor(bytes, target),
         ...(this.deps.step ? { step: this.deps.step } : {}),
       },
       pr,
@@ -968,8 +979,8 @@ export class Archiver {
       // A birth's (or the operator's) restore waiting with priority goes
       // first: the rest are the next tick's.
       if (this.interruption()) return;
-      if (row.state === "restore_failed" && !this.restoreRetryDue(row.pr)) continue;
-      // A drain never holds a restore (§10); a stalled loop or a starved CPU
+      if (row.state === "restore_failed" && !this.restoreRetryDue(row)) continue;
+      // A drain never holds a restore; a stalled loop or a starved CPU
       // does — the tick's restores wait for the next tick (a birth's own
       // restore is not held: the birth is waiting on it).
       const load = this.restoreLoadHold();
@@ -977,16 +988,26 @@ export class Archiver {
         this.log(`archive: the restores wait for the next tick — ${load}`);
         return;
       }
+      // Registered as the PR's flight while it runs: a birth or the
+      // operator's verb arriving meanwhile joins it.
+      const run = this.restoreOne(row.pr, "reopen");
+      const flight = {
+        promise: run.catch(() => null),
+        deadline: performance.now() + (this.deps.restoreWaitMs ?? RESTORE_WAIT_MS),
+      };
+      this.restoring.set(row.pr, flight);
       try {
-        await this.restoreOne(row.pr, "reopen");
+        await run;
       } catch (err) {
         if (this.abort.signal.aborted) throw err;
         this.log(`archive: pr-${row.pr} restore threw`, err);
+      } finally {
+        if (this.restoring.get(row.pr) === flight) this.restoring.delete(row.pr);
       }
     }
   }
 
-  /** Crash recovery (§7.6), once per daemon start before any file work: the
+  /** Crash recovery, once per daemon start before any file work: the
    * stray temporaries of PRs a crash left `archiving` or `restoring` (or a
    * restore left `restore_failed`). The archive gzips with no entry are
    * settled by the PR's next pass. A PR whose dirs cannot be read is that
@@ -994,8 +1015,14 @@ export class Archiver {
    * and its recovery retried every tick — the restores, the other PRs and
    * every later phase go on. */
   private async recoverFiles(): Promise<void> {
-    const counted = await recoverAllDuplicateCounts(this.deps.store, this.deps.root, (pr, error) =>
-      this.log(`archive: pr-${pr} duplicate accounting recovery deferred`, error),
+    const counted = await recoverAllDuplicateCounts(
+      this.deps.store,
+      this.deps.root,
+      (scope, error) =>
+        this.log(
+          `archive: ${typeof scope === "number" ? `pr-${scope}` : scope} duplicate accounting recovery deferred`,
+          error,
+        ),
     );
     if (counted > 0) this.dbCache = null;
     if (this.filesRecovered && this.recoveryOwed.size === 0) return;
@@ -1035,7 +1062,7 @@ export class Archiver {
     if (removed > 0) this.log(`archive: crash recovery removed ${removed} stray temporary file(s)`);
   }
 
-  // ---- the file phase (§7) ---------------------------------------------------
+  // ---- the file phase --------------------------------------------------------
 
   /** Why no new file may start now: stopping, a restore waiting, the tick
    * budget spent, or a hold. */
@@ -1069,7 +1096,7 @@ export class Archiver {
     };
   }
 
-  /** Room for one file of `bytes` (§7.7): the archive mount needs the file
+  /** Room for one file of `bytes`: the archive mount needs the file
    * plus the headroom, the state mount the headroom. */
   private async diskFor(bytes: number): Promise<"disk_low" | "disk_unknown" | null> {
     return this.checkDisk(bytes);
@@ -1122,11 +1149,15 @@ export class Archiver {
       return { failure: null, hold: null };
     }
     const plan = this.plan;
-    const queue = plan
-      ? [...plan.candidates.map((c) => c.pr), ...plan.empty].filter(
-          (pr) => !this.doneSincePlan.has(pr),
-        )
-      : [];
+    const offered = plan ? [...plan.candidates.map((c) => c.pr), ...plan.empty] : [];
+    const inPlan = new Set(offered);
+    for (const pr of this.waitingForRoom) if (!inPlan.has(pr)) this.waitingForRoom.delete(pr);
+    const open = offered.filter((pr) => !this.doneSincePlan.has(pr));
+    // A PR waiting for room for one large file goes after every other PR.
+    const queue = [
+      ...open.filter((pr) => !this.waitingForRoom.has(pr)),
+      ...open.filter((pr) => this.waitingForRoom.has(pr)),
+    ];
     if (queue.length === 0) {
       this.files = blank("none", null);
       return { failure: null, hold: null };
@@ -1157,8 +1188,7 @@ export class Archiver {
       }
       const stop = this.fileStop(at);
       if (stop) {
-        run.outcome =
-          stop === "budget" ? "budget" : stop === "restore_pending" ? "yielded" : "held";
+        run.outcome = phaseOutcomeOf(stop);
         run.held_reason = stop;
         if (isHoldReason(stop)) hold = stop;
         break;
@@ -1210,6 +1240,7 @@ export class Archiver {
         run.prs_archived += 1;
         this.doneSincePlan.add(pr);
         this.fileHeld.delete(pr);
+        this.waitingForRoom.delete(pr);
         const plannedPr = plan?.candidates.find((c) => c.pr === pr);
         this.filesSincePlan.prs += 1;
         this.filesSincePlan.bytes += plannedPr?.bytes ?? 0;
@@ -1236,24 +1267,21 @@ export class Archiver {
         run.prs_partial += 1;
         this.fileHeld.set(pr, "disk_low");
         this.doneSincePlan.add(pr);
+        this.waitingForRoom.add(pr);
       } else {
         run.prs_partial += 1;
-        // Stopped by the tick (budget, a hold, a restore): resumed next tick.
-        // Stopped by the PR itself (a verify failure, a changed source): the
-        // next plan offers it again.
-        if (
-          !["budget", "stopping", "restore_pending"].includes(r.reason ?? "") &&
-          !isHoldReason(r.reason ?? "")
-        ) {
-          this.fileHeld.set(pr, r.reason ?? "incomplete");
-          this.doneSincePlan.add(pr);
-        }
-        if (r.reason && isHoldReason(r.reason)) {
-          hold = r.reason;
-          run.outcome = "held";
-          run.held_reason = r.reason;
+        // Stopped by the tick (budget, a hold, a restore): the phase ends
+        // here and the PR is resumed next tick. Stopped by the PR itself (a
+        // verify failure, a changed source): the next plan offers it again.
+        const reason = r.reason ?? "";
+        if (isTickStop(reason) || isHoldReason(reason)) {
+          run.outcome = phaseOutcomeOf(reason);
+          run.held_reason = reason;
+          if (isHoldReason(reason)) hold = reason;
           break;
         }
+        this.fileHeld.set(pr, r.reason ?? "incomplete");
+        this.doneSincePlan.add(pr);
       }
       await yieldToLoop();
     }
@@ -1296,7 +1324,7 @@ export class Archiver {
   }
 
   /** The rate the file work runs at: an UNKNOWN load reading runs at the
-   * minimum — one PR, half the MB/s (§10). */
+   * minimum — one PR, half the MB/s. */
   private fileRate(): { maxPrs: number; bytesPerS: number } {
     const load = this.readLoad();
     const unknown = !load || load.event_loop?.state !== "ok" || load.cpu?.state !== "measured";
@@ -1306,7 +1334,7 @@ export class Archiver {
   }
 
   /**
-   * The stores that belong to no PR (§5): the overseer's non-current
+   * The stores that belong to no PR: the overseer's non-current
    * transcripts, then pi's global store — each only when wired, under the
    * tick's budget, holds and disk checks. Returns the hold that stopped it,
    * or null. One store's I/O failure is that store's (`failed`, retried next
@@ -1327,6 +1355,11 @@ export class Archiver {
             root: this.deps.root,
             sessionsRoot: this.deps.sessionsRoot,
             bornAt,
+            duplicateCount: {
+              prepare: (path, identity) =>
+                prepareDuplicateCount(this.deps.store, OVERSEER_STORE, { path, identity }),
+              finish: (key, removed) => finishDuplicateCount(this.deps.store, key, removed),
+            },
           }),
       });
     const piGlobalDir = this.deps.piGlobalDir;
@@ -1356,7 +1389,6 @@ export class Archiver {
         stopReason: () => this.fileStop(at),
         verifyFailed: (key, detail) => this.raiseQuiet(key, detail),
         log: this.log,
-        duplicateRemoved: () => bumpMark(this.deps.store, "duplicates.removed", 1),
         // Every synchronous span over the store's manifest (its shards'
         // parses, the index, each write's copy, check and stringify).
         meter,
@@ -1371,7 +1403,10 @@ export class Archiver {
         this.log(`archive: the ${p.key} store's pass failed`, err);
         r = emptyStoreResult("failed", (err as Error).message);
       }
-      if (r.outcome !== "held" && r.outcome !== "failed") this.storesSettled.add(p.key);
+      // A pass that failed, or whose walk for unstamped removals stopped
+      // early, leaves the store to be settled again.
+      if (r.outcome === "failed" || r.unsettled) this.storesSettled.delete(p.key);
+      else if (r.outcome !== "held") this.storesSettled.add(p.key);
       this.stores[p.key] = {
         last_run_at: startedAt,
         outcome: r.outcome,
@@ -1485,7 +1520,7 @@ export class Archiver {
   }
 
   /**
-   * Move the reader-less event rows and the old deliveries (§9.2). A batch a
+   * Move the reader-less event rows and the old deliveries. A batch a
    * lock or a check refused deletes nothing and is REPORTED (status `db`,
    * the log); only an unexpected failure fails the tick. Returns the failure,
    * or null.
@@ -1599,7 +1634,7 @@ export class Archiver {
     );
   }
 
-  /** Seal the months whose rows can no longer arrive (§9.5). A seal the rule
+  /** Seal the months whose rows can no longer arrive. A seal the rule
    * or a check refuses is reported and retried later; only an unexpected
    * failure fails the tick. */
   private async sealPhase(): Promise<string | null> {
@@ -1619,6 +1654,7 @@ export class Archiver {
         signal: this.abort.signal,
         hold: () => this.batchHold(),
         roomFor: async (bytes) => (this.sealRoomHold = await this.checkDisk(bytes)),
+        waitsAlone: (reason) => this.oneFileTooLarge(reason),
         log: this.log,
       });
     } catch (err) {
@@ -1676,7 +1712,7 @@ export class Archiver {
 
   /**
    * Free space on both mounts against the headroom — plus, for a file about
-   * to be archived, its size on the archive mount (§7.7); records the
+   * to be archived, its size on the archive mount; records the
    * reading. A failed statfs is UNKNOWN (a hold, never a guess). In mode `on`
    * a low reading is the `archive_disk_low` wake, once per incident (the
    * incident ends at the first reading with room for what raised it) and
@@ -1758,7 +1794,20 @@ export class Archiver {
         retentionMs: this.policy.liveRetentionMs,
         remove: on,
         signal: this.abort.signal,
+        interrupted: () => this.interruption() !== null,
       });
+      // A removal whose stamp failed is logged even when the pass yielded:
+      // the file is gone either way.
+      for (const [pr, why] of Object.entries(r.stamp_errors))
+        this.log(
+          `archive pr-${pr}: worker logs removed, but the manifest could not be stamped (${why})`,
+        );
+      if (r.interrupted) {
+        // Ended at a file boundary for a restore (or a stop): its partial
+        // figures are not published, and the next tick sweeps again.
+        this.log("archive: worker-log sweep yielded at a file boundary — it runs again next tick");
+        return;
+      }
       this.liveSweptAtMs = nowMs;
       const cap = this.policy.liveCapBytes;
       const over = overLiveCap(r.bytes_after, cap);
@@ -1813,15 +1862,18 @@ export class Archiver {
     if (this.dbCache && nowMs - this.dbCache.at < STATUS_DB_TTL_MS) return this.dbCache;
     const db = this.deps.store.db;
     let totals: ArchiveTotals | null = null;
-    let restores: ArchiveStatus["restores"] = null;
+    let restores: NonNullable<Archiver["dbCache"]>["restores"] = null;
     let freelist: number | null = null;
     let verifyFailures: number | null = null;
     try {
+      // `prs` counts the PRs a pass has completed; the files and bytes are
+      // what every PR's archive holds, a PR still `archiving` included.
       const prs = db
         .prepare(
-          `SELECT COUNT(*) AS prs, COALESCE(SUM(transcript_files + state_files), 0) AS files,
+          `SELECT COALESCE(SUM(CASE WHEN archived_at IS NOT NULL THEN 1 ELSE 0 END), 0) AS prs,
+                  COALESCE(SUM(transcript_files + state_files), 0) AS files,
                   COALESCE(SUM(bytes_in), 0) AS bytes_in, COALESCE(SUM(bytes_out), 0) AS bytes_out
-             FROM archive_prs WHERE archived_at IS NOT NULL`,
+             FROM archive_prs`,
         )
         .get() as { prs: number; files: number; bytes_in: number; bytes_out: number };
       totals = {
@@ -1830,16 +1882,23 @@ export class Archiver {
         delivery_rows: markNumber(this.deps.store, DELIVERIES_TABLE.countMark!),
         duplicates_removed: markNumber(this.deps.store, "duplicates.removed"),
       };
-      restores = db
+      const ended = db
         .prepare(
-          `SELECT COALESCE(SUM(CASE WHEN a.state = 'restoring'
-                                     OR (a.state IN ('archiving', 'archived') AND p.state IS NOT NULL AND p.state != 'closed')
-                                    THEN 1 ELSE 0 END), 0) AS pending,
-                  COALESCE(SUM(CASE WHEN a.state = 'restored' THEN 1 ELSE 0 END), 0) AS done,
-                  COALESCE(SUM(CASE WHEN a.state = 'restore_failed' THEN 1 ELSE 0 END), 0) AS failed
-             FROM archive_prs a LEFT JOIN pr_state p ON p.number = a.pr`,
+          `SELECT COALESCE(SUM(CASE WHEN state = 'restored' THEN 1 ELSE 0 END), 0) AS done,
+                  COALESCE(SUM(CASE WHEN state = 'restore_failed' THEN 1 ELSE 0 END), 0) AS failed
+             FROM archive_prs`,
         )
-        .get() as { pending: number; done: number; failed: number };
+        .get() as { done: number; failed: number };
+      // A PR the registry no longer calls closed whose files are archived (or
+      // whose restore a crash cut short); a closed PR's restore is the
+      // operator's own, never one awaited.
+      const awaiting = db
+        .prepare(
+          `SELECT a.pr AS pr FROM archive_prs a JOIN pr_state p ON p.number = a.pr
+            WHERE p.state != 'closed' AND a.state IN ('archiving', 'archived', 'restoring')`,
+        )
+        .all() as Array<{ pr: number }>;
+      restores = { awaiting: awaiting.map((r) => r.pr), ...ended };
     } catch (err) {
       this.log("archive: could not read the archive ledger", err);
     }
@@ -1903,7 +1962,14 @@ export class Archiver {
       // The quiet `archive_verify_failed` anomalies of the last 24 h (null
       // when they could not be counted — never a guessed 0).
       verify_failures_24h: db.verifyFailures,
-      restores: db.restores,
+      // A restore running in this process is not awaited.
+      restores: db.restores
+        ? {
+            pending: db.restores.awaiting.filter((pr) => !this.restoring.has(pr)).length,
+            done: db.restores.done,
+            failed: db.restores.failed,
+          }
+        : null,
       held_prs: plan ? this.heldPrs(plan) : null,
       orphans: plan ? { count: plan.orphans.length, first: plan.orphans.slice(0, 20) } : null,
       freelist_pages: db.freelist,
@@ -1949,6 +2015,15 @@ const HOLD_REASONS: ReadonlySet<string> = new Set([
   "disk_unknown",
 ]);
 const isHoldReason = (r: string): r is ArchiveHoldReason => HOLD_REASONS.has(r);
+
+/** The stops that belong to the tick, not to a PR: the budget, the archiver
+ * stopping, a restore waiting for the mutex. */
+const isTickStop = (r: string): boolean =>
+  r === "budget" || r === "stopping" || r === "restore_pending";
+
+/** The file phase's outcome for the reason it stopped. */
+const phaseOutcomeOf = (stop: string): string =>
+  stop === "budget" ? "budget" : stop === "restore_pending" ? "yielded" : "held";
 
 /** Wait for `p`, but never longer than `ms` (a real, unref'd timer). */
 async function waitAtMost(p: Promise<unknown>, ms: number): Promise<void> {

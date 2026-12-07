@@ -82,6 +82,62 @@ const tpl = parse(templateText) as {
 };
 const job = tpl.jobs["review"]!;
 
+/** A workflow `if` evaluated over a context: the expression language's
+ * literals, paths, `==`/`!=`, `&&`/`||`, and the functions the template
+ * uses (`startsWith` and `contains` ignore case, as GitHub's do; `==` here
+ * compares exactly, and no case below turns on letter case). */
+function evalIf(
+  expr: string,
+  ctx: { github: Record<string, unknown>; vars: Record<string, string> },
+): boolean {
+  let js = "";
+  for (const part of expr.split(/('(?:[^']|'')*')/)) {
+    if (part.startsWith("'")) {
+      js += JSON.stringify(part.slice(1, -1).replaceAll("''", "'"));
+      continue;
+    }
+    js += part
+      .replace(/\b(github|vars)((?:\.\w+)+)/g, (_m, head: string, rest: string) => {
+        return `ctx.${head}${rest.replaceAll(".", "?.")}`;
+      })
+      .replace(/([!=])=/g, "$1==")
+      .replace(/\bstartsWith\(/g, "fns.startsWith(")
+      .replace(/\bcontains\(/g, "fns.contains(")
+      .replace(/\bfromJSON\(/g, "fns.fromJSON(")
+      .replace(/\bformat\(/g, "fns.format(");
+  }
+  const low = (x: unknown): string =>
+    (typeof x === "string" ? x : x == null ? "" : JSON.stringify(x)).toLowerCase();
+  const fns = {
+    startsWith: (s: unknown, p: unknown) => low(s).startsWith(low(p)),
+    contains: (hay: unknown, x: unknown) =>
+      Array.isArray(hay) ? hay.map(low).includes(low(x)) : low(hay).includes(low(x)),
+    fromJSON: (s: string): unknown => JSON.parse(s),
+    format: (f: string, ...a: unknown[]) =>
+      f.replace(/\{(\d+)\}/g, (_m, i: string) => String(a[Number(i)])),
+  };
+  // eslint-disable-next-line @typescript-eslint/no-implied-eval
+  const run = new Function("ctx", "fns", `return (${js});`) as (
+    c: typeof ctx,
+    f: typeof fns,
+  ) => unknown;
+  return Boolean(run(ctx, fns));
+}
+
+/** The template's job `if` for a comment on a pull request. */
+const commentStarts = (body: string, association = "MEMBER", requestOnly = "true"): boolean =>
+  evalIf(job.if, {
+    github: {
+      event_name: "issue_comment",
+      repository: "acme/app",
+      event: {
+        issue: { number: 7, pull_request: { url: "x" } },
+        comment: { body, author_association: association },
+      },
+    },
+    vars: { QCR_REQUEST_ONLY: requestOnly },
+  });
+
 describe("the workflow template — when it runs", () => {
   it("reviews opened, synchronize and ready_for_review, and is asked by a label or a comment", () => {
     expect(Object.keys(tpl.on).sort()).toEqual(["issue_comment", "pull_request"]);
@@ -115,8 +171,18 @@ describe("the workflow template — when it runs", () => {
   it("has a request-only switch: the QCR_REQUEST_ONLY variable, then a label or /qcr", () => {
     expect(job.if).toContain("vars.QCR_REQUEST_ONLY != 'true'");
     expect(job.if).toContain("github.event.label.name == 'qcr-review'");
-    expect(job.if).toContain("startsWith(github.event.comment.body, '/qcr')");
     expect(job.if).toContain("author_association");
+  });
+
+  it("starts on a comment that is the /qcr command, alone or followed by words", () => {
+    for (const body of ["/qcr", "/qcr please", "/qcr\nplease", "/qcr\r\nplease"])
+      expect(commentStarts(body), JSON.stringify(body)).toBe(true);
+    expect(commentStarts("/qcr", "NONE")).toBe(false);
+  });
+
+  it("starts nothing on a comment naming another /qcr… command or word", () => {
+    for (const body of ["/qcr-setup", "/qcr-scan the repo", "/qcrx", "see /qcr", "/qcr-review"])
+      expect(commentStarts(body), JSON.stringify(body)).toBe(false);
   });
 
   it("sets no cap unless a limit is set, and sets no dry_run", () => {
@@ -124,6 +190,27 @@ describe("the workflow template — when it runs", () => {
     expect(action.with).not.toHaveProperty("limit");
     expect(templateText).toMatch(/^\s*# limit: /m);
     expect(templateText).not.toMatch(/dry[_-]run/i);
+  });
+
+  // The comments a person copies with the template say where `limit` stops
+  // nothing and which model runs when none is named.
+  // MUTATION: cut the "no list price" sentence from the template's header —
+  // this fails.
+  it("says a limit stops nothing on a model pi has no price for, and how the default model is picked", () => {
+    const comments = templateText
+      .split("\n")
+      .filter((l) => /^\s*#/.test(l))
+      .map((l) => l.replace(/^\s*#\s?/, ""))
+      .join(" ");
+    expect(comments).toMatch(
+      /no list price for, so on such a model `limit` stops nothing and only the review's 60-minute time limit holds/,
+    );
+    expect(comments).toMatch(
+      /Default: the provider's newest, or pi's own default for the provider when the newest is priced under a quarter of that default/,
+    );
+    expect(read("action.yml")).toMatch(
+      /no\s+list price for, so on such a model the limit stops nothing/,
+    );
   });
 
   it("uses the Action at the floating major tag, with no package permission and no registry input", () => {
@@ -155,7 +242,7 @@ describe("the workflow template — when it runs", () => {
 
 interface ActionYml {
   runs: { using: string; steps: Step[] };
-  inputs: Record<string, { default?: string }>;
+  inputs: Record<string, { default?: string; description?: string }>;
 }
 const action = parse(read("action.yml")) as ActionYml;
 
@@ -204,6 +291,20 @@ describe("action.yml", () => {
     expect(action.inputs["model"]!.default).toBe("");
     const run = action.runs.steps.find((s) => s.run?.endsWith('action.sh" run'))!;
     expect(run.env!["QCR_ACTION_MODEL"]).toBe("${{ inputs.model }}");
+  });
+
+  // The action stages the pi login as auth.json alone (scripts/action.sh), so a
+  // provider definition in models.json can never reach the container; the
+  // digitalocean key input must not promise it.
+  // MUTATION: put "the login given as pi-auth must define one in its models.json"
+  // back in the digitalocean-api-key description or docs/action.md — this fails.
+  it("does not promise a models.json through pi-auth, which stages auth.json only", () => {
+    const script = read("scripts/action.sh");
+    expect(script).toContain('"$login_dir/auth.json"');
+    expect(script).not.toMatch(/models\.json/);
+    const claim = /must define one in its\s+`?models\.json/;
+    expect(action.inputs["digitalocean-api-key"]!.description).not.toMatch(claim);
+    expect(read("docs/action.md")).not.toMatch(claim);
   });
 
   // An input that was not given is an empty string: under the variable's own
@@ -704,7 +805,7 @@ describe("scripts/action.sh run — the docker run line", () => {
         "bash",
         [
           "-c",
-          `set -euo pipefail; source <(sed '/^case "\${1:-}" in$/,$d' "${SCRIPT}"); assert_argv "$@"`,
+          `set -euo pipefail; source <(sed -e '/^case "\${1:-}" in$/,$d' -e 's|^SELF_DIR=.*|SELF_DIR="${dirname(SCRIPT)}"|' "${SCRIPT}"); assert_argv "$@"`,
           "x",
           TOKEN,
           "IMG:1",

@@ -45,6 +45,8 @@ export interface FindingsCheckTarget {
   /** The round row the parsed entries hang off. Null ⇒ rows are still stored,
    * attributed by (pr, round_no) alone. */
   roundId: number | null;
+  /** The head the daemon settled the round at: its rows and prior reports
+   * carry it. "" ⇒ unknown, and the record's own `head_sha` stands in. */
   headSha: string;
   /** The round's PLANNED lenses (`rounds.lenses`). The add protocol lets the
    * main pi run a lens that appears in no plan, so the executed set is NOT
@@ -53,13 +55,14 @@ export interface FindingsCheckTarget {
   planned: readonly string[];
 }
 
-export type FindingsCheckResult = "recorded" | "nudged" | "already_nudged";
+export type FindingsCheckResult = "recorded" | "nudged" | "already_nudged" | "closed";
 
 /**
  * The enforcement step. Parsed ⇒ rows are written and the per-round comment
  * count lands on the round. Otherwise an anomaly EVERY time (the durable
  * audit trail) — `findings_record_missing` until the round's one nudge has
  * gone out, `findings_record_unresolved` after it — plus at most ONE nudge.
+ * A closed PR is nudged nothing (its worker refuses every wake): "closed".
  *
  * The once-mark is stamped BEFORE the inject, so no failure mode — a throwing
  * inject, a crash between the two, a second sweep of the same round — can ever
@@ -82,6 +85,19 @@ export async function enforceFindingsRecord(
 
   const detail = `findings record ${parsed.status} at ${path}`;
   log?.(`findings: #${pr} round ${roundNo} record ${parsed.status}`, { path });
+
+  // Closed: the worker refuses every wake into a closed PR's session
+  // (worker-session-host.ts). The round tail is owed work, retried until it
+  // returns: checked BEFORE the once-mark, so a nudge the close refused never
+  // reads, on that retry, as one the session ignored.
+  if (store.getPr(pr)?.state === "closed") {
+    store.logAnomaly("findings_record_missing", pr, roundNo, detail);
+    store.logEvent("findings_record_check_closed", pr, {
+      round_no: roundNo,
+      status: parsed.status,
+    });
+    return "closed";
+  }
 
   const key = `round-${roundNo}`;
   if (store.findingsNudgeSent(pr, key)) {
@@ -171,7 +187,10 @@ export function ingestRepairedFindingsRecords(
         pr: n.pr,
         roundNo,
         roundId: typeof mark.round_id === "number" ? mark.round_id : (round?.id ?? null),
-        headSha: typeof mark.head_sha === "string" ? mark.head_sha : (round?.head_sha ?? ""),
+        headSha:
+          typeof mark.head_sha === "string" && mark.head_sha !== ""
+            ? mark.head_sha
+            : (round?.head_sha ?? ""),
         planned,
       },
       parsed,
@@ -193,10 +212,15 @@ function ingestFindingsRecord(
   record: FindingsRecordFile,
 ): void {
   const { store, log } = deps;
-  const { pr, roundNo, roundId, headSha, planned } = target;
+  const { pr, roundNo, roundId, planned } = target;
+  // The rows are the settled round's, so they carry the head the daemon
+  // settled it at. The record's own `head_sha` is what the session wrote,
+  // and a record repaired after its nudge is written by a session already
+  // on a later head: it stands in only where the daemon knows no head.
+  const headSha = target.headSha !== "" ? target.headSha : (record.head_sha ?? "");
   const stored = store.db.transaction(() => {
     const stored = store.recordRoundFindings(
-      { pr, round_id: roundId, round_no: roundNo, head_sha: record.head_sha ?? headSha },
+      { pr, round_id: roundId, round_no: roundNo, head_sha: headSha },
       record.findings,
       planned,
     );
@@ -206,9 +230,7 @@ function ingestFindingsRecord(
     // beside the listing the daemon made at order build; the next round's
     // list drops what a later report resolved.
     const priorReported =
-      record.prior.length > 0
-        ? store.recordPriorReports(pr, roundNo, record.head_sha ?? headSha, record.prior)
-        : 0;
+      record.prior.length > 0 ? store.recordPriorReports(pr, roundNo, headSha, record.prior) : 0;
     if (deps.onRecorded)
       enqueueRoundWork(store, {
         key: `findings_hook:${roundId ?? `${pr}:${roundNo}`}`,

@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../src/config.js";
 import { createDaemon, type DaemonAdapter } from "../src/daemon.js";
+import { opsDay } from "../src/eod.js";
 import type { GateResult } from "@quickchatai/pi-quickreview/src/gate.js";
 import type { PrRef } from "../src/github.js";
 import { PingPongLedger } from "../src/pingpong.js";
@@ -296,11 +297,70 @@ describe("daemon wiring", () => {
     expect(reasons).toEqual(["SIGTERM"]);
   });
 
+  // A second signal while the first stop still awaits its cleanup (workers
+  // being reaped in onStop) joins that stop: the process exits after `stop()`
+  // resolves, so a second call that resolved at once would exit before the
+  // final status write and the daemon_stop event.
+  // MUTATION: restore `if (stopping) return;` at the top of stop()
+  // (src/daemon.ts) — the second call resolves first and this fails.
+  it("a second stop() while the first is cleaning up waits for the same cleanup", async () => {
+    let release: () => void = () => {};
+    const cleanup = new Promise<void>((r) => (release = r));
+    const calls: string[] = [];
+    const daemon = createDaemon({
+      cfg: { ...loadConfig(join(process.cwd(), "tests/fixtures/config.toml")), dry_run: true },
+      root,
+      store,
+      adapter: fakeAdapter([], join(root, "state", "dryrun")),
+      listen: false,
+      log: () => {},
+      onStop: async (reason) => {
+        calls.push(`onStop:${reason}`);
+        await cleanup;
+      },
+    });
+    const order: string[] = [];
+    const first = daemon.stop("SIGTERM").then(() => order.push("first"));
+    // what the second caller (the signal handler about to exit) finds done
+    const stopped = (): boolean => store.recentEvents(50).some((e) => e.kind === "daemon_stop");
+    const second = daemon.stop("SIGINT").then(() => order.push(`second:${stopped()}`));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(order).toEqual([]);
+    release();
+    await Promise.all([first, second]);
+    expect(order).toEqual(["first", "second:true"]);
+    expect(calls).toEqual(["onStop:SIGTERM"]);
+  });
+
   // A throw in onStart (Slack auth.test refusing, a malformed profile pack,
   // tmux preflight) fails start(): if it were swallowed, reconcile and the
   // pump would run on while the command watchers and the EOD timer — built
   // later in the same onStart — never existed. A half-assembled daemon must
   // not start.
+  // The snapshot's day and month are the operations zone's, as `qcr today`
+  // and `qcr spend` count them (src/state.ts buildStatusSnapshot).
+  // MUTATION: drop cfg.ops.timezone from the daemon's buildStatusSnapshot
+  // call — the snapshot counts the UTC day, and this fails.
+  it("status.json counts the day's spend in [ops] timezone and names it", async () => {
+    const fixture = loadConfig(join(process.cwd(), "tests/fixtures/config.toml"));
+    const daemon = createDaemon({
+      cfg: { ...fixture, dry_run: true, ops: { ...fixture.ops, timezone: "Asia/Tokyo" } },
+      root,
+      store,
+      adapter: fakeAdapter([], join(root, "state", "dryrun")),
+      listen: false,
+      log: () => {},
+    });
+    try {
+      await daemon.start();
+      const status = JSON.parse(readFileSync(join(root, "state", "status.json"), "utf8"));
+      expect(status.spend_timezone).toBe("Asia/Tokyo");
+      expect(status.spend_day).toBe(opsDay("Asia/Tokyo"));
+    } finally {
+      await daemon.stop();
+    }
+  });
+
   it("an onStart failure fails start() — no reconcile, no half-assembled daemon", async () => {
     const order: string[] = [];
     const recorded: string[] = [];

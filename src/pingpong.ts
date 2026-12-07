@@ -23,9 +23,20 @@ import type { GitHubAdapter } from "./github.js";
 import {
   classifyGitHubFailure,
   transientRetryDelayMs,
+  type GitHubFailure,
 } from "@quickchatai/pi-quickreview/src/githubcore.js";
 import type { GateResult } from "@quickchatai/pi-quickreview/src/gate.js";
 import type { StateStore } from "./state.js";
+import {
+  readSettledJson,
+  resolvePartialWritePolicy,
+  type PartialWritePolicy,
+} from "@quickchatai/pi-quickreview/src/settledread.js";
+
+/** The event every exchange-cap hit logs, with the thread and the reason:
+ * the one record of WHEN a hit happened (the thread row keeps a lifetime
+ * count), which the metrics' windows count by. */
+export const CAP_HIT_EVENT = "pingpong_reply_suppressed";
 
 /** Three exchanges per finding, then concede or hold. */
 export const MAX_EXCHANGES_PER_FINDING = 3;
@@ -41,9 +52,19 @@ export interface AuthorReplyEvent {
   path?: string;
 }
 
+/** The repository's review triggers (`[github] trigger_label`,
+ * `[github] review_team`; "" = no team): what a hold tells the author to do
+ * for the next round. */
+export interface ReviewRequestTriggers {
+  label: string;
+  team: string;
+}
+
 export interface ThreadContext {
   /** The bot's original finding text in this thread, if known. */
   finding?: string;
+  /** The repository's review triggers. Absent: the hold names none. */
+  review_request?: ReviewRequestTriggers;
   /** Ledger id of the finding (F1, F2, …). */
   finding_id?: string;
   head_sha?: string;
@@ -397,26 +418,75 @@ export class PingPongLedger {
     this.db.prepare("DELETE FROM pingpong_decision_retries WHERE comment_id = ?").run(commentId);
   }
 
-  /** Whether a reply may be posted in this thread, and whether it is the last. */
-  discipline(threadId: number): ReplyDiscipline {
-    const exchanges = this.exchanges(threadId);
+  /**
+   * Replies in this thread a decision started to POST and has not accounted
+   * for (`reply_attempted`, not `reply_posted`): each may be on GitHub
+   * already — an answer lost on the way back, a process that died mid-POST —
+   * so it holds its exchange slot until its own retry finds it or posts it.
+   * A decision left terminal keeps holding it: its delivery is unknown, and
+   * the cap errs toward one reply fewer, never one more. `except` is the
+   * asking decision's own.
+   */
+  unconfirmedReplies(threadId: number, except?: number): number {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM pingpong_decisions d
+           JOIN pingpong_handled h ON h.comment_id = d.comment_id
+         WHERE h.thread_id = ? AND d.reply_attempted = 1 AND d.reply_posted = 0
+           AND d.comment_id != ?`,
+      )
+      .get(threadId, except ?? -1) as { n: number };
+    return row.n;
+  }
+
+  /** The gate proved a decision's first reply attempt sent nothing: it holds
+   * no slot. */
+  clearReplyAttempt(commentId: number): void {
+    this.db
+      .prepare(
+        "UPDATE pingpong_decisions SET reply_attempted = 0, updated_at = ? WHERE comment_id = ?",
+      )
+      .run(this.ts(), commentId);
+  }
+
+  /** Whether a reply may be posted in this thread, and whether it is the
+   * last. Counts the receipted exchanges and the replies that may have
+   * landed (`unconfirmedReplies`) other than `exceptDecision`'s own. */
+  discipline(threadId: number, exceptDecision?: number): ReplyDiscipline {
+    const exchanges = this.exchanges(threadId) + this.unconfirmedReplies(threadId, exceptDecision);
     if (exchanges >= MAX_EXCHANGES_PER_FINDING) {
       return { allowed: false, exchanges, final: true, reason: "exchange-cap-reached" };
     }
     return { allowed: true, exchanges, final: exchanges === MAX_EXCHANGES_PER_FINDING - 1 };
   }
 
-  /** Record that the exchange cap blocked a reply in this thread. The row is
-   * created if the cap was reached without any reply ever being counted here
-   * (defensive — the counter is the same row `recordExchange` maintains). */
-  recordCapHit(threadId: number, pr: number): number {
-    this.db
-      .prepare(
-        `INSERT INTO pingpong_threads (thread_id, pr, exchanges, cap_hits, updated_at) VALUES (?, ?, 0, 1, ?)
-         ON CONFLICT(thread_id) DO UPDATE SET cap_hits = cap_hits + 1, updated_at = excluded.updated_at`,
-      )
-      .run(threadId, pr, this.ts());
-    return this.capHits(threadId);
+  /** Record that the exchange cap blocked a reply in this thread: an author
+   * message answered past the cap, whether the session replied anyway (and
+   * the daemon refused it) or, as the capped wake asks, wrote no reply. The
+   * row is created if the cap was reached without any reply ever being
+   * counted here (defensive — the counter is the same row `recordExchange`
+   * maintains). With a decision's comment id the hit closes that decision's
+   * reply step in the same transaction, so a retry never counts the same
+   * message twice. */
+  recordCapHit(threadId: number, pr: number, decisionCommentId?: number): number {
+    return this.db
+      .transaction(() => {
+        if (
+          decisionCommentId !== undefined &&
+          this.decisionProgress(decisionCommentId).reply_posted
+        )
+          return this.capHits(threadId);
+        this.db
+          .prepare(
+            `INSERT INTO pingpong_threads (thread_id, pr, exchanges, cap_hits, updated_at) VALUES (?, ?, 0, 1, ?)
+             ON CONFLICT(thread_id) DO UPDATE SET cap_hits = cap_hits + 1, updated_at = excluded.updated_at`,
+          )
+          .run(threadId, pr, this.ts());
+        if (decisionCommentId !== undefined)
+          this.markDecisionStep(decisionCommentId, "reply_posted");
+        return this.capHits(threadId);
+      })
+      .immediate();
   }
 
   capHits(threadId: number): number {
@@ -526,8 +596,7 @@ export function buildWakeMessage(
       "- Post **one** reply to this message — brief, concrete, code-anchored.",
       "- Verify their claim mechanically at the current head; a claim is never a fact.",
       "- **Concede** (mark `conceded` in the ledger — settled next round) or **hold**",
-      '  ("keeping this open for the next review round — re-add the `AI review requested`',
-      '  label (or re-request the `review` team) when ready").',
+      `  ("keeping this open for the next review round — ${howToRequestReview(ctx.review_request)} when ready").`,
       "- **Never change a posted verdict** — only a round can.",
       "- **No new findings**: record new observations in the ledger as `deferred`.",
       "- Decide whether the finding is now satisfied: inspect the current code and",
@@ -557,11 +626,20 @@ export function buildWakeMessage(
   return lines.join("\n");
 }
 
+/** What starts the next round, in the repository's own words: its trigger
+ * label, and its review team when it has one. Unknown triggers are named as
+ * nothing more than a re-request. */
+function howToRequestReview(triggers: ReviewRequestTriggers | undefined): string {
+  if (!triggers || triggers.label.trim() === "") return "re-request a review";
+  const team = triggers.team.trim();
+  return `re-add the \`${triggers.label}\` label${team ? ` (or re-request the \`${team}\` team)` : ""}`;
+}
+
 // ---- posting a reply -----------------------------------------------------
 
 export interface ReplyDeps {
   adapter: Pick<GitHubAdapter, "createReviewCommentReply">;
-  store: Pick<StateStore, "registerBotComment" | "logEvent">;
+  store: Pick<StateStore, "registerGatedBotComment" | "logEvent">;
   ledger: PingPongLedger;
 }
 
@@ -575,34 +653,55 @@ export interface ReplyResult {
   blocked?: string;
 }
 
+/** The exchange cap withheld a reply to one author message: one cap hit
+ * counted, and the event that says so. */
+function recordCapSuppression(
+  deps: Pick<ReplyDeps, "store" | "ledger">,
+  pr: number,
+  threadId: number,
+  discipline: ReplyDiscipline,
+  decisionCommentId: number | undefined,
+): void {
+  const capHits = deps.ledger.recordCapHit(threadId, pr, decisionCommentId);
+  deps.store.logEvent(CAP_HIT_EVENT, pr, {
+    thread_id: threadId,
+    reason: discipline.reason,
+    cap_hits: capHits,
+  });
+}
+
 /** Post one thread reply through the gate and register the posted comment id. */
 export async function postReply(
   deps: ReplyDeps,
   input: { pr: number; thread_id: number; body: string; decision_comment_id?: number },
 ): Promise<ReplyResult> {
-  if (
-    input.decision_comment_id !== undefined &&
-    deps.ledger.decisionProgress(input.decision_comment_id).reply_posted
-  )
+  const decision = input.decision_comment_id;
+  if (decision !== undefined && deps.ledger.decisionProgress(decision).reply_posted)
     return { posted: true, exchanges: deps.ledger.exchanges(input.thread_id) };
-  const discipline = deps.ledger.discipline(input.thread_id);
+  const discipline = deps.ledger.discipline(input.thread_id, decision);
   if (!discipline.allowed) {
-    const capHits = deps.ledger.recordCapHit(input.thread_id, input.pr);
-    deps.store.logEvent("pingpong_reply_suppressed", input.pr, {
-      thread_id: input.thread_id,
-      reason: discipline.reason,
-      cap_hits: capHits,
-    });
+    recordCapSuppression(deps, input.pr, input.thread_id, discipline, decision);
     return {
       posted: false,
       exchanges: discipline.exchanges,
       ...(discipline.reason ? { reason: discipline.reason } : {}),
     };
   }
+  // A decision's attempt is marked before its POST: a POST whose answer never
+  // comes back (or a process that dies mid-POST) leaves it marked, so its
+  // retry looks for the reply first and, until then, the reply holds its
+  // exchange slot (`unconfirmedReplies`).
+  const earlierAttempt =
+    decision !== undefined && deps.ledger.decisionProgress(decision).reply_attempted;
+  if (decision !== undefined && !earlierAttempt)
+    deps.ledger.markDecisionStep(decision, "reply_attempted");
   const result = await deps.adapter.createReviewCommentReply(input.pr, input.thread_id, input.body);
   if (result.blocked) {
     // A posting guard refused (PR merged/closed, or its state unreadable).
-    // Nothing was posted, so nothing is counted against the exchange cap.
+    // Nothing was posted, so nothing is counted against the exchange cap —
+    // and a first attempt holds no slot. One after an earlier attempt keeps
+    // it: that one may have landed.
+    if (decision !== undefined && !earlierAttempt) deps.ledger.clearReplyAttempt(decision);
     deps.store.logEvent("pingpong_reply_blocked", input.pr, {
       thread_id: input.thread_id,
       reason: result.blocked,
@@ -618,7 +717,14 @@ export async function postReply(
       if (result.executed) {
         const res = result.response as { id?: number } | undefined;
         if (typeof res?.id === "number") {
-          deps.store.registerBotComment(res.id, input.pr, "review_comment");
+          // A reply in the thread, never a thread of its own.
+          deps.store.registerGatedBotComment(
+            res.id,
+            input.pr,
+            "review_comment",
+            null,
+            input.thread_id,
+          );
           registered = res.id;
         }
         deps.store.logEvent("pingpong_reply_posted", input.pr, {
@@ -731,17 +837,33 @@ export function validateThreadDecision(
 export type ThreadDecisionFailureClass = "rate_limit" | "transient" | "non_rate";
 
 /** The posting guard refused a reply because the PR's state could not be
- * read. Nothing was posted, and the next read may well succeed. */
+ * read. Nothing was posted, and the next read may well succeed. `failure` is
+ * the failed read's own classification (`GateResult.blockedBy`), GitHub's
+ * requested wait included, when the gate carried it. */
 export class ReplyPrUnreadable extends Error {
-  constructor(message: string) {
+  constructor(
+    message: string,
+    readonly failure?: GitHubFailure,
+  ) {
     super(message);
     this.name = "ReplyPrUnreadable";
   }
 }
 
-/** One classification (`classifyGitHubFailure`), read for this caller. */
+/** What a failed decision attempt ran into: GitHub's failure — for a reply
+ * the guard refused over an unreadable PR, the failed PR read's own. */
+export function threadDecisionFailure(error: unknown): GitHubFailure {
+  if (error instanceof ReplyPrUnreadable)
+    return error.failure ?? { kind: "transient", detail: error.message };
+  return classifyGitHubFailure(error);
+}
+
+/** One classification (`classifyGitHubFailure`), read for this caller. An
+ * unreadable PR state is never a strike: a rate limit behind it opens the
+ * breaker like any other, and anything else waits on the long schedule. */
 export function classifyThreadDecisionError(error: unknown): ThreadDecisionFailureClass {
-  if (error instanceof ReplyPrUnreadable) return "transient";
+  if (error instanceof ReplyPrUnreadable)
+    return error.failure?.kind === "rate_limited" ? "rate_limit" : "transient";
   const kind = classifyGitHubFailure(error).kind;
   if (kind === "rate_limited") return "rate_limit";
   if (kind === "transient") return "transient";
@@ -765,8 +887,9 @@ export interface ThreadDecisionDeps extends ReplyDeps {
   ownerActorAlias?: string;
   log?: (message: string, extra?: unknown) => void;
   /** A session writes JSON in place, so fs.watch can fire before its final
-   * byte. An unchanged invalid body is only condemned after this delay. */
-  malformedSettleMs?: number;
+   * byte: an unparseable file is waited out by the repository's settled JSON
+   * reader (packages/pi-plugin/src/settledread.ts) under this policy. */
+  partialWrite?: Partial<PartialWritePolicy>;
 }
 
 /** Reliable session→daemon handoff for ping-pong judgments. Session output is
@@ -775,10 +898,6 @@ export interface ThreadDecisionDeps extends ReplyDeps {
 export class ThreadDecisionWatcher {
   private watcher: FSWatcher | null = null;
   private readonly inFlight = new Set<string>();
-  /** An unusable read of a decision file: its bytes and when they were first
-   * seen unchanged. */
-  private readonly invalidReads = new Map<string, { body: string; since: number }>();
-  private readonly retryTimers = new Map<string, NodeJS.Timeout>();
   private readonly processedDir: string;
   private readonly failedDir: string;
   private pauseLogged = false;
@@ -787,7 +906,9 @@ export class ThreadDecisionWatcher {
   private schedulerDeadline = 0;
   private lastGitHubStart = 0;
   private processing = false;
-  private cursor = 0;
+  /** The decision the sweep last handed to `handleFile`: the next sweep
+   * starts after it by NAME, so archiving it shifts nothing past the cursor. */
+  private cursor = "";
 
   constructor(private readonly deps: ThreadDecisionDeps) {
     this.processedDir = join(deps.verdictDir, "processed");
@@ -994,8 +1115,6 @@ export class ThreadDecisionWatcher {
     if (this.schedulerTimer) clearTimeout(this.schedulerTimer);
     this.schedulerTimer = undefined;
     this.schedulerDeadline = 0;
-    for (const timer of this.retryTimers.values()) clearTimeout(timer);
-    this.retryTimers.clear();
   }
 
   async sweep(): Promise<string[]> {
@@ -1038,10 +1157,9 @@ export class ThreadDecisionWatcher {
         .filter((name) => THREAD_DECISION_RE.test(name))
         .sort();
       if (files.length === 0) return [];
-      const rotated = [
-        ...files.slice(this.cursor % files.length),
-        ...files.slice(0, this.cursor % files.length),
-      ];
+      const after = files.findIndex((n) => n > this.cursor);
+      const start = after < 0 ? 0 : after;
+      const rotated = [...files.slice(start), ...files.slice(0, start)];
       let earliestRetry = Number.POSITIVE_INFINITY;
       for (const name of rotated) {
         const match = THREAD_DECISION_RE.exec(name)!;
@@ -1060,7 +1178,7 @@ export class ThreadDecisionWatcher {
           earliestRetry = Math.min(earliestRetry, Date.parse(retry.next_attempt_at));
           continue;
         }
-        this.cursor = (files.indexOf(name) + 1) % files.length;
+        this.cursor = name;
         const done = await this.handleFile(name);
         if (this.status().pending > 0) this.requestSweep(5_000);
         return done ? [name] : [];
@@ -1073,45 +1191,15 @@ export class ThreadDecisionWatcher {
     }
   }
 
-  /** A decision file that does not parse or does not validate. fs.watch
-   * commonly fires before a writer's last byte, so a read is provisional until
-   * the same bytes have sat unchanged for the settle window under our own
-   * observation; only then is the file malformed and archived. */
-  private malformedRead(name: string, pr: number, body: string, error: string, now: Date): boolean {
-    const seen = this.invalidReads.get(name);
-    const settleMs = this.settleMs();
-    if (seen?.body !== body || now.getTime() - seen.since < settleMs) {
-      if (seen?.body !== body) this.invalidReads.set(name, { body, since: now.getTime() });
-      this.retryAfterSettle(name);
-      return false;
-    }
+  /** A decision file that does not parse or does not validate, once the
+   * settled reader has waited out a writer that was still at it. */
+  private malformed(name: string, pr: number, error: string): boolean {
     this.deps.store.logEvent("pingpong_decision_malformed", pr, { file: name, error });
     this.archive(name);
     return true;
   }
 
-  private settleMs(): number {
-    return this.deps.malformedSettleMs ?? 250;
-  }
-
-  private retryAfterSettle(name: string): void {
-    if (this.retryTimers.has(name)) return;
-    const timer = setTimeout(() => {
-      this.retryTimers.delete(name);
-      this.requestSweep();
-    }, this.settleMs());
-    this.retryTimers.set(name, timer);
-  }
-
-  private clearInvalid(name: string): void {
-    this.invalidReads.delete(name);
-    const timer = this.retryTimers.get(name);
-    if (timer) clearTimeout(timer);
-    this.retryTimers.delete(name);
-  }
-
   private archive(name: string): void {
-    this.clearInvalid(name);
     mkdirSync(this.processedDir, { recursive: true });
     const ts = (this.deps.now ?? (() => new Date()))().toISOString().replace(/[:.]/g, "-");
     try {
@@ -1144,15 +1232,13 @@ export class ThreadDecisionWatcher {
     try {
       const path = join(this.deps.verdictDir, name);
       if (!existsSync(path)) return false;
-      const body = readFileSync(path, "utf8");
-      let parsed: ReturnType<typeof validateThreadDecision>;
-      try {
-        parsed = validateThreadDecision(JSON.parse(body));
-      } catch (err) {
-        parsed = { ok: false, error: `unparseable: ${String(err)}` };
-      }
-      if (!parsed.ok) return this.malformedRead(name, Number(match[1]), body, parsed.error, now);
-      this.clearInvalid(name);
+      const read = await readSettledJson(path, resolvePartialWritePolicy(this.deps.partialWrite));
+      if (read.kind === "missing") return false;
+      const parsed: ReturnType<typeof validateThreadDecision> =
+        read.kind === "parsed"
+          ? validateThreadDecision(read.value)
+          : { ok: false, error: `unparseable: ${read.error}` };
+      if (!parsed.ok) return this.malformed(name, Number(match[1]), parsed.error);
       const d = parsed.value;
       if (
         d.pr !== Number(match[1]) ||
@@ -1174,18 +1260,33 @@ export class ThreadDecisionWatcher {
         if (d.reply.trim()) this.startProbe(now);
         // A POST started before — a caught failure, or a process that died
         // before it could record the answer — may have landed: look first.
-        const landed =
-          d.reply.trim() &&
-          (retry.attempts > 0 || retry.transient_attempts > 0 || progress.reply_attempted)
-            ? await this.findLandedReply(d.pr, d.thread_id, d.comment_id, d.reply.trim())
-            : undefined;
+        const lookedUp =
+          d.reply.trim() !== "" &&
+          (retry.attempts > 0 || retry.transient_attempts > 0 || progress.reply_attempted);
+        const landed = lookedUp
+          ? await this.findLandedReply(d.pr, d.thread_id, d.comment_id, d.reply.trim())
+          : undefined;
+        // That lookup is a GitHub read: a drain acknowledged while it ran
+        // still stops the POST below. The probe it may have started goes back
+        // to open, charged nothing, as a sweep would put it back.
+        if (lookedUp && landed === undefined && this.deps.isDraining?.()) {
+          if (this.deps.ledger.breaker().state === "half_open")
+            this.deps.ledger.recoverHalfOpen(now);
+          return false;
+        }
         if (landed !== undefined) {
           // The earlier attempt's POST reached GitHub but its answer never
           // came back. Account for it exactly as a posted reply, and do NOT
           // post it again: a second copy is a duplicate on the thread and one
           // reply past the exchange cap.
           this.deps.ledger.recordReply(d.thread_id, d.pr, d.comment_id, (exchanges) => {
-            this.deps.store.registerBotComment(landed, d.pr, "review_comment");
+            this.deps.store.registerGatedBotComment(
+              landed,
+              d.pr,
+              "review_comment",
+              null,
+              d.thread_id,
+            );
             this.deps.store.logEvent("pingpong_reply_recovered", d.pr, {
               thread_id: d.thread_id,
               comment_id: d.comment_id,
@@ -1195,7 +1296,6 @@ export class ThreadDecisionWatcher {
           });
         } else if (d.reply.trim()) {
           this.lastGitHubStart = now.getTime();
-          this.deps.ledger.markDecisionStep(d.comment_id, "reply_attempted");
           const out = await postReply(this.deps, {
             pr: d.pr,
             thread_id: d.thread_id,
@@ -1206,8 +1306,19 @@ export class ThreadDecisionWatcher {
           // bounded retry schedule below posts the reply later. A merged or
           // closed PR is final — the reply is moot, so the decision proceeds.
           if (out.blocked === "pr-unreadable") {
-            throw new ReplyPrUnreadable(`reply refused by posting guard: ${out.blocked}`);
+            throw new ReplyPrUnreadable(
+              `reply refused by posting guard: ${out.blocked}`,
+              out.result?.blockedBy,
+            );
           }
+        } else {
+          // No reply: the capped wake asks for exactly that, and the message
+          // is a cap hit all the same (postReply counts the one a session
+          // writes anyway). Below the cap an empty reply is the session's
+          // own choice, never a hit.
+          const discipline = this.deps.ledger.discipline(d.thread_id, d.comment_id);
+          if (!discipline.allowed)
+            recordCapSuppression(this.deps, d.pr, d.thread_id, discipline, d.comment_id);
         }
         if (!this.deps.ledger.decisionProgress(d.comment_id).reply_posted)
           this.deps.ledger.markDecisionStep(d.comment_id, "reply_posted");
@@ -1249,7 +1360,7 @@ export class ThreadDecisionWatcher {
     } catch (err) {
       this.deps.log?.(`pingpong: ${name} failed`, err);
       const classification = classifyThreadDecisionError(err);
-      const retryAfterMs = classifyGitHubFailure(err).retryAfterMs;
+      const retryAfterMs = threadDecisionFailure(err).retryAfterMs;
       const pr = Number(match[1]);
       const commentId = Number(match[3]);
       // Every wait runs from when the failure arrived, not from when this

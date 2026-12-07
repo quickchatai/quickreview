@@ -21,6 +21,7 @@ import type {
   OpsInfo,
   TimelinePayload,
 } from "../metrics.js";
+import { opsMode } from "../opsmode.js";
 import { spendText } from "@quickchatai/pi-quickreview/src/pricing.js";
 import type { TuiConfig } from "../config.js";
 import type { App } from "./app.js";
@@ -286,7 +287,7 @@ export function fmtDur(seconds: number | null | undefined): string {
   return `${(s / 86_400).toFixed(1)}d`;
 }
 
-function usd(v: number | null | undefined): string {
+export function usd(v: number | null | undefined): string {
   return v === null || v === undefined ? "—" : `$${v.toFixed(2)}`;
 }
 
@@ -301,7 +302,42 @@ export interface LocalHeadState {
   head?: string;
   /** Commits in `deployed..HEAD`; undefined when the sha is unknown to git. */
   ahead?: number;
+  /** Commits in `HEAD..deployed` — what the VM runs that this checkout does
+   * not have; undefined when the sha is unknown to git. */
+  behind?: number;
 }
+
+/** Two abbreviations of one commit: git shortens HEAD to however many digits
+ * keep it unique, and the VM's BUILD_SHA may be shorter or the full 40, so
+ * equality is a prefix match at git's minimum abbreviation (7). */
+export function sameSha(a: string, b: string): boolean {
+  const x = a.trim().toLowerCase();
+  const y = b.trim().toLowerCase();
+  if (x.length < 7 || y.length < 7) return x === y;
+  return x.length <= y.length ? y.startsWith(x) : x.startsWith(y);
+}
+
+/** Where the checkout stands against the deployed commit. A deploy is needed
+ * only when git shows the checkout strictly AHEAD of it — a checkout behind
+ * it, beside it, or holding a sha git cannot place is not an upgrade. */
+export type DeployNeed =
+  | { kind: "same" }
+  | { kind: "ahead"; ahead: number }
+  | { kind: "behind"; behind: number }
+  | { kind: "diverged"; ahead: number; behind: number }
+  | { kind: "unknown" };
+
+export function deployNeed(deployedSha: string, local: LocalHeadState): DeployNeed {
+  const { head, ahead, behind } = local;
+  if (head !== undefined && sameSha(head, deployedSha)) return { kind: "same" };
+  if (ahead === undefined || behind === undefined) return { kind: "unknown" };
+  if (ahead === 0 && behind === 0) return { kind: "same" };
+  if (behind === 0) return { kind: "ahead", ahead };
+  if (ahead === 0) return { kind: "behind", behind };
+  return { kind: "diverged", ahead, behind };
+}
+
+const commits = (n: number): string => `${n} commit${n === 1 ? "" : "s"}`;
 
 /** Injectable so tests (and machines without the repo) never spawn git. */
 export interface LocalHeadProbe {
@@ -317,8 +353,18 @@ export function localHeadProbe(local: LocalRunner): LocalHeadProbe {
       const out: LocalHeadState = {};
       if (head.ok && head.stdout.trim()) out.head = head.stdout.trim();
       if (deployedSha) {
-        const log = await local(logArgv(deployedSha, "HEAD"));
-        if (log.ok) out.ahead = log.stdout.split("\n").filter((l) => l.trim() !== "").length;
+        // Both directions: "ahead" alone cannot tell an upgrade from a
+        // checkout that sits behind, or beside, what the VM runs.
+        const count = (stdout: string): number =>
+          stdout.split("\n").filter((l) => l.trim() !== "").length;
+        const [up, down] = await Promise.all([
+          local(logArgv(deployedSha, "HEAD")),
+          local(logArgv("HEAD", deployedSha)),
+        ]);
+        if (up.ok && down.ok) {
+          out.ahead = count(up.stdout);
+          out.behind = count(down.stdout);
+        }
       }
       return out;
     },
@@ -339,6 +385,13 @@ export const WINDOW_LABELS: Array<{ key: MetricsWindowKey; label: string; hotkey
   { key: "d30", label: "30d", hotkey: "m" },
   { key: "all", label: "all", hotkey: "a" },
 ];
+
+/** The key of the window a label names (`7d`, `30d`, `all`) — how the
+ * companion's `metrics` action reaches the switcher above; undefined for a
+ * label that is no window. */
+export function windowKeyForLabel(label: string): MetricsWindowKey | undefined {
+  return WINDOW_LABELS.find((w) => w.label === label)?.key;
+}
 
 export type MetricsAction = { t: "window"; window: MetricsWindowKey };
 
@@ -405,20 +458,11 @@ function barsFromRecord(
 /** Heartbeats older than this read as a stalled daemon, not a slow tick. */
 export const HEARTBEAT_STALE_S = 300;
 
-/** The daemon's mode as the ops card states it: unknown without a snapshot
- * or a mode in it — "live" is the one label that must never be guessed. The
- * subtitle and the body both read it here, so they cannot disagree. */
-export function opsMode(
-  ops: Pick<OpsInfo, "heartbeat" | "dry_run">,
-): "unknown" | "dry-run" | "live" {
-  if (ops.heartbeat === null || ops.dry_run === null) return "unknown";
-  return ops.dry_run ? "dry-run" : "live";
-}
-
 /**
  * The operations card body: how the daemon is running (mode, heartbeat,
  * concurrency), which commit it is running (BUILD_SHA marker) with an accented
- * "deploy needed" when the operator's checkout has moved past it, and the
+ * "deploy needed" when the operator's checkout is strictly ahead of it
+ * (`deployNeed`), and the
  * window's aggregate event traffic as a thin bar list.
  *
  * `ops` absent (an older daemon's payload) or `local` absent (no git here —
@@ -455,11 +499,17 @@ export function opsLines(
         : dim("running an unknown commit — no BUILD_SHA on the VM yet"),
     );
     if (b && local?.head) {
+      const need = deployNeed(b.sha, local);
       lines.push(
-        local.head === b.sha
+        need.kind === "same"
           ? `${OK}✓${DRESET} ${FG.dim}your checkout (${local.head}) is what the VM runs${RESET}`
-          : `${WARN}${STRONG}deploy needed${DRESET}${SEP}` +
-              `${local.ahead === undefined ? `local ${local.head} differs` : `${local.ahead} commit${local.ahead === 1 ? "" : "s"} ahead (${local.head})`}`,
+          : need.kind === "ahead"
+            ? `${WARN}${STRONG}deploy needed${DRESET}${SEP}${commits(need.ahead)} ahead (${local.head})`
+            : need.kind === "behind"
+              ? `${FG.dim}your checkout (${local.head}) is ${commits(need.behind)} behind what the VM runs${RESET}`
+              : need.kind === "diverged"
+                ? `${WARN}your checkout (${local.head}) and the VM's commit have diverged${DRESET}${SEP}${need.ahead} ahead, ${need.behind} behind — not a straight upgrade`
+                : `${WARN}local ${local.head} differs${DRESET}${SEP}${FG.dim}this checkout does not have the VM's commit, so ahead or behind is unknown (git fetch)${RESET}`,
       );
     }
   }
@@ -652,7 +702,7 @@ export function metricsCards(
     },
     {
       title: "SPEND BY LENS",
-      subtitle: "usd per lens",
+      subtitle: "usd attributed per lens · rounds overlap, so lenses do not sum to spend",
       accent: ACCENTS.blue,
       body: (w) => barsFromRecord(win.spend.by_lens, w, ACCENTS.blue, usd),
     },
@@ -814,6 +864,13 @@ export function kindColor(kind: string): string {
   return FG.dim;
 }
 
+/** The kind an item is drawn as. An older daemon sent a merge as kind
+ * `close` labelled "merged" (the TUI may face either build); that shape is a
+ * merge, never the closed-without-merge glyph beside the word "merged". */
+export function timelineKind(item: { kind: string; label: string }): string {
+  return item.kind === "close" && item.label === "merged" ? "merge" : item.kind;
+}
+
 export function timelineLines(tl: TimelinePayload, width: number, now: Date): string[] {
   const lines: string[] = [];
   const title = tl.title ? sanitizeText(tl.title) : "(unknown PR)";
@@ -829,9 +886,10 @@ export function timelineLines(tl: TimelinePayload, width: number, now: Date): st
   }
   lines.push(truncate(section("TIMELINE", `${tl.items.length} events, oldest first`), width));
   for (const item of tl.items) {
+    const kind = timelineKind(item);
     lines.push(
       truncate(
-        `${FG.dim}${fit(fmtAge(item.ts, now), 5)}${RESET} ${kindColor(item.kind)}${kindGlyph(item.kind)}${RESET} ${item.label}`,
+        `${FG.dim}${fit(fmtAge(item.ts, now), 5)}${RESET} ${kindColor(kind)}${kindGlyph(kind)}${RESET} ${item.label}`,
         width,
       ),
     );

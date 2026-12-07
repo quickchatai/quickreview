@@ -1,4 +1,4 @@
-// The DB MOVER (docs/archiving.md §9.1–§9.4): the reader-less event
+// The DB MOVER: the reader-less event
 // kinds older than `events_after_days` and the webhook deliveries older than
 // `after_days` leave the live state.db for the month's archive database.
 // Nothing is deleted that is not first proven present, byte for byte, in the
@@ -19,10 +19,12 @@
 //   4. every row read back from the archive and compared with the live row,
 //      column by column — any absent or different row stops the batch with
 //      nothing deleted;
-//   5. live BEGIN IMMEDIATE: DELETE exactly those ids (a count that differs
-//      rolls it back), upsert `archived_event_counts` (events) or the archived
-//      count (deliveries), add to the file's running totals, advance the
-//      watermark; COMMIT;
+//   5. live BEGIN IMMEDIATE (busy_timeout 0 for its span, the daemon's own
+//      put back after — a write lock another connection holds fails the batch
+//      at once, never a wait on the loop): DELETE exactly those ids (a count
+//      that differs rolls it back), upsert `archived_event_counts` (events)
+//      or the archived count (deliveries), add to the file's running totals,
+//      advance the watermark; COMMIT;
 //   6. a PASSIVE checkpoint past 16 MB of WAL, then an awaited fsync of the
 //      file; the LIVE database's checkpoint, on its worker (below);
 //      `yieldToLoop()`; a 100 ms pause, which that checkpoint runs inside.
@@ -49,7 +51,7 @@
 // state.db or a failed fsync stops the run. A live column the archive file
 // lacks (a later migration) is added to it before the batch, never a wedge.
 // The scan stops after the first window that holds a row younger than the
-// cut-off (§9.2); the watermark never passes such a row, so it is read again
+// cut-off; the watermark never passes such a row, so it is read again
 // once it has aged. An undatable row is passed over and kept live (never
 // archived on a guess, never a wedge). A delivery that holds the table's
 // highest rowid is never moved: without AUTOINCREMENT SQLite would hand its
@@ -68,6 +70,7 @@ import {
   isBusy,
   monthOf,
   quoteIdent as q,
+  retentionCutoffMs,
   tsMs,
   type ArchiveConn,
   type ArchiveDb,
@@ -76,13 +79,11 @@ import { ARCHIVE_EVENT_KINDS } from "./kinds.js";
 import { workerCheckpointer, type LiveCheckpointer } from "./livecheckpoint.js";
 import { bumpMark, markNumber } from "./rows.js";
 
-const DAY_MS = 86_400_000;
-
-/** Every synchronous call is kept at or under this (§9.2). */
+/** Every synchronous call is kept at or under this. */
 export const SPAN_TARGET_MS = 25;
 export const MIN_BATCH_ROWS = 100;
 export const MAX_BATCH_ROWS = 2000;
-/** Synchronous time a run may spend, in total (§9.2, §10). */
+/** Synchronous time a run may spend, in total. */
 export const DB_SYNC_BUDGET_MS = 2000;
 /** The pause after every batch. */
 export const BATCH_PAUSE_MS = 100;
@@ -193,7 +194,7 @@ export type MoveOutcome =
 
 export type SkipReason =
   | "archive_busy" // the month's file is locked (an analyst has it open)
-  | "live_busy" // state.db's write lock was not had inside its busy timeout
+  | "live_busy" // state.db's write lock is held by another connection (never waited for)
   | "verify_mismatch" // a row read back from the archive differs, or is absent
   | "live_changed" // the live delete did not remove exactly the rows copied
   | "wal_sync_failed" // the archive's fsync failed
@@ -404,7 +405,7 @@ export class DbMover {
 
   /**
    * Before a run's first live delete: the checkpointer up, then the daemon
-   * connection's automatic checkpoint off (§9.3, Build notes). A checkpointer
+   * connection's automatic checkpoint off. A checkpointer
    * that cannot start stops the run before anything is deleted.
    */
   private async armLive(): Promise<void> {
@@ -565,8 +566,7 @@ export class DbMover {
     takeBatchMax: () => number,
   ): Promise<void> {
     const live = this.deps.store.db;
-    const days = spec.table === "events" ? this.deps.eventsAfterDays : this.deps.afterDays;
-    const cutoffMs = this.deps.now().getTime() - days * DAY_MS;
+    const cutoffMs = retentionCutoffMs(this.deps.now().getTime(), spec.table, this.deps);
     const cutoffIso = new Date(cutoffMs).toISOString();
     // Read every run (one PRAGMA): a shape cached across runs would outlive a
     // migration and leave a new column's values out of the copy.
@@ -598,9 +598,11 @@ export class DbMover {
     const persist = (caughtUp: boolean): void => {
       if (watermark === persisted && !caughtUp) return;
       meter.measure(() =>
-        live
-          .transaction(() => this.writeStamps(spec, watermark, persisted, caughtUp, cutoffIso))
-          .immediate(),
+        this.noWait(() =>
+          live
+            .transaction(() => this.writeStamps(spec, watermark, persisted, caughtUp, cutoffIso))
+            .immediate(),
+        ),
       );
       persisted = watermark;
     };
@@ -620,7 +622,7 @@ export class DbMover {
       const rows = meter.measure(() => select.all(cursor, this.batchRows) as unknown[][]);
       // ---- classify the window ------------------------------------------------
       // The scan stops after the first window holding a row younger than the
-      // cut-off (§9.2) — or the table's highest rowid, with `keepNewest`. Old
+      // cut-off — or the table's highest rowid, with `keepNewest`. Old
       // rows of an archivable kind move wherever they sit in the window; an
       // undatable row is passed over and kept live.
       let sawYoung = false;
@@ -707,28 +709,30 @@ export class DbMover {
       const ids = JSON.stringify(moves.map((r) => r[0]));
       try {
         meter.measure(() =>
-          live
-            .transaction(() => {
-              const info = live
-                .prepare(
-                  `DELETE FROM ${spec.table} WHERE rowid IN (SELECT value FROM json_each(?))`,
-                )
-                .run(ids);
-              if (info.changes !== moves.length)
-                throw new Stop(
-                  "skipped",
-                  "live_changed",
-                  `${spec.table}: the delete removed ${info.changes} row(s), not the ${moves.length} copied — rolled back`,
-                );
-              this.deps.fault?.("after_live_delete", spec.table);
-              if (spec.rollup) this.rollup(moves, tsIdx, kindIdx);
-              if (spec.countMark) bumpMark(this.deps.store, spec.countMark, moves.length);
-              for (const { conn, rows: group } of byFile.values())
-                bumpMark(this.deps.store, fileRowsMark(conn.file, spec.table), group.length);
-              this.deps.fault?.("before_watermark", spec.table);
-              this.writeStamps(spec, watermark, persisted, stop, cutoffIso);
-            })
-            .immediate(),
+          this.noWait(() =>
+            live
+              .transaction(() => {
+                const info = live
+                  .prepare(
+                    `DELETE FROM ${spec.table} WHERE rowid IN (SELECT value FROM json_each(?))`,
+                  )
+                  .run(ids);
+                if (info.changes !== moves.length)
+                  throw new Stop(
+                    "skipped",
+                    "live_changed",
+                    `${spec.table}: the delete removed ${info.changes} row(s), not the ${moves.length} copied — rolled back`,
+                  );
+                this.deps.fault?.("after_live_delete", spec.table);
+                if (spec.rollup) this.rollup(moves, tsIdx, kindIdx);
+                if (spec.countMark) bumpMark(this.deps.store, spec.countMark, moves.length);
+                for (const { conn, rows: group } of byFile.values())
+                  bumpMark(this.deps.store, fileRowsMark(conn.file, spec.table), group.length);
+                this.deps.fault?.("before_watermark", spec.table);
+                this.writeStamps(spec, watermark, persisted, stop, cutoffIso);
+              })
+              .immediate(),
+          ),
         );
       } catch (err) {
         if (err instanceof Stop) throw err;
@@ -799,6 +803,20 @@ export class DbMover {
   ): void {
     if (watermark !== persisted) this.setMark(spec.mark, watermark);
     if (caughtUp) this.setMark(spec.caughtUpMark, cutoffIso);
+  }
+
+  /** `fn` on the live connection with its busy timeout at 0, the daemon's own
+   * put back after: a write lock another connection holds throws SQLITE_BUSY
+   * at once instead of blocking the loop for the daemon's timeout. */
+  private noWait<T>(fn: () => T): T {
+    const live = this.deps.store.db;
+    const was = Number(live.pragma("busy_timeout", { simple: true }));
+    live.pragma("busy_timeout = 0");
+    try {
+      return fn();
+    } finally {
+      live.pragma(`busy_timeout = ${was}`);
+    }
   }
 
   private checkAborted(): void {

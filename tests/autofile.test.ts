@@ -2,7 +2,17 @@
 // tracker: id claim via exclusive create, the two dedup guards (the
 // entry's own `filed=` tag and the ticket-side Memory-key stamp), actor
 // qcr-tui, never-throws contract.
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -11,11 +21,13 @@ import type { MemoryOp, MemoryStore } from "../src/memory/store.js";
 import {
   autofileDefects,
   claimNextId,
+  FILING_LOCK_STALE_MS,
   filedAs,
   filedKeys,
   memoryKey,
   ticketBody,
   withFiledTag,
+  withFilingLock,
   type TrackerPaths,
 } from "../src/tui/autofile.js";
 import type { MemoryEntry } from "../src/tui/memory.js";
@@ -87,6 +99,51 @@ describe("autofile", () => {
     expect(readdirSync(join(root, "efforts/review-sandbox/tickets"))).toHaveLength(1);
   });
 
+  // Two TUIs filing into one tracker: each scans the tickets before the
+  // other publishes, so the scan alone cannot stop both filing the same
+  // defect. The scan and the publish are one section under the effort's
+  // filing lock — the tracker's own edit-lock primitive. MUTATION: drop
+  // `withFilingLock` and scan/publish unguarded — red (a ticket is filed
+  // while another filer holds the lock).
+  it("files nothing while another filer holds the effort's filing lock, then files once", async () => {
+    const lock = join(root, ".locks", "review-sandbox.filing");
+    mkdirSync(join(root, ".locks"), { recursive: true });
+    writeFileSync(lock, "qcr-tui other\n");
+    expect(await autofileDefects(paths, [entry()], "2026-08-20T10:00:00Z")).toEqual([]);
+    expect(readdirSync(join(root, "efforts/review-sandbox/tickets"))).toEqual([]);
+    expect(existsSync(lock)).toBe(true); // another filer's lock is never ours to drop
+    rmSync(lock);
+    expect(await autofileDefects(paths, [entry()], "2026-08-20T10:01:00Z")).toHaveLength(1);
+    // Released once the section is through.
+    expect(existsSync(lock)).toBe(false);
+  });
+
+  it("a dead filer's lock (older than the tracker's 10 minutes) is broken and the filing goes on", async () => {
+    const lock = join(root, ".locks", "review-sandbox.filing");
+    mkdirSync(join(root, ".locks"), { recursive: true });
+    writeFileSync(lock, "qcr-tui crashed\n");
+    const old = (Date.now() - FILING_LOCK_STALE_MS - 60_000) / 1000;
+    utimesSync(lock, old, old);
+    expect(await autofileDefects(paths, [entry()], "2026-08-20T10:00:00Z")).toHaveLength(1);
+    expect(existsSync(lock)).toBe(false);
+  });
+
+  it("the section runs under the lock: a second filer inside it sees the lock held", () => {
+    let inside: string | undefined;
+    const out = withFilingLock(paths, () => {
+      // the lock holds one entry, named after its holder, with the tracker's
+      // identity line (`<actor>@<session> <iso-ts>`)
+      const lock = join(root, ".locks", "review-sandbox.filing");
+      const [holder, ...rest] = readdirSync(lock);
+      expect(rest).toEqual([]);
+      inside = readFileSync(join(lock, holder!), "utf8");
+      return withFilingLock(paths, () => "twin");
+    });
+    expect(inside).toMatch(/^qcr-tui@\S+ \d{4}-\d\d-\d\dT/);
+    expect(out).toBeUndefined();
+    expect(readdirSync(join(root, ".locks"))).toEqual([]);
+  });
+
   it("stamps the dedup key back onto the entry as a `filed=` tag", async () => {
     const store = recordingStore();
     const filed = await autofileDefects(paths, [entry()], "2026-08-20T10:00:00Z", store);
@@ -143,6 +200,43 @@ describe("autofile", () => {
     const b = entry({ text: "#bug parser rejects filed=two requests" });
     expect(memoryKey(a)).not.toBe(memoryKey(b));
     expect(memoryKey(entry({ text: withFiledTag(a.text, "FT-0199") }))).toBe(memoryKey(a));
+  });
+
+  // Only the header's `#pinned` is the pin's; one in the prose is the
+  // reporter's words. MUTATION: strip `#pinned` from the whole text again — red.
+  it("a `#pinned` word in the prose is part of the defect, not pin placement", () => {
+    const a = entry({ text: "#bug the #pinned head drops its last line" });
+    const b = entry({ text: "#bug the head drops its last line" });
+    expect(memoryKey(a)).not.toBe(memoryKey(b));
+    expect(memoryKey(entry({ text: `#pinned ${a.text}`, pinned: true }))).toBe(memoryKey(a));
+  });
+
+  // Tickets filed before the identity key dropped `#pinned` from the header
+  // only carry a key that also dropped it from the prose. A defect whose
+  // stamp was refused is still recognised by that key. MUTATION: check only
+  // `memoryKey(e)` against the scanned tickets — a second ticket is filed.
+  it("a ticket filed under the earlier key rule still holds the dedup for a #pinned in the prose", async () => {
+    const e = entry({ text: "#bug the #pinned head drops its last line on reload." });
+    // The earlier rule, spelled out: every standalone `#pinned` removed.
+    const earlier = `sha1:${createHash("sha1")
+      .update(
+        e.text
+          .replace(/(^|\s)#pinned(?=\s|$)/g, "$1")
+          .replace(/\s+/g, " ")
+          .trim(),
+        "utf8",
+      )
+      .digest("hex")
+      .slice(0, 16)}`;
+    expect(earlier).not.toBe(memoryKey(e));
+    const tickets = join(root, "efforts/review-sandbox/tickets");
+    writeFileSync(
+      join(tickets, "FT-0132-the-head-drops.md"),
+      `# Auto-filed defect: the head drops\n\nId: FT-0132\n\nMemory-key: ${earlier}\n\n## Flagged entry\n\n${e.text}\n`,
+    );
+    const store = recordingStore(false);
+    expect(await autofileDefects(paths, [e], "2026-08-20T10:00:00Z", store)).toEqual([]);
+    expect(readdirSync(tickets)).toEqual(["FT-0132-the-head-drops.md"]);
   });
 
   // The stamp goes through the vocabulary's one header editor, so the body

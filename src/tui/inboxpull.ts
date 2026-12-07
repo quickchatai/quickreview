@@ -25,7 +25,7 @@
 // GitHub and no session: delivery is a file, and what the companion does with
 // it is the companion's.
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   compareInboxItems,
@@ -34,7 +34,8 @@ import {
   type InboxItem,
 } from "../companioninbox.js";
 import type { TuiConfig } from "../config.js";
-import { MAX_TITLE, type AlertTier } from "./alerts.js";
+import { zoneDateString } from "../eod.js";
+import { MAX_TITLE, bridgedAnomalyCause, type AlertTier } from "./alerts.js";
 import { inboxAckArgv, inboxListArgv, type SshRunner } from "./remote.js";
 
 /** The class line each item carries into the companion's session. */
@@ -60,9 +61,34 @@ function stamp(item: InboxItem): string {
   return item.created_at.replace(/[:.]/g, "-");
 }
 
-/** Where the item lands in the companion's inject dir. Oldest first, as the
- * bridge drains by name. */
-export function inboxInjectName(item: InboxItem): string {
+/** The operations day (`[ops] timezone`) the item was made in, or null when
+ * its time cannot be read. From the item alone, never the clock, so a
+ * re-pull lands on the same day. */
+function opsDay(item: InboxItem, timeZone: string): string | null {
+  const t = new Date(item.created_at);
+  return Number.isNaN(t.getTime()) ? null : zoneDateString(t, timeZone);
+}
+
+/** Where the item lands in the companion's inject dir: the operations day it
+ * was made in, then its UTC stamp. The bridge drains oldest name first, and
+ * the rollover names the day-open by the operations day
+ * (`<day>-day-open.md`): led by that same day and joined by `_`, which sorts
+ * after that name's `-`, an item follows its own day's day-open and precedes
+ * the next day's, as an operator's ask does (setupentry.ts
+ * `companionAskName`); the stamp keeps one day's items in the order they
+ * were made. An item whose time cannot be read has no day to lead with and
+ * keeps the name of its stamp alone. */
+export function inboxInjectName(item: InboxItem, timeZone: string): string {
+  const day = opsDay(item, timeZone);
+  return day === null ? legacyInboxInjectName(item) : `${day}_${stamp(item)}-inbox-${item.id}.md`;
+}
+
+/** The name a TUI before operations-day names gave the item's inject file:
+ * its UTC stamp alone. Never written now, but read: an item delivered under
+ * it and not yet acked is pulled again, and that file (or the bridge's
+ * `.done/` copy) says it was delivered (pinned in
+ * tests/legacy-acceptance.test.ts). */
+export function legacyInboxInjectName(item: InboxItem): string {
   return `${stamp(item)}-inbox-${item.id}.md`;
 }
 
@@ -79,7 +105,9 @@ export function inboxInjectText(item: InboxItem): string {
 
 /** The alert record an item becomes (the schema `parseAlert` reads). The cause
  * is the item's id: the bot already folded identical items into one, so each
- * distinct one reaches the owner. */
+ * distinct one reaches the owner. An anomaly a snapshot bridge in alerts.ts
+ * also reports takes that bridge's cause instead, so the one incident notifies
+ * once (`bridgedAnomalyCause`). */
 export function inboxAlert(item: InboxItem): Record<string, unknown> {
   const firstLine = item.text.split("\n").find((l) => l.trim() !== "") ?? item.text;
   const label = CLASS_LABEL[item.class];
@@ -88,7 +116,7 @@ export function inboxAlert(item: InboxItem): Record<string, unknown> {
     .trim();
   return {
     tier: ALERT_TIER[item.class],
-    cause: `inbox:${item.id}`,
+    cause: bridgedAnomalyCause(item) ?? `inbox:${item.id}`,
     pr: null,
     title: (title === "" ? label : title).slice(0, MAX_TITLE),
     body: item.class === "eod" ? "" : item.text.slice(0, 1500),
@@ -97,14 +125,30 @@ export function inboxAlert(item: InboxItem): Record<string, unknown> {
 }
 
 /** One file, tmp + rename, unless it (or the consumer's archived copy of it)
- * is already there. The staging name is private to this call, so two TUIs
- * pulling the same item never share a staging file. */
-function writeOnce(dir: string, name: string, text: string): boolean {
-  if (existsSync(join(dir, name)) || existsSync(join(dir, ".done", name))) return false;
+ * is already there, under its name or one of the `older` names it was
+ * written under before. The staging name is private to this call, so two
+ * TUIs pulling the same item never share a staging file. */
+function writeOnce(
+  dir: string,
+  name: string,
+  text: string,
+  older: readonly string[] = [],
+): boolean {
+  for (const n of [name, ...older])
+    if (existsSync(join(dir, n)) || existsSync(join(dir, ".done", n))) return false;
   mkdirSync(dir, { recursive: true });
   const tmp = join(dir, `.${name}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`);
   writeFileSync(tmp, text);
-  renameSync(tmp, join(dir, name));
+  // link(), not rename(): it fails EEXIST when another process published the
+  // name between the check above and now, so two TUIs never both deliver.
+  try {
+    linkSync(tmp, join(dir, name));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "EEXIST") return false;
+    throw err;
+  } finally {
+    rmSync(tmp, { force: true });
+  }
   return true;
 }
 
@@ -115,10 +159,14 @@ export interface InboxPullDeps {
   injectDir: string;
   /** The alerts feed the AlertConsumer scans. */
   alertsDir: string;
+  /** The operations timezone (`[ops] timezone`): the day an inject file's
+   * name leads with, the day-open's. */
+  timeZone: string;
 }
 
 export interface InboxPullResult {
-  /** Items now with the companion and acked on the bot. */
+  /** Items now with the companion; the ack was attempted for these, and `error`
+   * says when it failed (they then stay pending on the bot). */
   delivered: InboxItem[];
   /** The subset of `delivered` whose files this pull wrote (a retry of an
    * item already on disk writes nothing). */
@@ -162,7 +210,12 @@ export async function pullCompanionInbox(deps: InboxPullDeps): Promise<InboxPull
   let error: string | undefined;
   for (const item of items) {
     try {
-      const a = writeOnce(deps.injectDir, inboxInjectName(item), inboxInjectText(item));
+      const a = writeOnce(
+        deps.injectDir,
+        inboxInjectName(item, deps.timeZone),
+        inboxInjectText(item),
+        [legacyInboxInjectName(item)],
+      );
       const b = writeOnce(
         deps.alertsDir,
         inboxAlertName(item),

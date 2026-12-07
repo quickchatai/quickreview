@@ -1,6 +1,12 @@
 // The process-wide lens cap: a FIFO counting semaphore with per-call weights.
 // Pure. Lifted from the retired extensions/subagents.ts.
 
+/** The weight rule for a lens permit: a whole number from 1 to the ceiling. The
+ * daemon's PermitBroker (src/ipc/permits.ts) applies the same rule. */
+function normalizePermitWeight(weight: number, ceiling: number): number {
+  return Math.max(1, Math.min(Math.trunc(weight) || 1, ceiling));
+}
+
 /** A weighted counting semaphore (FIFO). */
 export class WeightedSemaphore {
   private available: number;
@@ -16,7 +22,7 @@ export class WeightedSemaphore {
   }
 
   private normalizeWeight(weight: number): number {
-    return Math.max(1, Math.min(weight, this.permits));
+    return normalizePermitWeight(weight, this.permits);
   }
 
   async acquire(weight: number): Promise<void> {

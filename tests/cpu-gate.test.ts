@@ -8,6 +8,7 @@ import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
+import { percentile as metricsPercentile } from "../src/percentile.js";
 import {
   cellProblems,
   lagStats,
@@ -45,6 +46,12 @@ describe("[cpu-gate] the arithmetic", () => {
     expect(percentile(v, 0.99)).toBe(99);
     expect(percentile([7], 0.99)).toBe(7);
     expect(percentile([], 0.99)).toBe(0);
+  });
+
+  it("percentile agrees with the daemon's own nearest-rank (src/percentile.ts)", () => {
+    const v = [5, 1, 9, 3, 7, 2, 8, 4, 6, 10, 11];
+    for (const q of [0, 0.01, 0.5, 0.9, 0.99, 1])
+      expect(percentile(v, q)).toBe(metricsPercentile(v, q) as number);
   });
 
   it("lagStats counts the ticks past 200 ms", () => {

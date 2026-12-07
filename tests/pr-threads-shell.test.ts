@@ -60,6 +60,11 @@ beforeEach(async () => {
   for (const f of ["pr-threads.sh", "install-locator.sh"]) {
     copyFileSync(join(repo, "scripts", f), join(dir, "scripts", f));
   }
+  mkdirSync(join(dir, "scripts", "gh-queries"));
+  copyFileSync(
+    join(repo, "scripts", "gh-queries", "pr-threads.graphql"),
+    join(dir, "scripts", "gh-queries", "pr-threads.graphql"),
+  );
   writeFileSync(join(dir, "scripts", "mint-token.sh"), "#!/usr/bin/env bash\necho stub-token\n");
   chmodSync(join(dir, "scripts", "mint-token.sh"), 0o755);
   writeFileSync(join(dir, "config.toml"), '[github]\nrepo = "exampleorg/example-app"\n');

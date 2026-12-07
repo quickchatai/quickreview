@@ -13,6 +13,7 @@ import {
   isPinned,
   parseCoreConfig,
 } from "@quickchatai/pi-quickreview/src/reviewconfig.js";
+import { ALL_PASSES } from "@quickchatai/pi-quickreview/src/passes.js";
 import { PASS_TIER_ORDER } from "@quickchatai/pi-quickreview/src/types.js";
 
 const ROOT = join(import.meta.dirname, "..");
@@ -22,30 +23,6 @@ function allFiles(dir: string): string[] {
   return readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
     e.isDirectory() ? allFiles(join(dir, e.name)) : [join(dir, e.name)],
   );
-}
-
-function stripComments(text: string): string {
-  return text
-    .replace(/\/\*[\s\S]*?\*\//g, "")
-    .split("\n")
-    .filter((l) => !/^\s*(\/\/|\*)/.test(l))
-    .map((l) => l.replace(/\/\/.*$/, ""))
-    .join("\n");
-}
-
-/** Members of a `export const X: readonly T[] = ["a", "b"];` array literal. */
-function arrayMembers(relPath: string, name: string): string[] {
-  const text = stripComments(readFileSync(join(ROOT, relPath), "utf8"));
-  const m = new RegExp(`export const ${name}\\b[^=]*=\\s*\\[([\\s\\S]*?)\\]`).exec(text);
-  if (!m?.[1])
-    throw new Error(`array ${name} not found in ${relPath} — the fence over it is now vacuous`);
-  // A `...OTHER` spread of another array in the same file counts its members
-  // too (ALL_PASSES places the security family by spreading SECURITY_FAMILY).
-  const members = [...m[1].matchAll(/"([^"]+)"|\.\.\.([A-Z_][A-Z0-9_]*)/g)].flatMap((x) =>
-    x[1] !== undefined ? [x[1]] : arrayMembers(relPath, x[2]!),
-  );
-  if (members.length === 0) throw new Error(`array ${name} in ${relPath} parsed to zero members`);
-  return members;
 }
 
 // ---------------------------------------------------------------------------
@@ -253,7 +230,7 @@ describe("MANIFESTO.md is pinned by something", () => {
    */
   it("ALL_PASSES and agents/pass-*.md agree", () => {
     const passFiles = readdirSync(join(ROOT, "agents")).filter((f) => /^pass-.*\.md$/.test(f));
-    const allPasses = arrayMembers("packages/pi-plugin/src/passes.ts", "ALL_PASSES");
+    const allPasses = [...ALL_PASSES];
     expect(
       allPasses.length,
       "ALL_PASSES and agents/pass-*.md disagree — a lens with no agent file, or an agent file with no plan entry",

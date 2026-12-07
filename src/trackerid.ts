@@ -39,3 +39,45 @@ export function claimTrackerId(root: string, relPath: (n: string) => string): st
   }
   throw new Error(`could not claim a tracker id (${CLAIM_TRIES} collisions)`);
 }
+
+/** An effort's tickets directory, relative to the tracker root — the one
+ * place the effort-to-directory mapping is spelled for this side's writers. */
+export const effortTicketsRel = (effort: string): string => `efforts/${effort}/tickets`;
+
+export interface TicketHeader {
+  id: string;
+  effort: string;
+  category?: string;
+  labels: string;
+  parent: string | null;
+  /** The actor named on the Created line. */
+  actor: string;
+  nowIso: string;
+  /** A `Dispatch: —` line, for the writers whose tickets carry one. */
+  dispatch?: boolean;
+}
+
+/** The tracker ticket's metadata header, `Id:` through `Closed:` — the one
+ * spelling of it for every filer on this side. */
+export function ticketHeaderLines(h: TicketHeader): string[] {
+  return [
+    `Id: FT-${h.id}`,
+    `Effort: ${h.effort}`,
+    "Type: impl",
+    "Status: open",
+    "Role: —",
+    `Category: ${h.category ?? "—"}`,
+    `Labels: ${h.labels}`,
+    "Assignee: —",
+    "Blocked-by: —",
+    `Parent: ${h.parent ?? "—"}`,
+    "Spec: —",
+    ...(h.dispatch ? ["Dispatch: —"] : []),
+    "Branch: —",
+    "PR: —",
+    `Created: ${h.nowIso} by ${h.actor}`,
+    `Updated: ${h.nowIso}`,
+    "Claimed: —",
+    "Closed: —",
+  ];
+}

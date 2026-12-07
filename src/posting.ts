@@ -12,6 +12,7 @@
 import type { GitHubAdapter } from "./github.js";
 import type { GateResult } from "@quickchatai/pi-quickreview/src/gate.js";
 import type { StateStore } from "./state.js";
+import { postedEventOf } from "./posting-receipt.js";
 import {
   firstSentence,
   isDefaultPosting,
@@ -492,7 +493,7 @@ export function renderBody(
 
 export interface SubmitDeps {
   adapter: Pick<GitHubAdapter, "createReview">;
-  store: Pick<StateStore, "registerBotComment" | "logEvent">;
+  store: Pick<StateStore, "registerGatedBotComment" | "logEvent">;
 }
 
 export interface SubmitResult {
@@ -546,18 +547,24 @@ export async function submitReview(
     return { result, payload, registered, needs_backfill: true };
   }
 
-  const res = result.response as { id?: number; comments?: Array<{ id?: number }> } | undefined;
+  const res = result.response as
+    { id?: number; state?: unknown; comments?: Array<{ id?: number }> } | undefined;
   if (typeof res?.id === "number") {
-    deps.store.registerBotComment(res.id, pr, "review", roundNo ?? null);
+    deps.store.registerGatedBotComment(res.id, pr, "review", roundNo ?? null);
   }
   for (const c of res?.comments ?? []) {
     if (typeof c?.id === "number") {
-      deps.store.registerBotComment(c.id, pr, "review_comment", roundNo ?? null);
+      deps.store.registerGatedBotComment(c.id, pr, "review_comment", roundNo ?? null);
       registered.push(c.id);
     }
   }
   deps.store.logEvent("review_posted", pr, {
-    event: payload.event,
+    // What GitHub received, from its answer: a guard may have softened the
+    // review on the gate (an APPROVE or a REQUEST_CHANGES posted as a
+    // COMMENT). Unknown (null) when the answer does not say, never the event
+    // that was asked for.
+    event: postedEventOf(res?.state) ?? null,
+    requested: payload.event,
     inline: payload.comments?.length ?? 0,
     registered: registered.length,
   });
@@ -592,8 +599,11 @@ export interface ApprovalContext {
  * The ordered mutations of `scripts/approve-pr.sh`: post the APPROVE review,
  * then clear *both* triggers (the label and the team review request) so the PR
  * cannot be re-dispatched by a stale trigger. The daemon executes them in
- * order through the one gate; a failure at any step leaves the later steps
- * unexecuted (the reconcile poll re-derives the truth).
+ * order through the one gate. The review comes first and the cleanup only
+ * after it; the two cleanup steps are each tried whatever the other did, and
+ * a cleanup step that fails or is refused is a line of the answer, never a
+ * refusal of the approval (`PostOps.approval`; dispatch already consumed both
+ * triggers when the round started).
  */
 export function approvalActions(ctx: ApprovalContext): ApprovalAction[] {
   if (ctx.payload.event !== "APPROVE") {

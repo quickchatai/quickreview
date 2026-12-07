@@ -32,8 +32,12 @@ legacy_sandbox_root: /opt/quickreview/sandbox
 node_major: "26"
 # pi CLI npm package + exact version pin (registry-verified). The image never
 # floats — bumping is a deliberate edit and a new release (CI builds the image).
+# This literal must equal package.json (pi-coding-agent dependency, qcrPi.version),
+# config.example.toml [pi] version and docker/Dockerfile ARG PI_VERSION: it stays a
+# plain literal because scripts/deploy.sh and the fences read it textually, and
+# tests/fences.test.ts (publicPins) fails the build if any spelling drifts.
 pi_npm_package: "@earendil-works/pi-coding-agent"
-pi_version: "1.5.2"
+pi_version: "1.7.0"
 
 # No subagent-extension pin: lenses run through our own lens tool
 # (packages/pi-plugin/src/engine/lens/), so there is nothing to pin. Never add a third-party
@@ -66,7 +70,7 @@ pi_version: "1.5.2"
 openviking_version: "0.4.15"
 llama_cpp_python_version: "0.3.35"
 openviking_venv: /opt/openviking/venv  # a mirror of the memory image's baked OPENVIKING_VENV, not forwarded to the sidecar: changing it here changes nothing at runtime
-openviking_port: 1933                 # never a published port: loopback in the container that runs it
+openviking_port: 1933                 # never a published port: the sidecar's server port on the memory container network
 # WHO RUNS THE SERVER. "remote" (the VM's value) is the memory SIDECAR: a
 # second container beside the daemon's (docker/memory/, the `memory_*` knobs
 # below) runs OpenViking and its local embedder, owns the boot provisioning and
@@ -134,7 +138,9 @@ openviking_local_embedder_port: 1934
 openviking_local_embedder_threads: 1
 # Server-side confinement. `api_key` makes every request carry a USER key the
 # server confines to that user's tree; `dev` bypasses authentication and makes
-# the two-user design nominal, so it is never the deployed value. MIRRORS
+# the two-user design nominal, so it is never the configured value. The sidecar
+# still renders `dev` (loudly) when the root key file is missing from the
+# secrets mount (scripts/openviking-ov-conf.mjs). MIRRORS
 # config.toml [openviking] auth_mode / root_key_file / reviewer_key_file / provision_users;
 # tests/openviking.test.ts and the scripts/deploy.sh preflight refuse on drift.
 openviking_auth_mode: "api_key"
@@ -173,6 +179,10 @@ memory_container_memory: "3g"
 
 timezone: Europe/Warsaw
 container_uid: 1001                   # the uid the daemon runs as and the host directories belong to
+# The host account provision creates for container_uid (system, no login), so
+# the uid that owns the secrets is never given to a person or another service.
+# The preflight refuses a host where the uid or this name is another account.
+container_user: quickreview
 # The identity the model's tools run as: never the container
 # uid, so they cannot read secrets/ or pi's login, and a gid of its own, which
 # the container user is given too (--group-add) and which owns only the
@@ -204,7 +214,9 @@ cloudflared_enabled: true
 # (~/.config/qcr/<install>/secrets). This default — the default
 # install's home — only serves a playbook run by hand.
 secrets_src: "{{ lookup('env', 'HOME') }}/.config/qcr/default/secrets"
-# Expected files there: app_id, app.pem, webhook_secret; optional, a model
+# Expected files there: app_id, app.pem, webhook_secret (under config.toml
+# `[github] auth = "user"`, which deploy.sh passes as github_auth: github_token
+# instead of the three); optional, a model
 # provider's key for pi as model-env/<ENV_NAME> (one file per environment
 # variable, named as the provider documents; the older openai_api_key is
 # still read); tunnel_token only when cloudflared_enabled;

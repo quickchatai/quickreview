@@ -20,6 +20,7 @@ export function relocateItemsOf(plan: RelayoutPlan): RelocateItem[] {
         to: a.to,
         text: a.text,
         ...(a.toExpect !== undefined ? { toExpect: a.toExpect } : {}),
+        ...(a.toLive ? { toLive: true as const } : {}),
       });
     else if (a.kind === "retire" || a.kind === "rewrite")
       out.push({ id: a.id, expect: a.expect, text: a.text });

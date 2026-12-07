@@ -19,16 +19,19 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import {
+  DEBUG_BASH_ALLOWLIST_ENV,
   DEBUG_ROUND_COMMAND,
   DEBUG_BASH_ENV_ALLOW,
   createDebugRound,
+  debugBashEnv,
   patchStatus,
   type DebugStatus,
 } from "../extensions/debug-round.js";
 import { loginRouteConfigFromEnv } from "../extensions/login-route.js";
 import {
+  DEBUG_BASH_ALLOWLIST,
   DEBUG_ROUND_EXTENSIONS,
   DEBUG_START_MESSAGE,
   debugArgv,
@@ -41,6 +44,10 @@ import { LensWave, type WaveRunner } from "@quickchatai/pi-quickreview/src/engin
 import { mainSessionOf, lensSessionsOf } from "@quickchatai/pi-quickreview/src/engine/openable.js";
 import { PiHost } from "@quickchatai/pi-quickreview/src/engine/pisdk.js";
 import { BASH_ENV_ALLOW } from "@quickchatai/pi-quickreview/src/engine/roundsdk.js";
+import {
+  stagesFromEvents,
+  usageFromEvents,
+} from "@quickchatai/pi-quickreview/src/engine/roundevents.js";
 import { sdkRuntime } from "@quickchatai/pi-quickreview/src/engine/sdkruntime.js";
 import { HOST_CONTEXT_STUB, REVIEWER_STUB } from "../src/hostroute.js";
 import { findSession, runOpen } from "../src/opencli.js";
@@ -50,7 +57,15 @@ import {
   writeFakeProvider,
   type FakeOpenAI,
 } from "./helpers/fake-openai.js";
-import { FILES, FIXTURE_CONFIG, TARGET, mkRoot, mkTree } from "./helpers/round-rig.js";
+import {
+  FILES,
+  FIXTURE_CONFIG,
+  OUTCOME,
+  RECORD,
+  TARGET,
+  mkRoot,
+  mkTree,
+} from "./helpers/round-rig.js";
 
 vi.stubEnv("QCR_CONFIG", FIXTURE_CONFIG);
 const { benchConfig } = await import("../src/bench/runner.js");
@@ -165,6 +180,34 @@ describe("[debug-pi] what pi is started with", () => {
     expect([...DEBUG_BASH_ENV_ALLOW]).toEqual([...BASH_ENV_ALLOW]);
   });
 
+  // The pi is started on the install's model env, which its credential lookup
+  // reads; the model's bash must not read it too.
+  // MUTATION: drop DEBUG_BASH_ALLOWLIST from debugEnv — the debug extension
+  // keeps pi's own bash, which hands a command pi's whole env, and this fails.
+  it("asks the debug extension for the round's bash allowlist, a provider key out of it", () => {
+    const env = debugEnv(
+      { PATH: "/usr/bin", TERM: "xterm", PROV_API_KEY: "key-in-the-model-env" },
+      { env: { QCR_PR: "7", GIT_CONFIG_NOSYSTEM: "1", TMPDIR: "/t" } },
+      { order: "/out/round-order.md", tasksDir: "/out/tasks" },
+    );
+    expect(Object.keys(DEBUG_BASH_ALLOWLIST)).toEqual([DEBUG_BASH_ALLOWLIST_ENV]);
+    expect(env[DEBUG_BASH_ALLOWLIST_ENV]).toBe("1");
+    // pi's credential lookup reads the key from pi's env...
+    expect(env["PROV_API_KEY"]).toBe("key-in-the-model-env");
+    // ...and a command gets the allowlist of it: the routing, git and the basics
+    const bash = debugBashEnv({ ...env, PI_SESSION_ID: "s1", GITHUB_TOKEN: "ghp_x" });
+    expect(bash["PROV_API_KEY"]).toBeUndefined();
+    expect(bash["GITHUB_TOKEN"]).toBeUndefined();
+    expect(bash).toMatchObject({
+      PATH: "/usr/bin",
+      TERM: "xterm",
+      TMPDIR: "/t",
+      QCR_PR: "7",
+      GIT_CONFIG_NOSYSTEM: "1",
+      PI_SESSION_ID: "s1",
+    });
+  });
+
   it("rebuilds the event stream from the session JSONL: its header, then a message_end per message", () => {
     const f = join(tmp, "s.jsonl");
     const msg = { role: "assistant", content: [], usage: { cost: { total: 0.5 } } };
@@ -182,6 +225,69 @@ describe("[debug-pi] what pi is started with", () => {
     const lines = eventsFromSession(f).map((l) => JSON.parse(l) as Record<string, unknown>);
     expect(lines.map((l) => l["type"])).toEqual(["session", "message_end", "message_end"]);
     expect(lines[2]).toEqual({ type: "message_end", message: msg });
+  });
+
+  // MUTATION: emit only `message_end` lines in eventsFromSession (drop the
+  // tool_execution_start/end it rebuilds from tool calls and tool results) —
+  // the lens call and its child's tokens are gone from usage and stages, and
+  // this fails.
+  it("rebuilds a lens tool's call and result as the tool events a json run prints: its children count", () => {
+    const f = join(tmp, "lens-call.jsonl");
+    const child = {
+      id: "lens-1",
+      agent: "pass-a",
+      model: "m",
+      usage: { input: 100, output: 20, cacheRead: 5, cost: 0.25 },
+      messages: [{ role: "assistant", timestamp: 1_500 }],
+      exitCode: 0,
+    };
+    writeFileSync(
+      f,
+      [
+        { type: "session", version: 3, id: "S" },
+        {
+          type: "message",
+          id: "1",
+          message: {
+            role: "assistant",
+            timestamp: 1_000,
+            content: [
+              { type: "toolCall", id: "call-1", name: "lens", arguments: { agent: "pass-a" } },
+            ],
+            usage: { input: 10, output: 2, cacheRead: 0, cost: { total: 0.01 } },
+          },
+        },
+        {
+          type: "message",
+          id: "2",
+          message: {
+            role: "toolResult",
+            toolCallId: "call-1",
+            toolName: "lens",
+            content: [{ type: "text", text: "pass-a: nothing" }],
+            details: { results: [child] },
+            isError: false,
+            timestamp: 2_000,
+          },
+        },
+      ]
+        .map((l) => JSON.stringify(l))
+        .join("\n") + "\n",
+    );
+    const lines = eventsFromSession(f);
+    expect(lines.map((l) => (JSON.parse(l) as { type: string }).type)).toEqual([
+      "session",
+      "message_end",
+      "tool_execution_start",
+      "tool_execution_end",
+      "message_end",
+    ]);
+    const usage = usageFromEvents(lines);
+    expect(usage).toEqual({ input: 110, output: 22, cacheRead: 5, children: 1 });
+    const stages = stagesFromEvents(lines);
+    expect(stages.calls).toHaveLength(1);
+    expect(stages.calls[0]).toMatchObject({ agents: ["pass-a"], children: 1 });
+    expect(stages.phases.delta.calls).toBe(1);
   });
 });
 
@@ -201,10 +307,14 @@ function fakePi(onMessage: () => string = () => "") {
     sendUserMessage: (text: string) => {
       log.push(`message:${text.slice(0, 20)}${onMessage()}`);
     },
+    registerTool: (tool: ToolDefinition) => {
+      tools.set(tool.name, tool);
+    },
   } as unknown as ExtensionAPI;
+  const tools = new Map<string, ToolDefinition>();
   const notices: string[] = [];
   const ctx = { ui: { notify: (m: string) => notices.push(m) } };
-  return { pi, log, commands, handlers, ctx, notices };
+  return { pi, log, commands, handlers, ctx, notices, tools };
 }
 
 describe("[debug-pi] the tool uid", () => {
@@ -264,7 +374,7 @@ describe("[debug-pi] the tool uid", () => {
         },
       },
     );
-    expect(launched!.bin).toBe("setpriv");
+    expect(launched!.bin).toMatch(/^\/(usr\/)?s?bin\/setpriv$/);
     expect(launched!.args.slice(0, 7)).toEqual([
       "--reuid=65534",
       "--regid=1000",
@@ -318,6 +428,97 @@ describe("[debug-pi] the tool uid", () => {
   });
 });
 
+describe("[debug-pi] the round's files and what it left", () => {
+  /** A round on `root`, its prompts given: nothing is read from `root`. */
+  const roundOn = (dir: string, root: string) => ({
+    root,
+    cwd: dir,
+    agentScope: "user" as const,
+    agentDir: join(dir, "agent"),
+    tree: mkTree(dir, "tree"),
+    files: FILES,
+    target: TARGET,
+    outDir: join(dir, "out"),
+    cfg: benchConfig(""),
+    ecosystem: ecosystemFor("none"),
+    timeoutMs: 60_000,
+    prompts: {
+      system: "s",
+      order: "o",
+      plannedLenses: [],
+      passPlan: [],
+      taskFiles: [],
+    },
+  });
+
+  /** What pi leaves in the round's dir: its kept session, and the named case files. */
+  const leaves = (outDir: string, files: Record<string, string>) => async (): Promise<number> => {
+    mkdirSync(join(outDir, "session"), { recursive: true });
+    writeFileSync(
+      join(outDir, "session", "s.jsonl"),
+      [
+        { type: "session", version: 3, id: "S" },
+        { type: "message", id: "1", message: { role: "assistant", content: [] } },
+      ]
+        .map((l) => JSON.stringify(l))
+        .join("\n") + "\n",
+    );
+    for (const [name, text] of Object.entries(files)) writeFileSync(join(outDir, name), text);
+    return 0;
+  };
+
+  // An npm install's round root is the core package's `assets/`, which holds
+  // the core's data and none of the app's env shims.
+  // MUTATION: resolve the extension list against the round's `root` in
+  // runDebugRound (pass `root: i.root` to debugArgv) — the shims are looked
+  // for under the data root, pi loads no `/qcr-round`, and this fails.
+  it("loads the app's env shims from the app's own tree, whatever the round's data root is", async () => {
+    const dir = mkdtempSync(join(tmp, "shims-"));
+    const assets = join(dir, "assets");
+    mkdirSync(join(assets, "agents"), { recursive: true });
+    let args: string[] = [];
+    await runDebugRound(roundOn(dir, assets), {
+      piBin: "pi-under-test",
+      env: { PATH: "/usr/bin" },
+      run: async (cmd) => {
+        args = cmd.args;
+        return 0;
+      },
+    });
+    const loaded = args.filter((_, i) => args[i - 1] === "--extension");
+    expect(loaded).toHaveLength(DEBUG_ROUND_EXTENSIONS.length);
+    for (const f of loaded) expect(existsSync(f), f).toBe(true);
+    expect(loaded.some((f) => f.startsWith(assets))).toBe(false);
+  });
+
+  // The person can leave pi at any moment. A round whose findings are written
+  // and whose outcome (the file written last) is not has not finished.
+  // MUTATION: drop the missing-outcome error in runDebugRound — a round left
+  // between its findings and its outcome reads as finished, the checkpoint
+  // moves past an unreviewed head, and this fails.
+  it("a round left before its outcome was written did not finish, whatever it had written", async () => {
+    const dir = mkdtempSync(join(tmp, "left-"));
+    const spec = roundOn(dir, mkRoot(dir, "root"));
+    const left = await runDebugRound(spec, {
+      piBin: "pi-under-test",
+      env: { PATH: "/usr/bin" },
+      run: leaves(spec.outDir, { "findings-record.json": RECORD }),
+    });
+    expect(left.findings).toBeDefined();
+    expect(left.outcome).toBeUndefined();
+    expect(left.error).toMatch(/outcome/);
+
+    // The control: the same round with its outcome written finished.
+    const done = await runDebugRound(spec, {
+      piBin: "pi-under-test",
+      env: { PATH: "/usr/bin" },
+      run: leaves(spec.outDir, { "findings-record.json": RECORD, "outcome.json": OUTCOME }),
+    });
+    expect(done.outcome).toBeDefined();
+    expect(done.error).toBeUndefined();
+  });
+});
+
 describe("[debug-round] the extension command", () => {
   const taskDir = (name: string, rows: string[]): string => {
     const dir = join(tmp, name, "tasks");
@@ -361,6 +562,59 @@ describe("[debug-round] the extension command", () => {
     return { ...f, wave, seen, status, statusFile };
   }
 
+  // MUTATION: register the bash tool without its spawnHook in createDebugRound
+  // — the command reads pi's whole env, the key in it included, and this fails.
+  it("with the allowlist, the model's bash runs in the round's allowlist of pi's env, a provider key out of it", async () => {
+    const f = fakePi();
+    void createDebugRound({
+      lens: {
+        factory: () => {},
+        runner: { run: () => Promise.reject(new Error("none")) },
+        wave: new LensWave(),
+      },
+      order: "o",
+      tasksDir: null,
+      env: {},
+      statusFile: join(tmp, "allow-status.json"),
+      bashAllow: DEBUG_BASH_ENV_ALLOW,
+    })(f.pi);
+    const bash = f.tools.get("bash");
+    expect(bash).toBeDefined();
+    // pi's own env, which its bash hands a command whole
+    const was = { PROV_API_KEY: process.env["PROV_API_KEY"], QCR_PR: process.env["QCR_PR"] };
+    process.env["PROV_API_KEY"] = "key-in-pi-env";
+    process.env["QCR_PR"] = "7";
+    try {
+      const out = (await bash!.execute(
+        "call-1",
+        { command: 'echo "key=[$PROV_API_KEY] pr=[$QCR_PR] path=[${PATH:+set}]"' },
+        new AbortController().signal,
+        undefined,
+        undefined as never,
+      )) as { content: Array<{ type: string; text?: string }> };
+      const text = out.content.map((c) => c.text ?? "").join("");
+      expect(text).toContain("key=[] pr=[7] path=[set]");
+    } finally {
+      for (const [k, v] of Object.entries(was))
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+    }
+    // without the allowlist and with no capability, pi's own bash stays
+    const plain = fakePi();
+    void createDebugRound({
+      lens: {
+        factory: () => {},
+        runner: { run: () => Promise.reject(new Error("none")) },
+        wave: new LensWave(),
+      },
+      order: "o",
+      tasksDir: null,
+      env: {},
+      statusFile: join(tmp, "plain-status.json"),
+    })(plain.pi);
+    expect(plain.tools.size).toBe(0);
+  });
+
   it("registers /qcr-round and waits: nothing runs until it is invoked", () => {
     const r = rig(["01-pass-a.md"]);
     expect([...r.commands.keys()]).toEqual([DEBUG_ROUND_COMMAND]);
@@ -396,6 +650,57 @@ describe("[debug-round] the extension command", () => {
     await r.commands.get(DEBUG_ROUND_COMMAND)!("", r.ctx);
     expect(r.log).toEqual(before);
     expect(r.notices.at(-1)).toMatch(/already started/);
+  });
+
+  // MUTATION: drop the try/catch around pi.sendUserMessage in createDebugRound —
+  // the throw escapes the handler with the round marked started and the order
+  // never sent, a second /qcr-round says "already started", and this fails.
+  it("a refused order submission can be retried: the second /qcr-round sends the order and launches no second wave", async () => {
+    const id = `retry-${Math.random().toString(36).slice(2, 8)}`;
+    const tasks = taskDir(id, ["01-pass-a.md"]);
+    const wave = new LensWave();
+    let attempts = 0;
+    const f = fakePi(() => {
+      attempts += 1;
+      if (attempts === 1) throw new Error("pi refused the message");
+      return "";
+    });
+    let launched = 0;
+    const runner = {
+      run: async (request: { agent: string }) => {
+        launched += 1;
+        return {
+          text: "nothing",
+          result: {
+            agent: request.agent,
+            model: "m",
+            usage: { input: 0, output: 0, cacheRead: 0, cost: 0 },
+            messages: [],
+            exitCode: 0,
+          },
+        };
+      },
+    };
+    const statusFile = join(tmp, id, "debug-round.json");
+    void createDebugRound({
+      lens: { factory: () => {}, runner, wave },
+      order: "ROUND ORDER: review the PR.",
+      tasksDir: tasks,
+      env: { QCR_SANDBOX_ROOT: ROOT, QCR_LAUNCH_PLAN_DIRS: tasks },
+      statusFile,
+    })(f.pi);
+    const command = f.commands.get(DEBUG_ROUND_COMMAND)!;
+    await command("", f.ctx);
+    expect(f.log).toEqual([]);
+    expect(f.notices.at(-1)).toMatch(/order was not sent/);
+    expect(JSON.parse(readFileSync(statusFile, "utf8")).order_sent_at).toBeUndefined();
+    await command("", f.ctx);
+    expect(f.log).toEqual(["message:ROUND ORDER: review "]);
+    expect(launched).toBe(1);
+    expect(JSON.parse(readFileSync(statusFile, "utf8")).order_sent_at).toBeTruthy();
+    await command("", f.ctx);
+    expect(f.notices.at(-1)).toMatch(/already started/);
+    expect(f.log).toHaveLength(1);
   });
 
   it("ends the lenses it started when pi shuts down", async () => {
@@ -448,7 +753,7 @@ describe.skipIf(!hasScript || process.platform !== "linux")(
      * leaves once the round in `outDir` has settled its two lenses and the main
      * session has answered. `screen` collects what pi drew. */
     const inPty =
-      (outDir: string, screen?: { text: string }) =>
+      (outDir: string, screen?: { text: string }, ready?: () => boolean) =>
       (cmd: { bin: string; args: string[]; cwd: string; env: NodeJS.ProcessEnv }) =>
         new Promise<number>((done, fail) => {
           const line = `stty cols 140 rows 50; exec ${[cmd.bin, ...cmd.args].map(q).join(" ")}`;
@@ -479,7 +784,7 @@ describe.skipIf(!hasScript || process.platform !== "linux")(
             const main = mainSessionOf(outDir);
             const answered =
               main !== null && readFileSync(main, "utf8").includes('"role":"assistant"');
-            if ((wave >= 2 && answered) || Date.now() - t0 > 45_000) {
+            if ((ready ? ready() : wave >= 2 && answered) || Date.now() - t0 > 45_000) {
               clearInterval(poll);
               // ^D on an empty editor: the person leaves pi
               child.stdin.write("\x04");
@@ -804,6 +1109,95 @@ describe.skipIf(!hasScript || process.platform !== "linux")(
         .split("\n")
         .map((l) => (JSON.parse(l) as { model: string }).model);
       expect(ledger).toEqual(["m", "m"]);
+    }, 120_000);
+
+    // The model env (the install's secrets dir) reaches pi in its env, where its
+    // credential lookup reads a key; the model's bash runs in the round's
+    // allowlist of that env. The endpoint is keyed on a name outside it.
+    // MUTATION: drop DEBUG_BASH_ALLOWLIST from debugEnv (src/engine/debugpi.ts)
+    // — pi's own bash prints the key, and this fails.
+    it("pi authenticates with a key from its env, and the model's bash never sees it", async () => {
+      const dir = mkdtempSync(join(tmp, "keyed-"));
+      if (process.env["QCR_TOOL_UID"] !== undefined) {
+        chmodSync(tmp, 0o775);
+        chmodSync(dir, 0o775);
+      }
+      const KEY = "sk-model-env-key-not-for-bash";
+      const agentDir = join(dir, "agent");
+      writeFakeProvider(agentDir, server.baseUrl, { apiKey: "$SMOKE_PROVIDER_KEY" });
+      writeFileSync(join(agentDir, "auth.json"), "{}\n", { mode: 0o600 });
+      mkdirSync(join(agentDir, "agents"), { recursive: true });
+      const outDir = join(dir, "out");
+      const cwd = join(dir, "work");
+      mkdirSync(cwd);
+      copyFileSync(join(ROOT, REVIEWER_STUB), join(cwd, HOST_CONTEXT_STUB));
+      const cfg = benchConfig("");
+      cfg.models.model = FAKE_MODEL;
+      // the main session alone: one bash call, then its answer
+      server.script([
+        {
+          toolCalls: [
+            {
+              id: "call-env",
+              name: "bash",
+              args: {
+                command: 'echo "key=[$SMOKE_PROVIDER_KEY] pr=[$QCR_PR] path=[${PATH:+set}]"',
+              },
+            },
+          ],
+        },
+        { text: "round done" },
+      ]);
+      const heard = server.requests.length;
+      const screen = { text: "" };
+      const main = (): string => {
+        const f = mainSessionOf(outDir);
+        return f === null ? "" : readFileSync(f, "utf8");
+      };
+      const result = await runDebugRound(
+        {
+          root: mkRoot(dir, "root"),
+          cwd,
+          agentScope: "user",
+          agentDir,
+          tree: mkTree(dir, "tree"),
+          files: FILES,
+          target: TARGET,
+          outDir,
+          cfg,
+          ecosystem: ecosystemFor("none"),
+          timeoutMs: 60_000,
+          prompts: {
+            system: "You are the reviewer.",
+            order: "ROUND ORDER: review the PR.",
+            plannedLenses: [],
+            passPlan: [],
+            taskFiles: [],
+          },
+        },
+        {
+          piBin: PI_BIN,
+          // the terminal's env with the model env over it (src/reviewcli.ts)
+          env: {
+            ...process.env,
+            PI_OFFLINE: "1",
+            PI_TELEMETRY: "0",
+            TERM: "xterm-256color",
+            SMOKE_PROVIDER_KEY: KEY,
+          },
+          run: inPty(outDir, screen, () => main().includes("round done")),
+        },
+      );
+      expect(screen.text).not.toMatch(/Extension error|Failed to load extension/i);
+      expect(result.piRun.code).toBe(0);
+      // pi's credential lookup read the key from its env, for every request
+      const asked = server.requests.slice(heard);
+      expect(asked).toHaveLength(2);
+      for (const r of asked) expect(r.headers["authorization"]).toBe(`Bearer ${KEY}`);
+      // the command ran, in the round's env, without the key
+      const text = main();
+      expect(text).toContain("key=[] pr=[7] path=[set]");
+      expect(text).not.toContain(KEY);
     }, 120_000);
   },
 );

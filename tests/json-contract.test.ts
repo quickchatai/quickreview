@@ -41,6 +41,7 @@ import { runDetachedVerb, type DetachDeps } from "../src/reviewdetach.js";
 import {
   REVIEW_SCHEMA_VERSION,
   SCAN_SCHEMA_VERSION,
+  V2_PREVIEW_FIELDS,
   VERSION_SCHEMA_VERSION,
   withSchemaVersion,
 } from "@quickchatai/pi-quickreview/src/contract.js";
@@ -184,6 +185,21 @@ describe("the committed golden outputs", () => {
     ).toEqual([...REVIEW_GOLDENS, ...REVIEW_V1_GOLDENS, ...SCAN_GOLDENS, "version"].sort());
   });
 
+  // A result stored under version 1 is restamped as version 2 only when its
+  // preview carries what version 2 added to a preview's required fields.
+  // MUTATION: drop "tiers" from V2_PREVIEW_FIELDS
+  // (packages/pi-plugin/src/contract.ts) — a stored result with no tiers is
+  // restamped into a payload its schema refuses, and this fails.
+  it("the preview fields a version-1 result needs to be restamped are those version 2 added", () => {
+    const required = (s: Json): string[] =>
+      ((s["$defs"] as Record<string, Json>)["preview"]!["required"] as string[]) ?? [];
+    expect([...V2_PREVIEW_FIELDS].sort()).toEqual(
+      required(review)
+        .filter((f) => !required(reviewV1).includes(f))
+        .sort(),
+    );
+  });
+
   it("the schema files pin the version the code prints", () => {
     expect(review["$id"]).toBe("review-result.v2.json");
     // the version before stays as it was published: a contract is never redefined
@@ -222,11 +238,11 @@ describe("the committed golden outputs", () => {
 
 describe("qcr version", () => {
   it("reports the image version, the schema versions, the contracts and the pi pin", () => {
-    const v = versionInfo(ROOT, { package: "@earendil-works/pi-coding-agent", version: "1.5.2" });
+    const v = versionInfo(ROOT, { package: "@earendil-works/pi-coding-agent", version: "1.7.0" });
     const pkg = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as { version: string };
     expect(v.image.version).toBe(pkg.version);
     expect(v.schemas).toEqual({ review: REVIEW_SCHEMA_VERSION, scan: SCAN_SCHEMA_VERSION });
-    expect(v.pi).toEqual({ package: "@earendil-works/pi-coding-agent", version: "1.5.2" });
+    expect(v.pi).toEqual({ package: "@earendil-works/pi-coding-agent", version: "1.7.0" });
     expect(renderVersion(v)).toMatch(
       /JSON schemas: review v2, scan v1; host-plugin contracts: 1, 2$/m,
     );

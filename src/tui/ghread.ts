@@ -26,10 +26,17 @@
 // Under `[github] auth = "user"` (the person's own credential, SECURITY.md)
 // there is no App to mint from. The companion then gets a COPY of
 // the person's token file (`<secrets dir>/github_token`), re-copied whenever
-// the host refresher rewrites it, in the same env file and the same
+// the host refresher rewrites it and withdrawn as soon as that file no longer
+// holds a token (deleted, emptied, unreadable), in the same env file and the same
 // read-only mount. That token is the person's and is NOT down-scoped: in this
 // mode `companion-guard`'s veto of write-shaped calls is the only fence, and
 // the env file's header says so.
+//
+// The file records the repository and the mode that wrote it, and every
+// refresh first withdraws a file written for another repository or under the
+// other mode: switching `auth` or `repo` can never leave the person's token, or
+// another repository's, with the companion — not even when the new credential
+// cannot be had.
 //
 // Everything here is total at the edge the TUI calls: `refresh()` answers an
 // outcome, never throws — a companion without GitHub is under-equipped, never
@@ -38,6 +45,7 @@ import { randomBytes } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { mintAppJwt, type FetchFn } from "@quickchatai/pi-quickreview/src/githubAuth.js";
+import { APP_SECRET_FILES } from "../secretfiles.js";
 
 /** The only permissions the companion's token is ever minted with. */
 export const COMPANION_GITHUB_PERMISSIONS: Readonly<Record<string, "read">> = Object.freeze({
@@ -53,6 +61,11 @@ export const TOKEN_FILE = "github-read.env";
 export const TOKEN_VAR = "QCR_GITHUB_READ_TOKEN";
 export const EXPIRES_VAR = "QCR_GITHUB_READ_EXPIRES_AT";
 export const REPO_VAR = "QCR_GITHUB_REPO";
+/** Which `[github] auth` mode wrote the file: `app` (a down-scoped
+ * installation token) or `user` (a copy of the person's own token). A file
+ * whose mode is not the configured one — or not recorded at all — is never
+ * this configuration's credential. */
+export const SOURCE_VAR = "QCR_GITHUB_READ_SOURCE";
 
 /** Each GitHub call is bounded: the mint runs in the companion bring-up,
  * ahead of the container, and a hung API must cost seconds, not the start. */
@@ -190,7 +203,8 @@ export function renderTokenEnv(
         "# (contents / issues / pull requests: read) for one repository. Re-minted before\n" +
         "# it expires. It cannot write to GitHub.\n";
   return (
-    header + `${TOKEN_VAR}=${tok.token}\n${EXPIRES_VAR}=${tok.expires_at}\n${REPO_VAR}=${repo}\n`
+    header +
+    `${TOKEN_VAR}=${tok.token}\n${EXPIRES_VAR}=${tok.expires_at}\n${REPO_VAR}=${repo}\n${SOURCE_VAR}=${source}\n`
   );
 }
 
@@ -224,34 +238,60 @@ export function writePrivateAtomic(path: string, text: string): void {
   }
 }
 
-/** The expiry recorded in the env file, as epoch ms, or undefined. With
- * `repo`, a file minted for a DIFFERENT repository counts as no token at all,
- * so a changed `[github] repo` re-mints at once rather than when the old
- * token runs out. */
-export function tokenExpiry(dir: string, repo?: string): number | undefined {
+/** What the env file holds, field by field; undefined when there is no file. */
+interface HeldFile {
+  token: string | undefined;
+  expiresAt: number | undefined;
+  repo: string | undefined;
+  source: string | undefined;
+}
+
+/** The token and the expiry an env file's text holds — the one parse both the
+ * host's refresher (`readHeld`) and the container's reader
+ * (`setup/adapters.ts`) use. The token is a whole line of non-whitespace, so a
+ * value with a space, quote or newline is no token at all; the expiry is
+ * epoch ms, or undefined when absent or unparseable. */
+export function parseTokenEnv(text: string): {
+  token: string | undefined;
+  expiresAt: number | undefined;
+} {
+  const token = new RegExp(`^${TOKEN_VAR}=(\\S+)$`, "m").exec(text)?.[1];
+  const raw = new RegExp(`^${EXPIRES_VAR}=(.*)$`, "m").exec(text)?.[1]?.trim();
+  const ms = Date.parse(raw ?? "");
+  return { token, expiresAt: Number.isFinite(ms) ? ms : undefined };
+}
+
+function readHeld(dir: string): HeldFile | undefined {
   let text: string;
   try {
     text = readFileSync(join(dir, TOKEN_FILE), "utf8");
   } catch {
     return undefined;
   }
-  if (repo !== undefined) {
-    const r = new RegExp(`^${REPO_VAR}=(.*)$`, "m").exec(text);
-    if (!r || r[1]!.trim() !== repo) return undefined;
-  }
-  const m = new RegExp(`^${EXPIRES_VAR}=(.+)$`, "m").exec(text);
-  const ms = m ? Date.parse(m[1]!.trim()) : Number.NaN;
-  return Number.isFinite(ms) ? ms : undefined;
+  const field = (name: string): string | undefined =>
+    new RegExp(`^${name}=(.*)$`, "m").exec(text)?.[1]?.trim();
+  return {
+    ...parseTokenEnv(text),
+    repo: field(REPO_VAR),
+    source: field(SOURCE_VAR),
+  };
 }
 
-/** The token the env file holds, or undefined. */
-function heldToken(dir: string): string | undefined {
-  try {
-    const text = readFileSync(join(dir, TOKEN_FILE), "utf8");
-    return new RegExp(`^${TOKEN_VAR}=(.*)$`, "m").exec(text)?.[1]?.trim();
-  } catch {
-    return undefined;
-  }
+/** The expiry recorded in the env file, as epoch ms, or undefined. With
+ * `repo`, a file minted for a DIFFERENT repository counts as no token at all,
+ * so a changed `[github] repo` re-mints at once rather than when the old
+ * token runs out. With `source`, so does a file another auth mode wrote (or
+ * one that does not say which). */
+export function tokenExpiry(
+  dir: string,
+  repo?: string,
+  source?: "app" | "user",
+): number | undefined {
+  const held = readHeld(dir);
+  if (!held) return undefined;
+  if (repo !== undefined && held.repo !== repo) return undefined;
+  if (source !== undefined && held.source !== source) return undefined;
+  return held.expiresAt;
 }
 
 export type TokenOutcome =
@@ -260,6 +300,10 @@ export type TokenOutcome =
   | { kind: "minted"; expiresAt: string }
   /** `auth = "user"`: the person's token file was copied in (it changed). */
   | { kind: "copied"; expiresAt: string }
+  /** `auth = "user"`: the env file already holds the person's current token.
+   * It carries no expiry: the time in the file is when the host re-checks,
+   * and a personal token's own expiry is not known here. */
+  | { kind: "unchanged" }
   /** No App credential on this host: the companion simply has no GitHub. */
   | { kind: "unavailable"; reason: string }
   | { kind: "failed"; reason: string };
@@ -273,6 +317,8 @@ export function tokenOutcomeLine(o: TokenOutcome): string {
       return `read-only GitHub token minted (valid until ${o.expiresAt})`;
     case "copied":
       return "GitHub token copied from the person's own token file (auth = user; used read-only)";
+    case "unchanged":
+      return "GitHub token unchanged — still the person's own token file (auth = user; not down-scoped, used read-only)";
     case "unavailable":
       return `no read-only GitHub token — ${o.reason}`;
     case "failed":
@@ -310,16 +356,24 @@ export class CompanionGithubToken {
   }
 
   private async doRefresh(): Promise<TokenOutcome> {
-    if (this.opts.auth === "user") return this.copyUserToken();
+    const source = this.opts.auth === "user" ? "user" : "app";
+    // A file held for another repository, or written under the other auth
+    // mode, is not this configuration's credential: it is withdrawn before
+    // anything is tried, so a failed mint, a missing credential or a missing
+    // user token can never leave it with the companion — least of all the
+    // person's own, NOT down-scoped token standing in for the read-only one.
+    const withdrawn = this.withdrawForeign(source);
+    if (withdrawn !== undefined) return { kind: "failed", reason: withdrawn };
+    if (source === "user") return this.copyUserToken();
     const now = (this.opts.now ?? Date.now)();
-    const current = tokenExpiry(this.opts.dir, this.opts.repo);
+    const current = tokenExpiry(this.opts.dir, this.opts.repo, "app");
     if (current !== undefined && current - now > REFRESH_MARGIN_MS)
       return { kind: "fresh", expiresAt: new Date(current).toISOString() };
     let appId: string;
     let pem: string;
     try {
-      appId = readFileSync(join(this.opts.secretsDir, "app_id"), "utf8").trim();
-      pem = readFileSync(join(this.opts.secretsDir, "app.pem"), "utf8");
+      appId = readFileSync(join(this.opts.secretsDir, APP_SECRET_FILES.appId), "utf8").trim();
+      pem = readFileSync(join(this.opts.secretsDir, APP_SECRET_FILES.pem), "utf8");
     } catch {
       return {
         kind: "unavailable",
@@ -335,34 +389,55 @@ export class CompanionGithubToken {
         apiBase: this.opts.apiBase,
         now: this.opts.now,
       });
-      writeTokenEnv(this.opts.dir, renderTokenEnv(tok, this.opts.repo));
+      writeTokenEnv(this.opts.dir, renderTokenEnv(tok, this.opts.repo, "app"));
       return { kind: "minted", expiresAt: tok.expires_at };
     } catch (err) {
       return { kind: "failed", reason: err instanceof Error ? err.message : String(err) };
     }
   }
 
+  /** Remove a token file that is not for this repository and this auth mode.
+   * Undefined when nothing foreign is held (or it is gone now); the reason
+   * when it could not be removed. Never echoes the token. */
+  private withdrawForeign(source: "app" | "user"): string | undefined {
+    const held = readHeld(this.opts.dir);
+    if (!held || (held.repo === this.opts.repo && held.source === source)) return undefined;
+    try {
+      rmSync(join(this.opts.dir, TOKEN_FILE), { force: true });
+      return undefined;
+    } catch (err) {
+      return `the token held for ${held.repo ?? "an unrecorded repository"} (${held.source ?? "unrecorded"} auth) could not be withdrawn: ${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
+
   /** `auth = "user"`: copy the person's token file in when it differs from
-   * what the env file holds (or the repo changed). The expiry the file
-   * carries is a re-check time, not GitHub's: a user token's own expiry is
-   * not known here. */
+   * what the env file holds, or when the expiry the file carries is inside
+   * the margin. That expiry is a re-check time, not GitHub's (a user token's
+   * own expiry is not known here), and the companion's reader refuses the
+   * token once it passes — so an unchanged token is re-stamped on the same
+   * margin an App token is re-minted on, never left to lapse. */
   private copyUserToken(): TokenOutcome {
     const source = join(this.opts.secretsDir, "github_token");
     let token: string;
     try {
       token = readFileSync(source, "utf8").trim();
     } catch {
-      return {
-        kind: "unavailable",
-        reason: `no user token at ${source} (run \`qcr github-token sync\` on the host)`,
-      };
+      return this.withdrawCopy(
+        `no user token at ${source} (run \`qcr github-token sync\` on the host)`,
+      );
     }
-    if (token === "")
-      return { kind: "unavailable", reason: `the user token file ${source} is empty` };
-    const expiresAt = new Date((this.opts.now ?? Date.now)() + REFRESH_MARGIN_MS * 2).toISOString();
-    const heldUntil = tokenExpiry(this.opts.dir, this.opts.repo);
-    if (heldUntil !== undefined && heldToken(this.opts.dir) === token)
-      return { kind: "fresh", expiresAt: new Date(heldUntil).toISOString() };
+    if (token === "") return this.withdrawCopy(`the user token file ${source} is empty`);
+    const now = (this.opts.now ?? Date.now)();
+    const expiresAt = new Date(now + REFRESH_MARGIN_MS * 2).toISOString();
+    const held = readHeld(this.opts.dir);
+    const heldUntil = tokenExpiry(this.opts.dir, this.opts.repo, "user");
+    // Held for this repo under this mode, the same token, and not yet inside
+    // the margin: nothing to copy. Not "fresh" — that outcome reads as a
+    // down-scoped App token valid until its expiry, and neither half is true
+    // of a personal token. Inside the margin it is written again with a new
+    // stamp, so the companion's reader never refuses a live token.
+    if (heldUntil !== undefined && held?.token === token && heldUntil - now > REFRESH_MARGIN_MS)
+      return { kind: "unchanged" };
     try {
       writeTokenEnv(
         this.opts.dir,
@@ -372,6 +447,25 @@ export class CompanionGithubToken {
     } catch (err) {
       return { kind: "failed", reason: err instanceof Error ? err.message : String(err) };
     }
+  }
+
+  /** `auth = "user"` with no token in the person's file (deleted, emptied,
+   * unreadable): the copy is the person's own credential, held only while
+   * their file holds it, so it goes now — never left to run out its re-check
+   * stamp. `why` says what is missing; the outcome says the copy is gone, or
+   * that it could not be removed. Never echoes the token. */
+  private withdrawCopy(why: string): TokenOutcome {
+    const held = readHeld(this.opts.dir);
+    if (!held) return { kind: "unavailable", reason: why };
+    try {
+      rmSync(join(this.opts.dir, TOKEN_FILE), { force: true });
+    } catch (err) {
+      return {
+        kind: "failed",
+        reason: `${why} — and the copy the companion holds could not be withdrawn: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+    return { kind: "unavailable", reason: `${why} — the copy the companion held is withdrawn` };
   }
 
   /** Check every `everyMs`; each outcome goes to `onOutcome`. Idempotent. */

@@ -21,6 +21,8 @@ import {
   verdictForReviewState,
 } from "../src/backfill.js";
 import { HEAVY_TIMEOUT_MS } from "./helpers/suite-timeouts.js";
+import { renderEscalationComment } from "../src/escalation.js";
+import { renderMigrationCollisionComment } from "@quickchatai/pi-quickreview/src/migrations.js";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const cfg: Config = parseConfig(readFileSync(join(root, "tests/fixtures/config.toml"), "utf8"));
@@ -486,6 +488,91 @@ describe("runBackfill", () => {
     const stats = await runBackfill(s, adapter, cfg, {});
     expect(stats.skipped_state).toBe(1);
     expect(backfilledRows(s).map((r) => r.verdict)).toEqual(["COMMENT"]);
+    s.close();
+  });
+
+  // MUTATION: drop the isMechanicalReviewBody skip in planPr — the two notices
+  // below import as historical COMMENT rounds, and this fails.
+  it("skips the daemon's mechanically authored notices: they are not rounds and carry no verdict", async () => {
+    const escalation = renderEscalationComment(
+      {
+        target: "carol",
+        scope: { kind: "code", path: "src/a.py" },
+        why: "owns the lock",
+        question: "is the order right?",
+        origin: "session",
+      },
+      { review_posted: true, round_no: 1, verdict: "REQUEST_CHANGES" },
+    );
+    const migration = renderMigrationCollisionComment({
+      collisions: [],
+      base_ref: "main",
+      base_sha: "abc",
+    });
+    const pr: FakePr = {
+      ...PR_5000,
+      reviews: [
+        // the pre-check notice is posted at dispatch, before the round's review
+        {
+          databaseId: 110,
+          state: "COMMENTED",
+          submittedAt: "2026-05-01T10:30:00Z",
+          body: migration,
+        },
+        { ...PR_5000.reviews![0]! },
+        {
+          databaseId: 112,
+          state: "COMMENTED",
+          submittedAt: "2026-05-01T11:05:00Z",
+          body: escalation,
+        },
+      ],
+    };
+    const { adapter } = harness([pr]);
+    const s = store();
+    const stats = await runBackfill(s, adapter, cfg, {});
+    expect(stats).toMatchObject({ reviews_seen: 3, reviews_imported: 1, skipped_notice: 2 });
+    const rows = backfilledRows(s);
+    expect(rows.map((r) => [r.gh_review_id, r.verdict, r.round_no])).toEqual([
+      [111, "REQUEST_CHANGES", 1],
+    ]);
+    // A notice is not a review: the round it preceded still finds its trigger.
+    expect(rows[0]!.trigger_ts).toBe("2026-05-01T10:00:00Z");
+    s.close();
+  });
+
+  // MUTATION: skip an already imported review without looking at its trigger
+  // (drop the repair in planPr) — the rerun below leaves trigger_ts null, and
+  // this fails.
+  it("a rerun with the right trigger label repairs an imported round's missing trigger, and never erases one", async () => {
+    const wrong: Config = { ...cfg, backfill: { ...cfg.backfill, trigger_label: "no such label" } };
+    const s = store();
+    await runBackfill(s, harness([PR_5000]).adapter, wrong, {});
+    expect(backfilledRows(s).map((r) => [r.gh_review_id, r.trigger_ts, r.started_at])).toEqual([
+      [111, null, "2026-05-01T11:00:00Z"],
+      [222, "2026-05-02T09:00:00Z", "2026-05-02T09:00:00Z"],
+    ]);
+
+    const preview: string[] = [];
+    const planned = await runBackfill(s, harness([PR_5000]).adapter, cfg, {
+      dryRun: true,
+      log: (l) => preview.push(l),
+    });
+    expect(planned).toMatchObject({ reviews_imported: 0, triggers_repaired: 1 });
+    expect(preview.join("\n")).toContain("would set the trigger of #5000 review 111");
+    expect(backfilledRows(s)[0]!.trigger_ts).toBeNull();
+
+    const fixed = await runBackfill(s, harness([PR_5000]).adapter, cfg, {});
+    expect(fixed).toMatchObject({ reviews_imported: 0, skipped_existing: 2, triggers_repaired: 1 });
+    expect(backfilledRows(s).map((r) => [r.gh_review_id, r.trigger_ts, r.started_at])).toEqual([
+      [111, "2026-05-01T10:00:00Z", "2026-05-01T10:00:00Z"],
+      [222, "2026-05-02T09:00:00Z", "2026-05-02T09:00:00Z"],
+    ]);
+
+    // A config that finds nothing now never erases what an earlier run found.
+    const again = await runBackfill(s, harness([PR_5000]).adapter, wrong, {});
+    expect(again.triggers_repaired).toBe(0);
+    expect(backfilledRows(s)[0]!.trigger_ts).toBe("2026-05-01T10:00:00Z");
     s.close();
   });
 

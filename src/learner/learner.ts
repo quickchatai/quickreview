@@ -19,7 +19,7 @@
 //      by class with the 90-day recurrence, the fixed / left-open counterweight
 //      and the lessons already covering the class. Written to
 //      `state/eod/<day>/outcomes.{json,md}`; the sweep prompt points at it
-//      (`prepareEod` → wire.ts's `dayContext`).
+//      and carries its candidates (`prepareEod` → wire.ts's `dayContext`).
 //   3. RECEIPT — the curator answers with the whitelisted command
 //      `eod-curation-receipt` (src/learner/receipt.ts): per candidate,
 //      adopted / declined with a reason / refused (the write failed).
@@ -39,19 +39,21 @@
 // Nothing here writes memory or GitHub, and nothing here is on the round
 // path. Its tables live on the state database beside the outcome capture's.
 import { withinBudget } from "@quickchatai/pi-quickreview/src/budget.js";
-import { mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
+import { writeAtomic } from "../channelfs.js";
 import { MEMORY_DEFAULTS } from "../config.js";
 import { localWallClockToInstant, zoneDateString, zonedParts, parseHHMM } from "../eod.js";
 import type { FileOutcome } from "../improvements.js";
 import { jsonColumn } from "../lessonledger.js";
-import { EXPERIENCES_AREA, areaOfId } from "../memory/layout.js";
+import { EXPERIENCES_AREA, areaOfId, nameOfId } from "../memory/layout.js";
 import {
   coveringLessons,
   lessonBalance,
   parseLesson,
   type IndexedLesson,
 } from "../memory/lessons.js";
+import { isDeliverableFileName } from "../memory/selection.js";
 import type { StateStore } from "../state.js";
 import {
   chainRoots,
@@ -211,6 +213,9 @@ CREATE TABLE IF NOT EXISTS lesson_candidates (
   -- the ops day it first rode a packet; NULL = queued, never offered
   offered_day TEXT,
   last_offered_day TEXT,
+  -- the ops day its first packet was built, where its decision window starts
+  -- (a deferred sweep builds an earlier day's packet later; NULL = offered_day)
+  window_day TEXT,
   offers INTEGER NOT NULL DEFAULT 0,
   -- the ops day a refused write or an unfound adoption re-opened it: its
   -- expiry clock restarts there (NULL = it runs from offered_day)
@@ -234,6 +239,8 @@ CREATE TABLE IF NOT EXISTS eod_curations (
   day TEXT PRIMARY KEY,
   packet_at TEXT,
   offered TEXT NOT NULL DEFAULT '[]',
+  -- {id: kind} of every offered candidate as the packet showed it
+  offered_kinds TEXT NOT NULL DEFAULT '{}',
   new_today TEXT NOT NULL DEFAULT '[]',
   expired TEXT NOT NULL DEFAULT '[]',
   fired_at TEXT,
@@ -269,6 +276,10 @@ CREATE TABLE IF NOT EXISTS learner_recall_scans (
 export type CandidateStatus =
   "open" | "adopting" | "adopted" | "declined" | "expired" | "withdrawn";
 
+/** The statuses of a candidate nobody has decided, as the SQL list every
+ * receipt and memory-verification statement shares. */
+const UNDECIDED_SQL = "('open', 'adopting')";
+
 /** A candidate in one of these is decided: it leaves the not-persisted lists,
  * and a refused write re-opens only an expired one (`applyReceipt`). */
 const SETTLED_STATUSES = ["adopted", "declined", "expired", "withdrawn"] as const;
@@ -294,6 +305,7 @@ export interface CandidateRow {
   mined_at: string;
   offered_day: string | null;
   last_offered_day: string | null;
+  window_day: string | null;
   offers: number;
   reopened_day: string | null;
   status: CandidateStatus;
@@ -311,6 +323,7 @@ interface CurationRow {
   day: string;
   packet_at: string | null;
   offered: string;
+  offered_kinds: string;
   new_today: string;
   expired: string;
   fired_at: string | null;
@@ -374,15 +387,28 @@ async function withTimeout<T>(
 }
 
 /** The ops day a candidate's expiry clock runs from: the day it was
- * re-opened, else its first offer. */
-function clockDay(c: Pick<CandidateRow, "offered_day" | "reopened_day">): string {
-  return c.reopened_day ?? c.offered_day ?? "";
+ * re-opened, else the day its first packet was built, else its first offer. */
+function clockDay(c: Pick<CandidateRow, "offered_day" | "reopened_day" | "window_day">): string {
+  return c.reopened_day ?? c.window_day ?? c.offered_day ?? "";
 }
 
-function writeAtomic(path: string, body: string): void {
-  const tmp = `${path}.tmp-${process.pid}`;
-  writeFileSync(tmp, body);
-  renameSync(tmp, path);
+/** The columns added after the tables first shipped: a database created
+ * before them gains them on open. */
+const ADDED_COLUMNS = [
+  "ALTER TABLE lesson_candidates ADD COLUMN window_day TEXT",
+  "ALTER TABLE eod_curations ADD COLUMN offered_kinds TEXT NOT NULL DEFAULT '{}'",
+];
+
+/** The packet's projection of an expired candidate: the one place its
+ * fields are named, for newly expired and recovered rows alike. */
+function expiredEntry(c: CandidateRow, offeredDay: string): ExpiredCandidate {
+  return {
+    id: c.id,
+    label: candidateLabel(c.id),
+    class: c.class,
+    summary: c.summary,
+    offered_day: offeredDay,
+  };
 }
 
 /** Shared admission for the status incident and the durable wake. */
@@ -402,6 +428,9 @@ function missingCuration(
   );
 }
 
+/** Attempts a day's mine gets while a source keeps failing. */
+const MINE_MAX_TRIES = 3;
+
 export class Learner {
   private readonly store: StateStore;
   private readonly cfg: LearnerConfig;
@@ -419,6 +448,14 @@ export class Learner {
     this.now = deps.now ?? (() => new Date());
     this.log = deps.log ?? (() => {});
     this.store.db.exec(SCHEMA);
+    for (const ddl of ADDED_COLUMNS) {
+      try {
+        this.store.db.exec(ddl);
+      } catch (err) {
+        if (!/duplicate column name/i.test(err instanceof Error ? err.message : String(err)))
+          throw err;
+      }
+    }
   }
 
   private ts(): string {
@@ -442,6 +479,19 @@ export class Learner {
         "INSERT INTO learner_marks (key, value, at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, at = excluded.at",
       )
       .run(key, value, this.ts());
+  }
+
+  /** Settle the day's mine marker. A mine with source errors leaves the marker
+   * unset (the next tick retries, so a failed source is not skipped for the
+   * day) until MINE_MAX_TRIES attempts have run; then the day is closed. */
+  private settleMine(day: string, errors: readonly string[]): void {
+    const triesKey = `mine-tries:${day}`;
+    const tries = Number(this.mark(triesKey) ?? "0") + 1;
+    if (errors.length === 0 || tries >= MINE_MAX_TRIES) {
+      this.setMark(`mined:${day}`, this.ts());
+    } else {
+      this.setMark(triesKey, String(tries));
+    }
   }
 
   // ---- 1. mine ---------------------------------------------------------------
@@ -484,6 +534,30 @@ export class Learner {
   }
 
   /**
+   * Store one merged PR's post-merge drafts (`minePostMerge`'s persist);
+   * returns how many were new. A read with no failed read holds every touch
+   * of its commits, so it also rewrites the open candidate an earlier, failed
+   * read minted from fewer of them; a read that failed never rewrites one.
+   */
+  private persistRecall(drafts: readonly CandidateDraft[], complete: boolean): number {
+    const added = this.insert(drafts).recall ?? 0;
+    if (!complete) return added;
+    const stmt = this.store.db.prepare(
+      `UPDATE lesson_candidates SET class = ?, path = ?, line = ?, summary = ?, quote = ?, evidence = ?, updated_at = ?
+        WHERE ref = ? AND status = 'open' AND kind = 'post_merge_change'
+          AND (class IS NOT ? OR path IS NOT ? OR line IS NOT ? OR summary IS NOT ? OR quote IS NOT ?
+               OR evidence IS NOT ?)`,
+    );
+    const at = this.ts();
+    for (const d of drafts) {
+      const evidence = JSON.stringify(d.evidence);
+      const fields = [d.class, d.path, d.line, d.summary, d.quote, evidence];
+      stmt.run(...fields, at, d.ref, ...fields);
+    }
+    return added;
+  }
+
+  /**
    * Mine every source once (single-flight: a mine already running is joined,
    * never doubled). A source that throws is reported in `errors`; the others
    * still land.
@@ -519,7 +593,8 @@ export class Learner {
     };
     run("fates", () => mineFates(this.store, since));
     // The ledger before the tagged comments: a [feedback] comment the ledger
-    // holds is a `feedback_comment`; only a drained one is a `tagged_comment`.
+    // holds is a `feedback_comment`; only one the sweep alone captured is a
+    // `tagged_comment`.
     run("feedback", () => mineFeedback(this.store, since));
     run("tagged comments", () => mineTaggedComments(this.store, since));
     run("human recall", () => mineHumanRecall(this.store, since, this.deps.botLogin));
@@ -534,8 +609,8 @@ export class Learner {
         const r = await minePostMerge(this.store, {
           ...this.recallScope(now, this.deps.git),
           maxPrs: RECALL_SCAN_LIMITS.prsPerMine,
-          persist: (d) => {
-            recallAdded += this.insert(d).recall ?? 0;
+          persist: (d, read) => {
+            recallAdded += this.persistRecall(d, read.complete);
           },
         });
         drafts.push(...r.drafts);
@@ -581,6 +656,7 @@ export class Learner {
         report.digest = { files: d.files, absent: d.absent, unreadable: d.unreadable, added };
         report.added_by_source["digest-backfill"] = added;
         report.seen["digest-backfill"] = d.drafts.length;
+        for (const u of d.unreadableDetail) report.errors.push(`digest backfill unreadable ${u}`);
         if (d.unreadable === 0) this.setMark(digestKey, JSON.stringify(report.digest));
       } catch (err) {
         report.errors.push(`digest backfill: ${err instanceof Error ? err.message : String(err)}`);
@@ -681,8 +757,8 @@ export class Learner {
         ...this.recallScope(this.now(), git),
         maxPrs: RECALL_SCAN_LIMITS.prsPerTick,
         budgetMs: RECALL_SCAN_LIMITS.budgetMs,
-        persist: (d) => {
-          added += this.insert(d).recall ?? 0;
+        persist: (d, read) => {
+          added += this.persistRecall(d, read.complete);
         },
       });
       if (r.scanned > 0 || added > 0)
@@ -724,7 +800,7 @@ export class Learner {
     const at = this.ts();
     const day = this.today();
     const changes: Array<{ id: number; change: string; why?: string }> = [];
-    const refresh = (c: CandidateRow, d: CandidateDraft) => [
+    const refresh = (d: CandidateDraft, occurredAt: string) => [
       d.kind,
       d.polarity,
       d.class,
@@ -734,9 +810,7 @@ export class Learner {
       JSON.stringify(d.evidence),
       d.path,
       d.line,
-      // The event's time moves only with its fate: a recurrence window
-      // counts the human outcome, not the capture's re-reading of it.
-      d.kind !== c.kind ? d.occurred_at : c.occurred_at,
+      occurredAt,
     ];
     db.transaction(() => {
       for (const c of rows) {
@@ -754,13 +828,21 @@ export class Learner {
         }
         const d = r.draft;
         if (c.status === "withdrawn") {
+          // A reinstatement is a new outcome: the fate came back after it was
+          // gone, so the event is dated by the fate as it stands now.
           db.prepare(
             `UPDATE lesson_candidates SET status = 'open', decided_at = NULL, decided_day = NULL, reason = ?,
                reopened_day = CASE WHEN offered_day IS NULL THEN NULL ELSE ? END,
                kind = ?, polarity = ?, class = ?, lens_ids = ?, summary = ?, quote = ?, evidence = ?,
                path = ?, line = ?, occurred_at = ?, updated_at = ?
              WHERE id = ? AND status = 'withdrawn'`,
-          ).run(`reinstated: its fate is ${d.kind} again`, day, ...refresh(c, d), at, c.id);
+          ).run(
+            `reinstated: its fate is ${d.kind} again`,
+            day,
+            ...refresh(d, d.occurred_at),
+            at,
+            c.id,
+          );
           out.reinstated += 1;
           changes.push({ id: c.id, change: "reinstated" });
           continue;
@@ -772,15 +854,18 @@ export class Learner {
           JSON.stringify(d.lens_ids) === c.lens_ids &&
           d.summary === c.summary &&
           d.quote === c.quote &&
+          JSON.stringify(d.evidence) === c.evidence &&
           d.path === c.path &&
           d.line === c.line
         )
           continue;
+        // The event's time moves only with its fate: a recurrence window
+        // counts the human outcome, not the capture's re-reading of it.
         db.prepare(
           `UPDATE lesson_candidates SET kind = ?, polarity = ?, class = ?, lens_ids = ?, summary = ?, quote = ?,
              evidence = ?, path = ?, line = ?, occurred_at = ?, updated_at = ?
            WHERE id = ? AND status = 'open'`,
-        ).run(...refresh(c, d), at, c.id);
+        ).run(...refresh(d, d.kind !== c.kind ? d.occurred_at : c.occurred_at), at, c.id);
         out.revised += 1;
         changes.push({ id: c.id, change: d.kind !== c.kind ? `${c.kind} → ${d.kind}` : "revised" });
       }
@@ -808,7 +893,8 @@ export class Learner {
     if (res === "timeout") return null;
     const lessons: IndexedLesson[] = [];
     for (const e of res.entries) {
-      if (areaOfId(e.id) !== EXPERIENCES_AREA) continue;
+      // Only a file round selection can deliver is a lesson in force.
+      if (areaOfId(e.id) !== EXPERIENCES_AREA || !isDeliverableFileName(nameOfId(e.id))) continue;
       const p = parseLesson(e.text);
       if (p) lessons.push({ ...p, id: e.id });
     }
@@ -890,17 +976,13 @@ export class Learner {
           day,
           c.reopened_day
             ? `undecided ${this.cfg.lessons_expiry_ops_days} ops days after it was re-opened (${c.reopened_day}; first offered ${c.offered_day})`
-            : `undecided ${this.cfg.lessons_expiry_ops_days} ops days after it was first offered (${c.offered_day})`,
+            : c.window_day && c.window_day !== c.offered_day
+              ? `undecided ${this.cfg.lessons_expiry_ops_days} ops days after it was first offered (in the ${c.offered_day} packet, built ${c.window_day})`
+              : `undecided ${this.cfg.lessons_expiry_ops_days} ops days after it was first offered (${c.offered_day})`,
           at,
           c.id,
         );
-        expired.push({
-          id: c.id,
-          label: candidateLabel(c.id),
-          class: c.class,
-          summary: c.summary,
-          offered_day: c.offered_day!,
-        });
+        expired.push(expiredEntry(c, c.offered_day!));
       }
       if (expired.length > 0)
         this.store.logEvent("lesson_candidates_expired", null, {
@@ -918,14 +1000,7 @@ export class Learner {
     for (const id of [...priorExpired, ...expiredOnDay.map((c) => c.id)]) {
       if (expired.some((e) => e.id === id)) continue;
       const c = this.candidates("id = ?", id)[0];
-      if (c)
-        expired.push({
-          id: c.id,
-          label: candidateLabel(c.id),
-          class: c.class,
-          summary: c.summary,
-          offered_day: c.offered_day ?? day,
-        });
+      if (c) expired.push(expiredEntry(c, c.offered_day ?? day));
     }
     // Offer: queued candidates, look-for first, up to the day's cap — the
     // reviewer's own recheck reversals after every other source, so its own
@@ -949,10 +1024,15 @@ export class Learner {
         )
         .all(slots) as Array<{ id: number }>;
       const offer = db.prepare(
-        "UPDATE lesson_candidates SET offered_day = ?, updated_at = ? WHERE id = ? AND offered_day IS NULL",
+        "UPDATE lesson_candidates SET offered_day = ?, window_day = ?, updated_at = ? WHERE id = ? AND offered_day IS NULL",
       );
+      // The decision window starts the day the packet is built: a deferred
+      // sweep builds an earlier day's packet later, and the curator first sees
+      // its candidates now.
+      const today = this.today();
+      const windowDay = today > day ? today : day;
       db.transaction(() => {
-        for (const f of fresh) offer.run(day, at, f.id);
+        for (const f of fresh) offer.run(day, windowDay, at, f.id);
       })();
     }
     // Carry: every offered candidate still undecided rides today's packet.
@@ -1056,15 +1136,30 @@ export class Learner {
     mkdirSync(dir, { recursive: true });
     writeAtomic(join(dir, "outcomes.json"), `${JSON.stringify(packet, null, 2)}\n`);
     writeAtomic(join(this.deps.root, packetMarkdownRel(day)), renderPacketMarkdown(packet));
+    // A rebuild keeps who an earlier build of the day offered: a candidate it
+    // showed that has since settled is no longer in `offered`, but a receipt
+    // written against that packet is still owed its decision.
+    const offeredIds = [
+      ...new Set([
+        ...(prior ? jsonColumn<number[]>(prior.offered, []) : []),
+        ...offered.map((c) => c.id),
+      ]),
+    ];
+    const offeredKinds = {
+      ...(prior ? jsonColumn<Record<string, string>>(prior.offered_kinds, {}) : {}),
+      ...Object.fromEntries(offered.map((c) => [c.id, c.kind])),
+    };
     db.prepare(
-      `INSERT INTO eod_curations (day, packet_at, offered, new_today, expired, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?)
+      `INSERT INTO eod_curations (day, packet_at, offered, offered_kinds, new_today, expired, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(day) DO UPDATE SET packet_at = excluded.packet_at, offered = excluded.offered,
-         new_today = excluded.new_today, expired = excluded.expired, updated_at = excluded.updated_at`,
+         offered_kinds = excluded.offered_kinds, new_today = excluded.new_today,
+         expired = excluded.expired, updated_at = excluded.updated_at`,
     ).run(
       day,
       at,
-      JSON.stringify(offered.map((c) => c.id)),
+      JSON.stringify(offeredIds),
+      JSON.stringify(offeredKinds),
       JSON.stringify(offered.filter((c) => c.offered_day === day).map((c) => c.id)),
       JSON.stringify(expired.map((e) => e.id)),
       at,
@@ -1085,7 +1180,8 @@ export class Learner {
    * The EOD sweep's day context (wire.ts → `dayContext`): mine first when the
    * day's mine has not run (bounded — a slow git read never holds the sweep),
    * then build the packet. `lines` is the pointer the digest carries;
-   * `curation` the instructions the prompt renders after the seed.
+   * `curation` the instructions and the candidates the prompt renders after
+   * the seed.
    */
   async prepareEod(
     day: string,
@@ -1094,7 +1190,10 @@ export class Learner {
       const r = await withTimeout(this.mine(), PREPARE_MINE_BUDGET_MS, (err) =>
         this.log("learner: the EOD mine failed", err),
       );
-      if (r !== "timeout") this.setMark(`mined:${day}`, this.ts());
+      if (r !== "timeout") {
+        if (r && typeof r === "object" && "errors" in r) this.settleMine(day, r.errors);
+        else this.setMark(`mined:${day}`, this.ts());
+      }
     }
     const packet = await this.buildPacket(day);
     return { lines: packetPointer(packet), curation: renderCurationSection(packet), packet };
@@ -1167,6 +1266,12 @@ export class Learner {
     const db = this.store.db;
     const counts = { adopted: 0, declined: 0, refused: 0 };
     const refused: Array<{ id: number; why: string }> = [];
+    // What the packet showed of each candidate (a packet written before this
+    // was recorded shows nothing, and every decline applies as it is).
+    const shownKind = jsonColumn<Record<string, string>>(row.offered_kinds, {});
+    const revisedSincePacket: number[] = [];
+    const revised = () =>
+      revisedSincePacket.length > 0 ? { revised_since_packet: revisedSincePacket } : {};
     db.transaction(() => {
       for (const d of receipt.decisions) {
         for (const id of d.candidates) {
@@ -1175,9 +1280,9 @@ export class Learner {
             // waits for the lesson to be found; a settled one keeps its
             // decision and the reason for it — only the receipt is recorded.
             db.prepare(
-              `UPDATE lesson_candidates SET status = CASE WHEN status IN ('open', 'adopting') THEN 'adopting' ELSE status END,
-                 claimed_lesson = CASE WHEN status IN ('open', 'adopting') THEN ? ELSE claimed_lesson END,
-                 reason = CASE WHEN status IN ('open', 'adopting') THEN COALESCE(?, reason) ELSE reason END,
+              `UPDATE lesson_candidates SET status = CASE WHEN status IN ${UNDECIDED_SQL} THEN 'adopting' ELSE status END,
+                 claimed_lesson = CASE WHEN status IN ${UNDECIDED_SQL} THEN ? ELSE claimed_lesson END,
+                 reason = CASE WHEN status IN ${UNDECIDED_SQL} THEN COALESCE(?, reason) ELSE reason END,
                  receipt_day = ?, receipt_at = ?, updated_at = ?
                WHERE id = ?`,
             ).run(d.lesson ?? null, d.reason ?? null, receipt.day, at, at, id);
@@ -1185,12 +1290,28 @@ export class Learner {
           } else if (d.decision === "declined") {
             // Only an undecided candidate is declined: a declination never
             // overwrites a memory-verified adoption, a withdrawal or an expiry.
+            // And only the fate the curator was shown: one the outcome
+            // capture re-decided since the packet stays undecided and rides
+            // the next packet as it now stands.
+            const shown = shownKind[String(id)] ?? null;
+            const declined = db
+              .prepare(
+                `UPDATE lesson_candidates SET status = 'declined', decided_at = ?, decided_day = ?, reason = ?,
+                 receipt_day = ?, receipt_at = ?, updated_at = ?
+               WHERE id = ? AND status IN ${UNDECIDED_SQL} AND (? IS NULL OR kind = ?)`,
+              )
+              .run(at, receipt.day, d.reason ?? null, receipt.day, at, at, id, shown, shown);
+            if (
+              declined.changes === 0 &&
+              db
+                .prepare(
+                  `SELECT 1 FROM lesson_candidates WHERE id = ? AND status IN ${UNDECIDED_SQL}`,
+                )
+                .get(id) !== undefined
+            )
+              revisedSincePacket.push(id);
             db.prepare(
-              `UPDATE lesson_candidates SET status = 'declined', decided_at = ?, decided_day = ?, reason = ?,
-                 receipt_day = ?, receipt_at = ?, updated_at = ? WHERE id = ? AND status IN ('open', 'adopting')`,
-            ).run(at, receipt.day, d.reason ?? null, receipt.day, at, at, id);
-            db.prepare(
-              "UPDATE lesson_candidates SET receipt_day = ?, receipt_at = ?, updated_at = ? WHERE id = ? AND status NOT IN ('open', 'adopting')",
+              `UPDATE lesson_candidates SET receipt_day = ?, receipt_at = ?, updated_at = ? WHERE id = ? AND status NOT IN ${UNDECIDED_SQL}`,
             ).run(receipt.day, at, at, id);
             counts.declined += 1;
           } else {
@@ -1230,10 +1351,14 @@ export class Learner {
         at,
         receipt.day,
       );
-      this.store.logEvent("eod_curation_receipt", null, { day: receipt.day, ...counts });
+      this.store.logEvent("eod_curation_receipt", null, {
+        day: receipt.day,
+        ...counts,
+        ...revised(),
+      });
       if (refused.length > 0) this.notPersisted(receipt.day, refused);
     })();
-    return { ok: true, day: receipt.day, ...counts };
+    return { ok: true, day: receipt.day, ...counts, ...revised() };
   }
 
   /** Record adoptions memory does not hold / writes refused, and wake when
@@ -1268,7 +1393,7 @@ export class Learner {
         [
           `EOD LESSONS NOT PERSISTED — the curation of ${day} did not land ${merged.length} lesson(s) in reviewer memory: ${labels}.`,
           ...merged.slice(0, 8).map((m) => `- ${candidateLabel(m.id)}: ${m.why.slice(0, 200)}`),
-          "The candidates are open again and ride the next outcomes packet. Check memory health (`qcr status`) and the overseer's viking_write answers; a lesson counts only once its typed header cites the candidate (`cand:c<id>`).",
+          "The candidates are open again and ride the next outcomes packet. Check memory health (`qcr status`) and the companion's viking_write answers; a lesson counts only once its typed header cites the candidate (`cand:c<id>`).",
         ].join("\n"),
       );
     })();
@@ -1294,7 +1419,7 @@ export class Learner {
       if (this.now().getTime() >= this.mineDueAt() && this.mark(`mined:${day}`) === null) {
         try {
           const r = await this.mine();
-          this.setMark(`mined:${day}`, this.ts());
+          this.settleMine(day, r.errors);
           this.log(
             `learner: mined ${r.added} new lesson candidate(s) for ${day}${r.errors.length ? ` (${r.errors.length} source error(s))` : ""}`,
           );
@@ -1348,7 +1473,7 @@ export class Learner {
           `EOD ${r.day}: no curation receipt ${this.cfg.lessons_receipt_wait_min} min after the sweep`,
           [
             `EOD CURATION MISSING — the EOD sweep for ${r.day} was delivered at ${r.fired_at}, its outcomes packet offered ${offered.length} candidate(s) (\`${packetMarkdownRel(r.day)}\`), and no \`eod-curation-receipt\` arrived within ${this.cfg.lessons_receipt_wait_min} minutes.`,
-            "Nothing says the day's outcomes were curated. The candidates stay open and ride the next packet; undecided, they expire (recorded). Check the overseer session, then curate the packet and write the receipt.",
+            "Nothing says the day's outcomes were curated. The candidates stay open and ride the next packet; undecided, they expire (recorded). Check the companion session, then curate the packet and write the receipt.",
           ].join("\n"),
         );
       })();
@@ -1388,7 +1513,7 @@ export class Learner {
     const last = this.lessonsRead ? Date.parse(this.lessonsRead.at) : NaN;
     if (waiting === 0 && Number.isFinite(last) && this.now().getTime() - last < LESSON_REFRESH_MS)
       return;
-    const pending = this.candidates("status IN ('open', 'adopting')");
+    const pending = this.candidates(`status IN ${UNDECIDED_SQL}`);
     const read = await this.readLessons();
     if (!read) return;
     const cited = new Map<number, string[]>();
@@ -1407,7 +1532,7 @@ export class Learner {
           db.prepare(
             `UPDATE lesson_candidates SET status = 'adopted', lesson_ids = ?, decided_at = COALESCE(decided_at, ?),
              decided_day = COALESCE(decided_day, receipt_day, ?), updated_at = ?
-           WHERE id = ? AND status IN ('open', 'adopting')`,
+           WHERE id = ? AND status IN ${UNDECIDED_SQL}`,
           ).run(JSON.stringify(lessons), at, this.today(), at, c.id);
           continue;
         }
@@ -1533,12 +1658,14 @@ export class Learner {
         });
       const offered = jsonColumn<number[]>(r.offered, []);
       const fired = Date.parse(r.fired_at ?? "");
+      // The incident starts at the receipt's deadline, whenever the check
+      // that recorded its wake ran.
       if (missingCuration(r, laterReceipt, now, waitMs))
         out.push({
           day: r.day,
           state: "missing",
           count: offered.length,
-          since: r.missing_woken_at ?? new Date(fired + waitMs).toISOString(),
+          since: new Date(fired + waitMs).toISOString(),
         });
       if (r.receipt_at !== null) laterReceipt = true;
     }

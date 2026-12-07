@@ -9,13 +9,16 @@
 // replay and a scan never prune each other's trees) and the diff against the
 // merge base is written beside it, in `replay/diff/<sha>-<base>.diff`, for the lenses to read
 // in place of `git diff` (they have no shell). A PR whose head the checkout
-// does not hold (a squash-merged branch long deleted) is read at the commit
-// GitHub merged it as, diffed against that commit's first parent — the change
-// as it landed. Neither in the checkout: refused, with the fix (pull it on the
-// host; the checkout is mounted read-only and nothing here fetches).
+// does not hold (a squash-merged branch long deleted), or whose merge base it
+// cannot find, is read at the commit GitHub merged it as, diffed against that
+// commit's first parent — the change as it landed. Neither in the checkout:
+// refused, with the fix (pull it on the host; the checkout is mounted
+// read-only and nothing here fetches).
 import { execFileSync } from "node:child_process";
 import { mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { REPO_THREAT_MODEL_PATH } from "@quickchatai/pi-quickreview/src/threatmodel.js";
+import { THREAT_MODEL_READ_MAX_BYTES } from "../securityrequest.js";
 import type { GitHubReader } from "./engine.js";
 import { parseUnifiedDiff, type ReplayPr, type ReplayTree } from "./replay.js";
 import { gitScanSource, isFullSha } from "./scantree.js";
@@ -56,6 +59,7 @@ export function parsePull(
       reason: `GitHub's answer for PR #${n} is not a pull request with a head and a base`,
     };
   }
+  const merged = typeof d.merged_at === "string" && d.merged_at !== "";
   return {
     ok: true,
     pr: {
@@ -63,11 +67,10 @@ export function parsePull(
       title: typeof d.title === "string" ? d.title : "",
       body: typeof d.body === "string" ? d.body : "",
       state: typeof d.state === "string" ? d.state : "unknown",
-      merged: typeof d.merged_at === "string" && d.merged_at !== "",
+      merged,
       head_sha: headSha,
       base_sha: baseSha,
-      merge_commit_sha:
-        typeof d.merged_at === "string" && d.merged_at !== "" ? sha(d.merge_commit_sha) : null,
+      merge_commit_sha: merged ? sha(d.merge_commit_sha) : null,
     },
   };
 }
@@ -97,11 +100,30 @@ export function gitReplaySource(opts: {
   };
   const has = (sha: string | null): boolean =>
     sha !== null && git(["cat-file", "-e", `${sha}^{commit}`]) !== null;
+  // The repository's threat model at `base`, read as a round reads it
+  // (securityrequest.ts `readRepoThreatModel`): a blob of at most
+  // THREAT_MODEL_READ_MAX_BYTES, else none.
+  const threatModelAt = (base: string): string | null => {
+    const spec = `${base}:${REPO_THREAT_MODEL_PATH}`;
+    const size = git(["cat-file", "-s", spec]);
+    if (size === null || !(Number(size.trim()) <= THREAT_MODEL_READ_MAX_BYTES)) return null;
+    return git(["cat-file", "blob", spec]);
+  };
   const trees = gitScanSource(opts.repoRoot, opts.stateRoot, { treesDir: REPLAY_TREES_DIR });
   const diffsDir = join(opts.stateRoot, REPLAY_DIFFS_DIR);
   return {
     pr: async (n) => {
-      const repo = typeof opts.repo === "function" ? opts.repo() : opts.repo;
+      let repo: string;
+      try {
+        repo = typeof opts.repo === "function" ? opts.repo() : opts.repo;
+      } catch (err) {
+        // An unreadable or unparsable config is its own refusal: naming the
+        // cause points at the config, not at a repository name.
+        return {
+          ok: false,
+          reason: `the live config could not be read for its [github] repo: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
       if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
         return {
           ok: false,
@@ -135,12 +157,16 @@ export function gitReplaySource(opts: {
             `so the head against the merge base is no change at all, and its merge commit is not in the reviewed checkout at ${opts.repoRoot}`,
         };
       }
-      if (headHere && !headInBase) {
+      // The head needs its merge base; without one (the base not in the
+      // checkout) the merge commit still gives the change as it landed.
+      if (headHere && headBase !== null && !headInBase) {
         sha = pr.head_sha;
         base = headBase;
       } else if (pr.merge_commit_sha !== null && mergeHere) {
         sha = pr.merge_commit_sha;
         base = git(["rev-parse", "--verify", "--quiet", `${sha}^1`])?.trim() || null;
+      } else if (headHere) {
+        sha = pr.head_sha; // no merge base: refused below
       } else {
         return {
           ok: false,
@@ -191,6 +217,7 @@ export function gitReplaySource(opts: {
           diffLines: diff === "" ? 0 : diff.split("\n").length - (diff.endsWith("\n") ? 1 : 0),
           files: parseUnifiedDiff(diff),
           lines: (p) => tree.lines(p),
+          threatModel: threatModelAt(base),
         },
       };
     },

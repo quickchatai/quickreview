@@ -46,13 +46,19 @@ export class FakeGitHub {
   failReviewPost: number | "network" | null = null;
   /** The body a failed review POST answers with. */
   failReviewBody = "upstream trouble";
+  /** The failed review POST's `Retry-After`, in seconds. */
+  failReviewRetryAfterS: number | null = null;
   /** The PR's files (the files API rows); null answers the read with a 404. */
   files: Array<Record<string, unknown>> | null = null;
   /** When set, a review POST carrying any inline comment answers 422 with
    * this validation message, as GitHub does for a line it cannot place. */
   rejectInlineComments: string | null = null;
+  /** When set, the reviews read (the marker read) answers with this status. */
+  failReviews: number | null = null;
   /** When set, the PR read answers with this status. */
   failPr: number | null = null;
+  /** The failed PR read's `Retry-After`, in seconds. */
+  failPrRetryAfterS: number | null = null;
   /** When set, every DELETE (the approval's trigger steps) answers with this status. */
   failDeletes: number | null = null;
   /** When set, the check-runs read answers with this status (or no answer,
@@ -85,7 +91,12 @@ export class FakeGitHub {
     const json = (x: unknown, status = 200) => new Response(JSON.stringify(x), { status });
     let m: RegExpExecArray | null;
     if (method === "GET" && this.failPr !== null && /^\/pulls\/\d+$/.test(path))
-      return new Response("pr unavailable", { status: this.failPr });
+      return new Response("pr unavailable", {
+        status: this.failPr,
+        ...(this.failPrRetryAfterS !== null
+          ? { headers: { "retry-after": String(this.failPrRetryAfterS) } }
+          : {}),
+      });
     if (method === "GET" && (m = /^\/pulls\/(\d+)$/.exec(path)))
       return json({
         number: Number(m[1]),
@@ -96,6 +107,8 @@ export class FakeGitHub {
         merged: this.pr.merged,
         labels: [],
       });
+    if (method === "GET" && this.failReviews !== null && /^\/pulls\/\d+\/reviews$/.test(path))
+      return new Response("reviews unavailable", { status: this.failReviews });
     if (method === "GET" && /^\/pulls\/\d+\/reviews$/.test(path))
       return json(this.reviews.slice((Number(u.searchParams.get("page")) - 1) * 100));
     if (method === "GET" && /\/check-runs$/.test(path)) {
@@ -120,7 +133,12 @@ export class FakeGitHub {
     if (method === "POST" && /^\/pulls\/\d+\/reviews$/.test(path)) {
       if (this.failReviewPost === "network") throw new TypeError("fetch failed");
       if (this.failReviewPost !== null)
-        return new Response(this.failReviewBody, { status: this.failReviewPost });
+        return new Response(this.failReviewBody, {
+          status: this.failReviewPost,
+          ...(this.failReviewRetryAfterS !== null
+            ? { headers: { "retry-after": String(this.failReviewRetryAfterS) } }
+            : {}),
+        });
       if (this.rejectInlineComments !== null && (body.comments ?? []).length > 0)
         return json({ message: "Unprocessable Entity", errors: [this.rejectInlineComments] }, 422);
       const state =
@@ -193,7 +211,12 @@ export interface Rig {
 export async function buildRig(
   dryRun: boolean,
   clients: IpcClient[],
-  opts: { readDeadlineMs?: number; now?: () => Date } = {},
+  opts: {
+    readDeadlineMs?: number;
+    now?: () => Date;
+    /** `[github] auth = "user"`: the posting guard posts every review as a COMMENT. */
+    personMode?: boolean;
+  } = {},
 ): Promise<Rig> {
   const root = mkdtempSync(join(tmpdir(), "po-"));
   mkdirSync(join(root, "state"), { recursive: true });
@@ -201,6 +224,7 @@ export async function buildRig(
   const state = join(root, "state");
   const cfg = { ...loadConfig(join(SANDBOX, "tests/fixtures/config.toml")), dry_run: dryRun };
   cfg.github.repo = REPO;
+  if (opts.personMode) cfg.github.auth = "user";
   const store = new StateStore(":memory:");
   const gh = new FakeGitHub();
   const minter = {
@@ -227,7 +251,13 @@ export async function buildRig(
     },
   );
   gate.setGuard(
-    makePostingGuard({ store, adapter, botLogin: cfg.github.bot_login, guards: cfg.guards }),
+    makePostingGuard({
+      store,
+      adapter,
+      botLogin: cfg.github.bot_login,
+      guards: cfg.guards,
+      ...(opts.personMode ? { personMode: true } : {}),
+    }),
   );
   const logs: string[] = [];
   const caps = new CapabilityStore();

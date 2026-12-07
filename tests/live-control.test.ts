@@ -39,7 +39,7 @@ import {
   type ControlRequest,
   type ControlState,
 } from "../src/tui/livecontrol.js";
-import type { RemoteResult, SshRunner } from "../src/tui/remote.js";
+import { realSshRunner, type RemoteResult, type SshRunner } from "../src/tui/remote.js";
 import { commandWriteArgv, operatorCommandDirFor } from "../src/tui/unwedge.js";
 
 let tmp: string;
@@ -192,6 +192,28 @@ describe("a write whose answer was lost", () => {
     });
     const out = await sender.send({ kind: "abort-round", pr: 7 }, () => {});
     expect(out.state).toBe("handled");
+  });
+
+  // The runner refused before running anything (no ssh host to run on):
+  // nothing can have been published, so the refusal is definite, no receipt
+  // is waited for, and the operator reads the setting that is missing.
+  // MUTATION: read a code-null write as a lost acknowledgement whatever the runner said — red.
+  it("an empty ssh host fails at once, naming the setting — no receipt is waited for", async () => {
+    let wrote = false;
+    let afterWrite = 0;
+    const ssh: SshRunner = (host, argv, opts) => {
+      if (wrote) afterWrite += 1;
+      if (opts?.stdin !== undefined) wrote = true;
+      return realSshRunner(host, argv, opts);
+    };
+    const sender = new LiveControlSender({ ...cfg, ssh_host: "" }, ssh, now, async (ms) => {
+      elapsedMs += ms;
+    });
+    const out = await sender.send({ kind: "message", pr: 7, text: "hello" }, () => {});
+    expect(wrote).toBe(true);
+    expect(out.state).toBe("failed");
+    expect(out.label).toContain("ssh_host is empty");
+    expect(afterWrite).toBe(0);
   });
 
   it("with no answer from the daemon it ends unconfirmed, never failed", async () => {

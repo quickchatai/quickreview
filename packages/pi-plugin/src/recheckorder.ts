@@ -22,6 +22,16 @@ export interface FileClass {
   reason: TrivialReason | "content";
 }
 
+/** Why a delta's file list is not the whole delta, and the range it was read
+ * over: GitHub's file cap cut it (`truncated`), the range is not linear so
+ * the list is its merge-base diff (`diverged`), or it could not be read at
+ * all (`unread`). The session lists the range itself in the worktree. */
+export interface DeltaGap {
+  why: "truncated" | "diverged" | "unread";
+  from: string;
+  to: string;
+}
+
 /** The recheck's own order kind — deliberately NOT a RoundOrder: no round is
  * started, no pass plan exists, and the session is asked one question. */
 export interface RecheckOrder {
@@ -35,6 +45,9 @@ export interface RecheckOrder {
   worktree: string;
   evidence: string;
   files: FileClass[];
+  /** Set when `files` is not the whole delta: what it does not show is the
+   * session's to review, never ruled out by its absence. */
+  delta_gap?: DeltaGap;
   /** Files hand-resolved inside merge commits of this delta — the session
    * must audit each against BOTH merge parents. */
   resolved_files: string[];

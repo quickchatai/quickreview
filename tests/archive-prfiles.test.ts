@@ -1,32 +1,36 @@
-// Per-PR file archiving (docs/archiving.md §7) over a real temp
+// Per-PR file archiving over a real temp
 // root, through the real archiver in mode `on`:
 //
-//   (1) the happy path: three transcripts become gzips whose bytes and mtimes
-//       are the originals', one bundle holds one verified record per small
-//       file (the ledger snapshotted, a payload deduped with same_as, binary
-//       bytes as base64), the manifest records it all, the live sources and
-//       the emptied dirs are gone — and ledger.md, meta.json and the live
-//       ledger are untouched;
-//   (2) every eligibility clause holds the PR with its reason, nothing moved;
-//   (9) the synchronous parts grow linearly with the PRs, and the work yields
-//       per file and per chunk;
-//  (10) the fences: no pi/session strings, no memory imports.
+//   - the happy path: three transcripts become gzips whose bytes and mtimes
+//     are the originals', one bundle holds one verified record per small
+//     file (the ledger snapshotted, a payload deduped with same_as, binary
+//     bytes as base64), the manifest records it all, the live sources and
+//     the emptied dirs are gone — and ledger.md, meta.json and the live
+//     ledger are untouched;
+//   - every eligibility clause holds the PR with its reason, nothing moved;
+//   - the synchronous parts grow linearly with the PRs, and the work yields
+//     per file and per chunk;
+//   - the fences: no pi/session strings, no memory imports.
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import type { Dirent } from "node:fs";
-import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { basename, join, relative } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
+import { extractPr } from "../src/archive/extract.js";
 import { archiveFile } from "../src/archive/gzfile.js";
 import { settledIndex, type Manifest } from "../src/archive/manifest.js";
 import { computePlan } from "../src/archive/plan.js";
 import { SpanMeter, groupBy, PR_DIR } from "../src/archive/prfiles.js";
 import { archiveRow } from "../src/archive/rows.js";
+import { rotateSessionFiles } from "../src/sessionjsonl.js";
 import {
   DAY,
   T0,
   bundleRecords,
   filesUnder,
+  line,
   manifestOf,
   onArchiver,
   prFixture,
@@ -65,7 +69,7 @@ function treeState(root: string): Map<string, string> {
   return out;
 }
 
-describe("the happy path (acceptance 1)", () => {
+describe("the happy path", () => {
   it(
     "a PR closed 15 days: transcripts gzipped with their mtimes, one verified bundle, sources and emptied dirs gone, the ledgers untouched",
     { timeout: HEAVY_TIMEOUT_MS },
@@ -185,6 +189,55 @@ describe("the happy path (acceptance 1)", () => {
   );
 
   it(
+    "a transcript restart-session rotated aside leaves with the others: gzipped, gone from the live tree, laid out by qcr archive extract",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const f = fixture();
+      const oldDir = join(f.root, `state/pi-sessions/pr-${f.pr}/old`);
+      const content = line("<!-- qcr-transcript-rotated -->").repeat(120);
+      put(
+        f.root,
+        `state/pi-sessions/pr-${f.pr}/old/2026-09-20T10-00-00_z.jsonl`,
+        content,
+        T0 - 40 * DAY,
+      );
+      // The real rotation, as the operator's restart-session runs it.
+      const [moved] = rotateSessionFiles(oldDir, "20261001T120000Z");
+      const rotated = relative(f.root, moved!.to);
+      expect(rotated).toMatch(/\.jsonl\.rotated-20261001T120000Z$/);
+      const a = onArchiver(f);
+      try {
+        await a.tick();
+        expect(existsSync(moved!.to), "the rotated transcript left the live tree").toBe(false);
+        expect(existsSync(join(f.root, `state/pi-sessions/pr-${f.pr}`))).toBe(false);
+        expect(archiveRow(f.store, f.pr)).toMatchObject({ state: "archived", transcript_files: 4 });
+        const entry = manifestOf(f).entries.find(
+          (e) => e.kind === "transcript" && e.source === rotated,
+        );
+        expect(entry?.source_removed_at).toBeTruthy();
+      } finally {
+        a.stop();
+      }
+      const to = mkdtempSync(join(tmpdir(), "qcr-archive-extract-rotated-"));
+      try {
+        const out = await extractPr({
+          root: f.root,
+          sessionsRoot: join(f.root, "state", "pi-sessions"),
+          pr: f.pr,
+          to,
+          bytesPerS: 1e12,
+        });
+        expect(out.ok).toBe(true);
+        expect(readFileSync(join(to, "transcripts", "old", basename(moved!.to)), "utf8")).toBe(
+          content,
+        );
+      } finally {
+        rmSync(to, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it(
     "an eligible PR with nothing live gets a zero-file archived row and no manifest",
     { timeout: HEAVY_TIMEOUT_MS },
     async () => {
@@ -214,7 +267,7 @@ describe("the happy path (acceptance 1)", () => {
   );
 });
 
-describe("nothing is touched while a clause holds the PR (acceptance 2)", () => {
+describe("nothing is touched while a clause holds the PR", () => {
   const cases: Array<{
     reason: string;
     setup: (f: PrFixture) => void;
@@ -359,7 +412,43 @@ describe("nothing is touched while a clause holds the PR (acceptance 2)", () => 
   );
 });
 
-describe("linear, and never one long span (acceptance 9)", () => {
+describe("the file phase says why it stopped", () => {
+  it(
+    "the tick budget spent inside the last queued PR: the phase reports budget, not done",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const f = fixture();
+      let spent = false;
+      const a = onArchiver(
+        f,
+        {},
+        {
+          step: (name, info) => {
+            // The budget (300 s in this rig) runs out with the first transcript.
+            if (spent || name !== "manifest_appended" || info.pr !== f.pr) return;
+            spent = true;
+            f.clock.ms += 400_000;
+          },
+        },
+      );
+      try {
+        await a.tick();
+        expect(spent).toBe(true);
+        expect(archiveRow(f.store, f.pr)?.state).toBe("archiving");
+        expect(a.status().files).toMatchObject({
+          outcome: "budget",
+          held_reason: "budget",
+          prs_started: 1,
+          prs_partial: 1,
+        });
+      } finally {
+        a.stop();
+      }
+    },
+  );
+});
+
+describe("linear, and never one long span", () => {
   /** A fake listing: `n` PR dirs plus noise. */
   function entries(n: number): Dirent[] {
     const out: Dirent[] = [];
@@ -486,7 +575,7 @@ describe("linear, and never one long span (acceptance 9)", () => {
   );
 });
 
-describe("fences (acceptance 10)", () => {
+describe("fences", () => {
   const dir = join(import.meta.dirname, "..", "src", "archive");
   const sources = readdirSync(dir)
     .filter((n) => n.endsWith(".ts"))

@@ -27,6 +27,7 @@
 // `placePosted` pairs it with, one to one: cutting a comment marks ITS entry,
 // never a neighbour's, and a comment with none gets a synthesised entry.
 import { commentsEnvelope } from "./artifacts.js";
+import { readJsonValue } from "./publication.js";
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -60,6 +61,7 @@ import {
   bareTag,
   isSecurityFinding,
   isStateFinding,
+  SEVERITIES,
   stripSanctionedTags,
 } from "@quickchatai/pi-quickreview/src/severity.js";
 import {
@@ -104,7 +106,7 @@ interface Item {
   lens?: string;
 }
 
-const SEV_TAIL = /_\s*(P[0-3]|nit)\s*·\s*confidence/i;
+const SEV_TAIL = new RegExp(`_\\s*(${SEVERITIES.join("|")})\\s*·\\s*confidence`, "i");
 /** The trailer's lens: `_P1 · confidence 0.80 · lens pass-x_`. */
 const LENS_TAIL = /·\s*lens\s+([^_\n]+?)\s*_\s*$/m;
 
@@ -225,16 +227,16 @@ export function policeBenchOutput(args: {
 }): { comments: unknown[]; reviewMd: string; record: unknown; report: BenchPostingReport } {
   const { policy } = args;
   const runs = args.patches ? runsByPath(args.patches) : undefined;
-  const rawRows = commentsEnvelope(args.comments);
+  const rawRows = commentsEnvelope(args.comments) ?? [];
   const record =
     typeof args.record === "object" && args.record !== null && !Array.isArray(args.record)
       ? (structuredClone(args.record) as Record<string, unknown>)
       : null;
-  const entries: Array<Record<string, unknown>> = Array.isArray(record?.["findings"])
-    ? (record["findings"] as unknown[]).filter(
-        (e): e is Record<string, unknown> => typeof e === "object" && e !== null,
-      )
-    : [];
+  // The entries `recordPostsPartialChain` read, the legacy `candidates`
+  // spelling included; written back as `findings`, as the renderer shapes them.
+  const entries: Array<Record<string, unknown>> = ((record && recordEntries(record)) ?? []).filter(
+    (e): e is Record<string, unknown> => typeof e === "object" && e !== null,
+  );
   const posted = entries.filter((e) => entryDisposition(e) === "posted");
   const keys = recordPostingKeys(entries);
 
@@ -350,6 +352,7 @@ export function policeBenchOutput(args: {
         line: item.line,
         lens: "unknown",
         severity: item.severity,
+        side: item.side,
         disposition: "withheld",
         word,
         reason: `${withheldReason(word)} The session posted it without a findings-record entry: ${item.title}`,
@@ -418,14 +421,6 @@ export function policeBenchOutput(args: {
   };
 }
 
-function readJsonOr(path: string): unknown {
-  try {
-    return JSON.parse(readFileSync(path, "utf8"));
-  } catch {
-    return undefined;
-  }
-}
-
 /** Does a findings record mark a partial exploit chain posted
  * (secevidence.ts `isPartialChain`, read as reviewrender.ts
  * `partialChainEntry` reads it)? */
@@ -458,7 +453,7 @@ export function benchPolicyToEnforce(
 ): PostingPolicy | null {
   if (policy !== undefined && !isDefaultPosting(policy)) return policy;
   if (quiet) return { ...DEFAULT_POSTING_POLICY };
-  return recordPostsPartialChain(readJsonOr(join(caseDir, CASE_FILES.findings)))
+  return recordPostsPartialChain(readJsonValue(join(caseDir, CASE_FILES.findings)))
     ? { ...DEFAULT_POSTING_POLICY }
     : null;
 }
@@ -467,7 +462,8 @@ export function benchPolicyToEnforce(
  * Apply the policy to one case dir, in place: the session's files move to
  * `POLICED_ORIGINALS`, the policed ones take their names, and the report goes
  * to `posting-policy.json`. Null when the session wrote no comments file, or
- * one that does not parse (nothing to police — the case scores as it stands).
+ * one that does not parse or is in neither accepted envelope (nothing to
+ * police — the case scores as it stands).
  */
 export function enforceBenchPosting(
   caseDir: string,
@@ -478,15 +474,16 @@ export function enforceBenchPosting(
 ): BenchPostingReport | null {
   const cPath = join(caseDir, CASE_FILES.comments);
   if (!existsSync(cPath)) return null;
-  // A comments file that does not parse is left as the session wrote it, so
-  // the case reads as unparseable output — never rewritten as an empty review.
-  const comments = readJsonOr(cPath);
-  if (comments === undefined) return null;
+  // A comments file that does not parse, or parses to neither accepted
+  // envelope, is left as the session wrote it, so the case reads as
+  // unreadable output — never rewritten as an empty review.
+  const comments = readJsonValue(cPath);
+  if (commentsEnvelope(comments) === null) return null;
   const rPath = join(caseDir, CASE_FILES.review);
   const fPath = join(caseDir, CASE_FILES.findings);
   const reviewMd = existsSync(rPath) ? readFileSync(rPath, "utf8") : "";
-  const record = readJsonOr(fPath);
-  const outcome = readJsonOr(join(caseDir, CASE_FILES.outcome)) as
+  const record = readJsonValue(fPath);
+  const outcome = readJsonValue(join(caseDir, CASE_FILES.outcome)) as
     Record<string, unknown> | undefined;
   const out = policeBenchOutput({
     comments,

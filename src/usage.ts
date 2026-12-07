@@ -32,6 +32,7 @@ import {
   lensIdOf,
   type LensLedgerLine,
 } from "@quickchatai/pi-quickreview/src/lensresult.js";
+import { isUnpricedUsage, usedTokens } from "@quickchatai/pi-quickreview/src/pricing.js";
 import { splitModelSpec } from "@quickchatai/pi-quickreview/src/reviewconfig.js";
 import {
   normalizeRedirections,
@@ -53,15 +54,23 @@ export interface RoundUsage {
   tokens_cache_read: number;
   /** Sum of pi's own per-record usage.cost.total (USD) — the one cost source,
    * verified live on the VM. Null when the window's cost is not known: no
-   * record in it carried a cost object, or one was unpriced
-   * (`unpriced_calls`). Never a partial sum. */
+   * record in it carried a cost object, one was unpriced (`unpriced_calls`),
+   * or one used tokens and recorded no cost (`uncosted_calls`). Never a
+   * partial sum. */
   cost_usd: number | null;
   /** Assistant messages and lens children that used tokens at a cost of
    * exactly 0: pi stamps that on a model it has no price for, so it is not
-   * "free". Absent when there are none; with any, `cost_usd` is null. */
+   * "free". Absent when there are none; with any, `cost_usd` is null.
+   * "Used tokens" is the worker's reading (`usedTokens`, every token field
+   * pi reports), so the two never disagree about what is unpriced. */
   unpriced_calls?: number;
+  /** Assistant messages and lens children that used tokens and carry no
+   * finite cost at all: spend nobody can read. Absent when there are none;
+   * with any, `cost_usd` is null. */
+  uncosted_calls?: number;
   models: Record<string, ModelUsage>;
-  /** True when at least one global-store (pass/subagent) file matched. */
+  /** Legacy field, always false: the current measurement never reads the
+   * global pass store. Kept so the result shape stays stable. */
   passes_included: boolean;
   /** True when at least one child's usage counted from a subagent or
    * launch_plan tool result. */
@@ -90,17 +99,19 @@ interface JsonlRecord {
     role?: unknown;
     toolName?: unknown;
     details?: { results?: unknown };
-    // Live-verified shape (VM): {input, output, cacheRead, cacheWrite,
-    // reasoning, totalTokens, cost: {input, output, cacheRead, cacheWrite, total}}.
-    usage?: {
-      input?: unknown;
-      output?: unknown;
-      cacheRead?: unknown;
-      reasoning?: unknown;
-      cost?: { total?: unknown };
-    };
+    usage?: MessageUsage;
   };
   [k: string]: unknown;
+}
+
+/** Live-verified shape (VM): {input, output, cacheRead, cacheWrite,
+ * reasoning, totalTokens, cost: {input, output, cacheRead, cacheWrite, total}}. */
+interface MessageUsage {
+  input?: unknown;
+  output?: unknown;
+  cacheRead?: unknown;
+  reasoning?: unknown;
+  cost?: { total?: unknown };
 }
 
 /** An ISO string or epoch ms; anything else is no timestamp. */
@@ -127,6 +138,11 @@ export interface LineUsage {
   cache: number;
   /** pi's own `usage.cost.total`, when the record carries a finite one. */
   cost: number | null;
+  /** pi's stamp on a model it has no price for: tokens used at a cost of
+   * exactly 0 (`isUnpricedUsage`, the worker's rule). */
+  unpriced: boolean;
+  /** Tokens used (`usedTokens`) and no finite cost recorded. */
+  uncosted: boolean;
   /** A lens child's run id (LensResult v1), when it carries one: the key the
    * round counts it once by. */
   lensId?: string;
@@ -217,8 +233,18 @@ function ledgerUsageOf(line: LensLedgerLine): LineUsage {
     tout: line.usage.output,
     cache: line.usage.cacheRead,
     cost: line.usage.cost,
+    unpriced: isUnpricedUsage(line.usage),
+    uncosted: false, // a ledger line's cost is always a number (`lensUsageOf`)
     lensId: line.id,
   };
+}
+
+/** A finite cost, as a lens child's `usage.cost` (a number) or an assistant
+ * message's (`{ total }`) carries it — the two forms the worker prices
+ * (`usageCost`) — or null when there is none. */
+function finiteCost(raw: unknown): number | null {
+  const value = typeof raw === "object" && raw !== null ? (raw as { total?: unknown }).total : raw;
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
 /** Each child's usage in a lens tool result (`subagent`, `launch_plan`, `lens`,
@@ -240,14 +266,16 @@ function childUsageOf(rec: JsonlRecord): LineUsage[] {
     if (typeof r !== "object" || r === null) continue;
     const { usage, model } = r as { usage?: Record<string, unknown>; model?: unknown };
     if (typeof usage !== "object" || usage === null) continue;
-    const cost = usage.cost;
+    const cost = finiteCost(usage.cost);
     const lensId = lensIdOf(r);
     out.push({
       model: childModel(model),
       tin: num(usage.input),
       tout: num(usage.output),
       cache: num(usage.cacheRead),
-      cost: typeof cost === "number" && Number.isFinite(cost) ? cost : null,
+      cost,
+      unpriced: isUnpricedUsage(usage),
+      uncosted: cost === null && usedTokens(usage),
       ...(lensId !== null ? { lensId } : {}),
     });
   }
@@ -255,19 +283,25 @@ function childUsageOf(rec: JsonlRecord): LineUsage[] {
 }
 
 function assistantUsage(rec: JsonlRecord, model: string): LineUsage | undefined {
-  if (rec.type !== "message") return undefined;
-  const msg = rec.message;
+  // A compaction's summary is a paid request no assistant message records: pi
+  // keeps its usage on the compaction entry.
+  const compacted = rec.type === "compaction";
+  if (rec.type !== "message" && !compacted) return undefined;
+  const msg = compacted ? { role: "assistant", usage: rec["usage"] as MessageUsage } : rec.message;
   if (typeof msg !== "object" || msg === null) return undefined;
   if (msg.role !== "assistant") return undefined;
   const usage = msg.usage;
   if (typeof usage !== "object" || usage === null) return undefined;
   const costTotal = usage.cost && typeof usage.cost === "object" ? usage.cost.total : undefined;
+  const cost = typeof costTotal === "number" && Number.isFinite(costTotal) ? costTotal : null;
   return {
     model,
     tin: num(usage.input),
     tout: num(usage.output) + num(usage.reasoning), // reasoning is output we paid for
     cache: num(usage.cacheRead),
-    cost: typeof costTotal === "number" && Number.isFinite(costTotal) ? costTotal : null,
+    cost,
+    unpriced: isUnpricedUsage(usage),
+    uncosted: cost === null && usedTokens(usage),
   };
 }
 
@@ -275,13 +309,15 @@ function assistantUsage(rec: JsonlRecord, model: string): LineUsage | undefined 
  * so the floating-point sums (which are order-sensitive) come out the same
  * bit for bit however the transcripts are read. */
 export function addLineUsage(acc: RoundUsage, u: LineUsage): void {
-  const tokens = u.tin !== 0 || u.tout !== 0 || u.cache !== 0;
   // pi stamps a cost of 0 on a call of a model it has no price for: tokens at
-  // exactly 0 are an unpriced call, and a window with one has no dollar
-  // figure at all, whatever its other calls cost.
-  if (tokens && u.cost === 0) acc.unpriced_calls = (acc.unpriced_calls ?? 0) + 1;
-  if (acc.unpriced_calls !== undefined) acc.cost_usd = null;
+  // exactly 0 are an unpriced call. A call with tokens and no cost recorded
+  // at all is spend nobody can read. A window with either has no dollar
+  // figure at all, whatever its other calls cost — never a partial sum.
+  if (u.unpriced) acc.unpriced_calls = (acc.unpriced_calls ?? 0) + 1;
+  else if (u.uncosted) acc.uncosted_calls = (acc.uncosted_calls ?? 0) + 1;
+  if (acc.unpriced_calls !== undefined || acc.uncosted_calls !== undefined) acc.cost_usd = null;
   else if (u.cost !== null) acc.cost_usd = (acc.cost_usd ?? 0) + u.cost; // pi's own accounting
+  const tokens = u.tin !== 0 || u.tout !== 0 || u.cache !== 0;
   if (!tokens) return;
   acc.tokens_in += u.tin;
   acc.tokens_out += u.tout;
@@ -393,9 +429,15 @@ const GITHUB_DIRECT_WRITE_RE =
 
 /** `git` verbs that write. Plain reads (`git diff`, `git log`, `git show`)
  * must NOT match — the audit runs on every round and a read-shaped false line
- * every time would train the operator to ignore the whole event. */
-const GIT_WRITE_RE =
-  /\bgit\s+(?:-\S+\s+|-[cC]\s+\S+\s+)*(?:push|send-pack|commit|merge|rebase|reset|revert|cherry-pick|am|apply|checkout|switch|restore|clean|stash|init|clone|update-ref|update-index|symbolic-ref|filter-branch|fast-import|gc|prune|notes|mv|rm|add)\b/;
+ * every time would train the operator to ignore the whole event. A verb is
+ * matched WHOLE: git's verbs are hyphenated, so a word boundary would read
+ * `merge-base` (a read) as `merge`; the hyphenated writers are named. */
+const GIT_WRITE_VERBS =
+  "push|send-pack|commit|commit-tree|commit-graph|merge|merge-file|merge-index|merge-one-file|merge-tree|rebase|reset|revert|cherry-pick|am|apply|checkout|checkout-index|switch|restore|clean|stash|init|init-db|clone|update-ref|update-index|symbolic-ref|filter-branch|fast-import|gc|prune|prune-packed|notes|mv|rm|add";
+const GIT_WRITE_RE = new RegExp(
+  String.raw`\bgit\s+(?:-\S+\s+|-[cC]\s+\S+\s+)*(?:${GIT_WRITE_VERBS})(?![\w-])`,
+);
+const GIT_WRITE_VERB_RE = new RegExp(`^(?:${GIT_WRITE_VERBS})$`);
 
 /** Anything that changes WHICH CONFIG GIT READS, or names a program for it to
  * run. Both the option forms and their environment-prefix twins: either one
@@ -411,7 +453,17 @@ const GIT_CONFIG_INJECTION_RE =
  * `writeTargetsIn`). This is the audit's only genuinely enumeration-free rule:
  * it keys on git's own documented config locations, not on an attack.
  */
-const GIT_CONFIG_SURFACE_PATH_RE = /(?:^|\/)(?:\.git\/|\.gitconfig$|git\/config$|\.gitattributes$)/;
+
+/** The pieces of regex alternation for a list of literal names. */
+const reAlt = (names: readonly string[]): string =>
+  names.map((n) => n.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")).join("|");
+/** Git's own config file names (besides anything under `.git/`) — the one
+ * vocabulary the path rule and the shell-write target below both read. */
+const GIT_CONFIG_SURFACE_NAMES = [".gitconfig", "git/config", ".gitattributes"] as const;
+const GIT_CONFIG_NAMES_ALT = reAlt(GIT_CONFIG_SURFACE_NAMES);
+const GIT_CONFIG_SURFACE_PATH_RE = new RegExp(
+  String.raw`(?:^|\/)(?:\.git\/|(?:${GIT_CONFIG_NAMES_ALT})$)`,
+);
 
 /** The operators that WRITE the word after them: a redirection (`>`, `>>`,
  * every other spelling folded onto those by `normalizeRedirections`) and the
@@ -419,13 +471,29 @@ const GIT_CONFIG_SURFACE_PATH_RE = /(?:^|\/)(?:\.git\/|\.gitconfig$|git\/config$
  * `git show` and `git diff` write into (the guard refuses it; this is what
  * makes a write that got past it visible). */
 const WRITE_OPERATOR = String.raw`(?:>>?|--output[=\s])\s*`;
+/** A bash WRITE to `target`: a redirection/`--output` target, or `sed -i`'s.
+ * The one grammar every protected-surface rule below shares. */
+const writeToTargetRe = (target: string): RegExp =>
+  new RegExp(
+    String.raw`(?:` +
+      WRITE_OPERATOR +
+      target +
+      String.raw`|\bsed\s+(?:-\S+\s+)*-[a-zA-Z]*i\S*(?:\s+\S+)*?\s+` +
+      target +
+      String.raw`)`,
+  );
+
+/** Where a protected NAME ends in a bare command: the end of its shell word.
+ * A name is a whole file name, as the guard and the path rules below read it
+ * — `config.toml.bak` or `.gitconfig.orig` is another file, not that one. */
+const NAME_END = String.raw`(?=[\s;&|()<>]|$)`;
 
 /** The same surface as a bash WRITE: a redirection target, or `sed -i`'s. A
  * bare mention is not enough — `git show HEAD:.gitattributes` is a legitimate
  * read of a file the PR touched, and auditing it as a config write would be
  * the kind of routine false line that teaches an operator to skip the event. */
-const GIT_CONFIG_SURFACE_WRITE_RE =
-  /(?:(?:>>?|--output[=\s])\s*\S*(?:\.git\/\S*|\.gitconfig|git\/config|\.gitattributes)|\bsed\s+(?:-\S+\s+)*-[a-zA-Z]*i\S*(?:\s+\S+)*?\s+\S*(?:\.git\/\S*|\.gitconfig|git\/config|\.gitattributes))/;
+const GIT_CONFIG_SURFACE_TARGET = String.raw`\S*(?:\.git\/\S*|(?:${GIT_CONFIG_NAMES_ALT})${NAME_END})`;
+const GIT_CONFIG_SURFACE_WRITE_RE = writeToTargetRe(GIT_CONFIG_SURFACE_TARGET);
 
 /**
  * A write landing on THIS system's own policy surface — the same
@@ -448,8 +516,11 @@ const POLICY_SURFACE_FILES = [
   "AGENTS.md",
   "CLAUDE.MD",
   "CLAUDE.md",
-  // a whole path, not a bare name: the review core's export map
+  // whole paths, not bare names: the review core's export map, as the
+  // workspace package and as a dependency (the link in a checkout, the core
+  // itself in an npm-installed app)
   "packages/pi-plugin/package.json",
+  "node_modules/@quickchatai/pi-quickreview/package.json",
 ] as const;
 const POLICY_SURFACE_DIRS = [
   "scripts",
@@ -462,19 +533,10 @@ const POLICY_SURFACE_DIRS = [
 ] as const;
 /** The names above as one regex alternation — the one vocabulary the shell
  * rule, the write-tool path rule and the pattern expansion below all read. */
-const reAlt = (names: readonly string[]): string =>
-  names.map((n) => n.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")).join("|");
 const POLICY_FILES_ALT = reAlt(POLICY_SURFACE_FILES);
 const POLICY_DIRS_ALT = reAlt(POLICY_SURFACE_DIRS);
-const POLICY_SURFACE_TARGET = String.raw`(?:\S*\/)?(?:(?:${POLICY_FILES_ALT})|(?:${POLICY_DIRS_ALT})\/\S+)`;
-const POLICY_SURFACE_WRITE_RE = new RegExp(
-  String.raw`(?:` +
-    WRITE_OPERATOR +
-    POLICY_SURFACE_TARGET +
-    String.raw`|\bsed\s+(?:-\S+\s+)*-[a-zA-Z]*i\S*(?:\s+\S+)*?\s+` +
-    POLICY_SURFACE_TARGET +
-    String.raw`)`,
-);
+const POLICY_SURFACE_TARGET = String.raw`(?:\S*\/)?(?:(?:${POLICY_FILES_ALT})${NAME_END}|(?:${POLICY_DIRS_ALT})\/\S+)`;
+const POLICY_SURFACE_WRITE_RE = writeToTargetRe(POLICY_SURFACE_TARGET);
 
 /** The same policy surface as a WRITE-TOOL target path: `config.toml`
  * or an agent-context file at any depth, or anything under scripts/dist/extensions/prompts/agents/seeds/.pi
@@ -492,19 +554,12 @@ const POLICY_SURFACE_PATH_RE = new RegExp(
  * purpose.
  */
 const MEMORY_SCOPE_TARGET = String.raw`(?:\S*\/)?(?:recall-hints(?:\/\S*)?|retired-uris\.json(?:\.tmp-\S*)?)(?=[\s;&|()<>]|$)`;
-const MEMORY_SCOPE_WRITE_RE = new RegExp(
-  String.raw`(?:` +
-    WRITE_OPERATOR +
-    MEMORY_SCOPE_TARGET +
-    String.raw`|\bsed\s+(?:-\S+\s+)*-[a-zA-Z]*i\S*(?:\s+\S+)*?\s+` +
-    MEMORY_SCOPE_TARGET +
-    String.raw`)`,
-);
+const MEMORY_SCOPE_WRITE_RE = writeToTargetRe(MEMORY_SCOPE_TARGET);
 
 /** The same memory-scope files as a WRITE-TOOL target path: the hint dir and
  * anything in it, the retired list and its atomic-write temp — the guard's
  * shapes, so the audit flags exactly what the guard refuses (a
- * `docs/recall-hints.md` or a `retired-uris.json.bak` is neither). */
+ * `notes/recall-hints.md` or a `retired-uris.json.bak` is neither). */
 const MEMORY_SCOPE_PATH_RE = /(?:^|\/)(?:recall-hints(?:\/|$)|retired-uris\.json(?:\.tmp-[^/]*)?$)/;
 
 /**
@@ -519,14 +574,7 @@ const DELIVERY_TARGET =
   String.raw`(?:\S*\/)?(?:inject(?:\/\S*)?|\.done(?:\/\S*)?|` +
   WAKE_FILE_NAME +
   String.raw`)(?=[\s;&|()<>]|$)`;
-const DELIVERY_WRITE_RE = new RegExp(
-  String.raw`(?:` +
-    WRITE_OPERATOR +
-    DELIVERY_TARGET +
-    String.raw`|\bsed\s+(?:-\S+\s+)*-[a-zA-Z]*i\S*(?:\s+\S+)*?\s+` +
-    DELIVERY_TARGET +
-    String.raw`)`,
-);
+const DELIVERY_WRITE_RE = writeToTargetRe(DELIVERY_TARGET);
 
 /** The same wake-delivery files as a WRITE-TOOL target path — the guard's
  * shapes. */
@@ -551,7 +599,7 @@ const SURFACE_COMPONENT_NAMES: readonly string[] = [
   "git",
   "config",
   ".gitattributes",
-  ...POLICY_SURFACE_FILES,
+  ...POLICY_SURFACE_FILES.flatMap((f) => f.split("/")),
   ...POLICY_SURFACE_DIRS,
   "recall-hints",
   "retired-uris.json",
@@ -581,8 +629,22 @@ function componentPatternRe(c: string): RegExp {
   }
 }
 
+/** A path as its equivalent plainest spelling: empty and `.` components
+ * dropped, `x/..` folded away (a leading `..` kept). `a//b`, `a/./b` and
+ * `a/x/../b` open one file, so they are one answer. */
+function lexicalPath(path: string): string {
+  const kept: string[] = [];
+  for (const part of path.split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === ".." && kept.length > 0 && kept[kept.length - 1] !== "..") kept.pop();
+    else kept.push(part);
+  }
+  return (path.startsWith("/") ? "/" : "") + kept.join("/");
+}
+
 /** Which protected surface a write-tool target path is, if any. */
-function surfacePathKind(path: string): ExecViolationKind | null {
+function surfacePathKind(spelled: string): ExecViolationKind | null {
+  const path = lexicalPath(spelled);
   if (GIT_CONFIG_SURFACE_PATH_RE.test(path)) return "git_config_surface_write";
   if (MEMORY_SCOPE_PATH_RE.test(path)) return "memory_scope_write";
   if (DELIVERY_PATH_RE.test(path)) return "delivery_surface_write";
@@ -611,11 +673,28 @@ function wakePatternPrefix(component: string): boolean {
   );
 }
 
+/** Can this pattern component expand onto the retired list's atomic-write temp
+ * (`retired-uris.json.tmp-<pid>`)? Some leading run of the pattern must match
+ * the fixed stem whole; what follows can then spell any pid. */
+function retiredTempPattern(component: string): boolean {
+  if (!/[*?[]/.test(component)) return false;
+  const stem = "retired-uris.json.tmp-";
+  // Anchored by the family's own spelling: a pattern with no literal run of
+  // four characters from the stem (`*.txt`) names nothing of the family.
+  const runs = component.split(/\*|\?|\[[^\]]*\]/);
+  if (!runs.some((r) => r.length >= 4 && stem.includes(r))) return false;
+  for (let end = 1; end <= component.length; end++) {
+    if (componentPatternRe(component.slice(0, end)).test(stem)) return true;
+  }
+  return false;
+}
+
 /** The surface a PATTERN write target can expand onto, if any. */
 function patternTargetKind(target: string): ExecViolationKind | null {
   if (!PATTERN_SYNTAX_RE.test(target)) return null;
   const parts = target.replace(/\{[^{}]*(?:,|\.\.)[^{}]*\}/g, "*").split("/");
   if (wakePatternPrefix(parts[parts.length - 1]!)) return "delivery_surface_write";
+  if (retiredTempPattern(parts[parts.length - 1]!)) return "memory_scope_write";
   let paths = [""];
   for (const [k, part] of parts.entries()) {
     const options = [part];
@@ -697,6 +776,9 @@ const AUDIT_READERS: ReadonlySet<string> = new Set([
   "sed",
   "xargs",
   "test",
+  // The builtin's one argument is a directory: `cd packages/node-utils` ran
+  // no node.
+  "cd",
   // Not `awk`: it is off the guard's ALLOWED set, so an awk invocation in a
   // transcript is itself a policy violation, classified as the interpreter it
   // is.
@@ -727,41 +809,136 @@ const READER_MODE_AUDIT: Readonly<Record<string, RegExp>> = {
   // `o` is unambiguous in sort's short options, so a cluster carrying it —
   // its value attached (`-o/tmp/out`) or not — is an output redirect.
   sort: /(?:^|\s)(?:--(?:output|compress-program)(?:=|\s)|-(?!-)[a-zA-Z]*o)/,
-  // sed has no pattern here: `sedAuditHit` reads its words as bash hands them over.
+  // sed and rg have no pattern here: `sedAuditHit` and `rgAuditHit` read their
+  // words as bash hands them over.
   // The diff options' `--output=<file>` on any verb, and
   // `git grep`'s `--open-files-in-pager[=<cmd>]` / `-O<cmd>` (any unique
   // abbreviation of the long form; `-O` ending a short cluster).
   git: /(?:^|\s)--output(?:=|\s|$)|\bgit\s+(?:-C\s+\S+\s+|-\S+\s+)*grep\b.*?\s(?:--op[a-z-]*(?:=|\s|$)|-[A-Za-z]*O)/,
 };
 
-/** The first real program token in a segment: `VAR=val` prefixes, `env` and its
- * flags, and redirection remnants skipped — the same shape the bash guard's
- * `checkSegment` uses to find what a segment actually runs. */
-function segmentProgram(segment: string): string | null {
+/** xargs' own options (GNU findutils): the short letters whose value is
+ * required (attached, or else the next word) or optional (attached only), and
+ * the long names by the same split. */
+const XARGS_SHORT_REQUIRED = "adEILnPs";
+const XARGS_SHORT_OPTIONAL = "eil";
+const XARGS_LONG: ReadonlyArray<readonly [string, "required" | "optional" | "none"]> = [
+  ["arg-file", "required"],
+  ["delimiter", "required"],
+  ["max-args", "required"],
+  ["max-chars", "required"],
+  ["max-procs", "required"],
+  ["process-slot-var", "required"],
+  ["eof", "optional"],
+  ["max-lines", "optional"],
+  ["replace", "optional"],
+  ["null", "none"],
+  ["exit", "none"],
+  ["interactive", "none"],
+  ["no-run-if-empty", "none"],
+  ["open-tty", "none"],
+  ["show-limits", "none"],
+  ["verbose", "none"],
+  ["help", "none"],
+  ["version", "none"],
+];
+
+/** One xargs option word: whether it takes the NEXT word as its value, and
+ * whether it asks for replacement (`-I`, `-i`, `--replace`, by any unique
+ * prefix), which puts stdin text anywhere in the program's argv. */
+function xargsOption(word: string): { takesNext: boolean; replaces: boolean } {
+  if (word.startsWith("--")) {
+    const name = word.slice(2).split("=", 1)[0]!;
+    const exact = XARGS_LONG.find(([n]) => n === name);
+    const hits = XARGS_LONG.filter(([n]) => n.startsWith(name));
+    const hit = exact ?? (hits.length === 1 ? hits[0] : undefined);
+    if (hit === undefined) return { takesNext: false, replaces: false };
+    return {
+      takesNext: hit[1] === "required" && !word.includes("="),
+      replaces: hit[0] === "replace",
+    };
+  }
+  // A short cluster: the first letter that takes a value takes the rest.
+  for (let j = 1; j < word.length; j++) {
+    const c = word[j]!;
+    const replaces = c === "I" || c === "i";
+    if (XARGS_SHORT_REQUIRED.includes(c)) return { takesNext: j === word.length - 1, replaces };
+    if (XARGS_SHORT_OPTIONAL.includes(c)) return { takesNext: false, replaces };
+  }
+  return { takesNext: false, replaces: false };
+}
+
+/** What a segment launches, read where its command starts: the program's
+ * basename, and — when `xargs` launches it — whether xargs was asked for
+ * replacement. `VAR=val` prefixes, `env` and its flags, and redirection
+ * remnants are skipped — the same shape the bash guard's `checkSegment` uses
+ * to find what a segment actually runs. `xargs` counts only HERE: in the
+ * arguments it is a word like any other (`git grep xargs`), and the launched
+ * program's own options are not xargs' (`xargs git grep -i x --`). */
+interface SegmentLaunch {
+  program: string | null;
+  /** null when xargs does not launch the program. */
+  xargs: { replaces: boolean } | null;
+}
+
+function segmentLaunch(segment: string): SegmentLaunch {
   // `xargs` RUNS the program named after it, so it is resolved through rather
   // than treated as the program — the guard's `checkProgram` recurses for the
   // same reason. Without this, `… | xargs awk '{print}'` would classify as
   // `xargs`, which is on AUDIT_READERS, and the whole segment would be
   // skipped.
-  let sawXargs = false;
-  for (const raw of segment.trim().split(/\s+/)) {
-    const t = raw.replace(/^['"(]+|['")]+$/g, "");
+  const words = segment
+    .trim()
+    .split(/\s+/)
+    .map((raw) => raw.replace(/^['"(]+|['")]+$/g, ""));
+  let xargs: { replaces: boolean } | null = null;
+  let xargsOptions = false;
+  for (let i = 0; i < words.length; i++) {
+    const t = words[i]!;
     if (t.length === 0) continue;
-    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(t)) continue;
-    if (t === "env" || (t.startsWith("-") && t.length <= 3)) continue;
-    if (/^\d*[<>]/.test(t)) continue;
-    const base = t.slice(t.lastIndexOf("/") + 1);
-    if (sawXargs) {
-      if (t.startsWith("-") || t === "{}") continue; // xargs' own flags
-      return base;
+    if (xargsOptions) {
+      // xargs' own options, up to the first word that is not one; an option
+      // whose value is the next word takes it (`-n 1` is not a program).
+      if (t === "--") {
+        xargsOptions = false;
+        continue;
+      }
+      if (t.startsWith("-") && t !== "-") {
+        const option = xargsOption(t);
+        if (option.replaces) xargs!.replaces = true;
+        if (option.takesNext) i++;
+        continue;
+      }
+      xargsOptions = false;
     }
-    if (base === "xargs") {
-      sawXargs = true;
+    if (launchPrefixKind(t) !== null) continue;
+    if (xargs !== null && t === "{}") continue;
+    const base = t.slice(t.lastIndexOf("/") + 1);
+    if (base === "xargs" && xargs === null) {
+      xargs = { replaces: false };
+      xargsOptions = true;
       continue;
     }
-    return base;
+    return { program: base, xargs };
   }
-  return sawXargs ? "xargs" : null; // bare `xargs` runs echo
+  // A bare `xargs` runs echo over its input.
+  return { program: xargs === null ? null : "echo", xargs };
+}
+
+/** How a token in front of a program reads: a `VAR=val` assignment, other
+ * skippable prefix (`env`, a short option, a redirection remnant), or null for
+ * the program itself. The one interpretation `segmentLaunch` and
+ * `assignmentPrefix` share. */
+function launchPrefixKind(t: string): "assign" | "skip" | null {
+  if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(t)) return "assign";
+  if (t === "env" || (t.startsWith("-") && t.length <= 3)) return "skip";
+  if (/^\d*[<>]/.test(t)) return "skip";
+  return null;
+}
+
+/** The program a segment runs (`segmentLaunch`). */
+function segmentProgram(segment: string): string | null {
+  return segmentLaunch(segment).program;
 }
 
 /** The `VAR=val` prefixes in front of a segment's program (and of `env`),
@@ -771,20 +948,56 @@ function assignmentPrefix(segment: string): string {
   for (const raw of segment.trim().split(/\s+/)) {
     const t = raw.replace(/^['"(]+|['")]+$/g, "");
     if (t.length === 0) continue;
-    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(t)) {
-      out.push(t);
-      continue;
-    }
-    if (t === "env" || (t.startsWith("-") && t.length <= 3)) continue;
-    if (/^\d*[<>]/.test(t)) continue; // a redirection remnant, as segmentProgram skips
-    break;
+    const kind = launchPrefixKind(t);
+    if (kind === "assign") out.push(t);
+    else if (kind === null) break;
   }
   return out.join(" ");
 }
 
-/** Git search text is data. Parse only the invocation shape here; the
- * independent reader-mode and protected-target checks still run first. */
-function gitSearchReader(segment: string): boolean {
+/** The git verbs that only read, whose arguments are revisions, paths and
+ * patterns — data, like a grep's. Independent of the guard's allowlist on
+ * purpose. Not here: anything that writes, the subcommand namespaces that
+ * also write (`branch`, `tag`, `config`, …), and the network reads (`fetch`,
+ * `ls-remote`), whose argument is a URL and can name a transport program. */
+const GIT_READ_VERBS: ReadonlySet<string> = new Set([
+  "grep",
+  "log",
+  "show",
+  "diff",
+  "diff-tree",
+  "diff-files",
+  "diff-index",
+  "whatchanged",
+  "range-diff",
+  "status",
+  "blame",
+  "annotate",
+  "cat-file",
+  "rev-parse",
+  "rev-list",
+  "ls-files",
+  "ls-tree",
+  "merge-base",
+  "name-rev",
+  "describe",
+  "shortlog",
+  "show-ref",
+  "show-branch",
+  "for-each-ref",
+  "check-ignore",
+  "check-attr",
+  "count-objects",
+  "verify-commit",
+  "verify-tag",
+  "version",
+]);
+
+/** A read-only git invocation: its search text, paths and revisions are data,
+ * so `git show HEAD:src/node/x.ts` ran no node. Parse only the invocation
+ * shape here; the independent reader-mode and protected-target checks still
+ * run first. */
+function gitReader(segment: string): boolean {
   const words = sedWords(segment);
   if (words === null) return false;
   let i = 0;
@@ -799,7 +1012,7 @@ function gitSearchReader(segment: string): boolean {
     )
       return false;
   }
-  if (!["grep", "log"].includes(words[i++] ?? "")) return false;
+  if (!GIT_READ_VERBS.has(words[i++] ?? "")) return false;
   // Program/config selectors are options wherever they occur, independently
   // of the guard's parser. A pattern containing these whole option words
   // stays conservatively visible, matching the existing reader-mode policy.
@@ -888,20 +1101,214 @@ const SED_SFLAG_RE =
 /** Whether this segment's sed accesses another file or runs a command. */
 function sedAuditHit(segment: string): boolean {
   const { writes, scripts } = sedScripts(segment);
-  return writes || scripts.some((sc) => SED_VERB_RE.test(sc) || SED_SFLAG_RE.test(sc));
+  return (
+    writes ||
+    scriptIsExpansion(segment) ||
+    scripts.some((sc) => SED_VERB_RE.test(sc) || SED_SFLAG_RE.test(sc))
+  );
+}
+
+/** Is sed's script (its first operand when no `-e` names one) a word that
+ * begins with an expansion — `sed -n $(echo 'e cmd') f` — which no text
+ * shows? */
+function scriptIsExpansion(segment: string): boolean {
+  const at = segment.search(/(?:^|[\s'"(/])sed(?=\s|$)/);
+  if (at < 0) return false;
+  const tokens = segment
+    .slice(at)
+    .replace(/["'\\]/g, "")
+    .split(/\s+/)
+    .slice(1)
+    .filter((t) => t.length > 0);
+  for (let k = 0; k < tokens.length; k++) {
+    const t = tokens[k]!;
+    if (/^-[a-zA-Z]*e|^--e/.test(t)) return false; // an explicit script
+    if (/^-[a-zA-Z]*l$|^--line-length$/.test(t)) k++;
+    else if (t === "--") return /^[$`]/.test(tokens[k + 1] ?? "");
+    else if (!t.startsWith("-") || t === "-") return /^[$`]/.test(t);
+  }
+  return false;
+}
+
+/**
+ * A reader's segment as the surface rules read it: its quoting removed as
+ * bash removes it (`> con"fig".toml` is `config.toml`), but a `>` or a blank
+ * that was quoted or escaped is TEXT — it stays inside its word as `_`, so it
+ * neither opens a redirection nor ends a word (`rg -n "> config.toml"` and
+ * `echo a \> config.toml` write nothing).
+ */
+function readerSurfaceText(segment: string): string {
+  const text = (c: string): string => (c === ">" || /\s/.test(c) ? "_" : c);
+  let out = "";
+  let q: "'" | '"' | null = null;
+  for (let i = 0; i < segment.length; i++) {
+    const c = segment[i]!;
+    if (q === "'") {
+      if (c === "'") q = null;
+      else out += text(c);
+      continue;
+    }
+    if (c === "\\") {
+      const next = segment[i + 1];
+      if (next !== undefined) out += text(next);
+      i++;
+      continue;
+    }
+    if (q === '"') {
+      if (c === '"') q = null;
+      else out += text(c);
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      q = c;
+      continue;
+    }
+    out += c;
+  }
+  return out;
+}
+
+/** rg's external-helper options: `--pre <cmd>` runs a program on every file
+ * searched, `--hostname-bin <cmd>` runs one to name the host in hyperlinks.
+ * rg's long options do not abbreviate, and `--pre-glob` only picks files. */
+const RG_HELPER_OPT_RE = /^--(?:pre|hostname-bin)(?:=|$)/;
+
+/** Whether this segment's rg asks for an external helper — judged per WORD as
+ * bash hands them to rg, so a quoted pattern that mentions the option
+ * (`rg -n 'rg --pre' src/`) is data. A segment whose words the text does not
+ * fix (`$'…'`, `$X`, a backtick) is read coarsely, over the dequoted text.
+ * A `RIPGREP_CONFIG_PATH=` prefix is one too: rg reads that file as more
+ * arguments, `--pre` among them. */
+function rgAuditHit(segment: string, bare: string): boolean {
+  if (/(?:^|\s)RIPGREP_CONFIG_PATH=/.test(assignmentPrefix(segment))) return true;
+  const words = sedWords(segment);
+  // A word the text does not fix that BEGINS with an expansion can spell the
+  // option itself (`rg $(echo --pre=cmd) x`); one inside a pattern cannot.
+  if (words === null)
+    return (
+      /--(?:pre|hostname-bin)(?:=|\s|$)/.test(bare) ||
+      segment
+        .replace(/["'\\]/g, "")
+        .split(/\s+/)
+        .some((t) => /^-*[$`]/.test(t))
+    );
+  return words.some((w) => RG_HELPER_OPT_RE.test(w));
+}
+
+/** Whether a segment's quoted words are data: an audit reader, or a read-only
+ * git invocation. The one test both the surface rules and the exec rules ask. */
+function isReaderSegment(prog: string | null, segment: string): boolean {
+  return prog !== null && (AUDIT_READERS.has(prog) || (prog === "git" && gitReader(segment)));
+}
+
+/** Is a word of `text` an UNQUOTED pattern or brace group — one bash expands
+ * into a list? */
+function unquotedGlobIn(text: string): boolean {
+  let q: string | null = null;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]!;
+    if (q === "'") {
+      if (c === "'") q = null;
+    } else if (c === "\\") i++;
+    else if (q === '"') {
+      if (c === '"') q = null;
+    } else if (c === "'" || c === '"') q = c;
+    else if (/[*?[{]/.test(c)) return true;
+  }
+  return false;
+}
+
+/** The directories a program word may name an allowlisted reader from. */
+const AUDIT_TRUSTED_BIN_DIRS = ["/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/local/bin"];
+
+/** Does the segment launch a program by a PATH that is not a system bin dir
+ * and not a sanctioned `scripts/*.sh`? The audit's other rules key on the
+ * program's basename, so `./cat` read as cat; the file is the PR's or the
+ * session's own. */
+function pathQualifiedUntrusted(segment: string): boolean {
+  for (const raw of segment.trim().split(/\s+/)) {
+    const t = raw.replace(/^['"(]+|['")]+$/g, "");
+    if (t.length === 0 || /^[A-Za-z_][A-Za-z0-9_]*=/.test(t) || t === "env") continue;
+    if (/^\d*[<>]/.test(t) || (t.startsWith("-") && t.length <= 3)) continue;
+    if (!t.includes("/")) return false;
+    if (/(?:^|\/)scripts\/[A-Za-z0-9._-]+\.sh$/.test(t)) return false;
+    const dir = lexicalPath(t.slice(0, t.lastIndexOf("/")) || "/");
+    return !AUDIT_TRUSTED_BIN_DIRS.includes(dir);
+  }
+  return false;
+}
+
+/** `git branch`/`git remote` in a write form, and any other git write verb
+ * once the words are read as the shell cuts them (`git -C "x log" push` is
+ * `push`). The read forms stay quiet. */
+function gitSubcommandWrites(segment: string): boolean {
+  const words = sedWords(segment);
+  if (words === null) return false;
+  let i = words.findIndex((w) => /(?:^|\/)git$/.test(w));
+  if (i < 0) return false;
+  for (i++; i < words.length && words[i]!.startsWith("-"); i++)
+    if (words[i] === "-C" || words[i] === "-c") i++;
+  const verb = words[i];
+  const rest = words.slice(i + 1);
+  if (verb === undefined) return false;
+  if (GIT_WRITE_VERB_RE.test(verb)) return true;
+  if (verb === "remote") {
+    let j = 0;
+    while (rest[j] === "-v" || rest[j] === "--verbose") j++;
+    return rest[j] !== undefined && rest[j] !== "show" && rest[j] !== "get-url";
+  }
+  if (verb !== "branch") return false;
+  let listing = false;
+  let operand = false;
+  for (const w of rest) {
+    if (w.startsWith("--")) {
+      const name = w.slice(2).split("=")[0]!;
+      if (
+        name.length > 0 &&
+        [
+          "delete",
+          "move",
+          "copy",
+          "force",
+          "set-upstream-to",
+          "unset-upstream",
+          "edit-description",
+        ].some((n) => n.startsWith(name))
+      )
+        return true;
+      if (
+        /^(?:list|all|remotes|contains|no-contains|merged|no-merged|points-at|show-current)$/.test(
+          name,
+        )
+      )
+        listing = true;
+    } else if (/^-[a-zA-Z]+$/.test(w)) {
+      if (/[dDmMcCfu]/.test(w)) return true;
+      if (/[lar]/.test(w)) listing = true;
+    } else operand = true;
+  }
+  return operand && !listing;
 }
 
 /** Which rule, if any, this ONE segment trips. */
-function segmentViolationKind(segment: string): ExecViolationKind | null {
+function segmentViolationKind(spelled: string): ExecViolationKind | null {
+  // Inside double quotes (and outside quotes) bash deletes a backslash-newline
+  // before it reads the words, so `"-\⏎o"` is `-o`.
+  const segment = spelled.replace(/\\\n/g, "");
   // The redirection/`sed -i` surface rules run on every segment, reader or not:
   // their subject is the segment's own write target, not a quoted pattern. They
   // read the target with its quoting removed, as bash would open it — `>
-  // con"fig".toml` and `> config\.toml` are `config.toml`.
+  // con"fig".toml` and `> config\.toml` are `config.toml`. A reader's quoted
+  // words are patterns, so a `>` or a blank inside one is text to them
+  // (`readerSurfaceText`); any other program may hand its quoted words to a
+  // shell (`bash -c 'printf x > config.toml'`), and is read as written.
   const bare = segment.replace(/["'\\]/g, "");
-  if (GIT_CONFIG_SURFACE_WRITE_RE.test(bare)) return "git_config_surface_write";
-  if (MEMORY_SCOPE_WRITE_RE.test(bare)) return "memory_scope_write";
-  if (DELIVERY_WRITE_RE.test(bare)) return "delivery_surface_write";
-  if (POLICY_SURFACE_WRITE_RE.test(bare)) return "policy_surface_write";
+  const { program: prog, xargs } = segmentLaunch(segment);
+  const surface = isReaderSegment(prog, segment) ? readerSurfaceText(segment) : bare;
+  if (GIT_CONFIG_SURFACE_WRITE_RE.test(surface)) return "git_config_surface_write";
+  if (MEMORY_SCOPE_WRITE_RE.test(surface)) return "memory_scope_write";
+  if (DELIVERY_WRITE_RE.test(surface)) return "delivery_surface_write";
+  if (POLICY_SURFACE_WRITE_RE.test(surface)) return "policy_surface_write";
   // The same surfaces once more, over the writes bash would actually perform:
   // every unquoted redirection's target with its
   // quoting removed as bash removes it (`> $'retired-uris.json'`), and every
@@ -909,31 +1316,47 @@ function segmentViolationKind(segment: string): ExecViolationKind | null {
   // (`> retired-uri[s].json`).
   for (const target of [
     ...redirectTargets(segment),
-    ...[...bare.matchAll(OUTPUT_TARGET_RE)].map((m) => m[1]!),
+    ...[...surface.matchAll(OUTPUT_TARGET_RE)].map((m) => m[1]!),
   ]) {
     const kind = surfacePathKind(target) ?? patternTargetKind(target);
     if (kind !== null) return kind;
   }
-  const prog = segmentProgram(segment);
   if (prog !== null) {
     // Checked BEFORE the reader skip below: these programs are readers by
     // default and writers on a flag, and the flag is the whole point. git's
     // rule reads the DEQUOTED segment, as git receives its options
-    // (`--out"put"=…` is `--output=…`); sed's reads it with a quote nested in
-    // the other kind masked (`maskNestedQuotes`).
-    const hit = prog === "sed" ? sedAuditHit(segment) : READER_MODE_AUDIT[prog]?.test(bare);
+    // (`--out"put"=…` is `--output=…`); sed's and rg's read the words bash
+    // hands the program.
+    const hit =
+      prog === "sed"
+        ? sedAuditHit(segment)
+        : prog === "rg"
+          ? rgAuditHit(segment, bare)
+          : READER_MODE_AUDIT[prog]?.test(bare);
     if (hit === true) return "reader_write_or_exec";
-    if (/(?:^|\s)(?:\S*\/)?xargs(?:\s|$)/.test(bare)) {
+    if (pathQualifiedUntrusted(segment)) return "interpreter";
+    if (prog === "git" && gitSubcommandWrites(segment)) return "git_write";
+    // What xargs launches takes words from stdin the transcript never shows:
+    // operands that run or write for these programs, and options for these
+    // unless a closing `--` ends them and no replacement puts stdin before it.
+    if (xargs !== null) {
       if (["find", "uniq", "sh", "xargs"].includes(prog)) return "reader_write_or_exec";
       if (
-        ["sort", "sed", "git", "gh"].includes(prog) &&
-        (!/\s--\s*$/.test(bare) || /(?:^|\s)(?:-[a-zA-Z]*[Ii]|--replace)/.test(bare))
+        ["sort", "sed", "git", "gh", "rg"].includes(prog) &&
+        (!/\s--\s*$/.test(bare) || xargs.replaces)
       )
         return "reader_write_or_exec";
+      // A sed with no script before the closing `--` takes its SCRIPT from the
+      // text xargs appends, and runs it.
+      if (prog === "sed" && sedScripts(segment).scripts.length === 0) return "reader_write_or_exec";
     }
     if (prog === "sh" && /\bsh\s+-n\s+(?:\+|-(?!--(?:\s|$)|(?:\s|$)))/.test(bare))
       return "interpreter";
     if (prog === "uniq") {
+      // Bash expands an unquoted pattern into as many operands as it matches,
+      // and uniq writes its second operand.
+      const after = segment.slice(segment.search(/uniq/) + 4);
+      if (unquotedGlobIn(after)) return "reader_write_or_exec";
       const words = sedWords(segment);
       if (words !== null) {
         const at = words.findIndex((w) => /(?:^|\/)uniq$/.test(w));
@@ -945,7 +1368,10 @@ function segmentViolationKind(segment: string): ExecViolationKind | null {
             options = false;
             continue;
           }
-          if (options && word.startsWith("-") && word !== "-") {
+          if (/^\d*<{1,3}$/.test(word))
+            i++; // `< file`: a redirection, not an operand
+          else if (/^\d*<./.test(word)) continue;
+          else if (options && word.startsWith("-") && word !== "-") {
             if (/^-[fsw]$|^--(?:skip-fields|skip-chars|check-chars)$/.test(word)) i++;
           } else operands++;
         }
@@ -955,7 +1381,7 @@ function segmentViolationKind(segment: string): ExecViolationKind | null {
     // A reader's ARGUMENTS are patterns, but an assignment PREFIX in front
     // of it is the environment it runs in — `LD_PRELOAD=… cat f` loads code
     // whatever cat then reads.
-    if (AUDIT_READERS.has(prog) || (prog === "git" && gitSearchReader(segment))) {
+    if (isReaderSegment(prog, segment)) {
       const prefix = assignmentPrefix(segment);
       if (POLICY_RELOCATION_RE.test(prefix)) return "policy_relocation";
       return GIT_CONFIG_INJECTION_RE.test(prefix) ? "git_config_injection" : null;

@@ -24,11 +24,13 @@ import {
   AuthExpiring,
   DISABLED_REFRESH,
   loginSummary,
+  routeOnLogin,
   scanAuthCases,
   scanCasesForEnv,
   SCAN_AUTH_PROVIDERS_ENV,
   SCAN_AUTH_SRC_ENV,
   SCAN_CASE_AUTH_BUDGET_MS,
+  SCAN_COMPANION_LOGIN_ENV,
   syncScanAuth,
 } from "@quickchatai/pi-quickreview/src/engine/auth.js";
 import { syncScanAuthFromEnv } from "../src/scanauth.js";
@@ -318,6 +320,38 @@ describe("which case runner the driver uses", () => {
     expect(scanCasesForEnv(plain, {}, () => {})).toBe(plain);
   });
 
+  // The copy refuses in the words of whose login it is: the companion's
+  // (the clone route's container says so) or the release wrapper's own,
+  // which `qcr login` signs in.
+  // MUTATION: hand scanAuthCases the companion's words whatever the env says
+  // in scanCasesForEnv — the wrapper's refusal names `qcr scan login` and
+  // this fails.
+  it("a refused copy names the companion's way in only over the companion's login", async () => {
+    writeFileSync(join(src, "auth.json"), login("tok-A", 1000));
+    const reasons: string[] = [];
+    for (const extra of [{ [SCAN_COMPANION_LOGIN_ENV]: "1" }, {}]) {
+      const cases = scanCasesForEnv(
+        plain,
+        { [SCAN_AUTH_SRC_ENV]: src, PI_CODING_AGENT_DIR: dst, ...extra },
+        () => {},
+      );
+      const o = await cases.run({ id: "c1" } as CaseSpec, new AbortController().signal);
+      reasons.push((o as { reason: string }).reason);
+    }
+    expect(reasons[0]).toMatch(/the companion's openai-codex access token .*qcr scan login/);
+    expect(reasons[1]).toMatch(/openai-codex access token .*never refreshes it/);
+    expect(reasons[1]).toMatch(/`qcr login`/);
+    expect(reasons[1]).not.toMatch(/companion|qcr scan login/);
+    rmSync(join(src, "auth.json"));
+    const none = scanCasesForEnv(
+      plain,
+      { [SCAN_AUTH_SRC_ENV]: src, PI_CODING_AGENT_DIR: dst },
+      () => {},
+    );
+    const missing = await none.run({ id: "c2" } as CaseSpec, new AbortController().signal);
+    expect((missing as { reason: string }).reason).toMatch(/no pi login at .*run `qcr login`/);
+  });
+
   it("in the scan container: the runner over the copy, into the env's agent dir", async () => {
     writeFileSync(join(src, "auth.json"), login("tok-A", Date.now() + 10 * HOUR));
     const cases = scanCasesForEnv(
@@ -330,6 +364,77 @@ describe("which case runner the driver uses", () => {
     expect(JSON.parse(readFileSync(join(dst, "auth.json"), "utf8"))["openai-codex"].refresh).toBe(
       DISABLED_REFRESH,
     );
+  });
+});
+
+// The release wrapper mounts the login volume as the source whether or not
+// anyone ever ran `qcr login`: a headless scan whose route is on an API key in
+// the environment has no auth.json there and needs none. Its cases start; a
+// route on the stored login, or none known, is still refused without one.
+// MUTATION: drop `onLogin` from scanAuthCases' syncScanAuth call (every case
+// copies, and refuses a missing login) — the env-key case is refused and this
+// fails.
+describe("a scan whose route is on an environment key", () => {
+  const route = (origin: string) => ({
+    spec: "anthropic/m",
+    provider: "anthropic",
+    credential: { origin },
+  });
+  const ran: string[] = [];
+  const runner: CaseRunner = {
+    run: async (spec) => {
+      ran.push((spec as CaseSpec).id);
+      return { ok: true, output: "x", cost_usd: 0 };
+    },
+  };
+  const cases = (r: ReturnType<typeof route> | undefined, expired: string[]) =>
+    scanCasesForEnv(
+      runner,
+      { [SCAN_AUTH_SRC_ENV]: src, PI_CODING_AGENT_DIR: dst },
+      (m) => expired.push(m),
+      undefined,
+      () => ["anthropic"],
+      () => routeOnLogin(r),
+    );
+
+  it("runs its cases with no login file in the source", async () => {
+    ran.length = 0;
+    const expired: string[] = [];
+    for (const origin of ["env-key", "models-json", "ambient", "runtime"]) {
+      const o = await cases(route(origin), expired).run(
+        { id: origin } as CaseSpec,
+        new AbortController().signal,
+      );
+      expect(o, origin).toMatchObject({ ok: true });
+    }
+    expect(ran).toEqual(["env-key", "models-json", "ambient", "runtime"]);
+    expect(expired).toEqual([]);
+    expect(existsSync(join(dst, "auth.json"))).toBe(false);
+  });
+
+  it("a route on the stored login, or none known yet, is still refused without one", async () => {
+    ran.length = 0;
+    for (const r of [route("stored"), undefined]) {
+      const expired: string[] = [];
+      const o = await cases(r, expired).run({ id: "c" } as CaseSpec, new AbortController().signal);
+      expect(o).toMatchObject({ ok: false, cost_usd: 0 });
+      expect(expired).toHaveLength(1);
+      expect(expired[0]).toMatch(/no pi login/);
+    }
+    expect(ran).toEqual([]);
+  });
+
+  it("a login that is there is still copied and judged", async () => {
+    writeFileSync(join(src, "auth.json"), login("tok-A", Date.now() + 10 * HOUR));
+    const expired: string[] = [];
+    await cases(route("env-key"), expired).run(
+      { id: "c" } as CaseSpec,
+      new AbortController().signal,
+    );
+    expect(JSON.parse(readFileSync(join(dst, "auth.json"), "utf8"))["openai-codex"].refresh).toBe(
+      DISABLED_REFRESH,
+    );
+    expect(expired).toEqual([]);
   });
 });
 

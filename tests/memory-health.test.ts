@@ -843,6 +843,67 @@ describe("memory health — scope, retries and the sessions credential", () => {
     expect(h.monitor.status().incident).toEqual({ kind: "down", since });
   });
 
+  it("a restart keeps a persisted down incident open until search is measured serving again", async () => {
+    // The persisted incident may have been a search outage, and the
+    // not-serving clock restarted with the daemon: an authenticated probe
+    // proves the key, not search, while readiness is still unmeasured.
+    const since = "2026-10-06T11:00:00.000Z";
+    const h = harness({ stored: { kind: "down", since }, serving: { ok: null } });
+    await h.probeAt(0);
+    expect(h.monitor.currentState()).toBe("healthy");
+    expect(h.monitor.status().incident).toEqual({ kind: "down", since });
+    expect(h.saved).not.toContain(null);
+    h.serve({ ok: true });
+    await h.probeAt(2 * MIN);
+    expect(h.monitor.status().incident).toBeNull();
+    expect(h.saved).toEqual([null]);
+  });
+
+  it("a daemon-key probe answer never overwrites a newer request's verdict while the sessions probe is out", async () => {
+    let answerSessions!: (a: ProbeAnswer) => void;
+    const m = new MemoryHealthMonitor({
+      probes: {
+        daemon: async () => OK,
+        sessions: () =>
+          new Promise<ProbeAnswer>((resolve) => {
+            answerSessions = resolve;
+          }),
+      },
+      wake: () => {},
+      now: () => new Date(T0),
+    });
+    const probing = m.probeNow();
+    // The daemon key's probe has answered; the sessions' probe is still out.
+    await new Promise((r) => setImmediate(r));
+    m.recordRequest({
+      op: "read",
+      outcome: "auth",
+      status: 401,
+      code: "UNAUTHENTICATED",
+      ms: 2,
+      message: "Invalid API Key",
+    });
+    answerSessions(OK);
+    await probing;
+    expect(m.status().credentials.daemon).toMatchObject({
+      result: "auth_failed",
+      source: "request",
+    });
+    expect(m.currentState()).toBe("auth_failed");
+  });
+
+  it("a wake states the tracker ticket as conditional on a wayfinder tracker", async () => {
+    // The TUI files the ticket only into a wayfinder `[sink]`; with any other
+    // sink it files nothing, so the wake must not promise one.
+    const h = harness({ daemon: AUTH });
+    await h.probeAt(0);
+    const msg = h.wakes.find((w) => w.kind === MEMORY_WAKE.auth)!.message;
+    expect(msg).toContain(
+      'where the TUI has a wayfinder issue tracker (`[sink] kind = "wayfinder"`), it also files a tracker ticket',
+    );
+    expect(msg).not.toMatch(/, and the TUI files a tracker ticket/);
+  });
+
   it("an auth wake names what the refused credential costs", async () => {
     const sessionsOnly = harness({ sessions: AUTH });
     await sessionsOnly.probeAt(0);

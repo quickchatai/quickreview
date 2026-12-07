@@ -17,6 +17,7 @@ import {
   runCaseHost,
   type HostPool,
 } from "../src/bench/casehost.js";
+import { COMMAND_GROUPS_ENV, run as runCommand } from "../src/bench/exec.js";
 
 vi.stubEnv("QCR_CONFIG", join(import.meta.dirname, "fixtures", "config.toml"));
 const { safeId } = await import("../src/bench/aacr.js");
@@ -55,6 +56,15 @@ if (id.includes("crash")) {
   if (caseDir) fs.writeFileSync(path.join(caseDir, "pi-events.jsonl"), '{"type":"session"}\\n');
   process.kill(process.pid, "SIGKILL");
 }
+if (id.includes("orphan")) {
+  // A timed command the host started in a process group of its own, reported
+  // as exec.ts reports one, then the host dies without stopping it.
+  const cmd = require("node:child_process").spawn("sleep", ["60"], { detached: true, stdio: "ignore" });
+  const groups = process.env.QCR_CASE_HOST_GROUPS;
+  if (groups) fs.appendFileSync(groups, "+" + cmd.pid + "\\n");
+  fs.writeFileSync(process.env.HOST_LOG + ".orphan", String(cmd.pid));
+  process.kill(process.pid, "SIGKILL");
+}
 if (id.includes("pipe")) {
   // What the pool hands a host as stdin: an open pipe, not /dev/null.
   const st = fs.fstatSync(0);
@@ -69,6 +79,20 @@ else {
 }
 `,
 );
+
+/** A process that still runs: signalable, and not a zombie awaiting its reaper. */
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+  try {
+    return !/^\d+ \(.*\) Z/.test(readFileSync(`/proc/${pid}/stat`, "utf8"));
+  } catch {
+    return true;
+  }
+}
 
 const caseOf = (name: string): BenchCase => ({
   instance_id: `acme__${name}@abcdef0`,
@@ -178,10 +202,46 @@ describe("runCaseHost", () => {
     expect(await run("pipe")).toMatchObject({ code: 0 });
   });
 
+  // MUTATION: in runCaseHost's end, kill only the host's own group — this fails.
+  it("stops a timed command the host left running in its own process group", async () => {
+    const end = await run("orphan");
+    expect(end).toMatchObject({ signal: "SIGKILL" });
+    const pid = Number(readFileSync(`${hostLog}.orphan`, "utf8"));
+    try {
+      const deadline = Date.now() + 3_000;
+      while (alive(pid) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 25));
+      expect(alive(pid)).toBe(false);
+    } finally {
+      try {
+        process.kill(-pid, "SIGKILL");
+      } catch {
+        // already gone
+      }
+    }
+  });
+
   it("reports a host that cannot be started, without rejecting", async () => {
     const end = await runCaseHost(["x"], { entry, node: "/nonexistent/node", timeoutMs: 1000 });
     expect(end.spawnError).toBeDefined();
     expect(describeHostEnd(end, 1000)).toMatch(/could not be started/);
+  });
+});
+
+describe("a case host's timed commands", () => {
+  // MUTATION: drop the report in exec.ts `run` — this fails.
+  it("are reported to the pool by process group as they start and end; an untimed one is not", async () => {
+    const file = join(tmp, "groups-report");
+    process.env[COMMAND_GROUPS_ENV] = file;
+    try {
+      await runCommand("sh", ["-c", "exit 0"], { timeoutMs: 30_000 });
+      await runCommand("sh", ["-c", "exit 0"]);
+    } finally {
+      delete process.env[COMMAND_GROUPS_ENV];
+    }
+    const lines = readFileSync(file, "utf8").trim().split("\n");
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toMatch(/^\+\d+$/);
+    expect(lines[1]).toBe(`-${lines[0]!.slice(1)}`);
   });
 });
 

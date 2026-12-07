@@ -17,6 +17,10 @@ import {
 } from "@quickchatai/pi-quickreview/src/gate.js";
 import type { PrFileEntry } from "../src/github.js";
 import { AnomalyWakePolicy } from "../src/anomalies.js";
+import {
+  collisionFingerprint,
+  detectMigrationCollisions,
+} from "@quickchatai/pi-quickreview/src/migrations.js";
 import { StateStore } from "../src/state.js";
 import { renderRoundPrompt } from "@quickchatai/pi-quickreview/src/templates.js";
 import type { RoundOrder, SessionHooks } from "@quickchatai/pi-quickreview/src/types.js";
@@ -809,4 +813,149 @@ describe("migration collision pre-check", () => {
     expect(events("migration_precheck_failed", 48)).toHaveLength(1);
     expect(store.roundsFor(48)[0]?.preflight_posting_state).toBe("ambiguous");
   });
+});
+
+describe("the pre-check's edges: a cut list, a pause, an unconfirmed delivery", () => {
+  // MUTATION: drop the files_truncated degrade in djangoPreCheck — a cut list
+  // with a collision past the cut runs "checked, none", and the lens stays
+  // muzzled over a collision nobody looked for.
+  it(
+    "a file list GitHub cut short keeps the gate on and degrades the pre-check, loudly",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      queue(70);
+      adapter.files = Object.assign([file("backend/chat/views.py", "modified")], {
+        truncated: true,
+      });
+
+      await dispatchOnce({
+        cfg,
+        store,
+        adapter,
+        hooks: hooks(orders),
+        prepareWorktree: tree,
+        listBaseMigrations: async () => BASE_MIGRATIONS,
+      });
+
+      expect(orders).toHaveLength(1);
+      expect(orders[0]?.migration_gate).toBe(true);
+      expect(orders[0]?.migration_precheck_degraded).toBe(true);
+      expect(events("migration_precheck_skipped", 70)).toEqual([
+        { head_sha: "headsha", reason: "files_truncated" },
+      ]);
+      expect(store.anomalies()).toEqual([
+        expect.objectContaining({
+          kind: "migration_precheck_degraded",
+          pr: 70,
+          detail: expect.stringContaining("truncated"),
+        }),
+      ]);
+    },
+  );
+
+  // MUTATION: drop `|| live.paused` from the re-read before startRound — the
+  // round row is written for a paused PR and its pre-check posts the COMMENT.
+  it(
+    "a pause accepted while the round is prepared starts no round and posts nothing",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      queue(71);
+      adapter.files = [file("backend/chat/migrations/0042_x.py")];
+
+      await dispatchOnce({
+        cfg,
+        store,
+        adapter,
+        hooks: hooks(orders),
+        prepareWorktree: async () => {
+          store.pausePr(71, { issuer: "operator", expires_at: null }, "test");
+          return tree();
+        },
+        listBaseMigrations: async () => BASE_MIGRATIONS,
+      });
+
+      expect(adapter.intents.filter((i) => i.kind === "create_review")).toEqual([]);
+      expect(orders).toEqual([]);
+      expect(store.roundsFor(71)).toEqual([]);
+      expect(events("dispatch_abandoned", 71)).toEqual([
+        expect.objectContaining({ state: "queued", paused: true }),
+      ]);
+    },
+  );
+
+  // MUTATION: drop the hold check in ecosystemPreCheck's createReview — a
+  // pause accepted after the round row was written still lets the COMMENT
+  // through the gate.
+  it(
+    "a pause accepted after the round row was written still keeps the COMMENT off the PR",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      queue(72);
+      adapter.files = [file("backend/chat/migrations/0042_x.py")];
+
+      await dispatchOnce({
+        cfg,
+        store,
+        adapter,
+        hooks: hooks(orders),
+        prepareWorktree: tree,
+        listBaseMigrations: async () => {
+          store.pausePr(72, { issuer: "operator", expires_at: null }, "test");
+          return BASE_MIGRATIONS;
+        },
+      });
+
+      expect(adapter.intents.filter((i) => i.kind === "create_review")).toEqual([]);
+      expect(events("migration_collision_comment_refused", 72)).toEqual([
+        expect.objectContaining({ reason: "pr-paused" }),
+      ]);
+      expect(orders).toEqual([]);
+      // The dedupe is unspent: the round after the resume posts it.
+      const collisions = detectMigrationCollisions({
+        files: adapter.files,
+        baseFiles: BASE_MIGRATIONS,
+      });
+      expect(
+        store.migrationCollisionCommented(72, collisionFingerprint("headsha", collisions), {
+          live: true,
+        }),
+      ).toBe("not_commented");
+    },
+  );
+
+  // MUTATION: raise the torn-row anomaly for every withheld comment — an
+  // unconfirmed delivery tells the operator to repair or delete a ledger row
+  // that is not torn.
+  it(
+    "an unconfirmed earlier delivery raises its own anomaly, which asks for no ledger repair",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      queue(73);
+      adapter.files = [file("backend/chat/migrations/0042_x.py")];
+      const collisions = detectMigrationCollisions({
+        files: adapter.files,
+        baseFiles: BASE_MIGRATIONS,
+      });
+      // An earlier round's delivery whose answer was lost.
+      store.logEvent("migration_collision_comment_pending", 73, {
+        head_sha: "headsha",
+        fingerprint: collisionFingerprint("headsha", collisions),
+      });
+
+      await dispatchOnce({
+        cfg,
+        store,
+        adapter,
+        hooks: hooks(orders),
+        prepareWorktree: tree,
+        listBaseMigrations: async () => BASE_MIGRATIONS,
+      });
+
+      expect(adapter.intents.filter((i) => i.kind === "create_review")).toEqual([]);
+      expect(orders).toHaveLength(1);
+      const raised = store.anomalies().filter((a) => a.pr === 73);
+      expect(raised.map((a) => a.kind)).toEqual(["migration_collision_comment_unconfirmed"]);
+      expect(raised[0]!.detail).not.toMatch(/repair|delete|cannot be read/);
+    },
+  );
 });

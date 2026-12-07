@@ -37,6 +37,7 @@
 import { DEFAULT_ROUND_QUOTA, OPENVIKING_DEFAULTS } from "../config.js";
 import type { ContextAssembler, MemoryRead } from "../memory/context.js";
 import { ROUND_SEARCH_AREAS } from "../memory/layout.js";
+import { isDeliverableFileName } from "../memory/selection.js";
 import type { ContextSearchOptions, ContextSearchResult, OpenVikingClient } from "./client.js";
 import type { OpenVikingStore } from "./store.js";
 
@@ -71,7 +72,7 @@ export function inRoundSearchScope(uri: string): boolean {
     const at = uri.indexOf(marker);
     if (at < 0) return false;
     const rest = uri.slice(at + marker.length);
-    return rest !== "" && !rest.includes("/") && !rest.startsWith(".") && rest.endsWith(".md");
+    return rest !== "" && !rest.includes("/") && isDeliverableFileName(rest);
   });
 }
 

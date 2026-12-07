@@ -103,11 +103,17 @@ export const nodeExec: ExecFn = (cmd, args, opts = {}) =>
         }, EXEC_SETTLE_GRACE_MS);
       }, timeoutMs);
     }
+    // A decoder per stream: a character split across pipe chunks stays whole.
+    child.stdout?.setEncoding("utf8");
+    child.stderr?.setEncoding("utf8");
     child.stdout?.on("data", (d) => (stdout += String(d)));
     child.stderr?.on("data", (d) => (stderr += String(d)));
     child.on("error", (err) => settle(() => reject(err)));
     child.on("close", (code) => settle(() => resolvePromise({ code: code ?? -1, stdout, stderr })));
     if (opts.input !== undefined) {
+      // A child that exits before reading its input breaks the pipe; the exit
+      // code carries that outcome, so the write error is not the caller's.
+      child.stdin?.on("error", () => {});
       child.stdin?.write(opts.input);
       child.stdin?.end();
     }

@@ -3,7 +3,11 @@ import { describe, expect, it } from "vitest";
 import type { WhyPayload } from "../src/cli.js";
 import type { StatusSnapshot } from "../src/state.js";
 import {
+  boardKeys,
+  HELP_LINES,
+  helpRows,
   piHeader,
+  PI_CHROME_ROWS,
   piPaneSize,
   piRows,
   renderBoard,
@@ -859,6 +863,21 @@ describe("renderBoard", () => {
     }
   });
 
+  // A resize can leave the board narrower than its own borders (the companion
+  // column keeps its width); the paint must survive it, not throw out of the
+  // render loop.
+  // MUTATION: paint the pane divider with `bar.repeat(detailW)` again — a
+  // RangeError at 0–2 columns, red.
+  it("renders a board narrower than its borders without throwing", () => {
+    for (const over of [{}, { piFocus: true, piPr: 5012 }, { eventsFocus: true }])
+      for (let cols = 0; cols <= 6; cols++)
+        for (const rows of [24, 40, 60])
+          expect(
+            () => renderBoard(view(over), cols, rows),
+            `${cols}×${rows} ${JSON.stringify(over)}`,
+          ).not.toThrow();
+  });
+
   it("shows the tail of the capture and passes SGR colors through", () => {
     const lines = Array.from({ length: 40 }, (_, i) => `line_${i}`);
     lines[39] = "\x1b[31mlast line\x1b[0m";
@@ -995,6 +1014,25 @@ describe("renderBoard", () => {
     }
   });
 
+  // MUTATION: start the zone at x 4 and end it at 4 + digits + 1 again — it
+  // covers the glyph and misses the number's last digit, red.
+  it("the GitHub click target is exactly the painted `#<n>`, whatever the glyph's width", () => {
+    const prs = [
+      { ...snapshot.prs[0]!, number: 5012 },
+      { ...snapshot.prs[1]!, number: 77, stale_recheck: 1 }, // `↻✎`: a two-cell glyph
+    ];
+    const frame = renderBoard(view({ snapshot: { ...snapshot, prs } }), 140, 30);
+    const zones = (frame.zones as Zone<BoardAction>[]).filter((z) => z.action.t === "open-github");
+    expect(zones.length).toBe(2);
+    for (const z of zones) {
+      const pr = (z.action as { pr: number }).pr;
+      const row = stripAnsi(frame.lines[z.y1 - 1]!);
+      // 1-based terminal columns over the painted cells of the row
+      const cells = Array.from(row);
+      expect(cells.slice(z.x1 - 1, z.x2).join("")).toBe(`#${pr}`);
+    }
+  });
+
   it("scrolls the PR list so the selected row stays painted and clickable", () => {
     // `j` walks the whole sorted list; a list painted from index 0 would lose
     // the highlight (and its click target) once the selection passed the
@@ -1099,6 +1137,42 @@ describe("renderBoard", () => {
       expect(line.replace(/\x1b\[[0-9;]*m/g, "")).not.toMatch(/[\x00-\x1f\x7f-\x9f]/);
   });
 
+  // A long PR (description, ledger, comments) is taller than the body; the
+  // sections at its foot were cut off with no way to reach them.
+  // MUTATION: paint `dLines[r]` straight into the body again — COMMENTS is
+  // never on screen at any scroll, red.
+  it("scrolls a long detail so its last sections are reachable", () => {
+    const long: WhyPayload = {
+      pr: 5012,
+      known: true,
+      state: "reviewing",
+      title: "fix(crm): retry send_message",
+      head_sha: "a2e380ff11",
+      spend_usd: 1,
+      rounds: [{ round_no: 1, status: "done", verdict: "COMMENT" } as WhyPayload["rounds"][number]],
+      threads: { open: 0, total: 2 },
+      ledger: Array.from({ length: 30 }, (_, i) => `- finding ${i}`).join("\n"),
+      comments: [{ author: "dana", created_at: "2026-08-13T11:00:00Z", body: "LAST WORDS" }],
+    } as WhyPayload;
+    const at = (detailScroll?: number) =>
+      renderBoard(view({ detail: long, detailScroll }), 100, 24);
+    const top = at();
+    const text = (f: Frame) => f.lines.map(stripAnsi).join("\n");
+    expect(text(top)).toContain("#5012");
+    expect(text(top)).not.toContain("COMMENTS");
+    expect(text(top)).toMatch(/… \d+ more lines — the wheel scrolls/);
+    const max = top.meta["detailMax"]!;
+    expect(max).toBeGreaterThan(0);
+    const end = at(max);
+    expect(text(end)).toContain("COMMENTS");
+    expect(text(end)).toContain("LAST WORDS");
+    expect(text(end)).toMatch(/↑ \d+ lines above — the wheel scrolls/);
+    expect(text(at(10_000))).toBe(text(end)); // clamped to the last page
+    for (const line of end.lines) expect(displayWidth(line)).toBe(100);
+    // a detail that fits declares nothing to scroll
+    expect(renderBoard(view(), 100, 24).meta["detailMax"]).toBe(0);
+  });
+
   it("scrolls the help overlay so a short terminal can reach every section", () => {
     const top = renderBoard(view({ help: true }), 100, 24)
       .lines.map(stripAnsi)
@@ -1111,6 +1185,34 @@ describe("renderBoard", () => {
       .join("\n");
     expect(end).toContain("[8] scan");
     expect(end).toContain("any other key closes");
+  });
+
+  // A help entry wider than the terminal was clipped at the edge, and the
+  // vertical scroll could never reveal the rest. It wraps now, so every word
+  // is on some row the scroll reaches.
+  // MUTATION: paint HELP_LINES unwrapped again — rows end in a truncation
+  // `…`, red.
+  it("wraps the help overlay to the terminal, so scrolling reaches every word", () => {
+    const words = (ls: string[]) => ls.join(" ").split(/\s+/).filter(Boolean);
+    for (const width of [40, 75, 95, 200]) {
+      const rows = helpRows(width);
+      for (const r of rows) expect(displayWidth(r), `${width}: ${r}`).toBeLessThanOrEqual(width);
+      expect(words(rows)).toEqual(words(HELP_LINES));
+    }
+    // a continuation row starts where its entry's words start
+    const at80 = helpRows(75);
+    const i = at80.findIndex((r) => r.startsWith("r / s / ? / q  refresh"));
+    expect(at80[i + 1]).toMatch(/^ {15}\S/);
+
+    for (const cols of [80, 100]) {
+      const max = renderBoard(view({ help: true }), cols, 24).meta["helpMax"]!;
+      expect(max).toBe(helpRows(cols - 5).length - (24 - 3));
+      for (let top = 0; top <= max; top++) {
+        const frame = renderBoard(view({ help: true, helpScroll: top }), cols, 24);
+        for (const line of frame.lines.slice(2, 23).map(stripAnsi))
+          expect(line, `${cols} cols, scrolled ${top}`).not.toMatch(/…\s*│$/);
+      }
+    }
   });
 
   it("renders the help overlay over the board", () => {
@@ -1273,7 +1375,7 @@ describe("the mirrored pi session gets the board's real geometry", () => {
     expect(argv.slice(argv.indexOf("resize-window"))).toEqual([
       "resize-window",
       "-t",
-      "debug-pr-5012",
+      "=debug-pr-5012:",
       "-x",
       "96",
       "-y",
@@ -1284,7 +1386,7 @@ describe("the mirrored pi session gets the board's real geometry", () => {
       "-p",
       "-J",
       "-t",
-      "debug-pr-5012",
+      "=debug-pr-5012:",
     ]);
   });
 
@@ -1471,14 +1573,42 @@ describe("the transcript viewer in the board's pane", () => {
     expect(lines[rows[2]!.line]).toContain("pass-security · running");
   });
 
+  // A lens planned twice whose second run has not started paints a pending
+  // row; nothing is there to pick, so it names no lens run.
+  // MUTATION: push a ProgressRow for every planned row again — the pending
+  // second pass-security row is a target for a run that does not exist, red.
+  it("a pending execution's row is no click target", () => {
+    const rows: import("../src/tui/board.js").ProgressRow[] = [];
+    const oneSecurityRun = {
+      ...PROGRESS,
+      agents: PROGRESS.agents.filter((a) => a.execution_id !== "c"),
+    };
+    const lines = detailLines(
+      { ...why, pr: 5012, rounds: [] },
+      running,
+      80,
+      NOW,
+      oneSecurityRun,
+      rows,
+    ).map(stripAnsi);
+    const securityRows = lines.filter((l) => /pass-security · (running|pending)/.test(l));
+    expect(securityRows).toHaveLength(2); // both runs are painted
+    expect(lines.some((l) => l.includes("pass-security · pending"))).toBe(true);
+    expect(rows.map((r) => [r.lens, r.nth])).toEqual([
+      ["pass-baseline", 0],
+      ["pass-security", 0],
+      ["pass-extra", 0],
+    ]);
+  });
+
   it("a click on a progress row is a viewer-lens zone over exactly that painted row", () => {
     const frame = renderBoard(liveView(), 100, 40);
     const zones = (frame.zones as Zone<BoardAction>[]).filter((z) => z.action.t === "viewer-lens");
     expect(zones.map((z) => z.action)).toEqual([
-      { t: "viewer-lens", lens: "pass-baseline", nth: 0 },
-      { t: "viewer-lens", lens: "pass-security", nth: 0 },
-      { t: "viewer-lens", lens: "pass-security", nth: 1 },
-      { t: "viewer-lens", lens: "pass-extra", nth: 0 },
+      { t: "viewer-lens", lens: "pass-baseline", nth: 0, round: 3 },
+      { t: "viewer-lens", lens: "pass-security", nth: 0, round: 3 },
+      { t: "viewer-lens", lens: "pass-security", nth: 1, round: 3 },
+      { t: "viewer-lens", lens: "pass-extra", nth: 0, round: 3 },
     ]);
     for (const z of zones) {
       expect(z.y1).toBe(z.y2);
@@ -1488,6 +1618,33 @@ describe("the transcript viewer in the board's pane", () => {
       expect(hitTest(frame.zones as Zone<unknown>[], z.x1, z.y1)).toEqual(z.action);
       expect(z.x1).toBeGreaterThan(frame.meta["listW"] ?? 0);
     }
+  });
+
+  // The panel is round 3; a viewer stepped back to round 2 would open round
+  // 2's run of the lens, so the rows pick nothing until it shows round 3.
+  // MUTATION: drop the `row.round !== viewer.round` check — four zones, red.
+  // MUTATION: place the zones at `row.line + 2` ignoring the scroll — each
+  // lands on the row the lens row used to occupy, red.
+  it("a scrolled detail moves its lens zones with the rows they name", () => {
+    const frame = renderBoard(liveView({ detailScroll: 3 }), 100, 30);
+    expect(frame.meta["detailMax"]).toBeGreaterThanOrEqual(3); // it does scroll at this height
+    const zones = (frame.zones as Zone<BoardAction>[]).filter((z) => z.action.t === "viewer-lens");
+    expect(zones.length).toBeGreaterThan(0);
+    for (const z of zones)
+      expect(stripAnsi(frame.lines[z.y1 - 1]!)).toContain((z.action as { lens: string }).lens);
+  });
+
+  it("declares no lens zones while the viewer shows another round than the panel", () => {
+    const past = { ...viewerPane.viewer!, round: 2, roundIndex: 2, atLatest: false };
+    const frame = renderBoard(liveView({ pi: { ...viewerPane, viewer: past } }), 100, 40);
+    expect((frame.zones as Zone<BoardAction>[]).some((z) => z.action.t === "viewer-lens")).toBe(
+      false,
+    );
+    const none = { ...viewerPane.viewer!, round: undefined };
+    const unread = renderBoard(liveView({ pi: { ...viewerPane, viewer: none } }), 100, 40);
+    expect((unread.zones as Zone<BoardAction>[]).some((z) => z.action.t === "viewer-lens")).toBe(
+      false,
+    );
   });
 
   it("declares no lens zones while the pane is a mirror, or for another PR's viewer", () => {
@@ -1545,6 +1702,31 @@ describe("the transcript viewer in the board's pane", () => {
     expect(none).toContain("no round log yet");
   });
 
+  // The viewer's header alone fills an ordinary width; the notice after it is
+  // the outcome of a command the operator just sent, so it keeps its room
+  // and the header's tail gives way.
+  // MUTATION: append the notice after the full header again — at 100 columns
+  // it is cut away entirely, red.
+  it("the pane header keeps a delivery notice whole, cutting the header's tail", () => {
+    const notice = "? steer #5012 unconfirmed (the sender gave no outcome)";
+    for (const cols of [80, 100, 140]) {
+      const frame = renderBoard(
+        liveView({ piFocus: true, piPr: 5012, noticeLine: notice }),
+        cols,
+        40,
+      );
+      const header = stripAnsi(frame.lines[frame.meta["piTop"]! + 1]!);
+      expect(header, `${cols} cols`).toContain(notice);
+      expect(header, `${cols} cols`).toContain("LIVE pr-5012"); // which PR, still named
+      expect(displayWidth(header)).toBe(cols);
+    }
+    // with room for both, nothing is cut
+    const wide = renderBoard(liveView({ noticeLine: "✓ sent" }), 220, 40);
+    const row = stripAnsi(wide.lines[wide.meta["piTop"]! + 1]!);
+    expect(row).toContain("< > round");
+    expect(row).toContain("✓ sent");
+  });
+
   it("a terminal surface names its own tmux session in the header", () => {
     const h = stripAnsi(
       piHeader(5012, {
@@ -1570,6 +1752,16 @@ describe("the transcript viewer in the board's pane", () => {
     expect(gone).toContain("takeover-pr-5012");
   });
 
+  // MUTATION: keep pushing `⏎ pi pane` while `alertFocus` — the label lies
+  // about the click (App routes ⏎ to the companion), red.
+  it("the ⏎ button says companion while an alert owns ⏎, pi pane otherwise", () => {
+    const keys = (alertFocus: boolean) =>
+      boardKeys({ snapshot, selected: 0, boardFilter: null, repo: undefined, alertFocus }).bar;
+    expect(keys(false)).toContainEqual({ key: "\r", label: "⏎ pi pane" });
+    expect(keys(true)).toContainEqual({ key: "\r", label: "⏎ companion" });
+    expect(keys(true).filter((b) => b.key === "\r")).toHaveLength(1);
+  });
+
   it("the viewer's keys are registered only for a viewer PR", async () => {
     const { boardKeys } = await import("../src/tui/board.js");
     const keysFor = (runtime: string | undefined) =>
@@ -1587,5 +1779,11 @@ describe("the transcript viewer in the board's pane", () => {
     for (const rt of ["worker", "answer", "idle", undefined, "tmux", "other"])
       expect(keysFor(rt), String(rt)).toEqual(["a", "[", "]", "<", ">"]);
     for (const rt of ["debug", "takeover"]) expect(keysFor(rt), rt).toEqual(["a"]);
+  });
+});
+
+describe("pi pane chrome", () => {
+  it("piPaneSize deducts exactly PI_CHROME_ROWS from the pi region", () => {
+    expect(piPaneSize(100, 40, 2)?.rows).toBe(piRows(40, 2) - PI_CHROME_ROWS);
   });
 });

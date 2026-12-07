@@ -1,11 +1,11 @@
-// The operator's archive verbs (docs/archiving.md §11):
+// The operator's archive verbs:
 //
-//   (1) `archive-run` and `archive-restore` are OPERATOR commands: a file in
-//       a session's `commands/` dir (or an unsealed operator dir) is refused;
-//       from the root-sealed `commands/operator/` they execute under the
-//       archiver's strict mutex and write their result. A restore issued
-//       during a pass waits for the file boundary — the pass yields there,
-//       starts no next file and unlinks nothing.
+//   - `archive-run` and `archive-restore` are OPERATOR commands: a file in
+//     a session's `commands/` dir (or an unsealed operator dir) is refused;
+//     from the root-sealed `commands/operator/` they execute under the
+//     archiver's strict mutex and write their result. A restore issued
+//     during a pass waits for the file boundary — the pass yields there,
+//     starts no next file and unlinks nothing.
 //
 // Plus: the strict schemas; the belt in `executeCommand`; Slack can never
 // authorize them; mode `off` refuses a run, a run forces a fresh plan and
@@ -19,7 +19,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { archiveRow } from "../src/archive/rows.js";
-import { OPERATOR_WAIT_MS } from "../src/archive/status.js";
+import { OPERATOR_WAIT_MS, archiveAttention } from "../src/archive/status.js";
 import { ARCHIVE_USAGE, parseArchiveArgs } from "../src/cli.js";
 import {
   COMMAND_WHITELIST,
@@ -40,7 +40,7 @@ import {
   renderArchiveOp,
 } from "../src/tui/archiveops.js";
 import type { RemoteResult, SshRunner } from "../src/tui/remote.js";
-import type { Archiver } from "../src/archive/archiver.js";
+import { STATUS_DB_TTL_MS, type Archiver } from "../src/archive/archiver.js";
 import { filesUnder, onArchiver, prFixture, reopen, type PrFixture } from "./helpers/archive-pr.js";
 import { HEAVY_TIMEOUT_MS } from "./helpers/suite-timeouts.js";
 
@@ -172,7 +172,7 @@ describe("archive-run / archive-restore are the operator's alone", () => {
   });
 });
 
-describe("through the CommandWatcher (acceptance 1)", () => {
+describe("through the CommandWatcher", () => {
   let dirs: string[] = [];
   afterEach(() => {
     for (const d of dirs) rmSync(d, { recursive: true, force: true });
@@ -325,7 +325,7 @@ describe("through the CommandWatcher (acceptance 1)", () => {
   );
 });
 
-describe("a restore issued during a pass waits for the file boundary (acceptance 1)", () => {
+describe("a restore issued during a pass waits for the file boundary", () => {
   it(
     "the pass finishes the file in hand, starts no next one, unlinks nothing — then the restore runs",
     { timeout: HEAVY_TIMEOUT_MS },
@@ -584,6 +584,51 @@ describe("operatorRestore", () => {
   );
 
   it(
+    "a restore running in the daemon is not one awaited, and a closed PR's is never a reopened PR's; one a crash cut short is",
+    { timeout: HEAVY_TIMEOUT_MS },
+    async () => {
+      const f = fixture();
+      await onArchiver(f).tick();
+      let release!: () => void;
+      const gate = new Promise<void>((r) => (release = r));
+      const a = archiverOn(
+        f,
+        { mode: "plan" },
+        {
+          operatorWaitMs: 5,
+          step: async (name) => {
+            if (name === "restored_file") await gate;
+          },
+        },
+      );
+      const awaitingBanner = (): string[] =>
+        archiveAttention(a.status()).filter((l) => /AWAITING RESTORE/.test(l));
+      // The operator's restore of a PR that never reopened, still running.
+      expect(await a.operatorRestore(f.pr)).toMatchObject({ ok: true, done: false });
+      expect(archiveRow(f.store, f.pr)?.state).toBe("restoring");
+      expect(a.status().restores).toMatchObject({ pending: 0 });
+      expect(awaitingBanner()).toEqual([]);
+      // Reopened while it runs: still not one to start.
+      reopen(f);
+      f.clock.ms += STATUS_DB_TTL_MS + 1;
+      expect(a.status().restores).toMatchObject({ pending: 0 });
+      expect(awaitingBanner()).toEqual([]);
+      release();
+      for (let i = 0; i < 500 && archiveRow(f.store, f.pr)?.state !== "restored"; i++)
+        await new Promise((r) => setTimeout(r, 10));
+      expect(archiveRow(f.store, f.pr)?.state).toBe("restored");
+      await turns(5);
+      // A row a crash left `restoring` on a reopened PR: nothing runs it in plan mode.
+      f.store.db.prepare("UPDATE archive_prs SET state = 'restoring' WHERE pr = ?").run(f.pr);
+      f.clock.ms += STATUS_DB_TTL_MS + 1;
+      expect(a.status().restores).toMatchObject({ pending: 1 });
+      expect(awaitingBanner()).toEqual([
+        "1 REOPENED PR(S) AWAITING RESTORE (mode plan: qcr archive restore <pr>)",
+      ]);
+    },
+  );
+
+  it(
     "a failed restore is ok:false with the reason, the wake raised, the row restore_failed",
     { timeout: HEAVY_TIMEOUT_MS },
     async () => {
@@ -723,8 +768,17 @@ describe("the CLI client (`qcr archive run|restore <pr>`)", () => {
     };
     return { ssh, calls };
   }
-  const sender = (ssh: SshRunner, now: () => Date = () => new Date("2026-10-21T12:00:00Z")) =>
-    new ArchiveOpSender(tui, ssh, now, async () => {});
+  const sender = (ssh: SshRunner): ArchiveOpSender => {
+    let t = Date.parse("2026-10-21T12:00:00Z");
+    return new ArchiveOpSender(
+      tui,
+      ssh,
+      () => new Date(t),
+      async (ms) => {
+        t += ms;
+      },
+    );
+  };
 
   it("parses run, restore <pr> and extract <pr> --to <dir>; refuses anything else", () => {
     expect(parseArchiveArgs(["run"])).toEqual({ verb: "run" });
@@ -792,11 +846,27 @@ describe("the CLI client (`qcr archive run|restore <pr>`)", () => {
   // parsed value unchecked — red (TypeError on `null`).
   it("a receipt that parses to null, a number or an array is unreadable", async () => {
     for (const body of ["null", "7", "[]"]) {
-      const { ssh } = runner([body]);
+      const { ssh, calls } = runner([body]);
       expect(await sender(ssh).send({ command: "archive-run" })).toEqual({
         ok: false,
         reason: "unreadable daemon result",
       });
+      // The shared poller retries unreadable receipts until its deadline.
+      // Sleep advances this test's clock, so a failed read cannot spin forever.
+      expect(calls.length - 1).toBe(Math.ceil(archiveOpTimeoutMs(tui) / 2000));
+    }
+  });
+
+  it("a partial or non-object receipt can settle into the daemon's answer", async () => {
+    const answer = { ok: true, issuer: "operator", done: true, state: "idle" };
+    for (const body of ["{", "null", "7", "[]"]) {
+      const { ssh, calls } = runner([body, JSON.stringify(answer)]);
+      expect(await sender(ssh).send({ command: "archive-run" })).toEqual({
+        ok: true,
+        issuer: "operator",
+        result: answer,
+      });
+      expect(calls.length - 1).toBe(2);
     }
   });
 
@@ -846,12 +916,14 @@ describe("the CLI client (`qcr archive run|restore <pr>`)", () => {
     ]);
   });
 
+  // The write script's own refusal (any exit but ssh's 255) is definite:
+  // nothing was published, so nothing is probed.
   it("a failed command write reports its stderr as one line without control bytes", async () => {
     const ssh: SshRunner = async () => ({
       ok: false,
       stdout: "",
       stderr: "boom\x1b[2J\nsecond line\x07",
-      code: 255,
+      code: 1,
     });
     const out = await new ArchiveOpSender(
       tui,
@@ -864,6 +936,124 @@ describe("the CLI client (`qcr archive run|restore <pr>`)", () => {
     expect(out.ok).toBe(false);
     expect(out.reason).toContain("command write failed");
     expect(out.reason).not.toMatch(/[\u0000-\u001f\u007f-\u009f]/);
+    expect(out.unknown).toBeUndefined();
+    expect(renderArchiveOp({ command: "archive-run" }, out)[0]).toMatch(/^✖ refused: /);
+  });
+
+  // A transport failure (ssh exit 255, a timeout or spawn error: no exit code)
+  // can land after the remote rename published the file, and the daemon then
+  // runs it. MUTATION: return on every `!write.ok` — red (no probe, refused).
+  it("a write whose transport failed still reads the daemon's receipt", async () => {
+    for (const code of [255, null]) {
+      const answer = {
+        ok: true,
+        issuer: "operator",
+        done: true,
+        outcome: "restored",
+        restored: 2,
+        present: 0,
+        live_differs: [],
+      };
+      const calls: string[][] = [];
+      const ssh: SshRunner = async (_host, argv) => {
+        calls.push(argv);
+        if (!argv.some((a) => a.includes("result.json")))
+          return { ok: false, stdout: "", stderr: "Connection reset by peer", code };
+        return { ok: true, stdout: JSON.stringify(answer), stderr: "", code: 0 };
+      };
+      const cmd = { command: "archive-restore", pr: 7 } as const;
+      const out = await sender(ssh).send(cmd);
+      expect(out, `exit ${code}`).toMatchObject({ ok: true, result: answer });
+      expect(calls.length).toBeGreaterThan(1);
+      expect(renderArchiveOp(cmd, out)).toEqual([
+        "✓ pr-7 restored — 2 file(s) back, 0 already present",
+      ]);
+    }
+  });
+
+  // MUTATION: render every `!ok` as "✖ refused" — red.
+  it("no receipt after an unconfirmed write is an UNKNOWN outcome, never a refusal", async () => {
+    let t = Date.parse("2026-10-21T12:00:00Z");
+    const ssh: SshRunner = async (_host, argv) =>
+      argv.some((a) => a.includes("result.json"))
+        ? { ok: true, stdout: "pending", stderr: "", code: 0 }
+        : { ok: false, stdout: "", stderr: "ssh: timed out\x1b[2J", code: null };
+    const out = await new ArchiveOpSender(
+      tui,
+      ssh,
+      () => new Date(t),
+      async (ms) => {
+        t += ms;
+      },
+    ).send({ command: "archive-run" });
+    expect(out).toMatchObject({ ok: false, unknown: true });
+    expect(out.reason).toContain("not confirmed");
+    expect(out.reason).not.toMatch(/[\u0000-\u001f\u007f-\u009f]/);
+    const lines = renderArchiveOp({ command: "archive-run" }, out);
+    expect(lines[0]).toMatch(/^\? outcome unknown: /);
+    // The shared no-receipt reason opens with the phrase too; it is said once.
+    // MUTATION: render `? outcome unknown: ${reason}` verbatim — this fails.
+    expect(lines[0]!.match(/outcome unknown/g)).toHaveLength(1);
+    expect(lines.join("\n")).not.toContain("refused");
+    expect(lines.join("\n")).toContain("qcr archive status");
+  });
+
+  // The daemon ran the restore and it stopped part-way: files are back on the
+  // live mount. MUTATION: drop the `done` branch so the receipt renders as a
+  // refusal — red (no counts, "refused").
+  it("a restore that failed part-way says so, with the daemon's counts — not 'refused'", async () => {
+    const { ssh } = runner([
+      JSON.stringify({
+        ok: false,
+        issuer: "operator",
+        reason: "live mount headroom too low for pr-12/round-3.log",
+        done: true,
+        outcome: "failed",
+        restored: 3,
+        present: 1,
+      }),
+    ]);
+    const cmd = { command: "archive-restore", pr: 12 } as const;
+    const out = await sender(ssh).send(cmd);
+    expect(out.ok).toBe(false);
+    const lines = renderArchiveOp(cmd, out);
+    expect(lines.join("\n")).not.toContain("refused");
+    expect(lines[0]).toBe(
+      "✖ pr-12 restore FAILED after it started: live mount headroom too low for pr-12/round-3.log",
+    );
+    expect(lines[1]).toContain("3 file(s) put back before it stopped, 1 already present");
+    // A count the receipt does not carry is unknown, never a zero.
+    const blind = renderArchiveOp(cmd, {
+      ok: false,
+      reason: "x",
+      result: { ok: false, done: true, outcome: "failed" },
+    });
+    expect(blind[1]).toContain("? file(s) put back before it stopped, ? already present");
+  });
+
+  it("a tick that ran and failed says FAILED with the daemon's figures — not 'refused'", () => {
+    const lines = renderArchiveOp(
+      { command: "archive-run" },
+      {
+        ok: false,
+        reason: "disk full",
+        issuer: "operator",
+        result: {
+          ok: false,
+          reason: "disk full",
+          done: true,
+          mode: "on",
+          state: "failed",
+          backlog: { prs: 3, bytes: 2048, event_rows: 10, delivery_rows: 4 },
+          db: null,
+          files: null,
+          stores: { overseer: null, pi_global: null },
+        },
+      },
+    );
+    expect(lines[0]).toBe("✖ tick FAILED (mode on): disk full");
+    expect(lines.join("\n")).toContain("backlog 3 PR(s)");
+    expect(lines.join("\n")).not.toContain("refused");
   });
 
   it("waits the daemon's own bound plus the message timeout — never less", async () => {

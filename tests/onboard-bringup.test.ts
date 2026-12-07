@@ -388,6 +388,34 @@ describe("bring-up, happy path", () => {
     }
   });
 
+  it("refuses a base-clone name the daemon already mounts or keeps under its app root, before anything runs", async () => {
+    const cfg = join(root, "config.toml");
+    for (const [repo, cloneDir] of [
+      ["acme/wt", ""],
+      ["acme/login", ""],
+      ["acme/web", "dist"],
+      ["acme/web", "a/b"],
+    ] as const) {
+      writeFileSync(
+        cfg,
+        setTomlKey(
+          setTomlKey(exampleConfig, "github", "repo", repo)!,
+          "github",
+          "clone_dir",
+          cloneDir,
+        )!,
+      );
+      for (const noDocker of [false, true]) {
+        const h = harness({ noDocker });
+        const result = await h.engine.runStep(BRINGUP_STEP_ID);
+        expect(result.ok, `${repo} ${cloneDir}`).toBe(false);
+        expect(result.checks.find((c) => c.name === "clone-dir")?.detail).toMatch(/clone_dir/);
+        expect(existsSync(join(root, ".env"))).toBe(false);
+        expect(h.streamed).toEqual([]);
+      }
+    }
+  });
+
   it("refuses a mount path whose whitespace-hash suffix Compose would treat as a comment", async () => {
     const chosen = join(root, "config #team");
     mkdirSync(chosen);
@@ -532,6 +560,15 @@ describe("no Docker where the wizard runs", () => {
     expect(detail).toMatch(/XDG_CONFIG_HOME/);
   });
 
+  it("does not tell the operator that running the step again confirms a host stack it cannot see", async () => {
+    seedChoices({ [UID_CHOICE_KEY]: 1234, [INGRESS_CHOICE_KEY]: "quick" });
+    const h = harness({ noDocker: true });
+    const result = await h.engine.runStep(BRINGUP_STEP_ID);
+    const detail = result.checks.find((c) => c.name === "host-commands")!.detail;
+    expect(detail).not.toMatch(/run this step again to confirm/i);
+    expect(detail).toContain("docker compose ps");
+  });
+
   it("carries the ngrok reserved domain from the project .env into the host .env", async () => {
     seedChoices({ [UID_CHOICE_KEY]: 1234, [INGRESS_CHOICE_KEY]: "ngrok" });
     writeFileSync(
@@ -629,6 +666,16 @@ describe("bring-up failures — every one of them plain and re-runnable", () => 
     expect(result.ok).toBe(false);
     expect(result.failures.join(" ")).toMatch(/run the preflight step/);
     expect(result.failures.join(" ")).toMatch(/WSL2/);
+    expect(h.streamed).toEqual([]);
+  });
+
+  it("uid 0 is red and names preflight's reason — nothing is written or pulled", async () => {
+    // MUTATION: write QCR_UID=0 like any other uid — this fails.
+    const h = harness({ uid: 0 });
+    const result = await h.engine.runStep(BRINGUP_STEP_ID);
+    expect(result.ok).toBe(false);
+    expect(result.failures.join(" ")).toMatch(/uid 0 \(root\)/);
+    expect(existsSync(join(root, ".env"))).toBe(false);
     expect(h.streamed).toEqual([]);
   });
 

@@ -9,6 +9,24 @@ import { dirname } from "node:path";
 export type SessionBridgeStage = "starting" | "ready" | "failed" | "closed";
 
 /**
+ * The marker the inject bridge appends to every wake it delivers, naming the
+ * wake's file. pi records a delivered wake in its USER role, exactly like a
+ * turn the person typed, so this marker is the one thing that tells them
+ * apart: the bridge reads it to recognise its own message in pi's events,
+ * and a reader of a session's transcript (the companion's day rollover)
+ * reads it to keep a delivered wake from being attributed to the person.
+ */
+export function injectMarker(file: string): string {
+  return `<!-- qcr-inject:${file} -->`;
+}
+
+/** `text` with every inject marker removed, and whether it carried one. */
+export function splitInjectMarker(text: string): { text: string; injected: boolean } {
+  const stripped = text.replace(/<!-- qcr-inject:[^\n]*? -->/g, "");
+  return { text: stripped, injected: stripped !== text };
+}
+
+/**
  * What the inject bridge knows about pi's compaction, published
  * beside its `ready` stage. A compaction holds the session's one mailbox: pi
  * refuses every prompt while one runs ("Cannot submit a prompt while

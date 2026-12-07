@@ -38,6 +38,7 @@ import {
   LOCAL_EMBEDDING,
   OPENVIKING_DEFAULTS,
   RETIRED_LOCAL_EMBEDDING,
+  isBareFileName,
   ovConfEmbedder,
   parseConfig,
   resolveOpenVikingPaths,
@@ -45,7 +46,12 @@ import {
 } from "../src/config.js";
 import { appShippedConfigText } from "../src/shippeddefaults.js";
 import { sidecarConfig, startSidecar } from "../src/openviking/sidecar.js";
-import type { SupervisedChild } from "../src/openviking/index.js";
+import {
+  REEMBED_STATUS_FILE,
+  readPublishedReembedStatus,
+  type ReembedModule,
+  type SupervisedChild,
+} from "../src/openviking/index.js";
 import { copiedBeforeTsc, outOfTreeTypeInputs } from "./helpers/out-of-tree-imports.js";
 import { PROCESS_TIMEOUT_MS } from "./helpers/suite-timeouts.js";
 import { waitFor } from "./helpers/wait-for.js";
@@ -442,6 +448,92 @@ describe("memory entrypoint — the boot of a container that only runs OpenVikin
   });
 });
 
+// ---- the health check ---------------------------------------------------------
+
+// sidecar-main serves on config.toml [openviking] port and reads no environment
+// for it, while the image's ENV always carries the default port. The entrypoint
+// records the configured port and the HEALTHCHECK probes the recorded one.
+describe("the health check probes the port the supervisor serves on, executed", () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "qcr-ovhealth-"));
+  });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  /** The HEALTHCHECK's CMD, as the image's shell runs it. */
+  const healthCmd = (): string => {
+    const m = /^HEALTHCHECK [^\n]*\\\n\s*CMD (.+)$/m.exec(dockerfile);
+    expect(m, "HEALTHCHECK … CMD").not.toBeNull();
+    return m![1]!;
+  };
+
+  /** Run the CMD with a fake curl that records the URL it was asked for. */
+  const probe = (home: string): string => {
+    const bin = join(dir, "bin");
+    mkdirSync(bin, { recursive: true });
+    const seen = join(dir, "curl-url");
+    writeFileSync(
+      join(bin, "curl"),
+      `#!/bin/sh\nfor a in "$@"; do case "$a" in http*) printf '%s' "$a" > "${seen}";; esac; done\n`,
+      { mode: 0o755 },
+    );
+    const r = spawnSync("sh", ["-c", healthCmd()], {
+      env: { PATH: `${bin}:${process.env.PATH ?? ""}`, HOME: home, QCR_OPENVIKING_PORT: "1933" },
+      encoding: "utf8",
+    });
+    expect(r.status, r.stderr).toBe(0);
+    return readFileSync(seen, "utf8");
+  };
+
+  /** Run the entrypoint over a stub app whose config.toml says `port`, with
+   * memory switched off so no boot step runs; HOME is the scratch dir. */
+  const boot = (port: number): ReturnType<typeof spawnSync> => {
+    const app = join(dir, "app");
+    mkdirSync(join(app, "dist", "src", "openviking"), { recursive: true });
+    writeFileSync(join(app, "package.json"), '{ "type": "module" }\n');
+    writeFileSync(
+      join(app, "dist", "src", "config.js"),
+      `export const loadConfig = () => ({ openviking: { enabled: false, port: ${port} } });\n`,
+    );
+    writeFileSync(join(app, "dist", "src", "openviking", "sidecar-main.js"), "\n");
+    mkdirSync(join(dir, "home"), { recursive: true });
+    return spawnSync("bash", [join(root, "docker/memory/entrypoint.sh")], {
+      env: {
+        PATH: process.env.PATH ?? "",
+        HOME: join(dir, "home"),
+        QCR_APP_ROOT: app,
+        QCR_OPENVIKING_HOME: join(dir, "ov"),
+        QCR_OPENVIKING_PORT: "1933",
+        QCR_SECRETS: join(dir, "secrets"),
+      },
+      encoding: "utf8",
+    });
+  };
+
+  // MUTATION: drop the entrypoint's `ov_config_value port` (keep the image's
+  // 1933), or probe `${QCR_OPENVIKING_PORT:-1933}` in the HEALTHCHECK again — this fails.
+  it(
+    "a config.toml port other than the image's default is the one probed",
+    { timeout: PROCESS_TIMEOUT_MS },
+    () => {
+      const r = boot(2999);
+      expect(r.status, String(r.stderr)).toBe(0);
+      expect(probe(join(dir, "home"))).toBe("http://127.0.0.1:2999/health");
+    },
+  );
+
+  it(
+    "with no port recorded, the probe falls back to the image's port",
+    { timeout: PROCESS_TIMEOUT_MS },
+    () => {
+      mkdirSync(join(dir, "empty"), { recursive: true });
+      expect(probe(join(dir, "empty"))).toBe("http://127.0.0.1:1933/health");
+    },
+  );
+});
+
 // ---- the ov.conf document --------------------------------------------------
 
 describe("ov.conf — the sidecar renders the document, executed", () => {
@@ -495,7 +587,12 @@ describe("ov.conf — the sidecar renders the document, executed", () => {
         writeFileSync(join(dir, "secrets", "openviking_root_key"), "root-secret\n");
       },
     ],
-    ["local embedder, root key missing (dev fallback, said aloud)", () => undefined],
+    [
+      "local embedder with explicit dev auth",
+      (env) => {
+        env.QCR_OV_AUTH_MODE = "dev";
+      },
+    ],
     [
       "a project .env from an older release names the retired model under local",
       (env) => {
@@ -517,8 +614,10 @@ describe("ov.conf — the sidecar renders the document, executed", () => {
       },
     ],
     [
-      "hosted opt-in with no key file (rendered without one, never switched)",
+      "hosted opt-in with no embedding key file (rendered without one, never switched)",
       (env) => {
+        mkdirSync(join(dir, "secrets"), { recursive: true });
+        writeFileSync(join(dir, "secrets", "openviking_root_key"), "root-secret\n");
         env.QCR_OV_EMBEDDING_PROVIDER = "openai";
         env.QCR_OV_EMBEDDING_MODEL = "text-embedding-3-small";
         env.QCR_OV_EMBEDDING_DIMENSION = "1536";
@@ -573,11 +672,21 @@ describe("ov.conf — the sidecar renders the document, executed", () => {
     expect(conf.extraction_enabled ?? conf.storage?.extraction_enabled).toBeUndefined();
   });
 
-  it("a missing root key degrades to dev mode, said aloud, never wedging", () => {
-    const { conf, warnings } = run(baseEnv());
-    expect(conf.server.auth_mode).toBe("dev");
-    expect(warnings).toContain("Per-user confinement is NOT enforced");
-  });
+  it.each(["local", "openai"])(
+    "a missing root key with %s renders no ov.conf: auth is never dropped to dev",
+    (provider) => {
+      const home = join(dir, "home");
+      mkdirSync(home, { recursive: true });
+      const conf = join(home, "ov.conf");
+      const r = spawnSync(process.execPath, [join(root, "scripts/openviking-ov-conf.mjs")], {
+        env: { ...baseEnv(), QCR_OV_EMBEDDING_PROVIDER: provider, OPENVIKING_CONF: conf },
+        encoding: "utf8",
+      });
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain("refusing to render an unauthenticated server");
+      expect(existsSync(conf)).toBe(false);
+    },
+  );
 
   it("a stale .env model under local is ignored: the pinned model renders, and it says so", () => {
     mkdirSync(join(dir, "secrets"), { recursive: true });
@@ -596,6 +705,8 @@ describe("ov.conf — the sidecar renders the document, executed", () => {
   });
 
   it("turns model-based query planning OFF and bounds embedding concurrency on the knob", () => {
+    mkdirSync(join(dir, "secrets"), { recursive: true });
+    writeFileSync(join(dir, "secrets", "openviking_root_key"), "r\n");
     const { conf } = run(baseEnv());
     expect(conf.retrieval).toEqual({ enable_intent: false });
     expect(conf.embedding.max_concurrent).toBe(2);
@@ -713,6 +824,38 @@ describe("the sidecar's process tree", () => {
     expect({ ...mine, endpoint: "", host: "" }).toEqual({ ...daemonSide, endpoint: "", host: "" });
   });
 
+  // The supervisors' timers are unref'd, so with no child running (the
+  // embedder gate, a restart backoff, a missing binary) nothing of theirs
+  // keeps the sidecar's process alive.
+  // MUTATION: drop the interval startSidecar holds (or unref it) — this fails.
+  it("holds the process open while no child runs, until stop()", async () => {
+    const refTimers = (): number =>
+      process.getActiveResourcesInfo().filter((r) => r === "Timeout").length;
+    const clock = new FakeClock();
+    const before = refTimers();
+    const sidecar = startSidecar({
+      cfg: resolveOpenVikingPaths({ ...OPENVIKING_DEFAULTS }),
+      repoRoot: root,
+      secretsDir: "/nonexistent",
+      bindHost: "0.0.0.0",
+      log: () => {},
+      spawn: () => {
+        throw new Error("nothing spawns: no binary is present");
+      },
+      exists: () => false,
+      schedule: clock.schedule,
+      readOvConf: () => RENDERED_LOCAL,
+      reembedLoad: async () => {
+        throw new Error("no re-embed in this case");
+      },
+    });
+    expect(sidecar.status()).toMatchObject({ running: false });
+    expect(sidecar.status().embedder?.running).toBe(false);
+    expect(refTimers()).toBe(before + 1);
+    await sidecar.stop();
+    expect(refTimers()).toBe(before);
+  });
+
   it("starts the embedder, then the server on the bind address once it serves; stops both on SIGTERM", async () => {
     const clock = new FakeClock();
     const lines: string[] = [];
@@ -770,6 +913,114 @@ describe("the sidecar's process tree", () => {
     expect(status.endpoint).toBeUndefined();
     await sidecar.stop();
     expect(children.map((c) => c.killed)).toEqual([["SIGTERM"], ["SIGTERM"]]);
+  });
+
+  // A daemon under endpoint = remote has no journal: the sidecar publishes its
+  // re-embed block beside the provisioning report, in the directory the two
+  // share, and keeps it current.
+  // MUTATION: drop the publish from startSidecar — no block reaches the
+  // daemon and this fails.
+  it("publishes its re-embed block where the daemon reads it, and republishes on change", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sidecar-reembed-status-"));
+    const clock = new FakeClock();
+    const lines: string[] = [];
+    let journal: ReturnType<ReembedModule["journalStatus"]> = {
+      state: "completed",
+      awaiting_operator: ["companion"],
+      namespaces: { reviewer: { state: "completed" }, companion: { state: "operator" } },
+    };
+    const path = join(dir, REEMBED_STATUS_FILE);
+    const sidecar = startSidecar({
+      cfg: resolveOpenVikingPaths({ ...OPENVIKING_DEFAULTS }),
+      repoRoot: root,
+      secretsDir: "/nonexistent",
+      bindHost: "0.0.0.0",
+      log: (m) => lines.push(m),
+      spawn: () => {
+        throw new Error("nothing spawns: no binary is present");
+      },
+      exists: () => false,
+      schedule: clock.schedule,
+      readOvConf: () => RENDERED_LOCAL,
+      reembedLoad: async () => ({
+        journalStatus: () => journal,
+        configuredEmbedder: () => ({ provider: "openai", model: "m", dimension: 1 }),
+        sameEmbedder: () => true,
+        resume: async () => ({ action: "none", state: "none" }),
+        reindexNamespace: async () => ({ uri: "", status: "failed" }),
+      }),
+      reembedStatusPath: path,
+    });
+    try {
+      // At once: whatever the driver can say yet (it has not loaded the script).
+      expect(readPublishedReembedStatus(path).state).toBe("unknown");
+      await flush();
+      await clock.fire(cfg.openviking.health_interval_s * 1000);
+      expect(readPublishedReembedStatus(path)).toMatchObject({
+        state: "completed",
+        awaiting_operator: ["companion"],
+      });
+      // The operator settles the companion's namespace: the next tick says so.
+      journal = { ...journal, awaiting_operator: [] };
+      await clock.fire(cfg.openviking.health_interval_s * 1000);
+      expect(readPublishedReembedStatus(path).awaiting_operator).toBeUndefined();
+      expect(lines.filter((l) => /could not publish/.test(l))).toEqual([]);
+    } finally {
+      await sidecar.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+    // Stopped: no publish timer is left.
+    expect(clock.live()).toEqual([]);
+  });
+
+  // The server's first start waits for the embedder, so "serving" at boot
+  // would be said before anything listens.
+  // MUTATION: log the serving line in startSidecar (or sidecar-main) right
+  // after the supervisors start — it lands before the server spawns and this
+  // fails.
+  it("says it serves only once the server is ready, never at boot", async () => {
+    const clock = new FakeClock();
+    const lines: string[] = [];
+    let ready = false;
+    const sidecar = startSidecar({
+      cfg: resolveOpenVikingPaths({ ...OPENVIKING_DEFAULTS }),
+      repoRoot: root,
+      secretsDir: "/nonexistent",
+      bindHost: "0.0.0.0",
+      log: (m) => lines.push(m),
+      spawn: () => new FakeChild(4000 + lines.length),
+      fetchFn: async (url) => {
+        const ok = !url.endsWith("/ready") || ready;
+        return {
+          ok,
+          status: ok ? 200 : 503,
+          json: async () => ({ version: cfg.openviking.version }),
+        };
+      },
+      exists: () => true,
+      schedule: clock.schedule,
+      readOvConf: () => RENDERED_LOCAL,
+      reembedLoad: async () => {
+        throw new Error("no re-embed in this case");
+      },
+    });
+    const serving = (): string[] => lines.filter((l) => /memory sidecar serving/.test(l));
+    expect(lines.some((l) => /memory sidecar started/.test(l))).toBe(true);
+    expect(serving()).toEqual([]);
+    await clock.fire(500); // the embedder answers
+    await clock.fire(500); // the gate opens: the server spawns
+    await clock.fire(cfg.openviking.health_interval_s * 1000);
+    await clock.fire(cfg.openviking.health_interval_s * 1000);
+    expect(serving()).toEqual([]); // up, but /ready still fails
+    ready = true;
+    await clock.fire(cfg.openviking.health_interval_s * 1000);
+    await clock.fire(cfg.openviking.health_interval_s * 1000);
+    expect(serving()).toEqual(["openviking: memory sidecar serving :1933 on 0.0.0.0"]);
+    // The entry point cannot know when that is, so it never says it.
+    expect(readFileSync(join(root, "src/openviking/sidecar-main.ts"), "utf8")).not.toMatch(
+      /serving :/,
+    );
+    await sidecar.stop();
   });
 });
 
@@ -995,28 +1246,33 @@ describe("memory entrypoint — executed against a stub app root", () => {
   });
 
   // A stub app root: every boot script records its name, the config module
-  // answers `enabled`, and sidecar-main records the secrets mount it was given.
+  // answers `enabled` and carries the config's own key-file name rule (the
+  // real `isBareFileName`, as built), and sidecar-main records the secrets
+  // mount it was given.
   function boot(
     enabled: boolean,
-    extra: { cfg?: Record<string, unknown>; env?: Record<string, string> } = {},
-  ): { calls: string[]; mount: string } {
+    extra: { cfg?: Record<string, unknown>; env?: Record<string, string>; noRule?: boolean } = {},
+  ): { calls: string[]; mount: string; report: string; stderr: string } {
     const app = join(dir, "app");
     mkdirSync(join(app, "scripts"), { recursive: true });
     mkdirSync(join(app, "dist/src/openviking"), { recursive: true });
     const log = join(dir, "calls.log");
     for (const s of ["openviking-ov-conf", "openviking-reembed", "openviking-provision"]) {
+      // the renderer takes its target and its key file names from the
+      // environment, the others from argv
       writeFileSync(
         join(app, "scripts", `${s}.mjs`),
-        `import { appendFileSync } from "node:fs"; appendFileSync(${JSON.stringify(log)}, "${s} " + process.argv.slice(2).join(" ") + "\\n");\n`,
+        `import { appendFileSync } from "node:fs"; const e = process.env; appendFileSync(${JSON.stringify(log)}, "${s} " + (e.OPENVIKING_CONF ? "OPENVIKING_CONF=" + e.OPENVIKING_CONF + " " : "") + (e.QCR_OV_ROOT_KEY_FILE ? "QCR_OV_ROOT_KEY_FILE=" + e.QCR_OV_ROOT_KEY_FILE + " " : "") + (e.QCR_OV_EMBEDDING_KEY_FILE ? "QCR_OV_EMBEDDING_KEY_FILE=" + e.QCR_OV_EMBEDDING_KEY_FILE + " " : "") + process.argv.slice(2).join(" ") + "\\n");\n`,
       );
     }
     writeFileSync(
       join(app, "dist/src/config.js"),
-      `export const loadConfig = () => ({ openviking: ${JSON.stringify({ enabled, ...extra.cfg })} });\n`,
+      `export const loadConfig = () => ({ openviking: ${JSON.stringify({ enabled, ...extra.cfg })} });\n` +
+        (extra.noRule ? "" : `export ${isBareFileName.toString()}\n`),
     );
     writeFileSync(
       join(app, "dist/src/openviking/sidecar-main.js"),
-      `import { appendFileSync } from "node:fs"; appendFileSync(${JSON.stringify(log)}, "main:" + process.env.QCR_SECRETS_MOUNT + "\\n");\n`,
+      `import { appendFileSync } from "node:fs"; appendFileSync(${JSON.stringify(log)}, "main:" + process.env.QCR_SECRETS_MOUNT + "\\nreport:" + (process.env.QCR_OPENVIKING_PROVISION_REPORT ?? "") + "\\n");\n`,
     );
     writeFileSync(join(app, "package.json"), '{"type":"module"}\n');
     const home = join(dir, "home");
@@ -1036,7 +1292,13 @@ describe("memory entrypoint — executed against a stub app root", () => {
     expect(r.status, r.stderr).toBe(0);
     const calls = existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : [];
     const main = calls.find((c) => c.startsWith("main:")) ?? "";
-    return { calls: calls.filter((c) => !c.startsWith("main:")), mount: main.slice(5) };
+    const report = calls.find((c) => c.startsWith("report:")) ?? "";
+    return {
+      calls: calls.filter((c) => !c.startsWith("main:") && !c.startsWith("report:")),
+      mount: main.slice(5),
+      report: report.slice(7),
+      stderr: r.stderr,
+    };
   }
 
   it(
@@ -1069,6 +1331,196 @@ describe("memory entrypoint — executed against a stub app root", () => {
       );
       expect(fromEnv).toContain(`--root-key-file ${secrets}/env_root`);
       expect(fromEnv).toContain(`--reviewer-key-file ${secrets}/custom_rev`);
+    },
+  );
+
+  // One rule names all three key files: the environment when it names one,
+  // else config.toml's [openviking] *_key_file, else the knob's default.
+  // Compose passes the embedding key file's name through with no default of
+  // its own, so a config-only `embedding_key_file` reaches the ov.conf render.
+  // MUTATION: read OV_EMBEDDING_KEY_FILE from the environment or the default
+  // only again (no config read) — the render gets openai_embeddings_api_key
+  // for a config that names custom_embed, and this fails.
+  // MUTATION: give docker-compose.yml's QCR_OPENVIKING_EMBEDDING_KEY_FILE its
+  // default back — this fails.
+  it(
+    "renders with the embedding and root key file names config.toml sets, unless the environment names them",
+    { timeout: PROCESS_TIMEOUT_MS },
+    () => {
+      const cfg = { embedding_key_file: "custom_embed", root_key_file: "custom_root" };
+      const render = (r: { calls: string[] }): string =>
+        r.calls.find((c) => c.startsWith("openviking-ov-conf")) ?? "";
+      const fromConfig = render(boot(true, { cfg }));
+      expect(fromConfig).toContain("QCR_OV_EMBEDDING_KEY_FILE=custom_embed ");
+      expect(fromConfig).toContain("QCR_OV_ROOT_KEY_FILE=custom_root ");
+      // an environment that names none (compose passes it through empty) is no name
+      const passedEmpty = render(
+        boot(true, {
+          cfg,
+          env: { QCR_OPENVIKING_EMBEDDING_KEY_FILE: "", QCR_OPENVIKING_ROOT_KEY_FILE: "" },
+        }),
+      );
+      expect(passedEmpty).toContain("QCR_OV_EMBEDDING_KEY_FILE=custom_embed ");
+      expect(passedEmpty).toContain("QCR_OV_ROOT_KEY_FILE=custom_root ");
+      // an environment that names one wins
+      const fromEnv = render(
+        boot(true, { cfg, env: { QCR_OPENVIKING_EMBEDDING_KEY_FILE: "env_embed" } }),
+      );
+      expect(fromEnv).toContain("QCR_OV_EMBEDDING_KEY_FILE=env_embed ");
+      expect(fromEnv).toContain("QCR_OV_ROOT_KEY_FILE=custom_root ");
+      // neither: the knob's default
+      expect(render(boot(true))).toContain(
+        `QCR_OV_EMBEDDING_KEY_FILE=${OPENVIKING_DEFAULTS.embedding_key_file} `,
+      );
+      // config.toml's embedding name is held to the key-file rule too, and named as its source
+      const bad = boot(true, { cfg: { embedding_key_file: "../embed" } });
+      expect(bad.calls).toEqual([]);
+      expect(bad.stderr).toContain("config.toml [openviking] embedding_key_file");
+      // compose passes the name through and names no default of its own
+      const compose = read("docker-compose.yml");
+      expect(compose).toMatch(
+        /^\s+QCR_OPENVIKING_EMBEDDING_KEY_FILE: \$\{QCR_OPENVIKING_EMBEDDING_KEY_FILE:-\}$/m,
+      );
+    },
+  );
+
+  // A key file name is joined onto the secrets dir by every boot step, so the
+  // sidecar holds a name to the rule the config load holds `[openviking]
+  // *_key_file` to (config.ts `isBareFileName`), whichever source gave it: the
+  // environment deploy.sh and ansible fill, or config.toml. A name that is not
+  // one plain file name skips the boot steps that would read or write it, with
+  // a line saying which; the sidecar still comes up (degrade, never block).
+  // MUTATION: drop the key-file name check from the memory entrypoint — the
+  // boot provisions `--root-key-file <secrets>/../root` and this fails.
+  it(
+    "refuses a key file name that is not one plain file name in the secrets dir, from the environment or the config",
+    { timeout: PROCESS_TIMEOUT_MS },
+    () => {
+      const bad = ["../root", "keys/root", "a\\b", ".", "..", " padded", "padded ", "nbsp\u00a0"];
+      const cases: Array<[string, string]> = [
+        ...bad.map((name): [string, string] => ["QCR_OPENVIKING_ROOT_KEY_FILE", name]),
+        ["QCR_OPENVIKING_REVIEWER_KEY_FILE", "../rev"],
+        ["QCR_OPENVIKING_REVIEWER_KEY_FILE", "nbsp\u00a0"],
+        ["QCR_OPENVIKING_EMBEDDING_KEY_FILE", "../embed"],
+        ["QCR_OPENVIKING_EMBEDDING_KEY_FILE", "."],
+      ];
+      for (const [knob, name] of cases) {
+        expect(isBareFileName(name), name).toBe(false);
+        const r = boot(true, { env: { [knob]: name } });
+        expect(r.calls, `${knob}=${JSON.stringify(name)}`).toEqual([]);
+        expect(r.stderr).toContain(knob);
+        expect(r.stderr).toContain("boot steps skipped");
+        // the sidecar still comes up
+        expect(r.mount).toBe(join(dir, "secrets"));
+      }
+      // config.toml's names are held to the same rule
+      const fromConfig = boot(true, { cfg: { reviewer_key_file: "../rev" } });
+      expect(fromConfig.calls).toEqual([]);
+      expect(fromConfig.stderr).toContain("reviewer_key_file");
+      // a plain name, from either source, boots as before
+      const plain = boot(true, {
+        cfg: { reviewer_key_file: "rev.key" },
+        env: { QCR_OPENVIKING_ROOT_KEY_FILE: "root.key-2" },
+      });
+      expect(plain.calls.map((c) => c.split(" ")[0])).toEqual([
+        "openviking-ov-conf",
+        "openviking-reembed",
+        "openviking-provision",
+      ]);
+      expect(plain.stderr).not.toContain("boot steps skipped");
+      // a build that cannot answer for the rule proves no name plain
+      const unasked = boot(true, { noRule: true });
+      expect(unasked.calls).toEqual([]);
+      expect(unasked.stderr).toContain("could not be checked");
+    },
+  );
+
+  // Compose passes no QCR_OPENVIKING_PROVISION_USERS: the users are the
+  // mounted config.toml's [openviking] provision_users, as the key file names are.
+  // MUTATION: drop the provision_users read from the memory entrypoint — the
+  // two default users are provisioned and this fails.
+  it(
+    "provisions and journals the users config.toml lists, unless the environment names them",
+    { timeout: PROCESS_TIMEOUT_MS },
+    () => {
+      const cfg = { provision_users: ["reviewer", "ops"] };
+      const users = (r: { calls: string[] }, step: string): string =>
+        /--users (\S+)/.exec(r.calls.find((c) => c.startsWith(step)) ?? "")?.[1] ?? "";
+      const fromConfig = boot(true, { cfg });
+      expect(users(fromConfig, "openviking-provision")).toBe("reviewer,ops");
+      expect(users(fromConfig, "openviking-reembed")).toBe("reviewer,ops");
+      const fromEnv = boot(true, { cfg, env: { QCR_OPENVIKING_PROVISION_USERS: "reviewer" } });
+      expect(users(fromEnv, "openviking-provision")).toBe("reviewer");
+      // an unreadable config keeps the knob's default
+      expect(users(boot(true), "openviking-provision")).toBe("reviewer,companion");
+    },
+  );
+
+  // `prepare` journals the namespace this host re-embeds as pending; the
+  // sidecar's re-embed driver then resumes config.toml's [openviking] user
+  // (src/openviking/reembed.ts). The two must name the same namespace.
+  // MUTATION: pass `--user reviewer` to prepare again — a configured user
+  // other than reviewer is journalled as another key holder's and this fails.
+  it(
+    "journals as pending the namespace the re-embed driver resumes: config.toml's user",
+    { timeout: PROCESS_TIMEOUT_MS },
+    () => {
+      const own = (r: { calls: string[] }): string =>
+        /--user (\S+)/.exec(r.calls.find((c) => c.startsWith("openviking-reembed")) ?? "")?.[1] ??
+        "";
+      expect(own(boot(true, { cfg: { user: "ops", provision_users: ["ops", "companion"] } }))).toBe(
+        "ops",
+      );
+      // an unreadable config keeps the default user
+      expect(own(boot(true))).toBe("reviewer");
+    },
+  );
+
+  // The permanent server opens config.toml's [openviking] config_file
+  // (src/openviking/supervisor.ts); the boot renders, migrates and provisions
+  // against that same file.
+  // MUTATION: render to "$OV_HOME/ov.conf" again — the boot writes a file the
+  // server never opens and this fails.
+  it(
+    "renders, migrates and provisions against the ov.conf the server opens",
+    { timeout: PROCESS_TIMEOUT_MS },
+    () => {
+      const conf = join(dir, "elsewhere", "server.conf");
+      const r = boot(true, { cfg: { config_file: conf } });
+      const call = (step: string): string => r.calls.find((c) => c.startsWith(step)) ?? "";
+      expect(call("openviking-ov-conf")).toContain(`OPENVIKING_CONF=${conf}`);
+      expect(call("openviking-reembed")).toContain(`--config ${conf}`);
+      expect(call("openviking-provision")).toContain(`--config ${conf}`);
+      // with no config to read, the one under the store's home
+      const fallback = boot(true).calls.find((c) => c.startsWith("openviking-provision")) ?? "";
+      expect(fallback).toContain(`--config ${join(dir, "ovhome", "ov.conf")}`);
+    },
+  );
+
+  // The provisioning report is the daemon's to read: it goes to the one
+  // directory the sidecar shares with the daemon (docker-compose.yml,
+  // deploy/qcr-update.sh), never to the image's read-only app root.
+  // MUTATION: drop --report from the provisioning call — the script writes
+  // under the app root and this fails.
+  it(
+    "writes the provisioning report into the directory it shares with the daemon",
+    { timeout: PROCESS_TIMEOUT_MS },
+    () => {
+      const provision = (r: { calls: string[] }): string =>
+        r.calls.find((c) => c.startsWith("openviking-provision")) ?? "";
+      expect(provision(boot(true))).toContain("--report /opt/quickreview/report/provision.json");
+      const elsewhere = join(dir, "report.json");
+      expect(
+        provision(boot(true, { env: { QCR_OPENVIKING_PROVISION_REPORT: elsewhere } })),
+      ).toContain(`--report ${elsewhere}`);
+      // The supervisor is told the same path: it publishes the re-embed block
+      // beside the report (src/openviking/sidecar-main.ts).
+      // MUTATION: drop the QCR_OPENVIKING_PROVISION_REPORT export before the
+      // exec — this fails.
+      expect(boot(true).report).toBe("/opt/quickreview/report/provision.json");
+      expect(boot(true, { env: { QCR_OPENVIKING_PROVISION_REPORT: elsewhere } }).report).toBe(
+        elsewhere,
+      );
     },
   );
 

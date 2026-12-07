@@ -58203,18 +58203,18 @@
   },
   {
    "file": "bench/aacr/docs/DIGITALOCEAN.md",
-   "anchor": "tier runs as asked. Prices: $2.00 input",
+   "anchor": "tier runs as asked. Prices: $4.00 input",
    "tokens": [
-    "2.00",
-    "10.00"
+    "4.00",
+    "20.00"
    ],
    "why": "third-party list prices and model limits"
   },
   {
    "file": "bench/aacr/docs/DIGITALOCEAN.md",
-   "anchor": "$0.10 cached input per 1M tokens until",
+   "anchor": "$0.20 cached input per 1M tokens from",
    "tokens": [
-    "0.10",
+    "0.20",
     "1M"
    ],
    "why": "third-party list prices and model limits"
@@ -66683,7 +66683,7 @@
   },
   {
    "file": "bench/aacr/docs/PROMPTS.md",
-   "anchor": "arm's prose-parsed view (\u00a76.5) instead of its empty structured file.",
+   "anchor": "arm's prose-parsed view (\u00a76.5) instead of its empty",
    "tokens": [
     "6.5"
    ],

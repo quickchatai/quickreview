@@ -143,6 +143,10 @@ export interface RoundFindingRow {
   finding_key: string;
   path: string | null;
   line: number | null;
+  /** `LEFT` when `line` numbers the base's side of the diff, not the
+   * reviewed head's; null on the default right side and on a row recorded
+   * before the column. Absent on a row built outside the store. */
+  side?: string | null;
   lens: string;
   tier: string | null;
   /** 1 when the lens is not in the round's plan — the add protocol ran it. */
@@ -166,6 +170,10 @@ export interface RoundFindingRow {
   /** Canonical lens ids, a JSON array (`packages/pi-plugin/src/lensids.ts`). Null
    * only on a row the boot migration has not reached yet. */
   lens_ids: string | null;
+  /** A security candidate's outcome as the validator wrote it, on the closed
+   * set (`packages/pi-plugin/src/secevidence.ts`); null when the entry carried
+   * none, and on a row recorded before the column. */
+  security_outcome?: string | null;
 }
 
 /** One prior finding a follow-up round was handed, or reported on
@@ -194,6 +202,8 @@ export interface RoundFindingInput {
   key: string;
   path?: string | null;
   line?: number | null;
+  /** `LEFT` for a left-side anchor; anything else is the right side. */
+  side?: string | null;
   lens?: string | null;
   tier?: string | null;
   severity?: string | null;
@@ -209,6 +219,7 @@ export interface RoundFindingInput {
   raised_in_round?: number | null;
   thread_id?: number | null;
   title?: string | null;
+  security_outcome?: string | null;
 }
 
 /**

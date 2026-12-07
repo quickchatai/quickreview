@@ -6,20 +6,28 @@
 // reports progress and, when the run is over, the findings JSON the review
 // printed; `stop` cancels. Exit codes match `qcr scan`: 0 done, 1 refused
 // (failed, stopped, no such run, a target already under review), 2 usage,
-// 3 `status --wait` gave up at its `--timeout`.
+// 3 `status --wait` gave up: at its `--timeout`, or when it lost sight of a
+// container run (`CONTAINER_BEAT_STALE_MS`, src/containerbeat.ts).
 //
 // The registry lives under `home`: `runs/<id>/` holds run.json (what was
 // asked), output.jsonl (what the review printed), exit.json (written by the
-// child when it ends) and stopped.json (written by `stop`); `locks/<hash>.json`
-// names the run that holds a target. A lock whose run is over or dead is
-// stale and is replaced, so a crash never wedges a target.
+// child when it ends) and stopped.json (written by `stop`, once);
+// `locks/<hash>/` is a target's claim, a directory whose one entry is named
+// after the run that holds it. A claim whose run is over or dead is stale and
+// is replaced, so a crash never wedges a target. Claiming, freeing and
+// replacing are each atomic (`claimTarget`, `releaseLock`): nothing frees a
+// claim another run has made since it looked. The driver reads the run's
+// arguments again, later: the target its review resolves must be the one the
+// start locked (`confirmLocked`, a branch checked out or a diff rewritten
+// meanwhile is another), or the run ends refused before it spends.
 //
 // A frozen driver (a synchronous loop stops every timer and signal handler in
 // it) is beyond its own deadline's reach. `start` therefore also launches a
 // watchdog, a second small process of its own group: it reads the driver's
 // heartbeat (packages/pi-plugin/src/heartbeat.ts) and kills the driver's group, and the pi groups
 // the beat names, once the deadline plus a grace has passed and the beat has
-// stopped advancing.
+// stopped advancing, or once a `stop` has had its grace and the driver is
+// still there (the stop's SIGTERM is never heard by a frozen loop).
 //
 // In the release image a run is a container of its own, started by the
 // host wrapper (scripts/qcr-host.sh): `start` is a short call that only claims
@@ -38,7 +46,7 @@
 // to state (packages/pi-plugin/src/localreview.ts `reviewForContract`). The
 // contract a run was started under is kept in its record, so its driver
 // refuses such a review before it spends anything.
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   appendFileSync,
@@ -48,7 +56,10 @@ import {
   openSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
+  rmdirSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, extname, join, resolve } from "node:path";
@@ -66,13 +77,19 @@ import {
   reviewForContract,
 } from "@quickchatai/pi-quickreview/src/localreview.js";
 import { latestLiveRound, viewRound } from "@quickchatai/pi-quickreview/src/live/read.js";
-import { lensActivityLine, lensElapsedMs } from "@quickchatai/pi-quickreview/src/live/lensline.js";
+import {
+  lensActivityLine,
+  lensElapsedMs,
+  lensesInStages,
+} from "@quickchatai/pi-quickreview/src/live/lensline.js";
 import { parsePrTarget } from "@quickchatai/pi-quickreview/src/prtarget.js";
+import type { ResolvedTargetId } from "@quickchatai/pi-quickreview/src/reviewtarget.js";
 import {
   unknownProfile,
   type ProfilePlace,
 } from "@quickchatai/pi-quickreview/src/profilelookup.js";
-import { parseReviewArgs } from "./reviewargs.js";
+import { CONTAINER_BEAT_STALE_MS, containerBeatStale } from "./containerbeat.js";
+import { parseReviewArgs, type ReviewCommand } from "./reviewargs.js";
 import {
   REVIEW_SCHEMA_VERSION,
   withSchemaVersion,
@@ -95,7 +112,10 @@ export interface DetachDeps {
   now: () => number;
   sleep: (ms: number) => Promise<void>;
   newId: () => string;
-  alive: (pid: number) => boolean;
+  /** Is the process with this pid alive and, when `start` is given, the one
+   * that started then (`processStart`)? A pid the system has since handed
+   * to another process is not the run's. Production: `processAlive`. */
+  alive: (pid: number, start?: string) => boolean;
   /** Signal a run's whole process group. */
   kill: (pid: number, signal: NodeJS.Signals) => void;
   /** Which target a `start` is of, without running anything. */
@@ -106,19 +126,23 @@ export interface DetachDeps {
    * `status` is where that refusal shows. */
   profiles?: { root: string; homes: readonly ProfilePlace[] };
   /** Start the detached child; it must outlive this process. A run whose
-   * container is its process returns no pid, and the container's name. */
+   * container is its process returns no pid, and the container's name; a
+   * process's `start` (`processStart`) is what tells it from a later process
+   * given the same pid. */
   launch: (l: {
     runId: string;
     dir: string;
     key: string;
     argv: string[];
-  }) => { ok: true; pid: number | null; container?: string } | { ok: false; error: string };
+  }) =>
+    | { ok: true; pid: number | null; container?: string; start?: string }
+    | { ok: false; error: string };
   /** The names of the review containers that are up, for runs that are one
    * (null: not told, so such a run is taken to be alive). */
   liveContainers?: () => ReadonlySet<string> | null;
   /** Start the run's watchdog once the child has a pid. A failure to start it
    * leaves the run without that backstop, which is no reason to refuse it. */
-  watch?: (w: { dir: string; key: string; pid: number }) => void;
+  watch?: (w: { dir: string; key: string; pid: number; start?: string }) => void;
 }
 
 export type RunState = "running" | "done" | "failed" | "stopped";
@@ -129,6 +153,11 @@ interface RunRecord {
   label: string;
   argv: string[];
   pid: number | null;
+  /** When the process with `pid` started (`processStart`), so a later process
+   * the system gives the same pid is never taken for this run's driver.
+   * Absent: the launch could not read it (or the run predates it), and the
+   * pid alone stands for the driver. */
+  pid_start?: string;
   /** The container that is this run, when it is one (the release image). */
   container?: string;
   /** The contract the start named, when it named one: the run's driver
@@ -156,7 +185,7 @@ export function liveContainersFromEnv(
 
 /** Whether a run is still going, by the pid it has or by the container it is. */
 export function runIsAlive(
-  run: { pid: number | null; container?: string; started_at?: number },
+  run: { pid: number | null; pid_start?: string; container?: string; started_at?: number },
   deps: Pick<DetachDeps, "alive" | "liveContainers"> & { now?: () => number },
 ): boolean {
   if (run.container !== undefined) {
@@ -176,14 +205,70 @@ export function runIsAlive(
       deps.now === undefined ||
       deps.now() - run.started_at < CONTAINER_START_GRACE_MS
     );
-  return deps.alive(run.pid);
+  // the process that has the pid now, only when it is the one the launch started
+  return deps.alive(run.pid, run.pid_start);
+}
+
+/** The start time of a `/proc/<pid>/stat` line (its 22nd field), read after
+ * the command name, which may itself hold spaces and parentheses. */
+export function startFromProcStat(stat: string): string | null {
+  const close = stat.lastIndexOf(")");
+  if (close < 0) return null;
+  const v = stat
+    .slice(close + 1)
+    .trim()
+    .split(/\s+/)[19];
+  return v !== undefined && /^\d+$/.test(v) ? v : null;
+}
+
+/** When the process with this pid started, as the system records it: what
+ * tells it from a later process given the same pid (Linux: the start time in
+ * /proc; elsewhere `ps -o lstart=`). Null when it cannot be read: there is no
+ * such process, or no way to read it here. */
+export function processStart(
+  pid: number,
+  platform: NodeJS.Platform = process.platform,
+): string | null {
+  try {
+    if (platform === "linux") return startFromProcStat(readFileSync(`/proc/${pid}/stat`, "utf8"));
+    const out = execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    return out === "" ? null : out;
+  } catch {
+    return null;
+  }
+}
+
+/** Is the process with this pid alive and, when `start` is given, the one that
+ * started then? A pid can be handed to a new process once its own has ended,
+ * so a run that recorded its driver's start never takes another process for it
+ * (nor signals that process's group). */
+export function processAlive(pid: number, start?: string): boolean {
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+  return start === undefined || processStart(pid) === start;
 }
 
 type Liveness = Pick<DetachDeps, "alive" | "liveContainers" | "now">;
 
 const runsDir = (home: string): string => join(home, "runs");
-const lockPath = (home: string, key: string): string =>
-  join(home, "locks", `${createHash("sha256").update(key).digest("hex").slice(0, 20)}.json`);
+const lockName = (key: string): string =>
+  createHash("sha256").update(key).digest("hex").slice(0, 20);
+/** A target's claim: a directory holding one entry, `<run id>.json`
+ * (`{ run_id, at }`), named after the run that holds it. */
+const claimPath = (home: string, key: string): string => join(home, "locks", lockName(key));
+const holderEntry = (runId: string): string => `${runId}.json`;
+/** A target's claim as an older build made it: one file naming its run. Read
+ * only, by `start` (tests/legacy-acceptance.test.ts, fold 13). */
+const legacyLockPath = (home: string, key: string): string =>
+  join(home, "locks", `${lockName(key)}.json`);
+/** A run id safe as a file name: the registry's own and the host wrapper's. */
+const RUN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 function readJson<T>(path: string): T | null {
   try {
@@ -193,31 +278,114 @@ function readJson<T>(path: string): T | null {
   }
 }
 
+/**
+ * Claim a target for `runId`: true when the claim is now this run's, false
+ * when another claim stands. The claim is prepared whole under a private name
+ * and renamed into place, which fails while a claim with an entry is there, so
+ * a claim is never seen half made, and two starts never both win it. An empty
+ * claim directory (a free cut short between its two steps) is no claim: the
+ * rename replaces it.
+ */
+function claimTarget(home: string, key: string, runId: string, at: number): boolean {
+  // the run id is new, so this name is no one else's
+  const prep = join(home, "locks", `.claim-${runId}`);
+  mkdirSync(prep, { recursive: true });
+  writeFileSync(join(prep, holderEntry(runId)), JSON.stringify({ run_id: runId, at }));
+  try {
+    renameSync(prep, claimPath(home, key));
+    return true;
+  } catch {
+    rmSync(prep, { recursive: true, force: true });
+    return false;
+  }
+}
+
+/** The run holding a target's claim, by its entry's name, and when it
+ * claimed; null when no claim stands. An empty claim directory is removed on
+ * the way (only while it is empty, so never a claim made since). */
+function claimHolder(home: string, key: string): { run_id: string; at?: number } | null {
+  const dir = claimPath(home, key);
+  let entries: string[];
+  try {
+    entries = readdirSync(dir);
+  } catch {
+    return null;
+  }
+  const entry = entries.find((e) => e.endsWith(".json"));
+  if (entry === undefined) {
+    if (entries.length === 0) {
+      try {
+        rmdirSync(dir);
+      } catch {
+        // claimed meanwhile, or already gone
+      }
+    }
+    return null;
+  }
+  const at = readJson<{ at?: unknown }>(join(dir, entry))?.at;
+  return { run_id: entry.slice(0, -".json".length), ...(typeof at === "number" ? { at } : {}) };
+}
+
+/** Free a target's claim, but only while it is `runId`'s: once a run reads as
+ * over (stopped, or its driver gone) a new start may claim its target, and
+ * that claim is the newer run's to free. Atomic, by ownership: the run's own
+ * entry is removed by its name, which no other run's claim holds, and then
+ * the directory only while it is empty, which a claim published since never
+ * is. A start replacing a stale claim frees it the same way, on the stale
+ * run's behalf. */
+function releaseLock(home: string, key: string, runId: string): void {
+  if (!RUN_ID_RE.test(runId)) return;
+  const dir = claimPath(home, key);
+  try {
+    unlinkSync(join(dir, holderEntry(runId)));
+  } catch {
+    return; // not this run's claim (any more)
+  }
+  try {
+    rmdirSync(dir);
+  } catch {
+    // a newer claim was published over the emptied one
+  }
+}
+
+/** A target's lock key, from the target as it resolves: what `start` claims,
+ * and what the run's driver checks the target its review resolved against
+ * (`confirmLocked`). GitHub names one repository in any case, and the PR
+ * target's own check compares the spellings so (prtarget.ts
+ * `parsePrTarget`): `Owner/Repo#5` and `owner/repo#5` are one claim. A diff
+ * is its text, as the review reads it (UTF-8). */
+export function targetKey(t: ResolvedTargetId): string {
+  if (t.kind === "pr") return `pr:${t.repo.toLowerCase()}#${t.number}`;
+  if (t.kind === "diff") return `diff:${createHash("sha1").update(t.text).digest("hex")}`;
+  return `${t.kind}:${t.repo}@${t.branch}`;
+}
+
+/** The driver's check of the target its review resolved against the one its
+ * start locked (`key`): the review reads its arguments again, later, and a
+ * branch checked out or a diff file rewritten meanwhile is another target,
+ * which this run neither claimed nor may review under that claim. */
+export function confirmLocked(key: string): (resolved: ResolvedTargetId) => string | null {
+  return (resolved) => {
+    const now = targetKey(resolved);
+    if (now === key) return null;
+    return resolved.kind === "diff"
+      ? "the diff changed after this review was started: start it again to review it as it is now"
+      : `the target changed after this review was started: it was ${key}, its arguments now name ${now}; start it again to review that`;
+  };
+}
+
 /** The target a review is of, from its arguments alone (git only; no network). */
 export function identifyTarget(rest: readonly string[], cwd: string): Identified {
-  let pr: string | undefined;
-  let repo: string | undefined;
-  let uncommitted = false;
-  let diff: string | undefined;
-  let base: string | undefined;
-  for (let i = 0; i < rest.length; i++) {
-    const a = rest[i]!;
-    if (a === "--repo") repo = rest[++i];
-    else if (a === "--base") base = rest[++i];
-    else if (a === "--uncommitted") uncommitted = true;
-    else if (a === "--diff") diff = rest[++i];
-    // A flag's value is never the target: `--model 5` names no pull request.
-    else if (
-      a === "--key" ||
-      a === "--limit" ||
-      a === "--to" ||
-      a === "--out" ||
-      a === "--model" ||
-      a === "--profile"
-    )
-      i++;
-    else if (/^#?\d+$/.test(a) || /^https?:\/\//.test(a)) pr = a;
+  // The foreground verb's own grammar (reviewargs.ts), so the two never
+  // disagree on which token is the target and which is a flag's value.
+  let cmd: ReviewCommand;
+  try {
+    cmd = parseReviewArgs(rest);
+  } catch (err) {
+    return { ok: false, error: (err instanceof Error ? err.message : String(err)).slice(0, 400) };
   }
+  if (cmd.help) return { ok: false, error: DETACHED_USAGE };
+  const { pr, repo, uncommitted, diff, base } = cmd;
   if (diff !== undefined) {
     // a detached child has no stdin to read the diff from
     if (diff === "-")
@@ -227,12 +395,8 @@ export function identifyTarget(rest: readonly string[], cwd: string): Identified
           "a piped diff cannot run detached: run `qcr review --diff -` in the foreground, or `qcr review start --diff FILE`",
       };
     try {
-      const text = readFileSync(resolve(cwd, diff));
-      return {
-        ok: true,
-        key: `diff:${createHash("sha1").update(text).digest("hex")}`,
-        label: `the diff ${diff}`,
-      };
+      const text = readFileSync(resolve(cwd, diff), "utf8");
+      return { ok: true, key: targetKey({ kind: "diff", text }), label: `the diff ${diff}` };
     } catch (err) {
       return {
         ok: false,
@@ -250,18 +414,23 @@ export function identifyTarget(rest: readonly string[], cwd: string): Identified
       ...(repo !== undefined ? { repo } : {}),
     });
     if (!p.ok) return { ok: false, error: p.error };
-    return { ok: true, key: `pr:${p.repo}#${p.number}`, label: `PR ${p.repo}#${p.number}` };
+    return {
+      ok: true,
+      key: targetKey({ kind: "pr", repo: p.repo, number: p.number }),
+      label: `PR ${p.repo}#${p.number}`,
+    };
   }
   const r = uncommitted ? resolveUncommitted(cwd) : resolveBranch(cwd, base);
   if (!r.ok) return { ok: false, error: r.error };
   const t = r.target;
+  const key = targetKey({
+    kind: uncommitted ? "uncommitted" : "branch",
+    repo: t.repo,
+    branch: t.branch,
+  });
   return uncommitted
-    ? {
-        ok: true,
-        key: `uncommitted:${t.repo}@${t.branch}`,
-        label: `uncommitted changes on ${t.branch}`,
-      }
-    : { ok: true, key: `branch:${t.repo}@${t.branch}`, label: `${t.branch} against ${t.base}` };
+    ? { ok: true, key, label: `uncommitted changes on ${t.branch}` }
+    : { ok: true, key, label: `${t.branch} against ${t.base}` };
 }
 
 interface Observed {
@@ -277,7 +446,7 @@ interface Observed {
 
 function observe(home: string, runId: string, deps: Liveness): Observed | null {
   // a run id from the command line never leaves the registry
-  if (!/^[A-Za-z0-9._-]+$/.test(runId) || runId.startsWith(".")) return null;
+  if (!RUN_ID_RE.test(runId)) return null;
   const dir = join(runsDir(home), runId);
   const run = readJson<RunRecord>(join(dir, "run.json"));
   if (run === null) return null;
@@ -318,12 +487,16 @@ function observe(home: string, runId: string, deps: Liveness): Observed | null {
   return { run, dir, state, exitCode: exit?.code ?? null, endedAt, result };
 }
 
+/** Every run in the registry, oldest first. No runs directory is a registry
+ * that never started one: none. A runs directory that cannot be read is not
+ * an empty one: that throws, with why. */
 function allRuns(home: string, deps: Liveness): Observed[] {
-  let ids: string[] = [];
+  let ids: string[];
   try {
     ids = readdirSync(runsDir(home));
-  } catch {
-    return [];
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw err;
   }
   return ids
     .map((id) => observe(home, id, deps))
@@ -378,8 +551,7 @@ function progress(dir: string, now: number): Progress | null {
     );
     if (stages) {
       known = true;
-      for (const c of stages.calls ?? [])
-        if (c.kind === "lens") for (const a of c.agents ?? []) started.add(a);
+      for (const a of lensesInStages(stages)) started.add(a);
     }
     const ref = latestLiveRound(join(work, d));
     const snapshot = ref ? viewRound(ref).snapshot : undefined;
@@ -450,7 +622,8 @@ export interface RunView {
 }
 
 /** Every run in the registry at `home`, oldest first, each as `status`
- * reports it: what a host re-attaches to after a restart. */
+ * reports it: what a host re-attaches to after a restart. Throws when the
+ * registry's runs cannot be read (allRuns). */
 export function listRunViews(home: string, deps: Liveness): RunView[] {
   return allRuns(home, deps).map((o) => ({ view: view(o, deps.now()), argv: o.run.argv }));
 }
@@ -504,21 +677,44 @@ export async function runDetachedVerb(
   }
   if (timeout !== undefined && !wait) return usage("--timeout needs --wait");
 
-  const o =
-    id !== undefined ? observe(deps.home, id, deps) : (allRuns(deps.home, deps).at(-1) ?? null);
+  let o: Observed | null;
+  try {
+    o = id !== undefined ? observe(deps.home, id, deps) : (allRuns(deps.home, deps).at(-1) ?? null);
+  } catch (err) {
+    // a registry that cannot be read is never one with no run in it
+    return refuse([
+      `can't read the review runs in ${deps.home}: ${err instanceof Error ? err.message : String(err)}`,
+    ]);
+  }
   if (o === null) return refuse([id ? `no review run ${id}` : "no review run to report on"]);
 
   if (verb === "stop") {
     if (o.state !== "running")
       return refuse([`review ${o.run.run_id} is not running (${o.state})`]);
-    writeFileSync(join(o.dir, "stopped.json"), JSON.stringify({ at: deps.now() }));
+    // The stop is made once: its mark is created exclusively, and a stop that
+    // finds one there is as late as one that read the run stopped.
     try {
-      // a container run has no pid: the wrapper stops the container after this
-      if (o.run.pid !== null) deps.kill(o.run.pid, "SIGTERM");
+      writeFileSync(join(o.dir, "stopped.json"), JSON.stringify({ at: deps.now() }), {
+        flag: "wx",
+      });
+    } catch {
+      return refuse([`review ${o.run.run_id} is not running (stopped)`]);
+    }
+    // The driver is signalled only while it is still the run's own live
+    // process, checked again right before the signal: one that has ended since
+    // this stop read it running (its exit written, or its pid handed to
+    // another process) is never signalled. A kill cannot be one step with that
+    // check (Node has no process handle to signal through), so this is the
+    // narrowest the window gets. A container run has no pid: the wrapper
+    // stops the container after this.
+    try {
+      const pid = o.run.pid;
+      if (pid !== null && !existsSync(join(o.dir, "exit.json")) && deps.alive(pid, o.run.pid_start))
+        deps.kill(pid, "SIGTERM");
     } catch {
       // already gone
     }
-    rmSync(lockPath(deps.home, o.run.key), { force: true });
+    releaseLock(deps.home, o.run.key, o.run.run_id);
     return emit(0, `Stopped review ${o.run.run_id}.`, {
       ok: true,
       run_id: o.run.run_id,
@@ -528,12 +724,27 @@ export async function runDetachedVerb(
 
   let cur = o;
   const t0 = deps.now();
+  const deadline = timeout !== undefined ? t0 + timeout * 1000 : undefined;
   while (wait && cur.state === "running") {
-    if (timeout !== undefined && deps.now() - t0 >= timeout * 1000) {
+    const left = deadline === undefined ? POLL_MS : deadline - deps.now();
+    if (left <= 0) {
       const v = view(cur, deps.now());
       return emit(3, `${text(v)}\nstill running after ${timeout}s`, { ...v, timed_out: true });
     }
-    await deps.sleep(POLL_MS);
+    // A container run's listing is as old as this call: once its driver has
+    // stopped beating, the wait cannot tell a container that is gone from one
+    // that is busy, and gives up for a fresh call, with a fresh list, to ask.
+    if (cur.run.container !== undefined && containerBeatStale(cur.dir, t0, deps.now())) {
+      const v = view(cur, deps.now());
+      return emit(
+        3,
+        `${text(v)}\nstopped waiting: its driver has written no heartbeat for ${CONTAINER_BEAT_STALE_MS / 1000}s, ` +
+          `and this call cannot see whether its container is still up; \`qcr review status ${cur.run.run_id}\` asks again`,
+        { ...v, timed_out: true },
+      );
+    }
+    // The last sleep ends at the deadline, never a whole poll past it.
+    await deps.sleep(Math.min(POLL_MS, left));
     cur = observe(deps.home, cur.run.run_id, deps) ?? cur;
   }
   const v = view(cur, deps.now());
@@ -577,28 +788,37 @@ function start(
   const id = deps.identify(rest);
   if (!id.ok) return refuse([id.error]);
   const runId = deps.newId();
+  if (!RUN_ID_RE.test(runId)) return refuse([`the run id ${runId} is not a usable name`]);
   if (existsSync(join(runsDir(deps.home), runId)))
     return refuse([`the run id ${runId} is already used`]);
-  const lock = lockPath(deps.home, id.key);
-  mkdirSync(dirname(lock), { recursive: true });
+  const alreadyRunning = (o: Observed): number =>
+    refuse([
+      `a review of ${id.label} is already running (run ${o.run.run_id}): ` +
+        `\`qcr review status ${o.run.run_id}\` follows it, \`qcr review stop ${o.run.run_id}\` cancels it`,
+    ]);
+  // A claim an older build made (one file naming its run) still holds the
+  // target while its run is running; that build's own run frees it.
+  const older = readJson<{ run_id?: unknown }>(legacyLockPath(deps.home, id.key))?.run_id;
+  if (typeof older === "string") {
+    const o = observe(deps.home, older, deps);
+    if (o !== null && o.state === "running") return alreadyRunning(o);
+  }
+  mkdirSync(join(deps.home, "locks"), { recursive: true });
   for (let attempt = 0; ; attempt++) {
-    try {
-      writeFileSync(lock, JSON.stringify({ run_id: runId, at: deps.now() }), { flag: "wx" });
-      break;
-    } catch {
-      const held = readJson<{ run_id: string; at?: number }>(lock);
-      const o = held ? observe(deps.home, held.run_id, deps) : null;
-      // a starter that has the lock and has not yet published its run
-      if (o === null && held?.at !== undefined && deps.now() - held.at < CONTAINER_START_GRACE_MS)
+    if (claimTarget(deps.home, id.key, runId, deps.now())) break;
+    const held = claimHolder(deps.home, id.key);
+    if (held !== null) {
+      const o = observe(deps.home, held.run_id, deps);
+      // a starter that has the claim and has not yet published its run
+      if (o === null && held.at !== undefined && deps.now() - held.at < CONTAINER_START_GRACE_MS)
         return refuse(["another start of this review is in progress; try again"]);
-      if (o !== null && o.state === "running")
-        return refuse([
-          `a review of ${id.label} is already running (run ${o.run.run_id}): ` +
-            `\`qcr review status ${o.run.run_id}\` follows it, \`qcr review stop ${o.run.run_id}\` cancels it`,
-        ]);
-      if (attempt > 0) return refuse(["could not claim the review target; try again"]);
-      rmSync(lock, { force: true });
+      if (o !== null && o.state === "running") return alreadyRunning(o);
     }
+    if (attempt > 0) return refuse(["could not claim the review target; try again"]);
+    // Stale: freed on its run's behalf, by ownership (`releaseLock`), so only
+    // while it is still that run's claim: a claim another start has made since
+    // this one looked stands, and the next attempt reads it.
+    if (held !== null) releaseLock(deps.home, id.key, held.run_id);
   }
   const dir = join(runsDir(deps.home), runId);
   mkdirSync(dir, { recursive: true });
@@ -614,7 +834,7 @@ function start(
   writeFileSync(join(dir, "run.json"), JSON.stringify(run));
   const l = deps.launch({ runId, dir, key: id.key, argv: [...rest] });
   if (!l.ok) {
-    rmSync(lock, { force: true });
+    releaseLock(deps.home, id.key, runId);
     rmSync(dir, { recursive: true, force: true });
     return refuse([`the review could not be started: ${l.error}`]);
   }
@@ -623,11 +843,18 @@ function start(
     JSON.stringify({
       ...run,
       pid: l.pid,
+      ...(l.pid !== null && l.start !== undefined ? { pid_start: l.start } : {}),
       ...(l.container !== undefined ? { container: l.container } : {}),
     }),
   );
   try {
-    if (l.pid !== null) deps.watch?.({ dir, key: id.key, pid: l.pid });
+    if (l.pid !== null)
+      deps.watch?.({
+        dir,
+        key: id.key,
+        pid: l.pid,
+        ...(l.start !== undefined ? { start: l.start } : {}),
+      });
   } catch {
     // see DetachDeps.watch
   }
@@ -650,13 +877,21 @@ export function readContainerRun(
   runId: string,
   container: string,
 ): { dir: string; key: string; argv: string[]; contract?: number } | null {
-  if (!/^[A-Za-z0-9._-]+$/.test(runId) || runId.startsWith(".")) return null;
+  if (!RUN_ID_RE.test(runId)) return null;
   const dir = join(runsDir(home), runId);
   const run = readJson<RunRecord>(join(dir, "run.json"));
   if (run === null || run.container !== container) return null;
   if (existsSync(join(dir, "exit.json")) || existsSync(join(dir, "stopped.json"))) return null;
   const contract = contractOf(run);
   return { dir, key: run.key, argv: run.argv, ...(contract !== undefined ? { contract } : {}) };
+}
+
+/** The container a run is, when it is one (a run the release image's host
+ * wrapper started): `stop` only marks such a run, and the wrapper stops its
+ * container. Null for a run with a process of its own, or no such run. */
+export function runContainer(home: string, runId: string): string | null {
+  if (!RUN_ID_RE.test(runId)) return null;
+  return readJson<RunRecord>(join(runsDir(home), runId, "run.json"))?.container ?? null;
 }
 
 function contractOf(run: RunRecord | null): number | undefined {
@@ -681,7 +916,7 @@ export function launchDetached(o: {
   cwd?: string;
   /** The log file in `dir`; default driver.log. */
   log?: string;
-}): { ok: true; pid: number } | { ok: false; error: string } {
+}): { ok: true; pid: number; start?: string } | { ok: false; error: string } {
   try {
     const fd = openSync(join(o.dir, o.log ?? "driver.log"), "a");
     const child = spawn(o.command, o.args, {
@@ -691,10 +926,19 @@ export function launchDetached(o: {
       ...(o.cwd !== undefined ? { cwd: o.cwd } : {}),
     });
     closeSync(fd);
-    child.on("error", () => {});
+    // an asynchronous spawn failure (ENOENT, EACCES) keeps its cause in the log
+    child.on("error", (err) => {
+      try {
+        appendFileSync(join(o.dir, o.log ?? "driver.log"), `launch failed: ${err.message}\n`);
+      } catch {
+        /* the run's directory is gone: nothing to tell */
+      }
+    });
     child.unref();
     if (child.pid === undefined) return { ok: false, error: "no process was created" };
-    return { ok: true, pid: child.pid };
+    // read at once, while the child is certainly the process with this pid
+    const start = processStart(child.pid);
+    return { ok: true, pid: child.pid, ...(start !== null ? { start } : {}) };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
@@ -761,9 +1005,7 @@ export async function runDetachedChild(o: {
   }
   writeFileSync(join(o.dir, "exit.json"), JSON.stringify({ code, at: Date.now() }));
   // only this run's own claim: a stop frees the lock for a newer run
-  const lock = lockPath(dirname(dirname(o.dir)), o.key);
-  if (readJson<{ run_id?: string }>(lock)?.run_id === basename(o.dir))
-    rmSync(lock, { force: true });
+  releaseLock(dirname(dirname(o.dir)), o.key, basename(o.dir));
 }
 
 // ---- the watchdog ----------------------------------------------------------------
@@ -773,48 +1015,68 @@ export async function runDetachedChild(o: {
 export const WATCHDOG_GRACE_MS = 30_000;
 /** A beat older than this has stopped advancing (the driver writes every 2 s). */
 export const WATCHDOG_STALE_MS = 15_000;
+/** How long a driver has to end once `stop` asked it to (its SIGTERM aborts
+ * and disposes the sessions, then exits): a driver still there after it did
+ * not hear the stop, as a frozen loop never runs its signal handler. */
+export const WATCHDOG_STOP_GRACE_MS = 15_000;
 /** Exit code the watchdog records for a run it killed: `timeout(1)`'s. */
 export const WATCHDOG_EXIT_CODE = 124;
 
 export interface WatchdogDeps {
   now: () => number;
   sleep: (ms: number) => Promise<void>;
-  alive: (pid: number) => boolean;
+  /** As `DetachDeps.alive`: the driver is the process with its pid that
+   * started at its `start`, when the run recorded one. */
+  alive: (pid: number, start?: string) => boolean;
   /** Signal a whole process group. */
   kill: (pgid: number, signal: NodeJS.Signals) => void;
   pollMs?: number;
   graceMs?: number;
   staleMs?: number;
+  stopGraceMs?: number;
 }
 
-/** Watch one detached run until it ends. Resolves "killed" after it SIGKILLs a
- * driver that is past its deadline plus the grace with a heartbeat that has
- * stopped advancing, and records that as the run's end (exit.json, an output
- * line, the target freed). Resolves "ended" when the run ends on its own. A
- * driver that is past its deadline but still beating is the in-process
+/** Watch one detached run until its driver is gone. Resolves "killed" after
+ * it SIGKILLs (with the pi groups its beat names whose leaders are still the
+ * processes that started then) a driver that is past its deadline plus the
+ * grace with a heartbeat that has stopped advancing, or one still there the stop grace
+ * after `stop` marked the run (a stop is a request the driver must hear, and
+ * a frozen one never does), and records that as the run's end (exit.json, an
+ * output line, the target freed while it is still this run's). Resolves
+ * "ended" when the driver records its exit or is gone. A driver that is past
+ * its deadline but still beating, and was not stopped, is the in-process
  * budget's to stop, not this one's. */
 export async function runWatchdog(
-  w: { dir: string; key: string; pid: number },
+  w: { dir: string; key: string; pid: number; start?: string },
   deps: WatchdogDeps,
 ): Promise<"ended" | "killed"> {
   const graceMs = deps.graceMs ?? WATCHDOG_GRACE_MS;
   const staleMs = deps.staleMs ?? WATCHDOG_STALE_MS;
+  const stopGraceMs = deps.stopGraceMs ?? WATCHDOG_STOP_GRACE_MS;
+  // When this watchdog first saw the run stopped: the stop's SIGTERM has had
+  // since then to be heard.
+  let stopSeenAt: number | null = null;
   for (;;) {
-    if (
-      existsSync(join(w.dir, "exit.json")) ||
-      existsSync(join(w.dir, "stopped.json")) ||
-      !deps.alive(w.pid)
-    )
-      return "ended";
+    if (existsSync(join(w.dir, "exit.json")) || !deps.alive(w.pid, w.start)) return "ended";
     const beat = readBeat(join(w.dir, HEARTBEAT_FILE));
     const now = deps.now();
-    if (
+    if (stopSeenAt === null && existsSync(join(w.dir, "stopped.json"))) stopSeenAt = now;
+    const overdue =
       beat !== null &&
       beat.deadline_at !== null &&
       now > beat.deadline_at + graceMs &&
-      now - beat.at > staleMs
-    ) {
-      for (const pgid of [...beat.pgids, w.pid]) {
+      now - beat.at > staleMs;
+    const unheard = stopSeenAt !== null && now - stopSeenAt >= stopGraceMs;
+    if (overdue || unheard) {
+      // A pgid is a pid: a group the beat names is the run's only while its
+      // leader is the process that started then (`pgid_starts`), as the driver
+      // is `alive(w.pid, w.start)` above. A group named with no start (an
+      // older driver's beat) stands by its number, as a run that recorded no
+      // driver start does.
+      const groups = (beat?.pgids ?? []).filter((pgid) =>
+        deps.alive(pgid, beat?.pgid_starts[String(pgid)]),
+      );
+      for (const pgid of [...groups, w.pid]) {
         try {
           deps.kill(pgid, "SIGKILL");
         } catch {
@@ -827,7 +1089,9 @@ export async function runWatchdog(
           withSchemaVersion(REVIEW_SCHEMA_VERSION, {
             ok: false,
             errors: [
-              `the review stopped responding past its deadline and was killed by its watchdog`,
+              overdue
+                ? "the review stopped responding past its deadline and was killed by its watchdog"
+                : "the review did not stop when asked and was killed by its watchdog",
             ],
           }),
         )}\n`,
@@ -836,7 +1100,7 @@ export async function runWatchdog(
         join(w.dir, "exit.json"),
         JSON.stringify({ code: WATCHDOG_EXIT_CODE, at: deps.now() }),
       );
-      rmSync(lockPath(dirname(dirname(w.dir)), w.key), { force: true });
+      releaseLock(dirname(dirname(w.dir)), w.key, basename(w.dir));
       return "killed";
     }
     await deps.sleep(deps.pollMs ?? 2_000);
@@ -874,9 +1138,10 @@ export function detachedCommand(
 }
 
 /** The watchdog `qcr review start` detaches beside the run: this node, this
- * entry, the run's directory, key and driver pid. */
+ * entry, the run's directory, key and driver pid, and the driver's start when
+ * the launch read it. */
 export function watchdogCommand(
-  w: { dir: string; key: string; pid: number },
+  w: { dir: string; key: string; pid: number; start?: string },
   o: { entry?: string; execPath?: string; execArgv?: readonly string[] } = {},
 ): { command: string; args: string[] } {
   return {
@@ -889,6 +1154,7 @@ export function watchdogCommand(
       w.dir,
       w.key,
       String(w.pid),
+      ...(w.start !== undefined ? [w.start] : []),
     ],
   };
 }

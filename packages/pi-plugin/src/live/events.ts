@@ -1,7 +1,7 @@
 // LiveEvent v1: the one event log a viewer reads, whatever hosts the session.
 //
-// A host (the one-shot engine today; a bot round worker later) appends one JSON
-// line per event to
+// A host (the one-shot engine, the bot's round worker) appends one JSON line
+// per event to
 //
 //   state/live/<key>/r<round>/main.jsonl          the round's main session
 //   state/live/<key>/r<round>/lens-<id>.jsonl     one lens session
@@ -172,6 +172,19 @@ export type LiveDraft = LiveBody & { at: string };
  * `root` is the install's (or a run's) state-bearing directory. */
 export function liveRoundDir(root: string, key: string, round: number): string {
   return join(root, "state", "live", key, `r${round}`);
+}
+
+/** The phase a task directory's name stands for (`tasks`, `tasks-sweep`,
+ * `tasks-optional`, `tasks-post`); anything else is the plan. The one place
+ * this vocabulary lives: the launch planner and the writer both read it. */
+export function taskDirPhase(dirName: string): NonNullable<LiveExecution["phase"]> {
+  return dirName === "tasks-sweep"
+    ? "sweep"
+    : dirName === "tasks-optional"
+      ? "optional"
+      : dirName === "tasks-post"
+        ? "post"
+        : "plan";
 }
 
 export const LIVE_MAIN_FILE = "main.jsonl";

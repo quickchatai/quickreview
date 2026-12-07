@@ -29,7 +29,7 @@ import {
   sweepStatusOf,
   type SweepStatus,
 } from "@quickchatai/pi-quickreview/src/sweepstatus.js";
-import { jobPath, pendingPosting, readPostingJob } from "./posting-outbox.js";
+import { deliverablePosting, jobPath, pendingPosting, readPostingJob } from "./posting-outbox.js";
 import { newestSnapshotQueuedAt } from "./posting-journal.js";
 import {
   isOperatorWorkerFailure,
@@ -102,6 +102,7 @@ import {
   type TransientFailureCause,
 } from "./state.js";
 import { enforceLedgerFreshness } from "./ledgercheck.js";
+import { ledgerFilePath, sessionDirPath } from "./sessionpaths.js";
 import {
   findingsRecordPath,
   readFindingsRecord,
@@ -124,13 +125,14 @@ import {
 } from "@quickchatai/pi-quickreview/src/types.js";
 import {
   guardedNoopMatchesMark,
+  postedEventOf,
   postingKeyAnyHead,
   postingMarker,
   postingReceiptPath,
   readPostingReceipt,
   receiptMatchesVerdict,
   retrySoftenedApproval,
-  withheldApprovalPosted,
+  withheldApprovalFields,
   type GuardedNoopReceipt,
   type PostingReceipt,
 } from "./posting-receipt.js";
@@ -262,9 +264,50 @@ function selfRequeueBackoffMin(attempt: number): number {
 
 /** A failed posting proof, as far as the failure's class is concerned. */
 interface PostingProofFailure {
+  /** Why `failed`: `unconfirmed` (nothing says a review went out), `ambiguous`
+   * (a prepared receipt whose POST may have landed and whose marker reconcile
+   * did not complete), `contradicted` (evidence that disagrees with the round),
+   * `exhausted` (a deferred receipt whose daemon retry is over). Only the
+   * unposted `unconfirmed`/`exhausted` ones are transient. */
   failure?: "unconfirmed" | "ambiguous" | "contradicted" | "exhausted";
   unposted?: boolean;
 }
+
+/** What the posting proof found. The kind says which payload the caller may
+ * rely on: `confirmed` always carries the receipt, `skipped` always carries the
+ * guarded no-op record, and the failure classes only exist on `failed`. */
+type PostingProof =
+  | {
+      kind: "legacy" | "waiting";
+      detail?: string;
+      receipt?: undefined;
+      noop?: undefined;
+      failure?: undefined;
+      unposted?: undefined;
+    }
+  | {
+      kind: "confirmed";
+      detail?: string;
+      receipt: PostingReceipt;
+      noop?: undefined;
+      failure?: undefined;
+      unposted?: undefined;
+    }
+  | {
+      /** The guarded no-op record. */
+      kind: "skipped";
+      detail?: string;
+      receipt?: undefined;
+      noop: GuardedNoopReceipt;
+      failure?: undefined;
+      unposted?: undefined;
+    }
+  | ({
+      kind: "failed";
+      detail?: string;
+      receipt?: PostingReceipt;
+      noop?: undefined;
+    } & PostingProofFailure);
 
 /** The transient cause a failed posting proof proves, or undefined: only an
  * `unconfirmed` or `exhausted` failure whose evidence says nothing reached
@@ -471,9 +514,10 @@ export interface ReceiptDecision {
  * (standing-review.ts rule 4).
  */
 export function decidedVerdictFromReceipt(receipt: PostingReceipt): ReceiptDecision | null {
-  // The daemon's delivery posted the session's APPROVE as a COMMENT, the
-  // approval withheld for CI (its CI pre-check, or guard 4 on the gate) —
-  // the withheld-approval shape.
+  // Guard 4 posted the session's APPROVE as a COMMENT, the approval withheld
+  // for CI (on the daemon delivery's CI pre-check or its own read; in person
+  // mode, its note in the posted review says so) — the withheld-approval
+  // shape.
   if (retrySoftenedApproval(receipt)) return { verdict: "APPROVE", approval_withheld: true };
   if (
     receipt.intended_event === "REQUEST_CHANGES" &&
@@ -483,7 +527,7 @@ export function decidedVerdictFromReceipt(receipt: PostingReceipt): ReceiptDecis
   if (receipt.intended_event === "APPROVE" && receipt.actual_event === "APPROVE")
     return { verdict: "APPROVE" };
   // Person mode posts every review as a COMMENT: the approval the session
-  // asked for is the decision, and it was not withheld.
+  // asked for is the decision, and guard 4 did not withhold it (above).
   if (
     receipt.person_mode === true &&
     receipt.intended_event === "APPROVE" &&
@@ -499,6 +543,9 @@ export function decidedVerdictFromReceipt(receipt: PostingReceipt): ReceiptDecis
     return { verdict: "APPROVE", approval_withheld: true };
   return null;
 }
+
+/** The round-end work kinds the verdict watcher owns, in run order. */
+const ROUND_WORK_KINDS = ["tail", "escalations"] as const;
 
 /** The planned lens set the round-end findings check stamps against:
  * the round's plan, plus the sweep's lenses when the sweep RAN —
@@ -1293,10 +1340,7 @@ export class VerdictWatcher {
       } else if (proof.kind === "skipped" && proof.noop) {
         await this.settleGuardedNoop(round, proof.noop, "malformed_verdict");
         return;
-      } else if (
-        proof.kind === "waiting" &&
-        pendingPosting(this.postingReceiptDir(), pr, roundNo, round.posting_key)
-      ) {
+      } else if (proof.kind === "waiting" && this.outboxWillDeliver(round)) {
         // The malformed tail cannot cancel independently owned delivery.
         // Its confirmed receipt will settle the decision on a later tick.
         return;
@@ -1529,46 +1573,9 @@ export class VerdictWatcher {
     );
   }
 
-  private async postingProof(
-    round: RoundRow,
-    verdict?: VerdictFile,
-  ): Promise<{
-    kind: "legacy" | "confirmed" | "waiting" | "failed" | "skipped";
-    detail?: string;
-    receipt?: PostingReceipt;
-    /** The guarded no-op record, when `kind` is `skipped`. */
-    noop?: GuardedNoopReceipt;
-    /** Why `failed`, for the one caller that may otherwise requeue — a
-     * stage limit:
-     *   - `unconfirmed`: nothing says a review went out — no receipt, or a
-     *     `prepared` one whose marker reconcile read GitHub and found nothing
-     *     (or a dry run, which never posts). Requeueing cannot post twice.
-     *   - `ambiguous`: a `prepared` receipt for exactly this round whose POST
-     *     may have landed, and the marker reconcile did not complete (the
-     *     read threw, or the adapter cannot read reviews). Unknown, never
-     *     read as "not posted".
-     *   - `contradicted`: evidence of a posting that disagrees with the round
-     *     (conflicting linkage, several matching reviews, a receipt or review
-     *     that does not match the verdict, a no-op record from the other
-     *     mode).
-     *   - `exhausted`: a `deferred` receipt whose daemon-owned
-     *     retry is over without a confirmed review — its window spent, a
-     *     guard refused it, or its handoff is unreadable. A POST may have
-     *     been sent (by the session, or by the retry after a deferral made
-     *     before any attempt), so never a requeue: every path fails it loud.
-     *     An ordinary delivery whose window ran out (its outbox job failed
-     *     with `exhausted_at`) is the same failure. */
-    failure?: "unconfirmed" | "ambiguous" | "contradicted" | "exhausted";
-    /** On an `unconfirmed` or `exhausted` failure: the evidence says nothing
-     * reached GitHub. `unconfirmed`: no posting receipt of any status exists
-     * for the round. `exhausted`: for a deferred receipt, GitHub was read and
-     * no review carries the marker; for an ordinary delivery, it sent no POST
-     * and no receipt of any status exists. Such a failure is transient (`TransientFailureCause`): it fails
-     * loud, and waits on the automatic retry rather than an operator. */
-    unposted?: boolean;
-  }> {
+  private async postingProof(round: RoundRow, verdict?: VerdictFile): Promise<PostingProof> {
     if (!round.posting_key) return { kind: "legacy" };
-    const expectedHead = verdict?.head_sha ?? round.posting_key.split(":").slice(3).join(":");
+    const expectedHead = verdict?.head_sha ?? postingKeyAnyHead(round.posting_key);
     const receipt = readPostingReceipt(this.postingReceiptDir(), round.pr, round.round_no);
     const receiptIdentityOk =
       receipt !== undefined &&
@@ -1600,7 +1607,7 @@ export class VerdictWatcher {
       receipt &&
       receipt.status === "deferred" &&
       !this.deps.cfg.dry_run &&
-      pendingPosting(this.postingReceiptDir(), round.pr, round.round_no, round.posting_key)
+      this.outboxWillDeliver(round)
     )
       return { kind: "waiting" };
     if (receiptIdentityOk && receipt && receipt.status !== "skipped") {
@@ -1682,15 +1689,7 @@ export class VerdictWatcher {
           // it approved or blocked, or one still pending — is evidence the
           // round's posting cannot be read off, never a COMMENT (the posting
           // outbox reads them the same way).
-          const state = match.state.toUpperCase();
-          const actualEvent: PostingReceipt["actual_event"] | undefined =
-            state === "APPROVED"
-              ? "APPROVE"
-              : state === "CHANGES_REQUESTED"
-                ? "REQUEST_CHANGES"
-                : state === "COMMENTED"
-                  ? "COMMENT"
-                  : undefined;
+          const actualEvent = postedEventOf(match.state);
           if (!actualEvent)
             return {
               kind: "failed",
@@ -1710,15 +1709,18 @@ export class VerdictWatcher {
             actual_event: actualEvent,
             // A deferred receipt is the daemon's delivery; an APPROVE found as
             // a COMMENT is a withheld approval, read as the outbox's own
-            // confirmation reads it, whichever delivery posted it.
-            ...(verifiedIntent &&
-            (verifiedIntent.status === "deferred" ||
-              withheldApprovalPosted(
-                verifiedIntent.intended_event,
-                actualEvent,
-                isPersonMode(this.deps.cfg.github),
-              ))
+            // confirmation reads it, whichever delivery posted it (in person
+            // mode, off guard 4's note in the review found).
+            ...(verifiedIntent?.status === "deferred"
               ? { delivered_by: "daemon_retry" as const }
+              : {}),
+            ...(verifiedIntent
+              ? withheldApprovalFields(
+                  verifiedIntent.intended_event,
+                  actualEvent,
+                  isPersonMode(this.deps.cfg.github),
+                  { body: match.body, head: expectedHead },
+                )
               : {}),
             status: "confirmed",
             payload_sha256: "0".repeat(64),
@@ -1789,11 +1791,7 @@ export class VerdictWatcher {
     // Delivery debt outlives the session and its deadline. The independent
     // outbox worker reconciles/retries it; never rerun lenses or archive a
     // waiting verdict merely because GitHub's outage outlasted the grace.
-    if (
-      !this.deps.cfg.dry_run &&
-      pendingPosting(this.postingReceiptDir(), round.pr, round.round_no, round.posting_key)
-    )
-      return { kind: "waiting" };
+    if (!this.deps.cfg.dry_run && this.outboxWillDeliver(round)) return { kind: "waiting" };
     // A deferred posting whose retry is over (the outbox job is failed or
     // gone) and whose marker the read above did not find: never confirmed,
     // and a POST may have been sent. Loud on every path — never a requeue.
@@ -1900,6 +1898,33 @@ export class VerdictWatcher {
       .prepare("SELECT posted_at, gh_review_id FROM rounds WHERE id = ?")
       .get(round.id) as { posted_at: string | null; gh_review_id: number | null } | undefined;
     return row !== undefined && (row.posted_at !== null || row.gh_review_id !== null);
+  }
+
+  /** The in-progress label comes off a requeued PR — unless its replacement
+   * round is already running: dispatch adds the label as that round starts,
+   * and this removal, awaited after the requeue, would take off the label the
+   * replacement just put on. */
+  private async removeInProgressUnlessRunning(pr: number): Promise<void> {
+    if (this.deps.store.hasRunningRound(pr)) return;
+    const label = this.deps.cfg.github.in_progress_label;
+    await this.safe(() => this.deps.adapter.removeLabel(pr, label), `remove ${label} on #${pr}`);
+  }
+
+  /** This round has a delivery its own outbox will process: a pending job in
+   * live mode for this repo. A pending dry-run snapshot (left over a flip to
+   * live) or another repo's job is never delivered, so a watcher that waited
+   * on it would hold the round past its deadline for nothing. */
+  private outboxWillDeliver(round: Pick<RoundRow, "pr" | "round_no" | "posting_key">): boolean {
+    return (
+      round.posting_key !== null &&
+      deliverablePosting(
+        this.postingReceiptDir(),
+        round.pr,
+        round.round_no,
+        round.posting_key,
+        this.deps.cfg.github.repo,
+      )
+    );
   }
 
   /** Nothing of this round's review reached GitHub, on the evidence this
@@ -2378,10 +2403,7 @@ export class VerdictWatcher {
         file: name,
       });
       if (await this.selfRequeue(round, "head_moved")) {
-        await this.safe(
-          () => adapter.removeLabel(v.pr, cfg.github.in_progress_label),
-          `remove ${cfg.github.in_progress_label} on #${v.pr}`,
-        );
+        await this.removeInProgressUnlessRunning(v.pr);
         this.log(
           `verdicts: #${v.pr} round ${v.round_no} ended head_moved — cancelled and requeued at the fresh head`,
         );
@@ -2430,10 +2452,7 @@ export class VerdictWatcher {
         ...(posting ? { posting_receipt: posting } : {}),
       });
       if (!posting && (await this.selfRequeue(round, "needs_human_incomplete"))) {
-        await this.safe(
-          () => adapter.removeLabel(v.pr, cfg.github.in_progress_label),
-          `remove ${cfg.github.in_progress_label} on #${v.pr}`,
-        );
+        await this.removeInProgressUnlessRunning(v.pr);
         this.log(
           `verdicts: #${v.pr} round ${v.round_no} NEEDS_HUMAN without executed passes — requeued, not parked`,
         );
@@ -2483,7 +2502,7 @@ export class VerdictWatcher {
         // Guard 2 refused the post. The verdict in this file was never
         // published and is never applied — no label, no transition from it, no
         // reviewed-head mark, no escalation. The file is archived by the caller.
-        return (await this.settleGuardedNoop(round, proof.noop!, "verdict", v)) === "failed"
+        return (await this.settleGuardedNoop(round, proof.noop, "verdict", v)) === "failed"
           ? "failed"
           : "applied";
       }
@@ -2614,7 +2633,7 @@ export class VerdictWatcher {
       await stopLostLabelApply();
       return "applied";
     }
-    await this.safe(
+    await this.safeRetry(
       () => adapter.removeLabel(v.pr, cfg.github.in_progress_label),
       `remove ${cfg.github.in_progress_label} on #${v.pr}`,
     );
@@ -2622,7 +2641,7 @@ export class VerdictWatcher {
       await stopLostLabelApply();
       return "applied";
     }
-    await this.safe(
+    await this.safeRetry(
       () => adapter.addLabel(v.pr, cfg.github.reviewed_label),
       `add ${cfg.github.reviewed_label} on #${v.pr}`,
     );
@@ -2645,12 +2664,7 @@ export class VerdictWatcher {
     // sweep queued, a promoted successor). Re-asked here, in the claim's own
     // turn: a later round owns the PR, and the old verdict is not applied over it.
     if (round && claimedStatus !== "running" && store.hasLaterRound(v.pr, v.round_no)) {
-      if (claimedStatus === "done")
-        await this.closeMeasurement(this.settleSupersededResume(round, name), measure);
-      else
-        this.ignoreAfterCancel(round, name, {
-          reason: "a later round started while the verdict was applied",
-        });
+      await stopLostLabelApply();
       return "applied";
     }
     if (round && !store.finishRound(round.id, v.verdict, null, v.summary ?? null, claimedStatus)) {
@@ -2893,7 +2907,7 @@ export class VerdictWatcher {
   }
 
   private async runRoundWorkKey(key: string): Promise<void> {
-    for (const kind of ["tail", "escalations"] as const) {
+    for (const kind of ROUND_WORK_KINDS) {
       const work = pendingRoundWork(this.deps.store, kind, this.now().toISOString()).find(
         (row) => row.key === key,
       );
@@ -2932,11 +2946,10 @@ export class VerdictWatcher {
             round_no: work.round_no,
           });
         } else if ((await this.deliverEscalations(parsed.verdict)) === "deferred") {
-          // A later round of the PR evaluates its own facts: this one is
-          // answered by it. Otherwise the evaluation is owed again later.
-          const later = this.deps.store
-            .roundsFor(work.pr)
-            .some((r) => r.round_no > work.round_no && r.backfilled !== 1);
+          // A later round answers this one only with an evaluation of its own
+          // (round work, queued after the await above, perhaps): a round that
+          // merely exists may never get one (a head move, a cancel).
+          const later = laterRoundWork(this.deps.store, "escalations", work.pr, work.round_no);
           if (!later) {
             const due = new Date(this.now().getTime() + ESCALATION_FACTS_RETRY_MS);
             deferRoundWork(this.deps.store, work.key, due.toISOString());
@@ -2956,7 +2969,7 @@ export class VerdictWatcher {
   }
 
   private resumeRoundWork(): void {
-    for (const kind of ["tail", "escalations"] as const)
+    for (const kind of ROUND_WORK_KINDS)
       for (const work of pendingRoundWork(this.deps.store, kind, this.now().toISOString()))
         this.detach(() => this.runRoundWork(work), `owed ${kind} ${work.key}`);
   }
@@ -3291,7 +3304,7 @@ export class VerdictWatcher {
     const custom = this.deps.ledgerPathFor;
     if (custom) return custom(pr);
     const root = this.deps.root ?? sandboxRoot();
-    return join(root, "state", "ledgers", `pr-${pr}.md`);
+    return ledgerFilePath(root, `pr-${pr}`);
   }
 
   /** Enforce the end-of-round ledger rewrite: header must read
@@ -3469,7 +3482,7 @@ export class VerdictWatcher {
         main.missing = main.missing.filter((name) => name !== VALIDATE_PASS);
       let sweep: PlanComparison | null = null;
       if (sweepPasses.length > 0 || sweepStatus === "ran") {
-        const sweepPlan = round.sweep_plan ? (JSON.parse(round.sweep_plan) as PlanRow[]) : [];
+        const sweepPlan = (parsePlan(round.sweep_plan) as PlanRow[] | null) ?? [];
         // What the sweep may add: the round's addable set and the delta's own
         // plan rows, minus what the sweep already plans.
         const inSweep = new Set(sweepPlan.map((p) => p.lens));
@@ -3565,7 +3578,7 @@ export class VerdictWatcher {
     const custom = this.deps.usage?.sessionDirFor;
     if (custom) return custom(pr);
     const root = this.deps.root ?? sandboxRoot();
-    return join(root, this.deps.cfg.pi.session_dir, `pr-${pr}`);
+    return sessionDirPath(root, this.deps.cfg.pi.session_dir, `pr-${pr}`);
   }
 
   /**
@@ -3676,8 +3689,8 @@ export class VerdictWatcher {
       if (usage !== null) {
         // The dollars are pi's own per-record usage.cost.total (verified live
         // on the VM) and nothing else: no price table stands in for a window
-        // whose records carried no cost object, or whose model pi has no
-        // price for. Such a round's spend is recorded as NULL beside its
+        // with a call that used tokens and carried no cost, or whose model pi
+        // has no price for. Such a round's spend is recorded as NULL beside its
         // tokens, which every spend surface counts as unknown, never as $0.
         // The worker's own total (session, in-process lenses, warm-ups) when it closed
         // its report; the transcript's figure for a crashed or re-run worker and for
@@ -3693,7 +3706,7 @@ export class VerdictWatcher {
         });
         this.log(
           `verdicts: #${pr} round usage ${usage.tokens_in}in/${usage.tokens_out}out/${usage.tokens_cache_read}cache` +
-            ` est=${est === null ? `unknown${usage.unpriced_calls ? ` (${usage.unpriced_calls} unpriced call(s))` : ""}` : `$${est.toFixed(2)}`}${usage.passes_included ? " (+passes)" : ""}${usage.children_included ? " (+children)" : ""}`,
+            ` est=${est === null ? `unknown${usage.unpriced_calls ? ` (${usage.unpriced_calls} unpriced call(s))` : ""}${usage.uncosted_calls ? ` (${usage.uncosted_calls} call(s) with no cost recorded)` : ""}` : `$${est.toFixed(2)}`}${usage.passes_included ? " (+passes)" : ""}${usage.children_included ? " (+children)" : ""}`,
         );
       } else if (measured === "budget") {
         store.logEvent("round_usage_unknown", pr, {
@@ -3835,17 +3848,21 @@ export class VerdictWatcher {
     if (this.owedResumed) return;
     const { store } = this.deps;
     const owed = store.owedRoundMeasurements();
-    this.owedResumed = true;
+    // Marked resumed only once every owed round resumed: a round whose resume
+    // threw keeps its obligation in the store and is tried again next sweep.
+    let allResumed = true;
     for (const round of owed) {
       try {
         this.resumeOwedMeasurement(round);
       } catch (err) {
+        allResumed = false;
         this.log(
           `verdicts: resuming #${round.pr} round ${round.round_no}'s measurement failed`,
           err,
         );
       }
     }
+    if (allResumed) this.owedResumed = true;
   }
 
   private resumeOwedMeasurement(round: RoundRow): void {
@@ -4260,7 +4277,7 @@ export class VerdictWatcher {
     });
     const head = this.deps.store.getPr(pr)?.head_sha ?? "";
     const cap = this.selfRequeueCap();
-    if (this.selfRequeueSpent(pr, head)) {
+    if (this.selfRequeueSpent(pr, head, stage === "passes_incomplete" ? stage : undefined)) {
       const mode =
         stage === "settled_without_verdict" ? "infrastructure_settled" : "infrastructure_active";
       if (mode === "infrastructure_active" && !this.deps.hooks.killSession) return "retryable";
@@ -4279,20 +4296,29 @@ export class VerdictWatcher {
         stage === "provider_unavailable"
           ? "provider_transient"
           : this.transientCause(round, detail, "infrastructure_exhausted");
-      const failure = this.deps.store.terminalizeInfrastructureReviewFailure({
-        pr,
-        command_id: command.id,
-        round_id: round.id,
-        round_no: roundNo,
-        head_sha: successor?.head_sha ?? this.deps.store.getPr(pr)?.head_sha ?? head,
-        stage,
-        detail,
-        attempts: cap,
-        retry_cap: cap,
-        summary: `infrastructure recovery exhausted after ${cap} self-requeue(s) — ${reason}`,
-        ...(cause ? { cause, nothing_posted: this.nothingPosted(round) } : {}),
-      });
-      if (!failure) {
+      // The terminal CAS and the owed measurement commit together: a kill
+      // between them cannot leave a terminal round nothing ever measures.
+      const terminal = this.deps.store.db
+        .transaction(() => {
+          const failure = this.deps.store.terminalizeInfrastructureReviewFailure({
+            pr,
+            command_id: command.id,
+            round_id: round.id,
+            round_no: roundNo,
+            head_sha: successor?.head_sha ?? this.deps.store.getPr(pr)?.head_sha ?? head,
+            stage,
+            detail,
+            attempts: cap,
+            retry_cap: cap,
+            summary: `infrastructure recovery exhausted after ${cap} self-requeue(s) — ${reason}`,
+            ...(cause ? { cause, nothing_posted: this.nothingPosted(round) } : {}),
+          });
+          return { failure, owed: failure ? this.oweMeasurement(round) : null };
+        })
+        .immediate();
+      const failure = terminal.failure;
+      const owedMeasurement = terminal.owed;
+      if (!failure || !owedMeasurement) {
         // An operator/verdict/concurrent recovery won the exact terminal CAS.
         return this.deps.store.reviewFailureForCommand(command.id)?.work_owed === 1
           ? "exhausted"
@@ -4303,7 +4329,7 @@ export class VerdictWatcher {
       // the terminal CAS and them (the measurement reads its transcripts
       // async), and in the background: this is the round-stage supervisor's
       // serialized scan.
-      const owed = this.oweMeasurement(round);
+      const owed = owedMeasurement;
       this.deps.store.logEvent("self_requeue_cap_exhausted", pr, {
         round_id: round.id,
         round_no: roundNo,
@@ -4348,6 +4374,7 @@ export class VerdictWatcher {
       round,
       stage === "settled_without_verdict" ? "infrastructure_settled" : "infrastructure_active",
       this.preFanoutRecovery(round, stage),
+      stage === "passes_incomplete" ? "passes_incomplete" : undefined,
     );
     return recovered ? "requeued" : "retryable";
   }
@@ -4418,11 +4445,11 @@ export class VerdictWatcher {
           if (proof.kind === "skipped") {
             // Refused by guard 2 and no verdict file. The round is over
             // and nothing is owed; the delivered command stays as it is.
-            return (await this.settleGuardedNoop(round, proof.noop!, stage)) === "failed"
+            return (await this.settleGuardedNoop(round, proof.noop, stage)) === "failed"
               ? "failed_loud"
               : "settled";
           }
-          const receipt = proof.receipt!;
+          const receipt = proof.receipt;
           const why =
             stage === "settled_without_verdict"
               ? detail
@@ -4470,12 +4497,7 @@ export class VerdictWatcher {
       }
       return null;
     }
-    if (
-      proof.kind === "waiting" &&
-      (this.postInFlight(round) ||
-        (round.posting_key &&
-          pendingPosting(this.postingReceiptDir(), round.pr, round.round_no, round.posting_key)))
-    ) {
+    if (proof.kind === "waiting" && (this.postInFlight(round) || this.outboxWillDeliver(round))) {
       store.logEvent("round_stage_posting_in_flight", round.pr, {
         round_id: round.id,
         round_no: round.round_no,
@@ -4638,7 +4660,7 @@ export class VerdictWatcher {
     round: RoundRow,
     proven: boolean,
   ): Promise<boolean> {
-    const { cfg, store, adapter } = this.deps;
+    const { store } = this.deps;
     const progress = readRoundProgress(this.deps.root ?? sandboxRoot(), v.pr);
     const failures = failedPasses(progress, v.round_no);
     if (failures.length > 0)
@@ -4672,10 +4694,7 @@ export class VerdictWatcher {
       missing,
     });
     if (await this.selfRequeue(round, "required_pass_missing")) {
-      await this.safe(
-        () => adapter.removeLabel(v.pr, cfg.github.in_progress_label),
-        `remove ${cfg.github.in_progress_label} on #${v.pr}`,
-      );
+      await this.removeInProgressUnlessRunning(v.pr);
       this.log(
         `verdicts: #${v.pr} round ${v.round_no} missing required pass(es) ${missing} — requeued, nothing posted`,
       );
@@ -4718,10 +4737,14 @@ export class VerdictWatcher {
   private async fenceForRecovery(
     round: RoundRow,
     mode: SelfRequeueMode,
-  ): Promise<"kill_failed" | "verdict_won" | "posting_won" | "fenced"> {
+  ): Promise<"kill_failed" | "superseded" | "verdict_won" | "posting_won" | "fenced"> {
     const { store } = this.deps;
     const kill = this.deps.hooks.killSession;
     if ((mode === "alive_stuck" || mode === "infrastructure_active") && kill) {
+      // The kill is keyed by PR, not by round: if the round was ended or
+      // replaced since the caller read it, the PR's current session belongs to
+      // the replacement and must not be killed on this round's behalf.
+      if (!this.stillRunning(round)) return "superseded";
       try {
         await kill.call(this.deps.hooks, round.pr);
       } catch (error) {
@@ -4752,14 +4775,7 @@ export class VerdictWatcher {
       if (
         proof.kind === "confirmed" ||
         proof.kind === "skipped" ||
-        (proof.kind === "waiting" &&
-          (this.postInFlight(round) ||
-            pendingPosting(
-              this.postingReceiptDir(),
-              round.pr,
-              round.round_no,
-              round.posting_key,
-            ))) ||
+        (proof.kind === "waiting" && (this.postInFlight(round) || this.outboxWillDeliver(round))) ||
         (proof.kind === "failed" &&
           (proof.failure === "ambiguous" ||
             proof.failure === "contradicted" ||
@@ -4794,15 +4810,32 @@ export class VerdictWatcher {
     return this.deps.cfg.daemon.max_self_requeues ?? DEFAULT_MAX_SELF_REQUEUES;
   }
 
+  /** Attempts already spent against the per-head self-requeue budget: the
+   * ordinary count, or the persistent stage's own when it is larger. */
+  private selfRequeueAttempts(
+    pr: number,
+    head: string,
+    persistent?: "passes_incomplete" | "posting_unconfirmed" | "required_pass_missing",
+  ): number {
+    const { store } = this.deps;
+    return Math.max(
+      store.selfRequeueCount(pr, head),
+      persistent ? store.persistentRequeueCount(pr, head, persistent) : 0,
+    );
+  }
+
   /** True when the per-head self-requeue budget has no attempt left. */
-  private selfRequeueSpent(pr: number, head: string): boolean {
-    return this.deps.store.selfRequeueCount(pr, head) >= this.selfRequeueCap();
+  private selfRequeueSpent(pr: number, head: string, persistent?: "passes_incomplete"): boolean {
+    return this.selfRequeueAttempts(pr, head, persistent) >= this.selfRequeueCap();
   }
 
   private async selfRequeue(
     round: RoundRow,
     mode: SelfRequeueMode = "dead",
     recovery?: { stage: "first_pass_start"; source_command_id: string; retry_epoch: number },
+    /** A stage failure only the round's own evidence can raise: its requeues
+     * keep a budget a replacement's fanout does not renew. */
+    persistentStage?: "passes_incomplete",
   ): Promise<boolean> {
     const { store } = this.deps;
     const row = store.getPr(round.pr);
@@ -4811,12 +4844,9 @@ export class VerdictWatcher {
     // A posting that never went out, or a required pass that failed, spends
     // a budget of its own too, one a replacement's fanout does not renew
     // (`persistentRequeueCount`).
-    const spent = Math.max(
-      store.selfRequeueCount(round.pr, head),
-      mode === "posting_unconfirmed" || mode === "required_pass_missing"
-        ? store.persistentRequeueCount(round.pr, head, mode)
-        : 0,
-    );
+    const persistentKey =
+      mode === "posting_unconfirmed" || mode === "required_pass_missing" ? mode : persistentStage;
+    const spent = this.selfRequeueAttempts(round.pr, head, persistentKey);
     const attempt = spent + 1;
     const exhausted = spent >= cap;
     const infrastructure = mode === "infrastructure_active" || mode === "infrastructure_settled";
@@ -4856,6 +4886,7 @@ export class VerdictWatcher {
       return false;
     }
     const fence = await this.fenceForRecovery(round, mode);
+    if (fence === "superseded") return true;
     if (fence === "kill_failed") {
       this.log(
         `verdicts: refusing ${mode} requeue for #${round.pr}; old session could not be stopped`,
@@ -4940,6 +4971,7 @@ export class VerdictWatcher {
       cap,
       mode,
       reason,
+      ...(persistentStage ? { persistent_stage: persistentStage } : {}),
       ...(notBefore && queued
         ? {
             not_before: notBefore,
@@ -5027,6 +5059,16 @@ export class VerdictWatcher {
       clearSilent(); // an unreadable signal is not evidence
       return;
     }
+    // A dead session cannot receive a redelivery, and the deadline sweep owns
+    // it (stuck triage → `dead` requeue): spending this net's marks and
+    // recovery counters on it would only burn the budget the real recovery
+    // needs. An unreadable liveness signal is not evidence either way, so the
+    // net proceeds.
+    try {
+      if (!(await hooks.sessionAlive.call(hooks, round.pr))) return;
+    } catch {
+      // unknown liveness: carry on
+    }
     // Two consecutive observations before acting. The receipt is a fact, but
     // the window around it is not: a prompt delivered a moment ago may not yet
     // be flushed to the JSONL, and re-sending a round the session has already
@@ -5088,15 +5130,24 @@ export class VerdictWatcher {
         continue;
       }
       if (store.hasLaterRound(round.pr, round.round_no)) {
-        store.markRoundCancelled(
-          round.id,
-          `superseded — round ${round.round_no} outlived by a newer round`,
-          "superseded",
-        );
-        store.logEvent("round_superseded", round.pr, {
-          round_id: round.id,
-          round_no: round.round_no,
-        });
+        // The superseded round burned tokens too: its measurement is owed
+        // durably, in the same turn as the cancel, over its own window (it
+        // ended at its deadline, never now — a newer round's transcript is
+        // not this one's), and run in the background below.
+        const owed = store.db
+          .transaction(() => {
+            store.markRoundCancelled(
+              round.id,
+              `superseded — round ${round.round_no} outlived by a newer round`,
+              "superseded",
+            );
+            store.logEvent("round_superseded", round.pr, {
+              round_id: round.id,
+              round_no: round.round_no,
+            });
+            return this.oweMeasurement(round, round.deadline_at);
+          })
+          .immediate();
         // Slack: "read the newest one" — no existing review is touched, ever
         // (AGENTS.md invariant 2); the wording invariant lives in messages.ts.
         const newest = store
@@ -5114,6 +5165,7 @@ export class VerdictWatcher {
           }),
         );
         this.log(`verdicts: #${round.pr} round ${round.round_no} cancelled (superseded)`);
+        await this.closeMeasurement(owed, "background");
         continue;
       }
       if (round.posting_key && !this.verdictFilePresent(round.pr, round.round_no)) {
@@ -5138,7 +5190,7 @@ export class VerdictWatcher {
         if (proof.kind === "skipped") {
           // Refused by guard 2, no verdict file by the deadline. Not
           // stuck, not failed — settled, and a late verdict file replays inertly.
-          await this.settleGuardedNoop(round, proof.noop!, "deadline");
+          await this.settleGuardedNoop(round, proof.noop, "deadline");
           continue;
         }
         if (proof.kind === "confirmed" && proof.receipt) {
@@ -5248,6 +5300,25 @@ export class VerdictWatcher {
       .catch((err: unknown) => this.log("verdicts: slack announcement failed", err))
       .finally(() => this.background.delete(job));
     this.background.add(job);
+  }
+
+  /** `safe` for a GitHub write whose failure leaves the PR's labels disagreeing
+   * with a completed review: a transient failure is retried (short backoff)
+   * before it is given up on and recorded. */
+  private async safeRetry<T>(
+    fn: () => Promise<T>,
+    what: string,
+    attempts = 3,
+  ): Promise<T | undefined> {
+    for (let i = 1; i < attempts; i++) {
+      try {
+        return await fn();
+      } catch (err) {
+        this.log(`verdicts: ${what} failed (attempt ${i}/${attempts}), retrying`, err);
+        await new Promise((resolve) => setTimeout(resolve, 100 * i * i));
+      }
+    }
+    return this.safe(fn, what);
   }
 
   private async safe<T>(fn: () => Promise<T>, what: string): Promise<T | undefined> {

@@ -64,11 +64,7 @@ TOKEN=""
 # Review threads are paged (100 a page, every page read, up to MAX_PAGES); a
 # thread's comments are read up to 100, and a thread holding more says how many
 # it left out — a partial read is never printed as the whole discussion.
-GQL='query($owner:String!,$name:String!,$number:Int!,$after:String){
-  repository(owner:$owner,name:$name){ pullRequest(number:$number){
-    reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor}
-      nodes{id isResolved isOutdated path line
-        comments(first:100){totalCount nodes{databaseId author{login} body}}}}}}}'
+GQL="$(cat "$ROOT/scripts/gh-queries/pr-threads.graphql")"  # one text, shared with src/ghread.ts
 MAX_PAGES=20
 
 TMP="$(mktemp -d)"

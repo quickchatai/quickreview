@@ -536,7 +536,8 @@ export type EscalationShape = "comment" | "review_request";
 
 /** A severity threshold a rule may key on. Matches `packages/pi-plugin/src/severity.ts Severity`
  * minus "nit", which is never worth a person's attention by definition. */
-export type EscalationSeverityFloor = "P0" | "P1" | "P2" | "P3";
+export const ESCALATION_SEVERITY_FLOOR_LIST = ["P0", "P1", "P2", "P3"] as const;
+export type EscalationSeverityFloor = (typeof ESCALATION_SEVERITY_FLOOR_LIST)[number];
 
 /**
  * One operator-defined DETERMINISTIC trigger. No LLM judgement takes part in
@@ -611,7 +612,24 @@ export const ESCALATION_DEFAULTS: EscalationConfig = {
   rules: [],
 };
 
-export const ESCALATION_SEVERITY_FLOORS: readonly string[] = ["P0", "P1", "P2", "P3"];
+export const ESCALATION_SEVERITY_FLOORS: readonly string[] = ESCALATION_SEVERITY_FLOOR_LIST;
+
+/** The one spelling of an escalation login: trimmed, no leading `@`. */
+export function normalizeEscalationLogin(raw: unknown): string {
+  return String(raw ?? "")
+    .trim()
+    .replace(/^@/, "");
+}
+
+/** Does a rule carry at least one trigger? One definition for the loader and the wizard. */
+export function escalationRuleHasTrigger(r: {
+  paths: readonly unknown[];
+  labels: readonly unknown[];
+  failing_checks: readonly unknown[];
+  min_severity?: string;
+}): boolean {
+  return r.paths.length + r.labels.length + r.failing_checks.length > 0 || !!r.min_severity;
+}
 /** A GitHub login: letters, digits and single inner dashes, at most 39. */
 export const ESCALATION_LOGIN_RE = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/;
 
@@ -635,14 +653,12 @@ export function parseEscalation(raw: Record<string, any>): EscalationConfig {
     ...ESCALATION_DEFAULTS,
     ...(raw as Partial<EscalationConfig>),
     targets: (Array.isArray(raw.targets) ? raw.targets : [])
-      .map((t: unknown) => String(t).trim().replace(/^@/, ""))
+      .map((t: unknown) => normalizeEscalationLogin(t))
       .filter(Boolean),
     rules: rawRules.map((r) => ({
       ...ESCALATION_RULE_DEFAULTS,
       ...r,
-      to: String(r.to ?? "")
-        .trim()
-        .replace(/^@/, ""),
+      to: normalizeEscalationLogin(r.to),
       name: String(r.name ?? "").trim(),
       why: String(r.why ?? "").trim(),
       paths: (Array.isArray(r.paths) ? r.paths : [])
@@ -697,7 +713,7 @@ export function parseEscalation(raw: Record<string, any>): EscalationConfig {
         `config.toml [[escalation.rules]] ${r.name}: min_severity must be P0, P1, P2 or P3 (got ${JSON.stringify(r.min_severity)})`,
       );
     }
-    if (r.paths.length + r.labels.length + r.failing_checks.length === 0 && !r.min_severity) {
+    if (!escalationRuleHasTrigger(r)) {
       throw new Error(
         `config.toml [[escalation.rules]] ${r.name}: declares no condition — it could never fire`,
       );
@@ -1576,6 +1592,19 @@ export function req(obj: Record<string, unknown>, key: string): unknown {
   return v;
 }
 
+/** `dry_run`, as the operator wrote it: `true` or `false`, and nothing else.
+ * Read by its truthiness, a `0` or an empty string would turn the
+ * record-only gate live without the explicit `false` that is the operator's
+ * alone to write, so any other value refuses the config. */
+export function parseDryRun(raw: Record<string, unknown>): boolean {
+  const v = req(raw, "dry_run");
+  if (typeof v !== "boolean")
+    throw new Error(
+      `config.toml: dry_run must be true or false (got ${typeof v === "bigint" ? String(v) : JSON.stringify(v)})`,
+    );
+  return v;
+}
+
 /** What a config.toml's parse says once without refusing the file. The
  * overseer session is gone: its two knobs are still ACCEPTED so a live
  * config does not break, read by nothing, and named here. A `[models.tiers]`
@@ -1690,6 +1719,15 @@ export function modelsTable(raw: Record<string, any>): Record<string, any> {
   return models as Record<string, any>;
 }
 
+/** A per-lens table as written: absent is empty, and anything but a table is
+ * refused here, where a default would hide it from the shape checks. */
+function lensTable(raw: unknown, name: string, shape: string): Record<string, unknown> {
+  if (raw === undefined) return {};
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw))
+    throw new Error(`config.toml [models.${name}] must be a table of ${shape}`);
+  return raw as Record<string, unknown>;
+}
+
 export function parseModels(
   raw: Record<string, any>,
   presetEffort: ReviewEffort = "",
@@ -1703,9 +1741,14 @@ export function parseModels(
     risk_passes: withSecurityFamily(parseRiskPasses(raw.risk_passes)),
     validate_tier: tierValue(raw.validate_tier ?? MODELS_TIER_DEFAULTS.validate_tier) as PassTier,
     small_diff_lines: Number(raw.small_diff_lines ?? MODELS_TIER_DEFAULTS.small_diff_lines),
-    pricing: (raw.pricing ?? {}) as Record<string, ModelPricing>,
-    pass_tiers: { ...DEFAULT_PASS_TIERS, ...parsePassTiers(raw.pass_tiers) },
-    pass_models: { ...((raw.pass_models ?? {}) as Record<string, string>) },
+    pricing: (raw.pricing ?? MODELS_TIER_DEFAULTS.pricing) as Record<string, ModelPricing>,
+    pass_tiers: {
+      ...DEFAULT_PASS_TIERS,
+      ...parsePassTiers(lensTable(raw.pass_tiers, "pass_tiers", "pass = tier")),
+    },
+    pass_models: {
+      ...(lensTable(raw.pass_models, "pass_models", "pass = model spec") as Record<string, string>),
+    },
   });
 }
 
@@ -1749,18 +1792,30 @@ export function validateLensKnobs(cfg: Pick<CoreConfig, "review" | "models">): v
     throw new Error(
       "config.toml [models] risk_passes may not name pass-validate — use validate_tier",
     );
+  // Which passes may carry a tier pin or a model override: one rule for both tables.
+  const refusal = (pass: string): "unknown" | "validate" | "security" | "risk" | null =>
+    !known.has(pass)
+      ? "unknown"
+      : pass === "pass-validate"
+        ? "validate"
+        : SECURITY_FAMILY.includes(pass)
+          ? "security"
+          : risk.has(pass)
+            ? "risk"
+            : null;
   for (const [pass, tier] of Object.entries(pins as Record<string, unknown>)) {
-    if (!known.has(pass))
+    const no = refusal(pass);
+    if (no === "unknown")
       throw new Error(`config.toml [models.pass_tiers]: unknown pass "${pass}"`);
-    if (pass === "pass-validate")
+    if (no === "validate")
       throw new Error(
         "config.toml [models.pass_tiers] may not pin pass-validate — use [models] validate_tier",
       );
-    if (SECURITY_FAMILY.includes(pass))
+    if (no === "security")
       throw new Error(
         `config.toml [models.pass_tiers]: ${pass} is a security-family lens — the family always runs at the risk tier (${RISK_TIER}), so it takes no pin`,
       );
-    if (risk.has(pass))
+    if (no === "risk")
       throw new Error(
         `config.toml [models.pass_tiers]: ${pass} is a risk pass (always ${RISK_TIER}) — remove it from [models] risk_passes first`,
       );
@@ -1773,13 +1828,14 @@ export function validateLensKnobs(cfg: Pick<CoreConfig, "review" | "models">): v
   if (typeof moved !== "object" || moved === null || Array.isArray(moved))
     throw new Error("config.toml [models.pass_models] must be a table of pass = model spec");
   for (const [pass, model] of Object.entries(moved as Record<string, unknown>)) {
-    if (!known.has(pass))
+    const no = refusal(pass);
+    if (no === "unknown")
       throw new Error(`config.toml [models.pass_models]: unknown pass "${pass}"`);
-    if (pass === "pass-validate")
+    if (no === "validate")
       throw new Error(
         "config.toml [models.pass_models] may not move pass-validate — the validator's model is its tier's",
       );
-    if (risk.has(pass) || SECURITY_FAMILY.includes(pass))
+    if (no === "security" || no === "risk")
       throw new Error(
         `config.toml [models.pass_models]: ${pass} is a risk pass — it always runs on the ${RISK_TIER} tier's model`,
       );
@@ -2127,7 +2183,7 @@ export function parseCoreConfig(
   const preset = presetOf(raw);
   const engine = parseEngine((raw.engine ?? {}) as Record<string, unknown>);
   const cfg: CoreConfig = {
-    dry_run: Boolean(req(raw, "dry_run")),
+    dry_run: parseDryRun(raw),
     github,
     models: parseModels(modelsTable(raw), REVIEW_PRESETS[preset].effort),
     engine,

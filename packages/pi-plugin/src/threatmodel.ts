@@ -82,6 +82,7 @@ function sectionOf(heading: string): SectionField | null {
   const key = heading
     .toLowerCase()
     .replace(/^\d+[.)]\s*/, "")
+    .replace(/[:.]\s*$/, "")
     .replace(/\s*\([^)]*\)\s*$/, "")
     .replace(/[:.]\s*$/, "")
     .replace(/\s+/g, " ")
@@ -120,13 +121,20 @@ export function parseThreatModel(text: string, source: ThreatModel["source"]): T
     tokenLifetimes: [],
   };
   let section: SectionField | null = null;
-  let inFence = false;
+  // The open fence: its character and length. A closing fence repeats the
+  // character, is at least as long and carries no info string.
+  let fence: { ch: string; len: number } | null = null;
   for (const line of kept.split(/\r?\n/)) {
-    if (/^\s*(?:```|~~~)/.test(line)) {
-      inFence = !inFence;
+    const f = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fence !== null) {
+      if (f && f[1]![0] === fence.ch && f[1]!.length >= fence.len && f[2]!.trim() === "")
+        fence = null;
       continue;
     }
-    if (inFence) continue;
+    if (f) {
+      fence = { ch: f[1]![0]!, len: f[1]!.length };
+      continue;
+    }
     const h = HEADING_RE.exec(line);
     if (h) {
       if (h[1]!.length <= 2) section = h[1]!.length === 2 ? sectionOf(h[2]!) : null;
@@ -184,15 +192,33 @@ export function threatModelHits(
   tm: ThreatModel,
   files: readonly string[],
 ): { entry: string[]; control: string[]; sink: string[] } {
-  const hits = (entries: readonly string[]): string[] => {
-    const out: string[] = [];
+  const h = threatModelHitFiles(tm, files);
+  return { entry: h.entry.globs, control: h.control.globs, sink: h.sink.globs };
+}
+
+/** `threatModelHits` with the changed files that fired each kind (the files
+ * matching any of its hit globs, in the order given, without repeats). */
+export function threatModelHitFiles(
+  tm: ThreatModel,
+  files: readonly string[],
+): Record<"entry" | "control" | "sink", { globs: string[]; files: string[] }> {
+  const hits = (entries: readonly string[]): { globs: string[]; files: string[] } => {
+    const globs: string[] = [];
+    const matched = new Set<string>();
     for (const entry of entries) {
       const glob = threatModelEntryGlob(entry);
-      if (glob === null || out.includes(glob)) continue;
+      if (glob === null || globs.includes(glob)) continue;
       const match = globMatcherOrNothing([glob]);
-      if (files.some(match)) out.push(glob);
+      const fired = files.filter(match);
+      if (fired.length > 0) {
+        globs.push(glob);
+        for (const f of fired) matched.add(f);
+      }
     }
-    return out;
+    return {
+      globs,
+      files: files.filter((f) => matched.has(f)).filter((f, i, a) => a.indexOf(f) === i),
+    };
   };
   return { entry: hits(tm.entryPoints), control: hits(tm.controls), sink: hits(tm.sinks) };
 }

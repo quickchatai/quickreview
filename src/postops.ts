@@ -30,7 +30,9 @@
 // (`classifyGitHubFailure`) and the answer follows from it: a transient or
 // rate-limited read on a keyed round hands the queued post to the daemon's
 // deferred retry (`deferUnattempted`, nothing sent, nothing that may have
-// landed), a permanent refusal blocks with a next step. Every read here has
+// landed), a permanent refusal blocks with a next step. A wait GitHub asked
+// for, with a failed read or a failed POST, goes with the handoff, and
+// nothing more is read from GitHub during it. Every read here has
 // its own deadline (`POSTING_READ_DEADLINE_MS`), so a post op cannot sit on
 // one read for the adapter's whole retry budget.
 import { createHash } from "node:crypto";
@@ -52,6 +54,7 @@ import {
 } from "@quickchatai/pi-quickreview/src/githubcore.js";
 import type { Config, GuardsConfig } from "./config.js";
 import type { GateResult } from "@quickchatai/pi-quickreview/src/gate.js";
+import { isPersonMode, OWN_POST_MARKER } from "@quickchatai/pi-quickreview/src/identity.js";
 import {
   NOT_ON_DIFF_NOTE,
   anchorRejectionOf,
@@ -70,7 +73,7 @@ import {
   type PostingJournal,
   type ReviewEvent,
 } from "./posting-journal.js";
-import { postingMarker, roundPostingKey } from "./posting-receipt.js";
+import { postedEventOf, postingMarker, roundPostingKey } from "./posting-receipt.js";
 import {
   approvalActions,
   submitReview,
@@ -119,7 +122,7 @@ export const POSTING_READ_DEADLINE_MS = 20_000;
 
 export type PostStore = Pick<
   StateStore,
-  "registerBotComment" | "logEvent" | "reviewedHead" | "roundsFor"
+  "registerGatedBotComment" | "logEvent" | "reviewedHead" | "roundsFor"
 >;
 
 /** A directory a PR's result files may live in. With `prefix`, only files whose
@@ -143,7 +146,7 @@ export interface PostOpsDeps {
   store: PostStore;
   journal: PostingJournal;
   cfg: {
-    github: Pick<Config["github"], "repo" | "trigger_label">;
+    github: Pick<Config["github"], "repo" | "trigger_label" | "auth">;
     guards: GuardsConfig;
   };
   /** The bot's review identities, to find a review by its marker. */
@@ -342,16 +345,16 @@ interface ReviewPost {
 
 /** The round's posting identity, or null for a command with no round. A request
  * may restate the round, head and key (the shim passes its env); each must be
- * the command's own. */
+ * the command's own. A command with no round keys nothing, so it may claim no
+ * round and no key — but it may pin the head it examined (`pinnedHead`). */
 function keyedRound(
   deps: PostOpsDeps,
   ctx: RequestContext,
   b: Record<string, unknown>,
 ): Keyed | null {
   const rd = deps.roundOf(ctx.commandId, ctx.pr);
-  const claims = [b.round_no, b.expected_head, b.posting_key];
   if (rd === null) {
-    if (claims.some((c) => c !== undefined))
+    if (b.round_no !== undefined || b.posting_key !== undefined)
       throw new IpcError("bad_request", "this command has no posting round to key a post by");
     return null;
   }
@@ -367,6 +370,20 @@ function keyedRound(
   if (b.posting_key !== undefined && b.posting_key !== key)
     throw new IpcError("bad_request", `posting_key mismatch (expected ${key})`);
   return { round: rd.round_no, head, key };
+}
+
+/**
+ * The head a command with no round pinned for its post (`QCR_EXPECTED_HEAD`,
+ * which a recheck's prompt sets to the head it examined): the review's commit,
+ * so guard 5 refuses it when the PR has moved on, instead of the post landing
+ * on a head nobody examined. A full sha only: a prefix is not a commit GitHub
+ * posts at. Undefined when none was given.
+ */
+function pinnedHead(b: Record<string, unknown>): string | undefined {
+  if (b.expected_head === undefined) return undefined;
+  if (typeof b.expected_head !== "string" || !/^[0-9a-f]{40}$/i.test(b.expected_head))
+    throw new IpcError("bad_request", "expected_head must be the full sha of the head examined");
+  return b.expected_head.toLowerCase();
 }
 
 const gateRefusal = (err: unknown): boolean =>
@@ -437,17 +454,29 @@ class PostOps {
     return describeFailure(err);
   }
 
-  private audit(ctx: RequestContext, op: string, outcome: string): void {
+  /** The daemon's record of every post op. Its `posted` and `posted-from-marker`
+   * outcomes are what a lost worker's posts are counted by
+   * (StateStore.commandPostsLanded). A review that went out (or, in dry-run,
+   * was recorded) also names the event the session asked for and the head it
+   * landed at: the recheck watcher's proof that a change request reached
+   * GitHub (StateStore.reviewPostLanded). */
+  private audit(
+    ctx: RequestContext,
+    op: string,
+    outcome: string,
+    review?: { event: ReviewEvent; head_sha: string },
+  ): void {
     this.d.store.logEvent("ipc_post", ctx.pr, {
       op,
       command_id: ctx.commandId,
       lease: ctx.lease,
       outcome,
+      ...(review ? { event: review.event, head_sha: review.head_sha.toLowerCase() } : {}),
     });
   }
 
   /** A required pass that failed and never completed: post NOTHING (the same
-   * rule scripts/required-passes.py enforces on the shell route). */
+   * rule every posting route shares). */
   private requireWholeRound(pr: number, round: number): void {
     const row = this.d.store.roundsFor(pr).find((r) => r.round_no === round);
     if (!row) return;
@@ -528,9 +557,16 @@ class PostOps {
     return f;
   }
 
-  /** The head the review is about: the round's, else the PR's live head. */
-  private async commitHead(pr: number, keyed: Keyed | null): Promise<string> {
+  /** The head the review is about: the round's, else the head a command with
+   * no round pinned, else the PR's live head. */
+  private async commitHead(
+    pr: number,
+    keyed: Keyed | null,
+    b: Record<string, unknown>,
+  ): Promise<string> {
     if (keyed) return keyed.head;
+    const pinned = pinnedHead(b);
+    if (pinned) return pinned;
     try {
       return (await this.within(this.d.adapter.getPr(pr), "the PR read")).head_sha.toLowerCase();
     } catch (err) {
@@ -588,7 +624,7 @@ class PostOps {
         ? undefined
         : parseComments(readResultFile(this.d, ctx, b.comments_file));
     const keyed = keyedRound(this.d, ctx, b);
-    const head = await this.commitHead(ctx.pr, keyed);
+    const head = await this.commitHead(ctx.pr, keyed, b);
     const out = await this.postReview(ctx, "post.review", { keyed, head, event, text, comments });
     return out;
   }
@@ -606,7 +642,7 @@ class PostOps {
         ? undefined
         : parseComments(readResultFile(this.d, ctx, b.comments_file));
     const keyed = keyedRound(this.d, ctx, b);
-    const head = await this.commitHead(ctx.pr, keyed);
+    const head = await this.commitHead(ctx.pr, keyed, b);
     const out = await this.postReview(ctx, "post.approval", {
       keyed,
       head,
@@ -662,10 +698,11 @@ class PostOps {
     // A security pass that did not complete is named in the body, never
     // silent (fail-closed); a round with no family row is untouched.
     const text = keyed ? this.withSecurityGaps(ctx.pr, keyed.round, r.text, event) : r.text;
+    const marker = this.bodyMarker(keyed);
     const jobPayload: JobPayload = {
       commit_id: head,
       event,
-      body: keyed ? `${text}\n\n${postingMarker(keyed.key)}` : text,
+      body: marker !== undefined ? `${text}\n\n${marker}` : text,
       ...(r.comments ? { comments: r.comments } : {}),
     };
     const submit = (): Promise<PostOutcome> => this.submit(ctx, op, r, jobPayload);
@@ -686,6 +723,23 @@ class PostOps {
     const dry = this.d.adapter.gate.isDryRun;
     return j.locked(ctx.pr, keyed.round, keyed.key, async () => {
       const slot = j.check(ctx.pr, keyed.round, keyed.key);
+      // A receipt answers only a request for the review it was made for. A
+      // recheck held behind the round is delivered on the round's own worker
+      // after its turns and posts under the round's key; its change request is
+      // a different review, which one round's key cannot carry. Refused, and
+      // never answered "already confirmed" by the round's approval with
+      // nothing sent.
+      const owner =
+        slot === "confirmed" || slot === "deferred" || (slot === "dryrun" && dry)
+          ? j.intendedEvent(ctx.pr, keyed.round, keyed.key)
+          : undefined;
+      if (owner !== undefined && owner !== event) {
+        this.audit(ctx, op, "blocked:other-review");
+        throw new IpcError(
+          "blocked",
+          `posting for ${keyed.key} already holds this round's ${owner} review at ${head.slice(0, 7)}, and one round posts one review: this ${event} is a different one. Nothing was posted — do not report it as posted.`,
+        );
+      }
       switch (slot) {
         case "confirmed":
           return alreadyConfirmed(keyed.key);
@@ -734,7 +788,16 @@ class PostOps {
         // it. That retry re-reads CI before every attempt.
         const reason = `ci-unreadable: ${ci.failure.detail}`;
         const handed = this.tryJournal("defer the approval", () => {
-          j.deferUnattempted({ ...ident, intended: event, payload: jobPayload, reason });
+          j.deferUnattempted({
+            ...ident,
+            intended: event,
+            payload: jobPayload,
+            reason,
+            // GitHub's own wait, kept for the retry's first attempt
+            ...(ci.failure.retryAfterMs !== undefined
+              ? { retryAfterMs: ci.failure.retryAfterMs }
+              : {}),
+          });
           return true;
         });
         if (handed) {
@@ -807,6 +870,15 @@ class PostOps {
     };
   }
 
+  /** The marker a review body ends with: a round's posting marker; with no
+   * round, in person mode, the reviewer's own (`OWN_POST_MARKER`) — there the
+   * login is the person's, and an unmarked body reads as their words
+   * (identity.ts). None otherwise: in app mode the login is the identity. */
+  private bodyMarker(keyed: Keyed | null): string | undefined {
+    if (keyed) return postingMarker(keyed.key);
+    return isPersonMode(this.d.cfg.github) ? OWN_POST_MARKER : undefined;
+  }
+
   /** The gated POST and what follows it. Runs under the round's lock when keyed. */
   private async submit(
     ctx: RequestContext,
@@ -816,7 +888,7 @@ class PostOps {
   ): Promise<PostOutcome> {
     const { keyed, event } = r;
     const j = this.d.journal;
-    const marker = keyed ? postingMarker(keyed.key) : undefined;
+    const marker = this.bodyMarker(keyed);
     const reviewOf = (payload: JobPayload): AssembledReview => ({
       pr: ctx.pr,
       payload: payload as unknown as ReviewPayload,
@@ -893,11 +965,20 @@ class PostOps {
           j.clearPrepared(ident.pr, ident.round, ident.key),
         );
         // The gate could not read the PR: nothing was sent, and the queued
-        // job is handed to the daemon's deferred retry, which reads again.
+        // job is handed to the daemon's deferred retry, which reads again —
+        // not before the wait GitHub asked for with the failed read
+        // (`blockedBy`).
         if (res.blocked === "pr-unreadable" && !this.d.adapter.gate.isDryRun) {
           const reason = "pr-unreadable: the posting guard could not read the PR";
+          const retryAfterMs = res.blockedBy?.retryAfterMs;
           const handed = this.tryJournal("defer the post", () => {
-            j.deferUnattempted({ ...ident, intended: event, payload: jobPayload, reason });
+            j.deferUnattempted({
+              ...ident,
+              intended: event,
+              payload: jobPayload,
+              reason,
+              ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+            });
             return true;
           });
           if (handed) {
@@ -942,44 +1023,58 @@ class PostOps {
       throw new IpcError("blocked", `${res.blocked}: nothing was posted`);
     }
     if (res.dryRunFile !== undefined) {
+      // The gate's record holds what would have been sent: guards 1 and 4
+      // may have softened the event asked for.
+      const recorded = actualEventOf(res.dryRunFile);
       if (ident) {
-        const actual = actualEventOf(res.dryRunFile) ?? event;
+        const actual = recorded ?? event;
         j.dryrun({ ...ident, intended: event, actual, payload: jobPayload });
       }
-      this.audit(ctx, op, "dryrun");
+      this.audit(ctx, op, "dryrun", { event, head_sha: r.head });
+      const would = heldReview(event, recorded, "the dry-run record");
       return {
         status: "dryrun",
         dryrun_file: res.dryRunFile,
         lines: [
-          `dry-run: post ${event} review on #${ctx.pr} -> ${res.dryRunFile} — nothing was sent`,
+          `dry-run: post ${would.what} on #${ctx.pr} -> ${res.dryRunFile} — nothing was sent${would.note}`,
         ],
       };
     }
-    const response = res.response as { id?: number; html_url?: string } | undefined;
+    const response = res.response as
+      { id?: number; html_url?: string; state?: unknown } | undefined;
+    // What GitHub holds, from its answer: a guard may have softened the
+    // review on the gate. The receipt's confirmation reads the same answer.
+    let held = postedEventOf(response?.state);
     if (ident) {
       try {
-        j.confirm({ ...ident, intended: event, payload: jobPayload, response });
+        held = j.confirm({ ...ident, intended: event, payload: jobPayload, response });
       } catch (e) {
         // The review IS on GitHub. Leave the receipt `prepared`: the verdict
         // watcher and the outbox reconcile it from the marker.
-        this.audit(ctx, op, "posted-unconfirmed");
+        this.audit(ctx, op, "posted-unconfirmed", { event, head_sha: r.head });
         throw new IpcError(
           "post_failed",
           `the review was posted but its receipt could not be confirmed (${this.describe(e)}); the daemon reconciles it`,
         );
       }
     }
-    this.audit(ctx, op, "posted");
+    this.audit(ctx, op, "posted", { event, head_sha: r.head });
+    const h = heldReview(event, held, "GitHub's answer");
     return {
       status: "posted",
       ...(response?.html_url ? { review_url: response.html_url } : {}),
       ...(typeof response?.id === "number" ? { review_id: response.id } : {}),
-      lines: [`POST /pulls/${ctx.pr}/reviews -> ${event} review posted on #${ctx.pr}`, ...notes],
+      lines: [`POST /pulls/${ctx.pr}/reviews -> ${h.what} posted on #${ctx.pr}${h.note}`, ...notes],
     };
   }
 
-  /** GitHub answered 5xx, or not at all. Ask it whether the review landed; if
-   * so confirm from it, otherwise hand the exact payload to the outbox. */
+  /** GitHub answered 5xx, rate-limited the POST, or did not answer. Ask it
+   * whether the review landed; if so confirm from it, otherwise hand the
+   * exact payload to the outbox. When GitHub asked for a wait with the
+   * failure, nothing is read during it: the payload goes to the outbox
+   * unread, and the deferred retry reads the marker first once the wait is
+   * over (the verdict watcher's own marker read still finds a review that
+   * landed). */
   private async handoff(
     ctx: RequestContext,
     ident: { key: string; pr: number; round: number; head: string },
@@ -989,48 +1084,76 @@ class PostOps {
   ): Promise<PostOutcome> {
     const j = this.d.journal;
     const why = this.describe(cause);
+    // The longest wait GitHub asked for, the POST's or the marker read's:
+    // the deferred retry's first attempt keeps it.
+    let retryAfterMs = classifyGitHubFailure(cause).retryAfterMs;
+    const waiting = retryAfterMs !== undefined && retryAfterMs > 0;
     let marker:
-      "none" | "unreadable" | "multiple" | { id: number; commit_id: string; state: string };
-    try {
-      const found = markedReviewsOf(
-        await this.within(this.d.adapter.listReviewsFull(ctx.pr), "the marker read"),
-        this.d.botLogins,
-        ident.head,
-        ident.key,
-      );
-      marker = found.length > 1 ? "multiple" : (found[0] ?? "none");
-    } catch (err) {
-      this.readFailure(ctx.pr, `marker read for ${ident.key}`, err);
-      marker = "unreadable";
-    }
+      | "none"
+      | "unreadable"
+      | "multiple"
+      | "waiting"
+      | { id: number; commit_id: string; state: string };
+    if (waiting) marker = "waiting";
+    else
+      try {
+        const found = markedReviewsOf(
+          await this.within(this.d.adapter.listReviewsFull(ctx.pr), "the marker read"),
+          this.d.botLogins,
+          ident.head,
+          ident.key,
+        );
+        marker = found.length > 1 ? "multiple" : (found[0] ?? "none");
+      } catch (err) {
+        const f = this.readFailure(ctx.pr, `marker read for ${ident.key}`, err);
+        if (f.retryAfterMs !== undefined)
+          retryAfterMs = Math.max(retryAfterMs ?? 0, f.retryAfterMs);
+        marker = "unreadable";
+      }
     if (marker === "multiple")
       throw new IpcError(
         "post_failed",
         `${why} and more than one bot review carries ${ident.key} — refusing to guess; the daemon reconciles this loud`,
       );
-    if (marker === "none" || marker === "unreadable") {
+    if (marker === "none" || marker === "unreadable" || marker === "waiting") {
+      const wait = `${Math.ceil((retryAfterMs ?? 0) / 1000)} s`;
       j.defer({
         ...ident,
         intended: event,
         payload: jobPayload,
-        reason: `${why}; marker read: ${marker}`,
+        reason:
+          marker === "waiting"
+            ? `${why}; marker read: not before GitHub's requested wait ends (${wait})`
+            : `${why}; marker read: ${marker}`,
+        ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
       });
       this.audit(ctx, "post", "deferred");
       return {
         status: "deferred",
         lines: [
-          `posting deferred: ${why} and the review is not on GitHub (marker read: ${marker}).`,
+          marker === "waiting"
+            ? `posting deferred: ${why}, and GitHub asked for a wait of ${wait} before anything more is sent or read; whether the review landed is read after that wait.`
+            : marker === "unreadable"
+              ? // A read that failed proves nothing: the POST may have landed.
+                `posting deferred: ${why}, and whether the review landed is unknown: the read for its marker failed. The daemon reads for it again before any retry, so it is never posted twice.`
+              : `posting deferred: ${why} and the review is not on GitHub (marker read: ${marker}).`,
           "The daemon now owns its delivery: it retries this exact review through the gate on its schedule and confirms it from GitHub before every attempt.",
           "Do NOT post again for this round — finish the round normally (verdict file, ledger).",
         ],
       };
     }
-    j.confirm({ ...ident, intended: event, payload: jobPayload, response: marker });
-    this.audit(ctx, "post", "posted-from-marker");
+    const h = heldReview(
+      event,
+      j.confirm({ ...ident, intended: event, payload: jobPayload, response: marker }),
+      "GitHub's answer",
+    );
+    this.audit(ctx, "post", "posted-from-marker", { event, head_sha: ident.head });
     return {
       status: "posted",
       review_id: marker.id,
-      lines: [`${why}, but the review landed (marker found) — receipt confirmed from GitHub`],
+      lines: [
+        `${why}, but the review landed (marker found) — receipt confirmed from GitHub: GitHub holds a ${h.what}${h.note}`,
+      ],
     };
   }
 
@@ -1063,7 +1186,7 @@ class PostOps {
     commentId: number,
     found: { id: number },
   ): PostOutcome {
-    this.d.store.registerBotComment(found.id, ctx.pr, "review_comment");
+    this.d.store.registerGatedBotComment(found.id, ctx.pr, "review_comment", null, commentId);
     this.audit(ctx, "post.reply", "already-posted");
     return alreadyConfirmedReply(ctx.pr, commentId);
   }
@@ -1258,7 +1381,7 @@ class PostOps {
     // The reply is the daemon's own gated comment: registered, so the reconcile's
     // ungated-review audit accounts for the review GitHub files it under.
     if (res.executed && typeof posted?.id === "number")
-      this.d.store.registerBotComment(posted.id, ctx.pr, "review_comment");
+      this.d.store.registerGatedBotComment(posted.id, ctx.pr, "review_comment", null, id);
     j.clearReplyAttempt(ctx.pr, marker);
     this.audit(ctx, "post.reply", "posted");
     return {
@@ -1300,6 +1423,25 @@ function alreadyConfirmed(key: string): PostOutcome {
     status: "already_confirmed",
     lines: [`posting receipt already recorded for ${key} — skipping duplicate`],
   };
+}
+
+/** "<event> review" as `source` holds it, and a note when that is not the
+ * event asked for, for a line the session reads as
+ * what is on the PR: the event confirmed, never the one asked for when the
+ * two differ (guards 1 and 4 soften to a COMMENT), and unknown when `source`
+ * does not say. */
+function heldReview(
+  asked: ReviewEvent,
+  held: ReviewEvent | undefined,
+  source: string,
+): { what: string; note: string } {
+  if (held === asked) return { what: `${held} review`, note: "" };
+  if (held === undefined)
+    return {
+      what: "review",
+      note: ` (${asked} was asked for; ${source} does not say which event it holds)`,
+    };
+  return { what: `${held} review`, note: ` (${asked} was asked for)` };
 }
 
 /** The event the gate's dry-run record carries (guards 1 and 4 may have

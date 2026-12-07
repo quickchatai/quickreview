@@ -2,7 +2,7 @@
 // session factories (packages/pi-plugin/src/engine/roundsdk.ts) and the bot worker (src/botworker.ts)
 // need the two names, and neither may import src/hostroute.ts for them (its
 // closure reaches the state store, which a worker never opens).
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 /** The reviewer stub, relative to the production tree. */
@@ -19,6 +19,18 @@ export function findReviewerStub(root: string): string | null {
   for (const source of [join(root, REVIEWER_STUB), join(root, HOST_CONTEXT_STUB)])
     if (existsSync(source)) return source;
   return null;
+}
+
+/** The stub under `root` as a session's context file in `cwd`, read; null
+ * when `root` holds none. */
+export function reviewerStubFile(
+  root: string,
+  cwd: string,
+): { path: string; content: string } | null {
+  const source = findReviewerStub(root);
+  return source === null
+    ? null
+    : { path: join(cwd, HOST_CONTEXT_STUB), content: readFileSync(source, "utf8") };
 }
 
 /** As `findReviewerStub`, failing loudly: a context file is never dropped silently. */

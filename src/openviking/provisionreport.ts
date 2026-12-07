@@ -12,20 +12,43 @@
 // a recreated user is SURFACED, loudly, never repaired here.
 //
 // The report carries no key — the script never writes one anywhere.
-import { createHash } from "node:crypto";
-import { readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { readFileSync, statSync, writeFileSync } from "node:fs";
+import { strings } from "./client.js";
+import { loadScriptModule } from "./scriptmodule.js";
 import { MEMORY_WAKE, type ProvisionSummary } from "../memory/health.js";
 
 /** Where the script writes its report, relative to the sandbox root (the
  * script resolves the same path from its own location — see
  * `provisionReportPath` in `scripts/openviking-provision.mjs`). */
 export function provisionReportPath(root: string): string {
-  return join(root, "state", "openviking", "provision.json");
+  return reportModule().provisionReportPath(root);
 }
 
-function strings(v: unknown): string[] {
-  return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+/** Where the daemon leaves its receipt for the report it has read, so the
+ * next provisioning run knows what was never heard. */
+export function provisionAckPath(root: string): string {
+  return reportModule().provisionAckPath(provisionReportPath(root));
+}
+
+/** Record that the daemon has read (and, where due, woken on) this report.
+ * Total: a receipt that cannot be written costs only a repeated wake. */
+export function acknowledgeProvisionReport(root: string, s: ProvisionSummary): void {
+  if (s.id === undefined) return;
+  try {
+    writeFileSync(provisionAckPath(root), s.id);
+  } catch {
+    /* the next boot may repeat a wake; it never loses one */
+  }
+}
+
+interface ReportModule {
+  provisionReportPath(root: string): string;
+  provisionAckPath(reportPath: string): string;
+  provisionReportId(raw: string): string;
+}
+
+function reportModule(): ReportModule {
+  return loadScriptModule<ReportModule>("openviking-report.mjs");
 }
 
 /** A file that could not be READ still has an identity: what stat says, or
@@ -57,7 +80,7 @@ export function readProvisionReport(path: string): ProvisionSummary {
           errors: [String((err as Error).message ?? err)],
         };
   }
-  const id = `sha256:${createHash("sha256").update(raw).digest("hex").slice(0, 16)}`;
+  const id = reportModule().provisionReportId(raw);
   let body: Record<string, unknown>;
   try {
     const parsed: unknown = JSON.parse(raw);
@@ -116,7 +139,7 @@ export function provisionWake(
       ...errors.slice(0, 6).map((e) => `  ${e}`),
       ...(created.length > 0
         ? [
-            `A user that had to be created (${created.join(", ")}) means the server lost it: the key it minted for the new user was discarded on purpose (keys are never rotated from here), so every distributed copy of the OLD key no longer authenticates. Re-mint and re-distribute through the onboarding memory step (docs/companion-memory-access.md) — on a first install this is expected once.`,
+            `A user that had to be created (${created.join(", ")}) means the server lost it: the key it minted for the new user was discarded on purpose (keys are never rotated from here), so every distributed copy of the OLD key no longer authenticates. Re-mint and re-distribute through the onboarding memory step (docs/onboarding.md, "60 and 72 — Memory, in two phases") — on a first install this is expected once.`,
           ]
         : []),
       "Rounds are not blocked; memory degrades until this is fixed. The report rides status.json `memory.provision`.",

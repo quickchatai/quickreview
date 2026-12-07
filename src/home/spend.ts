@@ -9,8 +9,11 @@
 //                `today_spend_usd` and `month_spend_usd`, read from the
 //                daemon's own state on this machine's compose stack
 //
-// Today and this month are UTC days and months, the daemon's own (its
-// snapshot, `qcr spend`): the two halves are summed over one calendar.
+// Today and this month are the daemon's own: the operations day and month
+// its snapshot names (`spend_timezone`, `[ops] timezone`, as `qcr spend`
+// counts them; UTC for an older daemon's snapshot, which names none, and when
+// no daemon recorded anything). The two halves are summed over that one
+// calendar.
 //
 // When either source cannot be read, the total is unknown, with why (invariant
 // 9): never a zero, and never the half that could be read passed off as the
@@ -26,11 +29,12 @@
 // snapshot), and the line says "$X + N rounds unknown". A snapshot from a
 // daemon that predates those counts leaves the count itself unknown (null),
 // never zero: the line then says the sum alone and claims nothing more.
-import { listRunViews } from "../reviewdetach.js";
+import { listRunViews, processAlive } from "../reviewdetach.js";
 import type { ProcessRunner } from "../onboard/engine.js";
-import { daemonSnapshot } from "./daemonstatus.js";
+import { daemonSnapshot, type SnapshotHost } from "./daemonstatus.js";
 import { known, unknown, type Known, type SpendPort, type SpendTotals } from "./ports.js";
 import { parseRunStatus } from "./reviews.js";
+import { zoneDateString } from "../eod.js";
 
 /** One cost, and when it was spent (ms since the epoch). `usd` null: the
  * review finished and what it cost is not known. */
@@ -39,7 +43,7 @@ export interface Cost {
   usd: number | null;
 }
 
-/** What auto-review recorded for the UTC day and month of the reading: the
+/** What auto-review recorded for the day and month of the reading: the
  * sum over the rounds that have a price, and how many rounds have tokens and
  * none (null: the snapshot does not say, so the count is unknown). */
 export interface AutoSpend {
@@ -47,6 +51,9 @@ export interface AutoSpend {
   month: number;
   todayUnknown: number | null;
   monthUnknown: number | null;
+  /** The zone whose day and month these are (the snapshot's
+   * `spend_timezone`); absent: UTC's. */
+  timeZone?: string;
 }
 
 /** Auto-review recorded nothing: a measured zero, and no round left out. */
@@ -61,10 +68,10 @@ export interface SpendSources {
 
 const message = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
-/** The UTC day (`YYYY-MM-DD`) and month (`YYYY-MM`) of `ms`. */
-export function utcPeriod(ms: number): { day: string; month: string } {
-  const iso = new Date(ms).toISOString();
-  return { day: iso.slice(0, 10), month: iso.slice(0, 7) };
+/** The day (`YYYY-MM-DD`) and month (`YYYY-MM`) of `ms` in `timeZone`. */
+export function zonePeriod(ms: number, timeZone: string): { day: string; month: string } {
+  const day = zoneDateString(new Date(ms), timeZone);
+  return { day, month: day.slice(0, 7) };
 }
 
 async function safe<T>(read: () => Promise<Known<T>>): Promise<Known<T>> {
@@ -83,14 +90,16 @@ export function spendPort(src: SpendSources, now: () => number): SpendPort {
       const [home, auto] = await Promise.all([safe(() => src.home()), safe(() => src.auto(at))]);
       if (home.kind === "unknown") return unknown(`the home's reviews: ${home.why}`);
       if (auto.kind === "unknown") return unknown(`auto-review's: ${auto.why}`);
-      const { day, month } = utcPeriod(at);
+      // The daemon's calendar: the zone its snapshot counted in.
+      const zone = auto.value.timeZone ?? "UTC";
+      const { day, month } = zonePeriod(at, zone);
       let today = auto.value.today;
       let thisMonth = auto.value.month;
       let todayUnknown = 0;
       let monthUnknown = 0;
       for (const c of home.value) {
         if (!Number.isFinite(c.at)) continue;
-        const p = utcPeriod(c.at);
+        const p = zonePeriod(c.at, zone);
         if (p.month !== month) continue;
         if (c.usd === null) {
           // A review with no known cost: beside the sum, never $0 inside it.
@@ -118,28 +127,19 @@ export function spendPort(src: SpendSources, now: () => number): SpendPort {
 
 // ---- the home's half: the detached registry -------------------------------
 
-/** Is the process with this pid alive? */
-const alive = (pid: number): boolean => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-};
-
 /** The costs of every run in the registry at `registry` that has ended, at
  * the time it ended: what its result says it cost, or null for a finished
  * review whose result names no cost (unknown, not free). A run that did not
  * finish a review and names no cost has nothing to add. */
 export function registryCosts(
   registry: string,
-  o: { now: () => number; alive?: (pid: number) => boolean } = { now: Date.now },
+  o: { now: () => number; alive?: (pid: number, start?: string) => boolean } = { now: Date.now },
 ): SpendSources["home"] {
   return async () => {
     let views;
     try {
-      views = listRunViews(registry, { alive: o.alive ?? alive, now: o.now });
+      // a run's pid, only while it is the process its launch started
+      views = listRunViews(registry, { alive: o.alive ?? processAlive, now: o.now });
     } catch (err) {
       return unknown(`can't read the review runs in ${registry}: ${message(err)}`);
     }
@@ -164,11 +164,22 @@ const usd = (v: unknown): number | null => (typeof v === "number" && Number.isFi
  * daemon's): unknown, not zero. */
 const count = (v: unknown): number | null =>
   typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : null;
+/** Is `zone` an IANA zone this runtime knows? */
+const validZone = (zone: string): boolean => {
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: zone });
+    return true;
+  } catch {
+    return false;
+  }
+};
 
-/** What a status snapshot's text says auto-review spent, for the UTC day and
- * month of `now`. Pure. A snapshot written on an earlier day is the daemon's
- * last word: it has recorded nothing since (it writes one every heartbeat
- * while it runs), so the days after it add nothing. */
+/** What a status snapshot's text says auto-review spent, for the day and
+ * month of `now` on the snapshot's calendar (`spend_timezone`; UTC for an
+ * older daemon's, which counted the UTC day and names none). Pure. A snapshot
+ * written on an earlier day is the daemon's last word: it has recorded
+ * nothing since (it writes one every heartbeat while it runs), so the days
+ * after it add nothing. */
 export function snapshotSpend(text: string, now: number): Known<AutoSpend> {
   let s: unknown;
   try {
@@ -183,19 +194,28 @@ export function snapshotSpend(text: string, now: number): Known<AutoSpend> {
   const month = usd(s["month_spend_usd"]);
   if (month === null) return unknown("its status has no month's spend (an older daemon)");
   if (today === null) return unknown("its status has no day's spend");
-  const at = utcPeriod(written);
-  const want = utcPeriod(now);
-  if (at.month !== want.month) return known(NOTHING);
+  const named = s["spend_timezone"];
+  let zone: string | undefined;
+  if (named !== undefined) {
+    if (typeof named !== "string" || !validZone(named))
+      return unknown("its status names a spend zone that is not a time zone");
+    zone = named;
+  }
+  const at = zonePeriod(written, zone ?? "UTC");
+  const want = zonePeriod(now, zone ?? "UTC");
+  const tz = zone !== undefined ? { timeZone: zone } : {};
+  if (at.month !== want.month) return known({ ...NOTHING, ...tz });
   const sameDay = at.day === want.day;
   return known({
     today: sameDay ? today : 0,
     month,
     todayUnknown: sameDay ? count(s["today_unknown_spend_rounds"]) : 0,
     monthUnknown: count(s["month_unknown_spend_rounds"]),
+    ...tz,
   });
 }
 
-export interface ComposeSpendOptions {
+export interface ComposeSpendOptions extends SnapshotHost {
   /** The app's root: the compose project directory. */
   root: string;
   runner: ProcessRunner;
@@ -207,7 +227,7 @@ export interface ComposeSpendOptions {
  * cannot read them: unknown. */
 export function composeAutoSpend(o: ComposeSpendOptions): SpendSources["auto"] {
   return async (now) => {
-    const s = await daemonSnapshot(o.runner, o.root);
+    const s = await daemonSnapshot(o.runner, o.root, o);
     if (s.kind === "text") return snapshotSpend(s.text, now);
     if (s.kind === "none") return known(NOTHING);
     if (s.kind === "off")
@@ -224,6 +244,8 @@ export function realSpendPort(o: {
   root: string | null;
   runner: ProcessRunner;
   now?: () => number;
+  /** The home runs inside a container (src/home/daemonstatus.ts). */
+  inContainer?: boolean;
 }): SpendPort {
   const now = o.now ?? Date.now;
   return spendPort(
@@ -232,7 +254,11 @@ export function realSpendPort(o: {
       auto:
         o.root === null
           ? async () => known(NOTHING)
-          : composeAutoSpend({ root: o.root, runner: o.runner }),
+          : composeAutoSpend({
+              root: o.root,
+              runner: o.runner,
+              ...(o.inContainer !== undefined ? { inContainer: o.inContainer } : {}),
+            }),
     },
     now,
   );

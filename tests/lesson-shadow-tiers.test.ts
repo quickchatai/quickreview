@@ -454,7 +454,7 @@ describe("the shadow report's tiers over a fixture joined with fates", () => {
     // The total is "marked": it holds lens-tier findings the
     // validator's license never reaches — only the class tier would demote.
     expect(text).toContain(
-      "marked: 9 mark(s) on 6 posted finding(s) — class tier (would-demote) 3 finding(s) (3 mark(s)), lens tier (evidence only) 3 finding(s) (6 mark(s))",
+      "marked: 9 mark(s) on 6 posted finding(s) — class tier 3 finding(s) (3 mark(s)): 3 would-demote, 0 P0 exempt; lens tier (evidence only) 3 finding(s) (6 mark(s))",
     );
     expect(text).not.toMatch(/^would-demote:/m);
     const lines = text.split("\n");
@@ -523,8 +523,8 @@ describe("the shadow report's tiers over a fixture joined with fates", () => {
     const s = lessonDeliveryStatus(ledger, "shadow", { now: () => clock });
     expect(s).toMatchObject({ marks: 6, harm: 1, help: 1, unknown: 1 });
     expect(s.tiers).toEqual({
-      class: { marks: 3, harm: 1, help: 0, unknown: 1 },
-      lens: { marks: 3, harm: 0, help: 1, unknown: 0 },
+      class: { marks: 3, harm: 1, help: 0, unknown: 1, exempt_p0: 0 },
+      lens: { marks: 3, harm: 0, help: 1, unknown: 0, exempt_p0: 1 },
     });
     // The total is "marked" (it holds the lens tier); "would-demote" is the
     // class tier's, the lens tier "evidence only".
@@ -574,6 +574,14 @@ describe("the tier line is honest-unknown", () => {
     };
     expect(lessonHeadline(r9)).toContain("2 marked (harm 1, help 1, unknown 0)");
     expect(lessonHeadline(r9)).not.toContain("would-demote");
+    // A daemon whose tiers predate the P0 count cannot say how many of its
+    // class tier the license would demote: UNKNOWN, never all of them.
+    // MUTATION: render a class tier without `exempt_p0` as would-demote in
+    // shadowstatus.ts classTierPhrase — this fails.
+    expect(lessonTierLine(r9)).toBe(
+      "by tier: class 1 marked (harm 1, help 0, unknown 0), P0 exemptions UNKNOWN" +
+        " · lens 1 evidence only (harm 0, help 1, unknown 0)",
+    );
     const painted = lessonsHeadline({
       written_at: "x",
       dry_run: false,

@@ -1,14 +1,13 @@
 // The posting journal: the daemon's own writer of a round's receipt and outbox
 // job, the TypeScript successor of scripts/posting-receipt.py (the script is deleted).
 //
-// The shell route records a round's posting in two files under
-// state/posting-receipts/: `pr-<n>-round-<k>.json` (the receipt, what the
-// verdict watcher proves a round's posting from) and
-// `pr-<n>-round-<k>.outbox.json` (the replayable job the outbox delivers if the
-// session dies mid-post). A post that reaches the daemon over IPC must leave
-// the SAME two files in the SAME shapes, because everything downstream
-// (`readPostingReceipt`, `readPostingJob`, the verdict watcher, the outbox, the
-// deferred retry) reads them and does not know which route wrote them.
+// A round's posting leaves two files under state/posting-receipts/:
+// `pr-<n>-round-<k>.json` (the receipt, what the verdict watcher proves a
+// round's posting from) and `pr-<n>-round-<k>.outbox.json` (the replayable job
+// the outbox delivers if the session dies mid-post). The session shims only hand
+// the daemon their result files, so this writer, reached over IPC, is the one
+// that writes them; every reader (`readPostingReceipt`, `readPostingJob`, the
+// verdict watcher, the outbox, the deferred retry) relies on those shapes.
 //
 // One hash: the receipt's and the job's `payload_sha256` are both the sha256 of
 // `JSON.stringify(payload)` (the job reader's own check), so a receipt always
@@ -17,30 +16,34 @@
 // The lock is the shell's: a `<receipt>.lock` directory holding `pid`. One
 // attempt owns a round's posting at a time, whichever route it came by.
 import { createHash } from "node:crypto";
-import {
-  existsSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import {
+  acquirePostingLock,
   jobPath as postingJobPath,
+  lockOwnerAlive,
+  ownerRecord,
+  PROC_PROBE,
   readPostingJob,
+  payloadHash,
+  REVIEW_EVENTS,
   writePostingFile,
+  type OwnerProbe,
   type PostingJob,
 } from "./posting-outbox.js";
 import {
   postingMarker,
+  postedEventOf,
   postingReceiptPath,
+  withheldApprovalFields,
   type PostingReceipt,
   type PostingReceiptStatus,
 } from "./posting-receipt.js";
-import type { StandingMarkSnapshot } from "@quickchatai/pi-quickreview/src/standing-review.js";
+import {
+  snapshotMark,
+  type StandingMarkSnapshot,
+} from "@quickchatai/pi-quickreview/src/standing-review.js";
+import { hasNewEvidence } from "@quickchatai/pi-quickreview/src/guards.js";
 
 export type ReviewEvent = PostingReceipt["intended_event"];
 
@@ -65,33 +68,16 @@ export class JournalError extends Error {
   }
 }
 
-const EVENTS: readonly string[] = ["APPROVE", "REQUEST_CHANGES", "COMMENT"];
+const EVENTS: readonly string[] = REVIEW_EVENTS;
 const ATTEMPTED: readonly string[] = ["prepared", "confirmed", "dryrun", "deferred"];
-/** The state GitHub reports for each review event it accepted. */
-const STATE_OF: Record<ReviewEvent, string> = {
-  APPROVE: "APPROVED",
-  REQUEST_CHANGES: "CHANGES_REQUESTED",
-  COMMENT: "COMMENTED",
-};
-/** Same quiet window the outbox applies before it reclaims a dead owner's lock. */
-const LOCK_QUIET_MS = 120_000;
 
 export type JobPayload = PostingJob["payload"];
 
-export const payloadHash = (payload: unknown): string =>
-  createHash("sha256").update(JSON.stringify(payload)).digest("hex");
+export { payloadHash };
 
-/** `<pid> <start time> <boot id>`, the owner record the journal
- * writes: a reused pid after a container restart is not mistaken for the owner. */
-export function ownerRecord(pid: number): string | undefined {
-  try {
-    const start = readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]!.split(" ")[19];
-    const boot = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
-    return `${pid} ${start} ${boot}`;
-  } catch {
-    return undefined;
-  }
-}
+// The lock's owner record and the one rule for whether its owner lives are
+// the outbox's too, which reclaims the same locks.
+export { lockOwnerAlive, ownerRecord, type OwnerProbe };
 
 function readObject(path: string, what: string): Record<string, unknown> | undefined {
   let text: string;
@@ -151,15 +137,20 @@ export interface JournalOptions {
   repo: string;
   /** `[github] auth = "user"`: every receipt says `person_mode`, the posting
    * guard posts every event as a COMMENT, and an APPROVE posted as a COMMENT
-   * is NOT the withheld-approval shape (posting-receipt.ts). */
+   * is NOT the withheld-approval shape unless the posted review carries
+   * guard 4's note (posting-receipt.ts `withheldApprovalPosted`). */
   personMode?: boolean;
   now?: () => Date;
+  /** How a lock's owner is probed; procfs and signal 0 by default. */
+  ownerProbe?: OwnerProbe;
 }
 
 export class PostingJournal {
   private readonly now: () => Date;
+  private readonly probe: OwnerProbe;
   constructor(private readonly o: JournalOptions) {
     this.now = o.now ?? (() => new Date());
+    this.probe = o.ownerProbe ?? PROC_PROBE;
   }
 
   receiptPath(pr: number, round: number): string {
@@ -193,50 +184,7 @@ export class PostingJournal {
   }
 
   private acquire(lock: string): boolean {
-    const mine = ownerRecord(process.pid) ?? String(process.pid);
-    try {
-      mkdirSync(lock);
-      writeFileSync(join(lock, "pid"), mine);
-      return true;
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-    }
-    // Held. Only a dead owner's lock, quiet for the window, is taken over, and
-    // the takeover is itself serialised so two reclaimers cannot both win.
-    const reclaim = `${lock}.reclaim`;
-    try {
-      mkdirSync(reclaim);
-    } catch {
-      // The reclamation section is synchronous and short; a mutex older than
-      // the quiet window was stranded by a dead reclaimer.
-      try {
-        if (this.now().getTime() - statSync(reclaim).mtimeMs < LOCK_QUIET_MS) return false;
-        rmSync(reclaim, { recursive: true });
-        mkdirSync(reclaim);
-      } catch {
-        return false;
-      }
-    }
-    try {
-      const recorded = existsSync(join(lock, "pid"))
-        ? readFileSync(join(lock, "pid"), "utf8").trim()
-        : "";
-      const pid = Number(recorded.split(" ")[0]);
-      const age = this.now().getTime() - statSync(lock).mtimeMs;
-      if (age < LOCK_QUIET_MS) return false;
-      if (recorded !== "" && Number.isInteger(pid) && pid > 0) {
-        const live = ownerRecord(pid);
-        if (recorded.includes(" ") ? live === recorded : live !== undefined) return false;
-      }
-      rmSync(lock, { recursive: true });
-      mkdirSync(lock);
-      writeFileSync(join(lock, "pid"), mine);
-      return true;
-    } catch {
-      return false;
-    } finally {
-      rmSync(reclaim, { recursive: true, force: true });
-    }
+    return acquirePostingLock(lock, { now: this.now, probe: this.probe });
   }
 
   // ---- reading -------------------------------------------------------------
@@ -248,6 +196,18 @@ export class PostingJournal {
     if (value.posting_key !== key) return "mismatch";
     const status = value.status;
     return typeof status === "string" && status !== "" ? (status as ReceiptSlot) : "invalid";
+  }
+
+  /** The event the round's receipt for this key was made for: what the session
+   * asked to post, before any guard softened it. Undefined when the slot holds
+   * no receipt for this key, or one that does not name a known event. */
+  intendedEvent(pr: number, round: number, key: string): ReviewEvent | undefined {
+    const value = readObject(this.receiptPath(pr, round), "receipt");
+    if (!value || value.posting_key !== key) return undefined;
+    const intended = value.intended_event;
+    return typeof intended === "string" && EVENTS.includes(intended)
+      ? (intended as ReviewEvent)
+      : undefined;
   }
 
   // ---- the outbox snapshot -------------------------------------------------
@@ -377,11 +337,16 @@ export class PostingJournal {
     payload: JobPayload;
     response: unknown;
   }): ReviewEvent {
-    const r = (o.response ?? {}) as { id?: unknown; commit_id?: unknown; state?: unknown };
+    const r = (o.response ?? {}) as {
+      id?: unknown;
+      commit_id?: unknown;
+      state?: unknown;
+      body?: unknown;
+    };
     if (typeof r.id !== "number" || !Number.isInteger(r.id) || typeof r.commit_id !== "string")
       throw new JournalError("GitHub response lacks returned id/commit_id");
     const state = typeof r.state === "string" ? r.state.toUpperCase() : "";
-    const actual = (Object.keys(STATE_OF) as ReviewEvent[]).find((e) => STATE_OF[e] === state);
+    const actual = postedEventOf(state);
     // Guard 1 softens a REQUEST_CHANGES and guard 4 an APPROVE, both to a
     // COMMENT; nothing else may differ from what was asked for.
     if (
@@ -403,10 +368,12 @@ export class PostingJournal {
         gh_state: state,
         // An APPROVE that GitHub holds as a COMMENT was softened by guard 4 on
         // the gate after the CI preflight: the withheld-approval shape, which
-        // the outbox's confirmation stamps the same way.
-        ...(o.intended === "APPROVE" && actual === "COMMENT" && !this.o.personMode
-          ? { delivered_by: "daemon_retry" as const }
-          : {}),
+        // the outbox's confirmation stamps the same way (in person mode, read
+        // off guard 4's note in the posted review).
+        ...withheldApprovalFields(o.intended, actual, this.o.personMode === true, {
+          body: typeof r.body === "string" ? r.body : null,
+          head: o.head,
+        }),
       }),
     );
     this.touchJob(o, o.payload, "done");
@@ -414,7 +381,9 @@ export class PostingJournal {
   }
 
   /** Hand an unanswered POST to the daemon's outbox: the job first, then the
-   * receipt, so a deferred receipt always has its handoff on disk. */
+   * receipt, so a deferred receipt always has its handoff on disk. A wait
+   * GitHub asked for (`retryAfterMs`, a rate limit's) is kept on the job
+   * (`waitFor`). */
   defer(o: {
     key: string;
     pr: number;
@@ -423,6 +392,7 @@ export class PostingJournal {
     intended: ReviewEvent;
     payload: JobPayload;
     reason: string;
+    retryAfterMs?: number;
   }): void {
     const path = this.receiptPath(o.pr, o.round);
     const value = readObject(path, "receipt");
@@ -452,6 +422,7 @@ export class PostingJournal {
       deferred_at: first,
       next_attempt_at: first,
       last_error: o.reason,
+      ...this.waitFor(first, o.retryAfterMs),
     });
     this.write(path, {
       ...value,
@@ -483,6 +454,7 @@ export class PostingJournal {
     intended: ReviewEvent;
     payload: JobPayload;
     reason: string;
+    retryAfterMs?: number;
   }): void {
     const path = this.receiptPath(o.pr, o.round);
     const hash = payloadHash(o.payload);
@@ -521,6 +493,7 @@ export class PostingJournal {
       deferred_at: now,
       next_attempt_at: now,
       last_error: o.reason,
+      ...this.waitFor(now, o.retryAfterMs),
     });
     this.write(path, {
       version: 1,
@@ -555,11 +528,11 @@ export class PostingJournal {
     mark: StandingMarkSnapshot;
   }): boolean {
     const m = o.mark;
+    // Guard 2's own reading of the mark (hasNewEvidence), so the journal never
+    // records a skip the gate would not have refused; head compared case-blind.
     if (
-      m.head_sha.toLowerCase() !== o.head.toLowerCase() ||
       !m.reviewed_at ||
-      (m.last_author_reply_at !== null && m.last_author_reply_at >= m.reviewed_at) ||
-      ["NEEDS_HUMAN", "ESCALATE"].includes((m.verdict ?? "").trim().toUpperCase())
+      hasNewEvidence(m, m.head_sha.toLowerCase() === o.head.toLowerCase() ? m.head_sha : o.head)
     )
       return false;
     const path = this.receiptPath(o.pr, o.round);
@@ -582,14 +555,7 @@ export class PostingJournal {
       intended_event: o.intended,
       mode: o.mode,
       skipped_at: this.iso(),
-      standing_mark: {
-        head_sha: m.head_sha,
-        reviewed_at: m.reviewed_at,
-        verdict: m.verdict,
-        posted_event: m.posted_event,
-        round_no: m.round_no,
-        last_author_reply_at: m.last_author_reply_at,
-      },
+      standing_mark: snapshotMark(m),
     });
     return true;
   }
@@ -657,6 +623,22 @@ export class PostingJournal {
   }
 
   // ---- shared shape --------------------------------------------------------
+
+  /** A handoff's wait: GitHub asked for none before `retryAfterMs` from now
+   * is over, so the job carries it as `not_before`, which the deferred
+   * retry's schedule reads (no attempt, read or POST, runs before it), and
+   * as its next attempt when that is later than `due`. Nothing when it asked
+   * for no wait. */
+  private waitFor(
+    due: string,
+    retryAfterMs: number | undefined,
+  ): { not_before?: string; next_attempt_at?: string } {
+    if (retryAfterMs === undefined || !(retryAfterMs > 0)) return {};
+    const notBefore = new Date(this.now().getTime() + retryAfterMs).toISOString();
+    return Date.parse(notBefore) > Date.parse(due)
+      ? { not_before: notBefore, next_attempt_at: notBefore }
+      : { not_before: notBefore };
+  }
 
   private refuseForeign(value: Record<string, unknown>, key: string): void {
     if (Object.keys(value).length === 0) return;

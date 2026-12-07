@@ -54,7 +54,7 @@ const order: RoundOrder = {
   base_sha: "base123",
   merge_base: "base123",
   migration_gate: false,
-  head_sha: "abc123",
+  head_sha: "abc1234",
   worktree: "wt/pr-42",
   settled_digest: "",
   issued_at: "2026-08-13T10:00:00Z",
@@ -121,13 +121,13 @@ describe.each(SESSION_HOSTS)("recovery over the $name host", (host) => {
         await rig.seedIdleSession(SESSION);
         // A fresh ledger keeps the post-round ledger re-nudge out of this case.
         mkdirSync(join(dir, "state", "ledgers"), { recursive: true });
-        writeFileSync(join(dir, "state", "ledgers", `${SESSION}.md`), "LEDGER PR #42 @ abc123\n");
-        rig.store.holdWake(PR, "author says: fixed in abc123", "author_reply");
+        writeFileSync(join(dir, "state", "ledgers", `${SESSION}.md`), "LEDGER PR #42 @ abc1234\n");
+        rig.store.holdWake(PR, "author says: fixed in abc1234", "author_reply");
         const verdict = {
           pr: PR,
           round_no: 1,
           verdict: "APPROVE",
-          head_sha: "abc123",
+          head_sha: "abc1234",
           finished_at: "2026-08-13T12:00:00Z",
         } as VerdictFile;
         writeFileSync(join(dir, "verdict", `${SESSION}-round-1.json`), JSON.stringify(verdict));
@@ -141,7 +141,7 @@ describe.each(SESSION_HOSTS)("recovery over the $name host", (host) => {
             }
           ).status,
         ).toBe("done");
-        expect(rig.mailbox(SESSION)).toEqual(["author says: fixed in abc123\n"]);
+        expect(rig.mailbox(SESSION)).toEqual(["author says: fixed in abc1234\n"]);
         expect(rig.store.heldWakes(PR)).toEqual([]);
       },
     );
@@ -149,35 +149,29 @@ describe.each(SESSION_HOSTS)("recovery over the $name host", (host) => {
 
   describe("the silent-round net", () => {
     it(
-      "redelivers an order lost in transit, without a kill, on the second sighting after the grace",
+      "leaves an order lost with its worker to the deadline sweep: a dead session is not redelivered to",
       { timeout: HEAVY_TIMEOUT_MS },
       async () => {
         await dispatched();
         await rig.loseDeliveredOrder(PR);
-        const births = () => rig.lifecycle().filter((e) => e.startsWith("birth")).length;
-        const bornBefore = births();
+        const bornBefore = rig.lifecycle().filter((e) => e.startsWith("birth")).length;
         const later = new Date(
           HOST_NOW.getTime() + ((cfg.daemon.round_stall_grace_min ?? 10) + 1) * 60_000,
         );
 
-        // First sighting marks the round; nothing is touched yet.
+        // The net checks liveness first: no mark, no event, no redelivery, no kill.
         await watcher(later).checkDeadlines();
-        expect(rig.store.runningRounds()[0]?.silent_since).toBeTruthy();
-        expect(rig.mailbox(SESSION)).toEqual([]);
-
-        // The second acts: the same order again, the same round, no session killed.
         await watcher(later).checkDeadlines();
 
+        expect(rig.store.runningRounds()[0]?.silent_since ?? null).toBeNull();
         expect(
           rig.store.db
             .prepare("SELECT COUNT(*) AS c FROM events WHERE kind = 'round_prompt_lost'")
             .get(),
-        ).toEqual({ c: 1 });
-        expect(rig.mailbox(SESSION)).toEqual([STAMPED]);
+        ).toEqual({ c: 0 });
+        expect(rig.mailbox(SESSION)).toEqual([]);
+        expect(rig.lifecycle().filter((e) => e.startsWith("birth")).length).toBe(bornBefore);
         expect(rig.lifecycle().some((e) => e.startsWith("kill"))).toBe(false);
-        // A worker is a fresh process.
-        expect(births()).toBe(bornBefore + 1);
-        expect(rig.store.runningRounds()).toHaveLength(1);
       },
     );
 

@@ -1,10 +1,11 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { StateStore } from "../src/state.js";
-import { PingPongLedger } from "../src/pingpong.js";
+import { CAP_HIT_EVENT, PingPongLedger } from "../src/pingpong.js";
 import { parseBuildSha } from "../src/tui/deploytab.js";
+import { percentile } from "../src/percentile.js";
 import {
   COUNT_BUCKETS,
   EVENT_KIND_CAP,
@@ -14,7 +15,6 @@ import {
   emptyOps,
   readOps,
   histogram,
-  percentile,
   renderMetrics,
   renderTimeline,
 } from "../src/metrics.js";
@@ -481,6 +481,31 @@ describe("computeMetrics", () => {
     expect(w.pingpong.cap_hits).toBe(1);
   });
 
+  // A thread's `cap_hits` is its lifetime count, and its `updated_at` moves on
+  // every hit: a thread capped all of last month and once today is "recent".
+  // MUTATION: sum the recent threads' `cap_hits` in every window (computeWindow,
+  // src/metrics.ts) — the week's card counts last month's hits, and this fails.
+  it("counts a window's cap hits by when each happened, never a recent thread's lifetime total", () => {
+    const ledger = new PingPongLedger(store.db, now);
+    for (const ts of [
+      "2026-06-20T10:00:00.000Z",
+      "2026-06-21T10:00:00.000Z",
+      "2026-07-30T10:00:00.000Z",
+      "2026-08-14T10:00:00.000Z",
+    ]) {
+      ledger.recordCapHit(777, 100);
+      insertEvent(store, ts, CAP_HIT_EVENT, 100, {
+        thread_id: 777,
+        reason: "exchange-cap-reached",
+      });
+    }
+    const w = computeMetrics(store, { now }).windows;
+    expect(w.d7.pingpong.cap_hits).toBe(1);
+    expect(w.d30.pingpong.cap_hits).toBe(2);
+    // All time: every thread's own count (the seeded thread's one included).
+    expect(w.all.pingpong.cap_hits).toBe(5);
+  });
+
   it("emits 30 contiguous Warsaw days, gaps zero-filled, oldest first", () => {
     const m = computeMetrics(store, { now });
     expect(m.daily).toHaveLength(30);
@@ -704,6 +729,35 @@ describe("computeTimeline", () => {
       },
     ]);
     expect(tl.items.every((i) => i.kind !== "round_start")).toBe(true);
+  });
+
+  it("names a merged close a merge, and a close without one a close", () => {
+    insertEvent(store, "2026-08-14T11:30:00.000Z", "pr_closed", 100, { merged: true });
+    insertEvent(store, "2026-08-14T11:40:00.000Z", "pr_closed", 100, { merged: false });
+    const ends = computeTimeline(store, 100).items.filter((i) => i.ts >= "2026-08-14T11:30");
+    expect(ends.map((i) => [i.kind, i.label])).toEqual([
+      ["merge", "merged"],
+      ["close", "closed"],
+    ]);
+  });
+
+  // MUTATION: read every PR's metric events in computeTimeline and filter them
+  // afterwards (src/metrics.ts) — the other PRs' payloads are parsed, and this
+  // fails.
+  it("reads the PR's own events, never every PR's", () => {
+    for (let i = 0; i < 20; i++)
+      insertEvent(store, "2026-08-10T10:00:00.000Z", "head_push", 900 + i, {
+        head_sha: `OTHER-PR-${i}`,
+      });
+    const parse = vi.spyOn(JSON, "parse");
+    try {
+      const tl = computeTimeline(store, 100);
+      expect(tl.items.some((i) => i.kind === "head_push")).toBe(true);
+      const parsed = parse.mock.calls.map(([text]) => String(text));
+      expect(parsed.filter((t) => t.includes("OTHER-PR-"))).toEqual([]);
+    } finally {
+      parse.mockRestore();
+    }
   });
 
   it("says so when nothing is known", () => {

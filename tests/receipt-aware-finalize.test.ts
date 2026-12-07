@@ -36,6 +36,8 @@ import type { GateResult } from "@quickchatai/pi-quickreview/src/gate.js";
 import { PostingJournal } from "../src/posting-journal.js";
 import { PostingOutbox, withApprovalCiPrecheck, type PostingJob } from "../src/posting-outbox.js";
 import { postingMarker, roundPostingKey } from "../src/posting-receipt.js";
+import { withheldApprovalNote } from "@quickchatai/pi-quickreview/src/cigate.js";
+import { personModeNote } from "@quickchatai/pi-quickreview/src/guards.js";
 import type { RoundProgressSnapshot } from "@quickchatai/pi-quickreview/src/round-progress.js";
 import { SessionCommandSupervisor } from "../src/session-command-supervisor.js";
 import { standingReview } from "@quickchatai/pi-quickreview/src/standing-review.js";
@@ -235,9 +237,13 @@ function progress(): RoundProgressSnapshot {
   };
 }
 
+/** The fixture config in person mode (`[github] auth = "user"`). */
+const personCfg: Config = { ...cfg, github: { ...cfg.github, auth: "user" } };
+
 function wire(
   live = false,
   adapter: VerdictAdapter = new FakeAdapter(),
+  base: Config = cfg,
 ): { watcher: VerdictWatcher; supervisor: SessionCommandSupervisor } {
   const hooks: SessionHooks = {
     async dispatchRound() {},
@@ -251,7 +257,7 @@ function wire(
     },
   };
   const watcher = new VerdictWatcher({
-    cfg: live ? { ...cfg, dry_run: false } : cfg,
+    cfg: live ? { ...base, dry_run: false } : base,
     store,
     adapter,
     hooks,
@@ -263,7 +269,7 @@ function wire(
     now: () => clock,
   });
   const supervisor = new SessionCommandSupervisor({
-    cfg,
+    cfg: base,
     store,
     hooks,
     verdictDir,
@@ -353,6 +359,51 @@ describe("a posted round 5 replayed", () => {
     await watcher.checkDeadlines();
     expectOnePostingAndNothingOwed();
   });
+
+  // A pending job the outbox never processes — a dry-run snapshot left over a
+  // flip to live, or another repo's — is not delivery debt: the round must not
+  // wait on it past its deadline.
+  // MUTATION: use pendingPosting instead of outboxWillDeliver in postingProof — the round stays running.
+  it.each([
+    ["a dry-run snapshot", { mode: "dry-run" }],
+    ["another repo's job", { repo: "someone/else" }],
+  ])(
+    "a pending job the outbox will not process (%s) does not hold the round past its deadline",
+    async (_label, over) => {
+      const key = roundPostingKey(PR, 5, HEAD);
+      const dir = join(root, "state", "posting-receipts");
+      mkdirSync(dir, { recursive: true });
+      const payload = {
+        commit_id: HEAD,
+        event: "REQUEST_CHANGES",
+        body: `Review\n\n${postingMarker(key)}`,
+      };
+      writeFileSync(
+        join(dir, `pr-${PR}-round-5.outbox.json`),
+        JSON.stringify({
+          version: 1,
+          posting_key: key,
+          repo: cfg.github.repo,
+          mode: "live",
+          pr: PR,
+          round_no: 5,
+          head_sha: HEAD,
+          intended_event: "REQUEST_CHANGES",
+          payload,
+          status: "pending",
+          attempts: 0,
+          payload_sha256: createHash("sha256").update(JSON.stringify(payload)).digest("hex"),
+          next_attempt_at: clock.toISOString(),
+          created_at: clock.toISOString(),
+          ...over,
+        }),
+      );
+      const { watcher } = wire(true);
+      set("2026-01-16T10:00:00.000Z");
+      await watcher.checkDeadlines();
+      expect(round5().status).not.toBe("running");
+    },
+  );
 
   it("the parent_finalize limit after a confirmed posting waits; the late verdict then lands — one posting", async () => {
     const { watcher, supervisor } = wire();
@@ -786,6 +837,108 @@ describe("a deferred posting", () => {
     expect(store.getPr(PR)?.state).toBe("tracked");
   });
 
+  // Person mode posts every review as a COMMENT, so a COMMENT alone is no
+  // withheld approval there; guard 4's own note in the posted review is. The
+  // apply must keep the mark guard 4 recorded, or nothing re-queues the PR
+  // when CI goes green.
+  // MUTATION: drop the person-mode clause from retrySoftenedApproval — this fails.
+  it("person mode: an APPROVE guard 4 withheld at retry time keeps its green-CI retry", async () => {
+    writeDeferred("APPROVE");
+    const outbox = new PostingOutbox({
+      dir: dir(),
+      repo: cfg.github.repo,
+      dryRun: false,
+      botLogins: [cfg.github.bot_login],
+      personMode: true,
+      now: () => clock,
+      adapter: {
+        createReview: async () => {
+          throw new Error("never the ordinary route");
+        },
+        listReviewsFull: async () => [],
+      },
+      current: () => true,
+      log: () => {},
+      deferred: {
+        ledger: store,
+        offsetsMs: [4, 12, 36].map((m) => m * 60_000),
+        windowMs: 60 * 60_000,
+        // The gate as guard 4 answers on red CI: the mark recorded, the
+        // APPROVE posted as a COMMENT carrying its note (the person-mode
+        // step leaves a COMMENT as it is).
+        deliver: async (_pr, payload) => {
+          store.recordApprovalWithheld(PR, { head_sha: HEAD, ci_state: "red", reason: "red-ci" });
+          return {
+            executed: true,
+            response: {
+              id: REVIEW_ID,
+              commit_id: HEAD,
+              state: "COMMENTED",
+              body: `${payload.body}\n\n${withheldApprovalNote("red", HEAD)}`,
+            },
+          };
+        },
+        owed: () => true,
+        onExhausted: () => {},
+      },
+    });
+    const { watcher } = wire(true, new FakeAdapter(), personCfg);
+    verdictFile("APPROVE");
+    set("2026-01-15T08:57:00.000Z");
+    await outbox.tick();
+    expect(await watcher.sweep()).toEqual([`pr-${PR}-round-5.json`]);
+    expect(round5()).toMatchObject({ status: "done", verdict: "APPROVE", posted_event: "COMMENT" });
+    expect(store.approvalWithheld(PR)?.head_sha).toBe(HEAD);
+    expect(count("posting_retry_approval_withheld")).toBe(1);
+  });
+
+  // …and an APPROVE the person-mode step posted as a COMMENT withheld
+  // nothing: the apply clears a stale mark as for any approval.
+  it("person mode: an APPROVE posted as a COMMENT by the person-mode rule clears the mark", async () => {
+    writeDeferred("APPROVE");
+    store.recordApprovalWithheld(PR, { head_sha: HEAD, ci_state: "red", reason: "red-ci" });
+    const outbox = new PostingOutbox({
+      dir: dir(),
+      repo: cfg.github.repo,
+      dryRun: false,
+      botLogins: [cfg.github.bot_login],
+      personMode: true,
+      now: () => clock,
+      adapter: {
+        createReview: async () => {
+          throw new Error("never the ordinary route");
+        },
+        listReviewsFull: async () => [],
+      },
+      current: () => true,
+      log: () => {},
+      deferred: {
+        ledger: store,
+        offsetsMs: [4, 12, 36].map((m) => m * 60_000),
+        windowMs: 60 * 60_000,
+        deliver: async (_pr, payload) => ({
+          executed: true,
+          response: {
+            id: REVIEW_ID,
+            commit_id: HEAD,
+            state: "COMMENTED",
+            body: `${payload.body}\n\n${personModeNote("APPROVE")}`,
+          },
+        }),
+        owed: () => true,
+        onExhausted: () => {},
+      },
+    });
+    const { watcher } = wire(true, new FakeAdapter(), personCfg);
+    verdictFile("APPROVE");
+    set("2026-01-15T08:57:00.000Z");
+    await outbox.tick();
+    expect(await watcher.sweep()).toEqual([`pr-${PR}-round-5.json`]);
+    expect(round5()).toMatchObject({ status: "done", verdict: "APPROVE", posted_event: "COMMENT" });
+    expect(store.approvalWithheld(PR)).toBeUndefined();
+    expect(count("posting_retry_approval_withheld")).toBe(0);
+  });
+
   it("an APPROVE the gate softened at retry time (red CI) lands as a withheld approval", async () => {
     writeDeferred("APPROVE");
     const { watcher } = wire(true);
@@ -1014,6 +1167,82 @@ describe("an ordinary delivery of an approval withheld for CI", () => {
     expect(round5()).toMatchObject({ status: "done", verdict: "APPROVE", posted_event: "COMMENT" });
     expect(store.approvalWithheld(PR)?.head_sha).toBe(HEAD);
     expect(store.openReviewFailure(PR)).toBeUndefined();
+    expect(count("posting_receipt_reconciled")).toBe(1);
+  });
+
+  // The same in person mode: the marker's review carries guard 4's note, so
+  // the reconciled receipt reads as the withheld approval it is.
+  // MUTATION: read person mode as never withheld in the watcher's synthetic receipt — this fails.
+  it("person mode: the marker's review carrying guard 4's note lands as a withheld approval", async () => {
+    mkdirSync(dir(), { recursive: true });
+    const payload = { commit_id: HEAD, event: "APPROVE", body: `Ok\n\n${postingMarker(key)}` };
+    const sha = createHash("sha256").update(JSON.stringify(payload)).digest("hex");
+    writeFileSync(
+      join(dir(), `pr-${PR}-round-5.outbox.json`),
+      JSON.stringify({
+        version: 1,
+        posting_key: key,
+        repo: cfg.github.repo,
+        mode: "live",
+        pr: PR,
+        round_no: 5,
+        head_sha: HEAD,
+        intended_event: "APPROVE",
+        payload,
+        payload_sha256: sha,
+        status: "pending",
+        attempts: 1,
+        created_at: "2026-01-15T08:52:57.000Z",
+        next_attempt_at: "2026-01-15T08:56:00.000Z",
+        attempted_at: "2026-01-15T08:53:00.000Z",
+      }),
+    );
+    writeFileSync(
+      join(dir(), `pr-${PR}-round-5.json`),
+      JSON.stringify({
+        version: 1,
+        posting_key: key,
+        marker: postingMarker(key),
+        pr: PR,
+        round_no: 5,
+        head_sha: HEAD,
+        intended_event: "APPROVE",
+        actual_event: "APPROVE",
+        status: "prepared",
+        payload_sha256: sha,
+        prepared_at: "2026-01-15T08:53:00.000Z",
+        person_mode: true,
+      }),
+    );
+    writeFileSync(
+      join(verdictDir, `pr-${PR}-round-5.json`),
+      JSON.stringify({
+        pr: PR,
+        round_no: 5,
+        verdict: "APPROVE",
+        head_sha: HEAD,
+        summary: "done",
+        passes: [{ name: "pass-baseline", tier: "standard", findings: 0 }],
+        finished_at: "2026-01-15T08:53:30Z",
+      }),
+    );
+    store.recordApprovalWithheld(PR, { head_sha: HEAD, ci_state: "red", reason: "red-ci" });
+    const github = new ReadingAdapter();
+    github.reviews = [
+      {
+        id: REVIEW_ID,
+        user: cfg.github.bot_login,
+        state: "COMMENTED",
+        body: `Ok\n\n${postingMarker(key)}\n\n${withheldApprovalNote("pending", HEAD)}`,
+        commit_id: HEAD,
+        submitted_at: "2026-01-15T08:53:01.000Z",
+      },
+    ];
+    const { watcher } = wire(true, github, personCfg);
+    set("2026-01-15T08:54:00.000Z");
+    expect(await watcher.sweep()).toEqual([`pr-${PR}-round-5.json`]);
+    expect(round5()).toMatchObject({ status: "done", verdict: "APPROVE", posted_event: "COMMENT" });
+    expect(store.approvalWithheld(PR)?.head_sha).toBe(HEAD);
     expect(count("posting_receipt_reconciled")).toBe(1);
   });
 });

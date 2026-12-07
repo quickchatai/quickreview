@@ -26,7 +26,12 @@ import type { CiLinter } from "../lintconfig.js";
 import type { PriorFindingsList } from "../priorfindings.js";
 import type { Ecosystem } from "../ecosystem.js";
 import type { PrFileEntry } from "../githubcore.js";
-import { CONTEXT_PACK_FILE, readWorktreeFileForPack, renderContextPack } from "../contextpack.js";
+import {
+  CONTEXT_PACK_FILE,
+  contextPackWanted,
+  readWorktreeFileForPack,
+  renderContextPack,
+} from "../contextpack.js";
 import { identityVars } from "../include.js";
 import { lensRuntimeOf } from "../launchvocab.js";
 import { lensEnabled } from "../lenstuning.js";
@@ -77,12 +82,7 @@ export function benchContextPack(
   caseDir: string,
   deltaPatch?: string,
 ): { order: RoundOrder; file?: { path: string; text: string } } {
-  if (
-    !cfg.review.task_files ||
-    cfg.review.context_pack !== "pack-first" ||
-    cfg.engine.lens_cache_group <= 0
-  )
-    return { order: built };
+  if (!contextPackWanted(cfg)) return { order: built };
   const path = join(caseDir, CONTEXT_PACK_FILE);
   const pack = renderContextPack({
     pr: built.pr,
@@ -155,12 +155,9 @@ function postTasksOf(
   ecosystem: Ecosystem,
   caseDir: string,
 ): Array<{ row: number; agent: string; path: string; text: string }> {
-  if (!cfg.review.task_files || !order.post_plan || order.post_plan.length === 0) return [];
+  if (!order.post_plan || order.post_plan.length === 0) return [];
   const postOrder = postOrderOf(order, order.post_plan);
-  return renderPassTasks(postOrder, renderGateNotes(postOrder, ecosystem)).map((t) => ({
-    ...t,
-    path: join(caseDir, "tasks-post", t.file),
-  }));
+  return taskFilesIn(cfg, postOrder, postOrder, ecosystem, caseDir, "tasks-post");
 }
 
 /** The order's `post_task_files`, when there are any. */
@@ -170,6 +167,88 @@ function postTaskFilesOf(
   return tasks.length
     ? { post_task_files: tasks.map((t) => ({ row: t.row, agent: t.agent, path: t.path })) }
     : {};
+}
+
+// ---- what both rounds share ------------------------------------------------------
+
+/** The target as both renderers read it: the prompt reader, the identity
+ * variables, the title and bounded body, the directive files and the order's
+ * review row. One normalization for a first round and a follow-up. */
+function targetBasics(args: {
+  root: string;
+  cfg: CoreConfig;
+  target: OneShotTarget;
+  tree: string;
+  files: PrFileEntry[];
+  readFile?: (path: string) => string;
+}) {
+  const { root, cfg, target } = args;
+  const readPrompt = (name: string): string => {
+    const path = join(root, "prompts", name);
+    return args.readFile ? args.readFile(path) : readFileSync(path, "utf8");
+  };
+  const identity = { ...identityVars(cfg), repo: target.repo };
+  const title = target.title ?? target.fallbackTitle ?? `${target.repo}#${target.number}`;
+  return {
+    readPrompt,
+    identity,
+    title,
+    body: boundBody(target.body),
+    directiveFiles: directiveFilesOf(cfg, args.files),
+    row: { number: target.number, head_sha: target.headSha, title },
+    /** The conversation system prompt, the same for either round. */
+    systemOf: (): string =>
+      renderConversationSystemPrompt(
+        readPrompt("conversation-system.md"),
+        { pr: target.number, title, worktree: args.tree },
+        identity,
+      ),
+  };
+}
+
+/** The task files of one set of rows, in `<caseDir>/<dir>/`: none when
+ * `[review] task_files` is off. `tasksOf` is the order the rows render from,
+ * `notesOf` the one the gate notes read. */
+function taskFilesIn(
+  cfg: CoreConfig,
+  tasksOf: RoundOrder,
+  notesOf: RoundOrder,
+  ecosystem: Ecosystem,
+  caseDir: string,
+  dir: string,
+): Array<{ row: number; agent: string; path: string; text: string }> {
+  if (!cfg.review.task_files) return [];
+  return renderPassTasks(tasksOf, renderGateNotes(notesOf, ecosystem)).map((t) => ({
+    ...t,
+    path: join(caseDir, dir, t.file),
+  }));
+}
+
+/** The order text: the rendered round prompt, then the benchmark appendix. */
+function orderTextOf(
+  rendered: string,
+  cfg: CoreConfig,
+  target: OneShotTarget,
+  caseDir: string,
+  body: string | null,
+  extra: Partial<Parameters<typeof benchAppendix>[0]> = {},
+): string {
+  return (
+    rendered +
+    "\n\n" +
+    benchAppendix({
+      ...lensRuntimeOf(cfg),
+      repo: target.repo,
+      pr: target.number,
+      headSha: target.headSha,
+      mergeBase: target.mergeBase,
+      caseDir,
+      title: target.title,
+      body,
+      ...(cfg.review.render_outputs ? { renderOutputs: true } : {}),
+      ...extra,
+    })
+  );
 }
 
 // ---- the engine lens route's wording -------------------------------------------
@@ -230,15 +309,7 @@ export function renderOneShotPrompts(
   } & OneShotSecurity,
 ): OneShotPrompts {
   const { root, cfg, target, tree } = args;
-  const readPrompt = (name: string): string => {
-    const path = join(root, "prompts", name);
-    return args.readFile ? args.readFile(path) : readFileSync(path, "utf8");
-  };
-  const identity = { ...identityVars(cfg), repo: target.repo };
-  const title = target.title ?? target.fallbackTitle ?? `${target.repo}#${target.number}`;
-  const body = boundBody(target.body);
-  const directiveFiles = directiveFilesOf(cfg, args.files);
-  const row = { number: target.number, head_sha: target.headSha, title };
+  const { readPrompt, identity, body, directiveFiles, row, systemOf } = targetBasics(args);
   const threatModel = oneShotThreatModel(root, cfg, args, args.profileLookup);
   const built = buildRoundOrder({
     cfg,
@@ -278,12 +349,7 @@ export function renderOneShotPrompts(
   // complete lens task per discovery row, in the output dir.
   // Rendered here, written by the runner (this stays pure).
   const packed = benchContextPack(cfg, built, args.files, tree, args.caseDir);
-  const taskFiles = cfg.review.task_files
-    ? renderPassTasks(packed.order, renderGateNotes(built, args.ecosystem)).map((t) => ({
-        ...t,
-        path: join(args.caseDir, "tasks", t.file),
-      }))
-    : [];
+  const taskFiles = taskFilesIn(cfg, packed.order, built, args.ecosystem, args.caseDir, "tasks");
   // The runner renders comments.json and review.md itself after the session
   // (`[review] render_outputs`, benchAppendix), so the order never carries
   // production's render-review.sh note: there is no scripts/.
@@ -306,25 +372,8 @@ export function renderOneShotPrompts(
     args.ecosystem,
     identity,
   );
-  const orderText =
-    rendered +
-    "\n\n" +
-    benchAppendix({
-      ...lensRuntimeOf(cfg),
-      repo: target.repo,
-      pr: target.number,
-      headSha: target.headSha,
-      mergeBase: target.mergeBase,
-      caseDir: args.caseDir,
-      title: target.title,
-      body,
-      ...(cfg.review.render_outputs ? { renderOutputs: true } : {}),
-    });
-  const system = renderConversationSystemPrompt(
-    readPrompt("conversation-system.md"),
-    { pr: target.number, title, worktree: tree },
-    identity,
-  );
+  const orderText = orderTextOf(rendered, cfg, target, args.caseDir, body);
+  const system = systemOf();
   return {
     system,
     order: orderText,
@@ -415,15 +464,7 @@ export interface FollowUpOneShotArgs extends OneShotSecurity {
  */
 export function renderFollowUpOneShotPrompts(args: FollowUpOneShotArgs): FollowUpOneShotPrompts {
   const { root, cfg, target, tree } = args;
-  const readPrompt = (name: string): string => {
-    const path = join(root, "prompts", name);
-    return args.readFile ? args.readFile(path) : readFileSync(path, "utf8");
-  };
-  const identity = { ...identityVars(cfg), repo: target.repo };
-  const title = target.title ?? target.fallbackTitle ?? `${target.repo}#${target.number}`;
-  const body = boundBody(target.body);
-  const directiveFiles = directiveFilesOf(cfg, args.files);
-  const row = { number: target.number, head_sha: target.headSha, title };
+  const { readPrompt, identity, title, body, directiveFiles, row, systemOf } = targetBasics(args);
   const heuristics = loadProfileHeuristics(root, cfg.review.profile, args.profileLookup);
   const styleGuide = lensEnabled(cfg.lenses, "pass-style", cfg.review.style_lens)
     ? findStyleGuide(tree)
@@ -535,31 +576,36 @@ export function renderFollowUpOneShotPrompts(args: FollowUpOneShotArgs): FollowU
     args.caseDir,
     decided.kind === "delta" ? renderDeltaPatch(decided.decision.delta.files) : undefined,
   );
-  const taskFiles = cfg.review.task_files
-    ? renderPassTasks(packed.order, renderGateNotes(built, args.ecosystem)).map((t) => ({
-        ...t,
-        path: join(args.caseDir, "tasks", t.file),
-      }))
-    : [];
+  const taskFiles = taskFilesIn(cfg, packed.order, built, args.ecosystem, args.caseDir, "tasks");
   // The sweep's own task files, from the same order dispatch renders them
   // from (`sweepOrderOf`), in their own directory.
   const sweepTasks =
-    cfg.review.task_files && built.sweep_plan && built.sweep_plan.length > 0
+    built.sweep_plan && built.sweep_plan.length > 0
       ? (() => {
           const sweepOrder = sweepOrderOf(packed.order, built.sweep_plan);
-          return renderPassTasks(sweepOrder, renderGateNotes(sweepOrder, args.ecosystem)).map(
-            (t) => ({ ...t, path: join(args.caseDir, "tasks-sweep", t.file) }),
+          return taskFilesIn(
+            cfg,
+            sweepOrder,
+            sweepOrder,
+            args.ecosystem,
+            args.caseDir,
+            "tasks-sweep",
           );
         })()
       : [];
   // The optional rows' task files, from the same order dispatch
   // renders them from (`optionalOrderOf`), in their own directory.
   const optionalTasks =
-    cfg.review.task_files && built.optional_plan && built.optional_plan.length > 0
+    built.optional_plan && built.optional_plan.length > 0
       ? (() => {
           const optionalOrder = optionalOrderOf(packed.order, built.optional_plan);
-          return renderPassTasks(optionalOrder, renderGateNotes(optionalOrder, args.ecosystem)).map(
-            (t) => ({ ...t, path: join(args.caseDir, "tasks-optional", t.file) }),
+          return taskFilesIn(
+            cfg,
+            optionalOrder,
+            optionalOrder,
+            args.ecosystem,
+            args.caseDir,
+            "tasks-optional",
           );
         })()
       : [];
@@ -594,28 +640,12 @@ export function renderFollowUpOneShotPrompts(args: FollowUpOneShotArgs): FollowU
     args.ecosystem,
     identity,
   );
-  const orderText =
-    rendered +
-    "\n\n" +
-    benchAppendix({
-      ...lensRuntimeOf(cfg),
-      repo: target.repo,
-      pr: target.number,
-      headSha: target.headSha,
-      mergeBase: target.mergeBase,
-      caseDir: args.caseDir,
-      title: target.title,
-      body,
-      ...(cfg.review.render_outputs ? { renderOutputs: true } : {}),
-      roundNo: args.roundNo,
-      privateReplay: true,
-      prevHead: args.prevHead,
-    });
-  const system = renderConversationSystemPrompt(
-    readPrompt("conversation-system.md"),
-    { pr: target.number, title, worktree: tree },
-    identity,
-  );
+  const orderText = orderTextOf(rendered, cfg, target, args.caseDir, body, {
+    roundNo: args.roundNo,
+    privateReplay: true,
+    prevHead: args.prevHead,
+  });
+  const system = systemOf();
   for (const t of sweepTasks) extraFiles.push({ path: t.path, text: t.text });
   for (const t of optionalTasks) extraFiles.push({ path: t.path, text: t.text });
   for (const t of postTasks) extraFiles.push({ path: t.path, text: t.text });

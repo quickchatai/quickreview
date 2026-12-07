@@ -177,7 +177,11 @@ describe("rich board", () => {
     expect(kinds).toContain("open-github");
     // Sort order: reviewing first — #5277 is the first row (terminal row 3).
     expect(hitTest(zones, 20, 3)).toEqual({ t: "select-pr", pr: 5277 });
-    expect(hitTest(zones, 5, 3)).toEqual({ t: "open-github", pr: 5277 });
+    // `│  ▶ #5277`: the link is the `#` at x 6 through the last digit at x 10;
+    // the glyph before it is the row's.
+    expect(hitTest(zones, 6, 3)).toEqual({ t: "open-github", pr: 5277 });
+    expect(hitTest(zones, 10, 3)).toEqual({ t: "open-github", pr: 5277 });
+    expect(hitTest(zones, 4, 3)).toEqual({ t: "select-pr", pr: 5277 });
     expect(hitTest(zones, 20, 4)).toEqual({ t: "select-pr", pr: 5265 });
   });
 

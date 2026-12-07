@@ -1,4 +1,4 @@
-// The DB MOVER (docs/archiving.md §9.1–§9.3) on a seeded
+// The DB MOVER on a seeded
 // StateStore(":memory:") and a temp `archive/db/`: only the reader-less kinds
 // older than `events_after_days` move, ids and DDL preserved; a crash at any
 // step leaves every row in at least one place and a re-run converges; a
@@ -6,7 +6,8 @@
 // own synchronous span with a turn between, sized to stay ≤ 25 ms; old
 // deliveries move while a recent guid still dedupes; plan mode moves nothing.
 import Database from "better-sqlite3";
-import { existsSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Archiver, VERIFY_FAILURES_SQL } from "../src/archive/archiver.js";
@@ -14,6 +15,7 @@ import { ArchiveConn, ArchiveDb, monthFile } from "../src/archive/archivedb.js";
 import {
   BATCH_PAUSE_MS,
   DB_SYNC_BUDGET_MS,
+  DbMover,
   MAX_BATCH_ROWS,
   MIN_BATCH_ROWS,
   fileRowsMark,
@@ -24,6 +26,7 @@ import {
 import { ARCHIVE_EVENT_KINDS } from "../src/archive/kinds.js";
 import type { ArchivePlan } from "../src/archive/plan.js";
 import { ARCHIVE_DEFAULTS } from "../src/config.js";
+import { StateStore } from "../src/state.js";
 import {
   DAY,
   T0,
@@ -64,7 +67,7 @@ const FACT_KINDS = [
 ];
 const REGISTER_KINDS = ["overseer_heartbeat", "memory_incident", "round_memory_seeded"];
 
-describe("what moves (acceptance 2)", () => {
+describe("what moves", () => {
   it(
     "only the allowlisted kinds older than events_after_days; facts, registers and young rows stay; ids and DDL preserved",
     { timeout: HEAVY_TIMEOUT_MS },
@@ -202,7 +205,7 @@ describe("what moves (acceptance 2)", () => {
   });
 });
 
-describe("crash at any step — every row in at least one place; a re-run converges (acceptance 3)", () => {
+describe("crash at any step — every row in at least one place; a re-run converges", () => {
   const POINTS: FaultPoint[] = [
     "after_archive_commit",
     "after_fsync",
@@ -242,7 +245,7 @@ describe("crash at any step — every row in at least one place; a re-run conver
       for (const e of original)
         expect(live.has(e.id) || arch.has(e.id), `id ${String(e.id)}`).toBe(true);
       // Distinct ids across both places = the original count, and whatever sits
-      // in both is the interrupted batch only (§9.2: "both, never neither").
+      // in both is the interrupted batch only — both, never neither.
       const both = [...arch.keys()].filter((id) => live.has(id));
       expect(live.size + arch.size - both.length).toBe(original.length);
       if (point === "after_live_commit") expect(both).toEqual([]);
@@ -272,7 +275,7 @@ describe("crash at any step — every row in at least one place; a re-run conver
   }
 });
 
-describe("a locked archive month (acceptance 4)", () => {
+describe("a locked archive month", () => {
   it("fails the batch fast — no wait, no throw, nothing deleted — and a later run moves it", async () => {
     const r = await make();
     seedEvents(r.store, [
@@ -370,7 +373,52 @@ describe("a locked archive month (acceptance 4)", () => {
   });
 });
 
-describe("every batch is its own bounded span (acceptance 5)", () => {
+describe("a locked state.db", () => {
+  const cases: Array<[string, Array<[string, string]>]> = [
+    ["a batch's live delete", [[iso(OLD), "webhook_event"]]],
+    ["a window's caught-up stamp, with nothing to move", [[iso(OLD), "pr_closed"]]],
+  ];
+  it.each(cases)(
+    "%s fails at once (live_busy): the loop never waits out the daemon's busy timeout",
+    async (_what, rows) => {
+      const root = mkdtempSync(join(tmpdir(), "qcr-dbmove-busy-"));
+      const path = join(root, "state", "state.db");
+      const store = new StateStore(path, () => new Date(T0));
+      const adb = new ArchiveDb(join(root, "archive", "db"), { now: () => new Date(T0) });
+      const other = new Database(path, { timeout: 0 });
+      try {
+        await adb.open();
+        seedEvents(store, rows);
+        const before = liveEvents(store);
+        const daemonTimeout = store.db.pragma("busy_timeout", { simple: true });
+        expect(daemonTimeout).toBeGreaterThanOrEqual(1000);
+        other.exec("BEGIN IMMEDIATE"); // another writer holds state.db
+        const res = await new DbMover({
+          store,
+          adb,
+          now: () => new Date(T0),
+          eventsAfterDays: 35,
+          afterDays: 14,
+          batchRows: 500,
+          sleep: async () => {},
+          liveCheckpointer: null,
+        }).run();
+        expect(res).toMatchObject({ outcome: "skipped", skipped_reason: "live_busy" });
+        expect(res.max_span_ms).toBeLessThan(500);
+        expect(liveEvents(store)).toEqual(before);
+        expect(store.db.pragma("busy_timeout", { simple: true })).toBe(daemonTimeout);
+      } finally {
+        if (other.inTransaction) other.exec("ROLLBACK");
+        other.close();
+        adb.close();
+        store.close();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
+});
+
+describe("every batch is its own bounded span", () => {
   /** How many real event-loop turns ran while `fn` did, and at which turn
    * each batch ended (the deleted receipt scan test's counter). */
   async function counting<T>(
@@ -700,7 +748,7 @@ describe("every batch is its own bounded span (acceptance 5)", () => {
   });
 });
 
-describe("deliveries (acceptance 6)", () => {
+describe("deliveries", () => {
   it("rows older than after_days move; a guid received within 3 days still dedupes", async () => {
     const r = await make();
     seedDeliveries(r.store, [
@@ -751,7 +799,7 @@ describe("deliveries (acceptance 6)", () => {
   });
 });
 
-describe("plan mode moves nothing (acceptance 9)", () => {
+describe("plan mode moves nothing", () => {
   it("a plan tick leaves every row live and creates no archive/db", async () => {
     const r = await make();
     seedEvents(r.store, [

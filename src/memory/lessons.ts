@@ -185,7 +185,7 @@ export function renderLessonHeader(f: LessonFields): string {
 // ---- the tolerant reader ----------------------------------------------------
 
 /** The legacy `type:` values and the lesson kind each one is. */
-const LEGACY_TYPES: Readonly<Record<string, LessonKind>> = {
+export const LEGACY_TYPES: Readonly<Record<string, LessonKind>> = {
   "missed-finding": "look-for",
   "false-positive": "dont-raise",
   refuted: "dont-raise",
@@ -271,7 +271,14 @@ export function parseLesson(text: string): ParsedLesson | null {
   const trimmed = text.trim();
   const hash = parseHashTags(trimmed);
   const tags = parseEventTags(trimmed);
-  if (hash.some((t) => EVENT_HASH_TAGS.has(t))) return null;
+  // An imported entry opens with the import's provenance line; the source
+  // entry's own header follows on the next line and is read as a header too.
+  const nl = trimmed.indexOf("\n");
+  const source = hash.includes(IMPORT_TAG) && nl >= 0 ? trimmed.slice(nl + 1) : "";
+  const sourceHash = parseHashTags(source);
+  const sourceTags = parseEventTags(source);
+  if (hash.some((t) => EVENT_HASH_TAGS.has(t)) || sourceHash.some((t) => EVENT_HASH_TAGS.has(t)))
+    return null;
 
   if (hash.includes(LESSON_TAG) && (LESSON_KINDS as readonly string[]).includes(tags["kind"] ?? "")) {
     const evidence = splitList(tags["evidence"]);
@@ -307,16 +314,14 @@ export function parseLesson(text: string): ParsedLesson | null {
   }
 
   // Legacy prose: the type from the header first — its own hash tags, a
-  // `type=` tag, or, on an imported entry, the hash tags the source entry
-  // opened with (the import puts its provenance line in front of them) —
-  // else a `type:` line near the top of the body.
-  const nl = trimmed.indexOf("\n");
-  const sourceHash =
-    hash.includes(IMPORT_TAG) && nl >= 0 ? parseHashTags(trimmed.slice(nl + 1)) : [];
+  // `type=` tag, or, on an imported entry, the hash tags or `type=` tag the
+  // source entry opened with (the import puts its provenance line in front
+  // of them) — else a `type:` line near the top of the body.
   const headerType =
     hash.find(isLegacyType) ??
     (isLegacyType(tags["type"] ?? "") ? tags["type"]! : null) ??
     sourceHash.find(isLegacyType) ??
+    (isLegacyType(sourceTags["type"] ?? "") ? sourceTags["type"]! : null) ??
     null;
   const learningTagged = hash.includes("eod-learning") || hash.includes("learning");
   // A `type:` line near the top; for an entry the header already calls a
@@ -333,6 +338,7 @@ export function parseLesson(text: string): ParsedLesson | null {
     bodyField(trimmed, /^(?:[-*]\s*)?lens:\s*(.+)$/i) ??
     /\bLens:\s*([^.\n]+)/.exec(trimmed)?.[1] ??
     tags["lens"] ??
+    sourceTags["lens"] ??
     "";
   const prs = [
     ...new Set(

@@ -1,5 +1,5 @@
 import { isObj } from "./admission.js";
-// The archive DATABASES (docs/archiving.md §6, §9.3): one SQLite
+// The archive DATABASES: one SQLite
 // file per UTC month under `<root>/archive/db/`, opened by the archiver's OWN
 // connections only — never `ATTACH`ed to the live one (cross-database commits
 // are not atomic in WAL, and it would widen who can read the archive).
@@ -41,6 +41,24 @@ export const DB_MANIFEST = "manifest.json";
 export const CHECKPOINT_WAL_BYTES = 16 * 1024 * 1024;
 
 const DAY_MS = 86_400_000;
+
+/** The retention windows, in days: events leave after `eventsAfterDays`,
+ * every other table (deliveries) after `afterDays`. */
+export interface RetentionDays {
+  eventsAfterDays: number;
+  afterDays: number;
+}
+
+/** The instant before which a table's rows are old enough to archive. The
+ * mover, the planner and the sealer all take their cut-off here, so the
+ * policy lives in one place. */
+export function retentionCutoffMs(
+  nowMs: number,
+  table: "events" | "deliveries",
+  days: RetentionDays,
+): number {
+  return nowMs - (table === "events" ? days.eventsAfterDays : days.afterDays) * DAY_MS;
+}
 /** A month file's name: `state-YYYY-MM.sqlite`, or `state-YYYY-MM-<seq>.sqlite`
  * (groups: the month, the seq when written). `monthFile` writes it. */
 const FILE_NAME = String.raw`state-(\d{4}-\d{2})(?:-(\d+))?\.sqlite`;
@@ -472,7 +490,9 @@ export class ArchiveDb {
    * sealed — which must be on disk (`ArchiveFileMissing` otherwise, never a
    * recreation) — or, when there is none, a NEW file at a seq no name on disk
    * or in the manifest has used, its database file, its directory entry and
-   * its manifest entry all made durable before a row goes in.
+   * its manifest entry all made durable before a row goes in. When one of
+   * those steps fails, the new file's connection is closed and dropped; the
+   * file stays on disk, unlisted, for the next `open()` to adopt.
    */
   async target(month: string): Promise<ArchiveConn> {
     const m = this.manifest;
@@ -500,12 +520,18 @@ export class ArchiveDb {
     const file = monthFile(month, seq);
     const conn = new ArchiveConn(join(this.dir, file), file, { create: true });
     this.conns.set(file, conn);
-    await conn.syncDb();
-    await fsyncDir(this.dir);
-    await this.mutate((files) => [
-      ...files,
-      { file, month, seq, state: "open", created_at: this.opts.now().toISOString() },
-    ]);
+    try {
+      await conn.syncDb();
+      await fsyncDir(this.dir);
+      await this.mutate((files) => [
+        ...files,
+        { file, month, seq, state: "open", created_at: this.opts.now().toISOString() },
+      ]);
+    } catch (err) {
+      if (this.conns.get(file) === conn) this.conns.delete(file);
+      conn.close();
+      throw err;
+    }
     return conn;
   }
 

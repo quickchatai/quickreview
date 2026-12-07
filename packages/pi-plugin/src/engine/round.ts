@@ -21,7 +21,8 @@ import type { Ecosystem } from "../ecosystem.js";
 import type { PrFileEntry } from "../githubcore.js";
 import { CONTEXT_PACK_FILE } from "../contextpack.js";
 import type { RoundMemory } from "../memoryport.js";
-import { isDefaultPosting } from "../postingpolicy.js";
+import { promptTitle } from "../codespan.js";
+import { DEFAULT_POSTING_POLICY, isDefaultPosting } from "../postingpolicy.js";
 import {
   modelErrorKind,
   modelErrorsFromEvents,
@@ -40,12 +41,19 @@ import { openRoundSink, type RoundLive } from "./livewire.js";
 import type { LiveSink } from "../live/writer.js";
 import { planLaunch, type LaunchUnit } from "./lens/launch-plan.js";
 import {
+  chargeRows,
   launchWave,
   type EngineRoute,
   type EngineRouteRuntime,
   type WaveRow,
 } from "./lens/wave.js";
-import { LENS_SESSIONS_DIR, MAIN_SESSION_DIR, openEnvOf, writeOpenMeta } from "./openable.js";
+import {
+  LENS_LEDGER_FILE,
+  LENS_SESSIONS_DIR,
+  MAIN_SESSION_DIR,
+  openEnvOf,
+  writeOpenMeta,
+} from "./openable.js";
 import {
   engineLensSection,
   renderOneShotPrompts,
@@ -287,7 +295,14 @@ export function prepareRound(
   const tmpDir = i.tmpDir ?? join(outDir, "tmp");
   mkdirSync(outDir, { recursive: true });
   // What an earlier attempt wrote here is not this attempt's review.
-  for (const f of [...Object.values(CASE_FILES), ...POLICED_ORIGINALS, ...PI_RUN_FILES])
+  // The lens ledger too: eventsCost prices it with the stream, so a stale one
+  // would bill this attempt for the last attempt's lenses.
+  for (const f of [
+    ...Object.values(CASE_FILES),
+    ...POLICED_ORIGINALS,
+    ...PI_RUN_FILES,
+    LENS_LEDGER_FILE,
+  ])
     rmSync(join(outDir, f), { force: true });
   rmSync(tmpDir, { recursive: true, force: true });
   mkdirSync(tmpDir, { recursive: true });
@@ -308,10 +323,11 @@ export function prepareRound(
         ...i.security,
       });
     // An earlier attempt's task files never leak into this one: launch_plan
-    // launches every task file the dir holds. The post-discovery rows' task
-    // files (`tasks-post`, written among the extra files) go with them.
-    rmSync(join(outDir, "tasks"), { recursive: true, force: true });
-    rmSync(join(outDir, "tasks-post"), { recursive: true, force: true });
+    // launches every task file the dir holds. The optional, sweep and
+    // post-discovery rows' task files (written among the extra files) go
+    // with them: every dir the round sanctions for launch_plan.
+    for (const dir of ["tasks", "tasks-optional", "tasks-sweep", "tasks-post"])
+      rmSync(join(outDir, dir), { recursive: true, force: true });
     rmSync(join(outDir, CONTEXT_PACK_FILE), { force: true });
     for (const f of rendered.extraFiles ?? []) {
       mkdirSync(dirname(f.path), { recursive: true });
@@ -357,7 +373,7 @@ export function prepareRound(
       QCR_SANDBOX_ROOT: root,
       QCR_SESSION_NAME: sessionName,
       QCR_PR: String(i.target.number),
-      QCR_PR_META: `PR #${i.target.number} — ${i.target.title ?? i.target.repo} (worktree ${tree})`,
+      QCR_PR_META: `PR #${i.target.number} — "${promptTitle(i.target.title ?? i.target.repo)}" (worktree ${tree})`,
       QCR_WORKTREE: tree,
       QCR_LEDGER_FILE: join(outDir, "ledger.md"),
       QCR_PI_VERSION: cfg.pi.version,
@@ -504,6 +520,7 @@ export async function runRound(i: RoundSpec, runtime: Runtime): Promise<RoundRes
       if (waveUnits.length) {
         const stop = new AbortController();
         const rows: WaveRow[] = launchWave(route.wave, route.runner, waveUnits, stop.signal);
+        chargeRows(rows, session);
         log(`review: ${label} — engine wave: ${rows.length} lenses started`);
         // Ends what the session did not join, and waits for the rows to write
         // their ledger lines (the round's price counts them).
@@ -707,8 +724,10 @@ export function settleRound(
         );
       }
       // The `[posting]` cut ran inside the render step, as on the live
-      // route — so a caller must not cut a second time.
-      if (!isDefaultPosting(cfg.posting)) {
+      // route, and a caller never cuts a rendered case again. Its report:
+      // under a profile's policy always, and under the default whenever the
+      // cut withheld anything (the quiet backstop, a partial chain).
+      if (!isDefaultPosting(cfg.posting) || out.withheld.length > 0) {
         result.renderedPosting = {
           kept: out.rendered.comments.length + out.rendered.in_body,
           withheld: out.withheld.map((w) => ({
@@ -720,7 +739,7 @@ export function settleRound(
             word: w.word,
             title: w.title,
           })),
-          body: cfg.posting!.body,
+          body: (cfg.posting ?? DEFAULT_POSTING_POLICY).body,
         };
         writeFileSync(
           join(outDir, POLICED_ORIGINALS[3]),

@@ -28,7 +28,7 @@
 // file instead of to GitHub. The decline path therefore records the decision,
 // writes nothing, and reports green with that explanation. It is not a failure
 // and must never be presented as one.
-import { rmSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { loadConfig } from "../../config.js";
 import type {
@@ -45,12 +45,17 @@ import {
   PROOF_CHOICE_KEY,
   PROOF_STEP_ID,
   parseProofRecord,
-  parseWhy,
+  observeRound,
   completedRound,
   type ProofRecord,
 } from "./proof.js";
 import { deliverConfigChange } from "./configdelivery.js";
-import { stackTransportFor, type StackTransport, type TransportOptions } from "./transport.js";
+import {
+  runningDryRun,
+  stackTransportFor,
+  type StackTransport,
+  type TransportOptions,
+} from "./transport.js";
 
 export const GO_LIVE_STEP_ID = "go_live";
 /** Recorded decision: "live" | "dry_run" (declined). */
@@ -114,6 +119,14 @@ export const GO_LIVE_EXPLANATION = goLiveExplanation(true);
 /** Step data: the flag is on disk as false, but the restart that makes the
  * daemon read it did not complete — kept until a run pays it. */
 const RESTART_OWED_KEY = "restart_owed";
+
+/** The same obligation as a file in the state dir, written before the flag
+ * reaches config.toml and removed once its delivery is done: step data is
+ * saved only when the run returns, so a run interrupted during the delivery
+ * leaves this file behind and verify still reports the restart owed. */
+function restartOwedMarker(adapters: OnboardAdapters): string {
+  return join(adapters.paths.stateDir, "onboarding", "golive.restart-owed");
+}
 
 /**
  * What comes after onboarding, said at its end whichever way the operator
@@ -184,14 +197,16 @@ export interface GoLiveStepOptions {
 }
 
 /** The stream runner is the transport's, not this step's: the "restart" that
- * makes the daemon re-read the flag is `docker compose restart` here and
+ * makes the daemon re-read the flag is a recreate of the daemon container here and
  * `scripts/deploy.sh release <version>` on the server route, and only the transport knows
  * which. */
 function transportOptionsOf(opts: GoLiveStepOptions): TransportOptions {
   return opts.stream ? { stream: opts.stream } : {};
 }
 
-function decisionOf(input: Readonly<Record<string, unknown>>): GoLiveDecision | null {
+/** The decision a go_live call carries, in any spelling the step accepts;
+ * null when it carries none. */
+export function goLiveDecisionOf(input: Readonly<Record<string, unknown>>): GoLiveDecision | null {
   const raw = String(input.decision ?? "")
     .trim()
     .toLowerCase();
@@ -229,30 +244,45 @@ export function goLiveStep(opts: GoLiveStepOptions = {}): OnboardingStep {
           `pull request reviewed end to end and read the result — run the ${PROOF_STEP_ID} step first.`,
       };
     }
-    const r = await transport.exec([
-      "node",
-      "dist/src/cli.js",
-      "why",
-      String(recorded.pr),
-      "--json",
-    ]);
-    const obs = r.code === 0 ? parseWhy(r.stdout) : null;
+    const { obs, detail: whyDetail } = await observeRound(transport, recorded.pr);
     if (obs === null) {
       return {
         proof: null,
         detail:
           `the proof round on #${recorded.pr} could not be re-checked against the daemon's own state ` +
-          `(${(r.stderr || r.stdout).trim().slice(0, 200) || `exit ${r.code}`}) — the flip is never made on the strength of the ` +
+          `(${whyDetail.slice(0, 200)}) — the flip is never made on the strength of the ` +
           "checklist file alone. Fix: make sure the daemon is running, then run this step again",
       };
     }
+    if (!recorded.review_shown) {
+      return {
+        proof: null,
+        detail:
+          `the proof round on #${recorded.pr} was recorded without the review being shown to you, so it is not evidence ` +
+          `that you read what the reviewer wrote. Fix: run the ${PROOF_STEP_ID} step again and read the review it shows`,
+      };
+    }
+    // The daemon answered, so a missing round or another verdict disproves the
+    // record: it is forgotten, and the next attempt asks for a new proof round
+    // (a daemon that could not be asked, above, disproves nothing).
     const round = obs.rounds.find((x) => x.round_no === recorded.round_no);
     if (!completedRound(round)) {
+      ctx.recordChoice(PROOF_CHOICE_KEY, null);
       return {
         proof: null,
         detail:
           `the daemon's state does not show #${recorded.pr} round ${recorded.round_no} as a finished round, so the recorded ` +
-          "proof cannot be confirmed. Fix: run the proof_round step again and watch a round through",
+          `proof cannot be confirmed and is set aside. Fix: run the ${PROOF_STEP_ID} step again and watch a round through`,
+      };
+    }
+    if (round.verdict !== recorded.verdict) {
+      ctx.recordChoice(PROOF_CHOICE_KEY, null);
+      return {
+        proof: null,
+        detail:
+          `the daemon's state has #${recorded.pr} round ${recorded.round_no} with verdict ${round.verdict}, but the review ` +
+          `you were shown had verdict ${recorded.verdict}: that is another round than the one you read, so the recorded ` +
+          `proof is set aside. Fix: run the ${PROOF_STEP_ID} step again and watch a round through`,
       };
     }
     return { proof: recorded, detail: "" };
@@ -287,7 +317,31 @@ export function goLiveStep(opts: GoLiveStepOptions = {}): OnboardingStep {
 
     async run(ctx): Promise<StepReport> {
       const transport = stackTransportFor(ctx, transportOpts);
-      const decision = decisionOf(ctx.input);
+      const decision = goLiveDecisionOf(ctx.input);
+
+      // A flip whose restart did not complete is retried without the daemon
+      // being up: the flag is already on disk (the proof gated that write), so
+      // only the delivery is owed, and asking the daemon for the proof again
+      // would make the advertised retry impossible exactly when it is needed.
+      if (
+        decision === "go_live" &&
+        isGoLiveConfirmation(ctx.input.confirm) &&
+        (ctx.data[RESTART_OWED_KEY] === true || existsSync(restartOwedMarker(ctx.adapters))) &&
+        currentDryRun(ctx.adapters) === false
+      ) {
+        const retry = await deliverConfigChange(ctx, transportOpts, true, GO_LIVE_STEP_ID);
+        if (!retry.restartOwed) rmSync(restartOwedMarker(ctx.adapters), { force: true });
+        const checks: CheckResult[] = [...retry.checks];
+        if (checks.every((c) => c.ok)) {
+          ctx.recordChoice(GO_LIVE_CHOICE_KEY, "live");
+          checks.push({ name: "next", ok: true, detail: SETUP_RECOMMENDATION });
+        }
+        return {
+          ok: checks.every((c) => c.ok),
+          checks,
+          data: { decision: "live", [RESTART_OWED_KEY]: retry.restartOwed },
+        };
+      }
 
       // The proof gate comes FIRST, before the offer is even made: an
       // installation that has not proven itself is not offered a flip at all.
@@ -337,7 +391,32 @@ export function goLiveStep(opts: GoLiveStepOptions = {}): OnboardingStep {
             ],
           };
         }
+        // The file says true; the running daemon must say so too, or reviews
+        // still reach GitHub until it restarts (or, on the server route, until
+        // the config is shipped).
+        const running = await runningDryRun(transport);
+        if (!("dryRun" in running) || running.dryRun !== true) {
+          return {
+            ok: false,
+            checks: [
+              {
+                name: "decision",
+                ok: false,
+                detail:
+                  ("dryRun" in running
+                    ? `nothing was recorded and nothing was changed: ${configPath(ctx.adapters)} has dry_run = true, but the ` +
+                      "running daemon started with dry_run = false and still posts reviews to GitHub — it reads the flag at boot. "
+                    : `nothing was recorded and nothing was changed: ${configPath(ctx.adapters)} has dry_run = true, but whether ` +
+                      `the running daemon is in dry-run is unknown (${running.unknown}). `) +
+                  "Fix: restart the daemon so it reads the file (on the server route, ship the config with " +
+                  `scripts/deploy.sh release <version>), check that \`${transport.cliCommand("status")}\` says DRY-RUN, ` +
+                  "then run this step again.",
+              },
+            ],
+          };
+        }
         ctx.recordChoice(GO_LIVE_CHOICE_KEY, "dry_run");
+        rmSync(restartOwedMarker(ctx.adapters), { force: true });
         return {
           ok: true,
           checks: [
@@ -434,6 +513,7 @@ export function goLiveStep(opts: GoLiveStepOptions = {}): OnboardingStep {
       } finally {
         rmSync(probe, { force: true });
       }
+      writeAtomic(restartOwedMarker(ctx.adapters), `${ctx.adapters.clock().toISOString()}\n`);
       writeAtomic(configPath(ctx.adapters), flipped);
 
       const checks: CheckResult[] = [
@@ -447,6 +527,7 @@ export function goLiveStep(opts: GoLiveStepOptions = {}): OnboardingStep {
       ];
       const delivery = await deliverConfigChange(ctx, transportOpts, true, GO_LIVE_STEP_ID);
       checks.push(...delivery.checks);
+      if (!delivery.restartOwed) rmSync(restartOwedMarker(ctx.adapters), { force: true });
       const now = currentDryRun(ctx.adapters);
       checks.push(
         now === false
@@ -481,7 +562,9 @@ export function goLiveStep(opts: GoLiveStepOptions = {}): OnboardingStep {
       const dryRun = currentDryRun(ctx.adapters);
       // The wizard's own flip whose restart failed: the file says live, the
       // daemon was never made to read it. Owed until a run restarts it.
-      if (ctx.data[RESTART_OWED_KEY] === true && dryRun === false) {
+      const owed =
+        ctx.data[RESTART_OWED_KEY] === true || existsSync(restartOwedMarker(ctx.adapters));
+      if (owed && dryRun === false) {
         return {
           ok: false,
           checks: [

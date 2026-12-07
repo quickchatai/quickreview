@@ -20,8 +20,10 @@
 # version (the image's own `version --json`). Each is one multi-arch index
 # over linux/amd64 and linux/arm64. Each architecture is also pushed under
 # <version>-amd64 and <version>-arm64 so the index can be assembled from
-# digests; those are plumbing, not tags to pin. No image has a `latest` tag, and the floating
-# v1 major tag of the Action is moved by hand, not by this workflow.
+# digests; those are plumbing, not tags to pin. No image has a `latest` tag
+# (the host wrapper's `qcr update` follows GitHub's latest release, which
+# attach-manifest creates), and the floating v1 major tag of the Action is
+# moved by hand, not by this workflow.
 #
 # The npm packages: @quickchatai/pi-quickreview (packages/pi-plugin, the core
 # and the pi plugin) and @quickchatai/quickreview (the root, the qcr app),
@@ -97,8 +99,10 @@ on:
 permissions:
   contents: read
 
+# One run per version, whichever trigger started it: a tag push and a
+# dispatch of the same version push the same tags, so they queue.
 concurrency:
-  group: release-${{ github.ref }}-${{ inputs.version }}
+  group: release-${{ github.event_name == 'push' && github.ref_name || format('v{0}', inputs.version) }}
   cancel-in-progress: false
 
 jobs:
@@ -419,11 +423,15 @@ jobs:
         with:
           name: deploy-manifest-${{ env.VERSION }}
           path: ${{ runner.temp }}/manifest
+      # A prerelease (X.Y.Z-rc.N) is created as one, so GitHub's latest
+      # release, which the host wrapper's `qcr update` follows, stays a release.
       - name: attach it to the release
         run: |
           set -euo pipefail
+          pre=()
+          [[ "$VERSION" == *-* ]] && pre=(--prerelease)
           gh release view "v$VERSION" >/dev/null 2>&1 ||
-            gh release create "v$VERSION" --verify-tag --title "v$VERSION" --notes "Images: deploy-manifest-$VERSION.json lists them by digest."
+            gh release create "v$VERSION" --verify-tag "${pre[@]}" --title "v$VERSION" --notes "Images: deploy-manifest-$VERSION.json lists them by digest."
           gh release upload "v$VERSION" "$RUNNER_TEMP/manifest/deploy-manifest-$VERSION.json" --clobber
 
   # Stages both npm packages from the tagged source, once the images of the
@@ -541,7 +549,7 @@ jobs:
             else
               failed=1
               echo "::error::npm stage publish refused $name@$VERSION"
-              echo "- \`$name@$VERSION\`: failed to stage. A refused login means the package's trusted publisher is missing or names another workflow or environment: \`.github/npm-trust.sh --apply\` sets it, then re-run this job. Or publish the tarball from the artifact npm-tarballs-$VERSION by hand with 2FA (\`npm publish $(basename "$tgz") --access public\`), the plugin first." >>"$GITHUB_STEP_SUMMARY"
+              echo "- \`$name@$VERSION\`: failed to stage. A refused login means the package's trusted publisher is missing or names another workflow or environment: \`.github/npm-trust.sh --apply\` sets it, then re-run this job. Or publish the tarball from the artifact npm-tarballs-$VERSION by hand with 2FA (\`npm publish $(basename "$tgz") --tag $dist_tag --access public\`), the plugin first." >>"$GITHUB_STEP_SUMMARY"
             fi
           }
           printf '### npm\n\n' >>"$GITHUB_STEP_SUMMARY"

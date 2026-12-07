@@ -44,6 +44,10 @@ import { HEAVY_TIMEOUT_MS } from "./helpers/suite-timeouts.js";
 // The synchronous whole-file measurement (sumFile, jsonlFilesUnder,
 // measureRoundUsage, collectWindowLines) over the real filesystem. The index
 // must reproduce its answers exactly. Only its `defaultFs` is inlined.
+// The price rules that came after it — a call pi stamped at 0 for its tokens
+// (unpriced) and a call with tokens and no cost (uncosted) each make the
+// window's cost unknown — are not modelled here; tests/usage.test.ts pins
+// them. So every fixture call with tokens carries a cost, as pi's do.
 
 interface OldJsonlRecord {
   type?: unknown;
@@ -218,6 +222,8 @@ const header = (ts: string): string =>
   JSON.stringify({ type: "session", version: 3, id: "s1", timestamp: ts, cwd: "/opt/quickreview" });
 const modelChange = (ts: string, provider: string, modelId: string): string =>
   JSON.stringify({ type: "model_change", id: "m", timestamp: ts, provider, modelId });
+/** An assistant message. pi stamps a cost on every call it makes, so a usage
+ * given none is priced at a nominal 0.001 (see the oracle's note). */
 const assistant = (
   ts: string | number | undefined,
   usage: Record<string, unknown>,
@@ -227,7 +233,11 @@ const assistant = (
     type: "message",
     id: "a",
     ...(ts === undefined ? {} : { timestamp: ts }),
-    message: { role: "assistant", content, usage },
+    message: {
+      role: "assistant",
+      content,
+      usage: "cost" in usage ? usage : { ...usage, cost: { total: 0.001 } },
+    },
   });
 const bashCall = (ts: string, command: string): string =>
   assistant(ts, { input: 3, output: 1 }, [
@@ -285,15 +295,17 @@ function sessionLines(tag: string): string[] {
     modelChange(at(8), "openai-codex", `gpt-mini-${tag}`),
     assistant(at(9), { input: 3, output: 0, cost: { total: 0.30000000000000004 } }),
     assistant(at(10), { input: 0, output: 0, cacheRead: 0, cost: { total: 0.7 } }), // cost only
-    assistant(at(11), { input: 1, output: 1, cost: { total: Number.NaN } }), // not finite
-    assistant(at(12), { input: 1, output: 1, cost: 5 }), // not an object
+    // A cost that is not a finite number, or not an object, adds nothing (on
+    // a call that used no tokens: with tokens it makes the window unknown).
+    assistant(at(11), { input: 0, output: 0, cost: { total: Number.NaN } }), // not finite
+    assistant(at(12), { input: 0, output: 0, cost: 5 }), // not an object
     bashCall(at(13), "uv run pytest tests/"), // a repeat: deduplicated
     JSON.stringify({
       type: "message",
       timestamp: at(14),
       provider: "anthropic",
       modelId: `same-line-${tag}`,
-      message: { role: "assistant", usage: { input: 9, output: 9 } },
+      message: { role: "assistant", usage: { input: 9, output: 9, cost: { total: 0.004 } } },
     }), // modelId and usage on one line: attributed to the NEW model
     assistant(at(30), { input: 30, output: 3, cost: { total: 0.05 } }), // at end
     assistant(at(31), { input: 7777, output: 777, cost: { total: 9 } }), // after
@@ -559,7 +571,6 @@ function firstStatFs(): TranscriptFs {
         ...id,
         size: st.size,
         isFile: () => st.isFile(),
-        isDirectory: () => st.isDirectory(),
       };
     },
     open: (path) => nodeTranscriptFs.open(path),

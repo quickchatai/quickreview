@@ -30,7 +30,7 @@ import { atomicCommandEffect, commandEffectKey } from "./commandeffects.js";
 import type { LeversConfig } from "./config.js";
 import { opsDay } from "./eod.js";
 import type { FileOutcome } from "./improvements.js";
-import type { StateStore } from "./state.js";
+import type { DrainState, StateStore } from "./state.js";
 
 export type LeverIssuer = "operator" | "session";
 export type LeverKind = "drain" | "pause";
@@ -157,6 +157,22 @@ export function boundSessionGrant(input: {
   return { ok: true, minutes: requestedMin, expires_at: minutesFromNow(now, requestedMin) };
 }
 
+/**
+ * What the boot's first healthy reconcile pass does with the drain that
+ * stands (daemon.ts), the one place that rule lives: the operator's HOLD is
+ * kept, a drain a system set for a reason (the worker breaker's
+ * `worker_failures`) is kept until its own expiry, any other drain is lifted
+ * — the deploy flow's drain completing.
+ */
+export function bootDrainFate(
+  standing: DrainState,
+): "none" | "kept_hold" | "kept_for_reason" | "lifted" {
+  if (!standing.draining) return "none";
+  if (standing.hold) return "kept_hold";
+  if (standing.reason !== null) return "kept_for_reason";
+  return "lifted";
+}
+
 // ---- the daemon-side handlers -----------------------------------------------
 
 export interface LeverDeps {
@@ -234,11 +250,33 @@ function grantFor(
   };
 }
 
+/** Why a session's `drain off` was refused: who holds the drain, and what
+ * else lifts it — the boot only where `bootDrainFate` says it does. */
+function drainOffRefusal(standing: DrainState): string {
+  if (!standing.draining) return "drain is held by the operator; only the operator lifts it";
+  switch (bootDrainFate(standing)) {
+    case "kept_hold":
+      return "drain is HELD by the operator (qcr drain on --hold); only the operator lifts it (qcr drain off) — no boot lifts a hold";
+    case "kept_for_reason":
+      return (
+        `drain is held for ${standing.reason} by the system; only the operator lifts it (qcr drain off)` +
+        (standing.expires_at !== null
+          ? `, or it lapses on its own at ${standing.expires_at}`
+          : "") +
+        " — a restart does not lift it"
+      );
+    default:
+      return "drain is held by the operator (qcr drain on); only the operator lifts it (qcr drain off), or the next boot's first reconcile pass if that pass is healthy";
+  }
+}
+
 /**
  * The `drain` handler. ON engages (or upgrades/extends) the drain; OFF lifts
  * it — a session's OFF is refused while the operator holds it. `hold` asks for
- * the operator's no-auto-lift drain, refused for a session. Never touches
- * GitHub, never goes near the gate.
+ * the operator's no-auto-lift drain, refused for a session. Both directions
+ * answer a replayed delivery from its receipt: a `drain off` the watcher
+ * delivers again never lifts a drain engaged since. Never touches GitHub,
+ * never goes near the gate.
  */
 export async function drainLever(
   deps: LeverDeps,
@@ -250,21 +288,27 @@ export async function drainLever(
 ): Promise<FileOutcome> {
   const { store } = deps;
   if (!on) {
-    const standing = store.drainState();
-    const res = store.liftDrain(issuer);
-    if (res.refused) {
-      return {
-        ok: false,
-        reason:
-          standing.draining && standing.hold
-            ? "drain is HELD by the operator (qcr drain on --hold); only the operator lifts it (qcr drain off) — no boot lifts a hold"
-            : "drain is held by the operator (qcr drain on); only the operator lifts it (qcr drain off), or the next boot's first reconcile pass if that pass is healthy",
-      };
-    }
-    if (res.changed)
-      store.logEvent("drain_off", null, { by: issuer, dropped_deliveries: res.dropped });
-    await afterLift();
-    return { ok: true, draining: false, issuer, dropped_deliveries: res.dropped };
+    // The lift keeps the delivery's receipt as the engage does: `drain` skips
+    // the watcher's journal, so without one a replayed `drain off` (the file
+    // re-read after an interrupted delivery) would lift whatever drain stands
+    // by then, a newer one or a hold included. A replay answers the recorded
+    // outcome, and the pump runs only after a lift this call made.
+    let lifted = false;
+    const outcome = atomicCommandEffect(
+      store,
+      commandEffectKey("drain", deps.deliveryKey, { on, issuer }),
+      () => {
+        const standing = store.drainState();
+        const res = store.liftDrain(issuer);
+        if (res.refused) return { ok: false, reason: drainOffRefusal(standing) };
+        if (res.changed)
+          store.logEvent("drain_off", null, { by: issuer, dropped_deliveries: res.dropped });
+        lifted = true;
+        return { ok: true, draining: false, issuer, dropped_deliveries: res.dropped };
+      },
+    );
+    if (lifted) await afterLift();
+    return outcome;
   }
   return atomicCommandEffect(
     store,

@@ -8,7 +8,10 @@
 //     token;
 //   - the arm64 runners: native by default, QEMU on a variable;
 //   - provenance attestations for every pushed digest;
+//   - one concurrency group per version, whichever trigger started the run;
 //   - the `plan` step's version rules, run for real against a temp package.json;
+//   - the release the manifest is attached to: a prerelease is created as one,
+//     run for real against a fake gh;
 //   - the `npm` job: a real tag push only, after the images, on GitHub's own
 //     runner, in the npm-publish environment, staging and never publishing;
 //     its version, pack and stage steps run for real against temp
@@ -20,6 +23,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse } from "yaml";
+import { MEMORY_IMAGE_REPO, RELEASE_IMAGE_REPO } from "../src/onboard/steps/compose.js";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const text = readFileSync(join(root, ".github", "workflows", "release.yml"), "utf8");
@@ -35,6 +39,7 @@ interface Job {
   needs?: string | string[];
   if?: string;
   environment?: string;
+  env?: Record<string, string>;
   "runs-on": string;
   permissions?: Record<string, string>;
   strategy?: { matrix: Record<string, unknown> };
@@ -46,6 +51,7 @@ const wf = parse(text) as {
     unknown
   >;
   permissions: Record<string, string>;
+  concurrency: { group: string; "cancel-in-progress": boolean };
   jobs: Record<string, Job>;
 };
 const jobText = (name: string): string => JSON.stringify(wf.jobs[name]);
@@ -80,6 +86,18 @@ describe("release.yml — triggers and permissions", () => {
 });
 
 describe("release.yml — the gates", () => {
+  // A tag push and a dispatch of the same version push the same tags and
+  // record the same index digest, so one key holds both: the tag on a push,
+  // v<input> on a dispatch.
+  // MUTATION: put `release-${{ github.ref }}-${{ inputs.version }}` back — this fails.
+  it("queues every run of one version behind the other, whichever trigger started it", () => {
+    expect(wf.concurrency).toEqual({
+      group:
+        "release-${{ github.event_name == 'push' && github.ref_name || format('v{0}', inputs.version) }}",
+      "cancel-in-progress": false,
+    });
+  });
+
   it("orders plan, build, publish", () => {
     expect(needs("build")).toEqual(["plan"]);
     expect(needs("publish").sort()).toEqual(["build", "plan"]);
@@ -207,6 +225,19 @@ describe("release.yml — the gates", () => {
       );
   });
 
+  it("pushes to the repositories the installer pulls from (one value, two spellings)", () => {
+    // MUTATION: change either ghcr.io/quickchatai/... in publish's REPO env, or a constant in compose.ts, and this fails.
+    const repoExpr = wf.jobs["publish"]!.env?.["REPO"] ?? "";
+    expect(repoExpr).toContain(`'${RELEASE_IMAGE_REPO}'`);
+    expect(repoExpr).toContain(`'${MEMORY_IMAGE_REPO}'`);
+    // and both sit under the package.json repository's owner
+    const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as {
+      repository: { url: string };
+    };
+    const owner = /github\.com\/([^/]+)\//.exec(pkg.repository.url)![1]!;
+    expect(RELEASE_IMAGE_REPO.startsWith(`ghcr.io/${owner.toLowerCase()}/`)).toBe(true);
+  });
+
   it("tags nothing but the version (no latest, no floating major)", () => {
     expect(text).not.toMatch(/:latest|imagetools create -t [^\n]*:v?[0-9]+["\s]/);
     expect(text).toContain('imagetools create -t "$REPO:$VERSION"');
@@ -237,6 +268,68 @@ describe("release.yml — the deploy manifest", () => {
 
   it("publish records each image's digests for the manifest", () => {
     expect(jobText("publish")).toContain("digests-${{ matrix.image }}");
+  });
+
+  // The attach step under bash against a fake gh: `release view` fails unless
+  // FAKE_RELEASE_EXISTS is set, and every call is logged.
+  const attach = wf.jobs["attach-manifest"]!.steps.find((s) => s.run?.includes("gh release"))!;
+  function runAttach(version: string, exists = false): string[][] {
+    const dir = mkdtempSync(join(tmpdir(), "release-attach-"));
+    try {
+      const bin = join(dir, "bin");
+      mkdirSync(bin);
+      const log = join(dir, "gh.log");
+      writeFileSync(log, "");
+      writeFileSync(
+        join(bin, "gh"),
+        `#!/usr/bin/env node
+const fs = require("node:fs");
+const a = process.argv.slice(2);
+fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify(a) + "\\n");
+process.exit(a[0] === "release" && a[1] === "view" && !process.env.FAKE_RELEASE_EXISTS ? 1 : 0);
+`,
+      );
+      chmodSync(join(bin, "gh"), 0o755);
+      const r = spawnSync("bash", ["-c", attach.run!], {
+        env: {
+          PATH: `${bin}:${process.env.PATH!}`,
+          FAKE_LOG: log,
+          VERSION: version,
+          RUNNER_TEMP: dir,
+          ...(exists ? { FAKE_RELEASE_EXISTS: "1" } : {}),
+        },
+        encoding: "utf8",
+      });
+      expect(r.status, r.stderr).toBe(0);
+      return readFileSync(log, "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((l) => JSON.parse(l) as string[]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  const creates = (calls: string[][]): string[][] =>
+    calls.filter((c) => c[0] === "release" && c[1] === "create");
+
+  // GitHub's latest release is what the host wrapper's `qcr update` installs.
+  // MUTATION: drop `--prerelease` from the create — the rc becomes GitHub's
+  // latest release and this fails.
+  it("creates a prerelease's release as a prerelease, and a release's as a release", () => {
+    const rc = creates(runAttach("1.3.0-rc.1"));
+    expect(rc).toHaveLength(1);
+    expect(rc[0]).toContain("--prerelease");
+    expect(rc[0]!.slice(0, 3)).toEqual(["release", "create", "v1.3.0-rc.1"]);
+    const release = creates(runAttach("1.3.0"));
+    expect(release).toHaveLength(1);
+    expect(release[0]).not.toContain("--prerelease");
+    // a release that exists is only attached to
+    const again = runAttach("1.3.0-rc.1", true);
+    expect(creates(again)).toEqual([]);
+    expect(again.map((c) => c.slice(0, 2))).toEqual([
+      ["release", "view"],
+      ["release", "upload"],
+    ]);
   });
 });
 
@@ -674,11 +767,24 @@ process.exit(2);
     expect(r.summary).toContain("`@quickchatai/pi-quickreview@1.2.3`: failed to stage");
     expect(r.summary).toContain("`.github/npm-trust.sh --apply` sets it");
     expect(r.summary).toContain(
-      "`npm publish quickchatai-pi-quickreview-1.2.3.tgz --access public`",
+      "`npm publish quickchatai-pi-quickreview-1.2.3.tgz --tag latest --access public`",
     );
     expect(r.summary).toContain("npm-tarballs-1.2.3");
     expect(r.summary).toContain("`@quickchatai/quickreview@1.2.3`: staged under dist-tag latest");
     expect(r.log).toContain("::error::npm stage publish refused @quickchatai/pi-quickreview@1.2.3");
+  });
+
+  // MUTATION: drop `--tag $dist_tag` from the hand-publish line — this fails.
+  it("the hand route of a refused prerelease keeps it off latest", () => {
+    const dir = scratch();
+    packages(dir, "1.3.0-rc.1", "1.3.0-rc.1", "1.3.0-rc.1");
+    const r = runStage(dir, "1.3.0-rc.1", { PUBLIC: "true", FAKE_STAGE_FAIL: "quickreview" });
+    expect(r.status).toBe(1);
+    for (const name of ["quickchatai-pi-quickreview", "quickchatai-quickreview"])
+      expect(r.summary).toContain(
+        `\`npm publish ${name}-1.3.0-rc.1.tgz --tag next --access public\``,
+      );
+    expect(r.summary).not.toContain("--tag latest");
   });
 
   it("cleans up", () => {
@@ -689,7 +795,8 @@ process.exit(2);
 // .github/npm-trust.sh sets the trusted publishers the `npm` job logs in by.
 // It runs against a fake npm and a fake gh on the PATH, which log their
 // arguments; `npm trust github <package>` fails for a package named in
-// FAKE_TRUST_FAIL, and the fake gh lists FAKE_SECRETS as the environment's.
+// FAKE_TRUST_FAIL, and the fake gh lists FAKE_SECRETS as the environment's
+// (or fails the listing when FAKE_SECRET_LIST_FAIL is set).
 describe("npm-trust.sh — the trusted publishers", () => {
   const script = join(root, ".github", "npm-trust.sh");
   const body = readFileSync(script, "utf8");
@@ -745,6 +852,7 @@ process.exit(2);`,
     fake(
       "gh",
       `if (a[0] === "secret" && a[1] === "list") {
+  if (process.env.FAKE_SECRET_LIST_FAIL) { console.error("HTTP 403"); process.exit(1); }
   for (const s of (process.env.FAKE_SECRETS || "").split(",").filter(Boolean)) console.log(s);
   process.exit(0);
 }
@@ -834,6 +942,16 @@ process.exit(2);`,
     ]);
     expect(r.calls.filter((c) => c[0] === "gh")).toEqual([]);
     expect(r.err).toContain("NPM_TOKEN is kept");
+  });
+
+  // MUTATION: make the `if` test `gh secret list ... | grep -qx NPM_TOKEN` as
+  // one pipeline — a failed listing reads as "no NPM_TOKEN" and exits 0, and
+  // this fails.
+  it("--apply fails when it cannot list the environment's secrets", () => {
+    const r = run(["--apply"], { FAKE_SECRETS: "NPM_TOKEN", FAKE_SECRET_LIST_FAIL: "1" });
+    expect(r.status).toBe(1);
+    expect(r.calls.filter((c) => c[0] === "gh" && c[2] === "delete")).toEqual([]);
+    expect(r.err).toContain("could not list the npm-publish secrets");
   });
 
   it("refuses an npm that cannot set a stage-only publisher", () => {

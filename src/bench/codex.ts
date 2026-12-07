@@ -441,6 +441,21 @@ function writeResult(outDir: string, c: BenchCase, payload: Record<string, unkno
   writeFileSync(resultPath(outDir, c), JSON.stringify(payload, null, 2) + "\n");
 }
 
+/** What an attempt leaves in its case dir (the driver's config copy, session
+ * rollouts and record, and its log), cleared before every attempt: one that
+ * fails early writes only some of them, and an earlier attempt's must never
+ * stand beside this one's outcome. */
+const CODEX_ATTEMPT_FILES = [
+  "codex-config.toml",
+  "codex-sessions",
+  "codex-driver.json",
+  "codex-driver.log",
+] as const;
+
+function clearCodexAttempt(caseDir: string): void {
+  for (const f of CODEX_ATTEMPT_FILES) rmSync(join(caseDir, f), { recursive: true, force: true });
+}
+
 function blankSummary(c: BenchCase, fp: CodexFingerprint): CodexCaseSummary {
   return {
     instance_id: c.instance_id,
@@ -475,6 +490,7 @@ export async function reviewCaseCodex(
   const tmpDir = join(o.root, "wt", `${safe}.tmp`);
   const homeBase = join(o.root, "wt", `${safe}.codex`);
   mkdirSync(caseDir, { recursive: true });
+  clearCodexAttempt(caseDir);
   const started = Date.now();
   const summary = blankSummary(c, o.fingerprint);
   let result: Record<string, unknown> | null = null;
@@ -608,6 +624,7 @@ export function unprefetchedCodexCase(
   const summary = { ...blankSummary(c, fingerprint), error };
   const caseDir = join(outDir, "cases", safeId(c.instance_id));
   mkdirSync(caseDir, { recursive: true });
+  clearCodexAttempt(caseDir);
   writeFileSync(join(caseDir, "case-summary.json"), JSON.stringify(summary, null, 2) + "\n");
   writeResult(
     outDir,

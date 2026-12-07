@@ -94,18 +94,23 @@ export interface PickupMessageInput {
   author: string;
   round_no: number;
   round_type: RoundType;
-  changed_files: number;
-  additions: number;
-  deletions: number;
+  /** The PR's size; null when unknown (GitHub cut the file list short). */
+  changed_files: number | null;
+  additions: number | null;
+  deletions: number | null;
   lenses: string[];
 }
 
-/** The thread ROOT: one line of status, one italic line of facts. */
+/** The thread ROOT: one line of status, one italic line of facts. A size
+ * that is unknown says so, never a partial count. */
 export function pickupMessage(cfg: Config, m: PickupMessageInput): string {
+  const size =
+    m.changed_files === null || m.additions === null || m.deletions === null
+      ? "size unknown"
+      : `${m.changed_files} files, +${m.additions}/−${m.deletions}`;
   return (
     `👀 *<${prUrl(cfg, m.pr)}|#${m.pr} ${escapeMrkdwn(m.title)}>* — review started for ${userRef(cfg, m.author)}\n` +
-    `_round ${m.round_no} · ${ROUND_TYPE_LABEL[m.round_type]} · ${m.changed_files} files, ` +
-    `+${m.additions}/−${m.deletions} · lenses: ${m.lenses.join(", ")}_`
+    `_round ${m.round_no} · ${ROUND_TYPE_LABEL[m.round_type]} · ${size} · lenses: ${m.lenses.join(", ")}_`
   );
 }
 
@@ -124,6 +129,16 @@ const VERDICT_RENDER: Record<VerdictName, { glyph: string; label: string }> = {
  * and the approval follows only once CI is green at the head. */
 const APPROVAL_WITHHELD_RENDER = { glyph: "⏳", label: "APPROVAL WITHHELD (CI not green)" };
 
+/** A decided verdict GitHub holds only as a COMMENT review (person mode, a
+ * softened change request): neither an approval nor a change request exists. */
+const COMMENT_ONLY_RENDER: Partial<Record<VerdictName, { glyph: string; label: string }>> = {
+  APPROVE: { glyph: "💬", label: "NO BLOCKERS (posted as a comment, not an approval)" },
+  REQUEST_CHANGES: {
+    glyph: "💬",
+    label: "CHANGES NEEDED (posted as a comment, not a change request)",
+  },
+};
+
 export interface VerdictMessageInput {
   pr: number;
   author: string;
@@ -137,13 +152,18 @@ export interface VerdictMessageInput {
   duration_min: number;
   /** Link target; the daemon has no per-review URL, so this is the PR. */
   review_url?: string;
+  /** The event GitHub holds for the round's review (`rounds.posted_event`),
+   * when the posting was confirmed; absent or null when unknown. */
+  posted_event?: string | null;
 }
 
 export function verdictMessage(cfg: Config, m: VerdictMessageInput): string {
+  const commentOnly =
+    (m.posted_event ?? "").toUpperCase() === "COMMENT" ? COMMENT_ONLY_RENDER[m.verdict] : undefined;
   const { glyph, label } =
     m.verdict === "APPROVE" && m.approval_withheld
       ? APPROVAL_WITHHELD_RENDER
-      : VERDICT_RENDER[m.verdict];
+      : (commentOnly ?? VERDICT_RENDER[m.verdict]);
   const lines = [
     `${userRef(cfg, m.author)} ${glyph} *${label}* — round ${m.round_no}, ${m.duration_min} min`,
   ];
@@ -160,10 +180,13 @@ export function verdictMessage(cfg: Config, m: VerdictMessageInput): string {
   return lines.join("\n");
 }
 
-/** Why a later round started. The `re-run by` variant carries the operator. */
+/** Why a later round started. The `re-run by` variant carries the operator.
+ * `same_head`: the head the previous round reviewed (a CI-green retry of a
+ * withheld approval, a reply, a recovery) — never a push. */
 export type ReRoundReason =
   | { kind: "pushed" }
   | { kind: "base_moved" }
+  | { kind: "same_head" }
   | { kind: "re_requested" }
   | { kind: "rerun"; requested_by: string };
 
@@ -173,6 +196,8 @@ export function reRoundReasonText(reason: ReRoundReason): string {
       return "you pushed new commits";
     case "base_moved":
       return "base moved, rechecking";
+    case "same_head":
+      return "same commit, rechecking";
     case "re_requested":
       return "re-requested review";
     case "rerun":
@@ -213,7 +238,13 @@ export function supersededMessage(m: {
  * calls the announcer for them. */
 export type CauseMessageInput =
   | { cause: "round.overdue"; pr: number; round_no: number; deadline_min: number }
-  | { cause: "round.malformed_verdict"; pr: number; round_no: number }
+  | {
+      cause: "round.malformed_verdict";
+      pr: number;
+      round_no: number;
+      /** The round's review GitHub confirmed (`rounds.gh_review_id`), if any. */
+      gh_review_id?: number | null;
+    }
   | {
       cause: "pr.not_picked_up";
       pr: number;
@@ -239,7 +270,9 @@ export function causeMessage(cfg: Config, m: CauseMessageInput): string {
         `no verdict was posted, and no approval was implied. ${ownerRef(cfg)}`
       );
     case "round.malformed_verdict":
-      return `⚠️ #${m.pr} round ${m.round_no} ended without a usable verdict — nothing was posted and no approval was implied.`;
+      return m.gh_review_id !== undefined && m.gh_review_id !== null
+        ? `⚠️ #${m.pr} round ${m.round_no} ended without a usable verdict — its review was posted (GitHub review ${m.gh_review_id}), but what it decided is unknown.`
+        : `⚠️ #${m.pr} round ${m.round_no} ended without a usable verdict — nothing was posted and no approval was implied.`;
     case "pr.not_picked_up":
       return (
         `🐢 #${m.pr} has been waiting ${m.age_min} min for a review slot ` +
@@ -270,7 +303,9 @@ export function causeMessage(cfg: Config, m: CauseMessageInput): string {
 }
 
 /** The pinned liveness message. Its staleness IS the signal, so it carries the
- * instant it was last refreshed. */
+ * instant it was last refreshed. Open FAILED_LOUD incidents are counted in two
+ * parts: `failed_loud` waits for the operator's u, `retrying` waits on its
+ * scheduled automatic retry. */
 export function heartbeatMessage(m: {
   refreshed_at: string;
   running: number;
@@ -278,11 +313,17 @@ export function heartbeatMessage(m: {
   queued: number;
   dry_run: boolean;
   failed_loud?: number;
+  retrying?: number;
   recovered_incident?: string;
 }): string {
+  const reviews = (n: number) => `${n} review${n === 1 ? "" : "s"}`;
+  const failed = [
+    ...(m.failed_loud ? [`${reviews(m.failed_loud)} needs u`] : []),
+    ...(m.retrying ? [`${reviews(m.retrying)} retrying automatically`] : []),
+  ];
   return (
     `💓 review daemon alive — ${isoSeconds(m.refreshed_at)} · ${m.running}/${m.max_concurrent} rounds running · ` +
-    `${m.queued} queued${m.failed_loud ? ` · ⛔ PIPELINE FAILED · ${m.failed_loud} review${m.failed_loud === 1 ? "" : "s"} needs u` : ""}` +
+    `${m.queued} queued${failed.length > 0 ? ` · ⛔ PIPELINE FAILED · ${failed.join(" · ")}` : ""}` +
     `${m.recovered_incident ? ` · ✓ recovered ${m.recovered_incident}` : ""}${m.dry_run ? " · DRY-RUN" : ""}`
   );
 }

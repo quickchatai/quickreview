@@ -14,7 +14,8 @@
 //     A reply for a PR with no root is PROMOTED to a root rather than dropped
 //     into the channel unthreaded.
 //  2. **Never block the daemon.** Slack is a side channel: every failure is
-//     recorded (`ok = 0`) and swallowed. No path here throws into dispatch or
+//     swallowed and logged; a definite refusal is recorded (`ok = 0`), an
+//     ambiguous one keeps its claim as delivery-unknown. No path here throws into dispatch or
 //     the verdict watcher, and none of them can delay a label, a verdict or a
 //     round.
 //  3. **Caps are daemon code.** Announcements bypass the model-turn caps (they
@@ -32,7 +33,14 @@ import { existsSync, readFileSync } from "node:fs";
 import type { Config } from "../config.js";
 import { opsDay } from "../eod.js";
 import { snapshotHeartbeat } from "../heartbeat.js";
-import type { SlackCooldownRow, SlackReopeningRow, SlackPostKind, StateStore } from "../state.js";
+import type {
+  PrStateRow,
+  ReviewFailureRow,
+  SlackCooldownRow,
+  SlackReopeningRow,
+  SlackPostKind,
+  StateStore,
+} from "../state.js";
 import type { RoundType } from "@quickchatai/pi-quickreview/src/types.js";
 import {
   causeMessage,
@@ -75,9 +83,10 @@ export interface RoundAnnouncement {
   round_no: number;
   round_type: RoundType;
   lenses: string[];
-  additions: number;
-  deletions: number;
-  changed_files: number;
+  /** The PR's size; null when unknown (GitHub cut the file list short). */
+  additions: number | null;
+  deletions: number | null;
+  changed_files: number | null;
   /** Why this later round started; defaults from `round_type`. Ignored when
    * the announcement opens the thread (the root carries the round type). */
   reason?: ReRoundReason;
@@ -182,6 +191,9 @@ interface PostRequest {
    * (policy.ts decideAnnouncement). Lifecycle posts leave it unset — they
    * count, they are never blocked (header rule 3). */
   hourCapped?: Admission;
+  /** Re-read inside the lane just before the claim: false drops the post,
+   * and an admitted one gets its cooldown row back as admission found it. */
+  stillTrue?: () => boolean;
 }
 
 /** One `pr.not_picked_up` candidate, as the scan reports it. */
@@ -194,9 +206,32 @@ export interface NotPickedUpItem {
 }
 
 /**
- * PRs that have waited past `pickup_grace_min` without a round: queued, not
- * paused, triggered, and with no round started since that trigger. Pure over
- * the store — the caller drives it on a timer.
+ * Whether a PR is in the queue for a review slot: queued, not paused,
+ * triggered, and not held by an open FAILED_LOUD incident (that hold waits for
+ * its retry or the operator, whatever the free slots, and its own alert says
+ * so). The 🐢 notice's queue count counts exactly these.
+ */
+function queuedForSlot(store: StateStore, p: PrStateRow): boolean {
+  return p.state === "queued" && !p.paused && !!p.trigger_ts && !store.openReviewFailure(p.number);
+}
+
+/**
+ * Whether a PR is waiting past `pickup_grace_min` for a review slot: queued
+ * for one (`queuedForSlot`), past the grace, and with no round started since
+ * its trigger.
+ */
+function waitingForSlot(store: StateStore, p: PrStateRow, graceMs: number, nowMs: number): boolean {
+  if (!queuedForSlot(store, p)) return false;
+  const triggered = Date.parse(p.trigger_ts!);
+  if (!Number.isFinite(triggered)) return false;
+  if (nowMs - triggered <= graceMs) return false;
+  // A round already answering this trigger means the PR was picked up.
+  return !store.roundsFor(p.number).some((r) => Date.parse(r.started_at) >= triggered);
+}
+
+/**
+ * PRs that have waited past `pickup_grace_min` for a review slot
+ * (`waitingForSlot`). Pure over the store — the caller drives it on a timer.
  */
 export function scanNotPickedUp(
   store: StateStore,
@@ -204,15 +239,9 @@ export function scanNotPickedUp(
   now: Date = new Date(),
 ): NotPickedUpItem[] {
   const graceMs = cfg.slack.policy.pickup_grace_min * 60_000;
-  const queued = store.allPrs().filter((p) => p.state === "queued" && !p.paused && p.trigger_ts);
+  const queued = store.allPrs().filter((p) => queuedForSlot(store, p));
   const running = store.runningRounds().length;
-  const waiting = queued.filter((p) => {
-    const triggered = Date.parse(p.trigger_ts!);
-    if (!Number.isFinite(triggered)) return false;
-    if (now.getTime() - triggered <= graceMs) return false;
-    // A round already answering this trigger means the PR was picked up.
-    return !store.roundsFor(p.number).some((r) => Date.parse(r.started_at) >= triggered);
-  });
+  const waiting = queued.filter((p) => waitingForSlot(store, p, graceMs, now.getTime()));
   return waiting.map((p) => ({
     pr: p.number,
     age_min: Math.round((now.getTime() - Date.parse(p.trigger_ts!)) / 60_000),
@@ -223,15 +252,40 @@ export function scanNotPickedUp(
 }
 
 /**
- * The announcement an open incident's alert was made with, from the stage the
- * incident records: the round deadline and a malformed verdict open incidents
- * of their own (verdicts.ts records them as `round_deadline` and
- * `malformed_verdict`); every other stage is an exhausted recovery.
+ * The announcement an open incident's alert is made with, chosen as
+ * verdicts.ts chooses it: an incident waiting on its automatic retry is
+ * FAILED_LOUD whatever its stage; otherwise the round deadline and a
+ * malformed verdict open incidents of their own (recorded as `round_deadline`
+ * and `malformed_verdict`), and every other stage is an exhausted recovery.
  */
-export function incidentAnnouncementKind(stage: string): AnomalyAnnouncement["kind"] {
-  if (stage === "round_deadline") return "overdue";
-  if (stage === "malformed_verdict") return "malformed";
+export function incidentAnnouncementKind(
+  failure: Pick<ReviewFailureRow, "stage" | "next_action">,
+): AnomalyAnnouncement["kind"] {
+  if (failure.next_action === "retry_wait") return "failed_loud";
+  if (failure.stage === "round_deadline") return "overdue";
+  if (failure.stage === "malformed_verdict") return "malformed";
   return "failed_loud";
+}
+
+/** An open incident's episode: what its Slack message must currently say is owed. */
+function incidentEpisodeKey(failure: Pick<ReviewFailureRow, "incident_id" | "reopen_epoch">) {
+  return `${failure.incident_id}@${failure.reopen_epoch ?? 0}`;
+}
+
+/**
+ * Run `fn` after everything previously chained under `key` settled (success or
+ * failure), and return its own result. The map holds each key's tail and drops
+ * it once it is the newest and has settled. One protocol for every keyed lane.
+ */
+function chainKeyed<K, T>(map: Map<K, Promise<unknown>>, key: K, fn: () => Promise<T>): Promise<T> {
+  const prev = map.get(key) ?? Promise.resolve();
+  const run = prev.then(fn);
+  const tail = run.catch(() => undefined);
+  map.set(key, tail);
+  void tail.then(() => {
+    if (map.get(key) === tail) map.delete(key);
+  });
+  return run;
 }
 
 export class SlackAnnouncer implements DispatchAnnouncer, VerdictAnnouncer {
@@ -243,6 +297,12 @@ export class SlackAnnouncer implements DispatchAnnouncer, VerdictAnnouncer {
    * once. Keyed on the recovery, not the incident: a reopened-then-recovered
    * incident is a new recovery and owes its own correction. */
   private readonly correctedIncidents = new Set<string>();
+  /** Open incidents' episodes (`incident_id@reopen_epoch`) whose message Slack
+   * ACCEPTED as saying work is owed in this process: the alert posted in that
+   * episode, or its reopening edit. A reopened incident missing here is
+   * re-announced by the heartbeat; a restart forgets the set and re-applies
+   * the (identical) edit once. */
+  private readonly announcedEpisodes = new Set<string>();
   /** Ledger keys this process claimed — an unsettled claim it did not make
    * is a previous run's, interrupted mid-post. */
   /** Idem keys whose post request is awaiting Slack's answer in this process. */
@@ -298,14 +358,7 @@ export class SlackAnnouncer implements DispatchAnnouncer, VerdictAnnouncer {
     // row (heartbeat ticks are unawaited) cannot both deliver. Every Slack call
     // is bounded (api.ts), so a lane cannot wedge.
     const lane = req.pr === undefined ? `key:${req.idemKey}` : `pr:${req.pr}`;
-    const prev = this.lanes.get(lane) ?? Promise.resolve();
-    const run = prev.then(() => this.postNow(req));
-    const tail = run.catch(() => undefined);
-    this.lanes.set(lane, tail);
-    void tail.then(() => {
-      if (this.lanes.get(lane) === tail) this.lanes.delete(lane);
-    });
-    return run;
+    return chainKeyed(this.lanes, lane, () => this.postNow(req));
   }
 
   private async postNow(req: PostRequest): Promise<string | undefined> {
@@ -314,6 +367,12 @@ export class SlackAnnouncer implements DispatchAnnouncer, VerdictAnnouncer {
     const thread = req.pr === undefined ? undefined : store.slackThreadForPr(req.pr);
     // Root-on-first-event: with no recorded root, this post BECOMES the root.
     const threadTs = thread?.channel === cfg.slack.channel ? thread.root_ts : undefined;
+
+    if (req.stillTrue && !req.stillTrue()) {
+      this.log(`slack: announcement dropped at claim (${req.idemKey}) — no longer true`);
+      if (req.hourCapped) store.restoreSlackCooldown(req.hourCapped.key, req.hourCapped.prior);
+      return undefined;
+    }
 
     if (req.hourCapped && store.slackPost(req.idemKey)?.ok !== 1) {
       const ceiling = hourlyCeiling(store, cfg, this.now());
@@ -387,14 +446,12 @@ export class SlackAnnouncer implements DispatchAnnouncer, VerdictAnnouncer {
    * incident's edit included, not just its post.
    */
   private inPrOrder(pr: number, fn: () => Promise<void>): Promise<void> {
-    const prev = this.announcements.get(pr) ?? Promise.resolve();
-    const run = prev.then(fn);
-    const tail = run.catch(() => undefined);
-    this.announcements.set(pr, tail);
-    void tail.then(() => {
-      if (this.announcements.get(pr) === tail) this.announcements.delete(pr);
-    });
-    return run;
+    return chainKeyed(this.announcements, pr, fn);
+  }
+
+  /** A PR's round by its number (`round_no` is unique per PR). */
+  private roundRow(pr: number, roundNo: number) {
+    return this.deps.store.roundsFor(pr).find((r) => r.round_no === roundNo);
   }
 
   /** Lifecycle gate: the cause's own switch, nothing more (see header). */
@@ -495,8 +552,19 @@ export class SlackAnnouncer implements DispatchAnnouncer, VerdictAnnouncer {
         }),
       });
     } else if (a.round_no > 1 && this.lifecycleEnabled(LIFECYCLE_CAUSES.reRound)) {
+      // A push is claimed only when the head moved since the previous round's.
+      const previous = store
+        .roundsFor(a.pr)
+        .filter((r) => r.round_no < a.round_no && r.head_sha)
+        .at(-1);
+      const sameHead = previous?.head_sha?.toLowerCase() === a.head_sha.toLowerCase();
       const reason: ReRoundReason =
-        a.reason ?? (a.round_type === "staleness" ? { kind: "base_moved" } : { kind: "pushed" });
+        a.reason ??
+        (a.round_type === "staleness"
+          ? { kind: "base_moved" }
+          : sameHead
+            ? { kind: "same_head" }
+            : { kind: "pushed" });
       await this.post({
         idemKey: `reround:${a.pr}:${a.round_no}`,
         kind: "announce",
@@ -515,6 +583,9 @@ export class SlackAnnouncer implements DispatchAnnouncer, VerdictAnnouncer {
   private async verdictNow(a: VerdictAnnouncement): Promise<void> {
     if (!this.lifecycleEnabled(LIFECYCLE_CAUSES.verdict)) return;
     const author = a.author ?? this.deps.store.getPr(a.pr)?.author ?? "";
+    // The event GitHub holds for the review: a COMMENT is no approval and no
+    // change request, whatever the verdict.
+    const postedEvent = this.roundRow(a.pr, a.round_no)?.posted_event ?? null;
     await this.post({
       idemKey: `verdict:${a.pr}:${a.round_no}`,
       kind: "verdict",
@@ -527,6 +598,7 @@ export class SlackAnnouncer implements DispatchAnnouncer, VerdictAnnouncer {
         ...(a.approval_withheld ? { approval_withheld: true } : {}),
         summary: a.summary,
         duration_min: Math.max(0, Math.round((a.duration_s ?? 0) / 60)),
+        posted_event: postedEvent,
       }),
     });
   }
@@ -588,13 +660,18 @@ export class SlackAnnouncer implements DispatchAnnouncer, VerdictAnnouncer {
     // An anomaly is a genuine escalation: it may spend the day's one bypass.
     const admitted = this.announcementAllowed(cause, a.pr, true);
     if (!admitted) return;
-    await this.post({
+    const ts = await this.post({
       idemKey: a.incident_id ?? `${cause}:${a.pr}:${a.round_no}`,
       kind: "announce",
       hourCapped: admitted,
       pr: a.pr,
       text,
     });
+    if (ts && a.incident_id) {
+      const failure = this.deps.store.openReviewFailure(a.pr);
+      if (failure?.incident_id === a.incident_id)
+        this.announcedEpisodes.add(incidentEpisodeKey(failure));
+    }
   }
 
   private async retryReopening(owed: SlackReopeningRow): Promise<void> {
@@ -619,7 +696,10 @@ export class SlackAnnouncer implements DispatchAnnouncer, VerdictAnnouncer {
       () => current() && causePolicy(cfg, owed.cause).enabled,
       owed.channel,
     );
-    if (edited) store.clearSlackReopening(owed.incident_id, owed.generation);
+    if (edited) {
+      store.clearSlackReopening(owed.incident_id, owed.generation);
+      this.announcedEpisodes.add(`${owed.incident_id}@${owed.episode}`);
+    }
   }
 
   /** An anomaly's policy cause and its message, chosen once by its kind. */
@@ -668,6 +748,9 @@ export class SlackAnnouncer implements DispatchAnnouncer, VerdictAnnouncer {
             cause: "round.malformed_verdict",
             pr: a.pr,
             round_no: roundNo,
+            // A review GitHub confirmed was posted, whatever the verdict file says.
+            gh_review_id:
+              a.round_no === null ? null : (this.roundRow(a.pr, a.round_no)?.gh_review_id ?? null),
           }),
         };
     }
@@ -683,8 +766,7 @@ export class SlackAnnouncer implements DispatchAnnouncer, VerdictAnnouncer {
     isCurrent: () => boolean,
     channel?: string,
   ): Promise<boolean> {
-    const prior = this.incidentEdits.get(incidentId) ?? Promise.resolve();
-    const run = prior.then(async () => {
+    return chainKeyed(this.incidentEdits, incidentId, async () => {
       // State can change while an earlier Slack request is in flight. An
       // obsolete correction must not overwrite the current episode's message.
       if (!this.enabled || !isCurrent()) return false;
@@ -699,38 +781,45 @@ export class SlackAnnouncer implements DispatchAnnouncer, VerdictAnnouncer {
         return false;
       }
     });
-    const tail = run.catch(() => undefined);
-    this.incidentEdits.set(incidentId, tail);
-    void tail.then(() => {
-      if (this.incidentEdits.get(incidentId) === tail) this.incidentEdits.delete(incidentId);
-    });
-    return run;
   }
 
   /** A PR still waiting for a slot. This may be the FIRST event on the PR, in
-   * which case it opens the thread (root-on-first-event). */
-  async notPickedUp(item: NotPickedUpItem): Promise<void> {
+   * which case it opens the thread (root-on-first-event). The wait is read
+   * again just before the claim: a round dispatch started meanwhile drops the
+   * notice. True when Slack confirmed the post. */
+  async notPickedUp(item: NotPickedUpItem): Promise<boolean> {
     const admitted = this.announcementAllowed("pr.not_picked_up", item.pr);
-    if (!admitted) return;
-    await this.post({
+    if (!admitted) return false;
+    const { store, cfg } = this.deps;
+    const ts = await this.post({
       idemKey: this.notPickedUpKey(item.pr),
       kind: "announce",
       hourCapped: admitted,
+      stillTrue: () => {
+        const row = store.getPr(item.pr);
+        return (
+          row !== undefined &&
+          waitingForSlot(
+            store,
+            row,
+            cfg.slack.policy.pickup_grace_min * 60_000,
+            this.now().getTime(),
+          )
+        );
+      },
       pr: item.pr,
-      text: causeMessage(this.deps.cfg, { cause: "pr.not_picked_up", ...item }),
+      text: causeMessage(cfg, { cause: "pr.not_picked_up", ...item }),
     });
+    return ts !== undefined;
   }
 
-  /** Run the scan and announce every hit. Returns what it announced. */
+  /** Run the scan and announce every hit. Returns the PRs whose notice Slack
+   * confirmed in this sweep — a retried one included, an unknown one not. */
   async announceNotPickedUp(): Promise<number[]> {
     if (!this.enabled) return [];
     const announced: number[] = [];
     for (const item of scanNotPickedUp(this.deps.store, this.deps.cfg, this.now())) {
-      const key = this.notPickedUpKey(item.pr);
-      const before = this.deps.store.slackPost(key);
-      await this.notPickedUp(item);
-      const after = this.deps.store.slackPost(key);
-      if (!before && after?.ok === 1) announced.push(item.pr);
+      if (await this.notPickedUp(item)) announced.push(item.pr);
     }
     return announced;
   }
@@ -847,20 +936,30 @@ export class SlackAnnouncer implements DispatchAnnouncer, VerdictAnnouncer {
    * ledger's whole point. It is logged once per process instead.
    *
    * The re-post says what the original would have said: the incident's
-   * recorded stage names its cause (`incidentAnnouncementKind`).
+   * recorded stage and next action name its cause (`incidentAnnouncementKind`).
+   *
+   * A REOPENED incident whose message a recovery corrected is owed its
+   * reopening too: when no edit or post in its current episode was accepted
+   * in this process and none is queued, `anomaly` edits the message back to
+   * owed (the same edit a reopening announcement makes).
    */
   private owedIncidentAlerts(): AnomalyAnnouncement[] {
     const { store, cfg } = this.deps;
     let open;
+    let queuedReopenings;
     try {
       open = store.openReviewFailures();
+      queuedReopenings = new Set(store.owedSlackReopenings().map((r) => r.incident_id));
     } catch (err) {
       this.log("slack: open incidents unreadable — owed alerts not checked", err);
       return [];
     }
+    const live = new Set(open.map(incidentEpisodeKey));
+    for (const key of this.announcedEpisodes)
+      if (!live.has(key)) this.announcedEpisodes.delete(key);
     const owed: AnomalyAnnouncement[] = [];
     for (const failure of open) {
-      const kind = incidentAnnouncementKind(failure.stage);
+      const kind = incidentAnnouncementKind(failure);
       // A round-less incident (a failed wake's) is announced as FAILED_LOUD
       // and owed like any other; a round-less one of another kind stays
       // silent, as `anomaly` keeps it.
@@ -868,13 +967,25 @@ export class SlackAnnouncer implements DispatchAnnouncer, VerdictAnnouncer {
       const id = failure.incident_id;
       const post = store.slackPost(id);
       if (post?.ok === 1) {
-        if (!post.ts && !this.inFlight.has(id) && !this.ambiguousIncidents.has(id)) {
-          this.ambiguousIncidents.add(id);
-          this.log(
-            `slack: the alert for ${id} (#${failure.pr}) may or may not have posted — not re-posted (${post.error ?? "no answer"})`,
-          );
+        if (!post.ts) {
+          if (!this.inFlight.has(id) && !this.ambiguousIncidents.has(id)) {
+            this.ambiguousIncidents.add(id);
+            this.log(
+              `slack: the alert for ${id} (#${failure.pr}) may or may not have posted — not re-posted (${post.error ?? "no answer"})`,
+            );
+          }
+          continue;
         }
-        continue;
+        // Episode 0 was never recovered, so its message was never corrected.
+        // A PR announcement still running in this process may yet say the
+        // episode: the next heartbeat looks again.
+        if (
+          (failure.reopen_epoch ?? 0) === 0 ||
+          this.announcedEpisodes.has(incidentEpisodeKey(failure)) ||
+          queuedReopenings.has(id) ||
+          this.announcements.has(failure.pr)
+        )
+          continue;
       }
       owed.push({
         pr: failure.pr,
@@ -942,12 +1053,15 @@ export class SlackAnnouncer implements DispatchAnnouncer, VerdictAnnouncer {
       if (edited) this.correctedIncidents.add(recoveryKey(recovered));
     }
     const recovered = recoveries[0];
+    const openFailures = store.openReviewFailures();
+    const retrying = openFailures.filter((f) => f.next_action === "retry_wait").length;
     const text = heartbeatMessage({
       refreshed_at: refreshedAt.toISOString(),
       running: store.runningRounds().length,
       max_concurrent: cfg.daemon.max_concurrent_rounds,
       queued: store.allPrs().filter((p) => p.state === "queued" && !p.paused).length,
-      failed_loud: store.openReviewFailures().length,
+      failed_loud: openFailures.length - retrying,
+      retrying,
       ...(recovered ? { recovered_incident: recovered.incident_id } : {}),
       dry_run: cfg.dry_run,
     });
@@ -1027,8 +1141,13 @@ export class SlackAnnouncer implements DispatchAnnouncer, VerdictAnnouncer {
       `Slack socket reports ${numConnections} connections outside a deploy window — ` +
       `a second consumer is receiving (and acking) our events. Check for a stray daemon or a duplicate container.`;
     this.log(`slack: ${message}`);
-    void Promise.resolve(this.deps.onAnomalySignal?.(message)).catch((err) =>
-      this.log("slack: anomaly signal failed", err),
+    // A signal that never landed must not be remembered as delivered: forget
+    // the count so the next hello with the same number raises it again.
+    void new Promise<unknown>((resolve) => resolve(this.deps.onAnomalySignal?.(message))).catch(
+      (err) => {
+        this.log("slack: anomaly signal failed", err);
+        if (this.lastConnections === numConnections) this.lastConnections = previous;
+      },
     );
   }
 }

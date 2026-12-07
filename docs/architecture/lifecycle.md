@@ -195,7 +195,10 @@ store; it starts nothing while a deploy drain is on.
 `daemon.max_concurrent_rounds - runningRounds()` (12 by default). A PR is
 skipped when it holds an open review failure, has a blocking session command, or
 has held wakes that must drain first — and one PR is one worktree, so a PR with
-a round already running never gets a second.
+a round already running never gets a second. Under an armed debug lease
+(`src/debuground.ts`) held wakes do not hold the round back: every wake is
+parked while a host lease stands and flushes at its release, and the lease was
+armed for exactly this round.
 
 **Two short-circuits, before spending anything.**
 
@@ -561,13 +564,20 @@ no-op here — `src/pingpong.ts` owns that path end to end (§8).
 `classifyDelta()` narrowly recognises files not worth re-reviewing —
 `base-merge` (a file this PR does not own, i.e. it arrived from the base
 branch), `migration-renumber`, `pure-rename`, `version-bump` (lockfiles and
-version-only manifest edits), `formatting`, `no-content-change` — and anything a
-rule does not positively recognise is **significant**. A hand-resolved merge
-conflict beats every trivial rule, wherever the file lives: a clean base merge
-is identical to git's own auto-merge and stays a no-op, but a resolution is a
-decision, and the session is asked to audit each resolved file against *both*
-merge parents. A degraded merge check keeps the delta-only classification but is
-logged, never silently quieter.
+version-only manifest edits), `formatting`, `no-content-change` (GitHub's own
+`unchanged` only: no patch and no line churn is also a replaced binary or a mode
+change) — and anything a rule does not positively recognise is
+**significant**. A hand-resolved merge conflict beats every trivial rule,
+wherever the file lives, and is asked for even when the compare does not list
+it (a resolution that kept the reviewed side whole has no net change): a clean
+base merge is identical to git's own auto-merge and stays a no-op, but a
+resolution is a decision, and the session is asked to audit each resolved file
+against *both* merge parents. A base advance runs no merge check — its merges
+are the base branch's own. A degraded merge check keeps the delta-only
+classification but is logged, never silently quieter. A delta GitHub cut at its
+file cap, listed over a non-linear range (`diverged`), or could not read is
+significant whatever it shows, and its order marks what the list does not show
+for review (`delta_gap`).
 
 `planRecheck()` is pure and ordered cheapest-refusal-first: the author reply
 returns immediately; anything but a standing APPROVE returns
@@ -596,7 +606,8 @@ base-advance question a run cannot answer — the fan-out's `getPr` or the delta
 read fails, the head moves under the reads, or the run fails before its
 question is handed off durably — is never dropped: `runRecheck` says so in its
 outcome (`owed`), the question is owed in `owed_base_rechecks` (one row per PR,
-branch and commit), and every reconcile pass asks the due ones again
+branch and range: two pushes that end at one commit are two questions, to the
+runaway guard as well), and every reconcile pass asks the due ones again
 (`retryOwedBaseRechecks`, 2 min doubling to 1 h), settling each once it is
 answered or nothing is left to ask.
 
@@ -676,13 +687,26 @@ unanswered for good — nor an operator-recovered or leased row;
 author replies are not counted against it either. Push recheck nudges go
 first (oldest first) — the one class a sweep re-raises: the reconcile push
 backstop asks the question again once the claim is released; then every other
-ordinary wake, oldest first, ci and base-advance rechecks among them. Every
-evicted recheck releases its claim as it goes (`recheck_claim_released_evicted`,
-`re_raised_by` naming the backstop or null); a ci or base-advance recheck has
-no sweep — only an identical webhook asks it again — so its eviction also
+ordinary wake, oldest first, ci and base-advance rechecks among them. An
+evicted push recheck releases its claim as it goes
+(`recheck_claim_released_evicted`, `re_raised_by` naming the backstop). An
+evicted ci or base-advance recheck keeps its claim and its rendered question
+(`recheck_deliveries`, `recheck_wake_recovery_pending`), and the reconcile
+receipt sweep delivers that saved payload again once it finds the nudge never
+landed. A released recheck nothing re-raises (one whose claim was already gone)
 records the quiet anomaly `recheck_wake_dropped`. A dropped author reply,
 should a later change ever make one possible, is the WAKE anomaly
 `author_reply_wake_dropped`.
+
+Every wake is about the head the PR row holds, and is read in a checkout at
+that head: the worker host revives a wake's checkout at it. A round's own
+worker takes the wakes held during its round after its turns
+(`HeldWakeHandoff`, `wakes.take`), in the checkout the round read, so it is
+given them only while that checkout is at the row's head
+(`WorktreeManager.checkoutHead`). After a push mid-round they stay held
+(`wakes_held_checkout_behind`) and go out once the worker has exited, through
+the host's wake path, which revives the checkout first; a checkout head that
+cannot be read holds them the same way.
 
 **Self-requeue.** Round-level recovery lives in `src/verdicts.ts selfRequeue()`
 and covers a dead session, a live-but-wedged session (killed first, then

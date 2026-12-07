@@ -258,12 +258,17 @@ debug_ptrace_scope() {
 # shellcheck source=../scripts/install-locator.sh
 . "$APP/scripts/install-locator.sh"
 
-# A key of the [pi] table of a config file, unquoted; nothing when absent.
+# A key of the [pi] table of a config file, unquoted; nothing when absent. A
+# table header may be indented and spaced inside its brackets (`  [ pi ]`), and
+# the value a basic ("…") or a literal ('…') string: TOML allows all of them.
 toml_pi() { # toml_pi <file> <key>
-  awk -v key="$2" '
-    /^\[/ { in_pi = ($0 ~ /^\[pi\][[:space:]]*(#.*)?$/); next }
+  awk -v key="$2" -v sq="'" '
+    /^[[:space:]]*\[/ { in_pi = ($0 ~ /^[[:space:]]*\[[[:space:]]*pi[[:space:]]*\][[:space:]]*(#.*)?$/); next }
     in_pi && $0 ~ "^[[:space:]]*" key "[[:space:]]*=" {
-      sub(/^[^=]*=[[:space:]]*/, ""); sub(/[[:space:]]*#.*$/, ""); gsub(/"/, ""); print; exit
+      v = $0; sub(/^[^=]*=[[:space:]]*/, "", v); q = substr(v, 1, 1)
+      if (q == "\"" || q == sq) { v = substr(v, 2); sub(q ".*$", "", v) }
+      else sub(/[[:space:]]*(#.*)?$/, "", v)
+      print v; exit
     }
   ' "$1"
 }
@@ -321,9 +326,10 @@ assert_state_writable() {
 # worker session as a factory, and the takeover and debug pi load it by path.
 # A global entry would arm every lens leaf with ambient extension work.
 provision_pi_settings() {
-  node <<'PI_EXT_MERGE'
+  QCR_PI_SETTINGS_LIB="${QCR_PI_SETTINGS_LIB:-$APP/docker/pi-settings-lib.cjs}" node <<'PI_EXT_MERGE'
 const fs = require("fs");
 const path = require("path");
+const lib = require(process.env.QCR_PI_SETTINGS_LIB);
 
 const file = path.join(process.env.HOME, ".pi", "agent", "settings.json");
 fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -343,7 +349,7 @@ if (retired.length) {
 // settings.json lives on a PERSISTENT pihome volume on the bot, so entries
 // written by an older image survive a rebuild. Prune anything that is not on
 // disk. A `builtin:` override (below) names no file, so it is never "stale".
-const isBuiltinEntry = (p) => /^[-+!]?builtin:/.test(p);
+const isBuiltinEntry = lib.isBuiltinEntry;
 const stale = settings.extensions.filter((p) => !isBuiltinEntry(p) && !fs.existsSync(p));
 if (stale.length) {
   settings.extensions = settings.extensions.filter((p) => isBuiltinEntry(p) || fs.existsSync(p));
@@ -353,26 +359,12 @@ if (stale.length) {
 // every project by default. Braces: pre-seed the trust store for the app root.
 // Third layer: sessions.ts passes --approve on every spawn.
 settings.defaultProjectTrust = "always";
-// pi 1.0 made the interactive TUI fullscreen by default. Sessions run under
-// tmux and the operator TUI mirrors and scrolls their panes, so keep the
-// terminal's normal scrollback (pi 0.99's default) — packages/pi-plugin/src/pibuiltins.ts PI_TUI_MODE.
-settings.tuiMode = "regular";
-// pi 0.99's built-in extensions (mcp, codemode, tool-search, llama.cpp) are
-// switched OFF, reasons per built-in in packages/pi-plugin/src/pibuiltins.ts, the list this
-// mirrors. Any other global `builtin:` entry is dropped first, so this list is
-// the only word the user settings say about built-ins.
-const DISABLED_BUILTINS = ["-builtin:mcp", "-builtin:codemode", "-builtin:tool-search", "-builtin:llama.cpp"];
-settings.extensions = settings.extensions.filter((p) => !isBuiltinEntry(p)).concat(DISABLED_BUILTINS);
+// Terminal mode and the disabled built-ins (mcp, codemode, tool-search,
+// llama.cpp): one policy for both entrypoints, docker/pi-settings-lib.cjs.
+// Any other global `builtin:` entry is dropped first.
+lib.applyTerminalPolicy(settings);
 
-function atomicJsonWrite(target, value) {
-  const tmp = `${target}.tmp-${process.pid}-${require("node:crypto").randomUUID()}`;
-  try {
-    const mode = fs.existsSync(target) ? fs.statSync(target).mode & 0o777 : 0o600;
-    fs.writeFileSync(tmp, JSON.stringify(value, null, 2) + "\n", { mode });
-    fs.renameSync(tmp, target);
-  } finally { fs.rmSync(tmp, { force: true }); }
-}
-atomicJsonWrite(file, settings);
+lib.atomicJsonWrite(file, settings);
 console.log("pi extensions registered: " + (settings.extensions.join(", ")));
 
 const trustDir = process.env.QCR_PI_TRUST_DIR || "";
@@ -382,7 +374,7 @@ if (trustDir) {
   if (fs.existsSync(trustFile)) trust = JSON.parse(fs.readFileSync(trustFile, "utf8"));
   if (trust[trustDir] !== true) {
     trust[trustDir] = true;
-    atomicJsonWrite(trustFile, trust);
+    lib.atomicJsonWrite(trustFile, trust);
   }
   console.log("pi project trust: defaultProjectTrust=always, " + trustDir + " pre-trusted");
 }
@@ -485,9 +477,11 @@ mode_daemon() {
 # image's (QCR_COMPANION_AGENTS, default $APP/docker/companion/agents): the
 # companion runs the image's code, not the checkout's.
 provision_companion_settings() {
+  QCR_PI_SETTINGS_LIB="${QCR_PI_SETTINGS_LIB:-$APP/docker/pi-settings-lib.cjs}" \
   QCR_COMPANION_AGENTS="${QCR_COMPANION_AGENTS:-$APP/docker/companion/agents}" node <<'PI_COMPANION_MERGE'
 const fs = require("fs");
 const path = require("path");
+const lib = require(process.env.QCR_PI_SETTINGS_LIB);
 const home = process.env.HOME;
 const file = path.join(home, ".pi", "agent", "settings.json");
 let cfg = {};
@@ -495,15 +489,7 @@ try { cfg = JSON.parse(fs.readFileSync(file, "utf8")); } catch {}
 // Skills: the vendored set and our own, each registered only when really
 // there. An unmounted /workspace leaves the companion under-equipped, never
 // unable to start.
-if (!Array.isArray(cfg.skills)) cfg.skills = [];
-const skillDirs = ["/workspace/.claude/skills", "/workspace/skills/companion"];
-for (const d of skillDirs) {
-  if (fs.existsSync(d)) {
-    if (!cfg.skills.includes(d)) cfg.skills.push(d);
-  } else {
-    console.log("!! " + d + " is missing - its skills are not registered.");
-  }
-}
+lib.registerSkillDirs(cfg, ["/workspace/.claude/skills", "/workspace/skills/companion"], "its skills are not registered.");
 // `/skill:<name>` from pi's own input line.
 cfg.enableSkillCommands = true;
 // A pinned model ("provider/model[:level]", [companion] model) is pi's default
@@ -525,7 +511,7 @@ if (defSlash > 0 && defSlash < defNamed.length - 1 && !/\s/.test(defNamed)) {
   cfg.defaultModel = defNamed.slice(defSlash + 1);
   if (defLevel) cfg.defaultThinkingLevel = defLevel;
 }
-fs.writeFileSync(file, JSON.stringify(cfg, null, 2) + "\n");
+lib.atomicJsonWrite(file, cfg);
 console.log("pi skills registered: " + (cfg.skills.join(", ") || "none"));
 
 const trustFile = path.join(home, ".pi", "agent", "trust.json");
@@ -533,7 +519,7 @@ let trust = {};
 try { trust = JSON.parse(fs.readFileSync(trustFile, "utf8")); } catch {}
 if (trust["/workspace"] !== true) {
   trust["/workspace"] = true;
-  fs.writeFileSync(trustFile, JSON.stringify(trust, null, 2) + "\n");
+  lib.atomicJsonWrite(trustFile, trust);
 }
 console.log("pi project trust: /workspace pre-trusted");
 
@@ -543,18 +529,7 @@ console.log("pi project trust: /workspace pre-trusted");
 // never clobbered.
 const agentsLink = path.join(home, ".pi", "agent", "agents");
 const companionAgents = process.env.QCR_COMPANION_AGENTS;
-try {
-  const st = fs.lstatSync(agentsLink, { throwIfNoEntry: false });
-  if (st && !st.isSymbolicLink()) {
-    console.log("!! " + agentsLink + " exists and is not a symlink - NOT touching it; the companion agent set is not discoverable");
-  } else {
-    if (st) fs.unlinkSync(agentsLink);
-    fs.symlinkSync(companionAgents, agentsLink);
-    console.log("pi user agents dir -> " + companionAgents);
-  }
-} catch (e) {
-  console.log("!! could not link " + agentsLink + ": " + e.message);
-}
+lib.linkAgentsDir(agentsLink, companionAgents);
 PI_COMPANION_MERGE
 }
 
@@ -637,7 +612,8 @@ mode_companion() {
     rm -f "$QCR_TMUX_SOCKET"
     tmux -S "$QCR_TMUX_SOCKET" start-server \; set -s exit-empty off
   else
-    tmux start-server
+    # Kept up with no session too: a server with none exits at once by default.
+    tmux start-server \; set -s exit-empty off
   fi
 
   sleep infinity &
@@ -672,6 +648,18 @@ mode_login() {
   else
     shared=""
   fi
+  # pi runs in a tmux session (loginInPi). A tmux server already running here
+  # (the daemon's, when this is a `docker exec` into the bot) would run it in
+  # the environment that server started with, not this one, and pi would sign
+  # in to the container's own pi home instead of PI_CODING_AGENT_DIR. So the
+  # login starts a tmux server of its own, from this environment: a socket
+  # directory of its own under the one tmux would use, and no $TMUX naming
+  # another server.
+  local tmux_dir
+  tmux_dir="$(mktemp -d "${TMUX_TMPDIR:-/tmp}/qcr-login.XXXXXX")" ||
+    die "login: no socket directory for the login's tmux server under ${TMUX_TMPDIR:-/tmp}"
+  unset TMUX
+  export TMUX_TMPDIR="$tmux_dir"
   # The bot's login has ONE refresher (src/loginrefresh/); when this
   # container runs it, it stands down for the login and takes over again after.
   login_handover_begin
@@ -679,6 +667,7 @@ mode_login() {
   # however the session ended, and the refresher is released after that.
   local rc=0
   sh -c "$script" || rc=$?
+  rm -rf "$tmux_dir"
   [ -n "$shared" ] || share_login
   login_handover_end
   exit "$rc"
@@ -701,13 +690,19 @@ mode_home() {
 # proper-lockfile path, a directory, and a plain file there makes every pi fail
 # with ENOTDIR - so a leftover file from an earlier build is removed first): when that lock is held, a refresher is running, and a login
 # rewriting auth.json beside it would race its refresh. So the login asks it to
-# pause - writes <agent>/auth.json.pause - and waits for `"paused": true` in
-# its status file. A paused refresher neither refreshes nor writes, but KEEPS
-# the lock, so no second refresher can start during the login. login_handover_end
-# removes the pause file and the refresher re-reads the new login and resumes (a
-# pause file left behind is lifted by the refresher after 15 minutes). Where
-# nobody holds the lock (a laptop, the companion) nothing is done.
+# pause - writes a mark of its own, <agent>/auth.json.pause.<id>, and the shared
+# <agent>/auth.json.pause (all an earlier build's refresher reads) - and waits
+# for `"paused": true` in its status file. A paused refresher neither refreshes
+# nor writes, but KEEPS the lock, so no second refresher can start during the
+# login; it stays paused while the shared file or any mark is there. The login's
+# end removes its mark, and the shared file only with the last fresh mark, so
+# a second login here, or the home's re-login (src/loginrefresh/handover.ts,
+# the same scheme), keeps its pause; once all are gone the refresher re-reads
+# the new login and resumes (a mark left behind is lifted by the refresher
+# after 15 minutes). Where nobody holds the lock (a laptop, the companion)
+# nothing is done.
 LOGIN_PAUSE_FILE=""
+LOGIN_PAUSE_MARK=""
 login_agent_dir() { printf '%s\n' "${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"; }
 
 # Earlier builds' refresher locked a plain FILE at <agent>/auth.json.lock, pi's
@@ -737,10 +732,13 @@ login_handover_begin() {
   flock -n -E 75 "$lock" true 2>/dev/null || rc=$?
   [ "$rc" -eq 75 ] || return 0
   LOGIN_PAUSE_FILE="$dir/auth.json.pause"
-  trap 'rm -f "$LOGIN_PAUSE_FILE"' EXIT
+  LOGIN_PAUSE_MARK="$dir/auth.json.pause.$$-$RANDOM$RANDOM"
+  trap login_handover_lift EXIT
   say "login: the bot's login refresher holds $lock - asking it to pause while you log in"
+  # This login's own mark first (never over another's), then the shared file.
+  (set -C && umask 007 && : >"$LOGIN_PAUSE_MARK") || die "login: cannot write $LOGIN_PAUSE_MARK"
   (umask 007 && : >"$LOGIN_PAUSE_FILE") || die "login: cannot write $LOGIN_PAUSE_FILE"
-  chgrp "$LOGIN_GID" "$LOGIN_PAUSE_FILE" 2>/dev/null || true
+  chgrp "$LOGIN_GID" "$LOGIN_PAUSE_MARK" "$LOGIN_PAUSE_FILE" 2>/dev/null || true
   max="${QCR_LOGIN_PAUSE_WAIT_S:-60}"
   # Half-second polls: the refresher looks at the pause file every 2 s.
   while ! grep -q '"paused": true' "$status" 2>/dev/null; do
@@ -753,23 +751,37 @@ login_handover_begin() {
   say "login: the refresher is paused (it keeps the lock) - /login is yours"
 }
 
-login_handover_end() {
-  [ -n "$LOGIN_PAUSE_FILE" ] || return 0
-  rm -f "$LOGIN_PAUSE_FILE"
+# Lift this login's pause: its own mark, and the shared pause file only when no
+# other login's fresh mark (younger than the refresher's 15 minutes) is left.
+login_handover_lift() {
+  [ -n "$LOGIN_PAUSE_MARK" ] || return 0
+  rm -f "$LOGIN_PAUSE_MARK"
+  if [ -z "$(find "${LOGIN_PAUSE_FILE%/*}" -maxdepth 1 -name 'auth.json.pause.*' -mmin -15 -print -quit 2>/dev/null)" ]; then
+    rm -f "$LOGIN_PAUSE_FILE"
+  fi
+  LOGIN_PAUSE_MARK=""
   LOGIN_PAUSE_FILE=""
-  say "login: released - the refresher re-reads the login and resumes"
+}
+
+login_handover_end() {
+  [ -n "$LOGIN_PAUSE_MARK" ] || return 0
+  login_handover_lift
+  say "login: released - the refresher re-reads the login and resumes once no other login holds it"
 }
 
 # Leave pi's agent dir (the login volume) readable by a later run under any
 # uid, and writable by a later login under any uid: the login group, files
-# 0660, directories 2770. Best effort per entry - what another uid wrote in an
-# earlier login was shared by that login already, and this uid may not own it.
+# 0660, programs (a file its owner may execute, such as a tool pi fetched into
+# bin/) 0770, directories 2770. Best effort per entry - what another uid wrote
+# in an earlier login was shared by that login already, and this uid may not
+# own it.
 share_login() {
   local dir="$HOME/.pi/agent"
   [ -d "$dir" ] || return 0
   find "$dir" -mindepth 1 ! -group "$LOGIN_GID" -exec chgrp -h "$LOGIN_GID" {} + 2>/dev/null || true
   find "$dir" -mindepth 1 -type d -exec chmod 2770 {} + 2>/dev/null || true
-  find "$dir" -mindepth 1 -type f -exec chmod 0660 {} + 2>/dev/null || true
+  find "$dir" -mindepth 1 -type f -perm -u=x -exec chmod 0770 {} + 2>/dev/null || true
+  find "$dir" -mindepth 1 -type f ! -perm -u=x -exec chmod 0660 {} + 2>/dev/null || true
 }
 
 # ssh will not run for a uid the image has no passwd entry for, and the tui and

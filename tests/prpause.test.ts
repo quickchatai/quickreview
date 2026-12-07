@@ -129,10 +129,71 @@ describe("qcr pause-pr / resume-pr (the operator's per-PR pause)", () => {
       () => new Date(Date.parse("2026-10-21T10:00:00Z") + (t += 10_000)),
       async () => {},
     );
-    expect(await slow.send({ command: "resume-pr", pr: 9 })).toEqual({
+    const silent = await slow.send({ command: "resume-pr", pr: 9 });
+    expect(silent).toEqual({
       ok: false,
+      unknown: true,
       reason: "no result before timeout (daemon down?)",
     });
+    // A file the daemon has not answered may still be served: not "refused".
+    expect(renderPrLever({ command: "resume-pr", pr: 9 }, silent)).toEqual({
+      lines: [
+        "? resume-pr #9 outcome unknown: no result before timeout (daemon down?)",
+        "  the command may have run, or may still — check `qcr why 9` before sending it again",
+      ],
+      code: 1,
+    });
+  });
+
+  // The archive verbs' sibling (src/tui/archiveops.ts): a transport failure
+  // (ssh 255, a timeout: no exit code) can land after the remote rename
+  // published the file. MUTATION: return on every `!write.ok` — red.
+  it("a write whose transport failed still reads the receipt; the script's own refusal is definite", async () => {
+    for (const code of [255, null]) {
+      const calls: string[][] = [];
+      const ssh: SshRunner = async (_host, argv) => {
+        calls.push(argv);
+        return argv.some((a) => a.includes("result.json"))
+          ? {
+              ok: true,
+              stdout: JSON.stringify({ ok: true, issuer: "operator" }),
+              stderr: "",
+              code: 0,
+            }
+          : { ok: false, stdout: "", stderr: "Connection reset by peer", code };
+      };
+      expect(await sender(ssh).send({ command: "resume-pr", pr: 9 }), `exit ${code}`).toEqual({
+        ok: true,
+        issuer: "operator",
+      });
+      expect(calls.length).toBeGreaterThan(1);
+    }
+    const calls: string[][] = [];
+    const refusing: SshRunner = async (_host, argv) => {
+      calls.push(argv);
+      return { ok: false, stdout: "", stderr: "no commands dir", code: 1 };
+    };
+    const out = await sender(refusing).send({ command: "resume-pr", pr: 9 });
+    expect(out).toEqual({ ok: false, reason: "command write failed (no commands dir)" });
+    expect(calls.filter((a) => a.some((w) => w.includes("result.json")))).toEqual([]);
+  });
+
+  // MUTATION: drop the `queue` read in PrLeverSender — this fails.
+  it("review-now carries the daemon's word on whether a round was queued, nothing else", async () => {
+    const answer = (queue: unknown) =>
+      sender(
+        runner([
+          JSON.stringify({ ok: true, issuer: "operator", pr: 17, state: "reviewing", queue }),
+        ]).ssh,
+      ).send({ command: "review-now", pr: 17 });
+    const covered = await answer("covered");
+    expect(covered).toEqual({ ok: true, issuer: "operator", queue: "covered" });
+    expect(renderPrLever({ command: "review-now", pr: 17 }, covered).lines[0]).toContain(
+      "no new round queued",
+    );
+    expect(await answer("after-round")).toMatchObject({ queue: "after-round" });
+    // The result file sits in a session-writable dir: an unknown word is no word.
+    expect(await answer("queued\u001b[2J")).toEqual({ ok: true, issuer: "operator" });
   });
 
   it("builds only payloads the daemon's own validator admits from the operator channel", () => {
