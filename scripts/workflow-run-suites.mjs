@@ -1,19 +1,22 @@
-// superseded-suites.mjs — the one reader of the superseded-workflow-run rule
-// for scripts/pr-checks.sh: it applies packages/pi-plugin/src/cigate.ts
-// (workflowRunsFromRows, supersededSuites) so the rule has one implementation.
+// workflow-run-suites.mjs — the one reader of the workflow-run rules for
+// scripts/pr-checks.sh: it applies packages/pi-plugin/src/cigate.ts
+// (workflowRunsFromRows, supersededSuites, settledSuites) so each rule has one
+// implementation.
 //
-//   node superseded-suites.mjs <check-runs.json> <workflow-runs.json> <head-sha>
+//   node workflow-run-suites.mjs <check-runs.json> <workflow-runs.json> <head-sha>
 //
-// Prints a JSON object {"<check suite id>": <id of the run that superseded it>}.
+// Prints one JSON object:
+//   {"superseded": {"<check suite id>": <id of the run that superseded it>},
+//    "settled":    {"<check suite id>": <id of its completed run>}}
 // Any failure is a line on stderr and exit 1: the caller then counts every
-// check-run (stricter, never greener).
+// check-run by its own status (stricter, never greener).
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const [, , runsFile, workflowsFile, head] = process.argv;
 if (!runsFile || !workflowsFile || !head) {
-  console.error("usage: superseded-suites.mjs <check-runs.json> <workflow-runs.json> <head-sha>");
+  console.error("usage: workflow-run-suites.mjs <check-runs.json> <workflow-runs.json> <head-sha>");
   process.exit(1);
 }
 const here = dirname(fileURLToPath(import.meta.url));
@@ -31,7 +34,7 @@ for (const c of candidates) {
   }
 }
 if (!gate) {
-  console.error("superseded-suites: the built core (cigate.js) was not found");
+  console.error("workflow-run-suites: the built core (cigate.js) was not found");
   process.exit(1);
 }
 const read = (f) => JSON.parse(readFileSync(f, "utf8"));
@@ -40,5 +43,10 @@ const workflowRuns = read(workflowsFile).workflow_runs ?? [];
 const present = new Set();
 for (const c of checkRuns)
   if (typeof c?.check_suite?.id === "number") present.add(c.check_suite.id);
-const map = gate.supersededSuites(gate.workflowRunsFromRows(workflowRuns, head), present);
-console.log(JSON.stringify(Object.fromEntries(map)));
+const runs = gate.workflowRunsFromRows(workflowRuns, head);
+console.log(
+  JSON.stringify({
+    superseded: Object.fromEntries(gate.supersededSuites(runs, present)),
+    settled: Object.fromEntries(gate.settledSuites(runs)),
+  }),
+);

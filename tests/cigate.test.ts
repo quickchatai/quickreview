@@ -12,6 +12,7 @@ import {
   ciBlocksApproval,
   classifyCi,
   latestRunPerName,
+  settledSuites,
   supersededSuites,
   withheldApprovalNote,
   withholdApproval,
@@ -39,6 +40,7 @@ import {
   WINNING_RUN,
   type SupersessionCase,
 } from "./helpers/superseded-run-fixture.js";
+import { ON_OPEN_RUN, STALE_CHECK, STALE_STATUS_CASES } from "./helpers/stale-status-fixture.js";
 
 const cfg: Config = parseConfig(
   readFileSync(resolve(process.cwd(), "tests/fixtures/config.toml"), "utf8"),
@@ -1246,7 +1248,10 @@ describe("the adapter reads which workflow run each check-run belongs to", () =>
 
   /** The real `listChecks` over GitHub's payload shapes for one case of the
    * shared table. A null runs list: the actions endpoint answers 404. */
-  async function adapterChecks(c: SupersessionCase, calls: string[] = []): Promise<CheckSummary[]> {
+  async function adapterChecks(
+    c: Pick<SupersessionCase, "runs" | "checkRuns" | "totalCount">,
+    calls: string[] = [],
+  ): Promise<CheckSummary[]> {
     const workflowRuns = c.runs(HEAD);
     const fetchFn = (async (url: string | URL) => {
       const u = String(url);
@@ -1311,6 +1316,141 @@ describe("the adapter reads which workflow run each check-run belongs to", () =>
     expect(runsAt).toBeGreaterThan(-1);
     expect(runsAt).toBeLessThan(checksAt);
     expect(calls[runsAt]).toContain(`head_sha=${HEAD}`);
+  });
+
+  // A check-run GitHub left `in_progress` beside its completed workflow run.
+  // The same table drives scripts/pr-checks.sh (tests/pr-checks-why.test.ts).
+  describe("a check-run left in_progress by a workflow run that completed", () => {
+    it.each(STALE_STATUS_CASES.map((c) => [c.name, c] as const))("%s", async (_name, c) => {
+      const checks = await adapterChecks(c);
+      expect(classifyCi(checks)).toBe(c.want);
+      const blocking = ciBlockers(checks).map((b) => `${b.name}: ${b.outcome}`);
+      expect(blocking).toEqual(
+        c.want === "green" ? [] : [`${STALE_CHECK}: ${c.want === "red" ? "failed" : "pending"}`],
+      );
+    });
+
+    it("stamps the completed run on its own check-runs and on no other", async () => {
+      const checks = await adapterChecks(STALE_STATUS_CASES[0]!);
+      expect(checks.find((c) => c.name === STALE_CHECK)).toMatchObject({
+        status: "in_progress",
+        conclusion: "success",
+        settled_by_run: ON_OPEN_RUN,
+      });
+      // MUTATION: stamp `settled_by_run` on every check-run in listChecks — this fails.
+      const other = await adapterChecks(STALE_STATUS_CASES.at(-1)!);
+      expect(other.find((c) => c.name === STALE_CHECK)?.settled_by_run).toBeUndefined();
+    });
+  });
+});
+
+describe("settledSuites and the stale status — the rule, exactly", () => {
+  const wr = (over: Partial<WorkflowRunSummary> & { id: number }): WorkflowRunSummary => ({
+    workflow_id: 1,
+    event: "pull_request",
+    check_suite_id: over.id * 10,
+    status: "completed",
+    conclusion: "success",
+    created_at: "2026-12-10T20:10:29Z",
+    ...over,
+  });
+  const stale = (conclusion: string | null, over: Partial<CheckSummary> = {}): CheckSummary => ({
+    ...run("in_progress", conclusion, STALE_CHECK),
+    settled_by_run: 1,
+    ...over,
+  });
+
+  it("only a run that reads completed settles its suite, whatever it concluded", () => {
+    // MUTATION: drop the `completed` test from settledSuites — this fails.
+    expect([
+      ...settledSuites([
+        wr({ id: 1 }),
+        wr({ id: 2, conclusion: "failure" }),
+        wr({ id: 3, status: "in_progress", conclusion: null }),
+        wr({ id: 4, status: "queued", conclusion: null }),
+        wr({ id: 5, status: "COMPLETED", conclusion: "cancelled" }),
+        wr({ id: 6, check_suite_id: null }),
+      ]),
+    ]).toEqual([
+      [10, 1],
+      [20, 2],
+      [50, 5],
+    ]);
+  });
+
+  it("a settled check-run is read by its conclusion, whichever it is", () => {
+    expect(checkOutcome(stale("success"))).toBe("success");
+    expect(checkOutcome(stale("SUCCESS", { status: "QUEUED" }))).toBe("success");
+    expect(checkOutcome(stale("skipped"))).toBe("inert");
+    expect(checkOutcome(stale("failure"))).toBe("failed");
+    expect(checkOutcome(stale("cancelled"))).toBe("failed");
+    expect(classifyCi([stale("success"), done("success", "all_checks")])).toBe("green");
+  });
+
+  it("without the stamp the status counts: a conclusion alone settles nothing", () => {
+    // MUTATION: read `conclusion !== ""` alone as settled in checkOutcome — this fails.
+    expect(checkOutcome(stale("success", { settled_by_run: undefined }))).toBe("pending");
+    expect(
+      classifyCi([stale("success", { settled_by_run: undefined }), done("success", "all_checks")]),
+    ).toBe("pending");
+  });
+
+  it("a settled row with no conclusion stays pending", () => {
+    // MUTATION: drop the `conclusion !== ""` test from `settled` in checkOutcome — this fails.
+    expect(checkOutcome(stale(null))).toBe("pending");
+    expect(checkOutcome(stale(""))).toBe("pending");
+  });
+
+  it("a commit status is never settled by a run", () => {
+    // MUTATION: drop the `source === "check_run"` test from `settled` — this fails.
+    expect(
+      checkOutcome({
+        name: "deploy",
+        source: "status",
+        status: "pending",
+        conclusion: "success",
+        settled_by_run: 1,
+      }),
+    ).toBe("pending");
+  });
+});
+
+describe("the retry, over a check-run left in_progress", () => {
+  const greens = [done("success", "all_checks"), done("success", "sync")];
+  const stale: CheckSummary = { ...run("in_progress", "success", STALE_CHECK) };
+
+  it("re-queues the withheld approval once the row's run is seen completed", async () => {
+    tracked(7017, HEAD);
+    store.recordApprovalWithheld(7017, { head_sha: HEAD, ci_state: "pending", reason: "red-ci" });
+    const adapter = new CiFake();
+    adapter.checks = [{ ...stale, settled_by_run: ON_OPEN_RUN }, ...greens];
+    const outcome = await retryWithheldApproval(
+      { cfg, store, adapter },
+      { pr: 7017, head_sha: HEAD, conclusion: "success" },
+    );
+    expect(outcome).toMatchObject({ action: "requeued", ci: "green" });
+    expect(store.getPr(7017)?.state).toBe("queued");
+  });
+
+  it("unsettled, it holds and names the check", async () => {
+    tracked(7017, HEAD);
+    store.recordApprovalWithheld(7017, { head_sha: HEAD, ci_state: "pending", reason: "red-ci" });
+    const adapter = new CiFake();
+    adapter.checks = [stale, ...greens];
+    expect(
+      await retryWithheldApproval(
+        { cfg, store, adapter },
+        { pr: 7017, head_sha: HEAD, conclusion: "success" },
+      ),
+    ).toMatchObject({ action: "noop", reason: "ci-not-green", ci: "pending" });
+    const held = store.db
+      .prepare("SELECT payload FROM events WHERE kind = 'approval_retry_held'")
+      .all() as Array<{ payload: string }>;
+    expect(JSON.parse(held[0]!.payload)).toMatchObject({
+      ci_state: "pending",
+      blocking: [{ name: STALE_CHECK, outcome: "pending", conclusion: "success" }],
+    });
+    expect(store.approvalWithheld(7017)).toBeDefined();
   });
 });
 

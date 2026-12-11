@@ -311,6 +311,19 @@ Three copies of this rule exist (`latestRunPerName`, `scripts/guards.sh`
 differential over the real adapter and the real shell function so they cannot
 drift.
 
+**A status GitHub never completed** (`settledSuites`). GitHub can leave the
+check-run of a finished job reporting `in_progress` for good, with its
+conclusion set, beside a workflow run that reads `completed`. Nothing ever
+completes that row, so counted by its status it keeps the head `pending`
+forever. The adapter reads the head's workflow runs and stamps each check-run
+of a completed run with that run's id (`settled_by_run`); `checkOutcome` then
+reads a stamped row that carries a conclusion by the conclusion, whichever it
+is. A run that is queued or running settles nothing, a re-run included; so
+does a check-run no workflow run in the read carries, and a row with no
+conclusion stays pending. `scripts/pr-checks.sh` gets the same answer from the
+same function through `scripts/workflow-run-suites.mjs`, and marks the row
+`[stale status — …]`.
+
 **Withholding and retry.** When guard 4 fires, the review still posts — as a
 COMMENT with `withheldApprovalNote` appended, saying plainly that no blockers
 were found and that approval waits on green CI alone — and

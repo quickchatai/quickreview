@@ -13,6 +13,7 @@ import {
 } from "@quickchatai/pi-quickreview/src/githubcore.js";
 import { ThreadResolutionRefusal } from "./thread-resolution-refusal.js";
 import {
+  settledSuites,
   supersededSuites,
   workflowRunsFromRows,
   type CheckSummary,
@@ -1080,6 +1081,9 @@ export class GitHubAdapter {
     // The workflow runs are read BEFORE the check-runs: a run this read sees
     // completed already has every check-run it will ever have, so the read
     // below holds them, and a husk is never dropped for a result not seen.
+    // The same runs settle their own check-runs (`settledSuites`): a row
+    // GitHub left `in_progress` beside its completed run is read by its
+    // conclusion.
     const workflowRuns = await this.workflowRunsAt(ref);
     const runs = await this.completeCheckPages<any>(
       `/repos/${this.owner}/${this.repo}/commits/${enc}/check-runs`,
@@ -1088,9 +1092,11 @@ export class GitHubAdapter {
     const present = new Set<number>();
     for (const r of runs) if (typeof r.check_suite?.id === "number") present.add(r.check_suite.id);
     const superseded = supersededSuites(workflowRuns, present);
+    const settled = settledSuites(workflowRuns);
     for (const r of runs) {
       const suite: unknown = r.check_suite?.id;
       const by = typeof suite === "number" ? superseded.get(suite) : undefined;
+      const settledBy = typeof suite === "number" ? settled.get(suite) : undefined;
       out.push({
         name: r.name ?? "check",
         source: "check_run",
@@ -1098,6 +1104,7 @@ export class GitHubAdapter {
         conclusion: r.conclusion ?? null,
         started_at: r.started_at ?? null,
         ...(by !== undefined ? { superseded_by_run: by } : {}),
+        ...(settledBy !== undefined ? { settled_by_run: settledBy } : {}),
       });
     }
     const statuses = await this.completeCheckPages<any>(
@@ -1115,13 +1122,13 @@ export class GitHubAdapter {
   }
 
   /**
-   * The workflow runs at a head, for `supersededSuites` (cigate.ts states
-   * the rule). Read from
+   * The workflow runs at a head, for `supersededSuites` and `settledSuites`
+   * (cigate.ts states both rules). Read from
    * `GET /actions/runs?head_sha=`, the one source that ties a check suite to
    * its workflow. Any failure to read it — no Actions permission, Actions off,
    * a transient error, an inconsistent snapshot — answers no runs, so nothing
-   * is superseded: every check-run then counts, which can only read CI
-   * stricter, never greener.
+   * is superseded and nothing is settled: every check-run then counts by its
+   * own status, which can only read CI stricter, never greener.
    */
   private async workflowRunsAt(ref: string): Promise<WorkflowRunSummary[]> {
     if (!/^[0-9a-f]{40}$/i.test(ref)) return [];
