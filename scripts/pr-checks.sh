@@ -96,9 +96,11 @@ HEAD_SHA="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["hea
 # The WORKFLOW RUNS at the head, read BEFORE the check-runs (as src/github.ts
 # listChecks reads them): the one source that ties a check-run's suite to its
 # workflow, so the husks of a run that a newer run of the same workflow
-# superseded are not counted (packages/pi-plugin/src/cigate.ts supersededSuites
-# states the rule). Unreadable — no Actions permission, Actions off, any error
-# — means nothing is superseded: every check-run counts, stricter, never greener.
+# superseded are not counted, and a check-run GitHub left in_progress beside
+# its completed run is read by its conclusion (packages/pi-plugin/src/cigate.ts
+# supersededSuites and settledSuites state the rules). Unreadable — no Actions
+# permission, Actions off, any error — means nothing is superseded or settled:
+# every check-run counts by its own status, stricter, never greener.
 echo '{"workflow_runs": []}' >"$WORKFLOWS"
 WF_OK=1
 for ((page = 1; page <= 10; page++)); do
@@ -134,7 +136,7 @@ print(len(rows), int(done))' "$WORKFLOWS" "$OUT")" || { WF_OK=0; break; }
   [[ "${out#* }" == 1 ]] && break
   ((page < 10)) || WF_OK=0
 done
-# Unreadable or inconsistent: no runs, so nothing is superseded.
+# Unreadable or inconsistent: no runs, so nothing is superseded or settled.
 [[ "$WF_OK" == 1 ]] || echo '{"workflow_runs": []}' >"$WORKFLOWS"
 
 # Every page, as src/github.ts listChecks and guards.sh read them: a failing
@@ -180,25 +182,35 @@ print(len(rows))' "$STATUSES" "$OUT")" || die "statuses page $page unreadable"
 done
 ((n < 100)) || die "incomplete statuses: page limit reached"
 
-# Unreadable helper (no built core): nothing is superseded, every check-run counts.
-SUPERSEDED="$(node "$ROOT/scripts/superseded-suites.mjs" "$RUNS" "$WORKFLOWS" "$HEAD_SHA" 2>/dev/null)" \
-  || { SUPERSEDED="{}"; echo "pr-checks: superseded-run rule unavailable; every check-run counts" >&2; }
+# Unreadable helper (no built core): nothing is superseded or settled, every
+# check-run counts by its own status.
+SUITES="$(node "$ROOT/scripts/workflow-run-suites.mjs" "$RUNS" "$WORKFLOWS" "$HEAD_SHA" 2>/dev/null)" \
+  || { SUITES="{}"; echo "pr-checks: workflow-run rules unavailable; every check-run counts by its own status" >&2; }
 
-python3 - "$RUNS" "$FAILING" "$STATUSES" "$WORKFLOWS" "$HEAD_SHA" "$SUPERSEDED" <<'PY'
+python3 - "$RUNS" "$FAILING" "$STATUSES" "$WORKFLOWS" "$HEAD_SHA" "$SUITES" <<'PY'
 import json, re, sys
 runs = json.load(open(sys.argv[1])).get("check_runs", [])
 statuses = json.load(open(sys.argv[3])).get("statuses", [])
-# Superseded workflow runs: scripts/superseded-suites.mjs applies the one rule
-# (packages/pi-plugin/src/cigate.ts supersededSuites) and the bash side hands
-# its answer in as argv[6]; JSON keys are strings.
-superseded = {}
+# The workflow-run rules: scripts/workflow-run-suites.mjs applies the one
+# implementation of each (packages/pi-plugin/src/cigate.ts supersededSuites and
+# settledSuites) and the bash side hands its answer in as argv[6]; JSON keys
+# are strings.
+superseded, settled = {}, {}
 try:
-    superseded = {int(k): v for k, v in json.loads(sys.argv[6] or "{}").items()}
-except ValueError:
-    pass
+    suites = json.loads(sys.argv[6] or "{}")
+    superseded = {int(k): v for k, v in (suites.get("superseded") or {}).items()}
+    settled = {int(k): v for k, v in (suites.get("settled") or {}).items()}
+except (ValueError, AttributeError):
+    superseded, settled = {}, {}
 def husk(c):
     suite = (c.get("check_suite") or {}).get("id")
     return isinstance(suite, int) and suite in superseded
+# The completed workflow run a check-run belongs to, or None. No job of a
+# completed run is still running, so a row of one that carries a conclusion is
+# finished whatever its status says (cigate.ts checkOutcome).
+def settled_by(c):
+    suite = (c.get("check_suite") or {}).get("id")
+    return settled.get(suite) if isinstance(suite, int) else None
 # Latest-run-per-name (mirrors packages/pi-plugin/src/cigate.ts latestRunPerName, where the rule
 # is stated exactly): GitHub auto-cancels superseded runs, so only the most
 # recent run of each check name counts.
@@ -224,10 +236,14 @@ passed = failed = pending = 0
 # tests/pr-checks-why.test.ts holds the two together.
 UNFINISHED = {"queued", "in_progress", "waiting", "pending", "requested"}
 INERT = {"skipped", "neutral"}
+def stale_status(c):
+    status = (c.get("status") or "").lower()
+    conclusion = (c.get("conclusion") or "").lower()
+    return status in UNFINISHED and conclusion != "" and settled_by(c) is not None
 def outcome(c):
     status = (c.get("status") or "").lower()
     conclusion = (c.get("conclusion") or "").lower()
-    if status in UNFINISHED or (status != "completed" and conclusion == ""):
+    if not stale_status(c) and (status in UNFINISHED or (status != "completed" and conclusion == "")):
         return "pending"
     if conclusion == "success":
         return "success"
@@ -241,7 +257,10 @@ for c in runs:
     tag = (
         f"  [superseded run — run {superseded[c['check_suite']['id']]} replaced it; does not count]"
         if husk(c)
-        else "  [superseded — does not count]" if dropped else ""
+        else "  [superseded — does not count]" if dropped
+        else f"  [stale status — its workflow run {settled_by(c)} completed; the conclusion counts]"
+        if stale_status(c)
+        else ""
     )
     print(f"{c['name']}: {state}  {c.get('html_url') or '-'}{tag}")
     if dropped:

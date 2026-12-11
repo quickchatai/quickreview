@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **A check GitHub never marked finished no longer holds an approval back for
+  good.** GitHub can leave the check-run of a finished job reporting
+  `in_progress`, with its conclusion set, beside a workflow run that has
+  completed. The reviewer counted that check as still running: the approval
+  stayed withheld "pending green CI", every retry read pending again, and
+  asking for the review again got no answer. A check-run whose own workflow
+  run has completed is now read by its conclusion. This needs the workflow
+  runs to be readable (the App's Actions read permission); without them a
+  check counts by its status, as before. `scripts/pr-checks.sh` marks such a
+  row `[stale status — …]`.
+
 ### pi 1.7.0
 
 `qcr` and the release image carry pi 1.7.0, from 1.5.2. The pi plugin still
