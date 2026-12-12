@@ -37,7 +37,7 @@ node_major: "26"
 # plain literal because scripts/deploy.sh and the fences read it textually, and
 # tests/fences.test.ts (publicPins) fails the build if any spelling drifts.
 pi_npm_package: "@earendil-works/pi-coding-agent"
-pi_version: "1.7.0"
+pi_version: "1.10.0"
 
 # No subagent-extension pin: lenses run through our own lens tool
 # (packages/pi-plugin/src/engine/lens/), so there is nothing to pin. Never add a third-party

@@ -31,7 +31,7 @@
 // lens on any other API gets its own request untouched and reads the pack file
 // its task names.
 //
-// VERIFY-ON-PIN (pi 1.3.0, re-read at 1.4.0 and 1.7.0): `before_provider_request` may return a replacement
+// VERIFY-ON-PIN (pi 1.3.0, re-read at 1.4.0, 1.7.0 and 1.10.0): `before_provider_request` may return a replacement
 // payload; the codex payload carries `input` (an array of
 // `{ role, content: [{ type: "input_text", text }] }`) and `prompt_cache_key`.
 // At 1.4.0 the tools are declared in the input, by `{ type: "additional_tools" }`
@@ -71,7 +71,7 @@ const ADDENDUM_CLOSE = "</addendum>";
 export const PACK_CLOSING =
   "The context pack ends here. If no instructions and no task follow this message, reply with the single word OK and nothing else.";
 
-// VERIFY-ON-PIN (pi 1.4.0, re-read at 1.7.0): pi-ai's own name (`KnownApi`, a
+// VERIFY-ON-PIN (pi 1.4.0, re-read at 1.7.0 and 1.10.0): pi-ai's own name (`KnownApi`, a
 // model's `api`) for the one API the rewrite was measured on. The annotation
 // holds the name to that union, so a pi that renames or drops it stops the
 // build. pi's other Responses APIs (`openai-responses`,
