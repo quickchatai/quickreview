@@ -2,7 +2,7 @@
 
 bench/aacr/verify_claims.py asks this module for the value behind a claim of
 bench/aacr/claims.json whose check is `aacr`, `key`, `martian`, `qodo`, `elo`,
-`judges`, `second_judge`, `state_machines` or `gpt62_sol`. No model call; the tables are read with
+`judges`, `second_judge`, `state_machines`, `gpt62_sol` or `gpt63_astra`. No model call; the tables are read with
 recompute/tables.py (parquet, or .jsonl fixtures). Every value is a plain number in the unit the papers print:
 percentages are already x100, money in dollars, time in minutes.
 
@@ -62,6 +62,9 @@ state_machines  NAME
          a number of the state-machine study, from the dataset's state_machines/ (state_machines.numbers)
 gpt62_sol  NAME
          a number of the GPT-6.2 Sol comparison, from the dataset's gpt62_sol/ and its final1 rows (gpt62_sol.numbers)
+gpt63_astra  NAME
+         a number of the GPT-6.3 Astra run, from the dataset's gpt63_astra/, gpt62_sol/ and its final1 rows
+         (gpt63_astra.numbers)
 martian  WORK[+WORK...]|TOOL[@JUDGE][~HALF]:METRIC  (JUDGE default gpt-6.1-sol; a published judge is
          "published: <model>", and WORK "-" names Martian's own published scores over all 50 PRs). METRIC: {core,strict,all}_{tp,fp,fn,precision,recall,f1,f2},
          the stored scores of one dir; with HALF (a set file, martian-tune20 or martian-test30) recounted on that
@@ -1027,6 +1030,33 @@ class Gpt62Sol(Provider):
         return self._numbers[key]
 
 
+class Gpt63Astra(Provider):
+    """The GPT-6.3 Astra run's numbers, by name (gpt63_astra.numbers: the folder's tables, with s62's rows from
+    gpt62_sol/ and final1's and Qodo's issues from the dataset's tables). A folder the release does not hold is
+    a missing source (the check needs `gpt63_astra` and `gpt62_sol`), and a name numbers() does not give is a
+    fault, never a number."""
+
+    def __init__(self, tables: Tables):
+        super().__init__(tables)
+        self._numbers: Optional[Dict[str, Optional[float]]] = None
+
+    def compute(self, key: str) -> Optional[float]:
+        import gpt62_sol as GS
+        import gpt63_astra as GA
+        if self._numbers is None:
+            for m in (GA, GS):
+                if not os.path.isdir(m.folder_of(self.t.data)):
+                    raise KeyError_(f"no {m.FOLDER}/ beside the tables")
+            try:
+                self._numbers = GA.numbers(self.t.data)
+            except SystemExit as e:  # a table missing: a fault, never a number
+                raise KeyError_(f"{GA.FOLDER}: {e}") from None
+        if key not in self._numbers:
+            raise KeyError_(f"unknown gpt63_astra number {key!r}")
+        return self._numbers[key]
+
+
 SJ_DIR = "second_judges"
 PROVIDERS = {"aacr": Aacr, "key": Key, "martian": Martian, "qodo": Qodo, "elo": Elo, "judges": Judges,
-             "second_judge": SecondJudge, "state_machines": StateMachines, "gpt62_sol": Gpt62Sol}
+             "second_judge": SecondJudge, "state_machines": StateMachines, "gpt62_sol": Gpt62Sol,
+             "gpt63_astra": Gpt63Astra}

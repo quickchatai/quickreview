@@ -215,3 +215,23 @@ and `metrics`, Qodo's with `claim_metrics.Qodo`, for both setups). `claim_metric
 numbers by name (`key.s62.all`, `elo.combined.overall`, `elo.gpt.position.b_pct`,
 `martian.s62.core.recall`, `qodo.final1.n5.recall_rule`, ...). `gpt62_sol.py build` wrote the folder from the runs and the Elo plan
 directories (`collect()` gives its tables without writing them).
+
+## The GPT-6.3 Astra run
+
+    gpt63_astra.py --data <hf-dataset>   # the release's checks of its gpt63_astra/ folder
+
+The dataset's `gpt63_astra/` folder holds one run of QuickReview on GPT-6.3
+Astra (`a63`, pi 1.10.0) on 50 of the 100 pull requests of Qodo's
+PR-Review-Bench (every second one of `qodo-pr100`): its reviews and the judge's
+verdicts in the columns of the tables' `qodo_reviews` and `qodo_verdicts`, its
+setup and one row per review. `gpt63_astra.py` runs validation.json's checks of
+it: every file against the committed `bench/aacr/hf/gpt63-astra.sha256`, the
+tables' columns, the rows against each other and the tables' Qodo issues, the
+folder README against the one its tables give (`readme()`), and every number
+the README prints (`RESULT`) recomputed (`numbers()`, with `claim_metrics.Qodo`
+on the run's pull requests alone, for `a63` and for the two earlier setups
+whose rows the dataset already holds: `s62` in `gpt62_sol/` and `final1`, tool
+`quickreview-frozen`). `claim_metrics.py`'s `gpt63_astra` keys are those numbers
+by name (`a63.n5.f1`, `s62.n5.recall_rule`, `a63.usd_per_pr`, ...).
+`gpt63_astra.py build` wrote the folder from the run and its scoring directory
+(`collect()` gives its tables without writing them).
