@@ -46,9 +46,11 @@ Beside them, {{SECOND_JUDGE_MD}} holds a second judge's verdicts on the
 reviewers of the repository README's full tables, on all three benchmarks,
 next to the published judge's ("Second judge"), {{STATE_MACHINES_MD}}
 holds a study of QuickReview's state-machine review with every label it made
-("State-machine study"), and {{GPT62_SOL_MD}} holds QuickReview on GPT-6.2 Sol
+("State-machine study"), {{GPT62_SOL_MD}} holds QuickReview on GPT-6.2 Sol
 beside its October build, on the answer key, judged side by side, and on Martian
-and Qodo ("GPT-6.2 Sol comparison").
+and Qodo ("GPT-6.2 Sol comparison"), and {{GPT63_ASTRA_MD}} holds a first run
+of QuickReview on GPT-6.3 Astra, on half of Qodo's benchmark ("GPT-6.3 Astra
+on Qodo").
 
 DOI: {{DOI_MD}}. The code, the benchmark definition and both papers are in the
 QuickReview repository, https://github.com/quickchatai/quickreview, under
@@ -150,6 +152,7 @@ The scripts are in the QuickReview repository under `bench/aacr/`.
 | The second judge beside the published judges (this card's "Second judge"; benchmark paper `tab:dsjudge` and its judge-reliability section; QuickReview paper's limits) | `second-judge` | none: the folder `second_judges/deepseek-v4.1-flash-1017/`, beside the published judge's rows in `defect_verdicts`, `comment_verdicts`, `martian_verdicts`, `martian_reviews`, `qodo_verdicts` | none | `recompute/score_verdicts.py`, `recompute/martian_scores.py`, `recompute/qodo_scores.py` (the folder README's commands); `recompute/second_judges.py`; `validation.json` |
 | The state-machine study (this card's "State-machine study"; the QuickReview write-up on implicit state machines) | `state-machines` | none: the folder `state_machines/`, beside the answer key's `defects` | none | `recompute/state_machines.py`; `validation.json` |
 | The GPT-6.2 Sol comparison (this card's "GPT-6.2 Sol comparison"; the QuickReview write-up on GPT-6.2 Sol) | `gpt62-sol` | none: the folder `gpt62_sol/`, beside `quickreview-frozen`'s rows in `reviews`, `defect_verdicts` and `comment_verdicts` and the answer key's `defects`, and its Martian and Qodo rows (`final1-martian50`, `final1-qodo-pr100`) with `martian_goldens` and `qodo_issues` | none | `recompute/gpt62_sol.py`; `validation.json` |
+| The GPT-6.3 Astra run (this card's "GPT-6.3 Astra on Qodo") | `gpt63-astra` | none: the folders `gpt63_astra/` and `gpt62_sol/` (its Qodo rows of `s62`), beside `quickreview-frozen`'s Qodo rows (`final1-qodo-pr100`) with `qodo_issues` and `qodo_prs` | none | `recompute/gpt63_astra.py`; `validation.json` |
 
 `tab:copilot2025`'s rows are these arms, on the 19 PRs that have a
 `copilot-2025-upstream` review (`final/copilot19.txt`):
@@ -724,6 +727,44 @@ Elo ratings from the judgments and checks that the README is the one they
 give, and `validation.json` holds the same checks of the folder (see "How to
 verify").
 
+## GPT-6.3 Astra on Qodo
+
+{{GPT63_ASTRA_MD}} holds one run of QuickReview with GPT-6.3 Astra as the
+reviewer on every tier (`a63`), on 50 of the 100 pull requests of Qodo's
+PR-Review-Bench: every second pull request of the set, which covers 292 of
+its issues. The judge is the one of this dataset's other Qodo rows, GPT-6.1
+Sol at reasoning effort low. The folder holds the run's reviews and the
+judge's verdicts in the columns of `qodo_reviews` and `qodo_verdicts`, its
+setup and one row per review. Its README recounts two earlier setups on the
+same pull requests from rows this dataset already holds: `s62` (in
+`gpt62_sol/`) and `final1` (tool `quickreview-frozen`). No config reads it.
+It is a first look at the model, not a full benchmark run.
+
+**What it found.** Under Qodo's primary location rule `a63` found 103 of the
+292 issues with 312 judged comments: precision 33.0%, recall 35.3%, F1 34.1%.
+On the same pull requests `s62` found 103 with 387 comments (precision 26.6%,
+recall 35.3%, F1 30.3%) and `final1` found 134 with 383 (precision 35.0%,
+recall 45.9%, F1 39.7%). On functional issues the three are close, at 57.3%,
+56.0% and 56.7% recall. On rule violations `a63` and `s62`, both with the
+quiet default, found 12.0% and 13.4% against 34.5% for `final1`. A review of
+`a63` took a median 6.8 minutes against 13.4 and 17.5, and cost $8.19 a pull
+request at list prices against $3.68 and $2.62.
+
+**Limits.** This is half of the benchmark, one run of each setup and one
+judge pass, so a difference of a few points is within what a second run could
+move. The setups differ in more than the model: the QuickReview build, the pi
+release, the time a lens pass may take, and against `final1` the quiet default
+and the runtime as well. `a63` ran on a ChatGPT login, so its cost is pi's
+list-price estimate of the tokens, not a bill, and from a build that is not a
+release (the folder's `arms` names the commit).
+
+{{GPT63_ASTRA_FILES}}
+
+`bench/aacr/recompute/gpt63_astra.py --data <this dataset>` recomputes every
+number of the folder's README from its tables, `gpt62_sol/`'s and the
+dataset's and checks that the README is the one they give, and
+`validation.json` holds the same checks of the folder (see "How to verify").
+
 ## What is not here, and why
 
 - **QuickReview reviewing the authors' own repositories.** A self-review run
@@ -941,7 +982,7 @@ without an input above, it fails on the claims that need it.
 On this release: {{VERIFY_RESULT}}
 
 Its release checks are the checks of `validation.json` (below) that need only
-the tables and the `second_judges/`, `state_machines/` and `gpt62_sol/` folders, re-run on your download, and the
+the tables and the `second_judges/`, `state_machines/`, `gpt62_sol/` and `gpt63_astra/` folders, re-run on your download, and the
 slim bundle's own (every file's hash, no transcript text, every Martian and
 Qodo scoring dir re-scored, the Elo refit). `validation.json` also holds the checks the export ran against its
 own inputs (the source run directories, the commit remap, the archive's index,
@@ -962,7 +1003,7 @@ a missing input fails.
 defects, 3,093 exclusions, 185 PRs per full arm, 1,418 references, 173
 Martian goldens, 580 Qodo issues), the papers' headline numbers (every arm's
 defects found by severity, comments correct, cost and time; the second judge;
-the state-machine study; the GPT-6.2 Sol comparison; judge agreement; the AACR metric; Martian and Qodo scores), the open-model
+the state-machine study; the GPT-6.2 Sol comparison; the GPT-6.3 Astra run; judge agreement; the AACR metric; Martian and Qodo scores), the open-model
 rows, the Elo ratings (refit from `elo_judgments` and compared with the
 run's own `ratings.json`), the judge coverage above, and that every shipped
 run family has rows in the tables it should. This release passes {{CHECKS}}

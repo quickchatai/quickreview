@@ -1352,6 +1352,29 @@
     "arms"
    ],
    "doc": "the GPT-6.2 Sol comparison's numbers, by name, from the dataset's gpt62_sol/ folder and final1's rows (arm quickreview-frozen) and the answer key in its tables (claim_metrics.Gpt62Sol over gpt62_sol.numbers)"
+  },
+  "gpt63_astra": {
+   "kind": "tables",
+   "provider": "gpt63_astra",
+   "needs": "hf+gpt63_astra+gpt62_sol",
+   "scripts": [
+    "bench/aacr/recompute/claim_metrics.py",
+    "bench/aacr/recompute/gpt63_astra.py",
+    "bench/aacr/recompute/gpt62_sol.py"
+   ],
+   "data": [
+    "gpt63_astra:arms",
+    "gpt63_astra:cases",
+    "gpt63_astra:qodo_reviews",
+    "gpt63_astra:qodo_verdicts",
+    "gpt62_sol:qodo_reviews",
+    "gpt62_sol:qodo_verdicts",
+    "qodo_reviews",
+    "qodo_verdicts",
+    "qodo_issues",
+    "qodo_prs"
+   ],
+   "doc": "the GPT-6.3 Astra run's numbers, by name, from the dataset's gpt63_astra/ folder, s62's Qodo rows in gpt62_sol/ and final1's (tool quickreview-frozen) with Qodo's issues in its tables (claim_metrics.Gpt63Astra over gpt63_astra.numbers)"
   }
  },
  "groups": {
@@ -1771,6 +1794,11 @@
   },
   "gpt62-sol": {
    "what": "the GPT-6.2 Sol comparison in the dataset's gpt62_sol/ folder: QuickReview 1.6.0 on GPT-6.2 Sol (s62) beside the October build (final1) on all 185 AACR-Bench pull requests, on the answer key and in pairwise Elo by two judges, as the card states it",
+   "families": [],
+   "archive": []
+  },
+  "gpt63-astra": {
+   "what": "the GPT-6.3 Astra run in the dataset's gpt63_astra/ folder: QuickReview on GPT-6.3 Astra (a63) on 50 of the 100 pull requests of Qodo's PR-Review-Bench, beside s62 and final1 on the same pull requests, as the card states it",
    "families": [],
    "archive": []
   }
@@ -58665,6 +58693,254 @@
    "value": "4",
    "group": "gpt62-sol",
    "q": "gpt62_sol:martian.rejudged.max_core_move"
+  },
+  {
+   "id": "card.gpt63-astra.1",
+   "file": "bench/aacr/hf/card.md",
+   "anchor": "reviewer on every tier (`a63`), on 50 of the 100 pull requests of Qodo's",
+   "value": "50",
+   "group": "gpt63-astra",
+   "q": "gpt63_astra:prs"
+  },
+  {
+   "id": "card.gpt63-astra.2",
+   "file": "bench/aacr/hf/card.md",
+   "anchor": "reviewer on every tier (`a63`), on 50 of the 100 pull requests of Qodo's",
+   "value": "100",
+   "group": "gpt63-astra",
+   "q": "gpt63_astra:set_prs"
+  },
+  {
+   "id": "card.gpt63-astra.3",
+   "file": "bench/aacr/hf/card.md",
+   "anchor": "PR-Review-Bench: every second pull request of the set, which covers 292 of",
+   "value": "292",
+   "group": "gpt63-astra",
+   "q": "gpt63_astra:issues"
+  },
+  {
+   "id": "card.gpt63-astra.4",
+   "file": "bench/aacr/hf/card.md",
+   "anchor": "**What it found.** Under Qodo's primary location rule `a63` found 103 of the",
+   "value": "103",
+   "group": "gpt63-astra",
+   "q": "gpt63_astra:a63.n5.hits"
+  },
+  {
+   "id": "card.gpt63-astra.5",
+   "file": "bench/aacr/hf/card.md",
+   "anchor": "292 issues with 312 judged comments: precision 33.0%, recall 35.3%, F1 34.1%.",
+   "value": "292",
+   "group": "gpt63-astra",
+   "q": "gpt63_astra:issues"
+  },
+  {
+   "id": "card.gpt63-astra.6",
+   "file": "bench/aacr/hf/card.md",
+   "anchor": "292 issues with 312 judged comments: precision 33.0%, recall 35.3%, F1 34.1%.",
+   "value": "312",
+   "group": "gpt63-astra",
+   "q": "gpt63_astra:a63.n5.comments"
+  },
+  {
+   "id": "card.gpt63-astra.7",
+   "file": "bench/aacr/hf/card.md",
+   "anchor": "292 issues with 312 judged comments: precision 33.0%, recall 35.3%, F1 34.1%.",
+   "value": "33.0%",
+   "group": "gpt63-astra",
+   "q": "gpt63_astra:a63.n5.precision"
+  },
+  {
+   "id": "card.gpt63-astra.8",
+   "file": "bench/aacr/hf/card.md",
+   "anchor": "292 issues with 312 judged comments: precision 33.0%, recall 35.3%, F1 34.1%.",
+   "value": "35.3%",
+   "group": "gpt63-astra",
+   "q": "gpt63_astra:a63.n5.recall"
+  },
+  {
+   "id": "card.gpt63-astra.9",
+   "file": "bench/aacr/hf/card.md",
+   "anchor": "292 issues with 312 judged comments: precision 33.0%, recall 35.3%, F1 34.1%.",
+   "value": "34.1%",
+   "group": "gpt63-astra",
+   "q": "gpt63_astra:a63.n5.f1"
+  },
+  {
+   "id": "card.gpt63-astra.10",
+   "file": "bench/aacr/hf/card.md",
+   "anchor": "On the same pull requests `s62` found 103 with 387 comments (precision 26.6%,",
+   "value": "103",
+   "group": "gpt63-astra",
+   "q": "gpt63_astra:s62.n5.hits"
+  },
+  {
+   "id": "card.gpt63-astra.11",
+   "file": "bench/aacr/hf/card.md",
+   "anchor": "On the same pull requests `s62` found 103 with 387 comments (precision 26.6%,",
+   "value": "387",
+   "group": "gpt63-astra",
+   "q": "gpt63_astra:s62.n5.comments"
+  },
+  {
+   "id": "card.gpt63-astra.12",
+   "file": "bench/aacr/hf/card.md",
+   "anchor": "On the same pull requests `s62` found 103 with 387 comments (precision 26.6%,",
+   "value": "26.6%",
+   "group": "gpt63-astra",
+   "q": "gpt63_astra:s62.n5.precision"
+  },
+  {
+   "id": "card.gpt63-astra.13",
+   "file": "bench/aacr/hf/card.md",
+   "anchor": "recall 35.3%, F1 30.3%) and `final1` found 134 with 383 (precision 35.0%,",
+   "value": "35.3%",
+   "group": "gpt63-astra",
+   "q": "gpt63_astra:s62.n5.recall"
+  },
+  {
+   "id": "card.gpt63-astra.14",
+   "file": "bench/aacr/hf/card.md",
+   "anchor": "recall 35.3%, F1 30.3%) and `final1` found 134 with 383 (precision 35.0%,",
+   "value": "30.3%",
+   "group": "gpt63-astra",
+   "q": "gpt63_astra:s62.n5.f1"
+  },
+  {
+   "id": "card.gpt63-astra.15",
+   "file": "bench/aacr/hf/card.md",
+   "anchor": "recall 35.3%, F1 30.3%) and `final1` found 134 with 383 (precision 35.0%,",
+   "value": "134",
+   "group": "gpt63-astra",
+   "q": "gpt63_astra:final1.n5.hits"
+  },
+  {
+   "id": "card.gpt63-astra.16",
+   "file": "bench/aacr/hf/card.md",
+   "anchor": "recall 35.3%, F1 30.3%) and `final1` found 134 with 383 (precision 35.0%,",
+   "value": "383",
+   "group": "gpt63-astra",
+   "q": "gpt63_astra:final1.n5.comments"
+  },
+  {
+   "id": "card.gpt63-astra.17",
+   "file": "bench/aacr/hf/card.md",
+   "anchor": "recall 35.3%, F1 30.3%) and `final1` found 134 with 383 (precision 35.0%,",
+   "value": "35.0%",
+   "group": "gpt63-astra",
+   "q": "gpt63_astra:final1.n5.precision"
+  },
+  {
+   "id": "card.gpt63-astra.18",
+   "file": "bench/aacr/hf/card.md",
+   "anchor": "recall 45.9%, F1 39.7%). On functional issues the three are close, at 57.3%,",
+   "value": "45.9%",
+   "group": "gpt63-astra",
+   "q": "gpt63_astra:final1.n5.recall"
+  },
+  {
+   "id": "card.gpt63-astra.19",
+   "file": "bench/aacr/hf/card.md",
+   "anchor": "recall 45.9%, F1 39.7%). On functional issues the three are close, at 57.3%,",
+   "value": "39.7%",
+   "group": "gpt63-astra",
+   "q": "gpt63_astra:final1.n5.f1"
+  },
+  {
+   "id": "card.gpt63-astra.20",
+   "file": "bench/aacr/hf/card.md",
+   "anchor": "recall 45.9%, F1 39.7%). On functional issues the three are close, at 57.3%,",
+   "value": "57.3%",
+   "group": "gpt63-astra",
+   "q": "gpt63_astra:a63.n5.recall_functional"
+  },
+  {
+   "id": "card.gpt63-astra.21",
+   "file": "bench/aacr/hf/card.md",
+   "anchor": "56.0% and 56.7% recall. On rule violations `a63` and `s62`, both with the",
+   "value": "56.0%",
+   "group": "gpt63-astra",
+   "q": "gpt63_astra:s62.n5.recall_functional"
+  },
+  {
+   "id": "card.gpt63-astra.22",
+   "file": "bench/aacr/hf/card.md",
+   "anchor": "56.0% and 56.7% recall. On rule violations `a63` and `s62`, both with the",
+   "value": "56.7%",
+   "group": "gpt63-astra",
+   "q": "gpt63_astra:final1.n5.recall_functional"
+  },
+  {
+   "id": "card.gpt63-astra.23",
+   "file": "bench/aacr/hf/card.md",
+   "anchor": "quiet default, found 12.0% and 13.4% against 34.5% for `final1`. A review of",
+   "value": "12.0%",
+   "group": "gpt63-astra",
+   "q": "gpt63_astra:a63.n5.recall_rule"
+  },
+  {
+   "id": "card.gpt63-astra.24",
+   "file": "bench/aacr/hf/card.md",
+   "anchor": "quiet default, found 12.0% and 13.4% against 34.5% for `final1`. A review of",
+   "value": "13.4%",
+   "group": "gpt63-astra",
+   "q": "gpt63_astra:s62.n5.recall_rule"
+  },
+  {
+   "id": "card.gpt63-astra.25",
+   "file": "bench/aacr/hf/card.md",
+   "anchor": "quiet default, found 12.0% and 13.4% against 34.5% for `final1`. A review of",
+   "value": "34.5%",
+   "group": "gpt63-astra",
+   "q": "gpt63_astra:final1.n5.recall_rule"
+  },
+  {
+   "id": "card.gpt63-astra.26",
+   "file": "bench/aacr/hf/card.md",
+   "anchor": "`a63` took a median 6.8 minutes against 13.4 and 17.5, and cost $8.19 a pull",
+   "value": "6.8",
+   "group": "gpt63-astra",
+   "q": "gpt63_astra:a63.minutes_median"
+  },
+  {
+   "id": "card.gpt63-astra.27",
+   "file": "bench/aacr/hf/card.md",
+   "anchor": "`a63` took a median 6.8 minutes against 13.4 and 17.5, and cost $8.19 a pull",
+   "value": "13.4",
+   "group": "gpt63-astra",
+   "q": "gpt63_astra:s62.minutes_median"
+  },
+  {
+   "id": "card.gpt63-astra.28",
+   "file": "bench/aacr/hf/card.md",
+   "anchor": "`a63` took a median 6.8 minutes against 13.4 and 17.5, and cost $8.19 a pull",
+   "value": "17.5",
+   "group": "gpt63-astra",
+   "q": "gpt63_astra:final1.minutes_median"
+  },
+  {
+   "id": "card.gpt63-astra.29",
+   "file": "bench/aacr/hf/card.md",
+   "anchor": "`a63` took a median 6.8 minutes against 13.4 and 17.5, and cost $8.19 a pull",
+   "value": "8.19",
+   "group": "gpt63-astra",
+   "q": "gpt63_astra:a63.usd_per_pr"
+  },
+  {
+   "id": "card.gpt63-astra.30",
+   "file": "bench/aacr/hf/card.md",
+   "anchor": "request at list prices against $3.68 and $2.62.",
+   "value": "3.68",
+   "group": "gpt63-astra",
+   "q": "gpt63_astra:s62.usd_per_pr"
+  },
+  {
+   "id": "card.gpt63-astra.31",
+   "file": "bench/aacr/hf/card.md",
+   "anchor": "request at list prices against $3.68 and $2.62.",
+   "value": "2.62",
+   "group": "gpt63-astra",
+   "q": "gpt63_astra:final1.usd_per_pr"
   }
  ],
  "not_claims": [

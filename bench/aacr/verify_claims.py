@@ -19,6 +19,8 @@ source or missing script.
         its claims (`state_machines`) and its release checks need it.
   gpt62_sol  the GPT-6.2 Sol comparison's folder beside the tables (<dataset root>/gpt62_sol/): its claims
         (`gpt62_sol`) and its release checks need it.
+  gpt63_astra  the GPT-6.3 Astra run's folder beside the tables (<dataset root>/gpt63_astra/): its claims
+        (`gpt63_astra`) and its release checks need it.
 Each claim names its check and key (`q`), and may name other sources for the same number
 (`alt`). Every source the given data holds is computed and compared with the printed
 value; a claim passes when every computed source prints as the published value and at
@@ -75,7 +77,7 @@ MANIFEST = HERE / "claims.json"
 def discover(dirs: List[str]) -> Dict[str, Optional[str]]:
     found: Dict[str, Optional[str]] = {"hf": None, "slim": None, "archive": None, "repo": str(REPO),
                                        "second_judges": None, "state_machines": None,
-                                       "gpt62_sol": None}
+                                       "gpt62_sol": None, "gpt63_astra": None}
     for d in dirs:
         p = Path(d).resolve()
         for cand in (p, p / "archive"):
@@ -103,6 +105,9 @@ def discover(dirs: List[str]) -> Dict[str, Optional[str]]:
         import gpt62_sol as GS
         gs = GS.folder_of(found["hf"])
         found["gpt62_sol"] = gs if os.path.isdir(gs) else None
+        import gpt63_astra as GA
+        ga = GA.folder_of(found["hf"])
+        found["gpt63_astra"] = ga if os.path.isdir(ga) else None
     return found
 
 
@@ -224,7 +229,7 @@ class Sources:
 
     def needs(self, check: str) -> str:
         """What the check reads: one part of the release (`hf`, `slim`, `archive`, `repo`, `second_judges`,
-        `state_machines`, `gpt62_sol`), or
+        `state_machines`, `gpt62_sol`, `gpt63_astra`), or
         several joined with `+` (`hf+archive`), every one of which must be under --data; `martian` is the
         third-party Martian checkout --martian names (never in the release)."""
         spec = self.m["checks"].get(check)
@@ -501,6 +506,12 @@ def consistency(a, found, src: "Sources") -> List[dict]:
             for c in GS.checks(found["hf"]):
                 out.append({"source": "hf_export.validate", "check": c["check"], "ok": bool(c["ok"]),
                             "got": c["got"], "want": c["want"], "needs": ["gpt62_sol"]})
+        if found.get("gpt63_astra"):
+            # validation.json's checks of the GPT-6.3 Astra run's folder, on the download
+            import gpt63_astra as GA
+            for c in GA.checks(found["hf"]):
+                out.append({"source": "hf_export.validate", "check": c["check"], "ok": bool(c["ok"]),
+                            "got": c["got"], "want": c["want"], "needs": ["gpt63_astra"]})
     if found.get("slim") and "slim" in src._json:
         summ = json.loads((src.work / "slim-verify" / "out" / "summary.json").read_text())
         out.append({"source": "verify_slim", "check": "every bundle file matches FILES.sha256", "ok": summ["hash_mismatches"] == 0,
@@ -628,10 +639,12 @@ def main() -> int:
             if not (repo / s).exists():
                 lint["errors"].append(f"check {ch}: script {s} is missing")
         bad = [p for p in spec["needs"].split("+")
-               if p not in ("hf", "slim", "archive", "repo", "second_judges", "state_machines", "gpt62_sol", "martian")]
+               if p not in ("hf", "slim", "archive", "repo", "second_judges", "state_machines", "gpt62_sol", "gpt63_astra",
+                            "martian")]
         if bad:
             lint["errors"].append(f"check {ch}: needs {bad} is not a part of the release (hf, slim, archive, repo, "
-                                  f"second_judges, state_machines, gpt62_sol) or the third-party Martian checkout (martian)")
+                                  f"second_judges, state_machines, gpt62_sol, gpt63_astra) or the third-party Martian checkout "
+                                  f"(martian)")
     for e in lint["errors"]:
         print("MANIFEST:", e, file=sys.stderr)
     for f, s in sorted(lint["files"].items()):
@@ -645,7 +658,7 @@ def main() -> int:
     found["martian"] = str(Path(a.martian).resolve()) if a.martian else None  # third-party, never in the release
     print(f"data: hf={found['hf']} slim={found['slim']} archive={found['archive']} "
           f"second_judges={found['second_judges']} state_machines={found['state_machines']} "
-          f"gpt62_sol={found['gpt62_sol']} martian={found['martian']}")
+          f"gpt62_sol={found['gpt62_sol']} gpt63_astra={found['gpt63_astra']} martian={found['martian']}")
     if not any(found[k] for k in ("hf", "slim", "archive")):
         print("no release data found under --data", file=sys.stderr)
         return 2

@@ -113,6 +113,7 @@ export const PROCESS_SUITES: readonly string[] = [
   "tests/hf-card.test.ts",
   "tests/hf-export.test.ts",
   "tests/hf-gpt62-sol.test.ts",
+  "tests/hf-gpt63-astra.test.ts",
   "tests/hf-second-judge.test.ts",
   "tests/hf-state-machines.test.ts",
   "tests/host-isolation.test.ts",

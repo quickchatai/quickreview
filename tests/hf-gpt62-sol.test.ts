@@ -1840,13 +1840,11 @@ print(json.dumps([v(G.file_rows(sys.argv[1])), v([])]))`,
       join(AACR, "hf", "card.md"),
     ) as [string, string];
     const link = "[`gpt62_sol/`](https://huggingface.co/datasets/acme/bench/tree/main/gpt62_sol)";
-    expect(card[0]).toContain(
-      `("State-machine study"), and ${link} holds QuickReview on GPT-6.2 Sol`,
-    );
+    expect(card[0]).toContain(`("State-machine study"), ${link} holds QuickReview on GPT-6.2 Sol`);
     expect(card[0]).toContain(`## GPT-6.2 Sol comparison\n\n${link} holds a comparison`);
     expect(card[0]).toContain("| File | Rows |\n|---|---:|\n| `gpt62_sol/arms.jsonl` | 2 |");
     expect(card[0]).toContain("| `gpt62_sol/elo_judgments.jsonl` | 30 |");
-    expect(card[1]).toContain("and `<gpt62_sol/ not in this build>` holds QuickReview");
+    expect(card[1]).toContain("), `<gpt62_sol/ not in this build>` holds QuickReview");
     expect(card[1]).not.toContain("tree/main/gpt62_sol");
   });
 

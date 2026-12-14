@@ -56,6 +56,14 @@ What it writes (no model call, nothing uploaded; the run dirs are only read):
                          checks it (the manifest, its columns, its rows against the
                          dataset's final1 rows and answer key, its README, the Elo
                          refit, every number of the write-up) and fails without it.
+  gpt63_astra/           with --gpt63-astra: one run of QuickReview on GPT-6.3 Astra on
+                         50 of Qodo's 100 pull requests (its reviews and the judge's
+                         verdicts in the Qodo configs' columns; written by
+                         recompute/gpt63_astra.py build), copied as is after every file
+                         is checked against bench/aacr/hf/gpt63-astra.sha256 (refused
+                         otherwise); no config reads it. validation.json checks it (the
+                         manifest, its columns, its rows, its README, every number the
+                         README prints) and fails without it.
 
 With --archive (the run archive folder, after `export_runs.py readme` wrote it) it
 also writes the runs table's derived fields (each Martian scoring dir's judge
@@ -105,6 +113,7 @@ sys.path.insert(0, os.path.join(HERE, "recompute"))
 import second_judges as SJ  # noqa: E402
 import state_machines as SM  # noqa: E402
 import gpt62_sol as GS  # noqa: E402
+import gpt63_astra as GA  # noqa: E402
 
 SETS = ("smoke10", "dev10", "holdout10", "fresh10", "rest145")
 AACR_V1_SHA256 = "d8683cb240249bc4e0aff6428802bdffa7b7573ace600552cab1cd0cb7e905c9"
@@ -660,9 +669,10 @@ def cited(check: str, key: str, arm_ids: set, units: set, martian_dirs: set) -> 
     elif check == "qodo":
         if head != "issues":
             runs |= _dirs_of(head.partition("|")[0], ".qodo", units)
-    elif check in ("second_judge", "state_machines", "gpt62_sol"):
+    elif check in ("second_judge", "state_machines", "gpt62_sol", "gpt63_astra"):
         # a second judge's numbers are read from second_judges/, the state-machine study's from
-        # state_machines/ and the GPT-6.2 Sol comparison's from gpt62_sol/, which neither `arms` nor the run
+        # state_machines/, the GPT-6.2 Sol comparison's from gpt62_sol/ and the GPT-6.3 Astra run's from
+        # gpt63_astra/, which neither `arms` nor the run
         # index describes: they link no arm and no unit, so the tables keep their rows
         pass
     elif check == "key":  # claim_metrics.Key: only its `arm=` selector reads an arm's reviews
@@ -1396,7 +1406,9 @@ class Exporter:
             self._qodo_dir(self.rd(wdname + ".qodo"), wdname, rename, run, gt, by_url, forks, reviews, verdicts, True)
         done = {w + ".qodo" for w, _, _ in QODO_PAPER}
         for wd in self.all_runs():
-            if ".qodo" in wd and wd not in done and work_dir_name(wd, ".qodo") not in GS.MQ_WORK_DIRS:
+            # the GPT-6.3 Astra run's scorings ship in gpt63_astra/ alone (astra_run_checks holds it)
+            if (".qodo" in wd and wd not in done and work_dir_name(wd, ".qodo") not in GS.MQ_WORK_DIRS
+                    and wd.split(".qodo")[0] != GA.RUN):
                 self._qodo_dir(self.rd(wd), work_dir_name(wd, ".qodo"), {}, wd.split(".qodo")[0], gt, by_url, forks,
                                reviews, verdicts, False)
         self.tables["qodo_prs"], self.tables["qodo_issues"] = prs, issues
@@ -2212,6 +2224,15 @@ def mq_run_checks(t: dict[str, list[dict]]) -> list[dict]:
             for got in [sum(1 for r in t.get(n) or [] if r.get("work_dir") in GS.MQ_WORK_DIRS)]]
 
 
+def astra_run_checks(t: dict[str, list[dict]]) -> list[dict]:
+    """The GPT-6.3 Astra run's Qodo scorings (work dirs of gpt63_astra.RUN) ship in gpt63_astra/ alone: no row of
+    the dataset's own Qodo tables is of one (build_qodo skips them)."""
+    return [{"check": f"{n}: rows of the GPT-6.3 Astra run's Qodo scoring (gpt63_astra/'s alone)",
+             "got": got, "want": 0, "ok": got == 0}
+            for n in GA.QODO_TABLES
+            for got in [sum(1 for r in t.get(n) or [] if str(r.get("work_dir")).split(".qodo")[0] == GA.RUN)]]
+
+
 def validate_release(t: dict[str, list[dict]], cat: "RC.Catalogue | None", elo_refits: dict, elo_dir: str | None,
                      commits: "tuple[dict, dict, dict] | None" = None) -> list[dict]:
     """The checks of what this release adds: the open-model rows, the Elo
@@ -2241,6 +2262,7 @@ def validate_release(t: dict[str, list[dict]], cat: "RC.Catalogue | None", elo_r
     checks += rejudge_column_checks(t)
     checks += elo_plan_checks(t)
     checks += mq_run_checks(t)
+    checks += astra_run_checks(t)
     # the card's statements about these columns: every Martian and Qodo PR names its repository's
     # licence, and every Martian golden its half (the set files fill the audit's gaps)
     for n in ("martian_prs", "qodo_prs"):
@@ -2316,7 +2338,8 @@ def leak_scan(out: str) -> dict:
         blob = json.dumps(t.to_pylist(), ensure_ascii=False, default=str)
         for p in pats:
             bad[(n, p.pattern)] += len(p.findall(blob))
-    for rel, _ in SJ.file_rows(out) + SM.file_rows(out) + GS.file_rows(out):  # the folders' tables, as the configs
+    # the folders' tables, read as the configs are
+    for rel, _ in SJ.file_rows(out) + SM.file_rows(out) + GS.file_rows(out) + GA.file_rows(out):
         from tables import load_table
         blob = json.dumps(load_table(os.path.dirname(os.path.join(out, rel)), os.path.basename(rel).split(".")[0]),
                           ensure_ascii=False, default=str)
@@ -2618,9 +2641,28 @@ def gpt62_sol_link(rows: list[tuple] | None, url: str) -> str:
     return f"[`{GS.FOLDER}/`]({url}/tree/main/{GS.FOLDER})"
 
 
+GPT63_ASTRA_PENDING = "`<gpt63_astra/ not in this build>`"
+
+
+def render_gpt63_astra_files(rows: list[tuple] | None) -> str:
+    """The card's table of the GPT-6.3 Astra run's tables (gpt63_astra.file_rows): path and rows."""
+    if not rows:
+        return GPT63_ASTRA_PENDING
+    return "\n".join(["| File | Rows |", "|---|---:|"] + [f"| `{p}` | {n:,} |" for p, n in rows])
+
+
+def gpt63_astra_link(rows: list[tuple] | None, url: str) -> str:
+    """The card's link to the GPT-6.3 Astra run's folder in this dataset; the pending marker when the build
+    has none."""
+    if not rows:
+        return GPT63_ASTRA_PENDING
+    return f"[`{GA.FOLDER}/`]({url}/tree/main/{GA.FOLDER})"
+
+
 def card_values(a, sizes: dict, checks: list[dict], counts: collections.Counter, runs: list[dict] | None = None,
                 inventory: dict | None = None, second_judges: list[tuple] | None = None,
-                state_machines: list[tuple] | None = None, gpt62_sol: list[tuple] | None = None) -> dict:
+                state_machines: list[tuple] | None = None, gpt62_sol: list[tuple] | None = None,
+                gpt63_astra: list[tuple] | None = None) -> dict:
     """Every {{NAME}} the card template holds, from the export's own facts. What
     is not known at export time (the DOI, the papers' arXiv ids) renders as an
     explicit pending marker, never as an empty string or a guess."""
@@ -2662,6 +2704,8 @@ def card_values(a, sizes: dict, checks: list[dict], counts: collections.Counter,
             "STATE_MACHINES_MD": state_machines_link(state_machines, url),
             "GPT62_SOL_FILES": render_gpt62_sol_files(gpt62_sol),
             "GPT62_SOL_MD": gpt62_sol_link(gpt62_sol, url),
+            "GPT63_ASTRA_FILES": render_gpt63_astra_files(gpt63_astra),
+            "GPT63_ASTRA_MD": gpt63_astra_link(gpt63_astra, url),
             "SIZE_CATEGORY": size_category(sum(sizes.values()))}
 
 
@@ -2702,9 +2746,11 @@ def verify_result(path: str | None) -> str:
         sj = sum(1 for x in cons if x["needs"] == ["second_judges"])
         sm = sum(1 for x in cons if x["needs"] == ["state_machines"])
         gs = sum(1 for x in cons if x["needs"] == ["gpt62_sol"])
-        folder = sj + sm + gs
+        ga = sum(1 for x in cons if x["needs"] == ["gpt63_astra"])
+        folder = sj + sm + gs + ga
         third = sum(1 for x in cons if {"--martian", "--qodo-gt"} & set(x["needs"]))
-        parts = [f"{n} on its `{f}/` folder" for n, f in ((sj, SJ.FOLDER), (sm, SM.FOLDER), (gs, GS.FOLDER)) if n]
+        parts = [f"{n} on its `{f}/` folder" for n, f in ((sj, SJ.FOLDER), (sm, SM.FOLDER), (gs, GS.FOLDER),
+                                                            (ga, GA.FOLDER)) if n]
         rerun = (f"re-run on the dataset ({tables} on the tables and {' and '.join(parts)})"
                  if len(parts) == 1 else
                  f"re-run on the dataset ({tables} on the tables, {', '.join(parts[:-1])} and {parts[-1]})"
@@ -2755,7 +2801,7 @@ def render_card(a, out: str, sizes: dict, checks: list[dict], counts: collection
     inv = comment_inventory({n: pq.read_table(os.path.join(out, "data", f"{n}.parquet")).to_pylist()
                              for n in ("reviews", "martian_reviews", "qodo_reviews")})
     card = fill_card(tmpl, card_values(a, sizes, checks, counts, runs, inv, SJ.file_rows(out), SM.file_rows(out),
-                                          GS.file_rows(out)))
+                                          GS.file_rows(out), GA.file_rows(out)))
     open(os.path.join(out, "README.md"), "w").write(card)
 
 
@@ -2848,6 +2894,25 @@ def copy_gpt62_sol(src: str, out: str, manifest: str = GS.MANIFEST) -> None:
     shutil.copytree(os.path.abspath(os.path.expanduser(src)), os.path.join(out, GS.FOLDER))
 
 
+def refuse_gpt63_astra(src: str, manifest: str = GA.MANIFEST) -> None:
+    """--gpt63-astra: every file of the folder must be the committed manifest's, none missing, extra or
+    differing, before anything is written (SystemExit naming them otherwise)."""
+    src = os.path.abspath(os.path.expanduser(src))
+    if os.path.basename(src.rstrip("/")) != GA.FOLDER:
+        raise SystemExit(f"--gpt63-astra: give the `{GA.FOLDER}` folder itself, not {src}")
+    bad = GA.manifest_problems(src, GA.read_manifest(manifest))
+    if any(bad.values()):
+        raise SystemExit("--gpt63-astra: the folder is not the committed manifest's "
+                         f"({os.path.relpath(manifest, os.path.dirname(os.path.dirname(HERE)))}): "
+                         + "; ".join(f"{k} {v}" for k, v in bad.items() if v))
+
+
+def copy_gpt63_astra(src: str, out: str, manifest: str = GA.MANIFEST) -> None:
+    """The folder into the dataset at gpt63_astra/, as is, only when it is the manifest's."""
+    refuse_gpt63_astra(src, manifest)
+    shutil.copytree(os.path.abspath(os.path.expanduser(src)), os.path.join(out, GA.FOLDER))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--runs-dir", required=True)
@@ -2892,6 +2957,9 @@ def main():
     ap.add_argument("--gpt62-sol", help="the GPT-6.2 Sol comparison's folder (a `gpt62_sol` dir): copied to the "
                     "dataset's gpt62_sol/ when every file matches bench/aacr/hf/gpt62-sol.sha256 (refused "
                     "otherwise); validation.json's checks of it fail without it")
+    ap.add_argument("--gpt63-astra", help="the GPT-6.3 Astra run's folder (a `gpt63_astra` dir): copied to the "
+                    "dataset's gpt63_astra/ when every file matches bench/aacr/hf/gpt63-astra.sha256 (refused "
+                    "otherwise); validation.json's checks of it fail without it")
     a = ap.parse_args()
     if not (SCRUB_BOTS and SCRUB_OWNERS):
         sys.exit("set QCR_SCRUB_BOT and QCR_SCRUB_OWNER: the identities this export scrubs come from the exporter")
@@ -2910,6 +2978,8 @@ def main():
         refuse_state_machines(a.state_machines)
     if a.gpt62_sol:
         refuse_gpt62_sol(a.gpt62_sol)
+    if a.gpt63_astra:
+        refuse_gpt63_astra(a.gpt63_astra)
     if os.path.exists(out):
         shutil.rmtree(out)
     os.makedirs(out)
@@ -2929,6 +2999,8 @@ def main():
         copy_state_machines(a.state_machines, out)
     if a.gpt62_sol:
         copy_gpt62_sol(a.gpt62_sol, out)
+    if a.gpt63_astra:
+        copy_gpt63_astra(a.gpt63_astra, out)
     if not a.no_figures:
         print("figures, keys, reports …", flush=True)
         figures(a, out, ex.counts, ex.notes)
@@ -2938,6 +3010,7 @@ def main():
     checks += SJ.checks(out)  # fails closed: without --second-judges the folder's checks fail
     checks += SM.checks(out)  # fails closed: without --state-machines the folder's checks fail
     checks += GS.checks(out)  # fails closed: without --gpt62-sol the folder's checks fail
+    checks += GA.checks(out)  # fails closed: without --gpt63-astra the folder's checks fail
     if not a.no_figures:
         checks += figure_checks(out)
     manifest = json.load(open(CLAIMS_MANIFEST))
