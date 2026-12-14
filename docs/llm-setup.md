@@ -277,6 +277,20 @@ one price basis, shown in the preview and as `price_basis` in `--json`:
   deadline and its turn budgets. `qcr status` names the model the bot runs
   on, and the daemon raises the `model_route_changed` alert when that changes
   ([docs/architecture/ops.md](architecture/ops.md)).
+- **A session stays under its model's price step.** Some models price a
+  whole request at a higher rate once its input passes a size, which pi's
+  catalogue lists per model (272,000 tokens on several, at twice the input
+  price and one and a half times the output price). pi compacts a session by
+  the model's window, so every session QuickReview starts is handed a window
+  that ends 16,384 tokens below the lowest such step a review fits under
+  (`packages/pi-plugin/src/pricestep.ts`), and pi's own compaction reserve,
+  16,384 tokens as shipped, comes off that: on a 272,000-token step a
+  session compacts once its next request is estimated above 239,232 tokens.
+  It is a margin, not a guarantee: pi estimates what arrived since the last
+  response, and a request can still cross when that estimate is short by
+  more than the margin; the session then compacts straight after. A step
+  below a review's 128k window cannot be held and is left alone. The window
+  of your own pi, in `/qcr-review` or the home chat, is pi's to set.
 - **Spend that is not known** is shown as unknown: `qcr spend`, `qcr today`,
   the digest and the TUI print the known sum and the number of rounds whose
   cost is unknown, never a zero.

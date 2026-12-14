@@ -97,6 +97,7 @@ import {
   type SkippedLogin,
 } from "../modelroute.js";
 import { keyOnlyCredentials } from "./auth.js";
+import { withinPriceStep } from "../pricestep.js";
 import { DEFAULT_HTTP_IDLE_TIMEOUT_MS } from "../pibuiltins.js";
 import { DEFAULT_TOOLS } from "../pidefaulttools.js";
 import type { AgentsFile } from "./port.js";
@@ -949,7 +950,9 @@ export class PiHost {
     const { session } = await createAgentSession({
       cwd: spec.cwd,
       agentDir: this.agentDir,
-      model: await resolveModel(this.modelSource(), spec.model),
+      // The window pi compacts by ends below the model's price step
+      // (pricestep.ts): every session of every route is made here.
+      model: withinPriceStep(await resolveModel(this.modelSource(), spec.model)),
       ...(spec.thinkingLevel ? { thinkingLevel: spec.thinkingLevel } : {}),
       modelRuntime: this.modelRuntime,
       resourceLoader,
